@@ -300,32 +300,42 @@ defmodule CodingAgentFramework.Intake.Table do
   # settled, and not a hold a metric reads (`holds/2`: the design prunes no metric's fact); at
   # or before the place of every reader of its event whose place was written at or after `?5`
   # (a place older is stale, the spec's Stale); and not its session's newest row, by id or by
-  # time (`session/4`'s `last`, `newest/4` and `shown/3` read those). The rows are walked in id
-  # order, oldest first, and the walk stops at the batch: `+e.host` keeps the planner off the
-  # hold index, by which it read every row of the host and sorted them.
-  @prune "DELETE FROM intake_events WHERE id IN (SELECT e.id FROM intake_events e " <>
-           "WHERE +e.host = ?1 AND e.written_at < CASE WHEN e.event IN " <>
-           "('PostToolUse', 'PostToolUseFailure') THEN ?4 ELSE ?2 END " <>
-           "AND (e.hold IS NULL OR " <>
-           "(e.hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') " <>
-           "AND e.event IS NOT 'PermissionRequest' AND e.event IS NOT 'PermissionDenied' " <>
-           "AND e.prompt IS NOT 'stop_cap')) " <>
-           "AND NOT EXISTS (SELECT 1 FROM intake_places p WHERE p.host = ?1 " <>
-           "AND (p.event IS NULL OR p.event = e.event) AND p.place < e.id " <>
-           "AND p.written_at >= ?5) " <>
-           "AND (e.session_id IS NULL OR (EXISTS (SELECT 1 FROM intake_events n " <>
-           "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
-           "AND n.id > e.id) AND EXISTS (SELECT 1 FROM intake_events n " <>
-           "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
-           "AND n.written_at > e.written_at))) ORDER BY e.id LIMIT ?3) RETURNING id, account"
+  # time (`session/4`'s `last`, `newest/4` and `shown/3` read those). `+e.host` keeps the
+  # planner off the hold index, by which it read every row of the host and sorted them.
+  @guards "+e.host = ?1 AND e.written_at < CASE WHEN e.event IN " <>
+            "('PostToolUse', 'PostToolUseFailure') THEN ?3 ELSE ?2 END " <>
+            "AND (e.hold IS NULL OR " <>
+            "(e.hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') " <>
+            "AND e.event IS NOT 'PermissionRequest' AND e.event IS NOT 'PermissionDenied' " <>
+            "AND e.prompt IS NOT 'stop_cap')) " <>
+            "AND NOT EXISTS (SELECT 1 FROM intake_places p WHERE p.host = ?1 " <>
+            "AND (p.event IS NULL OR p.event = e.event) AND p.place < e.id " <>
+            "AND p.written_at >= ?4) " <>
+            "AND (e.session_id IS NULL OR (EXISTS (SELECT 1 FROM intake_events n " <>
+            "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
+            "AND n.id > e.id) AND EXISTS (SELECT 1 FROM intake_events n " <>
+            "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
+            "AND n.written_at > e.written_at)))"
+
+  # F-811: the walk's window, the next `?2` rows after id `?1` of any host, read by id alone.
+  @window "SELECT count(*), max(id) FROM " <>
+            "(SELECT id FROM intake_events WHERE id > ?1 ORDER BY id LIMIT ?2)"
+
+  # The rows of the window, ids `?5` to `?6`, that may go now, oldest first, at most `?7`.
+  @candidates "SELECT e.id FROM intake_events e WHERE e.id > ?5 AND e.id <= ?6 AND " <>
+                @guards <> " ORDER BY e.id LIMIT ?7"
 
   @doc """
-  Deletes at most `batch` of `host`'s rows that may go, oldest first, and answers their ids
-  and accounts (F-341, `model/tla/Prune.tla`). A row may go when it was written before
-  `before` (ms), its hold is settled or it was never held, it is not a hold a metric reads
-  (`holds/2`'s, kept as the design keeps every fact), its id is at or before the place of
-  every reader of its event (`put_place/6`), and a later row of its session is there by id
-  and by time, so a session's newest row stays.
+  Deletes those of `ids` that may go now, and answers their ids and accounts (F-341, F-811,
+  `model/tla/Prune.tla`). A row may go when it is `host`'s, was written before `before` (ms),
+  its hold is settled or it was never held, it is not a hold a metric reads (`holds/2`'s,
+  kept as the design keeps every fact), its id is at or before the place of every reader of
+  its event (`put_place/6`), and a later row of its session is there by id and by time, so a
+  session's newest row stays.
+
+  The ids come from `prune_candidates/4`, a read made before. Every guard is checked again
+  here, row by row, in the one statement that deletes, so a row whose guard changed since
+  that read stays. With no ids it writes nothing.
 
   `before` is one time for every row, or a map: `rows:` for every row, `tool_rows:` for a
   `PostToolUse` or `PostToolUseFailure` row (F-351: the post-tool rows have a kept span of
@@ -335,20 +345,68 @@ defmodule CodingAgentFramework.Intake.Table do
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "prune.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
-      iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", 1_000, 500)
+      iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", 1_000, [3, 4])
       []
-      iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", %{rows: 1_000, tool_rows: 500}, 500)
+      iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", %{rows: 1_000, tool_rows: 500}, [])
       []
   """
-  @spec prune(db, String.t(), integer | map, pos_integer) :: [{integer, String.t()}]
-  def prune(db, host, before, batch) when is_integer(before),
-    do: prune(db, host, %{rows: before}, batch)
+  @spec prune(db, String.t(), integer | map, [integer]) :: [{integer, String.t()}]
+  def prune(_db, _host, _before, []), do: []
 
-  def prune(db, host, %{rows: rows} = before, batch) do
+  def prune(db, host, before, ids) do
+    sql = prune_statement({:delete, length(ids)})
+
+    for [id, account] <- Store.query(db, sql, guard_values(host, before) ++ ids),
+        do: {id, account}
+  end
+
+  @doc """
+  One step of the prune's walk (F-811): a plain read, which takes no write lock, of the next
+  `scan` rows after id `after`, and of those of them that may go now, as `prune/4` would
+  delete them, oldest first, at most `batch`. `before` is `prune/4`'s.
+
+  Answers `%{ids: ids, next: id}`, where `next` is the `after` of the next step. It is the
+  last id found when `batch` were found, so the rest of the window is read again; else the
+  window's last id; and 0 once the window reached the table's end, so the walk starts over.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "walk.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> walk = %{after: 0, scan: 10_000, batch: 200}
+      iex> CodingAgentFramework.Intake.Table.prune_candidates(db, "laptop", 1_000, walk)
+      %{ids: [], next: 0}
+  """
+  @spec prune_candidates(db, String.t(), integer | map, map) :: %{ids: [integer], next: integer}
+  def prune_candidates(db, host, before, %{after: from, scan: scan, batch: batch}) do
+    [[count, upto]] = Store.query(db, @window, [from, scan])
+
+    ids =
+      if count == 0,
+        do: [],
+        else:
+          Enum.concat(
+            Store.query(db, @candidates, guard_values(host, before) ++ [from, upto, batch])
+          )
+
+    next =
+      cond do
+        length(ids) == batch -> List.last(ids)
+        count < scan -> 0
+        true -> upto
+      end
+
+    %{ids: ids, next: next}
+  end
+
+  # The guards' values: `?1` host, `?2` the kept span's time, `?3` a post-tool row's, `?4` the
+  # time a place must have been written at or after to hold the prune. `before` is one time
+  # for every row and no stale place, or a map: `rows:`, `tool_rows:` (F-351) and `places:`.
+  defp guard_values(host, before) when is_integer(before),
+    do: guard_values(host, %{rows: before})
+
+  defp guard_values(host, %{rows: rows} = before) do
     # No `places:` is the lowest integer, which every place's time is at or after.
     places = Map.get(before, :places) || -9_223_372_036_854_775_808
-    values = [host, rows, batch, Map.get(before, :tool_rows, rows), places]
-    for [id, account] <- Store.query(db, @prune, values), do: {id, account}
+    [host, rows, Map.get(before, :tool_rows, rows), places]
   end
 
   @doc """
@@ -369,9 +427,21 @@ defmodule CodingAgentFramework.Intake.Table do
     for [reader] <- Store.query(db, sql, [host, since]), do: reader
   end
 
-  @doc "The statement `prune/4` runs: what a test reads the plan of."
-  @spec prune_statement() :: String.t()
-  def prune_statement, do: @prune
+  @doc """
+  The statements of the prune's walk, by name: what a test reads the plans of. `:window` and
+  `:candidates` are `prune_candidates/4`'s reads; `{:delete, n}` is `prune/4`'s for `n` ids.
+  """
+  @spec prune_statement(:window | :candidates | {:delete, pos_integer}) :: String.t()
+  def prune_statement(:window), do: @window
+  def prune_statement(:candidates), do: @candidates
+
+  # The ids are bound as `?5` and on, after the guards' four values.
+  def prune_statement({:delete, n}) do
+    places = Enum.map_join(5..(n + 4), ", ", &"?#{&1}")
+
+    "DELETE FROM intake_events WHERE id IN (SELECT e.id FROM intake_events e " <>
+      "WHERE e.id IN (#{places}) AND #{@guards}) RETURNING id, account"
+  end
 
   @doc """
   Stores the place `reader` has read `host`'s rows of `event` up to (nil: every event), which
