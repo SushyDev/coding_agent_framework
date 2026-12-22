@@ -353,6 +353,17 @@ defmodule CodingAgentFramework.Scheduler.Table do
   def taken(db, request_id), do: List.last(select(db, "taken_by = ?1", [request_id]))
 
   @doc """
+  Whether request `request_id`'s asks ended (F-765): it has a refused row that a stop's drain
+  did not write. A requester told `stopping` asks again under the same id; any other refusal
+  is the id's last answer, so a place it took passes no later ask's bound.
+  """
+  @spec ended?(db, String.t()) :: boolean
+  def ended?(db, request_id) do
+    where = "request_id = ?1 AND outcome = 'refused' AND reason <> 'stopping'"
+    select(db, where, [request_id]) != []
+  end
+
+  @doc """
   When the latest request of `module` whose holder is a run (`"run"` or `"job"`) was granted or
   refused (F-722): the greatest `decided_at` of such a row, or nil. A wait that ended is such a
   row, and so is a run granted at once, whose start is no stall either.
