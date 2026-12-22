@@ -124,6 +124,11 @@ defmodule CodingAgentFramework.Mover do
      Its launch time goes on the row first, so a restart that finds the row free here does not
      launch it again but goes back (RefreshLaunch, RefreshDies). `facts:` then reads the new
      process; once it reports the wanted release and model the act is `verified` (Verified).
+     A report of another release or model, `{:verify, {:wrong, facts}}`, or none by the verify
+     bound (`verify_wait:`), `{:verify, {:not_reported, ms}}`, makes it wrong (Wrong): a person
+     may be using it, so it is ended only by the stop's safe read, asked again at each cue, the
+     row naming what holds it, and the way back follows (RefreshKill). A new process that ends
+     by itself is a failed start too.
   3. `returning`: a failed start, or a launch that ignored `program:` (`{:launch,
      :program_ignored}`), resumes the old program, model and effort from the row once
      (RefreshBack); the act settles `failed` with `{:back, first}`. When that fails too, the
@@ -154,6 +159,8 @@ defmodule CodingAgentFramework.Mover do
   @launches 2
   # The longest a move's resume asks `usable:` while it answers unknown (F-211).
   @resume_wait 300_000
+  # How long a refresh waits for its new process to report its release and model (F-788).
+  @verify_wait 120_000
   # The bound the app's launch is given (F-581): a busy host held `MCP.issue/2` past 5 s.
   @launch_timeout 30_000
   # The word a headless session moved with nothing due goes on with (F-193).
@@ -188,7 +195,8 @@ defmodule CodingAgentFramework.Mover do
   (wall-clock ms: the clock `Registry` stamps with, since a refresh's `facts:` compares them).
 
   A refresh (F-788) also needs `facts:`, a function of an agent row and `[since: ms]` that
-  answers as `CodingAgentFramework.Handover.Facts.read/3`: `:not_running`, `{:not_read, why}`,
+  answers as `CodingAgentFramework.Handover.Facts.read/3` (read until `verify_wait:`, ms, 2 min
+  by default): `:not_running`, `{:not_read, why}`,
   `{:old, facts}`, or `{:current, %{release: r, model: m}}` for a report newer than `since`,
   an equal time counting as old. Its `launch:` is given `program: %{release: r, model: m}`
   (the way back's also `effort:`), and its `{:ok, launch}` names what it starts the same way,
@@ -357,6 +365,7 @@ defmodule CodingAgentFramework.Mover do
           facts: Keyword.get(opts, :facts),
           stop: Keyword.get(opts, :stop, @stop),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
+          verify_wait: Keyword.get(opts, :verify_wait, @verify_wait),
           launch_timeout: Keyword.get(opts, :launch_timeout, @launch_timeout),
           resume_timeout: Keyword.get(opts, :resume_timeout, @resume),
           launches: Keyword.get(opts, :launches, @launches),
@@ -729,10 +738,12 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
+  # Free here, the new process ended: stopped as wrong (its reason kept on the row), or by
+  # itself (RefreshDies), or never started.
   defp refresh_step(s, %{move: "verifying"} = row) do
     cond do
       Agents.running?(row) -> verify(s, row)
-      Agents.free?(row) -> returning(s, row, {:launch, :not_running})
+      Agents.free?(row) -> returning(s, row, raw(row)["why"] || {:launch, :not_running})
       true -> :ok
     end
   end
@@ -765,11 +776,14 @@ defmodule CodingAgentFramework.Mover do
 
   # Move.tla's RefreshLaunch: the old process is gone. The launch time goes on the row with the
   # phase `verifying` before the resume, so a restart that finds the row free does not launch
-  # it again: the start failed, and the way back follows.
+  # it again: the start failed, and the way back follows. The verify bound is its deadline.
   defp launch_new(s, row) do
     case launch_for(s, row, program(row, "new")) do
       {:ok, account, launch} ->
-        fields = [program: Map.put(raw(row), "since", s.clock.())]
+        since = s.clock.()
+        deadline = since + s.verify_wait
+        fields = [program: Map.put(raw(row), "since", since), deadline: deadline]
+        wake(s, deadline)
 
         case Sessions.move_phase(s.sessions, row.name, "verifying", fields) do
           {:ok, _} -> launched(s, row, resume_with(s, row, account, launch))
@@ -798,26 +812,62 @@ defmodule CodingAgentFramework.Mover do
   defp launched(s, row, {:refused, why}), do: returning(s, row, {:resume, why})
   defp launched(_s, _row, _answer), do: :next
 
-  # Move.tla's Report and Verified: the new process's own report, newer than its launch. A wrong
-  # process and the verify bound are F-788's unit 2b; until then it is read again.
+  # Move.tla's Report, Verified and VerifyBoundPasses: the new process's own report, newer than
+  # its launch, read until the verify bound.
   defp verify(s, row) do
     want = program(row, "new")
 
-    case s.facts.(row, since: raw(row)["since"]) do
+    case raw(row)["why"] || s.facts.(row, since: raw(row)["since"]) do
       {:current, %{release: r, model: m}} when r == want.release and m == want.model ->
         if row.move_act, do: Acts.settle(s.acts, row.move_act, :verified, answer: want)
         clear(s, row)
 
-      _ ->
-        :again
+      {:current, facts} ->
+        wrong(s, row, {:verify, {:wrong, Map.take(facts, [:release, :model])}})
+
+      why when is_binary(why) ->
+        stop_wrong(s, row)
+
+      _unread ->
+        if past?(s, row),
+          do: wrong(s, row, {:verify, {:not_reported, s.verify_wait}}),
+          else: :again
+    end
+  end
+
+  # Move.tla's Wrong: the reason goes on the row once, so a restart or a cue goes on stopping it.
+  defp wrong(s, row, why) do
+    Logger.warning("mover: the new process of #{row.name} is not verified: #{inspect(why)}")
+    program = Map.put(raw(row), "why", inspect(why))
+
+    case Sessions.move_phase(s.sessions, row.name, "verifying", program: program) do
+      {:ok, _} -> stop_wrong(s, Agents.get(s.agents, row.name))
+      _ -> :again
+    end
+  end
+
+  # Move.tla's RefreshKill: a person may be using it, so only the stop's own safe read ends it,
+  # asked again at each cue with no force and no bound, the row naming what holds it.
+  defp stop_wrong(s, row) do
+    held = Enum.filter(held(s, row, nil), &(&1["kind"] in ~w(sending call)))
+
+    stop =
+      if held == [],
+        do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
+
+    case stop do
+      nil -> waits(s, row, held)
+      {:refused, why} -> waits(s, row, held(s, row, why))
+      _ -> :next
     end
   end
 
   # The start failed: the way back, with the first failure kept on the row for the act.
   defp returning(s, row, why) do
-    Logger.warning("mover: #{row.name} goes back to its old program: #{inspect(why)}")
+    why = if is_binary(why), do: why, else: inspect(why)
+    Logger.warning("mover: #{row.name} goes back to its old program: #{why}")
     deadline = s.clock.() + s.resume_wait
-    fields = [program: Map.put(raw(row), "why", inspect(why)), deadline: deadline]
+    fields = [program: Map.put(raw(row), "why", why), deadline: deadline, waits: nil]
 
     case Sessions.move_phase(s.sessions, row.name, "returning", fields) do
       {:ok, _} ->

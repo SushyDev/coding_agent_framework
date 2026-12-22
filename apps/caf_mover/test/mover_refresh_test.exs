@@ -242,6 +242,64 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert asked(ctx) == [@new, old, old]
   end
 
+  # Wrong, RefreshKill, RefreshBack: a report of another release is wrong. The process is ended
+  # only by the safe read, refused while its turn runs, the row naming the turn, and asked
+  # again at a cue once it ended.
+  test "a new process that reports another release is stopped on its safe read, then goes back",
+       ctx do
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-2"}})
+    busy = {:answer, {:refused, {:not_idle, "busy"}}}
+    plan(ctx, :stop, [:move | List.duplicate(busy, 100)])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, held} = row_when(ctx, &(&1.move == "verifying" and blockers(&1) != []))
+    assert [%{"kind" => "turn", "status" => "busy"}] = blockers(held)
+    assert alive?(held.pid)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+
+    plan(ctx, :stop, [])
+    Mover.cue(mover(), %{topic: "registry:test"})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    # A map's keys are inspected in no fixed order, so each part is matched alone.
+    assert ["back", "{:verify, {:wrong, %{" <> wrong] = JSON.decode!(reason)
+    assert wrong =~ ~s(release: "2.1.322") and wrong =~ ~s(model: "m-2")
+    refute alive?(held.pid)
+    assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert back.session_id == ctx.sid
+    assert [@new, _old] = asked(ctx)
+  end
+
+  # VerifyBoundPasses: no report by the bound is wrong too.
+  test "a new process that reports nothing by the verify bound goes back", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, _} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+
+    Agent.update(ctx.clock, &(&1 + 120_001))
+    Mover.cue(mover(), %{topic: "registry:test"})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:verify, {:not_reported, 120000}}"]
+    assert {:ok, _} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+  end
+
+  # RefreshDies: the new process ends by itself while it verifies, a failed start.
+  test "a new process that dies while it verifies goes back", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, new} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+
+    assert {:ok, %{status: 0}} = kill(new.pid, "-KILL")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :not_running}"]
+    assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert back.pid != new.pid
+  end
+
+  defp blockers(row), do: ((Agents.move(row) || %{})[:waits] || %{})["blockers"] || []
+
   defp refresh(program \\ @new), do: Mover.refresh(mover(), "handover", "main", program)
 
   defp mover, do: Process.get(:mover)
