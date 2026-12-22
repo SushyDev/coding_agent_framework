@@ -2972,6 +2972,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
     assert status in ~w(starting running)
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
+
+    # The task whose answer the settle took ends: its monitor went with its answer (F-757), so
+    # no `:DOWN` of it comes, which would end the process. The second call follows any that did.
+    :sys.get_state(delegates, @hold)
+    :sys.get_state(delegates, @hold)
+    assert Process.alive?(delegates)
   end
 
   # F-638: a free seat was asked for only at its own row's step of a settle, so on a host with

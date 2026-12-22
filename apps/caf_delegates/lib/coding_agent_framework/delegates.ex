@@ -1158,7 +1158,6 @@ defmodule CodingAgentFramework.Delegates do
 
   @impl true
   def handle_info({ref, _answer} = message, s) when is_reference(ref) do
-    Process.demonitor(ref, [:flush])
     {_ok_or_busy, s} = taken(message, s)
     {:noreply, s}
   end
@@ -1198,8 +1197,11 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # The one answer of a call under way.
+  # The one answer of a call under way. Its task's monitor goes here, for an answer taken in a
+  # settle too: a `:DOWN` left to come has no clause, and ended this process.
   defp take({ref, answer}, s) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+
     case Map.pop(s.pending, ref) do
       {nil, _} ->
         s
