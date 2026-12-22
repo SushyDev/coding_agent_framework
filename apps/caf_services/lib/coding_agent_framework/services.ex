@@ -1446,7 +1446,25 @@ defmodule CodingAgentFramework.Services do
   end
 
   @impl true
-  def handle_continue(:settle, s), do: {:noreply, settle(s)}
+  def handle_continue(:settle, s), do: {:noreply, s |> settle() |> kept()}
+
+  # F-760: once its rows are settled, a turn kept `starting` for a service whose row is ended or
+  # refused goes back. Any other holder is a job's.
+  defp kept(s) do
+    Held.give_back_kept(s.config.copies, "Services", fn
+      "service:" <> name ->
+        case Table.get(s.db, name) do
+          nil -> :no_row
+          %{state: state} when state in ~w(ended refused) -> :settled
+          %{state: state} -> {:owed, state}
+        end
+
+      _job ->
+        :other
+    end)
+
+    s
+  end
 
   @impl true
   def handle_cast(:cue, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle/1)}

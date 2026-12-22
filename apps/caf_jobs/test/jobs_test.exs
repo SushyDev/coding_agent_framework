@@ -659,6 +659,53 @@ defmodule CodingAgentFramework.JobsTest do
     {:ok, _} = await(fn -> ok_told(db, "ji") end, scaled(5_000))
   end
 
+  # F-760, `Copy.tla`'s `GiveBackKept`: a store from before F-746 holds turns marked `starting`
+  # for rows that never started. At its start, once its rows are settled, `Jobs` gives back the
+  # turn of a row of its own that owes nothing, and leaves every other one.
+  test "GiveBackKept: at its start Jobs gives back a kept turn whose row owes nothing", c do
+    stop_supervised!(Jobs)
+    {:ok, jobs_db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
+    {:ok, copies_db} = Copies.Table.open(Path.join([c.dir, "copies", "copies.db"]))
+    row = %{host: "test", project: "p", name: "w", worktree: c.wt}
+
+    for {id, state, late} <- [{"k1", "interrupted", "told"}, {"k2", "starting", nil}],
+        do: :ok = Jobs.Table.put(jobs_db, Map.merge(row, %{id: id, state: state, late: late}))
+
+    :ok = Jobs.Table.put(jobs_db, Map.merge(row, %{id: "k5", state: "refused", late: "told"}))
+    until = System.os_time(:millisecond) + 600_000
+
+    # w1 owes nothing; w2's row is owed; w3's holder has no row; w4 is a service's; w5 is a cut
+    # sync's, which keeps its `until`.
+    for {name, holder, state} <- [
+          {"w1", "k1", "starting"},
+          {"w2", "k2", "starting"},
+          {"w3", "k3", "starting"},
+          {"w4", "service:x", "starting"},
+          {"w5", "k5", "cut"}
+        ] do
+      fields = %{holder: holder, state: state, until: if(state == "cut", do: until)}
+      :ok = Copies.Table.put(copies_db, {"box", "p", name}, fields)
+    end
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        # The give-back runs before the start answers any call.
+        :sys.get_state(start_supervised!({Jobs, c.opts}))
+      end)
+
+    turns = Map.new(Copies.turns(c.opts[:copies]), &{&1.name, &1})
+    assert %{state: "free", holder: nil} = turns["w1"]
+    assert %{state: "starting", holder: "k2"} = turns["w2"]
+    assert %{state: "starting", holder: "k3"} = turns["w3"]
+    assert %{state: "starting", holder: "service:x"} = turns["w4"]
+    assert %{state: "cut", holder: "k5", until: ^until} = turns["w5"]
+    assert log =~ "Jobs: gave back the turn of box:p/w1 kept for k1, settled"
+    assert log =~ ~s(Jobs: left the starting turn of box:p/w2 for k2: {:owed, "starting", "owed"})
+    assert log =~ "Jobs: left the starting turn of box:p/w3 for k3: :no_row"
+    refute log =~ "service:x"
+    refute log =~ "box:p/w5"
+  end
+
   defp ok_told(db, id),
     do: if(match?(%{late: "told"}, Jobs.Table.get(db, id)), do: {:ok, id})
 

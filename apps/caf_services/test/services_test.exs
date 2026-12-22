@@ -123,6 +123,61 @@ defmodule CodingAgentFramework.ServicesTest do
 
   defp row(c, name), do: Enum.find(Services.list(c.services), &(&1.name == name))
 
+  # F-760, `Copy.tla`'s `GiveBackKept`: at its start, once its rows are settled, `Services`
+  # gives back a turn kept `starting` for a service whose row is ended or refused, and leaves a
+  # live row's, one with no row, and a job's. The live row's host is not one of `hosts`, so
+  # its settle cannot end it.
+  test "GiveBackKept: at its start Services gives back a kept turn whose row owes nothing", c do
+    stop_supervised!(Services)
+    {:ok, db} = Services.Table.open(Path.join(c.opts[:dir], "services.db"))
+    {:ok, copies_db} = Copies.Table.open(Path.join([c.dir, "copies", "copies.db"]))
+
+    for {name, state, host} <- [
+          {"a", "ended", "box"},
+          {"b", "refused", "box"},
+          {"c", "running", "gone"}
+        ],
+        do: :ok = Services.Table.put(db, service_row(name, state, host))
+
+    for {name, holder} <- [
+          {"w1", "service:a"},
+          {"w2", "service:b"},
+          {"w3", "service:c"},
+          {"w4", "service:d"},
+          {"w5", "j1"}
+        ] do
+      :ok =
+        Copies.Table.put(copies_db, {"box", "web", name}, %{holder: holder, state: "starting"})
+    end
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        :sys.get_state(start_supervised!({Services, c.opts}))
+      end)
+
+    turns = Map.new(Copies.turns(c.opts[:copies]), &{&1.name, &1})
+    assert %{state: "free"} = turns["w1"]
+    assert %{state: "free"} = turns["w2"]
+    assert %{state: "starting", holder: "service:c"} = turns["w3"]
+    assert %{state: "starting", holder: "service:d"} = turns["w4"]
+    assert %{state: "starting", holder: "j1"} = turns["w5"]
+    assert log =~ "Services: gave back the turn of box:web/w1 kept for service:a, settled"
+
+    assert log =~
+             ~s(Services: left the starting turn of box:web/w3 for service:c: {:owed, "running"})
+
+    assert log =~ "Services: left the starting turn of box:web/w4 for service:d: :no_row"
+    refute log =~ "box:web/w5"
+  end
+
+  defp service_row(name, state, host) do
+    %{name: name, host: host, project: "web", copy: "w", worktree: "/wt", argv: ["true"]}
+    |> Map.merge(%{env: [], owner: nil, keep: false, pid: nil, started: nil, restarts: 0})
+    |> Map.merge(%{state: state, start_until: nil, end_until: nil, log_from: nil, port: nil})
+    |> Map.merge(%{local: nil, fwd: nil, opens: 0, follow: nil, source: nil, prepare: nil})
+    |> Map.merge(%{bound: nil, served: nil, slot: nil, claim: nil, failed: nil})
+  end
+
   # The service's log on the host, read here: the hosts' directories are this test's.
   defp log(c, host, name, text \\ "up"),
     do: read_when(Path.join([c.dir, host, "services", name <> ".log"]), text)
