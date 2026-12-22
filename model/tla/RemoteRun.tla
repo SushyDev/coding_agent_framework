@@ -112,6 +112,14 @@
 (* WithRegrant`). The second job's stream and the plug's own re-grant are *)
 (* F-373's: here that job runs, ends and is read, on a host that answers. *)
 (*                                                                         *)
+(* F-745: an id used again. A second caller's first ask (`again=0`)     *)
+(* under the id of a run that already has a row is not that run's: its  *)
+(* caller chose an id another run used. Runs.Remote refuses it           *)
+(* `run_exists` (75), and nothing runs (`NoCodeUnstarted`). Before F-745 *)
+(* it was answered the older run's end, as an ask again is, so a caller  *)
+(* whose job never started exited 0 (Break `ReusedId`). Only            *)
+(* RemoteRun_Reuse.cfg and its Break take it (`Reuses <- WithReuse`).    *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -144,7 +152,8 @@ Breaks == {
     "SameId",         \* the ask again after a stop reuses the interrupted job's id
     "RetryRunning",   \* a wrapper whose job was sent is told to ask again, and its ask again
                       \* reads no rows of the run
-    "SchedulerRefuses" \* a run whose Scheduler alone ended is refused (75), as before F-418
+    "SchedulerRefuses", \* a run whose Scheduler alone ended is refused (75), as before F-418
+    "ReusedId"        \* a first ask under a used id is answered that run's end, as before F-745
 }
 
 ASSUME Break \in Breaks
@@ -157,6 +166,11 @@ WithStop == TRUE
 \* The runs that may be granted again (F-371): none here, WithRegrant in RemoteRun_Regrant.cfg.
 Regrants == {}
 WithRegrant == {1}
+
+\* The runs whose id a second caller asks under (F-745): none here, WithReuse in
+\* RemoteRun_Reuse.cfg.
+Reuses == {}
+WithReuse == {1}
 
 Runs == 1..2
 \* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
@@ -194,10 +208,12 @@ VARIABLES
     old,    \* r -> the ledger's lease of r's interrupted job id (F-414): "none", "held" (granted
             \*      as its caller died, its answer read by nobody) or "released"
     starts, \* ghost: r -> how many of r's jobs were started under its first grant's path
-    gone    \* ghost: the wrappers the stop itself ended refused (75)
+    gone,   \* ghost: the wrappers the stop itself ended refused (75)
+    twin    \* r -> the exit of a second caller's wrapper asking under r's id (F-745), "none"
+            \*      until it exits
 
 vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept,
-          job2, result, copy, old, starts, gone>>
+          job2, result, copy, old, starts, gone, twin>>
 
 \* The variables of the run's record (F-371).
 record == <<job2, result, copy>>
@@ -253,6 +269,7 @@ Init ==
     /\ old = [r \in Runs |-> "none"]
     /\ starts = [r \in Runs |-> 0]
     /\ gone = {}
+    /\ twin = [r \in Runs |-> "none"]
 
 \* The wrapper asks. Once the stop's drain ran (F-354) no drain would follow the run: nothing is
 \* asked, and the wrapper is told to ask again (F-414), or refused (75) under the Break. Else a
@@ -616,25 +633,41 @@ Reask(r) ==
     /\ UNCHANGED <<code, wrote, sent, cancel, ends, up, stop, cut, kept, job2, result, copy,
                    gone>>
 
+\* F-745: a second caller's first ask under r's id, once r's run has a row. Its own job never
+\* starts: it is refused `run_exists` (75). Under ReusedId it is answered the run's end as an ask
+\* again is: the code of a job that ended with one, else unknown (`job_exists`).
+Reuse(r) ==
+    /\ r \in Reuses
+    /\ twin[r] = "none"
+    /\ row[r] # "none"
+    /\ twin' = [twin EXCEPT ![r] =
+                  IF Break # "ReusedId" THEN "refused"
+                  ELSE IF row[r] = "ended" /\ code[r] \in Codes THEN code[r] ELSE "unknown"]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
+                   kept, job2, result, copy, old, starts, gone>>
+
 \* The steps before F-354 keep the stop's variables, and those before F-371 the run's record;
-\* those before F-414 its own.
-Same(A) == A /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED again
+\* those before F-414 its own, and those before F-745 the second caller's.
+Kept(A) == A /\ UNCHANGED twin
+Same(A) == Kept(A) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED again
 Old(A) == Same(A) /\ UNCHANGED record /\ UNCHANGED starts
 
 Next ==
-    \/ \E r \in Runs :
-        \/ Old(
-            \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
-            \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
-            \/ Release(r))
-        \/ Ask(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record
-        \/ Grant(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record /\ UNCHANGED again
-        \/ Same(
-            \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
-            \/ ReleaseLost(r)) /\ UNCHANGED starts
-        \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r) \/ SchedulerEnds(r)
-    \/ Old(Go \/ Back)
-    \/ Drain \/ Restart
+    \/ /\ UNCHANGED twin
+       /\ \/ \E r \in Runs :
+               \/ Old(
+                   \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
+                   \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
+                   \/ Release(r))
+               \/ Ask(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record
+               \/ Grant(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record /\ UNCHANGED again
+               \/ Same(
+                   \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
+                   \/ ReleaseLost(r)) /\ UNCHANGED starts
+               \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r) \/ SchedulerEnds(r)
+          \/ Old(Go \/ Back)
+          \/ Drain \/ Restart
+    \/ \E r \in Runs : Reuse(r)
 
 \* The steps fairness is stated over, one group each, so the check stays small: the host's own
 \* (the job ends, a killed group dies), the plug's (each ends the wrapper or nears its end, and
@@ -652,7 +685,7 @@ Spec ==
         /\ WF_vars(Old(Expire(r))) /\ WF_vars(OnHost(r)) /\ WF_vars(Old(Release(r)))
         /\ WF_vars(Same(Put(r)) /\ UNCHANGED starts) /\ WF_vars(Second(r))
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
-        /\ WF_vars(RetryEnds(r)) /\ WF_vars(ReleaseOld(r))
+        /\ WF_vars(Kept(RetryEnds(r))) /\ WF_vars(Kept(ReleaseOld(r)))
 
 -----------------------------------------------------------------------------
 
@@ -678,6 +711,7 @@ TypeOK ==
     /\ old \in [Runs -> {"none", "held", "released"}]
     /\ starts \in [Runs -> 0..2]
     /\ gone \subseteq Runs
+    /\ twin \in [Runs -> Outs]
 
 \* The jobs running on the host never pass its slots, a host away or not.
 HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
@@ -694,6 +728,10 @@ TrueCode ==
 
 \* A wrapper exits with the first job's code only once every line of its log reached it.
 WholeStream == \A r \in Runs : out[r] \in Codes /\ result[r] # 2 => sent[r] = wrote[r]
+
+\* F-745: a wrapper whose own ask started no job never exits with a code: a second caller under
+\* a used id is refused, never handed the older run's end.
+NoCodeUnstarted == \A r \in Runs : twin[r] \notin Codes
 
 \* One copy runs one job at a time: a job started and not yet read ended has the copy alone.
 OneJobPerCopy == Cardinality({r \in Runs : job[r] # "none" /\ row[r] \in {"run", "owed"}}) <= 1

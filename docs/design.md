@@ -2232,8 +2232,12 @@ any reply does (new-4).
     the job would start unleased (Break `SameId`). The old grant's holder never sends; the
     new row's lease is the run's newest fence, and no row of the run holds an end, so F-371's
     run end is kept. A run with a job sent is never asked again: its stop still ends it
-    `ended unknown stopping` (69), and an ask of it answers the run's end as `Jobs.result/2`
-    reads it. The `Scheduler` alone ending (a crash) is the same case for such a run (F-418,
+    `ended unknown stopping` (69), and an ask again of it (the wrapper's `again=1`) answers
+    the run's end as `Jobs.result/2` reads it, `fetch not_fetched late`. A first ask whose run
+    already has rows is a caller that chose an id another run used: it is refused
+    `run_exists` (75), and nothing runs (F-745, `RemoteRun.tla`'s `Reuse`, invariant
+    `NoCodeUnstarted`, Break `ReusedId`). Answered the older run's end, a wrapper whose job never
+    started exited 0. The `Scheduler` alone ending (a crash) is the same case for such a run (F-418,
     `RemoteRun.tla`'s `SchedulerEnds`, Break `SchedulerRefuses`): its job's wait for the lease
     ends `scheduler_ended` at once, its row `refused` with nothing sent, often before
     `rest_for_one` stops the drain after the `Scheduler`; `Runs.Remote` answers it `retry
@@ -7374,6 +7378,10 @@ Invariant `ResultIsNewest` (as `Pool.tla`'s, in every configuration); `SlotFreed
 hold with a host that never comes back; action property `RunEndKept` (the run's end and its
 fetch, once written, are never replaced). Breaks `StaleEnd` (the old fence's end is written as
 the run's) and `GrantAfterEnd` (a run is granted again after it holds its end).
+`RemoteRun_Reuse` (F-745, one run) lets a second caller ask under the run's id once the run has a
+row, its first ask: it is refused, 75. Invariant `NoCodeUnstarted` (a wrapper whose own ask
+started no job never exits with a code); Break `ReusedId` (it is answered the older run's end,
+as an ask again is).
 
 `RunFollow.tla` (F-456, step 1 of durable waits) models the run followed after a stop, kept
 apart from `RemoteRun.tla` so both stay small. Durable: the runs row, its fence, its rerun count,

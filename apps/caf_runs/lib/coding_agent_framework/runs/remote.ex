@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   `{:unknown, {:held, fence}}` (an operator's hold of the host asked its work to end, F-465)
   ends the run `ended unknown lost held` (69), and it is not asked again.
   `{:refused, {:run_ended, job}}`, or a run that has its end before it asks again, ends with
-  the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched`. Past the
+  the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched late`. Past the
   caller's wait it ends `refused pool_deadline -` (75) when nothing of the run may run, and
   `ended unknown lost` (69) once a job of it was lost, as does any refusal after that. Its log
   reads that fail never end it at `away:` (F-387's new-1): it waits for `Jobs.run/6`'s answer,
@@ -159,8 +159,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   that came as the old call died would be handed back after its release. The job's lease
   request carries the plug's `first` (`Jobs.run/6`'s `:first`), so it keeps its first ask's
   place. A run with a job sent, or one still asked by a live call, starts nothing: the answer
-  is the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched`, or
+  is the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched late`, or
   `ended unknown job_exists` while it has none.
+
+  **An id used again** (F-745, `RemoteRun.tla`'s `Reuse`). Only an ask again (the wrapper's
+  `again=1`) is answered so. A first ask whose run already has rows comes from a caller that
+  chose an id another run used: it ends `refused run_exists -` (75), and nothing runs. Before
+  F-745 it was answered the older run's end, so a wrapper whose job never started could exit 0.
 
   **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
   copy while a job there is not yet read ended (an earlier run, or one being canceled) is
@@ -262,10 +267,18 @@ defmodule CodingAgentFramework.Runs.Remote do
   # no job of the run was sent, each row `interrupted` or `refused`; a run with a job sent, or
   # one still `asked` by a call that lives, is never started again: it ends with the run's end,
   # as F-371 reads it, or `ended unknown job_exists` while it has none. A first ask has no rows.
+  #
+  # F-745, `RemoteRun.tla`'s `Reuse`: a first ask (`again=0`) whose run already has rows is a
+  # caller that chose an id another run used. That run's end is not this caller's: answered
+  # it, a wrapper whose job never started exited with the older run's code. It is refused
+  # `run_exists`, and nothing runs.
   defp next(st) do
     case Jobs.of_run(st.jobs, st.run) do
       [] ->
         {:ok, 1}
+
+      [_ | _] when not st.ask.again ->
+        {:end, "refused run_exists -"}
 
       [_ | _] = rows ->
         if Enum.all?(rows, &(&1.state in ~w(interrupted refused))),
@@ -766,13 +779,14 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   # The run's end, its job's row as `Jobs.result/2` reads it: the newest grant's end, read late,
-  # so nothing is fetched.
+  # so nothing is fetched. The fetch word says why (F-745): `late`, as `Jobs.read/2` names an end
+  # read after its runner was gone, never a bare `not_fetched`.
   defp result(st), do: done(st, end_line(st, st.pool.run, "ended unknown no_result"))
 
   defp end_line(st, run, none) do
     case Jobs.result(st.jobs, run) do
-      {:ok, %{state: "exited", code: code}} -> "ended exit #{code} fetch not_fetched"
-      {:ok, %{state: "timedout"}} -> "ended timeout #{seconds(st.timeout)} fetch not_fetched"
+      {:ok, %{state: "exited", code: code}} -> "ended exit #{code} fetch not_fetched late"
+      {:ok, %{state: "timedout"}} -> "ended timeout #{seconds(st.timeout)} fetch not_fetched late"
       {:ok, %{state: state}} -> "ended unknown #{state}"
       _ -> none
     end
