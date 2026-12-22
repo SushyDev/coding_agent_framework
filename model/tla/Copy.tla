@@ -549,8 +549,8 @@ Unwatched(r) == Break = "HolderUnwatched" /\ r \in callerGone
 KeptStarting(r) == r \in early
 
 \* F-760: whether the store holds turns an older version marked starting
-\* before their row did, as StartingBeforeRow does. A config turns it on with
-\* `Kept <- KeptOn`.
+\* before their row did, as StartingBeforeRow does, before the restart that runs
+\* this version. A config turns it on with `Kept <- KeptOn`.
 Kept == FALSE
 KeptOn == TRUE
 
@@ -1192,7 +1192,8 @@ CallerEnds(r) ==
 \* completed, while the job's row still reads synced: steps of the run come
 \* between (a database, a fence, forwards) before the row says starting.
 MarkEarly(r) ==
-    /\ Break = "StartingBeforeRow" \/ Kept
+    \* An older version marks only before the start that runs this one.
+    /\ Break = "StartingBeforeRow" \/ (Kept /\ restarts = 0)
     /\ r \in Jobs
     /\ fw = "up" /\ turn = r /\ row[r] = "synced" /\ call[r] = "waiting" /\ r \notin early
     /\ early' = early \cup {r}
