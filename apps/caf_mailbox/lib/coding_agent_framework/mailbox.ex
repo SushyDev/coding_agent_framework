@@ -2003,7 +2003,7 @@ defmodule CodingAgentFramework.Mailbox do
   # its transcript. A held hook holds its turn, so no write of the row comes after that end.
   defp tool_context_seen(r, m, folds) do
     srow = Agents.get(r.agents, m.to_agent)
-    ended = tool_context_ended?(r, srow, m, folds)
+    {ended, missed} = tool_context_ended(r, srow, m, folds)
 
     seen =
       cond do
@@ -2013,34 +2013,48 @@ defmodule CodingAgentFramework.Mailbox do
         true -> lines(r, srow, m, &Transport.ToolContext.seen/2)
       end
 
-    %{ended: ended, seen: seen}
+    {seen, more} = seen_part(seen)
+    %{ended: ended, seen: seen, missed: missed ++ more}
   end
 
   # The turn the row was taken for has ended: its process is gone, its fold ended the turn, a
-  # waiter is held, or the session file reads idle.
-  defp tool_context_ended?(r, srow, m, folds) do
+  # waiter is held, or the session file reads idle. With it, the calls that did not answer.
+  defp tool_context_ended(r, srow, m, folds) do
     cond do
       srow == nil or srow.pid != m.at or Agents.free?(srow) ->
-        true
+        {true, []}
 
       Agents.headless?(srow) ->
-        Turn.headless(srow, folds && folds[m.session_id]) in [
-          :ended,
-          :logged_out,
-          :gone,
-          :not_running
-        ]
-
-      waiter?(r, srow) == {:ok, true} ->
-        true
-
-      r.typed != nil ->
-        turn_now(r, srow.name, srow.pid) == :ok
+        ended = [:ended, :logged_out, :gone, :not_running]
+        {Turn.headless(srow, folds && folds[m.session_id]) in ended, []}
 
       true ->
-        false
+        interactive_ended(r, srow)
     end
   end
+
+  defp interactive_ended(r, srow) do
+    case waiter?(r, srow) do
+      {:ok, true} ->
+        {true, []}
+
+      held when r.typed != nil ->
+        turn = turn_now(r, srow.name, srow.pid)
+        {turn == :ok, miss("Intake.waiter?", held) ++ miss("turn_now", turn)}
+
+      held ->
+        {false, miss("Intake.waiter?", held)}
+    end
+  end
+
+  # F-767: an evidence call that did not answer, by name: it timed out, or failed. A refusal
+  # that is an answer (a turn still running) is none.
+  defp miss(call, {:unknown, why}), do: [{call, why}]
+  defp miss(call, {:refused, {kind, _} = why}) when kind in [:timeout, :exit], do: [{call, why}]
+  defp miss(_call, _answer), do: []
+
+  defp seen_part({:unread, miss}), do: {:unread, [miss]}
+  defp seen_part(seen), do: {seen, []}
 
   # The reader task's reads. `now` is taken before the fold is read, so a start's deadline
   # passed by then means its line, had the start written it, is in that fold.
@@ -2058,7 +2072,8 @@ defmodule CodingAgentFramework.Mailbox do
 
     {seen_ms, seen} = timed(fn -> Map.new(seen, &{&1.id, {&1, evidence(r, &1, folds)}}) end)
     {looks_ms, looks} = timed(fn -> for(to <- looks, l = look(r, to), into: %{}, do: {to, l}) end)
-    slow_pass(now, forced_ms, {map_size(seen), seen_ms}, {map_size(looks), looks_ms})
+    missed = for {_, {_, part}} <- seen, miss <- Map.get(part, :missed, []), do: miss
+    slow_pass(now, forced_ms, {map_size(seen), seen_ms, missed}, {map_size(looks), looks_ms})
     %{now: now, folds: folds, forced: forced, seen: seen, looks: looks}
   end
 
@@ -2071,7 +2086,8 @@ defmodule CodingAgentFramework.Mailbox do
   # F-638: a row due to an idle agent waits for the pass under way and then one more. In the
   # field a pass took about 30 s, and a message went in 27 to 31 s after its seat was held. The
   # pass names what it read and how long each part took, so the slow read can be found.
-  defp slow_pass(started, forced_ms, {rows, seen_ms}, {looks, looks_ms}) do
+  # F-767: it also names the evidence calls that timed out or failed, each call a 5 s bound.
+  defp slow_pass(started, forced_ms, {rows, seen_ms, missed}, {looks, looks_ms}) do
     took = now() - started
 
     if took > @step,
@@ -2079,8 +2095,30 @@ defmodule CodingAgentFramework.Mailbox do
         Logger.warning(
           "Mailbox: a settle pass read for #{took} ms: the fold and forced ends " <>
             "#{took - seen_ms - looks_ms} ms (forced #{forced_ms}), #{rows} rows' evidence " <>
-            "#{seen_ms} ms, #{looks} addressees' looks #{looks_ms} ms"
+            "#{seen_ms} ms#{misses(missed)}, #{looks} addressees' looks #{looks_ms} ms"
         )
+  end
+
+  defp misses([]), do: ""
+
+  defp misses(missed) do
+    {timeouts, failed} = Enum.split_with(missed, &match?({_, {:timeout, _}}, &1))
+
+    named =
+      for {list, what} <- [{timeouts, "timed out"}, {failed, "failed"}],
+          list != [],
+          do: calls(list, what)
+
+    " (" <> Enum.join(named, "; ") <> ")"
+  end
+
+  defp calls(missed, what) do
+    counts =
+      missed
+      |> Enum.frequencies_by(&elem(&1, 0))
+      |> Enum.map_join(", ", fn {c, n} -> "#{c} #{n}" end)
+
+    "#{length(missed)} calls #{what}: #{counts}"
   end
 
   defp evidence(r, %{via: "launch"} = m, _folds), do: launch_seen(r, m)
@@ -3589,7 +3627,8 @@ defmodule CodingAgentFramework.Mailbox do
     srow = Agents.get(s.agents, m.to_agent)
     gone = srow == nil or srow.pid != m.at or Agents.free?(srow)
     now = now()
-    %{seen: lines(s, srow, m), gone: gone, now: now, bound: s.waiter.bound}
+    {seen, missed} = seen_part(lines(s, srow, m))
+    %{seen: seen, gone: gone, now: now, bound: s.waiter.bound, missed: missed}
   end
 
   # A launch row's evidence: its own user line (`Transport.Launch.seen/2`), and whether the
@@ -3610,26 +3649,33 @@ defmodule CodingAgentFramework.Mailbox do
         do: lines(s, srow, m, &Transport.Launch.seen/2),
         else: :none
 
-    %{seen: seen, gone: gone}
+    {seen, missed} = seen_part(seen)
+    %{seen: seen, gone: gone, missed: missed}
   end
 
+  # The row's lines, or `{:unread, miss}`, naming the call that did not answer (F-767).
   defp lines(s, srow, m, seen \\ &Transport.Waiter.seen/2) do
+    t = s.waiter.transcripts
+
     with %{} <- srow,
          {:ok, path} <- transcript(s, srow),
-         {:ok, %{failed: []}} <-
-           Transcripts.read(s.waiter.transcripts, [{srow.account, m.session_id, path}],
-             timeout: @step
-           ),
-         {:ok, %{bytes: bytes}} <-
-           Transcripts.text(s.waiter.transcripts, srow.account, m.session_id, m.from_byte || 0,
-             timeout: @step
-           ) do
+         session = {srow.account, m.session_id, path},
+         {_, {:ok, %{failed: []}}} <-
+           {"Transcripts.read", Transcripts.read(t, [session], timeout: @step)},
+         {_, {:ok, %{bytes: bytes}}} <-
+           {"Transcripts.text",
+            Transcripts.text(t, srow.account, m.session_id, m.from_byte || 0, timeout: @step)} do
       seen.(bytes, m.uuid)
     else
       {:refused, :no_file} -> :none
+      {_call, {:refused, :no_file}} -> :none
+      {call, answer} when is_binary(call) -> {:unread, {call, failed(answer)}}
       _ -> :unread
     end
   end
+
+  defp failed({:unknown, why}), do: why
+  defp failed(answer), do: answer
 
   # How much of the session's transcript is read now: a row's lines come after it.
   defp offset(s, srow) do
