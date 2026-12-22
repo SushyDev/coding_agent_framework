@@ -248,14 +248,18 @@ defmodule CodingAgentFramework.Transcripts do
     do: call(transcripts, {:contains, {account, session_id}, mark, text, offset}, opts)
 
   @doc """
-  The account's session's transcript from byte `from`, as it is now: `{:ok, %{bytes: bytes, from: from}}`.
+  The account's session's transcript from byte `from`, as it is now: `{:ok, %{bytes: bytes, from:
+  from, folded: boolean}}`. `folded` is true when the file holds the fold's last bytes (its seam)
+  where the reader's offset ends them: the text is of the file the reader folded, so a caller may
+  keep what it found while `reached/4` stands (F-758). The host reads from the seam, at most
+  64 bytes before `from`; a `from` past the offset is never `folded`.
   With `{:last, n}` in place of `from`, from `n` bytes before the offset read so far. It changes
   no row; `{:refused, :unknown_session}` for one never read, `{:refused, :no_file}`. Option
   `:max` (bytes): the host reads at most that many, so a long transcript does not move whole;
   without it the read runs to the end.
 
       Transcripts.text(transcripts, "work", "s1", 0)
-      #=> {:ok, %{bytes: "{\\"type\\":\\"user\\",…}\\n", from: 0}}
+      #=> {:ok, %{bytes: "{\\"type\\":\\"user\\",…}\\n", from: 0, folded: true}}
   """
   @spec text(
           GenServer.server(),
@@ -687,18 +691,30 @@ defmodule CodingAgentFramework.Transcripts do
     {:reply, reply, state}
   end
 
+  # F-758 (`TurnKept.tla`'s KeepUnfolded): read from the fold's seam too, at most its 64 bytes
+  # more, so the answer says whether the text is of the file the reader folded. Past the
+  # offset no seam is read: that would move every byte between them.
   defp handle_request({:text, key, from, max}, _from, state) do
     reply =
       with %{path: path, fold: fold} <- state.folds[key] || {:refused, :unknown_session},
            at = with({:last, n} <- from, do: max(fold.offset - n, 0)),
-           {:ok, bytes} <- tail(state, path, at, max) do
-        {:ok, %{bytes: bytes, from: at}}
+           start = if(at > fold.offset, do: at, else: min(at, Fold.read_from(fold))),
+           {:ok, read} <- tail(state, path, start, max && max + at - start) do
+        skip = min(at - start, byte_size(read))
+        bytes = binary_part(read, skip, byte_size(read) - skip)
+        {:ok, %{bytes: bytes, from: at, folded: folded?(read, start, fold)}}
       else
         :no_file -> {:refused, :no_file}
         other -> other
       end
 
     {:reply, reply, state}
+  end
+
+  # The fold's seam is in `read`, read from byte `start`, where the fold's offset ends it.
+  defp folded?(read, start, fold) do
+    {at, size} = {Fold.read_from(fold) - start, byte_size(fold.seam)}
+    at >= 0 and byte_size(read) >= at + size and binary_part(read, at, size) == fold.seam
   end
 
   @impl true

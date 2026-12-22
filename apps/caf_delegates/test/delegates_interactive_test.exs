@@ -1067,6 +1067,25 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 0
   end
 
+  # F-758 (`TurnKept.tla`'s KeepUnfolded): a text read while the reader is blind to a rewrite (a
+  # new file at its fold's size) is not of the file the reader folded. It is used, never kept:
+  # a later rewrite after a settle's sizing would leave a kept turn in neither file nor fold.
+  test "a turn read from a file the reader has not folded is not kept", ctx do
+    {path, _id} = running(ctx, "unit/one", 1)
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 1
+
+    :ok = :sys.suspend(ctx.delegates)
+    lines(path, [tool_line(2)])
+    session = [{"work", Path.basename(path, ".jsonl"), path}]
+    {:ok, %{failed: []}} = Transcripts.read(ctx.dopts[:transcripts], session)
+    # The same size, with other bytes where the reader's fold ends.
+    File.write!(path, String.replace(File.read!(path), ~s("id":"m2"), ~s("id":"m3")))
+    :ok = :sys.resume(ctx.delegates)
+
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 1
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 1
+  end
+
   # Not a gate: `mix test --only measure test/delegates_interactive_test.exs`. One settle with
   # @measured running rows, each with a transcript of about 1 MB after its brief.
   @measured 12
@@ -1080,18 +1099,25 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     :sys.get_state(ctx.delegates, 600_000)
 
+    # Each settle twice, at the same load: as built, and with nothing kept, as before F-758.
     runs =
-      for _ <- 1..5 do
+      for keep <- [true, false], _ <- 1..5 do
+        if not keep, do: :sys.replace_state(ctx.delegates, &%{&1 | own: %{}})
         {us, calls} = :timer.tc(fn -> settles(ctx, 1) end)
-        {div(us, 1000), Enum.count(calls, &(&1 == :text))}
+        bytes = for {:bytes, n} <- calls, reduce: 0, do: (sum -> sum + n)
+        {keep, div(us, 1000), Enum.count(calls, &(&1 == :text)), bytes}
       end
 
     %{load: load} = read_load!()
 
-    IO.puts(
-      "F-758 measure at load #{load}: one settle with #{@measured} running rows: " <>
-        Enum.map_join(runs, ", ", fn {ms, texts} -> "#{ms} ms (#{texts} texts)" end)
-    )
+    for {keep, label} <- [{true, "kept"}, {false, "nothing kept"}] do
+      IO.puts(
+        "F-758 measure at load #{load}, one settle with #{@measured} running rows, #{label}: " <>
+          Enum.map_join(for({^keep, ms, texts, bytes} <- runs, do: {ms, texts, bytes}), ", ", fn
+            {ms, texts, bytes} -> "#{ms} ms (#{texts} texts, #{bytes} bytes)"
+          end)
+      )
+    end
   end
 
   # A running interactive delegate on `branch`: its brief's line and `tools` tool calls in its
@@ -1120,7 +1146,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # `n` settles, one cue each, and the calls of `settle/1` and `Transcripts.text/5` they made.
   defp settles(ctx, n) do
     :erlang.trace_pattern({CodingAgentFramework.Delegates, :settle, 1}, true, [:local])
-    :erlang.trace_pattern({Transcripts, :text, 5}, true, [:local])
+    :erlang.trace_pattern({Transcripts, :text, 5}, [{:_, [], [{:return_trace}]}], [:local])
     :erlang.trace(ctx.delegates, true, [:call])
 
     for _ <- 1..n do
@@ -2335,8 +2361,17 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   defp traced(pid, acc) do
     receive do
-      {:trace, ^pid, :call, {_, :settle, _}} -> traced(pid, [:settle | acc])
-      {:trace, ^pid, :call, {_, :text, _}} -> traced(pid, [:text | acc])
+      {:trace, ^pid, :call, {_, :settle, _}} ->
+        traced(pid, [:settle | acc])
+
+      {:trace, ^pid, :call, {_, :text, _}} ->
+        traced(pid, [:text | acc])
+
+      {:trace, ^pid, :return_from, {_, :text, _}, {:ok, %{bytes: b}}} ->
+        traced(pid, [{:bytes, byte_size(b)} | acc])
+
+      {:trace, ^pid, :return_from, {_, :text, _}, _} ->
+        traced(pid, acc)
     after
       0 -> acc
     end

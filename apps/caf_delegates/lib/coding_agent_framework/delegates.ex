@@ -2537,14 +2537,14 @@ defmodule CodingAgentFramework.Delegates do
         {turn, s} = turn_of(s, row, agent, uuid)
 
         with {:ok, {:ok, %{} = chain}} <- turn,
-             {:ok, bytes} <- report_turn(s, agent, uuid) do
+             {:ok, bytes, folded} <- report_turn(s, agent, uuid) do
           # F-673 (`Watchdog.tla`'s NothingOnOpenTurn): a turn of the chain that ended with
           # work open is progress, which the parent pulls, so it is never told as a turn of
           # its own, and no read waits on it.
           progress = for %{uuid: u} when is_binary(u) <- chain.progress, do: u
           own = &if(&1.uuid in progress, do: %{&1 | own: false}, else: &1)
           turns = {Enum.map(Fold.turns(bytes, &Waiter.marks/1), own), chain.at}
-          {:ok, turns, keep(s, row, :turns, stamp, turns)}
+          {:ok, turns, keep(s, row, :turns, if(folded, do: stamp), turns)}
         else
           _unread -> {:unread, s}
         end
@@ -2614,13 +2614,13 @@ defmodule CodingAgentFramework.Delegates do
   # The transcript from the report's turn's marked line, which `turn_of/3` found.
   defp report_turn(s, agent, uuid) do
     with at when is_integer(at) <- Map.get(s.marks, {agent.session_id, uuid}),
-         {:ok, %{bytes: bytes}} <-
+         {:ok, %{bytes: bytes} = text} <-
            bounded(
              s,
              :transcript_text,
              &Transcripts.text(s.transcripts, agent.account, agent.session_id, at, timeout: &1)
            ),
-         do: {:ok, bytes}
+         do: {:ok, bytes, text[:folded] == true}
   end
 
   # `s` is the read's own state, which a transcript read may have changed (its marks, F-222).
@@ -2837,9 +2837,9 @@ defmodule CodingAgentFramework.Delegates do
       {:ok, :absent} when from > 0 ->
         turn_at(%{s | marks: Map.delete(s.marks, key)}, row, agent, uuid, stamp)
 
-      {:ok, turn, at} ->
+      {:ok, turn, at, folded} ->
         s = put_in(s.marks[key], at)
-        {{:ok, turn}, keep(s, row, {:turn, uuid}, stamp, turn)}
+        {{:ok, turn}, keep(s, row, {:turn, uuid}, if(folded, do: stamp), turn)}
 
       other ->
         {other, s}
@@ -2851,7 +2851,7 @@ defmodule CodingAgentFramework.Delegates do
     text = &Transcripts.text(s.transcripts, agent.account, sid, from, timeout: &1)
 
     case bounded(s, :transcript_text, text) do
-      {:ok, %{bytes: bytes, from: start}} ->
+      {:ok, %{bytes: bytes, from: start} = text} ->
         mark = Waiter.mark(uuid)
 
         case Fold.marked_at(bytes, mark) do
@@ -2859,7 +2859,8 @@ defmodule CodingAgentFramework.Delegates do
             {:ok, :absent}
 
           at ->
-            {:ok, Fold.reply_to(binary_part(bytes, at, byte_size(bytes) - at), mark), start + at}
+            turn = Fold.reply_to(binary_part(bytes, at, byte_size(bytes) - at), mark)
+            {:ok, turn, start + at, text[:folded] == true}
         end
 
       {:refused, :no_file} ->
@@ -2892,7 +2893,10 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp keep(s, _row, _key, nil, _value), do: s
+  # F-758 (`TurnKept.tla`'s KeepUnfolded): a read with no stamp, or of a text the reader has
+  # not folded (`Transcripts.text/5`'s `folded`), is used once and drops what was kept.
+  defp keep(s, %{id: id}, key, nil, _value),
+    do: %{s | own: Map.update(s.own, id, %{}, &Map.delete(&1, key))}
 
   defp keep(s, row, key, stamp, value),
     do: %{

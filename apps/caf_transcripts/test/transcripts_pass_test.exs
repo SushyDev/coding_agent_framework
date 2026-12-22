@@ -169,6 +169,22 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
     assert {:ok, ^at} = Transcripts.offset(ctx.t, "work", "s6")
   end
 
+  # F-758: a text says whether it is of the file the reader folded, by the fold's seam.
+  test "a text of a file rewritten at its fold's size is not folded", ctx do
+    assert {:ok, %{bytes: bytes, from: 0, folded: true}} =
+             Transcripts.text(ctx.t, "work", "s8", 0)
+
+    assert bytes == prompt("p8")
+    # From inside the seam: the 10 bytes asked for, and the seam read before them.
+    assert {:ok, %{bytes: last, folded: true}} =
+             Transcripts.text(ctx.t, "work", "s8", {:last, 10})
+
+    assert last == binary_part(bytes, byte_size(bytes) - 10, 10)
+    File.write!(Path.join(ctx.dir, "s8.jsonl"), prompt("q8"))
+    assert {:ok, %{bytes: bytes, folded: false}} = Transcripts.text(ctx.t, "work", "s8", 0)
+    assert bytes == prompt("q8")
+  end
+
   # F-758: a call the reader takes after its caller's deadline reads nothing.
   test "a call past its caller's deadline is not run", ctx do
     File.write!(Path.join(ctx.dir, "s7.jsonl"), prompt("p7b"), [:append])

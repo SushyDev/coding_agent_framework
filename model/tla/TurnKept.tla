@@ -6,7 +6,11 @@
 (* the reader has found in the file. When the stamp equals the one kept   *)
 (* with the row's turn, the kept turn is answered and no text is read.    *)
 (* Otherwise the transcript's text is read, as it is now, and the turn    *)
-(* found is kept with the stamp read before it.                           *)
+(* found is kept with the stamp read before it, but only when the text's  *)
+(* bytes are shown to continue the reader's fold: the text is read from   *)
+(* the fold's seam, and `Transcripts.text/5` answers `folded: true` when  *)
+(* the seam is there. A text the reader has not folded is used, not kept, *)
+(* and the turn kept before it is dropped (Break "KeepUnfolded").         *)
 (*                                                                         *)
 (* Why a kept turn stays true (KeptTrue): the turn is a fold of the       *)
 (* file's bytes. While the stamp stands, the reader took no new line and  *)
@@ -24,12 +28,14 @@
 (*    other account's reader may not be blind where this one is. The      *)
 (*    stamp holds the account, so the first settle after a move reads the *)
 (*    text again (Break "NoAccount").                                     *)
-(* A text read after the stamp may be newer than the fold: the next read *)
-(* of the reader moves the stamp, or the file is blind and the kept turn  *)
-(* is the file as it is.                                                  *)
+(* A text read after the stamp may be newer than the fold. Kept, it could *)
+(* outlive the file: a rewrite the reader is blind to, then one after the *)
+(* next settle's sizing, leaves the kept turn in neither the file nor the *)
+(* fold. So only a text of the file the reader folded is kept.            *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Delegates: `turn_of/4`, `stamp/2`,         *)
-(* `kept/4`, `keep/5`; and Transcripts: `reached/4`, the read's rewrites.   *)
+(* `kept/4`, `keep/5`; and Transcripts: `reached/4`, the read's rewrites, *)
+(* and `text/5`'s `folded`.                                               *)
 (*                                                                         *)
 (* Left abstract: the turn itself (the file's generation stands for its   *)
 (* bytes), the mark a turn is read from, the row's other kept reads       *)
@@ -38,8 +44,8 @@
 (* across one, and the reader's stamp is its stored fold's), and `forget` *)
 (* of a done row, which only drops what is kept.                          *)
 (*                                                                         *)
-(* Break: "none" is the design. Every other value removes one part of the *)
-(* stamp and has a Break_TurnKept_<value>.cfg that TLC must fail.         *)
+(* Break: "none" is the design. Every other value removes one guard and   *)
+(* has a Break_TurnKept_<value>.cfg that TLC must fail.                   *)
 (***************************************************************************)
 EXTENDS Integers
 
@@ -47,9 +53,9 @@ CONSTANTS
     MaxSize,   \* a file's largest size, in lines
     Rewrites,  \* the most times a file is rewritten
     Moves,     \* the most moves of the session to the other account
-    Break      \* "none", "NoRewrites" or "NoAccount"
+    Break      \* "none", "NoRewrites", "NoAccount" or "KeepUnfolded"
 
-ASSUME Break \in {"none", "NoRewrites", "NoAccount"}
+ASSUME Break \in {"none", "NoRewrites", "NoAccount", "KeepUnfolded"}
 
 Accts == {"a", "b"}
 Other(x) == IF x = "a" THEN "b" ELSE "a"
@@ -166,10 +172,16 @@ Answer ==
     /\ UNCHANGED <<acct, size, gen, nextGen, off, fgen, rw, rphase, racct,
                    pending, kstamp, kgen, rewrites, moves>>
 
-\* The text as it is now, kept with the stamp read before it.
+\* The text as it is now, read from the fold's seam. The seam is there only
+\* in the file the reader folded (abstract: it tells every new file apart).
+Folded == gen[acct] = fgen[acct]
+
+\* Kept with the stamp read before it when folded; else the kept is dropped.
 Text ==
     /\ dphase = "stamped"
-    /\ kstamp' = held /\ kgen' = gen[acct]
+    /\ IF Folded \/ Break = "KeepUnfolded"
+         THEN kstamp' = held /\ kgen' = gen[acct]
+         ELSE kstamp' = None /\ UNCHANGED kgen
     /\ dphase' = "idle"
     /\ UNCHANGED <<acct, size, gen, nextGen, off, fgen, rw, rphase, racct,
                    pending, held, rewrites, moves>>
