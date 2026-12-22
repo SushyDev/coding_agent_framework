@@ -1990,9 +1990,6 @@ defmodule CodingAgentFramework.Jobs do
     end)
   end
 
-  # The settle's part here, with no host: an end already written whose hand-on a crash cut is
-  # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
-  # starter (F-576). Then the host work reads each owed row's job on its host.
   # F-760: once `init` settled its rows, a turn kept `starting` for a row that owes nothing goes
   # back. A service's turn is `Services`' own (`service:<name>`).
   defp kept(s) do
@@ -2011,6 +2008,9 @@ defmodule CodingAgentFramework.Jobs do
     s
   end
 
+  # The settle's part here, with no host: an end already written whose hand-on a crash cut is
+  # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
+  # starter (F-576). Then the host work reads each owed row's job on its host.
   defp settle_owed(s) do
     for %{late: "owed", state: state} = row <- Table.all(s.db), state in @ended, do: write(s, row)
 
