@@ -1109,9 +1109,16 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
+  # The copy keeps the index file's time. git hashes an entry again when its file's time is not
+  # before the index's, so a copy with a later time hides an edit of the same size made in the
+  # second the entry was written (F-740). The time is read first: an index renamed into place
+  # between the two only looks older, and then more is hashed.
   defp copy_index(file, temp) do
-    case File.cp(file, temp) do
-      :ok -> :ok
+    with {:ok, %{mtime: time}} <- File.stat(file, time: :posix),
+         :ok <- File.cp(file, temp),
+         :ok <- File.touch(temp, time) do
+      :ok
+    else
       {:error, :enoent} -> :ok
       {:error, reason} -> {:refused, {:index, {:copy, file, reason}}}
     end

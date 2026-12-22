@@ -167,6 +167,28 @@ defmodule CodingAgentFramework.CopiesTest do
   end
 
   for reach <- [:local, :remote] do
+    test "StartsOnItsTree: the #{reach} copy's check sees an edit made as its entry was written",
+         c do
+      copy = c[unquote(reach)]
+      file = Path.join(c.wt, "a.txt")
+      # The file, its entry and the index are of one past second, and git reads no change time,
+      # so only the index's own time tells git to hash the file again (F-740, new-7).
+      past = System.os_time(:second) - 100
+      c.git.(["config", "core.trustctime", "false"])
+      File.touch!(file, past)
+      c.git.(["add", "a.txt"])
+      File.touch!(Path.join(c.wt, ".git/index"), past)
+      File.write!(file, "six\n")
+      File.touch!(file, past)
+
+      assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
+      assert {:ok, _} = sync(c, copy, "r1")
+      {:ok, {path, _}} = Copies.tree(copy)
+      assert File.read!(Path.join(path, "a.txt")) == "six\n"
+    end
+  end
+
+  for reach <- [:local, :remote] do
     test "StartsOnSyncedCopy: the #{reach} copy gets every file git does not ignore", c do
       copy = c[unquote(reach)]
       File.write!(Path.join(c.wt, "a.txt"), "edited\n")
