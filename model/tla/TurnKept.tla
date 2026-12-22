@@ -174,7 +174,9 @@ Answer ==
 
 \* The text as it is now, read from the fold's seam. The seam is there only
 \* in the file the reader folded (abstract: it tells every new file apart).
-Folded == gen[acct] = fgen[acct]
+\* A fold at offset 0 has no seam, and its reader counts no rewrite there,
+\* so a text of it is never folded.
+Folded == off[acct] > 0 /\ gen[acct] = fgen[acct]
 
 \* Kept with the stamp read before it when folded; else the kept is dropped.
 Text ==

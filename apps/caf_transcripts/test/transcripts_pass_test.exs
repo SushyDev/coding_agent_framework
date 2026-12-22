@@ -183,6 +183,15 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
     File.write!(Path.join(ctx.dir, "s8.jsonl"), prompt("q8"))
     assert {:ok, %{bytes: bytes, folded: false}} = Transcripts.text(ctx.t, "work", "s8", 0)
     assert bytes == prompt("q8")
+
+    # A fold at offset 0 has no seam: a text of its file, grown since, is never folded.
+    empty = Path.join(ctx.dir, "s9.jsonl")
+    File.write!(empty, "")
+    {%{failed: []}, _runs, _reads} = pass(ctx)
+    assert {:ok, 0} = Transcripts.offset(ctx.t, "work", "s9")
+    File.write!(empty, prompt("p9b"))
+    assert {:ok, %{bytes: bytes, folded: false}} = Transcripts.text(ctx.t, "work", "s9", 0)
+    assert bytes == prompt("p9b")
   end
 
   # F-758: a call the reader takes after its caller's deadline reads nothing.

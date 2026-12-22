@@ -252,7 +252,7 @@ defmodule CodingAgentFramework.Transcripts do
   from, folded: boolean}}`. `folded` is true when the file holds the fold's last bytes (its seam)
   where the reader's offset ends them: the text is of the file the reader folded, so a caller may
   keep what it found while `reached/4` stands (F-758). The host reads from the seam, at most
-  64 bytes before `from`; a `from` past the offset is never `folded`.
+  64 bytes before `from`; a `from` past the offset, or a fold at offset 0, is never `folded`.
   With `{:last, n}` in place of `from`, from `n` bytes before the offset read so far. It changes
   no row; `{:refused, :unknown_session}` for one never read, `{:refused, :no_file}`. Option
   `:max` (bytes): the host reads at most that many, so a long transcript does not move whole;
@@ -711,10 +711,13 @@ defmodule CodingAgentFramework.Transcripts do
     {:reply, reply, state}
   end
 
-  # The fold's seam is in `read`, read from byte `start`, where the fold's offset ends it.
+  # The fold's seam is in `read`, read from byte `start`, where the fold's offset ends it. A
+  # fold at 0 has no seam to show it, and the reader counts no rewrite there: never folded.
   defp folded?(read, start, fold) do
     {at, size} = {Fold.read_from(fold) - start, byte_size(fold.seam)}
-    at >= 0 and byte_size(read) >= at + size and binary_part(read, at, size) == fold.seam
+
+    fold.offset > 0 and at >= 0 and byte_size(read) >= at + size and
+      binary_part(read, at, size) == fold.seam
   end
 
   @impl true
