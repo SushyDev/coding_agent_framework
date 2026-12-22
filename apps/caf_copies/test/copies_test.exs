@@ -392,9 +392,12 @@ defmodule CodingAgentFramework.CopiesTest do
       # takes the file as sent, and only its content tells it apart. It is a new file renamed
       # over the old: the check, as `git status`, takes a file whose stat data is unchanged as
       # unchanged, and git compares the change time only to the second (F-740, new-6).
+      # Without the window, rsync leaves a time in the same second as it is, and the sync's own
+      # rsync then sends the file (new-8).
       new = Path.join(path, "a.txt.new")
       File.write!(new, "two\n")
-      {_, 0} = System.cmd(program!(:rsync), ["-t", "--size-only", Path.join(c.wt, "a.txt"), new])
+      same_time = ["-t", "--size-only", "--modify-window=-1", Path.join(c.wt, "a.txt"), new]
+      {_, 0} = System.cmd(program!(:rsync), same_time)
       File.rename!(new, Path.join(path, "a.txt"))
 
       assert refused_differs(c, copy, "r2") == ["a.txt"]
