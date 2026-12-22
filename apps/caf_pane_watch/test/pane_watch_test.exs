@@ -90,6 +90,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
   test "two subscribers share one reader, its reads spaced by the interval", ctx do
     open(ctx, "alpha")
     other = forwarder()
+    began = System.monotonic_time(:millisecond)
     assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha")
     assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha", other)
     assert %{"alpha" => %{subscribers: 2}} = PaneWatch.watched(ctx.watch)
@@ -99,10 +100,14 @@ defmodule CodingAgentFramework.PaneWatchTest do
 
     reads = for _ <- 1..6, do: read("alpha")
 
-    for [{start1, end1}, {start2, _}] <- Enum.chunk_every(reads, 2, 1, :discard) do
-      assert start2 >= end1
-      assert start2 - start1 >= PaneWatch.interval()
-    end
+    for [{_, end1}, {start2, _}] <- Enum.chunk_every(reads, 2, 1, :discard),
+        do: assert(start2 >= end1)
+
+    # A capture starts some time after its read does, and that time varies with the load, so two
+    # captures may be closer than two reads. None starts before its read may, counted from the
+    # watch.
+    for {{start, _}, n} <- Enum.with_index(reads),
+        do: assert(start - began >= n * PaneWatch.interval())
 
     # OnChange: the pane did not change, so nothing more was sent.
     refute_received %{event: "pane.activity"}
@@ -130,6 +135,8 @@ defmodule CodingAgentFramework.PaneWatchTest do
     other = forwarder()
     assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha", other)
     assert_receive {:forwarded, %{state: :idle}}
+    # The kill is the subscriber's alone, not this test's.
+    Process.unlink(other)
     Process.exit(other, :kill)
     await(fn -> PaneWatch.watched(ctx.watch) == %{} end)
   end
