@@ -43,6 +43,20 @@ defmodule CodingAgentFramework.PromptsAnsweredMeasureTest do
     Store.query(db, sql, [prompts])
   end
 
+  # The middle of five answers' times, each asked while `page` runs.
+  defp beside(page, inbox), do: Enum.at(Enum.sort(for _ <- 1..5, do: beside_once(page, inbox)), 2)
+
+  defp beside_once(page, inbox) do
+    page = Task.async(fn -> ms(page) end)
+
+    answer =
+      Task.async(fn -> ms(fn -> Prompts.answer(inbox, "ask:none", "yes", "sam", @long) end) end)
+
+    {took, {:refused, _}} = Task.await(answer, 3_000_000)
+    Task.await(page, 3_000_000)
+    took
+  end
+
   for prompts <- [1_000, 5_000, 25_000] do
     test "#{prompts} closed prompts" do
       dir = test_dir()
@@ -70,6 +84,14 @@ defmodule CodingAgentFramework.PromptsAnsweredMeasureTest do
       {together, _} = Task.await(page, 3_000_000)
       {waited, _} = Task.await(behind, 3_000_000)
 
+      # An answer asked while a 200-row page is read: the page on the inbox (before F-785's
+      # reader), then on the reader. The answer names no prompt, so it times only its wait.
+      reader =
+        start_supervised!({Prompts.Reader, Keyword.delete(opts, :acts) ++ [prompts: inbox]})
+
+      held = beside(fn -> Prompts.answered(inbox, [limit: 200], @long) end, inbox)
+      freed = beside(fn -> Prompts.answered(reader, [limit: 200], @long) end, inbox)
+
       IO.puts("""
 
       #{unquote(prompts)} closed prompts, #{unquote(prompts) * 4} facts:
@@ -78,6 +100,7 @@ defmodule CodingAgentFramework.PromptsAnsweredMeasureTest do
         answered limit 50: #{times(fn -> Prompts.answered(inbox, [limit: 50], @long) end)}
         answered limit 200: #{times(fn -> Prompts.answered(inbox, [limit: 200], @long) end)}
         together: answered limit 200 #{together} ms, a read/2 beside it #{waited} ms
+        an answer beside a page of 200, median of 5: #{held} ms with the page in the inbox, #{freed} ms in its reader
       """)
     end
   end

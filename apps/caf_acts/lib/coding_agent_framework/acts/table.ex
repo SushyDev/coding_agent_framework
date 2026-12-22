@@ -19,6 +19,8 @@ defmodule CodingAgentFramework.Acts.Table do
   (`acts_reason`), its rows of one target over time (`acts_target`), and the rows that answered a
   prompt or ended its grant, by the prompt's id in their `detail` (`acts_answer`, `acts_grant_end`,
   F-785): each holds only its own act's rows, so no other act pays for it.
+  `acts_answer_open` holds only the `answer` rows still open, claimed or acted, so the inbox's
+  reader finds the prompts being answered without reading every answer (F-785).
 
   Opening also takes the rows of the two tables `Acts` replaces (F-126): the `recoveries` table
   in the same file, and the `claims` table of an older claims file, each converted and then
@@ -47,6 +49,8 @@ defmodule CodingAgentFramework.Acts.Table do
   CREATE INDEX IF NOT EXISTS acts_target ON acts (actor, target, claimed_at);
   CREATE INDEX IF NOT EXISTS acts_answer ON acts (#{@prompt}) WHERE act = 'answer';
   CREATE INDEX IF NOT EXISTS acts_grant_end ON acts (#{@prompt}) WHERE act = 'grant_end';
+  CREATE INDEX IF NOT EXISTS acts_answer_open ON acts (id)
+    WHERE act = 'answer' AND status IN ('claimed', 'acted');
   """
 
   @type db :: Store.db()

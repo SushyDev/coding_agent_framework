@@ -706,12 +706,7 @@ defmodule CodingAgentFramework.Prompts do
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
-  defp handle_request({:read, filter}, _from, s) do
-    reply =
-      with {:ok, all} <- list(s), do: {:ok, filtered(all, filter, Agents.rows(s.agents))}
-
-    {:reply, reply, s}
-  end
+  defp handle_request({:read, filter}, _from, s), do: {:reply, look(s, filter), s}
 
   # The read before an answer records each open too (F-254), so every prompt answered here has
   # its `opened` fact, which `answered/3` reads.
@@ -730,37 +725,11 @@ defmodule CodingAgentFramework.Prompts do
   defp handle_request(_closed_or_mark, _from, %{adb: nil} = s),
     do: {:reply, {:refused, :no_ledger}, s}
 
-  defp handle_request({:answered, {limit, before, agent}}, _from, s) do
-    reply =
-      with {:ok, all} <- list(s) do
-        open = MapSet.new(all, & &1.id)
-        facts = opened_facts(s, limit + MapSet.size(open), before, agent)
-        page = facts |> Enum.reject(&(&1.id in open)) |> Enum.take(limit)
-        answers = answers(s, page)
-        next = if length(page) == limit, do: List.last(page).fact
+  defp handle_request({:answered, page}, _from, s),
+    do: {:reply, page(s, page, &late_closes(s, &1)), s}
 
-        # A close the inbox did not see (it closed while the inbox was down, or before F-270)
-        # is named now, once, from its owner's row as it is now.
-        shut = shut(s, page)
-
-        late =
-          for p <- page, shut[p.id] == nil, taken(answers[p.id] || []) == nil, do: p
-
-        shut =
-          if late == [],
-            do: shut,
-            else: Enum.each(late, &close(s, &1, true)) && shut(s, page)
-
-        ends = of_prompts(s, page, :grant_end, &Map.put(&1, &2, &3))
-
-        prompts =
-          Enum.map(page, &(closed(&1, answers[&1.id] || [], shut[&1.id]) |> grant(ends[&1.id])))
-
-        {:ok, %{prompts: prompts, next: next}}
-      end
-
-    {:reply, reply, s}
-  end
+  defp handle_request({:close_late, prompts}, _from, s),
+    do: {:reply, late_closes(s, prompts), s}
 
   # One step in this process, so two marks of one prompt are taken in turn and each checks the
   # one before it. Its write cues `acts`, and the read again here cues `prompts` at once.
@@ -787,13 +756,70 @@ defmodule CodingAgentFramework.Prompts do
   defp markable(nil, :unhide), do: {:refused, :not_hidden}
   defp markable(_mark, :unhide), do: :ok
 
-  # The newest `opened` facts of this host before the cursor, and of one agent when `agent` names
-  # it (the fact's target, F-270), as prompts: `n` covers a page whatever of them is open now.
-  defp opened_facts(s, n, before, agent) do
-    args = ["prompts:" <> s.host] ++ List.wrap(before) ++ List.wrap(agent)
+  @doc """
+  One page of closed prompts, as `answered/3` answers it, read on `s`, the inbox's state or a
+  reader's handles. `close` gets the late closes (`close_late/3`). It reads the ledger's newest
+  id, then the open prompts, then `opened` facts at or under that id, so a prompt opened after
+  the list never passes for closed (`Inbox.tla`'s `Break_Inbox_MarkAfterList`).
+  """
+  @spec page(map, {pos_integer, integer | nil, String.t() | nil}, ([map] -> term)) ::
+          {:ok, %{prompts: [closed], next: integer | nil}} | {:unknown, term}
+  def page(s, {limit, before, agent}, close) do
+    [[mark]] = Store.query(s.adb, "SELECT COALESCE(MAX(id), 0) FROM acts", [])
+
+    with {:ok, all} <- list(s) do
+      open = MapSet.new(all, & &1.id)
+      facts = opened_facts(s, limit + MapSet.size(open), before, agent, mark)
+      page = facts |> Enum.reject(&(&1.id in open)) |> Enum.take(limit)
+      answers = answers(s, page)
+      next = if length(page) == limit, do: List.last(page).fact
+
+      # A close the inbox did not see (it closed while the inbox was down, or before F-270)
+      # is named now, once, from its owner's row as it is now.
+      shut = shut(s, page)
+      late = for p <- page, shut[p.id] == nil, taken(answers[p.id] || []) == nil, do: p
+      shut = if late == [], do: shut, else: close.(late) && shut(s, page)
+      ends = of_prompts(s, page, :grant_end, &Map.put(&1, &2, &3))
+
+      prompts =
+        Enum.map(page, &(closed(&1, answers[&1.id] || [], shut[&1.id]) |> grant(ends[&1.id])))
+
+      {:ok, %{prompts: prompts, next: next}}
+    end
+  end
+
+  @doc """
+  Has the inbox write the `closed` fact of each of `prompts` a page found closed with none. It
+  reads their answer rows again and writes only where none is open or taken (`Inbox.tla`'s
+  PageClose). Answers `:ok`, or as `read/3` does when the inbox does not answer.
+
+      Prompts.close_late(prompts, [%{id: "ask:12", kind: "ask", agent: "app-unit"}])
+      #=> :ok
+  """
+  @spec close_late(GenServer.server(), [map], keyword) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def close_late(prompts, closed, opts \\ []), do: call(prompts, {:close_late, closed}, opts)
+
+  defp late_closes(s, prompts) do
+    answers = answers(s, prompts)
+
+    for p <- prompts,
+        rows = answers[p.id] || [],
+        taken(rows) == nil and settling(rows) == nil,
+        do: close(s, p, true)
+
+    :ok
+  end
+
+  # The newest `opened` facts of this host before the cursor, not newer than `mark`, and of one
+  # agent when `agent` names it (the fact's target, F-270), as prompts: `n` covers a page whatever
+  # of them is open now.
+  defp opened_facts(s, n, before, agent, mark) do
+    args = ["prompts:" <> s.host] ++ List.wrap(before) ++ List.wrap(agent) ++ [mark]
     cursor = if before, do: " AND id < ?2", else: ""
-    target = if agent, do: " AND target = ?#{length(args)}", else: ""
-    where = "actor = ?1 AND act = 'opened'#{cursor}#{target} ORDER BY id DESC LIMIT #{n}"
+    target = if agent, do: " AND target = ?#{length(args) - 1}", else: ""
+    marked = " AND id <= ?#{length(args)}"
+    where = "actor = ?1 AND act = 'opened'#{cursor}#{target}#{marked} ORDER BY id DESC LIMIT #{n}"
 
     for row <- Store.select(s.adb, "acts", Acts.Table.columns(), where, args),
         d = decode(row.detail),
@@ -1242,11 +1268,22 @@ defmodule CodingAgentFramework.Prompts do
   defp parent_text(%{text: text}), do: text
 
   @doc """
+  `list/1`'s prompts that `filter` keeps, as `read/3` answers them.
+  """
+  @spec look(map, keyword) :: {:ok, [prompt]}
+  def look(s, filter),
+    do: with({:ok, all} <- list(s), do: {:ok, filtered(all, filter, Agents.rows(s.agents))})
+
+  @doc false
+  def tool_input_bound, do: @tool_input_bound
+
+  @doc """
   Every prompt open now, as one function of its owners' rows (the module doc's table): the
   `Intake` holds, the agent rows of `Sessions` and the asks of `Mailbox`, and a prompt the inbox
   knows (its last read listed it, or its start found its answer row open, F-297) that left its
   owner while its answer's row is open, `answering` (F-295). `s` is
-  the process's state; answers `{:ok, prompts}`. Every owner's rows are read from its file,
+  the process's state, or a reader's handles, which know a prompt by its open answer row
+  (`Prompts.Reader`, F-785); answers `{:ok, prompts}`. Every owner's rows are read from its file,
   `Mailbox`'s asks too (F-541), so a read never waits on an owner's process.
   """
   @spec list(map) :: {:ok, [prompt]}
@@ -1290,7 +1327,7 @@ defmodule CodingAgentFramework.Prompts do
 
   defp answering(s, prompts) do
     open = MapSet.new(prompts, & &1.id)
-    gone = for {id, p} <- s.seen, not MapSet.member?(open, id), do: p
+    gone = for {id, p} <- known(s), not MapSet.member?(open, id), do: p
     answers = answers(s, gone)
 
     for p <- gone,
@@ -1298,6 +1335,26 @@ defmodule CodingAgentFramework.Prompts do
         taken(rows) == nil and settling(rows) != nil,
         do: %{p | status: "answering"}
   end
+
+  # The prompts that may be answering: the inbox's, those it knows; a reader's, which knows
+  # nothing, those whose answer's row the ledger has open now, read after the owners' rows
+  # (`Inbox.tla`'s Look and View, F-785). Each is as its `opened` fact asked it, as `rebuild/1`'s.
+  defp known(%{seen: :ledger} = s) do
+    prompt = "CASE WHEN json_valid(a.detail) THEN json_extract(a.detail, '$.prompt') END"
+
+    sql = """
+    SELECT o.detail FROM acts a JOIN acts o ON o.target = a.target AND o.state = ?1 || #{prompt}
+    WHERE a.act = 'answer' AND a.status IN ('claimed', 'acted')
+    """
+
+    for [detail] <- Store.query(s.adb, sql, ["opened:#{s.host}:"]),
+        d = decode(detail),
+        is_binary(d["prompt"]),
+        into: %{},
+        do: {d["prompt"], Map.merge(asked(d), %{status: "answering", hidden: nil})}
+  end
+
+  defp known(s), do: s.seen
 
   # Each prompt's hidden mark (F-254): its latest `hide` or `unhide` fact in `Acts`, by id, nil
   # for none or an `unhide`. Read only for the prompts open now, so a closed one's is ignored.

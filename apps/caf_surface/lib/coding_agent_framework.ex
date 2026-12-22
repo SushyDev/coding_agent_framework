@@ -1077,7 +1077,7 @@ defmodule CodingAgentFramework do
   @spec prompts(String.t(), keyword) ::
           {:ok, [Prompts.prompt()]} | {:refused, term} | {:unknown, term}
   def prompts(instance, filter \\ []) do
-    with {:ok, prompts} <- part(instance, :prompts), do: Prompts.read(prompts, filter)
+    with {:ok, prompts} <- part(instance, :prompts_reader), do: Prompts.read(prompts, filter)
   end
 
   @doc """
@@ -1177,7 +1177,7 @@ defmodule CodingAgentFramework do
   """
   @spec answered(String.t(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def answered(instance, filter \\ []) do
-    with {:ok, prompts} <- part(instance, :prompts), do: Prompts.answered(prompts, filter)
+    with {:ok, prompts} <- part(instance, :prompts_reader), do: Prompts.answered(prompts, filter)
   end
 
   @doc """
@@ -2283,6 +2283,17 @@ defmodule CodingAgentFramework do
              notify: notify,
              name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
            }
+         end},
+        # After `Prompts`, whose late closes it asks for: the panel's reads run here, each on
+        # read-only handles of its own, so a slow page holds no answer (F-785).
+        {:prompts_reader,
+         fn pid ->
+           paths = ~w(intake sessions mailbox refusals watch logins stream delegates mains acts)
+           name = {:via, Elixir.Registry, {names(c.instance), :prompts_reader}}
+
+           {Prompts.Reader,
+            [prompts: pid.(:prompts), host: host, intake: pid.(:intake), name: name] ++
+              for(k <- paths, do: {String.to_existing_atom(k <> "_db"), db})}
          end},
         # After `Mains`, whose resume it makes: the healer of an absent main (F-183). A restart
         # of `Mains` restarts it, so the pid it holds is the live one.
