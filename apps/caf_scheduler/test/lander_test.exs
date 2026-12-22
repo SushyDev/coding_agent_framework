@@ -381,7 +381,7 @@ defmodule CodingAgentFramework.LanderTest do
     s = start_supervised!({Scheduler, opts})
     {p1, {:ok, {:granted, %{lease: lease}}}} = asker(s, lander("b1"))
     assert {:ok, {:queued, _}} = Scheduler.request(s, lander("b2"))
-    {:ok, lock} = Store.hold(ctx.opts[:db])
+    {:ok, lock} = await(fn -> Store.hold(ctx.opts[:db]) end, scaled(10_000))
 
     log =
       capture_log(fn ->
@@ -409,14 +409,15 @@ defmodule CodingAgentFramework.LanderTest do
   end
 
   # F-810, `Skip.owe/4`: a waiting caller's DOWN comes once. It meets the held lock, so it is
-  # owed with its entry still queued; once the lock is gone, `:tick` sends it again, and its
-  # refusal is written once.
-  test "a waiting caller's DOWN that meets a busy store is owed, then its refusal is written",
+  # owed with its entry still queued. While it is owed, p1's lease frees: the serve refuses p2
+  # `caller_gone` (`expire_gone`) and never grants it. The repaid DOWN at `:tick` finds no entry,
+  # so the refusal is written once.
+  test "a waiting caller's DOWN that meets a busy store is owed, and its caller never granted",
        ctx do
-    s = start_supervised!({Scheduler, Keyword.put(ctx.opts, :interval, 50)})
-    held(s, "p1")
+    s = start_supervised!({Scheduler, Keyword.put(ctx.opts, :interval, 60_000)})
+    p1 = held(s, "p1")
     {pid, {:queued, _}} = asker(s, plain("p2"))
-    {:ok, lock} = Store.hold(ctx.opts[:db])
+    {:ok, lock} = await(fn -> Store.hold(ctx.opts[:db]) end, scaled(10_000))
 
     capture_log(fn ->
       leave(pid)
@@ -424,10 +425,26 @@ defmodule CodingAgentFramework.LanderTest do
     end)
 
     :ok = Store.let_go(lock)
+    ended(ctx, s, "p1", p1)
+    assert {:ok, [_]} = owed(s)
+    refused = [%{outcome: "refused", reason: "caller_gone"}]
+
+    assert ^refused =
+             for(
+               r <- Scheduler.leases(s),
+               r.request_id == "p2",
+               do: Map.take(r, [:outcome, :reason])
+             )
+
+    send(s, :tick)
     assert {:ok, []} = await(fn -> if owed(s) == [], do: {:ok, []} end, scaled(10_000))
 
-    assert [%{outcome: "refused", reason: "caller_gone"}] =
-             for(r <- Scheduler.leases(s), r.request_id == "p2", do: r)
+    assert ^refused =
+             for(
+               r <- Scheduler.leases(s),
+               r.request_id == "p2",
+               do: Map.take(r, [:outcome, :reason])
+             )
   end
 
   defp lease_row(s, id, opts),

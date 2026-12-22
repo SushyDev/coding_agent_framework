@@ -722,7 +722,7 @@ defmodule CodingAgentFramework.MailboxTest do
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
     wait = caller(m, key, 10_000)
     assert_receive {:took, {:ok, %{id: ^id}}}, 5_000
-    {:ok, lock} = CodingAgentFramework.Store.hold(ctx.mopts[:db])
+    {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.mopts[:db]) end, scaled(10_000))
 
     send(wait.pid, {:settle, :written})
     assert {:unknown, :store_busy} = Task.await(wait, scaled(10_000))

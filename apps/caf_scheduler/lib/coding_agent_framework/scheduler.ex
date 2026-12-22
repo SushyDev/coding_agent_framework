@@ -1074,7 +1074,7 @@ defmodule CodingAgentFramework.Scheduler do
   def handle_info({:deadline, seq} = deadline, s) do
     case Enum.find(s.entries, &(&1.seq == seq)) do
       nil -> {:noreply, repaid(s, deadline)}
-      e -> {:noreply, s |> owing(deadline, &expire(&1, e)) |> served()}
+      e -> {:noreply, s |> owing(deadline, &expire(&1, e)) |> served(deadline)}
     end
   end
 
@@ -1084,7 +1084,7 @@ defmodule CodingAgentFramework.Scheduler do
     case {Enum.find(s.entries, &(&1.ref == ref)), Enum.find(s.landers, &(elem(&1, 1).ref == ref))} do
       {nil, nil} -> {:noreply, repaid(s, down)}
       {nil, {id, _}} -> {:noreply, holder_died(s, id)}
-      {e, _} -> {:noreply, s |> owing(down, &died(&1, e)) |> served()}
+      {e, _} -> {:noreply, s |> owing(down, &died(&1, e)) |> served(down)}
     end
   end
 
@@ -1990,7 +1990,9 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  defp served(s), do: Skip.tick(__MODULE__, s, &serve/1)
+  # The serve after an owed message waits for its repay, so one message meets a held store once.
+  defp served(s, message),
+    do: if(message in Skip.owed(s), do: s, else: Skip.tick(__MODULE__, s, &serve/1))
 
   defp owing(s, message, work), do: Skip.owe(__MODULE__, s, message, work)
 
