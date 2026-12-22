@@ -155,6 +155,8 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
     moving = start_supervised!({PaneWatch, tmux: ctx.server, locate: locate}, id: :moving)
     assert {:ok, _} = PaneWatch.watch(moving, "alpha")
+    # The first read has seen the screen with no reply, so the next text is a new one.
+    assert_receive %{event: "pane.activity", state: :working}, 5_000
     show(ctx, running([@mark <> "First"]))
     assert_receive %{event: "pane.partial", turn: "u1", seq: 1, text: "First"}, 5_000
 
