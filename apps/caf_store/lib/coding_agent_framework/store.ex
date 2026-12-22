@@ -506,8 +506,11 @@ defmodule CodingAgentFramework.Store do
   as nil, an atom as its name, and anything else as canonical JSON, with a tuple as an array, an
   atom inside as its name (`true`, `false` and `nil` as JSON's), and a map's keys sorted, so
   equal terms give equal text. Never `inspect` text, except for a pid, a reference, a port or a
-  function, which have no other: they name a process, not data.
+  function, which have no other: they name a process, not data; and a struct that is not a
+  time (F-771), whose inspect hides what the struct hides. A time is its ISO text.
 
+      iex> CodingAgentFramework.Store.text(%{at: ~D[2026-12-22]})
+      ~s({"at":"2026-12-22"})
       iex> CodingAgentFramework.Store.text(:repeating)
       "repeating"
       iex> CodingAgentFramework.Store.text({:sample_too_old, 31_001})
@@ -527,6 +530,13 @@ defmodule CodingAgentFramework.Store do
   defp json(v) when is_atom(v), do: JSON.encode!(Atom.to_string(v))
   defp json(v) when is_tuple(v), do: json(Tuple.to_list(v))
   defp json(v) when is_list(v), do: "[" <> Enum.map_join(v, ",", &json/1) <> "]"
+
+  # A struct is no map to walk (F-771): a time is its ISO text, any other its inspect, which
+  # hides what the struct hides (`Logins.Secret`), as `MCP.json/1` does.
+  defp json(%time{} = v) when time in [DateTime, NaiveDateTime, Date, Time, Duration],
+    do: JSON.encode!(time.to_iso8601(v))
+
+  defp json(%_{} = v), do: JSON.encode!(inspect(v))
 
   defp json(%{} = v) do
     pairs = v |> Enum.map(fn {k, x} -> {key(k), json(x)} end) |> Enum.sort()

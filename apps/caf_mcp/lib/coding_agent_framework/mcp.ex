@@ -1416,17 +1416,62 @@ defmodule CodingAgentFramework.MCP do
   @spec instructions() :: String.t()
   def instructions, do: @answer_rule <> "\n\n" <> @push_rule
 
-  @doc "An outcome as JSON data: atoms as strings, tuples as lists."
+  @doc """
+  An outcome as JSON data, for every term (F-771), so an act that was done is never answered
+  with an error the agent may take as "not done". `JSON.encode!/1` takes what it answers.
+
+  - Atoms are strings and tuples lists; `{:ok, v}`, `{:refused, v}` and `{:unknown, v}` are
+    objects of one key.
+  - A time (`DateTime`, `NaiveDateTime`, `Date`, `Time`, `Duration`) is its ISO text. Any other
+    struct is its `inspect`, not its fields: a struct that holds a secret hides it in inspect
+    (`Logins.Secret`), and its fields would not.
+  - A binary that is not UTF-8 has each bad byte as U+FFFD; a bitstring, a pid, a reference, a
+    port and a function are their `inspect`. An improper list's tail is its last item.
+  - A map's keys are strings: an atom's or a number's text, any other key's JSON. Keys that
+    become one string are each kept: a string key first, then the others in term order, each
+    with ` (2)`, ` (3)`, … added.
+
+      iex> CodingAgentFramework.MCP.json({:ok, %{at: ~D[2026-12-22], n: {1, :a}}})
+      %{"ok" => %{"at" => "2026-12-22", "n" => [1, "a"]}}
+      iex> CodingAgentFramework.MCP.json(%{:a => 1, "a" => 2})
+      %{"a" => 2, "a (2)" => 1}
+  """
   @spec json(term) :: term
   def json({:ok, v}), do: %{"ok" => json(v)}
   def json({:refused, v}), do: %{"refused" => json(v)}
   def json({:unknown, v}), do: %{"unknown" => json(v)}
-  def json(v) when is_boolean(v) or is_nil(v) or is_number(v) or is_binary(v), do: v
+  def json(v) when is_binary(v), do: String.replace_invalid(v)
+  def json(v) when is_boolean(v) or is_nil(v) or is_number(v), do: v
   def json(v) when is_atom(v), do: Atom.to_string(v)
   def json(v) when is_tuple(v), do: v |> Tuple.to_list() |> json()
-  def json(v) when is_list(v), do: Enum.map(v, &json/1)
-  def json(v) when is_map(v), do: Map.new(v, fn {k, x} -> {to_string(json(k)), json(x)} end)
+  def json(v) when is_list(v), do: items(v)
+
+  def json(%time{} = v) when time in [DateTime, NaiveDateTime, Date, Time, Duration],
+    do: time.to_iso8601(v)
+
+  def json(%_{} = v), do: inspect(v)
+  def json(v) when is_map(v), do: object(v)
   def json(v), do: inspect(v)
+
+  defp items([x | rest]), do: [json(x) | items(rest)]
+  defp items([]), do: []
+  defp items(tail), do: [json(tail)]
+
+  defp object(map) do
+    map
+    |> Enum.sort_by(fn {k, _} -> {not is_binary(k), k} end)
+    |> Enum.reduce(%{}, fn {k, x}, kept -> Map.put(kept, free(kept, key(k), 1), json(x)) end)
+  end
+
+  defp key(k) when is_binary(k), do: json(k)
+  defp key(k) when is_atom(k), do: Atom.to_string(k)
+  defp key(k) when is_number(k), do: to_string(k)
+  defp key(k), do: JSON.encode!(json(k))
+
+  defp free(kept, key, n) do
+    candidate = if n == 1, do: key, else: "#{key} (#{n})"
+    if Map.has_key?(kept, candidate), do: free(kept, key, n + 1), else: candidate
+  end
 
   defp act(ctx, caller, _id, "message", %{"to" => to, "text" => text} = args)
        when is_binary(to) and is_binary(text) do
