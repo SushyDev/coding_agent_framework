@@ -4,8 +4,9 @@ defmodule Mix.Tasks.Caf.Deps do
   @moduledoc """
   Fails when an app's code names a module of an umbrella app it does not declare directly, or
   when an app declares an umbrella app its code (or, for an `only: :test` entry, its tests) never
-  names. Hex packages are not checked. `CodingAgentFramework.DepsGate` decides; this task gathers
-  and prints.
+  names. Hex packages are not checked. It also fails when a module is defined in two places, or
+  when a test file defines a module in a namespace that code builds names in, since one VM loads
+  every app's tests. `CodingAgentFramework.DepsGate` decides; this task gathers and prints.
 
   Run it from the umbrella root, in the test env, so that `caf_test` and its own code compile:
 
@@ -13,7 +14,9 @@ defmodule Mix.Tasks.Caf.Deps do
 
   What the code names comes from each app's compile manifest, the data `mix xref` reads, for
   sources outside `test/`. What the tests name, `test/support/` included, comes from reading
-  `test/**/*.{ex,exs}` with `DepsGate.names_in/1`; nothing in them runs.
+  `test/**/*.{ex,exs}` with `DepsGate.names_in/1`; nothing in them runs. What the test files
+  define comes from `test/**/*.exs` (`DepsGate.defined_in/1`), and the namespaces code builds
+  names in from `lib/**/*.ex` (`DepsGate.concat_bases/1`).
   """
 
   use Mix.Task
@@ -54,22 +57,40 @@ defmodule Mix.Tasks.Caf.Deps do
             uniq: true,
             do: module
 
+      test_files = for file <- Path.wildcard("test/**/*.{ex,exs}"), do: {file, quoted(file)}
+
       tests =
-        for file <- Path.wildcard("test/**/*.{ex,exs}"),
-            module <-
-              file |> File.read!() |> Code.string_to_quoted!(file: file) |> DepsGate.names_in(),
+        for {_file, quoted} <- test_files,
+            module <- DepsGate.names_in(quoted),
             uniq: true,
             do: module
+
+      # A `test/support/` module is in the manifest's modules already.
+      defined =
+        for {file, quoted} <- test_files,
+            String.ends_with?(file, ".exs"),
+            module <- DepsGate.defined_in(quoted),
+            do: {module, Path.join(path, file)}
+
+      resolved =
+        for file <- Path.wildcard("lib/**/*.ex"),
+            base <- DepsGate.concat_bases(quoted(file)),
+            uniq: true,
+            do: base
 
       %{
         app: app,
         deps: umbrella_deps(Mix.Project.config()[:deps]),
         modules: Map.keys(modules),
         code: code,
-        tests: tests
+        tests: tests,
+        defined: defined,
+        resolved: resolved
       }
     end)
   end
+
+  defp quoted(file), do: file |> File.read!() |> Code.string_to_quoted!(file: file)
 
   # A manifest's source entry is a Mix.Compilers.Elixir `source` record; a reference of any
   # kind (compile, export, runtime) is a use.
@@ -97,4 +118,14 @@ defmodule Mix.Tasks.Caf.Deps do
 
   defp describe({:unused, app, dep, :test}),
     do: "#{app}: declares #{dep} only: :test, and its tests name no module of it"
+
+  defp describe({:twice, module, where}),
+    do:
+      "#{inspect(module)} is defined in #{Enum.map_join(where, " and in ", &to_string/1)}; " <>
+        "one test VM loads them all, and one of them is lost"
+
+  defp describe({:resolved_by_name, file, module, namespace}),
+    do:
+      "#{file} defines #{inspect(module)} in #{inspect(namespace)}, whose names code builds " <>
+        "at run time; define it in test/support of the app that owns #{inspect(namespace)}"
 end
