@@ -140,7 +140,7 @@ defmodule CodingAgentFramework.Cli.LoginTest do
   # happen, which is what these tests measure.
   defp observe(check, ms) do
     held = fn -> if check.(), do: {:ok, true}, else: {:not_yet, nil} end
-    match?({:ok, _}, TestHost.await(held, ms))
+    match?({:ok, _}, TestHost.await_or_timeout(held, ms))
   end
 
   defp keys!(ctx, keys) do

@@ -922,7 +922,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     swap = &(&1.text == "Service site now serves #{second}." or &1.text =~ "swap to #{second}")
 
     rows =
-      case await(notices, &Enum.any?(&1, swap), scaled(20_000)) do
+      case await_or_timeout(notices, &Enum.any?(&1, swap), scaled(20_000)) do
         {:ok, rows} ->
           rows
 

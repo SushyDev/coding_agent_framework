@@ -250,7 +250,7 @@ defmodule CodingAgentFramework.RealCase do
   def await!(ctx, what, check, ms, agent \\ nil) do
     agent = agent || ctx.main
 
-    case TestHost.await(check, ms) do
+    case TestHost.await_or_timeout(check, ms) do
       {:ok, value} ->
         value
 
@@ -267,7 +267,10 @@ defmodule CodingAgentFramework.RealCase do
   read: for what may come or may not (a startup dialog in a folder the account trusts already).
   """
   def await_some(read, ms) do
-    case TestHost.await(fn -> if (r = read.()) != [], do: {:ok, r}, else: {:not_yet, r} end, ms) do
+    case TestHost.await_or_timeout(
+           fn -> if (r = read.()) != [], do: {:ok, r}, else: {:not_yet, r} end,
+           ms
+         ) do
       {:ok, r} -> r
       _ -> read.()
     end

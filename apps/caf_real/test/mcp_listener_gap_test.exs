@@ -285,7 +285,7 @@ defmodule CodingAgentFramework.Real.MCPListenerGapTest do
     Enum.find_value(1..3, fn _ ->
       keys(ctx, {:keys, ["Escape"]})
 
-      case TestHost.await(
+      case TestHost.await_or_timeout(
              fn ->
                case agent(ctx, ctx.main) do
                  %{state: "idle"} = a ->

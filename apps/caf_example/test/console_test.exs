@@ -511,7 +511,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
     # Runs `act` until the output shows `text`, for at most `bound` ms.
     see_within = fn act, text, bound ->
-      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, bound) do
+      case await_or_timeout(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, bound) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end

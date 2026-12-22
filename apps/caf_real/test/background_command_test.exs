@@ -78,7 +78,7 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
       {ms, answer} = :timer.tc(fn -> answer(ctx, request.id, "allow") end, :millisecond)
 
       told =
-        TestHost.await(
+        TestHost.await_or_timeout(
           fn ->
             case Enum.filter(delivered(ctx, name, "prompt"), &(&1.text =~ request.id)) do
               [] -> {:not_yet, nil}
