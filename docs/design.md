@@ -3474,6 +3474,20 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   whose git fails a step refuses the sync: no run starts in a copy whose head and index are not
   its sync's (`Copy.tla`, StartsOnCheckout). An index git cannot write as a tree, as in a merge
   with conflicts, refuses the sync (`{:index, status, output}`).
+  After the rsync, the sync checks the copy against the worktree's tree (F-740, `CopyVerify.tla`,
+  StartsOnItsTree): rsync takes a file of the same size and time as sent, and a process on the
+  host may change the copy. The workstation writes the worktree's tracked files, as they are
+  now, as a tree from a copy of its index. A fourth host side, under the copy's lock, writes the
+  copy's tracked files as a tree from an index of the check's own in the copy's `.git`, whose
+  stat data spares a hash of each file unchanged since the last check. So, as `git status`, it
+  takes a file whose stat data is unchanged as unchanged: a file rewritten in place, its size
+  and time put back, in the second of the last check, passes. Equal trees answer the
+  sync ok; trees that differ refuse it, `{:copy_differs, paths}` with at most 50 paths, and its
+  host side has exited, so the turn goes back at once. A file edited in the worktree after the
+  rsync read it differs too. The check shares the sync's timeout; a cut check is a cut sync.
+  Untracked files are sent and not checked. Nothing on the host but the framework is assumed to
+  write the copy between the check and the start: a job of an earlier run still running there
+  may, as "a later run's sync" above may under it.
   A sync has a bound, its `:sync_timeout` (60 s by default). A copy with no sync completed on
   its host, the same new copy as an eviction's (no last use, `Copies.first?/2`), has a longer
   one, `:first_sync_timeout`, since its push sends every object and its rsync every file
@@ -7094,6 +7108,13 @@ a step's outputs that the tree does not hold) and `StepsUnderTurn`; properties `
 `TurnsGoBack`. Its breaks: `StartBeforeSetup`, `MarkOnFailure`, `KeepOldMarker` (a failure
 keeps an older marker, so a key changed back skips a step that broke) and `WorkstationDigest`
 (the digest read from the workstation, which may differ from the synced tree).
+
+`CopyVerify.tla` (F-740) models the check after a sync's rsync: two runs of one copy, an edit
+of the worktree and an rsync that ends 0 with a tracked path wrong at any step, and drops that
+cut the rsync or the check, whose cut keeps the turn until its host side can no longer take the
+lock. Invariants: `StartsOnItsTree` (a job starts only on a copy holding the tree its sync
+answered for) and `OneWriter`; properties `RunsEnd` and `TurnsGoBack`. Its breaks: `NoCheck`
+(a run starts once its rsync answered 0) and `CutAsEqual` (a cut check read as equal).
 
 `Evict.tla` (F-667) models a copy's removal racing runs, syncs and a seed. Three copies of one
 project share a host; runs take turns, lock copies, sync, seed from a synced sibling (F-662)

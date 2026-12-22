@@ -39,6 +39,10 @@ defmodule CodingAgentFramework.CopiesTest do
     if [ -e "#{dir}/cut-at" ]; then
       case "$*" in *"$(#{program!(:cat)} "#{dir}/cut-at")"*) exit 255 ;; esac
     fi
+    # A process on the host that changes the copy after its rsync, before its check (F-740).
+    if [ -e "#{dir}/before-check" ]; then
+      case "$*" in *caf-check*) #{sh} "#{dir}/before-check" ;; esac
+    fi
     if [ -e "#{dir}/cut" ]; then
       #{sh} -c "$*" </dev/null >/dev/null 2>&1 &
       : > "#{dir}/ssh-pids/$!"
@@ -158,6 +162,28 @@ defmodule CodingAgentFramework.CopiesTest do
 
       assert {:ok, :taken} = Copies.take(c.copies, copy, "r2")
       assert {:ok, _} = sync(c, copy, "r2")
+      assert File.read!(Path.join(path, "a.txt")) == "six\n"
+    end
+  end
+
+  for reach <- [:local, :remote] do
+    test "StartsOnItsTree: the #{reach} copy's check sees an edit made as its entry was written",
+         c do
+      copy = c[unquote(reach)]
+      file = Path.join(c.wt, "a.txt")
+      # The file, its entry and the index are of one past second, and git reads no change time,
+      # so only the index's own time tells git to hash the file again (F-740, new-7).
+      past = System.os_time(:second) - 100
+      c.git.(["config", "core.trustctime", "false"])
+      File.touch!(file, past)
+      c.git.(["add", "a.txt"])
+      File.touch!(Path.join(c.wt, ".git/index"), past)
+      File.write!(file, "six\n")
+      File.touch!(file, past)
+
+      assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
+      assert {:ok, _} = sync(c, copy, "r1")
+      {:ok, {path, _}} = Copies.tree(copy)
       assert File.read!(Path.join(path, "a.txt")) == "six\n"
     end
   end
@@ -346,6 +372,74 @@ defmodule CodingAgentFramework.CopiesTest do
     commit(c, "removed")
     synced(c, c.remote, "r3")
     assert assert_checkout(c, c.remote) == ""
+  end
+
+  # The sync's check (F-740, CopyVerify.tla's StartsOnItsTree). A refused check frees the turn
+  # at once: its host side has exited.
+  defp refused_differs(c, copy, run) do
+    assert {:ok, :taken} = Copies.take(c.copies, copy, run)
+    assert {:refused, {:sync, {:copy_differs, paths}}} = sync(c, copy, run)
+    assert {:ok, :taken} = Copies.take(c.copies, copy, run <> "-next")
+    assert {:ok, :given} = Copies.give_back(c.copies, copy, run <> "-next")
+    paths
+  end
+
+  test "StartsOnItsTree: a file whose content rsync's quick check skips refuses the sync", c do
+    for copy <- [c.local, c.remote] do
+      synced(c, copy, "r1")
+      {:ok, {path, _}} = Copies.tree(copy)
+      # The same size and, from the worktree's file, the same time to the nanosecond: rsync
+      # takes the file as sent, and only its content tells it apart. It is a new file renamed
+      # over the old: the check, as `git status`, takes a file whose stat data is unchanged as
+      # unchanged, and git compares the change time only to the second (F-740, new-6).
+      new = Path.join(path, "a.txt.new")
+      File.write!(new, "two\n")
+      {_, 0} = System.cmd(program!(:rsync), ["-t", "--size-only", Path.join(c.wt, "a.txt"), new])
+      File.rename!(new, Path.join(path, "a.txt"))
+
+      assert refused_differs(c, copy, "r2") == ["a.txt"]
+      # It stays refused while the worktree's file is unchanged, and its next edit repairs it.
+      assert refused_differs(c, copy, "r3") == ["a.txt"]
+      File.write!(Path.join(c.wt, "a.txt"), "one\n")
+      synced(c, copy, "r4")
+      assert File.read!(Path.join(path, "a.txt")) == "one\n"
+    end
+  end
+
+  test "StartsOnItsTree: a tracked file removed on the host after the rsync refuses the sync",
+       c do
+    synced(c, c.remote, "r1")
+    {:ok, {path, _}} = Copies.tree(c.remote)
+    File.write!(Path.join(c.dir, "before-check"), ~s(rm -f "#{path}/lib/b.txt"\n))
+    assert refused_differs(c, c.remote, "r2") == ["lib/b.txt"]
+
+    # Its content changed there instead: named the same way.
+    File.write!(Path.join(c.dir, "before-check"), ~s(echo changed > "#{path}/a.txt"\n))
+    assert refused_differs(c, c.remote, "r3") == ["a.txt"]
+
+    # With nothing changing it, the next sync sends both back and its check passes.
+    File.rm!(Path.join(c.dir, "before-check"))
+    synced(c, c.remote, "r4")
+    assert File.read!(Path.join(path, "lib/b.txt")) == "b\n"
+    assert File.read!(Path.join(path, "a.txt")) == "one\n"
+  end
+
+  test "StartsOnItsTree: edits, staged, deleted, intent to add and untracked all pass", c do
+    File.write!(Path.join(c.wt, "a.txt"), "staged\n")
+    c.git.(["add", "a.txt"])
+    File.write!(Path.join(c.wt, "a.txt"), "staged, then edited\n")
+    File.rm!(Path.join(c.wt, "lib/b.txt"))
+    File.write!(Path.join(c.wt, "new.txt"), "intent\n")
+    c.git.(["add", "-N", "new.txt"])
+    File.write!(Path.join(c.wt, "loose.txt"), "untracked\n")
+
+    for copy <- [c.local, c.remote] do
+      synced(c, copy, "r1")
+      synced(c, copy, "r2")
+      {:ok, {path, _}} = Copies.tree(copy)
+      assert File.read!(Path.join(path, "a.txt")) == "staged, then edited\n"
+      assert File.read!(Path.join(path, "new.txt")) == "intent\n"
+    end
   end
 
   # rsync answers 24, "vanished", for a named path whose folder is missing, and a cut sync keeps

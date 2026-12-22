@@ -586,7 +586,9 @@ defmodule CodingAgentFramework.Jobs do
     * `Jobs`' start, whose sweep has not ended yet: `:sweeping`.
 
   `:final` for any other: a git or rsync step that failed with its own status (`{:sync, {:git,
-  step, status, out}}`, `{:sync, {:status, status, out}}`), a setup step that failed (`{:exit,
+  step, status, out}}`, `{:sync, {:status, status, out}}`), a copy whose check found tracked
+  files that are not the worktree's (`{:sync, {:copy_differs, paths}}`: a file rsync takes as
+  sent stays so until its worktree file changes), a setup step that failed (`{:exit,
   status, out}`), lacks a key file (`{:no_key, path}`) or ended without its verdict, as when it
   was killed (`{:status, status, out}`), the start's own steps (`{:host, …}`, `{:forward, …}`,
   `{:db, …}`), the worktree's own git (`{:index, …}`, `{:git, …}`), and a run that already
