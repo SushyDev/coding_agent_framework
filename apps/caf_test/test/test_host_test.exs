@@ -30,12 +30,37 @@ defmodule CodingAgentFramework.TestHostTest do
     assert {:ok, :wanted} = await(check, &(&1 == :wanted), 5_000)
   end
 
-  test "a wanted state never answered times out with the last answer" do
+  # F-769: a wait that passes its bound fails the test, so an answer the caller drops never
+  # passes a test with nothing checked.
+  test "a wanted state never answered fails the test with the bound and the last answer" do
     {check, _} = answering([{:ok, :wrong}])
-    assert {:timeout, {:ok, :wrong}} = await(check, &(&1 == :wanted), 50)
+
+    assert_raise ExUnit.AssertionError, ~r/not done within 50 ms.*\{:ok, :wrong\}/, fn ->
+      await(check, &(&1 == :wanted), 50)
+    end
 
     {check, _} = answering([{:ok, :wrong}, nil])
-    assert {:timeout, {:ok, :wrong}} = await(check, &(&1 == :wanted), 50)
+
+    assert_raise ExUnit.AssertionError, ~r/\{:ok, :wrong\}/, fn ->
+      await(check, &(&1 == :wanted), 50)
+    end
+  end
+
+  test "await_or_timeout answers the last answer at its bound, for what may not come" do
+    {check, _} = answering([{:ok, :wrong}])
+    assert {:timeout, {:ok, :wrong}} = await_or_timeout(check, &(&1 == :wanted), 50)
+    assert {:timeout, :not_yet} = await_or_timeout(fn -> :not_yet end, 50)
+    {check, _} = answering([:not_yet, {:ok, :came}])
+    assert {:ok, :came} = await_or_timeout(check, 5_000)
+  end
+
+  # F-769: `true` is never done, so a check answering it could only pass its bound.
+  test "a check that answers a bare true raises at once, and says what to answer" do
+    for wait <- [&await(&1, 5_000), &await_or_timeout(&1, 5_000)] do
+      assert_raise ArgumentError, ~r/answer \{:ok, value\} when done/, fn ->
+        wait.(fn -> true end)
+      end
+    end
   end
 
   test "with no wanted, the first {:ok, _} ends the wait, as the check's own contract" do
@@ -59,8 +84,9 @@ defmodule CodingAgentFramework.TestHostTest do
     assert {:ok, {:wanted, 3}} = await_cued(server, cue, check, &match?({:wanted, _}, &1))
     assert {:ok, {:wrong, 4}} = await_cued(server, cue, fn -> {:ok, {:wrong, 4}} end, 1_000)
 
-    assert {:timeout, {:ok, :wrong}} =
-             await_cued(server, cue, fn -> {:ok, :wrong} end, &(&1 == :wanted), 50)
+    assert_raise ExUnit.AssertionError, ~r/not done within 50 ms/, fn ->
+      await_cued(server, cue, fn -> {:ok, :wrong} end, &(&1 == :wanted), 50)
+    end
   end
 
   # F-342: the suite's timeout is ExUnit's 60 s grown by the factor the suite read, never less.

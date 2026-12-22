@@ -59,7 +59,7 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
 
     # Runs `act` until the output shows `text`.
     see = fn act, text ->
-      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, 30_000) do
+      case await_or_timeout(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, 30_000) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end
@@ -114,7 +114,7 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
     on_exit(fn -> Console.stop(caf) end)
 
     see = fn act, text, ms ->
-      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, ms) do
+      case await_or_timeout(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, ms) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end
@@ -168,7 +168,7 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
     on_exit(fn -> Console.stop(caf) end)
 
     see = fn act, text, ms ->
-      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, ms) do
+      case await_or_timeout(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, ms) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end

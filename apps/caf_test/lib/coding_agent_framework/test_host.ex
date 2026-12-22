@@ -290,12 +290,15 @@ defmodule CodingAgentFramework.TestHost do
   defp variable(name), do: "CAF_" <> String.upcase(Atom.to_string(name))
 
   @doc """
-  Calls `check` until it returns `{:ok, value}` for a `value` that `wanted` holds for, or
-  `timeout` ms pass. The event is what `check` reads (a file a stand-in writes, a process gone);
-  the pause between reads only spaces them. An `{:ok, value}` that `wanted` does not hold for is
-  a not-yet answer, so a part's read that answers `{:ok, state}` for every state can be the check
-  as it is, and only the wanted state ends the wait. Answers `{:ok, value}`, or
-  `{:timeout, last}` with the last answer that was not done.
+  Calls `check` until it returns `{:ok, value}` for a `value` that `wanted` holds for, and
+  answers that `{:ok, value}`. The event is what `check` reads (a file a stand-in writes, a
+  process gone); the pause between reads only spaces them. An `{:ok, value}` that `wanted` does
+  not hold for is a not-yet answer, so a part's read that answers `{:ok, state}` for every state
+  can be the check as it is, and only the wanted state ends the wait.
+
+  When `timeout` ms pass first, the test fails with the bound and the check's last answer that
+  was not done. A dropped answer then never hides a wait that ended at its bound (F-769). For
+  what may come or may not, `await_or_timeout/3` answers `{:timeout, last}` instead.
 
   With no `timeout`, the bound is `scaled(5_000)`: what a check reads (a process, tmux, a file)
   is work a loaded host slows, so the default grows with the load the suite read (F-421). A
@@ -314,16 +317,49 @@ defmodule CodingAgentFramework.TestHost do
       `{:ok, row}` for a row in any state.
 
   Write `other -> {:not_yet, other}` (with an `else` for a `with`), or keep the read as it is
-  and give `wanted`.
+  and give `wanted`. A check that answers a bare `true` raises `ArgumentError`: `true` is never
+  done, so such a wait could only pass its bound (F-769).
 
-      await(fn -> Holder.state(holder, "alpha") end, &(&1 == :stale))
-      await(fn -> Delegates.fix_state(d, "app-main", "app-unit-one") end, &match?(%{held: [_]}, &1), 20_000)
+      {:ok, :stale} = await(fn -> Holder.state(holder, "alpha") end, &(&1 == :stale))
+      {:ok, _} = await(fn -> Delegates.fix_state(d, "app-main", "app-unit-one") end, &match?(%{held: [_]}, &1), 20_000)
   """
   def await(check), do: await(check, &done/1, scaled(5_000))
   def await(check, timeout) when is_integer(timeout), do: await(check, &done/1, timeout)
   def await(check, wanted) when is_function(wanted, 1), do: await(check, wanted, scaled(5_000))
 
   def await(check, wanted, timeout) when is_function(wanted, 1) and is_integer(timeout) do
+    case await_or_timeout(check, wanted, timeout) do
+      {:ok, _} = ok ->
+        ok
+
+      {:timeout, last} ->
+        ExUnit.Assertions.flunk(
+          "not done within #{timeout} ms; the check's last answer: #{inspect(last, limit: 20)}"
+        )
+    end
+  end
+
+  @doc """
+  `await/3` for what may come or may not: answers `{:ok, value}`, or `{:timeout, last}` with the
+  check's last answer that was not done once `timeout` ms pass, and the caller decides. A
+  cleanup that must go on past a slow end waits so too. A check that answers a bare `true`
+  raises `ArgumentError`, as in `await/3`.
+
+      case await_or_timeout(fn -> if File.exists?(path), do: {:ok, path}, else: {:not_yet, nil} end, 1_000) do
+        {:ok, _} -> :came
+        {:timeout, _} -> :did_not
+      end
+  """
+  def await_or_timeout(check), do: await_or_timeout(check, &done/1, scaled(5_000))
+
+  def await_or_timeout(check, timeout) when is_integer(timeout),
+    do: await_or_timeout(check, &done/1, timeout)
+
+  def await_or_timeout(check, wanted) when is_function(wanted, 1),
+    do: await_or_timeout(check, wanted, scaled(5_000))
+
+  def await_or_timeout(check, wanted, timeout)
+      when is_function(wanted, 1) and is_integer(timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
     await(check, wanted, deadline, nil)
   end
@@ -332,6 +368,14 @@ defmodule CodingAgentFramework.TestHost do
     case check.() do
       {:ok, value} = ok ->
         if wanted.(value), do: ok, else: again(check, wanted, deadline, ok)
+
+      # A bare `true` is never done, so the wait would pass its whole bound and answer
+      # `{:timeout, true}`, which a test that drops the answer reads as a pass (F-769).
+      true ->
+        raise ArgumentError,
+              "an await check answered true; answer {:ok, value} when done and anything " <>
+                "else, such as {:not_yet, value}, when not: fn -> if done?(), do: {:ok, :done}, " <>
+                "else: {:not_yet, :waiting} end"
 
       other ->
         again(check, wanted, deadline, other || last)
@@ -357,12 +401,12 @@ defmodule CodingAgentFramework.TestHost do
   `check`. A real host's sampler cues at each read, so a settle that decided nothing at one cue
   (a read that failed under load) is taken again at the next; one cue sent once and then waited
   on for the whole `timeout` is not what a host does. The wait on `server` ends at the same
-  deadline, so the answer is `{:ok, value}`, or `{:timeout, last}` once `timeout` ms have
-  passed, as `await/3` answers. `wanted` and the default `timeout`, `scaled(5_000)`, are as in
+  deadline, so the answer is `{:ok, value}`, and the test fails once `timeout` ms have passed,
+  as with `await/3`. `wanted` and the default `timeout`, `scaled(5_000)`, are as in
   `await/3`: an `{:ok, value}` `wanted` does not hold for is not done.
 
-      await_cued(sessions, fn -> Sessions.cue(sessions, cue) end, fn -> row_if_stopped() end, 10_000)
-      await_cued(sessions, cue, fn -> Holder.state(h, "alpha") end, &(&1 == :stale), 10_000)
+      {:ok, row} = await_cued(sessions, fn -> Sessions.cue(sessions, cue) end, fn -> row_if_stopped() end, 10_000)
+      {:ok, :stale} = await_cued(sessions, cue, fn -> Holder.state(h, "alpha") end, &(&1 == :stale), 10_000)
   """
   def await_cued(server, cue, check),
     do: await_cued(server, cue, check, &done/1, scaled(5_000))
@@ -481,10 +525,10 @@ defmodule CodingAgentFramework.TestHost do
   the text the wait is for: a string the file contains, or a regex it matches (for a line whose
   words the test does not know, such as a pid). A file that holds other text, however long, is
   not done yet. Answers `{:ok, text}` with the whole file, so a caller that means the file is
-  exactly that text says so in its match; or `{:timeout, last}` with the last read. The default
-  `timeout` is `scaled(5_000)`, as `await/1`'s is.
+  exactly that text says so in its match. Once `timeout` ms pass, the test fails with the last
+  read, as with `await/3`. The default `timeout` is `scaled(5_000)`, as `await/1`'s is.
 
-      read_when(out, "begun\\n", scaled(2_000))
+      {:ok, _} = read_when(out, "begun\\n", scaled(2_000))
       {:ok, "yes\\n"} = read_when(out, "yes\\n")
       {:ok, text} = read_when(pid_file, ~r/\\A\\d+\\n/)
   """
@@ -585,9 +629,9 @@ defmodule CodingAgentFramework.TestHost do
 
     for signal <- ["-CONT", "-TERM"], pid <- live, do: kill(pid, signal)
 
-    with {:timeout, _} <- await(fn -> all_gone(live) end, wait) do
+    with {:timeout, _} <- await_or_timeout(fn -> all_gone(live) end, wait) do
       for pid <- live, not gone?(pid), do: kill(pid, "-KILL")
-      await(fn -> all_gone(live) end, wait)
+      await_or_timeout(fn -> all_gone(live) end, wait)
     end
 
     live

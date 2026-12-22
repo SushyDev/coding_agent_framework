@@ -40,7 +40,7 @@ defmodule CodingAgentFramework.Real.QuestionMenuTest do
         # The screen is recorded whether the footer F-230 reads comes or not, so a dialog drawn
         # otherwise is captured too.
         shown =
-          TestHost.await(
+          TestHost.await_or_timeout(
             fn ->
               allow_all(ctx, ctx.main)
 

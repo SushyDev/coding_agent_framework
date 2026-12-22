@@ -709,7 +709,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     {:ok, _} =
       await(fn ->
         with {:ok, %{text: text}} <- Tmux.capture(ctx.server, pane, "alpha"),
-             false <- String.contains?(text, title),
+             {:drawn, false} <- {:drawn, String.contains?(text, title)},
              do: {:ok, :garbled}
       end)
 
