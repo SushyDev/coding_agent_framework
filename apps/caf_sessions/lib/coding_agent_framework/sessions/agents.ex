@@ -318,7 +318,9 @@ defmodule CodingAgentFramework.Sessions.Agents do
   is what its drain waits on, as the `Mover` last wrote it (F-690), or nil: `bound`, the
   drain's bound (wall-clock ms); `blockers`, each a map with `kind` (`background`, `turn`,
   `dialog`, `sending` or `call`) and what names it (a background command's `pid`, `command`
-  and `started_at`); `read_at`; and `escalated`, when the move told the agent and the operator.
+  and `started_at`; the `rows` going in, each its `id`, `from`, `kind`, `via` and `sent_at`; the
+  waiting calls' `keys`; or `unread`, one word, for what could not be read); `read_at`; and
+  `escalated`, when the move told the agent and the operator.
 
       iex> CodingAgentFramework.Sessions.Agents.move(%{move: "stopping", move_from: "a",
       ...>   move_to: "b", move_act: 3, move_deadline: 9, move_waits: ~s({"bound":5})})

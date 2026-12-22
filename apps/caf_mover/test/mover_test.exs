@@ -223,6 +223,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     assert {:ok, _} = move(ctx, "main")
     {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d0", "main", "report two")
+    assert {:ok, held_by} = await(fn -> held_by(ctx, "main") end, scaled(20_000))
 
     # StopWhileSending: the drain read row one sending, and nothing ended the old process until
     # it read no row sending, past the take bound that made row one due again.
@@ -231,6 +232,11 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{move: "draining"} = row(ctx, "main")
     assert alive?(main.pid)
     assert %{status: "queued", again: 1} = mrow(ctx, one)
+
+    # F-798: while the drain waited, the row named the message it waited on, without its text.
+    assert [%{"kind" => "sending", "ids" => [^one], "rows" => [waited]}] = held_by
+    assert %{"id" => ^one, "from" => "d0"} = waited
+    refute Map.has_key?(waited, "text")
 
     # Released, the move goes on.
     send(gate, {:drain_go, held})
@@ -367,7 +373,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{status: "running", account: "work"} = row
     assert row.pid == main.pid and alive?(main.pid)
     assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
-    assert why =~ "timeout"
+    # F-798: the reason names what the stop waited on, as data.
+    assert ["timeout", "stopping", [%{"kind" => "turn", "status" => "busy"}]] = JSON.decode!(why)
 
     # The other account refuses the resume: the act failed, and it resumes on its own account.
     MoverSetup.set_launch(ctx, fn row ->
@@ -396,6 +403,66 @@ defmodule CodingAgentFramework.MoverTest do
 
     assert why =~ "stranded"
     assert detail == ~s({"told":"ledger"})
+  end
+
+  # F-798, Move.tla's Cleared: a call of the session that waits for a delegate's report holds the
+  # drain. The row names it while the move waits, the act when it is given up. The wait ends with
+  # the process that serves it, so the next move goes.
+  test "a drain names the call it waits on, and goes on once its caller is gone", ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    key = Stream.uuid()
+    caller = spawn(fn -> Mailbox.await(ctx.mailbox, "main", key, 600_000) end)
+
+    held = fn -> if Mailbox.awaited(ctx.mailbox, "main") == {:ok, [key]}, do: {:ok, key} end
+    assert {:ok, _} = await(held, scaled(10_000))
+    call = fn -> held_by(ctx, "main") end
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, [%{"kind" => "call", "keys" => [^key]}]} = await(call, scaled(20_000))
+    assert %{move: "draining"} = row(ctx, "main")
+
+    Agent.update(ctx.clock, &(&1 + 120_000))
+    Mover.cue(mover(), %{topic: "registry:test:work", ids: []})
+    assert {:ok, %{account: "work"}} = row_when(ctx, "main", &(&1.move == nil))
+    assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
+    assert ["timeout", "draining", [%{"kind" => "call", "keys" => [^key]}]] = JSON.decode!(why)
+    assert alive?(main.pid)
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, [%{"kind" => "call"}]} = await(call, scaled(20_000))
+    Process.exit(caller, :kill)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
+  end
+
+  # F-798: a read `Mailbox` did not answer clears nothing, and the row names it by one word.
+  test "a drain whose read of the waits fails holds, and names the reason", ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    failing = start_supervised!({Agent, fn -> true end}, id: :failing)
+
+    answer = fn
+      {:awaited, "main"} ->
+        if Agent.get(failing, & &1), do: {:answer, {:unknown, {:sqlite, :busy}}}, else: :pass
+
+      _request ->
+        :pass
+    end
+
+    gate = start_supervised!({MailboxGate, mailbox: ctx.mailbox, answer: answer})
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :mailbox, gate)})
+
+    assert {:ok, _} = move(ctx, "main")
+    held_by = fn -> held_by(ctx, "main") end
+    assert {:ok, [%{"kind" => "call", "unread" => "sqlite"}]} = await(held_by, scaled(20_000))
+    assert %{move: "draining"} = row(ctx, "main")
+    assert alive?(main.pid)
+
+    Agent.update(failing, fn _ -> false end)
+    Mover.cue(mover(), %{topic: "registry:test:work", ids: []})
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
   end
 
   # Move.tla's restart: the phase is a row, so a new Mover goes on from it; an act cut before
@@ -1345,6 +1412,14 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   defp blockers(row), do: Agents.move(row).waits["blockers"] || []
+
+  # What agent `name`'s move waits on, `{:ok, blockers}` once its row names some (for `await`).
+  defp held_by(ctx, name) do
+    case Agents.move(row(ctx, name)) do
+      %{waits: %{"blockers" => [_ | _] = blockers}} -> {:ok, blockers}
+      _none -> nil
+    end
+  end
 
   defp names_child?(row, child),
     do: Enum.any?(blockers(row), &(&1["pid"] == child.pid and &1["command"] =~ "600"))

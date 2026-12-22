@@ -679,7 +679,8 @@ defmodule CodingAgentFramework.MCP do
           "Filters: name (exact; a name ending in * is always a prefix), parent (one agent's children), project, state. " <>
           "limit is at most 100 lines, and 25 when not set; a page also ends at 20,000 bytes, and a long value ends in …; next, when more are left, is the name to pass as after for the next page, and left how many are left. " <>
           "stale names sources not read for a minute, and at once one owing rows a failed read left (its states may be old). detail: true with an exact name answers that agent's whole record: " <>
-          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, subagents. " <>
+          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, subagents, " <>
+          "pending (the framework's rows not yet in: id, from, kind, status, wake, via, sent_at). " <>
           "An agent that ended shows only with all: true, and ended counts those the filters keep that a page leaves out; detail on one needs all: true too. " <>
           "Changed in F-587: the line has account=, the default limit is 25 (was 100), and a page has left and ended. " <>
           "An agent in state dialog waits on a startup dialog. A person answers it, not an agent: tell the person its id and options.",
@@ -1966,7 +1967,7 @@ defmodule CodingAgentFramework.MCP do
 
       cond do
         filter.full -> {:ok, tree}
-        filter.detail -> AgentView.detail(tree, elem(filter.name, 1), now)
+        filter.detail -> detail(ctx, tree, elem(filter.name, 1), now)
         true -> {:ok, AgentView.page(tree, filter, now)}
       end
     end
@@ -2411,6 +2412,18 @@ defmodule CodingAgentFramework.MCP do
       other -> %{pending: other}
     end
   end
+
+  # F-798: an agent's detail names the rows not yet in it, without their text, so a reader sees
+  # what holds its end or its move.
+  defp detail(ctx, tree, name, now) do
+    with {:ok, %{agents: [a]} = shown} <- AgentView.detail(tree, name, now) do
+      rows = if mailbox_pending?(ctx), do: pending(ctx, %{name: name}), else: %{}
+      {:ok, %{shown | agents: [Map.merge(a, rows)]}}
+    end
+  end
+
+  defp mailbox_pending?(%{mailbox: {mod, _server}}), do: function_exported?(mod, :pending, 3)
+  defp mailbox_pending?(_ctx), do: false
 
   defp page_args(%{"raw" => true} = args) do
     case Map.get(args, "from", 0) do

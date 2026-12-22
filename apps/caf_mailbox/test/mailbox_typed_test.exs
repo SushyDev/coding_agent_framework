@@ -174,6 +174,33 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     refute File.exists?(Path.join(due, "#{two}.md"))
   end
 
+  # Delivery.tla's CallerEnds, seen from the turn (F-798): a call whose client gave up waits on
+  # in the process that serves it. A turn that runs may hold the call, so its wait stays; once
+  # the turn ended no call of it is left, and a look for a move drops the wait.
+  test "a wait stays while its turn runs, and is dropped once the turn ended", ctx do
+    main = main(ctx)
+    since(ctx, main)
+    set_turn(ctx, main, "busy")
+    key = CodingAgentFramework.Stream.uuid()
+    wait = Task.async(fn -> Mailbox.await(ctx.mailbox, "main", key, 60_000) end)
+
+    held = fn ->
+      if Mailbox.awaited(ctx.mailbox, "main") == {:ok, [key]}, do: {:ok, :held}
+    end
+
+    assert {:ok, _} = await(held, scaled(10_000))
+    # Read again: the wait is still there, so the look above dropped nothing.
+    assert {:ok, [^key]} = Mailbox.awaited(ctx.mailbox, "main")
+
+    set_turn(ctx, main, "idle")
+    assert {:ok, []} = Mailbox.awaited(ctx.mailbox, "main")
+    assert {:unknown, :turn_ended} = Task.await(wait)
+
+    # The report it waited for goes in as any row does.
+    {:ok, {:queued, id}} = Mailbox.report(ctx.mailbox, "d1", "main", key, {:reply, "Done.", %{}})
+    assert {:ok, %{via: "typed"}} = until(ctx, id, &(&1.status == "sending"))
+  end
+
   # With no framework home there is nowhere to write the file: the row is not typed, and waits
   # for a waiter, which the wake line, typed once in its place, may bring (F-240).
   test "a row too long to type, with no home, waits", ctx do
