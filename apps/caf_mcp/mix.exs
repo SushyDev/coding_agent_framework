@@ -26,6 +26,7 @@ defmodule CafMcp.MixProject do
       {:caf_accounts, in_umbrella: true, only: :test},
       {:caf_copies, in_umbrella: true, only: :test},
       {:caf_delegates, in_umbrella: true, only: :test},
+      {:caf_logins, in_umbrella: true, only: :test},
       {:caf_mailbox, in_umbrella: true, only: :test},
       {:caf_sessions, in_umbrella: true, only: :test},
       {:caf_stream, in_umbrella: true, only: :test},
@@ -35,7 +36,8 @@ defmodule CafMcp.MixProject do
       {:caf_usage, in_umbrella: true, only: :test},
       {:caf_services, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},
-      {:bandit, "~> 1.14", only: :test}
+      {:bandit, "~> 1.14", only: :test},
+      {:stream_data, "~> 1.4", only: :test}
     ]
   end
 end
