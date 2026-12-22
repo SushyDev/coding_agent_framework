@@ -212,9 +212,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
   end
 
   defp await(fun) do
-    case CodingAgentFramework.TestHost.await(fun) do
-      {:ok, value} -> value
-      other -> flunk("not reached: #{inspect(other)}")
-    end
+    {:ok, value} = CodingAgentFramework.TestHost.await(fun)
+    value
   end
 end

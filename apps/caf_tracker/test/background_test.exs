@@ -71,19 +71,18 @@ defmodule CodingAgentFramework.Tracker.BackgroundTest do
   # The session file is what the stand-in writes: read it as `Registry` does, hand its cue on,
   # and read the tree, until `ok?` holds.
   defp file_until(ctx, name, ok?) do
-    await(
-      fn ->
-        {:ok, _} = Registry.read(ctx.registry)
-        Tracker.cue(ctx.tracker, %{topic: "registry:test:work"})
-        a = agent(ctx, name)
-        if a && ok?.(a), do: {:ok, a}, else: {:not_yet, a}
-      end,
-      10_000
-    )
-    |> case do
-      {:ok, a} -> a
-      other -> flunk("the tree never read it so: #{inspect(other)}")
-    end
+    {:ok, a} =
+      await(
+        fn ->
+          {:ok, _} = Registry.read(ctx.registry)
+          Tracker.cue(ctx.tracker, %{topic: "registry:test:work"})
+          a = agent(ctx, name)
+          if a && ok?.(a), do: {:ok, a}, else: {:not_yet, a}
+        end,
+        10_000
+      )
+
+    a
   end
 
   defp streamed(ctx, id, ok?) do
