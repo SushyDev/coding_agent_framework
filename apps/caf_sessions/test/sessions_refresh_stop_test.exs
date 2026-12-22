@@ -96,24 +96,72 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     assert status(ctx) == "running"
   end
 
+  # The stand-in started on one of its screens: `running` (a turn, its file `busy`) or `ask`
+  # (Claude Code's own question, its file `waiting`, as a permission dialog's).
+  defp on_screen(ctx, screen) do
+    wrapper = Path.join(ctx.dir, "claude-#{screen}")
+    claude = Keyword.fetch!(ctx.launch, :claude)
+    File.write!(wrapper, "#!#{program!(:bash)}\nexec #{claude} --screen #{screen} \"$@\"\n")
+    File.chmod!(wrapper, 0o755)
+    Keyword.put(ctx.launch, :claude, wrapper)
+  end
+
   test "a turn that runs refuses the stop", ctx do
     sessions = sessions(ctx)
-    wrapper = Path.join(ctx.dir, "claude-running")
-    claude = Keyword.fetch!(ctx.launch, :claude)
-    File.write!(wrapper, "#!#{program!(:bash)}\nexec #{claude} --screen running \"$@\"\n")
-    File.chmod!(wrapper, 0o755)
 
     assert {:ok, %{pid: pid}} =
-             Sessions.start(
-               sessions,
-               "alpha",
-               ctx.account,
-               Keyword.put(ctx.launch, :claude, wrapper)
-             )
+             Sessions.start(sessions, "alpha", ctx.account, on_screen(ctx, :running))
 
     assert {:refused, {:not_idle, "busy"}} = Sessions.stop(sessions, "alpha", for: :refresh)
     assert alive?(pid)
     assert status(ctx) == "running"
+  end
+
+  # A dialog the process itself waits on is part of its turn: the session file says `waiting`.
+  test "an open dialog refuses the stop", ctx do
+    sessions = sessions(ctx)
+
+    assert {:ok, %{pid: pid}} =
+             Sessions.start(sessions, "alpha", ctx.account, on_screen(ctx, :ask))
+
+    assert {:refused, {:not_idle, "waiting"}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert alive?(pid)
+    assert status(ctx) == "running"
+  end
+
+  # Claude Code 2.1.322 writes `shell` while a background command of an ended turn runs. The
+  # stand-in draws no such command, so its file is set as the real one writes it.
+  test "a background command that runs refuses the stop", ctx do
+    sessions = sessions(ctx)
+    pid = start(ctx, sessions)
+    file = session_file(ctx, pid)
+    json = file |> File.read!() |> JSON.decode!()
+    File.write!(file <> ".tmp", JSON.encode!(%{json | "status" => "shell"}))
+    File.rename!(file <> ".tmp", file)
+
+    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert alive?(pid)
+    assert status(ctx) == "running"
+  end
+
+  defp session_file(ctx, pid) do
+    dir = Path.join(ctx.account.config_dir, "sessions")
+
+    {:ok, file} =
+      await(fn ->
+        dir
+        |> File.ls!()
+        |> Enum.map(&Path.join(dir, &1))
+        |> Enum.find_value(fn file ->
+          with true <- String.ends_with?(file, ".json"),
+               {:ok, bytes} <- File.read(file),
+               {:ok, %{"pid" => ^pid, "status" => "idle"}} <- JSON.decode(bytes),
+               do: {:ok, file},
+               else: (_ -> nil)
+        end)
+      end)
+
+    file
   end
 
   test "with no Inlet the box is not read, and the stop is refused", ctx do
