@@ -1047,7 +1047,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           # The level falls: the pressure's serve would grant "b", and meets the held lock.
           Agent.update(ctx.gates, &%{&1 | level: 0})
           assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, 10_000
@@ -1058,7 +1058,11 @@ defmodule CodingAgentFramework.SchedulerTest do
           assert %{busy: %{skipped: 3, streak: 3}} = :sys.get_state(s, 30_000)
         end)
 
-      assert length(String.split(log, "Scheduler skipped a tick")) == 2
+      # The capture holds every process's lines, and `lander_test.exs` holds a store's lock of its
+      # own at the same time, so only this Scheduler's lines are counted.
+      from = "pid=#{:erlang.pid_to_list(s)}"
+      lines = String.split(log, "\n")
+      assert Enum.count(lines, &(&1 =~ from and &1 =~ "Scheduler skipped a tick")) == 1
       refute_received {:lease, "b", _}
 
       # The refusal's row is the call's one write: the caller is told the store was busy.
