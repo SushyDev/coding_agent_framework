@@ -308,6 +308,63 @@ defmodule CodingAgentFramework.TranscriptsTest do
       refute Fold.contains?(bytes, "[r-1]", "report")
       refute Fold.contains?(bytes <> prompt("p3", "[r-3] cut"), "[r-3]", "cut")
     end
+
+    # The shapes Claude Code 2.1.322 writes, names and paths replaced.
+    test "a turn's time and its Stop hooks' summary" do
+      turn = %{
+        type: "system",
+        subtype: "turn_duration",
+        uuid: "s1",
+        durationMs: 252_000,
+        messageCount: 14,
+        pendingBackgroundAgentCount: 0,
+        isMeta: false
+      }
+
+      hooks = %{
+        type: "system",
+        subtype: "stop_hook_summary",
+        uuid: "s2",
+        hookCount: 2,
+        hookInfos: [
+          %{command: ~s(TOKEN=abc "$CLAUDE_PROJECT_DIR"/hooks/stop.sh --quiet), durationMs: 41},
+          %{command: "bin/check"}
+        ],
+        hookErrors: ["Stop hook error: the check failed"],
+        preventedContinuation: false,
+        stopReason: "",
+        hasOutput: true,
+        level: "suggestion",
+        toolUseID: "tu-9"
+      }
+
+      bare = %{type: "system", subtype: "stop_hook_summary", uuid: "s3", hookInfos: "odd"}
+      bytes = Enum.map_join([turn, hooks, bare], &(line(&1) <> "\n"))
+
+      assert %{entries: [t, h, b]} = Fold.entries(bytes, limit: 10)
+      assert %{kind: "system", subtype: "turn_duration", text: "", duration_ms: 252_000} = t
+
+      assert %{hook_count: 2, hook_errors: 1, prevented: false} = h
+      assert h.hooks == [%{name: "stop.sh", duration_ms: 41}, %{name: "check", duration_ms: nil}]
+      refute inspect(h) =~ "TOKEN"
+      refute inspect(h) =~ "the check failed"
+
+      assert %{hook_count: nil, hooks: [], hook_errors: 0, prevented: false} = b
+    end
+
+    test "a Stop hook's name never holds a part of a variable's value" do
+      name = fn command ->
+        line = %{type: "system", subtype: "stop_hook_summary", hookInfos: [%{command: command}]}
+        %{entries: [%{hooks: [%{name: name}]}]} = Fold.entries(line(line) <> "\n", limit: 1)
+        name
+      end
+
+      assert name.(~s(TOKEN="my secret" /opt/hooks/stop.sh)) == "stop.sh"
+      assert name.(~s('/opt/my hooks/stop.sh' --quiet)) == "stop.sh"
+      assert name.("TOKEN=$(echo secret | base64) stop.sh") == nil
+      assert name.(~s(TOKEN="my secret stop.sh)) == nil
+      assert name.("") == nil
+    end
   end
 
   describe "the process, through a real Shell" do
