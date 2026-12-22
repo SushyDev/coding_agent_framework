@@ -1051,6 +1051,88 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert [_, _] = turn_notices(ctx)
   end
 
+  # F-758 (`TurnKept.tla`): a running delegate's turn was read from its brief's mark to the end of
+  # its transcript at every settle. It is kept while the reader's offset stands.
+  test "a running delegate's turn is read again only once its transcript moved", ctx do
+    {path, _id} = running(ctx, "unit/one", 1)
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+
+    calls = settles(ctx, 3)
+    assert Enum.count(calls, &(&1 == :settle)) == 3
+    assert Enum.count(calls, &(&1 == :text)) == 0
+
+    lines(path, [tool_line(2)])
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 1
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 0
+  end
+
+  # Not a gate: `mix test --only measure test/delegates_interactive_test.exs`. One settle with
+  # @measured running rows, each with a transcript of about 1 MB after its brief.
+  @measured 12
+  @tag :measure
+  @tag timeout: 1_800_000
+  test "one settle with running rows", ctx do
+    ctx = restart_with(ctx, put_in(ctx.dopts, [:projects, "app", :cap], @measured))
+
+    for n <- 1..@measured, do: running(ctx, "unit/m#{n}", 2000)
+
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates, 600_000)
+
+    runs =
+      for _ <- 1..5 do
+        {us, calls} = :timer.tc(fn -> settles(ctx, 1) end)
+        {div(us, 1000), Enum.count(calls, &(&1 == :text))}
+      end
+
+    %{load: load} = read_load!()
+
+    IO.puts(
+      "F-758 measure at load #{load}: one settle with #{@measured} running rows: " <>
+        Enum.map_join(runs, ", ", fn {ms, texts} -> "#{ms} ms (#{texts} texts)" end)
+    )
+  end
+
+  # A running interactive delegate on `branch`: its brief's line and `tools` tool calls in its
+  # transcript, no reply, its process alive.
+  defp running(ctx, branch, tools) do
+    before = length(ScreenStandIn.prompts(ctx.dir))
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", branch, "opus", "Look.",
+               interactive: true
+             )
+
+    await(fn -> if length(ScreenStandIn.prompts(ctx.dir)) > before, do: {:ok, 1} end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user("Look.\n\n[delivery #{u}]") | Enum.map(1..tools, &tool_line/1)])
+    {path, id}
+  end
+
+  defp tool_line(n) do
+    input = %{"command" => "mix test #{String.duplicate("x", 400)}"}
+    tool = %{"type" => "tool_use", "id" => "t#{n}", "name" => "Bash", "input" => input}
+    %{"type" => "assistant", "message" => %{"id" => "m#{n}", "content" => [tool]}}
+  end
+
+  # `n` settles, one cue each, and the calls of `settle/1` and `Transcripts.text/5` they made.
+  defp settles(ctx, n) do
+    :erlang.trace_pattern({CodingAgentFramework.Delegates, :settle, 1}, true, [:local])
+    :erlang.trace_pattern({Transcripts, :text, 5}, true, [:local])
+    :erlang.trace(ctx.delegates, true, [:call])
+
+    for _ <- 1..n do
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+      :sys.get_state(ctx.delegates, 600_000)
+    end
+
+    :erlang.trace(ctx.delegates, false, [:call])
+    :erlang.trace_pattern({:_, :_, :_}, false, [:local])
+    traced(ctx.delegates, [])
+  end
+
   # Reply.tla's orders (F-257): a parent's message handed to the waiter is answered once, by the
   # reply of the turn it went into, under its key, and that turn is never told as its own.
   # Into a turn of its own still running, the message is queued into that turn.

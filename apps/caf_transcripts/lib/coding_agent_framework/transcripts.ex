@@ -58,6 +58,11 @@ defmodule CodingAgentFramework.Transcripts do
   `notify` gets a cue with the account's topic and the row ids, never the data, as `Registry`'s
   does: `%{topic: "transcripts:<host>:<account>", ids: ids}`.
 
+  **A call carries its caller's deadline** (F-758): its `timeout:` from when it was sent. A
+  call the reader takes once that has passed answers `{:unknown, :late}` and reads nothing, so
+  a caller that gave up adds no read to the queue that held it. The deadline is this node's
+  monotonic time, which is right because the reader's offsets are this node's too (`offset/4`).
+
   **Turn costs** (F-487): each read writes the cost rows of the turns it read
   (`CodingAgentFramework.TurnCosts`) in the transaction that saves the folds, so a restart
   neither loses nor doubles a turn (`model/tla/TurnCost.tla`), and cues
@@ -281,10 +286,25 @@ defmodule CodingAgentFramework.Transcripts do
   """
   @spec offset(GenServer.server(), String.t(), String.t(), keyword) ::
           {:ok, non_neg_integer} | {:refused, term}
-  def offset(transcripts, account, session_id, _opts \\ []) do
+  def offset(transcripts, account, session_id, opts \\ []) do
+    with {:ok, %{offset: offset}} <- reached(transcripts, account, session_id, opts),
+         do: {:ok, offset}
+  end
+
+  @doc """
+  `offset/4` with the rewrites the reader has found in the file (F-758, `TurnKept.tla`): what a
+  caller keeps a read of the transcript with. A read can find a file rewritten back to the
+  offset its fold read to, and fold the new file to that same offset; only the count moves.
+
+      Transcripts.reached(transcripts, "work", "s1")
+      #=> {:ok, %{offset: 812, rewrites: 0}}
+  """
+  @spec reached(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, %{offset: non_neg_integer, rewrites: non_neg_integer}} | {:refused, term}
+  def reached(transcripts, account, session_id, _opts \\ []) do
     with {:ok, table} <- offsets(transcripts) do
       case :ets.lookup(table, {account, session_id}) do
-        [{_key, offset}] -> {:ok, offset}
+        [{_key, offset, rewrites}] -> {:ok, %{offset: offset, rewrites: rewrites}}
         [] -> {:refused, :unknown_session}
       end
     end
@@ -577,14 +597,10 @@ defmodule CodingAgentFramework.Transcripts do
   defp encode_cursor(cursor),
     do: cursor |> :erlang.term_to_binary() |> Base.url_encode64(padding: false)
 
-  defp call(transcripts, request, opts),
-    do:
-      Reader.call(
-        transcripts,
-        request,
-        Keyword.get(opts, :timeout, 6 * @timeout),
-        :no_transcripts
-      )
+  defp call(transcripts, request, opts) do
+    timeout = Keyword.get(opts, :timeout, 6 * @timeout)
+    Reader.call(transcripts, {:by, now() + timeout, request}, timeout, :no_transcripts)
+  end
 
   @impl true
   def init(opts) do
@@ -596,7 +612,7 @@ defmodule CodingAgentFramework.Transcripts do
       # Protected: only this process writes it, any process reads it. No heir, so it ends
       # with this process, and no caller trusts an offset a reader that died left behind.
       offsets = :ets.new(@offsets, [:set, :protected, read_concurrency: true])
-      true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset}))
+      true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset, s.rewrites}))
       # Each `conversation/3` caller keeps the app's widget rules' answers and the calls'
       # inputs here (F-478, `Shows`). The tables end with this process, as the offsets do.
       shows = Shows.tables()
@@ -627,8 +643,12 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   @impl true
-  def handle_call(request, from, state),
-    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+  # F-758: a call taken past its caller's deadline is not run; its caller has its timeout.
+  def handle_call({:by, deadline, request}, from, state) do
+    if now() >= deadline,
+      do: {:reply, {:unknown, :late}, state},
+      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+  end
 
   defp handle_request({:read, sessions}, _from, state) do
     {reply, state} = read_now(state, sessions)
@@ -1193,9 +1213,10 @@ defmodule CodingAgentFramework.Transcripts do
 
     Reader.cue(state.notify, "turn_costs:#{host}", %{ids: turn_ids, first: false})
 
-    # Each session that changed, its offset for `offset/4`, written before the read answers.
+    # Each session that changed, its offset and rewrites for `reached/4`, written before the read answers.
     changed = for {account, put} <- puts, {sid, _} <- put, uniq: true, do: {account, sid}
-    true = :ets.insert(state.offsets, for(key <- changed, do: {key, folds[key].fold.offset}))
+    reached = for key <- changed, do: {key, folds[key].fold.offset, folds[key].rewrites}
+    true = :ets.insert(state.offsets, reached)
 
     ids = Enum.flat_map(results, & &1.ids)
     {{:ok, %{ids: ids, failed: Enum.reverse(failed)}}, %{state | folds: folds}}
