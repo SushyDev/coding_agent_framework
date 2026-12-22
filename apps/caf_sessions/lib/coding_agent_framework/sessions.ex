@@ -483,6 +483,15 @@ defmodule CodingAgentFramework.Sessions do
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
   row is decided once the store is free, by a settle or the stop's late write (F-818).
 
+  `for: :refresh` is a handover's stop of a main session (F-788, `Move.tla`'s RefreshRead). It
+  reads once and never waits: a person may be at the session, so a stop that is not safe now is
+  refused at once and the row runs on. It is safe when the session file reads `idle` (no turn,
+  no background command), no `Mailbox` row to it is `sending`, and its screen, read last
+  through the `Inlet`, shows an ended turn with an empty input box. Each other reading is its
+  refusal: `{:not_idle, status}`, `{:sending, ids}`, `{:box, box}` for a draft, `{:not_idle,
+  screen_state}`, `{:unread, reason}` (`{:unread, :no_inlet}` with no `Inlet`), or `{:not_main,
+  kind}` for a delegate. `force:` does not apply to it.
+
       Sessions.stop(sessions, "main")
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
@@ -1819,6 +1828,9 @@ defmodule CodingAgentFramework.Sessions do
     deadline = if cap, do: min(cap, steps_end), else: steps_end
 
     case Table.get(state.db, state.host.name, name) do
+      %{kind: kind} when how == :refresh and kind != "main" ->
+        {:reply, {:refused, {:not_main, kind}}, state}
+
       %{status: "running", pid: pid} = row when is_integer(pid) ->
         # StopAsked, with the stop's own deadline in the row: from here `Mailbox` marks no row
         # to the session, so a row it marked before is the only one the idle read waits for.
@@ -1954,7 +1966,8 @@ defmodule CodingAgentFramework.Sessions do
   # sends nothing and puts the row back to running.
   defp ask(state, name, %{row: row} = pending) do
     case ask_end(state, row, pending.how, Map.get(pending, :force, false)) do
-      {:refused, {:sending, _}} = refused ->
+      # A refresh's read is made once (`Move.tla`'s RefreshRead): a row sending refuses it now.
+      {:refused, {:sending, _}} = refused when pending.how != :refresh ->
         state = put_in(state.pending[name], pending)
 
         wait(state, name, pending, fn ->
@@ -1998,6 +2011,22 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # A handover's refresh (F-788, `Move.tla`'s RefreshRead): one read, in the move's order, then
+  # the input box last, since a person may be typing into it. Its SIGTERM follows the box's
+  # read at once; a key typed between the two is the gap the model names (`late`).
+  defp ask_end(state, row, :refresh, _force) do
+    with {:idle, record} <- end_reading(state, row),
+         :ok <- open(state, row.name, :sending),
+         :ok <- box_empty(state, row) do
+      Holder.Process.signal(state.procs, record, "TERM")
+    else
+      :gone -> {:ok, :gone}
+      {:not_idle, _} = busy -> {:refused, busy}
+      {:unread, _} = unread -> {:refused, unread}
+      {:refused, _} = refused -> refused
+    end
+  end
+
   # StopAsked: SIGTERM by the row's pid and start time, once the session file of that process
   # reads idle and, in the same step, no `Mailbox` row to it is `sending`. A refusal sends
   # nothing; a process already gone is sent nothing and settles.
@@ -2036,6 +2065,19 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp limited_reading(_state, _row, _how, reading), do: reading
+
+  # The input box, read on the screen through the `Inlet`: a draft, or a screen that is not an
+  # ended turn, refuses a refresh's stop; a screen not read refuses it too.
+  defp box_empty(%{inlet: nil}, _row), do: {:refused, {:unread, :no_inlet}}
+
+  defp box_empty(state, row) do
+    case Inlet.look(state.inlet, row.name, row.release, timeout: @read) do
+      {:ok, %{state: :idle, box: :empty}} -> :ok
+      {:ok, %{state: :idle, box: box}} -> {:refused, {:box, box}}
+      {:ok, %{state: screen}} -> {:refused, {:not_idle, screen}}
+      other -> {:refused, {:unread, {:screen, other}}}
+    end
+  end
 
   defp limit_screen?(%{state: :usage_limit_wait}), do: true
   defp limit_screen?(%{state: :dialog, kind: :usage_limit_menu}), do: true
