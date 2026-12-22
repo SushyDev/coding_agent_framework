@@ -394,6 +394,18 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert_answered(mcp, id, %{"unknown" => "cut"})
   end
 
+  # F-810: `MCP` has a `handle_info/2` of its own for `:cut`, so it logs any other message and
+  # keeps its state, as GenServer's default did.
+  test "a stray message is logged, and a call still answers", ctx do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(ctx.mcp, :stray)
+        assert is_list(MCP.calls(ctx.mcp))
+      end)
+
+    assert log =~ "MCP received an unexpected message: :stray"
+  end
+
   defp assert_answered(mcp, id, outcome) do
     assert %{state: "answered", outcome: o} = Enum.find(MCP.calls(mcp), &(&1.id == id))
     assert JSON.decode!(o) == outcome

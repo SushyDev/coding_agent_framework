@@ -302,6 +302,8 @@ defmodule CodingAgentFramework.MCP do
   use GenServer
 
   alias CodingAgentFramework.Store.Skip
+
+  require Logger
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
   alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
 
@@ -3327,6 +3329,12 @@ defmodule CodingAgentFramework.MCP do
 
   @impl true
   def handle_info(:cut, s), do: {:noreply, cut(s)}
+
+  # Any other message is logged and kept out, as GenServer's default did before `:cut`.
+  def handle_info(message, s) do
+    Logger.error("MCP received an unexpected message: #{inspect(message)}")
+    {:noreply, s}
+  end
 
   defp cut(%{cut: []} = s), do: s
 
