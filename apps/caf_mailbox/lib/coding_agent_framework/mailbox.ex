@@ -2070,12 +2070,26 @@ defmodule CodingAgentFramework.Mailbox do
     {forced_ms, forced} =
       timed(fn -> for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}) end)
 
+    {registry_ms, r} = timed(fn -> shared_registry(r, seen, looks) end)
     {seen_ms, seen} = timed(fn -> Map.new(seen, &{&1.id, {&1, evidence(r, &1, folds)}}) end)
     {looks_ms, looks} = timed(fn -> for(to <- looks, l = look(r, to), into: %{}, do: {to, l}) end)
     missed = for {_, {_, part}} <- seen, miss <- Map.get(part, :missed, []), do: miss
-    slow_pass(now, forced_ms, {map_size(seen), seen_ms, missed}, {map_size(looks), looks_ms})
+    seen_read = {map_size(seen), seen_ms, missed}
+    slow_pass(now, {forced_ms, registry_ms}, seen_read, {map_size(looks), looks_ms})
     %{now: now, folds: folds, forced: forced, seen: seen, looks: looks}
   end
+
+  # F-767: one registry read for the pass, which its looks and its `now` rows' turns share, in
+  # place of one each. It comes before every transcript read, so a row's turn is still read
+  # before its transcript. A hand-on reads the turn again in its own step, so an older read
+  # costs at most a refusal. With no look and no `now` row, nothing reads the registry.
+  defp shared_registry(%{typed: %{registry: registry}} = r, seen, looks) do
+    if looks != [] or Enum.any?(seen, &(&1.via == "tool_context")),
+      do: Map.put(r, :registry_read, Registry.read(registry, timeout: @step)),
+      else: r
+  end
+
+  defp shared_registry(r, _seen, _looks), do: r
 
   defp timed(read) do
     started = System.monotonic_time(:millisecond)
@@ -2087,14 +2101,15 @@ defmodule CodingAgentFramework.Mailbox do
   # field a pass took about 30 s, and a message went in 27 to 31 s after its seat was held. The
   # pass names what it read and how long each part took, so the slow read can be found.
   # F-767: it also names the evidence calls that timed out or failed, each call a 5 s bound.
-  defp slow_pass(started, forced_ms, {rows, seen_ms, missed}, {looks, looks_ms}) do
+  defp slow_pass(started, {forced_ms, registry_ms}, {rows, seen_ms, missed}, {looks, looks_ms}) do
     took = now() - started
 
     if took > @step,
       do:
         Logger.warning(
           "Mailbox: a settle pass read for #{took} ms: the fold and forced ends " <>
-            "#{took - seen_ms - looks_ms} ms (forced #{forced_ms}), #{rows} rows' evidence " <>
+            "#{took - registry_ms - seen_ms - looks_ms} ms (forced #{forced_ms}), " <>
+            "the registry #{registry_ms} ms, #{rows} rows' evidence " <>
             "#{seen_ms} ms#{misses(missed)}, #{looks} addressees' looks #{looks_ms} ms"
         )
   end
@@ -3375,8 +3390,12 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
+  # A pass's turn reads use its shared registry read (F-767); any other reads its own.
   defp files(s, row) do
-    with {:ok, _} <- Registry.read(s.typed.registry, timeout: @step),
+    read =
+      Map.get_lazy(s, :registry_read, fn -> Registry.read(s.typed.registry, timeout: @step) end)
+
+    with {:ok, _} <- read,
          {:ok, %{rows: files}} <- Registry.rows(s.typed.registry, row.account, timeout: @step),
          do: {:ok, files}
   end

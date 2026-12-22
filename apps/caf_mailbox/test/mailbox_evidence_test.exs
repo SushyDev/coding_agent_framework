@@ -14,12 +14,32 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Parts do
   def handle_call(:rows, _from, s), do: {:reply, {:ok, %{rows: []}}, s}
 end
 
+defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
+  @moduledoc false
+  # Plays `Registry`: no session file, so no turn reads ended and nothing is marked. Each read
+  # is told to the test.
+  use GenServer
+
+  def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+  @impl true
+  def init(test), do: {:ok, test}
+
+  @impl true
+  def handle_call(:read, _from, test) do
+    send(test, :registry_read)
+    {:reply, {:ok, %{files: 0, problems: 0, ids: []}}, test}
+  end
+
+  def handle_call({:rows, _account}, _from, test), do: {:reply, {:ok, %{rows: []}}, test}
+end
+
 defmodule CodingAgentFramework.MailboxEvidenceTest do
   @moduledoc """
-  A settle pass while the transcripts' reader is busy (F-767). Each row's evidence asks the
-  reader with a 5 s bound of its own, so a pass over N rows waits about N times 5 s, and
-  every row reads `:unread` and decides nothing. The pass's warning names the calls that
-  timed out.
+  What a settle pass reads of the other parts (F-767). Each row's evidence asks the
+  transcripts' reader with a 5 s bound of its own, so while the reader is busy a pass over N
+  rows waits about N times 5 s, every row reads `:unread`, and the pass's warning names the
+  calls that timed out. The pass's looks and its `now` rows' turns share one registry read.
   """
   use ExUnit.Case, async: true
 
@@ -28,13 +48,70 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Mailbox, Transcripts}
   alias CodingAgentFramework.Mailbox.Table
-  alias CodingAgentFramework.MailboxEvidenceTest.Parts
+  alias CodingAgentFramework.MailboxEvidenceTest.{Parts, Registry}
   alias CodingAgentFramework.Sessions.Table, as: Agents
 
   # `Mailbox`'s own bound on each evidence call: fixed, not scaled, since it is the claim.
   @step 5_000
 
   test "a busy reader costs each row's evidence its own 5 s, and the warning names the call" do
+    now = System.os_time(:millisecond)
+
+    # Two `now` rows unknown, their bound passed and their grace far off; one waiter's row.
+    rows = [
+      [status: "unknown", via: "tool_context", sent_at: now - 11_000],
+      [status: "unknown", via: "tool_context", sent_at: now - 11_000],
+      [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
+    ]
+
+    c = start(rows, [])
+    before = open_now(c.mt)
+
+    # The reader is held: every call to it waits until its caller's bound.
+    :ok = :sys.suspend(c.transcripts)
+
+    {ms, log} =
+      try do
+        with_log(fn -> pass(c.mailbox) end)
+      after
+        :sys.resume(c.transcripts)
+      end
+
+    assert ms >= 3 * @step, "the pass took #{ms} ms"
+    assert log =~ "3 rows' evidence"
+    assert log =~ "(3 calls timed out: Transcripts.read 3)"
+    # Unread, each row decided nothing.
+    assert open_now(c.mt) == before
+  end
+
+  test "one registry read serves a pass's looks and its now rows' turns" do
+    now = System.os_time(:millisecond)
+    queued = []
+
+    # One `now` row unknown, whose turn is read; three addressees with a row due, each looked at.
+    rows = [
+      [status: "unknown", via: "tool_context", sent_at: now - 11_000],
+      queued,
+      queued,
+      queued
+    ]
+
+    registry = start_supervised!({Registry, self()})
+    c = start(rows, registry: registry)
+    before = open_now(c.mt)
+    flush_reads()
+
+    pass(c.mailbox)
+
+    assert flush_reads() == 1
+    # No turn read ended: nothing was marked.
+    assert open_now(c.mt) == before
+  end
+
+  # Addressees r1, r2, …, one per entry of `rows`, each with a transcript and one row: queued
+  # with `[]`, else with those fields. `typed` given a registry adds the typed transport, its
+  # Inlet the stand-in, which nothing reaches since no turn reads ended.
+  defp start(rows, typed) do
     dir = test_dir()
     db = Path.join(dir, "caf.db")
     {:ok, accounts} = Accounts.new(Path.join(dir, "home"), ["work"])
@@ -44,7 +121,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     {:ok, sessions} = Agents.open(db)
 
     recipients =
-      for n <- 1..3 do
+      for n <- 1..length(rows) do
         r = %{name: "r#{n}", sid: "sid-r#{n}", pid: 4_000_000 + n}
         agent(sessions, cwd, r)
         {:ok, path} = Transcripts.path(config, cwd, r.sid)
@@ -62,58 +139,50 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       )
 
     {:ok, mt} = Table.open(db)
-    [r1, r2, r3] = recipients
-    now = System.os_time(:millisecond)
-    # Two `now` rows unknown, their bound passed and their grace far off; one waiter's row.
-    for r <- [r1, r2],
-        do: open(mt, r, status: "unknown", via: "tool_context", sent_at: now - 11_000)
-
-    open(mt, r3, status: "sending", via: "waiter", sent_at: now, from_byte: 0)
-
+    for {r, fields} <- Enum.zip(recipients, rows), do: open(mt, r, fields)
     parts = start_supervised!({Parts, nil})
 
     tree =
       [%{name: "lead", project: "app", parent: nil}] ++
         for(r <- recipients, do: %{name: r.name, project: "app", parent: "lead"})
 
+    typed = if typed[:registry], do: [inlet: parts, registry: typed[:registry]], else: []
+
     mailbox =
       start_supervised!(
         {Mailbox,
-         db: db,
-         grants: Grants.new(fn -> tree end),
-         stream: parts,
-         sessions_db: db,
-         host: "test",
-         intake: parts,
-         transcripts: transcripts,
-         accounts: accounts,
-         take_bound: 600_000}
+         [
+           db: db,
+           grants: Grants.new(fn -> tree end),
+           stream: parts,
+           sessions_db: db,
+           host: "test",
+           intake: parts,
+           transcripts: transcripts,
+           accounts: accounts,
+           take_bound: 600_000
+         ] ++ typed}
       )
 
     idle(mailbox)
-    before = open_now(mt)
+    %{mailbox: mailbox, mt: mt, transcripts: transcripts}
+  end
 
-    # The reader is held: every call to it waits until its caller's bound.
-    :ok = :sys.suspend(transcripts)
+  # One pass, cued as a transcripts cue does: its time from the cue to its end.
+  defp pass(mailbox) do
+    started = System.monotonic_time(:millisecond)
+    Mailbox.cue(mailbox, %{topic: "transcripts:test:work"})
+    await(fn -> if busy?(mailbox), do: {:ok, true} end, scaled(5_000))
+    idle(mailbox)
+    System.monotonic_time(:millisecond) - started
+  end
 
-    {ms, log} =
-      try do
-        with_log(fn ->
-          started = System.monotonic_time(:millisecond)
-          Mailbox.cue(mailbox, %{topic: "transcripts:test:work"})
-          await(fn -> if busy?(mailbox), do: {:ok, true} end, scaled(5_000))
-          idle(mailbox)
-          System.monotonic_time(:millisecond) - started
-        end)
-      after
-        :sys.resume(transcripts)
-      end
-
-    assert ms >= 3 * @step, "the pass took #{ms} ms"
-    assert log =~ "3 rows' evidence"
-    assert log =~ "(3 calls timed out: Transcripts.read 3)"
-    # Unread, each row decided nothing.
-    assert open_now(mt) == before
+  defp flush_reads(n \\ 0) do
+    receive do
+      :registry_read -> flush_reads(n + 1)
+    after
+      0 -> n
+    end
   end
 
   defp agent(sessions, cwd, r) do
@@ -134,7 +203,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   defp open(mt, r, fields) do
     row = %{from: "lead", to: r.name, text: "go on", uuid: "m-" <> r.name, kind: "msg"}
     id = Table.store(mt, row)
-    Table.update(mt, id, [session_id: r.sid, at: r.pid] ++ fields)
+    if fields != [], do: Table.update(mt, id, [session_id: r.sid, at: r.pid] ++ fields)
   end
 
   defp open_now(mt), do: Enum.map(Table.open_rows(mt), &Map.take(&1, [:id, :status, :via]))
