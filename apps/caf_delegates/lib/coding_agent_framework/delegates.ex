@@ -299,9 +299,11 @@ defmodule CodingAgentFramework.Delegates do
   It reads `Stream`'s rows as `Stream` last folded them and never asks it to read every log
   (`Stream.read/2`), a restart's first settle included (F-360): the `stream:` it is given reads
   on its own `interval:`, and its cues reach `cue/2`. Only a stop reads its one session's log.
-  So it asks the `stream:` for its interval first (`Stream.interval/2`), before any row, and a
-  `Stream` with none refuses the start as `{:error, {:bad, :stream_interval}}` (F-393); a
-  `Stream` that does not answer refuses it with that call's `{:unknown, reason}`'s reason.
+  So it asks the `stream:` for its interval first (`Stream.interval/2`), before any row is
+  changed. The ask comes right after the start, before any message is read (F-739, "A start
+  waits on nothing"): a `Stream` with none stops the process with `{:bad, :stream_interval}`
+  (F-393), and a `Stream` that does not answer stops it with that call's `{:unknown, reason}`'s
+  reason. Its supervisor restarts it.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -743,12 +745,8 @@ defmodule CodingAgentFramework.Delegates do
     keys = ~w(host sessions stream usage accounts transcripts mailbox projects launch)a
     s = Map.new(keys, &{&1, Keyword.fetch!(opts, &1)})
 
-    # First, so a refused start changes no row.
-    with :ok <- reads_alone(s.stream),
-         {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
+    with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), s.host),
-         {:ok, _} <- hand_over(s.sessions, Table.old_tree(db)),
-         :ok <- Table.rebuild(db),
          {:ok, intake} <- Intake.reader(opts) do
       s =
         Map.merge(s, %{
@@ -842,8 +840,21 @@ defmodule CodingAgentFramework.Delegates do
   defp hand_over(_sessions, []), do: {:ok, 0}
   defp hand_over(sessions, entries), do: Sessions.adopt_tree(sessions, entries)
 
+  # The calls to `Stream` and `Sessions` come after the start (F-739, "A start waits on
+  # nothing"), before any message is read. The interval is asked first, so a refusal changes no
+  # row; any answer but `:ok` stops this process, which its supervisor restarts.
   @impl true
   def handle_continue(:settle, s) do
+    with :ok <- reads_alone(s.stream),
+         {:ok, _} <- hand_over(s.sessions, Table.old_tree(s.db)),
+         :ok <- Table.rebuild(s.db) do
+      settle_first(s)
+    else
+      {_, reason} -> {:stop, reason, s}
+    end
+  end
+
+  defp settle_first(s) do
     # A resume this process's last life claimed and never saw answered ended with its call.
     if s.acts, do: Acts.interrupt(s.acts, actor(s))
     # F-360 (F-355's new-4): no `Stream.read` first. It made every call to a restarted process,

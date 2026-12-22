@@ -115,6 +115,7 @@ defmodule CodingAgentFramework.Limits do
   alias CodingAgentFramework.Sessions.{Agents, Limit}
   alias CodingAgentFramework.Usage.Limit, as: Record
   alias CodingAgentFramework.Usage.Room
+  alias CodingAgentFramework.Recoveries.Cut
 
   @margin 120_000
   @credits 600_000
@@ -285,21 +286,19 @@ defmodule CodingAgentFramework.Limits do
       credits: Keyword.get(opts, :credits, @credits),
       bound: Keyword.get(opts, :bound, @bound),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
-      timer: nil
+      timer: nil,
+      cut: :owed
     }
 
-    # A claim this actor wrote, or a person's it took (F-192), and did not settle: its act may have gone. A press is never
-    # made again, and a word cut is a person's (`Limit.tla`'s Restart, Heal.tla's Ask).
-    case Acts.interrupt(s.acts, s.actor) do
-      {:ok, cut} ->
-        for id <- cut, {:ok, row} <- [Acts.get(s.acts, id)], do: cut_by_restart(s, row)
-        send(self(), :check)
-        {:ok, s}
-
-      {_, reason} ->
-        {:stop, reason}
-    end
+    # The first check takes the restart's cut first (F-739, `Recoveries.Cut`).
+    send(self(), :check)
+    {:ok, s}
   end
+
+  # A claim this actor wrote, or a person's it took (F-192), and did not settle: its act may have
+  # gone. A press is never made again, and a word cut is a person's (`Limit.tla`'s Restart,
+  # Heal.tla's Ask). No check acts before it is taken.
+  defp take_cut(s), do: Cut.take(s, &cut_by_restart(s, &1))
 
   defp cut_by_restart(s, %{target: name, act: act}) do
     with %{} = row <- Agents.get(s.agents, name),
@@ -336,6 +335,13 @@ defmodule CodingAgentFramework.Limits do
   def handle_info(:check, s), do: {:noreply, elem(check_now(s), 1)}
 
   defp check_now(s) do
+    case take_cut(s) do
+      %{cut: :done} = s -> checked(s)
+      s -> {s.cut, s}
+    end
+  end
+
+  defp checked(s) do
     case Watch.remedies(s.watch, :list) do
       {:ok, list} ->
         rows = Enum.filter(Agents.rows(s.agents), &healed?/1)

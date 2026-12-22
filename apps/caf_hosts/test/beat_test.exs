@@ -230,7 +230,9 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     assert {:refused, {:not_pool, "box"}} = Hosts.beat_of(hosts, "box")
     me = self()
     opts = [hosts: hosts, name: "box", notify: &send(me, &1)]
-    assert {:error, {{:refused, {:not_pool, "box"}}, _}} = start_supervised({Beat, opts})
+    # The beat is asked after the start (F-739): the start answers, then the part stops.
+    assert {:ok, {_, ref}} = :gen_server.start_monitor(Beat, opts, [])
+    assert_receive {:DOWN, ^ref, :process, _, {:refused, {:not_pool, "box"}}}
     assert Hosts.states(hosts) == %{}
     refute File.exists?(Path.join(c.dir, "hosts"))
     assert Hosts.pool_hosts(%{"box" => %{host: c.sshd.host, dir: "/caf"}}) == []

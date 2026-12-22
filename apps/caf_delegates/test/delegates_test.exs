@@ -2229,6 +2229,9 @@ defmodule CodingAgentFramework.DelegatesTest do
           deadline: Agent.get(ctx.clock, & &1)
         })
 
+      # The start's settle and its seat pass end first (F-739: they run after the start), so
+      # only the cues below meet the held lock.
+      _ = :sys.get_state(delegates, 10_000)
       {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
 
       log =
@@ -3262,8 +3265,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # F-393 (F-360's new-3): since no read of every log is asked, a `Stream` with no interval
-  # would fold nothing for it. The start is refused by name.
-  test "a Stream with no interval refuses Delegates' start by name", ctx do
+  # would fold nothing for it. The part stops by name.
+  test "a Stream with no interval stops Delegates by name", ctx do
     db = Path.join(ctx.dir, "still.db")
     still = [programs: programs(), holder: ctx.holder, home: ctx.dir, db: db]
     still = start_supervised!(Supervisor.child_spec({Stream, still}, id: :still))
@@ -3271,7 +3274,17 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, 100} = Stream.interval(ctx.stream)
 
     opts = ctx.dopts |> Keyword.put(:mailbox, mailbox(ctx)) |> Keyword.put(:stream, still)
-    assert {:error, {:bad, :stream_interval}} = GenServer.start(Delegates, opts)
+    # Asked after the start (F-739): the start answers, then the part stops, by that name.
+    assert {:ok, {_, ref}} = :gen_server.start_monitor(Delegates, opts, [])
+    assert_receive {:DOWN, ^ref, :process, _, {:bad, :stream_interval}}
+
+    # An answer that comes at once spends the tree's budget, three restarts in 5 s, at once
+    # (the design's "A start waits on nothing"): the tree ends, and its own supervisor decides.
+    child = Supervisor.child_spec({Delegates, opts}, id: :delegates)
+    budget = [strategy: :rest_for_one, max_restarts: 3, max_seconds: 5]
+    Process.flag(:trap_exit, true)
+    {:ok, tree} = Supervisor.start_link([child], budget)
+    assert_receive {:EXIT, ^tree, :shutdown}, 5_000
   end
 
   # F-153's new-7 (`Team.tla`'s RefusedEnded): a start refused once its call reached Sessions,

@@ -33,26 +33,30 @@ defmodule CodingAgentFramework.Hosts.Beat do
 
   @impl true
   def init(opts) do
-    hosts = Keyword.fetch!(opts, :hosts)
-    name = Keyword.fetch!(opts, :name)
+    s = %{
+      hosts: Keyword.fetch!(opts, :hosts),
+      name: Keyword.fetch!(opts, :name),
+      reaper: opts[:reaper],
+      notify: Keyword.get(opts, :notify, fn _ -> :ok end),
+      proc: Keyword.get(opts, :proc, "/proc"),
+      revision: Keyword.get(opts, :revision, "/etc/caf-host/revision"),
+      cgroup: Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
+    }
 
-    case Hosts.beat_of(hosts, name) do
+    {:ok, s, {:continue, :beat_of}}
+  end
+
+  # The design's "A start waits on nothing" (F-739): the call to `Hosts` comes after the start,
+  # and an answer other than the host's beat stops this process, which its supervisor restarts.
+  @impl true
+  def handle_continue(:beat_of, s) do
+    case Hosts.beat_of(s.hosts, s.name) do
       {:ok, beat} ->
         send(self(), :beat)
-
-        {:ok,
-         Map.merge(beat, %{
-           hosts: hosts,
-           name: name,
-           reaper: opts[:reaper],
-           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
-           proc: Keyword.get(opts, :proc, "/proc"),
-           revision: Keyword.get(opts, :revision, "/etc/caf-host/revision"),
-           cgroup: Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
-         })}
+        {:noreply, Map.merge(beat, s)}
 
       other ->
-        {:stop, other}
+        {:stop, other, s}
     end
   end
 

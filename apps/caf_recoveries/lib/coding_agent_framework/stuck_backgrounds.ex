@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.StuckBackgrounds do
   outcome is read from the next `background_tasks_changed`: a list without one of those tasks
   is recovered, one that still names them all fails the verify (the remedy leaves the list, and
   the state is asked). A delegate gone first is unknown, asked. A claim a restart cut is asked
-  at `init`.
+  at the first check after its start, before any check acts (`Recoveries.Cut`).
 
   The embedding app's tree starts one per host, given the host's `Sessions.Agents` reader,
   `folds:` (a function answering `{:ok, rows}`, `Stream.rows/1`'s rows), its `Holder` and
@@ -47,6 +47,7 @@ defmodule CodingAgentFramework.StuckBackgrounds do
 
   alias CodingAgentFramework.{Acts, Holder, Recoveries, Sessions, Watch}
   alias CodingAgentFramework.StuckBackgrounds.Groups
+  alias CodingAgentFramework.Recoveries.Cut
 
   @kind "stuck_background"
   @remedy "end"
@@ -129,24 +130,21 @@ defmodule CodingAgentFramework.StuckBackgrounds do
         interval: Keyword.get(opts, :interval),
         actor: "stuck_backgrounds:#{Keyword.fetch!(opts, :host)}",
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
-        seen: %{}
+        seen: %{},
+        cut: :owed
       }
 
-      # A claim this actor wrote, or a person's it took (F-192), and did not act on: never
-      # acted on; its state is a person's.
-      case Acts.interrupt(s.acts, s.actor) do
-        {:ok, cut} ->
-          for id <- cut, {:ok, row} <- [Acts.get(s.acts, id)], do: ask(s, row, :interrupted)
-          send(self(), :tick)
-          {:ok, s}
-
-        {_, reason} ->
-          {:stop, reason}
-      end
+      # The first tick takes the restart's cut first (F-739, `Recoveries.Cut`).
+      send(self(), :tick)
+      {:ok, s}
     else
       {:refused, reason} -> {:stop, reason}
     end
   end
+
+  # A claim this actor wrote, or a person's it took (F-192), and did not act on: never acted on;
+  # its state is a person's. No check acts before it is taken.
+  defp take_cut(s), do: Cut.take(s, &ask(s, &1, :interrupted))
 
   # Each reader given, or made from the host's records.
   defp readers(opts) do
@@ -178,6 +176,13 @@ defmodule CodingAgentFramework.StuckBackgrounds do
   end
 
   defp check_now(s) do
+    case take_cut(s) do
+      %{cut: :done} = s -> checked(s)
+      s -> {s.cut, s}
+    end
+  end
+
+  defp checked(s) do
     with {:ok, list} <- Watch.remedies(s.watch, :list),
          {:ok, folds} <- s.folds.() do
       owed = owed(Sessions.Agents.rows(s.agents), folds)

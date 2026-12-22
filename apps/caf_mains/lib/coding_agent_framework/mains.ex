@@ -39,8 +39,9 @@ defmodule CodingAgentFramework.Mains do
   origins of one name a directory each.
 
   **Main sessions** are agent rows of kind `main` in `Sessions`. The ones the app names
-  (`mains:`, name to project) are declared there before `start_link/1` returns, so the tree
-  holds them and each can start its first delegate. `start_main/5` starts one.
+  (`mains:`, name to project) are checked by `start_link/1` and declared there right after it,
+  before any call to it is read (F-739), so the tree holds them and each can start its first
+  delegate. `start_main/5` starts one.
 
   **A start** (`start_main/5`; the design's `start_main(project, name, brief)`) checks the
   project and its checkout, and that the name is free: no agent row, or a declared main session
@@ -506,18 +507,24 @@ defmodule CodingAgentFramework.Mains do
       # A start waiting for its lease when the Scheduler ends is refused: its queue is gone.
       s = Map.put(s, :scheduler_ref, s.scheduler && Process.monitor(s.scheduler))
 
-      # The declared main sessions are rows before `start_link` returns: a tool call the app
-      # sends right after its start may name one, and `Grants` reads the tree from the rows.
-      # An imported conversation's row first (F-156), so a declared name it takes is stopped,
-      # with its session to resume, not declared.
-      imported(s)
+      # The config's mains are checked here, so a bad one fails the start; `Sessions` is asked
+      # for their rows after it (F-739, "A start waits on nothing").
+      mains = Keyword.get(opts, :mains, %{})
 
-      case declare(s, Keyword.get(opts, :mains, %{})) do
-        :ok -> {:ok, s, {:continue, :start}}
-        {_, reason} -> {:stop, reason}
+      case Enum.find_value(mains, &bad_main(s, &1)) do
+        nil -> {:ok, Map.put(s, :mains, mains), {:continue, :declare}}
+        {:refused, reason} -> {:stop, reason}
       end
     else
       {_, reason} -> {:stop, reason}
+    end
+  end
+
+  defp bad_main(s, {name, project}) do
+    cond do
+      not Map.has_key?(s.projects, project) -> {:refused, {:unknown_project, project}}
+      name in s.reserved -> {:refused, {:reserved, name}}
+      true -> nil
     end
   end
 
@@ -554,11 +561,7 @@ defmodule CodingAgentFramework.Mains do
 
   defp declare(s, mains) do
     Enum.reduce_while(mains, :ok, fn {name, project}, :ok ->
-      cond do
-        not Map.has_key?(s.projects, project) -> {:halt, {:refused, {:unknown_project, project}}}
-        name in s.reserved -> {:halt, {:refused, {:reserved, name}}}
-        true -> declared(Sessions.declare(s.sessions, name, project))
-      end
+      declared(Sessions.declare(s.sessions, name, project))
     end)
   end
 
@@ -592,7 +595,22 @@ defmodule CodingAgentFramework.Mains do
   defp record(s, target, act, outcome, fields),
     do: Acts.record(s.acts, "mains:#{s.host}", target, act, outcome, fields)
 
+  # The declared main sessions are rows before any call to this process is read: a tool call
+  # the app sends right after its start may name one, and waits for this. `Grants` reads the
+  # tree from the rows, so a tool call another part reads may find a new main's row missing
+  # until this step ends. An imported conversation's row first (F-156), so a declared name it
+  # takes is stopped, with its session to resume, not declared. A declare that does not answer
+  # `{:ok, _}` stops this process, which its supervisor restarts.
   @impl true
+  def handle_continue(:declare, s) do
+    imported(s)
+
+    case declare(s, s.mains) do
+      :ok -> {:noreply, s, {:continue, :start}}
+      {_, reason} -> {:stop, reason, s}
+    end
+  end
+
   def handle_continue(:start, s) do
     # Checkout.tla's Recover: a clone a restart cut is removed; every checkout owes a pull.
     s =

@@ -130,8 +130,7 @@ defmodule CodingAgentFramework.Interventions do
     acts = Keyword.fetch!(opts, :acts)
 
     with {:ok, idb} <- IntakeTable.open(Keyword.fetch!(opts, :intake_db)),
-         {:ok, mdb} <- MailboxTable.open(Keyword.fetch!(opts, :mailbox_db)),
-         {:ok, rows} <- Acts.rows(acts, act: @acts) do
+         {:ok, mdb} <- MailboxTable.open(Keyword.fetch!(opts, :mailbox_db)) do
       host = Keyword.fetch!(opts, :host)
       past = IntakeTable.place(idb, host, @reader) || 0
 
@@ -149,20 +148,35 @@ defmodule CodingAgentFramework.Interventions do
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         # The states already recorded, and the `Intake` row read up to: a restart reads from
         # the stored place, and the states keep each fact to one row.
-        seen: MapSet.new(rows, & &1.state),
+        seen: nil,
         past: past,
         # The place `Intake` last stored, or nil before it took one.
         stored: nil,
         place_every: Keyword.get(opts, :place_every, @place_every)
       }
 
-      # Given at once, so a prune before the first read keeps every prompt past it.
-      s = store(s)
-      send(self(), :check)
-      Process.send_after(self(), :place, s.place_every)
-      {:ok, s}
+      {:ok, s, {:continue, :read}}
     else
       {_, reason} -> {:stop, reason}
+    end
+  end
+
+  # The calls to `Acts` and `Intake` come after the start (F-739, "A start waits on nothing"),
+  # before any message is read. An answer other than the rows stops this process, which its
+  # supervisor restarts.
+  @impl true
+  def handle_continue(:read, s) do
+    case Acts.rows(s.acts, act: @acts) do
+      {:ok, rows} ->
+        # The place is given at once, so a prune before the first read keeps every prompt past
+        # it.
+        s = store(%{s | seen: MapSet.new(rows, & &1.state)})
+        send(self(), :check)
+        Process.send_after(self(), :place, s.place_every)
+        {:noreply, s}
+
+      {_, reason} ->
+        {:stop, reason, s}
     end
   end
 

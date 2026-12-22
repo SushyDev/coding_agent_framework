@@ -1024,6 +1024,8 @@ defmodule CodingAgentFramework.MainsTest do
     # At its next start Mains has Sessions write each named one, stopped, to be resumed.
     GenServer.stop(mains)
     mains = mains(ctx)
+    # Declared after the start (F-739), before any message is read.
+    _ = :sys.get_state(mains)
 
     assert %{kind: "main", status: "stopped", session_id: "s-app", project: "app"} =
              app = Agents.get(ctx.agents, "app-epic")

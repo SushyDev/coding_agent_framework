@@ -21,7 +21,8 @@ defmodule CodingAgentFramework.AbsentMains do
   that person, which no cap of this healer counts. An answer of ok is verified at once from
   the agent row (running or starting is recovered; anything else drops the remedy from the list
   and asks); refused and unknown are asked, never tried again in that state. A claim a restart
-  cut is asked at `init`. Each check passes the absences it no longer reads.
+  cut is asked after its start, before any check acts (`Recoveries.Cut`). Each check passes the
+  absences it no longer reads.
 
   **A resume that waits** (F-203, `Remedies.tla`'s ActWaits and SettleWait): every usable
   account limited, `Mains` keeps the resume as its own row, `waiting` for the reset, and answers
@@ -47,6 +48,7 @@ defmodule CodingAgentFramework.AbsentMains do
 
   alias CodingAgentFramework.{Acts, Sessions, Watch}
   alias CodingAgentFramework.Mains.Starts
+  alias CodingAgentFramework.Recoveries.Cut
 
   @kind "absent_main"
   @remedy "resume"
@@ -114,33 +116,34 @@ defmodule CodingAgentFramework.AbsentMains do
         starts: starts,
         resume: Keyword.fetch!(opts, :resume),
         actor: "absent_mains:#{Keyword.fetch!(opts, :host)}",
-        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end)
+        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+        cut: :owed
       }
 
-      # A claim this actor wrote, or a person's it took (F-192), and did not act on: never
-      # acted on; its state is a person's.
-      case Acts.interrupt(s.acts, s.actor) do
-        {:ok, cut} ->
-          for id <- cut, {:ok, row} <- [Acts.get(s.acts, id)], do: ask(s, row, :interrupted)
-          send(self(), :check)
-          {:ok, s}
-
-        {_, reason} ->
-          {:stop, reason}
-      end
+      # The first check takes the restart's cut first (F-739, `Recoveries.Cut`).
+      send(self(), :check)
+      {:ok, s}
     else
       {:refused, reason} -> {:stop, reason}
     end
   end
 
   @impl true
-  def handle_call(:check, _from, s), do: {:reply, check_now(s), s}
+  def handle_call(:check, _from, s) do
+    s = take_cut(s)
+    {:reply, if(s.cut == :done, do: check_now(s), else: s.cut), s}
+  end
 
   @impl true
   def handle_info(:check, s) do
-    check_now(s)
+    s = take_cut(s)
+    if s.cut == :done, do: check_now(s)
     {:noreply, s}
   end
+
+  # A claim this actor wrote, or a person's it took (F-192), and did not act on: never acted on;
+  # its state is a person's. No check acts before it is taken.
+  defp take_cut(s), do: Cut.take(s, &ask(s, &1, :interrupted))
 
   defp check_now(s) do
     with :ok <- waited(s),
