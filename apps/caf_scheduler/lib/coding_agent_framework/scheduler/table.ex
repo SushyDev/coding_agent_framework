@@ -262,7 +262,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   A pool request's grant (F-370, `Pool.tla`'s `Grant`): in one immediate transaction, its shared
   units fit as in `grant/5`, then `choose` gets every unreleased lease and the units they hold,
   and answers where to grant, `%{host: name, units: units, holder: holder}`, or nil. The lease
-  is written with that host, units and holder (the workstation's own, F-619) and the
+  is written with that host, units and holder (the workstation's own, F-619), the `estimate`
+  and `short` it was checked by when `choose` gives them (the workstation's, F-747), and the
   request's `needs`, `run` and `copy`. Answers `{:ok, lease}`, or `{:full, resource}` with
   `:pool` when no host was chosen.
   """
@@ -287,7 +288,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
           {:full, :pool}
 
         true ->
-          request = %{request | units: place.units, holder: place.holder}
+          # F-747: a grant on the workstation keeps the estimate it was checked by.
+          request = Map.merge(request, Map.take(place, [:units, :holder, :estimate, :short]))
           own = [run: request[:run], copy: request[:copy]]
           extra = [waited: now - request.asked_at, host: place.host, needs: request.needs]
           {:ok, insert(db, request, "granted", now, extra ++ own)}

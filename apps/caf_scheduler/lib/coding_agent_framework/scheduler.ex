@@ -192,6 +192,14 @@ defmodule CodingAgentFramework.Scheduler do
   short runs' leases hold fewer than `short.reserve` is granted at once (`ShortFindsSlot`), and
   so is a landing while the landings' leases hold fewer than `landing_reserve`.
 
+  **A pool grant on the workstation** (F-747, `Schedule.tla`'s shape `ReservesPool`) is
+  estimated as a local heavy run is, when this host is checked as its member: by its `key:`'s
+  times on this host and its `bound:` (`Short.estimate/3`), with the workstation's `units`. A
+  short one takes any free unit, the short ones among them; one with no estimate is long. Its
+  lease row keeps the `estimate` and `short`, so the shares count it as they count a local
+  lease, and its time joins the key's. A grant on a remote member keeps neither: a remote
+  member keeps no short share.
+
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
   beside what waiting higher classes hold (`Scheduler.Table.grant/5`). Its id is the lease's
@@ -1613,11 +1621,8 @@ defmodule CodingAgentFramework.Scheduler do
         [%{name: s.host, has: ws.has, out: {:lacks, [:local]}}]
 
       true ->
-        %{units: units} = on_member(s, req)
-
-        check =
-          Short.check(%{units: units, short: false}, s.short)
-          |> Reserve.check(req.class, s.landing_reserve)
+        placed = on_member(s, req)
+        check = Reserve.check(placed.check, req.class, s.landing_reserve)
 
         veto = if bars?(s, %{req | host: s.host}), do: [barred(s)]
         member = Pool.member(s.host, ws, veto, leases, own)
@@ -1675,9 +1680,17 @@ defmodule CodingAgentFramework.Scheduler do
   defp pool_read(_s, _req), do: nil
 
   # A grant on this host takes its member's units over the request's own, under the holder the
-  # wrapper runs it by.
-  defp on_member(s, req),
-    do: %{host: s.host, units: Map.merge(req.units, s.pool.workstation.units), holder: req.local}
+  # wrapper runs it by. F-747: it is estimated as a local run is (`short_estimated/2`), so its
+  # `check` names the long runs' share only when it is long, and its row keeps the estimate.
+  defp on_member(s, req) do
+    # The ask's own `check`, made before a member was known, does not name the member's units.
+    units = Map.merge(req.units, s.pool.workstation.units)
+    placed = short_estimated(%{Map.delete(req, :check) | units: units}, s)
+
+    %{host: s.host, units: placed.units, holder: req.local}
+    |> Map.merge(Map.take(placed, [:estimate, :short]))
+    |> Map.put(:check, Map.get(placed, :check, placed.units))
+  end
 
   # Each held pool host's name to the why its hold row gives.
   defp holds(s), do: Map.new(Table.held_hosts(s.db), &{&1.host, &1.why})
