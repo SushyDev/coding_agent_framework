@@ -1,13 +1,8 @@
 -------------------------------- MODULE Feed --------------------------------
 (***************************************************************************)
-(* A feed (F-754): a subscriber gets a snapshot of the rows in its scope   *)
-(* with a version, then batches of upserts and deletes, each with the     *)
-(* version it was read at. Writers stamp each change with the store's     *)
-(* clock in the change's own transaction, and keep a tombstone for each   *)
-(* delete. The feed reads the table from its position at each wake-up,   *)
-(* so it hands on table rows, never what a writer sent. Each batch names  *)
-(* the version of the one before it; a subscriber that finds a gap, a    *)
-(* feed's end or a cut asks for a new snapshot.                           *)
+(* A feed (F-754), as docs/design.md "Feeds" sets it: a snapshot with a   *)
+(* version, then batches of table rows read at the feed's position, each  *)
+(* naming the version before it.                                           *)
 (*                                                                         *)
 (* Models these modules of CodingAgentFramework, to be built by F-755:    *)
 (*   Store          the clock row and its bump in the writer's            *)
@@ -18,13 +13,11 @@
 (*   Feed.subscribe the snapshot call;                                    *)
 (*   the embedding app's one subscriber per feed: the chain check.        *)
 (*                                                                         *)
-(* Left abstract: the row's values (a row is its scope and its version);  *)
-(* the wake-up, a message to the live feed after the commit, as `dirty`   *)
-(* (a wake-up to a feed that is down is lost, and its start reads all);   *)
-(* the time a tombstone is kept (a prune may come at any step); one       *)
-(* subscriber in one scope, `Watched`, the node's one subscription;       *)
-(* the subscribe's catch-up of other subscriptions; the store's busy      *)
-(* bound (a read is busy or not).                                         *)
+(* Left abstract: a row's values (it is its scope and version); the       *)
+(* wake-up, as `dirty` (lost when the feed is down; its start reads all); *)
+(* a tombstone's age (a prune at any step); one subscriber, the node's,    *)
+(* in scope `Watched`: a project, or "all"; the subscribe's catch-up of   *)
+(* other subscriptions; the busy bound (a read is busy or not).            *)
 (*                                                                         *)
 (* Breaks, each a rule a property rests on: "VersionLater" (rule 2, a     *)
 (* change stamped apart from its transaction) and "SilentCut" (a slow     *)
@@ -39,7 +32,7 @@ EXTENDS Integers, Sequences
 CONSTANTS
     Ids,         \* the rows' keys
     Scopes,      \* the scopes a row can be in
-    Watched,     \* the subscriber's scope, one of Scopes
+    Watched,     \* the subscriber's scope: one of Scopes, or "all" for every scope
     MaxVersion,  \* the writes, at most
     MaxBox,      \* the subscriber's mailbox bound
     MaxCrash,    \* the feed's ends, at most
@@ -79,7 +72,9 @@ table == <<clock, rows, tombs, floor, hist>>
 subscriber == <<sub, subEp, subVer, subRows, stale>>
 
 NoReg == [ep |-> 0, sent |-> 0, cut |-> FALSE, told |-> FALSE]
-Scoped(r) == {<<id, r[id].ver>> : id \in {i \in Ids : r[i].scope = Watched}}
+\* A row is in the subscriber's scope; "all" holds every row present, so none leaves it.
+In(sc) == IF Watched = "all" THEN sc # NoScope ELSE sc = Watched
+Scoped(r) == {<<id, r[id].ver>> : id \in {i \in Ids : In(r[i].scope)}}
 Msg(k, ep, prev, ver, ups, dels, why) ==
     [k |-> k, ep |-> ep, prev |-> prev, ver |-> ver, ups |-> ups, dels |-> dels, why |-> why]
 
@@ -133,8 +128,8 @@ ReadOk ==
            seen == IF full THEN Ids
                    ELSE {id \in Ids : rows[id].ver > pos \/ tombs[id] > pos}
            ups == {<<id, rows[id].ver>> :
-                     id \in {i \in seen : rows[i].scope = Watched /\ rows[i].ver > pos}}
-           dels == {id \in seen : known[id] = Watched /\ rows[id].scope # Watched
+                     id \in {i \in seen : In(rows[i].scope) /\ rows[i].ver > pos}}
+           dels == {id \in seen : In(known[id]) /\ ~In(rows[id].scope)
                                    /\ (Break # "KeepOnLeave" \/ rows[id].scope = NoScope)}
            send == reg.ep > 0 /\ ~reg.cut /\ (ups # {} \/ dels # {} \/ reg.told)
            room == Len(box) < MaxBox
@@ -298,6 +293,12 @@ Quiet ==
 BusyTold ==
     (busyOn /\ up /\ reg.ep = subEp /\ reg.ep > 0 /\ ~reg.cut /\ sub = "live")
         => (stale \/ \E i \in 1..Len(box) : box[i].k = "behind" /\ box[i].ep = subEp)
+
+\* No row leaves "all": its every delete is of a row the table no longer holds.
+AllOnlyDeletes ==
+    Watched = "all" =>
+        \A i \in 1..Len(box) :
+            box[i].k = "batch" => \A id \in box[i].dels : hist[box[i].ver][id].scope = NoScope
 
 \* A version never goes back within one subscription.
 VersionNeverBack ==

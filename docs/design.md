@@ -7150,7 +7150,7 @@ contract and its model, `Feed.tla`; F-755 builds it. Nothing below is built yet.
 2. Each change's version is written in the same transaction as the change.
 3. Current values only: a feed may join several changes of one row. It is not a log.
 4. On a hole in the versions, or a restart of the part, the subscriber gets a new snapshot.
-5. A feed's scope is a project or an agent.
+5. A feed's scope is a project or an agent, or `:all`: every project at once.
 6. One subscription per feed serves the whole node; the app hands changes on to its viewers.
 7. A turn's row is in a feed. Its text never is.
 8. Pane events (live text, activity) are a separate, lossy kind and are not a feed.
@@ -7177,7 +7177,7 @@ A wake-up to a feed that is down is lost, and a feed that starts reads the whole
 **The types.**
 
 ```elixir
-@type scope :: {:project, String.t()} | {:agent, String.t()}
+@type scope :: {:project, String.t()} | {:agent, String.t()} | :all
 @type version :: non_neg_integer          # the store's clock
 @type epoch :: String.t()                 # the feed's start and the file's `born`
 
@@ -7220,29 +7220,34 @@ The app's viewers check the same chain on what the app hands on, where loss is r
   rows, and a row it lacks is gone.
 - A row that leaves a scope is a delete `:left_scope` in the old scope and an upsert in the new
   one, from the feed's scope map.
+- `:all` holds every row of the kind, so a row that moves between projects is one upsert on one
+  ref, in order; no row leaves it but by a delete. Its snapshot is bounded by the kind's written
+  end (below): a kind whose rows never leave has no `:all`. It takes the same hole rule.
 - A slow or dead subscriber: before each send the feed reads the subscriber's mailbox length.
   Over the bound it sends one `behind :too_slow` and nothing more on that ref. A writer never
   waits on a subscriber: its wake-up is a message, and the feed reads on its own.
 - A busy store: `subscribe` answers `{:unknown, :store_busy}`. A busy read sends `behind
   :store_busy` once, and the feed reads again after `Store.busy_bound/0`, one timer it states.
+  It is no hidden retry, since subscribers are told of it.
 - Cost: nothing is written and nothing polls while nothing changes. A change costs its writer
-  one more update (the clock) and, for a delete, one insert. Targets for F-755 to measure on an
-  idle host: a snapshot of 1,000 rows in under 50 ms, and an upsert to the subscriber in under
-  5 ms.
+  one more update (the clock), and a delete one insert. F-755 measures, on an idle host: a
+  snapshot of 1,000 rows in under 50 ms, an upsert to the subscriber in under 5 ms.
 
 **The six feeds against today's tables** (F-754's survey; the build note has the details):
 
 | Feed | Fits | Does not fit yet |
 |---|---|---|
-| agents and delegates | both in `caf.db`, one writer each | an agent's row is reused at a restart and its project and parent can change; `delegates` has no scope column; turn state is computed, not stored |
+| agents and delegates | both in `caf.db`, one writer each | an agent's row is reused at a restart and its project and parent can change; `delegates` needs a scope column; turn state is computed, not stored |
 | records | soft deletes, one writer, a `project` | no agent column |
 | messages and prompts | `messages` has one writer | prompts have no table; `messages` has no project; rows are never deleted, so the set only grows |
-| runs and leases | one writer each | `jobs` and `runs` live in their own files; `leases` has no scope column |
+| runs and leases | separate feeds, each over one file: they need no common version | `leases` needs a scope column |
 | hosts | one writer | `host_beats` sends no wake-up and goes stale by time, not by a write |
 | usage | one writer | the `Reader` hard-deletes with no tombstone; scoped by account, not project |
 
-A row leaves a feed only by a written change. A rule such as "the last day's messages" has no
-version when a row ages out, so each such feed needs a written field that ends a row's place.
+Each writer stamps a fed row's scope as a column, so a scope never changes through a join with
+no version on the row. A row leaves a feed only by a written change. A rule such as "the last
+day's messages" has no version when a row ages out, so each such feed needs a written field that
+ends a row's place.
 
 **What it replaces.** Once a kind has a feed, the app's cue topics for it leave `topics/1`, and
 the panel's re-reads by id go. Cues stay as the parts' own wake-ups.
