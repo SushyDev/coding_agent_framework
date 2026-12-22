@@ -1195,7 +1195,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     test "a lease answer that meets a busy store is served again, and nothing dies", ctx do
       alias CodingAgentFramework.Store
-      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      ctx = with_seats(ctx, 1)
       hold(ctx)
       {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
       stream_row(ctx, one, &(&1.requests["req-" <> u] != nil))
@@ -1217,6 +1217,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
 
     test "a refusal at the deadline keeps what the call last answered", ctx do
+      now = Agent.get(ctx.clock, & &1)
+
+      # Not yet due: a settle between the two writes would refuse the row with no reason in it.
       id =
         Table.starting(ctx.dtable, %{
           host: "test",
@@ -1224,10 +1227,10 @@ defmodule CodingAgentFramework.DelegatesTest do
           name: "app-unit-lost",
           model: "opus",
           brief_uuid: "x",
-          deadline: Agent.get(ctx.clock, & &1)
+          deadline: now + 60_000
         })
 
-      Table.update(ctx.dtable, id, reason: "timeout 30000")
+      Table.update(ctx.dtable, id, reason: "timeout 30000", deadline: now)
       Delegates.cue(ctx.delegates, %{topic: "sessions:test", ids: []})
 
       assert {:ok, %{reason: "interrupted; its call last answered timeout 30000"}} =
