@@ -127,13 +127,20 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
              "INDEX messages_ride"
   end
 
+  # The read runs in a task that this process traces: a process gets no trace of itself.
   defp plan(db, read) do
+    reader = Task.async(fn -> receive(do: (:read -> read.())) end)
+    pid = reader.pid
     :erlang.trace_pattern({Store, :query, 3}, true, [:local])
-    :erlang.trace(self(), true, [:call])
-    read.()
-    :erlang.trace(self(), false, [:call])
+    :erlang.trace(pid, true, [:call])
+    send(pid, :read)
+    Task.await(reader)
     :erlang.trace_pattern({Store, :query, 3}, false, [:local])
-    assert_received {:trace, _, :call, {Store, :query, [_, sql, args]}}
+
+    # Trace messages arrive on their own time: every one sent is in once this answer is.
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
+    assert_received {:trace, ^pid, :call, {Store, :query, [_, sql, args]}}
 
     db
     |> Store.query("EXPLAIN QUERY PLAN " <> sql, args)
