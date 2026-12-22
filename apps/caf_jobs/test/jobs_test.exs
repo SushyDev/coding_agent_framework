@@ -438,7 +438,14 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:unknown, _} = Jobs.settle(jobs, "je")
     assert %{state: "running"} = Enum.find(Jobs.rows(jobs), &(&1.id == "je"))
     File.write!(exit, "6\n")
-    assert {:ok, %{state: "exited", code: 6}} = Jobs.settle(jobs, "je")
+
+    # `Jobs`' own settle, queued at its start, may write the end first; this one is then refused.
+    case Jobs.settle(jobs, "je") do
+      {:ok, row} -> assert %{state: "exited", code: 6} = row
+      refused -> assert refused == {:refused, {:ended, "exited"}}
+    end
+
+    assert %{state: "exited", code: 6} = Enum.find(Jobs.rows(jobs), &(&1.id == "je"))
   end
 
   test "JobSettles: a late end the app could not store stays owed, and is handed again at a cue",
