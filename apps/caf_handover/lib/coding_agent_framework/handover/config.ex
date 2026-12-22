@@ -3,8 +3,10 @@ defmodule CodingAgentFramework.Handover.Config do
   What an app declares for the handover (F-788), checked once at the start, and the order it
   sets.
 
-  The app names the Claude Code release it wants and, per agent, the model. `model` is a full
-  id, compared as exact text with the id the status line reports. An agent not in `agents`
+  The app names the Claude Code release it wants and, per agent, the model and, optionally, the
+  account. `model` is a full id, compared as exact text with the id the status line reports. An
+  agent with no `account` stays on its own account, which is right by definition; one with an
+  `account` is moved there. A named account is taken as named. An agent not in `agents`
   takes no part. `first` and `last` are optional and default to `[]`.
 
       iex> alias CodingAgentFramework.Handover.Config
@@ -33,7 +35,7 @@ defmodule CodingAgentFramework.Handover.Config do
   @type agent :: String.t()
   @type t :: %__MODULE__{
           release: String.t(),
-          agents: %{agent => %{model: String.t()}},
+          agents: %{agent => %{required(:model) => String.t(), optional(:account) => String.t()}},
           first: [agent],
           last: [agent]
         }
@@ -161,13 +163,21 @@ defmodule CodingAgentFramework.Handover.Config do
   defp each_agent(agents) do
     Enum.reduce_while(Enum.sort(agents), {:ok, agents}, fn
       {name, %{model: model} = want}, acc
-      when is_binary(name) and name != "" and is_binary(model) and model != "" and
-             map_size(want) == 1 ->
-        {:cont, acc}
+      when is_binary(name) and name != "" and is_binary(model) and model != "" ->
+        if want_ok?(want), do: {:cont, acc}, else: {:halt, {:refused, {:agent, name, want}}}
 
       {name, want}, _ ->
         {:halt, {:refused, {:agent, name, want}}}
     end)
+  end
+
+  # Only `model` and an optional `account`, each a text that is not empty.
+  defp want_ok?(want) do
+    case Map.delete(want, :model) do
+      empty when empty == %{} -> true
+      %{account: account} = rest -> map_size(rest) == 1 and is_binary(account) and account != ""
+      _ -> false
+    end
   end
 
   defp list(spec, key, agents) do

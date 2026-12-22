@@ -20,6 +20,13 @@ defmodule CodingAgentFramework.HandoverPureTest do
                Config.new(%{release: "2.1.322", agents: %{"a" => @m}})
     end
 
+    test "takes an agent's account, when it names one" do
+      agents = %{"a" => %{model: "m-1", account: "w"}, "b" => @m}
+
+      assert {:ok, %Config{agents: ^agents}} =
+               Config.new(%{release: "2.1.322", agents: agents})
+    end
+
     test "refuses each problem by name, and fixes none" do
       ok = %{release: "2.1.322", agents: %{"a" => @m, "b" => @m}}
 
@@ -35,6 +42,12 @@ defmodule CodingAgentFramework.HandoverPureTest do
             {%{ok | agents: %{"a" => %{model: "m", effort: "high"}}},
              {:agent, "a", %{model: "m", effort: "high"}}},
             {%{ok | agents: %{a: @m}}, {:agent, :a, @m}},
+            {%{ok | agents: %{"a" => %{model: "m", account: ""}}},
+             {:agent, "a", %{model: "m", account: ""}}},
+            {%{ok | agents: %{"a" => %{model: "m", account: :w}}},
+             {:agent, "a", %{model: "m", account: :w}}},
+            {%{ok | agents: %{"a" => %{model: "m", account: "w", effort: "high"}}},
+             {:agent, "a", %{model: "m", account: "w", effort: "high"}}},
             {Map.put(ok, :first, "a"), {:list, :first, "a"}},
             {Map.put(ok, :last, [:a]), {:list, :last, [:a]}},
             {Map.put(ok, :first, ["a", "b", "a"]), {:twice, :first, "a"}},
@@ -72,7 +85,8 @@ defmodule CodingAgentFramework.HandoverPureTest do
 
   describe "Facts.read/3" do
     @want %{release: "2.1.322", model: "m-1"}
-    @row %{alive: :live, version: "2.1.322", line_model: "m-1", line_at: 100}
+    @row %{alive: :live, version: "2.1.322", line_model: "m-1", line_at: 100, account: "w"}
+    @facts %{release: "2.1.322", model: "m-1", account: "w"}
 
     test "a process that is not live is not running" do
       for alive <- [:replaced, :gone, :unknown] do
@@ -87,19 +101,24 @@ defmodule CodingAgentFramework.HandoverPureTest do
       assert Facts.read(Map.delete(@row, :line_model), @want) == {:not_read, :model}
     end
 
-    test "both facts compare as exact text" do
-      assert Facts.read(@row, @want) == {:current, %{release: "2.1.322", model: "m-1"}}
+    test "each fact compares as exact text" do
+      assert Facts.read(@row, @want) == {:current, @facts}
+      assert Facts.read(@row, %{@want | model: "m-1[1m]"}) == {:old, @facts}
+      assert Facts.read(@row, %{@want | release: "2.1.322 "}) == {:old, @facts}
+      assert Facts.read(@row, Map.put(@want, :account, "w")) == {:current, @facts}
+      assert Facts.read(@row, Map.put(@want, :account, "v")) == {:old, @facts}
+    end
 
-      assert Facts.read(@row, %{@want | model: "m-1[1m]"}) ==
-               {:old, %{release: "2.1.322", model: "m-1"}}
+    test "the account is read only when the app names one" do
+      assert Facts.read(Map.delete(@row, :account), @want) ==
+               {:current, %{@facts | account: nil}}
 
-      assert Facts.read(@row, %{@want | release: "2.1.322 "}) ==
-               {:old, %{release: "2.1.322", model: "m-1"}}
+      assert Facts.read(%{@row | account: nil}, Map.put(@want, :account, "w")) ==
+               {:not_read, :account}
     end
 
     test "a status line drawn before since: is not read" do
-      assert Facts.read(@row, @want, since: 100) ==
-               {:current, %{release: "2.1.322", model: "m-1"}}
+      assert Facts.read(@row, @want, since: 100) == {:current, @facts}
 
       assert Facts.read(@row, @want, since: 101) == {:not_read, :model}
       assert Facts.read(%{@row | line_at: nil}, @want, since: 1) == {:not_read, :model}
