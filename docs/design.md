@@ -5844,6 +5844,21 @@ service holds its state as its held process (pid and start time) and its restart
 never holds a Claude Code session; agents are started as delegates. Any agent the tree holds may
 start one (`Grants.may_start_service?`).
 
+A service's process may end on its own. The settle reads each running row's process, and a row
+whose process and socket read dead is written `gone`, its forward ended (`Team.tla`'s GoneSaid,
+F-752). A gone row keeps its owner, who restarts or stops it, and it ends with its owner as a
+running one does. A restart writes `restarting`, ends the process, and starts it again only while
+the row still says `restarting`. The settle ends a restarting row that a restart of the framework
+cut, once its end's bound has passed; a call slower than that loses its row, and answers
+`{:refused, {:cut, %{state: "ended"}}}` (RestartRevives). Before that guard (F-732, F-746), the
+call wrote over the settle's end, so the row ran again with no owner, which no agent could fix.
+
+**A service with no owner** breaks `OneOwner`, and only a past fault leaves one. The settle gives
+it to its project's main session (`Grants.project_mains/2`), as an act `adopted` by `services`,
+so that main session can stop or restart it. When every main session of the project has ended,
+the service ends, as a main session's services end with it. With no main session, or more than
+one live, the row stays as it is and the operator fixes it.
+
 A service's end sends TERM to its process group, while its pid still has its recorded start
 time, and KILL to the group after a grace (the call's timeout), as its own step: the end is
 done only once the socket reads dead. A group signal that fails while every member of the

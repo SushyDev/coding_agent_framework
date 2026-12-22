@@ -34,6 +34,12 @@
 (* the owner's parent, handed to the owner's parent or a child, and ended  *)
 (* or kept when its owner ends: kept for a delegate's main session, and    *)
 (* ended with a main session, kept or not, since the operator owns nothing.*)
+(* A restart writes `restarting`, then its call starts the service again   *)
+(* only while the row still says so: Services' settle may end a restarting *)
+(* row first, as it ends one a restart of the framework cut, and that end  *)
+(* stands (RestartRevives, F-752). A running service's process may end on  *)
+(* its own; the settle reads it and writes `gone`, which its owner stops   *)
+(* or restarts (GoneSaid; NoGoneSettle).                                  *)
 (*                                                                         *)
 (* The operator may force a main session's end (F-170; Forcing): the same  *)
 (* end, its checks of the delegates and the idle turn kept, which does not *)
@@ -229,6 +235,7 @@ CONSTANTS
     Forcing,      \* the operator may force a main session's end (F-170)
     Settling,     \* Delegates' settle walks its rows while fixes' calls wait (F-344)
     SeatRows,     \* rows stored to finished delegates for the seat pass (F-654); 0 leaves it out
+    ServiceRuns,  \* a restart is its row's write and then its call's, and a process may end on its own (F-752)
     Break       \* "none", or the guard made wrong (see Breaks)
 
 Breaks == {
@@ -256,6 +263,8 @@ Breaks == {
     "EndBusy",               \* a main session's end does not wait for it to be idle
     "EndByAgent",            \* a main session may end another main session
     "MainKeeps",             \* a kept service of an ended main session is kept, for no one
+    "RestartRevives",        \* a restart's call starts a row the settle ended (F-752)
+    "NoGoneSettle",          \* the settle leaves a row running after its process ended (F-752)
     "NoPointer",             \* a row too long to type waits for a waiter (F-132), never typed
     "EndInMemory",           \* the end asked is held by its call only, so a restart forgets it
     "ResumeEnding",          \* a resume takes a main session whose end is asked
@@ -354,9 +363,11 @@ VARIABLES
     fixed,     \* ghost: the states <<t, epoch>> a fix acted on
     twice,     \* ghost: a fix acted on a state a fix acted on before
     cut,       \* ghost: the states whose claim a restart cut off before any fix
-    svc,       \* table: s -> "none", "running", "ended"
+    svc,       \* table: s -> "none", "running", "gone", "restarting", "ended"
     owner,     \* table: s -> its owner, or None
     keep,      \* table: s -> kept for the owner's parent when the owner ends
+    restartCall,     \* in memory: the services whose restart's call is under way
+    exited,    \* the services whose running process ended and whose row is not settled yet
     wrong,     \* ghost: what a guard should have refused
     ending,    \* table: the main sessions whose end is asked and whose row is not ended yet
     forcedEnd, \* table: the main sessions whose end the operator forced (F-170)
@@ -380,7 +391,7 @@ VARIABLES
 
 agentVars == <<proc, epoch, life, faults, turned, held, reqs>>
 claimVars == <<claims, done, calls, fixed, twice, cut>>
-svcVars == <<svc, owner, keep>>
+svcVars == <<svc, owner, keep, restartCall, exited>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, dlost, dwrong>>
 qvars == <<qst, qclaims>>
 settleVars == <<walk, asking>>
@@ -465,7 +476,7 @@ Init ==
     /\ held = [a \in Agents |-> {}] /\ reqs = 0
     /\ claims = {} /\ done = {} /\ calls = {} /\ fixed = {} /\ twice = FALSE /\ cut = {}
     /\ svc = [s \in Services |-> "none"] /\ owner = [s \in Services |-> None]
-    /\ keep = [s \in Services |-> FALSE]
+    /\ keep = [s \in Services |-> FALSE] /\ restartCall = {} /\ exited = {}
     /\ wrong = {} /\ ending = {} /\ forcedEnd = {}
     /\ row = [i \in Ids |-> D!NoRow] /\ hand = {} /\ claimed = {}
     /\ wire = [i \in Ids |-> 0] /\ waiter = [a \in Agents |-> 0]
@@ -488,7 +499,8 @@ FrameworkDies ==
     /\ Cl("none")!Restart
     /\ D!Restart
     /\ ending' = IF Break = "EndInMemory" THEN {} ELSE ending
-    /\ UNCHANGED <<agentVars, svcVars, qvars, wrong, forcedEnd>>
+    /\ restartCall' = {}
+    /\ UNCHANGED <<agentVars, svc, owner, keep, exited, qvars, wrong, forcedEnd>>
 
 FrameworkStarts ==
     /\ ~up /\ up' = TRUE
@@ -787,16 +799,61 @@ ServiceStarts(a, s) ==
     /\ up /\ svc[s] = "none" /\ Live(a)
     /\ svc' = [svc EXCEPT ![s] = "running"] /\ owner' = [owner EXCEPT ![s] = a]
     /\ keep' \in {[keep EXCEPT ![s] = k] : k \in BOOLEAN}
-    /\ UNCHANGED <<svcOthers, wrong>>
+    /\ UNCHANGED <<svcOthers, restartCall, exited, wrong>>
 
-\* A restart or a stop: a stop ends the service; a restart leaves it running.
+\* A kept service goes to a delegate's main session; one a main session kept
+\* ends with it, since the operator owns nothing.
+Kept(s) == keep[s] /\ (owner[s] \in Delegates \/ Break = "MainKeeps")
+
+\* A row that holds its service: running, or gone once its process ended.
+Owned(s) == svc[s] \in {"running", "gone"}
+
+\* A restart or a stop, of a running or a gone service: a stop ends it; a
+\* restart writes `restarting` and its call goes on.
 ServiceFixed(c, s) ==
-    /\ up /\ svc[s] = "running" /\ Live(c) /\ MayFixService(c, owner[s])
-    /\ \/ svc' = [svc EXCEPT ![s] = "ended"] /\ owner' = [owner EXCEPT ![s] = None]
-       \/ UNCHANGED <<svc, owner>>
+    /\ up /\ Owned(s) /\ Live(c) /\ MayFixService(c, owner[s])
+    /\ \/ /\ svc' = [svc EXCEPT ![s] = "ended"] /\ owner' = [owner EXCEPT ![s] = None]
+          /\ UNCHANGED restartCall
+       \/ ServiceRuns /\ svc' = [svc EXCEPT ![s] = "restarting"] /\ restartCall' = restartCall \cup {s}
+          /\ UNCHANGED owner
+       \/ ~ServiceRuns /\ UNCHANGED <<svc, owner, restartCall>>
+    /\ exited' = exited \ {s}
     /\ wrong' = wrong \cup (IF c = owner[s] \/ IsChild(owner[s], c) \/ c \in Operators
                               THEN {} ELSE {"service fix"})
     /\ UNCHANGED <<svcOthers, keep>>
+
+\* The restart's call starts the service, by a write that expects `restarting`:
+\* one the settle ended stays ended, and the call answers so. The start reads
+\* its owner's end as it writes, as any start does (F-83): ended, or kept.
+RestartLaunched(s) ==
+    LET o == owner[s]
+        gone == o \in Agents /\ proc[o] = "ended"
+    IN
+    /\ up /\ s \in restartCall /\ restartCall' = restartCall \ {s}
+    /\ IF svc[s] = "restarting" \/ Break = "RestartRevives"
+         THEN IF gone /\ ~Kept(s)
+                THEN svc' = [svc EXCEPT ![s] = "ended"] /\ owner' = [owner EXCEPT ![s] = None]
+                ELSE /\ svc' = [svc EXCEPT ![s] = "running"]
+                     /\ owner' = IF gone THEN [owner EXCEPT ![s] = Main(o)] ELSE owner
+         ELSE UNCHANGED <<svc, owner>>
+    /\ UNCHANGED <<svcOthers, keep, exited, wrong>>
+
+\* The settle ends a restarting row: one a restart of the framework cut, and,
+\* since it cannot tell, one whose call is slow past its deadline.
+RestartSettled(s) ==
+    /\ up /\ svc[s] = "restarting"
+    /\ svc' = [svc EXCEPT ![s] = "ended"] /\ owner' = [owner EXCEPT ![s] = None]
+    /\ UNCHANGED <<svcOthers, keep, restartCall, exited, wrong>>
+
+\* A running service's process ends on its own; the settle reads it and says so.
+ServiceExits(s) ==
+    /\ ServiceRuns /\ svc[s] = "running" /\ s \notin exited /\ exited' = exited \cup {s}
+    /\ UNCHANGED <<svcOthers, svc, owner, keep, restartCall, wrong>>
+
+ServiceGone(s) ==
+    /\ up /\ svc[s] = "running" /\ s \in exited /\ Break # "NoGoneSettle"
+    /\ svc' = [svc EXCEPT ![s] = "gone"] /\ exited' = exited \ {s}
+    /\ UNCHANGED <<svcOthers, owner, keep, restartCall, wrong>>
 
 ServiceHanded(c, s, b) ==
     LET o == owner[s] IN
@@ -804,20 +861,18 @@ ServiceHanded(c, s, b) ==
     /\ Live(c) /\ Live(o) /\ Live(b) /\ MayHand(c, o, b)
     /\ owner' = [owner EXCEPT ![s] = b]
     /\ wrong' = wrong \cup (IF c = o /\ (IsChild(o, b) \/ IsChild(b, o)) THEN {} ELSE {"hand"})
-    /\ UNCHANGED <<svcOthers, svc, keep>>
+    /\ UNCHANGED <<svcOthers, svc, keep, restartCall, exited>>
 
-\* A kept service goes to a delegate's main session; one a main session kept
-\* ends with it, since the operator owns nothing.
-Kept(s) == keep[s] /\ (owner[s] \in Delegates \/ Break = "MainKeeps")
 
 ServiceOwnerEnded(s) ==
-    /\ up /\ svc[s] = "running" /\ owner[s] \in Agents /\ proc[owner[s]] = "ended"
+    /\ up /\ Owned(s) /\ owner[s] \in Agents /\ proc[owner[s]] = "ended"
     /\ Kept(s) \/ Break # "NoOwnerWatch"
     /\ IF Kept(s)
          THEN owner' = [owner EXCEPT ![s] = Main(owner[s])] /\ UNCHANGED svc
          ELSE /\ owner' = [owner EXCEPT ![s] = None]
               /\ svc' = IF Break = "OwnerClearedFirst" THEN svc ELSE [svc EXCEPT ![s] = "ended"]
-    /\ UNCHANGED <<svcOthers, keep, wrong>>
+    /\ exited' = IF svc'[s] = "ended" THEN exited \ {s} ELSE exited
+    /\ UNCHANGED <<svcOthers, keep, restartCall, wrong>>
 
 -----------------------------------------------------------------------------
 (* Delegates' one process (F-344): a settle walks the rows one at a time,  *)
@@ -976,6 +1031,8 @@ TeamNext ==
                            \/ \E a \in Agents : ServiceStarts(a, s)
                            \/ \E a \in Actors : ServiceFixed(a, s)
                            \/ \E c \in Agents, b \in Actors : ServiceHanded(c, s, b)
+                           \/ RestartLaunched(s) \/ RestartSettled(s)
+                           \/ ServiceExits(s) \/ ServiceGone(s)
 
 \* A step of the tree leaves Delegates' process as it is; a step of that
 \* process's settle or calls leaves the tree as it is.
@@ -994,6 +1051,8 @@ Fairness ==
     /\ WF_vars(InTree(\E r \in calls : FixActs(r) \/ FixRefused(r)))
     /\ WF_vars(InTree(\E r \in claims : ClaimSettled(r)))
     /\ \A s \in Services : WF_vars(InTree(ServiceOwnerEnded(s)))
+    /\ \A s \in Services : /\ WF_vars(InTree(RestartLaunched(s)))
+                           /\ WF_vars(InTree(RestartSettled(s))) /\ WF_vars(InTree(ServiceGone(s)))
     /\ \A m \in Mains : WF_vars(InTree(EndTerm(m))) /\ WF_vars(InTree(EndSettled(m)))
     /\ \A d \in Delegates : WF_vars(InTree(RefusedEnded(d)))
     \* Delegates' process walks its rows, and serves each call.
@@ -1017,7 +1076,8 @@ TypeOK ==
          [by : Actors, t : Agents, s : 0..MaxEpoch, act : Kinds \cup {"answer"}, n : 1..2]
     /\ calls \subseteq claims \ done /\ done \subseteq claims
     /\ twice \in BOOLEAN /\ cut \subseteq Agents \X (0..MaxEpoch)
-    /\ svc \in [Services -> {"none", "running", "ended"}]
+    /\ svc \in [Services -> {"none", "running", "gone", "restarting", "ended"}]
+    /\ restartCall \subseteq Services /\ exited \subseteq Services
     /\ owner \in [Services -> Agents \cup {None}]
     /\ ending \subseteq Mains
     /\ forcedEnd \subseteq Mains
@@ -1139,10 +1199,11 @@ EndAskedEnds == \A m \in Mains : m \in ending ~> proc[m] = "ended"
 \* is left neither running nor ended, which the end would wait on forever.
 RefusedEnds == \A d \in Delegates : proc[d] = "refused" ~> proc[d] = "ended"
 
-\* A running service has one owner; an ended one has none.
+\* A running, gone or restarting service has one owner; any other has none.
 OneOwner ==
-    \A s \in Services : /\ svc[s] = "running" => owner[s] \in Agents
-                        /\ svc[s] # "running" => owner[s] = None
+    \A s \in Services : LET owns == svc[s] \in {"running", "gone", "restarting"} IN
+                        /\ owns => owner[s] \in Agents
+                        /\ ~owns => owner[s] = None
 
 \* Only the owner or the owner's parent fixes a service.
 ServiceFixedByOwnerOrParent == "service fix" \notin wrong
@@ -1174,9 +1235,16 @@ NoActOnCutOffClaim == Cl("none")!NoActOnCutOffClaim
 \* session owned, kept or not.
 ServiceEndsWithOwner ==
     \A s \in Services :
-        (svc[s] = "running" /\ owner[s] \in Agents /\ proc[owner[s]] = "ended"
+        (Owned(s) /\ owner[s] \in Agents /\ proc[owner[s]] = "ended"
             /\ (~keep[s] \/ owner[s] \in Mains))
             ~> svc[s] = "ended"
+
+\* A row whose process ended says so: it is settled `gone`, or ended or
+\* restarted first (F-752).
+GoneSaid == \A s \in Services : (svc[s] = "running" /\ s \in exited) ~> svc[s] # "running"
+
+\* A restarting row ends its restart: running again, or ended.
+RestartEnds == \A s \in Services : svc[s] = "restarting" ~> svc[s] \in {"running", "ended"}
 
 \* A delivered message whose turn ends, with a result or with the process's
 \* end, gets its reply or its notice.

@@ -250,6 +250,69 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:ok, :gone} = gone(pid)
   end
 
+  # F-752: what the settle writes, waited on through its cue.
+  defp settled(c, name, check) do
+    await_cued(
+      c.services,
+      fn -> Services.cue(c.services, %{topic: :host}) end,
+      fn -> with %{} = r <- row(c, name), true <- check.(r), do: {:ok, r} end
+    )
+  end
+
+  # The row as a past fault left it, written as Services writes a row: running, with no owner.
+  defp orphan(c, name),
+    do: {:ok, _} = GenServer.call(c.services, {:put, name, %{owner: nil}, %{state: "running"}})
+
+  test "GoneSaid: a process that ends on its own reads gone, and its owner restarts or stops it",
+       c do
+    assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box")
+    {_, 0} = System.cmd(program!(:kill), [to_string(pid)])
+    assert {:ok, %{owner: "web-a", restarts: 0}} = settled(c, "db", &(&1.state == "gone"))
+
+    assert {:refused, :service_fixed_by_owner_or_parent} =
+             Services.restart(c.services, "web-b", "db")
+
+    assert {:ok, %{state: "running", pid: new, restarts: 1, owner: "web-a"}} =
+             Services.restart(c.services, "web-a", "db")
+
+    {_, 0} = System.cmd(program!(:kill), [to_string(new)])
+    assert {:ok, _} = settled(c, "db", &(&1.state == "gone"))
+    assert {:ok, %{state: "ended", owner: nil}} = Services.stop(c.services, "web-main", "db")
+    refute File.exists?(held(c, "box", "db", ".sock"))
+  end
+
+  test "OneOwner (RestartRevives): a restart whose row the settle ended stays ended, with no owner",
+       c do
+    assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box", script: "stubborn")
+    restart = Task.async(fn -> Services.restart(c.services, "web-a", "db", timeout: 1_000) end)
+    assert {:ok, _} = await(fn -> if row(c, "db").state == "restarting", do: {:ok, :seen} end)
+    # The settle's end of a restarting row it takes for one a restart cut.
+    ended = %{state: "ended", pid: nil, started: nil, owner: nil}
+    {:ok, _} = GenServer.call(c.services, {:put, "db", ended, %{state: "restarting"}})
+    assert {:refused, {:cut, %{state: "ended"}}} = Task.await(restart, 30_000)
+    assert %{state: "ended", owner: nil} = row(c, "db")
+    assert {:ok, :gone} = gone(pid)
+  end
+
+  test "OneOwner: a service with no owner goes to its project's main session, or ends with it",
+       c do
+    assert {:ok, _} = start(c, "web-a", "db", "box")
+    orphan(c, "db")
+
+    assert {:refused, :service_fixed_by_owner_or_parent} =
+             Services.restart(c.services, "web-main", "db")
+
+    assert {:ok, %{state: "running"}} = settled(c, "db", &(&1.owner == "web-main"))
+
+    assert {:ok, %{state: "running", owner: "web-main", restarts: 1, pid: pid}} =
+             Services.restart(c.services, "web-main", "db")
+
+    File.write!(Path.join(c.dir, "ended-web-main"), "")
+    orphan(c, "db")
+    assert {:ok, %{owner: nil}} = settled(c, "db", &(&1.state == "ended"))
+    assert {:ok, :gone} = gone(pid)
+  end
+
   test "StartsOnSyncedCopy, OneProcess: a restart ends the service, syncs again and counts", c do
     assert {:ok, %{pid: pid, restarts: 0}} = start(c, "web-a", "db", "box")
     # Another size: rsync's quick check skips a same-size edit made in the same second.

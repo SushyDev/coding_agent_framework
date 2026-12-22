@@ -35,6 +35,7 @@ defmodule CodingAgentFramework.Grants do
   | `may_call?/3` (an app's tool) | an agent whose role and project its scope holds, and the operator | `:out_of_scope` |
   | `may_start_service?/2` | any agent the tree holds | `{:unknown_agent, name}`, `:operator_owns_nothing` |
   | `may_fix_service?/3` | the service's owner, the owner's parent, or the operator | `:service_fixed_by_owner_or_parent` |
+  | `project_mains/2` | the main sessions of a project, for a service with no owner | none |
   | `may_hand?/4` | the owner, to its parent or a child | `:handed_by_owner`, `:handed_along_edge` |
 
   A fix's claim, the other half of its job, is a row in `CodingAgentFramework.Acts`.
@@ -297,9 +298,9 @@ defmodule CodingAgentFramework.Grants do
 
   @doc """
   May `caller` restart, stop or send to a service `owner` owns? As the owner, its parent, or the
-  operator.
+  operator. A service with no owner (`nil`) is fixed by the operator alone.
   """
-  @spec may_fix_service?(t, String.t(), String.t()) :: answer
+  @spec may_fix_service?(t, String.t(), String.t() | nil) :: answer
   def may_fix_service?(grants, caller, owner) do
     check(grants, [caller, owner], fn tree ->
       if caller == owner or child?(tree, owner, caller) or operator?(tree, caller),
@@ -317,6 +318,22 @@ defmodule CodingAgentFramework.Grants do
         child?(tree, to, owner) or child?(tree, owner, to) -> :ok
         true -> {:refused, :handed_along_edge}
       end
+    end)
+  end
+
+  @doc """
+  The main sessions of `project`, in name order: the roots of the tree whose project it is.
+  `Services` gives a service that has no owner to its project's main session (F-752).
+
+      iex> grants = CodingAgentFramework.Grants.new(fn -> [%{name: "app-main", project: "app", parent: nil},
+      ...>   %{name: "app-fix", project: "app", parent: "app-main"}] end)
+      iex> CodingAgentFramework.Grants.project_mains(grants, "app")
+      {:ok, ["app-main"]}
+  """
+  @spec project_mains(t, String.t()) :: {:ok, [String.t()]} | {:refused, term}
+  def project_mains(grants, project) do
+    check(grants, [], fn tree ->
+      {:ok, tree.mains |> Enum.filter(&(tree.projects[&1] == project)) |> Enum.sort()}
     end)
   end
 
