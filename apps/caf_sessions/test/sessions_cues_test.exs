@@ -60,7 +60,8 @@ defmodule CodingAgentFramework.SessionsCuesTest do
                10_000
              )
 
-    {:ok, held} = Store.hold(ctx.opts[:db])
+    # The hold tries once, and another part of this test may be writing the file just then.
+    assert {:ok, held} = await(fn -> Store.hold(ctx.opts[:db]) end, 10_000)
 
     try do
       cue(ctx, "stream:test")
