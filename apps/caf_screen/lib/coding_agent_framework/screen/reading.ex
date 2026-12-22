@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `done`: the line an ended turn leaves above the box, which says how long it ran;
     * `activity`: what a turn that runs shows it doing (F-750): `spinner`, the spinner line,
       its captures the verb and what its parentheses hold; `elapsed` and `tokens`, a part of
-      those parentheses between ` · `, the time as minutes and seconds and the tokens as a
+      those parentheses between ` · `, the time as hours, minutes and seconds and the tokens as a
       number and `k`; and `tool`, a tool's line as it runs, its capture the line's text;
     * `message`: what starts a reply's first line, its mark;
     * `echo`: what starts an earlier prompt, echoed above the box once it is sent;

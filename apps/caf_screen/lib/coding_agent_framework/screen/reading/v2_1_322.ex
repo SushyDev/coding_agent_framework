@@ -75,12 +75,13 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       spinner: ~r/\A[·✢✳✶✻✽*] \S[^·]*…(?: \(.+\))?\z/u,
       done: ~r/\A\S \S+ for .+ · done\b/u,
       # What a turn that runs is doing (F-750): its spinner's verb and what its parentheses
-      # hold, each part between ` · ` (F-545's capture, "(running Stop hooks… 1/2 · 0s)"); the
-      # token count is modeled on the CLI's own text ("↓ 1.2k tokens"), not captured. A tool's
+      # hold, each part between ` · ` (F-545's capture, "(running Stop hooks… 1/2 · 0s)"); a
+      # time in minutes or hours ("2m 5s", "1h 2m 3s") and the token count ("↓ 1.2k tokens") are
+      # modeled on the CLI's own text, not captured. A tool's
       # line as it runs, two columns in above the spinner (F-679's capture, "Running rm …").
       activity: %{
         spinner: ~r/\A[·✢✳✶✻✽*] (\S[^·…]*)…(?: \((.+)\))?\z/u,
-        elapsed: ~r/\A(?:(\d+)m )?(\d+)s\z/u,
+        elapsed: ~r/\A(?:(\d+)h )?(?:(\d+)m )?(\d+)s\z/u,
         tokens: ~r/\A↓ (\d+(?:\.\d+)?)(k?) tokens\z/u,
         tool: ~r/\A  (Running .+)\z/u
       },

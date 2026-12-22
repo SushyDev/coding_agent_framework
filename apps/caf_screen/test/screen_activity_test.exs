@@ -1,6 +1,6 @@
 defmodule CodingAgentFramework.ScreenActivityTest do
   @moduledoc """
-  `Screen.activity/2` (F-750) on 2.1.322's captures, and on captures with one line changed
+  `Screen.activity/2` (F-750) on 2.1.322's and 2.1.354's captures, and on captures with one line changed
   where no capture shows what is read: a spinner's time and tokens, and a tool's line as it
   runs above the spinner.
   """
@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.ScreenActivityTest do
   alias CodingAgentFramework.Screen
 
   @fixtures Path.expand("fixtures/2.1.322", __DIR__)
+  @fixtures_354 Path.expand("fixtures/2.1.354", __DIR__)
   @release "2.1.322"
   @none %{verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil}
 
@@ -39,16 +40,36 @@ defmodule CodingAgentFramework.ScreenActivityTest do
     end
   end
 
+  # 2.1.354 draws the spinner as 2.1.322 does, so its reading keeps 2.1.322's `activity`. Its
+  # retry line, "✻ API error · retrying in 1s · attempt 1/10", has no `…`: working, no verb.
+  test "2.1.354's captures" do
+    for {file, state, why, verb} <- [
+          {"turn-running.txt", :working, nil, "Effecting"},
+          {"api-retrying.txt", :working, nil, nil},
+          {"api-error-500.txt", :idle, "error", nil},
+          {"permission-dialog.txt", :idle, "dialog", nil},
+          {"idle-empty.txt", :idle, nil, nil}
+        ] do
+      screen = File.read!(Path.join(@fixtures_354, file))
+
+      assert Screen.activity(screen, "2.1.354") ==
+               {:ok, Map.merge(@none, %{state: state, why: why, verb: verb})},
+             file
+    end
+  end
+
   test "a screen the release cannot place answers as read/2 does" do
     assert activity("garbled-pane.txt") == {:unknown, {:unrecognized, @release}}
     assert Screen.activity("", "0.0.1") == {:refused, {:unknown_release, "0.0.1"}}
   end
 
-  # Not captured: the spinner's time in minutes and its tokens, as the CLI's own text draws them.
+  # Not captured: the spinner's time in minutes or hours and its tokens, as the CLI's own text draws them.
   test "a spinner's time and tokens, in any order inside its parentheses" do
     for {drawn, elapsed, tokens} <- [
           {"✳ Ionizing… (12s · ↓ 340 tokens)", 12, 340},
           {"✳ Ionizing… (↓ 1.2k tokens · 2m 5s)", 125, 1200},
+          {"✳ Ionizing… (1h 2m 3s)", 3723, nil},
+          {"✳ Ionizing… (1h 4s · ↓ 9 tokens)", 3604, 9},
           {"✳ Ionizing… (esc to interrupt)", nil, nil}
         ] do
       assert {:ok, %{verb: "Ionizing", elapsed_s: ^elapsed, tokens_down: ^tokens}} =

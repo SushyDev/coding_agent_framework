@@ -288,7 +288,7 @@ internal: still `def` where Elixir needs it, but `@moduledoc false`, and the bou
 
 | Box | Does, for whom | Interface | Owns | Contract | Holds today's apps |
 |---|---|---|---|---|---|
-| **`Sessions`** | runs a Claude Code session and reaches into it, one agent process per agent: start, resume, stop, move, a dialog's press, a held hook's answer, a line into its turn; for `Team`, `Mailbox`, `Prompts` and `Watch` | `start/2`, `read/2`, `hand/3` | `agents` (each row written by its agent process), `intake_events`, `stream_delegates`, the readers' tables | `Start`, `Agent`, `Move`, `Dialog`, `Stream`, `Intake` with `Hold` | `caf_sessions`, `caf_mover`, `caf_stream`, `caf_inlet`, `caf_screen`, `caf_intake`, `caf_registry`, `caf_transcripts`, `caf_sampler`, `caf_cli`, `caf_accounts`, `caf_tmux` |
+| **`Sessions`** | runs a Claude Code session and reaches into it, one agent process per agent: start, resume, stop, move, a dialog's press, a held hook's answer, a line into its turn; for `Team`, `Mailbox`, `Prompts` and `Watch` | `start/2`, `read/2`, `hand/3`, `PaneWatch.watch/3`, `PaneWatch.unwatch/3` | `agents` (each row written by its agent process), `intake_events`, `stream_delegates`, the readers' tables | `Start`, `Agent`, `Move`, `Dialog`, `Stream`, `Intake` with `Hold`, `PaneWatch` | `caf_sessions`, `caf_mover`, `caf_stream`, `caf_inlet`, `caf_screen`, `caf_intake`, `caf_registry`, `caf_transcripts`, `caf_sampler`, `caf_cli`, `caf_accounts`, `caf_tmux`, `caf_pane_watch` |
 | **`Mailbox`** | hands an agent text once, in order, into an ended turn, and fires what it waits for; for `Team`, `Prompts` and `Watch` | `send/3`, `subscribe/3`, `read/2` | `messages`, `subscriptions` | `Delivery` | `caf_mailbox` |
 | **`Prompts`** | everything waiting on a person or a parent, at any depth, answered once from one place; for the app and `answer` | `open/2`, `answer/3`, `read/2` | `prompts` | `Prompt` (new, B1), instancing `Hold` and `Claim` | `Mailbox`'s asks, `Sessions.Dialog`'s answers, `Intake`'s permission answers (their mechanisms stay where they are) |
 | **`Team`** | the tree: who works for whom, what each may do, and the verbs; for agents and the app | `operate/4`, `tree/2`, `tools/2` | `delegates`, `checkouts`, `main_starts`, `mcp_tokens`, `mcp_calls`, `extensions` | `Delegate`, `Team`, `Checkout` (`Stack` when built) | `caf_delegates`, `caf_mains`, `caf_grants`, `caf_mcp` |
@@ -324,6 +324,11 @@ What each interface does:
   app's `PreToolUse`, a move's drain, a budget, an extension's guard) decide them. Whatever
   waits on a person (a held permission request, a startup dialog) is opened in `Prompts`, and
   its answer comes back through `Team.operate/4`, as the `answer` fix.
+  `PaneWatch.watch(watch, agent, subscriber)` and `unwatch(watch, agent, subscriber)` send a
+  subscriber what the agent's pane shows it doing, as `pane.activity` events, for the chat that
+  is open. The watch is lossy, has one reader per agent, reads at most four times a second, and
+  reads nothing with no subscriber (F-750, `PaneWatch.tla`). The embedding app starts a
+  `PaneWatch` per tmux server and supplies `locate`, which gives an agent's release and session.
 - **`Mailbox`.** `send(mailbox, %{from, to, kind, text, key})` stores a row (a message, a
   reply, a notice, a brief, a report, a word to go on, a prompt's answer to an agent that
   asked); `subscribe(mailbox, agent, event)` stores a subscription; `read` is a row's status, a

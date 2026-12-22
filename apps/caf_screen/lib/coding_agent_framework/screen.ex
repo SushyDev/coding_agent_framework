@@ -370,10 +370,12 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  defp seconds([m, s]),
-    do: if(m == "", do: 0, else: String.to_integer(m) * 60) + String.to_integer(s)
+  defp seconds([h, m, s]), do: (count(h) * 60 + count(m)) * 60 + count(s)
 
   defp seconds(_none), do: nil
+
+  defp count(""), do: 0
+  defp count(digits), do: String.to_integer(digits)
 
   defp tokens([n, k]),
     do:
