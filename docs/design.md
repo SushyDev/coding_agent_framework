@@ -5816,7 +5816,7 @@ delegate's to that agent, not yet delivered, that names another head. A `carried
 `superseded` row is never delivered; its `replaced_by` names the row that holds its word, and a
 report answers as that row (`Mailbox.answer_to/3`), so its stop waits for that row's delivery. Cues queued while `Delegates` settles
 are answered by one settle, as `Interventions`' and `HooksSilent`'s queued checks are by one
-check (F-261) and `Prompts`' queued cues by one read (F-316): each reads afresh, so a fix's call never waits behind a backlog of reads.
+check (F-261), `Prompts`' queued cues by one read (F-316) and `Sessions`' by one settle per scope they name (F-795): each reads afresh, so a fix's call never waits behind a backlog of reads.
 Nor does it wait behind one whole settle (F-344, `Team.tla`'s RowWalked and ReadInBound): between
 two rows the settle serves a fix's state read (`fix_state/4`) and a stop's act already queued,
 so such a call waits one row at most, however many rows there are. A stop of a delegate with no

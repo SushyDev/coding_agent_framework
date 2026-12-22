@@ -84,6 +84,8 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           Sessions.cue(ctx.sessions, cue)
+          # Read between the two: cues queued together are one tick (F-795).
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(ctx.sessions, 10_000)
           Sessions.cue(ctx.sessions, cue)
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.sessions, 10_000)
           {_, other} = own_dir(ctx, "m-other")
