@@ -1683,7 +1683,9 @@ defmodule CodingAgentFramework.Scheduler do
   # wrapper runs it by. F-747: it is estimated as a local run is (`short_estimated/2`), so its
   # `check` names the long runs' share only when it is long, and its row keeps the estimate.
   defp on_member(s, req) do
-    placed = short_estimated(%{req | units: Map.merge(req.units, s.pool.workstation.units)}, s)
+    # The ask's own `check`, made before a member was known, does not name the member's units.
+    units = Map.merge(req.units, s.pool.workstation.units)
+    placed = short_estimated(%{Map.delete(req, :check) | units: units}, s)
 
     %{host: s.host, units: placed.units, holder: req.local}
     |> Map.merge(Map.take(placed, [:estimate, :short]))
