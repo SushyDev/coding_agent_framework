@@ -35,6 +35,7 @@ defmodule CodingAgentFramework.Store do
       [%{id: 1, a: "y"}]
   """
 
+  alias CodingAgentFramework.Store.Held
   alias Exqlite.Sqlite3
 
   defmodule Busy do
@@ -173,7 +174,7 @@ defmodule CodingAgentFramework.Store do
 
     with {:ok, db} <- open(path, schema, [], deadline) do
       try do
-        {:ok, transaction(db, fn -> fun.(db) end, deadline)}
+        {:ok, in_transaction(db, fn -> fun.(db) end, deadline, [])}
       rescue
         Busy -> {:refused, {:sqlite, :busy}}
       after
@@ -392,19 +393,40 @@ defmodule CodingAgentFramework.Store do
   @doc """
   Runs `sql` with `args` bound to `?1`, `?2`, … and answers its rows as lists. Raises
   `Store.Busy` when the file's write lock stays held for all of `busy_bound/0`.
+
+  A write outside a transaction that held the lock `long:` ms or more logs it, as
+  `transaction/3` says; `opts` are the same.
   """
-  @spec query(db, String.t(), [term]) :: [[term]]
-  def query(db, sql, args) do
+  @spec query(db, String.t(), [term], keyword) :: [[term]]
+  def query(db, sql, args, opts \\ []) do
     deadline = deadline()
+    kind = Held.kind(db, sql)
     {:ok, stmt} = busy!(until_free(fn -> Sqlite3.prepare(db, sql) end, deadline), deadline)
 
     try do
       :ok = Sqlite3.bind(stmt, args)
-      {:ok, rows} = busy!(until_free(fn -> Sqlite3.fetch_all(db, stmt) end, deadline), deadline)
+      {:ok, rows, at} = busy!(until_free(fn -> fetch(db, stmt, kind) end, deadline), deadline)
+
+      case kind do
+        :read -> :ok
+        :counted -> Held.count(db, args)
+        :timed -> Held.statement(db, args, at, now(), opts)
+      end
+
       rows
     after
       Sqlite3.release(db, stmt)
     end
+  end
+
+  # Only a bare write reads the clock: the lock is its own from its first step.
+  defp fetch(db, stmt, :timed) do
+    at = now()
+    with {:ok, rows} <- Sqlite3.fetch_all(db, stmt), do: {:ok, rows, at}
+  end
+
+  defp fetch(db, stmt, _kind) do
+    with {:ok, rows} <- Sqlite3.fetch_all(db, stmt), do: {:ok, rows, nil}
   end
 
   @doc """
@@ -413,19 +435,33 @@ defmodule CodingAgentFramework.Store do
   and the same error goes on to the caller, so the connection is never left inside an open
   transaction that the next write would join. Raises `Store.Busy` when another connection holds
   the write lock for all of `busy_bound/0`; then nothing has begun.
-  """
-  @spec transaction(db, (-> result)) :: result when result: term
-  def transaction(db, fun), do: transaction(db, fun, deadline())
 
-  defp transaction(db, fun, deadline) do
+  A transaction that held the write lock `long:` ms or more (500 by default) logs one line,
+  and so does a process whose writes held it a large share of a minute: see
+  `CodingAgentFramework.Store.Held` for the line, `every:` and `share:`. The time waited for
+  the lock does not count.
+
+      iex> {:ok, db} = Exqlite.Sqlite3.open(":memory:")
+      iex> Store.transaction(db, fn -> Store.query(db, "CREATE TABLE t (a)", []) end, long: 50)
+      []
+  """
+  @spec transaction(db, (-> result), keyword) :: result when result: term
+  def transaction(db, fun, opts \\ []), do: in_transaction(db, fun, deadline(), opts)
+
+  defp in_transaction(db, fun, deadline, opts) do
     :ok = busy!(until_free(fn -> Sqlite3.execute(db, "BEGIN IMMEDIATE") end, deadline), deadline)
+    at = now()
+    Held.begin(db)
 
     try do
       result = fun.()
+      body = now()
       :ok = Sqlite3.execute(db, "COMMIT")
+      Held.transaction(db, fun, at, body, now(), opts)
       result
     catch
       kind, reason ->
+        Held.abort(db)
         Sqlite3.execute(db, "ROLLBACK")
         :erlang.raise(kind, reason, __STACKTRACE__)
     end
