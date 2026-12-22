@@ -78,10 +78,12 @@
 (* call may open at any time, a background agent's in an idle turn too,    *)
 (* so a call that opens between the reconnect's keys and its Enter is cut: *)
 (* the check promises only that no call open when it read them is cut      *)
-(* (CheckedNotCut), not that none is. A call is open only while its        *)
-(* request process is alive in this life of the node: one whose process is *)
-(* gone, by a crash or a restart, leaves `open` as an answered one does    *)
-(* (CallAnswered), so a row left `called` never refuses a reconnect.       *)
+(* (CheckedNotCut), not that none is. A call is open until its answer is   *)
+(* written to the agent's connection (the write returned, was refused or   *)
+(* raised), and only while its request process is alive in this life of    *)
+(* the node: one whose process is gone, by a crash or a restart, leaves    *)
+(* `open` as an answered one does (CallAnswered), so a row left `called`   *)
+(* never refuses a reconnect.                                              *)
 (* Models Mailbox.reconnect_mcp/4 and Inlet.reconnect_mcp/4 as the reload, *)
 (* and MCP's act `reconnect_mcp` with the open calls it reads.             *)
 (*                                                                         *)
@@ -168,7 +170,7 @@ VARIABLES
     seenFresh,\* the Registry's last read found such a draw
     recent,   \* ghost: the values the session ran at within the bound
     badForce, \* ghost: the value in force answered a value not in `recent`
-    open,     \* caf: the session's calls on its connection, not answered yet
+    open,     \* caf: the session's calls on its connection, answer not yet written
     made,     \* the calls made so far
     atCheck,  \* ghost: the calls open when the reconnect's check read them
     cut       \* ghost: the calls a reconnect's Enter cut
@@ -375,7 +377,8 @@ CallOpens(c) ==
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    switchVars, atCheck, cut>>
 
-\* A call is answered, or its request process is gone.
+\* A call's answer is written to the agent's connection (its write returned,
+\* refused or raised), or its request process is gone.
 CallAnswered(c) ==
     /\ c \in open
     /\ open' = open \ {c}
