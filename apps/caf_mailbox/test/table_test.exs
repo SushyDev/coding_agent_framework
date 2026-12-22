@@ -112,7 +112,9 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
     # after the reset stays as it is, and nothing is logged.
     :ok = Table.update(db, 5, mode: "steer")
     assert Table.rename_reset(db) == :current
-    assert capture_log(fn -> assert {:ok, _} = Table.open(path) end) == ""
+    log = capture_log(fn -> assert {:ok, _} = Table.open(path) end)
+    # Only its own line: another test of this VM may log meanwhile.
+    refute log =~ "reset rows of the old names"
     assert %{mode: "steer"} = Table.get(db, 5)
   end
 
