@@ -40,21 +40,35 @@ defmodule CodingAgentFramework.PaneWatch do
   @doc "The most messages a subscriber's mailbox holds for an event to be sent to it."
   def room, do: @room
 
-  @doc "Starts a watch. See the moduledoc for `tmux:` and `locate:`."
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+  @doc """
+  Starts a watch. See the moduledoc for `tmux:` and `locate:`; `name:`, if given, is the
+  process's name.
+  """
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
   @doc """
   Subscribes `subscriber`, a local process, to `agent`'s activity. Answers `{:ok, :watching}`,
-  also when it already was, or `{:refused, {:not_local, pid}}`.
+  also when it already was, so a subscriber may watch again at any time; `{:refused,
+  {:not_local, pid}}`; or `{:unknown, {:exit, reason}}` when the watch did not answer.
   """
-  @spec watch(GenServer.server(), String.t(), pid) :: {:ok, :watching} | {:refused, term}
+  @spec watch(GenServer.server(), String.t(), pid) ::
+          {:ok, :watching} | {:refused, term} | {:unknown, term}
   def watch(watch, agent, subscriber \\ self()) when is_binary(agent) and is_pid(subscriber),
-    do: GenServer.call(watch, {:watch, agent, subscriber}, @call)
+    do: call(watch, {:watch, agent, subscriber})
 
-  @doc "Ends `subscriber`'s watch of `agent`. Answers `{:ok, :unwatched}`, also when none was."
-  @spec unwatch(GenServer.server(), String.t(), pid) :: {:ok, :unwatched}
+  @doc """
+  Ends `subscriber`'s watch of `agent`. Answers `{:ok, :unwatched}`, also when none was, or
+  `{:unknown, {:exit, reason}}` when the watch did not answer.
+  """
+  @spec unwatch(GenServer.server(), String.t(), pid) :: {:ok, :unwatched} | {:unknown, term}
   def unwatch(watch, agent, subscriber \\ self()) when is_binary(agent) and is_pid(subscriber),
-    do: GenServer.call(watch, {:unwatch, agent, subscriber}, @call)
+    do: call(watch, {:unwatch, agent, subscriber})
+
+  defp call(watch, request) do
+    GenServer.call(watch, request, @call)
+  catch
+    :exit, reason -> {:unknown, {:exit, reason}}
+  end
 
   @doc "Each agent the watch holds, with its subscribers' count and whether a read is in flight."
   @spec watched(GenServer.server()) :: %{

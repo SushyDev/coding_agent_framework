@@ -150,6 +150,34 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def running?(_), do: false
 
   @doc """
+  What a read of agent `name`'s pane needs (F-768, `PaneWatch`'s `locate`): the release its
+  running session was started with, as the start read it, and its session id. One read of the
+  row on the reader's own connection, so it never waits on `Sessions`' process. Refused
+  `:unknown_agent` for no row, `{:not_running, status}` for a row whose process does not run,
+  and `:no_release` for a running row with no release read (a headless delegate, or a start
+  whose release was not read yet).
+
+      iex> {:ok, agents} = CodingAgentFramework.Sessions.Agents.open(":memory:", "ws")
+      iex> CodingAgentFramework.Sessions.Agents.pane(agents, "nobody")
+      {:refused, :unknown_agent}
+  """
+  @spec pane(t, String.t()) ::
+          {:ok, %{release: String.t(), session: String.t() | nil}} | {:refused, term}
+  def pane(agents, name) do
+    case get(agents, name) do
+      nil ->
+        {:refused, :unknown_agent}
+
+      row ->
+        cond do
+          not running?(row) -> {:refused, {:not_running, row.status}}
+          is_binary(row.release) -> {:ok, %{release: row.release, session: row.session_id}}
+          true -> {:refused, :no_release}
+        end
+    end
+  end
+
+  @doc """
   The startup dialog the agent's start waits on, for a view (F-140): `%{kind, options,
   selected, paths, answers}` (a start's menu's with its `title` and `at`, its read's),
   `answers` each kind's answer so far (`%{kind => %{label, mark}}`; a start's menu's only for
