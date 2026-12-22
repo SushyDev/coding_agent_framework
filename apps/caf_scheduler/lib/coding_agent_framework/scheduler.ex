@@ -184,6 +184,14 @@ defmodule CodingAgentFramework.Scheduler do
   it is. A waiting request of any other class holds no kept unit while the other classes'
   share is full (`Queue.reserved/5`).
 
+  **Both reserves on one resource** (F-680, `Schedule.tla`'s shapes `Reserves` and
+  `ReservesLand`). With `short:` and `landing_reserve:` on the same resource, the short units
+  are for short runs of any class and the landing units for landings, short or long. A long
+  run of any class but landing is checked a third time, against the capacity less both
+  reserves (`{:long_not_landing, r}`, `Reserve.check/3`). So a short run that asks while the
+  short runs' leases hold fewer than `short.reserve` is granted at once (`ShortFindsSlot`), and
+  so is a landing while the landings' leases hold fewer than `landing_reserve`.
+
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
   beside what waiting higher classes hold (`Scheduler.Table.grant/5`). Its id is the lease's
@@ -336,8 +344,8 @@ defmodule CodingAgentFramework.Scheduler do
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
   or keeping every unit of it. And `landing_reserve:` (F-672, above; none by default), which
   stops it `{:bad, :landing_reserve}` when out of shape, naming a resource not declared,
-  keeping every unit of it, or naming the resource `short:` keeps units of (the two reserves on
-  one resource are not modeled yet). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
+  keeping every unit of it, or, beside `short:` on the same resource, leaving no unit beside
+  both reserves (F-680: a long heavy run needs one). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
   integer or nil. And `place_grace:` (F-451, ms, 1 800 000 by default), which stops it
   `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
@@ -695,7 +703,7 @@ defmodule CodingAgentFramework.Scheduler do
       s = %{
         db: db,
         host: host,
-        capacity: capacity |> Short.capacity(short) |> Reserve.capacity(keep),
+        capacity: capacity |> Short.capacity(short) |> Reserve.capacity(keep, short),
         short: short,
         landing_reserve: keep,
         per_host: per_host,

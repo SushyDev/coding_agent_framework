@@ -214,7 +214,7 @@ defmodule CodingAgentFramework.LandingReserveTest do
     assert {:ok, %{host: nil}} = Scheduler.request(s, req("l1", :landing))
   end
 
-  test "a landing reserve out of shape, keeping every slot, or beside short: on its resource stops it",
+  test "a landing reserve out of shape, keeping every slot, or leaving none beside short: stops it",
        ctx do
     Process.flag(:trap_exit, true)
     short = %{resource: "slot", reserve: 1, under: 60_000}
@@ -223,7 +223,7 @@ defmodule CodingAgentFramework.LandingReserveTest do
           {%{resource: "slot", reserve: 3}, []},
           {%{resource: "seat", reserve: 1}, []},
           {%{resource: "slot", reserve: 1, under: 1}, []},
-          {@keep, [short: short]}
+          {%{resource: "slot", reserve: 2}, [short: short]}
         ] do
       opts = ctx.opts |> Keyword.put(:landing_reserve, bad) |> Keyword.merge(more)
       assert {:error, {:bad, :landing_reserve}} = Scheduler.start_link(opts)

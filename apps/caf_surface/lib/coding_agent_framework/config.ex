@@ -433,8 +433,9 @@ defmodule CodingAgentFramework.Config do
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
     the resource for runs estimated under `under` ms (`Scheduler.Short`), and
     `landing_reserve` (F-672, none by default): `%{resource: "slot", reserve: 1}` keeps
-    `reserve` units of the resource for landings (`Scheduler.Reserve`); refused beside a
-    `short` that names the same resource, as `{:scheduler, :landing_reserve}`, and `place_keeps`
+    `reserve` units of the resource for landings (`Scheduler.Reserve`); beside a `short` that
+    names the same resource, the two reserves must leave a unit of the declared capacity
+    (F-680), else `{:scheduler, :landing_reserve}`, and `place_keeps`
     and `place_grace` (F-607): how many times in a row an ended wait's place is kept for an
     ask again under its place key (24 by default, a day of hour-long waits; 0 keeps none) and
     for how long after each wait ends (1 800 000 ms by default). An app that asks again
@@ -661,6 +662,8 @@ defmodule CodingAgentFramework.Config do
   }
   # Claude Code 2.1.322 takes no smaller window (its schema's floor, and the docs').
   @least_window 100_000
+  # An agent's seat and a heavy run's slot, placeholders until measured on the workstation.
+  @resources %{"seat" => 4, "slot" => 2}
   @time_zone_database Tz.TimeZoneDatabase
   defstruct [
     :home,
@@ -688,7 +691,7 @@ defmodule CodingAgentFramework.Config do
     tool_timeout: 3_600_000,
     margin: 60_000,
     interval: 2_000,
-    resources: %{"seat" => 4, "slot" => 2},
+    resources: @resources,
     lease: %{"seat" => 1},
     job_lease: %{heavy: %{"slot" => 1}, delegate: %{"slot" => 1}, landing: %{"slot" => 1}},
     nice: %{default: 10},
@@ -940,7 +943,7 @@ defmodule CodingAgentFramework.Config do
       not is_map(Map.get(fields, :parts, %{})) ->
         {:refused, {:bad, :parts}}
 
-      (bad = bad_part(Map.get(fields, :parts, %{}))) != nil ->
+      (bad = bad_part(Map.get(fields, :parts, %{}), resources(fields))) != nil ->
         {:refused, {:bad, :parts, bad}}
 
       true ->
@@ -1274,7 +1277,7 @@ defmodule CodingAgentFramework.Config do
   end
 
   # The first part or `{part, option}` out of shape, or nil.
-  defp bad_part(parts) do
+  defp bad_part(parts, resources) do
     Enum.find_value(parts, fn {part, opts} ->
       allowed = Map.get(@parts, part)
 
@@ -1285,8 +1288,9 @@ defmodule CodingAgentFramework.Config do
         bad = Enum.find(opts, fn {k, v} -> not typed?(Keyword.get(allowed, k), v) end) ->
           {part, elem(bad, 0)}
 
-        # F-672's new-2: the two reserves on one resource are not modeled yet.
-        part == :scheduler and not Reserve.shape?(opts[:landing_reserve], opts[:short]) ->
+        # F-680: the two reserves on one resource leave a unit for a long heavy run.
+        part == :scheduler and
+            not Reserve.shape?(opts[:landing_reserve], opts[:short], resources) ->
           {part, :landing_reserve}
 
         true ->
@@ -1577,6 +1581,14 @@ defmodule CodingAgentFramework.Config do
   end
 
   # The first `{name, host}` resource whose host is a pool host.
+  # The declared capacities, or the default's; none when out of shape (refused elsewhere).
+  defp resources(fields) do
+    case Map.get(fields, :resources, @resources) do
+      %{} = resources -> resources
+      _not_a_map -> %{}
+    end
+  end
+
   defp pool_host_resource(fields) do
     pool = Hosts.pool_hosts(Map.get(fields, :hosts, %{}))
 

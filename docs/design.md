@@ -2661,10 +2661,12 @@ any reply does (new-4).
         run never finds a unit (`OthersFindSlot`).
       - **The price.** Long heavy runs and pool grants get the capacity less both reserves:
         one at a time on three slots.
-      - **Not built yet.** The code still refuses `short:` and `landing_reserve` on the same
-        resource, whatever the sum, until a later unit builds this rule: the `Scheduler`
-        stops `{:bad, :landing_reserve}`, and the config refuses `{:bad, :parts,
-        {:scheduler, :landing_reserve}}`. On different resources both may be set.
+      - **Built** (F-741, `Scheduler.Reserve`). `Reserve.capacity/3` adds `{:long_not_landing,
+        r}` when `short:` keeps units of the same resource, and `Reserve.check/3` names it for a
+        request whose check names `{:long, r}` and whose class is not landing. `Table.held/2`
+        counts it by each lease's `short` and class. The config checks the sum against the
+        declared `resources` (the default's two slots leave none). A pool grant on the
+        workstation is still taken as long, so it reads all three checks.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
     its entry reaches it ("Hosts", F-380), and its placement there reads the host's programs and
     locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed

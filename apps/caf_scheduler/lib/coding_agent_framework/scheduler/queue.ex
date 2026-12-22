@@ -42,6 +42,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   alias CodingAgentFramework.Scheduler.Reserve
 
   @classes [:main, :landing, :delegate, :heavy]
+  # The shares of a kept resource a request may be checked by besides the resource itself
+  # (F-438, F-672, F-680).
+  @shares [:long, :not_landing, :long_not_landing]
 
   @type entry :: %{seq: integer, asked_at: integer, req: map}
 
@@ -90,7 +93,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     * `{:turn, id}`: a landing held back while heavy run `id` has its turn (F-648);
     * `{:full, keys}`: its units do not fit beside `held` and what the waiting requests of
       higher classes hold; `keys` are the resources short, a share as `{:long, r}` or
-      `{:not_landing, r}` (F-438, F-672);
+      `{:not_landing, r}` or `{:long_not_landing, r}` (F-438, F-672, F-680);
     * what `why` answers for it: a gate's reason.
 
   nil means the next pass may grant it: only a request of its tier picked first holds it.
@@ -132,7 +135,8 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   share, `{:long, r}`, has no room for it: it cannot take one then, and holding it would keep
   the kept unit from the short runs (`ShortSlot.tla`'s `HoldLong`). The same goes for a
   request of any class but landing and the other classes' share, `{:not_landing, r}`: so the
-  heavy run with the turn never holds a kept unit from a landing.
+  heavy run with the turn never holds a kept unit from a landing. With both reserves on one
+  resource (F-680), a request holds none while any of its shares is full (`HigherNeed`).
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> e = %{req: %{class: :landing, units: %{"slot" => 1}}}
@@ -159,11 +163,11 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   defp holding(units, held, acc, capacity) do
     full =
       for {{share, r} = key, n} <- units,
-          share in [:long, :not_landing],
+          share in @shares,
           Map.get(held, key, 0) + Map.get(acc, key, 0) + n > Map.get(capacity, key, 0),
           do: r
 
-    Map.drop(units, Enum.flat_map(full, &[&1, {:long, &1}, {:not_landing, &1}]))
+    Map.drop(units, Enum.flat_map(full, fn r -> [r | for(s <- @shares, do: {s, r})] end))
   end
 
   @doc "Whether `units` fit beside `held` and `reserved` within `capacity`."
