@@ -14,7 +14,7 @@
 (* answer, and then has the inbox read again, naming the prompt, and cues  *)
 (* `prompts` with its id itself. The inbox reads on each cue: it lists the *)
 (* prompt open while its owner shows it, and `answering` while it is gone  *)
-(* from its owner but its answer's row, which the inbox knows, is open; it *)
+(* from its owner but its answer's row is open in the ledger; it           *)
 (* cues `prompts` when what it lists moved, and writes the `closed` fact,  *)
 (* once, when a prompt it knows is no longer listed, its closer read from  *)
 (* the answer's row: the person once the row settled, `unknown` with the   *)
@@ -24,6 +24,15 @@
 (* names and no settled one: an interrupted one's fact is `unknown`. The   *)
 (* reader (the embedding app) reads on each `prompts` cue: the prompt      *)
 (* listed, else its closed record.                                         *)
+(*                                                                         *)
+(* The reader's reads run outside the inbox's process (F-785), so the      *)
+(* owner, the caller and the inbox move between two of their steps. A      *)
+(* look reads the owner's rows, then the ledger's. A page first marks the  *)
+(* newest ledger row, then lists, and then takes only prompts whose        *)
+(* `opened` fact is not newer than its mark: one opened after its list is  *)
+(* not in the list either, and would pass for closed. The fact of a close  *)
+(* no read saw is still written by the inbox, which reads the answer's row *)
+(* again at the write.                                                     *)
 (*                                                                         *)
 (* The caller may die between the hand and the settle (F-297): its row     *)
 (* stays claimed, and the prompt answering, until the next start of the    *)
@@ -39,7 +48,7 @@
 (* caller, whose cue is its own, so it is not lost.                        *)
 (*                                                                         *)
 (* Models `Prompts.answer/5` (its claim, hand, settle, read and cue), the  *)
-(* read `Prompts.list/1` with the answering prompts it knows, the reread   *)
+(* read `Prompts.list/1` with the ledger's answering prompts, the reread   *)
 (* on a cue (`closes/2`'s fact), the first read after a start              *)
 (* (`rebuild/1`), `Prompts.answered/3`'s page, and `Acts`' start.          *)
 (*                                                                         *)
@@ -53,11 +62,13 @@
 (* Break: "none" is the design. Each other value removes one guard, and    *)
 (* its Break_Inbox_<value>.cfg must fail: "CueBeforeSettle" lists the      *)
 (* prompt gone as soon as its owner lets it go, as before F-295; "Fact     *)
-(* BeforeSettle" lets a page write the fact of a prompt whose row has not  *)
-(* settled; "NoCueAfterSettle" leaves the cue after the settle to the      *)
-(* ledger's cue, which nothing wires; "GuessInterrupted" names the         *)
-(* framework's guess as the closer of an interrupted row, as before F-297; *)
-(* "ForgetPastRestart" starts the inbox knowing nothing, as before F-297.  *)
+(* BeforeSettle" has a page list no open answer, and write the fact of a   *)
+(* prompt whose row has not settled; "NoCueAfterSettle" leaves the cue     *)
+(* after the settle to the ledger's cue, which nothing wires;              *)
+(* "GuessInterrupted" names the framework's guess as the closer of an      *)
+(* interrupted row, as before F-297;                                       *)
+(* "ForgetPastRestart" starts the inbox knowing nothing, as before F-297;  *)
+(* "MarkAfterList" lets a page take facts newer than its list (F-785).     *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -66,11 +77,12 @@ CONSTANTS
     Break         \* "none", or the guard removed
 
 Breaks == {"none", "CueBeforeSettle", "FactBeforeSettle", "NoCueAfterSettle",
-           "GuessInterrupted", "ForgetPastRestart"}
+           "GuessInterrupted", "ForgetPastRestart", "MarkAfterList"}
 ASSUME Break \in Breaks /\ MaxRestarts \in Nat
 
 VARIABLES
-    owner,     \* the owner's row: "open" (the ask shown) or "gone" (its answer stored)
+    owner,     \* the owner's row: "none" (not asked yet), "open" (the ask shown) or "gone"
+               \* (its answer stored)
     row,       \* the answer's row in Acts: "none", "claimed", "settled", "interrupted"
     pc,        \* the caller of answer/5: "idle", "claimed", "handed", "settled", "done", "dead"
     known,     \* the inbox knows the prompt (`seen`), so a gone one is its own
@@ -81,14 +93,20 @@ VARIABLES
     card,      \* the reader's view: "none", "open", "answering", "answered", "unknown",
                \* "closed", "gone"
     fact,      \* the closed fact: "none", "person", "unknown" (the person as actor), "framework"
-    restarts
+    restarts,
+    opened,    \* the `opened` fact, written by the inbox's first read that lists the prompt
+    look,      \* the reader's look: "idle", or the owner's row as it read it
+    page       \* the page: at "idle", "marked", "owned" or "listed"; `fact`, the `opened` fact is
+               \* not newer than its mark; `open`, its list has the prompt
 
-vars == <<owner, row, pc, known, shown, dirty, starting, cued, card, fact, restarts>>
+inbox == <<known, shown, dirty, starting, opened>>
+reads == <<look, page>>
+vars == <<owner, row, pc, inbox, cued, card, fact, restarts, reads>>
 
-\* What the inbox lists now: its owner's row, and an answering prompt it knows.
+\* What a list finds now: the owner's row, else the answer's open row in the ledger.
 Listed ==
     IF owner = "open" THEN "open"
-    ELSE IF row = "claimed" /\ known /\ Break # "CueBeforeSettle" THEN "answering"
+    ELSE IF row = "claimed" /\ Break # "CueBeforeSettle" THEN "answering"
     ELSE "none"
 
 \* Who closed it, read from the answer's row: the person once it settled, `unknown` by the
@@ -109,10 +127,11 @@ Rebuilt(r) ==
 \* for a row its caller will not cue.
 Reshown(r) == IF Rebuilt(r) /\ r # "settled" THEN "answering" ELSE "none"
 
-\* What the reader finds: the prompt listed, else its closed record (`answered/3`): the
-\* answer's row once settled or interrupted, its open row as `answering`, else the fact's closer.
-View ==
-    IF Listed # "none" THEN Listed
+\* What the reader finds: the prompt listed, by the owner's row it read (`o`) and the ledger's
+\* now, else its closed record (`answered/3`): the answer's row once settled or interrupted, its
+\* open row as `answering`, else the fact's closer.
+View(o) ==
+    IF o = "open" THEN "open"
     ELSE IF row = "settled" THEN "answered"
     ELSE IF row = "interrupted" THEN "unknown"
     ELSE IF row = "claimed" /\ Break \notin {"CueBeforeSettle", "FactBeforeSettle"}
@@ -121,29 +140,35 @@ View ==
     ELSE "gone"
 
 -----------------------------------------------------------------------------
-(* The caller of answer/5 *)
+(* The owner, and the caller of answer/5 *)
+
+\* The ask opens, and its owner cues.
+Ask ==
+    /\ owner = "none"
+    /\ owner' = "open" /\ dirty' = TRUE
+    /\ UNCHANGED <<row, pc, known, shown, starting, opened, cued, card, fact, restarts, reads>>
 
 Claim ==
     /\ pc = "idle" /\ Listed = "open"
     /\ row' = "claimed" /\ pc' = "claimed"
-    /\ UNCHANGED <<owner, known, shown, dirty, starting, cued, card, fact, restarts>>
+    /\ UNCHANGED <<owner, inbox, cued, card, fact, restarts, reads>>
 
 \* The owner applies the answer and cues at once.
 Hand ==
     /\ pc = "claimed"
     /\ owner' = "gone" /\ pc' = "handed" /\ dirty' = TRUE
-    /\ UNCHANGED <<row, known, shown, starting, cued, card, fact, restarts>>
+    /\ UNCHANGED <<row, known, shown, starting, opened, cued, card, fact, restarts, reads>>
 
 Settle ==
     /\ pc = "handed"
     /\ row' = "settled" /\ pc' = "settled"
-    /\ UNCHANGED <<owner, known, shown, dirty, starting, cued, card, fact, restarts>>
+    /\ UNCHANGED <<owner, inbox, cued, card, fact, restarts, reads>>
 
 \* The caller ends between the hand and the settle: its row stays claimed.
 Die ==
     /\ pc = "handed"
     /\ pc' = "dead"
-    /\ UNCHANGED <<owner, row, known, shown, dirty, starting, cued, card, fact, restarts>>
+    /\ UNCHANGED <<owner, row, inbox, cued, card, fact, restarts, reads>>
 
 \* The caller has the inbox read again, naming the prompt (`{:settled, prompt}`: one no read
 \* listed, answered between two reads, is its own then), and cues `prompts` with its id, once
@@ -154,7 +179,7 @@ CueSettled ==
     /\ IF Break = "NoCueAfterSettle"
        THEN UNCHANGED <<known, dirty, cued>>
        ELSE known' = TRUE /\ dirty' = TRUE /\ cued' = TRUE
-    /\ UNCHANGED <<owner, row, shown, starting, card, fact, restarts>>
+    /\ UNCHANGED <<owner, row, shown, starting, opened, card, fact, restarts, reads>>
 
 -----------------------------------------------------------------------------
 (* The inbox *)
@@ -167,20 +192,41 @@ Read ==
          /\ cued' = (cued \/ l # shown)
          /\ shown' = l
          /\ known' = (l # "none")
+         /\ opened' = (opened \/ l # "none")
          /\ fact' = IF known /\ l = "none" /\ fact = "none" THEN Closer ELSE fact
     /\ dirty' = FALSE /\ starting' = FALSE
-    /\ UNCHANGED <<owner, row, pc, card, restarts>>
+    /\ UNCHANGED <<owner, row, pc, card, restarts, reads>>
 
-\* A page of closed prompts writes the fact of a close no read saw only for a prompt whose
-\* answer's row is neither open nor settled: one whose row settled is read from that row, and
-\* one whose row is open waits for its settle. It is a call, taken after the start's first read.
-Page ==
-    /\ ~starting
-    /\ Listed = "none" /\ owner = "gone" /\ fact = "none"
-    /\ row # "settled"
-    /\ row # "claimed" \/ Break = "FactBeforeSettle"
-    /\ fact' = Closer
-    /\ UNCHANGED <<owner, row, pc, known, shown, dirty, starting, cued, card, restarts>>
+\* A page of closed prompts, read outside the inbox: the ledger's newest row, then the list, the
+\* owner's rows before the ledger's open answers. FactBeforeSettle leaves the open answers out.
+PageMark ==
+    /\ page.at = "idle"
+    /\ page' = [at |-> "marked", fact |-> opened, open |-> FALSE]
+    /\ UNCHANGED <<owner, row, pc, inbox, cued, card, fact, restarts, look>>
+
+PageOwner ==
+    /\ page.at = "marked"
+    /\ page' = [page EXCEPT !.at = "owned", !.open = (owner = "open")]
+    /\ UNCHANGED <<owner, row, pc, inbox, cued, card, fact, restarts, look>>
+
+PageList ==
+    /\ page.at = "owned"
+    /\ page' = [page EXCEPT !.at = "listed",
+                            !.open = @ \/ (row = "claimed" /\ Break # "FactBeforeSettle")]
+    /\ UNCHANGED <<owner, row, pc, inbox, cued, card, fact, restarts, look>>
+
+\* A prompt the page has and its list has not is closed. The inbox writes the fact of a close no
+\* read saw only for a prompt whose answer's row is neither open nor settled at the write: one
+\* whose row settled is read from that row, and one whose row is open waits for its settle. It
+\* is a call, taken after the start's first read.
+PageClose ==
+    /\ page.at = "listed" /\ ~starting
+    /\ LET has == IF Break = "MarkAfterList" THEN opened ELSE page.fact
+           late == /\ has /\ ~page.open /\ fact = "none" /\ row # "settled"
+                   /\ row # "claimed" \/ Break = "FactBeforeSettle"
+       IN fact' = IF late THEN Closer ELSE fact
+    /\ page' = [at |-> "idle", fact |-> FALSE, open |-> FALSE]
+    /\ UNCHANGED <<owner, row, pc, inbox, cued, card, restarts, look>>
 
 \* The inbox's process ends and starts again: what its last read listed and its pending reads
 \* are lost, and it starts knowing what the answer rows say; its first read is a read on a cue.
@@ -189,7 +235,7 @@ Restart ==
     /\ restarts' = restarts + 1
     /\ known' = Rebuilt(row) /\ shown' = Reshown(row)
     /\ dirty' = TRUE /\ starting' = TRUE
-    /\ UNCHANGED <<owner, row, pc, cued, card, fact>>
+    /\ UNCHANGED <<owner, row, pc, opened, cued, card, fact, reads>>
 
 \* The next start of the framework, after the caller died: Acts closes its claimed row
 \* interrupted, and the inbox starts again as in Restart.
@@ -198,30 +244,39 @@ Start ==
     /\ row' = "interrupted"
     /\ known' = Rebuilt("interrupted") /\ shown' = Reshown("interrupted")
     /\ dirty' = TRUE /\ starting' = TRUE
-    /\ UNCHANGED <<owner, pc, cued, card, fact, restarts>>
+    /\ UNCHANGED <<owner, pc, opened, cued, card, fact, restarts, reads>>
 
 -----------------------------------------------------------------------------
 (* The reader *)
 
+\* A look on a cue, outside the inbox: the owner's rows, then the ledger's. A cue that comes
+\* between the two is its own next look.
 Look ==
-    /\ cued
-    /\ cued' = FALSE /\ card' = View
-    /\ UNCHANGED <<owner, row, pc, known, shown, dirty, starting, fact, restarts>>
+    /\ cued /\ look = "idle"
+    /\ cued' = FALSE /\ look' = owner
+    /\ UNCHANGED <<owner, row, pc, inbox, card, fact, restarts, page>>
+
+Looked ==
+    /\ look # "idle"
+    /\ card' = View(look) /\ look' = "idle"
+    /\ UNCHANGED <<owner, row, pc, inbox, cued, fact, restarts, page>>
 
 -----------------------------------------------------------------------------
 
 Init ==
-    /\ owner = "open" /\ row = "none" /\ pc = "idle"
+    /\ owner = "none" /\ row = "none" /\ pc = "idle"
     /\ known = FALSE /\ shown = "none" /\ dirty = TRUE /\ starting = TRUE /\ cued = FALSE
     /\ card = "none" /\ fact = "none" /\ restarts = 0
+    /\ opened = FALSE /\ look = "idle" /\ page = [at |-> "idle", fact |-> FALSE, open |-> FALSE]
 
 Next ==
-    Claim \/ Hand \/ Settle \/ Die \/ CueSettled \/ Read \/ Page \/ Restart \/ Start \/ Look
+    \/ Ask \/ Claim \/ Hand \/ Settle \/ Die \/ CueSettled \/ Read \/ Restart \/ Start
+    \/ PageMark \/ PageOwner \/ PageList \/ PageClose \/ Look \/ Looked
 
 \* The next start comes (Start): until it does, a dead caller's prompt reads answering.
 Fairness ==
-    /\ WF_vars(Claim) /\ WF_vars(Hand) /\ WF_vars(Settle) /\ WF_vars(CueSettled)
-    /\ WF_vars(Read) /\ WF_vars(Look) /\ WF_vars(Start)
+    /\ WF_vars(Ask) /\ WF_vars(Claim) /\ WF_vars(Hand) /\ WF_vars(Settle) /\ WF_vars(CueSettled)
+    /\ WF_vars(Read) /\ WF_vars(Look) /\ WF_vars(Looked) /\ WF_vars(Start)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -229,12 +284,14 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* What must hold *)
 
 TypeOK ==
-    /\ owner \in {"open", "gone"} /\ row \in {"none", "claimed", "settled", "interrupted"}
+    /\ owner \in {"none", "open", "gone"} /\ row \in {"none", "claimed", "settled", "interrupted"}
     /\ pc \in {"idle", "claimed", "handed", "settled", "done", "dead"}
     /\ known \in BOOLEAN /\ dirty \in BOOLEAN /\ starting \in BOOLEAN /\ cued \in BOOLEAN
     /\ shown \in {"none", "open", "answering"}
     /\ card \in {"none", "open", "answering", "answered", "unknown", "closed", "gone"}
     /\ fact \in {"none", "person", "unknown", "framework"} /\ restarts \in 0..MaxRestarts
+    /\ opened \in BOOLEAN /\ look \in {"idle", "open", "gone"}
+    /\ page \in [at : {"idle", "marked", "owned", "listed"}, fact : BOOLEAN, open : BOOLEAN]
 
 \* A reader on a cue finds the prompt open, answering, answered or unknown: never only gone,
 \* and never closed by anyone but who answered it.
@@ -246,6 +303,9 @@ FactNamesAnswerer ==
     /\ fact \in {"none", "person", "unknown"}
     /\ fact = "person" => row = "settled"
     /\ fact = "unknown" => row = "interrupted"
+
+\* No prompt its owner still shows has a closed fact, whatever a page read (F-785).
+OpenHasNoFact == fact # "none" => owner = "gone"
 
 \* Every closed prompt gets its fact once its answer's row is closed, written by the inbox's
 \* own reads (the page is the reader's, and need not come).
