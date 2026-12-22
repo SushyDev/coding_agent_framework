@@ -711,6 +711,40 @@ defmodule CodingAgentFramework.MailboxTest do
     refute Map.has_key?(row, :text)
   end
 
+  # F-810: another connection holds the store when the caller says its write went in. The told
+  # answers `store_busy` and keeps the row `sending` with its caller's monitor live, so the
+  # caller's end still counts: its DOWN meets the held lock too and is owed (`Skip.owe/4`). Once
+  # the lock is gone, the DOWN runs again at `@repay`, and the row is due again, once.
+  test "a told and the caller's end that meet a busy store leave the row due again after",
+       ctx do
+    m = ctx.mailbox
+    key = Stream.uuid()
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
+    wait = caller(m, key, 10_000)
+    assert_receive {:took, {:ok, %{id: ^id}}}, 5_000
+    {:ok, lock} = CodingAgentFramework.Store.hold(ctx.mopts[:db])
+
+    send(wait.pid, {:settle, :written})
+    assert {:unknown, :store_busy} = Task.await(wait, scaled(10_000))
+    assert {:ok, [{:DOWN, _, :process, _, _}]} = await(fn -> owed(m) end, scaled(10_000))
+    assert %{status: "sending", via: "call"} = Table.get(ctx.mtable, id)
+
+    :ok = CodingAgentFramework.Store.let_go(lock)
+
+    # No cue: the `:repay` timer alone sends the DOWN again.
+    queued = fn -> with %{status: "queued"} = row <- Table.get(ctx.mtable, id), do: {:ok, row} end
+    assert {:ok, %{again: 1, attempt: "gone"}} = await(queued, scaled(20_000))
+
+    assert [] = CodingAgentFramework.Store.Skip.owed(:sys.get_state(m))
+  end
+
+  defp owed(mailbox) do
+    case CodingAgentFramework.Store.Skip.owed(:sys.get_state(mailbox, scaled(10_000))) do
+      [] -> nil
+      owed -> {:ok, owed}
+    end
+  end
+
   defp answers(ctx, uuid),
     do: Enum.filter(all(ctx), &(&1.reply_to == uuid))
 

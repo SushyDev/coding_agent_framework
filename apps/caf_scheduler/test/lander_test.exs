@@ -8,7 +8,10 @@ defmodule CodingAgentFramework.LanderTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Scheduler
+  import ExUnit.CaptureLog
+
+  alias CodingAgentFramework.{Scheduler, Store}
+  alias CodingAgentFramework.Scheduler.Landers
 
   setup do
     dir = test_dir()
@@ -337,5 +340,105 @@ defmodule CodingAgentFramework.LanderTest do
     Scheduler.cue(s, %{topic: "jobs:ws"})
     assert_receive {:lander, "b1", {:granted, _}}, 10_000
     assert {:queued, _} = Scheduler.request(s, plain("p3"))
+  end
+
+  # F-810, `Lander.tla`'s Release as one step: the store refuses the row's write after the
+  # lease's release, inside one finish. A trigger on the test's own connection plays that
+  # refusal: it aborts the row's update with SQLite's busy text, which `Store` waits out as a
+  # held lock. The release goes back with the row: the lease stands, its row `granted`, and no
+  # second lander is granted the slot.
+  test "a release whose row write meets a busy store leaves the lease and its row", ctx do
+    s = start_supervised!({Scheduler, ctx.opts})
+    assert {:ok, {:granted, %{lease: lease}}} = Scheduler.request(s, lander("b1"))
+    assert {:ok, {:queued, _}} = Scheduler.request(s, lander("b2"))
+
+    {:ok, db} =
+      Store.open(ctx.opts[:db], """
+      CREATE TRIGGER cut BEFORE UPDATE OF state ON landers WHEN NEW.state = 'ended'
+      BEGIN SELECT RAISE(ABORT, 'database is locked'); END;
+      """)
+
+    assert {:unknown, :store_busy} =
+             Scheduler.release(s, lease, outcome: :landed, timeout: scaled(10_000))
+
+    assert %{released_at: nil} = lease_row(s, lease)
+    assert %{state: "granted", lease: ^lease} = Landers.get(db, "b1")
+    refute_received {:lander, "b2", _}
+
+    Store.query(db, "DROP TRIGGER cut", [])
+    assert {:ok, :released} = Scheduler.release(s, lease, outcome: :landed)
+    assert %{state: "ended", lease: nil} = Landers.get(db, "b1")
+    assert_receive {:lander, "b2", {:granted, _}}
+  end
+
+  # F-810: another connection holds the store through a holder's DOWN and past its grace. The
+  # row's return meets the lock and is skipped whole, so the lease and its row stay as they
+  # were; once the lock is gone, the next check returns the row and grants the next lander,
+  # and the table never holds two granted rows.
+  test "a busy store through a holder's DOWN and its grace, then the next is granted", ctx do
+    {:ok, clock} = Agent.start_link(fn -> 1_000 end)
+    opts = Keyword.merge(ctx.opts, hold_grace: 50, clock: fn -> Agent.get(clock, & &1) end)
+    s = start_supervised!({Scheduler, opts})
+    {p1, {:ok, {:granted, %{lease: lease}}}} = asker(s, lander("b1"))
+    assert {:ok, {:queued, _}} = Scheduler.request(s, lander("b2"))
+    {:ok, lock} = Store.hold(ctx.opts[:db])
+
+    log =
+      capture_log(fn ->
+        leave(p1)
+
+        assert {:ok, _} =
+                 await(fn -> if g = state(s).landers["b1"].gone, do: {:ok, g} end, scaled(10_000))
+
+        Agent.update(clock, &(&1 + 50))
+        Scheduler.cue(s, %{topic: "jobs:ws"})
+        assert %{released_at: nil} = lease_row(s, lease, timeout: scaled(20_000))
+      end)
+
+    assert log =~ "Scheduler skipped a tick"
+    refute_received {:lander, "b2", _}
+    {:ok, db} = Store.open(ctx.opts[:db], "SELECT 1;")
+    assert %{state: "granted", lease: ^lease} = Landers.get(db, "b1")
+
+    :ok = Store.let_go(lock)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lander, "b2", {:granted, %{lease: next}}}, scaled(10_000)
+    assert %{released_by: "hold_grace"} = lease_row(s, lease)
+    assert [%{id: "b2", lease: ^next}] = for(%{state: "granted"} = r <- Landers.live(db), do: r)
+    assert %{state: "queued", front: true} = Landers.get(db, "b1")
+  end
+
+  # F-810, `Skip.owe/4`: a waiting caller's DOWN comes once. It meets the held lock, so it is
+  # owed with its entry still queued; once the lock is gone, `:tick` sends it again, and its
+  # refusal is written once.
+  test "a waiting caller's DOWN that meets a busy store is owed, then its refusal is written",
+       ctx do
+    s = start_supervised!({Scheduler, Keyword.put(ctx.opts, :interval, 50)})
+    held(s, "p1")
+    {pid, {:queued, _}} = asker(s, plain("p2"))
+    {:ok, lock} = Store.hold(ctx.opts[:db])
+
+    capture_log(fn ->
+      leave(pid)
+      assert {:ok, [{:DOWN, _, :process, ^pid, _}]} = await(fn -> owed(s) end, scaled(10_000))
+    end)
+
+    :ok = Store.let_go(lock)
+    assert {:ok, []} = await(fn -> if owed(s) == [], do: {:ok, []} end, scaled(10_000))
+
+    assert [%{outcome: "refused", reason: "caller_gone"}] =
+             for(r <- Scheduler.leases(s), r.request_id == "p2", do: r)
+  end
+
+  defp lease_row(s, id, opts),
+    do: Enum.find(Scheduler.leases(s, opts), &(&1.id == id))
+
+  defp state(s), do: :sys.get_state(s, scaled(10_000))
+
+  defp owed(s) do
+    case Store.Skip.owed(state(s)) do
+      [] -> []
+      owed -> {:ok, owed}
+    end
   end
 end

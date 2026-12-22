@@ -199,6 +199,9 @@ defmodule CodingAgentFramework.Mailbox do
   alias CodingAgentFramework.Stream.Fold
 
   @step 5_000
+  # How soon a message that met a busy store is sent again while no cue comes (F-810): a
+  # `sending` row holds back a move and a handover of its agent all that time.
+  @repay 5_000
   # The take bound (`docs/design.md`, "Delivery"): Claude Code 2.1.322 writes the `enqueue`
   # line within about a second of the waiter's answer (measured for F-127).
   @take_bound 10_000
@@ -1088,6 +1091,8 @@ defmodule CodingAgentFramework.Mailbox do
       # `pass`: the reader task of the settle under way; `again`: nil, or a pass is due after
       # it (true when it reads waiter rows); `first`: the first pass reads Stream's logs first.
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
+      # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
+      s = Map.put(s, :repay_timer, nil)
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :sessions, opts[:sessions])
@@ -1156,7 +1161,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   @impl true
   def handle_cast({:cue, transcript?}, s),
-    do: {:noreply, Skip.tick(__MODULE__, s, &settle(&1, transcript?))}
+    do: {:noreply, Skip.tick(__MODULE__, s, &settle(&1, transcript?)) |> repaid()}
 
   @impl true
   def handle_call(request, from, state) do
@@ -1622,15 +1627,16 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp handle_request({:told, id, written}, _from, s) do
     case Table.get(s.db, id) do
+      # The write comes before the demonitor (F-810): a busy store puts back the state from
+      # before the call, and the monitor it keeps must still be live, so the caller's end
+      # still makes the row due again.
       %{status: "sending", via: "call"} = m ->
-        s = unwatch(s, id)
-
         if written == :written do
           write(s, m, status: "delivered", delivered_at: now())
-          {:reply, {:ok, :delivered}, s, {:continue, :settle}}
+          {:reply, {:ok, :delivered}, unwatch(s, id), {:continue, :settle}}
         else
           again(s, m, :write_failed)
-          {:reply, {:ok, :queued}, s, {:continue, :settle}}
+          {:reply, {:ok, :queued}, unwatch(s, id), {:continue, :settle}}
         end
 
       %{status: status} ->
@@ -1880,18 +1886,47 @@ defmodule CodingAgentFramework.Mailbox do
       when is_map_key(hands, ref),
       do: {:noreply, handed(s, ref, {:unknown, {:exit, reason}}), {:continue, :settle}}
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
+  # A DOWN comes once, so a busy store keeps it owed (F-810, `Skip.owe/4`), its call's monitor
+  # still in `calls`, and it runs again. Its one write comes before its announce, so a run that
+  # met the busy store changed nothing; a second run finds no monitor and does nothing.
+  def handle_info({:DOWN, ref, :process, _pid, _reason} = down, s) do
     case Enum.find(s.calls, fn {_id, r} -> r == ref end) do
       {id, _} ->
-        s = %{s | calls: Map.delete(s.calls, id)}
-        with %{status: "sending", via: "call"} = m <- Table.get(s.db, id), do: again(s, m, :gone)
-        {:noreply, settle(s)}
+        s = owing(s, down, &gone(&1, id))
+        {:noreply, if(down in Skip.owed(s), do: s, else: settle(s))}
 
+      # An owed DOWN whose row a `told` settled since: nothing is left to do, so it is repaid.
       nil ->
+        # A DOWN of a process that waits ends its waits; neither writes the store.
         gone = for {key, %{seen: ^ref}} <- s.waits, do: key
+        s = if(down in Skip.owed(s), do: owing(s, down, & &1), else: s)
         {:noreply, waits_ended(s, gone)}
     end
   end
+
+  # The owed messages go again after a cue that met no busy store, or at `@repay` while one is
+  # owed: a quiet Mailbox gets no cue, and a `sending` row holds back a move of its agent.
+  def handle_info(:repay, s),
+    do: {:noreply, %{s | repay_timer: nil} |> Skip.repay() |> repay_later()}
+
+  defp gone(s, id) do
+    s = %{s | calls: Map.delete(s.calls, id)}
+    with %{status: "sending", via: "call"} = m <- Table.get(s.db, id), do: again(s, m, :gone)
+    s
+  end
+
+  defp owing(s, message, work), do: Skip.owe(__MODULE__, s, message, work) |> repay_later()
+
+  # After a cue: only when it met no busy store, so a held store is not met twice per cue.
+  defp repaid(s), do: if(Skip.count(s).streak == 0, do: Skip.repay(s), else: s)
+
+  defp repay_later(%{repay_timer: nil} = s) do
+    if Skip.owed(s) != [],
+      do: %{s | repay_timer: Process.send_after(self(), :repay, @repay)},
+      else: s
+  end
+
+  defp repay_later(s), do: s
 
   # The one store: a row to the operator is no session's, so it is `kept` from the start and
   # out of `Table.open_rows/1`: no settle reads it again (F-138's new-1).

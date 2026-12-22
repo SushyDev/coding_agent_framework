@@ -306,6 +306,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   use GenServer
 
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Skip
 
   require Logger
@@ -780,7 +781,8 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   @impl true
-  def handle_continue(:check, s), do: {:noreply, check(s)}
+  # A busy store skips the start's check (F-810): `:tick` runs it again.
+  def handle_continue(:check, s), do: {:noreply, Skip.tick(__MODULE__, s, &check/1)}
 
   # F-756: a busy store skips only the serve. Under `Skip.call/2` it put the drain back and
   # answered `store_busy`, and the drain's child, which does not ask again, left the queue
@@ -1026,7 +1028,9 @@ defmodule CodingAgentFramework.Scheduler do
   @impl true
   def handle_info(:tick, s) do
     Process.send_after(self(), :tick, s.interval)
-    {:noreply, Skip.tick(__MODULE__, s, &check/1)}
+    s = Skip.tick(__MODULE__, s, &check/1)
+    # An owed deadline or DOWN goes again, unless this tick met the busy store (F-810).
+    {:noreply, if(Skip.count(s).streak == 0, do: Skip.repay(s), else: s)}
   end
 
   def handle_info(:pressure, s) do
@@ -1063,25 +1067,29 @@ defmodule CodingAgentFramework.Scheduler do
       else: {:noreply, s}
   end
 
-  def handle_info({:deadline, seq}, s) do
+  # A deadline and a DOWN come once, so a busy store keeps them owed (F-810, `Skip.owe/4`) and
+  # `:tick` sends them again. The refused row's insert is their first write and its tell comes
+  # after it, so a run that met the busy store changed nothing; a second run after one that
+  # ran finds no entry and does nothing. The serve after them is a tick of its own.
+  def handle_info({:deadline, seq} = deadline, s) do
     case Enum.find(s.entries, &(&1.seq == seq)) do
-      nil -> {:noreply, s}
-      e -> {:noreply, serve(expire(s, e))}
+      nil -> {:noreply, repaid(s, deadline)}
+      e -> {:noreply, s |> owing(deadline, &expire(&1, e)) |> served()}
     end
   end
 
   # The caller died while it waited: its request is refused, so a row says so, and its place
   # in the queue frees; under a place key its place is kept (F-607).
-  def handle_info({:DOWN, ref, :process, _, _}, s) do
+  def handle_info({:DOWN, ref, :process, _, _} = down, s) do
     case {Enum.find(s.entries, &(&1.ref == ref)), Enum.find(s.landers, &(elem(&1, 1).ref == ref))} do
-      {nil, nil} -> {:noreply, s}
+      {nil, nil} -> {:noreply, repaid(s, down)}
       {nil, {id, _}} -> {:noreply, holder_died(s, id)}
-      {e, _} -> {:noreply, serve(died(s, e))}
+      {e, _} -> {:noreply, s |> owing(down, &died(&1, e)) |> served()}
     end
   end
 
   # F-668: a lander row's hold or grace may have run out (`due/1`).
-  def handle_info(:landers, s), do: {:noreply, Skip.tick(__MODULE__, s, &serve(due(&1)))}
+  def handle_info(:landers, s), do: {:noreply, Skip.tick(__MODULE__, s, &due_served/1)}
 
   # `Schedule.tla`'s Receive (F-306): a call read once its caller stopped waiting, its bound
   # passed while the call sat in the mailbox or its process died, was already answered
@@ -1313,40 +1321,56 @@ defmodule CodingAgentFramework.Scheduler do
   # `Lander.tla`'s Expire and Return, read from the rows at each check and each timer: a lease
   # held `hold_ms` from its first grant (F-668's new-5) is released `hold_expired`, its holder
   # told; a granted row whose holder was dead for the grace goes back to place 1.
+  #
+  # Each row is a step (F-810): its one transaction, then its tells and its memory. A busy store
+  # stops the pass there, and the rows before it stay as they were written and told.
   defp due(s) do
     t = now(s)
+    granted = for %{state: "granted"} = row <- Landers.live(s.db), do: row
 
-    Enum.reduce(Landers.live(s.db), s, fn
-      %{state: "granted"} = row, s ->
-        gone = s.landers[row.id].gone
+    steps(s, granted, fn row, s ->
+      gone = s.landers[row.id].gone
 
-        cond do
-          t >= row.granted_at + row.hold_ms -> finish(s, row, :hold_expired)
-          gone != nil and t - gone >= s.hold_grace and not holder?(s, row.id) -> back(s, row)
-          true -> s
-        end
-
-      _queued, s ->
-        s
+      cond do
+        t >= row.granted_at + row.hold_ms -> finish(s, row, :hold_expired)
+        gone != nil and t - gone >= s.hold_grace and not holder?(s, row.id) -> back(s, row)
+        true -> s
+      end
     end)
   end
 
   defp back(s, row) do
-    if Table.release(s.db, row.lease, "hold_grace", now(s)) == :released,
-      do: announce(s, row.lease)
+    released =
+      lander_step(s, fn ->
+        released = Table.release(s.db, row.lease, "hold_grace", now(s))
+        Landers.set(s.db, row.id, state: "queued", lease: nil, front: true)
+        released
+      end)
 
-    Landers.set(s.db, row.id, state: "queued", lease: nil, front: true)
+    if released == :released, do: announce(s, row.lease)
     s = %{s | landers: Map.update!(s.landers, row.id, &%{&1 | gone: nil})}
     enqueue(s, %{row | state: "queued", lease: nil, front: true})
   end
 
+  # One of `Lander.tla`'s steps is one transaction, as `Table.grant/6` writes a lease and its
+  # lander row (F-671): a lease released with its row still `granted` would free the slot for a
+  # second lander before the first was told (F-810). A busy store refuses its `BEGIN
+  # IMMEDIATE`, before any write; once it began, the transaction holds the write lock.
+  defp lander_step(s, write), do: Store.transaction(s.db, write)
+
   # `Lander.tla`'s Cancel, Release and Expire: the row ends with its outcome, kept for show, and
   # its lease, when it holds one, is released under the outcome's name.
   defp finish(s, row, outcome) do
-    if row.lease && Table.release(s.db, row.lease, Atom.to_string(outcome), now(s)) == :released,
-      do: announce(s, row.lease)
+    released =
+      lander_step(s, fn ->
+        released =
+          row.lease && Table.release(s.db, row.lease, Atom.to_string(outcome), now(s))
 
-    Landers.set(s.db, row.id, state: "ended", lease: nil, outcome: outcome)
+        Landers.set(s.db, row.id, state: "ended", lease: nil, outcome: outcome)
+        released
+      end)
+
+    if released == :released, do: announce(s, row.lease)
     {h, landers} = Map.pop(s.landers, row.id)
     if h.ref, do: Process.demonitor(h.ref, [:flush])
 
@@ -1951,12 +1975,28 @@ defmodule CodingAgentFramework.Scheduler do
     # Each lease is a step: a busy store stops the check and keeps the leases asked before it.
     with {:ok, s} <- steps(s, s.reclaim, &ask_owner(&2, &1, rows[&1], "reclaim")),
          {:ok, s} <- steps(s, s.monitored, &ask_owner(&2, &1, rows[&1], "monitor")),
-         {:ok, s} <- lose(s) do
-      serve(due(s))
+         {:ok, s} <- lose(s),
+         {:ok, s} <- due(s) do
+      serve(s)
     else
       {:busy, s} -> s
     end
   end
+
+  defp due_served(s) do
+    case due(s) do
+      {:ok, s} -> serve(s)
+      {:busy, s} -> s
+    end
+  end
+
+  defp served(s), do: Skip.tick(__MODULE__, s, &serve/1)
+
+  defp owing(s, message, work), do: Skip.owe(__MODULE__, s, message, work)
+
+  # A message sent again whose work was done another way since: it is no longer owed.
+  defp repaid(s, message),
+    do: if(message in Skip.owed(s), do: owing(s, message, & &1), else: s)
 
   # F-706, `Schedule.tla`'s Reclaim at any step: the sweep asks about every unreleased row this
   # run does not monitor, not only the rows of its start. A busy store met after a grant's
