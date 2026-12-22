@@ -136,6 +136,56 @@ defmodule CodingAgentFramework.MailboxTest do
         assert Enum.count(taken, &(&1 == "message #{uuid}")) == 1
       end
     end
+
+    # F-810: a pass the busy store skipped is owed. As above, the lock is taken after the first
+    # mark, and the pass stops with the second row queued. Once the lock is gone, the `:pass`
+    # timer makes the pass again and the second message is typed, with no cue sent.
+    test "a pass a busy store skipped runs again after the lock goes, with no cue", ctx do
+      alias CodingAgentFramework.Store
+      {sid1, _} = started(ctx, "d1")
+      {sid2, _} = started(ctx, "d2")
+      {:ok, _} = await(fn -> if fold(ctx, sid1).idle and fold(ctx, sid2).idle, do: {:ok, 1} end)
+      test = self()
+      {:ok, arm} = Agent.start_link(fn -> :off end)
+
+      notify = fn %{ids: [id]} ->
+        if match?(%{status: "sending", kind: "msg"}, Table.get(ctx.mtable, id)) and
+             Agent.get_and_update(arm, &{&1, :done}) == :armed do
+          {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+          send(test, {:held, id, held})
+        end
+      end
+
+      :ok = GenServer.stop(ctx.mailbox)
+      row = &%{from: "main", to: &1, text: &2, uuid: Stream.uuid(), kind: "msg"}
+      one = Table.store(ctx.mtable, row.("d1", "first"))
+      two = Table.store(ctx.mtable, row.("d2", "second"))
+      Agent.update(arm, fn _ -> :armed end)
+
+      {{m, second, held}, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          m = restart(Keyword.put(ctx.mopts, :notify, notify))
+          assert_receive {:held, first, held}, 10_000
+          second = if first == one, do: two, else: one
+
+          idle = fn ->
+            with %{pass: nil, pass_timer: t} = s when t != nil <- :sys.get_state(m), do: {:ok, s}
+          end
+
+          {:ok, _} = await(idle, 10_000)
+          assert %{status: "queued"} = Table.get(ctx.mtable, second)
+          {m, second, held}
+        end)
+
+      :ok = Store.let_go(held)
+
+      typed = fn ->
+        with %{status: s} = r when s != "queued" <- Table.get(ctx.mtable, second), do: {:ok, r}
+      end
+
+      assert {:ok, _} = await(typed, scaled(20_000))
+      assert Process.alive?(m)
+    end
   end
 
   test "a message sent again under its key stores no second row and answers the first id", ctx do

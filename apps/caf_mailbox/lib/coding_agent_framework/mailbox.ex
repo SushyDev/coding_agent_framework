@@ -1093,8 +1093,8 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
       # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
       # `operators`: the rows to the operator an earlier build stored are not yet kept (F-810).
-      # `keep_timer`: the `:keep` timer armed while that keep waits for a busy store.
-      s = Map.merge(s, %{repay_timer: nil, operators: true, keep_timer: nil})
+      # `pass_timer`: the `:pass` timer, armed once after a pass a busy store skipped.
+      s = Map.merge(s, %{repay_timer: nil, operators: true, pass_timer: nil})
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :sessions, opts[:sessions])
@@ -1161,7 +1161,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   @impl true
   def handle_cast({:cue, transcript?}, s),
-    do: {:noreply, Skip.tick(__MODULE__, s, &settle(&1, transcript?)) |> repaid()}
+    do: {:noreply, ticked(s, &settle(&1, transcript?)) |> repaid()}
 
   @impl true
   def handle_call(request, from, state) do
@@ -1835,11 +1835,10 @@ defmodule CodingAgentFramework.Mailbox do
   # and the next cue or bound reads again.
   def handle_info({ref, read}, %{pass: ref} = s) do
     Process.demonitor(ref, [:flush])
-    s = %{Skip.tick(__MODULE__, s, &applied(&1, read)) | pass: nil}
+    s = %{ticked(s, &applied(&1, read)) | pass: nil}
     again = s.again
 
-    {:noreply,
-     if(again == nil, do: s, else: Skip.tick(__MODULE__, %{s | again: nil}, &settle(&1, again)))}
+    {:noreply, if(again == nil, do: s, else: ticked(%{s | again: nil}, &settle(&1, again)))}
   end
 
   def handle_info({ref, answer}, %{hands: hands} = s) when is_map_key(hands, ref) do
@@ -1906,7 +1905,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The owed messages go again after a cue that met no busy store, or at `@repay` while one is
   # owed: a quiet Mailbox gets no cue, and a `sending` row holds back a move of its agent.
-  def handle_info(:keep, s), do: {:noreply, settle(%{s | keep_timer: nil}, true)}
+  def handle_info(:pass, s), do: {:noreply, ticked(%{s | pass_timer: nil}, &settle(&1, true))}
 
   def handle_info(:repay, s),
     do: {:noreply, %{s | repay_timer: nil} |> Skip.repay() |> repay_later()}
@@ -2062,23 +2061,34 @@ defmodule CodingAgentFramework.Mailbox do
   # read in a task, so a call never waits on a file or a program; its answer is applied here, to
   # the table as it is then. A row's transcript decides only while the row is as it was read.
   # One pass reads at a time: the cues that come meanwhile make one more, after it.
+  # F-810: a pass a busy store skipped is owed. Without a timer only the next cue made it again,
+  # and a message sent meanwhile stayed queued until some other event. One `:pass` timer is armed
+  # however many ticks the busy store skips; it runs a settle at `@repay`.
+  defp ticked(s, work) do
+    skipped = Skip.count(s).skipped
+    s = Skip.tick(__MODULE__, s, work)
+    if Skip.count(s).skipped > skipped, do: pass_later(s), else: s
+  end
+
+  defp pass_later(%{pass_timer: nil} = s),
+    do: %{s | pass_timer: Process.send_after(self(), :pass, @repay)}
+
+  defp pass_later(s), do: s
+
   defp settle(s, transcript? \\ false)
 
   # The first pass keeps the rows to the operator an earlier build stored `queued` (F-810): it is
   # one write, after the start, so a busy store fails no start, and no pass reads such a row as
   # due before it is kept. This build stores no row to the operator `queued`, so the write is
   # right after this start's calls too. A busy store leaves it, and the pass, to the next cue or
-  # to the `:keep` timer, armed once however many cues meet the busy store.
+  # to the `:pass` timer.
   defp settle(%{operators: true} = s, transcript?) do
     case Skip.write(__MODULE__, s, fn -> keep_operators(s) end) do
       {:ok, s} ->
         settle(%{s | operators: false}, transcript?)
 
-      {:busy, %{keep_timer: nil} = s} ->
-        %{s | keep_timer: Process.send_after(self(), :keep, @repay)}
-
       {:busy, s} ->
-        s
+        pass_later(s)
     end
   end
 

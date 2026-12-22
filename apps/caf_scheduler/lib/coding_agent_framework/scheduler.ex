@@ -330,6 +330,8 @@ defmodule CodingAgentFramework.Scheduler do
   # F-668: how long a granted lander row waits for a dead holder, and how long a row holds its
   # lease by default and at most.
   @hold_grace 120_000
+  # How soon a serve a busy store skipped runs again (F-810).
+  @serve_again 1_000
   @hold_ms 5_400_000
   @hold_max 10_800_000
 
@@ -761,6 +763,8 @@ defmodule CodingAgentFramework.Scheduler do
         away: %{},
         # A stop's drain has begun (F-340): nothing queues.
         draining: false,
+        # F-810: the `:serve` timer, armed once after a serve skipped by a busy store.
+        serve_timer: nil,
         # After a restart every unreleased row is read again by the reclaimer.
         reclaim: MapSet.new(Table.unreleased(db), & &1.id),
         place_grace: place_grace,
@@ -839,7 +843,7 @@ defmodule CodingAgentFramework.Scheduler do
     case Landers.get(s.db, id) do
       %{state: state} when state in ["queued", "granted"] ->
         Landers.set(s.db, id, holder: Landers.pid_text(pid), vm: s.vm)
-        answer(serve(%{hold(s, id, pid) | quiet: id}), id, true)
+        answer(served(%{hold(s, id, pid) | quiet: id}), id, true)
 
       _none_or_ended ->
         {:reply, {:refused, {:no_lander, id}}, s}
@@ -849,7 +853,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp handle_request({:cancel, id}, _from, s) do
     case Landers.get(s.db, id) do
       %{state: state} = row when state in ["queued", "granted"] ->
-        {:reply, {:ok, :canceled}, serve(finish(s, row, :canceled))}
+        {:reply, {:ok, :canceled}, served(finish(s, row, :canceled))}
 
       _none_or_ended ->
         {:reply, {:refused, {:no_lander, id}}, s}
@@ -859,7 +863,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp handle_request({:release, lease, outcome}, _from, s) do
     with true <- outcome in [:landed, :red, :bisected],
          %{} = row <- Landers.leased(s.db, lease) do
-      {:reply, {:ok, :released}, serve(finish(s, row, outcome))}
+      {:reply, {:ok, :released}, served(finish(s, row, outcome))}
     else
       false -> {:reply, {:refused, {:bad, :outcome}}, s}
       nil -> {:reply, {:refused, {:no_lease, lease}}, s}
@@ -919,7 +923,7 @@ defmodule CodingAgentFramework.Scheduler do
   # Pool.tla's Release: the queue is served at once, as a request may wait for the host.
   defp handle_request({:release_host, host}, _from, s) do
     case Table.release_hold(s.db, host) do
-      :released -> {:reply, {:ok, :released}, serve(s)}
+      :released -> {:reply, {:ok, :released}, served(s)}
       :not_held -> {:reply, {:ok, :not_held}, s}
     end
   end
@@ -1089,6 +1093,8 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # F-668: a lander row's hold or grace may have run out (`due/1`).
+  def handle_info(:serve, s), do: {:noreply, served(%{s | serve_timer: nil})}
+
   def handle_info(:landers, s), do: {:noreply, Skip.tick(__MODULE__, s, &due_served/1)}
 
   # `Schedule.tla`'s Receive (F-306): a call read once its caller stopped waiting, its bound
@@ -1177,7 +1183,7 @@ defmodule CodingAgentFramework.Scheduler do
 
       %{state: "queued"} ->
         Landers.set(s.db, id, members: req.members, holder: Landers.pid_text(pid), vm: s.vm)
-        answer(serve(%{hold(s, id, pid) | quiet: id}), id, false)
+        answer(served(%{hold(s, id, pid) | quiet: id}), id, false)
 
       _none_or_ended ->
         case first_ask(s, req) do
@@ -1205,7 +1211,7 @@ defmodule CodingAgentFramework.Scheduler do
 
             Landers.put(s.db, row)
             s = hold(s, id, pid) |> enqueue(Landers.get(s.db, id))
-            answer(serve(%{s | quiet: id}), id, false)
+            answer(served(%{s | quiet: id}), id, false)
         end
     end
   end
@@ -1977,7 +1983,7 @@ defmodule CodingAgentFramework.Scheduler do
          {:ok, s} <- steps(s, s.monitored, &ask_owner(&2, &1, rows[&1], "monitor")),
          {:ok, s} <- lose(s),
          {:ok, s} <- due(s) do
-      serve(s)
+      served(s)
     else
       {:busy, s} -> s
     end
@@ -1985,14 +1991,25 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp due_served(s) do
     case due(s) do
-      {:ok, s} -> serve(s)
+      {:ok, s} -> served(s)
       {:busy, s} -> s
     end
   end
 
   # The serve after an owed message waits for its repay, so one message meets a held store once.
-  defp served(s, message),
-    do: if(message in Skip.owed(s), do: s, else: Skip.tick(__MODULE__, s, &serve/1))
+  defp served(s, message), do: if(message in Skip.owed(s), do: s, else: served(s))
+
+  # F-810: a serve after a committed write is a guard of its own, so a grant that meets the busy
+  # store gives back only the serve: the write's answer and state stand. A skipped serve arms the
+  # `:serve` timer, once, so a queued request waits for no unrelated event.
+  defp served(s) do
+    skipped = Skip.count(s).skipped
+    s = Skip.tick(__MODULE__, s, &serve/1)
+
+    if Skip.count(s).skipped > skipped and s.serve_timer == nil,
+      do: %{s | serve_timer: Process.send_after(self(), :serve, @serve_again)},
+      else: s
+  end
 
   defp owing(s, message, work), do: Skip.owe(__MODULE__, s, message, work)
 

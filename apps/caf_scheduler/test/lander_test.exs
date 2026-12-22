@@ -447,6 +447,43 @@ defmodule CodingAgentFramework.LanderTest do
              )
   end
 
+  # F-810: a serve after a committed release or cancel is a guard of its own. A trigger on the
+  # test's own connection aborts the next grant's lease insert with SQLite's busy text, which
+  # `Store` waits out as a held lock. The release or cancel answers ok and stands, its lander
+  # leaves the Scheduler's memory, and once the trigger is gone the `:serve` timer grants the
+  # queued lander, with no cue sent.
+  test "a release whose serve meets a busy store stands, and the next is granted after", ctx do
+    served_after(ctx, {:ok, :released}, &Scheduler.release(&1, &2, outcome: :landed, timeout: &3))
+  end
+
+  test "a cancel whose serve meets a busy store stands, and the next is granted after", ctx do
+    served_after(ctx, {:ok, :canceled}, fn s, _lease, t ->
+      Scheduler.cancel(s, "b1", timeout: t)
+    end)
+  end
+
+  defp served_after(ctx, answer, act) do
+    s = start_supervised!({Scheduler, ctx.opts})
+    assert {:ok, {:granted, %{lease: lease}}} = Scheduler.request(s, lander("b1"))
+    assert {:ok, {:queued, _}} = Scheduler.request(s, lander("b2"))
+
+    {:ok, db} =
+      Store.open(ctx.opts[:db], """
+      CREATE TRIGGER cut BEFORE INSERT ON leases WHEN NEW.request_id LIKE 'lander:b2:%'
+      BEGIN SELECT RAISE(ABORT, 'database is locked'); END;
+      """)
+
+    {got, log} = with_log(fn -> act.(s, lease, scaled(10_000)) end)
+    assert got == answer
+    assert log =~ "Scheduler skipped a tick"
+    assert %{state: "ended", lease: nil} = Landers.get(db, "b1")
+    refute Map.has_key?(state(s).landers, "b1")
+    refute_received {:lander, "b2", {:granted, _}}
+
+    Store.query(db, "DROP TRIGGER cut", [])
+    assert_receive {:lander, "b2", {:granted, _}}, scaled(10_000)
+  end
+
   defp lease_row(s, id, opts),
     do: Enum.find(Scheduler.leases(s, opts), &(&1.id == id))
 
