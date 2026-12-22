@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /work/repo
+
+
+❯ go e500 now
+
+∷ API Error: 500 Internal server error. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26376).
+
+❯ go e529 now
+
+∷ API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26376).
+
+❯ go stall now
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+✻ Request timed out. · retrying in 1s · attempt 1/1
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt

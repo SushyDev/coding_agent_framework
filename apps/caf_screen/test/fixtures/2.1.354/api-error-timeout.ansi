@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.354[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · Claude Max[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/work/repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mgo e500 now[39m
+
+[38;5;211m[49m∷[39m [3m[38;5;211mAPI Error: 500 Internal server error. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26376).[0m
+
+[38;5;248m[48;5;236m❯ [38;5;231mgo e529 now[39m
+
+[38;5;211m[49m∷[39m [3m[38;5;211mAPI Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26376).[0m
+
+[38;5;248m[48;5;236m❯ [38;5;231mgo stall now[39m
+
+[38;5;211m[49m∷[39m [3m[38;5;211mRequest timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 4000.[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [7mS[0;2mend a message to try again[0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;248m (shift+tab to cycle)[39m

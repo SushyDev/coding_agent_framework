@@ -5,7 +5,9 @@ defmodule CodingAgentFramework.Screen.Reading do
   Each release has a module of its own named by its version, `Reading.V<major>_<minor>_<patch>`
   (`Reading.V2_1_322` for 2.1.322). `Screen` finds it by that name, so a new release adds one
   module and changes nothing else. A release's reading comes from its own captured fixtures
-  (`apps/caf_screen/test/fixtures/<release>/`), never from an older release's.
+  (`apps/caf_screen/test/fixtures/<release>/`), never from an older release's. A module may start
+  from an older release's map (`Reading.V2_1_354` starts from 2.1.322's) for the fields its own
+  fixtures show drawn the same, and says which fields none of them shows.
 
   The fields:
 
@@ -36,7 +38,9 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `exited`: the line Claude Code leaves on the screen when it exits;
     * `resume`: what starts the line under `exited`;
     * `menu`: what makes a menu no dialog names (F-198): its `footer`, what starts its last
-      line; `Screen` reads any numbered menu with it, by its shape alone;
+      line; `Screen` reads any numbered menu with it, by its shape alone. Its `ask` is Claude
+      Code's own question: its `header` line, its `free_text` option, and whether a rule inside
+      the dialog parts its options (`inner_rule`, true when not given);
     * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
       (F-664): its first capture is what comes before the clock, its second the clock.
       `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
@@ -96,7 +100,11 @@ defmodule CodingAgentFramework.Screen.Reading do
           countdown: Regex.t(),
           menu: %{
             required(:footers) => [String.t()],
-            optional(:ask) => %{header: Regex.t(), free_text: String.t()}
+            optional(:ask) => %{
+              required(:header) => Regex.t(),
+              required(:free_text) => String.t(),
+              optional(:inner_rule) => boolean
+            }
           },
           dialogs: [dialog],
           first_run: [first_run],

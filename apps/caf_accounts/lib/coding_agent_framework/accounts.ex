@@ -498,12 +498,17 @@ defmodule CodingAgentFramework.Accounts do
   end
 
   @doc """
-  Marks `path`, a worktree the framework made under its worktrees' `root`, as trusted in the
-  account's `.claude.json`, so Claude Code shows no trust dialog when a session starts there
-  (`docs/design.md`, "Startup dialogs"; `model/tla/Trust.tla`).
+  Marks `path`, a directory the framework made under `root`, as trusted in the account's
+  `.claude.json`, so Claude Code shows no dialog about it when a session starts (`docs/design.md`,
+  "Startup dialogs"; `model/tla/Trust.tla`). `Sessions` marks two kinds: a worktree it made
+  under its worktrees' root, so no trust dialog is drawn, and a session's due directory under
+  `<home>/due`, which it adds with `--add-dir`, so 2.1.354 draws no "Adding a new directory:"
+  dialog for it.
 
-  Claude Code 2.1.322 reads `projects[<path>].hasTrustDialogAccepted: true`, where `<path>` is
-  the worktree's real path (git prints it so, and `root` is physical). A session on the account
+  Claude Code 2.1.322 and 2.1.354 read `projects[<path>].hasTrustDialogAccepted: true`, for a
+  cwd and, on 2.1.354, for an added directory too. `<path>` is the worktree's real path (git
+  prints it so, and `root` is physical); for an added directory 2.1.354 takes the path as given
+  or its real path, measured (F-749). A session on the account
   may be writing the same file. Each of its writes replaces the whole file from a read made just
   before it, under the lock `<file>.lock`, a directory made by mkdir. So this write takes that
   lock too: mkdir, read, write whole to a temporary name and rename, rmdir. It never waits on the

@@ -84,8 +84,15 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, ctx.claude)
 
     assert {:unknown, {:dialog, :trust}} = Sessions.start(sessions, "t2", ctx.account, launch)
-    # No mark; only the side panel closed, as at every interactive start (F-682).
-    assert read_state!(ctx.account) == Map.put(@state, "diffSidebarOpen", false)
+    # No mark on the folder; only the side panel closed (F-682) and the due directory marked
+    # (F-749), as at every interactive start.
+    due = Sessions.due_dir(ctx.dir, "t2")
+
+    assert read_state!(ctx.account) ==
+             @state
+             |> Map.put("diffSidebarOpen", false)
+             |> put_in(["projects", due], %{"hasTrustDialogAccepted" => true})
+
     assert %{status: "dialog", trust: nil} = Agents.get(ctx.agents, "t2")
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
     assert {:ok, []} = Acts.rows(acts, act: "answer_startup")
@@ -202,6 +209,51 @@ defmodule CodingAgentFramework.SessionsTrustTest do
   end
 
   defp kind(act), do: JSON.decode!(act.state)["dialog"]
+
+  # F-749: Claude Code 2.1.354 asks about each `--add-dir` directory no mark covers, and a Yes
+  # lasts one session. The start marks the session's due directory first, so it never asks;
+  # a start again finds the mark there.
+  test "a start on 2.1.354 marks its due directory, so no added-directory dialog shows", ctx do
+    claude =
+      ScreenStandIn.write!(ctx.dir, "2.1.354", stand_in_idle(), dialogs: [:add_dir], marks: true)
+
+    sessions = sessions(ctx)
+    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+    due = Sessions.due_dir(ctx.dir, "t11")
+
+    assert {:ok, _} = Sessions.start(sessions, "t11", ctx.account, launch)
+    assert %{status: "running", release: "2.1.354"} = row(ctx, "t11")
+    assert ["--add-dir", ^due] = ScreenStandIn.argvs(ctx.dir) |> hd() |> added()
+    assert read_state!(ctx.account)["projects"][due] == %{"hasTrustDialogAccepted" => true}
+    assert ScreenStandIn.dialog_keys(ctx.dir) == []
+    refute File.exists?(Path.join(ctx.dir, "add_dir"))
+    refute File.exists?(lock(ctx.account))
+
+    assert {:ok, :stopped} = await(fn -> Sessions.stop(sessions, "t11") end, 30_000)
+    assert {:ok, _} = Sessions.start(sessions, "t11", ctx.account, launch)
+    assert ScreenStandIn.dialog_keys(ctx.dir) == []
+  end
+
+  # The mark refused while another writer holds the lock: the dialog is drawn, and the start,
+  # which answers no dialog of this kind, is not confirmed (F-749's findings). The test above
+  # holds only by the mark.
+  test "a due mark refused on 2.1.354 leaves the start on the added-directory dialog", ctx do
+    claude =
+      ScreenStandIn.write!(ctx.dir, "2.1.354", stand_in_idle(), dialogs: [:add_dir], marks: true)
+
+    sessions = sessions(ctx)
+    File.mkdir!(lock(ctx.account))
+    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+
+    answer = Sessions.start(sessions, "t12", ctx.account, launch, timeout: scaled(3_000))
+    refute match?({:ok, _}, answer)
+    assert read_state!(ctx.account) == @state
+    assert ScreenStandIn.dialog_keys(ctx.dir) == []
+    refute File.exists?(Path.join(ctx.dir, "add_dir"))
+    assert {:unknown, _} = answer
+  end
+
+  defp added(argv), do: argv |> Enum.drop_while(&(&1 != "--add-dir")) |> Enum.take(2)
 
   # A move resumes its session on the other account with the row's worktree, as
   # `Mover` does (`Sessions.resume/6`): the mark is written there before that start.

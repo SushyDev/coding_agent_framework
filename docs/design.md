@@ -4247,6 +4247,17 @@ read and one write: `{:refused, :locked}` while it is held, and refused, writing
 the file is not there or not JSON. A mark not written leaves the trust dialog to the
 operator's rule below.
 
+**A session's due directory is trusted before the start** (F-749, `Trust.tla`). Each
+interactive start adds the session's due directory, `<home>/due/<name>`, with `--add-dir`.
+Claude Code 2.1.354 asks about an added directory no mark covers before the first turn
+("Adding a new directory:", kind `add_dir`), and a Yes holds for that session only. It skips the
+dialog when `.claude.json` marks the directory, by its given or its real path, or a folder
+above it, with the same `projects[<path>].hasTrustDialogAccepted: true`. So each interactive
+start and resume marks its due directory on its account (`Accounts.trust/3`, root
+`<home>/due`), after closing the side panel and before the hold, under the same lock. The start
+goes on when the mark is not written, and says so in the log. No other added directory is
+marked, and no rule answers the dialog: a start that meets it waits on it.
+
 **The framework trusts the folders it starts sessions in** (F-286, `Dialog.tla`'s Rule). The
 operator's rule names two kinds of folder, and nothing else: a worktree the framework made for
 the start (a `worktree:` launch), and a main session's checkout the app configured (`Mains`

@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /work/repo
+
+
+❯ go lim now
+  ⎿  You've hit your 5-hour limit · resets 11:17pm (UTC) · out of usage credits
+
+∷ Usage limit reached · set to continue automatically at 11:17pm
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 11:17pm
+    Continuing automatically at 11:17pm · esc to cancel · /usage-credits to continue now
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents

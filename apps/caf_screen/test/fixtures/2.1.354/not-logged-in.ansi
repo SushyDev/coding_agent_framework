@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.354[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · Claude Max[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/work/repo[39m
+
+[38;5;174m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m
+[38;5;174m▎[39m [38;5;248mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and prompt injection before executing, runs the ones it assesses as lower-risk, and [39m
+[38;5;174m▎[39m [38;5;248mblocks the rest.[39m
+[38;5;174m▎[39m [38;5;248m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes]8;;\
+
+[48;5;236m❯ [38;5;231mgo text one[39m
+
+[38;5;231m[49m●[39m A reply.
+
+[38;5;248m✻[39m [38;5;248mBaked for 0s · done 11:05 PM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mgo text two[39m
+[38;5;248m[49m  ⎿  [38;5;211mNot logged in · Please run /login[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                                                                                                    [38;5;248m◐ medium · /effort[39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [7mO[0;2mnce fixed, send a message[0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;248m (shift+tab to cycle) · ← for agents[39m
