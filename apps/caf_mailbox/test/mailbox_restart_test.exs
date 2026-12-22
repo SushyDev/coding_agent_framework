@@ -39,7 +39,9 @@ defmodule CodingAgentFramework.MailboxRestartTest do
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000,
+      # After the waiter is answered, the stand-in's hook process exits and the stand-in writes
+      # its transcript line: work a loaded host slows past a fixed 1 s (F-770).
+      take_bound: scaled(1_000),
       # The test reads a row's state before its bound, and a waiter must come within it: both
       # are work a loaded host slows, so the bound grows with the load (F-701).
       wait_bound: scaled(1_500)
