@@ -35,7 +35,8 @@ defmodule CodingAgentFramework.PanePartial do
 
   alias CodingAgentFramework.Transcripts.Fold
 
-  defstruct at: 0,
+  defstruct path: nil,
+            at: 0,
             open: %{},
             queue: [],
             turns: [],
@@ -54,19 +55,25 @@ defmodule CodingAgentFramework.PanePartial do
           {:ok, %{text: String.t(), clipped: boolean}} | {:ok, :past | :none} | {:unknown, term}
 
   @doc """
-  A reader with no transcript read yet, for a watch that starts. `seq` is `{turn, seq}` of the
-  last event an earlier watch of the agent sent, so `seq` goes on rising within that turn.
+  A reader with no transcript read yet, for a watch that starts, or a transcript that changed
+  under one. `seq` is `{turn, seq}` of the last event an earlier reader of the agent sent, so
+  `seq` goes on rising within that turn. `path` names the transcript it reads (`path/1`).
 
       iex> CodingAgentFramework.PanePartial.new({"u-1", 4}).seq
       4
   """
-  @spec new({String.t() | nil, non_neg_integer} | nil) :: t
-  def new(nil), do: %__MODULE__{}
-  def new({turn, seq}), do: %__MODULE__{seq_turn: turn, seq: seq}
+  @spec new({String.t() | nil, non_neg_integer} | nil, String.t() | nil) :: t
+  def new(seq, path \\ nil)
+  def new(nil, path), do: %__MODULE__{path: path}
+  def new({turn, seq}, path), do: %__MODULE__{path: path, seq_turn: turn, seq: seq}
 
-  @doc "The byte of the transcript the next read starts at."
   @slice 256_000
 
+  @doc "The transcript this reader reads, as `new/2` was given it."
+  @spec path(t) :: String.t() | nil
+  def path(%__MODULE__{path: path}), do: path
+
+  @doc "The byte of the transcript the next read starts at."
   @spec at(t) :: non_neg_integer
   def at(%__MODULE__{at: at}), do: at
 

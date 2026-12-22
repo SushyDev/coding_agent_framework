@@ -140,4 +140,43 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
     assert_receive %{event: "pane.activity", state: :idle}, 5_000
     refute_received %{event: "pane.partial"}
   end
+
+  # `locate` tells the test each read it starts, so the test knows when a read began after the
+  # path changed: of two such reads, the first has ended before the second starts.
+  test "a transcript that changes under a watch is read again from its start", ctx do
+    test = self()
+    {:ok, where} = start_supervised({Agent, fn -> ctx.path end})
+
+    locate = fn "alpha" ->
+      path = Agent.get(where, & &1)
+      send(test, {:located, path})
+      {:ok, %{release: @release, session: Path.basename(path, ".jsonl"), transcript: path}}
+    end
+
+    moving = start_supervised!({PaneWatch, tmux: ctx.server, locate: locate}, id: :moving)
+    assert {:ok, _} = PaneWatch.watch(moving, "alpha")
+    show(ctx, running([@mark <> "First"]))
+    assert_receive %{event: "pane.partial", turn: "u1", seq: 1, text: "First"}, 5_000
+
+    # A new session's transcript, shorter than the old one's place, under the same watch.
+    show(ctx, running([]))
+    path = Path.join(Path.dirname(ctx.path), "s-beta.jsonl")
+    File.write!(path, line(%{type: "user", uuid: "u2", message: %{content: "Go"}}))
+    assert File.stat!(path).size < File.stat!(ctx.path).size
+    Agent.update(where, fn _ -> path end)
+    assert_receive {:located, ^path}, 5_000
+    assert_receive {:located, ^path}, 5_000
+
+    show(ctx, running([@mark <> "Second"]))
+
+    assert_receive %{event: "pane.partial", turn: "u2", session: "s-beta", index: 0} = e, 5_000
+    assert %{seq: 1, text: "Second", final: false} = e
+
+    File.write!(path, reply("b1", "Second."), [:append])
+
+    assert_receive %{event: "pane.partial", turn: "u2", final: true, message_uuid: "b1"} = f,
+                   5_000
+
+    assert %{index: 0, seq: 2, text: "Second."} = f
+  end
 end

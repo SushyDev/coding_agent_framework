@@ -29,9 +29,12 @@ defmodule CodingAgentFramework.PaneWatch do
   with `agent`, `session` and `at` added. The read takes the transcript's new bytes first,
   then the screen (`Screen.Partial.read/3` on the same capture), then the transcript's size
   again. Each agent has one `PanePartial`, started again when a watch starts with no other
-  subscriber; its `seq` is kept for the agent's next watch. These are sent to each subscriber
-  with the same room rule, and are kept and sent only while the agent has a subscriber. An
-  agent whose `locate` gives no transcript, or that `locate` refuses, gets none.
+  subscriber, or when `locate` gives another transcript or the file is shorter than its place;
+  its `seq` is kept for the agent's next watch. These are kept and sent only while the agent
+  has a subscriber, with the same room rule, but one skipped is not sent again, a final too: a
+  subscriber that sees a gap in `seq` reads the transcript, which has the reply. A subscriber
+  that joins mid-reply gets it at its next change, not at once. An agent whose `locate` gives
+  no transcript, or that `locate` refuses, gets none.
 
   Started with `tmux:`, the server the panes are on, and `locate:`, a function of an agent's
   name that answers `{:ok, %{release: release, session: session, transcript: path | nil}}` or
@@ -279,14 +282,29 @@ defmodule CodingAgentFramework.PaneWatch do
   defp transcript(nil, _partial), do: nil
   defp transcript(_path, nil), do: nil
 
+  # Another path (a new session, a move, a restart) or a file shorter than the reader's place
+  # is another transcript: the reader starts again, its seq kept, as an unwatch and a watch
+  # would start it (`PanePartial.tla`).
   defp transcript(path, partial) do
+    partial =
+      if PanePartial.path(partial) == path,
+        do: partial,
+        else: PanePartial.new(PanePartial.seq(partial), path)
+
     at = PanePartial.at(partial)
 
-    with {:ok, %{size: size}} when size >= at <- File.stat(path),
-         {:ok, bytes} <- pread(path, at, min(size - at, @chunk)) do
-      {:ok, PanePartial.take(partial, bytes), at + byte_size(bytes)}
-    else
-      _ -> {:ok, partial, :unread}
+    case File.stat(path) do
+      {:ok, %{size: size}} when size < at ->
+        transcript(path, PanePartial.new(PanePartial.seq(partial), path))
+
+      {:ok, %{size: size}} ->
+        case pread(path, at, min(size - at, @chunk)) do
+          {:ok, bytes} -> {:ok, PanePartial.take(partial, bytes), at + byte_size(bytes)}
+          _failed -> {:ok, partial, :unread}
+        end
+
+      _failed ->
+        {:ok, partial, :unread}
     end
   end
 
