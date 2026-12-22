@@ -4554,6 +4554,41 @@ lengthened the queue, and a read that found no time left answered `{:unknown, {:
 bound too, so a slow `Mailbox` no longer holds the process 5 s for each read of each stop. A
 read with no time left answers `{:unknown, {:timeout, :mailbox}}`, and nothing is ended.
 
+**The guaranteed end** (F-753, `Ending.tla`; planned, not built yet). About fifteen units
+since F-104 each fixed one case of an end that was refused or timed out. They shared one cause:
+an end checked the delegate's state and then acted, inline, in the one busy `Delegates`
+process. The guaranteed end replaces that path. An end is a row first:
+
+- **Ways to end.** `finish` is the delegate's own tool: its final report is the call's
+  argument, stored in the same write. `end` is a parent's end of one delegate, and `purge`
+  ends each delegate a parent owns, or each on the operator's host, with one answer per
+  delegate. The operator's forced end and the reaper are the other two.
+- **One bounded write, answered at once.** Each writes one `ending` row, in a new part
+  `Endings` that makes no call to another process. It answers `{:ok, %{ending: id}}`, or
+  `{:refused, reason}` when nothing was written, and never unknown (`NoUnknown`). An end of a
+  delegate that already has a row answers that row. The outcome follows as an event.
+- **One refusal.** A parent's `end` or `purge` refuses only a delegate whose session file reads
+  its turn running (`RefusedOnlyWorking`). A delegate whose state cannot be read, at a start
+  dialog or with a screen the `Inlet` refuses, is ended. So are its report, in any state, and a
+  row open to it. The registry's agent state is not read: it can say `starting` for a delegate
+  that works.
+- **A carrier apart from `Delegates`.** `Endings` finishes each row in steps:
+  1. tell `Mailbox`, which marks no row sending to the delegate from then on, ends each row
+     queued to it, and tells each sender it will never be delivered (`Accounted`);
+  2. save a reply it can read and has not taken as the report, or note that it could not;
+  3. end the process by its pid and start time, SIGTERM and then SIGKILL, never reading the
+     screen;
+  4. settle a row left sending, telling its sender;
+  5. settle the row `ended` once the process is gone and the report is delivered or noted.
+
+  Each step reads the durable state, so a sweep at start and on a timer takes every open row
+  up again (`EndingEnds`).
+- **Cutting a turn.** A row marked sending before step 1 can start a turn. The end cuts such a
+  turn only once a bound passes, or on the delegate's word, the operator's force, or a state it
+  cannot read (`NoCutUnlessAllowed`).
+- **The reaper.** It counts `end_bound:` from stored times, the brief's turn end or the last
+  row delivered to the delegate, never from a write to its screen (`ReaperEnds`).
+
 **A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
 `{:ok, :already_stopped}`, and the MCP `end` tool `ok{already_stopped}`, with nothing written
 and no claim taken. Already stopped means its row is `finished` or `failed`, its agent row is
