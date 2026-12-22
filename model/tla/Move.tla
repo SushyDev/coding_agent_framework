@@ -1407,8 +1407,8 @@ CopiedBack ==
              ELSE UNCHANGED transcript
           /\ lost' = IF Break = "NoCopyBack" \/ transcript[target] = transcript[Home] THEN lost
                      ELSE lost \cup {[kind |-> "turns", id |-> 0]}
-    /\ UNCHANGED <<up, restarts, work, target, copied, resumedWith, readAt, ends, turned, dvars,
-                   lvars, outer, cvars, wvars, svars, prog, asked, refused, box, reasons,
+    /\ UNCHANGED <<up, restarts, work, phase, target, copied, resumedWith, readAt, ends, turned,
+                   dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box, reasons,
                    reported, verifyPast, copyTo>>
 
 \* The way back, once, on the old account (a switch's after its copy back): the old program,
