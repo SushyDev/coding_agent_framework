@@ -224,12 +224,19 @@
 (* is gone the same session id is resumed with the new program and model   *)
 (* (`prog`), with no row as its prompt, and Mailbox holds every row until  *)
 (* the new process reported the wanted release and model (`verifying`).    *)
-(* A start that fails, or one that reports another, is stopped and the     *)
-(* session resumed once on the old program, model and effort (`returning`, *)
+(* A start that fails, a new process that dies, one that reports another,  *)
+(* or one with no report by the verify deadline (`verify_bound:`) is      *)
+(* wrong. A live one is stopped only on the same safe read, since a person *)
+(* may be using it; the read waits on cues with no force. Then the session *)
+(* is resumed once on the old program, model and effort (`returning`,      *)
 (* `reverted`); when that fails too the row is left down, resumable, and   *)
-(* the act fails with both reasons (`reasons`). A subagent, a tool call, a *)
-(* dialog or an ask is part of the turn here, and a `run_delegate` call    *)
-(* is the drain's, left abstract. The gap that stays: the read and the     *)
+(* the act fails with both reasons (`reasons`). A subagent, a tool call,  *)
+(* and a dialog or question the process itself waits on (a permission     *)
+(* dialog, the built-in question tool) are part of the turn here. An ask   *)
+(* through the framework's MCP tool is not: it returns at once, and its   *)
+(* answer is a row to the session, so an open question never holds a      *)
+(* handover. A `run_delegate` call is a tool call of the turn. The gap     *)
+(* that stays, at either stop: the read and the                            *)
 (* SIGTERM are two steps of Sessions' one process, back to back, and a     *)
 (* prompt a person sends or a key typed into the box between them is not   *)
 (* seen. The prompt's turn is cut and kept in the transcript, as in a      *)
@@ -291,7 +298,9 @@ Breaks == {
     "UnboundedDrain",    \* the drain has no bound: it waits on a blocker with no word (F-690)
     "TryAgain",          \* a refresh's refused stop stays stopping and reads again (as a move's)
     "NoBoxRead",         \* a refresh's stop does not read the input box
-    "NoVerify"           \* a refresh counts its new process done before it reported what was wanted
+    "NoVerify",          \* a refresh counts its new process done before it reported what was wanted
+    "NoVerifyBound",     \* a refresh waits for its new process's report with no deadline
+    "KillNoRead"         \* a refresh stops a new process that is wrong with no safe read first
 }
 
 ASSUME Break \in Breaks
@@ -382,7 +391,9 @@ VARIABLES
     asked,         \* the refresh was asked (once per behavior; a second act is the queue's)
     refused,       \* its stop's read refused it
     box,           \* the input box: "empty", "draft", "late" (typed after the stop's read)
-    reasons        \* ghost: the reasons the refresh failed, "new" and "old"
+    reasons,       \* ghost: the reasons the refresh failed, "new" and "old"
+    reported,      \* the new process's status line reported its release and model
+    verifyPast     \* the verify deadline passed with no report (a field of the row)
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -403,7 +414,7 @@ wvars == <<back, told, sid>>
 svars == <<inflight, inflightTo, unanswered, stuck>>
 
 \* What only a refresh and a person's draft change.
-hvars == <<prog, asked, refused, box, reasons>>
+hvars == <<prog, asked, refused, box, reasons, reported, verifyPast>>
 
 vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
@@ -489,6 +500,7 @@ Init ==
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
     /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
+    /\ reported = FALSE /\ verifyPast = FALSE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -1171,13 +1183,13 @@ BoxTyped ==
     /\ Refresh /\ box = "empty" /\ \E p \in Live : p.pid = Current
     /\ box' = IF readAt # 0 THEN "late" ELSE "draft"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
-                   asked, refused, reasons>>
+                   asked, refused, reasons, reported, verifyPast>>
 
 BoxCleared ==
     /\ Refresh /\ box # "empty"
     /\ box' = "empty"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
-                   asked, refused, reasons>>
+                   asked, refused, reasons, reported, verifyPast>>
 
 \* The queue calls the refresh (Handover.tla), a call of its own: same account, no pick, no
 \* copy, no drain. With Calls it is the act the Mover claimed. Sessions' row says stopping.
@@ -1189,10 +1201,11 @@ RefreshAsked ==
     /\ phase' = "stopping"
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, readAt, ends,
                    lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, refused, box,
-                   reasons>>
+                   reasons, reported, verifyPast>>
 
-\* What the stop's read must find: the turn ended (a subagent, a tool call, a dialog or an ask is
-\* in it), no background command, no row sending, and the input box empty, read last.
+\* What the stop's read must find: the turn ended (a subagent, a tool call, `run_delegate`, and a
+\* dialog the process waits on are in it; an ask through the MCP tool is not, and holds nothing),
+\* no background command, no row sending, and the input box empty, read last.
 Safe ==
     /\ turn = 0 /\ bg = {}
     /\ Break = "StopWhileSending" \/ ~\E i \in Ids : row[i].st = "sending"
@@ -1216,7 +1229,7 @@ RefreshRead ==
                     /\ act' = IF act = "open" THEN "unbegun" ELSE act
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, ends, lost,
                    turned, dvars, lvars, outer, press, taken, held, callerPid, wvars, svars, prog,
-                   asked, box, reasons>>
+                   asked, box, reasons, reported, verifyPast>>
 
 \* A process of the session on its own account, running `pg`, the same session id resumed with
 \* no row as its prompt. Its box starts empty.
@@ -1226,6 +1239,7 @@ RefreshProc(pg, ph) ==
     /\ record' = [pid |-> nextPid + 1, account |-> Here, status |-> "running"]
     /\ resumedWith' = transcript[Here]
     /\ phase' = ph /\ turned' = FALSE /\ prog' = pg /\ box' = "empty"
+    /\ reported' = FALSE /\ verifyPast' = FALSE
 
 \* What a refresh's launch and way back leave as they are.
 RefreshKeeps ==
@@ -1240,26 +1254,73 @@ RefreshLaunch ==
     /\ ~\E i \in Ids : row[i].st = "sending"
     /\ \/ \E pg \in {"new", "other"} : RefreshProc(pg, "verifying") /\ UNCHANGED <<wvars, reasons>>
        \/ /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
-          /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, prog, box, wvars>>
+          /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, prog, box, wvars, reported,
+                         verifyPast>>
     /\ RefreshKeeps
 
+\* What a verify step leaves as it is.
+VerifyKeeps ==
+    UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused,
+                box, reasons>>
+
+\* The new process's status line reports its release and model. It may never report (a startup
+\* dialog, a status line that stays silent): nothing makes this step happen.
+Report ==
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ ~reported /\ ~verifyPast
+    /\ reported' = TRUE
+    /\ UNCHANGED verifyPast /\ VerifyKeeps
+
+\* The verify deadline passes with no report (`verify_bound:`, a named option with a default;
+\* its reason is `{:not_reported, ms}`). Under NoVerifyBound there is none.
+VerifyBoundPasses ==
+    /\ Refresh /\ phase = "verifying" /\ ~reported /\ ~verifyPast /\ Break # "NoVerifyBound"
+    /\ verifyPast' = TRUE
+    /\ UNCHANGED reported /\ VerifyKeeps
+
 \* The new process reported the wanted release and model (its status line): the refresh is done.
-\* Under NoVerify it is done whatever it reported.
+\* Under NoVerify it is done whatever it reported, or before it reported.
 Verified ==
     /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0
-    /\ prog = "new" \/ Break = "NoVerify"
+    /\ (reported /\ prog = "new") \/ Break = "NoVerify"
     /\ phase' = "moved"
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
-\* It reported another: the Mover stops it, by its pid. Mailbox marked nothing into it.
+\* The new process is wrong: it reported another release or model, or its deadline passed.
+Wrong == (reported /\ prog # "new") \/ verifyPast
+
+\* A person may be using it, so it is stopped only on the stop's own safe read, which waits on
+\* cues with no force, the act open meanwhile and its row saying why: the turn ended, no
+\* background command, nothing sending, the input box empty. A startup dialog shows no box, so
+\* there is no draft to lose. The read and the SIGTERM leave the same gap as Term's. A draft at
+\* the SIGTERM is lost with it (under KillNoRead, which stops it with no read).
 RefreshKill ==
-    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ prog # "new"
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ Wrong
+    /\ \/ Break = "KillNoRead"
+       \/ /\ turn = 0 /\ bg = {} /\ box = "empty"
+          /\ ~\E i \in Ids : row[i].st = "sending"
     /\ procs' = {IF p.pid = Current THEN [p EXCEPT !.ending = TRUE] ELSE p : p \in procs}
     /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+    /\ lost' = IF box = "draft" THEN lost \cup {[kind |-> "draft", id |-> 0]} ELSE lost
     /\ UNCHANGED <<up, restarts, level, nextPid, turn, bg, bgCount, delegates, prompts, msgs,
-                   crashes, transcript, target, copied, resumedWith, record, readAt, ends, lost,
-                   turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box>>
+                   crashes, transcript, target, copied, resumedWith, record, readAt, ends,
+                   turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
+                   reported, verifyPast>>
+
+\* The new process dies while it verifies (as a crash, counted with them): the start failed.
+RefreshDies(p) ==
+    /\ Refresh /\ phase = "verifying" /\ p.pid = Current /\ ~p.ending
+    /\ crashes < MaxCrashes /\ crashes' = crashes + 1
+    /\ procs' = procs \ {p}
+    /\ bg' = {b \in bg : b.pid # p.pid}
+    /\ turn' = IF turn = p.pid THEN 0 ELSE turn
+    /\ ends' = ends \cup {p.pid}
+    /\ D!Exited(Main, FALSE)
+    /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+    /\ UNCHANGED <<up, restarts, level, nextPid, bgCount, delegates, prompts, msgs, transcript,
+                   target, copied, resumedWith, record, readAt, lost, turned, lvars, outer,
+                   cvars, wvars, svars, prog, asked, refused, box, reported, verifyPast>>
 
 \* The way back, once: the old program, model and effort. When it fails too, the row is left down
 \* resumable, the act fails with both reasons, and its parent is told. Under NoWayBack the new
@@ -1273,12 +1334,13 @@ RefreshBack ==
        \/ /\ phase' = "failed" /\ prog' = "old"
           /\ reasons' = reasons \cup (IF Break = "NoWayBack" THEN {} ELSE {"old"})
           /\ back' = (Break # "NoWayBack") /\ told' = TRUE /\ LeftResumable
-          /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, box>>
+          /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, box, reported, verifyPast>>
     /\ RefreshKeeps
 
 RefreshNext ==
-    \/ BoxTyped \/ BoxCleared \/ RefreshAsked \/ RefreshRead \/ RefreshLaunch \/ Verified
-    \/ RefreshKill \/ RefreshBack
+    \/ BoxTyped \/ BoxCleared \/ RefreshAsked \/ RefreshRead \/ RefreshLaunch \/ Report
+    \/ VerifyBoundPasses \/ Verified \/ RefreshKill \/ \E p \in procs : RefreshDies(p)
+    \/ RefreshBack
 
 -----------------------------------------------------------------------------
 OldNext ==
@@ -1343,9 +1405,13 @@ Fairness ==
     /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
     /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
     /\ WF_vars(H(Taken)) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(H(ActSettles))
-    \* A refresh's steps are the Mover's and Sessions' own: none waits on a cue.
+    \* A refresh's steps are the Mover's and Sessions' own, and the clock passes the verify
+    \* deadline; the report is not fair, as a process may never report. The stop of a wrong new
+    \* process waits on its safe read, enabled again and again, and a person in front of it
+    \* clears the box at last (only while it verifies).
     /\ WF_vars(RefreshRead) /\ WF_vars(RefreshLaunch) /\ WF_vars(Verified)
-    /\ WF_vars(RefreshKill) /\ WF_vars(RefreshBack)
+    /\ WF_vars(VerifyBoundPasses) /\ SF_vars(RefreshKill) /\ WF_vars(RefreshBack)
+    /\ WF_vars(phase = "verifying" /\ BoxCleared)
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -1373,6 +1439,7 @@ TypeOK ==
     /\ act \in {"none", "open", "settled", "unbegun"}
     /\ prog \in {"old", "new", "other"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
     /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
+    /\ reported \in BOOLEAN /\ verifyPast \in BOOLEAN
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
     /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
     /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
@@ -1541,7 +1608,8 @@ RefreshDoneIsWanted == (Refresh /\ phase = "moved" /\ reasons = {}) => prog = "n
 \* new start's failure leaves it down at once.
 RefreshFailsKnown == (Refresh /\ phase = "failed") => reasons = {"new", "old"}
 
-\* A refresh asked ends: refused, done, back on the old program, or left down resumable.
+\* A refresh asked ends: refused, done, back on the old program, or left down resumable, also
+\* when its new process never reports. Under NoVerifyBound it waits for the report for ever.
 RefreshSettles == (phase = "stopping") ~> phase \in {"idle", "moved", "reverted", "failed"}
 
 =============================================================================
