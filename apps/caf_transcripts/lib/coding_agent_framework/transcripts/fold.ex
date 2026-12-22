@@ -686,11 +686,16 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       queue: Keyword.get(opts, :queue, []),
       limit: Keyword.fetch!(opts, :limit),
       at: Keyword.get(opts, :at, 0),
-      agent: Keyword.get(opts, :agent)
+      agent: Keyword.get(opts, :agent),
+      boundary: nil,
+      undone: %{},
+      done: %{}
     }
 
     acc = entry_lines(acc, bytes)
-    %{entries: Enum.reverse(acc.entries), used: acc.used, open: acc.open, queue: acc.queue}
+    # Each call a later line ended becomes what that line made of it, in one pass (F-772).
+    entries = acc.entries |> Enum.reverse() |> Enum.with_index(&Map.get(acc.done, &2, &1))
+    %{entries: entries, used: acc.used, open: acc.open, queue: acc.queue}
   end
 
   @doc """
@@ -720,31 +725,58 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
       [line, rest] ->
         base = %{at: nil, uuid: nil, offset: acc.at + acc.used, agent: acc.agent}
-        %{new: new, open: open, ended: ended, queue: queue} = line_entries(line, base, acc)
+        find = &with({call, _places} <- Map.get(acc.undone, &1), do: call)
+        ctx = %{open: acc.open, queue: acc.queue, agent: acc.agent, boundary: acc.boundary}
+        %{new: new, open: open, ended: ended, queue: queue} = line_entries(line, base, ctx, find)
 
         if acc.count > 0 and acc.count + length(new) > acc.limit do
           acc
         else
-          entries = Enum.map(acc.entries, &Map.get(ended, call_id(&1), &1))
-
-          acc = %{
-            acc
-            | entries: Enum.reverse(new, entries),
-              count: acc.count + length(new),
-              used: acc.used + byte_size(line) + 1,
-              open: open,
-              queue: queue
-          }
-
+          acc = acc |> mark_ended(ended) |> add_entries(new)
+          acc = %{acc | used: acc.used + byte_size(line) + 1, open: open, queue: queue}
           if acc.count >= acc.limit, do: acc, else: entry_lines(acc, rest)
         end
     end
   end
 
-  defp call_id(%{kind: "tool_call", id: id, done: false}), do: id
-  defp call_id(_entry), do: nil
+  # A line's ends mark every open call of their ids before it, as the newest of them became.
+  # `undone` keeps each open call's id with its newest entry and the places of all of them, so a
+  # line costs its own ends, not the entries before it.
+  defp mark_ended(acc, ended) do
+    Enum.reduce(ended, acc, fn {id, call}, acc ->
+      {{_newest, places}, undone} = Map.pop!(acc.undone, id)
+      %{acc | undone: undone, done: Enum.reduce(places, acc.done, &Map.put(&2, &1, call))}
+    end)
+  end
 
-  defp line_entries(line, base, acc) do
+  defp add_entries(acc, new) do
+    Enum.reduce(new, acc, fn entry, acc ->
+      at = acc.count
+      acc = %{acc | entries: [entry | acc.entries], count: at + 1}
+      acc = if entry[:subtype] == "compact_boundary", do: %{acc | boundary: entry}, else: acc
+
+      case call_id(entry) do
+        nil ->
+          acc
+
+        id ->
+          %{acc | undone: Map.update(acc.undone, id, {entry, [at]}, &{entry, [at | elem(&1, 1)]})}
+      end
+    end)
+  end
+
+  @doc false
+  # The id of a call entry not yet ended, or nil: the entries an end can mark.
+  def call_id(%{kind: "tool_call", id: id, done: false}), do: id
+  def call_id(_entry), do: nil
+
+  @doc false
+  # One line's entries, the open calls and queue after it, and the calls it ended, by id.
+  # `ctx` holds the open calls, the queue, the agent and the newest compact boundary before the
+  # line; `find` answers the newest open call of an id among the entries before it. Public only
+  # so the test's reference fold, the one before F-772, reads lines by the same rules.
+  def line_entries(line, base, ctx, find) do
+    acc = Map.put(ctx, :find, find)
     none = %{new: [], open: acc.open, ended: %{}, queue: acc.queue}
 
     case JSON.decode(line) do
@@ -778,8 +810,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
       :prompt when summary? ->
         entry = prompt_entry(content, base)
-        boundary = Enum.find(acc.entries, &(&1[:subtype] == "compact_boundary"))
-        widget = %{compact(entry.text, boundary && boundary.compact) | at: base.at}
+        widget = %{compact(entry.text, acc.boundary && acc.boundary.compact) | at: base.at}
         # The summary quotes earlier prompts, marks and all, so it names no delivery.
         joined = %{message: nil, typed: "", injected: [], widget: widget}
         %{none | new: [Map.merge(entry, joined)]}
@@ -937,7 +968,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     is_error = r["is_error"] == true
     open = Map.delete(got.open, id)
 
-    case Enum.find(acc.entries, &(call_id(&1) == id)) do
+    case acc.find.(id) do
       %{at: started} = call ->
         ended = finish(call, started, text, is_error, base.at)
         %{got | open: open, ended: Map.put(got.ended, id, ended)}
