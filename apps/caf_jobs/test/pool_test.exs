@@ -332,6 +332,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     # A failed assertion still lets the stopped sshd go on, so its end at exit is not held.
     pid = c.dir |> Path.join("sshd-a/sshd.pid") |> File.read!() |> String.trim()
     on_exit(fn -> System.cmd(program!(:kill), ["-CONT", pid]) end)
+    await(fn -> if sessions(pid) == [], do: {:ok, :quiet}, else: {:not_yet, sessions(pid)} end)
 
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "power off", end: true)
     assert {:ok, [%{host: "a", state: :draining, open: 1}]} = Scheduler.held_hosts(c.scheduler)
@@ -417,6 +418,13 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     pid = c.dir |> Path.join("sshd-#{host}/sshd.pid") |> File.read!() |> String.trim()
     {_, 0} = System.cmd(program!(:kill), ["-#{sig}", pid])
     :ok
+  end
+
+  # The connections a stopped sshd had taken before its STOP: each is a process of its own, which
+  # goes on and can still answer a read. The stopped sshd reaps none, so an ended one stays `Z`.
+  defp sessions(pid) do
+    {out, _none_is_1} = System.cmd(program!(:ps), ["-o", "stat=", "--ppid", pid])
+    out |> String.split() |> Enum.reject(&String.starts_with?(&1, "Z"))
   end
 
   test "AwayOncePerBeat: a host found away is not granted again before its next beat", c do
