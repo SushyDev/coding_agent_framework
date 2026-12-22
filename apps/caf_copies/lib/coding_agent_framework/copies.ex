@@ -1342,8 +1342,13 @@ defmodule CodingAgentFramework.Copies do
   @impl true
   def handle_continue(:settle, s), do: {:noreply, settling(s)}
 
+  # A guarded step of its own, kept before the call's work runs: a later write in the same guard
+  # that met the busy store would give back `settles`, and the next call would write them again
+  # over a turn this start took since.
+  defp settled(s), do: Skip.write(__MODULE__, s, fn -> settle(s) end)
+
   defp settling(s) do
-    case Skip.write(__MODULE__, s, fn -> settle(s) end) do
+    case settled(s) do
       {:ok, s} -> s
       {:busy, s} -> tap(s, fn _ -> Process.send_after(self(), :settle, @settle) end)
     end
@@ -1359,7 +1364,13 @@ defmodule CodingAgentFramework.Copies do
 
   @impl true
   def handle_call(request, from, state) do
-    case Skip.call(state, fn -> handle_request(request, from, settle(state)) end) do
+    answer =
+      case settled(state) do
+        {:ok, s} -> Skip.call(s, fn -> handle_request(request, from, s) end)
+        {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+      end
+
+    case answer do
       {:reply, answer, s} -> {:reply, answer, wake(s)}
       {:noreply, s} -> {:noreply, wake(s)}
     end

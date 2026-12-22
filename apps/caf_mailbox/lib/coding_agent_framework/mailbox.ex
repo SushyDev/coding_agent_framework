@@ -1093,7 +1093,8 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
       # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
       # `operators`: the rows to the operator an earlier build stored are not yet kept (F-810).
-      s = Map.merge(s, %{repay_timer: nil, operators: true})
+      # `keep_timer`: the `:keep` timer armed while that keep waits for a busy store.
+      s = Map.merge(s, %{repay_timer: nil, operators: true, keep_timer: nil})
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :sessions, opts[:sessions])
@@ -1905,6 +1906,8 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The owed messages go again after a cue that met no busy store, or at `@repay` while one is
   # owed: a quiet Mailbox gets no cue, and a `sending` row holds back a move of its agent.
+  def handle_info(:keep, s), do: {:noreply, settle(%{s | keep_timer: nil}, true)}
+
   def handle_info(:repay, s),
     do: {:noreply, %{s | repay_timer: nil} |> Skip.repay() |> repay_later()}
 
@@ -2065,14 +2068,16 @@ defmodule CodingAgentFramework.Mailbox do
   # one write, after the start, so a busy store fails no start, and no pass reads such a row as
   # due before it is kept. This build stores no row to the operator `queued`, so the write is
   # right after this start's calls too. A busy store leaves it, and the pass, to the next cue or
-  # to `:bound`, sent again for it.
+  # to the `:keep` timer, armed once however many cues meet the busy store.
   defp settle(%{operators: true} = s, transcript?) do
     case Skip.write(__MODULE__, s, fn -> keep_operators(s) end) do
       {:ok, s} ->
         settle(%{s | operators: false}, transcript?)
 
+      {:busy, %{keep_timer: nil} = s} ->
+        %{s | keep_timer: Process.send_after(self(), :keep, @repay)}
+
       {:busy, s} ->
-        Process.send_after(self(), :bound, @repay)
         s
     end
   end

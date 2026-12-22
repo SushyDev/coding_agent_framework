@@ -1670,21 +1670,26 @@ defmodule CodingAgentFramework.Jobs do
   # again. The sweep starts first, outside the skip, so a skip never forgets its process.
   @impl true
   def handle_continue(:start, %{swept: true} = s),
-    do: {:noreply, Skip.tick(__MODULE__, s, &settle_owed/1) |> kept()}
+    do: {:noreply, s |> settled() |> kept()}
 
   def handle_continue(:start, s),
-    do: {:noreply, Skip.tick(__MODULE__, host_work(s, :sweep), &settle_owed/1) |> kept()}
+    do: {:noreply, s |> host_work(:sweep) |> settled() |> kept()}
 
-  def handle_continue(:settle, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle_owed/1)}
+  def handle_continue(:settle, s), do: {:noreply, settled(s)}
   def handle_continue({:drop, id}, s), do: {:noreply, drop(s, id)}
 
   @impl true
-  def handle_cast(:cue, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle_owed/1)}
+  def handle_cast(:cue, s), do: {:noreply, settled(s)}
 
   # An owed `DOWN` goes again, unless this tick met the busy store (F-810).
   @impl true
   def handle_info(:tick, s) do
-    s = Reader.tick(__MODULE__, s, &{:ok, settle_owed(&1)})
+    s =
+      case marked(s) do
+        {:ok, s} -> Reader.tick(__MODULE__, s, &{:ok, settle_owed(&1)})
+        {:busy, s} -> tap(s, &Process.send_after(self(), :tick, &1.interval))
+      end
+
     {:noreply, if(Skip.count(s).streak == 0, do: Skip.repay(s), else: s)}
   end
 
@@ -1763,14 +1768,32 @@ defmodule CodingAgentFramework.Jobs do
     # A read takes no write lock, so its answer never says the store is busy.
     if read?(request),
       do: handle_request(request, from, state),
-      else: Skip.call(state, fn -> handle_request(request, from, mark(state)) end)
+      else: marked_call(request, from, state)
+  end
+
+  defp marked_call(request, from, state) do
+    case marked(state) do
+      {:ok, s} -> Skip.call(s, fn -> handle_request(request, from, s) end)
+      {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+    end
   end
 
   # The marks `init` read, written before any other write of this start (F-810): no call of this
   # start writes a row until they are, so each mark is still the row as the earlier start left
   # it. Until then, a call that writes answers `{:unknown, :store_busy}`, as a busy store does,
-  # and a read shows the rows as the earlier start left them. A mark written twice is the same
-  # row.
+  # and a read shows the rows as the earlier start left them. They are a guarded step of their
+  # own (`marked/1`), kept before any other work runs: a later write in the same guard that met
+  # the busy store would give back the marks, and they would be written again over rows this
+  # start moved since. Every path goes through `marked/1` or `settled/1`.
+  defp marked(s), do: Skip.write(__MODULE__, s, fn -> mark(s) end)
+
+  defp settled(s) do
+    case marked(s) do
+      {:ok, s} -> Skip.tick(__MODULE__, s, &settle_owed/1)
+      {:busy, s} -> s
+    end
+  end
+
   defp mark(%{marks: []} = s), do: s
 
   defp mark(s) do
@@ -2062,7 +2085,6 @@ defmodule CodingAgentFramework.Jobs do
   # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
   # starter (F-576). Then the host work reads each owed row's job on its host.
   defp settle_owed(s) do
-    s = mark(s)
     for %{late: "owed", state: state} = row <- Table.all(s.db), state in @ended, do: write(s, row)
 
     for %{key: key, woke: nil, state: state, id: id} <- Table.all(s.db),

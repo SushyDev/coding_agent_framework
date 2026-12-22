@@ -957,6 +957,46 @@ defmodule CodingAgentFramework.JobsTest do
       assert %{late: "told"} = row(%{c | jobs: jobs}, "js")
     end
 
+    # F-810: the marks are a guarded step of their own. Two earlier `asked` rows: the start marks
+    # both, hands the first one's end on and writes it told, then the second one's told write
+    # meets a trigger that aborts it with SQLite's busy text. The settle goes back, the marks do
+    # not: the next cue hands on only the second, and the first still reads told.
+    test "a busy write after the marks keeps them: an end handed on is not handed on again", c do
+      stop_supervised!(Jobs)
+      path = Path.join(c.opts[:dir], "jobs.db")
+      {:ok, db} = Jobs.Table.open(path)
+      row = %{host: "test", project: "p", name: "w", worktree: c.wt, start_until: 0}
+
+      for id <- ["r1", "r2"],
+          do: :ok = Jobs.Table.put(db, Map.merge(row, %{id: id, state: "asked"}))
+
+      CodingAgentFramework.Store.query(
+        db,
+        "CREATE TRIGGER cut BEFORE INSERT ON jobs WHEN NEW.id = 'r2' AND NEW.late = 'told' " <>
+          "BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        []
+      )
+
+      {jobs, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
+          assert %{marks: [], busy: %{streak: 1}} = :sys.get_state(jobs, 30_000)
+          jobs
+        end)
+
+      assert_received {:late, %{job: "r1"}}
+      assert_received {:late, %{job: "r2"}}
+      CodingAgentFramework.Store.query(db, "DROP TRIGGER cut", [])
+      Exqlite.Sqlite3.close(db)
+      Jobs.cue(jobs, %{topic: :host})
+      assert_receive {:late, %{job: "r2"}}, 10_000
+      assert %{busy: %{streak: 0}} = :sys.get_state(jobs, 30_000)
+      refute_received {:late, %{job: "r1"}}
+      c = %{c | jobs: jobs}
+      assert %{state: "interrupted", late: "told"} = row(c, "r1")
+      assert %{late: "told"} = row(c, "r2")
+    end
+
     # F-810: the lock is held through a restart. `Jobs` starts, as its start no longer writes
     # the rows the restart ended. An earlier start's `asked` row reads `asked`, and a call that
     # writes answers `store_busy`, until the lock is gone; then a cue marks it interrupted.
