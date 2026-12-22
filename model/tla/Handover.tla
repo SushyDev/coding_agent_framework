@@ -73,7 +73,8 @@ Breaks == {
     "SecondAct",        \* the ask after a restart or an unknown answer claims a second act
     "PassDrops",        \* a pass also drops the agent: a passed waiting agent never begins
     "RetryKeepsHold",   \* a retry judges the agent again but keeps its hold
-    "RetryOldAttempt"   \* the hand-over after a retry claims under the old attempt's key
+    "RetryOldAttempt",  \* the hand-over after a retry claims under the old attempt's key
+    "PassStillHolds"    \* the order Begin keeps ignores `passed`: a pass frees no one
 }
 
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -165,7 +166,8 @@ Cue(a) ==
 Begin(a) ==
     /\ st[a] = "waiting" /\ safe[a] /\ runs[a] # Unread
     /\ held = {} \/ Break = "GoOnAfterFailure"
-    /\ \A b \in Ordered(a) : Settled(b)
+    /\ \A b \in Ordered(a) : IF Break = "PassStillHolds" THEN st[b] \in {"current", "done"}
+                                                         ELSE Settled(b)
     /\ (~\E b \in Agents : st[b] = "handing_over") \/ Break = "TwoAtOnce"
     /\ a \notin passed \/ Break # "PassDrops"
     /\ st' = [st EXCEPT ![a] = "handing_over"]
@@ -378,9 +380,11 @@ PassedGoesOn ==
         ~> (\/ st[a] # "waiting" \/ a \notin passed \/ runs[a] = Unread \/ held # {}
             \/ \E b \in Before(a) : ~Settled(b))
 
-\* An agent that waits on facts not read: its own, or those of one before it.
+\* An agent that waits on facts not read: its own, or those of one before it that is not passed
+\* (a pass frees the agents behind it).
 OnUnread(a) ==
-    st[a] = "waiting" /\ \E b \in Before(a) \cup {a} : st[b] = "waiting" /\ runs[b] = Unread
+    /\ st[a] = "waiting"
+    /\ \E b \in (Before(a) \ passed) \cup {a} : st[b] = "waiting" /\ runs[b] = Unread
 
 \* The queue ends: a failure holds it for a person, or every agent is settled or waits on facts
 \* not read. A retry and a pass are not fair, so a hold may stay for ever.
