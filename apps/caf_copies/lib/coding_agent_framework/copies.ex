@@ -428,7 +428,8 @@ defmodule CodingAgentFramework.Copies do
 
   @doc """
   Gives the turn back once `run`'s start is settled. A cut sync's turn is not given back here:
-  `{:refused, {:cut, until}}`, and it frees itself at `until`.
+  `{:refused, {:cut, until}}`, and it frees itself at `until`. `copy` may also be a turn's row
+  as `turns/1` reads it.
   """
   @spec give_back(GenServer.server(), copy, run) ::
           {:ok, :given} | {:refused, term} | {:unknown, term}
@@ -1274,7 +1275,9 @@ defmodule CodingAgentFramework.Copies do
     {Enum.map_join(words, " ", &Shell.shell_quote/1), dest}
   end
 
-  defp key(copy), do: {copy.programs.host.name, copy.project, copy.name}
+  defp key(%{programs: programs} = copy), do: {programs.host.name, copy.project, copy.name}
+  # A turn's own row, as `turns/1` reads it (F-760).
+  defp key(%{host: host} = turn) when is_binary(host), do: {host, turn.project, turn.name}
 
   defp call(copies, request) do
     GenServer.call(copies, request, @call)

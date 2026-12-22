@@ -1660,8 +1660,11 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   @impl true
-  def handle_continue(:start, %{swept: true} = s), do: {:noreply, settle_owed(s)}
-  def handle_continue(:start, s), do: {:noreply, s |> host_work(:sweep) |> settle_owed()}
+  def handle_continue(:start, %{swept: true} = s), do: {:noreply, s |> settle_owed() |> kept()}
+
+  def handle_continue(:start, s),
+    do: {:noreply, s |> host_work(:sweep) |> settle_owed() |> kept()}
+
   def handle_continue(:settle, s), do: {:noreply, settle_owed(s)}
   def handle_continue({:drop, id}, s), do: {:noreply, drop(s, id)}
 
@@ -1990,6 +1993,24 @@ defmodule CodingAgentFramework.Jobs do
   # The settle's part here, with no host: an end already written whose hand-on a crash cut is
   # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
   # starter (F-576). Then the host work reads each owed row's job on its host.
+  # F-760: once `init` settled its rows, a turn kept `starting` for a row that owes nothing goes
+  # back. A service's turn is `Services`' own (`service:<name>`).
+  defp kept(s) do
+    Held.give_back_kept(s.config.copies, "Jobs", fn
+      "service:" <> _ ->
+        :other
+
+      id ->
+        case Table.get(s.db, id) do
+          nil -> :no_row
+          %{state: state, late: late} when state in @ended and late != "owed" -> :settled
+          %{state: state, late: late} -> {:owed, state, late}
+        end
+    end)
+
+    s
+  end
+
   defp settle_owed(s) do
     for %{late: "owed", state: state} = row <- Table.all(s.db), state in @ended, do: write(s, row)
 

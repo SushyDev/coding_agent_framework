@@ -29,6 +29,8 @@ defmodule CodingAgentFramework.Copies.Held do
   alias CodingAgentFramework.{Copies, Holder, Hosts, Shell}
   alias CodingAgentFramework.Copies.Setup
 
+  require Logger
+
   @call 5_000
   # $1 mkdir, $2 rm, $3 the directory; then files an earlier start of the name left.
   @prepare ~S"""
@@ -253,6 +255,56 @@ defmodule CodingAgentFramework.Copies.Held do
          :ok <- setups(ctx, Enum.map(beside, & &1.name), opts, refused),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
          do: {:ok, Map.put(synced, :evict, evicted)}
+  end
+
+  @doc """
+  At a part's start, once its rows are settled (F-760, `Copy.tla`'s `GiveBackKept`): gives back
+  each turn `Copies` keeps as `starting` whose holder is one of the part's rows that is settled
+  and owes nothing. A store from before F-746 may hold such a turn, marked before its row left
+  `asked`, which nothing else gives back.
+
+  `row_of.(holder)` answers `:settled`, `{:owed, state}` for a row starting, running or owed,
+  `:no_row`, or `:other` for a holder that is not the part's. Only a settled row's turn goes
+  back. Each turn given back is logged with its holder, and so is each `starting` turn left,
+  with why. A cut sync's turn is never `starting`, so it keeps its `until`.
+
+      :ok = Held.give_back_kept(copies, "Jobs", fn _holder -> :no_row end)
+  """
+  @spec give_back_kept(GenServer.server(), String.t(), (String.t() -> term)) ::
+          :ok | {:unknown, term}
+  def give_back_kept(copies, part, row_of) do
+    case Copies.turns(copies) do
+      {:unknown, why} = unknown ->
+        Logger.warning("#{part}: kept turns not read: #{inspect(why)}")
+        unknown
+
+      turns ->
+        for %{state: "starting", holder: holder} = turn <- turns,
+            (why = row_of.(holder)) != :other,
+            do: kept(copies, part, turn, why)
+
+        :ok
+    end
+  end
+
+  defp kept(copies, part, turn, :settled) do
+    where = "#{turn.host}:#{turn.project}/#{turn.name}"
+
+    case Copies.give_back(copies, turn, turn.holder) do
+      {:ok, :given} ->
+        Logger.info("#{part}: gave back the turn of #{where} kept for #{turn.holder}, settled")
+
+      other ->
+        Logger.warning("#{part}: left the turn of #{where} for #{turn.holder}: #{inspect(other)}")
+    end
+  end
+
+  defp kept(_copies, part, turn, why) do
+    where = "#{turn.host}:#{turn.project}/#{turn.name}"
+
+    Logger.warning(
+      "#{part}: left the starting turn of #{where} for #{turn.holder}: #{inspect(why)}"
+    )
   end
 
   @doc """

@@ -3775,6 +3775,16 @@ The spec settles (F-746):
   still read `asked` outlived a job that ended there: its row owed no settle, so nothing gave it
   back (`Break_Copy_StartingBeforeRow`).
 
+The spec settles (F-760):
+
+- a store from before F-746 may still hold such a turn. At its start, once its own rows are
+  settled, `Jobs` and `Services` each give back a turn kept `starting` whose holder is one of
+  their rows that is settled and owes nothing (`Held.give_back_kept/3`, `GiveBackKept`). A turn
+  whose row is starting, running or owed, or whose holder has no row, is left and logged. A
+  cut sync's turn is never `starting`, so it keeps its `until`. Freeing a live row's turn lets
+  another run sync under a start in flight (`Break_Copy_GiveBackLive`). The pass runs in
+  `handle_continue`, after `init`, as every call to another part at a start does (F-739).
+
 A service may follow a branch (F-707, `Follow.tla`), so a hosted copy of an app or a site moves
 to each merge. Its start names the branch (`follow`) and a `prepare` argv. It serves the
 branch's head, fetched from its worktree's `origin`, never the worktree's own edits. The program

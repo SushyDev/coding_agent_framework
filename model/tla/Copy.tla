@@ -202,6 +202,12 @@
 (* starting (StartSent), never while the row still reads synced: a row     *)
 (* that ends there is refused and owes no settle, and nothing would give   *)
 (* its turn back (Break_Copy_StartingBeforeRow).                           *)
+(*                                                                         *)
+(* A turn kept from before (F-760): a store written before F-746 may hold  *)
+(* a turn marked starting whose row settled owing nothing (Kept). At their *)
+(* start, once their rows are settled, Jobs and Services give back such a  *)
+(* turn of their own rows (GiveBackKept). A turn whose row is live or      *)
+(* owed, or a cut sync's, is left (Break_Copy_GiveBackLive).               *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -267,7 +273,8 @@ Breaks == {
     "FailRunsAnyway",       \* a job whose forward failed runs without it
     "ForwardUntilCall",     \* a job's forward ends only when its call reads the job's end
     "HolderUnwatched",      \* the end of the turn holder's process leaves the turn as it is
-    "StartingBeforeRow"     \* the turn reads starting while the job's row still reads synced
+    "StartingBeforeRow",    \* the turn reads starting while the job's row still reads synced
+    "GiveBackLive"          \* a start gives back a turn whose holder's row is live or owed
 }
 
 ASSUME Break \in Breaks
@@ -397,11 +404,14 @@ VARIABLES
     callerGone,
     \* Only under StartingBeforeRow: the runs whose turn Copies marked starting
     \* while their row still read synced (durable, as the turn's row is).
-    early
+    early,
+    \* From a start of the framework until its parts gave back the turns they
+    \* keep for rows that owe nothing (F-760).
+    boot
 
 jfvars == <<jf, bare>>
 
-hvars == <<callerEnds, callerGone, early>>
+hvars == <<callerEnds, callerGone, early, boot>>
 
 fclaimVars == <<fclaims, facting, fdone, reopened, twice, fcut>>
 
@@ -456,6 +466,7 @@ TypeOK ==
     /\ badHead \subseteq Runs
     /\ jf \in [Jobs -> {"none", "opening", "up", "failed", "ended"}] /\ bare \subseteq Jobs
     /\ callerEnds \in Nat /\ callerGone \subseteq Runs /\ early \subseteq Runs
+    /\ boot \in BOOLEAN
 
 Init ==
     /\ row = [r \in Runs |-> "idle"]
@@ -496,7 +507,7 @@ Init ==
     /\ whead = <<0, 0>> /\ scommit = [r \in Runs |-> NoHead] /\ ph = [r \in Runs |-> None]
     /\ known = NoHead /\ cobjs = {} /\ chead = NoHead /\ badHead = {}
     /\ jf = [j \in Jobs |-> "none"] /\ bare = {}
-    /\ callerEnds = 0 /\ callerGone = {} /\ early = {}
+    /\ callerEnds = 0 /\ callerGone = {} /\ early = {} /\ boot = FALSE
 
 Link == up /\ fw = "up"
 
@@ -536,6 +547,12 @@ Unwatched(r) == Break = "HolderUnwatched" /\ r \in callerGone
 \* Under StartingBeforeRow, Copies reads r's turn as a start being sent, and
 \* keeps it for a settle that r's row, never started, does not owe.
 KeptStarting(r) == r \in early
+
+\* F-760: whether the store holds turns an older version marked starting
+\* before their row did, as StartingBeforeRow does. A config turns it on with
+\* `Kept <- KeptOn`.
+Kept == FALSE
+KeptOn == TRUE
 
 \* What Copies does with r's turn as r's row settles before its start.
 SettleTurn(r) == IF Unwatched(r) \/ KeptStarting(r) THEN UNCHANGED turn ELSE ReleaseCut(r)
@@ -654,7 +671,7 @@ SyncBegins(r) ==
     /\ UNCHANGED <<whead, known, cobjs, chead, badHead>>
     /\ callerGone' = callerGone \ {r}
     /\ early' = early \ {r}
-    /\ UNCHANGED callerEnds
+    /\ UNCHANGED <<callerEnds, boot>>
 
 \* Under SkipSync, a copy whole from an earlier sync is taken as in step.
 SyncSkipped(r) ==
@@ -1164,7 +1181,7 @@ CallerEnds(r) ==
     /\ call' = [call EXCEPT ![r] = None]
     /\ cmd' = [cmd EXCEPT ![r] = IF cmd[r] = "busy" THEN None ELSE cmd[r]]
     /\ callerGone' = IF Break = "HolderUnwatched" THEN callerGone \cup {r} ELSE callerGone
-    /\ UNCHANGED early
+    /\ UNCHANGED <<early, boot>>
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, rd, fetchLeft, skipped, stale, up, fw,
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
@@ -1175,13 +1192,14 @@ CallerEnds(r) ==
 \* completed, while the job's row still reads synced: steps of the run come
 \* between (a database, a fence, forwards) before the row says starting.
 MarkEarly(r) ==
-    /\ Break = "StartingBeforeRow" /\ r \in Jobs
+    /\ Break = "StartingBeforeRow" \/ Kept
+    /\ r \in Jobs
     /\ fw = "up" /\ turn = r /\ row[r] = "synced" /\ call[r] = "waiting" /\ r \notin early
     /\ early' = early \cup {r}
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
-    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone>>
+    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone, boot>>
 
 \* The call's deadline with the connection down: unknown{dropped}, or the end
 \* already read with its fetch unknown. A job's call waits for its timeout; one
@@ -1571,16 +1589,38 @@ FrameworkDies ==
     \* Copies' start settles every turn row (HolderUnwatched's included).
     /\ callerGone' = {}
     \* ... but keeps a turn marked starting for its row's settle.
-    /\ UNCHANGED <<callerEnds, early>>
+    /\ UNCHANGED <<callerEnds, early, boot>>
 
 FrameworkStarts ==
     /\ fw = "down"
     /\ fw' = "up"
+    /\ boot' = TRUE
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<gvars, hvars>>
+    /\ UNCHANGED <<gvars, callerEnds, callerGone, early>>
+
+\* F-760: once the framework is up again and its rows are settled (Jobs' start
+\* writes a row that never started interrupted), Jobs and Services give back
+\* the turn Copies keeps as starting when its holder's row is settled and owes
+\* nothing. A turn whose row is live or owed, or a cut sync's, is left.
+Unsettled(r) == call[r] = None /\ row[r] \in {"asked", "syncing", "synced"}
+OwesNothing(r) == row[r] \in Final \cup {"refused", "ended"}
+GivesBack(r) ==
+    IF Break = "GiveBackLive" THEN TRUE ELSE r \in early /\ OwesNothing(r) /\ LockSettled(r)
+
+GiveBackKept ==
+    /\ fw = "up" /\ boot /\ \A r \in Runs : ~Unsettled(r)
+    /\ boot' = FALSE
+    /\ IF turn # None /\ GivesBack(turn)
+       THEN /\ turn' = None
+            /\ early' = early \ {turn}
+       ELSE UNCHANGED <<turn, early>>
+    /\ UNCHANGED <<row, rcode, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
+                   up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
+                   lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
+    /\ UNCHANGED <<fvars, gvars, callerEnds, callerGone>>
 
 ----------------------------------------------------------------------------
 
@@ -1597,6 +1637,7 @@ Next ==
         \/ StartSent(r) \/ Lands(r) \/ NeverLands(r) \/ StartReplies(r) \/ CutCleared(r)
         \/ SettleStarting(r) \/ SettleUnasked(r) \/ TurnBack(r) \/ GiveUp(r)
         \/ CallerEnds(r) \/ MarkEarly(r)
+    \/ GiveBackKept
     \/ \E j \in Jobs :
         \/ Tick(j) \/ HostTimesOut(j) \/ FrameworkTimesOut(j) \/ WrapperLost(j)
         \/ \E c \in Codes : JobExits(j, c)
@@ -1615,7 +1656,7 @@ Next ==
     \/ Drop \/ Reconnect \/ FrameworkDies \/ FrameworkStarts
 
 Fairness ==
-    /\ WF_vars(FrameworkStarts)
+    /\ WF_vars(FrameworkStarts) /\ WF_vars(GiveBackKept)
     /\ \A r \in Runs :
          /\ WF_vars(SyncBegins(r)) /\ WF_vars(SyncSkipped(r)) /\ WF_vars(SyncCompletes(r))
          /\ WF_vars(SyncCut(r)) /\ WF_vars(HostLocks(r)) /\ WF_vars(HostGivesUp(r))
@@ -1746,6 +1787,11 @@ RunAnswered == \A r \in Runs : call[r] # None ~> call[r] = None
 \* no longer take the lock, so LockSettled still holds and OneSyncWrites with it.
 HolderEnded(r) == turn = r /\ call[r] = None /\ row[r] \in {"syncing", "synced", "refused"}
 TurnFreesWithHolder == \A r \in Runs : HolderEnded(r) ~> turn # r
+
+\* A turn kept as starting from before, whose row owes nothing, frees at the
+\* framework's next start (F-760).
+KeptSettled(r) == turn = r /\ r \in early /\ OwesNothing(r)
+KeptFreedAtStart == \A r \in Runs : (boot /\ KeptSettled(r)) ~> turn # r
 
 \* A job is never left running past its timeout, whatever the connection does.
 JobEndsAtTimeout == \A j \in Jobs : (past[j] /\ held[j] > 0) ~> held[j] = 0
