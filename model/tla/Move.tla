@@ -1181,7 +1181,7 @@ SessionEndArrives(pid) ==
 \* gap: `late`.
 BoxTyped ==
     /\ Refresh /\ box = "empty" /\ \E p \in Live : p.pid = Current
-    /\ box' = IF readAt # 0 THEN "late" ELSE "draft"
+    /\ box' = IF readAt = Current THEN "late" ELSE "draft"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
                    asked, refused, reasons, reported, verifyPast>>
 

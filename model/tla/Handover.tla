@@ -26,11 +26,14 @@
 (*            then judges each agent again by its facts, and the old      *)
 (*            target's holds end;                                          *)
 (*   the facts each agent's running release and model (`runs`): not read *)
-(*            (`unread`, also when it does not run), an old one (0), or a *)
+(*            (`Unread`, also when it does not run), an old one (0), or a *)
 (*            target's. They change without the queue too: a person or   *)
 (*            its parent starts it, running what the app's launch gives.  *)
 (*            An agent not read is `waiting` with that reason, never       *)
-(*            `current`, and the queue never starts it;                    *)
+(*            `current`, and the queue never starts it. A `done` or        *)
+(*            `failed` row is not judged again by later facts under the    *)
+(*            same target: the row's facts show the difference, and only   *)
+(*            a new target judges it again;                                *)
 (*   Mover    the refresh (Move.tla's Refresh), abstract here: its stop    *)
 (*            refused (a turn began, a draft, a row sending), or its new  *)
 (*            process up and then reporting what was wanted, or back on    *)
@@ -81,7 +84,9 @@ ASSUME Cardinality(Firsts) = Len(First) /\ Cardinality(Lasts) = Len(Last)
 ASSUME Firsts \cap Lasts = {}
 
 Targets == 1..MaxTargets
-Facts == {"unread", 0} \cup Targets
+\* Facts not read: integers only, since TLC compares the facts with the targets.
+Unread == -1
+Facts == {Unread, 0} \cup Targets
 
 Index(s, a) == CHOOSE i \in DOMAIN s : s[i] = a
 
@@ -108,7 +113,7 @@ VARIABLES
     safe,      \* agent -> its safe moment's reads say safe now
     refusals,  \* agent -> refused stops so far
     held,      \* failed agents a person has not released
-    runs,      \* agent -> its facts: "unread", 0 (an old release or model), or a target
+    runs,      \* agent -> its facts: Unread (-1), 0 (an old release or model), or a target
     restarts,  \* restarts of the app's node so far
     outside    \* starts outside the queue so far
 
@@ -127,7 +132,7 @@ Judged(r, t) == IF r = t THEN "current" ELSE "waiting"
 -----------------------------------------------------------------------------
 Init ==
     /\ target = 1
-    /\ runs \in [Agents -> {"unread", 0, 1}]
+    /\ runs \in [Agents -> {Unread, 0, 1}]
     /\ st = [a \in Agents |-> Judged(runs[a], 1)]
     /\ act = [a \in Agents |-> "none"] /\ actOn = [a \in Agents |-> 0]
     /\ claims = [a \in Agents |-> 0] /\ asked = [a \in Agents |-> FALSE]
@@ -143,7 +148,7 @@ Cue(a) ==
 \* Its turn, at a safe moment, its facts read: no failure held, everyone before it settled, no
 \* other agent handing over. The row is written first: a new attempt.
 Begin(a) ==
-    /\ st[a] = "waiting" /\ safe[a] /\ runs[a] # "unread"
+    /\ st[a] = "waiting" /\ safe[a] /\ runs[a] # Unread
     /\ held = {} \/ Break = "GoOnAfterFailure"
     /\ \A b \in Ordered(a) : Settled(b)
     /\ (~\E b \in Agents : st[b] = "handing_over") \/ Break = "TwoAtOnce"
@@ -176,7 +181,7 @@ Refused(a) ==
 \* The old process is gone and the new one is up.
 Up(a) ==
     /\ act[a] = "open"
-    /\ act' = [act EXCEPT ![a] = "up"] /\ runs' = [runs EXCEPT ![a] = "unread"]
+    /\ act' = [act EXCEPT ![a] = "up"] /\ runs' = [runs EXCEPT ![a] = Unread]
     /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside>>
 
 \* Its status line reports its act's target.
@@ -190,7 +195,7 @@ Reported(a) ==
 Fails(a) ==
     /\ act[a] \in {"open", "up"}
     /\ \/ act' = [act EXCEPT ![a] = "back"] /\ runs' = [runs EXCEPT ![a] = 0]
-       \/ act' = [act EXCEPT ![a] = "failed"] /\ runs' = [runs EXCEPT ![a] = "unread"]
+       \/ act' = [act EXCEPT ![a] = "failed"] /\ runs' = [runs EXCEPT ![a] = Unread]
     /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside>>
 
 \* The queue reads the act: done once its target was reported (under EarlyNext once the new
@@ -223,7 +228,7 @@ Release(a) ==
 Outside(a) ==
     /\ outside < MaxOutside /\ st[a] # "handing_over"
     /\ outside' = outside + 1
-    /\ \E r \in {"unread", 0, target} \ {runs[a]} :
+    /\ \E r \in {Unread, 0, target} \ {runs[a]} :
          /\ runs' = [runs EXCEPT ![a] = r]
          /\ st' = [st EXCEPT ![a] = IF @ \in {"waiting", "current"} THEN Judged(r, target) ELSE @]
     /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, held, restarts>>
@@ -294,7 +299,7 @@ CurrentIsRead == \A a \in Agents : st[a] = "current" => runs[a] = target
 Begins(a) == st[a] # "handing_over" /\ st'[a] = "handing_over"
 
 \* The queue never starts an agent whose facts are not read.
-NoStartUnread == [][\A a \in Agents : Begins(a) => runs[a] # "unread"]_vars
+NoStartUnread == [][\A a \in Agents : Begins(a) => runs[a] # Unread]_vars
 
 \* An agent begins only once every agent before it is settled: `first` in turn, `last` after
 \* every other one.
@@ -310,7 +315,7 @@ RestartKeepsFailures ==
 
 \* An agent that waits on facts not read: its own, or those of one before it.
 OnUnread(a) ==
-    st[a] = "waiting" /\ \E b \in Before(a) \cup {a} : st[b] = "waiting" /\ runs[b] = "unread"
+    st[a] = "waiting" /\ \E b \in Before(a) \cup {a} : st[b] = "waiting" /\ runs[b] = Unread
 
 \* The queue ends: a failure holds it for a person, or every agent is settled or waits on facts
 \* not read. Release is not fair, so a hold may stay for ever.
