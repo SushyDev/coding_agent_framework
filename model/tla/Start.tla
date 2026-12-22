@@ -212,7 +212,9 @@
 (* `worktree` column, written when the tree's answer comes and read by    *)
 (* the trust press, is not in this spec: that the hold waits for it is    *)
 (* the code's, and its test's. Repay takes one owed call at a time in the *)
-(* code; one name here, so the order is not modeled.                      *)
+(* code; one name here, so the order is not modeled. StartCallEnds leaves *)
+(* out a stop's call: its answer at its deadline with a busy store, and   *)
+(* its late write kept for the row, are the code's and its tests'.       *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Start_<value>.cfg that TLC must fail.                       *)
@@ -1355,7 +1357,7 @@ Fairness ==
          /\ WF_vars(K(StopSettled(s))) /\ WF_vars(K(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
          /\ WF_vars(K(EndClaimed(s)))
          \* F-790: an owed call is repaid once the store is free, or ended at its deadline.
-         /\ WF_vars(K(Repay(s))) /\ WF_vars(K(OwedPast(s)))
+         /\ WF_vars(K(Repay(s))) /\ WF_vars(K(OwedPast(s))) /\ WF_vars(K(CheckBusy(s)))
     /\ WF_vars(K(\E c \in acting : Kill(c)))
     /\ WF_vars(K(\E c \in claims : EndSettled(c)))
     \* F-311: Sessions takes each cue, and a sweep it took ends.
@@ -1521,10 +1523,10 @@ BaseFresh == ~staleBase
 StartsInReadyTree ==
     Worktrees => \A s \in S : Live(s) => wt[PathOf(s)] = "tree" /\ ready[PathOf(s)]
 
-\* F-790: a start whose call keeps an owed write ends, its caller told: by
-\* the write once the store is free, or at the start's deadline though the
-\* store stays busy.
-OwedTold == \A s \in S : call[s] \in Owe ~> call[s] = "none"
+\* F-790: every start's call ends, its caller told, though the store stays
+\* busy for good: by its own steps, by an owed write once the store is
+\* free, or at the start's deadline.
+StartCallEnds == \A s \in S : call[s] \notin {"none", "stop"} ~> call[s] = "none"
 
 \* Every starting row settles.
 StartingSettles == \A s \in S : row[s] = "starting" ~> row[s] # "starting"
