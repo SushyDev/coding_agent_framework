@@ -306,6 +306,8 @@ defmodule CodingAgentFramework.MCP do
   alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
 
   @step 5_000
+  # How soon the cut of an earlier start's `later` rows goes on after a busy store (F-810).
+  @cut 5_000
   # The most bytes of a log or a transcript one answer carries.
   @window 16_384
   # A read takes one byte past the window, so `lines/2` can tell a longer line from one that fits.
@@ -3300,7 +3302,9 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
-      {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}, {:continue, :later}}
+
+      {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx, cut: []},
+       {:continue, :later}}
     else
       {:error, reason} -> {:stop, {:mkdir, reason}}
       {:refused, reason} -> {:stop, reason}
@@ -3311,23 +3315,39 @@ defmodule CodingAgentFramework.MCP do
   # not stored. It gets the outcome unknown under its key, which a stored outcome already holds,
   # so none is told twice. A refusal (an agent no longer in the tree) settles the row too; an
   # unknown leaves it for the next start.
+  # The rows are read once, here, before any call of this start writes one (F-810): each is a
+  # step, and a busy store leaves the rest in `cut` for the `:cut` timer. A row whose step met it
+  # is told again under its key, which stores it once.
   @impl true
-  def handle_continue(:later, %{ctx: %{mailbox: {mod, server}}} = s) do
-    cut = {:unknown, :cut}
-    encoded = JSON.encode!(json(cut))
+  def handle_continue(:later, %{ctx: %{mailbox: _}} = s),
+    do: {:noreply, cut(%{s | cut: Enum.map(Table.laters(s.db), & &1.id)})}
 
-    for %{id: id, agent: agent, tool: tool} <- Table.laters(s.db) do
+  # No row is ever `later` without a mailbox: `later/6` refuses such a call before it writes one.
+  def handle_continue(:later, s), do: {:noreply, s}
+
+  @impl true
+  def handle_info(:cut, s), do: {:noreply, cut(s)}
+
+  defp cut(%{cut: []} = s), do: s
+
+  defp cut(%{ctx: %{mailbox: {mod, server}}} = s) do
+    encoded = JSON.encode!(json({:unknown, :cut}))
+    rows = Enum.filter(Table.laters(s.db), &(&1.id in s.cut))
+
+    step = fn %{id: id, agent: agent, tool: tool}, s ->
       case mod.notify(server, agent, Later.text(id, tool, encoded), key: Later.key(id)) do
         {:unknown, _} -> :ok
         _told_or_refused -> Table.answered(s.db, id, encoded)
       end
+
+      %{s | cut: List.delete(s.cut, id)}
     end
 
-    {:noreply, s}
+    case Skip.steps(__MODULE__, s, rows, step) do
+      {:ok, s} -> %{s | cut: []}
+      {:busy, s} -> tap(s, fn _ -> Process.send_after(self(), :cut, @cut) end)
+    end
   end
-
-  # No row is ever `later` without a mailbox: `later/6` refuses such a call before it writes one.
-  def handle_continue(:later, s), do: {:noreply, s}
 
   @impl true
   def handle_call(request, from, state),

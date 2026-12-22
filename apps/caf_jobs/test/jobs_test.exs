@@ -930,6 +930,32 @@ defmodule CodingAgentFramework.JobsTest do
       assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(jobs, 30_000)
       assert %{late: "told"} = row(%{c | jobs: jobs}, "jl")
     end
+
+    # F-810: the lock is held through the start. The start's settle is skipped and counted, and
+    # `Jobs` lives on; once the lock is gone, a cue hands the late end on and writes it told.
+    test "the start's settle meets a busy store, is skipped, and the next cue settles", c do
+      stop_supervised!(Jobs)
+      path = Path.join(c.opts[:dir], "jobs.db")
+      {:ok, db} = Jobs.Table.open(path)
+      row = %{id: "js", host: "test", project: "p", name: "w", worktree: c.wt, start_until: 0}
+      :ok = Jobs.Table.put(db, Map.merge(row, %{state: "lost", late: "owed"}))
+      Exqlite.Sqlite3.close(db)
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
+
+      {jobs, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
+          assert %{busy: %{skipped: 1}} = :sys.get_state(jobs, 30_000)
+          jobs
+        end)
+
+      assert log =~ "Jobs skipped a tick"
+      :ok = CodingAgentFramework.Store.let_go(held)
+      Jobs.cue(jobs, %{topic: :host})
+      assert_receive {:late, %{job: "js"}}, 10_000
+      assert %{busy: %{streak: 0}} = :sys.get_state(jobs, 30_000)
+      assert %{late: "told"} = row(%{c | jobs: jobs}, "js")
+    end
   end
 
   describe "a run's fence (F-371, RemoteRun.tla's ResultIsNewest)" do
