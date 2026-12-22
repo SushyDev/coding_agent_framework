@@ -110,7 +110,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
   test "locate answers the running session's release from its row", ctx do
     start(ctx.a)
     a = ctx.a.config.instance
-    id = agent(ctx.a, "app-main", status: "running", release: "9.9.9")
+    id = agent(ctx.a, "app-main", status: "running", release: "0.0.1")
     pane(ctx, ctx.a, "app-main", "2.1.322", ["--screen", "running"])
 
     assert {:ok, _} = CodingAgentFramework.watch_pane(a, "app-main")
