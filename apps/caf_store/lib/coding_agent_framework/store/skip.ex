@@ -16,6 +16,9 @@ defmodule CodingAgentFramework.Store.Skip do
       `{:unknown, :store_busy}` and the part keeps the state it had before the call.
     * `steps/4` and `write/3` stop a loop of several writes at the first busy one, and keep the
       state up to the last step that committed.
+    * `owe/4` runs a message's callback (F-790). When it meets a busy store, the message is
+      kept in the state's `:owed`, and `repay/1` sends it to the part again later, one at a
+      time, so an answer that comes only once is never lost.
 
   Going back to the state from before the work is right only for work that makes one write and
   does nothing outside the process before it: the write that `Store.transaction/2` began is
@@ -54,15 +57,20 @@ defmodule CodingAgentFramework.Store.Skip do
   """
   @spec tick(module, state, (state -> state)) :: state when state: map
   def tick(part, state, work) do
-    %{skipped: before} = count(state)
-
-    case work.(state) do
-      %{busy: %{streak: 0}} = ran -> ran
-      %{busy: %{skipped: skipped}} = ran when skipped > before -> ran
-      ran -> Map.put(ran, :busy, %{count(ran) | streak: 0})
-    end
+    ended(state, work.(state))
   rescue
     busy in Busy -> skipped(part, state, busy)
+  end
+
+  # The streak ends with work that ran, unless the work counted a skip of its own.
+  defp ended(state, ran) do
+    %{skipped: before} = count(state)
+
+    case ran do
+      %{busy: %{streak: 0}} -> ran
+      %{busy: %{skipped: skipped}} when skipped > before -> ran
+      ran -> Map.put(ran, :busy, %{count(ran) | streak: 0})
+    end
   end
 
   @doc """
@@ -105,6 +113,89 @@ defmodule CodingAgentFramework.Store.Skip do
     {:ok, write.()}
   rescue
     busy in Busy -> {:busy, skipped(part, state, busy)}
+  end
+
+  @doc """
+  Runs `work.(state)`, the callback of `message`, and answers the state it answers. When it
+  meets a busy store, answers `state`, the state from before the message, with the skip counted
+  and `message` kept at the end of `state.owed`, once. `repay/1` sends it again later.
+
+  A kept message runs whole again. So in one callback, no store call that a busy store can stop
+  comes after an act outside the process: a reply, a claim or an answer in another part, a
+  signal, a task started, a message sent, a timer armed, a file or a process made. A store
+  call may follow an act only when it is guarded (a busy store skips it with nothing lost, as
+  in `write/3`), or when the act is behind a mark written before it, which a second run reads
+  and does not act again. Otherwise split the callback at the act: send the rest as its own
+  message, with what it needs kept in the state.
+
+  A message that ran is no longer owed. When it is the one `repay/1` sent, the next owed one is
+  sent; when that one meets the busy store again, it stays first, and the round ends.
+
+      iex> alias CodingAgentFramework.Store
+      iex> busy = fn _state -> raise Store.Busy, waited: 2001 end
+      iex> state = Store.Skip.owe(Example, %{n: 1}, {:answer, 1}, busy)
+      iex> {state.n, state.owed, state.busy}
+      {1, [{:answer, 1}], %{skipped: 1, streak: 1}}
+      iex> state = Store.Skip.owe(Example, state, {:answer, 1}, busy)
+      iex> state.owed
+      [{:answer, 1}]
+      iex> state = Store.Skip.owe(Example, state, {:answer, 1}, &%{&1 | n: 2})
+      iex> {state.n, state.owed, state.busy}
+      {2, [], %{skipped: 2, streak: 0}}
+  """
+  @spec owe(module, state, term, (state -> state)) :: state when state: map
+  def owe(part, state, message, work) do
+    repaid = Map.get(state, :repaying) == message
+    # The work may owe more itself, as an answer another part could not take.
+    ran = ended(state, work.(state))
+    ran = Map.put(ran, :owed, List.delete(owed(ran), message))
+    if repaid, do: next(Map.put(ran, :repaying, nil)), else: ran
+  rescue
+    busy in Busy ->
+      owed = owed(state)
+      owed = if message in owed, do: owed, else: owed ++ [message]
+      repaying = if Map.get(state, :repaying) == message, do: nil, else: Map.get(state, :repaying)
+
+      skipped(part, state, busy) |> Map.put(:owed, owed) |> Map.put(:repaying, repaying)
+  end
+
+  @doc """
+  Sends the oldest owed message to this process, unless one sent before has not run yet.
+  Call it at a part's look or cue. The message runs in its own callback, through `owe/4`.
+
+      iex> state = CodingAgentFramework.Store.Skip.repay(%{owed: [:a, :b]})
+      iex> {state.repaying, receive(do: (m -> m))}
+      {:a, :a}
+  """
+  @spec repay(state) :: state when state: map
+  def repay(state) do
+    if Map.get(state, :repaying) == nil, do: next(state), else: state
+  end
+
+  @doc """
+  Drops the owed messages `drop?` answers true for: the part answered what they were for
+  another way, as a call at its deadline. One already sent still runs, as any message does.
+
+      iex> state = CodingAgentFramework.Store.Skip.forget(%{owed: [{:a, 1}, {:b, 2}]}, &match?({:a, _}, &1))
+      iex> state.owed
+      [{:b, 2}]
+  """
+  @spec forget(state, (term -> boolean)) :: state when state: map
+  def forget(state, drop?), do: Map.put(state, :owed, Enum.reject(owed(state), drop?))
+
+  @doc "A part's owed messages, oldest first."
+  @spec owed(map) :: [term]
+  def owed(state), do: Map.get(state, :owed, [])
+
+  defp next(state) do
+    case owed(state) do
+      [] ->
+        Map.put(state, :repaying, nil)
+
+      [message | _] ->
+        send(self(), message)
+        Map.put(state, :repaying, message)
+    end
   end
 
   @doc "A part's skipped ticks, from its state."

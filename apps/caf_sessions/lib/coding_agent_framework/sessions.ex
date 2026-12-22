@@ -1074,6 +1074,9 @@ defmodule CodingAgentFramework.Sessions do
         looking: false,
         # What cues named and a busy store kept from its settle (F-795).
         cued: [],
+        # F-790: the messages whose work met the busy store, oldest first, and the one sent again.
+        owed: [],
+        repaying: nil,
         peeking: %{},
         # name -> the ref of the read again of a release a row with no call has nil (F-424).
         rereading: %{},
@@ -1127,9 +1130,19 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp adopt(state) do
-    # A start this process's last life claimed and never answered: its call ended with it.
-    if state.acts, do: Acts.interrupt(state.acts, actor(state))
+    # A start this process's last life claimed and never answered: its call ended with it. Asked
+    # once: asked again later, it would also cut the claims made since (F-790's new-2).
+    if state.acts do
+      case Acts.interrupt(state.acts, actor(state)) do
+        {:ok, _} -> :ok
+        other -> Logger.warning("sessions: the last life's claims stay open: #{inspect(other)}")
+      end
+    end
 
+    {:noreply, owing(state, :adopt, &adopted/1)}
+  end
+
+  defp adopted(state) do
     # A press marked before this process's last life ended may have gone: cut, never pressed
     # again unless a person clears it, and its row in `Acts` settled unknown, for that clear.
     for row <- Table.with_status(state.db, state.host.name, "dialog"),
@@ -1158,7 +1171,7 @@ defmodule CodingAgentFramework.Sessions do
       Process.send_after(self(), :deadline, max((row.deadline || 0) - state.clock.(), 0))
     end
 
-    {:noreply, look_later(state)}
+    look_later(state)
   end
 
   # F-795: on a busy host cues come faster than a settle ends, and each queued cue ran a settle
@@ -2018,24 +2031,90 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  def handle_info({:check, name}, state) do
-    case state.pending[name] do
-      nil -> {:noreply, state}
-      pending -> {:noreply, check(state, name, pending)}
+  # F-790: each message below whose work meets the busy store is owed (`owing/3`): the look
+  # sends it again, and a caller is answered at its deadline though it is still owed.
+  def handle_info({:check, name} = message, state) do
+    check = fn state ->
+      case state.pending[name] do
+        nil -> state
+        pending -> check(state, name, pending)
+      end
     end
+
+    {:noreply, owing(state, message, check)}
   end
 
-  def handle_info(:deadline, state) do
-    settle(state, :all, true)
-    {:noreply, look_later(state)}
+  # A hold's refusal, kept in its pending start (`told/5`): the row is written, then the caller
+  # is told.
+  def handle_info({:told, name} = message, state) do
+    told = fn state ->
+      case state.pending[name] do
+        %{told: {fields, answer}, row: row} = pending ->
+          write(state, row, fields)
+          done(state, name, pending, answer)
+
+        _ ->
+          state
+      end
+    end
+
+    {:noreply, owing(state, message, told)}
+  end
+
+  def handle_info(:adopt = message, state), do: {:noreply, owing(state, message, &adopted/1)}
+
+  # A start's answer `Acts` could not write for its busy store (`done/4`).
+  def handle_info({:act_answer, act, answer} = message, state) do
+    answered = fn state ->
+      case Acts.answered(state.acts, act, answer) do
+        # `Acts` answers its own busy store so: owed again, in its turn.
+        {:unknown, :store_busy} -> raise Store.Busy, waited: Store.busy_bound()
+        _ -> state
+      end
+    end
+
+    {:noreply, owing(state, message, answered)}
+  end
+
+  # A stop's late write, owed when its deadline passed with the store busy (`overdue/1`). Made
+  # only while the row is still that stop: stopping, by the same process, with no call under way.
+  def handle_info({:stop_late, name, pid, start} = message, state) do
+    late = fn state ->
+      case Table.get(state.db, state.host.name, name) do
+        %{status: "stopping", pid: ^pid, proc_start: ^start} = row
+        when not is_map_key(state.pending, name) ->
+          gone? = liveness(state, row) in [:gone, :replaced]
+          write(state, row, reason: if(gone?, do: "socket_live", else: "no_exit"))
+          state
+
+        _ ->
+          state
+      end
+    end
+
+    {:noreply, owing(state, message, late)}
+  end
+
+  # A wake at the deadline of a call whose message is owed (`owing/3`).
+  def handle_info(:overdue, state), do: {:noreply, state |> overdue() |> look_later()}
+
+  def handle_info(:deadline = message, state) do
+    settle = fn state ->
+      settle(state, :all, true)
+      state
+    end
+
+    {:noreply, state |> owing(message, settle) |> look_later()}
   end
 
   # The rows that wait on a person: each pane read again, and each row settled. A running row
   # whose release was never read reads it again here too (F-426), so a quiet one needs no cue.
   # A look that meets a busy store is skipped (F-469), and the next one is armed as usual.
+  # F-790: first, each call past its deadline whose message is owed is answered; last, the
+  # oldest owed message is sent again.
   def handle_info(:look, state) do
-    state = Skip.tick(__MODULE__, %{state | looking: false}, &look/1)
-    {:noreply, look_later(state)}
+    state = Skip.tick(__MODULE__, overdue(%{state | looking: false}), &look/1)
+    {:noreply, state |> repay() |> look_later()}
   end
 
   # A running row's pane, read for a menu (F-198): it is the row's only while the row is still
@@ -2151,7 +2230,8 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # A start's release read again (`reread/3`, F-410), or a settled row's (F-424).
-  def handle_info({ref, {:release, name, started, answer}}, state) when is_reference(ref) do
+  def handle_info({ref, {:release, name, started, answer}} = message, state)
+      when is_reference(ref) do
     Process.demonitor(ref, [:flush])
 
     state =
@@ -2159,7 +2239,8 @@ defmodule CodingAgentFramework.Sessions do
         do: %{state | rereading: Map.delete(state.rereading, name)},
         else: state
 
-    {:noreply, state |> released(ref, name, started, answer) |> look_later()}
+    released = &released(&1, ref, name, started, answer)
+    {:noreply, state |> owing(message, released) |> look_later()}
   end
 
   # A settle's read again of a running or unknown row's nil release (F-424): one read per name
@@ -2195,12 +2276,16 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # A worktree's task answered: the start goes on to the hold, or is refused with nothing held.
-  def handle_info({ref, prepared}, state) when is_reference(ref) do
+  def handle_info({ref, prepared} = message, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
+    {:noreply, owing(state, message, &prepared(&1, ref, prepared))}
+  end
 
+  # The tree's answer comes once: its write is first, so an owed answer repeats nothing.
+  defp prepared(state, ref, prepared) do
     case Enum.find(state.pending, fn {_, pending} -> pending[:task] == ref end) do
       nil ->
-        {:noreply, state}
+        state
 
       {name, pending} ->
         pending = Map.delete(pending, :task)
@@ -2208,11 +2293,11 @@ defmodule CodingAgentFramework.Sessions do
         case prepared do
           {how, :ok} ->
             write(state, pending.row, worktree: how)
-            {:noreply, hold_and_view(state, name, %{pending | kind: :start})}
+            hold_and_view(state, name, %{pending | kind: :start})
 
           {how, {_, reason}} ->
             write(state, pending.row, status: "refused", reason: reason, worktree: how)
-            {:noreply, done(state, name, pending, {:refused, reason})}
+            done(state, name, pending, {:refused, reason})
         end
     end
   end
@@ -2222,13 +2307,11 @@ defmodule CodingAgentFramework.Sessions do
   defp hold_and_view(state, name, %{row: row} = pending) do
     case settled_hold(state, pending, name, row.cwd) do
       {:refused, reason} = refused ->
-        write(state, row, status: "refused", reason: reason)
-        done(state, name, pending, refused)
+        told(state, name, pending, [status: "refused", reason: reason], refused)
 
       # Nothing was held: the scope's read or its stop did not answer clearly (F-695).
       {:unknown, reason} = unknown ->
-        write(state, row, status: "refused", reason: {:scope_unknown, reason})
-        done(state, name, pending, unknown)
+        told(state, name, pending, [status: "refused", reason: {:scope_unknown, reason}], unknown)
 
       :held ->
         written = write_first(state, pending.way)
@@ -2245,6 +2328,13 @@ defmodule CodingAgentFramework.Sessions do
         send(self(), {:check, name})
         put_in(state.pending[name], Map.put(pending, :first, written))
     end
+  end
+
+  # F-790: the hold acted outside this process, so its refusal is written in a message of its
+  # own, `{:told, name}`: owed, it is written later, and the hold is never tried twice.
+  defp told(state, name, pending, fields, answer) do
+    send(self(), {:told, name})
+    put_in(state.pending[name], Map.merge(pending, %{kind: :told, told: {fields, answer}}))
   end
 
   # A headless process writes its system/init only after it read its first line (Claude Code
@@ -2276,9 +2366,11 @@ defmodule CodingAgentFramework.Sessions do
       GenServer.reply(stop.from, {:ok, :stopped})
       done(state, name, pending, {:refused, :stopped})
     else
+      # `late/3`'s writes before the stop's reply (F-790).
       wait(state, name, pending, fn ->
+        answer = late(state, row, pending)
         GenServer.reply(stop.from, {:unknown, {:no_exit, stop.sent}})
-        late(state, row, pending)
+        answer
       end)
     end
   end
@@ -2301,9 +2393,14 @@ defmodule CodingAgentFramework.Sessions do
           {:ask, kind} ->
             state |> done(name, pending, {:unknown, {:dialog, kind}}) |> look_later()
 
+          # At the deadline, `late/3`'s writes come before any read again's task (F-790).
           _ ->
-            state = reread(state, name, pending)
-            wait(state, name, pending, fn -> late(state, row, state.pending[name]) end)
+            if state.clock.() >= pending.deadline do
+              done(state, name, pending, late(state, row, pending))
+            else
+              Process.send_after(self(), {:check, name}, state.poll)
+              reread(state, name, pending)
+            end
         end
     end
   end
@@ -2890,7 +2987,24 @@ defmodule CodingAgentFramework.Sessions do
 
   defp look_later(%{looking: true} = state), do: state
 
+  # Runs after acts outside the process, so a busy store's reads arm the look as rows would
+  # (F-790). An owed message arms it too: the look sends it again.
   defp look_later(state) do
+    {rows?, state} =
+      case Skip.write(__MODULE__, state, fn -> looked?(state) end) do
+        {:ok, rows?} -> {rows?, state}
+        {:busy, state} -> {true, state}
+      end
+
+    if rows? or Skip.owed(state) != [] do
+      Process.send_after(self(), :look, state.look)
+      %{state | looking: true}
+    else
+      state
+    end
+  end
+
+  defp looked?(state) do
     unknown =
       Enum.filter(Table.with_status(state.db, state.host.name, "unknown"), &(&1.role == "parent"))
 
@@ -2903,14 +3017,63 @@ defmodule CodingAgentFramework.Sessions do
           ),
         else: []
 
-    if Table.with_status(state.db, state.host.name, "dialog") == [] and unknown == [] and
-         menus == [] do
-      state
-    else
-      Process.send_after(self(), :look, state.look)
-      %{state | looking: true}
-    end
+    Table.with_status(state.db, state.host.name, "dialog") != [] or unknown != [] or menus != []
   end
+
+  # F-790: `Skip.owe/4` for this part. A message newly owed that a call waits on wakes the part
+  # at that call's deadline, nearer than the look may be.
+  defp owing(state, message, work) do
+    was = Skip.owed(state)
+    state = Skip.owe(__MODULE__, state, message, work)
+
+    if message not in was and message in Skip.owed(state) do
+      for {name, pending} <- state.pending,
+          owner?(message, name, pending),
+          do: Process.send_after(self(), :overdue, max(pending.deadline - state.clock.(), 0))
+    end
+
+    if Skip.owed(state) != [], do: look_later(state), else: state
+  end
+
+  # The messages a call waits on: its checks, its kept refusal and its tree's answer.
+  defp owner?({:check, name}, name, _pending), do: true
+  defp owner?({:told, name}, name, _pending), do: true
+  defp owner?({ref, _}, _name, %{task: ref}), do: true
+  defp owner?(_message, _name, _pending), do: false
+
+  # F-790: each call past its deadline with a message owed is answered `{:unknown,
+  # :store_busy}`, and its messages are dropped, wherever they stand. A start's row is left
+  # starting, for the `:deadline` settle; a stop's late write stays owed, read again first.
+  defp overdue(state) do
+    now = state.clock.()
+
+    Enum.reduce(state.pending, state, fn {name, pending}, state ->
+      mine = &owner?(&1, name, pending)
+
+      if now >= pending.deadline and Enum.any?(Skip.owed(state), mine) do
+        state
+        |> Skip.forget(mine)
+        |> left(name, pending)
+        |> done(name, pending, {:unknown, :store_busy})
+      else
+        state
+      end
+    end)
+  end
+
+  defp left(state, name, %{kind: :stop, row: row}),
+    do: %{state | owed: state.owed ++ [{:stop_late, name, row.pid, row.proc_start}]}
+
+  defp left(state, _name, %{kind: kind} = pending) when kind in [:start, :tree, :told] do
+    if stop = pending[:stop], do: GenServer.reply(stop.from, {:unknown, :store_busy})
+    send(self(), :deadline)
+    state
+  end
+
+  defp left(state, _name, _pending), do: state
+
+  # The oldest owed message, sent again unless this look met the busy store (F-790).
+  defp repay(state), do: if(Skip.count(state).streak == 0, do: Skip.repay(state), else: state)
 
   defp unconfirmed(%{role: "delegate"}), do: :no_first_event
   defp unconfirmed(_row), do: :no_session_file
@@ -2925,9 +3088,21 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp done(state, name, pending, answer) do
-    if pending[:act], do: Acts.answered(state.acts, pending.act, answer)
+    state = if pending[:act], do: answer_act(state, pending.act, answer), else: state
     GenServer.reply(pending.from, answer)
     %{state | pending: Map.delete(state.pending, name)}
+  end
+
+  # F-790: an answer `Acts` could not write for its busy store is owed, with no deadline. A
+  # second answer to an act the first one settled is refused `{:not_open, _}`.
+  defp answer_act(state, act, answer) do
+    case Acts.answered(state.acts, act, answer) do
+      {:unknown, :store_busy} ->
+        look_later(%{state | owed: state.owed ++ [{:act_answer, act, answer}]})
+
+      _ ->
+        state
+    end
   end
 
   # Settles each row of `which` (`:all`, `{:account, name}` or `:delegates`) with no call under
