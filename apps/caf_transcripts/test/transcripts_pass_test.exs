@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Transcripts
+  alias CodingAgentFramework.{Store, Transcripts}
+  alias CodingAgentFramework.Transcripts.Table
 
   # More than one sizing run's worth (200), so the pass sizes in two runs.
   @sessions 250
@@ -60,18 +61,14 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
     File.write!(Path.join(sub, "agent-g1.meta.json"), line(%{toolUseId: "t1"}))
     File.write!(Path.join(sub, "agent-g1.jsonl"), side("a"))
 
-    t =
-      start_supervised!(
-        {Transcripts,
-         programs: programs(host(), %{sh: sh, tail: tail}),
-         accounts: ["work"],
-         db: Path.join(dir, "t.db")}
-      )
+    db = Path.join(dir, "t.db")
+    opts = [programs: programs(host(), %{sh: sh, tail: tail}), accounts: ["work"], db: db]
+    t = start_supervised!({Transcripts, opts})
 
     {:ok, %{failed: []}} = Transcripts.read(t, sessions, timeout: scaled(300_000))
     logged(runs)
     logged(reads)
-    %{t: t, dir: dir, runs: runs, reads: reads}
+    %{t: t, dir: dir, runs: runs, reads: reads, db: db, opts: opts}
   end
 
   defp pass(ctx) do
@@ -110,6 +107,45 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
     assert s4.problem == "no_file"
 
     # Once read, each is unchanged again, the gone file too.
+    assert {%{failed: []}, ["run", "run"], []} = pass(ctx)
+  end
+
+  # Stops the reader, takes `:meta_size` out of s2's stored entry, as a fold stored before F-594
+  # has it, and starts the reader on it.
+  defp restart_on_old_entry(ctx) do
+    stop_supervised!(Transcripts)
+    {:ok, db} = Table.open(ctx.db)
+    [%{fold: bytes}] = Store.select(db, "transcripts_sessions", [:fold], "session_id = 's2'", [])
+    fold = :erlang.binary_to_term(bytes)
+    old = update_in(fold.files["g1"], &Map.delete(&1, :meta_size))
+    assert map_size(old.files["g1"]) == map_size(fold.files["g1"]) - 1
+
+    Store.query(db, "UPDATE transcripts_sessions SET fold = ?1 WHERE session_id = 's2'", [
+      {:blob, :erlang.term_to_binary(old)}
+    ])
+
+    %{ctx | t: start_supervised!({Transcripts, ctx.opts})}
+  end
+
+  test "an entry stored before its meta's size was kept is read once more, then unchanged",
+       ctx do
+    ctx = restart_on_old_entry(ctx)
+    meta = Path.join([ctx.dir, "s2", "subagents", "agent-g1.meta.json"])
+
+    assert {%{failed: []}, _, reads} = pass(ctx)
+    assert meta in reads
+    refute Path.join([ctx.dir, "s2", "subagents", "agent-g1.jsonl"]) in reads
+    assert {%{failed: []}, ["run", "run"], []} = pass(ctx)
+  end
+
+  test "an entry stored before its meta's size was kept is read again when its file shrank",
+       ctx do
+    ctx = restart_on_old_entry(ctx)
+    File.write!(Path.join([ctx.dir, "s2", "subagents", "agent-g1.jsonl"]), "")
+
+    assert {%{failed: []}, _, _} = pass(ctx)
+    {:ok, s2} = Transcripts.session(ctx.t, "work", "s2")
+    assert s2.files["g1"].problem == "rewritten"
     assert {%{failed: []}, ["run", "run"], []} = pass(ctx)
   end
 
