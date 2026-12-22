@@ -54,7 +54,10 @@ defmodule CodingAgentFramework.Services do
   process: a row `asked` is `refused` (nothing was sent); one `starting` past its
   `start_until` is read once, made `running` or `refused`, and its copy's turn given back; one
   `ending` or `restarting` is sent its end again (KILL past its `end_until`) and is `ended` once
-  its socket reads dead. A restart that a restart cut is not started again.
+  its socket reads dead. A restart that a restart cut is not started again: the settle ends it
+  once its call's own bound has passed, and a call that outlived that bound does not start the
+  ended row. On each settle, a `running` row whose process and socket read dead is `gone`, and
+  a running or gone row with no owner goes to its project's main session (F-752).
 
       {:ok, services} = Services.start_link(dir: dir, copies: copies, grants: grants,
         ended: &agent_ended?/1, hosts: %{"box" => %{programs: p, dir: "/srv/caf"}})
@@ -91,6 +94,8 @@ defmodule CodingAgentFramework.Services do
   # the socket to read dead.
   @grace 10_000
   @kill_wait 2_000
+  # How long past its `end_until` a restart's own call may still be ending its process.
+  @restart_call @kill_wait + @call
   # An ended row holds no process and has no owner (`EndedIsEnded`, Team.tla's `OneOwner`).
   @ended %{state: "ended", pid: nil, started: nil, owner: nil}
   # How long a read made in `Services`' own process (its start, a cue) waits on the host.
@@ -344,10 +349,10 @@ defmodule CodingAgentFramework.Services do
   @spec stop(GenServer.server(), String.t(), String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def stop(services, caller, name, opts \\ []) do
-    with {:ok, row} <- fixable(services, caller, name, ~w(running ending)) do
+    with {:ok, row} <- fixable(services, caller, name, ~w(running gone ending)) do
       run = fn -> end_service(services, row, %{state: "ending"}, opts) end
       # An end sent again (the row `ending`) goes on with the act its first call claimed.
-      if row.state == "running",
+      if row.state in ~w(running gone),
         do: as_act(services, caller, row, :service_stop, run),
         else: run.()
     end
@@ -362,7 +367,7 @@ defmodule CodingAgentFramework.Services do
   @spec restart(GenServer.server(), String.t(), String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def restart(services, caller, name, opts \\ []) do
-    with {:ok, row} <- fixable(services, caller, name, ~w(running)) do
+    with {:ok, row} <- fixable(services, caller, name, ~w(running gone)) do
       as_act(services, caller, row, :service_restart, fn ->
         with {:ok, row} <-
                end_service(
@@ -631,7 +636,7 @@ defmodule CodingAgentFramework.Services do
   def owner_ended(services, owner, opts \\ []) do
     with {:ok, grants} <- grants(services), rows when is_list(rows) <- list(services) do
       {:ok,
-       for row <- rows, row.owner == owner, row.state in ~w(running ending), into: %{} do
+       for row <- rows, row.owner == owner, row.state in ~w(running gone ending), into: %{} do
          {row.name, owner_end(services, grants, row, opts)}
        end}
     end
@@ -639,7 +644,8 @@ defmodule CodingAgentFramework.Services do
 
   # A kept service goes to a delegate's parent. A main session has none, and the operator owns
   # nothing (F-143, `Team.tla`'s `Kept`): what it kept ends with it.
-  defp owner_end(services, grants, %{keep: true, state: "running"} = row, opts) do
+  defp owner_end(services, grants, %{keep: true, state: state} = row, opts)
+       when state in ~w(running gone) do
     case Grants.parent(grants, row.owner) do
       {:ok, parent} ->
         with {:ok, _} <- put(services, row.name, %{owner: parent}, %{owner: row.owner}),
@@ -658,7 +664,7 @@ defmodule CodingAgentFramework.Services do
 
     # An end sent again (the row `ending`) goes on with the act its first call claimed.
     answer =
-      if row.state == "running",
+      if row.state in ~w(running gone),
         do: as_act(services, @app, row, :service_stop, run, %{owner_ended: row.owner}),
         else: run.()
 
@@ -1550,7 +1556,7 @@ defmodule CodingAgentFramework.Services do
   # start's owner's end made too) is sent again and done once both sockets read dead. A row
   # unread waits for the next cue.
   defp settle(s) do
-    for states <- [~w(starting), ~w(running), ~w(ending restarting)],
+    for states <- [~w(starting), ~w(running gone), ~w(ending restarting)],
         row <- Table.all(s.db),
         row.state in states do
       with {:ok, ctx} <- context_of(s.config, row, @settle_read) do
@@ -1608,6 +1614,18 @@ defmodule CodingAgentFramework.Services do
     Acts.record(acts, "services", "service:" <> name, :follow, outcome, reason: answer)
   end
 
+  # A service with no owner goes to its project's main session, or ends with it once it ended
+  # ("Agents working together", F-752). With no main session, or more than one live, it waits.
+  defp settle_row(s, _ctx, %{state: state, owner: nil} = row) when state in ~w(running gone) do
+    with {:ok, mains} <- Grants.project_mains(s.config.grants, row.project) do
+      case Enum.reject(mains, s.config.ended) do
+        [main] -> adopt(s, row, %{owner: main}, main)
+        [] when mains != [] -> adopt(s, row, ending(), hd(mains))
+        _ -> {:refused, {:project_mains, mains}}
+      end
+    end
+  end
+
   defp settle_row(s, ctx, %{state: "starting"} = row) do
     Held.settle_cut(ctx, row.start_until, fn :cut -> read_held(ctx, @settle_read) end, fn seen ->
       started_row(s, row.name, seen, now())
@@ -1630,7 +1648,15 @@ defmodule CodingAgentFramework.Services do
     end
   end
 
-  defp settle_row(_s, _ctx, %{state: "running"}), do: :ok
+  # A row whose process ended on its own says so, its forward ended (`Team.tla`'s GoneSaid). Its
+  # owner stops or restarts it. A host unread leaves it for the next settle.
+  defp settle_row(s, ctx, %{state: "running"} = row) do
+    with {:ok, :ended} <- Holder.Process.dead_by(ctx.procs, ctx.name, mono()),
+         :ok <- end_forward_of(ctx, row),
+         do: put_row(s, row.name, %{state: "gone"}, Map.take(row, [:state, :pid, :started]))
+  end
+
+  defp settle_row(_s, _ctx, %{state: "gone"}), do: :ok
 
   # A swap under way holds its row: its follow's own call ends the old program and starts the
   # new one. Only a row no live follow holds was cut (`Follow.tla`'s `Settle`). Ending it here
@@ -1644,10 +1670,14 @@ defmodule CodingAgentFramework.Services do
   defp settle_row(s, ctx, row), do: settle_end(s, ctx, row)
 
   # A restart a restart cut is ended, not started again; KILL once the end's grace has passed.
+  # Every path in passes here: a restart's call may still run until its end's own bound
+  # (`end_until`, KILL's wait and one call), and such a row is left to that call (F-752).
   defp settle_end(s, ctx, row) do
     signal = if now() < (row.end_until || 0), do: "TERM", else: "KILL"
+    call = now() < (row.end_until || 0) + @restart_call
 
-    with :ok <- end_forward_of(ctx, row),
+    with false <- row.state == "restarting" and call,
+         :ok <- end_forward_of(ctx, row),
          :ok <- send_end(ctx, row, signal),
          :ok <- ended(Holder.Process.dead_by(ctx.procs, ctx.name, mono())),
          do: put_row(s, row.name, @ended, %{state: row.state})
@@ -1681,7 +1711,25 @@ defmodule CodingAgentFramework.Services do
     with true <- row.keep, {:ok, parent} <- Grants.parent(grants, row.owner) do
       %{owner: parent}
     else
-      _ -> %{state: "ending", owner: nil, end_until: now() + @grace}
+      _ -> ending()
+    end
+  end
+
+  defp ending, do: %{state: "ending", owner: nil, end_until: now() + @grace}
+
+  # The rule's write, then an act that says it: actor `services`, act `adopted`, the main session
+  # in its detail, and whether the row now ends.
+  defp adopt(s, row, fields, main) do
+    with {:ok, _} = ok <- put_row(s, row.name, fields, %{state: row.state, owner: nil}) do
+      detail = %{main: main, project: row.project, ends: fields[:state] == "ending"}
+
+      if s.config.acts,
+        do:
+          Acts.record(s.config.acts, "services", "service:" <> row.name, :adopted, :verified,
+            detail: detail
+          )
+
+      ok
     end
   end
 

@@ -4,8 +4,8 @@ defmodule CodingAgentFramework.Services.Table do
   (`model/tla/Copy.tla`'s `row`, `owner`, `keep` and `svcRestarts`, durable).
 
   `state` is `asked`, `starting` (its start is being sent, until `start_until`, wall-clock ms),
-  `running`, `ending` (its end written before it is sent; TERM until `end_until`, then KILL),
-  then `ended`; `restarting` (an end, then `asked` again); or `refused` (nothing runs). `host`, `project` and `copy` name the copy it runs in, `worktree`
+  `running`, `gone` (its process ended on its own; its owner restarts or stops it), `ending`
+  (its end written before it is sent; TERM until `end_until`, then KILL), then `ended`; `restarting` (an end, then `asked` again); or `refused` (nothing runs). `host`, `project` and `copy` name the copy it runs in, `worktree`
   the worktree each start syncs from, and `argv` and `env` what each start holds. `pid` and
   `started` are the held process (its pid and its start time as `ps -o lstart=` gives it, in
   the C locale and UTC); `restarts` counts its restarts; `owner` is the agent that owns it,
