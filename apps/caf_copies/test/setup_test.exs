@@ -114,7 +114,7 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     assert File.read!(Path.join([ctx.path, "web", "installed"])) == "ok\n"
     assert File.read!(Path.join([ctx.path, "..", "lib_beta", "installed"])) == "ok\n"
     assert File.exists?(marker(c, "app_alpha")) and File.exists?(marker(c, "lib_beta"))
-    assert %{state: "starting", holder: "r1"} = turn(c)
+    assert %{state: "synced", holder: "r1"} = turn(c)
     assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "r1")
 
     # An edit that is not a key file syncs, and no step runs again.

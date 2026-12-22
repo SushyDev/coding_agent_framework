@@ -677,7 +677,24 @@ defmodule CodingAgentFramework.CopiesTest do
 
     assert {:refused, {:turn_held, "r1", until}} = Copies.take(c.copies, c.remote, "r2")
     assert {:refused, {:cut, ^until}} = Copies.give_back(c.copies, c.remote, "r1")
-    assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r2") end, scaled(10_000))
+    # F-746: no write frees it; the wait is answered at its `until`.
+    assert {:ok, :free} = Copies.await_free(c.copies, where(c.remote), scaled(10_000))
+    assert System.os_time(:millisecond) >= until
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
+  end
+
+  defp where(copy), do: %{host: copy.programs.host.name, project: copy.project, name: copy.name}
+
+  test "await_free: free at once, then at the give-back, and the holder named at its bound", c do
+    assert {:ok, :free} = Copies.await_free(c.copies, where(c.local), 1_000)
+    assert {:ok, :taken} = Copies.take(c.copies, c.local, "r1")
+    assert {:refused, {:turn_held, "r1", nil}} = Copies.await_free(c.copies, where(c.local), 100)
+    waiter = Task.async(fn -> Copies.await_free(c.copies, where(c.local), scaled(10_000)) end)
+    waiting = fn -> if :sys.get_state(c.copies).waiters != %{}, do: {:ok, :waiting} end
+    assert {:ok, :waiting} = await(waiting)
+    assert {:ok, :given} = Copies.give_back(c.copies, c.local, "r1")
+    assert {:ok, :free} = Task.await(waiter, scaled(1_000))
+    assert :sys.get_state(c.copies).waiters == %{}
   end
 
   test "TurnInMemory: a restart keeps a sync's and a start's turn, and frees the others", c do

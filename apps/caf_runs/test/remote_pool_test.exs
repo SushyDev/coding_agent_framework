@@ -168,6 +168,8 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     c = %{
       dir: dir,
       wt: wt,
+      on: on,
+      copies: copies,
       sshd: sshd,
       world: world,
       jobs: jobs,
@@ -509,8 +511,9 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   # F-647: the host side ends 255, as when ssh loses its connection, after a line of output and
   # with no verdict. The end line and the note carry the number, and the tail carries the line.
-  # The cut keeps the copy's turn for the step's window, so a rerun is refused `turn_held` with
-  # the run that holds it and the time it is free by.
+  # The cut keeps the copy's turn for the step's window, so a rerun waits for it within its own
+  # wait (F-746), and once that runs out is refused `turn_held` with the run that holds it and
+  # the time it is free by.
   test "StatedEnd: a setup side that ends 255 says its status and tail; a rerun names its until",
        c do
     File.write!(Path.join(c.wt, "fail-cut"), "")
@@ -520,7 +523,11 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     File.rm!(Path.join(c.wt, "fail-cut"))
     job = "run-toolu_f_ssh2-1"
     asked = System.os_time(:millisecond)
-    assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_f_ssh2", ": suite")
+
+    assert {:ok, %{status: 75, output: out}} =
+             wrapped(c, "toolu_f_ssh2", ": suite", "CAF_RUN_WAIT=2")
+
+    assert System.os_time(:millisecond) - asked >= 2_000
     held = ~r/^caf-run: not run \(turn_held by run-toolu_f_ssh-1 until (\S+)\)$/m
     assert [_, until] = Regex.run(held, out)
 
@@ -550,6 +557,24 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f_lost2", ": suite")
     assert out =~ "caf-run: started on b (job run-toolu_f_lost2-1)\n"
     refute out =~ "turn_held"
+  end
+
+  # F-746: a turn another run holds is waited on within the run's wait, on `Copies`' answer
+  # when it frees, and the run asks the pool again and runs.
+  test "a pool run whose copy's turn is held waits for its release, then runs", c do
+    no_beat(c, "a")
+    where = %{host: "b", project: "p", copy: "fix-1", kind: "jobs", name: "hold", run: "hold"}
+    {:ok, ctx} = Copies.Held.context(%{hosts: c.on, copies: c.copies}, where, 5_000)
+    assert {:ok, :taken} = Copies.take(c.copies, ctx.copy, "hold")
+    t = Task.async(fn -> wrapped(c, "toolu_f_turn", ": suite") end)
+    waiting = fn -> if :sys.get_state(c.copies).waiters != %{}, do: {:ok, :waiting} end
+    assert {:ok, :waiting} = TestHost.await(waiting, scaled(20_000))
+    assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "hold")
+
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert out =~ "caf-run: run-toolu_f_turn-1 on b: sync failed (turn_held by hold); wait\n"
+    assert out =~ "caf-run: run-toolu_f_turn-1 turn free; asking the pool again\n"
+    assert out =~ "caf-run: started on b (job run-toolu_f_turn-2)\n"
   end
 
   test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do

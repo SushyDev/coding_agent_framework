@@ -560,7 +560,10 @@ framework's hooks deciding:
     job `run-<id>-<n>` of run `run-<id>` for its `n`th grant, and runs where the grant says,
     with the entry's `db:` (F-372) there. A placement refused after the grant, or a lease lost
     while its host was quiet, asks again as the next job while the wrapper's wait lasts and
-    the run holds no end (F-366's new-5, F-371's new-3); the run's end is `Jobs.result/2`'s, a
+    the run holds no end (F-366's new-5, F-371's new-3). A copy's turn held (`{:turn_held, …}`)
+    is waited on first, within the same wait, until `Copies` answers that it is free
+    (`Copies.await_free/3`, F-746), and then asked again; once the wait runs out, the run is
+    refused with the holder and its time named. The run's end is `Jobs.result/2`'s, a
     lost job's late end stale under the newer fence. A pool run is never ended `host_away` at
     the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
     (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run. A job refused
@@ -3695,6 +3698,14 @@ The spec settles (F-652):
   of its copy (`Break_Copy_HolderUnwatched`);
 - a turn still `syncing` past its `until` is free, as a cut one is: every host side of the sync
   was sent before `until` less its lock wait, so none can take the lock after it.
+
+The spec settles (F-746):
+
+- a turn reads `starting` only once its run's row does, just before the start is sent
+  (`Held.starting/2`). Before that, the run's own steps (a database, a fence, forwards) run on a
+  turn `synced`, which frees at once when the run ends. A turn marked `starting` while the row
+  still read `asked` outlived a job that ended there: its row owed no settle, so nothing gave it
+  back (`Break_Copy_StartingBeforeRow`).
 
 A service may follow a branch (F-707, `Follow.tla`), so a hosted copy of an app or a site moves
 to each merge. Its start names the branch (`follow`) and a `prepare` argv. It serves the

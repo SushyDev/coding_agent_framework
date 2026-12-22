@@ -59,7 +59,10 @@ defmodule CodingAgentFramework.Runs.Remote do
 
     * `{:refused, {:placement, why}}` (`Refuse`: nothing was sent, the lease released);
     * `{:unknown, {:lost, fence}}` (`Regrant`: the lease lost, its job's row owed, its end the
-      row's own, stale once a newer grant holds the run's fence).
+      row's own, stale once a newer grant holds the run's fence);
+    * `{:refused, {:turn_held, holder, until}}` (F-746), once `Jobs.await_turn/3` answers that
+      the copy's turn is free, in a process of its own so the beats, a stop and a cancel go on.
+      The note says `turn free`. A stop meanwhile tells the wrapper to ask again.
 
   The job asks with `local:`, the wrapper's own holder (F-619): when the pool grants the
   workstation, a member too, `Jobs.run/6` answers `{:ok, %{local: lease}}` with nothing sent,
@@ -81,8 +84,9 @@ defmodule CodingAgentFramework.Runs.Remote do
       note run-toolu_01-1 on host_b: | caf-setup: failed 3
       refused setup:app_alpha:exit_3 -
 
-  A copy's turn held by another run ends `refused turn_held - by <holder>`, then `until <time>`
-  when a sync or setup side holds it or was cut there: the turn is free by that time (F-647).
+  A copy's turn still held once the caller's wait runs out, or held for a run not of the pool,
+  ends `refused turn_held - by <holder>`, then `until <time>` when a sync or setup side holds
+  it or was cut there: the turn is free by that time (F-647).
 
   `{:unknown, {:held, fence}}` (an operator's hold of the host asked its work to end, F-465)
   ends the run `ended unknown lost held` (69), and it is not asked again.
@@ -504,6 +508,17 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, _} when pool != nil and pool.lost != nil ->
         done(st, "ended unknown lost")
 
+      # F-746: a pool run whose copy's turn is held waits for its release within the caller's
+      # wait, then asks the pool again; once the wait runs out, it is refused naming the holder.
+      {:refused, {:turn_held, _holder, _until} = why} when pool != nil ->
+        await_turn(st, opts, why)
+
+      {:turn_free, _why} ->
+        again(Map.delete(st, :turn_wait), opts, "turn free")
+
+      {:turn_held, why} ->
+        done(st, "refused turn_held -" <> held(why))
+
       {:ok, %{exit: code} = e} ->
         drained(st, opts, "ended exit #{code}#{fetched(e)}")
 
@@ -702,6 +717,27 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp sync_word({:git, step, _status, _out}) when is_atom(step), do: "git_#{step}"
   defp sync_word(why), do: Runs.Plug.word(why)
 
+  # The wait runs in a process of its own, as a job does, so the run's beats, stop and cancel go
+  # on; `Copies` answers it once the turn frees, never by a poll.
+  defp await_turn(st, opts, why) do
+    left = st.deadline - now()
+
+    if left > 0 do
+      {me, jobs, id} = {self(), st.jobs, st.id}
+
+      pid =
+        spawn_link(fn -> send(me, {:remote, id, turn(Jobs.await_turn(jobs, id, left), why)}) end)
+
+      loop(Map.merge(st, %{pid: pid, turn_wait: true}), opts)
+    else
+      done(st, "refused turn_held -" <> held(why))
+    end
+  end
+
+  defp turn({:ok, :free}, why), do: {:turn_free, why}
+  defp turn({:refused, {:turn_held, _, _} = still}, _why), do: {:turn_held, still}
+  defp turn(_unknown, why), do: {:turn_held, why}
+
   # The run asks the pool again, as its next job (F-366's new-5, F-371's new-3): never once the
   # run has its end, which is then the wrapper's, and never past the caller's deadline. A job
   # lost may still run, so past the deadline its end is unknown, not refused.
@@ -831,6 +867,12 @@ defmodule CodingAgentFramework.Runs.Remote do
   # run was refused `stopping`, 75). Any other row, a process not read dead within @dead ms,
   # `Jobs` not answering, or a pool run one of whose jobs was lost and may still run, may have
   # run: unknown.
+  # A run waiting for its copy's turn (F-746) has sent nothing of its last job.
+  defp stopped(%{turn_wait: true} = st) do
+    abandon(st)
+    Runs.Plug.retry(:stopping, st.ask)
+  end
+
   defp stopped(%{started: true} = st) do
     abandon(st)
     stopping(st)

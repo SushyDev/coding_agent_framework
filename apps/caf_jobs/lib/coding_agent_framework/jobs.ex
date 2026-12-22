@@ -495,6 +495,7 @@ defmodule CodingAgentFramework.Jobs do
         with :ok <- still_up(jobs, ctx, id, fwd),
              :ok <- not_held(jobs, ctx, id, check),
              :ok <- advance(jobs, ctx, id, starting),
+             :ok <- Held.starting(ctx, &started(put, &1)),
              held = Held.hold(ctx, @wrapper, args, argv, env, nice),
              {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
              slice = Keyword.get(opts, :lease_read, @lease_read),
@@ -751,6 +752,27 @@ defmodule CodingAgentFramework.Jobs do
   """
   @spec row(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def row(jobs, id), do: row_of(jobs, id)
+
+  @doc """
+  Waits up to `ms` for the turn of job `id`'s copy, on the host its row names, to be free
+  (F-746), as `Copies.await_free/3` does: for a caller whose job was refused `{:turn_held,
+  holder, until}` and that asks again once the turn frees, within its own wait. It runs in the
+  caller's process. A row with no host answers `{:refused, {:no_host, id}}`.
+
+      Jobs.await_turn(jobs, "run-toolu_7-1", 60_000)
+      #=> {:ok, :free}
+  """
+  @spec await_turn(GenServer.server(), String.t(), pos_integer) ::
+          {:ok, :free} | {:refused, term} | {:unknown, term}
+  def await_turn(jobs, id, ms) do
+    with {:ok, config} <- call(jobs, {:config, :run}),
+         {:ok, %{host: host} = row} when host not in [nil, ""] <- row_of(jobs, id) do
+      Copies.await_free(config.copies, %{host: host, project: row.project, name: row.name}, ms)
+    else
+      {:ok, %{}} -> {:refused, {:no_host, id}}
+      other -> other
+    end
+  end
 
   @doc """
   The end of run `run` (F-371, "A run's fence" above): `{:ok, row}`, the row of the run's job

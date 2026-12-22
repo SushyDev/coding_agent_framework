@@ -19,7 +19,8 @@ defmodule CodingAgentFramework.Copies do
 
   **The turn** is the table's row. A run takes it (`take/3`) before its sync, and gives it back
   (`give_back/3`) once its start is settled, which is the caller's act; `starting/3` marks that
-  the start is being sent. A second take is refused, naming the holder. A cut sync keeps the
+  the start is being sent, once the caller's own row says so (F-746). `await_free/3` waits for
+  a held turn to free. A second take is refused, naming the holder. A cut sync keeps the
   turn until its host side can no longer take the lock, then frees it by itself. At start, a
   turn whose sync was under way is taken as cut; one taken or synced is freed (its run's call
   ended with the restart and nothing started); one starting is kept for its caller to settle.
@@ -402,6 +403,24 @@ defmodule CodingAgentFramework.Copies do
   """
   @spec take(GenServer.server(), copy, run) :: {:ok, :taken} | {:refused, term} | {:unknown, term}
   def take(copies, copy, run), do: call(copies, {:take, key(copy), run})
+
+  @doc """
+  Waits up to `ms` for the turn of the copy `where` names (`%{host: host, project: project,
+  name: name}`, the host by its name) to be free for a take (F-746): `{:ok, :free}` at once when
+  it is, or as soon as it frees, by its holder's give-back or end or by its `until`. Once `ms`
+  has passed it answers as `take/3` would: `{:refused, {:turn_held, holder, until}}`. Nothing
+  is taken, so another run may take the turn first.
+
+      {:ok, :free} = Copies.await_free(copies, %{host: "box", project: "web", name: "fix-login"}, 90_000)
+  """
+  @spec await_free(GenServer.server(), map, pos_integer) ::
+          {:ok, :free} | {:refused, term} | {:unknown, term}
+  def await_free(copies, %{host: host, project: project, name: name}, ms)
+      when is_integer(ms) and ms > 0 do
+    GenServer.call(copies, {:await_free, {host, project, name}, ms}, ms + @call)
+  catch
+    :exit, reason -> {:unknown, {:copies, reason}}
+  end
 
   @doc "Marks that `run`, whose sync completed, is sending its start."
   @spec starting(GenServer.server(), copy, run) :: :ok | {:refused, term} | {:unknown, term}
@@ -1287,6 +1306,9 @@ defmodule CodingAgentFramework.Copies do
       # `watched`: each held turn's key to the monitor of its holder's process and its run;
       # `ended`: a holder's end whose write met a busy store, settled at the copy's next take.
       state = Map.merge(state, %{watched: %{}, ended: %{}})
+      # `waiters`: each key's callers of `await_free/3` and their timers; `checks`: the `until`
+      # each such key's turn frees by, with a check due then.
+      state = Map.merge(state, %{waiters: %{}, checks: %{}})
       {:ok, Map.merge(state, git)}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
@@ -1308,8 +1330,12 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @impl true
-  def handle_call(request, from, state),
-    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+  def handle_call(request, from, state) do
+    case Skip.call(state, fn -> handle_request(request, from, state) end) do
+      {:reply, answer, s} -> {:reply, answer, wake(s)}
+      {:noreply, s} -> {:noreply, wake(s)}
+    end
+  end
 
   defp handle_request(:config, _from, s),
     do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes, :in_use])}, s}
@@ -1325,19 +1351,29 @@ defmodule CodingAgentFramework.Copies do
   # host (F-662), so no copy of the project is taken while a removal holds one; it waits.
   defp handle_request({:take, key, run}, {pid, _}, s) do
     s = settle_ended(s, key)
-    row = Table.get(s.db, key)
-    removing = Enum.find(siblings(s.db, key), &(&1.holder == @removal and not free?(&1)))
 
-    cond do
-      not free?(row) ->
-        {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
-
-      removing ->
-        {:reply, {:refused, {:turn_held, @removal, held_until(removing)}}, s}
-
-      true ->
+    case blocker(s, key) do
+      nil ->
+        row = Table.get(s.db, key)
         put(s, key, %{holder: run, state: "taken", sent: row && row.sent, used: row && row.used})
         {:reply, {:ok, :taken}, watch(s, key, run, pid)}
+
+      row ->
+        {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
+    end
+  end
+
+  # F-746: a caller waits for the turn to free; `wake/1` answers it, or its timer does.
+  defp handle_request({:await_free, key, ms}, from, s) do
+    s = settle_ended(s, key)
+
+    if blocker(s, key) == nil do
+      {:reply, {:ok, :free}, s}
+    else
+      timer = Process.send_after(self(), {:await_end, key, from}, ms)
+
+      {:noreply,
+       %{s | waiters: Map.update(s.waiters, key, [{from, timer}], &[{from, timer} | &1])}}
     end
   end
 
@@ -1485,13 +1521,76 @@ defmodule CodingAgentFramework.Copies do
         s = %{s | watched: Map.delete(s.watched, key), ended: Map.put(s.ended, key, run)}
 
         case Skip.write(__MODULE__, s, fn -> holder_ended(s, key, run) end) do
-          {:ok, :ok} -> {:noreply, %{s | ended: Map.delete(s.ended, key)}}
+          {:ok, :ok} -> {:noreply, wake(%{s | ended: Map.delete(s.ended, key)})}
           {:busy, s} -> {:noreply, s}
         end
 
       nil ->
         {:noreply, s}
     end
+  end
+
+  # A turn that frees by its `until` frees with no write: its waiters are woken then.
+  def handle_info({:await_check, key}, s),
+    do: {:noreply, wake(%{s | checks: Map.delete(s.checks, key)})}
+
+  # A waiter's bound passed with the turn still held: it is told who holds it, and until when.
+  def handle_info({:await_end, key, from}, s) do
+    case Enum.split_with(Map.get(s.waiters, key, []), fn {f, _} -> f == from end) do
+      {[], _} ->
+        {:noreply, s}
+
+      {[_], rest} ->
+        answer =
+          case blocker(s, key) do
+            nil -> {:ok, :free}
+            row -> {:refused, {:turn_held, row.holder, held_until(row)}}
+          end
+
+        GenServer.reply(from, answer)
+        waiters = if rest == [], do: Map.delete(s.waiters, key), else: %{s.waiters | key => rest}
+        {:noreply, %{s | waiters: waiters}}
+    end
+  end
+
+  # Each waiter on a turn free now is answered. A turn that frees by its `until`, which no
+  # write marks, gets one check at that time.
+  defp wake(%{waiters: waiters} = s) when map_size(waiters) == 0, do: s
+
+  defp wake(s) do
+    Enum.reduce(s.waiters, s, fn {key, waiting}, s ->
+      case blocker(s, key) do
+        nil ->
+          for {from, timer} <- waiting do
+            Process.cancel_timer(timer)
+            GenServer.reply(from, {:ok, :free})
+          end
+
+          %{s | waiters: Map.delete(s.waiters, key), checks: Map.delete(s.checks, key)}
+
+        row ->
+          check_at(s, key, held_until(row))
+      end
+    end)
+  end
+
+  defp check_at(s, key, until) do
+    if is_integer(until) and Map.get(s.checks, key) != until do
+      Process.send_after(self(), {:await_check, key}, max(until - now(), 0) + 1)
+      %{s | checks: Map.put(s.checks, key, until)}
+    else
+      s
+    end
+  end
+
+  # What keeps `key`'s turn from a take, or nil: its own row held, or a removal of a copy of its
+  # project on the host (F-667, Evict.tla's TakeGuard), whose push may seed from that copy.
+  defp blocker(s, key) do
+    row = Table.get(s.db, key)
+
+    if free?(row),
+      do: Enum.find(siblings(s.db, key), &(&1.holder == @removal and not free?(&1))),
+      else: row
   end
 
   # As at a restart, for this run alone: nothing of a turn taken or synced is on the host; a
