@@ -1923,14 +1923,16 @@ defmodule CodingAgentFramework.Intake do
 
   # Until F-808 owes a decision, one that meets the busy store is dropped, and the hold's
   # deadline answers: said once per decision, since a window may skip the store's own log.
-  # Never the decision's text or the call's input.
+  # Never the decision's text or the call's input. The callback's process ends once it has
+  # answered, so it is no longer watched: its normal end would pass the hold at once, with a
+  # row that says passed for no reason.
   defp dropped(state, id, hold) do
     Logger.warning(
       "Intake: a decision for #{@events[hold.kind]} of session #{hold.session} (row #{id}) " <>
         "was not written: the store is busy, and the decision is dropped"
     )
 
-    state
+    put_in(state.holds[id], unwatch(hold))
   end
 
   # An allow once's grant (F-660, `BlockedCall.tla`). Its key names the call as the denial's
