@@ -303,16 +303,36 @@ defmodule CodingAgentFramework.Screen do
   @spec switch_to(t, String.t()) ::
           {:ok, String.t()} | {:refused, {:model_switch, String.t() | nil} | :no_dialog}
   def switch_to(%{state: :dialog, kind: :model_switch} = screen, model) do
-    with [yes | _] <- screen.options,
-         true <- screen.selected == yes,
-         [_, name] <- Regex.run(~r/\AYes, switch to (.+)\z/u, yes) do
-      if names_model?(name, model), do: {:ok, name}, else: {:refused, {:model_switch, name}}
-    else
-      _ -> {:refused, {:model_switch, nil}}
+    name = switch_name(screen)
+
+    cond do
+      name == nil or screen.selected != hd(screen.options) -> {:refused, {:model_switch, name}}
+      names_model?(name, model) -> {:ok, name}
+      true -> {:refused, {:model_switch, name}}
     end
   end
 
   def switch_to(_screen, _model), do: {:refused, :no_dialog}
+
+  @doc """
+  The model a `:model_switch` dialog's Yes, its first option, names as Claude Code shows it, or
+  nil for any other screen or a first option that is not "Yes, switch to <name>".
+
+      iex> CodingAgentFramework.Screen.switch_name(%{state: :dialog, kind: :model_switch,
+      ...>   options: ["Yes, switch to Haiku 5.5", "No, go back"], selected: "No, go back"})
+      "Haiku 5.5"
+      iex> CodingAgentFramework.Screen.switch_name(%{state: :idle})
+      nil
+  """
+  @spec switch_name(t | map) :: String.t() | nil
+  def switch_name(%{state: :dialog, kind: :model_switch, options: [yes | _]}) do
+    case Regex.run(~r/\AYes, switch to (.+)\z/u, yes) do
+      [_, name] -> name
+      nil -> nil
+    end
+  end
+
+  def switch_name(_screen), do: nil
 
   defp names_model?(name, model) do
     shown = "-" <> (name |> String.downcase() |> String.replace(~r/[\s.]+/u, "-")) <> "-"

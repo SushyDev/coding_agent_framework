@@ -101,6 +101,12 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     # The last block is the line, not a usable box's turn: the login is not fixed (F-563).
     "login-expired-again" => %{state: :logged_out, reason: :expired},
     "usage-limit-five-hour-past" => %{state: :usage_limit_wait, at: nil},
+    "model-switch" => %{
+      state: :dialog,
+      kind: :model_switch,
+      options: ["Yes, switch to Haiku 5.5", "No, go back"],
+      selected: "Yes, switch to Haiku 5.5"
+    },
     "usage-limit-menu" => %{
       state: :dialog,
       kind: :usage_limit_menu,
@@ -289,5 +295,26 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
 
     assert {:ok, %{result: "Reloaded: 1 plugin"}} =
              Screen.result(capture, @release, "/reload-plugins")
+  end
+
+  # F-796: the dialog is 2.1.354's alone, and a `/model`'s result is known by the command's
+  # first word, with the no-break space 2.1.354 draws after the mark.
+  test "the switch dialog and the /model result line" do
+    refute match?(
+             {:ok, %{kind: :model_switch}},
+             Screen.read(fixture("model-switch.txt"), "2.1.322")
+           )
+
+    rule = String.duplicate("─", 20)
+    line = "  ⎿  Set model to Haiku 5.5 and saved as your default for new sessions"
+    capture = "❯ /model haiku\n#{line}\n#{rule}\n❯ \n#{rule}\n"
+
+    assert {:ok, %{result: "Set model to Haiku 5.5" <> _}} =
+             Screen.result(capture, @release, "/model haiku")
+
+    assert {:ok, %{result: nil}} = Screen.result(capture, @release, "/model opus")
+
+    assert {:refused, {:unknown_command, "/model haiku"}} =
+             Screen.result(capture, "2.1.322", "/model haiku")
   end
 end

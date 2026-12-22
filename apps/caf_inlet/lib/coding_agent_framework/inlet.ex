@@ -100,7 +100,8 @@ defmodule CodingAgentFramework.Inlet do
   # How long a typed command's result line may take to be drawn: not measured (F-233's new-1).
   @result 10_000
   # How long after a `/model`'s Enter its "Switch model?" dialog may take to be drawn (F-796):
-  # MEASURE.
+  # 60 ms measured once on the CLI tier, so 5 s is over 80 times it, for a loaded host. A
+  # `/model` that switches at once ends the look sooner, at its result line.
   @press 5_000
   # Between two captures while the box is drawn; only spaces the reads.
   @look 20
@@ -150,7 +151,7 @@ defmodule CodingAgentFramework.Inlet do
   it settles, its read before Enter and the read that it left. A caller adds it to its bound.
 
       iex> CodingAgentFramework.Inlet.switch_press(2_000)
-      12000
+      11000
   """
   @spec switch_press(pos_integer) :: pos_integer
   def switch_press(see), do: @press + @settle + 2 * see + @reply
@@ -548,6 +549,24 @@ defmodule CodingAgentFramework.Inlet do
           {:ok, Screen.t()} | {:refused, term} | {:unknown, term}
   def look(inlet, session, release, opts \\ []),
     do: call(inlet, {:look, session, release}, 0, opts)
+
+  @doc """
+  Whether `session`'s screen shows the "Switch model?" dialog now (F-796), by one `look/4`:
+  `{:shown, name}` with the model its Yes names (`Screen.switch_name/1`, nil when it names
+  none), else `:none`, a failed look included. For a caller that ends a switch unknown and says
+  why: a dialog still up is not a plain missing read-back.
+  """
+  @spec switch_shown(GenServer.server(), String.t(), String.t() | nil, keyword) ::
+          {:shown, String.t() | nil} | :none
+  def switch_shown(inlet, session, release, opts \\ []) do
+    case look(inlet, session, release, opts) do
+      {:ok, %{state: :dialog, kind: :model_switch} = screen} ->
+        {:shown, Screen.switch_name(screen)}
+
+      _other ->
+        :none
+    end
+  end
 
   defp call(inlet, request, see, opts) do
     timeout = Keyword.get(opts, :timeout, @timeout)

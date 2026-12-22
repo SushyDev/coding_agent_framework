@@ -215,6 +215,9 @@ defmodule CodingAgentFramework.Mailbox do
   @tool_context_bound 10_000
   # The Inlet's typed write: its reads, the keys, and the box seen before the Enter.
   @inlet 10_000
+  # A switch's write: the typed write, then a `/model`'s look for its "Switch model?" dialog
+  # and the press (F-796).
+  @switch_inlet @inlet + Inlet.switch_press(Inlet.see())
   # How long a row the Inlet refused waits for a waiter (F-240): long enough for a person's turn
   # under way to end and start one. Not measured.
   @wait_bound 600_000
@@ -1004,7 +1007,16 @@ defmodule CodingAgentFramework.Mailbox do
      `claude-opus-4-5`), within `read_back:` ms (10 000): then `Sessions.switched/5` writes the
      row, the word to `model` and that reading's `model.id` to `model_id` (F-357), and the
      answer is `{:ok, %{model: model}}`. Past it, `{:unknown, :no_read_back}`, the
-     row unchanged: the command went in, and no draw since named it.
+     row unchanged: the command went in, and no draw since named it; or, when the screen then
+     shows 2.1.354's "Switch model?" dialog, `{:unknown, {:model_switch_shown, name}}` with
+     the model it names (F-796).
+
+  On 2.1.354 a `/model` into a session whose prompt cache is warm switches only on the "Switch
+  model?" dialog's Yes. `Inlet.command/4` presses it in the keys' own step when it names
+  `model`, and the read-back above follows as for any switch. A dialog naming another model is
+  never pressed: `{:unknown, {:model_switch, name}}`, the row unchanged. Either release saves a
+  switch as the account's default for new sessions ("Set model to … and saved as your
+  default"), in the config directory every session of the account shares.
 
   The bounds are the instance's (`switch_wait:`, `switch_read_back:`, `switch_fresh:`); options
   `wait:`, `read_back:` and `fresh:` (ms) set them for one call, and `timeout:` the call's own (by
@@ -1045,7 +1057,10 @@ defmodule CodingAgentFramework.Mailbox do
   defp switch(mailbox, name, change, opts) do
     with {:ok, bounds} <- call(mailbox, :switch_bounds, []) do
       bounds = Map.merge(bounds, Map.new(Keyword.take(opts, [:wait, :read_back, :fresh])))
-      timeout = Keyword.get(opts, :timeout, bounds.wait + bounds.read_back + @inlet + 4 * @step)
+
+      timeout =
+        Keyword.get(opts, :timeout, bounds.wait + bounds.read_back + @switch_inlet + 5 * @step)
+
       call(mailbox, {:switch, name, change, bounds}, timeout: timeout)
     end
   end
@@ -3673,7 +3688,7 @@ defmodule CodingAgentFramework.Mailbox do
       :typable ->
         with {:ok, line} when line != nil <- line_now(reads, row) do
           case switch_keys(reads, row, change) do
-            {:ok, :sent} ->
+            {:ok, how} when how in [:sent, :pressed] ->
               read_back(reads, row, change, line.line_digest, now() + bounds.read_back)
 
             {:refused, {kind, _}} when kind in [:turn, :screen] ->
@@ -3703,7 +3718,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp switch_keys(reads, row, change) do
     text = switch_text(change)
     turn = fn -> turn_now(reads, row.name, row.pid) end
-    opts = [release: row.release, turn: turn, timeout: @inlet]
+    opts = [release: row.release, turn: turn, timeout: @switch_inlet]
     Inlet.command(reads.typed.inlet, row.name, text, opts)
   end
 
@@ -3757,9 +3772,18 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
+  # Past the read-back's bound, the screen is looked at once: a "Switch model?" dialog still up
+  # is named with its model (F-796), so it does not read as a plain missing read-back.
+  defp unread_back(reads, row) do
+    case Inlet.switch_shown(reads.typed.inlet, row.name, row.release, timeout: @step) do
+      {:shown, name} -> {:unknown, {:model_switch_shown, name}}
+      :none -> {:unknown, :no_read_back}
+    end
+  end
+
   defp later(reads, row, change, before, deadline) do
     if now() >= deadline do
-      {:unknown, :no_read_back}
+      unread_back(reads, row)
     else
       receive do
       after
