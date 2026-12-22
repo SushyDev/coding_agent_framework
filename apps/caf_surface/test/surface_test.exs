@@ -1774,8 +1774,13 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.home, "caf.db"))
 
-    told =
-      for %{kind: "prompt", to_agent: "app-main"} = m <- Mailbox.Table.open_rows(mtable), do: m
+    # The inbox tells the parent after its cue, and a read no longer waits on the inbox (F-785).
+    {:ok, told} =
+      await(fn ->
+        rows = Mailbox.Table.open_rows(mtable)
+        told = for %{kind: "prompt", to_agent: "app-main"} = m <- rows, do: m
+        if told == [], do: {:not_yet, told}, else: {:ok, told}
+      end)
 
     assert [%{from_agent: ^name, text: "waiting on permission: Bash ls (prompt " <> _}] = told
 
