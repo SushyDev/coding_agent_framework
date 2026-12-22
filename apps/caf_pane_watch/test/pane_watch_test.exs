@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{PaneWatch, ScreenStandIn, Tmux}
+  alias CodingAgentFramework.{PaneWatch, Screen, ScreenStandIn, Tmux}
   alias CodingAgentFramework.PaneWatchTest.Probe
   alias CodingAgentFramework.Tmux.CLI
 
@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
     assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha")
     assert_receive %{agent: "alpha", state: :idle}
     assert {:ok, :unwatched} = PaneWatch.unwatch(ctx.watch, "alpha")
-    await(fn -> not Map.has_key?(PaneWatch.watched(ctx.watch), "alpha") end)
+    assert {:ok, _} = await(fn -> {:ok, PaneWatch.watched(ctx.watch)} end, &(&1 == %{}))
     flush_captures("alpha")
 
     assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "beta")
@@ -138,7 +138,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
     # The kill is the subscriber's alone, not this test's.
     Process.unlink(other)
     Process.exit(other, :kill)
-    await(fn -> PaneWatch.watched(ctx.watch) == %{} end)
+    assert {:ok, _} = await(fn -> {:ok, PaneWatch.watched(ctx.watch)} end, &(&1 == %{}))
   end
 
   # Told, with the slow subscriber beside: a full mailbox misses each event, and the reader
@@ -170,9 +170,19 @@ defmodule CodingAgentFramework.PaneWatchTest do
     assert_receive %{agent: "gone", state: :unreadable, why: "not_located", session: nil}
   end
 
+  # Answers once the stand-in drew its screen: a read before that is `unrecognized`, an event
+  # the test does not expect. A garbled pane is never read, so it is not waited for.
   defp open(ctx, name, args \\ [], opts \\ []) do
     script = ScreenStandIn.write!(ctx.dir, @release, stand_in_idle(), opts)
     {:ok, _} = Tmux.new_session(ctx.server, name, [script | args], size: {120, 40})
+    if !opts[:garbled], do: assert({:ok, _} = await(fn -> drawn(ctx.server, name) end))
+  end
+
+  defp drawn(server, name) do
+    with {:ok, panes} <- Tmux.list_panes(server),
+         pane when pane != nil <- Enum.find_value(panes, &(&1.tag == name && &1.pane)),
+         {:ok, %{text: text}} <- Tmux.capture(server, pane, name),
+         do: Screen.activity(text, @release)
   end
 
   defp escape(ctx, name) do
