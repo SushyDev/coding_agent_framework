@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Sonnet 5.6 · Claude Max
+ ▝▝   ▝▝   /work/repo
+
+
+❯ go mp
+
+  [delivery b6668285-c1cb-4cd6-bb84-ba5086a68574]
+
+● Ready.
+
+✻ Sautéed for 0s · done 3:43 PM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Switch model?
+  Your next response will be slower and use more tokens
+
+  This conversation is cached for the current model. Switching to Haiku 5.5 means the full history gets re-read.
+
+  ❯ 1. Yes, switch to Haiku 5.5
+    2. No, go back
+
+  enter to confirm · esc to cancel

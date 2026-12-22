@@ -119,11 +119,26 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           # line between them; 2.1.322 drew them three in, with blank lines.
           indent: 2,
           rule: "▔"
+        },
+        # F-796's capture: a `/model` into a session whose prompt cache is warm switches only
+        # on this dialog's Yes, its first option, "Yes, switch to <name>".
+        %{
+          kind: :model_switch,
+          title: "Switch model?",
+          footer: "enter to confirm · esc to cancel",
+          numbered: true,
+          indent: 2,
+          rule: "▔"
         }
       ],
       # Every 2.1.354 result line draws a space and a no-break space after the mark (F-774's
-      # new-5); the `/reload-plugins` result was not captured, so its pattern takes either.
-      commands: %{old.commands | "/reload-plugins" => ~r/\A  ⎿[ \x{a0}]+Reloaded\b/u},
+      # new-5); the `/reload-plugins` result was not captured, so its pattern takes either. A
+      # `/model`'s result: "Set model to <name> …" when it switched at once (F-796).
+      commands:
+        Map.merge(old.commands, %{
+          "/reload-plugins" => ~r/\A  ⎿[ \x{a0}]+Reloaded\b/u,
+          "/model" => ~r/\A  ⎿[ \x{a0}]+Set model to\b/u
+        }),
       # Measured in F-781 by the CLI tier (`cli_mcp_reconnect_test.exs`). Every line is `⎿`, a
       # space and a no-break space, then the text. A reconnect by name names its server; `all`
       # names none and counts only the servers it tried, those not connected.

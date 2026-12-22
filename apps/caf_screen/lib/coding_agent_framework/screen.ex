@@ -169,8 +169,11 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  # A command with arguments (`/model haiku`) is known by its first word.
   defp command(reading, command) do
-    case Map.fetch(Map.get(reading, :commands, %{}), command) do
+    [word | _] = String.split(command, " ", parts: 2)
+
+    case Map.fetch(Map.get(reading, :commands, %{}), word) do
       {:ok, c} -> {:ok, c}
       :error -> {:refused, {:unknown_command, command}}
     end
@@ -278,6 +281,43 @@ defmodule CodingAgentFramework.Screen do
     else
       _ -> nil
     end
+  end
+
+  @doc ~S"""
+  Whether a `:model_switch` dialog, with its Yes selected, switches to `model`, a word a
+  `/model` takes: an alias (`haiku`) or a model id (`claude-haiku-5-5`). The dialog names the
+  model as Claude Code shows it ("Haiku 5.5"); that name, in lower case with its spaces and dots
+  as dashes (`haiku-5-5`), names `model` when one of the two is a run of the other's
+  dash-separated parts. Any other dialog, a Yes not selected, or a name that does not map to
+  `model` is refused, naming what was shown: such a dialog is never pressed (F-796).
+
+      iex> screen = %{state: :dialog, kind: :model_switch,
+      ...>   options: ["Yes, switch to Haiku 5.5", "No, go back"], selected: "Yes, switch to Haiku 5.5"}
+      iex> CodingAgentFramework.Screen.switch_to(screen, "claude-haiku-5-5")
+      {:ok, "Haiku 5.5"}
+      iex> CodingAgentFramework.Screen.switch_to(screen, "haiku")
+      {:ok, "Haiku 5.5"}
+      iex> CodingAgentFramework.Screen.switch_to(screen, "opus")
+      {:refused, {:model_switch, "Haiku 5.5"}}
+  """
+  @spec switch_to(t, String.t()) ::
+          {:ok, String.t()} | {:refused, {:model_switch, String.t() | nil} | :no_dialog}
+  def switch_to(%{state: :dialog, kind: :model_switch} = screen, model) do
+    with [yes | _] <- screen.options,
+         true <- screen.selected == yes,
+         [_, name] <- Regex.run(~r/\AYes, switch to (.+)\z/u, yes) do
+      if names_model?(name, model), do: {:ok, name}, else: {:refused, {:model_switch, name}}
+    else
+      _ -> {:refused, {:model_switch, nil}}
+    end
+  end
+
+  def switch_to(_screen, _model), do: {:refused, :no_dialog}
+
+  defp names_model?(name, model) do
+    shown = "-" <> (name |> String.downcase() |> String.replace(~r/[\s.]+/u, "-")) <> "-"
+    asked = "-" <> String.downcase(model) <> "-"
+    String.contains?(asked, shown) or String.contains?(shown, asked)
   end
 
   @doc """

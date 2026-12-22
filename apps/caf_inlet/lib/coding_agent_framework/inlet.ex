@@ -99,6 +99,9 @@ defmodule CodingAgentFramework.Inlet do
   @settle 1_000
   # How long a typed command's result line may take to be drawn: not measured (F-233's new-1).
   @result 10_000
+  # How long after a `/model`'s Enter its "Switch model?" dialog may take to be drawn (F-796):
+  # MEASURE.
+  @press 5_000
   # Between two captures while the box is drawn; only spaces the reads.
   @look 20
   # The prompt, its space, and two columns to spare.
@@ -140,6 +143,17 @@ defmodule CodingAgentFramework.Inlet do
   """
   @spec settle() :: pos_integer
   def settle, do: @settle
+
+  @doc """
+  The most a `command/4` of `/model` adds after its Enter, by an `Inlet` whose `see:` is `see`
+  ms, with the default `press:`: the look for the "Switch model?" dialog, the dialog read until
+  it settles, its read before Enter and the read that it left. A caller adds it to its bound.
+
+      iex> CodingAgentFramework.Inlet.switch_press(2_000)
+      12000
+  """
+  @spec switch_press(pos_integer) :: pos_integer
+  def switch_press(see), do: @press + @settle + 2 * see + @reply
 
   @doc """
   The bound of one `choose/5` by an `Inlet` whose `see:` is `see` ms, on a tmux server whose
@@ -454,6 +468,17 @@ defmodule CodingAgentFramework.Inlet do
   once something may have been typed (`{:not_seen, reading}`, `Tmux`'s). An unknown command is
   never typed again here.
 
+  `/model <m>`, on a release whose reading knows its result (2.1.354), may draw the "Switch
+  model?" dialog instead of switching (F-796, `Reload.tla`'s Press). In the same turn of the
+  queue, after the Enter, the screen is read for `press:` ms (5 000): the dialog, settled as
+  `choose/5` settles one, with Yes selected and naming `m` (`Screen.switch_to/2`), gets one
+  Enter, and the answer is `{:ok, :pressed}` once it has left. A dialog naming another model,
+  or a name that does not map to `m`, is never pressed: `{:unknown, {:model_switch, name}}`.
+  The command's own result line ("Set model to …"), or no dialog within `press:`, answers
+  `{:ok, :sent}`. Either way the caller reads the switch back: a press is not a switch. A
+  person who answers the dialog between the last read and the Enter gets that Enter in an empty
+  box, which does nothing.
+
       iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
       iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
@@ -467,9 +492,8 @@ defmodule CodingAgentFramework.Inlet do
     checks = {Keyword.fetch!(opts, :release), Keyword.fetch!(opts, :turn)}
 
     if String.starts_with?(text, "/") and not (text =~ ~r/[[:cntrl:]]/) do
-      with {:ok, _before} <-
-             call(inlet, {:slash, session, text, checks}, Keyword.get(opts, :see, @see), opts),
-           do: {:ok, :sent}
+      request = {:slash, session, text, checks, Keyword.get(opts, :press, @press)}
+      call(inlet, request, Keyword.get(opts, :see, @see), opts)
     else
       {:refused, {:bad_command, text}}
     end
@@ -794,8 +818,15 @@ defmodule CodingAgentFramework.Inlet do
   defp act({:reconnect, session, server, checks}, see, tmux),
     do: typed_command(session, reconnect_text(server), checks, see, tmux, {:reconnect, server})
 
-  defp act({:slash, session, text, checks}, see, tmux),
-    do: typed_command(session, text, checks, see, tmux, nil)
+  defp act({:slash, session, text, {release, _turn} = checks, press}, see, tmux) do
+    model = switch_model(text, release)
+
+    with {:ok, before} <- typed_command(session, text, checks, see, tmux, model && text) do
+      if model,
+        do: asked(tmux, session, {release, text, model, before}, see, now() + press),
+        else: {:ok, :sent}
+    end
+  end
 
   defp act({:result, session, release, reader}, _see, tmux) do
     with {:ok, pane} <- pane(tmux, session),
@@ -1119,6 +1150,77 @@ defmodule CodingAgentFramework.Inlet do
     case Tmux.write(tmux, pane, session, {:keys, ["Enter"]}) do
       {:ok, :sent} -> {:ok, :sent}
       {_, reason} -> {:unknown, {:enter, reason}}
+    end
+  end
+
+  # The model a `/model <m>` asks for, on a release whose reading knows its result line; else
+  # nil, and the command is typed as any other.
+  defp switch_model(text, release) do
+    with ["/model", model] <- String.split(text, " ", trim: true),
+         {:ok, %{commands: %{"/model" => _}}} <- Screen.reading(release) do
+      model
+    else
+      _ -> nil
+    end
+  end
+
+  # After a `/model`'s Enter, in the same turn of the queue: its dialog pressed, its result
+  # line, or nothing by `deadline`. Each answer is after the Enter, so no refusal is left.
+  defp asked(tmux, session, {release, text, _model, before} = switch, see, deadline) do
+    with {:ok, pane} <- pane(tmux, session),
+         {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
+      case Screen.read(screen, release) do
+        {:ok, %{state: :dialog, kind: :model_switch} = dialog} ->
+          press_switch(tmux, pane, session, switch, dialog, see)
+
+        _other ->
+          if switched?(screen, release, text, before),
+            do: {:ok, :sent},
+            else: ask_later(tmux, session, switch, see, deadline)
+      end
+    else
+      _capture -> ask_later(tmux, session, switch, see, deadline)
+    end
+  end
+
+  defp ask_later(tmux, session, switch, see, deadline) do
+    if now() >= deadline do
+      {:ok, :sent}
+    else
+      receive do
+      after
+        @look -> asked(tmux, session, switch, see, deadline)
+      end
+    end
+  end
+
+  defp switched?(screen, release, text, before) do
+    match?(
+      {:ok, %{result: line, above: above}} when is_binary(line) and above != before,
+      Screen.result(screen, release, text)
+    )
+  end
+
+  # The dialog settled, then read again just before the one Enter: Yes selected, naming the
+  # model asked for (`Reload.tla`'s Press).
+  defp press_switch(tmux, pane, session, {release, _text, model, _before}, dialog, see) do
+    with {:ok, _name} <- switch_to(dialog, model),
+         {:ok, screen} <- settled(tmux, pane, session, release, :model_switch, dialog, see),
+         {:ok, _name} <- switch_to(screen, model),
+         {:ok, :sent} <- enter(tmux, pane, session),
+         {:ok, :sent} <- left(tmux, pane, session, release, :model_switch, now() + see) do
+      {:ok, :pressed}
+    else
+      {:refused, why} -> {:unknown, {:press, why}}
+      unknown -> unknown
+    end
+  end
+
+  defp switch_to(screen, model) do
+    case Screen.switch_to(screen, model) do
+      {:ok, name} -> {:ok, name}
+      {:refused, {:model_switch, _name} = why} -> {:unknown, why}
+      {:refused, why} -> {:unknown, {:press, why}}
     end
   end
 end
