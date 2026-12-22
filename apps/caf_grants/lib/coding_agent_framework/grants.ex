@@ -298,9 +298,9 @@ defmodule CodingAgentFramework.Grants do
 
   @doc """
   May `caller` restart, stop or send to a service `owner` owns? As the owner, its parent, or the
-  operator.
+  operator. A service with no owner (`nil`) is fixed by the operator alone.
   """
-  @spec may_fix_service?(t, String.t(), String.t()) :: answer
+  @spec may_fix_service?(t, String.t(), String.t() | nil) :: answer
   def may_fix_service?(grants, caller, owner) do
     check(grants, [caller, owner], fn tree ->
       if caller == owner or child?(tree, owner, caller) or operator?(tree, caller),

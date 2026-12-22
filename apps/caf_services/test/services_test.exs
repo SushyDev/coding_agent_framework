@@ -298,7 +298,10 @@ defmodule CodingAgentFramework.ServicesTest do
        c do
     assert {:ok, _} = start(c, "web-a", "db", "box")
     orphan(c, "db")
-    assert {:refused, {:unknown_agent, nil}} = Services.restart(c.services, "web-main", "db")
+
+    assert {:refused, :service_fixed_by_owner_or_parent} =
+             Services.restart(c.services, "web-main", "db")
+
     assert {:ok, %{state: "running"}} = settled(c, "db", &(&1.owner == "web-main"))
 
     assert {:ok, %{state: "running", owner: "web-main", restarts: 1, pid: pid}} =

@@ -119,6 +119,17 @@ defmodule CodingAgentFramework.GrantsTest do
     end
   end
 
+  # A service with no owner waits for its project's main session (F-752): until then only the
+  # operator fixes it.
+  test "ServiceFixedByOwnerOrParent: the operator alone fixes a service with no owner" do
+    tree = fn -> [%{name: "a-main", project: "a", parent: nil}] end
+    grants = Grants.new(tree, operator: "op")
+    assert :ok = Grants.may_fix_service?(grants, "op", nil)
+
+    assert {:refused, :service_fixed_by_owner_or_parent} =
+             Grants.may_fix_service?(grants, "a-main", nil)
+  end
+
   property "HandedAlongEdge: the owner hands a service to its parent or a child" do
     check all tree <- tree_gen() do
       places = places(tree)
