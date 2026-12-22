@@ -81,8 +81,8 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     keys =
       keys ++
-        ~w(prompts mains absent_mains limits stuck_backgrounds hooks_silent interventions)a ++
-        ~w(records mcp mcp_http ends refusals pane_watch)a
+        ~w(prompts prompts_reader mains absent_mains limits stuck_backgrounds hooks_silent)a ++
+        ~w(interventions records mcp mcp_http ends refusals pane_watch)a
 
     # A part per records repo the config declares (F-492).
     keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
