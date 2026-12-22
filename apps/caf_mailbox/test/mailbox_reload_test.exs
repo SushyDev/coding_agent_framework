@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.MailboxReloadTest do
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000,
+      take_bound: scaled(1_000),
       home: ctx.dir
     ]
 

@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
       intake: start_supervised!(NoWaiter),
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000
+      take_bound: scaled(1_000)
     ]
 
     {:ok, mtable} = Table.open(db)
