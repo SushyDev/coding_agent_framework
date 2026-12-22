@@ -161,15 +161,10 @@ defmodule CodingAgentFramework.Screen do
   def result(capture, release, command) when is_binary(capture) do
     with {:ok, reading} <- reading(release),
          {:ok, pattern} <- command(reading, command),
-         {:ok, %{state: :idle, box: :empty}} <- read(capture, release) do
-      # An idle box sits between two rules, so both splits find one.
-      {:ok, lines, _} = lines(capture, reading)
-      {:ok, above, _} = split_at_last_rule(lines)
-      {:ok, before, _} = split_at_last_rule(above, &upper?(&1, reading))
-      {:ok, %{result: command_result(before, command, pattern), above: before}}
+         {:ok, line, above} <- under_echo(capture, release, reading, command) do
+      {:ok, %{result: line && command_result(line, pattern), above: above}}
     else
       :no_reading -> {:refused, {:unknown_release, release}}
-      {:ok, screen} -> {:refused, {:screen, screen}}
       other -> other
     end
   end
@@ -181,8 +176,94 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  # The line under the last echoed prompt, when that prompt is `typed` and the line is a result.
-  defp command_result(before, typed, pattern) do
+  defp command_result(line, pattern) do
+    if Regex.match?(pattern, line),
+      do: line |> String.trim_leading() |> String.replace_prefix("⎿", "") |> String.trim_leading()
+  end
+
+  @doc ~S"""
+  What `capture` shows of `/mcp reconnect <server>` typed (F-781), `server` a name or `:all`.
+  As `result/3`, only an idle screen with an empty box is read, and only the first line under
+  the last echoed prompt, when that prompt is this command. `result` is:
+
+    * by name, `{:reconnected, name}`, `{:failed, name}` or `{:no_server, name}`, only when the
+      line names `server`, so the line of a reconnect of another server is never this one's;
+    * for `:all`, `:reconnected` when every server it tried came back, `{:failed, connected,
+      of}` when some did not (the line gives counts and names none), or `:none_needed`;
+    * `{:line, line}` for a line the release's wording does not know, or that names another
+      server: never a guess;
+    * nil while no line is under the echo.
+
+  `above` is as `result/3`'s. Refused `{:unknown_command, "/mcp reconnect"}` for a release
+  whose reading has no `mcp_reconnect` wording, and as `result/3`.
+
+      iex> rule = String.duplicate("─", 20)
+      iex> line = "  ⎿ \u00a0Reconnected to slow"
+      iex> capture = "❯ /mcp reconnect slow\n#{line}\n#{rule}\n❯\u00a0\n#{rule}\n"
+      iex> {:ok, %{result: result}} = CodingAgentFramework.Screen.reconnect(capture, "2.1.354", "slow")
+      iex> result
+      {:reconnected, "slow"}
+      iex> CodingAgentFramework.Screen.reconnect(capture, "2.1.322", "slow")
+      {:refused, {:unknown_command, "/mcp reconnect"}}
+  """
+  @spec reconnect(String.t(), String.t(), String.t() | :all) ::
+          {:ok, %{result: term, above: [String.t()]}}
+          | {:refused, term}
+          | {:unknown, {:unrecognized, String.t()}}
+  def reconnect(capture, release, server) when is_binary(capture) do
+    typed = "/mcp reconnect " <> if(server == :all, do: "all", else: server)
+
+    with {:ok, reading} <- reading(release),
+         {:ok, wording} <- reconnect_wording(reading),
+         {:ok, line, above} <- under_echo(capture, release, reading, typed) do
+      {:ok, %{result: line && reconnect_result(line, wording, server), above: above}}
+    else
+      :no_reading -> {:refused, {:unknown_release, release}}
+      other -> other
+    end
+  end
+
+  defp reconnect_wording(reading) do
+    case Map.fetch(reading, :mcp_reconnect) do
+      {:ok, wording} -> {:ok, wording}
+      :error -> {:refused, {:unknown_command, "/mcp reconnect"}}
+    end
+  end
+
+  defp reconnect_result(line, wording, :all) do
+    case Regex.named_captures(wording.counts, line) do
+      %{"connected" => n, "of" => of} when n == of -> :reconnected
+      %{"connected" => n, "of" => of} -> {:failed, String.to_integer(n), String.to_integer(of)}
+      nil -> if Regex.match?(wording.none_needed, line), do: :none_needed, else: {:line, line}
+    end
+  end
+
+  defp reconnect_result(line, wording, server) do
+    Enum.find_value(wording.server, {:line, line}, fn {outcome, pattern} ->
+      if Regex.named_captures(pattern, line) == %{"server" => server}, do: {outcome, server}
+    end)
+  end
+
+  # The first line under the last echoed prompt of an idle screen with an empty box, when that
+  # prompt is `typed` and the line is not blank, else nil; and the lines above the box.
+  defp under_echo(capture, release, reading, typed) do
+    case read(capture, release) do
+      {:ok, %{state: :idle, box: :empty}} ->
+        # An idle box sits between two rules, so both splits find one.
+        {:ok, lines, _} = lines(capture, reading)
+        {:ok, above, _} = split_at_last_rule(lines)
+        {:ok, before, _} = split_at_last_rule(above, &upper?(&1, reading))
+        {:ok, echoed(before, typed), before}
+
+      {:ok, screen} ->
+        {:refused, {:screen, screen}}
+
+      other ->
+        other
+    end
+  end
+
+  defp echoed(before, typed) do
     at =
       before
       |> Enum.with_index()
@@ -192,8 +273,8 @@ defmodule CodingAgentFramework.Screen do
     with {echo, i} <- at,
          true <- echo == "❯ " <> typed,
          line when is_binary(line) <- Enum.at(before, i + 1),
-         true <- Regex.match?(pattern, line) do
-      line |> String.trim_leading() |> String.replace_prefix("⎿", "") |> String.trim_leading()
+         false <- String.trim(line) == "" do
+      line
     else
       _ -> nil
     end

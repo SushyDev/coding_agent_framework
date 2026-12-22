@@ -37,6 +37,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
   off, 2.1.354 drew the limit's result line and an empty box; its footer is set in lower case
   as every captured dialog's is), a menu no rule names, the side panel, the countdown clock and
   the `/reload-plugins` result.
+
+  Measured on 2.1.354 only: the result lines of `/mcp reconnect` (F-781, `mcp_reconnect`).
   """
 
   @behaviour CodingAgentFramework.Screen.Reading
@@ -112,7 +114,20 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           indent: 3,
           rule: "▔"
         }
-      ]
+      ],
+      # Measured in F-781 by the CLI tier (`cli_mcp_reconnect_test.exs`). Every line is `⎿`, a
+      # space and a no-break space, then the text. A reconnect by name names its server; `all`
+      # names none and counts only the servers it tried, those not connected.
+      mcp_reconnect: %{
+        server: [
+          reconnected: ~r/\A  ⎿ \x{A0}Reconnected to (?<server>\S+)\z/u,
+          failed: ~r/\A  ⎿ \x{A0}Couldn't reconnect to (?<server>\S+)\z/u,
+          no_server: ~r/\A  ⎿ \x{A0}MCP server "(?<server>\S+)" not found\z/u
+        ],
+        none_needed: ~r/\A  ⎿ \x{A0}No MCP servers need reconnecting\z/u,
+        counts:
+          ~r/\A  ⎿ \x{A0}Reconnected (?<connected>\d+) of (?<of>\d+) MCP servers?(?: \(\d+ still not connected · run \/mcp to check\))?\z/u
+      }
     })
   end
 end

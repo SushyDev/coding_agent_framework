@@ -179,4 +179,79 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     old = File.read!(Path.expand("fixtures/2.1.322/ask-question.txt", __DIR__))
     refute match?({:ok, %{kind: :menu}}, Screen.read(old, @release))
   end
+
+  # F-781: the result lines of `/mcp reconnect` as the CLI tier measured them
+  # (`cli_mcp_reconnect_test.exs`): `⎿`, a space and a no-break space, then the text.
+  describe "reconnect/3" do
+    @rule String.duplicate("─", 40)
+
+    defp line(text), do: "  ⎿  " <> text
+
+    defp boxed(above), do: Enum.join(above ++ [@rule, "❯ ", @rule, ""], "\n")
+
+    defp reconnect(server, text) do
+      typed = if server == :all, do: "all", else: server
+
+      {:ok, %{result: result}} =
+        Screen.reconnect(boxed(["❯ /mcp reconnect #{typed}", line(text)]), @release, server)
+
+      result
+    end
+
+    test "each measured line reads as its outcome" do
+      assert reconnect("slow", "Reconnected to slow") == {:reconnected, "slow"}
+      assert reconnect("spare", "Couldn't reconnect to spare") == {:failed, "spare"}
+      assert reconnect("nosuch", ~s|MCP server "nosuch" not found|) == {:no_server, "nosuch"}
+      assert reconnect(:all, "No MCP servers need reconnecting") == :none_needed
+      assert reconnect(:all, "Reconnected 1 of 1 MCP server") == :reconnected
+
+      assert reconnect(
+               :all,
+               "Reconnected 1 of 3 MCP servers (2 still not connected · run /mcp to check)"
+             ) ==
+               {:failed, 1, 3}
+
+      assert reconnect(
+               :all,
+               "Reconnected 0 of 1 MCP server (1 still not connected · run /mcp to check)"
+             ) ==
+               {:failed, 0, 1}
+    end
+
+    test "a line that names another server, or that the wording does not know, is not a guess" do
+      assert reconnect("slow", "Reconnected to late") == {:line, line("Reconnected to late")}
+      assert reconnect(:all, "Reconnected to slow") == {:line, line("Reconnected to slow")}
+
+      assert reconnect("slow", "Reconnected 1 of 1 MCP server") ==
+               {:line, line("Reconnected 1 of 1 MCP server")}
+
+      assert reconnect(:all, "Reconnected some MCP servers") ==
+               {:line, line("Reconnected some MCP servers")}
+
+      # Two plain spaces, as 2.1.322 draws a result line: not 2.1.354's.
+      plain = boxed(["❯ /mcp reconnect all", "  ⎿  No MCP servers need reconnecting"])
+      assert {:ok, %{result: {:line, _}}} = Screen.reconnect(plain, @release, :all)
+    end
+
+    test "only the line under this command's own echo is read" do
+      done = ["❯ /mcp reconnect slow", line("Reconnected to slow")]
+      later = done ++ ["", "❯ /mcp reconnect all"]
+      assert {:ok, %{result: nil, above: ^later}} = Screen.reconnect(boxed(later), @release, :all)
+      assert {:ok, %{result: nil}} = Screen.reconnect(boxed(done), @release, "late")
+      blank = ["❯ /mcp reconnect all", "", line("No MCP servers need reconnecting")]
+      assert {:ok, %{result: nil}} = Screen.reconnect(boxed(blank), @release, :all)
+    end
+
+    test "a release with no measured wording, or a screen not idle with an empty box, is refused" do
+      capture = boxed(["❯ /mcp reconnect all", line("No MCP servers need reconnecting")])
+
+      assert Screen.reconnect(capture, "2.1.322", :all) ==
+               {:refused, {:unknown_command, "/mcp reconnect"}}
+
+      assert {:refused, {:screen, %{state: :running}}} =
+               Screen.reconnect(fixture("turn-running.txt"), @release, :all)
+
+      assert Screen.reconnect(capture, "0.0.1", :all) == {:refused, {:unknown_release, "0.0.1"}}
+    end
+  end
 end
