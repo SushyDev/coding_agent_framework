@@ -1356,25 +1356,36 @@ defmodule CodingAgentFramework.MCP do
         when written: term
   def answer(mcp, agent, tool, args, write) do
     tool = Renamed.tool(tool)
+    # The call is open, for a reconnect of `caf` (F-781d), from its row's write until its
+    # answer's write has returned, been refused or raised: then it closes, by this ref. The
+    # cast follows the call from this process, so it closes one MCP opened after a timeout
+    # here too, and it writes nothing, so a busy store cannot keep it open.
+    ref = make_ref()
 
-    case ask(mcp, {:called, agent, tool, JSON.encode!(logged(tool, args))}) do
-      {:ok, id, ctx, agent} ->
-        case later(mcp, ctx, agent, id, tool, acted(ctx, agent, id, tool, args)) do
-          # The worker wrote the row `later` before it handed this answer on (`Later.tla`).
-          {:early, fields} ->
-            write.({:ok, Map.merge(fields, %{call: id, outcome: :message})})
+    try do
+      case ask(mcp, {:called, ref, agent, tool, JSON.encode!(logged(tool, args))}) do
+        {:ok, id, ctx, agent} ->
+          case later(mcp, ctx, agent, id, tool, acted(ctx, agent, id, tool, args)) do
+            # The worker wrote the row `later` before it handed this answer on (`Later.tla`).
+            {:early, fields} ->
+              write.({:ok, Map.merge(fields, %{call: id, outcome: :message})})
 
-          outcome ->
-            {outcome, taken} = taken(outcome)
-            # The outcome stands whether or not its row is written; one left `called` reads `cut`.
-            ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome)))})
-            written = write.(outcome)
-            if taken, do: settle(ctx, taken, written)
-            written
-        end
+            outcome ->
+              {outcome, taken} = taken(outcome)
 
-      not_called ->
-        write.(not_called)
+              # The outcome stands whether or not its row is written; one left `called` reads
+              # `cut`.
+              ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome)))})
+              written = write.(outcome)
+              if taken, do: settle(ctx, taken, written)
+              written
+          end
+
+        not_called ->
+          write.(not_called)
+      end
+    after
+      GenServer.cast(mcp, {:closed, ref})
     end
   end
 
@@ -1709,20 +1720,22 @@ defmodule CodingAgentFramework.MCP do
 
   # F-781: the operator's reconnect of an MCP server of an interactive session, through
   # `Mailbox`, checked and held as a reload is. It claims no state and may be made again; the
-  # act is a row in `Acts` with the server it names, settled by its answer. `caf` itself is
-  # refused, with nothing claimed: its reconnect would cut the agent's calls open on it, and the
-  # check of those calls (`Reload.tla`'s `ReconnectRefused`) is not built.
+  # act is a row in `Acts` with the server it names, settled by its answer. A reconnect of `caf`
+  # by name cuts the agent's calls open on it, so the Inlet reads them in the step that would
+  # type it, and refuses while one is (F-781d, `Reload.tla`'s `ActKeys` and `ReconnectRefused`).
+  # `:all` needs no check: it tries only the servers not connected, and a call open on `caf`
+  # means `caf` is connected.
   defp act(ctx, caller, _id, "reconnect_mcp", %{"agent" => agent} = args) when is_binary(agent) do
     with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
          {:ok, server} <- reconnect_server(args),
-         true <- server != @server or {:refused, {:own_server, @server}},
          detail = %{
            "server" => if(server == :all, do: "all", else: server),
            "all" => server == :all
          },
          {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, "reconnect_mcp", detail: detail) do
       {mod, mailbox} = ctx.mailbox
-      outcome = mod.reconnect_mcp(mailbox, agent, server, [])
+      opts = if server == @server, do: [calls: fn -> open_calls(ctx.mcp, agent) end], else: []
+      outcome = mod.reconnect_mcp(mailbox, agent, server, opts)
       Acts.answered(ctx.acts, act, outcome)
       with {:ok, done} <- outcome, do: {:ok, Map.put(done, :act, act)}
     end
@@ -2106,6 +2119,15 @@ defmodule CodingAgentFramework.MCP do
     if Enum.any?(@tools, &(&1.name == tool)),
       do: {:refused, {:bad, :args}},
       else: {:refused, Renamed.refusal(tool)}
+  end
+
+  # Read in the Inlet's step, where the keys would go; a call answered or gone is not open.
+  defp open_calls(mcp, agent) do
+    case ask(mcp, {:open_calls, agent}) do
+      {:ok, []} -> :ok
+      {:ok, tools} -> {:refused, {:open_calls, tools}}
+      not_read -> not_read
+    end
   end
 
   # A reconnect names one server or asks for all, never both.
@@ -3322,7 +3344,11 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
+      # An act asks this process for the calls open now (F-781d).
+      ctx = Map.put(ctx, :mcp, self())
 
+      # `open`: each call open in this life of the node, by `answer/5`'s ref: its request
+      # process, monitored, so a process gone leaves no open call behind, whatever its row says.
       {:ok,
        %{
          db: db,
@@ -3330,7 +3356,8 @@ defmodule CodingAgentFramework.MCP do
          port: Keyword.fetch!(opts, :port),
          ctx: ctx,
          cut: [],
-         called: Table.last(db)
+         called: Table.last(db),
+         open: %{}
        }, {:continue, :later}}
     else
       {:error, reason} -> {:stop, {:mkdir, reason}}
@@ -3359,9 +3386,18 @@ defmodule CodingAgentFramework.MCP do
   @impl true
   def handle_info(:cut, s), do: {:noreply, cut(s)}
 
-  # Any other message is logged and kept out, as GenServer's default did before `:cut`.
+  # A call's request process is gone, its row maybe still `called`: the call is open no more
+  # (`Reload.tla`'s `CallAnswered`). Only a restart settles the row (`cut/1`).
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
+    open =
+      for {id, {_pid, r, _agent, _tool} = call} <- s.open, r != ref, into: %{}, do: {id, call}
+
+    {:noreply, %{s | open: open}}
+  end
+
+  # As `GenServer`'s own would, but without the message, which could hold a config's value.
   def handle_info(message, s) do
-    Logger.error("MCP received an unexpected message: #{inspect(message)}")
+    Logger.error("MCP got an unexpected message, a #{kind(message)}; it is dropped")
     {:noreply, s}
   end
 
@@ -3439,15 +3475,19 @@ defmodule CodingAgentFramework.MCP do
   defp handle_request({:who, _}, _from, s), do: {:reply, {:refused, :unknown_token}, s}
 
   # The operator's name is `Grants`', so its row names it as any agent's row names its agent.
-  defp handle_request({:called, :operator, tool, args}, from, s) do
+  defp handle_request({:called, ref, :operator, tool, args}, from, s) do
     case Grants.operator(s.ctx.grants) do
       nil -> {:reply, {:refused, :no_operator}, s}
-      name -> handle_call({:called, name, tool, args}, from, s)
+      name -> handle_call({:called, ref, name, tool, args}, from, s)
     end
   end
 
-  defp handle_request({:called, agent, tool, args}, _from, s),
-    do: {:reply, {:ok, Table.called(s.db, agent, tool, args), s.ctx, agent}, s}
+  # Opened only once its row is written: a busy store raises first, and the state is kept.
+  defp handle_request({:called, ref, agent, tool, args}, {pid, _tag}, s) do
+    id = Table.called(s.db, agent, tool, args)
+    open = Map.put(s.open, ref, {pid, Process.monitor(pid), agent, tool})
+    {:reply, {:ok, id, s.ctx, agent}, %{s | open: open}}
+  end
 
   defp handle_request({:answered, id, outcome}, _from, s),
     do: {:reply, Table.answered(s.db, id, outcome), s}
@@ -3455,6 +3495,31 @@ defmodule CodingAgentFramework.MCP do
   defp handle_request({:later, id, answer}, _from, s),
     do: {:reply, Table.later(s.db, id, answer), s}
 
+  # `alive?` too: a process gone whose `:DOWN` is not yet read holds no call open.
+  defp handle_request({:open_calls, agent}, _from, s) do
+    tools = for {_id, {pid, _ref, ^agent, tool}} <- s.open, Process.alive?(pid), do: tool
+    {:reply, {:ok, tools |> Enum.uniq() |> Enum.sort()}, s}
+  end
+
   defp handle_request(:calls, _from, s), do: {:reply, Table.calls(s.db), s}
   defp handle_request(:ctx, _from, s), do: {:reply, {:ok, s.ctx}, s}
+
+  # `answer/5`'s `after`: the call's answer is written to the agent, or will never be.
+  @impl true
+  def handle_cast({:closed, ref}, s) do
+    case Map.pop(s.open, ref) do
+      {{_pid, monitor, _agent, _tool}, open} ->
+        Process.demonitor(monitor, [:flush])
+        {:noreply, %{s | open: open}}
+
+      {nil, _open} ->
+        {:noreply, s}
+    end
+  end
+
+  defp kind(message)
+       when is_tuple(message) and tuple_size(message) > 0 and is_atom(elem(message, 0)),
+       do: "#{inspect(elem(message, 0))} tuple"
+
+  defp kind(_message), do: "term"
 end

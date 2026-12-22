@@ -178,14 +178,17 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     # Its reconnect of an MCP server (F-781) answers as the `Inlet` would, by the server.
-    def reconnect_mcp(test, agent, server, _opts) do
+    def reconnect_mcp(test, agent, server, opts) do
       send(test, {:reconnect_mcp, agent, server})
 
-      case server do
-        :all -> {:ok, %{done: :failed, connected: 1, of: 2}}
-        "nosuch" -> {:refused, {:no_server, "nosuch"}}
-        "late" -> {:unknown, {:line, "  ⎿  Reconnected to early"}}
-        name -> {:ok, %{done: :reconnected, server: name}}
+      # As the `Inlet`: a `calls:` check (F-781d) is read before anything would be typed.
+      with :ok <- if(calls = opts[:calls], do: calls.(), else: :ok) do
+        case server do
+          :all -> {:ok, %{done: :failed, connected: 1, of: 2}}
+          "nosuch" -> {:refused, {:no_server, "nosuch"}}
+          "late" -> {:unknown, {:line, "  ⎿  Reconnected to early"}}
+          name -> {:ok, %{done: :reconnected, server: name}}
+        end
       end
     end
 
@@ -961,9 +964,6 @@ defmodule CodingAgentFramework.MCPTest do
     assert_received {:mcp_servers, "app-main"}
     assert_received {:mcp_servers, "app-idle"}
 
-    # caf's own reconnect would cut its open calls: refused until their check is built.
-    assert {:refused, {:own_server, "caf"}} = Operator.reconnect_mcp(operator, "app-main", "caf")
-
     # A server named and all asked at once, or neither: nothing reaches the mailbox.
     for args <- [%{"server" => "docs", "all" => true}, %{}, %{"all" => false}] do
       assert {:refused, {:bad, :args}} =
@@ -971,6 +971,101 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     refute_received {:reconnect_mcp, _, _}
+  end
+
+  # F-781d: a reconnect of `caf` would cut the agent's calls open on it, so it is refused while
+  # one is. A row left `called` by a request process that is gone holds nothing open: a broken
+  # connection to `caf` is when a person presses it.
+  test "a reconnect of caf is refused while a call is open on it, not once its process is gone",
+       ctx do
+    operator = operating(ctx)
+    main = token(elem(MCP.issue(operator, "app-main"), 1))
+    hold = %{"to" => "app-fix", "text" => "hold"}
+
+    call = Task.async(fn -> tool(operator, main, "message", hold) end)
+    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, 5_000
+
+    assert {:refused, {:open_calls, ["message"]}} =
+             Operator.reconnect_mcp(operator, "app-main", "caf")
+
+    # Another server, and another agent's caf, are not held back by it.
+    assert {:ok, %{done: :reconnected}} = Operator.reconnect_mcp(operator, "app-main", "docs")
+    assert {:ok, %{done: :reconnected}} = Operator.reconnect_mcp(operator, "app-fix", "caf")
+
+    send(acting, :go)
+    assert Task.await(call) == %{"ok" => ["queued", 7]}
+
+    assert {:ok, %{done: :reconnected, server: "caf"}} =
+             Operator.reconnect_mcp(operator, "app-main", "caf")
+
+    # A request process killed in its act: its row stays `called` in this life of the node.
+    spawn(fn -> tool(operator, main, "message", hold) end)
+    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, 5_000
+    gone = Process.monitor(acting)
+    Process.exit(acting, :kill)
+    assert_receive {:DOWN, ^gone, :process, ^acting, :killed}, 5_000
+    assert [_] = for(%{tool: "message", state: "called"} = row <- MCP.calls(operator), do: row)
+
+    assert {:ok, %{done: :reconnected, server: "caf"}} =
+             Operator.reconnect_mcp(operator, "app-main", "caf")
+  end
+
+  # F-781d: a call stays open until its answer is written to the agent, not its row: the row is
+  # `answered` before the write. Its close makes no write, so a busy store does not keep it open.
+  # Each caller here stays alive after its call, so only the close can end it.
+  test "a call is open until its answer is written, and closes then with the store busy", ctx do
+    operator = operating(ctx)
+    test = self()
+    calls = fn -> for %{tool: "message", state: state} <- MCP.calls(operator), do: state end
+
+    writing = fn outcome ->
+      send(test, {:writing, self()})
+      receive(do: (:written -> {:ok, outcome}))
+    end
+
+    caller = staying(operator, %{"to" => "app-fix", "text" => "x"}, writing)
+    assert_receive {:writing, ^caller}, 5_000
+    assert calls.() == ["answered"]
+
+    assert {:refused, {:open_calls, ["message"]}} =
+             Operator.reconnect_mcp(operator, "app-main", "caf")
+
+    send(caller, :written)
+    assert_receive {:done, ^caller, {:ok, {:ok, {:queued, 7}}}}, 5_000
+
+    assert {:ok, %{done: :reconnected, server: "caf"}} =
+             Operator.reconnect_mcp(operator, "app-main", "caf")
+
+    # The row's `answered` meets a busy store, and the call closes all the same.
+    held = staying(operator, %{"to" => "app-fix", "text" => "hold"}, &{:ok, &1})
+    assert_receive {:message, ^held, "app-main", "app-fix", "hold"}, 5_000
+
+    {:ok, hold} =
+      CodingAgentFramework.Store.hold(Path.join(:sys.get_state(operator).dir, "mcp.db"))
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(held, :go)
+      assert_receive {:done, ^held, {:ok, {:ok, {:queued, 7}}}}, 15_000
+    end)
+
+    :ok = CodingAgentFramework.Store.let_go(hold)
+    assert calls.() == ["answered", "called"]
+    assert Process.alive?(caller) and Process.alive?(held)
+
+    assert {:ok, %{done: :reconnected, server: "caf"}} =
+             Operator.reconnect_mcp(operator, "app-main", "caf")
+
+    for pid <- [caller, held], do: send(pid, :stop)
+  end
+
+  # A caller of `app-main`'s `message` that tells the test its answer and lives on until told.
+  defp staying(mcp, args, write) do
+    test = self()
+
+    spawn(fn ->
+      send(test, {:done, self(), MCP.answer(mcp, "app-main", "message", args, write)})
+      receive(do: (:stop -> :ok))
+    end)
   end
 
   # F-357: the operator's switch is a row in `Acts` with no state, as a reload is, and the

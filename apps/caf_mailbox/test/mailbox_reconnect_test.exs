@@ -112,6 +112,58 @@ defmodule CodingAgentFramework.MailboxReconnectTest do
     assert ScreenStandIn.submitted(ctx.dir) == []
   end
 
+  # F-781d: `calls:` is read where the keys would go, so a refusal there types nothing.
+  test "a call check that refuses types nothing, and one that passes lets it be typed", ctx do
+    main(ctx, "2.1.354")
+    answers(ctx, "caf", "Reconnected to caf")
+    open = fn -> {:refused, {:open_calls, ["message"]}} end
+
+    assert {:refused, {:open_calls, ["message"]}} = reconnect(ctx, "caf", calls: open)
+    assert ScreenStandIn.submitted(ctx.dir) == []
+
+    assert {:ok, %{done: :reconnected, server: "caf"}} =
+             reconnect(ctx, "caf", calls: fn -> :ok end)
+
+    assert ScreenStandIn.submitted(ctx.dir) == ["/mcp reconnect caf"]
+  end
+
+  # An ask answers its id at once, and its answer comes as a message, which Mailbox types: no
+  # part of it goes over caf's connection, so a reconnect of caf between the two loses nothing.
+  test "an ask open across a reconnect of caf has its answer delivered after it", ctx do
+    main(ctx, "2.1.354")
+    answers(ctx, "caf", "Reconnected to caf")
+
+    question = %{
+      "header" => "Base",
+      "question" => "Which way?",
+      "multiSelect" => false,
+      "options" => [
+        %{"label" => "Rebase", "description" => "a straight history"},
+        %{"label" => "Merge", "description" => "keeps the merge commit"}
+      ]
+    }
+
+    assert {:ok, {:asked, ask, _push}} = Mailbox.ask(ctx.mailbox, "main", [question])
+    assert {:ok, %{done: :reconnected, server: "caf"}} = reconnect(ctx, "caf")
+    assert ScreenStandIn.submitted(ctx.dir) == ["/mcp reconnect caf"]
+
+    answer = [%{"labels" => ["Rebase"], "text" => ""}]
+    assert {:ok, {:queued, _}} = Mailbox.answer(ctx.mailbox, ask, answer)
+
+    assert {:ok, [_, line]} =
+             await(
+               fn ->
+                 case ScreenStandIn.submitted(ctx.dir) do
+                   [_, _] = lines -> {:ok, lines}
+                   lines -> lines
+                 end
+               end,
+               scaled(10_000)
+             )
+
+    assert line =~ "Rebase" and line =~ "[answer #{ask} "
+  end
+
   defp reconnect(ctx, server, opts \\ []),
     do: Mailbox.reconnect_mcp(ctx.mailbox, "main", server, opts)
 
