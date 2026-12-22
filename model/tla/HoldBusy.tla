@@ -69,7 +69,7 @@ VARIABLES
     owed,     \* in memory: r -> the row's writes not yet made, oldest first
     posting,  \* in memory: the tools' requests whose insert waits for the store
     asked,    \* in memory: the requests whose decision waits for its row to say deciding
-    denies,   \* ghost: the requests the decider denied
+    denies,   \* ghost: the requests the decider denied while open (a later deny is dropped)
     busy,     \* another connection holds the store's write lock
     busies    \* how many times it did
 
@@ -115,7 +115,7 @@ Held(r) ==
 \* A decision meant for r, which it names.
 Asked(r, v) ==
     /\ Known(r) = "held" /\ r \notin asked
-    /\ denies' = IF v = "deny" THEN denies \cup {r} ELSE denies
+    /\ denies' = IF v = "deny" /\ conn[r] THEN denies \cup {r} ELSE denies
     /\ \/ Free(r) /\ H!Asked(r, r) /\ UNCHANGED <<owed, posting, asked, busy, busies>>
        \/ /\ ~Free(r) /\ Owes
           /\ asked' = asked \cup {r}
@@ -239,7 +239,8 @@ DecisionHadRow ==
     \A r \in Reqs \ denies : out[r] # <<>> /\ out[r][1] = "decision" =>
                                  row[r] \in {"deciding", "answered", "unknown"}
 
-\* A deny reaches its request as the deny, or not at all (a cut), never as an empty response.
+\* A deny given to an open request reaches it as the deny, or not at all (a cut), never as an
+\* empty response. One given after a cut, to a row still held, is Hold.tla's late decision.
 DenyKept == \A r \in denies : \A i \in 1..Len(out[r]) : out[r][i] = "decision"
 
 \* A tool's request is passed only by its decider, which saw its row held: a busy store never
