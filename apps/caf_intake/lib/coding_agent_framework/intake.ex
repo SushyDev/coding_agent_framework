@@ -202,6 +202,15 @@ defmodule CodingAgentFramework.Intake do
   # The kinds of a tool call's hook, whose post waits for a busy store rather than pass: the
   # app's policy may deny the call there (F-805).
   @waits [:tool, :post_tool, :permission, :denied]
+  # A hold's kind's hook event, for a log line.
+  @events %{
+    tool: "PreToolUse",
+    post_tool: "PostToolUse",
+    permission: "PermissionRequest",
+    denied: "PermissionDenied",
+    start: "SessionStart",
+    stop: "Stop"
+  }
   @tools %{pre_tool_use: "PreToolUse", post_tool_use: "PostToolUse", stop: "PostToolUse"}
   # Claude Code 2.1.322 reads a hook's `additionalContext` up to this many characters.
   @context_max 10_000
@@ -1663,13 +1672,12 @@ defmodule CodingAgentFramework.Intake do
     {:noreply, state}
   end
 
-  # F-805: what a busy store left owed is tried again each `repay:` ms, one at a time, oldest
-  # first; one that meets the busy store again stays first (`Skip.owe/4`), and one that runs
-  # sends the next.
-  def handle_info(:repay, state) do
-    state = Skip.repay(%{state | repay_timer: nil})
-    {:noreply, if(Skip.owed(state) == [], do: state, else: repay_later(state))}
-  end
+  # F-805: what a busy store left owed is tried again `repay:` ms after the last try ended, one
+  # at a time, oldest first; one that meets the busy store again stays first (`Skip.owe/4`),
+  # and one that runs sends the next. The next `:repay` is armed when the try ends
+  # (`repaying/3`), so Intake is free between tries.
+  def handle_info(:repay, state),
+    do: {:noreply, Skip.repay(%{state | repay_timer: nil})}
 
   def handle_info({:owed_write, write} = message, state),
     do: {:noreply, repaying(state, message, &repaid(&1, write))}
@@ -1722,7 +1730,7 @@ defmodule CodingAgentFramework.Intake do
         case decide(state, id, @once_ask, "once") do
           {:ok, state} -> {:noreply, put_in(state.grants[grant_id].call, call)}
           :not_held -> {:noreply, state}
-          {:busy, state} -> {:noreply, state}
+          {:busy, state} -> {:noreply, dropped(state, id, hold)}
         end
 
       :none ->
@@ -1894,15 +1902,35 @@ defmodule CodingAgentFramework.Intake do
         settle_tool_context(state, ids, :put_back)
         {:noreply, release(state, id, hold, "passed", problem: why)}
 
-      {_, {:decision, body}} ->
+      {hold, {:decision, body}} ->
         case decide(state, id, body, "app", problem) do
-          {:ok, state} when ids != [] -> {:noreply, put_in(state.holds[id][:tool_context], ids)}
-          {:ok, state} -> {:noreply, state}
-          :not_held -> {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
+          {:ok, state} when ids != [] ->
+            {:noreply, put_in(state.holds[id][:tool_context], ids)}
+
+          {:ok, state} ->
+            {:noreply, state}
+
+          :not_held ->
+            {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
+
           # The decision is dropped until F-808 owes it, and the hold's deadline answers.
-          {:busy, state} -> {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
+          {:busy, state} ->
+            settle_tool_context(state, ids, :put_back)
+            {:noreply, dropped(state, id, hold)}
         end
     end
+  end
+
+  # Until F-808 owes a decision, one that meets the busy store is dropped, and the hold's
+  # deadline answers: said once per decision, since a window may skip the store's own log.
+  # Never the decision's text or the call's input.
+  defp dropped(state, id, hold) do
+    Logger.warning(
+      "Intake: a decision for #{@events[hold.kind]} of session #{hold.session} (row #{id}) " <>
+        "was not written: the store is busy, and the decision is dropped"
+    )
+
+    state
   end
 
   # An allow once's grant (F-660, `BlockedCall.tla`). Its key names the call as the denial's
@@ -1975,7 +2003,7 @@ defmodule CodingAgentFramework.Intake do
       put_in(state.grants[grant_id].spent, true)
     else
       # On a busy store the grant stays unspent, and the request waits for a person.
-      {:busy, state} -> state
+      {:busy, state} -> dropped(state, id, hold)
       _ -> state
     end
   end
@@ -2065,8 +2093,16 @@ defmodule CodingAgentFramework.Intake do
   defp busy?(%{busy_until: until}),
     do: until != nil and System.monotonic_time(:millisecond) < until
 
-  defp met_busy(state),
-    do: %{state | busy_until: System.monotonic_time(:millisecond) + state.repay}
+  # The window and the next repay start together, when the try that met the store ended.
+  defp met_busy(state) do
+    state = %{state | busy_until: System.monotonic_time(:millisecond) + state.repay}
+    if Skip.owed(state) == [], do: state, else: rearm(state)
+  end
+
+  defp rearm(state) do
+    if state.repay_timer, do: Process.cancel_timer(state.repay_timer)
+    repay_later(%{state | repay_timer: nil})
+  end
 
   # An owed write, kept up to the cap. Past it the write is dropped, with one error a streak:
   # its row stays as last written, and the next start settles it (held lost, deciding unknown).
@@ -2148,11 +2184,18 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  # A repay that met the busy store again starts a new busy window (`busy?/1`).
+  # A repay that met the busy store again starts a new busy window (`busy?/1`) and arms the
+  # next repay. One that ran sends the next owed message itself (`Skip.owe/4`); a repay is
+  # armed only when none went.
   defp repaying(state, message, work) do
     skipped = Skip.count(state).skipped
     state = Skip.owe(__MODULE__, state, message, work)
-    if Skip.count(state).skipped > skipped, do: met_busy(state), else: state
+
+    cond do
+      Skip.count(state).skipped > skipped -> met_busy(state)
+      Skip.owed(state) != [] and state.repaying == nil -> repay_later(state)
+      true -> state
+    end
   end
 
   # An owed write made: the store is free again, so the next drop logs anew.

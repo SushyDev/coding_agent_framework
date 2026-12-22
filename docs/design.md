@@ -6625,7 +6625,10 @@ section.
   once. A waiter is passed. A hold that comes while the drain runs is passed as it comes. The
   drain waits at most its `timeout` (the config's `intake_drain`, 2 s); a pass not written by
   then is "lost". The listener then has no held request open and stops at once. A crash has no
-  drain: its rows settle at the next start, as above.
+  drain: its rows settle at the next start, as above. A tool call's post that waits for a busy
+  store (F-805) has no hold yet, so the drain does not reach it: it ends when the listener
+  stops, and Claude Code reads the closed connection as a failed hook, so the call goes on
+  unjudged, as at its bound.
 - **Pruned** (F-341, `Prune.tla`). On a timer of its own process, every `prune_every` (a
   minute), `Intake` deletes at most `prune_batch` (200) rows, oldest first, and cues their ids,
   so the `Tracker` reads them absent and drops them. A row goes only when it is older than
