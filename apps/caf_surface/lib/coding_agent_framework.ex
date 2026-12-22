@@ -532,6 +532,22 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # `PaneWatch`'s `locate` (F-768): the running row's release and session, and its transcript's
+  # path for the reply being written (F-751), nil while the session has no id yet.
+  defp pane_locate(c, agents, name) do
+    with {:ok, at} <- Sessions.Agents.pane(agents, name) do
+      row = %{session_id: at.session, status: "running", cwd: at.cwd, account: at.account}
+
+      path =
+        case transcript_path(c, row) do
+          {:ok, path} -> path
+          _none -> nil
+        end
+
+      {:ok, %{release: at.release, session: at.session, transcript: path}}
+    end
+  end
+
   defp transcript_path(_c, %{session_id: sid, status: status} = row)
        when not is_binary(sid) or not is_binary(row.cwd) or not is_binary(row.account),
        do: {:refused, {:no_session, status}}
@@ -2486,7 +2502,7 @@ defmodule CodingAgentFramework do
          fn _ ->
            {PaneWatch,
             tmux: w.tmux,
-            locate: &Sessions.Agents.pane(w.pane_agents, &1),
+            locate: &pane_locate(c, w.pane_agents, &1),
             name: {:via, Elixir.Registry, {names(c.instance), :pane_watch}}}
          end}
       ]

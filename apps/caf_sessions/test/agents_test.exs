@@ -131,7 +131,9 @@ defmodule CodingAgentFramework.AgentsTest do
       Table.update(ctx.table, id, fields)
     end
 
-    assert Agents.pane(agents, "app-main") == {:ok, %{release: "2.1.322", session: "s-1"}}
+    assert Agents.pane(agents, "app-main") ==
+             {:ok, %{release: "2.1.322", session: "s-1", account: "w", cwd: ctx.dir}}
+
     assert Agents.pane(agents, "app-new") == {:refused, :no_release}
     assert Agents.pane(agents, "app-done") == {:refused, {:not_running, "ended"}}
     assert Agents.pane(agents, "nobody") == {:refused, :unknown_agent}

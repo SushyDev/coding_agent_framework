@@ -31,6 +31,9 @@ defmodule CodingAgentFramework.Screen.Reading do
       its captures the verb and what its parentheses hold; `elapsed` and `tokens`, a part of
       those parentheses between ` · `, the time as hours, minutes and seconds and the tokens as a
       number and `k`; and `tool`, a tool's line as it runs, its capture the line's text;
+    * `partial`: how a reply's text is drawn, for `Screen.Partial` (F-751): `marks`, the
+      characters its first line starts with, drawn in the 256-color `mark`; and `tool`, the color
+      of a folded tool call's summary, which has a reply's further lines' indent;
     * `message`: what starts a reply's first line, its mark;
     * `echo`: what starts an earlier prompt, echoed above the box once it is sent;
     * `result`: a result line under an echoed prompt: its `mark`, a pattern of what starts it,
@@ -94,6 +97,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           spinner: Regex.t(),
           done: Regex.t(),
           activity: %{spinner: Regex.t(), elapsed: Regex.t(), tokens: Regex.t(), tool: Regex.t()},
+          partial: %{marks: [String.t()], mark: 0..255, tool: 0..255},
           message: Regex.t(),
           echo: String.t(),
           result: %{mark: Regex.t(), continued: String.t()},

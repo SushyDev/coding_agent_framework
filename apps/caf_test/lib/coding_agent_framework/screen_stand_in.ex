@@ -474,6 +474,55 @@ defmodule CodingAgentFramework.ScreenStandIn do
   end
 
   @doc """
+  Writes a drawer into `dir` and answers its path: a stand-in that draws whatever screen the
+  test wrote last, for a reader of a screen's every line, such as a reply as it is written
+  (F-751). At its start and at each line it reads (an Enter sent to its pane), it clears the
+  pane and prints `<dir>/screen` as it is, escapes and all, so a captured `.ansi` screen is
+  drawn again as captured, and then counts the draw in `<dir>/draws`. It records its pid in
+  `<dir>/pids/` and exits after `idle` seconds with no line.
+
+      path = ScreenStandIn.drawer!(dir)
+      ScreenStandIn.draw!(dir, capture)
+  """
+  def drawer!(dir, idle \\ stand_in_idle()) do
+    File.mkdir_p!(Path.join(dir, "pids"))
+    path = Path.join(dir, "drawer")
+    tmp = path <> ".tmp"
+
+    File.write!(tmp, """
+    #!#{program!(:bash)}
+    : 2>/dev/null > "#{dir}/pids/$$" || exit 0
+    #{program!(:stty)} -echo 2>/dev/null
+    draw() {
+      printf '\\033[H\\033[2J'
+      [ -f "#{dir}/screen" ] && #{program!(:cat)} "#{dir}/screen"
+      printf 'x\\n' >> "#{dir}/draws"
+    }
+    draw
+    while IFS= read -r -t #{idle} _line; do draw; done
+    """)
+
+    File.chmod!(tmp, 0o755)
+    File.rename!(tmp, path)
+    path
+  end
+
+  @doc """
+  Writes `screen` for the drawer in `dir` to draw at its next line. The last row has no line
+  end, so a screen as tall as the pane does not scroll it.
+  """
+  def draw!(dir, screen),
+    do: File.write!(Path.join(dir, "screen"), String.trim_trailing(screen, "\n"))
+
+  @doc "How many times the drawer in `dir` has drawn."
+  def draws(dir) do
+    case File.read(Path.join(dir, "draws")) do
+      {:ok, lines} -> lines |> String.split("\n", trim: true) |> length()
+      {:error, :enoent} -> 0
+    end
+  end
+
+  @doc """
   How many Ctrl-L keys a `garbled` or `unknown_dialog` stand-in started in `dir` took (F-548).
   """
   def redraws(dir) do
