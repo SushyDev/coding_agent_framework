@@ -87,6 +87,30 @@
 (* Models Mailbox.reconnect_mcp/4 and Inlet.reconnect_mcp/4 as the reload, *)
 (* and MCP's act `reconnect_mcp` with the open calls it reads.             *)
 (*                                                                         *)
+(* The question (F-796, with Ask). On 2.1.354 a `/model` into a session   *)
+(* whose prompt cache is warm switches nothing at its Enter: Claude Code   *)
+(* draws a dialog, "Switch model?", that names the new model, and switches *)
+(* only on its Yes. A person's own `/model` may draw one too. The act      *)
+(* presses Enter once, in a step of the Inlet that reads the screen first, *)
+(* and only into a dialog drawn since its Enter that names the value it    *)
+(* asked for (Press). A person may answer the dialog first, Yes or No;     *)
+(* then there is no dialog for the act's step, and it presses nothing.     *)
+(* The read-back is as before: a press is not a switch, and an act that    *)
+(* ends after its press with no draw naming the value is unknown. Its      *)
+(* bound for the press covers the dialog's draw (assumed, to check: the    *)
+(* dialog is drawn within it), so the act never ends with its own dialog   *)
+(* unpressed on the screen. A dialog on the screen keeps every write out,  *)
+(* and a person who opened one answers it.                                 *)
+(*                                                                         *)
+(* Not held: a person who escapes the act's dialog and types their own     *)
+(* `/model` of the same value before the act's step draws a dialog the act *)
+(* cannot tell from its own, so the act presses it. That press switches to *)
+(* the value both asked for. PressNamesAsked holds; a press into only the  *)
+(* act's own dialog would need the dialog to say who caused it.            *)
+(*                                                                         *)
+(* The question models Inlet.command/4's press (`Screen`'s `:model_switch` *)
+(* dialog) and Mailbox.set_model/4's bound for it.                         *)
+(*                                                                         *)
 (* Left abstract: time (the reload's bound is a step it may take while it  *)
 (* waits); the screen, but for what the keys put in the box; the result    *)
 (* line (F-233); restarts (Delivery.tla); rows too long to type (F-240).   *)
@@ -115,6 +139,7 @@ CONSTANTS
     InForce,     \* TRUE: the refresh interval, and the switch to the value in force
     Calls,       \* the session's calls on caf's connection, by id
     Reconnect,   \* TRUE: the operator's act is the reconnect of caf, not the reload
+    Ask,         \* TRUE: a `/model` may draw the "Switch model?" dialog (2.1.354)
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -127,13 +152,15 @@ Breaks == {
     "RowBeforeReadBack", \* the row moves at the switch's Enter, with no read-back
     "OldDraw",        \* the read-back takes a read after the Enter of a draw before it
     "StaleInForce",   \* the value in force answers from a reading older than the bound
-    "NoCallCheck"     \* the reconnect of caf is typed with a call open on its connection
+    "NoCallCheck",    \* the reconnect of caf is typed with a call open on its connection
+    "PressBlind"      \* the act presses Enter after its command without reading the screen
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxPrompts \in Nat /\ MaxReloads \in Nat
 ASSUME MaxSwitches \in Nat /\ MaxOwn \in Nat /\ Values # {}
-ASSUME InForce \in BOOLEAN /\ Reconnect \in BOOLEAN
+ASSUME InForce \in BOOLEAN /\ Reconnect \in BOOLEAN /\ Ask \in BOOLEAN
+ASSUME "none" \notin Values
 
 Rows == {"none", "queued", "sending", "delivered"}
 Reloads == {"none", "waiting", "typing", "ok", "refused", "unknown"}
@@ -173,12 +200,21 @@ VARIABLES
     open,     \* caf: the session's calls on its connection, answer not yet written
     made,     \* the calls made so far
     atCheck,  \* ghost: the calls open when the reconnect's check read them
-    cut       \* ghost: the calls a reconnect's Enter cut
+    cut,      \* ghost: the calls a reconnect's Enter cut
+    askFor,   \* the screen: the value the "Switch model?" dialog names, or "none"
+    askBy,    \* ghost: who caused that dialog, "act" or "own" ("" with none)
+    askSince, \* the dialog was drawn since the switch's Enter
+    pressed,  \* the act has pressed (it presses once)
+    badPress  \* ghost: a press went into no dialog, or one the act may not press
 
 forceVars == <<lineFresh, seenFresh, recent, badForce>>
+askVars == <<askFor, askBy, askSince, pressed, badPress>>
 switchVars == <<live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
-                rowVal, ranAt, badRow, forceVars>>
+                rowVal, ranAt, badRow, forceVars, askVars>>
 callVars == <<open, made, atCheck, cut>>
+
+NoAsk == askFor = "none"
+
 vars == <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
           switchVars, callVars>>
 
@@ -236,7 +272,7 @@ Wakes(m) ==
 \* Inlet's one step, into an idle turn with an empty box, no other write in
 \* it. Under NoInletStep it goes while another write's keys are in the box.
 TypedKeys(m) ==
-    /\ First(m) /\ waiter = "none" /\ turn = "idle"
+    /\ First(m) /\ waiter = "none" /\ turn = "idle" /\ NoAsk
     /\ (inlet = {} /\ box = "") \/ (Break = "NoInletStep" /\ inlet # {})
     /\ Keys("row")
     /\ row' = [row EXCEPT ![m] = "sending"]
@@ -263,7 +299,7 @@ TurnEnds ==
 
 \* A person's prompt starts a turn.
 Prompt ==
-    /\ prompts < MaxPrompts /\ turn = "idle" /\ box = ""
+    /\ prompts < MaxPrompts /\ turn = "idle" /\ box = "" /\ NoAsk
     /\ turn' = "running"
     /\ prompts' = prompts + 1
     /\ UNCHANGED <<waiter, row, via, box, inlet, reload, reloads, passedDue, wrong, switchVars>>
@@ -279,14 +315,14 @@ WaiterExpires ==
 \* session with an empty box: a local command, keys and Enter abstracted to
 \* one step. It moves the value; the status line follows later (Draw).
 Own(v) ==
-    /\ owns < MaxOwn /\ turn = "idle" /\ box = "" /\ inlet = {}
+    /\ owns < MaxOwn /\ turn = "idle" /\ box = "" /\ inlet = {} /\ NoAsk
     /\ owns' = owns + 1
     /\ live' = v
     /\ ranAt' = IF switch = "confirming" THEN ranAt \cup {v} ELSE ranAt
     /\ recent' = IF InForce THEN recent \cup {v} ELSE recent
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    line, seen, drawn, fresh, afterRead, switch, target, switches, rowVal, badRow,
-                   lineFresh, seenFresh, badForce>>
+                   lineFresh, seenFresh, badForce, askVars>>
 
 \* Claude Code draws its status line again once a value it shows changed
 \* (F-347: `mainLoopModel` and `effortValue` are among the inputs it
@@ -299,7 +335,7 @@ Draw ==
     /\ lineFresh' = InForce
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, seen, fresh, afterRead, switch, target, switches, owns, rowVal, ranAt,
-                   badRow, seenFresh, recent, badForce>>
+                   badRow, seenFresh, recent, badForce, askVars>>
 
 \* The Registry reads the status line's reading (`Registry.read/2`): the
 \* last draw. A read of a draw made since the switch's Enter is fresh.
@@ -310,7 +346,7 @@ Read ==
     /\ seenFresh' = lineFresh
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, drawn, switch, target, switches, owns, rowVal, ranAt, badRow,
-                   lineFresh, recent, badForce>>
+                   lineFresh, recent, badForce, askVars>>
 
 \* The fresh bound passes (InForce): the draws so far, and the reading the
 \* Registry holds, are older than it, and the session's values within the
@@ -320,7 +356,7 @@ Age ==
     /\ lineFresh' = FALSE /\ seenFresh' = FALSE /\ recent' = {live}
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
-                   rowVal, ranAt, badRow, badForce>>
+                   rowVal, ranAt, badRow, badForce, askVars>>
 
 -----------------------------------------------------------------------------
 (* The reload *)
@@ -347,7 +383,7 @@ Asks ==
 \* The reload's keys: in the Inlet's one step, into an idle turn with no
 \* waiter and an empty box (Inlet.reload_plugins/3's turn and screen).
 ReloadKeys ==
-    /\ reload = "waiting" /\ turn = "idle" /\ inlet = {} /\ box = ""
+    /\ reload = "waiting" /\ turn = "idle" /\ inlet = {} /\ box = "" /\ NoAsk
     /\ waiter = "none" \/ Break = "TypeWhileHeld"
     /\ Keys("reload")
     /\ reload' = "typing"
@@ -421,7 +457,7 @@ SwitchAsks(v) ==
     /\ target' = v
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, owns, rowVal, ranAt, badRow,
-                   forceVars>>
+                   forceVars, askVars>>
 
 \* The value in force (InForce): a fresh reading that names v answers ok at
 \* once, nothing typed, and the row is written from that reading. Under
@@ -435,7 +471,7 @@ SwitchInForce(v) ==
     /\ badForce' = (badForce \/ v \notin recent)
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, owns, ranAt, badRow,
-                   lineFresh, seenFresh, recent>>
+                   lineFresh, seenFresh, recent, askVars>>
 
 \* While it waits, in Mailbox's step: with the turn idle and no row open,
 \* the waiter that holds is passed, as the reload's is. With a row open it
@@ -449,32 +485,81 @@ SwitchPass ==
 \* Its keys, in the Inlet's one step, into an idle turn with no waiter and
 \* an empty box. Under TypeInTurn neither the turn nor the waiter is waited for.
 SwitchKeys ==
-    /\ switch = "waiting" /\ inlet = {} /\ box = ""
+    /\ switch = "waiting" /\ inlet = {} /\ box = "" /\ NoAsk
     /\ (turn = "idle" /\ waiter = "none") \/ Break = "TypeInTurn"
     /\ Keys("switch")
     /\ switch' = "typing"
     /\ UNCHANGED <<turn, waiter, row, via, reload, reloads, prompts, passedDue,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
-                   ranAt, badRow, forceVars>>
+                   ranAt, badRow, forceVars, askVars>>
 
 \* Its Enter: a local command, which starts no turn. Claude Code takes it,
 \* or not (a model it does not know, a level the model lowers). Under
-\* RowBeforeReadBack the row moves here, with no read-back.
+\* RowBeforeReadBack the row moves here, with no read-back. With Ask, a
+\* change may instead draw the dialog naming the target, and switch nothing.
 SwitchEnter ==
     /\ switch = "typing"
     /\ Enter("switch", FALSE)
-    /\ \E v \in {live, target} :
-          /\ live' = v
-          /\ ranAt' = {v}
-          /\ recent' = IF InForce THEN recent \cup {v} ELSE recent
-          /\ IF Break = "RowBeforeReadBack"
-                THEN /\ switch' = "ok" /\ rowVal' = target
-                     /\ badRow' = (badRow \/ v # target)
-                ELSE /\ switch' = "confirming"
-                     /\ UNCHANGED <<rowVal, badRow>>
+    /\ \/ /\ \E v \in {live, target} :
+                /\ live' = v
+                /\ ranAt' = {v}
+                /\ recent' = IF InForce THEN recent \cup {v} ELSE recent
+                /\ IF Break = "RowBeforeReadBack"
+                      THEN /\ switch' = "ok" /\ rowVal' = target
+                           /\ badRow' = (badRow \/ v # target)
+                      ELSE /\ switch' = "confirming"
+                           /\ UNCHANGED <<rowVal, badRow>>
+          /\ UNCHANGED <<askFor, askBy, askSince>>
+       \/ /\ Ask /\ target # live /\ Break # "RowBeforeReadBack"
+          /\ askFor' = target /\ askBy' = "act" /\ askSince' = TRUE
+          /\ switch' = "confirming"
+          /\ ranAt' = {live}
+          /\ UNCHANGED <<live, recent, rowVal, badRow>>
+    /\ pressed' = FALSE
     /\ drawn' = FALSE /\ fresh' = FALSE /\ afterRead' = FALSE
     /\ UNCHANGED <<waiter, row, via, reload, reloads, prompts, passedDue,
-                   line, seen, target, switches, owns, lineFresh, seenFresh, badForce>>
+                   line, seen, target, switches, owns, lineFresh, seenFresh, badForce, badPress>>
+
+\* The act's press (Ask): once, in a step of the Inlet that reads the screen
+\* and presses Enter only into a dialog drawn since the switch's Enter that
+\* names the target. Yes is the dialog's first option, so Enter switches.
+\* Under PressBlind the Enter goes without the read, dialog or not.
+Press ==
+    /\ Ask /\ switch = "confirming" /\ ~pressed /\ inlet = {} /\ box = ""
+    /\ (askFor = target /\ askSince) \/ Break = "PressBlind"
+    /\ pressed' = TRUE
+    /\ badPress' = (badPress \/ ~(askFor = target /\ askSince))
+    /\ IF askFor # "none"
+          THEN /\ live' = askFor
+               /\ ranAt' = ranAt \cup {askFor}
+               /\ recent' = IF InForce THEN recent \cup {askFor} ELSE recent
+          ELSE UNCHANGED <<live, ranAt, recent>>
+    /\ askFor' = "none" /\ askBy' = "" /\ askSince' = FALSE
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   line, seen, drawn, fresh, afterRead, switch, target, switches, owns, rowVal,
+                   badRow, lineFresh, seenFresh, badForce>>
+
+\* A person's own `/model` that asks (Ask): the dialog names their value.
+OwnAsks(v) ==
+    /\ Ask /\ owns < MaxOwn /\ turn = "idle" /\ box = "" /\ inlet = {} /\ NoAsk /\ v # live
+    /\ owns' = owns + 1
+    /\ askFor' = v /\ askBy' = "own" /\ askSince' = (switch = "confirming")
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, switch, target, switches, rowVal,
+                   ranAt, badRow, forceVars, pressed, badPress>>
+
+\* A person answers the dialog on the screen, whoever caused it: Yes
+\* switches, No or Escape leaves the value. Either way it is gone.
+Answers ==
+    /\ ~NoAsk
+    /\ \/ /\ live' = askFor
+          /\ ranAt' = IF switch = "confirming" THEN ranAt \cup {askFor} ELSE ranAt
+          /\ recent' = IF InForce THEN recent \cup {askFor} ELSE recent
+       \/ UNCHANGED <<live, ranAt, recent>>
+    /\ askFor' = "none" /\ askBy' = "" /\ askSince' = FALSE
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   line, seen, drawn, fresh, afterRead, switch, target, switches, owns, rowVal,
+                   badRow, lineFresh, seenFresh, badForce, pressed, badPress>>
 
 \* The read-back: the row takes the operator's word once a Registry read of
 \* a draw made since the Enter shows it. Under OldDraw any read since the
@@ -486,7 +571,7 @@ Confirm ==
     /\ badRow' = (badRow \/ target \notin ranAt)
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, ranAt,
-                   forceVars>>
+                   forceVars, askVars>>
 
 \* Past the wait's bound with nothing typed: busy.
 SwitchBusy ==
@@ -494,15 +579,17 @@ SwitchBusy ==
     /\ switch' = "busy"
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
-                   ranAt, badRow, forceVars>>
+                   ranAt, badRow, forceVars, askVars>>
 
-\* Past the read-back's bound: unknown, and the row as it was.
+\* Past the read-back's bound: unknown, and the row as it was. The bound for the press
+\* covers the dialog's draw, so it never passes with the act's own dialog unpressed.
 ReadBound ==
     /\ switch = "confirming"
+    /\ ~(Ask /\ askFor = target /\ askSince /\ ~pressed)
     /\ switch' = "unknown"
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
-                   ranAt, badRow, forceVars>>
+                   ranAt, badRow, forceVars, askVars>>
 
 -----------------------------------------------------------------------------
 
@@ -527,15 +614,18 @@ Init ==
     \* Without InForce the ghost stays empty, so it splits no state.
     /\ recent = IF InForce THEN {live} ELSE {}
     /\ open = {} /\ made = {} /\ atCheck = {} /\ cut = {}
+    /\ askFor = "none" /\ askBy = "" /\ askSince = FALSE /\ pressed = FALSE /\ badPress = FALSE
 
 \* The steps before the reconnect, which leave the calls as they are.
 Before ==
     \/ \E m \in Msgs : Due(m) \/ Hand(m) \/ Wakes(m) \/ TypedKeys(m) \/ TypedEnter(m)
-    \/ TurnEnds \/ Prompt \/ WaiterExpires \/ Draw \/ Read \/ \E v \in Values : Own(v)
+    \/ TurnEnds \/ Prompt \/ WaiterExpires \/ Draw \/ Read
+    \/ \E v \in Values : Own(v) \/ OwnAsks(v)
     \/ Asks \/ ReloadBound
     \/ \E v \in Values : SwitchAsks(v) \/ SwitchInForce(v)
     \/ Age
     \/ SwitchPass \/ SwitchKeys \/ SwitchEnter \/ Confirm \/ SwitchBusy \/ ReadBound
+    \/ Press \/ Answers
 
 Next ==
     \/ Before /\ UNCHANGED callVars
@@ -554,6 +644,8 @@ Fairness ==
     /\ WF_vars(ReconnectRefused)
     /\ WF_vars(Kept(SwitchPass)) /\ WF_vars(Kept(SwitchKeys)) /\ WF_vars(Kept(SwitchEnter))
     /\ WF_vars(Kept(Confirm)) /\ WF_vars(Kept(SwitchBusy)) /\ WF_vars(Kept(ReadBound))
+    \* A person who opened a dialog answers it; the act presses its own.
+    /\ WF_vars(Kept(Press)) /\ WF_vars(Kept(Answers))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -576,6 +668,8 @@ TypeOK ==
     /\ {drawn, fresh, afterRead, badRow} \subseteq BOOLEAN
     /\ {lineFresh, seenFresh, badForce} \subseteq BOOLEAN /\ recent \subseteq Values
     /\ open \subseteq made /\ made \subseteq Calls /\ atCheck \subseteq Calls /\ cut \subseteq Calls
+    /\ askFor \in Values \cup {"none"} /\ askBy \in {"", "act", "own"}
+    /\ {askSince, pressed, badPress} \subseteq BOOLEAN
 
 \* Every write's Enter, a typed row's, the reload's and the switch's, goes
 \* into an idle turn only: no woken turn starts between its keys and its
@@ -611,5 +705,14 @@ ReloadAnswered == reload \in {"waiting", "typing"} ~> reload \in Answered
 
 \* Every switch is answered: ok, busy or unknown.
 SwitchAnsweredOnce == switch \in {"waiting", "typing", "confirming"} ~> switch \in SwitchAnswered
+
+\* The act presses Enter only into a dialog on the screen, drawn since its
+\* Enter, that names the value it asked for: never into a dialog naming
+\* another value, one drawn before its Enter, a screen a person has already
+\* answered, or no dialog at all.
+PressNamesAsked == ~badPress
+
+\* The act presses at most once, and only after its own Enter.
+PressOnce == pressed => switch \in {"confirming"} \cup SwitchAnswered
 
 =============================================================================
