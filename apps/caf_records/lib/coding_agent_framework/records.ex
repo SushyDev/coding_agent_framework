@@ -62,6 +62,8 @@ defmodule CodingAgentFramework.Records do
   @timeout 5_000
   # Its place in `Intake`'s prompts is given again this often, as `Interventions`' is (F-351).
   @place_every 24 * 60 * 60 * 1000
+  # The same work after a busy store skipped it, so a start's sweep never waits a day (F-787).
+  @again 30_000
   # Its name among the readers whose places `Intake` keeps.
   @reader "records"
   # What a block of the rule carries, which `Intake`'s row of that `Stop` keeps.
@@ -332,37 +334,28 @@ defmodule CodingAgentFramework.Records do
   # is filed now. A first start reads from the sources' ends, so no request asked before the
   # part existed is filed. It sweeps again once a day, when it gives its place to `Intake` again,
   # so its prune keeps every prompt not read yet and the place never goes stale while it runs.
+  #
+  # A busy store skips the work (F-787): the sweep, the event read and the place are tried again
+  # after `@again`, and until then a cue or a call reads on as it always does.
   @impl true
-  def handle_continue(:sweep, %{requests: nil} = s), do: {:noreply, read_events(s)}
-
   def handle_continue(:sweep, s) do
-    if Table.place(s.db, "intake") == nil do
-      ends = Requests.ends(s.requests)
-      Table.put_place(s.db, "intake", ends.intake)
-      Table.put_place(s.db, "mailbox", ends.mailbox)
-    end
-
-    sweep(s)
     send(self(), :place)
-    {:noreply, read_events(s)}
+    {:noreply, Skip.tick(__MODULE__, s, &catch_up/1)}
   end
 
   @impl true
   def handle_cast(:events, s), do: {:noreply, Skip.tick(__MODULE__, s, &read_events/1)}
 
   @impl true
-  def handle_info(:place, %{requests: nil} = s), do: {:noreply, s}
-
   def handle_info(:place, s) do
-    Process.send_after(self(), :place, @place_every)
-
-    s =
-      Skip.tick(__MODULE__, s, fn s ->
-        sweep(s)
-        give_place(s)
-      end)
-
+    s = Skip.tick(__MODULE__, s, &(&1 |> catch_up() |> give_place()))
+    Process.send_after(self(), :place, if(s.busy.streak > 0, do: @again, else: @place_every))
     {:noreply, s}
+  end
+
+  defp catch_up(s) do
+    if s.requests, do: sweep(s)
+    read_events(s)
   end
 
   @impl true
@@ -769,19 +762,23 @@ defmodule CodingAgentFramework.Records do
     Table.open_requests(s.db, agent)
   end
 
+  # A source with no place yet is read from its end, whoever reads first (F-787): a call may come
+  # before the start's sweep has run, and no request asked before the part existed is filed.
   defp scan(s) do
-    places = %{
-      intake: Table.place(s.db, "intake") || 0,
-      mailbox: Table.place(s.db, "mailbox") || 0
-    }
+    kept = %{intake: Table.place(s.db, "intake"), mailbox: Table.place(s.db, "mailbox")}
+
+    places =
+      if kept.intake && kept.mailbox,
+        do: kept,
+        else: Map.merge(Requests.ends(s.requests), kept, fn _, last, place -> place || last end)
 
     {found, moved} = Requests.read(s.requests, places, s.clock.())
 
     # The requests before the places: a stop between them reads the rows again, and a request
     # read again is kept once. (Inside a write's transaction when a write reads.)
     Table.add_requests(s.db, found)
-    if moved.intake != places.intake, do: Table.put_place(s.db, "intake", moved.intake)
-    if moved.mailbox != places.mailbox, do: Table.put_place(s.db, "mailbox", moved.mailbox)
+    if moved.intake != kept.intake, do: Table.put_place(s.db, "intake", moved.intake)
+    if moved.mailbox != kept.mailbox, do: Table.put_place(s.db, "mailbox", moved.mailbox)
   end
 
   # The sweep (`Records.tla`'s Sweep): each open request whose turn ended with no hold to keep
