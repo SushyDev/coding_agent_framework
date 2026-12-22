@@ -606,9 +606,11 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     File.write!(main.transcript, line <> "\n", [:append])
   end
 
+  # Each look cues a pass: one that met a busy store is not made again by itself.
   defp submitted(ctx, n) do
     await(
       fn ->
+        cue(ctx)
         lines = ScreenStandIn.submitted(ctx.dir)
         if length(lines) >= n, do: {:ok, lines}, else: lines
       end,
