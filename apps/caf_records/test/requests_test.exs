@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     Map.put(ctx, :records, start(ctx, :first))
   end
 
-  defp start(ctx, id, more \\ []) do
+  defp start_only(ctx, id, more) do
     opts =
       more ++
         [
@@ -44,7 +44,12 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
           agent: fn "work", sid -> @sessions[sid] end
         ]
 
-    records = start_supervised!(Supervisor.child_spec({Records, opts}, id: id))
+    start_supervised!(Supervisor.child_spec({Records, opts}, id: id))
+  end
+
+  # Started, with its start's work behind it.
+  defp start(ctx, id, more \\ []) do
+    records = start_only(ctx, id, more)
     # Its start's sweep runs before this call, and sends it a `:place` that can still wait in
     # its mailbox when the call answers. The second call answers after that `:place`, so no
     # sweep of the start runs on into the test (a hold met it under load, F-666).
@@ -284,6 +289,53 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
       assert [%{title: "Fix the login page.", status: "triage"}] = features(ctx.records)
       assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(ctx.records)
     end
+
+    # F-787: the start's sweep crashed the part, and with it every part after it in the tree.
+    test "a start skips its sweep and lives, and its next tick files", ctx do
+      stop_supervised!(:first)
+      prompt(ctx, "s1", "Fix the login page.")
+      event(ctx, "s1", "SessionEnd", %{"reason" => "other"})
+
+      records = start_held(ctx)
+      send(records, :place)
+      assert [%{title: "Fix the login page.", status: "triage"}] = features(records)
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(records)
+    end
+
+    test "a first start that was skipped still files no request asked before it", ctx do
+      stop_supervised!(:first)
+      CodingAgentFramework.Store.query(ctx.intake, "DELETE FROM record_places", [])
+      prompt(ctx, "s1", "An old prompt.")
+      event(ctx, "s1", "SessionEnd", %{"reason" => "other"})
+
+      # The first read after the skip is a call's, not a tick's.
+      records = start_held(ctx)
+      assert :pass = stop(ctx, records)
+      send(records, :place)
+      assert features(records) == []
+
+      prompt(ctx, "s1", "A new prompt.")
+      event(ctx, "s1", "SessionEnd", %{"reason" => "other"})
+      send(records, :place)
+      assert [%{title: "A new prompt."}] = features(records)
+    end
+  end
+
+  # Records started while another connection holds the write lock, which is let go after both
+  # reads of its start were skipped.
+  defp start_held(ctx) do
+    {:ok, held} = CodingAgentFramework.Store.hold(ctx.db)
+
+    {records, log} =
+      ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+        records = start_only(ctx, :held, [])
+        assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(records, 10_000)
+        records
+      end)
+
+    assert skips(log, records, "Records") == 1
+    :ok = CodingAgentFramework.Store.let_go(held)
+    records
   end
 
   test "requests asked before the part first started are not filed", ctx do
