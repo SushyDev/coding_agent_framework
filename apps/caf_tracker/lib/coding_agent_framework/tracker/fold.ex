@@ -49,7 +49,8 @@ defmodule CodingAgentFramework.Tracker.Fold do
       status: :unread,
       read_at: nil,
       marked_at: nil,
-      problem: nil
+      problem: nil,
+      owed: []
     }
 
     %{
@@ -91,10 +92,28 @@ defmodule CodingAgentFramework.Tracker.Fold do
   def status(fold, topic), do: get_in(fold.sources, [topic, :status]) || :unknown
 
   @doc """
+  The ids a read that did not answer left (`read/4`), which the next read of the source reads
+  too: a list, or `:all`. `[]` for a topic the fold does not know.
+
+      iex> alias CodingAgentFramework.Tracker.Fold
+      iex> fold = Fold.new() |> Fold.source("t:h", {"h", "a"}, :agents)
+      iex> {fold, _} = Fold.read(fold, "t:h", [3], {:unknown, :store_busy})
+      iex> Fold.owed(fold, "t:h")
+      [3]
+      iex> {fold, _} = Fold.read(fold, "t:h", [3, 4], {:ok, %{read_at: 1, rows: []}})
+      iex> Fold.owed(fold, "t:h")
+      []
+  """
+  @spec owed(t, topic) :: [term] | :all
+  def owed(fold, topic), do: get_in(fold.sources, [topic, :owed]) || []
+
+  @doc """
   Folds a source's answer to a read of `ids` (or `:all`). An id read and absent is deleted; with
-  `:all` the rows replace the topic's. `:unread` and `{:unknown, reason}` keep the rows. Returns
-  the fold and the `{topic, id}` keys whose rows changed, with `{topic, :source}` when the
-  source's status or problem changed. A topic the fold does not know changes nothing.
+  `:all` the rows replace the topic's. `:unread` and `{:unknown, reason}` keep the rows and owe
+  the ids to the next read (`owed/2`, F-766): a cue is the only word that a row changed, so its
+  ids are never dropped unread. An answer clears the ids it read. Returns the fold and the
+  `{topic, id}` keys whose rows changed, with `{topic, :source}` when the source's status or
+  problem changed. A topic the fold does not know changes nothing.
   """
   @spec read(t, topic, :all | [term], outcome) :: {t, [{topic, term}]}
   def read(fold, topic, ids, outcome) do
@@ -108,13 +127,18 @@ defmodule CodingAgentFramework.Tracker.Fold do
     {new_source, rows} =
       case outcome do
         {:ok, %{rows: rows} = ok} when is_list(rows) ->
-          {%{source | status: :read, read_at: int(ok[:read_at]), problem: nil}, rows}
+          # The problem stays while an id is owed: rows it left may be old (`TrackerCue.tla`).
+          owed = answered(source.owed, ids)
+          problem = if owed == [], do: nil, else: source.problem
+
+          {%{source | status: :read, read_at: int(ok[:read_at]), problem: problem, owed: owed},
+           rows}
 
         :unread ->
-          {%{source | status: :unread}, nil}
+          {%{source | status: :unread, owed: owe(source.owed, ids)}, nil}
 
         other ->
-          {%{source | problem: problem(other)}, nil}
+          {%{source | problem: problem(other), owed: owe(source.owed, ids)}, nil}
       end
 
     old = fold.rows[topic]
@@ -144,6 +168,14 @@ defmodule CodingAgentFramework.Tracker.Fold do
     do: Enum.uniq(ids ++ Enum.map(rows, &key/1))
 
   defp touched(old, new, _all, _rows), do: Enum.uniq(Map.keys(old) ++ Map.keys(new))
+
+  defp answered(_owed, :all), do: []
+  defp answered(:all, _ids), do: :all
+  defp answered(owed, ids), do: owed -- ids
+
+  defp owe(_owed, :all), do: :all
+  defp owe(:all, _ids), do: :all
+  defp owe(owed, ids), do: Enum.uniq(owed ++ ids)
 
   defp problem({:unknown, reason}), do: reason
   defp problem(other), do: {:unexpected, other}
@@ -180,7 +212,8 @@ defmodule CodingAgentFramework.Tracker.Fold do
         status: source.status,
         read_at: source.read_at,
         age: age(source, now),
-        problem: source.problem
+        problem: source.problem,
+        owed: source.owed
       }
 
       # A kind not asked for is not built: its rows stay in the fold (F-299).

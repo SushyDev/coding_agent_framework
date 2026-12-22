@@ -108,6 +108,16 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     for a <- view.agents, do: refute(Map.has_key?(a, :transcript) or Map.has_key?(a, :partial))
   end
 
+  test "a source owing rows is stale at once, whatever its age (F-766)" do
+    owing = Map.merge(tree(), %{owing: ["sessions:laptop", "registry:laptop:third"]})
+    filter = %{name: nil, parent: nil, project: nil, state: nil, limit: 25, after: nil}
+    want = %{"sessions:laptop" => "owes rows", "registry:laptop:third" => "1m"}
+
+    assert AgentView.tree(owing, @now).stale == want
+    assert AgentView.page(owing, filter, @now).stale == want
+    assert {:ok, %{stale: ^want}} = AgentView.detail(owing, "app-docs", @now)
+  end
+
   test "an ended subagent shows the age of its end; a running one has none (F-594)" do
     sub = %{agent_id: "a1", type: "Explore", state: :ended, status: "completed", ended_at: nil}
     done = %{sub | ended_at: @now - 40_000}

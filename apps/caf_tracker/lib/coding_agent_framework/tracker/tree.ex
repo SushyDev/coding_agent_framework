@@ -104,14 +104,21 @@ defmodule CodingAgentFramework.Tracker.Tree do
   def kinds, do: [:agents, :sessions, :stream, :transcripts, :events]
 
   @doc """
-  The tree in `view`: `%{agents: rows, sources: ages, problems: problems}`. Options: `all:`
+  The tree in `view`: `%{agents: rows, sources: ages, owing: topics, problems: problems}`.
+  `owing` names the sources whose rows a failed read left to their next cue
+  (`Tracker.Fold.owed/2`, F-766): while one is named, a state read from it may be old. Options: `all:`
   (false by default) keeps the delegates that ended, and `groups:`, a map of `{host, name}` to
   that agent's read of its process groups (`StuckBackgrounds.Groups.read/3`'s answer), for
   the agents `records/1` names, and `open_work: [until_flags: [{program, flag}]]` (the
   `Tracker`'s own, default none): the programs, by base name, whose `flag` takes whole
   seconds, so `flag 30` or `flag=30` after one gives a background command's `until`.
   """
-  @spec agents(map, keyword) :: %{agents: [map], sources: map, problems: [map]}
+  @spec agents(map, keyword) :: %{
+          agents: [map],
+          sources: map,
+          owing: [String.t()],
+          problems: [map]
+        }
   def agents(view, opts \\ []) when is_map(view) do
     parts = Enum.filter(Map.values(view), &is_map/1)
     entries = fn kind -> for p <- parts, %{row: %{}} = e <- List.wrap(p[kind]), do: e end
@@ -136,11 +143,16 @@ defmodule CodingAgentFramework.Tracker.Tree do
     shown = if opts[:all], do: good, else: Enum.reject(good, &Agents.ended?(&1.row))
     rows = Enum.map(Agents.tree(Enum.map(shown, & &1.row)), &row(&1, ev))
 
-    ages = for p <- parts, {t, s} <- Map.get(p, :sources, %{}), do: {t, s[:age]}
+    read =
+      for p <- parts,
+          {t, s} <- Map.get(p, :sources, %{}),
+          String.starts_with?(t, @read),
+          do: {t, s}
 
     %{
       agents: Enum.sort_by(rows, &{to_string(&1.project), &1.kind != "main", &1.name}),
-      sources: for({t, age} <- ages, String.starts_with?(t, @read), into: %{}, do: {t, age}),
+      sources: for({t, s} <- read, into: %{}, do: {t, s[:age]}),
+      owing: Enum.sort(for {t, s} <- read, s[:owed] not in [nil, []], do: t),
       problems: for(e <- bad, do: %{key: e.key, problem: :shape})
     }
   end

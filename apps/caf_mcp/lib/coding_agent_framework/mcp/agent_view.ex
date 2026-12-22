@@ -28,7 +28,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
     its end (`"40s"`) once it ended at a known time (the tree's `ended_at`).
 
   The tree's `stale` names only the sources unread or read more than a minute ago, each with its
-  age, and `problems` shows only when a row had the wrong shape.
+  age, and at once a source owing rows a failed read left, as `"owes rows"` (the tree's
+  `owing`, F-766): its states may be old until its next cue. `problems` shows only when a row
+  had the wrong shape.
 
   Left out, each one call away: the transcript's path is in `look` (`path`); the panel's map,
   with the call's id, epoch times, each source's age and the background's source, is
@@ -74,7 +76,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
   @spec tree(map, integer) :: map
   def tree(%{agents: agents} = tree, now) when is_integer(now) do
     %{agents: Enum.map(agents, &agent(&1, now))}
-    |> set(:stale, stale(Map.get(tree, :sources, %{}), now))
+    |> set(:stale, stale(tree, now))
     |> set(:problems, Map.get(tree, :problems, []))
   end
 
@@ -126,7 +128,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
     |> set(:next, if(rest != [], do: last))
     |> set(:left, count(Enum.concat(rest)))
     |> set(:ended, count(ended))
-    |> set(:stale, stale(Map.get(tree, :sources, %{}), now))
+    |> set(:stale, stale(tree, now))
     |> set(:problems, Map.get(tree, :problems, []))
   end
 
@@ -320,11 +322,15 @@ defmodule CodingAgentFramework.MCP.AgentView do
     |> set(:until, left)
   end
 
-  defp stale(sources, now) do
-    for {topic, age} <- sources,
-        age == :unread or (is_integer(age) and age > @stale),
-        into: %{},
-        do: {topic, if(age == :unread, do: "unread", else: ago(now - age, now))}
+  # A source owing rows a failed read left is named at once, whatever its age (F-766).
+  defp stale(tree, now) do
+    old =
+      for {topic, age} <- Map.get(tree, :sources, %{}),
+          age == :unread or (is_integer(age) and age > @stale),
+          into: %{},
+          do: {topic, if(age == :unread, do: "unread", else: ago(now - age, now))}
+
+    Enum.reduce(Map.get(tree, :owing, []), old, &Map.put_new(&2, &1, "owes rows"))
   end
 
   @doc """

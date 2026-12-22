@@ -37,6 +37,8 @@ defmodule CodingAgentFramework.Tracker do
 
   use GenServer
 
+  require Logger
+
   alias CodingAgentFramework.Tracker.{Fold, Tree}
 
   @second 1_000
@@ -193,11 +195,11 @@ defmodule CodingAgentFramework.Tracker do
   @impl true
   def handle_cast({:cue, %{topic: topic, ids: ids}}, state) when is_list(ids) do
     if Enum.all?(ids, &is_integer/1),
-      do: {:noreply, changed(state, topic, ids)},
-      else: {:noreply, changed(state, topic, :all)}
+      do: {:noreply, cued(state, topic, ids)},
+      else: {:noreply, cued(state, topic, :all)}
   end
 
-  def handle_cast({:cue, %{topic: topic}}, state), do: {:noreply, changed(state, topic, :all)}
+  def handle_cast({:cue, %{topic: topic}}, state), do: {:noreply, cued(state, topic, :all)}
   def handle_cast({:cue, _}, state), do: {:noreply, state}
 
   def handle_cast({:read_mark, %{topic: topic, read_at: at}}, state),
@@ -242,6 +244,17 @@ defmodule CodingAgentFramework.Tracker do
   # reader's idle reads come as read marks instead (`read_mark/2`).
   defp refresh(state), do: Enum.reduce(Map.keys(state.sources), state, &changed(&2, &1, []))
 
+  # A cue's read takes the ids a failed read left too (F-766, `TrackerCue.tla`): a cue is the
+  # only word that a row changed, and that row may not be written again for a long time. A view
+  # call's own read does not: while the store is busy each owed read could wait out the busy
+  # bound, and the view shows the source's problem meanwhile.
+  defp cued(state, topic, ids),
+    do: changed(state, topic, owing(ids, Fold.owed(state.fold, topic)))
+
+  defp owing(:all, _owed), do: :all
+  defp owing(_ids, :all), do: :all
+  defp owing(ids, owed), do: Enum.uniq(ids ++ owed)
+
   defp changed(state, topic, ids) do
     ids = if Fold.status(state.fold, topic) == :unread, do: :all, else: ids
     reload(state, topic, ids)
@@ -250,14 +263,29 @@ defmodule CodingAgentFramework.Tracker do
   defp reload(state, topic, ids) do
     case state.sources do
       %{^topic => {module, source}} ->
-        {fold, changed} =
-          Fold.read(state.fold, topic, ids, safe(fn -> module.read(source, ids) end))
-
+        outcome = safe(fn -> module.read(source, ids) end)
+        failed(topic, ids, outcome)
+        {fold, changed} = Fold.read(state.fold, topic, ids, outcome)
         hold(%{state | fold: fold}, topic, changed)
 
       _ ->
         state
     end
+  end
+
+  # One line for a read that failed and so owes ids: the line that tells a stale row's cause.
+  defp failed(_topic, [], _outcome), do: :ok
+  defp failed(_topic, _ids, {:ok, _}), do: :ok
+  defp failed(_topic, _ids, :unread), do: :ok
+
+  defp failed(topic, ids, outcome) do
+    owed =
+      if ids == :all,
+        do: "every row",
+        else:
+          "#{length(ids)} ids (#{inspect(Enum.take(ids, 10))}#{if length(ids) > 10, do: " …"})"
+
+    Logger.warning("tracker: a read of #{topic} failed, #{owed} owed: #{inspect(outcome)}")
   end
 
   defp safe(fun) do
