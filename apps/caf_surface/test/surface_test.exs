@@ -1952,9 +1952,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, [row]} = CodingAgentFramework.agent_rows(ctx.i, session_id: two.session_id)
 
     assert Enum.sort(Map.keys(row)) ==
-             Enum.sort([:turn, :lost_login, :subagents | Map.keys(listed)])
+             Enum.sort([:turn, :lost_login, :subagents, :owing | Map.keys(listed)])
 
-    assert {row.lost_login, row.subagents} == {nil, []}
+    assert {row.lost_login, row.subagents, row.owing} == {nil, [], []}
     assert {row.id, row.name, row.turn} == {listed.id, "app-unit-two", "working"}
 
     # Ended: stopped once idle, then ended for good.

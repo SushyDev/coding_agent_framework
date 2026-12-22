@@ -761,7 +761,9 @@ defmodule CodingAgentFramework do
   `"gone"`, `"ended"`, or `"unread"` for a row the tree has not read), and `lost_login`: why its
   last start lost its login, `"expired"` or `"logged_out"`, kept once it ended, else nil
   (`Tracker.Tree`'s), and `subagents`: its transcript's subagents as the tree gives them, each
-  with `ended_at`, the ms it ended, nil while it runs (F-594; `Tracker.Tree` says more).
+  with `ended_at`, the ms it ended, nil while it runs (F-594; `Tracker.Tree` says more), and
+  `owing`: the tree's sources whose rows a failed read left to their next cue, `[]` for none
+  (F-766). While one is named, `turn` may be old.
 
   Answers `{:ok, rows}`, oldest first (`{:ok, []}` for no match); `{:refused, {:bad, key}}` for
   a key of no read or a value out of shape (`{:bad, :by}` for a `by` that is not one pair);
@@ -779,8 +781,9 @@ defmodule CodingAgentFramework do
          {:ok, %Config{} = c} <- config(instance),
          {:ok, tracker} <- part(instance, :tracker),
          {:ok, rows} <- Sessions.Agents.read_only(Config.path(c, "caf.db"), c.workstation, by),
-         {:ok, %{agents: tree}} <- turns(rows, tracker) do
+         {:ok, %{agents: tree} = turns} <- turns(rows, tracker) do
       read = Map.new(tree, &{{&1.host, &1.name}, &1})
+      owing = Map.get(turns, :owing, [])
 
       {:ok,
        Enum.map(rows, fn row ->
@@ -789,7 +792,8 @@ defmodule CodingAgentFramework do
          Map.merge(row, %{
            turn: Map.get(agent, :state, "unread"),
            lost_login: agent[:lost_login],
-           subagents: Map.get(agent, :subagents, [])
+           subagents: Map.get(agent, :subagents, []),
+           owing: owing
          })
        end)}
     end

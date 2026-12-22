@@ -390,6 +390,115 @@ defmodule CodingAgentFramework.TrackerTest do
 
   defp reductions, do: elem(Process.info(self(), :reductions), 1)
 
+  # Rows a test changes as a writer would, and reads that fail while it says so: answered
+  # unknown, as a reads row's failure is, or raised, as a busy store raises.
+  defmodule Flaky do
+    @moduledoc false
+    @behaviour CodingAgentFramework.Tracker.Source
+
+    @impl true
+    def open(opts), do: {:ok, Keyword.fetch!(opts, :table)}
+
+    @impl true
+    def describe(opts), do: %{topic: opts[:topic], scope: {"h", "agents"}, kind: :agents}
+
+    @impl true
+    def read(table, ids) do
+      case Agent.get(table, & &1) do
+        %{fail: :unknown} -> {:unknown, :store_busy}
+        %{fail: :raise} -> raise "database is busy"
+        %{rows: rows} when ids == :all -> {:ok, %{read_at: 1, rows: Map.values(rows)}}
+        %{rows: rows} -> {:ok, %{read_at: 1, rows: Enum.flat_map(ids, &List.wrap(rows[&1]))}}
+      end
+    end
+  end
+
+  defp agent(id, status),
+    do: %{
+      id: id,
+      host: "h",
+      name: "d#{id}",
+      kind: "main",
+      parent: nil,
+      project: "app",
+      account: "a",
+      session_id: nil,
+      status: status
+    }
+
+  defp flaky(rows) do
+    {:ok, table} = Agent.start_link(fn -> %{fail: nil, rows: Map.new(rows, &{&1.id, &1})} end)
+
+    {:ok, t} =
+      Tracker.start_link(
+        timer: false,
+        clock: fn -> 10 end,
+        sources: [{Flaky, topic: "sessions:h", table: table}]
+      )
+
+    {table, t}
+  end
+
+  # Each row's status as the view holds it, whether the source shows a problem, and the tree's
+  # owing sources.
+  defp seen(t) do
+    {:ok, view} = Tracker.view(t)
+    {:ok, tree} = Tracker.agents(t)
+    part = view[{"h", "agents"}]
+    statuses = Map.new(part.agents, &{&1.row.name, &1.row.status})
+    {statuses, part.sources["sessions:h"].problem != nil, tree.owing}
+  end
+
+  defp write(table, fail, rows),
+    do:
+      Agent.update(
+        table,
+        &%{&1 | fail: fail, rows: Map.merge(&1.rows, Map.new(rows, fn r -> {r.id, r} end))}
+      )
+
+  for fail <- [:unknown, :raise] do
+    test "a cue whose read failed (#{fail}) is read again with the next cue (F-766)" do
+      {table, t} = flaky([agent(1, "starting")])
+      assert seen(t) == {%{"d1" => "starting"}, false, []}
+
+      # The start is confirmed while the store is busy: the cue of its row meets a failed read.
+      # The row is owed, the source shows its problem, and one line says so.
+      write(table, unquote(fail), [agent(1, "running")])
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          Tracker.cue(t, %{topic: "sessions:h", ids: [1]})
+          assert seen(t) == {%{"d1" => "starting"}, true, ["sessions:h"]}
+        end)
+
+      assert log =~ "tracker: a read of sessions:h failed, 1 ids ([1]) owed"
+
+      # A view's own read answers, but owes nothing read: the problem stays.
+      write(table, nil, [])
+      assert seen(t) == {%{"d1" => "starting"}, true, ["sessions:h"]}
+
+      # Another row's cue reads the owed one too: it reads running, and nothing is owed.
+      write(table, nil, [agent(2, "starting")])
+      Tracker.cue(t, %{topic: "sessions:h", ids: [2]})
+      assert seen(t) == {%{"d1" => "running", "d2" => "starting"}, false, []}
+    end
+  end
+
+  test "a cue of every row whose read failed owes every row (F-766)" do
+    {table, t} = flaky([agent(1, "starting"), agent(2, "starting")])
+
+    write(table, :unknown, [agent(1, "running"), agent(2, "running")])
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Tracker.cue(t, %{topic: "sessions:h"})
+      assert seen(t) == {%{"d1" => "starting", "d2" => "starting"}, true, ["sessions:h"]}
+    end)
+
+    write(table, nil, [])
+    Tracker.cue(t, %{topic: "sessions:h", ids: [1]})
+    assert seen(t) == {%{"d1" => "running", "d2" => "running"}, false, []}
+  end
+
   test "a cue of one row of a large source compares that row, not all of them (F-299)" do
     rows = for i <- 1..@events, do: %{id: i, v: i}
     fold = Fold.new() |> Fold.source("t:h", {"h", "a"}, :events)
