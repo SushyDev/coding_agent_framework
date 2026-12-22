@@ -2478,6 +2478,23 @@ any reply does (new-4).
     start goes on. Before F-646 such a row was refused `interrupted` at its deadline, its work
     lost (`NotLost`, `Break_StartQueue_RestartForgets`). A restart between the clear and the
     call of `Sessions` still loses the start, which settles `interrupted` and is told.
+  - **A start survives a busy store** (F-757, `StartQueue.tla`). Three places lost one before:
+    - `Sessions`' first write of a start met the store's write lock. It made nothing and
+      answered `store_busy`, which `Delegates` read as unknown: the row waited for its deadline
+      and was refused `interrupted`, with no line in the log. The task that made the call now
+      makes it again, under the lease the row holds and until the last moment `Sessions` takes
+      the call, with a warning for each try. Past it the start is refused `store_busy`
+      (`Break_StartQueue_BusyUnknown`).
+    - A step of `Delegates` that met a busy store put its memory back to before the step, and
+      with it the wait of a start the step had just queued. A settle now takes up a `starting`
+      row that keeps its request and has no wait, as a start of `Delegates` does
+      (`Break_StartQueue_NoReask`). Each answer served within a settle, and each row of the idle
+      pass, is a step of its own.
+    - A lease's or a call's answer that met a busy store outside a settle ended `Delegates`, and
+      with it every call of `Sessions` under way. The answer is now put back in its mailbox.
+
+    A refusal at the deadline keeps what the call last answered ("interrupted; its call last
+    answered …"), and one log line says when a waiting start got its lease.
   - **The end.** The lease lasts as long as its work. The `Scheduler` asks the owner of the
     work's row whether the work ended, which the owner answers by the row and its
     `Holder.Process` record (`Delegates.Work` for a delegate's row: live while it may still
@@ -7658,11 +7675,11 @@ behavior is a Break that fails: `StopRefusedWaiting`, `StopUnreadable`, `NoReche
 `Delegates`: the row keeps the start's request while the lease is queued, a restart empties
 `Delegates`' memory and its mailbox, the `Scheduler` refuses a dead requester's entry, and
 `Delegates` takes up each row that still keeps its request at its start. `NotLost` says a
-start is refused `interrupted` only once its lease was granted and its call handed on;
-`KeptIsWaited` says such a row always has a wait in memory while `Delegates` runs; `OneLive`
-says a name has at most one live row; `KeepsPlace` says no grant passes a request first asked
+start is refused `interrupted` only when a restart cut its call; `OneLive` says a name has at most one live row; `KeepsPlace` says no grant passes a request first asked
 earlier; `Told` says every start leaves `starting` and its parent is told. Breaks:
-`RestartForgets` (the behavior before F-646), `SecondStart`, `NewPlace`.
+`RestartForgets` (the behavior before F-646), `SecondStart`, `NewPlace`. Since F-757 a busy store
+may answer a call of `Sessions` or empty a wait from `Delegates`' memory (`StartQueue_Busy`);
+`BusyUnknown` and `NoReask` are the behavior before.
 
 `JobQueue.tla` (F-725) models the durable job queue ("The job queue"): rows that are asked,
 granted under a fence, claimed, beaten, finished, withdrawn, swept and released past a lost
