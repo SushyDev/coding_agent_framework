@@ -188,7 +188,10 @@ defmodule CodingAgentFramework.IntakeBusyTest do
     assert {:unknown, :store_busy} = Intake.pause(intake, {:agent, "a"}, :hold, "op")
 
     :ok = Store.let_go(held)
-    assert {:ok, :sent} = Intake.answer(intake, id, {:deny, "no"})
+    # The busy window lasts one `repay:` past the try that met the store, so an answer in it is
+    # still unknown, with nothing written; one after it is sent.
+    deny = fn -> Intake.answer(intake, id, {:deny, "no"}) end
+    assert {:ok, :sent} = await(deny, scaled(10_000))
     assert %{status: 200} = Task.await(task, scaled(10_000))
     assert {:ok, _row} = row_when(db, &(&1.hold == "answered"))
   end
