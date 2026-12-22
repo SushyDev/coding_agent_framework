@@ -228,6 +228,34 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStart do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.BusyStart do
+  @moduledoc false
+  # Plays `Sessions` for a start whose first write meets a busy store (F-757): the first `busy:`
+  # starts are answered `store_busy` and make nothing, each announced to the test; every other
+  # call goes to the real `Sessions`.
+  use GenServer
+
+  def start_link({sessions, test, busy}),
+    do: GenServer.start_link(__MODULE__, %{sessions: sessions, test: test, busy: busy})
+
+  @impl true
+  def init(s), do: {:ok, s}
+
+  @impl true
+  def handle_call({{:start, name, _, _, _, _}, _timeout}, _from, %{busy: n} = s) when n > 0 do
+    send(s.test, {:start_busy, name})
+    {:reply, {:unknown, :store_busy}, %{s | busy: n - 1}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.sessions, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.HeldAnswer do
   @moduledoc false
   # Plays `Sessions` for a start whose answer comes late (F-620; F-592's new-4): every call goes
@@ -1123,6 +1151,87 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert [_one] = Table.rows(ctx.dtable, "test")
       :ok = __MODULE__.HeldStart.release(standin)
       assert {:ok, %{id: ^id}} = Task.await(first, 30_000)
+    end
+  end
+
+  # F-757 (`StartQueue.tla`'s Send, Reask and NotLost): a start that met a busy store goes on.
+  describe "a start that meets a busy store (F-757)" do
+    test "a call of Sessions answered store_busy is made again, and the start runs", ctx do
+      standin = start_supervised!({__MODULE__.BusyStart, {ctx.sessions, self(), 2}})
+      restart(ctx, sessions: standin)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
+          assert %{status: "running"} = Table.get(ctx.dtable, id)
+        end)
+
+      assert_received {:start_busy, "app-unit-one"}
+      assert_received {:start_busy, "app-unit-one"}
+      assert [_one] = Table.rows(ctx.dtable, "test")
+      assert log =~ "met a busy store, try 1" and log =~ "met a busy store, try 2"
+    end
+
+    test "a queued start's wait lost from memory is asked again by a settle", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      hold(ctx)
+      {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
+      stream_row(ctx, one, &(&1.requests["req-" <> u] != nil))
+      {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
+
+      # What a busy store left when it put a step back: the row, and no wait of it.
+      :sys.replace_state(current(ctx), &%{&1 | pending: %{}})
+      Delegates.cue(current(ctx), %{topic: "sessions:test", ids: []})
+      %{pending: pending} = :sys.get_state(current(ctx))
+      assert [%{id: ^two}] = Map.values(pending)
+      assert [%{req: %{id: _}}] = :sys.get_state(scheduler).entries
+
+      File.rm!(Path.join(ctx.dir, "hold"))
+      allow(ctx, one, u)
+      reported(ctx, one)
+      {:ok, _} = freed(ctx, scheduler, one)
+      assert {:ok, %{id: ^two}} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end)
+    end
+
+    test "a lease answer that meets a busy store is served again, and nothing dies", ctx do
+      alias CodingAgentFramework.Store
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      hold(ctx)
+      {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
+      stream_row(ctx, one, &(&1.requests["req-" <> u] != nil))
+      {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
+      delegates = current(ctx)
+      [request] = Map.keys(:sys.get_state(delegates).pending)
+
+      # The refusal's write meets the held store, so its answer has to come round again.
+      {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+      send(delegates, {:lease, request, {:refused, :no_room}})
+      assert %{busy: %{skipped: n}, pending: pending} = :sys.get_state(delegates, 30_000)
+      assert n >= 1 and is_map_key(pending, request)
+      assert %{status: "starting"} = Table.get(ctx.dtable, two)
+
+      :ok = Store.let_go(held)
+      assert {:ok, %{reason: why}} = row_when(ctx, two, &(&1.status == "refused"))
+      assert why =~ "no_room"
+      assert Process.alive?(delegates) and current(ctx) == delegates
+    end
+
+    test "a refusal at the deadline keeps what the call last answered", ctx do
+      id =
+        Table.starting(ctx.dtable, %{
+          host: "test",
+          branch: "unit/lost",
+          name: "app-unit-lost",
+          model: "opus",
+          brief_uuid: "x",
+          deadline: Agent.get(ctx.clock, & &1)
+        })
+
+      Table.update(ctx.dtable, id, reason: "timeout 30000")
+      Delegates.cue(ctx.delegates, %{topic: "sessions:test", ids: []})
+
+      assert {:ok, %{reason: "interrupted; its call last answered timeout 30000"}} =
+               row_when(ctx, id, &(&1.status == "refused"))
     end
   end
 

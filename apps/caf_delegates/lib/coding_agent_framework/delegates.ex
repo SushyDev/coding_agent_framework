@@ -813,6 +813,7 @@ defmodule CodingAgentFramework.Delegates do
           # its first pass, which reads every name; and the names whose seat read did not
           # answer, read again at the next pass.
           seat_mark: nil,
+          idle_seen: %{},
           seat_names: MapSet.new()
         })
 
@@ -1156,51 +1157,17 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   @impl true
-  def handle_info({ref, answer}, s) when is_reference(ref) do
+  def handle_info({ref, _answer} = message, s) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-
-    case Map.pop(s.pending, ref) do
-      {nil, _} ->
-        {:noreply, s}
-
-      {%{id: id, from: from} = call, pending} ->
-        s = %{s | pending: pending}
-        if call[:act], do: Acts.answered(s.acts, call.act, answer)
-        {reply, s} = answered(s, Table.get(s.db, id), answer)
-        if from, do: GenServer.reply(from, reply)
-        {:noreply, tell_starts(s)}
-    end
+    {_ok_or_busy, s} = taken(message, s)
+    {:noreply, s}
   end
 
-  def handle_info(:deadline, s), do: {:noreply, settle(s)}
+  def handle_info(:deadline, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
 
-  # The one more answer to a queued lease: the start goes on, or is refused.
-  def handle_info({:lease, request, answer}, s) do
-    case Map.pop(s.pending, request) do
-      # A finished delegate's ask for its next turn's seat (F-301).
-      {%{seat: _, id: id}, pending} ->
-        s = %{s | pending: pending}
-        {:noreply, seated(s, Table.get(s.db, id), answer)}
-
-      {%{start: start, from: from, id: id}, pending} ->
-        s = %{s | pending: pending}
-        row = Table.get(s.db, id)
-
-        case answer do
-          {:ok, _lease} ->
-            # The call of Sessions starts now: its agent row is told from an earlier one by it.
-            write(s, row, called_at: s.clock.(), deadline: deadline(s, start.p))
-            {:noreply, s} = began(begin(s, Table.get(s.db, id), start, from), from)
-            {:noreply, tell_starts(s)}
-
-          {:refused, why} ->
-            {:noreply, s} = began(reply(answered(s, row, {:refused, {:lease, why}})), from)
-            {:noreply, tell_starts(s)}
-        end
-
-      {nil, _} ->
-        {:noreply, s}
-    end
+  def handle_info({:lease, _request, _answer} = message, s) do
+    {_ok_or_busy, s} = taken(message, s)
+    {:noreply, s}
   end
 
   def handle_info({:DOWN, ref, :process, _, _}, %{scheduler_ref: ref} = s) do
@@ -1213,6 +1180,70 @@ defmodule CodingAgentFramework.Delegates do
       end)
 
     {:noreply, s}
+  end
+
+  # F-757: an answer that meets a busy store is put back in this process's mailbox, and the
+  # caller stops serving there. Left to raise from `handle_info`, it ended this process and every
+  # call of `Sessions` under way in its tasks; within a settle's step it was lost with each start
+  # served before it, whose waits the step's old state no longer had. Each try waits the store's
+  # own busy bound, so a held store makes no busy loop.
+  defp taken(message, s) do
+    case Skip.write(__MODULE__, s, fn -> take(message, s) end) do
+      {:busy, s} ->
+        send(self(), message)
+        {:busy, s}
+
+      ok ->
+        ok
+    end
+  end
+
+  # The one answer of a call under way.
+  defp take({ref, answer}, s) when is_reference(ref) do
+    case Map.pop(s.pending, ref) do
+      {nil, _} ->
+        s
+
+      {%{id: id, from: from} = call, pending} ->
+        s = %{s | pending: pending}
+        if call[:act], do: Acts.answered(s.acts, call.act, answer)
+        {reply, s} = answered(s, Table.get(s.db, id), answer)
+        if from, do: GenServer.reply(from, reply)
+        tell_now(s)
+    end
+  end
+
+  # The one more answer to a queued lease: the start goes on, or is refused.
+  defp take({:lease, request, answer}, s) do
+    case Map.pop(s.pending, request) do
+      # A finished delegate's ask for its next turn's seat (F-301).
+      {%{seat: _, id: id}, pending} ->
+        s = %{s | pending: pending}
+        seated(s, Table.get(s.db, id), answer)
+
+      {%{start: start, from: from, id: id}, pending} ->
+        s = %{s | pending: pending}
+        row = Table.get(s.db, id)
+
+        case answer do
+          {:ok, _lease} ->
+            Logger.info(
+              "Delegates: start #{id} (#{row.name}) has its lease; its call of Sessions goes"
+            )
+
+            # The call of Sessions starts now: its agent row is told from an earlier one by it.
+            write(s, row, called_at: s.clock.(), deadline: deadline(s, start.p))
+            {:noreply, s} = began(begin(s, Table.get(s.db, id), start, from), from)
+            tell_now(s)
+
+          {:refused, why} ->
+            {:noreply, s} = began(reply(answered(s, row, {:refused, {:lease, why}})), from)
+            tell_now(s)
+        end
+
+      {nil, _} ->
+        s
+    end
   end
 
   # A start with its lease: the brief is stored and marked for the start (`launch_first/3`),
@@ -1504,13 +1535,19 @@ defmodule CodingAgentFramework.Delegates do
               # A resume on another account than its agent row's copies the conversation first.
               {:resume, session_id, copy} ->
                 with :ok <- copy.(),
-                     do: Sessions.resume(s.sessions, row.name, account, session_id, launch, opts)
+                     do:
+                       while_busy(row, opts[:caller_deadline], fn ->
+                         Sessions.resume(s.sessions, row.name, account, session_id, launch, opts)
+                       end)
 
               # A start that names no metadata keeps the row's (`Sessions.start/5`).
               {parent, options, meta} ->
                 launch = launch ++ [parent: parent, options: options]
                 launch = if meta, do: launch ++ [meta: meta], else: launch
-                Sessions.start(s.sessions, row.name, account, launch, opts)
+
+                while_busy(row, opts[:caller_deadline], fn ->
+                  Sessions.start(s.sessions, row.name, account, launch, opts)
+                end)
             end
           end
 
@@ -1532,6 +1569,29 @@ defmodule CodingAgentFramework.Delegates do
     tree = %{project: p, branch: row.branch}
     effort = if row[:effort], do: [effort: row.effort], else: []
     [role: role, kind: :delegate, worktree: tree, model: row.model] ++ effort ++ s.launch
+  end
+
+  # F-757 (`StartQueue.tla`'s Send, `Break_StartQueue_BusyUnknown`): a call whose first write met
+  # a busy store made nothing, as `Sessions` writes its row first. Read as unknown, the start
+  # waited for its row's deadline and was refused `interrupted`, with nothing in the log. The
+  # task makes the call again, under the lease the row holds, until the last moment `Sessions`
+  # takes one. Each try waits the store's own busy bound in `Sessions`, so no pause is added.
+  # Past that moment the answer is a refusal, since no try made anything.
+  defp while_busy(row, by, call, tries \\ 1) do
+    case call.() do
+      {:unknown, :store_busy} ->
+        Logger.warning(
+          "Delegates: the call of Sessions for row #{row.id} (#{row.name}) met a busy store, " <>
+            "try #{tries}; nothing was made"
+        )
+
+        if System.os_time(:millisecond) < by,
+          do: while_busy(row, by, call, tries + 1),
+          else: {:refused, :store_busy}
+
+      answer ->
+        answer
+    end
   end
 
   defp how(agent), do: if(agent && not Agents.headless?(agent), do: :interactive, else: :headless)
@@ -1667,21 +1727,24 @@ defmodule CodingAgentFramework.Delegates do
         serve_fixes(serve(request, from, s))
 
       {ref, _answer} = message when is_reference(ref) and is_map_key(pending, ref) ->
-        serve_fixes(served(handle_info(message, s)))
+        serve_taken(taken(message, s))
 
       {:lease, request, _answer} = message when is_map_key(pending, request) ->
-        serve_fixes(served(handle_info(message, s)))
+        serve_taken(taken(message, s))
 
       # F-638: a row stored to a finished delegate whose seat is free; see `seats/1`.
       {:"$gen_cast", :seats} ->
         drain_seats()
-        serve_fixes(seats(s))
+
+        serve_taken(Skip.write(__MODULE__, s, fn -> seats(s) end))
     after
       0 -> s
     end
   end
 
-  defp served({:noreply, s}), do: s
+  # A busy store stops the serving: what is left is served at the next step, or on its own.
+  defp serve_taken({:ok, s}), do: serve_fixes(s)
+  defp serve_taken({:busy, s}), do: s
 
   defp serve(request, from, s) do
     case handle_call(request, from, s) do
@@ -1838,6 +1901,12 @@ defmodule CodingAgentFramework.Delegates do
   # by a notice under the row's key, which Mailbox takes once; the row's mark is cleared after,
   # so a restart between the two tells nothing twice. A notice not taken stays owed for the
   # next settle.
+  # After an answer's own acts: a busy store here must not serve that answer again (F-757).
+  defp tell_now(s) do
+    {_ok_or_busy, s} = Skip.write(__MODULE__, s, fn -> tell_starts(s) end)
+    s
+  end
+
   defp tell_starts(s) do
     busy = MapSet.new(Map.values(s.pending), & &1.id)
 
@@ -1954,14 +2023,18 @@ defmodule CodingAgentFramework.Delegates do
   defp idle(s, rows) do
     now = s.clock.()
 
-    {seen, s} =
-      Enum.reduce(rows, {%{}, s}, fn row, {seen, s} ->
-        {entry, s} = idle_step(s, Table.get(s.db, row.id), now)
-        seen = if entry, do: Map.put(seen, row.id, entry), else: seen
-        {seen, serve_fixes(s)}
-      end)
+    # F-757: each row is a step, so a busy store keeps what was served after the rows before it.
+    # A pass it stops keeps the entries of the rows it did not reach.
+    step = fn row, s ->
+      {entry, s} = idle_step(s, Table.get(s.db, row.id), now)
+      seen = if entry, do: Map.put(s.idle_seen, row.id, entry), else: s.idle_seen
+      serve_fixes(%{s | idle_seen: seen})
+    end
 
-    %{s | idle: seen}
+    case steps(%{s | idle_seen: %{}}, rows, step) do
+      {:ok, s} -> %{s | idle: s.idle_seen}
+      {:busy, s} -> %{s | idle: Map.merge(s.idle, s.idle_seen)}
+    end
   end
 
   defp idle_step(s, %{status: "running"} = row, now),
@@ -2113,8 +2186,13 @@ defmodule CodingAgentFramework.Delegates do
       Agents.since?(agent, row.called_at) ->
         s
 
+      # F-757 (`StartQueue.tla`'s Reask): a start that keeps its request made no call, and with
+      # no wait in memory its lease's answer has no one to go to. It asks again.
+      status == "starting" and row.start != nil and unasked?(row) ->
+        taken_up(s, row)
+
       s.clock.() >= row.deadline ->
-        elem(answered(s, row, {:refused, "interrupted"}), 1)
+        elem(answered(s, row, {:refused, cut_reason(row)}), 1)
 
       # F-593 (`Delegate.tla`'s CutSettled): a start called under an earlier start id called a
       # `Sessions` that has ended, so no request of it waits; with no agent row, none was taken.
@@ -2162,6 +2240,14 @@ defmodule CodingAgentFramework.Delegates do
   defp settle_row(s, row, agent) do
     if orphan?(s, row, agent), do: orphaned(s, row, agent), else: live_row(s, row, agent)
   end
+
+  # A kept request with no account is an earlier build's (`taken_up/2`), which settles as before.
+  defp unasked?(row),
+    do: match?({:ok, %{account: name}} when is_binary(name), Table.request(row))
+
+  # What the call last answered stays in the refusal: `interrupted` alone hid it (F-757).
+  defp cut_reason(%{reason: nil}), do: "interrupted"
+  defp cut_reason(%{reason: why}), do: "interrupted; its call last answered #{why}"
 
   # The tree gives this process `Sessions`' pid, and a new start id means that whole tree
   # restarted: the `Sessions` the row's call went to ended, and the task that would have sent
