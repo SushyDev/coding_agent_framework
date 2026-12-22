@@ -159,14 +159,21 @@ defmodule CodingAgentFramework.Transcripts.Table do
 
   @doc """
   A stored fold, or a new one when the bytes are not a fold this writer wrote: total, so a
-  broken row is read again from its file's start rather than stopping a read.
+  broken row is read again from its file's start rather than stopping a read. A subagent file's
+  entry stored before F-594 has no `meta_size`, which readers of `files` name directly, so it
+  gets the nil of a file whose meta was not read yet (F-786).
+
+      iex> alias CodingAgentFramework.Transcripts.{Fold, Table}
+      iex> old = %{Fold.new() | files: %{"a1" => %{offset: 9}}}
+      iex> Table.load_fold(:erlang.term_to_binary(old)).files
+      %{"a1" => %{offset: 9, meta_size: nil}}
   """
   @spec load_fold(term) :: Fold.t()
   def load_fold(bytes) when is_binary(bytes) do
     fresh = Fold.new()
 
     case :erlang.binary_to_term(bytes, [:safe]) do
-      %{} = fold -> if Map.keys(fold) == Map.keys(fresh), do: fold, else: fresh
+      %{} = fold -> if Map.keys(fold) == Map.keys(fresh), do: fill_files(fold), else: fresh
       _ -> fresh
     end
   rescue
@@ -174,6 +181,11 @@ defmodule CodingAgentFramework.Transcripts.Table do
   end
 
   def load_fold(_), do: Fold.new()
+
+  defp fill_files(fold) do
+    files = Map.new(fold.files, fn {agent, f} -> {agent, Map.put_new(f, :meta_size, nil)} end)
+    %{fold | files: files}
+  end
 
   defp dump(:fold, fold), do: {:blob, :erlang.term_to_binary(fold)}
   defp dump(_, value), do: value
