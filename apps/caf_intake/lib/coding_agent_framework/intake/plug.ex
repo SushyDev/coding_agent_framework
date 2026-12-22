@@ -77,12 +77,17 @@ defmodule CodingAgentFramework.Intake.Plug do
 
   defp post(conn, intake, account, body) do
     case Intake.post(intake, account, body) do
-      {:ok, stored} when stored in [:stored, :seen, :not_read] ->
+      # `:owed` and `:passed` (F-805): the row waits for a busy store, and the response does
+      # not.
+      {:ok, stored} when stored in [:stored, :seen, :not_read, :owed, :passed] ->
         send_resp(conn, 200, "")
 
       # `wait` is past the hold's own deadline, in case the `Intake` stops answering.
       {:ok, {:held, id, ref, wait}} ->
         hold(conn, intake, id, ref, wait)
+
+      {:ok, {:waiting, ref, wait}} ->
+        waiting(conn, intake, ref, wait)
 
       {:ok, {:decided, body}} ->
         decision(conn, body)
@@ -117,6 +122,29 @@ defmodule CodingAgentFramework.Intake.Plug do
         conn
 
       # The `Intake` stopped: its next start marks this row lost.
+      {:DOWN, ^mon, :process, _, _} ->
+        send_resp(conn, 200, "")
+    after
+      wait -> send_resp(conn, 200, "")
+    end
+  end
+
+  # F-805: a tool call's post whose row waits for a busy store. The `Intake` tells it the hold
+  # once the row is written, or the empty response at the hold's deadline.
+  defp waiting(conn, intake, ref, wait) do
+    mon = Process.monitor(GenServer.whereis(intake) || self())
+
+    receive do
+      {^ref, {:held, id, wait}} ->
+        Process.demonitor(mon, [:flush])
+        hold(conn, intake, id, ref, wait)
+
+      {^ref, {:decided, body}} ->
+        decision(conn, body)
+
+      {^ref, :release} ->
+        send_resp(conn, 200, "")
+
       {:DOWN, ^mon, :process, _, _} ->
         send_resp(conn, 200, "")
     after
