@@ -94,6 +94,14 @@ defmodule CodingAgentFramework.ScreenPartialTest do
                "endings wrapped here.\nA short line, then a real end.\n\nA second `paragraph`."
   end
 
+  test "a background's or an underline's color numbers are no foreground" do
+    for color <- ["48;5;0", "48;5;39", "48;5;38;5;1", "48;2;0;0;39", "58;5;0"] do
+      assert drawn(["\e[38;5;231;#{color}m⏺\e[49m Shaded."]) ==
+               {:ok, %{text: "Shaded.", clipped: false}},
+             color
+    end
+  end
+
   test "a tool call drawn after the reply makes the block no reply" do
     tool = "  \e[38;5;246mRan \e[1m1\e[0m\e[38;5;246m shell command \e[39m"
     assert drawn([@mark <> "Calling the tool.", "", tool]) == {:ok, :past}

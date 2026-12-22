@@ -180,6 +180,9 @@ defmodule CodingAgentFramework.Screen.Partial do
 
   defp colors(["38", "5", n | rest], _now), do: colors(rest, String.to_integer(n))
   defp colors(["38", "2", _, _, _ | rest], _now), do: colors(rest, :rgb)
+  # A background's or an underline's color: its own numbers are no foreground codes.
+  defp colors([code, "5", _ | rest], now) when code in ["48", "58"], do: colors(rest, now)
+  defp colors([code, "2", _, _, _ | rest], now) when code in ["48", "58"], do: colors(rest, now)
   defp colors([code | rest], _now) when code in ["", "0", "39"], do: colors(rest, nil)
   defp colors([_code | rest], now), do: colors(rest, now)
   defp colors([], now), do: now
