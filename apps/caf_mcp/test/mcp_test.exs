@@ -12,17 +12,11 @@ defmodule CodingAgentFramework.MCPTest do
   import CodingAgentFramework.TestHost, only: [test_dir: 0]
 
   alias CodingAgentFramework.{Acts, Grants, MCP, Operator}
+  alias CodingAgentFramework.Logins.Secret
 
   # This app does not use `caf_cli`: the levels here are the test's own, as the surface's are
   # `ClaudeCLI.efforts/0` (its test checks that).
   @efforts ~w(low medium high xhigh max)
-
-  # A struct that keeps its value out of inspect, as `Logins.Secret` does.
-  defmodule Hidden do
-    @moduledoc false
-    @derive {Inspect, except: [:value]}
-    defstruct [:value]
-  end
 
   defmodule StandIn do
     @moduledoc false
@@ -35,7 +29,7 @@ defmodule CodingAgentFramework.MCPTest do
 
       case text do
         "slow" -> {:unknown, {:timeout, 5_000}}
-        "struct" -> {:ok, %{at: ~U[2026-12-22 06:00:00Z], held: %Hidden{value: "s3cret"}}}
+        "struct" -> {:ok, %{at: ~U[2026-12-22 06:00:00Z], held: %Secret{value: "s3cret"}}}
         _ -> {:ok, {:queued, 7}}
       end
     end
@@ -556,7 +550,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert_receive {:message, _, "app-main", "app-fix", "struct"}
     rows = Enum.map(MCP.calls(mcp), &Map.take(&1, [:state, :outcome]))
-    held = inspect(%Hidden{value: "s3cret"})
+    held = inspect(%Secret{value: "s3cret"})
     ok = %{"at" => "2026-12-22T06:00:00Z", "held" => held}
 
     assert {answer, rows} ==

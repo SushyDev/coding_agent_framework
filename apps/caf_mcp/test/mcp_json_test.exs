@@ -4,16 +4,10 @@ defmodule CodingAgentFramework.MCPJSONTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias CodingAgentFramework.Logins.Secret
   alias CodingAgentFramework.MCP
 
   doctest CodingAgentFramework.MCP, only: [json: 1]
-
-  # A struct that keeps its value out of inspect, as `Logins.Secret` does.
-  defmodule Hidden do
-    @moduledoc false
-    @derive {Inspect, except: [:value]}
-    defstruct [:value]
-  end
 
   defmodule Open do
     @moduledoc false
@@ -27,8 +21,8 @@ defmodule CodingAgentFramework.MCPJSONTest do
     assert MCP.json(~T[06:00:00]) == "06:00:00"
     assert MCP.json(Duration.new!(minute: 5)) == "PT5M"
 
-    hidden = MCP.json(%Hidden{value: "s3cret"})
-    assert hidden =~ "Hidden" and not (hidden =~ "s3cret")
+    hidden = MCP.json(%Secret{value: "s3cret"})
+    assert hidden =~ "Secret" and not (hidden =~ "s3cret")
     assert MCP.json(%Open{value: 1}) == inspect(%Open{value: 1})
     assert MCP.json({:ok, %{at: ~D[2026-12-22]}}) == %{"ok" => %{"at" => "2026-12-22"}}
   end
@@ -64,7 +58,7 @@ defmodule CodingAgentFramework.MCPJSONTest do
         ~U[2026-12-22 06:00:00Z],
         ~D[2026-12-22],
         Duration.new!(second: 1),
-        %Hidden{value: "s3cret"},
+        %Secret{value: "s3cret"},
         %Open{value: <<0xFF>>},
         URI.parse("https://user:pass@host/"),
         self(),
@@ -74,7 +68,7 @@ defmodule CodingAgentFramework.MCPJSONTest do
     ])
   end
 
-  defp term do
+  defp any_term do
     tree(leaf(), fn child ->
       one_of([
         list_of(child, max_length: 4),
@@ -89,7 +83,7 @@ defmodule CodingAgentFramework.MCPJSONTest do
   end
 
   property "json/1 then encode never raises, and decodes to what json/1 gave" do
-    check all(t <- term(), max_runs: 500) do
+    check all(t <- any_term(), max_runs: 500) do
       data = MCP.json(t)
       assert JSON.decode!(JSON.encode!(data)) == data
     end
