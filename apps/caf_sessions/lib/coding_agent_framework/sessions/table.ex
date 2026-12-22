@@ -38,7 +38,9 @@ defmodule CodingAgentFramework.Sessions.Table do
   its source is `launch` again until a new reading. `release` is the Claude Code release an
   interactive start launched, as its `--version` reads, or NULL when it was not read. `claude`
   is the path of the program the start launched, by which a release not read is read again
-  after the start's call (F-424), or NULL for a launch that named none. `title`
+  after the start's call (F-424), or NULL for a launch that named none. `mcp` is the JSON list
+  of the MCP config files the last start or resume named (`ClaudeCLI.mcp_configs/2`), or NULL
+  for a row written before they were kept (F-781c). `title`
   is a main session's display title, which its launch gives `--name` and `--remote-control` in
   the name's place, or NULL for none (the name then); the name stays its address (F-275).
   `session_name` and `name_source` are the `name` and `nameSource` of the session file of the
@@ -113,7 +115,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at move_waits)a
+              released_at move_waits mcp)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -126,7 +128,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
-    released_at INTEGER, move_waits TEXT, UNIQUE (host, name));
+    released_at INTEGER, move_waits TEXT, mcp TEXT, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -147,7 +149,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # start launched (F-346), and where the effort came from (F-347), and the model id a switch
   # confirmed (F-357), and the program a start launched (F-424), and the
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
-  # its screen's logged-out line (F-563), and when its main released its worktree (F-640).
+  # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
+  # the MCP config files its launch named (F-781c).
   @added [
     agents: [
       "release TEXT",
@@ -175,7 +178,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "unreadable TEXT",
       "logged_out TEXT",
       "released_at INTEGER",
-      "move_waits TEXT"
+      "move_waits TEXT",
+      "mcp TEXT"
     ]
   ]
 
@@ -339,7 +343,7 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
-         branch options model model_id effort effort_source release claude meta title trust)a
+         branch options model model_id effort effort_source release claude meta title trust mcp)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]

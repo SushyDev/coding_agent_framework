@@ -584,6 +584,45 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:unreadable, name}, Keyword.get(opts, :timeout, @read))
 
   @doc """
+  The names of the MCP servers agent `name`'s launch was given (F-781c): the `mcpServers` keys
+  of each file its last start or resume named (`ClaudeCLI.mcp_configs/2`), its account's
+  `mcp.json` and, when it has one, its own file with `caf` in it. Sorted, each once. Names
+  only: a config holds secrets, so no value of one leaves this function, in an answer or an
+  error.
+
+  The files are read now, so they may have changed since the launch, and the session runs with
+  what they held then. Servers from the project's own `.mcp.json` are not among them: the
+  launch's `--strict-mcp-config` leaves them out of the session too.
+
+  Answers `{:ok, [name]}`; refused `{:no_agent, name}`; unknown `:not_recorded` for an agent
+  last started before its launch's files were kept (never the account's servers alone, a list
+  without `caf` that would look complete), and `{:unread, path}` for a file that does not read
+  as a config. Option `:timeout`.
+
+      Sessions.mcp_servers(sessions, "app-main")
+      #=> {:ok, ["caf", "docs"]}
+  """
+  @spec mcp_servers(GenServer.server(), String.t(), keyword) ::
+          {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
+  def mcp_servers(sessions, name, opts \\ []) do
+    with {:ok, paths} <- call(sessions, {:mcp_configs, name}, Keyword.get(opts, :timeout, @read)),
+         {:ok, names} <- server_names(paths, []),
+         do: {:ok, names |> Enum.uniq() |> Enum.sort()}
+  end
+
+  # Only the keys are taken: a file's text and its values stay in this function.
+  defp server_names([], names), do: {:ok, names}
+
+  defp server_names([path | rest], names) do
+    with {:ok, text} <- File.read(path),
+         {:ok, %{"mcpServers" => %{} = servers}} <- JSON.decode(text) do
+      server_names(rest, names ++ Map.keys(servers))
+    else
+      _ -> {:unknown, {:unread, path}}
+    end
+  end
+
+  @doc """
   Takes way out `way`, `:redraw` or `:interrupt`, of agent `name`'s unreadable prompt opened at
   `at` (F-503c, `Inlet.tla`'s Way): `Inlet.mend/4` in the caller's process, then the field
   written by its answer. A recognized screen (`{:ok, :readable}` or `{:ok, :mended}`) closes
@@ -1228,6 +1267,9 @@ defmodule CodingAgentFramework.Sessions do
          row = Map.put(row, :release, release_of(release)),
          # The program's path, so a release not read is read again after the call (F-424).
          row = Map.put(row, :claude, if(role == :parent, do: launch[:claude])),
+         # The files the launch names, so its servers can be read later (F-781c).
+         {:ok, mcp} <- ClaudeCLI.mcp_configs(account, launch),
+         row = Map.put(row, :mcp, JSON.encode!(mcp)),
          {:ok, viewer} <- viewer_command(state, row),
          {:ok, act} <- claim(state, name, resume) do
       # RowWritten: the row first, as starting, with the start's wall-clock deadline.
@@ -1433,6 +1475,18 @@ defmodule CodingAgentFramework.Sessions do
         Table.update(state.db, row.id, meta: text)
         announce(state, row)
         {:ok, Table.get(state.db, state.host.name, name)}
+      end
+
+    {:reply, reply, state}
+  end
+
+  # The row's files are read in the caller: this process reads no file for a read.
+  defp handle_request({:mcp_configs, name}, _from, state) do
+    reply =
+      case Table.get(state.db, state.host.name, name) do
+        nil -> {:refused, {:no_agent, name}}
+        %{mcp: nil} -> {:unknown, :not_recorded}
+        %{mcp: text} -> JSON.decode(text)
       end
 
     {:reply, reply, state}
