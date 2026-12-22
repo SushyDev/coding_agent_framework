@@ -19,7 +19,8 @@
 (* resume's own deadline, F-211, which bounds its launch too, F-212; the  *)
 (* way back's own deadline and the parent told when it fails, F-581; the  *)
 (* drain's bound, its blocker named and escalated once, F-690; a          *)
-(* handover's refresh on the same account, F-788):                         *)
+(* handover's refresh on the same account, and its switch to another     *)
+(* account, F-788):                                                        *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -242,6 +243,25 @@
 (* seen. The prompt's turn is cut and kept in the transcript, as in a      *)
 (* move; the draft is lost (`late`, not counted in `lost`). No row of      *)
 (* Mailbox's is cut: it marks nothing into a stopping row.                 *)
+(*                                                                         *)
+(* A handover's switch (Switch, F-788): the refresh, to the other account *)
+(* the app names. The act's row holds the target and the old account,     *)
+(* release, model and effort, all written before the stop, so a restart   *)
+(* at any phase goes back to the same place. A target the pick finds not  *)
+(* usable refuses the act before its stop: nothing is touched. Once the   *)
+(* old process is gone its transcript is copied to the target, under a    *)
+(* temporary name and renamed into place, as the Mover copies today; a    *)
+(* copy that fails is a failed start. The target is read usable again at  *)
+(* the resume. A new process there that is wrong is stopped as in the     *)
+(* refresh; a login that fails after the resume is one (another report,   *)
+(* or none by the deadline). The way back first copies the target's       *)
+(* transcript, with whatever the new process wrote, back to the old       *)
+(* account, again renamed into place, so a copy cut halfway or by a       *)
+(* restart leaves the old file whole. A copy back that fails leaves what  *)
+(* the new process wrote on the target alone, named (`lost`, `turns`).    *)
+(* Then the session is resumed once on the old account and program; when *)
+(* that account is not usable either, the row is left down there with     *)
+(* both reasons. No third account is ever tried.                          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -266,6 +286,7 @@ CONSTANTS
     Slow,          \* Sessions may answer the move's resume unknown and start it later (F-687)
     Endless,       \* a background command may never end by itself; the drain is bounded (F-690)
     Refresh,       \* the Mover's act is a handover's refresh on the same account, not a move (F-788)
+    Switch,        \* the refresh goes to the other account: a handover's switch (F-788)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -300,7 +321,10 @@ Breaks == {
     "NoBoxRead",         \* a refresh's stop does not read the input box
     "NoVerify",          \* a refresh counts its new process done before it reported what was wanted
     "NoVerifyBound",     \* a refresh waits for its new process's report with no deadline
-    "KillNoRead"         \* a refresh stops a new process that is wrong with no safe read first
+    "KillNoRead",        \* a refresh stops a new process that is wrong with no safe read first
+    "NoCopyBack",        \* a switch's way back resumes on the old account with no copy back
+    "CopyInPlace",       \* a switch's copy back writes in place: a cut copy leaves part of it
+    "BackNewProgram"     \* a switch's way back takes the program from the config in force
 }
 
 ASSUME Break \in Breaks
@@ -313,7 +337,10 @@ ASSUME Endless \in BOOLEAN
 \* A refresh is a main session's (interactive) on its own account; the move's other parts stay
 \* in the move's own configurations.
 ASSUME Refresh \in BOOLEAN
-ASSUME Refresh => ~(Limited \/ Headless \/ Resumes \/ Flags \/ Unsure \/ Slow \/ Endless)
+ASSUME Refresh => ~(Limited \/ Headless \/ Resumes \/ Unsure \/ Slow \/ Endless)
+\* A switch reads the app's flag on its target and on the old account (Flags); a refresh on the
+\* same account reads none.
+ASSUME Switch \in BOOLEAN /\ (Switch => Refresh) /\ ((Refresh /\ Flags) => Switch)
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -393,7 +420,9 @@ VARIABLES
     box,           \* the input box: "empty", "draft", "late" (typed after the stop's read)
     reasons,       \* ghost: the reasons the refresh failed, "new" and "old"
     reported,      \* the new process's status line reported its release and model
-    verifyPast     \* the verify deadline passed with no report (a field of the row)
+    verifyPast,    \* the verify deadline passed with no report (a field of the row)
+    copyTo,        \* a switch's copy to the target: "none", "done", "failed"
+    copyBack       \* a switch's copy back to the old account: "none", "done", "failed"
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -414,7 +443,7 @@ wvars == <<back, told, sid>>
 svars == <<inflight, inflightTo, unanswered, stuck>>
 
 \* What only a refresh and a person's draft change.
-hvars == <<prog, asked, refused, box, reasons, reported, verifyPast>>
+hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack>>
 
 vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
@@ -429,6 +458,11 @@ H(A) == A /\ UNCHANGED hvars
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
 Here == record.account
+
+\* The account a switch goes to: the other one. A switch's old account is Home, which its row
+\* holds.
+Other == CHOOSE a \in Accounts : a # Home
+IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(t, 1, Len(s)) = s
 
 \* The process Mailbox sees: the row's, while it runs.
 Current == IF record.pid \in Pids THEN record.pid ELSE 0
@@ -500,7 +534,7 @@ Init ==
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
     /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
-    /\ reported = FALSE /\ verifyPast = FALSE
+    /\ reported = FALSE /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -1183,25 +1217,38 @@ BoxTyped ==
     /\ Refresh /\ box = "empty" /\ \E p \in Live : p.pid = Current
     /\ box' = IF readAt = Current THEN "late" ELSE "draft"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
-                   asked, refused, reasons, reported, verifyPast>>
+                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack>>
 
 BoxCleared ==
     /\ Refresh /\ box # "empty"
     /\ box' = "empty"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
-                   asked, refused, reasons, reported, verifyPast>>
+                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack>>
 
 \* The queue calls the refresh (Handover.tla), a call of its own: same account, no pick, no
-\* copy, no drain. With Calls it is the act the Mover claimed. Sessions' row says stopping.
+\* copy, no drain; a switch's target is the other account, which its pick reads usable. With
+\* Calls it is the act the Mover claimed. Sessions' row says stopping.
 RefreshAsked ==
     /\ Refresh /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
     /\ Current # 0 /\ record.status = "running"
+    /\ target' = IF Switch THEN Other ELSE Home
+    /\ target' \notin flagged
     /\ asked' = TRUE
     /\ record' = [record EXCEPT !.status = "stopping"]
     /\ phase' = "stopping"
-    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, readAt, ends,
+    /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, readAt, ends,
                    lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, refused, box,
-                   reasons, reported, verifyPast>>
+                   reasons, reported, verifyPast, copyTo, copyBack>>
+
+\* A switch's pick finds its target not usable (the app flags it, or it is not logged in): the
+\* act is refused before its stop, and the session is not touched.
+PickRefused ==
+    /\ Switch /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
+    /\ Current # 0 /\ record.status = "running" /\ Other \in flagged
+    /\ asked' = TRUE /\ refused' = TRUE
+    /\ act' = IF act = "open" THEN "unbegun" ELSE act
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
+                   wvars, svars, prog, box, reasons, reported, verifyPast, copyTo, copyBack>>
 
 \* What the stop's read must find: the turn ended (a subagent, a tool call, `run_delegate`, and a
 \* dialog the process waits on are in it; an ask through the MCP tool is not, and holds nothing),
@@ -1229,15 +1276,15 @@ RefreshRead ==
                     /\ act' = IF act = "open" THEN "unbegun" ELSE act
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, ends, lost,
                    turned, dvars, lvars, outer, press, taken, held, callerPid, wvars, svars, prog,
-                   asked, box, reasons, reported, verifyPast>>
+                   asked, box, reasons, reported, verifyPast, copyTo, copyBack>>
 
-\* A process of the session on its own account, running `pg`, the same session id resumed with
-\* no row as its prompt. Its box starts empty.
-RefreshProc(pg, ph) ==
+\* A process of the session on account a (its own, or a switch's target), running `pg`, the same
+\* session id resumed with no row as its prompt. Its box starts empty.
+RefreshProc(a, pg, ph) ==
     /\ nextPid' = nextPid + 1
-    /\ procs' = procs \cup {[pid |-> nextPid + 1, account |-> Here, ending |-> FALSE]}
-    /\ record' = [pid |-> nextPid + 1, account |-> Here, status |-> "running"]
-    /\ resumedWith' = transcript[Here]
+    /\ procs' = procs \cup {[pid |-> nextPid + 1, account |-> a, ending |-> FALSE]}
+    /\ record' = [pid |-> nextPid + 1, account |-> a, status |-> "running"]
+    /\ resumedWith' = transcript[a]
     /\ phase' = ph /\ turned' = FALSE /\ prog' = pg /\ box' = "empty"
     /\ reported' = FALSE /\ verifyPast' = FALSE
 
@@ -1245,14 +1292,32 @@ RefreshProc(pg, ph) ==
 RefreshKeeps ==
     UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs, crashes,
                 transcript, target, copied, readAt, ends, lost, dvars, lvars, outer, cvars, svars,
-                asked, refused>>
+                asked, refused, copyTo, copyBack>>
 
-\* The old process is gone: the launch names the new program and model, marked a handover. It
-\* comes up running what was wanted, or another release or model, or it fails to start.
+\* A switch copies the old account's transcript to the target once the old process is gone,
+\* under a temporary name renamed into place: whole, or not at all. A copy that fails is a
+\* failed start, and the way back resumes on the old account, which nothing touched.
+CopiedTo ==
+    /\ Switch /\ up /\ phase \in {"stopping", "ending"} /\ procs = {} /\ ~Starting
+    /\ copyTo = "none"
+    /\ \/ /\ transcript' = [transcript EXCEPT ![target] = transcript[Home]] /\ copyTo' = "done"
+          /\ UNCHANGED <<phase, reasons>>
+       \/ /\ copyTo' = "failed" /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+          /\ UNCHANGED transcript
+    /\ UNCHANGED <<up, restarts, work, target, copied, resumedWith, record, readAt, ends, lost,
+                   turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
+                   reported, verifyPast, copyBack>>
+
+\* The old process is gone (and a switch's copy is whole): the launch names the new program and
+\* model, marked a handover, on the target. It comes up running what was wanted, or another
+\* release or model, or it fails to start; a switch's target is read usable again first.
 RefreshLaunch ==
     /\ Refresh /\ up /\ phase \in {"stopping", "ending"} /\ procs = {} /\ ~Starting
+    /\ ~Switch \/ copyTo = "done"
     /\ ~\E i \in Ids : row[i].st = "sending"
-    /\ \/ \E pg \in {"new", "other"} : RefreshProc(pg, "verifying") /\ UNCHANGED <<wvars, reasons>>
+    /\ \/ /\ target \notin flagged
+          /\ \E pg \in {"new", "other"} : RefreshProc(target, pg, "verifying")
+          /\ UNCHANGED <<wvars, reasons>>
        \/ /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
           /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, prog, box, wvars, reported,
                          verifyPast>>
@@ -1262,7 +1327,7 @@ RefreshLaunch ==
 VerifyKeeps ==
     UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                 phase, ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked,
-                refused, box, reasons>>
+                refused, box, reasons, copyTo, copyBack>>
 
 \* The new process's status line reports its release and model. It may never report (a startup
 \* dialog, a status line that stays silent): nothing makes this step happen.
@@ -1306,7 +1371,7 @@ RefreshKill ==
     /\ UNCHANGED <<up, restarts, level, nextPid, turn, bg, bgCount, delegates, prompts, msgs,
                    crashes, transcript, target, copied, resumedWith, record, readAt, ends,
                    turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
-                   reported, verifyPast>>
+                   reported, verifyPast, copyTo, copyBack>>
 
 \* The new process dies while it verifies (as a crash, counted with them): the start failed.
 RefreshDies(p) ==
@@ -1320,16 +1385,43 @@ RefreshDies(p) ==
     /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
     /\ UNCHANGED <<up, restarts, level, nextPid, bgCount, delegates, prompts, msgs, transcript,
                    target, copied, resumedWith, record, readAt, lost, turned, lvars, outer,
-                   cvars, wvars, svars, prog, asked, refused, box, reported, verifyPast>>
+                   cvars, wvars, svars, prog, asked, refused, box, reported, verifyPast, copyTo,
+                   copyBack>>
 
-\* The way back, once: the old program, model and effort. When it fails too, the row is left down
-\* resumable, the act fails with both reasons, and its parent is told. Under NoWayBack the new
-\* start's failure leaves it down at once.
+\* A switch's way back, once a new process ran on the target: the target's transcript, with
+\* whatever that process wrote, is copied back to the old account, under a temporary name renamed
+\* into place, so a copy cut halfway or by a restart leaves the old file whole. The row names the
+\* old account again. A copy back that fails leaves the old transcript as it was, and what the
+\* new process wrote is named (`turns`) when there is any. Under NoCopyBack nothing is copied or
+\* named; under CopyInPlace a failed copy leaves part of the target's in place.
+CopiedBack ==
+    /\ Switch /\ up /\ phase = "returning" /\ procs = {} /\ ~Starting /\ Here # Home
+    /\ record' = [record EXCEPT !.account = Home]
+    /\ \/ /\ Break # "NoCopyBack"
+          /\ transcript' = [transcript EXCEPT ![Home] = transcript[target]]
+          /\ copyBack' = "done" /\ UNCHANGED lost
+       \/ /\ copyBack' = "failed"
+          /\ IF Break = "CopyInPlace"
+             THEN \E k \in 0..Len(transcript[target]) :
+                    transcript' = [transcript EXCEPT ![Home] = SubSeq(transcript[target], 1, k)]
+             ELSE UNCHANGED transcript
+          /\ lost' = IF Break = "NoCopyBack" \/ transcript[target] = transcript[Home] THEN lost
+                     ELSE lost \cup {[kind |-> "turns", id |-> 0]}
+    /\ UNCHANGED <<up, restarts, work, target, copied, resumedWith, readAt, ends, turned, dvars,
+                   lvars, outer, cvars, wvars, svars, prog, asked, refused, box, reasons,
+                   reported, verifyPast, copyTo>>
+
+\* The way back, once, on the old account (a switch's after its copy back): the old program,
+\* model and effort, from the row. When it fails too, or the old account is not usable either,
+\* the row is left down there resumable, the act fails with both reasons, and its parent is told;
+\* no third account is tried. Under NoWayBack the new start's failure leaves it down at once;
+\* under BackNewProgram the way back takes the program from the config in force.
 RefreshBack ==
-    /\ Refresh /\ up /\ phase = "returning" /\ procs = {} /\ ~Starting
+    /\ Refresh /\ up /\ phase = "returning" /\ procs = {} /\ ~Starting /\ Here = Home
     /\ ~\E i \in Ids : row[i].st = "sending"
-    /\ \/ /\ Break # "NoWayBack"
-          /\ RefreshProc("old", "reverted") /\ back' = TRUE
+    /\ \/ /\ Break # "NoWayBack" /\ Home \notin flagged
+          /\ RefreshProc(Home, IF Break = "BackNewProgram" THEN "new" ELSE "old", "reverted")
+          /\ back' = TRUE
           /\ UNCHANGED <<told, sid, reasons>>
        \/ /\ phase' = "failed" /\ prog' = "old"
           /\ reasons' = reasons \cup (IF Break = "NoWayBack" THEN {} ELSE {"old"})
@@ -1340,7 +1432,7 @@ RefreshBack ==
 RefreshNext ==
     \/ BoxTyped \/ BoxCleared \/ RefreshAsked \/ RefreshRead \/ RefreshLaunch \/ Report
     \/ VerifyBoundPasses \/ Verified \/ RefreshKill \/ \E p \in procs : RefreshDies(p)
-    \/ RefreshBack
+    \/ RefreshBack \/ PickRefused \/ CopiedTo \/ CopiedBack
 
 -----------------------------------------------------------------------------
 OldNext ==
@@ -1412,6 +1504,7 @@ Fairness ==
     /\ WF_vars(RefreshRead) /\ WF_vars(RefreshLaunch) /\ WF_vars(Verified)
     /\ WF_vars(VerifyBoundPasses) /\ SF_vars(RefreshKill) /\ WF_vars(RefreshBack)
     /\ WF_vars(phase = "verifying" /\ BoxCleared)
+    /\ WF_vars(CopiedTo) /\ WF_vars(CopiedBack)
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -1440,6 +1533,7 @@ TypeOK ==
     /\ prog \in {"old", "new", "other"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
     /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
     /\ reported \in BOOLEAN /\ verifyPast \in BOOLEAN
+    /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
     /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
     /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
@@ -1611,5 +1705,25 @@ RefreshFailsKnown == (Refresh /\ phase = "failed") => reasons = {"new", "old"}
 \* A refresh asked ends: refused, done, back on the old program, or left down resumable, also
 \* when its new process never reports. Under NoVerifyBound it waits for the report for ever.
 RefreshSettles == (phase = "stopping") ~> phase \in {"idle", "moved", "reverted", "failed"}
+
+\* A switch never makes a copy of the conversation shorter or partial: from before the stop to
+\* the end of the way back, every account's transcript only grows, so what was there before the
+\* stop is never lost. Under CopyInPlace a copy back cut halfway leaves part of it.
+CopiesOnlyGrow == [][\A a \in Accounts : IsPrefix(transcript[a], transcript'[a])]_vars
+
+\* A switch's way back keeps the conversation whole: the old account's transcript is then the
+\* target's, with what the new process wrote, or that is named (`turns`). Under NoCopyBack it is
+\* left on the target, unnamed.
+ConversationWhole ==
+    (Switch /\ phase = "returning" /\ copyBack # "none") =>
+        (transcript[Home] = transcript[target] \/ [kind |-> "turns", id |-> 0] \in lost)
+
+\* Only what a failed new process wrote may be lost, and then named: no background command and
+\* no draft.
+OnlyTurnsLost == \A l \in lost : l.kind = "turns"
+
+\* The way back is on the old account and program, as the row holds them. Under BackNewProgram it
+\* runs the program of the config in force.
+BackIsOld == (Refresh /\ phase = "reverted") => (prog = "old" /\ Here = Home)
 
 =============================================================================
