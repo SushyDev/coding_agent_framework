@@ -60,6 +60,7 @@ CONSTANTS
     MaxTargets,   \* targets the app declares over the behavior, 1..MaxTargets in order
     MaxRestarts,  \* restarts of the app's node
     MaxOutside,   \* starts of an agent outside the queue
+    MaxRetries,   \* a person's retries of failed agents
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -69,7 +70,10 @@ Breaks == {
     "GoOnAfterFailure", \* a failure does not hold the rest
     "AnyOrder",         \* `first` and `last` are not kept
     "LastEarly",        \* one in `last` begins before every other one is settled
-    "SecondAct"         \* the ask after a restart or an unknown answer claims a second act
+    "SecondAct",        \* the ask after a restart or an unknown answer claims a second act
+    "PassDrops",        \* a pass also drops the agent: a passed waiting agent never begins
+    "RetryKeepsHold",   \* a retry judges the agent again but keeps its hold
+    "RetryOldAttempt"   \* the hand-over after a retry claims under the old attempt's key
 }
 
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -77,7 +81,7 @@ Firsts == Range(First)
 Lasts == Range(Last)
 
 ASSUME Break \in Breaks
-ASSUME \A c \in {MaxRefusals, MaxRestarts, MaxOutside} : c \in Nat
+ASSUME \A c \in {MaxRefusals, MaxRestarts, MaxOutside, MaxRetries} : c \in Nat
 ASSUME MaxTargets \in Nat \ {0}
 ASSUME First \in Seq(Agents) /\ Last \in Seq(Agents)
 ASSUME Cardinality(Firsts) = Len(First) /\ Cardinality(Lasts) = Len(Last)
@@ -115,13 +119,20 @@ VARIABLES
     held,      \* failed agents a person has not released
     runs,      \* agent -> its facts: Unread (-1), 0 (an old release or model), or a target
     restarts,  \* restarts of the app's node so far
-    outside    \* starts outside the queue so far
+    outside,   \* starts outside the queue so far
+    passed,    \* agents a person passed (`passed` on the row): no longer before any other
+    retries,   \* a person's retries so far
+    fresh      \* ghost: agent -> the act on its row was claimed in its attempt now
 
-vars == <<target, st, act, actOn, claims, asked, safe, refusals, held, runs, restarts, outside>>
+\* What only a person's pass and retry change, and the attempt's own ghost.
+pvars == <<passed, retries, fresh>>
 
-\* An agent no longer in the way: its facts read the target, it is done, or it failed and a
-\* person released it.
-Settled(b) == st[b] \in {"current", "done"} \/ (st[b] = "failed" /\ b \notin held)
+vars == <<target, st, act, actOn, claims, asked, safe, refusals, held, runs, restarts, outside,
+          pvars>>
+
+\* An agent no longer in the way: its facts read the target, it is done, or a person passed it
+\* (a released failure is a passed one).
+Settled(b) == st[b] \in {"current", "done"} \/ b \in passed
 
 \* Its act runs: claimed and not yet reported or ended.
 Running(b) == act[b] \in {"open", "up"}
@@ -139,23 +150,32 @@ Init ==
     /\ safe = [a \in Agents |-> FALSE]
     /\ refusals = [a \in Agents |-> 0]
     /\ held = {} /\ restarts = 0 /\ outside = 0
+    /\ passed = {} /\ retries = 0 /\ fresh = [a \in Agents |-> FALSE]
 
 \* A cue: one of its reads changes, the turn ends or begins, a draft is typed, and so on.
 Cue(a) ==
     /\ safe' = [safe EXCEPT ![a] = ~@]
-    /\ UNCHANGED <<target, st, act, actOn, claims, asked, refusals, held, runs, restarts, outside>>
+    /\ UNCHANGED <<target, st, act, actOn, claims, asked, refusals, held, runs, restarts, outside,
+                   pvars>>
 
 \* Its turn, at a safe moment, its facts read: no failure held, everyone before it settled, no
-\* other agent handing over. The row is written first: a new attempt.
+\* other agent handing over. A passed agent is still handed over (under PassDrops it is not).
+\* The row is written first: a new attempt, with no act claimed yet (under RetryOldAttempt a
+\* hand-over after a retry or a refusal keeps the old attempt's key and its act).
 Begin(a) ==
     /\ st[a] = "waiting" /\ safe[a] /\ runs[a] # Unread
     /\ held = {} \/ Break = "GoOnAfterFailure"
     /\ \A b \in Ordered(a) : Settled(b)
     /\ (~\E b \in Agents : st[b] = "handing_over") \/ Break = "TwoAtOnce"
+    /\ a \notin passed \/ Break # "PassDrops"
     /\ st' = [st EXCEPT ![a] = "handing_over"]
-    /\ act' = [act EXCEPT ![a] = "none"] /\ actOn' = [actOn EXCEPT ![a] = 0]
-    /\ claims' = [claims EXCEPT ![a] = 0] /\ asked' = [asked EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<target, safe, refusals, held, runs, restarts, outside>>
+    /\ fresh' = [fresh EXCEPT ![a] = FALSE]
+    /\ IF Break = "RetryOldAttempt"
+       THEN UNCHANGED <<act, actOn, claims>>
+       ELSE /\ act' = [act EXCEPT ![a] = "none"] /\ actOn' = [actOn EXCEPT ![a] = 0]
+            /\ claims' = [claims EXCEPT ![a] = 0]
+    /\ asked' = [asked EXCEPT ![a] = FALSE]
+    /\ UNCHANGED <<target, safe, refusals, held, runs, restarts, outside, passed, retries>>
 
 \* The ask of the Mover for the act: claimed once under its key, the same act answered to an
 \* ask again; the answer may be lost (unknown), and the queue asks again. Under SecondAct an ask
@@ -165,9 +185,10 @@ Ask(a) ==
     /\ IF claims[a] = 0 \/ Break = "SecondAct"
        THEN /\ claims' = [claims EXCEPT ![a] = @ + 1]
             /\ act' = [act EXCEPT ![a] = "open"] /\ actOn' = [actOn EXCEPT ![a] = target]
-       ELSE UNCHANGED <<claims, act, actOn>>
+            /\ fresh' = [fresh EXCEPT ![a] = TRUE]
+       ELSE UNCHANGED <<claims, act, actOn, fresh>>
     /\ \E heard \in BOOLEAN : asked' = [asked EXCEPT ![a] = heard]
-    /\ UNCHANGED <<target, st, safe, refusals, held, runs, restarts, outside>>
+    /\ UNCHANGED <<target, st, safe, refusals, held, runs, restarts, outside, passed, retries>>
 
 \* The refresh's stop refused it: the act settles as not begun and the agent is judged again.
 Refused(a) ==
@@ -176,19 +197,21 @@ Refused(a) ==
     /\ st' = [st EXCEPT ![a] = Judged(runs[a], target)]
     /\ refusals' = [refusals EXCEPT ![a] = @ + 1]
     /\ safe' = [safe EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<target, actOn, claims, asked, held, runs, restarts, outside>>
+    /\ UNCHANGED <<target, actOn, claims, asked, held, runs, restarts, outside, pvars>>
 
 \* The old process is gone and the new one is up.
 Up(a) ==
     /\ act[a] = "open"
     /\ act' = [act EXCEPT ![a] = "up"] /\ runs' = [runs EXCEPT ![a] = Unread]
-    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside>>
+    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside,
+                   pvars>>
 
 \* Its status line reports its act's target.
 Reported(a) ==
     /\ act[a] = "up"
     /\ act' = [act EXCEPT ![a] = "moved"] /\ runs' = [runs EXCEPT ![a] = actOn[a]]
-    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside>>
+    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside,
+                   pvars>>
 
 \* The new start failed, died, reported another or nothing by its deadline: back on the old
 \* program, or left down.
@@ -196,7 +219,8 @@ Fails(a) ==
     /\ act[a] \in {"open", "up"}
     /\ \/ act' = [act EXCEPT ![a] = "back"] /\ runs' = [runs EXCEPT ![a] = 0]
        \/ act' = [act EXCEPT ![a] = "failed"] /\ runs' = [runs EXCEPT ![a] = Unread]
-    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside>>
+    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, restarts, outside,
+                   pvars>>
 
 \* The queue reads the act: done once its target was reported (under EarlyNext once the new
 \* process is up). An act on an old target leaves the agent judged by its facts.
@@ -205,23 +229,43 @@ Done(a) ==
     /\ act[a] = "moved" \/ (Break = "EarlyNext" /\ act[a] = "up")
     /\ st' = [st EXCEPT ![a] = IF actOn[a] = target THEN "done" ELSE Judged(runs[a], target)]
     /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, held, runs, restarts,
-                   outside>>
+                   outside, pvars>>
 
 \* A failed act on the target fails the agent and holds the rest (under EarlyNext an agent
-\* counted done may fail later). One on an old target holds nothing.
+\* counted done may fail later). A passed agent that fails again is a new failure: it holds
+\* again and is no longer passed. One on an old target holds nothing.
 Failed(a) ==
     /\ st[a] \in {"handing_over", "done"} /\ act[a] \in {"back", "failed"}
     /\ IF actOn[a] = target
-       THEN st' = [st EXCEPT ![a] = "failed"] /\ held' = held \cup {a}
-       ELSE st' = [st EXCEPT ![a] = Judged(runs[a], target)] /\ UNCHANGED held
-    /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, runs, restarts, outside>>
+       THEN /\ st' = [st EXCEPT ![a] = "failed"] /\ held' = held \cup {a}
+            /\ passed' = passed \ {a}
+       ELSE /\ st' = [st EXCEPT ![a] = Judged(runs[a], target)]
+            /\ UNCHANGED <<held, passed>>
+    /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, runs, restarts, outside,
+                   retries, fresh>>
 
-\* A person releases a failure: the rest go on, and the failed agent stays as it is.
-Release(a) ==
-    /\ a \in held
+\* A person retries a failed agent (`Handover.retry/3`): it is judged again by its facts, its
+\* hold and its pass end, so it stands before the others again, and its next Begin is a new
+\* attempt. One left down reads not running, so it waits until someone resumes it. Under
+\* RetryKeepsHold its hold stays.
+Retry(a) ==
+    /\ st[a] = "failed" /\ retries < MaxRetries
+    /\ retries' = retries + 1
+    /\ st' = [st EXCEPT ![a] = Judged(runs[a], target)]
+    /\ held' = IF Break = "RetryKeepsHold" THEN held ELSE held \ {a}
+    /\ passed' = passed \ {a}
+    /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, runs, restarts, outside,
+                   fresh>>
+
+\* A person passes a failed or waiting agent (`Handover.pass/3`): its hold ends and it no longer
+\* stands before any other agent. Nothing else changes: a failed one stays failed, a waiting one
+\* is still handed over when its turn is safe. A pass of a passed agent changes nothing.
+Pass(a) ==
+    /\ st[a] \in {"failed", "waiting"} /\ a \notin passed
+    /\ passed' = passed \cup {a}
     /\ held' = held \ {a}
-    /\ UNCHANGED <<target, st, act, actOn, claims, asked, safe, refusals, runs, restarts,
-                   outside>>
+    /\ UNCHANGED <<target, st, act, actOn, claims, asked, safe, refusals, runs, restarts, outside,
+                   retries, fresh>>
 
 \* A person or its parent starts the agent, or it stops: its facts change, and a waiting or
 \* current agent is judged again. Not while it hands over: its row is the Mover's then.
@@ -231,7 +275,7 @@ Outside(a) ==
     /\ \E r \in {Unread, 0, target} \ {runs[a]} :
          /\ runs' = [runs EXCEPT ![a] = r]
          /\ st' = [st EXCEPT ![a] = IF @ \in {"waiting", "current"} THEN Judged(r, target) ELSE @]
-    /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, held, restarts>>
+    /\ UNCHANGED <<target, act, actOn, claims, asked, safe, refusals, held, restarts, pvars>>
 
 \* An agent handing over whose act is claimed keeps its row; any other is judged again.
 Rejudged(a, t) ==
@@ -239,27 +283,27 @@ Rejudged(a, t) ==
 
 \* The app's node restarts, with the same target or the next one. The queue's memory goes: it
 \* asks again. A new target judges again every agent with no claimed act, and ends the old
-\* target's holds; the same one keeps every row.
+\* target's holds and passes; the same one keeps every row, its holds and its passes.
 Restart ==
     /\ restarts < MaxRestarts /\ restarts' = restarts + 1
     /\ asked' = [a \in Agents |-> FALSE]
     /\ \E t \in {target, target + 1} \cap Targets :
          /\ target' = t
          /\ IF t = target
-            THEN UNCHANGED <<st, held>>
+            THEN UNCHANGED <<st, held, passed>>
             ELSE /\ st' = [a \in Agents |-> Rejudged(a, t)]
-                 /\ held' = {}
-    /\ UNCHANGED <<act, actOn, claims, safe, refusals, runs, outside>>
+                 /\ held' = {} /\ passed' = {}
+    /\ UNCHANGED <<act, actOn, claims, safe, refusals, runs, outside, retries, fresh>>
 
 Next ==
     \/ Restart
     \/ \E a \in Agents :
          \/ Cue(a) \/ Begin(a) \/ Ask(a) \/ Refused(a) \/ Up(a) \/ Reported(a) \/ Fails(a)
-         \/ Done(a) \/ Failed(a) \/ Release(a) \/ Outside(a)
+         \/ Done(a) \/ Failed(a) \/ Retry(a) \/ Pass(a) \/ Outside(a)
 
 \* Checked where each agent's safe moment comes back (a main always busy stays waiting, as it
-\* should); the queue asks and reads, and the Mover settles its acts. A person's release, a
-\* restart and a start outside the queue are not fair.
+\* should); the queue asks and reads, and the Mover settles its acts. A person's retry and pass,
+\* a restart and a start outside the queue are not fair.
 Fairness ==
     \A a \in Agents :
         /\ WF_vars(~safe[a] /\ Cue(a))
@@ -283,6 +327,14 @@ TypeOK ==
     /\ refusals \in [Agents -> 0..MaxRefusals]
     /\ held \subseteq Agents /\ runs \in [Agents -> Facts]
     /\ restarts \in 0..MaxRestarts /\ outside \in 0..MaxOutside
+    /\ passed \subseteq Agents /\ retries \in 0..MaxRetries /\ fresh \in [Agents -> BOOLEAN]
+
+\* A hold is a failure's: a retry ends it with the failure.
+HoldIsFailure == \A a \in held : st[a] = "failed"
+
+\* A failure or a hand-over done is read from an act claimed in the agent's attempt now, never
+\* from an earlier attempt's act.
+OwnAttempt == \A a \in Agents : st[a] \in {"done", "failed"} /\ act[a] # "none" => fresh[a]
 
 \* One agent at a time: at most one refresh runs, from its claim to its report or its end.
 OneAtATime == Cardinality({a \in Agents : Running(a)}) <= 1
@@ -308,16 +360,29 @@ OrderKept == [][\A a \in Agents : Begins(a) => \A b \in Before(a) : Settled(b)]_
 \* A failure holds the rest: nothing begins until a person released it.
 FailureHolds == [][\A a \in Agents : Begins(a) => held = {}]_vars
 
-\* A restart with the same target never releases a failure or tries it again.
+\* A restart with the same target never releases a failure, tries it again or drops a pass; a
+\* new target ends every pass.
 RestartKeepsFailures ==
-    [][(restarts' # restarts /\ target' = target) =>
-         (held' = held /\ \A a \in Agents : st[a] = "failed" => st'[a] = "failed")]_vars
+    [][restarts' # restarts =>
+         IF target' = target
+         THEN /\ held' = held /\ passed' = passed
+              /\ \A a \in Agents : st[a] = "failed" => st'[a] = "failed"
+         ELSE passed' = {}]_vars
+
+\* A passed agent that waits is still handed over once it may begin: its facts read, no hold,
+\* every agent before it settled. Under PassDrops it waits for ever.
+PassedGoesOn ==
+    \A a \in Agents :
+        (/\ a \in passed /\ st[a] = "waiting" /\ runs[a] # Unread /\ held = {}
+         /\ \A b \in Before(a) : Settled(b))
+        ~> (\/ st[a] # "waiting" \/ a \notin passed \/ runs[a] = Unread \/ held # {}
+            \/ \E b \in Before(a) : ~Settled(b))
 
 \* An agent that waits on facts not read: its own, or those of one before it.
 OnUnread(a) ==
     st[a] = "waiting" /\ \E b \in Before(a) \cup {a} : st[b] = "waiting" /\ runs[b] = Unread
 
 \* The queue ends: a failure holds it for a person, or every agent is settled or waits on facts
-\* not read. Release is not fair, so a hold may stay for ever.
+\* not read. A retry and a pass are not fair, so a hold may stay for ever.
 QueueEnds == <>[](held # {} \/ \A a \in Agents : Settled(a) \/ OnUnread(a))
 =============================================================================
