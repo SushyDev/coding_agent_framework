@@ -1056,15 +1056,16 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # running row's text twice once it moved: for its turn and for its own turns (`turns_read/4`).
   test "a running delegate's turn is read again only once its transcript moved", ctx do
     {path, _id} = running(ctx, "unit/one", 1)
-    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
-    :sys.get_state(ctx.delegates)
+    assert {:ok, _} = turn_kept(ctx)
 
+    # A `:deadline` of the row's own may settle among the cues.
     calls = settles(ctx, 3)
-    assert Enum.count(calls, &(&1 == :settle)) == 3
+    assert Enum.count(calls, &(&1 == :settle)) >= 3
     assert Enum.count(calls, &(&1 == :text)) == 0
 
-    lines(path, [tool_line(2)])
-    assert Enum.count(settles(ctx, 1), &(&1 == :text)) > 0
+    # Counted from before the write: a settle between the write and the cue would keep the turn.
+    calls = settles(ctx, 1, fn -> lines(path, [tool_line(2)]) end)
+    assert Enum.count(calls, &(&1 == :text)) > 0
     assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 0
   end
 
@@ -1073,7 +1074,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # a later rewrite after a settle's sizing would leave a kept turn in neither file nor fold.
   test "a turn read from a file the reader has not folded is not kept", ctx do
     {path, _id} = running(ctx, "unit/one", 1)
-    assert Enum.count(settles(ctx, 1), &(&1 == :text)) > 0
+    assert {:ok, _} = turn_kept(ctx)
 
     :ok = :sys.suspend(ctx.delegates)
     lines(path, [tool_line(2)])
@@ -1144,11 +1145,23 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     %{"type" => "assistant", "message" => %{"id" => "m#{n}", "content" => [tool]}}
   end
 
-  # `n` settles, one cue each, and the calls of `settle/1` and `Transcripts.text/5` they made.
-  defp settles(ctx, n) do
+  # Cues until the one running delegate's turn is kept (F-758), whichever settle read it.
+  defp turn_kept(ctx) do
+    await(fn ->
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+      own = Map.values(:sys.get_state(ctx.delegates, 600_000).own)
+      keys = Enum.flat_map(own, &Map.keys/1)
+      if Enum.any?(keys, &match?({:turn, _}, &1)), do: {:ok, keys}
+    end)
+  end
+
+  # `n` settles, one cue each, and the calls of `settle/1` and `Transcripts.text/5` made since
+  # just before `change`.
+  defp settles(ctx, n, change \\ fn -> :ok end) do
     :erlang.trace_pattern({CodingAgentFramework.Delegates, :settle, 1}, true, [:local])
     :erlang.trace_pattern({Transcripts, :text, 5}, [{:_, [], [{:return_trace}]}], [:local])
     :erlang.trace(ctx.delegates, true, [:call])
+    change.()
 
     for _ <- 1..n do
       Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
