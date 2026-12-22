@@ -85,6 +85,10 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
         tokens: ~r/\A↓ (\d+(?:\.\d+)?)(k?) tokens\z/u,
         tool: ~r/\A  (Running .+)\z/u
       },
+      # A reply's text as it is drawn (F-751, `turn-ended-after-tool`): its mark in color 231
+      # (an auto mode notice's is in 246, an error's in 220), and a folded tool call's summary
+      # (`  Ran 1 shell command`), two columns in as a reply's further lines are, in 246.
+      partial: %{marks: ["⏺", "●"], mark: 231, tool: 246},
       # A reply's mark, an earlier prompt's echo, and a result line under it: `⎿`, a space and
       # a no-break space, each further line five columns in (F-555's capture of the timeout).
       message: ~r/\A[●⏺] /u,

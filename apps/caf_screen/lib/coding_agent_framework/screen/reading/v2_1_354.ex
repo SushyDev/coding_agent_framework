@@ -52,6 +52,9 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
       wait: ~r/\AContinuing (?:automatically at (.+?)|shortly) · esc to cancel(?: · .+)?\z/u,
       retrying: ~r/\A\S \S.* · retrying in \d+s · attempt \d+\/\d+\z/u,
       message: ~r/\A[●⏺∷] /u,
+      # A folded tool call's summary is drawn in 248 (`turn-ended-after-tool`); the mark is as
+      # on 2.1.322.
+      partial: %{old.partial | tool: 248},
       error: ~r/\A((?:API Error: \d{3}\b|Request timed out\. ).*)\z/u,
       menu: %{
         footers: [

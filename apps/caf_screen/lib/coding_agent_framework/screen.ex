@@ -391,7 +391,15 @@ defmodule CodingAgentFramework.Screen do
   @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
   @cursor_on_dim ~r/\e\[7m\X\e\[(?:0;)?2m/u
 
-  defp reading(release) when is_binary(release) do
+  @doc """
+  The reading of `release` (`Screen.Reading`), for a reader beside `read/2` such as
+  `Screen.Partial`, or `:no_reading` when no module reads that release.
+
+      iex> CodingAgentFramework.Screen.reading("0.0.1")
+      :no_reading
+  """
+  @spec reading(term) :: {:ok, Reading.t()} | :no_reading
+  def reading(release) when is_binary(release) do
     # Only a version string reaches Module.concat, so the atoms it makes stay few.
     with true <- Regex.match?(~r/\A\d{1,4}\.\d{1,4}\.\d{1,4}\z/, release),
          module = Module.concat(Reading, "V" <> String.replace(release, ".", "_")),
@@ -402,7 +410,7 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  defp reading(_release), do: :no_reading
+  def reading(_release), do: :no_reading
 
   # Each line with its escapes dropped, and each as typed: with the runs drawn dim dropped too,
   # for the input line (a prompt suggestion is drawn dim). Trailing spaces say nothing, and a
