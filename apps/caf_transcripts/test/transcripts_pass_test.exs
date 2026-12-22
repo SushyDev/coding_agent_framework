@@ -1,0 +1,127 @@
+defmodule CodingAgentFramework.TranscriptsPassTest do
+  # A read of every known session sizes the files first and reads only the ones that changed
+  # (F-743, `model/tla/TranscriptPass.tla`). The host's sh and tail are wrapped: each sh run
+  # adds a line to `runs`, and each tail names the file it reads in `reads`.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.Transcripts
+
+  # More than one sizing run's worth (200), so the pass sizes in two runs.
+  @sessions 250
+
+  defp line(map), do: JSON.encode!(map) <> "\n"
+
+  defp prompt(id), do: line(%{type: "user", promptId: id, message: %{content: "go #{id}"}})
+
+  defp side(id),
+    do: line(%{type: "user", isSidechain: true, agentId: "g1", message: %{content: id}})
+
+  defp wrap(dir, name, body) do
+    path = Path.join(dir, name)
+    File.write!(path, "#!#{program!(:sh)}\n" <> body)
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  defp logged(path) do
+    lines = path |> File.read!() |> String.split("\n", trim: true)
+    File.write!(path, "")
+    lines
+  end
+
+  setup do
+    dir = test_dir()
+    runs = Path.join(dir, "runs")
+    reads = Path.join(dir, "reads")
+    File.write!(runs, "")
+    File.write!(reads, "")
+
+    sh = wrap(dir, "sh", "printf 'run\\n' >> #{runs}\nexec #{program!(:sh)} \"$@\"\n")
+
+    tail =
+      wrap(dir, "tail", """
+      for a; do f="$a"; done
+      printf '%s\\n' "$f" >> #{reads}
+      exec #{program!(:tail)} "$@"
+      """)
+
+    sessions =
+      for n <- 1..@sessions do
+        path = Path.join(dir, "s#{n}.jsonl")
+        File.write!(path, prompt("p#{n}"))
+        {"work", "s#{n}", path}
+      end
+
+    # One session has a subagent's own file beside it.
+    sub = Path.join([dir, "s2", "subagents"])
+    File.mkdir_p!(sub)
+    File.write!(Path.join(sub, "agent-g1.meta.json"), line(%{toolUseId: "t1"}))
+    File.write!(Path.join(sub, "agent-g1.jsonl"), side("a"))
+
+    t =
+      start_supervised!(
+        {Transcripts,
+         programs: programs(host(), %{sh: sh, tail: tail}),
+         accounts: ["work"],
+         db: Path.join(dir, "t.db")}
+      )
+
+    {:ok, %{failed: []}} = Transcripts.read(t, sessions, timeout: scaled(300_000))
+    logged(runs)
+    logged(reads)
+    %{t: t, dir: dir, runs: runs, reads: reads}
+  end
+
+  defp pass(ctx) do
+    {:ok, result} = Transcripts.read(ctx.t, :known, timeout: scaled(60_000))
+    {result, logged(ctx.runs), logged(ctx.reads)}
+  end
+
+  test "a pass reads only the files that changed, and never an ended unchanged one", ctx do
+    # Nothing changed: the pass is its two sizing runs and reads no file.
+    assert {%{failed: [], ids: []}, ["run", "run"], []} = pass(ctx)
+
+    grown = Path.join(ctx.dir, "s1.jsonl")
+    File.write!(grown, prompt("p1b"), [:append])
+    sub = Path.join([ctx.dir, "s2", "subagents", "agent-g1.jsonl"])
+    File.write!(sub, side("b"), [:append])
+    shrunk = Path.join(ctx.dir, "s3.jsonl")
+    File.write!(shrunk, "")
+    gone = Path.join(ctx.dir, "s4.jsonl")
+    File.rm!(gone)
+
+    {%{failed: []}, runs, reads} = pass(ctx)
+
+    # Only the sessions that changed are read: s1's file, s2's main file and its subagent's,
+    # s3's file. s4's is gone: its read finds no file before tail runs.
+    assert Enum.sort(Enum.uniq(reads)) ==
+             Enum.sort([grown, Path.join(ctx.dir, "s2.jsonl"), sub, shrunk])
+
+    # The pass is bounded: two sizing runs, and one run per read and for the gone file.
+    assert length(runs) == 2 + length(reads) + 1
+
+    {:ok, s1} = Transcripts.session(ctx.t, "work", "s1")
+    assert "p1b" in Enum.map(s1.prompts, & &1.prompt_id)
+    {:ok, s3} = Transcripts.session(ctx.t, "work", "s3")
+    assert s3.problem == "rewritten"
+    {:ok, s4} = Transcripts.session(ctx.t, "work", "s4")
+    assert s4.problem == "no_file"
+
+    # Once read, each is unchanged again, the gone file too.
+    assert {%{failed: []}, ["run", "run"], []} = pass(ctx)
+  end
+
+  test "a file that cannot be sized is named in failed, never passed over", ctx do
+    locked = Path.join(ctx.dir, "s5.jsonl")
+    File.chmod!(locked, 0o000)
+
+    assert {%{failed: [{"work", "s5", {:unsized, :no_size}}]}, ["run", "run"], []} = pass(ctx)
+    assert {%{failed: [{"work", "s5", {:unsized, :no_size}}]}, _, []} = pass(ctx)
+
+    File.chmod!(locked, 0o644)
+    File.write!(locked, prompt("p5b"), [:append])
+    assert {%{failed: []}, _, [^locked]} = pass(ctx)
+  end
+end

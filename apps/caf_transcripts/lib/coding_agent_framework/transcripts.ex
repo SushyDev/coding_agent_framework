@@ -44,6 +44,14 @@ defmodule CodingAgentFramework.Transcripts do
   last `first_read:` bytes, from a whole line, and its entry says `partial: true`. A file that disappears keeps what was read of it, and its `files` entry says
   `no_file`; a line of it the fold cannot read is a problem naming the file.
 
+  **A read sizes first** (F-743, `model/tla/TranscriptPass.tla`): one shell run of the host's wc
+  per 200 sessions sizes each main file and every file in its `subagents/`. A session whose
+  sizes are those its fold read to (the main file at its offset, each subagent's file at its
+  own, no file gone or new) is not read, so an ended session costs only its share of the
+  sizing. A session that could not be sized is named in `failed` as `{:unsized, reason}` and
+  sized again by the next read. The one change the sizes cannot see is a file rewritten to
+  exactly the size its fold read to; Claude Code only appends, and the next line shows it.
+
   A read whose shell fails leaves that session as it was and names it in `failed`. A file
   that shrank or was replaced is folded again from its start, and its row says `rewritten` and
   counts it in `rewrites`. After a write that changed an account's rows, or its first read,
@@ -112,6 +120,21 @@ defmodule CodingAgentFramework.Transcripts do
   "$w" -c -- "$@" 2>/dev/null
   exit 0
   """
+
+  # `$1` is the host's wc, the rest the main files of a read's sessions. A main file that is not
+  # there is named `nofile`; then one wc sizes every main file and every file in its session's
+  # `subagents/`. A file wc cannot size is left out (its complaint goes to /dev/null): a main
+  # file is then unsized, and a subagent's file is gone, as `@list` has it.
+  @sizes ~S"""
+  w="$1"; shift
+  for f; do [ -f "$f" ] || printf 'nofile %s\n' "$f"; done
+  for f; do set -- "$@" "${f%.jsonl}"/subagents/agent-*; done
+  "$w" -c -- "$@" 2>/dev/null
+  exit 0
+  """
+  # Sessions per sizing run: the run's arguments, with every subagent's file, stay far below
+  # the host's argument limit.
+  @sizes_per_run 200
 
   @doc """
   Starts a `Transcripts`. Options: `programs:` (the host's, naming sh, tail, head and wc),
@@ -182,7 +205,8 @@ defmodule CodingAgentFramework.Transcripts do
   Reads these `{account, session_id, path}` transcripts now, or every session read before with
   `:known`. Answers `{:ok, %{ids: ids, failed: [{account, session_id, reason}]}}`; a session id a
   move copied is in two accounts, so a failure names both. A read records a read
-  of each account it names, and `:known` of every account.
+  of each account it names, and `:known` of every account. Only a session whose sizes changed
+  is read; one that could not be sized fails with `{:unsized, reason}`.
   """
   @spec read(GenServer.server(), [{String.t(), String.t(), String.t()}] | :known, keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -1115,13 +1139,18 @@ defmodule CodingAgentFramework.Transcripts do
     do: read_now(state, sessions, sessions |> Enum.map(&elem(&1, 0)) |> Enum.uniq())
 
   defp read_now(state, sessions, accounts) do
+    sizes = sizes(state, for({_, _, path} <- sessions, do: path))
+
     {puts, failed, folds} =
       Enum.reduce(sessions, {%{}, [], state.folds}, fn {account, sid, path},
                                                        {puts, failed, folds} ->
         key = {account, sid}
         before = Map.get(folds, key, %{path: path, fold: Fold.new(), rewrites: 0, problem: nil})
 
-        case read_one(state, %{before | path: path}) do
+        case read_sized(state, %{before | path: path}, sizes[path]) do
+          :unchanged ->
+            {puts, failed, folds}
+
           {:ok, ^before} ->
             {puts, failed, folds}
 
@@ -1172,13 +1201,105 @@ defmodule CodingAgentFramework.Transcripts do
     {{:ok, %{ids: ids, failed: Enum.reverse(failed)}}, %{state | folds: folds}}
   end
 
-  defp read_one(state, s) do
+  defp read_sized(_state, _s, {:unsized, reason}), do: {:unknown, {:unsized, reason}}
+
+  defp read_sized(state, s, {:ok, sized}) do
+    if unchanged?(s, sized), do: :unchanged, else: read_one(state, s, {sized.files, sized.metas})
+  end
+
+  # Whether a read of `s` would find nothing, by `read_file/6`'s own rules: its main file is at
+  # its fold's offset (or still gone), and each subagent's file at the size its fold read to,
+  # its meta at the size last folded, none new and none gone. The offset, not a size kept
+  # from an earlier pass, so a file rewritten between its sizing and its read is compared with
+  # what was read of it (`TranscriptPass.tla`'s Break "SeenSized").
+  defp unchanged?(%{problem: "no_file"}, sized), do: sized.main == :no_file
+
+  defp unchanged?(s, sized) do
+    files = s.fold.files
+
+    sized.main == s.fold.offset and
+      Enum.all?(sized.files, fn {agent, size} ->
+        file_unchanged?(files[agent], size, sized.metas[agent])
+      end) and
+      Enum.all?(files, fn {agent, f} ->
+        f.problem == "no_file" or is_map_key(sized.files, agent)
+      end)
+  end
+
+  defp file_unchanged?(%{not_read: :finished, size: size}, size, _meta), do: true
+
+  defp file_unchanged?(%{not_read: nil, offset: size, problem: problem} = f, size, meta)
+       when problem != "no_file",
+       do: meta == nil or meta == f.meta_size
+
+  defp file_unchanged?(_file, _size, _meta), do: false
+
+  # Each main path's sizes, `{:ok, %{main: bytes | :no_file, files: ..., metas: ...}}` with
+  # `list/2`'s maps, or `{:unsized, reason}`: one run per `@sizes_per_run` paths.
+  defp sizes(state, paths) do
+    paths
+    |> Enum.uniq()
+    |> Enum.chunk_every(@sizes_per_run)
+    |> Enum.reduce(%{}, fn chunk, acc ->
+      run = run(state, ["-c", @sizes, "sh", state.programs.wc | chunk])
+      Map.merge(acc, sized(chunk, run))
+    end)
+  end
+
+  defp sized(chunk, {:ok, %{status: 0, output: out}}) do
+    lines = String.split(out, "\n", trim: true)
+    gone = MapSet.new(for "nofile " <> path <- lines, do: path)
+
+    listed =
+      for line <- lines,
+          [_, n, path] <- [Regex.run(~r/^\s*(\d+) (.+)$/, line)],
+          do: {path, String.to_integer(n)}
+
+    main = Map.new(listed)
+    roots = Map.new(chunk, &{String.replace_suffix(&1, ".jsonl", ""), &1})
+
+    found =
+      for {path, n} <- listed,
+          dir = Path.dirname(path),
+          Path.basename(dir) == "subagents",
+          owner = roots[Path.dirname(dir)],
+          owner != nil,
+          [_, agent, kind] <-
+            [Regex.run(~r/^agent-(.+)\.(jsonl|meta\.json)$/, Path.basename(path))],
+          do: {owner, kind, agent, n}
+
+    subagents = Enum.group_by(found, &elem(&1, 0))
+
+    Map.new(chunk, fn path ->
+      found = Map.get(subagents, path, [])
+      files = for {_, "jsonl", agent, n} <- found, into: %{}, do: {agent, n}
+      metas = for {_, "meta.json", agent, n} <- found, into: %{}, do: {agent, n}
+
+      cond do
+        MapSet.member?(gone, path) -> {path, {:ok, %{main: :no_file, files: %{}, metas: %{}}}}
+        is_map_key(main, path) -> {path, {:ok, %{main: main[path], files: files, metas: metas}}}
+        true -> {path, {:unsized, :no_size}}
+      end
+    end)
+  end
+
+  defp sized(chunk, run) do
+    reason =
+      case run do
+        {:ok, %{status: status, output: out}} -> {:sh, status, String.slice(out, 0, 200)}
+        {_, reason} -> reason
+      end
+
+    Map.new(chunk, &{&1, {:unsized, reason}})
+  end
+
+  defp read_one(state, s, listing) do
     case main(state, s.path, s.fold) do
       {:ok, fold} ->
-        subagent_files(state, %{s | fold: fold, problem: nil})
+        subagent_files(state, %{s | fold: fold, problem: nil}, listing)
 
       :rewritten ->
-        with {:ok, s} <- again(state, s), do: subagent_files(state, s)
+        with {:ok, s} <- again(state, s), do: subagent_files(state, s, listing)
 
       :no_file when s.fold.offset == 0 ->
         {:ok, %{s | problem: "no_file"}}
@@ -1214,13 +1335,13 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
-  defp subagent_files(_state, %{problem: "no_file"} = s), do: {:ok, s}
+  defp subagent_files(_state, %{problem: "no_file"} = s, _listing), do: {:ok, s}
 
-  defp subagent_files(state, s) do
+  # `listing` is the `subagents/` directory's sizes from the read's sizing run.
+  defp subagent_files(state, s, {listed, metas}) do
     dir = Path.join(Path.rootname(s.path), "subagents")
 
-    with {:ok, {listed, metas}} <- list(state, dir),
-         {:ok, fold} <- read_files(state, dir, s.fold, listed, metas) do
+    with {:ok, fold} <- read_files(state, dir, s.fold, listed, metas) do
       gone =
         for {agent, f} <- fold.files,
             f.problem != "no_file",
