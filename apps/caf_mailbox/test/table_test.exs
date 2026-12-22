@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Mailbox.Table
-  alias CodingAgentFramework.TestHost
+  alias CodingAgentFramework.{Store, TestHost}
   alias Exqlite.Sqlite3
 
   doctest Table
@@ -114,6 +114,30 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
     assert Table.rename_reset(db) == :current
     assert capture_log(fn -> assert {:ok, _} = Table.open(path) end) == ""
     assert %{mode: "steer"} = Table.get(db, 5)
+  end
+
+  # F-767: the SQL each read runs is caught as it runs, so a later change to either query
+  # that loses its index fails here.
+  test "the open rows and the rides read through their indexes, not a scan of every row" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "plan.db"))
+
+    assert plan(db, fn -> Table.open_rows(db) end) =~ "INDEX messages_open"
+
+    assert plan(db, fn -> Table.unanswered_rides(db, "s1", ["u1", "u2"]) end) =~
+             "INDEX messages_ride"
+  end
+
+  defp plan(db, read) do
+    :erlang.trace_pattern({Store, :query, 3}, true, [:local])
+    :erlang.trace(self(), true, [:call])
+    read.()
+    :erlang.trace(self(), false, [:call])
+    :erlang.trace_pattern({Store, :query, 3}, false, [:local])
+    assert_received {:trace, _, :call, {Store, :query, [_, sql, args]}}
+
+    db
+    |> Store.query("EXPLAIN QUERY PLAN " <> sql, args)
+    |> Enum.map_join("\n", &List.last/1)
   end
 
   defp reply(from, uuid, key),

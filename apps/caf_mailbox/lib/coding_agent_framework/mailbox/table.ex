@@ -105,9 +105,14 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "head TEXT",
     "replaced_by INTEGER"
   ]
+  # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
+  # Without these, each such read scans every row the store keeps.
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
   CREATE UNIQUE INDEX IF NOT EXISTS messages_uuid ON messages (uuid);
+  CREATE INDEX IF NOT EXISTS messages_open ON messages (status)
+    WHERE status IN ('queued', 'sending', 'unknown');
+  CREATE INDEX IF NOT EXISTS messages_ride ON messages (at) WHERE via = 'ride';
   """
 
   @type db :: Store.db()
@@ -238,12 +243,14 @@ defmodule CodingAgentFramework.Mailbox.Table do
   (F-458); a row made due again first, then oldest first.
   """
   @spec open_rows(db) :: [map]
+  # The first term is `messages_open`'s own, word for word: SQLite uses a partial index only
+  # for a query that names its condition.
   def open_rows(db),
     do:
       select(
         db,
-        "(status IN ('queued', 'sending') OR (status = 'unknown' AND via = 'tool_context')) " <>
-          "ORDER BY again DESC, id",
+        "status IN ('queued', 'sending', 'unknown') AND " <>
+          "(status != 'unknown' OR via = 'tool_context') ORDER BY again DESC, id",
         []
       )
 
