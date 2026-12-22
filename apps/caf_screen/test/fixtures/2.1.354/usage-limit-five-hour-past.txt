@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Sonnet 5.6 · Claude Max
+ ▝▝   ▝▝   /work/repo
+
+
+❯ go limsec
+
+  [delivery 3b78b516-0c9c-497c-84c4-3764a3974c00]
+  ⎿  You've hit your 5-hour limit · resets 11:21am (UTC) · out of usage credits
+
+∷ Usage limit reached · set to continue automatically at 11:21am
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── work-main ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 11:21am
+    Continuing shortly · esc to cancel
+
+  ⏵⏵ auto mode on (shift+tab to cycle)

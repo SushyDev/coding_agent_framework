@@ -6,6 +6,8 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
 
   # The healer's go-on, which it types when it reads a limit's end as an ended turn.
   @go_on "Your turn stopped at a usage limit"
+  # The limit menu's title; the box's footer, which the menu replaces, shows it gone.
+  @menu {"What do you want to do?", "shift+tab to cycle"}
 
   # The 5-hour limit, its reset minutes away (L-7).
   @minutes [{:limit, "five_hour", 600}]
@@ -47,11 +49,14 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
   # warning in the menu's rule; the menu reads either way (F-554).
   test "the weekly limit, days away: caf stops the menu's wait and offers the move" do
     {ctx, t0} = start_limited!("limweek", @days)
+    # The far limit opens the menu at once (S-70). The healer may press it within moments, so
+    # the screen is no witness (F-554): its first capture is recorded when a poll sees it, and
+    # read as the menu.
+    menu = record_shown(ctx, ctx.main, @menu, "limit-days-menu-drawn", 60_000)
+    assert match?({:not_seen, _}, menu) or match?({:ok, {:ok, %{kind: :usage_limit_menu}}}, menu)
     mark = await_marked!(ctx, "seven_day")
     assert_in_delta mark["until"], t0 + 4 * 86_400, 60
-    # The far limit opens the menu at once (S-70), read as the limit's own: the healer keeps
-    # its options on the mark. The healer may press it within moments, so the screen is no
-    # witness (F-554).
+    # Read as the limit's own: the healer keeps its options on the mark.
     await_menu_read!(ctx)
     record_screen!(ctx, ctx.main, "limit-days-menu", inspect(reading(ctx, ctx.main)))
 

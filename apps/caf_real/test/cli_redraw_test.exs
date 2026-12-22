@@ -80,7 +80,7 @@ defmodule CodingAgentFramework.Cli.RedrawTest do
   end
 
   defp redraw!(ctx) do
-    {:ok, key} = Screen.redraw_key("2.1.322")
+    {:ok, key} = Screen.redraw_key(release())
     {:ok, server} = Tmux.CLI.new(TestHost.programs(), {:socket, Path.join(ctx.home, "tmux.sock")})
     {:ok, panes} = Tmux.list_panes(server)
     %{pane: pane} = Enum.find(panes, &match?(%{tag: tag} when tag == ctx.main, &1))
