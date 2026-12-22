@@ -90,6 +90,8 @@ defmodule CodingAgentFramework.SessionsCuesTest do
 
   # The scope of each settle `sessions` ran while `fun` did, in order.
   defp settles(sessions, fun) do
+    # The start's own settle is over once it answers, so it is not counted.
+    :sys.get_state(sessions, scaled(10_000))
     trace = :trace.session_create(:f795, self(), [])
     :trace.function(trace, {Sessions, :settle, 3}, true, [:local])
     :trace.process(trace, sessions, true, [:call])
