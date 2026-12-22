@@ -273,6 +273,36 @@ defmodule CodingAgentFramework.Transcripts do
     do: call(transcripts, {:text, {account, session_id}, from, Keyword.get(opts, :max)}, opts)
 
   @doc """
+  The transcript at `path` from byte `from`, as it is now, read in the caller's process
+  (F-767), as `conversation/3` reads: it never waits behind the reader's own reads. It runs the
+  host and programs the reader set at its start, and changes nothing the reader keeps.
+
+  Options: `timeout:` (ms, #{@timeout} by default), the whole call's bound, and `max:` (bytes),
+  as `text/5`'s. Answers `{:ok, %{bytes: bytes, from: from}}`, `{:refused, :no_file}`,
+  `{:refused, :no_transcripts}` when `transcripts` is not a running reader on this node,
+  `{:refused, {:bad, :timeout}}`, or `{:unknown, reason}`, `{:timeout, ms}` once the call's
+  time has passed.
+
+      Transcripts.file_text(transcripts, path, 812, timeout: 5_000)
+      #=> {:ok, %{bytes: "{\\"type\\":\\"user\\",…}\\n", from: 812}}
+  """
+  @spec file_text(GenServer.server(), Path.t(), non_neg_integer, keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def file_text(transcripts, path, from, opts \\ []) when is_integer(from) and from >= 0 do
+    timeout = Keyword.get(opts, :timeout, @timeout)
+
+    with true <- (is_integer(timeout) and timeout >= 0) or {:refused, {:bad, :timeout}},
+         {:ok, state} <- reader(transcripts, timeout),
+         {:ok, bytes} <- tail(state, path, from, Keyword.get(opts, :max)) do
+      {:ok, %{bytes: bytes, from: from}}
+    else
+      :no_file -> {:refused, :no_file}
+      {:deadline, ms} -> {:unknown, {:timeout, ms}}
+      other -> other
+    end
+  end
+
+  @doc """
   How far the reader has read the session `{account, session_id}`'s transcript: its fold's
   offset in bytes, with no file read (F-261). A caller that read the transcript before keeps
   what it found while this has not moved. Answers `{:ok, offset}`, `{:refused,

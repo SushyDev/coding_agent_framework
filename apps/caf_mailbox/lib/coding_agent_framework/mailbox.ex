@@ -202,6 +202,10 @@ defmodule CodingAgentFramework.Mailbox do
   # How soon a message that met a busy store is sent again while no cue comes (F-810): a
   # `sending` row holds back a move and a handover of its agent all that time.
   @repay 5_000
+  # A pass's transcript reads, together (F-767): counted only while one runs, so the turn reads
+  # between them cannot use it up. Each read also has its own `@step`, so one file that never
+  # answers leaves the others at least 5 s.
+  @texts_bound 10_000
   # The take bound (`docs/design.md`, "Delivery"): Claude Code 2.1.322 writes the `enqueue`
   # line within about a second of the waiter's answer (measured for F-127).
   @take_bound 10_000
@@ -1121,6 +1125,9 @@ defmodule CodingAgentFramework.Mailbox do
 
       held = Keyword.get(opts, :held_bound, @held_bound)
       s = Map.merge(s, %{held_bound: held, told_held: MapSet.new()})
+      # `unreached`: the rows the last pass's transcript total did not reach (F-767). A restart
+      # loses it, and the next pass reads in id order once.
+      s = Map.put(s, :unreached, MapSet.new())
       {:ok, Map.merge(s, %{waiter: waiter, typed: typed}), {:continue, :read}}
     else
       {:refused, reason} -> {:stop, reason}
@@ -1836,6 +1843,7 @@ defmodule CodingAgentFramework.Mailbox do
   def handle_info({ref, read}, %{pass: ref} = s) do
     Process.demonitor(ref, [:flush])
     s = %{ticked(s, &applied(&1, read)) | pass: nil}
+    s = with %{unreached: ids} <- read, do: %{s | unreached: ids}, else: (_raised -> s)
     again = s.again
 
     {:noreply, if(again == nil, do: s, else: ticked(%{s | again: nil}, &settle(&1, again)))}
@@ -2106,6 +2114,9 @@ defmodule CodingAgentFramework.Mailbox do
 
     # An unknown `now` row is read at every pass: its marker, or its turn's end, settles it.
     seen = seen ++ for(%{status: "unknown", via: "tool_context"} = m <- rows, do: m)
+    # The rows the last pass's transcript total did not reach go first (F-767).
+    {first, rest} = Enum.split_with(seen, &MapSet.member?(s.unreached, &1.id))
+    seen = first ++ rest
 
     # Only an addressee whose first row is due may be marked, and only it is read for it.
     looks =
@@ -2155,8 +2166,8 @@ defmodule CodingAgentFramework.Mailbox do
         true -> lines(r, srow, m, &Transport.ToolContext.seen/2)
       end
 
-    {seen, more} = seen_part(seen)
-    %{ended: ended, seen: seen, missed: missed ++ more}
+    {seen, more, text} = seen_part(seen)
+    %{ended: ended, seen: seen, missed: missed ++ more, text: text}
   end
 
   # The turn the row was taken for has ended: its process is gone, its fold ended the turn, a
@@ -2195,8 +2206,11 @@ defmodule CodingAgentFramework.Mailbox do
   defp miss(call, {:refused, {kind, _} = why}) when kind in [:timeout, :exit], do: [{call, why}]
   defp miss(_call, _answer), do: []
 
-  defp seen_part({:unread, miss}), do: {:unread, [miss]}
-  defp seen_part(seen), do: {seen, []}
+  # A row's lines as `lines/4` answers them, with what its transcript read cost (`text`), or
+  # what a row answers with no read made.
+  defp seen_part({{:unread, miss}, %{ms: _} = text}), do: {:unread, [miss], text}
+  defp seen_part({seen, %{ms: _} = text}), do: {seen, [], text}
+  defp seen_part(seen), do: seen_part({seen, %{ms: 0, unreached: false}})
 
   # The reader task's reads. `now` is taken before the fold is read, so a start's deadline
   # passed by then means its line, had the start written it, is in that fold.
@@ -2213,12 +2227,22 @@ defmodule CodingAgentFramework.Mailbox do
       timed(fn -> for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}) end)
 
     {registry_ms, r} = timed(fn -> shared_registry(r, seen, looks) end)
-    {seen_ms, seen} = timed(fn -> Map.new(seen, &{&1.id, {&1, evidence(r, &1, folds)}}) end)
+
+    {seen_ms, {seen, _left}} =
+      timed(fn ->
+        Enum.map_reduce(seen, @texts_bound, fn m, left ->
+          part = evidence(Map.put(r, :text_left, left), m, folds)
+          {{m.id, {m, part}}, left - part.text.ms}
+        end)
+      end)
+
+    seen = Map.new(seen)
+    unreached = for {id, {_, %{text: %{unreached: true}}}} <- seen, into: MapSet.new(), do: id
     {looks_ms, looks} = timed(fn -> for(to <- looks, l = look(r, to), into: %{}, do: {to, l}) end)
     missed = for {_, {_, part}} <- seen, miss <- Map.get(part, :missed, []), do: miss
     seen_read = {map_size(seen), seen_ms, missed}
     slow_pass(now, {forced_ms, registry_ms}, seen_read, {map_size(looks), looks_ms})
-    %{now: now, folds: folds, forced: forced, seen: seen, looks: looks}
+    %{now: now, folds: folds, forced: forced, seen: seen, looks: looks, unreached: unreached}
   end
 
   # F-767: one registry read for the pass, which its looks and its `now` rows' turns share, in
@@ -3810,8 +3834,8 @@ defmodule CodingAgentFramework.Mailbox do
     srow = Agents.get(s.agents, m.to_agent)
     gone = srow == nil or srow.pid != m.at or Agents.free?(srow)
     now = now()
-    {seen, missed} = seen_part(lines(s, srow, m))
-    %{seen: seen, gone: gone, now: now, bound: s.waiter.bound, missed: missed}
+    {seen, missed, text} = seen_part(lines(s, srow, m))
+    %{seen: seen, gone: gone, now: now, bound: s.waiter.bound, missed: missed, text: text}
   end
 
   # A launch row's evidence: its own user line (`Transport.Launch.seen/2`), and whether the
@@ -3832,28 +3856,44 @@ defmodule CodingAgentFramework.Mailbox do
         do: lines(s, srow, m, &Transport.Launch.seen/2),
         else: :none
 
-    {seen, missed} = seen_part(seen)
-    %{seen: seen, gone: gone, missed: missed}
+    {seen, missed, text} = seen_part(seen)
+    %{seen: seen, gone: gone, missed: missed, text: text}
   end
 
-  # The row's lines, or `{:unread, miss}`, naming the call that did not answer (F-767).
+  # The row's lines, or `{:unread, miss}` naming the call that did not answer (F-767), with what
+  # its transcript read cost. The row's own session file is read in the pass's task, never in
+  # the reader's process, so a busy reader costs the pass nothing.
   defp lines(s, srow, m, seen \\ &Transport.Waiter.seen/2) do
-    t = s.waiter.transcripts
-
     with %{} <- srow,
-         {:ok, path} <- transcript(s, srow),
-         session = {srow.account, m.session_id, path},
-         {_, {:ok, %{failed: []}}} <-
-           {"Transcripts.read", Transcripts.read(t, [session], timeout: @step)},
-         {_, {:ok, %{bytes: bytes}}} <-
-           {"Transcripts.text",
-            Transcripts.text(t, srow.account, m.session_id, m.from_byte || 0, timeout: @step)} do
-      seen.(bytes, m.uuid)
+         {:ok, path} <- transcript(s, %{srow | session_id: m.session_id || srow.session_id}) do
+      case file_text(s, path, m) do
+        {{:ok, %{bytes: bytes}}, text} -> {seen.(bytes, m.uuid), text}
+        {{:refused, :no_file}, text} -> {:none, text}
+        {answer, text} -> {{:unread, {"Transcripts.file_text", failed(answer)}}, text}
+      end
     else
       {:refused, :no_file} -> :none
-      {_call, {:refused, :no_file}} -> :none
-      {call, answer} when is_binary(call) -> {:unread, {call, failed(answer)}}
       _ -> :unread
+    end
+  end
+
+  # One row's transcript read, bounded by the smaller of its own 5 s and what is left of the
+  # pass's total (`text_left`). `unreached`: the read did not start, or the total cut it short
+  # of its 5 s; the next pass reads such a row first. A read that had its 5 s and timed out
+  # keeps its place, so it does not come first, and time out, in every pass.
+  defp file_text(s, path, m) do
+    case min(@step, s.text_left) do
+      bound when bound > 0 ->
+        {ms, answer} =
+          timed(fn ->
+            Transcripts.file_text(s.waiter.transcripts, path, m.from_byte || 0, timeout: bound)
+          end)
+
+        cut = bound < @step and match?({:unknown, {:timeout, _}}, answer)
+        {answer, %{ms: ms, unreached: cut}}
+
+      _none_left ->
+        {{:unknown, {:timeout, @texts_bound}}, %{ms: 0, unreached: true}}
     end
   end
 

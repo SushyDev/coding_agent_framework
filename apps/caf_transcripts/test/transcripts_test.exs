@@ -687,6 +687,30 @@ defmodule CodingAgentFramework.TranscriptsTest do
       assert {:ok, 2 * byte_size(one)} == Transcripts.offset(t, "a", "s1")
     end
 
+    # F-767: a settle pass read each row's transcript through the reader's process, and waited
+    # behind its reads, 5 s a row. A file's text read in its caller answers while the reader
+    # handles no message, a session it never read included.
+    test "a file's text is read in its caller while the reader is held", ctx do
+      one = prompt("p1", "go") <> "\n"
+      File.write!(ctx.path, one <> one)
+      {:ok, t} = Transcripts.start_link(ctx.opts)
+      :ok = :sys.suspend(t)
+
+      assert {:ok, %{bytes: ^one, from: from}} =
+               Transcripts.file_text(t, ctx.path, byte_size(one), timeout: 30_000)
+
+      assert from == byte_size(one)
+      assert {:ok, %{bytes: ""}} = Transcripts.file_text(t, ctx.path, 2 * byte_size(one))
+      gone = Path.join(ctx.dir, "none.jsonl")
+      assert {:refused, :no_file} = Transcripts.file_text(t, gone, 0)
+      assert {:unknown, {:timeout, 0}} = Transcripts.file_text(t, ctx.path, 0, timeout: 0)
+      assert {:refused, {:bad, :timeout}} = Transcripts.file_text(t, ctx.path, 0, timeout: -1)
+
+      :ok = :sys.resume(t)
+      GenServer.stop(t)
+      assert {:refused, :no_transcripts} = Transcripts.file_text(t, ctx.path, 0)
+    end
+
     test "one Transcripts over every account: a session id in two accounts is two rows, read on its interval",
          ctx do
       moved = Path.join(ctx.dir, "s1-b.jsonl")

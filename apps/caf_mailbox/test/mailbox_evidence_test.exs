@@ -65,10 +65,11 @@ end
 
 defmodule CodingAgentFramework.MailboxEvidenceTest do
   @moduledoc """
-  What a settle pass reads of the other parts (F-767). Each row's evidence asks the
-  transcripts' reader with a 5 s bound of its own, so while the reader is busy a pass over N
-  rows waits about N times 5 s, every row reads `:unread`, and the pass's warning names the
-  calls that timed out. The pass's looks and its `now` rows' turns share one registry read,
+  What a settle pass reads of the other parts (F-767). A row's transcript is read in the
+  pass's own task, so a busy transcripts reader costs the pass nothing. A call to another
+  part has a 5 s bound of its own, so while that part is busy a pass over N rows waits about
+  N times 5 s, those rows decide nothing, and the pass's warning names the calls that timed
+  out. The pass's looks and its `now` rows' turns share one registry read,
   and a hand-on reads its own, so a turn that starts after the pass's read is refused there
   (`Delivery.tla`'s `Mark` asks for `Ended(a)` in the hand-on's step).
   """
@@ -78,14 +79,14 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Accounts, Grants, Mailbox, Store, Transcripts}
-  alias CodingAgentFramework.Mailbox.Table
+  alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.MailboxEvidenceTest.{Inlet, Parts, Registry}
   alias CodingAgentFramework.Sessions.Table, as: Agents
 
   # `Mailbox`'s own bound on each evidence call: fixed, not scaled, since it is the claim.
   @step 5_000
 
-  test "a busy reader costs each row's evidence its own 5 s, and the warning names the call" do
+  test "a busy transcripts reader costs the pass nothing: it reads in its own task" do
     now = System.os_time(:millisecond)
 
     # Two `now` rows unknown, their bound passed and their grace far off; one waiter's row.
@@ -96,22 +97,118 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     ]
 
     c = start(rows, [])
-    before = open_now(c.mt)
+    [n1, n2, w] = c.ids
 
-    # The reader is held: every call to it waits until its caller's bound.
+    # The reader is held: a call to it would wait until its caller's bound.
     :ok = :sys.suspend(c.transcripts)
 
     {ms, log} =
       try do
+        # r3's turn took its row: the user line with the row's mark is in its transcript now.
+        File.write!(Enum.at(c.paths, 2), took("m-r3"), [:append])
         with_log(fn -> pass(c.mailbox) end)
       after
         :sys.resume(c.transcripts)
       end
 
-    assert ms >= 3 * @step, "the pass took #{ms} ms"
-    assert log =~ "3 rows' evidence"
-    assert log =~ "(3 calls timed out: Transcripts.read 3)"
-    # Unread, each row decided nothing.
+    assert ms < @step, "the pass took #{ms} ms"
+    refute log =~ "settle pass read"
+    # Each row was read: r3's mark settles it; the `now` rows have none, and are kept.
+    assert %{status: "delivered"} = Table.get(c.mt, w)
+    assert [%{id: ^n1, status: "unknown"}, %{id: ^n2, status: "unknown"}] = open_now(c.mt)
+  end
+
+  # Before F-767 the pass read the agent row's session file now, from the row's own session's
+  # offset: after a move the row's mark was not found, its process was gone, and it was sent
+  # again.
+  test "a row is read in its own session's file after a move to another session" do
+    now = System.os_time(:millisecond)
+    c = start([[status: "sending", via: "waiter", sent_at: now, from_byte: 0]], [])
+    [w] = c.ids
+    [old] = c.paths
+    [agent] = c.agents
+
+    # r1's turn took its row in its session, sid-r1.
+    File.write!(old, took("m-r1"), [:append])
+
+    # The move: the transcript copied to the other account, and resumed there by a new process
+    # in a new session.
+    {:ok, config} = Accounts.config_dir(c.accounts, "next")
+    {:ok, copy} = Transcripts.path(config, c.cwd, "sid-r1")
+    {:ok, new} = Transcripts.path(config, c.cwd, "sid-r1-new")
+    File.mkdir_p!(Path.dirname(copy))
+    File.cp!(old, copy)
+    File.write!(new, ~s({"type":"user","message":{"content":"hello"}}\n))
+    update = [account: "next", session_id: "sid-r1-new", pid: 4_100_001]
+    :ok = Agents.update(c.sessions, agent, update)
+
+    pass(c.mailbox)
+
+    assert %{status: "delivered"} = Table.get(c.mt, w)
+  end
+
+  # The pass's transcript reads share 10 s, and each has its own 5 s. Two files that never
+  # answer: r1's read has its 5 s and keeps its place; r3's is not reached, and the next pass
+  # reads it first.
+  test "a row the transcript total did not reach is read first in the next pass" do
+    now = System.os_time(:millisecond)
+    row = [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
+    c = start([row, row, row], [])
+    [w1, _w2, w3] = c.ids
+    [p1, p2, p3] = c.paths
+    hang([p1, p2])
+    File.write!(p3, took("m-r3"), [:append])
+
+    with_log(fn -> pass(c.mailbox) end)
+    unreached = :sys.get_state(c.mailbox).unreached
+    assert MapSet.member?(unreached, w3)
+    refute MapSet.member?(unreached, w1)
+    assert %{status: "sending"} = Table.get(c.mt, w3)
+
+    with_log(fn -> pass(c.mailbox) end)
+    assert %{status: "delivered"} = Table.get(c.mt, w3)
+  end
+
+  test "one file that never answers leaves the other rows read in every pass" do
+    now = System.os_time(:millisecond)
+    row = [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
+    c = start([row, row, row], [])
+    [w1, w2, w3] = c.ids
+    [p1, p2, p3] = c.paths
+    hang([p1])
+
+    for {path, w, uuid} <- [{nil, nil, nil}, {p2, w2, "m-r2"}, {p3, w3, "m-r3"}] do
+      if path, do: File.write!(path, took(uuid), [:append])
+      with_log(fn -> pass(c.mailbox) end)
+      if w, do: assert(%{status: "delivered"} = Table.get(c.mt, w))
+      # r1's read had its 5 s each time: it keeps its place, first by id.
+      assert :sys.get_state(c.mailbox).unreached == MapSet.new()
+    end
+
+    assert %{status: "sending"} = Table.get(c.mt, w1)
+  end
+
+  test "a busy Intake costs each now row's turn its own 5 s, and the warning names the call" do
+    now = System.os_time(:millisecond)
+    row = [status: "unknown", via: "tool_context", sent_at: now - 11_000]
+    intake = start_supervised!(Supervisor.child_spec({Parts, nil}, id: :intake))
+    c = start([row, row], intake: intake)
+    before = open_now(c.mt)
+
+    # Intake is held: each `now` row's turn asks it whether a waiter is held, and waits 5 s.
+    :ok = :sys.suspend(intake)
+
+    {ms, log} =
+      try do
+        with_log(fn -> pass(c.mailbox) end)
+      after
+        :sys.resume(intake)
+      end
+
+    assert ms >= 2 * @step, "the pass took #{ms} ms"
+    assert log =~ "2 rows' evidence"
+    assert log =~ "(2 calls timed out: Intake.waiter? 2)"
+    # A turn not read ended decides nothing.
     assert open_now(c.mt) == before
   end
 
@@ -171,12 +268,12 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   end
 
   # Addressees r1, r2, …, one per entry of `rows`, each with a transcript and one row: queued
-  # with `[]`, else with those fields. `typed` given a registry adds the typed transport, with
-  # its `inlet:` or else the parts' stand-in, which nothing reaches while no turn reads ended.
-  defp start(rows, typed) do
+  # with `[]`, else with those fields. `opts`: `intake:` in place of the parts' stand-in, and
+  # `registry:` adds the typed transport, with `inlet:` or else the parts' stand-in.
+  defp start(rows, opts) do
     dir = test_dir()
     db = Path.join(dir, "caf.db")
-    {:ok, accounts} = Accounts.new(Path.join(dir, "home"), ["work"])
+    {:ok, accounts} = Accounts.new(Path.join(dir, "home"), ["work", "next"])
     {:ok, config} = Accounts.config_dir(accounts, "work")
     cwd = Path.join(dir, "work")
     File.mkdir_p!(cwd)
@@ -185,15 +282,18 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     recipients =
       for n <- 1..length(rows) do
         r = %{name: "r#{n}", sid: "sid-r#{n}", pid: 4_000_000 + n}
-        agent(sessions, cwd, r)
+        r = Map.put(r, :agent, agent(sessions, cwd, r))
         {:ok, path} = Transcripts.path(config, cwd, r.sid)
         File.mkdir_p!(Path.dirname(path))
         File.write!(path, ~s({"type":"user","message":{"content":"hello"}}\n))
         Map.put(r, :path, path)
       end
 
+    tail = hanging_tail(dir)
+    programs = programs(host(), %{tail: tail})
+
     transcripts =
-      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+      start_supervised!({Transcripts, programs: programs, accounts: ["work"], db: db})
 
     {:ok, %{failed: []}} =
       Transcripts.read(transcripts, Enum.map(recipients, &{"work", &1.sid, &1.path}),
@@ -209,8 +309,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
         for(r <- recipients, do: %{name: r.name, project: "app", parent: "lead"})
 
     typed =
-      if typed[:registry],
-        do: [inlet: typed[:inlet] || parts, registry: typed[:registry]],
+      if opts[:registry],
+        do: [inlet: opts[:inlet] || parts, registry: opts[:registry]],
         else: []
 
     mailbox =
@@ -222,7 +322,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
            stream: parts,
            sessions_db: db,
            host: "test",
-           intake: parts,
+           intake: opts[:intake] || parts,
            transcripts: transcripts,
            accounts: accounts,
            take_bound: 600_000
@@ -230,7 +330,18 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       )
 
     idle(mailbox)
-    %{mailbox: mailbox, mt: mt, transcripts: transcripts, ids: ids}
+
+    %{
+      mailbox: mailbox,
+      mt: mt,
+      transcripts: transcripts,
+      ids: ids,
+      paths: Enum.map(recipients, & &1.path),
+      agents: Enum.map(recipients, & &1.agent),
+      sessions: sessions,
+      accounts: accounts,
+      cwd: cwd
+    }
   end
 
   # One pass, cued as a transcripts cue does: its time from the cue to its end.
@@ -263,6 +374,35 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       })
 
     :ok = Agents.update(sessions, id, status: "running", pid: r.pid, session_id: r.sid)
+    id
+  end
+
+  # The host's tail, except that a read of a file with a `.hang` file beside it waits while that
+  # is there (at most 60 s), as a file that never answers.
+  defp hanging_tail(dir) do
+    tail = Path.join(dir, "hanging-tail")
+
+    File.write!(tail, """
+    #!#{program!(:sh)}
+    for a; do p=$a; done
+    i=0
+    while [ -e "$p.hang" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+    exec #{program!(:tail)} "$@"
+    """)
+
+    File.chmod!(tail, 0o755)
+    tail
+  end
+
+  defp hang(paths) do
+    for path <- paths, do: File.write!(path <> ".hang", "")
+    on_exit(fn -> for path <- paths, do: File.rm(path <> ".hang") end)
+  end
+
+  # The user line a turn starts with when it takes the row stored under `uuid`.
+  defp took(uuid) do
+    content = "go on\\n\\n" <> Transport.Waiter.mark(uuid)
+    ~s({"type":"user","message":{"role":"user","content":"#{content}"}}\n)
   end
 
   defp open(mt, r, fields) do
