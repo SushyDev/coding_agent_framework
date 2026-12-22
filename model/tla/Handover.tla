@@ -50,12 +50,12 @@
 (*            the agent's `move` column, so Mailbox delivers to it         *)
 (*            meanwhile (Move.tla's refresh starts from phase `idle`).    *)
 (***************************************************************************)
-EXTENDS Integers, Sequences, FiniteSets
+EXTENDS Integers, FiniteSets
 
 CONSTANTS
-    Agents,       \* the agents named in the app's `agents`
-    First,        \* the app's `first`: a sequence of agents
-    Last,         \* the app's `last`: a sequence of agents
+    Agents,       \* the agents named in the app's `agents`, as integers
+    First,        \* the app's `first`, as a set: its order is the agents' numeric order
+    Last,         \* the app's `last`, as a set, in the same order
     MaxRefusals,  \* refused stops per agent
     MaxTargets,   \* targets the app declares over the behavior, 1..MaxTargets in order
     MaxRestarts,  \* restarts of the app's node
@@ -77,15 +77,15 @@ Breaks == {
     "PassStillHolds"    \* the order Begin keeps ignores `passed`: a pass frees no one
 }
 
-Range(s) == {s[i] : i \in DOMAIN s}
-Firsts == Range(First)
-Lasts == Range(Last)
+\* A list is a set in numeric order, since a .cfg holds no sequence. The code keeps the order
+\* the app declares.
+Firsts == First
+Lasts == Last
 
 ASSUME Break \in Breaks
 ASSUME \A c \in {MaxRefusals, MaxRestarts, MaxOutside, MaxRetries} : c \in Nat
 ASSUME MaxTargets \in Nat \ {0}
-ASSUME First \in Seq(Agents) /\ Last \in Seq(Agents)
-ASSUME Cardinality(Firsts) = Len(First) /\ Cardinality(Lasts) = Len(Last)
+ASSUME Agents \subseteq Nat /\ First \subseteq Agents /\ Last \subseteq Agents
 ASSUME Firsts \cap Lasts = {}
 
 Targets == 1..MaxTargets
@@ -93,18 +93,19 @@ Targets == 1..MaxTargets
 Unread == -1
 Facts == {Unread, 0} \cup Targets
 
-Index(s, a) == CHOOSE i \in DOMAIN s : s[i] = a
+\* The agents of a list that come before a in it.
+Earlier(list, a) == {b \in list : b < a}
 
 \* The agents that must be settled before a begins, as the design orders them.
 Before(a) ==
-    IF a \in Firsts THEN {First[i] : i \in 1..(Index(First, a) - 1)}
-    ELSE IF a \in Lasts THEN (Agents \ Lasts) \cup {Last[i] : i \in 1..(Index(Last, a) - 1)}
+    IF a \in Firsts THEN Earlier(Firsts, a)
+    ELSE IF a \in Lasts THEN (Agents \ Lasts) \cup Earlier(Lasts, a)
     ELSE Firsts
 
 \* The order the queue keeps (the Breaks lose part of it).
 Ordered(a) ==
     CASE Break = "AnyOrder" -> {}
-      [] Break = "LastEarly" /\ a \in Lasts -> {Last[i] : i \in 1..(Index(Last, a) - 1)}
+      [] Break = "LastEarly" /\ a \in Lasts -> Earlier(Lasts, a)
       [] OTHER -> Before(a)
 
 VARIABLES

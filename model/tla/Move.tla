@@ -1261,8 +1261,8 @@ RefreshLaunch ==
 \* What a verify step leaves as it is.
 VerifyKeeps ==
     UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
-                ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused,
-                box, reasons>>
+                phase, ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked,
+                refused, box, reasons>>
 
 \* The new process's status line reports its release and model. It may never report (a startup
 \* dialog, a status line that stays silent): nothing makes this step happen.
