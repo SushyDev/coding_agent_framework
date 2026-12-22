@@ -5,7 +5,8 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
   (F-452), keeps its first ask's time for the grace, and a new request under that key takes it
   once. A taken place survives a stop and a lost answer (F-452, shapes `PlaceStop` and
   `PlaceCrash`). A caller that died keeps its place for an ask again by the same unit, and a
-  kept place is a row, so a restart keeps it (F-607, shape `Requeue`). The clock is the test's, so
+  kept place is a row, so a restart keeps it (F-607, shape `Requeue`). A kept place passes a full
+  queue (F-765, shape `PlaceBound`). The clock is the test's, so
   the grace passes when the test says; the waits are real timers of a few ms.
   """
   use ExUnit.Case, async: true
@@ -359,5 +360,65 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     # Every heavy request waits 30 ms here, so the taken place shows in the answer itself.
     assert {:queued, %{taken: %{at: 1_000_000, kept: 1}}} =
              Scheduler.request(s, req("a2", place: "fix-1.run-42"))
+  end
+
+  # F-765, `Schedule.tla`'s shape "PlaceBound". At a bound of 2, a1's wait ends and frees its
+  # spot, and "c" fills it. The ask again that takes a1's place is still queued, at its place.
+  describe "a kept place passes a full queue" do
+    setup ctx do
+      s = start(ctx, queue_bound: 2)
+      ended_wait(ctx, s)
+      assert {:queued, _} = Scheduler.request(s, req("c"))
+      %{s: s}
+    end
+
+    test "the ask again is queued ahead of the request that filled the spot", ctx do
+      assert {:refused, {:queue_full, _}} = Scheduler.request(ctx.s, req("d"))
+
+      assert {:queued, %{position: 1, taken: %{at: 1_000_000, kept: 1}}} =
+               Scheduler.request(ctx.s, req("a2", place: "fix-1.run-42"))
+
+      # The place was taken, so a second ask under the key is refused as before.
+      assert {:refused, {:queue_full, _}} =
+               Scheduler.request(ctx.s, req("a3", place: "fix-1.run-42"))
+
+      ended(ctx, ctx.s, "held")
+      assert_receive {:lease, "a2", {:ok, _}}
+      refute_received {:lease, "b", {:ok, _}}
+    end
+
+    test "an ask after the grace is refused queue_full", ctx do
+      later(ctx, 120_001)
+
+      assert {:refused, {:queue_full, _}} =
+               Scheduler.request(ctx.s, req("a2", place: "fix-1.run-42"))
+    end
+  end
+
+  test "after a restart, the ask again takes its kept place past a full queue", ctx do
+    s = start(ctx, queue_bound: 2)
+    ended_wait(ctx, s)
+    stop_supervised!(Scheduler)
+    s = start(ctx, queue_bound: 2)
+    assert {:queued, _} = Scheduler.request(s, req("b", first: 1_000_010))
+    assert {:queued, _} = Scheduler.request(s, req("c"))
+
+    assert {:queued, %{position: 1, taken: %{at: 1_000_000, kept: 1}}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42"))
+  end
+
+  # F-765: the place an id took passes a full queue for that id's current ask, which a stop's
+  # `stopping` keeps current. Its wait ending ends it, so the same id asking later is refused.
+  test "an id's taken place passes a full queue after a stop, until its wait ends", ctx do
+    %{s: s, first: first, taken: taken} = through_stop(ctx, queue_bound: 2, place_keeps: 1)
+    assert {:queued, _} = Scheduler.request(s, req("c"))
+    a2 = req("a2", place: "fix-1.run-42", first: first, taken: taken)
+
+    assert {:queued, %{position: 1, taken: ^taken}} =
+             Scheduler.request(s, Map.put(a2, :wait, 30))
+
+    # b and c fill the bound again.
+    assert_receive {:lease, "a2", {:refused, {:caller_gone, _}}}
+    assert {:refused, {:queue_full, _}} = Scheduler.request(s, a2)
   end
 end

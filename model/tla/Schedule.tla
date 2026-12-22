@@ -212,6 +212,22 @@
 (* PoolDropsPlace the route drops the key, as before F-653: the ended wait *)
 (* keeps nothing, and the ask again goes to the back of the queue.         *)
 (*                                                                         *)
+(* A kept place passes the queue's bound (F-765, shape "PlaceBound": five  *)
+(* heavy runs of one module that never fit, two under each of two place    *)
+(* keys and one under none; QueueBound 1). A wait that ends frees its spot *)
+(* in the queue, and another request may fill it. The ask again that takes *)
+(* the kept place, or an id's ask again after a restart under the place    *)
+(* it took, is still queued, at its place (KeptPasses): every other        *)
+(* refusal stays. So only requests that hold a taken place are past        *)
+(* QueueBound (PastBoundKept). A key's requester asks one run at a time    *)
+(* (OneAsks), so each key has one entry queued at most (KeyOnce), and the  *)
+(* queue holds at most QueueBound plus the place keys (QueueBounded): a    *)
+(* population, not a setting. Breaks: KeptRefused (a kept place is        *)
+(* refused at the bound, as before F-765) fails KeptPasses; AnyPlacePasses *)
+(* (any ask passes while some place is kept) fails PastBoundKept;          *)
+(* OneKeyBound (the bound taken as QueueBound plus one) fails QueueBounded *)
+(* at a queue of QueueBound + 2, which shows that state is reached.        *)
+(*                                                                         *)
 (* The plug through a restart (F-350, shape "Drain" with MaxCrashes 1,     *)
 (* Schedule_Rejoin, slow/Schedule_RejoinLiveness). While its wrapper       *)
 (* waits, Runs.Plug monitors the                                           *)
@@ -501,14 +517,17 @@ Breaks == {
     "LandingTakesShort",  \* a long landing does not read the short runs' reserve (F-680)
     "NoRoomCheck",        \* the reserves may keep every slot: two slots, both kept (F-680)
     "PoolAlwaysLong",     \* a pool grant on this workstation is long whatever its estimate (F-747)
-    "NoEstimateShort"     \* a request with no estimate is taken as short (F-747)
+    "NoEstimateShort",    \* a request with no estimate is taken as short (F-747)
+    "KeptRefused",        \* a kept place is refused at the queue's bound, as before F-765
+    "AnyPlacePasses",     \* any ask passes the bound while some place is kept (F-765)
+    "OneKeyBound"         \* the queue's bound is taken as QueueBound plus one (F-765)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                   "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
-                  "ReserveMain", "Reserves", "ReservesLand", "ReservesPool", "Reopen"}
+                  "ReserveMain", "Reserves", "ReservesLand", "ReservesPool", "Reopen", "PlaceBound"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -649,6 +668,12 @@ Table ==
               [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "PlaceBound" (F-765): five heavy runs of one module that each need two
+      \* slots of the one, so none is granted and the queue changes only by asks
+      \* and ends. The first and fourth ask under one key, the second and fifth
+      \* under another, the third under none (KeyOf).
+      [] Shape = "PlaceBound" ->
+           [r \in 1..5 |-> [class |-> Heavy, module |-> 1, account |-> "a1", units |-> Need(0, 2, 0)]]
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
 \* waits for the lock, and a delegate must not take the slot it needs.
@@ -711,11 +736,12 @@ CallersGo == Shape \in {"Barred", "Restart", "Place", "Chain", "PlaceStop", "Req
 \* only where its caller may go meanwhile.
 Split == Shape = "Barred"
 \* Whether a request carries its first ask time (F-412, shape "Restart").
-Stamped == Shape \in {"Restart", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool"}
+Stamped == Shape \in {"Restart", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "PlaceBound"}
 \* The requests that ask under the place key (F-451), and the most times one
 \* request's stamp may have been kept before its own ended wait keeps none.
 Keyed == CASE Shape \in {"Place", "PlaceStop", "PlaceCrash", "Pool"} -> {1, 3}
            [] Shape \in {"Chain", "Requeue"} -> {1, 2, 3}
+           [] Shape = "PlaceBound" -> {1, 2, 4, 5}
            [] OTHER -> {}
 \* The keyed requests sent to the pool (F-653): their wrapper's key reaches the
 \* Scheduler on their job's lease request. The requests whose request names
@@ -730,13 +756,27 @@ Goers == CASE Shape = "PlaceStop" -> {}
            [] Shape = "Requeue" -> {1}
            [] OTHER -> Keyed
 \* The places a shape keeps (F-451), the rest of the environment fixed there.
-Placing == Shape \in {"Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool"}
+Placing == Shape \in {"Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "PlaceBound"}
 MaxKeeps == 1
 \* The larger bound slow/Schedule_ChainTwo checks (`MaxKeeps <- KeepsTwo`):
 \* a chain of three keyed runs reaches it.
 KeepsTwo == 2
 \* No place kept: `from` 0 names no request.
 NoPlace == [has |-> FALSE, at |-> 0, kept |-> 0, from |-> 0]
+\* The place keys (F-765): two in shape "PlaceBound", one elsewhere, and the
+\* key a keyed request asks under. Each key keeps its own place.
+PlaceKeys == IF Shape = "PlaceBound" THEN {1, 2} ELSE {1}
+KeyOf(r) == IF Shape = "PlaceBound" /\ r \in {2, 5} THEN 2 ELSE 1
+NoPlaces == [k \in PlaceKeys |-> NoPlace]
+\* A key's requester asks one run at a time (F-765, shape "PlaceBound"): a
+\* builder's runs under one worktree and command follow each other.
+OneAsks == Shape = "PlaceBound"
+\* In shape "PlaceBound" (F-765) the queue changes by asks and ends alone: no
+\* run is granted, so no work ends (WorkEnds), and the runs first ask in the
+\* order of their ids, which keeps the shape small. The ids are the roles: a
+\* wait that ends under each key, one with no key that fills, then the asks
+\* again under each key.
+Bounding == Shape = "PlaceBound"
 \* Whether the owner may answer unknown (F-442, shape "Gone"). The bound is
 \* in the sweep's asks; the owner's outage for live work is shorter, but
 \* under LongOutage.
@@ -782,7 +822,7 @@ VARIABLES
                 \* its first ask's, or the place's it took (F-451); durable in its rows
     reading,    \* environment: r -> whether its owner can read its work now: "known" or "unknown"
     unknownFor, \* durable: r -> the owner's answers in a row about r's lease that were unknown
-    place,      \* in memory: the place kept under the key (F-451): its stamp, its count, its request
+    place,      \* durable: key -> the place kept under it (F-451, F-765): its stamp, its count, its request
     kept,       \* the request's: r -> how many times its stamp was kept before it asked; carried and
                 \* durable in its rows as firstAsk is (F-452)
     keptFrom,   \* durable: r -> the request whose place r took, or 0: that row's `taken_by` (F-452)
@@ -957,8 +997,8 @@ HigherNeed(x, c) ==
 \* r is the unit that kept the place (F-607): the same module and class as
 \* the request whose wait ended (the key is one). Under AnyClass any class.
 SameUnit(r) ==
-    /\ Table[r].module = Table[place.from].module
-    /\ Table[r].class = Table[place.from].class \/ Break = "AnyClass"
+    /\ Table[r].module = Table[place[KeyOf(r)].from].module
+    /\ Table[r].class = Table[place[KeyOf(r)].from].class \/ Break = "AnyClass"
 
 \* r's units fit beside the held ones and those its higher classes hold.
 Leaves(r, held(_)) ==
@@ -1043,7 +1083,7 @@ Init ==
     /\ firstAsk = [r \in Reqs |-> 0]
     /\ reading = [r \in Reqs |-> "known"]
     /\ unknownFor = [r \in Reqs |-> 0]
-    /\ place = NoPlace
+    /\ place = NoPlaces
     /\ kept = [r \in Reqs |-> 0]
     /\ keptFrom = [r \in Reqs |-> 0]
     /\ own = [r \in Reqs |-> 0]
@@ -1080,13 +1120,15 @@ Waits(r) ==
 \* no answer owed, so it may Reask). `fresh`: the request is taken as a new
 \* id's (NewKey), so its lease is not looked for. `ok`: the stamp and count
 \* it carries are the rows' (F-452, Accepts); else it is refused
-\* `place_unknown`, after its lease is looked for.
+\* `place_unknown`, after its lease is looked for. `held`: the request takes
+\* a kept place in this ask, or its id took one (F-765): a full queue does
+\* not refuse it, and every other refusal stays (KeptPasses).
 StopAnswer == IF Break = "StopRefuses" THEN "gone" ELSE "retry"
 
-Decide(r, fresh, t, ok) ==
+Decide(r, fresh, t, ok, held) ==
     LET c == Table[r].class
         stop == draining /\ Break # "NoDrain"
-        refused == ~budgetOk[Table[r].account] \/ Len(queue[c]) >= QueueBound
+        refused == ~budgetOk[Table[r].account] \/ (Len(queue[c]) >= QueueBound /\ ~held)
         barred == Break = "BarredSkipsQueue" /\ (SevereBars(r) \/ HighBars(r))
         found == HasLease(r) /\ Break # "NotIdempotent" /\ ~fresh
         answer(a) == pending' = [pending EXCEPT ![r] = a] /\ UNCHANGED <<queue, wait>>
@@ -1104,10 +1146,18 @@ Decide(r, fresh, t, ok) ==
 \* in the scheduler's mailbox until Receive, and its caller may go first
 \* (F-306); elsewhere the scheduler decides it in the same step, so those
 \* shapes keep their state spaces.
-Send(r, fresh, t, ok) ==
+Send(r, fresh, t, ok, held) ==
     IF Split
     THEN inbox' = [inbox EXCEPT ![r] = "sent"] /\ UNCHANGED <<queue, wait, pending, late, before>>
-    ELSE Decide(r, fresh, t, ok) /\ UNCHANGED <<inbox, late, before>>
+    ELSE Decide(r, fresh, t, ok, held) /\ UNCHANGED <<inbox, late, before>>
+
+\* Whether r's ask passes a full queue (F-765): it takes a kept place in this
+\* ask (`takes`), or its id took one. Under KeptRefused none passes, as
+\* before F-765; under AnyPlacePasses any ask does while some place is kept.
+KeptPass(r, takes) ==
+    CASE Break = "KeptRefused" -> FALSE
+      [] Break = "AnyPlacePasses" -> takes \/ keptFrom[r] # 0 \/ \E k \in PlaceKeys : place[k].has
+      [] OTHER -> takes \/ keptFrom[r] # 0
 
 \* A requester asks for the first time, its owner's row written `starting`.
 \* In shapes "Restart" and "Place" its ask is stamped after every earlier
@@ -1115,24 +1165,30 @@ Send(r, fresh, t, ok) ==
 \* kept (F-451) it takes that place's stamp and count, one more, and the
 \* place goes (but under PlaceTwice); the take is written in the ended
 \* request's row (`keptFrom`, F-452). Its deadline still starts now
-\* (Decide). It takes it only when it is queued: in "Place" and "Chain" only
-\* a full queue refuses a first ask, and in "PlaceStop" a stop's drain too.
+\* (Decide). It takes it only when it is queued: a full queue no longer
+\* refuses it (F-765; under KeptRefused it does), and in "PlaceStop" a
+\* stop's drain refuses it. Under OneAsks it asks once no other request of
+\* its key waits.
 Ask(r) ==
-    LET takes == /\ r \in Carried /\ place.has /\ SameUnit(r) /\ Len(queue[Table[r].class]) < QueueBound
+    LET k == KeyOf(r)
+        takes == /\ r \in Carried /\ place[k].has /\ SameUnit(r)
+                 /\ Len(queue[Table[r].class]) < QueueBound \/ Break # "KeptRefused"
                  /\ ~(draining /\ Break # "NoDrain")
         mine == IF Stamped THEN Cardinality({q \in Reqs : ans[q] # "idle"}) + 1 ELSE 0
-        t == IF takes THEN place.at ELSE mine
+        t == IF takes THEN place[k].at ELSE mine
     IN
     /\ ans[r] = "idle" /\ work[r] = "starting" /\ run[r] = "none"
+    /\ OneAsks /\ r \in Keyed => \A q \in Keyed \ {r} : KeyOf(q) = k => ~Waits(q)
+    /\ Bounding => \A q \in Reqs : q < r => ans[q] # "idle"
     /\ ans' = [ans EXCEPT ![r] = "asking"]
     /\ firstAsk' = [firstAsk EXCEPT ![r] = t]
     /\ own' = [own EXCEPT ![r] = mine]
     /\ IF takes
-       THEN /\ kept' = [kept EXCEPT ![r] = place.kept + 1]
-            /\ keptFrom' = [keptFrom EXCEPT ![r] = place.from]
-            /\ place' = IF Break = "PlaceTwice" THEN place ELSE NoPlace
+       THEN /\ kept' = [kept EXCEPT ![r] = place[k].kept + 1]
+            /\ keptFrom' = [keptFrom EXCEPT ![r] = place[k].from]
+            /\ place' = IF Break = "PlaceTwice" THEN place ELSE [place EXCEPT ![k] = NoPlace]
        ELSE UNCHANGED <<place, kept, keptFrom>>
-    /\ Send(r, FALSE, t, TRUE)
+    /\ Send(r, FALSE, t, TRUE, KeptPass(r, takes))
     /\ UNCHANGED <<leases, rot, monitored, work, run, fence, pressure, budgetOk, crashes, caller>>
 
 \* A requester still waiting after a restart asks again under the same id.
@@ -1190,9 +1246,11 @@ Ordered(r, p) ==
 \* keeps the true one). A pair taken sets the count. A keyed request that
 \* took no place may take a kept one when it is queued, as in Ask, but only
 \* one first asked before its own stamp (under TakeLater any, at the earlier
-\* stamp), so the stamp it takes is the place's (TakenIsRow).
+\* stamp), so the stamp it takes is the place's (TakenIsRow). A full queue
+\* refuses neither it nor an id that took a place (F-765, KeptPass).
 Reask(r) ==
     LET wrapper == Between(r)
+        P == place[KeyOf(r)]
         fresh == wrapper /\ Break = "NewKey"
         pairs == IF ~wrapper THEN {Pair(firstAsk[r], kept[r]), Pair(own[r], 0)}
                  ELSE IF Stamped /\ Break \in {"NewKey", "NoFirst"} THEN {Pair(Len(Table) + 1, 0)}
@@ -1203,19 +1261,19 @@ Reask(r) ==
     /\ \E p \in pairs :
          LET ok == Accepts(r, p)
              o == Ordered(r, p)
-             takes == /\ ok /\ r \in Carried /\ keptFrom[r] = 0 /\ place.has /\ ~HasLease(r)
+             takes == /\ ok /\ r \in Carried /\ keptFrom[r] = 0 /\ P.has /\ ~HasLease(r)
                       /\ SameUnit(r)
-                      /\ place.at < o.t \/ Break = "TakeLater"
-                      /\ Len(queue[Table[r].class]) < QueueBound
+                      /\ P.at < o.t \/ Break = "TakeLater"
+                      /\ Len(queue[Table[r].class]) < QueueBound \/ Break # "KeptRefused"
                       /\ ~(draining /\ Break # "NoDrain")
-             at == IF place.at < o.t THEN place.at ELSE o.t
-             n == IF takes THEN Pair(at, place.kept + 1) ELSE o
-         IN /\ Send(r, fresh, n.t, ok)
+             at == IF P.at < o.t THEN P.at ELSE o.t
+             n == IF takes THEN Pair(at, P.kept + 1) ELSE o
+         IN /\ Send(r, fresh, n.t, ok, KeptPass(r, takes))
             /\ kept' = [kept EXCEPT ![r] = IF ok THEN n.k ELSE @]
             /\ IF takes
                THEN /\ firstAsk' = [firstAsk EXCEPT ![r] = at]
-                    /\ keptFrom' = [keptFrom EXCEPT ![r] = place.from]
-                    /\ place' = NoPlace
+                    /\ keptFrom' = [keptFrom EXCEPT ![r] = P.from]
+                    /\ place' = [place EXCEPT ![KeyOf(r)] = NoPlace]
                ELSE UNCHANGED <<firstAsk, keptFrom, place>>
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller,
                    own>>
@@ -1249,7 +1307,7 @@ Receive(r) ==
     /\ late' = [late EXCEPT ![r] = @ \/ gone]
     /\ before' = [before EXCEPT ![r] = {q \in Reqs \ {r} : Waits(q) /\ inbox[q] = "none"}]
     /\ IF gone /\ Break # "NoCallerDeadline" THEN UNCHANGED <<queue, wait, pending>>
-       ELSE Decide(r, FALSE, firstAsk[r], TRUE)
+       ELSE Decide(r, FALSE, firstAsk[r], TRUE, KeptPass(r, FALSE))
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
 
 \* The heavy runs r's grant passes (F-668, F-675): only a landing granted
@@ -1333,7 +1391,7 @@ Expire(r) ==
     /\ pending' = [pending EXCEPT ![r] = "refused"]
     /\ place' = IF /\ gone \/ deadline
                    /\ r \in Carried /\ (kept[r] < MaxKeeps \/ Break = "NoKeepBound")
-                THEN [has |-> TRUE, at |-> firstAsk[r], kept |-> kept[r], from |-> r]
+                THEN [place EXCEPT ![KeyOf(r)] = [has |-> TRUE, at |-> firstAsk[r], kept |-> kept[r], from |-> r]]
                 ELSE place
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
@@ -1439,7 +1497,7 @@ Crash ==
     /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining, reopen,
                    stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
     /\ boot' = IF Break \in {"RestartResetsStreak", "SweepInMemory"} THEN Len(leases) ELSE boot
-    /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
+    /\ place' = IF Break = "PlaceInMemory" THEN NoPlaces ELSE place
 
 -----------------------------------------------------------------------------
 (* The environment *)
@@ -1465,7 +1523,7 @@ WorkStarts(r) ==
 \* A native wrapper's work ends only once its process ended, read from the
 \* process; under EndByPost only once it posted its end, which a kill skips.
 WorkEnds(r) ==
-    /\ work[r] # "ended" /\ ans[r] # "idle"
+    /\ work[r] # "ended" /\ ans[r] # "idle" /\ ~Bounding
     /\ Native => run[r] \in IF Break = "EndByPost" THEN {"done"} ELSE {"done", "killed"}
     /\ work' = [work EXCEPT ![r] = "ended"]
     /\ IF Hosted /\ work[r] = "live"
@@ -1550,9 +1608,9 @@ Reader(r) ==
 
 \* A kept place's grace ends, at any step (F-451): from then an ask under the
 \* key is new.
-GraceEnds ==
-    /\ place.has
-    /\ place' = NoPlace
+GraceEnds(k) ==
+    /\ place[k].has
+    /\ place' = [place EXCEPT ![k] = NoPlace]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk,
                    reading, unknownFor, kept, keptFrom, own>>
@@ -1608,7 +1666,7 @@ Stops ==
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
                    firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
     /\ boot' = IF Break \in {"RestartResetsStreak", "SweepInMemory"} THEN Len(leases) ELSE boot
-    /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
+    /\ place' = IF Break = "PlaceInMemory" THEN NoPlaces ELSE place
 
 \* The drain's child starts again alone after its drain, while the
 \* Scheduler stays closed (F-739): the child sends its reopen and its start
@@ -1665,7 +1723,7 @@ Next ==
     \/ DrainBack
     \/ ReopenLands
     \/ ReopenTimesOut
-    \/ GraceEnds
+    \/ \E k \in PlaceKeys : GraceEnds(k)
 
 \* A stop's start is never fair: it comes at any step or not at all. A stop
 \* that began ends: the supervisor stops each child within its bound.
@@ -1723,7 +1781,7 @@ TypeOK ==
     /\ firstAsk \in [Reqs -> 0..Len(Table)]
     /\ reading \in [Reqs -> {"known", "unknown"}]
     /\ unknownFor \in [Reqs -> 0..UnknownBound]
-    /\ place \in [has : BOOLEAN, at : 0..Len(Table), kept : 0..Len(Table), from : 0..Len(Table)]
+    /\ place \in [PlaceKeys -> [has : BOOLEAN, at : 0..Len(Table), kept : 0..Len(Table), from : 0..Len(Table)]]
     /\ kept \in [Reqs -> 0..Len(Table)]
     /\ keptFrom \in [Reqs -> 0..Len(Table)]
     /\ own \in [Reqs -> 0..Len(Table)]
@@ -2001,7 +2059,35 @@ PooledKeepsPlace ==
          (/\ InQueue(r) /\ ~InQueue(r)' /\ pending'[r] = "refused"
           /\ caller[r] = "gone" \/ wait[r] = 1
           /\ kept[r] < MaxKeeps)
-         => place'.has /\ place'.from = r]_vars
+         => place'[KeyOf(r)].has /\ place'[KeyOf(r)].from = r]_vars
+
+\* A full queue never refuses the ask that takes a kept place (F-765): a
+\* wait that ended frees its spot, and another request may fill it before
+\* the ask again comes. Only a spent budget or a stop refuses it then.
+KeptPasses ==
+    [][\A r \in Carried :
+         (/\ ans[r] = "idle" /\ ans'[r] = "asking" /\ ~Split
+          /\ place[KeyOf(r)].has /\ SameUnit(r)
+          /\ budgetOk[Table[r].account] /\ ~draining)
+         => pending'[r] # "refused"]_vars
+
+\* Only a request that holds a taken place is past the queue's bound (F-765):
+\* the requests of a class that took none never number more than QueueBound.
+PastBoundKept ==
+    \A c \in Classes :
+        Cardinality({r \in Reqs : InQueue(r) /\ Table[r].class = c /\ keptFrom[r] = 0}) <= QueueBound
+
+\* Each place key has one entry in the queue at most (F-765), since its
+\* requester asks one run at a time (OneAsks).
+KeyOnce ==
+    \A k \in PlaceKeys : Cardinality({r \in Keyed : InQueue(r) /\ KeyOf(r) = k}) <= 1
+
+\* So a class's queue holds at most QueueBound plus the place keys (F-765):
+\* the requesters that already waited, not a setting. Under OneKeyBound the
+\* bound is taken as QueueBound plus one, and TLC reaches QueueBound + 2.
+QueueBounded ==
+    \A c \in Classes :
+        Len(queue[c]) <= QueueBound + (IF Break = "OneKeyBound" THEN 1 ELSE Cardinality(PlaceKeys))
 
 \* The units the running jobs use never pass a resource's capacity.
 HostCapacity ==

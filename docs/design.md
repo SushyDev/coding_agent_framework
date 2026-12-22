@@ -2337,6 +2337,23 @@ any reply does (new-4).
     order; `TrustCarried` (any pair taken) lets a forged time go first; `TakeLater` (a request
     asked again takes a place first asked after it) leaves it ordered by a time that is not its
     row's.
+  - **A kept place passes a full queue** (F-765, `Schedule.tla`'s shape `PlaceBound`,
+    `KeptPasses`, `PastBoundKept`, `KeyOnce`, `QueueBounded`). A wait that ends frees its spot
+    in the queue, and another request may fill it before the ask again comes. Refusing that ask
+    `queue_full` threw away a wait of five hours. So the request that takes a kept place is
+    queued at its place even when its class's queue is full. An id's ask again under the place
+    it took passes too, until a refusal other than `stopping` ends that id. Both reads go
+    through one function, so the bound and the take see the same row. Every other refusal
+    stays, and a refused request takes no place. Only requests holding a taken place are past
+    `queue_bound`, and a place key's requester asks one run at a time, so a class's queue holds
+    at most `queue_bound` plus its waiting place keys. That limit is a population of requesters
+    that waited already, not a setting: nothing new enters until the queue is below the bound
+    again. Counting a kept place against the bound instead was rejected: a caller that died
+    keeps one too, often with nobody coming back for it, and a full queue whose callers all
+    ended would then refuse every new request for the grace with nothing queued. Breaks:
+    `KeptRefused` (as before) fails `KeptPasses`; `AnyPlacePasses` (any ask passes while some
+    place is kept) fails `PastBoundKept`; `OneKeyBound` (the bound taken as `queue_bound` plus
+    one) fails `QueueBounded`, which shows a queue of `queue_bound` + 2 is reached.
   - **Classes**, four and fixed, in this order: `main` (a person's main session), `landing` (a
     landing's gates), `delegate` (every delegate's start, whatever its role, and a job or heavy
     command the app gives that class) and `heavy` (heavy runs).
