@@ -73,7 +73,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
   # Told at the watch, then on change: a turn runs, and Escape ends it.
   test "a watch is told what the pane shows, then each change", ctx do
     open(ctx, "alpha", ["--screen", "running"])
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha")
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha")
 
     assert_receive %{event: "pane.activity", agent: "alpha", session: "s-alpha", state: :working} =
                      working
@@ -91,8 +91,8 @@ defmodule CodingAgentFramework.PaneWatchTest do
     open(ctx, "alpha")
     other = forwarder()
     began = System.monotonic_time(:millisecond)
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha")
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha", other)
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha")
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha", other)
     assert %{"alpha" => %{subscribers: 2}} = PaneWatch.watched(ctx.watch)
 
     assert_receive %{event: "pane.activity", state: :idle}
@@ -118,13 +118,13 @@ defmodule CodingAgentFramework.PaneWatchTest do
   test "with no subscriber left, no read starts", ctx do
     open(ctx, "alpha")
     open(ctx, "beta")
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha")
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha")
     assert_receive %{agent: "alpha", state: :idle}
     assert {:ok, :unwatched} = PaneWatch.unwatch(ctx.watch, "alpha")
     assert {:ok, _} = await(fn -> {:ok, PaneWatch.watched(ctx.watch)} end, &(&1 == %{}))
     flush_captures("alpha")
 
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "beta")
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "beta")
     for _ <- 1..3, do: read("beta")
     refute_received {:capture, "alpha", _, _}
   end
@@ -133,7 +133,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
   test "a subscriber that exits is dropped", ctx do
     open(ctx, "alpha")
     other = forwarder()
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha", other)
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha", other)
     assert_receive {:forwarded, %{state: :idle}}
     # The kill is the subscriber's alone, not this test's.
     Process.unlink(other)
@@ -147,8 +147,8 @@ defmodule CodingAgentFramework.PaneWatchTest do
     open(ctx, "alpha", ["--screen", "running"])
     slow = spawn_link(fn -> receive do: (:stop -> :ok) end)
     for _ <- 0..PaneWatch.room(), do: send(slow, :junk)
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha", slow)
-    assert {:ok, :watching} = PaneWatch.watch(ctx.watch, "alpha")
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha", slow)
+    assert {:ok, ctx.watch} == PaneWatch.watch(ctx.watch, "alpha")
 
     assert_receive %{state: :working}
     escape(ctx, "alpha")

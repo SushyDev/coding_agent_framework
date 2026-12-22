@@ -1270,23 +1270,25 @@ defmodule CodingAgentFramework do
   tree's `PaneWatch` reads the agent's row for the release its running session started with,
   so an agent unknown, ended or not running reads `state: :unreadable, why: "not_located"`.
 
-  Answers as `PaneWatch.watch/3` does (`{:ok, :watching}` also when it already was, so a
-  subscriber may watch again at any time), `{:refused, :no_instance}`, or `{:unknown, {:no_part,
+  Answers as `PaneWatch.watch/3` does (`{:ok, pid}`, the `PaneWatch` that holds the
+  subscription, also when it already did), `{:refused, :no_instance}`, or `{:unknown, {:no_part,
   :pane_watch}}`, also for a tree with `agents: false`, which starts no `PaneWatch`.
 
-  A restart of the `PaneWatch` drops its subscribers, and no cue says so. A restart of the
-  whole tree is seen by a monitor of the tree `subscribe/2` answers; a subscriber that must not
-  miss a restart of the part alone calls `watch_pane/3` again, for example when its chat is
-  shown again.
+  The `PaneWatch` keeps its subscriptions in memory, so its restart drops them. A subscriber
+  monitors `pid`, as it monitors the tree `subscribe/2` answers, and at its `:DOWN` calls
+  `watch_pane/3` again. The new `PaneWatch` may not be up yet, so that call may answer
+  `{:unknown, _}`: the subscriber tries again after a short wait of its own. caf does not retry.
 
-      {:ok, :watching} = CodingAgentFramework.watch_pane("a", "app-main")
+      {:ok, watch} = CodingAgentFramework.watch_pane("a", "app-main")
+      ref = Process.monitor(watch)
       receive do
         %{event: "pane.activity", agent: "app-main", state: state} -> state
+        {:DOWN, ^ref, :process, ^watch, _} -> :watch_again
       end
       #=> :working
   """
   @spec watch_pane(String.t(), String.t(), pid) ::
-          {:ok, :watching} | {:refused, term} | {:unknown, term}
+          {:ok, pid} | {:refused, term} | {:unknown, term}
   def watch_pane(instance, agent, subscriber \\ self())
       when is_binary(agent) and is_pid(subscriber) do
     with {:ok, watch} <- part(instance, :pane_watch),

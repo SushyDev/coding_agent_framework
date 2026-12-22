@@ -3,7 +3,9 @@ defmodule CodingAgentFramework.PaneWatch do
   Tells subscribers what an agent's pane shows it doing, live (F-750, `model/tla/PaneWatch.tla`).
   For the chat that is open: it is lossy, and no record is kept.
 
-  `watch/3` subscribes a process to an agent. Each agent watched has one reader, however many
+  `watch/3` subscribes a process to an agent and answers the watch's pid. The subscriptions
+  live in this process alone, so a subscriber monitors that pid and watches again at its
+  `:DOWN`. Each agent watched has one reader, however many
   subscribers: one read in flight at a time, each read starting at least `interval/0` after
   the last one started, so at most four a second. A read captures the pane (`Tmux.capture/3`,
   with its escapes) in a process of its own and reads it with `Screen.activity/2`, so a slow
@@ -47,12 +49,14 @@ defmodule CodingAgentFramework.PaneWatch do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
   @doc """
-  Subscribes `subscriber`, a local process, to `agent`'s activity. Answers `{:ok, :watching}`,
-  also when it already was, so a subscriber may watch again at any time; `{:refused,
-  {:not_local, pid}}`; or `{:unknown, {:exit, reason}}` when the watch did not answer.
+  Subscribes `subscriber`, a local process, to `agent`'s activity. Answers `{:ok, pid}`, the
+  watch that holds the subscription, also when it already did, so a subscriber may watch again
+  at any time; `{:refused, {:not_local, pid}}`; or `{:unknown, {:exit, reason}}` when the watch
+  did not answer. The watch keeps its subscriptions in memory: a subscriber monitors `pid`,
+  and at its `:DOWN` the subscription is gone.
   """
   @spec watch(GenServer.server(), String.t(), pid) ::
-          {:ok, :watching} | {:refused, term} | {:unknown, term}
+          {:ok, pid} | {:refused, term} | {:unknown, term}
   def watch(watch, agent, subscriber \\ self()) when is_binary(agent) and is_pid(subscriber),
     do: call(watch, {:watch, agent, subscriber})
 
@@ -106,7 +110,7 @@ defmodule CodingAgentFramework.PaneWatch do
         |> start(agent)
       end
 
-    {:reply, {:ok, :watching}, state}
+    {:reply, {:ok, self()}, state}
   end
 
   def handle_call({:unwatch, agent, pid}, _from, state),

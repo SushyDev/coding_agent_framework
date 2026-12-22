@@ -330,7 +330,9 @@ What each interface does:
   reads nothing with no subscriber (F-750, `PaneWatch.tla`). The tree starts one `PaneWatch`
   per instance, last of its parts, except with `agents: false`. Its `locate` reads the agent's
   row on a connection of its own, for the release its running session started with and its
-  session (F-768). The app only calls `watch_pane/3` and `unwatch_pane/3`.
+  session (F-768). The app only calls `watch_pane/3` and `unwatch_pane/3`. `watch_pane/3`
+  answers the `PaneWatch`'s pid: its subscriptions live in memory, so the app monitors it and
+  watches again at its `:DOWN`.
 - **`Mailbox`.** `send(mailbox, %{from, to, kind, text, key})` stores a row (a message, a
   reply, a notice, a brief, a report, a word to go on, a prompt's answer to an agent that
   asked); `subscribe(mailbox, agent, event)` stores a subscription; `read` is a row's status, a

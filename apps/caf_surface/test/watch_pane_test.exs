@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Screen, ScreenStandIn, Tmux}
+  alias CodingAgentFramework.{Config, HeadlessStandIn, ScreenStandIn, Tmux}
   alias CodingAgentFramework.Sessions.Table
 
   setup do
@@ -57,21 +57,22 @@ defmodule CodingAgentFramework.WatchPaneTest do
     id
   end
 
-  # Agent `name`'s pane on the tree's own server, once the stand-in has drawn its screen: a
-  # watch before that is rightly told `unrecognized`.
+  # Agent `name`'s pane on the tree's own server, once the stand-in has drawn its screen, whose
+  # last line is the mode line: a watch before that is rightly told `unrecognized`.
   defp pane(ctx, %{config: c, server: server}, name, release, args) do
     dir = Path.join([ctx.dir, c.instance <> "-panes", name])
     File.mkdir_p!(dir)
     script = ScreenStandIn.write!(dir, release, stand_in_idle())
     {:ok, _} = Tmux.new_session(server, name, [script | args], size: {120, 40})
-    assert {:ok, _} = await(fn -> drawn(server, name, release) end)
+    assert {:ok, _} = await(fn -> drawn(server, name) end)
   end
 
-  defp drawn(server, name, release) do
+  defp drawn(server, name) do
     with {:ok, panes} <- Tmux.list_panes(server),
          pane when pane != nil <- Enum.find_value(panes, &(&1.tag == name && &1.pane)),
          {:ok, %{text: text}} <- Tmux.capture(server, pane, name),
-         do: Screen.activity(text, release)
+         true <- String.replace(text, ~r/\e\[[0-9;]*m/, "") =~ "auto mode on",
+         do: {:ok, :drawn}
   end
 
   test "two instances in one VM each watch their own agent, read with its running release",
@@ -86,7 +87,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
     pane(ctx, ctx.a, "app-main", "2.1.322", ["--screen", "running"])
     pane(ctx, ctx.b, "app-main", "2.1.354", [])
 
-    assert {:ok, :watching} = CodingAgentFramework.watch_pane(a, "app-main")
+    assert {:ok, _} = CodingAgentFramework.watch_pane(a, "app-main")
 
     assert_receive %{event: "pane.activity", agent: "app-main", session: "s-app-main"} = seen,
                    10_000
@@ -94,7 +95,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
     assert %{state: :working, verb: "Ionizing"} = seen
 
     other = forwarder()
-    assert {:ok, :watching} = CodingAgentFramework.watch_pane(b, "app-main", other)
+    assert {:ok, _} = CodingAgentFramework.watch_pane(b, "app-main", other)
     assert_receive {:forwarded, %{agent: "app-main", state: :idle, why: nil}}, 10_000
 
     # Each is told only of its own tree's pane.
@@ -112,12 +113,40 @@ defmodule CodingAgentFramework.WatchPaneTest do
     id = agent(ctx.a, "app-main", status: "running", release: "9.9.9")
     pane(ctx, ctx.a, "app-main", "2.1.322", ["--screen", "running"])
 
-    assert {:ok, :watching} = CodingAgentFramework.watch_pane(a, "app-main")
+    assert {:ok, _} = CodingAgentFramework.watch_pane(a, "app-main")
     assert_receive %{state: :unreadable, why: "unknown_release"}, 10_000
 
     {:ok, db} = Table.open(Config.path(ctx.a.config, "caf.db"))
     Table.update(db, id, release: "2.1.322")
     assert_receive %{state: :working, verb: "Ionizing", session: "s-app-main"}, 10_000
+  end
+
+  # The `PaneWatch` keeps its subscriptions in memory: its restart drops them, the `:DOWN` of the
+  # pid `watch_pane` answered says so, and a watch again reaches the new one. It is the tree's
+  # last part, so no other part restarts with it.
+  test "a subscriber sees the PaneWatch restart by its pid, and watches again", ctx do
+    sup = start(ctx.a)
+    a = ctx.a.config.instance
+    agent(ctx.a, "app-main", status: "running", release: "2.1.322")
+    pane(ctx, ctx.a, "app-main", "2.1.322", ["--screen", "running"])
+    parts = CodingAgentFramework.parts(sup)
+
+    assert {:ok, watch} = CodingAgentFramework.watch_pane(a, "app-main")
+    assert watch == parts.pane_watch
+    assert_receive %{event: "pane.activity", state: :working}, 10_000
+
+    ref = Process.monitor(watch)
+    Process.exit(watch, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^watch, :killed}
+
+    # Until the new one is up, the call answers `{:unknown, _}`, and the subscriber tries again.
+    assert {:ok, new} = await(fn -> CodingAgentFramework.watch_pane(a, "app-main") end)
+    assert new != watch
+    assert_receive %{event: "pane.activity", state: :working}, 10_000
+
+    now = CodingAgentFramework.parts(sup)
+    assert now.pane_watch == new
+    assert Map.delete(now, :pane_watch) == Map.delete(parts, :pane_watch)
   end
 
   test "an agent unknown, ended or not running reads not_located", ctx do
@@ -129,7 +158,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
     for name <- ~w(app-gone app-done app-new), do: pane(ctx, ctx.a, name, "2.1.322", [])
 
     for name <- ~w(app-gone app-done app-new) do
-      assert {:ok, :watching} = CodingAgentFramework.watch_pane(a, name)
+      assert {:ok, _} = CodingAgentFramework.watch_pane(a, name)
       assert_receive %{agent: ^name, state: :unreadable, why: "not_located"}, 10_000
     end
 
