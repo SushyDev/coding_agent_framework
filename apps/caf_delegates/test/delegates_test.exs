@@ -1204,7 +1204,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       [request] = Map.keys(:sys.get_state(delegates).pending)
 
       # The refusal's write meets the held store, so its answer has to come round again.
-      {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+      # The hold tries once, and a part may be writing the file just then.
+      assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, 10_000)
       send(delegates, {:lease, request, {:refused, :no_room}})
       assert %{busy: %{skipped: n}, pending: pending} = :sys.get_state(delegates, 30_000)
       assert n >= 1 and is_map_key(pending, request)

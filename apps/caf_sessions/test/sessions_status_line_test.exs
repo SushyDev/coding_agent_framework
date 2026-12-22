@@ -78,7 +78,9 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
       %{session_id: sid} = row(ctx, "m-busy")
       draw(ctx, input(sid, "max"))
       assert {:ok, _} = Registry.read(ctx.registry)
-      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+      db = Path.join(ctx.dir, "caf.db")
+      # The hold tries once, and a part may be writing the file just then.
+      assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(db) end, 10_000)
       cue = %{topic: "registry:test:work", ids: []}
 
       log =
