@@ -283,6 +283,109 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  @typedoc "What a pane shows its agent doing, as `activity/2` reads it."
+  @type activity :: %{
+          state: :working | :idle,
+          why: String.t() | nil,
+          verb: String.t() | nil,
+          elapsed_s: non_neg_integer | nil,
+          tokens_down: non_neg_integer | nil,
+          tool: String.t() | nil
+        }
+
+  @doc ~S"""
+  What `capture` shows the agent doing, read as `release` draws it (F-750): `:working` while a
+  turn runs (`read/2`'s `:running`), else `:idle`, with `why` the state that is not a plain
+  ended turn (`"error"`, `"dialog"`, `"usage_limit_wait"`, `"logged_out"`, `"expired"`,
+  `"exited"`). A turn that runs reads its spinner by the release's `activity` reading: `verb`,
+  and from what its parentheses hold `elapsed_s` and `tokens_down`; and `tool`, a tool's line
+  drawn as it runs in the block above the spinner. Each is nil when the screen does not draw it.
+  Answers as `read/2` for a screen it cannot place.
+
+      iex> rule = String.duplicate("─", 20)
+      iex> CodingAgentFramework.Screen.activity("✳ Ionizing… (4s)\n#{rule}\n❯ \n#{rule}\n", "2.1.322")
+      {:ok, %{state: :working, why: nil, verb: "Ionizing", elapsed_s: 4, tokens_down: nil, tool: nil}}
+  """
+  @spec activity(String.t(), String.t()) ::
+          {:ok, activity}
+          | {:unknown, {:unrecognized, String.t()}}
+          | {:refused, {:unknown_release, term}}
+  def activity(capture, release) when is_binary(capture) do
+    with {:ok, screen} <- read(capture, release),
+         {:ok, reading} <- reading(release),
+         {:ok, lines, _typed} <- lines(capture, reading) do
+      {:ok,
+       Map.merge(
+         %{verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil},
+         doing(screen, lines, reading)
+       )}
+    end
+  end
+
+  defp doing(%{state: :running}, lines, %{activity: parts} = reading) do
+    with {:ok, above, _below} <- split_at_last_rule(lines),
+         {:ok, before, _box} <- split_at_last_rule(above, &upper?(&1, reading)) do
+      {head, _under, earlier} = last_block(before)
+
+      tail =
+        earlier |> Enum.reverse() |> Enum.take_while(&(&1 == "" or String.starts_with?(&1, " ")))
+
+      tool =
+        Enum.find_value(
+          tail,
+          &(parts.tool |> Regex.run(&1, capture: :all_but_first) |> hd_or_nil())
+        )
+
+      Map.merge(%{state: :working, why: nil, tool: tool}, spinner(head, parts))
+    else
+      :error -> %{state: :working, why: nil}
+    end
+  end
+
+  defp doing(%{state: :running}, _lines, _reading), do: %{state: :working, why: nil}
+  defp doing(%{state: :idle, error: _}, _lines, _reading), do: %{state: :idle, why: "error"}
+  defp doing(%{state: :idle}, _lines, _reading), do: %{state: :idle, why: nil}
+  defp doing(%{state: :logged_out, reason: r}, _, _), do: %{state: :idle, why: Atom.to_string(r)}
+  defp doing(%{state: state}, _lines, _reading), do: %{state: :idle, why: Atom.to_string(state)}
+
+  # The spinner's verb, and from its parentheses, each part between ` · `, the time and tokens.
+  defp spinner(head, parts) do
+    case Regex.run(parts.spinner, head, capture: :all_but_first) do
+      [verb | inside] ->
+        inside = inside |> List.first("") |> String.split(" · ")
+
+        %{
+          verb: verb,
+          elapsed_s:
+            Enum.find_value(
+              inside,
+              &seconds(Regex.run(parts.elapsed, &1, capture: :all_but_first))
+            ),
+          tokens_down:
+            Enum.find_value(inside, &tokens(Regex.run(parts.tokens, &1, capture: :all_but_first)))
+        }
+
+      nil ->
+        %{}
+    end
+  end
+
+  defp seconds([m, s]),
+    do: if(m == "", do: 0, else: String.to_integer(m) * 60) + String.to_integer(s)
+
+  defp seconds(_none), do: nil
+
+  defp tokens([n, k]),
+    do:
+      round(
+        String.to_float(if(n =~ ".", do: n, else: n <> ".0")) * if(k == "k", do: 1000, else: 1)
+      )
+
+  defp tokens(_none), do: nil
+
+  defp hd_or_nil([one | _]), do: one
+  defp hd_or_nil(_none), do: nil
+
   @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
   @cursor_on_dim ~r/\e\[7m\X\e\[(?:0;)?2m/u
 

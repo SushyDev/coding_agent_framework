@@ -74,6 +74,16 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       # Stop hooks… 1/2 · 0s)", F-545's capture). Once the turn ends, the line reads `done`.
       spinner: ~r/\A[·✢✳✶✻✽*] \S[^·]*…(?: \(.+\))?\z/u,
       done: ~r/\A\S \S+ for .+ · done\b/u,
+      # What a turn that runs is doing (F-750): its spinner's verb and what its parentheses
+      # hold, each part between ` · ` (F-545's capture, "(running Stop hooks… 1/2 · 0s)"); the
+      # token count is modeled on the CLI's own text ("↓ 1.2k tokens"), not captured. A tool's
+      # line as it runs, two columns in above the spinner (F-679's capture, "Running rm …").
+      activity: %{
+        spinner: ~r/\A[·✢✳✶✻✽*] (\S[^·…]*)…(?: \((.+)\))?\z/u,
+        elapsed: ~r/\A(?:(\d+)m )?(\d+)s\z/u,
+        tokens: ~r/\A↓ (\d+(?:\.\d+)?)(k?) tokens\z/u,
+        tool: ~r/\A  (Running .+)\z/u
+      },
       # A reply's mark, an earlier prompt's echo, and a result line under it: `⎿`, a space and
       # a no-break space, each further line five columns in (F-555's capture of the timeout).
       message: ~r/\A[●⏺] /u,

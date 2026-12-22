@@ -27,6 +27,10 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `spinner`: a running turn's spinner line, read in the same place, for the time the footer
       does not say a turn runs (while its Stop hooks run);
     * `done`: the line an ended turn leaves above the box, which says how long it ran;
+    * `activity`: what a turn that runs shows it doing (F-750): `spinner`, the spinner line,
+      its captures the verb and what its parentheses hold; `elapsed` and `tokens`, a part of
+      those parentheses between ` · `, the time as minutes and seconds and the tokens as a
+      number and `k`; and `tool`, a tool's line as it runs, its capture the line's text;
     * `message`: what starts a reply's first line, its mark;
     * `echo`: what starts an earlier prompt, echoed above the box once it is sent;
     * `result`: a result line under an echoed prompt: its `mark`, a pattern of what starts it,
@@ -89,6 +93,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           retrying: Regex.t(),
           spinner: Regex.t(),
           done: Regex.t(),
+          activity: %{spinner: Regex.t(), elapsed: Regex.t(), tokens: Regex.t(), tool: Regex.t()},
           message: Regex.t(),
           echo: String.t(),
           result: %{mark: Regex.t(), continued: String.t()},
