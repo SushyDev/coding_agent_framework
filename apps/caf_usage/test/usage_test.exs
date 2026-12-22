@@ -730,6 +730,168 @@ defmodule CodingAgentFramework.UsageTest do
     assert %{used: 2.0} = write.(week(90, now + 30 * 86_400), now + 60)
   end
 
+  # The account's file rewritten with `text` at second `at`, then read; answers the stored row.
+  defp told(%{accounts: accounts, usage: usage, db: path}, text, at) do
+    {:ok, file} = Accounts.usage_file(accounts, "a")
+    File.mkdir_p!(Path.dirname(file))
+    File.write!(file, JSON.encode!(text))
+    File.touch!(file, at)
+    assert {:ok, _} = Usage.read(usage)
+    {:ok, db} = Table.open(path)
+    {:ok, %{rows: [row]}} = Table.rows(db)
+    row
+  end
+
+  # F-797: measured when an account's week was reset three days before its time: its working
+  # sessions said 2 to 5 %, an idle one still 98 %, all with the same reset.
+  test "a window reset before its time is read from a session's new answer, and no idle one undoes it" do
+    ctx = start(["a"], clock: fn -> @now end)
+    reset = @now + 3 * 86_400
+
+    say = fn session, api, used, at ->
+      told(ctx, week_of(session, api, used, reset), @now + at)
+    end
+
+    assert %{used: 97.0} = say.("busy", 10, 97, 0)
+    assert %{used: 97.0} = say.("idle", 10, 98, 1)
+    assert %{used: 98.0} = say.("busy", 20, 98, 2)
+    # The reset: the working session's next answer is lower, and taken.
+    assert %{used: 1.0, seen_at: seen} = say.("busy", 30, 1, 3)
+    assert seen == (@now + 3) * 1000
+    # The idle session's rewrite is neither taken nor does it touch the row's time.
+    assert %{used: 1.0, seen_at: ^seen} = say.("idle", 10, 98, 4)
+    # A session first seen now may be of any age.
+    assert %{used: 1.0, seen_at: ^seen} = say.("late", 10, 60, 5)
+    assert %{used: 2.0} = say.("late", 20, 2, 6)
+    # The idle session works again: its answer is the account's figure.
+    assert %{used: 3.0} = say.("idle", 20, 3, 7)
+  end
+
+  test "the row's time moves with an answer that confirms its figure, never with a rewrite" do
+    ctx = start(["a"], clock: fn -> @now end)
+    say = fn api, at -> told(ctx, week_of("s1", api, 40, @now + 86_400), @now + at).seen_at end
+    first = @now * 1000
+
+    assert say.(10, 0) == first
+    assert say.(10, 10) == first
+    assert say.(20, 20) == first + 20_000
+  end
+
+  test "each window is judged alone; an idle session's five-hour window ending is no answer" do
+    ctx = start(["a"], clock: fn -> @now end)
+    {week, five} = {@now + 86_400, @now + 3600}
+    say = fn text, at -> told(ctx, text, @now + at) end
+
+    assert %{used: 40.0, five_used: 50.0} = say.(week_of("s1", 1, 40, week, {50, five}), 0)
+    assert %{used: 40.0, five_used: 3.0} = say.(week_of("s1", 2, 40, week, {3, five}), 1)
+    assert %{used: 40.0, five_used: 3.0} = say.(week_of("s2", 1, 90, week, {80, five}), 2)
+    assert %{used: 40.0, five_used: 3.0} = say.(week_of("s2", 1, 90, week), 3)
+  end
+
+  test "an answer of an earlier reset is taken, one whose reset has passed is not" do
+    ctx = start(["a"], clock: fn -> @now end)
+    say = fn api, used, reset, at -> told(ctx, week_of("s1", api, used, reset), @now + at) end
+
+    assert %{used: 40.0} = say.(1, 40, @now + 5 * 86_400, 0)
+    assert %{used: 20.0, resets_at: at} = say.(2, 20, @now + 86_400, 1)
+    assert at == @now + 86_400
+    assert %{used: 20.0} = say.(3, 99, @now - 60, 2)
+  end
+
+  test "after a start a session's first figure waits for its next change" do
+    %{db: db} = ctx = start(["a"], clock: fn -> @now end)
+
+    say = fn ctx, api, used, at ->
+      told(ctx, week_of("s1", api, used, @now + 86_400), @now + at)
+    end
+
+    assert %{used: 5.0} = say.(ctx, 1, 5, 0)
+    GenServer.stop(ctx.usage)
+
+    ctx = start(["a"], clock: fn -> @now end, db: db)
+    assert %{used: 5.0} = say.(ctx, 1, 98, 1)
+    assert %{used: 6.0} = say.(ctx, 2, 6, 2)
+  end
+
+  # The account's true share moves by answers and by resets at any time; the file holds what any
+  # session, idle or not, last wrote. A session's changed figure is the truth as it is written,
+  # and every other write leaves the row as it was.
+  property "the row follows the account's true share through resets, whatever idle sessions write" do
+    step =
+      one_of([
+        tuple({constant(:answer), member_of(~w(s1 s2 s3)), integer(1..30)}),
+        tuple({constant(:rewrite), member_of(~w(s1 s2 s3))}),
+        constant(:reset)
+      ])
+
+    check all(steps <- list_of(step, max_length: 25), max_runs: 25) do
+      ctx = start(["a"], clock: fn -> @now end)
+
+      say = fn {api, used}, s, at ->
+        told(ctx, week_of(s, api, used, @now + 86_400), @now + at)
+      end
+
+      # Every session has answered once, the row holding the last one's figure.
+      own = Map.new(~w(s1 s2 s3), &{&1, {0, 1}})
+      for s <- ~w(s1 s2 s3), do: say.(own[s], s, 0)
+
+      steps
+      |> Enum.with_index(1)
+      |> Enum.reduce({1, own, 1.0}, fn
+        {:reset, _at}, {_true, own, row} ->
+          {0, own, row}
+
+        {{:rewrite, s}, at}, {share, own, row} ->
+          assert say.(own[s], s, at).used == row
+          {share, own, row}
+
+        {{:answer, s, more}, at}, {share, own, row} ->
+          {api, last} = own[s]
+          share = share + more
+          own = Map.put(own, s, {api + 1, share})
+          used = say.(own[s], s, at).used
+          assert used == if(share == last, do: row, else: share / 1)
+          {share, own, used}
+      end)
+
+      GenServer.stop(ctx.usage)
+    end
+  end
+
+  test "a stream's next event is taken when it falls; its first only when it does not" do
+    {:ok, rows} = Agent.start_link(fn -> [] end)
+
+    %{accounts: accounts, usage: usage} =
+      start(["a"], stream: {FakeStream, rows}, clock: fn -> @now end)
+
+    {:ok, dir} = Accounts.config_dir(accounts, "a")
+
+    say = fn session, share, at ->
+      info = %{
+        "status" => "allowed",
+        "unifiedWindows" => %{
+          "seven_day" => %{"utilization" => share, "resetsAt" => @now + 86_400}
+        }
+      }
+
+      row = %{
+        session: session,
+        transcript: Path.join([dir, "projects", "-work", session <> ".jsonl"]),
+        written_at: @now * 1000 + at,
+        rate_limit: info
+      }
+
+      Agent.update(rows, fn _ -> [row] end)
+      :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})
+      {:ok, %{readings: %{"a" => %{used: used}}}} = Usage.readings(usage)
+      used
+    end
+
+    assert say.("s1", 0.5, 0) == 50.0
+    assert say.("s2", 0.25, 1) == 50.0
+    assert say.("s1", 0.125, 2) == 12.5
+  end
+
   describe "a busy store (F-469)" do
     # Another connection holds the file's write lock past `Store.busy_bound/0`: the tick is
     # skipped and counted, the part lives on, and the next tick reads and writes as usual.

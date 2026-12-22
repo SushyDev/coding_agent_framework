@@ -54,6 +54,27 @@ defmodule CodingAgentFramework.Usage.Reading do
   def parse(_), do: {:malformed, :not_text}
 
   @doc """
+  Whose status line `bytes` is, and its session's time in the API so far, which moves with each
+  answer (F-797); nil for each the text lacks. Total.
+
+      iex> CodingAgentFramework.Usage.Reading.answer(~s({"session_id": "s1", "cost": {"total_api_duration_ms": 1200}}))
+      %{session: "s1", api_ms: 1200}
+      iex> CodingAgentFramework.Usage.Reading.answer("no JSON")
+      %{session: nil, api_ms: nil}
+  """
+  @spec answer(term) :: %{session: String.t() | nil, api_ms: number | nil}
+  def answer(bytes) do
+    json = with true <- is_binary(bytes), {:ok, %{} = json} <- decode(bytes), do: json
+    json = if is_map(json), do: json, else: %{}
+    api_ms = with %{"total_api_duration_ms" => ms} when is_number(ms) <- json["cost"], do: ms
+
+    %{
+      session: if(is_binary(json["session_id"]), do: json["session_id"]),
+      api_ms: if(is_number(api_ms), do: api_ms)
+    }
+  end
+
+  @doc """
   The windows a stream's `rate_limit_event` names in its `unifiedWindows`: a partial reading
   with only the windows it has, `{:ok, %{}}` for none, or `{:malformed, reason}`.
   """

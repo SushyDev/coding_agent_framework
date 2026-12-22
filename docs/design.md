@@ -8692,14 +8692,17 @@ command the framework writes into each account's settings (`rate_limits.seven_da
 that lacks a window keeps the account's, and each window keeps its own time and source. It
 reads no credential and calls no API.
 
-- **A window's share never falls within one reset** (F-455). Every session on an account,
-  idle ones too, rewrites the account's one status-line file about every 10 s with the figure of
-  its own last answer, so the newest file often holds an older figure: sampled every 2 s for 8
-  minutes inside one window, one account's weekly share fell 47 times and another's 86. Within
-  one window the share only grows, so a reading whose reset is the row's (within 600 s, as
-  sessions may round it) is taken only when its share is not lower, and one with an earlier
-  reset is never taken; a later reset is a new window, taken whatever its share. `Usage.pick/4`
-  reads the same row, so it no longer sends work to an account with less room than it shows.
+- **Only a session's new answer moves a window** (F-797; it replaces F-455's "a window's share
+  never falls within one reset"). Every session on an account, idle ones too, rewrites the
+  account's one status-line file about every 10 s with the figure of its own last answer, so the
+  newest file often holds an older figure. `Usage` remembers what each session last said, and
+  takes a figure in the row's window only when it differs from that same session's last one: a
+  rise or a fall, since a window can be reset before its time. The same figure after a new answer
+  (the session's API time moved) gives the row its time; a plain rewrite does nothing. A
+  session's first figure is of no known age, so it counts only where the row has no window, or
+  an earlier one. A later reset (by more than 600 s, as sessions may round it) is a new window,
+  taken whatever its share. The memory is not stored: after a start the row waits for the first
+  session whose figure changes. `Usage.pick/4` reads the same row.
 
 - A reading never goes stale (decided by the operator, F-181): an idle account's share does not
   grow, so its old reading is still right, and a view shows its age. Until F-181 a reading
