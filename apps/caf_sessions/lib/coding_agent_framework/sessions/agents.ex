@@ -151,7 +151,8 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   @doc """
   What a read of agent `name`'s pane needs (F-768, `PaneWatch`'s `locate`): the release its
-  running session was started with, as the start read it, and its session id. One read of the
+  running session was started with, as the start read it, its session id, and the account and
+  directory it runs in, which name its transcript (F-751). One read of the
   row on the reader's own connection, so it never waits on `Sessions`' process. Refused
   `:unknown_agent` for no row, `{:not_running, status}` for a row whose process does not run,
   and `:no_release` for a running row with no release read (a headless delegate, or a start
@@ -162,7 +163,9 @@ defmodule CodingAgentFramework.Sessions.Agents do
       {:refused, :unknown_agent}
   """
   @spec pane(t, String.t()) ::
-          {:ok, %{release: String.t(), session: String.t() | nil}} | {:refused, term}
+          {:ok,
+           %{release: String.t(), session: String.t() | nil, account: String.t(), cwd: String.t()}}
+          | {:refused, term}
   def pane(agents, name) do
     case get(agents, name) do
       nil ->
@@ -171,11 +174,13 @@ defmodule CodingAgentFramework.Sessions.Agents do
       row ->
         cond do
           not running?(row) -> {:refused, {:not_running, row.status}}
-          is_binary(row.release) -> {:ok, %{release: row.release, session: row.session_id}}
+          is_binary(row.release) -> {:ok, Map.merge(where(row), %{release: row.release})}
           true -> {:refused, :no_release}
         end
     end
   end
+
+  defp where(row), do: %{session: row.session_id, account: row.account, cwd: row.cwd}
 
   @doc """
   The startup dialog the agent's start waits on, for a view (F-140): `%{kind, options,

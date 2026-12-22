@@ -332,7 +332,9 @@ What each interface does:
   row on a connection of its own, for the release its running session started with and its
   session (F-768). The app only calls `watch_pane/3` and `unwatch_pane/3`. `watch_pane/3`
   answers the `PaneWatch`'s pid: its subscriptions live in memory, so the app monitors it and
-  watches again at its `:DOWN`.
+  watches again at its `:DOWN`. The same reads send the reply being written, before the
+  transcript has it, as `pane.partial` events: a reply's partials, then its final with the
+  transcript's text, or with no uuid when its turn ended first (F-751, `PanePartial.tla`).
 - **`Mailbox`.** `send(mailbox, %{from, to, kind, text, key})` stores a row (a message, a
   reply, a notice, a brief, a report, a word to go on, a prompt's answer to an agent that
   asked); `subscribe(mailbox, agent, event)` stores a subscription; `read` is a row's status, a

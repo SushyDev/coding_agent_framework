@@ -1,0 +1,143 @@
+defmodule CodingAgentFramework.PanePartialWatchTest do
+  @moduledoc """
+  `pane.partial` events from `PaneWatch` on a real tmux server this test owns. The pane runs
+  `ScreenStandIn.drawer!/2`, which draws 2.1.322's captures (`turn-running`, and
+  `turn-ended-after-tool`'s idle bottom) with a reply's lines put above the spinner, escapes and
+  all. The transcript is a file the test writes, as Claude Code writes its lines.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{PaneWatch, ScreenStandIn, Tmux}
+  alias CodingAgentFramework.Tmux.CLI
+
+  @release "2.1.322"
+  @mark "\e[38;5;231m⏺\e[39m "
+
+  setup do
+    dir = test_dir()
+    {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
+    on_exit(fn -> Tmux.kill_server(server) end)
+    on_exit(fn -> end_recorded(dir) end)
+    path = Path.join(dir, "s-alpha.jsonl")
+    File.write!(path, line(%{type: "user", uuid: "u1", message: %{content: "Go."}}))
+    locate = fn "alpha" -> {:ok, %{release: @release, session: "s-alpha", transcript: path}} end
+    panes = Path.join(dir, "alpha")
+    File.mkdir_p!(panes)
+    ScreenStandIn.draw!(panes, running([]))
+    {:ok, _} = Tmux.new_session(server, "alpha", [ScreenStandIn.drawer!(panes)], size: {120, 40})
+    assert {:ok, _} = await(fn -> if ScreenStandIn.draws(panes) > 0, do: {:ok, :drawn} end)
+    watch = start_supervised!({PaneWatch, tmux: server, locate: locate})
+    {:ok, server: server, path: path, panes: panes, watch: watch}
+  end
+
+  defp rows(name),
+    do:
+      File.read!(Path.join(ScreenStandIn.fixtures(@release), name))
+      |> String.trim_trailing("\n")
+      |> String.split("\n")
+
+  # `turn-running`: the prompt's echo on row 6, the spinner from row 34; the reply between.
+  defp running(reply) do
+    rows = rows("turn-running.ansi")
+    screen(Enum.take(rows, 7) ++ [""] ++ reply, Enum.drop(rows, 34), length(rows))
+  end
+
+  # The same, with `turn-ended-after-tool`'s bottom: the done line, the box and the idle mode
+  # line.
+  defp ended(reply) do
+    rows = rows("turn-running.ansi")
+    bottom = rows("turn-ended-after-tool.ansi") |> Enum.drop(34)
+    screen(Enum.take(rows, 7) ++ [""] ++ reply ++ [""], bottom, length(rows))
+  end
+
+  defp screen(top, bottom, height),
+    do:
+      Enum.join(top ++ List.duplicate("", height - length(top) - length(bottom)) ++ bottom, "\n")
+
+  # Draws `screen` and waits for the drawer to say it drew.
+  defp show(ctx, screen) do
+    n = ScreenStandIn.draws(ctx.panes)
+    ScreenStandIn.draw!(ctx.panes, screen)
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    pane = Enum.find_value(panes, &(&1.tag == "alpha" && &1.pane))
+    {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["Enter"]})
+    assert {:ok, _} = await(fn -> if ScreenStandIn.draws(ctx.panes) > n, do: {:ok, :drawn} end)
+  end
+
+  defp write(ctx, lines), do: File.write!(ctx.path, lines, [:append])
+  defp line(map), do: JSON.encode!(map) <> "\n"
+
+  defp reply(uuid, text),
+    do:
+      line(%{
+        type: "assistant",
+        uuid: uuid,
+        message: %{id: "m-" <> uuid, content: [%{type: "text", text: text}]}
+      })
+
+  defp turn_ended, do: line(%{type: "system", subtype: "turn_duration", durationMs: 900})
+
+  test "a reply is sent as it is drawn, then once written, its final with the transcript's text",
+       ctx do
+    assert {:ok, _} = PaneWatch.watch(ctx.watch, "alpha")
+    assert_receive %{event: "pane.activity", state: :working}, 5_000
+
+    show(ctx, running([@mark <> "Hello"]))
+
+    assert_receive %{event: "pane.partial", agent: "alpha", session: "s-alpha", turn: "u1"} = e,
+                   5_000
+
+    assert %{index: 0, seq: 1, text: "Hello", clipped: false, final: false, message_uuid: nil} = e
+    assert is_integer(e.at)
+
+    show(ctx, running([@mark <> "Hello", "  world."]))
+    assert_receive %{event: "pane.partial", seq: 2, text: "Hello\nworld.", final: false}, 5_000
+
+    write(ctx, reply("a1", "Hello\n**world**."))
+
+    assert_receive %{event: "pane.partial", seq: 3, index: 0, final: true, message_uuid: "a1"} = f,
+                   5_000
+
+    assert f.text == "Hello\n**world**."
+
+    # The turn ends: the reply is whole, so nothing more is sent of it.
+    write(ctx, turn_ended())
+    show(ctx, ended([@mark <> "Hello", "  world."]))
+    assert_receive %{event: "pane.activity", state: :idle}, 5_000
+    refute_received %{event: "pane.partial", seq: 4}
+  end
+
+  test "a reply whose turn ended before its line was written gets a final with no uuid", ctx do
+    assert {:ok, _} = PaneWatch.watch(ctx.watch, "alpha")
+    assert_receive %{event: "pane.activity", state: :working}, 5_000
+    show(ctx, running([@mark <> "Half a rep"]))
+    assert_receive %{event: "pane.partial", seq: 1, text: "Half a rep"}, 5_000
+
+    interrupt = %{type: "text", text: "[Request interrupted by user]"}
+
+    write(
+      ctx,
+      line(%{type: "user", uuid: "i1", message: %{content: [interrupt]}}) <> turn_ended()
+    )
+
+    show(ctx, ended([@mark <> "Half a rep"]))
+
+    assert_receive %{event: "pane.partial", seq: 2, final: true, message_uuid: nil} = f, 5_000
+    assert %{index: 0, text: "Half a rep", turn: "u1"} = f
+  end
+
+  test "an agent with no transcript known gets no partial", ctx do
+    locate = fn _ -> {:ok, %{release: @release, session: nil, transcript: nil}} end
+    bare = start_supervised!({PaneWatch, tmux: ctx.server, locate: locate}, id: :bare)
+    show(ctx, running([@mark <> "Hello"]))
+    assert {:ok, _} = PaneWatch.watch(bare, "alpha")
+    assert_receive %{event: "pane.activity", state: :working}, 5_000
+    # A second change of the pane, and its read: still no partial.
+    show(ctx, running([@mark <> "Hello", "  again"]))
+    show(ctx, ended([@mark <> "Hello", "  again"]))
+    assert_receive %{event: "pane.activity", state: :idle}, 5_000
+    refute_received %{event: "pane.partial"}
+  end
+end
