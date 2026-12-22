@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
     {:reply, :ok, %{s | hold: again, held: nil}}
   end
 
-  def handle_call({:read, _sessions}, from, %{hold: true} = s) do
+  def handle_call({:by, _deadline, {:read, _sessions}}, from, %{hold: true} = s) do
     send(s.test, {:holding, self()})
     {:noreply, %{s | hold: false, held: from}}
   end
@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   def init(test), do: {:ok, %{test: test, held: false}}
 
   @impl true
-  def handle_call({:read, [{_account, session, _path}]}, _from, s) do
+  def handle_call({:by, _deadline, {:read, [{_account, session, _path}]}}, _from, s) do
     send(s.test, {:read, session, self()})
     if s.held, do: {:reply, {:unknown, :stand_in}, s}, else: {:noreply, %{s | held: true}}
   end

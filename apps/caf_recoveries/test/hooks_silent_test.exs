@@ -146,10 +146,11 @@ defmodule CodingAgentFramework.HooksSilentTest do
     call(ctx, "tu-1", @t0)
     # Read once at this offset, after the detector's own first check.
     assert {:ok, %{silent: []}} = HooksSilent.check(ctx.detector)
-    # Each tail read is a `{:text, …}` call into `Transcripts`, which runs a shell there.
+    # Each tail read is a `{:by, deadline, {:text, …}}` call into `Transcripts`, which runs a
+    # shell there.
     :erlang.trace_pattern(
       {Transcripts, :handle_call, 3},
-      [{[{:text, :_, :_, :_}, :_, :_], [], []}],
+      [{[{:by, :_, {:text, :_, :_, :_}}, :_, :_], [], []}],
       [:local]
     )
 
@@ -173,7 +174,8 @@ defmodule CodingAgentFramework.HooksSilentTest do
 
   defp receive_text(pid) do
     receive do
-      {:trace, ^pid, :call, {Transcripts, :handle_call, [{:text, _, _, _}, _, _]}} -> true
+      {:trace, ^pid, :call, {Transcripts, :handle_call, [{:by, _, {:text, _, _, _}}, _, _]}} ->
+        true
     after
       0 -> nil
     end
