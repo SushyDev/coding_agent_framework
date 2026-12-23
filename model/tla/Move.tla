@@ -21,7 +21,9 @@
 (* drain's bound, its blocker named and escalated once, F-690; a          *)
 (* handover's refresh on the same account, and its switch to another     *)
 (* account, F-788; a stop with no answer asked again by the Mover's own  *)
-(* timer, and a stop read after its caller gave up refused, F-827):       *)
+(* timer, and a stop read after its caller gave up refused, F-827; a     *)
+(* start checked against its caller's deadline again before its row, one *)
+(* adopted on either account, and one that stands bounded, F-829):       *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -291,6 +293,24 @@
 (* queued stop is honored, after the give-up too, and the session goes   *)
 (* down with no move to resume it. The refresh's stops are Sessions'     *)
 (* same stop and guard: left to the move's configurations.               *)
+(* A start that comes late or stands (F-829). Sessions checks a start's  *)
+(* caller's deadline twice: as it reads the call, and again just before  *)
+(* the row, so a start whose steps outlast its caller writes no row      *)
+(* (Written); under LateRows (one check, the code before) the row is     *)
+(* written after the Mover read it free and went on, which NoLateRow     *)
+(* forbids. Sessions reads whether the row is free before the deadline,  *)
+(* so a late call to a row that starts says `{:exists, "starting"}`, and *)
+(* the Mover waits on that start rather than take it as the account's    *)
+(* refusal (NotStarting; ExistsIsRefusal goes back over it). A start that*)
+(* comes up is adopted on either account (LateUp): on the old target     *)
+(* after a way back the act settles moved, naming that account; at home  *)
+(* it settles failed and back, never moved (MovedIsAway). A start may    *)
+(* stand at a dialog for ever (Stalls): at the resume's bound the move   *)
+(* ends `standing`, its act failed with the row's status and account, and*)
+(* the Mover starts nothing over it (StartBound, OneStartAtATime). Under *)
+(* AdoptOnTargetOnly a start on the old target holds the move, under     *)
+(* NoStartBound a start that stands does (MoveEnds), and under           *)
+(* StartOverStanding the bound resumes at home over it.                  *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -321,6 +341,8 @@ CONSTANTS
     OldGone,       \* the old program is gone at the way back: a new release replaced it (F-788)
     BackRefusable, \* the way back's own launch or resume may be refused (its MCP config, say)
     Unanswered,    \* the move's stop may answer unknown, its request maybe still queued (F-827)
+    Stalls,        \* a start Sessions wrote may never come up: it stands at a dialog (F-829)
+    LateRows,      \* Sessions writes a start's row though its caller gave up (before F-829)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -366,7 +388,12 @@ Breaks == {
     "GoneLeavesDown",    \* a way back whose old program is gone leaves the row down
     "NoStopAgain",       \* a stop with no answer is asked again only on a cue
     "TermAgain",         \* a stop is asked again on its answer, whatever the row says
-    "LateStop"           \* Sessions honors a queued stop whose caller gave up
+    "LateStop",          \* Sessions honors a queued stop whose caller gave up
+    "AdoptOnTargetOnly", \* a start that comes up ends the move only on the move's target
+    "MovedAtHome",       \* a start adopted at home settles the act as moved
+    "ExistsIsRefusal",   \* a refusal while the row starts is taken as the account's refusal
+    "NoStartBound",      \* the move waits on a starting row with no bound
+    "StartOverStanding"  \* at the bound the Mover resumes at home over the start that stands
 }
 
 ASSUME Break \in Breaks
@@ -389,6 +416,9 @@ ASSUME LostBegin \in BOOLEAN /\ (LostBegin => (Refresh /\ Calls))
 ASSUME OldGone \in BOOLEAN /\ BackRefusable \in BOOLEAN
 \* An unanswered stop is the move's; the refresh's stops are the same stop of Sessions'.
 ASSUME Unanswered \in BOOLEAN /\ (Unanswered => ~Refresh)
+\* A start that stands, or whose row is written late, is a slow launch's (F-829).
+ASSUME Stalls \in BOOLEAN /\ (Stalls => Slow)
+ASSUME LateRows \in BOOLEAN /\ (LateRows => Slow)
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -404,9 +434,11 @@ Limit == 2
 \* "canceled" is a move the operator canceled after its drain escalated: the session runs on.
 \* "verifying", "returning" and "reverted" are a refresh's (Refresh): its new process up and not
 \* yet reported, the way back asked, and the session back on its old program.
+\* "standing" is a move whose resume's start never came up by the resume's bound: its act
+\* failed, naming the row's status and account, and the start stands, a person's (F-829).
 Phases == {"idle", "draining", "clear", "stopping", "ending", "moved",
            "stopped", "copying", "copied", "failed", "canceled",
-           "verifying", "returning", "reverted", "gaveup"}
+           "verifying", "returning", "reverted", "gaveup", "standing"}
 \* The rows: delegates' reports, messages, the limit's word to go on, and the Mover's own word.
 Ids == 1..(MaxDelegates + MaxMsgs + (IF Limited THEN 1 ELSE 0) + (IF Headless THEN 1 ELSE 0))
 Delegates == 1..MaxDelegates
@@ -466,10 +498,16 @@ VARIABLES
     told,          \* the parent was told that no process of the session runs, and why
     sid,           \* the row names the session id a resume takes up (F-692)
     \* a slow launch (Slow, F-687)
-    inflight,      \* a resume Sessions may still start: "none", "queued" (not taken), "starting"
+    inflight,      \* a resume Sessions may still start: "none", "queued" (not taken), "taken"
+                   \* (read in time, its row not written yet, F-829), "starting"
     inflightTo,    \* the account of that resume
     unanswered,    \* Sessions answered this resume unknown, its row free (sticky until MoveBack)
     stuck,         \* the row left down kept its move phase (StrandedMoving)
+    stall,         \* the start Sessions wrote stands at a dialog and never comes up (Stalls)
+    lateRow,       \* ghost: a start's row was written after its caller gave up (F-829)
+    settledAs,     \* ghost: how the move's act settled on a start it found: "none", "moved",
+                   \* "back", "failed"
+    settledOn,     \* ghost: the account that settle names
     \* a handover's refresh (Refresh, F-788)
     prog,          \* what the row's process runs: "old", "new" (the wanted), "other" (neither),
                    \* "installed" (the instance's binary, the old model: the old program gone)
@@ -503,7 +541,10 @@ cvars == <<press, taken, held, callerPid, act>>
 wvars == <<back, told, sid>>
 
 \* What only a slow launch changes.
-svars == <<inflight, inflightTo, unanswered, stuck>>
+svars == <<inflight, inflightTo, unanswered, stuck, stall, lateRow, settledAs, settledOn>>
+
+\* F-829's, which only a slow launch's own actions change.
+fvars == <<stall, lateRow, settledAs, settledOn>>
 
 \* What only a refresh and a person's draft change.
 hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack, begin,
@@ -573,6 +614,14 @@ Refused(a) == level[a] = Limit \/ a \in flagged
 \* Sessions holds a start of the row (Slow): its row is not free, and the Mover asks nothing.
 Starting == record.status = "starting"
 
+\* F-829: a resume refused while the row starts is no refusal of the account: Sessions' `{:exists,
+\* "starting"}` (free/2 now read before the caller's deadline, so a late call says so too). The
+\* move waits on that start, up to its bound (StartBound). Under ExistsIsRefusal it goes back.
+NotStarting == ~Starting \/ Break = "ExistsIsRefusal"
+
+\* Whether a start Sessions writes may stand at a dialog for ever (Stalls).
+StallChoices == IF Stalls THEN BOOLEAN ELSE {FALSE}
+
 DelegatesStarted == Cardinality({d \in Delegates : delegates[d] # "none"})
 
 -----------------------------------------------------------------------------
@@ -602,6 +651,7 @@ Init ==
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
+    /\ stall = FALSE /\ lateRow = FALSE /\ settledAs = "none" /\ settledOn = Home
     /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
     /\ reported = FALSE /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
     /\ begin = "none" /\ beginPast = FALSE
@@ -830,6 +880,9 @@ ResumeRefused(a) ==
     \/ TakenAsRefused(a)
     \/ Answer(a) = "ok" /\ unlaunched /\ waited /\ Break # "FlagOnlyWait"
     \/ Answer(a) = "ok" /\ unanswered /\ waited
+    \* Under ExistsIsRefusal, Sessions' `{:exists, "starting"}` is taken as the account's refusal
+    \* (F-829): the move goes back, then leaves the row down, while its start may come up.
+    \/ Starting /\ Break = "ExistsIsRefusal"
 
 \* The first row due is marked by launch before the resume (Mailbox.launch),
 \* once the old process is gone: the row is free, no longer stopping.
@@ -841,6 +894,9 @@ LaunchMarked(i) ==
 \* Resume on account a, with --resume; the row names the new process, whose
 \* turn has not ended yet. The session starts from a's transcript.
 NewProcOn(a) ==
+    \* Sessions runs one call at a time: while it holds a start it read in time, no other
+    \* start of the row is taken (F-829).
+    /\ inflight # "taken"
     /\ nextPid' = nextPid + 1
     /\ procs' = procs \cup {[pid |-> nextPid + 1, account |-> a, ending |-> FALSE]}
     /\ record' = [pid |-> nextPid + 1, account |-> a, status |-> "running"]
@@ -879,12 +935,12 @@ Resumed == ResumedBare \/ \E i \in Ids : ResumedWith(i)
 \* the target's has passed, so its first unknown would otherwise leave the row down at once.
 \* Under NoWayBack there is none: Stranded takes the target's refusal.
 MoveBack ==
-    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit /\ ~Starting
+    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit /\ NotStarting
     /\ target # Here /\ ResumeRefused(target) /\ Break \notin {"PickOnly", "NoWayBack"}
     /\ target' = Here /\ back' = TRUE /\ waited' = FALSE /\ unanswered' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, drainPast,
-                   escalated, cvars, told, sid, inflight, inflightTo, stuck>>
+                   escalated, cvars, told, sid, inflight, inflightTo, stuck, fvars>>
 
 \* A move ended with no process writes its row back resumable (F-692, the Mover's
 \* left_stopped/3): `stopped`, with its session id, on an account that has its transcript. Under
@@ -896,7 +952,7 @@ LeftResumable == sid' = (sid \/ Break # "ClearsSession")
 \* `move` failed `stranded` in the fault ledger, and the parent told, the message naming both
 \* accounts and both reasons (F-581; under Untold no one is). The row is written back resumable.
 Stranded ==
-    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit /\ ~Starting
+    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit /\ NotStarting
     /\ target = Here \/ Break = "NoWayBack"
     /\ ResumeRefused(target) /\ Break # "PickOnly"
     /\ ~\E i \in Ids : row[i].st = "sending"
@@ -904,7 +960,7 @@ Stranded ==
     /\ stuck' = (Break = "StrandedMoving")
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, back, inflight, inflightTo,
-                   unanswered>>
+                   unanswered, fvars>>
 
 \* Sessions refused the resume's hold (the name's last scope unit still loaded, F-573) after it
 \* wrote the resume's row: `refused`, its `session_id` empty, the id only in its `resume` column
@@ -950,48 +1006,94 @@ ResumeLost ==
     /\ TargetTaken /\ Launches /\ ~Headless
     /\ ~\E i \in Ids : row[i].st \in {"due", "sending"}
     /\ inflightTo' = target /\ unanswered' = TRUE
-    /\ \/ inflight' = "starting" /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
-       \/ inflight' = "none" /\ UNCHANGED record
-       \/ inflight' = "queued" /\ Break = "NoCallerDeadline" /\ UNCHANGED record
+    /\ \/ /\ inflight' = "starting" /\ stall' \in StallChoices
+          /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
+       \/ inflight' = "none" /\ UNCHANGED <<record, stall>>
+       \/ inflight' = "queued" /\ Break = "NoCallerDeadline" /\ UNCHANGED <<record, stall>>
+       \* F-829: Sessions read it in time and still runs the start's steps; no row yet.
+       \/ inflight' = "taken" /\ UNCHANGED <<record, stall>>
     /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
-                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, stuck>>
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, stuck, lateRow,
+                   settledAs, settledOn>>
+
+\* F-829: the start's steps end and Sessions checks its caller's deadline again, just before
+\* the row. The caller read unknown, so its deadline has passed: nothing is written, and the row
+\* stays free, as the Mover read it. Under LateRows (the code before F-829, one check as the call
+\* was read) the row is written `starting` now, after the Mover read it free and went on.
+Written ==
+    /\ up /\ inflight = "taken"
+    /\ IF LateRows
+       THEN /\ inflight' = "starting" /\ stall' \in StallChoices /\ lateRow' = TRUE
+            /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
+       ELSE inflight' = "none" /\ UNCHANGED <<record, stall, lateRow>>
+    /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, inflightTo, unanswered,
+                   stuck, settledAs, settledOn>>
+
+\* F-829: the resume's bound passes while the row is still `starting` (a start that stands at a
+\* dialog). The move ends `standing`: its act fails, naming the row's status and account (and the
+\* dialog, left abstract), and the Mover starts nothing, since the start stands. Under
+\* NoStartBound the move waits for ever; under StartOverStanding it resumes at home over it.
+StartBound ==
+    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ Starting /\ waited
+    /\ Break # "NoStartBound"
+    /\ IF Break = "StartOverStanding"
+       THEN /\ NewProcOn(Here) /\ phase' = "moved" /\ resumedWith' = transcript[Here]
+            /\ turned' = FALSE
+            /\ UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs,
+                           crashes, transcript, target, copied, readAt, ends, lost, svars>>
+       ELSE /\ phase' = "standing" /\ settledAs' = "failed" /\ settledOn' = Here
+            /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record,
+                           readAt, ends, lost, turned, inflight, inflightTo, unanswered, stuck,
+                           stall, lateRow>>
+    /\ UNCHANGED <<dvars, lvars, outer, cvars, wvars>>
 
 \* Sessions takes a call that waited in its mailbox (only under NoCallerDeadline): it starts the
 \* process while the row is free, and refuses it otherwise (Sessions' own `{:exists, status}`).
 SessionsTakes ==
     /\ up /\ inflight = "queued"
     /\ IF procs = {} /\ ~Starting
-       THEN inflight' = "starting" /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
-       ELSE inflight' = "none" /\ UNCHANGED record
+       THEN /\ inflight' = "starting" /\ stall' \in StallChoices
+            /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
+       ELSE inflight' = "none" /\ UNCHANGED <<record, stall>>
     /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, wvars, inflightTo, unanswered,
-                   stuck>>
+                   stuck, lateRow, settledAs, settledOn>>
 
 \* The start Sessions held comes up on its account: the row names the new process. A move
-\* waiting on its target adopts it, as it does any row running there (the Mover's resuming/2):
-\* it is moved, and nothing is launched again.
+\* waiting on it adopts it, as it does any row running there (the Mover's resuming/2), on either
+\* account (F-829): on the old target after a way back its act settles moved, naming that
+\* account; at home it settles failed and back, never moved. Nothing is launched again. Under
+\* AdoptOnTargetOnly only a start on the move's target ends it; under MovedAtHome one adopted at
+\* home settles moved. A start that stands (`stall`) never comes up.
+Adopted == phase \in {"stopping", "ending"} /\ (inflightTo = target \/ Break # "AdoptOnTargetOnly")
+
 LateUp ==
-    /\ up /\ inflight = "starting"
+    /\ up /\ inflight = "starting" /\ ~stall
     /\ inflight' = "none"
     /\ nextPid' = nextPid + 1
     /\ procs' = procs \cup {[pid |-> nextPid + 1, account |-> inflightTo, ending |-> FALSE]}
     /\ record' = [pid |-> nextPid + 1, account |-> inflightTo, status |-> "running"]
     /\ resumedWith' = transcript[inflightTo]
-    /\ phase' = IF phase \in {"stopping", "ending"} /\ inflightTo = target THEN "moved" ELSE phase
+    /\ phase' = IF Adopted THEN "moved" ELSE phase
+    /\ settledAs' = IF ~Adopted THEN settledAs
+                    ELSE IF inflightTo # Home \/ Break = "MovedAtHome" THEN "moved"
+                    ELSE "back"
+    /\ settledOn' = IF Adopted THEN inflightTo ELSE settledOn
     /\ turned' = FALSE
     /\ UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs, crashes,
                    transcript, target, copied, readAt, ends, lost, dvars, lvars, outer, cvars,
-                   wvars, inflightTo, unanswered, stuck>>
+                   wvars, inflightTo, unanswered, stuck, stall, lateRow>>
 
 \* The start Sessions held is refused at its deadline: the row is free again, and the Mover asks
 \* again (an unknown of the resume, past the deadline a refusal).
 LateFails ==
-    /\ up /\ inflight = "starting"
+    /\ up /\ inflight = "starting" /\ ~stall
     /\ inflight' = "none"
     /\ record' = [record EXCEPT !.status = "ended"]
     /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, wvars, inflightTo, unanswered,
-                   stuck>>
+                   stuck, fvars>>
 
 \* A plain resume of a row left down (Delegates' `resume` by its parent, or Mains' by a person),
 \* once asked: on the account its row names, where its conversation is, while that is usable and
@@ -1005,7 +1107,7 @@ PlainResume ==
     /\ NewProcOn(Here)
     /\ UNCHANGED dvars
 
-SlowNext == ResumeLost \/ SessionsTakes \/ LateUp \/ LateFails
+SlowNext == ResumeLost \/ SessionsTakes \/ LateUp \/ LateFails \/ Written \/ StartBound
 
 -----------------------------------------------------------------------------
 (* A limited session's move (Limited, F-191) *)
@@ -1309,7 +1411,7 @@ GivesUp ==
 
 \* The move has ended, the session running on one account or left down: the Mover settles the
 \* act it claimed (F-685).
-MoveEnded == phase \in {"moved", "failed", "reverted", "gaveup"}
+MoveEnded == phase \in {"moved", "failed", "reverted", "gaveup", "standing"}
 
 ActSettles ==
     /\ up /\ act = "open" /\ MoveEnded
@@ -1695,6 +1797,9 @@ Fairness ==
     \* plain resume of a row left down is asked (F-687). A slow host does not lose every launch
     \* asked of it for ever: a resume enabled again and again starts at last.
     /\ WF_vars(H(LateUp \/ LateFails)) /\ WF_vars(H(SessionsTakes)) /\ WF_vars(Kept(PlainResume))
+    \* Sessions ends a start's steps, and the clock passes the bound of a start that stands
+    \* (F-829).
+    /\ WF_vars(H(Written)) /\ WF_vars(H(StartBound))
     /\ SF_vars(Kept(Slow /\ Resumed))
     /\ WF_vars(Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
@@ -1750,8 +1855,10 @@ TypeOK ==
     /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
     /\ begin \in {"none", "lost"} /\ beginPast \in BOOLEAN
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
-    /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
+    /\ inflight \in {"none", "queued", "taken", "starting"} /\ inflightTo \in Accounts
     /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
+    /\ stall \in BOOLEAN /\ lateRow \in BOOLEAN
+    /\ settledAs \in {"none", "moved", "back", "failed"} /\ settledOn \in Accounts
     /\ queued \in BOOLEAN /\ twice \in BOOLEAN
     /\ D!TypeOK
 
@@ -1843,7 +1950,29 @@ HeadlessResumeHasLine ==
 \* account, or the row is left down, even when the check or the launch never answers again.
 \* Under NoResumeWait an unknown holds it, and under FlagOnlyWait an unknown launch.
 ResumeEnds ==
-    (phase \in {"stopping", "ending"} /\ copied /\ procs = {}) ~> phase \in {"moved", "failed"}
+    (phase \in {"stopping", "ending"} /\ copied /\ procs = {})
+        ~> phase \in {"moved", "failed", "standing"}
+
+\* F-829: a move whose transcript is copied ends, whatever its resume's start does: it comes up
+\* on either account and is adopted, it is refused, or it stands at a dialog past the resume's
+\* bound. Under AdoptOnTargetOnly a start that comes up on the old target after a way back holds
+\* the move for ever, and under NoStartBound so does a start that stands.
+MoveEnds == (phase \in {"stopping", "ending"} /\ copied) ~> MoveEnded
+
+\* F-829: no second process of the session starts while a start stands or a process runs: the
+\* only new process then is the held start coming up. Under StartOverStanding the bound resumes
+\* at home over the start that stands.
+OneStartAtATime ==
+    [][(nextPid' # nextPid /\ ~(inflight = "starting" /\ inflight' = "none"))
+         => (~Starting /\ procs = {})]_vars
+
+\* F-829: no start's row is written after its caller gave up, so a row the Mover read free stays
+\* free (Sessions' second check of the caller's deadline). Fails under LateRows.
+NoLateRow == ~lateRow
+
+\* F-829: the act says where the session runs: moved names an account other than home, and a
+\* start adopted at home is back. Under MovedAtHome a session at home is called moved.
+MovedIsAway == settledAs = "moved" => settledOn # Home
 
 \* A move that ends leaves the session running on one account, or tells its parent why not
 \* (F-581): a row left down, not at a limit, went back to its own account first, and its parent
