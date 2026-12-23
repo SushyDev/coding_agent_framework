@@ -2283,7 +2283,14 @@ any reply does (new-4).
     the row is `refused`. Nothing was sent, since the request comes before the start. A grant
     the ended `Scheduler` may have written is held by that row and released, and the ask
     again is a new job id, so it is never handed back. `SchedulerEnds` takes any row `asked`,
-    queued or not.
+    queued or not. Every other unknown answer to the lease request, such as `store_busy` or a
+    timeout of its call, is answered the same way under its own word (F-825, `RemoteRun.tla`'s
+    `LeaseUnknown`, Break `UnknownRefuses`): `retry store_busy …`. A grant written before the
+    answer (F-706's busy store after the commit, or one made after the call's timeout) is
+    held by the refused row and released at the holder check. The wrapper's wait is one clock
+    over all its asks, each ask again sending its first ask's time, so asks that keep
+    answering unknown end 75 at that one wait (the strong fairness of `RetryEnds`, Break
+    `BoundRestarts`).
   - **A run asked again after its wait ran out keeps its place** (F-451, `Schedule.tla`'s
     shapes `Place` and `Chain`, `PlaceOnce`, `KeepsBounded`). A heavy run waits at most an
     hour and then ends `caller_gone`; its caller usually asks again at once, and the new ask

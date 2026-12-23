@@ -554,4 +554,73 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     refute File.exists?(marker)
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r4")
   end
+
+  # F-825, `RemoteRun.tla`'s `LeaseUnknown`: the lease request answers unknown before anything
+  # was sent. The `Scheduler` is held still (`:sys.suspend/1`) past the request's call bound
+  # (5 s), so the call answers `{:unknown, {:timeout, 5000}}`. A held leases file does not do
+  # it: a pool request whose grant meets a busy store is queued (see the build note).
+  test "LeaseUnknown: a pool run whose lease request answers unknown asks again, and runs once",
+       c do
+    c = Map.put(c, :follow, false)
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    scheduler = part(c.tab, :scheduler)
+    :ok = :sys.suspend(scheduler)
+    {run, err} = wrapper(c, "toolu_r8", "--pool", ": suite; echo x >> #{marker}; echo ran")
+    {:ok, _call} = await(fn -> requesting(scheduler) end, scaled(30_000))
+
+    # Told to ask again under the real reason, never refused (`not run: …`).
+    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), scaled(30_000))
+    assert said =~ "caf-run: not granted yet (timeout)"
+    :ok = :sys.resume(scheduler)
+    beat(c)
+
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    log = File.read!(err)
+    assert [_once] = Regex.scan(~r/caf-run: not granted yet \(timeout\); asking again/, log)
+    assert log =~ ~r/caf-run: started on a \(job run-toolu_r8-\d+\)\n/
+    # One job ran in all.
+    assert File.read!(marker) == "x\n"
+    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r8-1")
+
+    # The first request, read once the `Scheduler` was resumed, may still be granted: its
+    # holder is the refused row, so the holder check releases it, and it ran nothing.
+    released = fn ->
+      case Enum.filter(granted(c, "job:run-toolu_r8-1"), &(&1.released_at == nil)) do
+        [] -> {:ok, :released}
+        held -> {:waiting, held}
+      end
+    end
+
+    assert {:ok, :released} = await(released, scaled(30_000))
+  end
+
+  # F-825: the lease request answers unknown at every ask. The wrapper's wait is one clock over
+  # all its asks (each ask again sends its first ask's time), so it ends 75 at that one wait,
+  # with nothing run. A wait started again at each ask would last at least two waits.
+  test "LeaseUnknown: a run whose every lease request answers unknown ends 75 at its one wait",
+       c do
+    c = Map.put(c, :follow, false)
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    scheduler = part(c.tab, :scheduler)
+    :ok = :sys.suspend(scheduler)
+    wait = 12
+    started = System.monotonic_time(:millisecond)
+    {run, err} = wrapper(c, "toolu_r9", "--pool --wait #{wait}", ": suite; : > #{marker}")
+
+    assert {:ok, %{status: 75}} = Task.await(run, scaled(90_000))
+    took = System.monotonic_time(:millisecond) - started
+    :ok = :sys.resume(scheduler)
+
+    log = File.read!(err)
+    assert log =~ "caf-run: not granted yet (timeout); asking again for up to"
+    assert log =~ "caf-run: not run: the lease was refused (caller_gone)"
+    refute File.exists?(marker)
+
+    # It asked more than once (each ask is a new job of the run), all within the one wait.
+    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-1")
+    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-2")
+    assert took < 2 * wait * 1_000
+  end
 end
