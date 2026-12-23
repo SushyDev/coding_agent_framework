@@ -124,9 +124,22 @@ defmodule CodingAgentFramework.MailboxGoneTest do
   defp ok_ended({:ok, :ended} = ok), do: ok
   defp ok_ended(_), do: nil
 
+  # Taken, and its turn's end read: until the stream reads the stand-in's result, its fold holds
+  # the turn as running, and a stop is refused `:turn_running` (F-838, seen on a loaded host).
   defp until_taken(ctx, taken) do
+    idle? = fn ->
+      {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
+      Enum.all?(rows, & &1.idle)
+    end
+
     {:ok, _} =
-      await(fn -> if HeadlessStandIn.taken(ctx.dir) == taken, do: {:ok, 1} end, scaled(10_000))
+      await(
+        fn ->
+          cue(ctx)
+          if HeadlessStandIn.taken(ctx.dir) == taken and idle?.(), do: {:ok, 1}
+        end,
+        scaled(10_000)
+      )
   end
 
   # No row open in the Mailbox: each one the stand-in took is marked delivered from the stream.

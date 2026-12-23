@@ -371,6 +371,12 @@ defmodule CodingAgentFramework.DelegatesTest do
   alias CodingAgentFramework.{Mailbox, Mover}
   alias CodingAgentFramework.{Scheduler, Sessions, SessionsSetup, Stream, Transcripts, Usage}
   alias CodingAgentFramework.ClaudeCLI.Options
+
+  # A start granted its seat goes on as a call of Sessions, a real start of the stand-in, which
+  # Delegates bounds by its own `@call`, 30 s. A wait for that start is as long: on a loaded host
+  # the grant came in time and the start took longer than 10 s (F-838). After the grant no cue is
+  # owed, as the call's answer is a message, so this wait hides no lost cue.
+  @started 30_000
   alias CodingAgentFramework.Delegates.{Table, Turn, Work}
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Sessions.Turn, as: SessionsTurn
@@ -1077,12 +1083,12 @@ defmodule CodingAgentFramework.DelegatesTest do
       allow(ctx, one, u)
       reported(ctx, one)
       {:ok, _} = freed(ctx, scheduler, one)
-      {:ok, two} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end)
+      {:ok, two} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end, @started)
 
       # It finishes in turn, and the waiting start is answered its lease.
       reported(ctx, two.id)
       {:ok, _} = freed(ctx, scheduler, two.id)
-      assert {:ok, %{name: "app-unit-three", session_id: sid}} = Task.await(waits, 10_000)
+      assert {:ok, %{name: "app-unit-three", session_id: sid}} = Task.await(waits, @started)
       assert is_binary(sid)
       assert length(granted(scheduler)) == 3
     end
@@ -1150,7 +1156,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       allow(ctx, one, u)
       reported(ctx, one)
       {:ok, _} = freed(ctx, scheduler, one)
-      {:ok, row} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end)
+      {:ok, row} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end, @started)
       assert row.id == two and row.start == nil
       assert [%{req: %{id: "later"}}] = :sys.get_state(scheduler).entries
 
@@ -1264,7 +1270,9 @@ defmodule CodingAgentFramework.DelegatesTest do
       allow(ctx, one, u)
       reported(ctx, one)
       {:ok, _} = freed(ctx, scheduler, one)
-      assert {:ok, %{id: ^two}} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end)
+
+      assert {:ok, %{id: ^two}} =
+               await(fn -> ok(latest(ctx, "app-unit-two", "running")) end, @started)
     end
 
     test "a lease answer that meets a busy store is served again, and nothing dies", ctx do
