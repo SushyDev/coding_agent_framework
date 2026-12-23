@@ -1695,11 +1695,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert_receive {:holding, {:open_to, ^one, _}}, scaled(10_000)
 
     # The stop waits in the pass's queue; served after the first row, its end is held.
-    :ok = Hold.arm(sessions, &match?({{:stop, ^two, _, _, _}, _}, &1))
+    :ok = Hold.arm(sessions, &match?({{:stop, ^two, _, _, _, _}, _}, &1))
     stop = Task.async(fn -> Delegates.fix(delegates, "main", two, :end, state) end)
     {:ok, _} = await(fn -> queued_stop(delegates, two) end)
     :ok = Hold.release(mailbox)
-    assert_receive {:holding, {{:stop, ^two, _, _, _}, _}}, scaled(10_000)
+    assert_receive {:holding, {{:stop, ^two, _, _, _, _}, _}}, scaled(10_000)
 
     # The pass steps the second row with its process still idle: it was ended, so no notice.
     :sys.get_state(delegates)

@@ -492,13 +492,25 @@ defmodule CodingAgentFramework.Sessions do
   screen_state}`, `{:unread, reason}` (`{:unread, :no_inlet}` with no `Inlet`), or `{:not_main,
   kind}` for a delegate. `force:` does not apply to it.
 
+  `caller_deadline:` (F-827, `Move.tla`'s LateStopRead) is wall-clock ms on this `Sessions`'
+  `clock:`, the last moment the caller takes the stop to be in time. A stop `Sessions` takes
+  from its mailbox at or past it answers `{:refused, :caller_gone}` and writes nothing, so a
+  stop its caller gave up on never ends the session later. One taken before it ends its own
+  wait by it too, whatever `:timeout` and `within:` allow. The `Mover` passes it, since it
+  gives up a move whose stop answered unknown while the row still runs.
+
       Sessions.stop(sessions, "main")
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
   """
   @spec stop(GenServer.server(), String.t(), keyword) :: outcome(:stopped)
   def stop(sessions, name, opts \\ []),
-    do: stop_request(sessions, {:stop, name, Keyword.get(opts, :for, :end), force(opts)}, opts)
+    do:
+      stop_request(
+        sessions,
+        {:stop, name, Keyword.get(opts, :for, :end), force(opts), opts[:caller_deadline]},
+        opts
+      )
 
   @doc """
   Ends main session `name` for good (F-143, `Team.tla`'s `MainEnds`): `Mains.end_main/3`'s
@@ -1856,16 +1868,25 @@ defmodule CodingAgentFramework.Sessions do
         {:reply, {:ok, :ended}, state}
 
       :running ->
-        handle_call({{:stop, name, :end_main, force, within}, timeout}, from, state)
+        handle_call({{:stop, name, :end_main, force, nil, within}, timeout}, from, state)
 
       refused ->
         {:reply, refused, state}
     end
   end
 
-  defp handle_request({{:stop, name, how, force, within}, timeout}, from, state) do
+  # F-827 (`Move.tla`'s LateStopRead): a stop read past its caller's deadline writes nothing,
+  # and one read before it waits no longer than it, so no SIGTERM goes after the caller gave up.
+  defp handle_request({{:stop, name, how, force, by, within}, timeout}, from, state) do
+    case in_time(state, name, by) do
+      :ok -> take_stop({{:stop, name, how, force, within}, timeout}, by, from, state)
+      refused -> {:reply, refused, state}
+    end
+  end
+
+  defp take_stop({{:stop, name, how, force, within}, timeout}, by, from, state) do
     now = state.clock.()
-    cap = within && now + within
+    cap = Enum.min(Enum.reject([within && now + within, by], &is_nil/1), fn -> nil end)
     steps_end = now + timeout
     deadline = if cap, do: min(cap, steps_end), else: steps_end
 

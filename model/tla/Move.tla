@@ -20,7 +20,8 @@
 (* way back's own deadline and the parent told when it fails, F-581; the  *)
 (* drain's bound, its blocker named and escalated once, F-690; a          *)
 (* handover's refresh on the same account, and its switch to another     *)
-(* account, F-788):                                                        *)
+(* account, F-788; a stop with no answer asked again by the Mover's own  *)
+(* timer, and a stop read after its caller gave up refused, F-827):       *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -272,6 +273,24 @@
 (* begin's deadline, and refuses it past that. The Mover's sweep, at     *)
 (* its start and at each wake, settles the act as not begun once that    *)
 (* deadline passed and a read of the row finds no move of it.            *)
+(* A stop with no answer (Unanswered, F-827): Sessions' stop may answer  *)
+(* unknown with its row still running. Its first write met the busy      *)
+(* store, so nothing went; or the Mover's bound passed while the request *)
+(* waited in Sessions' queue (`queued`). Either way the Mover's phase    *)
+(* says stopping. The answer decides nothing; the row's status does.     *)
+(* While the row runs, the Mover asks again after a step by its own      *)
+(* timer, with no cue (StopAskedAgain), until its bound, when it gives   *)
+(* up (StopGivesUp): the act fails and the row runs on. Once the row is  *)
+(* stopping, the SIGTERM is Sessions' alone and is never asked again.    *)
+(* A request carries its caller's deadline by the clock, which passed    *)
+(* when the caller read unknown, so Sessions refuses a queued one        *)
+(* (`caller_gone`) whenever it reads it (LateStopRead). Under            *)
+(* NoStopAgain the stop is asked again only on a cue, which an idle      *)
+(* session never gives; under TermAgain the answer, not the row, decides *)
+(* and a stop is asked again after its SIGTERM went; under LateStop a    *)
+(* queued stop is honored, after the give-up too, and the session goes   *)
+(* down with no move to resume it. The refresh's stops are Sessions'     *)
+(* same stop and guard: left to the move's configurations.               *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -301,6 +320,7 @@ CONSTANTS
     LostBegin,     \* the refresh's begin may answer unknown and land in Sessions later (F-788)
     OldGone,       \* the old program is gone at the way back: a new release replaced it (F-788)
     BackRefusable, \* the way back's own launch or resume may be refused (its MCP config, say)
+    Unanswered,    \* the move's stop may answer unknown, its request maybe still queued (F-827)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -343,7 +363,10 @@ Breaks == {
     "NoSweep",           \* an act whose begin was lost is settled by no one
     "LateBegin",         \* Sessions takes a lost begin past its deadline
     "ClearsUnsettled",   \* a move's end clears its row though its act's settle answered unknown
-    "GoneLeavesDown"     \* a way back whose old program is gone leaves the row down
+    "GoneLeavesDown",    \* a way back whose old program is gone leaves the row down
+    "NoStopAgain",       \* a stop with no answer is asked again only on a cue
+    "TermAgain",         \* a stop is asked again on its answer, whatever the row says
+    "LateStop"           \* Sessions honors a queued stop whose caller gave up
 }
 
 ASSUME Break \in Breaks
@@ -364,6 +387,8 @@ ASSUME Retry \in BOOLEAN /\ (Retry => Switch)
 \* A lost begin is a called refresh's: its act is the one the sweep settles.
 ASSUME LostBegin \in BOOLEAN /\ (LostBegin => (Refresh /\ Calls))
 ASSUME OldGone \in BOOLEAN /\ BackRefusable \in BOOLEAN
+\* An unanswered stop is the move's; the refresh's stops are the same stop of Sessions'.
+ASSUME Unanswered \in BOOLEAN /\ (Unanswered => ~Refresh)
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -381,7 +406,7 @@ Limit == 2
 \* yet reported, the way back asked, and the session back on its old program.
 Phases == {"idle", "draining", "clear", "stopping", "ending", "moved",
            "stopped", "copying", "copied", "failed", "canceled",
-           "verifying", "returning", "reverted"}
+           "verifying", "returning", "reverted", "gaveup"}
 \* The rows: delegates' reports, messages, the limit's word to go on, and the Mover's own word.
 Ids == 1..(MaxDelegates + MaxMsgs + (IF Limited THEN 1 ELSE 0) + (IF Headless THEN 1 ELSE 0))
 Delegates == 1..MaxDelegates
@@ -457,7 +482,10 @@ VARIABLES
     copyTo,        \* a switch's copy to the target: "none", "done", "failed"
     copyBack,      \* a switch's copy back to the old account: "none", "done", "failed"
     begin,         \* the refresh's begin: "none", or "lost" (unknown; Sessions may take it)
-    beginPast      \* the begin's deadline passed (the act's field)
+    beginPast,     \* the begin's deadline passed (the act's field)
+    \* a stop with no answer (Unanswered, F-827)
+    queued,        \* a stop request whose caller read unknown waits in Sessions' queue
+    twice          \* ghost: a stop was asked again after its SIGTERM went
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -481,15 +509,18 @@ svars == <<inflight, inflightTo, unanswered, stuck>>
 hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack, begin,
            beginPast>>
 
-vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars>>
+\* What only a stop with no answer changes.
+uvars == <<queued, twice>>
+
+vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars, uvars>>
 
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
 \* only its check and its launch answer, only the clock passes a deadline, and only the call
 \* and the Mover's taking it change the call.
-Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars>>
+Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars, uvars>>
 
 \* A step of the move's leaves the refresh's variables as they are.
-H(A) == A /\ UNCHANGED hvars
+H(A) == A /\ UNCHANGED <<hvars, uvars>>
 
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
@@ -574,6 +605,7 @@ Init ==
     /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
     /\ reported = FALSE /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
     /\ begin = "none" /\ beginPast = FALSE
+    /\ queued = FALSE /\ twice = FALSE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -725,7 +757,8 @@ StopAsked ==
 \* session is sending. Under NoIdleRead it reads nothing; under ShellIsIdle
 \* it takes `shell` for `idle`.
 IdleRead ==
-    /\ up /\ phase = "stopping" /\ readAt = 0 /\ Current # 0 /\ ~Refresh
+    /\ up /\ phase = "stopping" /\ record.status = "stopping" /\ readAt = 0 /\ Current # 0
+    /\ ~Refresh
     /\ \/ Break = "NoIdleRead"
        \/ /\ turn = 0 /\ (bg = {} \/ Break = "ShellIsIdle")
           /\ Break = "StopWhileSending" \/ ~\E i \in Ids : row[i].st = "sending"
@@ -737,7 +770,7 @@ IdleRead ==
 \* the read is lost with the process (a refresh's, under NoBoxRead); one typed after it is the
 \* gap the header names.
 Term ==
-    /\ up /\ phase = "stopping" /\ readAt # 0 /\ readAt = Current
+    /\ up /\ phase = "stopping" /\ record.status = "stopping" /\ readAt # 0 /\ readAt = Current
     /\ procs' = {IF p.pid = readAt THEN [p EXCEPT !.ending = TRUE] ELSE p : p \in procs}
     /\ phase' = "ending" /\ readAt' = 0
     /\ lost' = IF box = "draft" THEN lost \cup {[kind |-> "draft", id |-> 0]} ELSE lost
@@ -1174,6 +1207,64 @@ Canceled ==
                    turned, dvars>>
 
 -----------------------------------------------------------------------------
+(* A stop with no answer (Unanswered, F-827) *)
+
+\* A step of these leaves every variable of the other parts as it is.
+U(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars>>
+
+\* Sessions' stop answers unknown with its row still running: its first write met the busy
+\* store, so no SIGTERM went, or the Mover's bound passed with the request still in Sessions'
+\* queue. The Mover's phase says stopping all the same.
+StopUnanswered ==
+    /\ Unanswered /\ up /\ phase = "clear" /\ record.status = "running"
+    /\ phase' = "stopping"
+    /\ queued' \in BOOLEAN
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                   ends, lost, turned, dvars, twice>>
+
+\* The Mover's own timer, a step after an answer that was not done: it reads the row, and while
+\* Sessions' status is running it asks the stop again, which writes stopping (StopAsked). The
+\* Mover's row says stopping until the process is gone, through this spec's `ending` too. Under
+\* TermAgain it asks on the answer alone, so it asks a stop whose SIGTERM went (`twice`).
+\* This spec folds a stop refused by a reading of the turn into IdleRead, which waits with the
+\* row stopping for the turn and the background commands to end. The code's row goes back to
+\* running on that refusal, and the Mover asks again at the reader's cue (registry, stream)
+\* that the end of the turn, the dialog or the command sends: the step that enables IdleRead
+\* here. So the code's timer stands only where no such cue comes: an unknown answer, a reading
+\* that failed (unread), no blocker at all, or a row sending or a call, whose end is a cue that
+\* is not evidence.
+StopAskedAgain ==
+    /\ Unanswered /\ up /\ phase \in {"stopping", "ending"} /\ Current # 0
+    /\ record.status = "running" \/ Break = "TermAgain"
+    /\ record' = [record EXCEPT !.status = "stopping"]
+    /\ twice' = (twice \/ \E p \in procs : p.ending)
+    /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
+                   ends, lost, turned, dvars, queued>>
+
+\* The move's bound passes while Sessions' row still runs: the act fails, the Mover's phase is
+\* cleared, and the session runs on its own account (`give_up/3`). A row stopping is Sessions'
+\* stop, and the move waits for its exit.
+StopGivesUp ==
+    /\ Unanswered /\ up /\ phase = "stopping" /\ record.status = "running"
+    /\ phase' = "gaveup"
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                   ends, lost, turned, dvars, uvars>>
+
+\* Sessions reads a queued stop. Its caller's deadline passed when the caller read unknown, so
+\* it is refused (`caller_gone`) and changes nothing. Under LateStop it is honored, after the
+\* give-up too.
+LateStopRead ==
+    /\ Unanswered /\ up /\ queued
+    /\ queued' = FALSE
+    /\ IF Break = "LateStop" /\ record.status = "running" /\ Current # 0
+         THEN record' = [record EXCEPT !.status = "stopping"]
+         ELSE UNCHANGED record
+    /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
+                   ends, lost, turned, dvars, twice>>
+
+UnansweredNext == U(StopUnanswered \/ StopAskedAgain \/ StopGivesUp \/ LateStopRead)
+
+-----------------------------------------------------------------------------
 (* The move's call (Calls, F-573) *)
 
 \* A person, the limit's healer or a peer main session calls for the move while none runs. With
@@ -1218,7 +1309,7 @@ GivesUp ==
 
 \* The move has ended, the session running on one account or left down: the Mover settles the
 \* act it claimed (F-685).
-MoveEnded == phase \in {"moved", "failed", "reverted"}
+MoveEnded == phase \in {"moved", "failed", "reverted", "gaveup"}
 
 ActSettles ==
     /\ up /\ act = "open" /\ MoveEnded
@@ -1582,7 +1673,7 @@ MoveNext ==
     \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
     \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled)
 
-Next == H(MoveNext) \/ RefreshNext
+Next == H(MoveNext) \/ (RefreshNext /\ UNCHANGED uvars) \/ UnansweredNext
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -1625,6 +1716,9 @@ Fairness ==
     /\ WF_vars(phase = "verifying" /\ BoxCleared)
     /\ WF_vars(CopiedTo) /\ WF_vars(CopiedBack)
     /\ WF_vars(BeginPasses) /\ WF_vars(Swept)
+    \* The Mover's own timer asks a stop again while the row runs (F-827); under NoStopAgain only
+    \* a cue does, and an idle session gives none. Give-up and a late read happen or not.
+    /\ Break # "NoStopAgain" => WF_vars(U(StopAskedAgain))
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -1658,6 +1752,7 @@ TypeOK ==
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
     /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
     /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
+    /\ queued \in BOOLEAN /\ twice \in BOOLEAN
     /\ D!TypeOK
 
 \* A session runs on one account at a time: never two processes of it.
@@ -1692,8 +1787,8 @@ OnlyIntoEndedTurn == D!OnlyIntoEndedTurn
 \* after the move.
 DeliveredIsKept == \A i \in Ids : row[i].st = "delivered" => Has(i)
 
-\* A drained session moves.
-DrainedParentMoves == phase = "draining" ~> phase = "moved"
+\* A drained session moves, or with Unanswered its move gives up at its bound (F-827).
+DrainedParentMoves == phase = "draining" ~> phase \in {"moved", "gaveup"}
 
 \* A drain completes or escalates within its bound (F-690), even when a background command of
 \* the session never ends by itself. Under UnboundedDrain it waits on one with no word.
@@ -1835,6 +1930,13 @@ ClaimedActSettles == (act = "open" /\ asked) ~> act # "open"
 \* A refresh left down tried its way back first: the act names both reasons. Under NoWayBack the
 \* new start's failure leaves it down at once.
 RefreshFailsKnown == (Refresh /\ phase = "failed") => reasons = {"new", "old"}
+
+\* F-827: a stop is never asked again once its SIGTERM went.
+OneTermPerProc == ~twice
+
+\* F-827: a move given up leaves its session running, with no stop under way that no move
+\* would follow with a resume.
+GivenUpRuns == phase = "gaveup" => record.status = "running"
 
 \* A refresh asked ends: refused, done, back on the old program, or left down resumable, also
 \* when its new process never reports. Under NoVerifyBound it waits for the report for ever.

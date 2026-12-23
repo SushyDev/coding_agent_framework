@@ -17,11 +17,17 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
   def init(state), do: {:ok, state}
 
   @impl true
-  def handle_call({{:stop, name, :refresh, force, within}, steps}, _from, {sessions, plans} = s) do
+  def handle_call(
+        {{:stop, name, :refresh, force, by, within}, steps},
+        _from,
+        {sessions, plans} = s
+      ) do
+    Agent.update(plans, &%{&1 | stops: &1.stops + 1})
+
     reply =
       case CodingAgentFramework.MoverRefreshTest.next(plans, :stop, :move) do
         :move ->
-          GenServer.call(sessions, {{:stop, name, :move, force, within}, steps}, 60_000)
+          GenServer.call(sessions, {{:stop, name, :move, force, by, within}, steps}, 60_000)
 
         {:answer, answer} ->
           answer
@@ -115,6 +121,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   setup ctx do
     plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], settle: [], begin: []}
+    plans = Map.put(plans, :stops, 0)
     plans = Map.put(plans, :facts, {:current, @new})
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
@@ -556,6 +563,23 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
     assert back.session_id == ctx.sid
     assert [@new, _old] = asked(ctx)
+  end
+
+  # F-827, RefreshKill: an idle wrong process gives no cue, so a refused stop of it is asked
+  # again by the Mover's own timer, the row naming the refusal meanwhile.
+  test "a wrong new process whose stop is refused unread is asked again with no cue", ctx do
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-2"}})
+    plan(ctx, :stop, [:move, {:answer, {:refused, {:unread, :no_inlet}}}])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, held} = row_when(ctx, &(&1.move == "verifying" and blockers(&1) != []))
+    assert [%{"kind" => "stop", "refused" => "{:unread, :no_inlet}"}] = blockers(held)
+    assert alive?(held.pid)
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["back", "{:verify, {:wrong, %{" <> _] = JSON.decode!(reason)
+    refute alive?(held.pid)
+    assert Agent.get(ctx.plans, & &1.stops) == 3
   end
 
   # VerifyBoundPasses: no report by the bound is wrong too.
