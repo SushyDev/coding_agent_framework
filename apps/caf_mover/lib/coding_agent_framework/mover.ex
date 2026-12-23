@@ -231,7 +231,10 @@ defmodule CodingAgentFramework.Mover do
   act it claimed, `{:ok, %{act, from, to}}` (`to` nil until the pick), the rest following on
   the act and the row (F-573). The pick runs after the answer: a refusal there settles the act
   `failed` with its reason, `{:account, to, reason}` for a named account `usable:` refuses
-  (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. Refused with
+  (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. The target account
+  must have trusted the agent's folder (its row's `cwd`, `Accounts.trusted/2`, F-831); if not,
+  or if that cannot be read, the act fails `{:trust, to, why}` before the stop, and the old
+  process is never touched. Refused with
   nothing begun: `:no_session`, `{:not_running, status}`, `{:moving, phase}` (`:begin` while
   the pick runs), `{:same_account, to}`, `{:unknown_account, to}`, `:late` for a call the
   Mover took after its caller's bound, or `Acts`' (`{:claimed, by}` for a move of that process
@@ -274,7 +277,8 @@ defmodule CodingAgentFramework.Mover do
 
   `account:` another account makes it a handover's switch (`Move.tla`'s Switch), still one act:
   `from` and `to` then name the account too. Its target is read usable first; refused, the act
-  fails `{:pick, why}` and nothing is touched. Once the old process is gone the conversation is
+  fails `{:pick, why}` and nothing is touched. The target must also have trusted the agent's
+  folder, as for a move: if not, the act fails `{:trust, to, why}`, nothing touched. Once the old process is gone the conversation is
   copied to the target, never over turns the target holds alone (`Transcripts.Copy.grow/4`); a
   copy refused is a failed start, `{:copy, why}`. The way back first copies what the new
   process wrote back to the old account, the same way. What cannot come back stays on the
@@ -636,7 +640,8 @@ defmodule CodingAgentFramework.Mover do
   # until its deadline (`Move.tla`'s BeginLost), so its act is left open for the sweep.
   defp begin(s, row, to, act, deadline) do
     with {:ok, to} <- target(s, row, to),
-         {:ok, _} <- Accounts.ready(s.accounts, to) do
+         {:ok, account} <- Accounts.ready(s.accounts, to),
+         :ok <- trusted(account, row) do
       case Sessions.begin_move(s.sessions, row.name, %{to: to, act: act, deadline: deadline}) do
         {:ok, _} ->
           :next
@@ -788,6 +793,7 @@ defmodule CodingAgentFramework.Mover do
     move = %{to: to, act: act, deadline: deadline, program: %{old: old, new: program}}
 
     with :ok <- picked(s, row, to),
+         :ok <- switch_trusted(s, row, to),
          {:ok, _} <- Sessions.begin_move(s.sessions, row.name, move) do
       :next
     else
@@ -798,6 +804,26 @@ defmodule CodingAgentFramework.Mover do
         Acts.answered(s.acts, act, not_begun)
         :ok
     end
+  end
+
+  # F-831: a session started in a folder its account has not trusted waits on the trust
+  # dialog, so the target's trust is read before anything is begun. A read that fails refuses
+  # too: nothing is touched either way. Only the folder's exact key is read (`Accounts.trusted/2`).
+  defp trusted(account, %{cwd: cwd}) when is_binary(cwd) do
+    case Accounts.trusted(account, cwd) do
+      {:ok, :trusted} -> :ok
+      {:refused, why} -> {:refused, {:trust, account.name, why}}
+      {:unknown, why} -> {:refused, {:trust, account.name, {:unknown, why}}}
+    end
+  end
+
+  defp trusted(account, _row), do: {:refused, {:trust, account.name, :no_cwd}}
+
+  # A refresh on its own account starts where its account already trusts it.
+  defp switch_trusted(_s, %{account: to}, to), do: :ok
+
+  defp switch_trusted(s, row, to) do
+    with {:ok, account} <- Accounts.ready(s.accounts, to), do: trusted(account, row)
   end
 
   defp picked(_s, %{account: to}, to), do: :ok

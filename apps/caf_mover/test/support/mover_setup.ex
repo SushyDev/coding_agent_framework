@@ -41,6 +41,8 @@ defmodule CodingAgentFramework.MoverSetup do
       for a <- ~w(work spare), into: %{} do
         {:ok, account} = Accounts.prepare(accounts, a, %{})
         File.mkdir_p!(Path.join(account.config_dir, "sessions"))
+        # F-831: a move or a switch reads the target's trust of the agents' folder, `dir`.
+        trust!(account.config_dir, dir)
         {a, account.config_dir}
       end
 
@@ -171,6 +173,15 @@ defmodule CodingAgentFramework.MoverSetup do
     {:ok, panes} = Tmux.list_panes(ctx.server)
     %{pane: pane} = Enum.find(panes, &(&1.tag == name))
     Tmux.write(ctx.server, pane, name, {:line, line})
+  end
+
+  @doc """
+  Writes the `.claude.json` of the account at `config_dir` with `folder` trusted, as a person's
+  answer to the trust dialog would (F-831), and nothing else.
+  """
+  def trust!(config_dir, folder) do
+    state = %{"projects" => %{folder => %{"hasTrustDialogAccepted" => true}}}
+    File.write!(Path.join(config_dir, ".claude.json"), JSON.encode!(state))
   end
 
   @doc """

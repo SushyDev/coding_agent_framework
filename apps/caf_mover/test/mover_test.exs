@@ -987,6 +987,31 @@ defmodule CodingAgentFramework.MoverTest do
              Mover.move(mover(), "operator", "main", to: "nine")
   end
 
+  # F-831, Move.tla's PickRefused: a target account that has not trusted the agent's folder
+  # fails the move before its stop, and the old process is never touched.
+  test "a move to an account that has not trusted the folder begins nothing", ctx do
+    main(ctx)
+    %{pid: pid, cwd: cwd} = row(ctx, "main")
+    File.write!(Path.join(ctx.dirs["spare"], ".claude.json"), ~s({"projects":{}}))
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert ["trust", "spare", ["not_trusted", ^cwd]] = JSON.decode!(failed(ctx, act))
+    assert %{account: "work", move: nil, status: "running", pid: ^pid} = row(ctx, "main")
+  end
+
+  # F-831: a trust that cannot be read refuses as one not given, with nothing touched.
+  test "a move whose target's trust cannot be read begins nothing", ctx do
+    main(ctx)
+    %{pid: pid} = row(ctx, "main")
+    file = Path.join(ctx.dirs["spare"], ".claude.json")
+    File.rm!(file)
+    File.mkdir!(file)
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert ["trust", "spare", ["unknown", [^file, "eisdir"]]] = JSON.decode!(failed(ctx, act))
+    assert %{account: "work", move: nil, status: "running", pid: ^pid} = row(ctx, "main")
+  end
+
   # Move.tla's CallerKnowsMove and MoveCallAnswered (F-573; Break StepInCall): a step the test
   # holds, the account's `usable:` check here (Logins' `claude auth status` in the app), runs
   # outside the call, so the move answers its act at once and the Mover answers other calls
@@ -1551,6 +1576,19 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   defp mover, do: Process.get(:mover)
+
+  # The reason of act `act` once it settled failed.
+  defp failed(ctx, act) do
+    {:ok, %{outcome: "failed", reason: reason}} =
+      await(fn ->
+        case Acts.get(ctx.acts, act) do
+          {:ok, %{status: "settled"}} = settled -> settled
+          open -> {:open, open}
+        end
+      end)
+
+    reason
+  end
 
   # Act `id` once it is settled.
   defp ended(ctx, id) do
