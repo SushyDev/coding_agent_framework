@@ -3026,10 +3026,23 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates = current(ctx)
 
     tick(ctx, 600_000)
-    {:ok, _} = Stream.read(ctx.stream)
-    cued(mailbox(ctx), %{topic: "stream:test", ids: []})
-    Delegates.cue(delegates, %{topic: "stream:test", ids: []})
-    assert_receive {:holding_claim, deadline}, scaled(10_000)
+    # A step whose reads ran out makes no claim, so the next cue tries again. Each round waits a
+    # step's bound, so few cues wait ahead of the suspend.
+    {:ok, deadline} =
+      await(
+        fn ->
+          {:ok, _} = Stream.read(ctx.stream)
+          cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+          Delegates.cue(delegates, %{topic: "stream:test", ids: []})
+
+          receive do
+            {:holding_claim, deadline} -> {:ok, deadline}
+          after
+            budget -> :not_yet
+          end
+        end,
+        scaled(30_000)
+      )
 
     # Held once the step whose claim ran out has ended. A claim of a later settle is held too.
     :ok = :sys.suspend(delegates, scaled(10_000))
