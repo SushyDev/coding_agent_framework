@@ -150,6 +150,29 @@
 (* read that recognized a screen with no dialog may make an orphan. A      *)
 (* person at the viewer may move it on, and a dialog after it is read.     *)
 (* Models `look_at/2`'s third outcome, `{:unrecognized, release}`.         *)
+(*                                                                         *)
+(* A busy store (F-792; with MaxBusy). Sessions takes an answer in one     *)
+(* handler: its claim in Acts, then its mark on the row, so no other       *)
+(* message runs between them. When the mark's write meets a busy store,    *)
+(* nothing is marked and nothing is pressed (TakeUnmarked): the claim is   *)
+(* freed as a refusal's is (FreeOwed), at once, or once the store is free  *)
+(* when Acts is busy too (`owed`, in memory). Until then the prompt stays  *)
+(* open and each answer of its state is refused: the dialog goes to a      *)
+(* person, and a rule's answer waits. A restart loses what is owed. Its    *)
+(* adopt, itself owed while the store is busy (`adopting`), frees each     *)
+(* claim no mark names (`unmarked`: the row's marks name each act by its   *)
+(* id). A press goes only after its mark, so none of those pressed, and    *)
+(* none can still press. Adopt may run after this life's own busy takes    *)
+(* and free theirs too: their owed free then finds the claim settled. A    *)
+(* read of the marks that fails frees nothing, and adopt stays owed. The   *)
+(* press's answer is told to its caller before its mark is written, and    *)
+(* the mark waits for the store (Pressed): a restart between them cuts the *)
+(* press, as any. An end whose exit press meets the busy store is told     *)
+(* unknown and may be asked again; one whose exit answer is claimed gets   *)
+(* SIGTERM, as a marked one does. The row's other writes are steps here    *)
+(* that may come late, as any step may. The store is busy at most MaxBusy  *)
+(* times, and each busy streak ends. Breaks PressUnmarked, NoFree and      *)
+(* KeepLostFree.                                                           *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -163,6 +186,7 @@ CONSTANTS
     ReleaseFails, \* whether the start's release read may fail (F-410)
     ViewerFails,  \* whether a read of the start's pane may fail (F-424)
     ScreenStrange, \* whether a dialog may be drawn so that Screen does not recognize it (F-426)
+    MaxBusy,      \* the times the store may be busy (F-792); 0 leaves it free
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -182,10 +206,14 @@ Breaks == {
     "ReleaseUnnamed", \* a start with no release goes unknown as `no_session_file`, as F-404 found
     "ViewerUnread",  \* a failed read of the pane reads as no dialog, as F-410's new-1 found
     "ScreenUnread",  \* an unrecognized screen reads as no dialog, as F-424's new-1 found
-    "MenuByRule"     \* the rule presses a start's menu as it presses a first-run screen
+    "MenuByRule",    \* the rule presses a start's menu as it presses a first-run screen
+    "PressUnmarked", \* a take whose mark met the busy store presses all the same, with no mark
+    "NoFree",        \* a take whose mark met the busy store leaves its claim, freed by nothing
+    "KeepLostFree"   \* adopt frees no claim, so a free a restart lost is never made
 }
 
 ASSUME Break \in Breaks
+ASSUME MaxBusy \in Nat
 ASSUME Trusted \in BOOLEAN
 ASSUME ReleaseFails \in BOOLEAN
 ASSUME ViewerFails \in BOOLEAN
@@ -268,14 +296,24 @@ VARIABLES
     release,   \* the row's release (F-410): one of Releases
     why,       \* the reason the row gives once unknown: one of Whys
     viewer,    \* whether a read of the pane succeeds (F-424): one of Viewers
-    strange    \* the reads whose dialog Screen does not recognize (F-426); fixed at the start
+    strange,   \* the reads whose dialog Screen does not recognize (F-426); fixed at the start
+    busy,      \* the store is busy (F-792): a write meets it
+    busies,    \* the times it was
+    owed,      \* in memory: the claims whose mark met the busy store, their free owed
+    adopting,  \* in memory: a restart's adopt, which frees the claims no mark names, is owed
+    unmarked   \* Acts and the row: the claims whose row no mark names, left by a busy take
 
 pRow == <<pst, pep, pclaims, pending, pdone, pacted, ptwice, pcut, pwrong>>
 endVars == <<ending, endRead>>
 relVars == <<release, why, viewer, strange>>
+busyVars == <<busy, busies, owed, adopting, unmarked>>
 
 vars == <<at, live, status, shown, up, restarts, call, pRow, results, cleared, lease,
-          sent, asked, wrong, unasked, killedOn, endVars, relVars>>
+          sent, asked, wrong, unasked, killedOn, endVars, relVars, busyVars>>
+
+\* Everything but the row's prompts, the end, the release and the store.
+NoRow == <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent, asked,
+           wrong, unasked, killedOn>>
 
 \* The prompt of each read: a person answers it, or the app's callback for a kind it chose.
 \* Its owner is this spec: the press, and the evidence a restart settles it by.
@@ -320,6 +358,17 @@ ByKindMarked == \E j \in Reads : j # at /\ Dialogs[j] = Dialogs[at] /\ pst[j] # 
 OpensShown ==
     IF pst[at] = "none" /\ ~(Break = "ByKind" /\ ByKindMarked) THEN P!Open(at) ELSE UNCHANGED pRow
 
+\* Sessions takes an answer of read i (press/8): its claim, then its mark, in one handler. With
+\* the store free, Prompt's Answer. With it busy, the claim and no mark (F-792): nothing is
+\* pressed, the row names no act of it, and its free is owed. Under NoFree no free is owed;
+\* under PressUnmarked the call holds the claim and presses it.
+Takes(i, who, label) ==
+    IF busy
+    THEN /\ P!TakeUnmarked(i, who, label, Break = "PressUnmarked")
+         /\ unmarked' = unmarked \cup {P!Claimed(i, who, label)}
+         /\ owed' = IF Break = "NoFree" THEN owed ELSE owed \cup {P!Claimed(i, who, label)}
+    ELSE P!Answer(i, who, label) /\ UNCHANGED <<unmarked, owed>>
+
 -----------------------------------------------------------------------------
 (* The program *)
 
@@ -361,10 +410,10 @@ Read ==
 Callback ==
     /\ up /\ status = "dialog" /\ shown # 0 /\ pst[shown] = "open" /\ shown \notin cleared
     /\ Dialogs[shown] \in Auto \/ (Break = "AutoAnswer" /\ Dialogs[shown] = "trust")
-    /\ P!Answer(shown, IF Dialogs[shown] \in Auto THEN "app" ELSE "sessions", "yes")
+    /\ Takes(shown, IF Dialogs[shown] \in Auto THEN "app" ELSE "sessions", "yes")
     /\ asked' = IF Dialogs[shown] \in Auto THEN asked \cup {shown} ELSE asked
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
-                   wrong, unasked, killedOn>>
+                   wrong, unasked, killedOn, busy, busies, adopting>>
 
 \* The operator's rule, at a first-run screen it reads in any folder (F-499), or a trust or imports
 \* dialog of a folder the rule names: "yes" (a first-run screen's selected default), claimed and
@@ -376,10 +425,10 @@ Rule ==
        \/ Break = "TrustAny" /\ Dialogs[shown] = "trust"
        \/ Break = "ImportsAny" /\ Dialogs[shown] = "imports"
        \/ Break = "MenuByRule" /\ Dialogs[shown] = "menu"
-    /\ P!Answer(shown, "app", "yes")
+    /\ Takes(shown, "app", "yes")
     /\ asked' = IF Dialogs[shown] \in RuleKinds THEN asked \cup {shown} ELSE asked
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
-                   wrong, unasked, killedOn>>
+                   wrong, unasked, killedOn, busy, busies, adopting>>
 
 \* A person reads the row's dialog in a view and answers it by a label: the answer names its
 \* read (the prompt's id).
@@ -393,15 +442,16 @@ Answer(label) ==
 \* Sessions takes the answer: marked answering (Prompt's Answer, its claim taken) when its
 \* prompt is open, a cut press a person cleared among them, else refused (an answer already
 \* sent, or unknown, is never sent twice). The press goes to a task. Under RetryUnknown an
-\* unknown one is taken again.
+\* unknown one is taken again. A state whose claim waits for its free refuses it (F-792), and a
+\* take whose mark meets the busy store answers unknown (Skip.call).
 Take(c) ==
     /\ up /\ c \in call
     /\ call' = {}
-    /\ IF P!Answerable(c.read)
-       THEN P!Answer(c.read, "person", c.label)
-       ELSE UNCHANGED pRow
+    /\ IF P!Answerable(c.read) /\ P!Claimable(c.read)
+       THEN Takes(c.read, "person", c.label)
+       ELSE UNCHANGED <<pRow, unmarked, owed>>
     /\ UNCHANGED <<at, live, status, shown, up, restarts, results, cleared, lease, sent, asked,
-                   wrong, unasked, killedOn>>
+                   wrong, unasked, killedOn, busy, busies, adopting>>
 
 \* A press "sent" is one that landed (Lands). The Inlet reads the dialog left after its Enter,
 \* and reads a pane gone as left (F-242): only a landed press ends the process while one is
@@ -433,9 +483,10 @@ Press(p) ==
 \* Sessions takes the task's answer, Prompt's Settle: sent is answered, unknown stays unknown.
 \* A refusal pressed nothing: the pane no longer shows that dialog (a person's keys at the
 \* viewer moved it on, or the process exited), and it never shows it again, so the prompt is
-\* withdrawn, read by its owner.
+\* withdrawn, read by its owner. The task's caller is told its answer first; the mark waits
+\* while the store is busy (F-792), and a restart before it cuts the press.
 Pressed(r) ==
-    /\ up /\ r \in results
+    /\ up /\ ~busy /\ r \in results
     /\ results' = results \ {r}
     /\ P!Settle(r.read, CASE r.mark = "sent" -> "answered"
                           [] r.mark = "unknown" -> "unknown"
@@ -546,15 +597,17 @@ CutEnd ==
     /\ UNCHANGED endRead
 
 \* A restart: the call under way, the answers not pressed (their claims, Prompt's Cut) and
-\* the tasks' answers not taken are lost (a task ends with Sessions); the row stays.
+\* the tasks' answers not taken are lost (a task ends with Sessions); the row stays. So are
+\* the frees owed (F-792); their claims stay in Acts, named by no mark.
 Restart ==
     /\ up /\ restarts < MaxRestarts
     /\ up' = FALSE /\ restarts' = restarts + 1
     /\ call' = {} /\ results' = {}
     /\ P!Cut
     /\ CutEnd
+    /\ owed' = {}
     /\ UNCHANGED <<at, live, status, shown, cleared, lease, sent, asked, wrong, unasked,
-                   killedOn>>
+                   killedOn, busy, busies, adopting, unmarked>>
 
 \* The evidence an answering prompt settles by once Sessions reads its row again: its press
 \* may have gone, so it is cut, never pressed again unless a person clears it, and a press cut
@@ -566,12 +619,15 @@ Readopted ==
          [] i \in cleared /\ Break # "ClearTwice" -> "unknown"
          [] OTHER -> "cut"]
 
+\* ... and its adopt is owed when a claim no mark names is left (F-792; Adopt). With none it
+\* frees nothing, so it is left out.
 Recover ==
     /\ ~up
     /\ up' = TRUE
     /\ P!Readopt(Readopted)
+    /\ adopting' = (unmarked # {})
     /\ UNCHANGED <<at, live, status, shown, restarts, call, results, cleared, lease, sent, asked,
-                   wrong, unasked, killedOn>>
+                   wrong, unasked, killedOn, busy, busies, owed, unmarked>>
 
 \* The agent's own process crashes and its supervisor starts it again, in one step (B4;
 \* F-164): nothing reads its memory in between. Its press tasks end with it, so the answers
@@ -585,8 +641,41 @@ RestartAgent ==
     /\ results' = {}
     /\ P!CutAndReadopt(Readopted)
     /\ CutEnd
+    /\ owed' = {} /\ adopting' = (unmarked # {})
     /\ UNCHANGED <<at, live, status, shown, up, cleared, lease, sent, asked, wrong, unasked,
-                   killedOn>>
+                   killedOn, busy, busies, unmarked>>
+
+\* The store is busy (F-792), at most MaxBusy times, and each streak ends (StoreFree).
+StoreBusy ==
+    /\ ~busy /\ busies < MaxBusy
+    /\ busy' = TRUE /\ busies' = busies + 1
+    /\ UNCHANGED <<NoRow, pRow, owed, adopting, unmarked>>
+
+StoreFree ==
+    /\ busy /\ busy' = FALSE
+    /\ UNCHANGED <<NoRow, pRow, busies, owed, adopting, unmarked>>
+
+\* The free owed of a take whose mark met the busy store: settled failed, its state freed, as a
+\* refusal's. One adopt freed already is settled: nothing changes. The model's claim has no id,
+\* so the free takes it only while no mark names it.
+FreeOwed(c) ==
+    /\ up /\ ~busy /\ c \in owed
+    /\ owed' = owed \ {c}
+    /\ P!Unclaim({c} \cap unmarked)
+    /\ unmarked' = unmarked \ {c}
+    /\ UNCHANGED <<NoRow, busy, busies, adopting>>
+
+\* A restart's adopt frees each open claim of its rows that no mark names: a press goes only
+\* after its mark, in the claim's own handler, so none of them pressed or can press. It needs
+\* the store (a read of the marks that fails frees nothing, and adopt stays owed), so it may
+\* run late, after this life's own busy takes. Under KeepLostFree it frees nothing.
+Adopt ==
+    /\ up /\ ~busy /\ adopting
+    /\ adopting' = FALSE
+    /\ IF Break = "KeepLostFree"
+       THEN UNCHANGED <<pRow, unmarked>>
+       ELSE P!Unclaim(unmarked) /\ unmarked' = {}
+    /\ UNCHANGED <<NoRow, busy, busies, owed>>
 
 -----------------------------------------------------------------------------
 (* An end asked mid-start (F-231) *)
@@ -604,20 +693,23 @@ AskEnd ==
 
 \* The trust dialog shown, its answer open: its exit option, as a person's answer, marked and
 \* its press checked as any. Anything else gets SIGTERM. Under EndRefused it is refused, as
-\* `{:starting, name}` was.
-HasExit(i) == i # 0 /\ Dialogs[i] = "trust" /\ P!Answerable(i)
+\* `{:starting, name}` was. An exit answer whose state is claimed, its free owed, gets SIGTERM
+\* as a marked one does (F-792). One whose mark meets the busy store pressed nothing: the call
+\* answers unknown (Skip.call), and a person may ask again, as after a restart.
+HasExit(i) == i # 0 /\ Dialogs[i] = "trust" /\ P!Answerable(i) /\ P!Claimable(i)
 
 EndPress ==
     /\ up /\ ending = "asked" /\ status = "dialog"
     /\ IF Break = "EndRefused"
-       THEN ending' = "refused" /\ UNCHANGED <<endRead, Others>>
+       THEN ending' = "refused" /\ UNCHANGED <<endRead, Others, busyVars>>
        ELSE IF HasExit(shown)
-       THEN /\ P!Answer(shown, "person", "no")
+       THEN /\ Takes(shown, "person", "no")
             /\ asked' = asked \cup {shown}
-            /\ ending' = "pressed" /\ endRead' = shown
+            /\ IF busy THEN ending' = "cut" /\ UNCHANGED endRead
+                       ELSE ending' = "pressed" /\ endRead' = shown
             /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease,
-                           sent, wrong, unasked, killedOn>>
-       ELSE ending' = "term" /\ UNCHANGED <<endRead, Others>>
+                           sent, wrong, unasked, killedOn, busy, busies, adopting>>
+       ELSE ending' = "term" /\ UNCHANGED <<endRead, Others, busyVars>>
 
 \* The press answered, and the process still lives: it pressed nothing, or not in time.
 EndAfterPress ==
@@ -647,7 +739,10 @@ EndDone ==
     /\ UNCHANGED <<endRead, at, live, shown, up, restarts, call, pRow, results, cleared, lease,
                    sent, asked, wrong, unasked, killedOn>>
 
-EndSteps == EndPress \/ EndAfterPress \/ EndTerm \/ EndOutlived \/ EndDone
+\* EndPress takes a dialog's answer, so it keeps the store's state itself.
+EndSteps ==
+    \/ EndPress
+    \/ (EndAfterPress \/ EndTerm \/ EndOutlived \/ EndDone) /\ UNCHANGED busyVars
 
 -----------------------------------------------------------------------------
 
@@ -668,36 +763,46 @@ Init ==
     /\ why = "none"
     /\ viewer \in IF ViewerFails THEN Viewers ELSE {"open"}
     /\ strange \in IF ScreenStrange THEN SUBSET Reads ELSE {{}}
+    /\ busy = FALSE /\ busies = 0 /\ owed = {} /\ adopting = FALSE /\ unmarked = {}
 
 \* The steps before F-231 and F-410 leave the end and the release as they are; a restart cuts
-\* the end.
+\* the end. Those before F-792 leave the store's state too.
 Kept ==
-    \/ Draw \/ Read \/ Callback \/ Rule \/ Confirm \/ Kill \/ Settle \/ Release
-    \/ Recover \/ Stop
+    \/ Draw \/ Read \/ Confirm \/ Kill \/ Settle \/ Release \/ Stop
     \/ \E l \in Labels : ViewerPress(l) \/ Answer(l)
     \/ \E p \in pending : Press(p)
     \/ \E r \in results : Pressed(r)
-    \/ \E c \in call : Take(c)
     \/ \E i \in Reads : Clear(i)
 
-Next ==
-    \/ Kept /\ UNCHANGED <<endVars, relVars>>
-    \/ (Restart \/ RestartAgent \/ AskEnd \/ EndSteps) /\ UNCHANGED relVars
-    \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED endVars
+\* The steps that take an answer, and the store's own (F-792).
+Busied ==
+    \/ Callback \/ Rule \/ Recover \/ \E c \in call : Take(c)
+    \/ StoreBusy \/ StoreFree \/ Adopt \/ \E c \in owed : FreeOwed(c)
 
-\* A step before F-231, the end and the release left as they are.
-K(A) == A /\ UNCHANGED <<endVars, relVars>>
+Next ==
+    \/ Kept /\ UNCHANGED <<endVars, relVars, busyVars>>
+    \/ Busied /\ UNCHANGED <<endVars, relVars>>
+    \/ (Restart \/ RestartAgent \/ (AskEnd /\ UNCHANGED busyVars) \/ EndSteps)
+       /\ UNCHANGED relVars
+    \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED <<endVars, busyVars>>
+
+\* A step before F-231, the end, the release and the store left as they are.
+K(A) == A /\ UNCHANGED <<endVars, relVars, busyVars>>
+
+\* A step of Busied, the end and the release left as they are.
+B(A) == A /\ UNCHANGED <<endVars, relVars>>
 
 \* The deadline comes (the clock moves): a start whose release stays unknown is not left
-\* starting.
+\* starting. A busy streak ends, and what it owed is made then.
 Fairness ==
-    /\ WF_vars(K(Draw)) /\ WF_vars(K(Read)) /\ WF_vars(K(Callback)) /\ WF_vars(K(Rule))
-    /\ WF_vars(K(\E c \in call : Take(c)))
+    /\ WF_vars(K(Draw)) /\ WF_vars(K(Read)) /\ WF_vars(B(Callback)) /\ WF_vars(B(Rule))
+    /\ WF_vars(B(\E c \in call : Take(c)))
     /\ WF_vars(K(Confirm)) /\ WF_vars(K(Kill)) /\ WF_vars(K(Settle)) /\ WF_vars(K(Release))
-    /\ WF_vars(K(Recover))
+    /\ WF_vars(B(Recover))
     /\ WF_vars(K(\E p \in pending : Press(p))) /\ WF_vars(K(\E r \in results : Pressed(r)))
     /\ WF_vars(EndSteps /\ UNCHANGED relVars)
-    /\ WF_vars(Deadline /\ UNCHANGED endVars)
+    /\ WF_vars(Deadline /\ UNCHANGED <<endVars, busyVars>>)
+    /\ WF_vars(B(StoreFree)) /\ WF_vars(B(Adopt)) /\ WF_vars(B(\E c \in owed : FreeOwed(c)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -716,6 +821,15 @@ TypeOK ==
     /\ lease \in {"held", "released"}
     /\ ending \in EndStates /\ endRead \in 0..N
     /\ release \in Releases /\ why \in Whys /\ viewer \in Viewers /\ strange \subseteq Reads
+    /\ busy \in BOOLEAN /\ busies \in 0..MaxBusy /\ adopting \in BOOLEAN
+    /\ unmarked \subseteq pclaims
+
+\* A claim no mark names (F-792) was never pressed, and no call holds it to press: so adopt,
+\* which frees each, frees no claim whose press went or can still go.
+UnmarkedUnpressed == \A c \in unmarked : <<c.t, c.s>> \notin pacted /\ c \notin pending
+
+\* ... and each is freed once the store is free, across a restart too.
+UnmarkedFreed == unmarked # {} ~> unmarked = {}
 
 \* Nothing answers a dialog unless a person, the app's callback or the operator's rule asked
 \* for that read.

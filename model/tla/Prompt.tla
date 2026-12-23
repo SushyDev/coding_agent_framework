@@ -36,7 +36,9 @@
 (* Instanced by Dialog.tla (a startup dialog's prompt, its owner Sessions' *)
 (* checked press: Open at the pane's read, Answer at the take, Hand and    *)
 (* LetGo at the press, Settle at the task's answer, Cut, Readopt and       *)
-(* CutAndReadopt at the restarts, Clear at a person's clear) and Team.tla  *)
+(* CutAndReadopt at the restarts, Clear at a person's clear; with a busy   *)
+(* store, F-792, TakeUnmarked at the take and Unclaim at its free) and     *)
+(* Team.tla                                                                *)
 (* (an ask, kind `question`, its owner Mailbox's answer row: Open at the   *)
 (* ask, AnswerNow at the answer, the row stored in the same call). Each    *)
 (* gives its own owner and evidence and sets the constants and variables   *)
@@ -233,6 +235,31 @@ Answer(p, who, label) ==
     /\ st' = [st EXCEPT ![p] = "answering"]
     /\ pwrong' = pwrong \cup (IF st[p] = "expired" THEN {"late"} ELSE {})
     /\ UNCHANGED ep
+
+\* No claim holds p's state: an answer of it may be claimed.
+Claimable(p) == C!On(p, ep[p]) = {}
+
+\* The claim an answer of p by `who` takes now.
+Claimed(p, who, label) == [by |-> who, t |-> p, s |-> ep[p], act |-> label, n |-> 1]
+
+\* For an owner whose mark is a write of its own after the claim (Sessions' press, F-792): the
+\* claim's row is written, then the mark's write meets a busy store. Nothing is marked, and
+\* nothing goes: the prompt stays open, and its state's claim waits for its free (Unclaim), so
+\* until then every answer of that state is refused. The call holds no claim; `held` is TRUE
+\* only for an instancing spec's Break, whose press goes with no mark.
+TakeUnmarked(p, who, label, held) ==
+    /\ Answerable(p)
+    /\ Rightful(p, who) \/ Break = "AnyAnswerer"
+    /\ Claimable(p)
+    /\ claims' = claims \cup {Claimed(p, who, label)}
+    /\ acting' = IF held THEN acting \cup {Claimed(p, who, label)} ELSE acting
+    /\ UNCHANGED <<st, ep, cdone, acted, twice, cut, pwrong>>
+
+\* ... and the free of the claims in F, which no mark names: they leave the table, as a
+\* refusal's do (settled failed, its state freed), so their states take a new claim.
+Unclaim(F) ==
+    /\ claims' = claims \ F
+    /\ UNCHANGED <<st, ep, acting, cdone, acted, twice, cut, pwrong>>
 
 \* For an owner that applies the answer in the same call (Mailbox's answer row): the claim,
 \* the hand and the owner's answer in one step.
