@@ -97,6 +97,20 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     },
     "not-logged-in" => %{state: :logged_out, reason: :logged_out},
     "login-expired" => %{state: :logged_out, reason: :expired},
+    "login-on-hold" => %{state: :logged_out, reason: :expired},
+    # The last block is the line, not a usable box's turn: the login is not fixed (F-563).
+    "login-expired-again" => %{state: :logged_out, reason: :expired},
+    "usage-limit-five-hour-past" => %{state: :usage_limit_wait, at: nil},
+    "usage-limit-menu" => %{
+      state: :dialog,
+      kind: :usage_limit_menu,
+      options: [
+        "Stop and wait for limit to reset",
+        "Wait here, then continue automatically at Dec 26, 1:29pm",
+        "Switch to usage credits"
+      ],
+      selected: "Stop and wait for limit to reset"
+    },
     "usage-limit-wait" => %{state: :usage_limit_wait, at: "11:17pm"},
     "usage-limit-continuing-shortly" => %{state: :usage_limit_wait, at: nil},
     "usage-limit-went-on" => %{state: :idle, box: :empty},
@@ -253,5 +267,27 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
 
       assert Screen.reconnect(capture, "0.0.1", :all) == {:refused, {:unknown_release, "0.0.1"}}
     end
+  end
+
+  # The menu's indent is each release's own (F-774): 2.1.322 draws it three columns in.
+  test "each release reads only its own limit menu" do
+    old = File.read!(Path.expand("fixtures/2.1.322/usage-limit-menu.txt", __DIR__))
+    assert {:ok, %{kind: :usage_limit_menu}} = Screen.read(old, "2.1.322")
+    refute match?({:ok, %{kind: :usage_limit_menu}}, Screen.read(old, @release))
+
+    refute match?(
+             {:ok, %{kind: :usage_limit_menu}},
+             Screen.read(fixture("usage-limit-menu.txt"), "2.1.322")
+           )
+  end
+
+  # F-774's new-5: 2.1.354 draws a space and a no-break space after a result line's mark.
+  test "a /reload-plugins result with a no-break space after the mark is read" do
+    rule = String.duplicate("─", 20)
+    line = "  ⎿ \u00a0Reloaded: 1 plugin"
+    capture = "❯ /reload-plugins\n#{line}\n#{rule}\n❯ \n#{rule}\n"
+
+    assert {:ok, %{result: "Reloaded: 1 plugin"}} =
+             Screen.result(capture, @release, "/reload-plugins")
   end
 end

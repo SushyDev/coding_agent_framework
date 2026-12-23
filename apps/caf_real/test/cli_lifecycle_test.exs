@@ -9,6 +9,8 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
   alias CodingAgentFramework.{ScriptedApi, Usage}
 
   @go_on "Your turn stopped at a usage limit"
+  # The limit menu's title; the box's footer, which the menu replaces, shows it gone.
+  @menu {"What do you want to do?", "shift+tab to cycle"}
   @token {"POST", "platform.claude.com", "/v1/oauth/token"}
   # What a refused refresh answers (F-506, S-66).
   @refused {400, %{error: "invalid_grant", error_description: "Refresh token revoked"}}
@@ -66,16 +68,16 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     ScriptedApi.put_accounts(ctx.api, Map.new([{@token, @on_hold}]))
     message!(ctx, "go planoff", "Login expired · Please run /login")
     record_screen!(ctx, ctx.main, "plan-on-hold", inspect(reading(ctx, ctx.main)))
-    # Read as an ended turn: no prompt, no mark, the account not held (findings).
-    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    # Read as a lost login (F-563): one login prompt, no limit mark, the account not held.
+    assert_lost!(ctx, :expired)
     assert mark(ctx, ctx.main) == nil
-    assert prompts(ctx) == []
 
     # Renewed, the refresh answers again, but the session does not take it up: the next turn
-    # shows the expired login again, so only a new login brings it back (finding).
+    # shows the expired login again, so only a new login brings it back (finding). caf types
+    # nothing into a lost login (F-563), so the turn is typed into the pane as a person would.
     ScriptedApi.put_accounts(ctx.api, Map.new([{@token, @renewed}]))
     logins = count(ctx, "Please run /login")
-    assert {:ok, _} = op(ctx, :message, [ctx.main, "go planback"])
+    type!(ctx, ctx.main, "go planback")
 
     await!(
       ctx,
@@ -91,10 +93,10 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
 
     record_screen!(ctx, ctx.main, "plan-renewed", inspect(reading(ctx, ctx.main)))
     refute capture(ctx, ctx.main) =~ "Back on the plan."
-    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    assert {:ok, %{state: :logged_out, reason: :expired}} = reading(ctx, ctx.main)
   end
 
-  test "a login lost mid-session: the CLI says the login expired, and caf reads an ended turn" do
+  test "a login lost mid-session: the CLI says the login expired, and caf reads a lost login" do
     script = %{
       "authon" => [{:text, "Working."}],
       "authoff" => [{:error, 401, "OAuth access token has been revoked"}]
@@ -104,9 +106,8 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     go!(ctx, "authon", "Working.")
     message!(ctx, "go authoff", "Login expired · Please run /login")
     record_screen!(ctx, ctx.main, "login-lost", inspect(reading(ctx, ctx.main)))
-    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
-    # No login prompt opens while the session runs (F-506 new-16).
-    assert prompts(ctx, kind: "login") == []
+    # The session's look reads the line and opens the person's login prompt once (F-563).
+    assert_lost!(ctx, :expired)
   end
 
   test "an account's credentials removed while a session runs on it: not logged in at once" do
@@ -118,9 +119,8 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     # The CLI reads the file again before the next turn and finds no login; no call is made.
     message!(ctx, "go rmoff", "Not logged in · Please run /login")
     record_screen!(ctx, ctx.main, "credentials-removed", inspect(reading(ctx, ctx.main)))
-    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    assert_lost!(ctx, :logged_out)
     refute capture(ctx, ctx.main) =~ "Still answering."
-    assert prompts(ctx, kind: "login") == []
   end
 
   test "a limit on one model only: caf marks the agent and the model, not the account" do
@@ -128,7 +128,9 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     go!(ctx, "limopus", "You've hit your Opus limit", "opus")
     # The menu reads with a bare rule and with the usage warning in it (F-554): the healer
     # keeps its options on the mark, and may press it within moments, so the screen is no
-    # witness.
+    # witness. Its first capture is recorded when a poll sees it, and read as the menu.
+    menu = record_shown(ctx, ctx.main, @menu, "limit-model-menu-drawn", 60_000)
+    assert match?({:not_seen, _}, menu) or match?({:ok, {:ok, %{kind: :usage_limit_menu}}}, menu)
     await_menu_read!(ctx)
     record_screen!(ctx, ctx.main, "limit-model-menu", inspect(reading(ctx, ctx.main)))
 
@@ -161,16 +163,18 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     # come, and an error's retries in that turn would be over before any capture.
     go!(ctx, "ready", "Ready.")
 
-    # Each scenario ends its turn with its own line; the timeout's names no API Error.
+    # Each scenario ends its turn with its own line; the timeout's names no API Error. 2.1.354
+    # draws the timeout as a reply that names the bound, not as a result line (F-749).
     for {name, shown} <- [
           {"e500", "API Error: 500"},
           {"e529", "API Error: 529"},
-          {"stall", "Request timed out (API_TIMEOUT_MS=4000ms"}
+          {"stall", "Request timed out. If the API is slow to answer"}
         ] do
       assert {:ok, _} = op(ctx, :message, [ctx.main, "go #{name}"])
 
       # Between two tries the turn still runs (F-554), whatever the error.
-      retry = await_read!(ctx, "Retrying in", 120_000)
+      # 2.1.354 writes the retry line's "retrying" in lower case (F-749's captures).
+      retry = await_read!(ctx, "retrying in", 120_000)
       record_screen!(ctx, ctx.main, "retry-#{name}", inspect(retry))
       assert {:ok, %{state: :running}} = retry
 
@@ -224,6 +228,27 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
 
   defp count(ctx, text), do: length(String.split(capture(ctx, ctx.main), text)) - 1
 
+  # The screen reads the login lost for `reason`, and account one's `login` prompt opens once,
+  # naming the session's loss (F-563). Waits on the prompt: the look that opens it runs apart.
+  defp assert_lost!(ctx, reason) do
+    assert {:ok, %{state: :logged_out, reason: ^reason}} = reading(ctx, ctx.main)
+
+    prompt =
+      await!(
+        ctx,
+        "account one's login prompt",
+        fn ->
+          case prompts(ctx) do
+            [%{kind: "login", id: "login:one:" <> _} = p] -> {:ok, p}
+            other -> {:not_yet, other}
+          end
+        end,
+        60_000
+      )
+
+    assert prompt.text =~ "account one lost its login in a session (#{reason})"
+  end
+
   defp message!(ctx, text, shown) do
     assert {:ok, _} = op(ctx, :message, [ctx.main, text])
     await_screen!(ctx, ctx.main, shown, 240_000)
@@ -239,7 +264,7 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
         captured = capture(ctx, ctx.main, true)
 
         if captured =~ shown,
-          do: {:ok, CodingAgentFramework.Screen.read(captured, "2.1.322")},
+          do: {:ok, CodingAgentFramework.Screen.read(captured, release())},
           else: {:not_yet, nil}
       end,
       ms

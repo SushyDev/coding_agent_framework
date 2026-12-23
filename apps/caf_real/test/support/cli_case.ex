@@ -133,6 +133,9 @@ defmodule CodingAgentFramework.CliCase do
     path
   end
 
+  @doc "The release whose screens the scenarios read, the one `devenv.nix` pins."
+  def release, do: @release
+
   @doc "What caf's `Screen` reads of agent `name`'s pane now."
   def reading(ctx, name), do: Screen.read(RealCase.capture(ctx, name, true), @release)
 
@@ -156,6 +159,46 @@ defmodule CodingAgentFramework.CliCase do
       end,
       ms
     )
+  end
+
+  @doc """
+  Records the first capture of agent `name`'s pane that shows `text`, as `record_screen!/4`
+  does, with caf's reading of it: for a screen that lasts only moments, such as the limit menu
+  the healer presses. A capture that shows `instead` without `text` means the screen passed
+  unseen, or never came. Answers `{:ok, reading}`, or `{:not_seen, reading}` with the reading
+  of that capture. A capture of neither within `ms` fails the test.
+  """
+  def record_shown(ctx, name, {text, instead}, what, ms) do
+    {seen, plain, ansi} =
+      RealCase.await!(
+        ctx,
+        "a capture showing #{inspect(text)} or #{inspect(instead)}",
+        fn ->
+          # Two captures, one after the other: the record holds both only when both show it.
+          ansi = RealCase.capture(ctx, name, true)
+          plain = RealCase.capture(ctx, name)
+
+          cond do
+            ansi =~ text and plain =~ text -> {:ok, {:ok, plain, ansi}}
+            ansi =~ instead and not (ansi =~ text) -> {:ok, {:not_seen, plain, ansi}}
+            true -> {:not_yet, nil}
+          end
+        end,
+        ms,
+        name
+      )
+
+    read = Screen.read(ansi, @release)
+
+    if seen == :ok do
+      base = Path.join(RealCase.records_dir(ctx), "#{ctx.project}-#{what}")
+      File.mkdir_p!(Path.dirname(base))
+      File.write!(base <> ".txt", plain)
+      File.write!(base <> ".ansi", ansi)
+      File.write!(base <> ".meta", "agent: #{name}\n#{inspect(read)}\n")
+    end
+
+    {seen, read}
   end
 
   @doc "Account `account`'s row as `Usage` reads it, or nil."

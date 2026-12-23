@@ -31,12 +31,16 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
     * after an error or a lost login the empty box shows a placeholder ("Send a message to try
       again", "Once fixed, send a message"), drawn dim with the cursor on its first letter; an
       empty box otherwise shows no placeholder;
-    * the security notes end with "Press Enter to continue", with no ellipsis.
+    * the security notes end with "Press Enter to continue", with no ellipsis;
+    * the usage limit's menu (F-774's captures, a limit days away) is drawn under its rule of
+      `▔`, its title, numbered options and footer two columns in with no blank line between
+      them, the footer "enter to confirm · esc to cancel"; its third option is what the
+      account allows ("Switch to usage credits"). With the wait off, 2.1.354 drew no menu,
+      only the limit's result line and an empty box (F-749).
 
-  Not captured on 2.1.354, so kept as 2.1.322 draws them: the usage limit's menu (with the wait
-  off, 2.1.354 drew the limit's result line and an empty box; its footer is set in lower case
-  as every captured dialog's is), a menu no rule names, the side panel, the countdown clock and
-  the `/reload-plugins` result.
+  Not captured on 2.1.354, so kept as 2.1.322 draws them: a menu no rule names, the side panel
+  and the countdown clock. The `/reload-plugins` result is not captured either; its pattern
+  takes a space or a no-break space after the mark, as every 2.1.354 result line draws it.
 
   Measured on 2.1.354 only: the result lines of `/mcp reconnect` (F-781, `mcp_reconnect`).
   """
@@ -111,10 +115,15 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
           title: "What do you want to do?",
           footer: "enter to confirm · esc to cancel",
           numbered: true,
-          indent: 3,
+          # F-774's captures: the title, the options and the footer two columns in, no blank
+          # line between them; 2.1.322 drew them three in, with blank lines.
+          indent: 2,
           rule: "▔"
         }
       ],
+      # Every 2.1.354 result line draws a space and a no-break space after the mark (F-774's
+      # new-5); the `/reload-plugins` result was not captured, so its pattern takes either.
+      commands: %{old.commands | "/reload-plugins" => ~r/\A  ⎿[ \x{a0}]+Reloaded\b/u},
       # Measured in F-781 by the CLI tier (`cli_mcp_reconnect_test.exs`). Every line is `⎿`, a
       # space and a no-break space, then the text. A reconnect by name names its server; `all`
       # names none and counts only the servers it tried, those not connected.
