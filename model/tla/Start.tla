@@ -199,6 +199,23 @@
 (* so a resume launches under it: a fact copied by the row's one writer,   *)
 (* newest, as the status line's effort is (F-347), left out here.          *)
 (*                                                                         *)
+(* A busy store (F-790): another connection may hold the store's write    *)
+(* lock past its bound, `MaxBusy` times, each for as long as it likes     *)
+(* (StoreBusy, StoreFree, with no fairness: it may stay busy for good).   *)
+(* No write lands while it is busy: SetRow, and the row's direct writes,  *)
+(* wait. A step that acted outside (the tree, its setup, the hold) and    *)
+(* then met the busy store keeps its outcome in the call (`Owe`) and does *)
+(* not act again: Repay makes only the owed write once the store is free, *)
+(* and OwedPast ends the call at the start's deadline, its caller told    *)
+(* unknown, leaving a starting row with no call under way for Adopt, as   *)
+(* after a restart. A check that met it (CheckBusy) is owed too. The row's *)
+(* `worktree` column, written when the tree's answer comes and read by    *)
+(* the trust press, is not in this spec: that the hold waits for it is    *)
+(* the code's, and its test's. Repay takes one owed call at a time in the *)
+(* code; one name here, so the order is not modeled. StartCallEnds leaves *)
+(* out a stop's call: its answer at its deadline with a busy store, and   *)
+(* its late write kept for the row, are the code's and its tests'.       *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Start_<value>.cfg that TLC must fail.                       *)
 (*                                                                         *)
@@ -264,6 +281,7 @@ CONSTANTS
     SplitEnds,    \* Recoveries' claim and its end are two steps, so a restart may cut between
     Sweep,        \* rows end for good, and their trees are swept (F-311)
     Yields,       \* a session file may name the session other than its launch did (F-427b)
+    MaxBusy,      \* F-790: times another connection holds the store's write lock past its bound
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -312,13 +330,17 @@ Breaks == {
     "ConfirmByName",      \* the file is found by the launch's name, not the record's pid
     "NameUnguarded",      \* with no own file found, any file with the launch's name confirms
     \* F-510: the trunk a new branch starts from
-    "LocalTrunk"          \* a new branch starts from the checkout's local trunk, which lags
+    "LocalTrunk",         \* a new branch starts from the checkout's local trunk, which lags
+    \* F-790: a busy store
+    "RepeatHold",         \* a store call after the hold meets a busy store, and the step runs whole again
+    "NoDeadline"          \* an owed call waits for the store, not for the start's deadline
 }
 
 ASSUME Break \in Breaks
 ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \in Nat
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
 ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN /\ Yields \in BOOLEAN
+ASSUME MaxBusy \in Nat
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
@@ -392,7 +414,10 @@ VARIABLES
     \* F-510: the trunk a new branch starts from
     remote,      \* git: the remote trunk's head, a count of the landings on it
     fetched,     \* in memory: s -> the remote trunk's head the start's fetch read
-    staleBase    \* ghost: a branch was made at a start from other than that start's fetch
+    staleBase,   \* ghost: a branch was made at a start from other than that start's fetch
+    \* F-790: a busy store
+    storeBusy,   \* another connection holds the store's write lock past its bound
+    busies       \* the times it has so far
 
 trunk == <<remote, fetched, staleBase>>
 trees == <<wt, dirty, ready, branch, setupRuns, outside, trunk>>
@@ -404,8 +429,15 @@ treeGhosts == <<touched, offTree, removedDirty, reusedDirty, removedKept>>
 records == <<busy, pidFile, cutTurns, names>>
 claimVars == <<claims, acting, done, acted, twice, cutOff>>
 endVars == <<clears, claimVars>>
-vars == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
-          late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars, sweepVars>>
+storeVars == <<storeBusy, busies>>
+before790 == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
+               late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars,
+               sweepVars>>
+vars == <<before790, storeVars>>
+
+\* F-790: a start's call that keeps an outcome its write could not store:
+\* the tree's answer (then the hold), a refusal, or a check.
+Owe == {"oweHold", "oweRefused", "oweWait"}
 
 LiveProcs == ({proc[t] : t \in S} \ {NoProc}) \cup foreign
 FreePids == Pids \ {q.pid : q \in LiveProcs}
@@ -497,11 +529,23 @@ Init ==
     /\ copying = {} /\ copyEarly = FALSE
     /\ rmAct = [p \in Paths |-> "none"] /\ removing = {}
     /\ remote = 0 /\ fetched = [s \in S |-> 0] /\ staleBase = FALSE
+    /\ storeBusy = FALSE /\ busies = 0
 
-\* Writes row s's status; entering an ended status counts as its end.
+\* Writes row s's status; entering an ended status counts as its end. No
+\* write lands while the store is busy (F-790).
 SetRow(s, st) ==
+    /\ ~storeBusy
     /\ row' = [row EXCEPT ![s] = st]
     /\ ends' = IF st \in {"stopped", "refused"} THEN [ends EXCEPT ![s] = @ + 1] ELSE ends
+
+\* A start refused at a step that acted outside: the row is written refused
+\* and the call ends; or the store is busy, and the call keeps the refusal
+\* for Repay (F-790).
+Refused(s) ==
+    \/ /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
+    \/ /\ storeBusy
+       /\ call' = [call EXCEPT ![s] = "oweRefused"]
+       /\ UNCHANGED <<row, ends>>
 
 \* A cue settles only a running or stopping row with no call under way here:
 \* Adopt and ReRead do not wait for one. A cue for any other row settles
@@ -726,7 +770,7 @@ LeftSetupEnds(p) ==
 \* that no other row that has not ended holds the path. A later start of a
 \* name may be a resume. Under HoldFirst the row waits for the viewer.
 RowWritten(s) ==
-    /\ up /\ call[s] = "none" /\ row[s] \in Ended /\ starts[s] < MaxStarts
+    /\ up /\ call[s] = "none" /\ row[s] \in Ended /\ starts[s] < MaxStarts /\ ~storeBusy
     /\ Worktrees => (~HeldByOther(s) \/ Break = "NoHeldCheck")
     \* F-311: no row is written at a path a sweep has taken.
     /\ Worktrees => (~SweptAt(PathOf(s)) \/ Break = "NoSweepHold")
@@ -761,7 +805,7 @@ Checked(s) ==
              /\ \/ /\ fetched' = [fetched EXCEPT ![s] = remote]
                    /\ call' = [call EXCEPT ![s] = "add"]
                    /\ UNCHANGED <<row, ends>>
-                \/ /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
+                \/ /\ Refused(s)
                    /\ UNCHANGED fetched
              /\ UNCHANGED treeGhosts
           \/ /\ reuse
@@ -770,7 +814,7 @@ Checked(s) ==
              /\ reusedDirty' = (reusedDirty \/ (dirty[p] /\ ~resume[s]))
              /\ UNCHANGED <<row, ends, offTree, removedDirty, removedKept, fetched>>
           \/ /\ ~reuse /\ (wt[p] # "none" \/ resume[s])
-             /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
+             /\ Refused(s)
              /\ UNCHANGED <<treeGhosts, fetched>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, wrongKills, wt, dirty, ready, branch, setupRuns, outside, remote,
@@ -795,7 +839,7 @@ Added(s) ==
           \* The design reads the worktree list, never the branch, for what the add did.
           /\ IF Break = "BranchAsWorktree" /\ branch'[p]
                THEN call' = [call EXCEPT ![s] = "setup"] /\ UNCHANGED <<row, ends>>
-               ELSE SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
+               ELSE Refused(s)
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, wrongKills, dirty, ready, setupRuns, outside, remote, fetched,
                    treeGhosts, socks, records, endVars>>
@@ -819,10 +863,12 @@ SetupEnds(s) ==
     /\ up /\ call[s] = "setting"
     /\ LET p == PathOf(s) IN
        /\ setupRuns' = [setupRuns EXCEPT ![p] = FALSE]
+       \* The tree's answer is written first (`worktree`); on a busy store the
+       \* call keeps it, and holds nothing until Repay (F-790).
        /\ \/ /\ ready' = [ready EXCEPT ![p] = TRUE]
-             /\ call' = [call EXCEPT ![s] = "hold"]
+             /\ call' = [call EXCEPT ![s] = IF storeBusy THEN "oweHold" ELSE "hold"]
              /\ UNCHANGED <<row, ends>>
-          \/ /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
+          \/ /\ Refused(s)
              /\ UNCHANGED ready
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, wrongKills, wt, dirty, branch, outside, trunk, treeGhosts, socks,
@@ -842,15 +888,18 @@ Held(s) ==
                /\ pidFile' = [pidFile EXCEPT ![s] = [pid |-> p, start |-> clock + 1]]
           /\ sock' = [sock EXCEPT ![s] = TRUE]
           /\ clock' = clock + 1
-          /\ call' = [call EXCEPT ![s] = "viewer"]
+          \* F-790: the viewer's write after the hold skips a busy store. Under
+          \* RepeatHold a store call after the hold meets it, and the step,
+          \* run whole again, holds again.
+          /\ call' = [call EXCEPT ![s] = IF Break = "RepeatHold" /\ storeBusy THEN "hold"
+                                                                           ELSE "viewer"]
           /\ offTree' = (offTree \/ (Worktrees /\ wt[PathOf(s)] # "tree"))
           /\ UNCHANGED <<row, ends>>
        \/ /\ ~Live(s)
           /\ call' = [call EXCEPT ![s] = "viewer"]
           /\ pidFile' = [pidFile EXCEPT ![s] = NoProc]
           /\ UNCHANGED <<row, ends, proc, clock, offTree, sock>>
-       \/ /\ SetRow(s, "refused")
-          /\ call' = [call EXCEPT ![s] = "none"]
+       \/ /\ Refused(s)
           /\ pidFile' = [pidFile EXCEPT ![s] = NoProc]
           /\ UNCHANGED <<proc, clock, offTree, sock>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, file, foreign, onTime,
@@ -875,6 +924,49 @@ StartDecided(s) ==
     /\ call' = [call EXCEPT ![s] = "none"]
     /\ UNCHANGED <<late, up, restarts, starts, resume, past, proc, file, foreign, clock, onTime,
                    wrongKills, trees, treeGhosts, socks, records, endVars>>
+
+-----------------------------------------------------------------------------
+(* F-790: a busy store during a start *)
+
+\* Another connection takes the store's write lock past its bound, or lets
+\* it go. Nothing makes it let go: it may stay busy for good.
+StoreBusy ==
+    /\ ~storeBusy /\ busies < MaxBusy
+    /\ storeBusy' = TRUE /\ busies' = busies + 1
+    /\ UNCHANGED before790
+StoreFree ==
+    /\ storeBusy /\ storeBusy' = FALSE
+    /\ UNCHANGED <<before790, busies>>
+
+\* A check that meets the busy store is owed, its call kept as it was.
+CheckBusy(s) ==
+    /\ up /\ storeBusy /\ call[s] = "wait" /\ row[s] = "starting"
+    /\ call' = [call EXCEPT ![s] = "oweWait"]
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, past, proc, file, foreign,
+                   clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
+
+\* The look, once the store is free, makes the owed write and nothing else:
+\* the call goes on from where the step left it.
+Repay(s) ==
+    /\ up /\ call[s] \in Owe
+    /\ CASE call[s] = "oweRefused" -> Refused(s)
+          [] call[s] = "oweHold" -> /\ ~storeBusy /\ call' = [call EXCEPT ![s] = "hold"]
+                                    /\ UNCHANGED <<row, ends>>
+          [] OTHER -> /\ ~storeBusy /\ call' = [call EXCEPT ![s] = "wait"]
+                      /\ UNCHANGED <<row, ends>>
+    /\ call'[s] \notin Owe
+    /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
+                   onTime, wrongKills, trees, treeGhosts, socks, records, endVars>>
+
+\* At the start's deadline the look ends an owed call, wherever its turn
+\* stands, and tells its caller unknown with nothing written: the row stays
+\* starting with no call under way, for Adopt. Under NoDeadline the call
+\* waits for the store.
+OwedPast(s) ==
+    /\ up /\ call[s] \in Owe /\ past[s] /\ Break # "NoDeadline"
+    /\ call' = [call EXCEPT ![s] = "none"]
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, past, proc, file, foreign,
+                   clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
 -----------------------------------------------------------------------------
 (* After a restart: a starting row with no call under way *)
@@ -936,7 +1028,7 @@ TakenByName(s) ==
 \* already gone is sent nothing, and the row settles.
 StopAsked(s) ==
     /\ up /\ call[s] = "none" /\ row[s] = "running"
-    /\ file[s] = rowProc[s] /\ (~busy[s] \/ Break = "StopWhileBusy")
+    /\ file[s] = rowProc[s] /\ (~busy[s] \/ Break = "StopWhileBusy") /\ ~storeBusy
     /\ Signal(s, rowProc[s], "TermByPid", FALSE)
     /\ row' = [row EXCEPT ![s] = "stopping"]
     /\ call' = [call EXCEPT ![s] = "stop"]
@@ -1067,7 +1159,7 @@ CueIdle(s) ==
 \* Its owner ends a free row for good (Sessions.ended/3): no process of it
 \* will run again and it is not resumed. Ends' cue asks for its sweep.
 EndForGood(s) ==
-    /\ Sweep /\ up /\ call[s] = "none" /\ row[s] \in {"stopped", "refused"}
+    /\ Sweep /\ up /\ call[s] = "none" /\ row[s] \in {"stopped", "refused"} /\ ~storeBusy
     /\ row' = [row EXCEPT ![s] = "ended"]
     \* F-640: its tree is kept until its main releases it.
     /\ released' = [released EXCEPT ![s] = FALSE]
@@ -1235,6 +1327,7 @@ Before311 ==
          \/ TurnStarts(s) \/ TurnEnds(s)
          \/ RowWritten(s) \/ Checked(s) \/ Added(s) \/ SetupStarts(s) \/ SetupEnds(s)
          \/ Held(s) \/ ViewerOpened(s) \/ StartDecided(s)
+         \/ CheckBusy(s) \/ Repay(s) \/ OwedPast(s)
          \/ Adopt(s) \/ ReRead(s)
          \/ StopAsked(s) \/ StopSettled(s) \/ StopTimedOut(s)
          \/ EndClaimed(s) \/ PersonClears(s)
@@ -1242,16 +1335,19 @@ Before311 ==
     \/ \E c \in acting : Kill(c)
     \/ \E c \in claims : EndSettled(c)
 
-\* A step of before F-311, with the sweep's state as it is.
-K(A) == A /\ UNCHANGED sweepVars
+\* A step of before F-311, with the sweep's state as it is, and the store's.
+K(A) == A /\ UNCHANGED <<sweepVars, storeVars>>
+\* A step with the store's state as it is (F-790).
+Z(A) == A /\ UNCHANGED storeVars
 
 Next ==
-    \/ FrameworkDies \/ FrameworkStarts \/ \E s \in S : RestartAgent(s)
+    \/ Z(FrameworkDies) \/ Z(FrameworkStarts) \/ \E s \in S : Z(RestartAgent(s))
     \/ K(Before311)
-    \/ Sweeps
+    \/ Z(Sweeps)
+    \/ StoreBusy \/ StoreFree
 
 Fairness ==
-    /\ WF_vars(FrameworkStarts)
+    /\ WF_vars(Z(FrameworkStarts))
     /\ \A s \in S :
          /\ WF_vars(K(Tick(s))) /\ WF_vars(K(DtachExits(s)))
          /\ WF_vars(K(Checked(s))) /\ WF_vars(K(Added(s)))
@@ -1260,12 +1356,15 @@ Fairness ==
          /\ WF_vars(K(StartDecided(s))) /\ WF_vars(K(Adopt(s))) /\ WF_vars(K(ReRead(s)))
          /\ WF_vars(K(StopSettled(s))) /\ WF_vars(K(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
          /\ WF_vars(K(EndClaimed(s)))
+         \* F-790: an owed call is repaid once the store is free, or ended at its deadline.
+         /\ WF_vars(K(Repay(s))) /\ WF_vars(K(OwedPast(s))) /\ WF_vars(K(CheckBusy(s)))
     /\ WF_vars(K(\E c \in acting : Kill(c)))
     /\ WF_vars(K(\E c \in claims : EndSettled(c)))
     \* F-311: Sessions takes each cue, and a sweep it took ends.
-    /\ \A s \in S : WF_vars(SweepBegins(s)) /\ WF_vars(SweepClaims(s)) /\ WF_vars(SweepRemoves(s))
+    /\ \A s \in S : WF_vars(Z(SweepBegins(s))) /\ WF_vars(Z(SweepClaims(s)))
+                  /\ WF_vars(Z(SweepRemoves(s)))
     \* F-323: a sweep that went on to the copy removes it or answers why not.
-    /\ \A s \in S : WF_vars(CopyRemoved(s))
+    /\ \A s \in S : WF_vars(Z(CopyRemoved(s)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1283,7 +1382,8 @@ TypeOK ==
     \* An open removal act is the act of a sweep under way at its path.
     /\ \A p \in Paths : rmAct[p] = "open" <=> \E s \in removing : PathOf(s) = p
     /\ call \in [S -> {"none", "check", "add", "setup", "setting", "hold", "viewer", "wait",
-                       "stop"}]
+                       "stop"} \cup Owe]
+    /\ storeBusy \in BOOLEAN /\ busies \in 0..MaxBusy
     /\ late \in [S -> BOOLEAN] /\ resume \in [S -> BOOLEAN]
     /\ wt \in [Paths -> {"none", "tree", "other"}]
     /\ dirty \in [Paths -> BOOLEAN] /\ ready \in [Paths -> BOOLEAN]
@@ -1422,6 +1522,11 @@ BaseFresh == ~staleBase
 \* A held process runs in a worktree whose last setup finished.
 StartsInReadyTree ==
     Worktrees => \A s \in S : Live(s) => wt[PathOf(s)] = "tree" /\ ready[PathOf(s)]
+
+\* F-790: every start's call ends, its caller told, though the store stays
+\* busy for good: by its own steps, by an owed write once the store is
+\* free, or at the start's deadline.
+StartCallEnds == \A s \in S : call[s] \notin {"none", "stop"} ~> call[s] = "none"
 
 \* Every starting row settles.
 StartingSettles == \A s \in S : row[s] = "starting" ~> row[s] # "starting"
