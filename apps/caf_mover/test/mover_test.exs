@@ -418,7 +418,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, :sent} = MoverSetup.type(ctx, "main", "busy")
     assert {:ok, _} = file_says(ctx, "work", "busy")
     assert {:ok, %{act: act}} = move(ctx, "main")
-    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping"))
+    # Once the stop answered: a clock moved under its call makes it late, `caller_gone`.
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping" and blockers(&1) != []))
 
     # Past the move's deadline while a turn still runs: given up before any SIGTERM.
     Agent.update(ctx.clock, &(&1 + 120_000))
@@ -1076,6 +1077,7 @@ defmodule CodingAgentFramework.MoverTest do
   # stands at its trust dialog and never comes up. At the resume's deadline the move ends: its
   # act fails, naming the row's status, its account and its dialog, nothing else is started,
   # and the row keeps no move, so the session can be stopped and resumed again.
+  @tag inlet: true
   test "a resume that stands at a dialog past its deadline ends the move, and starts nothing",
        ctx do
     main = main(ctx)

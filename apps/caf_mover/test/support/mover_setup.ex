@@ -20,14 +20,15 @@ defmodule CodingAgentFramework.MoverSetup do
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, Acts, ClaudeStandIn, Cues, Grants}
-  alias CodingAgentFramework.{HeadlessStandIn, Holder, Host, Intake, Mailbox, Mover, Registry}
-  alias CodingAgentFramework.{Sessions, Shell, Stream, Tmux, Transcripts}
+  alias CodingAgentFramework.{HeadlessStandIn, Holder, Host, Inlet, Intake, Mailbox, Mover}
+  alias CodingAgentFramework.{Registry, Sessions, Shell, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Tmux.CLI
 
   @doc """
   An ExUnit setup; `take_bound:` in the test's tags sets `Mailbox`'s (1 s by default). With
   `scope: true`, `Sessions` holds each process on a scoped host through `scope_stand_in/1`.
+  With `inlet: true`, `Sessions` has an `Inlet`, so it reads a start's pane and its dialogs.
   """
   def mover(ctx) do
     dir = test_dir()
@@ -90,6 +91,9 @@ defmodule CodingAgentFramework.MoverSetup do
          notify: notify}
       )
 
+    # Only for the tests that ask: the others run on a `Sessions` that cannot read a pane.
+    inlet = if ctx[:inlet], do: start_supervised!({Inlet, tmux: server, see: scaled(2_000)})
+
     sessions =
       start_supervised!(
         {Sessions,
@@ -104,6 +108,7 @@ defmodule CodingAgentFramework.MoverSetup do
          notify: notify,
          poll: 50,
          clock: now,
+         inlet: inlet,
          open_to: &Mailbox.open_to(mailbox, &1, status: &2),
          waiter: %{port: port, secret: secret}}
       )
