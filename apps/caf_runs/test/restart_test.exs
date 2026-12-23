@@ -248,10 +248,5 @@ defmodule CodingAgentFramework.RunsRestartTest do
     assert [_one] = granted(s2, "toolu_a")
   end
 
-  defp await(fun) do
-    case CodingAgentFramework.TestHost.await(fun, 20_000) do
-      {:ok, value} -> {:ok, value}
-      other -> flunk("not reached: #{inspect(other)}")
-    end
-  end
+  defp await(fun), do: CodingAgentFramework.TestHost.await(fun, 20_000)
 end

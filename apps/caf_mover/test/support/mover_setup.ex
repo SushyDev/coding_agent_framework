@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.MoverSetup do
          intake: intake,
          transcripts: transcripts,
          accounts: accounts,
-         take_bound: ctx[:take_bound] || 1_000,
+         take_bound: ctx[:take_bound] || scaled(1_000),
          notify: notify}
       )
 

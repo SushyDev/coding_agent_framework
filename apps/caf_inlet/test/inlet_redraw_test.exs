@@ -1,11 +1,3 @@
-defmodule CodingAgentFramework.Screen.Reading.V9_9_9 do
-  @moduledoc """
-  A release for this test alone: 2.1.322's reading with no redraw key, as a release whose
-  captures never showed one (F-548).
-  """
-  def reading, do: %{CodingAgentFramework.Screen.Reading.V2_1_322.reading() | redraw: nil}
-end
-
 defmodule CodingAgentFramework.InletRedrawTest do
   @moduledoc """
   The typed write's redraw (F-548, `model/tla/Inlet.tla`), on the `Tmux` fake: each screen is
@@ -59,7 +51,8 @@ defmodule CodingAgentFramework.InletRedrawTest do
   end
 
   # A release whose reading names no redraw key sends nothing, and is unknown at once; the spell
-  # it opens refuses the next write.
+  # it opens refuses the next write. 9.9.9 is that release, a reading in `caf_screen`'s
+  # `test/support/`.
   test "a release with no redraw key sends nothing and answers unknown", ctx do
     Fake.set_screen(ctx.server, ctx.pane, fixture("garbled-pane.txt"))
     assert {:unknown, {:screen, :unrecognized}} = type(ctx, "9.9.9")

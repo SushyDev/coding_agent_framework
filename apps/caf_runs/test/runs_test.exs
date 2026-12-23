@@ -1082,10 +1082,5 @@ defmodule CodingAgentFramework.RunsTest do
     assert %{status: 200, resp_body: "refused bad_class -\n"} = post.("class=main", secret)
   end
 
-  defp await(fun) do
-    case CodingAgentFramework.TestHost.await(fun, 10_000) do
-      {:ok, value} -> {:ok, value}
-      other -> flunk("not reached: #{inspect(other)}")
-    end
-  end
+  defp await(fun), do: CodingAgentFramework.TestHost.await(fun, 10_000)
 end
