@@ -173,6 +173,11 @@ defmodule CodingAgentFramework.MoverRefreshTest do
       :ignored ->
         MoverSetup.launch(dir, row)
 
+      # The app's check found the old path gone at a resume: it names that, as the surface does.
+      :gone_as_asked ->
+        named = opts[:program] |> Map.take([:release, :model]) |> Map.put(:gone, opts[:gone])
+        {:ok, MoverSetup.interactive(dir) ++ [program: named]}
+
       {:answer, answer} ->
         answer
 
@@ -319,6 +324,31 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert %{move: nil, status: "running"} = row(ctx)
   end
 
+  # Handover.tla's OneActPerAttempt: the queue's key is the act's state, so the act is found
+  # by it, and a claim of a key another act holds begins nothing.
+  test "a refresh under the queue's key claims that state, and is found by it", ctx do
+    key = "handover:main:2.1.330:m-2:1"
+    {:ok, _} = Acts.claim(ctx.acts, "other", "main", key <> "-held", :refresh)
+
+    assert {:refused, {:claimed, "other"}} = refresh(@new, key: key <> "-held")
+    assert %{move: nil, status: "running"} = row(ctx)
+    assert {:refused, {:bad, {:opts, [:key]}}} = refresh(@new, key: "")
+
+    assert {:ok, %{act: act}} = refresh(@new, key: key)
+    assert {:ok, [%{id: ^act, act: "refresh"}]} = Acts.rows(ctx.acts, state: key)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
+  # The queue reads why a refresh was held from the act, not from the display names.
+  test "a refused stop answers its blockers, each by its kind", ctx do
+    plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", answer: answer}} = ended(ctx, act)
+    refused = ~s({:box, {:text, "draft"}})
+    assert JSON.decode!(answer) == %{"blockers" => [%{"kind" => "draft", "refused" => refused}]}
+  end
+
   # RefreshRead refused: the act names what held it in the drain's words, and the row runs on.
   test "a refused stop leaves the session running, and the act names the refusal", ctx do
     plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])
@@ -359,6 +389,73 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert %{status: "stopped", account: "work", session_id: sid} = row
     assert sid == ctx.sid
     refute alive?(ctx.old)
+  end
+
+  # BackProgram (BackIsOld): the old path, kept on the row before the stop, is asked for, and
+  # the act answers what came up.
+  test "a way back on the old program answers the release and model that came up", ctx do
+    plan(ctx, :launch, [:ignored])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason, answer: answer}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert JSON.decode!(answer) == %{"release" => ctx.before.release, "model" => ctx.before.model}
+    assert [@new, %{claude: claude}] = asked(ctx)
+    assert is_binary(claude) and claude == ctx.before.claude
+  end
+
+  # BackProgram, OldGone (GoneNeverDown): the launch found the old program gone, so the
+  # instance's own binary comes up with the old model, home, and the act says why.
+  test "a way back whose old program is gone comes home on another release, saying why", ctx do
+    named = %{release: "2.1.330", model: ctx.before.model, gone: {:reports, "2.1.330"}}
+    gone = {:answer, {:ok, MoverSetup.interactive(ctx.dir) ++ [program: named]}}
+    plan(ctx, :launch, [:ignored, gone])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason, answer: answer}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+
+    assert JSON.decode!(answer) ==
+             %{
+               "release" => "2.1.330",
+               "model" => ctx.before.model,
+               "gone" => ["reports", "2.1.330"]
+             }
+
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert %{account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+  end
+
+  # The race at BackProgram: the old path read there, then gone before its resume ran. The
+  # refused resume counts as gone, the instance's binary is launched, and the row is not down.
+  test "an old path that vanishes before its resume comes home on the instance's binary", ctx do
+    vanished = Path.join(ctx.dir, "vanished-claude")
+    old = Map.take(ctx.before, [:release, :model])
+    launch = Keyword.put(MoverSetup.interactive(ctx.dir), :claude, vanished)
+    plan(ctx, :launch, [:ignored, {:answer, {:ok, launch ++ [program: old]}}, :gone_as_asked])
+    plan(ctx, :resume, [{:answer, {:refused, {:exited, 127}}}])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason, answer: answer}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert %{"gone" => ["vanished", ^vanished]} = JSON.decode!(answer)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.session_id == ctx.sid
+    assert length(asked(ctx)) == 3
+  end
+
+  # The forward launch's own check is read at the call: a program it cannot start is refused
+  # before anything is claimed or stopped.
+  test "a refresh to a program the launch cannot start is refused with nothing begun", ctx do
+    GenServer.stop(mover())
+    not_installed = fn _program -> {:refused, {:not_installed, "2.1.330"}} end
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :programs, not_installed)})
+
+    assert {:refused, {:not_installed, "2.1.330"}} = refresh()
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "refresh")
+    assert %{move: nil, status: "running", pid: pid} = row(ctx)
+    assert pid == ctx.old
   end
 
   # RefreshRead after a restart: a read cut by the restart is read again, and launched once.
@@ -705,10 +802,12 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   defp asked(ctx), do: Agent.get(ctx.plans, & &1.asked)
 
-  # The program the way back asks for: the row's release and model, and its effort when it has one.
+  # The program the way back asks for: the row's release and model, its effort when it has one,
+  # and the path its last start ran.
   defp old_program(row) do
     old = Map.take(row, [:release, :model])
-    if row.effort, do: Map.put(old, :effort, row.effort), else: old
+    old = if row.effort, do: Map.put(old, :effort, row.effort), else: old
+    Map.put(old, :claude, row.claude)
   end
 
   defp row(ctx), do: Agents.get(ctx.agents, "main")

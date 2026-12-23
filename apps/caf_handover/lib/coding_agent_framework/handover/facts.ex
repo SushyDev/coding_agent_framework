@@ -83,6 +83,30 @@ defmodule CodingAgentFramework.Handover.Facts do
     end
   end
 
+  @doc """
+  What a refresh verifies its new process by: the `Mover`'s `facts:` (F-788). A status line
+  drawn after `since` (ms) is `{:current, facts}`, whatever it names, since the `Mover` compares
+  it to its target itself. One drawn at exactly `since` counts as the process before it, as the
+  `Mover` reads an equal time, so it is not read; one drawn a moment later is.
+
+      iex> alias CodingAgentFramework.Handover.Facts
+      iex> row = %{alive: :live, version: "2.1.330", line_model: "m-2", line_at: 9, account: "w"}
+      iex> Facts.reported(row, 9)
+      {:not_read, :model}
+      iex> Facts.reported(row, 8)
+      {:current, %{release: "2.1.330", model: "m-2", account: "w"}}
+      iex> Facts.reported(nil, 8)
+      :not_running
+  """
+  @spec reported(reading, integer) :: :not_running | {:not_read, atom} | {:current, facts}
+  def reported(reading, since) when is_integer(since) do
+    # Judged against no target, every reading read is old: here it is only what was reported.
+    case read(reading, %{release: "", model: ""}, since: since + 1) do
+      {:old, facts} -> {:current, facts}
+      other -> other
+    end
+  end
+
   defp account_right?(facts, %{account: account}), do: facts.account == account
   defp account_right?(_facts, _want), do: true
 

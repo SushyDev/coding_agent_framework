@@ -321,7 +321,8 @@ defmodule CodingAgentFramework.Sessions.Agents do
   old `effort`), its launch time `since` and its first failure `why`; nil for an account move.
   `waits` is what its drain waits on, as the `Mover` last wrote it (F-690), or nil: `bound`,
   the drain's bound (wall-clock ms); `blockers`, each a map with `kind` (`background`, `turn`,
-  `dialog`, `sending`, `call` or `stop`, the stop's other refusal) and what names it (a
+  `dialog`, `sending`, `call`, `draft`, a draft in the input box, or `stop`, the stop's other
+  refusal) and what names it (a
   background command's `pid`, `command` and `started_at`; the `rows` going in, each its `id`,
   `from`, `kind`, `via` and `sent_at`; the waiting calls' `keys`; the stop's `refused`; or
   `unread`, one word, for what could not be read); `read_at`; `escalated`, when the move told
