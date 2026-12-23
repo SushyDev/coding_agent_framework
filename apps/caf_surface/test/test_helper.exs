@@ -1,6 +1,9 @@
 # Every program a test runs comes from devenv; a drift fails here, before any test, by name.
 CodingAgentFramework.TestHost.check_environment!()
 
+# The suite may itself run through caf-run; its settings are not the tests' (F-814).
+CodingAgentFramework.TestHost.drop_run_settings()
+
 # Each test VM works under its own temporary directory, named with the VM's pid. Every tmux
 # server and dtach socket a test makes lives there. When the suite ends, the VM ends every
 # process a stand-in recorded there and removes the directory.
