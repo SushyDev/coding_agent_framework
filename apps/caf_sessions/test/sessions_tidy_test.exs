@@ -50,7 +50,8 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     project = %{repo: repo, trunk: "main", remote: "origin"}
 
     # A test tagged `tidy_retry:` runs a pass at each sweep asked (F-809), and its `heavy:` is
-    # the test's gate: each pass's worker tells the test and answers what the test sends.
+    # the test's gate: each pass's worker tells the test and answers what the test sends. A
+    # retry of 600 s outlasts every scaled wait, so only a test of 100 ms meets the timer.
     test = self()
 
     {heavy, ends} =
@@ -131,13 +132,13 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     receive do
       {:heavy, answer} -> answer.()
     after
-      15_000 -> {:refused, :gate_timeout}
+      scaled(60_000) -> {:refused, :gate_timeout}
     end
   end
 
   # The next pass's ask, answered with `answer`; answers the pass's worker.
   defp heavy!(answer) do
-    assert_receive {:heavy_asked, worker}, 5_000
+    assert_receive {:heavy_asked, worker}, scaled(5_000)
     send(worker, {:heavy, answer})
     worker
   end
@@ -167,11 +168,11 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     refute_receive {:heavy_asked, _}, 500
   end
 
-  @tag tidy_retry: 60_000
+  @tag tidy_retry: 600_000
   test "an end during a pass is owed, and one more pass runs at once after it", ctx do
     first = ended!(ctx, "o2", "unit/o2")
     asked!(ctx, "o2")
-    assert_receive {:heavy_asked, running}, 5_000
+    assert_receive {:heavy_asked, running}, scaled(5_000)
     second = ended!(ctx, "o3", "unit/o3")
     asked!(ctx, "o3")
     asked!(ctx, "o3")
@@ -183,25 +184,25 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     refute_receive {:heavy_asked, _}, 500
   end
 
-  @tag tidy_retry: 60_000
+  @tag tidy_retry: 600_000
   test "an operator's pass refused for the lease leaves the owed pass owed", ctx do
     path = ended!(ctx, "o4", "unit/o4")
     asked!(ctx, "o4")
-    assert_receive {:heavy_asked, running}, 5_000
+    assert_receive {:heavy_asked, running}, scaled(5_000)
     send(running, {:heavy, held()})
     # Put off: the operator's own pass starts, is refused too, and serves nothing.
     task = Task.async(fn -> Sessions.tidy(ctx.tidy, dry: false) end)
     heavy!(held())
-    assert {:refused, {:heavy, {:held, ["lease-1"]}}} = Task.await(task, 5_000)
+    assert {:refused, {:heavy, {:held, ["lease-1"]}}} = Task.await(task, scaled(5_000))
     # A dry pass that answers ok covers nothing either; the end is still owed after it.
     task = Task.async(fn -> Sessions.tidy(ctx.tidy) end)
     heavy!(fn -> :ok end)
-    assert {:ok, [%{path: ^path}]} = Task.await(task, 5_000)
+    assert {:ok, [%{path: ^path}]} = Task.await(task, scaled(5_000))
     heavy!(fn -> :ok end)
     assert {:ok, [_]} = settled(ctx, 1)
   end
 
-  @tag tidy_retry: 60_000
+  @tag tidy_retry: 600_000
   test "a pass whose worker dies serves its ends, logged, and Sessions goes on", ctx do
     {path, log} =
       ExUnit.CaptureLog.with_log(fn ->
@@ -220,13 +221,13 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     refute File.exists?(path)
   end
 
-  @tag tidy_retry: 60_000
+  @tag tidy_retry: 600_000
   test "a stop of Sessions ends the pass under way", ctx do
     asked!(ctx, "none")
-    assert_receive {:heavy_asked, worker}, 5_000
+    assert_receive {:heavy_asked, worker}, scaled(5_000)
     ref = Process.monitor(worker)
     stop_supervised!(:tidy)
-    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, scaled(5_000)
   end
 
   test "landed and clean: a dry run names it, the pass removes it, its branch stays", ctx do
@@ -451,7 +452,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
         {:ok, rows} = Acts.rows(ctx.acts, act: "remove_worktree")
         if length(rows) == n and Enum.all?(rows, &(&1.status == "settled")), do: {:ok, rows}
       end,
-      15_000
+      scaled(15_000)
     )
   end
 
