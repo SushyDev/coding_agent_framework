@@ -44,6 +44,7 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
 
       case answer do
         {:raise, text} -> raise text
+        {:run, answer} -> answer.()
         answer -> answer
       end
     end
@@ -159,15 +160,26 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
   end
 
   test "a failed sizing keeps a session settling, and the next whole one ends it", ctx do
-    ended(ctx)
-    File.write!(Path.join(ctx.dir, "fail"), "")
+    fail = Path.join(ctx.dir, "fail")
+    set(ctx, 1, live(ctx, [1, 2]))
+    ctx.start.(live: ctx.live)
+    assert sized?(pass(1), ctx, 2)
+
+    # Before the list drops 2, so no whole sizing comes between.
+    File.write!(fail, "")
+    set(ctx, 2, live(ctx, [1]))
     assert sized?(pass(2), ctx, 2)
     assert sized?(next_pass(), ctx, 2)
 
-    File.rm!(Path.join(ctx.dir, "fail"))
-    set(ctx, 3, live(ctx, [1]))
-    assert sized?(pass(3), ctx, 2)
-    refute sized?(next_pass(), ctx, 2)
+    # Removed while the list is refused, which settles none: list 4's pass is the first that can.
+    ExUnit.CaptureLog.capture_log(fn ->
+      set(ctx, 3, {:raise, "no rows"})
+      assert sized?(pass(3), ctx, 2)
+      File.rm!(fail)
+      set(ctx, 4, live(ctx, [1]))
+      assert sized?(pass(4), ctx, 2)
+      refute sized?(next_pass(), ctx, 2)
+    end)
   end
 
   test "a session whose file is gone is sized once more, then by no pass", ctx do
@@ -230,12 +242,17 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
     flush_passes()
     refute sized?(next_pass(), ctx, 2)
 
-    # Changed: a pass sizes it once more, then none.
-    File.write!(ctx.paths[2], prompt("p9"), [:append])
-    {:ok, %{ids: [_]}} = Transcripts.read(t, [{"work", "s2", ctx.paths[2]}])
-    flush_passes()
-    assert sized?(next_pass(), ctx, 2)
-    refute sized?(next_pass(), ctx, 2)
+    # Changed: a pass sizes it once more, then none. The read comes while the list is refused,
+    # which settles none, so list 4's pass is the first that can end it.
+    ExUnit.CaptureLog.capture_log(fn ->
+      set(ctx, 3, {:raise, "no rows"})
+      refute sized?(pass(3), ctx, 2)
+      File.write!(ctx.paths[2], prompt("p9"), [:append])
+      {:ok, %{ids: [_]}} = Transcripts.read(t, [{"work", "s2", ctx.paths[2]}])
+      set(ctx, 4, live(ctx, [1]))
+      assert sized?(pass(4), ctx, 2)
+      refute sized?(next_pass(), ctx, 2)
+    end)
   end
 
   test "a resumed session is sized again, and its new lines are read", ctx do
@@ -264,8 +281,14 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
     hold = Path.join(ctx.dir, "hold")
     t = ended(ctx)
     _ = pass(2)
-    File.write!(hold, "")
-    set(ctx, 3, live(ctx, [1]))
+
+    # The pass that asks for list 3 puts the hold in place itself, so no earlier pass is held.
+    held = fn ->
+      File.write!(hold, "")
+      live(ctx, [1])
+    end
+
+    set(ctx, 3, {:run, held})
 
     receive do
       {:asked, 3} -> :ok
@@ -276,6 +299,7 @@ defmodule CodingAgentFramework.TranscriptsTickTest do
     read = Task.async(fn -> Transcripts.read(t, [{"work", "s3", ctx.paths[3]}]) end)
     queued(t)
     assert Task.yield(read, 0) == nil
+    set(ctx, 4, live(ctx, [1]))
     File.rm!(hold)
     assert {:ok, _} = Task.await(read, scaled(10_000))
   end
