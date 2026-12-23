@@ -17,26 +17,31 @@ end
 defmodule CodingAgentFramework.MailboxEvidenceTest.Intake do
   @moduledoc false
   # Plays `Intake`: each `waiter?` is told to the test and answered with the answer the test set
-  # (`answer/2`); a hand-on's text is taken as sent.
+  # (`answer/2`). Each hand-on's text is told to the test as `:deliver`, and answered sent, or
+  # with what the test set (`deliver/2`).
   use GenServer
 
   def start_link({test, answer}), do: GenServer.start_link(__MODULE__, {test, answer})
 
   def answer(intake, answer), do: GenServer.call(intake, {:answer, answer})
+  def deliver(intake, answer), do: GenServer.call(intake, {:deliver, answer})
 
   @impl true
-  def init({test, answer}), do: {:ok, %{test: test, answer: answer}}
+  def init({test, answer}), do: {:ok, %{test: test, answer: answer, deliver: {:ok, :sent}}}
 
   @impl true
   def handle_call({:answer, answer}, _from, s), do: {:reply, :ok, %{s | answer: answer}}
+  def handle_call({:deliver, answer}, _from, s), do: {:reply, :ok, %{s | deliver: answer}}
 
   def handle_call({:waiter?, _account, _session}, _from, s) do
     send(s.test, :waiter?)
     {:reply, s.answer, s}
   end
 
-  def handle_call({:deliver, _account, _session, _text}, _from, s),
-    do: {:reply, {:ok, :sent}, s}
+  def handle_call({:deliver, _account, _session, _text}, _from, s) do
+    send(s.test, :deliver)
+    {:reply, s.deliver, s}
+  end
 end
 
 defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
@@ -83,22 +88,27 @@ end
 defmodule CodingAgentFramework.MailboxEvidenceTest.Inlet do
   @moduledoc false
   # Plays `Inlet`'s typed write as far as its turn check, read in its own step as the real one
-  # reads it, and tells the test the check's answer. It types nothing.
+  # reads it, and tells the test the check's answer. It types nothing: past the check it answers
+  # `{:refused, :not_played}`, a refusal not for good, or what the test set (`answer/2`).
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
 
-  @impl true
-  def init(test), do: {:ok, test}
+  def answer(inlet, answer), do: GenServer.call(inlet, {:answer, answer})
 
   @impl true
-  def handle_call({{:type, _session, _text, {_release, turn, _logged_out}, _buffer}, _, _}, _, t) do
+  def init(test), do: {:ok, %{test: test, answer: {:refused, :not_played}}}
+
+  @impl true
+  def handle_call({:answer, answer}, _from, s), do: {:reply, :ok, %{s | answer: answer}}
+
+  def handle_call({{:type, _session, _text, {_release, turn, _logged_out}, _buffer}, _, _}, _, s) do
     checked = turn.()
-    send(t, {:turn_checked, checked})
+    send(s.test, {:turn_checked, checked})
 
     case checked do
-      {:refused, why} -> {:reply, {:refused, {:turn, why}}, t}
-      _ -> {:reply, {:refused, :not_played}, t}
+      {:refused, why} -> {:reply, {:refused, {:turn, why}}, s}
+      _ -> {:reply, s.answer, s}
     end
   end
 end
@@ -579,6 +589,40 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert flush(:registry_rows) == 2
   end
 
+  # F-844: a refused hand-on is not settled at once. Before, the settle read the stored rows as
+  # idle and handed the row on again, for as long as the part refused. The `:pass` timer's pass
+  # tries it again, with no other cue.
+  test "a typed write the Inlet keeps refusing is tried once a pass, and goes once it takes it" do
+    registry = start_supervised!({Registry, self()})
+    inlet = start_supervised!({Inlet, self()})
+    c = start([[]], registry: registry, inlet: inlet)
+    [id] = c.ids
+    :ok = Registry.set(registry, [[%{pid: 4_000_001, alive: :live, status: "idle"}]])
+    :ok = Registry.refresh(registry)
+
+    pass(c.mailbox)
+    assert_receive {:turn_checked, :ok}, scaled(10_000)
+    rests(c, id, Store.text(:not_played))
+
+    # The Inlet takes it now: the timer's pass types it, and no cue comes.
+    :ok = Inlet.answer(inlet, {:ok, :sent})
+    assert {:ok, _} = await(fn -> sent(c, id, "typed") end, scaled(10_000))
+  end
+
+  test "a waiter's hand-on that Intake refuses is tried once a pass, and goes once it takes it" do
+    intake = start_supervised!({Intake, {self(), {:ok, true}}})
+    :ok = Intake.deliver(intake, {:refused, :no_waiter})
+    c = start([[]], intake: intake)
+    [id] = c.ids
+
+    pass(c.mailbox)
+    assert_receive :deliver, scaled(10_000)
+    rests(c, id, Store.text(:no_waiter))
+
+    :ok = Intake.deliver(intake, {:ok, :sent})
+    assert {:ok, _} = await(fn -> sent(c, id, "waiter") end, scaled(10_000))
+  end
+
   test "a turn that starts after the pass's registry read is refused at the hand-on" do
     registry = start_supervised!({Registry, self()})
     inlet = start_supervised!({Inlet, self()})
@@ -699,6 +743,38 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   end
 
   defp flush_reads, do: flush(:registry_read)
+
+  # Row `id`'s hand-on was refused with `attempt`, and the Mailbox rests: the row is due again,
+  # no pass and no hand-on runs, and the `:pass` timer is armed. A settle at once never lets it
+  # rest. The answer's write, its settle and that settle's next hand-on each start before the
+  # `:sys` call is taken, so such a Mailbox always shows a pass or a hand-on under way. The
+  # timer's own pass may run meanwhile, on a slow host: the check then holds after its refusal.
+  defp rests(c, id, attempt) do
+    {:ok, _} =
+      await(
+        fn ->
+          row = Table.get(c.mt, id)
+          state = :sys.get_state(c.mailbox)
+
+          rests =
+            match?(%{status: "queued", attempt: ^attempt}, row) and state.hands == %{} and
+              state.pass == nil and is_reference(state.pass_timer)
+
+          if rests, do: {:ok, row}, else: {row, Map.take(state, [:hands, :pass, :pass_timer])}
+        end,
+        scaled(10_000)
+      )
+  end
+
+  # Row `id` handed on by `via`, and the write answered sent: its attempt is cleared. A refused
+  # try's mark shows `sending` too, with its last attempt still on it.
+  defp sent(c, id, via) do
+    row = Table.get(c.mt, id)
+
+    if match?(%{status: "sending", via: ^via, attempt: nil}, row),
+      do: {:ok, row},
+      else: row
+  end
 
   # The registry reads told before the first `{:turn_checked, :ok}`, in the order they came:
   # the Inlet's check reads in the Inlet's step, so its read is told before its answer.
