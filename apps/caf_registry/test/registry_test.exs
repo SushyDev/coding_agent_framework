@@ -409,6 +409,10 @@ defmodule CodingAgentFramework.RegistryTest do
       end)
     end
 
+    # A call's answer. A read call ends by its own bound (`Registry.read/2`, 20 s); the wait is
+    # longer and sized by the load (F-421), so the answer, not the wait, ends it.
+    defp answer(task), do: Task.await(task, TestHost.scaled(25_000))
+
     defp release(dir, n), do: File.touch!(Path.join(dir, "release-#{n}"))
     defp session(status), do: JSON.encode!(%{pid: 1, sessionId: "s1", status: status})
 
@@ -438,14 +442,14 @@ defmodule CodingAgentFramework.RegistryTest do
 
       {:ok, 2} = waiting(reg, 2)
       release(dir, 2)
-      assert {:ok, %{files: 1}} = Task.await(first)
+      assert {:ok, %{files: 1}} = answer(first)
       assert %{"1.json" => %{status: "busy"}} = by_file(reg)
 
       {:ok, 3} = took(dir, 3)
       assert Enum.map(sharers, &Task.yield(&1, 0)) == [nil, nil]
       release(dir, 3)
 
-      for {answer, {:ok, %{rows: [row]}}} <- Task.await_many(sharers) do
+      for {answer, {:ok, %{rows: [row]}}} <- Enum.map(sharers, &answer/1) do
         assert {:ok, %{files: 1}} = answer
         assert row.status == "idle"
       end
@@ -465,8 +469,8 @@ defmodule CodingAgentFramework.RegistryTest do
       {:ok, 2} = waiting(reg, 2)
       File.touch!(Path.join(dir, "fail"))
       release(dir, 1)
-      assert {:ok, %{files: 1}} = Task.await(first)
-      assert [{:unknown, {:sh, 3, _}}, {:unknown, {:sh, 3, _}}] = Task.await_many(sharers)
+      assert {:ok, %{files: 1}} = answer(first)
+      assert [{:unknown, {:sh, 3, _}}, {:unknown, {:sh, 3, _}}] = Enum.map(sharers, &answer/1)
 
       File.rm!(Path.join(dir, "fail"))
       release(dir, 2)
@@ -485,7 +489,7 @@ defmodule CodingAgentFramework.RegistryTest do
           {:ok, 1} = took(dir, 1)
           %{reading: %{pid: reading}} = :sys.get_state(reg)
           Process.exit(reading, :kill)
-          assert Task.await(call) == {:unknown, {:read_down, :killed}}
+          assert answer(call) == {:unknown, {:read_down, :killed}}
         end)
 
       assert log =~ "Registry's read ended: :killed"
@@ -510,7 +514,7 @@ defmodule CodingAgentFramework.RegistryTest do
       assert %{"1.json" => %{status: "idle"}} = by_file(free)
 
       release(held, 1)
-      assert {:ok, %{files: 1}} = Task.await(call)
+      assert {:ok, %{files: 1}} = answer(call)
     end
   end
 
