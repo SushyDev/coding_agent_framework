@@ -48,7 +48,10 @@
 (* nowhere (gone); its row still ends by the holder's steps.               *)
 (*                                                                         *)
 (* What is owed is in memory, so a Cut loses it, and the next start's      *)
-(* Settles settles the rows as written: held lost, deciding unknown.       *)
+(* Settles settles the rows as written: held lost, deciding unknown. A    *)
+(* plug that reads its holder's end sends its kept deny, so a row that    *)
+(* settles lost may have had its deny go out: lost says its holder ended *)
+(* before it wrote the row's end, not that no response went out.          *)
 (* Crashes FALSE leaves out every Cut: no busy store ends the holder.     *)
 (*                                                                         *)
 (* Models Intake's writes of its holds' rows (Intake.Table.insert/5 and    *)
@@ -87,7 +90,8 @@ Breaks == {
     "DenyDropped",     \* an owed deny becomes an empty response at the deadline
     "PlugEmpty",       \* the plug keeps no deny: its bound is the empty response, as before F-851
     "KeptAtRead",      \* the holder, not the decider's process, gives the plug the deny it reads
-    "KeptLate"         \* the plug keeps a deny the decider gave after the deadline
+    "KeptLate",        \* the plug keeps a deny the decider gave after the deadline
+    "DownEmpty"        \* a plug whose holder ended sends the empty response, its deny kept
 }
 
 ASSUME /\ Break \in Breaks /\ Tools \subseteq Reqs /\ Short \subseteq Reqs
@@ -273,17 +277,29 @@ Repay(r) ==
 \* The next start's settle, of rows written: what was owed went with the holder.
 Settles(r) == ~stalled /\ Free(r) /\ H!Settles(r) /\ UNCHANGED <<storeVars, plugVars>>
 
-Lose(R) ==
-    /\ H!Cut(R)
+\* The holder of the requests in R dies, as Hold.tla's Cut. With `down`, the holder alone ended,
+\* and each plug still waiting reads its end: it sends its kept deny, else the empty response
+\* (under DownEmpty, the empty response always). Without it the node ended with the plugs, and
+\* each requester reads an error.
+Lose(R, down) ==
+    /\ conn' = [r \in Reqs |-> IF r \in R THEN FALSE ELSE conn[r]]
+    /\ marking' = marking \ R
+    /\ out' = [r \in Reqs |->
+                 IF r \in R /\ down /\ conn[r] /\ r \notin gone
+                 THEN Append(out[r], IF r \in kept /\ Break # "DownEmpty" THEN "decision"
+                                                                         ELSE "empty")
+                 ELSE out[r]]
     /\ owed' = [r \in Reqs |-> IF r \in R THEN <<>> ELSE owed[r]]
     /\ posting' = posting \ R
     /\ asked' = asked \ R
-    /\ UNCHANGED <<denies, busy, busies, plugVars>>
+    /\ UNCHANGED <<row, wrong, denies, busy, busies, plugVars>>
 
-Cut(R) == Crashes /\ Lose(R)
+Cut(R) == Crashes /\ \E down \in BOOLEAN : Lose(R, down)
 
 \* Before F-805: a write that meets the busy store raises, and the holder dies with every hold.
-BusyCrash == Break = "CrashOnBusy" /\ busy /\ (\E r \in Reqs : conn[r]) /\ Lose(Reqs)
+BusyCrash ==
+    /\ Break = "CrashOnBusy" /\ busy /\ (\E r \in Reqs : conn[r])
+    /\ \E down \in BOOLEAN : Lose(Reqs, down)
 
 StoreBusy ==
     /\ ~busy /\ busies < MaxBusy
@@ -352,8 +368,9 @@ DecisionHadRow ==
     \A r \in Reqs \ denies : out[r] # <<>> /\ out[r][1] = "decision" =>
                                  row[r] \in {"deciding", "answered", "unknown"}
 
-\* A deny given to an open request before its deadline reaches it as the deny, or not at all (a
-\* cut), never as an empty response, however long one step holds the holder.
+\* A deny given to an open request before its deadline reaches it as the deny, or not at all (the
+\* node ended with its plug), never as an empty response: however long one step holds the
+\* holder, and when the holder alone ends.
 DenyKept == \A r \in denies : \A i \in 1..Len(out[r]) : out[r][i] = "decision"
 
 \* A tool's request is passed only by its decider, which saw its row held: a busy store never
