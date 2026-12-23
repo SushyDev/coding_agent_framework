@@ -232,6 +232,8 @@ defmodule CodingAgentFramework.Delegates do
   # and how soon a settle that left some of them unread is followed by the next.
   @finished_budget 2_500
   @unread_again 1_000
+  # F-834: the most of a finished delegate's transcript one settle reads, by default.
+  @chunk 262_144
   # F-842: what the calls that hand on what a row's step read (Mailbox's `answered`, `notify`,
   # `report`) take in all, by default, apart from the step's reads' budget.
   @tell_reserve 2_000
@@ -308,9 +310,11 @@ defmodule CodingAgentFramework.Delegates do
   default 2 000), what the calls that hand on what a row's step read (a reply, a report, a
   turn's notice to `Mailbox`) take in all, apart from that budget (F-842): the first of them
   that runs out ends the telling of that step, and what is left untold is told at a later
-  settle, which a timer brings. With `end_bound:` (ms, default 600 000), how
-  long a finished delegate stays quiet before it ends by itself (F-437). With `open_bound:` (ms,
-  default 14 400 000), how long an interactive delegate's report chain may stay open with
+  settle, which a timer brings. With `chunk:` (bytes, default 262 144), the most of a finished
+  interactive delegate's transcript one settle reads (F-834): its row stores where the reading
+  came to, so a long transcript is read a chunk per settle, the next settle 1 s later. With
+  `end_bound:` (ms, default 600 000), how long a finished delegate stays quiet before it ends
+  by itself (F-437). With `open_bound:` (ms, default 14 400 000), how long an interactive delegate's report chain may stay open with
   background work before its row is settled with a notice in place of a report (F-543). With
   `logged_out:`, `fn account, :expired | :logged_out -> :ok | refusal end` (the app's
   `Logins.lost/4`), a headless turn that ends on a lost login marks its account (F-570): a
@@ -823,6 +827,7 @@ defmodule CodingAgentFramework.Delegates do
           # rest key then; `pass`: what is left of the shared budget in the walk under way and
           # whether a row was left unread, nil outside it; `again`: the timer of the next settle.
           finished_budget: Keyword.get(opts, :finished_budget, @finished_budget),
+          chunk: Keyword.get(opts, :chunk, @chunk),
           reads: %{},
           pass: nil,
           again: nil,
@@ -2457,7 +2462,8 @@ defmodule CodingAgentFramework.Delegates do
   # budget. Such a delegate rests: no read of its transcript, and no end of its own, which stands
   # on that read, until the rest is over or an event of its session (a turn begun or ended is
   # one) moves its state. A read skipped decides what an unread one does, nothing. In memory: a
-  # restart reads it at once.
+  # restart reads it at once. F-834: a read is cut only when it took no chunk (`later_read/3`);
+  # one that took a chunk goes on from its place at the next settle, with no rest.
   defp rest_key(s, %{status: "finished", report: "taken"}, agent) do
     with :interactive <- how(agent),
          true <- Agents.running?(agent),
@@ -2489,13 +2495,25 @@ defmodule CodingAgentFramework.Delegates do
       shared? ->
         ends = s.ends
         s = %{s | ends: min(ends, began + s.pass.left)}
-        s = s |> later_turns(row, agent) |> rested(row, key)
+        {read, s} = later_read(s, row, agent)
+        s = rested(s, row, key, read)
         s = %{s | ends: ends, pass: %{s.pass | left: s.pass.left - (now() - began)}}
         {true, read(s, row, key, began)}
 
       true ->
-        {true, s |> later_turns(row, agent) |> rested(row, key) |> read(row, key, began)}
+        {read, s} = later_read(s, row, agent)
+        {true, s |> rested(row, key, read) |> read(row, key, began)}
     end
+  end
+
+  # F-834: a finished delegate's read of its transcript is cut (`:cut`) only when it took no
+  # chunk, so its place did not move. A chunk taken moves it, and a read that met the file's
+  # end with nothing new is finished, not cut: neither rests. Every other row's read is as
+  # before, and has no rest key.
+  defp later_read(s, row, agent) do
+    if placed?(row, agent),
+      do: placed_turns(s, row, agent),
+      else: {:read, later_turns(s, row, agent)}
   end
 
   defp evented?(_s, _row, nil), do: false
@@ -2513,8 +2531,8 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # The state is the one read before the cut read, so an event during it ends the rest.
-  defp rested(s, row, key) do
-    if key != nil and s.ends != nil and s.ends - now() <= 0 do
+  defp rested(s, row, key, read) do
+    if key != nil and read == :cut do
       last = s.rests[row.id]
       ms = if match?(%{key: ^key}, last), do: min(last.ms * 2, @rest_most), else: @rest
       wake = woken(last[:wake], ms)
@@ -2779,6 +2797,167 @@ defmodule CodingAgentFramework.Delegates do
 
       {:unread, s} ->
         s
+    end
+  end
+
+  defp placed?(row, agent),
+    do:
+      row.status == "finished" and row.report == "taken" and how(agent) == :interactive and
+        is_binary(agent.session_id)
+
+  # F-834 (`model/tla/TurnPlace.tla`): a finished delegate's later turns, read from where its
+  # row's place says the reading came to, at most a chunk (`chunk:`) a settle. Its whole
+  # transcript from the report's turn, read at every settle its reader moved, grew with every
+  # turn it took, and a read the budget cut was lost whole. The place holds no text: the turns
+  # its lines closed are folded out of it (`Fold.fold_place/4`), and a reply is read again from
+  # its bytes when its turn is told.
+  #
+  # Each settle the reader reads the file first, as before; while its stamp stands at the one a
+  # read met the end with, no chunk is read. A chunk read is folded in this process, the turns
+  # it closed are told, and only then is the place written: a tell not made leaves the place,
+  # and the next settle reads that chunk again, which Mailbox's keys tell once. A place not at
+  # the file's end brings the next settle 1 s later. Answers `:cut` when no chunk was taken.
+  defp placed_turns(s, row, agent) do
+    mark = Waiter.mark(row.resume_uuid || row.brief_uuid)
+    place = stored_place(row, mark)
+
+    with {:ok, path} <- transcript(s, agent) do
+      stamp = stamp(s, agent)
+
+      case kept(s, row, :place, stamp) do
+        {:ok, at} when at == place.read.offset ->
+          {:read, tell_placed(s, row, agent, {path, nil}, place, [])}
+
+        _none ->
+          read_place(s, row, agent, {path, stamp}, place, mark)
+      end
+    else
+      _unread -> {:cut, s}
+    end
+  end
+
+  defp read_place(s, row, agent, {path, stamp}, place, mark) do
+    chunk = &Transcripts.chunk(s.transcripts, path, place.read, max: s.chunk, timeout: &1)
+
+    case bounded(s, :transcript_chunk, chunk) do
+      {:ok, c} ->
+        from =
+          if c.rewritten,
+            do: Map.put(Fold.place(mark), :read, %{offset: 0, seam: ""}),
+            else: place
+
+        {next, closed} = Fold.fold_place(from, c.bytes, c.from, &Waiter.marks/1)
+        next = %{next | read: %{offset: c.to, seam: c.seam}}
+        {told, s} = tell_placed_now(s, row, agent, {path, c}, next, closed)
+        s = if told and next != place, do: write_place(s, row, next), else: s
+
+        s =
+          if told and c.at_end,
+            do: keep(s, row, :place, stamp, c.to),
+            else: keep(s, row, :place, nil, nil)
+
+        {:read, if(c.at_end, do: s, else: untold(s))}
+
+      _unread ->
+        {:cut, s}
+    end
+  end
+
+  # The turns the chunk closed are told, then the open one's due answers. `true` once all the
+  # closed ones had to tell is stored, so the place may move past them.
+  defp tell_placed_now(s, row, agent, read, place, closed) do
+    closed = Enum.map(closed, &Map.put(&1, :closed, true))
+
+    case placed_texts(s, row, read, place, closed) do
+      {:ok, closed} ->
+        s = tell_placed(s, row, agent, read, place, closed)
+        {Enum.all?(closed, &(not due?(s, row, place, &1))), s}
+
+      :not_read ->
+        {false, s}
+    end
+  end
+
+  defp tell_placed(s, row, agent, read, place, closed) do
+    open =
+      case Fold.open_turn(place) do
+        nil -> []
+        t -> ended_turns(s, row, agent, [Map.put(t, :closed, false)])
+      end
+
+    open = with {:ok, open} <- placed_texts(s, row, read, place, open), do: open, else: (_ -> [])
+    turns = closed ++ open
+    s = answer_turns(s, row, agent, turns)
+    tell_turns(s, row, agent, Enum.filter(turns, &(placed_own?(&1, place.at) and &1.text)))
+  end
+
+  # A turn of its own is told once the report's turn is known and it is a later one: every own
+  # turn before it is a turn of the report's chain (F-834's new-3).
+  defp placed_own?(t, at),
+    do: t.own and t.i > 0 and at != nil and t.i > at and is_binary(t.uuid)
+
+  # A turn with a reply still to hand on: an answer to a message delivered into it, or itself,
+  # told as a turn of its own. A turn with no reply answers nothing and tells nothing.
+  defp due?(s, row, place, %{reply: reply} = t) when reply != nil do
+    told = Map.get(s.turns, row.id, MapSet.new())
+    done = Map.get(s.answered, row.id, MapSet.new())
+
+    Enum.any?(t.marks -- [row.brief_uuid, row.resume_uuid], &(not MapSet.member?(done, &1))) or
+      (placed_own?(t, place.at) and not MapSet.member?(told, t.uuid))
+  end
+
+  defp due?(_s, _row, _place, _turn), do: false
+
+  # Each turn with its reply's text when it has one still due, else nil: read from the chunk
+  # when its bytes are in it, else from the file, at most its stored length. A reply there that
+  # is not the one stored (a file rewritten since) answers `:not_read`, and nothing is told.
+  defp placed_texts(s, row, {path, chunk}, place, turns) do
+    Enum.reduce_while(turns, {:ok, []}, fn t, {:ok, acc} ->
+      bytes = if due?(s, row, place, t), do: reply_bytes(s, path, chunk, t.reply), else: :none
+
+      with {:ok, bytes} <- bytes,
+           {:ok, text} <- Fold.reply_text(bytes, t.uuid) do
+        {:cont, {:ok, acc ++ [Map.put(t, :text, text)]}}
+      else
+        :none -> {:cont, {:ok, acc ++ [Map.put(t, :text, nil)]}}
+        _unread -> {:halt, :not_read}
+      end
+    end)
+  end
+
+  defp reply_bytes(_s, _path, %{from: from, to: to, bytes: bytes}, %{from: f, to: t})
+       when f >= from and t <= to,
+       do: {:ok, binary_part(bytes, f - from, t - f)}
+
+  defp reply_bytes(s, path, _chunk, %{from: f, to: t}) do
+    read = &Transcripts.file_text(s.transcripts, path, f, max: t - f, timeout: &1)
+
+    case bounded(s, :transcript_reply, read) do
+      {:ok, %{bytes: bytes}} when byte_size(bytes) == t - f -> {:ok, bytes}
+      _unread -> :not_read
+    end
+  end
+
+  # A place stored for another mark (a word to go on, after it), or not read back, is
+  # read from the start.
+  defp stored_place(row, mark) do
+    with bytes when is_binary(bytes) <- row.place,
+         {:ok, %{mark: ^mark, read: %{offset: _, seam: _}} = place} <-
+           Fold.place_from_binary(bytes) do
+      place
+    else
+      _none -> Map.put(Fold.place(mark), :read, %{offset: 0, seam: ""})
+    end
+  end
+
+  # F-834: one write of the row, in a guard of its own: a busy store leaves the place where it
+  # was, and the next settle reads that chunk again. No feed sends it, so it is not announced.
+  defp write_place(s, row, place) do
+    case Skip.write(__MODULE__, s, fn ->
+           Table.update(s.db, row.id, place: Fold.place_binary(place))
+         end) do
+      {:ok, :ok} -> s
+      {:busy, s} -> keep(s, row, :place, nil, nil)
     end
   end
 
@@ -3076,14 +3255,7 @@ defmodule CodingAgentFramework.Delegates do
   # and the reader's offset after that read; while both stand, the reader took no new line, and
   # the kept turn, a fold of the same bytes, is answered with no text read.
   defp turn_of(s, row, %{session_id: sid} = agent, uuid) when is_binary(sid) do
-    with {:ok, dir} <- Accounts.config_dir(s.accounts, agent.account),
-         {:ok, path} <- Transcripts.path(dir, agent.cwd, sid),
-         {:ok, %{failed: []}} <-
-           bounded(
-             s,
-             :transcript_read,
-             &Transcripts.read(s.transcripts, [{agent.account, sid, path}], timeout: &1)
-           ) do
+    with {:ok, _path} <- transcript(s, agent) do
       stamp = stamp(s, agent)
 
       case kept(s, row, {:turn, uuid}, stamp) do
@@ -3096,6 +3268,19 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp turn_of(s, _row, _agent, _uuid), do: {{:unread, :no_session}, s}
+
+  # The agent's transcript's path, once its reader has read the file (F-758).
+  defp transcript(s, %{session_id: sid} = agent) do
+    with {:ok, dir} <- Accounts.config_dir(s.accounts, agent.account),
+         {:ok, path} <- Transcripts.path(dir, agent.cwd, sid),
+         {:ok, %{failed: []}} <-
+           bounded(
+             s,
+             :transcript_read,
+             &Transcripts.read(s.transcripts, [{agent.account, sid, path}], timeout: &1)
+           ),
+         do: {:ok, path}
+  end
 
   defp turn_at(s, row, agent, uuid, stamp) do
     key = {agent.session_id, uuid}
