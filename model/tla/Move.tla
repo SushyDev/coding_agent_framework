@@ -230,8 +230,10 @@
 (* wrong. A live one is stopped only on the same safe read, since a person *)
 (* may be using it; the read waits on cues with no force. Then the session *)
 (* is resumed once on the old program, model and effort (`returning`,      *)
-(* `reverted`); when that fails too the row is left down, resumable, and   *)
-(* the act fails with both reasons (`reasons`). A subagent, a tool call,  *)
+(* `reverted`), or, the old program gone (OldGone), on the instance's own  *)
+(* binary with the old model and effort. When it is refused too, the row   *)
+(* is left down, resumable, and the act fails with both reasons            *)
+(* (`reasons`); a gone program never does. A subagent, a tool call,        *)
 (* and a dialog or question the process itself waits on (a permission     *)
 (* dialog, the built-in question tool) are part of the turn here. An ask   *)
 (* through the framework's MCP tool is not: it returns at once, and its   *)
@@ -297,6 +299,8 @@ CONSTANTS
     Switch,        \* the refresh goes to the other account: a handover's switch (F-788)
     Retry,         \* the switch is a retry: its target already holds a transcript (F-788)
     LostBegin,     \* the refresh's begin may answer unknown and land in Sessions later (F-788)
+    OldGone,       \* the old program is gone at the way back: a new release replaced it (F-788)
+    BackRefusable, \* the way back's own launch or resume may be refused (its MCP config, say)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -338,7 +342,8 @@ Breaks == {
     "CopyOverTurns",     \* a switch's copy writes over a target transcript with turns of its own
     "NoSweep",           \* an act whose begin was lost is settled by no one
     "LateBegin",         \* Sessions takes a lost begin past its deadline
-    "ClearsUnsettled"    \* a move's end clears its row though its act's settle answered unknown
+    "ClearsUnsettled",   \* a move's end clears its row though its act's settle answered unknown
+    "GoneLeavesDown"     \* a way back whose old program is gone leaves the row down
 }
 
 ASSUME Break \in Breaks
@@ -358,6 +363,7 @@ ASSUME Switch \in BOOLEAN /\ (Switch => Refresh) /\ ((Refresh /\ Flags) => Switc
 ASSUME Retry \in BOOLEAN /\ (Retry => Switch)
 \* A lost begin is a called refresh's: its act is the one the sweep settles.
 ASSUME LostBegin \in BOOLEAN /\ (LostBegin => (Refresh /\ Calls))
+ASSUME OldGone \in BOOLEAN /\ BackRefusable \in BOOLEAN
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -440,7 +446,8 @@ VARIABLES
     unanswered,    \* Sessions answered this resume unknown, its row free (sticky until MoveBack)
     stuck,         \* the row left down kept its move phase (StrandedMoving)
     \* a handover's refresh (Refresh, F-788)
-    prog,          \* what the row's process runs: "old", "new" (the wanted), "other" (neither)
+    prog,          \* what the row's process runs: "old", "new" (the wanted), "other" (neither),
+                   \* "installed" (the instance's binary, the old model: the old program gone)
     asked,         \* the refresh was asked (once per behavior; a second act is the queue's)
     refused,       \* its stop's read refused it
     box,           \* the input box: "empty", "draft", "late" (typed after the stop's read)
@@ -1450,19 +1457,33 @@ CopiedBack ==
                    dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box, reasons,
                    reported, verifyPast, copyTo, begin, beginPast>>
 
+\* What the way back runs: the old program, unless it is gone.
+BackProgram ==
+    CASE Break = "BackNewProgram" -> "new"
+      [] OldGone -> "installed"
+      [] OTHER -> "old"
+
 \* The way back, once, on the old account (a switch's after its copy back): the old program,
 \* model and effort, from the row. When it fails too, or the old account is not usable either,
 \* the row is left down there resumable, the act fails with both reasons, and its parent is told;
 \* no third account is tried. Under NoWayBack the new start's failure leaves it down at once;
 \* under BackNewProgram the way back takes the program from the config in force.
+\* When the old program is gone (OldGone: a new release replaced it, or the path it launched now
+\* leads to another release), the way back runs the instance's own binary with the old model
+\* and effort ("installed"), and the act names the release that came up and why. A gone program
+\* never leaves the row down: only a way back that is refused (BackRefusable), or an old
+\* account not usable, does. Under GoneLeavesDown a gone program does.
 RefreshBack ==
     /\ Refresh /\ up /\ phase = "returning" /\ procs = {} /\ ~Starting /\ Here = Home
     /\ ~\E i \in Ids : row[i].st = "sending"
     /\ \/ /\ Break # "NoWayBack" /\ Home \notin flagged
-          /\ RefreshProc(Home, IF Break = "BackNewProgram" THEN "new" ELSE "old", "reverted")
+          /\ ~(OldGone /\ Break = "GoneLeavesDown")
+          /\ RefreshProc(Home, BackProgram, "reverted")
           /\ back' = TRUE
           /\ UNCHANGED <<told, sid, reasons>>
-       \/ /\ phase' = "failed" /\ prog' = "old"
+       \/ /\ \/ BackRefusable \/ Home \in flagged \/ Break = "NoWayBack"
+             \/ (OldGone /\ Break = "GoneLeavesDown")
+          /\ phase' = "failed" /\ prog' = "old"
           /\ reasons' = reasons \cup (IF Break = "NoWayBack" THEN {} ELSE {"old"})
           /\ back' = (Break # "NoWayBack") /\ told' = TRUE /\ LeftResumable
           /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, box, reported, verifyPast>>
@@ -1629,7 +1650,7 @@ TypeOK ==
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid
     /\ act \in {"none", "open", "settled", "unbegun"}
-    /\ prog \in {"old", "new", "other"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
+    /\ prog \in {"old", "new", "other", "installed"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
     /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
     /\ reported \in BOOLEAN /\ verifyPast \in BOOLEAN
     /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
@@ -1835,9 +1856,16 @@ ConversationWhole ==
 \* no draft.
 OnlyTurnsLost == \A l \in lost : l.kind = "turns"
 
-\* The way back is on the old account and program, as the row holds them. Under BackNewProgram it
-\* runs the program of the config in force.
-BackIsOld == (Refresh /\ phase = "reverted") => (prog = "old" /\ Here = Home)
+\* The way back is home, on the old program as the row holds it unless that program is gone,
+\* then on the instance's own binary with the old model and effort. Under BackNewProgram it runs
+\* the program of the config in force.
+BackIsOld ==
+    (Refresh /\ phase = "reverted") =>
+        (Here = Home /\ prog = IF OldGone THEN "installed" ELSE "old")
+
+\* A refresh is left down only when its way back was refused or its old account is not usable,
+\* never because its old program is gone. Under GoneLeavesDown a gone program leaves it down.
+GoneNeverDown == (Refresh /\ phase = "failed" /\ ~BackRefusable) => Home \in flagged
 
 \* A retry loses no turn that only one side holds: a turn some account's transcript holds is
 \* held by one after each step. Under CopyOverTurns the forward copy drops the target's own.
