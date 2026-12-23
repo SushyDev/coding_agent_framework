@@ -49,9 +49,36 @@ defmodule CodingAgentFramework.Refusals.Table do
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Store.open(path, @schema, added: [allowed: ["hold INTEGER"]])
 
+  @written "SELECT refusal_id FROM refusals WHERE host = ?1 AND " <>
+             "refusal_id IN (SELECT value FROM json_each(?2))"
+
+  @doc """
+  Which of `refusal_ids` are written for `host`, the framework's own too (F-826). One plain
+  read, which takes no write lock: one lookup per id by the `(host, refusal_id)` key, the ids
+  bound as one JSON array, so any number fits in the statement.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "written.db")
+      iex> {:ok, db} = CodingAgentFramework.Refusals.Table.open(path)
+      iex> CodingAgentFramework.Refusals.Table.written(db, "laptop", ["refusal:work:s1:tu-1"])
+      MapSet.new()
+  """
+  @spec written(db, String.t(), [String.t()]) :: MapSet.t(String.t())
+  def written(_db, _host, []), do: MapSet.new()
+
+  def written(db, host, refusal_ids) do
+    for [id] <- Store.query(db, @written, [host, JSON.encode!(refusal_ids)]),
+        into: MapSet.new(),
+        do: id
+  end
+
+  @doc "`written/3`'s statement, so a test reads its plan."
+  @spec written_statement() :: String.t()
+  def written_statement, do: @written
+
   @doc """
   Writes each row not yet written, in one transaction. Answers the `refusal_id`s it wrote that
-  are not the framework's own, the ones a reader is told of.
+  are not the framework's own, the ones a reader is told of. A row another writer wrote first
+  is left as it is (`ON CONFLICT DO NOTHING`), so two reads of one refusal write it once.
   """
   @spec add(db, String.t(), [map], integer) :: [String.t()]
   def add(db, host, rows, now) do

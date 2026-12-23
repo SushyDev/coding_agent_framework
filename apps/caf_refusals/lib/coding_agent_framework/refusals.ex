@@ -43,6 +43,14 @@ defmodule CodingAgentFramework.Refusals do
 
   Each row it adds is cued once, `%{topic: "refusals:<host>", ids: refusal_ids}`.
 
+  **Only new refusals take the write lock** (F-826). A fold holds every refusal of its
+  session, and each `transcripts` cue names the folds that changed. So a plain read first finds
+  which of their refusals are written, and only the others are built and written: `write_batch:`
+  rows a transaction, each batch cued after its commit. A cue whose refusals are all written
+  begins no transaction. A busy store at a later batch keeps the batches before it: the cue is
+  owed (`CodingAgentFramework.Store.Skip.owe/4`) and runs again after the next cue that met no
+  busy store, and that run reads the earlier batches as written and writes the rest.
+
   **The operator's allow** (F-385, `model/tla/Allow.tla`). It is also the one writer of the
   rules the operator allows: `allow_action/5`, `remove_allowed/4` and `allowed/3`, called by
   `CodingAgentFramework.MCP`'s tools of the same names, which only the operator may call. An
@@ -92,6 +100,10 @@ defmodule CodingAgentFramework.Refusals do
   # waiter after its wake line, so a message to an idle session can still arrive.
   @grant_wait 600_000
   @tool_input_bound 16_384
+  # F-826: the most refusals one transaction writes, and the folds one message of the start's
+  # read takes.
+  @write_batch 50
+  @start_folds 20
   @page 200
   @default_page 50
 
@@ -114,9 +126,11 @@ defmodule CodingAgentFramework.Refusals do
   @doc """
   Starts the refusals of one host. Options: `host:`, `db:` (its own file), `transcripts_db:`,
   `intake_db:` and `sessions_db:` (the files it reads), and optionally `notify:` (a function of
-  one cue), `tool_input_bound:` (bytes, #{@tool_input_bound} by default) and `name:` (for the
-  embedding app's tree; the library looks up no name). At its start it reads every fold of the
-  host, so a refusal made while it was down is a row then. The allow needs `acts:` (the
+  one cue), `tool_input_bound:` (bytes, #{@tool_input_bound} by default), `write_batch:` (rows
+  a transaction, #{@write_batch} by default) and `name:` (for the embedding app's tree; the
+  library looks up no name). After its start it reads every fold of the host, #{@start_folds}
+  folds a message so calls are answered between them, and a refusal made while it was down is
+  a row then. The allow needs `acts:` (the
   instance's `CodingAgentFramework.Acts`) and `mailbox:` (`{CodingAgentFramework.Mailbox, pid}`,
   or a stand-in with its `notify/4`); without them `allow_action/5` and `remove_allowed/4` are
   refused `:no_acts` or `:no_mailbox`. `decide_held/6` also needs `intake:`, the host's
@@ -415,6 +429,7 @@ defmodule CodingAgentFramework.Refusals do
         agents: agents,
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
         bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
+        batch: Keyword.get(opts, :write_batch, @write_batch),
         acts: Keyword.get(opts, :acts),
         intake: Keyword.get(opts, :intake),
         mailbox: Keyword.get(opts, :mailbox),
@@ -435,7 +450,13 @@ defmodule CodingAgentFramework.Refusals do
 
   @impl true
   def handle_continue(:all, s) do
-    s = take(s, :all)
+    # Every fold of the host, a few at a time (F-826): a call that comes meanwhile is answered
+    # between two of them, not after them all.
+    case Enum.chunk_every(Transcripts.Table.ids(s.tdb, s.host), @start_folds) do
+      [] -> :ok
+      folds -> send(self(), {:take_start, folds})
+    end
+
     # Each act a restart cut goes on by its row's own deadline, its caller gone.
     s =
       Enum.reduce(Table.allowed_rows(s.db, s.host, nil, nil), s, fn row, s ->
@@ -462,17 +483,17 @@ defmodule CodingAgentFramework.Refusals do
 
     case String.split(topic, ":") do
       ["transcripts", host, _account] when host == s.host ->
-        {:noreply, Skip.tick(__MODULE__, s, &take(&1, ids))}
+        {:noreply, s |> taking({:take, ids}) |> repaid()}
 
       ["intake", host, account] when host == s.host ->
         step = &(&1 |> look(account) |> settle(account) |> grants(:spent))
-        {:noreply, Skip.tick(__MODULE__, s, step)}
+        {:noreply, Skip.tick(__MODULE__, s, step) |> repaid()}
 
       ["mailbox"] when s.grants != %{} ->
-        {:noreply, Skip.tick(__MODULE__, s, &grants(&1, {:delivered, ids}))}
+        {:noreply, Skip.tick(__MODULE__, s, &grants(&1, {:delivered, ids})) |> repaid()}
 
       ["sessions", host] when host == s.host ->
-        {:noreply, Skip.tick(__MODULE__, s, &ended(&1, ids))}
+        {:noreply, Skip.tick(__MODULE__, s, &ended(&1, ids)) |> repaid()}
 
       _ ->
         {:noreply, s}
@@ -977,6 +998,26 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
+  # An owed take, sent again by `Skip.repay/1`, and the start's read of every fold.
+  def handle_info({:take, _} = take, s), do: {:noreply, taking(s, take)}
+  def handle_info({:take_start, _} = take, s), do: {:noreply, taking(s, take)}
+
+  # A take that meets a busy store is owed whole: its next run reads what it wrote as written.
+  # The start's next folds are sent only after this message's take, so they are sent once.
+  defp taking(s, {:take, ids} = message), do: Skip.owe(__MODULE__, s, message, &take(&1, ids))
+
+  defp taking(s, {:take_start, [folds | rest]} = message) do
+    Skip.owe(__MODULE__, s, message, fn s ->
+      s = take(s, folds)
+      if rest != [], do: send(self(), {:take_start, rest})
+      s
+    end)
+  end
+
+  # The owed takes go again after a cue that met no busy store, so a held store is not met twice
+  # per cue.
+  defp repaid(s), do: if(Skip.count(s).streak == 0, do: Skip.repay(s), else: s)
+
   defp parts(%{acts: nil}), do: {:refused, :no_acts}
   defp parts(%{mailbox: nil}), do: {:refused, :no_mailbox}
   defp parts(_s), do: :ok
@@ -1323,24 +1364,48 @@ defmodule CodingAgentFramework.Refusals do
   defp now, do: System.os_time(:millisecond)
 
   # Every refusal of the rows the cue names becomes a row once; the framework's own are kept,
-  # `own`, so no later read takes one for a refusal.
+  # `own`, so no later read takes one for a refusal. A plain read finds the ones written, and
+  # only the rest are built and written, a batch a transaction, each cued after its commit
+  # (F-826). A row once written is never built again, so its `own` is the one its first write
+  # read, as before.
   defp take(s, ids) do
+    folds = Transcripts.Table.refusals(s.tdb, s.host, ids)
+
+    written =
+      Table.written(
+        s.db,
+        s.host,
+        for(f <- folds, r <- f.refusals, do: refusal_id(f.account, f.session_id, r.id))
+      )
+
+    missing =
+      for %{account: account, session_id: sid, refusals: refusals} <- folds,
+          new = Enum.reject(refusals, &(refusal_id(account, sid, &1.id) in written)),
+          new != [],
+          do: {account, sid, new}
+
+    if missing != [], do: write(s, missing)
+    s
+  end
+
+  defp write(s, missing) do
     names = Map.new(Agents.rows(s.agents), &{{&1.account, &1.session_id}, &1.name})
 
     rows =
-      for %{account: account, session_id: sid, refusals: refusals} <-
-            Transcripts.Table.refusals(s.tdb, s.host, ids),
+      for {account, sid, refusals} <- missing,
           own = Intake.Table.denied(s.idb, s.host, account, sid, Enum.map(refusals, & &1.id)),
           r <- refusals,
           do: row(s, account, sid, names[{account, sid}], r, MapSet.member?(own, r.id))
 
-    case Table.add(s.db, s.host, rows, System.os_time(:millisecond)) do
-      [] -> :ok
-      added -> s.notify.(%{topic: "refusals:#{s.host}", ids: added})
+    for batch <- Enum.chunk_every(rows, s.batch) do
+      case Table.add(s.db, s.host, batch, System.os_time(:millisecond)) do
+        [] -> :ok
+        added -> s.notify.(%{topic: "refusals:#{s.host}", ids: added})
+      end
     end
-
-    s
   end
+
+  defp refusal_id(account, sid, tool_use_id), do: "refusal:#{account}:#{sid}:#{tool_use_id}"
 
   defp row(s, account, sid, agent, r, own) do
     {input, cut} =
@@ -1351,7 +1416,7 @@ defmodule CodingAgentFramework.Refusals do
       end
 
     %{
-      refusal_id: "refusal:#{account}:#{sid}:#{r.id}",
+      refusal_id: refusal_id(account, sid, r.id),
       account: account,
       session_id: sid,
       tool_use_id: r.id,
