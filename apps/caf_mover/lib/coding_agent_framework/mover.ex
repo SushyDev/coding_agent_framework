@@ -1377,7 +1377,9 @@ defmodule CodingAgentFramework.Mover do
         cond do
           given_up?(s, row, held) -> give_up(s, row, timeout(:stopping, held))
           why == :evidence and clear?(s, row) -> stop(s, row)
-          true -> waits(s, row, held)
+          # F-827: the row runs in phase stopping, so the timer stands (StopAskedAgain), also
+          # when `Sessions` wrote it back after a stop whose answer was lost.
+          true -> retry(waits(s, row, held))
         end
     end
   end

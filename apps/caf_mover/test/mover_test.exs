@@ -64,6 +64,8 @@ defmodule CodingAgentFramework.MoverTest.StopSessions do
   # `{:stop_asked, n}`, and takes the next of the test's plans: `:pass` (the default) goes to the
   # real `Sessions`; `{:answer, a}` answers `a` and does nothing, as a stop whose first write met
   # the busy store does; `:lost` goes to the real `Sessions` and answers `{:unknown, :stand_in}`;
+  # `{:taken, write}` runs `write` (the test's own write of the row) and answers `{:unknown,
+  # :stand_in}`, as a stop `Sessions` took whose answer was lost;
   # `{:late, ms}` answers `{:unknown, {:timeout, 0}}` at once, as a caller whose bound passed
   # reads, then moves the clock `ms` on and hands the request to the real `Sessions`, its answer
   # sent to the test as `{:late_answer, answer}`. Every other call goes to the real `Sessions`.
@@ -89,6 +91,10 @@ defmodule CodingAgentFramework.MoverTest.StopSessions do
 
       :lost ->
         GenServer.call(s.sessions, request, 60_000)
+        {:reply, {:unknown, :stand_in}, s}
+
+      {:taken, write} ->
+        write.()
         {:reply, {:unknown, :stand_in}, s}
 
       {:late, ms} ->
@@ -541,6 +547,34 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
     assert_received {:stop_asked, 1}
     refute_received {:stop_asked, 2}
+  end
+
+  # F-827, Move.tla's StopAskedAgain: a stop whose answer was lost leaves the row stopping, so
+  # the Mover asks nothing; `Sessions` then ends that stop refused and writes the row running
+  # again, with only its `sessions` cue. That step finds the row running in phase stopping and
+  # leaves the timer standing, so the move ends with no reader's cue. `Sessions` refuses a busy
+  # move's stop in one handler, writing stopping and then running before it answers, so the
+  # test writes the two states of the row itself, as a held stop and its refusal would.
+  test "a row written running again after a lost stop is asked again with no reader's cue",
+       ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    {:ok, db} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+    status = fn status -> Sessions.Table.update(db, row(ctx, "main").id, status: status) end
+    stops(ctx, [{:taken, fn -> status.("stopping") end}])
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:stop_asked, 1}, scaled(10_000)
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping" and &1.status == "stopping"))
+    :sys.get_state(mover())
+
+    status.("running")
+    Mover.cue(mover(), %{topic: "sessions:test", ids: []})
+
+    assert_receive {:stop_asked, 2}, scaled(15_000)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    refute alive?(main.pid)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
   end
 
   # F-798, Move.tla's Cleared: a call of the session that waits for a delegate's report holds the
