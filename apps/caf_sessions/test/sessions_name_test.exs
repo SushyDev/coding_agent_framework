@@ -34,6 +34,9 @@ defmodule CodingAgentFramework.SessionsNameTest do
 
     # The resume launches under the name Claude Code showed, which the row kept.
     %{session_id: sid} = row(ctx)
+    # The start may answer inside its prompt's turn, whose `busy` a stop refuses: it waits for
+    # the stand-in's announce of that turn's end.
+    assert {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(30_000))
     assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-one")
 
     assert {:ok, _} =

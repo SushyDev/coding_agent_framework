@@ -114,16 +114,18 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   # F-252: before it, a Linux main's end found its start "gone" by `ps` and sent nothing, and
   # the process ran on. The end now signals it, and the row ends.
   test "an end of a main whose session file holds ticks signals it and ends it", ctx do
-    %{sessions: sessions, registry: registry, pid: pid} = ticks_main(ctx, kind: :main)
+    %{sessions: sessions, registry: registry, pid: pid} = ticks = ticks_main(ctx, kind: :main)
     assert {:ok, _} = await(fn -> running(ctx, sessions, registry, "alpha") end)
+    settled!(ticks)
     assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", timeout: 30_000)
     assert %{status: "ended"} = Agents.get(ctx.agents, "alpha")
     assert {:ok, %{status: 1}} = kill(pid, "-0")
   end
 
   test "a stop of a row whose session file holds ticks signals it and stops it", ctx do
-    %{sessions: sessions, registry: registry, pid: pid} = ticks_main(ctx)
+    %{sessions: sessions, registry: registry, pid: pid} = ticks = ticks_main(ctx)
     assert {:ok, _} = await(fn -> running(ctx, sessions, registry, "alpha") end)
+    settled!(ticks)
     assert {:ok, :stopped} = Sessions.stop(sessions, "alpha")
     assert %{status: "stopped"} = Agents.get(ctx.agents, "alpha")
     assert {:ok, %{status: 1}} = kill(pid, "-0")
@@ -202,8 +204,14 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     end
 
     assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
-    %{sessions: sessions, registry: registry, pid: pid}
+    %{sessions: sessions, registry: registry, pid: pid, dir: dir}
   end
+
+  # A running row may still be inside its start prompt's turn, whose session file says `busy`,
+  # and a stop or an end refuses that `{:not_idle, "busy"}`. One right after the start waits for
+  # the stand-in's announce of that turn's end (`ScreenStandIn.settled/2`).
+  defp settled!(%{dir: dir, pid: pid}),
+    do: assert({:ok, _} = await(fn -> ScreenStandIn.settled(dir, pid) end, scaled(30_000)))
 
   defp lstart(pid) do
     {out, 0} =
