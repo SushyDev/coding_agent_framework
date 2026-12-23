@@ -546,6 +546,43 @@ defmodule CodingAgentFramework.Accounts do
   end
 
   @doc """
+  Whether the account's `.claude.json` marks `path` trusted: the mark `trust/3` writes, or a
+  person's answer to the trust dialog on that account (F-831). The `Mover` reads it before a
+  move or a switch to another account stops the old process: a session started in a folder its
+  account has not trusted draws the trust dialog and waits on it.
+
+  It only reads: no lock, no write. It reads only the exact key `path`. Claude Code may also take
+  a folder as trusted when a parent folder is, or under another spelling of the path (a
+  symlink, a worktree's main repository); that is not checked, so such a folder answers
+  `:not_trusted`, a refusal that touches nothing.
+
+  Answers `{:ok, :trusted}`; `{:refused, {:not_trusted, path}}`; `{:refused, {:no_state,
+  file}}` when Claude Code never ran on the account; `{:refused, {:not_json, file}}`; and
+  `{:unknown, {file, reason}}` when the read fails.
+
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> account = CodingAgentFramework.Accounts.Account.at("work", dir)
+      iex> File.write!(Path.join(dir, ".claude.json"), ~s({"projects":{"/srv/a":{"hasTrustDialogAccepted":true}}}))
+      iex> CodingAgentFramework.Accounts.trusted(account, "/srv/a")
+      {:ok, :trusted}
+      iex> CodingAgentFramework.Accounts.trusted(account, "/srv/b")
+      {:refused, {:not_trusted, "/srv/b"}}
+  """
+  @spec trusted(Account.t(), String.t()) :: {:ok, :trusted} | {:refused, term} | {:unknown, term}
+  def trusted(%Account{} = account, path) when is_binary(path) do
+    file = Path.join(account.config_dir, ".claude.json")
+
+    with {:ok, text} <- read_state(file),
+         {:ok, state} <- decode_state(text, file),
+         {:ok, projects} <- projects(state, file) do
+      case projects[path] do
+        %{"hasTrustDialogAccepted" => true} -> {:ok, :trusted}
+        _ -> {:refused, {:not_trusted, path}}
+      end
+    end
+  end
+
+  @doc """
   Sets `diffSidebarOpen` to false in the account's `.claude.json`, so a session started or
   resumed there opens with Claude Code 2.1.322's diff side panel closed (F-682). The panel
   narrows the main column and changes the screen's shape; a session reopens it as the file

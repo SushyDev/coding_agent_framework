@@ -701,6 +701,20 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert asked(ctx) == []
   end
 
+  # F-831, PickRefused: a target that has not trusted the agent's folder refuses the switch
+  # before its stop, as a target that is not usable does.
+  test "a switch to an account that has not trusted the folder is refused with nothing touched",
+       ctx do
+    File.write!(Path.join(ctx.dirs["spare"], ".claude.json"), ~s({"projects":{}}))
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["trust", "spare", ["not_trusted", _cwd]] = JSON.decode!(reason)
+    assert %{move: nil, account: "work", pid: pid} = row(ctx)
+    assert pid == ctx.old and alive?(ctx.old)
+    assert asked(ctx) == []
+  end
+
   # RefreshLaunch's target read again: flagged after the stop, the old account takes it back.
   test "a target flagged between the stop and the resume goes back to the old account", ctx do
     plan(ctx, :stop, [{:hold, self()}])

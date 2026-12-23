@@ -82,4 +82,31 @@ defmodule CodingAgentFramework.AccountsTrustTest do
     refute File.exists?(ctx.state_file)
     refute File.exists?(ctx.lock)
   end
+
+  # F-831: the read a move makes before it stops the old process.
+  test "trusted reads the exact path's mark, refuses a folder without it, and writes nothing",
+       ctx do
+    {:ok, :trusted} = Accounts.trust(ctx.account, "/srv/w", "/srv/w/app/one")
+    before = File.read!(ctx.state_file)
+
+    assert {:ok, :trusted} = Accounts.trusted(ctx.account, "/srv/w/app/one")
+    assert {:refused, {:not_trusted, "/srv/w/app"}} = Accounts.trusted(ctx.account, "/srv/w/app")
+
+    assert {:refused, {:not_trusted, "/srv/w/app/one/"}} =
+             Accounts.trusted(ctx.account, "/srv/w/app/one/")
+
+    assert File.read!(ctx.state_file) == before
+    refute File.exists?(ctx.lock)
+  end
+
+  test "trusted refuses an account Claude Code never ran on or a file not JSON, and a failed read is unknown",
+       ctx do
+    file = ctx.state_file
+    File.write!(file, "[1]")
+    assert {:refused, {:not_json, ^file}} = Accounts.trusted(ctx.account, "/srv/w/app/one")
+    File.rm!(file)
+    assert {:refused, {:no_state, ^file}} = Accounts.trusted(ctx.account, "/srv/w/app/one")
+    File.mkdir!(file)
+    assert {:unknown, {^file, :eisdir}} = Accounts.trusted(ctx.account, "/srv/w/app/one")
+  end
 end
