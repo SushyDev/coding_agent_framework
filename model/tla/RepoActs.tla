@@ -20,16 +20,25 @@
 (*                                                                         *)
 (* A land that passes its check is three steps (F-804). The turn marks     *)
 (* each reservation the land ends with the blob of the file that holds     *)
-(* its number, runs the land's act, whose program pushes, and then         *)
-(* ends those reservations by land. A busy store refuses the land at       *)
-(* the mark, before its push. Once the push went, a busy store at the      *)
-(* end, or a cut turn, leaves the reservation standing while its record    *)
-(* is on the remote: pushed, not recorded. The holder's next land of       *)
-(* that number repairs it. The check finds the number on the remote,       *)
-(* and the blob that added it there is the mark's, so the record is the    *)
-(* holder's own: the land passes as an edit and ends the reservation. A    *)
-(* writer outside never adds the mark's blob, so the repair never takes    *)
-(* its record for the holder's.                                            *)
+(* its number, runs the land's act, whose program pushes, and then ends    *)
+(* those reservations by land. A busy store refuses the land at the mark,  *)
+(* before its push. Once the push went, a busy store at the end, or a      *)
+(* cut turn, leaves the reservation standing while its record is on the    *)
+(* remote: pushed, not recorded. The holder's next land of that number     *)
+(* repairs it. The check finds the number on the remote, and the blob      *)
+(* that added it there is the mark's, so the record is the holder's own:   *)
+(* the land passes as an edit and ends the reservation. A writer outside   *)
+(* never adds the mark's blob unless it pushed the holder's very bytes,    *)
+(* so the repair never takes another's words for the holder's. A mark      *)
+(* stays when the act fails: a later outside record holds other bytes,     *)
+(* so the holder's land is still refused.                                  *)
+(*                                                                         *)
+(* A row from before the mark (`Legacy`) has no blob to compare. The       *)
+(* operator confirms one: it names the commit that added the record,       *)
+(* the code checks that the commit is on the remote, added that file       *)
+(* and that the row is its holder's with no mark, and writes that          *)
+(* commit's blob as the row's mark. The holder's next land then repairs    *)
+(* it. Whether the record is the holder's push only a person can tell.     *)
 (*                                                                         *)
 (* A land may name the folder itself (F-612): it lands every file the      *)
 (* checkout holds there that differs from the remote, new or changed,      *)
@@ -56,9 +65,10 @@
 (* recorded is never locked out.                                           *)
 (*                                                                         *)
 (* Models CodingAgentFramework.RepoActs (its one process per repo, its     *)
-(* turn of clean, fetch and act, its task's crash, `next_number/4`, and    *)
-(* the land's check, mark, push and end, with the check's repair) and      *)
-(* CodingAgentFramework.RepoActs.Table (the reservations and their marks). *)
+(* turn of clean, fetch and act, its task's crash, `next_number/4`,        *)
+(* and the land's check, mark, push and end, with the check's repair       *)
+(* and the operator's confirm) and CodingAgentFramework.RepoActs.Table     *)
+(* (the reservations and their marks).                                     *)
 (*                                                                         *)
 (* Left abstract: the act's own work, but for a land, which adds the       *)
 (* numbers it names to the remote; a land of a `then` pair is the second   *)
@@ -92,6 +102,7 @@ CONSTANTS
     MaxTime,   \* the clock stops here
     Pushes,    \* TRUE: a writer outside the framework may push one record by hand
     Folders,   \* TRUE: a land may name its folder, and lands every file it adds there
+    Legacy,    \* TRUE: a land may push with no mark, as before F-804, and a person confirms it
     Break      \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -109,10 +120,11 @@ Breaks == {
     "FolderByName",    \* a folder land's check reads the folder's name, not its files
     "FolderUnchecked", \* a folder land runs with no check of the files it adds
     "NoRepair",        \* the check never repairs a land pushed but not recorded
-    "MarkOnly"         \* the repair takes a mark for the land, whoever's blob is on the remote
+    "MarkOnly",        \* the repair takes a mark for the land, whoever's blob is on the remote
+    "ConfirmEdit"      \* a confirm takes the blob of a commit that edited the file, not added it
 }
 
-ASSUME Break \in Breaks /\ Pushes \in BOOLEAN /\ Folders \in BOOLEAN
+ASSUME Break \in Breaks /\ Pushes \in BOOLEAN /\ Folders \in BOOLEAN /\ Legacy \in BOOLEAN
 
 None == 0
 
@@ -133,20 +145,27 @@ VARIABLES
     want,      \* c -> the numbers its land adds, {} for a next number
     owner,     \* n -> the caller it was handed to, "" before (the table's `by`)
     landed,    \* the numbers their holder has landed (the table's `ended_by` "land")
-    marked,    \* the numbers whose row holds its holder's mark (the table's `landing`)
-    adder,     \* n -> who added n's record to the remote: a caller, "outside", or "" before
+    mark,      \* n -> the blob its row's mark holds, "" for none (the table's `landing`)
+    adder,     \* n -> the blob of the commit that added n's record to the remote, "" before
+    edited,    \* the numbers whose record a later commit on the remote changed
+    confirmed, \* the numbers a person confirmed as their holder's push, with no mark
     outside,   \* the numbers a writer outside the framework put on the remote
     taken,     \* the numbers a land put on the remote new, not handed to its caller
-    clobbered, \* the numbers a holder's first land wrote over a record someone else put there
+    clobbered, \* the numbers a holder's first land wrote over a record someone else wrote
     stale,     \* the numbers handed out while the remote held them
     wrong      \* a land was refused though its caller may land every number it adds
 
 vars == <<now, pc, op, inside, running, checkout, dirty, remote, res, top, given, held, ends,
-          want, owner, landed, marked, adder, outside, taken, clobbered, stale, wrong>>
+          want, owner, landed, mark, adder, edited, confirmed, outside, taken, clobbered, stale,
+          wrong>>
 
 \* What the turn's steps write: the remote, the table, and the facts the invariants read.
-work == <<remote, res, top, given, held, ends, owner, landed, marked, adder, outside, taken,
-          clobbered, stale, wrong>>
+work == <<remote, res, top, given, held, ends, owner, landed, mark, adder, edited, confirmed,
+          outside, taken, clobbered, stale, wrong>>
+
+\* A blob stands for who wrote the file's bytes: a caller, a writer outside, or
+\* an edit, whose bytes no add holds.
+Blobs == Callers \cup {"outside", "edit"}
 
 Max(s) == IF s = {} THEN 0 ELSE CHOOSE m \in s : \A x \in s : x <= m
 
@@ -169,8 +188,10 @@ Init ==
     /\ want = [c \in Callers |-> {}]
     /\ owner = [n \in 1..MaxNum |-> ""]
     /\ landed = {}
-    /\ marked = {}
+    /\ mark = [n \in 1..MaxNum |-> ""]
     /\ adder = [n \in 1..MaxNum |-> ""]
+    /\ edited = {}
+    /\ confirmed = {}
     /\ outside = {}
     /\ taken = {}
     /\ clobbered = {}
@@ -232,23 +253,26 @@ Floor ==
 \* The holder's first land of its number, live or past its deadline.
 First(c, n) == owner[n] = c /\ n \notin landed
 
-\* A holder's land of `n` was pushed but not recorded: its row holds the mark,
-\* and the blob that added `n` to the remote is the mark's, the holder's own.
-Repaired(c, n) == n \in marked /\ adder[n] = c
+\* A land of `n` pushed but not recorded: its row holds a mark, and the blob
+\* the commit that added `n` to the remote holds is the mark's. A writer
+\* outside who pushed the very bytes the holder marked passes too: the record
+\* is byte for byte the holder's own file, so its land replaces no one else's
+\* words, and the outside commit stays in the remote's history.
+Repaired(n) == mark[n] # "" /\ mark[n] = adder[n]
 
 \* The land's rule for one number, on the remote as fetched. A number there
 \* is an edit, unless this is its holder's first land and the record is not
 \* its own; a new one must be the caller's.
-Rule(c, n) == IF n \in checkout THEN ~First(c, n) \/ Repaired(c, n) ELSE owner[n] = c
+Rule(c, n) == IF n \in checkout THEN ~First(c, n) \/ Repaired(n) ELSE owner[n] = c
 
 Owns(c, n) ==
     CASE Break = "LandAny" -> TRUE
       [] Break = "EditOver" -> n \in checkout \/ owner[n] = c
       [] Break = "LandUnreserved" ->
-            IF n \in checkout THEN ~First(c, n) \/ Repaired(c, n) ELSE owner[n] \in {c, ""}
+            IF n \in checkout THEN ~First(c, n) \/ Repaired(n) ELSE owner[n] \in {c, ""}
       [] Break = "NoRepair" -> IF n \in checkout THEN ~First(c, n) ELSE owner[n] = c
       [] Break = "MarkOnly" ->
-            IF n \in checkout THEN ~First(c, n) \/ n \in marked ELSE owner[n] = c
+            IF n \in checkout THEN ~First(c, n) \/ mark[n] # "" ELSE owner[n] = c
       [] OTHER -> Rule(c, n)
 
 \* The land's check: each number the land adds, a folder land's files too.
@@ -259,8 +283,12 @@ Check(c) ==
 
 \* The rows a land marks: its caller's numbers it has not landed and the
 \* remote does not hold. A repair's land edits a record already there, so it
-\* keeps the mark of the push that added it.
+\* keeps the mark of the push that added it. The marks of one land are one
+\* transaction: a land of two numbers marks both or neither, and never pushes
+\* a number with no mark.
 Marks(c) == {n \in want[c] : First(c, n) /\ n \notin checkout}
+
+Marked(c) == [n \in 1..MaxNum |-> IF n \in Marks(c) THEN c ELSE mark[n]]
 
 \* A next number, reserved and handed out.
 Give(c) ==
@@ -272,44 +300,51 @@ Give(c) ==
        /\ owner' = [owner EXCEPT ![n] = c]
        /\ held' = [held EXCEPT ![c] = n]
        /\ stale' = IF n \in remote THEN stale \cup {n} ELSE stale
-       /\ UNCHANGED <<remote, ends, landed, marked, adder, outside, taken, clobbered, wrong>>
+       /\ UNCHANGED <<remote, ends, landed, mark, adder, edited, confirmed, outside, taken>>
+       /\ UNCHANGED <<clobbered, wrong>>
 
 \* The mark, written before the land's program runs: the rows the land ends
 \* take the blob of the file that holds each number.
 Mark(c) ==
-    /\ marked' = marked \cup Marks(c)
-    /\ UNCHANGED <<remote, res, top, given, held, ends, owner, landed, adder, outside, taken>>
-    /\ UNCHANGED <<clobbered, stale, wrong>>
+    /\ mark' = Marked(c)
+    /\ UNCHANGED <<remote, res, top, given, held, ends, owner, landed, adder, edited, confirmed>>
+    /\ UNCHANGED <<outside, taken, clobbered, stale, wrong>>
 
-\* The land's program, after its mark: it pushes the numbers it adds. A
-\* number new on the remote is added with the caller's blob.
-Push(c) ==
+\* The land's program, after its mark, or with none (`marking` FALSE) as
+\* before F-804: it pushes the numbers it adds, with the caller's blobs. A
+\* number new on the remote is added; one already there is edited.
+Push(c, marking) ==
     LET w == want[c]
     IN /\ remote' = remote \cup w
-       /\ marked' = marked \cup Marks(c)
+       /\ mark' = IF marking THEN Marked(c) ELSE mark
        /\ adder' = [n \in 1..MaxNum |-> IF n \in w /\ n \notin remote THEN c ELSE adder[n]]
+       /\ edited' = edited \cup (w \cap remote)
        /\ taken' = taken \cup {n \in w : n \notin remote /\ owner[n] # c}
        /\ clobbered' = clobbered \cup {n \in w : n \in remote /\ First(c, n) /\ adder[n] # c}
-       /\ UNCHANGED <<res, top, given, held, ends, owner, landed, outside, stale, wrong>>
+       /\ UNCHANGED <<res, top, given, held, ends, owner, landed, confirmed, outside, stale>>
+       /\ UNCHANGED wrong
+
+PushAny(c) == Push(c, TRUE) \/ (Legacy /\ Push(c, FALSE))
 
 \* The land's end, after its push: it ends the caller's own reservations of
-\* the numbers it added, and its caller holds none.
+\* the numbers it added, and its caller holds none. One transaction: a land
+\* of two numbers ends both or neither.
 Record(c) ==
     LET gone == {r \in res : r.n \in want[c] /\ r.by = c}
     IN /\ res' = res \ gone
        /\ ends' = ends \cup {[how |-> "land", early |-> now < r.until] : r \in gone}
        /\ held' = [held EXCEPT ![c] = None]
        /\ landed' = landed \cup {n \in want[c] : owner[n] = c}
-       /\ UNCHANGED <<remote, top, given, owner, marked, adder, outside, taken, clobbered>>
-       /\ UNCHANGED <<stale, wrong>>
+       /\ UNCHANGED <<remote, top, given, owner, mark, adder, edited, confirmed, outside, taken>>
+       /\ UNCHANGED <<clobbered, stale, wrong>>
 
 \* The check refuses the land: it runs nothing, and its caller lets the
 \* number go.
 Refuse(c) ==
     /\ held' = [held EXCEPT ![c] = None]
     /\ wrong' = (wrong \/ \A n \in want[c] : Rule(c, n))
-    /\ UNCHANGED <<remote, res, top, given, ends, owner, landed, marked, adder, outside, taken>>
-    /\ UNCHANGED <<clobbered, stale>>
+    /\ UNCHANGED <<remote, res, top, given, ends, owner, landed, mark, adder, edited, confirmed>>
+    /\ UNCHANGED <<outside, taken, clobbered, stale>>
 
 \* The act succeeds: a next number, a land's mark and push, or the check's
 \* refusal.
@@ -317,7 +352,7 @@ Act(c) ==
     /\ pc[c] = "acting"
     /\ running' = running \ {c}
     /\ \/ op[c] = "next" /\ Give(c) /\ pc' = [pc EXCEPT ![c] = "done"]
-       \/ op[c] # "next" /\ Check(c) /\ Push(c) /\ pc' = [pc EXCEPT ![c] = "pushed"]
+       \/ op[c] # "next" /\ Check(c) /\ PushAny(c) /\ pc' = [pc EXCEPT ![c] = "pushed"]
        \/ op[c] # "next" /\ ~Check(c) /\ Refuse(c) /\ pc' = [pc EXCEPT ![c] = "done"]
     /\ UNCHANGED <<now, op, inside, checkout, dirty, want>>
 
@@ -337,7 +372,7 @@ Unrecorded(c) ==
     /\ UNCHANGED work
 
 \* The act fails: it may leave the checkout changed, and pushes nothing. A
-\* land whose check passed may have written its mark first.
+\* land whose check passed may have written its mark first; the mark stays.
 Fail(c) ==
     /\ pc[c] = "acting"
     /\ dirty' = TRUE
@@ -359,7 +394,7 @@ Cut(c) ==
     /\ dirty' = TRUE
     /\ \/ UNCHANGED work
        \/ pc[c] = "acting" /\ op[c] = "next" /\ Give(c)
-       \/ pc[c] = "acting" /\ op[c] # "next" /\ Check(c) /\ Push(c)
+       \/ pc[c] = "acting" /\ op[c] # "next" /\ Check(c) /\ PushAny(c)
        \/ pc[c] = "acting" /\ op[c] # "next" /\ ~Check(c) /\ Refuse(c)
     /\ UNCHANGED <<now, op, checkout, want>>
 
@@ -371,7 +406,7 @@ Orphan(c) ==
     /\ running' = running \ {c}
     /\ dirty' = TRUE
     /\ \/ UNCHANGED work
-       \/ op[c] # "next" /\ want[c] # {} /\ Check(c) /\ Push(c)
+       \/ op[c] # "next" /\ want[c] # {} /\ Check(c) /\ PushAny(c)
     /\ UNCHANGED <<now, pc, op, inside, checkout, want>>
 
 Leave(c) ==
@@ -389,25 +424,46 @@ Expire(r) ==
     /\ res' = res \ {r}
     /\ ends' = ends \cup {[how |-> "deadline", early |-> now < r.until]}
     /\ UNCHANGED <<now, pc, op, inside, running, checkout, dirty, want>>
-    /\ UNCHANGED <<remote, top, given, held, owner, landed, marked, adder, outside, taken>>
-    /\ UNCHANGED <<clobbered, stale, wrong>>
+    /\ UNCHANGED <<remote, top, given, held, owner, landed, mark, adder, edited, confirmed>>
+    /\ UNCHANGED <<outside, taken, clobbered, stale, wrong>>
 
 \* A writer outside the framework pushes a record of `n` by hand, once,
-\* between turns, with a blob of its own. Only a reserved number's push is a
-\* new case: one of any other number is a record already there, which a land
-\* edits.
-Outside(n) ==
+\* between turns: bytes of its own, or the very bytes its holder marked.
+\* Only a reserved number's push is a new case: one of any other number is a
+\* record already there, which a land edits.
+Outside(n, b) ==
     /\ Pushes
     /\ outside = {}
     /\ \A c \in Callers : pc[c] \notin {"acting", "pushed"}
     /\ n \in Reserved
     /\ n \notin remote
+    /\ b \in {"outside", owner[n]}
     /\ remote' = remote \cup {n}
     /\ outside' = {n}
-    /\ adder' = [adder EXCEPT ![n] = "outside"]
+    /\ adder' = [adder EXCEPT ![n] = b]
     /\ UNCHANGED <<now, pc, op, inside, running, checkout, dirty, want>>
-    /\ UNCHANGED <<res, top, given, held, ends, owner, landed, marked, taken, clobbered>>
-    /\ UNCHANGED <<stale, wrong>>
+    /\ UNCHANGED <<res, top, given, held, ends, owner, landed, mark, edited, confirmed, taken>>
+    /\ UNCHANGED <<clobbered, stale, wrong>>
+
+\* The operator confirms a row from before the mark (F-804): it names the
+\* number and a commit on the remote. The code checks that the commit added
+\* the number's file, the add the repair reads, and that the row is its
+\* holder's, not landed, with no mark; then the row's mark is that commit's
+\* blob. Whether the record is the holder's push no code can tell: a person
+\* reads it from the holder's act and the commit, so the step takes only a
+\* row whose record its holder added. With the guard removed, a commit that
+\* edited the file may be taken.
+Confirm(n, k) ==
+    /\ Legacy
+    /\ inside = {}
+    /\ n \in remote /\ owner[n] # "" /\ n \notin landed /\ mark[n] = ""
+    /\ k = "add" \/ (Break = "ConfirmEdit" /\ k = "edit" /\ n \in edited)
+    /\ adder[n] = owner[n]
+    /\ mark' = [mark EXCEPT ![n] = IF k = "add" THEN adder[n] ELSE "edit"]
+    /\ confirmed' = confirmed \cup {n}
+    /\ UNCHANGED <<now, pc, op, inside, running, checkout, dirty, want>>
+    /\ UNCHANGED <<remote, res, top, given, held, ends, owner, landed, adder, edited, outside>>
+    /\ UNCHANGED <<taken, clobbered, stale, wrong>>
 
 Next ==
     \/ Tick
@@ -416,7 +472,8 @@ Next ==
           \/ Enter(c) \/ Fetch(c) \/ Act(c) \/ End(c) \/ Unrecorded(c) \/ Fail(c)
           \/ Cut(c) \/ Orphan(c) \/ Leave(c)
     \/ \E r \in res : Expire(r)
-    \/ \E n \in 1..MaxNum : Outside(n)
+    \/ \E n \in 1..MaxNum, b \in Blobs : Outside(n, b)
+    \/ \E n \in 1..MaxNum, k \in {"add", "edit"} : Confirm(n, k)
 
 Spec == Init /\ [][Next]_vars
 
@@ -435,8 +492,10 @@ TypeOK ==
     /\ want \in [Callers -> SUBSET (1..MaxNum)]
     /\ owner \in [1..MaxNum -> Callers \cup {""}]
     /\ landed \subseteq 1..MaxNum
-    /\ marked \subseteq 1..MaxNum
-    /\ adder \in [1..MaxNum -> Callers \cup {"outside", ""}]
+    /\ mark \in [1..MaxNum -> Blobs \cup {""}]
+    /\ adder \in [1..MaxNum -> Blobs \cup {""}]
+    /\ edited \subseteq 1..MaxNum
+    /\ confirmed \subseteq 1..MaxNum
     /\ outside \subseteq 1..MaxNum
     /\ taken \subseteq 1..MaxNum
     /\ clobbered \subseteq 1..MaxNum
@@ -468,7 +527,8 @@ FreshNumbers == stale = {}
 EndsByLandOrDeadline == \A e \in ends : e.how = "land" \/ ~e.early
 
 \* A new record lands only with a number handed to its caller, and a
-\* holder's first land never writes over a record someone else put there.
+\* holder's first land never writes over a record someone else wrote: one
+\* whose bytes are not its own.
 NewIsOwn == taken = {}
 NoReplace == clobbered = {}
 LandsOwn == NewIsOwn /\ NoReplace
@@ -476,7 +536,11 @@ LandsOwn == NewIsOwn /\ NoReplace
 \* A land is refused only when it adds a number its caller may not land: a
 \* folder land of its caller's own numbers passes (F-612), and so does a
 \* holder's land of a record it pushed but did not record (F-804), so no
-\* holder is locked out of its own record.
+\* holder with a mark is locked out of its own record. A row from before the
+\* mark stays refused until a person confirms it.
 RefusesOnlyForeign == ~wrong
+
+\* A confirmed row is repaired: its holder's next land passes.
+ConfirmRepairs == \A n \in confirmed : Repaired(n)
 
 =============================================================================
