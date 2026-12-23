@@ -6,6 +6,9 @@ defmodule CodingAgentFramework.SessionsEffortTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -41,7 +44,7 @@ defmodule CodingAgentFramework.SessionsEffortTest do
 
     # A resume that names none, as `Mains`' and a move's do, runs at the start's effort.
     %{session_id: sid} = Table.get(ctx.table, "test", "m-high")
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-high")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-high", press: @press)
     assert {:ok, _} = Sessions.resume(ctx.sessions, "m-high", ctx.account, sid, high)
     assert %{status: "running", effort: "high"} = Table.get(ctx.table, "test", "m-high")
   end
@@ -134,7 +137,7 @@ defmodule CodingAgentFramework.SessionsEffortTest do
   # next launch's is read alone.
   defp stop(ctx, id) do
     turn_ended(ctx, id)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "e1")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "e1", press: @press)
     {:ok, _} = await(fn -> if Holder.state(ctx.holder, "e1") == {:ok, :absent}, do: {:ok, 1} end)
     File.rm!(Path.join([ctx.dir, "argv", id]))
   end

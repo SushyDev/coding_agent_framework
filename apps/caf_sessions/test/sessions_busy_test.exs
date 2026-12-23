@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -134,7 +137,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   test "a stop's late write owed at its deadline is dropped once the row moved on", ctx do
     {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, "deaf", ctx.account, launch(ctx, :at_start))
     assert {:ok, %{status: 0}} = kill(pid, "-STOP")
-    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "deaf") end)
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "deaf", press: @press) end)
     assert {:ok, _} = row_when(ctx, "deaf", &(&1.status == "stopping"))
     assert {:ok, _} = await(fn -> stopping(ctx, "deaf") end)
 

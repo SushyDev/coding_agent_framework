@@ -6,6 +6,9 @@ defmodule CodingAgentFramework.AgentsTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
 
   alias CodingAgentFramework.{Sessions, SessionsSetup, Store}
@@ -104,7 +107,7 @@ defmodule CodingAgentFramework.AgentsTest do
 
     # Its first line opens a turn, and a stop refuses a running turn: it waits for Stream's cue.
     turn_ended(ctx, id)
-    {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-fix")
+    {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-fix", press: @press)
     assert Agents.holds?(Agents.get(agents, "app-fix"))
     assert {:ok, :ended} = Sessions.ended(ctx.sessions, "app-fix")
     assert {:ok, :ended} = Sessions.ended(ctx.sessions, "app-fix")

@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.SessionsTrustTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Inlet, Registry, ScreenStandIn, Sessions}
@@ -70,7 +73,7 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     assert File.stat!(state_file(ctx.account)).mode |> Bitwise.band(0o777) == 0o600
 
     settled!(ctx, pid)
-    assert {:ok, :stopped} = Sessions.stop(sessions, "t1")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "t1", press: @press)
     assert {:ok, _} = Sessions.start(sessions, "t1", ctx.account, tree_launch(ctx, "unit/t1"))
     assert %{worktree: "reused; trusted already"} = row(ctx, "t1")
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
@@ -231,7 +234,7 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     refute File.exists?(lock(ctx.account))
 
     settled!(ctx, pid)
-    assert {:ok, :stopped} = Sessions.stop(sessions, "t11")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "t11", press: @press)
     assert {:ok, _} = Sessions.start(sessions, "t11", ctx.account, launch)
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
   end
@@ -282,7 +285,7 @@ defmodule CodingAgentFramework.SessionsTrustTest do
              Sessions.start(sessions, "t4", ctx.account, tree_launch(ctx, "unit/t4"))
 
     settled!(ctx, pid)
-    assert {:ok, :stopped} = Sessions.stop(sessions, "t4")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "t4", press: @press)
     refute Map.has_key?(read_state!(spare)["projects"], path)
 
     launch = tree_launch(ctx, "unit/t4")

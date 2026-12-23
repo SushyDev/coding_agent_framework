@@ -413,6 +413,7 @@ defmodule CodingAgentFramework.PromptsTest do
     project = Map.merge(project, %{env: %{}, branches: ~r/\Aunit\//, cap: 1})
 
     dopts = [host: "test", db: db, sessions_db: db, sessions: ctx.sessions, stream: ctx.stream]
+    dopts = [{:press, ctx.press} | dopts]
     dopts = dopts ++ [usage: usage, accounts: accounts, mailbox: ctx.mailbox, launch: []]
     dopts = dopts ++ [transcripts: start_supervised!(transcripts), projects: %{"app" => project}]
     delegates = start_supervised!({Delegates, dopts})
@@ -1243,7 +1244,7 @@ defmodule CodingAgentFramework.PromptsTest do
     Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
     assert_receive {:prompts, %{topic: "prompts", ids: ["dialog:alpha:" <> _ = dialog]}}
 
-    assert {:ok, _} = Sessions.stop(ctx.sessions, "alpha")
+    assert {:ok, _} = Sessions.stop(ctx.sessions, "alpha", press: @press)
     Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
     assert_receive {:prompts, %{topic: "prompts", ids: [^dialog]}}, 5_000
 

@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.SessionsTidyTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Programs, Scheduler, Sessions, SessionsSetup}
@@ -308,7 +311,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
 
   defp stopped!(ctx, name, branch) do
     assert {:ok, _} = Sessions.start(ctx.tidy, name, ctx.account, tree_launch(ctx, branch))
-    assert {:ok, :stopped} = Sessions.stop(ctx.tidy, name)
+    assert {:ok, :stopped} = Sessions.stop(ctx.tidy, name, press: @press)
     Path.join(ctx.root, name)
   end
 

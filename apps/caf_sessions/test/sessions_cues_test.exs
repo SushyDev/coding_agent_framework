@@ -6,6 +6,9 @@ defmodule CodingAgentFramework.SessionsCuesTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -20,7 +23,7 @@ defmodule CodingAgentFramework.SessionsCuesTest do
         :sys.suspend(ctx.sessions)
         for _ <- 1..20, do: cue(ctx, "registry:test:work")
         for _ <- 1..20, do: cue(ctx, "stream:test")
-        call = Task.async(fn -> Sessions.stop(ctx.sessions, "nobody") end)
+        call = Task.async(fn -> Sessions.stop(ctx.sessions, "nobody", press: @press) end)
         assert {:ok, _} = queued(ctx.sessions, 41)
         for _ <- 1..20, do: cue(ctx, "tmux:test:caf")
         for _ <- 1..20, do: cue(ctx, "registry:test:work")

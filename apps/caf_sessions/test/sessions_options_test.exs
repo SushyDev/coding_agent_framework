@@ -2,6 +2,9 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
   # An agent's own launch options through `Sessions`, read from what the held stand-in recorded.
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -33,7 +36,7 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     # The start's first line opens a turn, and a stop refuses a running turn: the stop waits
     # until `Stream` announces that line delivered and the turn ended (F-155's new-12).
     assert %{messages: %{^first => %{state: :delivered}}} = turn_ended(ctx, id)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "o1")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "o1", press: @press)
     {:ok, _} = await(fn -> if Holder.state(ctx.holder, "o1") == {:ok, :absent}, do: {:ok, 1} end)
     File.rm!(Path.join([ctx.dir, "argv", id]))
 

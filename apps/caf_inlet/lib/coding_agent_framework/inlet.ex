@@ -177,8 +177,9 @@ defmodule CodingAgentFramework.Inlet do
 
   @doc """
   This instance's press bound: `press_bound_at/2` of its own `see:` and its server's
-  `Tmux.bound/1`. `Sessions` asks it once, as it starts, so the reads and the bound come from
-  one number, the `Inlet`'s (F-245). This process answers it at once, outside the queue, so
+  `Tmux.bound/1`. No part asks it at run time: the tree computes the same number from the
+  options it starts this instance with and gives it to every caller of a press (F-828b). This
+  process answers it at once, outside the queue, so
   the ask never waits behind a press (F-249). Answers `{:ok, ms}`, or the call's refusal or
   unknown. Option `timeout:` (15 000 by default).
 

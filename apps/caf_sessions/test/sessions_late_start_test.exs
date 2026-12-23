@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
   The caller's deadline is checked again by the claim in `Acts`, and inside the row's own
   write, after it holds the lock. A claim taken in time before a late row is settled `failed`,
   reason `caller_gone`, and a settle that meets the busy store is owed, never left `claimed`.
-  After each, the next start of the same name goes through.
+  A row's write that meets the busy store in time settles its claim `failed` too, reason
+  `store_busy` (F-828b). After each, the next start of the same name goes through.
 
   `Acts` reads the test's clock, as `Sessions` does, and stands behind `GateActs`, which holds
   one claim for the test: before `Acts` reads it, or after it answered.
@@ -106,6 +107,27 @@ defmodule CodingAgentFramework.SessionsLateStartTest do
 
     assert {:ok, %{outcome: "failed", reason: why}} = await(settled, 20_000)
     assert why =~ "caller_gone"
+    assert %{owed: []} = :sys.get_state(ctx.sessions, 10_000)
+    assert {:ok, %{name: "late"}} = start_again(ctx)
+  end
+
+  # F-828b: the row's write meets the busy store, in time. It rolled back, so nothing was made:
+  # the claim is settled `failed`, reason `store_busy`, never left `claimed`.
+  test "a start whose row's write meets the busy store settles its claim, and a start goes after",
+       ctx do
+    GateActs.hold(ctx.gate, :after)
+    start = late_start(ctx)
+    assert_receive {:held, :claim, {:ok, act}}, scaled(20_000)
+
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    GateActs.go(ctx.gate)
+
+    assert {:unknown, :store_busy} = Task.await(start, scaled(30_000))
+    :ok = Store.let_go(held)
+    assert row(ctx) == nil
+
+    assert {:ok, %{status: "settled", outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
+    assert why =~ "store_busy"
     assert %{owed: []} = :sys.get_state(ctx.sessions, 10_000)
     assert {:ok, %{name: "late"}} = start_again(ctx)
   end

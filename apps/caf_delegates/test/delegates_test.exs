@@ -505,6 +505,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       db: db,
       sessions_db: db,
       sessions: ctx.sessions,
+      press: ctx.press,
       stream: ctx.stream,
       usage: usage,
       accounts: accounts,

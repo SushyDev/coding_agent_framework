@@ -4,6 +4,9 @@ defmodule CodingAgentFramework.SurfaceTest do
   # tree's own wiring.
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   doctest CodingAgentFramework.Config
   doctest CodingAgentFramework.Endpoint
 
@@ -1968,7 +1971,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {row.id, row.name, row.turn} == {listed.id, "app-unit-two", "working"}
 
     # Ended: stopped once idle, then ended for good.
-    {:ok, :stopped} = CodingAgentFramework.Sessions.stop(parts.sessions, "app-unit-one")
+    {:ok, :stopped} =
+      CodingAgentFramework.Sessions.stop(parts.sessions, "app-unit-one", press: @press)
+
     {:ok, :ended} = CodingAgentFramework.Sessions.ended(parts.sessions, "app-unit-one")
     one = Table.get(ctx.sessions, "ws", "app-unit-one")
 
@@ -2023,7 +2028,10 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     # The parent's end of the failed delegate: its process stopped, and its row done for good.
     assert {:ok, _} =
-             CodingAgentFramework.Sessions.stop(parts.sessions, "app-unit-one", force: true)
+             CodingAgentFramework.Sessions.stop(parts.sessions, "app-unit-one",
+               press: @press,
+               force: true
+             )
 
     free = fn -> Agents.free?(Table.get(ctx.sessions, "ws", "app-unit-one")) || nil end
     assert {:ok, _} = await(fn -> ok(free.()) end, 20_000)

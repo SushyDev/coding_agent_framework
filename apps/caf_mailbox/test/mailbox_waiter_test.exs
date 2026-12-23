@@ -29,6 +29,9 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Grants, Intake, Mailbox, Sessions, SessionsSetup}
@@ -390,7 +393,10 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     {:ok, plain} = Acts.claim(acts, "op", "main", "s0", "end")
     {:ok, act} = Acts.claim(acts, "op", "main", nil, "end", detail: %{force: true})
     GenServer.stop(m)
-    assert {:ok, :ended} = Sessions.end_main(ctx.waiting, "main", force: true, timeout: 10_000)
+
+    assert {:ok, :ended} =
+             Sessions.end_main(ctx.waiting, "main", press: @press, force: true, timeout: 10_000)
+
     {:ok, _} = Acts.answered(acts, act, {:ok, :ended})
     {:ok, _} = Acts.answered(acts, plain, {:refused, :not_held})
     assert %{status: "sending"} = Table.get(ctx.mtable, one)

@@ -257,9 +257,11 @@ defmodule CodingAgentFramework.Sessions do
   and `home:` (the host's `Stream` and the framework home, for delegates and worktrees),
   `reaper:` (the host's `Shell.Reaper`, for worktrees; `programs:` then names git and mkdir),
   `inlet:` (the host's `Inlet`, which reads an interactive start's pane and presses an answer
-  to its startup dialog; `programs:` names cat for an interactive start's prompt; a start asks
-  it its press bound once, `Inlet.press_bound/1`, which the `Inlet` answers outside its queue
-  (F-249), and stops `{:inlet, reason}` when it cannot read it, F-245), `dialog:`
+  to its startup dialog; `programs:` names cat for an interactive start's prompt), `press:`
+  (required with `inlet:`: the `timeout:` each of this process's presses passes the `Inlet`,
+  `Inlet.press_timeout/1` of `Inlet.press_bound_at/2` of the `Inlet`'s own `see:` and its tmux
+  server's bound, as the tree computes it for every caller of a press, F-828b; with an `Inlet`
+  and no `press:` the start stops `{:bad, :press}`), `dialog:`
   (the app's callback for a startup dialog, `fn kind, options -> {:answer, label} | :ask end`,
   by default `Sessions.Dialog.ask/2`: ask a person), `look:` (ms between reads of a pane that
   waits on a person, and of each running interactive row's for a menu, default 5 000),
@@ -302,29 +304,17 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   The bound of a call that waits on one press (`answer_dialog/5`, `answer_menu/5`,
-  `press_limit/3`), from the `timeout:` the press goes with (`Inlet.press_timeout/1` of
-  `Inlet.press_bound/1`, F-249): that timeout, and a margin of 5 000 for this process's calls
-  ahead of it and its reply (F-245). Pure.
+  `press_limit/3`, and a stop's exit press), from the `timeout:` the press goes with
+  (`Inlet.press_timeout/1` of `Inlet.press_bound_at/2`, F-249): that timeout, and a margin of
+  5 000 for this process's calls ahead of it and its reply (F-245). Each caller holds the
+  `timeout:` as `press:`, the tree's, and asks this process nothing first (F-828, F-828b).
+  Pure.
 
       iex> CodingAgentFramework.Sessions.press_wait(88_560)
       93560
   """
   @spec press_wait(pos_integer) :: pos_integer
   def press_wait(press) when is_integer(press) and press > 0, do: press + @read
-
-  @doc """
-  This instance's `press_wait/1`, of the press bound its `Inlet` answered as it started; with no
-  `Inlet` no press goes, and a call waits as a read does (5 000). A stop and a main session's end
-  ask it first, so their bound is the instance's (F-245); a dialog's, a menu's and a limit's
-  press take the bound from their caller's `press:` instead, asking nothing first (F-828).
-  Answers `{:ok, ms}`, or the call's refusal or unknown. Option `:timeout` (ms, default 5 000).
-
-      Sessions.press_call(sessions)
-      #=> {:ok, 93560}
-  """
-  @spec press_call(GenServer.server(), keyword) :: outcome(pos_integer)
-  def press_call(sessions, opts \\ []),
-    do: call(sessions, :press_call, Keyword.get(opts, :timeout, @read))
 
   # F-828: a call that waits on a press, under the press bound its caller holds (`press:`, the
   # tree's, `Inlet.press_timeout/1` of `Inlet.press_bound_at/2`), never asked of this process
@@ -390,7 +380,7 @@ defmodule CodingAgentFramework.Sessions do
 
   A busy store (F-469, F-790) gives two answers, and they mean different things.
   `{:unknown, :store_busy}` means the start wrote no row and made no process, and the caller
-  may call again. `{:unknown, :deadline}` means the start wrote its row and the deadline came
+  may call again; its act in `Acts` is settled `failed`, reason `store_busy`. `{:unknown, :deadline}` means the start wrote its row and the deadline came
   while a later write was owed: a process may run. The row stays `starting` until a settle
   decides it, so a caller reads the row and never calls again (F-818, `StartQueue.tla`'s
   late Take).
@@ -499,7 +489,12 @@ defmodule CodingAgentFramework.Sessions do
   wait by it too, whatever `:timeout` and `within:` allow. The `Mover` passes it, since it
   gives up a move whose stop answered unknown while the row still runs.
 
-      Sessions.stop(sessions, "main")
+  `press:` (required, F-828b) is the exit press's `timeout:`, the tree's, as `answer_dialog/5`
+  takes it: the call waits `stop_bound/2` of the stop's steps and its `press_wait/1`, and asks
+  this process nothing first, so a busy `Sessions` never makes a first call time out. A stop
+  with no `press:` is refused `{:bad, :press}`, with nothing written.
+
+      Sessions.stop(sessions, "main", press: 71_040)
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
   """
@@ -525,10 +520,11 @@ defmodule CodingAgentFramework.Sessions do
   owns ends with it (`Sessions.Agents.ended?/1`). Answers `{:ok, :ended}` (also for a row
   already ended); refused `:no_session`, `{:not_main, kind}`, `{:moving, phase}`, `{:not_free,
   status}`, or a stop's refusal; or the stop's unknown, which leaves the row `stopping` as
-  `stop/3` does: a later call ends it once it is free. Options: `:timeout`, and `force: true`,
-  whose stop does not wait for the rows to it (`stop/3`, F-170).
+  `stop/3` does: a later call ends it once it is free. Options: `press:` (required, as
+  `stop/3` takes it), `:timeout`, and `force: true`, whose stop does not wait for the rows to it
+  (`stop/3`, F-170).
 
-      Sessions.end_main(sessions, "app-epic")
+      Sessions.end_main(sessions, "app-epic", press: 71_040)
       #=> {:ok, :ended}
       #=> {:refused, {:delegates, ["app-epic-api"]}}
   """
@@ -1110,18 +1106,21 @@ defmodule CodingAgentFramework.Sessions do
   def stop_bound(steps, press_wait) when steps > 0 and press_wait > 0, do: steps + press_wait
 
   # A stop's call (F-248): `:timeout` is the stop's own steps (default 30 s); a row on a dialog
-  # adds its exit press's wait, which this asks first (`press_call/2`) and the server adds to
-  # the row's deadline. `:within` (ms from the call's arrival, on this `Sessions`' `clock:`) is
-  # a caller's own deadline, which wins: a press it cuts answers `{:unknown, {:cut,
-  # :end_press}}`. The call waits the derived bound and the slack, so the caller never exits
-  # on the stop.
+  # adds its exit press's wait, from the caller's `press:` (F-828b: asked of this process
+  # first, a busy `Sessions` made that ask the call that timed out), and the server adds its
+  # own `press:`, the same tree's, to the row's deadline. `:within` (ms from the call's arrival,
+  # on this `Sessions`' `clock:`) is a caller's own deadline, which wins: a press it cuts answers
+  # `{:unknown, {:cut, :end_press}}`. The call waits the derived bound and the slack, so the
+  # caller never exits on the stop.
   defp stop_request(sessions, request, opts) do
-    steps = Keyword.get(opts, :timeout, @timeout)
+    case Keyword.get(opts, :press) do
+      press when is_integer(press) and press > 0 ->
+        steps = Keyword.get(opts, :timeout, @timeout)
+        message = Tuple.insert_at(request, tuple_size(request), Keyword.get(opts, :within))
+        call(sessions, {message, steps}, stop_bound(steps, press_wait(press)) + @slack)
 
-    with {:ok, press} <- press_call(sessions) do
-      within = Keyword.get(opts, :within)
-      message = Tuple.insert_at(request, tuple_size(request), within)
-      call(sessions, {message, steps}, stop_bound(steps, press) + @slack)
+      _ ->
+        {:refused, {:bad, :press}}
     end
   end
 
@@ -1156,6 +1155,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, procs} <- Holder.Process.new(programs, holder),
          {:ok, ps} <- Programs.take(programs, [:env, :ps, :tail]),
          {:ok, waiter} <- waiter(programs, Keyword.get(opts, :waiter)),
+         {:ok, press} <- press_option(Keyword.get(opts, :inlet), Keyword.get(opts, :press)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       state = %{
         host: host,
@@ -1183,9 +1183,8 @@ defmodule CodingAgentFramework.Sessions do
         prompt_max: ClaudeCLI.prompt_max(Programs.os(programs)),
         inlet: Keyword.get(opts, :inlet),
         dialog: Keyword.get(opts, :dialog, &Dialog.ask/2),
-        # The `Inlet`'s own press bound, which each press passes it: its `see:` is set there
-        # alone (F-245). Nil with no `Inlet`, and until it is asked, after the start.
-        press: nil,
+        # The `timeout:` each press passes the `Inlet`, the tree's (F-828b). Nil with no `Inlet`.
+        press: press,
         look: Keyword.get(opts, :look, 5_000),
         looking: false,
         # What cues named and a busy store kept from its settle (F-795).
@@ -1225,25 +1224,20 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # Asked of the `Inlet` once: it owns the `see:` its bound comes from.
-  defp press_bound(nil), do: {:ok, nil}
+  # F-828b: the press bound comes from the tree, which computes it for every caller of a press
+  # from the `Inlet`'s own options. Asked of the `Inlet` as this process started, a slow `Inlet`
+  # stopped `Sessions`.
+  defp press_option(nil, _press), do: {:ok, nil}
 
-  defp press_bound(inlet) do
-    case Inlet.press_bound(inlet) do
-      {:ok, bound} -> {:ok, [timeout: Inlet.press_timeout(bound)]}
-      failed -> {:refused, {:inlet, failed}}
-    end
-  end
+  defp press_option(_inlet, press) when is_integer(press) and press > 0,
+    do: {:ok, [timeout: press]}
 
-  # The `Inlet`'s bound is asked after the start (F-739, "A start waits on nothing"), before any
-  # message is read. A failed ask stops this process, which its supervisor restarts.
+  defp press_option(_inlet, _press), do: {:refused, {:bad, :press}}
+
+  # The rows a previous life left are read after the start (F-739, "A start waits on nothing"),
+  # before any message is read.
   @impl true
-  def handle_continue(:adopt, state) do
-    case press_bound(state.inlet) do
-      {:ok, press} -> adopt(%{state | press: press})
-      {:refused, reason} -> {:stop, reason, state}
-    end
-  end
+  def handle_continue(:adopt, state), do: adopt(state)
 
   defp adopt(state) do
     # A start this process's last life claimed and never answered: its call ended with it. Asked
@@ -1314,8 +1308,9 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # A call that meets a busy store answers `{:unknown, :store_busy}` (F-469). A start's own
-  # first write is its row, so the acts claim and the files it wrote before stay; once its
-  # process is held, a busy write no longer ends the call (`hold_and_view/3`).
+  # first write is its row: the files it wrote before stay, and its claim is settled
+  # (`written/4`); once its process is held, a busy write no longer ends the call
+  # (`hold_and_view/3`).
   @impl true
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
@@ -1392,6 +1387,7 @@ defmodule CodingAgentFramework.Sessions do
       end
     else
       {:late, state} -> {:reply, {:refused, :caller_gone}, state}
+      {:busy, state} -> {:reply, {:unknown, :store_busy}, state}
       failed -> {:reply, failed, state}
     end
   end
@@ -1404,9 +1400,6 @@ defmodule CodingAgentFramework.Sessions do
       refused -> {:reply, refused, state}
     end
   end
-
-  defp handle_request(:press_call, _from, state),
-    do: {:reply, {:ok, press_allowance(state)}, state}
 
   defp handle_request({:sweep, names}, _from, state) do
     with true <- state.uses != nil or {:refused, :no_uses},
@@ -1992,7 +1985,7 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # What a press waits, as `press_call/2` answers it.
+  # What this process's own press waits, from its `press:`; with no `Inlet` no press goes.
   defp press_allowance(%{press: [timeout: timeout]}), do: press_wait(timeout)
   defp press_allowance(_state), do: @read
 
@@ -2160,6 +2153,9 @@ defmodule CodingAgentFramework.Sessions do
   # start's claim is settled `failed`, reason `caller_gone`, before the caller is answered; one
   # that meets the busy store is owed (`answer_act/3`), never left `claimed`. Every step before
   # the row that leaves something behind is made again by the next start (the F-829 build note).
+  # F-828b: a row's write that meets the busy store rolled back, so the start made nothing, and
+  # its claim is settled `failed`, reason `store_busy`, by the same owed settle; left `claimed`,
+  # it stayed open until a restart cut it. The caller reads `store_busy` and may call again.
   defp written(state, row, act, by) do
     case Table.starting(state.db, row, by, state.clock) do
       {:ok, id} ->
@@ -2169,6 +2165,10 @@ defmodule CodingAgentFramework.Sessions do
         Logger.debug("a start of #{row.name} past its caller's deadline at its row: not written")
         {:late, if(act, do: answer_act(state, act, gone), else: state)}
     end
+  rescue
+    Store.Busy ->
+      Logger.debug("a start of #{row.name} met the busy store at its row: not written")
+      {:busy, if(act, do: answer_act(state, act, {:refused, :store_busy}), else: state)}
   end
 
   # A start's or a resume's row in `Acts`, written before the agent row, with no state to claim:

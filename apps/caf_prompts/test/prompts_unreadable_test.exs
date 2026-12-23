@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Grants, Inlet, Intake, Mailbox, Prompts, ScreenStandIn}
@@ -253,7 +256,7 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     def handle_call(:end_wait, _from, sessions), do: {:reply, {:ok, 30_000}, sessions}
 
     def handle_call({:end_main, name, _force, _bound}, _from, sessions),
-      do: {:reply, Sessions.end_main(sessions, name), sessions}
+      do: {:reply, Sessions.end_main(sessions, name, press: @press), sessions}
   end
 
   defmodule Delegates do

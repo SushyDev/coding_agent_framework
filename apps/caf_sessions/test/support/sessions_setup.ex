@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.SessionsSetup do
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, ClaudeStandIn, HeadlessStandIn, Holder, Registry}
-  alias CodingAgentFramework.{Sessions, Shell, Stream, Tmux}
+  alias CodingAgentFramework.{Inlet, Sessions, Shell, Stream, Tmux}
   alias CodingAgentFramework.Sessions.{Table, Turn}
   alias CodingAgentFramework.Stream.Fold
   alias CodingAgentFramework.Tmux.CLI
@@ -75,7 +75,9 @@ defmodule CodingAgentFramework.SessionsSetup do
       db: db,
       notify: &send(me, {:cue, &1}),
       poll: 50,
-      clock: fn -> Agent.get(clock, & &1) end
+      clock: fn -> Agent.get(clock, & &1) end,
+      # The tree's press bound, for an `Inlet` on this server at the tests' `see:` (F-828b).
+      press: press(scaled(2_000), server)
     ]
 
     {:ok, table} = Table.open(db)
@@ -89,12 +91,23 @@ defmodule CodingAgentFramework.SessionsSetup do
      holder: holder,
      table: table,
      opts: opts,
+     press: opts[:press],
      clock: clock,
      open: open,
      registry: registry,
      stream: stream,
      sessions: start_supervised!(Supervisor.child_spec({Sessions, opts}, restart: :temporary))}
   end
+
+  @doc """
+  The press's `timeout:` the tree gives every caller of a press (F-828b), for an `Inlet` whose
+  `see:` is `see` on tmux server `server`: `Inlet.press_timeout/1` of `Inlet.press_bound_at/2`.
+  This setup's `opts` and `press` hold it for `see` `scaled(2_000)`; a test whose `Inlet` reads
+  longer passes its own.
+
+      Keyword.put(ctx.opts, :press, SessionsSetup.press(10_000, ctx.server))
+  """
+  def press(see, server), do: Inlet.press_timeout(Inlet.press_bound_at(see, Tmux.bound(server)))
 
   @doc """
   Starts session `name` by `Sessions.start/4` on `ctx.account`, for a test that waits on the

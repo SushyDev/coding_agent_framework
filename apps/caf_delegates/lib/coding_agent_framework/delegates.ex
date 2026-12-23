@@ -282,6 +282,8 @@ defmodule CodingAgentFramework.Delegates do
   that ask: granted at once or later, the seat is held and the row goes in; refused, the seat
   stays free, the row waits, and its parent is told once. The ask waits in the queue like a
   start's, with no caller to answer.
+  `press:` is the exit press's `timeout:` each stop of a delegate passes `Sessions.stop/3`, the
+  tree's (F-828b); a stop with none is refused `{:bad, :press}`.
   With `registry:` (the host's `Registry`), it starts interactive delegates, whose turn's end
   it reads from their session files. With `inlet:` (the host's `Inlet`), `intake:` (the host's
   `Intake`) and `intake_db:` (its file), a parent's fixes reach an interactive delegate as they
@@ -791,6 +793,7 @@ defmodule CodingAgentFramework.Delegates do
           # An interactive delegate's fixes: Escape through the Inlet, and its held
           # PermissionRequests answered through Intake (F-137's new-3).
           inlet: Keyword.get(opts, :inlet),
+          press: Keyword.get(opts, :press),
           intake: intake,
           pending: %{},
           # An interactive delegate's marked lines found: {session id, uuid} to its byte offset.
@@ -3460,7 +3463,7 @@ defmodule CodingAgentFramework.Delegates do
       Task.start(fn ->
         {answer, asked} =
           case Mailbox.open_to(s.mailbox, row.name, timeout: @step) do
-            {:ok, []} -> {Sessions.stop(s.sessions, row.name, timeout: @call), true}
+            {:ok, []} -> {Sessions.stop(s.sessions, row.name, stop_opts(s)), true}
             {:ok, ids} -> {{:refused, {:open, ids}}, false}
             other -> {other, false}
           end
@@ -4120,7 +4123,7 @@ defmodule CodingAgentFramework.Delegates do
       me = self()
 
       Task.start(fn ->
-        reply = Sessions.stop(s.sessions, row.name, timeout: @call, force: force)
+        reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s))
         GenServer.reply(from, stopped(reply, said))
         # The process is gone once Sessions answers: the row is read again for its end.
         GenServer.cast(me, :cue)
@@ -4224,11 +4227,14 @@ defmodule CodingAgentFramework.Delegates do
   # answer, or the settle of its agent row, makes the row refused. This process does not wait.
   defp stop_starting(s, row, from) do
     Task.start(fn ->
-      GenServer.reply(from, Sessions.stop(s.sessions, row.name, timeout: @call))
+      GenServer.reply(from, Sessions.stop(s.sessions, row.name, stop_opts(s)))
     end)
 
     {:noreply, s}
   end
+
+  # F-828b: a stop's bound is its steps and the exit press's, the tree's `press:`.
+  defp stop_opts(s), do: [timeout: @call, press: s.press]
 
   defp row_session(s, row), do: agent(s, row).session_id
 

@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Inlet, ScreenStandIn, Screen, Sessions, SessionsSetup, Tmux}
@@ -64,7 +67,7 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     sessions = sessions(ctx)
     pid = start(ctx, sessions)
 
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press, for: :refresh)
     refute alive?(pid)
     assert status(ctx) == "stopped"
   end
@@ -76,7 +79,9 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     assert {:ok, :sent} = Tmux.write(ctx.server, pane(ctx), "alpha", {:text, "draft"})
     {:ok, _} = screen(ctx, &match?(%{box: {:text, "draft"}}, &1))
 
-    assert {:refused, {:box, {:text, "draft"}}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert {:refused, {:box, {:text, "draft"}}} =
+             Sessions.stop(sessions, "alpha", press: @press, for: :refresh)
+
     assert alive?(pid)
     assert status(ctx) == "running"
     # The draft is the person's: the stop leaves it in the box.
@@ -90,7 +95,11 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     pid = start(ctx, sessions)
     Agent.update(ctx.open, &Map.put(&1, {"alpha", :sending}, [7]))
 
-    task = Task.async(fn -> Sessions.stop(sessions, "alpha", for: :refresh, timeout: 600_000) end)
+    task =
+      Task.async(fn ->
+        Sessions.stop(sessions, "alpha", press: @press, for: :refresh, timeout: 600_000)
+      end)
+
     assert {:refused, {:sending, [7]}} = Task.await(task, scaled(10_000))
     assert alive?(pid)
     assert status(ctx) == "running"
@@ -112,7 +121,9 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     assert {:ok, %{pid: pid}} =
              Sessions.start(sessions, "alpha", ctx.account, on_screen(ctx, :running))
 
-    assert {:refused, {:not_idle, "busy"}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert {:refused, {:not_idle, "busy"}} =
+             Sessions.stop(sessions, "alpha", press: @press, for: :refresh)
+
     assert alive?(pid)
     assert status(ctx) == "running"
   end
@@ -124,7 +135,9 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     assert {:ok, %{pid: pid}} =
              Sessions.start(sessions, "alpha", ctx.account, on_screen(ctx, :ask))
 
-    assert {:refused, {:not_idle, "waiting"}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert {:refused, {:not_idle, "waiting"}} =
+             Sessions.stop(sessions, "alpha", press: @press, for: :refresh)
+
     assert alive?(pid)
     assert status(ctx) == "running"
   end
@@ -139,7 +152,9 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     File.write!(file <> ".tmp", JSON.encode!(%{json | "status" => "shell"}))
     File.rename!(file <> ".tmp", file)
 
-    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert {:refused, {:not_idle, "shell"}} =
+             Sessions.stop(sessions, "alpha", press: @press, for: :refresh)
+
     assert alive?(pid)
     assert status(ctx) == "running"
   end
@@ -169,7 +184,9 @@ defmodule CodingAgentFramework.SessionsRefreshStopTest do
     assert {:ok, %{pid: pid}} = Sessions.start(sessions, "alpha", ctx.account, ctx.launch)
     {:ok, _} = screen(ctx, &match?(%{state: :idle, box: :empty}, &1))
 
-    assert {:refused, {:unread, :no_inlet}} = Sessions.stop(sessions, "alpha", for: :refresh)
+    assert {:refused, {:unread, :no_inlet}} =
+             Sessions.stop(sessions, "alpha", press: @press, for: :refresh)
+
     assert alive?(pid)
     assert status(ctx) == "running"
   end

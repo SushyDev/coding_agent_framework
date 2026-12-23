@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.MailboxGoneTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Grants, HeadlessStandIn, Mailbox, Sessions, SessionsSetup, Stream}
@@ -88,7 +91,7 @@ defmodule CodingAgentFramework.MailboxGoneTest do
     assert {:ok, {:queued, held}} = Mailbox.message(ctx.mailbox, "main", "d1", "rebase")
 
     # The stop ends its process; its agent row is stopped, not ended.
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press)
     assert %{status: "stopped"} = Sessions.Table.get(ctx.table, "test", "d1")
 
     assert {:refused, {:ended, said}} = Mailbox.message(ctx.mailbox, "main", "d1", "later")

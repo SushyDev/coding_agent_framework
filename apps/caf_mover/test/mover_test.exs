@@ -121,6 +121,9 @@ defmodule CodingAgentFramework.MoverTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   # A refused stop and a move that goes back are logged; the rows say the same.
   @moduletag :capture_log
 
@@ -1106,7 +1109,7 @@ defmodule CodingAgentFramework.MoverTest do
     refute alive?(main.pid)
 
     # Its move cleared, the session is the operator's again: stopped, then resumed at home.
-    assert {:ok, _} = Sessions.stop(ctx.sessions, "main")
+    assert {:ok, _} = Sessions.stop(ctx.sessions, "main", press: @press)
     {:ok, work} = Accounts.ready(ctx.accounts, "work")
 
     assert {:ok, _} =

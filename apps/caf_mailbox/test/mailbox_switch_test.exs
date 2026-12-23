@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
@@ -204,7 +207,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
 
     assert {:refused, :headless} = Mailbox.set_model(m, "d1", "sonnet")
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main", press: @press)
     assert {:refused, :ended} = Mailbox.set_effort(m, "main", "high")
     assert ScreenStandIn.submitted(ctx.dir) == []
   end

@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -63,7 +66,7 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
     read(ctx)
     assert %{effort: "max", effort_source: "status_line"} = row(ctx, "m-res")
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-res")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-res", press: @press)
     assert {:ok, _} = Sessions.resume(ctx.sessions, "m-res", ctx.account, sid, launch)
     assert %{status: "running", effort: "max", effort_source: "launch"} = row(ctx, "m-res")
   end
@@ -103,7 +106,7 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Sessions.cue(ctx.sessions, cue)
-      assert {:ok, _} = Sessions.press_call(ctx.sessions)
+      assert %{} = :sys.get_state(ctx.sessions, 10_000)
       assert %{effort: "max", effort_source: "status_line"} = row(ctx, "m-busy")
       assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(ctx.sessions)
     end
@@ -132,7 +135,7 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
   defp read(ctx) do
     assert {:ok, _} = Registry.read(ctx.registry)
     Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
-    assert {:ok, _} = Sessions.press_call(ctx.sessions)
+    assert %{} = :sys.get_state(ctx.sessions, 10_000)
   end
 
   defp row(ctx, name), do: Table.get(ctx.table, "test", name)

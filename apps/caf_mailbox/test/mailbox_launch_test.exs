@@ -318,7 +318,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
       {sid1, path1} = delivered(ctx, m, "The first.")
       pad = %{"type" => "summary", "summary" => String.duplicate("x", 4_000)}
       File.write!(path1, List.duplicate([JSON.encode!(pad), "\n"], 50), [:append])
-      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main")
+      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main", press: @press)
 
       {:ok, {:queued, two}} = Mailbox.message(m, "d1", "main", "The second.")
       deadline = System.os_time(:millisecond) + 30_000

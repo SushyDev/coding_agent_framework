@@ -97,7 +97,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
            "lib" => %{project | name: "lib"},
            "slow" => slow,
            "broken" => broken
-         }}
+         },
+         press: ctx.press}
       )
 
     sources = [
