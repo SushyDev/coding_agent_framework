@@ -542,14 +542,18 @@ Next ==
     \/ ActKeys \/ ActEnter \/ ReconnectRefused
     \/ \E c \in Calls : CallOpens(c) \/ CallAnswered(c)
 
+\* A step of Before's as Next takes it, the calls left as they are: a fairness condition names
+\* every variable a step leaves unchanged, or TLC cannot check it.
+Kept(A) == A /\ UNCHANGED callVars
+
 Fairness ==
-    /\ \A m \in Msgs : /\ WF_vars(Hand(m)) /\ WF_vars(Wakes(m))
-                       /\ WF_vars(TypedKeys(m)) /\ WF_vars(TypedEnter(m))
-    /\ WF_vars(TurnEnds) /\ WF_vars(Draw) /\ WF_vars(Read)
-    /\ WF_vars(ActKeys) /\ WF_vars(ActEnter) /\ WF_vars(ReloadBound)
+    /\ \A m \in Msgs : /\ WF_vars(Kept(Hand(m))) /\ WF_vars(Kept(Wakes(m)))
+                       /\ WF_vars(Kept(TypedKeys(m))) /\ WF_vars(Kept(TypedEnter(m)))
+    /\ WF_vars(Kept(TurnEnds)) /\ WF_vars(Kept(Draw)) /\ WF_vars(Kept(Read))
+    /\ WF_vars(ActKeys) /\ WF_vars(ActEnter) /\ WF_vars(Kept(ReloadBound))
     /\ WF_vars(ReconnectRefused)
-    /\ WF_vars(SwitchPass) /\ WF_vars(SwitchKeys) /\ WF_vars(SwitchEnter)
-    /\ WF_vars(Confirm) /\ WF_vars(SwitchBusy) /\ WF_vars(ReadBound)
+    /\ WF_vars(Kept(SwitchPass)) /\ WF_vars(Kept(SwitchKeys)) /\ WF_vars(Kept(SwitchEnter))
+    /\ WF_vars(Kept(Confirm)) /\ WF_vars(Kept(SwitchBusy)) /\ WF_vars(Kept(ReadBound))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
