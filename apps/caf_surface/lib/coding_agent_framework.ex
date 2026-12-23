@@ -31,8 +31,9 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`, `services`, `runs_drain`,
-  `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …, `intake_drain`, `intake_http`.
+  `reconnects`, `feed_agents`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`,
+  `services`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
+  `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
   with each reading part's own declaration (`reads/0`) and the topics each writing part
@@ -133,7 +134,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.{Tmux, TmuxSampler, UnitGit}
   alias CodingAgentFramework.{Own, TestDbs, Tracker}
   alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, TurnCosts, Usable, Usage}
-  alias CodingAgentFramework.{Config, Endpoint, Ends}
+  alias CodingAgentFramework.{Config, Endpoint, Ends, Reconnects}
 
   require Logger
 
@@ -1424,7 +1425,8 @@ defmodule CodingAgentFramework do
       refusals: Refusals.reads(),
       ends: Ends.reads(),
       records: Records.reads(),
-      handover: Handover.reads()
+      handover: Handover.reads(),
+      reconnects: Reconnects.reads()
     ]
   end
 
@@ -2557,8 +2559,9 @@ defmodule CodingAgentFramework do
            {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
          end},
         # An agent's pane as an app's open chat watches it (F-750). Its restart restarts only the
-        # handover queue, which reads its own table again, and the feed; the agent rows give the
-        # release its running session started with, on its own connection (F-768).
+        # handover queue, which reads its own table again, the feed, and `Reconnects`, whose new
+        # start tries each live agent once more; the agent rows give the release its running
+        # session started with, on its own connection (F-768).
         {:pane_watch,
          fn _ ->
            {PaneWatch,
@@ -2569,17 +2572,44 @@ defmodule CodingAgentFramework do
       ] ++
       handover(c, w, notify) ++
       [
-        # Last, so its restart, a new file's included, restarts no other part. It comes after
-        # `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the feed reads
-        # the whole table when it starts (F-755b).
+        # Next to last, so its restart, a new file's included, restarts only `Reconnects`. It
+        # comes after `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the
+        # feed reads the whole table when it starts (F-755b).
         {:feed_agents,
          fn _ ->
            {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
          end}
-      ]
+      ] ++ [reconnects(w, host, every)]
   end
 
-  # F-788: the handover queue, next to last, so its end restarts only the feed. With no
+  # F-720b: last in the tree, after the listener and the feed. A start of `mcp_http` so starts
+  # it again, which is what makes every live interactive agent due, and its own end restarts no
+  # other part. A restart of the feed starts it again too. Its tries are its own processes, so
+  # its start holds up no part.
+  defp reconnects(w, host, every) do
+    {:reconnects,
+     fn pid ->
+       mailbox = pid.(:mailbox)
+
+       {Reconnects,
+        live: fn -> live_interactive(w.agents) end,
+        reconnect: &Mailbox.reconnect_mcp(mailbox, &1, :all),
+        acts: pid.(:acts),
+        actor: "reconnects:#{host}",
+        interval: every}
+     end}
+  end
+
+  # The agents whose session runs Claude Code on a screen, so `/mcp reconnect` can be typed.
+  defp live_interactive(agents) do
+    for row <- Sessions.Agents.rows(agents),
+        Sessions.Agents.active?(row),
+        Sessions.Agents.running?(row),
+        not Sessions.Agents.headless?(row),
+        do: row.name
+  end
+
+  # F-788: the handover queue, so its end restarts only the feed and `Reconnects`. With no
   # `handover` in the config there is none. Its rows are its own table's in the home's file.
   defp handover(%Config{handover: nil}, _w, _notify), do: []
 
