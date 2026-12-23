@@ -45,12 +45,15 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
   # set (`set/2`) the ones its rows answer, as a real read refreshes them; the last set stays.
   # Until the test sets any, there is no session file, so no turn reads ended. Each read of the
   # rows is told to the test too. `refresh/1` is the read the real `Registry` makes on its own
-  # before its `registry` cue.
+  # before its `registry` cue. `fail_rows/2` makes the next read of the rows answer what it is
+  # given, once, as a call that timed out answers.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
 
   def set(registry, reads), do: GenServer.call(registry, {:set, reads})
+
+  def fail_rows(registry, answer), do: GenServer.call(registry, {:fail_rows, answer})
 
   def refresh(registry) do
     {:ok, _} = GenServer.call(registry, :read)
@@ -58,10 +61,11 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
   end
 
   @impl true
-  def init(test), do: {:ok, %{test: test, files: [], next: []}}
+  def init(test), do: {:ok, %{test: test, files: [], next: [], fail: nil}}
 
   @impl true
   def handle_call({:set, reads}, _from, s), do: {:reply, :ok, %{s | next: reads}}
+  def handle_call({:fail_rows, answer}, _from, s), do: {:reply, :ok, %{s | fail: answer}}
 
   def handle_call(:read, _from, s) do
     send(s.test, :registry_read)
@@ -71,7 +75,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
 
   def handle_call({:rows, _account}, _from, s) do
     send(s.test, :registry_rows)
-    {:reply, {:ok, %{rows: s.files}}, s}
+    answer = s.fail || {:ok, %{rows: s.files}}
+    {:reply, answer, %{s | fail: nil}}
   end
 end
 
@@ -482,6 +487,53 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert open_now(c.mt) == before
   end
 
+  # F-840: a look that decided nothing for lack of an answer. No cue comes after it here, and
+  # none may in the field: the Registry cues only when its rows change. The `:pass` timer's
+  # pass looks again, and the row is typed.
+  test "a look whose waiter? answered unknown is looked at again by the timer" do
+    registry = start_supervised!({Registry, self()})
+    inlet = start_supervised!({Inlet, self()})
+    intake = start_supervised!({Intake, {self(), {:unknown, :test}}})
+    c = start([[]], registry: registry, inlet: inlet, intake: intake)
+    :ok = Registry.set(registry, [[%{pid: 4_000_001, alive: :live, status: "idle"}]])
+    :ok = Registry.refresh(registry)
+
+    pass(c.mailbox)
+    refute_received {:turn_checked, _}
+    assert is_reference(:sys.get_state(c.mailbox).pass_timer)
+
+    :ok = Intake.answer(intake, {:ok, false})
+    assert_receive {:turn_checked, :ok}, scaled(10_000)
+  end
+
+  test "a look whose registry rows' read timed out is looked at again by the timer" do
+    registry = start_supervised!({Registry, self()})
+    inlet = start_supervised!({Inlet, self()})
+    c = start([[]], registry: registry, inlet: inlet)
+    :ok = Registry.set(registry, [[%{pid: 4_000_001, alive: :live, status: "idle"}]])
+    :ok = Registry.refresh(registry)
+    :ok = Registry.fail_rows(registry, {:unknown, {:timeout, @step}})
+
+    pass(c.mailbox)
+    refute_received {:turn_checked, _}
+    assert is_reference(:sys.get_state(c.mailbox).pass_timer)
+
+    assert_receive {:turn_checked, :ok}, scaled(10_000)
+  end
+
+  # A turn running is an answer: its end cues, and no timer is asked for.
+  test "a look that reads the turn running asks no timer" do
+    registry = start_supervised!({Registry, self()})
+    inlet = start_supervised!({Inlet, self()})
+    c = start([[]], registry: registry, inlet: inlet)
+    :ok = Registry.set(registry, [[%{pid: 4_000_001, alive: :live, status: "busy"}]])
+    :ok = Registry.refresh(registry)
+
+    pass(c.mailbox)
+    refute_received {:turn_checked, _}
+    assert :sys.get_state(c.mailbox).pass_timer == nil
+  end
+
   test "a registry cue alone moves a row once its busy addressee's session file reads idle" do
     registry = start_supervised!({Registry, self()})
     inlet = start_supervised!({Inlet, self()})
@@ -500,9 +552,10 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     flush_reads()
     pass(c.mailbox, "registry:test:work")
 
-    assert_receive {:turn_checked, :ok}, scaled(10_000)
-    # The pass read the stored rows; the one read of the registry was the hand-on's own.
-    assert flush_reads() == 1
+    # The pass read the stored rows; the one read of the registry before the hand-on's check
+    # was the hand-on's own. That hand-on's refusal starts the next pass at once, which reads
+    # again after the check, so those reads are not counted.
+    assert reads_before_check() == 1
   end
 
   test "registry cues during a pass cost one more pass, which reads after the last" do
@@ -646,6 +699,17 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   end
 
   defp flush_reads, do: flush(:registry_read)
+
+  # The registry reads told before the first `{:turn_checked, :ok}`, in the order they came:
+  # the Inlet's check reads in the Inlet's step, so its read is told before its answer.
+  defp reads_before_check(n \\ 0) do
+    receive do
+      :registry_read -> reads_before_check(n + 1)
+      {:turn_checked, :ok} -> n
+    after
+      scaled(10_000) -> flunk("no turn check came; #{n} registry reads before")
+    end
+  end
 
   # How many `message`s are in the test's mailbox now, each taken out.
   defp flush(message, n \\ 0) do
