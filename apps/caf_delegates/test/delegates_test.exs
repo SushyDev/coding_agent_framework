@@ -3018,8 +3018,10 @@ defmodule CodingAgentFramework.DelegatesTest do
   test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
     acts = acts(ctx)
     standin = start_supervised!({__MODULE__.HeldClaim, {acts.pid, self()}})
-    # Scaled: a step whose reads leave under 500 ms makes no claim at all.
-    budget = scaled(1_000)
+    # The step reads the session's log first, and that read keeps 1,500 ms of its bound for a
+    # shell that must be killed (`Shell.bound/1`): a bound under it leaves the shell 1 ms. What
+    # is above it is scaled: a step whose reads leave under 500 ms makes no claim at all.
+    budget = 2_000 + scaled(1_000)
     restart(ctx, acts: standin, row_budget: budget)
     {id, name} = delivered(ctx)
     quiet_seen(ctx, id)
