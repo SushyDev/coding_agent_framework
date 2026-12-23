@@ -63,7 +63,12 @@ defmodule CodingAgentFramework.Screen.Reading do
       Enter answers;
     * `commands`: each typed command `Screen.result/3` reads, by the text typed, which is
       echoed above the box after `❯` and a plain space once it is sent: the pattern of its
-      result line, the first line under that echo, matched with its indent.
+      result line, the first line under that echo, matched with its indent;
+    * `mcp_reconnect` (F-781, only on a release whose lines were measured): the result lines of
+      `/mcp reconnect`, which `Screen.reconnect/3` reads, each matched with its indent. `server`
+      holds the lines of a reconnect by name, by outcome, each with the capture `server`;
+      `none_needed` is the line of `all` with no server to reconnect, and `counts` the line of
+      `all` that gives how many came back (`connected`) of how many were tried (`of`).
   """
 
   @type dialog :: %{
@@ -85,6 +90,11 @@ defmodule CodingAgentFramework.Screen.Reading do
         }
 
   @type t :: %{
+          optional(:mcp_reconnect) => %{
+            server: [{:reconnected | :failed | :no_server, Regex.t()}],
+            none_needed: Regex.t(),
+            counts: Regex.t()
+          },
           box: String.t(),
           prompt: String.t(),
           continued: String.t(),
