@@ -50,6 +50,30 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
     do: {:reply, GenServer.call(sessions, request, 60_000), s}
 end
 
+defmodule CodingAgentFramework.MoverRefreshTest.RefreshActs do
+  @moduledoc false
+  # Plays `Acts` met busy (F-790): each settle takes the next of the test's settle plans,
+  # `:pass` (the default) or `:busy`, which answers `{:unknown, :store_busy}` with nothing
+  # written, as `Store.Skip.call/2` does. Every other call goes to the real `Acts`.
+  use GenServer
+
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+
+  @impl true
+  def init(state), do: {:ok, state}
+
+  @impl true
+  def handle_call({:settle, _, _, _, _, _} = request, _from, {acts, plans} = s) do
+    case CodingAgentFramework.MoverRefreshTest.next(plans, :settle, :pass) do
+      :pass -> {:reply, GenServer.call(acts, request, 60_000), s}
+      :busy -> {:reply, {:unknown, :store_busy}, s}
+    end
+  end
+
+  def handle_call(request, _from, {acts, _plans} = s),
+    do: {:reply, GenServer.call(acts, request, 60_000), s}
+end
+
 defmodule CodingAgentFramework.MoverRefreshTest do
   @moduledoc """
   `Mover.refresh/5` against `model/tla/Move.tla`'s Refresh (F-788), over `MoverSetup`'s real
@@ -71,11 +95,13 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   setup {MoverSetup, :mover}
 
   setup ctx do
-    plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], facts: {:current, @new}}
+    plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], settle: []}
+    plans = Map.put(plans, :facts, {:current, @new})
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
     GenServer.stop(Process.get(:mover))
-    opts = Keyword.put(ctx.mover_opts, :sessions, sessions)
+    acts = start_supervised!({__MODULE__.RefreshActs, {ctx.acts, plans}})
+    opts = ctx.mover_opts |> Keyword.put(:sessions, sessions) |> Keyword.put(:acts, acts)
     MoverSetup.restart(%{ctx | mover_opts: opts})
     MoverSetup.set_launch(ctx, &launch(ctx.dir, plans, &1, &2))
 
@@ -144,6 +170,33 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert sid == ctx.sid and row.pid != ctx.old
     refute alive?(ctx.old)
     assert asked(ctx) == [@new]
+  end
+
+  # F-790: a settle that meets the busy store leaves the row as it is, and the next step,
+  # reading it again, settles the act before the row is cleared.
+  test "an act the busy store kept unsettled is settled by the next step", ctx do
+    plan(ctx, :settle, [:busy])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", session_id: sid} = row
+    assert sid == ctx.sid and row.pid != ctx.old
+    assert Agent.get(ctx.plans, & &1.settle) == []
+    assert asked(ctx) == [@new]
+  end
+
+  test "a refused stop whose settle met the busy store is settled when read again", ctx do
+    refused = {:answer, {:refused, {:box, {:text, "draft"}}}}
+    plan(ctx, :stop, [refused, refused])
+    plan(ctx, :settle, [:busy])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["unbegun", _] = JSON.decode!(reason)
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil))
+    assert pid == ctx.old and alive?(ctx.old)
+    assert Agent.get(ctx.plans, & &1.stop) == []
   end
 
   test "a refresh that cannot be one is refused with nothing begun", ctx do

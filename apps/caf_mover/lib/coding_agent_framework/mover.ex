@@ -768,8 +768,8 @@ defmodule CodingAgentFramework.Mover do
     held = Enum.filter(held(s, row, nil), &(&1["kind"] in ~w(sending call)))
 
     cond do
-      past?(s, row) -> give_up(s, row, {:unbegun, names(s, held(s, row, last_read(row)))})
-      held != [] -> give_up(s, row, {:unbegun, names(s, held)})
+      past?(s, row) -> unbegun(s, row, names(s, held(s, row, last_read(row))))
+      held != [] -> unbegun(s, row, names(s, held))
       true -> refresh_stopped(s, row, refresh_stop_asked(s, row))
     end
   end
@@ -778,7 +778,7 @@ defmodule CodingAgentFramework.Mover do
     do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
 
   defp refresh_stopped(s, row, {:refused, why}),
-    do: give_up(s, row, {:unbegun, names(s, held(s, row, why))})
+    do: unbegun(s, row, names(s, held(s, row, why)))
 
   defp refresh_stopped(s, row, {:unknown, _} = unknown), do: stop_unknown(s, row, unknown)
   defp refresh_stopped(_s, _row, _stopped), do: :next
@@ -837,8 +837,7 @@ defmodule CodingAgentFramework.Mover do
 
     case raw(row)["why"] || s.facts.(row, since: raw(row)["since"]) do
       {:current, %{release: r, model: m}} when r == want.release and m == want.model ->
-        if row.move_act, do: Acts.settle(s.acts, row.move_act, :verified, answer: want)
-        clear(s, row)
+        with :ok <- settled(s, row, :verified, answer: want), do: clear(s, row)
 
       {:current, facts} ->
         wrong(s, row, {:verify, {:wrong, Map.take(facts, [:release, :model])}})
@@ -934,21 +933,37 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp back_done(s, row) do
-    if row.move_act,
-      do: Acts.settle(s.acts, row.move_act, :failed, reason: {:back, raw(row)["why"]})
-
-    clear(s, row)
+    with :ok <- settled(s, row, :failed, reason: {:back, raw(row)["why"]}), do: clear(s, row)
   end
+
+  # Given up before the stop: the old process runs on, and the act names what held it.
+  defp unbegun(s, row, held) do
+    with :ok <- settled(s, row, :failed, reason: {:unbegun, held}),
+         :ok <- clear(s, row) do
+      passed(s)
+      :ok
+    end
+  end
+
+  # A refresh's row is cleared only once its act is settled (F-790). An answer that met the
+  # busy store, or no answer at all, leaves the row as it is, so the next step settles it
+  # again; a second answer to a settled act is refused `{:not_open, _}`, and the row goes on.
+  defp settled(%{acts: acts}, %{move_act: act}, outcome, fields) when is_integer(act) do
+    case Acts.settle(acts, act, outcome, fields) do
+      {:unknown, _} -> :again
+      _settled -> :ok
+    end
+  end
+
+  defp settled(_s, _row, _outcome, _fields), do: :ok
 
   # The old program failed too: no process of it runs. Its row is left `stopped` with its
   # session id for a plain resume, and the act names both failures.
   defp down(s, row, why) do
     Logger.warning("mover: #{row.name} runs on no program: #{inspect(why)}")
 
-    if row.move_act,
-      do: Acts.settle(s.acts, row.move_act, :failed, reason: {:down, raw(row)["why"], why})
-
-    left_stopped(s, row, [row.account])
+    reason = {:down, raw(row)["why"], why}
+    with :ok <- settled(s, row, :failed, reason: reason), do: left_stopped(s, row, [row.account])
   end
 
   defp clear(s, row) do
