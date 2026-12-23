@@ -160,16 +160,15 @@ defmodule CodingAgentFramework.ReconnectsTest do
     reconnects = start(ctx, Reconnects, interval: 50, rest: 200)
     answer(tried("app-a"), {:refused, {:turn, :running}})
 
-    assert {:ok, %{due: due}} = await(fn -> idle(reconnects) end)
-    assert Map.keys(due) == ["app-a"]
-    assert {:ok, [%{status: "claimed"}]} = rows(ctx, "app-a")
+    # The interval after its rest tries it again, its claim still open. Each look is taken
+    # while a try waits on the test, so no try can start between them.
+    try = tried("app-a")
+    still_due(ctx, reconnects)
+    answer(try, {:refused, {:screen, %{state: :idle, box: "half a thought"}}})
 
-    # The interval after its rest tries it again.
-    answer(tried("app-a"), {:refused, {:screen, %{state: :idle, box: "half a thought"}}})
-    assert {:ok, %{due: due}} = await(fn -> idle(reconnects) end)
-    assert Map.keys(due) == ["app-a"]
-
-    answer(tried("app-a"), {:ok, %{done: :reconnected}})
+    try = tried("app-a")
+    still_due(ctx, reconnects)
+    answer(try, {:ok, %{done: :reconnected}})
     assert {:ok, _} = await(fn -> settled(ctx, "app-a", "verified") end)
   end
 
@@ -330,6 +329,11 @@ defmodule CodingAgentFramework.ReconnectsTest do
                  other -> {:not_yet, other}
                end
              end)
+  end
+
+  defp still_due(ctx, reconnects) do
+    assert {:ok, [%{status: "claimed"}]} = rows(ctx, "app-a")
+    assert {:ok, %{due: %{"app-a" => _}}} = Reconnects.due(reconnects)
   end
 
   defp claimed(ctx, target) do
