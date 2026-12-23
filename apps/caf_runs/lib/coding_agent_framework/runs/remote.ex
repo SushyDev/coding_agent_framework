@@ -151,6 +151,12 @@ defmodule CodingAgentFramework.Runs.Remote do
   so it is released and never handed on. A pool run one of whose jobs was lost still ends
   `ended unknown lost`.
 
+  **An unknown lease** (F-825, `RemoteRun.tla`'s `LeaseUnknown`). Any other unknown answer to
+  the lease request, such as `store_busy` or a timeout, is answered the same way under its own
+  word: `retry store_busy <first> <left> <deadline>`. The wrapper's wait is one clock over all
+  its asks, as each ask again sends its first ask's time, so a run whose asks keep answering
+  unknown still ends 75 at that wait, `caller_gone`.
+
   **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
   (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
   (nothing of the run was sent), it is a new job of the run, the next `n`: `run-<ask id>-<n>`,
@@ -585,6 +591,13 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       {:refused, {:lease, {{:unknown, {:exit, _}}, _at}}} ->
         done(st, Runs.Plug.retry(:scheduler_gone, st.ask))
+
+      # F-825, `RemoteRun.tla`'s `LeaseUnknown`: any other unknown answer to the lease request
+      # (a busy store, a timeout) came before anything was sent, so the wrapper asks again
+      # under its real reason, as F-419's do. A busy store wrote no grant; one written late
+      # after a timeout is held by this row, now `refused`, so the holder check releases it.
+      {:refused, {:lease, {{:unknown, why}, _at}}} ->
+        done(st, Runs.Plug.retry(why, st.ask))
 
       # F-653: a pool run's wait ended under its place key, which the `Scheduler` kept.
       {:refused, {:lease, {reason, at, %{place: _, until: _} = kept}}} ->
