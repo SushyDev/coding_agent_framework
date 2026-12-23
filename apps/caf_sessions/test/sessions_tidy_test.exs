@@ -157,6 +157,17 @@ defmodule CodingAgentFramework.SessionsTidyTest do
   # The app's `Ends` ask, at a tree's start or an agent's end.
   defp asked!(ctx, name), do: assert({:ok, _} = Sessions.sweep(ctx.tidy, [name]))
 
+  # The pass under way was refused and has ended: a pass asked before this meets `:running`.
+  defp put_off!(ctx) do
+    assert {:ok, _} =
+             await(fn ->
+               case :sys.get_state(ctx.tidy).tidy do
+                 %{running: nil, timer: timer} when timer != nil -> {:ok, timer}
+                 other -> {:not_yet, other}
+               end
+             end)
+  end
+
   defp passes(ctx) do
     {:ok, rows} = Acts.rows(ctx.acts, act: "tidy_worktrees")
     rows
@@ -199,6 +210,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     asked!(ctx, "o4")
     assert_receive {:heavy_asked, running}, scaled(5_000)
     send(running, {:heavy, held()})
+    put_off!(ctx)
     # Put off: the operator's own pass starts, is refused too, and serves nothing.
     task = Task.async(fn -> Sessions.tidy(ctx.tidy, dry: false) end)
     heavy!(held())
