@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.HandoverTest do
         read: fn a -> Agent.get(ctx.facts, &Map.get(&1, a, {:ok, nil})) end,
         notify: &send(test, {:cue, &1}),
         clock: fn -> Agent.get(ctx.clock, & &1) end,
-        safe: fn _reading -> Agent.get(ctx.plans, & &1.safe) end,
+        safe: &safe(ctx.plans, &1),
         refresh: fn agent, _target, key -> refresh(ctx.plans, test, agent, key) end,
         act: &act(ctx.plans, &1)
       ] ++ opts
@@ -387,6 +387,124 @@ defmodule CodingAgentFramework.HandoverTest do
 
     assert %{state: :handing_over} = row_when(pid, "b", &(&1.act == 5))
     assert Agent.get(ctx.plans, & &1.asked) == 1
+  end
+
+  # Retry: judged again by its facts, its hold ended, and its next begin a new attempt.
+  test "a retry at the shown attempt judges a failed agent again, as a new attempt", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [row("a", :failed, %{outcome: :back, new: "x", old: nil})], [])
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a)))
+    assert %{state: :failed} = rows(pid)["a"]
+    assert {:refused, :no_agent} = Handover.retry(pid, "z", by: "sam", attempt: 1)
+
+    # A press on an old page: refused, nothing changed, nothing asked.
+    assert {:refused, {:attempt, 1}} = Handover.retry(pid, "a", by: "sam", attempt: 0)
+    assert %{state: :failed, attempt: 1} = rows(pid)["a"]
+    assert Agent.get(ctx.plans, & &1.asked) == 0
+
+    assert {:ok, %{state: :handing_over, reason: :asking, attempt: 2, passed: nil}} =
+             Handover.retry(pid, "a", by: "sam", attempt: 1)
+
+    key = key("a", 2)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert {:refused, {:state, :handing_over}} = Handover.retry(pid, "a", by: "sam", attempt: 2)
+  end
+
+  # Pass: a failed agent stays failed and holds nothing; a second pass changes nothing.
+  test "a pass ends a failure's hold, and the agent after it takes its turn, at its attempt",
+       ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [row("a", :failed, %{outcome: :down, new: "x", old: "y"})], [])
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b)))
+    assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
+
+    # A press on an old page: refused, and the hold stays.
+    assert {:refused, {:attempt, 1}} = Handover.pass(pid, "a", by: "sam", attempt: 0)
+    assert %{"a" => %{passed: nil}, "b" => %{reason: {:held, "a"}}} = rows(pid)
+
+    assert {:ok, %{state: :failed, passed: %{by: "sam", at: 1_000}} = passed} =
+             Handover.pass(pid, "a", by: "sam", attempt: 1)
+
+    key = "handover:b:#{@release}:m-1:own:1"
+    assert_receive {:asked_for, "b", ^key}, scaled(15_000)
+    Agent.update(ctx.clock, &(&1 + 5))
+    assert {:ok, ^passed} = Handover.pass(pid, "a", by: "ann", attempt: 1)
+    assert {:refused, {:state, :handing_over}} = Handover.pass(pid, "b", by: "sam", attempt: 1)
+  end
+
+  # Pass of a waiting agent: it no longer stands before the agents its order puts after it.
+  test "a passed waiting agent no longer stands before the agents after it", ctx do
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b), %{first: ["a"]}))
+    assert %{"a" => %{reason: :not_running}, "b" => %{reason: {:behind, "a"}}} = rows(pid)
+
+    assert {:ok, %{state: :waiting, passed: %{by: "sam"}}} =
+             Handover.pass(pid, "a", by: "sam", attempt: 0)
+
+    key = "handover:b:#{@release}:m-1:own:1"
+    assert_receive {:asked_for, "b", ^key}, scaled(15_000)
+  end
+
+  # Ends: a dropped agent loses its row once its act ends, and the next agent goes on.
+  test "a dropped agent's row goes when its act ends", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [%{row("b", :handing_over, :stopping) | act: 7}], [])
+    claim(ctx.plans, "handover:b:#{@release}:m-1:own:1", 7)
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a)))
+    assert %{"a" => %{reason: {:behind, "b"}}, "b" => %{act: 7}} = rows(pid)
+
+    settle(ctx, pid, "handover:b:#{@release}:m-1:own:1", "failed", ["back", "x"])
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert ["a"] == db |> Table.rows("ws") |> Enum.map(& &1.agent)
+    refute Map.has_key?(rows(pid), "b")
+  end
+
+  # Done and Failed on an old target: judged again by the new one, holding nothing.
+  test "an act that ends on an old target judges the agent again by the new one", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [%{row("a", :handing_over, :stopping) | act: 7}], [])
+    claim(ctx.plans, key("a", 1), 7)
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 8}])
+    {:ok, config} = Config.new(%{release: "2.1.400", agents: %{"a" => %{model: "m-1"}}})
+    pid = start(ctx, config)
+    assert %{state: :handing_over, act: 7, target: %{release: @release}} = rows(pid)["a"]
+
+    settle(ctx, pid, key("a", 1), "failed", ["back", "x"])
+    key = "handover:a:2.1.400:m-1:own:2"
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert %{attempt: 2, target: %{release: "2.1.400"}} = row_when(pid, "a", &(&1.act == 8))
+  end
+
+  # F-831: a switch the target refuses for trust, in the reason the `Mover` writes, kept.
+  test "a switch refused for trust fails the row as kept, and holds the queue", ctx do
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b)))
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    row_when(pid, "a", &(&1.act == 5))
+
+    settle(ctx, pid, key, "failed", ["trust", "spare", ["not_trusted", "/srv/app"]])
+
+    kept = %{
+      outcome: :kept,
+      new: {:refused, {:trust, "spare", ["not_trusted", "/srv/app"]}},
+      old: nil
+    }
+
+    assert %{reason: ^kept} = row_when(pid, "a", &(&1.state == :failed))
+    assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
   end
 
   defp safe(plans, reading) do

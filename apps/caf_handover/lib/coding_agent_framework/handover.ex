@@ -118,6 +118,47 @@ defmodule CodingAgentFramework.Handover do
   @spec rows(GenServer.server(), keyword) :: {:ok, [row]} | {:unknown, term} | {:refused, term}
   def rows(handover, opts \\ []), do: call(handover, :rows, Keyword.get(opts, :timeout, @read))
 
+  @doc """
+  A person retries failed `agent` (`Handover.tla`'s Retry): it is judged again by its facts,
+  its hold and pass end, so it stands before the others again, and its next hand-over is a new
+  attempt. One left down reads not running and waits until someone resumes it. Options, all
+  required but `timeout:` (ms, default 5 000): `by:`, who retries, and `attempt:`, the attempt
+  the person's page showed, so a press on an old page changes nothing. Answers `{:ok, row}`,
+  the row this pass left (it may be handing over already), or `{:refused, :no_agent | {:state,
+  state} | {:attempt, now} | {:bad, :opts}}` (the state is checked before the attempt), or
+  `{:unknown, :store_busy | :not_read | reason}`. The row keeps no record of `by`.
+
+      Handover.retry(handover, "app-main", by: "sam", attempt: 1)
+      #=> {:ok, %{agent: "app-main", state: :handing_over, reason: :asking, attempt: 2, ...}}
+  """
+  @spec retry(GenServer.server(), String.t(), keyword) ::
+          {:ok, row} | {:refused, term} | {:unknown, term}
+  def retry(handover, agent, opts), do: person(handover, :retry, agent, opts)
+
+  @doc """
+  A person passes a failed or waiting `agent` (`Handover.tla`'s Pass): its hold ends and it no
+  longer stands before any other agent. A failed one stays failed; a waiting one is still
+  handed over when its turn is safe. The row's `passed` is `%{by, at}`. A pass of a passed
+  agent at the same attempt changes nothing and answers the row. Options and answers as
+  `retry/3`'s.
+
+      Handover.pass(handover, "app-main", by: "sam", attempt: 1)
+      #=> {:ok, %{agent: "app-main", state: :failed, passed: %{by: "sam", at: 1_700_000_000_000}, ...}}
+  """
+  @spec pass(GenServer.server(), String.t(), keyword) ::
+          {:ok, row} | {:refused, term} | {:unknown, term}
+  def pass(handover, agent, opts), do: person(handover, :pass, agent, opts)
+
+  defp person(handover, kind, agent, opts) do
+    {own, other} = Keyword.split(opts, [:by, :attempt, :timeout])
+    {by, attempt, timeout} = {own[:by], own[:attempt], Keyword.get(own, :timeout, @read)}
+
+    if other == [] and is_binary(agent) and is_binary(by) and by != "" and is_integer(attempt) and
+         is_integer(timeout) and timeout > 0,
+       do: call(handover, {:person, kind, by, agent, attempt}, timeout),
+       else: {:refused, {:bad, :opts}}
+  end
+
   @doc "What it reads: every agent's facts and rows, and the acts."
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads, do: %{topics: ~w(registry sessions acts), cue: &cue/2}
@@ -222,8 +263,40 @@ defmodule CodingAgentFramework.Handover do
   @impl true
   def handle_call(:rows, _from, %{rows: nil} = s), do: {:reply, {:unknown, :not_read}, s}
 
+  def handle_call({:person, _kind, _by, _agent, _attempt}, _from, %{rows: nil} = s),
+    do: {:reply, {:unknown, :not_read}, s}
+
+  def handle_call({:person, kind, by, agent, attempt}, _from, s) do
+    case person(kind, by, s.rows[agent], attempt, s.clock.()) do
+      {:ok, put} ->
+        Skip.call(s, fn ->
+          s = s |> judge(%{agent => put}) |> ask()
+          {:reply, {:ok, s.rows[agent]}, s}
+        end)
+
+      refused ->
+        {:reply, refused, s}
+    end
+  end
+
   def handle_call(:rows, _from, s),
     do: {:reply, {:ok, Enum.map(listed(s.config, s.rows), &s.rows[&1])}, s}
+
+  # The row a person's retry or pass puts in place of the table's, for one pass to judge: its
+  # state checked first, then the attempt the person's page showed.
+  defp person(kind, by, row, attempt, now) do
+    cond do
+      row == nil -> {:refused, :no_agent}
+      row.state not in states(kind) -> {:refused, {:state, row.state}}
+      row.attempt != attempt -> {:refused, {:attempt, row.attempt}}
+      kind == :retry -> {:ok, %{row | state: :waiting, reason: @unjudged, passed: nil}}
+      row.passed != nil -> {:ok, row}
+      true -> {:ok, %{row | passed: %{by: by, at: now}}}
+    end
+  end
+
+  defp states(:retry), do: [:failed]
+  defp states(:pass), do: [:failed, :waiting]
 
   # The queue's order, then the dropped agents whose acts are under way, by name.
   defp listed(config, rows) do
@@ -244,13 +317,15 @@ defmodule CodingAgentFramework.Handover do
       else: s
   end
 
-  defp judge(s) do
+  defp judge(s, put \\ %{}) do
     order = Config.order(s.config)
     targets = Map.new(order, &{&1, target(s.config, &1)})
     # What the table holds, which each change is found against, and the rows this pass judges
     # from: after a restart under a new target, those differ.
     written = s.rows || Map.new(Table.rows(s.db, s.host), &{&1.agent, &1})
     stored = if s.rows, do: written, else: restarted(written, targets)
+    # A person's retry or pass, judged in this pass as if the table held it.
+    stored = Map.merge(stored, put)
     now = s.clock.()
 
     {own, {unread, readings}} =
@@ -268,6 +343,7 @@ defmodule CodingAgentFramework.Handover do
     # The acts first, so an act that ended frees the next turn in this same pass.
     s = %{s | to_ask: [], unread: unread}
     {own, s} = Enum.map_reduce(Map.merge(dropped, Map.new(own)), s, &acted(&2, &1, readings, now))
+    own = Enum.flat_map(own, &ends(s, &1, stored[elem(&1, 0)], targets, readings))
     {own, s} = Enum.map_reduce(own, s, &gated(&2, &1, readings[elem(&1, 0)], now))
     own = Map.new(own)
     {rows, s} = Enum.map_reduce(own, s, &begun(&2, &1, own))
@@ -330,7 +406,8 @@ defmodule CodingAgentFramework.Handover do
   end
 
   # What an attempt's end makes of its row. A refusal keeps the reading of that moment, so the
-  # agent begins again only once it differs or the recheck passed (`gated/4`).
+  # agent begins again only once it differs or the recheck passed (`gated/4`). The timer is set
+  # here: no cue may follow the refusal, and only a pass after it reaches `gated/4`'s own.
   defp ended(s, %{agent: a} = row, :open, _reading, _now), do: {{a, row}, s}
 
   defp ended(s, %{agent: a} = row, :done, _reading, _now),
@@ -346,7 +423,27 @@ defmodule CodingAgentFramework.Handover do
     refused = %{stamp: stamp(reading), at: now, reason: reason}
 
     {{a, %{row | state: :waiting, reason: reason}},
-     %{s | refused: Map.put(s.refused, a, refused)}}
+     rechecked(%{s | refused: Map.put(s.refused, a, refused)}, s.recheck)}
+  end
+
+  # The row an act's end leaves (`Handover.tla`'s Ends, Done and Failed): none for a dropped
+  # agent; an agent whose act ran on an old target is judged again by its own, and holds
+  # nothing; a failure on its own target holds the queue again, even if it was passed.
+  defp ends(s, {a, row}, was, targets, readings) do
+    cond do
+      was == nil or was.state != :handing_over or row.state == :handing_over -> [{a, row}]
+      not Map.has_key?(targets, a) -> []
+      row.target != targets[a] -> [{a, rejudged(s, %{row | target: targets[a]}, readings)}]
+      row.state == :failed -> [{a, %{row | passed: nil}}]
+      true -> [{a, row}]
+    end
+  end
+
+  defp rejudged(s, %{agent: a} = row, readings) do
+    case Map.fetch(readings, a) do
+      {:ok, reading} -> judged(row, Facts.read(reading, want(s.config, a)))
+      :error -> %{row | state: :waiting, reason: @unjudged}
+    end
   end
 
   # A refresh refused before any act was claimed: a move of it under way, or no process, waits
@@ -558,6 +655,8 @@ defmodule CodingAgentFramework.Handover do
   """
   @spec outcome(map) :: :open | :done | {:refused | :waiting, term} | {:failed, map}
   def outcome(%{status: status}) when status in ["claimed", "acted"], do: :open
+  # `Acts` interrupts only a `claimed` row, and the `Mover` writes `acted` before it begins, so an
+  # interrupted act touched no process.
   def outcome(%{status: "interrupted"}), do: {:waiting, :not_begun}
   def outcome(%{outcome: "verified"}), do: :done
 
