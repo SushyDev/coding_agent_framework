@@ -255,7 +255,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     }
   end
 
-  @doc """
+  @doc ~S"""
   The fold a home move leaves after it rewrote the fold's files (F-815, `HomeMove.tla`'s
   `NoTrustedShift`): every offset it keeps, the main file's and each subagent file's, is taken
   as rewritten by the next read, whatever the lengths of the old and new paths, and whether or
