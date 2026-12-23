@@ -44,6 +44,17 @@ defmodule CodingAgentFramework.RepoActs do
   files land. A refused land runs nothing. A holder may land its number past its deadline, as
   no one else is ever handed it.
 
+  **A land that passes** (F-804, `Mark`, `Push`, `Record`) first marks the rows of the files new
+  at origin that hold its caller's numbers, each with the blob `git add` makes of the file
+  (`git hash-object --path`, so the path's filters apply). A busy store there refuses the land
+  `{:refused, :store_busy}`, and nothing runs. Then its act pushes, and its rows end by `land`,
+  all in one transaction. A busy store at that end still answers `ok`, as the push went: one more
+  line, `unrecorded: <keys>; the next land of them records it`, the same keys as `unrecorded`
+  on the act's row, and a log line. The holder's next land of such a number finds it at origin,
+  and passes as an edit when the first commit that added the file holds the row's mark: the land
+  ends the row. A record whose blob is not the mark's, or a row with no mark, is someone else's
+  as far as the check can tell, and stays refused.
+
   Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
   args, settled with its outcome. Who may call: the operator; a main session whose project is
   one of the repo's `projects`; its delegate only with `delegates: true`. Anyone else is
@@ -56,8 +67,10 @@ defmodule CodingAgentFramework.RepoActs do
 
   use GenServer
 
-  alias CodingAgentFramework.{Acts, PhysicalPath, Programs, Shell}
+  alias CodingAgentFramework.{Acts, PhysicalPath, Programs, Shell, Store}
   alias CodingAgentFramework.RepoActs.{Spec, Table}
+
+  require Logger
 
   # The longest last line an answer carries: a reason, not a log.
   @line_max 500
@@ -283,45 +296,101 @@ defmodule CodingAgentFramework.RepoActs do
         with {:ok, act} <- s.repo.acts |> Map.fetch(op) |> found(op),
              {:ok, words} <- Spec.fill(act, args),
              :ok <- if(lines == [], do: clean(s), else: :ok),
-             {:ok, names} <- own_numbers(s, caller, act, args),
+             {:ok, names, marks} <- own_numbers(s, caller, act, args),
+             :ok <- mark(s, marks),
              {:ok, line} <- act(s, act, words) do
-          if act[:lands], do: Table.land(s.db, s.name, act.lands, names, caller, s.clock.())
-          {:ok, line}
+          {:ok, line, landed(s, id, act, names, caller)}
         end
 
-      settle(s, id, answer)
+      settle(s, id, with({:ok, line, _} <- answer, do: {:ok, line}))
 
+      # Lines gather last first, so the first act's own line is the last one.
       case {answer, lines} do
-        {{:ok, line}, _} -> acts(s, parent, caller, rest, [line | lines])
-        {refused, []} -> refused
-        {{kind, why}, [first]} -> {kind, {:then_failed, first, why}}
+        {{:ok, line, more}, _} ->
+          acts(s, parent, caller, rest, Enum.reverse(more, [line | lines]))
+
+        {refused, []} ->
+          refused
+
+        {{kind, why}, done} ->
+          {kind, {:then_failed, List.last(done), why}}
       end
     end
   end
+
+  # The marks of a land, before its act pushes (F-804, `RepoActs.tla`'s `Mark`): a busy store
+  # refuses the land here, while nothing has left the checkout.
+  defp mark(s, marks) do
+    with {:ok, blobs} <- blobs(s, marks), do: Table.mark(s.db, blobs)
+  rescue
+    Store.Busy -> {:refused, :store_busy}
+  end
+
+  # The blob `git add` makes of each file, as its program stages it at its path in the checkout:
+  # `--path` takes that path's attributes, so a filter such as `eol` gives the blob the push
+  # holds, for a file outside the checkout too.
+  defp blobs(s, marks) do
+    Enum.reduce_while(marks, {:ok, []}, fn {row, file, source}, {:ok, blobs} ->
+      case git(s, ["hash-object", "--path=" <> file, "--", source]) do
+        {:ok, out} -> {:cont, {:ok, [{row.id, String.trim(out)} | blobs]}}
+        refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  # The end of a land's rows, after its push (`Record`). The push is a fact, so a busy store here
+  # leaves the answer `ok`, but never silent: one more line, a note on the act's row and a log
+  # line name the numbers, and the holder's next land of them ends them (`Repaired`).
+  defp landed(s, id, %{lands: folder}, names, caller) when is_binary(folder) do
+    rows = Table.ending(s.db, s.name, folder, names, caller)
+
+    try do
+      Table.land(s.db, rows, s.clock.())
+      []
+    rescue
+      Store.Busy ->
+        keys = Enum.join(Enum.map(rows, &Table.key/1), ", ")
+        Acts.note(s.acts, id, :unrecorded, Enum.map(rows, &Table.key/1))
+        Logger.warning("repo #{s.name}: a land of #{keys} was pushed, and its end not written")
+        ["unrecorded: #{keys}; the next land of them records it"]
+    end
+  end
+
+  defp landed(_s, _id, _act, _names, _caller), do: []
 
   # A land's check (`LandsOwn`), on each file the land writes in its folder (`writes/4`), before
   # its act runs: the act's own program pushes, so a refusal after it would come too late. A
   # file already at origin is an edit and passes, unless the land is its holder's first: then
   # someone else wrote that number, and the land would replace it. A new file must hold a number
   # handed to its caller, which its holder may land past its deadline, as no one else is ever
-  # handed it. Answers the names whose reservations the land ends.
+  # handed it. Answers the names whose reservations the land ends, and the marks it writes
+  # first: each file new at origin that holds its caller's own number not yet landed.
   defp own_numbers(s, caller, %{lands: folder} = act, args) when is_binary(folder) do
     with {:ok, listed} <-
            git(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]),
-         {:ok, files} <- writes(s, folder, act, args) do
-      at_origin = String.split(listed, <<0>>, trim: true)
-
-      case Enum.find_value(files, &own_number(s, caller, folder, at_origin, &1)) do
-        nil -> {:ok, Enum.map(files, &Path.basename/1)}
-        refused -> refused
-      end
+         {:ok, files} <- writes(s, folder, act, args),
+         at_origin = String.split(listed, <<0>>, trim: true),
+         {:ok, marks} <- checked(files, &own_number(s, caller, folder, at_origin, &1)) do
+      {:ok, Enum.map(files, &Path.basename(elem(&1, 0))), marks}
     end
   end
 
-  defp own_numbers(_s, _caller, _act, _args), do: {:ok, []}
+  defp own_numbers(_s, _caller, _act, _args), do: {:ok, [], []}
 
-  # Nil when `file`, its path in the checkout, may land, else the refusal.
-  defp own_number(s, caller, folder, at_origin, file) do
+  defp checked(files, check) do
+    Enum.reduce_while(files, {:ok, []}, fn file, {:ok, marks} ->
+      case check.(file) do
+        :ok -> {:cont, {:ok, marks}}
+        {:mark, mark} -> {:cont, {:ok, [mark | marks]}}
+        refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  # `:ok` when `file`, its path in the checkout, may land, `{:mark, …}` when it may and its row
+  # takes a mark first, else the refusal. A holder's first land that finds its number at origin
+  # passes only as its own push not recorded (`repaired/3`).
+  defp own_number(s, caller, folder, at_origin, {file, source}) do
     name = Path.basename(file)
     row = Table.holding(s.db, s.name, folder, name)
     key = row && Table.key(row)
@@ -329,18 +398,50 @@ defmodule CodingAgentFramework.RepoActs do
     taken = first && Enum.find(at_origin, &Table.begins?(Path.basename(&1), key))
 
     cond do
-      taken -> {:refused, {:taken_at_origin, taken}}
-      file in at_origin -> nil
+      taken -> repaired(s, row, taken)
+      file in at_origin -> :ok
       row == nil -> {:refused, {:not_reserved, name}}
       row.by != caller -> {:refused, {:reserved_by, row.by, key}}
-      true -> nil
+      first -> {:mark, {row, file, source}}
+      true -> :ok
+    end
+  end
+
+  # The holder's record at origin, pushed but not recorded (`RepoActs.tla`'s `Repaired`): the
+  # first commit on origin that added `path` holds the blob the row's mark holds. Any other blob
+  # is someone else's record, and a row with no mark cannot tell.
+  defp repaired(s, %{landing: blob}, path) when is_binary(blob) do
+    case added_blob(s, path) do
+      {:ok, ^blob} -> :ok
+      {:ok, _} -> {:refused, {:taken_at_origin, path}}
+      other -> other
+    end
+  end
+
+  defp repaired(_s, _row, path), do: {:refused, {:taken_at_origin, path}}
+
+  # The blob of `path` in the first commit on origin that added it, or nil. `git log` lists the
+  # newest first.
+  defp added_blob(s, path) do
+    env = Shell.git_env([{"GIT_LITERAL_PATHSPECS", "1"}])
+    log = ["log", "--diff-filter=A", "--format=%H", origin(s), "--", path]
+
+    with {:ok, out} <- git(s, env, log) do
+      case out |> String.split("\n", trim: true) |> List.last() do
+        nil ->
+          {:ok, nil}
+
+        commit ->
+          with {:ok, blob} <- git(s, ["rev-parse", commit <> ":" <> path]),
+               do: {:ok, String.trim(blob)}
+      end
     end
   end
 
   # The files a land writes in its folder, each as its path in the checkout (F-612). A file
   # outside the checkout lands as `folder/<last part>`, and one in the folder as itself. A
   # folder, the land's own or one inside it, lands each file in it that differs from origin
-  # (`changed/2`). Refused: a path in the checkout outside the land's folder, and a folder
+  # (`changed/3`). Refused: a path in the checkout outside the land's folder, and a folder
   # outside the checkout, whose files the act may put anywhere.
   defp writes(s, folder, act, args) do
     with {:ok, checkout} <- physical(s.repo.path) do
@@ -348,7 +449,7 @@ defmodule CodingAgentFramework.RepoActs do
       |> Enum.flat_map(fn {name, type} -> if path?(type), do: List.wrap(args[name]), else: [] end)
       |> Enum.reduce_while({:ok, []}, fn path, {:ok, files} ->
         case written(s, checkout, folder, path) do
-          {:ok, more} -> {:cont, {:ok, Enum.uniq(files ++ more)}}
+          {:ok, more} -> {:cont, {:ok, Enum.uniq_by(files ++ more, &elem(&1, 0))}}
           refused -> {:halt, refused}
         end
       end)
@@ -357,16 +458,17 @@ defmodule CodingAgentFramework.RepoActs do
 
   defp path?(type), do: match?({:path, _}, type) or match?({:list, {:path, _}}, type)
 
+  # Each file as `{its path in the checkout, the file the program takes it from}`.
   defp written(s, checkout, folder, path) do
     with {:ok, real} <- physical(path) do
       inside = if real == checkout, do: "", else: in_checkout(real, checkout)
 
       cond do
         inside == nil and File.dir?(real) -> {:refused, {:unchecked_folder, path}}
-        inside == nil -> {:ok, [Path.join(folder, Path.basename(real))]}
+        inside == nil -> {:ok, [{Path.join(folder, Path.basename(real)), real}]}
         inside != folder and not String.starts_with?(inside, folder <> "/") -> outside(path)
-        inside == folder or File.dir?(real) -> changed(s, inside)
-        true -> {:ok, [inside]}
+        inside == folder or File.dir?(real) -> changed(s, checkout, inside)
+        true -> {:ok, [{inside, real}]}
       end
     end
   end
@@ -391,7 +493,7 @@ defmodule CodingAgentFramework.RepoActs do
   # does not ignore, which the act's `git add -A` would take, and tracked ones added or changed
   # since origin. A deleted file holds no new number. Pathspecs are literal, so a name with `*`
   # names itself.
-  defp changed(s, dir) do
+  defp changed(s, checkout, dir) do
     env = Shell.git_env([{"GIT_LITERAL_PATHSPECS", "1"}])
     untracked = ["ls-files", "-z", "--others", "--exclude-standard", "--", dir]
 
@@ -408,8 +510,10 @@ defmodule CodingAgentFramework.RepoActs do
 
     with {:ok, new} <- git(s, env, untracked),
          {:ok, edited} <- git(s, env, tracked) do
-      {:ok,
-       Enum.uniq(String.split(new, <<0>>, trim: true) ++ String.split(edited, <<0>>, trim: true))}
+      (String.split(new, <<0>>, trim: true) ++ String.split(edited, <<0>>, trim: true))
+      |> Enum.uniq()
+      |> Enum.map(&{&1, Path.join(checkout, &1)})
+      |> then(&{:ok, &1})
     end
   end
 
