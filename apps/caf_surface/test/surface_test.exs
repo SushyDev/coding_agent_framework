@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   doctest CodingAgentFramework.Endpoint
 
   doctest CodingAgentFramework,
-    only: [child_spec: 1, resources: 1, job_units: 3, program_launch: 2]
+    only: [child_spec: 1, resources: 1, job_units: 3, program_launch: 2, handover_safe: 1]
 
   import CodingAgentFramework.TestHost
 

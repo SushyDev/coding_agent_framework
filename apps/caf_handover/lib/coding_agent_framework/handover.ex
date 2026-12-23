@@ -21,14 +21,16 @@ defmodule CodingAgentFramework.Handover do
   - `:current`, `nil`: its facts read the target.
   - `:waiting`: `{:behind, agent}` (an agent before it is not settled, or another agent's act
     is under way), `{:held, agent}` (a failure holds the queue), `:not_running`, `{:not_read,
-    :release | :model | :account}` (`Handover.Facts.read/3`), or why its last stop was refused,
-    each by its own name: `:turn`, `{:background, id, summary}`, `:sending`, `:draft`,
-    `:dialog`, and `:not_begun` for an act the `Mover` swept as not begun.
-  - `:handing_over`: `:stopping`, `{:verifying, since}`, `{:stopping_new, reason}` (a wrong new
-    process, stopped on its safe read), `:returning`.
+    :release | :model | :account}` (`Handover.Facts.read/3`), why it is not safe now or why
+    its last stop was refused, each by its own name: `:turn`, `{:background, pid, command}`,
+    `:sending`, `:call`, `:draft`, `:dialog`, `{:stop, refused}`, `{:moving, phase}` (another
+    move of it is under way), and `:not_begun` for an act the `Mover` swept as not begun.
+  - `:handing_over`: `:asking` (written before its act is asked for), then `:stopping` once
+    the act is known.
   - `:done`, `nil`: it reported the target in force now.
-  - `:failed`: `%{outcome: :back | :down | :kept, new: reason, old: reason | nil}`. `:kept`: the
-    process was never touched, `new` is `{:refused, why}` and `old` is `nil`. Every outcome
+  - `:failed`: `%{outcome: :back | :down | :kept | :unknown, new: reason, old: reason | nil}`.
+    `:kept`: the process was never touched, `new` is `{:refused, why}` and `old` is `nil`.
+    `:unknown`: the act ended in a way the queue does not know, `new` is how. Every outcome
     holds the queue.
 
   Each row change sends the cue `handover` (`writes/0`), naming the agents. The queue judges its
@@ -43,18 +45,39 @@ defmodule CodingAgentFramework.Handover do
   every other agent's turn, and loses it when the act ends. It is never judged or begun again
   (`Handover.tla`'s Restart).
 
+  **The hand-over** (`Handover.tla`'s Begin, Ask, Refused and Done). The agent whose turn it is
+  begins when `safe:` says its reading is safe: its row is written `:handing_over` with a new
+  attempt first, then its act is asked for under the attempt's key (`key/1`), in a task of its
+  own, so `rows/1` answers meanwhile. A lost answer, a task that died or one past its bound
+  (`@ask` ms) is an unknown answer: the act is read under the key, and asked for again under
+  the same key only when no act has it. A restart does the same for a `:handing_over` row.
+  The act's end decides the row (`outcome/1`). A stop refused, or a refresh refused before it
+  began, keeps that moment's reading: the agent begins again, a new attempt, only once its
+  reading differs or `recheck:` ms passed, so a refusal costs one act per recheck at most.
+  `safe:` is a pre-check only: the `Mover`'s stop is the one judge of a safe moment. Its reason
+  may be less than the stop's: a background command not safe names no pid or command
+  (`{:background, nil, nil}`), and the stop's refusal does.
+
   Every write is one transaction, guarded (`Store.Skip`): a pass that meets a busy store is
   skipped with nothing changed, and passes again after `@again` ms.
 
       {:ok, config} = Handover.Config.new(%{release: "2.1.322", agents: %{"app-main" => %{model: "m"}}})
       {:ok, handover} = Handover.start_link(config: config, db: "/srv/caf/caf.db", host: "ws",
-        read: fn "app-main" -> {:ok, registry_row_with_account} end)
+        read: fn "app-main" -> {:ok, registry_row_with_account} end,
+        safe: fn reading -> if reading.status == "idle", do: :safe, else: {:not_safe, :turn} end,
+        refresh: &Mover.refresh(mover, "handover", &1, Map.take(&2, [:release, :model]), key: &3),
+        act: fn key -> {:ok, act_under(key)} end)
       Handover.rows(handover)
       #=> {:ok, [%{agent: "app-main", state: :current, reason: nil, ...}]}
 
   Options: `config:` (a `Handover.Config`), `db:` (the table's file), `host:`, `read:` (a
   function of an agent's name answering `{:ok, reading}` with `Handover.Facts.read/3`'s reading,
-  `nil` when it does not run, or `{:unknown, why}`), `notify:` (cues), `clock:` (ms), `name:`.
+  `nil` when it does not run, or `{:unknown, why}`), `safe:` (a function of a reading answering
+  `:safe` or `{:not_safe, reason}`), `refresh:` (a function of the agent, its target and the
+  key, answering as `Mover.refresh/5`), `act:` (a function of a key answering `{:ok, act}`, the
+  act claimed under it as `outcome/1` takes it, `{:ok, nil}` when none is, or `{:unknown,
+  why}`), `recheck:` (ms, 5 minutes by default), `ask:` (ms, the bound of one ask, a minute by
+  default), `notify:` (cues), `clock:` (ms), `name:`.
   """
 
   use GenServer
@@ -65,6 +88,9 @@ defmodule CodingAgentFramework.Handover do
   # A pass skipped by a busy store, or with a read that answered unknown, runs again after this.
   @again 5_000
   @read 5_000
+  # The bound of one ask of the `Mover`, past its own call bound.
+  @ask 60_000
+  @recheck 300_000
   # A row not judged yet (a new agent, or one a new target judges again) whose facts could not
   # be read: no fact read, so the first one `Handover.Facts.read/3` asks for.
   @unjudged {:not_read, :release}
@@ -124,6 +150,19 @@ defmodule CodingAgentFramework.Handover do
           db: db,
           host: Keyword.fetch!(opts, :host),
           read: Keyword.fetch!(opts, :read),
+          safe: Keyword.fetch!(opts, :safe),
+          refresh: Keyword.fetch!(opts, :refresh),
+          act: Keyword.fetch!(opts, :act),
+          recheck: Keyword.get(opts, :recheck, @recheck),
+          ask: Keyword.get(opts, :ask, @ask),
+          # The one ask under way, `%{agent, key, pid, ref, timer}`; the answers heard since the
+          # last pass, by agent; the refusals by agent, `%{stamp, at, reason}`, kept in memory
+          # only, since a restart is a cue too; the agents to ask after this pass wrote.
+          asking: nil,
+          heard: %{},
+          refused: %{},
+          to_ask: [],
+          recheck_timer: nil,
           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           rows: nil,
@@ -156,6 +195,29 @@ defmodule CodingAgentFramework.Handover do
   @impl true
   def handle_info(:queued, s), do: {:noreply, pass(%{s | queued: false})}
   def handle_info(:pass, s), do: {:noreply, pass(%{s | timer: nil})}
+  def handle_info(:recheck, s), do: {:noreply, pass(%{s | recheck_timer: nil})}
+
+  # The ask's answer, or its end with none: either is heard, and the next pass decides.
+  def handle_info({:asked, pid, answer}, %{asking: %{pid: pid}} = s), do: heard(s, answer)
+
+  def handle_info({:DOWN, ref, :process, _, why}, %{asking: %{ref: ref}} = s),
+    do: heard(s, {:unknown, {:exit, why}})
+
+  def handle_info({:ask_bound, ref}, %{asking: %{ref: ref, pid: pid}} = s) do
+    Process.exit(pid, :kill)
+    heard(s, {:unknown, {:timeout, s.ask}})
+  end
+
+  # The end of an ask already heard.
+  def handle_info({:asked, _, _}, s), do: {:noreply, s}
+  def handle_info({:ask_bound, _}, s), do: {:noreply, s}
+  def handle_info({:DOWN, _, :process, _, _}, s), do: {:noreply, s}
+
+  defp heard(%{asking: a} = s, answer) do
+    Process.demonitor(a.ref, [:flush])
+    Process.cancel_timer(a.timer)
+    {:noreply, pass(%{s | asking: nil, heard: Map.put(s.heard, a.agent, answer)})}
+  end
 
   @impl true
   def handle_call(:rows, _from, %{rows: nil} = s), do: {:reply, {:unknown, :not_read}, s}
@@ -169,11 +231,12 @@ defmodule CodingAgentFramework.Handover do
     order ++ Enum.sort(Map.keys(rows) -- order)
   end
 
-  # One pass: the rows judged, the changed ones written in one transaction, then told. A busy
-  # store skips it whole (the state before it stays), and a read that answered unknown leaves
-  # that agent's row as it was; either passes again later.
+  # One pass: the rows judged, the changed ones written in one transaction, then told, and then
+  # the act asked for. A busy store skips it whole (the state before it stays, its answers
+  # heard among it), and a read that answered unknown leaves that agent's row as it was; either
+  # passes again later.
   defp pass(s) do
-    s = Skip.tick(__MODULE__, s, &judge/1)
+    s = __MODULE__ |> Skip.tick(s, &judge/1) |> ask()
     again? = s.busy.streak > 0 or s.unread
 
     if again? and s.timer == nil,
@@ -190,11 +253,11 @@ defmodule CodingAgentFramework.Handover do
     stored = if s.rows, do: written, else: restarted(written, targets)
     now = s.clock.()
 
-    {own, unread} =
-      Enum.map_reduce(order, false, fn a, unread ->
+    {own, {unread, readings}} =
+      Enum.map_reduce(order, {false, %{}}, fn a, {unread, readings} ->
         case own(s, a, stored[a], targets[a]) do
-          :unknown -> {{a, stored[a] || fresh(a, targets[a], now)}, true}
-          judged -> {{a, judged}, unread}
+          :unknown -> {{a, stored[a] || fresh(a, targets[a], now)}, {true, readings}}
+          {judged, reading} -> {{a, judged}, {unread, Map.put(readings, a, reading)}}
         end
       end)
 
@@ -202,8 +265,13 @@ defmodule CodingAgentFramework.Handover do
     dropped =
       for {a, r} <- stored, not Map.has_key?(targets, a), under_way?(r), into: %{}, do: {a, r}
 
-    own = Map.merge(dropped, Map.new(own))
-    rows = Map.new(own, fn {a, _} -> {a, placed(s.config, own, a) |> stamped(stored[a], now)} end)
+    # The acts first, so an act that ended frees the next turn in this same pass.
+    s = %{s | to_ask: [], unread: unread}
+    {own, s} = Enum.map_reduce(Map.merge(dropped, Map.new(own)), s, &acted(&2, &1, readings, now))
+    {own, s} = Enum.map_reduce(own, s, &gated(&2, &1, readings[elem(&1, 0)], now))
+    own = Map.new(own)
+    {rows, s} = Enum.map_reduce(own, s, &begun(&2, &1, own))
+    rows = Map.new(rows, fn {a, r} -> {a, stamped(r, stored[a], now)} end)
     changed = Enum.filter(listed(s.config, rows), &(rows[&1] != written[&1]))
     gone = Map.keys(written) -- Map.keys(rows)
 
@@ -212,8 +280,129 @@ defmodule CodingAgentFramework.Handover do
       s.notify.(%{topic: "handover", ids: changed ++ gone})
     end
 
-    Map.merge(s, %{rows: rows, unread: unread})
+    %{s | rows: rows, heard: %{}}
   end
+
+  # A `:handing_over` row's act (Ask and its answer, then the act's end). An ask under way is
+  # left alone. An answer that names the act takes it; one that refused before any act was
+  # claimed ends the attempt; any other, or none (a restart), reads the act under the key, and
+  # asks again under the same key only when no act has it.
+  defp acted(s, {a, %{state: :handing_over} = row}, readings, now) do
+    case s.heard[a] do
+      _ when is_map(s.asking) and s.asking.agent == a ->
+        {{a, row}, s}
+
+      {:ok, %{act: act}} when is_integer(act) ->
+        {{a, %{row | act: act, reason: :stopping}}, s}
+
+      # `:late` began nothing, and a key still claimed names no id: read the act under the key.
+      {:refused, why} when why != :late and not is_tuple(why) ->
+        ended(s, row, refusal(why), readings[a], now)
+
+      {:refused, why} when why != :late and elem(why, 0) != :claimed ->
+        ended(s, row, refusal(why), readings[a], now)
+
+      _unknown_or_none ->
+        # After an answer with no act, the ask again waits a pass (`@again`), so a part that
+        # answers unknown at once is not asked without pause; after a restart it is asked now.
+        by_key(s, row, readings[a], now, s.heard[a] == nil)
+    end
+  end
+
+  defp acted(s, row, _readings, _now), do: {row, s}
+
+  defp by_key(s, %{agent: a} = row, reading, now, now?) do
+    case s.act.(key(row)) do
+      {:ok, nil} when is_integer(row.act) ->
+        {{a, row}, s}
+
+      {:ok, nil} ->
+        if now?,
+          do: {{a, row}, %{s | to_ask: s.to_ask ++ [a]}},
+          else: {{a, row}, %{s | unread: true}}
+
+      {:ok, %{id: id} = act} ->
+        ended(s, %{row | act: id, reason: :stopping}, outcome(act), reading, now)
+
+      {:unknown, _why} ->
+        {{a, row}, %{s | unread: true}}
+    end
+  end
+
+  # What an attempt's end makes of its row. A refusal keeps the reading of that moment, so the
+  # agent begins again only once it differs or the recheck passed (`gated/4`).
+  defp ended(s, %{agent: a} = row, :open, _reading, _now), do: {{a, row}, s}
+
+  defp ended(s, %{agent: a} = row, :done, _reading, _now),
+    do: {{a, %{row | state: :done, reason: nil}}, s}
+
+  defp ended(s, %{agent: a} = row, {:failed, failure}, _reading, _now),
+    do: {{a, %{row | state: :failed, reason: failure}}, s}
+
+  defp ended(s, %{agent: a} = row, {:waiting, reason}, _reading, _now),
+    do: {{a, %{row | state: :waiting, reason: reason}}, s}
+
+  defp ended(s, %{agent: a} = row, {:refused, reason}, reading, now) do
+    refused = %{stamp: stamp(reading), at: now, reason: reason}
+
+    {{a, %{row | state: :waiting, reason: reason}},
+     %{s | refused: Map.put(s.refused, a, refused)}}
+  end
+
+  # A refresh refused before any act was claimed: a move of it under way, or no process, waits
+  # as a refused stop does; any other refusal keeps the process as it is, and holds the queue.
+  defp refusal({:moving, _} = why), do: {:refused, why}
+  defp refusal({:not_running, _}), do: {:refused, :not_running}
+  defp refusal(:no_session), do: {:refused, :not_running}
+  defp refusal(why), do: {:failed, %{outcome: :kept, new: {:refused, why}, old: nil}}
+
+  # Its safe moment, for an agent its own facts free: a refusal whose reading has not changed
+  # and whose recheck has not passed keeps its reason, and the one recheck timer is set for it;
+  # else `safe:` decides. Only an agent safe now stays free, so one not safe takes no turn.
+  defp gated(s, {a, %{state: :waiting, reason: :free} = row}, reading, now) do
+    refused = s.refused[a]
+
+    cond do
+      refused && refused.stamp == stamp(reading) && now < refused.at + s.recheck ->
+        {{a, %{row | reason: refused.reason}}, rechecked(s, refused.at + s.recheck - now)}
+
+      true ->
+        case s.safe.(reading) do
+          :safe -> {{a, row}, s}
+          {:not_safe, why} -> {{a, %{row | reason: why}}, s}
+        end
+    end
+  end
+
+  defp gated(s, row, _reading, _now), do: {row, s}
+
+  defp rechecked(%{recheck_timer: nil} = s, wait),
+    do: %{s | recheck_timer: Process.send_after(self(), :recheck, wait)}
+
+  defp rechecked(s, _wait), do: s
+
+  # Begin: the agent whose turn it is, a new attempt, its row written before its act is asked.
+  defp begun(s, {a, _}, rows) do
+    case placed(s.config, rows, a) do
+      %{state: :waiting, reason: :free} = row ->
+        row = %{row | state: :handing_over, reason: :asking, attempt: row.attempt + 1, act: nil}
+        {{a, row}, %{s | to_ask: s.to_ask ++ [a], refused: Map.delete(s.refused, a)}}
+
+      row ->
+        {{a, row}, s}
+    end
+  end
+
+  # The ask, once its row is written: in a task, bounded, so the queue answers meanwhile.
+  defp ask(%{asking: nil, to_ask: [a | _]} = s) do
+    %{target: target} = row = s.rows[a]
+    {key, refresh, queue} = {key(row), s.refresh, self()}
+    {pid, ref} = spawn_monitor(fn -> send(queue, {:asked, self(), refresh.(a, target, key)}) end)
+    timer = Process.send_after(self(), {:ask_bound, ref}, s.ask)
+    %{s | to_ask: [], asking: %{agent: a, key: key, pid: pid, ref: ref, timer: timer}}
+  end
+
+  defp ask(s), do: %{s | to_ask: []}
 
   # Its first pass reads the rows a restart left. A row whose own target stays is kept, and so
   # is one whose act is under way: that act keeps its own target, so its row says nothing of the
@@ -231,7 +420,8 @@ defmodule CodingAgentFramework.Handover do
     end)
   end
 
-  defp under_way?(row), do: row.state == :handing_over and is_integer(row.act)
+  # Under way from its begin: an act may be claimed before its answer is heard.
+  defp under_way?(row), do: row.state == :handing_over
 
   # What its own facts give an agent that is not handing over, done or failed; any other row
   # stays, its facts read again to show what runs now.
@@ -241,9 +431,12 @@ defmodule CodingAgentFramework.Handover do
         facts = Facts.read(reading, want(s.config, agent))
         row = row || fresh(agent, target, nil)
 
-        if row.state in [:handing_over, :done, :failed],
-          do: %{row | facts: read_facts(facts)},
-          else: judged(%{row | target: target}, facts)
+        row =
+          if row.state in [:handing_over, :done, :failed],
+            do: %{row | facts: read_facts(facts)},
+            else: judged(%{row | target: target}, facts)
+
+        {row, reading}
 
       {:unknown, _why} ->
         :unknown
@@ -321,6 +514,102 @@ defmodule CodingAgentFramework.Handover do
       passed: nil
     }
   end
+
+  @doc """
+  The key an attempt's act is claimed under (`Handover.tla`'s OneActPerAttempt): its agent,
+  target and attempt, so an ask again under it finds the same act, and no two attempts share one.
+
+      iex> target = %{release: "2.1.330", model: "m-2", account: nil}
+      iex> CodingAgentFramework.Handover.key(%{agent: "a-main", target: target, attempt: 3})
+      "handover:a-main:2.1.330:m-2:own:3"
+  """
+  @spec key(map) :: String.t()
+  def key(%{agent: agent, target: target, attempt: attempt}),
+    do:
+      Enum.join(
+        ["handover", agent, target.release, target.model, target.account || "own", attempt],
+        ":"
+      )
+
+  @doc """
+  What a refresh's act, as the ledger keeps it, makes of its agent's row: `:open` while it
+  runs; `:done` once verified; `{:refused, reason}` for a stop refused, by its first blocker's
+  name (the agent waits, and begins again only at a cue); `{:waiting, :not_begun}` for an act
+  swept or cut before its begin; `{:failed, failure}` for a way back (`:back`), a row left down
+  (`:down`), a target refused untouched (`:kept`), or any other end (`:unknown`). The act is
+  `%{id, status, outcome, reason, answer}`, its reason and answer read from their JSON.
+
+      iex> alias CodingAgentFramework.Handover
+      iex> Handover.outcome(%{status: "acted", outcome: nil, reason: nil, answer: nil})
+      :open
+      iex> Handover.outcome(%{status: "settled", outcome: "verified", reason: nil, answer: nil})
+      :done
+      iex> Handover.outcome(%{status: "settled", outcome: "failed", reason: ["unbegun", ["a draft"]],
+      ...>   answer: %{"blockers" => [%{"kind" => "draft", "refused" => "box"}]}})
+      {:refused, :draft}
+      iex> Handover.outcome(%{status: "settled", outcome: "failed", reason: "not_begun", answer: nil})
+      {:waiting, :not_begun}
+      iex> Handover.outcome(%{status: "settled", outcome: "failed", reason: ["down", "a", "b"],
+      ...>   answer: nil})
+      {:failed, %{outcome: :down, new: "a", old: "b"}}
+      iex> Handover.outcome(%{status: "settled", outcome: "failed", reason: ["trust", "v", "why"],
+      ...>   answer: nil})
+      {:failed, %{outcome: :kept, new: {:refused, {:trust, "v", "why"}}, old: nil}}
+  """
+  @spec outcome(map) :: :open | :done | {:refused | :waiting, term} | {:failed, map}
+  def outcome(%{status: status}) when status in ["claimed", "acted"], do: :open
+  def outcome(%{status: "interrupted"}), do: {:waiting, :not_begun}
+  def outcome(%{outcome: "verified"}), do: :done
+
+  def outcome(%{outcome: "failed", reason: reason, answer: answer}) do
+    case reason do
+      "not_begun" ->
+        {:waiting, :not_begun}
+
+      ["unbegun" | _] ->
+        {:refused, blocker(answer)}
+
+      ["back", first | _] ->
+        {:failed, %{outcome: :back, new: first, old: nil}}
+
+      ["down", first, second | _] ->
+        {:failed, %{outcome: :down, new: first, old: second}}
+
+      ["pick", why | _] ->
+        {:failed, %{outcome: :kept, new: {:refused, {:pick, why}}, old: nil}}
+
+      ["trust", to, why | _] ->
+        {:failed, %{outcome: :kept, new: {:refused, {:trust, to, why}}, old: nil}}
+
+      other ->
+        {:failed, %{outcome: :unknown, new: other, old: nil}}
+    end
+  end
+
+  def outcome(%{outcome: outcome, reason: reason}),
+    do: {:failed, %{outcome: :unknown, new: {outcome, reason}, old: nil}}
+
+  # A refused stop by its first blocker, in the drain's words (`Mover.refresh/5`).
+  defp blocker(%{"blockers" => [first | _]}), do: held(first)
+  defp blocker(_answer), do: {:stop, nil}
+
+  defp held(%{"kind" => "background"} = b), do: {:background, b["pid"], b["command"]}
+  defp held(%{"kind" => "stop"} = b), do: {:stop, b["refused"]}
+
+  defp held(%{"kind" => kind}) do
+    case kind do
+      "turn" -> :turn
+      "sending" -> :sending
+      "call" -> :call
+      "draft" -> :draft
+      "dialog" -> :dialog
+      other -> {:stop, other}
+    end
+  end
+
+  # A reading's moment, as far as a refused stop knows it.
+  defp stamp(nil), do: nil
+  defp stamp(reading), do: Map.take(reading, [:line_at, :status])
 
   defp want(config, agent) do
     want = config.agents[agent]

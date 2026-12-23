@@ -5,6 +5,7 @@ defmodule CodingAgentFramework.HandoverPureTest do
 
   doctest Config
   doctest Facts
+  doctest CodingAgentFramework.Handover, only: [key: 1, outcome: 1]
 
   @m %{model: "m-1"}
 
