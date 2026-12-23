@@ -371,13 +371,14 @@ defmodule CodingAgentFramework.DelegatesTest do
   alias CodingAgentFramework.{Mailbox, Mover}
   alias CodingAgentFramework.{Scheduler, Sessions, SessionsSetup, Stream, Transcripts, Usage}
   alias CodingAgentFramework.ClaudeCLI.Options
+  alias CodingAgentFramework.Delegates.{Table, Turn, Work}
 
   # A start granted its seat goes on as a call of Sessions, a real start of the stand-in, which
-  # Delegates bounds by its own `@call`, 30 s. A wait for that start is as long: on a loaded host
-  # the grant came in time and the start took longer than 10 s (F-838). After the grant no cue is
-  # owed, as the call's answer is a message, so this wait hides no lost cue.
+  # Delegates bounds by its own `@call`, 30 s. Two tests waited 10 s for it, failed on a loaded
+  # macOS host, and passed there with this bound (F-838). The log does not show where the time
+  # went, so this bound is the code's, not a measured one. A wait with it fails at once when the
+  # start ends another way (`until_running/3`), so it hides no refused start.
   @started 30_000
-  alias CodingAgentFramework.Delegates.{Table, Turn, Work}
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Sessions.Turn, as: SessionsTurn
 
@@ -1083,7 +1084,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       allow(ctx, one, u)
       reported(ctx, one)
       {:ok, _} = freed(ctx, scheduler, one)
-      {:ok, two} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end, @started)
+      {:ok, two} = until_running(ctx, "app-unit-two", @started)
 
       # It finishes in turn, and the waiting start is answered its lease.
       reported(ctx, two.id)
@@ -1156,7 +1157,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       allow(ctx, one, u)
       reported(ctx, one)
       {:ok, _} = freed(ctx, scheduler, one)
-      {:ok, row} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end, @started)
+      {:ok, row} = until_running(ctx, "app-unit-two", @started)
       assert row.id == two and row.start == nil
       assert [%{req: %{id: "later"}}] = :sys.get_state(scheduler).entries
 
@@ -1271,8 +1272,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       reported(ctx, one)
       {:ok, _} = freed(ctx, scheduler, one)
 
-      assert {:ok, %{id: ^two}} =
-               await(fn -> ok(latest(ctx, "app-unit-two", "running")) end, @started)
+      assert {:ok, %{id: ^two}} = until_running(ctx, "app-unit-two")
     end
 
     test "a lease answer that meets a busy store is served again, and nothing dies", ctx do
@@ -1629,8 +1629,56 @@ defmodule CodingAgentFramework.DelegatesTest do
   defp begin(ctx, branch, opts \\ []),
     do: Delegates.start_delegate(current(ctx), "main", "app", branch, "opus", "Go.", opts)
 
-  defp latest(ctx, name, status),
-    do: Enum.find(Table.latest(ctx.dtable, "test"), &(&1.name == name and &1.status == status))
+  # The row of `name`'s start once it runs (`finished` is reached only through `running`). Any
+  # other end fails at once with the row, as a wait for `running` alone read each as nil (F-838).
+  # Run out, it names the row, Delegates' waits in memory and the Scheduler's entries and leases.
+  defp until_running(ctx, name, bound \\ scaled(5_000)) do
+    newest = fn -> Enum.find(Table.latest(ctx.dtable, "test"), &(&1.name == name)) end
+
+    check = fn ->
+      case newest.() do
+        %{status: status} = row when status in ~w(running finished) -> {:ok, {:ran, row}}
+        %{status: status} = row when status in ~w(waiting starting) -> {:not_yet, row}
+        nil -> {:not_yet, nil}
+        row -> {:ok, {:ended, row}}
+      end
+    end
+
+    case await_or_timeout(check, bound) do
+      {:ok, {:ran, row}} ->
+        {:ok, row}
+
+      {:ok, {:ended, row}} ->
+        flunk("#{name}'s start ended #{row.status}, not running: #{inspect(row)}")
+
+      {:timeout, _} ->
+        flunk(
+          "#{name}'s start not running within #{bound} ms; its row: #{inspect(newest.())}; " <>
+            "Delegates' waits: #{inspect(waits_in_memory(ctx))}; " <>
+            "the Scheduler's: #{inspect(scheduled(ctx[:scheduler]))}"
+        )
+    end
+  end
+
+  defp waits_in_memory(ctx) do
+    pending = :sys.get_state(current(ctx), 5_000).pending
+    Map.new(pending, fn {key, wait} -> {key, Map.take(wait, [:id, :name, :from, :seat])} end)
+  catch
+    :exit, why -> {:no_state, why}
+  end
+
+  defp scheduled(nil), do: nil
+
+  defp scheduled(scheduler) do
+    entries = for e <- :sys.get_state(scheduler, 5_000).entries, do: {e.req.id, e.pid}
+
+    leases =
+      for l <- Scheduler.leases(scheduler), do: Map.take(l, [:holder, :outcome, :released_at])
+
+    %{entries: entries, leases: leases}
+  catch
+    :exit, why -> {:no_state, why}
+  end
 
   # A Scheduler over a seat, and a Delegates that asks it, in place of the setup's.
   defp with_scheduler(ctx, more) do
