@@ -7117,6 +7117,17 @@ The repo and its acts are the app's config, never the framework's code:
   line. The holder's next land of such a number finds it at origin and passes as an edit when
   the first commit that added the file holds the mark's blob; it then ends the row. Other bytes
   are someone else's record, and stay refused `{:taken_at_origin, path}`.
+- **A row from before the mark** (F-804b, `Confirm`) has no blob, so no land repairs it.
+  `unconfirmed/2` lists such rows: no mark, no land's end, their key at origin. Each comes with
+  the first commit that added the file and the holder's last land act. Only a person can tell a
+  holder's push that was never recorded from someone else's record of a reserved number.
+  `confirm/4` takes that decision from the operator alone: a path and the commit that added it.
+  It refuses each check on its own:
+  - a commit origin does not hold;
+  - one that is not the file's first add, the add the repair reads;
+  - a row that is landed or already marked.
+  It then writes that commit's blob as the mark. The holder's next land repairs the row, and no
+  one writes the store by hand.
 - **Rows and reach.** Each act, and each next number, is a row in `Acts` before it runs, with
   the caller, the repo, the act and its args, settled with its outcome. The operator reaches
   every repo, a main session the repos of its project, and a delegate only with `delegates:

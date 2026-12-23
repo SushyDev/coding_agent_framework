@@ -723,6 +723,92 @@ defmodule CodingAgentFramework.RepoActsTest do
     end
   end
 
+  describe "a confirm of a row from before the mark (F-804b)" do
+    # Lands `name` with `text` as `caller`: an edit brings new bytes, as the land's commit needs.
+    defp edit(c, repos, caller, name, text) do
+      draft = Path.join(c.drafts, name)
+      File.write!(draft, text)
+      RepoActs.run(repos, caller, [{"land", %{"files" => [draft]}}])
+    end
+
+    defp head(c, dir), do: String.trim(run!(c.git, ["-C", dir, "rev-parse", "HEAD"], c.dir))
+
+    test "the operator confirms a row from before the mark, and its holder's next land repairs it",
+         c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+
+      # As before F-804: the holder's record reached origin, and its row has no mark.
+      File.write!(Path.join(c.work, "facts/K-8.md"), "m1 K-8.md")
+      commit!(c.git, c.work, "a land before the mark")
+      add = head(c, c.work)
+
+      assert edit(c, repos, "m1", "K-8.md", "amended") ==
+               {:refused, {:taken_at_origin, "facts/K-8.md"}}
+
+      assert {:ok, [row]} = RepoActs.unconfirmed(repos, "op")
+
+      assert %{key: "K-8", folder: "facts", by: "m1", path: "facts/K-8.md", commit: ^add} = row
+      assert %{act: "repo:land"} = row.act
+
+      assert RepoActs.confirm(repos, "op", "facts/K-8.md", add) == {:ok, "K-8"}
+      assert RepoActs.unconfirmed(repos, "op") == {:ok, []}
+      assert edit(c, repos, "m1", "K-8.md", "amended") == {:ok, ["landed 1"]}
+      assert {:ok, [%{ended_by: "land"}]} = RepoActs.reservations(repos)
+
+      assert {:ok, [%{actor: "op", outcome: "verified"}]} =
+               Acts.rows(c.ledger, act: "repo:confirm")
+    end
+
+    test "a confirm refuses each of its checks on its own", c do
+      repos = c.start.(%{})
+
+      first =
+        String.trim(run!(c.git, ["-C", c.origin, "rev-list", "--max-parents=0", "main"], c.dir))
+
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+
+      File.write!(Path.join(c.work, "facts/K-8.md"), "by hand")
+      commit!(c.git, c.work, "add K-8")
+      add = head(c, c.work)
+      File.write!(Path.join(c.work, "facts/K-8.md"), "edited")
+      commit!(c.git, c.work, "edit K-8")
+      edited = head(c, c.work)
+
+      # A commit the checkout holds and origin does not.
+      File.write!(Path.join(c.kb, "facts/K-8.md"), "never pushed")
+      run!(c.git, ["add", "-A"], c.kb)
+
+      run!(
+        c.git,
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "local"],
+        c.kb
+      )
+
+      local = head(c, c.kb)
+      none = String.duplicate("0", 40)
+      blob = String.trim(run!(c.git, ["-C", c.work, "rev-parse", "HEAD:facts/K-8.md"], c.dir))
+
+      for {caller, path, commit, why} <- [
+            {"m1", "facts/K-8.md", add, {:not_allowed, "m1"}},
+            {"op", "facts/K-8.md", "HEAD", {:no_commit, "HEAD"}},
+            {"op", "facts/K-8.md", none, {:no_commit, none}},
+            {"op", "facts/K-8.md", blob, {:no_commit, blob}},
+            {"op", "facts/K-8.md", local, {:not_on_origin, local}},
+            {"op", "facts/K-8.md", edited, {:not_the_add, edited, add}},
+            {"op", "facts/K-1.md", first, {:not_reserved, "K-1.md"}}
+          ],
+          do: assert(RepoActs.confirm(repos, caller, path, commit) == {:refused, why})
+
+      assert RepoActs.unconfirmed(repos, "m1") == {:refused, {:not_allowed, "m1"}}
+
+      assert RepoActs.confirm(repos, "op", "facts/K-8.md", add) == {:ok, "K-8"}
+      assert RepoActs.confirm(repos, "op", "facts/K-8.md", add) == {:refused, {:marked, "K-8"}}
+      assert edit(c, repos, "m1", "K-8.md", "mine") == {:ok, ["landed 1"]}
+      assert RepoActs.confirm(repos, "op", "facts/K-8.md", add) == {:refused, {:landed, "K-8"}}
+    end
+  end
+
   describe "a land given its folder (F-612)" do
     # Files `names` under the checkout's `facts` and lands `paths` in the same turn, as `caller`.
     defp file_and_add(c, repos, caller, names, paths) do
