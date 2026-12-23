@@ -124,6 +124,12 @@ readerVars == <<off, fgen, rw, lin, rheld, rinc, rphase, racct, pending, rrestar
 settleVars == <<dphase, held, kstamp, kgen, asked, resting, lost, calls, restarts>>
 vars == <<fileVars, readerVars, settleVars>>
 
+\* The ghost count of calls stops one past the most CallsBounded allows, so a break that
+\* calls at every settle has finite states. It never hides a violation: any count over the
+\* bound reads as CallCap, which is over it too.
+CallCap == Restarts + ReaderRestarts + Moves + LostAsks + 2
+Called == IF calls < CallCap THEN calls + 1 ELSE calls
+
 \* What a settle reads of the reader, with no file read (`Transcripts.reached/4`).
 Stamp(x) ==
     LET l == IF Break = "NoLineage" THEN 0 ELSE lin[x] IN
@@ -188,7 +194,7 @@ Ask ==
     /\ dphase = "idle" /\ ~rheld[acct] /\ ~resting
     /\ IF Break = "AskOnce" THEN asked = NoAsk ELSE asked # <<acct, rinc>>
     /\ Sizing(acct)
-    /\ dphase' = "calling" /\ calls' = calls + 1
+    /\ dphase' = "calling" /\ calls' = Called
     /\ asked' = IF Break = "AskedAtCall" THEN <<acct, rinc>> ELSE asked
     /\ UNCHANGED fileVars /\ UNCHANGED <<off, fgen, rw, lin, rheld, rinc, rrestarts>>
     /\ UNCHANGED <<held, kstamp, kgen, resting, lost, restarts>>
@@ -216,7 +222,7 @@ CallAgain ==
     /\ Break = "CallEachSettle"
     /\ dphase = "idle" /\ rheld[acct]
     /\ Sizing(acct)
-    /\ dphase' = "calling" /\ calls' = calls + 1
+    /\ dphase' = "calling" /\ calls' = Called
     /\ UNCHANGED fileVars /\ UNCHANGED <<off, fgen, rw, lin, rheld, rinc, rrestarts>>
     /\ UNCHANGED <<held, kstamp, kgen, asked, resting, lost, restarts>>
 
@@ -296,9 +302,13 @@ ReaderRestart ==
     /\ UNCHANGED fileVars /\ UNCHANGED <<racct, pending>>
     /\ UNCHANGED <<held, kstamp, kgen, asked, resting, lost, calls, restarts>>
 
+\* A settle and a reader with nothing under way may do nothing: a run that has used up its
+\* bounded steps ends here, not in a deadlock. Liveness still asks each fair step to come.
+Done == dphase = "idle" /\ rphase = "idle" /\ UNCHANGED vars
+
 Next ==
     \/ Append \/ Rewrite \/ Move \/ TimerSize \/ Ask \/ LostAsk \/ RestEnds \/ CallAgain
-    \/ Look \/ ReaderRead \/ Answer \/ Text \/ Restart \/ ReaderRestart
+    \/ Look \/ ReaderRead \/ Answer \/ Text \/ Restart \/ ReaderRestart \/ Done
 
 \* The settle's steps happen while they can; an ask may wait for the reader's pass.
 \* A lost ask is not fair: only so many happen (LostAsks).
@@ -320,7 +330,7 @@ TypeOK ==
     /\ nextGen \in 1..Rewrites + 1
     /\ rphase \in {"idle", "sized"} /\ racct \in Accts /\ pending \in BOOLEAN
     /\ dphase \in {"idle", "calling", "read", "stamped"}
-    /\ kgen \in Gens /\ calls \in Nat /\ resting \in BOOLEAN /\ lost \in 0..LostAsks
+    /\ kgen \in Gens /\ calls \in 0..CallCap /\ resting \in BOOLEAN /\ lost \in 0..LostAsks
     /\ rewrites \in 0..Rewrites /\ moves \in 0..Moves
     /\ restarts \in 0..Restarts /\ rrestarts \in 0..ReaderRestarts
 

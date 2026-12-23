@@ -12,25 +12,30 @@
 (*                                                                         *)
 (* Now a read takes at most `Chunk` bytes from the row's stored place:    *)
 (* where the reading has come to, whether the mark is found, the turn     *)
-(* open there, and that turn's lines folded so far. It takes the whole    *)
-(* lines in the chunk, and a line cut at the chunk's end is left for the  *)
-(* next read, which starts at that line (Breaks "CutLost", "CutTwice").   *)
-(* A chunk that holds no whole line is a line longer than the chunk: that *)
+(* open there, and that turn's summary so far. It takes the whole lines   *)
+(* in the chunk, and a line cut at the chunk's end is left for the next   *)
+(* read, which starts at that line (Breaks "CutLost", "CutTwice"). A      *)
+(* chunk that holds no whole line is a line longer than the chunk: that   *)
 (* line is read whole by itself, so the reading still moves               *)
 (* (Break "BigLineStuck"). A read that ran out of its budget is one not   *)
 (* made: what earlier chunks stored stands, and the next read goes on     *)
 (* from it (Break "Unchunked": one read to the end, which a bound smaller *)
-(* than the file always cuts).                                            *)
+(* than the file always cuts). The open turn's summary is stored whole,   *)
+(* however long the turn (Break "MarksCapped": a summary past a cap keeps *)
+(* the place where it was, and the reading never moves again).            *)
 (*                                                                         *)
-(* A read's turns are told first, through Mailbox, and only then is the   *)
+(* A read's turns are told next, through Mailbox, and only then is the    *)
 (* place written, in a step of its own: a Mailbox that cannot take them   *)
 (* leaves the place where it was, so the next read tells them again, and  *)
 (* Mailbox, keyed by the turn, stores each once (Break "WriteFirst": a    *)
-(* place written before its turns are told loses them). A write that      *)
-(* meets the busy store leaves the place too. A place is written only     *)
-(* when it moved, once per chunk at most. It is stored, so a restart goes *)
-(* on from it (Break "PlaceInMemory"). A rewritten file starts a new      *)
-(* place: the place names the file it was read in.                        *)
+(* place written before its turns are told loses them). A turn's reply is *)
+(* read for its telling by where its line is, not kept: a file rewritten  *)
+(* since the place was read answers not read, and nothing is told (Break  *)
+(* "ReplyAnyLine": another line's text is told). A write that meets the   *)
+(* busy store leaves the place too. A place is written only when it       *)
+(* moved, once per chunk at most. It is stored, so a restart goes on from *)
+(* it (Break "PlaceInMemory"). A rewritten file starts a new place: the   *)
+(* place names the file it was read in.                                   *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Delegates: the finished row's reads of its *)
 (* turns (`turns_read/4`, `turn_of/4`, `report_turn/3`) from the place    *)
@@ -38,7 +43,8 @@
 (* and Mailbox's store of a turn told, keyed by its uuid.                 *)
 (*                                                                         *)
 (* Left abstract: bytes (a line is its kind and its length), what a turn  *)
-(* says (a turn is its lines), when its stamp says the file moved         *)
+(* says (a turn is its lines, and its summary is the list of them; its    *)
+(* reply is its last line), when its stamp says the file moved            *)
 (* (`TurnKept.tla`: a read is made only then), the open last turn's end   *)
 (* (told when its session reads it ended, as before), and a line too long *)
 (* for any one read, which the reader passes over as its fold does. A     *)
@@ -54,12 +60,13 @@ CONSTANTS
     MaxLines,  \* the most lines the file holds
     Lens,      \* the lengths a line may have, in bytes, its newline in it
     Chunk,     \* the most bytes one read takes
+    MarkCap,   \* Break "MarksCapped" only: the most lines an open turn's summary keeps
     Restarts,  \* the most restarts of Delegates
     Rewrites,  \* the most rewrites of the file
     Break      \* "none", or the guard removed
 
-ASSUME Break \in {"none", "Unchunked", "CutLost", "CutTwice", "BigLineStuck",
-                  "WriteFirst", "PlaceInMemory"}
+ASSUME Break \in {"none", "Unchunked", "CutLost", "CutTwice", "BigLineStuck", "MarksCapped",
+                  "WriteFirst", "ReplyAnyLine", "PlaceInMemory"}
 
 \* A line: "m" the line the report's message marked, "u" another prompt, "a" anything else.
 Kinds == {"m", "u", "a"}
@@ -73,14 +80,15 @@ VARIABLES
     fgen,      \* the file's generation: a rewrite makes a new one
     rewrites,  \* the rewrites so far
     place,     \* the row's stored place
-    dphase,    \* the settle: "idle", or "write" (its place not yet written)
+    dphase,    \* the settle: "idle", "tell" (its turns not yet told) or "write"
     next,      \* the place the read found, for its write
+    pend,      \* the turns the read found, for their telling
     told,      \* Mailbox's turns told, by file generation and turn number
     wrong,     \* ghost: a turn was told with lines that are not that turn's
     hwm,       \* ghost: the furthest place written in the file now
     restarts   \* the restarts so far
 
-vars == <<file, fgen, rewrites, place, dphase, next, told, wrong, hwm, restarts>>
+vars == <<file, fgen, rewrites, place, dphase, next, pend, told, wrong, hwm, restarts>>
 
 -----------------------------------------------------------------------------
 (* The file's bytes *)
@@ -150,24 +158,33 @@ Step(st, i) ==
 RECURSIVE Fold(_, _)
 Fold(st, t) == IF t = <<>> THEN st ELSE Fold(Step(st, Head(t)), Tail(t))
 
+\* A turn found, for its telling: whether its lines are that turn's, and where its reply is.
+Found(x) == [gen |-> fgen, k |-> x[1], right |-> Right(x[1], x[2]), last |-> x[2][Len(x[2])]]
+
 Read == LET p == From.to
             t == Taken(p)
             st == Fold([found |-> From.found, turn |-> From.turn, acc |-> From.acc,
                         tells |-> {}], t)
-        IN [place |-> [gen |-> fgen, to |-> NewTo(p, t), found |-> st.found,
-                       turn |-> st.turn, acc |-> st.acc],
-            tells |-> st.tells]
+            capped == Break = "MarksCapped" /\ Len(st.acc) > MarkCap
+        IN IF capped
+             THEN [place |-> From, tells |-> {}]
+             ELSE [place |-> [gen |-> fgen, to |-> NewTo(p, t), found |-> st.found,
+                              turn |-> st.turn, acc |-> st.acc],
+                   tells |-> {Found(x) : x \in st.tells}]
 
 Written(np) ==
     /\ place' = np
     /\ hwm' = IF hwm.gen = np.gen THEN [hwm EXCEPT !.to = IF np.to > @ THEN np.to ELSE @]
               ELSE [gen |-> np.gen, to |-> np.to]
 
+\* After the telling: the place's own write, or nothing when it was written first.
+AfterTell == IF Break = "WriteFirst" THEN "idle" ELSE "write"
+
 -----------------------------------------------------------------------------
 
 Init ==
     /\ file = <<>> /\ fgen = 0 /\ rewrites = 0
-    /\ place = Fresh(0) /\ dphase = "idle" /\ next = Fresh(0)
+    /\ place = Fresh(0) /\ dphase = "idle" /\ next = Fresh(0) /\ pend = {}
     /\ told = {} /\ wrong = FALSE /\ hwm = [gen |-> 0, to |-> 0] /\ restarts = 0
 
 \* Claude Code appends a line. Only one line is the mark's.
@@ -176,49 +193,55 @@ AppendLine ==
     /\ \E l \in Lines :
           /\ l.k = "m" => ~HasMark
           /\ file' = Append(file, l)
-    /\ UNCHANGED <<fgen, rewrites, place, dphase, next, told, wrong, hwm, restarts>>
+    /\ UNCHANGED <<fgen, rewrites, place, dphase, next, pend, told, wrong, hwm, restarts>>
 
 \* The file is rewritten: new bytes, from empty.
 Rewrite ==
     /\ rewrites < Rewrites
     /\ file' = <<>> /\ fgen' = fgen + 1 /\ rewrites' = rewrites + 1
-    /\ UNCHANGED <<place, dphase, next, told, wrong, hwm, restarts>>
+    /\ UNCHANGED <<place, dphase, next, pend, told, wrong, hwm, restarts>>
 
 \* A read whose place would move. An unchunked read larger than the bound is cut, and
-\* keeps nothing: it is the same as no read. Mailbox takes the turns it told.
+\* keeps nothing: it is the same as no read.
 ReadOk ==
     /\ dphase = "idle"
     /\ Read.place # From
     /\ Break = "Unchunked" => Size - From.to <= Chunk
-    /\ told' = told \cup {<<fgen, x[1]>> : x \in Read.tells}
-    /\ wrong' = (wrong \/ \E x \in Read.tells : ~Right(x[1], x[2]))
-    /\ IF Break = "WriteFirst"
-         THEN Written(Read.place) /\ UNCHANGED <<dphase, next>>
-         ELSE dphase' = "write" /\ next' = Read.place /\ UNCHANGED <<place, hwm>>
-    /\ UNCHANGED <<file, fgen, rewrites, restarts>>
+    /\ next' = Read.place /\ pend' = Read.tells
+    /\ dphase' = IF Read.tells # {} THEN "tell" ELSE AfterTell
+    /\ IF Break = "WriteFirst" THEN Written(Read.place) ELSE UNCHANGED <<place, hwm>>
+    /\ UNCHANGED <<file, fgen, rewrites, told, wrong, restarts>>
+
+\* Mailbox takes the turns, each reply read where its line is. A file rewritten since the
+\* read answers not read: nothing is told, and the place is not written.
+TellOk ==
+    /\ dphase = "tell"
+    /\ IF (\A x \in pend : x.gen = fgen) \/ Break = "ReplyAnyLine"
+         THEN /\ told' = told \cup {<<x.gen, x.k>> : x \in pend}
+              /\ wrong' = (wrong \/ \E x \in pend :
+                             ~x.right \/ (x.gen # fgen /\ x.last <= Len(file)))
+              /\ dphase' = AfterTell
+         ELSE /\ dphase' = "idle" /\ UNCHANGED <<told, wrong>>
+    /\ UNCHANGED <<file, fgen, rewrites, place, next, pend, hwm, restarts>>
 
 \* Mailbox could not store the turns (its store busy): nothing is told, and the place stays.
-ReadBusy ==
-    /\ dphase = "idle"
-    /\ Read.place # From /\ Read.tells # {}
-    /\ Break = "Unchunked" => Size - From.to <= Chunk
-    /\ IF Break = "WriteFirst"
-         THEN Written(Read.place)
-         ELSE UNCHANGED <<place, hwm>>
-    /\ UNCHANGED <<file, fgen, rewrites, dphase, next, told, wrong, restarts>>
+TellBusy ==
+    /\ dphase = "tell"
+    /\ dphase' = "idle"
+    /\ UNCHANGED <<file, fgen, rewrites, place, next, pend, told, wrong, hwm, restarts>>
 
 \* The place is written, in its own guard, with no file read under it.
 WriteOk ==
     /\ dphase = "write"
     /\ Written(next)
     /\ dphase' = "idle"
-    /\ UNCHANGED <<file, fgen, rewrites, next, told, wrong, restarts>>
+    /\ UNCHANGED <<file, fgen, rewrites, next, pend, told, wrong, restarts>>
 
 \* The write met the busy store: the place stays where it was.
 WriteBusy ==
     /\ dphase = "write"
     /\ dphase' = "idle"
-    /\ UNCHANGED <<file, fgen, rewrites, place, next, told, wrong, hwm, restarts>>
+    /\ UNCHANGED <<file, fgen, rewrites, place, next, pend, told, wrong, hwm, restarts>>
 
 \* Delegates restarts: what was in memory is gone, the stored place stays.
 Restart ==
@@ -226,13 +249,19 @@ Restart ==
     /\ restarts' = restarts + 1
     /\ dphase' = "idle"
     /\ place' = IF Break = "PlaceInMemory" THEN Fresh(-1) ELSE place
-    /\ UNCHANGED <<file, fgen, rewrites, next, told, wrong, hwm>>
+    /\ UNCHANGED <<file, fgen, rewrites, next, pend, told, wrong, hwm>>
 
-Next == AppendLine \/ Rewrite \/ ReadOk \/ ReadBusy \/ WriteOk \/ WriteBusy \/ Restart
+\* A settle with nothing under way may do nothing: a run that has read every line ends
+\* here, not in a deadlock. Liveness still asks each fair step to come.
+Done == dphase = "idle" /\ UNCHANGED vars
 
-\* A read Mailbox takes, and a write the store takes, come at last, though either may
-\* meet a busy store between.
-Fairness == SF_vars(ReadOk) /\ SF_vars(WriteOk)
+Next ==
+    \/ AppendLine \/ Rewrite \/ ReadOk \/ TellOk \/ TellBusy \/ WriteOk \/ WriteBusy
+    \/ Restart \/ Done
+
+\* A read, a telling Mailbox takes, and a write the store takes come at last, though a
+\* telling or a write may meet a busy store between.
+Fairness == SF_vars(ReadOk) /\ SF_vars(TellOk) /\ SF_vars(WriteOk)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -242,12 +271,13 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ file \in Seq(Lines) /\ Len(file) <= MaxLines
     /\ fgen \in 0..Rewrites /\ rewrites \in 0..Rewrites /\ restarts \in 0..Restarts
-    /\ dphase \in {"idle", "write"}
+    /\ dphase \in {"idle", "tell", "write"}
     /\ place.found \in BOOLEAN /\ place.to \in Nat
     /\ told \subseteq (0..Rewrites) \X (2..MaxLines)
     /\ wrong \in BOOLEAN
 
-\* A turn told holds that turn's lines, each once: none lost at a chunk's end, none twice.
+\* A turn told holds that turn's lines, each once, and its own reply: none lost at a
+\* chunk's end, none twice, and no line of another file.
 ToldRight == ~wrong
 
 \* The reading never goes back in a file it has read: a restart goes on from where it was.
