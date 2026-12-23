@@ -191,7 +191,7 @@ defmodule CodingAgentFramework.Mailbox do
   require Logger
 
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.{Accounts, Acts, Grants, Inlet, Intake, Registry, Sessions, Store}
+  alias CodingAgentFramework.{Acts, Grants, Inlet, Intake, Registry, Sessions, Store}
   alias CodingAgentFramework.Stream
   alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts, Widget}
   alias CodingAgentFramework.Sessions.{Agents, Turn}
@@ -3975,10 +3975,9 @@ defmodule CodingAgentFramework.Mailbox do
     )
   end
 
-  defp transcript(s, srow) do
-    with {:ok, dir} <- Accounts.config_dir(s.waiter.accounts, srow.account),
-         do: Transcripts.path(dir, srow.cwd, srow.session_id)
-  end
+  # By the rule every part names a row's transcript with, the reader's live pass among them
+  # (F-819), so the two never name two files for one session.
+  defp transcript(s, srow), do: Agents.transcript(s.waiter.accounts, srow)
 
   # Into an ended turn of the current process only, never to a session whose row is stopping:
   # `Sessions`' turn function for a headless session.

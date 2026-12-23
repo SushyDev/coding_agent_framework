@@ -29,6 +29,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
       ["app-main", "app-fix"]
   """
 
+  alias CodingAgentFramework.{Accounts, Transcripts}
   alias CodingAgentFramework.Sessions.{Dialog, Limit, Menu, Table}
 
   @enforce_keys [:db, :host]
@@ -422,6 +423,53 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec headless?(row | nil) :: boolean
   def headless?(%{role: "delegate"}), do: true
   def headless?(_), do: false
+
+  @doc """
+  The transcript a row's session writes: its account's config directory, its working directory
+  and its session id, by `Transcripts.path/3`. Every part that reads a row's transcript names
+  it here, so two parts never name two files for one session (F-819). A row with no session,
+  working directory or account is `{:refused, {:no_session, status}}`.
+
+      iex> alias CodingAgentFramework.{Accounts, Sessions.Agents}
+      iex> {:ok, accounts} = Accounts.new("/h", ["work"])
+      iex> Agents.transcript(accounts, %{account: "work", cwd: "/src/app", session_id: "s1"})
+      {:ok, "/h/accounts/work/claude/projects/-src-app/s1.jsonl"}
+      iex> Agents.transcript(accounts, %{account: nil, cwd: nil, session_id: nil, status: "declared"})
+      {:refused, {:no_session, "declared"}}
+  """
+  @spec transcript(Accounts.t(), map) :: {:ok, String.t()} | {:refused, term}
+  def transcript(accounts, %{account: account, cwd: cwd, session_id: sid})
+      when is_binary(account) and is_binary(cwd) and is_binary(sid) do
+    with {:ok, dir} <- Accounts.config_dir(accounts, account),
+         do: Transcripts.path(dir, cwd, sid)
+  end
+
+  def transcript(_accounts, row), do: {:refused, {:no_session, row[:status]}}
+
+  @doc """
+  The sessions of the interactive agents whose process may run, as `{account, session_id,
+  path}` (F-819): every row not free (`free?/1`) and not headless (`headless?/1`) with a
+  transcript (`transcript/2`). `Transcripts` reads them at each timed pass, so a start, a
+  resume, a move or a restart is read with no message sent. A headless delegate's transcript
+  is its `Delegates`' to read.
+
+      iex> alias CodingAgentFramework.{Accounts, Sessions.Agents}
+      iex> {:ok, accounts} = Accounts.new("/h", ["work"])
+      iex> rows = [%{account: "work", cwd: "/a", session_id: "s1", status: "running", role: nil},
+      ...>  %{account: "work", cwd: "/a", session_id: "s2", status: "ended", role: nil},
+      ...>  %{account: "work", cwd: "/a", session_id: "s3", status: "running", role: "delegate"}]
+      iex> Agents.live_sessions(rows, accounts)
+      [{"work", "s1", "/h/accounts/work/claude/projects/-a/s1.jsonl"}]
+  """
+  @spec live_sessions(t | [row], Accounts.t()) :: [{String.t(), String.t(), String.t()}]
+  def live_sessions(%__MODULE__{} = agents, accounts), do: live_sessions(rows(agents), accounts)
+
+  def live_sessions(rows, accounts) when is_list(rows) do
+    for row <- rows,
+        not free?(row) and not headless?(row),
+        {:ok, path} <- [transcript(accounts, row)],
+        do: {row.account, row.session_id, path}
+  end
 
   @doc "Whether the row's start, whose call was asked at wall-clock ms `at`, is that call's or later."
   @spec since?(row | nil, integer) :: boolean

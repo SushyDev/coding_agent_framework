@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Mains, ScreenStandIn, Tmux}
+  alias CodingAgentFramework.{Mains, ScreenStandIn, Tmux, Transcripts}
   alias CodingAgentFramework.Example.{ConfigFile, Console, Run}
 
   setup do
@@ -86,6 +86,20 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
     # brief's turn ended: an end before it is refused `{:not_idle, "busy"}`.
     assert {:ok, "idle"} = await(fn -> status(sessions, file, "idle") end)
     see.(fn -> Console.agents(caf) end, "app-epic: main of app, on one, idle")
+
+    # F-819: the tree's reader reads the main's session after its start, with no message sent
+    # since: its row names the transcript the start's prompt went into.
+    read = fn ->
+      case Transcripts.session(Run.parts(caf).transcripts, "one", sid) do
+        {:ok, %{path: path, prompts: [_ | _]}} = read ->
+          if Path.basename(path) == sid <> ".jsonl", do: read
+
+        other ->
+          {:not_yet, other}
+      end
+    end
+
+    assert {:ok, %{prompts: [_ | _]}} = await(read, scaled(20_000))
 
     assert {:ok, :ended} = Mains.end_main(mains, "app-epic")
     see.(fn -> Console.agents(caf, true) end, "app-epic: main of app, on one, ended")

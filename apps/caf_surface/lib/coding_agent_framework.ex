@@ -557,14 +557,10 @@ defmodule CodingAgentFramework do
     end
   end
 
-  defp transcript_path(_c, %{session_id: sid, status: status} = row)
-       when not is_binary(sid) or not is_binary(row.cwd) or not is_binary(row.account),
-       do: {:refused, {:no_session, status}}
-
+  # By the rule every part names a row's transcript with (F-819).
   defp transcript_path(c, row) do
     with {:ok, accounts} <- Accounts.new(c.home, c.accounts),
-         {:ok, dir} <- Accounts.config_dir(accounts, row.account),
-         do: Transcripts.path(dir, row.cwd, row.session_id)
+         do: Sessions.Agents.transcript(accounts, row)
   end
 
   # Only the workstation's `Transcripts` runs in the tree today ("Hosts").
@@ -1866,9 +1862,17 @@ defmodule CodingAgentFramework do
           do: {a, dir}
     end
 
+    # F-819: each pass of the reader also reads every live interactive agent's session, from
+    # the agent rows, so no start, resume, move or restart has to tell it. A tree with no
+    # agents has none.
+    live =
+      if Map.has_key?(w, :agents),
+        do: [live: fn -> {:ok, Sessions.Agents.live_sessions(w.agents, w.accounts)} end],
+        else: []
+
     readers = [
       {:registry, fn _ -> {Registry, [accounts: dirs.()] ++ read} end},
-      {:transcripts, fn _ -> {Transcripts, [accounts: c.accounts] ++ read} end}
+      {:transcripts, fn _ -> {Transcripts, [accounts: c.accounts] ++ read ++ live} end}
     ]
 
     [

@@ -30,6 +30,7 @@ defmodule CafExample.MixProject do
       {:caf_sessions, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
       {:caf_tmux, in_umbrella: true, only: :test},
+      {:caf_transcripts, in_umbrella: true, only: :test},
       {:caf_tool_home, in_umbrella: true},
       {:bandit, "~> 1.14"},
       {:caf_test, in_umbrella: true, only: :test}
