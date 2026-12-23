@@ -128,6 +128,28 @@ defmodule CodingAgentFramework.PromptsTest do
     end
   end
 
+  # Until answered prompt `id` has left the open list, the owners' cues handed on as `cued/1`
+  # hands them. At every check it is open `answering` or on the page of closed ones, never in
+  # neither (F-852). The open list is read first, so a prompt it no longer shows is closed.
+  defp left_open(ctx, id) do
+    {:ok, open} = Prompts.read(ctx.prompts)
+    {:ok, %{prompts: closed}} = Prompts.answered(ctx.prompts)
+
+    case Enum.find(open, &(&1.id == id)) do
+      nil ->
+        assert Enum.any?(closed, &(&1.id == id))
+
+      %{status: "answering"} ->
+        receive do
+          {:cue, cue} ->
+            Prompts.cue(ctx.prompts, cue)
+            left_open(ctx, id)
+        after
+          scaled(5_000) -> flunk("no owner's cue while #{id} is answering")
+        end
+    end
+  end
+
   defp notices(ctx, to),
     do: for(%{to_agent: ^to, kind: "prompt"} = m <- Mailbox.Table.open_rows(ctx.mtable), do: m)
 
@@ -1131,6 +1153,11 @@ defmodule CodingAgentFramework.PromptsTest do
     withdraw = {:withdraw, "Dismissed."}
     assert {:ok, _} = Prompts.answer(ctx.prompts, "ask:#{two}", withdraw, "kim")
     after_all = System.os_time(:millisecond)
+
+    # `Sessions` tells the press's caller before it marks the press `sent` on the row, and that
+    # write waits while the store is busy (F-792). Until then the dialog is open, `answering`,
+    # so the page leaves it out. Its row's write is announced (F-852).
+    left_open(ctx, dialog)
 
     assert {:ok, %{prompts: [withdrawn, answered, pressed], next: nil}} =
              Prompts.answered(ctx.prompts)
