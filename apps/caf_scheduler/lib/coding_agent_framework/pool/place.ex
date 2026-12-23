@@ -16,6 +16,8 @@ defmodule CodingAgentFramework.Pool.Place do
 
     * `name`, `os` (`"linux"` or `"darwin"`), `cores` and `mem` (bytes): what it has;
     * `has` (optional, none by default): the labels its config entry declares;
+    * `runs` (optional, nil by default for no limit): the most runs its config entry lets it
+      hold at once (F-820, `Pool.tla`'s `DeclaredRoom`), against `granted.runs`;
     * `free_cores` and `free_mem` (bytes): what its last beat measured free;
     * `veto`: nil or false, or why its pressure bars new work;
     * `granted` (optional, none by default): `%{cores: n, mem: bytes, runs: n, whole: boolean}`,
@@ -104,9 +106,9 @@ defmodule CodingAgentFramework.Pool.Place do
 
   A host is out unless it fits the needs (its `os`, the named `host`, the cores and memory it
   has, and every label the needs name among its `has`), is not vetoed, keeps a `whole` run alone (nothing granted there for a whole run, and
-  nothing beside a whole one), and has room: the cores and memory granted there and the run's
-  within what it has, and the run's within what its beat measured free less what was granted
-  since. The rest go by estimate: the median of the host's own durations; with none there,
+  nothing beside a whole one), holds fewer leases than its `runs` (F-820), and has room: the
+  cores and memory granted there and the run's within what it has, and the run's within what
+  its beat measured free less what was granted since. The rest go by estimate: the median of the host's own durations; with none there,
   the median over every host's runs, each scaled by its host's cores against this host's
   (rows of a host not given are left out, as their cores are unknown); with none at all, by free
   cores, most first. Ties go by name.
@@ -165,7 +167,8 @@ defmodule CodingAgentFramework.Pool.Place do
       `:no_beat`, `:busy`, `:full`, `{:lacks, [:local]}`);
     * `{:vetoed, veto}` for a veto that names `{:revision, read, expected}`, which no time
       clears, or `{:pressure, veto}` for any other veto;
-    * `:full`: no room by its leases or its measure, or a whole run's rule.
+    * `:full`: no room by its leases or its measure, a whole run's rule, or as many leases as
+      its `runs` (F-820), whatever its measure says.
 
       iex> alias CodingAgentFramework.Pool.Place
       iex> {:ok, needs} = Place.needs(%{has: ["browser"]})
@@ -181,6 +184,9 @@ defmodule CodingAgentFramework.Pool.Place do
       {:pressure, [{:cpu, 40.0, 25.0}]}
       iex> Place.why_not(needs, %{host | free_cores: 0})
       :full
+      iex> runs = %{cores: 1, mem: 0, runs: 1, whole: false}
+      iex> Place.why_not(needs, host |> Map.put(:runs, 1) |> Map.put(:granted, runs))
+      :full
       iex> Place.why_not(needs, %{name: "b", has: ["browser"], out: :no_beat})
       :no_beat
   """
@@ -192,7 +198,7 @@ defmodule CodingAgentFramework.Pool.Place do
       (lacks = lacks(needs, host)) != [] -> {:lacks, lacks}
       out = host[:out] -> out
       vetoed?(host) -> veto(host.veto)
-      not (alone?(needs, host) and room?(needs, host)) -> :full
+      not (alone?(needs, host) and runs?(host) and room?(needs, host)) -> :full
       true -> nil
     end
   end
@@ -287,6 +293,10 @@ defmodule CodingAgentFramework.Pool.Place do
     granted = granted(host)
     not granted.whole and (not needs.whole or granted.runs == 0)
   end
+
+  # F-820: a host whose entry names `runs` takes a run only while its leases are fewer. The
+  # count is the leases', never the measure's, which moves only at the next beat.
+  defp runs?(host), do: host[:runs] == nil or granted(host).runs < host.runs
 
   # Room by what it declared, against its leases, and by what it measured, against the grants
   # since that beat (Pool.tla's DeclaredRoom and its measure).

@@ -3393,7 +3393,16 @@ A pool host's entry may declare `has:`, labels of what it offers a run, `["brows
 "postgres"]`, each a non-empty string, none by default (F-613, `Pool.tla`'s `Covers`). They are
 the app's word, not measured: the beat does not read them, and the grant reads them from the
 config (`Hosts.pool_has/1`, the `Scheduler`'s `pool: [has: ...]`). Labels out of shape, or on
-an entry without `pool: true`, are `{:bad, :hosts, {name, :has}}`. A pool host's entry, and
+an entry without `pool: true`, are `{:bad, :hosts, {name, :has}}`. A pool host's entry may
+declare `runs:`, the most runs it holds at once, a positive integer, no limit by default
+(F-820, `Pool.tla`'s shape `runs` and `RunsHold`). The grant counts the host's unreleased
+leases, granted or sent, running, lost or ended with its end not yet read, from the rows, so a
+restart keeps the count, and a run that names the host counts as any other. At the limit the
+host is `:full`, whatever its last beat measured: a measure moves only at the next beat, and
+a run's declared cores may be fewer than it uses, so a burst of grants between two beats is
+held to the limit (`Hosts.pool_runs/1`, the `Scheduler`'s `pool: [runs: ...]`). Any other
+value, or one on an entry without `pool: true`, is `{:bad, :hosts, {name, :runs}}`. A pool
+host's entry, and
 the workstation's as a member, may declare `quiet:`, windows of local time in which the pool
 grants it no new run (F-621, "The pool", under "A lease"): `[%{from: "00:00", to: "08:30", tz:
 "Area/City"}]`, none by default. Out of shape, on an entry without `pool: true`, or in a zone
@@ -7791,8 +7800,9 @@ refused away marks nothing), `BesideOwn` (the grant does not read the copy's lea
 `RunOnly` (it reads only the run's own, F-399's rule) and `CopyUnwritten` (a lease of a run
 not alone carries no copy, F-400's rule). The ranking the model leaves a choice is
 `Pool.Place.rank/3` (F-369), a pure function: it keeps the hosts that fit the needs, are not
-vetoed, keep a whole run alone and have room by their leases and by their measure less the
-grants since it (the model's `Fits`, `Alone`, `DeclaredRoom` and measure), and orders them by
+vetoed, keep a whole run alone, hold fewer leases than their `runs:` (F-820), and have room
+by their leases and by their measure less the grants since it (the model's `Fits`, `Alone`,
+`DeclaredRoom` and measure), and orders them by
 the median of the run's own times there, else the median over every host scaled by cores,
 else by free cores. The `Scheduler`'s grant of a `where: :pool` request (F-370) is the model's
 `Grant`: it reads only a fresh beat (`age` 0, before `late_at`), so a late host takes nothing

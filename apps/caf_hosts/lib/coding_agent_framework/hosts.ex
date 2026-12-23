@@ -338,6 +338,19 @@ defmodule CodingAgentFramework.Hosts do
     do: for({name, %{pool: true} = decl} <- decls, into: %{}, do: {name, Map.get(decl, :has, [])})
 
   @doc """
+  The most runs each pool host among `decls` holds at once, its `runs:` (F-820), by name: the
+  pool's grant takes no run there while that many of its leases are unreleased. A pool host
+  with no `runs:` is left out, and has no limit.
+
+      iex> CodingAgentFramework.Hosts.pool_runs(%{"a" => %{pool: true, runs: 4},
+      ...>   "b" => %{pool: true}, "c" => %{runs: 2}})
+      %{"a" => 4}
+  """
+  @spec pool_runs(map) :: %{String.t() => pos_integer}
+  def pool_runs(decls),
+    do: for({name, %{pool: true, runs: runs}} <- decls, into: %{}, do: {name, runs})
+
+  @doc """
   The quiet windows each pool host among `decls` declares in its `quiet:` (F-621), by name: the
   spans of local time in which the pool's grant passes it over (`Pool.Quiet`'s shape). A pool
   host with no `quiet:` is left out.
