@@ -236,7 +236,58 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
   test "a place's stored bytes are read back only as a place" do
     assert {:refused, :bad_place} = Fold.place_from_binary("not a term")
     assert {:refused, :bad_place} = Fold.place_from_binary(:erlang.term_to_binary(%{a: 1}))
+    version = Fold.place_version()
+    bad = :erlang.term_to_binary({version, %{a: 1}})
+    assert {:refused, :bad_place} = Fold.place_from_binary(bad)
     place = Fold.place(@mark)
     assert {:ok, ^place} = Fold.place_from_binary(Fold.place_binary(place))
   end
+
+  # A place stored by another build of the fold may hold folds of another shape, which a map
+  # update in the fold would raise on, at every settle. It is refused, and read again from its
+  # mark.
+  test "a place another version stored is refused" do
+    place = Fold.place(@mark)
+    other = :erlang.term_to_binary({Fold.place_version() + 1, place})
+    assert {:refused, :other_version} = Fold.place_from_binary(other)
+  end
+
+  # The shape of a stored place: its keys, nested ones too, with every part a place can hold
+  # filled. A change of it fails here until `@place_version` is raised and the shape's hash
+  # below is set to the new one.
+  test "what a stored place holds changes only with its version" do
+    lines = [
+      brief(),
+      assistant("m1", "r1", nil, [call("tu1", "Bash", %{command: "x", run_in_background: true})]),
+      result("tu1", %{backgroundTaskId: "T1"}),
+      assistant("m1", "r1", nil, [call("tu2", "Agent", %{name: "w1", description: "look"})]),
+      result("tu2", %{status: "async_launched", agentId: "a1"}),
+      assistant("m1", "r1", nil, [call("tu3", "TaskStop", %{task_id: "T9"})]),
+      assistant("m1", "r1", nil, [call("tu4", "Bash", %{command: "make"})]),
+      assistant("m2", "r2", "end_turn", [text("Started.")]),
+      assistant("m3", "r3", nil, [text("And")])
+    ]
+
+    {place, []} = fold(chunks(lines, [3]), true)
+    work = place.chain.fold
+
+    # Every part of the chain's work is filled: a command, a subagent, two calls, a stop.
+    sizes = Enum.map([work.shells, work.subagents, work.inputs, work.stops], &map_size/1)
+    assert sizes == [1, 1, 2, 1]
+    assert %{fold: %{message: %{}}, reply: %{}} = place.turn
+
+    # Raise the version with the hash: a place of the old shape is then read again from its mark.
+    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {1, 57_121_147}
+  end
+
+  defp shape(%{} = map) do
+    if Enum.all?(Map.keys(map), &is_atom/1),
+      do: Map.new(map, fn {k, v} -> {k, shape(v)} end),
+      else: map |> Map.values() |> shape()
+  end
+
+  defp shape(list) when is_list(list),
+    do: list |> Enum.map(&shape/1) |> Enum.uniq() |> Enum.sort()
+
+  defp shape(_leaf), do: :leaf
 end

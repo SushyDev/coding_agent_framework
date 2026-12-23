@@ -176,6 +176,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # A stored place (F-834): the subagents not yet ended it keeps, and the longest name of one.
   @kept_open_agents 50
   @kept_name 256
+  # What a stored place holds, by number: raised with any change of its keys or of the folds in
+  # it, nested ones too, so a place an earlier build stored is read again from its mark.
+  @place_version 1
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -650,21 +653,37 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   @doc """
-  The place as bytes to store, and back: `{:ok, place}` or `{:refused, :bad_place}`. Only
-  terms the place holds are read back, never new atoms.
+  The place as bytes to store, with the version of what a place holds (`place_version/0`).
+  A stored place outlives the build that wrote it, and its folds' fields change with the fold.
   """
   @spec place_binary(map) :: binary
-  def place_binary(place), do: :erlang.term_to_binary(place)
+  def place_binary(place), do: :erlang.term_to_binary({@place_version, place})
 
-  @spec place_from_binary(binary) :: {:ok, map} | {:refused, :bad_place}
+  @doc """
+  The place `place_binary/1` stored: `{:ok, place}`, `{:refused, :other_version}` for one
+  another version of this module stored, or `{:refused, :bad_place}` for bytes that are no
+  place. Either refusal means the place is folded again from its mark. Only terms the place
+  holds are read back, never new atoms.
+  """
+  @spec place_from_binary(binary) :: {:ok, map} | {:refused, :bad_place | :other_version}
   def place_from_binary(bytes) do
     case :erlang.binary_to_term(bytes, [:safe]) do
-      %{mark: _, found: _, at: _, chain: _, turn: _} = place -> {:ok, place}
-      _ -> {:refused, :bad_place}
+      {@place_version, %{mark: _, found: _, at: _, chain: _, turn: _} = place} ->
+        {:ok, place}
+
+      {version, %{}} when is_integer(version) and version != @place_version ->
+        {:refused, :other_version}
+
+      _ ->
+        {:refused, :bad_place}
     end
   rescue
     ArgumentError -> {:refused, :bad_place}
   end
+
+  @doc "The version of what a stored place holds: raised with any change of it."
+  @spec place_version() :: pos_integer
+  def place_version, do: @place_version
 
   defp place_line(%{found: false} = p, l, at, marks) do
     if marked?(l, p.mark) do
