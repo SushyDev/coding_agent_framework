@@ -353,7 +353,9 @@ defmodule CodingAgentFramework.Scheduler do
   `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
   `history:` (a function of a key answering its `run_history` rows), `has:` (F-613, each pool
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
-  none by default), `lost:` (ms, one hour by default) and `workstation:` (F-619, "The
+  none by default), `runs:` (F-820, each pool host's name to the most runs it holds at once, a
+  positive integer, against its unreleased leases, `Pool.Place`'s `runs`; a host left out has
+  no limit, and none by default), `lost:` (ms, one hour by default) and `workstation:` (F-619, "The
   workstation as a member" above; nil by default); out of shape it stops `{:bad,
   :pool}`. The pool may also name `quiet:` (F-621, each member's name to its windows,
   `Pool.Quiet`'s shape; none by default) and `time_zone_database:` (a module that implements
@@ -1665,7 +1667,7 @@ defmodule CodingAgentFramework.Scheduler do
 
     remote =
       for m <- Pool.members(beats, leases, s.pool.hosts, t, s.away, own) do
-        m = Map.put(m, :has, Map.get(s.pool.has, m.name, []))
+        m = Map.merge(m, %{has: Map.get(s.pool.has, m.name, []), runs: s.pool.runs[m.name]})
 
         cond do
           Map.has_key?(holds, m.name) -> Map.put(m, :out, {:held, holds[m.name]})
@@ -2574,17 +2576,30 @@ defmodule CodingAgentFramework.Scheduler do
       history: fn _ -> [] end,
       lost: @lost,
       has: %{},
+      runs: %{},
       workstation: nil,
       quiet: %{},
       time_zone_database: nil
     }
 
     p = Map.merge(defaults, Map.new(opts))
-    keys = [:hosts, :beats, :history, :lost, :has, :workstation, :quiet, :time_zone_database]
+
+    keys = [
+      :hosts,
+      :beats,
+      :history,
+      :lost,
+      :has,
+      :runs,
+      :workstation,
+      :quiet,
+      :time_zone_database
+    ]
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
          is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has) and
-         member?(p.workstation) and is_map(p.quiet) and is_atom(p.time_zone_database),
+         runs?(p.runs) and member?(p.workstation) and is_map(p.quiet) and
+         is_atom(p.time_zone_database),
        do: {:ok, Map.take(p, keys)},
        else: {:stop, {:bad, :pool}}
   end
@@ -2637,6 +2652,11 @@ defmodule CodingAgentFramework.Scheduler do
     do:
       is_map(has) and
         Enum.all?(has, fn {name, labels} -> key?(name) and Place.labels?(labels) end)
+
+  # F-820: each pool host's most runs at once, a positive integer.
+  defp runs?(runs),
+    do:
+      is_map(runs) and Enum.all?(runs, fn {name, n} -> key?(name) and is_integer(n) and n > 0 end)
 
   # The other hosts it leases for: those of a `{name, host}` resource, checked by `capacity/2`.
   defp hosts(resources, host),

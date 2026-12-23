@@ -76,7 +76,11 @@ defmodule CodingAgentFramework.Config do
     labels of what it offers a run, such as `["browser", "postgres"]`, each a non-empty string,
     none by default (F-613); a run whose `needs` name labels goes only to a host that declares
     each one. Labels out of shape, or on a host without `pool: true`, are `{:bad, :hosts,
-    {name, :has}}`. A pool entry may declare `quiet:`, windows of local time in which the
+    {name, :has}}`. A pool entry may declare `runs:`, the most runs it holds at once, a
+    positive integer, no limit by default (F-820): the pool grants it no run while that many of
+    its leases are unreleased, whatever its last beat measured. Any other value, or one on a
+    host without `pool: true`, is `{:bad, :hosts, {name, :runs}}`. A pool entry may declare
+    `quiet:`, windows of local time in which the
     pool grants it no new run, `[%{from: "00:00", to: "08:30", tz: "Area/City"}]` (F-621,
     `Pool.Quiet`; a window may cross midnight), none by default. Its zone is resolved by
     `time_zone_database/0`. A window out of shape, or on a host without `pool: true`, is
@@ -1465,7 +1469,8 @@ defmodule CodingAgentFramework.Config do
 
       {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _} = decl}
       when not is_map_key(decl, :pool) or is_boolean(decl.pool) ->
-        bad_has(name, decl) || bad_awake(name, decl) || bad_copies(name, decl) ||
+        bad_has(name, decl) || bad_runs(name, decl) || bad_awake(name, decl) ||
+          bad_copies(name, decl) ||
           outside_caf_home(name, Hosts.declare(decl))
 
       {name, _} ->
@@ -1496,6 +1501,14 @@ defmodule CodingAgentFramework.Config do
 
   defp bad_has(name, decl) do
     if Map.get(decl, :pool) != true or not Place.labels?(decl.has), do: {name, :has}
+  end
+
+  # F-820: only the pool's grant reads a host's most runs, so a host outside the pool names none.
+  defp bad_runs(_name, decl) when not is_map_key(decl, :runs), do: nil
+
+  defp bad_runs(name, decl) do
+    if Map.get(decl, :pool) != true or not (is_integer(decl.runs) and decl.runs > 0),
+      do: {name, :runs}
   end
 
   # The beat's bounds are checked whenever they are given, and needed once a host is a pool

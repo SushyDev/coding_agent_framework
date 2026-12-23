@@ -632,6 +632,22 @@ defmodule CodingAgentFramework.ConfigTest do
              {:refused, {:bad, :heavy, {:needs, 0}}}
   end
 
+  # F-820: a pool host's most runs at once is a positive integer, on a pool host only.
+  test "hosts: a pool entry's runs is a positive integer" do
+    mac = Host.ssh("mac", "/usr/bin/ssh", "me@mac.local", "/bin/kill")
+    at = fn more -> %{"mac" => Map.merge(%{host: mac, dir: "/Users/me/caf"}, more)} end
+    pooled = fn more -> [pool: %{revision: "abc"}, hosts: at.(Map.put(more, :pool, true))] end
+
+    assert {:ok, %Config{}} = new(pooled.(%{runs: 4}))
+    assert {:ok, %Config{}} = new(pooled.(%{}))
+
+    for runs <- [0, -1, 1.5, "4", nil] do
+      assert new(pooled.(%{runs: runs})) == {:refused, {:bad, :hosts, {"mac", :runs}}}
+    end
+
+    assert new(hosts: at.(%{runs: 4})) == {:refused, {:bad, :hosts, {"mac", :runs}}}
+  end
+
   # F-618: every label is declared by some pool host, yet no one host meets the entry's static
   # needs together, so no run of it could be granted: refused at start, as one explicit reason.
   # The config checks only what a host declares (its name and `has`); its OS, cores and memory
