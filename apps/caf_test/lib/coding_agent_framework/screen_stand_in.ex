@@ -101,6 +101,12 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - at an Enter with `/mcp reconnect <x>` in the box, it draws the command's echo and, under
     it, `⎿`, a space, a no-break space and the text of the file `reconnect/<x>` in its dir,
     when the test wrote one, as 2.1.354 draws the line (F-781). It runs no turn, as measured;
+  - written for 2.1.354 with `switch_asks: true`, an Enter of `/model <m>` with another model
+    draws that release's "Switch model?" dialog (`model-switch`, which names Haiku 5.5 whatever
+    `m` is) and switches nothing (F-796). Enter takes its Yes: the model moves, the status line
+    is drawn again as at a plain `/model`, and the echo and "Set model to <m> …" are drawn above
+    the box. A lone Escape leaves it as it was. Each answer, `yes` or `esc`, goes to
+    `<dir>/switch_answers` (`switch_answers/1`);
   - written with `status_line: :draw`, it draws its status line (F-356): it pipes an input to
     `$CLAUDE_CONFIG_DIR/framework/statusline.sh`, the command `Accounts.prepare/3` writes with
     `programs:`, once its idle or running screen is first shown, and again at each Enter of
@@ -309,6 +315,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
     end
   end
 
+  @doc "The answers the \"Switch model?\" dialog took in `dir`, oldest first: `yes`, `esc`."
+  def switch_answers(dir) do
+    case File.read(Path.join(dir, "switch_answers")) do
+      {:ok, text} -> String.split(text, "\n", trim: true)
+      {:error, :enoent} -> []
+    end
+  end
+
   @doc "The fixtures directory of `release`, in `caf_screen`'s tests."
   def fixtures(release),
     do: Path.expand("../../../caf_screen/test/fixtures/#{release}", __DIR__)
@@ -341,6 +355,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
     if captured?.("garbled-pane.txt") do
       garbled = File.read!(Path.join(fixtures(release), "garbled-pane.txt"))
       File.write!(Path.join(screens, "garbled"), String.trim_trailing(garbled, "\n"))
+    end
+
+    if captured?.("model-switch.txt") do
+      switch = File.read!(Path.join(fixtures(release), "model-switch.txt"))
+      File.write!(Path.join(screens, "model_switch"), String.trim_trailing(switch, "\n"))
     end
 
     File.write!(Path.join(screens, "unknown_dialog"), @unknown_dialog)
@@ -460,13 +479,15 @@ defmodule CodingAgentFramework.ScreenStandIn do
       end
 
     suffix = suffix <> if(garbles != "", do: "-garbles#{garbles}", else: "")
+    asks = if opts[:switch_asks], do: "1", else: ""
+    suffix = suffix <> if(asks != "", do: "-asks", else: "")
     path = Path.join(dir, "claude-screen#{suffix}-#{release}")
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
        {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown,
-        garbles}}
+        garbles, asks}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -674,7 +695,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
      {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown,
-      garbles}} =
+      garbles, asks}} =
       flags
 
     ~s"""
@@ -691,7 +712,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # With `countdown`, the menu's count, the ticks drawn so far and the next tick's time.
     countdown='#{countdown}' ticks=0 tick_at=0 detail='#{@detail}'
     # With `menu_garbles`, the menu's first Down garbles the pane; `back` is the menu under it.
-    garbles='#{garbles}' back='' adds=()
+    garbles='#{garbles}' back='' adds=() asks='#{asks}' asked=''
     given=$(printf '%s\\n' "$@")
     while [ $# -gt 0 ]; do
       case $1 in
@@ -824,7 +845,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     paint() {
       printf '\\033[H\\033[2J'
       if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ] ||
-         [ $screen = unknown_dialog ]; then
+         [ $screen = unknown_dialog ] || [ $screen = model_switch ]; then
         #{program!(:cat)} "#{screens}/$screen"
       elif [ $screen = trust ] || [ $screen = imports ] || [ $screen = add_dir ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
@@ -1012,6 +1033,24 @@ defmodule CodingAgentFramework.ScreenStandIn do
             announce idle
           fi
         fi
+      elif [ $screen = model_switch ]; then
+        # Enter takes its selected Yes: the model moves, with 2.1.354's result line under the
+        # echo. A lone Escape leaves it, the model as it was.
+        case $key in
+          $'\\n'|$'\\r')
+            printf 'yes\\n' >> "#{dir}/switch_answers"
+            model=$asked
+            shown="$shown❯ /model $asked"$'\\n'"  ⎿  Set model to $asked and saved as your default for new sessions"$'\\n'
+            screen=idle
+            [ "$status" = draw ] && statusline
+            announce idle ;;
+          $'\\e') seq=''; IFS= read -r -N2 -t 0.2 seq
+                 if [ -z "$seq" ]; then
+                   printf 'esc\\n' >> "#{dir}/switch_answers"
+                   screen=idle
+                   announce idle
+                 fi ;;
+        esac
       elif [ $screen = theme ] || [ $screen = security_notes ]; then
         # An onboarding screen goes on at Enter, with its selected default (F-499).
         case $key in
@@ -1060,6 +1099,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
       elif [ "$key" = $'\\n' ] || [ "$key" = $'\\r' ]; then
         [ $screen = running ] && continue
         printf '%s\\n' "${box//$'\\n'/\\\\n}" >> "#{dir}/submitted"
+        # With `switch_asks`, a `/model` to another model draws 2.1.354's "Switch model?" dialog
+        # and switches only on its Yes (F-796); its answer goes to `<dir>/switch_answers`.
+        if [ -n "$asks" ] && [[ $box == '/model '* ]] && [ "${box#/model }" != "$model" ]; then
+          asked=${box#/model } box='' view='' pastes=0 screen=model_switch
+          read -t 0 || draw
+          continue
+        fi
         # `/model <m>` and `/effort <l>`: local commands that run no turn (F-353's assumption);
         # the value moves, and the status line is drawn again unless the stand-in is `:still`.
         if [[ $box == '/model '* ]] || [[ $box == '/effort '* ]]; then

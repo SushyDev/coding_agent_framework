@@ -169,8 +169,11 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  # A command with arguments (`/model haiku`) is known by its first word.
   defp command(reading, command) do
-    case Map.fetch(Map.get(reading, :commands, %{}), command) do
+    [word | _] = String.split(command, " ", parts: 2)
+
+    case Map.fetch(Map.get(reading, :commands, %{}), word) do
       {:ok, c} -> {:ok, c}
       :error -> {:refused, {:unknown_command, command}}
     end
@@ -277,6 +280,74 @@ defmodule CodingAgentFramework.Screen do
       line
     else
       _ -> nil
+    end
+  end
+
+  @doc ~S"""
+  Whether a `:model_switch` dialog, with its Yes selected, switches to `model`, a word a
+  `/model` takes: an alias (`haiku`) or a model id (`claude-haiku-5-5`). The dialog names the
+  model as Claude Code shows it ("Haiku 5.5"); that name, in lower case with its spaces and dots
+  as dashes (`haiku-5-5`), names `model` when one of the two is a run of the other's
+  dash-separated parts. Any other dialog, a Yes not selected, or a name that does not map to
+  `model` is refused, naming what was shown: such a dialog is never pressed (F-796).
+
+      iex> screen = %{state: :dialog, kind: :model_switch,
+      ...>   options: ["Yes, switch to Haiku 5.5", "No, go back"], selected: "Yes, switch to Haiku 5.5"}
+      iex> CodingAgentFramework.Screen.switch_to(screen, "claude-haiku-5-5")
+      {:ok, "Haiku 5.5"}
+      iex> CodingAgentFramework.Screen.switch_to(screen, "haiku")
+      {:ok, "Haiku 5.5"}
+      iex> CodingAgentFramework.Screen.switch_to(screen, "opus")
+      {:refused, {:model_switch, "Haiku 5.5"}}
+  """
+  @spec switch_to(t, String.t()) ::
+          {:ok, String.t()} | {:refused, {:model_switch, String.t() | nil} | :no_dialog}
+  def switch_to(%{state: :dialog, kind: :model_switch} = screen, model) do
+    name = switch_name(screen)
+
+    cond do
+      name == nil or screen.selected != hd(screen.options) -> {:refused, {:model_switch, name}}
+      names_model?(name, model) -> {:ok, name}
+      true -> {:refused, {:model_switch, name}}
+    end
+  end
+
+  def switch_to(_screen, _model), do: {:refused, :no_dialog}
+
+  @doc """
+  The model a `:model_switch` dialog's Yes, its first option, names as Claude Code shows it, or
+  nil for any other screen or a first option that is not "Yes, switch to <name>".
+
+      iex> CodingAgentFramework.Screen.switch_name(%{state: :dialog, kind: :model_switch,
+      ...>   options: ["Yes, switch to Haiku 5.5", "No, go back"], selected: "No, go back"})
+      "Haiku 5.5"
+      iex> CodingAgentFramework.Screen.switch_name(%{state: :idle})
+      nil
+  """
+  @spec switch_name(t | map) :: String.t() | nil
+  def switch_name(%{state: :dialog, kind: :model_switch, options: [yes | _]}) do
+    case Regex.run(~r/\AYes, switch to (.+)\z/u, yes) do
+      [_, name] -> name
+      nil -> nil
+    end
+  end
+
+  def switch_name(_screen), do: nil
+
+  # An alias (`opus`) names every version of its family: the shown name's first word. An id
+  # names one version: past `claude-` and before a date of 8 digits, it is the shown name
+  # whole, so `claude-opus-5-6` never matches "Opus 5" and `claude-opus-5` never "Opus 5.6".
+  defp names_model?(name, model) do
+    shown = name |> String.downcase() |> String.replace(~r/[\s.]+/u, "-")
+    asked = String.downcase(model)
+
+    if asked =~ ~r/\A[a-z]+\z/ do
+      shown == asked or String.starts_with?(shown, asked <> "-")
+    else
+      case Regex.run(~r/\A(?:claude-)?(.+?)(?:-\d{8})?\z/, asked) do
+        [_, version] -> version == shown
+        nil -> false
+      end
     end
   end
 

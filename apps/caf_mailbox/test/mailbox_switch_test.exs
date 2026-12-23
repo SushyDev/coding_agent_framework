@@ -116,6 +116,23 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert %{model: "opus"} = row(ctx)
   end
 
+  # F-796, PressNamesAsked: on 2.1.354 a `/model` into a warm cache draws "Switch model?". The
+  # dialog that names the model asked for is pressed once and the switch reads back; one that
+  # names another model is never pressed, the answer names it, and the row is unchanged.
+  test "a /model's Switch model? dialog is pressed only for the model asked", ctx do
+    main(ctx, ctx.sessions, status_line: :draw, release: "2.1.354", switch_asks: true)
+    m = mailbox(ctx, ctx.sessions)
+
+    assert {:ok, %{model: "haiku"}} = Mailbox.set_model(m, "main", "haiku")
+    assert ScreenStandIn.switch_answers(ctx.dir) == ["yes"]
+    assert %{model: "haiku"} = row(ctx)
+
+    assert {:unknown, {:model_switch, "Haiku 5.5"}} = Mailbox.set_model(m, "main", "sonnet")
+    assert ScreenStandIn.switch_answers(ctx.dir) == ["yes"]
+    assert ScreenStandIn.submitted(ctx.dir) == ["/model haiku", "/model sonnet"]
+    assert %{model: "haiku"} = row(ctx)
+  end
+
   # F-353's new-3: a switch to the value a fresh reading names types nothing, and the row is
   # written as a confirmed switch writes it.
   test "a switch to the value in force answers ok with nothing typed", ctx do
@@ -196,9 +213,9 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     claude =
       ScreenStandIn.write!(
         ctx.dir,
-        "2.1.322",
+        Keyword.get(opts, :release, "2.1.322"),
         stand_in_idle(),
-        Keyword.take(opts, [:status_line])
+        Keyword.take(opts, [:status_line, :switch_asks])
       )
 
     claude =
