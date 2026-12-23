@@ -1,8 +1,8 @@
 defmodule CodingAgentFramework.TranscriptsLiveTest do
-  # F-819: each timed pass of the reader also reads the sessions its `live:` function names,
-  # beside the known ones. So a session is read after a start, a resume, a move and a restart
-  # with no message sent and no read asked for. Here the live list is the test's own; the app's
-  # is `Sessions.Agents.live_sessions/2` over the agent rows.
+  # F-819: each timed pass of the reader reads the sessions its `live:` function names (and,
+  # since F-845, the settling ones; `transcripts_tick_test.exs`). So a session is read after a
+  # start, a resume, a move and a restart with no message sent and no read asked for. Here the
+  # live list is the test's own; the app's is `Sessions.Agents.live_sessions/2`.
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
@@ -153,7 +153,7 @@ defmodule CodingAgentFramework.TranscriptsLiveTest do
     log =
       capture_log(fn ->
         t = ctx.start.(live: ctx.live)
-        # A session read on request is known: each pass still reads it while the list fails.
+        # A session a read by name made known settles: no pass ends it while the list fails.
         assert {:ok, _} = Transcripts.read(t, [{"work", "s6", known}])
         # The read's own cue, so the next wait is the pass's.
         written(ctx.topic.("work"))

@@ -47,8 +47,7 @@ defmodule CodingAgentFramework.Transcripts do
   **A read sizes first** (F-743, `model/tla/TranscriptPass.tla`): one shell run of the host's wc
   per 200 sessions sizes each main file and every file in its `subagents/`. A session whose
   sizes are those its fold read to (the main file at its offset, each subagent's file at its
-  own, no file gone or new) is not read, so an ended session costs only its share of the
-  sizing. A session that could not be sized is named in `failed` as `{:unsized, reason}` and
+  own, no file gone or new) is not read. A session that could not be sized is named in `failed` as `{:unsized, reason}` and
   sized again by the next read. The one change the sizes cannot see is a file rewritten to
   exactly the size its fold read to; Claude Code only appends, and the next line shows it.
 
@@ -64,12 +63,34 @@ defmodule CodingAgentFramework.Transcripts do
   monotonic time, which is right because the reader's offsets are this node's too (`offset/4`).
 
   **The live sessions** (F-819): with `live:`, a function the app hands it, each timed pass
-  also reads the sessions that function names, beside every known one. So a session is read
-  once its agent runs, after a start, a resume, a move or a restart, with no message sent and
-  no caller telling the reader. The function runs in the reader's process. One that raises,
-  exits or refuses never ends the pass: that pass reads the known sessions alone, and the
-  reader logs one warning when it starts to fail and one line when it answers again. A live
-  session whose file is not there yet gets no row until the file comes, as before its start.
+  reads the sessions that function names. So a session is read once its agent runs, after a
+  start, a resume, a move or a restart, with no message sent and no caller telling the reader.
+  The function runs in the reader's process. One that raises, exits or refuses never ends the
+  pass, and the reader logs one warning when it starts to fail and one line when it answers
+  again. A live session whose file is not there yet gets no row until the file comes, as
+  before its start.
+
+  **A pass reads only what can still change** (F-845, `model/tla/TranscriptTick.tla`). With
+  `live:`, a pass sizes the sessions of the last list that answered, and the settling ones,
+  and no other:
+
+    * A session the list no longer names settles. The pass reads the list before it sizes, so
+      that pass's sizing comes after the list that dropped it.
+    * A read by name that makes a session known, or finds it changed, settles it too, unless
+      the list names it. So a pass reads it once more, after its last line.
+    * A whole sizing that finds a settling session unchanged, or finds no file, ends its
+      settling, but only in a pass whose list answered. After a refusal it may be live again,
+      so while the list keeps failing, every settling session goes on being sized.
+    * A start settles every known session, so the first pass sizes each once.
+
+  Every other known session is quiet: no pass sizes it, and only a read by name reads it.
+  Without `live:`, every pass sizes every known session, as before.
+
+  A headless delegate's session is never in the app's list, so no pass follows it while it
+  runs: it is read by name only (`Delegates`), and a pass reads it once more after a read by
+  name that found it changed. A run that starts and stops between two answers of the list is
+  never named: its lines wait for a read by name, the session's next run or a restart. The
+  fold keeps its offset, so they are late, not lost.
 
   **Turn costs** (F-487): each read writes the cost rows of the turns it read
   (`CodingAgentFramework.TurnCosts`) in the transaction that saves the folds, so a restart
@@ -156,10 +177,11 @@ defmodule CodingAgentFramework.Transcripts do
   `accounts:` (the names of the accounts it reads), `db:` (this instance's SQLite path), and
   optionally `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `timeout:` (ms per shell run, default 10 s),
   `first_read:` (the bytes the first read of a main transcript or a subagent's file takes at
-  most, from its end; default 1 MB), `interval:` (ms between reads of every known session; without it, reads happen
-  only on `read/3`) and `live:` (a function of no argument answering `{:ok, [{account,
-  session_id, path}]}`, the sessions each timed pass reads too, or `{:refused, reason}`; without
-  it, a pass reads the known sessions alone). It fails to start with `{:no_program, names}`.
+  most, from its end; default 1 MB), `interval:` (ms between timed passes; without it, reads
+  happen only on `read/3`) and `live:` (a function of no argument answering `{:ok, [{account,
+  session_id, path}]}`, the sessions that can still change, or `{:refused, reason}`; with it a
+  pass reads those and the settling ones, without it every known session). It fails to start
+  with `{:no_program, names}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -219,8 +241,8 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   @doc """
-  Reads these `{account, session_id, path}` transcripts now, or every session read before with
-  `:known`. Answers `{:ok, %{ids: ids, failed: [{account, session_id, reason}]}}`; a session id a
+  Reads these `{account, session_id, path}` transcripts now, or with `:known` what a timed pass
+  reads: every session read before, or with `live:` the live and settling ones. Answers `{:ok, %{ids: ids, failed: [{account, session_id, reason}]}}`; a session id a
   move copied is in two accounts, so a failure names both. A read records a read
   of each account it names, and `:known` of every account. Only a session whose sizes changed
   is read; one that could not be sized fails with `{:unsized, reason}`.
@@ -682,7 +704,16 @@ defmodule CodingAgentFramework.Transcripts do
           first_read: Keyword.get(opts, :first_read, @first_read),
           live: Keyword.get(opts, :live),
           # Why the live function last failed, or nil: a change either way is logged once.
-          live_failed: nil
+          live_failed: nil,
+          # F-845: the last answered list, and the sessions that left it (or a read by name
+          # found changed) not yet found unchanged by a whole read; each by key, to its path.
+          # A start settles every known session, so its first pass reads each once.
+          live_now: %{},
+          settling:
+            if(Keyword.get(opts, :live),
+              do: Map.new(folds, fn {key, s} -> {key, s.path} end),
+              else: %{}
+            )
         })
 
       {:ok, Map.merge(state, Reader.loop(opts))}
@@ -1214,23 +1245,45 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   # Reads each session, then writes, per account it read, the rows that changed and the read.
-  defp read_now(state, :known) do
+  # Without `live:`, a pass reads every known session: nothing tells which can still change.
+  defp read_now(%{live: nil} = state, :known) do
     sessions = for {{account, sid}, s} <- state.folds, do: {account, sid, s.path}
-    {live, state} = live(state)
-    # A live session not known yet, once per key: a known one is read by its stored path.
+    {reply, state, _whole} = read_now(state, sessions, state.accounts, %{})
+    {reply, state}
+  end
+
+  # F-845 (`model/tla/TranscriptTick.tla`): a pass reads the live sessions and the settling
+  # ones, and no other. The list is read first, so a whole read here comes after the list that
+  # dropped the session; it ends that settling only when this pass's list answered (Break
+  # "SettleUnheard": after a refusal the session may be live again).
+  defp read_now(state, :known) do
+    {heard, state} = live(state)
+    covered = Map.merge(state.settling, state.live_now)
+
+    # A known one is read by its stored path; one not known yet, once per key, by the list's.
+    sessions =
+      for {{a, sid} = key, path} <- covered,
+          do: {a, sid, if(known = state.folds[key], do: known.path, else: path)}
+
     fresh =
-      for {a, sid, _} = s <- live,
+      for {a, sid, _} = s <- sessions,
           not is_map_key(state.folds, {a, sid}),
           into: %{},
           do: {{a, sid}, s}
 
-    read_now(state, sessions ++ Map.values(fresh), state.accounts, fresh)
+    {reply, state, whole} = read_now(state, sessions, state.accounts, fresh)
+    settled = if heard, do: whole, else: []
+    {reply, %{state | settling: Map.drop(state.settling, settled)}}
   end
 
-  defp read_now(state, sessions),
-    do: read_now(state, sessions, sessions |> Enum.map(&elem(&1, 0)) |> Enum.uniq(), %{})
+  defp read_now(state, sessions) do
+    accounts = sessions |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    {reply, state, _whole} = read_now(state, sessions, accounts, %{})
+    {reply, state}
+  end
 
-  # `fresh`: the live sessions this pass reads for the first time, by key (F-819).
+  # `fresh`: the live sessions this pass reads for the first time, by key (F-819). Answers the
+  # reply, the state, and the keys a whole read found unchanged or with no file (F-845).
   defp read_now(state, sessions, accounts, fresh) do
     sizes = sizes(state, for({_, _, path} <- sessions, do: path))
 
@@ -1297,14 +1350,47 @@ defmodule CodingAgentFramework.Transcripts do
     true = :ets.insert(state.offsets, reached)
 
     ids = Enum.flat_map(results, & &1.ids)
-    {{:ok, %{ids: ids, failed: Enum.reverse(failed)}}, %{state | folds: folds}}
+    failed = Enum.reverse(failed)
+    state = settle_named(%{state | folds: folds}, sessions, changed)
+    {{:ok, %{ids: ids, failed: failed}}, state, whole(sessions, sizes, changed, failed)}
   end
 
-  # F-819: the app's live sessions, in this process. Whatever the function does, the pass goes
-  # on: a failure reads no live session, and only a change between failing and answering is
-  # logged, so a function that keeps failing is seen once and fills no log.
-  defp live(%{live: nil} = state), do: {[], state}
+  # F-845: a read that made a session known or found it changed settles it, unless it is live,
+  # so a pass reads it once more after its last line (Break "NamedQuiet"). A read that found a
+  # known session unchanged changes neither set, so repeated reads by name add no pass work.
+  defp settle_named(%{live: nil} = state, _sessions, _changed), do: state
 
+  defp settle_named(state, sessions, changed) do
+    paths = Map.new(sessions, fn {a, sid, path} -> {{a, sid}, path} end)
+
+    new =
+      for key <- changed, not is_map_key(state.live_now, key), into: %{}, do: {key, paths[key]}
+
+    %{state | settling: Map.merge(state.settling, new)}
+  end
+
+  # The sessions a whole sizing found unchanged or with no file: a sizing that failed, a read
+  # that failed and a read that found more are not whole. No file ends a settling too, or a
+  # session whose file was removed would settle for ever (Break "GoneSettles").
+  defp whole(sessions, sizes, changed, failed) do
+    out = MapSet.new(changed ++ for({a, sid, _} <- failed, do: {a, sid}))
+
+    for {a, sid, path} <- sessions,
+        key = {a, sid},
+        whole?(sizes[path], MapSet.member?(out, key)),
+        uniq: true,
+        do: key
+  end
+
+  defp whole?({:ok, %{main: :no_file}}, _out?), do: true
+  defp whole?({:ok, _sized}, out?), do: not out?
+  defp whole?(_unsized, _out?), do: false
+
+  # F-819: the app's live sessions, in this process. Whatever the function does, the pass goes
+  # on, and only a change between failing and answering is logged, so a function that keeps
+  # failing is seen once and fills no log. An answer is the new live set: each session it no
+  # longer names settles (F-845), and one it names is not settling. A failure changes neither
+  # set, and `false` says no list answered this pass.
   defp live(state) do
     answer =
       try do
@@ -1324,7 +1410,10 @@ defmodule CodingAgentFramework.Transcripts do
                 "after #{inspect(state.live_failed)}"
             )
 
-        {sessions, %{state | live_failed: nil}}
+        now = Map.new(sessions, fn {a, sid, path} -> {{a, sid}, path} end)
+        left = Map.drop(state.live_now, Map.keys(now))
+        settling = state.settling |> Map.merge(left) |> Map.drop(Map.keys(now))
+        {true, %{state | live_failed: nil, live_now: now, settling: settling}}
 
       other ->
         reason = with {:refused, reason} <- other, do: reason
@@ -1333,10 +1422,11 @@ defmodule CodingAgentFramework.Transcripts do
           do:
             Logger.warning(
               "caf: transcripts on #{state.host.name} cannot read the live sessions " <>
-                "(#{inspect(reason)}); each pass reads the known sessions alone"
+                "(#{inspect(reason)}); each pass reads the sessions of the last list and " <>
+                "the settling ones, and settles none"
             )
 
-        {[], %{state | live_failed: reason}}
+        {false, %{state | live_failed: reason}}
     end
   end
 
