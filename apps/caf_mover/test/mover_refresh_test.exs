@@ -1,0 +1,284 @@
+defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
+  @moduledoc false
+  # Plays `Sessions` for a refresh's stop (F-788). Its own read is `SessionsRefreshStopTest`'s,
+  # and `MoverSetup`'s `Sessions` has no `Inlet`, so here each refresh stop takes the next of the
+  # test's plans: `:move` (the default) asks it as a move's stop, which ends the idle stand-in
+  # the same way; `{:answer, a}` answers `a` and does nothing; `{:hold, test}` tells the test
+  # `{:stop_held, self()}`, then answers `{:unknown, :stand_in}` at `:go`, nothing done. Every
+  # other call goes to the real `Sessions`.
+  use GenServer
+
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+
+  @impl true
+  def init(state), do: {:ok, state}
+
+  @impl true
+  def handle_call({{:stop, name, :refresh, force, within}, steps}, _from, {sessions, plans} = s) do
+    reply =
+      case CodingAgentFramework.MoverRefreshTest.next(plans, :stop, :move) do
+        :move ->
+          GenServer.call(sessions, {{:stop, name, :move, force, within}, steps}, 60_000)
+
+        {:answer, answer} ->
+          answer
+
+        {:hold, test} ->
+          send(test, {:stop_held, self()})
+
+          receive do
+            :go -> {:unknown, :stand_in}
+          after
+            30_000 -> {:unknown, :no_go}
+          end
+      end
+
+    {:reply, reply, s}
+  end
+
+  def handle_call(request, _from, {sessions, _plans} = s),
+    do: {:reply, GenServer.call(sessions, request, 60_000), s}
+end
+
+defmodule CodingAgentFramework.MoverRefreshTest do
+  @moduledoc """
+  `Mover.refresh/5` against `model/tla/Move.tla`'s Refresh (F-788), over `MoverSetup`'s real
+  `Sessions`, `Mailbox`, `Acts`, dtach and tmux and the interactive stand-in. The app's launch
+  and `facts:` are the test's: the launch names the program it was asked for, and the new
+  process reports what the test sets. Each test names the `Move.tla` action or property.
+  """
+  use ExUnit.Case, async: true
+
+  @moduletag :capture_log
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Sessions, Transcripts}
+  alias CodingAgentFramework.Sessions.Agents
+
+  @new %{release: "2.1.330", model: "m-2"}
+
+  setup {MoverSetup, :mover}
+
+  setup ctx do
+    plans = %{stop: [], launch: [], asked: [], facts: {:current, @new}}
+    plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
+    sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
+    GenServer.stop(Process.get(:mover))
+    opts = Keyword.put(ctx.mover_opts, :sessions, sessions)
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+    MoverSetup.set_launch(ctx, &launch(ctx.dir, plans, &1, &2))
+
+    {:ok, account} = Accounts.ready(ctx.accounts, "work")
+    launch = MoverSetup.interactive(ctx.dir)
+    {:ok, %{pid: pid, session_id: sid}} = Sessions.start(ctx.sessions, "main", account, launch)
+    {:ok, transcript} = Transcripts.path(ctx.dirs["work"], ctx.dir, sid)
+    File.write!(transcript, ~s({"type":"user","message":{"content":"go"}}\n))
+
+    # The new process reports what the test sets; the old one, or none, nothing new.
+    MoverSetup.set_facts(ctx, fn row, opts ->
+      if row.pid != pid and is_integer(opts[:since]),
+        do: Agent.get(plans, & &1.facts),
+        else: {:old, %{}}
+    end)
+
+    {:ok, mover_opts: opts, plans: plans, old: pid, sid: sid, before: row(ctx)}
+  end
+
+  @doc false
+  def next(plans, key, default) do
+    Agent.get_and_update(plans, fn p ->
+      case p[key] do
+        [plan | rest] -> {plan, %{p | key => rest}}
+        _none -> {default, p}
+      end
+    end)
+  end
+
+  # The app's launch: it records the program it was asked for and takes the test's next plan.
+  defp launch(dir, plans, row, opts) do
+    Agent.update(plans, &%{&1 | asked: &1.asked ++ [opts[:program]]})
+
+    case next(plans, :launch, :as_asked) do
+      :as_asked ->
+        named = Map.take(opts[:program], [:release, :model])
+        {:ok, MoverSetup.interactive(dir) ++ [program: named]}
+
+      :ignored ->
+        MoverSetup.launch(dir, row)
+
+      {:answer, answer} ->
+        answer
+
+      {:hold, test} ->
+        send(test, {:launch_held, self()})
+
+        receive do
+          :go -> {:unknown, :no_go}
+        after
+          30_000 -> {:unknown, :no_go}
+        end
+    end
+  end
+
+  # RefreshAsked, RefreshRead, RefreshLaunch, Verified (RefreshDoneIsWanted).
+  test "an idle main session is stopped, resumed on the new program, and verified", ctx do
+    assert {:ok, %{act: act, to: @new, from: from}} = refresh()
+    assert from == Map.take(ctx.before, [:release, :model])
+    assert {:refused, {:moving, _}} = refresh()
+
+    assert {:ok, %{outcome: "verified", detail: detail}} = ended(ctx, act)
+    assert %{"to" => %{"release" => "2.1.330", "model" => "m-2"}} = JSON.decode!(detail)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "work", session_id: sid, move_program: nil} = row
+    assert sid == ctx.sid and row.pid != ctx.old
+    refute alive?(ctx.old)
+    assert asked(ctx) == [@new]
+  end
+
+  test "a refresh that cannot be one is refused with nothing begun", ctx do
+    same = Map.take(ctx.before, [:release, :model])
+    assert {:refused, {:same_program, ^same}} = refresh(same)
+    assert {:refused, {:bad, :program}} = refresh(%{release: "2.1.330"})
+    assert {:refused, :no_session} = Mover.refresh(mover(), "handover", "other", @new)
+
+    assert {:refused, {:bad, {:opts, [:account]}}} =
+             Mover.refresh(mover(), "handover", "main", @new, account: "spare")
+
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "refresh")
+    assert %{move: nil, status: "running"} = row(ctx)
+  end
+
+  # RefreshRead refused: the act names what held it in the drain's words, and the row runs on.
+  test "a refused stop leaves the session running, and the act names the refusal", ctx do
+    plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    refusal = ~s(the stop's last refusal {:box, {:text, "draft"}})
+    assert JSON.decode!(reason) == ["unbegun", [refusal]]
+    # The act settles before the row is cleared, so the row is waited on.
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{move_program: nil, status: "running", pid: pid} = row
+    assert pid == ctx.old and alive?(ctx.old)
+    assert asked(ctx) == []
+  end
+
+  # RefreshLaunch's failed start, RefreshBack (RefreshFailsKnown, BackIsOld): a launch that does
+  # not name what it starts is refused before anything starts.
+  test "a launch that does not name the new program goes back to the old one", ctx do
+    plan(ctx, :launch, [:ignored])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.pid != ctx.old and row.session_id == ctx.sid
+    assert [@new, old] = asked(ctx)
+    assert old == old_program(ctx.before)
+  end
+
+  # RefreshBack's failure: no third try, the row left resumable (MoveLeavesResumable).
+  test "a way back that fails too leaves the row stopped with its session, naming both", ctx do
+    plan(ctx, :launch, [{:answer, {:refused, :no_release}}, {:answer, {:refused, :gone}}])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["down", ":no_release", "gone"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "stopped", account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    refute alive?(ctx.old)
+  end
+
+  # RefreshRead after a restart: a read cut by the restart is read again, and launched once.
+  test "a restart while the stop is asked reads again, and launches once", ctx do
+    plan(ctx, :stop, [{:hold, self()}])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:stop_held, holder}, scaled(15_000)
+
+    Process.exit(mover(), :kill)
+    send(holder, :go)
+    assert %{move: "stopping", status: "running"} = row(ctx)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert asked(ctx) == [@new]
+  end
+
+  # Verified after a restart: the new process is read again, never launched again.
+  test "a restart while it verifies reads the new process again, and launches once", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, new} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+
+    Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+    set_facts(ctx, {:current, @new})
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act, scaled(20_000))
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil))
+    assert pid == new.pid
+    assert asked(ctx) == [@new]
+  end
+
+  # RefreshBack after a restart: a way back cut before its resume is asked again, since the row
+  # is free and `Sessions` starts nothing for a call past its caller deadline.
+  test "a restart on the way back resumes the old program, once", ctx do
+    plan(ctx, :launch, [:ignored, {:hold, self()}])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:launch_held, _hook}, scaled(15_000)
+    assert %{move: "returning"} = returning = row(ctx)
+    assert Agents.free?(returning)
+
+    Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.session_id == ctx.sid
+    old = old_program(ctx.before)
+    assert asked(ctx) == [@new, old, old]
+  end
+
+  defp refresh(program \\ @new), do: Mover.refresh(mover(), "handover", "main", program)
+
+  defp mover, do: Process.get(:mover)
+
+  defp plan(ctx, key, plans), do: Agent.update(ctx.plans, &%{&1 | key => plans})
+
+  defp set_facts(ctx, answer), do: Agent.update(ctx.plans, &%{&1 | facts: answer})
+
+  defp asked(ctx), do: Agent.get(ctx.plans, & &1.asked)
+
+  # The program the way back asks for: the row's release and model, and its effort when it has one.
+  defp old_program(row) do
+    old = Map.take(row, [:release, :model])
+    if row.effort, do: Map.put(old, :effort, row.effort), else: old
+  end
+
+  defp row(ctx), do: Agents.get(ctx.agents, "main")
+
+  defp row_when(ctx, ready?) do
+    await(
+      fn ->
+        row = row(ctx)
+        if row && ready?.(row), do: {:ok, row}, else: row
+      end,
+      scaled(20_000)
+    )
+  end
+
+  defp ended(ctx, act, timeout \\ scaled(20_000)) do
+    await(
+      fn ->
+        case Acts.get(ctx.acts, act) do
+          {:ok, %{status: "settled"}} = settled -> settled
+          open -> {:open, open}
+        end
+      end,
+      timeout
+    )
+  end
+end

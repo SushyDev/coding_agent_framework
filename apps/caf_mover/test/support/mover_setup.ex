@@ -112,6 +112,7 @@ defmodule CodingAgentFramework.MoverSetup do
       )
 
     launches = start_supervised!(Supervisor.child_spec({Agent, fn -> nil end}, id: :launch))
+    facts = start_supervised!(Supervisor.child_spec({Agent, fn -> nil end}, id: :facts))
 
     mover_opts = [
       host: "test",
@@ -122,6 +123,7 @@ defmodule CodingAgentFramework.MoverSetup do
       usage: nil,
       acts: acts,
       launch: fn row, opts -> launch_with(Agent.get(launches, & &1), dir, row, opts) end,
+      facts: fn row, opts -> facts_with(Agent.get(facts, & &1), row, opts) end,
       clock: now,
       timeout: 60_000,
       stop: 5_000
@@ -146,6 +148,7 @@ defmodule CodingAgentFramework.MoverSetup do
      clock: clock,
      agents: agents,
      launches: launches,
+     facts: facts,
      mover_opts: mover_opts,
      mover: restart(ctx)}
   end
@@ -174,6 +177,15 @@ defmodule CodingAgentFramework.MoverSetup do
   the `Mover` gives it (`[timeout: ms]`, F-581).
   """
   def set_launch(ctx, fun), do: Agent.update(ctx.launches, fn _ -> fun end)
+
+  @doc """
+  The `Mover`'s `facts:` from now on (F-788): a function of the agent row and `[since: ms]`.
+  Until one is set, every read is `{:not_read, :no_facts}`.
+  """
+  def set_facts(ctx, fun), do: Agent.update(ctx.facts, fn _ -> fun end)
+
+  defp facts_with(nil, _row, _opts), do: {:not_read, :no_facts}
+  defp facts_with(fun, row, opts), do: fun.(row, opts)
 
   defp launch_with(nil, dir, row, _opts), do: launch(dir, row)
   defp launch_with(fun, _dir, row, _opts) when is_function(fun, 1), do: fun.(row)
