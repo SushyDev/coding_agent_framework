@@ -1875,6 +1875,8 @@ defmodule CodingAgentFramework.Mailbox do
   def handle_info({ref, answer}, %{hands: hands} = s) when is_map_key(hands, ref) do
     Process.demonitor(ref, [:flush])
     s = handed(s, ref, answer)
+    # F-840: keys refused for lack of the turn's answer put nothing in, and no cue may come.
+    s = if typed_nothing?(answer), do: pass_later(s), else: s
     if match?({:refused, _}, answer), do: {:noreply, s}, else: {:noreply, s, {:continue, :settle}}
   end
 
@@ -2236,9 +2238,28 @@ defmodule CodingAgentFramework.Mailbox do
 
   # F-767: an evidence call that did not answer, by name: it timed out, or failed. A refusal
   # that is an answer (a turn still running) is none.
-  defp miss(call, {:unknown, why}), do: [{call, why}]
-  defp miss(call, {:refused, {kind, _} = why}) when kind in [:timeout, :exit], do: [{call, why}]
-  defp miss(_call, _answer), do: []
+  defp miss(call, answer), do: if(unanswered?(answer), do: [{call, elem(answer, 1)}], else: [])
+
+  # F-840: an answer that is no answer, since its call timed out or failed. The Registry cues
+  # only when its rows change, so after one no cue may come for an idle session. An answer of
+  # the session's state (a turn running, a waiter held, another process) is an answer, and
+  # that state's end cues.
+  defp unanswered?({:unknown, _}), do: true
+  defp unanswered?({:refused, {kind, _}}) when kind in [:timeout, :exit], do: true
+  defp unanswered?(_answer), do: false
+
+  # A look (`look/2`) that decided nothing: Intake's answer was none, or with none held, the
+  # turn's read was none. `turn_now/4` answers a failed read refused, with its reason.
+  defp unanswered_look?(%{held: {:ok, false}, turn: turn}), do: unanswered?(turn)
+  defp unanswered_look?(%{held: {:ok, _}}), do: false
+  defp unanswered_look?(%{held: _}), do: true
+
+  # A hand-on's answer that proves no key went in for lack of an answer: the Inlet's turn
+  # check read no answer, and the Inlet types nothing then. A typed write answers with its
+  # offset, a wake line without.
+  defp typed_nothing?({from, answer}) when is_integer(from), do: typed_nothing?(answer)
+  defp typed_nothing?({:refused, {:turn, why}}), do: unanswered?({:refused, why})
+  defp typed_nothing?(_answer), do: false
 
   # A row's lines as `lines/4` answers them, with what its transcript read cost (`text`), or
   # what a row answers with no read made.
@@ -3079,8 +3100,11 @@ defmodule CodingAgentFramework.Mailbox do
       look == :cut ->
         pass_later(s)
 
+      # A look whose own read did not answer decides nothing either (F-840), and the timer's
+      # pass reads it again.
       match?(%{pid: pid, session_id: sid} when pid == srow.pid and sid == srow.session_id, look) ->
-        interactive(s, m, srow, look)
+        s = interactive(s, m, srow, look)
+        if unanswered_look?(look), do: pass_later(s), else: s
 
       true ->
         %{s | again: s.again || false}
