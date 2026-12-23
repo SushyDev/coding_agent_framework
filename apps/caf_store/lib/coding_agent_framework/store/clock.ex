@@ -126,6 +126,8 @@ defmodule CodingAgentFramework.Store.Clock do
   It joins the writer's transaction when one is open, so one act stays one transaction.
   Otherwise it runs `write` and the stamp in one `Store.transaction/3` of their own, so no
   stamp ever comes after its change's commit, where a busy store could lose it.
+  `opts` go to that transaction (`long:`, `every:`, `share:`), and its log of a long hold names
+  the function `write` was written in, the writer, not this module.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "clock_write.db")
       iex> alias CodingAgentFramework.Store
@@ -141,10 +143,11 @@ defmodule CodingAgentFramework.Store.Clock do
       iex> Clock.clock(db).version
       1
   """
-  @spec write(Store.db(), String.t(), [{atom, term}, ...], [atom], (-> result)) :: result
+  @spec write(Store.db(), String.t(), [{atom, term}, ...], [atom], (-> result), keyword) ::
+          result
         when result: term
-  def write(db, table, [_ | _] = key, [_ | _] = fed, write) do
-    joined(db, fn ->
+  def write(db, table, [_ | _] = key, [_ | _] = fed, write, opts \\ []) do
+    joined(db, [named_by: write] ++ opts, fn ->
       before = fed(db, table, key, fed)
       result = write.()
       if fed(db, table, key, fed) != before, do: stamp(db, table, key)
@@ -152,10 +155,10 @@ defmodule CodingAgentFramework.Store.Clock do
     end)
   end
 
-  defp joined(db, fun) do
+  defp joined(db, opts, fun) do
     case Sqlite3.transaction_status(db) do
       {:ok, :transaction} -> fun.()
-      {:ok, :idle} -> Store.transaction(db, fun)
+      {:ok, :idle} -> Store.transaction(db, fun, opts)
     end
   end
 

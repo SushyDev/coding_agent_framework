@@ -212,4 +212,21 @@ defmodule CodingAgentFramework.Store.ClockTest do
     assert Store.query(db, "SELECT a, version FROM t", []) == [["y", 2]]
     assert Clock.clock(db).version == 2
   end
+
+  test "a long write's log names the writer's own function, not the clock's" do
+    db = open()
+    put(db, 1, "x")
+    log = ExUnit.CaptureLog.capture_log(fn -> write_named(db) end)
+
+    assert [line] =
+             for(l <- String.split(log, "\n"), l =~ "ClockTest.write_named/1", do: l)
+
+    assert line =~ "held the write lock"
+    refute line =~ "Store.Clock"
+  end
+
+  defp write_named(db) do
+    write = fn -> Store.update(db, "t", 1, a: "y") end
+    Clock.write(db, "t", [id: 1], [:a], write, long: 0)
+  end
 end

@@ -122,9 +122,10 @@ defmodule CodingAgentFramework.Sessions.Table do
               effort_source model_id claude session_name name_source unreadable logged_out
               released_at move_waits mcp move_program)a
 
-  # What a feed of agents sends: every column but the id and the time of the last write, so a
-  # write that changes only `updated_at` stamps nothing (F-755).
-  @fed @columns -- [:id, :updated_at]
+  # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
+  # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
+  # process of a pid from another and moves with `pid`.
+  @fed @columns -- [:id, :updated_at, :proc_start]
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (

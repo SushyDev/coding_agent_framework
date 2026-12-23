@@ -463,6 +463,8 @@ defmodule CodingAgentFramework.Store do
   and so does a process whose writes held it a large share of a minute: see
   `CodingAgentFramework.Store.Held` for the line, `every:` and `share:`. The time waited for
   the lock does not count.
+  The line names the function `fun` was written in, or the one `named_by:` was, for a helper
+  that runs a writer's function in a transaction of its own, as `Store.Clock.write/6` does.
 
       iex> {:ok, db} = Exqlite.Sqlite3.open(":memory:")
       iex> Store.transaction(db, fn -> Store.query(db, "CREATE TABLE t (a)", []) end, long: 50)
@@ -480,7 +482,7 @@ defmodule CodingAgentFramework.Store do
       result = fun.()
       body = now()
       :ok = Sqlite3.execute(db, "COMMIT")
-      Held.transaction(db, fun, at, body, now(), opts)
+      Held.transaction(db, Keyword.get(opts, :named_by, fun), at, body, now(), opts)
       result
     catch
       kind, reason ->

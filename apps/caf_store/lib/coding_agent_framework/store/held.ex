@@ -162,6 +162,7 @@ defmodule CodingAgentFramework.Store.Held do
     Process,
     Enum,
     CodingAgentFramework.Store,
+    CodingAgentFramework.Store.Clock,
     __MODULE__,
     CodingAgentFramework.Reader
   ]

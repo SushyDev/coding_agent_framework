@@ -7255,10 +7255,10 @@ and `delegates` through it. The feed itself is not built.
 born)`. A writer that changes a fed row bumps the clock and stamps the row's `version` column in
 the same transaction, through one `Store` function. The bump joins the writer's own
 transaction, so one act stays one transaction. A write that changes none of the row's fed
-columns, such as one that sets only `updated_at`, bumps nothing and wakes no feed. A delete writes a tombstone `feed_gone(tbl,
-key, version)` in its transaction. SQLite lets one transaction write a file at a time, so a clock
-shared by every writer of the file adds no wait, and any number of writer processes stay
-correct. A clock per feed or per scope would need two bumps when a row moves between scopes.
+columns, such as one that sets only `updated_at`, bumps nothing and wakes no feed. A delete
+writes a tombstone `feed_gone(tbl, key, version)` in its transaction. SQLite lets one
+transaction write a file at a time, so a clock shared by every writer of the file adds no wait,
+and any number of writer processes stay correct. A clock per feed or per scope would need two bumps when a row moves between scopes.
 A clock per table would give a feed over two tables, such as agents and delegates, two
 positions. `born` is a random id made with the file, so a file made again or restored starts a
 new epoch. Tombstones are pruned by age, and `feed_floor(tbl, floor)` keeps the newest version

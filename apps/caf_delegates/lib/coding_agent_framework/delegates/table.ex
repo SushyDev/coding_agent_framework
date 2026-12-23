@@ -58,9 +58,11 @@ defmodule CodingAgentFramework.Delegates.Table do
               text called_at deadline created_at updated_at tell effort until waited start taken_by
               seat seats asked_for keep start_id)a
 
-  # What a feed of delegates sends: every column but the id and the time of the last write, so
-  # a write that changes only `updated_at` stamps nothing (F-755).
-  @fed @columns -- [:id, :updated_at]
+  # What a feed of delegates sends (F-755), so a write that changes none of it stamps nothing.
+  # Left out: `id`, the key; `updated_at`, the last write's time; `start`, the whole request as a
+  # term, brief included, which no feed sends; `text`, a held report, a turn's text (rule 7);
+  # `called_at`, which tells one call of `Sessions` from another and moves with `status`.
+  @fed @columns -- [:id, :updated_at, :start, :text, :called_at]
 
   @create """
   (id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
