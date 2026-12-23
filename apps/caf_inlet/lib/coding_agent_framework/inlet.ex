@@ -355,11 +355,86 @@ defmodule CodingAgentFramework.Inlet do
     release = Keyword.fetch!(opts, :release)
     request = {:command, session, text, {release, Keyword.fetch!(opts, :turn)}}
 
-    with {:ok, before} <- call(inlet, request, Keyword.get(opts, :see, @see), opts) do
-      deadline = now() + Keyword.get(opts, :result, @result)
-      result(inlet, {:result, session, release, text}, before, deadline, opts)
+    with {:ok, before} <- call(inlet, request, Keyword.get(opts, :see, @see), opts),
+         {:ok, _line} <- result(inlet, {:result, session, release, text}, before, opts),
+         do: {:ok, :reloaded}
+  end
+
+  @doc """
+  Types `/mcp reconnect <server>` into `session`, `server` a name or `:all`, and reads its
+  result line (F-781): the operator's act, which reconnects an MCP server of a running session.
+  It goes as `reload_plugins/3` goes, with its checks and options, and its line is read by
+  `Screen.reconnect/3`, only under this command's own echo and only once the lines above the
+  box differ from those read before it was typed.
+
+  The name is checked before anything is typed: one word with no space or control character,
+  not `all`, the word `:all` types (`{:bad_server, "all", :use_all}`), and short enough for the
+  box's line; else refused `{:bad_server, name}`. By name it answers `{:ok, %{done:
+  :reconnected | :failed, server: name}}` when the line names that server, and refused
+  `{:no_server, name}` when the session has no server of that name. `:all` answers `{:ok,
+  %{done: :reconnected | :none_needed}}`, or `{:ok, %{done: :failed, connected: n, of: m}}`:
+  its line gives counts and no names. Refused as `reload_plugins/3` is, and `{:unknown_command,
+  "/mcp reconnect"}` for a release whose reading has no wording of it, with nothing typed.
+  Unknown `{:line, line}` when the bound passed on a line the wording does not know, or one
+  that names another server; unknown as `reload_plugins/3` is otherwise. Never typed again
+  here.
+
+      iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
+      iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
+      iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
+      iex> CodingAgentFramework.Inlet.reconnect_mcp(inlet, "alpha", "two words", release: "2.1.354", turn: fn -> :ok end)
+      {:refused, {:bad_server, "two words"}}
+  """
+  @spec reconnect_mcp(GenServer.server(), String.t(), String.t() | :all, keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def reconnect_mcp(inlet, session, server, opts) do
+    release = Keyword.fetch!(opts, :release)
+    request = {:reconnect, session, server, {release, Keyword.fetch!(opts, :turn)}}
+
+    with :ok <- check_server(server),
+         {:ok, before} <- typed_reconnect(inlet, request, server, opts),
+         {:ok, outcome} <-
+           result(inlet, {:result, session, release, {:reconnect, server}}, before, opts) do
+      reconnected(outcome)
     end
   end
+
+  @doc """
+  Checks a server `reconnect_mcp/4` is asked for, with nothing typed: `:all`, or a name of one
+  word with no space or control character that is not `all`. A name too long for the box is
+  refused only in the write's step, which knows the box.
+
+      iex> CodingAgentFramework.Inlet.check_server("docs")
+      :ok
+      iex> CodingAgentFramework.Inlet.check_server("all")
+      {:refused, {:bad_server, "all", :use_all}}
+  """
+  @spec check_server(term) :: :ok | {:refused, term}
+  def check_server(:all), do: :ok
+  def check_server("all"), do: {:refused, {:bad_server, "all", :use_all}}
+
+  def check_server(name) when is_binary(name) do
+    if name =~ ~r/\A[^\s[:cntrl:]]+\z/u, do: :ok, else: {:refused, {:bad_server, name}}
+  end
+
+  def check_server(name), do: {:refused, {:bad_server, name}}
+
+  # A name too long for the box's line is the name's fault, refused before anything is typed.
+  defp typed_reconnect(inlet, request, server, opts) do
+    case call(inlet, request, Keyword.get(opts, :see, @see), opts) do
+      {:refused, {:too_long, _}} -> {:refused, {:bad_server, server}}
+      other -> other
+    end
+  end
+
+  defp reconnected({:reconnected, name}), do: {:ok, %{done: :reconnected, server: name}}
+  defp reconnected({:failed, name}), do: {:ok, %{done: :failed, server: name}}
+  defp reconnected({:no_server, name}), do: {:refused, {:no_server, name}}
+  defp reconnected({:failed, n, of}), do: {:ok, %{done: :failed, connected: n, of: of}}
+  defp reconnected(done) when done in [:reconnected, :none_needed], do: {:ok, %{done: done}}
+
+  defp reconnect_text(:all), do: "/mcp reconnect all"
+  defp reconnect_text(name), do: "/mcp reconnect " <> name
 
   @doc """
   Types the slash command `text` into `session` and Enter, in one turn of the queue with the
@@ -396,24 +471,34 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   # The result is read by one capture a call, not in the write's step: this process writes for
-  # every session on its host, and a command may take seconds to draw its result.
+  # every session on its host, and a command may take seconds to draw its result. A line the
+  # reading does not know is read again until the bound, since a command may draw a passing line
+  # first; at the bound it is the answer.
+  defp result(inlet, request, before, opts),
+    do: result(inlet, request, before, now() + Keyword.get(opts, :result, @result), opts)
+
   defp result(inlet, request, before, deadline, opts) do
     reading = call(inlet, request, 0, opts)
 
-    cond do
-      match?(
-        {:ok, %{result: line, above: above}} when is_binary(line) and above != before,
-        reading
-      ) ->
-        {:ok, :reloaded}
+    seen =
+      case reading do
+        {:ok, %{result: {:line, line}, above: above}} when above != before -> {:line, line}
+        {:ok, %{result: r, above: above}} when r != nil and above != before -> {:done, r}
+        _ -> nil
+      end
 
-      now() >= deadline ->
-        {:unknown, {:no_result, reading}}
+    case seen do
+      {:done, r} ->
+        {:ok, r}
 
-      true ->
-        receive do
-        after
-          @look -> result(inlet, request, before, deadline, opts)
+      _ ->
+        if now() >= deadline do
+          {:unknown, seen || {:no_result, reading}}
+        else
+          receive do
+          after
+            @look -> result(inlet, request, before, deadline, opts)
+          end
         end
     end
   end
@@ -511,13 +596,15 @@ defmodule CodingAgentFramework.Inlet do
 
   defp bound(_request, _state), do: 0
 
-  defp typed_command(session, text, {release, turn}, see, tmux, result?) do
+  # `reader` is what tells the command's result line (`read_result/5`), or nil for a command
+  # whose caller reads it back.
+  defp typed_command(session, text, {release, turn}, see, tmux, reader) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
          :ok <- turn(turn),
          {:ok, width} <- empty_box(tmux, pane, session, release),
          :ok <- fits(text, width),
-         {:ok, before} <- above(result?, tmux, pane, session, release, text),
+         {:ok, before} <- above(reader, tmux, pane, session, release),
          {:ok, :sent} <- Tmux.write(tmux, pane, session, {:text, text}),
          :seen <- seen(tmux, pane, session, release, text, now() + see),
          {:ok, :sent} <- enter(tmux, pane, session) do
@@ -528,10 +615,10 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  defp above(false, _tmux, _pane, _session, _release, _text), do: {:ok, nil}
+  defp above(nil, _tmux, _pane, _session, _release), do: {:ok, nil}
 
-  defp above(true, tmux, pane, session, release, text) do
-    with {:ok, %{above: before}} <- read_result(tmux, pane, session, release, text),
+  defp above(reader, tmux, pane, session, release) do
+    with {:ok, %{above: before}} <- read_result(tmux, pane, session, release, reader),
          do: {:ok, before}
   end
 
@@ -693,14 +780,17 @@ defmodule CodingAgentFramework.Inlet do
   # the command was typed, which its result is told from. A command read back by its caller
   # (`command/4`) reads none: `Screen` knows no result line of it.
   defp act({:command, session, text, checks}, see, tmux),
-    do: typed_command(session, text, checks, see, tmux, true)
+    do: typed_command(session, text, checks, see, tmux, text)
+
+  defp act({:reconnect, session, server, checks}, see, tmux),
+    do: typed_command(session, reconnect_text(server), checks, see, tmux, {:reconnect, server})
 
   defp act({:slash, session, text, checks}, see, tmux),
-    do: typed_command(session, text, checks, see, tmux, false)
+    do: typed_command(session, text, checks, see, tmux, nil)
 
-  defp act({:result, session, release, text}, _see, tmux) do
+  defp act({:result, session, release, reader}, _see, tmux) do
     with {:ok, pane} <- pane(tmux, session),
-         do: read_result(tmux, pane, session, release, text)
+         do: read_result(tmux, pane, session, release, reader)
   end
 
   # Checked: a turn runs, the press lands, the turn ends.
@@ -1005,9 +1095,13 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  defp read_result(tmux, pane, session, release, text) do
-    with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
-         do: Screen.result(screen, release, text)
+  defp read_result(tmux, pane, session, release, reader) do
+    with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
+      case reader do
+        {:reconnect, server} -> Screen.reconnect(screen, release, server)
+        text -> Screen.result(screen, release, text)
+      end
+    end
   end
 
   defp now, do: System.monotonic_time(:millisecond)

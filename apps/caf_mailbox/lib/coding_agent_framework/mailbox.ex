@@ -924,10 +924,35 @@ defmodule CodingAgentFramework.Mailbox do
       Mailbox.reload_plugins(mailbox, "app-main")
       #=> {:ok, :reloaded}
   """
-  def reload_plugins(mailbox, name, opts \\ []) do
+  def reload_plugins(mailbox, name, opts \\ []),
+    do: operator_command(mailbox, name, &Inlet.reload_plugins/3, opts)
+
+  @doc """
+  Types `/mcp reconnect <server>` into interactive agent `name`'s session, `server` a name or
+  `:all`, and reads its result line (F-781, `Inlet.reconnect_mcp/4`): the operator's act, which
+  reconnects an MCP server of a running session. It is checked, held and refused as
+  `reload_plugins/3` is, and answers as `Inlet.reconnect_mcp/4` does. Options as
+  `reload_plugins/3`'s, and `result:`, the ms its result line is read for.
+
+      Mailbox.reconnect_mcp(mailbox, "app-main", "docs")
+      #=> {:ok, %{done: :reconnected, server: "docs"}}
+  """
+  def reconnect_mcp(mailbox, name, server, opts \\ []) do
+    own = Keyword.take(opts, [:result])
+    write = fn inlet, session, o -> Inlet.reconnect_mcp(inlet, session, server, o ++ own) end
+
+    # A bad name is refused before this process's step, so it passes no waiter.
+    with :ok <- Inlet.check_server(server), do: operator_command(mailbox, name, write, opts)
+  end
+
+  # A typed command of the operator's, `write` the `Inlet`'s call that types it and reads it.
+  defp operator_command(mailbox, name, write, opts) do
     hold = Keyword.get(opts, :hold, @hold)
     timeout = Keyword.get(opts, :timeout, hold + @reload + @step)
-    call(mailbox, {:reload_plugins, name, hold, timeout - hold - @step}, timeout: timeout)
+
+    call(mailbox, {:operator_command, write, name, hold, timeout - hold - @step},
+      timeout: timeout
+    )
   end
 
   @doc """
@@ -1634,9 +1659,9 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:answer_to, key}, _from, s),
     do: {:reply, shown(holder(s, Table.answer(s.db, key), 16) || {:refused, :no_answer}), s}
 
-  # The reload's checks read here, its write in a task that answers the caller itself: the
-  # turn read again in the Inlet's step, as a typed row's is (`type_line/4`).
-  defp handle_request({:reload_plugins, name, hold, timeout}, from, s) do
+  # The checks of a reload or a reconnect read here, its write in a task that answers the caller
+  # itself: the turn read again in the Inlet's step, as a typed row's is (`type_line/4`).
+  defp handle_request({:operator_command, write, name, hold, timeout}, from, s) do
     row = s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000))
 
     cond do
@@ -1663,7 +1688,7 @@ defmodule CodingAgentFramework.Mailbox do
             deadline = if passed == :passed, do: now() + hold
 
             Task.start(fn ->
-              GenServer.reply(from, guarded(fn -> reload(inlet, name, opts, deadline) end))
+              GenServer.reply(from, guarded(fn -> reload(write, inlet, name, opts, deadline) end))
             end)
 
             {:noreply, s}
@@ -3445,17 +3470,17 @@ defmodule CodingAgentFramework.Mailbox do
   # The reload's write. With no pass, the Inlet's answer. After one, until `deadline`, a refusal
   # of the turn or of the screen is read again (`ReloadKeys`): the passed waiter's hold is
   # ending. Past it, unknown with nothing typed (`ReloadBound`).
-  defp reload(inlet, name, opts, nil), do: Inlet.reload_plugins(inlet, name, opts)
+  defp reload(write, inlet, name, opts, nil), do: write.(inlet, name, opts)
 
-  defp reload(inlet, name, opts, deadline) do
-    case Inlet.reload_plugins(inlet, name, opts) do
+  defp reload(write, inlet, name, opts, deadline) do
+    case write.(inlet, name, opts) do
       {:refused, {kind, _}} = refused when kind in [:turn, :screen] ->
         if now() >= deadline do
           {:unknown, {:held, elem(refused, 1)}}
         else
           receive do
           after
-            @look -> reload(inlet, name, opts, deadline)
+            @look -> reload(write, inlet, name, opts, deadline)
           end
         end
 

@@ -420,8 +420,11 @@ defmodule CodingAgentFramework.MCP do
     description: "true by default: no report is owed, its answer came by a message or a reply"
   }
 
+  # The name an agent's own config gives this server (`issue/2`).
+  @server "caf"
+
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
-  @operator ~w(answer_startup withdraw reload_plugins set_model set_effort allow_action
+  @operator ~w(answer_startup withdraw reload_plugins reconnect_mcp set_model set_effort allow_action
                remove_allowed allowed_actions hold_host release_host login_start login_screen
                login_send tidy_worktrees)
   @holds ~w(hold_host release_host)
@@ -933,6 +936,22 @@ defmodule CodingAgentFramework.MCP do
         "The operator's: types /reload-plugins into an interactive agent's idle session, " <>
           "checked as a typed message is, and reads its result line.",
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
+    },
+    %{
+      name: "reconnect_mcp",
+      description:
+        "The operator's: types /mcp reconnect <server> into an interactive agent's idle " <>
+          "session, checked as a typed message is, and reads its result line. A call open on " <>
+          "that server is cut. all: true reconnects only the servers not connected.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          agent: @str,
+          server: %{type: "string", description: "a server's name"},
+          all: %{type: "boolean", description: "true in server's place: every server"}
+        },
+        required: ["agent"]
+      }
     },
     %{
       name: "set_model",
@@ -1675,6 +1694,27 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-781: the operator's reconnect of an MCP server of an interactive session, through
+  # `Mailbox`, checked and held as a reload is. It claims no state and may be made again; the
+  # act is a row in `Acts` with the server it names, settled by its answer. `caf` itself is
+  # refused, with nothing claimed: its reconnect would cut the agent's calls open on it, and the
+  # check of those calls (`Reload.tla`'s `ReconnectRefused`) is not built.
+  defp act(ctx, caller, _id, "reconnect_mcp", %{"agent" => agent} = args) when is_binary(agent) do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         {:ok, server} <- reconnect_server(args),
+         true <- server != @server or {:refused, {:own_server, @server}},
+         detail = %{
+           "server" => if(server == :all, do: "all", else: server),
+           "all" => server == :all
+         },
+         {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, "reconnect_mcp", detail: detail) do
+      {mod, mailbox} = ctx.mailbox
+      outcome = mod.reconnect_mcp(mailbox, agent, server, [])
+      Acts.answered(ctx.acts, act, outcome)
+      with {:ok, done} <- outcome, do: {:ok, Map.put(done, :act, act)}
+    end
+  end
+
   # F-357: the operator's switch of an interactive session's model or effort, through
   # `Mailbox` (F-356). Like a reload it moves no state of the agent's that a claim could hold,
   # and may be made again: each call is an act of its own, written before it acts and settled
@@ -2044,6 +2084,15 @@ defmodule CodingAgentFramework.MCP do
       do: {:refused, {:bad, :args}},
       else: {:refused, Renamed.refusal(tool)}
   end
+
+  # A reconnect names one server or asks for all, never both.
+  defp reconnect_server(%{"all" => true} = args) when not is_map_key(args, "server"),
+    do: {:ok, :all}
+
+  defp reconnect_server(%{"server" => server} = args) when not is_map_key(args, "all"),
+    do: {:ok, server}
+
+  defp reconnect_server(_args), do: {:refused, {:bad, :args}}
 
   # The claimed act is `Acts.fix/6`, the one every path to a delegate takes (F-569).
   defp fix_act(ctx, caller, agent, tool, a, claimed \\ fn _id -> :ok end) do
@@ -3286,7 +3335,7 @@ defmodule CodingAgentFramework.MCP do
     }
 
     tmp = path <> ".tmp"
-    text = JSON.encode!(%{"mcpServers" => %{"caf" => server}})
+    text = JSON.encode!(%{"mcpServers" => %{@server => server}})
 
     # The file first: a token is kept only once its agent can read it.
     with :ok <- File.write(tmp, text),
