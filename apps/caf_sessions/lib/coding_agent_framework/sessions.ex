@@ -483,6 +483,15 @@ defmodule CodingAgentFramework.Sessions do
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
   row is decided once the store is free, by a settle or the stop's late write (F-818).
 
+  `for: :refresh` is a handover's stop of a main session (F-788, `Move.tla`'s RefreshRead). It
+  reads once and never waits: a person may be at the session, so a stop that is not safe now is
+  refused at once and the row runs on. It is safe when the session file reads `idle` (no turn,
+  no background command), no `Mailbox` row to it is `sending`, and its screen, read last
+  through the `Inlet`, shows an ended turn with an empty input box. Each other reading is its
+  refusal: `{:not_idle, status}`, `{:sending, ids}`, `{:box, box}` for a draft, `{:not_idle,
+  screen_state}`, `{:unread, reason}` (`{:unread, :no_inlet}` with no `Inlet`), or `{:not_main,
+  kind}` for a delegate. `force:` does not apply to it.
+
       Sessions.stop(sessions, "main")
       #=> {:ok, :stopped}
       #=> {:refused, {:not_idle, "busy"}}
@@ -713,6 +722,10 @@ defmodule CodingAgentFramework.Sessions do
   in one write, so no two moves of one agent begin. Refused `{:moving, phase}` while one is under
   way, `{:not_running, status}`, `{:same_account, to}`, or `:no_session`. Answers `{:ok, row}`.
   Option: `:timeout` (ms, default 5 000).
+
+  A refresh (F-788) adds `program: %{old: ..., new: ...}` to `move`: it stays on its account
+  (`to` is that account), begins at `stopping` with no drain, from a running process only, and
+  `move_program` holds the programs.
   """
   @spec begin_move(GenServer.server(), String.t(), map, keyword) :: outcome(map)
   def begin_move(sessions, name, %{to: _, act: _, deadline: _} = move, opts \\ []),
@@ -720,8 +733,9 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   Sets the phase of agent `name`'s move under way (`"draining"`, `"stopping"`, `"copying"`,
-  `"resuming"`), with `fields` (`to:`, `act:`, `deadline:`, the resume's own: F-211; `waits:`,
-  a map of what the drain waits on, F-690), or ends it with `nil`, which clears every move
+  `"resuming"`, and a refresh's `"verifying"` and `"returning"`), with `fields` (`to:`, `act:`,
+  `deadline:`, the resume's own: F-211; `waits:`, a map of what the drain waits on, F-690;
+  `program:`, a refresh's map, F-788), or ends it with `nil`, which clears every move
   field. `Mover` is its one caller. Refused `:no_move` for a row with no move under way, or `:no_session`.
 
   An end with `left: %{account: a, session_id: id}` (F-692) is a move that ended with no process:
@@ -1736,8 +1750,11 @@ defmodule CodingAgentFramework.Sessions do
         %{move: phase} when is_binary(phase) ->
           {:refused, {:moving, phase}}
 
-        %{account: account} when account == move.to ->
+        %{account: account} when account == move.to and not is_map_key(move, :program) ->
           {:refused, {:same_account, move.to}}
+
+        %{account: account} when account != move.to and is_map_key(move, :program) ->
+          {:refused, {:other_account, move.to}}
 
         %{status: "running", pid: pid} = row when is_integer(pid) ->
           if Map.has_key?(state.pending, name) do
@@ -1748,7 +1765,7 @@ defmodule CodingAgentFramework.Sessions do
 
         # A limited agent whose process is gone (F-191, `Move.tla`'s LimitMove): no drain and
         # no stop, the move goes on from the copy.
-        row when not is_map_key(state.pending, name) ->
+        row when not is_map_key(state.pending, name) and not is_map_key(move, :program) ->
           if Agents.free?(row) and Agents.limit(row) != nil,
             do: write_move(state, row, move),
             else: {:refused, {:not_running, row.status}}
@@ -1771,13 +1788,15 @@ defmodule CodingAgentFramework.Sessions do
 
         row when is_nil(phase) ->
           clear = [move: nil, move_from: nil, move_to: nil, move_act: nil, move_deadline: nil]
-          write(state, row, clear ++ [move_waits: nil] ++ left(row, fields[:left]))
+          clear = clear ++ [move_waits: nil, move_program: nil]
+          write(state, row, clear ++ left(row, fields[:left]))
           {:ok, :ok}
 
-        row when phase in ~w(draining stopping copying resuming) ->
+        row when phase in ~w(draining stopping copying resuming verifying returning) ->
           extra = for {k, v} <- fields, k in [:to, :act, :deadline], do: {:"move_#{k}", v}
-          # F-690: what the drain waits on, a map written as JSON.
+          # F-690: what the drain waits on, and F-788 a refresh's programs, as JSON.
           extra = extra ++ for {:waits, w} <- fields, do: {:move_waits, w && JSON.encode!(w)}
+          extra = extra ++ for {:program, p} <- fields, do: {:move_program, JSON.encode!(p)}
           write(state, row, [move: phase] ++ extra)
           {:ok, :ok}
 
@@ -1819,6 +1838,9 @@ defmodule CodingAgentFramework.Sessions do
     deadline = if cap, do: min(cap, steps_end), else: steps_end
 
     case Table.get(state.db, state.host.name, name) do
+      %{kind: kind} when how == :refresh and kind != "main" ->
+        {:reply, {:refused, {:not_main, kind}}, state}
+
       %{status: "running", pid: pid} = row when is_integer(pid) ->
         # StopAsked, with the stop's own deadline in the row: from here `Mailbox` marks no row
         # to the session, so a row it marked before is the only one the idle read waits for.
@@ -1943,8 +1965,11 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # The move's phase written on the row, with its accounts, its act and its deadline.
+  # A refresh (F-788) has no drain: its stop is one read. Its programs go in the same write.
   defp write_move(state, row, move) do
-    fields = [move: "draining", move_from: row.account, move_to: move.to]
+    program = move[:program] && JSON.encode!(move.program)
+    phase = if program, do: "stopping", else: "draining"
+    fields = [move: phase, move_from: row.account, move_to: move.to, move_program: program]
     write(state, row, fields ++ [move_act: move.act, move_deadline: move.deadline])
     {:ok, Table.get(state.db, state.host.name, row.name)}
   end
@@ -1954,7 +1979,8 @@ defmodule CodingAgentFramework.Sessions do
   # sends nothing and puts the row back to running.
   defp ask(state, name, %{row: row} = pending) do
     case ask_end(state, row, pending.how, Map.get(pending, :force, false)) do
-      {:refused, {:sending, _}} = refused ->
+      # A refresh's read is made once (`Move.tla`'s RefreshRead): a row sending refuses it now.
+      {:refused, {:sending, _}} = refused when pending.how != :refresh ->
         state = put_in(state.pending[name], pending)
 
         wait(state, name, pending, fn ->
@@ -1998,6 +2024,22 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # A handover's refresh (F-788, `Move.tla`'s RefreshRead): one read, in the move's order, then
+  # the input box last, since a person may be typing into it. Its SIGTERM follows the box's
+  # read at once; a key typed between the two is the gap the model names (`late`).
+  defp ask_end(state, row, :refresh, _force) do
+    with {:idle, record} <- end_reading(state, row),
+         :ok <- open(state, row.name, :sending),
+         :ok <- box_empty(state, row) do
+      Holder.Process.signal(state.procs, record, "TERM")
+    else
+      :gone -> {:ok, :gone}
+      {:not_idle, _} = busy -> {:refused, busy}
+      {:unread, _} = unread -> {:refused, unread}
+      {:refused, _} = refused -> refused
+    end
+  end
+
   # StopAsked: SIGTERM by the row's pid and start time, once the session file of that process
   # reads idle and, in the same step, no `Mailbox` row to it is `sending`. A refusal sends
   # nothing; a process already gone is sent nothing and settles.
@@ -2036,6 +2078,19 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp limited_reading(_state, _row, _how, reading), do: reading
+
+  # The input box, read on the screen through the `Inlet`: a draft, or a screen that is not an
+  # ended turn, refuses a refresh's stop; a screen not read refuses it too.
+  defp box_empty(%{inlet: nil}, _row), do: {:refused, {:unread, :no_inlet}}
+
+  defp box_empty(state, row) do
+    case Inlet.look(state.inlet, row.name, row.release, timeout: @read) do
+      {:ok, %{state: :idle, box: :empty}} -> :ok
+      {:ok, %{state: :idle, box: box}} -> {:refused, {:box, box}}
+      {:ok, %{state: screen}} -> {:refused, {:not_idle, screen}}
+      other -> {:refused, {:unread, {:screen, other}}}
+    end
+  end
 
   defp limit_screen?(%{state: :usage_limit_wait}), do: true
   defp limit_screen?(%{state: :dialog, kind: :usage_limit_menu}), do: true
