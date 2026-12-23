@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
   # the held one go. These tests run on each system the reading in `MCP.Plug.client/1` knows.
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [scaled: 1, test_dir: 0]
 
   alias CodingAgentFramework.{Grants, MCP}
 
@@ -116,7 +116,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
 
   # The answer's JSON-RPC result, read until the server closes the connection.
   defp answer(socket, got \\ "") do
-    case :gen_tcp.recv(socket, 0, 10_000) do
+    case :gen_tcp.recv(socket, 0, scaled(10_000)) do
       {:ok, more} ->
         answer(socket, got <> more)
 
@@ -142,7 +142,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
 
     ExUnit.CaptureLog.capture_log(fn ->
       :ok = :gen_tcp.close(hold)
-      assert_receive {:served, ^gone}, 10_000
+      assert_receive {:served, ^gone}, scaled(10_000)
     end)
 
     refute_received {:message, _, _, _, "late"}
@@ -193,12 +193,12 @@ defmodule CodingAgentFramework.MCPLateCallTest do
     client = connect(port)
     :ok = :gen_tcp.send(client, request(ctx, "hold"))
     served = local_port(client)
-    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, 10_000
+    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, scaled(10_000)
     :ok = :gen_tcp.close(client)
 
     ExUnit.CaptureLog.capture_log(fn ->
       send(acting, :go)
-      assert_receive {:served, ^served}, 10_000
+      assert_receive {:served, ^served}, scaled(10_000)
     end)
 
     assert [%{state: "answered", outcome: outcome, client: "waiting"}] = row(ctx, "hold")
@@ -241,7 +241,7 @@ defmodule CodingAgentFramework.MCPLateCallTest do
 
     client = connect(port)
     :ok = :gen_tcp.send(client, "GET /x HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
-    assert_receive {:client, reading}, 10_000
+    assert_receive {:client, reading}, scaled(10_000)
     assert reading == :waiting
   end
 end
