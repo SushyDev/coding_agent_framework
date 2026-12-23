@@ -1165,22 +1165,22 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     opts = [row_budget: 1_000, finished_budget: 200, end_bound: 86_400_000]
 
     {ctx, shared} =
-      ExUnit.CaptureLog.with_log(fn ->
+      own_log(fn ->
         ctx = restart_with(ctx, ctx.dopts ++ opts)
         assert %{ms: 60_000} = settle(ctx).rests[id]
         ctx
       end)
 
-    assert [_ | _] = given = given(shared)
+    assert [_ | _] = given = given(own(shared, ctx.delegates))
     assert Enum.all?(given, &(&1 <= 200))
 
     {_, whole} =
-      ExUnit.CaptureLog.with_log(fn ->
+      own_log(fn ->
         hook!(ctx, sid)
         assert %{ms: 60_000} = settle(ctx).rests[id]
       end)
 
-    assert Enum.any?(given(whole), &(&1 > 500))
+    assert Enum.any?(given(own(whole, ctx.delegates)), &(&1 > 500))
   end
 
   # F-842: the calls that hand on what a step read had 5 s of their own, outside its budget.
@@ -1216,7 +1216,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     hook!(ctx, Path.basename(path, ".jsonl"))
 
     {ms, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      own_log(fn ->
         {:ok, _} =
           await(fn ->
             Transcripts.read(ctx.dopts[:transcripts])
@@ -1241,6 +1241,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # The state read waited for no more than what was left of the held step's reserve.
     assert ms < 1_500 + scaled(500)
+    log = own(log, ctx.delegates)
     assert log =~ "its call mailbox_notify ran out of the"
     line = ~r/row #{id} \(.*\) took (\d+) ms of its 1000 ms budget; .*: (.*)/
     assert [_, took, spent] = Regex.run(line, log)
@@ -1282,7 +1283,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     :ok = :sys.resume(ctx.delegates)
 
     {_, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      own_log(fn ->
         # The step's first read of the reader is answered a scaled 150 ms before its deadline,
         # which is the step's end; budget and margin alike grow with the host's load.
         {:ok, by} = await(fn -> asked_by(ctx, reader) end)
@@ -1297,8 +1298,18 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         :sys.get_state(ctx.delegates, scaled(10_000))
       end)
 
-    refute log =~ "ran out of the"
+    refute own(log, ctx.delegates) =~ "ran out of the"
     assert [%{reply_to: "key:turn:test:r-own"}] = turn_notices(ctx)
+  end
+
+  # The capture holds every process's lines, and the other files' tests run a `Delegates` of
+  # their own at the same time, so a test that counts lines or refuses one reads only its own's.
+  defp own_log(fun),
+    do: ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fun)
+
+  defp own(log, delegates) do
+    from = "pid=#{:erlang.pid_to_list(delegates)} "
+    log |> String.split("\n") |> Enum.filter(&(&1 =~ from)) |> Enum.join("\n")
   end
 
   # The ms each read that ran out was given, as the log names them.
