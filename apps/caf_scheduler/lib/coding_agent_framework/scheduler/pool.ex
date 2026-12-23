@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       new-2, `Hosts.Measure`);
     * `veto` nil for an empty list, else the row's reasons;
     * `granted`: the cores, memory, count and `whole` of every unreleased lease on the host,
-      lost ones included (`Pool.tla`'s `DeclaredRoom` and `Alone`);
+      lost ones included (`Pool.tla`'s `DeclaredRoom` and `Alone`); a lease with no `needs`
+      counts as one run with `Pool.Place.needs/1`'s defaults (F-820);
     * `since`: the cores and memory of those granted at or after the row's `beat_at`, which its
       measure cannot have seen (F-366's new-2).
 
@@ -53,6 +54,8 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       iex> Pool.members([beat], [copied], ["a"], 150, %{}, %{copy: "p/w"}) |> out.()
       [nil]
   """
+
+  alias CodingAgentFramework.Pool.Place
 
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
@@ -192,8 +195,10 @@ defmodule CodingAgentFramework.Scheduler.Pool do
      for({l, at} <- expired, now >= at + bound, do: l)}
   end
 
+  # F-820: a lease with no needs (one a slot request named the host by, before the host joined
+  # the pool) counts as one run with the default needs, so the count never stops on it.
   defp granted(leases) do
-    for %{needs: n} <- leases, reduce: @none do
+    for lease <- leases, n = needs(lease), reduce: @none do
       acc ->
         %{
           cores: acc.cores + n.cores,
@@ -202,5 +207,12 @@ defmodule CodingAgentFramework.Scheduler.Pool do
           whole: acc.whole or n.whole
         }
     end
+  end
+
+  defp needs(%{needs: %{} = needs}), do: needs
+
+  defp needs(_lease) do
+    {:ok, needs} = Place.needs(%{})
+    needs
   end
 end

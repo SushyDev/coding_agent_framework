@@ -122,6 +122,27 @@ defmodule CodingAgentFramework.PoolRunsTest do
         do: assert({:ok, %{host: "a"}} = Scheduler.request(s, pool(id)))
   end
 
+  test "a lease on the host with no needs counts as one run with the default needs" do
+    beat = %{
+      host: "a",
+      os: :linux,
+      cores: 4,
+      memory: 8,
+      free_cores: 4,
+      free_memory: 8,
+      veto: [],
+      beat_at: 100,
+      late_at: 200,
+      expires_at: 300
+    }
+
+    named = %{host: "a", decided_at: 50, needs: nil}
+    pooled = %{host: "a", decided_at: 150, needs: %{cores: 2, mem_per_core: 1, whole: false}}
+
+    assert %{granted: %{cores: 3, mem: 2, runs: 2, whole: false}, since: %{cores: 2, mem: 2}} =
+             CodingAgentFramework.Scheduler.Pool.host(beat, [named, pooled])
+  end
+
   test "a runs out of shape stops the Scheduler", ctx do
     Process.flag(:trap_exit, true)
 
