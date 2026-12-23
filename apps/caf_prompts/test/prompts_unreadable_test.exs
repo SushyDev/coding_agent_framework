@@ -8,9 +8,6 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
   """
   use ExUnit.Case, async: true
 
-  # A stop's exit press bound, the tree's `press:` (F-828b).
-  @press 60_000
-
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Grants, Inlet, Intake, Mailbox, Prompts, ScreenStandIn}
@@ -246,6 +243,10 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
   defmodule Mains do
     @moduledoc "Answers `Mains.end_main/3`'s two calls by ending the row through `Sessions`."
     use GenServer
+
+    # A stop's exit press bound, the tree's `press:` (F-828b). An outer module's attribute is
+    # not visible here.
+    @press 60_000
 
     def start_link(sessions), do: GenServer.start_link(__MODULE__, sessions)
 
