@@ -122,8 +122,8 @@ defmodule CodingAgentFramework.WatchPaneTest do
   end
 
   # The `PaneWatch` keeps its subscriptions in memory: its restart drops them, the `:DOWN` of the
-  # pid `watch_pane` answered says so, and a watch again reaches the new one. It is the tree's
-  # last part, so no other part restarts with it.
+  # pid `watch_pane` answered says so, and a watch again reaches the new one. Only the
+  # agents' feed comes after it in the tree, so no other part restarts with it.
   test "a subscriber sees the PaneWatch restart by its pid, and watches again", ctx do
     sup = start(ctx.a)
     a = ctx.a.config.instance
@@ -146,7 +146,8 @@ defmodule CodingAgentFramework.WatchPaneTest do
 
     now = CodingAgentFramework.parts(sup)
     assert now.pane_watch == new
-    assert Map.delete(now, :pane_watch) == Map.delete(parts, :pane_watch)
+    kept = &Map.drop(&1, [:pane_watch, :feed_agents])
+    assert kept.(now) == kept.(parts)
   end
 
   test "an agent unknown, ended or not running reads not_located", ctx do
