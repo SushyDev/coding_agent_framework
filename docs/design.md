@@ -7111,7 +7111,8 @@ links for cycles.
 
 ## State that never lags or lies
 
-1. **Tables are the truth.** A PubSub message is a cue to re-read rows by id, never the data.
+1. **Tables are the truth.** A PubSub message is a cue to re-read rows by id, never the data. A
+   feed's event is a row the feed read from the table at a stated version ("Feeds").
 2. **One writer.** One process writes each table, and one `Inlet` per host types into panes;
    `Sessions` and `Recoveries` open and size the viewers, each through `Tmux`'s one-command check.
    Every other part reads a table through its owner's functions.
@@ -7136,6 +7137,120 @@ links for cycles.
 Each is a property test over generated event sequences: cues before, after and without their
 rows, malformed rows, and restarts of readers. The `Tracker`'s fold is a pure function, so no
 spec models it; one is written when a bug shows that an order of events needs it.
+
+## Feeds
+
+A feed lets the embedding app follow one kind of row in one scope: read once, then take
+changes. It replaces the panel's many reads, each made again at every cue. F-754 sets the
+contract and its model, `Feed.tla`; F-755 builds it. Nothing below is built yet.
+
+**The contract**, agreed with the first embedding app:
+
+1. A subscriber gets a snapshot with a version, then upserts and deletes, each with its version.
+2. Each change's version is written in the same transaction as the change.
+3. Current values only: a feed may join several changes of one row. It is not a log.
+4. On a hole in the versions, or a restart of the part, the subscriber gets a new snapshot.
+5. A feed's scope is a project or an agent, or `:all`: every project at once.
+6. One subscription per feed serves the whole node; the app hands changes on to its viewers.
+7. A turn's row is in a feed. Its text never is.
+8. Pane events (live text, activity) are a separate, lossy kind and are not a feed.
+
+**Where the version lives: one clock per store file.** A file has one row `feed_clock(version,
+born)`. A writer that changes a fed row bumps the clock and stamps the row's `version` column in
+the same transaction, through one `Store` function. A delete writes a tombstone `feed_gone(tbl,
+key, version)` in its transaction. SQLite lets one transaction write a file at a time, so a clock
+shared by every writer of the file adds no wait, and any number of writer processes stay
+correct. A clock per feed or per scope would need two bumps when a row moves between scopes.
+A clock per table would give a feed over two tables, such as agents and delegates, two
+positions. `born` is a random id made with the file, so a file made again or restored starts a
+new epoch. Tombstones are pruned by age, and `feed_floor(tbl, floor)` keeps the newest version
+pruned.
+
+**The feed process.** One per fed kind in the instance's tree, registered in the instance's own
+`Registry`: no global name and no `Application.get_env`. It holds its position (the clock it read
+at) and each row's scope at that position. A writer sends it a wake-up after the commit; the
+feed then reads the rows and tombstones with a version above its position, in one read
+transaction, and sends each subscription its scope's net change as one batch. A row whose
+tombstones were pruned past the position is found by reading every key and comparing.
+A wake-up to a feed that is down is lost, and a feed that starts reads the whole table first.
+
+**The types.**
+
+```elixir
+@type scope :: {:project, String.t()} | {:agent, String.t()} | :all
+@type version :: non_neg_integer          # the store's clock
+@type epoch :: String.t()                 # the feed's start and the file's `born`
+
+Feeds.subscribe(caf, kind, scope, pid) ::
+  {:ok, %{ref: reference, feed: pid, epoch: epoch, version: version, rows: [{key, version, row}]}}
+  | {:refused, {:unknown_kind, term} | {:bad_scope, term} | {:subscribed, reference}}
+  | {:unknown, :store_busy} | {:unknown, {:no_answer, term}}
+
+# Then, to pid, in order:
+{:caf_feed, ref, {:changes, %{epoch: epoch, prev: version, version: version,
+                              upserts: [{key, version, row}],
+                              deletes: [{key, version, :deleted | :left_scope}]}}}
+{:caf_feed, ref, {:behind, %{epoch: epoch, reason: :store_busy | :too_slow}}}
+```
+
+The snapshot is `subscribe`'s answer. A resnapshot is a new `subscribe` by the same pid: it
+replaces the old subscription and answers a new `ref` with the same shape. `row` is the kind's
+row as its owner reads it, with no text of a turn. `upserts` and `deletes` are the scope's net
+change from `prev` to `version`. A second subscription to one kind and scope from the node is
+refused `{:subscribed, ref}`.
+
+**The hole rule.** The subscriber keeps its `ref`, `epoch` and `version`.
+
+- It takes `changes` only when the ref and epoch are its own and `prev` equals its version.
+  Then its version becomes the batch's `version`.
+- A `changes` of its own ref with another `prev` is a hole: it subscribes again. A message of
+  another ref or epoch belongs to an old subscription and is dropped.
+- `behind` with `:too_slow`: the feed sends nothing more on this ref, so it subscribes again.
+- `behind` with `:store_busy`: its rows are still the table at its version, perhaps old. The
+  feed reads again; the next `changes`, empty if its scope did not change, ends it.
+- The feed's `:DOWN` (the subscriber monitors `feed`): it subscribes again once a feed runs.
+- Silence, with the feed alive and no `behind` open, means nothing in its scope changed: the
+  feed reads at every wake-up, and a busy read always says `behind`.
+
+The app's viewers check the same chain on what the app hands on, where loss is real.
+
+**The cases.**
+
+- A delete reaches a subscriber that was away by the new snapshot: the snapshot replaces its
+  rows, and a row it lacks is gone.
+- A row that leaves a scope is a delete `:left_scope` in the old scope and an upsert in the new
+  one, from the feed's scope map.
+- `:all` holds every row of the kind, so a row that moves between projects is one upsert on one
+  ref, in order; no row leaves it but by a delete. Its snapshot is bounded by the kind's written
+  end (below): a kind whose rows never leave has no `:all`. It takes the same hole rule.
+- A slow or dead subscriber: before each send the feed reads the subscriber's mailbox length.
+  Over the bound it sends one `behind :too_slow` and nothing more on that ref. A writer never
+  waits on a subscriber: its wake-up is a message, and the feed reads on its own.
+- A busy store: `subscribe` answers `{:unknown, :store_busy}`. A busy read sends `behind
+  :store_busy` once, and the feed reads again after `Store.busy_bound/0`, one timer it states.
+  It is no hidden retry, since subscribers are told of it.
+- Cost: nothing is written and nothing polls while nothing changes. A change costs its writer
+  one more update (the clock), and a delete one insert. F-755 measures, on an idle host: a
+  snapshot of 1,000 rows in under 50 ms, an upsert to the subscriber in under 5 ms.
+
+**The six feeds against today's tables** (F-754's survey; the build note has the details):
+
+| Feed | Fits | Does not fit yet |
+|---|---|---|
+| agents and delegates | both in `caf.db`, one writer each | an agent's row is reused at a restart and its project and parent can change; `delegates` needs a scope column; turn state is computed, not stored |
+| records | soft deletes, one writer, a `project` | no agent column |
+| messages and prompts | `messages` has one writer | prompts have no table; `messages` has no project; rows are never deleted, so the set only grows |
+| runs and leases | separate feeds, each over one file: they need no common version | `leases` needs a scope column |
+| hosts | one writer | `host_beats` sends no wake-up and goes stale by time, not by a write |
+| usage | one writer | the `Reader` hard-deletes with no tombstone; scoped by account, not project |
+
+Each writer stamps a fed row's scope as a column, so a scope never changes through a join with
+no version on the row. A row leaves a feed only by a written change. A rule such as "the last
+day's messages" has no version when a row ages out, so each such feed needs a written field that
+ends a row's place.
+
+**What it replaces.** Once a kind has a feed, the app's cue topics for it leave `topics/1`, and
+the panel's re-reads by id go. Cues stay as the parts' own wake-ups.
 
 ## The model
 
