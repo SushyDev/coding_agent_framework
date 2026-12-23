@@ -7,8 +7,12 @@
 (* left that list until one whole read made after it left found it        *)
 (* unchanged (`settling`). A session neither live nor settling is quiet:   *)
 (* only a read by name sizes it, and that read sizes the file now, as     *)
-(* F-758's kept turns rest on. One session stands for each: sessions are  *)
-(* sized and read independently.                                          *)
+(* F-758's kept turns rest on. A read by name that makes a session known  *)
+(* or finds it changed settles it, unless it is live, so a pass reads it  *)
+(* once more after its last line (Break "NamedQuiet"). One that finds a   *)
+(* known session unchanged leaves the sets, so repeated reads by name add *)
+(* no work. One session stands for each: sessions are sized and read     *)
+(* independently.                                                         *)
 (*                                                                         *)
 (* The app: a session runs (Claude Code appends while it runs) and stops,  *)
 (* and runs again on a resume. The live list (`live:`) names a session    *)
@@ -17,8 +21,11 @@
 (* session for as long as it can append (Break "UnlistEarly" shows that    *)
 (* the design rests on this). A pass reads the list at its start; the     *)
 (* list can be refused, and a refusal changes neither the live set nor     *)
-(* the settling one. The reader can restart: its first pass then sizes    *)
-(* every session it knows, as if each had just left.                      *)
+(* the settling one. A pass ends a settling only when its own read of the *)
+(* list was answered (Break "SettleUnheard"): while the list keeps        *)
+(* failing, every settling session goes on being sized. The reader can    *)
+(* restart: its first pass then sizes every session it knows, as if each  *)
+(* had just left.                                                          *)
 (*                                                                         *)
 (* The one gap is stated, not hidden: the list is read once a pass, so a  *)
 (* run that starts and stops between two reads of it is never named, and  *)
@@ -70,7 +77,9 @@ Breaks == {
     "RestartForgets",  \* a restart's first pass sizes the live sessions alone
     "UnlistEarly",     \* the list drops a session whose process still appends
     "UnseenRun",       \* a run can start and stop between two reads of the list
-    "GoneSettles"      \* a sizing that finds no file keeps the session settling
+    "GoneSettles",     \* a sizing that finds no file keeps the session settling
+    "NamedQuiet",      \* a read by name that makes it known or finds it changed settles nothing
+    "SettleUnheard"    \* a pass whose read of the list was refused ends a settling
 }
 
 ASSUME Break \in Breaks /\ LiveFn \in BOOLEAN
@@ -93,10 +102,11 @@ VARIABLES
     phase,     \* the pass: "idle", "asked", "presized" (Break), "sized"
     sized,     \* this pass's size of it, Unsized, or Out
     fails,     \* the failures so far
-    restarts   \* the restarts so far
+    restarts,  \* the restarts so far
+    heard      \* this pass's read of the list was answered
 
 vars == <<running, listed, named, size, gone, runs, known, off, live, settling, phase, sized,
-          fails, restarts>>
+          fails, restarts, heard>>
 
 \* The sessions a pass sizes.
 Ticked == IF LiveFn THEN live \/ settling ELSE known
@@ -106,13 +116,17 @@ Quiet == known /\ ~Ticked
 
 AskFirst == Break # "SizeBeforeLive"
 
+\* A whole read in this pass ends the settling of a session off the list only when the
+\* pass's own read of the list was answered: after a refusal it may be live again.
+Ends == ~live /\ (heard \/ Break = "SettleUnheard" \/ ~LiveFn)
+
 -----------------------------------------------------------------------------
 
 Init ==
     /\ running = FALSE /\ listed = FALSE /\ named = FALSE
     /\ size = 0 /\ gone = FALSE /\ runs = 0
     /\ known = FALSE /\ off = 0 /\ live = FALSE /\ settling = FALSE
-    /\ phase = "idle" /\ sized = Out /\ fails = 0 /\ restarts = 0
+    /\ phase = "idle" /\ sized = Out /\ fails = 0 /\ restarts = 0 /\ heard = FALSE
 
 (* The app *)
 
@@ -121,19 +135,19 @@ Start ==
     /\ runs < Runs /\ ~running /\ ~gone
     /\ running' = TRUE /\ listed' = TRUE /\ named' = FALSE
     /\ runs' = runs + 1
-    /\ UNCHANGED <<size, gone, known, off, live, settling, phase, sized, fails, restarts>>
+    /\ UNCHANGED <<size, gone, known, off, live, settling, phase, sized, fails, restarts, heard>>
 
 Append ==
     /\ running /\ size < MaxSize
     /\ size' = size + 1
     /\ UNCHANGED <<running, listed, named, gone, runs, known, off, live, settling, phase,
-                   sized, fails, restarts>>
+                   sized, fails, restarts, heard>>
 
 Stop ==
     /\ running
     /\ running' = FALSE
     /\ UNCHANGED <<listed, named, size, gone, runs, known, off, live, settling, phase,
-                   sized, fails, restarts>>
+                   sized, fails, restarts, heard>>
 
 \* The row goes free once the process is gone, and after a read of the list named it.
 Unlist ==
@@ -142,14 +156,14 @@ Unlist ==
     /\ named \/ Break = "UnseenRun" \/ ~LiveFn
     /\ listed' = FALSE
     /\ UNCHANGED <<running, named, size, gone, runs, known, off, live, settling, phase,
-                   sized, fails, restarts>>
+                   sized, fails, restarts, heard>>
 
 \* The file of a session that does not run is removed.
 Remove ==
     /\ ~running /\ ~gone
     /\ gone' = TRUE
     /\ UNCHANGED <<running, listed, named, size, runs, known, off, live, settling, phase,
-                   sized, fails, restarts>>
+                   sized, fails, restarts, heard>>
 
 (* The reader's pass *)
 
@@ -160,8 +174,10 @@ Ask ==
     /\ \/ /\ live' = listed
           /\ settling' = IF live /\ ~listed /\ Break # "LeaveNoSettle" THEN TRUE ELSE settling
           /\ named' = (named \/ listed)
+          /\ heard' = TRUE
           /\ UNCHANGED fails
        \/ /\ fails < Fails /\ fails' = fails + 1
+          /\ heard' = FALSE
           /\ UNCHANGED <<live, settling, named>>
     /\ phase' = IF AskFirst THEN "asked" ELSE "sized"
     /\ UNCHANGED <<running, listed, size, gone, runs, known, off, sized, restarts>>
@@ -174,7 +190,7 @@ Size ==
        \/ Ticked /\ fails < Fails /\ sized' = Unsized /\ fails' = fails + 1
     /\ phase' = IF LiveFn /\ ~AskFirst THEN "presized" ELSE "sized"
     /\ UNCHANGED <<running, listed, named, size, gone, runs, known, off, live, settling,
-                   restarts>>
+                   restarts, heard>>
 
 \* Unchanged, or no file: a session off the list is quiet. Changed: it is read to the
 \* file's end now, which finds nothing more once the file is gone.
@@ -186,25 +202,29 @@ Decide ==
           /\ settling' = IF Break = "QuietOnUnsized" /\ ~live THEN FALSE ELSE settling
           /\ UNCHANGED <<known, off, fails>>
        \/ /\ sized = Gone
-          /\ settling' = IF live \/ Break = "GoneSettles" THEN settling ELSE FALSE
+          /\ settling' = IF Ends /\ Break # "GoneSettles" THEN FALSE ELSE settling
           /\ UNCHANGED <<known, off, fails>>
        \/ /\ sized = off
-          /\ settling' = IF live THEN settling ELSE FALSE
+          /\ settling' = IF Ends THEN FALSE ELSE settling
           /\ UNCHANGED <<known, off, fails>>
        \/ /\ sized \notin {Out, Unsized, Gone, off}
           /\ \/ off' = (IF gone THEN off ELSE size) /\ known' = TRUE /\ UNCHANGED fails
              \/ fails < Fails /\ fails' = fails + 1 /\ UNCHANGED <<known, off>>
           /\ UNCHANGED settling
     /\ phase' = "idle" /\ sized' = Out
-    /\ UNCHANGED <<running, listed, named, size, gone, runs, live, restarts>>
+    /\ UNCHANGED <<running, listed, named, size, gone, runs, live, restarts, heard>>
 
-\* A read by name (read/3) sizes the file now and reads what changed; the sets stay.
+\* A read by name (read/3) sizes the file now and reads what changed. One that makes the
+\* session known or finds it changed settles it, unless it is live, so a pass reads it once
+\* more after its last line. One that finds a known session unchanged leaves the sets.
 ByName ==
     /\ phase = "idle" /\ ~gone
-    /\ \/ off' = size /\ known' = TRUE /\ UNCHANGED fails
-       \/ fails < Fails /\ fails' = fails + 1 /\ UNCHANGED <<known, off>>
-    /\ UNCHANGED <<running, listed, named, size, gone, runs, live, settling, phase, sized,
-                   restarts>>
+    /\ \/ /\ off' = size /\ known' = TRUE /\ UNCHANGED fails
+          /\ settling' = IF (~known \/ off # size) /\ ~live /\ Break # "NamedQuiet"
+                         THEN TRUE ELSE settling
+       \/ fails < Fails /\ fails' = fails + 1 /\ UNCHANGED <<known, off, settling>>
+    /\ UNCHANGED <<running, listed, named, size, gone, runs, live, phase, sized, restarts,
+                   heard>>
 
 \* The reader restarts, ending its pass: every known session settles.
 Restart ==
@@ -212,7 +232,7 @@ Restart ==
     /\ restarts' = restarts + 1
     /\ live' = FALSE
     /\ settling' = (known /\ Break # "RestartForgets")
-    /\ phase' = "idle" /\ sized' = Out
+    /\ phase' = "idle" /\ sized' = Out /\ heard' = FALSE
     /\ UNCHANGED <<running, listed, named, size, gone, runs, known, off, fails>>
 
 Pass == Ask \/ Size \/ Decide
@@ -231,7 +251,7 @@ TypeOK ==
     /\ known \in BOOLEAN /\ live \in BOOLEAN /\ settling \in BOOLEAN
     /\ phase \in {"idle", "asked", "presized", "sized"}
     /\ sized \in 0..MaxSize \cup {Unsized, Out, Gone}
-    /\ fails \in 0..Fails /\ restarts \in 0..Restarts
+    /\ fails \in 0..Fails /\ restarts \in 0..Restarts /\ heard \in BOOLEAN
 
 \* A quiet session off the list has had all of its file read, while there is one.
 QuietCaughtUp == Quiet /\ ~listed /\ ~gone => off = size
