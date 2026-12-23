@@ -147,6 +147,19 @@ defmodule CodingAgentFramework.MCPTest do
 
     # A `Sessions` whose release of an agent's worktree (F-640) answers as it would:
     # `app-idle` has not ended.
+    # A `Sessions` whose read of an agent's servers (F-781c) answers by the agent.
+    def mcp_servers(test, agent, []) do
+      send(test, {:mcp_servers, agent})
+
+      case agent do
+        "app-main" -> {:ok, ["caf", "docs"]}
+        "app-idle" -> {:unknown, :not_recorded}
+        _ -> {:refused, {:no_agent, agent}}
+      end
+    end
+
+    # A `Sessions` whose release of an agent's worktree (F-640) answers as it would:
+    # `app-idle` has not ended.
     def release_worktree(test, agent, []) do
       send(test, {:release, agent})
       if agent == "app-idle", do: {:refused, {:not_ended, "running"}}, else: {:ok, :released}
@@ -847,7 +860,8 @@ defmodule CodingAgentFramework.MCPTest do
 
     # The operator's own tools are in its list alone (F-172's new-5).
     own =
-      ~w(answer_startup withdraw reload_plugins reconnect_mcp set_model set_effort allow_action) ++
+      ~w(answer_startup withdraw reload_plugins reconnect_mcp mcp_servers set_model set_effort) ++
+        ~w(allow_action) ++
         ~w(remove_allowed allowed_actions)
 
     assert own -- Enum.map(MCP.tools(operator, "op"), & &1.name) == []
@@ -937,6 +951,15 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:unknown, {:line, _}} = Operator.reconnect_mcp(operator, "app-main", "late")
     assert_received {:reconnect_mcp, "app-main", "nosuch"}
     assert_received {:reconnect_mcp, "app-main", "late"}
+
+    # F-781c: the operator reads an agent's server names; an agent may not.
+    assert tool(ctx.mcp, ctx.tokens["app-main"], "mcp_servers", %{"agent" => "app-main"}) ==
+             %{"refused" => "operator_only"}
+
+    assert {:ok, ["caf", "docs"]} = Operator.mcp_servers(operator, "app-main")
+    assert {:unknown, :not_recorded} = Operator.mcp_servers(operator, "app-idle")
+    assert_received {:mcp_servers, "app-main"}
+    assert_received {:mcp_servers, "app-idle"}
 
     # caf's own reconnect would cut its open calls: refused until their check is built.
     assert {:refused, {:own_server, "caf"}} = Operator.reconnect_mcp(operator, "app-main", "caf")

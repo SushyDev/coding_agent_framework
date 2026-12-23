@@ -179,6 +179,19 @@ defmodule CodingAgentFramework.Operator do
     do: MCP.operate(mcp, "reconnect_mcp", %{"agent" => agent, "server" => server})
 
   @doc """
+  The names of the MCP servers `agent`'s launch was given, sorted (F-781c,
+  `Sessions.mcp_servers/3`), so a panel holds no list of its own. Read from the launch's config
+  files now, which may have changed since it; the project's own `.mcp.json` is not among them.
+  Names only. Refused `{:no_agent, name}`; unknown `:not_recorded` for an agent last started
+  before the files were kept, or `{:unread, path}`.
+
+      Operator.mcp_servers(mcp, "app-main")
+      #=> {:ok, ["caf", "docs"]}
+  """
+  @spec mcp_servers(GenServer.server(), String.t()) :: answer
+  def mcp_servers(mcp, agent), do: MCP.operate(mcp, "mcp_servers", %{"agent" => agent})
+
+  @doc """
   Switches interactive `agent`'s running session to `model` (F-357): `/model <model>` typed
   into its idle turn, once a turn under way ends, and read back from its status line, through
   `Mailbox.set_model/4` (F-356). The act is a row in `Acts`, actor the operator, with no state

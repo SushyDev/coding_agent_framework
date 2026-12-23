@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.ClaudeCLI do
          {:ok, effort} <- effort(opts),
          {:ok, mode} <- permission_mode(opts),
          {:ok, resume} <- optional_word(opts, :resume),
-         {:ok, mcp} <- mcp(account, opts),
+         {:ok, mcp} <- mcp_configs(account, opts),
          {:ok, prompt} <- prompt(role, opts, resume),
          {:ok, own} <- own(account.settings[settings_of(kind)], opts),
          {:ok, env} <- env(account, opts, own.options) do
@@ -340,7 +340,7 @@ defmodule CodingAgentFramework.ClaudeCLI do
          {:ok, effort} <- effort(opts),
          {:ok, mode} <- permission_mode(opts),
          {:ok, id} <- start_or_resume(opts),
-         {:ok, mcp} <- mcp(account, opts),
+         {:ok, mcp} <- mcp_configs(account, opts),
          {:ok, own} <- own(account.settings.delegate, opts),
          {:ok, env} <- env(account, opts, own.options) do
       argv =
@@ -439,9 +439,17 @@ defmodule CodingAgentFramework.ClaudeCLI do
   def prompted(sh, cat, rm, file, argv),
     do: [sh, "-c", @prompted, "caf-prompt", cat, rm, file | argv]
 
-  # The account's servers, then the agent's own: one value each, before `--strict-mcp-config`
-  # ends the list.
-  defp mcp(account, opts) do
+  @doc """
+  The MCP config files a launch with `opts` names, each one value of `--mcp-config` before
+  `--strict-mcp-config` ends the list: the account's servers, then the agent's own (`mcp:`, an
+  absolute path) when it has one. `Sessions` keeps the list on the agent row (F-781c).
+
+      iex> account = CodingAgentFramework.Accounts.Account.at("work", "/caf/accounts/work/claude")
+      iex> CodingAgentFramework.ClaudeCLI.mcp_configs(account, mcp: "/caf/mcp/agents/app.json")
+      {:ok, ["/caf/accounts/work/claude/framework/mcp.json", "/caf/mcp/agents/app.json"]}
+  """
+  @spec mcp_configs(Account.t(), keyword) :: {:ok, [String.t()]} | {:refused, term}
+  def mcp_configs(account, opts) do
     case Keyword.get(opts, :mcp) do
       nil ->
         {:ok, [account.mcp_config]}

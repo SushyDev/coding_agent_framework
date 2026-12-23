@@ -429,7 +429,7 @@ defmodule CodingAgentFramework.MCP do
   @server "caf"
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
-  @operator ~w(answer_startup withdraw reload_plugins reconnect_mcp set_model set_effort allow_action
+  @operator ~w(answer_startup withdraw reload_plugins reconnect_mcp mcp_servers set_model set_effort allow_action
                remove_allowed allowed_actions hold_host release_host login_start login_screen
                login_send tidy_worktrees)
   @holds ~w(hold_host release_host)
@@ -958,6 +958,13 @@ defmodule CodingAgentFramework.MCP do
         },
         required: ["agent"]
       }
+    },
+    %{
+      name: "mcp_servers",
+      description:
+        "The operator's: the names of the MCP servers an agent's launch was given, sorted, " <>
+          "read from its config files now. Names only; not the project's own .mcp.json.",
+      inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
       name: "set_model",
@@ -1718,6 +1725,16 @@ defmodule CodingAgentFramework.MCP do
       outcome = mod.reconnect_mcp(mailbox, agent, server, [])
       Acts.answered(ctx.acts, act, outcome)
       with {:ok, done} <- outcome, do: {:ok, Map.put(done, :act, act)}
+    end
+  end
+
+  # F-781c: the operator's read of an agent's server names, from its launch's files. A read:
+  # no act.
+  defp act(ctx, caller, _id, "mcp_servers", %{"agent" => agent}) when is_binary(agent) do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.sessions != nil or {:refused, :no_sessions} do
+      {mod, server} = ctx.sessions
+      mod.mcp_servers(server, agent, [])
     end
   end
 
