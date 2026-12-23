@@ -202,6 +202,9 @@ defmodule CodingAgentFramework.Services.FollowTest do
   test "SwapTold: a settle during a swap's end leaves the row to its follow", c do
     File.write!(Path.join(c.dir, "stubborn"), "")
     assert {:ok, %{pid: pid}} = start(c)
+    # The start answers once the wrapper ran, before the program reads `stubborn`. Its first
+    # line comes after its trap, so only then may the file go (F-846, seen on a loaded host).
+    assert {:ok, _} = log(c, "serving #{c.first}")
     File.rm!(Path.join(c.dir, "stubborn"))
     second = merge(c.dev, "two")
     services = c.services
