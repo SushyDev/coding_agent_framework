@@ -389,6 +389,112 @@ defmodule CodingAgentFramework.HandoverTest do
     assert Agent.get(ctx.plans, & &1.asked) == 1
   end
 
+  # Retry: judged again by its facts, its hold ended, and its next begin a new attempt.
+  test "a retry judges a failed agent again, and its next hand-over is a new attempt", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [row("a", :failed, %{outcome: :back, new: "x", old: nil})], [])
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a)))
+    assert %{state: :failed} = rows(pid)["a"]
+    assert {:refused, :no_agent} = Handover.retry(pid, "sam", "z")
+
+    assert {:ok, %{state: :handing_over, reason: :asking, attempt: 2, passed: nil}} =
+             Handover.retry(pid, "sam", "a")
+
+    key = key("a", 2)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert {:refused, {:not_failed, :handing_over}} = Handover.retry(pid, "sam", "a")
+  end
+
+  # Pass: a failed agent stays failed and holds nothing; a second pass changes nothing.
+  test "a pass ends a failure's hold, and the agent after it takes its turn", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [row("a", :failed, %{outcome: :down, new: "x", old: "y"})], [])
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b)))
+    assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
+
+    assert {:ok, %{state: :failed, passed: %{by: "sam", at: 1_000}} = passed} =
+             Handover.pass(pid, "sam", "a")
+
+    key = "handover:b:#{@release}:m-1:own:1"
+    assert_receive {:asked_for, "b", ^key}, scaled(15_000)
+    Agent.update(ctx.clock, &(&1 + 5))
+    assert {:ok, ^passed} = Handover.pass(pid, "ann", "a")
+    assert {:refused, {:not_passable, :handing_over}} = Handover.pass(pid, "sam", "b")
+  end
+
+  # Pass of a waiting agent: it no longer stands before the agents its order puts after it.
+  test "a passed waiting agent no longer stands before the agents after it", ctx do
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b), %{first: ["a"]}))
+    assert %{"a" => %{reason: :not_running}, "b" => %{reason: {:behind, "a"}}} = rows(pid)
+
+    assert {:ok, %{state: :waiting, passed: %{by: "sam"}}} = Handover.pass(pid, "sam", "a")
+    key = "handover:b:#{@release}:m-1:own:1"
+    assert_receive {:asked_for, "b", ^key}, scaled(15_000)
+  end
+
+  # Ends: a dropped agent loses its row once its act ends, and the next agent goes on.
+  test "a dropped agent's row goes when its act ends", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [%{row("b", :handing_over, :stopping) | act: 7}], [])
+    claim(ctx.plans, "handover:b:#{@release}:m-1:own:1", 7)
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a)))
+    assert %{"a" => %{reason: {:behind, "b"}}, "b" => %{act: 7}} = rows(pid)
+
+    settle(ctx, pid, "handover:b:#{@release}:m-1:own:1", "failed", ["back", "x"])
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert ["a"] == db |> Table.rows("ws") |> Enum.map(& &1.agent)
+    refute Map.has_key?(rows(pid), "b")
+  end
+
+  # Done and Failed on an old target: judged again by the new one, holding nothing.
+  test "an act that ends on an old target judges the agent again by the new one", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [%{row("a", :handing_over, :stopping) | act: 7}], [])
+    claim(ctx.plans, key("a", 1), 7)
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 8}])
+    {:ok, config} = Config.new(%{release: "2.1.400", agents: %{"a" => %{model: "m-1"}}})
+    pid = start(ctx, config)
+    assert %{state: :handing_over, act: 7, target: %{release: @release}} = rows(pid)["a"]
+
+    settle(ctx, pid, key("a", 1), "failed", ["back", "x"])
+    key = "handover:a:2.1.400:m-1:own:2"
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert %{attempt: 2, target: %{release: "2.1.400"}} = row_when(pid, "a", &(&1.act == 8))
+  end
+
+  # F-831: a switch the target refuses for trust, in the reason the `Mover` writes, kept.
+  test "a switch refused for trust fails the row as kept, and holds the queue", ctx do
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b)))
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    row_when(pid, "a", &(&1.act == 5))
+
+    settle(ctx, pid, key, "failed", ["trust", "spare", ["not_trusted", "/srv/app"]])
+
+    kept = %{
+      outcome: :kept,
+      new: {:refused, {:trust, "spare", ["not_trusted", "/srv/app"]}},
+      old: nil
+    }
+
+    assert %{reason: ^kept} = row_when(pid, "a", &(&1.state == :failed))
+    assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
+  end
+
   defp safe(plans, reading) do
     case Agent.get(plans, & &1.safe) do
       safe when is_function(safe, 1) -> safe.(reading)
