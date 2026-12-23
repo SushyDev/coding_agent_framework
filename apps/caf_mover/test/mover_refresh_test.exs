@@ -557,6 +557,41 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert asked(ctx) == [@new, @new]
   end
 
+  # VerifyBoundPasses on the target (a login that fails there reports nothing), CopiedBack:
+  # the main is back on its own account, the same session, its conversation whole.
+  test "a switch whose target reports nothing by the verify bound goes back whole", ctx do
+    whole = File.read!(transcript(ctx, "work"))
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    on_target = &(&1.move == "verifying" and &1.status == "running" and &1.account == "spare")
+    assert {:ok, _} = row_when(ctx, on_target)
+
+    Agent.update(ctx.clock, &(&1 + 120_001))
+    Mover.cue(mover(), %{topic: "registry:test"})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:verify, {:not_reported, 120000}}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert %{account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    assert String.starts_with?(File.read!(transcript(ctx, "work")), whole)
+    assert asked(ctx) == [@new, old_program(ctx.before)]
+  end
+
+  # RefreshBack's failure after a switch: the row is left stopped on its own account, where
+  # its transcript is, and the act names both failures.
+  test "a switch whose way back fails too leaves the row stopped on its own account", ctx do
+    plan(ctx, :launch, [{:answer, {:refused, :no_release}}, {:answer, {:refused, :gone}}])
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["down", ":no_release", "gone"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "stopped", account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    refute alive?(ctx.old)
+  end
+
   # PickRefused: a target the app does not take refuses the switch before its stop.
   test "a switch to an account that is not usable is refused with nothing touched", ctx do
     flag(ctx, "spare")
