@@ -2201,12 +2201,6 @@ defmodule CodingAgentFramework do
              notify: notify
            }
          end},
-        # After `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the
-        # feed reads the whole table when it starts (F-755b).
-        {:feed_agents,
-         fn _ ->
-           {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
-         end},
         # After `Delegates`, whose launch a delegate's move resumes with.
         {:mover,
          fn pid ->
@@ -2560,10 +2554,9 @@ defmodule CodingAgentFramework do
            sweep = &Sessions.sweep(pid.(:sessions), &1)
            {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
          end},
-        # An agent's pane as an app's open chat watches it (F-750). Next to last, so its
-        # restart restarts only the handover queue, which reads its own table again; the agent
-        # rows give the release its running session started with, on its own connection
-        # (F-768).
+        # An agent's pane as an app's open chat watches it (F-750). Its restart restarts only the
+        # handover queue, which reads its own table again, and the feed; the agent rows give the
+        # release its running session started with, on its own connection (F-768).
         {:pane_watch,
          fn _ ->
            {PaneWatch,
@@ -2571,11 +2564,21 @@ defmodule CodingAgentFramework do
             locate: &pane_locate(c, w.pane_agents, &1),
             name: {:via, Elixir.Registry, {names(c.instance), :pane_watch}}}
          end}
-      ] ++ handover(c, w, notify)
+      ] ++
+      handover(c, w, notify) ++
+      [
+        # Last, so its restart, a new file's included, restarts no other part. It comes after
+        # `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the feed reads
+        # the whole table when it starts (F-755b).
+        {:feed_agents,
+         fn _ ->
+           {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
+         end}
+      ]
   end
 
-  # F-788: the handover queue, last, so its end restarts no other part. With no `handover` in
-  # the config there is none. Its rows are its own table's in the home's file.
+  # F-788: the handover queue, next to last, so its end restarts only the feed. With no
+  # `handover` in the config there is none. Its rows are its own table's in the home's file.
   defp handover(%Config{handover: nil}, _w, _notify), do: []
 
   defp handover(c, w, notify) do

@@ -165,4 +165,38 @@ defmodule CodingAgentFramework.FeedsTest do
     _ = :sys.get_state(ctx.feed)
     refute_received {:caf_feed, ^ref, {:behind, _}}
   end
+
+  test "a refused subscribe after an unread write keeps its read: the write is sent once", ctx do
+    {:ok, %{ref: ref}} = Feeds.subscribe(ctx.names, :agents, :all, self())
+    other = spawn_link(fn -> receive(do: (:end -> :ok)) end)
+
+    agent(ctx, "app-one", "app")
+    assert {:refused, {:subscribed, ^ref}} = Feeds.subscribe(ctx.names, :agents, :all, other)
+    wake(ctx)
+    _ = :sys.get_state(ctx.feed)
+
+    assert_received {:caf_feed, ^ref, {:changes, %{prev: 0, version: 1, upserts: [_]}}}
+    refute_received {:caf_feed, ^ref, _}
+    send(other, :end)
+  end
+
+  test "a store busy at a subscribe gives one behind :store_busy and one timer", ctx do
+    {:ok, %{ref: ref}} = Feeds.subscribe(ctx.names, :agents, :all, self())
+
+    {:ok, lock} = Sqlite3.open(ctx.path)
+    :ok = Sqlite3.execute(lock, "PRAGMA locking_mode = EXCLUSIVE")
+    :ok = Sqlite3.execute(lock, "BEGIN EXCLUSIVE")
+
+    assert Feeds.subscribe(ctx.names, :agents, {:project, "app"}, self()) ==
+             {:unknown, :store_busy}
+
+    %{busy: true, timer: timer} = :sys.get_state(ctx.feed)
+    assert is_reference(timer)
+
+    wake(ctx)
+    assert %{busy: true, timer: ^timer} = :sys.get_state(ctx.feed)
+    assert_received {:caf_feed, ^ref, {:behind, %{reason: :store_busy}}}
+    refute_received {:caf_feed, ^ref, _}
+    :ok = Sqlite3.close(lock)
+  end
 end

@@ -18,6 +18,10 @@ defmodule CodingAgentFramework.Feeds do
   version of another file means nothing to a subscriber, which sees the `:DOWN` and
   subscribes again.
 
+  **Other ends.** A read that fails for another reason than a busy store, such as a missing
+  table, ends the feed too. It is the last part of the instance's tree, so its restart restarts
+  no other part, but each end counts against the tree's restart budget.
+
       {:ok, feed} = Feeds.start_link(path: "caf.db", host: "laptop", registry: {names, :feed_agents})
       {:ok, %{ref: ref, version: v, rows: rows}} = Feeds.subscribe(names, :agents, :all, self())
       #=> later: {:caf_feed, ^ref, {:changes, %{prev: ^v, ...}}}
@@ -72,16 +76,23 @@ defmodule CodingAgentFramework.Feeds do
   Subscribes `pid` to the rows of `kind` in `scope`, through the instance's `Registry`
   `registry`. The answer is the snapshot; then `pid` gets `{:caf_feed, ref, …}` messages, in
   order. A new subscription of `pid` to the same scope replaces its old one. Another
-  process's subscription to that scope is refused `{:subscribed, ref}`.
+  process's subscription to that scope is refused `{:subscribed, ref}`. A `pid` of another
+  node is refused `{:remote_pid, pid}`: the feed reads each subscriber's mailbox length, which
+  only a local process has.
   """
   @spec subscribe(atom, term, term, pid) ::
           {:ok, subscribed}
-          | {:refused, {:unknown_kind, term} | {:bad_scope, term} | {:subscribed, reference}}
+          | {:refused,
+             {:unknown_kind, term}
+             | {:bad_scope, term}
+             | {:subscribed, reference}
+             | {:remote_pid, pid}}
           | {:unknown, :store_busy}
           | {:unknown, {:no_answer, term}}
   def subscribe(registry, kind, scope, pid) when is_pid(pid) do
     with {:ok, key} <- kind(kind),
          :ok <- scope(scope),
+         true <- node(pid) == node() or {:refused, {:remote_pid, pid}},
          {:ok, feed} <- lookup(registry, key) do
       GenServer.call(feed, {:subscribe, scope, pid}, @timeout)
     end
@@ -135,15 +146,25 @@ defmodule CodingAgentFramework.Feeds do
 
   @impl true
   def handle_call({:subscribe, scope, pid}, _from, s) do
-    with {:noreply, s} <- read(s),
-         false <- s.busy or s.born == nil,
-         :ok <- free(s, scope, pid) do
-      {s, ref} = add(drop(s, pid, scope), scope, pid)
-      {:reply, {:ok, snapshot(s, ref)}, s}
-    else
-      true -> {:reply, {:unknown, :store_busy}, s}
-      {:refused, _} = refused -> {:reply, refused, s}
+    # Every answer keeps the state after the read: its batches went out, and a busy read's
+    # `behind` and timer are set.
+    case read(s) do
       {:stop, reason, s} -> {:stop, reason, {:unknown, {:no_answer, reason}}, s}
+      {:noreply, s} -> subscribed(s, scope, pid)
+    end
+  end
+
+  defp subscribed(s, _scope, _pid) when s.busy or s.born == nil,
+    do: {:reply, {:unknown, :store_busy}, s}
+
+  defp subscribed(s, scope, pid) do
+    case free(s, scope, pid) do
+      :ok ->
+        {s, ref} = add(drop(s, pid, scope), scope, pid)
+        {:reply, {:ok, snapshot(s, ref)}, s}
+
+      refused ->
+        {:reply, refused, s}
     end
   end
 
