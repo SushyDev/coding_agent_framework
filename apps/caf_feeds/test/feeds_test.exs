@@ -45,6 +45,18 @@ defmodule CodingAgentFramework.FeedsTest do
 
   defp keys(list), do: Enum.map(list, &elem(&1, 0))
 
+  # A busy store for the feed's reads. In WAL a reader waits on no writer: only a connection
+  # in exclusive locking mode keeps it out, and it takes that mode only while no other
+  # connection holds the file open, so the setup's two are closed first.
+  defp exclusive(ctx) do
+    :ok = Sqlite3.close(ctx.agents)
+    :ok = Sqlite3.close(ctx.delegates)
+    {:ok, lock} = Sqlite3.open(ctx.path)
+    :ok = Sqlite3.execute(lock, "PRAGMA locking_mode = EXCLUSIVE")
+    :ok = Sqlite3.execute(lock, "BEGIN EXCLUSIVE")
+    lock
+  end
+
   test "a snapshot is the scope's rows at the feed's version, and each write sends its net change",
        ctx do
     agent(ctx, "app-one", "app")
@@ -148,11 +160,7 @@ defmodule CodingAgentFramework.FeedsTest do
   test "a busy read says behind :store_busy once, and the next read's batch ends it", ctx do
     {:ok, %{ref: ref, version: version}} = Feeds.subscribe(ctx.names, :agents, :all, self())
 
-    # In WAL a reader waits on no writer: only a connection in exclusive locking mode keeps
-    # it out, as a busy store would.
-    {:ok, lock} = Sqlite3.open(ctx.path)
-    :ok = Sqlite3.execute(lock, "PRAGMA locking_mode = EXCLUSIVE")
-    :ok = Sqlite3.execute(lock, "BEGIN EXCLUSIVE")
+    lock = exclusive(ctx)
     wake(ctx)
     wake(ctx)
     assert_receive {:caf_feed, ^ref, {:behind, %{reason: :store_busy}}}
@@ -180,12 +188,12 @@ defmodule CodingAgentFramework.FeedsTest do
     send(other, :end)
   end
 
+  # A wait longer than the test, so the one timer cannot fire while the test reads it.
+  @tag feed: [busy_wait: 600_000]
   test "a store busy at a subscribe gives one behind :store_busy and one timer", ctx do
     {:ok, %{ref: ref}} = Feeds.subscribe(ctx.names, :agents, :all, self())
 
-    {:ok, lock} = Sqlite3.open(ctx.path)
-    :ok = Sqlite3.execute(lock, "PRAGMA locking_mode = EXCLUSIVE")
-    :ok = Sqlite3.execute(lock, "BEGIN EXCLUSIVE")
+    lock = exclusive(ctx)
 
     assert Feeds.subscribe(ctx.names, :agents, {:project, "app"}, self()) ==
              {:unknown, :store_busy}

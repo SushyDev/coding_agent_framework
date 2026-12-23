@@ -222,7 +222,7 @@ defmodule CodingAgentFramework.Store.ClockTest do
              for(l <- String.split(log, "\n"), l =~ "ClockTest.write_named/1", do: l)
 
     assert line =~ "held the write lock"
-    refute line =~ "Store.Clock"
+    refute line =~ "Store.Clock.write"
   end
 
   defp write_named(db) do

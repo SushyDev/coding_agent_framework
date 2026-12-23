@@ -17,16 +17,14 @@ defmodule CodingAgentFramework.AgentsFeedStampTest do
   test "an agents file an earlier build made opens with version 0 on its rows" do
     path = path()
 
-    # The table as the first builds made it, before every column `@added` names.
-    {:ok, old} =
-      Store.open(path, """
-      CREATE TABLE agents (
-        id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
-        parent TEXT, project TEXT, socket TEXT NOT NULL, account TEXT, role TEXT, cwd TEXT,
-        resume TEXT, status TEXT NOT NULL, reason TEXT, viewer TEXT, pid INTEGER,
-        session_id TEXT, proc_start TEXT, started_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL, deadline INTEGER, repo TEXT, branch TEXT, worktree TEXT,
-        options TEXT, UNIQUE (host, name));
+    # The file as the build before the feed made it: today's table without `version`, and no
+    # feed tables. An older shape cannot open: `agents_move` is in the schema (F-755d's new-4).
+    {:ok, old} = Table.open(path)
+
+    :ok =
+      Exqlite.Sqlite3.execute(old, """
+      ALTER TABLE agents DROP COLUMN version;
+      DROP TABLE feed_clock; DROP TABLE feed_gone; DROP TABLE feed_floor;
       """)
 
     Store.insert(old, "agents",

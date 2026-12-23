@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.Feeds do
   **Bounds it states.** Before each send it reads the subscriber's mailbox length. Over
   `bound:` (1,000 messages unless given) it sends one `behind :too_slow` and ends the
   subscription. A busy read sends `behind :store_busy` once, and the feed reads again after
-  `Store.busy_bound/0`.
+  `busy_wait:`, `Store.busy_bound/0` unless given.
 
   **A new file.** A read whose clock has another `born` than the feed's ends the feed: a
   version of another file means nothing to a subscriber, which sees the `:DOWN` and
@@ -47,7 +47,9 @@ defmodule CodingAgentFramework.Feeds do
   @doc """
   Starts the feed of agents. Options: `path:` (the store file) and `host:`, both required;
   `registry: {name, key}`, a `Registry` it registers itself in, `{name, :feed_agents}` for
-  `subscribe/4`; and `bound:`, the mailbox length past which a subscriber is too slow.
+  `subscribe/4`; `bound:`, the mailbox length past which a subscriber is too slow; and
+  `busy_wait:`, the milliseconds a busy read waits to read again, `Store.busy_bound/0` unless
+  given.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -129,6 +131,7 @@ defmodule CodingAgentFramework.Feeds do
       path: Keyword.fetch!(opts, :path),
       host: Keyword.fetch!(opts, :host),
       bound: Keyword.get(opts, :bound, 1_000),
+      busy_wait: Keyword.get(opts, :busy_wait, Store.busy_bound()),
       start: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower),
       born: nil,
       position: -1,
@@ -240,7 +243,7 @@ defmodule CodingAgentFramework.Feeds do
 
   defp busy(s) do
     for {ref, sub} <- s.subs, not s.busy, do: send(sub.pid, behind(s, ref, :store_busy))
-    timer = s.timer || Process.send_after(self(), :busy_over, Store.busy_bound())
+    timer = s.timer || Process.send_after(self(), :busy_over, s.busy_wait)
     %{s | busy: true, timer: timer}
   end
 
