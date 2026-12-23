@@ -722,6 +722,10 @@ defmodule CodingAgentFramework.Sessions do
   in one write, so no two moves of one agent begin. Refused `{:moving, phase}` while one is under
   way, `{:not_running, status}`, `{:same_account, to}`, or `:no_session`. Answers `{:ok, row}`.
   Option: `:timeout` (ms, default 5 000).
+
+  A refresh (F-788) adds `program: %{old: ..., new: ...}` to `move`: it stays on its account
+  (`to` is that account), begins at `stopping` with no drain, from a running process only, and
+  `move_program` holds the programs.
   """
   @spec begin_move(GenServer.server(), String.t(), map, keyword) :: outcome(map)
   def begin_move(sessions, name, %{to: _, act: _, deadline: _} = move, opts \\ []),
@@ -729,8 +733,9 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   Sets the phase of agent `name`'s move under way (`"draining"`, `"stopping"`, `"copying"`,
-  `"resuming"`), with `fields` (`to:`, `act:`, `deadline:`, the resume's own: F-211; `waits:`,
-  a map of what the drain waits on, F-690), or ends it with `nil`, which clears every move
+  `"resuming"`, and a refresh's `"verifying"` and `"returning"`), with `fields` (`to:`, `act:`,
+  `deadline:`, the resume's own: F-211; `waits:`, a map of what the drain waits on, F-690;
+  `program:`, a refresh's map, F-788), or ends it with `nil`, which clears every move
   field. `Mover` is its one caller. Refused `:no_move` for a row with no move under way, or `:no_session`.
 
   An end with `left: %{account: a, session_id: id}` (F-692) is a move that ended with no process:
@@ -1745,8 +1750,11 @@ defmodule CodingAgentFramework.Sessions do
         %{move: phase} when is_binary(phase) ->
           {:refused, {:moving, phase}}
 
-        %{account: account} when account == move.to ->
+        %{account: account} when account == move.to and not is_map_key(move, :program) ->
           {:refused, {:same_account, move.to}}
+
+        %{account: account} when account != move.to and is_map_key(move, :program) ->
+          {:refused, {:other_account, move.to}}
 
         %{status: "running", pid: pid} = row when is_integer(pid) ->
           if Map.has_key?(state.pending, name) do
@@ -1757,7 +1765,7 @@ defmodule CodingAgentFramework.Sessions do
 
         # A limited agent whose process is gone (F-191, `Move.tla`'s LimitMove): no drain and
         # no stop, the move goes on from the copy.
-        row when not is_map_key(state.pending, name) ->
+        row when not is_map_key(state.pending, name) and not is_map_key(move, :program) ->
           if Agents.free?(row) and Agents.limit(row) != nil,
             do: write_move(state, row, move),
             else: {:refused, {:not_running, row.status}}
@@ -1780,13 +1788,15 @@ defmodule CodingAgentFramework.Sessions do
 
         row when is_nil(phase) ->
           clear = [move: nil, move_from: nil, move_to: nil, move_act: nil, move_deadline: nil]
-          write(state, row, clear ++ [move_waits: nil] ++ left(row, fields[:left]))
+          clear = clear ++ [move_waits: nil, move_program: nil]
+          write(state, row, clear ++ left(row, fields[:left]))
           {:ok, :ok}
 
-        row when phase in ~w(draining stopping copying resuming) ->
+        row when phase in ~w(draining stopping copying resuming verifying returning) ->
           extra = for {k, v} <- fields, k in [:to, :act, :deadline], do: {:"move_#{k}", v}
-          # F-690: what the drain waits on, a map written as JSON.
+          # F-690: what the drain waits on, and F-788 a refresh's programs, as JSON.
           extra = extra ++ for {:waits, w} <- fields, do: {:move_waits, w && JSON.encode!(w)}
+          extra = extra ++ for {:program, p} <- fields, do: {:move_program, JSON.encode!(p)}
           write(state, row, [move: phase] ++ extra)
           {:ok, :ok}
 
@@ -1955,8 +1965,11 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # The move's phase written on the row, with its accounts, its act and its deadline.
+  # A refresh (F-788) has no drain: its stop is one read. Its programs go in the same write.
   defp write_move(state, row, move) do
-    fields = [move: "draining", move_from: row.account, move_to: move.to]
+    program = move[:program] && JSON.encode!(move.program)
+    phase = if program, do: "stopping", else: "draining"
+    fields = [move: phase, move_from: row.account, move_to: move.to, move_program: program]
     write(state, row, fields ++ [move_act: move.act, move_deadline: move.deadline])
     {:ok, Table.get(state.db, state.host.name, row.name)}
   end

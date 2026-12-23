@@ -63,7 +63,11 @@ defmodule CodingAgentFramework.Sessions.Table do
   past its stop is given up, and from the phase `resuming` on, the resume's own deadline
   (F-211). A start writes none of them, so a move's resume keeps them. `move_waits` is what
   the drain waits on, as JSON (F-690, `Sessions.Agents.move/1`): the drain's bound, its
-  blockers as last read and when the move escalated.
+  blockers as last read and when the move escalated. `move_program` (F-788) marks a refresh,
+  a move to a new program on the same account, as JSON: the `old` release, model and effort and
+  the `new` release and model, written before its stop, and later its launch time and its first
+  failure. A row without it is an account move. A refresh's phases are `stopping`, `verifying`
+  and `returning`.
 
   **An end** (F-143's new-4): `end_asked` is when a main session's end (`Sessions.end_main/3`)
   asked its stop, wall-clock ms, NULL otherwise; a stop of it that answered unknown leaves it,
@@ -115,7 +119,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at move_waits mcp)a
+              released_at move_waits mcp move_program)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -128,7 +132,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
-    released_at INTEGER, move_waits TEXT, mcp TEXT, UNIQUE (host, name));
+    released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -150,7 +154,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   # confirmed (F-357), and the program a start launched (F-424), and the
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
-  # the MCP config files its launch named (F-781c).
+  # the MCP config files its launch named (F-781c), and a refresh's programs (F-788).
   @added [
     agents: [
       "release TEXT",
@@ -179,7 +183,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "logged_out TEXT",
       "released_at INTEGER",
       "move_waits TEXT",
-      "mcp TEXT"
+      "mcp TEXT",
+      "move_program TEXT"
     ]
   ]
 
@@ -300,7 +305,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :logged_out,
                :released_at,
                :move_waits,
-               :mcp
+               :mcp,
+               :move_program
              ])
 
       Store.transaction(db, fn ->
@@ -470,7 +476,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   effort,
   effort_source,
   model, model_id, release (a start's read again, F-410),
-  and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`, `move_waits`) on
+  and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`, `move_waits`,
+  `move_program`) on
   row `id`, with
   `updated_at`, and `ended_at` as the module doc says: a first done status stamps it, any other
   status clears it.

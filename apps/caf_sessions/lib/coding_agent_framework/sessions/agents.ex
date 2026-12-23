@@ -315,17 +315,21 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def moving(%__MODULE__{db: db, host: host}), do: Table.moving(db, host)
 
   @doc """
-  The move under way: `%{phase, from, to, act, deadline, waits}`, or nil when none is. `waits`
-  is what its drain waits on, as the `Mover` last wrote it (F-690), or nil: `bound`, the
-  drain's bound (wall-clock ms); `blockers`, each a map with `kind` (`background`, `turn`,
-  `dialog`, `sending` or `call`) and what names it (a background command's `pid`, `command`
-  and `started_at`; the `rows` going in, each its `id`, `from`, `kind`, `via` and `sent_at`; the
-  waiting calls' `keys`; or `unread`, one word, for what could not be read); `read_at`; and
-  `escalated`, when the move told the agent and the operator.
+  The move under way: `%{phase, from, to, act, deadline, waits, program}`, or nil when none is.
+  `program` is a refresh's (F-788): `old` and `new`, each with `release` and `model` (and the
+  old `effort`), its launch time `since` and its first failure `why`; nil for an account move.
+  `waits` is what its drain waits on, as the `Mover` last wrote it (F-690), or nil: `bound`,
+  the drain's bound (wall-clock ms); `blockers`, each a map with `kind` (`background`, `turn`,
+  `dialog`, `sending`, `call` or `stop`, the stop's other refusal) and what names it (a
+  background command's `pid`, `command` and `started_at`; the `rows` going in, each its `id`,
+  `from`, `kind`, `via` and `sent_at`; the waiting calls' `keys`; the stop's `refused`; or
+  `unread`, one word, for what could not be read); `read_at`; and `escalated`, when the move
+  told the agent and the operator.
 
       iex> CodingAgentFramework.Sessions.Agents.move(%{move: "stopping", move_from: "a",
       ...>   move_to: "b", move_act: 3, move_deadline: 9, move_waits: ~s({"bound":5})})
-      %{phase: "stopping", from: "a", to: "b", act: 3, deadline: 9, waits: %{"bound" => 5}}
+      %{phase: "stopping", from: "a", to: "b", act: 3, deadline: 9, waits: %{"bound" => 5},
+        program: nil}
   """
   @spec move(row | nil) :: map | nil
   def move(%{move: phase} = row) when is_binary(phase) do
@@ -335,7 +339,8 @@ defmodule CodingAgentFramework.Sessions.Agents do
       to: row.move_to,
       act: row.move_act,
       deadline: row.move_deadline,
-      waits: waits(row[:move_waits])
+      waits: waits(row[:move_waits]),
+      program: waits(row[:move_program])
     }
   end
 
