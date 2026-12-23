@@ -10,7 +10,17 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Holder, Registry, Sessions, SessionsSetup, Store}
+  alias CodingAgentFramework.{
+    Acts,
+    HeadlessStandIn,
+    Holder,
+    Registry,
+    Sessions,
+    SessionsSetup,
+    Store
+  }
+
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Sessions.Table
 
   @moduletag :capture_log
@@ -118,6 +128,46 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     send(ctx.sessions, :look)
     assert {:ok, _} = await(fn -> settled(acts, act) end, 10_000)
     assert %{owed: []} = :sys.get_state(ctx.sessions)
+  end
+
+  # F-795's `cued` and this unit's `owed` meet in one streak: a cue whose settle met the busy
+  # store keeps its scope in `cued`, a tree's answer is kept in `owed`, and each is settled its
+  # own way once the store is free, the owed one by the look and the cued one by the next cue.
+  test "a busy streak that meets both a cue and an owed message counts both, and ends once",
+       ctx do
+    assert {:ok, _} = Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))
+    HeadlessStandIn.kill_all(ctx.dir)
+    gone = fn -> if Holder.state(ctx.holder, "d1") == {:ok, :absent}, do: {:ok, :gone} end
+    assert {:ok, :gone} = await(gone, 10_000)
+
+    start = tree_start(ctx, "w5")
+    %{skipped: before} = Skip.count(:sys.get_state(ctx.sessions, 10_000))
+    # The hold tries once, and a write of this test's own Sessions may hold the lock just then.
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+
+    try do
+      go(ctx, "w5")
+      assert {:ok, [{_ref, {_how, :ok}}]} = owed(ctx)
+      Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+
+      state = :sys.get_state(ctx.sessions, 20_000)
+      assert %{cued: [:delegates], owed: [{_ref, {_how, :ok}}]} = state
+      # Every skip since the hold is in one streak: the owed answer's and the cue's.
+      %{skipped: skipped, streak: streak} = Skip.count(state)
+      assert skipped - before >= 2
+      assert streak == skipped - before
+    after
+      Store.let_go(held)
+    end
+
+    send(ctx.sessions, :look)
+    assert {:ok, %{name: "w5"}} = Task.await(start, 30_000)
+    Sessions.cue(ctx.sessions, %{topic: "registry:test:other", ids: []})
+    state = :sys.get_state(ctx.sessions, 20_000)
+    assert %{cued: [], owed: [], pending: %{}} = state
+    assert %{streak: 0} = Skip.count(state)
+    assert %{status: "running"} = row(ctx, "w5")
+    assert %{status: "stopped", reason: "exited"} = row(ctx, "d1")
   end
 
   defp own_sessions(ctx, opts \\ []) do
