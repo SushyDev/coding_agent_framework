@@ -18,7 +18,9 @@
 (* flag, F-209; a move's resume reads the flag again, F-210; the           *)
 (* resume's own deadline, F-211, which bounds its launch too, F-212; the  *)
 (* way back's own deadline and the parent told when it fails, F-581; the  *)
-(* drain's bound, its blocker named and escalated once, F-690):          *)
+(* drain's bound, its blocker named and escalated once, F-690; a          *)
+(* handover's refresh on the same account, and its switch to another     *)
+(* account, F-788):                                                        *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -212,6 +214,57 @@
 (* row are rows, and Mailbox's own memory runs on. So its crash loses the  *)
 (* read, which the stop makes again, and cuts the hand under way, whose    *)
 (* mark is kept (Delivery.tla's AgentCut).                                 *)
+(*                                                                         *)
+(* A handover's refresh (Refresh, F-788): the session goes on to a new     *)
+(* Claude Code release or model on the same account, with no pick, no      *)
+(* copy and no drain; Handover.tla's queue calls it at a safe moment. The  *)
+(* stop's read is the one that decides: the turn ended, no background      *)
+(* command, no row sending, and the input box empty, read last. It tries   *)
+(* once: a read that finds any of them clears the phase at once, the row   *)
+(* runs on, and the act settles as not begun (`unbegun`). Once the process *)
+(* is gone the same session id is resumed with the new program and model   *)
+(* (`prog`), with no row as its prompt, and Mailbox holds every row until  *)
+(* the new process reported the wanted release and model (`verifying`).    *)
+(* A start that fails, a new process that dies, one that reports another,  *)
+(* or one with no report by the verify deadline (`verify_bound:`) is      *)
+(* wrong. A live one is stopped only on the same safe read, since a person *)
+(* may be using it; the read waits on cues with no force. Then the session *)
+(* is resumed once on the old program, model and effort (`returning`,      *)
+(* `reverted`); when that fails too the row is left down, resumable, and   *)
+(* the act fails with both reasons (`reasons`). A subagent, a tool call,  *)
+(* and a dialog or question the process itself waits on (a permission     *)
+(* dialog, the built-in question tool) are part of the turn here. An ask   *)
+(* through the framework's MCP tool is not: it returns at once, and its   *)
+(* answer is a row to the session, so an open question never holds a      *)
+(* handover. A `run_delegate` call is a tool call of the turn. The gap     *)
+(* that stays, at either stop: the read and the                            *)
+(* SIGTERM are two steps of Sessions' one process, back to back, and a     *)
+(* prompt a person sends or a key typed into the box between them is not   *)
+(* seen. The prompt's turn is cut and kept in the transcript, as in a      *)
+(* move; the draft is lost (`late`, not counted in `lost`). No row of      *)
+(* Mailbox's is cut: it marks nothing into a stopping row.                 *)
+(*                                                                         *)
+(* A handover's switch (Switch, F-788): the refresh, to the other account *)
+(* the app names. The act's row holds the target and the old account,     *)
+(* release, model and effort, all written before the stop, so a restart   *)
+(* at any phase goes back to the same place. A target the pick finds not  *)
+(* usable refuses the act before its stop: nothing is touched. Once the   *)
+(* old process is gone its transcript is copied to the target, under a    *)
+(* temporary name and renamed into place, as the Mover copies today; a    *)
+(* copy that fails is a failed start. The target is read usable again at  *)
+(* the resume. A new process there that is wrong is stopped as in the     *)
+(* refresh; a login that fails after the resume is one (another report,   *)
+(* or none by the deadline). The way back first copies the target's       *)
+(* transcript, with whatever the new process wrote, back to the old       *)
+(* account, again renamed into place, so a copy cut halfway or by a       *)
+(* restart leaves the old file whole. A copy back that fails leaves what  *)
+(* the new process wrote on the target alone, named (`lost`, `turns`).    *)
+(* Then the session is resumed once on the old account and program; when *)
+(* that account is not usable either, the row is left down there with     *)
+(* both reasons. No third account is ever tried. A retry (Retry) starts  *)
+(* from a target that already holds a transcript; the copy to it is      *)
+(* refused unless that is a prefix of the old account's, so no turn that *)
+(* only one side holds is lost.                                          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -235,6 +288,9 @@ CONSTANTS
     SelfCall,      \* the caller is the session itself, from inside its turn (F-685)
     Slow,          \* Sessions may answer the move's resume unknown and start it later (F-687)
     Endless,       \* a background command may never end by itself; the drain is bounded (F-690)
+    Refresh,       \* the Mover's act is a handover's refresh on the same account, not a move (F-788)
+    Switch,        \* the refresh goes to the other account: a handover's switch (F-788)
+    Retry,         \* the switch is a retry: its target already holds a transcript (F-788)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -264,7 +320,16 @@ Breaks == {
     "ClearsSession",     \* a row left down keeps what its refused resume wrote: no session id
     "NoCallerDeadline",  \* the move's resume carries no caller deadline (before F-687)
     "StrandedMoving",    \* a row left down keeps its move phase
-    "UnboundedDrain"     \* the drain has no bound: it waits on a blocker with no word (F-690)
+    "UnboundedDrain",    \* the drain has no bound: it waits on a blocker with no word (F-690)
+    "TryAgain",          \* a refresh's refused stop stays stopping and reads again (as a move's)
+    "NoBoxRead",         \* a refresh's stop does not read the input box
+    "NoVerify",          \* a refresh counts its new process done before it reported what was wanted
+    "NoVerifyBound",     \* a refresh waits for its new process's report with no deadline
+    "KillNoRead",        \* a refresh stops a new process that is wrong with no safe read first
+    "NoCopyBack",        \* a switch's way back resumes on the old account with no copy back
+    "CopyInPlace",       \* a switch's copy back writes in place: a cut copy leaves part of it
+    "BackNewProgram",    \* a switch's way back takes the program from the config in force
+    "CopyOverTurns"      \* a switch's copy writes over a target transcript with turns of its own
 }
 
 ASSUME Break \in Breaks
@@ -274,6 +339,14 @@ ASSUME Resumes \in BOOLEAN /\ Limited \in BOOLEAN /\ Headless \in BOOLEAN /\ Fla
 ASSUME Unsure \in BOOLEAN /\ Calls \in BOOLEAN /\ SelfCall \in BOOLEAN /\ (SelfCall => Calls)
 ASSUME Slow \in BOOLEAN
 ASSUME Endless \in BOOLEAN
+\* A refresh is a main session's (interactive) on its own account; the move's other parts stay
+\* in the move's own configurations.
+ASSUME Refresh \in BOOLEAN
+ASSUME Refresh => ~(Limited \/ Headless \/ Resumes \/ Unsure \/ Slow \/ Endless)
+\* A switch reads the app's flag on its target and on the old account (Flags); a refresh on the
+\* same account reads none.
+ASSUME Switch \in BOOLEAN /\ (Switch => Refresh) /\ ((Refresh /\ Flags) => Switch)
+ASSUME Retry \in BOOLEAN /\ (Retry => Switch)
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -287,12 +360,24 @@ Limit == 2
 \* limited session's move refused on the other account, or a move whose resume found both
 \* accounts flagged (Stranded): its process gone, a person's prompt or the fault ledger's.
 \* "canceled" is a move the operator canceled after its drain escalated: the session runs on.
+\* "verifying", "returning" and "reverted" are a refresh's (Refresh): its new process up and not
+\* yet reported, the way back asked, and the session back on its old program.
 Phases == {"idle", "draining", "clear", "stopping", "ending", "moved",
-           "stopped", "copying", "copied", "failed", "canceled"}
+           "stopped", "copying", "copied", "failed", "canceled",
+           "verifying", "returning", "reverted"}
 \* The rows: delegates' reports, messages, the limit's word to go on, and the Mover's own word.
 Ids == 1..(MaxDelegates + MaxMsgs + (IF Limited THEN 1 ELSE 0) + (IF Headless THEN 1 ELSE 0))
 Delegates == 1..MaxDelegates
 PromptMark == 0   \* a prompt's turn in a transcript; a row is its id
+
+\* A retry's start: an earlier switch left a transcript on the target. Each side may hold a turn
+\* the other lacks, one the person sent on the old account after the way back (HomeOwn), and one
+\* the earlier new process wrote on the target when its copy back failed (TargetOwn).
+HomeOwn == -2
+TargetOwn == -1
+Earlier == <<PromptMark, HomeOwn>>
+\* The target's transcript: a prefix of the old account's, equal to it, ahead of it, or apart.
+TargetStarts == {<<PromptMark>>, Earlier, Earlier \o <<TargetOwn>>, <<PromptMark, TargetOwn>>}
 
 VARIABLES
     up, restarts,  \* the framework runs; restarts so far
@@ -342,7 +427,17 @@ VARIABLES
     inflight,      \* a resume Sessions may still start: "none", "queued" (not taken), "starting"
     inflightTo,    \* the account of that resume
     unanswered,    \* Sessions answered this resume unknown, its row free (sticky until MoveBack)
-    stuck          \* the row left down kept its move phase (StrandedMoving)
+    stuck,         \* the row left down kept its move phase (StrandedMoving)
+    \* a handover's refresh (Refresh, F-788)
+    prog,          \* what the row's process runs: "old", "new" (the wanted), "other" (neither)
+    asked,         \* the refresh was asked (once per behavior; a second act is the queue's)
+    refused,       \* its stop's read refused it
+    box,           \* the input box: "empty", "draft", "late" (typed after the stop's read)
+    reasons,       \* ghost: the reasons the refresh failed, "new" and "old"
+    reported,      \* the new process's status line reported its release and model
+    verifyPast,    \* the verify deadline passed with no report (a field of the row)
+    copyTo,        \* a switch's copy to the target: "none", "done", "failed"
+    copyBack       \* a switch's copy back to the old account: "none", "done", "failed"
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -362,16 +457,27 @@ wvars == <<back, told, sid>>
 \* What only a slow launch changes.
 svars == <<inflight, inflightTo, unanswered, stuck>>
 
-vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars>>
+\* What only a refresh and a person's draft change.
+hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack>>
+
+vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
 \* only its check and its launch answer, only the clock passes a deadline, and only the call
 \* and the Mover's taking it change the call.
-Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars>>
+Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars>>
+
+\* A step of the move's leaves the refresh's variables as they are.
+H(A) == A /\ UNCHANGED hvars
 
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
 Here == record.account
+
+\* The account a switch goes to: the other one. A switch's old account is Home, which its row
+\* holds.
+Other == CHOOSE a \in Accounts : a # Home
+IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(t, 1, Len(s)) = s
 
 \* The process Mailbox sees: the row's, while it runs.
 Current == IF record.pid \in Pids THEN record.pid ELSE 0
@@ -395,7 +501,8 @@ D == INSTANCE Delivery WITH
        up <- up,
        pr <- [a \in {Main} |-> Current],
        idle <- [a \in {Main} |-> turn = 0],
-       stopping <- [a \in {Main} |-> (record.status = "stopping" /\ Current # 0) \/ Held],
+       stopping <- [a \in {Main} |-> (record.status = "stopping" /\ Current # 0) \/ Held
+                                      \/ phase \in {"verifying", "returning"}],
        over <- [a \in {Main} |-> FALSE],
        turned <- [a \in {Main} |-> turned], Long <- Ids, Wide <- {}, Blinds <- {}, Launched <- {},
        lost <- dlost,
@@ -425,7 +532,9 @@ Init ==
     /\ bg = {} /\ bgCount = 0
     /\ delegates = [d \in Delegates |-> "none"]
     /\ prompts = 0 /\ msgs = 0 /\ crashes = 0
-    /\ transcript = [a \in Accounts |-> <<>>]
+    /\ transcript \in
+           IF Retry THEN {[a \in Accounts |-> IF a = Home THEN Earlier ELSE t] : t \in TargetStarts}
+           ELSE {[a \in Accounts |-> <<>>]}
     /\ phase = "idle" /\ target = Home /\ copied = FALSE /\ resumedWith = <<>>
     /\ record = [pid |-> 1, account |-> Home, status |-> "running"]
     /\ readAt = 0 /\ ends = {} /\ lost = {} /\ turned = TRUE
@@ -441,6 +550,8 @@ Init ==
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
+    /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
+    /\ reported = FALSE /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -559,7 +670,7 @@ Has(i) == \E k \in DOMAIN Read : Read[k] = i
 \* Drain: a press, or the session's account at 90 % (Fairness). With Calls, a press is a call
 \* the Mover took (Taken).
 Drain ==
-    /\ up /\ phase = "idle" /\ ~AtLimit
+    /\ up /\ phase = "idle" /\ ~AtLimit /\ ~Refresh
     /\ ~Calls \/ taken \/ level[Here] >= DrainLevel
     /\ \E a \in Accounts \ {Here} : level[a] = Ok /\ a \notin flagged /\ target' = a
     /\ phase' = "draining"
@@ -592,7 +703,7 @@ StopAsked ==
 \* session is sending. Under NoIdleRead it reads nothing; under ShellIsIdle
 \* it takes `shell` for `idle`.
 IdleRead ==
-    /\ up /\ phase = "stopping" /\ readAt = 0 /\ Current # 0
+    /\ up /\ phase = "stopping" /\ readAt = 0 /\ Current # 0 /\ ~Refresh
     /\ \/ Break = "NoIdleRead"
        \/ /\ turn = 0 /\ (bg = {} \/ Break = "ShellIsIdle")
           /\ Break = "StopWhileSending" \/ ~\E i \in Ids : row[i].st = "sending"
@@ -600,13 +711,16 @@ IdleRead ==
     /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, record,
                    ends, lost, turned, dvars>>
 
-\* The SIGTERM, a step of its own after the read, by the row's pid.
+\* The SIGTERM, a step of its own after the read, by the row's pid. A draft in the input box at
+\* the read is lost with the process (a refresh's, under NoBoxRead); one typed after it is the
+\* gap the header names.
 Term ==
     /\ up /\ phase = "stopping" /\ readAt # 0 /\ readAt = Current
     /\ procs' = {IF p.pid = readAt THEN [p EXCEPT !.ending = TRUE] ELSE p : p \in procs}
     /\ phase' = "ending" /\ readAt' = 0
+    /\ lost' = IF box = "draft" THEN lost \cup {[kind |-> "draft", id |-> 0]} ELSE lost
     /\ UNCHANGED <<up, restarts, level, nextPid, turn, bg, bgCount, delegates, prompts, msgs,
-                   crashes, transcript, target, copied, resumedWith, record, ends, lost,
+                   crashes, transcript, target, copied, resumedWith, record, ends,
                    turned, dvars>>
 
 \* The process exits: by the SIGTERM, with whatever runs in it, or by a
@@ -631,7 +745,7 @@ Exits(p, why) ==
 
 \* The old process has exited, so its transcript is final: copy it.
 Copied ==
-    /\ up /\ phase \in {"stopping", "ending"} /\ ~copied
+    /\ up /\ phase \in {"stopping", "ending"} /\ ~copied /\ ~Refresh
     /\ procs = {} \/ Break = "ResumeBeforeEnd"
     /\ transcript' = [transcript EXCEPT ![target] = transcript[Here]]
     /\ copied' = TRUE
@@ -877,7 +991,7 @@ WordStored ==
 \* Limit.tla's Away and MoveAct: the limit's move, once the word is stored (under WordAfter,
 \* before). A live process is drained and stopped; one already gone skips both, its row free.
 LimitMove ==
-    /\ up /\ Limited /\ AtLimit /\ phase = "idle"
+    /\ up /\ Limited /\ AtLimit /\ phase = "idle" /\ ~Refresh
     /\ ~Calls \/ taken
     /\ word \/ Break = "WordAfter"
     /\ \E a \in Accounts \ {Here} : level[a] = Ok /\ a \notin flagged /\ target' = a
@@ -1082,7 +1196,7 @@ GivesUp ==
 
 \* The move has ended, the session running on one account or left down: the Mover settles the
 \* act it claimed (F-685).
-MoveEnded == phase \in {"moved", "failed"}
+MoveEnded == phase \in {"moved", "failed", "reverted"}
 
 ActSettles ==
     /\ up /\ act = "open" /\ MoveEnded
@@ -1111,6 +1225,237 @@ SessionEndArrives(pid) ==
                    lost, turned, dvars>>
 
 -----------------------------------------------------------------------------
+(* A handover's refresh (Refresh, F-788) *)
+
+\* A person types into the input box of the live process, or clears it (sends it as a prompt,
+\* which is PromptSent, or erases it), at any time. A draft typed after the stop's read is the
+\* gap: `late`.
+BoxTyped ==
+    /\ Refresh /\ box = "empty" /\ \E p \in Live : p.pid = Current
+    /\ box' = IF readAt = Current THEN "late" ELSE "draft"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
+                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack>>
+
+BoxCleared ==
+    /\ Refresh /\ box # "empty"
+    /\ box' = "empty"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
+                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack>>
+
+\* The queue calls the refresh (Handover.tla), a call of its own: same account, no pick, no
+\* copy, no drain; a switch's target is the other account, which its pick reads usable. With
+\* Calls it is the act the Mover claimed. Sessions' row says stopping.
+RefreshAsked ==
+    /\ Refresh /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
+    /\ Current # 0 /\ record.status = "running"
+    /\ target' = IF Switch THEN Other ELSE Home
+    /\ target' \notin flagged
+    /\ asked' = TRUE
+    /\ record' = [record EXCEPT !.status = "stopping"]
+    /\ phase' = "stopping"
+    /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, readAt, ends,
+                   lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, refused, box,
+                   reasons, reported, verifyPast, copyTo, copyBack>>
+
+\* A switch's pick finds its target not usable (the app flags it, or it is not logged in): the
+\* act is refused before its stop, and the session is not touched.
+PickRefused ==
+    /\ Switch /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
+    /\ Current # 0 /\ record.status = "running" /\ Other \in flagged
+    /\ asked' = TRUE /\ refused' = TRUE
+    /\ act' = IF act = "open" THEN "unbegun" ELSE act
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
+                   wvars, svars, prog, box, reasons, reported, verifyPast, copyTo, copyBack>>
+
+\* What the stop's read must find: the turn ended (a subagent, a tool call, `run_delegate`, and a
+\* dialog the process waits on are in it; an ask through the MCP tool is not, and holds nothing),
+\* no background command, no row sending, and the input box empty, read last.
+Safe ==
+    /\ turn = 0 /\ bg = {}
+    /\ Break = "StopWhileSending" \/ ~\E i \in Ids : row[i].st = "sending"
+    /\ box = "empty" \/ Break = "NoBoxRead"
+
+\* The stop's read, once: safe, the SIGTERM (Term) follows; else the refresh is refused at once,
+\* the row runs on, and the act settles as not begun. A restart loses a read that was safe, and
+\* the stop reads again; it never reads again after a refusal (under TryAgain it stays stopping
+\* and does, as a move's stop waits for the turn's end).
+RefreshRead ==
+    /\ Refresh /\ up /\ phase = "stopping" /\ readAt = 0 /\ Current # 0
+    /\ ~refused \/ Break = "TryAgain"
+    /\ IF Safe
+       THEN /\ readAt' = Current
+            /\ UNCHANGED <<record, phase, refused, act>>
+       ELSE /\ refused' = TRUE /\ UNCHANGED readAt
+            /\ IF Break = "TryAgain"
+               THEN UNCHANGED <<record, phase, act>>
+               ELSE /\ record' = [record EXCEPT !.status = "running"]
+                    /\ phase' = "idle"
+                    /\ act' = IF act = "open" THEN "unbegun" ELSE act
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, ends, lost,
+                   turned, dvars, lvars, outer, press, taken, held, callerPid, wvars, svars, prog,
+                   asked, box, reasons, reported, verifyPast, copyTo, copyBack>>
+
+\* A process of the session on account a (its own, or a switch's target), running `pg`, the same
+\* session id resumed with no row as its prompt. Its box starts empty.
+RefreshProc(a, pg, ph) ==
+    /\ nextPid' = nextPid + 1
+    /\ procs' = procs \cup {[pid |-> nextPid + 1, account |-> a, ending |-> FALSE]}
+    /\ record' = [pid |-> nextPid + 1, account |-> a, status |-> "running"]
+    /\ resumedWith' = transcript[a]
+    /\ phase' = ph /\ turned' = FALSE /\ prog' = pg /\ box' = "empty"
+    /\ reported' = FALSE /\ verifyPast' = FALSE
+
+\* What a refresh's launch and way back leave as they are.
+RefreshKeeps ==
+    UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs, crashes,
+                transcript, target, copied, readAt, ends, lost, dvars, lvars, outer, cvars, svars,
+                asked, refused, copyTo, copyBack>>
+
+\* A switch copies the old account's transcript to the target once the old process is gone,
+\* under a temporary name renamed into place: whole, or not at all. A copy that fails is a
+\* failed start, and the way back resumes on the old account, which nothing touched. A target
+\* that already holds a transcript (a retry's) is copied over only when it is a prefix of the
+\* old account's; otherwise the copy is refused, naming it, as a failed copy. Under CopyOverTurns
+\* it is copied over whatever it holds.
+CopiedTo ==
+    /\ Switch /\ up /\ phase \in {"stopping", "ending"} /\ procs = {} /\ ~Starting
+    /\ copyTo = "none"
+    /\ \/ /\ IsPrefix(transcript[target], transcript[Home]) \/ Break = "CopyOverTurns"
+          /\ transcript' = [transcript EXCEPT ![target] = transcript[Home]] /\ copyTo' = "done"
+          /\ UNCHANGED <<phase, reasons>>
+       \/ /\ copyTo' = "failed" /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+          /\ UNCHANGED transcript
+    /\ UNCHANGED <<up, restarts, work, target, copied, resumedWith, record, readAt, ends, lost,
+                   turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
+                   reported, verifyPast, copyBack>>
+
+\* The old process is gone (and a switch's copy is whole): the launch names the new program and
+\* model, marked a handover, on the target. It comes up running what was wanted, or another
+\* release or model, or it fails to start; a switch's target is read usable again first.
+RefreshLaunch ==
+    /\ Refresh /\ up /\ phase \in {"stopping", "ending"} /\ procs = {} /\ ~Starting
+    /\ ~Switch \/ copyTo = "done"
+    /\ ~\E i \in Ids : row[i].st = "sending"
+    /\ \/ /\ target \notin flagged
+          /\ \E pg \in {"new", "other"} : RefreshProc(target, pg, "verifying")
+          /\ UNCHANGED <<wvars, reasons>>
+       \/ /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+          /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, prog, box, wvars, reported,
+                         verifyPast>>
+    /\ RefreshKeeps
+
+\* What a verify step leaves as it is.
+VerifyKeeps ==
+    UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                phase, ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked,
+                refused, box, reasons, copyTo, copyBack>>
+
+\* The new process's status line reports its release and model. It may never report (a startup
+\* dialog, a status line that stays silent): nothing makes this step happen.
+Report ==
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ ~reported /\ ~verifyPast
+    /\ reported' = TRUE
+    /\ UNCHANGED verifyPast /\ VerifyKeeps
+
+\* The verify deadline passes with no report (`verify_bound:`, a named option with a default;
+\* its reason is `{:not_reported, ms}`). Under NoVerifyBound there is none.
+VerifyBoundPasses ==
+    /\ Refresh /\ phase = "verifying" /\ ~reported /\ ~verifyPast /\ Break # "NoVerifyBound"
+    /\ verifyPast' = TRUE
+    /\ UNCHANGED reported /\ VerifyKeeps
+
+\* The new process reported the wanted release and model (its status line): the refresh is done.
+\* Under NoVerify it is done whatever it reported, or before it reported.
+Verified ==
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0
+    /\ (reported /\ prog = "new") \/ Break = "NoVerify"
+    /\ phase' = "moved"
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, hvars>>
+
+\* The new process is wrong: it reported another release or model, or its deadline passed.
+Wrong == (reported /\ prog # "new") \/ verifyPast
+
+\* A person may be using it, so it is stopped only on the stop's own safe read, which waits on
+\* cues with no force, the act open meanwhile and its row saying why: the turn ended, no
+\* background command, nothing sending, the input box empty. A startup dialog shows no box, so
+\* there is no draft to lose. The read and the SIGTERM leave the same gap as Term's. A draft at
+\* the SIGTERM is lost with it (under KillNoRead, which stops it with no read).
+RefreshKill ==
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ Wrong
+    /\ \/ Break = "KillNoRead"
+       \/ /\ turn = 0 /\ bg = {} /\ box = "empty"
+          /\ ~\E i \in Ids : row[i].st = "sending"
+    /\ procs' = {IF p.pid = Current THEN [p EXCEPT !.ending = TRUE] ELSE p : p \in procs}
+    /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+    /\ lost' = IF box = "draft" THEN lost \cup {[kind |-> "draft", id |-> 0]} ELSE lost
+    /\ UNCHANGED <<up, restarts, level, nextPid, turn, bg, bgCount, delegates, prompts, msgs,
+                   crashes, transcript, target, copied, resumedWith, record, readAt, ends,
+                   turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
+                   reported, verifyPast, copyTo, copyBack>>
+
+\* The new process dies while it verifies (as a crash, counted with them): the start failed.
+RefreshDies(p) ==
+    /\ Refresh /\ phase = "verifying" /\ p.pid = Current /\ ~p.ending
+    /\ crashes < MaxCrashes /\ crashes' = crashes + 1
+    /\ procs' = procs \ {p}
+    /\ bg' = {b \in bg : b.pid # p.pid}
+    /\ turn' = IF turn = p.pid THEN 0 ELSE turn
+    /\ ends' = ends \cup {p.pid}
+    /\ D!Exited(Main, FALSE)
+    /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+    /\ UNCHANGED <<up, restarts, level, nextPid, bgCount, delegates, prompts, msgs, transcript,
+                   target, copied, resumedWith, record, readAt, lost, turned, lvars, outer,
+                   cvars, wvars, svars, prog, asked, refused, box, reported, verifyPast, copyTo,
+                   copyBack>>
+
+\* A switch's way back, once a new process ran on the target: the target's transcript, with
+\* whatever that process wrote, is copied back to the old account, under a temporary name renamed
+\* into place, so a copy cut halfway or by a restart leaves the old file whole. The row names the
+\* old account again. A copy back that fails leaves the old transcript as it was, and what the
+\* new process wrote is named (`turns`) when there is any. Under NoCopyBack nothing is copied or
+\* named; under CopyInPlace a failed copy leaves part of the target's in place.
+CopiedBack ==
+    /\ Switch /\ up /\ phase = "returning" /\ procs = {} /\ ~Starting /\ Here # Home
+    /\ record' = [record EXCEPT !.account = Home]
+    /\ \/ /\ Break # "NoCopyBack"
+          /\ transcript' = [transcript EXCEPT ![Home] = transcript[target]]
+          /\ copyBack' = "done" /\ UNCHANGED lost
+       \/ /\ copyBack' = "failed"
+          /\ IF Break = "CopyInPlace"
+             THEN \E k \in 0..Len(transcript[target]) :
+                    transcript' = [transcript EXCEPT ![Home] = SubSeq(transcript[target], 1, k)]
+             ELSE UNCHANGED transcript
+          /\ lost' = IF Break = "NoCopyBack" \/ transcript[target] = transcript[Home] THEN lost
+                     ELSE lost \cup {[kind |-> "turns", id |-> 0]}
+    /\ UNCHANGED <<up, restarts, work, phase, target, copied, resumedWith, readAt, ends, turned,
+                   dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box, reasons,
+                   reported, verifyPast, copyTo>>
+
+\* The way back, once, on the old account (a switch's after its copy back): the old program,
+\* model and effort, from the row. When it fails too, or the old account is not usable either,
+\* the row is left down there resumable, the act fails with both reasons, and its parent is told;
+\* no third account is tried. Under NoWayBack the new start's failure leaves it down at once;
+\* under BackNewProgram the way back takes the program from the config in force.
+RefreshBack ==
+    /\ Refresh /\ up /\ phase = "returning" /\ procs = {} /\ ~Starting /\ Here = Home
+    /\ ~\E i \in Ids : row[i].st = "sending"
+    /\ \/ /\ Break # "NoWayBack" /\ Home \notin flagged
+          /\ RefreshProc(Home, IF Break = "BackNewProgram" THEN "new" ELSE "old", "reverted")
+          /\ back' = TRUE
+          /\ UNCHANGED <<told, sid, reasons>>
+       \/ /\ phase' = "failed" /\ prog' = "old"
+          /\ reasons' = reasons \cup (IF Break = "NoWayBack" THEN {} ELSE {"old"})
+          /\ back' = (Break # "NoWayBack") /\ told' = TRUE /\ LeftResumable
+          /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, box, reported, verifyPast>>
+    /\ RefreshKeeps
+
+RefreshNext ==
+    \/ BoxTyped \/ BoxCleared \/ RefreshAsked \/ RefreshRead \/ RefreshLaunch \/ Report
+    \/ VerifyBoundPasses \/ Verified \/ RefreshKill \/ \E p \in procs : RefreshDies(p)
+    \/ RefreshBack \/ PickRefused \/ CopiedTo \/ CopiedBack
+
+-----------------------------------------------------------------------------
 OldNext ==
     \/ FrameworkDies \/ FrameworkStarts \/ RestartAgent \/ UsageRises
     \/ \E p \in procs : \/ PromptSent(p) \/ TurnEnds(p) \/ BgStarted(p)
@@ -1132,11 +1477,14 @@ OldNext ==
                       \/ Mailbox(D!SettleSeen(i, Has(i)))
                       \/ Mailbox(D!RideSettles(i))
 
-Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars, svars>>)
-        \/ (Back /\ UNCHANGED <<outer, cvars, back, told, svars>>)
-        \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
-        \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
-        \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled)
+MoveNext ==
+    \/ Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars, svars>>)
+    \/ (Back /\ UNCHANGED <<outer, cvars, back, told, svars>>)
+    \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
+    \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
+    \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled)
+
+Next == H(MoveNext) \/ RefreshNext
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -1151,25 +1499,33 @@ Fairness ==
     /\ WF_vars(Kept(Cleared)) /\ WF_vars(Kept(StopAsked)) /\ WF_vars(Kept(IdleRead))
     /\ WF_vars(Kept(Term))
     /\ WF_vars(Kept(Copied)) /\ WF_vars(Kept(Resumed))
-    /\ WF_vars(MoveBack) /\ WF_vars(Stranded)
-    /\ WF_vars(Kept(Resumed) \/ MoveBack \/ Stranded \/ Kept(\E i \in Ids : LaunchMarked(i)))
-    /\ WF_vars(ResumeWaitEnds)
+    /\ WF_vars(H(MoveBack)) /\ WF_vars(H(Stranded))
+    /\ WF_vars(Kept(Resumed) \/ H(MoveBack \/ Stranded) \/ Kept(\E i \in Ids : LaunchMarked(i)))
+    /\ WF_vars(H(ResumeWaitEnds))
     \* A start Sessions holds settles at its deadline, a call in its mailbox is taken, and a
     \* plain resume of a row left down is asked (F-687). A slow host does not lose every launch
     \* asked of it for ever: a resume enabled again and again starts at last.
-    /\ WF_vars(LateUp \/ LateFails) /\ WF_vars(SessionsTakes) /\ WF_vars(Kept(PlainResume))
+    /\ WF_vars(H(LateUp \/ LateFails)) /\ WF_vars(H(SessionsTakes)) /\ WF_vars(Kept(PlainResume))
     /\ SF_vars(Kept(Slow /\ Resumed))
     /\ WF_vars(Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
     /\ WF_vars(Kept(\E p \in procs : Exits(p, "term")))
     /\ WF_vars(Kept(\E p \in procs : TurnEnds(p)))
     /\ ~Endless => WF_vars(Kept(\E b \in bg : BgEnds(b)))
-    /\ WF_vars(DrainBoundPasses) /\ WF_vars(Escalates)
+    /\ WF_vars(H(DrainBoundPasses)) /\ WF_vars(H(Escalates))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
-    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars>>)
-    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars>>)
-    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars>>)
-    /\ WF_vars(Taken) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(ActSettles)
+    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
+    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
+    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
+    /\ WF_vars(H(Taken)) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(H(ActSettles))
+    \* A refresh's steps are the Mover's and Sessions' own, and the clock passes the verify
+    \* deadline; the report is not fair, as a process may never report. The stop of a wrong new
+    \* process waits on its safe read, enabled again and again, and a person in front of it
+    \* clears the box at last (only while it verifies).
+    /\ WF_vars(RefreshRead) /\ WF_vars(RefreshLaunch) /\ WF_vars(Verified)
+    /\ WF_vars(VerifyBoundPasses) /\ SF_vars(RefreshKill) /\ WF_vars(RefreshBack)
+    /\ WF_vars(phase = "verifying" /\ BoxCleared)
+    /\ WF_vars(CopiedTo) /\ WF_vars(CopiedBack)
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -1193,7 +1549,12 @@ TypeOK ==
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
     /\ waited \in BOOLEAN /\ drainPast \in BOOLEAN /\ escalated \in BOOLEAN
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
-    /\ held \in BOOLEAN /\ callerPid \in 0..nextPid /\ act \in {"none", "open", "settled"}
+    /\ held \in BOOLEAN /\ callerPid \in 0..nextPid
+    /\ act \in {"none", "open", "settled", "unbegun"}
+    /\ prog \in {"old", "new", "other"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
+    /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
+    /\ reported \in BOOLEAN /\ verifyPast \in BOOLEAN
+    /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
     /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
     /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
@@ -1318,7 +1679,7 @@ MoveCallAnswered == press = "waiting" ~> press = "answered"
 ActOpenUntilMoveEnds == act = "settled" => MoveEnded
 
 \* A move's act settles once the move begun under it ends.
-MoveActSettles == (act = "open" /\ phase # "idle") ~> act = "settled"
+MoveActSettles == (act = "open" /\ phase # "idle") ~> act \in {"settled", "unbegun"}
 
 \* A self caller's turn ends, and its next turn runs on the other account: the move does not wait
 \* on the turn that called it (F-685).
@@ -1346,5 +1707,51 @@ StrandedResumes == (phase = "failed" /\ ~AtLimit) ~> (procs # {} \/ Refused(Here
 \* at the resume goes in as its prompt, a later one by the waiter or, long as
 \* it may be, the typed pointer.
 RowsArrive == D!Arrives
+
+\* A refresh tries once (F-788): a refused stop clears the phase at once, the row runs on and
+\* its act settles as not begun; nothing waits in `stopping` for a reader's cue. Under TryAgain
+\* it stays stopping and reads again.
+RefreshTriedOnce ==
+    refused => (phase = "idle" /\ readAt = 0 /\ record.status = "running"
+                /\ (taken => act = "unbegun"))
+
+\* A refresh is done only once its new process reported the wanted release and model. A row
+\* left down and resumed later (PlainResume) runs the old one, and its reasons say why.
+RefreshDoneIsWanted == (Refresh /\ phase = "moved" /\ reasons = {}) => prog = "new"
+
+\* A refresh left down tried its way back first: the act names both reasons. Under NoWayBack the
+\* new start's failure leaves it down at once.
+RefreshFailsKnown == (Refresh /\ phase = "failed") => reasons = {"new", "old"}
+
+\* A refresh asked ends: refused, done, back on the old program, or left down resumable, also
+\* when its new process never reports. Under NoVerifyBound it waits for the report for ever.
+RefreshSettles == (phase = "stopping") ~> phase \in {"idle", "moved", "reverted", "failed"}
+
+\* A switch never makes a copy of the conversation shorter or partial: from before the stop to
+\* the end of the way back, every account's transcript only grows, so what was there before the
+\* stop is never lost. Under CopyInPlace a copy back cut halfway leaves part of it.
+CopiesOnlyGrow == [][\A a \in Accounts : IsPrefix(transcript[a], transcript'[a])]_vars
+
+\* A switch's way back keeps the conversation whole: the old account's transcript is then the
+\* target's, with what the new process wrote, or that is named (`turns`). Under NoCopyBack it is
+\* left on the target, unnamed.
+ConversationWhole ==
+    (Switch /\ phase = "returning" /\ copyBack # "none") =>
+        (transcript[Home] = transcript[target] \/ [kind |-> "turns", id |-> 0] \in lost)
+
+\* Only what a failed new process wrote may be lost, and then named: no background command and
+\* no draft.
+OnlyTurnsLost == \A l \in lost : l.kind = "turns"
+
+\* The way back is on the old account and program, as the row holds them. Under BackNewProgram it
+\* runs the program of the config in force.
+BackIsOld == (Refresh /\ phase = "reverted") => (prog = "old" /\ Here = Home)
+
+\* A retry loses no turn that only one side holds: a turn some account's transcript holds is
+\* held by one after each step. Under CopyOverTurns the forward copy drops the target's own.
+NoOwnTurnLost ==
+    [][\A m \in {HomeOwn, TargetOwn} :
+         (\E a \in Accounts : \E k \in DOMAIN transcript[a] : transcript[a][k] = m) =>
+             \E a \in Accounts : \E k \in DOMAIN transcript'[a] : transcript'[a][k] = m]_vars
 
 =============================================================================
