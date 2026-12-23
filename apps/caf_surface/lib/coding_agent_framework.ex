@@ -1835,6 +1835,10 @@ defmodule CodingAgentFramework do
     end)
   end
 
+  # F-828: the press bound the `Inlet` answers `Sessions` as it starts, from the same options:
+  # its `see:` and its tmux server's bound. A dialog's, a menu's and a limit's caller hold it.
+  defp press(c, w), do: Inlet.press_timeout(Inlet.press_bound_at(c.press_see, Tmux.bound(w.tmux)))
+
   defp children(w, notify) do
     %{c: c, programs: p, db: db} = w
     grants = Grants.new(fn -> Sessions.Agents.read_tree(w.agents) end, operator: c.operator)
@@ -1907,7 +1911,8 @@ defmodule CodingAgentFramework do
           claims: Config.path(c, "claims.db")}
        end},
       # Its reads wait the config's `press_see`: the one place it is set. `Sessions` asks it its
-      # press bound, and each caller of a press asks `Sessions` (F-245).
+      # press bound (F-245); a dialog's, a menu's and a limit's caller hold the same bound,
+      # `press/2`, so they ask nothing before a press (F-828).
       {:inlet, fn _ -> {Inlet, tmux: w.tmux, see: c.press_see} end},
       {:stream,
        fn _ ->
@@ -2286,6 +2291,7 @@ defmodule CodingAgentFramework do
              mains_db: db,
              acts: pid.(:acts),
              acts_db: db,
+             press: press(c, w),
              notify: notify,
              name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
            }
@@ -2333,7 +2339,7 @@ defmodule CodingAgentFramework do
             acts: pid.(:acts),
             watch: pid.(:watch),
             host: host,
-            press: &Sessions.press_limit(sessions, &1, &2),
+            press: &Sessions.press_limit(sessions, &1, &2, press: press(c, w)),
             transcripts: &Transcripts.rows(transcripts, &1),
             folds: fn -> Stream.rows(stream) end,
             look: &Inlet.look(inlet, &1.name, &1.release),

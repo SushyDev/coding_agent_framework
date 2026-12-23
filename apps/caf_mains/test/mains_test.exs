@@ -38,6 +38,9 @@ defmodule CodingAgentFramework.MainsTest do
   alias CodingAgentFramework.Mains.{Checkout, Import, Starts, Work}
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Memory}
 
+  # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
+  @press 60_000
+
   @imports "Yes, allow external imports"
 
   setup {SessionsSetup, :sessions}
@@ -658,7 +661,11 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:refused, {:delegates, ["app-epic-api"]}} = Mains.end_main(mains, "app-epic")
     assert %{status: "running"} = Agents.get(ctx.agents, "app-epic")
 
-    assert {_, _} = Sessions.answer_dialog(ctx.sessions, "app-epic-api", :trust, "No, exit")
+    assert {_, _} =
+             Sessions.answer_dialog(ctx.sessions, "app-epic-api", :trust, "No, exit",
+               press: @press
+             )
+
     assert {:ok, _} = await(fn -> status(ctx, "app-epic-api", "stopped") end)
     assert {:ok, :ended} = Sessions.ended(ctx.sessions, "app-epic-api")
 
@@ -1240,7 +1247,9 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:refused, {:checkout, "old"}} = Mains.start_main(mains, "app", "app-epic", "Go.")
 
     # Once it ended, the next read renames it.
-    assert {_, _} = Sessions.answer_dialog(ctx.sessions, "app-old", :trust, "No, exit")
+    assert {_, _} =
+             Sessions.answer_dialog(ctx.sessions, "app-old", :trust, "No, exit", press: @press)
+
     assert {:ok, _} = level(ctx, mains)
     refute File.exists?(old)
     {:ok, moved} = Transcripts.path(config, ctx.checkout, "s-old")

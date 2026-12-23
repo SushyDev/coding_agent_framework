@@ -173,6 +173,14 @@
 (* that may come late, as any step may. The store is busy at most MaxBusy  *)
 (* times, and each busy streak ends. Breaks PressUnmarked, NoFree and      *)
 (* KeepLostFree.                                                           *)
+(*                                                                         *)
+(* A person's answer carries its caller's deadline (F-828, `MaxAsks` > 0): *)
+(* Prompts' one clock from the person's answer (`Menu.tla` models its read *)
+(* and claim before the press). Sessions takes an answer read past it as   *)
+(* `caller_gone`: nothing is claimed or marked, so the prompt stays open,  *)
+(* and the person, told, answers again, and that answer is taken. Without  *)
+(* the deadline (NoPressDeadline) an old answer is taken after the person  *)
+(* moved on, and its label pressed in place of the latest one's.           *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -187,6 +195,7 @@ CONSTANTS
     ViewerFails,  \* whether a read of the start's pane may fail (F-424)
     ScreenStrange, \* whether a dialog may be drawn so that Screen does not recognize it (F-426)
     MaxBusy,      \* the times the store may be busy (F-792); 0 leaves it free
+    MaxAsks,      \* answers a person gives under a caller's deadline (F-828); 0: no deadline
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -209,11 +218,16 @@ Breaks == {
     "MenuByRule",    \* the rule presses a start's menu as it presses a first-run screen
     "PressUnmarked", \* a take whose mark met the busy store presses all the same, with no mark
     "NoFree",        \* a take whose mark met the busy store leaves its claim, freed by nothing
-    "KeepLostFree"   \* adopt frees no claim, so a free a restart lost is never made
+    "KeepLostFree",  \* adopt frees no claim, so a free a restart lost is never made
+    "NoPressDeadline" \* Sessions takes an answer read past its caller's deadline (before F-828)
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxBusy \in Nat
+ASSUME MaxAsks \in Nat
+
+\* F-828: a person's answer carries its caller's deadline.
+Late == MaxAsks > 0
 ASSUME Trusted \in BOOLEAN
 ASSUME ReleaseFails \in BOOLEAN
 ASSUME ViewerFails \in BOOLEAN
@@ -276,7 +290,8 @@ VARIABLES
     shown,     \* the agent row's dialog: the read that found it, or 0 for none
     up,        \* Sessions runs
     restarts,
-    call,      \* a person's answer on its way to Sessions: {} or {[read, label]}
+    call,      \* a person's answers on their way to Sessions: [read, label, n (its number),
+               \* gone (its caller's deadline passed)]; one unless an answer's caller gave up
     \* read i's prompt, as Prompt.tla's row (P): its answer's mark
     pst,       \* the row: i -> its status: answering is pressing, answered is sent
     pep,       \* the row: i -> the number of its state
@@ -301,15 +316,18 @@ VARIABLES
     busies,    \* the times it was
     owed,      \* in memory: the claims whose mark met the busy store, their free owed
     adopting,  \* in memory: a restart's adopt, which frees the claims no mark names, is owed
-    unmarked   \* Acts and the row: the claims whose row no mark names, left by a busy take
+    unmarked,  \* Acts and the row: the claims whose row no mark names, left by a busy take
+    asks,      \* F-828: the answers a person gave, numbered; the last is the latest
+    stale      \* ghost: answers taken that were not the person's latest
 
 pRow == <<pst, pep, pclaims, pending, pdone, pacted, ptwice, pcut, pwrong>>
+askVars == <<asks, stale>>
 endVars == <<ending, endRead>>
 relVars == <<release, why, viewer, strange>>
 busyVars == <<busy, busies, owed, adopting, unmarked>>
 
 vars == <<at, live, status, shown, up, restarts, call, pRow, results, cleared, lease,
-          sent, asked, wrong, unasked, killedOn, endVars, relVars, busyVars>>
+          sent, asked, wrong, unasked, killedOn, endVars, relVars, busyVars, askVars>>
 
 \* Everything but the row's prompts, the end, the release and the store.
 NoRow == <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent, asked,
@@ -431,25 +449,45 @@ Rule ==
                    wrong, unasked, killedOn, busy, busies, adopting>>
 
 \* A person reads the row's dialog in a view and answers it by a label: the answer names its
-\* read (the prompt's id).
+\* read (the prompt's id). F-828: it is numbered, and a person answers again once every answer
+\* on its way was given up by its caller (told it ended), whatever Sessions does with it later.
 Answer(label) ==
-    /\ status = "dialog" /\ shown # 0 /\ call = {}
-    /\ call' = {[read |-> shown, label |-> label]}
+    /\ status = "dialog" /\ shown # 0
+    /\ IF Late
+       THEN /\ asks < MaxAsks /\ \A c \in call : c.gone
+            /\ asks' = asks + 1
+            /\ call' = call \cup {[read |-> shown, label |-> label, n |-> asks + 1, gone |-> FALSE]}
+       ELSE /\ call = {}
+            /\ call' = {[read |-> shown, label |-> label, n |-> 0, gone |-> FALSE]}
+            /\ UNCHANGED asks
     /\ asked' = asked \cup {shown}
     /\ UNCHANGED <<at, live, status, shown, up, restarts, pRow, results, cleared, lease, sent,
-                   wrong, unasked, killedOn>>
+                   wrong, unasked, killedOn, stale>>
+
+\* F-828: an answer's caller's deadline passes while Sessions has not taken it; its caller is
+\* told it ended, and the person may answer again.
+Gone(c) ==
+    /\ Late /\ c \in call /\ ~c.gone
+    /\ call' = (call \ {c}) \cup {[c EXCEPT !.gone = TRUE]}
+    /\ UNCHANGED <<at, live, status, shown, up, restarts, pRow, results, cleared, lease, sent,
+                   asked, wrong, unasked, killedOn, askVars>>
 
 \* Sessions takes the answer: marked answering (Prompt's Answer, its claim taken) when its
 \* prompt is open, a cut press a person cleared among them, else refused (an answer already
 \* sent, or unknown, is never sent twice). The press goes to a task. Under RetryUnknown an
 \* unknown one is taken again. A state whose claim waits for its free refuses it (F-792), and a
-\* take whose mark meets the busy store answers unknown (Skip.call).
+\* take whose mark meets the busy store answers unknown (Skip.call). F-828: an answer read past
+\* its caller's deadline is refused `caller_gone`: no claim, no mark, the prompt as it was.
 Take(c) ==
     /\ up /\ c \in call
-    /\ call' = {}
-    /\ IF P!Answerable(c.read) /\ P!Claimable(c.read)
-       THEN Takes(c.read, "person", c.label)
-       ELSE UNCHANGED <<pRow, unmarked, owed>>
+    /\ call' = call \ {c}
+    /\ IF Late /\ c.gone /\ Break # "NoPressDeadline"
+       THEN UNCHANGED <<pRow, unmarked, owed, stale>>
+       ELSE IF P!Answerable(c.read) /\ P!Claimable(c.read)
+       THEN /\ Takes(c.read, "person", c.label)
+            /\ stale' = IF c.n < asks THEN stale \cup {c.n} ELSE stale
+       ELSE UNCHANGED <<pRow, unmarked, owed, stale>>
+    /\ UNCHANGED asks
     /\ UNCHANGED <<at, live, status, shown, up, restarts, results, cleared, lease, sent, asked,
                    wrong, unasked, killedOn, busy, busies, adopting>>
 
@@ -764,44 +802,52 @@ Init ==
     /\ viewer \in IF ViewerFails THEN Viewers ELSE {"open"}
     /\ strange \in IF ScreenStrange THEN SUBSET Reads ELSE {{}}
     /\ busy = FALSE /\ busies = 0 /\ owed = {} /\ adopting = FALSE /\ unmarked = {}
+    /\ asks = 0 /\ stale = {}
 
 \* The steps before F-231 and F-410 leave the end and the release as they are; a restart cuts
 \* the end. Those before F-792 leave the store's state too.
 Kept ==
     \/ Draw \/ Read \/ Confirm \/ Kill \/ Settle \/ Release \/ Stop
-    \/ \E l \in Labels : ViewerPress(l) \/ Answer(l)
+    \/ \E l \in Labels : ViewerPress(l)
     \/ \E p \in pending : Press(p)
     \/ \E r \in results : Pressed(r)
     \/ \E i \in Reads : Clear(i)
 
 \* The steps that take an answer, and the store's own (F-792).
 Busied ==
-    \/ Callback \/ Rule \/ Recover \/ \E c \in call : Take(c)
+    \/ Callback \/ Rule \/ Recover
     \/ StoreBusy \/ StoreFree \/ Adopt \/ \E c \in owed : FreeOwed(c)
 
+\* A person's answers (F-828): given, given up, taken.
+Asked ==
+    \/ (\E l \in Labels : Answer(l)) /\ UNCHANGED <<endVars, relVars, busyVars>>
+    \/ (\E c \in call : Gone(c)) /\ UNCHANGED <<endVars, relVars, busyVars>>
+    \/ (\E c \in call : Take(c)) /\ UNCHANGED <<endVars, relVars>>
+
 Next ==
-    \/ Kept /\ UNCHANGED <<endVars, relVars, busyVars>>
-    \/ Busied /\ UNCHANGED <<endVars, relVars>>
+    \/ Kept /\ UNCHANGED <<endVars, relVars, busyVars, askVars>>
+    \/ Busied /\ UNCHANGED <<endVars, relVars, askVars>>
+    \/ Asked
     \/ (Restart \/ RestartAgent \/ (AskEnd /\ UNCHANGED busyVars) \/ EndSteps)
-       /\ UNCHANGED relVars
-    \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED <<endVars, busyVars>>
+       /\ UNCHANGED <<relVars, askVars>>
+    \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED <<endVars, busyVars, askVars>>
 
 \* A step before F-231, the end, the release and the store left as they are.
-K(A) == A /\ UNCHANGED <<endVars, relVars, busyVars>>
+K(A) == A /\ UNCHANGED <<endVars, relVars, busyVars, askVars>>
 
-\* A step of Busied, the end and the release left as they are.
-B(A) == A /\ UNCHANGED <<endVars, relVars>>
+\* A step of Busied, the end, the release and the answers given left as they are.
+B(A) == A /\ UNCHANGED <<endVars, relVars, askVars>>
 
 \* The deadline comes (the clock moves): a start whose release stays unknown is not left
 \* starting. A busy streak ends, and what it owed is made then.
 Fairness ==
     /\ WF_vars(K(Draw)) /\ WF_vars(K(Read)) /\ WF_vars(B(Callback)) /\ WF_vars(B(Rule))
-    /\ WF_vars(B(\E c \in call : Take(c)))
+    /\ WF_vars((\E c \in call : Take(c)) /\ UNCHANGED <<endVars, relVars>>)
     /\ WF_vars(K(Confirm)) /\ WF_vars(K(Kill)) /\ WF_vars(K(Settle)) /\ WF_vars(K(Release))
     /\ WF_vars(B(Recover))
     /\ WF_vars(K(\E p \in pending : Press(p))) /\ WF_vars(K(\E r \in results : Pressed(r)))
-    /\ WF_vars(EndSteps /\ UNCHANGED relVars)
-    /\ WF_vars(Deadline /\ UNCHANGED <<endVars, busyVars>>)
+    /\ WF_vars(EndSteps /\ UNCHANGED <<relVars, askVars>>)
+    /\ WF_vars(Deadline /\ UNCHANGED <<endVars, busyVars, askVars>>)
     /\ WF_vars(B(StoreFree)) /\ WF_vars(B(Adopt)) /\ WF_vars(B(\E c \in owed : FreeOwed(c)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -809,12 +855,16 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 (* What must hold *)
 
+Max1(k) == IF k > 1 THEN k ELSE 1
+
 TypeOK ==
     /\ at \in 0..(N + 1) /\ live \in BOOLEAN
     /\ status \in Statuses /\ shown \in 0..N
     /\ pst \in [Reads -> P!Statuses] /\ pep \in [Reads -> Nat]
     /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts
-    /\ call \subseteq [read : Reads, label : Labels] /\ Cardinality(call) <= 1
+    /\ call \subseteq [read : Reads, label : Labels, n : 0..MaxAsks, gone : BOOLEAN]
+    /\ Cardinality(call) <= Max1(MaxAsks)
+    /\ asks \in 0..MaxAsks /\ stale \subseteq 1..MaxAsks
     /\ pending \subseteq pclaims
     /\ results \subseteq [read : Reads, mark : {"none", "sent", "unknown"}]
     /\ cleared \subseteq Reads
@@ -830,6 +880,10 @@ UnmarkedUnpressed == \A c \in unmarked : <<c.t, c.s>> \notin pacted /\ c \notin 
 
 \* ... and each is freed once the store is free, across a restart too.
 UnmarkedFreed == unmarked # {} ~> unmarked = {}
+
+\* F-828: an answer is taken only while it is the person's latest; one whose caller gave up is
+\* refused, so a person who answered again never has the older label pressed.
+NoStaleTake == stale = {}
 
 \* Nothing answers a dialog unless a person, the app's callback or the operator's rule asked
 \* for that read.

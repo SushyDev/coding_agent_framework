@@ -101,6 +101,11 @@ defmodule CodingAgentFramework.Acts do
   `state`, and the claim is taken. An open row still refuses `{:claimed, by}`, so two acts never
   run at once, and an `interrupted` row still refuses `{:already_claimed, by}`.
 
+  Option `caller_deadline:` (wall-clock ms on this process's `clock:`, F-828, `Menu.tla`'s
+  ActsClaim): a claim this process reads at or past it answers `{:refused, :caller_gone}` and
+  writes nothing, since its caller may have given up on it already. A caller whose call ended
+  unknown reads its row back by its state (`rows/3`).
+
       Acts.claim(acts, "sam", "app-main", "absent_main:app-main:7", :resume,
         healer: "absent_mains:laptop")
       #=> {:ok, 12}
@@ -131,9 +136,13 @@ defmodule CodingAgentFramework.Acts do
 
     row = if detail, do: Map.put(row, :detail, Store.text(detail)), else: row
 
-    if over in [nil, :unverified, :settled],
-      do: call(acts, {:claim, row, over}, opts),
-      else: {:refused, {:bad, :over}}
+    deadline = Keyword.get(opts, :caller_deadline)
+
+    cond do
+      over not in [nil, :unverified, :settled] -> {:refused, {:bad, :over}}
+      not (is_nil(deadline) or is_integer(deadline)) -> {:refused, {:bad, :caller_deadline}}
+      true -> call(acts, {:claim, row, over, deadline}, opts)
+    end
   end
 
   @doc """
@@ -409,6 +418,22 @@ defmodule CodingAgentFramework.Acts do
   def fault?(%{status: "settled", outcome: outcome}), do: outcome in @faults
   def fault?(_), do: false
 
+  defp claim(s, row, over) do
+    taken =
+      "actor = excluded.actor, act = excluded.act, start_id = excluded.start_id, " <>
+        "status = 'claimed', reason = NULL, claimed_at = excluded.claimed_at"
+
+    # One process writes the table, so nothing claims the state between the row set aside and
+    # the second insert.
+    case insert(s, row, "claimed", nil, taken) do
+      {:refused, {:already_claimed, _}} = refused when over != nil ->
+        if over(s, row, over) == [], do: refused, else: insert(s, row, "claimed", nil, taken)
+
+      other ->
+        other
+    end
+  end
+
   defp row(actor, target, state, act),
     do: %{actor: actor, target: target, state: Store.text(state), act: Store.text(act)}
 
@@ -483,23 +508,11 @@ defmodule CodingAgentFramework.Acts do
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
-  defp handle_request({:claim, row, over}, _from, s) do
-    taken =
-      "actor = excluded.actor, act = excluded.act, start_id = excluded.start_id, " <>
-        "status = 'claimed', reason = NULL, claimed_at = excluded.claimed_at"
-
-    # One process writes the table, so nothing claims the state between the row set aside and
-    # the second insert.
-    reply =
-      case insert(s, row, "claimed", nil, taken) do
-        {:refused, {:already_claimed, _}} = refused when over != nil ->
-          if over(s, row, over) == [], do: refused, else: insert(s, row, "claimed", nil, taken)
-
-        other ->
-          other
-      end
-
-    {:reply, reply, s}
+  # F-828: a claim read past its caller's deadline writes nothing (`Menu.tla`'s ActsClaim).
+  defp handle_request({:claim, row, over, deadline}, _from, s) do
+    if is_integer(deadline) and now(s) >= deadline,
+      do: {:reply, {:refused, :caller_gone}, s},
+      else: {:reply, claim(s, row, over), s}
   end
 
   defp handle_request({:skip, row, reason}, _from, s),

@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   alias CodingAgentFramework.{Acts, Inlet, ScreenStandIn, Sessions, SessionsSetup, Store}
   alias CodingAgentFramework.Sessions.Agents
 
+  # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
+  @press 60_000
+
   @moduletag :capture_log
 
   @trust "Yes, I trust this folder"
@@ -44,7 +47,8 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
 
     try do
-      assert {:unknown, :store_busy} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
+      assert {:unknown, :store_busy} =
+               Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
 
       assert {:ok, [%{outcome: "failed"}]} =
                await(fn -> answers(ctx, "failed") end, scaled(10_000))
@@ -56,7 +60,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     assert %{answers: answers} = Agents.dialog(Agents.get(ctx.agents, "alpha"))
     assert answers == %{}
 
-    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
+    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
     assert File.exists?(Path.join(ctx.dir, "trusted"))
   end
 
@@ -101,7 +105,9 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     assert {:ok, [cut]} = Acts.rows(ctx.acts, act: "answer_startup")
     assert %{status: "settled", outcome: "unknown", reason: "cut"} = cut
 
-    assert {:refused, why} = Sessions.answer_dialog(second, "alpha", :trust, @trust)
+    assert {:refused, why} =
+             Sessions.answer_dialog(second, "alpha", :trust, @trust, press: @press)
+
     assert why in [{:answered, "cut"}, {:not_on_dialog, "running"}]
     assert ScreenStandIn.dialog_keys(ctx.dir) == ["down", "enter"]
     assert {:ok, [^cut]} = Acts.rows(ctx.acts, act: "answer_startup")
@@ -129,7 +135,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
 
     send(second, :look)
     assert {:ok, _} = await(fn -> outcome(ctx, lost, "failed") end, scaled(10_000))
-    assert {:ok, :sent} = Sessions.answer_dialog(second, "alpha", :trust, @trust)
+    assert {:ok, :sent} = Sessions.answer_dialog(second, "alpha", :trust, @trust, press: @press)
   end
 
   # EndPress with the exit answer already claimed (its free still owed): the press would be
@@ -163,7 +169,12 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   # press goes once the Inlet runs again, and its answer comes back on the busy store.
   defp pressed_on_busy(ctx, sessions) do
     :sys.suspend(ctx.inlet)
-    answer = Task.async(fn -> Sessions.answer_dialog(sessions, "alpha", :trust, @trust) end)
+
+    answer =
+      Task.async(fn ->
+        Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
+      end)
+
     assert {:ok, _} = await(fn -> marked(ctx, "pressing") end, scaled(30_000))
     assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     :sys.resume(ctx.inlet)

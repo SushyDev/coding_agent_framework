@@ -218,6 +218,26 @@ defmodule CodingAgentFramework.ActsTest do
     assert ids.(actor: "r", reason: "repeating", cleared_at: nil) == []
   end
 
+  # F-828, `Menu.tla`'s ActsClaim: a claim read at or past its caller's deadline writes nothing,
+  # so a caller that gave up on it never leaves a claim behind; one in time is taken.
+  test "a claim read past its caller's deadline writes nothing", ctx do
+    acts = start!(Keyword.put(ctx.opts, :clock, fn -> 1_000 end), "s2")
+
+    assert {:refused, :caller_gone} =
+             Acts.claim(acts, "sam", "alpha", "answer:a", :answer, caller_deadline: 1_000)
+
+    assert {:ok, []} = Acts.rows(acts, target: "alpha")
+
+    assert {:refused, {:bad, :caller_deadline}} =
+             Acts.claim(acts, "sam", "alpha", "answer:a", :answer, caller_deadline: "soon")
+
+    assert {:ok, id} =
+             Acts.claim(acts, "sam", "alpha", "answer:a", :answer, caller_deadline: 1_001)
+
+    assert {:ok, [%{id: ^id, state: "answer:a", status: "claimed"}]} =
+             Acts.rows(acts, target: "alpha", state: "answer:a")
+  end
+
   # Claim.tla's Free (F-231's new-6): a stop refused before it acted, settled not_verified with
   # `free: true`, leaves its state free, and the next claim of that state is taken; the refused
   # row stays a fault, its state in its detail. A refusal not freed, and a row that acted, keep

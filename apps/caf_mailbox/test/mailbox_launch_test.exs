@@ -29,6 +29,9 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
   alias CodingAgentFramework.MailboxLaunchTest.NoWaiter
   alias CodingAgentFramework.Sessions.Agents
 
+  # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
+  @press 60_000
+
   @trust "Yes, I trust this folder"
 
   doctest Transport.Launch
@@ -241,7 +244,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     assert %{status: "sending", via: "launch", uuid: ^uuid} = row
     assert ScreenStandIn.prompts(ctx.dir) == []
 
-    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "main", :trust, @trust)
+    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "main", :trust, @trust, press: @press)
     {:ok, agents} = Agents.open(Path.join(ctx.dir, "caf.db"), "test")
 
     # Past the dialog the session file names the process, and Sessions' row runs.
