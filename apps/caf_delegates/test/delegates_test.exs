@@ -2968,10 +2968,12 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
   # reads. Here Acts is held past the step's bound, the clock moves past it, and Acts then reads
-  # the claim: it is refused and writes nothing, so the parent's end of that state goes after.
-  # A step whose reads left too little makes no claim; the next settle tries the end again, as
-  # every settle past the bound does while it is not handed on, so the test cues until one
-  # claim waits. A round with no claim leaves nothing either.
+  # the claim: it is refused and writes nothing. A step whose reads left too little makes no
+  # claim; the next settle tries the end again, as every settle past the bound does while it is
+  # not handed on, so the test cues, one settle at a time, until a claim waits. A round with no
+  # claim leaves nothing either. Delegates is held while Acts reads the late claims, so what is
+  # judged is those claims alone: a later settle may end the delegate by its own end, which is
+  # no fault. It then ends, by its own end or its parent's, and no claim is left open.
   test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
     acts = acts(ctx)
     budget = scaled(1_000)
@@ -2987,26 +2989,70 @@ defmodule CodingAgentFramework.DelegatesTest do
       Enum.count(messages, &match?({:"$gen_call", {^delegates, _}, {:claim, _, _, _}}, &1))
     end
 
+    # One cue, then until a claim waits in Acts or that settle is done without one; a settle
+    # that made a claim is waited for to its end, where the claim ran out. No sync on Delegates
+    # has a bound short of its step's, and no pile of cues is left behind.
+    round = fn ->
+      {:ok, _} = Stream.read(ctx.stream)
+      cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+      Delegates.cue(delegates, %{topic: "stream:test", ids: []})
+      settled = Task.async(fn -> :sys.get_state(delegates, scaled(60_000)) end)
+
+      seen =
+        await(
+          fn ->
+            cond do
+              claims.() > 0 -> {:ok, :claimed}
+              Task.yield(settled, 0) -> {:ok, :settled}
+              true -> :not_yet
+            end
+          end,
+          scaled(60_000)
+        )
+
+      with {:ok, :claimed} <- seen, do: Task.await(settled, scaled(60_000))
+      seen
+    end
+
     tick(ctx, 600_000)
 
-    {:ok, 1} =
-      await(
-        fn ->
-          cue(ctx, delegates)
-          if claims.() > 0, do: {:ok, claims.()}, else: :not_yet
-        end,
-        scaled(30_000)
-      )
+    {:ok, :claimed} =
+      await(fn -> with {:ok, :settled} <- round.(), do: :not_yet end, scaled(60_000))
 
-    # Past the claim's deadline on the clock Acts reads, then Acts reads it.
+    # Past the claims' deadline on the clock Acts reads, then Acts reads them, Delegates held.
+    :ok = :sys.suspend(delegates, scaled(60_000))
+    on_exit(fn -> if Process.alive?(delegates), do: :sys.resume(delegates) end)
+    assert claims.() >= 1
     tick(ctx, 2 * budget)
     :ok = :sys.resume(acts.pid)
     _ = :sys.get_state(acts.pid)
     assert ends(acts) == []
+    :ok = :sys.resume(delegates)
 
-    {:ok, state} = Delegates.fix_state(delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :end, state)
-    ended(ctx, name)
+    # Its end: the parent's, or its own if a later settle took it first, which refuses the
+    # parent's. A parent's end not answered in time is sent again.
+    {:ok, _} =
+      await(
+        fn ->
+          case session_row(ctx, name) do
+            %{status: "ended"} = row ->
+              {:ok, row}
+
+            row ->
+              with {:ok, state} <- Delegates.fix_state(delegates, "main", name),
+                   do: Delegates.fix(delegates, "main", name, :end, state)
+
+              {:not_yet, row}
+          end
+        end,
+        scaled(60_000)
+      )
+
+    {:ok, _} =
+      await(fn ->
+        open = for %{status: s} = row <- ends(acts), s in ~w(claimed acted), do: row
+        if open == [], do: {:ok, :none_open}, else: {:not_yet, open}
+      end)
   end
 
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.

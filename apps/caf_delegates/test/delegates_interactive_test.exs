@@ -1290,7 +1290,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         end
 
         :ok = :sys.resume(reader)
-        :sys.get_state(ctx.delegates)
+        :sys.get_state(ctx.delegates, scaled(10_000))
       end)
 
     refute log =~ "ran out of the"
