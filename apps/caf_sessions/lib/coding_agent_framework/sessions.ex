@@ -2203,30 +2203,12 @@ defmodule CodingAgentFramework.Sessions do
 
   # A running row's pane, read for a menu (F-198): it is the row's only while the row is still
   # that start, running, with no call under way for its name, and this read is the one asked
-  # last (an answer's press drops the one before it).
-  def handle_info({ref, {:menu_looked, name, started, answer, marked}}, state)
+  # last (an answer's press drops the one before it). Its write may meet the busy store, and
+  # then it is owed (F-824).
+  def handle_info({ref, {:menu_looked, name, started, answer, marked}} = message, state)
       when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    latest? = state.menus[name] == ref
-    state = if latest?, do: %{state | menus: Map.delete(state.menus, name)}, else: state
-
-    with true <- latest? and not Map.has_key?(state.pending, name),
-         {:ok, screen} <- answer,
-         %{status: "running", started_at: ^started} = row <-
-           Table.get(state.db, state.host.name, name) do
-      menu =
-        case Menu.seen(Agents.menu(row), screen, started, state.clock.()) do
-          {:write, field} -> [menu: field && Store.text(field)]
-          :same -> []
-        end
-
-      # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
-      readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
-      fields = menu ++ readable ++ lost_field(row, screen, marked, state.clock.())
-      if fields != [], do: write(state, row, fields)
-    end
-
-    {:noreply, state}
+    {:noreply, owing(state, message, &menu_seen(&1, ref, name, started, answer, marked))}
   end
 
   # A menu's press answered, from its task (Menu.tla's Pressed): sent or unknown stays marked,
@@ -3033,6 +3015,39 @@ defmodule CodingAgentFramework.Sessions do
       {:ok, screen} -> {:refused, {:shown, Map.get(screen, :kind, screen.state)}}
       other -> {:refused, {:unread, other}}
     end
+  end
+
+  # A menu read stays its name's (`state.menus`) until its write is made, so an owed read is
+  # still the latest when sent again, and no newer read starts meanwhile. A mark drops it,
+  # and a call under way when it is sent again drops it, as at its first run.
+  defp menu_seen(state, ref, name, started, answer, marked) do
+    if state.menus[name] == ref do
+      if not Map.has_key?(state.pending, name),
+        do: menu_write(state, name, started, answer, marked)
+
+      %{state | menus: Map.delete(state.menus, name)}
+    else
+      state
+    end
+  end
+
+  defp menu_write(state, name, started, answer, marked) do
+    with {:ok, screen} <- answer,
+         %{status: "running", started_at: ^started} = row <-
+           Table.get(state.db, state.host.name, name) do
+      menu =
+        case Menu.seen(Agents.menu(row), screen, started, state.clock.()) do
+          {:write, field} -> [menu: field && Store.text(field)]
+          :same -> []
+        end
+
+      # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
+      readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
+      fields = menu ++ readable ++ lost_field(row, screen, marked, state.clock.())
+      if fields != [], do: write(state, row, fields)
+    end
+
+    :ok
   end
 
   # Each running interactive row's pane, read for a menu in a task (Menu.tla's Read), one read
