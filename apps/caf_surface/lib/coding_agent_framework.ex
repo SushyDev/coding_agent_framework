@@ -93,7 +93,7 @@ defmodule CodingAgentFramework do
   use Supervisor
 
   alias CodingAgentFramework.{AbsentMains, Accounts, Acts, AppWidgets, ClaudeCLI, Copies}
-  alias CodingAgentFramework.{Delegates, Grants, Handover}
+  alias CodingAgentFramework.{Delegates, Feeds, Grants, Handover}
 
   alias CodingAgentFramework.{
     Holder,
@@ -1024,6 +1024,17 @@ defmodule CodingAgentFramework do
   end
 
   @doc """
+  Subscribes `pid` to the feed of `kind` (`:agents`, the rows of agents and delegates) in
+  `scope`: `Feeds.subscribe/4` through the instance's `Registry`. The answer is the snapshot,
+  then `{:caf_feed, ref, …}` messages come in order (`docs/design.md`, "Feeds").
+  """
+  @spec subscribe_feed(String.t(), atom, term, pid) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def subscribe_feed(instance, kind, scope, pid \\ self()) do
+    with {:ok, name} <- registry(instance), do: Feeds.subscribe(name, kind, scope, pid)
+  end
+
+  @doc """
   Ends a subscription `subscribe/2` made. Answers `:ok`, `{:refused, :no_instance}`,
   `{:refused, :no_subscription}`, or `{:unknown, reason}`.
   """
@@ -1399,6 +1410,7 @@ defmodule CodingAgentFramework do
       tracker: Tracker.reads(),
       mailbox: Mailbox.reads(),
       delegates: Delegates.reads(),
+      feed_agents: Feeds.reads(),
       mover: Mover.reads(),
       scheduler: Scheduler.reads(),
       mains: Mains.reads(),
@@ -2188,6 +2200,12 @@ defmodule CodingAgentFramework do
              logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
              notify: notify
            }
+         end},
+        # After `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the
+        # feed reads the whole table when it starts (F-755b).
+        {:feed_agents,
+         fn _ ->
+           {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
          end},
         # After `Delegates`, whose launch a delegate's move resumes with.
         {:mover,

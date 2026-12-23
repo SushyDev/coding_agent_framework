@@ -7238,8 +7238,9 @@ A feed lets the embedding app follow one kind of row in one scope: read once, th
 changes. It replaces the panel's many reads, each made again at every cue. F-754 sets the
 contract and its model, `Feed.tla`; F-755 builds it. `Store.Clock` is the store's side: the
 clock, the tombstones and the floor. `Sessions` and `Delegates` stamp every write of `agents`
-and `delegates` through it. `Feeds.Agents` reads them for the feed. The feed process is not
-built.
+and `delegates` through it. `Feeds.Agents` reads them, and `Feeds` is the feed process of
+agents, started after `Sessions` and `Delegates`. Their cues (`sessions:<host>`,
+`delegates:<host>`) are its wake-ups, and its mailbox bound is 1,000 messages.
 
 **The contract**, agreed with the first embedding app:
 
