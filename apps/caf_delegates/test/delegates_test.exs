@@ -99,6 +99,27 @@ defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.SilentTranscripts do
+  @moduledoc false
+  # Plays a `Transcripts` that answers no transcript read (F-839), as a reader behind a long
+  # file does: each `read` is announced with its session and never answered, so every row's
+  # read runs out of what it is given. Every other call answers unknown at once.
+  use GenServer
+
+  def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+  @impl true
+  def init(test), do: {:ok, test}
+
+  @impl true
+  def handle_call({:by, _deadline, {:read, [{_account, session, _path}]}}, _from, test) do
+    send(test, {:read, session, self()})
+    {:noreply, test}
+  end
+
+  def handle_call(_read, _from, test), do: {:reply, {:unknown, :stand_in}, test}
+end
+
 defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
   @moduledoc false
   # Plays `Mailbox` for a settle's idle pass (F-360; F-355's new-1): while armed, the next
@@ -3266,6 +3287,59 @@ defmodule CodingAgentFramework.DelegatesTest do
     # F-636: the read that held it is named, with the time it was given.
     assert log =~ ~r/its read transcript_read ran out of the \d+ ms it was given/
     refute log =~ "(#{next})"
+  end
+
+  # F-839: some 50 finished delegates whose transcript reads each ran out of the 7.5 s row
+  # budget held one settle for about 8 minutes, and a fix's call waited for up to a row. Their
+  # reads now share one budget per settle. Here no read is answered: each settle reads one row,
+  # cut at the shared budget, and its timer, not a cue, brings the next, which reads the
+  # longest unread row. A parent's end is answered meanwhile.
+  test "finished rows' reads share one budget per settle, and each is read in turn", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    stream_row(ctx, id, & &1.idle)
+
+    names = for i <- 1..4, do: "app-live-#{i}"
+    for live <- names, do: finished_row(ctx, live, "running")
+    standin = start_supervised!({__MODULE__.SilentTranscripts, self()})
+
+    {{reads, stopped}, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        delegates = restart(ctx, transcripts: standin, row_budget: 2_000, finished_budget: 500)
+
+        reads =
+          for _ <- 1..5 do
+            assert_receive {:read, "sid-" <> live, ^standin}, @hold
+            live
+          end
+
+        # The end's state read and its act, each answered within one shared read.
+        {ms, stopped} =
+          :timer.tc(
+            fn ->
+              {:ok, state} = Delegates.fix_state(delegates, "main", name)
+              Delegates.fix(delegates, "main", name, :end, state)
+            end,
+            :millisecond
+          )
+
+        assert ms < 4_000
+        {reads, stopped}
+      end)
+
+    # Each row in turn, the longest unread first: all four before any again.
+    assert Enum.sort(Enum.take(reads, 4)) == names
+    assert List.last(reads) == hd(reads)
+    assert {:ok, :stopped} = stopped
+
+    # Every read was cut at the shared budget, not at a row's.
+    given = for [_, ms] <- Regex.scan(~r/ran out of the (\d+) ms it was given/, log), do: ms
+    assert given != []
+    assert Enum.all?(given, &(String.to_integer(&1) <= 500))
+    refute log =~ "of its 2000 ms budget"
   end
 
   # F-360 (F-355's new-1): after the walk, the idle pass read each running row's state and the

@@ -228,6 +228,10 @@ defmodule CodingAgentFramework.Delegates do
   # made again: the first time, and at most, each cut after it doubling the last.
   @rest 60_000
   @rest_most 300_000
+  # F-839: what the later-turn reads of all finished delegates share in one settle, by default,
+  # and how soon a settle that left some of them unread is followed by the next.
+  @finished_budget 2_500
+  @unread_again 1_000
   # F-543: 4 h, longer than the longest gate run a delegate waits on in the background.
   @open_bound 14_400_000
 
@@ -287,7 +291,12 @@ defmodule CodingAgentFramework.Delegates do
   step in a settle, all its reads together (F-355), in the walk of the rows and in the idle
   pass after it alike (F-360): each read takes what is left of it, a read with none left is not
   made, and the step ends as a read that failed ends it, deciding nothing more. It is logged
-  once, and the settle goes on to the next row. With `end_bound:` (ms, default 600 000), how
+  once, and the settle goes on to the next row. With `finished_budget:` (ms, default 2 500),
+  what the later-turn reads of all finished delegates share in one settle (F-839): the rows
+  left once it is spent are not read in that settle, their seats still asked for, and the
+  next settle comes 1 s later, the longest unread first. A delegate whose session had an
+  event since its last read is read within its whole row budget. With `end_bound:` (ms,
+  default 600 000), how
   long a finished delegate stays quiet before it ends by itself (F-437). With `open_bound:` (ms,
   default 14 400 000), how long an interactive delegate's report chain may stay open with
   background work before its row is settled with a notice in place of a report (F-543). With
@@ -796,6 +805,14 @@ defmodule CodingAgentFramework.Delegates do
           # F-834a: a finished delegate whose transcript read was cut: row id to the state it
           # was cut in, when it is read again, and that wait's length.
           rests: %{},
+          # F-839: the later-turn reads of finished delegates in one settle share
+          # `finished_budget:`. `reads`: row id to when its later turns were last read and its
+          # rest key then; `pass`: what is left of the shared budget in the walk under way and
+          # whether a row was left unread, nil outside it; `again`: the timer of the next settle.
+          finished_budget: Keyword.get(opts, :finished_budget, @finished_budget),
+          reads: %{},
+          pass: nil,
+          again: nil,
           # F-543: an interactive delegate's report chain open with background work, past
           # `open_bound:` from when this process first read its latest turn so: row id to that
           # turn's key and the read's time.
@@ -1716,6 +1733,8 @@ defmodule CodingAgentFramework.Delegates do
   # Each due wait and each row walked is a step (F-469): a busy store stops the settle at the
   # step it met and keeps the starts, marks and calls of the steps before it. Within one row's
   # step, a write after an outside act still goes back to the state before that row.
+  # F-839: the finished rows are walked last, the longest unread first, and their later-turn
+  # reads share one budget (`later/4`).
   defp settle(s) do
     settled =
       with {:ok, s} <- take_up(s),
@@ -1723,7 +1742,8 @@ defmodule CodingAgentFramework.Delegates do
            {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
            {rows, done} = movable(s),
            s = forget(s, done),
-           {:ok, s} <- steps(s, rows, &serve_fixes(walk_row(&2, &1))) do
+           s = %{s | pass: %{left: s.finished_budget, unread: false}},
+           {:ok, s} <- steps(s, in_turn(s, rows), &serve_fixes(walk_row(&2, &1))) do
         # The rows read for the own turns are this settle's alone.
         s = Map.delete(s, :rows)
         s = idle(s, Enum.filter(open_rows(s), &(&1.status == "running")))
@@ -1732,8 +1752,31 @@ defmodule CodingAgentFramework.Delegates do
 
     # The rows read for the own turns are this settle's alone, a stopped one's too.
     {_ok_or_busy, s} = settled
-    Map.delete(s, :rows)
+    s |> Map.delete(:rows) |> unread_again()
   end
+
+  # F-839: a settle's rows with its finished ones last, the longest unread first, so the shared
+  # budget of their reads reaches each in turn over the settles. A row never read comes first.
+  defp in_turn(s, rows) do
+    {finished, other} = Enum.split_with(rows, &(&1.status in ~w(finished failed)))
+    other ++ Enum.sort_by(finished, &last_read(s, &1))
+  end
+
+  defp last_read(s, row) do
+    case s.reads[row.id] do
+      nil -> {0, 0}
+      %{at: at} -> {1, at}
+    end
+  end
+
+  # F-839: a settle that left finished rows unread brings the next one by a timer of its own,
+  # so each is read in turn whether a cue comes or not. One such timer at a time.
+  defp unread_again(%{pass: %{unread: true}} = s) do
+    if s.again, do: Process.cancel_timer(s.again)
+    %{s | pass: nil, again: Process.send_after(self(), :deadline, @unread_again)}
+  end
+
+  defp unread_again(s), do: %{s | pass: nil}
 
   defp steps(s, items, step), do: Skip.steps(__MODULE__, s, items, step)
 
@@ -1789,14 +1832,17 @@ defmodule CodingAgentFramework.Delegates do
   defp serve_taken({:ok, s}), do: serve_fixes(s)
   defp serve_taken({:busy, s}), do: s
 
+  # A call served between two rows is no part of the walk: it reads with no shared budget.
   defp serve(request, from, s) do
-    case handle_call(request, from, s) do
+    pass = s.pass
+
+    case handle_call(request, from, %{s | pass: nil}) do
       {:reply, reply, s} ->
         GenServer.reply(from, reply)
-        s
+        %{s | pass: pass}
 
       {:noreply, s} ->
-        s
+        %{s | pass: pass}
     end
   end
 
@@ -2042,7 +2088,8 @@ defmodule CodingAgentFramework.Delegates do
         turns: Map.drop(s.turns, ids),
         answered: Map.drop(s.answered, ids),
         quiet: Map.drop(s.quiet, ids),
-        rests: Map.drop(s.rests, ids)
+        rests: Map.drop(s.rests, ids),
+        reads: Map.drop(s.reads, ids)
     }
   end
 
@@ -2264,13 +2311,12 @@ defmodule CodingAgentFramework.Delegates do
   defp settle_row(s, %{status: status} = row, agent) when status in ~w(finished failed) do
     s = if row.report == "held", do: hand(s, row, answer(row)), else: s
     key = rest_key(s, row, agent)
-    rests? = rests?(s, row, key)
-    s = if rests?, do: s, else: s |> later_turns(row, agent) |> rested(row, key)
+    {read?, s} = if rests?(s, row, key), do: {false, s}, else: later(s, row, agent, key)
 
     cond do
       Agents.ended?(agent) or Agents.moving?(agent) -> s
-      # Its seat is asked for at rest too: a message to it waits for that.
-      rests? -> seat(s, row, agent)
+      # Its seat is asked for at rest, and unread, too: a message to it waits for that.
+      not read? -> seat(s, row, agent)
       not Agents.free?(agent) -> s |> seat(row, agent) |> own_end(Table.get(s.db, row.id), agent)
       # F-454: a row stopped unreported has no report to wait for; its agent ends once free.
       status == "failed" or row.report == "unreported" or delivered?(s, row) -> ended(s, row)
@@ -2314,6 +2360,39 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp rest_key(_s, _row, _agent), do: nil
+
+  # F-839: a finished delegate's later turns, read in a settle's walk with what is left of the
+  # budget all such reads share in it (`finished_budget:`). About 50 finished rows each ran out
+  # of a 7.5 s row budget, so one settle took some 8 minutes, and a fix's call waited for up to
+  # a row. With the shared budget spent, a row is not read in this settle: `{false, s}`. A row
+  # whose session had an event since its last read (its rest key moved) is read within its
+  # whole row budget, so a reply it gave is told as soon as before; a row with no read known,
+  # as after a restart, shares the budget. Outside a walk (`pass` nil) each read is as before.
+  # A read skipped decides nothing, as an unread one (F-834a).
+  defp later(s, row, agent, key) do
+    began = now()
+    shared? = s.pass != nil and not Agents.ended?(agent) and not evented?(s, row, key)
+
+    cond do
+      shared? and s.pass.left <= 0 ->
+        {false, put_in(s.pass.unread, true)}
+
+      shared? ->
+        ends = s.ends
+        s = %{s | ends: min(ends, began + s.pass.left)}
+        s = s |> later_turns(row, agent) |> rested(row, key)
+        s = %{s | ends: ends, pass: %{s.pass | left: s.pass.left - (now() - began)}}
+        {true, read(s, row, key, began)}
+
+      true ->
+        {true, s |> later_turns(row, agent) |> rested(row, key) |> read(row, key, began)}
+    end
+  end
+
+  defp evented?(_s, _row, nil), do: false
+  defp evented?(s, row, key), do: match?(%{key: last} when last != key, s.reads[row.id])
+
+  defp read(s, row, key, at), do: put_in(s.reads[row.id], %{at: at, key: key})
 
   defp rests?(_s, _row, nil), do: false
 

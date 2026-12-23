@@ -5862,7 +5862,11 @@ also bounded in time (F-355): a row's step has one budget for all its reads (`ro
 step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle
 goes on to the next row. A finished delegate whose transcript read ran out so rests (F-834a): that
 read is not made again for 60 s, doubling at each further cut to 300 s at most, unless an event of
-its session comes first. A read that runs out is logged by its name with the time it was given
+its session comes first. The later-turn reads of all finished rows in one settle share one
+budget (F-839, `finished_budget:`, 2.5 s by default): the rows left once it is spent are not read
+in that settle, a timer brings the next settle 1 s later, and the walk takes the finished rows
+last, the longest unread first. A row whose session had an event since its last read is read
+within its whole row budget. A read that runs out is logged by its name with the time it was given
 (F-636), so the log says which read held a step. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As

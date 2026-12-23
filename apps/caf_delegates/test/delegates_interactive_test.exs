@@ -1108,6 +1108,51 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert settle(ctx).rests == %{}
   end
 
+  # F-839: a finished delegate's transcript read shares one budget with every other finished
+  # row's in a settle, and a process just started knows no read of it, so it shares. One whose
+  # session had an event since its last read is read within its whole row budget, so a reply
+  # it gave is told as soon as before.
+  test "a finished delegate with an event since its last read is read in its whole budget",
+       ctx do
+    {path, id} = running(ctx, "unit/one", 1)
+    lines(path, [reply("m9", "Done.")])
+    done? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, done?)
+    assert {:ok, []} = told_after_read(ctx, path, 0)
+    sid = Path.basename(path, ".jsonl")
+    # Its session's key: the rest and the read stand on it.
+    hook!(ctx, sid)
+
+    reader = GenServer.whereis(ctx.dopts[:transcripts])
+    :ok = :sys.suspend(reader)
+    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+    opts = [row_budget: 1_000, finished_budget: 200, end_bound: 86_400_000]
+
+    {ctx, shared} =
+      ExUnit.CaptureLog.with_log(fn ->
+        ctx = restart_with(ctx, ctx.dopts ++ opts)
+        assert %{ms: 60_000} = settle(ctx).rests[id]
+        ctx
+      end)
+
+    assert [_ | _] = given = given(shared)
+    assert Enum.all?(given, &(&1 <= 200))
+
+    {_, whole} =
+      ExUnit.CaptureLog.with_log(fn ->
+        hook!(ctx, sid)
+        assert %{ms: 60_000} = settle(ctx).rests[id]
+      end)
+
+    assert Enum.any?(given(whole), &(&1 > 500))
+  end
+
+  # The ms each read that ran out was given, as the log names them.
+  defp given(log) do
+    for [_, ms] <- Regex.scan(~r/ran out of the (\d+) ms it was given/, log),
+        do: String.to_integer(ms)
+  end
+
   # The calls of this `Delegates` that wait in the suspended reader's mailbox.
   defp asked(ctx, reader) do
     {:messages, messages} = Process.info(reader, :messages)
