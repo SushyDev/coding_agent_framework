@@ -265,6 +265,11 @@
 (* from a target that already holds a transcript; the copy to it is      *)
 (* refused unless that is a prefix of the old account's, so no turn that *)
 (* only one side holds is lost.                                          *)
+(* A lost begin (LostBegin): the Mover's write of the refresh's move onto*)
+(* Sessions' row answers unknown. Sessions may still take it until the    *)
+(* begin's deadline, and refuses it past that. The Mover's sweep, at     *)
+(* its start and at each wake, settles the act as not begun once that    *)
+(* deadline passed and a read of the row finds no move of it.            *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -291,6 +296,7 @@ CONSTANTS
     Refresh,       \* the Mover's act is a handover's refresh on the same account, not a move (F-788)
     Switch,        \* the refresh goes to the other account: a handover's switch (F-788)
     Retry,         \* the switch is a retry: its target already holds a transcript (F-788)
+    LostBegin,     \* the refresh's begin may answer unknown and land in Sessions later (F-788)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -329,7 +335,10 @@ Breaks == {
     "NoCopyBack",        \* a switch's way back resumes on the old account with no copy back
     "CopyInPlace",       \* a switch's copy back writes in place: a cut copy leaves part of it
     "BackNewProgram",    \* a switch's way back takes the program from the config in force
-    "CopyOverTurns"      \* a switch's copy writes over a target transcript with turns of its own
+    "CopyOverTurns",     \* a switch's copy writes over a target transcript with turns of its own
+    "NoSweep",           \* an act whose begin was lost is settled by no one
+    "LateBegin",         \* Sessions takes a lost begin past its deadline
+    "ClearsUnsettled"    \* a move's end clears its row though its act's settle answered unknown
 }
 
 ASSUME Break \in Breaks
@@ -347,6 +356,8 @@ ASSUME Refresh => ~(Limited \/ Headless \/ Resumes \/ Unsure \/ Slow \/ Endless)
 \* same account reads none.
 ASSUME Switch \in BOOLEAN /\ (Switch => Refresh) /\ ((Refresh /\ Flags) => Switch)
 ASSUME Retry \in BOOLEAN /\ (Retry => Switch)
+\* A lost begin is a called refresh's: its act is the one the sweep settles.
+ASSUME LostBegin \in BOOLEAN /\ (LostBegin => (Refresh /\ Calls))
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -437,7 +448,9 @@ VARIABLES
     reported,      \* the new process's status line reported its release and model
     verifyPast,    \* the verify deadline passed with no report (a field of the row)
     copyTo,        \* a switch's copy to the target: "none", "done", "failed"
-    copyBack       \* a switch's copy back to the old account: "none", "done", "failed"
+    copyBack,      \* a switch's copy back to the old account: "none", "done", "failed"
+    begin,         \* the refresh's begin: "none", or "lost" (unknown; Sessions may take it)
+    beginPast      \* the begin's deadline passed (the act's field)
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -458,7 +471,8 @@ wvars == <<back, told, sid>>
 svars == <<inflight, inflightTo, unanswered, stuck>>
 
 \* What only a refresh and a person's draft change.
-hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack>>
+hvars == <<prog, asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack, begin,
+           beginPast>>
 
 vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
@@ -552,6 +566,7 @@ Init ==
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
     /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
     /\ reported = FALSE /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
+    /\ begin = "none" /\ beginPast = FALSE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -1234,13 +1249,15 @@ BoxTyped ==
     /\ Refresh /\ box = "empty" /\ \E p \in Live : p.pid = Current
     /\ box' = IF readAt = Current THEN "late" ELSE "draft"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
-                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack>>
+                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack,
+                   begin, beginPast>>
 
 BoxCleared ==
     /\ Refresh /\ box # "empty"
     /\ box' = "empty"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
-                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack>>
+                   asked, refused, reasons, reported, verifyPast, copyTo, copyBack,
+                   begin, beginPast>>
 
 \* The queue calls the refresh (Handover.tla), a call of its own: same account, no pick, no
 \* copy, no drain; a switch's target is the other account, which its pick reads usable. With
@@ -1255,7 +1272,7 @@ RefreshAsked ==
     /\ phase' = "stopping"
     /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, readAt, ends,
                    lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, refused, box,
-                   reasons, reported, verifyPast, copyTo, copyBack>>
+                   reasons, reported, verifyPast, copyTo, copyBack, begin, beginPast>>
 
 \* A switch's pick finds its target not usable (the app flags it, or it is not logged in): the
 \* act is refused before its stop, and the session is not touched.
@@ -1265,7 +1282,8 @@ PickRefused ==
     /\ asked' = TRUE /\ refused' = TRUE
     /\ act' = IF act = "open" THEN "unbegun" ELSE act
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
-                   wvars, svars, prog, box, reasons, reported, verifyPast, copyTo, copyBack>>
+                   wvars, svars, prog, box, reasons, reported, verifyPast, copyTo, copyBack,
+                   begin, beginPast>>
 
 \* What the stop's read must find: the turn ended (a subagent, a tool call, `run_delegate`, and a
 \* dialog the process waits on are in it; an ask through the MCP tool is not, and holds nothing),
@@ -1293,7 +1311,7 @@ RefreshRead ==
                     /\ act' = IF act = "open" THEN "unbegun" ELSE act
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, ends, lost,
                    turned, dvars, lvars, outer, press, taken, held, callerPid, wvars, svars, prog,
-                   asked, box, reasons, reported, verifyPast, copyTo, copyBack>>
+                   asked, box, reasons, reported, verifyPast, copyTo, copyBack, begin, beginPast>>
 
 \* A process of the session on account a (its own, or a switch's target), running `pg`, the same
 \* session id resumed with no row as its prompt. Its box starts empty.
@@ -1309,7 +1327,7 @@ RefreshProc(a, pg, ph) ==
 RefreshKeeps ==
     UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs, crashes,
                 transcript, target, copied, readAt, ends, lost, dvars, lvars, outer, cvars, svars,
-                asked, refused, copyTo, copyBack>>
+                asked, refused, copyTo, copyBack, begin, beginPast>>
 
 \* A switch copies the old account's transcript to the target once the old process is gone,
 \* under a temporary name renamed into place: whole, or not at all. A copy that fails is a
@@ -1327,7 +1345,7 @@ CopiedTo ==
           /\ UNCHANGED transcript
     /\ UNCHANGED <<up, restarts, work, target, copied, resumedWith, record, readAt, ends, lost,
                    turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
-                   reported, verifyPast, copyBack>>
+                   reported, verifyPast, copyBack, begin, beginPast>>
 
 \* The old process is gone (and a switch's copy is whole): the launch names the new program and
 \* model, marked a handover, on the target. It comes up running what was wanted, or another
@@ -1348,7 +1366,7 @@ RefreshLaunch ==
 VerifyKeeps ==
     UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                 phase, ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked,
-                refused, box, reasons, copyTo, copyBack>>
+                refused, box, reasons, copyTo, copyBack, begin, beginPast>>
 
 \* The new process's status line reports its release and model. It may never report (a startup
 \* dialog, a status line that stays silent): nothing makes this step happen.
@@ -1392,7 +1410,7 @@ RefreshKill ==
     /\ UNCHANGED <<up, restarts, level, nextPid, turn, bg, bgCount, delegates, prompts, msgs,
                    crashes, transcript, target, copied, resumedWith, record, readAt, ends,
                    turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
-                   reported, verifyPast, copyTo, copyBack>>
+                   reported, verifyPast, copyTo, copyBack, begin, beginPast>>
 
 \* The new process dies while it verifies (as a crash, counted with them): the start failed.
 RefreshDies(p) ==
@@ -1407,7 +1425,7 @@ RefreshDies(p) ==
     /\ UNCHANGED <<up, restarts, level, nextPid, bgCount, delegates, prompts, msgs, transcript,
                    target, copied, resumedWith, record, readAt, lost, turned, lvars, outer,
                    cvars, wvars, svars, prog, asked, refused, box, reported, verifyPast, copyTo,
-                   copyBack>>
+                   copyBack, begin, beginPast>>
 
 \* A switch's way back, once a new process ran on the target: the target's transcript, with
 \* whatever that process wrote, is copied back to the old account, under a temporary name renamed
@@ -1430,7 +1448,7 @@ CopiedBack ==
                      ELSE lost \cup {[kind |-> "turns", id |-> 0]}
     /\ UNCHANGED <<up, restarts, work, phase, target, copied, resumedWith, readAt, ends, turned,
                    dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box, reasons,
-                   reported, verifyPast, copyTo>>
+                   reported, verifyPast, copyTo, begin, beginPast>>
 
 \* The way back, once, on the old account (a switch's after its copy back): the old program,
 \* model and effort, from the row. When it fails too, or the old account is not usable either,
@@ -1450,10 +1468,69 @@ RefreshBack ==
           /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, box, reported, verifyPast>>
     /\ RefreshKeeps
 
+\* A lost begin (LostBegin): the Mover asks Sessions to write the refresh's move on the row and
+\* hears unknown (a busy store, or a call past its bound). Nothing is on the row yet, and the act
+\* stays open: the Mover does not settle it on that answer.
+BeginLost ==
+    /\ LostBegin /\ up /\ phase = "idle" /\ ~asked /\ taken
+    /\ Current # 0 /\ record.status = "running" /\ (Switch => Other \notin flagged)
+    /\ asked' = TRUE /\ begin' = "lost"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
+                   refused, box, reasons, reported, verifyPast, copyTo, copyBack, beginPast>>
+
+\* Sessions takes the lost begin late, as RefreshAsked writes it: only before the begin's
+\* deadline, since `begin_move` refuses a move past it (under LateBegin at any time).
+BeginLands ==
+    /\ up /\ begin = "lost"
+    /\ ~beginPast \/ Break = "LateBegin"
+    /\ phase = "idle" /\ Current # 0 /\ record.status = "running"
+    /\ target' = IF Switch THEN Other ELSE Home
+    /\ record' = [record EXCEPT !.status = "stopping"]
+    /\ phase' = "stopping" /\ begin' = "none"
+    /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, readAt, ends, lost,
+                   turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked, refused, box,
+                   reasons, reported, verifyPast, copyTo, copyBack, beginPast>>
+
+\* Or Sessions never takes it: its write rolled back, it found the row moved on, or it came
+\* past the deadline.
+BeginDropped ==
+    /\ begin = "lost"
+    /\ begin' = "none"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
+                   asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack,
+                   beginPast>>
+
+\* The clock passes the begin's deadline, which the act keeps.
+BeginPasses ==
+    /\ LostBegin /\ asked /\ ~beginPast
+    /\ beginPast' = TRUE
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
+                   asked, refused, box, reasons, reported, verifyPast, copyTo, copyBack, begin>>
+
+\* The Mover's sweep, at its start and at each wake: an open act past its begin's deadline whose
+\* row has no move of it began nothing and never will. It is settled as not begun. Under
+\* NoSweep no one settles it.
+Swept ==
+    /\ LostBegin /\ up /\ Break # "NoSweep"
+    /\ act = "open" /\ beginPast /\ phase = "idle"
+    /\ act' = "unbegun"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
+                   wvars, svars, hvars>>
+
+\* ClearsUnsettled: the move's end clears its row though the settle of its act answered
+\* unknown, so the row is idle and the act open, and the sweep reads it as one never begun. The
+\* code settles first and clears only after a settle that answered (`settled/4`).
+ClearsUnsettled ==
+    /\ Break = "ClearsUnsettled" /\ up /\ act = "open" /\ MoveEnded
+    /\ phase' = "idle"
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, hvars>>
+
 RefreshNext ==
     \/ BoxTyped \/ BoxCleared \/ RefreshAsked \/ RefreshRead \/ RefreshLaunch \/ Report
     \/ VerifyBoundPasses \/ Verified \/ RefreshKill \/ \E p \in procs : RefreshDies(p)
     \/ RefreshBack \/ PickRefused \/ CopiedTo \/ CopiedBack
+    \/ BeginLost \/ BeginLands \/ BeginDropped \/ BeginPasses \/ Swept \/ ClearsUnsettled
 
 -----------------------------------------------------------------------------
 OldNext ==
@@ -1526,6 +1603,7 @@ Fairness ==
     /\ WF_vars(VerifyBoundPasses) /\ SF_vars(RefreshKill) /\ WF_vars(RefreshBack)
     /\ WF_vars(phase = "verifying" /\ BoxCleared)
     /\ WF_vars(CopiedTo) /\ WF_vars(CopiedBack)
+    /\ WF_vars(BeginPasses) /\ WF_vars(Swept)
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -1555,6 +1633,7 @@ TypeOK ==
     /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
     /\ reported \in BOOLEAN /\ verifyPast \in BOOLEAN
     /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
+    /\ begin \in {"none", "lost"} /\ beginPast \in BOOLEAN
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
     /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
     /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
@@ -1718,6 +1797,19 @@ RefreshTriedOnce ==
 \* A refresh is done only once its new process reported the wanted release and model. A row
 \* left down and resumed later (PlainResume) runs the old one, and its reasons say why.
 RefreshDoneIsWanted == (Refresh /\ phase = "moved" /\ reasons = {}) => prog = "new"
+
+\* An act settled as not begun began nothing, and nothing begins under it later. Under
+\* LateBegin, Sessions takes a lost begin after the sweep settled its act.
+UnbegunIsIdle == act = "unbegun" => phase = "idle"
+
+\* An act settled as not begun never stopped a process: the session's first process runs on,
+\* never asked to end. Checked with no crash. Under ClearsUnsettled a refresh that ran is left
+\* idle with its act open, and the sweep settles it as not begun; UnbegunIsIdle holds there too.
+UnbegunNeverStopped == act = "unbegun" => \E p \in procs : p.pid = 1 /\ ~p.ending
+
+\* Every act the Mover claimed settles, its begin lost or not. Under NoSweep a lost begin that
+\* Sessions dropped leaves its act open for ever.
+ClaimedActSettles == (act = "open" /\ asked) ~> act # "open"
 
 \* A refresh left down tried its way back first: the act names both reasons. Under NoWayBack the
 \* new start's failure leaves it down at once.

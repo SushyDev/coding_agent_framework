@@ -4,8 +4,11 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
   # and `MoverSetup`'s `Sessions` has no `Inlet`, so here each refresh stop takes the next of the
   # test's plans: `:move` (the default) asks it as a move's stop, which ends the idle stand-in
   # the same way; `{:answer, a}` answers `a` and does nothing; `{:hold, test}` tells the test
-  # `{:stop_held, self()}`, then answers `{:unknown, :stand_in}` at `:go`, nothing done. Every
-  # other call goes to the real `Sessions`.
+  # `{:stop_held, self()}`, then answers `{:unknown, :stand_in}` at `:go`, nothing done. Each
+  # resume is counted, and takes the next of the resume plans: `:pass` (the default) or
+  # `{:answer, a}`. A begin goes to the real `Sessions`, and takes the next of the begin plans:
+  # `{:tell, test}` sends the test its answer as `{:begin_answer, answer}`. Every other call
+  # goes to the real `Sessions`.
   use GenServer
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
@@ -36,8 +39,58 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
     {:reply, reply, s}
   end
 
+  def handle_call({{:start, _, _, _, _, _}, _} = request, _from, {sessions, plans} = s) do
+    Agent.update(plans, &%{&1 | resumes: &1.resumes + 1})
+
+    case CodingAgentFramework.MoverRefreshTest.next(plans, :resume, :pass) do
+      :pass -> {:reply, GenServer.call(sessions, request, 60_000), s}
+      {:answer, answer} -> {:reply, answer, s}
+    end
+  end
+
+  def handle_call({:begin_move, _, _} = request, _from, {sessions, plans} = s) do
+    answer = GenServer.call(sessions, request, 60_000)
+
+    with {:tell, test} <- CodingAgentFramework.MoverRefreshTest.next(plans, :begin, :pass),
+         do: send(test, {:begin_answer, answer})
+
+    {:reply, answer, s}
+  end
+
   def handle_call(request, _from, {sessions, _plans} = s),
     do: {:reply, GenServer.call(sessions, request, 60_000), s}
+end
+
+defmodule CodingAgentFramework.MoverRefreshTest.RefreshActs do
+  @moduledoc false
+  # Plays `Acts` met busy (F-790): each settle takes the next of the test's settle plans,
+  # `:pass` (the default) or `:busy`, which answers `{:unknown, :store_busy}` with nothing
+  # written, as `Store.Skip.call/2` does; `{:busy, test}` also sends the test
+  # `{:settle_busy, id}`. Every other call goes to the real `Acts`.
+  use GenServer
+
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+
+  @impl true
+  def init(state), do: {:ok, state}
+
+  @impl true
+  def handle_call({:settle, id, _, _, _, _} = request, _from, {acts, plans} = s) do
+    case CodingAgentFramework.MoverRefreshTest.next(plans, :settle, :pass) do
+      :pass ->
+        {:reply, GenServer.call(acts, request, 60_000), s}
+
+      :busy ->
+        {:reply, {:unknown, :store_busy}, s}
+
+      {:busy, test} ->
+        send(test, {:settle_busy, id})
+        {:reply, {:unknown, :store_busy}, s}
+    end
+  end
+
+  def handle_call(request, _from, {acts, _plans} = s),
+    do: {:reply, GenServer.call(acts, request, 60_000), s}
 end
 
 defmodule CodingAgentFramework.MoverRefreshTest do
@@ -53,7 +106,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Sessions, Transcripts}
+  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Sessions, Store, Transcripts}
   alias CodingAgentFramework.Sessions.Agents
 
   @new %{release: "2.1.330", model: "m-2"}
@@ -61,11 +114,13 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   setup {MoverSetup, :mover}
 
   setup ctx do
-    plans = %{stop: [], launch: [], asked: [], facts: {:current, @new}}
+    plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], settle: [], begin: []}
+    plans = Map.put(plans, :facts, {:current, @new})
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
     GenServer.stop(Process.get(:mover))
-    opts = Keyword.put(ctx.mover_opts, :sessions, sessions)
+    acts = start_supervised!({__MODULE__.RefreshActs, {ctx.acts, plans}})
+    opts = ctx.mover_opts |> Keyword.put(:sessions, sessions) |> Keyword.put(:acts, acts)
     MoverSetup.restart(%{ctx | mover_opts: opts})
     MoverSetup.set_launch(ctx, &launch(ctx.dir, plans, &1, &2))
 
@@ -134,6 +189,110 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert sid == ctx.sid and row.pid != ctx.old
     refute alive?(ctx.old)
     assert asked(ctx) == [@new]
+  end
+
+  # F-790: a settle that meets the busy store leaves the row as it is, and the next step,
+  # reading it again, settles the act before the row is cleared.
+  test "an act the busy store kept unsettled is settled by the next step", ctx do
+    plan(ctx, :settle, [:busy])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", session_id: sid} = row
+    assert sid == ctx.sid and row.pid != ctx.old
+    assert Agent.get(ctx.plans, & &1.settle) == []
+    assert asked(ctx) == [@new]
+  end
+
+  # `Move.tla`'s BeginLost and Swept (new-6): `Sessions`' store is held through the begin, and
+  # the sweep's first settle meets the busy store too. The act stays open with no move on the
+  # row; past the begin's deadline the sweep tries the settle, and a later wake, the store free,
+  # settles it as not begun. The main runs on untouched, under the same `Mover`.
+  test "a begin and a settle that met the busy store end the act as not begun", ctx do
+    mover = mover()
+    plan(ctx, :begin, [{:tell, self()}])
+    plan(ctx, :settle, [{:busy, self()}])
+    {:ok, held} = Store.hold(ctx.mover_opts[:sessions_db])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:begin_answer, {:unknown, _}}, scaled(20_000)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+    assert %{move: nil} = row(ctx)
+
+    Agent.update(ctx.clock, &(&1 + 300_001))
+    send(mover, :deadline)
+    assert_receive {:settle_busy, ^act}, scaled(10_000)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+
+    :ok = Store.let_go(held)
+    send(mover, :deadline)
+    assert {:ok, %{outcome: "failed", reason: "not_begun"}} = ended(ctx, act)
+    assert %{move: nil, status: "running", account: "work", pid: pid, session_id: sid} = row(ctx)
+    assert pid == ctx.old and sid == ctx.sid and alive?(ctx.old)
+    assert mover() == mover and Process.alive?(mover)
+    assert asked(ctx) == []
+  end
+
+  # The sweep reads the row through a call to `Sessions`, so `Move.tla`'s BeginLands is one
+  # step: a begin `Sessions` took before its deadline waits on the held store (its `write_move`
+  # on the stack) while the clock passes the deadline and the sweep runs. The sweep's read waits
+  # behind the begin, finds its move once the store is let go, and leaves the act to the
+  # refresh. The store's wait is 2 s (`Store.busy_bound/0`), so all of it comes within that.
+  test "a begin taken before its deadline and written after it is not swept", ctx do
+    plan(ctx, :begin, [{:tell, self()}])
+    {:ok, held} = Store.hold(ctx.mover_opts[:sessions_db])
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, _} = await(fn -> if writing_move?(ctx.sessions), do: {:ok, :writing} end)
+
+    Agent.update(ctx.clock, &(&1 + 300_001))
+    send(mover(), :deadline)
+    stand_in = Keyword.fetch!(ctx.mover_opts, :sessions)
+    assert {:ok, _} = await(fn -> if read_queued?(stand_in), do: {:ok, :queued} end)
+
+    :ok = Store.let_go(held)
+    assert_receive {:begin_answer, {:ok, %{move_act: ^act}}}, scaled(10_000)
+    assert {:ok, %{outcome: outcome, reason: reason}} = ended(ctx, act)
+    refute outcome == "failed" and reason == "not_begun"
+  end
+
+  defp writing_move?(sessions) do
+    {:current_stacktrace, stack} = Process.info(sessions, :current_stacktrace)
+    Enum.any?(stack, &match?({Sessions, :write_move, 3, _}, &1))
+  end
+
+  defp read_queued?(stand_in) do
+    {:messages, messages} = Process.info(stand_in, :messages)
+    Enum.any?(messages, &match?({:"$gen_call", _, {:move_act, "main"}}, &1))
+  end
+
+  # An account move settles before it clears its row too (new-6): its settle that met the busy
+  # store keeps the row, so the sweep at the begin's deadline finds its move there, and the next
+  # step settles it verified.
+  test "an account move whose settle met the busy store ends verified, never not begun", ctx do
+    plan(ctx, :launch, [:ignored])
+    plan(ctx, :settle, [{:busy, self()}])
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert_receive {:settle_busy, ^act}, scaled(60_000)
+
+    Agent.update(ctx.clock, &(&1 + 60_001))
+    send(mover(), :deadline)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "spare", session_id: sid} = row
+    assert sid == ctx.sid
+  end
+
+  test "a refused stop whose settle met the busy store is settled when read again", ctx do
+    refused = {:answer, {:refused, {:box, {:text, "draft"}}}}
+    plan(ctx, :stop, [refused, refused])
+    plan(ctx, :settle, [:busy])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["unbegun", _] = JSON.decode!(reason)
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil))
+    assert pid == ctx.old and alive?(ctx.old)
+    assert Agent.get(ctx.plans, & &1.stop) == []
   end
 
   test "a refresh that cannot be one is refused with nothing begun", ctx do
@@ -211,6 +370,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     set_facts(ctx, {:not_read, :line})
     assert {:ok, %{act: act}} = refresh()
     assert {:ok, new} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+    assert {:refused, :refresh} = Mover.cancel(mover(), "operator", "main")
 
     Process.exit(mover(), :kill)
     MoverSetup.restart(ctx)
@@ -241,6 +401,113 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     old = old_program(ctx.before)
     assert asked(ctx) == [@new, old, old]
   end
+
+  # RefreshBack is not bounded by time: a framework stopped in `returning` before its first
+  # resume, and started after the deadline, still asks the old program once.
+  test "a restart past the deadline with nothing asked still resumes the old program", ctx do
+    plan(ctx, :launch, [:ignored, {:hold, self()}])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:launch_held, _hook}, scaled(15_000)
+    assert %{move: "returning", move_deadline: deadline} = row(ctx)
+
+    Process.exit(mover(), :kill)
+    Agent.update(ctx.clock, fn _ -> deadline + 1 end)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.session_id == ctx.sid
+    old = old_program(ctx.before)
+    assert asked(ctx) == [@new, old, old]
+  end
+
+  # Wrong, RefreshKill, RefreshBack: a report of another release is wrong. The process is ended
+  # only by the safe read, refused while its turn runs, the row naming the turn, and asked
+  # again at a cue once it ended.
+  test "a new process that reports another release is stopped on its safe read, then goes back",
+       ctx do
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-2"}})
+    busy = {:answer, {:refused, {:not_idle, "busy"}}}
+    plan(ctx, :stop, [:move | List.duplicate(busy, 100)])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, held} = row_when(ctx, &(&1.move == "verifying" and blockers(&1) != []))
+    assert [%{"kind" => "turn", "status" => "busy"}] = blockers(held)
+    assert alive?(held.pid)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+
+    plan(ctx, :stop, [])
+    Mover.cue(mover(), %{topic: "registry:test"})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    # A map's keys are inspected in no fixed order, so each part is matched alone.
+    assert ["back", "{:verify, {:wrong, %{" <> wrong] = JSON.decode!(reason)
+    assert wrong =~ ~s(release: "2.1.322") and wrong =~ ~s(model: "m-2")
+    refute alive?(held.pid)
+    assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert back.session_id == ctx.sid
+    assert [@new, _old] = asked(ctx)
+  end
+
+  # VerifyBoundPasses: no report by the bound is wrong too.
+  test "a new process that reports nothing by the verify bound goes back", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, _} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+
+    Agent.update(ctx.clock, &(&1 + 120_001))
+    Mover.cue(mover(), %{topic: "registry:test"})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:verify, {:not_reported, 120000}}"]
+    assert {:ok, _} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+  end
+
+  # RefreshDies: the new process ends by itself while it verifies, a failed start.
+  test "a new process that dies while it verifies goes back", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, new} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+
+    assert {:ok, %{status: 0}} = kill(new.pid, "-KILL")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :not_running}"]
+    assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert back.pid != new.pid
+  end
+
+  # F-573 on a refresh: a resume refused while the scope stays loaded is asked again up to the
+  # launch's own deadline (5 min here), not the verify bound (2 min) each round writes with
+  # `verifying`, and then the way back follows.
+  test "a scope that stays loaded goes back at the launch's first deadline", ctx do
+    loaded = {:answer, {:refused, {:scope_loaded, "caf-main.scope"}}}
+    plan(ctx, :resume, List.duplicate(loaded, 100))
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, _} = resumes(ctx, 1)
+
+    # Past a verify bound, short of the first deadline: the next round goes on waiting.
+    Agent.update(ctx.clock, &(&1 + 200_000))
+    n = Agent.get(ctx.plans, & &1.resumes)
+    assert {:ok, _} = resumes(ctx, n + 1)
+    assert {:ok, _} = row_when(ctx, &(&1.move == "stopping"))
+
+    Agent.update(ctx.clock, &(&1 + 101_000))
+    assert {:ok, row} = row_when(ctx, &(&1.move == "returning"))
+    first = ~s({:unknown_past_deadline, {:scope_loaded, "caf-main.scope"}})
+    assert Agents.move(row).program["why"] == first
+
+    plan(ctx, :resume, [])
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", first]
+    assert {:ok, _} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+  end
+
+  defp resumes(ctx, n),
+    do: await(fn -> if Agent.get(ctx.plans, & &1.resumes) >= n, do: {:ok, n} end, scaled(30_000))
+
+  defp blockers(row), do: ((Agents.move(row) || %{})[:waits] || %{})["blockers"] || []
 
   defp refresh(program \\ @new), do: Mover.refresh(mover(), "handover", "main", program)
 

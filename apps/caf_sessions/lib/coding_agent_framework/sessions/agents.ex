@@ -187,8 +187,9 @@ defmodule CodingAgentFramework.Sessions.Agents do
   The startup dialog the agent's start waits on, for a view (F-140): `%{kind, options,
   selected, paths, answers}` (a start's menu's with its `title` and `at`, its read's),
   `answers` each kind's answer so far (`%{kind => %{label, mark}}`; a start's menu's only for
-  the read shown, F-206), or nil when its row is not on one. Such a row is neither started nor idle, and not free: its
-  lease stays held. A person answers it through `Sessions.answer_dialog/5`.
+  the read shown, F-206), or nil when its row is not on one. Such a row is neither started nor
+  idle, and not free: its lease stays held. A person answers it through
+  `Sessions.answer_dialog/5`.
 
       iex> row = %{status: "dialog", answers: nil,
       ...>   dialog: ~s({"kind":"trust","options":["No, exit","Yes"],"selected":"No, exit"})}
@@ -323,8 +324,9 @@ defmodule CodingAgentFramework.Sessions.Agents do
   `dialog`, `sending`, `call` or `stop`, the stop's other refusal) and what names it (a
   background command's `pid`, `command` and `started_at`; the `rows` going in, each its `id`,
   `from`, `kind`, `via` and `sent_at`; the waiting calls' `keys`; the stop's `refused`; or
-  `unread`, one word, for what could not be read); `read_at`; and `escalated`, when the move
-  told the agent and the operator.
+  `unread`, one word, for what could not be read); `read_at`; `escalated`, when the move told
+  the agent and the operator; and, on a refresh's way back, `unknown`, its last attempt's
+  answer.
 
       iex> CodingAgentFramework.Sessions.Agents.move(%{move: "stopping", move_from: "a",
       ...>   move_to: "b", move_act: 3, move_deadline: 9, move_waits: ~s({"bound":5})})

@@ -726,10 +726,28 @@ defmodule CodingAgentFramework.Sessions do
   A refresh (F-788) adds `program: %{old: ..., new: ...}` to `move`: it stays on its account
   (`to` is that account), begins at `stopping` with no drain, from a running process only, and
   `move_program` holds the programs.
+
+  A begin taken at or past `deadline` (wall-clock ms on this `Sessions`' `clock:`) answers
+  `{:refused, :caller_gone}` and writes nothing, as a late start does (F-788). A begin taken
+  just before it may still wait on a busy store, so a read of the table past the deadline is
+  not final; `move_act/3`, a call `Sessions` takes after that begin, is.
   """
   @spec begin_move(GenServer.server(), String.t(), map, keyword) :: outcome(map)
   def begin_move(sessions, name, %{to: _, act: _, deadline: _} = move, opts \\ []),
     do: call(sessions, {:begin_move, name, move}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
+  The act of agent `name`'s move now, or nil with none (F-788), read in `Sessions`' own turn:
+  a begin it took before this call has written its move, and one after it, past its deadline,
+  is refused. The `Mover`'s sweep reads it so before it settles an act as not begun. Refused
+  `:no_session`. Option: `:timeout` (ms, default 5 000).
+
+      Sessions.move_act(sessions, "app-main")
+      #=> {:ok, 42}
+  """
+  @spec move_act(GenServer.server(), String.t(), keyword) :: outcome(integer | nil)
+  def move_act(sessions, name, opts \\ []),
+    do: call(sessions, {:move_act, name}, Keyword.get(opts, :timeout, @read))
 
   @doc """
   Sets the phase of agent `name`'s move under way (`"draining"`, `"stopping"`, `"copying"`,
@@ -1741,9 +1759,16 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
+  # F-788: a begin past its deadline writes nothing (`Move.tla`'s BeginLands), so the Mover's
+  # sweep, reading the row after it, knows the begin never lands.
   defp handle_request({:begin_move, name, move}, _from, state) do
+    past = state.clock.() >= move.deadline
+
     reply =
-      case Table.get(state.db, state.host.name, name) do
+      case past || Table.get(state.db, state.host.name, name) do
+        true ->
+          {:refused, :caller_gone}
+
         nil ->
           {:refused, :no_session}
 
@@ -1772,6 +1797,16 @@ defmodule CodingAgentFramework.Sessions do
 
         row ->
           {:refused, {:not_running, row.status}}
+      end
+
+    {:reply, reply, state}
+  end
+
+  defp handle_request({:move_act, name}, _from, state) do
+    reply =
+      case Table.get(state.db, state.host.name, name) do
+        nil -> {:refused, :no_session}
+        row -> {:ok, row.move_act}
       end
 
     {:reply, reply, state}
