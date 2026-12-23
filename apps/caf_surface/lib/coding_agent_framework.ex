@@ -2073,6 +2073,7 @@ defmodule CodingAgentFramework do
              projects: &tidy_project(c, &1),
              tidy: c.tidy.at,
              tidy_cap: c.tidy.cap,
+             tidy_retry: Map.get(c.tidy, :retry),
              copies: &worktree_copies(c, %{hosts: hosts.(pid), copies: pid.(:copies)}, &1),
              size: c.viewer,
              launch_env: w.test_dbs && (&TestDbs.Projects.env(w.test_dbs, &1, &2))

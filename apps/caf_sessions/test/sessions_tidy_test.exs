@@ -1,8 +1,9 @@
 defmodule CodingAgentFramework.SessionsTidyTest do
   @moduledoc """
-  The tidy pass (F-689, `Worktree.tla`): an ended delegate's worktree is removed with no
-  release once it is clean and its head is landed or pushed, and a pass over every folder under
-  the worktrees root does the same for a tree whose row is gone. On a real git repository with
+  The tidy pass (F-689, `Worktree.tla`) and its owed pass (F-809, `TidyOwed.tla`): an ended
+  delegate's worktree is removed with no release once it is clean and its head is landed or
+  pushed, and a pass over every folder under the worktrees root does the same for a tree whose
+  row is gone. On a real git repository with
   a bare remote in this test's own directory, and the interactive stand-in for Claude Code. A
   heavy run's lease is a real `Scheduler`'s. Each test waits on acts settling, never a sleep.
   """
@@ -48,13 +49,24 @@ defmodule CodingAgentFramework.SessionsTidyTest do
 
     project = %{repo: repo, trunk: "main", remote: "origin"}
 
-    opts = [
-      acts: acts,
-      uses: fn _ -> {:ok, []} end,
-      projects: fn "app" -> {:ok, project} end,
-      heavy: fn -> heavy_held(scheduler) end,
-      programs: tidy_programs(ctx)
-    ]
+    # A test tagged `tidy_retry:` runs a pass at each sweep asked (F-809), and its `heavy:` is
+    # the test's gate: each pass's worker tells the test and answers what the test sends.
+    test = self()
+
+    {heavy, ends} =
+      case ctx[:tidy_retry] do
+        nil -> {fn -> heavy_held(scheduler) end, []}
+        ms -> {fn -> heavy_gate(test) end, [tidy: :ends, tidy_retry: ms]}
+      end
+
+    opts =
+      [
+        acts: acts,
+        uses: fn _ -> {:ok, []} end,
+        projects: fn "app" -> {:ok, project} end,
+        heavy: heavy,
+        programs: tidy_programs(ctx)
+      ] ++ ends
 
     spec = {Sessions, Keyword.merge(ctx.opts, opts)}
     sessions = start_supervised!(Supervisor.child_spec(spec, id: :tidy, restart: :temporary))
@@ -110,6 +122,111 @@ defmodule CodingAgentFramework.SessionsTidyTest do
       [] -> :ok
       ids -> {:refused, {:held, ids}}
     end
+  end
+
+  # The gate: the pass's worker asks the test, and runs the function the test answers.
+  defp heavy_gate(test) do
+    send(test, {:heavy_asked, self()})
+
+    receive do
+      {:heavy, answer} -> answer.()
+    after
+      15_000 -> {:refused, :gate_timeout}
+    end
+  end
+
+  # The next pass's ask, answered with `answer`; answers the pass's worker.
+  defp heavy!(answer) do
+    assert_receive {:heavy_asked, worker}, 5_000
+    send(worker, {:heavy, answer})
+    worker
+  end
+
+  defp held, do: fn -> {:refused, {:held, ["lease-1"]}} end
+
+  # The app's `Ends` ask, at a tree's start or an agent's end.
+  defp asked!(ctx, name), do: assert({:ok, _} = Sessions.sweep(ctx.tidy, [name]))
+
+  defp passes(ctx) do
+    {:ok, rows} = Acts.rows(ctx.acts, act: "tidy_worktrees")
+    rows
+  end
+
+  @tag tidy_retry: 100
+  test "a pass refused for the lease is put off, and runs once the lease is free", ctx do
+    path = ended!(ctx, "o1", "unit/o1")
+    asked!(ctx, "o1")
+    heavy!(held())
+    # The timer, not a new end, asks again; a refusal again only waits once more.
+    heavy!(held())
+    heavy!(fn -> :ok end)
+    assert {:ok, [%{target: "o1", outcome: "verified"}]} = settled(ctx, 1)
+    refute File.exists?(path)
+    assert [_] = passes(ctx)
+    # Nothing is owed after the pass that served the end: no pass starts again.
+    refute_receive {:heavy_asked, _}, 500
+  end
+
+  @tag tidy_retry: 60_000
+  test "an end during a pass is owed, and one more pass runs at once after it", ctx do
+    first = ended!(ctx, "o2", "unit/o2")
+    asked!(ctx, "o2")
+    assert_receive {:heavy_asked, running}, 5_000
+    second = ended!(ctx, "o3", "unit/o3")
+    asked!(ctx, "o3")
+    asked!(ctx, "o3")
+    send(running, {:heavy, fn -> :ok end})
+    # Both ends came while the first pass ran: one pass more, with no wait for the timer.
+    heavy!(fn -> :ok end)
+    assert {:ok, [_, _]} = settled(ctx, 2)
+    refute File.exists?(first) or File.exists?(second)
+    refute_receive {:heavy_asked, _}, 500
+  end
+
+  @tag tidy_retry: 60_000
+  test "an operator's pass refused for the lease leaves the owed pass owed", ctx do
+    path = ended!(ctx, "o4", "unit/o4")
+    asked!(ctx, "o4")
+    assert_receive {:heavy_asked, running}, 5_000
+    send(running, {:heavy, held()})
+    # Put off: the operator's own pass starts, is refused too, and serves nothing.
+    task = Task.async(fn -> Sessions.tidy(ctx.tidy, dry: false) end)
+    heavy!(held())
+    assert {:refused, {:heavy, {:held, ["lease-1"]}}} = Task.await(task, 5_000)
+    # A dry pass that answers ok covers nothing either; the end is still owed after it.
+    task = Task.async(fn -> Sessions.tidy(ctx.tidy) end)
+    heavy!(fn -> :ok end)
+    assert {:ok, [%{path: ^path}]} = Task.await(task, 5_000)
+    heavy!(fn -> :ok end)
+    assert {:ok, [_]} = settled(ctx, 1)
+  end
+
+  @tag tidy_retry: 60_000
+  test "a pass whose worker dies serves its ends, logged, and Sessions goes on", ctx do
+    {path, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        asked!(ctx, "none")
+        heavy!(fn -> exit(:boom) end)
+        # The end it covered is served: no pass starts again for it.
+        refute_receive {:heavy_asked, _}, 300
+        path = ended!(ctx, "o5", "unit/o5")
+        asked!(ctx, "o5")
+        heavy!(fn -> :ok end)
+        assert {:ok, [_]} = settled(ctx, 1)
+        path
+      end)
+
+    assert log =~ "a tidy pass failed" and log =~ "boom"
+    refute File.exists?(path)
+  end
+
+  @tag tidy_retry: 60_000
+  test "a stop of Sessions ends the pass under way", ctx do
+    asked!(ctx, "none")
+    assert_receive {:heavy_asked, worker}, 5_000
+    ref = Process.monitor(worker)
+    stop_supervised!(:tidy)
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 5_000
   end
 
   test "landed and clean: a dry run names it, the pass removes it, its branch stays", ctx do

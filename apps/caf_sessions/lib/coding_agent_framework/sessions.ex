@@ -232,6 +232,8 @@ defmodule CodingAgentFramework.Sessions do
   @version 5_000
   # One `lsof` that lists every process's working directory: the tidy pass's read on macOS.
   @lsof 30_000
+  # F-809: how long a tidy pass put off waits before it tries again, by default.
+  @tidy_retry 60_000
   # The held program starts in the session's directory; `$0` is the directory.
   @cd ~S(cd -- "$0" && exec "$@")
   # The actor of an answer the app's `dialog:` callback gives, in `Acts`.
@@ -279,9 +281,10 @@ defmodule CodingAgentFramework.Sessions do
   the call's answer, `Acts.answered/4`; a start whose row cannot be written is refused
   `{:acts, answer}`), `uses:` (what uses a worktree besides its agent, for the sweep:
   `sweep/3`), `copies:` (a swept tree's copies on the hosts, `sweep/3`), `heavy:`,
-  `projects:`, `tidy:` and `tidy_cap:` (the tidy pass, `tidy/2`: `tidy: :ends` runs a pass,
-  not dry, at each sweep asked, after the queue; `:asked`, the default, only when called; and
-  `tidy_cap:` the trees one pass reads, default 20), `launch_env:` (`fn name, project ->
+  `projects:`, `tidy:`, `tidy_cap:` and `tidy_retry:` (the tidy pass, `tidy/2`: `tidy: :ends`
+  runs a pass, not dry, at each sweep asked, after the queue; `:asked`, the default, only when
+  called; `tidy_cap:` the trees one pass reads, default 20; and `tidy_retry:` the ms a pass put
+  off by a held heavy lease or a busy store waits, default 60 000, F-809), `launch_env:` (`fn name, project ->
   [{variable, value}] end`: the variables an agent's start or resume adds to its environment
   after the launch's own, `project` the agent row's or nil; none by default, F-705), and,
   where the app runs `Mailbox` and `Intake`:
@@ -1208,11 +1211,18 @@ defmodule CodingAgentFramework.Sessions do
         # last one stopped.
         heavy: Keyword.get(opts, :heavy),
         projects: Keyword.get(opts, :projects),
+        # F-809, `TidyOwed.tla`: the ends counted and the last one a finished pass served (a
+        # pass is owed while `ends > done`), the one timer of a pass put off, and since when.
         tidy: %{
           at: Keyword.get(opts, :tidy, :asked),
           cap: Keyword.get(opts, :tidy_cap, 20),
+          retry: Keyword.get(opts, :tidy_retry) || @tidy_retry,
           running: nil,
-          after: nil
+          after: nil,
+          ends: 0,
+          done: 0,
+          timer: nil,
+          since: nil
         },
         cwds: cwd_read(programs),
         pending: %{}
@@ -1414,12 +1424,9 @@ defmodule CodingAgentFramework.Sessions do
       new = names -- [state.sweeps.at[:name] | state.sweeps.queue]
       state = next_sweep(put_in(state.sweeps.queue, state.sweeps.queue ++ new))
 
-      # F-689: with `tidy: :ends`, a pass after the queue; a refused one waits for the next ask.
-      state =
-        with :ends <- state.tidy.at,
-             {:ok, state} <- start_tidy(state, :ended, false, state.tidy.cap, nil),
-             do: state,
-             else: (_ -> state)
+      # F-689: with `tidy: :ends`, a pass after the queue. F-809: the end is counted, and owed
+      # until a pass that started after it has answered (`TidyOwed.tla`'s Ends).
+      state = if state.tidy.at == :ends, do: tidy_end(state), else: state
 
       {:reply, {:ok, length(new)}, state}
     else
@@ -2456,14 +2463,30 @@ defmodule CodingAgentFramework.Sessions do
 
   # A tidy pass ended (F-689): each tree it found removable is queued for the sweep, which
   # takes its path and reads it again; the caller, if any, is answered.
-  def handle_info({ref, {:tidied, answer, queue}}, %{tidy: %{running: %{ref: ref}}} = state) do
-    Process.demonitor(ref, [:flush])
-    if from = state.tidy.running.from, do: GenServer.reply(from, answer)
+  def handle_info({tag, {:tidied, answer, queue}}, %{tidy: %{running: %{tag: tag}}} = state) do
+    Process.demonitor(state.tidy.running.monitor, [:flush])
     queued = [state.sweeps.at[:path] | for({:tidy, %{path: p}} <- state.sweeps.queue, do: p)]
     new = Enum.reject(queue, fn {:tidy, %{path: p}} -> p in queued end)
-    state = put_in(state.tidy.running, nil)
-    {:noreply, next_sweep(put_in(state.sweeps.queue, state.sweeps.queue ++ new))}
+    state = next_sweep(put_in(state.sweeps.queue, state.sweeps.queue ++ new))
+    {:noreply, tidied(state, answer)}
   end
+
+  # F-809: the pass died with no answer (`TidyOwed.tla`'s Fails): a failure of another kind.
+  def handle_info(
+        {:DOWN, monitor, :process, _, why},
+        %{tidy: %{running: %{monitor: monitor}}} = s
+      ),
+      do: {:noreply, tidied(s, {:unknown, {:crashed, Exception.format_exit(why)}})}
+
+  # F-809: the timer of a pass put off (`TidyOwed.tla`'s Fire). One that fires while a pass runs
+  # is dropped: that pass's answer decides.
+  def handle_info({:tidy_owed, ref}, %{tidy: %{timer: ref}} = state) do
+    state = put_in(state.tidy.timer, nil)
+    run? = state.tidy.running == nil and tidy_owes?(state)
+    {:noreply, if(run?, do: tidy_owed(state), else: state)}
+  end
+
+  def handle_info({:tidy_owed, _old}, state), do: {:noreply, state}
 
   # A worktree's task answered: the start goes on to the hold, or is refused with nothing held.
   def handle_info({ref, prepared} = message, state) when is_reference(ref) do
@@ -4885,13 +4908,125 @@ defmodule CodingAgentFramework.Sessions do
       last = List.last(items)
       ctx = Map.take(state, [:heavy, :projects, :uses, :acts])
       run = runner(state)
-      task = Task.async(fn -> tidy_pass(run, ctx, items, dry) end)
-      state = put_in(state.tidy.running, %{ref: task.ref, from: from})
+      {tag, monitor} = tidy_spawn(fn -> tidy_pass(run, ctx, items, dry) end)
+      # F-809: a full pass covers the ends counted now; a dry one or one over named trees, none.
+      covers = if dry or match?({:names, _}, scope), do: nil, else: state.tidy.ends
+
+      running = %{
+        tag: tag,
+        monitor: monitor,
+        from: from,
+        covers: covers,
+        before: state.tidy.after
+      }
+
+      state = put_in(state.tidy.running, running)
       # A pass over named trees (F-696) is no step of the round over every tree.
       if match?({:names, _}, scope),
         do: {:ok, state},
         else: {:ok, put_in(state.tidy.after, last && last.path)}
     end
+  end
+
+  # F-809: the pass runs in a worker that nothing links to Sessions, so its crash comes here as
+  # its watcher's DOWN (`TidyOwed.tla`'s Fails) and not as Sessions' own exit. The watcher ends
+  # the worker when Sessions ends, so an app's stop leaves no pass behind. The answer comes
+  # through the watcher, so it always comes before the watcher's DOWN.
+  defp tidy_spawn(work) do
+    sessions = self()
+    tag = make_ref()
+
+    {_pid, monitor} =
+      spawn_monitor(fn ->
+        Process.flag(:trap_exit, true)
+        me = self()
+        worker = spawn_link(fn -> send(me, {tag, work.()}) end)
+        watch = Process.monitor(sessions)
+
+        receive do
+          {^tag, answer} -> send(sessions, {tag, answer})
+          {:EXIT, ^worker, why} -> exit(why)
+          {:DOWN, ^watch, :process, _, _} -> Process.exit(worker, :kill)
+        end
+      end)
+
+    {tag, monitor}
+  end
+
+  # F-809, `TidyOwed.tla`'s Ends: an agent's end is counted. It starts the owed pass now unless
+  # a pass runs (its answer starts the next) or one waits on the timer.
+  defp tidy_end(state) do
+    state = update_in(state.tidy.ends, &(&1 + 1))
+    if state.tidy.running == nil and state.tidy.timer == nil, do: tidy_owed(state), else: state
+  end
+
+  # Starts the owed pass. A busy store puts it off. A refusal of another kind (a part the app
+  # gave none of, no worktrees root) serves the ends owed, as a failed pass does, and is logged:
+  # trying again would meet the same refusal.
+  defp tidy_owed(state) do
+    case start_tidy(state, :ended, false, state.tidy.cap, nil) do
+      {:ok, state} ->
+        state
+
+      other ->
+        Logger.warning("caf sessions: the owed tidy pass did not start: #{inspect(other)}")
+        tidy_waited(put_in(state.tidy.done, state.tidy.ends))
+    end
+  rescue
+    Store.Busy -> tidy_put_off(state, {:unknown, :store_busy})
+  end
+
+  # A pass answered, or its worker died (`TidyOwed.tla`'s Answers, Fails, Refused and Busy).
+  # A put-off serves nothing and keeps the cursor where it was; any other answer serves the ends
+  # the pass covers. Ends still owed then start a pass at once, unless the answer put it off.
+  defp tidied(state, answer) do
+    %{from: from, covers: covers, before: before} = state.tidy.running
+    if from, do: GenServer.reply(from, answer)
+    state = put_in(state.tidy.running, nil)
+
+    if tidy_put_off?(answer) do
+      state = put_in(state.tidy.after, before)
+      if tidy_owes?(state), do: tidy_put_off(state, answer), else: state
+    else
+      if not match?({:ok, _}, answer),
+        do: Logger.warning("caf sessions: a tidy pass failed: #{inspect(answer)}")
+
+      state = if covers, do: update_in(state.tidy.done, &max(&1, covers)), else: state
+      state = put_in(state.tidy.timer, nil)
+      state = if covers, do: tidy_waited(state), else: state
+      if tidy_owes?(state), do: tidy_owed(state), else: state
+    end
+  end
+
+  defp tidy_owes?(state), do: state.tidy.ends > state.tidy.done
+
+  # A held heavy lease, or a busy store in the pass or in the lease's read.
+  defp tidy_put_off?({:refused, {:heavy, _}}), do: true
+  defp tidy_put_off?({:unknown, {:heavy, _}}), do: true
+  defp tidy_put_off?({:unknown, :store_busy}), do: true
+  defp tidy_put_off?(_), do: false
+
+  # Arms the one timer, unless it is armed; a timer dropped is one `tidy.timer` no longer names,
+  # so its message is ignored. The put-off is logged once, when it begins.
+  defp tidy_put_off(%{tidy: %{timer: nil}} = state, why) do
+    if state.tidy.since == nil,
+      do: Logger.info("caf sessions: the tidy pass is put off: #{inspect(why)}")
+
+    ref = make_ref()
+    Process.send_after(self(), {:tidy_owed, ref}, state.tidy.retry)
+    since = state.tidy.since || System.monotonic_time(:millisecond)
+    put_in(state.tidy, %{state.tidy | timer: ref, since: since})
+  end
+
+  defp tidy_put_off(state, _why), do: state
+
+  # The owed pass has run after a put-off: logged once, with how long it waited.
+  defp tidy_waited(%{tidy: %{since: nil}} = state), do: state
+
+  defp tidy_waited(state) do
+    waited = System.monotonic_time(:millisecond) - state.tidy.since
+    Logger.info("caf sessions: the tidy pass put off ran after #{waited} ms")
+    put_in(state.tidy.since, nil)
   end
 
   # `:ended`: the trees of rows that ended for good. `:all`: every `<root>/<project>/<name>`.
@@ -4977,6 +5112,8 @@ defmodule CodingAgentFramework.Sessions do
         {:tidied, other, []}
     end
   rescue
+    # F-809: a busy store puts the pass off; any other raise is a failure.
+    Store.Busy -> {:tidied, {:unknown, :store_busy}, []}
     e -> {:tidied, {:unknown, {:raised, Exception.message(e)}}, []}
   end
 

@@ -518,7 +518,8 @@ defmodule CodingAgentFramework.Config do
   - `tidy`: when the tidy pass over the worktrees runs (F-689, `Sessions.tidy/2`), `%{at: at, cap:
     n}`: `at` `:asked` (by default: only when the operator asks, `CodingAgentFramework.tidy_worktrees/2`)
     or `:ends` (a pass at each sweep `Ends` asks, at an agent's end and a tree's start), and `cap`
-    the trees one pass reads (20 by default);
+    the trees one pass reads (20 by default); with `:ends`, an optional `retry`, the ms a pass put
+    off by a held heavy lease or a busy store waits before it tries again (60 000 by default);
   - `viewer`: the size every viewer opens at, `{columns, rows}`: the one the tree hands both
     `Sessions` (a viewer's first open) and `Recoveries` (a lost one reopened), so the two never
     draw at different sizes (F-188's new-2). `{200, 50}` by default;
@@ -924,7 +925,11 @@ defmodule CodingAgentFramework.Config do
       not match?(
         %{at: at, cap: n} when at in [:asked, :ends] and is_integer(n) and n > 0,
         Map.get(fields, :tidy, %{at: :asked, cap: 20})
-      ) ->
+      ) or
+          not match?(
+            r when r == nil or (is_integer(r) and r > 0),
+            Map.get(Map.get(fields, :tidy, %{}), :retry)
+          ) ->
         {:refused, {:bad, :tidy}}
 
       not match?(
