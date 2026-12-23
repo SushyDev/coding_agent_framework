@@ -341,8 +341,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
       [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
     ]
 
-    # One read may run 1 s: r1's asks the held Intake, which would answer in 5 s.
-    c = start(rows, intake: intake, read_bound: 1_000)
+    # One read may run 3 s: r1's asks the held Intake, which would answer in 5 s.
+    c = start(rows, intake: intake, read_bound: 3_000)
     [n1, w2] = c.ids
     File.write!(Enum.at(c.paths, 1), took("m-r2"), [:append])
     :ok = :sys.suspend(intake)
@@ -380,8 +380,9 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert Process.alive?(c.mailbox)
     assert %{status: "delivered"} = Table.get(c.mt, w2)
     assert %{status: "queued", via: nil} = Table.get(c.mt, q1)
-    # A cut look asks no pass of its own: the Mailbox is idle, not in a loop of passes.
+    # A cut look asks no pass at once, which would loop: its timer brings the next one.
     idle(c.mailbox)
+    assert is_reference(:sys.get_state(c.mailbox).pass_timer)
   end
 
   test "the pass applies its reads once all have ended, in row order, after a slow first read" do

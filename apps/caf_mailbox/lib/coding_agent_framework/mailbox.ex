@@ -3074,10 +3074,10 @@ defmodule CodingAgentFramework.Mailbox do
       not Agents.running?(srow) or not is_integer(srow.pid) or not is_binary(srow.session_id) ->
         s
 
-      # Its look was cut (F-835): it decides nothing, and asks no pass of its own, so a read that
-      # keeps raising makes no loop of passes. The next cue reads it again.
+      # Its look was cut (F-835): it decides nothing, and the timer's pass reads it again, since
+      # no cue may come. The timer's wait keeps a read that keeps raising from a loop of passes.
       look == :cut ->
-        s
+        pass_later(s)
 
       match?(%{pid: pid, session_id: sid} when pid == srow.pid and sid == srow.session_id, look) ->
         interactive(s, m, srow, look)
