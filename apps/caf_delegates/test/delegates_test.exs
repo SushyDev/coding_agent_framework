@@ -3804,11 +3804,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     sessions = start_supervised!(child)
     launch = ctx.dopts[:launch]
     {claude, gate} = SessionsSetup.gated(ctx, launch[:claude])
-    restart(ctx, sessions: sessions, launch: Keyword.put(launch, :claude, claude))
+    delegates = restart(ctx, sessions: sessions, launch: Keyword.put(launch, :claude, claude))
     ctx = %{ctx | sessions: sessions}
     name = "app-unit-one"
 
-    start = Task.async(fn -> start(ctx, "app", "unit/one") end)
+    # The task has its own process dictionary, so `current/1` there would name the old one.
+    start = Task.async(fn -> start(%{ctx | delegates: delegates}, "app", "unit/one") end)
     assert {:ok, %{deadline: by}} = await(fn -> held_start(sessions, name) end, scaled(20_000))
     [%{id: id, deadline: deadline}] = Table.latest(ctx.dtable, "test")
     assert by < deadline
