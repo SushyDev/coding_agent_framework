@@ -1051,6 +1051,128 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert [_, _] = turn_notices(ctx)
   end
 
+  # F-758 (`TurnKept.tla`): a running delegate's turn was read from its brief's mark to the end of
+  # its transcript at every settle. It is kept while the reader's offset stands. A settle reads a
+  # running row's text twice once it moved: for its turn and for its own turns (`turns_read/4`).
+  test "a running delegate's turn is read again only once its transcript moved", ctx do
+    {path, _id} = running(ctx, "unit/one", 1)
+    assert {:ok, _} = turn_kept(ctx)
+
+    # A `:deadline` of the row's own may settle among the cues.
+    calls = settles(ctx, 3)
+    assert Enum.count(calls, &(&1 == :settle)) >= 3
+    assert Enum.count(calls, &(&1 == :text)) == 0
+
+    # Counted from before the write: a settle between the write and the cue would keep the turn.
+    calls = settles(ctx, 1, fn -> lines(path, [tool_line(2)]) end)
+    assert Enum.count(calls, &(&1 == :text)) > 0
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) == 0
+  end
+
+  # F-758 (`TurnKept.tla`'s KeepUnfolded): a text read while the reader is blind to a rewrite (a
+  # new file at its fold's size) is not of the file the reader folded. It is used, never kept:
+  # a later rewrite after a settle's sizing would leave a kept turn in neither file nor fold.
+  test "a turn read from a file the reader has not folded is not kept", ctx do
+    {path, _id} = running(ctx, "unit/one", 1)
+    assert {:ok, _} = turn_kept(ctx)
+
+    :ok = :sys.suspend(ctx.delegates)
+    lines(path, [tool_line(2)])
+    session = [{"work", Path.basename(path, ".jsonl"), path}]
+    {:ok, %{failed: []}} = Transcripts.read(ctx.dopts[:transcripts], session)
+    # The same size, with other bytes where the reader's fold ends.
+    File.write!(path, String.replace(File.read!(path), ~s("id":"m2"), ~s("id":"m3")))
+    :ok = :sys.resume(ctx.delegates)
+
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) > 0
+    assert Enum.count(settles(ctx, 1), &(&1 == :text)) > 0
+  end
+
+  # Not a gate: `mix test --only measure test/delegates_interactive_test.exs`. One settle with
+  # @measured running rows, each with a transcript of about 1 MB after its brief.
+  @measured 12
+  @tag :measure
+  @tag timeout: 1_800_000
+  test "one settle with running rows", ctx do
+    ctx = restart_with(ctx, put_in(ctx.dopts, [:projects, "app", :cap], @measured))
+
+    for n <- 1..@measured, do: running(ctx, "unit/m#{n}", 2000)
+
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates, 600_000)
+
+    # Each settle twice, at the same load: as built, and with nothing kept, as before F-758.
+    runs =
+      for keep <- [true, false], _ <- 1..5 do
+        if not keep, do: :sys.replace_state(ctx.delegates, &%{&1 | own: %{}})
+        {us, calls} = :timer.tc(fn -> settles(ctx, 1) end)
+        bytes = for {:bytes, n} <- calls, reduce: 0, do: (sum -> sum + n)
+        {keep, div(us, 1000), Enum.count(calls, &(&1 == :text)), bytes}
+      end
+
+    %{load: load} = read_load!()
+
+    for {keep, label} <- [{true, "kept"}, {false, "nothing kept"}] do
+      IO.puts(
+        "F-758 measure at load #{load}, one settle with #{@measured} running rows, #{label}: " <>
+          Enum.map_join(for({^keep, ms, texts, bytes} <- runs, do: {ms, texts, bytes}), ", ", fn
+            {ms, texts, bytes} -> "#{ms} ms (#{texts} texts, #{bytes} bytes)"
+          end)
+      )
+    end
+  end
+
+  # A running interactive delegate on `branch`: its brief's line and `tools` tool calls in its
+  # transcript, no reply, its process alive.
+  defp running(ctx, branch, tools) do
+    before = length(ScreenStandIn.prompts(ctx.dir))
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", branch, "opus", "Look.",
+               interactive: true
+             )
+
+    await(fn -> if length(ScreenStandIn.prompts(ctx.dir)) > before, do: {:ok, 1} end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user("Look.\n\n[delivery #{u}]") | Enum.map(1..tools, &tool_line/1)])
+    {path, id}
+  end
+
+  defp tool_line(n) do
+    input = %{"command" => "mix test #{String.duplicate("x", 400)}"}
+    tool = %{"type" => "tool_use", "id" => "t#{n}", "name" => "Bash", "input" => input}
+    %{"type" => "assistant", "message" => %{"id" => "m#{n}", "content" => [tool]}}
+  end
+
+  # Cues until the one running delegate's turn is kept (F-758), whichever settle read it.
+  defp turn_kept(ctx) do
+    await(fn ->
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+      own = Map.values(:sys.get_state(ctx.delegates, 600_000).own)
+      keys = Enum.flat_map(own, &Map.keys/1)
+      if Enum.any?(keys, &match?({:turn, _}, &1)), do: {:ok, keys}
+    end)
+  end
+
+  # `n` settles, one cue each, and the calls of `settle/1` and `Transcripts.text/5` made since
+  # just before `change`.
+  defp settles(ctx, n, change \\ fn -> :ok end) do
+    :erlang.trace_pattern({CodingAgentFramework.Delegates, :settle, 1}, true, [:local])
+    :erlang.trace_pattern({Transcripts, :text, 5}, [{:_, [], [{:return_trace}]}], [:local])
+    :erlang.trace(ctx.delegates, true, [:call])
+    change.()
+
+    for _ <- 1..n do
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+      :sys.get_state(ctx.delegates, 600_000)
+    end
+
+    :erlang.trace(ctx.delegates, false, [:call])
+    :erlang.trace_pattern({:_, :_, :_}, false, [:local])
+    traced(ctx.delegates, [])
+  end
+
   # Reply.tla's orders (F-257): a parent's message handed to the waiter is answered once, by the
   # reply of the turn it went into, under its key, and that turn is never told as its own.
   # Into a turn of its own still running, the message is queued into that turn.
@@ -2253,8 +2375,17 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   defp traced(pid, acc) do
     receive do
-      {:trace, ^pid, :call, {_, :settle, _}} -> traced(pid, [:settle | acc])
-      {:trace, ^pid, :call, {_, :text, _}} -> traced(pid, [:text | acc])
+      {:trace, ^pid, :call, {_, :settle, _}} ->
+        traced(pid, [:settle | acc])
+
+      {:trace, ^pid, :call, {_, :text, _}} ->
+        traced(pid, [:text | acc])
+
+      {:trace, ^pid, :return_from, {_, :text, _}, {:ok, %{bytes: b}}} ->
+        traced(pid, [{:bytes, byte_size(b)} | acc])
+
+      {:trace, ^pid, :return_from, {_, :text, _}, _} ->
+        traced(pid, acc)
     after
       0 -> acc
     end

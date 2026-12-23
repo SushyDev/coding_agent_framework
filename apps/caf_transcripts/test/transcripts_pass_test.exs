@@ -41,10 +41,13 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
 
     sh = wrap(dir, "sh", "printf 'run\\n' >> #{runs}\nexec #{program!(:sh)} \"$@\"\n")
 
+    # An armed `swap` file replaces the next file tail reads, just before it reads it: a file
+    # rewritten between its sizing and its read.
     tail =
       wrap(dir, "tail", """
       for a; do f="$a"; done
       printf '%s\\n' "$f" >> #{reads}
+      if [ -f #{dir}/swap ]; then mv #{dir}/swap "$f"; fi
       exec #{program!(:tail)} "$@"
       """)
 
@@ -147,6 +150,64 @@ defmodule CodingAgentFramework.TranscriptsPassTest do
     {:ok, s2} = Transcripts.session(ctx.t, "work", "s2")
     assert s2.files["g1"].problem == "rewritten"
     assert {%{failed: []}, ["run", "run"], []} = pass(ctx)
+  end
+
+  # F-758 (`TurnKept.tla`'s NoRewrites): a file rewritten after its sizing, back to the size its
+  # fold read to, is folded anew at the same offset. Only the count of rewrites moves.
+  test "a rewrite folded to the same offset moves the reader's count", ctx do
+    file = Path.join(ctx.dir, "s6.jsonl")
+    assert {:ok, %{offset: at, rewrites: 0}} = Transcripts.reached(ctx.t, "work", "s6")
+    File.write!(file, prompt("p6b"), [:append])
+    swap = Path.join(ctx.dir, "swap")
+    # The same size as the first line, with other bytes in the fold's seam.
+    File.write!(swap, prompt("q6"))
+    assert byte_size(prompt("q6")) == at
+
+    {%{failed: []}, _runs, _reads} = pass(ctx)
+    refute File.exists?(swap)
+    assert {:ok, %{offset: ^at, rewrites: 1}} = Transcripts.reached(ctx.t, "work", "s6")
+    assert {:ok, ^at} = Transcripts.offset(ctx.t, "work", "s6")
+  end
+
+  # F-758: a text says whether it is of the file the reader folded, by the fold's seam.
+  test "a text of a file rewritten at its fold's size is not folded", ctx do
+    assert {:ok, %{bytes: bytes, from: 0, folded: true}} =
+             Transcripts.text(ctx.t, "work", "s8", 0)
+
+    assert bytes == prompt("p8")
+    # From inside the seam: the 10 bytes asked for, and the seam read before them.
+    assert {:ok, %{bytes: last, folded: true}} =
+             Transcripts.text(ctx.t, "work", "s8", {:last, 10})
+
+    assert last == binary_part(bytes, byte_size(bytes) - 10, 10)
+    File.write!(Path.join(ctx.dir, "s8.jsonl"), prompt("q8"))
+    assert {:ok, %{bytes: bytes, folded: false}} = Transcripts.text(ctx.t, "work", "s8", 0)
+    assert bytes == prompt("q8")
+
+    # A fold at offset 0 has no seam: a text of its file, grown since, is never folded.
+    empty = Path.join(ctx.dir, "s9.jsonl")
+    File.write!(empty, "")
+    {%{failed: []}, _runs, _reads} = pass(ctx)
+    assert {:ok, 0} = Transcripts.offset(ctx.t, "work", "s9")
+    File.write!(empty, prompt("p9b"))
+    assert {:ok, %{bytes: bytes, folded: false}} = Transcripts.text(ctx.t, "work", "s9", 0)
+    assert bytes == prompt("p9b")
+  end
+
+  # F-758: a call the reader takes after its caller's deadline reads nothing.
+  test "a call past its caller's deadline is not run", ctx do
+    File.write!(Path.join(ctx.dir, "s7.jsonl"), prompt("p7b"), [:append])
+    :ok = :sys.suspend(ctx.t)
+    late = Task.async(fn -> Transcripts.read(ctx.t, :known, timeout: 50) end)
+    assert {:unknown, {:timeout, 50}} = Task.await(late)
+    :ok = :sys.resume(ctx.t)
+
+    # The reader took the late call before this one, and ran no shell for it.
+    assert {:ok, %{}} = Transcripts.rows(ctx.t, "work")
+    assert {[], []} = {logged(ctx.runs), logged(ctx.reads)}
+
+    # The next call in time reads the file.
+    assert {%{failed: []}, _runs, [_]} = pass(ctx)
   end
 
   test "a file that cannot be sized is named in failed, never passed over", ctx do

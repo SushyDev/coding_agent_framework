@@ -797,9 +797,10 @@ defmodule CodingAgentFramework.Delegates do
           # The turns of a delegate's own told to its parent: row id to their keys. Mailbox
           # holds the keys; this only spares it a repeat at each cue.
           turns: %{},
-          # An interactive delegate's turns from its report's turn, as last read (F-261, F-257):
-          # row id to {its transcript reader's offset then, the turns}, read again once that
-          # moves.
+          # An interactive delegate's reads of its transcript, as last read (F-261, F-257,
+          # F-758): row id to `:turns` (its turns from its report's turn) and `{:turn, uuid}`
+          # (the turn `uuid` began), each `{stamp, value}`, read again once the stamp moves
+          # (`kept/4`).
           own: %{},
           # The messages an interactive delegate's turns answered, Mailbox settled: row id to
           # their uuids. Mailbox holds the keys, as for `turns`.
@@ -1814,8 +1815,11 @@ defmodule CodingAgentFramework.Delegates do
       left when left > 0 ->
         case read.(left) do
           {:unknown, {:timeout, ms}} when is_integer(ms) ->
-            Logger.warning("Delegates: its read #{step} ran out of the #{left} ms it was given")
-            {:unknown, {:timeout, step}}
+            ran_out(step, left)
+
+          # F-758: a reader that took the call past its deadline answers `:late`, unread.
+          {:unknown, :late} ->
+            ran_out(step, left)
 
           answer ->
             answer
@@ -1824,6 +1828,11 @@ defmodule CodingAgentFramework.Delegates do
       _none ->
         {:unknown, {:timeout, step}}
     end
+  end
+
+  defp ran_out(step, left) do
+    Logger.warning("Delegates: its read #{step} ran out of the #{left} ms it was given")
+    {:unknown, {:timeout, step}}
   end
 
   # Limit.tla's StartAtReset (F-196): a waiting start, at its deadline (the reset plus the
@@ -2518,33 +2527,24 @@ defmodule CodingAgentFramework.Delegates do
   # read; between, that read's turns stand. A turn written after the reader's last read is
   # read once the reader takes it, at its next read of the file.
   defp turns_read(s, row, agent, uuid) do
-    at =
-      case bounded(
-             s,
-             :transcript_offset,
-             &Transcripts.offset(s.transcripts, agent.account, agent.session_id, timeout: &1)
-           ) do
-        {:ok, offset} -> offset
-        _unread -> nil
-      end
+    stamp = stamp(s, agent)
 
-    case Map.get(s.own, row.id) do
-      {^at, turns} when is_integer(at) ->
+    case kept(s, row, :turns, stamp) do
+      {:ok, turns} ->
         {:ok, turns, s}
 
-      _ ->
-        {turn, s} = turn_of(s, agent, uuid)
+      :none ->
+        {turn, s} = turn_of(s, row, agent, uuid)
 
         with {:ok, {:ok, %{} = chain}} <- turn,
-             {:ok, bytes} <- report_turn(s, agent, uuid) do
+             {:ok, bytes, folded} <- report_turn(s, agent, uuid) do
           # F-673 (`Watchdog.tla`'s NothingOnOpenTurn): a turn of the chain that ended with
           # work open is progress, which the parent pulls, so it is never told as a turn of
           # its own, and no read waits on it.
           progress = for %{uuid: u} when is_binary(u) <- chain.progress, do: u
           own = &if(&1.uuid in progress, do: %{&1 | own: false}, else: &1)
           turns = {Enum.map(Fold.turns(bytes, &Waiter.marks/1), own), chain.at}
-          s = if is_integer(at), do: put_in(s.own[row.id], {at, turns}), else: s
-          {:ok, turns, s}
+          {:ok, turns, keep(s, row, :turns, if(folded, do: stamp), turns)}
         else
           _unread -> {:unread, s}
         end
@@ -2614,13 +2614,13 @@ defmodule CodingAgentFramework.Delegates do
   # The transcript from the report's turn's marked line, which `turn_of/3` found.
   defp report_turn(s, agent, uuid) do
     with at when is_integer(at) <- Map.get(s.marks, {agent.session_id, uuid}),
-         {:ok, %{bytes: bytes}} <-
+         {:ok, %{bytes: bytes} = text} <-
            bounded(
              s,
              :transcript_text,
              &Transcripts.text(s.transcripts, agent.account, agent.session_id, at, timeout: &1)
            ),
-         do: {:ok, bytes}
+         do: {:ok, bytes, text[:folded] == true}
   end
 
   # `s` is the read's own state, which a transcript read may have changed (its marks, F-222).
@@ -2655,11 +2655,11 @@ defmodule CodingAgentFramework.Delegates do
   # last reply, which a person's later turn gives. Its process gone with no such reply, it is
   # resumed once, as a headless one is. A read that fails decides nothing.
   defp settle_interactive(s, row, agent) do
-    {brief, s} = turn_of(s, agent, row.brief_uuid)
+    {brief, s} = turn_of(s, row, agent, row.brief_uuid)
 
     {turn, s} =
       if row.resume_uuid && match?({:ok, _}, brief),
-        do: turn_of(s, agent, row.resume_uuid),
+        do: turn_of(s, row, agent, row.resume_uuid),
         else: {brief, s}
 
     with {:ok, brief} <- brief,
@@ -2803,51 +2803,107 @@ defmodule CodingAgentFramework.Delegates do
   # What the transcript holds of the turn the row `uuid` began (`Transcripts.Fold.reply_to/2`),
   # read from its marked line once that is found (F-137's new-4): the transcript is read from
   # byte 0 only until then. A mark no longer at its offset (a file rewritten) is looked for again.
-  defp turn_of(s, %{session_id: sid} = agent, uuid) when is_binary(sid) do
-    key = {sid, uuid}
-    from = Map.get(s.marks, key, 0)
-
-    case turn_from(s, agent, uuid, from) do
-      {:ok, :absent} when from > 0 -> turn_of(%{s | marks: Map.delete(s.marks, key)}, agent, uuid)
-      {:ok, turn, at} -> {{:ok, turn}, put_in(s.marks[key], at)}
-      other -> {other, s}
-    end
-  end
-
-  defp turn_of(s, _agent, _uuid), do: {{:unread, :no_session}, s}
-
-  defp turn_from(s, agent, uuid, from) do
-    t = s.transcripts
-    sid = agent.session_id
-
+  # F-758 (`model/tla/TurnKept.tla`): each call has the reader read the file first, which reads
+  # nothing while its sizes stand (F-743). A turn found is kept for the row with the account
+  # and the reader's offset after that read; while both stand, the reader took no new line, and
+  # the kept turn, a fold of the same bytes, is answered with no text read.
+  defp turn_of(s, row, %{session_id: sid} = agent, uuid) when is_binary(sid) do
     with {:ok, dir} <- Accounts.config_dir(s.accounts, agent.account),
          {:ok, path} <- Transcripts.path(dir, agent.cwd, sid),
          {:ok, %{failed: []}} <-
            bounded(
              s,
              :transcript_read,
-             &Transcripts.read(t, [{agent.account, sid, path}], timeout: &1)
-           ),
-         {:ok, %{bytes: bytes, from: start}} <-
-           bounded(
-             s,
-             :transcript_text,
-             &Transcripts.text(t, agent.account, sid, from, timeout: &1)
+             &Transcripts.read(s.transcripts, [{agent.account, sid, path}], timeout: &1)
            ) do
-      mark = Waiter.mark(uuid)
+      stamp = stamp(s, agent)
 
-      case Fold.marked_at(bytes, mark) do
-        nil ->
-          {:ok, :absent}
-
-        at ->
-          {:ok, Fold.reply_to(binary_part(bytes, at, byte_size(bytes) - at), mark), start + at}
+      case kept(s, row, {:turn, uuid}, stamp) do
+        {:ok, turn} -> {{:ok, turn}, s}
+        :none -> turn_at(s, row, agent, uuid, stamp)
       end
     else
-      {:refused, :no_file} -> {:ok, :absent}
-      other -> {:unread, other}
+      other -> {{:unread, other}, s}
     end
   end
+
+  defp turn_of(s, _row, _agent, _uuid), do: {{:unread, :no_session}, s}
+
+  defp turn_at(s, row, agent, uuid, stamp) do
+    key = {agent.session_id, uuid}
+    from = Map.get(s.marks, key, 0)
+
+    case turn_from(s, agent, uuid, from) do
+      {:ok, :absent} when from > 0 ->
+        turn_at(%{s | marks: Map.delete(s.marks, key)}, row, agent, uuid, stamp)
+
+      {:ok, turn, at, folded} ->
+        s = put_in(s.marks[key], at)
+        {{:ok, turn}, keep(s, row, {:turn, uuid}, if(folded, do: stamp), turn)}
+
+      other ->
+        {other, s}
+    end
+  end
+
+  defp turn_from(s, agent, uuid, from) do
+    sid = agent.session_id
+    text = &Transcripts.text(s.transcripts, agent.account, sid, from, timeout: &1)
+
+    case bounded(s, :transcript_text, text) do
+      {:ok, %{bytes: bytes, from: start} = text} ->
+        mark = Waiter.mark(uuid)
+
+        case Fold.marked_at(bytes, mark) do
+          nil ->
+            {:ok, :absent}
+
+          at ->
+            turn = Fold.reply_to(binary_part(bytes, at, byte_size(bytes) - at), mark)
+            {:ok, turn, start + at, text[:folded] == true}
+        end
+
+      {:refused, :no_file} ->
+        {:ok, :absent}
+
+      other ->
+        {:unread, other}
+    end
+  end
+
+  # What a kept read stands on (`TurnKept.tla`): the agent's account, and its transcript
+  # reader's offset and the rewrites it found, read with no file read; nil when not read, which
+  # keeps nothing. A move changes the account; a file the reader folded anew moves the count.
+  defp stamp(s, agent) do
+    reached = &Transcripts.reached(s.transcripts, agent.account, agent.session_id, timeout: &1)
+
+    case bounded(s, :transcript_offset, reached) do
+      {:ok, at} -> {agent.account, at}
+      _unread -> nil
+    end
+  end
+
+  # F-261, F-758: a read kept for `row` under `key` (`own`), answered while its stamp stands.
+  defp kept(_s, _row, _key, nil), do: :none
+
+  defp kept(s, %{id: id}, key, stamp) do
+    case s.own do
+      %{^id => %{^key => {^stamp, value}}} -> {:ok, value}
+      _ -> :none
+    end
+  end
+
+  # F-758 (`TurnKept.tla`'s KeepUnfolded): a read with no stamp, or of a text the reader has
+  # not folded (`Transcripts.text/5`'s `folded`), is used once and drops what was kept.
+  defp keep(s, %{id: id}, key, nil, _value),
+    do: %{s | own: Map.update(s.own, id, %{}, &Map.delete(&1, key))}
+
+  defp keep(s, row, key, stamp, value),
+    do: %{
+      s
+      | own:
+          Map.update(s.own, row.id, %{key => {stamp, value}}, &Map.put(&1, key, {stamp, value}))
+    }
 
   # The session file of its process reads its turn ended (`Sessions.Turn.interactive/3`).
   defp turn_ended?(s, agent), do: interactive_turn(s, agent) == {:ok, true}
@@ -4055,8 +4111,8 @@ defmodule CodingAgentFramework.Delegates do
     do: %{why: "moving", next: "a move of it is under way: end it once the move ends"}
 
   defp no_replies(s, row, agent, closed) do
-    with true <- no_reply(s, agent, row.brief_uuid, closed) do
-      row.resume_uuid == nil or no_reply(s, agent, row.resume_uuid, closed)
+    with true <- no_reply(s, row, agent, row.brief_uuid, closed) do
+      row.resume_uuid == nil or no_reply(s, row, agent, row.resume_uuid, closed)
     end
   end
 
@@ -4072,8 +4128,8 @@ defmodule CodingAgentFramework.Delegates do
   # screen's turn needs only no reply. A chain whose work ended in a turn outside it holds
   # progress only, and no turn of it will end to give a report (F-622). A turn whose line the
   # transcript lacks, or a transcript not read, is `{:unread, reason}`.
-  defp no_reply(s, agent, uuid, closed) do
-    case turn_of(s, agent, uuid) do
+  defp no_reply(s, row, agent, uuid, closed) do
+    case turn_of(s, row, agent, uuid) do
       {{:ok, {:ok, %{ended_outside: true}}}, _s} -> true
       {{:ok, {:ok, %{reply: nil, closed: true}}}, _s} -> true
       {{:ok, {:ok, %{reply: nil}}}, _s} -> not closed

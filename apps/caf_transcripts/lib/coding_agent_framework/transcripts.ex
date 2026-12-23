@@ -58,6 +58,11 @@ defmodule CodingAgentFramework.Transcripts do
   `notify` gets a cue with the account's topic and the row ids, never the data, as `Registry`'s
   does: `%{topic: "transcripts:<host>:<account>", ids: ids}`.
 
+  **A call carries its caller's deadline** (F-758): its `timeout:` from when it was sent. A
+  call the reader takes once that has passed answers `{:unknown, :late}` and reads nothing, so
+  a caller that gave up adds no read to the queue that held it. The deadline is this node's
+  monotonic time, which is right because the reader's offsets are this node's too (`offset/4`).
+
   **Turn costs** (F-487): each read writes the cost rows of the turns it read
   (`CodingAgentFramework.TurnCosts`) in the transaction that saves the folds, so a restart
   neither loses nor doubles a turn (`model/tla/TurnCost.tla`), and cues
@@ -243,14 +248,18 @@ defmodule CodingAgentFramework.Transcripts do
     do: call(transcripts, {:contains, {account, session_id}, mark, text, offset}, opts)
 
   @doc """
-  The account's session's transcript from byte `from`, as it is now: `{:ok, %{bytes: bytes, from: from}}`.
+  The account's session's transcript from byte `from`, as it is now: `{:ok, %{bytes: bytes, from:
+  from, folded: boolean}}`. `folded` is true when the file holds the fold's last bytes (its seam)
+  where the reader's offset ends them: the text is of the file the reader folded, so a caller may
+  keep what it found while `reached/4` stands (F-758). The host reads from the seam, at most
+  64 bytes before `from`; a `from` past the offset, or a fold at offset 0, is never `folded`.
   With `{:last, n}` in place of `from`, from `n` bytes before the offset read so far. It changes
   no row; `{:refused, :unknown_session}` for one never read, `{:refused, :no_file}`. Option
   `:max` (bytes): the host reads at most that many, so a long transcript does not move whole;
   without it the read runs to the end.
 
       Transcripts.text(transcripts, "work", "s1", 0)
-      #=> {:ok, %{bytes: "{\\"type\\":\\"user\\",…}\\n", from: 0}}
+      #=> {:ok, %{bytes: "{\\"type\\":\\"user\\",…}\\n", from: 0, folded: true}}
   """
   @spec text(
           GenServer.server(),
@@ -281,10 +290,25 @@ defmodule CodingAgentFramework.Transcripts do
   """
   @spec offset(GenServer.server(), String.t(), String.t(), keyword) ::
           {:ok, non_neg_integer} | {:refused, term}
-  def offset(transcripts, account, session_id, _opts \\ []) do
+  def offset(transcripts, account, session_id, opts \\ []) do
+    with {:ok, %{offset: offset}} <- reached(transcripts, account, session_id, opts),
+         do: {:ok, offset}
+  end
+
+  @doc """
+  `offset/4` with the rewrites the reader has found in the file (F-758, `TurnKept.tla`): what a
+  caller keeps a read of the transcript with. A read can find a file rewritten back to the
+  offset its fold read to, and fold the new file to that same offset; only the count moves.
+
+      Transcripts.reached(transcripts, "work", "s1")
+      #=> {:ok, %{offset: 812, rewrites: 0}}
+  """
+  @spec reached(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, %{offset: non_neg_integer, rewrites: non_neg_integer}} | {:refused, term}
+  def reached(transcripts, account, session_id, _opts \\ []) do
     with {:ok, table} <- offsets(transcripts) do
       case :ets.lookup(table, {account, session_id}) do
-        [{_key, offset}] -> {:ok, offset}
+        [{_key, offset, rewrites}] -> {:ok, %{offset: offset, rewrites: rewrites}}
         [] -> {:refused, :unknown_session}
       end
     end
@@ -577,14 +601,10 @@ defmodule CodingAgentFramework.Transcripts do
   defp encode_cursor(cursor),
     do: cursor |> :erlang.term_to_binary() |> Base.url_encode64(padding: false)
 
-  defp call(transcripts, request, opts),
-    do:
-      Reader.call(
-        transcripts,
-        request,
-        Keyword.get(opts, :timeout, 6 * @timeout),
-        :no_transcripts
-      )
+  defp call(transcripts, request, opts) do
+    timeout = Keyword.get(opts, :timeout, 6 * @timeout)
+    Reader.call(transcripts, {:by, now() + timeout, request}, timeout, :no_transcripts)
+  end
 
   @impl true
   def init(opts) do
@@ -596,7 +616,7 @@ defmodule CodingAgentFramework.Transcripts do
       # Protected: only this process writes it, any process reads it. No heir, so it ends
       # with this process, and no caller trusts an offset a reader that died left behind.
       offsets = :ets.new(@offsets, [:set, :protected, read_concurrency: true])
-      true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset}))
+      true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset, s.rewrites}))
       # Each `conversation/3` caller keeps the app's widget rules' answers and the calls'
       # inputs here (F-478, `Shows`). The tables end with this process, as the offsets do.
       shows = Shows.tables()
@@ -627,8 +647,12 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   @impl true
-  def handle_call(request, from, state),
-    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+  # F-758: a call taken past its caller's deadline is not run; its caller has its timeout.
+  def handle_call({:by, deadline, request}, from, state) do
+    if now() >= deadline,
+      do: {:reply, {:unknown, :late}, state},
+      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+  end
 
   defp handle_request({:read, sessions}, _from, state) do
     {reply, state} = read_now(state, sessions)
@@ -667,18 +691,33 @@ defmodule CodingAgentFramework.Transcripts do
     {:reply, reply, state}
   end
 
+  # F-758 (`TurnKept.tla`'s KeepUnfolded): read from the fold's seam too, at most its 64 bytes
+  # more, so the answer says whether the text is of the file the reader folded. Past the
+  # offset no seam is read: that would move every byte between them.
   defp handle_request({:text, key, from, max}, _from, state) do
     reply =
       with %{path: path, fold: fold} <- state.folds[key] || {:refused, :unknown_session},
            at = with({:last, n} <- from, do: max(fold.offset - n, 0)),
-           {:ok, bytes} <- tail(state, path, at, max) do
-        {:ok, %{bytes: bytes, from: at}}
+           start = if(at > fold.offset, do: at, else: min(at, Fold.read_from(fold))),
+           {:ok, read} <- tail(state, path, start, max && max + at - start) do
+        skip = min(at - start, byte_size(read))
+        bytes = binary_part(read, skip, byte_size(read) - skip)
+        {:ok, %{bytes: bytes, from: at, folded: folded?(read, start, fold)}}
       else
         :no_file -> {:refused, :no_file}
         other -> other
       end
 
     {:reply, reply, state}
+  end
+
+  # The fold's seam is in `read`, read from byte `start`, where the fold's offset ends it. A
+  # fold at 0 has no seam to show it, and the reader counts no rewrite there: never folded.
+  defp folded?(read, start, fold) do
+    {at, size} = {Fold.read_from(fold) - start, byte_size(fold.seam)}
+
+    fold.offset > 0 and at >= 0 and byte_size(read) >= at + size and
+      binary_part(read, at, size) == fold.seam
   end
 
   @impl true
@@ -1193,9 +1232,10 @@ defmodule CodingAgentFramework.Transcripts do
 
     Reader.cue(state.notify, "turn_costs:#{host}", %{ids: turn_ids, first: false})
 
-    # Each session that changed, its offset for `offset/4`, written before the read answers.
+    # Each session that changed, its offset and rewrites for `reached/4`, written before the read answers.
     changed = for {account, put} <- puts, {sid, _} <- put, uniq: true, do: {account, sid}
-    true = :ets.insert(state.offsets, for(key <- changed, do: {key, folds[key].fold.offset}))
+    reached = for key <- changed, do: {key, folds[key].fold.offset, folds[key].rewrites}
+    true = :ets.insert(state.offsets, reached)
 
     ids = Enum.flat_map(results, & &1.ids)
     {{:ok, %{ids: ids, failed: Enum.reverse(failed)}}, %{state | folds: folds}}
