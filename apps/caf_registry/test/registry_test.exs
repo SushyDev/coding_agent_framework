@@ -139,6 +139,24 @@ defmodule CodingAgentFramework.RegistryTest do
       end
     end
 
+    # F-850: sh's own `read` takes each file's bytes, as `cat` gave them before.
+    test "files over several lines, with no last newline, a backslash, empty or unreadable" do
+      dir = TestHost.test_dir()
+      reg = start(dir)
+      put(dir, "1.json", "{\n  \"pid\": 1,\n  \"sessionId\": \"s1\",\n  \"name\": \"one\"\n}\n\n")
+      put(dir, "2.json", ~S({"pid":2,"sessionId":"s2","name":"a\\b \"c\" é"}))
+      put(dir, "3.json", "")
+      put(dir, "4.json", ~S({"pid":4,"sessionId":"s4"}))
+      File.chmod!(Path.join(dir, "sessions/4.json"), 0o000)
+
+      assert {:ok, %{files: 4, problems: 2}} = Registry.read(reg)
+      files = by_file(reg)
+      assert %{name: "one", session_id: "s1", problem: nil} = files["1.json"]
+      assert %{name: ~S(a\b "c" é), problem: nil} = files["2.json"]
+      assert %{problem: "not_json"} = files["3.json"]
+      assert %{problem: "unreadable"} = files["4.json"]
+    end
+
     test "a half-written file keeps the last good data and names the problem; a gone file is deleted" do
       dir = TestHost.test_dir()
       reg = start(dir)
@@ -214,12 +232,13 @@ defmodule CodingAgentFramework.RegistryTest do
       session = fn status -> %{pid: me, sessionId: "s", procStart: lstart(me), status: status} end
       File.mkdir_p!(Path.join(dir, "sessions"))
       put(dir, "1.json", JSON.encode!(session.("busy")))
-      # A loaded read: each file's bytes are taken at once, and the read ends 300 ms later.
-      slow = Path.join(dir, "slow-cat")
-      [sh, cat, sleep] = Enum.map([:sh, :cat, :sleep], &TestHost.program!/1)
-      File.write!(slow, "#!#{sh}\n#{cat} \"$@\"; s=$?; #{sleep} 0.3; exit $s\n")
+      # A loaded read: the files are taken at once, and its `ps` ends 300 ms later. The shell
+      # starts no program to read a file (F-850), so `ps` is what can be slowed.
+      slow = Path.join(dir, "slow-ps")
+      [sh, ps, sleep] = Enum.map([:sh, :ps, :sleep], &TestHost.program!/1)
+      File.write!(slow, "#!#{sh}\n#{ps} \"$@\"; s=$?; #{sleep} 0.3; exit $s\n")
       File.chmod!(slow, 0o755)
-      programs = TestHost.programs(TestHost.host(), %{cat: slow})
+      programs = TestHost.programs(TestHost.host(), %{ps: slow})
 
       reg = start(dir, programs: programs, interval: 60_000, follow: 200)
       assert_receive {:cue, %{topic: "registry:test:a", ids: [id]}}

@@ -79,13 +79,17 @@ defmodule CodingAgentFramework.Registry do
   @line "\0caf-line\0"
   @line_keys [:line_effort, :line_model, :line_digest, :line_at]
   # Per account, a marker, then one listing and every file's bytes, each after a marker no JSON
-  # text holds (a raw NUL). `$1` is the host's cat, by its path from `Programs`, so nothing is
-  # looked up through PATH; the rest are the accounts' config directories, in order. After a
+  # text holds (a raw NUL). The arguments are the accounts' config directories, in order. After a
   # file's bytes, the status line reading of the session it names (F-347), when there is one:
   # its id is cut out of the bytes by sh alone, as the status line's command cuts it, and only
   # an id of letters, digits and dashes names a file, so no text in a file names a path.
+  # sh's own `read` takes every file, so a read starts no process per file (F-850): a session
+  # file's bytes with their trailing newlines cut, as `$(cat …)` gave them, and a status line
+  # reading's as they are. A file that cannot be opened fails its redirection alone: `if !` is
+  # not used for it, since bash then takes neither branch.
   @read ~S"""
-  c="$1"; shift
+  n='
+  '
   for a in "$@"; do
     printf '\0caf-account\0'
     d="$a/sessions"
@@ -94,7 +98,10 @@ defmodule CodingAgentFramework.Registry do
     for f in "$d"/*.json; do
       [ -f "$f" ] || continue
       printf '\0caf-file\0%s\0' "${f##*/}"
-      if ! t=$("$c" -- "$f" 2>/dev/null); then printf '\0caf-unreadable'; continue; fi
+      t= l=
+      { while IFS= read -r l; do t=$t$l$n; done; t=$t$l; } 2>/dev/null <"$f" ||
+        { printf '\0caf-unreadable'; continue; }
+      while :; do case $t in *"$n") t=${t%"$n"} ;; *) break ;; esac; done
       printf '%s' "$t"
       case "$t" in *'"sessionId"'*) ;; *) continue ;; esac
       i=${t#*'"sessionId"'}; i=${i#*'"'}; i=${i%%'"'*}
@@ -102,19 +109,21 @@ defmodule CodingAgentFramework.Registry do
       s="$a/framework/status/$i.json"
       [ -f "$s" ] || continue
       printf '\0caf-line\0'
-      "$c" -- "$s" 2>/dev/null
+      l=
+      { while IFS= read -r l; do printf '%s\n' "$l"; done; printf '%s' "$l"; } 2>/dev/null <"$s"
     done
   done
   """
 
   @doc """
-  Starts a `Registry`. Options: `programs:` (the host's `Programs`, naming its sh, env, ps and
-  cat), `accounts:` (each account's name to its config directory on the host), `db:` (this
-  instance's SQLite path), and optionally `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `timeout:` (ms per
-  shell run, default 10 s), `interval:` (ms between reads; without it, reads happen only on
-  `read/2`), `follow:` (ms to the next read while a turn is in flight, default 1 s; only with an
-  interval) and `proc:` (the directory read for a start in clock ticks, default `"/proc"`; a
-  test names one of its own). It fails to start with `{:no_program, names}` when a program is missing.
+  Starts a `Registry`. Options: `programs:` (the host's `Programs`, naming its sh, env and
+  ps), `accounts:` (each account's name to its config directory on the host), `db:` (this
+  instance's SQLite path), and optionally `notify:` (a function of one cue), `read_mark:`
+  (`Reader.mark/3`), `timeout:` (ms per shell run, default 10 s), `interval:` (ms between
+  reads; without it, reads happen only on `read/2`), `follow:` (ms to the next read while a
+  turn is in flight, default 1 s; only with an interval) and `proc:` (the directory read for a
+  start in clock ticks, default `"/proc"`; a test names one of its own). It fails to start with
+  `{:no_program, names}` when a program is missing.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -140,7 +149,7 @@ defmodule CodingAgentFramework.Registry do
 
   @doc """
   The Claude Code processes that may run by the session files of config directories `dirs`, read
-  once as a read of a `Registry` reads them, with `programs`' sh, cat, env and ps, and nothing
+  once as a read of a `Registry` reads them, with `programs`' sh, env and ps, and nothing
   written (F-177): for a caller that holds no `Registry` of those directories, such as
   `bin/caf-import`. Each pid is checked by its start time (`Holder.Process.liveness/3`), never by
   its name. Answers `{:ok, %{live: pids, unknown: pids}}`: `unknown` holds a pid `ps` lists
@@ -156,7 +165,7 @@ defmodule CodingAgentFramework.Registry do
   def running(%Programs{host: host} = programs, dirs, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, @timeout)
 
-    with {:ok, paths} <- Programs.take(programs, [:sh, :env, :ps, :cat]),
+    with {:ok, paths} <- Programs.take(programs, [:sh, :env, :ps]),
          {:ok, by_dir} <- read_files(host, paths, dirs, timeout) do
       procs =
         for files <- by_dir, {file, {bytes, _line}} <- files, uniq: true, do: proc(file, bytes)
@@ -221,7 +230,7 @@ defmodule CodingAgentFramework.Registry do
     %Programs{host: host} = programs = Keyword.fetch!(opts, :programs)
     accounts = opts |> Keyword.fetch!(:accounts) |> Enum.sort()
 
-    with {:ok, paths} <- Programs.take(programs, [:sh, :env, :ps, :cat]),
+    with {:ok, paths} <- Programs.take(programs, [:sh, :env, :ps]),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       cache =
         for {account, _} <- accounts,
@@ -310,7 +319,7 @@ defmodule CodingAgentFramework.Registry do
 
   # Each directory's session files, by file name, in one shell command, in the order given.
   defp read_files(host, programs, dirs, timeout) do
-    args = ["-c", @read, "sh", programs.cat | dirs]
+    args = ["-c", @read, "sh" | dirs]
 
     case Shell.run(host, programs.sh, args, timeout: timeout) do
       {:ok, %{status: 0, output: out}} ->
