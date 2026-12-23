@@ -48,9 +48,11 @@ defmodule CodingAgentFramework.IntakeKeptDenyTest do
 
   defp output(conn), do: JSON.decode!(conn.resp_body)["hookSpecificOutput"]
 
+  # The deny must come before the deadline, so the deadline is scaled as the waits before it are;
+  # each await is longer than the scaled deadline plus the plug's 1.5 s margin.
   test "a deny given in time goes out as the deny while Intake is held past the plug's bound",
        %{db: db, start: start} do
-    intake = start.(pre_tool_use: waiting(self()), tool_deadline: 3_000, repay: 60_000)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: scaled(3_000), repay: 60_000)
     {task, callback, id} = held(intake, "t1")
 
     :ok = :sys.suspend(intake)
@@ -70,7 +72,7 @@ defmodule CodingAgentFramework.IntakeKeptDenyTest do
   # later step holds `Intake` past the plug's bound.
   test "an owed deny goes out as the deny while Intake is held past the plug's bound",
        %{db: db, start: start} do
-    intake = start.(pre_tool_use: waiting(self()), tool_deadline: 6_000, repay: 60_000)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: scaled(6_000), repay: 60_000)
     {task, callback, id} = held(intake, "t1")
 
     {:ok, held} = await(fn -> Store.hold(db) end, scaled(10_000))
@@ -96,7 +98,7 @@ defmodule CodingAgentFramework.IntakeKeptDenyTest do
 
   test "Intake ends while the plug keeps a deny: it goes out; with none, the empty body",
        %{db: db, start: start} do
-    intake = start.(pre_tool_use: waiting(self()), tool_deadline: 3_000, repay: 60_000)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: scaled(3_000), repay: 60_000)
     {denied, callback, first} = held(intake, "t1")
     {open, unanswered, second} = held(intake, "t2")
 
