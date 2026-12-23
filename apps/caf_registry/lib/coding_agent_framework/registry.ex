@@ -116,12 +116,14 @@ defmodule CodingAgentFramework.Registry do
   """
 
   @doc """
-  Starts a `Registry`. Options: `programs:` (the host's `Programs`, naming its sh, env and ps), `accounts:` (each account's name to its config directory on the host), `db:` (this
-  instance's SQLite path), and optionally `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `timeout:` (ms per
-  shell run, default 10 s), `interval:` (ms between reads; without it, reads happen only on
-  `read/2`), `follow:` (ms to the next read while a turn is in flight, default 1 s; only with an
-  interval) and `proc:` (the directory read for a start in clock ticks, default `"/proc"`; a
-  test names one of its own). It fails to start with `{:no_program, names}` when a program is missing.
+  Starts a `Registry`. Options: `programs:` (the host's `Programs`, naming its sh, env and
+  ps), `accounts:` (each account's name to its config directory on the host), `db:` (this
+  instance's SQLite path), and optionally `notify:` (a function of one cue), `read_mark:`
+  (`Reader.mark/3`), `timeout:` (ms per shell run, default 10 s), `interval:` (ms between
+  reads; without it, reads happen only on `read/2`), `follow:` (ms to the next read while a
+  turn is in flight, default 1 s; only with an interval) and `proc:` (the directory read for a
+  start in clock ticks, default `"/proc"`; a test names one of its own). It fails to start with
+  `{:no_program, names}` when a program is missing.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
