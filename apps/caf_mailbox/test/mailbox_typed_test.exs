@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Mailbox, ScreenStandIn, Sessions}
-  alias CodingAgentFramework.{SessionsSetup, Transcripts}
+  alias CodingAgentFramework.{Registry, SessionsSetup, Transcripts}
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
@@ -217,7 +217,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert {:ok, %{status: "queued"}} =
              await(
                fn ->
-                 cued(mailbox, %{topic: "sessions:test:work", ids: []})
+                 cued(ctx, mailbox, %{topic: "sessions:test:work", ids: []})
                  row = Table.get(ctx.mtable, long)
 
                  if row.attempt == ~s(["too_long","no_home"]),
@@ -276,6 +276,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert {:ok, %{"at" => at}} =
              await(
                fn ->
+                 cued(ctx, mailbox, %{topic: "sessions:test:work", ids: []})
                  field = Agents.unreadable(Sessions.Table.get(ctx.table, "test", "d1"))
                  if field, do: {:ok, field}, else: :none
                end,
@@ -283,7 +284,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
              )
 
     for id <- [one, two] do
-      assert {:ok, %{status: "undelivered"}} = settled(mailbox, ctx.mtable, id)
+      assert {:ok, %{status: "undelivered"}} = settled(ctx, mailbox, id)
     end
 
     # One prompt: the field the first unknown answer wrote. The only notices are each row's
@@ -310,7 +311,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     {:ok, {:queued, two}} = Mailbox.message(mailbox, "d1", "main", "two")
 
     for id <- [one, two] do
-      assert {:ok, row} = settled(mailbox, ctx.mtable, id)
+      assert {:ok, row} = settled(ctx, mailbox, id)
 
       assert %{status: "undelivered", attempt: attempt, woke_at: woke_at} = row
       assert attempt == ~s(["wait_bound",["screen","unrecognized"]])
@@ -519,7 +520,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert {:ok, %{status: "queued"}} =
              await(
                fn ->
-                 cued(mailbox, %{topic: "sessions:test:work", ids: []})
+                 cued(ctx, mailbox, %{topic: "sessions:test:work", ids: []})
                  row = Table.get(ctx.mtable, one)
                  past? = System.os_time(:millisecond) > row.created_at + 4_000
                  if past?, do: {:ok, row}, else: row
@@ -531,7 +532,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
              []
 
     set_turn(ctx, main, "idle")
-    cued(mailbox, %{topic: "sessions:test:work", ids: []})
+    cued(ctx, mailbox, %{topic: "sessions:test:work", ids: []})
     assert {:ok, [line]} = submitted(ctx, 1)
     assert line =~ "one"
     assert %{via: "typed"} = Table.get(ctx.mtable, one)
@@ -621,7 +622,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # Cues Mailbox as the app would on a reader's cue; a call after the cast answers once it is
   # handled.
   defp cue(ctx) do
-    cued(ctx.mailbox, %{topic: "sessions:test:work", ids: []})
+    cued(ctx, ctx.mailbox, %{topic: "sessions:test:work", ids: []})
   end
 
   defp until(ctx, id, ready?) do
@@ -637,11 +638,11 @@ defmodule CodingAgentFramework.MailboxTypedTest do
 
   # Waits for row `id` to leave the open rows, cueing `mailbox` at each look: the wait bound's
   # own timer settles it, and a cue reads the session again.
-  defp settled(mailbox, mtable, id) do
+  defp settled(ctx, mailbox, id) do
     await(
       fn ->
-        cued(mailbox, %{topic: "sessions:test:work", ids: []})
-        row = Table.get(mtable, id)
+        cued(ctx, mailbox, %{topic: "sessions:test:work", ids: []})
+        row = Table.get(ctx.mtable, id)
         if row.status in ["queued", "sending"], do: row, else: {:ok, row}
       end,
       scaled(20_000)
@@ -651,7 +652,10 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # A cue's pass reads in a task and applies its answer after later calls have answered
   # (F-289), so no call after the cue shows its effect. The cue is handled once the Mailbox
   # runs no pass: a cue that came during one starts the next before this one ends.
-  defp cued(mailbox, cue) do
+  defp cued(ctx, mailbox, cue) do
+    # The app's Registry reads on its interval and stores what it read before it cues; this
+    # one reads only when asked (F-835).
+    {:ok, _} = Registry.read(ctx.registry)
     Mailbox.cue(mailbox, cue)
     {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end

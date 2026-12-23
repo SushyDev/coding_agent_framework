@@ -372,8 +372,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     [q1, w2] = c.ids
     File.write!(Enum.at(c.paths, 1), took("m-r2"), [:append])
 
-    # The registry's rows are not a list: r1's look raises when its turn is read.
-    :ok = Registry.set(registry, [:bad])
+    # One of the registry's rows is no row: r1's look raises when its turn is read.
+    :ok = Registry.set(registry, [[:bad]])
     :ok = Registry.refresh(registry)
     pass(c.mailbox)
 
