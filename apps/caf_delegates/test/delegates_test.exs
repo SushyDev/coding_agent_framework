@@ -1131,6 +1131,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       # A request of the same module asked after it, by another requester.
       later = %{id: "later", class: :delegate, module: "app", account: "work"}
       later = Map.merge(later, %{units: %{"seat" => 1}, holder: {"delegate", "test:later"}})
+      after_created(ctx, two)
       assert {:queued, %{position: 2}} = Scheduler.request(scheduler, later)
 
       # Delegates dies, and the Scheduler refuses its queued request `caller_gone` before the
@@ -1177,6 +1178,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
       later = %{id: "later", class: :delegate, module: "app", account: "work"}
       later = Map.merge(later, %{units: %{"seat" => 1}, holder: {"delegate", "test:later"}})
+      after_created(ctx, two)
       assert {:queued, %{position: 2}} = Scheduler.request(scheduler, later)
       Process.exit(current(ctx), :kill)
       {:ok, _} = await(fn -> ok(match?([_], :sys.get_state(scheduler).entries) || nil) end)
@@ -1681,6 +1683,14 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # A Scheduler over a seat, and a Delegates that asks it, in place of the setup's.
+  # Until the wall clock passed the millisecond row `id` was created in. A start asked again
+  # keeps that time as its place (`first:`), and the Scheduler reads the wall clock here, so a
+  # request asked in the same millisecond would tie with it and go first by its `seq` (F-838).
+  defp after_created(ctx, id) do
+    %{created_at: at} = Table.get(ctx.dtable, id)
+    {:ok, _} = await(fn -> if System.os_time(:millisecond) > at, do: {:ok, at} end)
+  end
+
   defp with_scheduler(ctx, more) do
     {:ok, work} = Work.open(ctx.dopts[:db], ctx.dopts[:db], "test")
 
