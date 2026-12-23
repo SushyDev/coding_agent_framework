@@ -136,6 +136,18 @@
 (* read late reached the wrapper with none of its log (`WholeStream`;     *)
 (* Break `LateCode`, which hands it the code).                            *)
 (*                                                                         *)
+(* F-825: an unknown lease. The lease request answers unknown (a store     *)
+(* busy, a timeout) before anything was sent, the tree still running       *)
+(* (`LeaseUnknown`). The row is refused, and the wrapper is told to ask    *)
+(* again under the real reason; it asks again as a new job id, the run's   *)
+(* rows read as after a stop (`Reask`), or ends 75 at its own wait         *)
+(* (`RetryEnds`). A grant written late is held (`old`), its holder the     *)
+(* refused row, so the holder check releases it (F-419) and the ask        *)
+(* again is never handed it. Before F-825 the run ended 75 at once         *)
+(* (Break `UnknownRefuses`, which fails `RestartEndsNoWaiter`). Only       *)
+(* RemoteRun_Unknown.cfg and its Break take it                             *)
+(* (`Unknowns <- WithUnknown`).                                            *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -172,7 +184,9 @@ Breaks == {
     "ReusedId",       \* a first ask under a used id is answered that run's end, as before F-745
     "CallerUnchecked", \* an ask again is answered the run's end whoever asked first
     "LegacyTrusted",  \* an ask again over rows with no caller is answered the run's end
-    "LateCode"        \* an ask again after a lost answer exits with the end read late
+    "LateCode",       \* an ask again after a lost answer exits with the end read late
+    "UnknownRefuses"  \* a run whose lease request answered unknown is refused (75), as before
+                      \* F-825
 }
 
 ASSUME Break \in Breaks
@@ -195,6 +209,11 @@ WithReuse == {1}
 \* RemoteRun_Legacy.cfg.
 Legacy == {}
 WithLegacy == {1}
+
+\* Whether the lease request may answer unknown with the tree running (F-825): FALSE here,
+\* WithUnknown in RemoteRun_Unknown.cfg and its Break.
+Unknowns == FALSE
+WithUnknown == TRUE
 
 Runs == 1..2
 \* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
@@ -232,7 +251,8 @@ VARIABLES
     old,    \* r -> the ledger's lease of r's interrupted job id (F-414): "none", "held" (granted
             \*      as its caller died, its answer read by nobody) or "released"
     starts, \* ghost: r -> how many of r's jobs were started under its first grant's path
-    gone,   \* ghost: the wrappers the stop itself ended refused (75)
+    gone,   \* ghost: the waiting wrappers ended refused (75) before their own wait passed: by the
+            \*      stop itself, the Scheduler's end (F-418) or an unknown lease (F-825)
     twin    \* r -> the exit of a second caller's wrapper asking under r's id (F-745), "none"
             \*      until it exits
 
@@ -620,6 +640,26 @@ SchedulerEnds(r) ==
     /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up, stop, cut, kept, job2,
                    result, copy, starts>>
 
+\* F-825. The lease request answers unknown with the tree running (a store busy, a timeout):
+\* nothing was sent, r's row is refused and its wrapper is told to ask again under the real
+\* reason (refused, 75, under UnknownRefuses). A grant may have been written late, its answer
+\* read by nobody (`old`): its holder is the refused row, so the Scheduler releases it.
+LeaseUnknown(r) ==
+    /\ Unknowns
+    /\ stop = "run"
+    /\ w[r] = "queued"
+    /\ row[r] = "asked"
+    /\ row' = [row EXCEPT ![r] = "refused"]
+    /\ IF Break = "UnknownRefuses"
+         THEN /\ w' = [w EXCEPT ![r] = "done"]
+              /\ out' = [out EXCEPT ![r] = "refused"]
+              /\ gone' = gone \cup {r}
+         ELSE /\ w' = [w EXCEPT ![r] = "retry"]
+              /\ UNCHANGED <<out, gone>>
+    /\ \E h \in {old[r], "held"} : old' = [old EXCEPT ![r] = h]
+    /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up, stop, cut, kept, job2,
+                   result, copy, starts>>
+
 \* The told wrapper's own wait passes, the tree back or not: 75 at its deadline, its own end.
 RetryEnds(r) ==
     /\ w[r] = "retry"
@@ -629,13 +669,13 @@ RetryEnds(r) ==
                    job2, result, copy, old, starts, gone>>
 
 \* The told wrapper asks again once the tree is back (an ask in the gap is told again, a
-\* stutter here). Runs.Remote reads the run's rows: only when none was sent (`job` none) does it
+\* stutter here), or at once when its lease answered unknown with the tree running (F-825). Runs.Remote reads the run's rows: only when none was sent (`job` none) does it
 \* ask again, as a new row, the job id's next `n`, placed as a first ask is. Under SameId the
 \* interrupted id is asked again: the Scheduler hands back its ledger's lease at once, held
 \* (one lease) or released (started unleased). Under RetryRunning the rows are not read.
 Reask(r) ==
     /\ w[r] = "retry"
-    /\ stop = "started"
+    /\ stop = "started" \/ (Unknowns /\ stop = "run")
     /\ job[r] = "none" \/ Break = "RetryRunning"
     /\ IF Break = "SameId" /\ old[r] # "none" /\ up
          THEN /\ w' = [w EXCEPT ![r] = "running"]
@@ -715,6 +755,7 @@ Next ==
                    \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
                    \/ ReleaseLost(r)) /\ UNCHANGED starts
                \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r) \/ SchedulerEnds(r)
+               \/ LeaseUnknown(r)
           \/ Old(Go \/ Back)
           \/ Drain \/ Restart
     \/ \E r \in Runs : Reuse(r)
@@ -805,7 +846,8 @@ StopRefusesQueued == \A r \in Runs : out[r] = "unknown" => job[r] # "none"
 
 \* F-414: the stop ends no waiting wrapper: one queued, or asking in the gap, is told to ask
 \* again; it ends at its own deadline, or with what its ask again gives. Nor does the end of the
-\* Scheduler alone (F-418): a run it held queued is told to ask again too.
+\* Scheduler alone (F-418): a run it held queued is told to ask again too. Nor does an unknown
+\* answer to the lease request (F-825).
 RestartEndsNoWaiter == gone = {}
 
 \* A run starts its job once: the ask again after a stop never starts a second (the rows are
