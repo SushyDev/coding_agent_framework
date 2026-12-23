@@ -576,6 +576,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
                interactive: true
              )
 
+    # The start's answer cues this process (F-620) before the call answers, and that cue's walk
+    # would take the report if it ran after the reply below, as it can on a loaded host. The
+    # state read runs it first; no other walk comes before the parent's stop (no cue is sent).
+    :sys.get_state(ctx.delegates, 30_000)
     text = "Look.\n\n[delivery #{u}]"
     assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
