@@ -15,6 +15,9 @@ defmodule CodingAgentFramework.Sessions.LimitTest do
   alias CodingAgentFramework.Sessions.{Agents, Limit, Table}
   alias CodingAgentFramework.Tmux.Fake
 
+  # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
+  @press 60_000
+
   doctest Limit
 
   @stop "Stop and wait for limit to reset"
@@ -69,15 +72,19 @@ defmodule CodingAgentFramework.Sessions.LimitTest do
   end
 
   test "the menu is pressed only from the step press, by an option the row read", ctx do
-    assert {:refused, {:step, nil}} = Sessions.press_limit(ctx.sessions, "app-epic", @stop)
-    assert {:refused, :no_session} = Sessions.press_limit(ctx.sessions, "app-none", @stop)
+    assert {:refused, {:step, nil}} =
+             Sessions.press_limit(ctx.sessions, "app-epic", @stop, press: @press)
+
+    assert {:refused, :no_session} =
+             Sessions.press_limit(ctx.sessions, "app-none", @stop, press: @press)
 
     l = %{"until" => 9, "step" => "press", "label" => @stop, "options" => [@stop]}
     assert {:ok, _} = Sessions.put_limit(ctx.sessions, "app-epic", l)
 
     assert {:refused, {:no_option, "Use usage credits"}} =
-             Sessions.press_limit(ctx.sessions, "app-epic", "Use usage credits")
+             Sessions.press_limit(ctx.sessions, "app-epic", "Use usage credits", press: @press)
 
-    assert {:refused, :no_inlet} = Sessions.press_limit(ctx.sessions, "app-epic", @stop)
+    assert {:refused, :no_inlet} =
+             Sessions.press_limit(ctx.sessions, "app-epic", @stop, press: @press)
   end
 end

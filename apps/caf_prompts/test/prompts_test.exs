@@ -25,9 +25,11 @@ defmodule CodingAgentFramework.PromptsTest do
 
   alias CodingAgentFramework.{Delegates, ScreenStandIn, Sessions, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.{SessionsSetup, Stream, Watch}
-  alias CodingAgentFramework.PromptsTest.SlowSettle
+  alias CodingAgentFramework.PromptsTest.{LoseAct, SlowSettle}
 
   @trust "Yes, I trust this folder"
+  # The press bound a dialog's press waits (F-828); the tree gives the Inlet's.
+  @press 60_000
 
   setup {SessionsSetup, :sessions}
 
@@ -73,7 +75,7 @@ defmodule CodingAgentFramework.PromptsTest do
     acts = start_supervised!({Acts, db: db, start_id: "s1", host: "test", instance: "t"})
     popts = [host: "test", intake: intake, intake_db: db, sessions: sessions, sessions_db: db]
     popts = popts ++ [mailbox: mailbox, mailbox_db: db, watch: watch, watch_db: db]
-    popts = popts ++ [acts: acts, acts_db: db, notify: &send(me, {:prompts, &1})]
+    popts = popts ++ [acts: acts, acts_db: db, press: @press, notify: &send(me, {:prompts, &1})]
     prompts = start_supervised!({Prompts, popts})
     # `Prompts` reads once as it starts. A test acts only after that read, so no row it stores
     # is found by that read in place of the read the test cues (F-592).
@@ -1704,6 +1706,109 @@ defmodule CodingAgentFramework.PromptsTest do
     assert JSON.decode!(body)["hookSpecificOutput"]["retry"] == false
     assert {:refused, :settled} = Prompts.answer(prompts, id, "allow", "sam")
   end
+
+  # F-828 (`Dialog.tla`'s Take): a press `Sessions` takes past its caller's deadline presses
+  # nothing and marks nothing, so the prompt stays open, and the next answer is pressed.
+  test "a press never asked for leaves the prompt open, and the next press goes through", ctx do
+    id = trust_prompt(ctx)
+    late = System.os_time(:millisecond) - 1
+    opts = [by: "sam", press: @press, caller_deadline: late]
+
+    assert {:refused, :caller_gone} =
+             Sessions.answer_dialog(ctx.sessions, "alpha", :trust, @trust, opts)
+
+    assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts)
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, @trust, "sam")
+  end
+
+  # F-828 (`Menu.tla`'s ClaimLost and ActsRead): a claim whose answer was lost is read back by
+  # its try's own state and settled failed, so the answer is refused, the prompt stays open,
+  # and the next answer is pressed.
+  test "a claim whose answer was lost is read back and freed, and the next answer goes", ctx do
+    id = trust_prompt(ctx)
+    ctx = losing(ctx)
+    LoseAct.lose(ctx.lose, [:claim])
+
+    assert {:refused, {:not_taken, :claim}} = Prompts.answer(ctx.prompts, id, @trust, "sam")
+    assert_received {:lost, :claim}
+    assert {:ok, [%{outcome: "failed", reason: reason}]} = answers(ctx)
+    assert reason =~ "caller_gone"
+    assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts)
+
+    LoseAct.lose(ctx.lose, [])
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, @trust, "sam")
+  end
+
+  # F-828 (`Menu.tla`'s ReadBackLost and Sweep): a claim whose answer and read-back were both
+  # lost is unknown to its caller, and the prompt stays open. The inbox's own timer settles the
+  # row `unknown` once the caller's wait is over, with no other cue, and the next answer goes.
+  test "a claim whose answer and read-back were both lost is settled with no other cue", ctx do
+    id = trust_prompt(ctx)
+    ctx = losing(ctx, press: 100)
+    LoseAct.lose(ctx.lose, [:claim, :rows])
+
+    assert {:unknown, {:not_taken, {:claim, _}}} =
+             Prompts.answer(ctx.prompts, id, @trust, "sam")
+
+    assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts)
+    assert {:ok, [%{status: "claimed"}]} = answers(ctx)
+    LoseAct.lose(ctx.lose, [])
+
+    swept = fn ->
+      case answers(ctx) do
+        {:ok, [%{outcome: "unknown"} = row]} -> {:ok, row}
+        other -> {:not_yet, other}
+      end
+    end
+
+    # Its `until`: the clock (3 000), the press bound (100) and the slack (6 000).
+    assert {:ok, %{reason: reason}} = await(swept, scaled(20_000))
+    assert reason =~ "caller_gone"
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, @trust, "sam")
+  end
+
+  # F-828: the sweep waits on `Acts` for at most its budget, so an answer that waits on the
+  # inbox meanwhile still reads in time and is pressed; the sweep that did not finish goes on
+  # at its timer.
+  test "a slow Acts during the sweep does not make a waiting answer miss its clock", ctx do
+    id = trust_prompt(ctx)
+    # An answer row whose caller's wait ended long ago, as a lost claim leaves it.
+    detail = %{prompt: "dialog:ghost::trust", kind: "dialog", until: 1}
+    {:ok, gone} = Acts.claim(ctx.acts, "sam", "ghost", "answer:gone", :answer, detail: detail)
+    ctx = losing(ctx, [], [gone])
+
+    # The inbox's first sweep holds on that row's settle.
+    assert_receive {:holding, ^gone}, scaled(5_000)
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, @trust, "sam")
+    # It gave up within its budget and tries again at its timer.
+    assert_receive {:holding, ^gone}, scaled(15_000)
+  end
+
+  # The trust dialog of a start of `alpha`, as the inbox lists it: its prompt's id.
+  defp trust_prompt(ctx) do
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust])
+    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+
+    assert {:unknown, {:dialog, :trust}} =
+             Sessions.start(ctx.sessions, "alpha", ctx.account, launch)
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert_receive {:prompts, %{topic: "prompts", ids: ["dialog:alpha:" <> _ = id]}}
+    id
+  end
+
+  # The inbox again, in front of `LoseAct` and on a short clock (3 000 ms, its claim's
+  # deadline 1 500 inside it), so a lost claim's answer is waited out quickly.
+  defp losing(ctx, extra \\ [], held \\ []) do
+    :ok = stop_supervised(Prompts)
+    lose = start_supervised!({LoseAct, {ctx.acts, self(), held}})
+    popts = Keyword.merge(ctx.popts, [acts: lose, take: 3_000, claim_margin: 1_500] ++ extra)
+    prompts = start_supervised!({Prompts, popts})
+    _ = :sys.get_state(prompts, scaled(5_000))
+    Map.merge(ctx, %{prompts: prompts, lose: lose})
+  end
+
+  defp answers(ctx), do: Acts.rows(ctx.acts, act: "answer", target: "alpha")
 end
 
 defmodule CodingAgentFramework.PromptsTest.SlowSettle do
@@ -1733,5 +1838,50 @@ defmodule CodingAgentFramework.PromptsTest.SlowSettle do
   def handle_cast(:go, %{held: {request, from}} = s) do
     GenServer.reply(from, GenServer.call(s.acts, request))
     {:noreply, %{s | held: nil}}
+  end
+end
+
+defmodule CodingAgentFramework.PromptsTest.LoseAct do
+  @moduledoc """
+  An `Acts` in front of the real one, for F-828's lost steps. Each call goes on to the real
+  `Acts`. For a kind of request the test named lost (`lose/2`: `:claim`, `:rows`), the answer
+  never comes back, as a call that timed out on a loaded host, and the test is told `{:lost,
+  kind}`. A settle of a row the test named held is never handed on, and the test is told
+  `{:holding, id}`: an `Acts` too slow for its caller's bound.
+  """
+  use GenServer
+
+  def start_link({acts, test, held}), do: GenServer.start_link(__MODULE__, {acts, test, held})
+
+  @doc "The kinds of request whose answers are lost from now on."
+  def lose(lose, kinds), do: GenServer.call(lose, {:lose_kinds, kinds})
+
+  @impl true
+  def init({acts, test, held}), do: {:ok, %{acts: acts, test: test, held: held, lose: []}}
+
+  @impl true
+  def handle_call({:lose_kinds, kinds}, _from, s), do: {:reply, :ok, %{s | lose: kinds}}
+
+  def handle_call({:settle, id, _, _, _, _} = request, _from, s) do
+    if id in s.held do
+      send(s.test, {:holding, id})
+      {:noreply, s}
+    else
+      pass(request, s)
+    end
+  end
+
+  def handle_call(request, _from, s), do: pass(request, s)
+
+  defp pass(request, s) do
+    kind = if is_tuple(request), do: elem(request, 0), else: request
+    answer = GenServer.call(s.acts, request)
+
+    if kind in s.lose do
+      send(s.test, {:lost, kind})
+      {:noreply, s}
+    else
+      {:reply, answer, s}
+    end
   end
 end

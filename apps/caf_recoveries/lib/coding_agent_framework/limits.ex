@@ -146,7 +146,8 @@ defmodule CodingAgentFramework.Limits do
   - `go_on:`, `(name, text, key, opts) ->` an outcome, a headless delegate's word in place of
     `word:` and `resume:` (`Delegates.go_on/5`; `resume: false` stores it with no resume, before
     a move; refused `:no_delegates` by default);
-  - `press:`, `(name, label) ->` an outcome, by default `Sessions.press_limit/3`;
+  - `press:`, `(name, label) ->` an outcome, by default `Sessions.press_limit/4` with no
+    `press:` bound, which refuses `{:bad, :press}`: the tree passes one with the bound (F-828);
   - `room:`, agent row -> `{:ok, account}`, the account a move would go to now, or why none
     (`Mover.room/2`; refused `:no_mover` by default, so nothing moves);
   - `move:`, `(actor, name, to, act) ->` `Mover.move/4`'s answer, with the claim `act` made

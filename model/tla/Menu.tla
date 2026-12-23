@@ -465,13 +465,17 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 (* What must hold *)
 
+\* An answer given up while its call still waits for Sessions leaves that call, and the next answer
+\* adds its own (F-828).
+Max1(k) == IF k > 1 THEN k ELSE 1
+
 TypeOK ==
     /\ screen.m = "none" \/ (screen.m \in Menus /\ screen.sel \in Ls /\ screen.n \in Draws)
     /\ draws \in 0..MaxDraws
     /\ row = None \/ (row.m \in Menus /\ row.mark \in Marks /\ row.label \in Choices \cup {"none"}
                       /\ row.at \in Draws /\ row.keys \in Keys /\ row.try \in Tries)
     /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts
-    /\ Cardinality(call) <= 1 /\ Cardinality(task) <= 1 /\ Cardinality(results) <= 1
+    /\ Cardinality(call) <= Max1(MaxAsks) /\ Cardinality(task) <= 1 /\ Cardinality(results) <= 1
     /\ claims \subseteq Draws \X Tries
     /\ asks \in 0..MaxAsks /\ Cardinality(ans) <= 1
     /\ ans \subseteq [n : Asks, m : Menus, label : Choices, st : Steps]

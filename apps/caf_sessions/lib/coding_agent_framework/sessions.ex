@@ -314,8 +314,9 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   This instance's `press_wait/1`, of the press bound its `Inlet` answered as it started; with no
-  `Inlet` no press goes, and a call waits as a read does (5 000). Each call that waits on a
-  press asks it first, so its bound is the instance's, never a caller's fixed number (F-245).
+  `Inlet` no press goes, and a call waits as a read does (5 000). A stop and a main session's end
+  ask it first, so their bound is the instance's (F-245); a dialog's, a menu's and a limit's
+  press take the bound from their caller's `press:` instead, asking nothing first (F-828).
   Answers `{:ok, ms}`, or the call's refusal or unknown. Option `:timeout` (ms, default 5 000).
 
       Sessions.press_call(sessions)
@@ -325,9 +326,20 @@ defmodule CodingAgentFramework.Sessions do
   def press_call(sessions, opts \\ []),
     do: call(sessions, :press_call, Keyword.get(opts, :timeout, @read))
 
-  # A call that waits on a press, under the instance's own bound.
-  defp press_request(sessions, message) do
-    with {:ok, wait} <- press_call(sessions), do: call(sessions, message, wait)
+  # F-828: a call that waits on a press, under the press bound its caller holds (`press:`, the
+  # tree's, `Inlet.press_timeout/1` of `Inlet.press_bound_at/2`), never asked of this process
+  # first: a busy `Sessions` would make that ask the call that times out. The call waits the
+  # time this process has to take it (`timeout:`, default 5 000) and the press (`press_wait/1`).
+  # It carries the caller's deadline, so a press taken past it presses nothing.
+  defp press_request(sessions, message, opts) do
+    case Keyword.get(opts, :press) do
+      press when is_integer(press) and press > 0 ->
+        take = Keyword.get(opts, :timeout, @read)
+        call(sessions, {:press, opts[:caller_deadline], message}, take + press_wait(press))
+
+      _ ->
+        {:refused, {:bad, :press}}
+    end
   end
 
   @doc """
@@ -523,11 +535,16 @@ defmodule CodingAgentFramework.Sessions do
   label}`, `{:answered, mark}` (an answer to that
   dialog was already marked: never pressed twice, but for a cut one a person cleared,
   `clear_dialog/4`), `:no_inlet`, `{:acts, answer}`, or the `Inlet`'s refusal. Unknown: the
-  `Inlet`'s, once a key may have gone; that answer is never pressed again. Options: `by:` and
-  `at:` (a start's menu's read; nil for the one shown). The call waits the instance's
-  `press_call/2`, asked first; a caller names no bound of its own (F-245).
+  `Inlet`'s, once a key may have gone; that answer is never pressed again. Options: `by:`,
+  `at:` (a start's menu's read; nil for the one shown), and the press's call options (F-828):
+  `press:` (required: the press bound the tree gives each caller, as `Sessions`' `Inlet`
+  answers it, else `{:refused, {:bad, :press}}`), `caller_deadline:` (wall-clock ms on this
+  `Sessions`' `clock:`; an answer taken at or past it is refused `:caller_gone`, nothing claimed
+  or pressed, `Dialog.tla`'s Take) and `timeout:` (ms this process has to take it, default
+  5 000; the call waits that and the press).
 
-      Sessions.answer_dialog(sessions, "app-main", :trust, "Yes, I trust this folder")
+      Sessions.answer_dialog(sessions, "app-main", :trust, "Yes, I trust this folder",
+        press: 71_040)
       #=> {:ok, :sent}
       #=> {:refused, {:answered, "sent"}}
   """
@@ -538,7 +555,7 @@ defmodule CodingAgentFramework.Sessions do
 
     case Dialog.kind(kind) do
       nil -> {:refused, {:bad, :kind}}
-      kind -> press_request(sessions, {:answer_dialog, name, kind, label, by, opts[:at]})
+      kind -> press_request(sessions, {:answer_dialog, name, kind, label, by, opts[:at]}, opts)
     end
   end
 
@@ -563,10 +580,12 @@ defmodule CodingAgentFramework.Sessions do
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another
   one), `{:answered, mark}`, `{:no_option, choice}`, `:no_inlet`, `{:acts, answer}`, for an
   answer again `{:shown, screen}`, `{:moved, label}` or `{:unread, answer}`, or the `Inlet`'s
-  refusal. Unknown: the `Inlet`'s, once a key may have gone. Option: `by:`. The call
-  waits the instance's `press_call/2`.
+  refusal. Unknown: the `Inlet`'s, once a key may have gone. Options: `by:`, and the press's
+  call options as `answer_dialog/5` takes them (`press:`, required; `caller_deadline:`;
+  `timeout:`; F-828, `Menu.tla`'s Take).
 
-      Sessions.answer_menu(sessions, "app-main", 1_795_254_036_000, "Not now", by: "sam")
+      Sessions.answer_menu(sessions, "app-main", 1_795_254_036_000, "Not now", by: "sam",
+        press: 71_040)
       #=> {:ok, :sent}
       #=> {:refused, {:answered, "sent"}}
   """
@@ -574,7 +593,7 @@ defmodule CodingAgentFramework.Sessions do
           outcome(:sent)
   def answer_menu(sessions, name, at, choice, opts \\ []) do
     by = Keyword.get(opts, :by, "person")
-    press_request(sessions, {:answer_menu, name, at, choice, by})
+    press_request(sessions, {:answer_menu, name, at, choice, by}, opts)
   end
 
   @doc """
@@ -834,11 +853,12 @@ defmodule CodingAgentFramework.Sessions do
   `{:refused, reason}` (no key went) or `{:unknown, reason}` (a key may have gone: never
   pressed again); refused here `:no_session`, `{:not_running, status}`, `:headless`,
   `{:step, step}`, `{:no_option, label}` (the row's options read no such label) or `:no_inlet`.
-  The call waits the instance's `press_call/2`.
+  Options: the press's call options as `answer_dialog/5` takes them (`press:`, required;
+  `caller_deadline:`; `timeout:`; F-828).
   """
-  @spec press_limit(GenServer.server(), String.t(), String.t()) :: outcome(:sent)
-  def press_limit(sessions, name, label),
-    do: press_request(sessions, {:press_limit, name, label})
+  @spec press_limit(GenServer.server(), String.t(), String.t(), keyword) :: outcome(:sent)
+  def press_limit(sessions, name, label, opts \\ []),
+    do: press_request(sessions, {:press_limit, name, label}, opts)
 
   @doc """
   Delegate `name` is done for good: its report went in and no process of it may live. Its row
@@ -1322,6 +1342,15 @@ defmodule CodingAgentFramework.Sessions do
       end
     else
       failed -> {:reply, failed, state}
+    end
+  end
+
+  # F-828 (`Dialog.tla`'s and `Menu.tla`'s Take): a press read past its caller's deadline is
+  # refused before anything is claimed, marked or pressed; the person may answer again at once.
+  defp handle_request({:press, by, request}, from, state) do
+    case in_time(state, elem(request, 1), by) do
+      :ok -> handle_request(request, from, state)
+      refused -> {:reply, refused, state}
     end
   end
 
@@ -3720,7 +3749,7 @@ defmodule CodingAgentFramework.Sessions do
     if late < 0 do
       :ok
     else
-      Logger.debug("start of #{name} taken #{late} ms past its caller's deadline: not made")
+      Logger.debug("a call for #{name} taken #{late} ms past its caller's deadline: not made")
       {:refused, :caller_gone}
     end
   end

@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   alias CodingAgentFramework.{Holder, Shell, Tmux}
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Table}
 
+  # The press bound a press's caller holds (F-828); the tree gives each caller the Inlet's.
+  @press 60_000
+
   @trust "Yes, I trust this folder"
   @no_imports "No, disable external imports"
 
@@ -64,15 +67,17 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     # An answer for another dialog, or with a label it does not show, presses nothing.
     assert {:refused, {:shown, :trust}} =
-             Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports)
+             Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports, press: @press)
 
     assert {:refused, {:no_option, "Yes"}} =
-             Sessions.answer_dialog(sessions, "alpha", :trust, "Yes")
+             Sessions.answer_dialog(sessions, "alpha", :trust, "Yes", press: @press)
 
     assert {:refused, {:bad, :kind}} =
-             Sessions.answer_dialog(sessions, "alpha", "permission", "Yes")
+             Sessions.answer_dialog(sessions, "alpha", "permission", "Yes", press: @press)
 
-    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", "trust", @trust)
+    assert {:ok, :sent} =
+             Sessions.answer_dialog(sessions, "alpha", "trust", @trust, press: @press)
+
     assert File.exists?(Path.join(ctx.dir, "trusted"))
 
     # The next dialog is the row's; the trust dialog's answer is never pressed again.
@@ -82,9 +87,11 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert shown.answers == %{trust: %{label: @trust, mark: "sent"}}
 
     assert {:refused, {:shown, :imports}} =
-             Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
+             Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
 
-    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports)
+    assert {:ok, :sent} =
+             Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports, press: @press)
+
     assert File.read!(Path.join(ctx.dir, "imports")) == "no"
 
     # Past the dialogs the session file names the process: the row runs, and the prompt went.
@@ -203,7 +210,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
       File.write!(Path.join([proc, pid, "stat"]), line)
     end
 
-    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
+    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
     %{sessions: sessions, registry: registry, pid: pid, dir: dir}
   end
 
@@ -257,7 +264,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:ok, %{answers: %{trust: %{mark: "cut"}}}} = await(fn -> marked(ctx, "cut") end)
 
     assert {:refused, {:answered, "cut"}} =
-             Sessions.answer_dialog(second, "alpha", :trust, @trust)
+             Sessions.answer_dialog(second, "alpha", :trust, @trust, press: @press)
 
     refute File.exists?(Path.join(ctx.dir, "trusted"))
     assert Agents.get(ctx.agents, "alpha").status == "dialog"
@@ -266,7 +273,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:refused, :no_answer} = Sessions.clear_dialog(second, "alpha", :imports)
     assert {:ok, :cleared} = Sessions.clear_dialog(second, "alpha", "trust")
     assert {:refused, {:not_cut, "cleared"}} = Sessions.clear_dialog(second, "alpha", :trust)
-    assert {:ok, :sent} = Sessions.answer_dialog(second, "alpha", :trust, @trust)
+    assert {:ok, :sent} = Sessions.answer_dialog(second, "alpha", :trust, @trust, press: @press)
     assert File.exists?(Path.join(ctx.dir, "trusted"))
 
     assert {:ok, %{answers: %{trust: %{mark: "sent", cleared: true}}}} =
@@ -408,7 +415,10 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     answer =
       Task.async(fn ->
-        Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports, by: "operator")
+        Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports,
+          by: "operator",
+          press: @press
+        )
       end)
 
     # A look a cue started before the mark may wait on the held Inlet first, up to 5 s.
@@ -428,7 +438,10 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     # A second answer of the same state is refused, by the mark and by the act.
     assert {:refused, _} =
-             Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports, by: "operator")
+             Sessions.answer_dialog(sessions, "alpha", :imports, @no_imports,
+               by: "operator",
+               press: @press
+             )
   end
 
   # An unknown main session's pane is read in a task (F-151's look, F-153): while the Inlet is
@@ -493,7 +506,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     # The pane closes with the process: answered then, not at the end of its read (F-242).
     {took, answer} =
       :timer.tc(
-        fn -> Sessions.answer_dialog(sessions, "alpha", :trust, "No, exit") end,
+        fn -> Sessions.answer_dialog(sessions, "alpha", :trust, "No, exit", press: @press) end,
         :millisecond
       )
 
@@ -554,7 +567,10 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     stopped(ctx, 26_000)
 
     {took, answer} =
-      :timer.tc(fn -> Sessions.answer_dialog(sessions, "alpha", :trust, @trust) end, :millisecond)
+      :timer.tc(
+        fn -> Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press) end,
+        :millisecond
+      )
 
     assert {{:ok, :sent}, true} = {answer, took >= 26_000}
     assert File.exists?(Path.join(ctx.dir, "trusted"))
@@ -572,7 +588,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     stopped(ctx, 3_000)
 
     assert {:unknown, {:not_selected, {:ok, %{selected: "No, exit"}}}} =
-             Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
+             Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
 
     # The caller is told before the mark is written (F-792): a call to Sessions comes after it.
     _ = :sys.get_state(sessions, scaled(10_000))
@@ -636,7 +652,10 @@ defmodule CodingAgentFramework.SessionsDialogTest do
              Agents.dialog(Agents.get(ctx.agents, "alpha"))
 
     assert is_binary(title)
-    assert {:ok, :sent} = Sessions.answer_dialog(sessions, "alpha", "start_menu", "Not now")
+
+    assert {:ok, :sent} =
+             Sessions.answer_dialog(sessions, "alpha", "start_menu", "Not now", press: @press)
+
     assert ScreenStandIn.menu_answer(ctx.dir) == "Not now"
     assert {:ok, %{status: "running"}} = await(fn -> running(ctx, sessions, "alpha") end)
   end
@@ -663,17 +682,26 @@ defmodule CodingAgentFramework.SessionsDialogTest do
              Agents.dialog(Agents.get(ctx.agents, "alpha"))
 
     assert {:ok, :sent} =
-             Sessions.answer_dialog(sessions, "alpha", :start_menu, "Not now", at: first)
+             Sessions.answer_dialog(sessions, "alpha", :start_menu, "Not now",
+               at: first,
+               press: @press
+             )
 
     # The second menu is a new read, open: the first's answer is not its answer.
     assert {:ok, %{at: second, answers: answers}} = await(fn -> titled(ctx, next) end)
     assert second > first and answers == %{}
 
     assert {:refused, {:read, ^second}} =
-             Sessions.answer_dialog(sessions, "alpha", :start_menu, "Yes", at: first)
+             Sessions.answer_dialog(sessions, "alpha", :start_menu, "Yes",
+               at: first,
+               press: @press
+             )
 
     assert {:ok, :sent} =
-             Sessions.answer_dialog(sessions, "alpha", :start_menu, "Yes", at: second)
+             Sessions.answer_dialog(sessions, "alpha", :start_menu, "Yes",
+               at: second,
+               press: @press
+             )
 
     assert ScreenStandIn.menu_answers(ctx.dir) == ["Not now", "Yes"]
     assert {:ok, %{status: "running"}} = await(fn -> running(ctx, sessions, "alpha") end)
@@ -727,8 +755,8 @@ defmodule CodingAgentFramework.SessionsDialogTest do
       end)
 
     unread = {:refused, {:screen, :unrecognized}}
-    assert ^unread = Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam")
-    assert ^unread = Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam")
+    assert ^unread = Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam", press: @press)
+    assert ^unread = Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam", press: @press)
 
     assert {:ok, [_, _] = rows} = Acts.rows(acts, act: "answer_menu")
     assert Enum.all?(rows, &match?(%{status: "settled", outcome: "failed"}, &1))
@@ -745,7 +773,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     [title | _] = ScreenStandIn.menu_titles()
 
     assert {:unknown, {:not_selected, {:unknown, {:unrecognized, _}}}} =
-             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
 
     assert %{"mark" => "unknown", "keys" => "marker"} =
              Agents.menu(Agents.get(ctx.agents, "alpha"))
@@ -753,7 +781,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["C-o"]})
     {:ok, _} = await(fn -> pane_shows(ctx, pane, title) end)
 
-    assert {:ok, :sent} = Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+    assert {:ok, :sent} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
+
     assert ScreenStandIn.menu_answers(ctx.dir) == [two]
 
     assert {:ok, [first, again]} = Acts.rows(acts, act: "answer_menu")
@@ -771,7 +801,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     [_, other] = ScreenStandIn.menu_titles()
 
     assert {:unknown, {:not_selected, _}} =
-             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
 
     # The test clock is still: moved, the other menu's read gets an `at` of its own, as it does
     # with a running clock.
@@ -789,7 +819,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
         end
       end)
 
-    assert {:refused, :settled} = Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+    assert {:refused, :settled} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
+
     assert ScreenStandIn.menu_answers(ctx.dir) == []
     assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(acts, act: "answer_menu")
   end
@@ -802,7 +834,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     [yes, two, _] = ScreenStandIn.menu()
 
     assert {:unknown, {:still_shown, _}} =
-             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
 
     field = Agents.menu(Agents.get(ctx.agents, "alpha"))
     assert %{"mark" => "unknown"} = field
@@ -820,7 +852,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
       end)
 
     assert {:refused, {:answered, "unknown"}} =
-             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam", press: @press)
 
     assert ScreenStandIn.menu_answers(ctx.dir) == []
     assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(acts, act: "answer_menu")

@@ -216,7 +216,26 @@ defmodule CodingAgentFramework.Prompts do
   alias CodingAgentFramework.Watch.Words
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
 
+  require Logger
+
   @timeout 5_000
+  # F-828: one clock for every step of an answer before its press (`Menu.tla`'s Gone): the read,
+  # the claim, and a lost claim's read-back. The press's own wait comes after it.
+  @take 15_000
+  # The claim's deadline lies this far inside the clock, which leaves the read-back its time;
+  # `@reply` of it is the claim's answer's way back. Options `take:` and `claim_margin:` set them
+  # per instance, for a test that loses a claim's answer without waiting the whole clock.
+  @claim_margin 2_000
+  @reply 500
+  # An answer row's `until` lies past the press's wait by `Sessions`' own slack over the press
+  # bound (its `press_wait/1`) and this much more.
+  @press_slack 6_000
+  # The sweep holds this process at most this long (its settles' timeouts together) and settles
+  # at most `@sweep_rows` rows a turn; the rest wait for its timer.
+  @sweep_budget 1_000
+  @sweep_rows 20
+  # How soon a sweep whose settle did not answer goes on.
+  @sweep_again 5_000
   # The most characters of a tool call's input a permission prompt's text carries.
   @input 300
   # The most bytes of a tool call's input, as JSON, a permission prompt's `tool_input` carries
@@ -302,7 +321,10 @@ defmodule CodingAgentFramework.Prompts do
   only be denied is never listed, since `Refusals` settles it, F-665), `acts_db:` (`acts:`'s
   file, where a remedy answered `act` is read),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
-  a deadline), `tool_input_bound:` (the most bytes of a permission's input
+  a deadline), `press:` (the press bound a dialog's press waits, as `Sessions`' `Inlet` answers
+  it; without it a dialog's answer is refused `{:bad, :press}`, F-828), `take:` and
+  `claim_margin:` (an answer's clock and its claim's margin, 15 000 and 2 000 by default; see
+  `answer/5`), `tool_input_bound:` (the most bytes of a permission's input
   its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
   embedding app's tree; the library looks up no name).
   """
@@ -505,6 +527,13 @@ defmodule CodingAgentFramework.Prompts do
   for a dialog's press a restart cut; or the owner's other answers. Option `:timeout` (ms) for
   the read; the owner's call has its own bound.
 
+  Every step before the owner takes it lies inside one clock of 15 000 ms (F-828, `Menu.tla`):
+  a read that times out is `{:refused, {:not_taken, :read}}`; a claim `Acts` reads late writes
+  nothing (`{:refused, :caller_gone}`), and a claim whose answer was lost is read back, then
+  `{:refused, {:not_taken, :claim}}`, or `{:unknown, {:not_taken, {:claim, reason}}}` when the
+  read-back was lost too. A dialog's press carries the clock's end, past which `Sessions`
+  presses nothing. Each answer that does not end `{:ok, _}` is one log line naming its step.
+
       Prompts.answer(prompts, "permission:41", "allow", "person")
       #=> {:ok, :sent}
       Prompts.answer(prompts, "permission:41", "deny", "person")
@@ -513,17 +542,99 @@ defmodule CodingAgentFramework.Prompts do
   @spec answer(GenServer.server(), String.t(), term, String.t(), keyword) ::
           {:ok, term} | {:refused, term} | {:unknown, term}
   def answer(prompts, id, choice, who, opts \\ []) do
-    with true <- (is_binary(who) and String.trim(who) != "") or {:refused, {:bad, :who}},
-         {:ok, prompt, owners, notify} <- call(prompts, {:get, id}, opts),
-         true <- answerable?(prompt) or refused_status(prompt.status),
-         {:ok, act} <- choose(prompt, choice, who),
-         {:ok, row} <- answering(owners.acts, prompt, choice, who) do
-      answer = hand(owners, prompt, act, who)
+    began = System.monotonic_time(:millisecond)
+
+    with {:ok, _} <- at(:read, who?(who)),
+         {:ok, prompt, owners, notify} <- at(:read, read_prompt(prompts, id, opts)),
+         {:ok, _} <- at(:read, answerable?(prompt) or refused_status(prompt.status)),
+         {:ok, act} <- at(:read, choose(prompt, choice, who)),
+         by = owners.clock.() + owners.take - (System.monotonic_time(:millisecond) - began),
+         {:ok, row} <- claim_answer(prompts, owners, prompt, choice, who, by) do
+      answer = hand(owners, prompt, act, who, press_opts(owners, by))
       Acts.answered(owners.acts, row, answer)
       settled(prompts, notify, prompt, answer)
-      answer
+      not_sent(id, :press, answer)
+    else
+      {:stop, step, answer} -> not_sent(id, step, answer)
     end
   end
+
+  defp who?(who), do: (is_binary(who) and String.trim(who) != "") or {:refused, {:bad, :who}}
+
+  # Each step's answer, or the step it stopped at with its answer, for the log line.
+  defp at(_step, true), do: {:ok, true}
+  defp at(_step, ok) when elem(ok, 0) == :ok, do: ok
+  defp at(step, answer), do: {:stop, step, answer}
+
+  # F-828: every answer that does not end sent is one line naming its prompt, the step it
+  # stopped at and why, so a person's press that never reached the screen is found.
+  defp not_sent(_id, _step, {:ok, _} = answer), do: answer
+
+  defp not_sent(id, step, answer) do
+    Logger.info("answer to #{id} not sent at #{step}: #{inspect(answer)}")
+    answer
+  end
+
+  # Step 1. A read that timed out changed nothing of the answer, so the person may answer again
+  # at once (`Menu.tla`'s ReadGone).
+  defp read_prompt(prompts, id, opts) do
+    case call(prompts, {:get, id}, opts) do
+      {:unknown, {:timeout, _}} -> {:refused, {:not_taken, :read}}
+      other -> other
+    end
+  end
+
+  # Step 2 (`Menu.tla`'s ActsClaim, ClaimLost, ActsRead and ReadBackLost). The claim's state is
+  # this try's own, so a claim whose answer was lost is read back by it. `Acts` refuses a claim
+  # read past `by - @claim_margin`, which leaves the margin for the read-back inside the clock.
+  # A dialog's row names `until`, its caller's last moment, which `sweep/1` settles it after.
+  defp claim_answer(prompts, owners, prompt, choice, who, by) do
+    clock = owners.clock
+    token = "answer:" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    until = until(owners, prompt, by)
+    claim_by = by - owners.claim_margin
+    if until, do: GenServer.cast(prompts, {:until, until})
+    call = [caller_deadline: claim_by, timeout: max(claim_by - clock.(), 0) + @reply]
+
+    case answering(owners.acts, prompt, choice, who, state: token, until: until, call: call) do
+      {:ok, row} -> {:ok, row}
+      {:refused, _} = refused -> {:stop, :claim, refused}
+      {:unknown, lost} -> read_back(owners, prompt.agent || prompt.id, token, by, lost)
+    end
+  end
+
+  defp until(%{press: press}, %{kind: "dialog"}, by) when is_integer(press),
+    do: by + press + @press_slack
+
+  defp until(_owners, _prompt, _by), do: nil
+
+  defp read_back(owners, target, token, by, lost) do
+    left = fn -> [timeout: max(by - owners.clock.(), 1)] end
+
+    case Acts.rows(owners.acts, [target: target, state: token], left.()) do
+      {:ok, []} ->
+        {:stop, :claim, {:refused, {:not_taken, :claim}}}
+
+      {:ok, [row]} ->
+        case Acts.settle(
+               owners.acts,
+               row.id,
+               :failed,
+               [reason: :caller_gone, free: true],
+               left.()
+             ) do
+          {:ok, _} -> {:stop, :claim, {:refused, {:not_taken, :claim}}}
+          _lost -> {:stop, :claim, {:unknown, {:not_taken, {:claim, lost}}}}
+        end
+
+      _lost ->
+        {:stop, :claim, {:unknown, {:not_taken, {:claim, lost}}}}
+    end
+  end
+
+  # Step 3: a press carries the clock's end, past which `Sessions` presses nothing.
+  defp press_opts(owners, by),
+    do: [press: owners[:press], caller_deadline: by, timeout: max(by - owners.clock.(), 1)]
 
   # F-295 (`Inbox.tla`'s CueSettled): the owner cues as it takes the answer, before its row in
   # `Acts` settles, and the read on that cue lists the prompt `answering`. Once the row has
@@ -542,18 +653,22 @@ defmodule CodingAgentFramework.Prompts do
   @doc """
   The answer's row in `Acts` (F-194, from F-179's new-4), claimed before the owner takes the
   answer and settled by the owner's answer (`Acts.answered/4`): actor `who`, target the prompt's
-  agent (its id when it has none, a login's), act `answer`, no state (each answer is an act of
-  its own: one the owner refused leaves the prompt open for the next), and in its `detail` the
-  prompt's `prompt` id, `kind`, `choice` as given, `opened_at` and `subagent`. Its `claimed_at`
-  is when it was answered, so the time to answer is read from the row, never guessed.
+  agent (its id when it has none, a login's), act `answer`, and in its `detail` the prompt's
+  `prompt` id, `kind`, `choice` as given, `opened_at` and `subagent`. Its `claimed_at` is when
+  it was answered, so the time to answer is read from the row, never guessed. Each answer is an
+  act of its own: one the owner refused leaves the prompt open for the next. Options (F-828):
+  `state:`, the try's own state, by which a caller reads back a claim whose answer it lost (none
+  by default); `until:`, written in the detail, the caller's last moment, after which an answer
+  still claimed is settled `unknown` (`Menu.tla`'s Sweep); `call:`, `Acts.claim/6`'s call
+  options (`caller_deadline:`, `timeout:`).
 
       Prompts.answering(acts, %{id: "permission:41", kind: "permission", agent: "app-unit",
         opened_at: 1_000, subagent: nil}, "allow", "sam")
       #=> {:ok, 12}
   """
-  @spec answering(GenServer.server(), prompt, term, String.t()) ::
+  @spec answering(GenServer.server(), prompt, term, String.t(), keyword) ::
           {:ok, Acts.id()} | {:refused, term} | {:unknown, term}
-  def answering(acts, prompt, choice, who) do
+  def answering(acts, prompt, choice, who, opts \\ []) do
     detail = %{
       prompt: prompt.id,
       kind: prompt.kind,
@@ -562,7 +677,17 @@ defmodule CodingAgentFramework.Prompts do
       subagent: prompt.subagent
     }
 
-    Acts.claim(acts, who, prompt.agent || prompt.id, nil, :answer, detail: detail)
+    detail = if opts[:until], do: Map.put(detail, :until, opts[:until]), else: detail
+    call = Keyword.get(opts, :call, [])
+
+    Acts.claim(
+      acts,
+      who,
+      prompt.agent || prompt.id,
+      opts[:state],
+      :answer,
+      [detail: detail] ++ call
+    )
   end
 
   @doc """
@@ -631,6 +756,7 @@ defmodule CodingAgentFramework.Prompts do
       owners = Map.new(~w(intake sessions mailbox watch acts)a, &{&1, Keyword.fetch!(opts, &1)})
       owners = Map.merge(owners, %{delegates: opts[:delegates], mains: opts[:mains]})
       owners = Map.merge(owners, %{refusals: opts[:refusals], read_back: opts[:read_back]})
+      clock = Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end)
 
       s = %{
         host: host,
@@ -644,10 +770,21 @@ defmodule CodingAgentFramework.Prompts do
         mdb: mdb,
         adb: adb,
         rdb: rdb,
-        # A dialog's press waits `Sessions`' own bound, which it asks of `Sessions` (F-245).
-        owners: Map.merge(owners, %{logins: opts[:logins], stream: opts[:stream]}),
+        # A dialog's press waits the press bound the tree gives (`press:`, F-828), the one
+        # `Sessions`' `Inlet` answers; an answer's caller reads the clock to set its deadline.
+        owners:
+          Map.merge(owners, %{
+            logins: opts[:logins],
+            stream: opts[:stream],
+            press: opts[:press],
+            clock: clock,
+            take: Keyword.get(opts, :take, @take),
+            claim_margin: Keyword.get(opts, :claim_margin, @claim_margin)
+          }),
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
-        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+        clock: clock,
+        # The timer of the next answer row past its `until` (`sweep/1`), and when it fires.
+        sweep: nil,
         tool_input_bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
         # id -> status, as the last read found them: what the next cue says moved.
         shown: %{},
@@ -687,7 +824,7 @@ defmodule CodingAgentFramework.Prompts do
   defp maybe(path, open), do: open.(path)
 
   @impl true
-  def handle_continue(:read, s), do: {:noreply, s |> rebuild() |> reread()}
+  def handle_continue(:read, s), do: {:noreply, s |> rebuild() |> reread() |> arm()}
 
   @impl true
   # Every cue queued before this one is answered by this one read (F-316), as `HooksSilent`'s
@@ -701,6 +838,73 @@ defmodule CodingAgentFramework.Prompts do
   # (answered between two reads) is the inbox's now, so this read writes its close (F-297).
   def handle_cast({:settled, %{id: id} = prompt}, s),
     do: {:noreply, reread(%{s | seen: Map.put_new(s.seen, id, prompt)}, [id])}
+
+  # An answer about to be claimed names its `until`: the sweep's timer fires by then.
+  def handle_cast({:until, until}, s), do: {:noreply, arm(s, until)}
+
+  @impl true
+  def handle_info(:sweep, s), do: {:noreply, sweep(%{s | sweep: nil})}
+
+  # F-828 (`Menu.tla`'s Sweep): an answer row still claimed past its `until`, whose caller's
+  # wait has ended, so its claim's answer and its read-back were both lost. It is settled
+  # `unknown`, reason `caller_gone`, from here: at most `@sweep_rows` rows a turn, each settle
+  # bounded by what is left of `@sweep_budget`, so this process waits on `Acts` for at most that
+  # long and a waiting answer's read stays inside its clock. A settle that does not answer ends
+  # the turn and the timer tries again.
+  defp sweep(%{adb: nil} = s), do: s
+
+  defp sweep(s) do
+    ends = System.monotonic_time(:millisecond) + @sweep_budget
+
+    done =
+      Enum.reduce_while(overdue(s, s.clock.(), @sweep_rows), :ok, fn id, :ok ->
+        left = ends - System.monotonic_time(:millisecond)
+        fields = [reason: :caller_gone]
+
+        case left > 0 and Acts.settle(s.owners.acts, id, :unknown, fields, timeout: left) do
+          {:ok, _} -> {:cont, :ok}
+          # Settled meanwhile by its caller: nothing left to do for it.
+          {:refused, _} -> {:cont, :ok}
+          _ -> {:halt, :again}
+        end
+      end)
+
+    if done == :again, do: arm(s, s.clock.() + @sweep_again), else: arm(s)
+  end
+
+  # The ids of answer rows still claimed past their `until`, oldest first, at most `limit`.
+  defp overdue(s, now, limit) do
+    sql = """
+    SELECT id FROM acts WHERE act = 'answer' AND status = 'claimed' AND json_valid(detail)
+    AND json_extract(detail, '$.until') <= ?1 ORDER BY id LIMIT ?2
+    """
+
+    for [id] <- Store.query(s.adb, sql, [now, limit]), do: id
+  end
+
+  # The timer to the earliest `until` of an answer still claimed, as the ledger has them now.
+  defp arm(%{adb: nil} = s), do: s
+
+  defp arm(s) do
+    sql = """
+    SELECT min(json_extract(detail, '$.until')) FROM acts
+    WHERE act = 'answer' AND status = 'claimed' AND json_valid(detail)
+    """
+
+    case Store.query(s.adb, sql, []) do
+      [[until]] when is_integer(until) -> arm(s, until)
+      _none -> s
+    end
+  end
+
+  # The timer fires at `until`, or stays when it fires sooner already.
+  defp arm(%{sweep: {_ref, at}} = s, until) when at <= until, do: s
+
+  defp arm(s, until) do
+    with {ref, _at} <- s.sweep, do: Process.cancel_timer(ref)
+    ref = Process.send_after(self(), :sweep, max(until - s.clock.(), 0))
+    %{s | sweep: {ref, until}}
+  end
 
   @impl true
   def handle_call(request, from, state),
@@ -1991,6 +2195,39 @@ defmodule CodingAgentFramework.Prompts do
   defp choose(%{kind: "unreadable"}, choice, _who) when choice in @ways, do: {:ok, choice}
 
   defp choose(_prompt, _choice, _who), do: {:refused, {:bad, :choice}}
+  # F-828: a dialog's and a menu's press take the press options (`press_opts/2`); every other
+  # owner's call has its own bound.
+  defp hand(owners, %{kind: "dialog"} = prompt, label, who, press),
+    do: dialog(owners, prompt, label, [by: who] ++ press)
+
+  defp hand(owners, prompt, act, who, _press), do: hand(owners, prompt, act, who)
+
+  defp dialog(owners, %{agent: agent, id: "dialog:" <> key}, label, opts)
+       when binary_part(key, byte_size(key), -5) == ":menu" do
+    [_, at, "menu"] = String.split(key, ":")
+
+    case Sessions.answer_menu(owners.sessions, agent, int(at), label, opts) do
+      {:refused, {:answered, "unknown"}} -> {:refused, {:status, "unknown"}}
+      {:refused, why} when why in [:no_session, :settled] -> {:refused, :settled}
+      {:refused, {why, _}} when why in [:answered, :not_running] -> {:refused, :settled}
+      other -> other
+    end
+  end
+
+  defp dialog(owners, %{agent: agent, id: id}, label, opts) do
+    [_, _, key, kind] = String.split(id, ":")
+    # A start's menu's id names its read, which the answer must still be for (F-206).
+    opts = if kind == "start_menu", do: opts ++ [at: int(key)], else: opts
+
+    case Sessions.answer_dialog(owners.sessions, agent, kind, label, opts) do
+      {:refused, why}
+      when why == :no_session or elem(why, 0) in [:answered, :not_on_dialog, :shown, :read] ->
+        {:refused, :settled}
+
+      other ->
+        other
+    end
+  end
 
   # The owner takes the answer, in the caller's process; its refusal of a request no longer
   # waiting is the same `settled` as the read's. A stream's request: its fold refuses an
@@ -2026,35 +2263,6 @@ defmodule CodingAgentFramework.Prompts do
     case Intake.answer(owners.intake, int(n), decision, by: who) do
       {:refused, {:not_held, _}} -> {:refused, :settled}
       other -> other
-    end
-  end
-
-  defp hand(owners, %{kind: "dialog", agent: agent, id: "dialog:" <> key}, label, who)
-       when binary_part(key, byte_size(key), -5) == ":menu" do
-    [_, at, "menu"] = String.split(key, ":")
-    opts = [by: who]
-
-    case Sessions.answer_menu(owners.sessions, agent, int(at), label, opts) do
-      {:refused, {:answered, "unknown"}} -> {:refused, {:status, "unknown"}}
-      {:refused, why} when why in [:no_session, :settled] -> {:refused, :settled}
-      {:refused, {why, _}} when why in [:answered, :not_running] -> {:refused, :settled}
-      other -> other
-    end
-  end
-
-  defp hand(owners, %{kind: "dialog", agent: agent, id: id}, label, who) do
-    [_, _, key, kind] = String.split(id, ":")
-    # A start's menu's id names its read, which the answer must still be for (F-206).
-    at = if kind == "start_menu", do: [at: int(key)], else: []
-    opts = [by: who] ++ at
-
-    case Sessions.answer_dialog(owners.sessions, agent, kind, label, opts) do
-      {:refused, why}
-      when why == :no_session or elem(why, 0) in [:answered, :not_on_dialog, :shown, :read] ->
-        {:refused, :settled}
-
-      other ->
-        other
     end
   end
 
