@@ -191,6 +191,57 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     refute alive?(ctx.old)
   end
 
+  # RefreshRead after a restart: a read cut by the restart is read again, and launched once.
+  test "a restart while the stop is asked reads again, and launches once", ctx do
+    plan(ctx, :stop, [{:hold, self()}])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:stop_held, holder}, scaled(15_000)
+
+    Process.exit(mover(), :kill)
+    send(holder, :go)
+    assert %{move: "stopping", status: "running"} = row(ctx)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert asked(ctx) == [@new]
+  end
+
+  # Verified after a restart: the new process is read again, never launched again.
+  test "a restart while it verifies reads the new process again, and launches once", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, new} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+
+    Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+    set_facts(ctx, {:current, @new})
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act, scaled(20_000))
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil))
+    assert pid == new.pid
+    assert asked(ctx) == [@new]
+  end
+
+  # RefreshBack after a restart: a way back cut before its resume is asked again, since the row
+  # is free and `Sessions` starts nothing for a call past its caller deadline.
+  test "a restart on the way back resumes the old program, once", ctx do
+    plan(ctx, :launch, [:ignored, {:hold, self()}])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:launch_held, _hook}, scaled(15_000)
+    assert %{move: "returning"} = returning = row(ctx)
+    assert Agents.free?(returning)
+
+    Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.session_id == ctx.sid
+    old = old_program(ctx.before)
+    assert asked(ctx) == [@new, old, old]
+  end
+
   defp refresh(program \\ @new), do: Mover.refresh(mover(), "handover", "main", program)
 
   defp mover, do: Process.get(:mover)
