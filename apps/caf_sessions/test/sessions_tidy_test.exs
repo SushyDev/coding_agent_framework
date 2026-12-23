@@ -125,7 +125,8 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     end
   end
 
-  # The gate: the pass's worker asks the test, and runs the function the test answers.
+  # The gate: the pass's worker asks the test, and runs the function the test answers. Each
+  # tidy removal asks `heavy:` again before it removes (F-689), so it asks the gate too.
   defp heavy_gate(test) do
     send(test, {:heavy_asked, self()})
 
@@ -145,6 +146,14 @@ defmodule CodingAgentFramework.SessionsTidyTest do
 
   defp held, do: fn -> {:refused, {:held, ["lease-1"]}} end
 
+  defp free, do: fn -> :ok end
+
+  # `n` asks answered free, by passes or removals in any order; then `n` removals settled.
+  defp removed!(ctx, asks, n) do
+    for _ <- 1..asks, do: heavy!(free())
+    settled(ctx, n)
+  end
+
   # The app's `Ends` ask, at a tree's start or an agent's end.
   defp asked!(ctx, name), do: assert({:ok, _} = Sessions.sweep(ctx.tidy, [name]))
 
@@ -160,8 +169,8 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     heavy!(held())
     # The timer, not a new end, asks again; a refusal again only waits once more.
     heavy!(held())
-    heavy!(fn -> :ok end)
-    assert {:ok, [%{target: "o1", outcome: "verified"}]} = settled(ctx, 1)
+    # The pass, then its removal.
+    assert {:ok, [%{target: "o1", outcome: "verified"}]} = removed!(ctx, 2, 1)
     refute File.exists?(path)
     assert [_] = passes(ctx)
     # Nothing is owed after the pass that served the end: no pass starts again.
@@ -176,10 +185,10 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     second = ended!(ctx, "o3", "unit/o3")
     asked!(ctx, "o3")
     asked!(ctx, "o3")
-    send(running, {:heavy, fn -> :ok end})
-    # Both ends came while the first pass ran: one pass more, with no wait for the timer.
-    heavy!(fn -> :ok end)
-    assert {:ok, [_, _]} = settled(ctx, 2)
+    send(running, {:heavy, free()})
+    # Both ends came while the first pass ran: one pass more, with no wait for the timer. Its
+    # ask and the first removal's come in either order, then the second removal's.
+    assert {:ok, [_, _]} = removed!(ctx, 3, 2)
     refute File.exists?(first) or File.exists?(second)
     refute_receive {:heavy_asked, _}, 500
   end
@@ -196,10 +205,10 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     assert {:refused, {:heavy, {:held, ["lease-1"]}}} = Task.await(task, scaled(5_000))
     # A dry pass that answers ok covers nothing either; the end is still owed after it.
     task = Task.async(fn -> Sessions.tidy(ctx.tidy) end)
-    heavy!(fn -> :ok end)
+    heavy!(free())
     assert {:ok, [%{path: ^path}]} = Task.await(task, scaled(5_000))
-    heavy!(fn -> :ok end)
-    assert {:ok, [_]} = settled(ctx, 1)
+    # The owed pass at once, then its removal.
+    assert {:ok, [_]} = removed!(ctx, 2, 1)
   end
 
   @tag tidy_retry: 600_000
@@ -212,8 +221,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
         refute_receive {:heavy_asked, _}, 300
         path = ended!(ctx, "o5", "unit/o5")
         asked!(ctx, "o5")
-        heavy!(fn -> :ok end)
-        assert {:ok, [_]} = settled(ctx, 1)
+        assert {:ok, [_]} = removed!(ctx, 2, 1)
         path
       end)
 
