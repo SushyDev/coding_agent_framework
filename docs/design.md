@@ -5860,7 +5860,9 @@ finished or failed one whose report is taken, or a refused one, once its agent r
 also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,
 7.5 s by default, half a state read's bound), each read taking what is left of it; past it the
 step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle
-goes on to the next row. A read that runs out is logged by its name with the time it was given
+goes on to the next row. A finished delegate whose transcript read ran out so rests (F-834a): that
+read is not made again for 60 s, doubling at each further cut to 300 s at most, unless an event of
+its session comes first. A read that runs out is logged by its name with the time it was given
 (F-636), so the log says which read held a step. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As

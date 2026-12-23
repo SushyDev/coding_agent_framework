@@ -224,6 +224,10 @@ defmodule CodingAgentFramework.Delegates do
   @margin 120_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
+  # F-834a: how long a finished delegate whose transcript read was cut rests before that read is
+  # made again: the first time, and at most, each cut after it doubling the last.
+  @rest 60_000
+  @rest_most 300_000
   # F-543: 4 h, longer than the longest gate run a delegate waits on in the background.
   @open_bound 14_400_000
 
@@ -789,6 +793,9 @@ defmodule CodingAgentFramework.Delegates do
           # stop was handed on.
           end_bound: Keyword.get(opts, :end_bound, @end_bound),
           quiet: %{},
+          # F-834a: a finished delegate whose transcript read was cut: row id to the state it
+          # was cut in, when it is read again, and that wait's length.
+          rests: %{},
           # F-543: an interactive delegate's report chain open with background work, past
           # `open_bound:` from when this process first read its latest turn so: row id to that
           # turn's key and the read's time.
@@ -2034,7 +2041,8 @@ defmodule CodingAgentFramework.Delegates do
       | own: Map.drop(s.own, ids),
         turns: Map.drop(s.turns, ids),
         answered: Map.drop(s.answered, ids),
-        quiet: Map.drop(s.quiet, ids)
+        quiet: Map.drop(s.quiet, ids),
+        rests: Map.drop(s.rests, ids)
     }
   end
 
@@ -2255,10 +2263,14 @@ defmodule CodingAgentFramework.Delegates do
   # report stays the parent's row.
   defp settle_row(s, %{status: status} = row, agent) when status in ~w(finished failed) do
     s = if row.report == "held", do: hand(s, row, answer(row)), else: s
-    s = later_turns(s, row, agent)
+    key = rest_key(s, row, agent)
+    rests? = rests?(s, row, key)
+    s = if rests?, do: s, else: s |> later_turns(row, agent) |> rested(row, key)
 
     cond do
       Agents.ended?(agent) or Agents.moving?(agent) -> s
+      # Its seat is asked for at rest too: a message to it waits for that.
+      rests? -> seat(s, row, agent)
       not Agents.free?(agent) -> s |> seat(row, agent) |> own_end(Table.get(s.db, row.id), agent)
       # F-454: a row stopped unreported has no report to wait for; its agent ends once free.
       status == "failed" or row.report == "unreported" or delivered?(s, row) -> ended(s, row)
@@ -2283,6 +2295,45 @@ defmodule CodingAgentFramework.Delegates do
   # a kill, and nothing of the row moves until the move is done.
   defp settle_row(s, row, agent) do
     if orphan?(s, row, agent), do: orphaned(s, row, agent), else: live_row(s, row, agent)
+  end
+
+  # F-834a: a read of a finished delegate's later turns that ran out of its step's budget was made
+  # again at every settle, each time from the start, and held the whole settle up for that
+  # budget. Such a delegate rests: no read of its transcript, and no end of its own, which stands
+  # on that read, until the rest is over or an event of its session (a turn begun or ended is
+  # one) moves its state. A read skipped decides what an unread one does, nothing. In memory: a
+  # restart reads it at once.
+  defp rest_key(s, %{status: "finished", report: "taken"}, agent) do
+    with :interactive <- how(agent),
+         true <- Agents.running?(agent),
+         {:ok, %{offset: offset}} <- hooked(s, agent) do
+      {agent.account, agent.session_id, offset}
+    else
+      _ -> nil
+    end
+  end
+
+  defp rest_key(_s, _row, _agent), do: nil
+
+  defp rests?(_s, _row, nil), do: false
+
+  defp rests?(s, row, key) do
+    case s.rests[row.id] do
+      %{key: ^key, until: until} -> s.clock.() < until
+      _ -> false
+    end
+  end
+
+  # The state is the one read before the cut read, so an event during it ends the rest.
+  defp rested(s, row, key) do
+    if key != nil and s.ends != nil and s.ends - now() <= 0 do
+      last = s.rests[row.id]
+      ms = if match?(%{key: ^key}, last), do: min(last.ms * 2, @rest_most), else: @rest
+      wake = woken(last[:wake], ms)
+      put_in(s.rests[row.id], %{key: key, until: s.clock.() + ms, ms: ms, wake: wake})
+    else
+      %{s | rests: Map.delete(s.rests, row.id)}
+    end
   end
 
   # A kept request with no account is an earlier build's (`taken_up/2`), which settles as before.

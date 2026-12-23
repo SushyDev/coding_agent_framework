@@ -1055,6 +1055,63 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert [_, _] = turn_notices(ctx)
   end
 
+  # F-834a: a finished delegate whose transcript read ran out of its row's budget was read again at
+  # every settle, each time for the whole budget. It rests: a later settle asks the reader nothing
+  # until the rest is over or its session has an event. A turn it took meanwhile is told after.
+  test "a finished delegate whose transcript read was cut rests before the next read", ctx do
+    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: 1_000, end_bound: 86_400_000])
+    {path, id} = running(ctx, "unit/one", 1)
+    lines(path, [reply("m9", "Done.")])
+    done? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, done?)
+    assert {:ok, []} = told_after_read(ctx, path, 0)
+    sid = Path.basename(path, ".jsonl")
+    wake = "<task-notification>\n<status>completed</status>\n</task-notification>"
+
+    reader = GenServer.whereis(ctx.dopts[:transcripts])
+    :ok = :sys.suspend(reader)
+    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+    # The event makes any rest a busy host gave it before this one void.
+    hook!(ctx, sid)
+    lines(path, [user(wake), Map.put(reply("m10", "It passed."), "uuid", "r-own")])
+    settle(ctx)
+    assert %{ms: 60_000} = settle(ctx).rests[id]
+    cut = asked(ctx, reader)
+    assert cut > 0
+
+    for _ <- 1..3, do: settle(ctx)
+    assert asked(ctx, reader) == cut
+
+    # An event of its session, a turn begun or ended, has it read at the next settle.
+    hook!(ctx, sid)
+    assert %{ms: 60_000} = settle(ctx).rests[id]
+    again = asked(ctx, reader)
+    assert again > cut
+
+    # The rest over, it is read again, and cut again it rests twice as long, up to the most.
+    waits =
+      for ms <- [60_000, 120_000, 240_000, 300_000] do
+        Agent.update(ctx.clock, &(&1 + ms))
+        settle(ctx).rests[id].ms
+      end
+
+    assert waits == [120_000, 240_000, 300_000, 300_000]
+    assert asked(ctx, reader) > again
+    assert turn_notices(ctx) == []
+
+    :ok = :sys.resume(reader)
+    Agent.update(ctx.clock, &(&1 + 300_000))
+    assert {:ok, [%{text: told}]} = told_after_read(ctx, path, 1)
+    assert told =~ "It passed."
+    assert settle(ctx).rests == %{}
+  end
+
+  # The calls of this `Delegates` that wait in the suspended reader's mailbox.
+  defp asked(ctx, reader) do
+    {:messages, messages} = Process.info(reader, :messages)
+    Enum.count(messages, &match?({:"$gen_call", {pid, _}, _} when pid == ctx.delegates, &1))
+  end
+
   # F-758 (`TurnKept.tla`): a running delegate's turn was read from its brief's mark to the end of
   # its transcript at every settle. It is kept while the reader's offset stands. A settle reads a
   # running row's text twice once it moved: for its turn and for its own turns (`turns_read/4`).
