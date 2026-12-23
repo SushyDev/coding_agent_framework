@@ -227,15 +227,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
       intake = start.(prune_every: 3_600_000)
       for n <- 1..5, do: add(db, "Stop", "s#{n}", old)
 
-      # A connection closing holds the lock for a moment too (F-327): the hold waits it out.
-      hold = fn ->
-        case Store.hold(path) do
-          {:ok, _} = ok -> ok
-          other -> {:not_yet, other}
-        end
-      end
-
-      {:ok, held} = TestHost.await(hold, TestHost.scaled(10_000))
+      held = hold(path)
 
       try do
         assert tick(intake) == []
@@ -275,7 +267,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
     } do
       intake = start.(prune_every: 3_600_000)
       note = add(db, "Notification", nil, old)
-      {:ok, held} = Store.hold(path)
+      held = hold(path)
 
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
@@ -306,6 +298,20 @@ defmodule CodingAgentFramework.IntakePruneTest do
     after
       0 -> []
     end
+  end
+
+  # The file's write lock, from another connection. Beside a live Intake, a connection that
+  # closes holds the lock for a moment too (F-327), so the hold waits that out, to a bound.
+  defp hold(path) do
+    hold = fn ->
+      case Store.hold(path) do
+        {:ok, _} = ok -> ok
+        other -> {:not_yet, other}
+      end
+    end
+
+    {:ok, held} = TestHost.await(hold, TestHost.scaled(10_000))
+    held
   end
 
   defp add(db, event, session, at, opts \\ []) do
