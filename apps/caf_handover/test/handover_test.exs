@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.HandoverTest do
     config
   end
 
-  defp start(ctx, config) do
+  defp start(ctx, config, id \\ :handover) do
     test = self()
 
     opts = [
@@ -40,8 +40,17 @@ defmodule CodingAgentFramework.HandoverTest do
       clock: fn -> Agent.get(ctx.clock, & &1) end
     ]
 
-    pid = start_supervised!({Handover, opts}, id: System.unique_integer())
-    assert_receive {:cue, %{topic: "handover"}}
+    pid = start_supervised!({Handover, opts}, id: id)
+    # The first pass runs before any call (`handle_continue`), and tells before it answers, so
+    # its cue, if it wrote, is here once the rows answer: taken, so a test waits on its own.
+    assert {:ok, _} = Handover.rows(pid)
+
+    receive do
+      {:cue, %{topic: "handover"}} -> :ok
+    after
+      0 -> :ok
+    end
+
     pid
   end
 
@@ -141,11 +150,34 @@ defmodule CodingAgentFramework.HandoverTest do
            } = rows(pid)
   end
 
+  test "a hold a new target ended stays ended at the next restart, its read unknown", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    current = %{row("a", :current, nil) | attempt: 0}
+    failed = row("x", :failed, %{outcome: :back, new: "x", old: nil})
+    Table.save(db, "ws", [current, failed], [])
+    runs(ctx, "a", @release)
+    Agent.update(ctx.facts, &Map.put(&1, "x", {:unknown, :registry_unread}))
+    agents = %{"a" => %{model: "m-2"}, "x" => %{model: "m-1"}}
+    {:ok, config} = Config.new(%{release: @release, agents: agents})
+
+    pid = start(ctx, config)
+    assert %{"x" => %{state: :waiting, reason: {:not_read, :release}}} = rows(pid)
+    assert %{state: :waiting} = Enum.find(Table.rows(db, "ws"), &(&1.agent == "x"))
+
+    :ok = stop_supervised(:handover)
+    pid = start(ctx, config)
+
+    assert %{
+             "a" => %{state: :waiting, reason: :free},
+             "x" => %{state: :waiting, reason: {:not_read, :release}}
+           } = rows(pid)
+  end
+
   test "an agent the declaration no longer names loses its row", ctx do
     runs(ctx, "a", @release)
     runs(ctx, "b", @release)
-    pid = start(ctx, config(~w(a b)))
-    :ok = stop_supervised(pid)
+    _pid = start(ctx, config(~w(a b)))
+    :ok = stop_supervised(:handover)
     _pid = start(ctx, config(~w(a)))
     {:ok, db} = Table.open(ctx.db)
     assert [%{agent: "a", state: :current}] = Table.rows(db, "ws")
@@ -153,7 +185,7 @@ defmodule CodingAgentFramework.HandoverTest do
 
   test "a pass that meets the busy store changes nothing, and runs again", ctx do
     pid = start(ctx, config(~w(a)))
-    {:ok, held} = Store.hold(ctx.db)
+    {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     runs(ctx, "a", @release)
 
     ExUnit.CaptureLog.capture_log(fn ->

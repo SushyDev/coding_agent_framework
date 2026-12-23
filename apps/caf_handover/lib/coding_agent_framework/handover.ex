@@ -94,7 +94,10 @@ defmodule CodingAgentFramework.Handover do
   @spec writes() :: [String.t()]
   def writes, do: ~w(handover)
 
-  @doc "A cue of a topic it reads: a pass, at once and never twice queued for one cue."
+  @doc """
+  A cue of a topic it reads: it asks for a pass and answers at once. Every cue that comes
+  before that pass runs shares it, so a burst of cues costs one pass.
+  """
   @spec cue(GenServer.server(), map) :: :ok
   def cue(handover, _cue), do: GenServer.cast(handover, :pass)
 
@@ -119,6 +122,7 @@ defmodule CodingAgentFramework.Handover do
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           rows: nil,
           unread: false,
+          queued: false,
           timer: nil,
           busy: %{skipped: 0, streak: 0}
         }
@@ -133,10 +137,18 @@ defmodule CodingAgentFramework.Handover do
   @impl true
   def handle_continue(:pass, s), do: {:noreply, pass(s)}
 
+  # A cue only queues a pass, once: the cues behind it in the mailbox are handled before the
+  # pass runs, and its reads come after them, so it answers them all.
   @impl true
-  def handle_cast(:pass, s), do: {:noreply, pass(s)}
+  def handle_cast(:pass, %{queued: true} = s), do: {:noreply, s}
+
+  def handle_cast(:pass, s) do
+    send(self(), :queued)
+    {:noreply, %{s | queued: true}}
+  end
 
   @impl true
+  def handle_info(:queued, s), do: {:noreply, pass(%{s | queued: false})}
   def handle_info(:pass, s), do: {:noreply, pass(%{s | timer: nil})}
 
   @impl true
@@ -160,7 +172,10 @@ defmodule CodingAgentFramework.Handover do
   defp judge(s) do
     order = Config.order(s.config)
     targets = Map.new(order, &{&1, target(s.config, &1)})
-    stored = if s.rows, do: s.rows, else: restarted(Table.rows(s.db, s.host), targets)
+    # What the table holds, which each change is found against, and the rows this pass judges
+    # from: after a restart under a new target, those differ.
+    written = s.rows || Map.new(Table.rows(s.db, s.host), &{&1.agent, &1})
+    stored = if s.rows, do: written, else: restarted(written, targets)
     now = s.clock.()
 
     {own, unread} =
@@ -173,8 +188,8 @@ defmodule CodingAgentFramework.Handover do
 
     own = Map.new(own)
     rows = Map.new(order, fn a -> {a, placed(s.config, own, a) |> stamped(stored[a], now)} end)
-    changed = Enum.filter(order, &(rows[&1] != stored[&1]))
-    gone = Map.keys(stored) -- order
+    changed = Enum.filter(order, &(rows[&1] != written[&1]))
+    gone = Map.keys(written) -- order
 
     if changed != [] or gone != [] do
       Table.save(s.db, s.host, Enum.map(changed, &rows[&1]), gone)
@@ -189,8 +204,6 @@ defmodule CodingAgentFramework.Handover do
   # is judged again, its hold and pass ended (`Handover.tla`'s Restart and Rejudged). An act
   # under way keeps its own target, so its row says nothing of the target now.
   defp restarted(rows, targets) do
-    rows = Map.new(rows, &{&1.agent, &1})
-
     new? =
       Enum.any?(rows, fn {a, r} ->
         Map.has_key?(targets, a) and not under_way?(r) and r.target != targets[a]

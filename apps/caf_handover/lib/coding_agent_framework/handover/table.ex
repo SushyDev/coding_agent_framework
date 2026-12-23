@@ -84,7 +84,10 @@ defmodule CodingAgentFramework.Handover.Table do
 
   defp row([agent, state, attempt, act, since, data]) do
     state = Enum.find(@states, &(Atom.to_string(&1) == state))
-    rest = :erlang.binary_to_term(data, [:safe])
+    # Not `:safe`: the file is the queue's own, and a reason may hold an atom no module loaded
+    # yet names (a part's refusal); `:safe` would raise on it, and the raise would end the
+    # queue at each start until the tree's restart budget is spent.
+    rest = :erlang.binary_to_term(data)
     Map.merge(%{agent: agent, state: state, attempt: attempt, act: act, since: since}, rest)
   end
 end
