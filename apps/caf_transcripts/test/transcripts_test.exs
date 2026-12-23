@@ -679,12 +679,19 @@ defmodule CodingAgentFramework.TranscriptsTest do
       # A read moves it before it answers; a reader that ended leaves no offset behind.
       {:ok, %{failed: []}} = Transcripts.read(t)
       assert {:ok, 2 * byte_size(one)} == Transcripts.offset(t, "a", "s1")
+
+      # A file shrunk is folded again from its start, and its count of rewrites moves.
+      File.write!(ctx.path, one)
+      {:ok, %{failed: []}} = Transcripts.read(t)
+      reached = {:ok, %{offset: byte_size(one), rewrites: 1}}
+      assert reached == Transcripts.reached(t, "a", "s1")
       GenServer.stop(t)
       assert {:refused, :no_transcripts} = Transcripts.offset(t, "a", "s1")
 
-      # Started again, it answers what it stored.
+      # Started again, with no pass and no read, it answers what it stored: the offset and the
+      # rewrites, which a kept read stands on (F-834, `TurnKept.tla`'s ReaderRestart).
       {:ok, t} = Transcripts.start_link(Keyword.put(ctx.opts, :programs, programs))
-      assert {:ok, 2 * byte_size(one)} == Transcripts.offset(t, "a", "s1")
+      assert reached == Transcripts.reached(t, "a", "s1")
     end
 
     # F-767: a settle pass read each row's transcript through the reader's process, and waited
