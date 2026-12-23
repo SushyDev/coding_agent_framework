@@ -423,10 +423,18 @@ defmodule CodingAgentFramework.Records do
     do: {:reply, {:refused, {:bad, :by}}, s}
 
   defp write_call(request, _by, s) do
+    # The requests are read before the write's transaction (F-836): read inside it, a slow
+    # read of the two sources held the shared file's write lock for as long as it took.
+    if marks?(request) and s.requests != nil, do: scan(s)
     {reply, ids} = written(Table.transaction(s.db, fn -> write(s, request) end))
     if ids != [], do: s.notify.(%{topic: "records", ids: ids})
     {:reply, reply, s}
   end
+
+  # Whether the write marks its caller's newest open request (`mark_newest/3`).
+  defp marks?({:mark, _by, %{key: _}}), do: true
+  defp marks?({:create, _by, %{asked: true}}), do: true
+  defp marks?(_request), do: false
 
   defp write(_s, {:create, _by, f}) when not is_map(f), do: {:refused, {:bad, :fields}}
 
@@ -700,10 +708,12 @@ defmodule CodingAgentFramework.Records do
   end
 
   # Marks `agent`'s newest open request with `fields`: its source, or nil when none is open.
+  # It runs in the write's transaction, so it reads only the requests kept: `write_call/3`
+  # scanned the sources before.
   defp mark_newest(%{requests: nil}, _agent, _fields), do: nil
 
   defp mark_newest(s, agent, fields) do
-    case List.last(open_requests(s, agent)) do
+    case List.last(Table.open_requests(s.db, agent)) do
       nil ->
         nil
 
@@ -774,11 +784,17 @@ defmodule CodingAgentFramework.Records do
 
     {found, moved} = Requests.read(s.requests, places, s.clock.())
 
-    # The requests before the places: a stop between them reads the rows again, and a request
-    # read again is kept once. (Inside a write's transaction when a write reads.)
-    Table.add_requests(s.db, found)
-    if moved.intake != kept.intake, do: Table.put_place(s.db, "intake", moved.intake)
-    if moved.mailbox != kept.mailbox, do: Table.put_place(s.db, "mailbox", moved.mailbox)
+    # The file is locked only here, for the rows found and the places, in one transaction
+    # (F-836). Only this process moves the places, so the read before it is still current.
+    if found != [] or moved != kept do
+      Table.transaction(s.db, fn ->
+        Table.add_requests(s.db, found)
+        if moved.intake != kept.intake, do: Table.put_place(s.db, "intake", moved.intake)
+        if moved.mailbox != kept.mailbox, do: Table.put_place(s.db, "mailbox", moved.mailbox)
+      end)
+    end
+
+    :ok
   end
 
   # The sweep (`Records.tla`'s Sweep): each open request whose turn ended with no hold to keep

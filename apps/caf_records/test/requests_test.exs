@@ -13,6 +13,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Records
   alias CodingAgentFramework.InjectedTurns
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Records.{Requests, Table}
   alias CodingAgentFramework.Records.Extension, as: Verb
 
@@ -427,6 +428,37 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
 
     assert source == "prompt:test:#{asked}"
     assert Table.place(table, "intake") == asked
+  end
+
+  # F-836: `agent:` runs while the sources are read. Another connection takes the write lock
+  # there and lets it go, which it cannot do while the read is inside a write's transaction.
+  test "a mark and an asked create read the requests with no write lock held", ctx do
+    me = self()
+
+    agent = fn "work", sid ->
+      case Store.hold(ctx.db) do
+        {:ok, held} -> send(me, {:lock, Store.let_go(held)})
+        other -> send(me, {:lock, other})
+      end
+
+      @sessions[sid]
+    end
+
+    stop_supervised!(:first)
+    records = start(ctx, :probed, agent: agent)
+
+    asked = prompt(ctx, "s1", "Add dark mode.")
+    change = %{key: "none", reason: "a thanks"}
+    assert {:ok, %{source: source}} = Records.mark(records, "app-main", change)
+    assert source == "prompt:test:#{asked}"
+    assert_received {:lock, :ok}
+
+    asked = prompt(ctx, "s1", "And the footer.")
+    fields = %{kind: "feature", title: "The footer", asked: true}
+    assert {:ok, %{marked: marked}} = Records.create(records, "app-main", fields)
+    assert marked == "prompt:test:#{asked}"
+    assert_received {:lock, :ok}
+    refute_received {:lock, _}
   end
 
   # The lines of `part`'s skip warning that `pid` logged (F-469): one per streak.
