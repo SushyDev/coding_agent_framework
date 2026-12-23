@@ -2191,8 +2191,10 @@ any reply does (new-4).
   read (`Schedule.tla`'s `NoGrantToGone`, F-276). The call itself carries the time its caller
   stops waiting (its send time plus its timeout, on the VM's monotonic clock both read), so a
   call that waited in the mailbox past it, or whose caller died, answers `{:refused,
-  :caller_gone}` when read, writes no row and is not queued: nobody reads that answer
-  (`LateHoldsNothing`, F-306). A refusal is final for its request
+  :caller_gone}` when read, writes no row and is not queued
+  (`LateHoldsNothing`, F-306). A caller whose own timer has not
+  fired yet still reads it, and `Scheduler.request/3` gives it that timer's `unknown` (F-832).
+  A refusal is final for its request
   id, holds nothing, is a row the `Tracker` shows, and is never a failed run. Requests are
   idempotent by request id: the lease is looked up before any refusal is decided, so a second
   request answers the lease already granted.

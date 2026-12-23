@@ -87,7 +87,8 @@ defmodule CodingAgentFramework.Scheduler do
   A refused request is a row too, so a view shows it, but for one: a call read after its
   caller stopped waiting (its call's `timeout:` passed while the call waited in the mailbox,
   or its process died) answers `{:refused, :caller_gone}`, writes no row and is not queued,
-  since nobody reads that answer (F-306, `Schedule.tla`'s `LateHoldsNothing`). A queued request is never granted once
+  since it holds nothing (F-306, `Schedule.tla`'s `LateHoldsNothing`); a caller that still
+  reads it gets the unknown its timer gives (F-832, `request/3`). A queued request is never granted once
   its caller is gone: the grant reads the deadline the request carries against the clock and
   whether the caller's process lives, before its timer or monitor is read (`Schedule.tla`'s
   `NoGrantToGone`). The queue is in memory, so after a restart a requester still waiting asks
@@ -388,7 +389,11 @@ defmodule CodingAgentFramework.Scheduler do
   @spec writes() :: [String.t()]
   def writes, do: ~w(scheduler:*)
 
-  @doc "Asks for a lease (see the module's doc). Option `timeout:` (ms, default 5 000)."
+  @doc """
+  Asks for a lease (see the module's doc). Option `timeout:` (ms, default 5 000). A call the
+  `Scheduler` read after that bound answers `{:unknown, {:timeout, ms}}`, whichever comes
+  first, its late refusal or this caller's own timer (F-832).
+  """
   @spec request(GenServer.server(), map, keyword) ::
           {:ok, map}
           | {:queued,
@@ -398,8 +403,16 @@ defmodule CodingAgentFramework.Scheduler do
   def request(scheduler, request, opts \\ []) do
     # The time this caller stops waiting rides with the call, so a call read after it is
     # refused rather than granted to nobody (F-306).
-    by = mono() + Keyword.get(opts, :timeout, @call)
-    call(scheduler, {:request, request, self(), by}, opts)
+    timeout = Keyword.get(opts, :timeout, @call)
+    by = mono() + timeout
+
+    # F-832: that refusal can come just before this caller's own timer fires, and then it is
+    # read. It says what the timer would have said, so it is the same answer: a caller that
+    # asks again after an unknown one must not end for a refusal meant for nobody.
+    case call(scheduler, {:request, request, self(), by}, opts) do
+      {:refused, :caller_gone} -> {:unknown, {:timeout, timeout}}
+      answer -> answer
+    end
   end
 
   @doc """
