@@ -564,6 +564,9 @@ Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars, uvars>>
 \* A step of the move's leaves the refresh's variables as they are.
 H(A) == A /\ UNCHANGED <<hvars, uvars>>
 
+\* A step of the refresh's leaves a stop with no answer as it is.
+R(A) == A /\ UNCHANGED uvars
+
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
 Here == record.account
@@ -1786,7 +1789,7 @@ MoveNext ==
     \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
     \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled)
 
-Next == H(MoveNext) \/ (RefreshNext /\ UNCHANGED uvars) \/ UnansweredNext
+Next == H(MoveNext) \/ R(RefreshNext) \/ UnansweredNext
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -1819,19 +1822,19 @@ Fairness ==
     /\ ~Endless => WF_vars(Kept(\E b \in bg : BgEnds(b)))
     /\ WF_vars(H(DrainBoundPasses)) /\ WF_vars(H(Escalates))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
-    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
-    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
-    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars, hvars>>)
+    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
+    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
+    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
     /\ WF_vars(H(Taken)) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(H(ActSettles))
     \* A refresh's steps are the Mover's and Sessions' own, and the clock passes the verify
     \* deadline; the report is not fair, as a process may never report. The stop of a wrong new
     \* process waits on its safe read, enabled again and again, and a person in front of it
     \* clears the box at last (only while it verifies).
-    /\ WF_vars(RefreshRead) /\ WF_vars(RefreshLaunch) /\ WF_vars(Verified)
-    /\ WF_vars(VerifyBoundPasses) /\ SF_vars(RefreshKill) /\ WF_vars(RefreshBack)
-    /\ WF_vars(phase = "verifying" /\ BoxCleared)
-    /\ WF_vars(CopiedTo) /\ WF_vars(CopiedBack)
-    /\ WF_vars(BeginPasses) /\ WF_vars(Swept)
+    /\ WF_vars(R(RefreshRead)) /\ WF_vars(R(RefreshLaunch)) /\ WF_vars(R(Verified))
+    /\ WF_vars(R(VerifyBoundPasses)) /\ SF_vars(R(RefreshKill)) /\ WF_vars(R(RefreshBack))
+    /\ WF_vars(R(phase = "verifying" /\ BoxCleared))
+    /\ WF_vars(R(CopiedTo)) /\ WF_vars(R(CopiedBack))
+    /\ WF_vars(R(BeginPasses)) /\ WF_vars(R(Swept))
     \* The Mover's own timer asks a stop again while the row runs (F-827); under NoStopAgain only
     \* a cue does, and an idle session gives none. Give-up and a late read happen or not.
     /\ Break # "NoStopAgain" => WF_vars(U(StopAskedAgain))
@@ -2031,9 +2034,13 @@ NoSecondLaunch == [][(inflight # "none" /\ inflight' = inflight) => nextPid' = n
 \* A row left down is down for good until a resume (F-687): no process of it runs, no start of
 \* it is in flight, and it keeps no move phase, so a plain resume takes it. With the move's
 \* phases this is the whole of "on exactly one account, or one a resume can finish". Under
-\* NoCallerDeadline a start taken late comes up after the move left the row down.
+\* NoCallerDeadline a start taken late comes up after the move left the row down. A start
+\* Sessions read in time and has no row for yet (`taken`, F-829) may still be under way: its
+\* caller has given up, so Sessions refuses it before its row. Under LateRows it writes the
+\* row all the same, which `Starting` then shows.
 StrandedIsDown ==
-    (phase = "failed" /\ ~AtLimit) => (procs = {} /\ inflight = "none" /\ ~Starting)
+    (phase = "failed" /\ ~AtLimit) =>
+        (procs = {} /\ inflight \in {"none", "taken"} /\ ~Starting)
 
 \* A row left down runs again once a plain resume is asked, on the account its row names, where
 \* the conversation is, unless that account is refused by then (a resume then picks another,
