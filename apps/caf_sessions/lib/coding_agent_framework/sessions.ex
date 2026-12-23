@@ -1178,7 +1178,7 @@ defmodule CodingAgentFramework.Sessions do
       end
     end
 
-    {:noreply, owing(state, :adopt, &adopted/1)}
+    {:noreply, state |> owing(:adopt, &adopted/1) |> owing(:unmarked, &unmarked/1)}
   end
 
   defp adopted(state) do
@@ -1809,7 +1809,9 @@ defmodule CodingAgentFramework.Sessions do
 
           {:noreply, put_in(state.pending[name], %{pending | kind: :end_press, row: row})}
         else
-          {:refused, {why, _}} when why in [:no_exit, :answered] ->
+          # An exit answer already claimed (`{:acts, _}`: its free is owed, F-792) is one a
+          # press cannot take now, as a marked one: SIGTERM, never a refused end (EndEnds).
+          {:refused, {why, _}} when why in [:no_exit, :answered, :acts] ->
             case term_dialog(state, name, pending) do
               {:ok, state} -> {:noreply, state}
               unread -> {:reply, {:refused, unread}, state}
@@ -2116,19 +2118,34 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   def handle_info(:adopt = message, state), do: {:noreply, owing(state, message, &adopted/1)}
+  def handle_info(:unmarked = message, state), do: {:noreply, owing(state, message, &unmarked/1)}
 
-  # A start's answer `Acts` could not write for its busy store (`done/4`).
+  # A start's answer `Acts` could not write for its busy store (`done/4`): owed again, in its
+  # turn, while `Acts` answers its own busy store.
   def handle_info({:act_answer, act, answer} = message, state) do
     answered = fn state ->
-      case Acts.answered(state.acts, act, answer) do
-        # `Acts` answers its own busy store so: owed again, in its turn.
-        {:unknown, :store_busy} -> raise Store.Busy, waited: Store.busy_bound()
-        _ -> state
-      end
+      busy!(Acts.answered(state.acts, act, answer))
+      state
     end
 
     {:noreply, owing(state, message, answered)}
   end
+
+  # A take's claim whose mark met the busy store (`write_mark/4`, F-792): freed as a refusal's,
+  # since nothing was pressed. Owed, in its turn, while `Acts` answers its own busy store; one
+  # adopt freed first is refused `{:not_open, _}`, which is dropped.
+  def handle_info({:act_free, act} = message, state) do
+    free = fn state ->
+      busy!(free_act(state.acts, act))
+      state
+    end
+
+    {:noreply, owing(state, message, free)}
+  end
+
+  # A press's mark and its act's answer, after its caller was told (`pressed/3`, F-792).
+  def handle_info({:press_marked, press, answer} = message, state),
+    do: {:noreply, owing(state, message, &marked(&1, press, answer))}
 
   # A stop's late write, owed when its deadline passed with the store busy (`overdue/1`). Made
   # only while the row is still that stop: stopping, by the same process, with no call under way.
@@ -2239,48 +2256,18 @@ defmodule CodingAgentFramework.Sessions do
     {:noreply, state}
   end
 
-  # An unknown row's look asked by a settle (`peek/2`): one look per name at a time, in a task
-  # linked to this process, so a pane read (up to `@read` ms) never holds the other calls.
-  def handle_info({:peek, name}, state) do
-    row = Table.get(state.db, state.host.name, name)
+  # A look asked by a settle (`peek/2`) of an unknown row, or by a dialog's press answered
+  # (F-792): one look per name at a time, in a task linked to this process, so a pane read (up
+  # to `@read` ms) never holds the other calls. A row a call is under way for is its call's.
+  def handle_info({:peek, name} = message, state),
+    do: {:noreply, owing(state, message, &peek_task(&1, name))}
 
-    if Map.has_key?(state.peeking, name) or Map.has_key?(state.pending, name) or
-         not match?(%{status: "unknown", role: "parent"}, row) do
-      {:noreply, state}
-    else
-      {inlet, release, started} = {state.inlet, row.release, row.started_at}
-
-      task =
-        Task.async(fn ->
-          answer =
-            try do
-              Inlet.look(inlet, name, release, timeout: @read)
-            catch
-              how, _ -> {:unknown, {how, :look}}
-            end
-
-          {:looked, name, started, answer}
-        end)
-
-      {:noreply, look_later(%{state | peeking: Map.put(state.peeking, name, task.ref)})}
-    end
-  end
-
-  # That look answered: it is the row's only while the row is still the same start, unknown,
-  # and no call is under way for its name.
-  def handle_info({ref, {:looked, name, started, answer}}, state) when is_reference(ref) do
+  # That look answered: it is the row's only while the row is still the same start, unknown or
+  # on a dialog, with no press and no call under way for its name.
+  def handle_info({ref, {:looked, name, started, answer}} = message, state)
+      when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    state = %{state | peeking: Map.delete(state.peeking, name)}
-
-    case Table.get(state.db, state.host.name, name) do
-      %{status: "unknown", started_at: ^started} = row ->
-        unless Map.has_key?(state.pending, name), do: shown(state, row, answer)
-
-      _ ->
-        :ok
-    end
-
-    {:noreply, look_later(state)}
+    {:noreply, owing(state, message, &looked_at(&1, name, started, answer))}
   end
 
   # A start's release read again (`reread/3`, F-410), or a settled row's (F-424).
@@ -2299,17 +2286,8 @@ defmodule CodingAgentFramework.Sessions do
 
   # A settle's read again of a running or unknown row's nil release (F-424): one read per name
   # at a time, none while a call is under way for it, by the path the row keeps.
-  def handle_info({:reread, name}, state) do
-    row = Table.get(state.db, state.host.name, name)
-
-    if Map.has_key?(state.rereading, name) or Map.has_key?(state.pending, name) or
-         not rereadable?(state, row) do
-      {:noreply, state}
-    else
-      task = release_task(state.host, row.claude, name, row.started_at)
-      {:noreply, %{state | rereading: Map.put(state.rereading, name, task.ref)}}
-    end
-  end
+  def handle_info({:reread, name} = message, state),
+    do: {:noreply, owing(state, message, &reread_task(&1, name))}
 
   # A sweep ended (F-311): its path is given back, and the next name's turn is taken. Its
   # outcome is its act's.
@@ -2570,6 +2548,57 @@ defmodule CodingAgentFramework.Sessions do
     end)
   end
 
+  defp peek_task(state, name) do
+    row = Table.get(state.db, state.host.name, name)
+
+    if Map.has_key?(state.peeking, name) or Map.has_key?(state.pending, name) or
+         not match?(%{status: status, role: "parent"} when status in ["unknown", "dialog"], row) do
+      state
+    else
+      {inlet, release, started} = {state.inlet, row.release, row.started_at}
+
+      task =
+        Task.async(fn ->
+          answer =
+            try do
+              Inlet.look(inlet, name, release, timeout: @read)
+            catch
+              how, _ -> {:unknown, {how, :look}}
+            end
+
+          {:looked, name, started, answer}
+        end)
+
+      look_later(%{state | peeking: Map.put(state.peeking, name, task.ref)})
+    end
+  end
+
+  # The name stays `peeking` until this runs whole, so an owed look stays the latest one.
+  defp looked_at(state, name, started, answer) do
+    case Table.get(state.db, state.host.name, name) do
+      %{status: status, started_at: ^started} = row when status in ["unknown", "dialog"] ->
+        unless Map.has_key?(state.pending, name) or Dialog.pressing?(row),
+          do: shown(state, row, answer)
+
+      _ ->
+        :ok
+    end
+
+    look_later(%{state | peeking: Map.delete(state.peeking, name)})
+  end
+
+  defp reread_task(state, name) do
+    row = Table.get(state.db, state.host.name, name)
+
+    if Map.has_key?(state.rereading, name) or Map.has_key?(state.pending, name) or
+         not rereadable?(state, row) do
+      state
+    else
+      task = release_task(state.host, row.claude, name, row.started_at)
+      %{state | rereading: Map.put(state.rereading, name, task.ref)}
+    end
+  end
+
   # A row with no call under way whose release a settle reads again (F-424): an interactive one,
   # running or unknown, with a nil release, the path it launched, and an `Inlet` to read its pane
   # by the release.
@@ -2761,13 +2790,9 @@ defmodule CodingAgentFramework.Sessions do
     do: {:refused, :no_inlet}
 
   defp press(state, row, kind, label, by, from, ending, rule) do
-    taken = %{start: row.started_at, dialog: kind, mark: Dialog.from_mark(row, kind)}
-    # Each menu of one start is its own read, and its own claim (F-206).
-    taken = if kind == :start_menu, do: Map.put(taken, :read, Dialog.shown(row).at), else: taken
-
-    with {:ok, act} <- answer_act(state, by, row.name, taken, rule[:detail]) do
+    with {:ok, act} <- answer_act(state, by, row.name, taken(row, kind), rule[:detail]) do
       answers = Dialog.mark(row, kind, label, "pressing", act: act)
-      write(state, row, Map.get(rule, :fields, []) ++ [answers: answers])
+      write_mark(state, row, Map.get(rule, :fields, []) ++ [answers: answers], act)
       {inlet, press} = {state.inlet, state.press}
       {name, release, as} = {row.name, row.release, Dialog.press_kind(row, kind)}
 
@@ -2786,6 +2811,61 @@ defmodule CodingAgentFramework.Sessions do
       :ok
     end
   end
+
+  # The state a dialog's answer is claimed on: the row's start, the kind, and its mark now, so
+  # a cut press a person cleared takes a new claim. Each menu of one start is its own read, and
+  # its own claim (F-206).
+  defp taken(row, kind) do
+    taken = %{start: row.started_at, dialog: kind, mark: Dialog.from_mark(row, kind)}
+    if kind == :start_menu, do: Map.put(taken, :read, Dialog.shown(row).at), else: taken
+  end
+
+  # Dialog.tla's TakeUnmarked (F-792). The claim and its mark are written in one handler, so no
+  # other message runs between them. A mark that meets the busy store pressed nothing: its claim
+  # is freed as a refusal's (`{:act_free, act}`, FreeOwed), and the busy store is raised on, for
+  # `Skip.call`'s unknown or `owe/4`, whose rerun claims again.
+  defp write_mark(state, row, fields, act) do
+    write(state, row, fields)
+  rescue
+    busy in Store.Busy ->
+      if act, do: send(self(), {:act_free, act})
+      reraise busy, __STACKTRACE__
+  end
+
+  defp free_act(acts, act), do: Acts.settle(acts, act, :failed, reason: :store_busy, free: true)
+
+  # Dialog.tla's Adopt (F-792). A take's claim whose free a restart lost stays `claimed`, and
+  # its state is the next answer's, which it would refuse for good. So each row's open claim on
+  # the state its dialog's next answer takes is freed when no mark names its act, by id: a press
+  # goes only after its mark, in the claim's own handler, so that claim never pressed and cannot.
+  # A claim this life's own busy take left is freed here too; its owed free is then refused
+  # `{:not_open, _}`. A busy read frees nothing and is owed; a free run again is refused so.
+  defp unmarked(%{acts: nil} = state), do: state
+
+  defp unmarked(state) do
+    for status <- ~w(starting dialog unknown),
+        row <- Table.with_status(state.db, state.host.name, status),
+        %{kind: kind} <- [Dialog.shown(row)],
+        act <- claimed(state, row.name, taken(row, kind)),
+        act != Dialog.answers(row)[kind][:act] do
+      busy!(free_act(state.acts, act))
+    end
+
+    state
+  end
+
+  defp claimed(state, name, taken) do
+    filter = [target: name, act: "answer_startup", state: Store.text(taken), status: "claimed"]
+
+    case busy!(Acts.rows(state.acts, filter)) do
+      {:ok, rows} -> Enum.map(rows, & &1.id)
+      _ -> []
+    end
+  end
+
+  # `Acts` answers its own busy store `{:unknown, :store_busy}`: raised, so the message is owed.
+  defp busy!({:unknown, :store_busy}), do: raise(Store.Busy, waited: Store.busy_bound())
+  defp busy!(answer), do: answer
 
   # A menu's answer is an act in `Acts`, as a dialog's: actor the person, state the row's start
   # and the read that found the menu, so it is answered once.
@@ -2845,10 +2925,18 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # The press's answer is a fact once its task ends, so its caller is told first (F-792). The
+  # mark and the act's answer are a message of their own, owed while the store is busy: the row
+  # reads `pressing` meanwhile, so nothing presses it again, and a restart cuts it.
+  defp pressed(state, press, answer) do
+    if press.from, do: GenServer.reply(press.from, answer)
+    owing(state, {:press_marked, press, answer}, &marked(&1, press, answer))
+  end
+
   # Dialog.tla's Pressed: sent or unknown stays marked, and only a refusal, which pressed
-  # nothing, takes the mark back. The next screen, a dialog or the start going on, is the row's
-  # now, not at the next look.
-  defp pressed(state, %{name: name, kind: kind, label: label} = press, answer) do
+  # nothing, takes the mark back. An end's press goes on to its end, which waits for the mark
+  # (EndDone). Else the next screen, a dialog or the start going on, is read now, in a task.
+  defp marked(state, %{name: name, kind: kind, label: label} = press, answer) do
     mark =
       case answer do
         {:ok, :sent} -> "sent"
@@ -2858,13 +2946,12 @@ defmodule CodingAgentFramework.Sessions do
 
     row = Table.get(state.db, state.host.name, name)
     if row, do: write(state, row, answers: Dialog.mark(row, kind, label, mark))
-    if press.act, do: Acts.answered(state.acts, press.act, answer)
-    if press.from, do: GenServer.reply(press.from, answer)
+    state = if press.act, do: answer_act(state, press.act, answer), else: state
 
     if press[:ending] do
       end_pressed(state, name, answer)
     else
-      if row, do: look_at(state, Table.get(state.db, row.host, name))
+      if row, do: send(self(), {:peek, name})
       look_later(state)
     end
   end
