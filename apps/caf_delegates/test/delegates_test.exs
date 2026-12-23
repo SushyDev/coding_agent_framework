@@ -3018,7 +3018,9 @@ defmodule CodingAgentFramework.DelegatesTest do
   test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
     acts = acts(ctx)
     standin = start_supervised!({__MODULE__.HeldClaim, {acts.pid, self()}})
-    restart(ctx, acts: standin, row_budget: 1_000)
+    # Scaled: a step whose reads leave under 500 ms makes no claim at all.
+    budget = scaled(1_000)
+    restart(ctx, acts: standin, row_budget: budget)
     {id, name} = delivered(ctx)
     quiet_seen(ctx, id)
     delegates = current(ctx)
@@ -3032,7 +3034,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # Held once the step whose claim ran out has ended. A claim of a later settle is held too.
     :ok = :sys.suspend(delegates, scaled(10_000))
     on_exit(fn -> if Process.alive?(delegates), do: :sys.resume(delegates) end)
-    tick(ctx, 2_000)
+    tick(ctx, 2 * budget)
     assert ctx.dopts[:clock].() >= deadline
     answers = __MODULE__.HeldClaim.release(standin)
     assert answers != [] and Enum.all?(answers, &(&1 == {:refused, :caller_gone}))
