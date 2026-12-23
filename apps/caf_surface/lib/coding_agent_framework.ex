@@ -93,7 +93,7 @@ defmodule CodingAgentFramework do
   use Supervisor
 
   alias CodingAgentFramework.{AbsentMains, Accounts, Acts, AppWidgets, ClaudeCLI, Copies}
-  alias CodingAgentFramework.{Delegates, Grants, Handover}
+  alias CodingAgentFramework.{Delegates, Feeds, Grants, Handover}
 
   alias CodingAgentFramework.{
     Holder,
@@ -1024,6 +1024,17 @@ defmodule CodingAgentFramework do
   end
 
   @doc """
+  Subscribes `pid` to the feed of `kind` (`:agents`, the rows of agents and delegates) in
+  `scope`: `Feeds.subscribe/4` through the instance's `Registry`. The answer is the snapshot,
+  then `{:caf_feed, ref, …}` messages come in order (`docs/design.md`, "Feeds").
+  """
+  @spec subscribe_feed(String.t(), atom, term, pid) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def subscribe_feed(instance, kind, scope, pid \\ self()) do
+    with {:ok, name} <- registry(instance), do: Feeds.subscribe(name, kind, scope, pid)
+  end
+
+  @doc """
   Ends a subscription `subscribe/2` made. Answers `:ok`, `{:refused, :no_instance}`,
   `{:refused, :no_subscription}`, or `{:unknown, reason}`.
   """
@@ -1399,6 +1410,7 @@ defmodule CodingAgentFramework do
       tracker: Tracker.reads(),
       mailbox: Mailbox.reads(),
       delegates: Delegates.reads(),
+      feed_agents: Feeds.reads(),
       mover: Mover.reads(),
       scheduler: Scheduler.reads(),
       mains: Mains.reads(),
@@ -2542,10 +2554,9 @@ defmodule CodingAgentFramework do
            sweep = &Sessions.sweep(pid.(:sessions), &1)
            {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
          end},
-        # An agent's pane as an app's open chat watches it (F-750). Next to last, so its
-        # restart restarts only the handover queue, which reads its own table again; the agent
-        # rows give the release its running session started with, on its own connection
-        # (F-768).
+        # An agent's pane as an app's open chat watches it (F-750). Its restart restarts only the
+        # handover queue, which reads its own table again, and the feed; the agent rows give the
+        # release its running session started with, on its own connection (F-768).
         {:pane_watch,
          fn _ ->
            {PaneWatch,
@@ -2553,11 +2564,21 @@ defmodule CodingAgentFramework do
             locate: &pane_locate(c, w.pane_agents, &1),
             name: {:via, Elixir.Registry, {names(c.instance), :pane_watch}}}
          end}
-      ] ++ handover(c, w, notify)
+      ] ++
+      handover(c, w, notify) ++
+      [
+        # Last, so its restart, a new file's included, restarts no other part. It comes after
+        # `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the feed reads
+        # the whole table when it starts (F-755b).
+        {:feed_agents,
+         fn _ ->
+           {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
+         end}
+      ]
   end
 
-  # F-788: the handover queue, last, so its end restarts no other part. With no `handover` in
-  # the config there is none. Its rows are its own table's in the home's file.
+  # F-788: the handover queue, next to last, so its end restarts only the feed. With no
+  # `handover` in the config there is none. Its rows are its own table's in the home's file.
   defp handover(%Config{handover: nil}, _w, _notify), do: []
 
   defp handover(c, w, notify) do

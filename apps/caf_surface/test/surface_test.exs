@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++
         ~w(prompts prompts_reader mains absent_mains limits stuck_backgrounds hooks_silent)a ++
-        ~w(interventions records mcp mcp_http ends refusals pane_watch)a
+        ~w(interventions records mcp mcp_http ends refusals pane_watch feed_agents)a
 
     # A part per records repo the config declares (F-492).
     keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
@@ -1633,7 +1633,9 @@ defmodule CodingAgentFramework.SurfaceTest do
       :absent_mains,
       :limits,
       :refusals,
-      :handover
+      :handover,
+      # The feed of agents reads both tables at their writers' cues (F-755).
+      :feed_agents
     ],
     # A start that waits at a usage limit is a limit prompt (F-196), and a waited resume's end
     # settles its healer's claim (F-203).
@@ -1650,7 +1652,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       :refusals
     ],
     # A start tied to a feature moves it (F-431).
-    "delegates" => [:mailbox, :scheduler, :prompts, :records],
+    "delegates" => [:mailbox, :scheduler, :prompts, :records, :feed_agents],
     # A remedy answered `act` stays in the inbox until its act's row ends (F-196).
     "acts" => [:prompts, :handover],
     # An account's record marks and moves its delegates (F-416b), and starts a delegate's start
