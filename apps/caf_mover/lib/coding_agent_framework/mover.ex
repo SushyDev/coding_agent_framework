@@ -20,8 +20,13 @@ defmodule CodingAgentFramework.Mover do
   2. `stopping`: `Sessions.stop/3` `for: :move`, the SIGTERM by the row's pid and start time
      once the session reads idle (or, at a usage limit, shows Claude Code's own wait or its
      menu: F-191) and no row to it is sending, then the wait for the exit and
-     the dead socket. A stop refused (a turn runs) is asked again only on a reader's cue
-     (`registry:`, `stream:`), when the evidence of the turn can have changed. An interactive
+     the dead socket. A stop that answers anything but done is asked again after a step (5 s)
+     by the Mover's own timer while `Sessions`' row still runs, and on each reader's cue
+     (`registry:`, `stream:`), until the move's deadline; the row names the answer, such as
+     `store_busy` (F-827, `Move.tla`'s StopAskedAgain). Once the row is `stopping` the SIGTERM
+     is `Sessions`' alone and the stop is never asked again, whatever the answer said. Each
+     stop carries its `caller_deadline:`, so one read after it is given up writes nothing
+     (LateStopRead). An interactive
      session's file says `shell`, not `idle`, while a background command runs after its turn
      ended (Claude Code 2.1.322), so the stop waits for its background commands too.
 
@@ -558,7 +563,14 @@ defmodule CodingAgentFramework.Mover do
       {name, call} ->
         {why, pending} = Map.pop(s.pending, name)
         s = %{s | calls: Map.delete(s.calls, name), pending: pending}
-        s = if answer == :again, do: ask_again(s, name), else: s
+
+        s =
+          case answer do
+            :again -> ask_again(s, name, :cue)
+            :retry -> ask_again(s, name, :evidence)
+            _ -> s
+          end
+
         why = stronger(why, next(call.kind, answer))
 
         # The rows waiting their turn go first, so a row that asks again waits behind them.
@@ -578,12 +590,12 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # A resume whose `usable:` answered unknown asks again (F-211).
-  def handle_info({:ask, name}, s) do
+  def handle_info({:ask, name, why}, s) do
     s = %{s | asks: Map.delete(s.asks, name)}
 
     case Agents.get(s.agents, name) do
       nil -> {:noreply, s}
-      row -> {:noreply, step(s, row, :cue)}
+      row -> {:noreply, step(s, row, why)}
     end
   end
 
@@ -878,7 +890,12 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp refresh_stop_asked(s, row),
-    do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
+    do: Sessions.stop(s.sessions, row.name, stop_options(s, :refresh))
+
+  # Each stop's bounds, and its caller's deadline by the clock (F-827): a stop `Sessions` reads
+  # after this call gave up writes nothing.
+  defp stop_options(s, how),
+    do: [for: how, timeout: s.stop, within: s.stop, caller_deadline: s.clock.() + s.stop]
 
   defp refresh_stopped(s, row, {:refused, why}),
     do: unbegun(s, row, held(s, row, why))
@@ -1005,11 +1022,12 @@ defmodule CodingAgentFramework.Mover do
 
     stop =
       if held == [],
-        do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
+        do: Sessions.stop(s.sessions, row.name, stop_options(s, :refresh))
 
     case stop do
       nil -> waits(s, row, held)
-      {:refused, why} -> waits(s, row, held(s, row, why))
+      # F-827: a refusal is asked again after a step too, as an idle process gives no cue.
+      {:refused, why} -> again(waits(s, row, held(s, row, why)))
       {:unknown, _} = unknown -> stop_unknown(s, row, unknown)
       _stopped -> :next
     end
@@ -1341,7 +1359,8 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  # The stop asked, or asked again on a reader's cue while its process still runs. Once the
+  # The stop asked, or asked again on a reader's cue or the Mover's own timer (`:retry`, taken
+  # as evidence) while `Sessions`' row still runs. Once the
   # SIGTERM went and the process ends, the move goes on whatever the deadline.
   defp stopping(s, row, why) do
     cond do
@@ -1363,21 +1382,35 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  # Refused (a turn runs), the stop is asked again on a reader's cue; done, the row is free. A
-  # refusal names what holds the move (F-690).
+  # Done, the row is free. Any other answer decides nothing (F-827, `Move.tla`'s StopAskedAgain):
+  # the row does. While `Sessions`' row still runs, no SIGTERM went or will go (a late read is
+  # refused by the caller's deadline), so the row names the answer (F-690) and the stop is asked
+  # again after a step, with no cue. A row stopping is `Sessions`' stop, never asked again.
   defp stop(s, row) do
-    case Sessions.stop(s.sessions, row.name, for: :move, timeout: s.stop, within: s.stop) do
-      {:refused, why} ->
-        Logger.debug("mover: the stop of #{row.name} was refused: #{inspect(why)}")
-        row = Agents.get(s.agents, row.name)
-        if row && Agents.running?(row), do: waits(s, row, held(s, row, why))
+    case Sessions.stop(s.sessions, row.name, stop_options(s, :move)) do
+      {:ok, _} ->
+        :next
 
-      _ ->
-        :ok
+      answer ->
+        Logger.debug("mover: the stop of #{row.name} answered #{inspect(answer)}")
+
+        case Agents.get(s.agents, row.name) do
+          nil ->
+            :retry
+
+          row ->
+            if Agents.running?(row),
+              do: retry(waits(s, row, held(s, row, refusal(answer)))),
+              else: :next
+        end
     end
-
-    :next
   end
+
+  defp refusal({:refused, why}), do: why
+  defp refusal(unknown), do: unknown
+
+  defp retry(:ok), do: :retry
+  defp again(:ok), do: :again
 
   # F-690 (`Move.tla`'s DrainBoundPasses): a drain always has its deadline and its bound on the
   # row, so a restart reads both. A row with none, from an older life, is given them now.
@@ -1407,6 +1440,7 @@ defmodule CodingAgentFramework.Mover do
       %{"kind" => "dialog"} -> {:not_idle, "waiting"}
       %{"kind" => "draft", "refused" => refused} -> {:draft, refused}
       %{"kind" => "stop", "refused" => refused} -> {:stop, refused}
+      %{"kind" => "stop", "unknown" => why} -> {:unknown, why}
       %{"status" => status} -> {:not_idle, status}
       nil -> nil
     end
@@ -1454,6 +1488,7 @@ defmodule CodingAgentFramework.Mover do
   # A panel shows it, so it is one short word: the reason's own name, without what it carries.
   defp code({outcome, why}) when outcome in [:refused, :unknown], do: code(why)
   defp code(why) when is_atom(why) and why != nil, do: Atom.to_string(why)
+  defp code(why) when is_binary(why), do: why
   defp code(why) when is_tuple(why) and is_atom(elem(why, 0)), do: Atom.to_string(elem(why, 0))
   defp code(_why), do: "unknown"
 
@@ -1492,6 +1527,8 @@ defmodule CodingAgentFramework.Mover do
   defp turn(_row, {:draft, refused}), do: [%{"kind" => "draft", "refused" => refused}]
   # F-788: any other refusal of the stop is named too, not only logged.
   defp turn(_row, {:stop, refused}), do: [%{"kind" => "stop", "refused" => refused}]
+  # F-827: a stop that answered unknown is named by its reason's code, such as `store_busy`.
+  defp turn(_row, {:unknown, why}), do: [%{"kind" => "stop", "unknown" => code(why)}]
   defp turn(_row, refusal), do: [%{"kind" => "stop", "refused" => inspect(refusal)}]
 
   # Past the move's deadline the move is given up, unless it escalated and nothing but the
@@ -1573,6 +1610,7 @@ defmodule CodingAgentFramework.Mover do
   defp name(%{"kind" => "sending"} = b, _now), do: "rows being delivered #{inspect(b["ids"])}"
   defp name(%{"kind" => "call"} = b, _now), do: "run_delegate calls #{inspect(b["keys"])}"
 
+  defp name(%{"kind" => "stop", "unknown" => why}, _now), do: "the stop's unknown answer (#{why})"
   defp name(%{"kind" => kind} = b, _now) when kind in ~w(draft stop),
     do: "the stop's last refusal #{b["refused"]}"
 
@@ -1692,10 +1730,12 @@ defmodule CodingAgentFramework.Mover do
 
   defp waits_on(_s, _row, _why), do: :ok
 
-  defp ask_again(s, name) do
+  # `why` is the step's on the timer: a stop asked again (`:retry`, F-827) is taken as evidence,
+  # so `stopping/3` asks it with no reader's cue.
+  defp ask_again(s, name, why) do
     if Map.has_key?(s.asks, name),
       do: s,
-      else: put_in(s.asks[name], Process.send_after(self(), {:ask, name}, @step))
+      else: put_in(s.asks[name], Process.send_after(self(), {:ask, name, why}, @step))
   end
 
   defp resume_on(s, row, account) do

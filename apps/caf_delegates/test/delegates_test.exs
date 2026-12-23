@@ -201,7 +201,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStop do
     {:reply, :ok, %{s | held: nil}}
   end
 
-  def handle_call({{:stop, name, _, _, _}, _steps}, from, %{armed: true} = s) do
+  def handle_call({{:stop, name, _, _, _, _}, _steps}, from, %{armed: true} = s) do
     send(s.test, {:stop_held, name})
     {:noreply, %{s | held: from, armed: false}}
   end

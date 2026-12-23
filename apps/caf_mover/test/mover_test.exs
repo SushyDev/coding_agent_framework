@@ -58,6 +58,53 @@ defmodule CodingAgentFramework.MoverTest.LateSessions do
   end
 end
 
+defmodule CodingAgentFramework.MoverTest.StopSessions do
+  @moduledoc false
+  # Plays `Sessions` for a move's stop (F-827). Each move's stop is counted, sent to the test as
+  # `{:stop_asked, n}`, and takes the next of the test's plans: `:pass` (the default) goes to the
+  # real `Sessions`; `{:answer, a}` answers `a` and does nothing, as a stop whose first write met
+  # the busy store does; `:lost` goes to the real `Sessions` and answers `{:unknown, :stand_in}`;
+  # `{:late, ms}` answers `{:unknown, {:timeout, 0}}` at once, as a caller whose bound passed
+  # reads, then moves the clock `ms` on and hands the request to the real `Sessions`, its answer
+  # sent to the test as `{:late_answer, answer}`. Every other call goes to the real `Sessions`.
+  use GenServer
+
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+
+  @impl true
+  def init({sessions, plans, clock, test}),
+    do: {:ok, %{sessions: sessions, plans: plans, clock: clock, test: test, asked: 0}}
+
+  @impl true
+  def handle_call({{:stop, _, :move, _, _, _}, _} = request, from, s) do
+    s = %{s | asked: s.asked + 1}
+    send(s.test, {:stop_asked, s.asked})
+
+    case Agent.get_and_update(s.plans, &next/1) do
+      :pass ->
+        {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+      {:answer, answer} ->
+        {:reply, answer, s}
+
+      :lost ->
+        GenServer.call(s.sessions, request, 60_000)
+        {:reply, {:unknown, :stand_in}, s}
+
+      {:late, ms} ->
+        GenServer.reply(from, {:unknown, {:timeout, 0}})
+        Agent.update(s.clock, &(&1 + ms))
+        send(s.test, {:late_answer, GenServer.call(s.sessions, request, 60_000)})
+        {:noreply, s}
+    end
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+  defp next([plan | rest]), do: {plan, rest}
+  defp next([]), do: {:pass, []}
+end
+
 defmodule CodingAgentFramework.MoverTest do
   @moduledoc """
   `Mover` against `model/tla/Move.tla`, over a real `Sessions`, `Mailbox`, `Intake` behind
@@ -403,6 +450,97 @@ defmodule CodingAgentFramework.MoverTest do
 
     assert why =~ "stranded"
     assert detail == ~s({"told":"ledger"})
+  end
+
+  # F-827, Move.tla's StopUnanswered and StopAskedAgain (NoStopAgain): an idle session gives no
+  # cue, so a stop whose first write met the busy store, or whose read was refused, is asked
+  # again by the Mover's own timer while the row still runs. The row names each answer meanwhile.
+  test "a stop answered unknown or refused while the row runs is asked again with no cue", ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    stops(ctx, [{:answer, {:unknown, :store_busy}}, {:answer, {:refused, {:unread, :no_inlet}}}])
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:stop_asked, 1}, scaled(10_000)
+    assert {:ok, held} = row_when(ctx, "main", &(&1.move == "stopping" and blockers(&1) != []))
+    assert [%{"kind" => "stop", "unknown" => "store_busy"}] = blockers(held)
+    assert %{status: "running"} = held
+    assert alive?(main.pid)
+
+    assert_receive {:stop_asked, 2}, scaled(15_000)
+
+    assert {:ok, held} =
+             row_when(
+               ctx,
+               "main",
+               &(&1.move == "stopping" and match?([%{"refused" => _}], blockers(&1)))
+             )
+
+    assert [%{"kind" => "stop", "refused" => "{:unread, :no_inlet}"}] = blockers(held)
+
+    assert_receive {:stop_asked, 3}, scaled(15_000)
+    assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert moved.session_id == main.sid
+    refute alive?(main.pid)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
+  # F-827, Move.tla's StopGivesUp (GivenUpRuns): a stop that stays unanswered while the row runs
+  # is given up at the move's deadline. No SIGTERM went, the session runs on, and the act names
+  # the answer.
+  test "a stop unanswered until the move's deadline gives the move up, the session running",
+       ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    stops(ctx, List.duplicate({:answer, {:unknown, :store_busy}}, 20))
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:stop_asked, 1}, scaled(10_000)
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping" and blockers(&1) != []))
+
+    Agent.update(ctx.clock, &(&1 + 120_000))
+    assert {:ok, row} = row_when(ctx, "main", &(&1.move == nil))
+    assert %{status: "running", account: "work"} = row
+    assert row.pid == main.pid and alive?(main.pid)
+    assert {:ok, %{outcome: "failed", reason: why}} = ended(ctx, act)
+
+    assert ["timeout", "stopping", [%{"kind" => "stop", "unknown" => "store_busy"}]] =
+             JSON.decode!(why)
+  end
+
+  # F-827, Move.tla's LateStopRead (LateStop): a stop `Sessions` reads after its caller's bound
+  # passed is refused `caller_gone` and writes nothing, so the row still runs and the Mover asks
+  # it again; that one ends the session.
+  test "a stop Sessions reads past its caller's deadline is refused, and asked again", ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    stops(ctx, [{:late, 5_001}])
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:late_answer, {:refused, :caller_gone}}, scaled(10_000)
+    assert %{status: "running"} = row(ctx, "main")
+    assert alive?(main.pid)
+
+    assert_receive {:stop_asked, 2}, scaled(15_000)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    refute alive?(main.pid)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
+  # F-827, Move.tla's OneTermPerProc (TermAgain): a stop whose answer is lost after `Sessions`
+  # took it leaves the row stopping. The row decides, so the stop is never asked again, and the
+  # move goes on once the process is gone.
+  test "a stop whose answer is lost after Sessions took it is never asked again", ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    stops(ctx, [:lost])
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    refute alive?(main.pid)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert_received {:stop_asked, 1}
+    refute_received {:stop_asked, 2}
   end
 
   # F-798, Move.tla's Cleared: a call of the session that waits for a delegate's report holds the
@@ -1440,6 +1578,15 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   defp blockers(row), do: Agents.move(row).waits["blockers"] || []
+
+  # The Mover asks its stops of `StopSessions`, which takes `plans` in turn (F-827).
+  defp stops(ctx, plans) do
+    plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :stops))
+    sessions = {__MODULE__.StopSessions, {ctx.sessions, plans, ctx.clock, self()}}
+    sessions = start_supervised!(sessions)
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :sessions, sessions)})
+  end
 
   # What agent `name`'s move waits on, `{:ok, blockers}` once its row names some (for `await`).
   defp held_by(ctx, name) do
