@@ -41,7 +41,8 @@ defmodule CodingAgentFramework.RepoActsTest do
       echo) shift; for a in "$@"; do printf '%s\\n' "$a"; done ;;
       head) #{git} rev-parse HEAD ;;
       fail) echo "half done"; echo "no such record: $2" >&2; exit 3 ;;
-      slow) exec #{sleep} 30 ;;
+      # Longer than any scaled timeout: the test waits for the timeout to end it, never for it.
+      slow) exec #{sleep} 600 ;;
       mess) echo junk > facts/junk.md; echo changed >> facts/K-1.md; echo messed ;;
       status) if [ -z "$(#{git} status --porcelain)" ]; then echo clean; else echo dirty; fi ;;
       hold)
