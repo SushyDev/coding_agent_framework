@@ -1206,14 +1206,25 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     opts = [projects: projects, mailbox: standin, row_budget: 1_000, tell_reserve: 1_500]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts ++ [end_bound: 86_400_000]))
 
+    # F-854: the session's last event is read before the turn is there, so no event after the
+    # held step ends a rest that step began: it must begin none.
+    {:ok, before} = await(fn -> read_at(ctx, id) end)
+    hook!(ctx, Path.basename(path, ".jsonl"))
+
+    {:ok, _} =
+      await(fn ->
+        case read_at(ctx, id) do
+          {:ok, ^before} -> :not_yet
+          answer -> answer
+        end
+      end)
+
     lines(path, [
       user(@wake),
       Map.put(reply("m2", "It passed."), "uuid", "r-own"),
       user("And now?"),
       Map.put(reply("m3", "Other."), "uuid", "r-person")
     ])
-
-    hook!(ctx, Path.basename(path, ".jsonl"))
 
     {ms, log} =
       own_log(fn ->
@@ -2610,6 +2621,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp settle(ctx) do
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     :sys.get_state(ctx.delegates)
+  end
+
+  # The session state a settle last read row `id`'s later turns at.
+  defp read_at(ctx, id) do
+    case settle(ctx).reads[id] do
+      %{key: key} when key != nil -> {:ok, key}
+      _ -> :not_yet
+    end
   end
 
   # Cues until the watchdog reads a stall state at an offset other than `before`; its offset.

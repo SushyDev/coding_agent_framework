@@ -1977,7 +1977,9 @@ defmodule CodingAgentFramework.Delegates do
     answer = call.(left)
     ms = now() - began
     took(step, ms)
-    s = put_in(s.tell.left, left - ms)
+    # F-854: the reads' budget does not run while a call tells. Counted in it, a slow Mailbox
+    # made a whole read look cut (`rested/3`), and a finished row with news untold rested 60 s.
+    s = %{s | ends: s.ends + ms, tell: %{s.tell | left: left - ms}}
 
     case answer do
       {:unknown, {:timeout, n}} when is_integer(n) ->
