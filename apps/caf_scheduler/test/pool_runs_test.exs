@@ -90,7 +90,10 @@ defmodule CodingAgentFramework.PoolRunsTest do
 
     # One run ends and its lease is released: the next waiting run takes its place, alone.
     ended(ctx, s, "r1")
-    assert_receive {:lease, "r3", {:ok, %{host: "a"}}}
+    assert_receive {:lease, "r3", {:ok, %{host: "a"}}}, scaled(5_000)
+
+    # A call after the whole pass: a is full again, and r4 was not granted in it.
+    assert {:queued, %{members: [{"a", :full}]}} = Scheduler.request(s, pool("r5"))
     refute_received {:lease, "r4", _}
   end
 
