@@ -64,7 +64,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
            }
 
     # Each call's row is its hold's: a decision's names the app as its actor; a pass has none.
-    assert [r1, r2, r3, r4] = rows(db)
+    assert [r1, r2, r3, r4] = rows(intake, db)
 
     assert Enum.map([r1, r2, r3, r4], &{&1.key, &1.actor, &1.hold}) == [
              {"PreToolUse:s1:t1", "app", "answered"},
@@ -112,7 +112,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     # The plug marks a row answered after it writes the response (Hold's Marked), by a cast from
     # this process; a call after it is answered once the cast was handled (F-320).
     :sys.get_state(intake)
-    assert [r1, r2, r3] = rows(db)
+    assert [r1, r2, r3] = rows(intake, db)
     assert Enum.map([r1, r2, r3], &{&1.actor, &1.hold}) == List.duplicate({"app", "answered"}, 3)
     # The row keeps what the agent asked and what the app sent in its place.
     assert JSON.decode!(r1.data)["tool_input"] == %{"x" => 1}
@@ -140,7 +140,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     # t5's row is marked answered by the plug's cast after the response (F-319's new-3).
     :sys.get_state(intake)
 
-    assert Enum.map(rows(db), &{&1.hold, &1.problem}) == [
+    assert Enum.map(rows(intake, db), &{&1.hold, &1.problem}) == [
              {"passed", ~s(["context_too_long",10001])},
              {"passed", ~s(["bad_answer","updated_input"])},
              {"passed", ~s(["bad_answer","updated_input"])},
@@ -179,7 +179,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     for id <- ~w(t1 t2 t3 t4 t5),
         do: assert(%{status: 200, resp_body: ""} = post(intake, tool("PreToolUse", id)))
 
-    assert Enum.map(rows(db), &{&1.hold, &1.problem}) == [
+    assert Enum.map(rows(intake, db), &{&1.hold, &1.problem}) == [
              {"passed", ~s(["bad_answer","updated_input"])},
              {"passed", ~s(["bad_answer","updated_input"])},
              {"passed", ~s(["bad_answer","additional_context"])},
@@ -197,7 +197,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert post(intake, tool("PreToolUse", "t1")).resp_body == first.resp_body
     assert_received {:asked, _}
     refute_received {:asked, _}
-    assert [%{actor: "app"}] = rows(db)
+    assert [%{actor: "app"}] = rows(intake, db)
   end
 
   test "a second post of a call that passed is answered empty, and asks no one",
@@ -207,7 +207,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert %{status: 200, resp_body: ""} = post(intake, tool("PreToolUse", "t1"))
     assert_received {:asked, _}
     refute_received {:asked, _}
-    assert [%{hold: "passed"}] = rows(db)
+    assert [%{hold: "passed"}] = rows(intake, db)
   end
 
   test "the row says deciding before the decision is handed out", %{db: db, start: start} do
@@ -215,10 +215,10 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     intake = start.(pre_tool_use: fn _ -> :allow end)
     assert {:ok, {:held, id, ref, _}} = Intake.post(intake, "work", tool("PreToolUse", "t1"))
     assert_receive {^ref, {:decision, _}}, 5_000
-    assert [%{id: ^id, hold: "deciding", actor: "app"}] = rows(db)
+    assert [%{id: ^id, hold: "deciding", actor: "app"}] = rows(intake, db)
     Intake.written(intake, id, ref)
     :sys.get_state(intake)
-    assert [%{hold: "answered"}] = rows(db)
+    assert [%{hold: "answered"}] = rows(intake, db)
   end
 
   # A deadline the read of the held row can beat on a loaded host: at 50 ms the hold had
@@ -228,12 +228,12 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     intake = start.(pre_tool_use: waiting(self()), tool_deadline: 1_000)
     task = Task.async(fn -> post(intake, tool("PreToolUse", "t1")) end)
     assert_receive {:asked, worker, _}, 5_000
-    assert [%{hold: "held", held_at: held, written_at: held}] = rows(db)
+    assert [%{hold: "held", held_at: held, written_at: held}] = rows(intake, db)
     assert is_integer(held)
     assert %{status: 200, resp_body: ""} = Task.await(task)
 
     # Its settle moves `written_at`, never `held_at`, the hold's open (F-202).
-    assert [%{hold: "expired", held_at: ^held, written_at: settled}] = rows(db)
+    assert [%{hold: "expired", held_at: ^held, written_at: settled}] = rows(intake, db)
     assert settled - held >= 1_000
 
     mon = Process.monitor(worker)
@@ -241,7 +241,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert_receive {:DOWN, ^mon, :process, _, :normal}, 5_000
     # The late answer reached the Intake before this call: it changed nothing and still serves.
     :sys.get_state(intake)
-    assert [%{hold: "expired", decision: nil}] = rows(db)
+    assert [%{hold: "expired", decision: nil}] = rows(intake, db)
     assert Process.alive?(intake)
   end
 
@@ -255,7 +255,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     intake = start.(pre_tool_use: callback)
     assert %{status: 200, resp_body: ""} = post(intake, tool("PreToolUse", "t1"))
     assert %{status: 200, resp_body: ""} = post(intake, tool("PreToolUse", "t2"))
-    assert [%{hold: "passed"}, %{hold: "passed"}] = rows(db)
+    assert [%{hold: "passed"}, %{hold: "passed"}] = rows(intake, db)
   end
 
   test "a slow callback blocks neither the Intake nor another call", %{start: start} do
@@ -276,7 +276,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     intake = start.(pre_tool_use: waiting(self()))
     task = Task.async(fn -> post(intake, tool("PreToolUse", "t1")) end)
     assert_receive {:asked, _, _}, 5_000
-    assert [%{held_at: held}] = rows(db)
+    assert [%{held_at: held}] = rows(intake, db)
     stop_supervised!(Intake)
     assert %{status: 200, resp_body: ""} = Task.await(task)
     start.([])
@@ -296,7 +296,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     send(worker, {:answer, :allow})
     assert_receive {:DOWN, ^mon, :process, _, :normal}, 5_000
     :sys.get_state(intake)
-    assert [%{hold: "lost", decision: nil}] = rows(db)
+    assert [%{hold: "lost", decision: nil}] = rows(intake, db)
   end
 
   # A PostToolUse of `Bash`, with the tool's response as Claude Code 2.1.322 posts it.
@@ -323,7 +323,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert %{status: 200, resp_body: ""} = post(intake, ran("t2"))
     assert %{status: 200, resp_body: ""} = post(intake, ran("t3"))
 
-    assert [r1, r2, r3] = rows(db)
+    assert [r1, r2, r3] = rows(intake, db)
 
     assert Enum.map([r1, r2, r3], &{&1.key, &1.actor, &1.hold}) == [
              {"PostToolUse:s1:t1", "app", "answered"},
@@ -346,7 +346,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert %{status: 200, resp_body: ""} = post(intake, ran("t1"))
     assert %{status: 200, resp_body: ""} = post(intake, ran("t2"))
     why = {"passed", ~s(["bad_answer","replace"])}
-    assert Enum.map(rows(db), &{&1.hold, &1.problem}) == [why, why]
+    assert Enum.map(rows(intake, db), &{&1.hold, &1.problem}) == [why, why]
     assert Process.alive?(intake)
   end
 
@@ -388,7 +388,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     for id <- ~w(t3 t4 t5 t6),
         do: assert(%{status: 200, resp_body: ""} = post(intake, ran(id)))
 
-    assert Enum.map(rows(db), &{&1.actor, &1.hold, &1.problem}) == [
+    assert Enum.map(rows(intake, db), &{&1.actor, &1.hold, &1.problem}) == [
              {"app", "answered", nil},
              {"app", "answered", nil},
              {nil, "passed", ~s(["context_too_long",10001])},
@@ -409,7 +409,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     send(worker, {:answer, {:replace, %{"stdout" => "late"}}})
     assert_receive {:DOWN, ^mon, :process, _, :normal}, 5_000
     :sys.get_state(intake)
-    assert [%{hold: "expired", decision: nil}] = rows(db)
+    assert [%{hold: "expired", decision: nil}] = rows(intake, db)
   end
 
   test "a second post of a replaced call answers the replacement, and asks no one",
@@ -419,7 +419,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert post(intake, ran("t1")).resp_body == first.resp_body
     assert_received {:asked, _}
     refute_received {:asked, _}
-    assert [%{actor: "app", hold: "answered"}] = rows(db)
+    assert [%{actor: "app", hold: "answered"}] = rows(intake, db)
   end
 
   test "with no callback a PreToolUse is stored nowhere and a PostToolUse keeps its duration",
@@ -431,7 +431,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
       body("PostToolUse", %{"tool_use_id" => "t1", "tool_name" => "Bash", "duration_ms" => 42})
 
     assert %{status: 200, resp_body: ""} = post(intake, ran)
-    assert [%{event: "PostToolUse", data: data}] = rows(db)
+    assert [%{event: "PostToolUse", data: data}] = rows(intake, db)
 
     assert JSON.decode!(data) == %{
              "tool_use_id" => "t1",
@@ -452,7 +452,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
       })
 
     assert %{status: 200, resp_body: ""} = post(intake, failed)
-    assert [%{event: "PostToolUseFailure", data: data}] = rows(db)
+    assert [%{event: "PostToolUseFailure", data: data}] = rows(intake, db)
 
     assert JSON.decode!(data) == %{
              "tool_use_id" => "t2",

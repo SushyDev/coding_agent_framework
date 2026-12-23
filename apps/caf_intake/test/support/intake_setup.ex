@@ -68,4 +68,23 @@ defmodule CodingAgentFramework.IntakeSetup do
     {:ok, %{rows: rows}} = Table.rows(db, "h", "work")
     rows
   end
+
+  @doc """
+  The rows as `rows/1` reads them, once `intake` has ended the callback it was running. Intake
+  sends a hook its response before it writes the hook's row (`release/5`), so a read of the
+  file just after a post returns can find the row as it was before.
+  """
+  def rows(intake, db) do
+    settled(intake)
+    rows(db)
+  end
+
+  @doc """
+  Returns once `intake` has ended the callback it was running: Intake takes this call only
+  after it. A test calls it before it reads the file directly or stops Intake.
+  """
+  def settled(intake) do
+    _ = :sys.get_state(intake, scaled(10_000))
+    :ok
+  end
 end

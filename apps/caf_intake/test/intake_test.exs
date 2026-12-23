@@ -40,7 +40,7 @@ defmodule CodingAgentFramework.IntakeTest do
     {:ok, {{_, 200, _}, _, ~c""}} = :httpc.request(:post, request.(body("Stop")), [], [])
     # The cue goes out after the row's write and before the reply, so it is already here.
     assert_received %{topic: "intake:h:work", ids: [_]}
-    assert [%{event: "Stop", hold: nil}] = rows(db)
+    assert [%{event: "Stop", hold: nil}] = rows(intake, db)
 
     held = request.(body("PermissionRequest", %{"tool_use_id" => "t1"}))
     task = Task.async(fn -> :httpc.request(:post, held, [timeout: 5_000], []) end)
@@ -59,13 +59,13 @@ defmodule CodingAgentFramework.IntakeTest do
     assert post(intake, body("Stop"), path: "/hooks/Work").status == 404
     assert post(intake, body("Stop"), method: :put).status == 405
     assert post(intake, body("Stop"), ip: {10, 0, 0, 2}).status == 403
-    assert rows(db) == []
+    assert rows(intake, db) == []
   end
 
   test "a held request is answered once; a second answer is refused", %{db: db, start: start} do
     intake = start.([])
     {task, id} = hold(intake)
-    assert [%{hold: "held"}] = rows(db)
+    assert [%{hold: "held"}] = rows(intake, db)
     assert {:refused, {:bad_decision, :maybe}} = Intake.answer(intake, id, :maybe)
     assert {:ok, :sent} = Intake.answer(intake, id, :allow)
     conn = Task.await(task)
@@ -74,7 +74,7 @@ defmodule CodingAgentFramework.IntakeTest do
              "behavior" => "allow"
            }
 
-    assert [%{hold: "answered"}] = rows(db)
+    assert [%{hold: "answered"}] = rows(intake, db)
     assert {:refused, {:not_held, "answered"}} = Intake.answer(intake, id, :allow)
   end
 
@@ -90,7 +90,7 @@ defmodule CodingAgentFramework.IntakeTest do
     end
 
     {task, id} = denied.("t1", 0)
-    assert [%{event: "PermissionDenied", hold: "held"}] = rows(db)
+    assert [%{event: "PermissionDenied", hold: "held"}] = rows(intake, db)
     # A permission's decision is not a denial's.
     assert {:refused, {:bad_decision, :allow}} = Intake.answer(intake, id, :allow)
     assert {:ok, :sent} = Intake.answer(intake, id, :retry, by: "sam")
@@ -109,14 +109,14 @@ defmodule CodingAgentFramework.IntakeTest do
              %{hold: "answered", actor: "sam"},
              %{hold: "answered", actor: "sam"},
              %{hold: "expired"}
-           ] = rows(db)
+           ] = rows(intake, db)
   end
 
   test "a hold no one answers expires with an empty body", %{db: db, start: start} do
     intake = start.(deadline: 50)
     {task, id} = hold(intake)
     assert %{status: 200, resp_body: ""} = Task.await(task)
-    assert [%{hold: "expired"}] = rows(db)
+    assert [%{hold: "expired"}] = rows(intake, db)
     assert {:refused, {:not_held, "expired"}} = Intake.answer(intake, id, :allow)
   end
 

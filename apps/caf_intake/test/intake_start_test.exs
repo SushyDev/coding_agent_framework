@@ -94,7 +94,8 @@ defmodule CodingAgentFramework.IntakeStartTest do
     for source <- ["startup", "resume", "clear"],
         do: assert(%{status: 200, resp_body: ""} = post(intake, start_body(source)))
 
-    problems = Map.new(rows(db), &{JSON.decode!(&1.data)["source"], {&1.hold, &1.problem}})
+    problems =
+      Map.new(rows(intake, db), &{JSON.decode!(&1.data)["source"], {&1.hold, &1.problem}})
 
     assert problems == %{
              "startup" => {"passed", nil},

@@ -92,7 +92,7 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     {task, id} = hold(intake, "t2")
     assert {:ok, :sent} = Intake.answer(intake, id, :allow)
     assert %{status: 200} = Task.await(task)
-    assert Enum.map(rows(db), & &1.hold) == ~w(passed answered)
+    assert Enum.map(rows(intake, db), & &1.hold) == ~w(passed answered)
   end
 
   test "a drained Stop whose callback has not answered is passed", %{db: db, start: start} do
