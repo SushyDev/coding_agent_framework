@@ -630,7 +630,7 @@ defmodule CodingAgentFramework.Mover do
 
         cond do
           given_up?(s, row, held) ->
-            give_up(s, row, timeout(s, :draining, held))
+            give_up(s, row, timeout(:draining, held))
 
           # Clear once no row is sending and no call waited on; the stop reads the rest.
           not Enum.any?(held, &(&1["kind"] in ~w(sending call))) ->
@@ -657,7 +657,7 @@ defmodule CodingAgentFramework.Mover do
         held = held(s, row, last_read(row))
 
         cond do
-          given_up?(s, row, held) -> give_up(s, row, timeout(s, :stopping, held))
+          given_up?(s, row, held) -> give_up(s, row, timeout(:stopping, held))
           why == :evidence and clear?(s, row) -> stop(s, row)
           true -> waits(s, row, held)
         end
@@ -717,19 +717,42 @@ defmodule CodingAgentFramework.Mover do
     sending =
       case Mailbox.open_to(s.mailbox, row.name, status: :sending) do
         {:ok, []} -> []
-        {:ok, ids} -> [%{"kind" => "sending", "ids" => ids}]
-        other -> [%{"kind" => "sending", "unread" => inspect(other)}]
+        {:ok, ids} -> [%{"kind" => "sending", "ids" => ids, "rows" => sending(s, row, ids)}]
+        other -> [%{"kind" => "sending", "unread" => code(other)}]
       end
 
     calls =
       case Mailbox.awaited(s.mailbox, row.name) do
         {:ok, []} -> []
-        {:ok, keys} -> [%{"kind" => "call", "keys" => keys}]
-        other -> [%{"kind" => "call", "unread" => inspect(other)}]
+        {:ok, keys} -> [%{"kind" => "call", "keys" => Enum.sort(keys)}]
+        other -> [%{"kind" => "call", "unread" => code(other)}]
       end
 
     sending ++ calls ++ background(s, row, refusal) ++ turn(row, refusal)
   end
+
+  # The rows going in, without their text (F-798). One settled between the two reads is named by
+  # its id alone.
+  defp sending(s, row, ids) do
+    rows =
+      case Mailbox.pending(s.mailbox, row.name) do
+        {:ok, rows} -> Map.new(rows, &{&1.id, &1})
+        _unread -> %{}
+      end
+
+    for id <- ids do
+      for key <- [:from, :kind, :via, :sent_at],
+          value = rows[id][key],
+          into: %{"id" => id},
+          do: {to_string(key), value}
+    end
+  end
+
+  # A panel shows it, so it is one short word: the reason's own name, without what it carries.
+  defp code({outcome, why}) when outcome in [:refused, :unknown], do: code(why)
+  defp code(why) when is_atom(why) and why != nil, do: Atom.to_string(why)
+  defp code(why) when is_tuple(why) and is_atom(elem(why, 0)), do: Atom.to_string(elem(why, 0))
+  defp code(_why), do: "unknown"
 
   defp background(s, row, refusal) do
     groups = if s.groups, do: s.groups.(%{pid: row.pid, start: row.proc_start})
@@ -747,7 +770,7 @@ defmodule CodingAgentFramework.Mover do
 
       # The idle read says a background command runs, and no group names it.
       _ when shell? ->
-        [%{"kind" => "background", "unread" => inspect(groups)}]
+        [%{"kind" => "background", "unread" => code(groups)}]
 
       _ ->
         []
@@ -771,11 +794,10 @@ defmodule CodingAgentFramework.Mover do
              Enum.all?(held, &(&1["kind"] == "background")))
   end
 
-  # A move given up names what still held it, so the act says why, not only that time ran out.
-  defp timeout(_s, phase, []), do: {:timeout, phase}
-
-  defp timeout(s, phase, held),
-    do: {:timeout, phase, Enum.map(held, &name(&1, s.clock.()))}
+  # A move given up names what still held it, so the act says why, not only that time ran out:
+  # the blockers as the row had them, so a reader decodes them and reads no text (F-798).
+  defp timeout(phase, []), do: {:timeout, phase}
+  defp timeout(phase, held), do: {:timeout, phase, held}
 
   # The blockers written on the row when they changed, and past the bound the one escalation.
   defp waits(s, row, held) do

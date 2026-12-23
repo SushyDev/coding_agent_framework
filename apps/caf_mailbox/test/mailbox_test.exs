@@ -688,6 +688,29 @@ defmodule CodingAgentFramework.MailboxTest do
     assert {:refused, :no_mailbox} = settle(wait, :written)
   end
 
+  # F-798: the process that waits ends before its row comes: its wait goes with it, so nothing
+  # holds a move of `main`, and the report is due for another transport.
+  test "a wait ends with the process that waits", ctx do
+    m = ctx.mailbox
+    key = Stream.uuid()
+    pid = spawn(fn -> Mailbox.await(m, "main", key, 60_000) end)
+
+    waits = fn keys ->
+      await(fn -> if Mailbox.awaited(m, "main") == {:ok, keys}, do: {:ok, keys} end, 10_000)
+    end
+
+    assert {:ok, _} = waits.([key])
+    Process.exit(pid, :kill)
+    assert {:ok, _} = waits.([])
+
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
+
+    assert {:ok, [%{id: ^id, status: "queued", via: nil, sent_at: nil} = row]} =
+             Mailbox.pending(m, "main")
+
+    refute Map.has_key?(row, :text)
+  end
+
   defp answers(ctx, uuid),
     do: Enum.filter(all(ctx), &(&1.reply_to == uuid))
 

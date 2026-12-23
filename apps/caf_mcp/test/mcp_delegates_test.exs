@@ -1054,6 +1054,12 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert %{"ok" => %{"pending" => [%{"id" => ^q, "wake" => false, "status" => "queued"}]}} =
              tool(ctx, "main", "look", %{"agent" => "app-unit-one"})
 
+    # F-798: the agent's detail names the same row, without its text.
+    detail = %{"detail" => true, "name" => "app-unit-one"}
+    assert %{"ok" => %{"agents" => [%{"pending" => [row]}]}} = tool(ctx, "main", "agents", detail)
+    assert %{"id" => ^q, "kind" => "msg", "status" => "queued", "wake" => false} = row
+    refute Map.has_key?(row, "text")
+
     assert %{"ok" => ["queued", go]} = send.(%{"text" => "Go."})
 
     {:ok, _} =

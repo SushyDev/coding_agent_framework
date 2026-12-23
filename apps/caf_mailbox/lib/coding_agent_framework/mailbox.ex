@@ -175,7 +175,8 @@ defmodule CodingAgentFramework.Mailbox do
   It reads every open row again at its start, at each `cue/2` (of `Stream`, `Sessions`,
   `Delegates`, `Transcripts` and `Intake`'s waiters, as `reads/0` declares; a waiter row's
   transcript only on the last two) and at a waiter row's take bound; after each write
-  `notify` gets `%{topic: "mailbox", ids: [id]}`.
+  `notify` gets `%{topic: "mailbox", ids: [id]}`, and `ids: []` when a call's wait ended with no
+  row, which a move's drain waits on (F-798).
 
   **A settle never holds a call** (F-289, `Delivery.tla`'s `Read`, `Apply`). A pass reads the
   other parts (`Stream`, `Acts`, `Intake`, `Registry`, the transcripts) in a task of its own,
@@ -844,11 +845,14 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   The rows to `to` still `queued` or `sending`, in the order they go (F-488): `{:ok, rows}`, each
-  `%{id, from, kind, status, wake}`. `wake` is false for a row sent with `wake: false`, which
-  waits for the next row that wakes `to` and goes in with it. `look` shows them as `pending`.
+  `%{id, from, kind, status, wake, via, sent_at}`, never its text. `wake` is false for a row sent
+  with `wake: false`, which waits for the next row that wakes `to` and goes in with it. `via` is
+  the transport a `sending` row went by and `sent_at` when (ms), each nil when none is written
+  (F-798). `look` and an agent's detail show them as `pending`.
 
       Mailbox.pending(mailbox, "app-main")
-      #=> {:ok, [%{id: 8, from: "app-fix", kind: "msg", status: "queued", wake: false}]}
+      #=> {:ok, [%{id: 8, from: "app-fix", kind: "msg", status: "queued", wake: false,
+      #=>   via: nil, sent_at: nil}]}
   """
   def pending(mailbox, to, opts \\ []), do: call(mailbox, {:pending, to}, opts)
 
@@ -856,6 +860,13 @@ defmodule CodingAgentFramework.Mailbox do
   The keys of the calls of agent `to` that wait here now for an answer (`await/4`, a
   `run_delegate` under way): `{:ok, keys}`. A move's drain waits until there is none, and until
   no row to `to` is `sending` (`open_to/3`), a row a call took included.
+
+  A call whose client gave up may wait on here to its own deadline, which can be a day: the
+  process that serves it does not see its client go. So the turn of an interactive `to` is read
+  now (F-798), and when it has ended, the waits that began before the read are dropped, each
+  answered `{:unknown, :turn_ended}`, and `keys` is empty. The report they waited for then goes
+  to `to` as any row does (`Delivery.tla`'s CallerEnds). A turn that runs, or one that is not
+  read, drops nothing.
 
       Mailbox.awaited(mailbox, "app-main")
       #=> {:ok, []}
@@ -1595,13 +1606,14 @@ defmodule CodingAgentFramework.Mailbox do
         # a later wait on the same key.
         ref = make_ref()
         timer = Process.send_after(self(), {:waited, key, ref}, max(left, 0))
-        w = %{from: from, to: to, deadline: deadline, timer: timer, ref: ref}
+        # The caller's own end drops its wait, and is seen for the row it takes (CallerSeen).
+        seen = Process.monitor(elem(from, 0))
+        w = %{from: from, to: to, deadline: deadline, timer: timer, ref: ref, seen: seen}
         s = put_in(s.waits[key], w)
         s = take_waiting(s)
 
         if left <= 0 and Map.has_key?(s.waits, key) do
-          Process.cancel_timer(timer)
-          {:reply, {:unknown, :timeout}, %{s | waits: Map.delete(s.waits, key)}}
+          {:reply, {:unknown, :timeout}, drop_wait(s, key)}
         else
           {:noreply, s}
         end
@@ -1770,13 +1782,39 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:pending, to}, _from, s) do
     rows =
       for %{to_agent: ^to} = m <- Table.open_rows(s.db),
-          do: %{id: m.id, from: m.from_agent, kind: m.kind, status: m.status, wake: not quiet?(m)}
+          do: %{
+            id: m.id,
+            from: m.from_agent,
+            kind: m.kind,
+            status: m.status,
+            wake: not quiet?(m),
+            via: m.via,
+            sent_at: m.sent_at
+          }
 
     {:reply, {:ok, rows}, s}
   end
 
-  defp handle_request({:awaited, to}, _from, s),
-    do: {:reply, {:ok, for({key, %{to: ^to}} <- s.waits, do: key)}, s}
+  # F-798: the turn is read in a task, since this process waits on no file. The refs name the
+  # waits that began before the read, so a later turn's wait on the same key is never dropped.
+  defp handle_request({:awaited, to}, from, s) do
+    waits = for {key, %{to: ^to} = w} <- s.waits, do: {key, w.ref}
+    row = if waits != [] and s.typed != nil, do: Agents.get(s.agents, to)
+
+    if row == nil or Agents.headless?(row) do
+      {:reply, {:ok, Enum.map(waits, &elem(&1, 0))}, s}
+    else
+      reads = Map.take(s, [:agents, :typed, :waiter])
+      mailbox = self()
+
+      Task.start(fn ->
+        turn = guarded(fn -> turn_now(reads, to, row.pid) end)
+        send(mailbox, {:turn_read, from, waits, turn in [:ok, {:refused, :waiter}]})
+      end)
+
+      {:noreply, s}
+    end
+  end
 
   # A waiter's row reached its take bound: settled now, by the transcript as it is.
   @impl true
@@ -1815,10 +1853,23 @@ defmodule CodingAgentFramework.Mailbox do
     case s.waits[key] do
       %{ref: ^ref, from: from} ->
         GenServer.reply(from, {:unknown, :timeout})
-        {:noreply, %{s | waits: Map.delete(s.waits, key)}}
+        {:noreply, waits_ended(s, [key])}
 
       _stale ->
         {:noreply, s}
+    end
+  end
+
+  def handle_info({:turn_read, from, waits, ended?}, s) do
+    waits = for {key, ref} <- waits, match?(%{ref: ^ref}, s.waits[key]), do: key
+
+    if ended? do
+      for key <- waits, do: GenServer.reply(s.waits[key].from, {:unknown, :turn_ended})
+      GenServer.reply(from, {:ok, []})
+      {:noreply, waits_ended(s, waits)}
+    else
+      GenServer.reply(from, {:ok, waits})
+      {:noreply, s}
     end
   end
 
@@ -1837,7 +1888,8 @@ defmodule CodingAgentFramework.Mailbox do
         {:noreply, settle(s)}
 
       nil ->
-        {:noreply, s}
+        gone = for {key, %{seen: ^ref}} <- s.waits, do: key
+        {:noreply, waits_ended(s, gone)}
     end
   end
 
@@ -3836,8 +3888,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp take(s, key, w, m) do
     taken? = System.monotonic_time(:millisecond) < w.deadline
     if taken?, do: write(s, m, status: "sending", via: "call", at: nil, attempt: nil)
-    Process.cancel_timer(w.timer)
-    s = %{s | waits: Map.delete(s.waits, key)}
+    s = drop_wait(s, key)
 
     if taken? do
       {pid, _tag} = w.from
@@ -3847,6 +3898,23 @@ defmodule CodingAgentFramework.Mailbox do
       GenServer.reply(w.from, {:unknown, :timeout})
       s
     end
+  end
+
+  # A wait that ends with no row writes nothing, so no write cues the drain that waits on it
+  # (F-798): the cue is sent here, with no row's id.
+  defp waits_ended(s, []), do: s
+
+  defp waits_ended(s, keys) do
+    s = Enum.reduce(keys, s, &drop_wait(&2, &1))
+    s.notify.(%{topic: "mailbox", ids: []})
+    s
+  end
+
+  defp drop_wait(s, key) do
+    {w, waits} = Map.pop!(s.waits, key)
+    Process.cancel_timer(w.timer)
+    Process.demonitor(w.seen, [:flush])
+    %{s | waits: waits}
   end
 
   defp unwatch(s, id) do

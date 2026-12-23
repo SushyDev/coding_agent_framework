@@ -157,11 +157,15 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     # The pass read the turn ended and marked the row; the hand-on read it running, and typed
     # nothing.
     assert_receive {:turn_checked, {:refused, :running}}, scaled(10_000)
-    refused = Store.text({:turn, :running})
+    # A later pass reads the turn running itself, and may note so before the row is looked at.
+    noted = [Store.text({:turn, :running}), "running"]
 
     assert {:ok, %{status: "queued", via: nil}} =
              await(
-               fn -> with %{attempt: ^refused} = row <- Table.get(c.mt, id), do: {:ok, row} end,
+               fn ->
+                 row = Table.get(c.mt, id)
+                 if row.attempt in noted, do: {:ok, row}, else: row
+               end,
                scaled(10_000)
              )
   end
