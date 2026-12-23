@@ -51,7 +51,9 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     sessions = sessions(ctx)
     path = Path.join([ctx.root, "app", "t1"])
 
-    assert {:ok, _} = Sessions.start(sessions, "t1", ctx.account, tree_launch(ctx, "unit/t1"))
+    assert {:ok, %{pid: pid}} =
+             Sessions.start(sessions, "t1", ctx.account, tree_launch(ctx, "unit/t1"))
+
     assert %{status: "running", cwd: ^path, worktree: "added; trusted"} = row(ctx, "t1")
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
     refute File.exists?(Path.join(ctx.dir, "trusted"))
@@ -67,9 +69,8 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     # Claude Code writes the file 0600; the mark keeps the file's mode.
     assert File.stat!(state_file(ctx.account)).mode |> Bitwise.band(0o777) == 0o600
 
-    # A stop waits on the session file's idle, which a loaded host writes late; a refused stop
-    # changes nothing, so it is asked again.
-    assert {:ok, :stopped} = await(fn -> Sessions.stop(sessions, "t1") end, 30_000)
+    settled!(ctx, pid)
+    assert {:ok, :stopped} = Sessions.stop(sessions, "t1")
     assert {:ok, _} = Sessions.start(sessions, "t1", ctx.account, tree_launch(ctx, "unit/t1"))
     assert %{worktree: "reused; trusted already"} = row(ctx, "t1")
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
@@ -221,7 +222,7 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
     due = Sessions.due_dir(ctx.dir, "t11")
 
-    assert {:ok, _} = Sessions.start(sessions, "t11", ctx.account, launch)
+    assert {:ok, %{pid: pid}} = Sessions.start(sessions, "t11", ctx.account, launch)
     assert %{status: "running", release: "2.1.354"} = row(ctx, "t11")
     assert ["--add-dir", ^due] = ScreenStandIn.argvs(ctx.dir) |> hd() |> added()
     assert read_state!(ctx.account)["projects"][due] == %{"hasTrustDialogAccepted" => true}
@@ -229,7 +230,8 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     refute File.exists?(Path.join(ctx.dir, "add_dir"))
     refute File.exists?(lock(ctx.account))
 
-    assert {:ok, :stopped} = await(fn -> Sessions.stop(sessions, "t11") end, 30_000)
+    settled!(ctx, pid)
+    assert {:ok, :stopped} = Sessions.stop(sessions, "t11")
     assert {:ok, _} = Sessions.start(sessions, "t11", ctx.account, launch)
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
   end
@@ -276,7 +278,10 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     sessions = sessions(ctx, registry: registry)
     path = Path.join([ctx.root, "app", "t4"])
 
-    assert {:ok, _} = Sessions.start(sessions, "t4", ctx.account, tree_launch(ctx, "unit/t4"))
+    assert {:ok, %{pid: pid}} =
+             Sessions.start(sessions, "t4", ctx.account, tree_launch(ctx, "unit/t4"))
+
+    settled!(ctx, pid)
     assert {:ok, :stopped} = Sessions.stop(sessions, "t4")
     refute Map.has_key?(read_state!(spare)["projects"], path)
 
@@ -286,6 +291,13 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     assert read_state!(spare)["projects"][path] == %{"hasTrustDialogAccepted" => true}
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
   end
+
+  # A start answers once the session file names its process, which may be inside the start
+  # prompt's turn: the file says `busy` until that turn ends, and a stop is refused
+  # `{:not_idle, "busy"}` until then. A stop right after a start waits for the stand-in's
+  # announce of that turn's end (`ScreenStandIn.settled/2`).
+  defp settled!(ctx, pid),
+    do: assert({:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(30_000)))
 
   defp sessions(ctx, extra \\ []) do
     spec =
