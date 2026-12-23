@@ -247,12 +247,14 @@ defmodule CodingAgentFramework.RefusalsTest do
         for n <- 1..3,
             do: ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"n" => n})
 
-      [one, two, three] = Enum.map(ids, &"refusal:work:s1:#{&1}")
+      # The fold gives its refusals in no set order, so the first batch's is read from its cue.
+      all = MapSet.new(ids, &"refusal:work:s1:#{&1}")
       {:ok, %{ids: [_]}} = Transcripts.read(c.transcripts, [{"work", "s1", c.transcript}])
       assert_receive %{topic: "transcripts:" <> _} = cue
       Refusals.cue(refusals, cue)
 
-      assert_receive {:refusals, %{ids: [^one]}, pid}
+      assert_receive {:refusals, %{ids: [one]}, pid}
+      assert one in all
       {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
 
       ExUnit.CaptureLog.capture_log(fn ->
@@ -267,13 +269,16 @@ defmodule CodingAgentFramework.RefusalsTest do
 
       # No later transcripts cue: any cue that meets no busy store repays the owed one.
       Refusals.cue(refusals, %{topic: "sessions:#{c.host}", ids: []})
-      assert_receive {:refusals, %{ids: [^two]}, pid}
+      assert_receive {:refusals, %{ids: [two]}, pid}
       send(pid, :go)
-      assert_receive {:refusals, %{ids: [^three]}, pid}
+      assert_receive {:refusals, %{ids: [three]}, pid}
       send(pid, :go)
+      # The other two, one per cue, in any order.
+      assert MapSet.new([one, two, three]) == all
 
       assert {:ok, rows} = Refusals.read(refusals)
-      assert rows |> Enum.map(& &1.refusal_id) |> Enum.sort() == Enum.sort([one, two, three])
+      assert MapSet.new(rows, & &1.refusal_id) == all
+      assert length(rows) == 3
       assert Skip.owed(:sys.get_state(refusals)) == []
       refute_received {:refusals, _, _}
     end
