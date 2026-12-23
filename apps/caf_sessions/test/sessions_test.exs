@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.SessionsTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
   import ExUnit.CaptureLog
@@ -206,14 +209,14 @@ defmodule CodingAgentFramework.SessionsTest do
     # A turn runs: the file says busy, the stop is refused, and nothing was sent.
     assert {:ok, :sent} = SessionsSetup.type(ctx, "turn", "busy")
     assert {:ok, _} = file_says(ctx, "busy")
-    assert {:refused, {:not_idle, "busy"}} = Sessions.stop(ctx.sessions, "turn")
+    assert {:refused, {:not_idle, "busy"}} = Sessions.stop(ctx.sessions, "turn", press: @press)
     assert %{status: "running"} = Table.get(ctx.table, "test", "turn")
     assert alive?(pid)
 
     # The turn ends: SIGTERM, the stand-in exits 143 as Claude Code does, and the row stops.
     assert {:ok, :sent} = SessionsSetup.type(ctx, "turn", "idle")
     assert {:ok, _} = file_says(ctx, "idle")
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "turn")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "turn", press: @press)
     refute alive?(pid)
   end
 
@@ -229,7 +232,7 @@ defmodule CodingAgentFramework.SessionsTest do
       &Map.merge(&1, %{{"held", :sending} => [4], {"held", :open} => [4, 5]})
     )
 
-    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "held") end)
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "held", press: @press) end)
     assert {:ok, _} = row_when(ctx, "held", &(&1.status == "stopping"))
     assert alive?(pid)
 
@@ -243,7 +246,7 @@ defmodule CodingAgentFramework.SessionsTest do
              Sessions.resume(ctx.sessions, "held", ctx.account, "s-held", launch(ctx, :at_start))
 
     Agent.update(ctx.open, &Map.put(&1, {"held", :sending}, [6]))
-    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "held") end)
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "held", press: @press) end)
     assert {:ok, _} = row_when(ctx, "held", &(&1.status == "stopping"))
     advance(ctx)
     assert {:refused, {:sending, [6]}} = Task.await(stop, 10_000)
@@ -257,7 +260,7 @@ defmodule CodingAgentFramework.SessionsTest do
 
     # Stopped by signal, it acts on its SIGTERM only once it is continued.
     assert {:ok, %{status: 0}} = kill(pid, "-STOP")
-    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "deaf") end)
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "deaf", press: @press) end)
     assert {:ok, _} = row_when(ctx, "deaf", &(&1.status == "stopping"))
     advance(ctx)
     assert {:unknown, {:no_exit, {:ok, :sent}}} = Task.await(stop)
@@ -282,7 +285,7 @@ defmodule CodingAgentFramework.SessionsTest do
              Sessions.start(ctx.sessions, "deaf", ctx.account, launch(ctx, :at_start))
 
     assert {:ok, %{status: 0}} = kill(pid, "-STOP")
-    stop = Task.async(fn -> Sessions.end_main(ctx.sessions, "deaf") end)
+    stop = Task.async(fn -> Sessions.end_main(ctx.sessions, "deaf", press: @press) end)
     assert {:ok, _} = row_when(ctx, "deaf", &(&1.status == "stopping"))
     assert is_integer(Table.get(ctx.table, "test", "deaf").end_asked)
     advance(ctx)
@@ -374,7 +377,7 @@ defmodule CodingAgentFramework.SessionsTest do
     assert {:ok, %{session_id: id}} =
              Sessions.start(ctx.sessions, "linger", ctx.account, lingers)
 
-    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "linger") end)
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "linger", press: @press) end)
 
     # The stand-in exits 143 on SIGTERM; its wrapper keeps the socket live, so the stop is not done
     # by its deadline.

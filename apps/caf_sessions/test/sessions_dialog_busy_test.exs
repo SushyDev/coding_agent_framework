@@ -144,7 +144,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     sessions = on_trust(ctx)
     {:ok, _} = claim(ctx, Agents.get(ctx.agents, "alpha"))
 
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press)
     assert %{status: "stopped"} = Agents.get(ctx.agents, "alpha")
     refute File.exists?(Path.join(ctx.dir, "trusted"))
   end

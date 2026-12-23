@@ -93,6 +93,8 @@ defmodule CodingAgentFramework.MoverSetup do
 
     # Only for the tests that ask: the others run on a `Sessions` that cannot read a pane.
     inlet = if ctx[:inlet], do: start_supervised!({Inlet, tmux: server, see: scaled(2_000)})
+    # The tree's press bound for that `Inlet`, which `Sessions` and each stop hold (F-828b).
+    press = Inlet.press_timeout(Inlet.press_bound_at(scaled(2_000), Tmux.bound(server)))
 
     sessions =
       start_supervised!(
@@ -109,6 +111,7 @@ defmodule CodingAgentFramework.MoverSetup do
          poll: 50,
          clock: now,
          inlet: inlet,
+         press: press,
          open_to: &Mailbox.open_to(mailbox, &1, status: &2),
          waiter: %{port: port, secret: secret}}
       )
@@ -134,7 +137,8 @@ defmodule CodingAgentFramework.MoverSetup do
       programs: fn _program -> :ok end,
       clock: now,
       timeout: 60_000,
-      stop: 5_000
+      stop: 5_000,
+      press: press
     ]
 
     for {key, pid} <- [sessions: sessions, mailbox: mailbox], do: Cues.started(cues, key, pid)

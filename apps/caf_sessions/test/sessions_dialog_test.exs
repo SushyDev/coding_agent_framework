@@ -124,7 +124,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     %{sessions: sessions, registry: registry, pid: pid} = ticks = ticks_main(ctx, kind: :main)
     assert {:ok, _} = await(fn -> running(ctx, sessions, registry, "alpha") end)
     settled!(ticks)
-    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", timeout: 30_000)
+    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", press: @press, timeout: 30_000)
     assert %{status: "ended"} = Agents.get(ctx.agents, "alpha")
     assert {:ok, %{status: 1}} = kill(pid, "-0")
   end
@@ -133,7 +133,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     %{sessions: sessions, registry: registry, pid: pid} = ticks = ticks_main(ctx)
     assert {:ok, _} = await(fn -> running(ctx, sessions, registry, "alpha") end)
     settled!(ticks)
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press)
     assert %{status: "stopped"} = Agents.get(ctx.agents, "alpha")
     assert {:ok, %{status: 1}} = kill(pid, "-0")
   end
@@ -288,7 +288,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:unknown, {:dialog, :trust}} =
              Sessions.start(sessions, "alpha", ctx.account, ctx.launch)
 
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press)
     row = Agents.get(ctx.agents, "alpha")
     assert row.status == "stopped"
     assert Agents.free?(row)
@@ -328,7 +328,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     # The stop's own steps, 300 ms, are shorter than the redraw: the press, not the steps,
     # bounds the exit.
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", timeout: 300)
+    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press, timeout: 300)
     assert %{status: "stopped"} = Agents.get(ctx.agents, "alpha")
   end
 
@@ -342,7 +342,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     on_exit(fn -> release.() end)
 
     {took, answer} =
-      :timer.tc(fn -> Sessions.stop(sessions, "alpha", timeout: 300, within: 300) end)
+      :timer.tc(fn ->
+        Sessions.stop(sessions, "alpha", press: @press, timeout: 300, within: 300)
+      end)
 
     assert {:unknown, {:cut, :end_press}} = answer
     assert div(took, 1_000) < 5_000
@@ -363,7 +365,9 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     launch = Keyword.put(ctx.launch, :kind, :main)
     assert {:unknown, {:dialog, :trust}} = Sessions.start(sessions, "alpha", ctx.account, launch)
 
-    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", force: true, timeout: 30_000)
+    assert {:ok, :ended} =
+             Sessions.end_main(sessions, "alpha", press: @press, force: true, timeout: 30_000)
+
     row = Agents.get(ctx.agents, "alpha")
     assert row.status == "ended"
     assert Agents.ended?(row)
@@ -390,7 +394,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:unknown, {:dialog, :imports}} =
              Sessions.start(sessions, "alpha", ctx.account, launch)
 
-    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", timeout: 30_000)
+    assert {:ok, :ended} = Sessions.end_main(sessions, "alpha", press: @press, timeout: 30_000)
     assert %{status: "ended"} = row = Agents.get(ctx.agents, "alpha")
     refute Map.has_key?(Dialog.answers(row), :imports)
     refute File.exists?(Path.join(ctx.dir, "imports"))
@@ -525,8 +529,8 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   # margin: a tmux command's (`Shell.bound/1` of the server's timeout), the `Inlet`'s (three
   # reads, the first past its settle, F-246; seven commands; and 1 000), the press's timeout
   # (and the queue's 10 000 and the answer's 1 000, F-249), and `Sessions`' call (and 5 000).
-  # A `Sessions` asks its
-  # `Inlet`, which owns `see:`, and a caller asks the `Sessions`.
+  # F-828b: the tree computes the press's timeout from the options it starts the `Inlet` with,
+  # and gives it to `Sessions` and every caller; no process asks another for it.
   test "the bounds that wait on a press derive from the Inlet's see, up to the caller", ctx do
     command = Shell.bound(5_000)
     assert command == 5_000 + 1_500
@@ -549,9 +553,11 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     inlet = start_supervised!({Inlet, tmux: ctx.server, see: 10_000}, id: :ten_seconds)
     assert {:ok, 77_560} = Inlet.press_bound(inlet)
-    assert {:ok, 93_560} = Sessions.press_call(sessions(ctx, inlet: inlet))
-    # With no `Inlet` no press goes: a press call waits as a read does.
-    assert {:ok, 5_000} = Sessions.press_call(sessions(ctx, inlet: nil))
+    assert SessionsSetup.press(10_000, ctx.server) == 88_560
+    # With an `Inlet` and no `press:`, `Sessions` does not start; with no `Inlet` it needs none.
+    opts = Keyword.merge(ctx.opts, inlet: inlet, press: nil)
+    assert {:error, {:bad, :press}} = GenServer.start(Sessions, opts)
+    assert is_pid(sessions(ctx, inlet: nil, press: nil))
   end
 
   # F-245, from F-242's new-3: an `Inlet` whose `see:` (30 s) is past the old fixed caller bound
@@ -559,7 +565,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   # the old bound but within the instance's, and the caller, which names no bound, takes `sent`.
   test "a press past the old fixed caller bound is answered within the instance's", ctx do
     inlet = start_supervised!({Inlet, tmux: ctx.server, see: 30_000}, id: :thirty_seconds)
-    sessions = sessions(ctx, inlet: inlet)
+    sessions = sessions(ctx, inlet: inlet, press: SessionsSetup.press(30_000, ctx.server))
 
     assert {:unknown, {:dialog, :trust}} =
              Sessions.start(sessions, "alpha", ctx.account, ctx.launch)
@@ -580,7 +586,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
   # read back, answers first: unknown, the keys gone and no Enter, never a caller's timeout.
   test "a press past all its bounds is unknown from the Inlet's read, not a caller's", ctx do
     inlet = start_supervised!({Inlet, tmux: ctx.server, see: 500}, id: :half_second)
-    sessions = sessions(ctx, inlet: inlet)
+    sessions = sessions(ctx, inlet: inlet, press: SessionsSetup.press(500, ctx.server))
 
     assert {:unknown, {:dialog, :trust}} =
              Sessions.start(sessions, "alpha", ctx.account, ctx.launch)
@@ -618,12 +624,14 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     launch = ctx.launch |> Keyword.put(:claude, wrapper) |> Keyword.delete(:prompt)
 
     assert {:ok, %{pid: pid}} = Sessions.start(sessions, "alpha", ctx.account, launch)
-    assert {:refused, {:not_idle, "busy"}} = Sessions.stop(sessions, "alpha", for: :move)
+
+    assert {:refused, {:not_idle, "busy"}} =
+             Sessions.stop(sessions, "alpha", press: @press, for: :move)
 
     limit = %{"until" => System.os_time(:second) + 3600, "step" => "own", "line" => "l1"}
     assert {:ok, _} = Sessions.put_limit(sessions, "alpha", limit, from: nil)
-    assert {:refused, {:not_idle, "busy"}} = Sessions.stop(sessions, "alpha")
-    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", for: :move)
+    assert {:refused, {:not_idle, "busy"}} = Sessions.stop(sessions, "alpha", press: @press)
+    assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press, for: :move)
     refute alive?(pid)
   end
 

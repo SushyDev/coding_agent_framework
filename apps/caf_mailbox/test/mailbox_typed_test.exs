@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Mailbox, ScreenStandIn, Sessions}
@@ -481,8 +484,11 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert %{"status" => "shell"} = session_file(ctx, main)
 
     # F-142 unchanged: a stop and a move's stop are refused while the command runs.
-    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(ctx.sessions, "main")
-    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(ctx.sessions, "main", for: :move)
+    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(ctx.sessions, "main", press: @press)
+
+    assert {:refused, {:not_idle, "shell"}} =
+             Sessions.stop(ctx.sessions, "main", press: @press, for: :move)
+
     assert alive?(main.pid) and alive?(command_pid)
     Port.close(command)
   end

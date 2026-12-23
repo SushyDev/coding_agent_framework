@@ -244,6 +244,10 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     @moduledoc "Answers `Mains.end_main/3`'s two calls by ending the row through `Sessions`."
     use GenServer
 
+    # A stop's exit press bound, the tree's `press:` (F-828b). An outer module's attribute is
+    # not visible here.
+    @press 60_000
+
     def start_link(sessions), do: GenServer.start_link(__MODULE__, sessions)
 
     @impl true
@@ -253,7 +257,7 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     def handle_call(:end_wait, _from, sessions), do: {:reply, {:ok, 30_000}, sessions}
 
     def handle_call({:end_main, name, _force, _bound}, _from, sessions),
-      do: {:reply, Sessions.end_main(sessions, name), sessions}
+      do: {:reply, Sessions.end_main(sessions, name, press: @press), sessions}
   end
 
   defmodule Delegates do

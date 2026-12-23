@@ -136,7 +136,9 @@ defmodule CodingAgentFramework.Mains do
   checkouts' reads, default 5 000), `clone_timeout:` (ms, default 600 000), `intake:` (the
   host's `Intake`) and `intake_db:` (its file), through which the operator answers a main
   session's held permission request (`answer/5`), `inlet:` (the host's `Inlet`), through which
-  the operator interrupts a main session's turn (`interrupt/3`), `acts:` (the instance's `Acts`, where a
+  the operator interrupts a main session's turn (`interrupt/3`), `press:` (the exit press's
+  `timeout:` an end passes `Sessions.end_main/3`, the tree's, F-828b; an end with none is
+  refused `{:bad, :press}`), `acts:` (the instance's `Acts`, where a
   checkout's rename, an import's rows and a resume's copy are recorded, F-156, F-177),
   `allowance:` (a function of an account answering `:room` or `{:spent, retry_at}`, the
   `Scheduler`'s own, `Usage.Allowance.check/3`; without it every account has room: a resume
@@ -474,6 +476,7 @@ defmodule CodingAgentFramework.Mains do
           projects: projects,
           intake: intake,
           inlet: Keyword.get(opts, :inlet),
+          press: Keyword.get(opts, :press),
           db: db,
           starts: starts,
           agents: agents,
@@ -772,13 +775,13 @@ defmodule CodingAgentFramework.Mains do
   # start whose call answered and whose agent row waits on a dialog is ended through it
   # (`Dialog.tla`'s AskEnd, F-231): its row then settles refused, `ended`.
   # F-248: the end's own wait, derived from `Sessions`' stop (its steps and, on a dialog, its
-  # exit press) and the slack, so no caller waits a number set apart from it.
-  defp handle_request(:end_wait, _from, s) do
-    case Sessions.press_call(s.sessions) do
-      {:ok, press} -> {:reply, {:ok, Sessions.stop_bound(@call, press) + @slack}, s}
-      other -> {:reply, other, s}
-    end
-  end
+  # exit press) and the slack, so no caller waits a number set apart from it. F-828b: the exit
+  # press's bound is this process's `press:`, the tree's, never asked of `Sessions` first.
+  defp handle_request(:end_wait, _from, %{press: press} = s)
+       when is_integer(press) and press > 0,
+       do: {:reply, {:ok, Sessions.stop_bound(@call, Sessions.press_wait(press)) + @slack}, s}
+
+  defp handle_request(:end_wait, _from, s), do: {:reply, {:refused, {:bad, :press}}, s}
 
   defp handle_request({:end_main, name, force, within}, from, s) do
     cond do
@@ -790,12 +793,9 @@ defmodule CodingAgentFramework.Mains do
         {:reply, not_waiting(s, name), s}
 
       true ->
-        sessions = s.sessions
-
-        task =
-          Task.async(fn ->
-            Sessions.end_main(sessions, name, timeout: @call, within: within, force: force)
-          end)
+        {sessions, press} = {s.sessions, s.press}
+        opts = [timeout: @call, within: within, force: force, press: press]
+        task = Task.async(fn -> Sessions.end_main(sessions, name, opts) end)
 
         {:noreply, put_in(s.ends[task.ref], from)}
     end

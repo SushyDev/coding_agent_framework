@@ -206,7 +206,8 @@ defmodule CodingAgentFramework.Mover do
   start}` answering `StuckBackgrounds.Groups.read/3`'s answer: the session's background
   commands; without it a background command is named only by the stop's idle read), `watch:`
   (a `Watch` the escalation records `drain_blocked` in), `stop:` (ms, each stop's own deadline,
-  30 s by default),
+  30 s by default), `press:` (the exit press's `timeout:` each stop passes `Sessions.stop/3`,
+  the tree's, F-828b; a stop with none is refused `{:bad, :press}`),
   `resume_wait:` (ms, 5 min by default: how long a move's resume asks again while `usable:` or
   its launch answers unknown, before it takes the unknown as a refusal), `usable:` (a
   function of an account answering `{:ok, account}` (the `Accounts.Account`) for one a launch
@@ -414,6 +415,7 @@ defmodule CodingAgentFramework.Mover do
           facts: Keyword.get(opts, :facts),
           programs: Keyword.get(opts, :programs),
           stop: Keyword.get(opts, :stop, @stop),
+          press: Keyword.get(opts, :press),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
           verify_wait: Keyword.get(opts, :verify_wait, @verify_wait),
           launch_timeout: Keyword.get(opts, :launch_timeout, @launch_timeout),
@@ -897,7 +899,13 @@ defmodule CodingAgentFramework.Mover do
   # Each stop's bounds, and its caller's deadline by the clock (F-827): a stop `Sessions` reads
   # after this call gave up writes nothing.
   defp stop_options(s, how),
-    do: [for: how, timeout: s.stop, within: s.stop, caller_deadline: s.clock.() + s.stop]
+    do: [
+      for: how,
+      timeout: s.stop,
+      within: s.stop,
+      caller_deadline: s.clock.() + s.stop,
+      press: s.press
+    ]
 
   defp refresh_stopped(s, row, {:refused, why}),
     do: unbegun(s, row, held(s, row, why))

@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.SessionsSweepTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Copies, Host, Programs, Sessions, SessionsSetup}
@@ -187,7 +190,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       |> Keyword.put(:cwd, outside)
 
     assert {:ok, _} = Sessions.start(ctx.sweeper, "d7", ctx.account, launch)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sweeper, "d7")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sweeper, "d7", press: @press)
     assert {:ok, :ended} = Sessions.ended(ctx.sweeper, "d7")
     released!(ctx, "d7")
     swept = ended!(ctx, "d8", "unit/eight")
@@ -393,7 +396,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       sync = [timeout: 10_000, lock_wait: 5_000]
       assert {:ok, _} = Copies.sync(ctx.copies, copy, "job-" <> name, path, sync)
       assert {:ok, :given} = Copies.give_back(ctx.copies, copy, "job-" <> name)
-      assert {:ok, :stopped} = Sessions.stop(ctx.copier, name)
+      assert {:ok, :stopped} = Sessions.stop(ctx.copier, name, press: @press)
       assert {:ok, :ended} = Sessions.ended(ctx.copier, name)
       released!(ctx, name)
       {path, copy}
@@ -426,7 +429,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
   defp stopped!(ctx, name, branch) do
     launch = tree_launch(ctx, branch)
     assert {:ok, _} = Sessions.start(ctx.sweeper, name, ctx.account, launch)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sweeper, name)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sweeper, name, press: @press)
     Path.join(ctx.root, name)
   end
 

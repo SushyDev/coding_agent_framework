@@ -8,6 +8,9 @@ defmodule CodingAgentFramework.SessionsNameTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Registry, ScreenStandIn, Sessions, SessionsSetup}
@@ -37,7 +40,7 @@ defmodule CodingAgentFramework.SessionsNameTest do
     # The start may answer inside its prompt's turn, whose `busy` a stop refuses: it waits for
     # the stand-in's announce of that turn's end.
     assert {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(30_000))
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-one")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-one", press: @press)
 
     assert {:ok, _} =
              Sessions.resume(ctx.sessions, "m-one", ctx.account, sid, ctx.launch)
@@ -67,7 +70,7 @@ defmodule CodingAgentFramework.SessionsNameTest do
   defp read(ctx) do
     assert {:ok, _} = Registry.read(ctx.registry)
     Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
-    assert {:ok, _} = Sessions.press_call(ctx.sessions)
+    assert %{} = :sys.get_state(ctx.sessions, 10_000)
   end
 
   defp row(ctx, name \\ "m-one"), do: Table.get(ctx.table, "test", name)

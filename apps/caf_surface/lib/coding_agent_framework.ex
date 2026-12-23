@@ -1837,8 +1837,9 @@ defmodule CodingAgentFramework do
     end)
   end
 
-  # F-828: the press bound the `Inlet` answers `Sessions` as it starts, from the same options:
-  # its `see:` and its tmux server's bound. A dialog's, a menu's and a limit's caller hold it.
+  # F-828, F-828b: the press bound, from the options the tree starts the `Inlet` with: its `see:`
+  # and its tmux server's bound. Every caller of a press holds it: `Sessions` itself, a dialog's,
+  # a menu's and a limit's press, and a stop's or an end's exit press.
   defp press(c, w), do: Inlet.press_timeout(Inlet.press_bound_at(c.press_see, Tmux.bound(w.tmux)))
 
   defp children(w, notify) do
@@ -2059,6 +2060,7 @@ defmodule CodingAgentFramework do
              db: db,
              notify: notify,
              inlet: pid.(:inlet),
+             press: press(c, w),
              dialog: &Config.dialog(c, &1, &2),
              permission_modes: c.permission_modes,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
@@ -2169,6 +2171,7 @@ defmodule CodingAgentFramework do
              transcripts: pid.(:transcripts),
              registry: pid.(:registry),
              inlet: pid.(:inlet),
+             press: press(c, w),
              intake: pid.(:intake),
              intake_db: db,
              mailbox: pid.(:mailbox),
@@ -2203,7 +2206,8 @@ defmodule CodingAgentFramework do
              programs: &launchable(c, &1),
              facts: &refresh_facts(w, pid, &1, &2),
              groups: drain_groups(w),
-             watch: pid.(:watch)
+             watch: pid.(:watch),
+             press: press(c, w)
            }
          end},
         # After `Sessions`, `Mailbox` and the `Scheduler`, and before `MCP`, whose `start_main`
@@ -2245,6 +2249,7 @@ defmodule CodingAgentFramework do
              intake: pid.(:intake),
              intake_db: db,
              inlet: pid.(:inlet),
+             press: press(c, w),
              interval: every,
              notify: notify
            }

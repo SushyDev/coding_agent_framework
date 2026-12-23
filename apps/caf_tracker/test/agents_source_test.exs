@@ -6,6 +6,9 @@ defmodule CodingAgentFramework.AgentsSourceTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -36,7 +39,7 @@ defmodule CodingAgentFramework.AgentsSourceTest do
     assert {:refused, {:exists, "running"}} =
              Sessions.start(ctx.sessions, "alpha", ctx.account, launch(ctx, :at_start))
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "alpha")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "alpha", press: @press)
     refute alive?(pid)
     assert %{status: "stopped"} = Table.get(ctx.table, "test", "alpha")
   end
@@ -65,7 +68,7 @@ defmodule CodingAgentFramework.AgentsSourceTest do
     # Set later by the app, in place of what it had; a start that names none keeps it.
     assert {:ok, _} = Sessions.put_meta(ctx.sessions, "alpha", %{"ticket" => 42})
     assert {:refused, :no_session} = Sessions.put_meta(ctx.sessions, "nobody", %{})
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "alpha")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "alpha", press: @press)
     assert {:ok, _} = Sessions.start(ctx.sessions, "alpha", ctx.account, launch(ctx, :at_start))
     assert Agents.meta(Agents.get(agents, "alpha")) == %{"ticket" => 42}
     assert Agents.meta(Agents.get(agents, "nobody")) == %{}

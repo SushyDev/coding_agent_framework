@@ -148,6 +148,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Delegates, Grants, Inlet, Intake, Mailbox, Scheduler}
@@ -237,6 +240,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       clock: fn -> Agent.get(ctx.clock, & &1) end,
       projects: %{"app" => project},
       inlet: inlet,
+      press: ctx.press,
       intake: intake,
       intake_db: db
     ]
@@ -590,7 +594,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # the row is settled at once with the notice, never with the waiting turn's reply as report.
   test "a process gone with background work open is settled with a notice", ctx do
     {id, name, _u, _path} = open_turn(ctx)
-    assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name)
+    assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
     assert {:ok, %{taken_by: "open_work", text: text}} =
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
@@ -1493,7 +1497,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   test "a message whose turn the process's end cut is answered by a notice", ctx do
     w = with_waiter(ctx)
     m = message(w, "Is it green?", :idle)
-    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], w.name)
+    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], w.name, press: @press)
 
     assert {:ok, %{kind: "notice", from: "framework", text: text}} = answered(w, m)
     assert text =~ "its process ended before it answered"
@@ -2101,7 +2105,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     lines(path, [user(text), hit])
     # The process ends at its limit (a person's exit, say): no kill, no report.
-    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name)
+    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
     for _ <- 1..3, do: cue_until(ctx, id, fn _ -> true end)
     assert %{status: "running", resumes: 0, report: "none"} = Table.get(ctx.dtable, id)
@@ -2175,7 +2179,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert [%{kind: "notice", to_agent: ^name, reply_to: ^under}] =
              Enum.filter(rows, &(&1.text == "Go on."))
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name)
+    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
     assert {:refused, {:finished, :gone}} = Delegates.go_on(ctx.delegates, name, "Go on.", key)
   end
 

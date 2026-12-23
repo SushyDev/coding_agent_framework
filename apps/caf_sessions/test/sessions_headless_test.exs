@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
   """
   use ExUnit.Case, async: true
 
+  # A stop's exit press bound, the tree's `press:` (F-828b).
+  @press 60_000
+
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
@@ -159,16 +162,16 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     # A delegate's end waits until no Mailbox row to it is open, read through `open_to:`
     # (F-125's new-2); then Stream's row decides the turn.
     Agent.update(ctx.open, &Map.put(&1, {"d3", :open}, [7]))
-    assert {:refused, {:open, [7]}} = Sessions.stop(ctx.sessions, "d3")
+    assert {:refused, {:open, [7]}} = Sessions.stop(ctx.sessions, "d3", press: @press)
     assert %{status: "running"} = Table.get(ctx.table, "test", "d3")
     Agent.update(ctx.open, &Map.delete(&1, {"d3", :open}))
-    assert {:refused, :turn_running} = Sessions.stop(ctx.sessions, "d3")
+    assert {:refused, :turn_running} = Sessions.stop(ctx.sessions, "d3", press: @press)
     assert %{status: "running"} = Table.get(ctx.table, "test", "d3")
 
     assert {:ok, _} = Stream.write(ctx.stream, id, {:answer, "req-" <> u, :allow})
     stream_row(ctx, id, & &1.idle)
     assert "d3" in viewer_names(ctx)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d3")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d3", press: @press)
     refute alive?(pid)
     assert %{status: "stopped"} = Table.get(ctx.table, "test", "d3")
     # F-224's e2e-15: the viewer's `tail -F` would outlive the process; its session ends with it.
@@ -187,7 +190,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     stream_row(ctx, id, & &1.idle)
     {:ok, %{uuid: u1}} = Stream.write(ctx.stream, id, {:message, "before"})
     before = stream_row(ctx, id, &(&1.messages[u1].state == :delivered and &1.idle))
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d4")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d4", press: @press)
     # The process is gone by pid; its dtach master ends a moment later.
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "d4")) end)
 
@@ -223,10 +226,13 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     stuck = start_task(ctx, "stuck", bare)
     assert {:ok, _} = row_when(ctx, "stuck", &(&1.viewer != nil))
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "stuck")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "stuck", press: @press)
     assert {:refused, :stopped} = Task.await(stuck)
     assert %{status: "refused", reason: "stopped"} = Table.get(ctx.table, "test", "stuck")
-    assert {:refused, {:not_running, "refused"}} = Sessions.stop(ctx.sessions, "stuck")
+
+    assert {:refused, {:not_running, "refused"}} =
+             Sessions.stop(ctx.sessions, "stuck", press: @press)
+
     assert HeadlessStandIn.taken(ctx.dir) == []
   end
 

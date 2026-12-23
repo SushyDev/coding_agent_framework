@@ -115,7 +115,8 @@ defmodule CodingAgentFramework.MainsTest do
       launch: [claude: claude] ++ launch,
       scheduler: scheduler,
       operator: "op",
-      interval: 100
+      interval: 100,
+      press: ctx.press
     ]
 
     {:ok, starts} = Starts.open(db)
@@ -535,7 +536,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-epic") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
     assert {:ok, :none} = await(fn -> held(ctx) end)
     Agent.update(room, fn _ -> {:spent, 4_000_000_000_000} end)
     assert {:ok, state} = Mains.fix_state(mains, "app-epic")
@@ -729,7 +730,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-main") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
 
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-main")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-main", press: @press)
     assert {:ok, [_]} = await(fn -> leases(ctx, & &1.released_at) end)
 
     # A fix's resume acts only on the state its claim holds (F-143's new-1).
@@ -778,7 +779,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     # A resume that names no title keeps the row's; one that names one changes it.
     for {given, shown} <- [{[], title}, {[title: "Acme - app 2"], "Acme - app 2"}] do
-      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
+      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
       free = fn -> if leases(ctx, &is_nil(&1.released_at)) == :none, do: {:ok, :free} end
       assert {:ok, :free} = await(free)
       File.rm_rf!(Path.join(ctx.dir, "argv"))
@@ -825,7 +826,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
 
     for {given, level} <- [{[], "high"}, {[effort: "low"], "low"}] do
-      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
+      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
       free = fn -> if leases(ctx, &is_nil(&1.released_at)) == :none, do: {:ok, :free} end
       assert {:ok, :free} = await(free)
       File.rm_rf!(Path.join(ctx.dir, "argv"))
@@ -1155,7 +1156,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert [%{account: "work", resume: "s-epic"}] = Starts.rows(ctx.starts, "test")
     assert {:ok, %{account: "work"}} = await(fn -> running(ctx, "app-epic") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
-    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
     assert {:ok, :none} = await(fn -> held(ctx) end)
 
     # `work`'s windows spent, and `spare` never logged in: no usable account has room, so the

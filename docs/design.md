@@ -4294,14 +4294,18 @@ the marker on the option before Enter and the dialog's leaving after it, waits u
 `see:` has one owner, the `Inlet` (F-245), and each bound that waits on a press is the one
 below it plus a stated margin: a tmux command's (`Shell.bound/1` of the server's timeout:
 the timeout, the wait between TERM and KILL, and the wait for the exit), the `Inlet`'s
-(`Inlet.press_bound/1`: the settle (F-246), three reads, the seven tmux commands a press runs, and 1 s), which
-`Sessions` asks once as it starts and the `Inlet` answers outside its queue, the press's
-`timeout:` (`Inlet.press_timeout/1`, and 10 s in the `Inlet`'s queue and 1 s for the answer),
-and `Sessions`' call (`Sessions.press_call/2`, and 5 s), which each caller asks first and
-names no bound of its own. The inbox, the app's `CodingAgentFramework.answer/4` and the
+(`Inlet.press_bound_at/2`: the settle (F-246), three reads, the seven tmux commands a press
+runs, and 1 s), the press's `timeout:` (`Inlet.press_timeout/1`, and 10 s in the `Inlet`'s
+queue and 1 s for the answer), and `Sessions`' call (`Sessions.press_wait/1`, and 5 s). The
+tree computes the press's `timeout:` once, from the options it starts the `Inlet` with, and
+gives it as `press:` to `Sessions` and to every caller of a press: the inbox, the `Limits`
+press, `Mains`, `Delegates` and the `Mover`. No caller asks another process for it first,
+since a busy process would make that ask the call that times out (F-828, F-828b). The inbox,
+the app's `CodingAgentFramework.answer/4` and the
 operator's `answer_startup` run in the caller's process and add none, so a press past every
 bound answers the `Inlet`'s unknown. A stop's exit press (F-231) is bounded the same way
-(F-248): the stop's own steps plus `Sessions.press_call/2` (`Sessions.stop_bound/2`), so no
+(F-248): the stop's own steps plus `Sessions.press_wait/1` of its `press:`
+(`Sessions.stop_bound/2`), so no
 caller of a stop names a number shorter than that; a caller's own deadline (`within:`, the
 operator's end of a main session, a move's stop) wins, and a press it cuts answers
 `{:unknown, {:cut, :end_press}}`. The `Inlet` runs one call at a time, each in a task, so it
