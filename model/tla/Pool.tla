@@ -213,6 +213,23 @@
 (* out) and CodingAgentFramework.Pool.Place (`why_not/2`, the one filter   *)
 (* the ranking and the reasons read).                                      *)
 (*                                                                         *)
+(* A host's most runs at once (F-820, the shape "runs"): a host's entry    *)
+(* may name `runs: n`, and the declared room then also holds the number of *)
+(* its unreleased leases under n (`DeclaredRoom`). A measure moves only at *)
+(* the next beat, and a run's declared cores may be fewer than it uses, so *)
+(* the count is what keeps a host from taking many runs at once. It counts *)
+(* every lease on the host until its release, granted or sent, running,    *)
+(* lost or ended with its end not yet read, and a run that names the host  *)
+(* as any other. The count is read from the rows (`leases`), so a restart  *)
+(* loses none of it. A host with no `runs:` has no limit, as before. The   *)
+(* shape asks both runs, the second naming host a, and only a registers,   *)
+(* with room for both by its cores and memory and a limit of one run: so   *)
+(* only the limit keeps the second off a while the first holds its lease   *)
+(* (`RunsHold`). Break RunsIgnored (the grant does not read the limit)     *)
+(* fails it. Models CodingAgentFramework.Pool.Place (the limit, `:full`)   *)
+(* and CodingAgentFramework.Scheduler.Pool (`granted.runs`, over the       *)
+(* unreleased rows the grant reads).                                       *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -227,7 +244,8 @@ CONSTANTS
                \* as "shared", with run 1 needing a label only host a declares (F-613);
                \* "ws": the workstation is a member beside host b (F-619); "named": as
                \* "ws", with a slot request naming host b (F-623); "member": as "held", with
-               \* run 1 needing the label only a declares, and a quiet window (F-635)
+               \* run 1 needing the label only a declares, and a quiet window (F-635); "runs":
+               \* both runs on host a alone, which takes one run at a time (F-820)
 
 Breaks == {
     "none",
@@ -253,12 +271,14 @@ Breaks == {
     "NamedOnPool",      \* a slot request naming a pool host is granted, by that host's slot alone
     "SilentWait",       \* a request no member can take in time waits for its deadline (F-635)
     "EarlyRefuse",      \* a request is refused `no_member` while a member may still take it in time
-    "DrainEarly"        \* a held host is said drained while a lease on it is unreleased (F-716)
+    "DrainEarly",       \* a held host is said drained while a lease on it is unreleased (F-716)
+    "RunsIgnored"       \* the grant does not read a host's most runs at once (F-820)
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
-ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named", "member"}
+ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named", "member",
+                  "runs"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -271,6 +291,9 @@ OneRun == HeldShape \/ MemberShape
 WsShape == Shape \in {"ws", "named"}
 NamedShape == Shape = "named"
 
+\* The shape "runs" (F-820): host a alone registers, and takes one run at a time.
+RunsShape == Shape = "runs"
+
 \* The remote members, which beat. The workstation is none of them.
 Hosts == IF WsShape THEN {"b"} ELSE {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
@@ -278,6 +301,9 @@ CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
 MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
 \* The labels each host declares (F-613): a database on a, a browser on b.
 HasOf == [h \in Hosts |-> IF h = "a" THEN {"postgres"} ELSE {"browser"}]
+\* The hosts whose entry names `runs:` (F-820), and its value: none outside the shape "runs".
+Limited == IF RunsShape THEN {"a"} ELSE {}
+RunsOf == [h \in Limited |-> 1]
 
 \* Run 1 needs one core and two units of memory per core, on any host: a or b. A second lease of
 \* run 1 on a, beside its lost one, fits a's room: only the run's own lease there keeps it off
@@ -297,7 +323,8 @@ WholeShape == Shape = "whole"
 CopyOf == [r \in Runs |-> IF Shape \in {"copy", "mixed"} THEN 1 ELSE r]
 IsAlone == [r \in Runs |-> ~(Shape = "mixed" /\ r = 1)]
 NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
-NeedHost == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "a" ELSE "any"]
+\* In the shape "runs" run 2 names host a (F-820): its lease counts there as any other.
+NeedHost == [r \in Runs |-> IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
 Whole == [r \in Runs |-> r = 2 /\ WholeShape]
 NeedCores == [r \in Runs |-> 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
@@ -390,10 +417,12 @@ FitsBare(r, h) ==
 \* What host h has, against what run r needs.
 Fits(r, h) == FitsBare(r, h) /\ Covers(r, h)
 
-\* The declared room: the host's unreleased leases, lost ones included, leave room for r.
+\* The declared room: the host's unreleased leases, lost ones included, leave room for r, and,
+\* on a host that names its most runs, are fewer than that (F-820; not under RunsIgnored).
 DeclaredRoom(r, h) ==
     /\ CoresIn(On(h)) + NeedCores[r] <= CoresOf[h]
     /\ MemIn(On(h)) + NeedMem(r) <= MemOf[h]
+    /\ h \in Limited /\ Break # "RunsIgnored" => Cardinality(On(h)) + 1 <= RunsOf[h]
 
 \* A whole run takes a host with nothing else on it, and nothing goes beside one.
 Alone(r, h) ==
@@ -482,7 +511,7 @@ Ask(r) ==
 \* (A missing beat keeps a run waiting there, F-635.)
 Register(h) ==
     /\ hs[h] \in {"none", "expired", "gone"}
-    /\ MemberShape => h = "a"
+    /\ MemberShape \/ RunsShape => h = "a"
     /\ hs' = [hs EXCEPT ![h] = "live"]
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
@@ -883,6 +912,10 @@ RoomHolds ==
     \A h \in Hosts :
         /\ CoresIn(On(h)) + NamedOn(h) <= CoresOf[h]
         /\ MemIn(On(h)) <= MemOf[h]
+
+\* A host that names its most runs never holds more unreleased leases than that (F-820): every
+\* lease not yet released, so every one whose job has not ended or whose end is not yet read.
+RunsHold == \A h \in Limited : Cardinality(On(h)) <= RunsOf[h]
 
 \* A run has at most one lease it still counts as its grant.
 NoDoubleGrant ==
