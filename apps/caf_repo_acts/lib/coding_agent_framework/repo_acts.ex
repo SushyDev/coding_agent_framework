@@ -96,7 +96,8 @@ defmodule CodingAgentFramework.RepoActs do
 
   @doc """
   Runs `steps`, one act `{op, args}` or two (the second its `then`), as `caller`, in one turn.
-  Answers `{:ok, [line]}`, a line per act, or the first refusal.
+  Answers `{:ok, lines}`, a line per act, and after a land whose end met a busy store one more
+  line that names its unrecorded numbers; or the first refusal.
   """
   @spec run(GenServer.server() | nil, String.t(), [{String.t(), map}]) ::
           {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
