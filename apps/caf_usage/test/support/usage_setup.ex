@@ -23,6 +23,25 @@ defmodule CodingAgentFramework.UsageSetup do
     }
 
   @doc """
+  `week/2` as the session `session` writes it, `api_ms` its time in the API so far, with the
+  five-hour window `five` (`{used, resets_at}`) when given.
+  """
+  def week_of(session, api_ms, used, resets_at, five \\ nil) do
+    text = week(used, resets_at)
+
+    text =
+      Map.merge(text, %{"session_id" => session, "cost" => %{"total_api_duration_ms" => api_ms}})
+
+    with {used, at} <- five,
+         do:
+           put_in(text, ["rate_limits", "five_hour"], %{
+             "used_percentage" => used,
+             "resets_at" => at
+           }),
+         else: (nil -> text)
+  end
+
+  @doc """
   `Accounts` of `names` and a `Usage` over them on host `h`; its cues come to the caller. Its
   file is option `db:`, by default a new one.
   """

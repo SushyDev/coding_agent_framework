@@ -26,7 +26,12 @@ defmodule CodingAgentFramework.Usage do
     (`CodingAgentFramework.Usage.Limit.holds?/2`, `Room.room/3`'s `model:`).
 
   Each window comes from the newest source that has it (F-309): a reading that lacks a window
-  keeps the row's, and one that has it replaces it unless the row's is newer. The weekly
+  keeps the row's, and one that has it replaces it unless the row's is newer or the reading may
+  be an old answer: every session, idle ones too, keeps rewriting the account's one file with the
+  figure of its own last answer. So `Usage` remembers each session's last figure, and takes one
+  in the row's window only when it differs from that session's last (F-797). It then takes a fall
+  too, as when a window is reset before its time. The memory is this process's: after a start a
+  session's first figure waits for its next change when the row has that window. The weekly
   window's time and source are `seen_at` and `source`, the five-hour one's `five_seen_at` and
   `five_source`. A window past its reset has the whole room again with no session needed
   (`CodingAgentFramework.Usage.Room`), so no reading goes stale: an idle account's reading is
@@ -233,6 +238,8 @@ defmodule CodingAgentFramework.Usage do
         # The stream's last event taken per session, so an unchanged one is not taken again;
         # and each transcript's last limit line taken, by its uuid.
         streamed: %{},
+        # F-797: what each session's last status line said, by {account, session id}.
+        told: %{},
         lines: %{}
       }
 
@@ -253,7 +260,7 @@ defmodule CodingAgentFramework.Usage do
 
   defp handle_request({:take, account, fact}, _from, state) do
     with true <- account in state.accounts.names or {:refused, {:unknown_account, account}},
-         {:ok, row} <- taken(state.cache[account], fact, state.clock.()) do
+         {:ok, row} <- taken(state.cache[account], fact, :unknown, state.clock.()) do
       {ids, state} = write(state, %{account => row}, false)
       {:reply, {:ok, %{ids: ids}}, state}
     else
@@ -303,14 +310,17 @@ defmodule CodingAgentFramework.Usage do
   defp read_now(state) do
     now = state.clock.()
 
-    rows =
-      for name <- state.accounts.names,
-          {:ok, path} <- [Accounts.usage_file(state.accounts, name)],
-          row <- [row(path, state.cache[name], now)],
-          row != :none,
-          into: %{},
-          do: {name, row}
+    {rows, told} =
+      Enum.reduce(state.accounts.names, {%{}, state.told}, fn name, {rows, told} ->
+        with {:ok, path} <- Accounts.usage_file(state.accounts, name),
+             {row, told} when row != :none <- row(path, name, state.cache[name], told, now) do
+          {Map.put(rows, name, row), told}
+        else
+          _ -> {rows, told}
+        end
+      end)
 
+    state = %{state | told: told}
     {ids, state} = write(state, rows, true)
     problems = Enum.count(rows, fn {_, row} -> row.problem end)
     {{:ok, %{readings: map_size(rows), problems: problems, ids: ids}}, state}
@@ -338,34 +348,64 @@ defmodule CodingAgentFramework.Usage do
   # Both calls bypass the VM's file server. A window a newer stream reading gave is kept, so is
   # one the file lacks, and so is the limit; an account whose file is gone keeps a row while it
   # has a window from the stream or a limit.
-  defp row(path, cached, now) do
+  defp row(path, account, cached, told, now) do
     with {:ok, info} <- :prim_file.read_file_info(path, [{:time, :posix}]),
          {:ok, bytes} <- :prim_file.read_file(path) do
       mtime = File.Stat.from_record(info).mtime * 1000
 
       case Reading.parse(bytes) do
         {:ok, reading} ->
-          row = take_newer(base(cached), reading, mtime, "status_line")
-          %{drop_foreign(row, now) | problem: nil}
+          {says, told} = says(told, account, Reading.answer(bytes), reading, mtime)
+          row = take_newer(base(cached), reading, mtime, "status_line", says)
+          {%{drop_foreign(row, now) | problem: nil}, told}
 
         {:malformed, reason} ->
-          %{base(cached) | problem: Store.text(reason)}
+          {%{base(cached) | problem: Store.text(reason)}, told}
       end
     else
-      {:error, :enoent} -> kept(cached)
-      {:error, reason} -> %{base(cached) | problem: Store.text({:unreadable, reason})}
+      {:error, :enoent} -> {kept(cached), told}
+      {:error, reason} -> {%{base(cached) | problem: Store.text({:unreadable, reason})}, told}
     end
   end
 
-  # Each window `reading` has (its share not nil) replaces the row's unless the row's is newer;
-  # each window it lacks stays as the row has it. A row with a window has its time: one written
-  # before each window kept its own gained it at `Table.open/1` (F-317).
-  defp take_newer(row, reading, at, source) do
+  # F-797: what a status line says of each window, against the same session's last one. Every
+  # session rewrites the account's one file every few seconds with the figure of its own last
+  # answer, so only a figure that differs from that session's last is `:news`. The same figure
+  # after a new answer (its API time moved) is `:confirmed`, and with none it is `:repeated`, as
+  # is a session's first: nothing tells how old that one is. A text that names no session is
+  # `:unknown`.
+  defp says(told, _account, %{session: nil}, _reading, _at), do: {fn _ -> :unknown end, told}
+
+  defp says(told, account, %{session: session, api_ms: api_ms}, reading, at) do
+    key = {account, session}
+    last = told[key]
+
+    says = fn {used, resets} ->
+      cond do
+        last == nil -> :repeated
+        {last.reading[used], last.reading[resets]} != {reading[used], reading[resets]} -> :news
+        last.api_ms != api_ms -> :confirmed
+        true -> :repeated
+      end
+    end
+
+    # A session silent for longer than any window has nothing left to be compared with.
+    told =
+      if last, do: told, else: Map.reject(told, fn {_, t} -> t.at < at - @ahead * 1000 end)
+
+    {says, Map.put(told, key, %{reading: reading, api_ms: api_ms, at: at})}
+  end
+
+  # Each window `reading` has (its share not nil) replaces the row's unless the row's is newer or
+  # `takes?/5` refuses it; each window it lacks stays as the row has it. `says` answers what the
+  # reading says of a window. A row with a window has its time: one written before each window
+  # kept its own gained it at `Table.open/1` (F-317).
+  defp take_newer(row, reading, at, source, says) do
     Enum.reduce(@window_keys, row, fn {used, resets, seen, from}, row ->
       held = row[seen]
 
       if is_number(reading[used]) and not (is_integer(held) and held > at) and
-           not falls?(row, reading, used, resets, div(at, 1000)),
+           takes?(row, reading, {used, resets}, says.({used, resets}), div(at, 1000)),
          do:
            Map.merge(row, %{
              used => reading[used],
@@ -377,42 +417,40 @@ defmodule CodingAgentFramework.Usage do
     end)
   end
 
-  # F-455: every session on an account rewrites its one status-line file with the figure of its
-  # own last answer, idle ones too, so the file often holds an older figure than the row. Within
-  # one window (the same reset) usage never falls: a reading that does is a stale snapshot and
-  # is not taken. A reading of a later window (a later reset) is taken whatever its figure; one
-  # of an earlier window never. Resets within @same_window seconds of each other are one window, as
-  # sessions may round the reset differently; windows are hours apart.
-  # A later reset is believed only up to @ahead past the reading's time (the weekly window plus
-  # slack): one wrong far-future reset would otherwise hold the row until it passed. Shares are
-  # compared to 1e-6, as a stream's fraction times 100 is not exact.
-  defp falls?(row, reading, used, resets, now) do
+  # Whether a window of `reading` replaces the row's. Resets within @same_window seconds of each
+  # other are one window, as sessions may round the reset differently; windows are hours apart.
+  # A later window is taken whatever its figure. In the row's own window, or an earlier one:
+  # - `:news`, a session's new answer, is taken whether it rose or fell (F-797), as a window may
+  #   be reset before its time; not one whose reset has passed, which is of the last window;
+  # - `:confirmed` only gives the row's own figure its time;
+  # - `:repeated` is never taken: it may be any age;
+  # - `:unknown` is taken only in the same window and when it does not fall (F-455).
+  # A reset is believed only up to @ahead past the reading's time (the weekly window plus slack):
+  # one wrong far-future reset would otherwise hold the row until it passed.
+  defp takes?(row, reading, {used, resets}, says, now) do
     case {row[resets], reading[resets]} do
       {held, new} when is_integer(held) and is_integer(new) ->
+        same = abs(new - held) <= @same_window and is_number(row[used])
+
         cond do
           # The row's own reset past belief: any reading replaces it.
-          held > now + @ahead ->
-            false
-
-          abs(new - held) <= @same_window ->
-            is_number(row[used]) and lower?(reading[used], row[used])
-
-          new < held ->
-            true
-
-          new > now + @ahead ->
-            true
-
-          true ->
-            false
+          held > now + @ahead -> true
+          new > now + @ahead -> false
+          new > held + @same_window -> true
+          says == :news -> new > now
+          says == :confirmed -> same and not differs?(reading[used], row[used])
+          says == :unknown -> same and not lower?(reading[used], row[used])
+          true -> false
         end
 
       _no_reset ->
-        false
+        true
     end
   end
 
+  # Shares are compared to 1e-6, as a stream's fraction times 100 is not exact.
   defp lower?(new, held), do: new < held - 1.0e-6
+  defp differs?(a, b), do: abs(a - b) > 1.0e-6
 
   defp kept(%{source: "stream"} = cached), do: %{cached | problem: nil}
   defp kept(%{five_source: "stream"} = cached), do: %{cached | problem: nil}
@@ -426,16 +464,16 @@ defmodule CodingAgentFramework.Usage do
   defp base(row), do: row
 
   # A fact over the account's row: its windows where newer, its limit where it replaces.
-  defp taken(cached, %{at: at, evidence: evidence} = fact, now)
+  defp taken(cached, %{at: at, evidence: evidence} = fact, says, now)
        when is_integer(at) and is_map(evidence) do
     row = base(cached)
 
-    with {:ok, row} <- take_windows(row, fact[:windows], at),
+    with {:ok, row} <- take_windows(row, fact[:windows], at, says),
          {:ok, row} <- take_limit(row, fact[:limit], Map.put(evidence, "at", at), now),
          do: {:ok, drop_foreign(row, now)}
   end
 
-  defp taken(_cached, _fact, _now), do: {:refused, {:bad, :fact}}
+  defp taken(_cached, _fact, _says, _now), do: {:refused, {:bad, :fact}}
 
   # F-498 (b): the account's own reading of the limit's current window, under its limit, decides
   # against a limit that names another reset (a record copied from another account) or that is
@@ -475,11 +513,11 @@ defmodule CodingAgentFramework.Usage do
   defp window_keys("five_hour"), do: {:five_used, :five_resets_at, :five_seen_at}
   defp window_keys(_window), do: nil
 
-  defp take_windows(row, nil, _at), do: {:ok, row}
+  defp take_windows(row, nil, _at, _says), do: {:ok, row}
 
-  defp take_windows(row, unified, at) do
+  defp take_windows(row, unified, at, says) do
     case Reading.windows(unified) do
-      {:ok, w} -> {:ok, take_newer(row, w, at, "stream")}
+      {:ok, w} -> {:ok, take_newer(row, w, at, "stream", fn _ -> says end)}
       {:malformed, reason} -> {:refused, {:malformed, reason}}
     end
   end
@@ -548,7 +586,10 @@ defmodule CodingAgentFramework.Usage do
              limit: info,
              windows: info["unifiedWindows"]
            },
-           {:ok, new} <- taken(state.cache[account], fact, state.clock.()) do
+           # F-797: a session's next event is a new answer. Its first may be any age, as the row's
+           # write time moves with the row's other columns.
+           says = if(state.streamed[row.session], do: :news, else: :unknown),
+           {:ok, new} <- taken(state.cache[account], fact, says, state.clock.()) do
         {_ids, state} = write(state, %{account => new}, false)
         %{state | streamed: Map.put(state.streamed, row.session, info)}
       else
@@ -571,7 +612,7 @@ defmodule CodingAgentFramework.Usage do
         state = %{state | lines: Map.put(state.lines, key, uuid)}
 
         with false <- copied?(row, at),
-             {:ok, new} <- taken(state.cache[account], fact, state.clock.()) do
+             {:ok, new} <- taken(state.cache[account], fact, :unknown, state.clock.()) do
           state |> write(%{account => new}, false) |> elem(1)
         else
           _ -> state
