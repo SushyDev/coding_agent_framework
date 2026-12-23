@@ -1780,8 +1780,19 @@ defmodule CodingAgentFramework.PromptsTest do
     # The inbox's first sweep holds on that row's settle.
     assert_receive {:holding, ^gone}, scaled(5_000)
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, @trust, "sam")
-    # It gave up within its budget and tries again at its timer.
+    # It gave up within its budget and tries again at its timer, in the same process.
     assert_receive {:holding, ^gone}, scaled(15_000)
+    assert Process.alive?(ctx.prompts)
+    assert {:ok, _} = Prompts.read(ctx.prompts)
+  end
+
+  # F-828: the sweep's timer made `handle_info/2` the inbox's own, so a message it does not know
+  # is logged and kept out, never a crash that restarts the tree after it.
+  test "a message the inbox does not know leaves the same process", ctx do
+    pid = ctx.prompts
+    send(pid, {:stray, make_ref()})
+    assert {:ok, _} = Prompts.read(pid)
+    assert Process.alive?(pid)
   end
 
   # The trust dialog of a start of `alpha`, as the inbox lists it: its prompt's id.

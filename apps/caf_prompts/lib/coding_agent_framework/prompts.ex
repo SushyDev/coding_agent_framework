@@ -824,7 +824,7 @@ defmodule CodingAgentFramework.Prompts do
   defp maybe(path, open), do: open.(path)
 
   @impl true
-  def handle_continue(:read, s), do: {:noreply, s |> rebuild() |> reread() |> arm()}
+  def handle_continue(:read, s), do: {:noreply, s |> rebuild() |> reread() |> guarded(&arm/1)}
 
   @impl true
   # Every cue queued before this one is answered by this one read (F-316), as `HooksSilent`'s
@@ -843,7 +843,25 @@ defmodule CodingAgentFramework.Prompts do
   def handle_cast({:until, until}, s), do: {:noreply, arm(s, until)}
 
   @impl true
-  def handle_info(:sweep, s), do: {:noreply, sweep(%{s | sweep: nil})}
+  def handle_info(:sweep, s), do: {:noreply, guarded(%{s | sweep: nil}, &sweep/1)}
+
+  # Not this module's message: logged, and the inbox goes on.
+  def handle_info(message, s) do
+    Logger.warning("prompts: an unexpected message: #{inspect(message, limit: 20)}")
+    {:noreply, s}
+  end
+
+  # The sweep's and the timer's reads of the ledger, through `Skip.tick/3`, so a busy store
+  # skips them rather than ending the inbox. A skip keeps the state from before, which may hold
+  # no timer, so the timer is set again `@sweep_again` later.
+  defp guarded(s, work) do
+    s = Skip.tick(__MODULE__, s, work)
+
+    case s do
+      %{sweep: nil, busy: %{streak: n}} when n > 0 -> arm(s, s.clock.() + @sweep_again)
+      s -> s
+    end
+  end
 
   # F-828 (`Menu.tla`'s Sweep): an answer row still claimed past its `until`, whose caller's
   # wait has ended, so its claim's answer and its read-back were both lost. It is settled
