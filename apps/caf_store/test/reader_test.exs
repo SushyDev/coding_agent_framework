@@ -98,6 +98,31 @@ defmodule CodingAgentFramework.ReaderTest do
     assert [%{id: ^three, account: "b"}] = Reader.rows_by_id(@meta, db, [one, three], opts("b"))
   end
 
+  # F-812: a put's dump runs before the transaction, so a value that cannot be encoded raises
+  # before the write lock is asked for, and nothing of its write is saved.
+  test "a dump runs before the write lock, and one that raises writes nothing" do
+    path = Path.join(TestHost.test_dir(), "dump.db")
+    {:ok, db} = Reader.open(@meta, path)
+    on_exit(fn -> Exqlite.Sqlite3.close(db) end)
+    dump = fn :v, v -> if v == "bad", do: raise(ArgumentError, "no dump"), else: v end
+    meta = Map.put(@meta, :dump, dump)
+    writes = [{opts("a"), [{:put, "1", %{v: "x"}}, {:put, "2", %{v: "bad"}}], [read_at: 10]}]
+
+    {:ok, held} = Store.hold(path)
+
+    try do
+      # A dump inside the transaction would first wait out the busy bound, then raise Busy.
+      assert_raise ArgumentError, fn -> Reader.write(meta, db, writes) end
+    after
+      Store.let_go(held)
+    end
+
+    assert_raise ArgumentError, fn -> Reader.write(meta, db, writes) end
+    assert Reader.rows(meta, db, opts("a")) == :unread
+    good = [{opts("a"), [{:put, "1", %{v: "x"}}], [read_at: 20]}]
+    assert [%{ids: [_], first: true}] = Reader.write(meta, db, good)
+  end
+
   test "a source reads only its scope, through the view, and a newer failure is unknown" do
     db = open()
     assert Reader.source_read(@meta, db, opts("a"), :all) == :unread
