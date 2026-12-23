@@ -12,7 +12,8 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn, Sessions}
+  alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, Registry, ScreenStandIn}
+  alias CodingAgentFramework.Sessions
   alias CodingAgentFramework.{SessionsSetup, Stream, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
@@ -208,6 +209,13 @@ defmodule CodingAgentFramework.MailboxRestartTest do
       Keyword.put(SessionsSetup.launch(ctx, :at_start), :claude, ScreenStandIn.write!(ctx.dir))
 
     {:ok, %{pid: pid, session_id: sid}} = Sessions.start(sessions, "d1", ctx.account, launch)
+    # A look reads the session file the Registry stored at its last read, and this Registry
+    # reads only when asked: no interval, no `registry` cue. The start may have read d1's file
+    # `busy`, inside the start prompt's turn. Then every look reads that turn running, which is
+    # an answer and asks no timer, and no read ever shows its end. So the test waits for that
+    # turn to end, and reads the Registry once, as the app's reads on its own before it cues.
+    assert {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(10_000))
+    {:ok, _} = Registry.read(ctx.registry)
     {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
     %{pid: pid, sid: sid, transcript: transcript}
   end

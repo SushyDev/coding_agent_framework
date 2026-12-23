@@ -1860,7 +1860,10 @@ defmodule CodingAgentFramework.Mailbox do
   # A hand-on's answer: the row is settled by it as the transport says, and evidence reads it
   # again from the next settle on.
   # An answer that kept the mark is settled at once: evidence that came in meanwhile was left.
-  # A refusal waits for the next cue, as the row did before its mark.
+  # A refusal is not settled at once (F-844): the pass would read the stored rows as before
+  # and hand the row on again, two row writes a round for as long as the part refuses. The
+  # `:pass` timer's pass, or an earlier cue, tries it again. A refusal for good (`stuck?`) asks
+  # its own pass at once, for its wake line (`refused/2`).
   # A pass's reads: applied here, then the pass a cue asked for meanwhile, if any.
   # A pass's writes are a cue's settle: a busy store stops them at the step it met (F-469),
   # and the next cue or bound reads again.
@@ -1876,9 +1879,11 @@ defmodule CodingAgentFramework.Mailbox do
   def handle_info({ref, answer}, %{hands: hands} = s) when is_map_key(hands, ref) do
     Process.demonitor(ref, [:flush])
     s = handed(s, ref, answer)
-    # F-840: keys refused for lack of the turn's answer put nothing in, and no cue may come.
-    s = if typed_nothing?(answer), do: pass_later(s), else: s
-    if match?({:refused, _}, answer), do: {:noreply, s}, else: {:noreply, s, {:continue, :settle}}
+
+    case written(answer) do
+      {:refused, _} -> {:noreply, pass_later(s)}
+      _ -> {:noreply, s, {:continue, :settle}}
+    end
   end
 
   # A task's answer that no pass or hand-on holds: never a crash of the Mailbox (F-469).
@@ -2254,13 +2259,6 @@ defmodule CodingAgentFramework.Mailbox do
   defp unanswered_look?(%{held: {:ok, false}, turn: turn}), do: unanswered?(turn)
   defp unanswered_look?(%{held: {:ok, _}}), do: false
   defp unanswered_look?(%{held: _}), do: true
-
-  # A hand-on's answer that proves no key went in for lack of an answer: the Inlet's turn
-  # check read no answer, and the Inlet types nothing then. A typed write answers with its
-  # offset, a wake line without.
-  defp typed_nothing?({from, answer}) when is_integer(from), do: typed_nothing?(answer)
-  defp typed_nothing?({:refused, {:turn, why}}), do: unanswered?({:refused, why})
-  defp typed_nothing?(_answer), do: false
 
   # A row's lines as `lines/4` answers them, with what its transcript read cost (`text`), or
   # what a row answers with no read made.
@@ -2700,6 +2698,11 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp handing(s), do: MapSet.new(Map.values(s.hands), fn {m, _} -> m.id end)
+
+  # A hand-on's answer as its write gave it: a typed or waiter write's comes with the offset
+  # its hand-on read, a wake line's and a Stream mark's without.
+  defp written({from, answer}) when is_integer(from), do: answer
+  defp written(answer), do: answer
 
   # A row settled while its hand-on ran (`ended_while_sending/3`) takes no answer of it. An
   # answer whose write meets a busy store is counted and left, as a restart leaves it: the
