@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   # with only databases, so each test moves one tree, as this VM's own user, with no chown.
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Delegates, HomeMove, Mailbox, Store, Stream, Transcripts}
+  alias CodingAgentFramework.{Delegates, HomeMove, Mailbox, Sessions, Store, Stream, Transcripts}
   alias CodingAgentFramework.HomeMove.{Encoded, Files, Journal}
   alias CodingAgentFramework.Jobs.Table, as: Jobs
   alias CodingAgentFramework.Mains.Starts
@@ -21,6 +21,8 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     new = Path.join(root, "new/home")
     File.mkdir_p!(old)
     File.mkdir_p!(Path.dirname(new))
+    # The drain reads the agents table in `caf.db`, made here by its owner.
+    with_db(Sessions.Table.open(Path.join(old, Places.caf_db())), fn _ -> :ok end)
     {group, 0} = System.cmd(program!(:id), ["-gn"])
 
     {:ok, move} =
@@ -114,6 +116,16 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     ]
 
     List.flatten(covered)
+  end
+
+  # The tree, as a refused run leaves it: the run's hold makes `home.lock`, and a read of a WAL
+  # database leaves SQLite's empty `-wal` and its `-shm` index beside it, neither a change.
+  defp digest(root) do
+    root
+    |> Files.digest()
+    |> Map.reject(fn {key, _} ->
+      Path.basename(key) == "home.lock" or String.ends_with?(key, ["-wal", "-shm"])
+    end)
   end
 
   defp delegate(start),
@@ -240,12 +252,12 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
         "created_at, updated_at, start) VALUES ('h', 'p', 'm', '', 'refused', 1, 1, 1, 1, ?1)"
 
     exec(caf, sql, [{:blob, "not a term " <> c.w}])
-    before = Files.digest(c.root)
+    before = digest(c.root)
 
     assert {:refused, {:opaque, [{:undecodable, ^caf, "main_starts", "start", 1}]}} =
              HomeMove.run(c.move)
 
-    assert Files.digest(c.root) == before
+    assert digest(c.root) == before
     assert {:ok, %{check: {:refused, {:opaque, [_]}}}} = HomeMove.plan(c.move)
   end
 
@@ -278,7 +290,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     zipped = :erlang.term_to_binary(String.duplicate(c.w, 50), [:compressed])
     exec(caf, "CREATE TABLE zipped (v BLOB)", [])
     exec(caf, "INSERT INTO zipped VALUES (?1)", [{:blob, zipped}])
-    before = Files.digest(c.root)
+    before = digest(c.root)
 
     assert {:refused, {:opaque, opaque}} = HomeMove.run(c.move)
 
@@ -288,7 +300,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
              {:undeclared, db, "extra", "v", 1}
            ]
 
-    assert Files.digest(c.root) == before
+    assert digest(c.root) == before
   end
 
   # Random bytes start as a compressed term does once in 65,536: a token's hash that does is

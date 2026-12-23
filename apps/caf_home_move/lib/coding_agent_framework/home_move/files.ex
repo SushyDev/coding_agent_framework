@@ -156,8 +156,27 @@ defmodule CodingAgentFramework.HomeMove.Files do
       |> Enum.sort()
       |> Enum.reduce(acc, fn name, acc ->
         child = Path.join(path, name)
-        if child in walker.skip, do: acc, else: entry(child, File.lstat!(child), acc, walker)
+        if child in walker.skip, do: acc, else: listed(child, acc, walker)
       end)
+    end
+  end
+
+  # SQLite removes a database's `-wal` and `-shm` files when the last connection to it closes,
+  # and the walk's own connection to the database beside them is one: a side file listed before
+  # the database was read may be gone when its turn comes, with nothing in it to read. Any other
+  # entry that is gone is an error, as a drained tree changes under no one else.
+  defp listed(child, acc, walker) do
+    case File.lstat(child) do
+      {:ok, stat} ->
+        entry(child, stat, acc, walker)
+
+      {:error, :enoent} ->
+        if String.ends_with?(child, ["-wal", "-shm"]),
+          do: acc,
+          else: raise(File.Error, reason: :enoent, action: "read file stats", path: child)
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "read file stats", path: child
     end
   end
 
