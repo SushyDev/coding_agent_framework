@@ -219,6 +219,9 @@ Ask(a) ==
     /\ UNCHANGED <<cvars, st, safe, refusals, held, runs, restarts, outside, passed, retries>>
 
 \* The refresh's stop refused it: the act settles as not begun and the agent is judged again.
+\* Its safe moment is read again only at a cue. In the code a cue is a change of its reading
+\* or the queue's recheck timer (`recheck:`): a refused draft erased moves no reading, and the
+\* timer brings the next try. The model's Cue is free, so a timer is one.
 Refused(a) ==
     /\ act[a] = "open" /\ refusals[a] < MaxRefusals
     /\ act' = [act EXCEPT ![a] = "none"]

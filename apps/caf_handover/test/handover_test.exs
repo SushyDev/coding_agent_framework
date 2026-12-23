@@ -19,7 +19,10 @@ defmodule CodingAgentFramework.HandoverTest do
     File.mkdir_p!(dir)
     {:ok, facts} = Agent.start_link(fn -> %{} end)
     {:ok, clock} = Agent.start_link(fn -> 1_000 end)
-    %{db: Path.join(dir, "caf.db"), facts: facts, clock: clock}
+    # What the stand-ins of `safe:`, `refresh:` and `act:` answer: the asks' plans in turn (an
+    # ask past them is held), and the acts by key.
+    {:ok, plans} = Agent.start_link(fn -> %{safe: :safe, asks: [], acts: %{}, asked: 0} end)
+    %{db: Path.join(dir, "caf.db"), facts: facts, clock: clock, plans: plans}
   end
 
   defp config(agents, lists \\ %{}) do
@@ -28,17 +31,21 @@ defmodule CodingAgentFramework.HandoverTest do
     config
   end
 
-  defp start(ctx, config, id \\ :handover) do
+  defp start(ctx, config, id \\ :handover, opts \\ []) do
     test = self()
 
-    opts = [
-      config: config,
-      db: ctx.db,
-      host: "ws",
-      read: fn a -> Agent.get(ctx.facts, &Map.get(&1, a, {:ok, nil})) end,
-      notify: &send(test, {:cue, &1}),
-      clock: fn -> Agent.get(ctx.clock, & &1) end
-    ]
+    opts =
+      [
+        config: config,
+        db: ctx.db,
+        host: "ws",
+        read: fn a -> Agent.get(ctx.facts, &Map.get(&1, a, {:ok, nil})) end,
+        notify: &send(test, {:cue, &1}),
+        clock: fn -> Agent.get(ctx.clock, & &1) end,
+        safe: fn _reading -> Agent.get(ctx.plans, & &1.safe) end,
+        refresh: fn agent, _target, key -> refresh(ctx.plans, test, agent, key) end,
+        act: &act(ctx.plans, &1)
+      ] ++ opts
 
     pid = start_supervised!({Handover, opts}, id: id)
     # The first pass runs before any call (`handle_continue`), and tells before it answers, so
@@ -54,8 +61,8 @@ defmodule CodingAgentFramework.HandoverTest do
     pid
   end
 
-  defp runs(ctx, agent, release, model \\ "m-1") do
-    reading = %{alive: :live, version: release, line_model: model, line_at: 1, account: "w"}
+  defp runs(ctx, agent, release, model \\ "m-1", line_at \\ 1) do
+    reading = %{alive: :live, version: release, line_model: model, line_at: line_at, account: "w"}
     Agent.update(ctx.facts, &Map.put(&1, agent, {:ok, reading}))
   end
 
@@ -85,7 +92,7 @@ defmodule CodingAgentFramework.HandoverTest do
     runs(ctx, "b", @old)
     pid = start(ctx, config(~w(a b)))
 
-    assert %{"a" => %{state: :waiting, reason: :free}, "b" => %{reason: {:behind, "a"}}} =
+    assert %{"a" => %{state: :handing_over, reason: :asking}, "b" => %{reason: {:behind, "a"}}} =
              rows(pid)
   end
 
@@ -171,7 +178,7 @@ defmodule CodingAgentFramework.HandoverTest do
 
     assert %{
              "a" => %{state: :current},
-             "c" => %{state: :waiting, reason: :free},
+             "c" => %{state: :handing_over, reason: :asking},
              "x" => %{state: :waiting, reason: {:not_read, :release}}
            } = rows(pid)
   end
@@ -240,6 +247,198 @@ defmodule CodingAgentFramework.HandoverTest do
     :ok = Store.let_go(held)
     assert_receive {:cue, %{topic: "handover", ids: ["a"]}}, scaled(15_000)
     assert %{"a" => %{state: :current}} = rows(pid)
+  end
+
+  # Begin and Ask (OneActPerAttempt): the row is written first, then its act is asked for under
+  # the attempt's key, and the act's end decides the row.
+  test "the agent whose turn it is is written handing over, then asked under its key", ctx do
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a)))
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}
+    {:ok, db} = Table.open(ctx.db)
+
+    assert %{state: :handing_over, attempt: 1} =
+             Enum.find(Table.rows(db, "ws"), &(&1.agent == "a"))
+
+    assert %{reason: :stopping} = row_when(pid, "a", &(&1.act == 5))
+
+    settle(ctx, pid, key, "verified", nil)
+    assert %{reason: nil, act: 5} = row_when(pid, "a", &(&1.state == :done))
+    assert Agent.get(ctx.plans, & &1.asked) == 1
+  end
+
+  test "a way back fails the row, and the failure holds the queue", ctx do
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+    plan(ctx, [{:claim, 5}])
+    pid = start(ctx, config(~w(a b)))
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}
+    row_when(pid, "a", &(&1.act == 5))
+
+    settle(ctx, pid, key, "failed", ["back", "{:launch, :program_ignored}"])
+    failed = %{outcome: :back, new: "{:launch, :program_ignored}", old: nil}
+    assert %{reason: ^failed} = row_when(pid, "a", &(&1.state == :failed))
+    assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
+  end
+
+  # Refused, then a Cue: the same reading asks nothing again; a changed one is a new attempt.
+  test "a refused stop waits by its blocker, and is asked again once its reading changes", ctx do
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}, {:claim, 6}])
+    pid = start(ctx, config(~w(a)))
+    refused(ctx, pid, "turn")
+    assert %{state: :waiting, reason: :turn} = rows(pid)["a"]
+
+    # The second call answers after the pass the cue asked for.
+    Handover.cue(pid, %{topic: "registry:ws:w", ids: []})
+    rows(pid)
+    assert %{state: :waiting, reason: :turn, attempt: 1} = rows(pid)["a"]
+
+    runs(ctx, "a", @old, "m-1", 2)
+    Handover.cue(pid, %{topic: "registry:ws:w", ids: []})
+    key = key("a", 2)
+    assert_receive {:asked_for, "a", ^key}
+    assert %{state: :handing_over, attempt: 2} = row_when(pid, "a", &(&1.act == 6))
+  end
+
+  # A draft erased moves no reading: the recheck timer is the cue.
+  test "a draft erased with no new reading is handed over after the recheck", ctx do
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 5}, {:claim, 6}])
+    pid = start(ctx, config(~w(a)), :handover, recheck: 200)
+    refused(ctx, pid, "draft")
+    assert %{state: :waiting, reason: :draft} = rows(pid)["a"]
+
+    Agent.update(ctx.clock, &(&1 + 200))
+    key = key("a", 2)
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert %{state: :handing_over} = row_when(pid, "a", &(&1.act == 6))
+  end
+
+  test "an ask past its bound holds no call, and its act is found under the key", ctx do
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim_hold, 5}])
+    pid = start(ctx, config(~w(a)), :handover, ask: 1_000)
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}
+    assert %{state: :handing_over, reason: :asking} = rows(pid)["a"]
+
+    assert %{reason: :stopping} = row_when(pid, "a", &(&1.act == 5))
+    assert Agent.get(ctx.plans, & &1.asked) == 1
+  end
+
+  test "an ask whose task dies with no act claimed is asked again under the same key", ctx do
+    runs(ctx, "a", @old)
+    plan(ctx, [:die, {:claim, 5}])
+    pid = start(ctx, config(~w(a)))
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
+    assert %{attempt: 1} = row_when(pid, "a", &(&1.act == 5))
+  end
+
+  test "after a restart a row handing over with no act is asked again under its own key", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [%{row("a", :handing_over, :asking) | attempt: 2}], [])
+    runs(ctx, "a", @old)
+    plan(ctx, [{:claim, 9}])
+    pid = start(ctx, config(~w(a)))
+    key = key("a", 2)
+    assert_receive {:asked_for, "a", ^key}
+    assert %{attempt: 2, reason: :stopping} = row_when(pid, "a", &(&1.act == 9))
+  end
+
+  test "after a restart a row handing over whose act was claimed takes it, asking nothing",
+       ctx do
+    {:ok, db} = Table.open(ctx.db)
+    Table.save(db, "ws", [%{row("a", :handing_over, :asking) | attempt: 2}], [])
+    runs(ctx, "a", @old)
+    claim(ctx.plans, key("a", 2), 9)
+    pid = start(ctx, config(~w(a)))
+    assert %{attempt: 2, reason: :stopping} = row_when(pid, "a", &(&1.act == 9))
+    assert Agent.get(ctx.plans, & &1.asked) == 0
+  end
+
+  defp key(agent, attempt), do: "handover:#{agent}:#{@release}:m-1:own:#{attempt}"
+
+  defp plan(ctx, asks), do: Agent.update(ctx.plans, &%{&1 | asks: asks})
+
+  # The first attempt asked, its act claimed as 5, then its stop refused by one blocker.
+  defp refused(ctx, pid, kind) do
+    key = key("a", 1)
+    assert_receive {:asked_for, "a", ^key}
+    row_when(pid, "a", &(&1.act == 5))
+    blockers = %{"blockers" => [%{"kind" => kind}]}
+    settle(ctx, pid, key, "failed", ["unbegun", ["a #{kind}"]], blockers)
+    row_when(pid, "a", &(&1.state == :waiting))
+  end
+
+  # The `Mover`'s refresh as the queue asks for it: it tells the test, then takes its next plan.
+  defp refresh(plans, test, agent, key) do
+    plan =
+      Agent.get_and_update(plans, fn
+        %{asks: [plan | rest]} = p -> {plan, %{p | asks: rest, asked: p.asked + 1}}
+        p -> {:hold, %{p | asked: p.asked + 1}}
+      end)
+
+    send(test, {:asked_for, agent, key})
+
+    case plan do
+      :die ->
+        exit(:stand_in)
+
+      {:claim, id} ->
+        claim(plans, key, id)
+        {:ok, %{act: id}}
+
+      {:claim_hold, id} ->
+        claim(plans, key, id)
+        hold()
+
+      :hold ->
+        hold()
+    end
+  end
+
+  defp hold do
+    receive do
+      :go -> {:unknown, :no_go}
+    after
+      30_000 -> {:unknown, :no_go}
+    end
+  end
+
+  defp act(plans, key) do
+    case Agent.get(plans, & &1.acts[key]) do
+      {:unknown, why} -> {:unknown, why}
+      act -> {:ok, act}
+    end
+  end
+
+  defp claim(plans, key, id) do
+    act = %{id: id, status: "claimed", outcome: nil, reason: nil, answer: nil}
+    Agent.update(plans, &put_in(&1.acts[key], act))
+  end
+
+  defp settle(ctx, pid, key, outcome, reason, answer \\ nil) do
+    ended = %{status: "settled", outcome: outcome, reason: reason, answer: answer}
+    Agent.update(ctx.plans, &update_in(&1.acts[key], fn act -> Map.merge(act, ended) end))
+    Handover.cue(pid, %{topic: "acts:ws:a", ids: []})
+  end
+
+  # The agent's row once `ready?` holds, waiting on the queue's cues in between.
+  defp row_when(pid, agent, ready?) do
+    row = rows(pid)[agent]
+
+    if row && ready?.(row) do
+      row
+    else
+      assert_receive {:cue, %{topic: "handover"}}, scaled(15_000)
+      row_when(pid, agent, ready?)
+    end
   end
 
   defp row(agent, state, reason) do

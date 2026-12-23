@@ -2565,9 +2565,69 @@ defmodule CodingAgentFramework do
           db: w.db,
           host: c.workstation,
           notify: notify,
-          read: &handover_reading(w, pid, &1)}
+          read: &handover_reading(w, pid, &1),
+          safe: &handover_safe/1,
+          refresh: &handover_refresh(pid, &1, &2, &3),
+          act: &handover_act(pid, &1)}
        end}
     ]
+  end
+
+  # The queue's pre-check of a safe moment (F-788): the session file between turns, or running
+  # only a background command, which the `Mover`'s stop judges itself. The stop stays the judge.
+  defp handover_safe(reading) do
+    case reading && Sessions.Turn.file_state(reading) do
+      state when state in [:idle, :background] -> :safe
+      :waiting -> {:not_safe, :dialog}
+      _other -> {:not_safe, :turn}
+    end
+  end
+
+  # The queue's ask: the `Mover`'s refresh under the attempt's key, to the target's account when
+  # the app names one. A `Mover` not started yet is an unknown answer, asked again later.
+  defp handover_refresh(pid, agent, target, key) do
+    account = if target.account, do: [account: target.account], else: []
+
+    case pid.(:mover) do
+      nil ->
+        {:unknown, :no_mover}
+
+      mover ->
+        Mover.refresh(
+          mover,
+          "handover",
+          agent,
+          Map.take(target, [:release, :model]),
+          [key: key] ++ account
+        )
+    end
+  end
+
+  # The act claimed under a key, as `Handover.outcome/1` takes it, or nil.
+  defp handover_act(pid, key) do
+    with acts when acts != nil <- pid.(:acts) || {:unknown, :no_acts},
+         {:ok, rows} <- Acts.rows(acts, state: key) do
+      {:ok, rows |> List.last() |> handover_act_row()}
+    else
+      {_, why} -> {:unknown, why}
+    end
+  end
+
+  defp handover_act_row(nil), do: nil
+
+  defp handover_act_row(row) do
+    fields = %{reason: decoded(row.reason), answer: decoded(row.answer)}
+    row |> Map.take([:id, :status, :outcome]) |> Map.merge(fields)
+  end
+
+  # A ledger's text as the term it encodes; a text that is no JSON (an atom's name) as it is.
+  defp decoded(nil), do: nil
+
+  defp decoded(text) do
+    case JSON.decode(text) do
+      {:ok, value} -> value
+      {:error, _} -> text
+    end
   end
 
   # The `Mover`'s `facts:` (F-788): what a refresh's new process reported after its launch,
