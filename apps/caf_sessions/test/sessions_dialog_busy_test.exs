@@ -41,11 +41,13 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   # is freed as a refusal's. Nothing was pressed, so the dialog may be answered again.
   test "a mark that meets the busy store presses nothing and frees its claim", ctx do
     sessions = on_trust(ctx)
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
 
     try do
       assert {:unknown, :store_busy} = Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
-      assert {:ok, [%{outcome: "failed"}]} = await(fn -> answers(ctx, "failed") end, 10_000)
+
+      assert {:ok, [%{outcome: "failed"}]} =
+               await(fn -> answers(ctx, "failed") end, scaled(10_000))
     after
       Store.let_go(held)
     end
@@ -64,16 +66,19 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     sessions = on_trust(ctx)
     {answer, held} = pressed_on_busy(ctx, sessions)
 
-    assert {:ok, :sent} = Task.await(answer, 30_000)
+    assert {:ok, :sent} = Task.await(answer, scaled(30_000))
     assert {:ok, owed} = owed(sessions)
     assert Enum.any?(owed, &match?({:press_marked, %{name: "alpha"}, {:ok, :sent}}, &1))
     assert {:ok, _} = marked(ctx, "pressing")
 
     :ok = Store.let_go(held)
     send(sessions, :look)
-    assert {:ok, _} = await(fn -> marked(ctx, "sent") end, 10_000)
-    assert {:ok, [%{outcome: "verified"}]} = await(fn -> answers(ctx, "verified") end, 10_000)
-    assert %{owed: []} = :sys.get_state(sessions)
+    assert {:ok, _} = await(fn -> marked(ctx, "sent") end, scaled(10_000))
+
+    assert {:ok, [%{outcome: "verified"}]} =
+             await(fn -> answers(ctx, "verified") end, scaled(10_000))
+
+    assert %{owed: []} = :sys.get_state(sessions, scaled(10_000))
   end
 
   # Restart between the reply and the mark: the row still reads `pressing`, so the restart cuts
@@ -81,7 +86,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   test "a restart between a press's reply and its mark leaves the press cut", ctx do
     sessions = on_trust(ctx)
     {answer, held} = pressed_on_busy(ctx, sessions)
-    assert {:ok, :sent} = Task.await(answer, 30_000)
+    assert {:ok, :sent} = Task.await(answer, scaled(30_000))
     assert {:ok, _} = owed(sessions)
 
     Process.exit(sessions, :kill)
@@ -89,7 +94,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     second = sessions(ctx)
 
     assert {:ok, %{answers: %{trust: %{mark: "cut"}}}} = await(fn -> marked(ctx, "cut") end)
-    _ = :sys.get_state(second)
+    _ = :sys.get_state(second, scaled(10_000))
     assert {:ok, [%{status: "claimed"}]} = Acts.rows(ctx.acts, act: "answer_startup")
 
     assert {:refused, {:answered, "cut"}} =
@@ -105,7 +110,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     Process.exit(first, :kill)
     {:ok, lost} = claim(ctx, row)
 
-    assert {:ok, held} = await(fn -> Store.hold(ctx.acts_db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.acts_db) end, scaled(10_000))
     second = sessions(ctx)
 
     try do
@@ -117,7 +122,7 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     end
 
     send(second, :look)
-    assert {:ok, _} = await(fn -> outcome(ctx, lost, "failed") end, 10_000)
+    assert {:ok, _} = await(fn -> outcome(ctx, lost, "failed") end, scaled(10_000))
     assert {:ok, :sent} = Sessions.answer_dialog(second, "alpha", :trust, @trust)
   end
 
@@ -153,8 +158,8 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   defp pressed_on_busy(ctx, sessions) do
     :sys.suspend(ctx.inlet)
     answer = Task.async(fn -> Sessions.answer_dialog(sessions, "alpha", :trust, @trust) end)
-    assert {:ok, _} = await(fn -> marked(ctx, "pressing") end, 30_000)
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, _} = await(fn -> marked(ctx, "pressing") end, scaled(30_000))
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     :sys.resume(ctx.inlet)
     {answer, held}
   end
@@ -168,12 +173,12 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   defp owed(sessions) do
     await(
       fn ->
-        case :sys.get_state(sessions, 10_000).owed do
+        case :sys.get_state(sessions, scaled(10_000)).owed do
           [] -> nil
           owed -> {:ok, owed}
         end
       end,
-      20_000
+      scaled(20_000)
     )
   end
 

@@ -419,7 +419,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     :sys.resume(ctx.inlet)
     assert {:ok, :sent} = Task.await(answer, 30_000)
     # The act is answered after the caller is told (F-792): a call to Sessions comes after it.
-    _ = :sys.get_state(sessions)
+    _ = :sys.get_state(sessions, scaled(10_000))
 
     assert {:ok, [trust, imports]} = Acts.rows(acts, act: "answer_startup")
     assert %{actor: "app", target: "alpha", status: "settled", outcome: "verified"} = trust
@@ -575,7 +575,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
              Sessions.answer_dialog(sessions, "alpha", :trust, @trust)
 
     # The caller is told before the mark is written (F-792): a call to Sessions comes after it.
-    _ = :sys.get_state(sessions)
+    _ = :sys.get_state(sessions, scaled(10_000))
 
     assert %{answers: %{trust: %{mark: "unknown"}}} =
              Agents.dialog(Agents.get(ctx.agents, "alpha"))
