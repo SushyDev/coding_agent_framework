@@ -79,7 +79,7 @@ Init ==
 \* The client sends call `c`: the first, or a repeat once it gave up on the one before.
 Send(c) ==
     /\ client[c] = "unsent"
-    /\ c = 1 \/ client[c - 1] = "gaveup"
+    /\ IF c = 1 THEN TRUE ELSE client[c - 1] = "gaveup"
     /\ client' = [client EXCEPT ![c] = "waiting"]
     /\ stage' = [stage EXCEPT ![c] = "queued"]
     /\ UNCHANGED <<gave, early, acts>>
