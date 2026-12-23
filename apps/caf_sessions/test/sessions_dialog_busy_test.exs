@@ -82,7 +82,8 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
   end
 
   # Restart between the reply and the mark: the row still reads `pressing`, so the restart cuts
-  # it. Its claim is the one the mark names, so adopt keeps it, and nothing presses it again.
+  # it, and its act is settled unknown. The mark names that act, so adopt never frees it as
+  # unmarked: a free would let it be pressed again.
   test "a restart between a press's reply and its mark leaves the press cut", ctx do
     sessions = on_trust(ctx)
     {answer, held} = pressed_on_busy(ctx, sessions)
@@ -95,7 +96,8 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
 
     assert {:ok, %{answers: %{trust: %{mark: "cut"}}}} = await(fn -> marked(ctx, "cut") end)
     _ = :sys.get_state(second, scaled(10_000))
-    assert {:ok, [%{status: "claimed"}]} = Acts.rows(ctx.acts, act: "answer_startup")
+    assert {:ok, [cut]} = Acts.rows(ctx.acts, act: "answer_startup")
+    assert %{status: "settled", outcome: "unknown", reason: "cut"} = cut
 
     assert {:refused, {:answered, "cut"}} =
              Sessions.answer_dialog(second, "alpha", :trust, @trust)
