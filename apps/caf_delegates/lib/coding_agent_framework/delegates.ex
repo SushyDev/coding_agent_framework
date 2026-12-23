@@ -237,6 +237,8 @@ defmodule CodingAgentFramework.Delegates do
   @tell_reserve 2_000
   # F-842: the time each call of a row's step took, for its log line; only while the step runs.
   @spent {__MODULE__, :spent}
+  # F-842: how long before an own end's claim call ends Acts stops taking it.
+  @claim_slack 250
   # F-543: 4 h, longer than the longest gate run a delegate waits on in the background.
   @open_bound 14_400_000
 
@@ -1787,10 +1789,8 @@ defmodule CodingAgentFramework.Delegates do
   # so each is read in turn whether a cue comes or not. One such timer at a time. F-842: so
   # does one that left something untold (`untold`).
   defp unread_again(%{pass: pass, untold: untold} = s)
-       when untold or (is_map(pass) and pass.unread) do
-    if s.again, do: Process.cancel_timer(s.again)
-    %{s | pass: nil, untold: false, again: Process.send_after(self(), :deadline, @unread_again)}
-  end
+       when untold or (is_map(pass) and pass.unread),
+       do: again(%{s | pass: nil, untold: false})
 
   defp unread_again(s), do: %{s | pass: nil}
 
@@ -1961,9 +1961,13 @@ defmodule CodingAgentFramework.Delegates do
   # share a reserve of their own per step (`tell_reserve:`), and a step ends within its budget
   # plus that reserve. The first that runs out ends the telling of the step: no second slow
   # call to a slow Mailbox. A call not made answers `:not_made`, and every caller counts a
-  # call not made or not answered as nothing told. Either marks the settle `untold`, so its
-  # timer brings the next. Outside a step (`tell` nil) a call takes a step's 5 s, as before.
-  defp telling(%{tell: nil} = s, _step, call), do: {call.(@step), s}
+  # call not made or not answered as nothing told. Either marks it `untold`, so a timer brings
+  # the next settle (`untold/1`). Outside a step (`tell` nil) a call takes a step's 5 s, as
+  # before: a seat's notice when the Scheduler's answer comes as a message, for one.
+  defp telling(%{tell: nil} = s, _step, call) do
+    answer = call.(@step)
+    {answer, untold(s, answer)}
+  end
 
   defp telling(%{tell: %{stopped: false, left: left}} = s, step, call) when left > 0 do
     began = now()
@@ -1975,17 +1979,17 @@ defmodule CodingAgentFramework.Delegates do
     case answer do
       {:unknown, {:timeout, n}} when is_integer(n) ->
         Logger.warning("Delegates: its call #{step} ran out of the #{left} ms it was given")
-        {{:unknown, {:timeout, step}}, %{put_in(s.tell.stopped, true) | untold: true}}
+        {{:unknown, {:timeout, step}}, untold(put_in(s.tell.stopped, true))}
 
       {:unknown, _} = unknown ->
-        {unknown, %{s | untold: true}}
+        {unknown, untold(s)}
 
       answer ->
         {answer, s}
     end
   end
 
-  defp telling(s, _step, _call), do: {:not_made, %{s | untold: true}}
+  defp telling(s, _step, _call), do: {:not_made, untold(s)}
 
   # F-842: a call of a step that is no read and tells nothing read, within what the reads left;
   # with none left it is not made (`:not_made`). `untold/2` marks the settle for either.
@@ -1995,9 +1999,20 @@ defmodule CodingAgentFramework.Delegates do
     if s.ends - now() > 0, do: bounded(s, step, call), else: :not_made
   end
 
-  defp untold(s, {:unknown, _}), do: %{s | untold: true}
-  defp untold(s, :not_made), do: %{s | untold: true}
+  defp untold(s, {:unknown, _}), do: untold(s)
+  defp untold(s, :not_made), do: untold(s)
   defp untold(s, _answer), do: s
+
+  # Within a row's step, the settle's end arms the timer for it (`unread_again/1`). Outside one
+  # (`ends` nil), no settle's end may come, so it is armed here: a cue is never waited for.
+  defp untold(%{ends: nil} = s), do: again(%{s | untold: true})
+  defp untold(s), do: %{s | untold: true}
+
+  # The next settle 1 s from now. One such timer at a time: a new one cancels the last.
+  defp again(s) do
+    if s.again, do: Process.cancel_timer(s.again)
+    %{s | again: Process.send_after(self(), :deadline, @unread_again)}
+  end
 
   # Limit.tla's StartAtReset (F-196): a waiting start, at its deadline (the reset plus the
   # margin), whether a person answered `wait` or not, picks its account again (Pick) and asks
@@ -3490,9 +3505,27 @@ defmodule CodingAgentFramework.Delegates do
   defp claim_end(s, row, agent) do
     with {:ok, row, agent, fold} <- child(s, agent.parent, row.name),
          {:ok, state} <- claimed(s, row, agent, fold),
-         # F-842: within what the reads left; a claim not made is tried at `@end_retry`.
-         do:
-           made(s, :acts_claim, &Acts.claim(s.acts, actor(s), row.name, state, :end, timeout: &1))
+         do: claim(s, row, state)
+  end
+
+  # F-842: the claim within what the reads left, which can be a few ms. A claim Acts took after
+  # this step gave up on it would be left claimed, with no one to settle it, and every later end
+  # of that state refused. So it carries a deadline on the clock Acts reads (`caller_deadline:`,
+  # this process's `clock:`, the app's one clock): Acts refuses one it reads at or past it with
+  # `:caller_gone` and writes nothing. The deadline is `@claim_slack` before the call's own end,
+  # so a claim taken just in time is still answered here. With less than twice that left, no
+  # claim is made. A refusal and a claim not made alike are tried again at `@end_retry`.
+  defp claim(s, row, state) do
+    left = if s.ends, do: s.ends - now(), else: @step
+
+    if left < 2 * @claim_slack do
+      :not_made
+    else
+      bounded(s, :acts_claim, fn ms ->
+        opts = [timeout: ms, caller_deadline: s.clock.() + ms - @claim_slack]
+        Acts.claim(s.acts, actor(s), row.name, state, :end, opts)
+      end)
+    end
   end
 
   # Claim.tla's Free: a stop refused, or never asked, acted on nothing.

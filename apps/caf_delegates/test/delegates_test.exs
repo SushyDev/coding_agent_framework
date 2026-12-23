@@ -149,6 +149,33 @@ defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldSeatNotice do
+  @moduledoc false
+  # Plays `Mailbox` for a seat's refusal (F-842): every call and cast goes to the real `Mailbox`
+  # but the first notice of a seat not granted, which it holds unanswered, never passes on, and
+  # names to the test. So that notice is stored only by a later call.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, held: nil}}
+
+  @impl true
+  def handle_call({:notify, _, _, "seat:" <> _ = key, _, _, _, _}, from, %{held: nil} = s) do
+    send(s.test, {:holding, key})
+    {:noreply, %{s | held: from}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.StoringMailbox do
   @moduledoc false
   # Plays `Mailbox` for a seat pass (F-654): once armed, the next `stored_after` read is
@@ -1059,6 +1086,58 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert %{seats: 1} = Table.get(ctx.dtable, one)
       {:ok, {:queued, _}} = Mailbox.message(mailbox(ctx), "main", name, "Later.")
       {:ok, _} = cue_until(ctx, one, &(&1.seats == 2))
+    end
+
+    # F-842: the Scheduler's refusal comes as a message, outside a settle, and its notice to
+    # the parent is not answered. The row stays asking, not free, and with no cue from here
+    # a timer brings the settle that asks again: the parent is told once, and the seat freed.
+    test "a seat's refusal whose notice is not answered is told by the timer's settle", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1, max_wait: 300)
+      one = finished(ctx, "unit/one")
+      name = Table.get(ctx.dtable, one).name
+      standin = start_supervised!({__MODULE__.HeldSeatNotice, {mailbox(ctx), self()}})
+      restart(ctx, mailbox: standin, scheduler: scheduler)
+      hold(ctx)
+      {:ok, %{id: two, brief_uuid: u2}} = begin(ctx, "unit/two")
+      stream_row(ctx, two, &(&1.requests["req-" <> u2] != nil))
+
+      {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+      # Cued without waiting on Delegates, which the held notice holds for its 5 s.
+      {:ok, _} =
+        await(
+          fn ->
+            {:ok, _} = Stream.read(ctx.stream)
+            cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+            Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
+
+            receive do
+              {:holding, "seat:" <> _ = key} -> {:ok, key}
+            after
+              100 -> :not_yet
+            end
+          end,
+          scaled(10_000)
+        )
+
+      # Not answered within its 5 s: still asking.
+      _ = :sys.get_state(current(ctx), scaled(10_000))
+      assert %{seats: 1, seat: "asking"} = Table.get(ctx.dtable, one)
+
+      {:ok, row} =
+        await(
+          fn ->
+            case Table.get(ctx.dtable, one) do
+              %{seat: "free"} = row -> {:ok, row}
+              row -> {:not_yet, row}
+            end
+          end,
+          scaled(15_000)
+        )
+
+      assert %{seats: 1, status: "finished"} = row
+      assert [told] = Enum.filter(rows(ctx), &(&1.text =~ "was not granted"))
+      assert told.to_agent == "main"
+      assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, mid)
     end
 
     # A full class answers by the Scheduler's queue, never unknown while the Scheduler answers:
@@ -2887,6 +2966,37 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{"id" => ^id, "status" => "finished", "report" => "taken"} = JSON.decode!(state)
   end
 
+  # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
+  # reads. Here Acts is held past the step's bound, the clock moves past it, and Acts then reads
+  # the claim: it is refused and writes nothing, so the parent's end of that state goes after.
+  test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
+    acts = acts(ctx)
+    restart(ctx, acts: acts.pid, row_budget: 1_000)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    delegates = current(ctx)
+    :ok = :sys.suspend(acts.pid)
+    on_exit(fn -> if Process.alive?(acts.pid), do: :sys.resume(acts.pid) end)
+
+    tick(ctx, 600_000)
+    cue(ctx, delegates)
+
+    claims = fn ->
+      {:messages, messages} = Process.info(acts.pid, :messages)
+      Enum.count(messages, &match?({:"$gen_call", {^delegates, _}, {:claim, _, _, _}}, &1))
+    end
+
+    assert claims.() == 1
+    tick(ctx, 2_000)
+    :ok = :sys.resume(acts.pid)
+    _ = :sys.get_state(acts.pid)
+    assert ends(acts) == []
+
+    {:ok, state} = Delegates.fix_state(delegates, "main", name)
+    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :end, state)
+    ended(ctx, name)
+  end
+
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
   test "a message to a quiet finished delegate before its bound goes in, and it is not ended",
        ctx do
@@ -3868,7 +3978,9 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   defp acts(ctx) do
     path = Path.join(ctx.dir, "acts.db")
-    pid = start_supervised!({Acts, db: path, start_id: "s1", host: "test", instance: "t"})
+    # The clock `Delegates` has: an own end's claim carries a deadline on it (F-842).
+    spec = {Acts, db: path, start_id: "s1", host: "test", instance: "t", clock: ctx.dopts[:clock]}
+    pid = start_supervised!(spec)
     {:ok, db} = Acts.Table.open(path)
     %{pid: pid, db: db}
   end

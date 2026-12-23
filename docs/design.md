@@ -5904,9 +5904,11 @@ within its whole row budget. A read that runs out is logged by its name with the
 (F-842): a seat's request, an agent row's end and an end's claim by what its reads left, and
 the calls that hand on what it read (a reply, a report, a turn's notice) by a reserve of their
 own per step (`tell_reserve:`, 2 s by default), the first that runs out ending the telling of
-that step. A call not made or not answered moves nothing on, and a timer brings it again: the
-settle's 1 s one, or for an end's claim its own retry. A step past its budget logs each call's time and the rest it spent unbounded. The
-idle pass after the walk, which reads each running row for an
+that step. The end's claim carries a deadline on the clock Acts reads, so a claim read after
+the step gave up on it is refused and leaves nothing claimed. A call not made or not answered
+moves nothing on, and a timer brings it again: the settle's 1 s one, also outside a step, or
+for an end's claim its own retry. A step past its budget logs each call's time and the rest it
+spent unbounded. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As
 the walk does, it reads each row again at its step and skips one no longer running, so a stop

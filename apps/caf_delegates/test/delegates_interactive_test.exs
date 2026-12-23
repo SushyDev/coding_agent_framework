@@ -327,7 +327,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     acts =
       start_supervised!(
-        {Acts, db: Path.join(ctx.dir, "acts.db"), start_id: "s1", host: "test", instance: "t"}
+        {Acts,
+         db: Path.join(ctx.dir, "acts.db"),
+         start_id: "s1",
+         host: "test",
+         instance: "t",
+         clock: ctx.dopts[:clock]}
       )
 
     launch = Keyword.put(ctx.dopts[:launch], :claude, wrapper)
