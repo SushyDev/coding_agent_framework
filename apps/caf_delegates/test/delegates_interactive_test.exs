@@ -1059,7 +1059,6 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # every settle, each time for the whole budget. It rests: a later settle asks the reader nothing
   # until the rest is over or its session has an event. A turn it took meanwhile is told after.
   test "a finished delegate whose transcript read was cut rests before the next read", ctx do
-    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: 1_000, end_bound: 86_400_000])
     {path, id} = running(ctx, "unit/one", 1)
     lines(path, [reply("m9", "Done.")])
     done? = &(&1.status == "finished" and &1.report == "taken")
@@ -1071,7 +1070,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     reader = GenServer.whereis(ctx.dopts[:transcripts])
     :ok = :sys.suspend(reader)
     on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
-    # The event makes any rest a busy host gave it before this one void.
+    # Turns it has kept are answered while the reader's offset stands, with no read. A new start
+    # has none, so it reads, and is cut.
+    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: 1_000, end_bound: 86_400_000])
+    # The event makes any rest its first settle gave it void.
     hook!(ctx, sid)
     lines(path, [user(wake), Map.put(reply("m10", "It passed."), "uuid", "r-own")])
     settle(ctx)
