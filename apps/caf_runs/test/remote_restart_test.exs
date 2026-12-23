@@ -597,7 +597,8 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   # F-825: the lease request answers unknown at every ask. The wrapper's wait is one clock over
   # all its asks (each ask again sends its first ask's time), so it ends 75 at that one wait,
-  # with nothing run. A wait started again at each ask would last at least two waits.
+  # with nothing run. The held `Scheduler` read none of the requests: they wait in its mailbox,
+  # and each carries the time its wait runs from.
   test "LeaseUnknown: a run whose every lease request answers unknown ends 75 at its one wait",
        c do
     c = Map.put(c, :follow, false)
@@ -605,12 +606,16 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     marker = Path.join(c.dir, "ran")
     scheduler = part(c.tab, :scheduler)
     :ok = :sys.suspend(scheduler)
-    wait = 12
-    started = System.monotonic_time(:millisecond)
-    {run, err} = wrapper(c, "toolu_r9", "--pool --wait #{wait}", ": suite; : > #{marker}")
+    {run, err} = wrapper(c, "toolu_r9", "--pool --wait 12", ": suite; : > #{marker}")
 
     assert {:ok, %{status: 75}} = Task.await(run, scaled(90_000))
-    took = System.monotonic_time(:millisecond) - started
+    {:messages, calls} = Process.info(scheduler, :messages)
+
+    firsts =
+      for {:"$gen_call", _from, {:request, %{id: "job:run-toolu_r9-" <> _, first: f}, _, _}} <-
+            calls,
+          do: f
+
     :ok = :sys.resume(scheduler)
 
     log = File.read!(err)
@@ -618,9 +623,12 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert log =~ "caf-run: not run: the lease was refused (caller_gone)"
     refute File.exists?(marker)
 
-    # It asked more than once (each ask is a new job of the run), all within the one wait.
+    # It asked more than once (each ask is a new job of the run), every ask under its first
+    # ask's time: one clock, never started again by an ask.
     assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-1")
     assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-2")
-    assert took < 2 * wait * 1_000
+    assert [first | _] = firsts
+    assert length(firsts) >= 2
+    assert Enum.uniq(firsts) == [first]
   end
 end
