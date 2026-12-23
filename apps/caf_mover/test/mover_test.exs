@@ -1102,7 +1102,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "failed", reason: why, answer: "spare"}} = ended(ctx, act)
     assert why =~ "standing" and why =~ "dialog" and why =~ "spare"
     assert why =~ "dialog:main:"
-    assert {:ok, [_one]} = Acts.rows(ctx.acts, actor: "mover:test", act: "move")
+    assert {:ok, [%{id: ^act}]} = Acts.rows(ctx.acts, target: "main", act: "move")
     refute alive?(main.pid)
 
     # Its move cleared, the session is the operator's again: stopped, then resumed at home.
