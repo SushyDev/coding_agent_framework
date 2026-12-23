@@ -15,13 +15,15 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
   setup do
     dir = test_dir()
     {:ok, accounts} = Accounts.new(Path.join(dir, "home"), ["work", "spare"])
+    # The rows are written as Sessions writes them, through the open that makes the file.
+    {:ok, table} = Table.open(Path.join(dir, "caf.db"))
     {:ok, agents} = Agents.open(Path.join(dir, "caf.db"), "ws")
-    {:ok, accounts: accounts, agents: agents, programs: programs()}
+    {:ok, accounts: accounts, agents: agents, table: table, programs: programs()}
   end
 
-  defp row!(agents, name, fields) do
+  defp row!(table, name, fields) do
     start = Map.merge(%{host: "ws", name: name, socket: name, kind: "main", role: "main"}, fields)
-    Table.starting(agents.db, start)
+    Table.starting(table, start)
   end
 
   defp prepare!(ctx, port) do
@@ -37,7 +39,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
 
   test "a start whose intake port changed leaves exactly the launch's one set of hooks", ctx do
     account = prepare!(ctx, 4790)
-    row!(ctx.agents, "app-main", %{account: "work"})
+    row!(ctx.table, "app-main", %{account: "work"})
     {:ok, path} = Accounts.overlay(account, :parent, "app-main", %{})
     assert rebuild(ctx, 4790) == {:ok, %{rebuilt: ["app-main"], skipped: []}}
     assert File.read!(path) =~ "4790"
@@ -54,7 +56,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
     refute File.read!(path) =~ "4790"
 
     # A headless delegate's launch has no waiter hook: its file holds only the account's.
-    row!(ctx.agents, "app-one", %{account: "work", kind: "delegate", role: "delegate"})
+    row!(ctx.table, "app-one", %{account: "work", kind: "delegate", role: "delegate"})
     {:ok, one} = Accounts.overlay(account, :delegate, "app-one", %{"hooks" => waiter})
     assert {:ok, %{rebuilt: ["app-main", "app-one"]}} = rebuild(ctx, 4791)
     delegate = JSON.decode!(File.read!(account.settings[:delegate]))
@@ -63,14 +65,14 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
 
   test "an agent that cannot be rebuilt is skipped and named; the others are rebuilt", ctx do
     account = prepare!(ctx, 4790)
-    row!(ctx.agents, "app-main", %{account: "work"})
+    row!(ctx.table, "app-main", %{account: "work"})
     {:ok, _} = Accounts.overlay(account, :parent, "app-main", %{})
     # An account the config no longer names, and one it names that was never prepared.
-    row!(ctx.agents, "gone-main", %{account: "gone"})
-    row!(ctx.agents, "spare-main", %{account: "spare"})
+    row!(ctx.table, "gone-main", %{account: "gone"})
+    row!(ctx.table, "spare-main", %{account: "spare"})
     # Options that are not JSON, and an own file that is not a JSON object.
-    row!(ctx.agents, "bad-options", %{account: "work", options: "{"})
-    row!(ctx.agents, "bad-file", %{account: "work"})
+    row!(ctx.table, "bad-options", %{account: "work", options: "{"})
+    row!(ctx.table, "bad-file", %{account: "work"})
     bad = Path.join(account.config_dir, "framework/agents/bad-file.settings.json")
     File.write!(bad, "[1]")
 
@@ -91,8 +93,8 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
 
   test "an ended agent's leftover file that is not an object never stops a prepare", ctx do
     account = prepare!(ctx, 4790)
-    id = row!(ctx.agents, "old-one", %{account: "work", kind: "delegate", role: "delegate"})
-    :ok = Table.update(ctx.agents.db, id, status: hd(Table.done()))
+    id = row!(ctx.table, "old-one", %{account: "work", kind: "delegate", role: "delegate"})
+    :ok = Table.update(ctx.table, id, status: hd(Table.done()))
     left = Path.join(account.config_dir, "framework/agents/old-one.settings.json")
     File.mkdir_p!(Path.dirname(left))
     File.write!(left, "[1]")
