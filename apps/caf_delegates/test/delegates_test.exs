@@ -1113,8 +1113,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       # Its first settle, and the take-up before it, run once init has answered.
       :sys.get_state(delegates)
 
-      [first, second] = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
-      assert first.pid == delegates and first.req.id =~ "test:#{two}:"
+      [first, second] = entries = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
+      assert first.pid == delegates and first.req.id =~ "test:#{two}:", queue(entries, delegates)
       assert second.req.id == "later"
       assert %{status: "starting", tell: "main"} = Table.get(ctx.dtable, two)
 
@@ -1170,8 +1170,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       CodingAgentFramework.Store.query(ctx.dtable, "DROP TRIGGER cut", [])
       Delegates.cue(delegates, %{topic: "delegates:test"})
       assert %{take_up: nil} = :sys.get_state(delegates, 10_000)
-      [first, second] = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
-      assert first.pid == delegates and first.req.id =~ "test:#{two}:"
+      [first, second] = entries = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
+      assert first.pid == delegates and first.req.id =~ "test:#{two}:", queue(entries, delegates)
       assert second.req.id == "later"
       assert %{status: "starting", tell: "main"} = Table.get(ctx.dtable, two)
     end
@@ -1529,6 +1529,12 @@ defmodule CodingAgentFramework.DelegatesTest do
       0 -> Enum.reverse(acc)
     end
   end
+
+  # The Scheduler's queue as an order check read it: for each entry, whether this Delegates
+  # asked it, its request id, its first ask's time and its place in arrival. A failed check
+  # names it, so a run on another host shows which half of the order broke.
+  defp queue(entries, delegates),
+    do: inspect(for(e <- entries, do: {e.pid == delegates, e.req.id, e.asked_at, e.seq}))
 
   # A Mailbox that reads the seat and a Scheduler of `n` seats, with a parent's cap of 3.
   defp with_seats(ctx, n, more \\ []) do

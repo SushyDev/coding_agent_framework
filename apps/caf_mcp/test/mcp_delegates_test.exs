@@ -154,6 +154,12 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     def send_resp(_payload, _status, _headers, _body), do: raise(ArgumentError, "closed")
   end
 
+  # A line to the stand-in is written whole to its input before the act settles; the stand-in
+  # records it once it reads it, a little later. So a test waits for the record.
+  defp took(ctx, record) do
+    await(fn -> if record in HeadlessStandIn.taken(ctx.dir), do: {:ok, record} end)
+  end
+
   defp request(ctx, agent, name, args) do
     body = %{jsonrpc: "2.0", id: 1, method: "tools/call", params: %{name: name, arguments: args}}
 
@@ -430,8 +436,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     assert {r1.outcome, r2.outcome, r3.status} == {"verified", "verified", "claimed"}
     refute "interrupt" in HeadlessStandIn.taken(ctx.dir)
-    assert "answer #{req_one}" in HeadlessStandIn.taken(ctx.dir)
-    assert "answer #{req_two}" in HeadlessStandIn.taken(ctx.dir)
+    assert {:ok, _} = took(ctx, "answer #{req_one}")
+    assert {:ok, _} = took(ctx, "answer #{req_two}")
   end
 
   # F-147's new-1: a claim settled refused kept its state, so the answer with the right id
@@ -451,7 +457,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
              tool(ctx, "main", "answer", answer.(req))
 
     assert {:ok, [%{id: ^claim, act: "answer", outcome: "verified"}]} = Acts.rows(ctx.acts)
-    assert "answer #{req}" in HeadlessStandIn.taken(ctx.dir)
+    assert {:ok, _} = took(ctx, "answer #{req}")
 
     # The request is answered, so it is held no more: refused again, with no second claim.
     assert tool(ctx, "main", "answer", answer.(req)) == %{"refused" => ["not_held", req]}
@@ -512,8 +518,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert Operator.end(ctx.mcp, "app-unit-one", force: true) == {:ok, :already_stopped}
     assert Acts.rows(ctx.acts) == {:ok, rows}
 
-    assert "interrupt" in HeadlessStandIn.taken(ctx.dir)
-    assert "end" in HeadlessStandIn.taken(ctx.dir)
+    assert {:ok, _} = took(ctx, "interrupt")
+    assert {:ok, _} = took(ctx, "end")
   end
 
   test "resume starts a dead delegate again through Delegates' resume path, once", ctx do
@@ -570,7 +576,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert {:ok, %{actor: "op", target: "app-unit-one", act: "answer"}} =
              Acts.get(ctx.acts, claim)
 
-    assert "answer req-#{u}" in HeadlessStandIn.taken(ctx.dir)
+    assert {:ok, _} = took(ctx, "answer req-#{u}")
 
     # A main session's own fixes wait for `Mains`, and no agent fixes one. A service's fix goes
     # to `Services` as the operator's. No token calls as the operator.

@@ -153,6 +153,8 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     end
   end
 
+  # The environment is read from `/proc/<pid>/environ`, which a macOS host has not.
+  @tag :linux_proc
   test "an agent of a project with test_dbs launches with its CAF_DB_PREFIX; one without, none",
        ctx do
     parts = start(ctx.config)
