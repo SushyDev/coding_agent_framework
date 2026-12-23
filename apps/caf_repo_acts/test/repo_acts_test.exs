@@ -787,11 +787,13 @@ defmodule CodingAgentFramework.RepoActsTest do
 
       local = head(c, c.kb)
       none = String.duplicate("0", 40)
+      blob = String.trim(run!(c.git, ["-C", c.work, "rev-parse", "HEAD:facts/K-8.md"], c.dir))
 
       for {caller, path, commit, why} <- [
             {"m1", "facts/K-8.md", add, {:not_allowed, "m1"}},
             {"op", "facts/K-8.md", "HEAD", {:no_commit, "HEAD"}},
             {"op", "facts/K-8.md", none, {:no_commit, none}},
+            {"op", "facts/K-8.md", blob, {:no_commit, blob}},
             {"op", "facts/K-8.md", local, {:not_on_origin, local}},
             {"op", "facts/K-8.md", edited, {:not_the_add, edited, add}},
             {"op", "facts/K-1.md", first, {:not_reserved, "K-1.md"}}

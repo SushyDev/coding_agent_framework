@@ -53,7 +53,11 @@ defmodule CodingAgentFramework.RepoActs do
   on the act's row, and a log line. The holder's next land of such a number finds it at origin,
   and passes as an edit when the first commit that added the file holds the row's mark: the land
   ends the row. A record whose blob is not the mark's, or a row with no mark, is someone else's
-  as far as the check can tell, and stays refused.
+  as far as the check can tell, and stays refused. So a land's program must push the file as
+  it is: one that changes it while it lands it, such as one that adds front matter or formats
+  it, pushes another blob than the mark, and its holder's next land stays refused
+  `{:taken_at_origin, path}`. The way out is a person's `confirm/4`, as for a row from before
+  the mark (F-804b).
 
   Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
   args, settled with its outcome. Who may call: the operator; a main session whose project is
@@ -335,14 +339,21 @@ defmodule CodingAgentFramework.RepoActs do
   end
 
   # A hash only: a word git would read as an option, or a ref that moves, names no one commit.
+  # `-q --verify` exits 1 for a hash of no object or of a blob or tree; other versions of git
+  # may exit 128 for the last two, and either way the hash names no commit.
   defp commit_of(s, commit) do
     with true <- is_binary(commit) and commit =~ ~r/\A[0-9a-f]{7,64}\z/,
          {:ok, out} <- git(s, ["rev-parse", "-q", "--verify", commit <> "^{commit}"]) do
       {:ok, String.trim(out)}
     else
-      {:refused, {:git_failed, _, 1, _}} -> {:refused, {:no_commit, commit}}
-      false -> {:refused, {:no_commit, commit}}
-      other -> other
+      {:refused, {:git_failed, _, code, _}} when code in [1, 128] ->
+        {:refused, {:no_commit, commit}}
+
+      false ->
+        {:refused, {:no_commit, commit}}
+
+      other ->
+        other
     end
   end
 
