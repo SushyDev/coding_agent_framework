@@ -33,9 +33,15 @@ defmodule CodingAgentFramework.Handover do
 
   Each row change sends the cue `handover` (`writes/0`), naming the agents. The queue judges its
   rows again at each cue of `Registry`, `Sessions` and `Acts` (`reads/0`). A `done` or `failed`
-  row is not judged again under the same target: its `facts` show what runs now. A restart with
-  the same target keeps every row; with a new one, an act under way finishes on its own target,
-  and every other row is judged again with its hold and pass ended (`Handover.tla`'s Restart).
+  row is not judged again under the same target: its `facts` show what runs now.
+
+  Each agent's target is its own (a new release is a new target for every agent). At a restart,
+  an agent whose target stays keeps its row, its hold and its pass. One with a new target is
+  judged again, and only its own hold and pass end; if its act is under way, the act finishes
+  on its own target first. An agent the declaration no longer names loses its row, unless its
+  act is under way: then it keeps the row, after the others in `rows/1`, still stands before
+  every other agent's turn, and loses it when the act ends. It is never judged or begun again
+  (`Handover.tla`'s Restart).
 
   Every write is one transaction, guarded (`Store.Skip`): a pass that meets a busy store is
   skipped with nothing changed, and passes again after `@again` ms.
@@ -155,7 +161,13 @@ defmodule CodingAgentFramework.Handover do
   def handle_call(:rows, _from, %{rows: nil} = s), do: {:reply, {:unknown, :not_read}, s}
 
   def handle_call(:rows, _from, s),
-    do: {:reply, {:ok, Enum.map(Config.order(s.config), &s.rows[&1])}, s}
+    do: {:reply, {:ok, Enum.map(listed(s.config, s.rows), &s.rows[&1])}, s}
+
+  # The queue's order, then the dropped agents whose acts are under way, by name.
+  defp listed(config, rows) do
+    order = Config.order(config)
+    order ++ Enum.sort(Map.keys(rows) -- order)
+  end
 
   # One pass: the rows judged, the changed ones written in one transaction, then told. A busy
   # store skips it whole (the state before it stays), and a read that answered unknown leaves
@@ -186,10 +198,14 @@ defmodule CodingAgentFramework.Handover do
         end
       end)
 
-    own = Map.new(own)
-    rows = Map.new(order, fn a -> {a, placed(s.config, own, a) |> stamped(stored[a], now)} end)
-    changed = Enum.filter(order, &(rows[&1] != written[&1]))
-    gone = Map.keys(written) -- order
+    # A dropped agent whose act is under way keeps its row, never judged, until its act ends.
+    dropped =
+      for {a, r} <- stored, not Map.has_key?(targets, a), under_way?(r), into: %{}, do: {a, r}
+
+    own = Map.merge(dropped, Map.new(own))
+    rows = Map.new(own, fn {a, _} -> {a, placed(s.config, own, a) |> stamped(stored[a], now)} end)
+    changed = Enum.filter(listed(s.config, rows), &(rows[&1] != written[&1]))
+    gone = Map.keys(written) -- Map.keys(rows)
 
     if changed != [] or gone != [] do
       Table.save(s.db, s.host, Enum.map(changed, &rows[&1]), gone)
@@ -199,23 +215,20 @@ defmodule CodingAgentFramework.Handover do
     Map.merge(s, %{rows: rows, unread: unread})
   end
 
-  # Its first pass reads the rows a restart left. Under the same target every row stays; under
-  # a new one (any agent's target differs), a row whose act is under way stays, and every other
-  # is judged again, its hold and pass ended (`Handover.tla`'s Restart and Rejudged). An act
-  # under way keeps its own target, so its row says nothing of the target now.
+  # Its first pass reads the rows a restart left. A row whose own target stays is kept, and so
+  # is one whose act is under way: that act keeps its own target, so its row says nothing of the
+  # target now. Any other row with a new target is judged again, its hold and pass ended
+  # (`Handover.tla`'s Restart and Rejudged).
   defp restarted(rows, targets) do
-    new? =
-      Enum.any?(rows, fn {a, r} ->
-        Map.has_key?(targets, a) and not under_way?(r) and r.target != targets[a]
-      end)
+    Map.new(rows, fn {a, r} ->
+      new? = Map.has_key?(targets, a) and not under_way?(r) and r.target != targets[a]
 
-    if new?,
-      do: Map.new(rows, fn {a, r} -> {a, rejudged(r)} end),
-      else: rows
-  end
-
-  defp rejudged(row) do
-    if under_way?(row), do: row, else: %{row | state: :waiting, reason: @unjudged, passed: nil}
+      {a,
+       if(new?,
+         do: %{r | state: :waiting, reason: @unjudged, passed: nil, target: targets[a]},
+         else: r
+       )}
+    end)
   end
 
   defp under_way?(row), do: row.state == :handing_over and is_integer(row.act)
@@ -259,7 +272,7 @@ defmodule CodingAgentFramework.Handover do
         held = Enum.find(order, &held?(rows[&1]))
 
         ahead =
-          Enum.find(order, &(rows[&1].state == :handing_over)) ||
+          Enum.find(listed(config, rows), &(rows[&1].state == :handing_over)) ||
             first_free(order, rows, settled, config)
 
         reason =

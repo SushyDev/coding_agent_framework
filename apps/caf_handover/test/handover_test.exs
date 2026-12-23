@@ -150,14 +150,16 @@ defmodule CodingAgentFramework.HandoverTest do
            } = rows(pid)
   end
 
-  test "a hold a new target ended stays ended at the next restart, its read unknown", ctx do
+  test "a hold its own new target ended stays ended at the next restart, its read unknown",
+       ctx do
     {:ok, db} = Table.open(ctx.db)
     current = %{row("a", :current, nil) | attempt: 0}
     failed = row("x", :failed, %{outcome: :back, new: "x", old: nil})
     Table.save(db, "ws", [current, failed], [])
     runs(ctx, "a", @release)
+    runs(ctx, "c", @old)
     Agent.update(ctx.facts, &Map.put(&1, "x", {:unknown, :registry_unread}))
-    agents = %{"a" => %{model: "m-2"}, "x" => %{model: "m-1"}}
+    agents = %{"a" => %{model: "m-1"}, "c" => %{model: "m-1"}, "x" => %{model: "m-2"}}
     {:ok, config} = Config.new(%{release: @release, agents: agents})
 
     pid = start(ctx, config)
@@ -168,9 +170,42 @@ defmodule CodingAgentFramework.HandoverTest do
     pid = start(ctx, config)
 
     assert %{
-             "a" => %{state: :waiting, reason: :free},
+             "a" => %{state: :current},
+             "c" => %{state: :waiting, reason: :free},
              "x" => %{state: :waiting, reason: {:not_read, :release}}
            } = rows(pid)
+  end
+
+  test "a new target for one agent ends its own hold and pass, and keeps another's hold", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    a = row("a", :failed, %{outcome: :down, new: "x", old: "y"})
+    b = %{row("b", :failed, %{outcome: :back, new: "x", old: nil}) | passed: %{by: "sam", at: 1}}
+    Table.save(db, "ws", [a, b], [])
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+    agents = %{"a" => %{model: "m-1"}, "b" => %{model: "m-2"}}
+    {:ok, config} = Config.new(%{release: @release, agents: agents})
+    pid = start(ctx, config)
+
+    assert %{
+             "a" => %{state: :failed, reason: %{outcome: :down}},
+             "b" => %{state: :waiting, reason: {:held, "a"}, passed: nil}
+           } = rows(pid)
+  end
+
+  test "a dropped agent keeps its row while its act is under way, and stands before the rest",
+       ctx do
+    {:ok, db} = Table.open(ctx.db)
+    handing = %{row("b", :handing_over, :stopping) | act: 7}
+    left = row("c", :waiting, :not_running)
+    Table.save(db, "ws", [handing, left], [])
+    runs(ctx, "a", @old)
+    pid = start(ctx, config(~w(a)))
+
+    assert {:ok, [%{agent: "a", reason: {:behind, "b"}}, %{agent: "b", act: 7}]} =
+             Handover.rows(pid)
+
+    assert ~w(a b) == db |> Table.rows("ws") |> Enum.map(& &1.agent)
   end
 
   test "an agent the declaration no longer names loses its row", ctx do
