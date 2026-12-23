@@ -1190,13 +1190,17 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     reader = GenServer.whereis(ctx.dopts[:transcripts])
     ctx = restart_with(ctx, ctx.dopts ++ [chunk: 400, row_budget: 1_000, end_bound: 86_400_000])
     settle(ctx)
-    lines(path, own_turns(1..3))
+    # Enough turns that the settles the 1 s timer may bring before the reader is held, a chunk
+    # each, do not reach the file's end.
+    lines(path, own_turns(1..12))
     assert settle(ctx).rests[id] == nil
-    stored = place_of(ctx, id).read.offset
-    assert stored < File.stat!(path).size
 
+    # The reader held first, and the place taken once no settle that could still read is left.
     :ok = :sys.suspend(reader)
     on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+    :sys.get_state(ctx.delegates, scaled(10_000))
+    stored = place_of(ctx, id).read.offset
+    assert stored < File.stat!(path).size
     assert %{ms: 60_000} = settle(ctx).rests[id]
     cut = asked(ctx, reader)
 
@@ -1207,7 +1211,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     :ok = :sys.resume(reader)
     chunks = trace_chunks(ctx)
     Agent.update(ctx.clock, &(&1 + 60_000))
-    assert {:ok, [_, _, _]} = told_after_read(ctx, path, 3)
+    # Every turn told once, those of the chunks read before the reader was held among them.
+    assert {:ok, _} = told_after_read(ctx, path, 12)
     assert hd(chunks.()) == stored
     assert settle(ctx).rests == %{}
   end
