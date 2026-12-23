@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.RefusalsTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Intake, Refusals, ScreenStandIn, Transcripts}
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Sessions
 
   @secret "s3cr3t"
@@ -37,7 +38,8 @@ defmodule CodingAgentFramework.RefusalsTest do
 
     start = fn opts ->
       opts = [host: host.name, db: db, transcripts_db: db, intake_db: db, sessions_db: db] ++ opts
-      start_supervised!({Refusals, [notify: &send(me, {:refusals, &1})] ++ opts})
+      # A test's own `notify:` comes first, so it is the one read.
+      start_supervised!({Refusals, opts ++ [notify: &send(me, {:refusals, &1})]})
     end
 
     file = Path.join(dir, "s1.jsonl")
@@ -179,6 +181,118 @@ defmodule CodingAgentFramework.RefusalsTest do
     assert {:refused, {:bad, :limit}} = Refusals.read(refusals, limit: 0)
     assert {:refused, {:bad, :kind}} = Refusals.read(refusals, kind: "x")
     assert {:ok, []} = Refusals.read(refusals, agent: "app-other")
+  end
+
+  describe "only new refusals take the write lock (F-826)" do
+    alias CodingAgentFramework.Store
+
+    test "a second cue for written refusals takes no write lock, and is not skipped", c do
+      refusals = c.start.([])
+
+      for n <- 1..3,
+          do: ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"n" => n})
+
+      {:ok, %{ids: [_]}} = Transcripts.read(c.transcripts, [{"work", "s1", c.transcript}])
+      assert_receive %{topic: "transcripts:" <> _} = cue
+      Refusals.cue(refusals, cue)
+      assert_receive {:refusals, %{ids: [_, _, _]}}
+
+      # The same cue again, with the write lock held: it ends at once, since it read the three
+      # as written and wrote nothing.
+      {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
+
+      try do
+        Refusals.cue(refusals, cue)
+        state = :sys.get_state(refusals)
+        assert Skip.count(state) == %{skipped: 0, streak: 0}
+        assert Skip.owed(state) == []
+        refute_received {:refusals, _}
+      after
+        Store.let_go(held)
+      end
+    end
+
+    test "one new refusal among written ones writes one row and one cue", c do
+      refusals = c.start.([])
+
+      for n <- 1..3,
+          do: ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"n" => n})
+
+      assert length(read(c, refusals)) == 3
+
+      new = ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"n" => 4})
+      assert read(c, refusals) == ["refusal:work:s1:#{new}"]
+      refute_received {:refusals, _}
+      assert {:ok, rows} = Refusals.read(refusals)
+      assert length(rows) == 4
+    end
+
+    test "a busy store between two batches keeps the first, and the rest is written later", c do
+      me = self()
+
+      # Each cue waits for the test's go, so the test takes the lock between two batches.
+      notify = fn cue ->
+        send(me, {:refusals, cue, self()})
+
+        receive do
+          :go -> :ok
+        after
+          scaled(30_000) -> :ok
+        end
+      end
+
+      refusals = c.start.(write_batch: 1, notify: notify)
+
+      ids =
+        for n <- 1..3,
+            do: ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"n" => n})
+
+      # The fold gives its refusals in no set order, so the first batch's is read from its cue.
+      all = MapSet.new(ids, &"refusal:work:s1:#{&1}")
+      {:ok, %{ids: [_]}} = Transcripts.read(c.transcripts, [{"work", "s1", c.transcript}])
+      assert_receive %{topic: "transcripts:" <> _} = cue
+      Refusals.cue(refusals, cue)
+
+      assert_receive {:refusals, %{ids: [one]}, pid}
+      assert one in all
+      {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(pid, :go)
+        state = :sys.get_state(refusals, scaled(10_000))
+        assert %{skipped: 1} = Skip.count(state)
+        assert [{:take, _}] = Skip.owed(state)
+      end)
+
+      assert {:ok, [%{refusal_id: ^one}]} = Refusals.read(refusals)
+      :ok = Store.let_go(held)
+
+      # No later transcripts cue: any cue that meets no busy store repays the owed one.
+      Refusals.cue(refusals, %{topic: "sessions:#{c.host}", ids: []})
+      assert_receive {:refusals, %{ids: [two]}, pid}
+      send(pid, :go)
+      assert_receive {:refusals, %{ids: [three]}, pid}
+      send(pid, :go)
+      # The other two, one per cue, in any order.
+      assert MapSet.new([one, two, three]) == all
+
+      assert {:ok, rows} = Refusals.read(refusals)
+      assert MapSet.new(rows, & &1.refusal_id) == all
+      assert length(rows) == 3
+      assert Skip.owed(:sys.get_state(refusals)) == []
+      refute_received {:refusals, _, _}
+    end
+
+    test "the read of the written ones searches the key, and scans no table", c do
+      {:ok, db} = Refusals.Table.open(Path.join(Path.dirname(c.transcript), "caf.db"))
+      sql = "EXPLAIN QUERY PLAN " <> Refusals.Table.written_statement()
+      plan = Enum.map(Store.query(db, sql, ["h", JSON.encode!(["a", "b"])]), &List.last/1)
+
+      key = ~r/^SEARCH refusals USING COVERING INDEX \S+ \(host=\? AND refusal_id=\?\)/
+      assert Enum.any?(plan, &(&1 =~ key)), inspect(plan)
+
+      refute Enum.any?(plan, &(&1 =~ ~r/^SCAN refusals/)), inspect(plan)
+    end
   end
 
   describe "a busy store (F-469)" do

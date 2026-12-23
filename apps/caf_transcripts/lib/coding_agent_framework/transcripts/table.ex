@@ -158,6 +158,19 @@ defmodule CodingAgentFramework.Transcripts.Table do
   end
 
   @doc """
+  The ids of `host`'s rows, in order, with no fold read: so a reader of every row's refusals
+  (`refusals/3`) can read them a few rows at a time (F-826).
+  """
+  @spec ids(db, String.t()) :: [integer]
+  def ids(db, host) do
+    for [id] <-
+          Store.query(db, "SELECT id FROM transcripts_sessions WHERE host = ?1 ORDER BY id", [
+            host
+          ]),
+        do: id
+  end
+
+  @doc """
   A stored fold, or a new one when the bytes are not a fold this writer wrote: total, so a
   broken row is read again from its file's start rather than stopping a read. A subagent file's
   entry stored before F-594 has no `meta_size`, which readers of `files` name directly, so it
