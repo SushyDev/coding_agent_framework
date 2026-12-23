@@ -113,6 +113,40 @@ defmodule CodingAgentFramework.RepoActs do
   def next_number(server, caller, folder, prefix),
     do: call(server, {:next, caller, folder, prefix, now()}, 1)
 
+  @doc """
+  Gives a row from before F-804's mark its mark (`RepoActs.tla`'s `Confirm`), as `caller`, who
+  must be the operator. `path` is the record at origin (`facts/K-8.md`), and `commit` the commit
+  that added it. A person has read from the holder's act and from that commit that the record is
+  the holder's push, never recorded; no code can tell. Each check refuses on its own:
+
+    * `{:not_allowed, caller}` for anyone but the operator;
+    * `{:bad_folder, folder}` for a path whose folder is spelled another way;
+    * `{:no_commit, commit}` for a commit the checkout does not hold;
+    * `{:not_on_origin, commit}` for a commit `origin/<remote_branch>` does not hold;
+    * `{:not_the_add, commit, added}` unless the commit is the first that added `path`, the add
+      the repair reads (`added` is that commit, or nil);
+    * `{:not_reserved, name}` when no row holds the file's name;
+    * `{:landed, key}` for a row its land ended, and `{:marked, key}` for one with a mark.
+
+  Then the row's `landing` is that commit's blob of `path`, and the holder's next land of the
+  record repairs it. Answers `{:ok, key}`. Each confirm is a row in `Acts`, `repo:confirm`.
+  """
+  @spec confirm(GenServer.server() | nil, String.t(), String.t(), String.t()) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def confirm(server, caller, path, commit),
+    do: call(server, {:confirm, caller, path, commit, now()}, 1)
+
+  @doc """
+  The rows a confirm may take, as `caller`, who must be the operator: ended by nothing or by
+  their deadline, with no mark, and their key at origin. Each is `%{key, folder, by, path,
+  commit, act}`: the file at origin, the first commit that added it, and the holder's last land
+  act on the repo, `%{id, act, outcome, reason}`, or nil. Each row is its holder's push that was
+  never recorded, or someone else's record of a reserved number: only a person can tell which.
+  """
+  @spec unconfirmed(GenServer.server() | nil, String.t()) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def unconfirmed(server, caller), do: call(server, {:unconfirmed, caller, now()}, 1)
+
   @doc "The repo's reservations, oldest first."
   @spec reservations(GenServer.server()) :: {:ok, [map]}
   def reservations(server), do: GenServer.call(server, :reservations, 5_000)
@@ -257,6 +291,120 @@ defmodule CodingAgentFramework.RepoActs do
 
       settle(s, id, answer)
     end
+  end
+
+  defp work(s, parent, {:confirm, caller, path, commit, asked}) do
+    with {:ok, id} <- claim(s, parent, caller, "confirm", %{path: path, commit: commit}) do
+      folder = Path.dirname(path)
+
+      answer =
+        with :ok <- operator(s, caller, asked),
+             :ok <- if(Spec.folder?(folder), do: :ok, else: {:refused, {:bad_folder, folder}}),
+             :ok <- clean(s),
+             {:ok, sha} <- commit_of(s, commit),
+             :ok <- on_origin(s, sha, commit),
+             {:ok, added} <- first_add(s, path),
+             :ok <- if(added == sha, do: :ok, else: {:refused, {:not_the_add, commit, added}}),
+             {:ok, row} <- unmarked(s, folder, Path.basename(path)),
+             {:ok, blob} <- blob_at(s, sha, path) do
+          confirmed(s, row, blob)
+        end
+
+      settle(s, id, answer)
+    end
+  end
+
+  defp work(s, _parent, {:unconfirmed, caller, asked}) do
+    with :ok <- operator(s, caller, asked), :ok <- clean(s) do
+      s.db
+      |> Table.unmarked(s.name)
+      |> Enum.group_by(& &1.folder)
+      |> Enum.reduce_while({:ok, []}, fn {folder, rows}, {:ok, found} ->
+        case candidates(s, folder, rows) do
+          {:ok, more} -> {:cont, {:ok, found ++ more}}
+          refused -> {:halt, refused}
+        end
+      end)
+    end
+  end
+
+  defp operator(s, caller, asked) do
+    if s.role.(caller) == "operator",
+      do: turn(s, caller, asked),
+      else: {:refused, {:not_allowed, caller}}
+  end
+
+  # A hash only: a word git would read as an option, or a ref that moves, names no one commit.
+  defp commit_of(s, commit) do
+    with true <- is_binary(commit) and commit =~ ~r/\A[0-9a-f]{7,64}\z/,
+         {:ok, out} <- git(s, ["rev-parse", "-q", "--verify", commit <> "^{commit}"]) do
+      {:ok, String.trim(out)}
+    else
+      {:refused, {:git_failed, _, 1, _}} -> {:refused, {:no_commit, commit}}
+      false -> {:refused, {:no_commit, commit}}
+      other -> other
+    end
+  end
+
+  defp on_origin(s, sha, commit) do
+    case git(s, ["merge-base", "--is-ancestor", sha, origin(s)]) do
+      {:ok, _} -> :ok
+      {:refused, {:git_failed, _, 1, _}} -> {:refused, {:not_on_origin, commit}}
+      other -> other
+    end
+  end
+
+  defp unmarked(s, folder, name) do
+    row = Table.holding(s.db, s.name, folder, name)
+
+    cond do
+      row == nil -> {:refused, {:not_reserved, name}}
+      row.ended_by == "land" -> {:refused, {:landed, Table.key(row)}}
+      row.landing != nil -> {:refused, {:marked, Table.key(row)}}
+      true -> {:ok, row}
+    end
+  end
+
+  defp confirmed(s, row, blob) do
+    Table.mark(s.db, [{row.id, blob}])
+    {:ok, Table.key(row)}
+  rescue
+    Store.Busy -> {:refused, :store_busy}
+  end
+
+  # The rows of one folder whose key is at origin, each with the first commit that added its
+  # file and its holder's last land act.
+  defp candidates(s, folder, rows) do
+    with {:ok, listed} <-
+           git(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
+      at_origin = String.split(listed, <<0>>, trim: true)
+
+      rows
+      |> Enum.flat_map(fn row ->
+        case Enum.find(at_origin, &Table.begins?(Path.basename(&1), Table.key(row))) do
+          nil -> []
+          path -> [{row, path}]
+        end
+      end)
+      |> Enum.reduce_while({:ok, []}, fn {row, path}, {:ok, found} ->
+        case first_add(s, path) do
+          {:ok, commit} -> {:cont, {:ok, found ++ [candidate(s, row, path, commit)]}}
+          refused -> {:halt, refused}
+        end
+      end)
+    end
+  end
+
+  defp candidate(s, row, path, commit) do
+    lands = for {op, %{lands: folder}} <- s.repo.acts, folder == row.folder, do: "repo:" <> op
+
+    act =
+      case Acts.rows(s.acts, actor: row.by, target: "repo:" <> s.name, act: lands) do
+        {:ok, [_ | _] = acts} -> acts |> List.last() |> Map.take([:id, :act, :outcome, :reason])
+        _ -> nil
+      end
+
+    %{key: Table.key(row), folder: row.folder, by: row.by, path: path, commit: commit, act: act}
   end
 
   # The caller's scope, then its wait: a call taken past its wait is refused and never runs.
@@ -421,22 +569,27 @@ defmodule CodingAgentFramework.RepoActs do
 
   defp repaired(_s, _row, path), do: {:refused, {:taken_at_origin, path}}
 
-  # The blob of `path` in the first commit on origin that added it, or nil. `git log` lists the
-  # newest first.
+  # The blob of `path` in the first commit on origin that added it, or nil.
   defp added_blob(s, path) do
+    case first_add(s, path) do
+      {:ok, nil} -> {:ok, nil}
+      {:ok, commit} -> blob_at(s, commit, path)
+      refused -> refused
+    end
+  end
+
+  # The first commit on origin that added `path`, or nil: the add the repair and a confirm read.
+  # `git log` lists the newest first.
+  defp first_add(s, path) do
     env = Shell.git_env([{"GIT_LITERAL_PATHSPECS", "1"}])
     log = ["log", "--diff-filter=A", "--format=%H", origin(s), "--", path]
 
-    with {:ok, out} <- git(s, env, log) do
-      case out |> String.split("\n", trim: true) |> List.last() do
-        nil ->
-          {:ok, nil}
+    with {:ok, out} <- git(s, env, log),
+         do: {:ok, out |> String.split("\n", trim: true) |> List.last()}
+  end
 
-        commit ->
-          with {:ok, blob} <- git(s, ["rev-parse", commit <> ":" <> path]),
-               do: {:ok, String.trim(blob)}
-      end
-    end
+  defp blob_at(s, commit, path) do
+    with {:ok, blob} <- git(s, ["rev-parse", commit <> ":" <> path]), do: {:ok, String.trim(blob)}
   end
 
   # The files a land writes in its folder, each as its path in the checkout (F-612). A file

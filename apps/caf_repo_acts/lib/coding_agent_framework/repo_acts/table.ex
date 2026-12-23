@@ -168,4 +168,19 @@ defmodule CodingAgentFramework.RepoActs.Table do
   @spec rows(db, String.t()) :: [map]
   def rows(db, repo),
     do: Store.select(db, "repo_reservations", @columns, "repo = ?1 ORDER BY id", [repo])
+
+  @doc """
+  `repo`'s rows with no mark that no land ended, oldest first: those a confirm may take, once
+  their key is at origin (F-804b).
+  """
+  @spec unmarked(db, String.t()) :: [map]
+  def unmarked(db, repo) do
+    Store.select(
+      db,
+      "repo_reservations",
+      @columns,
+      "repo = ?1 AND landing IS NULL AND (ended_by IS NULL OR ended_by = 'deadline') ORDER BY id",
+      [repo]
+    )
+  end
 end
