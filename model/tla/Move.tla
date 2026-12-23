@@ -393,7 +393,8 @@ Breaks == {
     "MovedAtHome",       \* a start adopted at home settles the act as moved
     "ExistsIsRefusal",   \* a refusal while the row starts is taken as the account's refusal
     "NoStartBound",      \* the move waits on a starting row with no bound
-    "StartOverStanding"  \* at the bound the Mover resumes at home over the start that stands
+    "StartOverStanding", \* at the bound the Mover resumes at home over the start that stands
+    "StandsSilently"     \* a move that ends standing tells no one
 }
 
 ASSUME Break \in Breaks
@@ -1017,7 +1018,11 @@ ResumeLost ==
                    settledAs, settledOn>>
 
 \* F-829: the start's steps end and Sessions checks its caller's deadline again, just before
-\* the row. The caller read unknown, so its deadline has passed: nothing is written, and the row
+\* the row, inside the row's own write: Sessions reads the clock after BEGIN IMMEDIATE holds the
+\* write lock, and rolls back when the deadline has passed. A check before the write would not
+\* do, since the write itself may wait up to `Store.busy_bound/0` for the lock and land late. So
+\* the check and the write are one step here. The caller read unknown, so its deadline has
+\* passed: nothing is written, and the row
 \* stays free, as the Mover read it. Under LateRows (the code before F-829, one check as the call
 \* was read) the row is written `starting` now, after the Mover read it free and went on.
 Written ==
@@ -1034,6 +1039,9 @@ Written ==
 \* dialog). The move ends `standing`: its act fails, naming the row's status and account (and the
 \* dialog, left abstract), and the Mover starts nothing, since the start stands. Under
 \* NoStartBound the move waits for ever; under StartOverStanding it resumes at home over it.
+\* Its parent is told, naming the row's status, its account and its dialog (F-581's rule for a
+\* move's end); under StandsSilently no one is told. The row keeps no move phase (`stuck` stays
+\* FALSE), so it can be stopped, resumed or moved again.
 StartBound ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ Starting /\ waited
     /\ Break # "NoStartBound"
@@ -1041,12 +1049,15 @@ StartBound ==
        THEN /\ NewProcOn(Here) /\ phase' = "moved" /\ resumedWith' = transcript[Here]
             /\ turned' = FALSE
             /\ UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs,
-                           crashes, transcript, target, copied, readAt, ends, lost, svars>>
+                           crashes, transcript, target, copied, readAt, ends, lost, svars,
+                           wvars>>
        ELSE /\ phase' = "standing" /\ settledAs' = "failed" /\ settledOn' = Here
+            /\ told' = (told \/ Break # "StandsSilently")
+            /\ UNCHANGED <<back, sid>>
             /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record,
                            readAt, ends, lost, turned, inflight, inflightTo, unanswered, stuck,
                            stall, lateRow>>
-    /\ UNCHANGED <<dvars, lvars, outer, cvars, wvars>>
+    /\ UNCHANGED <<dvars, lvars, outer, cvars>>
 
 \* Sessions takes a call that waited in its mailbox (only under NoCallerDeadline): it starts the
 \* process while the row is free, and refuses it otherwise (Sessions' own `{:exists, status}`).
@@ -1977,8 +1988,11 @@ MovedIsAway == settledAs = "moved" => settledOn # Home
 \* A move that ends leaves the session running on one account, or tells its parent why not
 \* (F-581): a row left down, not at a limit, went back to its own account first, and its parent
 \* was told both accounts' reasons. Under NoWayBack the target's refusal leaves it down with no
-\* way back, and under Untold no one is told.
-MoveEndsKnown == (phase = "failed" /\ ~AtLimit) => (back /\ told)
+\* way back, and under Untold no one is told. A move that ends standing (F-829) tells its parent
+\* the row's status, account and dialog; under StandsSilently it tells no one.
+MoveEndsKnown ==
+    /\ (phase = "failed" /\ ~AtLimit) => (back /\ told)
+    /\ phase = "standing" => told
 
 \* After any move outcome the session runs, or an act can resume it (F-692): a move left with no
 \* process names the session id a resume takes up, the operator's (Resuming) or, at a limit, the
