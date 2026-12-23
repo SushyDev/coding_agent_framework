@@ -63,6 +63,14 @@ defmodule CodingAgentFramework.Transcripts do
   a caller that gave up adds no read to the queue that held it. The deadline is this node's
   monotonic time, which is right because the reader's offsets are this node's too (`offset/4`).
 
+  **The live sessions** (F-819): with `live:`, a function the app hands it, each timed pass
+  also reads the sessions that function names, beside every known one. So a session is read
+  once its agent runs, after a start, a resume, a move or a restart, with no message sent and
+  no caller telling the reader. The function runs in the reader's process. One that raises,
+  exits or refuses never ends the pass: that pass reads the known sessions alone, and the
+  reader logs one warning when it starts to fail and one line when it answers again. A live
+  session whose file is not there yet gets no row until the file comes, as before its start.
+
   **Turn costs** (F-487): each read writes the cost rows of the turns it read
   (`CodingAgentFramework.TurnCosts`) in the transaction that saves the folds, so a restart
   neither loses nor doubles a turn (`model/tla/TurnCost.tla`), and cues
@@ -70,6 +78,8 @@ defmodule CodingAgentFramework.Transcripts do
   """
 
   use GenServer
+
+  require Logger
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Programs, Reader, Shell}
@@ -146,8 +156,10 @@ defmodule CodingAgentFramework.Transcripts do
   `accounts:` (the names of the accounts it reads), `db:` (this instance's SQLite path), and
   optionally `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `timeout:` (ms per shell run, default 10 s),
   `first_read:` (the bytes the first read of a main transcript or a subagent's file takes at
-  most, from its end; default 1 MB) and `interval:` (ms between reads of every known session; without it, reads happen
-  only on `read/3`). It fails to start with `{:no_program, names}`.
+  most, from its end; default 1 MB), `interval:` (ms between reads of every known session; without it, reads happen
+  only on `read/3`) and `live:` (a function of no argument answering `{:ok, [{account,
+  session_id, path}]}`, the sessions each timed pass reads too, or `{:refused, reason}`; without
+  it, a pass reads the known sessions alone). It fails to start with `{:no_program, names}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -667,7 +679,10 @@ defmodule CodingAgentFramework.Transcripts do
           db: db,
           folds: folds,
           offsets: offsets,
-          first_read: Keyword.get(opts, :first_read, @first_read)
+          first_read: Keyword.get(opts, :first_read, @first_read),
+          live: Keyword.get(opts, :live),
+          # Why the live function last failed, or nil: a change either way is logged once.
+          live_failed: nil
         })
 
       {:ok, Map.merge(state, Reader.loop(opts))}
@@ -1201,13 +1216,22 @@ defmodule CodingAgentFramework.Transcripts do
   # Reads each session, then writes, per account it read, the rows that changed and the read.
   defp read_now(state, :known) do
     sessions = for {{account, sid}, s} <- state.folds, do: {account, sid, s.path}
-    read_now(state, sessions, state.accounts)
+    {live, state} = live(state)
+    # A live session not known yet, once per key: a known one is read by its stored path.
+    fresh =
+      for {a, sid, _} = s <- live,
+          not is_map_key(state.folds, {a, sid}),
+          into: %{},
+          do: {{a, sid}, s}
+
+    read_now(state, sessions ++ Map.values(fresh), state.accounts, fresh)
   end
 
   defp read_now(state, sessions),
-    do: read_now(state, sessions, sessions |> Enum.map(&elem(&1, 0)) |> Enum.uniq())
+    do: read_now(state, sessions, sessions |> Enum.map(&elem(&1, 0)) |> Enum.uniq(), %{})
 
-  defp read_now(state, sessions, accounts) do
+  # `fresh`: the live sessions this pass reads for the first time, by key (F-819).
+  defp read_now(state, sessions, accounts, fresh) do
     sizes = sizes(state, for({_, _, path} <- sessions, do: path))
 
     {puts, failed, folds} =
@@ -1218,6 +1242,11 @@ defmodule CodingAgentFramework.Transcripts do
 
         case read_sized(state, %{before | path: path}, sizes[path]) do
           :unchanged ->
+            {puts, failed, folds}
+
+          # A live session whose file is not there yet stays unknown, with no row, as before
+          # its start: no fault shows, and every reader of the rows decides as with none.
+          {:ok, %{problem: "no_file"}} when is_map_key(fresh, key) ->
             {puts, failed, folds}
 
           {:ok, ^before} ->
@@ -1269,6 +1298,46 @@ defmodule CodingAgentFramework.Transcripts do
 
     ids = Enum.flat_map(results, & &1.ids)
     {{:ok, %{ids: ids, failed: Enum.reverse(failed)}}, %{state | folds: folds}}
+  end
+
+  # F-819: the app's live sessions, in this process. Whatever the function does, the pass goes
+  # on: a failure reads no live session, and only a change between failing and answering is
+  # logged, so a function that keeps failing is seen once and fills no log.
+  defp live(%{live: nil} = state), do: {[], state}
+
+  defp live(state) do
+    answer =
+      try do
+        state.live.()
+      rescue
+        error -> {:refused, {:raised, Exception.message(error)}}
+      catch
+        kind, reason -> {:refused, {kind, reason}}
+      end
+
+    case answer do
+      {:ok, sessions} when is_list(sessions) ->
+        if state.live_failed,
+          do:
+            Logger.info(
+              "caf: transcripts on #{state.host.name} read the live sessions again, " <>
+                "after #{inspect(state.live_failed)}"
+            )
+
+        {sessions, %{state | live_failed: nil}}
+
+      other ->
+        reason = with {:refused, reason} <- other, do: reason
+
+        if state.live_failed == nil,
+          do:
+            Logger.warning(
+              "caf: transcripts on #{state.host.name} cannot read the live sessions " <>
+                "(#{inspect(reason)}); each pass reads the known sessions alone"
+            )
+
+        {[], %{state | live_failed: reason}}
+    end
   end
 
   defp read_sized(_state, _s, {:unsized, reason}), do: {:unknown, {:unsized, reason}}
