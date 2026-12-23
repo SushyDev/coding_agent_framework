@@ -946,7 +946,8 @@ defmodule CodingAgentFramework.Sessions do
   the row's `effort`, with `effort_source` `status_line`. `Cues` hands it the topics `reads/0` declares. A `Stream`'s cue
   (`stream:<host>`) does the same for the host's delegates, and a `TmuxSampler`'s
   (`tmux:<host>:<server>`, sent when its rows change, as when a held socket goes away) for every
-  row of the host, so a settle that met a socket dtach had not removed yet is taken again. Answers
+  row of the host, so a settle that met a socket dtach had not removed yet is taken again. Cues
+  queued together are answered by one settle for each scope they name (F-795). Answers
   `:ok` at once; what it settles shows in the rows and their cues.
 
       Sessions.cue(sessions, %{topic: "registry:laptop:work", ids: [3]})
@@ -1071,6 +1072,8 @@ defmodule CodingAgentFramework.Sessions do
         press: nil,
         look: Keyword.get(opts, :look, 5_000),
         looking: false,
+        # What cues named and a busy store kept from its settle (F-795).
+        cued: [],
         peeking: %{},
         # name -> the ref of the read again of a release a row with no call has nil (F-424).
         rereading: %{},
@@ -1158,44 +1161,28 @@ defmodule CodingAgentFramework.Sessions do
     {:noreply, look_later(state)}
   end
 
+  # F-795: on a busy host cues come faster than a settle ends, and each queued cue ran a settle
+  # of its own while starts and stops waited behind them all. A settle reads every row afresh,
+  # so one settle for what the queued cues name answers them all, as in `Delegates` (F-261).
+  # A cue that meets a busy store is skipped (F-469). What it names stays in `cued`, since the
+  # cues that would have settled it again were taken with it: the next cue settles it.
   @impl true
-  # A cue that meets a busy store is skipped (F-469): the next cue or look settles again.
-  def handle_cast({:cue, "registry:" <> rest}, state) do
-    state =
-      case String.split(rest, ":", parts: 2) do
-        [host, account] when host == state.host.name ->
-          Skip.tick(__MODULE__, state, fn state ->
-            settle(state, {:account, account}, false)
-            take_lines(state, account)
-            state
-          end)
+  def handle_cast({:cue, topic}, state) do
+    named = [topic] |> queued_cues() |> Enum.flat_map(&cued(state, &1))
+    scopes = Enum.uniq(state.cued ++ named)
+    all? = :all in scopes
+    # `:all` first: its settle covers every other scope's.
+    {first, rest} = Enum.split_with(scopes, &(&1 == :all))
 
-        _ ->
-          state
-      end
+    state =
+      Skip.tick(__MODULE__, %{state | cued: first ++ rest}, fn state ->
+        {_, state} = Skip.steps(__MODULE__, state, state.cued, &settle_cued(&1, &2, all?))
+        state
+      end)
 
     # A row the settle made running has its pane read for a menu on the interval.
-    {:noreply, look_later(state)}
+    {:noreply, if(scopes == [], do: state, else: look_later(state))}
   end
-
-  def handle_cast({:cue, "stream:" <> host}, state) do
-    if host == state.host.name,
-      do: {:noreply, Skip.tick(__MODULE__, state, &settled(&1, :delegates))},
-      else: {:noreply, state}
-  end
-
-  # The sampler's: a held socket went away or went stale, among other changes of its rows.
-  def handle_cast({:cue, "tmux:" <> rest}, state) do
-    case String.split(rest, ":", parts: 2) do
-      [host, _server] when host == state.host.name ->
-        {:noreply, Skip.tick(__MODULE__, state, &settled(&1, :all))}
-
-      _ ->
-        {:noreply, state}
-    end
-  end
-
-  def handle_cast({:cue, _topic}, state), do: {:noreply, state}
 
   # A call that meets a busy store answers `{:unknown, :store_busy}` (F-469). A start's own
   # first write is its row, so the acts claim and the files it wrote before stay; once its
@@ -2875,9 +2862,30 @@ defmodule CodingAgentFramework.Sessions do
     read_menus(state)
   end
 
-  defp settled(state, which) do
-    settle(state, which, false)
-    state
+  # The topics of the cues queued so far, `topics` first: taken out of the queue, oldest first.
+  defp queued_cues(topics) do
+    receive do
+      {:"$gen_cast", {:cue, topic}} -> queued_cues([topic | topics])
+    after
+      0 -> topics |> Enum.reverse() |> Enum.uniq()
+    end
+  end
+
+  # The rows a cue names, as `settling/3` takes them; none for a cue of another host. A `tmux`
+  # cue is the sampler's: a held socket went away or went stale, among other changes of its rows.
+  defp cued(%{host: %{name: host}}, topic) do
+    case String.split(topic, ":", parts: 3) do
+      ["registry", ^host, account] -> [{:account, account}]
+      ["stream", ^host] -> [:delegates]
+      ["tmux", ^host, _server] -> [:all]
+      _ -> []
+    end
+  end
+
+  defp settle_cued(scope, state, all?) do
+    if scope == :all or not all?, do: settle(state, scope, false)
+    with {:account, account} <- scope, do: take_lines(state, account)
+    %{state | cued: List.delete(state.cued, scope)}
   end
 
   defp look_later(%{looking: true} = state), do: state

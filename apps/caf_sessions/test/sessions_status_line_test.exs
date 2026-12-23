@@ -78,12 +78,16 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
       %{session_id: sid} = row(ctx, "m-busy")
       draw(ctx, input(sid, "max"))
       assert {:ok, _} = Registry.read(ctx.registry)
-      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+      db = Path.join(ctx.dir, "caf.db")
+      # The hold tries once, and a part may be writing the file just then.
+      assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(db) end, 10_000)
       cue = %{topic: "registry:test:work", ids: []}
 
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           Sessions.cue(ctx.sessions, cue)
+          # Read between the two: cues queued together are one tick (F-795).
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(ctx.sessions, 10_000)
           Sessions.cue(ctx.sessions, cue)
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.sessions, 10_000)
           {_, other} = own_dir(ctx, "m-other")
