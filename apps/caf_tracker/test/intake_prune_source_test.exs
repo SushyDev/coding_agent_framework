@@ -49,7 +49,9 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
       start_supervised!({Intake, db: path, host: "h", notify: notify, prune_every: 3_600_000})
 
     {:ok, db} = Table.open(path)
-    # Read once the host's Intake has started, so later cues read by id.
+    # Read once the host's Intake has written its start, which it does after it answers its
+    # supervisor (F-808), so later cues read by id.
+    _ = :sys.get_state(intake)
     assert events(tracker) == %{}
 
     old = System.os_time(:millisecond) - 10 * @day
@@ -94,6 +96,7 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
     opts = [db: path, host: "h", notify: notify, prune_every: 3_600_000, prune_keep: 30 * @day]
     intake = start_supervised!({Intake, opts})
     {:ok, db} = Table.open(path)
+    _ = :sys.get_state(intake)
     assert events(tracker) == %{}
 
     old = System.os_time(:millisecond) - 10 * @day

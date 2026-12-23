@@ -286,6 +286,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, one)
 
     {:ok, idb} = Intake.Table.open(ctx.db)
+    # Intake sends the response before it writes the row (F-805): its callback ends first.
+    _ = :sys.get_state(ctx.intake)
     {:ok, %{rows: [row]}} = Intake.Table.rows(idb, "test", "work")
 
     case row.hold do

@@ -308,6 +308,14 @@ defmodule CodingAgentFramework.Intake do
   written waits for it, at most its deadline from when it came; then the call goes unjudged,
   with an empty response and a warning. Any other held post gets a pass at once.
 
+  A decision waits for its row (F-808): the callback's allow, deny, ask or block goes out only
+  once its row says `deciding`. Until then it is owed, and tried again with the writes. At the
+  deadline an owed deny goes out anyway, and its row follows; anything else is dropped with a
+  warning, and the request gets the empty response. A Stop's block writes its count in the same
+  transaction as its row. The settle of the last start's holds runs after `init/1`, and a busy
+  store owes it like any write; the new holds are never settled, since it covers only the rows
+  there when the process started.
+
   The prune (F-341, `model/tla/Prune.tla`) runs on a timer of this process, each
   `prune_every:` ms: one `Intake.Table.prune/4` of at most `prune_batch:` rows written before
   their kept span, then a cue of the pruned ids on each account's topic, so the `Tracker` reads
@@ -864,24 +872,19 @@ defmodule CodingAgentFramework.Intake do
           posts: %{}
         }
 
-        # The settle of the last start's holds. A busy store skips it, with the skip logged,
-        # and the rows it would settle wait for the next start: F-808 owes it.
-        {settled, state} =
-          case try_now(state, :start, fn -> Table.start(db, host, now()) end) do
-            {:ok, settled} -> {settled, state}
-            {:busy, state} -> {[], state}
-          end
-
-        for {account, ids} <- Enum.group_by(settled, &elem(&1, 1), &elem(&1, 0)),
-            do: cue(state, account, ids)
-
         Process.send_after(self(), :prune, state.prune.every)
-        {:ok, state}
+        # The settle of the last start's holds, bounded to the rows there now (a read).
+        {:ok, state, {:continue, {:start, Table.last_id(db)}}}
 
       {:refused, reason} ->
         {:stop, reason}
     end
   end
+
+  # F-808: the start's settle runs once `init/1` has returned, so the tree goes on. A busy store
+  # owes it, as any write (rule E); its bound keeps it off the holds made meanwhile.
+  @impl true
+  def handle_continue({:start, upto}, state), do: {:noreply, write(state, {:start, upto})}
 
   @impl true
   def handle_call(request, from, state),
@@ -954,6 +957,11 @@ defmodule CodingAgentFramework.Intake do
 
   defp handle_request({:answer, id, decision, by}, from, state) do
     case state.holds[id] do
+      # A decision owed for the hold waits for the busy store, and its row still says held:
+      # the answer is unknown, as any answer that meets the busy store, not refused (F-808).
+      %{deciding: :owed} ->
+        {:reply, {:unknown, :store_busy}, state}
+
       # BlockedCall.tla's AllowOnce: the grant is stored in the same step as the retry's answer,
       # so the call made again finds it.
       %{kind: :denied} = hold
@@ -1435,24 +1443,135 @@ defmodule CodingAgentFramework.Intake do
   defp settle_tool_context(_state, _ids, _outcome), do: :ok
 
   # Hold's Asked: the row says deciding, with the response it carries, before the response is
-  # handed to the plug (Decides). Only a held row moves, so a late decision is dropped. On a
-  # busy store nothing goes out, and `{:busy, state}` answers: each caller then leaves the hold
-  # to its deadline, passes it or answers `{:unknown, :store_busy}` (F-805; F-808 owes it).
-  defp decide(state, id, body, actor, problem \\ nil) do
-    hold = state.holds[id]
-    opts = [actor: actor, data: hold[:data], problem: problem]
-
-    case move_now(state, id, hold, "held", "deciding", body, opts) do
-      {:ok, true} ->
-        send(hold.pid, {hold.ref, {:decision, body}})
-        cue(state, hold, [id])
-        {:ok, put_in(state.holds[id], hold |> Map.put(:deciding, true) |> unwatch())}
-
-      {:ok, false} ->
+  # handed to the plug (Decides). Only a held row moves, so a late decision is dropped, and so
+  # is one for a hold another decision has taken. A Stop's block writes its session's count
+  # `blocks` in the same transaction. On a busy store nothing goes out, and `{:busy, state}`
+  # answers: a callback's decision is then owed (`owe_decision/3`), and a call's answers
+  # `{:unknown, :store_busy}` (F-808, `HoldBusy.tla`'s rule D).
+  defp decide(state, id, body, actor, problem \\ nil, blocks \\ nil) do
+    case state.holds[id] do
+      nil ->
         :not_held
 
-      {:busy, state} ->
-        {:busy, state}
+      %{deciding: _} ->
+        :not_held
+
+      %{kind: :waiter} = hold ->
+        {:ok, decided_now(state, id, hold, body)}
+
+      hold ->
+        opts = [actor: actor, data: hold[:data], problem: problem]
+        keys = [{:row, id} | if(blocks, do: [{:blocks, hold.account, hold.session}], else: [])]
+
+        case try_now(state, keys, fn -> asked(state, id, hold, body, opts, blocks) end) do
+          {:ok, true} -> {:ok, decided_now(state, id, hold, body)}
+          {:ok, false} -> :not_held
+          {:busy, state} -> {:busy, state}
+        end
+    end
+  end
+
+  # The row's move to deciding. A Stop's block writes its count with it, in one transaction, so
+  # both or neither are written; the count only when the row moved.
+  defp asked(state, id, _hold, body, opts, nil),
+    do: Table.move(state.db, id, "held", "deciding", body, now(), opts)
+
+  defp asked(state, id, hold, body, opts, blocks) do
+    Store.transaction(state.db, fn ->
+      moved = Table.move(state.db, id, "held", "deciding", body, now(), opts)
+      at = now()
+      if moved, do: Table.put_blocks(state.db, state.host, hold.account, hold.session, blocks, at)
+      moved
+    end)
+  end
+
+  # Hold's Decides: the row says deciding, so the decision goes out.
+  defp decided_now(state, id, hold, body) do
+    send(hold.pid, {hold.ref, {:decision, body}})
+    cue(state, hold, [id])
+    hold = hold |> Map.delete(:owed) |> Map.put(:deciding, true) |> unwatch()
+    put_in(state.holds[id], hold)
+  end
+
+  # F-808, rule D: a callback's decision whose row meets the busy store is owed whole, as
+  # `{:owed_decision, id}`, and nothing goes out. The hold is taken (`deciding: :owed`), so no
+  # other decider or drain reaches it; its deadline still does (`owed_end/3`). `step` is
+  # `%{body, actor, problem, blocks, ids}` for a decision, or `%{cap: reason}` for a Stop's cap
+  # prompt. The callback's process has answered and ends, so it is no longer watched.
+  defp owe_decision(state, id, step) do
+    hold = state.holds[id] |> unwatch() |> Map.merge(%{deciding: :owed, owed: step})
+    owe(put_in(state.holds[id], hold), {:owed_decision, id})
+  end
+
+  # An owed decision tried again: the row's move, and the decision out once it says deciding.
+  # Its store calls come before any act, so a busy store leaves the state as it was
+  # (`Skip.owe/4`). A hold its deadline or its plug ended first is gone, and so is the message.
+  defp decided_late(state, id) do
+    case state.holds[id] do
+      %{deciding: :owed, owed: %{cap: reason}} = hold ->
+        if Table.move(state.db, id, "held", "held", nil, now(), prompt: "stop_cap") do
+          cue(state, hold, [id])
+          hold = hold |> Map.drop([:deciding, :owed]) |> Map.merge(%{cap: true, reason: reason})
+          %{put_in(state.holds[id], hold) | busy_until: nil}
+        else
+          not_held(state, id, hold)
+        end
+
+      %{deciding: :owed, owed: step} = hold ->
+        opts = [actor: step.actor, data: hold[:data], problem: step.problem]
+
+        if asked(state, id, hold, step.body, opts, step.blocks) do
+          state = decided_now(state, id, hold, step.body)
+
+          state =
+            if step.ids == [], do: state, else: put_in(state.holds[id][:tool_context], step.ids)
+
+          %{state | busy_until: nil}
+        else
+          not_held(state, id, hold)
+        end
+
+      _ ->
+        state
+    end
+  end
+
+  # `HoldBusy.tla`'s Expires of an owed decision: a deny goes out as the deny, though its row
+  # does not say deciding yet, since the call it stops never runs, and the row's end, answered,
+  # is owed with it. The hold stays deciding until the plug's mark, which settles the `now` rows
+  # the deny carried; the mark's own move then finds the row answered and writes nothing.
+  # Anything else is dropped, and the request gets the empty response, as at any deadline.
+  defp owed_end(state, id, %{owed: step} = hold) do
+    state = Skip.forget(state, &(&1 == {:owed_decision, id}))
+
+    if is_map_key(step, :body) and deny?(step.body) do
+      send(hold.pid, {hold.ref, {:decision, step.body}})
+      opts = [actor: step.actor, data: hold[:data], problem: step.problem, decision: step.body]
+      state = write(state, {:move, id, "held", "answered", opts})
+      hold = hold |> Map.delete(:owed) |> Map.put(:deciding, true)
+
+      put_in(
+        state.holds[id],
+        if(step.ids == [], do: hold, else: Map.put(hold, :tool_context, step.ids))
+      )
+    else
+      if is_map_key(step, :body), do: dropped(id, hold)
+      release(state, id, hold, "expired")
+    end
+  end
+
+  # An owed decision whose row is no longer held, as a settle at another start leaves it: no
+  # decision goes out, and the request gets the empty response.
+  defp not_held(state, id, hold) do
+    send(hold.pid, {hold.ref, :release})
+    drop(state, id, hold)
+  end
+
+  defp deny?(body) do
+    case JSON.decode(body) do
+      {:ok, %{"hookSpecificOutput" => %{"permissionDecision" => "deny"}}} -> true
+      {:ok, %{"hookSpecificOutput" => %{"decision" => %{"behavior" => "deny"}}}} -> true
+      _ -> false
     end
   end
 
@@ -1535,10 +1654,11 @@ defmodule CodingAgentFramework.Intake do
   # Spec action StopTaken: an answer of the callback or of a pause, against the session's count
   # of blocks in a row. A pass, or any answer at the cap or past it, is an empty body; past it
   # the row's actor is `capped`. A block below the cap's last is written in the count before
-  # it goes out; the cap's last is held for a person, as a `stop_cap` prompt.
+  # it goes out, in the same transaction as its row's move; the cap's last is held for a
+  # person, as a `stop_cap` prompt.
   #
-  # On a busy store (F-805, until F-808 owes the decision) a block or the cap's prompt that
-  # cannot be written is a pass whose problem says so: the turn ends, as a hook that fails.
+  # On a busy store a block, or the cap's prompt, is owed whole (F-808, rule D): nothing goes
+  # out until its row is written, or until the deadline passes it.
   defp take(state, id, hold, answer, actor) do
     cap = state.stop_cap
     blocks = blocks(state, hold.account, hold.session)
@@ -1551,18 +1671,18 @@ defmodule CodingAgentFramework.Intake do
         release(state, id, hold, "passed", problem: {:bad_answer, :block})
 
       {:block, reason} when is_binary(reason) and blocks < cap - 1 ->
-        state = write(state, {:put_blocks, hold.account, hold.session, blocks + 1})
         state = put_in(state.holds[id], hold)
+        body = stop_block(reason)
 
-        case decide(state, id, stop_block(reason), actor) do
-          {:busy, state} -> release(state, id, hold, "passed", problem: :store_busy)
+        case decide(state, id, body, actor, nil, blocks + 1) do
+          {:busy, state} -> owe_decision(state, id, step(body, actor, nil, blocks: blocks + 1))
           decided -> decided(state, decided)
         end
 
       {:block, reason} when is_binary(reason) and blocks == cap - 1 ->
-        case move_now(state, id, hold, "held", "held", nil, prompt: "stop_cap") do
+        case move_now(state, id, "held", "held", nil, prompt: "stop_cap") do
           {:busy, state} ->
-            release(state, id, hold, "passed", problem: :store_busy)
+            owe_decision(put_in(state.holds[id], hold), id, %{cap: reason})
 
           {:ok, _moved} ->
             cue(state, hold, [id])
@@ -1579,12 +1699,12 @@ defmodule CodingAgentFramework.Intake do
 
   # Spec action CapAnswered: a person's "go on" is the cap's last honored block; "end" lets
   # the turn end.
-  # A busy store answers `{:unknown, :store_busy}`, with the count put back (F-805).
+  # The count and the row's move are one transaction, so a busy store writes neither, and
+  # answers `{:unknown, :store_busy}`: the person may answer again (F-808).
   defp cap_answer(state, id, hold, {:go_on, by}, from) do
     blocks = blocks(state, hold.account, hold.session)
-    state = write(state, {:put_blocks, hold.account, hold.session, blocks + 1})
 
-    case decide(state, id, stop_block(hold.reason), by) do
+    case decide(state, id, stop_block(hold.reason), by, nil, blocks + 1) do
       {:ok, state} ->
         {:noreply, put_in(state.holds[id][:from], from)}
 
@@ -1592,7 +1712,6 @@ defmodule CodingAgentFramework.Intake do
         {:reply, {:refused, {:not_held, hold_of(state, id)}}, state}
 
       {:busy, state} ->
-        state = write(state, {:put_blocks, hold.account, hold.session, blocks})
         {:reply, {:unknown, :store_busy}, state}
     end
   end
@@ -1685,6 +1804,9 @@ defmodule CodingAgentFramework.Intake do
   def handle_info({:owed_post, ref} = message, state),
     do: {:noreply, repaying(state, message, &posted(&1, ref))}
 
+  def handle_info({:owed_decision, id} = message, state),
+    do: {:noreply, repaying(state, message, &decided_late(&1, id))}
+
   # `HoldBusy.tla`'s Expires of a tool call's post that waited its whole deadline for its row:
   # the empty response, so the call goes unjudged, and its row's end, expired, is written or
   # owed.
@@ -1710,6 +1832,7 @@ defmodule CodingAgentFramework.Intake do
       # Spec actions HoldExpires, ToolDeadline and WaiterExpires: no decision. A deciding hold
       # is past it.
       %{deciding: true} -> {:noreply, state}
+      %{deciding: :owed} = hold -> {:noreply, owed_end(state, id, hold)}
       %{} = hold -> {:noreply, release(state, id, hold, "expired")}
       nil -> {:noreply, state}
     end
@@ -1726,11 +1849,19 @@ defmodule CodingAgentFramework.Intake do
     # classifier. A deny or a correction is the callback's own, and the grant stays free.
     case grant_for(state, hold, answer) do
       {:ok, grant_id, call} ->
-        # On a busy store the grant stays free, and the hold's deadline answers it.
+        # On a busy store the `ask` is owed, and the grant is bound to the call at once, so no
+        # other call takes it meanwhile. Should the deadline drop the `ask`, the call meets the
+        # permission prompt anyway, and its PermissionRequest spends the grant.
         case decide(state, id, @once_ask, "once") do
-          {:ok, state} -> {:noreply, put_in(state.grants[grant_id].call, call)}
-          :not_held -> {:noreply, state}
-          {:busy, state} -> {:noreply, dropped(state, id, hold)}
+          {:ok, state} ->
+            {:noreply, put_in(state.grants[grant_id].call, call)}
+
+          :not_held ->
+            {:noreply, state}
+
+          {:busy, state} ->
+            state = put_in(state.grants[grant_id].call, call)
+            {:noreply, owe_decision(state, id, step(@once_ask, "once", nil))}
         end
 
       :none ->
@@ -1889,7 +2020,7 @@ defmodule CodingAgentFramework.Intake do
         settle_tool_context(state, ids, :put_back)
         {:noreply, state}
 
-      {%{deciding: true}, _} ->
+      {%{deciding: _}, _} ->
         settle_tool_context(state, ids, :put_back)
         {:noreply, state}
 
@@ -1902,7 +2033,7 @@ defmodule CodingAgentFramework.Intake do
         settle_tool_context(state, ids, :put_back)
         {:noreply, release(state, id, hold, "passed", problem: why)}
 
-      {hold, {:decision, body}} ->
+      {_hold, {:decision, body}} ->
         case decide(state, id, body, "app", problem) do
           {:ok, state} when ids != [] ->
             {:noreply, put_in(state.holds[id][:tool_context], ids)}
@@ -1913,26 +2044,25 @@ defmodule CodingAgentFramework.Intake do
           :not_held ->
             {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
 
-          # The decision is dropped until F-808 owes it, and the hold's deadline answers.
+          # Rule D: owed, with the rows it carried, which go back if it is dropped.
           {:busy, state} ->
-            settle_tool_context(state, ids, :put_back)
-            {:noreply, dropped(state, id, hold)}
+            {:noreply, owe_decision(state, id, step(body, "app", problem, ids: ids))}
         end
     end
   end
 
-  # Until F-808 owes a decision, one that meets the busy store is dropped, and the hold's
-  # deadline answers: said once per decision, since a window may skip the store's own log.
-  # Never the decision's text or the call's input. The callback's process ends once it has
-  # answered, so it is no longer watched: its normal end would pass the hold at once, with a
-  # row that says passed for no reason.
-  defp dropped(state, id, hold) do
+  # An owed decision's data: what `decide/6` takes.
+  defp step(body, actor, problem, more \\ []) do
+    %{body: body, actor: actor, problem: problem, blocks: more[:blocks], ids: more[:ids] || []}
+  end
+
+  # An owed decision dropped at its deadline: said once per decision, since a busy window may
+  # skip the store's own log. Never the decision's text or the call's input.
+  defp dropped(id, hold) do
     Logger.warning(
       "Intake: a decision for #{@events[hold.kind]} of session #{hold.session} (row #{id}) " <>
-        "was not written: the store is busy, and the decision is dropped"
+        "was dropped at its deadline: its row waited for a busy store"
     )
-
-    put_in(state.holds[id], unwatch(hold))
   end
 
   # An allow once's grant (F-660, `BlockedCall.tla`). Its key names the call as the denial's
@@ -2001,12 +2131,19 @@ defmodule CodingAgentFramework.Intake do
          false <- grant.spent,
          true <- now() < grant.deadline,
          {:ok, body} <- permission_response(:allow),
-         {:ok, state} <- decide(state, id, body, "once") do
+         {:ok, state} <- spend(state, id, body) do
       put_in(state.grants[grant_id].spent, true)
     else
-      # On a busy store the grant stays unspent, and the request waits for a person.
-      {:busy, state} -> dropped(state, id, hold)
       _ -> state
+    end
+  end
+
+  # A grant's allow on a busy store is owed (rule D), and the grant spent at once, so no second
+  # call is allowed by it.
+  defp spend(state, id, body) do
+    case decide(state, id, body, "once") do
+      {:busy, state} -> {:ok, owe_decision(state, id, step(body, "once", nil))}
+      decided -> decided
     end
   end
 
@@ -2017,12 +2154,24 @@ defmodule CodingAgentFramework.Intake do
 
   defp unwatch(hold), do: hold
 
-  # One drop for every kind: whatever comes for this hold after it is dropped.
+  # One drop for every kind: whatever comes for this hold after it is dropped. A decision still
+  # owed goes with it, and the `now` rows it carried go back (F-808).
   defp drop(state, id, hold) do
     hold = unwatch(hold)
     Process.demonitor(hold.mon, [:flush])
     Process.cancel_timer(hold.timer)
     cue(state, hold, [id])
+
+    state =
+      case hold do
+        %{owed: step} ->
+          settle_tool_context(state, Map.get(step, :ids, []), :put_back)
+          Skip.forget(state, &(&1 == {:owed_decision, id}))
+
+        _ ->
+          state
+      end
+
     replace(%{state | holds: Map.delete(state.holds, id)}, id, hold)
   end
 
@@ -2058,10 +2207,7 @@ defmodule CodingAgentFramework.Intake do
   defp put_move(state, _id, %{kind: :waiter}, _from, _to, _opts), do: state
   defp put_move(state, id, _hold, from, to, opts), do: write(state, {:move, id, from, to, opts})
 
-  defp move_now(state, id, hold, from, to, decision, opts)
-  defp move_now(_state, _id, %{kind: :waiter}, _from, _to, _decision, _opts), do: {:ok, true}
-
-  defp move_now(state, id, _hold, from, to, decision, opts) do
+  defp move_now(state, id, from, to, decision, opts) do
     try_now(state, {:row, id}, fn -> Table.move(state.db, id, from, to, decision, now(), opts) end)
   end
 
@@ -2135,20 +2281,32 @@ defmodule CodingAgentFramework.Intake do
   defp key({:move, id, _from, _to, _opts}), do: {:row, id}
   defp key({:insert, %{account: account, stored: stored}, _end}), do: {:key, account, stored.key}
   defp key({:reset_blocks, account, session}), do: {:blocks, account, session}
-  defp key({:put_blocks, account, session, _n}), do: {:blocks, account, session}
+  defp key({:start, _upto}), do: :start
+
+  # Whether a write about `keys` (one key or several) is owed before this one: an owed write,
+  # or an owed decision for the row, or for the session's count a Stop's block writes with it.
+  defp owes?(state, keys) when is_list(keys), do: Enum.any?(keys, &owes?(state, &1))
 
   defp owes?(state, key) do
     Enum.any?(Skip.owed(state), fn
       {:owed_write, write} -> key(write) == key
+      {:owed_decision, id} -> key in decision_keys(state.holds[id], id)
       _post -> false
     end)
   end
 
+  defp decision_keys(%{account: a, session: s, owed: %{blocks: n}}, id) when is_integer(n),
+    do: [{:row, id}, {:blocks, a, s}]
+
+  defp decision_keys(_hold, id), do: [{:row, id}]
+
   # A write's statements. An insert owed with its end (a post passed or unjudged on a busy
   # store) writes both in one transaction, its problem says why, and its cue comes once both
-  # are written; a move's caller cues its row.
+  # are written; a move's caller cues its row. A move's `decision:` is the response its row
+  # keeps: a deny that went out at its deadline (`owed_end/3`).
   defp run(state, {:move, id, from, to, opts}) do
-    Table.move(state.db, id, from, to, nil, now(), opts)
+    {decision, opts} = Keyword.pop(opts, :decision)
+    Table.move(state.db, id, from, to, decision, now(), opts)
     :ok
   end
 
@@ -2176,8 +2334,15 @@ defmodule CodingAgentFramework.Intake do
     :ok
   end
 
-  defp run(state, {:put_blocks, account, session, n}),
-    do: Table.put_blocks(state.db, state.host, account, session, n, now())
+  # The start's settle (Hold's Settles after a restart), and the cue of what it settled.
+  defp run(state, {:start, upto}) do
+    settled = Table.start(state.db, state.host, now(), upto)
+
+    for {account, ids} <- Enum.group_by(settled, &elem(&1, 1), &elem(&1, 0)),
+        do: cue(state, account, ids)
+
+    :ok
+  end
 
   defp cue_row(state, id) do
     case Table.rows_by_id(state.db, [id]) do
@@ -2236,7 +2401,7 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  # A session's count of blocks in a row: its last owed write, else the table's.
+  # A session's count of blocks in a row: its last owed write or owed block, else the table's.
   defp blocks(state, account, session) do
     owed =
       state
@@ -2244,12 +2409,15 @@ defmodule CodingAgentFramework.Intake do
       |> Enum.reverse()
       |> Enum.find_value(fn
         {:owed_write, {:reset_blocks, ^account, ^session}} -> 0
-        {:owed_write, {:put_blocks, ^account, ^session, n}} -> n
+        {:owed_decision, id} -> owed_blocks(state.holds[id], account, session)
         _ -> nil
       end)
 
     owed || Table.blocks(state.db, state.host, account, session)
   end
+
+  defp owed_blocks(%{account: a, session: s, owed: %{blocks: n}}, a, s) when is_integer(n), do: n
+  defp owed_blocks(_hold, _account, _session), do: nil
 
   defp hold_of(state, id) do
     case is_integer(id) && Table.rows_by_id(state.db, [id]) do

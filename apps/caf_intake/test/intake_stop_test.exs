@@ -32,7 +32,8 @@ defmodule CodingAgentFramework.IntakeStopTest do
   defp blocked?(conn), do: conn.status == 200 and conn.resp_body != ""
   defp reason(conn), do: JSON.decode!(conn.resp_body)["reason"]
 
-  defp blocks(db) do
+  defp blocks(intake, db) do
+    settled(intake)
     {:ok, db} = Table.open(db)
     Table.blocks(db, "h", "work", "s1")
   end
@@ -55,9 +56,9 @@ defmodule CodingAgentFramework.IntakeStopTest do
 
     # The same body again is a Stop of its own, never taken for a second post of the first.
     assert %{status: 200, resp_body: ""} = post(intake, @stop)
-    assert [%{hold: "answered", actor: "app"}, %{hold: "passed", actor: "app"}] = rows(db)
+    assert [%{hold: "answered", actor: "app"}, %{hold: "passed", actor: "app"}] = rows(intake, db)
     # The pass ended the turn, and the count with it.
-    assert blocks(db) == 0
+    assert blocks(intake, db) == 0
   end
 
   test "a Stop event carries the input's cwd, and nil without one", %{start: start} do
@@ -72,8 +73,8 @@ defmodule CodingAgentFramework.IntakeStopTest do
        %{db: db, start: start} do
     intake = start_with(start, fn _ -> {:block, <<255>>} end)
     assert %{status: 200, resp_body: ""} = post(intake, @stop)
-    assert [%{hold: "passed", problem: ~s(["bad_answer","block"])}] = rows(db)
-    assert blocks(db) == 0
+    assert [%{hold: "passed", problem: ~s(["bad_answer","block"])}] = rows(intake, db)
+    assert blocks(intake, db) == 0
 
     assert Intake.pause(intake, {:agent, "a"}, {:block, <<255>>}, "app") ==
              {:refused, {:bad_pause, {:block, <<255>>}}}
@@ -90,13 +91,13 @@ defmodule CodingAgentFramework.IntakeStopTest do
     assert blocked?(post(intake, @stop))
     assert blocked?(post(intake, @stop))
     assert %{resp_body: ""} = post(intake, @stop)
-    assert blocks(db) == 0
+    assert blocks(intake, db) == 0
 
     # Below the cap's last again: neither waits on a person.
     assert blocked?(post(intake, @stop))
     assert blocked?(post(intake, @stop))
-    assert blocks(db) == 2
-    refute Enum.any?(rows(db), &(&1.prompt == "stop_cap"))
+    assert blocks(intake, db) == 2
+    refute Enum.any?(rows(intake, db), &(&1.prompt == "stop_cap"))
   end
 
   test "at the cap's last block a person decides; past it the turn ends, capped",
@@ -113,13 +114,13 @@ defmodule CodingAgentFramework.IntakeStopTest do
     assert {:ok, :sent} = Intake.answer(intake, id, :go_on)
     conn = Task.await(task)
     assert reason(conn) == "keep going"
-    assert blocks(db) == 3
+    assert blocks(intake, db) == 3
 
     # Past the cap the hold passes at once, whatever the callback says.
     assert %{status: 200, resp_body: ""} = post(intake, @stop)
-    assert %{hold: "passed", actor: "capped"} = List.last(rows(db))
-    assert blocks(db) == 0
-    assert [_, _, %{actor: "person", prompt: "stop_cap", hold: "answered"} | _] = rows(db)
+    assert %{hold: "passed", actor: "capped"} = List.last(rows(intake, db))
+    assert blocks(intake, db) == 0
+    assert [_, _, %{actor: "person", prompt: "stop_cap", hold: "answered"} | _] = rows(intake, db)
   end
 
   test "a person's end at the cap lets the turn end", %{db: db, start: start} do
@@ -128,23 +129,24 @@ defmodule CodingAgentFramework.IntakeStopTest do
     [%{id: id}] = await(fn -> cap_row(db) end)
     assert {:ok, :sent} = Intake.answer(intake, id, :end)
     assert %{status: 200, resp_body: ""} = Task.await(task)
-    assert [%{hold: "passed", actor: "person"}] = rows(db)
-    assert blocks(db) == 0
+    assert [%{hold: "passed", actor: "person"}] = rows(intake, db)
+    assert blocks(intake, db) == 0
   end
 
   test "a tool call resets the count, and a restart keeps it", %{db: db, start: start} do
     intake = start_with(start, fn _ -> {:block, "again"} end, stop_cap: 3)
     assert blocked?(post(intake, @stop))
     assert blocked?(post(intake, @stop))
-    assert blocks(db) == 2
+    assert blocks(intake, db) == 2
     assert post(intake, @tool).status == 200
-    assert blocks(db) == 0
+    assert blocks(intake, db) == 0
     assert blocked?(post(intake, @stop))
 
+    settled(intake)
     stop_supervised!(Intake)
     intake = start_with(start, fn _ -> {:block, "again"} end, stop_cap: 3)
     assert blocked?(post(intake, @stop))
-    assert blocks(db) == 2
+    assert blocks(intake, db) == 2
   end
 
   test "the Stop hold's PostToolUse post with no callback is answered at once and kept as a row",
@@ -155,7 +157,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
 
     intake = start_with(start, fn _ -> :pass end)
     assert {:ok, :stored} = Intake.post(intake, "work", @tool)
-    assert [%{event: "PostToolUse", hold: nil}] = rows(db)
+    assert [%{event: "PostToolUse", hold: nil}] = rows(intake, db)
   end
 
   test "a pause holds the turn's end until it is lifted, then the callback decides",
@@ -163,7 +165,11 @@ defmodule CodingAgentFramework.IntakeStopTest do
     intake = start_with(start, fn _ -> {:block, "go on"} end)
     assert {:ok, :paused} = Intake.pause(intake, {:project, "web"}, :hold, "operator")
     task = Task.async(fn -> post(intake, @stop) end)
-    await(fn -> if match?([%{hold: "held"}], rows(db)), do: {:ok, :held}, else: :not_yet end)
+
+    await(fn ->
+      if match?([%{hold: "held"}], rows(intake, db)), do: {:ok, :held}, else: :not_yet
+    end)
+
     refute_received {:asked, _}
     assert {:refused, :not_paused} = Intake.lift(intake, {:agent, "builder-1"})
     assert {:ok, :lifted} = Intake.lift(intake, {:project, "web"})
@@ -179,7 +185,7 @@ defmodule CodingAgentFramework.IntakeStopTest do
     assert reason(post(intake, @stop)) == "wait"
     assert {:ok, :paused} = Intake.pause(intake, {:agent, "builder-1"}, :pass, "app")
     assert %{resp_body: ""} = post(intake, @stop)
-    assert [%{actor: "pause"}, %{actor: "pause", hold: "passed"}] = rows(db)
+    assert [%{actor: "pause"}, %{actor: "pause", hold: "passed"}] = rows(intake, db)
     refute_received {:asked, _}
     assert {:refused, {:bad_pause, :later}} = Intake.pause(intake, {:agent, "a"}, :later, "app")
     assert {:refused, {:bad_scope, _}} = Intake.pause(intake, {:host, "a"}, :hold, "app")
@@ -194,16 +200,17 @@ defmodule CodingAgentFramework.IntakeStopTest do
   test "at its deadline the Stop passes; a crashed callback passes", %{db: db, start: start} do
     intake = start_with(start, fn _ -> Process.sleep(60_000) end, stop_deadline: 50)
     assert %{status: 200, resp_body: ""} = post(intake, @stop)
+    settled(intake)
     stop_supervised!(Intake)
     intake = start_with(start, fn _ -> raise "boom" end)
     assert %{status: 200, resp_body: ""} = post(intake, @stop)
-    assert [%{hold: "expired"}, %{hold: "passed"}] = rows(db)
+    assert [%{hold: "expired"}, %{hold: "passed"}] = rows(intake, db)
   end
 
   test "without a stop callback a Stop is stored and answered at once", %{db: db, start: start} do
     intake = start.([])
     assert %{status: 200, resp_body: ""} = post(intake, @stop)
-    assert [%{event: "Stop", hold: nil}] = rows(db)
+    assert [%{event: "Stop", hold: nil}] = rows(intake, db)
   end
 
   defp cap_row(db) do

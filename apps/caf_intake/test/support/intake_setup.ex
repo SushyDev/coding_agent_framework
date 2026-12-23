@@ -23,13 +23,23 @@ defmodule CodingAgentFramework.IntakeSetup do
   @doc """
   An ExUnit setup: the test's `dir`, the Intake's `db`, and `start`, which starts an `Intake` on
   host `"h"` with the given options. The Intake's cues come to the test process.
+
+  `start` returns once the start's settle has run, written or owed. It runs just after
+  `init/1`, so a test that takes the store's lock at once would otherwise race it.
   """
   def intake(_context) do
     dir = test_dir()
     me = self()
     db = Path.join(dir, "intake.db")
     notify = &send(me, &1)
-    start = &start_supervised!({Intake, [db: db, host: "h", notify: notify] ++ &1})
+
+    start = fn opts ->
+      intake = start_supervised!({Intake, [db: db, host: "h", notify: notify] ++ opts})
+      # A system message runs after the continue, so its answer says the settle has run.
+      _ = :sys.get_state(intake, scaled(10_000))
+      intake
+    end
+
     {:ok, db: db, dir: dir, start: start}
   end
 
@@ -57,5 +67,24 @@ defmodule CodingAgentFramework.IntakeSetup do
     {:ok, db} = Table.open(db)
     {:ok, %{rows: rows}} = Table.rows(db, "h", "work")
     rows
+  end
+
+  @doc """
+  The rows as `rows/1` reads them, once `intake` has ended the callback it was running. Intake
+  sends a hook its response before it writes the hook's row (`release/5`), so a read of the
+  file just after a post returns can find the row as it was before.
+  """
+  def rows(intake, db) do
+    settled(intake)
+    rows(db)
+  end
+
+  @doc """
+  Returns once `intake` has ended the callback it was running: Intake takes this call only
+  after it. A test calls it before it reads the file directly or stops Intake.
+  """
+  def settled(intake) do
+    _ = :sys.get_state(intake, scaled(10_000))
+    :ok
   end
 end

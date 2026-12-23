@@ -142,7 +142,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     task = Task.async(fn -> post(intake, call("t1")) end)
     assert_receive {:taking, taker}, 5_000
     assert %{status: 200, resp_body: ""} = Task.await(task)
-    assert [%{hold: "expired"}] = rows(db)
+    assert [%{hold: "expired"}] = rows(intake, db)
 
     send(taker, :go)
     assert_receive {:settle, [1], :put_back}, 5_000
@@ -185,6 +185,6 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     assert_receive {:decided, response}, 5_000
     assert JSON.decode!(response)["hookSpecificOutput"]["additionalContext"] == "Stop."
     assert_receive {:settle, [1], :unknown}, 5_000
-    assert [%{hold: "unknown"}] = rows(db)
+    assert [%{hold: "unknown"}] = rows(intake, db)
   end
 end
