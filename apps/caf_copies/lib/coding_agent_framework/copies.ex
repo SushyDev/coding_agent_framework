@@ -1354,12 +1354,14 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  defp settle(%{settles: []} = s), do: s
+  # `nil` once written. A start that ended no row still cues, as `init` did before it wrote here:
+  # a reader of `Copies` hears that the start is done.
+  defp settle(%{settles: nil} = s), do: s
 
   defp settle(s) do
     for {key, row} <- s.settles, do: Table.put(s.db, key, row)
     cue(s.notify)
-    %{s | settles: []}
+    %{s | settles: nil}
   end
 
   @impl true
