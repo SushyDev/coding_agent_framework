@@ -459,6 +459,19 @@ defmodule CodingAgentFramework.TestHost do
     %{load: load, cores: cores, scale: scale}
   end
 
+  # What `caf-run` reads from its environment (`CodingAgentFramework.Runs`).
+  @run_settings ~w(CAF_RUN_WAIT CAF_RUN_PLACE CAF_RUN_TIMEOUT CAF_RUN_UNLEASED)
+
+  @doc """
+  Drops the settings the suite's own caller gave `caf-run` in this VM's environment (F-814). A
+  suite started through `caf-run` inherits them, and every wrapper a test starts would read them
+  as its own: a run timeout sends a longer bound and prints a line. A `test_helper.exs` whose
+  tests start the wrapper calls this before `ExUnit.start/1`; a test that wants a setting gives it.
+
+      :ok = CodingAgentFramework.TestHost.drop_run_settings()
+  """
+  def drop_run_settings, do: Enum.each(@run_settings, &System.delete_env/1)
+
   @doc """
   `ms`, the bound of work whose own length grows with the host's load (a cold VM's boot, a
   stand-in's redraw), times the factor `read_load!/0` read at the suite's start. A wait on an
