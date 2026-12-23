@@ -4036,7 +4036,14 @@ defmodule CodingAgentFramework.Sessions do
   defp release(state, :parent, launch), do: read_release(state.host, launch[:claude])
   defp release(_state, _role, _launch), do: :none
 
-  defp read_release(host, "/" <> _ = claude) do
+  @doc """
+  The release the program at `claude`, an absolute path, prints first for `--version` on
+  `host` (`2.1.322 (Claude Code)` reads `{:ok, "2.1.322"}`), within 5 s; or `{:unknown, why}`
+  for a path that is not absolute, a run that failed (a file that is gone, say) or exited
+  non-zero, or output with no release. A refresh's way back reads its old path by it (F-788).
+  """
+  @spec read_release(term, String.t() | nil) :: {:ok, String.t()} | {:unknown, term}
+  def read_release(host, "/" <> _ = claude) do
     case Shell.run(host, claude, ["--version"], timeout: @version) do
       {:ok, %{status: 0, output: out}} ->
         case Regex.run(~r/\A(\d+\.\d+\.\d+) /, out) do
@@ -4052,7 +4059,7 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  defp read_release(_host, _claude), do: {:unknown, :no_claude}
+  def read_release(_host, _claude), do: {:unknown, :no_claude}
 
   defp release_of({:ok, release}), do: release
   defp release_of(_unknown_or_none), do: nil

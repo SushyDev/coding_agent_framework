@@ -124,6 +124,7 @@ defmodule CodingAgentFramework.MoverSetup do
       acts: acts,
       launch: fn row, opts -> launch_with(Agent.get(launches, & &1), dir, row, opts) end,
       facts: fn row, opts -> facts_with(Agent.get(facts, & &1), row, opts) end,
+      programs: fn _program -> :ok end,
       clock: now,
       timeout: 60_000,
       stop: 5_000

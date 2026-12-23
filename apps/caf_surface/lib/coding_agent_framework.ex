@@ -2199,7 +2199,8 @@ defmodule CodingAgentFramework do
              usage: pid.(:usage),
              acts: pid.(:acts),
              usable: usable(c, w, pid),
-             launch: &launch(c, pid, &1, &2),
+             launch: &launch(c, w, pid, &1, &2),
+             programs: &launchable(c, &1),
              facts: &refresh_facts(w, pid, &1, &2),
              groups: drain_groups(w),
              watch: pid.(:watch)
@@ -2728,13 +2729,25 @@ defmodule CodingAgentFramework do
   # A moved agent's launch on its new account: a delegate's as `Delegates` keeps it, a main
   # session's from the config, each with a new MCP config. The row's own options are its own.
   # Both calls share the `Mover`'s one bound (`timeout:`, F-581). A refresh's `program:` is
-  # checked first, so a refused one issues nothing (`program_launch/2`).
-  defp launch(c, pid, row, opts) do
+  # checked first, so a refused one issues nothing (`program_launch/2`). A way back's program
+  # is never refused: it comes home on the old path or on the instance's own (`back_program/4`).
+  defp launch(c, w, pid, row, opts) do
     timeout = Keyword.fetch!(opts, :timeout)
     by = System.monotonic_time(:millisecond) + timeout
 
-    with {:ok, program} <-
-           if(p = opts[:program], do: program_launch(c.handover, p), else: {:ok, []}),
+    program =
+      cond do
+        opts[:back] ->
+          {:ok, back_program(w.programs.host, c.claude, opts[:program], opts[:gone])}
+
+        p = opts[:program] ->
+          program_launch(c.handover, p)
+
+        true ->
+          {:ok, []}
+      end
+
+    with {:ok, program} <- program,
          {:ok, launch} <- launch_base(c, pid, row, timeout) do
       left = [timeout: max(by - System.monotonic_time(:millisecond), 0)]
       # `MCP` starts after `Mover`: a resume a restart left waits for it, and is not refused.
@@ -2772,6 +2785,58 @@ defmodule CodingAgentFramework do
   end
 
   def program_launch(_handover, program), do: {:refused, {:not_installed, program[:release]}}
+
+  # The `Mover`'s `programs:`: the forward launch's check, read before the stop.
+  defp launchable(c, program) do
+    with {:ok, _} <- program_launch(c.handover, program), do: :ok
+  end
+
+  @doc """
+  What a refresh's way back launches (F-788, `Move.tla`'s BackProgram), with the old model and
+  effort. `program` is the old one, with `claude:`, the path its last start ran. That path runs
+  again when its `--version` on `host` still reads the old release (`Sessions.read_release/2`),
+  read here at the way back, since the path may lead elsewhere by now (a link to a new
+  release, say). Otherwise the old program is gone, and `installed`, the instance's own binary,
+  runs: the program named back says why, `gone:`, and the release `installed` reads (nil when
+  unread). The reasons: `:no_path` (the row kept none), `{:reports, release}`, `{:unread, why}`
+  (a file not there or not run, or a read that failed or ran out of time), or `gone` given, as
+  `{:vanished, path}` once a resume found the old path gone.
+
+      old = %{release: "2.1.322", model: "m-1", effort: "high", claude: nil}
+      CodingAgentFramework.back_program(host, "/srv/bin/claude", old, nil)
+      #=> [claude: "/srv/bin/claude", model: "m-1", effort: "high",
+      #=>  program: %{release: "2.1.330", model: "m-1", gone: :no_path}]
+  """
+  @spec back_program(term, String.t(), map, term) :: keyword
+  def back_program(host, installed, %{release: release, model: model} = program, gone) do
+    effort = if effort = program[:effort], do: [effort: effort], else: []
+    path = program[:claude]
+
+    case gone || old_gone(host, path, release) do
+      nil ->
+        [claude: path, model: model] ++ effort ++ [program: %{release: release, model: model}]
+
+      gone ->
+        ran =
+          case Sessions.read_release(host, installed) do
+            {:ok, ran} -> ran
+            {:unknown, _} -> nil
+          end
+
+        [claude: installed, model: model] ++
+          effort ++ [program: %{release: ran, model: model, gone: gone}]
+    end
+  end
+
+  defp old_gone(_host, nil, _release), do: :no_path
+
+  defp old_gone(host, path, release) do
+    case Sessions.read_release(host, path) do
+      {:ok, ^release} -> nil
+      {:ok, other} -> {:reports, other}
+      {:unknown, why} -> {:unread, why}
+    end
+  end
 
   # A limited agent whose process is gone, at its reset (F-186): a main is resumed through
   # `Mains`, under its lease, its word the resume's first row. A delegate's word and resume are

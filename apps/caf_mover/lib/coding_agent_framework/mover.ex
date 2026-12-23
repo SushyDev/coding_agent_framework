@@ -131,8 +131,14 @@ defmodule CodingAgentFramework.Mover do
      by itself is a failed start too.
   3. `returning`: a failed start, or a launch that ignored `program:` (`{:launch,
      :program_ignored}`), resumes the old program, model and effort from the row once
-     (RefreshBack); the act settles `failed` with `{:back, first}`. When that fails too, the
-     row is left `stopped` with its session id and the act says `{:down, first, second}`.
+     (RefreshBack); the act settles `failed` with `{:back, first}`, and answers the release
+     and model that came up. The old program is the path the last start ran, kept on the row
+     before the stop. When it is gone at the way back (`OldGone`: the file is not there, or
+     reports another release), the launch runs the instance's own binary with the old model
+     and effort, and the answer names why, `gone:`. A resume refused because that path
+     vanished after the launch read it counts as gone too, and goes on the same way. Only
+     when the way back is refused for anything else is the row left `stopped` with its
+     session id, and the act says `{:down, first, second}`.
 
   A handover's switch (`Move.tla`'s Switch) is a refresh to another account, `account:`. Its
   target is read usable before anything begins (PickRefused). In `stopping`, once the old
@@ -206,10 +212,15 @@ defmodule CodingAgentFramework.Mover do
   answers as `CodingAgentFramework.Handover.Facts.reported/2` (read until `verify_wait:`, ms,
   2 min by default): `:not_running`, `{:not_read, why}`,
   `{:old, facts}`, or `{:current, %{release: r, model: m}}` for a report newer than `since`,
-  an equal time counting as old. Its `launch:` is given `program: %{release: r, model: m}`
-  (the way back's also `effort:`), and its `{:ok, launch}` names what it starts the same way,
-  `program: %{release: r, model: m}`: a launch that lacks it or names another is refused
-  `{:launch, :program_ignored}` before anything starts.
+  an equal time counting as old. It also needs `programs:`, a function of the refresh's
+  program answering `:ok` or `{:refused, why}` for one the app's launch cannot start, read at
+  the call, so such a refresh is refused `why` with nothing begun. Its `launch:` is given
+  `program: %{release: r, model: m}`, and its `{:ok, launch}` names what it starts the same
+  way, `program: %{release: r, model: m}`: a launch that lacks it or names another is refused
+  `{:launch, :program_ignored}` before anything starts. The way back's launch is given
+  `back: true` and the old program with its `effort:` and `claude:` (the path the last start
+  ran, or nil), and `gone: why` once that path vanished at a resume. It names what it starts
+  with the old model, and with the old release or `gone: why` and the release it runs instead.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -390,6 +401,7 @@ defmodule CodingAgentFramework.Mover do
           groups: Keyword.get(opts, :groups),
           watch: Keyword.get(opts, :watch),
           facts: Keyword.get(opts, :facts),
+          programs: Keyword.get(opts, :programs),
           stop: Keyword.get(opts, :stop, @stop),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
           verify_wait: Keyword.get(opts, :verify_wait, @verify_wait),
@@ -740,13 +752,15 @@ defmodule CodingAgentFramework.Mover do
 
     cond do
       s.facts == nil -> {:refused, :no_facts}
+      s.programs == nil -> {:refused, :no_programs}
       row.kind != "main" -> {:refused, {:not_main, row.kind}}
       Agents.moving?(row) -> {:refused, {:moving, row.move}}
       Map.has_key?(s.calls, row.name) -> {:refused, {:moving, :begin}}
       not Agents.running?(row) -> {:refused, {:not_running, row.status}}
       same -> {:refused, {:same_program, program}}
       not program?(program) -> {:refused, {:bad, :program}}
-      true -> :ok
+      # The forward launch's own check, before anything is claimed or stopped.
+      true -> s.programs.(program)
     end
   end
 
@@ -769,7 +783,8 @@ defmodule CodingAgentFramework.Mover do
   # first (`Move.tla`'s PickRefused), so a target that is not refuses it untouched. A begin that
   # answers unknown leaves the act open for the sweep, as the move's does.
   defp begin_refresh(s, row, program, to, act, deadline) do
-    old = %{release: row.release, model: row.model, effort: row.effort}
+    # The path the last start ran is the way back's first choice (Move.tla's BackProgram).
+    old = %{release: row.release, model: row.model, effort: row.effort, claude: row.claude}
     move = %{to: to, act: act, deadline: deadline, program: %{old: old, new: program}}
 
     with :ok <- picked(s, row, to),
@@ -1007,14 +1022,26 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp resume_old(s, row) do
-    case launch_for(s, row, row.move_from, program(row, "old")) do
-      {:ok, account, launch} ->
+  # Move.tla's BackProgram: the launch decides whether the old path is gone, read at the way
+  # back itself, since it can vanish after the begin. A resume refused because the path it ran
+  # vanished meanwhile is gone too: launched again on the instance's own binary, never down.
+  defp resume_old(s, row, gone \\ nil) do
+    case back_launch(s, row, gone) do
+      {:ok, account, launch, named} ->
         case resume_with(s, row, account, launch) do
-          {:ok, _} -> back_done(s, row)
-          {:refused, {:scope_loaded, _} = why} -> back_waits(s, row, why)
-          {:refused, why} -> down(s, row, {:resume, why})
-          {:unknown, why} -> back_waits(s, row, {:resume, why})
+          {:ok, _} ->
+            back_done(s, row, named)
+
+          {:refused, {:scope_loaded, _} = why} ->
+            back_waits(s, row, why)
+
+          {:refused, why} ->
+            if vanished?(launch, named, gone),
+              do: resume_old(s, row, {:vanished, launch[:claude]}),
+              else: down(s, row, {:resume, why})
+
+          {:unknown, why} ->
+            back_waits(s, row, {:resume, why})
         end
 
       {:unknown, why} ->
@@ -1076,10 +1103,43 @@ defmodule CodingAgentFramework.Mover do
     :again
   end
 
-  defp back_done(s, row) do
+  # The act answers what came up: as the launch named it, or, found running after a restart,
+  # as its row reads it.
+  defp back_done(s, row, named \\ nil) do
     reason = turns(row, {:back, raw(row)["why"]})
-    with :ok <- settled(s, row, :failed, reason: reason), do: clear(s, row)
+    answer = named || Map.take(row, [:release, :model])
+
+    with :ok <- settled(s, row, :failed, reason: reason, answer: answer), do: clear(s, row)
   end
+
+  # The way back's launch: the old model always, and the old release unless the launch says
+  # why that program is gone (`gone:`), then the release it runs instead.
+  defp back_launch(s, row, gone) do
+    want = program(row, "old")
+    back = [program: want, back: true] ++ if(gone, do: [gone: gone], else: [])
+
+    with {:ok, account} <- usable_now(s, row.move_from),
+         {:ok, launch} <- app_launch(s, row, back),
+         named = launch[:program],
+         true <- back_started?(named, want) or {:refused, {:launch, :program_ignored}} do
+      {:ok, account, Keyword.drop(launch, [:program, :options]), named}
+    end
+  end
+
+  defp back_started?(%{release: r, model: m} = named, want) do
+    m == want.model and (r == want.release or Map.has_key?(named, :gone))
+  end
+
+  defp back_started?(_named, _want), do: false
+
+  # The old path ran, and it is not there now: it vanished between the launch's read and the
+  # resume.
+  defp vanished?(launch, named, nil) do
+    path = launch[:claude]
+    not Map.has_key?(named, :gone) and is_binary(path) and not File.exists?(path)
+  end
+
+  defp vanished?(_launch, _named, _gone), do: false
 
   # A switch's reason ends with the turns that stayed on its target, when some did.
   defp turns(row, reason) do
@@ -1223,7 +1283,9 @@ defmodule CodingAgentFramework.Mover do
   defp program(row, side) do
     p = raw(row)[side] || %{}
     program = %{release: p["release"], model: p["model"]}
-    if p["effort"], do: Map.put(program, :effort, p["effort"]), else: program
+    program = if p["effort"], do: Map.put(program, :effort, p["effort"]), else: program
+    # The way back also gets the path the last start ran, nil when the row kept none.
+    if side == "old", do: Map.put(program, :claude, p["claude"]), else: program
   end
 
   # Move.tla's Drain and Cleared, then StopAsked; each step names what holds it (F-690).
