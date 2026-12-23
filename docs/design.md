@@ -438,6 +438,17 @@ second message. The operator's calls answer their outcome as before, since no me
 the operator. An extension's tool opts in with `later`, a function of the args. A plain
 `records` read stays synchronous.
 
+**A call whose caller is gone** (F-853, `LateCall.tla`). While the app restarts, a tool call
+can wait in the listening socket's backlog past its client's timeout. At that timeout the
+client closes its connection and reads "timed out", and it may make the call again. So
+`MCP.answer/6` checks the caller once the call's row is written `called`, just before the act.
+The endpoint reads the connection's TCP state from the kernel, which takes no byte from the
+socket. A closed or reset connection is gone: the call is refused `caller_gone`, nothing acts,
+and its row is `answered` with that refusal. An open connection waits, and its call acts. A
+state the endpoint cannot read lets the call act, and the row's `client` says why. The check
+cannot see a client that gives up after it, while the act runs. That client reads "timed out"
+for a call that acted.
+
 An agent's `start_delegate` takes the same path (F-708). Over the 7 days to 2026-12-19 it had
 2601 calls, 8 s at the median and 300 s at the 95th percentile, 24.8 hours of blocked turns.
 178 of them hit the start's 300 s bound and answered `unknown{timeout}`. Its point is the write

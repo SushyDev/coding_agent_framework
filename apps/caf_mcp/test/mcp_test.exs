@@ -1063,7 +1063,7 @@ defmodule CodingAgentFramework.MCPTest do
     test = self()
 
     spawn(fn ->
-      send(test, {:done, self(), MCP.answer(mcp, "app-main", "message", args, write)})
+      send(test, {:done, self(), MCP.answer(mcp, "app-main", "message", args, write, nil)})
       receive(do: (:stop -> :ok))
     end)
   end

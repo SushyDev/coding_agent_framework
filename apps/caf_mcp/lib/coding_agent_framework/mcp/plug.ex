@@ -10,7 +10,9 @@ defmodule CodingAgentFramework.MCP.Plug do
   token gets 403 before the body is read, and writes no row; 403 too from another address, 404
   for another path, 405 for another method (there is no stream to `GET`). A request is one
   JSON-RPC message: `initialize`, `ping`, `tools/list` and `tools/call` get a JSON answer; a
-  notification gets 202. A tool's outcome is its result's text, as JSON (`MCP.json/1`), with
+  notification gets 202. A `tools/call` whose client closed its connection before the call's
+  act, as a client does at its timeout, is refused `caller_gone` and does not act (F-853,
+  `client/1`): it may have waited in the listening socket's backlog while the app restarted. A tool's outcome is its result's text, as JSON (`MCP.json/1`), with
   `isError` unless it is `ok`; the raw lines of a `look`, a `transcript` or a `service_logs`
   (`events`, `transcript`, `text`) follow it as their own text items, unescaped, each field
   naming its item as `{"text_item": n}` (F-435). A main session's `ask` answer ends with the
@@ -109,7 +111,7 @@ defmodule CodingAgentFramework.MCP.Plug do
 
     written =
       if is_map(args),
-        do: MCP.answer(mcp, agent, tool, args, write),
+        do: MCP.answer(mcp, agent, tool, args, write, fn -> client(conn) end),
         else: write.({:refused, {:bad, :args}})
 
     case written do
@@ -120,6 +122,61 @@ defmodule CodingAgentFramework.MCP.Plug do
 
   defp answer(conn, _mcp, _agent, _method, %{"id" => id}) do
     send_json(conn, %{jsonrpc: "2.0", id: id, error: %{code: -32601, message: "Method not found"}})
+  end
+
+  @doc """
+  What the request's TCP connection says of its client, read from the kernel and taking no
+  byte from the socket (F-853):
+
+  - `:waiting` while the connection is open;
+  - `{:gone, :closed}` once the client closed it, and `{:gone, :reset}` once it was reset;
+  - `{:unknown, why}` when it cannot be read: `:no_socket` under a server other than Bandit,
+    `{:os, os}` on a system with no reading here, `:no_reading` or `{:getopts, reason}` for a
+    read that gave nothing, `{:state, n}` for a state this does not know.
+
+  A client closes its connection at its timeout, so a closed one has read "timed out".
+
+      iex> conn = Plug.Test.conn(:post, "/mcp", "{}")
+      iex> CodingAgentFramework.MCP.Plug.client(conn)
+      {:unknown, :no_socket}
+  """
+  @spec client(Plug.Conn.t()) :: :waiting | {:gone, :closed | :reset} | {:unknown, term}
+  # Bandit gives a plug no public way to its socket, so this is the one place that knows its
+  # private structs (Bandit 1.14, Thousand Island 1.6). Its test serves a real Bandit and fails
+  # when this match stops matching, so an upgrade cannot turn the check off unseen.
+  def client(%Plug.Conn{adapter: {Bandit.Adapter, %{transport: %{socket: socket}}}})
+      when is_map_key(socket, :transport_module),
+      do: tcp_state(socket.transport_module, socket.socket, reading(:os.type()))
+
+  def client(_conn), do: {:unknown, :no_socket}
+
+  # Each system's reading of a TCP socket's state, at level IPPROTO_TCP (6), the state in the
+  # reading's first byte, and what each state means for a server's side of a connection. Linux:
+  # `TCP_INFO`, `TCP_ESTABLISHED` 1, `TCP_CLOSE` 7 after a reset, `TCP_CLOSE_WAIT` 8 after a
+  # close (measured, F-853). macOS: `TCP_CONNECTION_INFO`, `TCPS_ESTABLISHED` 4, `TCPS_CLOSED`
+  # 0, `TCPS_CLOSE_WAIT` 5 (from its header; its test runs there).
+  defp reading({:unix, :linux}),
+    do: {11, %{1 => :waiting, 7 => {:gone, :reset}, 8 => {:gone, :closed}}}
+
+  defp reading({:unix, :darwin}),
+    do: {0x106, %{4 => :waiting, 0 => {:gone, :reset}, 5 => {:gone, :closed}}}
+
+  defp reading(os), do: {:unknown, {:os, os}}
+
+  defp tcp_state(_transport, _socket, {:unknown, _} = none), do: none
+
+  defp tcp_state(transport, socket, {option, states}) do
+    case transport.getopts(socket, [{:raw, 6, option, 256}]) do
+      {:ok, [{:raw, 6, ^option, <<state, _::binary>>}]} ->
+        Map.get(states, state, {:unknown, {:state, state}})
+
+      # A socket that read the close answers no option at all.
+      {:ok, _} ->
+        {:unknown, :no_reading}
+
+      {:error, reason} ->
+        {:unknown, {:getopts, reason}}
+    end
   end
 
   defp write(conn, id, tool, outcome) do
