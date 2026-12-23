@@ -1627,6 +1627,7 @@ defmodule CodingAgentFramework.Mover do
   defp name(%{"kind" => "call"} = b, _now), do: "run_delegate calls #{inspect(b["keys"])}"
 
   defp name(%{"kind" => "stop", "unknown" => why}, _now), do: "the stop's unknown answer (#{why})"
+
   defp name(%{"kind" => kind} = b, _now) when kind in ~w(draft stop),
     do: "the stop's last refusal #{b["refused"]}"
 
