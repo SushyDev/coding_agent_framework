@@ -833,21 +833,21 @@ Next ==
     \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED <<endVars, busyVars, askVars>>
 
 \* A step before F-231, the end, the release and the store left as they are.
-K(A) == A /\ UNCHANGED <<endVars, relVars, busyVars>>
+K(A) == A /\ UNCHANGED <<endVars, relVars, busyVars, askVars>>
 
-\* A step of Busied, the end and the release left as they are.
-B(A) == A /\ UNCHANGED <<endVars, relVars>>
+\* A step of Busied, the end, the release and the answers given left as they are.
+B(A) == A /\ UNCHANGED <<endVars, relVars, askVars>>
 
 \* The deadline comes (the clock moves): a start whose release stays unknown is not left
 \* starting. A busy streak ends, and what it owed is made then.
 Fairness ==
     /\ WF_vars(K(Draw)) /\ WF_vars(K(Read)) /\ WF_vars(B(Callback)) /\ WF_vars(B(Rule))
-    /\ WF_vars(B(\E c \in call : Take(c)))
+    /\ WF_vars((\E c \in call : Take(c)) /\ UNCHANGED <<endVars, relVars>>)
     /\ WF_vars(K(Confirm)) /\ WF_vars(K(Kill)) /\ WF_vars(K(Settle)) /\ WF_vars(K(Release))
     /\ WF_vars(B(Recover))
     /\ WF_vars(K(\E p \in pending : Press(p))) /\ WF_vars(K(\E r \in results : Pressed(r)))
-    /\ WF_vars(EndSteps /\ UNCHANGED relVars)
-    /\ WF_vars(Deadline /\ UNCHANGED <<endVars, busyVars>>)
+    /\ WF_vars(EndSteps /\ UNCHANGED <<relVars, askVars>>)
+    /\ WF_vars(Deadline /\ UNCHANGED <<endVars, busyVars, askVars>>)
     /\ WF_vars(B(StoreFree)) /\ WF_vars(B(Adopt)) /\ WF_vars(B(\E c \in owed : FreeOwed(c)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
