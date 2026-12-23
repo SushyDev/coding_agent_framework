@@ -7237,7 +7237,8 @@ spec models it; one is written when a bug shows that an order of events needs it
 A feed lets the embedding app follow one kind of row in one scope: read once, then take
 changes. It replaces the panel's many reads, each made again at every cue. F-754 sets the
 contract and its model, `Feed.tla`; F-755 builds it. `Store.Clock` is the store's side: the
-clock, the tombstones and the floor, which no writer calls yet. The feed itself is not built.
+clock, the tombstones and the floor. `Sessions` and `Delegates` stamp every write of `agents`
+and `delegates` through it. The feed itself is not built.
 
 **The contract**, agreed with the first embedding app:
 
@@ -7252,7 +7253,9 @@ clock, the tombstones and the floor, which no writer calls yet. The feed itself 
 
 **Where the version lives: one clock per store file.** A file has one row `feed_clock(version,
 born)`. A writer that changes a fed row bumps the clock and stamps the row's `version` column in
-the same transaction, through one `Store` function. A delete writes a tombstone `feed_gone(tbl,
+the same transaction, through one `Store` function. The bump joins the writer's own
+transaction, so one act stays one transaction. A write that changes none of the row's fed
+columns, such as one that sets only `updated_at`, bumps nothing and wakes no feed. A delete writes a tombstone `feed_gone(tbl,
 key, version)` in its transaction. SQLite lets one transaction write a file at a time, so a clock
 shared by every writer of the file adds no wait, and any number of writer processes stay
 correct. A clock per feed or per scope would need two bumps when a row moves between scopes.

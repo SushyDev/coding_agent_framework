@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.Store.ClockTest do
   test "a stamp of a key with no row raises, and its transaction is rolled back" do
     db = open()
 
-    assert_raise ArgumentError, ~r/no row of t has id 9/, fn ->
+    assert_raise ArgumentError, ~r/no row of t has \[id: 9\]/, fn ->
       Store.transaction(db, fn -> Clock.stamp(db, "t", id: 9) end)
     end
 
@@ -177,5 +177,39 @@ defmodule CodingAgentFramework.Store.ClockTest do
 
     assert Clock.clock(open(path)) == %{version: 1, born: born}
     assert Clock.clock(open()).born != born
+  end
+
+  test "a write that changes a fed column stamps the row, and one that changes none bumps nothing" do
+    db = open()
+    put(db, 1, "x")
+    change = &Clock.write(db, "t", [id: 1], [:a], fn -> Store.update(db, "t", 1, &1) end)
+
+    assert change.(a: "y") == :ok
+    assert Store.query(db, "SELECT a, version FROM t", []) == [["y", 2]]
+    assert change.(a: "y") == :ok
+    assert Clock.clock(db).version == 2
+    # A write of no row changes nothing either.
+    Clock.write(db, "t", [id: 9], [:a], fn -> Store.update(db, "t", 9, a: "z") end)
+    assert Clock.clock(db).version == 2
+  end
+
+  test "a write joins the writer's open transaction, and its rollback takes the stamp too" do
+    db = open()
+    put(db, 1, "x")
+
+    assert Store.transaction(db, fn ->
+             Clock.write(db, "t", [id: 1], [:a], fn -> Store.update(db, "t", 1, a: "y") end)
+             Clock.clock(db).version
+           end) == 2
+
+    assert_raise RuntimeError, fn ->
+      Store.transaction(db, fn ->
+        Clock.write(db, "t", [id: 1], [:a], fn -> Store.update(db, "t", 1, a: "lost") end)
+        raise "the act fails after its write"
+      end)
+    end
+
+    assert Store.query(db, "SELECT a, version FROM t", []) == [["y", 2]]
+    assert Clock.clock(db).version == 2
   end
 end

@@ -113,6 +113,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   """
 
   alias CodingAgentFramework.Store
+  alias CodingAgentFramework.Store.Clock
 
   @columns ~w(id host name kind parent project socket account role cwd resume status reason
               viewer pid session_id proc_start started_at updated_at deadline repo branch
@@ -120,6 +121,10 @@ defmodule CodingAgentFramework.Sessions.Table do
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
               released_at move_waits mcp move_program)a
+
+  # What a feed of agents sends: every column but the id and the time of the last write, so a
+  # write that changes only `updated_at` stamps nothing (F-755).
+  @fed @columns -- [:id, :updated_at]
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -132,7 +137,8 @@ defmodule CodingAgentFramework.Sessions.Table do
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
-    released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT, UNIQUE (host, name));
+    released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
+    version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -144,6 +150,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     started_at INTEGER NOT NULL, ended_at INTEGER, replaced_at INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS agent_ends_name ON agent_ends (host, name);
   """
+  @schema @schema <> Clock.schema()
 
   # The columns a later build added to `agents`, so added if missing: the release a session
   # runs (R8), a move's phase on the row (F-133), the model (F-136), and a startup dialog and
@@ -154,7 +161,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # confirmed (F-357), and the program a start launched (F-424), and the
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
-  # the MCP config files its launch named (F-781c), and a refresh's programs (F-788).
+  # the MCP config files its launch named (F-781c), a refresh's programs (F-788), and the feed
+  # clock's version (F-755): 0 on a row an earlier build wrote, before any stamped change.
   @added [
     agents: [
       "release TEXT",
@@ -184,7 +192,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "released_at INTEGER",
       "move_waits TEXT",
       "mcp TEXT",
-      "move_program TEXT"
+      "move_program TEXT",
+      "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
 
@@ -254,6 +263,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       migrate(db)
       Store.convert(db, "agents", [:reason, :viewer])
       end_times(db)
+      :ok = Clock.ensure(db)
       {:ok, db}
     end
   end
@@ -390,14 +400,10 @@ defmodule CodingAgentFramework.Sessions.Table do
       else
         keep_end(db, get(db, start.host, start.name), now)
 
-        [[id]] =
-          Store.insert(
-            db,
-            "agents",
-            fields,
-            "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
-          )
-
+        tail = "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
+        key = [host: start.host, name: start.name]
+        write = fn -> Store.insert(db, "agents", fields, tail) end
+        [[id]] = Clock.write(db, "agents", key, @fed, write)
         {:ok, id}
       end
     end)
@@ -463,7 +469,8 @@ defmodule CodingAgentFramework.Sessions.Table do
     fields = [host: host, name: name, kind: "main", project: project, socket: name]
     fields = fields ++ [status: "declared", started_at: now, updated_at: now]
     tail = "ON CONFLICT (host, name) DO UPDATE SET project = coalesce(project, excluded.project)"
-    Store.insert(db, "agents", fields, tail <> " RETURNING id") |> hd() |> hd()
+    write = fn -> Store.insert(db, "agents", fields, tail <> " RETURNING id") end
+    Clock.write(db, "agents", [host: host, name: name], @fed, write) |> hd() |> hd()
   end
 
   @doc """
@@ -490,7 +497,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       )
 
     tail = "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
-    Store.insert(db, "agents", row, tail) |> hd() |> hd()
+    write = fn -> Store.insert(db, "agents", row, tail) end
+    Clock.write(db, "agents", [host: host, name: name], @fed, write) |> hd() |> hd()
   end
 
   @doc """
@@ -509,7 +517,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   def update(db, id, fields) do
     now = System.os_time(:millisecond)
     fields = Keyword.put(fields, :updated_at, now) ++ end_time(db, id, fields[:status], now)
-    Store.update(db, "agents", id, fields)
+    Clock.write(db, "agents", [id: id], @fed, fn -> Store.update(db, "agents", id, fields) end)
   end
 
   # Sessions is the one writer, so the read and the write here see no other write between.

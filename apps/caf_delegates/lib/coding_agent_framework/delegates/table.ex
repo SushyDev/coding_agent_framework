@@ -51,11 +51,16 @@ defmodule CodingAgentFramework.Delegates.Table do
   """
 
   alias CodingAgentFramework.Store
+  alias CodingAgentFramework.Store.Clock
   require Logger
 
   @columns ~w(id host name branch model brief_uuid resume_uuid status reason resumes report
               text called_at deadline created_at updated_at tell effort until waited start taken_by
               seat seats asked_for keep start_id)a
+
+  # What a feed of delegates sends: every column but the id and the time of the last write, so
+  # a write that changes only `updated_at` stamps nothing (F-755).
+  @fed @columns -- [:id, :updated_at]
 
   @create """
   (id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
@@ -63,11 +68,13 @@ defmodule CodingAgentFramework.Delegates.Table do
     reason TEXT, resumes INTEGER NOT NULL, report TEXT NOT NULL, text TEXT,
     called_at INTEGER NOT NULL, deadline INTEGER NOT NULL, created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL, tell TEXT, effort TEXT, until INTEGER, waited TEXT, start BLOB,
-    taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER, start_id TEXT)
+    taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER, start_id TEXT,
+    version INTEGER NOT NULL DEFAULT 0)
   """
-  @schema "CREATE TABLE IF NOT EXISTS delegates #{@create};"
+  @schema "CREATE TABLE IF NOT EXISTS delegates #{@create};" <> Clock.schema()
   # Added after a file's table may have been made (`tell`, F-170; `effort`, F-200; the wait at
-  # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437; `start_id`, F-593).
+  # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437; `start_id`, F-593; the
+  # feed clock's `version`, F-755, 0 on a row an earlier build wrote).
   @added [
     delegates: [
       "tell TEXT",
@@ -80,7 +87,8 @@ defmodule CodingAgentFramework.Delegates.Table do
       "seats INTEGER",
       "asked_for INTEGER",
       "keep INTEGER",
-      "start_id TEXT"
+      "start_id TEXT",
+      "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
 
@@ -150,6 +158,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   def open(path) do
     with {:ok, db} <- Store.open(path, @schema, added: @added) do
       Store.convert(db, "delegates", [:reason])
+      :ok = Clock.ensure(db)
       {:ok, db}
     end
   end
@@ -214,8 +223,7 @@ defmodule CodingAgentFramework.Delegates.Table do
     keys = ~w(host name branch model effort brief_uuid deadline keep start_id)a
     first = [status: "starting", resumes: 0, report: "none", called_at: now, created_at: now]
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [updated_at: now]
-    [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")
-    id
+    inserted(db, fields)
   end
 
   @doc """
@@ -230,8 +238,7 @@ defmodule CodingAgentFramework.Delegates.Table do
     first = [status: "waiting", resumes: 0, report: "none", called_at: now, created_at: now]
     blob = {:start, {:blob, :erlang.term_to_binary(start.start)}}
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [blob, updated_at: now]
-    [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")
-    id
+    inserted(db, fields)
   end
 
   @doc """
@@ -272,7 +279,19 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec update(db, integer, keyword) :: :ok
   def update(db, id, fields) do
     fields = Keyword.put(fields, :updated_at, System.os_time(:millisecond))
-    Store.update(db, "delegates", id, fields)
+
+    Clock.write(db, "delegates", [id: id], @fed, fn ->
+      Store.update(db, "delegates", id, fields)
+    end)
+  end
+
+  # A new row is always a change: it is stamped in its insert's own transaction.
+  defp inserted(db, fields) do
+    Store.transaction(db, fn ->
+      [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")
+      Clock.stamp(db, "delegates", id: id)
+      id
+    end)
   end
 
   @doc "The host's rows whose status is one of `statuses`."

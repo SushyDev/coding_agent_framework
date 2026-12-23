@@ -101,19 +101,76 @@ defmodule CodingAgentFramework.Store.Clock do
 
   @doc """
   Bumps the clock and stamps the new version in the `version` column of the row of `table`
-  whose `column` equals `key`, given as `[{column, key}]`. Answers the new version. Call it
-  after writing the row, inside the same `Store.transaction/3`. Raises outside a transaction,
-  or when no row has that key.
+  that `key` names, as equal columns such as `[id: 7]` or `[host: "h", name: "a"]`. Answers
+  the new version. Call it after writing the row, inside the same `Store.transaction/3`.
+  Raises outside a transaction, or when no row has that key.
   """
-  @spec stamp(Store.db(), String.t(), [{atom, term}]) :: version
-  def stamp(db, table, [{column, key}]) do
+  @spec stamp(Store.db(), String.t(), [{atom, term}, ...]) :: version
+  def stamp(db, table, [_ | _] = key) do
     version = bump!(db)
-    sql = "UPDATE #{table} SET version = ?1 WHERE #{column} = ?2 RETURNING 1"
+    {where, args} = where(key, 2)
+    sql = "UPDATE #{table} SET version = ?1 WHERE #{where} RETURNING 1"
 
-    if Store.query(db, sql, [version, key]) == [],
-      do: raise(ArgumentError, "no row of #{table} has #{column} #{inspect(key)} to stamp")
+    if Store.query(db, sql, [version | args]) == [],
+      do: raise(ArgumentError, "no row of #{table} has #{inspect(key)} to stamp")
 
     version
+  end
+
+  @doc """
+  Runs `write`, a writer's change of the row of `table` that `key` names, and stamps the row
+  only when one of its `fed` columns changed. A write that changes nothing a feed sends, such
+  as a tick that sets only `updated_at`, bumps no clock, so it wakes no feed. Answers what
+  `write` answers.
+
+  It joins the writer's transaction when one is open, so one act stays one transaction.
+  Otherwise it runs `write` and the stamp in one `Store.transaction/3` of their own, so no
+  stamp ever comes after its change's commit, where a busy store could lose it.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "clock_write.db")
+      iex> alias CodingAgentFramework.Store
+      iex> alias CodingAgentFramework.Store.Clock
+      iex> schema = "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, a TEXT, at INTEGER, version INTEGER);"
+      iex> {:ok, db} = Store.open(path, schema <> Clock.schema())
+      iex> Clock.ensure(db)
+      iex> Store.insert(db, "t", id: 1, a: "x")
+      iex> Clock.write(db, "t", [id: 1], [:a], fn -> Store.update(db, "t", 1, a: "y") end)
+      :ok
+      iex> Clock.write(db, "t", [id: 1], [:a], fn -> Store.update(db, "t", 1, at: 5) end)
+      :ok
+      iex> Clock.clock(db).version
+      1
+  """
+  @spec write(Store.db(), String.t(), [{atom, term}, ...], [atom], (-> result)) :: result
+        when result: term
+  def write(db, table, [_ | _] = key, [_ | _] = fed, write) do
+    joined(db, fn ->
+      before = fed(db, table, key, fed)
+      result = write.()
+      if fed(db, table, key, fed) != before, do: stamp(db, table, key)
+      result
+    end)
+  end
+
+  defp joined(db, fun) do
+    case Sqlite3.transaction_status(db) do
+      {:ok, :transaction} -> fun.()
+      {:ok, :idle} -> Store.transaction(db, fun)
+    end
+  end
+
+  defp fed(db, table, key, fed) do
+    {where, args} = where(key, 1)
+    Store.query(db, "SELECT #{Enum.join(fed, ",")} FROM #{table} WHERE #{where}", args)
+  end
+
+  defp where(key, from) do
+    where =
+      key
+      |> Enum.with_index(from)
+      |> Enum.map_join(" AND ", fn {{column, _}, i} -> "#{column} = ?#{i}" end)
+
+    {where, Keyword.values(key)}
   end
 
   @doc """
