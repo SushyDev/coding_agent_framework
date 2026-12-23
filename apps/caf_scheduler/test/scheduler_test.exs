@@ -883,6 +883,26 @@ defmodule CodingAgentFramework.SchedulerTest do
              Scheduler.request(s, req("next", :delegate, %{"seat" => 1}))
   end
 
+  test "a late refusal its caller still reads is the unknown its timer gives (F-832)", ctx do
+    # The refusal of a call read past its bound, come before the caller's own timer fired.
+    late = fn answer ->
+      spawn_link(fn ->
+        receive do
+          {:"$gen_call", from, {:request, _req, _pid, _by}} -> GenServer.reply(from, answer)
+        end
+      end)
+    end
+
+    ask = &Scheduler.request(late.(&1), req("late", :delegate, %{"seat" => 1}), timeout: 30_000)
+    assert {:unknown, {:timeout, 30_000}} = ask.({:refused, :caller_gone})
+
+    # A wait that passed in the queue names its time and stays a refusal.
+    assert {:refused, {:caller_gone, 5}} = ask.({:refused, {:caller_gone, 5}})
+
+    s = start(ctx.opts)
+    assert {:ok, _lease} = Scheduler.request(s, req("next", :delegate, %{"seat" => 1}))
+  end
+
   test "a request read within its caller's bound is granted, or queued, as before (F-306)",
        ctx do
     {s, scheduler} = held(ctx)
