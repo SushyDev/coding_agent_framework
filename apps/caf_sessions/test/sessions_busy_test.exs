@@ -72,12 +72,60 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     Agent.update(ctx.clock, &(&1 + 3_600_000))
     send(ctx.sessions, :look)
-    assert {:unknown, :store_busy} = Task.await(start, 30_000)
+    assert {:unknown, :deadline} = Task.await(start, 30_000)
     assert Process.alive?(ctx.sessions)
 
     :ok = Store.let_go(held)
     send(ctx.sessions, :look)
     assert {:ok, %{worktree: "kept"}} = row_when(ctx, "w2", &(&1.status == "refused"))
+  end
+
+  # F-818 (`StartQueue.tla`'s late Take and SSettle): the start wrote its row and holds its
+  # process, and the check's write meets the busy store past the deadline. The call answers
+  # `deadline`, never `store_busy`, which would read as nothing made; the row stays starting,
+  # and the owed settle reads it running once the store is free. No worktree: the hold is in
+  # the call itself.
+  test "a start whose check is owed past its deadline answers deadline, then runs", ctx do
+    {claude, gate} = gated(ctx, HeadlessStandIn.write!(ctx.dir, :on_message))
+    launch = Keyword.put(headless(ctx, :on_message), :claude, claude)
+    start = Task.async(fn -> Sessions.start(ctx.sessions, "late", ctx.account, launch) end)
+    # Held, its first line written; no init comes before the gate opens.
+    assert {:ok, %{deadline: deadline}} = await(fn -> held_start(ctx, "late") end, 20_000)
+
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    File.write!(gate, "")
+    Agent.update(ctx.clock, &max(&1, deadline))
+    assert {:ok, owed} = owed(ctx)
+    assert {:check, "late"} in owed
+
+    send(ctx.sessions, :look)
+    assert {:unknown, :deadline} = Task.await(start, 30_000)
+    assert %{status: "starting", session_id: sid} = row(ctx, "late")
+    # The answer also sent `Sessions` its own `:deadline` settle, made owed by the held store.
+    # Suspended past it, `Sessions` settles nothing at the let-go, before the init is read.
+    :ok = :sys.suspend(ctx.sessions, 20_000)
+
+    :ok = Store.let_go(held)
+    # Read before the settle: a row past its deadline with no init read becomes an orphan.
+    stream_until(ctx, sid, &(&1.session_id == sid), 20_000)
+    assert %{status: "starting"} = row(ctx, "late")
+    :ok = :sys.resume(ctx.sessions, 20_000)
+
+    # The look sends an owed `:deadline` settle again; a stream cue settles the delegate too.
+    assert {:ok, %{pid: pid}} =
+             await(
+               fn ->
+                 send(ctx.sessions, :look)
+                 Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+                 :sys.get_state(ctx.sessions, 20_000)
+                 if (r = row(ctx, "late")).status == "running", do: {:ok, r}, else: r
+               end,
+               20_000
+             )
+
+    assert alive?(pid)
+    # One process: the stand-in took the first line once.
+    assert [_] = HeadlessStandIn.taken(ctx.dir)
   end
 
   # The process ends and a settle writes the row stopped before the owed late write runs:
@@ -93,7 +141,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     Agent.update(ctx.clock, &(&1 + 60_000))
     assert {:ok, [{:check, "deaf"}]} = owed(ctx)
     send(ctx.sessions, :look)
-    assert {:unknown, :store_busy} = Task.await(stop, 30_000)
+    assert {:unknown, :deadline} = Task.await(stop, 30_000)
     # The same look sent the late write again, which met the busy store and stays owed.
     assert {:ok, %{owed: [{:stop_late, "deaf", _, _}]}} = await(fn -> round_ended(ctx) end)
 
@@ -226,6 +274,14 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   defp round_ended(ctx) do
     case :sys.get_state(ctx.sessions, 10_000) do
       %{repaying: nil} = state -> {:ok, state}
+      _ -> nil
+    end
+  end
+
+  # The start's process is held: its call waits for the check.
+  defp held_start(ctx, name) do
+    case :sys.get_state(ctx.sessions, 10_000).pending[name] do
+      %{kind: :start, first: _} = pending -> {:ok, pending}
       _ -> nil
     end
   end
