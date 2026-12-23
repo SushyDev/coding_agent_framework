@@ -186,16 +186,21 @@ Step(st, i) ==
                              !.turn = @ + 1, !.acc = <<Id(i)>>]
              ELSE [st EXCEPT !.acc = Append(@, Id(i))]
 
+\* `Once(S)` is the one member of S. TLC passes an operator's argument unevaluated and may
+\* evaluate it at each use, so a fold of n lines costs a power of n; a member it chose is a
+\* value.
+Once(S) == CHOOSE x \in S : TRUE
+
 RECURSIVE Fold(_, _)
-Fold(st, t) == IF t = <<>> THEN st ELSE Fold(Step(st, Head(t)), Tail(t))
+Fold(st, t) == IF t = <<>> THEN st ELSE Fold(Once({Step(st, Head(t))}), Tail(t))
 
 \* A turn found, for its telling: whether its lines are that turn's, and its reply's line.
 Found(x) == [gen |-> fgen, k |-> x[1], right |-> Right(x[1], x[2]), last |-> x[2][Len(x[2])]]
 
-Read == LET p == From.to
-            t == Taken(p)
-            st == Fold([found |-> From.found, turn |-> From.turn, acc |-> From.acc,
-                        tells |-> {}], t)
+Read == LET p == Once({From.to})
+            t == Once({Taken(p)})
+            st == Once({Fold([found |-> From.found, turn |-> From.turn, acc |-> From.acc,
+                              tells |-> {}], t)})
             capped == Break = "MarksCapped" /\ Len(st.acc) > MarkCap
         IN IF capped
              THEN [place |-> From, tells |-> {}]
@@ -248,10 +253,11 @@ ReadOk ==
     /\ dphase = "idle"
     /\ kstamp # Stamp
     /\ Break = "Unchunked" => Size - From.to <= Chunk
-    /\ next' = [place |-> Read.place, stamp |-> Stamp] /\ pend' = Read.tells
-    /\ dphase' = IF Read.tells # {} THEN "tell" ELSE AfterTell
-    /\ IF Break = "WriteFirst" THEN Written(Read.place, Stamp)
-                                ELSE UNCHANGED <<place, kstamp, hwm>>
+    /\ \E r \in {Read} :
+          /\ next' = [place |-> r.place, stamp |-> Stamp] /\ pend' = r.tells
+          /\ dphase' = IF r.tells # {} THEN "tell" ELSE AfterTell
+          /\ IF Break = "WriteFirst" THEN Written(r.place, Stamp)
+                                      ELSE UNCHANGED <<place, kstamp, hwm>>
     /\ UNCHANGED <<file, fgen, rewrites, told, wrong, restarts>>
 
 \* Mailbox takes the turns, each reply read where its line is. A file rewritten since the
