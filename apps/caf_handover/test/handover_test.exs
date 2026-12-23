@@ -390,25 +390,31 @@ defmodule CodingAgentFramework.HandoverTest do
   end
 
   # Retry: judged again by its facts, its hold ended, and its next begin a new attempt.
-  test "a retry judges a failed agent again, and its next hand-over is a new attempt", ctx do
+  test "a retry at the shown attempt judges a failed agent again, as a new attempt", ctx do
     {:ok, db} = Table.open(ctx.db)
     Table.save(db, "ws", [row("a", :failed, %{outcome: :back, new: "x", old: nil})], [])
     runs(ctx, "a", @old)
     plan(ctx, [{:claim, 5}])
     pid = start(ctx, config(~w(a)))
     assert %{state: :failed} = rows(pid)["a"]
-    assert {:refused, :no_agent} = Handover.retry(pid, "sam", "z")
+    assert {:refused, :no_agent} = Handover.retry(pid, "z", by: "sam", attempt: 1)
+
+    # A press on an old page: refused, nothing changed, nothing asked.
+    assert {:refused, {:attempt, 1}} = Handover.retry(pid, "a", by: "sam", attempt: 0)
+    assert %{state: :failed, attempt: 1} = rows(pid)["a"]
+    assert Agent.get(ctx.plans, & &1.asked) == 0
 
     assert {:ok, %{state: :handing_over, reason: :asking, attempt: 2, passed: nil}} =
-             Handover.retry(pid, "sam", "a")
+             Handover.retry(pid, "a", by: "sam", attempt: 1)
 
     key = key("a", 2)
     assert_receive {:asked_for, "a", ^key}, scaled(15_000)
-    assert {:refused, {:not_failed, :handing_over}} = Handover.retry(pid, "sam", "a")
+    assert {:refused, {:state, :handing_over}} = Handover.retry(pid, "a", by: "sam", attempt: 2)
   end
 
   # Pass: a failed agent stays failed and holds nothing; a second pass changes nothing.
-  test "a pass ends a failure's hold, and the agent after it takes its turn", ctx do
+  test "a pass ends a failure's hold, and the agent after it takes its turn, at its attempt",
+       ctx do
     {:ok, db} = Table.open(ctx.db)
     Table.save(db, "ws", [row("a", :failed, %{outcome: :down, new: "x", old: "y"})], [])
     runs(ctx, "a", @old)
@@ -417,14 +423,18 @@ defmodule CodingAgentFramework.HandoverTest do
     pid = start(ctx, config(~w(a b)))
     assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
 
+    # A press on an old page: refused, and the hold stays.
+    assert {:refused, {:attempt, 1}} = Handover.pass(pid, "a", by: "sam", attempt: 0)
+    assert %{"a" => %{passed: nil}, "b" => %{reason: {:held, "a"}}} = rows(pid)
+
     assert {:ok, %{state: :failed, passed: %{by: "sam", at: 1_000}} = passed} =
-             Handover.pass(pid, "sam", "a")
+             Handover.pass(pid, "a", by: "sam", attempt: 1)
 
     key = "handover:b:#{@release}:m-1:own:1"
     assert_receive {:asked_for, "b", ^key}, scaled(15_000)
     Agent.update(ctx.clock, &(&1 + 5))
-    assert {:ok, ^passed} = Handover.pass(pid, "ann", "a")
-    assert {:refused, {:not_passable, :handing_over}} = Handover.pass(pid, "sam", "b")
+    assert {:ok, ^passed} = Handover.pass(pid, "a", by: "ann", attempt: 1)
+    assert {:refused, {:state, :handing_over}} = Handover.pass(pid, "b", by: "sam", attempt: 1)
   end
 
   # Pass of a waiting agent: it no longer stands before the agents its order puts after it.
@@ -434,7 +444,9 @@ defmodule CodingAgentFramework.HandoverTest do
     pid = start(ctx, config(~w(a b), %{first: ["a"]}))
     assert %{"a" => %{reason: :not_running}, "b" => %{reason: {:behind, "a"}}} = rows(pid)
 
-    assert {:ok, %{state: :waiting, passed: %{by: "sam"}}} = Handover.pass(pid, "sam", "a")
+    assert {:ok, %{state: :waiting, passed: %{by: "sam"}}} =
+             Handover.pass(pid, "a", by: "sam", attempt: 0)
+
     key = "handover:b:#{@release}:m-1:own:1"
     assert_receive {:asked_for, "b", ^key}, scaled(15_000)
   end
