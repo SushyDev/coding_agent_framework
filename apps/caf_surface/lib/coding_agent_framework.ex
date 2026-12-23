@@ -2573,11 +2573,25 @@ defmodule CodingAgentFramework do
     ]
   end
 
-  # The queue's pre-check of a safe moment (F-788): the session file between turns, or running
-  # only a background command, which the `Mover`'s stop judges itself. The stop stays the judge.
-  defp handover_safe(reading) do
+  @doc """
+  The handover queue's `safe:` (F-788), a pre-check of a safe moment from an agent's `Registry`
+  row: safe only between turns (`idle`), as `Sessions.stop/3` stops only then. A background
+  command (`shell`) is not safe, since the stop refuses it `{:not_idle, "shell"}`; the
+  pre-check names no pid or command, the stop's refusal does. The `Mover`'s stop stays the
+  judge of the rest (a draft, a row sending, an open call).
+
+      iex> CodingAgentFramework.handover_safe(%{alive: :live, status: "idle"})
+      :safe
+      iex> CodingAgentFramework.handover_safe(%{alive: :live, status: "shell"})
+      {:not_safe, {:background, nil, nil}}
+      iex> CodingAgentFramework.handover_safe(%{alive: :live, status: "busy"})
+      {:not_safe, :turn}
+  """
+  @spec handover_safe(map | nil) :: :safe | {:not_safe, term}
+  def handover_safe(reading) do
     case reading && Sessions.Turn.file_state(reading) do
-      state when state in [:idle, :background] -> :safe
+      :idle -> :safe
+      :background -> {:not_safe, {:background, nil, nil}}
       :waiting -> {:not_safe, :dialog}
       _other -> {:not_safe, :turn}
     end

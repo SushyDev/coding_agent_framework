@@ -54,7 +54,9 @@ defmodule CodingAgentFramework.Handover do
   The act's end decides the row (`outcome/1`). A stop refused, or a refresh refused before it
   began, keeps that moment's reading: the agent begins again, a new attempt, only once its
   reading differs or `recheck:` ms passed, so a refusal costs one act per recheck at most.
-  `safe:` is a pre-check only: the `Mover`'s stop is the one judge of a safe moment.
+  `safe:` is a pre-check only: the `Mover`'s stop is the one judge of a safe moment. Its reason
+  may be less than the stop's: a background command not safe names no pid or command
+  (`{:background, nil, nil}`), and the stop's refusal does.
 
   Every write is one transaction, guarded (`Store.Skip`): a pass that meets a busy store is
   skipped with nothing changed, and passes again after `@again` ms.

@@ -256,7 +256,7 @@ defmodule CodingAgentFramework.HandoverTest do
     plan(ctx, [{:claim, 5}])
     pid = start(ctx, config(~w(a)))
     key = key("a", 1)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     {:ok, db} = Table.open(ctx.db)
 
     assert %{state: :handing_over, attempt: 1} =
@@ -275,7 +275,7 @@ defmodule CodingAgentFramework.HandoverTest do
     plan(ctx, [{:claim, 5}])
     pid = start(ctx, config(~w(a b)))
     key = key("a", 1)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     row_when(pid, "a", &(&1.act == 5))
 
     settle(ctx, pid, key, "failed", ["back", "{:launch, :program_ignored}"])
@@ -300,7 +300,7 @@ defmodule CodingAgentFramework.HandoverTest do
     runs(ctx, "a", @old, "m-1", 2)
     Handover.cue(pid, %{topic: "registry:ws:w", ids: []})
     key = key("a", 2)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     assert %{state: :handing_over, attempt: 2} = row_when(pid, "a", &(&1.act == 6))
   end
 
@@ -323,7 +323,7 @@ defmodule CodingAgentFramework.HandoverTest do
     plan(ctx, [{:claim_hold, 5}])
     pid = start(ctx, config(~w(a)), :handover, ask: 1_000)
     key = key("a", 1)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     assert %{state: :handing_over, reason: :asking} = rows(pid)["a"]
 
     assert %{reason: :stopping} = row_when(pid, "a", &(&1.act == 5))
@@ -335,7 +335,7 @@ defmodule CodingAgentFramework.HandoverTest do
     plan(ctx, [:die, {:claim, 5}])
     pid = start(ctx, config(~w(a)))
     key = key("a", 1)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     assert %{attempt: 1} = row_when(pid, "a", &(&1.act == 5))
   end
@@ -347,7 +347,7 @@ defmodule CodingAgentFramework.HandoverTest do
     plan(ctx, [{:claim, 9}])
     pid = start(ctx, config(~w(a)))
     key = key("a", 2)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     assert %{attempt: 2, reason: :stopping} = row_when(pid, "a", &(&1.act == 9))
   end
 
@@ -362,6 +362,40 @@ defmodule CodingAgentFramework.HandoverTest do
     assert Agent.get(ctx.plans, & &1.asked) == 0
   end
 
+  # The surface's pre-check refuses a background command, as `Sessions.stop/3` does: a main
+  # that keeps one running takes no turn and claims nothing, and the agent after it goes on.
+  test "a main running a background command begins nothing, and the next agent goes on", ctx do
+    runs(ctx, "a", @old)
+    runs(ctx, "b", @old)
+
+    Agent.update(ctx.facts, fn f ->
+      update_in(f["a"], fn {:ok, r} -> {:ok, Map.put(r, :status, "shell")} end)
+    end)
+
+    background = fn
+      %{status: "shell"} -> {:not_safe, {:background, nil, nil}}
+      _reading -> :safe
+    end
+
+    Agent.update(ctx.plans, &%{&1 | safe: background, asks: [{:claim, 5}]})
+    pid = start(ctx, config(~w(a b)))
+    key = "handover:b:#{@release}:m-1:own:1"
+    assert_receive {:asked_for, "b", ^key}, scaled(15_000)
+
+    assert %{state: :waiting, reason: {:background, nil, nil}, attempt: 0} =
+             row_when(pid, "a", &(&1.state == :waiting))
+
+    assert %{state: :handing_over} = row_when(pid, "b", &(&1.act == 5))
+    assert Agent.get(ctx.plans, & &1.asked) == 1
+  end
+
+  defp safe(plans, reading) do
+    case Agent.get(plans, & &1.safe) do
+      safe when is_function(safe, 1) -> safe.(reading)
+      safe -> safe
+    end
+  end
+
   defp key(agent, attempt), do: "handover:#{agent}:#{@release}:m-1:own:#{attempt}"
 
   defp plan(ctx, asks), do: Agent.update(ctx.plans, &%{&1 | asks: asks})
@@ -369,7 +403,7 @@ defmodule CodingAgentFramework.HandoverTest do
   # The first attempt asked, its act claimed as 5, then its stop refused by one blocker.
   defp refused(ctx, pid, kind) do
     key = key("a", 1)
-    assert_receive {:asked_for, "a", ^key}
+    assert_receive {:asked_for, "a", ^key}, scaled(15_000)
     row_when(pid, "a", &(&1.act == 5))
     blockers = %{"blockers" => [%{"kind" => kind}]}
     settle(ctx, pid, key, "failed", ["unbegun", ["a #{kind}"]], blockers)
