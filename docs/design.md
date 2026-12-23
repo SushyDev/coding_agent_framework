@@ -7236,7 +7236,8 @@ spec models it; one is written when a bug shows that an order of events needs it
 
 A feed lets the embedding app follow one kind of row in one scope: read once, then take
 changes. It replaces the panel's many reads, each made again at every cue. F-754 sets the
-contract and its model, `Feed.tla`; F-755 builds it. Nothing below is built yet.
+contract and its model, `Feed.tla`; F-755 builds it. `Store.Clock` is the store's side: the
+clock, the tombstones and the floor, which no writer calls yet. The feed itself is not built.
 
 **The contract**, agreed with the first embedding app:
 
