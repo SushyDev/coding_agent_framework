@@ -128,6 +128,7 @@ defmodule CodingAgentFramework.MoverTest do
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, MailboxGate, Mover, MoverSetup, Sessions}
   alias CodingAgentFramework.{HeadlessStandIn, Holder, Stream, Transcripts, WaiterStandIn, Watch}
+  alias CodingAgentFramework.ScreenStandIn
   alias CodingAgentFramework.StuckBackgrounds.Groups
   alias CodingAgentFramework.Sessions.Agents
 
@@ -1069,6 +1070,54 @@ defmodule CodingAgentFramework.MoverTest do
     assert Agent.get(asked, & &1) == 1
     refute alive?(main.pid)
     assert alive?(moved.pid)
+  end
+
+  # F-829 (`Move.tla`'s StartBound, MoveEndsKnown, OneStartAtATime): the resume on the target
+  # stands at its trust dialog and never comes up. At the resume's deadline the move ends: its
+  # act fails, naming the row's status, its account and its dialog, nothing else is started,
+  # and the row keeps no move, so the session can be stopped and resumed again.
+  test "a resume that stands at a dialog past its deadline ends the move, and starts nothing",
+       ctx do
+    main = main(ctx)
+    screen = Path.join(ctx.dir, "screen")
+    File.mkdir_p!(screen)
+    claude = ScreenStandIn.write!(screen, "2.1.322", stand_in_idle(), dialogs: [:trust])
+
+    MoverSetup.set_launch(ctx, fn row ->
+      {:ok, launch} = MoverSetup.launch(ctx.dir, row)
+      {:ok, Keyword.put(launch, :claude, claude)}
+    end)
+
+    assert {:ok, %{act: act, to: "spare"}} = move(ctx, "main")
+    assert {:ok, _} = row_when(ctx, "main", &(&1.status == "dialog" and &1.account == "spare"))
+
+    # Past the start's own deadline and the resume's: the start stands, unanswered.
+    Agent.update(ctx.clock, &(&1 + 3_600_000))
+    Mover.cue(mover(), %{topic: "sessions"})
+
+    assert {:ok, standing} = row_when(ctx, "main", &(&1.move == nil))
+    assert %{status: "dialog", account: "spare"} = standing
+    assert {:ok, %{outcome: "failed", reason: why, answer: "spare"}} = ended(ctx, act)
+    assert why =~ "standing" and why =~ "dialog" and why =~ "spare"
+    assert why =~ "dialog:main:"
+    assert {:ok, [_one]} = Acts.rows(ctx.acts, actor: "mover:test", act: "move")
+    refute alive?(main.pid)
+
+    # Its move cleared, the session is the operator's again: stopped, then resumed at home.
+    assert {:ok, _} = Sessions.stop(ctx.sessions, "main")
+    {:ok, work} = Accounts.ready(ctx.accounts, "work")
+
+    assert {:ok, _} =
+             Sessions.resume(
+               ctx.sessions,
+               "main",
+               work,
+               main.sid,
+               MoverSetup.interactive(ctx.dir)
+             )
+
+    assert {:ok, %{session_id: sid}} = row_when(ctx, "main", &moved?(&1, "work"))
+    assert sid == main.sid
   end
 
   # F-687 (`Move.tla`'s NoCallerDeadline): `Sessions` answers the resume unknown while the call
