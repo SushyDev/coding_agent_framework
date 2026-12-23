@@ -4,8 +4,9 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
   # and `MoverSetup`'s `Sessions` has no `Inlet`, so here each refresh stop takes the next of the
   # test's plans: `:move` (the default) asks it as a move's stop, which ends the idle stand-in
   # the same way; `{:answer, a}` answers `a` and does nothing; `{:hold, test}` tells the test
-  # `{:stop_held, self()}`, then answers `{:unknown, :stand_in}` at `:go`, nothing done. Every
-  # other call goes to the real `Sessions`.
+  # `{:stop_held, self()}`, then answers `{:unknown, :stand_in}` at `:go`, nothing done. Each
+  # resume is counted, and takes the next of the resume plans: `:pass` (the default) or
+  # `{:answer, a}`. Every other call goes to the real `Sessions`.
   use GenServer
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
@@ -36,6 +37,15 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
     {:reply, reply, s}
   end
 
+  def handle_call({{:start, _, _, _, _, _}, _} = request, _from, {sessions, plans} = s) do
+    Agent.update(plans, &%{&1 | resumes: &1.resumes + 1})
+
+    case CodingAgentFramework.MoverRefreshTest.next(plans, :resume, :pass) do
+      :pass -> {:reply, GenServer.call(sessions, request, 60_000), s}
+      {:answer, answer} -> {:reply, answer, s}
+    end
+  end
+
   def handle_call(request, _from, {sessions, _plans} = s),
     do: {:reply, GenServer.call(sessions, request, 60_000), s}
 end
@@ -61,7 +71,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   setup {MoverSetup, :mover}
 
   setup ctx do
-    plans = %{stop: [], launch: [], asked: [], facts: {:current, @new}}
+    plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], facts: {:current, @new}}
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
     GenServer.stop(Process.get(:mover))
@@ -297,6 +307,35 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
     assert back.pid != new.pid
   end
+
+  # F-573 on a refresh: a resume refused while the scope stays loaded is asked again up to the
+  # launch's own deadline (5 min here), not the verify bound (2 min) each round writes with
+  # `verifying`, and then the way back follows.
+  test "a scope that stays loaded goes back at the launch's first deadline", ctx do
+    loaded = {:answer, {:refused, {:scope_loaded, "caf-main.scope"}}}
+    plan(ctx, :resume, List.duplicate(loaded, 100))
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, _} = resumes(ctx, 1)
+
+    # Past a verify bound, short of the first deadline: the next round goes on waiting.
+    Agent.update(ctx.clock, &(&1 + 200_000))
+    n = Agent.get(ctx.plans, & &1.resumes)
+    assert {:ok, _} = resumes(ctx, n + 1)
+    assert {:ok, _} = row_when(ctx, &(&1.move == "stopping"))
+
+    Agent.update(ctx.clock, &(&1 + 101_000))
+    assert {:ok, row} = row_when(ctx, &(&1.move == "returning"))
+    first = ~s({:unknown_past_deadline, {:scope_loaded, "caf-main.scope"}})
+    assert Agents.move(row).program["why"] == first
+
+    plan(ctx, :resume, [])
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", first]
+    assert {:ok, _} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+  end
+
+  defp resumes(ctx, n),
+    do: await(fn -> if Agent.get(ctx.plans, & &1.resumes) >= n, do: {:ok, n} end, scaled(30_000))
 
   defp blockers(row), do: ((Agents.move(row) || %{})[:waits] || %{})["blockers"] || []
 

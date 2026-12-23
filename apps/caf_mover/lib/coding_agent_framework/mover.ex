@@ -757,19 +757,31 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # Move.tla's RefreshRead: a row sending or a call waited on refuses it as the stop would, and
-  # the stop reads the rest once. Refused, the act names each blocker in the drain's words.
+  # the stop reads the rest once. Refused, the act names each blocker in the drain's words. A
+  # stop that answers unknown decides nothing: it goes on the row and is asked again after a
+  # step, and past the deadline, the process still running, the act fails as for a refusal.
   defp refresh_stop(s, row) do
     held = Enum.filter(held(s, row, nil), &(&1["kind"] in ~w(sending call)))
 
-    stop =
-      if held == [],
-        do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
-
-    case stop do
-      nil -> give_up(s, row, {:unbegun, names(s, held)})
-      {:refused, why} -> give_up(s, row, {:unbegun, names(s, held(s, row, why))})
-      _ -> :next
+    cond do
+      past?(s, row) -> give_up(s, row, {:unbegun, names(s, held(s, row, last_read(row)))})
+      held != [] -> give_up(s, row, {:unbegun, names(s, held)})
+      true -> refresh_stopped(s, row, refresh_stop_asked(s, row))
     end
+  end
+
+  defp refresh_stop_asked(s, row),
+    do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
+
+  defp refresh_stopped(s, row, {:refused, why}),
+    do: give_up(s, row, {:unbegun, names(s, held(s, row, why))})
+
+  defp refresh_stopped(s, row, {:unknown, _} = unknown), do: stop_unknown(s, row, unknown)
+  defp refresh_stopped(_s, _row, _stopped), do: :next
+
+  defp stop_unknown(s, row, unknown) do
+    waits(s, row, held(s, row, unknown))
+    :again
   end
 
   defp names(s, held), do: Enum.map(held, &name(&1, s.clock.()))
@@ -785,6 +797,7 @@ defmodule CodingAgentFramework.Mover do
         fields = [program: Map.put(raw(row), "since", since), deadline: deadline]
         wake(s, deadline)
 
+        # `row` keeps the launch's own deadline, which `launched/3` writes back on `stopping`.
         case Sessions.move_phase(s.sessions, row.name, "verifying", fields) do
           {:ok, _} -> launched(s, row, resume_with(s, row, account, launch))
           _ -> :again
@@ -799,12 +812,13 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # F-573: a scope still loaded started nothing, so the row is put back to `stopping`, whose
-  # free row launches, up to the deadline.
+  # free row launches, up to the launch's own deadline, written back with it: the verify bound
+  # in its place would move on at each round and never pass.
   defp launched(s, row, {:refused, {:scope_loaded, _} = why}) do
     if past?(s, row) do
       returning(s, row, {:unknown_past_deadline, why})
     else
-      Sessions.move_phase(s.sessions, row.name, "stopping")
+      Sessions.move_phase(s.sessions, row.name, "stopping", deadline: row.move_deadline)
       :again
     end
   end
@@ -858,7 +872,8 @@ defmodule CodingAgentFramework.Mover do
     case stop do
       nil -> waits(s, row, held)
       {:refused, why} -> waits(s, row, held(s, row, why))
-      _ -> :next
+      {:unknown, _} = unknown -> stop_unknown(s, row, unknown)
+      _stopped -> :next
     end
   end
 
@@ -880,27 +895,35 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # Move.tla's RefreshBack: the old program, model and effort from the row, asked again only
-  # while the row is free, so `Sessions` never runs two.
+  # while the row is free, so `Sessions` never runs two. It is decided down only here, on a
+  # step that read the row free past the deadline: a resume that answered unknown may be coming
+  # up, so its answer is kept on the row and the row read again.
   defp way_back(s, row) do
-    case launch_for(s, row, program(row, "old")) do
-      {:ok, account, launch} ->
-        case resume_with(s, row, account, launch) do
-          {:ok, _} -> back_done(s, row)
-          {:refused, {:scope_loaded, _} = why} -> back_unknown(s, row, why)
-          {:refused, why} -> down(s, row, {:resume, why})
-          {:unknown, why} -> back_unknown(s, row, {:resume, why})
-        end
+    if past?(s, row) do
+      down(s, row, {:unknown_past_deadline, waits_of(row)["unknown"]})
+    else
+      case launch_for(s, row, program(row, "old")) do
+        {:ok, account, launch} ->
+          case resume_with(s, row, account, launch) do
+            {:ok, _} -> back_done(s, row)
+            {:refused, {:scope_loaded, _} = why} -> back_waits(s, row, why)
+            {:refused, why} -> down(s, row, {:resume, why})
+            {:unknown, why} -> back_waits(s, row, {:resume, why})
+          end
 
-      {:unknown, why} ->
-        back_unknown(s, row, why)
+        {:unknown, why} ->
+          back_waits(s, row, why)
 
-      {:refused, why} ->
-        down(s, row, why)
+        {:refused, why} ->
+          down(s, row, why)
+      end
     end
   end
 
-  defp back_unknown(s, row, why),
-    do: if(past?(s, row), do: down(s, row, {:unknown_past_deadline, why}), else: :again)
+  defp back_waits(s, row, why) do
+    Sessions.move_phase(s.sessions, row.name, "returning", waits: %{"unknown" => inspect(why)})
+    :again
+  end
 
   defp back_done(s, row) do
     if row.move_act,
