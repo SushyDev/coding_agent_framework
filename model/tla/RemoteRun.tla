@@ -145,8 +145,14 @@
 (* refused row, so the holder check releases it (F-419) and the ask        *)
 (* again is never handed it. Before F-825 the run ended 75 at once         *)
 (* (Break `UnknownRefuses`, which fails `RestartEndsNoWaiter`). Only       *)
-(* RemoteRun_Unknown.cfg and its Break take it                             *)
+(* RemoteRun_Unknown.cfg and its Breaks take it                            *)
 (* (`Unknowns <- WithUnknown`).                                            *)
+(* The asks may cycle (retry, Reask, LeaseUnknown, retry), so `RetryEnds`  *)
+(* is enabled only now and then: it has strong fairness here, as the       *)
+(* wait is one clock over all asks. `Runs.Plug`'s lease reckons each       *)
+(* ask's wait from the first ask's time (`first`), which the wrapper       *)
+(* sends back on each ask again, so no ask restarts it (Break              *)
+(* `BoundRestarts`, weak fairness, fails `WrapperEnds`).                   *)
 (*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
@@ -185,8 +191,9 @@ Breaks == {
     "CallerUnchecked", \* an ask again is answered the run's end whoever asked first
     "LegacyTrusted",  \* an ask again over rows with no caller is answered the run's end
     "LateCode",       \* an ask again after a lost answer exits with the end read late
-    "UnknownRefuses"  \* a run whose lease request answered unknown is refused (75), as before
+    "UnknownRefuses", \* a run whose lease request answered unknown is refused (75), as before
                       \* F-825
+    "BoundRestarts"   \* each ask again restarts the wrapper's wait: weak fairness of RetryEnds
 }
 
 ASSUME Break \in Breaks
@@ -769,6 +776,11 @@ Plug(r) == Old(Stream(r) \/ Finish(r) \/ GiveUp(r)) \/ (Same(Finish2(r)) /\ UNCH
 Reader(r) == Old(Read(r) \/ Cancel(r)) \/ (Same(Settle(r)) /\ UNCHANGED starts)
 Second(r) == Same(Exit2(r) \/ Read2(r) \/ ReleaseLost(r)) /\ UNCHANGED starts
 
+\* F-825: the wrapper's wait is one clock over all its asks, so a told wrapper whose asks cycle
+\* still meets its end. Only where a lease may answer unknown: elsewhere the conjunct is never
+\* enabled, and the older configurations check as before.
+OneClock == Unknowns /\ Break # "BoundRestarts"
+
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Old(Back) /\ NoRegrant)
@@ -778,6 +790,7 @@ Spec ==
         /\ WF_vars(Same(Put(r)) /\ UNCHANGED starts) /\ WF_vars(Second(r))
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
         /\ WF_vars(Kept(RetryEnds(r))) /\ WF_vars(Kept(ReleaseOld(r)))
+        /\ SF_vars(Kept(RetryEnds(r)) /\ OneClock)
 
 -----------------------------------------------------------------------------
 
