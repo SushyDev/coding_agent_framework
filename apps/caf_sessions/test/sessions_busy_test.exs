@@ -20,8 +20,9 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     Store
   }
 
+  alias CodingAgentFramework.{Inlet, ScreenStandIn, Tmux}
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.Sessions.Table
+  alias CodingAgentFramework.Sessions.{Agents, Table}
 
   @moduletag :capture_log
 
@@ -216,6 +217,76 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert %{streak: 0} = Skip.count(state)
     assert %{status: "running"} = row(ctx, "w5")
     assert %{status: "stopped", reason: "exited"} = row(ctx, "d1")
+  end
+
+  # F-824: a menu's read whose write meets the busy store is owed, and Sessions lives on. The
+  # read stays its name's, so when the look sends it again it is still the latest one, and the
+  # row has the menu.
+  test "a menu's read that meets the busy store is written once it is free", ctx do
+    inlet = start_supervised!({Inlet, tmux: ctx.server, see: scaled(2_000)})
+    Process.exit(ctx.sessions, :kill)
+    sessions = own_sessions(ctx, inlet: inlet)
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true)
+    launch = launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    [title | _] = ScreenStandIn.menu_titles()
+    assert {:ok, _} = await(fn -> drawn(ctx, "alpha", title) end, scaled(10_000))
+    assert Agents.menu(row(ctx, "alpha")) == nil
+
+    # The look starts the read. Sessions is suspended while the read's answer comes in, and
+    # the store is held before Sessions takes the answer.
+    send(sessions, :look)
+    :sys.suspend(sessions)
+    assert {:ok, _} = await(fn -> menu_looked(sessions) end, scaled(10_000))
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
+
+    try do
+      :sys.resume(sessions)
+
+      assert {:ok, %{menus: %{"alpha" => _}}} =
+               await(fn -> menu_owed(sessions) end, scaled(20_000))
+
+      assert Agents.menu(row(ctx, "alpha")) == nil
+    after
+      Store.let_go(held)
+    end
+
+    send(sessions, :look)
+
+    assert {:ok, %{"title" => ^title}} =
+             await(
+               fn -> if menu = Agents.menu(row(ctx, "alpha")), do: {:ok, menu} end,
+               scaled(10_000)
+             )
+
+    assert %{owed: [], menus: menus} = :sys.get_state(sessions, scaled(10_000))
+    refute Map.has_key?(menus, "alpha")
+    assert Process.alive?(sessions)
+  end
+
+  defp drawn(ctx, name, text) do
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+
+    with pane when pane != nil <- Enum.find_value(panes, &(&1.tag == name && &1.pane)),
+         {:ok, %{text: screen}} <- Tmux.capture(ctx.server, pane, name),
+         true <- String.contains?(screen, text) do
+      {:ok, screen}
+    else
+      _ -> nil
+    end
+  end
+
+  # Sessions is suspended: the read's answer waits in its mailbox.
+  defp menu_looked(sessions) do
+    {:messages, messages} = Process.info(sessions, :messages)
+    if Enum.any?(messages, &match?({_ref, {:menu_looked, _, _, _, _}}, &1)), do: {:ok, :looked}
+  end
+
+  defp menu_owed(sessions) do
+    state = :sys.get_state(sessions, scaled(10_000))
+
+    if Enum.any?(state.owed, &match?({_ref, {:menu_looked, "alpha", _, _, _}}, &1)),
+      do: {:ok, state}
   end
 
   defp own_sessions(ctx, opts \\ []) do
