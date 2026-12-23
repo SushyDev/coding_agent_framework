@@ -423,8 +423,13 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
   # The connections a stopped sshd had taken before its STOP: each is a process of its own, which
   # goes on and can still answer a read. The stopped sshd reaps none, so an ended one stays `Z`.
   defp sessions(pid) do
-    {out, _none_is_1} = System.cmd(program!(:ps), ["-o", "stat=", "--ppid", pid])
-    out |> String.split() |> Enum.reject(&String.starts_with?(&1, "Z"))
+    # Every process, picked by its parent here: macOS's ps has no `--ppid` (F-822).
+    {out, 0} = System.cmd(program!(:ps), ["-A", "-o", "ppid=,stat="])
+
+    for line <- String.split(out, "\n"),
+        [^pid, stat] <- [String.split(line)],
+        not String.starts_with?(stat, "Z"),
+        do: stat
   end
 
   test "AwayOncePerBeat: a host found away is not granted again before its next beat", c do
