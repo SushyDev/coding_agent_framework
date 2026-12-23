@@ -82,6 +82,7 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   alias CodingAgentFramework.{Jobs, Runs}
   alias CodingAgentFramework.Runs.Table
+  alias CodingAgentFramework.Store.Places
 
   @interval 5_000
   @grace 60_000
@@ -248,7 +249,7 @@ defmodule CodingAgentFramework.Runs.Follow do
          {:ok, cancels} <- option(opts, :cancels, nil, &(is_nil(&1) or is_binary(&1))),
          {:ok, mark_age} <- option(opts, :mark_age, mark_age(), &pos_int?/1),
          :ok <- File.mkdir_p(dir),
-         {:ok, db} <- Table.open(Path.join(dir, "runs.db")) do
+         {:ok, db} <- Table.open(Path.join(dir, Places.file(:runs))) do
       s = %{db: db, jobs: jobs, interval: interval, grace: grace, floor: floor, bounds: bounds}
 
       s =
@@ -380,7 +381,7 @@ defmodule CodingAgentFramework.Runs.Follow do
 
       _ ->
         with_row(s, id, fn row ->
-          %{row | job: job, spec: Base.encode64(:erlang.term_to_binary(spec))}
+          %{row | job: job, spec: Table.spec_text(spec)}
         end)
     end
   end
@@ -842,7 +843,7 @@ defmodule CodingAgentFramework.Runs.Follow do
   # An end not read yet: the host is read again at the next tick.
   defp rerun_answer(s, _row, _unknown), do: s
 
-  defp spec(text), do: :erlang.binary_to_term(Base.decode64!(text), [:safe])
+  defp spec(text), do: Table.spec(text)
 
   defp killed(s, row), do: finish(s, row, "ended", "ended killed no_answer")
 

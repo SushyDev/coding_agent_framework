@@ -13,6 +13,7 @@
 (* the check and the hold at every start, the remove), and                 *)
 (* CodingAgentFramework.HomeMove.Encoded (the declared columns and their   *)
 (* decoding), CodingAgentFramework.Transcripts.Table (its fold's owner     *)
+(* function), CodingAgentFramework.Mailbox.Table (`from_byte`'s owner      *)
 (* function), CodingAgentFramework.Stream (the logs it keeps),             *)
 (* CodingAgentFramework.HomeMove.Journal (the end of a step written after  *)
 (* the step), CodingAgentFramework.HomeMove.Drain (the hold of each        *)

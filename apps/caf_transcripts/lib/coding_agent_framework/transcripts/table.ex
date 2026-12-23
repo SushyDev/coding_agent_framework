@@ -178,6 +178,19 @@ defmodule CodingAgentFramework.Transcripts.Table do
   end
 
   @doc """
+  A stored fold's term as a home move leaves it once it rewrote the transcripts (F-815):
+  `Fold.moved/1` on a fold, so the next read folds each file again and counts the rewrite.
+  Any other term is left as it is, as `load_fold/1` reads it as a new fold anyway.
+
+      iex> alias CodingAgentFramework.Transcripts.{Fold, Table}
+      iex> {Table.moved(%{Fold.new() | offset: 9, seam: "x"}).seam, Table.moved([:other])}
+      {<<0>>, [:other]}
+  """
+  @spec moved(term) :: term
+  def moved(%{offset: _, seam: _, files: %{}} = fold), do: Fold.moved(fold)
+  def moved(other), do: other
+
+  @doc """
   A stored fold, or a new one when the bytes are not a fold this writer wrote: total, so a
   broken row is read again from its file's start rather than stopping a read. A subagent file's
   entry stored before F-594 has no `meta_size`, which readers of `files` name directly, so it

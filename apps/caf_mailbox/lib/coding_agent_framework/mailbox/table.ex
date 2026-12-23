@@ -240,6 +240,24 @@ defmodule CodingAgentFramework.Mailbox.Table do
   end
 
   @doc """
+  A row's `from_byte` after a home move rewrote its session's transcript (F-815): 0 for a row
+  not settled (`queued`, `sending`, `unknown`) that has one, so its settle reads the file from
+  its first byte, which reads more, never less. nil stays nil, which a `launch` row's write
+  back waits on, and a settled row keeps its own. Running it twice gives the same value.
+
+      iex> alias CodingAgentFramework.Mailbox.Table
+      iex> {Table.moved_from_byte(812, "sending"), Table.moved_from_byte(812, "delivered"),
+      ...>  Table.moved_from_byte(nil, "queued"), Table.moved_from_byte(0, "unknown")}
+      {0, 812, nil, 0}
+  """
+  @spec moved_from_byte(nil | integer, String.t()) :: nil | integer
+  def moved_from_byte(from_byte, status)
+      when is_integer(from_byte) and status in ~w(queued sending unknown),
+      do: 0
+
+  def moved_from_byte(from_byte, _status), do: from_byte
+
+  @doc """
   The open rows: `queued`, `sending`, or a `now` row `unknown` until its marker settles it
   (F-458); a row made due again first, then oldest first.
   """

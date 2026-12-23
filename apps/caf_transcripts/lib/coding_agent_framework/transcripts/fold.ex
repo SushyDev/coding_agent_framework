@@ -255,6 +255,31 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     }
   end
 
+  @doc """
+  The fold a home move leaves after it rewrote the fold's files (F-815, `HomeMove.tla`'s
+  `NoTrustedShift`): every offset it keeps, the main file's and each subagent file's, is taken
+  as rewritten by the next read, whatever the lengths of the old and new paths, and whether or
+  not the bytes before it held a path. Its seam becomes one NUL byte, which no transcript holds
+  (a transcript is JSON lines in UTF-8), so `take/2` answers `:rewritten` and the reader folds
+  the file again. A place that read nothing keeps no offset and is left as it is. Running it
+  twice gives the same fold.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> moved = Fold.moved(%{Fold.new() | offset: 3, seam: "{}\n"})
+      iex> {moved.offset, Fold.take(moved, "{}\n{}\n"), Fold.moved(moved) == moved}
+      {3, :rewritten, true}
+  """
+  @spec moved(t) :: t
+  def moved(fold) do
+    files = Map.new(fold.files, fn {agent, file} -> {agent, unseamed(file)} end)
+    %{unseamed(fold) | files: files}
+  end
+
+  defp unseamed(%{offset: offset} = place) when is_integer(offset) and offset > 0,
+    do: %{place | seam: <<0>>}
+
+  defp unseamed(place), do: place
+
   @doc "The byte a read starts at: the seam's first byte, before the offset."
   @spec read_from(t) :: non_neg_integer
   def read_from(fold), do: fold.offset - byte_size(fold.seam)

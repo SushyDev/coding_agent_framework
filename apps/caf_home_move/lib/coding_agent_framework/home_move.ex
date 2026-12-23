@@ -28,7 +28,12 @@ defmodule CodingAgentFramework.HomeMove do
        journal records each copy with its fingerprint and its way, `clone` or `bytes`.
     2. `rename <folder>`: a folder inside the new home renamed, `checkouts` to `projects`.
     3. `rewrite`: every old prefix in the new trees' text files, links and SQLite values
-       replaced, and each Claude Code project folder renamed (`Files.rewrite/3`). A binary
+       replaced, each declared encoded value decoded, walked and encoded again, each owner's
+       function run on its column (`HomeMove.Encoded`), and each Claude Code project folder
+       renamed (`Files.rewrite/4`). `Stream`'s event logs are kept as they are (`Stream.logs/1`):
+       `Stream` reads them by byte offset and could not tell their bytes moved. The journal
+       records each kept log, and each SQLite column of a file not the framework's that holds
+       an old prefix it cannot read (`{:foreign, …}`), both listed in the step's answer. A binary
        file that holds an old prefix is left as it is and listed (`Files.binaries/3`), in the
        step's answer and the journal: a build's `_build` and `deps` are rebuilt by their user,
        and nothing is removed.
@@ -52,7 +57,10 @@ defmodule CodingAgentFramework.HomeMove do
 
   **The check** runs at each start, a resume included, before any step: the running user is
   root (unless `chown: false`), the user exists with the group as its primary group, the places
-  fit the journal, and each home is drained (`CodingAgentFramework.HomeMove.Drain`). With no
+  fit the journal, each home is drained (`CodingAgentFramework.HomeMove.Drain`), and every
+  value of the framework's own databases that holds an old prefix can be read (F-815): one that
+  does not decode, two map keys the rewrite would make one, an old path the walk cannot reach,
+  or an undeclared column or compressed term holding one is `{:refused, {:opaque, list}}`. With no
   journal: every old place is there, no new tree is, and the new home is absent or empty; with
   one: it was written for this same move.
 
@@ -72,8 +80,8 @@ defmodule CodingAgentFramework.HomeMove do
       #=> {:ok, [{"move 0", [...]}, …, {"verify", :passed}, {"remove", […]}]}
   """
 
-  alias CodingAgentFramework.HomeMove.{Drain, Files, Journal}
-  alias CodingAgentFramework.{Sessions, Store}
+  alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal}
+  alias CodingAgentFramework.{Sessions, Store, Stream}
   alias CodingAgentFramework.Store.Places
 
   @programs [:git, :id, :ps, :chown, :sync, :cp]
@@ -245,7 +253,10 @@ defmodule CodingAgentFramework.HomeMove do
   lists `{:binary, folder, n}` (`Files.binaries/3`); `{:repack, checkout, n}` for a checkout
   with `n` hard-linked objects, whose files are then not listed as `:hardlinked`; and
   `{:cwd_missing, agent, cwd}` for an agent row whose folder is gone already, which the
-  verify would refuse, so the operator ends that agent first.
+  verify would refuse, so the operator ends that agent first. It lists `{:kept, path}` for each
+  `Stream` log the rewrite keeps, `{:foreign, path, table, column, rows}` for a column of a
+  file not the framework's that holds an old prefix the move cannot read, and the check names
+  each value that refuses the move.
   """
   @spec plan(t) :: {:ok, %{check: term, actions: list}} | {:unknown, term}
   def plan(%__MODULE__{} = move) do
@@ -264,8 +275,9 @@ defmodule CodingAgentFramework.HomeMove do
       end
 
     sources = for {old, new} <- pairs(move), do: if(Files.exists?(old), do: old, else: new)
+    kept = Stream.logs(hd(sources))
 
-    with {:ok, found} <- Files.scan(sources, mapping(move), skips(move)),
+    with {:ok, found} <- Files.scan(sources, mapping(move), skips(move) ++ kept, place(move)),
          {:ok, tracked} <- tracked(move, sources),
          {:ok, missing} <-
            missing_cwds(Path.join(hd(sources), Places.caf_db()), sources ++ news(move), move) do
@@ -307,6 +319,7 @@ defmodule CodingAgentFramework.HomeMove do
              renames ++
              found ++
              Files.binaries(sources, mapping(move), skips(move)) ++
+             Enum.map(kept, &{:kept, &1}) ++
              repairs ++
              repacks ++
              chowns ++ hardlinked ++ Files.mounts(sources) ++ missing ++ removes
@@ -369,6 +382,7 @@ defmodule CodingAgentFramework.HomeMove do
          :ok <- places(move, journal) do
       holding(move, journal, fn ->
         with :ok <- running(move),
+             :ok <- readable(move),
              {:ok, more} <- begin(move, journal) do
           try do
             {:ok, %{done: done}} = Journal.read(path)
@@ -505,15 +519,39 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  defp step(move, "rewrite") do
-    with {:ok, done} <- Files.rewrite(news(move), mapping(move), skips(move)),
+  # The kept logs are journaled before the walk, so a verify after a cut allows them.
+  defp step(%__MODULE__{home: {_, home}} = move, "rewrite") do
+    kept = Stream.logs(home)
+
+    for path <- kept,
+        do: Journal.record(journal(move), %{step: "rewrite", kind: "kept", path: path})
+
+    with {:ok, done} <- Files.rewrite(news(move), mapping(move), skips(move) ++ kept, place(move)),
          :ok <- synced(move, Enum.flat_map(done, &written_dirs/1)) do
       binaries = Files.binaries(news(move), mapping(move), skips(move))
 
       for {:binary, path, n} <- binaries,
           do: Journal.record(journal(move), %{step: "rewrite", kind: "binary", path: path, n: n})
 
-      {:ok, Map.put(summary(done), :binary_left, binaries)}
+      foreign = for {:foreign, _, _, _, _} = f <- done, do: f
+
+      for {:foreign, path, table, column, n} <- foreign do
+        entry = %{
+          step: "rewrite",
+          kind: "foreign",
+          path: path,
+          table: table,
+          column: column,
+          n: n
+        }
+
+        Journal.record(journal(move), entry)
+      end
+
+      {:ok,
+       summary(done)
+       |> Map.put(:binary_left, binaries)
+       |> Map.merge(%{kept: kept, foreign: foreign})}
     end
   end
 
@@ -713,12 +751,51 @@ defmodule CodingAgentFramework.HomeMove do
   def problems(%__MODULE__{home: {_, home}} = move) do
     roots = news(move)
 
-    with {:ok, found} <- Files.scan(roots, mapping(move), skips(move)),
+    with {:ok, kept} <- kept(move),
+         {:ok, found} <- Files.scan(roots, mapping(move), skips(move) ++ kept, place(move)),
          {:ok, prunable} <- prunable(move, roots),
          {:ok, owners} <- owners(move, roots),
          {:ok, missing} <- missing_cwds(Path.join(home, Places.caf_db()), roots, move) do
+      {opaque, found} = Enum.split_with(found, &match?({:opaque, _}, &1))
+      found = Enum.reject(found, &match?({:foreign, _, _, _, _}, &1))
       prefix = if found == [], do: [], else: [{:old_prefix, found}]
-      {:ok, prefix ++ prunable ++ owners ++ missing}
+      opaque = if opaque == [], do: [], else: [{:opaque, Enum.map(opaque, &elem(&1, 1))}]
+      {:ok, prefix ++ opaque ++ prunable ++ owners ++ missing}
+    end
+  end
+
+  # The logs the journal records as kept: the only files the verify allows an old prefix in
+  # (`HomeMove.tla`'s `KeptJournaled`). A log the journal does not name is read like any file.
+  defp kept(move) do
+    case Journal.read(journal(move)) do
+      {:ok, %{entries: entries}} ->
+        {:ok, Enum.uniq(for %{"kind" => "kept", "path" => p} <- entries, do: p)}
+
+      {:ok, nil} ->
+        {:ok, []}
+
+      {:refused, reason} ->
+        {:unknown, reason}
+    end
+  end
+
+  defp place(%__MODULE__{home: {old, new}}), do: Encoded.place([old, new])
+
+  # The framework's own databases, in either home, read for a value the move cannot read
+  # (`HomeMove.tla`'s Check and `opaque`), before any step: `{:refused, {:opaque, list}}`.
+  defp readable(%__MODULE__{home: {old, new}} = move) do
+    place = place(move)
+
+    found =
+      for home <- [old, new],
+          path <- Encoded.files(home, &Files.kind/1),
+          item <- Files.database(path, mapping(move), place.(path)),
+          do: item
+
+    case {Enum.find(found, &match?({:unknown, _}, &1)), for({:opaque, o} <- found, do: o)} do
+      {nil, []} -> :ok
+      {nil, opaque} -> {:refused, {:opaque, opaque}}
+      {unknown, _} -> unknown
     end
   end
 
@@ -790,7 +867,8 @@ defmodule CodingAgentFramework.HomeMove do
     with :ok <- root(move),
          {:ok, _ids} <- ids(move),
          :ok <- places(move, journal),
-         do: drained(move)
+         :ok <- drained(move),
+         do: readable(move)
   end
 
   defp root(%__MODULE__{chown: false}), do: :ok

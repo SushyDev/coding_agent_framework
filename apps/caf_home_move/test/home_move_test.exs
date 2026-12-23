@@ -14,6 +14,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   doctest HomeMove
   doctest Files
   doctest Journal
+  doctest CodingAgentFramework.HomeMove.Encoded
   doctest CodingAgentFramework.HomeMove.Drain, only: [lock_files: 1]
 
   @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]

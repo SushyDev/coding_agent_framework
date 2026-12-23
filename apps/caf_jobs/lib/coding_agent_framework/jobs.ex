@@ -825,9 +825,7 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   defp record(%{record: text, id: id}) when is_binary(text) do
-    {:ok, :erlang.binary_to_term(Base.decode64!(text), [:safe])}
-  rescue
-    _ -> {:refused, {:no_record, id}}
+    with :error <- Table.record(text), do: {:refused, {:no_record, id}}
   end
 
   defp record(%{id: id}), do: {:refused, {:no_record, id}}
@@ -1360,7 +1358,7 @@ defmodule CodingAgentFramework.Jobs do
   # F-456: the sync's record goes on the row, so an end read late, after a restart, is fetched
   # against it as the call would have.
   defp keep_record(jobs, id, record) do
-    case put(jobs, id, %{record: Base.encode64(:erlang.term_to_binary(record))}) do
+    case put(jobs, id, %{record: Table.record_text(record)}) do
       :ok -> :ok
       other -> other
     end

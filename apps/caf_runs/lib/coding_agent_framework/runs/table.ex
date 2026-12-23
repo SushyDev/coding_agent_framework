@@ -84,4 +84,19 @@ defmodule CodingAgentFramework.Runs.Table do
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok
   def put(db, row), do: Store.upsert(db, "runs", Enum.map(@columns, &{&1, Map.get(row, &1)}))
+
+  @doc """
+  A run's spec as the row's `spec` keeps it: the term in base64, which a home move declares and
+  decodes (`HomeMove.Encoded`). `spec/1` reads it back.
+
+      iex> alias CodingAgentFramework.Runs.Table
+      iex> Table.spec(Table.spec_text(%{worktree: "/w/a"}))
+      %{worktree: "/w/a"}
+  """
+  @spec spec_text(term) :: String.t()
+  def spec_text(spec), do: Base.encode64(:erlang.term_to_binary(spec))
+
+  @doc "A row's `spec`, read; it raises on a text this table did not write."
+  @spec spec(String.t()) :: term
+  def spec(text), do: :erlang.binary_to_term(Base.decode64!(text), [:safe])
 end

@@ -3440,6 +3440,19 @@ project folders are renamed when their name is exactly a moved folder's encoded 
 renamed folder's full path is a pair of the rewrite's mapping too, so a stored transcript path
 names the renamed folder (F-601's new-1, F-817). The pairs are read from the folders under
 either name, so a run that dies after the renames finds the same pairs.
+A value a text search cannot read is declared (F-815): `HomeMove.Encoded` lists each encoded
+column by file, table and column, with its codec and, for a stored offset, its owner's pure
+function. The rewrite decodes each such value, rewrites every binary and character list in
+it, and runs the owner's function on every row of its column, whether or not the row holds a
+path: `Transcripts.Table.moved/1` makes the next read refold, and
+`Mailbox.Table.moved_from_byte/2` makes a row not settled read its transcript from byte 0.
+Each is idempotent. In the framework's own files (`Store.Places.ours?/1`), a value that does
+not decode, two map keys that would become one, an old path the walk cannot reach, or an
+undeclared column holding an old path as bytes, as a compressed term or in base64 refuses the
+check before anything changes. In another file it is listed and journaled as foreign.
+`Stream`'s event logs (`Stream.logs/1`) are kept as they are, since `Stream` reads them by
+byte offset with no seam; the rewrite journals each, and the verify allows the old prefix only
+in a kept log the journal records.
 A copy clones each file when GNU `cp --reflink=always` can clone one file of the tree to the
 new place (F-694), so a copy between subvolumes of one btrfs filesystem takes no space;
 otherwise it copies bytes. The run prints and journals which way it copied, and a clone that

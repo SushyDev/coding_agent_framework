@@ -339,4 +339,23 @@ defmodule CodingAgentFramework.Jobs.Table do
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok
   def put(db, row), do: Store.upsert(db, "jobs", Enum.map(@columns, &{&1, Map.get(row, &1)}))
+
+  @doc """
+  A sync's record as the row's `record` keeps it (F-456): the term in base64, which a home
+  move declares and decodes (`HomeMove.Encoded`). `record/1` reads it back.
+
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> Table.record(Table.record_text(%{paths: ["/w/a"]}))
+      {:ok, %{paths: ["/w/a"]}}
+  """
+  @spec record_text(term) :: String.t()
+  def record_text(record), do: Base.encode64(:erlang.term_to_binary(record))
+
+  @doc "A row's `record`, read: `{:ok, term}`, or `:error` for a text this table did not write."
+  @spec record(String.t()) :: {:ok, term} | :error
+  def record(text) do
+    {:ok, :erlang.binary_to_term(Base.decode64!(text), [:safe])}
+  rescue
+    ArgumentError -> :error
+  end
 end
