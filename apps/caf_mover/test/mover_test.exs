@@ -1430,6 +1430,8 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   # DrainBounded, NoMoveOverBlocker; a long run is named, and not stale, before the bound.
+  # The background command is read from `/proc` (`Groups.read/3`), which a macOS host has not.
+  @tag :linux_proc
   test "the drain names its background command, escalates once past its bound, and goes on at its end",
        ctx do
     d = drain_mover(ctx)
@@ -1480,6 +1482,8 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   # Canceled: the operator's cancel ends the move refused, and nothing is killed.
+  # The background command is read from `/proc` (`Groups.read/3`), which a macOS host has not.
+  @tag :linux_proc
   test "the operator cancels a move held by a background command, and it ends refused", ctx do
     d = drain_mover(ctx)
     main = main(ctx)

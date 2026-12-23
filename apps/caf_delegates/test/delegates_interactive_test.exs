@@ -1476,7 +1476,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       start =
         Map.merge(start, %{
           brief_uuid: CodingAgentFramework.Stream.uuid(),
-          deadline: 4_000_000_000_000_000,
+          # An hour past the test's clock, which moves only when the test moves it: the deadline
+          # never comes. A deadline past the 2^32 - 1 ms a timer takes stopped the new process
+          # whenever its first settle read these rows.
+          deadline: ctx.dopts[:clock].() + 3_600_000,
           start_id: "then"
         })
 

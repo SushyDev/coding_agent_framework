@@ -152,6 +152,14 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
 
   defp allow_file(path), do: get_in(JSON.decode!(File.read!(path)), ["permissions", "allow"])
 
+  # The stand-in's watcher posts `ConfigChange`, the post the allow reads back, and only then
+  # records `config_change` and applies the file. Both may come just after the allow answers, so
+  # a test reads them, or retries the call, once the stand-in has applied the file `n` times.
+  defp applied(c, n) do
+    taken = HeadlessStandIn.taken(c.dir)
+    if Enum.count(taken, &(&1 == "applied")) >= n, do: {:ok, taken}
+  end
+
   test "an allowed Bash call reads back, is noticed once and runs; a second in the turn too", c do
     work = checkout(c, "work")
     row = agent(c, "app-unit", work, "s1")
@@ -190,7 +198,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert_received {:notice, "app-unit", text, key}
     assert key == "allow:#{one}"
     assert text =~ ~s(Bash {"command":"mix test --only unit"})
-    assert "config_change" in HeadlessStandIn.taken(c.dir)
+    assert {:ok, taken} = await(fn -> applied(c, 1) end)
+    assert "config_change" in taken
 
     # The path is kept out of git, in the checkout's own exclude.
     assert exclude(work) =~
@@ -204,7 +213,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert_received {:notice, "app-unit", _, key}
     assert key == "allow:#{two}"
     refute_received {:notice, _, _, _}
-    assert Enum.count(HeadlessStandIn.taken(c.dir), &(&1 == "config_change")) == 2
+    assert {:ok, taken} = await(fn -> applied(c, 2) end)
+    assert Enum.count(taken, &(&1 == "config_change")) == 2
 
     assert allow_file(local) == ["Bash(mix test --only unit)", "Bash(mix format)"]
 
@@ -401,7 +411,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert text =~ "Retry that call once"
     assert allow_file(local) == ["Write(/#{target})", rule]
 
-    # The retry runs under the Edit rule the session read back.
+    # The retry runs under the Edit rule the session read back and applied.
+    assert {:ok, _} = await(fn -> applied(c, 1) end)
     say(claude, "u2", "write #{target}")
     until(claude, ~s("uuid":"r-u2"))
     assert List.last(HeadlessStandIn.taken(c.dir)) == "wrote #{target}"
