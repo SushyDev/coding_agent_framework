@@ -1144,6 +1144,167 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert settle(ctx).rests == %{}
   end
 
+  # F-834 (`TurnPlace.tla`): a finished delegate's later turns are read a chunk per settle from
+  # the place its row stores. A read that took a chunk goes on from that place at the next
+  # settle, with no rest, and a timer brings that settle. A new process goes on from it too.
+  test "a finished delegate's long transcript is read a chunk a settle from its place", ctx do
+    {path, id} = finished_taken(ctx)
+    ctx = restart_with(ctx, ctx.dopts ++ [chunk: 400, end_bound: 86_400_000])
+    stored = place_of(ctx, id).read.offset
+    assert stored == File.stat!(path).size
+    # The new process at the file's end, with what its start may have queued served first.
+    assert settle(ctx).rests[id] == nil
+
+    # One turn's reply is an API message of two lines, each too long to share a chunk: its
+    # text is read again from its bytes, both lines, when it is told.
+    {one, two} = {String.duplicate("a", 300), String.duplicate("b", 300)}
+
+    first = %{
+      "type" => "assistant",
+      "message" => %{"id" => "m40", "content" => [%{"type" => "text", "text" => one}]}
+    }
+
+    split = [user(@wake), first, Map.put(reply("m40", two), "uuid", "o-split")]
+    lines(path, own_turns(1..3) ++ split ++ own_turns(4..6))
+    chunks = trace_chunks(ctx)
+    s = settle(ctx)
+    assert s.rests[id] == nil
+    assert is_reference(s.again)
+    assert place_of(ctx, id).read.offset in (stored + 1)..(File.stat!(path).size - 1)
+
+    assert {:ok, notices} = told_after_read(ctx, path, 7)
+    assert Enum.count(notices, &(&1.text =~ "Pass")) == 6
+    assert Enum.any?(notices, &String.ends_with?(&1.text, one <> "\n\n" <> two))
+    offsets = chunks.()
+    # Never from 0: the new process's first read starts at the stored place, each later one
+    # at the place the last one stored.
+    assert hd(offsets) == stored
+    assert offsets == Enum.sort(offsets)
+    assert length(Enum.uniq(offsets)) >= 4
+  end
+
+  # F-834: a read that took no chunk, its reader held, rests as F-834a's did, and asks the
+  # reader nothing before the rest is over. A read that took one does not rest.
+  test "a finished delegate's read that took no chunk rests, then goes on from its place", ctx do
+    {path, id} = finished_taken(ctx)
+    reader = GenServer.whereis(ctx.dopts[:transcripts])
+    ctx = restart_with(ctx, ctx.dopts ++ [chunk: 400, row_budget: 1_000, end_bound: 86_400_000])
+    settle(ctx)
+    lines(path, own_turns(1..3))
+    assert settle(ctx).rests[id] == nil
+    stored = place_of(ctx, id).read.offset
+    assert stored < File.stat!(path).size
+
+    :ok = :sys.suspend(reader)
+    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+    assert %{ms: 60_000} = settle(ctx).rests[id]
+    cut = asked(ctx, reader)
+
+    for _ <- 1..3, do: settle(ctx)
+    assert asked(ctx, reader) == cut
+    assert place_of(ctx, id).read.offset == stored
+
+    :ok = :sys.resume(reader)
+    chunks = trace_chunks(ctx)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    assert {:ok, [_, _, _]} = told_after_read(ctx, path, 3)
+    assert hd(chunks.()) == stored
+    assert settle(ctx).rests == %{}
+  end
+
+  # F-834: a place another build stored, or bytes that are no place, are read again from the
+  # report's mark, chunk by chunk: never a row that rests for good.
+  test "a finished delegate's place of another version is folded again from its mark", ctx do
+    {path, id} = finished_taken(ctx)
+    place = place_of(ctx, id)
+    stored = [:erlang.term_to_binary({Fold.place_version() + 1, place}), "no place"]
+
+    ctx =
+      Enum.reduce(stored, ctx, fn bytes, ctx ->
+        :ok = :sys.suspend(ctx.delegates)
+        :ok = Table.update(ctx.dtable, id, place: bytes)
+        ctx = restart_with(ctx, ctx.dopts ++ [chunk: 400, end_bound: 86_400_000])
+
+        # Each settle takes a chunk from byte 0, with no rest, until the place is where it was.
+        assert {:ok, _} =
+                 await(fn ->
+                   assert settle(ctx).rests[id] == nil
+
+                   if match?({:ok, %{read: r}} when r == place.read, stored_place(ctx, id)),
+                     do: {:ok, :read}
+                 end)
+
+        ctx
+      end)
+
+    lines(path, own_turns(1..1))
+    assert {:ok, [_]} = told_after_read(ctx, path, 1)
+  end
+
+  # A finished interactive delegate whose report was taken, its transcript read to its end and
+  # its place stored there.
+  defp finished_taken(ctx) do
+    {path, id} = running(ctx, "unit/one", 1)
+    lines(path, [reply("m9", "Done.")])
+    done? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, done?)
+    assert {:ok, []} = told_after_read(ctx, path, 0)
+    size = File.stat!(path).size
+
+    assert {:ok, _} =
+             await(fn ->
+               settle(ctx)
+
+               with {:ok, %{read: %{offset: ^size}}} <- stored_place(ctx, id),
+                    do: {:ok, size}
+             end)
+
+    {path, id}
+  end
+
+  # Turns of its own, each begun by a background command's notification, with a reply.
+  defp own_turns(range) do
+    wake = "<task-notification>\n<status>completed</status>\n</task-notification>"
+
+    Enum.flat_map(
+      range,
+      &[user(wake), Map.put(reply("m2#{&1}", "Pass #{&1}."), "uuid", "o#{&1}")]
+    )
+  end
+
+  defp place_of(ctx, id) do
+    {:ok, place} = stored_place(ctx, id)
+    place
+  end
+
+  defp stored_place(ctx, id) do
+    case Table.get(ctx.dtable, id) do
+      %{place: bytes} when is_binary(bytes) -> Fold.place_from_binary(bytes)
+      _row -> :none
+    end
+  end
+
+  # From now, the offsets this `Delegates` reads chunks from; the function answers them so far.
+  defp trace_chunks(ctx) do
+    :erlang.trace_pattern({Transcripts, :chunk, 4}, true, [:local])
+    :erlang.trace(ctx.delegates, true, [:call])
+    on_exit(fn -> :erlang.trace_pattern({Transcripts, :chunk, 4}, false, [:local]) end)
+    pid = ctx.delegates
+
+    fn ->
+      :sys.get_state(pid)
+
+      Stream.repeatedly(fn ->
+        receive do
+          {:trace, ^pid, :call, {Transcripts, :chunk, [_, _, %{offset: o}, _]}} -> o
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(&(&1 != nil))
+    end
+  end
+
   # F-839: a finished delegate's transcript read shares one budget with every other finished
   # row's in a settle, and a process just started knows no read of it, so it shares. One whose
   # session had an event since its last read is read within its whole row budget, so a reply
@@ -1239,6 +1400,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
               100 -> :not_yet
             end
           end)
+
+        # F-834 (`TurnPlace.tla`'s WriteFirst): the turn is told before the place is written,
+        # so with its notice held the place stays where the read began.
+        assert place_of(ctx, id).read.offset < File.stat!(path).size
 
         # The end's state read waits for the held step only.
         {ms, {:ok, state}} =
