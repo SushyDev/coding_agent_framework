@@ -26,6 +26,8 @@
 (* "NoFloorCheck" (tombstones read past their prune) break Consistent;    *)
 (* "NoChainCheck" (rule 4) breaks VersionNeverBack; "BusySilent" (a busy  *)
 (* read tells no one) breaks BusyTold.                                    *)
+(* A bounded run may end quietly, every bound used and nothing enabled,   *)
+(* so deadlock is not checked: Converge is what rules out a stall.        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences
 
