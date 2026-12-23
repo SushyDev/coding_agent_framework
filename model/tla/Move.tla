@@ -23,7 +23,8 @@
 (* account, F-788; a stop with no answer asked again by the Mover's own  *)
 (* timer, and a stop read after its caller gave up refused, F-827; a     *)
 (* start checked against its caller's deadline again before its row, one *)
-(* adopted on either account, and one that stands bounded, F-829):       *)
+(* adopted on either account, and one that stands bounded, F-829; the      *)
+(* app's account check, asked before each stop, F-849):                    *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -311,6 +312,24 @@
 (* AdoptOnTargetOnly a start on the old target holds the move, under     *)
 (* NoStartBound a start that stands does (MoveEnds), and under           *)
 (* StartOverStanding the bound resumes at home over it.                  *)
+(* The app's account check (Checks, F-849): an account can be logged in    *)
+(* and trust the folder, and still lack a feature a main session needs,    *)
+(* which only the app can tell. Its answer per account (`check`) is ok,    *)
+(* no, or broken (it raised, passed its bound, or answered something       *)
+(* else), and it changes at any time (AppChecks). The Mover reads only ok  *)
+(* as a yes (Fit). It asks at a move's begin (Drain), before each stop     *)
+(* request (StopAsked, StopUnanswered, StopAskedAgain), and at a refresh's *)
+(* or a switch's begin (RefreshAsked, BeginLost), on its own account too.  *)
+(* A no before the stop ends the move `declined` (StopDeclined) or refuses *)
+(* the refresh (PickRefused): the session runs on, untouched               *)
+(* (NoStopOnUnfit, DeclinedRuns). Nothing after the stop asks it, not the  *)
+(* resume, the way back or Stranded, so the check never leaves a row down  *)
+(* (DownNotByCheck). A lost begin that lands late is not asked again: its  *)
+(* begin's deadline bounds that gap. Under BeginOnly a move asks at its    *)
+(* begin only; under SameAccountUnchecked a refresh on its own account     *)
+(* does not ask; under BrokenIsYes a broken answer is a yes; under         *)
+(* CheckAfterStop the resume and the way back ask it, as they ask          *)
+(* `usable:`.                                                              *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -343,6 +362,7 @@ CONSTANTS
     Unanswered,    \* the move's stop may answer unknown, its request maybe still queued (F-827)
     Stalls,        \* a start Sessions wrote may never come up: it stands at a dialog (F-829)
     LateRows,      \* Sessions writes a start's row though its caller gave up (before F-829)
+    Checks,        \* the app declares an account check, asked before each stop (F-849)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -394,7 +414,11 @@ Breaks == {
     "ExistsIsRefusal",   \* a refusal while the row starts is taken as the account's refusal
     "NoStartBound",      \* the move waits on a starting row with no bound
     "StartOverStanding", \* at the bound the Mover resumes at home over the start that stands
-    "StandsSilently"     \* a move that ends standing tells no one
+    "StandsSilently",    \* a move that ends standing tells no one
+    "BeginOnly",         \* a move asks the app's account check at its begin only, not at its stop
+    "SameAccountUnchecked", \* a refresh on its own account does not ask the account check
+    "BrokenIsYes",       \* a check that raised or passed its bound is read as a yes
+    "CheckAfterStop"     \* the resume and the way back ask the account check too
 }
 
 ASSUME Break \in Breaks
@@ -420,6 +444,7 @@ ASSUME Unanswered \in BOOLEAN /\ (Unanswered => ~Refresh)
 \* A start that stands, or whose row is written late, is a slow launch's (F-829).
 ASSUME Stalls \in BOOLEAN /\ (Stalls => Slow)
 ASSUME LateRows \in BOOLEAN /\ (LateRows => Slow)
+ASSUME Checks \in BOOLEAN
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -437,9 +462,11 @@ Limit == 2
 \* yet reported, the way back asked, and the session back on its old program.
 \* "standing" is a move whose resume's start never came up by the resume's bound: its act
 \* failed, naming the row's status and account, and the start stands, a person's (F-829).
+\* "declined" is a move the app's account check refused before its stop: its act failed, and
+\* the session runs on its own account (F-849).
 Phases == {"idle", "draining", "clear", "stopping", "ending", "moved",
            "stopped", "copying", "copied", "failed", "canceled",
-           "verifying", "returning", "reverted", "gaveup", "standing"}
+           "verifying", "returning", "reverted", "gaveup", "standing", "declined"}
 \* The rows: delegates' reports, messages, the limit's word to go on, and the Mover's own word.
 Ids == 1..(MaxDelegates + MaxMsgs + (IF Limited THEN 1 ELSE 0) + (IF Headless THEN 1 ELSE 0))
 Delegates == 1..MaxDelegates
@@ -488,6 +515,7 @@ VARIABLES
     waited,        \* the move's resume's deadline has passed (a field of the row)
     drainPast,     \* the drain's bound has passed (Endless; a field of the row)
     escalated,     \* the drain named its blocker to the agent and the operator (Endless)
+    check,         \* account -> the app's account check answers "ok", "no" or "broken" now
     \* the move's call (Calls)
     press,         \* the caller: "none", "waiting", "answered", "gaveup" (its bound passed)
     taken,         \* the Mover took the call and claimed its act
@@ -533,7 +561,7 @@ mover == <<transcript, phase, target, copied, resumedWith, record, readAt, ends,
 lvars == <<hitPid, word, ownWord>>
 
 \* What only the app, its check, its launch, the clock and the drain's escalation change.
-outer == <<flagged, untold, unlaunched, waited, drainPast, escalated>>
+outer == <<flagged, untold, unlaunched, waited, drainPast, escalated, check>>
 
 \* What only the move's call changes.
 cvars == <<press, taken, held, callerPid, act>>
@@ -615,6 +643,19 @@ Draining == phase \in {"draining", "clear", "stopping", "ending"} /\ Break # "No
 \* An account a start or a resume is refused on: its windows have no room, or the app flags it.
 Refused(a) == level[a] = Limit \/ a \in flagged
 
+\* The app's account check says ok for account a (F-849).
+CheckOk(a) == check[a] = "ok"
+
+\* The Mover reads the check as a yes: ok alone (under BrokenIsYes, broken too).
+Fit(a) == CheckOk(a) \/ (check[a] = "broken" /\ Break = "BrokenIsYes")
+
+\* The account a refresh goes to: its own, or a switch's other one.
+Aim == IF Switch THEN Other ELSE Home
+
+\* A refresh's begin reads the check yes on its target, its own account too (under
+\* SameAccountUnchecked a refresh on its own account asks nothing).
+RefreshFit == Fit(Aim) \/ (Break = "SameAccountUnchecked" /\ ~Switch)
+
 \* Sessions holds a start of the row (Slow): its row is not free, and the Mover asks nothing.
 Starting == record.status = "starting"
 
@@ -651,7 +692,7 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ wrong = {}
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
-    /\ drainPast = FALSE /\ escalated = FALSE
+    /\ drainPast = FALSE /\ escalated = FALSE /\ check = [a \in Accounts |-> "ok"]
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
@@ -776,11 +817,12 @@ Has(i) == \E k \in DOMAIN Read : Read[k] = i
 (* The move *)
 
 \* Drain: a press, or the session's account at 90 % (Fairness). With Calls, a press is a call
-\* the Mover took (Taken).
+\* the Mover took (Taken). The begin asks the app's account check on the target (F-849): a no
+\* there fails the act with nothing begun, as a refused pick does (left abstract: no drain).
 Drain ==
     /\ up /\ phase = "idle" /\ ~AtLimit /\ ~Refresh
     /\ ~Calls \/ taken \/ level[Here] >= DrainLevel
-    /\ \E a \in Accounts \ {Here} : level[a] = Ok /\ a \notin flagged /\ target' = a
+    /\ \E a \in Accounts \ {Here} : level[a] = Ok /\ a \notin flagged /\ Fit(a) /\ target' = a
     /\ phase' = "draining"
     /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, record, readAt, ends,
                    lost, turned, dvars>>
@@ -798,13 +840,26 @@ Cleared ==
     /\ UNCHANGED <<up, restarts, work, target, resumedWith, record, readAt, ends, lost, turned,
                    dvars>>
 
-\* Sessions' stop: the row says stopping first.
+\* Sessions' stop: the row says stopping first. The Mover asks the app's account check right
+\* before it (F-849): a drain may take long, and the app's answer may have changed since the
+\* begin. Under BeginOnly it does not.
 StopAsked ==
     /\ up /\ phase = "clear" /\ record.status = "running"
+    /\ Fit(target) \/ Break = "BeginOnly"
     /\ record' = [record EXCEPT !.status = "stopping"]
     /\ phase' = "stopping"
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, readAt, ends,
                    lost, turned, dvars>>
+
+\* F-849: the app's account check says no right before a stop request, the first or one asked
+\* again (Unanswered): the act fails, the move's phase is cleared, and the session runs on its
+\* own account, untouched. Under BeginOnly the move asks at its begin only and goes on.
+StopDeclined ==
+    /\ up /\ ~Refresh /\ ~Fit(target) /\ Break # "BeginOnly" /\ record.status = "running"
+    /\ phase = "clear" \/ (Unanswered /\ phase = "stopping")
+    /\ phase' = "declined"
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
+                   ends, lost, turned, dvars>>
 
 \* The idle read: the session file says idle, so the turn and every
 \* background command have ended (`shell` while one runs), and no row to the
@@ -868,7 +923,9 @@ Answer(a) == IF a \in untold THEN "unknown" ELSE IF a \in flagged THEN "refused"
 \* The move's resume reads the app's flag on its target first, at the resume and not only at
 \* the pick (F-210): a drain and its stop may take the move's whole timeout. Under PickOnly it
 \* is read at the pick alone. An unknown decides nothing: the Mover asks again.
-TargetTaken == Answer(target) = "ok" \/ Break = "PickOnly"
+TargetTaken ==
+    \/ Answer(target) = "ok" /\ ~(Break = "CheckAfterStop" /\ ~Fit(target))
+    \/ Break = "PickOnly"
 
 \* A refusal, or an unknown once the resume's deadline has passed (F-211): taken as a refusal.
 TakenAsRefused(a) == Answer(a) = "refused" \/ (Answer(a) = "unknown" /\ waited)
@@ -880,13 +937,18 @@ Launches == ~unlaunched
 
 \* The resume on account a is refused: by the check, or by its launch unknown past the same
 \* deadline (under FlagOnlyWait the launch's unknown has none).
-ResumeRefused(a) ==
+ResumeRefusedApart(a) ==
     \/ TakenAsRefused(a)
     \/ Answer(a) = "ok" /\ unlaunched /\ waited /\ Break # "FlagOnlyWait"
     \/ Answer(a) = "ok" /\ unanswered /\ waited
     \* Under ExistsIsRefusal, Sessions' `{:exists, "starting"}` is taken as the account's refusal
     \* (F-829): the move goes back, then leaves the row down, while its start may come up.
     \/ Starting /\ Break = "ExistsIsRefusal"
+
+\* Nothing after the stop asks the app's account check (F-849): the target's yes before the stop
+\* is final for the move, and the way back never asks. Under CheckAfterStop the resume and the
+\* way back ask it as they ask `usable:`, and a no refuses the resume.
+ResumeRefused(a) == ResumeRefusedApart(a) \/ (Break = "CheckAfterStop" /\ ~Fit(a))
 
 \* The first row due is marked by launch before the resume (Mailbox.launch),
 \* once the old process is gone: the row is free, no longer stopping.
@@ -944,7 +1006,7 @@ MoveBack ==
     /\ target' = Here /\ back' = TRUE /\ waited' = FALSE /\ unanswered' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, drainPast,
-                   escalated, cvars, told, sid, inflight, inflightTo, stuck, fvars>>
+                   escalated, check, cvars, told, sid, inflight, inflightTo, stuck, fvars>>
 
 \* A move ended with no process writes its row back resumable (F-692, the Mover's
 \* left_stopped/3): `stopped`, with its session id, on an account that has its transcript. Under
@@ -995,7 +1057,7 @@ ResumeWaitEnds ==
     /\ Break # "NoResumeWait"
     /\ waited' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched,
-                   drainPast, escalated, cvars, wvars, svars>>
+                   drainPast, escalated, check, cvars, wvars, svars>>
 
 -----------------------------------------------------------------------------
 (* A slow launch (Slow, F-687) *)
@@ -1265,7 +1327,7 @@ AppFlags ==
     /\ Flags
     /\ \E a \in Accounts : flagged' = IF a \in flagged THEN flagged \ {a} ELSE flagged \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited,
-                   drainPast, escalated, cvars, wvars, svars>>
+                   drainPast, escalated, check, cvars, wvars, svars>>
 
 \* The check cannot tell for an account (`claude auth status` cannot, say), or tells again, at
 \* any time; it may never tell again (F-211).
@@ -1273,7 +1335,7 @@ CheckUnsure ==
     /\ Unsure
     /\ \E a \in Accounts : untold' = IF a \in untold THEN untold \ {a} ELSE untold \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited,
-                   drainPast, escalated, cvars, wvars, svars>>
+                   drainPast, escalated, check, cvars, wvars, svars>>
 
 \* The resume's launch cannot answer yet (a part the app's launch needs has not started, Mailbox
 \* cannot mark, the own word cannot be stored), or answers again, at any time; it may never
@@ -1282,6 +1344,15 @@ LaunchUnsure ==
     /\ Unsure
     /\ unlaunched' = ~unlaunched
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited,
+                   drainPast, escalated, check, cvars, wvars, svars>>
+
+\* The app's account check answers ok, no, or broken for an account, at any time (F-849): the
+\* app's own sign changes, and a check may raise or pass its bound.
+AppChecks ==
+    /\ Checks
+    /\ \E a \in Accounts : \E v \in {"ok", "no", "broken"} \ {check[a]} :
+         check' = [check EXCEPT ![a] = v]
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
                    drainPast, escalated, cvars, wvars, svars>>
 
 -----------------------------------------------------------------------------
@@ -1301,7 +1372,7 @@ DrainBoundPasses ==
     /\ Endless /\ phase \in DrainPhases /\ ~drainPast /\ Break # "UnboundedDrain"
     /\ drainPast' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
-                   escalated, cvars, wvars, svars>>
+                   escalated, check, cvars, wvars, svars>>
 
 \* Past the bound with a blocker still there, the Mover escalates, once per move: the agent is
 \* told what holds the move and asked to end or detach it, and the operator's `drain_blocked`
@@ -1310,7 +1381,7 @@ Escalates ==
     /\ up /\ drainPast /\ ~escalated /\ phase \in DrainPhases /\ Blocked
     /\ escalated' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
-                   drainPast, cvars, wvars, svars>>
+                   drainPast, check, cvars, wvars, svars>>
 
 \* The operator cancels a move while it drains (the code allows it before the escalation too):
 \* the move ends refused, and the session runs on its own account. Not once the idle read is
@@ -1333,6 +1404,7 @@ U(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars>>
 \* queue. The Mover's phase says stopping all the same.
 StopUnanswered ==
     /\ Unanswered /\ up /\ phase = "clear" /\ record.status = "running"
+    /\ Fit(target) \/ Break = "BeginOnly"
     /\ phase' = "stopping"
     /\ queued' \in BOOLEAN
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
@@ -1352,6 +1424,7 @@ StopUnanswered ==
 StopAskedAgain ==
     /\ Unanswered /\ up /\ phase \in {"stopping", "ending"} /\ Current # 0
     /\ record.status = "running" \/ Break = "TermAgain"
+    /\ Fit(target) \/ Break = "BeginOnly"
     /\ record' = [record EXCEPT !.status = "stopping"]
     /\ twice' = (twice \/ \E p \in procs : p.ending)
     /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
@@ -1425,7 +1498,7 @@ GivesUp ==
 
 \* The move has ended, the session running on one account or left down: the Mover settles the
 \* act it claimed (F-685).
-MoveEnded == phase \in {"moved", "failed", "reverted", "gaveup", "standing"}
+MoveEnded == phase \in {"moved", "failed", "reverted", "gaveup", "standing", "declined"}
 
 ActSettles ==
     /\ up /\ act = "open" /\ MoveEnded
@@ -1475,10 +1548,12 @@ BoxCleared ==
 
 \* The queue calls the refresh (Handover.tla), a call of its own: same account, no pick, no
 \* copy, no drain; a switch's target is the other account, which its pick reads usable. With
-\* Calls it is the act the Mover claimed. Sessions' row says stopping.
+\* Calls it is the act the Mover claimed. Sessions' row says stopping. Its begin asks the app's
+\* account check on its target, its own account too: a restart there may lose the feature as
+\* well (F-849).
 RefreshAsked ==
     /\ Refresh /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
-    /\ Current # 0 /\ record.status = "running"
+    /\ Current # 0 /\ record.status = "running" /\ RefreshFit
     /\ target' = IF Switch THEN Other ELSE Home
     /\ target' \notin flagged
     /\ asked' = TRUE
@@ -1488,11 +1563,13 @@ RefreshAsked ==
                    lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, refused, box,
                    reasons, reported, verifyPast, copyTo, copyBack, begin, beginPast>>
 
-\* A switch's pick finds its target not usable (the app flags it, or it is not logged in): the
+\* A switch's pick finds its target not usable (the app flags it, or it is not logged in), or a
+\* refresh's begin finds the app's account check says no, on its own account too (F-849): the
 \* act is refused before its stop, and the session is not touched.
 PickRefused ==
-    /\ Switch /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
-    /\ Current # 0 /\ record.status = "running" /\ Other \in flagged
+    /\ Refresh /\ up /\ phase = "idle" /\ ~asked /\ (~Calls \/ taken)
+    /\ Current # 0 /\ record.status = "running"
+    /\ (Switch /\ Other \in flagged) \/ ~RefreshFit
     /\ asked' = TRUE /\ refused' = TRUE
     /\ act' = IF act = "open" THEN "unbegun" ELSE act
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
@@ -1685,11 +1762,13 @@ RefreshBack ==
     /\ ~\E i \in Ids : row[i].st = "sending"
     /\ \/ /\ Break # "NoWayBack" /\ Home \notin flagged
           /\ ~(OldGone /\ Break = "GoneLeavesDown")
+          /\ ~(Break = "CheckAfterStop" /\ ~Fit(Home))
           /\ RefreshProc(Home, BackProgram, "reverted")
           /\ back' = TRUE
           /\ UNCHANGED <<told, sid, reasons>>
        \/ /\ \/ BackRefusable \/ Home \in flagged \/ Break = "NoWayBack"
              \/ (OldGone /\ Break = "GoneLeavesDown")
+             \/ (Break = "CheckAfterStop" /\ ~Fit(Home))
           /\ phase' = "failed" /\ prog' = "old"
           /\ reasons' = reasons \cup (IF Break = "NoWayBack" THEN {} ELSE {"old"})
           /\ back' = (Break # "NoWayBack") /\ told' = TRUE /\ LeftResumable
@@ -1701,7 +1780,7 @@ RefreshBack ==
 \* stays open: the Mover does not settle it on that answer.
 BeginLost ==
     /\ LostBegin /\ up /\ phase = "idle" /\ ~asked /\ taken
-    /\ Current # 0 /\ record.status = "running" /\ (Switch => Other \notin flagged)
+    /\ Current # 0 /\ record.status = "running" /\ (Switch => Other \notin flagged) /\ RefreshFit
     /\ asked' = TRUE /\ begin' = "lost"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, prog,
                    refused, box, reasons, reported, verifyPast, copyTo, copyBack, beginPast>>
@@ -1785,9 +1864,9 @@ OldNext ==
 MoveNext ==
     \/ Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars, svars>>)
     \/ (Back /\ UNCHANGED <<outer, cvars, back, told, svars>>)
-    \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
+    \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext \/ AppChecks
     \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
-    \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled)
+    \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled) \/ Kept(StopDeclined)
 
 Next == H(MoveNext) \/ R(RefreshNext) \/ UnansweredNext
 
@@ -1801,7 +1880,10 @@ Next == H(MoveNext) \/ R(RefreshNext) \/ UnansweredNext
 Fairness ==
     /\ WF_vars(Kept(FrameworkStarts))
     /\ WF_vars(Kept(level[Here] >= DrainLevel /\ Drain))
-    /\ WF_vars(Kept(Cleared)) /\ WF_vars(Kept(StopAsked)) /\ WF_vars(Kept(IdleRead))
+    \* The stop's ask, or its check's no (F-849): one of them happens however the app's answer
+    \* changes.
+    /\ WF_vars(Kept(Cleared)) /\ WF_vars(Kept(StopAsked \/ StopDeclined))
+    /\ WF_vars(Kept(IdleRead))
     /\ WF_vars(Kept(Term))
     /\ WF_vars(Kept(Copied)) /\ WF_vars(Kept(Resumed))
     /\ WF_vars(H(MoveBack)) /\ WF_vars(H(Stranded))
@@ -1860,6 +1942,7 @@ TypeOK ==
     /\ hitPid \in 0..nextPid /\ word \in BOOLEAN /\ ownWord \in BOOLEAN
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
     /\ waited \in BOOLEAN /\ drainPast \in BOOLEAN /\ escalated \in BOOLEAN
+    /\ check \in [Accounts -> {"ok", "no", "broken"}]
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid
     /\ act \in {"none", "open", "settled", "unbegun"}
@@ -1908,8 +1991,9 @@ OnlyIntoEndedTurn == D!OnlyIntoEndedTurn
 \* after the move.
 DeliveredIsKept == \A i \in Ids : row[i].st = "delivered" => Has(i)
 
-\* A drained session moves, or with Unanswered its move gives up at its bound (F-827).
-DrainedParentMoves == phase = "draining" ~> phase \in {"moved", "gaveup"}
+\* A drained session moves, or with Unanswered its move gives up at its bound (F-827), or with
+\* Checks the app's account check declines it before its stop (F-849).
+DrainedParentMoves == phase = "draining" ~> phase \in {"moved", "gaveup", "declined"}
 
 \* A drain completes or escalates within its bound (F-690), even when a background command of
 \* the session never ends by itself. Under UnboundedDrain it waits on one with no word.
@@ -2127,5 +2211,27 @@ NoOwnTurnLost ==
     [][\A m \in {HomeOwn, TargetOwn} :
          (\E a \in Accounts : \E k \in DOMAIN transcript[a] : transcript[a][k] = m) =>
              \E a \in Accounts : \E k \in DOMAIN transcript'[a] : transcript'[a][k] = m]_vars
+
+\* F-849: no stop request goes out while the app's account check refuses its target at that
+\* step: a move's stop and each ask of it again, and a refresh's begin, on its own account too.
+\* A lost begin that lands late is not asked again: its begin's deadline bounds that gap. The
+\* answer may change right after the ask, so nothing here holds at the SIGTERM. Under
+\* BeginOnly, SameAccountUnchecked and BrokenIsYes a stop goes out on a no or a broken check.
+NoStopOnUnfit ==
+    [][(record.status = "running" /\ record'.status = "stopping" /\ begin = "none")
+         => CheckOk(target')]_vars
+
+\* F-849: a move the check declined before its stop leaves its session running on its own
+\* account, with no stop under way.
+DeclinedRuns == phase = "declined" => record.status = "running"
+
+\* F-849: the check never leaves a row down. A row goes down only where it did before: a move's
+\* resume refused by the app's flag, or an unknown past its deadline; a refresh's way back
+\* refused, or its old account flagged. Nothing after the stop asks the check, since a main that
+\* runs without a feature is better than one that does not run. Under CheckAfterStop the resume
+\* and the way back ask it, and a no there leaves the row down.
+DownNotByCheck ==
+    [][(phase # "failed" /\ phase' = "failed" /\ ~AtLimit)
+         => IF Refresh THEN BackRefusable \/ Home \in flagged ELSE ResumeRefusedApart(Here)]_vars
 
 =============================================================================

@@ -43,11 +43,14 @@
 (*   Mover    the refresh (Move.tla's Refresh), abstract here: its stop    *)
 (*            refused (a turn began, a draft, a row sending), or its new  *)
 (*            process up and then reporting what was wanted, or back on    *)
-(*            the old program (`back`) or left down (`failed`). Its begin *)
-(*            may be lost (LostBegin, Move.tla's BeginLost): the act stays *)
-(*            open with no move on the row, until the begin lands late or *)
-(*            the Mover's own sweep settles it as not begun. The queue    *)
-(*            never ends an act itself;                                   *)
+(*            the old program (`back`) or left down (`failed`), or refused *)
+(*            before its stop with the process untouched (`kept`: its     *)
+(*            pick, its target's trust, or the app's account check,       *)
+(*            F-849), a failure that holds the rest as any other. Its     *)
+(*            begin may be lost (LostBegin, Move.tla's BeginLost): the act *)
+(*            stays open with no move on the row, until the begin lands   *)
+(*            late or the Mover's own sweep settles it as not begun.      *)
+(*            The queue never ends an act itself;                         *)
 (*   the safe moment, abstract: per agent, its reads say safe now or not  *)
 (*            (`safe`), from cues: the session file idle, no open         *)
 (*            subagent, background command or tool call (`run_delegate`   *)
@@ -89,7 +92,8 @@ Breaks == {
     "PassStillHolds",   \* the order Begin keeps ignores `passed`: a pass frees no one
     "NoSweep",          \* an act whose begin was lost is settled by no one
     "DropRunning",      \* a dropped agent loses its row while its act runs
-    "RestartEndsAll"    \* one agent's new target judges every agent again and ends every hold
+    "RestartEndsAll",   \* one agent's new target judges every agent again and ends every hold
+    "KeptIsRefusal"     \* a failure before the stop is read as a refused stop: judged again
 }
 
 \* A list is a set in numeric order, since a .cfg holds no sequence. The code keeps the order
@@ -131,7 +135,7 @@ VARIABLES
                \*          (dropped: no row)
     act,       \* agent -> its refresh: "none", "open", "lost" (its begin answered unknown),
                \*          "up" (new process up, not reported), "moved" (reported its target),
-               \*          "back" (the way back), "failed"
+               \*          "back" (the way back), "failed", "kept" (refused before its stop)
     actOn,     \* agent -> the target its act is on, or 0
     claims,    \* agent -> acts claimed for its attempt now (Acts' key: agent, target, attempt)
     asked,     \* agent -> the queue read the answer of its ask (its memory)
@@ -271,11 +275,14 @@ Reported(a) ==
                    pvars>>
 
 \* The new start failed, died, reported another or nothing by its deadline: back on the old
-\* program, or left down.
+\* program, or left down. Or, before its stop, the act was refused and the process never
+\* touched (`kept`, F-849): its pick, its target's trust, or the app's account check said no,
+\* and its facts stay as they were.
 Fails(a) ==
     /\ act[a] \in {"open", "up"}
     /\ \/ act' = [act EXCEPT ![a] = "back"] /\ runs' = [runs EXCEPT ![a] = 0]
        \/ act' = [act EXCEPT ![a] = "failed"] /\ runs' = [runs EXCEPT ![a] = Unread]
+       \/ act[a] = "open" /\ act' = [act EXCEPT ![a] = "kept"] /\ UNCHANGED runs
     /\ UNCHANGED <<cvars, st, actOn, claims, asked, safe, refusals, held, restarts, outside,
                    pvars>>
 
@@ -293,7 +300,8 @@ Done(a) ==
 \* counted done may fail later). A passed agent that fails again is a new failure: it holds
 \* again and is no longer passed. One on an old target, or of a dropped agent, holds nothing.
 Failed(a) ==
-    /\ st[a] \in {"handing_over", "done"} /\ act[a] \in {"back", "failed"}
+    /\ st[a] \in {"handing_over", "done"} /\ act[a] \in {"back", "failed", "kept"}
+    /\ ~(act[a] = "kept" /\ Break = "KeptIsRefusal")
     /\ CASE a \notin named ->
               /\ st' = [st EXCEPT ![a] = "gone"]
               /\ UNCHANGED <<held, passed>>
@@ -305,6 +313,16 @@ Failed(a) ==
               /\ UNCHANGED <<held, passed>>
     /\ UNCHANGED <<cvars, act, actOn, claims, asked, safe, refusals, runs, restarts, outside,
                    retries, fresh>>
+
+\* KeptIsRefusal: the queue reads a failure before the stop as a refused stop, so the agent is
+\* judged again and begins again into the same refusal, and nothing holds the rest. The code
+\* reads it as a failure, `outcome: :kept` (`Handover.outcome/1`).
+KeptAgain(a) ==
+    /\ Break = "KeptIsRefusal" /\ st[a] = "handing_over" /\ act[a] = "kept"
+    /\ act' = [act EXCEPT ![a] = "none"]
+    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(runs[a], target[a]))]
+    /\ safe' = [safe EXCEPT ![a] = FALSE]
+    /\ UNCHANGED <<cvars, actOn, claims, asked, refusals, held, runs, restarts, outside, pvars>>
 
 \* A person retries a failed agent (`Handover.retry/3`): it is judged again by its facts, its
 \* hold and its pass end, so it stands before the others again, and its next Begin is a new
@@ -376,7 +394,7 @@ Next ==
     \/ \E a \in Agents :
          \/ Cue(a) \/ Begin(a) \/ Ask(a) \/ Refused(a) \/ Up(a) \/ Reported(a) \/ Fails(a)
          \/ Lost(a) \/ Lands(a) \/ Swept(a)
-         \/ Done(a) \/ Failed(a) \/ Retry(a) \/ Pass(a) \/ Outside(a)
+         \/ Done(a) \/ Failed(a) \/ Retry(a) \/ Pass(a) \/ Outside(a) \/ KeptAgain(a)
 
 \* Checked where each agent's safe moment comes back (a main always busy stays waiting, as it
 \* should); the queue asks and reads, and the Mover settles its acts. A person's retry and pass,
@@ -397,7 +415,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ target \in [Agents -> Targets] /\ named \subseteq Agents
     /\ st \in [Agents -> {"current", "waiting", "handing_over", "done", "failed", "gone"}]
-    /\ act \in [Agents -> {"none", "open", "lost", "up", "moved", "back", "failed"}]
+    /\ act \in [Agents -> {"none", "open", "lost", "up", "moved", "back", "failed", "kept"}]
     /\ actOn \in [Agents -> {0} \cup Targets]
     /\ claims \in [Agents -> 0..2] /\ asked \in [Agents -> BOOLEAN]
     /\ safe \in [Agents -> BOOLEAN]
@@ -443,6 +461,16 @@ OrderKept == [][\A a \in Agents : Begins(a) => \A b \in Before(a) : Settled(b)]_
 
 \* A failure holds the rest: nothing begins until a person released it.
 FailureHolds == [][\A a \in Agents : Begins(a) => held = {}]_vars
+
+\* A failure before the stop (F-849: a refused pick, trust or account check) fails the agent and
+\* holds the rest, as any failure on its target does: the queue neither begins it again into
+\* the same refusal nor goes on to the next agent, until a person retries or passes it. Under
+\* KeptIsRefusal it is judged again.
+KeptHolds ==
+    [][\A a \in Agents :
+         (/\ st[a] = "handing_over" /\ act[a] = "kept" /\ st'[a] # "handing_over"
+          /\ a \in named /\ actOn[a] = target[a])
+             => (st'[a] = "failed" /\ a \in held')]_vars
 
 \* A restart never releases, tries again or unpasses an agent whose own target stays; a new
 \* target ends that agent's pass. Each agent named after it, on its own.
