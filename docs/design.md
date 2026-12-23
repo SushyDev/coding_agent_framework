@@ -5900,7 +5900,13 @@ budget (F-839, `finished_budget:`, 2.5 s by default): the rows left once it is s
 in that settle, a timer brings the next settle 1 s later, and the walk takes the finished rows
 last, the longest unread first. A row whose session had an event since its last read is read
 within its whole row budget. A read that runs out is logged by its name with the time it was given
-(F-636), so the log says which read held a step. The idle pass after the walk, which reads each running row for an
+(F-636), so the log says which read held a step. Every other call of the step is bounded too
+(F-842): a seat's request, an agent row's end and an end's claim by what its reads left, and
+the calls that hand on what it read (a reply, a report, a turn's notice) by a reserve of their
+own per step (`tell_reserve:`, 2 s by default), the first that runs out ending the telling of
+that step. A call not made or not answered moves nothing on, and a timer brings it again: the
+settle's 1 s one, or for an end's claim its own retry. A step past its budget logs each call's time and the rest it spent unbounded. The
+idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As
 the walk does, it reads each row again at its step and skips one no longer running, so a stop
