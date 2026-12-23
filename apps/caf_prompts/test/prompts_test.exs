@@ -1614,8 +1614,9 @@ defmodule CodingAgentFramework.PromptsTest do
 
   describe "a busy store (F-469)" do
     # Another connection holds the file's write lock past `Store.busy_bound/0`. The inbox writes
-    # only through `Acts`, whose call answers `{:unknown, :store_busy}`: the read lists the
-    # prompt, leaves its open fact unwritten, and the next read writes it.
+    # only through `Acts`, whose claim answers `{:unknown, :store_busy}`: the read lists the
+    # prompt, leaves its open fact unwritten, and the next read writes it. An answer's claim is
+    # read back and not there, so the answer says nothing was taken (F-828).
     test "a read under a held lock lives on, and the next read writes the open fact", ctx do
       q = %{
         "header" => "Base",
@@ -1642,7 +1643,7 @@ defmodule CodingAgentFramework.PromptsTest do
       answer = [%{"labels" => ["Rebase"], "text" => ""}]
 
       assert Prompts.answer(pid, "ask:#{id}", answer, "sam", timeout: 10_000) ==
-               {:unknown, :store_busy}
+               {:refused, {:not_taken, :claim}}
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Prompts.cue(pid, cue)
@@ -1711,7 +1712,8 @@ defmodule CodingAgentFramework.PromptsTest do
   # nothing and marks nothing, so the prompt stays open, and the next answer is pressed.
   test "a press never asked for leaves the prompt open, and the next press goes through", ctx do
     id = trust_prompt(ctx)
-    late = System.os_time(:millisecond) - 1
+    # `Sessions` judges the deadline by its own clock, which the setup holds still.
+    late = Agent.get(ctx.clock, & &1) - 1
     opts = [by: "sam", press: @press, caller_deadline: late]
 
     assert {:refused, :caller_gone} =
