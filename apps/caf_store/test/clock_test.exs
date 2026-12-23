@@ -12,7 +12,53 @@ defmodule CodingAgentFramework.Store.ClockTest do
 
   defp open(path \\ path()) do
     {:ok, db} = Store.open(path, @schema <> Clock.schema())
+    :ok = Clock.ensure(db)
     db
+  end
+
+  # The file's write lock, from another connection. A connection that closes holds the lock
+  # for a moment too (F-327), so the hold waits that out, to a bound.
+  defp hold(path) do
+    hold = fn ->
+      case Store.hold(path) do
+        {:ok, _} = ok -> ok
+        other -> {:not_yet, other}
+      end
+    end
+
+    {:ok, held} = TestHost.await(hold, TestHost.scaled(10_000))
+    held
+  end
+
+  test "with the clock row there, ensure answers while another connection holds the lock" do
+    path = path()
+    db = open(path)
+    put(db, 1, "x")
+    held = hold(path)
+
+    try do
+      assert Clock.ensure(db) == :ok
+      assert Clock.clock(db).version == 1
+    after
+      Store.let_go(held)
+    end
+  end
+
+  test "before ensure, the clock and a stamp raise, and the stamp's transaction rolls back" do
+    {:ok, db} = Store.open(path(), @schema <> Clock.schema())
+
+    assert_raise ArgumentError, ~r/call ensure\/1 first/, fn -> Clock.clock(db) end
+
+    assert_raise ArgumentError, ~r/call ensure\/1 first/, fn ->
+      Store.transaction(db, fn ->
+        Store.insert(db, "t", id: 1, a: "x")
+        Clock.stamp(db, "t", id: 1)
+      end)
+    end
+
+    assert Store.query(db, "SELECT id FROM t", []) == []
+    assert Clock.ensure(db) == :ok
+    assert Clock.clock(db).version == 0
   end
 
   defp put(db, id, a) do

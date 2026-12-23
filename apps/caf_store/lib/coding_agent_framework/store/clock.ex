@@ -5,8 +5,8 @@ defmodule CodingAgentFramework.Store.Clock do
   table's floor, the newest version pruned.
 
   A pure module: it starts no process. A part that writes fed rows adds `schema/0` to its own
-  schema. Then, inside its own `Store.transaction/3`, it calls `stamp/3` after it writes a row
-  and `gone/3` after it deletes one. Every writer of the file shares the one clock row. SQLite
+  schema and calls `ensure/1` after its open. Then, inside its own `Store.transaction/3`, it
+  calls `stamp/3` after it writes a row and `gone/3` after it deletes one. Every writer of the file shares the one clock row. SQLite
   lets one transaction write a file at a time, so the shared row adds no wait. A call outside a
   transaction is a bug and raises, since its version could be seen apart from its change.
 
@@ -17,6 +17,8 @@ defmodule CodingAgentFramework.Store.Clock do
       iex> alias CodingAgentFramework.Store.Clock
       iex> schema = "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, version INTEGER);"
       iex> {:ok, db} = Store.open(path, schema <> Clock.schema())
+      iex> Clock.ensure(db)
+      :ok
       iex> Store.transaction(db, fn ->
       ...>   Store.insert(db, "t", [id: 1])
       ...>   Clock.stamp(db, "t", id: 1)
@@ -40,7 +42,6 @@ defmodule CodingAgentFramework.Store.Clock do
     version INTEGER NOT NULL,
     born TEXT NOT NULL
   );
-  INSERT OR IGNORE INTO feed_clock (one, version, born) VALUES (1, 0, lower(hex(randomblob(16))));
   CREATE TABLE IF NOT EXISTS feed_gone (
     tbl TEXT NOT NULL,
     key TEXT NOT NULL,
@@ -55,20 +56,48 @@ defmodule CodingAgentFramework.Store.Clock do
   @type version :: non_neg_integer
 
   @doc """
-  The statements that make the clock, the tombstones and the floors, for a part's schema. The
-  clock row is made once, at version 0 with a new `born`; opening the file again keeps it.
+  The statements that make the tables of the clock, the tombstones and the floors, for a
+  part's schema. They write no row, so an open of an up-to-date file takes no write lock here.
   """
   @spec schema() :: String.t()
   def schema, do: @schema
 
   @doc """
-  The file's clock now: its version and its `born`.
+  Makes the clock row, at version 0 with a new `born`, when the file has none, and answers
+  `:ok`. A part calls it after its open. It reads first and writes only when the row is
+  absent, so on a file that has its clock it takes no write lock, and answers while another
+  connection holds that lock. Two parts that make the row at once make one, since the write
+  is `INSERT OR IGNORE`. Raises `Store.Busy` only when it must write and the lock stays held.
+  """
+  @spec ensure(Store.db()) :: :ok
+  def ensure(db) do
+    if read(db) == [] do
+      Store.query(
+        db,
+        "INSERT OR IGNORE INTO feed_clock (one, version, born) " <>
+          "VALUES (1, 0, lower(hex(randomblob(16))))",
+        []
+      )
+    end
+
+    :ok
+  end
+
+  @doc """
+  The file's clock now: its version and its `born`. Before `ensure/1` has made the row it
+  raises `ArgumentError`, and so do `stamp/3` and `gone/3`, which rolls their transaction back.
   """
   @spec clock(Store.db()) :: %{version: version, born: String.t()}
   def clock(db) do
-    [[version, born]] = Store.query(db, "SELECT version, born FROM feed_clock WHERE one = 1", [])
-    %{version: version, born: born}
+    case read(db) do
+      [[version, born]] -> %{version: version, born: born}
+      [] -> no_clock!()
+    end
   end
+
+  defp read(db), do: Store.query(db, "SELECT version, born FROM feed_clock WHERE one = 1", [])
+
+  defp no_clock!, do: raise(ArgumentError, "the file has no feed clock: call ensure/1 first")
 
   @doc """
   Bumps the clock and stamps the new version in the `version` column of the row of `table`
@@ -139,10 +168,10 @@ defmodule CodingAgentFramework.Store.Clock do
   defp bump!(db) do
     in_transaction!(db)
 
-    [[version]] =
-      Store.query(db, "UPDATE feed_clock SET version = version + 1 RETURNING version", [])
-
-    version
+    case Store.query(db, "UPDATE feed_clock SET version = version + 1 RETURNING version", []) do
+      [[version]] -> version
+      [] -> no_clock!()
+    end
   end
 
   defp in_transaction!(db) do
