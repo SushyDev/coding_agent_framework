@@ -3536,7 +3536,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     standin = start_supervised!({__MODULE__.BudgetTranscripts, self()})
 
     {{first, second}, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      own_log(fn ->
         restart(ctx, transcripts: standin, row_budget: 1_000)
         assert_receive {:read, first, ^standin}, @hold
         assert_receive {:read, second, ^standin}, @hold
@@ -3545,6 +3545,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert ["sid-" <> held, "sid-" <> next] = [first, second]
     assert Enum.sort([held, next]) == names
+    log = own(log, current(ctx))
     assert [_] = Regex.scan(~r/\(#{held}\) took \d+ ms of its 1000 ms budget/, log)
     # F-636: the read that held it is named, with the time it was given.
     assert log =~ ~r/its read transcript_read ran out of the \d+ ms it was given/
@@ -3569,7 +3570,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     standin = start_supervised!({__MODULE__.SilentTranscripts, self()})
 
     {{reads, stopped}, log} =
-      ExUnit.CaptureLog.with_log(fn ->
+      own_log(fn ->
         delegates = restart(ctx, transcripts: standin, row_budget: 2_000, finished_budget: 500)
 
         reads =
@@ -3598,6 +3599,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, :stopped} = stopped
 
     # Every read was cut at the shared budget, not at a row's.
+    log = own(log, current(ctx))
     given = for [_, ms] <- Regex.scan(~r/ran out of the (\d+) ms it was given/, log), do: ms
     assert given != []
     assert Enum.all?(given, &(String.to_integer(&1) <= 500))
@@ -4220,6 +4222,16 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert_receive {:start_held, "app-unit-one"}, 10_000
     assert session_row(ctx, "app-unit-one") == nil
     {standin, first}
+  end
+
+  # The capture holds every process's lines, and the other files' tests run a `Delegates` of
+  # their own at the same time, so a test that counts lines or refuses one reads only its own's.
+  defp own_log(fun),
+    do: ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fun)
+
+  defp own(log, delegates) do
+    from = "pid=#{:erlang.pid_to_list(delegates)} "
+    log |> String.split("\n") |> Enum.filter(&(&1 =~ from)) |> Enum.join("\n")
   end
 
   defp restart(ctx, more \\ []) do
