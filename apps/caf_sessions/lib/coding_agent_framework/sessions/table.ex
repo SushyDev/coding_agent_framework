@@ -299,7 +299,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :unreadable,
                :logged_out,
                :released_at,
-               :move_waits
+               :move_waits,
+               :mcp
              ])
 
       Store.transaction(db, fn ->
