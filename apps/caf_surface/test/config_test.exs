@@ -869,6 +869,15 @@ defmodule CodingAgentFramework.ConfigTest do
     assert new(agents: false, sync_bound: bound) == {:refused, {:bad, :sync_bound}}
   end
 
+  test "tidy: an optional retry, in ms, for a pass put off (F-809)" do
+    assert {:ok, %Config{tidy: %{retry: 5_000}}} = new(tidy: %{at: :ends, cap: 20, retry: 5_000})
+    assert {:ok, %Config{tidy: tidy}} = new(tidy: %{at: :ends, cap: 20})
+    refute Map.has_key?(tidy, :retry)
+
+    for bad <- [0, -1, 1.5, "60000"],
+        do: assert(new(tidy: %{at: :ends, cap: 20, retry: bad}) == {:refused, {:bad, :tidy}})
+  end
+
   test "viewer: one size for every viewer, {200, 50} by default" do
     assert {:ok, %Config{viewer: {120, 40}}} = new(viewer: {120, 40})
     assert {:ok, %Config{viewer: {200, 50}}} = new([])

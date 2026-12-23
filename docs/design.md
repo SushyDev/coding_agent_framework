@@ -5134,7 +5134,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   config says `tidy: %{at: :ends}`, and the operator asks one, dry by default, by
   `CodingAgentFramework.tidy_worktrees/2` or the `tidy_worktrees` tool. While a heavy run
   holds its lease (`Scheduler.Table.unreleased/1`) the pass is refused, and so is each
-  removal. The branch is never deleted.
+  removal. The branch is never deleted. With `:ends`, an end is owed until a full pass that
+  started after it answers, ok or failed another way (F-809, `TidyOwed.tla`). A pass refused
+  for the lease, or met by a busy store, keeps its cursor and is put off on one timer (`retry`,
+  60 s by default). An end during a pass runs one more pass at once after it. A restart of
+  `Sessions` loses an owed pass, since nothing is written.
 - **Unit git** (F-696, `UnitPush.tla`, `CodingAgentFramework.UnitGit`). An agent's git acts
   on its own unit go through the `unit_git` tool, not a raw shell command, which the safety
   check cannot tell from an act on trunk. The branch and the tree come from the caller's
