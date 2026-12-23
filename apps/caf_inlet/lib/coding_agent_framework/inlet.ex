@@ -379,6 +379,10 @@ defmodule CodingAgentFramework.Inlet do
   that names another server; unknown as `reload_plugins/3` is otherwise. Never typed again
   here.
 
+  Option `calls:`, a function read in the same step just before the keys, after the turn and
+  the empty box: anything but `:ok` is answered as it is, with nothing typed. `MCP` gives one
+  for `caf`, whose reconnect would cut the calls open on it (F-781d).
+
       iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
       iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
       iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
@@ -389,7 +393,8 @@ defmodule CodingAgentFramework.Inlet do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def reconnect_mcp(inlet, session, server, opts) do
     release = Keyword.fetch!(opts, :release)
-    request = {:reconnect, session, server, {release, Keyword.fetch!(opts, :turn)}}
+    checks = {release, Keyword.fetch!(opts, :turn), Keyword.get(opts, :calls)}
+    request = {:reconnect, session, server, checks}
 
     with :ok <- check_server(server),
          {:ok, before} <- typed_reconnect(inlet, request, server, opts),
@@ -598,13 +603,17 @@ defmodule CodingAgentFramework.Inlet do
 
   # `reader` is what tells the command's result line (`read_result/5`), or nil for a command
   # whose caller reads it back.
-  defp typed_command(session, text, {release, turn}, see, tmux, reader) do
+  defp typed_command(session, text, {release, turn}, see, tmux, reader),
+    do: typed_command(session, text, {release, turn, nil}, see, tmux, reader)
+
+  defp typed_command(session, text, {release, turn, calls}, see, tmux, reader) do
     with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
          :ok <- turn(turn),
          {:ok, width} <- empty_box(tmux, pane, session, release),
          :ok <- fits(text, width),
          {:ok, before} <- above(reader, tmux, pane, session, release),
+         :ok <- if(calls, do: calls.(), else: :ok),
          {:ok, :sent} <- Tmux.write(tmux, pane, session, {:text, text}),
          :seen <- seen(tmux, pane, session, release, text, now() + see),
          {:ok, :sent} <- enter(tmux, pane, session) do

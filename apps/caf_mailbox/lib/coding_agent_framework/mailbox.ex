@@ -952,7 +952,7 @@ defmodule CodingAgentFramework.Mailbox do
       #=> {:ok, %{done: :reconnected, server: "docs"}}
   """
   def reconnect_mcp(mailbox, name, server, opts \\ []) do
-    own = Keyword.take(opts, [:result])
+    own = Keyword.take(opts, [:result, :calls])
     write = fn inlet, session, o -> Inlet.reconnect_mcp(inlet, session, server, o ++ own) end
 
     # A bad name is refused before this process's step, so it passes no waiter.

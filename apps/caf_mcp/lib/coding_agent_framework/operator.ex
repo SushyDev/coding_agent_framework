@@ -164,9 +164,12 @@ defmodule CodingAgentFramework.Operator do
   and as `reload_plugins/2` is otherwise. Unknown `{:line, line}` for a result line this
   release's wording does not know.
 
-  `caf`, the framework's own server, is refused `{:own_server, "caf"}`, with nothing typed and
-  no act: its reconnect would cut every call the agent has open on it, and most of those
-  answers would be lost, while the check of open calls is not built yet.
+  `caf`, the framework's own server, is refused `{:open_calls, [tool]}` while the agent has a
+  call open on it, read where the keys would go, with nothing typed: its reconnect would cut
+  them, and most of those answers would be lost. Only a call whose request process is alive
+  counts, so a call that raised or whose process was killed never holds a reconnect back. The
+  operator's own call counts when it is that agent's. The window between the check and the
+  Enter is one step of the `Inlet`; a call opened in it is cut.
 
       Operator.reconnect_mcp(mcp, "app-main", "docs")
       #=> {:ok, %{done: :reconnected, server: "docs", act: 12}}

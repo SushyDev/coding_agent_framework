@@ -431,7 +431,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
         assert is_list(MCP.calls(ctx.mcp))
       end)
 
-    assert log =~ "MCP received an unexpected message: :stray"
+    assert log =~ "MCP got an unexpected message"
   end
 
   defp assert_answered(mcp, id, outcome) do

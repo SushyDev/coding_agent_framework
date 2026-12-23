@@ -67,6 +67,26 @@
 (* been drawn long before. With InForce, Claude Code also draws at that     *)
 (* interval when nothing changed (Draw with `line = live`).                *)
 (*                                                                         *)
+(* The reconnect (F-781): the operator's `/mcp reconnect <server>` goes as *)
+(* the reload goes, by the same actions, and the reload's properties are   *)
+(* its own: measured on 2.1.354, it is a local command that runs no turn.  *)
+(* With Reconnect it is a reconnect of `caf`, the framework's own server,  *)
+(* whose Enter cuts every call the session has open on that connection:    *)
+(* the client tells the model the call may have run, and the call's answer *)
+(* is lost while its work goes on. So it is refused `open_calls` while one *)
+(* is open, read in the Inlet's step with the turn (ReconnectRefused). A   *)
+(* call may open at any time, a background agent's in an idle turn too,    *)
+(* so a call that opens between the reconnect's keys and its Enter is cut: *)
+(* the check promises only that no call open when it read them is cut      *)
+(* (CheckedNotCut), not that none is. A call is open until its answer is   *)
+(* written to the agent's connection (the write returned, was refused or   *)
+(* raised), and only while its request process is alive in this life of    *)
+(* the node: one whose process is gone, by a crash or a restart, leaves    *)
+(* `open` as an answered one does (CallAnswered), so a row left `called`   *)
+(* never refuses a reconnect.                                              *)
+(* Models Mailbox.reconnect_mcp/4 and Inlet.reconnect_mcp/4 as the reload, *)
+(* and MCP's act `reconnect_mcp` with the open calls it reads.             *)
+(*                                                                         *)
 (* Left abstract: time (the reload's bound is a step it may take while it  *)
 (* waits); the screen, but for what the keys put in the box; the result    *)
 (* line (F-233); restarts (Delivery.tla); rows too long to type (F-240).   *)
@@ -93,6 +113,8 @@ CONSTANTS
     MaxOwn,      \* a person's own switches, typed in the session
     Values,      \* the models (or levels) a session may run at
     InForce,     \* TRUE: the refresh interval, and the switch to the value in force
+    Calls,       \* the session's calls on caf's connection, by id
+    Reconnect,   \* TRUE: the operator's act is the reconnect of caf, not the reload
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -104,13 +126,14 @@ Breaks == {
     "TypeInTurn",     \* the switch is typed without waiting for the turn's end
     "RowBeforeReadBack", \* the row moves at the switch's Enter, with no read-back
     "OldDraw",        \* the read-back takes a read after the Enter of a draw before it
-    "StaleInForce"    \* the value in force answers from a reading older than the bound
+    "StaleInForce",   \* the value in force answers from a reading older than the bound
+    "NoCallCheck"     \* the reconnect of caf is typed with a call open on its connection
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxPrompts \in Nat /\ MaxReloads \in Nat
 ASSUME MaxSwitches \in Nat /\ MaxOwn \in Nat /\ Values # {}
-ASSUME InForce \in BOOLEAN
+ASSUME InForce \in BOOLEAN /\ Reconnect \in BOOLEAN
 
 Rows == {"none", "queued", "sending", "delivered"}
 Reloads == {"none", "waiting", "typing", "ok", "refused", "unknown"}
@@ -146,13 +169,18 @@ VARIABLES
     lineFresh,\* the status line's last draw came within the bound
     seenFresh,\* the Registry's last read found such a draw
     recent,   \* ghost: the values the session ran at within the bound
-    badForce  \* ghost: the value in force answered a value not in `recent`
+    badForce, \* ghost: the value in force answered a value not in `recent`
+    open,     \* caf: the session's calls on its connection, answer not yet written
+    made,     \* the calls made so far
+    atCheck,  \* ghost: the calls open when the reconnect's check read them
+    cut       \* ghost: the calls a reconnect's Enter cut
 
 forceVars == <<lineFresh, seenFresh, recent, badForce>>
 switchVars == <<live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
                 rowVal, ranAt, badRow, forceVars>>
+callVars == <<open, made, atCheck, cut>>
 vars == <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-          switchVars>>
+          switchVars, callVars>>
 
 Open == {m \in Msgs : row[m] \in {"queued", "sending"}}
 
@@ -340,6 +368,47 @@ ReloadBound ==
                    switchVars>>
 
 -----------------------------------------------------------------------------
+(* The reconnect of caf, and the calls on its connection *)
+
+\* A call opens, at any time: a background agent's runs in an idle turn.
+CallOpens(c) ==
+    /\ c \in Calls \ made
+    /\ made' = made \cup {c} /\ open' = open \cup {c}
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   switchVars, atCheck, cut>>
+
+\* A call's answer is written to the agent's connection (its write returned,
+\* refused or raised), or its request process is gone.
+CallAnswered(c) ==
+    /\ c \in open
+    /\ open' = open \ {c}
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   switchVars, made, atCheck, cut>>
+
+\* The keys, as the reload's; a reconnect of caf only with no call open,
+\* read in the same step of the Inlet. Under NoCallCheck it is not read.
+ActKeys ==
+    /\ ReloadKeys
+    /\ ~Reconnect \/ open = {} \/ Break = "NoCallCheck"
+    /\ atCheck' = IF Reconnect THEN open ELSE atCheck
+    /\ UNCHANGED <<open, made, cut>>
+
+\* The Enter, as the reload's; a reconnect of caf cuts every call open.
+ActEnter ==
+    /\ ReloadEnter
+    /\ IF Reconnect THEN cut' = cut \cup open /\ open' = {} ELSE UNCHANGED <<cut, open>>
+    /\ UNCHANGED <<made, atCheck>>
+
+\* Where the keys would go, a call is open: refused `open_calls`, nothing typed.
+ReconnectRefused ==
+    /\ Reconnect /\ Break # "NoCallCheck"
+    /\ reload = "waiting" /\ turn = "idle" /\ inlet = {} /\ box = "" /\ waiter = "none"
+    /\ open # {}
+    /\ reload' = "refused"
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reloads, prompts, passedDue, wrong,
+                   switchVars, callVars>>
+
+-----------------------------------------------------------------------------
 (* The switch *)
 
 \* The operator asks for value v. Mailbox's checks (a word, a level of
@@ -457,22 +526,34 @@ Init ==
     /\ lineFresh = InForce /\ seenFresh = InForce /\ badForce = FALSE
     \* Without InForce the ghost stays empty, so it splits no state.
     /\ recent = IF InForce THEN {live} ELSE {}
+    /\ open = {} /\ made = {} /\ atCheck = {} /\ cut = {}
 
-Next ==
+\* The steps before the reconnect, which leave the calls as they are.
+Before ==
     \/ \E m \in Msgs : Due(m) \/ Hand(m) \/ Wakes(m) \/ TypedKeys(m) \/ TypedEnter(m)
     \/ TurnEnds \/ Prompt \/ WaiterExpires \/ Draw \/ Read \/ \E v \in Values : Own(v)
-    \/ Asks \/ ReloadKeys \/ ReloadEnter \/ ReloadBound
+    \/ Asks \/ ReloadBound
     \/ \E v \in Values : SwitchAsks(v) \/ SwitchInForce(v)
     \/ Age
     \/ SwitchPass \/ SwitchKeys \/ SwitchEnter \/ Confirm \/ SwitchBusy \/ ReadBound
 
+Next ==
+    \/ Before /\ UNCHANGED callVars
+    \/ ActKeys \/ ActEnter \/ ReconnectRefused
+    \/ \E c \in Calls : CallOpens(c) \/ CallAnswered(c)
+
+\* A step of Before's as Next takes it, the calls left as they are: a fairness condition names
+\* every variable a step leaves unchanged, or TLC cannot check it.
+Kept(A) == A /\ UNCHANGED callVars
+
 Fairness ==
-    /\ \A m \in Msgs : /\ WF_vars(Hand(m)) /\ WF_vars(Wakes(m))
-                       /\ WF_vars(TypedKeys(m)) /\ WF_vars(TypedEnter(m))
-    /\ WF_vars(TurnEnds) /\ WF_vars(Draw) /\ WF_vars(Read)
-    /\ WF_vars(ReloadKeys) /\ WF_vars(ReloadEnter) /\ WF_vars(ReloadBound)
-    /\ WF_vars(SwitchPass) /\ WF_vars(SwitchKeys) /\ WF_vars(SwitchEnter)
-    /\ WF_vars(Confirm) /\ WF_vars(SwitchBusy) /\ WF_vars(ReadBound)
+    /\ \A m \in Msgs : /\ WF_vars(Kept(Hand(m))) /\ WF_vars(Kept(Wakes(m)))
+                       /\ WF_vars(Kept(TypedKeys(m))) /\ WF_vars(Kept(TypedEnter(m)))
+    /\ WF_vars(Kept(TurnEnds)) /\ WF_vars(Kept(Draw)) /\ WF_vars(Kept(Read))
+    /\ WF_vars(ActKeys) /\ WF_vars(ActEnter) /\ WF_vars(Kept(ReloadBound))
+    /\ WF_vars(ReconnectRefused)
+    /\ WF_vars(Kept(SwitchPass)) /\ WF_vars(Kept(SwitchKeys)) /\ WF_vars(Kept(SwitchEnter))
+    /\ WF_vars(Kept(Confirm)) /\ WF_vars(Kept(SwitchBusy)) /\ WF_vars(Kept(ReadBound))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -494,6 +575,7 @@ TypeOK ==
     /\ switches \in 0..MaxSwitches /\ owns \in 0..MaxOwn
     /\ {drawn, fresh, afterRead, badRow} \subseteq BOOLEAN
     /\ {lineFresh, seenFresh, badForce} \subseteq BOOLEAN /\ recent \subseteq Values
+    /\ open \subseteq made /\ made \subseteq Calls /\ atCheck \subseteq Calls /\ cut \subseteq Calls
 
 \* Every write's Enter, a typed row's, the reload's and the switch's, goes
 \* into an idle turn only: no woken turn starts between its keys and its
@@ -514,6 +596,9 @@ RowReadBack == ~badRow
 \* session ran at it within the fresh bound: a reading older than the bound
 \* may name a value a person's own switch has left since.
 InForceRecent == ~badForce
+
+\* No call open when the reconnect of caf read them is cut by it.
+CheckedNotCut == cut \cap atCheck = {}
 
 \* A switch answered busy typed nothing.
 BusyTypedNothing == switch = "busy" => "switch" \notin inlet /\ box # "switch"
