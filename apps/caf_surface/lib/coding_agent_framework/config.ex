@@ -386,6 +386,12 @@ defmodule CodingAgentFramework.Config do
     One out of shape is refused `{:refused, {:bad, :repo_acts, {name, why}}}`. None by
     default;
 
+  - `handover`: the main sessions handed over to a new release, model or account (F-788),
+    `%{release:, agents: %{name => %{model:, account:}}, first: [], last: []}`, as
+    `CodingAgentFramework.Handover.Config.new/1` checks it. The tree starts
+    `CodingAgentFramework.Handover` with it, last. A declaration out of shape is refused
+    `{:refused, {:bad, :handover, why}}`. With none, there is no queue at all. Agents only;
+
   - `dialogs`: how a startup dialog is answered (F-140, `Sessions`' `dialog:`), its kind
     (`:trust`, `:imports`) to the label of the option to press; a kind not named, or a label
     the dialog does not show, waits on a person (the `dialog` prompt). None by default: every
@@ -614,6 +620,7 @@ defmodule CodingAgentFramework.Config do
   alias CodingAgentFramework.{
     ClaudeCLI,
     Copies,
+    Handover,
     Host,
     Hosts,
     Mains,
@@ -651,7 +658,8 @@ defmodule CodingAgentFramework.Config do
     :claude_settings,
     :claude_settings_by_kind,
     :sync_bound,
-    :run_timeout_bound
+    :run_timeout_bound,
+    :handover
   ]
   # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
   # settings schema: compact at 300k tokens of context, not the model's own point; the word
@@ -708,6 +716,7 @@ defmodule CodingAgentFramework.Config do
     dialogs: %{},
     widget_rules: nil,
     repo_acts: %{},
+    handover: nil,
     secret_file: nil,
     restarts: %{max_restarts: 3, max_seconds: 5},
     parts: %{},
@@ -937,6 +946,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_repo_acts(Map.get(fields, :repo_acts, %{}))) != nil ->
         {:refused, {:bad, :repo_acts, bad}}
+
+      (bad = bad_handover(Map.get(fields, :handover))) != nil ->
+        {:refused, {:bad, :handover, bad}}
 
       not secret_file?(Map.get(fields, :secret_file)) ->
         {:refused, {:bad, :secret_file}}
@@ -1419,6 +1431,16 @@ defmodule CodingAgentFramework.Config do
   defp bad_repo_acts(repos) do
     case RepoActs.Spec.check(repos) do
       :ok -> nil
+      {:refused, why} -> why
+    end
+  end
+
+  # The first problem of the handover's declaration, or nil (F-788).
+  defp bad_handover(nil), do: nil
+
+  defp bad_handover(declared) do
+    case Handover.Config.new(declared) do
+      {:ok, _config} -> nil
       {:refused, why} -> why
     end
   end

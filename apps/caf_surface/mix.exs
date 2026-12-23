@@ -27,6 +27,7 @@ defmodule CafSurface.MixProject do
       {:caf_cues, in_umbrella: true},
       {:caf_delegates, in_umbrella: true},
       {:caf_grants, in_umbrella: true},
+      {:caf_handover, in_umbrella: true},
       {:caf_holder, in_umbrella: true},
       {:caf_inlet, in_umbrella: true},
       {:caf_intake, in_umbrella: true},
