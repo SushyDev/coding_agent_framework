@@ -554,7 +554,7 @@ defmodule CodingAgentFramework.Mailbox do
   one of those keys that is still `queued`, quiet and in no hand is written `undelivered`, with
   attempt `{:replaced, key}`, so no later turn takes it. One already riding a carrier settles
   with it. Answers `{:refused, {:bad, :drops}}` with no row for a value that is no list of
-  strings.
+  strings. Option `:timeout` (ms, default 5 000): how long the caller waits for the answer.
 
       Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid, {:reply, "Done.", %{}})
       #=> {:ok, {:queued, 5}}
@@ -574,7 +574,7 @@ defmodule CodingAgentFramework.Mailbox do
       end
 
     row = Map.merge(row, %{to: to, uuid: Stream.uuid(), reply_to: key})
-    call(mailbox, {:report, row, Keyword.get(opts, :drops, [])}, [])
+    call(mailbox, {:report, row, Keyword.get(opts, :drops, [])}, Keyword.take(opts, [:timeout]))
   end
 
   @doc """
@@ -586,15 +586,16 @@ defmodule CodingAgentFramework.Mailbox do
   Answers `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row:
   `:no_message`, `:not_a_message` (a row to another agent, or one no turn answers: a brief, a
   word to go on, a notice, an answer), `:not_delivered` (its row not yet settled delivered),
-  `:no_sender`. Option `:head`: the head the delegate's worktree has now, as for `report/6`; a
-  reply is carried or supersedes as there, a row of `from`'s holding its text counting from when
-  the message was delivered (F-642).
+  `:no_sender`. Option `:timeout` as for `report/6`. Option `:head`: the head the delegate's
+  worktree has now, as for `report/6`; a reply is carried or supersedes as there, a row of
+  `from`'s holding its text counting from when the message was delivered (F-642).
 
       Mailbox.answered(mailbox, "app-unit-review", uuid, {:reply, "Yes, green."}, head: "9f3c")
       #=> {:ok, {:queued, 8}}
   """
   def answered(mailbox, from, uuid, answer, opts \\ []),
-    do: call(mailbox, {:answered, from, uuid, answer, opts[:head]}, [])
+    do:
+      call(mailbox, {:answered, from, uuid, answer, opts[:head]}, Keyword.take(opts, [:timeout]))
 
   @doc """
   Marks the first `queued` row to interactive session `to` `sending` by `launch` (F-137,

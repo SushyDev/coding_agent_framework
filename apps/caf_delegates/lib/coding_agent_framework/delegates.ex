@@ -232,6 +232,13 @@ defmodule CodingAgentFramework.Delegates do
   # and how soon a settle that left some of them unread is followed by the next.
   @finished_budget 2_500
   @unread_again 1_000
+  # F-842: what the calls that hand on what a row's step read (Mailbox's `answered`, `notify`,
+  # `report`) take in all, by default, apart from the step's reads' budget.
+  @tell_reserve 2_000
+  # F-842: the time each call of a row's step took, for its log line; only while the step runs.
+  @spent {__MODULE__, :spent}
+  # F-842: how long before an own end's claim call ends Acts stops taking it.
+  @claim_slack 250
   # F-543: 4 h, longer than the longest gate run a delegate waits on in the background.
   @open_bound 14_400_000
 
@@ -295,8 +302,11 @@ defmodule CodingAgentFramework.Delegates do
   what the later-turn reads of all finished delegates share in one settle (F-839): the rows
   left once it is spent are not read in that settle, their seats still asked for, and the
   next settle comes 1 s later, the longest unread first. A delegate whose session had an
-  event since its last read is read within its whole row budget. With `end_bound:` (ms,
-  default 600 000), how
+  event since its last read is read within its whole row budget. With `tell_reserve:` (ms,
+  default 2 000), what the calls that hand on what a row's step read (a reply, a report, a
+  turn's notice to `Mailbox`) take in all, apart from that budget (F-842): the first of them
+  that runs out ends the telling of that step, and what is left untold is told at a later
+  settle, which a timer brings. With `end_bound:` (ms, default 600 000), how
   long a finished delegate stays quiet before it ends by itself (F-437). With `open_bound:` (ms,
   default 14 400 000), how long an interactive delegate's report chain may stay open with
   background work before its row is settled with a notice in place of a report (F-543). With
@@ -813,6 +823,12 @@ defmodule CodingAgentFramework.Delegates do
           reads: %{},
           pass: nil,
           again: nil,
+          # F-842: `tell`: what is left of a row step's reserve for its calls that hand on what
+          # it read, and whether one ran out; nil outside a step. `untold`: a call of this settle
+          # was not made or not answered, so its timer brings the next one.
+          tell_reserve: Keyword.get(opts, :tell_reserve, @tell_reserve),
+          tell: nil,
+          untold: false,
           # F-543: an interactive delegate's report chain open with background work, past
           # `open_bound:` from when this process first read its latest turn so: row id to that
           # turn's key and the read's time.
@@ -1742,7 +1758,7 @@ defmodule CodingAgentFramework.Delegates do
            {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
            {rows, done} = movable(s),
            s = forget(s, done),
-           s = %{s | pass: %{left: s.finished_budget, unread: false}},
+           s = %{s | pass: %{left: s.finished_budget, unread: false}, untold: false},
            {:ok, s} <- steps(s, in_turn(s, rows), &serve_fixes(walk_row(&2, &1))) do
         # The rows read for the own turns are this settle's alone.
         s = Map.delete(s, :rows)
@@ -1770,11 +1786,11 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # F-839: a settle that left finished rows unread brings the next one by a timer of its own,
-  # so each is read in turn whether a cue comes or not. One such timer at a time.
-  defp unread_again(%{pass: %{unread: true}} = s) do
-    if s.again, do: Process.cancel_timer(s.again)
-    %{s | pass: nil, again: Process.send_after(self(), :deadline, @unread_again)}
-  end
+  # so each is read in turn whether a cue comes or not. One such timer at a time. F-842: so
+  # does one that left something untold (`untold`).
+  defp unread_again(%{pass: pass, untold: untold} = s)
+       when untold or (is_map(pass) and pass.unread),
+       do: again(%{s | pass: nil, untold: false})
 
   defp unread_again(s), do: %{s | pass: nil}
 
@@ -1862,20 +1878,45 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # One row's step within `row_budget:`: `step` gets the state with the budget's end and answers
-  # what it found and the state after. Past the budget it is logged once.
+  # what it found and the state after. Its calls that hand on what it read have a reserve of
+  # their own (`telling/3`). Past the budget it is logged once.
+  # F-842: steps ran 7 to 9 s past their budget with no read named in the log. The line names
+  # each call of the step with the time it took, and the rest as `unbounded`: what the step did
+  # in this process (a fold, the store), so a slow step says where its time went.
   defp budgeted(s, row, pass, step) do
     began = now()
-    {found, s} = step.(%{s | ends: began + s.row_budget})
+    Process.put(@spent, [])
+    tell = %{left: s.tell_reserve, stopped: false}
+    {found, s} = step.(%{s | ends: began + s.row_budget, tell: tell})
     took = now() - began
+    spent = Process.delete(@spent) || []
 
     if took > s.row_budget do
       Logger.warning(
         "Delegates: row #{row.id} (#{row.name})#{pass} took #{took} ms of its " <>
-          "#{s.row_budget} ms budget; its step ended with what was folded before"
+          "#{s.row_budget} ms budget; its step ended with what was folded before: " <>
+          spent(spent, took)
       )
     end
 
-    {found, %{s | ends: nil}}
+    {found, %{s | ends: nil, tell: nil}}
+  end
+
+  # Each call's time, the slowest first, summed by its name, then the rest of the step.
+  defp spent(spent, took) do
+    sums =
+      Enum.reduce(spent, %{}, fn {step, ms}, sums -> Map.update(sums, step, ms, &(&1 + ms)) end)
+
+    calls = for {step, ms} <- Enum.sort_by(sums, &(-elem(&1, 1))), do: "#{step} #{ms} ms"
+    Enum.join(calls ++ ["unbounded #{took - Enum.sum(Map.values(sums))} ms"], ", ")
+  end
+
+  # Kept only while a row's step runs (`budgeted/4`); a call outside one is not counted.
+  defp took(step, ms) do
+    case Process.get(@spent) do
+      nil -> :ok
+      list -> Process.put(@spent, [{step, ms} | list])
+    end
   end
 
   # A read of another process within the step's bound: what is left of it, or, with none left,
@@ -1888,7 +1929,11 @@ defmodule CodingAgentFramework.Delegates do
   defp bounded(%{ends: ends}, step, read) do
     case ends - now() do
       left when left > 0 ->
-        case read.(left) do
+        began = now()
+        answer = read.(left)
+        took(step, now() - began)
+
+        case answer do
           {:unknown, {:timeout, ms}} when is_integer(ms) ->
             ran_out(step, left)
 
@@ -1908,6 +1953,65 @@ defmodule CodingAgentFramework.Delegates do
   defp ran_out(step, left) do
     Logger.warning("Delegates: its read #{step} ran out of the #{left} ms it was given")
     {:unknown, {:timeout, step}}
+  end
+
+  # F-842: a call that hands on what the step read (Mailbox's `answered`, `notify`, `report`)
+  # had its own 5 s, outside the step's budget. Bounded by what the reads left, a read that
+  # ended just inside the budget would leave nothing to tell with, at every settle. So these
+  # share a reserve of their own per step (`tell_reserve:`), and a step ends within its budget
+  # plus that reserve. The first that runs out ends the telling of the step: no second slow
+  # call to a slow Mailbox. A call not made answers `:not_made`, and every caller counts a
+  # call not made or not answered as nothing told. Either marks it `untold`, so a timer brings
+  # the next settle (`untold/1`). Outside a step (`tell` nil) a call takes a step's 5 s, as
+  # before: a seat's notice when the Scheduler's answer comes as a message, for one.
+  defp telling(%{tell: nil} = s, _step, call) do
+    answer = call.(@step)
+    {answer, untold(s, answer)}
+  end
+
+  defp telling(%{tell: %{stopped: false, left: left}} = s, step, call) when left > 0 do
+    began = now()
+    answer = call.(left)
+    ms = now() - began
+    took(step, ms)
+    s = put_in(s.tell.left, left - ms)
+
+    case answer do
+      {:unknown, {:timeout, n}} when is_integer(n) ->
+        Logger.warning("Delegates: its call #{step} ran out of the #{left} ms it was given")
+        {{:unknown, {:timeout, step}}, untold(put_in(s.tell.stopped, true))}
+
+      {:unknown, _} = unknown ->
+        {unknown, untold(s)}
+
+      answer ->
+        {answer, s}
+    end
+  end
+
+  defp telling(s, _step, _call), do: {:not_made, untold(s)}
+
+  # F-842: a call of a step that is no read and tells nothing read, within what the reads left;
+  # with none left it is not made (`:not_made`). `untold/2` marks the settle for either.
+  defp made(%{ends: nil}, _step, call), do: call.(@step)
+
+  defp made(s, step, call) do
+    if s.ends - now() > 0, do: bounded(s, step, call), else: :not_made
+  end
+
+  defp untold(s, {:unknown, _}), do: untold(s)
+  defp untold(s, :not_made), do: untold(s)
+  defp untold(s, _answer), do: s
+
+  # Within a row's step, the settle's end arms the timer for it (`unread_again/1`). Outside one
+  # (`ends` nil), no settle's end may come, so it is armed here: a cue is never waited for.
+  defp untold(%{ends: nil} = s), do: again(%{s | untold: true})
+  defp untold(s), do: %{s | untold: true}
+
+  # The next settle 1 s from now. One such timer at a time: a new one cancels the last.
+  defp again(s) do
+    if s.again, do: Process.cancel_timer(s.again)
+    %{s | again: Process.send_after(self(), :deadline, @unread_again)}
   end
 
   # Limit.tla's StartAtReset (F-196): a waiting start, at its deadline (the reset plus the
@@ -2742,12 +2846,13 @@ defmodule CodingAgentFramework.Delegates do
     # F-642: one read of its head for the replies stored now, and none when nothing is due.
     head = if due != [], do: head_now(s, agent)
 
-    done =
-      for {mark, answer} <- due, reduce: done do
-        done ->
-          if settled?(Mailbox.answered(s.mailbox, row.name, mark, answer, head: head)),
-            do: MapSet.put(done, mark),
-            else: done
+    # F-842: within the step's reserve (`telling/3`); a mark is done only once answered.
+    {done, s} =
+      for {mark, answer} <- due, reduce: {done, s} do
+        {done, s} ->
+          answered = &Mailbox.answered(s.mailbox, row.name, mark, answer, head: head, timeout: &1)
+          {reply, s} = telling(s, :mailbox_answered, answered)
+          if settled?(reply), do: {MapSet.put(done, mark), s}, else: {done, s}
       end
 
     put_in(s.answered[row.id], done)
@@ -2776,12 +2881,16 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # `s` is the read's own state, which a transcript read may have changed (its marks, F-222).
+  # F-842: within the step's reserve (`telling/3`); a turn is told only once Mailbox stored it.
   defp tell_turns(s, row, agent, turns) do
-    told =
-      Enum.reduce(turns, Map.get(s.turns, row.id, MapSet.new()), fn t, told ->
-        if t.text == "" or MapSet.member?(told, t.uuid) or not tell_turn(s, row, agent, t),
-          do: told,
-          else: MapSet.put(told, t.uuid)
+    {told, s} =
+      Enum.reduce(turns, {Map.get(s.turns, row.id, MapSet.new()), s}, fn t, {told, s} ->
+        if t.text == "" or MapSet.member?(told, t.uuid) do
+          {told, s}
+        else
+          {stored, s} = tell_turn(s, row, agent, t)
+          if stored, do: {MapSet.put(told, t.uuid), s}, else: {told, s}
+        end
       end)
 
     put_in(s.turns[row.id], told)
@@ -2796,7 +2905,9 @@ defmodule CodingAgentFramework.Delegates do
     text = "Delegate #{row.name}, in a turn of its own after its report:\n\n" <> text
     key = "turn:#{s.host}:#{uuid}"
     opts = [key: key, kind: :notice, wake: false]
-    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, opts))
+    notify = &Mailbox.notify(s.mailbox, agent.parent, text, [timeout: &1] ++ opts)
+    {stored, s} = telling(s, :mailbox_notify, notify)
+    {match?({:ok, _}, stored), s}
   end
 
   # An interactive delegate's report (F-137, `Delegate.tla`'s ReportAnswersTheBrief): the reply
@@ -3073,9 +3184,10 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # F-842: within what the reads left. Not made or not answered, the row is ended at the next
+  # settle, which the timer brings: nothing here moves on before Sessions answers.
   defp ended(s, row) do
-    Sessions.ended(s.sessions, row.name)
-    s
+    untold(s, made(s, :sessions_ended, &Sessions.ended(s.sessions, row.name, timeout: &1)))
   end
 
   # F-301, `Delegate.tla`'s seat: a finished delegate's lease ends with its turn once its
@@ -3195,9 +3307,21 @@ defmodule CodingAgentFramework.Delegates do
       holder: {"delegate", key}
     }
 
-    case Scheduler.request(s.scheduler, request) do
+    # F-842: within what the reads left. A request not made, or one not answered within less
+    # than its own 5 s, says nothing of the Scheduler: the row stays `asking`, and its next step
+    # asks again under the same id (SeatAskedAgain). A request the Scheduler read after its
+    # bound is refused and holds nothing (F-306). One given its whole 5 s settles as before.
+    short? = s.ends != nil and s.ends - now() < @step
+
+    case made(s, :scheduler_request, &Scheduler.request(s.scheduler, request, timeout: &1)) do
       {:queued, %{id: id}} ->
         put_in(s.pending[id], %{id: row.id, seat: row.seats, parent: nil, name: row.name})
+
+      :not_made ->
+        untold(s, :not_made)
+
+      {:unknown, _} = unknown when short? ->
+        untold(s, unknown)
 
       answer ->
         seated(s, row, answer)
@@ -3212,8 +3336,10 @@ defmodule CodingAgentFramework.Delegates do
     s
   end
 
+  # F-842: the notice within the step's reserve (`telling/3`), and first: one not made or not
+  # answered leaves the row `asking`, so its next step asks and tells again. Under its key
+  # Mailbox stores it once, so a notice stored late is not told twice.
   defp seated(s, %{status: "finished", seat: "asking"} = row, {_, why}) do
-    write(s, row, seat: "free")
     key = "seat:#{s.host}:#{row.id}:#{row.seats}"
 
     text =
@@ -3222,8 +3348,19 @@ defmodule CodingAgentFramework.Delegates do
         "A later message asks again."
 
     parent = agent(s, row).parent
-    Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice)
-    s
+    notify = &Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice, timeout: &1)
+
+    case telling(s, :mailbox_notify, notify) do
+      {:not_made, s} ->
+        s
+
+      {{:unknown, _}, s} ->
+        s
+
+      {_told, s} ->
+        write(s, row, seat: "free")
+        s
+    end
   end
 
   defp seated(s, _row, _answer), do: s
@@ -3368,7 +3505,27 @@ defmodule CodingAgentFramework.Delegates do
   defp claim_end(s, row, agent) do
     with {:ok, row, agent, fold} <- child(s, agent.parent, row.name),
          {:ok, state} <- claimed(s, row, agent, fold),
-         do: Acts.claim(s.acts, actor(s), row.name, state, :end)
+         do: claim(s, row, state)
+  end
+
+  # F-842: the claim within what the reads left, which can be a few ms. A claim Acts took after
+  # this step gave up on it would be left claimed, with no one to settle it, and every later end
+  # of that state refused. So it carries a deadline on the clock Acts reads (`caller_deadline:`,
+  # this process's `clock:`, the app's one clock): Acts refuses one it reads at or past it with
+  # `:caller_gone` and writes nothing. The deadline is `@claim_slack` before the call's own end,
+  # so a claim taken just in time is still answered here. With less than twice that left, no
+  # claim is made. A refusal and a claim not made alike are tried again at `@end_retry`.
+  defp claim(s, row, state) do
+    left = if s.ends, do: s.ends - now(), else: @step
+
+    if left < 2 * @claim_slack do
+      :not_made
+    else
+      bounded(s, :acts_claim, fn ms ->
+        opts = [timeout: ms, caller_deadline: s.clock.() + ms - @claim_slack]
+        Acts.claim(s.acts, actor(s), row.name, state, :end, opts)
+      end)
+    end
   end
 
   # Claim.tla's Free: a stop refused, or never asked, acted on nothing.
@@ -3697,18 +3854,30 @@ defmodule CodingAgentFramework.Delegates do
   defp answer(row), do: {:notice, row.text}
 
   # To the agent row's parent: a resume or a report comes only after a start reached Sessions.
+  # F-842: the report within the step's reserve (`telling/3`); it is `taken` only once stored.
   defp hand(s, row, answer, drops \\ []) do
-    with %{parent: parent} = agent when is_binary(parent) <- agent(s, row),
-         head = if(match?({:reply, _, _}, answer), do: head_now(s, agent)),
-         {:ok, _} <-
-           Mailbox.report(s.mailbox, row.name, parent, row.brief_uuid, answer,
-             head: head,
-             drops: drops
-           ) do
-      write(s, row, report: "taken")
-    end
+    case agent(s, row) do
+      %{parent: parent} = agent when is_binary(parent) ->
+        head = if(match?({:reply, _, _}, answer), do: head_now(s, agent))
+        opts = [head: head, drops: drops]
 
-    s
+        report =
+          &Mailbox.report(
+            s.mailbox,
+            row.name,
+            parent,
+            row.brief_uuid,
+            answer,
+            [timeout: &1] ++ opts
+          )
+
+        {stored, s} = telling(s, :mailbox_report, report)
+        if match?({:ok, _}, stored), do: write(s, row, report: "taken")
+        s
+
+      _ ->
+        s
+    end
   end
 
   # F-642: the head its worktree has now, which its report and replies name; nil with no `head:`,

@@ -46,6 +46,33 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldCut do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldNotice do
+  @moduledoc false
+  # Plays `Mailbox` for a row's step (F-842): every call and cast goes to the real `Mailbox` but
+  # the first notice of a turn of its own, which it holds unanswered, never passes on, and names
+  # to the test. So that turn is stored only by a later call.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, held: nil}}
+
+  @impl true
+  def handle_call({:notify, _, _, "turn:" <> _ = key, _, _, _, _}, from, %{held: nil} = s) do
+    send(s.test, {:holding, key})
+    {:noreply, %{s | held: from}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
   @moduledoc false
   # Plays a server (`Mailbox`, `Sessions`) for the idle pass (F-627): every call goes to the real
@@ -300,7 +327,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     acts =
       start_supervised!(
-        {Acts, db: Path.join(ctx.dir, "acts.db"), start_id: "s1", host: "test", instance: "t"}
+        {Acts,
+         db: Path.join(ctx.dir, "acts.db"),
+         start_id: "s1",
+         host: "test",
+         instance: "t",
+         clock: ctx.dopts[:clock]}
       )
 
     launch = Keyword.put(ctx.dopts[:launch], :claude, wrapper)
@@ -1147,6 +1179,124 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert Enum.any?(given(whole), &(&1 > 500))
   end
 
+  # F-842: the calls that hand on what a step read had 5 s of their own, outside its budget.
+  # They now share a reserve per step. Here `Mailbox` holds a turn's notice past it: the step
+  # ends within its budget plus the reserve, an end sent meanwhile is answered, the log line
+  # names the call and the rest, and a later settle, which the timer brings, tells it once.
+  test "a turn's notice held past the step's reserve ends the step, and is told later once",
+       ctx do
+    projects = ctx.dopts[:projects]
+    projects = %{projects | "app" => %{projects["app"] | cap: 2}}
+    ctx = restart_with(ctx, Keyword.put(ctx.dopts, :projects, projects))
+    done? = &(&1.status == "finished" and &1.report == "taken")
+    {path, id} = running(ctx, "unit/one", 1)
+    lines(path, [reply("m9", "Done.")])
+    assert {:ok, _} = cue_until(ctx, id, done?)
+    {other, other_id} = running(ctx, "unit/two", 1)
+    lines(other, [reply("m9", "Done.")])
+    assert {:ok, %{name: name, brief_uuid: u}} = cue_until(ctx, other_id, done?)
+    assert {:ok, %{status: "delivered"}} = settled(ctx, u)
+    parent_takes(ctx, u)
+
+    standin = start_supervised!({__MODULE__.HeldNotice, {ctx.mailbox, self()}})
+    opts = [projects: projects, mailbox: standin, row_budget: 1_000, tell_reserve: 1_500]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts ++ [end_bound: 86_400_000]))
+
+    lines(path, [
+      user(@wake),
+      Map.put(reply("m2", "It passed."), "uuid", "r-own"),
+      user("And now?"),
+      Map.put(reply("m3", "Other."), "uuid", "r-person")
+    ])
+
+    hook!(ctx, Path.basename(path, ".jsonl"))
+
+    {ms, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        {:ok, _} =
+          await(fn ->
+            Transcripts.read(ctx.dopts[:transcripts])
+            Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+
+            receive do
+              {:holding, "turn:test:r-own"} -> {:ok, :held}
+            after
+              100 -> :not_yet
+            end
+          end)
+
+        # The end's state read waits for the held step only.
+        {ms, {:ok, state}} =
+          :timer.tc(fn -> Delegates.fix_state(ctx.delegates, "main", name) end, :millisecond)
+
+        assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
+        # The timer's settle tells it: no cue from here on.
+        assert {:ok, [_]} = await(fn -> nonempty(turn_notices(ctx)) end)
+        ms
+      end)
+
+    # The state read waited for no more than what was left of the held step's reserve.
+    assert ms < 1_500 + scaled(500)
+    assert log =~ "its call mailbox_notify ran out of the"
+    line = ~r/row #{id} \(.*\) took (\d+) ms of its 1000 ms budget; .*: (.*)/
+    assert [_, took, spent] = Regex.run(line, log)
+    assert String.to_integer(took) < 2_500 + scaled(500)
+    assert [_, notify] = Regex.run(~r/\Amailbox_notify (\d+) ms, /, spent)
+    assert String.to_integer(notify) >= 1_400
+    assert spent =~ ~r/, unbounded \d+ ms$/m
+
+    for _ <- 1..3, do: settle(ctx)
+    assert [%{reply_to: "key:turn:test:r-own"}] = turn_notices(ctx)
+  end
+
+  # F-842: a read that takes nearly all of its step's budget and answers still has its turn told
+  # in that step: the telling has a reserve of its own, not what the reads left.
+  test "a read that takes nearly all of its step's budget has its turn told in that step", ctx do
+    {path, id} = running(ctx, "unit/one", 1)
+    lines(path, [reply("m9", "Done.")])
+    done? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, _} = cue_until(ctx, id, done?)
+    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: scaled(1_000), end_bound: 86_400_000])
+    assert [] = settle(ctx).turns |> Map.values() |> Enum.flat_map(&MapSet.to_list/1)
+
+    :ok = :sys.suspend(ctx.delegates)
+
+    lines(path, [
+      user(@wake),
+      Map.put(reply("m2", "It passed."), "uuid", "r-own"),
+      user("And now?"),
+      Map.put(reply("m3", "Other."), "uuid", "r-person")
+    ])
+
+    Transcripts.read(ctx.dopts[:transcripts])
+    # An event of its session: the row is read within its whole budget (F-839).
+    hook!(ctx, Path.basename(path, ".jsonl"))
+    reader = GenServer.whereis(ctx.dopts[:transcripts])
+    :ok = :sys.suspend(reader)
+    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :ok = :sys.resume(ctx.delegates)
+
+    {_, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        # The step's first read of the reader is answered a scaled 150 ms before its deadline,
+        # which is the step's end; budget and margin alike grow with the host's load.
+        {:ok, by} = await(fn -> asked_by(ctx, reader) end)
+        wait = max(by - scaled(150) - System.monotonic_time(:millisecond), 0)
+
+        receive do
+        after
+          wait -> :ok
+        end
+
+        :ok = :sys.resume(reader)
+        :sys.get_state(ctx.delegates, scaled(10_000))
+      end)
+
+    refute log =~ "ran out of the"
+    assert [%{reply_to: "key:turn:test:r-own"}] = turn_notices(ctx)
+  end
+
   # The ms each read that ran out was given, as the log names them.
   defp given(log) do
     for [_, ms] <- Regex.scan(~r/ran out of the (\d+) ms it was given/, log),
@@ -1157,6 +1307,16 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp asked(ctx, reader) do
     {:messages, messages} = Process.info(reader, :messages)
     Enum.count(messages, &match?({:"$gen_call", {pid, _}, _} when pid == ctx.delegates, &1))
+  end
+
+  # The deadline of the first call of this `Delegates` waiting in the suspended reader's mailbox.
+  defp asked_by(ctx, reader) do
+    {:messages, messages} = Process.info(reader, :messages)
+
+    Enum.find_value(messages, :not_yet, fn
+      {:"$gen_call", {pid, _}, {:by, by, _}} when pid == ctx.delegates -> {:ok, by}
+      _other -> nil
+    end)
   end
 
   # F-758 (`TurnKept.tla`): a running delegate's turn was read from its brief's mark to the end of

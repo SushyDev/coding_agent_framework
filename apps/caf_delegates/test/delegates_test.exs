@@ -149,6 +149,75 @@ defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldSeatNotice do
+  @moduledoc false
+  # Plays `Mailbox` for a seat's refusal (F-842): every call and cast goes to the real `Mailbox`
+  # but the first notice of a seat not granted, which it holds unanswered, never passes on, and
+  # names to the test. So that notice is stored only by a later call.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, held: nil}}
+
+  @impl true
+  def handle_call({:notify, _, _, "seat:" <> _ = key, _, _, _, _}, from, %{held: nil} = s) do
+    send(s.test, {:holding, key})
+    {:noreply, %{s | held: from}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
+defmodule CodingAgentFramework.DelegatesTest.HeldClaim do
+  @moduledoc false
+  # Plays `Acts` for an end's late claim (F-842): every call and cast goes to the real `Acts`,
+  # but a claim of an end is held unanswered, with its request, and named to the test. On
+  # `release/1` the held requests go to the real `Acts` as they were sent, late, and the test
+  # gets the answers. Each held one is answered to its caller too, who gave up on it by then.
+  # From then on, claims go on at once.
+  use GenServer
+
+  def start_link({acts, test}), do: GenServer.start_link(__MODULE__, {acts, test})
+
+  def release(standin), do: GenServer.call(standin, :release)
+
+  @impl true
+  def init({acts, test}), do: {:ok, %{acts: acts, test: test, held: [], released: false}}
+
+  @impl true
+  def handle_call(:release, _from, s) do
+    answers =
+      for {from, request} <- Enum.reverse(s.held) do
+        answer = GenServer.call(s.acts, request, 30_000)
+        GenServer.reply(from, answer)
+        answer
+      end
+
+    {:reply, answers, %{s | held: [], released: true}}
+  end
+
+  def handle_call({:claim, %{act: "end"}, _, deadline} = request, from, %{released: false} = s) do
+    send(s.test, {:holding_claim, deadline})
+    {:noreply, %{s | held: [{from, request} | s.held]}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.acts, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.acts, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.StoringMailbox do
   @moduledoc false
   # Plays `Mailbox` for a seat pass (F-654): once armed, the next `stored_after` read is
@@ -1059,6 +1128,58 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert %{seats: 1} = Table.get(ctx.dtable, one)
       {:ok, {:queued, _}} = Mailbox.message(mailbox(ctx), "main", name, "Later.")
       {:ok, _} = cue_until(ctx, one, &(&1.seats == 2))
+    end
+
+    # F-842: the Scheduler's refusal comes as a message, outside a settle, and its notice to
+    # the parent is not answered. The row stays asking, not free, and with no cue from here
+    # a timer brings the settle that asks again: the parent is told once, and the seat freed.
+    test "a seat's refusal whose notice is not answered is told by the timer's settle", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1, max_wait: 300)
+      one = finished(ctx, "unit/one")
+      name = Table.get(ctx.dtable, one).name
+      standin = start_supervised!({__MODULE__.HeldSeatNotice, {mailbox(ctx), self()}})
+      restart(ctx, mailbox: standin, scheduler: scheduler)
+      hold(ctx)
+      {:ok, %{id: two, brief_uuid: u2}} = begin(ctx, "unit/two")
+      stream_row(ctx, two, &(&1.requests["req-" <> u2] != nil))
+
+      {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+      # Cued without waiting on Delegates, which the held notice holds for its 5 s.
+      {:ok, _} =
+        await(
+          fn ->
+            {:ok, _} = Stream.read(ctx.stream)
+            cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+            Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
+
+            receive do
+              {:holding, "seat:" <> _ = key} -> {:ok, key}
+            after
+              100 -> :not_yet
+            end
+          end,
+          scaled(10_000)
+        )
+
+      # Not answered within its 5 s: still asking.
+      _ = :sys.get_state(current(ctx), scaled(10_000))
+      assert %{seats: 1, seat: "asking"} = Table.get(ctx.dtable, one)
+
+      {:ok, row} =
+        await(
+          fn ->
+            case Table.get(ctx.dtable, one) do
+              %{seat: "free"} = row -> {:ok, row}
+              row -> {:not_yet, row}
+            end
+          end,
+          scaled(15_000)
+        )
+
+      assert %{seats: 1, status: "finished"} = row
+      assert [told] = Enum.filter(rows(ctx), &(&1.text =~ "was not granted"))
+      assert told.to_agent == "main"
+      assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, mid)
     end
 
     # A full class answers by the Scheduler's queue, never unknown while the Scheduler answers:
@@ -2887,6 +3008,80 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{"id" => ^id, "status" => "finished", "report" => "taken"} = JSON.decode!(state)
   end
 
+  # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
+  # reads. Here a stand-in for `Acts` holds the claim of the end, and only that: the step's
+  # reads of `Acts` are answered. The step's claim runs out, and Delegates is held. The clock
+  # moves past the claim's deadline, and the claim then reaches `Acts`, late: it is refused and
+  # writes nothing. Without the deadline, it would be taken and left `claimed`, with no one to
+  # settle it. After Delegates resumes, a later settle may end the delegate by its own end,
+  # which is no fault. It ends, by its own end or its parent's, and no claim is left open.
+  test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
+    acts = acts(ctx)
+    standin = start_supervised!({__MODULE__.HeldClaim, {acts.pid, self()}})
+    # The step reads the session's log first, and that read keeps 1,500 ms of its bound for a
+    # shell that must be killed (`Shell.bound/1`): a bound under it leaves the shell 1 ms. What
+    # is above it is scaled: a step whose reads leave under 500 ms makes no claim at all.
+    budget = 2_000 + scaled(1_000)
+    restart(ctx, acts: standin, row_budget: budget)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    delegates = current(ctx)
+
+    tick(ctx, 600_000)
+    # A step whose reads ran out makes no claim, so the next cue tries again. Each round waits a
+    # step's bound, so few cues wait ahead of the suspend.
+    {:ok, deadline} =
+      await(
+        fn ->
+          {:ok, _} = Stream.read(ctx.stream)
+          cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+          Delegates.cue(delegates, %{topic: "stream:test", ids: []})
+
+          receive do
+            {:holding_claim, deadline} -> {:ok, deadline}
+          after
+            budget -> :not_yet
+          end
+        end,
+        scaled(30_000)
+      )
+
+    # Held once the step whose claim ran out has ended. A claim of a later settle is held too.
+    :ok = :sys.suspend(delegates, scaled(10_000))
+    on_exit(fn -> if Process.alive?(delegates), do: :sys.resume(delegates) end)
+    tick(ctx, 2 * budget)
+    assert ctx.dopts[:clock].() >= deadline
+    answers = __MODULE__.HeldClaim.release(standin)
+    assert answers != [] and Enum.all?(answers, &(&1 == {:refused, :caller_gone}))
+    assert ends(acts) == []
+    :ok = :sys.resume(delegates)
+
+    # Its end: the parent's, or its own if a later settle took it first, which refuses the
+    # parent's. A parent's end not answered in time is sent again.
+    {:ok, _} =
+      await(
+        fn ->
+          case session_row(ctx, name) do
+            %{status: "ended"} = row ->
+              {:ok, row}
+
+            row ->
+              with {:ok, state} <- Delegates.fix_state(delegates, "main", name),
+                   do: Delegates.fix(delegates, "main", name, :end, state)
+
+              {:not_yet, row}
+          end
+        end,
+        scaled(60_000)
+      )
+
+    {:ok, _} =
+      await(fn ->
+        open = for %{status: s} = row <- ends(acts), s in ~w(claimed acted), do: row
+        if open == [], do: {:ok, :none_open}, else: {:not_yet, open}
+      end)
+  end
+
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
   test "a message to a quiet finished delegate before its bound goes in, and it is not ended",
        ctx do
@@ -3868,7 +4063,9 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   defp acts(ctx) do
     path = Path.join(ctx.dir, "acts.db")
-    pid = start_supervised!({Acts, db: path, start_id: "s1", host: "test", instance: "t"})
+    # The clock `Delegates` has: an own end's claim carries a deadline on it (F-842).
+    spec = {Acts, db: path, start_id: "s1", host: "test", instance: "t", clock: ctx.dopts[:clock]}
+    pid = start_supervised!(spec)
     {:ok, db} = Acts.Table.open(path)
     %{pid: pid, db: db}
   end
