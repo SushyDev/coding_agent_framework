@@ -261,7 +261,10 @@
 (* the new process wrote on the target alone, named (`lost`, `turns`).    *)
 (* Then the session is resumed once on the old account and program; when *)
 (* that account is not usable either, the row is left down there with     *)
-(* both reasons. No third account is ever tried.                          *)
+(* both reasons. No third account is ever tried. A retry (Retry) starts  *)
+(* from a target that already holds a transcript; the copy to it is      *)
+(* refused unless that is a prefix of the old account's, so no turn that *)
+(* only one side holds is lost.                                          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -287,6 +290,7 @@ CONSTANTS
     Endless,       \* a background command may never end by itself; the drain is bounded (F-690)
     Refresh,       \* the Mover's act is a handover's refresh on the same account, not a move (F-788)
     Switch,        \* the refresh goes to the other account: a handover's switch (F-788)
+    Retry,         \* the switch is a retry: its target already holds a transcript (F-788)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -324,7 +328,8 @@ Breaks == {
     "KillNoRead",        \* a refresh stops a new process that is wrong with no safe read first
     "NoCopyBack",        \* a switch's way back resumes on the old account with no copy back
     "CopyInPlace",       \* a switch's copy back writes in place: a cut copy leaves part of it
-    "BackNewProgram"     \* a switch's way back takes the program from the config in force
+    "BackNewProgram",    \* a switch's way back takes the program from the config in force
+    "CopyOverTurns"      \* a switch's copy writes over a target transcript with turns of its own
 }
 
 ASSUME Break \in Breaks
@@ -341,6 +346,7 @@ ASSUME Refresh => ~(Limited \/ Headless \/ Resumes \/ Unsure \/ Slow \/ Endless)
 \* A switch reads the app's flag on its target and on the old account (Flags); a refresh on the
 \* same account reads none.
 ASSUME Switch \in BOOLEAN /\ (Switch => Refresh) /\ ((Refresh /\ Flags) => Switch)
+ASSUME Retry \in BOOLEAN /\ (Retry => Switch)
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -363,6 +369,15 @@ Phases == {"idle", "draining", "clear", "stopping", "ending", "moved",
 Ids == 1..(MaxDelegates + MaxMsgs + (IF Limited THEN 1 ELSE 0) + (IF Headless THEN 1 ELSE 0))
 Delegates == 1..MaxDelegates
 PromptMark == 0   \* a prompt's turn in a transcript; a row is its id
+
+\* A retry's start: an earlier switch left a transcript on the target. Each side may hold a turn
+\* the other lacks, one the person sent on the old account after the way back (HomeOwn), and one
+\* the earlier new process wrote on the target when its copy back failed (TargetOwn).
+HomeOwn == -2
+TargetOwn == -1
+Earlier == <<PromptMark, HomeOwn>>
+\* The target's transcript: a prefix of the old account's, equal to it, ahead of it, or apart.
+TargetStarts == {<<PromptMark>>, Earlier, Earlier \o <<TargetOwn>>, <<PromptMark, TargetOwn>>}
 
 VARIABLES
     up, restarts,  \* the framework runs; restarts so far
@@ -517,7 +532,9 @@ Init ==
     /\ bg = {} /\ bgCount = 0
     /\ delegates = [d \in Delegates |-> "none"]
     /\ prompts = 0 /\ msgs = 0 /\ crashes = 0
-    /\ transcript = [a \in Accounts |-> <<>>]
+    /\ transcript \in
+           IF Retry THEN {[a \in Accounts |-> IF a = Home THEN Earlier ELSE t] : t \in TargetStarts}
+           ELSE {[a \in Accounts |-> <<>>]}
     /\ phase = "idle" /\ target = Home /\ copied = FALSE /\ resumedWith = <<>>
     /\ record = [pid |-> 1, account |-> Home, status |-> "running"]
     /\ readAt = 0 /\ ends = {} /\ lost = {} /\ turned = TRUE
@@ -1296,11 +1313,15 @@ RefreshKeeps ==
 
 \* A switch copies the old account's transcript to the target once the old process is gone,
 \* under a temporary name renamed into place: whole, or not at all. A copy that fails is a
-\* failed start, and the way back resumes on the old account, which nothing touched.
+\* failed start, and the way back resumes on the old account, which nothing touched. A target
+\* that already holds a transcript (a retry's) is copied over only when it is a prefix of the
+\* old account's; otherwise the copy is refused, naming it, as a failed copy. Under CopyOverTurns
+\* it is copied over whatever it holds.
 CopiedTo ==
     /\ Switch /\ up /\ phase \in {"stopping", "ending"} /\ procs = {} /\ ~Starting
     /\ copyTo = "none"
-    /\ \/ /\ transcript' = [transcript EXCEPT ![target] = transcript[Home]] /\ copyTo' = "done"
+    /\ \/ /\ IsPrefix(transcript[target], transcript[Home]) \/ Break = "CopyOverTurns"
+          /\ transcript' = [transcript EXCEPT ![target] = transcript[Home]] /\ copyTo' = "done"
           /\ UNCHANGED <<phase, reasons>>
        \/ /\ copyTo' = "failed" /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
           /\ UNCHANGED transcript
@@ -1725,5 +1746,12 @@ OnlyTurnsLost == \A l \in lost : l.kind = "turns"
 \* The way back is on the old account and program, as the row holds them. Under BackNewProgram it
 \* runs the program of the config in force.
 BackIsOld == (Refresh /\ phase = "reverted") => (prog = "old" /\ Here = Home)
+
+\* A retry loses no turn that only one side holds: a turn some account's transcript holds is
+\* held by one after each step. Under CopyOverTurns the forward copy drops the target's own.
+NoOwnTurnLost ==
+    [][\A m \in {HomeOwn, TargetOwn} :
+         (\E a \in Accounts : \E k \in DOMAIN transcript[a] : transcript[a][k] = m) =>
+             \E a \in Accounts : \E k \in DOMAIN transcript'[a] : transcript'[a][k] = m]_vars
 
 =============================================================================
