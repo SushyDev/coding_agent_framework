@@ -294,6 +294,14 @@ defmodule CodingAgentFramework.Config do
         Config.new(..., usable: fn account -> account != "side" end)
         #=> {:refused, {:bad, :usable, {:not_usable, #Function<…>}}}
 
+  - `account_check`: whether the app lets a main session start on the account a move or a
+    refresh would take it to (F-849), as data, `{module, opts}`: the module implements
+    `CodingAgentFramework.AccountCheck`'s `check/3`, and the `Mover` asks it of the target
+    before it stops the old process. A no fails the act `{:check, to, why}`, nothing touched.
+    None by default: nothing is asked. A function in its place, or a module without
+    `check/3`, is refused `{:refused, {:bad, :account_check, {:not_account_check, value}}}`;
+    its options as `usable`'s are;
+
   - `merge_check`: whether a main session's `merge` of a pull request may happen (F-481), as
     data, `{module, opts}`: the module implements `CodingAgentFramework.Merge`'s
     `merge_check/3`, given the caller, its project, the repository, the pull request's number
@@ -620,6 +628,7 @@ defmodule CodingAgentFramework.Config do
   """
 
   alias CodingAgentFramework.{
+    AccountCheck,
     ClaudeCLI,
     Copies,
     Handover,
@@ -650,6 +659,7 @@ defmodule CodingAgentFramework.Config do
   # (F-209): an app that sets `usable` there would believe a start is guarded.
   @agent_only [
     :usable,
+    :account_check,
     :tool_hooks,
     :extensions,
     :merge_check,
@@ -712,6 +722,7 @@ defmodule CodingAgentFramework.Config do
     pressure: nil,
     tool_hooks: nil,
     usable: nil,
+    account_check: nil,
     merge_check: nil,
     heavy: [],
     extensions: [],
@@ -826,6 +837,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_usable(Map.get(fields, :usable))) != nil ->
         {:refused, {:bad, :usable, bad}}
+
+      (bad = bad_account_check(Map.get(fields, :account_check))) != nil ->
+        {:refused, {:bad, :account_check, bad}}
 
       (bad = bad_merge_check(Map.get(fields, :merge_check))) != nil ->
         {:refused, {:bad, :merge_check, bad}}
@@ -1418,6 +1432,19 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp bad_widget_rules(other), do: {:not_widget_rules, other}
+
+  # Why `account_check` is out of shape, or nil, as `usable` is (F-849).
+  defp bad_account_check(nil), do: nil
+
+  defp bad_account_check({module, opts} = entry) when is_atom(module) do
+    cond do
+      not AccountCheck.implemented?(module) -> {:not_account_check, entry}
+      (bad = not_data(opts)) != nil -> bad_data(module, bad)
+      true -> nil
+    end
+  end
+
+  defp bad_account_check(other), do: {:not_account_check, other}
 
   # Why `merge_check` is out of shape, or nil: a `{module, opts}` whose module has
   # `merge_check/3` and whose options are data, as `usable`'s are.

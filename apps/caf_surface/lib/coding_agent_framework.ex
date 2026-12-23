@@ -92,7 +92,8 @@ defmodule CodingAgentFramework do
 
   use Supervisor
 
-  alias CodingAgentFramework.{AbsentMains, Accounts, Acts, AppWidgets, ClaudeCLI, Copies}
+  alias CodingAgentFramework.{AbsentMains, AccountCheck, Accounts, Acts, AppWidgets, ClaudeCLI}
+  alias CodingAgentFramework.Copies
   alias CodingAgentFramework.{Delegates, Feeds, Grants, Handover}
 
   alias CodingAgentFramework.{
@@ -2215,6 +2216,7 @@ defmodule CodingAgentFramework do
              usage: pid.(:usage),
              acts: pid.(:acts),
              usable: usable(c, w, pid),
+             account_check: AccountCheck.function(c.account_check, pid),
              launch: &launch(c, w, pid, &1, &2),
              programs: &launchable(c, &1),
              facts: &refresh_facts(w, pid, &1, &2),

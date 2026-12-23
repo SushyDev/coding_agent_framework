@@ -1267,6 +1267,61 @@ defmodule CodingAgentFramework.MoverTest do
     assert %{account: "work", move: nil, status: "running", pid: ^pid} = row(ctx, "main")
   end
 
+  # F-849, Move.tla's NoStopOnUnfit: the app's account check refuses the target at the move's
+  # begin, so the act fails before the stop, and the old process is never touched.
+  test "a move the app's account check refuses fails before its stop, nothing touched", ctx do
+    main(ctx)
+    %{pid: pid} = row(ctx, "main")
+    checking(ctx, [{:refused, "lacks a feature"}])
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert ["check", "spare", ["app", "lacks a feature"]] = JSON.decode!(failed(ctx, act))
+    assert %{account: "work", move: nil, status: "running", pid: ^pid} = row(ctx, "main")
+
+    dir = ctx.dirs["spare"]
+    assert_received {:checked, %{account: "spare", config_dir: ^dir, agent: "main", act: :move}}
+  end
+
+  # F-849, Break BrokenIsYes: a check past its bound is a refusal with its own reason, never a
+  # yes; the Mover answers meanwhile, since the check runs in the step's task.
+  test "a check past its bound refuses the move as a timeout", ctx do
+    main(ctx)
+    %{pid: pid} = row(ctx, "main")
+    checking(ctx, [{:sleep, 60_000}], 200)
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert ["check", "spare", ["timeout", 200]] = JSON.decode!(failed(ctx, act))
+    assert %{account: "work", move: nil, status: "running", pid: ^pid} = row(ctx, "main")
+  end
+
+  # F-849, Move.tla's StopDeclined (Break BeginOnly): the check is asked again right before the
+  # stop. A no there gives the move up, and the session runs on on its own account.
+  test "a check that says no right before the stop gives the move up", ctx do
+    main(ctx)
+    %{pid: pid} = row(ctx, "main")
+    checking(ctx, [:ok, {:refused, "lost the feature"}])
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert ["check", "spare", ["app", "lost the feature"]] = JSON.decode!(failed(ctx, act))
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == nil))
+    assert %{account: "work", status: "running", pid: ^pid} = row(ctx, "main")
+    assert alive?(pid)
+    assert {:ok, %{detail: detail}} = Acts.get(ctx.acts, act)
+    assert %{"checked" => ["spare"]} = JSON.decode!(detail)
+  end
+
+  # F-849, Break CheckAfterStop: the check is asked at the begin and before the stop, and
+  # never once the stop went: not at the resume on the target.
+  test "a move the check allows asks it at its begin and before its stop, never after", ctx do
+    main(ctx)
+    checking(ctx, [:ok])
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert [%{account: "spare", act: :move}, %{account: "spare", act: :move}] = checks()
+  end
+
   # Move.tla's CallerKnowsMove and MoveCallAnswered (F-573; Break StepInCall): a step the test
   # holds, the account's `usable:` check here (Logins' `claude auth status` in the app), runs
   # outside the call, so the move answers its act at once and the Mover answers other calls
@@ -1840,6 +1895,39 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   defp mover, do: Process.get(:mover)
+
+  # F-849: the `Mover` started again with an account check the test plays. Each request goes to
+  # the test as `{:checked, request}`, and the answers are taken in order, the last one
+  # standing. `{:sleep, ms}` answers nothing for that long.
+  defp checking(ctx, answers, bound \\ scaled(5_000)) do
+    test = self()
+    plan = start_supervised!(Supervisor.child_spec({Agent, fn -> answers end}, id: :check))
+
+    check = fn request ->
+      send(test, {:checked, request})
+
+      case Agent.get_and_update(plan, fn
+             [last] -> {last, [last]}
+             [next | rest] -> {next, rest}
+           end) do
+        {:sleep, ms} -> Process.sleep(ms)
+        answer -> answer
+      end
+    end
+
+    GenServer.stop(mover())
+    opts = Keyword.merge(ctx.mover_opts, account_check: check, check_bound: bound)
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+  end
+
+  # Every request the check was asked so far, oldest first.
+  defp checks do
+    receive do
+      {:checked, request} -> [request | checks()]
+    after
+      0 -> []
+    end
+  end
 
   # The reason of act `act` once it settled failed.
   defp failed(ctx, act) do

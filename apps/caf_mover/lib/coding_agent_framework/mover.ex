@@ -155,6 +155,13 @@ defmodule CodingAgentFramework.Mover do
   transcript that is the start of the target's (CopiedBack, `CopiesOnlyGrow`); what cannot
   come back is named in the act's reason. The way back then resumes on the old account.
 
+  The app may declare an account check (F-849, `account_check:`). It is asked of the target
+  at a move's begin, right before each stop request of a move, and at a refresh's or a
+  switch's begin, on its own account too. A no fails the act `{:check, to, why}` before the
+  old process is stopped, and the session runs on. Nothing after the stop asks it: neither
+  the resume on the target nor the way back. The act's detail names the accounts it passed,
+  `checked: [to]`.
+
   `cue/2` takes the cues `reads/0` declares; each answers at once.
   """
 
@@ -163,6 +170,7 @@ defmodule CodingAgentFramework.Mover do
   require Logger
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Store, Transcripts, Usage, Watch}
+  alias CodingAgentFramework.Mover.Check
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
@@ -174,6 +182,8 @@ defmodule CodingAgentFramework.Mover do
   @drain 600_000
   # Each stop's own deadline in `Sessions`.
   @stop 30_000
+  # The account check's bound (F-849): it reads one account's files, so 10 s is ample.
+  @check_bound 10_000
   # A resume's deadline in `Sessions`, which bounds the launch that carries its first row.
   @resume 30_000
   # F-687: the steps that may launch, run at once on the host; the others wait their turn.
@@ -216,6 +226,12 @@ defmodule CodingAgentFramework.Mover do
   `Accounts.ready/2`) and `clock:`
   (wall-clock ms: the clock `Registry` stamps with, since a refresh's `facts:` compares them).
 
+  `account_check:` is the app's check of a target account (F-849), a function of a request
+  `%{account, config_dir, agent, act, program}` answering `:ok` or `{:refused, reason}`.
+  `act` is `:move`, `:refresh` or `:switch`, and `program` is `%{release, model}` that will
+  run on the target. It is asked through `Mover.Check.ask/3`, bounded by `check_bound:` (ms,
+  10 s by default). None by default: nothing is asked.
+
   A refresh (F-788) also needs `facts:`, a function of an agent row and `[since: ms]` that
   answers as `CodingAgentFramework.Handover.Facts.reported/2` (read until `verify_wait:`, ms,
   2 min by default): `:not_running`, `{:not_read, why}`,
@@ -242,7 +258,9 @@ defmodule CodingAgentFramework.Mover do
   (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. The target account
   must have trusted the agent's folder (its row's `cwd`, `Accounts.trusted/2`, F-831); if not,
   or if that cannot be read, the act fails `{:trust, to, why}` before the stop, and the old
-  process is never touched. Refused with
+  process is never touched. The app's account check, when one is declared, is asked
+  of the target after that, and again right before each stop request: a no fails the act
+  `{:check, to, why}` with the old process untouched (F-849). Refused with
   nothing begun: `:no_session`, `{:not_running, status}`, `{:moving, phase}` (`:begin` while
   the pick runs), `{:same_account, to}`, `{:unknown_account, to}`, `:late` for a call the
   Mover took after its caller's bound, or `Acts`' (`{:claimed, by}` for a move of that process
@@ -286,11 +304,13 @@ defmodule CodingAgentFramework.Mover do
   `account:` another account makes it a handover's switch (`Move.tla`'s Switch), still one act:
   `from` and `to` then name the account too. Its target is read usable first; refused, the act
   fails `{:pick, why}` and nothing is touched. The target must also have trusted the agent's
-  folder, as for a move: if not, the act fails `{:trust, to, why}`, nothing touched. Once the old process is gone the conversation is
-  copied to the target, never over turns the target holds alone (`Transcripts.Copy.grow/4`); a
-  copy refused is a failed start, `{:copy, why}`. The way back first copies what the new
-  process wrote back to the old account, the same way. What cannot come back stays on the
-  target, and the act's reason ends with `{:turns, why}`.
+  folder, as for a move: if not, the act fails `{:trust, to, why}`, nothing touched. The app's
+  account check, when declared, is asked next of the target, for a refresh on its own account
+  too: a no fails the act `{:check, to, why}`, nothing touched (F-849). Once the old process
+  is gone the conversation is copied to the target, never over turns the target holds alone
+  (`Transcripts.Copy.grow/4`); a copy refused is a failed start, `{:copy, why}`. The way back
+  first copies what the new process wrote back to the old account, the same way. What cannot
+  come back stays on the target, and the act's reason ends with `{:turns, why}`.
 
   `key:` is the state the act claims in place of its own, as a move's `key:`: the handover
   queue's one key per agent, target and attempt (`Handover.tla`'s OneActPerAttempt). A claim
@@ -423,6 +443,8 @@ defmodule CodingAgentFramework.Mover do
           launches: Keyword.get(opts, :launches, @launches),
           queue: [],
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
+          account_check: Keyword.get(opts, :account_check),
+          check_bound: Keyword.get(opts, :check_bound, @check_bound),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           mover: self(),
           calls: %{},
@@ -657,7 +679,9 @@ defmodule CodingAgentFramework.Mover do
   defp begin(s, row, to, act, deadline) do
     with {:ok, to} <- target(s, row, to),
          {:ok, account} <- Accounts.ready(s.accounts, to),
-         :ok <- trusted(account, row) do
+         :ok <- trusted(account, row),
+         :ok <- account_checked(s, row, to, :move, current(row)),
+         :ok <- checked_note(s, act, to) do
       case Sessions.begin_move(s.sessions, row.name, %{to: to, act: act, deadline: deadline}) do
         {:ok, _} ->
           :next
@@ -810,6 +834,9 @@ defmodule CodingAgentFramework.Mover do
 
     with :ok <- picked(s, row, to),
          :ok <- switch_trusted(s, row, to),
+         # F-849: on its own account too, since the restart can lose the feature there.
+         :ok <- account_checked(s, row, to, refresh_kind(row, to), program),
+         :ok <- checked_note(s, act, to),
          {:ok, _} <- Sessions.begin_move(s.sessions, row.name, move) do
       :next
     else
@@ -834,6 +861,45 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp trusted(account, _row), do: {:refused, {:trust, account.name, :no_cwd}}
+
+  # F-849 (`Move.tla`'s `check`): the app's account check of `to`, asked in this step's task and
+  # bounded there (`Check.ask/3`), so the Mover's own process never waits on it. Any answer but
+  # `:ok` refuses, with nothing touched. With no check declared nothing is asked.
+  defp account_checked(%{account_check: nil}, _row, _to, _act, _program), do: :ok
+
+  defp account_checked(s, row, to, act, program) do
+    why =
+      case Accounts.config_dir(s.accounts, to) do
+        {:ok, dir} ->
+          request = %{account: to, config_dir: dir, agent: row.name, act: act, program: program}
+          Check.ask(s.account_check, request, s.check_bound)
+
+        refused ->
+          refused
+      end
+
+    case why do
+      :ok -> :ok
+      {_, why} -> {:refused, {:check, to, why}}
+    end
+  end
+
+  # The act names the account the check passed, so a way back to an account never checked
+  # shows as one. With no check declared the detail stays as it was.
+  defp checked_note(%{account_check: nil}, _act, _to), do: :ok
+
+  defp checked_note(s, act, to) do
+    case Acts.note(s.acts, act, :checked, [to]) do
+      {:ok, _} -> :ok
+      other -> other
+    end
+  end
+
+  defp refresh_kind(%{account: to}, to), do: :refresh
+  defp refresh_kind(_row, _to), do: :switch
+
+  # The program a move keeps: the row's own.
+  defp current(row), do: %{release: Map.get(row, :release), model: Map.get(row, :model)}
 
   # A refresh on its own account starts where its account already trusts it.
   defp switch_trusted(_s, %{account: to}, to), do: :ok
@@ -1398,7 +1464,16 @@ defmodule CodingAgentFramework.Mover do
   # the row does. While `Sessions`' row still runs, no SIGTERM went or will go (a late read is
   # refused by the caller's deadline), so the row names the answer (F-690) and the stop is asked
   # again after a step, with no cue. A row stopping is `Sessions`' stop, never asked again.
+  # F-849 (`Move.tla`'s StopDeclined): a drain may take long, so the app's check of the target is
+  # asked again right before each stop; a no gives the move up, and the session runs on.
   defp stop(s, row) do
+    case account_checked(s, row, row.move_to, :move, current(row)) do
+      :ok -> stop_asked(s, row)
+      {:refused, why} -> give_up(s, row, why)
+    end
+  end
+
+  defp stop_asked(s, row) do
     case Sessions.stop(s.sessions, row.name, stop_options(s, :move)) do
       {:ok, _} ->
         :next
