@@ -319,6 +319,31 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert %{move: nil, status: "running"} = row(ctx)
   end
 
+  # Handover.tla's OneActPerAttempt: the queue's key is the act's state, so the act is found
+  # by it, and a claim of a key another act holds begins nothing.
+  test "a refresh under the queue's key claims that state, and is found by it", ctx do
+    key = "handover:main:2.1.330:m-2:1"
+    {:ok, _} = Acts.claim(ctx.acts, "other", "main", key <> "-held", :refresh)
+
+    assert {:refused, {:claimed, "other"}} = refresh(@new, key: key <> "-held")
+    assert %{move: nil, status: "running"} = row(ctx)
+    assert {:refused, {:bad, {:opts, [:key]}}} = refresh(@new, key: "")
+
+    assert {:ok, %{act: act}} = refresh(@new, key: key)
+    assert {:ok, [%{id: ^act, act: "refresh"}]} = Acts.rows(ctx.acts, state: key)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
+  # The queue reads why a refresh was held from the act, not from the display names.
+  test "a refused stop answers its blockers, each by its kind", ctx do
+    plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])
+    assert {:ok, %{act: act}} = refresh()
+
+    assert {:ok, %{outcome: "failed", answer: answer}} = ended(ctx, act)
+    refused = ~s({:box, {:text, "draft"}})
+    assert JSON.decode!(answer) == %{"blockers" => [%{"kind" => "draft", "refused" => refused}]}
+  end
+
   # RefreshRead refused: the act names what held it in the drain's words, and the row runs on.
   test "a refused stop leaves the session running, and the act names the refusal", ctx do
     plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])

@@ -203,8 +203,8 @@ defmodule CodingAgentFramework.Mover do
   (wall-clock ms: the clock `Registry` stamps with, since a refresh's `facts:` compares them).
 
   A refresh (F-788) also needs `facts:`, a function of an agent row and `[since: ms]` that
-  answers as `CodingAgentFramework.Handover.Facts.read/3` (read until `verify_wait:`, ms, 2 min
-  by default): `:not_running`, `{:not_read, why}`,
+  answers as `CodingAgentFramework.Handover.Facts.reported/2` (read until `verify_wait:`, ms,
+  2 min by default): `:not_running`, `{:not_read, why}`,
   `{:old, facts}`, or `{:current, %{release: r, model: m}}` for a report newer than `since`,
   an equal time counting as old. Its `launch:` is given `program: %{release: r, model: m}`
   (the way back's also `effort:`), and its `{:ok, launch}` names what it starts the same way,
@@ -269,21 +269,26 @@ defmodule CodingAgentFramework.Mover do
   process wrote back to the old account, the same way. What cannot come back stays on the
   target, and the act's reason ends with `{:turns, why}`.
 
+  `key:` is the state the act claims in place of its own, as a move's `key:`: the handover
+  queue's one key per agent, target and attempt (`Handover.tla`'s OneActPerAttempt). A claim
+  under a key still open is refused `{:claimed, by}`, and the queue finds its act again by
+  `Acts.rows(acts, state: key)`, since that refusal names no id.
+
+  A refused stop's act also answers what held it, structured, as `%{blockers: list}`: each
+  a map with its `kind` (`sending`, `call`, `background`, `turn`, `dialog`, `draft` or `stop`),
+  as the drain writes them on the row.
+
       Mover.refresh(mover, "handover", "app-main", %{release: "2.1.330", model: "m-2"})
       #=> {:ok, %{act: 15, from: %{release: "2.1.322", model: "m-1"}, to: %{...}}}
   """
   @spec refresh(GenServer.server(), String.t(), String.t(), map, keyword) :: outcome(map)
-  def refresh(mover, actor, name, program, opts \\ [])
+  def refresh(mover, actor, name, program, opts \\ []) do
+    {own, other} = Keyword.split(opts, [:account, :key])
 
-  def refresh(mover, actor, name, program, []),
-    do: call(mover, {:refresh, actor, name, program, nil})
-
-  def refresh(mover, actor, name, program, account: account)
-      when is_binary(account) and account != "",
-      do: call(mover, {:refresh, actor, name, program, account})
-
-  def refresh(_mover, _actor, _name, _program, opts),
-    do: {:refused, {:bad, {:opts, Keyword.keys(opts)}}}
+    if other == [] and Enum.all?(Keyword.values(own), &(is_binary(&1) and &1 != "")),
+      do: call(mover, {:refresh, actor, name, program, own[:account], own[:key]}),
+      else: {:refused, {:bad, {:opts, Keyword.keys(opts)}}}
+  end
 
   @doc """
   Cancels the move of agent `name` while it drains (`draining` or `stopping`), for `by`, the
@@ -495,13 +500,13 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp request({:refresh, actor, name, program, account}, _from, s) do
+  defp request({:refresh, actor, name, program, account, key}, _from, s) do
     row = Agents.get(s.agents, name)
 
     with %{} <- row || {:refused, :no_session},
          to = account || row.account,
          :ok <- refreshable(s, row, program, to),
-         {:ok, state} <- move_state(s, row, nil, "refresh"),
+         {:ok, state} <- move_state(s, row, key, "refresh"),
          detail = refresh_detail(row, program, to),
          {:ok, act} <- Acts.claim(s.acts, actor, name, state, :refresh, detail: detail),
          by = s.clock.() + s.resume_wait,
@@ -825,8 +830,8 @@ defmodule CodingAgentFramework.Mover do
     held = Enum.filter(held(s, row, nil), &(&1["kind"] in ~w(sending call)))
 
     cond do
-      past?(s, row) -> unbegun(s, row, names(s, held(s, row, last_read(row))))
-      held != [] -> unbegun(s, row, names(s, held))
+      past?(s, row) -> unbegun(s, row, held(s, row, last_read(row)))
+      held != [] -> unbegun(s, row, held)
       true -> refresh_stopped(s, row, refresh_stop_asked(s, row))
     end
   end
@@ -835,7 +840,7 @@ defmodule CodingAgentFramework.Mover do
     do: Sessions.stop(s.sessions, row.name, for: :refresh, timeout: s.stop, within: s.stop)
 
   defp refresh_stopped(s, row, {:refused, why}),
-    do: unbegun(s, row, names(s, held(s, row, why)))
+    do: unbegun(s, row, held(s, row, why))
 
   defp refresh_stopped(s, row, {:unknown, _} = unknown), do: stop_unknown(s, row, unknown)
   defp refresh_stopped(_s, _row, _stopped), do: :next
@@ -1084,9 +1089,12 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  # Given up before the stop: the old process runs on, and the act names what held it.
+  # Given up before the stop: the old process runs on, and the act names what held it, in the
+  # drain's words for a person and structured for the handover queue.
   defp unbegun(s, row, held) do
-    with :ok <- settled(s, row, :failed, reason: {:unbegun, held}),
+    fields = [reason: {:unbegun, names(s, held)}, answer: %{blockers: held}]
+
+    with :ok <- settled(s, row, :failed, fields),
          :ok <- clear(s, row) do
       passed(s)
       :ok
@@ -1305,8 +1313,11 @@ defmodule CodingAgentFramework.Mover do
   # The stop's last refusal, kept on the row, so a step on a cue that asks no stop still names
   # the turn or the dialog it found.
   defp last_read(row) do
-    case Enum.find(List.wrap(waits_of(row)["blockers"]), &(&1["kind"] in ~w(turn dialog stop))) do
+    blockers = List.wrap(waits_of(row)["blockers"])
+
+    case Enum.find(blockers, &(&1["kind"] in ~w(turn dialog draft stop))) do
       %{"kind" => "dialog"} -> {:not_idle, "waiting"}
+      %{"kind" => "draft", "refused" => refused} -> {:draft, refused}
       %{"kind" => "stop", "refused" => refused} -> {:stop, refused}
       %{"status" => status} -> {:not_idle, status}
       nil -> nil
@@ -1388,6 +1399,9 @@ defmodule CodingAgentFramework.Mover do
   defp turn(_row, {:not_idle, "shell"}), do: []
   defp turn(_row, {:not_idle, status}), do: [%{"kind" => "turn", "status" => status}]
   defp turn(_row, nil), do: []
+  # A draft in the input box: its own kind, so a reader need not parse the refusal's text.
+  defp turn(_row, {:box, _} = box), do: [%{"kind" => "draft", "refused" => inspect(box)}]
+  defp turn(_row, {:draft, refused}), do: [%{"kind" => "draft", "refused" => refused}]
   # F-788: any other refusal of the stop is named too, not only logged.
   defp turn(_row, {:stop, refused}), do: [%{"kind" => "stop", "refused" => refused}]
   defp turn(_row, refusal), do: [%{"kind" => "stop", "refused" => inspect(refusal)}]
@@ -1470,7 +1484,9 @@ defmodule CodingAgentFramework.Mover do
   defp name(%{"kind" => "dialog", "status" => st}, _now), do: "an open dialog (#{st})"
   defp name(%{"kind" => "sending"} = b, _now), do: "rows being delivered #{inspect(b["ids"])}"
   defp name(%{"kind" => "call"} = b, _now), do: "run_delegate calls #{inspect(b["keys"])}"
-  defp name(%{"kind" => "stop"} = b, _now), do: "the stop's last refusal #{b["refused"]}"
+
+  defp name(%{"kind" => kind} = b, _now) when kind in ~w(draft stop),
+    do: "the stop's last refusal #{b["refused"]}"
 
   @doc """
   An age in ms as its two largest units, as the drain names a blocker's run time.

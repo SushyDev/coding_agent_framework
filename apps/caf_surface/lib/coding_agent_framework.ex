@@ -2200,6 +2200,7 @@ defmodule CodingAgentFramework do
              acts: pid.(:acts),
              usable: usable(c, w, pid),
              launch: &launch(c, pid, &1, &2),
+             facts: &refresh_facts(w, pid, &1, &2),
              groups: drain_groups(w),
              watch: pid.(:watch)
            }
@@ -2568,6 +2569,15 @@ defmodule CodingAgentFramework do
     ]
   end
 
+  # The `Mover`'s `facts:` (F-788): what a refresh's new process reported after its launch,
+  # read as the queue reads an agent.
+  defp refresh_facts(w, pid, row, since: since) do
+    case handover_reading(w, pid, row.name) do
+      {:ok, reading} -> Handover.Facts.reported(reading, since)
+      {:unknown, why} -> {:not_read, why}
+    end
+  end
+
   # An agent's facts as `Handover.Facts.read/3` reads them: its `Registry` row, the account its
   # own row names added, or nil when it does not run. A `Registry` that answers anything else
   # is not a fact: the queue reads again later.
@@ -2717,23 +2727,51 @@ defmodule CodingAgentFramework do
 
   # A moved agent's launch on its new account: a delegate's as `Delegates` keeps it, a main
   # session's from the config, each with a new MCP config. The row's own options are its own.
-  # Both calls share the `Mover`'s one bound (`timeout:`, F-581).
-  defp launch(c, pid, row, timeout: timeout) do
+  # Both calls share the `Mover`'s one bound (`timeout:`, F-581). A refresh's `program:` is
+  # checked first, so a refused one issues nothing (`program_launch/2`).
+  defp launch(c, pid, row, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
     by = System.monotonic_time(:millisecond) + timeout
 
-    base =
-      if row.kind == "delegate",
-        do: Delegates.launch(pid.(:delegates), row.name, timeout: timeout),
-        else: {:ok, [role: :parent, cwd: row.cwd, claude: c.claude, env: c.env]}
+    with {:ok, program} <-
+           if(p = opts[:program], do: program_launch(c.handover, p), else: {:ok, []}),
+         {:ok, launch} <- launch_base(c, pid, row, timeout) do
+      left = [timeout: max(by - System.monotonic_time(:millisecond), 0)]
+      # `MCP` starts after `Mover`: a resume a restart left waits for it, and is not refused.
+      mcp = if mcp = pid.(:mcp), do: issue(mcp, row.name, left), else: {:unknown, :no_mcp}
 
-    left = [timeout: max(by - System.monotonic_time(:millisecond), 0)]
-    # `MCP` starts after `Mover`: a resume a restart left waits for it, and is not refused.
-    mcp = if mcp = pid.(:mcp), do: issue(mcp, row.name, left), else: {:unknown, :no_mcp}
-
-    with {:ok, launch} <- base,
-         {:ok, mcp} <- mcp,
-         do: {:ok, Keyword.merge(launch, tool_timeout: c.tool_timeout, mcp: mcp)}
+      with {:ok, mcp} <- mcp do
+        launch = launch |> Keyword.merge(program) |> Keyword.merge(tool_timeout: c.tool_timeout)
+        {:ok, Keyword.put(launch, :mcp, mcp)}
+      end
+    end
   end
+
+  defp launch_base(_c, pid, %{kind: "delegate"} = row, timeout),
+    do: Delegates.launch(pid.(:delegates), row.name, timeout: timeout)
+
+  defp launch_base(c, _pid, row, _timeout),
+    do: {:ok, [role: :parent, cwd: row.cwd, claude: c.claude, env: c.env]}
+
+  @doc """
+  The launch options a refresh's `program:` asks for (F-788): its `model:`, the way back's
+  `effort:` too, and the program named back, so the `Mover` knows what starts. The instance
+  has one `claude` binary, of the release its `handover` declares, so a program of any other
+  release is refused `{:not_installed, release}`, and with no `handover` every one is.
+
+      iex> handover = %{release: "2.1.330"}
+      iex> CodingAgentFramework.program_launch(handover, %{release: "2.1.330", model: "m-2"})
+      {:ok, [model: "m-2", program: %{release: "2.1.330", model: "m-2"}]}
+      iex> CodingAgentFramework.program_launch(handover, %{release: "2.1.322", model: "m-1"})
+      {:refused, {:not_installed, "2.1.322"}}
+  """
+  @spec program_launch(map | nil, map) :: {:ok, keyword} | {:refused, {:not_installed, term}}
+  def program_launch(%{release: release}, %{release: release, model: model} = program) do
+    effort = if effort = program[:effort], do: [effort: effort], else: []
+    {:ok, [model: model] ++ effort ++ [program: Map.take(program, [:release, :model])]}
+  end
+
+  def program_launch(_handover, program), do: {:refused, {:not_installed, program[:release]}}
 
   # A limited agent whose process is gone, at its reset (F-186): a main is resumed through
   # `Mains`, under its lease, its word the resume's first row. A delegate's word and resume are

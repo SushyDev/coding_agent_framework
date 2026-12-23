@@ -123,5 +123,17 @@ defmodule CodingAgentFramework.HandoverPureTest do
       assert Facts.read(@row, @want, since: 101) == {:not_read, :model}
       assert Facts.read(%{@row | line_at: nil}, @want, since: 1) == {:not_read, :model}
     end
+
+    # The Mover counts a report at exactly its launch time as the old process's, so a line
+    # at `since` is not read and one a moment later is: none is counted twice.
+    test "a refresh reads a line drawn after since, whatever it names, and not one at since" do
+      assert Facts.reported(@row, 99) == {:current, @facts}
+      assert Facts.reported(@row, 100) == {:not_read, :model}
+
+      assert Facts.reported(%{@row | version: "2.1.300"}, 99) ==
+               {:current, %{@facts | release: "2.1.300"}}
+
+      assert Facts.reported(%{@row | alive: :gone}, 99) == :not_running
+    end
   end
 end
