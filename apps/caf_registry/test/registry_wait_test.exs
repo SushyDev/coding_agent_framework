@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.RegistryWaitTest do
   How long a `Registry` call waits behind reads (F-847), run by hand with `mix test --only
   measure`. It prints its times and checks nothing a loaded host could change.
 
-  With a stand-in `cat` that takes `@slow` ms after each file's bytes, it times one read alone;
+  With a stand-in `ps` that takes `@slow` ms after its answer, it times one read alone;
   `rows/3` while a read runs; `n` reads asked at once; and `rows/3` while a turn in flight makes
   the timer read every `follow:` ms. With the host's own programs it times the parts of one read
   over `f` session files: the shell that lists and reads the files, the one `ps`, and the parse
@@ -22,13 +22,13 @@ defmodule CodingAgentFramework.RegistryWaitTest do
     dir = TestHost.test_dir()
     me = String.to_integer(System.pid())
     put(dir, 1, me, "idle")
-    programs = TestHost.programs(TestHost.host(), %{cat: slow_cat(dir)})
+    programs = TestHost.programs(TestHost.host(), %{ps: slow_ps(dir)})
     reg = start(dir, programs: programs)
 
     alone = for _ <- 1..3, do: timed(fn -> {:ok, _} = Registry.read(reg) end)
     row("one read alone", alone)
 
-    # `rows` asked once the read is in its shell, as the stand-in announces.
+    # `rows` asked once the read is in its `ps`, as the stand-in announces.
     File.rm(Path.join(dir, "reading"))
     read = Task.async(fn -> timed(fn -> Registry.read(reg) end) end)
     {:ok, _} = TestHost.await(fn -> if File.exists?(Path.join(dir, "reading")), do: {:ok, 1} end)
@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.RegistryWaitTest do
     dir = TestHost.test_dir()
     me = String.to_integer(System.pid())
     put(dir, 1, me, "busy")
-    programs = TestHost.programs(TestHost.host(), %{cat: slow_cat(dir)})
+    programs = TestHost.programs(TestHost.host(), %{ps: slow_ps(dir)})
     reg = start(dir, programs: programs, interval: 60_000, follow: 200)
     {:ok, _} = Registry.read(reg)
 
@@ -67,7 +67,7 @@ defmodule CodingAgentFramework.RegistryWaitTest do
       programs = TestHost.programs()
       reg = start(dir, programs: programs)
       {:ok, _} = Registry.read(reg)
-      {:ok, paths} = Programs.take(programs, [:sh, :env, :ps, :cat])
+      {:ok, paths} = Programs.take(programs, [:sh, :env, :ps])
       opts = Map.to_list(paths) ++ [timeout: 10_000, proc: "/proc"]
       start = lstart(me)
 
@@ -96,16 +96,16 @@ defmodule CodingAgentFramework.RegistryWaitTest do
     end
   end
 
-  # Writes its bytes, marks that a read is in its shell, then takes `@slow` ms.
-  defp slow_cat(dir) do
-    slow = Path.join(dir, "slow-cat")
-    [sh, cat, sleep] = Enum.map([:sh, :cat, :sleep], &TestHost.program!/1)
+  # Marks that a read is in its `ps`, answers, then takes `@slow` ms. A read runs one `ps`.
+  defp slow_ps(dir) do
+    slow = Path.join(dir, "slow-ps")
+    [sh, ps, sleep] = Enum.map([:sh, :ps, :sleep], &TestHost.program!/1)
     seconds = @slow / 1000
 
     File.write!(slow, """
     #!#{sh}
     : > "#{dir}/reading"
-    #{cat} "$@"; s=$?; #{sleep} #{seconds}; exit $s
+    #{ps} "$@"; s=$?; #{sleep} #{seconds}; exit $s
     """)
 
     File.chmod!(slow, 0o755)
