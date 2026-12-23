@@ -1609,6 +1609,9 @@ defmodule CodingAgentFramework.Delegates do
   # task makes the call again, under the lease the row holds, until the last moment `Sessions`
   # takes one. Each try waits the store's own busy bound in `Sessions`, so no pause is added.
   # Past that moment the answer is a refusal, since no try made anything.
+  # `{:unknown, :deadline}` is not made again (F-818, `StartQueue.tla`'s late Take): `Sessions`
+  # wrote the agent row, and a second call is refused for it while its process runs. The row
+  # stays starting, and Settled reads that agent row.
   defp while_busy(row, by, call, tries \\ 1) do
     case call.() do
       {:unknown, :store_busy} ->

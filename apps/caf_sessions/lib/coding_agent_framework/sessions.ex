@@ -376,6 +376,13 @@ defmodule CodingAgentFramework.Sessions do
   absence of its row as "never reached `Sessions`" passes it, earlier than that reading.
   With none, a start is taken whenever it comes.
 
+  A busy store (F-469, F-790) gives two answers, and they mean different things.
+  `{:unknown, :store_busy}` means the start wrote no row and made no process, and the caller
+  may call again. `{:unknown, :deadline}` means the start wrote its row and the deadline came
+  while a later write was owed: a process may run. The row stays `starting` until a settle
+  decides it, so a caller reads the row and never calls again (F-818, `StartQueue.tla`'s
+  late Take).
+
   An interactive start's pane is read by its release (`claude --version`, the module doc's
   "The release"). A start whose release read failed reads it again at each check while it
   waits, and offers a startup dialog once it is read (F-410); one whose release is still not
@@ -417,6 +424,8 @@ defmodule CodingAgentFramework.Sessions do
   worktree takes the name's worktree as it is, changes and all, refuses one that is not there,
   and runs the setup. Refused `{:missing, :session_id}` when `session_id` is not a string: a
   resume with none would be a new start under the name (F-692).
+  As with a start, `{:unknown, :store_busy}` means no row was written, and `{:unknown,
+  :deadline}` that the row was written and is settled later.
   """
   @spec resume(GenServer.server(), String.t(), struct, String.t(), keyword, keyword) ::
           outcome(map)
@@ -457,6 +466,10 @@ defmodule CodingAgentFramework.Sessions do
   reads idle whatever row to it is `sending`, and a delegate gets `end_session` whatever row
   to it is open, so a session that never settles its row can still be ended. Its caller then
   settles each row left `sending` (`Mailbox.ended_while_sending/3`).
+  A stop that meets a busy store at its first write answers `{:unknown, :store_busy}`, with
+  nothing written. One whose deadline comes while a write is owed answers `{:unknown,
+  :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
+  row is decided once the store is free, by a settle or the stop's late write (F-818).
 
       Sessions.stop(sessions, "main")
       #=> {:ok, :stopped}
@@ -3182,9 +3195,13 @@ defmodule CodingAgentFramework.Sessions do
   defp owner?({ref, _}, _name, %{task: ref}), do: true
   defp owner?(_message, _name, _pending), do: false
 
-  # F-790: each call past its deadline with a message owed is answered `{:unknown,
-  # :store_busy}`, and its messages are dropped, wherever they stand. A start's row is left
-  # starting, for the `:deadline` settle; a stop's late write stays owed, read again first.
+  # F-790: each call past its deadline with a message owed is answered, and its messages are
+  # dropped, wherever they stand. A start's row is left starting, for the `:deadline` settle; a
+  # stop's late write stays owed, read again first. Every such call acted before it was pending:
+  # a start or resume wrote its row, a stop wrote its row `stopping`, pressed a key or sent a
+  # signal. So its answer is `{:unknown, :deadline}`, never `store_busy` (F-818, `StartQueue.tla`'s
+  # late Take): a caller that read `store_busy` as nothing made would start the name again, and
+  # `free/2` would refuse that call for the row this one wrote, while its process runs.
   defp overdue(state) do
     now = state.clock.()
 
@@ -3195,7 +3212,7 @@ defmodule CodingAgentFramework.Sessions do
         state
         |> Skip.forget(mine)
         |> left(name, pending)
-        |> done(name, pending, {:unknown, :store_busy})
+        |> done(name, pending, {:unknown, :deadline})
       else
         state
       end
@@ -3206,7 +3223,7 @@ defmodule CodingAgentFramework.Sessions do
     do: %{state | owed: state.owed ++ [{:stop_late, name, row.pid, row.proc_start}]}
 
   defp left(state, _name, %{kind: kind} = pending) when kind in [:start, :tree, :told] do
-    if stop = pending[:stop], do: GenServer.reply(stop.from, {:unknown, :store_busy})
+    if stop = pending[:stop], do: GenServer.reply(stop.from, {:unknown, :deadline})
     send(self(), :deadline)
     state
   end

@@ -1193,6 +1193,20 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-818 (`StartQueue.tla`'s late Take, SSettle and Settled; NoRefusedRuns): Sessions wrote the
+  # agent row and holds the process, and its check's write meets a busy store past the call's
+  # deadline. The answer is `deadline`, so the call is not made again: `free/2` refused that
+  # second call for the row the first one wrote, while its process ran. The row stays starting
+  # until Sessions' settle reads the agent row, also past the row's own deadline, whether
+  # Delegates' settle runs before Sessions' or after it.
+  describe "a start Sessions answers at its deadline (F-818)" do
+    for order <- [:before, :after] do
+      test "runs and reports to its parent, Delegates' settle #{order} Sessions'", ctx do
+        late_start(ctx, unquote(order))
+      end
+    end
+  end
+
   # F-757 (`StartQueue.tla`'s Send, Reask and NotLost): a start that met a busy store goes on.
   describe "a start that meets a busy store (F-757)" do
     test "a call of Sessions answered store_busy is made again, and the start runs", ctx do
@@ -3776,6 +3790,77 @@ defmodule CodingAgentFramework.DelegatesTest do
       end,
       10_000
     )
+  end
+
+  # A start whose call `Sessions` answers `{:unknown, :deadline}`: the store is held from the
+  # check, the clock moved past both deadlines, then the store is let go. This `Sessions` looks
+  # only when the test asks, so `order` decides whether Delegates' settle reads the agent row
+  # still starting.
+  defp late_start(ctx, order) do
+    alias CodingAgentFramework.Store
+    Process.exit(ctx.sessions, :kill)
+    opts = Keyword.put(ctx.opts, :look, 600_000)
+    child = Supervisor.child_spec({Sessions, opts}, id: make_ref(), restart: :temporary)
+    sessions = start_supervised!(child)
+    launch = ctx.dopts[:launch]
+    {claude, gate} = SessionsSetup.gated(ctx, launch[:claude])
+    restart(ctx, sessions: sessions, launch: Keyword.put(launch, :claude, claude))
+    ctx = %{ctx | sessions: sessions}
+    name = "app-unit-one"
+
+    start = Task.async(fn -> start(ctx, "app", "unit/one") end)
+    assert {:ok, %{deadline: by}} = await(fn -> held_start(sessions, name) end, scaled(20_000))
+    [%{id: id, deadline: deadline}] = Table.latest(ctx.dtable, "test")
+    assert by < deadline
+
+    assert {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, 10_000)
+    File.write!(gate, "")
+    tick(ctx, deadline - Agent.get(ctx.clock, & &1))
+    assert {:ok, _} = await(fn -> owed_check(sessions, name) end, scaled(20_000))
+    send(sessions, :look)
+    refute Map.has_key?(:sys.get_state(sessions, 20_000).pending, name)
+
+    # Delegates takes the answer once its write goes in.
+    :ok = Store.let_go(held)
+    assert {:unknown, :deadline} = Task.await(start, scaled(30_000))
+    %{session_id: sid, started_at: started} = session_row(ctx, name)
+    %{brief_uuid: u} = Table.get(ctx.dtable, id)
+    # Read before Sessions' settle: a row past its deadline with no init read is an orphan.
+    SessionsSetup.stream_until(ctx, sid, &(&1.session_id == sid), scaled(20_000))
+
+    if order == :before do
+      cue(ctx, current(ctx))
+      assert %{status: "starting"} = session_row(ctx, name)
+      assert %{status: "starting"} = Table.get(ctx.dtable, id)
+    end
+
+    assert {:ok, _} = await(fn -> running_by_sessions(ctx, name) end, scaled(20_000))
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status in ~w(running finished)))
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
+    # One call, one process: the brief went in once, and the agent row is the first call's.
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
+    assert %{status: "running", started_at: ^started} = session_row(ctx, name)
+  end
+
+  # The start's process is held: its call waits for the check.
+  defp held_start(sessions, name) do
+    case :sys.get_state(sessions, 20_000).pending[name] do
+      %{kind: :start, first: _} = pending -> {:ok, pending}
+      _ -> nil
+    end
+  end
+
+  defp owed_check(sessions, name),
+    do: if({:check, name} in :sys.get_state(sessions, 20_000).owed, do: {:ok, :owed})
+
+  # Sessions' owed `:deadline` settle, sent again by a look, and a stream cue's settle.
+  defp running_by_sessions(ctx, name) do
+    send(ctx.sessions, :look)
+    Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+    :sys.get_state(ctx.sessions, 20_000)
+    row = session_row(ctx, name)
+    if row.status == "running", do: {:ok, row}, else: row
   end
 
   # F-511: `main`'s start of `app-unit-one`, its call to Sessions held before Sessions writes
