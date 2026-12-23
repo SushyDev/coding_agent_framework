@@ -6689,8 +6689,11 @@ section.
   decision, at 570 s and marks the row "expired". The dialog stays on the screen for a person.
   So no answer goes to a request Claude Code no longer reads.
 - **A restart.** The open requests end with the node. Claude Code reads an error, and the dialog
-  stays for a person. After the restart a row still "held" is "lost", and one "deciding" is
-  "unknown", since its answer may not have gone out; a view shows both. A dialog whose hold is
+  stays for a person. After the restart a row still "held" is "lost": its holder ended before it
+  wrote the row's end. One "deciding" is "unknown": its answer may or may not have gone out. A
+  view shows both. "Lost" does not say that no answer went out. When `Intake` alone ends, a
+  `PreToolUse` deny its callback gave in time still goes out from the plug, which kept it (F-851,
+  `HoldBusy.tla`'s `Lose`), and so may an owed deny sent at its deadline. A dialog whose hold is
   lost is answered by a person, on the screen or through Remote Control.
 - **A stop drains first** (F-335, `Hold.tla`'s `Drains`). The tree's `Intake.Drain` starts right
   after the hooks' listener, so `rest_for_one` stops it first, and its `terminate` calls

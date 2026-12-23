@@ -10,7 +10,9 @@ defmodule CodingAgentFramework.Intake.Plug do
   address, 401 for a wrong secret, 503 when the `Intake` does not answer. A stored event gets
   200 with an empty body; a held `PermissionRequest`, `PreToolUse`, `PostToolUse`, `SessionStart` or
   `Stop` gets its decision, or an empty body at its deadline or at a stop's drain
-  (`Intake.drain/2`), whose write it confirms with `Intake.drained/3`.
+  (`Intake.drain/2`), whose write it confirms with `Intake.drained/3`. A `PreToolUse` deny that
+  the app's callback gave before the deadline is kept here too (F-851). So it still goes out
+  when the `Intake` is held past this plug's own bound, or stops, though no row says so yet.
 
   A waiter (`Intake.waiter_hook/5`) gets 200 at once and a chunked response: a newline every
   `beat` ms, and one at once on `{ref, :beat}`, then its text as the last chunk, or nothing
@@ -102,7 +104,13 @@ defmodule CodingAgentFramework.Intake.Plug do
 
   defp hold(conn, intake, id, ref, wait) do
     mon = Process.monitor(GenServer.whereis(intake) || self())
+    held(conn, intake, id, ref, mon, System.monotonic_time(:millisecond) + wait, nil)
+  end
 
+  # `kept` is a deny the callback's own process sent before the hold's deadline (F-851,
+  # `HoldBusy.tla`'s Answers). This bound and the `Intake`'s end send it, so a step that holds
+  # the `Intake` past this bound never turns a deny into an empty response.
+  defp held(conn, intake, id, ref, mon, until, kept) do
     receive do
       {^ref, {:decision, body}} ->
         # Spec actions AnswerWritten and DecisionHanded: the decision is the response, and the
@@ -111,6 +119,11 @@ defmodule CodingAgentFramework.Intake.Plug do
         Intake.written(intake, id, ref)
         conn
 
+      {^ref, {:kept, body}} ->
+        held(conn, intake, id, ref, mon, until, body)
+
+      # The `Intake` ended the hold with no decision, and its row says so: a kept deny stays
+      # unsent.
       {^ref, :release} ->
         send_resp(conn, 200, "")
 
@@ -121,11 +134,22 @@ defmodule CodingAgentFramework.Intake.Plug do
         Intake.drained(intake, id, ref)
         conn
 
-      # The `Intake` stopped: its next start marks this row lost.
+      # The `Intake` stopped: its next start marks this row lost, and a kept deny still goes
+      # (`HoldBusy.tla`'s Lose with `down`).
       {:DOWN, ^mon, :process, _, _} ->
-        send_resp(conn, 200, "")
+        if kept, do: decision(conn, kept), else: send_resp(conn, 200, "")
     after
-      wait -> send_resp(conn, 200, "")
+      max(until - System.monotonic_time(:millisecond), 0) ->
+        # `HoldBusy.tla`'s PlugBound: a step holds the `Intake` past the hold's deadline, so
+        # this bound ends the request, with the kept deny when there is one. Its row is marked
+        # as after any decision, once the `Intake` reads the mark.
+        if kept do
+          conn = decision(conn, kept)
+          Intake.written(intake, id, ref)
+          conn
+        else
+          send_resp(conn, 200, "")
+        end
     end
   end
 
