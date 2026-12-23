@@ -19,6 +19,11 @@
 (* the row is never left unread for ever (Break "AskOnce": once in all),  *)
 (* and never asks at every settle (Break "CallEachSettle", as before      *)
 (* F-834). A session key is its account and id, so a move asks again.    *)
+(* An ask counts only once its answer shows the session read. A call can  *)
+(* be lost: the reader takes it past its deadline and reads nothing, or   *)
+(* the caller's timeout ends it with the read not known. After a lost ask *)
+(* the row rests, then asks again (Break "AskedAtCall": counted at the    *)
+(* call, so a lost ask leaves the row unread for ever).                   *)
 (*                                                                         *)
 (* The kept turn and its stamp are stored with the row, so they outlive a *)
 (* restart of Delegates. The reader's offsets and rewrites are stored in  *)
@@ -74,10 +79,11 @@ CONSTANTS
     Moves,           \* the most moves of the session to the other account
     Restarts,        \* the most restarts of Delegates
     ReaderRestarts,  \* the most restarts of the reader, each with its table kept or wiped
+    LostAsks,        \* the most asks that end with the read not known
     Break            \* "none", or the guard removed
 
 ASSUME Break \in {"none", "NoRewrites", "NoAccount", "KeepUnfolded", "NoLineage",
-                  "CallEachSettle", "AskOnce"}
+                  "CallEachSettle", "AskOnce", "AskedAtCall"}
 
 Accts == {"a", "b"}
 Other(x) == IF x = "a" THEN "b" ELSE "a"
@@ -104,7 +110,9 @@ VARIABLES
     held,      \* the stamp a settle read, for the text it reads next
     kstamp,    \* the stamp kept with the turn, or None: stored with the row
     kgen,      \* the generation the kept turn was read from: stored with it
-    asked,     \* the session key and reader start the settle last asked under
+    asked,     \* the session key and reader start of the last ask answered read
+    resting,   \* a lost ask's rest: no ask again until it ends
+    lost,      \* the lost asks so far
     calls,     \* ghost: the settle's calls of the reader
     rewrites,  \* the rewrites so far
     moves,     \* the moves so far
@@ -113,7 +121,7 @@ VARIABLES
 
 fileVars == <<acct, size, gen, nextGen, rewrites, moves>>
 readerVars == <<off, fgen, rw, lin, rheld, rinc, rphase, racct, pending, rrestarts>>
-settleVars == <<dphase, held, kstamp, kgen, asked, calls, restarts>>
+settleVars == <<dphase, held, kstamp, kgen, asked, resting, lost, calls, restarts>>
 vars == <<fileVars, readerVars, settleVars>>
 
 \* What a settle reads of the reader, with no file read (`Transcripts.reached/4`).
@@ -132,7 +140,7 @@ Init ==
     /\ lin = [x \in Accts |-> 0] /\ rheld = [x \in Accts |-> FALSE] /\ rinc = 0
     /\ rphase = "idle" /\ racct = "a" /\ pending = FALSE
     /\ dphase = "idle" /\ held = None /\ kstamp = None /\ kgen = 0
-    /\ asked = NoAsk /\ calls = 0
+    /\ asked = NoAsk /\ resting = FALSE /\ lost = 0 /\ calls = 0
     /\ rewrites = 0 /\ moves = 0 /\ restarts = 0 /\ rrestarts = 0
 
 \* Claude Code appends a line to the session's file in its account.
@@ -175,14 +183,33 @@ TimerSize ==
     /\ UNCHANGED settleVars
 
 \* A session the reader does not hold: the settle asks the reader to read it
-\* (`Transcripts.read/3`), once per session key and reader start.
+\* (`Transcripts.read/3`), once per session key and reader start, and not while resting.
 Ask ==
-    /\ dphase = "idle" /\ ~rheld[acct]
+    /\ dphase = "idle" /\ ~rheld[acct] /\ ~resting
     /\ IF Break = "AskOnce" THEN asked = NoAsk ELSE asked # <<acct, rinc>>
     /\ Sizing(acct)
-    /\ dphase' = "calling" /\ asked' = <<acct, rinc>> /\ calls' = calls + 1
+    /\ dphase' = "calling" /\ calls' = calls + 1
+    /\ asked' = IF Break = "AskedAtCall" THEN <<acct, rinc>> ELSE asked
     /\ UNCHANGED fileVars /\ UNCHANGED <<off, fgen, rw, lin, rheld, rinc, rrestarts>>
-    /\ UNCHANGED <<held, kstamp, kgen, restarts>>
+    /\ UNCHANGED <<held, kstamp, kgen, resting, lost, restarts>>
+
+\* An ask is lost: the reader took it past its deadline and read nothing
+\* (`{:unknown, :late}`), or the caller's timeout ended it and the read may
+\* still run. The reader stands, and the row rests.
+LostAsk ==
+    /\ dphase = "calling" /\ lost < LostAsks
+    /\ dphase' = "idle" /\ resting' = TRUE /\ lost' = lost + 1
+    /\ \/ rphase' = "idle"
+       \/ UNCHANGED rphase
+    /\ UNCHANGED fileVars /\ UNCHANGED <<off, fgen, rw, lin, rheld, rinc, racct, pending, rrestarts>>
+    /\ UNCHANGED <<held, kstamp, kgen, asked, calls, restarts>>
+
+\* The rest ends with time (F-834a's rest: a minute, doubling to five).
+RestEnds ==
+    /\ resting
+    /\ resting' = FALSE
+    /\ UNCHANGED fileVars /\ UNCHANGED readerVars
+    /\ UNCHANGED <<dphase, held, kstamp, kgen, asked, lost, calls, restarts>>
 
 \* Under CallEachSettle, a held session is read at every settle too, as before F-834.
 CallAgain ==
@@ -191,7 +218,7 @@ CallAgain ==
     /\ Sizing(acct)
     /\ dphase' = "calling" /\ calls' = calls + 1
     /\ UNCHANGED fileVars /\ UNCHANGED <<off, fgen, rw, lin, rheld, rinc, rrestarts>>
-    /\ UNCHANGED <<held, kstamp, kgen, asked, restarts>>
+    /\ UNCHANGED <<held, kstamp, kgen, asked, resting, lost, restarts>>
 
 \* The free check found the stamp moved: on to read the text. While it stands, the
 \* settle takes no step for the row at all.
@@ -200,11 +227,11 @@ Look ==
     /\ kstamp # Stamp(acct)
     /\ dphase' = "stamped" /\ held' = Stamp(acct)
     /\ UNCHANGED fileVars /\ UNCHANGED readerVars
-    /\ UNCHANGED <<kstamp, kgen, asked, calls, restarts>>
+    /\ UNCHANGED <<kstamp, kgen, asked, resting, lost, calls, restarts>>
 
 \* The reader's read: a changed file is folded to its end as it is now. A
 \* new file under a fold with an offset is found by its seam and counted.
-\* The session read is held from then on.
+\* The session read is held from then on. An ask it answers counts as asked.
 ReaderRead ==
     /\ rphase = "sized"
     /\ IF pending
@@ -216,8 +243,9 @@ ReaderRead ==
     /\ rheld' = [rheld EXCEPT ![racct] = TRUE]
     /\ rphase' = "idle"
     /\ dphase' = IF dphase = "calling" THEN "read" ELSE dphase
+    /\ asked' = IF dphase = "calling" THEN <<racct, rinc>> ELSE asked
     /\ UNCHANGED fileVars /\ UNCHANGED <<lin, rinc, racct, pending, rrestarts>>
-    /\ UNCHANGED <<held, kstamp, kgen, asked, calls, restarts>>
+    /\ UNCHANGED <<held, kstamp, kgen, resting, lost, calls, restarts>>
 
 \* After a call, the settle reads the stamp: the kept turn while it stands, else on
 \* to read the text.
@@ -227,7 +255,7 @@ Answer ==
          THEN dphase' = "idle" /\ UNCHANGED held
          ELSE dphase' = "stamped" /\ held' = Stamp(acct)
     /\ UNCHANGED fileVars /\ UNCHANGED readerVars
-    /\ UNCHANGED <<kstamp, kgen, asked, calls, restarts>>
+    /\ UNCHANGED <<kstamp, kgen, asked, resting, lost, calls, restarts>>
 
 \* The text as it is now, read from the fold's seam. The seam is there only
 \* in the file the reader folded (abstract: it tells every new file apart).
@@ -245,14 +273,14 @@ Text ==
        \/ UNCHANGED <<kstamp, kgen>>
     /\ dphase' = "idle"
     /\ UNCHANGED fileVars /\ UNCHANGED readerVars
-    /\ UNCHANGED <<held, asked, calls, restarts>>
+    /\ UNCHANGED <<held, asked, resting, lost, calls, restarts>>
 
 \* Delegates restarts: its memory goes, what its rows store stays.
 Restart ==
     /\ restarts < Restarts
     /\ restarts' = restarts + 1
-    /\ dphase' = "idle" /\ held' = None /\ asked' = NoAsk
-    /\ UNCHANGED fileVars /\ UNCHANGED readerVars /\ UNCHANGED <<kstamp, kgen, calls>>
+    /\ dphase' = "idle" /\ held' = None /\ asked' = NoAsk /\ resting' = FALSE
+    /\ UNCHANGED fileVars /\ UNCHANGED readerVars /\ UNCHANGED <<kstamp, kgen, lost, calls>>
 
 \* The reader restarts, and a call under way fails. Its table is kept, and it holds
 \* again what the table holds; or the table is wiped or new, and it holds nothing, its
@@ -266,16 +294,17 @@ ReaderRestart ==
        \/ /\ off' = [x \in Accts |-> 0] /\ fgen' = gen /\ rw' = [x \in Accts |-> 0]
           /\ lin' = [x \in Accts |-> lin[x] + 1] /\ rheld' = [x \in Accts |-> FALSE]
     /\ UNCHANGED fileVars /\ UNCHANGED <<racct, pending>>
-    /\ UNCHANGED <<held, kstamp, kgen, asked, calls, restarts>>
+    /\ UNCHANGED <<held, kstamp, kgen, asked, resting, lost, calls, restarts>>
 
 Next ==
-    \/ Append \/ Rewrite \/ Move \/ TimerSize \/ Ask \/ CallAgain \/ Look
-    \/ ReaderRead \/ Answer \/ Text \/ Restart \/ ReaderRestart
+    \/ Append \/ Rewrite \/ Move \/ TimerSize \/ Ask \/ LostAsk \/ RestEnds \/ CallAgain
+    \/ Look \/ ReaderRead \/ Answer \/ Text \/ Restart \/ ReaderRestart
 
 \* The settle's steps happen while they can; an ask may wait for the reader's pass.
+\* A lost ask is not fair: only so many happen (LostAsks).
 Fairness ==
     /\ SF_vars(Ask) /\ WF_vars(ReaderRead) /\ WF_vars(Answer) /\ WF_vars(Text)
-    /\ WF_vars(Look)
+    /\ WF_vars(Look) /\ WF_vars(RestEnds)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -291,7 +320,7 @@ TypeOK ==
     /\ nextGen \in 1..Rewrites + 1
     /\ rphase \in {"idle", "sized"} /\ racct \in Accts /\ pending \in BOOLEAN
     /\ dphase \in {"idle", "calling", "read", "stamped"}
-    /\ kgen \in Gens /\ calls \in Nat
+    /\ kgen \in Gens /\ calls \in Nat /\ resting \in BOOLEAN /\ lost \in 0..LostAsks
     /\ rewrites \in 0..Rewrites /\ moves \in 0..Moves
     /\ restarts \in 0..Restarts /\ rrestarts \in 0..ReaderRestarts
 
@@ -306,8 +335,9 @@ KeptTrue ==
     ((dphase = "read" \/ (dphase = "idle" /\ rheld[acct])) /\ kstamp = Stamp(acct))
         => kgen \in {fgen[acct], gen[acct]} \/ Blind(acct)
 
-\* The settle calls the reader at most once per start of either, and per move.
-CallsBounded == calls <= restarts + rrestarts + moves + 1
+\* The settle calls the reader at most once per start of either, per move, and per
+\* lost ask, each of which came after a rest.
+CallsBounded == calls <= restarts + rrestarts + moves + lost + 1
 
 \* A session the reader does not hold is held again: its row is not skipped for ever.
 HeldAgain == ~rheld[acct] ~> rheld[acct]
