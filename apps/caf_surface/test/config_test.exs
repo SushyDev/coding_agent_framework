@@ -188,6 +188,18 @@ defmodule CodingAgentFramework.ConfigTest do
              {:refused, {:bad, :repo_acts, {"kb", {"land", :argv}}}}
   end
 
+  test "handover is checked whole by the queue's own check, and there is none by default" do
+    assert {:ok, %Config{handover: nil}} = new([])
+    handover = %{release: "2.1.322", agents: %{"app-main" => %{model: "m-1"}}}
+    assert {:ok, %Config{handover: ^handover}} = new(handover: handover)
+
+    assert new(handover: %{handover | release: ""}) ==
+             {:refused, {:bad, :handover, {:release, ""}}}
+
+    assert new(handover: Map.put(handover, :first, ["x-main"])) ==
+             {:refused, {:bad, :handover, {:not_in_agents, :first, "x-main"}}}
+  end
+
   test "widget_rules names a module with the rules' callbacks and data options, or none" do
     assert {:ok, %Config{widget_rules: nil}} = new([])
 

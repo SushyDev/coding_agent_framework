@@ -4408,6 +4408,39 @@ own prompt and its own act, answered by a person and pressed at most once; an an
 read (`answer_dialog/5`'s `at:`), so one meant for a menu that has gone never presses the next.
 The trust and imports dialogs show once a start, so for them a read and a kind are one key.
 
+**The handover** (F-788, `Handover.tla`). The app may declare `handover: %{release:, agents:
+%{name => %{model:, account:}}, first: [], last: []}`: the Claude Code release it wants and,
+per main session, the model and, optionally, the account. With no `handover` there is no
+`Handover` process at all. `Handover` hands each named agent over, one at a time and each at a
+safe moment, by the `Mover`'s refresh (`Mover.refresh/5` with `account:`), and verifies each.
+Its rows survive a restart. It is the last part of the tree, so its end restarts no other
+part.
+
+`Handover.rows(handover)` answers `{:ok, rows}` or an unknown. A row is `%{agent, state,
+reason, since, attempt, target, facts, act, passed}`. `target` and `facts` are `%{release,
+model, account}`; with no `account` declared, the agent's own account is right. `passed` is
+`nil` or `%{by, at}`. Its cue topic is `handover`, sent on each row change. The states and their
+reasons:
+
+- `:current`: its facts read the target.
+- `:waiting`: `{:behind, agent}` (an agent before it is not settled, or another agent's act is
+  under way), `{:held, agent}` (a failure holds the queue), `:not_running`, `{:not_read,
+  :release | :model | :account}`, or why the last stop was refused, each by its own name:
+  `:turn`, `{:background, id, summary}`, `:sending`, `:draft`, `:dialog`, and `:not_begun` for
+  an act the `Mover` swept as not begun.
+- `:handing_over`: `:stopping`, `{:verifying, since}`, `{:stopping_new, reason}` (a wrong new
+  process, stopped on its safe read), `:returning`.
+- `:done`: it reported the target in force now.
+- `:failed`: `%{outcome: :back | :down | :kept, new: reason, old: reason | nil}`. `:kept` means
+  the process was never touched: `new` is `{:refused, why}` and `old` is `nil`. Every outcome
+  holds the queue.
+
+A person acts on a held queue by `Handover.retry(handover, agent, by:, attempt:, timeout:)`,
+only on `:failed`, or `Handover.pass(handover, agent, by:, attempt:, timeout:)`, on `:failed`
+or `:waiting`. `attempt` is the one the person saw, so an old button press cannot act on a newer
+attempt. Both answer `{:ok, row}`, `{:refused, :no_agent | {:state, state} | {:attempt, now} |
+{:sqlite, :busy}}`, or `{:unknown, reason}`.
+
 ## The delegate protocol
 
 A main session calls `start_delegate(project, branch, model, brief)`. The framework:

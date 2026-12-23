@@ -31,8 +31,8 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `ends`, `mcp_http`, `mcp`, `follows`, `services`, `runs_drain`, `runs_follow`, `jobs`, …,
-  `scheduler_drain`, `scheduler`, …, `intake_drain`, `intake_http`.
+  `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`, `services`, `runs_drain`,
+  `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …, `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
   with each reading part's own declaration (`reads/0`) and the topics each writing part
@@ -93,7 +93,7 @@ defmodule CodingAgentFramework do
   use Supervisor
 
   alias CodingAgentFramework.{AbsentMains, Accounts, Acts, AppWidgets, ClaudeCLI, Copies}
-  alias CodingAgentFramework.{Delegates, Grants}
+  alias CodingAgentFramework.{Delegates, Grants, Handover}
 
   alias CodingAgentFramework.{
     Holder,
@@ -1410,7 +1410,8 @@ defmodule CodingAgentFramework do
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
       ends: Ends.reads(),
-      records: Records.reads()
+      records: Records.reads(),
+      handover: Handover.reads()
     ]
   end
 
@@ -1440,7 +1441,8 @@ defmodule CodingAgentFramework do
       refusals: Refusals.writes(),
       watch: Watch.writes(),
       logins: Logins.writes(),
-      records: Records.writes()
+      records: Records.writes(),
+      handover: Handover.writes()
     ]
   end
 
@@ -2532,9 +2534,10 @@ defmodule CodingAgentFramework do
            sweep = &Sessions.sweep(pid.(:sessions), &1)
            {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
          end},
-        # An agent's pane as an app's open chat watches it (F-750). Last, so its restart
-        # restarts no other part; the agent rows give the release its running session started
-        # with, on its own connection (F-768).
+        # An agent's pane as an app's open chat watches it (F-750). Next to last, so its
+        # restart restarts only the handover queue, which reads its own table again; the agent
+        # rows give the release its running session started with, on its own connection
+        # (F-768).
         {:pane_watch,
          fn _ ->
            {PaneWatch,
@@ -2542,7 +2545,46 @@ defmodule CodingAgentFramework do
             locate: &pane_locate(c, w.pane_agents, &1),
             name: {:via, Elixir.Registry, {names(c.instance), :pane_watch}}}
          end}
-      ]
+      ] ++ handover(c, w, notify)
+  end
+
+  # F-788: the handover queue, last, so its end restarts no other part. With no `handover` in
+  # the config there is none. Its rows are its own table's in the home's file.
+  defp handover(%Config{handover: nil}, _w, _notify), do: []
+
+  defp handover(c, w, notify) do
+    {:ok, config} = Handover.Config.new(c.handover)
+
+    [
+      {:handover,
+       fn pid ->
+         {Handover,
+          config: config,
+          db: w.db,
+          host: c.workstation,
+          notify: notify,
+          read: &handover_reading(w, pid, &1)}
+       end}
+    ]
+  end
+
+  # An agent's facts as `Handover.Facts.read/3` reads them: its `Registry` row, the account its
+  # own row names added, or nil when it does not run. A `Registry` that answers anything else
+  # is not a fact: the queue reads again later.
+  defp handover_reading(w, pid, name) do
+    with %{} = row <- Sessions.Agents.get(w.agents, name),
+         true <- Sessions.Agents.running?(row),
+         {:ok, %{rows: files}} <- Registry.rows(pid.(:registry), row.account) do
+      case Sessions.Turn.file(row, files) do
+        nil -> {:ok, nil}
+        file -> {:ok, Map.put(file, :account, row.account)}
+      end
+    else
+      nil -> {:ok, nil}
+      false -> {:ok, nil}
+      :unread -> {:unknown, :registry_unread}
+      other -> {:unknown, {:registry, other}}
+    end
   end
 
   # F-311: what keeps agent `name`'s worktree besides its agent, each part's own rows read
