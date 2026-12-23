@@ -221,6 +221,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     set_facts(ctx, {:not_read, :line})
     assert {:ok, %{act: act}} = refresh()
     assert {:ok, new} = row_when(ctx, &(&1.move == "verifying" and &1.status == "running"))
+    assert {:refused, :refresh} = Mover.cancel(mover(), "operator", "main")
 
     Process.exit(mover(), :kill)
     MoverSetup.restart(ctx)
@@ -242,6 +243,26 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert Agents.free?(returning)
 
     Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:launch, :program_ignored}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.session_id == ctx.sid
+    old = old_program(ctx.before)
+    assert asked(ctx) == [@new, old, old]
+  end
+
+  # RefreshBack is not bounded by time: a framework stopped in `returning` before its first
+  # resume, and started after the deadline, still asks the old program once.
+  test "a restart past the deadline with nothing asked still resumes the old program", ctx do
+    plan(ctx, :launch, [:ignored, {:hold, self()}])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:launch_held, _hook}, scaled(15_000)
+    assert %{move: "returning", move_deadline: deadline} = row(ctx)
+
+    Process.exit(mover(), :kill)
+    Agent.update(ctx.clock, fn _ -> deadline + 1 end)
     MoverSetup.restart(ctx)
 
     assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)

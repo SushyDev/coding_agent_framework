@@ -29,14 +29,14 @@ defmodule CodingAgentFramework.Mover do
   `stopping` the row's `move_waits` names its blockers (`Sessions.Agents.move/1`): each
   background command of the session's process by its pid, its command line cut short and its
   start (`groups:`), the turn or a dialog the stop's idle read found, any other refusal of the
-  stop (`stop`, F-788), a row `sending` and a `run_delegate` call waited on. Past the drain's bound (`drain:`), with a blocker still there,
-  the move escalates once: a notice to the agent under the key `drain:<agent>:<bound>`, which
-  `Mailbox` lets in during the move, names each blocker and asks it to end or detach it, and a
-  `drain_blocked` symptom in the `Watch` (`watch:`) names them for the operator. The Mover ends
-  no process: a command it did not start is the agent's or the operator's to end. A blocker's
-  end lets the move go on; the operator's `cancel/3` ends it refused. A move held by a
-  background command is not given up at its deadline once it escalated: it waits on a person,
-  and says so.
+  stop (`stop`, F-788), a row `sending` and a `run_delegate` call waited on. Past the drain's
+  bound (`drain:`), with a blocker still there, the move escalates once: a notice to the agent
+  under the key `drain:<agent>:<bound>`, which `Mailbox` lets in during the move, names each
+  blocker and asks it to end or detach it, and a `drain_blocked` symptom in the `Watch`
+  (`watch:`) names them for the operator. The Mover ends no process: a command it did not
+  start is the agent's or the operator's to end. A blocker's end lets the move go on; the
+  operator's `cancel/3` ends it refused. A move held by a background command is not given up
+  at its deadline once it escalated: it waits on a person, and says so.
   3. `copying`: once the row is free (its process gone, by pid and start time, and its socket
      dead), the transcript `<config>/projects/<cwd>/<session id>.jsonl`, the directory beside
      it of that name and `<config>/session-env/<session id>` are copied into the other
@@ -49,10 +49,10 @@ defmodule CodingAgentFramework.Mover do
      refused because the name's scope unit is still loaded, `{:scope_loaded, unit}`, waits the
      same way (F-573). While it waits, the move's act names the unit in its detail,
      `"waits_on": {"scope_loaded": unit}` (`Acts.note/5`), and any other answer of the resume
-     clears it before the act settles (F-589). Then
-     `Sessions.resume/6` on it with the same session id
-     and name, the launch the app gives (`launch:`, without options, so the row's own are taken again),
-     and so Remote Control and the waiter's hook of that account. An interactive session's
+     clears it before the act settles (F-589). Then `Sessions.resume/6` on it with the same
+     session id and name, the launch the app gives (`launch:`, without options, so the row's
+     own are taken again), and so Remote Control and the waiter's hook of that account. An
+     interactive session's
      first due row goes in as the resume's prompt (`Mailbox.launch/4`, then `launched/3`), since
      the resumed process has no waiter until a turn of it ends. A headless session's goes as
      the first line by its stream, which Claude Code headless needs before it writes its init
@@ -269,7 +269,8 @@ defmodule CodingAgentFramework.Mover do
   operator: its act settles `failed` with reason `{:canceled, by}`, its `drain_blocked` symptom
   passes, and the session runs on on its own account (F-690, `Move.tla`'s Canceled). It ends no
   process. Refused, with nothing changed: `:no_session`, `{:not_draining, phase}` (no move, or
-  one past its drain), or `{:step, :running}` while a step of that move runs (ask again).
+  one past its drain), `:refresh` (a refresh, which has no drain to cancel), or
+  `{:step, :running}` while a step of that move runs (ask again).
 
       Mover.cancel(mover, "operator", "app-main")
       #=> {:ok, :canceled}
@@ -452,7 +453,10 @@ defmodule CodingAgentFramework.Mover do
         {:reply, {:refused, :no_session}, s}
 
       # A refresh's stop is one read, and a row of it free is the launch's (F-788).
-      row.move not in ~w(draining stopping) or row.move_program != nil ->
+      row.move_program != nil ->
+        {:reply, {:refused, :refresh}, s}
+
+      row.move not in ~w(draining stopping) ->
         {:reply, {:refused, {:not_draining, row.move}}, s}
 
       Map.has_key?(s.calls, name) ->
@@ -896,11 +900,15 @@ defmodule CodingAgentFramework.Mover do
 
   # Move.tla's RefreshBack: the old program, model and effort from the row, asked again only
   # while the row is free, so `Sessions` never runs two. It is decided down only here, on a
-  # step that read the row free past the deadline: a resume that answered unknown may be coming
-  # up, so its answer is kept on the row and the row read again.
+  # step that read the row free past the deadline after an attempt: a resume that answered
+  # unknown may be coming up, so its answer is kept on the row and the row read again. With no
+  # attempt on the row (the framework stopped before the first one), it is asked once, whatever
+  # the clock says.
   defp way_back(s, row) do
-    if past?(s, row) do
-      down(s, row, {:unknown_past_deadline, waits_of(row)["unknown"]})
+    tried = waits_of(row)["unknown"]
+
+    if tried && past?(s, row) do
+      down(s, row, {:unknown_past_deadline, tried})
     else
       case launch_for(s, row, program(row, "old")) do
         {:ok, account, launch} ->
