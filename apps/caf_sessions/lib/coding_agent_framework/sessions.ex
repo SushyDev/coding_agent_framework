@@ -1320,11 +1320,16 @@ defmodule CodingAgentFramework.Sessions do
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
+  # F-829 (`Move.tla`'s Written and NotStarting): the row is read before the caller's deadline,
+  # so a late call to a row that starts answers `{:exists, "starting"}`, and its caller waits on
+  # that start; a late call to a free row still answers `caller_gone`. The deadline is checked
+  # again by the claim and inside the row's own write, so a start whose steps outlast its caller
+  # writes no row.
   defp handle_request({{:start, name, account, launch, resume, by}, timeout}, from, state) do
-    with :ok <- in_time(state, name, by),
+    with :ok <- free(state, name),
+         :ok <- in_time(state, name, by),
          launch = model(state, name, resume, launch),
          launch = title(state, name, launch),
-         :ok <- free(state, name),
          {:ok, place} <- place(state, name, launch),
          # Read before the row is written over: what the name's last row left at the path.
          how = start_kind(state, name, place, resume),
@@ -1348,9 +1353,10 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, mcp} <- ClaudeCLI.mcp_configs(account, launch),
          row = Map.put(row, :mcp, JSON.encode!(mcp)),
          {:ok, viewer} <- viewer_command(state, row),
-         {:ok, act} <- claim(state, name, resume) do
+         {:ok, act} <- claim(state, name, resume, by),
+         {:ok, id} <- written(state, row, act, by) do
       # RowWritten: the row first, as starting, with the start's wall-clock deadline.
-      row = Map.put(row, :id, Table.starting(state.db, row))
+      row = Map.put(row, :id, id)
       announce(state, row)
 
       pending = %{
@@ -1385,6 +1391,7 @@ defmodule CodingAgentFramework.Sessions do
            put_in(state.pending[name], %{pending | kind: :tree} |> Map.put(:task, task.ref))}
       end
     else
+      {:late, state} -> {:reply, {:refused, :caller_gone}, state}
       failed -> {:reply, failed, state}
     end
   end
@@ -2149,13 +2156,32 @@ defmodule CodingAgentFramework.Sessions do
   defp limit_screen?(%{state: :dialog, kind: :usage_limit_menu}), do: true
   defp limit_screen?(_screen), do: false
 
-  # A start's or a resume's row in `Acts`, written before the agent row, with no state to claim:
-  # each call is an act of its own. A row that cannot be written starts nothing.
-  defp claim(%{acts: nil}, _name, _resume), do: {:ok, nil}
+  # F-829: the row, unless the caller's deadline passed while the start's steps ran. A late
+  # start's claim is settled `failed`, reason `caller_gone`, before the caller is answered; one
+  # that meets the busy store is owed (`answer_act/3`), never left `claimed`. Every step before
+  # the row that leaves something behind is made again by the next start (the F-829 build note).
+  defp written(state, row, act, by) do
+    case Table.starting(state.db, row, by, state.clock) do
+      {:ok, id} ->
+        {:ok, id}
 
-  defp claim(state, name, resume) do
-    case Acts.claim(state.acts, actor(state), name, nil, if(resume, do: :resume, else: :start)) do
+      {:refused, :caller_gone} = gone ->
+        Logger.debug("a start of #{row.name} past its caller's deadline at its row: not written")
+        {:late, if(act, do: answer_act(state, act, gone), else: state)}
+    end
+  end
+
+  # A start's or a resume's row in `Acts`, written before the agent row, with no state to claim:
+  # each call is an act of its own. A row that cannot be written starts nothing. A claim `Acts`
+  # reads past the caller's deadline writes nothing (F-828), and the start answers `caller_gone`.
+  defp claim(%{acts: nil}, _name, _resume, _by), do: {:ok, nil}
+
+  defp claim(state, name, resume, by) do
+    act = if(resume, do: :resume, else: :start)
+
+    case Acts.claim(state.acts, actor(state), name, nil, act, caller_deadline: by) do
       {:ok, id} -> {:ok, id}
+      {:refused, :caller_gone} = gone -> gone
       other -> {:refused, {:acts, other}}
     end
   end

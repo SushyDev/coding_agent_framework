@@ -343,6 +343,24 @@ defmodule CodingAgentFramework.Sessions.Table do
   """
   @spec starting(db, map) :: integer
   def starting(db, %{} = start) do
+    {:ok, id} = starting(db, start, nil, fn -> 0 end)
+    id
+  end
+
+  @doc """
+  Writes a new start as `starting/2` does, unless its caller has given up (F-829, `Move.tla`'s
+  Written): `clock.()` is read inside the write's own transaction, after it holds the write
+  lock, and at or past `by` nothing is written. A check before the write would not do: the
+  write may wait up to `Store.busy_bound/0` for the lock and then land after its caller read
+  the row free and went on. Answers `{:ok, id}` or `{:refused, :caller_gone}`. A `by` of nil
+  always writes.
+
+      Table.starting(db, start, by, fn -> System.os_time(:millisecond) end)
+      #=> {:refused, :caller_gone}
+  """
+  @spec starting(db, map, integer | nil, (-> integer)) ::
+          {:ok, integer} | {:refused, :caller_gone}
+  def starting(db, %{} = start, by, clock) do
     now = System.os_time(:millisecond)
 
     start =
@@ -366,17 +384,22 @@ defmodule CodingAgentFramework.Sessions.Table do
         "updated_at = excluded.updated_at, " <> reset
 
     Store.transaction(db, fn ->
-      keep_end(db, get(db, start.host, start.name), now)
+      # The lock is held here, so no write of this row can come after this read of the clock.
+      if by && clock.() >= by do
+        {:refused, :caller_gone}
+      else
+        keep_end(db, get(db, start.host, start.name), now)
 
-      [[id]] =
-        Store.insert(
-          db,
-          "agents",
-          fields,
-          "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
-        )
+        [[id]] =
+          Store.insert(
+            db,
+            "agents",
+            fields,
+            "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
+          )
 
-      id
+        {:ok, id}
+      end
     end)
   end
 

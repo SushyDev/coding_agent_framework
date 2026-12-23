@@ -33,6 +33,7 @@ defmodule CafMover.MixProject do
       {:caf_cues, in_umbrella: true, only: :test},
       {:caf_grants, in_umbrella: true, only: :test},
       {:caf_holder, in_umbrella: true, only: :test},
+      {:caf_inlet, in_umbrella: true, only: :test},
       {:caf_intake, in_umbrella: true, only: :test},
       {:caf_recoveries, in_umbrella: true, only: :test},
       {:caf_registry, in_umbrella: true, only: :test},

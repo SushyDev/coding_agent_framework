@@ -1627,6 +1627,7 @@ defmodule CodingAgentFramework.Mover do
   defp name(%{"kind" => "call"} = b, _now), do: "run_delegate calls #{inspect(b["keys"])}"
 
   defp name(%{"kind" => "stop", "unknown" => why}, _now), do: "the stop's unknown answer (#{why})"
+
   defp name(%{"kind" => kind} = b, _now) when kind in ~w(draft stop),
     do: "the stop's last refusal #{b["refused"]}"
 
@@ -1677,14 +1678,121 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # Resumed, or waiting for `Sessions` to settle a resume it answered unknown. A row that runs
-  # on the move's account is moved, whether or not this process saw the resume's answer.
+  # is adopted on whatever account it runs (F-829, `Move.tla`'s LateUp), whether or not this
+  # process saw the resume's answer: a start an earlier resume left may come up after a way
+  # back. A row that still starts (`starting`, or standing at a `dialog`) is waited on up to
+  # the resume's deadline, then the move ends standing (`Move.tla`'s StartBound).
   defp resuming(s, row) do
     cond do
-      Agents.running?(row) and row.account == row.move_to -> done(s, row)
+      Agents.running?(row) -> adopted(s, row)
       Agents.free?(row) -> resume(s, row)
+      past?(s, row) and row.status in ~w(starting dialog) -> standing(s, row)
       true -> :ok
     end
   end
+
+  # F-829: the act says where the session runs. On the move's account it is moved (`done/2`).
+  # At home before a way back the act settles `failed`, the session back, never moved. On
+  # another account after a way back (the old target, where an earlier start came up) the way
+  # back's act was settled `failed` already, so a second act records it moved there, naming the
+  # account; its state is the way back's deadline, so the record is made once.
+  defp adopted(s, row) do
+    cond do
+      row.account == row.move_to ->
+        done(s, row)
+
+      row.account == row.move_from ->
+        why = {:resume, {:running_on, row.account}}
+        Logger.warning("mover: #{row.name} came up back on #{row.account}")
+
+        with :ok <- settled(s, row, :failed, reason: why, answer: row.move_to),
+             do: cleared(s, row)
+
+      # A third account, before any way back: the act is still open, and the session is away.
+      row.move_to != row.move_from ->
+        with :ok <- settled(s, row, :verified, acted: true, answer: row.account),
+             do: cleared(s, row)
+
+      true ->
+        Logger.warning("mover: #{row.name} came up on #{row.account} after its way back")
+        state = "move:#{row.name}:#{row.move_deadline}:on"
+        detail = %{account: row.account, after: "way_back"}
+
+        case Acts.record(s.acts, actor(s), row.name, :move, :verified, [detail: detail],
+               state: state
+             ) do
+          {:unknown, _} -> :again
+          _recorded -> cleared(s, row)
+        end
+    end
+  end
+
+  # F-829 (`Move.tla`'s StartBound, MoveEndsKnown, OneStartAtATime): the resume's deadline
+  # passed while the row still starts, as a start standing at a dialog may for ever. The move
+  # ends: its act fails, naming the row's status, its account and its dialog; its parent is
+  # told the same; the row's move is cleared, so it can be stopped, resumed or moved again. The
+  # Mover starts nothing over the start that stands, which is a person's to answer.
+  defp standing(s, row) do
+    why = {:standing, standing_detail(row)}
+    Logger.warning("mover: #{row.name} stands at #{row.status} on #{row.account}: move ended")
+    told = tell_standing(s, row, why)
+
+    settle =
+      if row.move_to != row.move_from,
+        do: settled(s, row, :failed, reason: why, answer: row.move_to, detail: %{told: told}),
+        else: record_standing(s, row, why, told)
+
+    with :ok <- settle, do: cleared(s, row)
+  end
+
+  # The prompt's id as the inbox names a startup dialog: by the row's name, start and kind.
+  defp standing_detail(row) do
+    dialog =
+      case Agents.dialog(row) do
+        %{kind: :start_menu, at: at} -> "dialog:#{row.name}:#{at}:start_menu"
+        %{kind: kind} -> "dialog:#{row.name}:#{row.started_at}:#{kind}"
+        nil -> nil
+      end
+
+    %{status: row.status, account: row.account, dialog: dialog}
+  end
+
+  # After a way back its act is settled already: the end is a record of its own, made once.
+  defp record_standing(s, row, why, told) do
+    state = "move:#{row.name}:#{row.move_deadline}:standing"
+
+    case Acts.record(
+           s.acts,
+           actor(s),
+           row.name,
+           :move,
+           :failed,
+           [reason: why, detail: %{told: told}],
+           state: state
+         ) do
+      {:unknown, _} -> :again
+      _recorded -> :ok
+    end
+  end
+
+  defp tell_standing(s, %{kind: "delegate", parent: parent} = row, {:standing, d})
+       when is_binary(parent) do
+    at = if d.dialog, do: " at its dialog #{d.dialog}", else: ""
+
+    text =
+      "Delegate #{row.name} did not come up: its start on #{d.account} is #{d.status}#{at}. " <>
+        "Its move from #{row.move_from} ended, and nothing else was started. " <>
+        "Answer the dialog, or stop it and resume it."
+
+    key = "move:standing:#{row.name}:#{row.move_deadline}"
+
+    case Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice) do
+      {:ok, _} -> parent
+      {_, reason} -> {:not_told, parent, reason}
+    end
+  end
+
+  defp tell_standing(_s, _row, _why), do: :ledger
 
   # The phase `resuming` with the resume's own deadline (F-211), then the resume. The deadline
   # goes in `move_deadline`, which the drain and the stop read only before the copy. It is
@@ -1877,6 +1985,12 @@ defmodule CodingAgentFramework.Mover do
     if Agents.limit(row), do: left_gone(s, row, {:resume, why}), else: stranded(s, row, why)
   end
 
+  # F-829 (`Move.tla`'s NotStarting): `{:exists, status}` while the row still starts is no
+  # refusal of the account. That start is waited on, up to the resume's deadline.
+  defp resumed(s, row, {:refused, {:exists, _}} = answer) do
+    if Agents.free?(row), do: back(s, row, {:resume, elem(answer, 1)}), else: resuming(s, row)
+  end
+
   defp resumed(s, row, {:refused, why}), do: back(s, row, {:resume, why})
 
   # F-581: `Sessions` answered unknown and the row is free, so no process of it runs there. That
@@ -1901,14 +2015,16 @@ defmodule CodingAgentFramework.Mover do
         do: settled(s, row, :verified, acted: true),
         else: :ok
 
-    with :ok <- verified do
-      left_limit(s, row)
+    with :ok <- verified, do: cleared(s, row)
+  end
 
-      case Sessions.move_phase(s.sessions, row.name, nil) do
-        {:ok, _} -> :ok
-        {:refused, :no_move} -> :ok
-        _ -> :again
-      end
+  defp cleared(s, row) do
+    left_limit(s, row)
+
+    case Sessions.move_phase(s.sessions, row.name, nil) do
+      {:ok, _} -> :ok
+      {:refused, :no_move} -> :ok
+      _ -> :again
     end
   end
 
