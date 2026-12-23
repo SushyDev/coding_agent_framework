@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.RepoActs.Table do
   `ReservedOnce`). Each repo's process writes only its own repo's rows, and the rows stay as
   a record.
 
+  `landing` (F-804) is the blob of the file a land of the number pushes, written before its
+  push: a land whose end was not written is still known as its holder's by that blob.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "repo.db")
       iex> {:ok, db} = CodingAgentFramework.RepoActs.Table.open(path)
       iex> CodingAgentFramework.RepoActs.Table.highest(db, "kb", "facts", "K-", 0)
@@ -24,13 +27,13 @@ defmodule CodingAgentFramework.RepoActs.Table do
     ON repo_reservations (repo, folder, prefix, number) WHERE ended_at IS NULL;
   """
 
-  @columns ~w(id repo folder prefix number by at until ended_at ended_by)a
+  @columns ~w(id repo folder prefix number by at until ended_at ended_by landing)a
 
   @type db :: Store.db()
 
-  @doc "Opens (and creates) the file at `path` with the table."
+  @doc "Opens (and creates) the file at `path` with the table; an older file gains `landing`."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: [repo_reservations: ["landing TEXT"]])
 
   @doc "Ends `repo`'s live rows whose `until` is at or before `now`, by `deadline`."
   @spec expire(db, String.t(), integer) :: :ok
@@ -70,32 +73,53 @@ defmodule CodingAgentFramework.RepoActs.Table do
   end
 
   @doc """
-  Ends, by `land`, `by`'s rows in `repo`'s `folder` whose prefix and number begin one of
-  `names` (a path's last part): `K-12` begins `K-12.md` and `K-12-title.md`, not `K-123.md`.
-  A live row ends now; one its deadline ended is landed late, and its end becomes the land's.
-  Another caller's rows stay as they are, so an edit of a record never ends a reservation.
-  Answers how many.
+  Writes each `{id, blob}` of one land as its row's `landing`, in one transaction: all of
+  them or none (`RepoActs.tla`'s `Mark`). Raises `Store.Busy` when the store stays held.
   """
-  @spec land(db, String.t(), String.t(), [String.t()], String.t(), integer) :: non_neg_integer
-  def land(db, repo, folder, names, by, now) do
-    open =
-      Store.select(
-        db,
-        "repo_reservations",
-        @columns,
-        "repo = ?1 AND folder = ?2 AND by = ?3 AND (ended_by IS NULL OR ended_by = 'deadline')",
-        [repo, folder, by]
-      )
+  @spec mark(db, [{integer, String.t()}]) :: :ok
+  def mark(_db, []), do: :ok
 
-    ids =
-      for r <- open,
-          Enum.any?(names, &begins?(&1, key(r))),
-          do: r.id
+  def mark(db, marks) do
+    Store.transaction(db, fn ->
+      for {id, blob} <- marks, do: Store.update(db, "repo_reservations", id, %{landing: blob})
+    end)
 
-    for id <- ids,
-        do: Store.update(db, "repo_reservations", id, %{ended_at: now, ended_by: "land"})
+    :ok
+  end
 
-    length(ids)
+  @doc """
+  `by`'s rows in `repo`'s `folder` that a land of `names` (each a path's last part) ends: those
+  whose prefix and number begin a name, live or ended by their deadline. `K-12` begins `K-12.md`
+  and `K-12-title.md`, not `K-123.md`. Another caller's rows are not among them, so an edit of
+  a record never ends a reservation.
+  """
+  @spec ending(db, String.t(), String.t(), [String.t()], String.t()) :: [map]
+  def ending(db, repo, folder, names, by) do
+    db
+    |> Store.select(
+      "repo_reservations",
+      @columns,
+      "repo = ?1 AND folder = ?2 AND by = ?3 AND (ended_by IS NULL OR ended_by = 'deadline')",
+      [repo, folder, by]
+    )
+    |> Enum.filter(fn r -> Enum.any?(names, &begins?(&1, key(r))) end)
+  end
+
+  @doc """
+  Ends `rows` by `land` at `now`, in one transaction: all of them or none (`RepoActs.tla`'s
+  `Record`). A live row ends now; one its deadline ended is landed late, and its end becomes
+  the land's. Raises `Store.Busy` when the store stays held.
+  """
+  @spec land(db, [map], integer) :: :ok
+  def land(_db, [], _now), do: :ok
+
+  def land(db, rows, now) do
+    Store.transaction(db, fn ->
+      for r <- rows,
+          do: Store.update(db, "repo_reservations", r.id, %{ended_at: now, ended_by: "land"})
+    end)
+
+    :ok
   end
 
   @doc """

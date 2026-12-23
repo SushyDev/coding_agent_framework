@@ -7107,6 +7107,16 @@ The repo and its acts are the app's config, never the framework's code:
   refused land runs nothing. A holder may land its number past its deadline, as no one else is
   ever handed it. A land ends only its caller's reservations. Every new record's number comes
   from `next_number`: without a reservation the check knows no prefix to read a number by.
+- **A land pushed but not recorded** (F-804, `Mark`, `Record`, `Repaired`). A land's push and
+  the end of its reservations are two writes, one at the remote and one in the store, and the
+  second can fail: a busy store, a cut turn. So before its act runs, a land marks each row of a
+  file new at origin with the blob `git add` makes of that file (`landing`), all in one
+  transaction; a busy store refuses the land there, `{:refused, :store_busy}`. After the push,
+  the rows end in one transaction. A busy store at the end answers `ok`, as the push went, with
+  one more line naming the numbers left unrecorded, the same names on the act's row, and a log
+  line. The holder's next land of such a number finds it at origin and passes as an edit when
+  the first commit that added the file holds the mark's blob; it then ends the row. Other bytes
+  are someone else's record, and stay refused `{:taken_at_origin, path}`.
 - **Rows and reach.** Each act, and each next number, is a row in `Acts` before it runs, with
   the caller, the repo, the act and its args, settled with its outcome. The operator reaches
   every repo, a main session the repos of its project, and a delegate only with `delegates:

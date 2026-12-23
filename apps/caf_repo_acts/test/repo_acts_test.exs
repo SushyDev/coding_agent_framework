@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.RepoActsTest do
   # for the app's own, all in the test's directory (F-492, `model/tla/RepoActs.tla`).
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Acts, HttpRemote, RepoActs, Shell, TestHost}
+  alias CodingAgentFramework.{Acts, HttpRemote, RepoActs, Shell, Store, TestHost}
 
   doctest CodingAgentFramework.RepoActs.Table
 
@@ -55,6 +55,13 @@ defmodule CodingAgentFramework.RepoActsTest do
         for f; do cp "$f" facts/; done
         #{git} add facts && #{git} -c user.name=t -c user.email=t@t commit -q -m land &&
           #{git} push -q origin HEAD:main && echo "landed $#" ;;
+      landfail) echo "pushed nothing" >&2; exit 3 ;;
+      landgo)
+        shift
+        for f; do cp "$f" facts/; done
+        #{git} add facts && #{git} -c user.name=t -c user.email=t@t commit -q -m land &&
+          #{git} push -q origin HEAD:main && : > #{dir}/pushed &&
+          while [ ! -e #{dir}/go ]; do #{sleep} 0.05; done && echo "landed $#" ;;
       file)
         shift
         for f; do
@@ -85,6 +92,17 @@ defmodule CodingAgentFramework.RepoActsTest do
       "write" => %{argv: [script, "write", {:arg, "name"}], args: %{"name" => :string}},
       "land" => %{
         argv: [script, "land", {:arg, "files"}],
+        args: %{"files" => {:list, {:path, [drafts]}}},
+        lands: "facts"
+      },
+      # A land that fails after its check, and one that waits for the test's word once it pushed.
+      "landfail" => %{
+        argv: [script, "landfail", {:arg, "files"}],
+        args: %{"files" => {:list, {:path, [drafts]}}},
+        lands: "facts"
+      },
+      "landgo" => %{
+        argv: [script, "landgo", {:arg, "files"}],
         args: %{"files" => {:list, {:path, [drafts]}}},
         lands: "facts"
       },
@@ -611,6 +629,97 @@ defmodule CodingAgentFramework.RepoActsTest do
 
       assert land(c, two, "m2", "K-8.md") == {:ok, ["landed 1"]}
       assert land(c, one, "m1", "K-8-title.md") == {:refused, {:taken_at_origin, "facts/K-8.md"}}
+    end
+  end
+
+  describe "a land pushed but not recorded (F-804)" do
+    defp origin_ls(c),
+      do: run!(c.git, ["-C", c.origin, "ls-tree", "-r", "--name-only", "main"], c.dir)
+
+    test "a mark that meets a busy store refuses the land before its push", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+
+      {:ok, lock} = Store.hold(Path.join(c.dir, "repo.db"))
+      answer = land(c, repos, "m1", "K-8.md")
+      :ok = Store.let_go(lock)
+
+      assert answer == {:refused, :store_busy}
+      refute origin_ls(c) =~ "K-8"
+      assert land(c, repos, "m1", "K-8.md") == {:ok, ["landed 1"]}
+    end
+
+    # The checkout's attributes make LF of CRLF, so the blob the push makes is not the draft's
+    # bytes: the mark is `git add`'s blob, which the repair finds at origin.
+    test "an end that meets a busy store answers ok and names it, and the next land records it",
+         c do
+      File.write!(Path.join(c.work, ".gitattributes"), "*.md text eol=lf\n")
+      commit!(c.git, c.work, "attributes")
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+      draft = Path.join(c.drafts, "K-8.md")
+      File.write!(draft, "one\r\ntwo\r\n")
+
+      {answer, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          land =
+            Task.async(fn -> RepoActs.run(repos, "m1", [{"landgo", %{"files" => [draft]}}]) end)
+
+          pushed = Path.join(c.dir, "pushed")
+
+          {:ok, _} =
+            TestHost.await(fn ->
+              if File.exists?(pushed), do: {:ok, pushed}, else: {:not_yet, nil}
+            end)
+
+          {:ok, lock} = Store.hold(Path.join(c.dir, "repo.db"))
+          File.write!(Path.join(c.dir, "go"), "")
+          answer = Task.await(land, TestHost.scaled(30_000))
+          :ok = Store.let_go(lock)
+          answer
+        end)
+
+      assert answer == {:ok, ["landed 1", "unrecorded: K-8; the next land of them records it"]}
+      assert log =~ "a land of K-8 was pushed, and its end not written"
+
+      assert {:ok, [%{outcome: "verified", detail: detail}]} =
+               Acts.rows(c.ledger, act: "repo:landgo")
+
+      assert detail =~ ~s("unrecorded":["K-8"])
+
+      pushed = String.trim(run!(c.git, ["-C", c.origin, "rev-parse", "main:facts/K-8.md"], c.dir))
+      raw = String.trim(run!(c.git, ["hash-object", "--no-filters", draft], c.dir))
+      assert {:ok, [%{number: 8, ended_by: nil, landing: ^pushed}]} = RepoActs.reservations(repos)
+      refute raw == pushed
+
+      # The holder's next land of its record is an edit, and ends the row by its land.
+      assert land(c, repos, "m1", "K-8.md") == {:ok, ["landed 1"]}
+      assert {:ok, [%{ended_by: "land"}]} = RepoActs.reservations(repos)
+    end
+
+    test "a mark left by a failed land never takes another's record; the very bytes pass", c do
+      repos = c.start.(%{})
+
+      for {caller, n} <- [{"m1", 8}, {"m2", 9}] do
+        assert RepoActs.next_number(repos, caller, "facts", "K-") == {:ok, n}
+        draft = Path.join(c.drafts, "K-#{n}.md")
+        File.write!(draft, "#{caller} K-#{n}.md")
+
+        assert RepoActs.run(repos, caller, [{"landfail", %{"files" => [draft]}}]) ==
+                 {:refused, {:act_failed, 3, "pushed nothing"}}
+      end
+
+      # By hand: K-8 with other bytes, K-9 with the very bytes m2 marked.
+      File.write!(Path.join(c.work, "facts/K-8.md"), "by hand")
+      File.write!(Path.join(c.work, "facts/K-9.md"), "m2 K-9.md")
+      commit!(c.git, c.work, "by hand")
+
+      assert land(c, repos, "m1", "K-8.md") == {:refused, {:taken_at_origin, "facts/K-8.md"}}
+
+      # An edit brings new bytes, as the land's commit needs a change.
+      edit = Path.join(c.drafts, "K-9.md")
+      File.write!(edit, "m2 amended")
+      assert RepoActs.run(repos, "m2", [{"land", %{"files" => [edit]}}]) == {:ok, ["landed 1"]}
     end
   end
 
