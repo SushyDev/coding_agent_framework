@@ -20,10 +20,12 @@ defmodule CodingAgentFramework.Mover do
   2. `stopping`: `Sessions.stop/3` `for: :move`, the SIGTERM by the row's pid and start time
      once the session reads idle (or, at a usage limit, shows Claude Code's own wait or its
      menu: F-191) and no row to it is sending, then the wait for the exit and
-     the dead socket. A stop that answers anything but done is asked again after a step (5 s)
-     by the Mover's own timer while `Sessions`' row still runs, and on each reader's cue
-     (`registry:`, `stream:`), until the move's deadline; the row names the answer, such as
-     `store_busy` (F-827, `Move.tla`'s StopAskedAgain). Once the row is `stopping` the SIGTERM
+     the dead socket. A stop refused by a reading of the turn (a turn, a dialog, a background
+     command) is asked again on a reader's cue (`registry:`, `stream:`), which that end sends.
+     Any other answer but done (unknown, `unread`, no blocker, a row sending, a call) is asked
+     again after a step (5 s) by the Mover's own timer while `Sessions`' row still runs, until
+     the move's deadline; the row names the answer, such as `store_busy` (F-827, `Move.tla`'s
+     StopAskedAgain). Once the row is `stopping` the SIGTERM
      is `Sessions`' alone and the stop is never asked again, whatever the answer said. Each
      stop carries its `caller_deadline:`, so one read after it is given up writes nothing
      (LateStopRead). An interactive
@@ -1027,7 +1029,7 @@ defmodule CodingAgentFramework.Mover do
     case stop do
       nil -> waits(s, row, held)
       # F-827: a refusal is asked again after a step too, as an idle process gives no cue.
-      {:refused, why} -> again(waits(s, row, held(s, row, why)))
+      {:refused, why} -> if timed(s, row, held(s, row, why)) == :retry, do: :again, else: :ok
       {:unknown, _} = unknown -> stop_unknown(s, row, unknown)
       _stopped -> :next
     end
@@ -1379,7 +1381,7 @@ defmodule CodingAgentFramework.Mover do
           why == :evidence and clear?(s, row) -> stop(s, row)
           # F-827: the row runs in phase stopping, so the timer stands (StopAskedAgain), also
           # when `Sessions` wrote it back after a stop whose answer was lost.
-          true -> retry(waits(s, row, held))
+          true -> timed(s, row, held)
         end
     end
   end
@@ -1402,7 +1404,7 @@ defmodule CodingAgentFramework.Mover do
 
           row ->
             if Agents.running?(row),
-              do: retry(waits(s, row, held(s, row, refusal(answer)))),
+              do: timed(s, row, held(s, row, refusal(answer))),
               else: :next
         end
     end
@@ -1411,8 +1413,20 @@ defmodule CodingAgentFramework.Mover do
   defp refusal({:refused, why}), do: why
   defp refusal(unknown), do: unknown
 
-  defp retry(:ok), do: :retry
-  defp again(:ok), do: :again
+  # F-827: the blockers go on the row, and the timer stands (`:retry`) unless one is a reader's
+  # reading: a turn, a dialog, or a background command read by its status or its named group.
+  # Each of those ends with a registry or stream cue, which is evidence, so the stop waits for
+  # it. No blocker, a stop's refusal or unknown, an unread blocker, and a row sending or a call
+  # (whose end is a mailbox cue, not evidence) keep the timer.
+  defp timed(s, row, held) do
+    :ok = waits(s, row, held)
+    if Enum.any?(held, &reading?/1), do: :ok, else: :retry
+  end
+
+  defp reading?(%{"kind" => kind} = blocker) when kind in ~w(turn dialog background),
+    do: not Map.has_key?(blocker, "unread")
+
+  defp reading?(_blocker), do: false
 
   # F-690 (`Move.tla`'s DrainBoundPasses): a drain always has its deadline and its bound on the
   # row, so a restart reads both. A row with none, from an older life, is given them now.

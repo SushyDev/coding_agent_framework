@@ -491,6 +491,35 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
   end
 
+  # F-827: a stop refused by a reading of the turn waits for the reader's cue at the turn's end,
+  # the step that enables IdleRead in Move.tla, so no timer stands and the row is not written
+  # every step. The registry's cue asks it again, and the move goes on.
+  test "a stop refused while a turn runs keeps no timer, and the turn's end cue asks again",
+       ctx do
+    main = main(ctx)
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    stops(ctx, [{:answer, {:refused, {:not_idle, "busy"}}}])
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:stop_asked, 1}, scaled(10_000)
+    assert {:ok, held} = row_when(ctx, "main", &(&1.move == "stopping" and blockers(&1) != []))
+    assert [%{"kind" => "turn", "status" => "busy"}] = blockers(held)
+
+    assert {:ok, state} =
+             await(fn ->
+               state = :sys.get_state(mover())
+               if state.calls == %{}, do: {:ok, state}, else: state
+             end)
+
+    assert state.asks == %{}
+
+    Mover.cue(mover(), %{topic: "registry:test:work", ids: []})
+    assert_receive {:stop_asked, 2}, scaled(10_000)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    refute alive?(main.pid)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
   # F-827, Move.tla's StopGivesUp (GivenUpRuns): a stop that stays unanswered while the row runs
   # is given up at the move's deadline. No SIGTERM went, the session runs on, and the act names
   # the answer.
