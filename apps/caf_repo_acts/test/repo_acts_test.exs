@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.RepoActsTest do
         for f; do cp "$f" facts/; done
         #{git} add facts && #{git} -c user.name=t -c user.email=t@t commit -q -m land &&
           #{git} push -q origin HEAD:main && echo "landed $#" ;;
-      nope) echo "pushed nothing" >&2; exit 3 ;;
+      landfail) echo "pushed nothing" >&2; exit 3 ;;
       landgo)
         shift
         for f; do cp "$f" facts/; done
@@ -96,8 +96,8 @@ defmodule CodingAgentFramework.RepoActsTest do
         lands: "facts"
       },
       # A land that fails after its check, and one that waits for the test's word once it pushed.
-      "nope" => %{
-        argv: [script, "nope", {:arg, "files"}],
+      "landfail" => %{
+        argv: [script, "landfail", {:arg, "files"}],
         args: %{"files" => {:list, {:path, [drafts]}}},
         lands: "facts"
       },
@@ -705,7 +705,7 @@ defmodule CodingAgentFramework.RepoActsTest do
         draft = Path.join(c.drafts, "K-#{n}.md")
         File.write!(draft, "#{caller} K-#{n}.md")
 
-        assert RepoActs.run(repos, caller, [{"nope", %{"files" => [draft]}}]) ==
+        assert RepoActs.run(repos, caller, [{"landfail", %{"files" => [draft]}}]) ==
                  {:refused, {:act_failed, 3, "pushed nothing"}}
       end
 
