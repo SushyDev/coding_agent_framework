@@ -751,7 +751,7 @@ defmodule CodingAgentFramework.Prompts do
             do: shut,
             else: Enum.each(late, &close(s, &1, true)) && shut(s, page)
 
-        ends = of_prompts(s, page, "grant_end", &Map.put(&1, &2, &3))
+        ends = of_prompts(s, page, :grant_end, &Map.put(&1, &2, &3))
 
         prompts =
           Enum.map(page, &(closed(&1, answers[&1.id] || [], shut[&1.id]) |> grant(ends[&1.id])))
@@ -834,7 +834,8 @@ defmodule CodingAgentFramework.Prompts do
   # on the ledger, each answer row joined to its prompt's `opened` fact by that fact's key. One
   # whose row is open or interrupted is taken as listed `answering`, as it was, so the read that
   # lets it go cues it (a dead caller cues nothing); one whose rows are all closed closed while
-  # the inbox was down, so its fact is `late`.
+  # the inbox was down, so its fact is `late`. The `+` keeps SQLite from walking the whole table by
+  # its id to save the sort: it reads the `answer` rows alone (F-785).
   defp rebuild(%{adb: nil} = s), do: s
 
   defp rebuild(s) do
@@ -846,7 +847,7 @@ defmodule CodingAgentFramework.Prompts do
     WHERE a.act = 'answer' AND (a.status IN ('claimed', 'acted') OR
       (a.status = 'interrupted' OR a.status = 'settled' AND a.outcome IN ('verified', 'unknown'))
       AND NOT EXISTS (SELECT 1 FROM acts c WHERE c.target = a.target AND c.state = ?2 || #{prompt}))
-    ORDER BY a.id
+    ORDER BY +a.id
     """
 
     rows = Store.query(s.adb, sql, ["opened:#{s.host}:", "closed:#{s.host}:"])
@@ -871,27 +872,33 @@ defmodule CodingAgentFramework.Prompts do
   # The `answer` rows of these prompts, by prompt id, oldest first. An answer's row is targeted
   # at the prompt's agent, or at its id when it has none (`answering/4`).
   defp answers(s, page) do
-    of_prompts(s, page, "answer", fn acc, prompt, row ->
+    of_prompts(s, page, :answer, fn acc, prompt, row ->
       Map.update(acc, prompt, [row], &(&1 ++ [row]))
     end)
   end
 
-  # The `closed` fact of each of these prompts, by prompt id, targeted as its `opened` fact.
-  defp shut(s, page), do: of_prompts(s, page, "closed", &Map.put(&1, &2, &3))
+  # The `closed` fact of each of these prompts, by prompt id, targeted as its `opened` fact and
+  # read by the key `close/4` wrote it with (F-785).
+  defp shut(_s, []), do: %{}
 
-  defp of_prompts(_s, [], _act, _put), do: %{}
+  defp shut(s, page) do
+    keys = Map.new(page, &{{&1.agent || &1.id, "closed:#{s.host}:#{&1.id}"}, &1.id})
+    args = Enum.flat_map(keys, fn {{target, state}, _id} -> [target, state] end)
+    pairs = Enum.map_join(1..map_size(keys), ",", &"(?#{2 * &1 - 1},?#{2 * &1})")
 
+    for row <- Acts.Table.select(s.adb, "(target, state) IN (VALUES #{pairs})", args),
+        into: %{},
+        do: {keys[{row.target, row.state}], row}
+  end
+
+  # These prompts' rows of `act`, each with its prompt's id, for `put`. A row whose target is no
+  # prompt's here is another's.
   defp of_prompts(s, page, act, put) do
-    targets = page |> Enum.map(&(&1.agent || &1.id)) |> Enum.uniq()
-    ids = MapSet.new(page, & &1.id)
-    marks = Store.marks(length(targets), 2)
-    where = "act = ?1 AND target IN (#{marks})"
+    targets = MapSet.new(page, &(&1.agent || &1.id))
+    ids = page |> Enum.map(& &1.id) |> Enum.uniq()
 
-    for row <- Acts.Table.select(s.adb, where, [act | targets]),
-        prompt = decode(row.detail)["prompt"],
-        prompt in ids,
-        reduce: %{} do
-      acc -> put.(acc, prompt, row)
+    for row <- Acts.Table.prompt_rows(s.adb, act, ids), row.target in targets, reduce: %{} do
+      acc -> put.(acc, decode(row.detail)["prompt"], row)
     end
   end
 

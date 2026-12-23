@@ -16,7 +16,9 @@ defmodule CodingAgentFramework.Acts.Table do
   a pane), and the times `claimed_at`, `acted_at`, `ended_at` and `cleared_at` (a person's
   clear). Every term is stored by `Store.text/1`. Nothing is pruned, so each hot read has an index:
   an actor's open rows (`acts_open`), its rows that wait for a person by reason
-  (`acts_reason`), and its rows of one target over time (`acts_target`).
+  (`acts_reason`), its rows of one target over time (`acts_target`), and the rows that answered a
+  prompt or ended its grant, by the prompt's id in their `detail` (`acts_answer`, `acts_grant_end`,
+  F-785): each holds only its own act's rows, so no other act pays for it.
 
   Opening also takes the rows of the two tables `Acts` replaces (F-126): the `recoveries` table
   in the same file, and the `claims` table of an older claims file, each converted and then
@@ -27,6 +29,10 @@ defmodule CodingAgentFramework.Acts.Table do
 
   @columns ~w(id actor target state act start_id status outcome reason answer detail
               claimed_at acted_at ended_at cleared_at)a
+
+  # The prompt a row's `detail` names. SQLite uses an index on an expression only for a query
+  # that writes the same expression, so both come from here.
+  @prompt "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.prompt') END"
 
   @schema """
   CREATE TABLE IF NOT EXISTS acts (
@@ -39,6 +45,8 @@ defmodule CodingAgentFramework.Acts.Table do
   CREATE INDEX IF NOT EXISTS acts_open ON acts (actor, status);
   CREATE INDEX IF NOT EXISTS acts_reason ON acts (actor, reason);
   CREATE INDEX IF NOT EXISTS acts_target ON acts (actor, target, claimed_at);
+  CREATE INDEX IF NOT EXISTS acts_answer ON acts (#{@prompt}) WHERE act = 'answer';
+  CREATE INDEX IF NOT EXISTS acts_grant_end ON acts (#{@prompt}) WHERE act = 'grant_end';
   """
 
   @type db :: Store.db()
@@ -75,6 +83,30 @@ defmodule CodingAgentFramework.Acts.Table do
   @spec select(db, String.t(), [term]) :: [map]
   def select(db, where, args),
     do: Store.select(db, "acts", @columns, where <> " ORDER BY id", args)
+
+  @doc """
+  The rows of act `act` whose `detail` names one of the prompts `ids`, oldest first, read by the
+  prompt's id and not by its agent's whole history (F-785).
+
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> alias CodingAgentFramework.Acts
+      iex> path = Path.join(dir, "prompt_rows.db")
+      iex> {:ok, acts} = Acts.start_link(db: path, start_id: "s1", host: "laptop", instance: "a")
+      iex> {:ok, id} = Acts.claim(acts, "sam", "alpha", nil, :answer, detail: %{prompt: "ask:1"})
+      iex> {:ok, db} = Acts.Table.open(path)
+      iex> for row <- Acts.Table.prompt_rows(db, :answer, ["ask:1", "ask:2"]), do: row.id == id
+      [true]
+  """
+  @spec prompt_rows(db, :answer | :grant_end, [String.t()]) :: [map]
+  def prompt_rows(_db, _act, []), do: []
+
+  def prompt_rows(db, act, ids) when act in [:answer, :grant_end],
+    do: select(db, prompt_where(act, length(ids)), ids)
+
+  @doc false
+  # Public for the test that reads its query plan. The act is written into the text: SQLite
+  # matches an index's `WHERE` with a literal, never with a bound value.
+  def prompt_where(act, count), do: "act = '#{act}' AND #{@prompt} IN (#{Store.marks(count)})"
 
   # Migration (F-126).
 
