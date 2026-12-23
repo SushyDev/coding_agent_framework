@@ -58,8 +58,9 @@ defmodule CodingAgentFramework.Transcripts.Copy do
   @doc """
   Copies as `copy/4` does, but never over turns only the destination holds: a transcript of
   the session already in `to` must be the start of the source's, byte for byte, or nothing is
-  written and the answer names it, `{:refused, {:not_prefix, path}}` (F-788, `Move.tla`'s
-  CopiedTo and `NoOwnTurnLost`). A handover's switch copies with it both ways, since an earlier
+  written and the answer names it, `{:refused, {:not_prefix, path, how}}` (F-788, `Move.tla`'s
+  CopiedTo and `NoOwnTurnLost`). `how` is `:ahead` when it holds all of the source's and more,
+  `:apart` when each holds turns the other lacks. A handover's switch copies with it both ways, since an earlier
   switch whose copy back failed may have left turns of its own on either side.
 
       iex> alias CodingAgentFramework.{Transcripts, Transcripts.Copy}
@@ -73,7 +74,7 @@ defmodule CodingAgentFramework.Transcripts.Copy do
       iex> Copy.grow(from, to, "/srv/app", "s1")
       :ok
       iex> File.write!(Path.join(to, "projects/-srv-app/s1.jsonl"), "1\\n2\\n3\\n")
-      iex> {:refused, {:not_prefix, path}} = Copy.grow(from, to, "/srv/app", "s1")
+      iex> {:refused, {:not_prefix, path, :ahead}} = Copy.grow(from, to, "/srv/app", "s1")
       iex> File.read!(path)
       "1\\n2\\n3\\n"
   """
@@ -91,18 +92,18 @@ defmodule CodingAgentFramework.Transcripts.Copy do
       {:error, :enoent} -> :ok
       {:error, why} -> {:refused, {:target, why}}
       {:ok, %{size: 0}} -> :ok
-      {:ok, %{size: size}} -> same_start(copy, source, size)
+      {:ok, _} -> same_start(copy, source)
     end
   end
 
-  defp same_start(copy, source, size) do
+  defp same_start(copy, source) do
     with {:ok, own} <- File.read(copy) |> named(:target),
-         {:ok, start} <- File.open(source, [:read, :binary], &IO.binread(&1, size)),
-         true <- start == own or {:refused, {:not_prefix, copy}} do
-      :ok
-    else
-      {:error, why} -> {:refused, {:no_transcript, why}}
-      refused -> refused
+         {:ok, text} <- File.read(source) |> named(:no_transcript) do
+      cond do
+        String.starts_with?(text, own) -> :ok
+        String.starts_with?(own, text) -> {:refused, {:not_prefix, copy, :ahead}}
+        true -> {:refused, {:not_prefix, copy, :apart}}
+      end
     end
   end
 

@@ -534,6 +534,29 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert File.read!(transcript(ctx, "spare")) == File.read!(transcript(ctx, "work"))
   end
 
+  # CopiedTo after a restart: the copy is marked on the row before the launch, so a restart
+  # launches without a second copy, and one process runs, verified.
+  test "a restart after the switch's copy launches once more and copies nothing again", ctx do
+    plan(ctx, :launch, [{:hold, self()}])
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    assert_receive {:launch_held, _hook}, scaled(15_000)
+    assert %{move: "stopping"} = held = row(ctx)
+    assert Agents.move(held).program["copied"] == true
+    copied = Transcripts.Copy.copied_at(transcript(ctx, "spare"))
+    assert is_integer(copied)
+
+    Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "spare", session_id: sid} = row
+    assert sid == ctx.sid and row.pid != ctx.old
+    refute alive?(ctx.old)
+    assert Transcripts.Copy.copied_at(transcript(ctx, "spare")) == copied
+    assert asked(ctx) == [@new, @new]
+  end
+
   # PickRefused: a target the app does not take refuses the switch before its stop.
   test "a switch to an account that is not usable is refused with nothing touched", ctx do
     flag(ctx, "spare")
@@ -592,7 +615,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
     assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
     assert ["back", why] = JSON.decode!(reason)
-    assert why =~ "not_prefix"
+    assert why =~ "not_prefix" and why =~ ":ahead"
     assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
     assert %{account: "work", session_id: sid} = row
     assert sid == ctx.sid
