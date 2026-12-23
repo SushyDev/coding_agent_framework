@@ -119,8 +119,19 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
     GenServer.stop(Process.get(:mover))
+
+    # The app's `usable:`: an account the test flags is refused, as the app would.
+    flags = start_supervised!(Supervisor.child_spec({Agent, fn -> [] end}, id: :flags))
+
+    usable = fn a ->
+      if a in Agent.get(flags, & &1),
+        do: {:refused, {:app, "flagged #{a}"}},
+        else: Accounts.ready(ctx.accounts, a)
+    end
+
     acts = start_supervised!({__MODULE__.RefreshActs, {ctx.acts, plans}})
     opts = ctx.mover_opts |> Keyword.put(:sessions, sessions) |> Keyword.put(:acts, acts)
+    opts = Keyword.put(opts, :usable, usable)
     MoverSetup.restart(%{ctx | mover_opts: opts})
     MoverSetup.set_launch(ctx, &launch(ctx.dir, plans, &1, &2))
 
@@ -137,7 +148,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
         else: {:old, %{}}
     end)
 
-    {:ok, mover_opts: opts, plans: plans, old: pid, sid: sid, before: row(ctx)}
+    {:ok, mover_opts: opts, plans: plans, flags: flags, old: pid, sid: sid, before: row(ctx)}
   end
 
   @doc false
@@ -301,8 +312,8 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:refused, {:bad, :program}} = refresh(%{release: "2.1.330"})
     assert {:refused, :no_session} = Mover.refresh(mover(), "handover", "other", @new)
 
-    assert {:refused, {:bad, {:opts, [:account]}}} =
-             Mover.refresh(mover(), "handover", "main", @new, account: "spare")
+    assert {:refused, {:bad, {:opts, [:force]}}} =
+             Mover.refresh(mover(), "handover", "main", @new, force: true)
 
     assert {:ok, []} = Acts.rows(ctx.acts, act: "refresh")
     assert %{move: nil, status: "running"} = row(ctx)
@@ -509,7 +520,182 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   defp blockers(row), do: ((Agents.move(row) || %{})[:waits] || %{})["blockers"] || []
 
-  defp refresh(program \\ @new), do: Mover.refresh(mover(), "handover", "main", program)
+  # Switch, CopiedTo, RefreshLaunch, Verified: the conversation goes to the target whole, and
+  # the same session runs there on the new program.
+  test "a switch copies the conversation to the other account and verifies it there", ctx do
+    assert {:ok, %{act: act, from: from, to: to}} = refresh(@new, account: "spare")
+    assert from == Map.put(Map.take(ctx.before, [:release, :model]), :account, "work")
+    assert to == Map.put(@new, :account, "spare")
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "spare", session_id: sid} = row
+    assert sid == ctx.sid and row.pid != ctx.old
+    assert File.read!(transcript(ctx, "spare")) == File.read!(transcript(ctx, "work"))
+  end
+
+  # CopiedTo after a restart: the copy is marked on the row before the launch, so a restart
+  # launches without a second copy, and one process runs, verified.
+  test "a restart after the switch's copy launches once more and copies nothing again", ctx do
+    plan(ctx, :launch, [{:hold, self()}])
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    assert_receive {:launch_held, _hook}, scaled(15_000)
+    assert %{move: "stopping"} = held = row(ctx)
+    assert Agents.move(held).program["copied"] == true
+    copied = Transcripts.Copy.copied_at(transcript(ctx, "spare"))
+    assert is_integer(copied)
+
+    Process.exit(mover(), :kill)
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "spare", session_id: sid} = row
+    assert sid == ctx.sid and row.pid != ctx.old
+    refute alive?(ctx.old)
+    assert Transcripts.Copy.copied_at(transcript(ctx, "spare")) == copied
+    assert asked(ctx) == [@new, @new]
+  end
+
+  # VerifyBoundPasses on the target (a login that fails there reports nothing), CopiedBack:
+  # the main is back on its own account, the same session, its conversation whole.
+  test "a switch whose target reports nothing by the verify bound goes back whole", ctx do
+    whole = File.read!(transcript(ctx, "work"))
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    on_target = &(&1.move == "verifying" and &1.status == "running" and &1.account == "spare")
+    assert {:ok, _} = row_when(ctx, on_target)
+
+    Agent.update(ctx.clock, &(&1 + 120_001))
+    Mover.cue(mover(), %{topic: "registry:test"})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:verify, {:not_reported, 120000}}"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert %{account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    assert String.starts_with?(File.read!(transcript(ctx, "work")), whole)
+    assert asked(ctx) == [@new, old_program(ctx.before)]
+  end
+
+  # RefreshBack's failure after a switch: the row is left stopped on its own account, where
+  # its transcript is, and the act names both failures.
+  test "a switch whose way back fails too leaves the row stopped on its own account", ctx do
+    plan(ctx, :launch, [{:answer, {:refused, :no_release}}, {:answer, {:refused, :gone}}])
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["down", ":no_release", "gone"]
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "stopped", account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    refute alive?(ctx.old)
+  end
+
+  # PickRefused: a target the app does not take refuses the switch before its stop.
+  test "a switch to an account that is not usable is refused with nothing touched", ctx do
+    flag(ctx, "spare")
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["pick", ["account", "spare", ["app", "flagged spare"]]] = JSON.decode!(reason)
+    assert %{move: nil, account: "work", pid: pid} = row(ctx)
+    assert pid == ctx.old and alive?(ctx.old)
+    assert asked(ctx) == []
+  end
+
+  # RefreshLaunch's target read again: flagged after the stop, the old account takes it back.
+  test "a target flagged between the stop and the resume goes back to the old account", ctx do
+    plan(ctx, :stop, [{:hold, self()}])
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    assert_receive {:stop_held, holder}, scaled(15_000)
+    flag(ctx, "spare")
+    send(holder, :go)
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["back", why] = JSON.decode!(reason)
+    assert why =~ "flagged spare"
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert %{account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    assert asked(ctx) == [old_program(ctx.before)]
+  end
+
+  # Wrong, RefreshKill, CopiedBack (ConversationWhole): a login that fails after the resume
+  # shows as another report; what the new process wrote comes back to the old account.
+  test "a wrong process on the target is stopped, and what it wrote comes back", ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    on_target = &(&1.move == "verifying" and &1.status == "running" and &1.account == "spare")
+    assert {:ok, _} = row_when(ctx, on_target)
+    append(ctx, "spare", ~s({"type":"user","message":{"content":"on spare"}}\n))
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-1"}})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["back", why] = JSON.decode!(reason)
+    assert why =~ ":wrong"
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert %{account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    assert File.read!(transcript(ctx, "work")) =~ "on spare"
+    assert File.read!(transcript(ctx, "work")) == File.read!(transcript(ctx, "spare"))
+  end
+
+  # A retry (Move.tla's Retry, NoOwnTurnLost): a target holding turns of its own is not copied
+  # over. The copy is refused, naming it, and the session runs on where it was.
+  test "a switch to a target with turns of its own is refused at the copy", ctx do
+    own = File.read!(transcript(ctx, "work")) <> ~s({"type":"user","message":{"content":"own"}}\n)
+    append(ctx, "spare", own)
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["back", why] = JSON.decode!(reason)
+    assert why =~ "not_prefix" and why =~ ":ahead"
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert %{account: "work", session_id: sid} = row
+    assert sid == ctx.sid
+    assert File.read!(transcript(ctx, "spare")) == own
+    refute File.read!(transcript(ctx, "work")) =~ "own"
+    assert asked(ctx) == [old_program(ctx.before)]
+  end
+
+  # CopiedBack refused (CopiesOnlyGrow): an old transcript that is not the start of the
+  # target's is not replaced; what stays on the target is named in the act's reason.
+  test "a copy back onto a transcript that is not its start replaces nothing and names it",
+       ctx do
+    set_facts(ctx, {:not_read, :line})
+    assert {:ok, %{act: act}} = refresh(@new, account: "spare")
+    on_target = &(&1.move == "verifying" and &1.status == "running" and &1.account == "spare")
+    assert {:ok, _} = row_when(ctx, on_target)
+    append(ctx, "spare", ~s({"type":"user","message":{"content":"one"}}\n))
+    append(ctx, "spare", ~s({"type":"user","message":{"content":"two"}}\n))
+    append(ctx, "work", ~s({"type":"user","message":{"content":"apart"}}\n))
+    old = File.read!(transcript(ctx, "work"))
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-1"}})
+
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["back", _why, ["turns", turns]] = JSON.decode!(reason)
+    assert turns =~ "spare" and turns =~ "not_prefix"
+    assert {:ok, %{account: "work"}} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert File.read!(transcript(ctx, "work")) == old
+    assert File.read!(transcript(ctx, "spare")) =~ "two"
+  end
+
+  defp refresh(program \\ @new, opts \\ []),
+    do: Mover.refresh(mover(), "handover", "main", program, opts)
+
+  defp flag(ctx, account), do: Agent.update(ctx.flags, &[account | &1])
+
+  defp transcript(ctx, account) do
+    {:ok, path} = Transcripts.path(ctx.dirs[account], ctx.dir, ctx.sid)
+    path
+  end
+
+  defp append(ctx, account, text) do
+    path = transcript(ctx, account)
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, text, [:append])
+  end
 
   defp mover, do: Process.get(:mover)
 

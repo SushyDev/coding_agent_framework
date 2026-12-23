@@ -723,9 +723,9 @@ defmodule CodingAgentFramework.Sessions do
   way, `{:not_running, status}`, `{:same_account, to}`, or `:no_session`. Answers `{:ok, row}`.
   Option: `:timeout` (ms, default 5 000).
 
-  A refresh (F-788) adds `program: %{old: ..., new: ...}` to `move`: it stays on its account
-  (`to` is that account), begins at `stopping` with no drain, from a running process only, and
-  `move_program` holds the programs.
+  A refresh (F-788) adds `program: %{old: ..., new: ...}` to `move`: it begins at `stopping`
+  with no drain, from a running process only, and `move_program` holds the programs. Its `to`
+  is the agent's own account, or another one for a handover's switch.
 
   A begin taken at or past `deadline` (wall-clock ms on this `Sessions`' `clock:`) answers
   `{:refused, :caller_gone}` and writes nothing, as a late start does (F-788). A begin taken
@@ -1777,9 +1777,6 @@ defmodule CodingAgentFramework.Sessions do
 
         %{account: account} when account == move.to and not is_map_key(move, :program) ->
           {:refused, {:same_account, move.to}}
-
-        %{account: account} when account != move.to and is_map_key(move, :program) ->
-          {:refused, {:other_account, move.to}}
 
         %{status: "running", pid: pid} = row when is_integer(pid) ->
           if Map.has_key?(state.pending, name) do

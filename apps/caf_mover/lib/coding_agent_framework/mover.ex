@@ -134,6 +134,14 @@ defmodule CodingAgentFramework.Mover do
      (RefreshBack); the act settles `failed` with `{:back, first}`. When that fails too, the
      row is left `stopped` with its session id and the act says `{:down, first, second}`.
 
+  A handover's switch (`Move.tla`'s Switch) is a refresh to another account, `account:`. Its
+  target is read usable before anything begins (PickRefused). In `stopping`, once the old
+  process is gone, the conversation is copied to the target (CopiedTo), never over turns the
+  target holds alone (`NoOwnTurnLost`), and the launch reads the target usable again. In
+  `returning`, what the new process wrote comes back to the old account first, only onto a
+  transcript that is the start of the target's (CopiedBack, `CopiesOnlyGrow`); what cannot
+  come back is named in the act's reason. The way back then resumes on the old account.
+
   `cue/2` takes the cues `reads/0` declares; each answers at once.
   """
 
@@ -250,16 +258,29 @@ defmodule CodingAgentFramework.Mover do
   follows on the act (`verified`, or `failed` with `{:unbegun, names}`, `{:back, first}` or
   `{:down, first, second}`) and the row. Refused with nothing begun: `:no_facts` (no `facts:`),
   `:no_session`, `{:not_main, kind}`, `{:moving, phase}`, `{:not_running, status}`, `{:bad,
-  :program}`, `{:same_program, program}`, `:late`, or `Acts`' `{:claimed, by}`. `opts` is for
-  what a later refresh also changes (an account); none is taken yet, so any is refused
-  `{:bad, {:opts, keys}}`.
+  :program}`, `{:same_program, program}`, `:late`, or `Acts`' `{:claimed, by}`; any other
+  option `{:bad, {:opts, keys}}`.
+
+  `account:` another account makes it a handover's switch (`Move.tla`'s Switch), still one act:
+  `from` and `to` then name the account too. Its target is read usable first; refused, the act
+  fails `{:pick, why}` and nothing is touched. Once the old process is gone the conversation is
+  copied to the target, never over turns the target holds alone (`Transcripts.Copy.grow/4`); a
+  copy refused is a failed start, `{:copy, why}`. The way back first copies what the new
+  process wrote back to the old account, the same way. What cannot come back stays on the
+  target, and the act's reason ends with `{:turns, why}`.
 
       Mover.refresh(mover, "handover", "app-main", %{release: "2.1.330", model: "m-2"})
       #=> {:ok, %{act: 15, from: %{release: "2.1.322", model: "m-1"}, to: %{...}}}
   """
   @spec refresh(GenServer.server(), String.t(), String.t(), map, keyword) :: outcome(map)
   def refresh(mover, actor, name, program, opts \\ [])
-  def refresh(mover, actor, name, program, []), do: call(mover, {:refresh, actor, name, program})
+
+  def refresh(mover, actor, name, program, []),
+    do: call(mover, {:refresh, actor, name, program, nil})
+
+  def refresh(mover, actor, name, program, account: account)
+      when is_binary(account) and account != "",
+      do: call(mover, {:refresh, actor, name, program, account})
 
   def refresh(_mover, _actor, _name, _program, opts),
     do: {:refused, {:bad, {:opts, Keyword.keys(opts)}}}
@@ -474,19 +495,20 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp request({:refresh, actor, name, program}, _from, s) do
+  defp request({:refresh, actor, name, program, account}, _from, s) do
     row = Agents.get(s.agents, name)
 
     with %{} <- row || {:refused, :no_session},
-         :ok <- refreshable(s, row, program),
+         to = account || row.account,
+         :ok <- refreshable(s, row, program, to),
          {:ok, state} <- move_state(s, row, nil, "refresh"),
-         detail = %{from: Map.take(row, [:release, :model]), to: program},
+         detail = refresh_detail(row, program, to),
          {:ok, act} <- Acts.claim(s.acts, actor, name, state, :refresh, detail: detail),
          by = s.clock.() + s.resume_wait,
          {:ok, _} <- Acts.acted(s.acts, act, detail: %{begin_by: by}) do
       wake(s, by)
-      s = async(s, row, :begin, fn -> begin_refresh(s, row, program, act, by) end)
-      {:reply, {:ok, %{act: act, from: detail.from, to: program}}, s}
+      s = async(s, row, :begin, fn -> begin_refresh(s, row, program, to, act, by) end)
+      {:reply, {:ok, Map.put(detail, :act, act)}, s}
     else
       refused -> {:reply, refused, s}
     end
@@ -708,17 +730,28 @@ defmodule CodingAgentFramework.Mover do
   defp run(s, %{move: "resuming"} = row, _why), do: resuming(s, row)
 
   # F-788: what a refresh is refused by without reading anything that may wait.
-  defp refreshable(s, row, program) do
+  defp refreshable(s, row, program, to) do
+    same = to == row.account and Map.take(row, [:release, :model]) == program
+
     cond do
       s.facts == nil -> {:refused, :no_facts}
       row.kind != "main" -> {:refused, {:not_main, row.kind}}
       Agents.moving?(row) -> {:refused, {:moving, row.move}}
       Map.has_key?(s.calls, row.name) -> {:refused, {:moving, :begin}}
       not Agents.running?(row) -> {:refused, {:not_running, row.status}}
-      Map.take(row, [:release, :model]) == program -> {:refused, {:same_program, program}}
+      same -> {:refused, {:same_program, program}}
       not program?(program) -> {:refused, {:bad, :program}}
       true -> :ok
     end
+  end
+
+  # What the act changes: the program, and for a switch the account.
+  defp refresh_detail(row, program, to) do
+    from = Map.take(row, [:release, :model])
+
+    if to == row.account,
+      do: %{from: from, to: program},
+      else: %{from: Map.put(from, :account, row.account), to: Map.put(program, :account, to)}
   end
 
   defp program?(%{release: r, model: m} = p),
@@ -727,16 +760,17 @@ defmodule CodingAgentFramework.Mover do
   defp program?(_), do: false
 
   # The refresh's first step, in a task: both programs on the row with the phase `stopping`,
-  # under a deadline that bounds an unknown of its launch. A begin that answers unknown leaves
-  # the act open for the sweep, as the move's does.
-  defp begin_refresh(s, row, program, act, deadline) do
+  # under a deadline that bounds an unknown of its launch. A switch's target is read usable
+  # first (`Move.tla`'s PickRefused), so a target that is not refuses it untouched. A begin that
+  # answers unknown leaves the act open for the sweep, as the move's does.
+  defp begin_refresh(s, row, program, to, act, deadline) do
     old = %{release: row.release, model: row.model, effort: row.effort}
-    move = %{to: row.account, act: act, deadline: deadline, program: %{old: old, new: program}}
+    move = %{to: to, act: act, deadline: deadline, program: %{old: old, new: program}}
 
-    case Sessions.begin_move(s.sessions, row.name, move) do
-      {:ok, _} ->
-        :next
-
+    with :ok <- picked(s, row, to),
+         {:ok, _} <- Sessions.begin_move(s.sessions, row.name, move) do
+      :next
+    else
       {:unknown, _} ->
         :ok
 
@@ -746,11 +780,20 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
+  defp picked(_s, %{account: to}, to), do: :ok
+
+  defp picked(s, _row, to) do
+    case usable_now(s, to) do
+      {:ok, _} -> :ok
+      {_, why} -> {:refused, {:pick, why}}
+    end
+  end
+
   # A refresh's step by its phase. A row neither running nor free is `Sessions`' to settle; its
   # cue brings the next step.
   defp refresh_step(s, %{move: "stopping"} = row) do
     cond do
-      Agents.free?(row) -> launch_new(s, row)
+      Agents.free?(row) -> forward(s, row)
       Agents.running?(row) -> refresh_stop(s, row)
       true -> :ok
     end
@@ -804,11 +847,43 @@ defmodule CodingAgentFramework.Mover do
 
   defp names(s, held), do: Enum.map(held, &name(&1, s.clock.()))
 
+  # Move.tla's CopiedTo: a switch's conversation goes to its target once the old process is
+  # gone, never over turns the target holds alone. Done, it is marked on the row, so a restart
+  # launches without copying again; refused, it is a failed start, and nothing was touched.
+  defp forward(s, %{move_from: same, move_to: same} = row), do: launch_new(s, row)
+
+  defp forward(s, row) do
+    if raw(row)["copied"] do
+      launch_new(s, row)
+    else
+      case grown(s, row.move_from, row.move_to, row) do
+        :ok ->
+          program = Map.put(raw(row), "copied", true)
+
+          case Sessions.move_phase(s.sessions, row.name, "stopping", program: program) do
+            {:ok, _} -> launch_new(s, Agents.get(s.agents, row.name))
+            _ -> :again
+          end
+
+        {:refused, why} ->
+          returning(s, row, {:copy, why})
+      end
+    end
+  end
+
+  # The conversation from account `from` to `to`, kept whole on both (`Copy.grow/4`).
+  defp grown(s, from, to, row) do
+    with {:ok, a} <- Accounts.config_dir(s.accounts, from),
+         {:ok, b} <- Accounts.config_dir(s.accounts, to),
+         true <- is_binary(session(row)) or {:refused, :no_session_id},
+         do: Transcripts.Copy.grow(a, b, row.cwd, session(row))
+  end
+
   # Move.tla's RefreshLaunch: the old process is gone. The launch time goes on the row with the
   # phase `verifying` before the resume, so a restart that finds the row free does not launch
   # it again: the start failed, and the way back follows. The verify bound is its deadline.
   defp launch_new(s, row) do
-    case launch_for(s, row, program(row, "new")) do
+    case launch_for(s, row, row.move_to, program(row, "new")) do
       {:ok, account, launch} ->
         since = s.clock.()
         deadline = since + s.verify_wait
@@ -923,20 +998,70 @@ defmodule CodingAgentFramework.Mover do
     if tried && past?(s, row) do
       down(s, row, {:unknown_past_deadline, tried})
     else
-      case launch_for(s, row, program(row, "old")) do
-        {:ok, account, launch} ->
-          case resume_with(s, row, account, launch) do
-            {:ok, _} -> back_done(s, row)
-            {:refused, {:scope_loaded, _} = why} -> back_waits(s, row, why)
-            {:refused, why} -> down(s, row, {:resume, why})
-            {:unknown, why} -> back_waits(s, row, {:resume, why})
-          end
+      with {:ok, row} <- copied_back(s, row), do: resume_old(s, row)
+    end
+  end
 
-        {:unknown, why} ->
-          back_waits(s, row, why)
+  defp resume_old(s, row) do
+    case launch_for(s, row, row.move_from, program(row, "old")) do
+      {:ok, account, launch} ->
+        case resume_with(s, row, account, launch) do
+          {:ok, _} -> back_done(s, row)
+          {:refused, {:scope_loaded, _} = why} -> back_waits(s, row, why)
+          {:refused, why} -> down(s, row, {:resume, why})
+          {:unknown, why} -> back_waits(s, row, {:resume, why})
+        end
 
-        {:refused, why} ->
-          down(s, row, why)
+      {:unknown, why} ->
+        back_waits(s, row, why)
+
+      {:refused, why} ->
+        down(s, row, why)
+    end
+  end
+
+  # Move.tla's CopiedBack, for a switch whose conversation went to its target: what the new
+  # process wrote there comes back to the old account, whose transcript must be the start of
+  # the target's. What cannot come back stays on the target, named on the row (`turns`) for the
+  # act. A launch may fail after its process ran for a moment, so the two are compared, and
+  # only a longer target is copied: an equal one holds nothing new, and a copy back done before
+  # a restart finds them equal.
+  defp copied_back(s, row) do
+    if row.move_from == row.move_to or raw(row)["copied"] != true or raw(row)["turns"] do
+      {:ok, row}
+    else
+      case back_copy(s, row) do
+        :ok -> {:ok, row}
+        {:refused, why} -> turns_left(s, row, why)
+      end
+    end
+  end
+
+  defp back_copy(s, row) do
+    with {:ok, new} <- transcript_size(s, row.move_to, row),
+         {:ok, old} <- transcript_size(s, row.move_from, row) do
+      if new > old, do: grown(s, row.move_to, row.move_from, row), else: :ok
+    end
+  end
+
+  defp turns_left(s, row, why) do
+    Logger.warning("mover: turns of #{row.name} stay on #{row.move_to}: #{inspect(why)}")
+    program = Map.put(raw(row), "turns", inspect({row.move_to, why}))
+
+    case Sessions.move_phase(s.sessions, row.name, "returning", program: program) do
+      {:ok, _} -> {:ok, Agents.get(s.agents, row.name)}
+      _ -> :again
+    end
+  end
+
+  defp transcript_size(s, account, row) do
+    with {:ok, dir} <- Accounts.config_dir(s.accounts, account),
+         true <- is_binary(session(row)) or {:refused, :no_session_id},
+         {:ok, path} <- Transcripts.path(dir, row.cwd, session(row)) do
+      case File.stat(path) do
+        {:ok, %{size: size}} -> {:ok, size}
+        {:error, :enoent} -> {:ok, 0}
+        {:error, why} -> {:refused, {:stat, why}}
       end
     end
   end
@@ -947,7 +1072,16 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp back_done(s, row) do
-    with :ok <- settled(s, row, :failed, reason: {:back, raw(row)["why"]}), do: clear(s, row)
+    reason = turns(row, {:back, raw(row)["why"]})
+    with :ok <- settled(s, row, :failed, reason: reason), do: clear(s, row)
+  end
+
+  # A switch's reason ends with the turns that stayed on its target, when some did.
+  defp turns(row, reason) do
+    case raw(row)["turns"] do
+      nil -> reason
+      turns -> Tuple.insert_at(reason, tuple_size(reason), {:turns, turns})
+    end
   end
 
   # Given up before the stop: the old process runs on, and the act names what held it.
@@ -1033,8 +1167,10 @@ defmodule CodingAgentFramework.Mover do
   defp down(s, row, why) do
     Logger.warning("mover: #{row.name} runs on no program: #{inspect(why)}")
 
-    reason = {:down, raw(row)["why"], why}
-    with :ok <- settled(s, row, :failed, reason: reason), do: left_stopped(s, row, [row.account])
+    reason = turns(row, {:down, raw(row)["why"], why})
+
+    with :ok <- settled(s, row, :failed, reason: reason),
+         do: left_stopped(s, row, [row.move_from])
   end
 
   defp clear(s, row) do
@@ -1045,9 +1181,9 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  # The account read usable now, and the app's launch of `want`, which must name what it starts.
-  defp launch_for(s, row, want) do
-    with {:ok, account} <- usable_now(s, row.account),
+  # `account` read usable now, and the app's launch of `want`, which must name what it starts.
+  defp launch_for(s, row, account, want) do
+    with {:ok, account} <- usable_now(s, account),
          {:ok, launch} <- app_launch(s, row, program: want),
          true <- started?(launch[:program], want) or {:refused, {:launch, :program_ignored}} do
       {:ok, account, Keyword.drop(launch, [:program, :options])}
