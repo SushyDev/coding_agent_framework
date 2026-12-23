@@ -301,6 +301,25 @@ defmodule CodingAgentFramework.IntakeBusyTest do
     assert blocks(db) == 1
   end
 
+  test "an answer to a hold whose decision is owed is unknown, not refused, while its row is held",
+       %{db: db, start: start} do
+    intake = start.(stop: waiting(self()), stop_cap: 1, repay: 100)
+    task = Task.async(fn -> post(intake, body("Stop")) end)
+    assert_receive {:asked, callback, _event}, scaled(5_000)
+    assert_receive %{ids: [id]}, scaled(5_000)
+
+    held = hold(db)
+    send(callback, {:answer, {:block, "go on"}})
+    assert {:ok, [{:owed_decision, ^id}]} = owed(intake)
+    assert {:unknown, :store_busy} = Intake.answer(intake, id, :go_on)
+    assert {:unknown, :store_busy} = Intake.answer(intake, id, :end)
+
+    :ok = Store.let_go(held)
+    assert {:ok, %{hold: "held"}} = row_when(db, &(&1.prompt == "stop_cap"))
+    assert {:ok, :sent} = await(fn -> Intake.answer(intake, id, :end) end, scaled(10_000))
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(10_000))
+  end
+
   test "the start's settle on a busy store is owed, and settles only the rows from before",
        %{db: db, start: start} do
     intake = start.([])

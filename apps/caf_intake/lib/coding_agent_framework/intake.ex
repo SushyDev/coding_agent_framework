@@ -874,7 +874,7 @@ defmodule CodingAgentFramework.Intake do
 
         Process.send_after(self(), :prune, state.prune.every)
         # The settle of the last start's holds, bounded to the rows there now (a read).
-        {:ok, state, {:continue, {:start, Table.last_id(db, host)}}}
+        {:ok, state, {:continue, {:start, Table.last_id(db)}}}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -957,6 +957,11 @@ defmodule CodingAgentFramework.Intake do
 
   defp handle_request({:answer, id, decision, by}, from, state) do
     case state.holds[id] do
+      # A decision owed for the hold waits for the busy store, and its row still says held:
+      # the answer is unknown, as any answer that meets the busy store, not refused (F-808).
+      %{deciding: :owed} ->
+        {:reply, {:unknown, :store_busy}, state}
+
       # BlockedCall.tla's AllowOnce: the grant is stored in the same step as the retry's answer,
       # so the call made again finds it.
       %{kind: :denied} = hold

@@ -232,7 +232,7 @@ defmodule CodingAgentFramework.Intake.Table do
   becomes `lost` and a `deciding` one `unknown`. Returns the settled rows' ids and accounts.
   A row an older build left `answering`, the earlier name of `deciding`, settles as one.
 
-  Only rows up to `upto`, the highest id when the start began (`last_id/2`), are settled, so a
+  Only rows up to `upto`, the highest id when the start began (`last_id/1`), are settled, so a
   settle that waited for a busy store never settles a hold the new `Intake` made (F-808). Both
   writes are one transaction.
   """
@@ -253,11 +253,14 @@ defmodule CodingAgentFramework.Intake.Table do
     end)
   end
 
-  @doc "The highest id of `host`'s rows, or 0: a read, which a busy store does not stop."
-  @spec last_id(db, String.t()) :: non_neg_integer
-  def last_id(db, host) do
-    sql = "SELECT coalesce(max(id), 0) FROM intake_events WHERE host = ?1"
-    [[id]] = Store.query(db, sql, [host])
+  @doc """
+  The highest id in the table, or 0. It is a read, which a busy store does not stop. It has no
+  host term: SQLite then reads only the last row of the table, where a host's highest id may
+  mean walking that host's rows. The bound stays as right, since `start/4` settles one host.
+  """
+  @spec last_id(db) :: non_neg_integer
+  def last_id(db) do
+    [[id]] = Store.query(db, "SELECT coalesce(max(id), 0) FROM intake_events", [])
     id
   end
 
