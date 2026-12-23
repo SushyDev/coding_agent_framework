@@ -8,7 +8,10 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
   the pinned release; no event names its pid). A group here is one led by a descendant of the
   delegate's process, other than the delegate's own group: its record is the leader's pid and
   start time (as `ps -o lstart=` prints it, `Holder.Process`' record), and its CPU time is the
-  sum of `utime`, `stime`, `cutime` and `cstime` of its members, in clock ticks.
+  sum of `utime`, `stime`, `cutime` and `cstime` of its members, in clock ticks. Each group
+  also names its leader's command line, cut to 120 characters (`command`), and its start as
+  wall-clock ms (`started_at`), so a move's drain can say what it waits on and for how long
+  (F-690).
 
   It is read in one shell on the host: every `/proc/<pid>/stat`, then `ps` of every process's
   start time. A host with no `/proc` (macOS) answers `{:unknown, :no_proc}`, so no command of
@@ -18,21 +21,31 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
       iex> stat = "7 (claude) S 1 7 7 0 -1 0 0 0 0 0 30 4 0 0 20 0 1 0 900 0\\n" <>
       ...>   "9 (bash) S 7 9 9 0 -1 0 0 0 0 0 1 1 2 0 20 0 1 0 950 0\\n" <>
       ...>   "10 (sleep) S 9 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 951 0\\n"
-      iex> ps = "  7 Sat Nov 21 09:00:00 2026\\n  9 Sat Nov 21 09:01:00 2026\\n"
+      iex> ps = "  7 Sat Nov 21 09:00:00 2026 claude\\n  9 Sat Nov 21 09:01:00 2026 bash -c serve\\n"
       iex> Groups.parse(stat <> "--\\n" <> ps, %{pid: 7, start: "Sat Nov 21 09:00:00 2026"})
-      {:ok, [%{pid: 9, start: "Sat Nov 21 09:01:00 2026", cpu: 4}]}
+      {:ok, [%{pid: 9, start: "Sat Nov 21 09:01:00 2026", cpu: 4, command: "bash -c serve",
+        started_at: 1_795_251_660_000}]}
   """
 
   alias CodingAgentFramework.{Holder, Shell}
 
-  @type group :: %{pid: pos_integer, start: String.t(), cpu: non_neg_integer}
+  @type group :: %{
+          pid: pos_integer,
+          start: String.t(),
+          cpu: non_neg_integer,
+          command: String.t(),
+          started_at: integer | nil
+        }
+
+  # A command line longer than this is cut, so a long one does not fill a reader's context.
+  @command 120
 
   # $1 ps. Each stat file in one read; a process gone between the list and the read is skipped.
   @read ~S"""
   [ -r /proc/self/stat ] || { echo no-proc; exit 0; }
   for f in /proc/[0-9]*/stat; do { read -r l < "$f"; } 2>/dev/null && printf '%s\n' "$l"; done
   echo --
-  LC_ALL=C TZ=UTC "$1" -A -o pid=,lstart=
+  LC_ALL=C TZ=UTC "$1" -A -o pid=,lstart=,args=
   """
 
   @doc """
@@ -63,7 +76,7 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
 
       case by_pid[pid] do
         %{pgrp: own} when is_map_key(starts, pid) ->
-          if starts[pid] == Holder.Process.normal(start),
+          if elem(starts[pid], 0) == Holder.Process.normal(start),
             do: {:ok, groups(procs, by_pid, starts, pid, own)},
             else: {:ok, []}
 
@@ -81,7 +94,8 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
 
     for l <- Enum.sort_by(leaders, & &1.pid), is_map_key(starts, l.pid) do
       cpu = procs |> Enum.filter(&(&1.pgrp == l.pid)) |> Enum.map(& &1.cpu) |> Enum.sum()
-      %{pid: l.pid, start: starts[l.pid], cpu: cpu}
+      {start, command} = starts[l.pid]
+      %{pid: l.pid, start: start, cpu: cpu, command: command, started_at: started_at(start)}
     end
   end
 
@@ -126,6 +140,23 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
     end
   end
 
+  @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
+
+  # `ps -o lstart=` under `TZ=UTC`, as wall-clock ms; nil when it reads otherwise.
+  defp started_at(start) do
+    with [_day, mon, d, time, y] <- String.split(start),
+         m when is_integer(m) <- Enum.find_index(@months, &(&1 == mon)),
+         {:ok, date} <- Date.new(String.to_integer(y), m + 1, String.to_integer(d)),
+         {:ok, time} <- Time.from_iso8601(time),
+         {:ok, at} <- DateTime.new(date, time, "Etc/UTC") do
+      DateTime.to_unix(at, :millisecond)
+    else
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
   defp ints(words) do
     for w <- words, {n, ""} <- [Integer.parse(w)], do: n
   end
@@ -134,9 +165,13 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
     ps
     |> String.split("\n", trim: true)
     |> Enum.reduce_while({:ok, %{}}, fn line, {:ok, acc} ->
-      with [pid, start] <- String.split(String.trim(line), ~r/\s+/, parts: 2),
+      # `lstart` is five words; the command line follows it, and may be empty.
+      with [pid | rest] <- String.split(String.trim(line), ~r/\s+/, parts: 7),
+           true <- length(rest) >= 5,
            {pid, ""} <- Integer.parse(pid) do
-        {:cont, {:ok, Map.put(acc, pid, Holder.Process.normal(start))}}
+        {start, args} = Enum.split(rest, 5)
+        command = args |> Enum.join(" ") |> String.slice(0, @command)
+        {:cont, {:ok, Map.put(acc, pid, {Holder.Process.normal(Enum.join(start, " ")), command})}}
       else
         _ -> {:halt, :unreadable}
       end

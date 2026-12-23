@@ -17,7 +17,8 @@
 (* a headless resume's own word, F-193; a resume's account and the app's  *)
 (* flag, F-209; a move's resume reads the flag again, F-210; the           *)
 (* resume's own deadline, F-211, which bounds its launch too, F-212; the  *)
-(* way back's own deadline and the parent told when it fails, F-581):     *)
+(* way back's own deadline and the parent told when it fails, F-581; the  *)
+(* drain's bound, its blocker named and escalated once, F-690):          *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -72,6 +73,17 @@
 (*            login and the app's flag; its windows are Limit.tla's). Its  *)
 (*            first line is Delegate.tla's, so Resumes is played by an     *)
 (*            interactive session here;                                    *)
+(*   the agent with Endless (F-690), a background command it started may  *)
+(*            never end by itself (a file server, say): no fairness ends   *)
+(*            it. The Mover names it, and past the drain's bound          *)
+(*            (`drain:`) escalates once (Escalates): it tells the agent   *)
+(*            which command holds the move and asks it to end or detach   *)
+(*            it, and records `drain_blocked` for the operator. It ends   *)
+(*            no process: ending one is the agent's or the operator's     *)
+(*            call. The command's end lets the move go on; the operator's *)
+(*            cancel ends the move refused (Canceled). The word to the    *)
+(*            agent is a row Delivery.tla already lets in while the row   *)
+(*            runs and is not stopping: left abstract in `escalated`;     *)
 (*   the app  with Flags, its `usable` flags an account or lifts the flag  *)
 (*            at any time (F-207's new-2: the account is not the one it    *)
 (*            claims to be). A move's pick, a move's resume and a resume  *)
@@ -222,6 +234,7 @@ CONSTANTS
     Calls,         \* the move begins by a caller's call, and a slow step may run (F-573)
     SelfCall,      \* the caller is the session itself, from inside its turn (F-685)
     Slow,          \* Sessions may answer the move's resume unknown and start it later (F-687)
+    Endless,       \* a background command may never end by itself; the drain is bounded (F-690)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -250,7 +263,8 @@ Breaks == {
     "ClaimDiesWithCaller", \* the act is held by the caller's call and ends with its process
     "ClearsSession",     \* a row left down keeps what its refused resume wrote: no session id
     "NoCallerDeadline",  \* the move's resume carries no caller deadline (before F-687)
-    "StrandedMoving"     \* a row left down keeps its move phase
+    "StrandedMoving",    \* a row left down keeps its move phase
+    "UnboundedDrain"     \* the drain has no bound: it waits on a blocker with no word (F-690)
 }
 
 ASSUME Break \in Breaks
@@ -259,6 +273,7 @@ ASSUME \A c \in {MaxPrompts, MaxBg, MaxDelegates, MaxMsgs, MaxCrashes, MaxRestar
 ASSUME Resumes \in BOOLEAN /\ Limited \in BOOLEAN /\ Headless \in BOOLEAN /\ Flags \in BOOLEAN
 ASSUME Unsure \in BOOLEAN /\ Calls \in BOOLEAN /\ SelfCall \in BOOLEAN /\ (SelfCall => Calls)
 ASSUME Slow \in BOOLEAN
+ASSUME Endless \in BOOLEAN
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -271,8 +286,9 @@ Limit == 2
 \* "stopped", "copying" and "copied" are a resume's (Resumes): Mains' start row. "failed" is a
 \* limited session's move refused on the other account, or a move whose resume found both
 \* accounts flagged (Stranded): its process gone, a person's prompt or the fault ledger's.
+\* "canceled" is a move the operator canceled after its drain escalated: the session runs on.
 Phases == {"idle", "draining", "clear", "stopping", "ending", "moved",
-           "stopped", "copying", "copied", "failed"}
+           "stopped", "copying", "copied", "failed", "canceled"}
 \* The rows: delegates' reports, messages, the limit's word to go on, and the Mover's own word.
 Ids == 1..(MaxDelegates + MaxMsgs + (IF Limited THEN 1 ELSE 0) + (IF Headless THEN 1 ELSE 0))
 Delegates == 1..MaxDelegates
@@ -310,6 +326,8 @@ VARIABLES
     untold,        \* the accounts the check at a move's resume answers unknown for now (Unsure)
     unlaunched,    \* the move's resume's launch answers unknown for now (Unsure)
     waited,        \* the move's resume's deadline has passed (a field of the row)
+    drainPast,     \* the drain's bound has passed (Endless; a field of the row)
+    escalated,     \* the drain named its blocker to the agent and the operator (Endless)
     \* the move's call (Calls)
     press,         \* the caller: "none", "waiting", "answered", "gaveup" (its bound passed)
     taken,         \* the Mover took the call and claimed its act
@@ -332,8 +350,8 @@ mover == <<transcript, phase, target, copied, resumedWith, record, readAt, ends,
 
 lvars == <<hitPid, word, ownWord>>
 
-\* What only the app, its check, its launch and the clock change.
-outer == <<flagged, untold, unlaunched, waited>>
+\* What only the app, its check, its launch, the clock and the drain's escalation change.
+outer == <<flagged, untold, unlaunched, waited, drainPast, escalated>>
 
 \* What only the move's call changes.
 cvars == <<press, taken, held, callerPid, act>>
@@ -419,6 +437,7 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ wrong = {}
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
+    /\ drainPast = FALSE /\ escalated = FALSE
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
@@ -695,8 +714,8 @@ MoveBack ==
     /\ target # Here /\ ResumeRefused(target) /\ Break \notin {"PickOnly", "NoWayBack"}
     /\ target' = Here /\ back' = TRUE /\ waited' = FALSE /\ unanswered' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
-                   ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, cvars, told,
-                   sid, inflight, inflightTo, stuck>>
+                   ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, drainPast,
+                   escalated, cvars, told, sid, inflight, inflightTo, stuck>>
 
 \* A move ended with no process writes its row back resumable (F-692, the Mover's
 \* left_stopped/3): `stopped`, with its session id, on an account that has its transcript. Under
@@ -747,7 +766,7 @@ ResumeWaitEnds ==
     /\ Break # "NoResumeWait"
     /\ waited' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched,
-                   cvars, wvars, svars>>
+                   drainPast, escalated, cvars, wvars, svars>>
 
 -----------------------------------------------------------------------------
 (* A slow launch (Slow, F-687) *)
@@ -961,7 +980,7 @@ AppFlags ==
     /\ Flags
     /\ \E a \in Accounts : flagged' = IF a \in flagged THEN flagged \ {a} ELSE flagged \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited,
-                   cvars, wvars, svars>>
+                   drainPast, escalated, cvars, wvars, svars>>
 
 \* The check cannot tell for an account (`claude auth status` cannot, say), or tells again, at
 \* any time; it may never tell again (F-211).
@@ -969,7 +988,7 @@ CheckUnsure ==
     /\ Unsure
     /\ \E a \in Accounts : untold' = IF a \in untold THEN untold \ {a} ELSE untold \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited,
-                   cvars, wvars, svars>>
+                   drainPast, escalated, cvars, wvars, svars>>
 
 \* The resume's launch cannot answer yet (a part the app's launch needs has not started, Mailbox
 \* cannot mark, the own word cannot be stored), or answers again, at any time; it may never
@@ -978,7 +997,45 @@ LaunchUnsure ==
     /\ Unsure
     /\ unlaunched' = ~unlaunched
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited,
-                   cvars, wvars, svars>>
+                   drainPast, escalated, cvars, wvars, svars>>
+
+-----------------------------------------------------------------------------
+(* The drain's bound (Endless, F-690) *)
+
+\* From the drain to the SIGTERM: what the drain's bound covers.
+DrainPhases == {"draining", "clear", "stopping"}
+
+\* What holds the drain that the agent started: a background command of the process the row
+\* names. Its turn holds it too, and ends by itself.
+Blockers == {b \in bg : b.pid = Current}
+Blocked == Blockers # {} \/ (turn # 0 /\ turn = Current)
+
+\* The drain's bound passes: the clock, once per move. The Mover writes it with the phase, so a
+\* restart reads it. Under UnboundedDrain the drain has none.
+DrainBoundPasses ==
+    /\ Endless /\ phase \in DrainPhases /\ ~drainPast /\ Break # "UnboundedDrain"
+    /\ drainPast' = TRUE
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
+                   escalated, cvars, wvars, svars>>
+
+\* Past the bound with a blocker still there, the Mover escalates, once per move: the agent is
+\* told what holds the move and asked to end or detach it, and the operator's `drain_blocked`
+\* names it. Nothing here ends a process.
+Escalates ==
+    /\ up /\ drainPast /\ ~escalated /\ phase \in DrainPhases /\ Blocked
+    /\ escalated' = TRUE
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
+                   drainPast, cvars, wvars, svars>>
+
+\* The operator cancels a move while it drains (the code allows it before the escalation too):
+\* the move ends refused, and the session runs on its own account. Not once the idle read is
+\* made, since the SIGTERM follows it.
+Canceled ==
+    /\ up /\ Endless /\ phase \in DrainPhases /\ readAt = 0
+    /\ phase' = "canceled"
+    /\ record' = [record EXCEPT !.status = "running"]
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, readAt, ends, lost,
+                   turned, dvars>>
 
 -----------------------------------------------------------------------------
 (* The move's call (Calls, F-573) *)
@@ -1079,6 +1136,7 @@ Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wv
         \/ (Back /\ UNCHANGED <<outer, cvars, back, told, svars>>)
         \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
         \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
+        \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled)
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -1105,7 +1163,8 @@ Fairness ==
     /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
     /\ WF_vars(Kept(\E p \in procs : Exits(p, "term")))
     /\ WF_vars(Kept(\E p \in procs : TurnEnds(p)))
-    /\ WF_vars(Kept(\E b \in bg : BgEnds(b)))
+    /\ ~Endless => WF_vars(Kept(\E b \in bg : BgEnds(b)))
+    /\ WF_vars(DrainBoundPasses) /\ WF_vars(Escalates)
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
     /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars>>)
     /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars>>)
@@ -1132,7 +1191,7 @@ TypeOK ==
     /\ record.status \in {"running", "stopping", "ended", "starting"}
     /\ hitPid \in 0..nextPid /\ word \in BOOLEAN /\ ownWord \in BOOLEAN
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
-    /\ waited \in BOOLEAN
+    /\ waited \in BOOLEAN /\ drainPast \in BOOLEAN /\ escalated \in BOOLEAN
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid /\ act \in {"none", "open", "settled"}
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
@@ -1174,6 +1233,15 @@ DeliveredIsKept == \A i \in Ids : row[i].st = "delivered" => Has(i)
 
 \* A drained session moves.
 DrainedParentMoves == phase = "draining" ~> phase = "moved"
+
+\* A drain completes or escalates within its bound (F-690), even when a background command of
+\* the session never ends by itself. Under UnboundedDrain it waits on one with no word.
+DrainBounded == phase = "draining" ~> (phase \notin DrainPhases \/ escalated)
+
+\* No move goes past its drain while a background command the agent started still runs: the
+\* escalation ends no process, and the SIGTERM waits for the command's end (F-690).
+NoMoveOverBlocker ==
+    [][(phase \in DrainPhases /\ phase' \notin DrainPhases \cup {"canceled"}) => Blockers = {}]_vars
 
 \* A resume after its process ended by itself never runs on an account it is refused on (F-209):
 \* it chooses its own while that is usable, else the one it copies the conversation to, and with

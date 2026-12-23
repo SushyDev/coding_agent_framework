@@ -312,6 +312,15 @@ defmodule CodingAgentFramework do
            )
   end
 
+  # The session's process groups, as `StuckBackgrounds` reads them; with no holder to read by,
+  # none, so the drain names a background command by the stop's idle read alone.
+  defp drain_groups(w) do
+    case Holder.Process.new(w.programs, w.holder) do
+      {:ok, procs} -> &StuckBackgrounds.Groups.read(procs, &1)
+      _refused -> nil
+    end
+  end
+
   @doc """
   The holder of processes the tree makes from `config` (`Holder.Process` over `<home>/d`): what
   reads an agent's process by its record (pid and start time), for a reader outside the tree,
@@ -2166,16 +2175,21 @@ defmodule CodingAgentFramework do
         # After `Delegates`, whose launch a delegate's move resumes with.
         {:mover,
          fn pid ->
-           {Mover,
-            host: host,
-            sessions: pid.(:sessions),
-            sessions_db: db,
-            mailbox: pid.(:mailbox),
-            accounts: w.accounts,
-            usage: pid.(:usage),
-            acts: pid.(:acts),
-            usable: usable(c, w, pid),
-            launch: &launch(c, pid, &1, &2)}
+           {
+             Mover,
+             # F-690: the drain names the session's background commands and escalates once.
+             host: host,
+             sessions: pid.(:sessions),
+             sessions_db: db,
+             mailbox: pid.(:mailbox),
+             accounts: w.accounts,
+             usage: pid.(:usage),
+             acts: pid.(:acts),
+             usable: usable(c, w, pid),
+             launch: &launch(c, pid, &1, &2),
+             groups: drain_groups(w),
+             watch: pid.(:watch)
+           }
          end},
         # After `Sessions`, `Mailbox` and the `Scheduler`, and before `MCP`, whose `start_main`
         # it serves: it declares the config's main sessions before it answers its start.

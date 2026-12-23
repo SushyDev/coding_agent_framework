@@ -74,7 +74,8 @@ defmodule CodingAgentFramework.MoverTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, MailboxGate, Mover, MoverSetup, Sessions}
-  alias CodingAgentFramework.{HeadlessStandIn, Stream, Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{HeadlessStandIn, Holder, Stream, Transcripts, WaiterStandIn, Watch}
+  alias CodingAgentFramework.StuckBackgrounds.Groups
   alias CodingAgentFramework.Sessions.Agents
 
   setup {MoverSetup, :mover}
@@ -1288,6 +1289,146 @@ defmodule CodingAgentFramework.MoverTest do
   defp step_taken(name) do
     {:ok, _} =
       await(fn -> if not Map.has_key?(:sys.get_state(mover()).calls, name), do: {:ok, name} end)
+  end
+
+  # F-690 (`Move.tla`'s Move_Drain: DrainBounded, NoMoveOverBlocker). A real long-lived child
+  # stands for the session's background command: a shell held as the session's process would be,
+  # with a `sleep` in a process group of its own, read by the host's own `Groups.read/3`. The
+  # Mover's `Mailbox` is gated, so the drain's word is read and does not wake the stand-in.
+  defp drain_mover(ctx) do
+    hold_dir = Path.join(ctx.dir, "bg")
+    File.mkdir_p!(hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir)
+    {:ok, procs} = Holder.Process.new(programs(), holder)
+    sleep = program!(:sleep)
+
+    {:ok, _} =
+      Holder.Process.hold(procs, "server", [program!(:sh), "-c", "set -m; #{sleep} 600 & wait"])
+
+    {:ok, %{"server" => %{record: record}}} = Holder.Process.read(procs, ["server"], wait: 5_000)
+    on_exit(fn -> Holder.Process.signal(procs, record, "KILL", group: true) end)
+
+    {:ok, [child]} =
+      await(fn ->
+        case Groups.read(procs, record) do
+          {:ok, [_]} = one -> one
+          other -> other
+        end
+      end)
+
+    on_exit(fn -> kill(child.pid, "-KILL") end)
+    remedies = Watch.default_remedies()
+    watch = start_supervised!({Watch, db: Path.join(ctx.dir, "watch.db"), remedies: remedies})
+
+    gate =
+      start_supervised!(
+        {MailboxGate,
+         mailbox: ctx.mailbox,
+         answer: fn
+           {:notify, _, _, "drain:" <> _, _, _, _, _} -> {:answer, {:ok, {:queued, 0}}}
+           _ -> :pass
+         end}
+      )
+
+    GenServer.stop(mover())
+
+    opts =
+      Keyword.merge(ctx.mover_opts,
+        mailbox: gate,
+        drain: 10_000,
+        watch: watch,
+        groups: fn _session -> Groups.read(procs, record) end
+      )
+
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+    %{gate: gate, watch: watch, child: child}
+  end
+
+  defp blockers(row), do: Agents.move(row).waits["blockers"] || []
+
+  defp names_child?(row, child),
+    do: Enum.any?(blockers(row), &(&1["pid"] == child.pid and &1["command"] =~ "600"))
+
+  defp tick(ctx, ms) do
+    Agent.update(ctx.clock, &(&1 + ms))
+    Mover.cue(mover(), %{topic: "registry:test:work", ids: []})
+  end
+
+  # DrainBounded, NoMoveOverBlocker; a long run is named, and not stale, before the bound.
+  test "the drain names its background command, escalates once past its bound, and goes on at its end",
+       ctx do
+    d = drain_mover(ctx)
+    main = main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+
+    # Named on the row with its pid, its command and its start, before the bound: no word yet.
+    assert {:ok, row} =
+             row_when(ctx, "main", &(&1.move == "stopping" and names_child?(&1, d.child)))
+
+    assert is_integer(row.move_deadline)
+    assert Agents.move(row).waits["escalated"] == nil
+    now = Agent.get(ctx.clock, & &1)
+    assert [%{"kind" => "background", "started_at" => at}] = blockers(row)
+    assert is_integer(at) and Agents.move(row).waits["bound"] > now
+    assert MailboxGate.answered(d.gate) == []
+
+    # Past the bound: one word to the agent naming it, and one `drain_blocked` symptom.
+    tick(ctx, 11_000)
+    assert {:ok, row} = row_when(ctx, "main", &is_integer(Agents.move(&1).waits["escalated"]))
+    assert %{"told" => "agent", "recorded" => "drain_blocked"} = Agents.move(row).waits
+    tick(ctx, 1_000)
+    tick(ctx, 1_000)
+    :sys.get_state(mover())
+
+    assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _}] =
+             MailboxGate.answered(d.gate)
+
+    assert text =~ "pid #{d.child.pid}" and text =~ "sleep"
+    assert {:ok, [symptom]} = Watch.read(d.watch, kind: "drain_blocked")
+    assert %{target: "main", status: "open"} = symptom
+
+    # Past the move's deadline it still waits on the command, which no one ended: not given up.
+    tick(ctx, 60_000)
+    :sys.get_state(mover())
+    assert %{move: "stopping"} = row(ctx, "main")
+    assert alive?(d.child.pid) and alive?(main.pid)
+
+    # The command ends, the session reads idle, and the move goes on; the symptom passes.
+    assert {:ok, %{status: 0}} = kill(d.child.pid, "-KILL")
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
+    assert {:ok, [%{status: "passed"}]} = Watch.read(d.watch, kind: "drain_blocked")
+    assert length(MailboxGate.answered(d.gate)) == 1
+  end
+
+  # Canceled: the operator's cancel ends the move refused, and nothing is killed.
+  test "the operator cancels a move held by a background command, and it ends refused", ctx do
+    d = drain_mover(ctx)
+    main = main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, _} = row_when(ctx, "main", &names_child?(&1, d.child))
+    tick(ctx, 11_000)
+    assert {:ok, _} = row_when(ctx, "main", &is_integer(Agents.move(&1).waits["escalated"]))
+
+    assert {:ok, :canceled} =
+             await(fn ->
+               case Mover.cancel(mover(), "operator", "main") do
+                 {:refused, {:step, :running}} -> :running
+                 other -> other
+               end
+             end)
+
+    assert %{move: nil, status: "running", account: "work"} = row(ctx, "main")
+    assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
+    assert why =~ "canceled" and why =~ "operator"
+    assert alive?(d.child.pid) and alive?(main.pid)
+    assert {:ok, [%{status: "passed"}]} = Watch.read(d.watch, kind: "drain_blocked")
+    assert {:refused, {:not_draining, nil}} = Mover.cancel(mover(), "operator", "main")
   end
 
   defp move(ctx, name),

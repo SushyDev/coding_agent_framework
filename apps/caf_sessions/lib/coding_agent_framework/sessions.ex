@@ -648,9 +648,10 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:begin_move, name, move}, Keyword.get(opts, :timeout, @read))
 
   @doc """
-  Sets the phase of agent `name`'s move under way (`"stopping"`, `"copying"`, `"resuming"`), with
-  `fields` (`to:`, `act:`, `deadline:`, the resume's own: F-211), or ends it with `nil`, which
-  clears every move field. `Mover` is its one caller. Refused `:no_move` for a row with no move under way, or `:no_session`.
+  Sets the phase of agent `name`'s move under way (`"draining"`, `"stopping"`, `"copying"`,
+  `"resuming"`), with `fields` (`to:`, `act:`, `deadline:`, the resume's own: F-211; `waits:`,
+  a map of what the drain waits on, F-690), or ends it with `nil`, which clears every move
+  field. `Mover` is its one caller. Refused `:no_move` for a row with no move under way, or `:no_session`.
 
   An end with `left: %{account: a, session_id: id}` (F-692) is a move that ended with no process:
   a free row is written `stopped` on account `a` with session id `id`, its reason cleared, so a
@@ -1674,11 +1675,13 @@ defmodule CodingAgentFramework.Sessions do
 
         row when is_nil(phase) ->
           clear = [move: nil, move_from: nil, move_to: nil, move_act: nil, move_deadline: nil]
-          write(state, row, clear ++ left(row, fields[:left]))
+          write(state, row, clear ++ [move_waits: nil] ++ left(row, fields[:left]))
           {:ok, :ok}
 
-        row when phase in ~w(stopping copying resuming) ->
+        row when phase in ~w(draining stopping copying resuming) ->
           extra = for {k, v} <- fields, k in [:to, :act, :deadline], do: {:"move_#{k}", v}
+          # F-690: what the drain waits on, a map written as JSON.
+          extra = extra ++ for {:waits, w} <- fields, do: {:move_waits, w && JSON.encode!(w)}
           write(state, row, [move: phase] ++ extra)
           {:ok, :ok}
 
