@@ -783,7 +783,9 @@ defmodule CodingAgentFramework.MailboxTest do
 
     # No cue: the `:repay` timer alone sends the DOWN again.
     queued = fn -> with %{status: "queued"} = row <- Table.get(ctx.mtable, id), do: {:ok, row} end
-    assert {:ok, %{again: 1, attempt: "gone"}} = await(queued, scaled(20_000))
+    # The next pass finds no way to deliver it here, and may write so before this reads (F-822).
+    assert {:ok, %{again: 1, attempt: attempt}} = await(queued, scaled(20_000))
+    assert attempt in ["gone", "no_delivery"]
 
     assert [] = CodingAgentFramework.Store.Skip.owed(:sys.get_state(m))
   end

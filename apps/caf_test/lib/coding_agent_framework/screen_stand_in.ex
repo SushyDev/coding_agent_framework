@@ -871,6 +871,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # Keys are read one at a time with no echo, so text typed without an Enter is drawn by the
     # stand-in, in its box, as Claude Code draws it, and the terminal shows nothing else.
     #{program!(:stty)} -echo -icanon min 1
+    # macOS's terminal takes Ctrl-O itself, as its `discard` character, unless that is off (F-822).
+    #{program!(:stty)} discard undef 2>/dev/null || :
     # Bracketed paste on, as Claude Code asks for it. dtach keeps no output, so a pane that
     # attaches later sees it only when a resize asks again (`resized`); with `paste_mode: :once`
     # none does.
