@@ -3793,9 +3793,10 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # A start whose call `Sessions` answers `{:unknown, :deadline}`: the store is held from the
-  # check, the clock moved past both deadlines, then the store is let go. This `Sessions` looks
-  # only when the test asks, so `order` decides whether Delegates' settle reads the agent row
-  # still starting.
+  # check, the clock moved past both deadlines, then the store is let go. `overdue/1` also
+  # sends `Sessions` its own `:deadline` settle, which waits on the held store and would run at
+  # the let-go. So `Sessions` is suspended from before the let-go until `Stream` read the init,
+  # and `order` decides whether Delegates' settle reads the agent row still starting.
   defp late_start(ctx, order) do
     alias CodingAgentFramework.Store
     Process.exit(ctx.sessions, :kill)
@@ -3820,8 +3821,10 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, _} = await(fn -> owed_check(sessions, name) end, scaled(20_000))
     send(sessions, :look)
     refute Map.has_key?(:sys.get_state(sessions, 20_000).pending, name)
+    # Taken after that `:deadline`, which the held store made owed.
+    :ok = :sys.suspend(sessions, 20_000)
 
-    # Delegates takes the answer once its write goes in.
+    # Delegates takes the answer once its write goes in; it calls `Sessions` for none of this.
     :ok = Store.let_go(held)
     assert {:unknown, :deadline} = Task.await(start, scaled(30_000))
     %{session_id: sid, started_at: started} = session_row(ctx, name)
@@ -3835,6 +3838,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert %{status: "starting"} = Table.get(ctx.dtable, id)
     end
 
+    :ok = :sys.resume(sessions, 20_000)
     assert {:ok, _} = await(fn -> running_by_sessions(ctx, name) end, scaled(20_000))
     assert {:ok, _} = cue_until(ctx, id, &(&1.status in ~w(running finished)))
     assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))

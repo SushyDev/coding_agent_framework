@@ -101,11 +101,15 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     send(ctx.sessions, :look)
     assert {:unknown, :deadline} = Task.await(start, 30_000)
     assert %{status: "starting", session_id: sid} = row(ctx, "late")
+    # The answer also sent `Sessions` its own `:deadline` settle, made owed by the held store.
+    # Suspended past it, `Sessions` settles nothing at the let-go, before the init is read.
+    :ok = :sys.suspend(ctx.sessions, 20_000)
 
     :ok = Store.let_go(held)
     # Read before the settle: a row past its deadline with no init read becomes an orphan.
     stream_until(ctx, sid, &(&1.session_id == sid), 20_000)
     assert %{status: "starting"} = row(ctx, "late")
+    :ok = :sys.resume(ctx.sessions, 20_000)
 
     # The look sends an owed `:deadline` settle again; a stream cue settles the delegate too.
     assert {:ok, %{pid: pid}} =
