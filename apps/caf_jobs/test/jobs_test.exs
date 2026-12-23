@@ -932,7 +932,9 @@ defmodule CodingAgentFramework.JobsTest do
     end
 
     # F-810: the lock is held through the start. The start's settle is skipped and counted, and
-    # `Jobs` lives on; once the lock is gone, a cue hands the late end on and writes it told.
+    # so is the first `:tick`, which `Reader.loop/1` sends at once with an interval: it is in the
+    # mailbox before the state read. `Jobs` lives on; once the lock is gone, a cue hands the
+    # late end on and writes it told.
     test "the start's settle meets a busy store, is skipped, and the next cue settles", c do
       stop_supervised!(Jobs)
       path = Path.join(c.opts[:dir], "jobs.db")
@@ -945,11 +947,12 @@ defmodule CodingAgentFramework.JobsTest do
       {jobs, log} =
         ExUnit.CaptureLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
-          assert %{busy: %{skipped: 1}} = :sys.get_state(jobs, 30_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, 30_000)
           jobs
         end)
 
       assert log =~ "Jobs skipped a tick"
+      assert %{late: "owed"} = row(%{c | jobs: jobs}, "js")
       :ok = CodingAgentFramework.Store.let_go(held)
       Jobs.cue(jobs, %{topic: :host})
       assert_receive {:late, %{job: "js"}}, 10_000
@@ -960,7 +963,9 @@ defmodule CodingAgentFramework.JobsTest do
     # F-810: the marks are a guarded step of their own. Two earlier `asked` rows: the start marks
     # both, hands the first one's end on and writes it told, then the second one's told write
     # meets a trigger that aborts it with SQLite's busy text. The settle goes back, the marks do
-    # not: the next cue hands on only the second, and the first still reads told.
+    # not. The first `:tick` (`Reader.loop/1` sends it at once) settles again and meets the same
+    # trigger: the second is handed on once per pass, the first only once. After the trigger,
+    # the next cue hands on only the second, and the first still reads told.
     test "a busy write after the marks keeps them: an end handed on is not handed on again", c do
       stop_supervised!(Jobs)
       path = Path.join(c.opts[:dir], "jobs.db")
@@ -980,12 +985,14 @@ defmodule CodingAgentFramework.JobsTest do
       {jobs, _log} =
         ExUnit.CaptureLog.with_log(fn ->
           jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
-          assert %{marks: [], busy: %{streak: 1}} = :sys.get_state(jobs, 30_000)
+          assert %{marks: [], busy: %{streak: 2}} = :sys.get_state(jobs, 30_000)
           jobs
         end)
 
       assert_received {:late, %{job: "r1"}}
       assert_received {:late, %{job: "r2"}}
+      assert_received {:late, %{job: "r2"}}
+      refute_received {:late, _}
       CodingAgentFramework.Store.query(db, "DROP TRIGGER cut", [])
       Exqlite.Sqlite3.close(db)
       Jobs.cue(jobs, %{topic: :host})
