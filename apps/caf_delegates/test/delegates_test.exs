@@ -176,6 +176,48 @@ defmodule CodingAgentFramework.DelegatesTest.HeldSeatNotice do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldClaim do
+  @moduledoc false
+  # Plays `Acts` for an end's late claim (F-842): every call and cast goes to the real `Acts`,
+  # but a claim of an end is held unanswered, with its request, and named to the test. On
+  # `release/1` the held requests go to the real `Acts` as they were sent, late, and the test
+  # gets the answers. Each held one is answered to its caller too, who gave up on it by then.
+  # From then on, claims go on at once.
+  use GenServer
+
+  def start_link({acts, test}), do: GenServer.start_link(__MODULE__, {acts, test})
+
+  def release(standin), do: GenServer.call(standin, :release)
+
+  @impl true
+  def init({acts, test}), do: {:ok, %{acts: acts, test: test, held: [], released: false}}
+
+  @impl true
+  def handle_call(:release, _from, s) do
+    answers =
+      for {from, request} <- Enum.reverse(s.held) do
+        answer = GenServer.call(s.acts, request, 30_000)
+        GenServer.reply(from, answer)
+        answer
+      end
+
+    {:reply, answers, %{s | held: [], released: true}}
+  end
+
+  def handle_call({:claim, %{act: "end"}, _, deadline} = request, from, %{released: false} = s) do
+    send(s.test, {:holding_claim, deadline})
+    {:noreply, %{s | held: [{from, request} | s.held]}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.acts, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.acts, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.StoringMailbox do
   @moduledoc false
   # Plays `Mailbox` for a seat pass (F-654): once armed, the next `stored_after` read is
@@ -2967,65 +3009,33 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
-  # reads. Here Acts is held past the step's bound, the clock moves past it, and Acts then reads
-  # the claim: it is refused and writes nothing. A step whose reads left too little makes no
-  # claim; the next settle tries the end again, as every settle past the bound does while it is
-  # not handed on, so the test cues, one settle at a time, until a claim waits. A round with no
-  # claim leaves nothing either. Delegates is held while Acts reads the late claims, so what is
-  # judged is those claims alone: a later settle may end the delegate by its own end, which is
-  # no fault. It then ends, by its own end or its parent's, and no claim is left open.
+  # reads. Here a stand-in for `Acts` holds the claim of the end, and only that: the step's
+  # reads of `Acts` are answered. The step's claim runs out, and Delegates is held. The clock
+  # moves past the claim's deadline, and the claim then reaches `Acts`, late: it is refused and
+  # writes nothing. Without the deadline, it would be taken and left `claimed`, with no one to
+  # settle it. After Delegates resumes, a later settle may end the delegate by its own end,
+  # which is no fault. It ends, by its own end or its parent's, and no claim is left open.
   test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
     acts = acts(ctx)
-    budget = scaled(1_000)
-    restart(ctx, acts: acts.pid, row_budget: budget)
+    standin = start_supervised!({__MODULE__.HeldClaim, {acts.pid, self()}})
+    restart(ctx, acts: standin, row_budget: 1_000)
     {id, name} = delivered(ctx)
     quiet_seen(ctx, id)
     delegates = current(ctx)
-    :ok = :sys.suspend(acts.pid)
-    on_exit(fn -> if Process.alive?(acts.pid), do: :sys.resume(acts.pid) end)
-
-    claims = fn ->
-      {:messages, messages} = Process.info(acts.pid, :messages)
-      Enum.count(messages, &match?({:"$gen_call", {^delegates, _}, {:claim, _, _, _}}, &1))
-    end
-
-    # One cue, then until a claim waits in Acts or that settle is done without one; a settle
-    # that made a claim is waited for to its end, where the claim ran out. No sync on Delegates
-    # has a bound short of its step's, and no pile of cues is left behind.
-    round = fn ->
-      {:ok, _} = Stream.read(ctx.stream)
-      cued(mailbox(ctx), %{topic: "stream:test", ids: []})
-      Delegates.cue(delegates, %{topic: "stream:test", ids: []})
-      settled = Task.async(fn -> :sys.get_state(delegates, scaled(60_000)) end)
-
-      seen =
-        await(
-          fn ->
-            cond do
-              claims.() > 0 -> {:ok, :claimed}
-              Task.yield(settled, 0) -> {:ok, :settled}
-              true -> :not_yet
-            end
-          end,
-          scaled(60_000)
-        )
-
-      with {:ok, :claimed} <- seen, do: Task.await(settled, scaled(60_000))
-      seen
-    end
 
     tick(ctx, 600_000)
+    {:ok, _} = Stream.read(ctx.stream)
+    cued(mailbox(ctx), %{topic: "stream:test", ids: []})
+    Delegates.cue(delegates, %{topic: "stream:test", ids: []})
+    assert_receive {:holding_claim, deadline}, scaled(10_000)
 
-    {:ok, :claimed} =
-      await(fn -> with {:ok, :settled} <- round.(), do: :not_yet end, scaled(60_000))
-
-    # Past the claims' deadline on the clock Acts reads, then Acts reads them, Delegates held.
-    :ok = :sys.suspend(delegates, scaled(60_000))
+    # Held once the step whose claim ran out has ended. A claim of a later settle is held too.
+    :ok = :sys.suspend(delegates, scaled(10_000))
     on_exit(fn -> if Process.alive?(delegates), do: :sys.resume(delegates) end)
-    assert claims.() >= 1
-    tick(ctx, 2 * budget)
-    :ok = :sys.resume(acts.pid)
-    _ = :sys.get_state(acts.pid)
+    tick(ctx, 2_000)
+    assert ctx.dopts[:clock].() >= deadline
+    answers = __MODULE__.HeldClaim.release(standin)
+    assert answers != [] and Enum.all?(answers, &(&1 == {:refused, :caller_gone}))
     assert ends(acts) == []
     :ok = :sys.resume(delegates)
 
