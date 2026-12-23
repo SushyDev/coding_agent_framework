@@ -6,9 +6,9 @@ defmodule CodingAgentFramework.MCP.Table do
     file never holds a token a reader could use; a new token for an agent replaces the old.
   - `mcp_calls`: one row per tool call, written `called` with its caller, tool and arguments
     before it acts, then `answered` with its outcome. A row still `called` when `MCP` starts is
-    marked `cut` (`cut/2`): a restart ended its call, and what it did is unknown. A call that answered at
-    once is `later` (F-709) until its outcome's message is stored; `MCP` sends each row still
-    `later` at its start the outcome unknown (`laters/1`).
+    marked `cut` (`cut/2`): a restart ended its call, and what it did is unknown. A call that
+    answered at once is `later` (F-709) until its outcome's message is stored; `MCP` sends each
+    row still `later` at its start the outcome unknown (`laters/1`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.MCP.Table.open(path)

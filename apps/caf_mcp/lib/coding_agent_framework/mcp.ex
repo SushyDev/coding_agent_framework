@@ -301,11 +301,11 @@ defmodule CodingAgentFramework.MCP do
 
   use GenServer
 
+  alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
+  alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
   alias CodingAgentFramework.Store.Skip
 
   require Logger
-  alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
-  alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
 
   @step 5_000
   # How soon the cut of an earlier start's `called` and `later` rows goes on after a busy store
