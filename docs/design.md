@@ -7238,7 +7238,8 @@ A feed lets the embedding app follow one kind of row in one scope: read once, th
 changes. It replaces the panel's many reads, each made again at every cue. F-754 sets the
 contract and its model, `Feed.tla`; F-755 builds it. `Store.Clock` is the store's side: the
 clock, the tombstones and the floor. `Sessions` and `Delegates` stamp every write of `agents`
-and `delegates` through it. The feed itself is not built.
+and `delegates` through it. `Feeds.Agents` reads them for the feed. The feed process is not
+built.
 
 **The contract**, agreed with the first embedding app:
 
@@ -7331,11 +7332,21 @@ The app's viewers check the same chain on what the app hands on, where loss is r
   one more update (the clock), and a delete one insert. F-755 measures, on an idle host: a
   snapshot of 1,000 rows in under 50 ms, an upsert to the subscriber in under 5 ms.
 
+**Agents and delegates.** One feed reads both tables and the clock in one read transaction.
+`delegates` keeps no project, so a delegate row takes its scope from the agent row of its name:
+the project, and `{:agent, name}`. It does so only when that row is a delegate's and the
+delegate row is the newest of its name. An older row of a name used again is an earlier
+run's. That row, and one whose agent row is not yet written, is in no scope but `:all`. A
+delegate row's version is the largest of its own, its name's other rows' and its agent row's. A
+change of any of them can move its scope, and `Feed.tla` needs a row whose scope changes to
+have a version above the feed's position. So an agent's project change is a put of the agent's
+key and of each of its delegates' keys at one version.
+
 **The six feeds against today's tables** (F-754's survey; the build note has the details):
 
 | Feed | Fits | Does not fit yet |
 |---|---|---|
-| agents and delegates | both in `caf.db`, one writer each | an agent's row is reused at a restart and its project and parent can change; `delegates` needs a scope column; turn state is computed, not stored |
+| agents and delegates | both in `caf.db`, one writer each | an agent's row is reused at a restart and its project and parent can change; a delegate takes its scope from its agent row (above); turn state is computed, not stored |
 | records | soft deletes, one writer, a `project` | no agent column |
 | messages and prompts | `messages` has one writer | prompts have no table; `messages` has no project; rows are never deleted, so the set only grows |
 | runs and leases | separate feeds, each over one file: they need no common version | `leases` needs a scope column |
@@ -7343,7 +7354,8 @@ The app's viewers check the same chain on what the app hands on, where loss is r
 | usage | one writer | the `Reader` hard-deletes with no tombstone; scoped by account, not project |
 
 Each writer stamps a fed row's scope as a column, so a scope never changes through a join with
-no version on the row. A row leaves a feed only by a written change. A rule such as "the last
+no version on the row. A join is allowed only within one feed's clock, as for agents and
+delegates, where the joined row is stamped too. A row leaves a feed only by a written change. A rule such as "the last
 day's messages" has no version when a row ages out, so each such feed needs a written field that
 ends a row's place.
 

@@ -221,6 +221,10 @@ defmodule CodingAgentFramework.Sessions.Table do
   @type db :: Store.db()
   @type row :: %{atom => term}
 
+  @doc "The columns a feed of agents sends: a write that changes none of them stamps nothing."
+  @spec fed() :: [atom]
+  def fed, do: @fed
+
   @doc "Every status of the agent row."
   @spec statuses() :: [String.t()]
   def statuses, do: @statuses

@@ -120,6 +120,10 @@ defmodule CodingAgentFramework.Delegates.Table do
 
   @type db :: Store.db()
 
+  @doc "The columns a feed of delegates sends: a write that changes none of them stamps nothing."
+  @spec fed() :: [atom]
+  def fed, do: @fed
+
   @doc "The statuses of a call of `Sessions` under way."
   @spec calling() :: [String.t()]
   def calling, do: @calling
