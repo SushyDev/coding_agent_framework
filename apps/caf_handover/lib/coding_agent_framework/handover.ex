@@ -406,7 +406,8 @@ defmodule CodingAgentFramework.Handover do
   end
 
   # What an attempt's end makes of its row. A refusal keeps the reading of that moment, so the
-  # agent begins again only once it differs or the recheck passed (`gated/4`).
+  # agent begins again only once it differs or the recheck passed (`gated/4`). The timer is set
+  # here: no cue may follow the refusal, and only a pass after it reaches `gated/4`'s own.
   defp ended(s, %{agent: a} = row, :open, _reading, _now), do: {{a, row}, s}
 
   defp ended(s, %{agent: a} = row, :done, _reading, _now),
@@ -422,7 +423,7 @@ defmodule CodingAgentFramework.Handover do
     refused = %{stamp: stamp(reading), at: now, reason: reason}
 
     {{a, %{row | state: :waiting, reason: reason}},
-     %{s | refused: Map.put(s.refused, a, refused)}}
+     rechecked(%{s | refused: Map.put(s.refused, a, refused)}, s.recheck)}
   end
 
   # The row an act's end leaves (`Handover.tla`'s Ends, Done and Failed): none for a dropped

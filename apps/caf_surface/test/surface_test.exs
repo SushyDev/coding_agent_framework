@@ -1604,7 +1604,8 @@ defmodule CodingAgentFramework.SurfaceTest do
   # `Tracker`, which reads every topic.
   @needs %{
     # A row waiting on a busy agent goes once its session file reads idle (F-835).
-    "registry" => [:sessions, :mover, :mailbox],
+    # The handover queue judges an agent by its process and its acts (F-788).
+    "registry" => [:sessions, :mover, :mailbox, :handover],
     # A headless session's windows and limit are Usage's (F-181); its held request is a
     # permission prompt (F-190).
     "stream" => [
@@ -1628,7 +1629,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :prompts,
       :absent_mains,
       :limits,
-      :refusals
+      :refusals,
+      :handover
     ],
     # A start that waits at a usage limit is a limit prompt (F-196), and a waited resume's end
     # settles its healer's claim (F-203).
@@ -1647,7 +1649,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     # A start tied to a feature moves it (F-431).
     "delegates" => [:mailbox, :scheduler, :prompts, :records],
     # A remedy answered `act` stays in the inbox until its act's row ends (F-196).
-    "acts" => [:prompts],
+    "acts" => [:prompts, :handover],
     # An account's record marks and moves its delegates (F-416b), and starts a delegate's start
     # waiting at a usage limit once it reads room (F-503b).
     "usage" => [:scheduler, :limits, :delegates],

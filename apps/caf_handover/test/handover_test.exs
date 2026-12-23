@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.HandoverTest do
         read: fn a -> Agent.get(ctx.facts, &Map.get(&1, a, {:ok, nil})) end,
         notify: &send(test, {:cue, &1}),
         clock: fn -> Agent.get(ctx.clock, & &1) end,
-        safe: fn _reading -> Agent.get(ctx.plans, & &1.safe) end,
+        safe: &safe(ctx.plans, &1),
         refresh: fn agent, _target, key -> refresh(ctx.plans, test, agent, key) end,
         act: &act(ctx.plans, &1)
       ] ++ opts
