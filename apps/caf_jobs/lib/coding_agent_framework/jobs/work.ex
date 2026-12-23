@@ -19,6 +19,7 @@ defmodule CodingAgentFramework.Jobs.Work do
   """
 
   alias CodingAgentFramework.Jobs.{History, Table}
+  alias CodingAgentFramework.Store.Places
 
   @enforce_keys [:db]
   defstruct [:db]
@@ -31,7 +32,7 @@ defmodule CodingAgentFramework.Jobs.Work do
   @spec open(String.t()) :: {:ok, t} | {:refused, term}
   def open(dir) do
     with :ok <- mkdir(dir),
-         {:ok, db} <- Table.open(Path.join(dir, "jobs.db")),
+         {:ok, db} <- Table.open(Path.join(dir, Places.file(:jobs))),
          do: {:ok, %__MODULE__{db: db}}
   end
 

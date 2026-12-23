@@ -82,6 +82,14 @@ defmodule CodingAgentFramework.Mains.Starts do
     get(db, id)
   end
 
+  @doc """
+  The statuses of a start not settled yet, which a restart takes up: `waiting` for a reset or
+  its lease, or `starting` while its call runs or was cut. The home move refuses while one is
+  (F-817).
+  """
+  @spec pending() :: [String.t()]
+  def pending, do: ~w(waiting starting)
+
   @doc "The host's rows with `status`, oldest first."
   @spec with_status(db, String.t(), String.t()) :: [map]
   def with_status(db, host, status),

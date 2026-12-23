@@ -1,0 +1,37 @@
+defmodule CodingAgentFramework.Store.Places do
+  @moduledoc """
+  Where a framework home keeps its databases, relative to the home. The app opens each file at
+  these places and the home move reads it there (F-817), so the two never disagree: a drain
+  that read a table in a file the app does not use would find it empty and let the move start
+  under a running service.
+
+  `caf.db` holds the agents, their starts and the delegates. A part with its own directory
+  keeps its file inside it: `parts/jobs/jobs.db` and `parts/services/services.db`.
+
+      iex> alias CodingAgentFramework.Store.Places
+      iex> {Places.caf_db(), Places.part(:jobs), Places.file(:jobs), Places.db(:services)}
+      {"caf.db", "parts/jobs", "jobs.db", "parts/services/services.db"}
+  """
+
+  @parts %{jobs: {"parts/jobs", "jobs.db"}, services: {"parts/services", "services.db"}}
+
+  @doc "The home's shared database file."
+  @spec caf_db() :: String.t()
+  def caf_db, do: "caf.db"
+
+  @doc "The parts that keep a database in a directory of their own."
+  @spec parts() :: [atom]
+  def parts, do: Map.keys(@parts)
+
+  @doc "Part `name`'s directory, relative to the home."
+  @spec part(atom) :: String.t()
+  def part(name), do: elem(Map.fetch!(@parts, name), 0)
+
+  @doc "Part `name`'s database file, inside its directory."
+  @spec file(atom) :: String.t()
+  def file(name), do: elem(Map.fetch!(@parts, name), 1)
+
+  @doc "Part `name`'s database file, relative to the home."
+  @spec db(atom) :: String.t()
+  def db(name), do: Path.join(part(name), file(name))
+end

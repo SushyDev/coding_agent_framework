@@ -185,7 +185,7 @@ defmodule CodingAgentFramework.Jobs do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Places, Skip}
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Jobs.{Database, Forwards, History, Table}
@@ -1651,7 +1651,7 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- keep(Keyword.get(opts, :pool_lost, 1), :pool_lost),
          :ok <- File.mkdir_p(dir),
          {:ok, instance} <- Database.instance(dir),
-         {:ok, db} <- Table.open(Path.join(dir, "jobs.db")) do
+         {:ok, db} <- Table.open(Path.join(dir, Places.file(:jobs))) do
       config = %{
         hosts: Keyword.fetch!(opts, :hosts),
         copies: Keyword.fetch!(opts, :copies),

@@ -74,6 +74,7 @@ defmodule CodingAgentFramework.HomeMove do
 
   alias CodingAgentFramework.HomeMove.{Drain, Files, Journal}
   alias CodingAgentFramework.{Sessions, Store}
+  alias CodingAgentFramework.Store.Places
 
   @programs [:git, :id, :ps, :chown, :sync, :cp]
 
@@ -267,7 +268,7 @@ defmodule CodingAgentFramework.HomeMove do
     with {:ok, found} <- Files.scan(sources, mapping(move), skips(move)),
          {:ok, tracked} <- tracked(move, sources),
          {:ok, missing} <-
-           missing_cwds(Path.join(hd(sources), "caf.db"), sources ++ news(move), move) do
+           missing_cwds(Path.join(hd(sources), Places.caf_db()), sources ++ news(move), move) do
       found =
         Enum.map(found, fn
           {:text, path, n} = text ->
@@ -715,7 +716,7 @@ defmodule CodingAgentFramework.HomeMove do
     with {:ok, found} <- Files.scan(roots, mapping(move), skips(move)),
          {:ok, prunable} <- prunable(move, roots),
          {:ok, owners} <- owners(move, roots),
-         {:ok, missing} <- missing_cwds(Path.join(home, "caf.db"), roots, move) do
+         {:ok, missing} <- missing_cwds(Path.join(home, Places.caf_db()), roots, move) do
       prefix = if found == [], do: [], else: [{:old_prefix, found}]
       {:ok, prefix ++ prunable ++ owners ++ missing}
     end

@@ -32,6 +32,7 @@ defmodule CodingAgentFramework.Home do
   """
 
   alias CodingAgentFramework.{Config, Store}
+  alias CodingAgentFramework.Store.Places
 
   @type kind :: :agents | :agentless
 
@@ -136,5 +137,5 @@ defmodule CodingAgentFramework.Home do
     end)
   end
 
-  defp path(c), do: Config.path(c, "caf.db")
+  defp path(c), do: Config.path(c, Places.caf_db())
 end

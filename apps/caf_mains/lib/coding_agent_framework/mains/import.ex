@@ -67,6 +67,7 @@ defmodule CodingAgentFramework.Mains.Import do
   alias CodingAgentFramework.{Accounts, Host, Programs, Registry, Transcripts}
   alias CodingAgentFramework.Mains.Table
   alias CodingAgentFramework.Sessions.{Agents, Memory, Worktree}
+  alias CodingAgentFramework.Store.Places
 
   @settings ~w(settings.json CLAUDE.md agents commands skills)
   @session ~r/\A[A-Za-z0-9_-]{1,64}\z/
@@ -110,7 +111,7 @@ defmodule CodingAgentFramework.Mains.Import do
     acc = %{home: home, account: account, source: source, maps: [], names: %{}, metas: %{}}
 
     with {:ok, acc} <- flags(flags, Map.put(acc, :db, nil)),
-         do: {:ok, %{acc | db: acc.db || Path.join(home, "caf.db")}}
+         do: {:ok, %{acc | db: acc.db || Path.join(home, Places.caf_db())}}
   end
 
   def parse(_), do: {:usage, "usage: bin/caf-import <home> <account> <source config dir> ..."}
@@ -173,7 +174,7 @@ defmodule CodingAgentFramework.Mains.Import do
   """
   @spec run(map) :: {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
   def run(%{home: home, account: account, source: source} = o) do
-    path = Map.get(o, :db) || Path.join(home, "caf.db")
+    path = Map.get(o, :db) || Path.join(home, Places.caf_db())
 
     with {:ok, accounts} <- Accounts.new(home, [account]),
          {:ok, config} <- Accounts.config_dir(accounts, account),

@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
   alias CodingAgentFramework.{HomeMove, Store}
   alias CodingAgentFramework.HomeMove.{Files, Journal}
+  alias CodingAgentFramework.Store.Places
   alias Exqlite.Sqlite3
 
   import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, test_timeout: 0, user: 0]
@@ -43,12 +44,19 @@ defmodule CodingAgentFramework.HomeMoveTest do
     git.(["worktree", "add", "-q", "-b", "one", w1])
     git.(["worktree", "add", "-q", "-b", "two", w2])
 
-    db(Path.join(old, "caf.db"), [
+    # Each table in the file the app keeps it in (F-817): a jobs table in `caf.db` hid that
+    # the drain never read the jobs' own file.
+    db(Path.join(old, Places.caf_db()), [
       "CREATE TABLE agents (name TEXT PRIMARY KEY, pid INTEGER, proc_start TEXT, cwd TEXT, options TEXT, status TEXT, session_id TEXT)",
-      "CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, worktree TEXT, host TEXT, run TEXT, deadline INTEGER)",
       {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, ?3, 'stopped', 's-1')",
        ["builder", w1, JSON.encode!(%{"repo" => repo, "n" => 1})]},
-      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'stopped', NULL)", ["other", w2]},
+      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'stopped', NULL)", ["other", w2]}
+    ])
+
+    File.mkdir_p!(Path.join(old, Places.part(:jobs)))
+
+    db(part_db(old, :jobs), [
+      "CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, worktree TEXT, host TEXT, run TEXT, deadline INTEGER)",
       {"INSERT INTO jobs VALUES ('j1', 'exited', ?1, 'laptop', NULL, NULL)", [w1]}
     ])
 
@@ -108,6 +116,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
     }
   end
 
+  defp part_db(home, part), do: Path.join(home, Places.db(part))
+
   defp db(path, statements) do
     {:ok, db} = Sqlite3.open(path)
 
@@ -155,9 +165,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     assert {:link, Path.join(c.old, "repo-link"), c.repo, Path.join(c.new, "projects/repo")} in actions
 
-    assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "cwd", 2} in actions
-    assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "options", 1} in actions
-    assert {:sqlite, Path.join(c.old, "caf.db"), "jobs", "worktree", 1} in actions
+    assert {:sqlite, Path.join(c.old, Places.caf_db()), "agents", "cwd", 2} in actions
+    assert {:sqlite, Path.join(c.old, Places.caf_db()), "agents", "options", 1} in actions
+    assert {:sqlite, part_db(c.old, :jobs), "jobs", "worktree", 1} in actions
 
     folder = Path.join(c.account, "projects/#{Files.encode(c.w1)}")
 
@@ -177,7 +187,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert HomeMove.problems(c.move) == {:ok, []}
 
     new_w1 = Path.join(c.new, "worktrees/w1")
-    db = Path.join(c.new, "caf.db")
+    db = Path.join(c.new, Places.caf_db())
     assert [[^new_w1]] = rows(db, "SELECT cwd FROM agents WHERE name = 'builder'")
     [[options]] = rows(db, "SELECT options FROM agents WHERE name = 'builder'")
     assert JSON.decode!(options)["repo"] == Path.join(c.new, "projects/repo")
@@ -258,9 +268,12 @@ defmodule CodingAgentFramework.HomeMoveTest do
         env: [{"LC_ALL", "C"}, {"TZ", "UTC"}]
       )
 
-    db(Path.join(c.old, "caf.db"), [
+    db(Path.join(c.old, Places.caf_db()), [
       {"INSERT INTO agents VALUES ('live', ?1, ?2, NULL, NULL, 'running', 's-2')",
-       [String.to_integer(System.pid()), start]},
+       [String.to_integer(System.pid()), start]}
+    ])
+
+    db(part_db(c.old, :jobs), [
       "INSERT INTO jobs VALUES ('j2', 'running', NULL, 'pool-1', 'run-7', 1700000000000)"
     ])
 
@@ -517,7 +530,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
   test "a verify that cannot read caf.db or run git answers unknown, never a pass", c do
     {:ok, _} = HomeMove.run(c.move, until: "chown")
-    db = Path.join(c.new, "caf.db")
+    db = Path.join(c.new, Places.caf_db())
     File.rename!(db, db <> ".aside")
     assert HomeMove.problems(c.move) == {:unknown, {:no_db, db}}
 
@@ -548,7 +561,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     # A long-used home: rows that never resume, whose worktrees were removed on purpose, and a
     # row of another host's folder.
-    db(Path.join(c.old, "caf.db"), [
+    db(Path.join(c.old, Places.caf_db()), [
       {"INSERT INTO agents VALUES ('e', NULL, NULL, ?1, NULL, 'ended', 's-e')", [gone.(1)]},
       {"INSERT INTO agents VALUES ('r', NULL, NULL, ?1, NULL, 'refused', NULL)", [gone.(2)]},
       {"INSERT INTO agents VALUES ('d', NULL, NULL, ?1, NULL, 'declared', NULL)", [gone.(3)]},
@@ -569,13 +582,16 @@ defmodule CodingAgentFramework.HomeMoveTest do
              {:refused, {"verify", {:verify_failed, [{:cwd_missing, "keep", new_gone}]}}}
 
     # The operator ends that agent, as the app's end does; the verify then passes.
-    db(Path.join(c.new, "caf.db"), ["UPDATE agents SET status = 'ended' WHERE name = 'keep'"])
+    db(Path.join(c.new, Places.caf_db()), [
+      "UPDATE agents SET status = 'ended' WHERE name = 'keep'"
+    ])
+
     assert {:ok, steps} = HomeMove.run(c.move)
     assert {"verify", :passed} in steps
   end
 
   test "an open job refuses the move, and the refusal says how to end it", c do
-    db(Path.join(c.old, "caf.db"), [
+    db(part_db(c.old, :jobs), [
       "INSERT INTO jobs VALUES ('j3', 'asked', NULL, '', 'run-9', NULL)",
       "INSERT INTO jobs VALUES ('j4', 'starting', NULL, 'pool-2', 'run-8', 1700000000000)"
     ])
@@ -593,6 +609,93 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert starting =~ "end job j4 (starting, host pool-2, run run-8, deadline 1700000000000)"
     assert starting =~ "cancel it"
     refute File.exists?(c.new)
+  end
+
+  # B1: the app keeps its services in their part's own file, where the drain reads them.
+  test "a service in its part's own file refuses the move", c do
+    {start, 0} =
+      System.cmd(program!(:ps), ["-o", "lstart=", "-p", "#{System.pid()}"],
+        env: [{"LC_ALL", "C"}, {"TZ", "UTC"}]
+      )
+
+    File.mkdir_p!(Path.join(c.old, Places.part(:services)))
+
+    db(part_db(c.old, :services), [
+      "CREATE TABLE services (name TEXT PRIMARY KEY, pid INTEGER, started TEXT)",
+      {"INSERT INTO services VALUES ('web', ?1, ?2)", [String.to_integer(System.pid()), start]},
+      "INSERT INTO services VALUES ('done', NULL, NULL)"
+    ])
+
+    pid = String.to_integer(System.pid())
+    assert HomeMove.run(c.move) == {:refused, {:not_drained, [{:service, "web", pid}]}}
+    refute File.exists?(c.new)
+  end
+
+  # A part's directory with a database but not the one the app opens: the move cannot tell a
+  # part that never ran from a table it looks for in the wrong place, so it does not judge.
+  test "a part's database not where the app keeps it is unknown, not drained", c do
+    dir = Path.join(c.old, Places.part(:services))
+    File.mkdir_p!(dir)
+    other = Path.join(dir, "other.db")
+    db(other, ["CREATE TABLE services (name TEXT PRIMARY KEY, pid INTEGER, started TEXT)"])
+
+    assert HomeMove.run(c.move) ==
+             {:unknown, {:no_database, part_db(c.old, :services), [other]}}
+
+    refute File.exists?(c.new)
+
+    # A directory that holds no database is a part that never ran.
+    File.rm!(other)
+    File.write!(Path.join(dir, "notes.txt"), "none\n")
+    assert {:ok, %{check: :ok}} = HomeMove.plan(c.move)
+  end
+
+  test "an agent's open move and a start not settled refuse the move, each named", c do
+    db(Path.join(c.old, Places.caf_db()), [
+      "ALTER TABLE agents ADD COLUMN move TEXT",
+      "UPDATE agents SET move = 'draining' WHERE name = 'builder'",
+      "CREATE TABLE main_starts (id INTEGER PRIMARY KEY, name TEXT, status TEXT)",
+      "INSERT INTO main_starts VALUES (1, 'app-main', 'waiting'), (2, 'gone', 'refused')",
+      "CREATE TABLE delegates (id INTEGER PRIMARY KEY, name TEXT, status TEXT)",
+      "INSERT INTO delegates VALUES (3, 'app-fix', 'starting'), (4, 'app-old', 'finished')"
+    ])
+
+    assert {:refused, {:not_drained, running}} = refused = HomeMove.run(c.move)
+
+    assert running == [
+             {:move, "builder", "draining"},
+             {:start, :main, 1, "app-main", "waiting"},
+             {:start, :delegate, 3, "app-fix", "starting"}
+           ]
+
+    assert [move, main, delegate] = Mix.Tasks.Caf.Move.not_drained(refused)
+    assert move =~ "end agent builder's move (draining)"
+    assert main =~ "settle main start 1 of app-main (waiting)"
+    assert delegate =~ "answer_wait/4 of Delegates"
+    refute File.exists?(c.new)
+  end
+
+  # F-601's new-1: a stored transcript path names its project folder, an encoding the rewrite
+  # renames; the pair holds when a run dies after the renames and before the database's write.
+  test "a stored transcript path names the renamed project folder, also after a cut", c do
+    transcript = Path.join([c.account, "projects", Files.encode(c.w1), "s.jsonl"])
+
+    db(Path.join(c.old, Places.caf_db()), [
+      "CREATE TABLE transcripts_sessions (id INTEGER PRIMARY KEY, path TEXT)",
+      {"INSERT INTO transcripts_sessions VALUES (1, ?1)", [transcript]}
+    ])
+
+    new_w1 = Path.join(c.new, "worktrees/w1")
+    moved = Path.join([c.new_account, "projects", Files.encode(new_w1), "s.jsonl"])
+
+    assert {:ok, _} = HomeMove.run(c.move, until: "rename checkouts")
+    news = [c.new, c.new_account]
+    assert {:ok, [_ | _]} = Files.rename_folders(news, HomeMove.mapping(c.move))
+
+    assert {:ok, _} = HomeMove.run(c.move)
+    db = Path.join(c.new, Places.caf_db())
+    assert rows(db, "SELECT path FROM transcripts_sessions") == [[moved]]
+    assert File.exists?(moved)
   end
 
   test "a binary file that holds the old path is listed, kept and journaled", c do
