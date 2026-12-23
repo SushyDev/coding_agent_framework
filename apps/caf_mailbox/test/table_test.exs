@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Mailbox.Table
-  alias CodingAgentFramework.TestHost
+  alias CodingAgentFramework.{Store, TestHost}
   alias Exqlite.Sqlite3
 
   doctest Table
@@ -114,6 +114,37 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
     assert Table.rename_reset(db) == :current
     assert capture_log(fn -> assert {:ok, _} = Table.open(path) end) == ""
     assert %{mode: "steer"} = Table.get(db, 5)
+  end
+
+  # F-767: the SQL each read runs is caught as it runs, so a later change to either query
+  # that loses its index fails here.
+  test "the open rows and the rides read through their indexes, not a scan of every row" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "plan.db"))
+
+    assert plan(db, fn -> Table.open_rows(db) end) =~ "INDEX messages_open"
+
+    assert plan(db, fn -> Table.unanswered_rides(db, "s1", ["u1", "u2"]) end) =~
+             "INDEX messages_ride"
+  end
+
+  # The read runs in a task that this process traces: a process gets no trace of itself.
+  defp plan(db, read) do
+    reader = Task.async(fn -> receive(do: (:read -> read.())) end)
+    pid = reader.pid
+    :erlang.trace_pattern({Store, :query, 3}, true, [:local])
+    :erlang.trace(pid, true, [:call])
+    send(pid, :read)
+    Task.await(reader)
+    :erlang.trace_pattern({Store, :query, 3}, false, [:local])
+
+    # Trace messages arrive on their own time: every one sent is in once this answer is.
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
+    assert_received {:trace, ^pid, :call, {Store, :query, [_, sql, args]}}
+
+    db
+    |> Store.query("EXPLAIN QUERY PLAN " <> sql, args)
+    |> Enum.map_join("\n", &List.last/1)
   end
 
   defp reply(from, uuid, key),

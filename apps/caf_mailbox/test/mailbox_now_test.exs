@@ -43,7 +43,9 @@ defmodule CodingAgentFramework.MailboxNowTest do
 
     tool_context = %{
       take: fn %{agent: name, session_id: sid, room: room, until: until, timeout: t} ->
-        Mailbox.tool_context(Agent.get(route, & &1), name, sid, room, until, timeout: t)
+        took = Mailbox.tool_context(Agent.get(route, & &1), name, sid, room, until, timeout: t)
+        send(test, {:took, took})
+        took
       end,
       # It tells the test what it settled, once Mailbox answered.
       settle: fn ids, outcome ->
@@ -269,23 +271,27 @@ defmodule CodingAgentFramework.MailboxNowTest do
 
   # MUST 1: a take that reaches Mailbox after `until`, its caller's call timed out, writes
   # nothing, so no row is left taken that no hold knows of. The hold's row names the take's
-  # unknown as its problem.
+  # unknown as its problem, unless the hold's own deadline ended it first, as on a busy host.
   test "a take that reaches Mailbox past its until takes nothing", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Late.", mode: :now)
     assert {:ok, _} = until(ctx, one, &(&1.attempt == "no_waiter"))
     :ok = :sys.suspend(ctx.mailbox)
     task = Task.async(fn -> tool_call(ctx, main, "t1") end)
-    # The take's call times out before the hold's deadline; the answer goes with no row.
+    # The answer goes with no row, by the take's timeout or by the hold's deadline.
     assert Task.await(task, 10_000) == nil
+    assert_receive {:took, {:unknown, {:timeout, _}}}, scaled(5_000)
     :ok = :sys.resume(ctx.mailbox)
     _ = :sys.get_state(ctx.mailbox)
     assert %{status: "queued"} = Table.get(ctx.mtable, one)
 
     {:ok, idb} = Intake.Table.open(ctx.db)
     {:ok, %{rows: [row]}} = Intake.Table.rows(idb, "test", "work")
-    assert row.problem =~ "tool_context"
-    assert row.problem =~ "timeout"
+
+    case row.hold do
+      "passed" -> assert row.problem =~ ~r/tool_context.*timeout/
+      "expired" -> assert row.problem == nil
+    end
   end
 
   # A headless session's tool call takes its `now` rows as an interactive one's does: the
