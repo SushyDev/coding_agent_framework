@@ -29,8 +29,16 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
 
   **Values nobody declared** are found by SQLite's `instr` (`fragments/1`): the old prefix as
   bytes in a BLOB, a compressed term (its first bytes 131, 80) in a BLOB, and the prefix's
-  base64 in a TEXT. In a file of the framework's own (`Places.ours?/1`) each is a refusal; in
-  another file it is listed, as the framework does not know that file's columns.
+  base64 in a TEXT. Random bytes start 131, 80 too, once in 65,536, so such a BLOB counts only
+  when it decodes and holds an old path (`left/2`). In a file of the framework's own
+  (`Places.ours?/1`) each is a refusal; in another file it is listed, as the framework does not
+  know that file's columns.
+
+  **The check reads what the rewrite reads**: the same rows, every row of a column with an
+  owner's function in both, and the same mapping, the project folders' pairs included. A value
+  of such a column that does not decode, holds no old prefix as bytes and is no compressed term
+  is left as it is in both: its owner reads it as nothing kept. Every other value that does not
+  decode is a refusal in the check, so the rewrite never refuses what the check let through.
 
       iex> alias CodingAgentFramework.HomeMove.Encoded
       iex> Enum.map(Encoded.columns(), &{&1.table, &1.column}) |> Enum.take(2)

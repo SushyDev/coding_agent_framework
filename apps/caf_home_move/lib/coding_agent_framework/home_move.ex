@@ -274,7 +274,7 @@ defmodule CodingAgentFramework.HomeMove do
         {:rename, Path.join(old_home, from), Path.join(new_home, to)}
       end
 
-    sources = for {old, new} <- pairs(move), do: if(Files.exists?(old), do: old, else: new)
+    sources = sources(move)
     kept = Stream.logs(hd(sources))
 
     with {:ok, found} <- Files.scan(sources, mapping(move), skips(move) ++ kept, place(move)),
@@ -781,15 +781,22 @@ defmodule CodingAgentFramework.HomeMove do
 
   defp place(%__MODULE__{home: {old, new}}), do: Encoded.place([old, new])
 
+  # Each tree where it is now: at its old place until it moved.
+  defp sources(move),
+    do: for({old, new} <- pairs(move), do: if(Files.exists?(old), do: old, else: new))
+
   # The framework's own databases, in either home, read for a value the move cannot read
   # (`HomeMove.tla`'s Check and `opaque`), before any step: `{:refused, {:opaque, list}}`.
+  # It reads with the rewrite's own mapping, the project folders' pairs included, so a clash or
+  # an old path left that only a pair makes is refused here too.
   defp readable(%__MODULE__{home: {old, new}} = move) do
     place = place(move)
+    full = Files.full_mapping(sources(move), mapping(move))
 
     found =
       for home <- [old, new],
           path <- Encoded.files(home, &Files.kind/1),
-          item <- Files.database(path, mapping(move), place.(path)),
+          item <- Files.database(path, full, place.(path)),
           do: item
 
     case {Enum.find(found, &match?({:unknown, _}, &1)), for({:opaque, o} <- found, do: o)} do

@@ -291,6 +291,52 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     assert Files.digest(c.root) == before
   end
 
+  # Random bytes start as a compressed term does once in 65,536: a token's hash that does is
+  # decoded, is no term, and passes. A compressed term with no old path in it passes too.
+  test "a BLOB that only starts as a compressed term does, or holds no old path, passes", c do
+    mcp = Path.join(c.old, "parts/mcp/mcp.db")
+    File.mkdir_p!(Path.dirname(mcp))
+    exec(mcp, "CREATE TABLE mcp_tokens (hash BLOB)", [])
+    hash = <<131, 80>> <> :crypto.strong_rand_bytes(30)
+    assert Encoded.decode(:term, hash) == :error
+    exec(mcp, "INSERT INTO mcp_tokens VALUES (?1)", [{:blob, hash}])
+    zipped = :erlang.term_to_binary(String.duplicate("/elsewhere", 50), [:compressed])
+    exec(mcp, "INSERT INTO mcp_tokens VALUES (?1)", [{:blob, zipped}])
+
+    assert {:ok, %{check: :ok}} = HomeMove.plan(c.move)
+    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {"verify", :passed} in steps
+    assert read(c.new, "parts/mcp/mcp.db", "SELECT hash FROM mcp_tokens") == [[hash], [zipped]]
+  end
+
+  # A fold its owner reads as nothing kept (`Transcripts.Table.load_fold/1`), with no old path:
+  # the check and the rewrite read the same rows, so the rewrite never refuses it after the
+  # trees moved; it leaves it as it is.
+  test "a fold that does not decode and holds no old path is left as it is", c do
+    caf = Path.join(c.old, Places.caf_db())
+
+    with_db(Transcripts.Table.open(caf), fn db ->
+      row = %{
+        path: "/elsewhere/s1.jsonl",
+        fold: Transcripts.Fold.new(),
+        rewrites: 0,
+        problem: nil
+      }
+
+      Transcripts.Table.write(db, "h", [{"a", [{"s1", row}]}], 1)
+    end)
+
+    exec(caf, "UPDATE transcripts_sessions SET fold = ?1", [{:blob, "not a term"}])
+
+    assert {:ok, %{check: :ok}} = HomeMove.plan(c.move)
+    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {"verify", :passed} in steps
+
+    assert read(c.new, Places.caf_db(), "SELECT fold FROM transcripts_sessions") == [
+             ["not a term"]
+           ]
+  end
+
   test "a file not the framework's is listed and journaled, not refused", c do
     other = Path.join(c.old, "tools/other.db")
     File.mkdir_p!(Path.dirname(other))

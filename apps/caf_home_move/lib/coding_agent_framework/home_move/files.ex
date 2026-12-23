@@ -296,7 +296,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # stored transcript path names the renamed folder.
   defp over(roots, mapping, skip, mode, place) do
     names = encodings(roots, mapping)
-    full = longest_first(mapping ++ pairs(roots, mapping, names))
+    full = full_mapping(roots, mapping)
 
     found =
       for root <- roots, reduce: [] do
@@ -308,6 +308,15 @@ defmodule CodingAgentFramework.HomeMove.Files do
       unknown -> unknown
     end
   end
+
+  @doc """
+  `mapping` with each Claude Code project folder's pair under `roots` (`folder_pairs/2`),
+  longest first: the mapping a walk reads with. The move's check reads with it too, so a
+  value the rewrite would refuse is refused before any step.
+  """
+  @spec full_mapping([String.t()], mapping) :: mapping
+  def full_mapping(roots, mapping),
+    do: longest_first(mapping ++ pairs(roots, mapping, encodings(roots, mapping)))
 
   @doc """
   What the SQLite file at `path` holds of `mapping`'s old prefixes, as `scan/4` finds it there,
@@ -475,53 +484,74 @@ defmodule CodingAgentFramework.HomeMove.Files do
     do: encoded(db, {table, column}, declared, cx)
 
   # A column nobody declared: a value holding an old prefix in a form a text search cannot read.
+  # A BLOB holding the prefix's bytes, or a TEXT its base64, is counted as found. A BLOB that
+  # starts as a compressed term does (131, 80) says nothing by its bytes, and random bytes, a
+  # token's hash, start so once in 65,536: it is decoded, and counts only when it is a term
+  # with an old path in it (`Encoded.left/2`).
   defp column(db, {table, column, nil}, cx) do
-    c = quote_name(column)
+    {t, c} = {quote_name(table), quote_name(column)}
     {bytes, base64} = {cx.hints.bytes, cx.hints.base64}
     blob = Enum.map_join(1..length(bytes)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
     at = length(bytes)
     text = Enum.map_join(1..length(base64)//1, " OR ", &"instr(#{c}, ?#{at + &1}) > 0")
+    in_blob = "typeof(#{c}) = 'blob' AND (#{or_false(blob)})"
 
-    sql =
-      "SELECT count(*), sum(typeof(#{c}) = 'blob' AND substr(#{c}, 1, 2) = x'8350') " <>
-        "FROM #{quote_name(table)} WHERE (typeof(#{c}) = 'blob' AND (#{or_false(blob)} OR " <>
-        "substr(#{c}, 1, 2) = x'8350')) OR (typeof(#{c}) = 'text' AND (#{or_false(text)}))"
+    plain =
+      "SELECT count(*) FROM #{t} WHERE (#{in_blob}) OR " <>
+        "(typeof(#{c}) = 'text' AND (#{or_false(text)}))"
 
-    args = Enum.map(bytes, &{:blob, &1}) ++ base64
+    zipped =
+      "SELECT #{c} FROM #{t} WHERE typeof(#{c}) = 'blob' AND substr(#{c}, 1, 2) = x'8350' " <>
+        "AND NOT (#{in_blob})"
 
-    with {:ok, [[n, compressed]]} <- query(db, sql, args) do
-      {:ok, hidden(cx, table, column, n, compressed || 0)}
+    args = Enum.map(bytes, &{:blob, &1})
+
+    with {:ok, [[n]]} <- query(db, plain, args ++ base64),
+         {:ok, values} <- query(db, zipped, args) do
+      compressed = Enum.count(values, fn [value] -> holds_path?(value, cx.mapping) end)
+      {:ok, hidden(cx, table, column, n, compressed)}
+    end
+  end
+
+  defp holds_path?(value, mapping) do
+    case Encoded.decode(:term, value) do
+      {:ok, term} -> Encoded.left(term, &count(&1, mapping)) > 0
+      :error -> false
     end
   end
 
   defp or_false(""), do: "0"
   defp or_false(terms), do: terms
 
-  defp hidden(_cx, _table, _column, 0, _compressed), do: []
+  defp hidden(%{info: %{ours: false}} = cx, table, column, n, compressed) do
+    if n + compressed > 0, do: [{:foreign, cx.path, table, column, n + compressed}], else: []
+  end
 
-  defp hidden(%{info: %{ours: false}} = cx, table, column, n, _),
-    do: [{:foreign, cx.path, table, column, n}]
-
-  defp hidden(cx, table, column, n, compressed) when compressed > 0,
-    do: [{:opaque, {:compressed, cx.path, table, column, n}}]
-
-  defp hidden(cx, table, column, n, _),
-    do: [{:opaque, {:undeclared, cx.path, table, column, n}}]
+  defp hidden(cx, table, column, n, compressed) do
+    Enum.reject(
+      [
+        {:opaque, {:undeclared, cx.path, table, column, n}},
+        {:opaque, {:compressed, cx.path, table, column, compressed}}
+      ],
+      &(elem(elem(&1, 1), 4) == 0)
+    )
+  end
 
   # The rows of a declared column a walk must read: those holding an old prefix as bytes or in
-  # base64, and a compressed term, whose bytes say nothing; under `:rewrite`, every row of a
-  # column with an owner's function, whose stored offset may point at moved bytes even where no
-  # path is left (a run cut after the file was rewritten).
+  # base64, and a compressed term, whose bytes say nothing; and every row of a column with an
+  # owner's function, whose stored offset may point at moved bytes even where no path is left
+  # (a run cut after the file was rewritten). The check reads the same rows the rewrite does,
+  # so nothing the rewrite refuses is unseen by the check; only the rewrite runs the function.
   defp encoded(db, {table, column}, declared, cx) do
     c = quote_name(column)
     {extra, owner} = owner(declared, cx.mode)
     also = Enum.map_join(extra, &", #{quote_name(&1)}")
-    {where, args} = rows_holding(c, declared.codec, cx.hints, owner)
+    {where, args} = rows_holding(c, declared, cx.hints)
     sql = "SELECT rowid, #{c}#{also} FROM #{quote_name(table)} WHERE #{c} IS NOT NULL#{where}"
 
     with {:ok, rows} <- query(db, sql, args) do
       update = "UPDATE #{quote_name(table)} SET #{c} = ?1 WHERE rowid = ?2"
-      seen = Enum.map(rows, &row(&1, declared, owner, cx))
+      seen = rows |> Enum.map(&row(&1, declared, owner, cx)) |> Enum.reject(&(&1 == :as_is))
 
       case for({:opaque, _} = o <- seen, do: o) do
         [] -> written(db, update, seen, declared, cx)
@@ -533,25 +563,45 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp owner(%{owner: {m, f, extra}}, :rewrite), do: {extra, {m, f}}
   defp owner(_declared, _mode), do: {[], nil}
 
-  defp rows_holding(_c, _codec, _hints, {_m, _f}), do: {"", []}
-  defp rows_holding(_c, :integer, _hints, nil), do: {" AND 0", []}
+  defp rows_holding(_c, %{owner: {_m, _f, _extra}}, _hints), do: {"", []}
+  defp rows_holding(c, %{codec: codec}, hints), do: rows_holding(c, codec, hints)
 
-  defp rows_holding(c, :term, hints, nil) do
+  defp rows_holding(_c, :integer, _hints), do: {" AND 0", []}
+
+  defp rows_holding(c, :term, hints) do
     terms = Enum.map_join(1..length(hints.bytes)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
 
     {" AND typeof(#{c}) = 'blob' AND (#{or_false(terms)} OR substr(#{c}, 1, 2) = x'8350')",
      Enum.map(hints.bytes, &{:blob, &1})}
   end
 
-  defp rows_holding(c, :base64_term, hints, nil) do
+  defp rows_holding(c, :base64_term, hints) do
     terms = Enum.map_join(1..length(hints.base64)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
     {" AND typeof(#{c}) = 'text' AND (#{or_false(terms)})", hints.base64}
   end
 
   # One row: decoded, walked, the owner's function run, and read for an old path left anywhere.
+  # A value of a column with an owner's function that does not decode, holds no old prefix as
+  # bytes and is no compressed term is left as it is, `:as_is`, in both modes: its owner reads
+  # such a value as nothing kept (`Transcripts.Table.load_fold/1` gives a new fold).
   defp row([rowid, value | extra], declared, owner, cx) do
     where = {cx.path, declared.table, declared.column, rowid}
 
+    if broken_alone?(declared, value, cx.hints) do
+      :as_is
+    else
+      read_row(rowid, value, extra, declared, owner, cx, where)
+    end
+  end
+
+  defp broken_alone?(%{owner: nil}, _value, _hints), do: false
+
+  defp broken_alone?(declared, value, hints) do
+    is_binary(value) and Encoded.decode(declared.codec, value) == :error and
+      not String.contains?(value, hints.bytes) and not match?(<<131, 80, _::binary>>, value)
+  end
+
+  defp read_row(rowid, value, extra, declared, owner, cx, where) do
     with {:ok, term} <- decoded(declared.codec, value, where),
          {:ok, walked} <- walked(term, cx.mapping, where),
          owned = owned(walked, owner, extra),
