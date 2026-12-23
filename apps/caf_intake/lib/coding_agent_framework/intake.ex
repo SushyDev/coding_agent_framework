@@ -158,6 +158,10 @@ defmodule CodingAgentFramework.Intake do
   @prune_keep 7 * 24 * 60 * 60 * 1000
   @prune_every 60_000
   @prune_batch 200
+  # F-811: the rows one prune reads, after the walk's place. A row that must stay costs 1.8 to
+  # 4.4 us of the read (F-807's measure), so this read takes about 20 to 45 ms, and takes no
+  # write lock; a walk of 500,000 rows takes 50 ticks.
+  @prune_scan 10_000
   @stop_deadline 570_000
   # How long an allow once's grant waits to be spent once the agent read the message that names
   # the call (F-691; F-660 started it at the press). The agent repeats the call in its next
@@ -293,13 +297,14 @@ defmodule CodingAgentFramework.Intake do
   for the events' `agent`), `stop:` (`fun(stop_event) -> :pass | {:block, reason}`, which
   makes each `Stop` a hold), `stop_deadline:` (ms a `Stop` is held, under the `Stop` hook's
   600 s), `stop_cap:` (Claude Code's blocks in a row, 8), `project:` (`fun(agent) -> project |
-  nil`, which a pause per project reads), `prune_keep:`, `prune_every:` and `prune_batch:`
-  (the prune's kept span, 7 days; its interval, 60,000 ms; and the most rows one prune
-  deletes, 200), `tool_rows_keep:` (the kept span of a `PostToolUse` or `PostToolUseFailure`
-  row, 7 days), `place_stale:` (ms a reader's place may go unwritten and still hold the prune;
-  twice the longer kept span by default), `repay:` (ms between tries of the writes a busy store
-  left owed, 1,000), `owed_cap:` (the most owed writes kept, 1,000) and `name:` (for the
-  embedding app's tree; the library looks up no name).
+  nil`, which a pause per project reads), `prune_keep:`, `prune_every:`, `prune_batch:` and
+  `prune_scan:` (the prune's kept span, 7 days; its interval, 60,000 ms; the most rows one
+  prune deletes, 200; and the rows one prune reads, 10,000), `tool_rows_keep:` (the kept
+  span of a `PostToolUse` or `PostToolUseFailure` row, 7 days), `place_stale:` (ms a reader's
+  place may go unwritten and still hold the prune; twice the longer kept span by default),
+  `repay:` (ms between tries of the writes a busy store left owed, 1,000), `owed_cap:` (the
+  most owed writes kept, 1,000) and `name:` (for the embedding app's tree; the library looks
+  up no name).
 
   A busy store (F-805, `model/tla/HoldBusy.tla`) never ends this process. A row's write that
   meets it is owed: kept in memory, in order, and tried again every `repay:` ms, while the
@@ -317,8 +322,11 @@ defmodule CodingAgentFramework.Intake do
   there when the process started.
 
   The prune (F-341, `model/tla/Prune.tla`) runs on a timer of this process, each
-  `prune_every:` ms: one `Intake.Table.prune/4` of at most `prune_batch:` rows written before
-  their kept span, then a cue of the pruned ids on each account's topic, so the `Tracker` reads
+  `prune_every:` ms. It walks the table by id (F-811): a plain read of the next `prune_scan:`
+  rows after its place finds those that may go (`Intake.Table.prune_candidates/4`), and only
+  then one `Intake.Table.prune/4` deletes at most `prune_batch:` of them, checking every guard
+  again. A prune that finds none writes nothing. The place starts over at the table's end, and
+  at a restart. Then a cue of the pruned ids on each account's topic, so the `Tracker` reads
   them absent and drops them. The post-tool rows go by the same rules (F-351). A reader that
   keeps a place stores it with `place/5`, and no prune passes it while it is written within
   `place_stale:`; one older no longer holds the prune (its row stays), and `Intake` logs one
@@ -1774,7 +1782,11 @@ defmodule CodingAgentFramework.Intake do
     %{keep: keep, tool_keep: tool_keep, stale: bound, batch: batch} = state.prune
     before = %{rows: at - keep, tool_rows: at - tool_keep, places: at - bound}
     state = warn_stale(state, at - bound)
-    pruned = Table.prune(state.db, state.host, before, batch)
+    walk = %{after: state.prune.after, scan: state.prune.scan, batch: batch}
+    %{ids: ids, next: next} = Table.prune_candidates(state.db, state.host, before, walk)
+    # The read takes no write lock; only a prune with candidates writes (F-811).
+    pruned = Table.prune(state.db, state.host, before, ids)
+    state = put_in(state.prune.after, next)
 
     for {account, ids} <- Enum.group_by(pruned, &elem(&1, 1), &elem(&1, 0)),
         do: cue(state, account, ids)
@@ -1783,8 +1795,8 @@ defmodule CodingAgentFramework.Intake do
   end
 
   @impl true
-  # One bounded batch per tick, in this process, which owns the table: a batch is one statement,
-  # so a post waits at most that long (F-341's build note times it).
+  # One bounded batch per tick, in this process, which owns the table: a batch is one bounded
+  # read and, with candidates, one statement, so a post waits at most that long (F-341, F-811).
   def handle_info(:prune, state) do
     state = Skip.tick(__MODULE__, state, &prune/1)
     Process.send_after(self(), :prune, state.prune.every)
@@ -2616,7 +2628,10 @@ defmodule CodingAgentFramework.Intake do
       tool_keep: tool_keep,
       stale: Keyword.get(opts, :place_stale, 2 * max(keep, tool_keep)),
       every: Keyword.get(opts, :prune_every, @prune_every),
-      batch: Keyword.get(opts, :prune_batch, @prune_batch)
+      batch: Keyword.get(opts, :prune_batch, @prune_batch),
+      scan: Keyword.get(opts, :prune_scan, @prune_scan),
+      # The walk's place: the last id read. Kept in this process only: a restart starts over.
+      after: 0
     }
   end
 

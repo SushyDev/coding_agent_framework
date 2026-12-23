@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
   """
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Intake, IntakeSetup, Store}
+  alias CodingAgentFramework.{Intake, IntakeSetup, Store, TestHost}
   alias CodingAgentFramework.Intake.Table
 
   setup {IntakeSetup, :intake}
@@ -174,21 +174,85 @@ defmodule CodingAgentFramework.IntakePruneTest do
     assert_receive %{topic: "intake:h:work", ids: [^note]}, 2_000
   end
 
-  # A batch walks the rows oldest first and stops at its bound: no sort of every row of the
-  # host, and each of its lookups searches an index.
-  test "a batch walks the rows in id order, and each lookup searches an index", %{table: db} do
-    plan =
-      Enum.map(
-        Store.query(db, "EXPLAIN QUERY PLAN " <> Table.prune_statement(), [1, 1, 1, 1, 1]),
-        &List.last/1
-      )
+  # The walk reads its window and its candidates by id, the delete finds each id it names by
+  # id: no sort of every row of the host, no scan of the table, and each of the guards'
+  # lookups searches an index.
+  test "the walk reads by id, and each lookup searches an index", %{table: db} do
+    plan = fn sql, values ->
+      Enum.map(Store.query(db, "EXPLAIN QUERY PLAN " <> sql, values), &List.last/1)
+    end
 
-    assert "SCAN e" in plan, inspect(plan)
-    refute Enum.any?(plan, &(&1 =~ "TEMP B-TREE")), inspect(plan)
+    window = plan.(Table.prune_statement(:window), [0, 10])
+    candidates = plan.(Table.prune_statement(:candidates), [1, 1, 1, 1, 0, 10, 2])
+    delete = plan.(Table.prune_statement({:delete, 3}), [1, 1, 1, 1, 1, 2, 3])
 
-    for step <- plan,
-        step =~ ~r/^SEARCH n /,
-        do: assert(step =~ "USING COVERING INDEX intake_events_", inspect(plan))
+    for steps <- [window, candidates, delete] do
+      assert Enum.any?(steps, &(&1 =~ "USING INTEGER PRIMARY KEY")), inspect(steps)
+      refute Enum.any?(steps, &(&1 =~ ~r/^SCAN (e|intake_events)$/)), inspect(steps)
+      refute Enum.any?(steps, &(&1 =~ "TEMP B-TREE")), inspect(steps)
+
+      for step <- steps,
+          step =~ ~r/^SEARCH n /,
+          do: assert(step =~ "USING COVERING INDEX intake_events_", inspect(steps))
+    end
+  end
+
+  # F-811: the prune was one DELETE whose walk of every row that must stay held the write lock
+  # 0.45 to 1.1 s a minute (F-807). It now reads a window of rows a tick, and writes only for
+  # rows that may go.
+  describe "the walk (F-811)" do
+    test "many rows that must stay before one that goes: the walk reaches it, and it goes", %{
+      start: start,
+      table: db,
+      old: old
+    } do
+      intake = start.(prune_every: 3_600_000, prune_scan: 10)
+      # Each its session's newest row: old, and staying.
+      for n <- 1..25, do: add(db, "Stop", "s#{n}", old)
+      goes = add(db, "Notification", nil, old)
+
+      assert tick(intake) == []
+      assert tick(intake) == []
+      assert tick(intake) == [goes]
+      # At the table's end the walk starts over.
+      assert %{prune: %{after: 0}} = :sys.get_state(intake)
+    end
+
+    test "a tick with nothing to delete runs while another connection holds the write lock", %{
+      start: start,
+      table: db,
+      db: path,
+      old: old
+    } do
+      intake = start.(prune_every: 3_600_000)
+      for n <- 1..5, do: add(db, "Stop", "s#{n}", old)
+
+      held = hold(path)
+
+      try do
+        assert tick(intake) == []
+        assert %{busy: %{skipped: 0}} = :sys.get_state(intake)
+      after
+        :ok = Store.let_go(held)
+      end
+    end
+
+    test "a candidate that becomes held between the read and the delete stays", %{
+      table: db,
+      old: old
+    } do
+      goes = add(db, "PreToolUse", nil, old, hold: "answered")
+      stays = add(db, "PreToolUse", nil, old, hold: "answered")
+      before = System.os_time(:millisecond)
+      walk = %{after: 0, scan: 100, batch: 10}
+
+      assert %{ids: [^goes, ^stays], next: 0} = Table.prune_candidates(db, "h", before, walk)
+      # Its hold is open again before the delete: the delete's own check keeps it.
+      Store.query(db, "UPDATE intake_events SET hold = 'held' WHERE id = ?1", [stays])
+
+      assert Table.prune(db, "h", before, [goes, stays]) == [{goes, "work"}]
+      assert [%{id: ^stays}] = Table.rows_by_id(db, [goes, stays])
+    end
   end
 
   # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. The
@@ -203,7 +267,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
     } do
       intake = start.(prune_every: 3_600_000)
       note = add(db, "Notification", nil, old)
-      {:ok, held} = Store.hold(path)
+      held = hold(path)
 
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
@@ -234,6 +298,20 @@ defmodule CodingAgentFramework.IntakePruneTest do
     after
       0 -> []
     end
+  end
+
+  # The file's write lock, from another connection. Beside a live Intake, a connection that
+  # closes holds the lock for a moment too (F-327), so the hold waits that out, to a bound.
+  defp hold(path) do
+    hold = fn ->
+      case Store.hold(path) do
+        {:ok, _} = ok -> ok
+        other -> {:not_yet, other}
+      end
+    end
+
+    {:ok, held} = TestHost.await(hold, TestHost.scaled(10_000))
+    held
   end
 
   defp add(db, event, session, at, opts \\ []) do
