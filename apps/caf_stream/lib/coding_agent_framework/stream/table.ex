@@ -96,20 +96,26 @@ defmodule CodingAgentFramework.Stream.Table do
   @doc """
   Writes each `{session, delegate}` and, when `read_at` is given, records the read, in one
   transaction: an event's handling and its offset are saved together. Returns the ids written.
+  Each fold is encoded before the transaction begins (F-812), so a large one never holds the
+  write lock while it is encoded, and an encoding that raises leaves nothing written.
   """
   @spec write(db, String.t(), [{String.t(), map}], integer | nil) :: [integer]
   def write(db, host, puts, read_at) do
     at = read_at || System.os_time(:millisecond)
 
+    rows =
+      for {session, d} <- puts,
+          do: [host, session, d.socket, d.transcript, {:blob, :erlang.term_to_binary(d.fold)}, at]
+
     Store.transaction(db, fn ->
       ids =
-        Enum.flat_map(puts, fn {session, d} ->
+        Enum.flat_map(rows, fn row ->
           db
           |> Store.query(
             "INSERT INTO stream_delegates (host, session, socket, transcript, fold, written_at) " <>
               "VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (host, session) DO UPDATE SET " <>
               "fold = excluded.fold, written_at = excluded.written_at RETURNING id",
-            [host, session, d.socket, d.transcript, {:blob, :erlang.term_to_binary(d.fold)}, at]
+            row
           )
           |> List.flatten()
         end)

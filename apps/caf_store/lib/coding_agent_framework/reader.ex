@@ -228,6 +228,10 @@ defmodule CodingAgentFramework.Reader do
   (`scope ++ read`, in place of the last one). Answers per scope, in order, the ids put or
   deleted, the same as `{key, id}` in `keyed`, and whether it was the scope's first read.
 
+  Each put's columns are stored by the meta's `:dump`, and that runs before the transaction
+  begins (F-812): a large value's encoding, such as a whole fold, never holds the write lock
+  that every other part waits for. A dump that raises leaves nothing written.
+
   A table whose meta gives `quiet: true` writes nothing for a scope that was read before, has
   no changes, and whose reads row's columns besides `read_at` equal the stored ones (F-325).
   When no scope writes, no transaction is begun, so an idle read takes no write lock. Such a
@@ -239,6 +243,7 @@ defmodule CodingAgentFramework.Reader do
     if Enum.all?(writes, &idle?(meta, db, &1)) do
       for {scope, _, _} <- writes, do: %{scope: scope, ids: [], keyed: [], first: false}
     else
+      writes = dumped(meta, writes)
       Store.transaction(db, fn -> Enum.map(writes, &write_scope(meta, db, &1)) end)
     end
   end
@@ -251,7 +256,23 @@ defmodule CodingAgentFramework.Reader do
   @spec write(meta, Store.db(), [{scope, [change], keyword}], (-> result)) :: {[map], result}
         when result: term
   def write(meta, db, writes, also) when is_function(also, 0) do
+    writes = dumped(meta, writes)
     Store.transaction(db, fn -> {Enum.map(writes, &write_scope(meta, db, &1)), also.()} end)
+  end
+
+  # Each put's row as its columns are stored. A dump reads no row, so it needs no transaction.
+  defp dumped(meta, writes) do
+    dump = Map.get(meta, :dump, fn _, value -> value end)
+
+    for {scope, changes, read} <- writes do
+      changes =
+        Enum.map(changes, fn
+          {:put, key, row} -> {:put, key, Enum.map(meta.data, &{&1, dump.(&1, row[&1])})}
+          delete -> delete
+        end)
+
+      {scope, changes, read}
+    end
   end
 
   defp write_scope(meta, db, {scope, changes, read} = write) do
@@ -279,9 +300,8 @@ defmodule CodingAgentFramework.Reader do
 
   defp idle?(_meta, _db, _write), do: false
 
-  defp change(meta, db, scope, at, {:put, key, row}) do
-    dump = Map.get(meta, :dump, fn _, value -> value end)
-    data = for column <- meta.data, do: {column, dump.(column, row[column])}
+  # `data` is the row as stored, which `dumped/2` made before the transaction.
+  defp change(meta, db, scope, at, {:put, key, data}) do
     conflict = Enum.join(meta.scope ++ [meta.key], ",")
     set = Enum.map_join(meta.data ++ [:written_at], ",", &"#{&1} = excluded.#{&1}")
     fields = scope ++ [{meta.key, key} | data] ++ [written_at: at]
