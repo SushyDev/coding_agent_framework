@@ -1601,7 +1601,8 @@ defmodule CodingAgentFramework.SurfaceTest do
   # What each part must be handed to settle (`docs/design.md`, "The parts"): beside the
   # `Tracker`, which reads every topic.
   @needs %{
-    "registry" => [:sessions, :mover],
+    # A row waiting on a busy agent goes once its session file reads idle (F-835).
+    "registry" => [:sessions, :mover, :mailbox],
     # A headless session's windows and limit are Usage's (F-181); its held request is a
     # permission prompt (F-190).
     "stream" => [

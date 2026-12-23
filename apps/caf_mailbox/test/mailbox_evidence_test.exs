@@ -14,16 +14,48 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Parts do
   def handle_call(:rows, _from, s), do: {:reply, {:ok, %{rows: []}}, s}
 end
 
+defmodule CodingAgentFramework.MailboxEvidenceTest.Intake do
+  @moduledoc false
+  # Plays `Intake`: each `waiter?` is told to the test and answered with the answer the test set
+  # (`answer/2`); a hand-on's text is taken as sent.
+  use GenServer
+
+  def start_link({test, answer}), do: GenServer.start_link(__MODULE__, {test, answer})
+
+  def answer(intake, answer), do: GenServer.call(intake, {:answer, answer})
+
+  @impl true
+  def init({test, answer}), do: {:ok, %{test: test, answer: answer}}
+
+  @impl true
+  def handle_call({:answer, answer}, _from, s), do: {:reply, :ok, %{s | answer: answer}}
+
+  def handle_call({:waiter?, _account, _session}, _from, s) do
+    send(s.test, :waiter?)
+    {:reply, s.answer, s}
+  end
+
+  def handle_call({:deliver, _account, _session, _text}, _from, s),
+    do: {:reply, {:ok, :sent}, s}
+end
+
 defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
   @moduledoc false
   # Plays `Registry`. Each read is told to the test, and makes the next session files the test
   # set (`set/2`) the ones its rows answer, as a real read refreshes them; the last set stays.
-  # Until the test sets any, there is no session file, so no turn reads ended.
+  # Until the test sets any, there is no session file, so no turn reads ended. Each read of the
+  # rows is told to the test too. `refresh/1` is the read the real `Registry` makes on its own
+  # before its `registry` cue.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
 
   def set(registry, reads), do: GenServer.call(registry, {:set, reads})
+
+  def refresh(registry) do
+    {:ok, _} = GenServer.call(registry, :read)
+    :ok
+  end
 
   @impl true
   def init(test), do: {:ok, %{test: test, files: [], next: []}}
@@ -37,7 +69,10 @@ defmodule CodingAgentFramework.MailboxEvidenceTest.Registry do
     {:reply, {:ok, %{files: length(s.files), problems: 0, ids: []}}, s}
   end
 
-  def handle_call({:rows, _account}, _from, s), do: {:reply, {:ok, %{rows: s.files}}, s}
+  def handle_call({:rows, _account}, _from, s) do
+    send(s.test, :registry_rows)
+    {:reply, {:ok, %{rows: s.files}}, s}
+  end
 end
 
 defmodule CodingAgentFramework.MailboxEvidenceTest.Inlet do
@@ -65,13 +100,19 @@ end
 
 defmodule CodingAgentFramework.MailboxEvidenceTest do
   @moduledoc """
-  What a settle pass reads of the other parts (F-767). A row's transcript is read in the
-  pass's own task, so a busy transcripts reader costs the pass nothing. A call to another
-  part has a 5 s bound of its own, so while that part is busy a pass over N rows waits about
-  N times 5 s, those rows decide nothing, and the pass's warning names the calls that timed
-  out. The pass's looks and its `now` rows' turns share one registry read,
-  and a hand-on reads its own, so a turn that starts after the pass's read is refused there
-  (`Delivery.tla`'s `Mark` asks for `Ended(a)` in the hand-on's step).
+  What a settle pass reads of the other parts (F-767, F-835). A row's transcript is read in the
+  pass's own task, so a busy transcripts reader costs the pass nothing. The rows' evidence and
+  the addressees' looks are read in parallel, four at once, each call within its own 5 s: while
+  a part is busy, a pass over a few rows waits about 5 s, not 5 s a row. Those rows decide
+  nothing, and the pass's warning names the calls that timed out. A read past its own bound is
+  killed, and one that raises is caught: either decides nothing for its row alone. The pass
+  applies its reads once all have ended, in the order it always had.
+
+  Looks read the session files the `Registry` stored at its own last read, and its `registry`
+  cue starts a pass that only looks. A pass with a `now` row reads the registry first, once,
+  and its turns share that read. A hand-on reads its own, so a turn that starts after the
+  pass's read is refused there (`Delivery.tla`'s `Mark` asks for `Ended(a)` in the hand-on's
+  step). A mark's place in its transcript is the reader's offset, read from its table.
   """
   use ExUnit.Case, async: true
 
@@ -80,7 +121,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Mailbox, Store, Transcripts}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
-  alias CodingAgentFramework.MailboxEvidenceTest.{Inlet, Parts, Registry}
+  alias CodingAgentFramework.MailboxEvidenceTest.{Inlet, Intake, Parts, Registry}
   alias CodingAgentFramework.Sessions.Table, as: Agents
 
   # `Mailbox`'s own bound on each evidence call: fixed, not scaled, since it is the claim.
@@ -120,7 +161,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
   # Before F-767 the pass read the agent row's session file now, from the row's own session's
   # offset: after a move the row's mark was not found, its process was gone, and it was sent
-  # again.
+  # again. Since F-835 the copy is read from its first byte: the mark's place was of the old
+  # account's file, and here lies past the mark.
   test "a row is read in its own session's file after a move to another session" do
     now = System.os_time(:millisecond)
     c = start([[status: "sending", via: "waiter", sent_at: now, from_byte: 0]], [])
@@ -130,6 +172,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
     # r1's turn took its row in its session, sid-r1.
     File.write!(old, took("m-r1"), [:append])
+    Table.update(c.mt, w, from_byte: File.stat!(old).size)
 
     # The move: the transcript copied to the other account, and resumed there by a new process
     # in a new session.
@@ -147,26 +190,101 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert %{status: "delivered"} = Table.get(c.mt, w)
   end
 
-  # The pass's transcript reads share 10 s, and each has its own 5 s. Two files that never
-  # answer: r1's read has its 5 s and keeps its place; r3's is not reached, and the next pass
-  # reads it first.
-  test "a row the transcript total did not reach is read first in the next pass" do
+  test "a mark's place holds in its process's file until the reader finds it rewritten" do
+    now = System.os_time(:millisecond)
+    c = start([[status: "sending", via: "waiter", sent_at: now, from_byte: 0]], [])
+    [w] = c.ids
+    [path] = c.paths
+
+    read = fn ->
+      Transcripts.read(c.transcripts, [{"work", "sid-r1", path}], timeout: scaled(30_000))
+    end
+
+    # A place past the mark: the same process's file is read from there, and the mark is missed.
+    File.write!(path, took("m-r1"), [:append])
+    {:ok, %{failed: []}} = read.()
+    Table.update(c.mt, w, from_byte: File.stat!(path).size)
+    pass(c.mailbox)
+    assert %{status: "sending"} = Table.get(c.mt, w)
+
+    # The file is rewritten shorter, and the reader finds it so: it is read from its first byte.
+    File.write!(path, took("m-r1"))
+    {:ok, %{failed: []}} = read.()
+    assert {:ok, %{rewrites: rewrites}} = Transcripts.reached(c.transcripts, "work", "sid-r1")
+    assert rewrites > 0
+    pass(c.mailbox)
+    assert %{status: "delivered"} = Table.get(c.mt, w)
+  end
+
+  # Before F-835 a `now` row's place was none, so its whole file was read at every pass.
+  test "a now row's take keeps the reader's offset, read from its table with the reader busy" do
+    c = start([[]], [])
+    [id] = c.ids
+    [path] = c.paths
+    Table.update(c.mt, id, mode: "now")
+    until = System.os_time(:millisecond) + scaled(60_000)
+    :ok = :sys.suspend(c.transcripts)
+
+    took =
+      try do
+        Mailbox.tool_context(c.mailbox, "r1", "sid-r1", 10_000, until, timeout: scaled(5_000))
+      after
+        :sys.resume(c.transcripts)
+      end
+
+    assert {:ok, %{ids: [^id]}} = took
+    assert %{via: "tool_context", from_byte: from} = Table.get(c.mt, id)
+    assert from == File.stat!(path).size
+  end
+
+  # Before F-835 the hand-on asked the reader to read the file: a busy reader gave 0 after 5 s.
+  test "a hand-on keeps the reader's offset, read from its table with the reader busy" do
+    intake = start_supervised!({Intake, {self(), {:ok, true}}})
+    c = start([[status: "delivered"]], intake: intake)
+    [path] = c.paths
+    :ok = :sys.suspend(c.transcripts)
+
+    from =
+      try do
+        row = %{from: "lead", to: "r1", text: "go on", uuid: "m-r1-next", kind: "msg"}
+        id = Table.store(c.mt, row)
+        Mailbox.cue(c.mailbox, %{topic: "intake:test:work:waiters"})
+
+        await(
+          fn ->
+            with %{from_byte: from} when is_integer(from) <- Table.get(c.mt, id), do: {:ok, from}
+          end,
+          scaled(10_000)
+        )
+      after
+        :sys.resume(c.transcripts)
+      end
+
+    assert from == {:ok, File.stat!(path).size}
+  end
+
+  # Before F-835 the pass's transcript reads ran one after another and shared 10 s: two files
+  # that never answered used it up, and r3 waited for the next pass.
+  test "two files that never answer leave the third read and settled in the same pass" do
     now = System.os_time(:millisecond)
     row = [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
     c = start([row, row, row], [])
-    [w1, _w2, w3] = c.ids
+    [w1, w2, w3] = c.ids
     [p1, p2, p3] = c.paths
     hang([p1, p2])
     File.write!(p3, took("m-r3"), [:append])
 
-    with_log(fn -> pass(c.mailbox) end)
-    unreached = :sys.get_state(c.mailbox).unreached
-    assert MapSet.member?(unreached, w3)
-    refute MapSet.member?(unreached, w1)
-    assert %{status: "sending"} = Table.get(c.mt, w3)
+    {ms, _log} = with_log(fn -> pass(c.mailbox) end)
 
-    with_log(fn -> pass(c.mailbox) end)
     assert %{status: "delivered"} = Table.get(c.mt, w3)
+    # Each read had its own 5 s, at once: none was cut, and the pass took one 5 s, not two.
+    assert :sys.get_state(c.mailbox).unreached == MapSet.new()
+    assert ms < @step + scaled(4_000), "the pass took #{ms} ms"
+
+    assert [%{status: "sending"}, %{status: "sending"}] = [
+             Table.get(c.mt, w1),
+             Table.get(c.mt, w2)
+           ]
   end
 
   test "one file that never answers leaves the other rows read in every pass" do
@@ -188,11 +306,12 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert %{status: "sending"} = Table.get(c.mt, w1)
   end
 
-  test "a busy Intake costs each now row's turn its own 5 s, and the warning names the call" do
+  # Before F-835 each row's 5 s came one after another: 15 s for three rows.
+  test "a busy Intake costs a pass of three now rows one 5 s, and the warning names the call" do
     now = System.os_time(:millisecond)
     row = [status: "unknown", via: "tool_context", sent_at: now - 11_000]
     intake = start_supervised!(Supervisor.child_spec({Parts, nil}, id: :intake))
-    c = start([row, row], intake: intake)
+    c = start([row, row, row], intake: intake)
     before = open_now(c.mt)
 
     # Intake is held: each `now` row's turn asks it whether a waiter is held, and waits 5 s.
@@ -205,11 +324,133 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
         :sys.resume(intake)
       end
 
-    assert ms >= 2 * @step, "the pass took #{ms} ms"
-    assert log =~ "2 rows' evidence"
-    assert log =~ "(2 calls timed out: Intake.waiter? 2)"
+    assert ms >= @step, "the pass took #{ms} ms"
+    assert ms < @step + scaled(4_000), "the pass took #{ms} ms"
+    assert log =~ "3 rows' evidence and 0 addressees' looks"
+    assert log =~ "(3 calls timed out: Intake.waiter? 3)"
     # A turn not read ended decides nothing.
     assert open_now(c.mt) == before
+  end
+
+  test "a read past its own bound is killed, and decides nothing for its row alone" do
+    now = System.os_time(:millisecond)
+    intake = start_supervised!(Supervisor.child_spec({Parts, nil}, id: :intake))
+
+    rows = [
+      [status: "unknown", via: "tool_context", sent_at: now - 11_000],
+      [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
+    ]
+
+    # One read may run 1 s: r1's asks the held Intake, which would answer in 5 s.
+    c = start(rows, intake: intake, read_bound: 1_000)
+    [n1, w2] = c.ids
+    File.write!(Enum.at(c.paths, 1), took("m-r2"), [:append])
+    :ok = :sys.suspend(intake)
+
+    ms =
+      try do
+        pass(c.mailbox)
+      after
+        :sys.resume(intake)
+      end
+
+    assert ms < @step, "the pass took #{ms} ms"
+    assert %{status: "delivered"} = Table.get(c.mt, w2)
+    assert %{status: "unknown", via: "tool_context"} = Table.get(c.mt, n1)
+    assert MapSet.member?(:sys.get_state(c.mailbox).unreached, n1)
+  end
+
+  test "a read that raises decides nothing for its addressee, and the pass and Mailbox go on" do
+    registry = start_supervised!({Registry, self()})
+    now = System.os_time(:millisecond)
+
+    c =
+      start([[], [status: "sending", via: "waiter", sent_at: now, from_byte: 0]],
+        registry: registry
+      )
+
+    [q1, w2] = c.ids
+    File.write!(Enum.at(c.paths, 1), took("m-r2"), [:append])
+
+    # The registry's rows are not a list: r1's look raises when its turn is read.
+    :ok = Registry.set(registry, [:bad])
+    :ok = Registry.refresh(registry)
+    pass(c.mailbox)
+
+    assert Process.alive?(c.mailbox)
+    assert %{status: "delivered"} = Table.get(c.mt, w2)
+    assert %{status: "queued", via: nil} = Table.get(c.mt, q1)
+    # A cut look asks no pass of its own: the Mailbox is idle, not in a loop of passes.
+    idle(c.mailbox)
+  end
+
+  test "the pass applies its reads once all have ended, in row order, after a slow first read" do
+    now = System.os_time(:millisecond)
+    row = [status: "sending", via: "waiter", sent_at: now, from_byte: 0]
+    test = self()
+    c = start([row, row], notify: &send(test, {:cue, &1}))
+    [w1, w2] = c.ids
+    [p1, p2] = c.paths
+    for {p, uuid} <- [{p1, "m-r1"}, {p2, "m-r2"}], do: File.write!(p, took(uuid), [:append])
+    hang([p1])
+    File.rm(p2 <> ".read")
+
+    Mailbox.cue(c.mailbox, %{topic: "transcripts:test:work"})
+    # r2's read has ended while r1's hangs: nothing is applied yet.
+    {:ok, _} = await(fn -> if File.exists?(p2 <> ".read"), do: {:ok, true} end, scaled(5_000))
+    assert busy?(c.mailbox)
+    assert %{status: "sending"} = Table.get(c.mt, w2)
+    flush_cues()
+
+    File.rm!(p1 <> ".hang")
+    idle(c.mailbox)
+
+    assert [%{status: "delivered"}, %{status: "delivered"}] = [
+             Table.get(c.mt, w1),
+             Table.get(c.mt, w2)
+           ]
+
+    assert Enum.uniq(flush_cues()) == [w1, w2]
+  end
+
+  test "one waiter? call per look and per now row, and an unknown answer reads no turn" do
+    registry = start_supervised!({Registry, self()})
+    inlet = start_supervised!({Inlet, self()})
+    intake = start_supervised!({Intake, {self(), {:unknown, :test}}})
+    now = System.os_time(:millisecond)
+    rows = [[], [status: "unknown", via: "tool_context", sent_at: now - 11_000]]
+    c = start(rows, registry: registry, inlet: inlet, intake: intake)
+    [_q1, n2] = c.ids
+
+    # Both turns ended by their session files: only Intake's unknown answer keeps r2's row.
+    files = for pid <- [4_000_001, 4_000_002], do: %{pid: pid, alive: :live, status: "idle"}
+    :ok = Registry.set(registry, [files])
+    :ok = Registry.refresh(registry)
+    flush(:waiter?)
+    flush_reads()
+    flush(:registry_rows)
+
+    pass(c.mailbox)
+
+    # r1's look and r2's turn asked once each, and read no turn on an unknown answer.
+    assert flush(:waiter?) == 2
+    assert %{status: "unknown", via: "tool_context"} = Table.get(c.mt, n2)
+    refute_received {:turn_checked, _}
+    # The `now` row's pass read the registry once, and each account's rows once.
+    assert flush_reads() == 1
+    assert flush(:registry_rows) == 1
+
+    # None held: the look and the turn take that one answer, and read the turn.
+    busy = for f <- files, do: %{f | status: "busy"}
+    :ok = Registry.set(registry, [busy])
+    :ok = Registry.refresh(registry)
+    :ok = Intake.answer(intake, {:ok, false})
+    flush(:waiter?)
+
+    pass(c.mailbox)
+
+    assert flush(:waiter?) == 2
+    assert %{status: "unknown", via: "tool_context"} = Table.get(c.mt, n2)
   end
 
   test "one registry read serves a pass's looks and its now rows' turns" do
@@ -229,11 +470,59 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     before = open_now(c.mt)
     flush_reads()
 
+    flush(:registry_rows)
+
     pass(c.mailbox)
 
     assert flush_reads() == 1
+    # One account: its rows are read once for the four.
+    assert flush(:registry_rows) == 1
     # No turn read ended: nothing was marked.
     assert open_now(c.mt) == before
+  end
+
+  test "a registry cue alone moves a row once its busy addressee's session file reads idle" do
+    registry = start_supervised!({Registry, self()})
+    inlet = start_supervised!({Inlet, self()})
+    c = start([[]], registry: registry, inlet: inlet)
+    file = %{pid: 4_000_001, alive: :live}
+
+    # r1's turn runs: a pass reads it so, and types nothing.
+    :ok = Registry.set(registry, [[Map.put(file, :status, "busy")]])
+    :ok = Registry.refresh(registry)
+    pass(c.mailbox)
+    refute_received {:turn_checked, _}
+
+    # The Registry reads the file idle, stores it, and cues: no other cue comes.
+    :ok = Registry.set(registry, [[Map.put(file, :status, "idle")]])
+    :ok = Registry.refresh(registry)
+    flush_reads()
+    pass(c.mailbox, "registry:test:work")
+
+    assert_receive {:turn_checked, :ok}, scaled(10_000)
+    # The pass read the stored rows; the one read of the registry was the hand-on's own.
+    assert flush_reads() == 1
+  end
+
+  test "registry cues during a pass cost one more pass, which reads after the last" do
+    registry = start_supervised!({Registry, self()})
+    c = start([[]], registry: registry)
+    flush(:registry_rows)
+    :ok = :sys.suspend(registry)
+
+    try do
+      # The pass waits on the held Registry for the rows; five more cues come meanwhile.
+      Mailbox.cue(c.mailbox, %{topic: "registry:test:work"})
+      {:ok, _} = await(fn -> if busy?(c.mailbox), do: {:ok, true} end, scaled(5_000))
+      for _ <- 1..5, do: Mailbox.cue(c.mailbox, %{topic: "registry:test:work"})
+      # Each looks only, and they share one pass after this one.
+      assert %{again: :looks} = :sys.get_state(c.mailbox)
+    after
+      :sys.resume(registry)
+    end
+
+    idle(c.mailbox)
+    assert flush(:registry_rows) == 2
   end
 
   test "a turn that starts after the pass's registry read is refused at the hand-on" do
@@ -242,13 +531,14 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     c = start([[]], registry: registry, inlet: inlet)
     [id] = c.ids
 
-    # r1's session file reads idle at the pass's read, and busy at every read after it: its
-    # turn started between the pass's read and the hand-on's.
+    # r1's session file reads idle at the Registry's own read, which the pass's look reads, and
+    # busy at every read after it: its turn started between that read and the hand-on's.
     file = %{pid: 4_000_001, alive: :live}
 
     :ok =
       Registry.set(registry, [[Map.put(file, :status, "idle")], [Map.put(file, :status, "busy")]])
 
+    :ok = Registry.refresh(registry)
     pass(c.mailbox)
 
     # The pass read the turn ended and marked the row; the hand-on read it running, and typed
@@ -269,7 +559,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
 
   # Addressees r1, r2, …, one per entry of `rows`, each with a transcript and one row: queued
   # with `[]`, else with those fields. `opts`: `intake:` in place of the parts' stand-in, and
-  # `registry:` adds the typed transport, with `inlet:` or else the parts' stand-in.
+  # `registry:` adds the typed transport, with `inlet:` or else the parts' stand-in;
+  # `read_bound:` and `notify:` go to `Mailbox`.
   defp start(rows, opts) do
     dir = test_dir()
     db = Path.join(dir, "caf.db")
@@ -326,7 +617,7 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
            transcripts: transcripts,
            accounts: accounts,
            take_bound: 600_000
-         ] ++ typed}
+         ] ++ typed ++ Keyword.take(opts, [:read_bound, :notify])}
       )
 
     idle(mailbox)
@@ -344,20 +635,33 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     }
   end
 
-  # One pass, cued as a transcripts cue does: its time from the cue to its end.
-  defp pass(mailbox) do
+  # One pass, cued as a transcripts cue does, or as `topic`'s: its time from the cue to its end.
+  defp pass(mailbox, topic \\ "transcripts:test:work") do
     started = System.monotonic_time(:millisecond)
-    Mailbox.cue(mailbox, %{topic: "transcripts:test:work"})
+    Mailbox.cue(mailbox, %{topic: topic})
     await(fn -> if busy?(mailbox), do: {:ok, true} end, scaled(5_000))
     idle(mailbox)
     System.monotonic_time(:millisecond) - started
   end
 
-  defp flush_reads(n \\ 0) do
+  defp flush_reads, do: flush(:registry_read)
+
+  # How many `message`s are in the test's mailbox now, each taken out.
+  defp flush(message, n \\ 0) do
     receive do
-      :registry_read -> flush_reads(n + 1)
+      ^message -> flush(message, n + 1)
     after
       0 -> n
+    end
+  end
+
+  # The rows `Mailbox` announced, in order, each taken out.
+  defp flush_cues(ids \\ []) do
+    receive do
+      {:cue, %{topic: "mailbox", ids: more}} -> flush_cues(ids ++ more)
+      {:cue, _other} -> flush_cues(ids)
+    after
+      0 -> ids
     end
   end
 
@@ -378,7 +682,8 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
   end
 
   # The host's tail, except that a read of a file with a `.hang` file beside it waits while that
-  # is there (at most 60 s), as a file that never answers.
+  # is there (at most 60 s), as a file that never answers. Each read that ended leaves a `.read`
+  # file beside its file.
   defp hanging_tail(dir) do
     tail = Path.join(dir, "hanging-tail")
 
@@ -387,7 +692,10 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     for a; do p=$a; done
     i=0
     while [ -e "$p.hang" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
-    exec #{program!(:tail)} "$@"
+    #{program!(:tail)} "$@"
+    status=$?
+    : > "$p.read"
+    exit $status
     """)
 
     File.chmod!(tail, 0o755)
