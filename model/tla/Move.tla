@@ -2117,7 +2117,9 @@ BackIsOld ==
 
 \* A refresh is left down only when its way back was refused or its old account is not usable,
 \* never because its old program is gone. Under GoneLeavesDown a gone program leaves it down.
-GoneNeverDown == (Refresh /\ phase = "failed" /\ ~BackRefusable) => Home \in flagged
+\* Read at the step that leaves it down: the account may be usable again a moment later.
+GoneNeverDown ==
+    [][(Refresh /\ phase # "failed" /\ phase' = "failed" /\ ~BackRefusable) => Home \in flagged]_vars
 
 \* A retry loses no turn that only one side holds: a turn some account's transcript holds is
 \* held by one after each step. Under CopyOverTurns the forward copy drops the target's own.
