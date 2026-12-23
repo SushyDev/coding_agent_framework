@@ -449,15 +449,17 @@ ReconnectRefused ==
 
 \* The operator asks for value v. Mailbox's checks (a word, a level of
 \* ClaudeCLI.efforts/0, an interactive session that has drawn a status
-\* line) answer at once and are left out; the switch then waits.
+\* line) answer at once and are left out; the switch then waits. A new act
+\* has not pressed: `pressed` is the act in hand's own.
 SwitchAsks(v) ==
     /\ switch \in {"none"} \cup SwitchAnswered /\ switches < MaxSwitches
     /\ switches' = switches + 1
     /\ switch' = "waiting"
     /\ target' = v
+    /\ pressed' = FALSE
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, owns, rowVal, ranAt, badRow,
-                   forceVars, askVars>>
+                   forceVars, askFor, askBy, askSince, badPress>>
 
 \* The value in force (InForce): a fresh reading that names v answers ok at
 \* once, nothing typed, and the row is written from that reading. Under
@@ -469,9 +471,10 @@ SwitchInForce(v) ==
     /\ switches' = switches + 1
     /\ switch' = "ok" /\ target' = v /\ rowVal' = seen
     /\ badForce' = (badForce \/ v \notin recent)
+    /\ pressed' = FALSE
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, owns, ranAt, badRow,
-                   lineFresh, seenFresh, recent, askVars>>
+                   lineFresh, seenFresh, recent, askFor, askBy, askSince, badPress>>
 
 \* While it waits, in Mailbox's step: with the turn idle and no row open,
 \* the waiter that holds is passed, as the reload's is. With a row open it
