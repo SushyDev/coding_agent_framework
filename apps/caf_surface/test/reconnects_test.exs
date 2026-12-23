@@ -1,16 +1,45 @@
 defmodule CodingAgentFramework.ReconnectsTest do
   @moduledoc """
   `Reconnects` (F-720, F-720b, `Reconnect.tla`): at its start each live interactive agent is
-  due once, under a claim of its own start, and is tried at most two at a time. A refusal that
-  typed nothing keeps it due until the next cue; any other answer settles the claim and is
-  never tried again by that start. A start closes the claims its previous start left open. The
-  tries' answers here are the test's, as `Mailbox.reconnect_mcp/4` gives them for `:all`
+  due once, under a claim of its own start, and is tried at most two at a time, the least
+  recently tried first. A refusal that typed nothing keeps it due after a rest; any other
+  answer settles the claim and is never tried again by that start. What `Acts` does not take
+  is written again at the interval. A start closes the claims its previous start left open.
+  The tries' answers here are the test's, as `Mailbox.reconnect_mcp/4` gives them for `:all`
   (`MailboxReconnectTest` reads them from the screen): each try sends the test its name and
   waits for the answer to give.
 
   Written from F-720's tests (8dccad6a).
   """
   use ExUnit.Case, async: true
+
+  defmodule BusyActs do
+    @moduledoc """
+    `Acts` as a busy store answers it: each request whose tag is in `busy` is answered
+    `{:unknown, :store_busy}` and announced to `to` as `{:busy, tag}`; the rest go to `real`.
+    """
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, Map.new(opts))
+    def busy(proxy, tags), do: GenServer.call(proxy, {__MODULE__, tags})
+
+    @impl true
+    def init(s), do: {:ok, s}
+
+    @impl true
+    def handle_call({__MODULE__, tags}, _from, s), do: {:reply, :ok, %{s | busy: tags}}
+
+    def handle_call(request, _from, s) do
+      tag = elem(request, 0)
+
+      if tag in s.busy do
+        send(s.to, {:busy, tag})
+        {:reply, {:unknown, :store_busy}, s}
+      else
+        {:reply, GenServer.call(s.real, request), s}
+      end
+    end
+  end
 
   import CodingAgentFramework.TestHost, only: [await: 1, scaled: 1, test_dir: 0]
   import ExUnit.CaptureLog
@@ -37,7 +66,8 @@ defmodule CodingAgentFramework.ReconnectsTest do
         {:answer, :raise} -> raise "a try's own error"
         {:answer, answer} -> answer
       after
-        60_000 -> {:unknown, :test_gave_no_answer}
+        # Past every wait of a test, so only the test ends a try.
+        600_000 -> {:unknown, :test_gave_no_answer}
       end
     end
 
@@ -124,24 +154,101 @@ defmodule CodingAgentFramework.ReconnectsTest do
     refute_received {:try, _, _}
   end
 
-  test "a running turn or a draft keeps it due; the next idle turn takes it", ctx do
+  test "a running turn or a draft keeps it due; after its rest the next idle turn takes it",
+       ctx do
     Agent.update(ctx.live, fn _ -> ["app-a"] end)
-    reconnects = start(ctx)
+    reconnects = start(ctx, Reconnects, interval: 50, rest: 200)
     answer(tried("app-a"), {:refused, {:turn, :running}})
 
-    # Not tried again until a cue: `trying` would name it.
     assert {:ok, %{due: due}} = await(fn -> idle(reconnects) end)
     assert Map.keys(due) == ["app-a"]
     assert {:ok, [%{status: "claimed"}]} = rows(ctx, "app-a")
 
-    Reconnects.cue(reconnects, %{topic: "intake:laptop:s1:waiters"})
+    # The interval after its rest tries it again.
     answer(tried("app-a"), {:refused, {:screen, %{state: :idle, box: "half a thought"}}})
     assert {:ok, %{due: due}} = await(fn -> idle(reconnects) end)
     assert Map.keys(due) == ["app-a"]
 
-    Reconnects.cue(reconnects, %{topic: "intake:laptop:s1:waiters"})
     answer(tried("app-a"), {:ok, %{done: :reconnected}})
     assert {:ok, _} = await(fn -> settled(ctx, "app-a", "verified") end)
+  end
+
+  test "cues during the rest try nothing", ctx do
+    Agent.update(ctx.live, fn _ -> ["app-a"] end)
+    reconnects = start(ctx)
+    answer(tried("app-a"), {:refused, {:turn, :running}})
+    assert {:ok, _} = await(fn -> idle(reconnects) end)
+
+    for topic <- ~w(sessions:laptop intake:laptop:s1:waiters sessions:laptop),
+        do: Reconnects.cue(reconnects, %{topic: topic})
+
+    # The cues are cast before this call, so a try they started would be in `trying`.
+    assert {:ok, %{due: %{"app-a" => _}, trying: []}} = Reconnects.due(reconnects)
+    refute_received {:try, _, _}
+  end
+
+  # Without the least recently tried first, the slot each refusal frees goes back to app-a or
+  # app-b, the first names, and app-c is never reached. No bound frees a slot meanwhile.
+  test "two agents in long turns, with a cue after every answer, hold up no third", ctx do
+    Agent.update(ctx.live, fn _ -> ["app-a", "app-b", "app-c"] end)
+    reconnects = start(ctx, Reconnects, rest: 0, bound: 600_000)
+    a = tried("app-a")
+    b = tried("app-b")
+
+    for try <- [a, b] do
+      answer(try, {:refused, {:turn, :running}})
+      Reconnects.cue(reconnects, %{topic: "sessions:laptop"})
+    end
+
+    tried("app-c")
+  end
+
+  test "the start's step waits while Acts is busy, then claims and tries", ctx do
+    acts = start_supervised!({BusyActs, real: ctx.acts, to: self(), busy: [:interrupt]})
+
+    log =
+      capture_log(fn ->
+        start(ctx, Reconnects, acts: acts, interval: 50)
+        # Asked again at the interval, and only the first wait is logged.
+        assert_receive {:busy, :interrupt}, scaled(10_000)
+        assert_receive {:busy, :interrupt}, scaled(10_000)
+        refute_received {:try, _, _}
+        BusyActs.busy(acts, [])
+        tried("app-a")
+        tried("app-b")
+      end)
+
+    assert [_] = Regex.scan(~r/the start's step waits/, log)
+  end
+
+  test "a claim refused as busy is taken later and tried", ctx do
+    Agent.update(ctx.live, fn _ -> ["app-a"] end)
+    acts = start_supervised!({BusyActs, real: ctx.acts, to: self(), busy: [:claim]})
+    start(ctx, Reconnects, acts: acts, interval: 50)
+    assert_receive {:busy, :claim}, scaled(10_000)
+    refute_received {:try, _, _}
+
+    BusyActs.busy(acts, [])
+    tried("app-a")
+    assert {:ok, [%{status: "claimed"}]} = rows(ctx, "app-a")
+  end
+
+  test "a settle refused as busy is written later, with no second try", ctx do
+    Agent.update(ctx.live, fn _ -> ["app-a"] end)
+    acts = start_supervised!({BusyActs, real: ctx.acts, to: self(), busy: []})
+    reconnects = start(ctx, Reconnects, acts: acts, interval: 50)
+    try = tried("app-a")
+
+    BusyActs.busy(acts, [:settle])
+    answer(try, {:ok, %{done: :reconnected}})
+    assert_receive {:busy, :settle}, scaled(10_000)
+    assert_receive {:busy, :settle}, scaled(10_000)
+    assert {:ok, %{due: %{}, trying: []}} = Reconnects.due(reconnects)
+    assert {:ok, [%{status: "claimed"}]} = rows(ctx, "app-a")
+
+    BusyActs.busy(acts, [])
+    assert {:ok, _} = await(fn -> settled(ctx, "app-a", "verified") end)
+    refute_received {:try, _, _}
   end
 
   test "an unknown result is not typed again by the start", ctx do
