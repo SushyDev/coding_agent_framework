@@ -6,9 +6,9 @@ defmodule CodingAgentFramework.MCP.Table do
     file never holds a token a reader could use; a new token for an agent replaces the old.
   - `mcp_calls`: one row per tool call, written `called` with its caller, tool and arguments
     before it acts, then `answered` with its outcome. A row still `called` when `MCP` starts is
-    marked `cut`: a restart ended its call, and what it did is unknown. A call that answered at
-    once is `later` (F-709) until its outcome's message is stored; `MCP` sends each row still
-    `later` at its start the outcome unknown (`laters/1`).
+    marked `cut` (`cut/2`): a restart ended its call, and what it did is unknown. A call that
+    answered at once is `later` (F-709) until its outcome's message is stored; `MCP` sends each
+    row still `later` at its start the outcome unknown (`laters/1`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.MCP.Table.open(path)
@@ -24,14 +24,33 @@ defmodule CodingAgentFramework.MCP.Table do
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, called_at INTEGER NOT NULL,
     answered_at INTEGER);
-  UPDATE mcp_calls SET state = 'cut' WHERE state = 'called';
   """
 
   @type db :: Store.db()
 
-  @doc "Opens (and creates) the file at `path`, and marks each call a restart cut."
+  @doc "Opens (and creates) the file at `path`."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Store.open(path, @schema)
+
+  @doc """
+  The highest call id written so far, 0 for none: a start reads it before its first call, so
+  every row at or below it is an earlier start's (F-810).
+  """
+  @spec last(db) :: non_neg_integer
+  def last(db) do
+    [[id]] = Store.query(db, "SELECT COALESCE(MAX(id), 0) FROM mcp_calls", [])
+    id
+  end
+
+  @doc "Marks `cut` each row still `called` whose id is at or below `last`: its start ended."
+  @spec cut(db, non_neg_integer) :: :ok
+  def cut(db, last) do
+    Store.query(db, "UPDATE mcp_calls SET state = 'cut' WHERE state = 'called' AND id <= ?1", [
+      last
+    ])
+
+    :ok
+  end
 
   @doc "Keeps `token`'s hash as `agent`'s, in place of any earlier one."
   @spec put_token(db, String.t(), String.t()) :: :ok

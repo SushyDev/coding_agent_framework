@@ -1137,6 +1137,45 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert notice.to_agent == "main"
     end
 
+    # F-810: the take-up's write meets a busy store. A trigger on the test's own connection
+    # aborts it with SQLite's busy text, which `Store` waits out as a held lock. Delegates lives
+    # on and asks nothing; the settle waits for the take-up. Once the trigger is gone, the next
+    # cue takes the start up in its place, ahead of a request first asked after it.
+    test "a take-up that meets a busy store is taken up at the next cue, in its place", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      hold(ctx)
+      {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
+      stream_row(ctx, one, &(&1.requests["req-" <> u] != nil))
+      assert {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
+      later = %{id: "later", class: :delegate, module: "app", account: "work"}
+      later = Map.merge(later, %{units: %{"seat" => 1}, holder: {"delegate", "test:later"}})
+      assert {:queued, %{position: 2}} = Scheduler.request(scheduler, later)
+      Process.exit(current(ctx), :kill)
+      {:ok, _} = await(fn -> ok(match?([_], :sys.get_state(scheduler).entries) || nil) end)
+      %{called_at: called} = Table.get(ctx.dtable, two)
+
+      CodingAgentFramework.Store.query(
+        ctx.dtable,
+        "CREATE TRIGGER cut BEFORE UPDATE OF called_at ON delegates " <>
+          "BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        []
+      )
+
+      delegates = restart(ctx, scheduler: scheduler)
+      assert %{take_up: kept} = :sys.get_state(delegates, 10_000)
+      assert MapSet.to_list(kept) == [two]
+      assert [%{req: %{id: "later"}}] = :sys.get_state(scheduler).entries
+      assert %{status: "starting", called_at: ^called} = Table.get(ctx.dtable, two)
+
+      CodingAgentFramework.Store.query(ctx.dtable, "DROP TRIGGER cut", [])
+      Delegates.cue(delegates, %{topic: "delegates:test"})
+      assert %{take_up: nil} = :sys.get_state(delegates, 10_000)
+      [first, second] = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
+      assert first.pid == delegates and first.req.id =~ "test:#{two}:"
+      assert second.req.id == "later"
+      assert %{status: "starting", tell: "main"} = Table.get(ctx.dtable, two)
+    end
+
     test "a second start of a name whose call of Sessions is under way answers that row", ctx do
       {standin, first} = start_held(ctx)
       [%{id: id}] = Table.rows(ctx.dtable, "test")

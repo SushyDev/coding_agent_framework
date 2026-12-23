@@ -1046,16 +1046,25 @@ defmodule CodingAgentFramework.SchedulerTest do
 
       {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
 
-      log =
-        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+      # Each event below is skipped and counted. A check's skipped serve also arms the `:serve`
+      # timer (F-810), which meets the held lock again while it lasts, so a count is a floor: at
+      # least one more than before, and the streak unbroken.
+      more = fn before ->
+        assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(s, 30_000)
+        assert n > before
+        n
+      end
+
+      {three, log} =
+        ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           # The level falls: the pressure's serve would grant "b", and meets the held lock.
           Agent.update(ctx.gates, &%{&1 | level: 0})
           assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, 10_000
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(s, 30_000)
+          one = more.(0)
           send(s, :tick)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(s, 30_000)
+          two = more.(one)
           Scheduler.cue(s, %{topic: "sessions:ws"})
-          assert %{busy: %{skipped: 3, streak: 3}} = :sys.get_state(s, 30_000)
+          more.(two)
         end)
 
       # The capture holds every process's lines, and `lander_test.exs` holds a store's lock of its
@@ -1073,13 +1082,14 @@ defmodule CodingAgentFramework.SchedulerTest do
 
       # The queue's serve meets the held lock after the request queued: it waits as queued.
       assert {:queued, %{id: "main"}} = Scheduler.request(s, req("main", :main, %{"lock" => 1}))
-      assert %{busy: %{skipped: 4, streak: 4}} = :sys.get_state(s, 30_000)
+      four = more.(three)
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Scheduler.cue(s, %{topic: "sessions:ws"})
       assert_receive {:lease, "b", {:ok, %{id: _}}}, 10_000
       assert_receive {:lease, "main", {:ok, %{id: _}}}, 10_000
-      assert %{busy: %{skipped: 4, streak: 0}} = :sys.get_state(s)
+      assert %{busy: %{skipped: n, streak: 0}} = :sys.get_state(s)
+      assert n >= four
     end
 
     # The first grant commits, is told and monitored; the lock is taken before the second

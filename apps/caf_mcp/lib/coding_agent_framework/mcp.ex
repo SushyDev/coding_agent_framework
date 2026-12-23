@@ -301,11 +301,16 @@ defmodule CodingAgentFramework.MCP do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
   alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
+  alias CodingAgentFramework.Store.Skip
+
+  require Logger
 
   @step 5_000
+  # How soon the cut of an earlier start's `called` and `later` rows goes on after a busy store
+  # (F-810).
+  @cut 5_000
   # The most bytes of a log or a transcript one answer carries.
   @window 16_384
   # A read takes one byte past the window, so `lines/2` can tell a longer line from one that fits.
@@ -3300,7 +3305,16 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
-      {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}, {:continue, :later}}
+
+      {:ok,
+       %{
+         db: db,
+         dir: dir,
+         port: Keyword.fetch!(opts, :port),
+         ctx: ctx,
+         cut: [],
+         called: Table.last(db)
+       }, {:continue, :later}}
     else
       {:error, reason} -> {:stop, {:mkdir, reason}}
       {:refused, reason} -> {:stop, reason}
@@ -3311,23 +3325,60 @@ defmodule CodingAgentFramework.MCP do
   # not stored. It gets the outcome unknown under its key, which a stored outcome already holds,
   # so none is told twice. A refusal (an agent no longer in the tree) settles the row too; an
   # unknown leaves it for the next start.
+  # The rows are read once, here, before any call of this start writes one (F-810): each is a
+  # step, and a busy store leaves the rest in `cut` for the `:cut` timer. A row whose step met it
+  # is told again under its key, which stores it once.
+  # First, each row still `called` at or below `called`, the highest id when this start opened
+  # the file, is marked `cut` (F-810): no call of this start is cut, so the write is right after
+  # its calls too, and a busy store fails no start. Until it is written, `calls/1` shows such a
+  # row `called`.
+  # No row is ever `later` without a mailbox: `later/6` refuses such a call before it writes one.
   @impl true
-  def handle_continue(:later, %{ctx: %{mailbox: {mod, server}}} = s) do
-    cut = {:unknown, :cut}
-    encoded = JSON.encode!(json(cut))
+  def handle_continue(:later, s) do
+    later = if s.ctx.mailbox, do: Enum.map(Table.laters(s.db), & &1.id), else: []
+    {:noreply, cut(%{s | cut: later})}
+  end
 
-    for %{id: id, agent: agent, tool: tool} <- Table.laters(s.db) do
+  @impl true
+  def handle_info(:cut, s), do: {:noreply, cut(s)}
+
+  # Any other message is logged and kept out, as GenServer's default did before `:cut`.
+  def handle_info(message, s) do
+    Logger.error("MCP received an unexpected message: #{inspect(message)}")
+    {:noreply, s}
+  end
+
+  defp cut(%{called: nil, cut: []} = s), do: s
+
+  defp cut(%{called: nil} = s), do: cut_later(s)
+
+  defp cut(s) do
+    case Skip.write(__MODULE__, s, fn -> Table.cut(s.db, s.called) end) do
+      {:ok, :ok} -> cut(%{s | called: nil})
+      {:busy, s} -> again(s)
+    end
+  end
+
+  defp again(s), do: tap(s, fn _ -> Process.send_after(self(), :cut, @cut) end)
+
+  defp cut_later(%{ctx: %{mailbox: {mod, server}}} = s) do
+    encoded = JSON.encode!(json({:unknown, :cut}))
+    rows = Enum.filter(Table.laters(s.db), &(&1.id in s.cut))
+
+    step = fn %{id: id, agent: agent, tool: tool}, s ->
       case mod.notify(server, agent, Later.text(id, tool, encoded), key: Later.key(id)) do
         {:unknown, _} -> :ok
         _told_or_refused -> Table.answered(s.db, id, encoded)
       end
+
+      %{s | cut: List.delete(s.cut, id)}
     end
 
-    {:noreply, s}
+    case Skip.steps(__MODULE__, s, rows, step) do
+      {:ok, s} -> %{s | cut: []}
+      {:busy, s} -> again(s)
+    end
   end
-
-  # No row is ever `later` without a mailbox: `later/6` refuses such a call before it writes one.
-  def handle_continue(:later, s), do: {:noreply, s}
 
   @impl true
   def handle_call(request, from, state),

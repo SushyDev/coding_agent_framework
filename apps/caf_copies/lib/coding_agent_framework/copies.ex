@@ -109,6 +109,8 @@ defmodule CodingAgentFramework.Copies do
   alias CodingAgentFramework.Copies.{GitConfig, Setup, Table}
 
   @call 5_000
+  # How soon the rows a restart ended are written after a busy store (F-810).
+  @settle 5_000
   @fetch_prefix ".caf-fetch-"
   @removal "copies:remove"
   # $1..$6: mkdir, flock, rsync, the copy, its lock, the wait in seconds; then rsync's server
@@ -1299,9 +1301,7 @@ defmodule CodingAgentFramework.Copies do
       File.write!(shim <> ".new", "#!#{sh}\nshift\nexec #{sh} -c \"$*\"\n")
       File.chmod!(shim <> ".new", 0o755)
       File.rename!(shim <> ".new", shim)
-      settle(db)
       notify = Keyword.get(opts, :notify, fn _ -> :ok end)
-      cue(notify)
       git = %{git_config: Keyword.get(opts, :git_config), homes: Keyword.get(opts, :homes, [])}
       checkouts = Keyword.get(opts, :checkouts, %{})
       state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
@@ -1312,7 +1312,9 @@ defmodule CodingAgentFramework.Copies do
       # `waiters`: each key's callers of `await_free/3` and their timers; `checks`: the `until`
       # each such key's turn frees by, with a check due then.
       state = Map.merge(state, %{waiters: %{}, checks: %{}})
-      {:ok, Map.merge(state, git)}
+      # `settles`: the rows a restart ended, as `settle/1` writes them after the start (F-810).
+      state = Map.put(state, :settles, settles(db))
+      {:ok, Map.merge(state, git), {:continue, :settle}}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
       refused -> {:stop, refused}
@@ -1322,19 +1324,55 @@ defmodule CodingAgentFramework.Copies do
   # A restart ended every call: a turn taken or synced started nothing and goes back; a sync
   # under way is cut, its host side may still take the lock until its `until`; a start being
   # sent is its caller's to settle by reading the host.
-  defp settle(db) do
+  defp settles(db) do
     for %{state: state} = row <- Table.all(db), state in ~w(taken synced syncing) do
       key = {row.host, row.project, row.name}
 
       if state == "syncing",
-        do: Table.put(db, key, %{row | state: "cut"}),
-        else: Table.put(db, key, %{row | state: "free", holder: nil, until: nil})
+        do: {key, %{row | state: "cut"}},
+        else: {key, %{row | state: "free", holder: nil, until: nil}}
     end
+  end
+
+  # The rows `init` read are written after the start (F-810), so a busy store fails no start.
+  # Each call writes them first, so no call of this start writes a row before they are, and each
+  # is still the row as the earlier start left it. Until then a call answers
+  # `{:unknown, :store_busy}`, as a busy store does, and a reader of the file sees the earlier
+  # start's turns still held. A busy store leaves them to the `:settle` timer too.
+  @impl true
+  def handle_continue(:settle, s), do: {:noreply, settling(s)}
+
+  # A guarded step of its own, kept before the call's work runs: a later write in the same guard
+  # that met the busy store would give back `settles`, and the next call would write them again
+  # over a turn this start took since.
+  defp settled(s), do: Skip.write(__MODULE__, s, fn -> settle(s) end)
+
+  defp settling(s) do
+    case settled(s) do
+      {:ok, s} -> s
+      {:busy, s} -> tap(s, fn _ -> Process.send_after(self(), :settle, @settle) end)
+    end
+  end
+
+  # `nil` once written. A start that ended no row still cues, as `init` did before it wrote here:
+  # a reader of `Copies` hears that the start is done.
+  defp settle(%{settles: nil} = s), do: s
+
+  defp settle(s) do
+    for {key, row} <- s.settles, do: Table.put(s.db, key, row)
+    cue(s.notify)
+    %{s | settles: nil}
   end
 
   @impl true
   def handle_call(request, from, state) do
-    case Skip.call(state, fn -> handle_request(request, from, state) end) do
+    answer =
+      case settled(state) do
+        {:ok, s} -> Skip.call(s, fn -> handle_request(request, from, s) end)
+        {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+      end
+
+    case answer do
       {:reply, answer, s} -> {:reply, answer, wake(s)}
       {:noreply, s} -> {:noreply, wake(s)}
     end
@@ -1518,6 +1556,8 @@ defmodule CodingAgentFramework.Copies do
   # F-652: the process that ended held `key`'s turn for `run`. Its end is kept in `ended` until
   # its row is written, so a busy store leaves it for the copy's next take, never lost.
   @impl true
+  def handle_info(:settle, s), do: {:noreply, settling(s)}
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
     case Enum.find(s.watched, fn {_key, {watch, _run}} -> watch == ref end) do
       {key, {_ref, run}} ->

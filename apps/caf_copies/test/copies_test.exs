@@ -883,6 +883,37 @@ defmodule CodingAgentFramework.CopiesTest do
     assert ended == %{}
   end
 
+  # F-810: another connection holds the lock through a restart. `Copies` starts, as its start no
+  # longer writes the turns the restart ended. An earlier start's `taken` turn reads so while the
+  # lock is held; once it is gone, the `:settle` timer writes it free.
+  test "a start under a held lock starts, and frees the earlier start's taken turn after", c do
+    alias CodingAgentFramework.Copies.Table
+    stop_supervised!(Copies)
+    path = Path.join([c.dir, "local", "copies.db"])
+    {:ok, db} = Table.open(path)
+    key = {c.local.programs.host.name, c.local.project, c.local.name}
+    :ok = Table.put(db, key, %{holder: "r1", state: "taken"})
+    {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
+
+    {copies, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        copies = start_supervised!({Copies, dir: Path.join(c.dir, "local"), programs: programs()})
+        assert %{busy: %{skipped: 1}, settles: [_]} = :sys.get_state(copies, 30_000)
+        copies
+      end)
+
+    assert log =~ "Copies skipped a tick"
+    assert %{state: "taken", holder: "r1"} = Table.get(db, key)
+    :ok = CodingAgentFramework.Store.let_go(lock)
+
+    free = fn ->
+      with %{state: "free", holder: nil} = row <- Table.get(db, key), do: {:ok, row}
+    end
+
+    assert {:ok, %{until: nil}} = await(free, scaled(15_000))
+    assert {:ok, :taken} = Copies.take(copies, c.local, "r2")
+  end
+
   test "a turn syncing past its until is free, as a cut one is", c do
     alias CodingAgentFramework.Copies.Table
     {:ok, db} = Table.open(Path.join([c.dir, "local", "copies.db"]))

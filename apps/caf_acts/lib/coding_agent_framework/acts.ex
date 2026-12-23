@@ -52,7 +52,11 @@ defmodule CodingAgentFramework.Acts do
   alias CodingAgentFramework.Acts.Table
   alias CodingAgentFramework.Store
 
+  require Logger
+
   @timeout 5_000
+  # How soon the cut of an earlier start's claims goes on after a busy store (F-810).
+  @cut 5_000
   @open ~w(claimed acted)
   @outcomes ~w(recovered failed unknown verified not_verified)a
   # The outcomes the fault ledger shows, beside every interrupted row.
@@ -428,14 +432,6 @@ defmodule CodingAgentFramework.Acts do
       Table.take_recoveries(db)
       Table.take_claims(db, opts[:claims])
 
-      # Only a row another start wrote is cut off; this start's rows are live.
-      Store.query(
-        db,
-        "UPDATE acts SET status = 'interrupted', ended_at = ?2 " <>
-          "WHERE status = 'claimed' AND start_id != ?1",
-        [start_id, clock.()]
-      )
-
       topic = "acts:#{Keyword.fetch!(opts, :host)}:#{Keyword.fetch!(opts, :instance)}"
 
       {:ok,
@@ -445,9 +441,41 @@ defmodule CodingAgentFramework.Acts do
          clock: clock,
          topic: topic,
          notify: Keyword.get(opts, :notify, fn _ -> :ok end)
-       }}
+       }, {:continue, :cut}}
     else
       {:refused, reason} -> {:stop, reason}
+    end
+  end
+
+  # Only a row another start wrote is cut off: this start's rows are live, so the cut is right
+  # after this start's calls too (F-810). It runs after `init`, so a busy store fails no start; it
+  # leaves the cut to the `:cut` timer, and until then an earlier start's claim still reads
+  # `claimed`.
+  @impl true
+  def handle_continue(:cut, s), do: {:noreply, cut(s)}
+
+  @impl true
+  def handle_info(:cut, s), do: {:noreply, cut(s)}
+
+  # Any other message is logged and kept out, as GenServer's default did before `:cut`.
+  def handle_info(message, s) do
+    Logger.error("Acts received an unexpected message: #{inspect(message)}")
+    {:noreply, s}
+  end
+
+  defp cut(s) do
+    cut = fn ->
+      Store.query(
+        s.db,
+        "UPDATE acts SET status = 'interrupted', ended_at = ?2 " <>
+          "WHERE status = 'claimed' AND start_id != ?1",
+        [s.start_id, s.clock.()]
+      )
+    end
+
+    case Skip.write(__MODULE__, s, cut) do
+      {:ok, _} -> s
+      {:busy, s} -> tap(s, fn _ -> Process.send_after(self(), :cut, @cut) end)
     end
   end
 

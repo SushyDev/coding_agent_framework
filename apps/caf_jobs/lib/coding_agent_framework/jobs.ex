@@ -1634,15 +1634,17 @@ defmodule CodingAgentFramework.Jobs do
       }
 
       # A row whose start or run was under way lost its call with the restart: it is owed.
+      # Nothing of an `asked` row reached the host: it is interrupted, handed on once, never run.
+      # The rows are read here and written after the start (`mark/1`, F-810), so a busy store
+      # fails no start.
       rows = Table.all(db)
 
-      for %{state: state, late: nil} = row <- rows,
-          state in ~w(starting running),
-          do: Table.put(db, %{row | late: "owed"})
-
-      # Nothing of an `asked` row reached the host: it is interrupted, handed on once, never run.
-      for %{state: "asked", late: nil} = row <- rows,
-          do: Table.put(db, %{row | state: "interrupted", late: "owed"})
+      marks =
+        for %{state: state, late: nil} = row <- rows, state in ~w(asked starting running) do
+          if state == "asked",
+            do: %{row | state: "interrupted", late: "owed"},
+            else: %{row | late: "owed"}
+        end
 
       # A fetch starts once a job's end is written, so only such a row's worktree can hold the
       # temporary folder of a fetch the restart cut.
@@ -1651,6 +1653,7 @@ defmodule CodingAgentFramework.Jobs do
           do: Copies.sweep_fetch(wt)
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
+      s = Map.put(s, :marks, marks)
       s = Map.merge(s, %{on_end: Keyword.get(opts, :on_end), runners: %{}})
       # Only a host with a server is swept: with none, runs go on at once.
       swept = not Enum.any?(config.hosts, fn {_, host} -> is_map_key(host, :postgres) end)
@@ -1662,20 +1665,33 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
+  # A busy store skips the start's settle (F-810), and the next cue or `:tick` runs it again:
+  # it reads every owed row from the table, so a settle cut midway leaves only rows it reads
+  # again. The sweep starts first, outside the skip, so a skip never forgets its process.
   @impl true
-  def handle_continue(:start, %{swept: true} = s), do: {:noreply, s |> settle_owed() |> kept()}
+  def handle_continue(:start, %{swept: true} = s),
+    do: {:noreply, s |> settled() |> kept()}
 
   def handle_continue(:start, s),
-    do: {:noreply, s |> host_work(:sweep) |> settle_owed() |> kept()}
+    do: {:noreply, s |> host_work(:sweep) |> settled() |> kept()}
 
-  def handle_continue(:settle, s), do: {:noreply, settle_owed(s)}
+  def handle_continue(:settle, s), do: {:noreply, settled(s)}
   def handle_continue({:drop, id}, s), do: {:noreply, drop(s, id)}
 
   @impl true
-  def handle_cast(:cue, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle_owed/1)}
+  def handle_cast(:cue, s), do: {:noreply, settled(s)}
 
+  # An owed `DOWN` goes again, unless this tick met the busy store (F-810).
   @impl true
-  def handle_info(:tick, s), do: {:noreply, Reader.tick(__MODULE__, s, &{:ok, settle_owed(&1)})}
+  def handle_info(:tick, s) do
+    s =
+      case marked(s) do
+        {:ok, s} -> Reader.tick(__MODULE__, s, &{:ok, settle_owed(&1)})
+        {:busy, s} -> tap(s, &Process.send_after(self(), :tick, &1.interval))
+      end
+
+    {:noreply, if(Skip.count(s).streak == 0, do: Skip.repay(s), else: s)}
+  end
 
   # The host work ended, whatever it read (Job.tla's WorkLive and WorkRead): the next one starts.
   def handle_info({:DOWN, ref, :process, _, _}, %{work: %{ref: ref, item: item}} = s) do
@@ -1687,40 +1703,64 @@ defmodule CodingAgentFramework.Jobs do
   # row settles, so the lease it holds is released.
   # A started job's runner ended (F-576): its row is treated as at any caller's end, and once
   # it holds its end with no fetch named, its fetch is `not_fetched` and its starter woken.
-  def handle_info({:DOWN, ref, :process, _, _}, s) when is_map_key(s.runners, ref) do
-    {{id, _pid}, runners} = Map.pop(s.runners, ref)
-    s = %{s | runners: runners}
+  # Each `DOWN` comes once, so one that meets a busy store is owed (F-810) with its runner kept,
+  # and `:tick` sends it again. A second run reads the row its first run left: an `interrupted`
+  # row only wakes its starter again, under the starter's key.
+  def handle_info({:DOWN, ref, :process, _, _} = down, s) when is_map_key(s.runners, ref) do
+    id = elem(s.runners[ref], 0)
 
-    case Table.get(s.db, id) do
-      %{state: "asked"} = row ->
-        write(s, %{row | state: "interrupted", late: "owed"})
+    __MODULE__
+    |> Skip.owe(s, down, fn s ->
+      s = %{s | runners: Map.delete(s.runners, ref)}
 
-      %{state: st, late: nil} = row when st in ~w(starting running) ->
-        write(s, %{row | late: "owed"})
+      case Table.get(s.db, id) do
+        %{state: "asked"} = row ->
+          write(s, %{row | state: "interrupted", late: "owed"})
 
-      _ ->
-        wake(s, id)
-    end
+        %{state: st, late: nil} = row when st in ~w(starting running) ->
+          write(s, %{row | late: "owed"})
 
-    {:noreply, s, {:continue, {:drop, id}}}
+        _ ->
+          wake(s, id)
+      end
+
+      s
+    end)
+    |> dropped(down, id)
   end
 
-  def handle_info({:DOWN, ref, :process, _, _}, s) do
-    {id, callers} = Map.pop(s.callers, ref)
-    s = %{s | callers: callers}
+  def handle_info({:DOWN, ref, :process, _, _} = down, s) when is_map_key(s.callers, ref) do
+    id = s.callers[ref]
 
-    case id && Table.get(s.db, id) do
-      %{state: "asked"} = row ->
-        write(s, %{row | state: "interrupted", late: "owed"})
+    __MODULE__
+    |> Skip.owe(s, down, fn s ->
+      s = %{s | callers: Map.delete(s.callers, ref)}
 
-      %{state: st, late: nil} = row when st in ~w(starting running) ->
-        write(s, %{row | late: "owed"})
+      case Table.get(s.db, id) do
+        %{state: "asked"} = row ->
+          write(s, %{row | state: "interrupted", late: "owed"})
 
-      _ ->
-        :ok
-    end
+        %{state: st, late: nil} = row when st in ~w(starting running) ->
+          write(s, %{row | late: "owed"})
 
-    {:noreply, s, {:continue, {:drop, id}}}
+        _ ->
+          :ok
+      end
+
+      s
+    end)
+    |> dropped(down, id)
+  end
+
+  # A `DOWN` of no runner or caller: a repaid one whose work was done since is no longer owed.
+  def handle_info({:DOWN, _, :process, _, _} = down, s),
+    do: {:noreply, if(down in Skip.owed(s), do: Skip.owe(__MODULE__, s, down, & &1), else: s)}
+
+  # The drop follows a `DOWN` whose work is done; an owed one drops at its repay.
+  defp dropped(s, down, id) do
+    if down in Skip.owed(s),
+      do: {:noreply, s},
+      else: {:noreply, s, {:continue, {:drop, id}}}
   end
 
   @impl true
@@ -1728,7 +1768,37 @@ defmodule CodingAgentFramework.Jobs do
     # A read takes no write lock, so its answer never says the store is busy.
     if read?(request),
       do: handle_request(request, from, state),
-      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+      else: marked_call(request, from, state)
+  end
+
+  defp marked_call(request, from, state) do
+    case marked(state) do
+      {:ok, s} -> Skip.call(s, fn -> handle_request(request, from, s) end)
+      {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+    end
+  end
+
+  # The marks `init` read, written before any other write of this start (F-810): no call of this
+  # start writes a row until they are, so each mark is still the row as the earlier start left
+  # it. Until then, a call that writes answers `{:unknown, :store_busy}`, as a busy store does,
+  # and a read shows the rows as the earlier start left them. They are a guarded step of their
+  # own (`marked/1`), kept before any other work runs: a later write in the same guard that met
+  # the busy store would give back the marks, and they would be written again over rows this
+  # start moved since. Every path goes through `marked/1` or `settled/1`.
+  defp marked(s), do: Skip.write(__MODULE__, s, fn -> mark(s) end)
+
+  defp settled(s) do
+    case marked(s) do
+      {:ok, s} -> Skip.tick(__MODULE__, s, &settle_owed/1)
+      {:busy, s} -> s
+    end
+  end
+
+  defp mark(%{marks: []} = s), do: s
+
+  defp mark(s) do
+    for row <- s.marks, do: Table.put(s.db, row)
+    %{s | marks: []}
   end
 
   defp read?(request) when request in [:config, :rows, :host_work], do: true

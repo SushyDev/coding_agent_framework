@@ -808,6 +808,9 @@ defmodule CodingAgentFramework.Delegates do
           # F-608: the rows an earlier build left running behind a newer start are not yet
           # stopped (`repair/1`).
           repair: true,
+          # F-810, `take_up/1`: the ids of the kept starts the first settle found and has not yet
+          # taken up, nil once all are; a busy store leaves them to the next settle.
+          take_up: nil,
           # F-654, the seat pass (`seats/1`): the newest Mailbox row id it has read, nil until
           # its first pass, which reads every name; and the names whose seat read did not
           # answer, read again at the next pass.
@@ -867,7 +870,13 @@ defmodule CodingAgentFramework.Delegates do
     # a row stored before the restart still asks for its seat.
     GenServer.cast(self(), :seats)
 
-    {:noreply, s |> take_up() |> settle()}
+    kept =
+      for %{start: kept} = row <- Table.with_status(s.db, s.host, ["starting"]),
+          kept != nil,
+          do: row.id
+
+    s = %{s | take_up: MapSet.new(kept)}
+    {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
   end
 
   # F-646 (`StartQueue.tla`'s Up): a start queued for its lease keeps its request on its row
@@ -878,11 +887,20 @@ defmodule CodingAgentFramework.Delegates do
   # id, re-points the entry it still holds, or queues it again by that time. Its caller is gone,
   # so its parent is owed the outcome. A kept request with no account is an earlier build's, whose
   # call may have been made: that row settles as before.
+  # Each row is a step (F-810), so a busy store keeps the rows before it, and the next pass leaves
+  # them out. A row whose step met the busy store is taken up again: its request goes again under
+  # its own id. Only rows the first settle found: a start of this life keeps its own wait. The
+  # settle waits until every row is taken.
+  defp take_up(%{take_up: nil} = s), do: {:ok, s}
+
   defp take_up(s) do
-    for %{start: kept} = row <- Table.with_status(s.db, s.host, ["starting"]),
-        kept != nil,
-        reduce: s,
-        do: (s -> taken_up(s, row))
+    rows =
+      for %{start: kept} = row <- Table.with_status(s.db, s.host, ["starting"]),
+          kept != nil and row.id in s.take_up,
+          do: row
+
+    taken = fn row, s -> taken_up(%{s | take_up: MapSet.delete(s.take_up, row.id)}, row) end
+    with {:ok, s} <- steps(s, rows, taken), do: {:ok, %{s | take_up: nil}}
   end
 
   defp taken_up(s, row) do
@@ -1690,7 +1708,8 @@ defmodule CodingAgentFramework.Delegates do
   # step, a write after an outside act still goes back to the state before that row.
   defp settle(s) do
     settled =
-      with {:ok, s} <- repair(s),
+      with {:ok, s} <- take_up(s),
+           {:ok, s} <- repair(s),
            {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
            {rows, done} = movable(s),
            s = forget(s, done),

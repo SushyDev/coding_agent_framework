@@ -130,6 +130,28 @@ defmodule CodingAgentFramework.ActsTest do
     assert {:ok, [%{id: ^open}]} = Acts.faults(restarted)
   end
 
+  # F-810: another connection holds the lock through a restart. `Acts` starts, as its start no
+  # longer writes. The earlier start's claim reads `claimed` while the lock is held; once it is
+  # gone, the `:cut` timer writes it `interrupted`.
+  test "a start under a held lock starts, and cuts the earlier start's claim after", ctx do
+    {:ok, open} = Acts.claim(ctx.acts, "app-main", "app-a", 1, :interrupt)
+    :ok = GenServer.stop(ctx.acts)
+    {:ok, lock} = await(fn -> Store.hold(ctx.opts[:db]) end, scaled(10_000))
+
+    {acts, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        acts = start_supervised!({Acts, [start_id: "s2"] ++ ctx.opts})
+        assert %{busy: %{skipped: 1}} = :sys.get_state(acts, 30_000)
+        acts
+      end)
+
+    assert log =~ "Acts skipped a tick"
+    assert status(acts, open) == "claimed"
+    :ok = Store.let_go(lock)
+    cut = fn -> if status(acts, open) == "interrupted", do: {:ok, :cut} end
+    assert {:ok, :cut} = await(cut, scaled(15_000))
+  end
+
   # F-192: a healer's restart closes the person's claims it held, whatever else a row's detail
   # holds: text that is not JSON, a map beside the healer, or another healer's name.
   test "an actor that restarts closes the claims that name it as their healer", %{acts: acts} do

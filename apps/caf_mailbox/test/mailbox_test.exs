@@ -136,6 +136,56 @@ defmodule CodingAgentFramework.MailboxTest do
         assert Enum.count(taken, &(&1 == "message #{uuid}")) == 1
       end
     end
+
+    # F-810: a pass the busy store skipped is owed. As above, the lock is taken after the first
+    # mark, and the pass stops with the second row queued. Once the lock is gone, the `:pass`
+    # timer makes the pass again and the second message is typed, with no cue sent.
+    test "a pass a busy store skipped runs again after the lock goes, with no cue", ctx do
+      alias CodingAgentFramework.Store
+      {sid1, _} = started(ctx, "d1")
+      {sid2, _} = started(ctx, "d2")
+      {:ok, _} = await(fn -> if fold(ctx, sid1).idle and fold(ctx, sid2).idle, do: {:ok, 1} end)
+      test = self()
+      {:ok, arm} = Agent.start_link(fn -> :off end)
+
+      notify = fn %{ids: [id]} ->
+        if match?(%{status: "sending", kind: "msg"}, Table.get(ctx.mtable, id)) and
+             Agent.get_and_update(arm, &{&1, :done}) == :armed do
+          {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+          send(test, {:held, id, held})
+        end
+      end
+
+      :ok = GenServer.stop(ctx.mailbox)
+      row = &%{from: "main", to: &1, text: &2, uuid: Stream.uuid(), kind: "msg"}
+      one = Table.store(ctx.mtable, row.("d1", "first"))
+      two = Table.store(ctx.mtable, row.("d2", "second"))
+      Agent.update(arm, fn _ -> :armed end)
+
+      {{m, second, held}, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          m = restart(Keyword.put(ctx.mopts, :notify, notify))
+          assert_receive {:held, first, held}, 10_000
+          second = if first == one, do: two, else: one
+
+          idle = fn ->
+            with %{pass: nil, pass_timer: t} = s when t != nil <- :sys.get_state(m), do: {:ok, s}
+          end
+
+          {:ok, _} = await(idle, 10_000)
+          assert %{status: "queued"} = Table.get(ctx.mtable, second)
+          {m, second, held}
+        end)
+
+      :ok = Store.let_go(held)
+
+      typed = fn ->
+        with %{status: s} = r when s != "queued" <- Table.get(ctx.mtable, second), do: {:ok, r}
+      end
+
+      assert {:ok, _} = await(typed, scaled(20_000))
+      assert Process.alive?(m)
+    end
   end
 
   test "a message sent again under its key stores no second row and answers the first id", ctx do
@@ -709,6 +759,66 @@ defmodule CodingAgentFramework.MailboxTest do
              Mailbox.pending(m, "main")
 
     refute Map.has_key?(row, :text)
+  end
+
+  # F-810: another connection holds the store when the caller says its write went in. The told
+  # answers `store_busy` and keeps the row `sending` with its caller's monitor live, so the
+  # caller's end still counts: its DOWN meets the held lock too and is owed (`Skip.owe/4`). Once
+  # the lock is gone, the DOWN runs again at `@repay`, and the row is due again, once.
+  test "a told and the caller's end that meet a busy store leave the row due again after",
+       ctx do
+    m = ctx.mailbox
+    key = Stream.uuid()
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", key, {:reply, "Done.", %{}})
+    wait = caller(m, key, 10_000)
+    assert_receive {:took, {:ok, %{id: ^id}}}, 5_000
+    {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.mopts[:db]) end, scaled(10_000))
+
+    send(wait.pid, {:settle, :written})
+    assert {:unknown, :store_busy} = Task.await(wait, scaled(10_000))
+    assert {:ok, [{:DOWN, _, :process, _, _}]} = await(fn -> owed(m) end, scaled(10_000))
+    assert %{status: "sending", via: "call"} = Table.get(ctx.mtable, id)
+
+    :ok = CodingAgentFramework.Store.let_go(lock)
+
+    # No cue: the `:repay` timer alone sends the DOWN again.
+    queued = fn -> with %{status: "queued"} = row <- Table.get(ctx.mtable, id), do: {:ok, row} end
+    assert {:ok, %{again: 1, attempt: "gone"}} = await(queued, scaled(20_000))
+
+    assert [] = CodingAgentFramework.Store.Skip.owed(:sys.get_state(m))
+  end
+
+  # F-810: the lock is held through a restart. `Mailbox` starts, as its start no longer writes.
+  # A row to the operator an earlier build stored `queued` stays so while the lock is held; once
+  # it is gone, the first pass keeps it.
+  test "a start under a held lock starts, and keeps an earlier build's row to the operator after",
+       ctx do
+    :ok = GenServer.stop(ctx.mailbox)
+    row = %{from: "d1", to: "operator", text: "report", uuid: Stream.uuid(), kind: "msg"}
+    id = Table.store(ctx.mtable, row)
+    grants = Grants.new(ctx.mopts[:grants].tree, operator: "operator")
+    {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.mopts[:db]) end, scaled(10_000))
+
+    {m, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        m = restart(Keyword.put(ctx.mopts, :grants, grants))
+        assert %{operators: true} = :sys.get_state(m, 30_000)
+        m
+      end)
+
+    assert log =~ "Mailbox skipped a tick"
+    assert %{to_agent: "operator", status: "queued"} = Table.get(ctx.mtable, id)
+    :ok = CodingAgentFramework.Store.let_go(lock)
+    Process.put(:mailbox, m)
+    assert {:ok, %{attempt: nil}} = until(ctx, id, &(&1.status == "kept"))
+    assert %{operators: false} = :sys.get_state(m)
+  end
+
+  defp owed(mailbox) do
+    case CodingAgentFramework.Store.Skip.owed(:sys.get_state(mailbox, scaled(10_000))) do
+      [] -> nil
+      owed -> {:ok, owed}
+    end
   end
 
   defp answers(ctx, uuid),
