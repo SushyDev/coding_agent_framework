@@ -196,7 +196,26 @@ defmodule CodingAgentFramework.IntakeBusyTest do
     assert {:ok, _row} = row_when(db, &(&1.hold == "answered"))
   end
 
-  test "a callback's allow that meets the busy store is dropped and said, and the deadline answers",
+  test "a callback's allow waits for its row: nothing goes out until the row says deciding",
+       %{db: db, start: start} do
+    deadline = scaled(10_000)
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: deadline, repay: 100)
+    task = Task.async(fn -> post(intake, tool("t1")) end)
+    assert_receive {:asked, callback, _event}, scaled(5_000)
+    assert_receive %{ids: [id]}, scaled(5_000)
+
+    held = hold(db)
+    send(callback, {:answer, :allow})
+    assert {:ok, [{:owed_decision, ^id}]} = owed(intake)
+    assert Task.yield(task, 200) == nil
+
+    :ok = Store.let_go(held)
+    conn = Task.await(task, deadline + scaled(5_000))
+    assert %{"permissionDecision" => "allow"} = JSON.decode!(conn.resp_body)["hookSpecificOutput"]
+    assert {:ok, %{actor: "app"}} = row_when(db, &(&1.hold == "answered"))
+  end
+
+  test "an owed allow at its deadline is dropped and said: the call goes unjudged",
        %{db: db, start: start} do
     intake = start.(pre_tool_use: waiting(self()), tool_deadline: 3_000, repay: 100)
     task = Task.async(fn -> post(intake, tool("t1")) end)
@@ -211,28 +230,119 @@ defmodule CodingAgentFramework.IntakeBusyTest do
         assert %{status: 200, resp_body: ""} = Task.await(task, scaled(10_000))
       end)
 
-    assert log =~ "a decision for PreToolUse of session s1 (row #{id}) was not written"
+    assert log =~
+             "a decision for PreToolUse of session s1 (row #{id}) was dropped at its deadline"
+
     assert Process.alive?(intake)
 
     :ok = Store.let_go(held)
-    assert {:ok, _row} = row_when(db, &(&1.hold == "expired"))
+    assert {:ok, %{decision: nil}} = row_when(db, &(&1.hold == "expired"))
   end
 
-  test "a Stop's block that meets the busy store is a pass, and its count ends at 0",
+  test "an owed deny at its deadline goes out as the deny, and its row follows",
+       %{db: db, start: start} do
+    intake = start.(pre_tool_use: waiting(self()), tool_deadline: 3_000, repay: 100)
+    task = Task.async(fn -> post(intake, tool("t1")) end)
+    assert_receive {:asked, callback, _event}, scaled(5_000)
+    assert_receive %{ids: [_id]}, scaled(5_000)
+
+    held = hold(db)
+    send(callback, {:answer, {:deny, "not here"}})
+    conn = Task.await(task, scaled(10_000))
+    output = JSON.decode!(conn.resp_body)["hookSpecificOutput"]
+    assert %{"permissionDecision" => "deny", "permissionDecisionReason" => "not here"} = output
+
+    :ok = Store.let_go(held)
+    assert {:ok, %{decision: decision}} = row_when(db, &(&1.hold == "answered"))
+    assert decision == conn.resp_body
+  end
+
+  test "a Stop's block waits for its row, and its count is written with it",
        %{db: db, start: start} do
     intake = start.(stop: waiting(self()), repay: 100)
     task = Task.async(fn -> post(intake, body("Stop")) end)
     assert_receive {:asked, callback, _event}, scaled(5_000)
+    assert_receive %{ids: [id]}, scaled(5_000)
 
     held = hold(db)
     send(callback, {:answer, {:block, "go on"}})
-    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(10_000))
+    assert {:ok, [{:owed_decision, ^id}]} = owed(intake)
+    assert blocks(db) == 0
 
     :ok = Store.let_go(held)
-    assert {:ok, %{problem: "store_busy"}} = row_when(db, &(&1.hold == "passed"))
-    assert {:ok, []} = await(fn -> if owed_now(intake) == [], do: {:ok, []} end, scaled(10_000))
+    conn = Task.await(task, scaled(10_000))
+    assert %{"decision" => "block", "reason" => "go on"} = JSON.decode!(conn.resp_body)
+    assert {:ok, _row} = row_when(db, &(&1.hold == "answered"))
+    assert blocks(db) == 1
+  end
+
+  test "a Stop's cap prompt waits for its row, and a go on whose count is busy is unknown",
+       %{db: db, start: start} do
+    intake = start.(stop: waiting(self()), stop_cap: 1, repay: 100)
+    task = Task.async(fn -> post(intake, body("Stop")) end)
+    assert_receive {:asked, callback, _event}, scaled(5_000)
+    assert_receive %{ids: [id]}, scaled(5_000)
+
+    held = hold(db)
+    send(callback, {:answer, {:block, "go on"}})
+    assert {:ok, [{:owed_decision, ^id}]} = owed(intake)
+
+    :ok = Store.let_go(held)
+    assert {:ok, %{prompt: "stop_cap"}} = row_when(db, &(&1.prompt == "stop_cap"))
+
+    # The count and the row's move are one transaction: a busy store writes neither.
+    held = hold(db)
+    assert {:unknown, :store_busy} = Intake.answer(intake, id, :go_on)
+    :ok = Store.let_go(held)
+    assert blocks(db) == 0
+
+    assert {:ok, :sent} = await(fn -> Intake.answer(intake, id, :go_on) end, scaled(10_000))
+    assert %{"decision" => "block"} = JSON.decode!(Task.await(task, scaled(10_000)).resp_body)
+    assert blocks(db) == 1
+  end
+
+  test "the start's settle on a busy store is owed, and settles only the rows from before",
+       %{db: db, start: start} do
+    intake = start.([])
+    me = self()
+
+    plug =
+      spawn(fn ->
+        send(me, Intake.post(intake, "work", permission("t1")))
+        receive do: (:go -> :ok)
+      end)
+
+    assert_receive {:ok, {:held, old, _ref, _wait}}, scaled(5_000)
+    stop_supervised!(Intake)
+
+    held = hold(db)
+    intake = start.(repay: 100)
+    assert {:ok, [{:owed_write, {:start, ^old}}]} = owed(intake)
+
+    :ok = Store.let_go(held)
+    assert {:ok, _row} = row_when(db, &(&1.hold == "lost"))
+    send(plug, :go)
+  end
+
+  test "a start settles only rows up to its bound", %{db: db, start: start} do
+    intake = start.([])
+    me = self()
+
+    for call <- ["t1", "t2"] do
+      spawn(fn ->
+        send(me, Intake.post(intake, "work", permission(call)))
+        receive do: (:go -> :ok)
+      end)
+    end
+
+    assert_receive {:ok, {:held, first, _, _}}, scaled(5_000)
+    assert_receive {:ok, {:held, second, _, _}}, scaled(5_000)
+    stop_supervised!(Intake)
+
     {:ok, table} = Intake.Table.open(db)
-    assert Intake.Table.blocks(table, "h", "work", "s1") == 0
+    {low, high} = {min(first, second), max(first, second)}
+    assert Intake.Table.start(table, "h", 1, low) == [{low, "work"}]
+    assert [%{id: ^low, hold: "lost"}, %{id: ^high, hold: "held"}] = rows(db)
   end
 
   test "a drained pass whose row meets the busy store: the drain ends, the row later",
@@ -274,6 +384,11 @@ defmodule CodingAgentFramework.IntakeBusyTest do
   end
 
   defp state(intake), do: :sys.get_state(intake, scaled(10_000))
+
+  defp blocks(db) do
+    {:ok, table} = Intake.Table.open(db)
+    Intake.Table.blocks(table, "h", "work", "s1")
+  end
 
   defp owed(intake) do
     await(fn -> if (owed = owed_now(intake)) != [], do: {:ok, owed} end, scaled(10_000))

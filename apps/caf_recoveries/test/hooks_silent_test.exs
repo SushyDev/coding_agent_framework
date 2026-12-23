@@ -32,7 +32,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
     Sessions.Table.update(table, id, status: "running", session_id: "s1")
 
     {:ok, intake} = IntakeTable.open(db)
-    IntakeTable.start(intake, "test", @t0 - 10_000)
+    IntakeTable.start(intake, "test", @t0 - 10_000, 0)
 
     transcripts =
       start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})

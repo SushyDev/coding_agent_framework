@@ -231,20 +231,34 @@ defmodule CodingAgentFramework.Intake.Table do
   Records a start of `host`'s `Intake`, and settles the holds the last one left: a `held` row
   becomes `lost` and a `deciding` one `unknown`. Returns the settled rows' ids and accounts.
   A row an older build left `answering`, the earlier name of `deciding`, settles as one.
-  """
-  @spec start(db, String.t(), integer) :: [{integer, String.t()}]
-  def start(db, host, at) do
-    Store.query(db, "INSERT OR REPLACE INTO intake_starts VALUES (?1, ?2)", [host, at])
 
-    # Spec action HoldSettled: the requests ended with the process that held them.
-    db
-    |> Store.query(
-      "UPDATE intake_events SET hold = CASE hold WHEN 'held' THEN 'lost' ELSE 'unknown' END, " <>
-        "written_at = ?2 WHERE host = ?1 AND hold IN ('held', 'deciding', 'answering') " <>
-        "RETURNING id, account",
-      [host, at]
-    )
-    |> Enum.map(fn [id, account] -> {id, account} end)
+  Only rows up to `upto`, the highest id when the start began (`last_id/2`), are settled, so a
+  settle that waited for a busy store never settles a hold the new `Intake` made (F-808). Both
+  writes are one transaction.
+  """
+  @spec start(db, String.t(), integer, non_neg_integer) :: [{integer, String.t()}]
+  def start(db, host, at, upto) do
+    Store.transaction(db, fn ->
+      Store.query(db, "INSERT OR REPLACE INTO intake_starts VALUES (?1, ?2)", [host, at])
+
+      # Spec action HoldSettled: the requests ended with the process that held them.
+      db
+      |> Store.query(
+        "UPDATE intake_events SET hold = CASE hold WHEN 'held' THEN 'lost' ELSE 'unknown' END, " <>
+          "written_at = ?2 WHERE host = ?1 AND id <= ?3 " <>
+          "AND hold IN ('held', 'deciding', 'answering') RETURNING id, account",
+        [host, at, upto]
+      )
+      |> Enum.map(fn [id, account] -> {id, account} end)
+    end)
+  end
+
+  @doc "The highest id of `host`'s rows, or 0: a read, which a busy store does not stop."
+  @spec last_id(db, String.t()) :: non_neg_integer
+  def last_id(db, host) do
+    sql = "SELECT coalesce(max(id), 0) FROM intake_events WHERE host = ?1"
+    [[id]] = Store.query(db, sql, [host])
+    id
   end
 
   @doc """
