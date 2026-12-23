@@ -112,7 +112,9 @@ defmodule CodingAgentFramework.Store do
 
   @doc """
   Opens the existing file at `path` read-only and keeps it open (F-785), for a part that reads
-  others' files often. It makes no file and no schema, and never waits on a busy file. Answers
+  others' files often. It makes no file and no schema. SQLite's own busy wait is 0, but
+  `query/3` on it still tries again up to the store's busy bound, then raises `Store.Busy`; the
+  inbox's reader answers that `{:unknown, :store_busy}`. Answers
   `{:refused, {:sqlite, reason}}` for a file it cannot open.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "kept.db")
