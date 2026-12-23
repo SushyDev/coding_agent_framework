@@ -1070,7 +1070,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "failed"}} = ended(ctx, act)
     assert {:ok, []} = open_moves(ctx)
 
-    # Unknown at the begin: `Sessions` gives no answer to the phase's write, nothing begins.
+    # Unknown at the begin: `Sessions` gives no answer to the phase's write, nothing begins. The
+    # act stays open to the begin's deadline, then the sweep settles it as not begun (F-788).
     begin? = &match?({:begin_move, _name, _move}, &1)
     sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, begin?}})
     GenServer.stop(mover())
@@ -1078,7 +1079,9 @@ defmodule CodingAgentFramework.MoverTest do
     Agent.update(mode, fn _ -> :ok end)
     unsure = %{id: 1, offset: 11}
     assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare", key: unsure)
-    assert {:ok, %{outcome: "unknown"}} = ended(ctx, act)
+    Agent.update(ctx.clock, &(&1 + 60_001))
+    send(mover(), :deadline)
+    assert {:ok, %{outcome: "failed", reason: "not_begun"}} = ended(ctx, act)
     assert {:ok, []} = open_moves(ctx)
     assert %{account: "work", move: nil, status: "running"} = row(ctx, "main")
 
@@ -1233,7 +1236,7 @@ defmodule CodingAgentFramework.MoverTest do
     GenServer.stop(mover())
     :sys.get_state(MoverSetup.restart(ctx))
 
-    assert {:ok, %{status: "settled", outcome: "failed", reason: "interrupted"}} =
+    assert {:ok, %{status: "settled", outcome: "failed", reason: "not_begun"}} =
              Acts.get(ctx.acts, cut)
 
     refute alive?(main.pid)

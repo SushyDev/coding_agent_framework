@@ -386,15 +386,10 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # A restart goes on from each row's phase. A move act this host's last life marked acted and
-  # never wrote on its row began nothing: it is settled failed.
+  # never wrote on its row is the sweep's (`sweep/2`).
   @impl true
   def handle_continue(:start, s) do
-    with {:ok, open} <- Acts.rows(s.acts, act: ~w(move refresh), status: "acted") do
-      for act <- open,
-          %{} = row <- [Agents.get(s.agents, act.target)],
-          row.move_act != act.id,
-          do: Acts.settle(s.acts, act.id, :failed, reason: :interrupted)
-    end
+    sweep(s, :start)
 
     for row <- moving(s), is_integer(row.move_deadline), do: wake(s, row.move_deadline)
     for row <- moving(s), is_integer(bound(row)), do: wake(s, bound(row))
@@ -432,8 +427,10 @@ defmodule CodingAgentFramework.Mover do
          false <- Map.has_key?(s.calls, name) and {:refused, {:moving, :begin}},
          true <- movable?(row) or {:refused, {:not_running, row.status}},
          :ok <- named(s, row, to),
-         {:ok, act} <- claim(s, actor, row, given, key) do
-      s = async(s, row, :begin, fn -> begin(s, row, to, act) end)
+         by = s.clock.() + s.timeout,
+         {:ok, act} <- claim(s, actor, row, given, key, by) do
+      wake(s, by)
+      s = async(s, row, :begin, fn -> begin(s, row, to, act, by) end)
       {:reply, {:ok, %{act: act, from: row.account, to: to}}, s}
     else
       refused ->
@@ -462,11 +459,18 @@ defmodule CodingAgentFramework.Mover do
       Map.has_key?(s.calls, name) ->
         {:reply, {:refused, {:step, :running}}, s}
 
+      # Settled before the row is cleared, so the sweep never reads a canceled move as one
+      # that did not begin; a settle that answers unknown leaves the move as it is.
       true ->
-        if row.move_act, do: Acts.answered(s.acts, row.move_act, {:refused, {:canceled, by}})
-        Sessions.move_phase(s.sessions, name, nil)
-        passed(s)
-        {:reply, {:ok, :canceled}, s}
+        case row.move_act && Acts.answered(s.acts, row.move_act, {:refused, {:canceled, by}}) do
+          {:unknown, _} = unknown ->
+            {:reply, unknown, s}
+
+          _settled ->
+            Sessions.move_phase(s.sessions, name, nil)
+            passed(s)
+            {:reply, {:ok, :canceled}, s}
+        end
     end
   end
 
@@ -478,8 +482,10 @@ defmodule CodingAgentFramework.Mover do
          {:ok, state} <- move_state(s, row, nil, "refresh"),
          detail = %{from: Map.take(row, [:release, :model]), to: program},
          {:ok, act} <- Acts.claim(s.acts, actor, name, state, :refresh, detail: detail),
-         {:ok, _} <- Acts.acted(s.acts, act) do
-      s = async(s, row, :begin, fn -> begin_refresh(s, row, program, act) end)
+         by = s.clock.() + s.resume_wait,
+         {:ok, _} <- Acts.acted(s.acts, act, detail: %{begin_by: by}) do
+      wake(s, by)
+      s = async(s, row, :begin, fn -> begin_refresh(s, row, program, act, by) end)
       {:reply, {:ok, %{act: act, from: detail.from, to: program}}, s}
     else
       refused -> {:reply, refused, s}
@@ -522,7 +528,11 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  def handle_info(:deadline, s), do: {:noreply, steps(s, :evidence)}
+  # The sweep reads and settles in a task of its own, so no call waits on the store meanwhile.
+  def handle_info(:deadline, s) do
+    Task.start(fn -> sweep(s, :wake) end)
+    {:noreply, steps(s, :evidence)}
+  end
 
   # A resume whose `usable:` answered unknown asks again (F-211).
   def handle_info({:ask, name}, s) do
@@ -548,15 +558,16 @@ defmodule CodingAgentFramework.Mover do
   # acted before the row's phase is written: a cut between the two is settled at the next start.
   # A claim the caller made (the limit's healer's) is marked acted here, as this move's own.
   # A key the caller gave (F-580) is claimed in place of that state, so the move and the
-  # agent's other acts refuse each other.
-  defp claim(s, _actor, _row, given, _key) when is_integer(given) do
-    with {:ok, _} <- Acts.acted(s.acts, given), do: {:ok, given}
+  # agent's other acts refuse each other. The begin's deadline goes on the act (`begin_by`), for
+  # the sweep.
+  defp claim(s, _actor, _row, given, _key, by) when is_integer(given) do
+    with {:ok, _} <- Acts.acted(s.acts, given, detail: %{begin_by: by}), do: {:ok, given}
   end
 
-  defp claim(s, actor, row, nil, key) do
+  defp claim(s, actor, row, nil, key, by) do
     with {:ok, state} <- move_state(s, row, key, "move"),
          {:ok, act} <- Acts.claim(s.acts, actor, row.name, state, :move),
-         {:ok, _} <- Acts.acted(s.acts, act) do
+         {:ok, _} <- Acts.acted(s.acts, act, detail: %{begin_by: by}) do
       {:ok, act}
     end
   end
@@ -582,16 +593,17 @@ defmodule CodingAgentFramework.Mover do
 
   # The move's first step, in a task: the account picked (or the named one read by `usable:`)
   # and the row's phase written, or the act settled with the refusal. Answers `:next` once
-  # begun, so the drain's step follows at once.
-  defp begin(s, row, to, act) do
+  # begun, so the drain's step follows at once. A begin that answers unknown may still land
+  # until its deadline (`Move.tla`'s BeginLost), so its act is left open for the sweep.
+  defp begin(s, row, to, act, deadline) do
     with {:ok, to} <- target(s, row, to),
          {:ok, _} <- Accounts.ready(s.accounts, to) do
-      deadline = s.clock.() + s.timeout
-
       case Sessions.begin_move(s.sessions, row.name, %{to: to, act: act, deadline: deadline}) do
         {:ok, _} ->
-          wake(s, deadline)
           :next
+
+        {:unknown, _} ->
+          :ok
 
         not_begun ->
           Acts.answered(s.acts, act, not_begun)
@@ -715,16 +727,18 @@ defmodule CodingAgentFramework.Mover do
   defp program?(_), do: false
 
   # The refresh's first step, in a task: both programs on the row with the phase `stopping`,
-  # under a deadline that bounds an unknown of its launch.
-  defp begin_refresh(s, row, program, act) do
-    deadline = s.clock.() + s.resume_wait
+  # under a deadline that bounds an unknown of its launch. A begin that answers unknown leaves
+  # the act open for the sweep, as the move's does.
+  defp begin_refresh(s, row, program, act, deadline) do
     old = %{release: row.release, model: row.model, effort: row.effort}
     move = %{to: row.account, act: act, deadline: deadline, program: %{old: old, new: program}}
 
     case Sessions.begin_move(s.sessions, row.name, move) do
       {:ok, _} ->
-        wake(s, deadline)
         :next
+
+      {:unknown, _} ->
+        :ok
 
       not_begun ->
         Acts.answered(s.acts, act, not_begun)
@@ -956,6 +970,63 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp settled(_s, _row, _outcome, _fields), do: :ok
+
+  # The one sweep (`Move.tla`'s Swept), at the start and at each wake. An acted move or refresh
+  # act past its begin's deadline (`begin_by`), whose row has no move of it, began nothing and
+  # never will: `Sessions` refuses a begin past that deadline, and every path that clears a row
+  # settles its act first. The row is read through a call to `Sessions` made after the clock
+  # passed the deadline (`Sessions.move_act/3`), never from the table: `Sessions` takes one
+  # request at a time, so a begin it took before that call has written its move, and one after
+  # it is refused (`Move.tla`'s BeginLands is one step). A read of the table could find no
+  # move while a begin taken just in time still waits on the store, and settle an act whose
+  # move then runs. It is settled failed `:not_begun`. The start wakes for a deadline to
+  # come; a read or a settle that answers unknown is swept again a step later. An act with no
+  # `begin_by`, written before it, is swept only at the start.
+  defp sweep(s, at) do
+    now = s.clock.()
+
+    case Acts.rows(s.acts, act: ~w(move refresh), status: "acted") do
+      {:ok, open} -> Enum.each(open, &swept(s, &1, at, now))
+      _unknown -> wake(s, now + @step)
+    end
+  end
+
+  defp swept(s, act, at, now) do
+    by = begin_by(act)
+
+    cond do
+      is_integer(by) and by > now -> if at == :start, do: wake(s, by)
+      by == nil and at != :start -> :ok
+      true -> read_move(s, act, now)
+    end
+  end
+
+  defp read_move(s, act, now) do
+    case Sessions.move_act(s.sessions, act.target) do
+      {:ok, id} when id == act.id -> :ok
+      {:ok, _none_or_other} -> not_begun(s, act, now)
+      # No row: never here. No part deletes a row from `Sessions`' table, and the Mover marks an
+      # act acted only for a row it read; the healer's claims go through the Mover too.
+      {:refused, :no_session} -> :ok
+      _unknown -> wake(s, now + @step)
+    end
+  end
+
+  defp not_begun(s, act, now) do
+    case Acts.settle(s.acts, act.id, :failed, reason: :not_begun) do
+      {:unknown, _} -> wake(s, now + @step)
+      _settled -> :ok
+    end
+  end
+
+  defp begin_by(%{detail: detail}) when is_binary(detail) do
+    case JSON.decode(detail) do
+      {:ok, %{"begin_by" => by}} when is_integer(by) -> by
+      _other -> nil
+    end
+  end
+
+  defp begin_by(_act), do: nil
 
   # The old program failed too: no process of it runs. Its row is left `stopped` with its
   # session id for a plain resume, and the act names both failures.
@@ -1527,15 +1598,21 @@ defmodule CodingAgentFramework.Mover do
   defp done(s, row) do
     waits_on(s, row, nil)
 
-    if row.move_act && row.move_to != row.move_from,
-      do: Acts.answered(s.acts, row.move_act, {:ok, row.account})
+    # A settle that answers unknown keeps the row, so the sweep never reads the move as one
+    # that did not begin; the next step settles it again.
+    verified =
+      if row.move_to != row.move_from,
+        do: settled(s, row, :verified, acted: true),
+        else: :ok
 
-    left_limit(s, row)
+    with :ok <- verified do
+      left_limit(s, row)
 
-    case Sessions.move_phase(s.sessions, row.name, nil) do
-      {:ok, _} -> :ok
-      {:refused, :no_move} -> :ok
-      _ -> :again
+      case Sessions.move_phase(s.sessions, row.name, nil) do
+        {:ok, _} -> :ok
+        {:refused, :no_move} -> :ok
+        _ -> :again
+      end
     end
   end
 
@@ -1554,10 +1631,11 @@ defmodule CodingAgentFramework.Mover do
 
   # Given up before the SIGTERM: the session runs on on its own account.
   defp give_up(s, row, why) do
-    if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
-    Sessions.move_phase(s.sessions, row.name, nil)
-    passed(s)
-    :ok
+    with :ok <- settled(s, row, :failed, reason: why) do
+      Sessions.move_phase(s.sessions, row.name, nil)
+      passed(s)
+      :ok
+    end
   end
 
   # The other account refused the copy or the resume: the act failed, and the session goes back
@@ -1570,21 +1648,20 @@ defmodule CodingAgentFramework.Mover do
 
   defp left_gone(s, row, why) do
     Logger.warning("mover: #{row.name} stays gone at its usage limit: #{inspect(why)}")
-    if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
-    left_stopped(s, row, [row.move_from])
+    with :ok <- settled(s, row, :failed, reason: why), do: left_stopped(s, row, [row.move_from])
   end
 
   # F-581 (`Move.tla`'s MoveBack): the act settles `failed` with the reason, its `answer` the
   # account that refused it, and stays on the row, so a way back that fails too can name both.
   # The way back writes a deadline of its own: the target's may have passed, and its first
-  # unknown would then leave the row down at once.
+  # unknown would then leave the row down at once. A settle that answers unknown goes no further:
+  # the way back's end does not settle the act again, so it would be left open, its reason and
+  # the refusing account lost. The step is asked again from the row.
   defp go_back(s, row, why) do
     Logger.warning("mover: #{row.name} goes back to #{row.move_from}: #{inspect(why)}")
 
-    if row.move_act,
-      do: Acts.settle(s.acts, row.move_act, :failed, reason: why, answer: row.move_to)
-
-    resuming_phase(s, row, to: row.move_from)
+    with :ok <- settled(s, row, :failed, reason: why, answer: row.move_to),
+         do: resuming_phase(s, row, to: row.move_from)
   end
 
   # Its own account refused it too: no process of it runs. The fault ledger shows it, with

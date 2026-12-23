@@ -37,7 +37,11 @@
 (*   Mover    the refresh (Move.tla's Refresh), abstract here: its stop    *)
 (*            refused (a turn began, a draft, a row sending), or its new  *)
 (*            process up and then reporting what was wanted, or back on    *)
-(*            the old program (`back`) or left down (`failed`);            *)
+(*            the old program (`back`) or left down (`failed`). Its begin *)
+(*            may be lost (LostBegin, Move.tla's BeginLost): the act stays *)
+(*            open with no move on the row, until the begin lands late or *)
+(*            the Mover's own sweep settles it as not begun. The queue    *)
+(*            never ends an act itself;                                   *)
 (*   the safe moment, abstract: per agent, its reads say safe now or not  *)
 (*            (`safe`), from cues: the session file idle, no open         *)
 (*            subagent, background command or tool call (`run_delegate`   *)
@@ -61,6 +65,7 @@ CONSTANTS
     MaxRestarts,  \* restarts of the app's node
     MaxOutside,   \* starts of an agent outside the queue
     MaxRetries,   \* a person's retries of failed agents
+    LostBegin,    \* the Mover's begin of a refresh may be lost (counted with the refusals)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -74,7 +79,8 @@ Breaks == {
     "PassDrops",        \* a pass also drops the agent: a passed waiting agent never begins
     "RetryKeepsHold",   \* a retry judges the agent again but keeps its hold
     "RetryOldAttempt",  \* the hand-over after a retry claims under the old attempt's key
-    "PassStillHolds"    \* the order Begin keeps ignores `passed`: a pass frees no one
+    "PassStillHolds",   \* the order Begin keeps ignores `passed`: a pass frees no one
+    "NoSweep"           \* an act whose begin was lost is settled by no one
 }
 
 \* A list is a set in numeric order, since a .cfg holds no sequence. The code keeps the order
@@ -85,6 +91,7 @@ Lasts == Last
 ASSUME Break \in Breaks
 ASSUME \A c \in {MaxRefusals, MaxRestarts, MaxOutside, MaxRetries} : c \in Nat
 ASSUME MaxTargets \in Nat \ {0}
+ASSUME LostBegin \in BOOLEAN
 ASSUME Agents \subseteq Nat /\ First \subseteq Agents /\ Last \subseteq Agents
 ASSUME Firsts \cap Lasts = {}
 
@@ -111,8 +118,9 @@ Ordered(a) ==
 VARIABLES
     target,    \* the target the app declares now
     st,        \* agent -> "current", "waiting", "handing_over", "done", "failed"
-    act,       \* agent -> its refresh: "none", "open", "up" (new process up, not reported),
-               \*          "moved" (reported its target), "back" (the way back), "failed"
+    act,       \* agent -> its refresh: "none", "open", "lost" (its begin answered unknown),
+               \*          "up" (new process up, not reported), "moved" (reported its target),
+               \*          "back" (the way back), "failed"
     actOn,     \* agent -> the target its act is on, or 0
     claims,    \* agent -> acts claimed for its attempt now (Acts' key: agent, target, attempt)
     asked,     \* agent -> the queue read the answer of its ask (its memory)
@@ -136,8 +144,8 @@ vars == <<target, st, act, actOn, claims, asked, safe, refusals, held, runs, res
 \* (a released failure is a passed one).
 Settled(b) == st[b] \in {"current", "done"} \/ b \in passed
 
-\* Its act runs: claimed and not yet reported or ended.
-Running(b) == act[b] \in {"open", "up"}
+\* Its act runs: claimed and not yet reported or ended. A lost begin may still land.
+Running(b) == act[b] \in {"open", "lost", "up"}
 
 \* The state its facts give an agent that is not handing over.
 Judged(r, t) == IF r = t THEN "current" ELSE "waiting"
@@ -201,6 +209,32 @@ Refused(a) ==
     /\ refusals' = [refusals EXCEPT ![a] = @ + 1]
     /\ safe' = [safe EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<target, actOn, claims, asked, held, runs, restarts, outside, pvars>>
+
+\* The Mover's begin of the act answers unknown: nothing is on the agent's row yet, and the
+\* Mover does not settle the act on that answer. Counted with the refusals, as a try that began
+\* nothing.
+Lost(a) ==
+    /\ LostBegin /\ act[a] = "open" /\ refusals[a] < MaxRefusals
+    /\ act' = [act EXCEPT ![a] = "lost"]
+    /\ refusals' = [refusals EXCEPT ![a] = @ + 1]
+    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, held, runs, restarts, outside, pvars>>
+
+\* Sessions takes the lost begin late, before its deadline: the refresh runs as asked.
+Lands(a) ==
+    /\ act[a] = "lost"
+    /\ act' = [act EXCEPT ![a] = "open"]
+    /\ UNCHANGED <<target, st, actOn, claims, asked, safe, refusals, held, runs, restarts,
+                   outside, pvars>>
+
+\* The Mover's sweep (Move.tla's Swept): past the begin's deadline with no move of it on the
+\* row, the act settles as not begun, and the queue reads it as a refused stop: the agent is
+\* judged again. Under NoSweep no one settles it, and the queue waits on it for ever.
+Swept(a) ==
+    /\ act[a] = "lost" /\ Break # "NoSweep"
+    /\ act' = [act EXCEPT ![a] = "none"]
+    /\ st' = [st EXCEPT ![a] = Judged(runs[a], target)]
+    /\ safe' = [safe EXCEPT ![a] = FALSE]
+    /\ UNCHANGED <<target, actOn, claims, asked, refusals, held, runs, restarts, outside, pvars>>
 
 \* The old process is gone and the new one is up.
 Up(a) ==
@@ -302,6 +336,7 @@ Next ==
     \/ Restart
     \/ \E a \in Agents :
          \/ Cue(a) \/ Begin(a) \/ Ask(a) \/ Refused(a) \/ Up(a) \/ Reported(a) \/ Fails(a)
+         \/ Lost(a) \/ Lands(a) \/ Swept(a)
          \/ Done(a) \/ Failed(a) \/ Retry(a) \/ Pass(a) \/ Outside(a)
 
 \* Checked where each agent's safe moment comes back (a main always busy stays waiting, as it
@@ -313,7 +348,7 @@ Fairness ==
         /\ SF_vars(Begin(a))
         /\ WF_vars(Ask(a))
         /\ WF_vars(Refused(a) \/ Up(a) \/ Fails(a)) /\ WF_vars(Reported(a) \/ Fails(a))
-        /\ WF_vars(Done(a)) /\ WF_vars(Failed(a))
+        /\ WF_vars(Done(a)) /\ WF_vars(Failed(a)) /\ WF_vars(Swept(a))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -323,7 +358,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ target \in Targets
     /\ st \in [Agents -> {"current", "waiting", "handing_over", "done", "failed"}]
-    /\ act \in [Agents -> {"none", "open", "up", "moved", "back", "failed"}]
+    /\ act \in [Agents -> {"none", "open", "lost", "up", "moved", "back", "failed"}]
     /\ actOn \in [Agents -> {0} \cup Targets]
     /\ claims \in [Agents -> 0..2] /\ asked \in [Agents -> BOOLEAN]
     /\ safe \in [Agents -> BOOLEAN]

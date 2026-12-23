@@ -6,7 +6,9 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
   # the same way; `{:answer, a}` answers `a` and does nothing; `{:hold, test}` tells the test
   # `{:stop_held, self()}`, then answers `{:unknown, :stand_in}` at `:go`, nothing done. Each
   # resume is counted, and takes the next of the resume plans: `:pass` (the default) or
-  # `{:answer, a}`. Every other call goes to the real `Sessions`.
+  # `{:answer, a}`. A begin goes to the real `Sessions`, and takes the next of the begin plans:
+  # `{:tell, test}` sends the test its answer as `{:begin_answer, answer}`. Every other call
+  # goes to the real `Sessions`.
   use GenServer
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
@@ -46,6 +48,15 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
     end
   end
 
+  def handle_call({:begin_move, _, _} = request, _from, {sessions, plans} = s) do
+    answer = GenServer.call(sessions, request, 60_000)
+
+    with {:tell, test} <- CodingAgentFramework.MoverRefreshTest.next(plans, :begin, :pass),
+         do: send(test, {:begin_answer, answer})
+
+    {:reply, answer, s}
+  end
+
   def handle_call(request, _from, {sessions, _plans} = s),
     do: {:reply, GenServer.call(sessions, request, 60_000), s}
 end
@@ -54,7 +65,8 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshActs do
   @moduledoc false
   # Plays `Acts` met busy (F-790): each settle takes the next of the test's settle plans,
   # `:pass` (the default) or `:busy`, which answers `{:unknown, :store_busy}` with nothing
-  # written, as `Store.Skip.call/2` does. Every other call goes to the real `Acts`.
+  # written, as `Store.Skip.call/2` does; `{:busy, test}` also sends the test
+  # `{:settle_busy, id}`. Every other call goes to the real `Acts`.
   use GenServer
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
@@ -63,10 +75,17 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshActs do
   def init(state), do: {:ok, state}
 
   @impl true
-  def handle_call({:settle, _, _, _, _, _} = request, _from, {acts, plans} = s) do
+  def handle_call({:settle, id, _, _, _, _} = request, _from, {acts, plans} = s) do
     case CodingAgentFramework.MoverRefreshTest.next(plans, :settle, :pass) do
-      :pass -> {:reply, GenServer.call(acts, request, 60_000), s}
-      :busy -> {:reply, {:unknown, :store_busy}, s}
+      :pass ->
+        {:reply, GenServer.call(acts, request, 60_000), s}
+
+      :busy ->
+        {:reply, {:unknown, :store_busy}, s}
+
+      {:busy, test} ->
+        send(test, {:settle_busy, id})
+        {:reply, {:unknown, :store_busy}, s}
     end
   end
 
@@ -87,7 +106,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Sessions, Transcripts}
+  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Sessions, Store, Transcripts}
   alias CodingAgentFramework.Sessions.Agents
 
   @new %{release: "2.1.330", model: "m-2"}
@@ -95,7 +114,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   setup {MoverSetup, :mover}
 
   setup ctx do
-    plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], settle: []}
+    plans = %{stop: [], launch: [], resume: [], resumes: 0, asked: [], settle: [], begin: []}
     plans = Map.put(plans, :facts, {:current, @new})
     plans = start_supervised!(Supervisor.child_spec({Agent, fn -> plans end}, id: :plans))
     sessions = start_supervised!({__MODULE__.RefreshSessions, {ctx.sessions, plans}})
@@ -184,6 +203,83 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert sid == ctx.sid and row.pid != ctx.old
     assert Agent.get(ctx.plans, & &1.settle) == []
     assert asked(ctx) == [@new]
+  end
+
+  # `Move.tla`'s BeginLost and Swept (new-6): `Sessions`' store is held through the begin, and
+  # the sweep's first settle meets the busy store too. The act stays open with no move on the
+  # row; past the begin's deadline the sweep tries the settle, and a later wake, the store free,
+  # settles it as not begun. The main runs on untouched, under the same `Mover`.
+  test "a begin and a settle that met the busy store end the act as not begun", ctx do
+    mover = mover()
+    plan(ctx, :begin, [{:tell, self()}])
+    plan(ctx, :settle, [{:busy, self()}])
+    {:ok, held} = Store.hold(ctx.mover_opts[:sessions_db])
+    assert {:ok, %{act: act}} = refresh()
+    assert_receive {:begin_answer, {:unknown, _}}, scaled(20_000)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+    assert %{move: nil} = row(ctx)
+
+    Agent.update(ctx.clock, &(&1 + 300_001))
+    send(mover, :deadline)
+    assert_receive {:settle_busy, ^act}, scaled(10_000)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+
+    :ok = Store.let_go(held)
+    send(mover, :deadline)
+    assert {:ok, %{outcome: "failed", reason: "not_begun"}} = ended(ctx, act)
+    assert %{move: nil, status: "running", account: "work", pid: pid, session_id: sid} = row(ctx)
+    assert pid == ctx.old and sid == ctx.sid and alive?(ctx.old)
+    assert mover() == mover and Process.alive?(mover)
+    assert asked(ctx) == []
+  end
+
+  # The sweep reads the row through a call to `Sessions`, so `Move.tla`'s BeginLands is one
+  # step: a begin `Sessions` took before its deadline waits on the held store (its `write_move`
+  # on the stack) while the clock passes the deadline and the sweep runs. The sweep's read waits
+  # behind the begin, finds its move once the store is let go, and leaves the act to the
+  # refresh. The store's wait is 2 s (`Store.busy_bound/0`), so all of it comes within that.
+  test "a begin taken before its deadline and written after it is not swept", ctx do
+    plan(ctx, :begin, [{:tell, self()}])
+    {:ok, held} = Store.hold(ctx.mover_opts[:sessions_db])
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, _} = await(fn -> if writing_move?(ctx.sessions), do: {:ok, :writing} end)
+
+    Agent.update(ctx.clock, &(&1 + 300_001))
+    send(mover(), :deadline)
+    stand_in = Keyword.fetch!(ctx.mover_opts, :sessions)
+    assert {:ok, _} = await(fn -> if read_queued?(stand_in), do: {:ok, :queued} end)
+
+    :ok = Store.let_go(held)
+    assert_receive {:begin_answer, {:ok, %{move_act: ^act}}}, scaled(10_000)
+    assert {:ok, %{outcome: outcome, reason: reason}} = ended(ctx, act)
+    refute outcome == "failed" and reason == "not_begun"
+  end
+
+  defp writing_move?(sessions) do
+    {:current_stacktrace, stack} = Process.info(sessions, :current_stacktrace)
+    Enum.any?(stack, &match?({Sessions, :write_move, 3, _}, &1))
+  end
+
+  defp read_queued?(stand_in) do
+    {:messages, messages} = Process.info(stand_in, :messages)
+    Enum.any?(messages, &match?({:"$gen_call", _, {:move_act, "main"}}, &1))
+  end
+
+  # An account move settles before it clears its row too (new-6): its settle that met the busy
+  # store keeps the row, so the sweep at the begin's deadline finds its move there, and the next
+  # step settles it verified.
+  test "an account move whose settle met the busy store ends verified, never not begun", ctx do
+    plan(ctx, :launch, [:ignored])
+    plan(ctx, :settle, [{:busy, self()}])
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert_receive {:settle_busy, ^act}, scaled(60_000)
+
+    Agent.update(ctx.clock, &(&1 + 60_001))
+    send(mover(), :deadline)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "spare", session_id: sid} = row
+    assert sid == ctx.sid
   end
 
   test "a refused stop whose settle met the busy store is settled when read again", ctx do
