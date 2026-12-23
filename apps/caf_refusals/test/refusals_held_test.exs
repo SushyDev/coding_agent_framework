@@ -132,10 +132,12 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     {task, held(c, tool_use_id)}
   end
 
+  # Every hold, decided ones too: `Refusals` takes the same cue and may deny a delegate's hold
+  # before this reads it, so it is no longer `waiting` (F-838, seen on a loaded host).
   defp held(c, tool_use_id) do
     receive do
       %{topic: "intake:h:work"} ->
-        case Enum.find(Intake.Table.waiting(c.idb, "h"), &(&1.data =~ tool_use_id)) do
+        case Enum.find(Intake.Table.holds(c.idb, "h"), &(&1.data =~ tool_use_id)) do
           %{id: id} -> id
           nil -> held(c, tool_use_id)
         end
