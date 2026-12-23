@@ -111,6 +111,29 @@ defmodule CodingAgentFramework.Store do
   end
 
   @doc """
+  Opens the existing file at `path` read-only and keeps it open (F-785), for a part that reads
+  others' files often. It makes no file and no schema. SQLite's own busy wait is 0, but
+  `query/3` on it still tries again up to the store's busy bound, then raises `Store.Busy`; the
+  inbox's reader answers that `{:unknown, :store_busy}`. Answers
+  `{:refused, {:sqlite, reason}}` for a file it cannot open.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "kept.db")
+      iex> CodingAgentFramework.Store.open_read_only(path)
+      {:refused, {:sqlite, :database_open_failed}}
+  """
+  @spec open_read_only(String.t()) :: {:ok, db} | {:refused, {:sqlite, term}}
+  def open_read_only(path) do
+    case Sqlite3.open(path, mode: :readonly) do
+      {:ok, db} ->
+        :ok = Sqlite3.set_busy_timeout(db, 0)
+        {:ok, db}
+
+      {:error, reason} ->
+        {:refused, {:sqlite, reason}}
+    end
+  end
+
+  @doc """
   Reads the existing file at `path` read-only (F-195): opens it so it can write nothing and
   makes no file, answers `{:ok, fun.(db)}`, or `{:ok, empty}` when the file has no table
   `table` yet, and closes it. A reader outside the tree uses it, so it never takes a writer's
