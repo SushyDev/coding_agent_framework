@@ -1256,7 +1256,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     lines(path, [reply("m9", "Done.")])
     done? = &(&1.status == "finished" and &1.report == "taken")
     assert {:ok, _} = cue_until(ctx, id, done?)
-    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: 1_000, end_bound: 86_400_000])
+    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: scaled(1_000), end_bound: 86_400_000])
     assert [] = settle(ctx).turns |> Map.values() |> Enum.flat_map(&MapSet.to_list/1)
 
     :ok = :sys.suspend(ctx.delegates)
@@ -1279,10 +1279,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     {_, log} =
       ExUnit.CaptureLog.with_log(fn ->
-        # The step's first read of the reader is answered 150 ms before its deadline, which is
-        # the step's end.
+        # The step's first read of the reader is answered a scaled 150 ms before its deadline,
+        # which is the step's end; budget and margin alike grow with the host's load.
         {:ok, by} = await(fn -> asked_by(ctx, reader) end)
-        wait = max(by - 150 - System.monotonic_time(:millisecond), 0)
+        wait = max(by - scaled(150) - System.monotonic_time(:millisecond), 0)
 
         receive do
         after

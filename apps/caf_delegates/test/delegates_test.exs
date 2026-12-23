@@ -2969,25 +2969,37 @@ defmodule CodingAgentFramework.DelegatesTest do
   # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
   # reads. Here Acts is held past the step's bound, the clock moves past it, and Acts then reads
   # the claim: it is refused and writes nothing, so the parent's end of that state goes after.
+  # A step whose reads left too little makes no claim; the next settle tries the end again, as
+  # every settle past the bound does while it is not handed on, so the test cues until one
+  # claim waits. A round with no claim leaves nothing either.
   test "an own end's claim Acts reads past the step's bound leaves no claim behind", ctx do
     acts = acts(ctx)
-    restart(ctx, acts: acts.pid, row_budget: 1_000)
+    budget = scaled(1_000)
+    restart(ctx, acts: acts.pid, row_budget: budget)
     {id, name} = delivered(ctx)
     quiet_seen(ctx, id)
     delegates = current(ctx)
     :ok = :sys.suspend(acts.pid)
     on_exit(fn -> if Process.alive?(acts.pid), do: :sys.resume(acts.pid) end)
 
-    tick(ctx, 600_000)
-    cue(ctx, delegates)
-
     claims = fn ->
       {:messages, messages} = Process.info(acts.pid, :messages)
       Enum.count(messages, &match?({:"$gen_call", {^delegates, _}, {:claim, _, _, _}}, &1))
     end
 
-    assert claims.() == 1
-    tick(ctx, 2_000)
+    tick(ctx, 600_000)
+
+    {:ok, 1} =
+      await(
+        fn ->
+          cue(ctx, delegates)
+          if claims.() > 0, do: {:ok, claims.()}, else: :not_yet
+        end,
+        scaled(30_000)
+      )
+
+    # Past the claim's deadline on the clock Acts reads, then Acts reads it.
+    tick(ctx, 2 * budget)
     :ok = :sys.resume(acts.pid)
     _ = :sys.get_state(acts.pid)
     assert ends(acts) == []
