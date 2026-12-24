@@ -49,6 +49,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           requests: %{String.t() => map},
           lines: %{String.t() => map},
           last_result: map | nil,
+          error: String.t() | nil,
           own: [map],
           tasks: %{String.t() => map},
           background: %{tasks: [String.t()], changes: non_neg_integer},
@@ -74,6 +75,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       requests: %{},
       lines: %{},
       last_result: nil,
+      error: nil,
       own: [],
       tasks: %{},
       background: %{tasks: [], changes: 0},
@@ -156,11 +158,9 @@ defmodule CodingAgentFramework.Stream.Fold do
     # `text` is the turn's last message, a finished delegate's report (`Delegates`).
     text = if is_binary(e["result"]), do: e["result"]
     result = %{subtype: e["subtype"], is_error: e["is_error"], user_message_uuids: uuids}
-    error = Map.get(fold, :error)
-    result = Map.merge(result, %{text: text, api_error: e["api_error"], error: error})
+    result = Map.merge(result, %{text: text, api_error: e["api_error"], error: fold.error})
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
-    fold = %{fold | idle: true, waking: nil, last_result: result, messages: messages}
-    fold = Map.put(fold, :error, nil)
+    fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
     if Enum.any?(uuids, &Map.has_key?(messages, &1)), do: fold, else: own(fold, e["uuid"], result)
   end
 
@@ -197,7 +197,7 @@ defmodule CodingAgentFramework.Stream.Fold do
   def event(fold, %{"type" => "assistant", "parent_tool_use_id" => id}) when id != nil, do: fold
 
   def event(fold, %{"type" => "assistant"} = e),
-    do: Map.put(fold, :error, if(is_binary(e["error"]), do: e["error"]))
+    do: %{fold | error: if(is_binary(e["error"]), do: e["error"])}
 
   def event(fold, _event), do: fold
 
@@ -403,7 +403,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   marked, its state (`:writing`, `:undelivered`, `:delivered`), `{:result, result}` once it is
   delivered and a `result` named it in `user_message_uuids`, or `:exited` once it was delivered
   and its process ended with no result naming it. `result` is the turn's last message as `text`
-  (`""` when it had none), its `subtype` and `is_error`. It is kept on the message, so a later
+  (`""` when it had none), its `subtype` and `is_error`, and the `error` of the turn's last
+  assistant line (F-857), nil when it had none. It is kept on the message, so a later
   result never replaces it.
 
       iex> alias CodingAgentFramework.Stream.Fold
@@ -417,7 +418,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       ...>   "subtype" => "success", "user_message_uuids" => ["u1"]})
       iex> fold = Fold.event(fold, %{"type" => "result", "result" => "a turn of its own"})
       iex> {Fold.outcome(fold, "u1"), Fold.outcome(fold, "u2")}
-      {{:result, %{text: "ok", subtype: "success", is_error: nil}}, :none}
+      {{:result, %{text: "ok", subtype: "success", is_error: nil, error: nil}}, :none}
   """
   @spec outcome(t | map, String.t()) ::
           :none | :writing | :undelivered | :delivered | :exited | {:result, map}
