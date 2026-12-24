@@ -239,6 +239,40 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(secret_file: bad) == {:refused, {:bad, :secret_file}})
   end
 
+  # F-878: only the path and the end; a secret put in the path's place is refused, never named.
+  test "previous_secret: another file and a UTC end, none by default" do
+    until = ~U[2027-01-02 00:00:00Z]
+    good = %{file: "/run/caf/old", until: until}
+    assert {:ok, %Config{previous_secret: nil}} = new([])
+    assert {:ok, %Config{previous_secret: ^good}} = new(previous_secret: good)
+    # An end that passed is taken: the field is taken out after it.
+    assert {:ok, _} = new(previous_secret: %{good | until: ~U[2020-01-01 00:00:00Z]})
+
+    zoned = %{until | time_zone: "Europe/Berlin", zone_abbr: "CET", utc_offset: 3_600}
+
+    for bad <- [
+          "/run/caf/old",
+          %{file: "/run/caf/old"},
+          %{until: until},
+          %{good | file: "old"},
+          %{good | file: nil},
+          %{good | until: ~N[2027-01-02 00:00:00]},
+          %{good | until: "2027-01-02T00:00:00Z"},
+          %{good | until: zoned},
+          Map.put(good, :secret, "s"),
+          %{good | file: "/srv/caf/intake.secret"},
+          %{good | file: "/srv/caf/../caf/intake.secret"},
+          [file: "/run/caf/old", until: until]
+        ],
+        do: assert(new(previous_secret: bad) == {:refused, {:bad, :previous_secret}})
+
+    assert new(secret_file: "/run/caf/old", previous_secret: good) ==
+             {:refused, {:bad, :previous_secret}}
+
+    # A tree that runs no agent serves no hook.
+    assert new(agents: false, previous_secret: good) == {:refused, {:bad, :previous_secret}}
+  end
+
   # F-195: the tool hooks as data, a module and its options, as an extension is.
   defmodule Hooks do
     @behaviour CodingAgentFramework.ToolHooks

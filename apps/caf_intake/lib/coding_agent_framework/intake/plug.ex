@@ -2,7 +2,8 @@ defmodule CodingAgentFramework.Intake.Plug do
   @moduledoc """
   The HTTP endpoint of `CodingAgentFramework.Intake`. Options: `intake:` (the `Intake`, by pid
   or by the name the embedding app gave it) and `secret:` (the instance's secret, given by the
-  embedding app). See `CodingAgentFramework.Intake` for how the embedding app serves it.
+  embedding app, or a function that answers `{:ok, which}` or `:refused` for a given one, as
+  `Intake.Secrets.checker/2` makes it). See `CodingAgentFramework.Intake` for how the embedding app serves it.
 
   It answers only `POST /hooks/<account>` and `POST /hooks/<account>/waiter` from 127.0.0.1
   with the secret in `x-caf-secret`, compared in constant time. Anything else is refused with a
@@ -32,6 +33,7 @@ defmodule CodingAgentFramework.Intake.Plug do
   import Plug.Conn
 
   alias CodingAgentFramework.Intake
+  alias CodingAgentFramework.Intake.Secrets
 
   @header "x-caf-secret"
   @account ~r/\A[a-z0-9][a-z0-9_-]{0,31}\z/
@@ -40,10 +42,12 @@ defmodule CodingAgentFramework.Intake.Plug do
 
   @impl true
   def init(opts) do
-    secret = Keyword.fetch!(opts, :secret)
     # Kept behind a function, so a crash report or `inspect` of the options never shows it.
-    %{intake: Keyword.fetch!(opts, :intake), secret: fn -> secret end}
+    %{intake: Keyword.fetch!(opts, :intake), secret: checker(Keyword.fetch!(opts, :secret))}
   end
+
+  defp checker(check) when is_function(check, 1), do: check
+  defp checker(secret) when is_binary(secret), do: Secrets.checker(Secrets.new(secret))
 
   @impl true
   def call(conn, opts) do
@@ -54,7 +58,7 @@ defmodule CodingAgentFramework.Intake.Plug do
          {:method, "POST"} <- {:method, conn.method},
          {:account, true} <- {:account, account =~ @account},
          {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
-         {:secret, true} <- {:secret, secret?(given, opts.secret.())},
+         {:secret, {:ok, _which}} <- {:secret, check(given, opts.secret)},
          {:ok, body, conn} <- read_body(conn, length: @max_body) do
       if kind == :waiter,
         do: waiter(conn, opts.intake, account, body),
@@ -74,8 +78,8 @@ defmodule CodingAgentFramework.Intake.Plug do
   defp route(["hooks", account, "waiter"]), do: {account, :waiter}
   defp route(_), do: nil
 
-  defp secret?([given], secret), do: Plug.Crypto.secure_compare(given, secret)
-  defp secret?(_, _), do: false
+  defp check([given], check), do: check.(given)
+  defp check(_, _), do: :refused
 
   defp post(conn, intake, account, body) do
     case Intake.post(intake, account, body) do

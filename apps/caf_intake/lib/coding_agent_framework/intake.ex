@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.Intake do
 
   require Logger
 
-  alias CodingAgentFramework.Intake.{Event, Table}
+  alias CodingAgentFramework.Intake.{Event, Secrets, Table}
 
   @deadline 570_000
   @tool_deadline 5_000
@@ -466,9 +466,14 @@ defmodule CodingAgentFramework.Intake do
   @doc """
   The hooks' secret kept at `path`, a file under the framework home: read at every start, and
   made at the first, readable only by its user (mode 0600). A session held across a restart
-  was started with the hooks of an earlier start, and its settings are written again only at
-  its start or resume, so the secret outlives every start: it changes only when a person
-  removes the file, and a session held then posts with the old one until its next resume.
+  posts its `http` hooks with the secret its settings held when it started, until its process
+  ends, so the secret outlives every start.
+
+  Never replace it by removing the file: the next start makes a new secret and refuses every
+  hook of every session that ran on, with nothing said. A replacement keeps the old secret's
+  file under another name and declares it with an end (`secrets/3`, F-878), while the tree is
+  stopped: the hooks that read this file when they run would post a secret that a running tree
+  does not know.
 
   It is made whole, under a name of its own, and linked into place, so a start never reads half
   a secret and never replaces one. A file that is not a secret, or that others may read, is
@@ -487,6 +492,65 @@ defmodule CodingAgentFramework.Intake do
       {:ok, text} -> kept_secret(path, text)
       {:error, :enoent} -> make_secret(path)
       {:error, reason} -> {:unknown, {:secret, path, reason}}
+    end
+  end
+
+  @doc """
+  The secrets a start serves with (`Intake.Secrets`): the current one, kept at `path` and read
+  or made as `secret/1` does, and the one it replaced, which `previous` declares, or nil for
+  none (F-878, `HookSecret.tla`'s `Start`).
+
+  `previous` is `%{file: path, until: time}`. Before `until` its file is read first, by
+  `secret/1`'s own rules, and never made. A file that is missing, that others may read, that
+  cannot be read or that holds no secret is refused by its path: `{:refused, {:secret, path,
+  :enoent}}`, `{:refused, {:secret_readable, path}}`, `{:refused, {:bad_secret, path}}`. From
+  `until` on the file is not read, so it may be gone. `clock` answers the time.
+
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> [now, old] = for name <- ["now", "old"], do: Path.join(dir, name <> ".secret")
+      iex> {:ok, _} = CodingAgentFramework.Intake.secret(old)
+      iex> previous = %{file: old, until: ~U[2027-01-02 00:00:00Z]}
+      iex> before = fn -> ~U[2027-01-01 00:00:00Z] end
+      iex> {:ok, secrets} = CodingAgentFramework.Intake.secrets(now, previous, before)
+      iex> secrets.until
+      ~U[2027-01-02 00:00:00Z]
+      iex> File.rm!(old)
+      iex> CodingAgentFramework.Intake.secrets(now, previous, before) ==
+      ...>   {:refused, {:secret, old, :enoent}}
+      true
+      iex> {:ok, secrets} = CodingAgentFramework.Intake.secrets(now, previous, fn -> previous.until end)
+      iex> secrets.until
+      nil
+  """
+  @spec secrets(Path.t(), %{file: Path.t(), until: DateTime.t()} | nil, Secrets.clock()) ::
+          {:ok, Secrets.t()} | {:refused, term} | {:unknown, term}
+  def secrets(path, previous, clock \\ &DateTime.utc_now/0)
+
+  def secrets(path, nil, _clock) do
+    with {:ok, current} <- secret(path), do: {:ok, Secrets.new(current)}
+  end
+
+  def secrets(path, %{file: file, until: until}, clock) do
+    if DateTime.compare(clock.(), until) == :lt do
+      with {:ok, previous} <- previous_secret(file),
+           {:ok, current} <- secret(path),
+           do: {:ok, Secrets.new(current, previous, until)}
+    else
+      secrets(path, nil, clock)
+    end
+  end
+
+  # A start that cannot read the previous secret would refuse the sessions that hold it, so no
+  # answer here is `:unknown`: each is a refusal the app names to a person.
+  defp previous_secret(file) do
+    read =
+      with {:ok, text} <- File.read(file),
+           do: kept_secret(file, text)
+
+    case read do
+      {:error, reason} -> {:refused, {:secret, file, reason}}
+      {:unknown, why} -> {:refused, why}
+      answer -> answer
     end
   end
 
