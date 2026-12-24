@@ -188,7 +188,8 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
     assert %{entries: [], queue: []} = Fold.entries(bytes, limit: 10)
     assert Fold.marked_at(bytes, mark) == nil
     refute Fold.contains?(bytes, mark, "Go.")
-    assert Fold.turns(bytes, &Fold.marks/1) == []
+    # Lines before any turn opens are one nameless turn, as before: it holds no mark.
+    assert [%{marks: [], own: false, text: nil}] = Fold.turns(bytes, &Fold.marks/1)
   end
 
   # Table row 5: the typed line, its mark after a space; a pointer line with the marks of the
