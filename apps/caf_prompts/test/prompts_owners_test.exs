@@ -1,5 +1,5 @@
 defmodule CodingAgentFramework.PromptsOwnersTest do
-  # F-860c: the inbox reads the live agent rows, then each prompt's owner they lack, by name or
+  # F-860d: the inbox reads the live agent rows, then each prompt's owner they lack, by name or
   # by session. A prompt whose owner has ended still shows that owner, as when every row was
   # read. The test is every owner process, as in `PromptsReaderTest`: the owners are mains, so
   # no notice is sent, and the hold is a permission request, so `Intake` is not asked.
@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.PromptsOwnersTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Intake, Mailbox, Prompts, Sessions, Store, Watch}
+  alias CodingAgentFramework.Stream.{Fold, Table}
+  alias CodingAgentFramework.Sessions.Agents
 
   setup do
     db = Path.join(test_dir(), "caf.db")
@@ -20,7 +22,7 @@ defmodule CodingAgentFramework.PromptsOwnersTest do
     paths = for key <- ~w(intake_db sessions_db mailbox_db watch_db acts_db)a, do: {key, db}
     me = self()
     opts = [host: "test", intake: me, sessions: me, mailbox: me, watch: me, acts: acts]
-    %{idb: idb, sdb: sdb, mdb: mdb, start: {Prompts, opts ++ paths}}
+    %{db: db, idb: idb, sdb: sdb, mdb: mdb, start: {Prompts, opts ++ paths}}
   end
 
   defp agent(c, name, status, session) do
@@ -54,6 +56,52 @@ defmodule CodingAgentFramework.PromptsOwnersTest do
              Enum.find(prompts, &(&1.kind == "permission"))
 
     assert {:ok, [%{kind: "ask"}]} = Prompts.read(inbox, subtree: "app-asker")
+  end
+
+  # F-860d: a fold names its session to the agent read only for a request that is a prompt. A
+  # gone fold has none, so an ended delegate's session is not read, held request or not.
+  test "a gone fold's session is not read, and an open request's ended owner is found", c do
+    {:ok, stream} = Table.open(c.db)
+    agent(c, "app-live", "running", "s-live")
+    agent(c, "app-gone", "ended", "s-gone")
+    agent(c, "app-asking", "ended", "s-asking")
+
+    held = %{state: :held, tool_name: "Bash", input: %{"command" => "ls"}, held_at: 1}
+    gone = fold(%{gone: true, requests: %{"r-1" => held}})
+
+    Table.write(
+      stream,
+      "test",
+      [{"s-gone", gone}, {"s-asking", fold(%{requests: %{"r-2" => held}})}],
+      1
+    )
+
+    {module, opts} = c.start
+    inbox = start_supervised!({module, opts ++ [stream_db: c.db]})
+    s = :sys.get_state(inbox)
+
+    :erlang.trace_pattern({Agents, :live_and, 4}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({Agents, :live_and, 4}, false, [:local]) end)
+    # The read runs in a task the test traces, as `Prompts.Reader` runs it outside the inbox.
+    reader = Task.async(fn -> receive(do: (:go -> Prompts.list(s))) end)
+    1 = :erlang.trace(reader.pid, true, [:call])
+    send(reader.pid, :go)
+    {:ok, prompts} = Task.await(reader)
+
+    assert_receive {:trace, _, :call, {Agents, :live_and, [_, _names, sessions, _also]}}
+    assert "s-asking" in sessions
+    refute "s-gone" in sessions
+
+    assert [%{agent: "app-asking", project: "project-app-asking", status: "open"}] =
+             Enum.filter(prompts, &(&1.kind == "permission"))
+  end
+
+  defp fold(fields) do
+    %{
+      socket: "/tmp/stream.sock",
+      transcript: "/tmp/stream.jsonl",
+      fold: Map.merge(Fold.new(), fields)
+    }
   end
 
   defp times, do: [created_at: 1, updated_at: 1]

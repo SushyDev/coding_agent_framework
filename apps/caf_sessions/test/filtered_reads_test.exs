@@ -1,6 +1,6 @@
 defmodule CodingAgentFramework.Sessions.FilteredReadsTest do
   @moduledoc """
-  The agent reads filtered in the query (F-860c): `Agents.with_status/2`, `Agents.live/1`,
+  The agent reads filtered in the query (F-860c, F-860d): `Agents.with_status/2`, `Agents.live/1`,
   `Agents.delegates_of/2` and the reads by name, session, directory, limit and account give
   what the filters over `Agents.rows/1` gave, for each status and kind, and only this host's
   rows.

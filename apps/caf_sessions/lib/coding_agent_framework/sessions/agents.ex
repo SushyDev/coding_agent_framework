@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   @doc """
   The live rows (`live/1`), `also`, the rows of `names` they lack, and every row of each of
-  `sessions`, each read in one query by the indexes (F-860c), oldest first, each row once.
+  `sessions`, each read in one query by the indexes (F-860d), oldest first, each row once.
 
   A name has one row (`UNIQUE (host, name)`), and a session may have more than one, so a
   reader that keys these by name, or by session, finds for each of `names` and `sessions` what
@@ -106,7 +106,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   @doc """
   The host's rows whose name may not start again (`free?/1` false), oldest first, by the index
-  on `(host, status)` (F-860c).
+  on `(host, status)` (F-860d).
   """
   @spec not_free(t) :: [row]
   def not_free(agents), do: with_status(agents, Table.statuses() -- Table.free())
@@ -120,9 +120,13 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def in_sessions(%__MODULE__{db: db, host: host}, ids),
     do: Table.in_sessions(db, host, for(id <- ids, is_binary(id), uniq: true, do: id))
 
-  @doc "Every row of the host in the directory `cwd`, oldest first, by the index `agents_cwd`."
+  @doc """
+  Every row of the host in the directory `cwd`, oldest first, by the index `agents_cwd`. `cwd`
+  is a path: a row with no directory is in none, so no read gives it.
+  """
   @spec at_cwd(t, String.t()) :: [row]
-  def at_cwd(%__MODULE__{db: db, host: host}, cwd), do: Table.at_cwd(db, host, cwd)
+  def at_cwd(%__MODULE__{db: db, host: host}, cwd) when is_binary(cwd),
+    do: Table.at_cwd(db, host, cwd)
 
   @doc "The host's rows that keep a usage limit, every status, oldest first (`Table.limited/2`)."
   @spec limited(t) :: [row]
@@ -537,7 +541,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
       [{"work", "s1", "/h/accounts/work/claude/projects/-a/s1.jsonl"}]
   """
   @spec live_sessions(t | [row], Accounts.t()) :: [{String.t(), String.t(), String.t()}]
-  # F-860c: the clause below keeps only rows that are not free.
+  # F-860d: the clause below keeps only rows that are not free.
   def live_sessions(%__MODULE__{} = agents, accounts),
     do: live_sessions(not_free(agents), accounts)
 

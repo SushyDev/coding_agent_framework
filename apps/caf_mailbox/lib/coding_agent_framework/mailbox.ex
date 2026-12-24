@@ -1364,7 +1364,7 @@ defmodule CodingAgentFramework.Mailbox do
       rows = s.db |> Table.by_uuids(Enum.uniq(uuids)) |> Enum.filter(&(&1.to_agent == to))
       answered = rows |> Enum.map(& &1.reply_to) |> Enum.filter(&is_binary/1) |> Enum.uniq()
       answered = Map.new(Table.by_uuids(s.db, answered), &{&1.uuid, &1})
-      # F-860c: only the senders' rows, ended ones too; a name has one row.
+      # F-860d: only the senders' rows, ended ones too; a name has one row.
       senders = for m <- rows, do: elem(sender_of(&answered[&1], m), 0)
       agents = Map.new(Agents.named(s.agents, senders), &{&1.name, &1})
       {:reply, {:ok, Map.new(rows, &{&1.uuid, widget(answered, agents, &1)})}, s}

@@ -1460,7 +1460,7 @@ defmodule CodingAgentFramework.Prompts do
 
   # Prompt.tla's Notice: one notice per prompt of a delegate, under the prompt's key.
   defp tell(s, all) do
-    # F-860c: the live rows and each prompt's owner, an ended one too, as `rows/1` gave them.
+    # F-860d: the live rows and each prompt's owner, an ended one too, as `rows/1` gave them.
     rows = Map.new(Agents.live_and(s.agents, Enum.map(all, & &1.agent), []), &{&1.name, &1})
 
     # A remedy prompt is the Watch's about an agent, not the agent's own wait.
@@ -1501,7 +1501,7 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  # F-860c: the rows `subtree/2` needs to place each prompt as it placed it in `rows/1`: each
+  # F-860d: the rows `subtree/2` needs to place each prompt as it placed it in `rows/1`: each
   # prompt's owner and parent, and every row above them by the parent edges, ended ones too.
   # A row under the subtree's root that is above no prompt changes no answer. Each level of
   # parents not yet read is one query.
@@ -1534,16 +1534,16 @@ defmodule CodingAgentFramework.Prompts do
   """
   @spec list(map) :: {:ok, [prompt]}
   def list(s) do
-    # F-860c: each owner's source is read first, then the agent rows once: the live ones, and
+    # F-860d: each owner's source is read first, then the agent rows once: the live ones, and
     # each owner they lack by name or by session, in one query each, so an ended owner is found
     # as `rows/1` found it. The rows that keep a usage limit are read too, of every status.
     waiting = Intake.Table.waiting(s.idb, s.host)
-    folds = folds(s)
+    open = open_requests(folds(s))
     asks = Mailbox.Table.open_asks(s.mbdb)
     asked = Watch.Table.asked(s.wdb)
     acted = acted(s)
     names = Enum.map(asks, & &1.from) ++ Enum.map(asked ++ acted, & &1.target)
-    sessions = Enum.map(waiting, & &1.session_id) ++ Enum.map(folds, & &1.session)
+    sessions = Enum.map(waiting, & &1.session_id) ++ Enum.map(open, &elem(&1, 0))
     rows = Agents.live_and(s.agents, names, sessions, Agents.limited(s.agents))
     # F-503b (`Stall.tla`'s PromptOwnerLive): an agent row keeps the menu or dialog it last
     # read after its process ended, and a prompt is only a live owner's.
@@ -1551,7 +1551,7 @@ defmodule CodingAgentFramework.Prompts do
 
     prompts =
       holds(s, rows, waiting) ++
-        requests(s, rows, folds) ++
+        requests(s, rows, open) ++
         dialogs(live) ++
         menus(live) ++
         unreadables(live) ++
@@ -1776,7 +1776,7 @@ defmodule CodingAgentFramework.Prompts do
 
   # A headless delegate's `can_use_tool` requests, held in its fold (F-189's new-2): answered
   # through `Stream`, whose fold moves a request only from `held`.
-  # The stream's folds that `requests/3` reads; none with no stream, or one not read.
+  # The stream's folds that `open_requests/1` reads; none with no stream, or one not read.
   defp folds(%{sdb: nil}), do: []
 
   defp folds(s) do
@@ -1786,12 +1786,20 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  defp requests(s, rows, folds) do
-    by_session = Map.new(rows, &{&1.session_id, &1})
-
+  # F-860d: the requests that are prompts, as `{session, id, request}`: held or being answered,
+  # in a fold that is not gone. `list/1` reads the agent rows of their sessions alone, so a gone
+  # fold of an ended delegate brings no row, and `requests/3` makes a prompt of each.
+  defp open_requests(folds) do
     for %{gone: false, session: session, requests: requests} <- folds,
         {id, %{state: state} = r} <- Enum.sort(requests),
-        state in [:held, :answering] do
+        state in [:held, :answering],
+        do: {session, id, r}
+  end
+
+  defp requests(s, rows, open) do
+    by_session = Map.new(rows, &{&1.session_id, &1})
+
+    for {session, id, %{state: state} = r} <- open do
       fields = %{
         id: "permission:stream:#{session}:#{id}",
         kind: "permission",

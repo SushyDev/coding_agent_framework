@@ -723,7 +723,7 @@ defmodule CodingAgentFramework.Refusals do
     if holds == [] do
       s
     else
-      # F-860c: `same_session?/2` takes only an agent that has not ended.
+      # F-860d: `same_session?/2` takes only an agent that has not ended.
       agents = Agents.live(s.agents)
       allowed = Table.allowed_rows(s.db, s.host, nil, nil)
 
@@ -1073,8 +1073,10 @@ defmodule CodingAgentFramework.Refusals do
   defp cwd(%{cwd: "/" <> _ = cwd}), do: {:ok, cwd}
   defp cwd(_row), do: {:refused, :no_worktree}
 
-  # F-382's new-2: a rule in a directory reaches every session there.
-  defp alone(s, agent, cwd) do
+  # F-382's new-2: a rule in a directory reaches every session there. A session with no
+  # directory is refused `:no_worktree` by `cwd/1` before this, as before F-860d, so `cwd` is
+  # a path, and two sessions with no directory never share one.
+  defp alone(s, agent, cwd) when is_binary(cwd) do
     shared =
       Enum.any?(Agents.at_cwd(s.agents, cwd), &(&1.name != agent and Agents.active?(&1)))
 
