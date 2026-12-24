@@ -37,14 +37,29 @@ defmodule CodingAgentFramework.Records.Order do
 
   @contains "from_id = ?1 AND type = 'contains'"
 
-  @doc "The members of `container` in order, each with whether it is live."
-  @spec members(Store.db(), integer) :: [{integer, boolean}]
-  def members(db, container) do
+  @doc "Those of `ids` that are members of `container`, in order, each with whether it is live."
+  @spec members(Store.db(), integer, [integer]) :: [{integer, boolean}]
+  def members(db, container, ids) do
+    marks = Enum.map_join(1..length(ids)//1, ",", &"?#{&1 + 1}")
+
     sql =
       "SELECT l.to_id, r.deleted_at IS NULL FROM record_links l JOIN records r ON r.id = l.to_id " <>
-        "WHERE l.from_id = ?1 AND l.type = 'contains' ORDER BY l.place, l.id"
+        "WHERE l.from_id = ?1 AND l.type = 'contains' AND l.to_id IN (#{marks}) ORDER BY l.place, l.id"
 
-    for [id, live] <- Store.query(db, sql, [container]), do: {id, live == 1}
+    for [id, live] <- Store.query(db, sql, [container | ids]), do: {id, live == 1}
+  end
+
+  @doc "The member that stands right after member `id`, a deleted one too, or nil."
+  @spec next(Store.db(), integer, integer) :: integer | nil
+  def next(db, container, id) do
+    sql =
+      "SELECT to_id FROM record_links WHERE #{@contains} AND place > (SELECT place FROM " <>
+        "record_links WHERE #{@contains} AND to_id = ?2) ORDER BY place LIMIT 1"
+
+    case Store.query(db, sql, [container, id]) do
+      [[next]] -> next
+      [] -> nil
+    end
   end
 
   @doc "The `blocks` links that name `id`."
@@ -61,7 +76,8 @@ defmodule CodingAgentFramework.Records.Order do
   Where `id` goes among `members` (without it) when its `blocks` links are `pairs`: `{:ok,
   before}`, the member it stands before or nil for the end, or `{:wrong, pairs}`, the links that
   position contradicts. For `:any` it is the last position that contradicts none, and `{:wrong,
-  pairs}` only when there is none.
+  pairs}` only when there is none. `members` may leave out any that neither `pairs` nor `want`
+  names: the answer is the same.
   """
   @spec position([{integer, boolean}], integer, [pair], want) ::
           {:ok, integer | nil} | {:wrong, [pair, ...]}

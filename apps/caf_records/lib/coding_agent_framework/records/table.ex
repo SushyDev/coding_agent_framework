@@ -260,6 +260,16 @@ defmodule CodingAgentFramework.Records.Table do
     |> Enum.group_by(&hd/1, &List.last/1)
   end
 
+  @doc "Whether links of `type` lead from `from` to `to`, however indirectly."
+  @spec reaches?(db, integer, integer, String.t()) :: boolean
+  def reaches?(db, from, to, type) do
+    sql =
+      "WITH RECURSIVE r(id) AS (VALUES (?1) UNION SELECT l.to_id FROM r JOIN record_links l " <>
+        "ON l.from_id = r.id AND l.type = ?3) SELECT 1 FROM r WHERE id = ?2 LIMIT 1"
+
+    Store.query(db, sql, [from, to, type]) != []
+  end
+
   @doc "Whether the link is there."
   @spec linked?(db, integer, integer, String.t()) :: boolean
   def linked?(db, from, to, type) do

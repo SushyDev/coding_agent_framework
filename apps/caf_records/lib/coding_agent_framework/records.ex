@@ -675,13 +675,12 @@ defmodule CodingAgentFramework.Records do
          :ok <- optional(change[:reason], &is_binary/1, :reason),
          {:ok, a} <- live(s, container),
          {:ok, b} <- live(s, member),
-         members = Order.members(s.db, a.id),
-         true <- List.keymember?(members, b.id, 0) or not_in(a, b),
+         true <- Table.linked?(s.db, a.id, b.id, "contains") or not_in(a, b),
          pinned = b.id in Order.pins(s.db, a.id),
          true <- operator?(s, by) or not pinned or {:refused, {:operator_placed, [b.key]}} do
       if want == :release,
         do: release(s, by, a, b, pinned, change[:reason]),
-        else: put_member(s, by, a, b, members, pinned, want, change[:reason])
+        else: put_member(s, by, a, b, pinned, want, change[:reason])
     end
     |> written()
   end
@@ -1183,16 +1182,12 @@ defmodule CodingAgentFramework.Records do
 
   defp not_in(a, b), do: {:refused, {:not_in, %{container: a.key, member: b.key}}}
 
-  defp put_member(s, by, a, b, members, pinned, want, reason) do
+  defp put_member(s, by, a, b, pinned, want, reason) do
     with {:ok, want} <- named(s, want, a, b),
          {:ok, before} <- room(s, "contains", a, b, want),
          :ok <- uncrossed(s, by, a, b, before) do
       # Its place now is before the next one, a deleted one too, as `room/5` answers a place.
-      stands =
-        case Enum.drop_while(members, &(elem(&1, 0) != b.id)) do
-          [_] -> before == nil
-          [_, {next, _} | _] -> before == next
-        end
+      stands = Order.next(s.db, a.id, b.id) == before
 
       # The operator's place is written also where the member stands: it holds from then on.
       pin = operator?(s, by) and not pinned
@@ -1256,9 +1251,12 @@ defmodule CodingAgentFramework.Records do
   # transaction: for a `contains`, the member `b` then stands before, or nil; for a `blocks`, no
   # container has the two the other way round.
   defp room(s, "contains", a, b, want) do
-    others = s.db |> Order.members(a.id) |> List.keydelete(b.id, 0)
+    # A position is checked on the member named and on those `b`'s own links name.
+    pairs = Order.pairs(s.db, b.id)
+    named = with {:before, id} <- want, do: [id], else: (_ -> [])
+    ids = Enum.uniq(named ++ Enum.flat_map(pairs, &Tuple.to_list/1)) -- [b.id]
 
-    with {:wrong, pairs} <- Order.position(others, b.id, Order.pairs(s.db, b.id), want),
+    with {:wrong, pairs} <- Order.position(Order.members(s.db, a.id, ids), b.id, pairs, want),
          do: block_order(s, a.id, pairs)
   end
 
@@ -1287,8 +1285,10 @@ defmodule CodingAgentFramework.Records do
   defp acyclic(_s, _type, a, a), do: {:refused, {:cycle, [a.key, a.key]}}
 
   defp acyclic(s, type, a, b) do
-    case path(Table.links_by_type(s.db, type), [[b.id]], MapSet.new([b.id]), a.id) do
-      nil -> :ok
+    # Every link is read only for a cycle's path.
+    case Table.reaches?(s.db, b.id, a.id, type) &&
+           path(Table.links_by_type(s.db, type), [[b.id]], MapSet.new([b.id]), a.id) do
+      none when none in [nil, false] -> :ok
       ids -> {:refused, {:cycle, [a.key | Enum.map(ids, &key(s, Table.row(s.db, &1)))]}}
     end
   end
