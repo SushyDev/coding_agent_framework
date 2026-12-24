@@ -219,7 +219,11 @@ defmodule CodingAgentFramework.Records do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def edit(records, by, key, change), do: call(records, {:edit, by, key, change})
 
-  @doc "Deletes a record, the app's act: a tombstone; its links and aliases stay."
+  @doc """
+  Deletes a record, the operator's act alone: a tombstone; its links and aliases stay. Anyone
+  `role:` does not call `"operator"` is refused `{:refused, :operator_only}`, so an instance
+  without a `role:`, where everyone is a `"main"`, deletes nothing.
+  """
   @spec delete(GenServer.server(), String.t(), String.t(), String.t()) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def delete(records, by, key, reason), do: call(records, {:delete, by, key, reason})
@@ -633,7 +637,8 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp write(s, {:delete, by, key, reason}) do
-    with true <- is_nil(reason) or is_binary(reason) or {:refused, {:bad, :reason}},
+    with true <- mover(s, by) == "operator" or {:refused, :operator_only},
+         true <- is_nil(reason) or is_binary(reason) or {:refused, {:bad, :reason}},
          {:ok, r} <- live(s, key) do
       now = s.clock.()
       Table.update(s.db, r.id, deleted_at: now, updated_at: now)

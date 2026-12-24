@@ -122,6 +122,23 @@ defmodule CodingAgentFramework.Records.FactsTest do
     assert words(r, b) == ~w(created linked deleted unlinked)
   end
 
+  test "a delete is the operator's alone", %{r: r, db: db} do
+    a = create(r, "A")
+
+    for by <- ~w(app-main app-fix),
+        do: assert({:refused, :operator_only} = Records.delete(r, by, a, "mine"))
+
+    assert words(r, a) == ~w(created)
+    assert {:ok, %{deleted_at: at}} = Records.delete(r, "op", a, "twice")
+    assert is_integer(at)
+    assert words(r, a) == ~w(created deleted)
+
+    # Without a `role:` everyone is a main, so no name deletes.
+    {:ok, plain} = Records.start_link(db: db <> "-plain")
+    {:ok, %{key: b}} = Records.create(plain, "op", %{kind: "feature", title: "B"})
+    assert {:refused, :operator_only} = Records.delete(plain, "op", b, nil)
+  end
+
   test "an alias leaves one fact, and one already there none", %{r: r} do
     a = create(r, "A")
     assert :ok = Records.add_alias(r, "D-458", a)
