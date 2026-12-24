@@ -94,11 +94,11 @@ defmodule CodingAgentFramework.InterventionsTest do
     id
   end
 
-  defp line(ctx, uuid, at, content) do
+  defp line(ctx, uuid, at, content, account \\ "work") do
     stamp = DateTime.from_unix!(at, :millisecond) |> DateTime.to_iso8601()
     entry = %{"type" => "user", "uuid" => uuid, "timestamp" => stamp, "message" => content}
     File.write!(ctx.path, JSON.encode!(entry) <> "\n", [:append])
-    {:ok, _} = Transcripts.read(ctx.transcripts, [{"work", "s1", ctx.path}])
+    {:ok, _} = Transcripts.read(ctx.transcripts, [{account, "s1", ctx.path}])
   end
 
   defp interrupt(text), do: %{"content" => [%{"type" => "text", "text" => text}]}
@@ -332,6 +332,154 @@ defmodule CodingAgentFramework.InterventionsTest do
              end)
 
     assert {:ok, [%{act: "typed"}]} = Acts.rows(ctx.acts, act: "typed")
+  end
+
+  describe "a check reads only the transcripts that moved (F-870)" do
+    test "an interrupt written just before its agent ended is recorded by a check after the end",
+         ctx do
+      stop_line(ctx, "i-1", 5_000)
+      agent(ctx, "app-epic", status: "ended")
+
+      {reply, sessions} = asked(ctx.transcripts, fn -> Interventions.check(ctx.reader) end)
+      assert reply == {:ok, %{recorded: ["interrupt:app-epic:i-1"]}}
+      assert sessions == 1
+
+      # Unmoved since a check that recorded: not asked for again. A line after the end is.
+      {reply, sessions} = asked(ctx.transcripts, fn -> Interventions.check(ctx.reader) end)
+      assert {reply, sessions} == {{:ok, %{recorded: []}}, 0}
+      stop_line(ctx, "i-2", 9_000)
+      assert {:ok, %{recorded: ["interrupt:app-epic:i-2"]}} = Interventions.check(ctx.reader)
+    end
+
+    test "a check whose interrupt was not written looks at its transcript again", ctx do
+      looked = :sys.get_state(ctx.reader).looked
+      stop_line(ctx, "i-1", 5_000)
+      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+      assert Interventions.check(ctx.reader) == {:unknown, :store_busy}
+      assert :sys.get_state(ctx.reader).looked == looked
+      :ok = CodingAgentFramework.Store.let_go(held)
+
+      assert {:ok, %{recorded: ["interrupt:app-epic:i-1"]}} = Interventions.check(ctx.reader)
+      assert :sys.get_state(ctx.reader).looked != looked
+    end
+
+    test "after a restart no interrupt is missed and none is recorded twice", ctx do
+      stop_line(ctx, "i-1", 5_000)
+      assert {:ok, %{recorded: [_]}} = Interventions.check(ctx.reader)
+      :ok = stop_supervised(Interventions)
+      stop_line(ctx, "i-2", 9_000)
+
+      reader = start_supervised!({Interventions, ctx.opts})
+      # The start's own check or this one records it.
+      assert {:ok, _} = Interventions.check(reader)
+      assert states(ctx) == ["interrupt:app-epic:i-1", "interrupt:app-epic:i-2"]
+    end
+
+    test "a session moved to another account is read there, its copied lines recorded once",
+         ctx do
+      stop_line(ctx, "i-1", 5_000)
+      assert {:ok, %{recorded: [_]}} = Interventions.check(ctx.reader)
+
+      # The copy is read before the agent's row names its account.
+      copy = Path.join(Path.dirname(ctx.path), "copy.jsonl")
+      File.cp!(ctx.path, copy)
+      stop_line(%{ctx | path: copy}, "i-2", 9_000, "spare")
+      assert {:ok, %{recorded: []}} = Interventions.check(ctx.reader)
+
+      agent(ctx, "app-epic", account: "spare")
+      assert {:ok, %{recorded: ["interrupt:app-epic:i-2"]}} = Interventions.check(ctx.reader)
+    end
+
+    test "two agents with one session each have its interrupt", ctx do
+      stop_line(ctx, "i-1", 5_000)
+      assert {:ok, %{recorded: [_]}} = Interventions.check(ctx.reader)
+      # The second names the session once its transcript was looked at for the first.
+      agent(ctx, "app-unit", session_id: "s1", role: "parent")
+      assert {:ok, %{recorded: ["interrupt:app-unit:i-1"]}} = Interventions.check(ctx.reader)
+      assert states(ctx) == ["interrupt:app-epic:i-1", "interrupt:app-unit:i-1"]
+    end
+
+    test "a check with no Transcripts to read answers as before and checks again by its timer",
+         ctx do
+      name = {:global, {__MODULE__, ctx.path}}
+      :yes = :global.register_name(elem(name, 1), ctx.transcripts)
+      reader = restart(ctx, transcripts: name, again_after: 50)
+      stop_line(ctx, "i-1", 5_000)
+      :ok = stop_supervised(Transcripts)
+
+      typed = "typed:test:#{prompt(ctx, "s1", "p1", "also look at the tests")}"
+      assert {:ok, %{recorded: [^typed]}} = Interventions.check(reader)
+      send(reader, :check)
+      assert is_reference(:sys.get_state(reader).again)
+
+      opts = [programs: programs(), accounts: ["work"], db: ctx.opts[:intake_db]]
+      back = start_supervised!({Transcripts, opts})
+      :yes = :global.register_name(elem(name, 1), back)
+      assert {:ok, ["interrupt:app-epic:i-1"]} = await_states(ctx)
+    end
+
+    @tag capture_log: true
+    test "a transcript whose reading failed is not taken for looked at, and is read again", ctx do
+      reader = restart(ctx, again_after: 50)
+      stop_line(ctx, "i-1", 5_000)
+      # The framework's own interrupts cannot be read, so the line cannot be judged.
+      :ok = :sys.suspend(ctx.acts)
+      assert {:ok, %{recorded: []}} = Interventions.check(reader)
+      assert :sys.get_state(reader).looked == %{}
+      send(reader, :check)
+      assert is_reference(:sys.get_state(reader, scaled(20_000)).again)
+      :ok = :sys.resume(ctx.acts)
+      assert {:ok, ["interrupt:app-epic:i-1"]} = await_states(ctx)
+    end
+  end
+
+  # An interrupt line `after_ms` after the test's start, read by `Transcripts`.
+  defp stop_line(ctx, uuid, after_ms, account \\ "work"),
+    do: line(ctx, uuid, @t0 + after_ms, interrupt("[Request interrupted by user]"), account)
+
+  defp agent(ctx, name, fields) do
+    {:ok, table} = Sessions.Table.open(ctx.opts[:intake_db])
+    Sessions.Table.update(table, Sessions.Agents.get(ctx.opts[:agents], name).id, fields)
+  end
+
+  # The reader again, its start's check over.
+  defp restart(ctx, opts) do
+    :ok = stop_supervised(Interventions)
+    reader = start_supervised!({Interventions, Keyword.merge(ctx.opts, opts)})
+    {:ok, %{recorded: []}} = Interventions.check(reader)
+    _ = :sys.get_state(reader)
+    reader
+  end
+
+  defp states(ctx) do
+    {:ok, rows} = Acts.rows(ctx.acts, act: "interrupt")
+    rows |> Enum.map(& &1.state) |> Enum.sort()
+  end
+
+  defp await_states(ctx) do
+    await(
+      fn -> if (states = states(ctx)) == [], do: {:not_yet, []}, else: {:ok, states} end,
+      scaled(20_000)
+    )
+  end
+
+  # What `fun` answers, and how many calls `Transcripts` took meanwhile.
+  defp asked(transcripts, fun) do
+    1 = :erlang.trace(transcripts, true, [:receive])
+    reply = fun.()
+    :erlang.trace(transcripts, false, [:receive])
+    ref = :erlang.trace_delivered(transcripts)
+    assert_receive {:trace_delivered, ^transcripts, ^ref}, scaled(5_000)
+    {reply, count_calls(0)}
+  end
+
+  defp count_calls(n) do
+    receive do
+      {:trace, _pid, :receive, {:"$gen_call", _from, _request}} -> count_calls(n + 1)
+      {:trace, _pid, :receive, _other} -> count_calls(n)
+    after
+      0 -> n
+    end
   end
 
   defp checks(pid) do

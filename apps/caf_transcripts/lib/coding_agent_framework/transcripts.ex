@@ -518,6 +518,26 @@ defmodule CodingAgentFramework.Transcripts do
     ArgumentError -> {:refused, :no_transcripts}
   end
 
+  @doc """
+  `reached/4` of every session the reader has read, by `{account, session_id}` (F-870): for a
+  caller of many sessions, which would else look for the reader's table once for each. A cue
+  comes after what it tells of is here.
+
+      Transcripts.all_reached(transcripts)
+      #=> {:ok, %{{"work", "s1"} => %{offset: 812, rewrites: 0}}}
+  """
+  @spec all_reached(GenServer.server()) ::
+          {:ok, %{{String.t(), String.t()} => map}} | {:refused, :no_transcripts}
+  def all_reached(transcripts) do
+    with {:ok, table} <- offsets(transcripts) do
+      rows = :ets.select(table, [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}])
+      {:ok, Map.new(rows, fn {key, at, n} -> {key, %{offset: at, rewrites: n}} end)}
+    end
+  rescue
+    # As `reached/4`: the reader ended between finding its table and reading it.
+    ArgumentError -> {:refused, :no_transcripts}
+  end
+
   # The reader's table is found by its process among the node's tables, by the label every
   # reader gives its own and the process that owns it. The label is no registered name: each
   # reader's table is its own, so two readers in one VM never share one.
@@ -914,11 +934,9 @@ defmodule CodingAgentFramework.Transcripts do
 
   defp handle_request({:session, {account, sid}}, _from, state) do
     reply =
-      with {:ok, %{rows: rows}} <- Table.rows(state.db, state.host.name, account),
-           %{} = row <- Enum.find(rows, &(&1.session_id == sid)) do
-        {:ok, row}
-      else
-        _ -> {:refused, :unknown_session}
+      case Table.row(state.db, state.host.name, account, sid) do
+        nil -> {:refused, :unknown_session}
+        row -> {:ok, row}
       end
 
     {:reply, reply, state}
@@ -1517,6 +1535,13 @@ defmodule CodingAgentFramework.Transcripts do
     at = System.os_time(:millisecond)
     {results, turn_ids} = Table.write(state.db, host, writes, at, turns)
 
+    # Each session that changed, its offset and rewrites for `reached/4`: after the rows are
+    # written and before any cue, so a part that a cue wakes finds each changed session moved
+    # (F-870). A part that skips an unmoved session would else skip the change it was cued for.
+    changed = for {account, put} <- puts, {sid, _} <- put, uniq: true, do: {account, sid}
+    reached = for key <- changed, do: {key, folds[key].fold.offset, folds[key].rewrites}
+    true = :ets.insert(state.offsets, reached)
+
     for %{scope: [host: host, account: account]} = result <- results do
       topic = "transcripts:#{host}:#{account}"
       Reader.cue(state.notify, topic, result)
@@ -1524,11 +1549,6 @@ defmodule CodingAgentFramework.Transcripts do
     end
 
     Reader.cue(state.notify, "turn_costs:#{host}", %{ids: turn_ids, first: false})
-
-    # Each session that changed, its offset and rewrites for `reached/4`, written before the read answers.
-    changed = for {account, put} <- puts, {sid, _} <- put, uniq: true, do: {account, sid}
-    reached = for key <- changed, do: {key, folds[key].fold.offset, folds[key].rewrites}
-    true = :ets.insert(state.offsets, reached)
 
     ids = Enum.flat_map(results, & &1.ids)
     failed = Enum.reverse(failed)

@@ -603,6 +603,14 @@ defmodule CodingAgentFramework.Sessions.Table do
   @spec limited(db, String.t()) :: [row]
   def limited(db, host), do: select(db, "host = ?1 AND usage_limit IS NOT NULL", [host])
 
+  @doc "Each of the host's rows with a session, oldest first (F-870): these five columns."
+  @spec sessions(db, String.t()) :: [map]
+  def sessions(db, host) do
+    columns = [:id, :name, :role, :account, :session_id]
+
+    Store.select(db, "agents", columns, "host = ?1 AND session_id IS NOT NULL ORDER BY id", [host])
+  end
+
   @doc "The names of the host's rows of agents that have ended, every one (F-860d): one column."
   @spec ended_names(db, String.t()) :: [String.t()]
   def ended_names(db, host) do

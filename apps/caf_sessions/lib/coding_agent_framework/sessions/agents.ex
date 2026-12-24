@@ -121,6 +121,14 @@ defmodule CodingAgentFramework.Sessions.Agents do
     do: Table.in_sessions(db, host, for(id <- ids, is_binary(id), uniq: true, do: id))
 
   @doc """
+  Which agent has which session: of each of the host's rows with a session, every status,
+  oldest first, its `id`, `name`, `role`, `account` and `session_id` alone (F-870), so a reader
+  of every agent's session does not read the rest of each ended row. `headless?/1` reads it.
+  """
+  @spec sessions(t) :: [map]
+  def sessions(%__MODULE__{db: db, host: host}), do: Table.sessions(db, host)
+
+  @doc """
   Every row of the host in the directory `cwd`, oldest first, by the index `agents_cwd`. `cwd`
   is a path: a row with no directory is in none, so no read gives it.
   """

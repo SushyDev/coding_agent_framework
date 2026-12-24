@@ -69,6 +69,13 @@ defmodule CodingAgentFramework.Transcripts.Table do
   @spec rows(db, String.t(), String.t()) :: :unread | {:ok, %{read_at: integer, rows: [map]}}
   def rows(db, host, account), do: Reader.rows(meta(), db, host: host, account: account)
 
+  @doc "One session's row as `rows/3` gives it, by the table's key (F-870), or nil."
+  @spec row(db, String.t(), String.t(), String.t()) :: map | nil
+  def row(db, host, account, session_id) do
+    key = [host: host, account: account, session_id: session_id]
+    List.first(Reader.select(meta(), db, key))
+  end
+
   @doc "The rows with these ids; an id with no row is absent."
   @spec rows_by_id(db, [integer]) :: [map]
   def rows_by_id(db, ids), do: Reader.rows_by_id(meta(), db, ids)
