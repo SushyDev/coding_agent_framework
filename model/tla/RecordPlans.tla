@@ -15,7 +15,11 @@
 (* One container, Box, holds members in an order. A member made before the *)
 (* order existed is loose: it has no place. The first write to the order   *)
 (* gives every loose member a place (Seal), a blocker before what it       *)
-(* blocks. A new member goes last or before a named one. A tombstone keeps *)
+(* blocks. A new member goes last or before a named one when the call says *)
+(* so, and is refused where that contradicts a `blocks` link. When the     *)
+(* call says neither ("any"), it takes the last position that contradicts  *)
+(* none, and is refused only when there is no such position.               *)
+(* A tombstone keeps                                                       *)
 (* its place, blocks nothing, and is never named by a step but an unlink.  *)
 (* A place the operator set is a pin. A main neither moves, unlinks nor    *)
 (* deletes a pinned member, and moves no other member across one. A member *)
@@ -32,6 +36,8 @@
 (* `seen` is what a caller claims to have read; `knew` (ghost) is what it  *)
 (* did read. NoLostUpdate compares the two. A caller reads one project's   *)
 (* changes, so its plan changes only that project's records.               *)
+(*                                                                         *)
+(* A plan has no delete: only the app deletes, by a single act.            *)
 (*                                                                         *)
 (* Left abstract: titles, bodies and statuses (an edit and a move are only *)
 (* facts of their kind); local names for created records; the limit of 100 *)
@@ -74,7 +80,8 @@ Breaks == {
     "FromOnly",        \* a link's fact belongs only to the project of its source
     "BlockUnchecked",  \* a `blocks` link does not read the order
     "PlaceUnchecked",  \* a place does not read the `blocks` links
-    "LinkUnchecked",   \* a new member goes last whatever it blocks
+    "LinkUnchecked",   \* a new member goes where the call names, whatever it blocks
+    "AlwaysLast",      \* a new member with no position named goes to the end, whatever it blocks
     "SealAsListed",    \* loose members get places as listed, whatever blocks them
     "MainPlaces",      \* a main moves a member the operator placed
     "MainCrosses",     \* a main moves a member across one the operator placed
@@ -97,7 +104,8 @@ Step(act, a, b) == [act |-> act, a |-> a, b |-> b]
 
 \* Steps and plans the configurations name.
 OrderSteps ==
-    {Step(act, x, y) : act \in {"in", "place"}, x \in Items, y \in Items \cup {"last"}}
+    {Step("in", x, y) : x \in Items, y \in Items \cup {"last", "any"}}
+    \cup {Step("place", x, y) : x \in Items, y \in Items \cup {"last"}}
     \cup {Step(act, x, None) : act \in {"out", "release", "delete"}, x \in Items}
     \cup {Step(act, x, y) : act \in {"block", "unblock"}, x \in Items, y \in Items}
 UpTo2(S) == {<<s>> : s \in S} \cup {<<s, t>> : s \in S, t \in S}
@@ -108,10 +116,10 @@ EditPlans == {<<Step("create", "new", None)>>, <<Step("edit", "a", None)>>,
               <<Step("edit", "a", None), Step("move", "a", None)>>}
 EventSteps == {Step("move", "a", None), Step("edit", "a", None)}
 
-MixSteps == {Step("in", "b", "last"), Step("place", "b", "a"), Step("block", "a", "b"),
+MixSteps == {Step("in", "b", "any"), Step("place", "b", "a"), Step("block", "a", "b"),
              Step("edit", "a", None)}
 MixPlans == UpTo2(MixSteps)
-MixSingles == {Step("in", "a", "last"), Step("in", "b", "last"), Step("out", "b", None),
+MixSingles == {Step("in", "a", "any"), Step("in", "b", "any"), Step("out", "b", None),
                Step("block", "a", "b")}
 
 FarSteps == {Step("edit", "a", None), Step("edit", "b", None), Step("block", "a", "b"),
@@ -167,6 +175,10 @@ Topo(o, left, bl) ==
                            /\ Listed[i] \in free
                            /\ \A j \in 1..(i - 1) : Listed[j] \notin free]
          IN Topo(Append(o, x), left \ {x}, bl)
+\* x put at each position of o that contradicts no blocks link, by position.
+At(o, x, i) == SubSeq(o, 1, i - 1) \o <<x>> \o SubSeq(o, i, Len(o))
+Fitting(o, x, bl, dead) ==
+    {i \in 1..(Len(o) + 1) : Wrong(At(o, x, i), Of(bl, x), dead) = {}}
 
 Seal(v) == [v EXCEPT !.order = Topo(v.order, v.loose, v.blocks), !.loose = {}]
 
@@ -204,15 +216,23 @@ Do(v, s, by) ==
            IF a \in dead \/ (by # "op" /\ a \in v.pins /\ Break # "MainDeletes") THEN Refused(v)
            ELSE Did(Tidy([v EXCEPT !.gone = @ \cup {a}]))
       [] s.act = "in" ->
-           IF a \in dead \/ (b # "last" /\ (b = a \/ b \notin members \ dead)) THEN Refused(v)
+           IF a \in dead \/ (b \notin {"last", "any"} /\ (b = a \/ b \notin members \ dead))
+           THEN Refused(v)
            ELSE IF a \in members THEN Already(v)
-           ELSE LET o == Insert(z.order, a, b)
-                    slots == v.slots \ {a}
+           ELSE LET slots == v.slots \ {a}
+                    rest == Without(z.order, a)
+                    fit == Fitting(rest, a, v.blocks, dead \cup slots)
+                    \* With no position that fits, the end, which the check below refuses.
+                    o == IF b # "any" THEN Insert(z.order, a, b)
+                         ELSE IF fit = {} \/ Break = "AlwaysLast" THEN Append(rest, a)
+                         ELSE At(rest, a, CHOOSE i \in fit : \A j \in fit : j <= i)
+                    unread == \/ Break = "LinkUnchecked" /\ b # "any"
+                              \/ Break = "AlwaysLast" /\ b = "any"
                 IN IF \/ by # "op" /\ a \in v.slots /\ Crosses(v, z.order, o, a)
-                      \/ Break # "LinkUnchecked" /\ Wrong(o, Of(v.blocks, a), dead \cup slots) # {}
+                      \/ ~unread /\ Wrong(o, Of(v.blocks, a), dead \cup slots) # {}
                    THEN Refused(v)
                    ELSE Did([z EXCEPT !.order = o, !.slots = slots,
-                                      !.pins = IF by = "op" /\ b # "last" THEN @ \cup {a} ELSE @])
+                                      !.pins = IF by = "op" /\ b # "any" THEN @ \cup {a} ELSE @])
       [] s.act = "out" ->
            IF a \notin members THEN Already(v)
            ELSE IF by # "op" /\ a \in LivePins(v) /\ Break # "MainUnlinks" THEN Refused(v)
@@ -266,7 +286,6 @@ Other(s) == CASE s.act \in {"in", "out"} -> s.a
 
 Conflict(s, f) ==
     CASE s.act = "create" -> FALSE
-      [] s.act = "delete" -> f.rec = s.a \/ f.other = s.a
       [] OTHER -> f.touch = Touch(s)
 
 \* The facts newer than n that change what a step of the plan changes.
@@ -316,7 +335,7 @@ Init ==
 
 \* What the operator placed after its act s, read from its acts alone.
 PinsAfter(s, did) ==
-    CASE s.act = "place" \/ (s.act = "in" /\ did /\ s.b # "last") -> opPins \cup {s.a}
+    CASE s.act = "place" \/ (s.act = "in" /\ did /\ s.b # "any") -> opPins \cup {s.a}
       [] s.act \in {"out", "release", "delete"} -> opPins \ {s.a}
       [] OTHER -> opPins
 
