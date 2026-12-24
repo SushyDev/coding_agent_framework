@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Shell, TestSshd}
 
-  setup do
+  setup tags do
     dir = test_dir()
     secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
@@ -50,7 +50,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
       remote_timeout: 2_000,
       max_timeout: 60_000,
       away: 5_000,
-      poll: 50,
+      poll: tags[:poll] || 50,
       beat: 200
     ]
 
@@ -86,6 +86,15 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
 
     assert out =~ "caf-run: started on box"
     assert out =~ "caf-run: the job on box passed its timeout of 1 s, and the host ended it"
+  end
+
+  # F-871: no read finds this job running, as its end comes before the first poll.
+  @tag poll: 300_000
+  test "a job that ends before the first poll still says where it started", c do
+    assert {:ok, %{status: 3, output: out}} =
+             wrapped(c, "toolu_t9", ": mix test; echo said; exit 3", "--timeout 30")
+
+    assert out == "caf-run: started on box (job run-toolu_t9)\nsaid\n"
   end
 
   # F-759, `RemoteRun.tla`'s `LateCode`: its wrapper's answer lost, the same wrapper asks again
