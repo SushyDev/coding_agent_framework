@@ -2087,10 +2087,10 @@ defmodule CodingAgentFramework do
              # One viewer size for the first open and the healer's reopen (F-188's new-2).
              # A main session's class is `main`, a delegate's `delegate`, as their leases' are.
              # A screen that shows the login lost marks its account, from a look's task (F-563).
+             # `pane_login:`'s check runs `claude auth status`, so it may take longer than a mark.
              # F-689: the tidy pass: no pass while a heavy run holds its lease, and each project's
              # repository, trunk and remote.
              # F-705: an agent of a project with `test_dbs` launches with `CAF_DB_PREFIX`.
-             # A check runs `claude auth status`, so it may take longer than a mark.
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),

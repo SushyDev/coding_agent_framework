@@ -49,6 +49,20 @@ defmodule CodingAgentFramework.StreamFoldTest do
 
     assert Fold.logged_out(first) == :expired
     assert Fold.logged_out(second) == nil
+
+    # A subagent's lines carry their call's id: one after the turn's own failure does not clear
+    # it, and a subagent's own failure does not mark the turn.
+    sub = ~s("parent_tool_use_id":"toolu_1",)
+    after_main = [Enum.at(lines, 0), ~s({"type":"assistant",#{sub}"message":{"content":[]}})]
+    sub_failed = [~s({"type":"assistant",#{sub}"error":"authentication_failed","message":{}})]
+
+    [cleared, marked] =
+      for {above, result} <- [{after_main, Enum.at(lines, 1)}, {sub_failed, Enum.at(lines, 3)}] do
+        Fold.take(Fold.new(), Enum.join(above ++ [result], "\n") <> "\n").last_result
+      end
+
+    assert Fold.logged_out(cleared) == :expired
+    assert Fold.logged_out(marked) == nil
   end
 
   property "every message is one whole JSON line that decodes to its text" do

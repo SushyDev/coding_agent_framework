@@ -19,21 +19,26 @@ defmodule CodingAgentFramework.LoginEventsTest do
   @logged_in ~s({"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": null})
   @helper "Login reached its time limit · Please run /login"
 
-  # Answers unknown, as a busy store does, while its count lasts; then it passes each call on.
+  # Answers unknown, as a busy store does, until the test releases it; then it passes each call
+  # on. A release, not a count, so a retry between two asserts cannot use up the busy answers.
   defmodule Busy do
     @moduledoc false
     use GenServer
 
-    def start_link(state), do: GenServer.start_link(__MODULE__, state)
+    def start_link(logins), do: GenServer.start_link(__MODULE__, {logins, true})
+
+    def release(busy), do: GenServer.call(busy, :release)
 
     @impl true
     def init(state), do: {:ok, state}
 
     @impl true
-    def handle_call(_request, _from, {logins, n}) when n > 0,
-      do: {:reply, {:unknown, :store_busy}, {logins, n - 1}}
+    def handle_call(:release, _from, {logins, _held}), do: {:reply, :ok, {logins, false}}
 
-    def handle_call(request, _from, {logins, 0} = state),
+    def handle_call(_request, _from, {_logins, true} = state),
+      do: {:reply, {:unknown, :store_busy}, state}
+
+    def handle_call(request, _from, {logins, false} = state),
       do: {:reply, GenServer.call(logins, request), state}
   end
 
@@ -164,19 +169,20 @@ defmodule CodingAgentFramework.LoginEventsTest do
   # The owed mark: an unknown answer keeps the place and reads the row again after `retry:`,
   # with no cue; a restart before it reads from the stored place.
   test "a mark a busy store refused is owed, past a retry and a restart", ctx do
-    busy = start_supervised!({Busy, {ctx.logins, 1}}, id: :busy)
+    busy = start_supervised!({Busy, ctx.logins}, id: :busy)
     r = reader(ctx, logins: busy, retry: 50)
     id = lost(ctx, "s1", 1_000_001)
 
     assert LoginEvents.check(r) == {:ok, %{read: 0, owed: true}}
     assert Table.place(ctx.table, "test", "login_events") == id - 1
-    assert_receive {:cue, %{topic: "logins:test"}}, 5_000
+    :ok = Busy.release(busy)
+    assert_receive {:cue, %{topic: "logins:test"}}, scaled(5_000)
     assert marked(ctx) == {:ok, true}
     assert LoginEvents.check(r) == {:ok, %{read: 0, owed: false}}
     assert Table.place(ctx.table, "test", "login_events") == id
 
     :ok = stop_supervised(:busy)
-    busy = start_supervised!({Busy, {ctx.logins, 1_000}}, id: :busy)
+    busy = start_supervised!({Busy, ctx.logins}, id: :busy)
     r2 = reader(ctx, logins: busy)
     post(ctx, "work", "Stop", "s1", 1_000_002)
     assert LoginEvents.check(r2) == {:ok, %{read: 0, owed: true}}

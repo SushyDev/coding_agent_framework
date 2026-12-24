@@ -192,6 +192,10 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   # The `error` of the turn's last assistant line, which its `result` takes (F-857): a lost
   # login's line carries `"authentication_failed"`, and the result's text alone does not say it.
+  # A subagent's line carries its call's `parent_tool_use_id`: it is no line of the turn's own,
+  # so it neither sets nor clears the turn's error.
+  def event(fold, %{"type" => "assistant", "parent_tool_use_id" => id}) when id != nil, do: fold
+
   def event(fold, %{"type" => "assistant"} = e),
     do: Map.put(fold, :error, if(is_binary(e["error"]), do: e["error"]))
 
