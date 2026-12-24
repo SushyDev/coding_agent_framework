@@ -432,7 +432,8 @@ defmodule CodingAgentFramework.Config do
     than `secret_file`, and a UTC `DateTime`. The sessions that ran across the replacement post
     with it. A start before `until` refuses when the file cannot be read or holds no secret
     (`Intake.secrets/3`); from `until` on it is refused at each post, with no restart, and its
-    file is not read. nil by default: only the current secret is accepted;
+    file is not read. `CodingAgentFramework.replace_secret/1` gives the steps of a replacement.
+    nil by default: only the current secret is accepted;
 
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
         ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",

@@ -3,7 +3,9 @@ defmodule CodingAgentFramework.Intake.Plug do
   The HTTP endpoint of `CodingAgentFramework.Intake`. Options: `intake:` (the `Intake`, by pid
   or by the name the embedding app gave it) and `secret:` (the instance's secret, given by the
   embedding app, or a function that answers `{:ok, which}` or `:refused` for a given one, as
-  `Intake.Secrets.checker/2` makes it). See `CodingAgentFramework.Intake` for how the embedding app serves it.
+  `Intake.Secrets.checker/2` makes it), and optionally `refused:` (an `Intake.RefusedPosts`,
+  which counts the posts refused for their secret). See `CodingAgentFramework.Intake` for how
+  the embedding app serves it.
 
   It answers only `POST /hooks/<account>` and `POST /hooks/<account>/waiter` from 127.0.0.1
   with the secret in `x-caf-secret`, compared in constant time. Anything else is refused with a
@@ -33,7 +35,7 @@ defmodule CodingAgentFramework.Intake.Plug do
   import Plug.Conn
 
   alias CodingAgentFramework.Intake
-  alias CodingAgentFramework.Intake.Secrets
+  alias CodingAgentFramework.Intake.{RefusedPosts, Secrets}
 
   @header "x-caf-secret"
   @account ~r/\A[a-z0-9][a-z0-9_-]{0,31}\z/
@@ -43,7 +45,8 @@ defmodule CodingAgentFramework.Intake.Plug do
   @impl true
   def init(opts) do
     # Kept behind a function, so a crash report or `inspect` of the options never shows it.
-    %{intake: Keyword.fetch!(opts, :intake), secret: checker(Keyword.fetch!(opts, :secret))}
+    secret = checker(Keyword.fetch!(opts, :secret))
+    %{intake: Keyword.fetch!(opts, :intake), secret: secret, refused: opts[:refused]}
   end
 
   defp checker(check) when is_function(check, 1), do: check
@@ -58,17 +61,17 @@ defmodule CodingAgentFramework.Intake.Plug do
          {:method, "POST"} <- {:method, conn.method},
          {:account, true} <- {:account, account =~ @account},
          {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
-         {:secret, {:ok, _which}} <- {:secret, check(given, opts.secret)},
+         {:secret, {:ok, which}} <- {:secret, check(given, opts.secret)},
          {:ok, body, conn} <- read_body(conn, length: @max_body) do
       if kind == :waiter,
-        do: waiter(conn, opts.intake, account, body),
-        else: post(conn, opts.intake, account, body)
+        do: waiter(conn, opts.intake, account, body, which),
+        else: post(conn, opts.intake, account, body, which)
     else
       {:path, _} -> send_resp(conn, 404, "")
       {:account, _} -> send_resp(conn, 404, "")
       {:method, _} -> send_resp(conn, 405, "")
       {:from, _} -> send_resp(conn, 403, "")
-      {:secret, _} -> send_resp(conn, 401, "")
+      {:secret, _} -> refused(conn, opts.refused)
       {:more, _, conn} -> send_resp(conn, 413, "")
       {:error, _} -> send_resp(conn, 400, "")
     end
@@ -81,8 +84,15 @@ defmodule CodingAgentFramework.Intake.Plug do
   defp check([given], check), do: check.(given)
   defp check(_, _), do: :refused
 
-  defp post(conn, intake, account, body) do
-    case Intake.post(intake, account, body) do
+  # The body is unread, so the path's account is all it knows of who posted.
+  defp refused(conn, counts) do
+    {account, _kind} = route(conn.path_info)
+    if counts, do: RefusedPosts.add(counts, account, System.os_time(:millisecond))
+    send_resp(conn, 401, "")
+  end
+
+  defp post(conn, intake, account, body, which) do
+    case Intake.post(intake, account, body, secret: which) do
       # `:owed` and `:passed` (F-805): the row waits for a busy store, and the response does
       # not.
       {:ok, stored} when stored in [:stored, :seen, :not_read, :owed, :passed] ->
@@ -180,8 +190,8 @@ defmodule CodingAgentFramework.Intake.Plug do
     end
   end
 
-  defp waiter(conn, intake, account, body) do
-    case Intake.wait(intake, account, body) do
+  defp waiter(conn, intake, account, body, which) do
+    case Intake.wait(intake, account, body, secret: which) do
       {:ok, {:waiting, key, ref, wait, beat}} ->
         mon = Process.monitor(GenServer.whereis(intake) || self())
         conn = conn |> put_resp_content_type("text/plain") |> send_chunked(200)
