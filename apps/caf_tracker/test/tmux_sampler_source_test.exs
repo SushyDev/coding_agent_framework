@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.TmuxSamplerSourceTest do
   """
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{SamplerSetup, TmuxSampler, Tracker}
+  alias CodingAgentFramework.{SamplerSetup, TmuxSampler, Tracker, TrackerSetup}
 
   # A server whose panes the test sets: a read that fails, or panes of any shape.
   defmodule Scripted do
@@ -31,14 +31,9 @@ defmodule CodingAgentFramework.TmuxSamplerSourceTest do
         notify: &send(me, {:cue, &1})
       )
 
-    {:ok, tracker} =
-      Tracker.start_link(
-        sources: [
-          {Tracker.TableSource,
-           table: TmuxSampler.Table, db: db, host: "test", server: "scripted"}
-        ],
-        timer: false
-      )
+    on = [table: TmuxSampler.Table, db: db, host: "test", server: "scripted"]
+    opts = [sources: [{Tracker.TableSource, on}], timer: false]
+    tracker = TrackerSetup.loaded(opts, &start_supervised!({Tracker, &1}))
 
     Agent.update(script, fn _ -> {:ok, [{:malformed, "%9\tjunk"}, :junk]} end)
     assert {:ok, %{problems: 2}} = TmuxSampler.sample(sampler)

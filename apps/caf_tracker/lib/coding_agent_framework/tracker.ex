@@ -5,9 +5,22 @@ defmodule CodingAgentFramework.Tracker do
   The caller's supervision tree starts one `Tracker` per instance, with no name, and gives it
   its sources as `{module, opts}` (`CodingAgentFramework.Tracker.Source`), such as
   `{Tracker.TableSource, table: Registry.Table, db: path, host: "laptop", account: "work"}`.
-  At start it reads every source in full, so a restarted `Tracker` comes back from the tables
-  alone. In full is what the views take: a table whose rows outgrow them answers those alone
-  (`Intake`'s, `Intake.Table.shown/3`, F-318), and its later rows come by id.
+  After its start it has every source read in full, so a restarted `Tracker` comes back from the
+  tables alone. In full is what the views take: a table whose rows outgrow them answers those
+  alone (`Intake`'s, `Intake.Table.shown/3`, F-318), and its later rows come by id.
+
+  The start does not wait on those reads (F-866, `TrackerCue.tla`). Each source starts
+  `:loading`, and one linked process (`CodingAgentFramework.Tracker.Loader`) reads them, the
+  agents' first. A cue for a loading source is owed, and read once its rows are folded. A call
+  that asks for a loading source answers `{:unknown, {:loading, topics}}`. A read that fails,
+  runs past `load_timeout:` or loses its loader leaves its source failed: a call that asks for
+  it answers `{:unknown, {:unread, topics}}`. Its next cue, or any call, starts a new loader and
+  does not wait for it. A source with no table yet, or one that cannot open, is neither: a view
+  shows it `:unread`.
+
+  Once every source of a kind is loaded for the first time since the start, `notify` gets
+  `%{topic: "tracker:loaded", part: kind}`, such as `part: :agents`. A view made on that cue is
+  not answered `:loading` for the kind. An app asks again on it, and needs no timer.
 
   A reader's cue (`cue/2`, which `Cues` hands it for every topic) names a topic and
   row ids; the `Tracker` re-reads those rows from the table by id. A cue is never the data, so
@@ -28,6 +41,8 @@ defmodule CodingAgentFramework.Tracker do
       ...>              table: CodingAgentFramework.Registry.Table,
       ...>              db: Path.join(dir, "r.db"), host: "laptop", account: "work"}],
       ...>   notify: &send(me, &1))
+      iex> receive do: (%{topic: "tracker:loaded", part: part} -> part)
+      :sessions
       iex> {:ok, view} = CodingAgentFramework.Tracker.view(tracker)
       iex> view[{"laptop", "work"}].age
       :unread
@@ -39,13 +54,17 @@ defmodule CodingAgentFramework.Tracker do
 
   require Logger
 
-  alias CodingAgentFramework.Tracker.{Fold, Tree}
+  alias CodingAgentFramework.Tracker.{Fold, Loader, Tree}
 
   @second 1_000
   @timeout 5_000
-  # A first read slower than this is worth a line: the start of every part after the
-  # `Tracker` waits on it (F-856).
+  # A first read slower than this is worth a line: a call for its rows is refused until it ends.
   @slow_read 1_000
+  # Past this, a source's first read is given up: a read that never returns would load for ever.
+  @load_timeout 60_000
+  # The order of the first reads: what an app lists its agents from, then the rest of the tree.
+  @first Enum.uniq([:agents, :delegates] ++ Tree.kinds())
+  @loaded "tracker:loaded"
 
   @doc """
   Starts a `Tracker`. Options: `sources:` (a list of `{module, opts}`), and optionally
@@ -58,7 +77,8 @@ defmodule CodingAgentFramework.Tracker do
   `name:`, a `GenServer` name the caller gives so an app finds it (a `:via` of the instance's
   own registry; never a global one), and `slow_read:` (ms, default #{@slow_read}): a source
   whose first read at the start takes longer is logged, with its topic, the ms its read and its
-  fold took, and its rows (F-856).
+  fold took, and its rows (F-856). `load_timeout:` (ms, default #{@load_timeout}) bounds each
+  source's first read: past it the loader is killed, and that source is read last in the next.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -80,11 +100,18 @@ defmodule CodingAgentFramework.Tracker do
   @spec reads() :: %{topics: :all, cue: (pid, term -> :ok)}
   def reads, do: %{topics: :all, cue: &cue/2}
 
+  @doc "The topics the `Tracker` cues that an app may subscribe to, for `Cues`."
+  @spec writes() :: [String.t()]
+  def writes, do: [@loaded]
+
   @doc """
   The state per `{host, account}` (`Fold.view/3`), with each source's newest read re-read.
   Option `parts:`, a list of row kinds (`[:agents]`), builds and copies only those kinds' rows,
   each as the whole view has it (F-299): a large source a caller does not read, such as
-  `Intake`'s events, is neither built nor copied to it.
+  `Intake`'s events, is neither built nor copied to it. While a source of the asked kinds loads,
+  it answers `{:unknown, {:loading, topics}}`, and once its load failed `{:unknown, {:unread,
+  topics}}`: never a view without its rows (F-866). `agents/2` and `tool_calls/3` answer the same
+  for the kinds of `Tree.kinds/0`.
 
       Tracker.view(tracker, parts: [:agents])
       #=> {:ok, %{{"laptop", "agents"} => %{agents: [...], sources: %{...}, age: 120}, ...}}
@@ -166,7 +193,15 @@ defmodule CodingAgentFramework.Tracker do
 
   @impl true
   def init(opts) do
+    # The loader is linked, so it ends with the `Tracker`; its own death is handled below.
+    Process.flag(:trap_exit, true)
+
     state = %{
+      order: [],
+      load: nil,
+      load_timeout: Keyword.get(opts, :load_timeout, @load_timeout),
+      late: [],
+      told: MapSet.new(),
       sources: %{},
       fold: Fold.new(),
       notify: Keyword.get(opts, :notify, fn _ -> :ok end),
@@ -180,8 +215,13 @@ defmodule CodingAgentFramework.Tracker do
     }
 
     state = Enum.reduce(Keyword.get(opts, :sources, []), state, &add_source/2)
-    {:ok, Enum.reduce(Map.keys(state.sources), state, &reload(&2, &1, :all, :first))}
+    {:ok, state |> load(Enum.reverse(state.order)) |> tell()}
   end
+
+  # With its exits trapped, a normal stop would leave the loader reading for nobody.
+  @impl true
+  def terminate(_reason, %{load: nil}), do: :ok
+  def terminate(_reason, %{load: load}), do: Process.exit(load.pid, :kill)
 
   # A source that cannot open is still shown, with its problem, rather than stopping the boot.
   defp add_source({module, opts}, state) do
@@ -190,7 +230,8 @@ defmodule CodingAgentFramework.Tracker do
 
     case safe(fn -> module.open(opts) end) do
       {:ok, source} ->
-        %{state | fold: fold, sources: Map.put(state.sources, describe.topic, {module, source})}
+        sources = Map.put(state.sources, describe.topic, {module, source, opts})
+        %{state | fold: fold, sources: sources, order: [describe.topic | state.order]}
 
       other ->
         {fold, _} = Fold.read(fold, describe.topic, [], {:unknown, other})
@@ -214,30 +255,29 @@ defmodule CodingAgentFramework.Tracker do
   def handle_cast({:read_mark, _}, state), do: {:noreply, state}
 
   @impl true
-  def handle_call({:view, kinds}, _from, state) do
-    state = refresh(state)
-    {:reply, {:ok, Fold.view(state.fold, state.clock.(), kinds)}, state}
-  end
+  def handle_call({:view, kinds}, _from, state),
+    do: answer(state, kinds, &{:ok, Fold.view(&1.fold, &1.clock.(), kinds)})
 
   # The tree and the tool calls are folded here from the kinds they read, so only their answer
   # is copied out. A fold that raises answers unknown and leaves the `Tracker` as it was.
   def handle_call({:tree, opts}, _from, state) do
-    state = refresh(state)
-    view = Fold.view(state.fold, state.clock.(), Tree.kinds())
     opts = Keyword.put(opts, :open_work, state.open_work)
-    {:reply, safe(fn -> {:ok, Tree.agents(view, opts)} end), state}
+
+    answer(state, Tree.kinds(), fn state ->
+      view = Fold.view(state.fold, state.clock.(), Tree.kinds())
+      safe(fn -> {:ok, Tree.agents(view, opts)} end)
+    end)
   end
 
   def handle_call({:tool_calls, agent, opts}, _from, state) do
-    state = refresh(state)
-    view = Fold.view(state.fold, state.clock.(), Tree.kinds())
-    {:reply, safe(fn -> Tree.tool_calls(view, agent, opts) end), state}
+    answer(state, Tree.kinds(), fn state ->
+      view = Fold.view(state.fold, state.clock.(), Tree.kinds())
+      safe(fn -> Tree.tool_calls(view, agent, opts) end)
+    end)
   end
 
-  def handle_call({:behind, bound}, _from, state) do
-    state = refresh(state)
-    {:reply, {:ok, Fold.behind(state.fold, state.clock.(), bound)}, state}
-  end
+  def handle_call({:behind, bound}, _from, state),
+    do: answer(state, [], &{:ok, Fold.behind(&1.fold, &1.clock.(), bound)})
 
   def handle_call(:flush, _from, state),
     do: {:reply, :ok, Enum.reduce(Map.keys(state.held), state, &send_due(&2, &1))}
@@ -246,16 +286,156 @@ defmodule CodingAgentFramework.Tracker do
   def handle_info({:flush, topic}, state),
     do: {:noreply, send_due(%{state | armed: MapSet.delete(state.armed, topic)}, topic)}
 
+  # The loader's rows, and in the same step the ids cued during its read, which the rows may
+  # predate. A source with no table is asked once more, as its first rows may have come since.
+  def handle_info({:loaded, pid, topic, outcome, us}, %{load: %{pid: pid} = load} = state) do
+    owed = Fold.owed(state.fold, topic)
+    began = now_us()
+    state = fold(%{state | load: arm(%{load | rest: tl(load.rest)}, state)}, topic, :all, outcome)
+    slow(state, topic, outcome, us, now_us() - began)
+
+    state =
+      case Fold.status(state.fold, topic) do
+        :read when owed == [] -> state
+        :failed -> state
+        _ -> changed(state, topic, owed)
+      end
+
+    {:noreply, tell(%{state | late: state.late -- [topic]})}
+  end
+
+  # The source being read took too long. The loader's exit, below, fails what it did not read.
+  def handle_info({:load_timeout, token}, %{load: %{token: token} = load} = state) do
+    Process.exit(load.pid, :kill)
+    {:noreply, %{state | load: %{load | timed_out: List.first(load.rest)}}}
+  end
+
+  def handle_info({:load_timeout, _token}, state), do: {:noreply, state}
+
+  # The loader ended. What it sent came first, so a source it left has no rows coming. The one it
+  # was reading goes last in the next load, or it would keep the others from loading every time.
+  def handle_info({:EXIT, pid, reason}, %{load: %{pid: pid} = load} = state) do
+    Process.cancel_timer(load.timer)
+    state = %{state | load: nil}
+
+    state =
+      case load.rest do
+        [] ->
+          state
+
+        [reading | others] ->
+          why =
+            if load.timed_out == reading,
+              do: {:load_timeout, state.load_timeout},
+              else: {:exit, reason}
+
+          state = %{state | late: (state.late -- [reading]) ++ [reading]}
+          state = fold(state, reading, :all, {:unknown, why})
+          Enum.reduce(others, state, &fold(&2, &1, :all, {:unknown, {:not_loaded, reading, why}}))
+      end
+
+    {:noreply, tell(state)}
+  end
+
+  # Another linked process: it ends the `Tracker` as it would with no exit trapped.
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+  def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
+
+  # Starts a loader of `topics`, unless one runs: there is one at most. It opens connections of
+  # its own, so this returns at once.
+  defp load(%{load: nil} = state, [_ | _] = topics) do
+    topics = Enum.sort_by(topics, &rank(state, &1))
+
+    pid =
+      Loader.start_link(
+        for topic <- topics,
+            {module, _source, opts} = state.sources[topic],
+            do: {topic, module, opts}
+      )
+
+    load = %{pid: pid, rest: topics, timer: nil, token: nil, timed_out: nil}
+
+    %{
+      state
+      | fold: Enum.reduce(topics, state.fold, &Fold.loading(&2, &1)),
+        load: arm(load, state)
+    }
+  end
+
+  defp load(state, _topics), do: state
+
+  # A cue or a call loads the failed sources again; nothing else does, so a loader that dies each
+  # time is started no more often than somebody asks.
+  defp load_failed(%{load: nil} = state),
+    do:
+      load(
+        state,
+        Enum.filter(Enum.reverse(state.order), &(Fold.status(state.fold, &1) == :failed))
+      )
+
+  defp load_failed(state), do: state
+
+  # Sources of one rank keep the order they were given in, as `sort_by` is stable.
+  defp rank(state, topic) do
+    kind = state.fold.sources[topic].kind
+
+    {Enum.find_index(state.late, &(&1 == topic)) || -1,
+     Enum.find_index(@first, &(&1 == kind)) || length(@first)}
+  end
+
+  # The bound of the read the loader is at now, from the moment its last outcome was taken.
+  defp arm(load, state) do
+    if load.timer, do: Process.cancel_timer(load.timer)
+    token = make_ref()
+    timer = Process.send_after(self(), {:load_timeout, token}, state.load_timeout)
+    %{load | timer: timer, token: token}
+  end
+
+  # One cue per kind, the first time none of its sources is loading or failed.
+  defp tell(state) do
+    kinds = state.fold.sources |> Map.values() |> Enum.map(& &1.kind) |> Enum.uniq()
+
+    new =
+      Enum.filter(kinds, &(&1 not in state.told and Fold.unready(state.fold, [&1]) == nil))
+
+    Enum.each(new, &state.notify.(%{topic: @loaded, part: &1}))
+    %{state | told: Enum.into(new, state.told)}
+  end
+
+  # Answers a call for `kinds`: why they cannot be read yet, or what `fun` makes of the state.
+  defp answer(state, kinds, fun) do
+    case Fold.unready(state.fold, kinds) do
+      nil ->
+        state = refresh(state)
+        {:reply, fun.(state), load_failed(state)}
+
+      why ->
+        {:reply, {:unknown, why}, load_failed(state)}
+    end
+  end
+
   # Each source's newest read that wrote, which a read that changed no row does not cue; a quiet
   # reader's idle reads come as read marks instead (`read_mark/2`).
-  defp refresh(state), do: Enum.reduce(Map.keys(state.sources), state, &changed(&2, &1, []))
+  defp refresh(state) do
+    for topic <- Map.keys(state.sources),
+        Fold.status(state.fold, topic) in [:read, :unread],
+        reduce: state,
+        do: (state -> changed(state, topic, []))
+  end
 
   # A cue's read takes the ids a failed read left too (F-766, `TrackerCue.tla`): a cue is the
   # only word that a row changed, and that row may not be written again for a long time. A view
   # call's own read does not: while the store is busy each owed read could wait out the busy
   # bound, and the view shows the source's problem meanwhile.
-  defp cued(state, topic, ids),
-    do: changed(state, topic, owing(ids, Fold.owed(state.fold, topic)))
+  # A source still loading owes them until its rows are folded: read now, those older rows would
+  # replace them.
+  defp cued(state, topic, ids) do
+    case Fold.status(state.fold, topic) do
+      :loading -> %{state | fold: Fold.owe(state.fold, topic, ids)}
+      :failed -> load_failed(state)
+      _ -> changed(state, topic, owing(ids, Fold.owed(state.fold, topic)))
+    end
+  end
 
   defp owing(:all, _owed), do: :all
   defp owing(_ids, :all), do: :all
@@ -266,20 +446,20 @@ defmodule CodingAgentFramework.Tracker do
     reload(state, topic, ids)
   end
 
-  defp reload(state, topic, ids, at \\ :later) do
+  defp reload(state, topic, ids) do
     case state.sources do
-      %{^topic => {module, source}} ->
-        began = now_us()
-        outcome = safe(fn -> module.read(source, ids) end)
-        read = now_us()
-        failed(topic, ids, outcome)
-        {fold, changed} = Fold.read(state.fold, topic, ids, outcome)
-        if at == :first, do: slow(state, topic, outcome, read - began, now_us() - read)
-        hold(%{state | fold: fold}, topic, changed)
+      %{^topic => {module, source, _opts}} ->
+        fold(state, topic, ids, safe(fn -> module.read(source, ids) end))
 
       _ ->
         state
     end
+  end
+
+  defp fold(state, topic, ids, outcome) do
+    failed(topic, ids, outcome)
+    {fold, changed} = Fold.read(state.fold, topic, ids, outcome)
+    hold(%{state | fold: fold}, topic, changed)
   end
 
   # One line for a read that failed and so owes ids: the line that tells a stale row's cause.
@@ -297,8 +477,8 @@ defmodule CodingAgentFramework.Tracker do
     Logger.warning("tracker: a read of #{topic} failed, #{owed} owed: #{inspect(outcome)}")
   end
 
-  # One line for a first read past `slow_read`: the read is the query and the decode of its rows,
-  # the fold is the view built from them.
+  # One line for a first read past `slow_read`: the read is the loader's open, query and decode of
+  # its rows, the fold is the view built from them here.
   defp slow(state, topic, outcome, read, fold) do
     if read + fold > state.slow_read * 1_000 do
       Logger.warning(

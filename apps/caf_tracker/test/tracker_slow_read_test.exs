@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.TrackerSlowReadTest do
 
   import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{TestHost, Tracker}
+  alias CodingAgentFramework.{TestHost, Tracker, TrackerSetup}
   alias CodingAgentFramework.Registry.Table
   alias CodingAgentFramework.Tracker.TableSource
 
@@ -29,7 +29,8 @@ defmodule CodingAgentFramework.TrackerSlowReadTest do
 
     log =
       capture_log([level: :warning, format: "$metadata$message\n", metadata: [:pid]], fn ->
-        {:ok, t} = Tracker.start_link(sources: sources, slow_read: slow_read, timer: false)
+        opts = [sources: sources, slow_read: slow_read, timer: false]
+        t = TrackerSetup.loaded(opts, &start_supervised!({Tracker, &1}))
         send(me, {:tracker, t})
       end)
 

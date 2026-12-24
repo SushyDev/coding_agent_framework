@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.TrackerTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias CodingAgentFramework.{Registry, Store, TestHost, Tracker}
+  alias CodingAgentFramework.{Registry, Store, TestHost, Tracker, TrackerSetup}
   alias CodingAgentFramework.Registry.Table
   alias CodingAgentFramework.Tracker.{Fold, TableSource}
   alias Exqlite.Sqlite3
@@ -23,10 +23,14 @@ defmodule CodingAgentFramework.TrackerTest do
     do: for({h, a} <- @scopes, do: {TableSource, table: Table, db: db, host: h, account: a})
 
   defp start(db, clock, notify \\ fn _ -> :ok end) do
-    {:ok, t} =
-      Tracker.start_link(sources: sources(db), clock: clock, notify: notify, timer: false)
+    linked(sources: sources(db), clock: clock, notify: notify, timer: false)
+  end
 
-    t
+  defp linked(opts) do
+    TrackerSetup.loaded(opts, fn opts ->
+      {:ok, t} = Tracker.start_link(opts)
+      t
+    end)
   end
 
   # The writer's step, as `Registry` takes it: one transaction, then a cue naming the ids.
@@ -243,7 +247,7 @@ defmodule CodingAgentFramework.TrackerTest do
           notify: &send(me, {:reg, n, &1})
         ]
 
-        {:ok, t} = Tracker.start_link(sources: src, clock: now, notify: &send(me, {:view, n, &1}))
+        t = linked(sources: src, clock: now, notify: &send(me, {:view, n, &1}))
         {:ok, r} = Registry.start_link(reg)
         %{n: n, src: src, reg: reg, tracker: t, registry: r}
       end
@@ -263,7 +267,7 @@ defmodule CodingAgentFramework.TrackerTest do
     GenServer.stop(one.registry)
     {:ok, _} = Registry.start_link(one.reg)
     GenServer.stop(one.tracker)
-    {:ok, again} = Tracker.start_link(sources: one.src, clock: now)
+    again = linked(sources: one.src, clock: now)
     assert Tracker.view(again) == {:ok, view}
   end
 
@@ -276,7 +280,7 @@ defmodule CodingAgentFramework.TrackerTest do
     broken =
       {TableSource, table: Table, db: Path.join(dir, "no/such/dir/r.db"), host: "h", account: "x"}
 
-    {:ok, t} = Tracker.start_link(sources: [src, broken], clock: now)
+    t = linked(sources: [src, broken], clock: now)
 
     assert {:ok, [{"registry:h:a", :unread}, {"registry:h:x", :unread}]} =
              Tracker.behind(t, 1_000)
@@ -325,7 +329,7 @@ defmodule CodingAgentFramework.TrackerTest do
     {ref, _} = clock()
     now = fn -> System.os_time(:millisecond) + :atomics.get(ref, 1) end
     src = [{TableSource, table: Table, db: db, host: "test", account: "a"}]
-    {:ok, t} = Tracker.start_link(sources: src, clock: now)
+    t = linked(sources: src, clock: now)
     assert {:ok, [{"registry:test:a", age}]} = Tracker.behind(t, 60_000)
     assert age >= 120_000
 
@@ -375,17 +379,14 @@ defmodule CodingAgentFramework.TrackerTest do
       for i <- 1..@events,
           do: %{id: i, session_id: "s1", account: "a", event: "Stop", written_at: i, pad: pad}
 
-    {:ok, t} =
-      Tracker.start_link(
-        timer: false,
-        clock: fn -> 10 end,
-        sources: [
-          {Memory, topic: "sessions:h", kind: :agents, rows: [agent]},
-          {Memory, topic: "intake:h:a", kind: :events, rows: events}
-        ]
-      )
-
-    t
+    linked(
+      timer: false,
+      clock: fn -> 10 end,
+      sources: [
+        {Memory, topic: "sessions:h", kind: :agents, rows: [agent]},
+        {Memory, topic: "intake:h:a", kind: :events, rows: events}
+      ]
+    )
   end
 
   defp reductions, do: elem(Process.info(self(), :reductions), 1)
@@ -429,14 +430,8 @@ defmodule CodingAgentFramework.TrackerTest do
   defp flaky(rows) do
     {:ok, table} = Agent.start_link(fn -> %{fail: nil, rows: Map.new(rows, &{&1.id, &1})} end)
 
-    {:ok, t} =
-      Tracker.start_link(
-        timer: false,
-        clock: fn -> 10 end,
-        sources: [{Flaky, topic: "sessions:h", table: table}]
-      )
-
-    {table, t}
+    sources = [{Flaky, topic: "sessions:h", table: table}]
+    {table, linked(timer: false, clock: fn -> 10 end, sources: sources)}
   end
 
   # Each row's status as the view holds it, whether the source shows a problem, and the tree's

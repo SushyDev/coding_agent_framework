@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.ActsSourceTest do
   import CodingAgentFramework.RecoveriesSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Recoveries, RecoveriesSetup, Tmux, Tracker}
+  alias CodingAgentFramework.{Acts, Recoveries, RecoveriesSetup, Tmux, Tracker, TrackerSetup}
 
   setup {RecoveriesSetup, :recoveries}
 
@@ -47,13 +47,10 @@ defmodule CodingAgentFramework.ActsSourceTest do
     [since | _] = again |> String.split(":") |> Enum.reverse()
     assert String.to_integer(since) > first.acted_at
 
-    {:ok, tracker} =
-      Tracker.start_link(
-        sources: [
-          {Tracker.TableSource, table: Acts.Table, db: ctx.db, host: "test", instance: "a"}
-        ],
-        timer: false
-      )
+    sources = [{Tracker.TableSource, table: Acts.Table, db: ctx.db, host: "test", instance: "a"}]
+
+    tracker =
+      TrackerSetup.loaded([sources: sources, timer: false], &start_supervised!({Tracker, &1}))
 
     {:ok, view} = Tracker.view(tracker)
     assert %{acts: [_, _]} = view[{"test", "acts:a"}]

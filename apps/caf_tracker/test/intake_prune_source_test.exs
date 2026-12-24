@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
   """
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Intake, IntakeSetup, Store, Tracker}
+  alias CodingAgentFramework.{Intake, IntakeSetup, Store, Tracker, TrackerSetup}
   alias CodingAgentFramework.Intake.Table
   alias CodingAgentFramework.Tracker.TableSource
 
@@ -37,7 +37,9 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
   } do
     me = self()
     source = {TableSource, table: Table, db: path, host: "h", account: "work"}
-    tracker = start_supervised!({Tracker, sources: [source], timer: false})
+
+    tracker =
+      TrackerSetup.loaded([sources: [source], timer: false], &start_supervised!({Tracker, &1}))
 
     # Intake's cues go to the Tracker, as `Cues` hands them, and then to the test.
     notify = fn cue ->
@@ -86,7 +88,9 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
   test "a post-tool row past its kept span reaches the Tracker as a pruned id", %{db: path} do
     me = self()
     source = {TableSource, table: Table, db: path, host: "h", account: "work"}
-    tracker = start_supervised!({Tracker, sources: [source], timer: false})
+
+    tracker =
+      TrackerSetup.loaded([sources: [source], timer: false], &start_supervised!({Tracker, &1}))
 
     notify = fn cue ->
       Tracker.cue(tracker, cue)
@@ -118,7 +122,9 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
     bulk(db, 20_000, old)
 
     source = {Counted, table: Table, db: path, host: "h", account: "work", to: self()}
-    tracker = start_supervised!({Tracker, sources: [source], timer: false})
+
+    tracker =
+      TrackerSetup.loaded([sources: [source], timer: false], &start_supervised!({Tracker, &1}))
 
     # The start's read is the rows the views show (F-318): each session's newest and its Stops.
     assert_receive {:read, :all, shown}

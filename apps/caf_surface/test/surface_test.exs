@@ -105,6 +105,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
 
     assert {:ok, _} = await(ready, 20_000)
+    # The tree's rows are read after its start (F-866).
+    assert {:ok, _} = await(fn -> Tracker.agents(parts.tracker) end, 20_000)
     parts
   end
 
@@ -747,8 +749,8 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     {:ok, _} =
       await(fn ->
-        {:ok, view} = Tracker.view(parts.tracker)
-        if match?(%{{"ws", "leases"} => %{leases: [_ | _]}}, view), do: {:ok, view}
+        with {:ok, view} = read <- Tracker.view(parts.tracker),
+             do: if(match?(%{{"ws", "leases"} => %{leases: [_ | _]}}, view), do: read)
       end)
 
     # F-126's new-1: the start, `Delegates`' own resume and `Sessions`' resume are rows of
@@ -1984,6 +1986,20 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert {row.lost_login, row.subagents, row.owing} == {nil, [], []}
     assert {row.id, row.name, row.turn} == {listed.id, "app-unit-two", "working"}
+
+    # A tree whose agents are not loaded hides no row: only the tree's fields are unknown (F-866).
+    :sys.replace_state(parts.tracker, fn s ->
+      fold = Tracker.Fold.loading(s.fold, "sessions:ws")
+      %{s | fold: elem(Tracker.Fold.read(fold, "sessions:ws", :all, {:unknown, :test}), 0)}
+    end)
+
+    assert {:ok, [unread]} = CodingAgentFramework.agent_rows(ctx.i, session_id: two.session_id)
+    assert {unread.turn, unread.owing} == {"unread", ["sessions:ws"]}
+    assert {unread.id, unread.name, unread.status} == {row.id, row.name, row.status}
+
+    # That call started a load, and the turn is read again.
+    want = {:ok, [{"app-unit-two", "working"}]}
+    {:ok, _} = await(fn -> if turns.(session_id: two.session_id) == want, do: want end, 20_000)
 
     # Ended: stopped once idle, then ended for good.
     {:ok, :stopped} =
