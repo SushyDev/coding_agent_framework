@@ -6956,49 +6956,7 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   names the other, keeps both projects as they were, and is in the history of both. A body has no
   bound, so an edit writes the old one and the new one under the shared file's write lock. A
   reader of the history passes over a fact whose word it does not know.
-- **Moves by events** (F-431). The part reads""")
-sub.("docs/build-notes/F-883.md", "This unit is the facts, the exact shape and the model. No code of `caf_records` is changed.
-",
-"This note holds the facts, the exact shape and the model, and then code unit 1 ("Unit 1" below).
-")
-sub.("docs/build-notes/F-883.md", "## Findings
-", """
-## Unit 1: every write leaves a fact, and `edit`
-
-Built: `Records.edit/4`; the facts `linked`, `unlinked`, `aliased` and `edited`; the project on
-every fact; the caller's reason kept on `typed`, after the types; `history/2` from either end of a
-link, with `key`, `other` and `type`. `add_alias/3` still answers `:ok`, and one already there
-no longer sends a cue. The columns are `project`, `other`, `other_project`, `link_type`,
-`old_title` and `old_body`; `before` comes with the order.
-
-**An older file.** `facts_test.exs` makes a file with the schema as it was, copied from the last
-version, fills it, and opens it twice. Records, links, aliases and facts read as before, and each
-fact gains its record's project at the first open.
-
-**Readers of `records_facts`.** In the umbrella only `Records.Table` reads the table, and only
-`Records.history/2` answers its rows. No app's code calls `history/2`: its callers are
-`caf_records`' tests, which match the words they look for. Neither the verb, `caf_mcp` nor
-`caf_surface` reads a fact. Outside the umbrella, an embedding app that calls `history/2`, or reads
-the table itself, may match on `fact`. It must take three things: words it does not know; a
-`typed` reason that may go on after `"bug -> task"`; and, in a record's history, the links others
-made to it, so the last fact is no longer always the record's own.
-
-**An edit's size is not bounded,** as a create's body is not. One transaction writes the old body
-to the fact and the new one to the row, so the write lock carries both. Measured, one whole call,
-five edits each, on a host at load about 100 of 12 cores:
-
-| Body | Written under the lock | Call |
-|---|---|---|
-| 1 KB | 2 KB | 8 to 28 ms |
-| 100 KB | 200 KB | 11 to 39 ms |
-| 1 MB | 2 MB | 47 to 164 ms |
-| 10 MB | 20 MB | 319 to 538 ms |
-
-A record's old bodies stay in the file, one for each edit. An edit of the title alone keeps the
-whole body too.
-
-## Findings
- the `Ledger`'s facts by their cues, as any reader
+- **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
   `reviewer`; `builder` means any delegate that builds the feature),
