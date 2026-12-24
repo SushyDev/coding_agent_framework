@@ -8,7 +8,10 @@ defmodule CodingAgentFramework.MCP.Table do
     before it acts, then `answered` with its outcome. A row still `called` when `MCP` starts is
     marked `cut` (`cut/2`): a restart ended its call, and what it did is unknown. A call that
     answered at once is `later` (F-709) until its outcome's message is stored; `MCP` sends each
-    row still `later` at its start the outcome unknown (`laters/1`).
+    row still `later` at its start the outcome unknown (`laters/1`). Its `client` is what the
+    endpoint read of the caller's connection just before the act (F-853): `waiting`, `gone:
+    closed`, `gone: reset`, or `unknown: ` and why. It is nil for a call with no connection
+    (the operator's) and for a row written before F-853.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.MCP.Table.open(path)
@@ -23,14 +26,17 @@ defmodule CodingAgentFramework.MCP.Table do
   CREATE TABLE IF NOT EXISTS mcp_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, tool TEXT NOT NULL,
     args TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, called_at INTEGER NOT NULL,
-    answered_at INTEGER);
+    answered_at INTEGER, client TEXT);
   """
+
+  # F-853: a file made before it gains the column `client`.
+  @added [mcp_calls: ["client TEXT"]]
 
   @type db :: Store.db()
 
   @doc "Opens (and creates) the file at `path`."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc """
   The highest call id written so far, 0 for none: a start reads it before its first call, so
@@ -85,13 +91,17 @@ defmodule CodingAgentFramework.MCP.Table do
     id
   end
 
-  @doc "Writes the outcome of call `id`."
-  @spec answered(db, integer, String.t()) :: :ok
-  def answered(db, id, outcome) do
+  @doc """
+  Writes the outcome of call `id`, and its `client` unless that is nil. A later call's outcome
+  keeps what its early answer wrote there.
+  """
+  @spec answered(db, integer, String.t(), String.t() | nil) :: :ok
+  def answered(db, id, outcome, client) do
     Store.query(
       db,
-      "UPDATE mcp_calls SET state = 'answered', outcome = ?2, answered_at = ?3 WHERE id = ?1",
-      [id, outcome, now()]
+      "UPDATE mcp_calls SET state = 'answered', outcome = ?2, answered_at = ?3, " <>
+        "client = COALESCE(?4, client) WHERE id = ?1",
+      [id, outcome, now(), client]
     )
 
     :ok
@@ -101,12 +111,13 @@ defmodule CodingAgentFramework.MCP.Table do
   Writes call `id` `later` with its early answer (F-709): it answered at once, and its outcome
   is owed as a message. Only a row still `called` moves, so an outcome written first stays.
   """
-  @spec later(db, integer, String.t()) :: :ok
-  def later(db, id, answer) do
+  @spec later(db, integer, String.t(), String.t() | nil) :: :ok
+  def later(db, id, answer, client) do
     Store.query(
       db,
-      "UPDATE mcp_calls SET state = 'later', outcome = ?2, answered_at = ?3 WHERE id = ?1 AND state = 'called'",
-      [id, answer, now()]
+      "UPDATE mcp_calls SET state = 'later', outcome = ?2, answered_at = ?3, client = ?4 " <>
+        "WHERE id = ?1 AND state = 'called'",
+      [id, answer, now(), client]
     )
 
     :ok
@@ -127,13 +138,12 @@ defmodule CodingAgentFramework.MCP.Table do
   @doc "Every call's row, oldest first, for a view or a test."
   @spec calls(db) :: [map]
   def calls(db) do
-    for [id, agent, tool, args, state, outcome] <-
-          Store.query(
-            db,
-            "SELECT id, agent, tool, args, state, outcome FROM mcp_calls ORDER BY id",
-            []
-          ),
-        do: %{id: id, agent: agent, tool: tool, args: args, state: state, outcome: outcome}
+    sql = "SELECT id, agent, tool, args, state, outcome, client FROM mcp_calls ORDER BY id"
+
+    for [id, agent, tool, args, state, outcome, client] <- Store.query(db, sql, []) do
+      %{id: id, agent: agent, tool: tool, args: args, state: state, outcome: outcome}
+      |> Map.put(:client, client)
+    end
   end
 
   defp hash(token), do: :crypto.hash(:sha256, token)
