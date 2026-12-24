@@ -1601,4 +1601,94 @@ defmodule CodingAgentFramework.MainsTest do
     if status != 0, do: raise("git #{inspect(args)}: #{out}")
     out
   end
+
+  # The trace messages `pid` gave, once the runtime has delivered them all.
+  defp traced(pid) do
+    :erlang.trace(pid, false, [:call])
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+    traces([])
+  end
+
+  defp traces(seen) do
+    receive do
+      {:trace, _pid, _kind, _what} = t -> traces(seen ++ [t])
+      {:trace, _pid, _kind, _what, _value} = t -> traces(seen ++ [t])
+    after
+      0 -> seen
+    end
+  end
+
+  # F-860 (`CueMerge.tla`): the cues queued before a settle are that one settle, and it reads
+  # the starts as they are at the last cue. A call trace on the part's own process counts its
+  # settles and shows what its read of the waiting starts answered; no interval read comes.
+  test "a thousand queued cues are one settle, which reads the last cue's waiting start", ctx do
+    mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :interval, 600_000)})
+    _ = :sys.get_state(mains)
+    :erlang.trace_pattern({Mains, :settle, 1}, true, [:local])
+    :erlang.trace_pattern({Starts, :with_status, 3}, [{:_, [], [{:return_trace}]}], [:local])
+    1 = :erlang.trace(mains, true, [:call])
+
+    :sys.suspend(mains)
+    for _ <- 1..999, do: Mains.cue(mains, %{topic: "sessions:test", ids: []})
+    # A start that waits past every test's end, so the settle reads it and acts on nothing.
+    row = [host: "test", project: "app", name: "app-later", account: "work", status: "waiting"]
+    times = [called_at: 1, deadline: 4_000_000_000_000, created_at: 1, updated_at: 1]
+    CodingAgentFramework.Store.insert(ctx.starts, "main_starts", row ++ times)
+    Mains.cue(mains, %{topic: "sessions:test", ids: []})
+    :sys.resume(mains)
+    _ = :sys.get_state(mains)
+
+    traces = traced(mains)
+    assert length(for {:trace, _, :call, {Mains, :settle, _}} <- traces, do: 1) == 1
+
+    assert [["app-later"]] =
+             for(
+               {:trace, _, :return_from, {Starts, :with_status, 3}, rows} <- traces,
+               do: Enum.map(rows, & &1.name)
+             )
+  end
+
+  # F-860: the cue is taken, so a settle that a busy store skipped is brought again by a
+  # bounded timer (`again_after:`), with no cue. The start's call was cut long ago and its agent
+  # never came, so the settle writes it `refused`, and that write meets the held store.
+  test "a settle a busy store skipped is settled again by a timer, with no cue", ctx do
+    opts = ctx.mains_opts |> Keyword.put(:interval, 600_000) |> Keyword.put(:again_after, 50)
+    mains = mains(%{ctx | mains_opts: opts})
+    _ = :sys.get_state(mains)
+    row = [host: "test", project: "app", name: "app-never", account: "work", status: "starting"]
+
+    CodingAgentFramework.Store.insert(
+      ctx.starts,
+      "main_starts",
+      row ++ [called_at: 1, deadline: 0, created_at: 1, updated_at: 1]
+    )
+
+    assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Mains.cue(mains, %{topic: "sessions:test", ids: []})
+
+      assert {:ok, _} =
+               await(
+                 fn ->
+                   case :sys.get_state(mains, scaled(10_000)) do
+                     %{busy: %{streak: streak}} when streak >= 1 -> {:ok, streak}
+                     other -> {:not_yet, Map.get(other, :busy)}
+                   end
+                 end,
+                 scaled(20_000)
+               )
+    end)
+
+    :ok = CodingAgentFramework.Store.let_go(held)
+
+    assert {:ok, _} =
+             await(fn ->
+               case Starts.with_status(ctx.starts, "test", "refused") do
+                 [%{name: "app-never"}] = rows -> {:ok, rows}
+                 other -> {:not_yet, other}
+               end
+             end)
+  end
 end

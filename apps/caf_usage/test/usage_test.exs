@@ -961,4 +961,60 @@ defmodule CodingAgentFramework.UsageTest do
       assert %{busy: %{streak: 0}} = :sys.get_state(usage)
     end
   end
+
+  defmodule TellingStream do
+    @moduledoc """
+    A stand-in of `Stream`'s `rows/2` that tells the test each read and what it read. Its
+    Agent holds `{mode, rows}`: in mode `:fail` a read answers `{:unknown, :held}` once, and
+    the next reads pass.
+    """
+    def rows({test, agent}, _opts) do
+      case Agent.get_and_update(agent, fn {mode, rows} -> {{mode, rows}, {:pass, rows}} end) do
+        {:fail, _} ->
+          send(test, {:stream_read, :failed})
+          {:unknown, :held}
+
+        {:pass, rows} ->
+          send(test, {:stream_read, rows})
+          {:ok, %{rows: rows}}
+      end
+    end
+  end
+
+  defp stream_reads(reads) do
+    receive do
+      {:stream_read, read} -> stream_reads(reads ++ [read])
+    after
+      0 -> reads
+    end
+  end
+
+  # F-860 (`CueMerge.tla`): the stream's cues queued before a read are that one read, and it
+  # reads the rows as they are at the last cue.
+  test "a thousand queued stream cues are one read, of the last cue's rows" do
+    {:ok, held} = Agent.start_link(fn -> {:pass, []} end)
+    %{usage: usage} = start(["a"], stream: {TellingStream, {self(), held}})
+    last = [%{session: "s-last", rate_limit: nil}]
+
+    :sys.suspend(usage)
+    for _ <- 1..999, do: Usage.cue(usage, %{topic: "stream:h"})
+    Agent.update(held, fn {mode, _} -> {mode, last} end)
+    Usage.cue(usage, %{topic: "stream:h"})
+    :sys.resume(usage)
+
+    # The call waits behind the queued cues, so their one read is done once it answers.
+    _ = :sys.get_state(usage)
+    assert stream_reads([]) == [last]
+  end
+
+  # F-860: taken, the cues bring nothing more, so a read that failed is brought again by a
+  # bounded timer, with no cue.
+  test "a stream read that failed is read again after again_after, with no cue" do
+    {:ok, held} = Agent.start_link(fn -> {:fail, []} end)
+    %{usage: usage} = start(["a"], stream: {TellingStream, {self(), held}}, again_after: 50)
+
+    Usage.cue(usage, %{topic: "stream:h"})
+    assert_receive {:stream_read, :failed}, TestHost.scaled(5_000)
+    assert_receive {:stream_read, []}, TestHost.scaled(5_000)
+  end
 end

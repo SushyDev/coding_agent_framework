@@ -90,7 +90,7 @@ defmodule CodingAgentFramework.Mains do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
 
   alias CodingAgentFramework.{
     Accounts,
@@ -133,7 +133,8 @@ defmodule CodingAgentFramework.Mains do
   `mcp:` (a function of a main session's name answering `{:ok, path}`, its MCP config, as
   `Delegates` takes it), `scheduler:` and `lease:` (the units a start asks for, default
   `%{"seat" => 1}`), `operator:` (a name no main session may take), `interval:` (ms between the
-  checkouts' reads, default 5 000), `clone_timeout:` (ms, default 600 000), `intake:` (the
+  checkouts' reads, default 5 000), `again_after:` (ms after a cue's settle a busy store
+  skipped until it settles again, default 5 000), `clone_timeout:` (ms, default 600 000), `intake:` (the
   host's `Intake`) and `intake_db:` (its file), through which the operator answers a main
   session's held permission request (`answer/5`), `inlet:` (the host's `Inlet`), through which
   the operator interrupts a main session's turn (`interrupt/3`), `press:` (the exit press's
@@ -489,6 +490,8 @@ defmodule CodingAgentFramework.Mains do
           name_room: Keyword.get(opts, :name_room),
           operator: Keyword.get(opts, :operator),
           interval: Keyword.get(opts, :interval, 5_000),
+          again: nil,
+          again_after: Keyword.get(opts, :again_after, 5_000),
           clone_timeout: Keyword.get(opts, :clone_timeout, 600_000),
           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
@@ -630,7 +633,19 @@ defmodule CodingAgentFramework.Mains do
   end
 
   @impl true
-  def handle_cast(:settle, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
+  # F-860 (`CueMerge.tla`): the settle reads the rows afresh, so it answers every cue queued
+  # before it.
+  def handle_cast(:settle, s) do
+    Queued.take({:"$gen_cast", :settle})
+    {:noreply, __MODULE__ |> Skip.tick(s, &settle/1) |> merged(:settle)}
+  end
+
+  # F-860: taken, the queued cues bring nothing more, so a check a busy store skipped arms its
+  # cue again after `again_after:` (`Queued.again/4`).
+  defp merged(%{busy: %{streak: n}} = s, cue) when n > 0,
+    do: %{s | again: Queued.again(:busy, s.again, {:"$gen_cast", cue}, s.again_after)}
+
+  defp merged(s, _cue), do: s
 
   @impl true
   def handle_call(request, from, state),

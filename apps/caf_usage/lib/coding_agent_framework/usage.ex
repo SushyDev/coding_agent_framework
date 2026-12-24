@@ -59,7 +59,7 @@ defmodule CodingAgentFramework.Usage do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Accounts, Reader, Store, Transcripts}
   alias CodingAgentFramework.Usage.{Limit, Reading, Room, Table}
 
@@ -74,6 +74,9 @@ defmodule CodingAgentFramework.Usage do
   @same_window 600
   # Seconds past a reading's time beyond which its reset is not believed: 7 days and 1 (F-455).
   @ahead 8 * 86_400
+
+  # F-860: ms after a cue's read that failed or was skipped until that cue comes again.
+  @again_after 5_000
 
   @doc """
   The account new work goes to (a start, a resume that must leave its account; F-181, decided
@@ -142,8 +145,10 @@ defmodule CodingAgentFramework.Usage do
   topics), `db:` (this instance's SQLite path), and optionally `stream:` (`{module, server}`: the
   host's `CodingAgentFramework.Stream` and its process, whose `rows/2` it reads at each of its
   cues), `transcripts_db:` (the SQLite path of the host's `Transcripts`, whose rows of an
-  account it reads at each of that account's cues), `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`) and `interval:` (ms between reads
-  of the files; without it, reads happen only on `read/2`).
+  account it reads at each of that account's cues), `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `interval:` (ms between reads
+  of the files; without it, reads happen only on `read/2`) and `again_after:` (ms after a cue's
+  read that failed or a busy store skipped until that cue comes again, #{@again_after} by
+  default).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -240,7 +245,10 @@ defmodule CodingAgentFramework.Usage do
         streamed: %{},
         # F-797: what each session's last status line said, by {account, session id}.
         told: %{},
-        lines: %{}
+        lines: %{},
+        # F-860: each cue's pending timer after a read that failed (`Queued.again/4`).
+        again: %{},
+        again_after: Keyword.get(opts, :again_after, @again_after)
       }
 
       {:ok, Map.merge(state, Reader.loop(opts))}
@@ -284,24 +292,43 @@ defmodule CodingAgentFramework.Usage do
   @impl true
   def handle_cast({:transcripts, _account}, %{transcripts: nil} = state), do: {:noreply, state}
 
-  def handle_cast({:transcripts, account}, state) do
+  # F-860 (`CueMerge.tla`): each cue's read is afresh, so it answers the copies of that same
+  # cue queued before it: one account's cues merge, and another account's stay queued. Taken,
+  # they bring nothing more, so a read that fails or is skipped arms that cue again.
+  def handle_cast({:transcripts, account} = cue, state) do
+    Queued.take({:"$gen_cast", cue})
+
     with true <- account in state.accounts.names,
          {:ok, %{rows: rows}} <- Transcripts.Table.rows(state.transcripts, state.host, account) do
-      {:noreply, Skip.tick(__MODULE__, state, &take_lines(&1, account, rows))}
+      {:noreply, __MODULE__ |> Skip.tick(state, &take_lines(&1, account, rows)) |> ran(cue)}
     else
-      _ -> {:noreply, state}
+      false -> {:noreply, state}
+      unread -> {:noreply, again(state, cue, unread)}
     end
   end
 
   def handle_cast(:stream, %{stream: nil} = state), do: {:noreply, state}
 
   def handle_cast(:stream, state) do
+    Queued.take({:"$gen_cast", :stream})
     {module, stream} = state.stream
 
     case module.rows(stream, timeout: 5_000) do
-      {:ok, %{rows: rows}} -> {:noreply, Skip.tick(__MODULE__, state, &take_stream(&1, rows))}
-      _ -> {:noreply, state}
+      {:ok, %{rows: rows}} ->
+        {:noreply, __MODULE__ |> Skip.tick(state, &take_stream(&1, rows)) |> ran(:stream)}
+
+      unread ->
+        {:noreply, again(state, :stream, unread)}
     end
+  end
+
+  # A read a busy store skipped is a read that failed.
+  defp ran(%{busy: %{streak: n}} = state, cue) when n > 0, do: again(state, cue, :busy)
+  defp ran(state, cue), do: again(state, cue, {:ok, :read})
+
+  defp again(state, cue, outcome) do
+    ref = Queued.again(outcome, state.again[cue], {:"$gen_cast", cue}, state.again_after)
+    %{state | again: Map.put(state.again, cue, ref)}
   end
 
   @impl true
