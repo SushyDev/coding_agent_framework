@@ -73,6 +73,37 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldNotice do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.RefusedStall do
+  @moduledoc false
+  # Plays `Mailbox` for a stall notice (F-860b): every call and cast goes to the real `Mailbox`
+  # but the first stall notice, which it answers refused and names to the test. A later one
+  # passes on.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, refused: false}}
+
+  @impl true
+  def handle_call(
+        {:notify, _, _, "stall:" <> _ = key, _, _, _, _, _},
+        _from,
+        %{refused: false} = s
+      ) do
+    send(s.test, {:refused, key})
+    {:reply, {:refused, :stand_in}, %{s | refused: true}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
   @moduledoc false
   # Plays a server (`Mailbox`, `Sessions`) for the idle pass (F-627): every call goes to the real
@@ -1850,6 +1881,25 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert at <= since + 60_000
     assert stalls(ctx) == []
     Agent.update(ctx.clock, &(&1 + 1_000))
+    assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
+  end
+
+  # F-860b: a stall notice that `Mailbox` refused at its bound is owed. The settle that tried it
+  # keeps `again_at`, so the next settle tells it, with no cue after the refusal.
+  test "a stall notice refused at its bound is told by the next wake, with no cue", ctx do
+    standin = start_supervised!({__MODULE__.RefusedStall, {ctx.mailbox, self()}})
+    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000, mailbox: standin])
+    {id, name, _u, _path} = open_turn(ctx)
+    %{session_id: sid} = Agents.get(ctx.agents, name)
+    shell!(ctx, sid)
+    hook!(ctx, sid)
+    stall_seen(ctx, id, :none)
+
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    assert %{again_at: again, wake: %{ref: ref}} = settle(ctx)
+    assert_receive {:refused, "stall:" <> _}, 5_000
+    assert is_integer(again) and is_integer(Process.read_timer(ref))
+    assert stalls(ctx) == []
     assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
   end
 

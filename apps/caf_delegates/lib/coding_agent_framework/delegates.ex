@@ -1402,7 +1402,7 @@ defmodule CodingAgentFramework.Delegates do
         if call[:act], do: Acts.answered(s.acts, call.act, answer)
         {reply, s} = answered(s, Table.get(s.db, id), answer)
         if from, do: GenServer.reply(from, reply)
-        tell_now(s)
+        answered_again(tell_now(s), id)
     end
   end
 
@@ -1412,30 +1412,42 @@ defmodule CodingAgentFramework.Delegates do
       # A finished delegate's ask for its next turn's seat (F-301).
       {%{seat: _, id: id}, pending} ->
         s = %{s | pending: pending}
-        seated(s, Table.get(s.db, id), answer)
+        answered_again(seated(s, Table.get(s.db, id), answer), id)
 
       {%{start: start, from: from, id: id}, pending} ->
         s = %{s | pending: pending}
         row = Table.get(s.db, id)
 
-        case answer do
-          {:ok, _lease} ->
-            Logger.info(
-              "Delegates: start #{id} (#{row.name}) has its lease; its call of Sessions goes"
-            )
-
-            # The call of Sessions starts now: its agent row is told from an earlier one by it.
-            write(s, row, called_at: s.clock.(), deadline: deadline(s, start.p))
-            {:noreply, s} = began(begin(s, Table.get(s.db, id), start, from), from)
-            tell_now(s)
-
-          {:refused, why} ->
-            {:noreply, s} = began(reply(answered(s, row, {:refused, {:lease, why}})), from)
-            tell_now(s)
-        end
+        answered_again(lease_answered(s, row, start, from, answer), id)
 
       {nil, _} ->
         s
+    end
+  end
+
+  # F-860b (`OneWake.tla`): a call's answer is written and announced on this part's own topic,
+  # which brings no settle here, and a row with a call under way has no time in the one wake.
+  # A row whose last call has ended keeps `again_at`, so the next settle walks it and keeps its
+  # times again. One put back under way (`begin/4`) waits for that call's answer.
+  defp answered_again(s, id) do
+    if Enum.any?(Map.values(s.pending), &(&1.id == id)), do: s, else: again(s)
+  end
+
+  defp lease_answered(s, row, start, from, answer) do
+    case answer do
+      {:ok, _lease} ->
+        Logger.info(
+          "Delegates: start #{row.id} (#{row.name}) has its lease; its call of Sessions goes"
+        )
+
+        # The call of Sessions starts now: its agent row is told from an earlier one by it.
+        write(s, row, called_at: s.clock.(), deadline: deadline(s, start.p))
+        {:noreply, s} = began(begin(s, Table.get(s.db, row.id), start, from), from)
+        tell_now(s)
+
+      {:refused, why} ->
+        {:noreply, s} = began(reply(answered(s, row, {:refused, {:lease, why}})), from)
+        tell_now(s)
     end
   end
 
@@ -2361,6 +2373,7 @@ defmodule CodingAgentFramework.Delegates do
     step = fn row, s ->
       {entry, s} = idle_step(s, Table.get(s.db, row.id), now)
       seen = if entry, do: Map.put(s.idle_seen, row.id, entry), else: s.idle_seen
+      s = if owed?(entry, now), do: %{s | untold: true}, else: s
       serve_fixes(walked(%{s | idle_seen: seen}, {:idle, row.id}))
     end
 
@@ -2369,6 +2382,11 @@ defmodule CodingAgentFramework.Delegates do
       {:busy, s} -> %{s | idle: Map.merge(s.idle, s.idle_seen)}
     end
   end
+
+  # F-860b: a bound passed whose notice was not taken is owed. The settle marks it `untold`, so
+  # its end keeps `again_at`: the row's time it walked is not served, and the next settle tells.
+  defp owed?(%{told: false, at: at}, now) when is_integer(at), do: at <= now
+  defp owed?(_entry, _now), do: false
 
   defp idle_step(s, %{status: "running"} = row, now),
     do: budgeted(s, row, " in the idle pass", &{idle_row(&1, row, now), &1})
@@ -4846,7 +4864,6 @@ defmodule CodingAgentFramework.Delegates do
   # A call's wall-clock deadline: Sessions' own timeout, the setup's and Sessions' slack.
   defp deadline(s, p), do: s.clock.() + @call + p.setup_timeout + @slack
 
-  # One wake at a cut-off call's deadline, when Settled may decide; not a poll.
   defp write(s, row, fields) do
     Table.update(s.db, row.id, fields)
     announce(s, row.id)
