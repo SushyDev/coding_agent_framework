@@ -11,9 +11,9 @@
 (* time. Two callers use one run id here, the second once the first's      *)
 (* wrapper is gone, so a mark left by the first meets the second's run.    *)
 (*                                                                         *)
-(* Models what this unit's code will be: the wrapper's `cancel` in         *)
-(* CodingAgentFramework.Runs, `Runs.Plug`'s cancel ask, and `Runs.Follow`, *)
-(* which reads the marks and holds the row. `CodingAgentFramework.Jobs`    *)
+(* Models the wrapper's `cancel` in CodingAgentFramework.Runs, the cancel  *)
+(* ask of `Runs.Plug`, and `Runs.Follow` (`cancel/3`, `job/4` and its read *)
+(* of the marks), which holds the row. `CodingAgentFramework.Jobs`         *)
 (* ends the job on its host: its own durable cancel is Job.tla's and is    *)
 (* one step here. RunFollow.tla holds the follow, its deadlines and its    *)
 (* reruns in full, and takes a cancel as one step that never fails.        *)
@@ -233,7 +233,8 @@ ReadEnd ==
     /\ row' = [row EXCEPT !.st = "ended"]
     /\ UNCHANGED <<w, taken, marks, mail, up, crashes, job, reruns, hand, fresh>>
 
-\* An ended row is dropped by its age, past any ask of its caller. Then its id is free again.
+\* An ended row gives its id up. In the code the next caller's first ask (`Runs.Follow.ask/2`)
+\* takes the row's place; here the row goes first, in a step of its own.
 Expire ==
     /\ up
     /\ row.st = "ended"
