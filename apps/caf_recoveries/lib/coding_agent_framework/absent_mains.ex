@@ -157,7 +157,8 @@ defmodule CodingAgentFramework.AbsentMains do
   defp check_now(s) do
     with :ok <- waited(s),
          {:ok, list} <- Watch.remedies(s.watch, :list) do
-      absent = absences(Sessions.Agents.rows(s.agents))
+      # F-860c: only stopped rows can be absences, read by the index.
+      absent = absences(Sessions.Agents.with_status(s.agents, ["stopped"]))
       resumed = for a <- absent, id = heal(s, list, a), is_integer(id), do: id
       present = %{targets: Enum.map(absent, & &1.name), states: Enum.map(absent, & &1.key)}
       Watch.pass(s.watch, {s.actor, @kind}, present)

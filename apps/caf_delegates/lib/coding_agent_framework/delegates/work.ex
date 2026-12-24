@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.Delegates.Work do
 
   # Refused, finished, failed or ended: no process of it may live once its agent row is free.
   defp of(work, row) do
-    latest = Enum.find(Table.latest(work.db, work.host), &(&1.name == row.name))
+    latest = Table.latest_of(work.db, work.host, row.name)
     agent = Agents.get(work.agents, row.name)
 
     if latest.id != row.id or Agents.free?(agent), do: :ended, else: :live

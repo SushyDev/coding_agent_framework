@@ -1209,7 +1209,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, p} <- Turn.check(s.projects, project, branch),
          name = Turn.name(p, branch),
          :ok <- fits(s, name),
-         old = Enum.find(Table.latest(s.db, s.host), &(&1.name == name)),
+         old = Table.latest_of(s.db, s.host, name),
          {:go, again} <- again(s, old, parent),
          # Move.tla's NoStartWhileDraining: no delegate starts under a parent a move drains.
          false <- Agents.moving?(Agents.get(s.agents, parent)) and {:refused, {:moving, parent}},
@@ -1273,7 +1273,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp handle_request({:waiting, name}, _from, s) do
     reply =
-      case Enum.find(Table.latest(s.db, s.host), &(&1.name == name)) do
+      case Table.latest_of(s.db, s.host, name) do
         %{status: "waiting", tell: parent} when is_binary(parent) -> {:ok, parent}
         _ -> {:refused, {:no_delegate, name}}
       end
@@ -1283,7 +1283,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp handle_request({:launch, name}, _from, s) do
     reply =
-      with %{} = row <- Enum.find(Table.latest(s.db, s.host), &(&1.name == name)),
+      with %{} = row <- Table.latest_of(s.db, s.host, name),
            %{project: project} <- agent(s, row),
            {:ok, p} <- Map.fetch(s.projects, project) |> known(project) do
         {:ok, launch(s, row, p, how(agent(s, row)))}
@@ -1296,7 +1296,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp handle_request({:go_on, name, text, key, resume?}, from, s) do
-    row = Enum.find(Table.latest(s.db, s.host), &(&1.name == name))
+    row = Table.latest_of(s.db, s.host, name)
     agent = row && agent(s, row)
 
     with %{} <- agent || {:refused, {:no_delegate, name}},
@@ -1586,7 +1586,7 @@ defmodule CodingAgentFramework.Delegates do
           do: {n, row}
 
     held =
-      for %{kind: "delegate", parent: ^parent, name: n} = agent <- Agents.rows(s.agents),
+      for %{name: n} = agent <- Agents.delegates_of(s.agents, parent),
           Agents.active?(agent),
           why = held_why(s, done[n], agent),
           why != nil,
@@ -2316,10 +2316,13 @@ defmodule CodingAgentFramework.Delegates do
   defp refusal(reason), do: to_string(reason)
 
   # The rows a settle walks, and the ids of those it no longer walks (`done?/2`). The agent rows
-  # are read once for all of them, not once per row.
+  # are read once for all of them, not once per row. F-860c: only the agents that have not
+  # ended are read; on a long-lived tree they are a few of many. A name with no row among them
+  # has ended (`:ended`), or has no agent row at all, which a reported or refused row's walk
+  # read as nothing to do: either is done.
   defp movable(s) do
-    agents = Map.new(Agents.rows(s.agents), &{&1.name, &1})
-    {done, rows} = Enum.split_with(open_rows(s), &done?(&1, agents[&1.name]))
+    agents = Map.new(Agents.live(s.agents), &{&1.name, &1})
+    {done, rows} = Enum.split_with(open_rows(s), &done?(&1, Map.get(agents, &1.name, :ended)))
     {rows, Enum.map(done, & &1.id)}
   end
 
@@ -2337,7 +2340,7 @@ defmodule CodingAgentFramework.Delegates do
   # long-lived tree they are most rows. Its status stays as it is, so the delegate list and the
   # cap (its agent row, ended) show it as before. `Team.tla`'s Walked.
   defp done?(row, agent) do
-    Agents.ended?(agent) and
+    (agent == :ended or Agents.ended?(agent)) and
       ((row.status in Table.reported() and row.report in ["taken", "unreported"]) or
          row.status == "refused")
   end
@@ -4280,7 +4283,7 @@ defmodule CodingAgentFramework.Delegates do
   # again where it acts, and each act's own part checks the process at its write: Stream's
   # `end_session`, `interrupt` and `answer` against its fold, Sessions' stop against Mailbox.
   defp child(s, parent, name) do
-    row = Enum.find(Table.latest(s.db, s.host), &(&1.name == name))
+    row = Table.latest_of(s.db, s.host, name)
     agent = row && agent(s, row)
     own? = agent != nil and agent.parent == parent and Agents.since?(agent, row.created_at)
 

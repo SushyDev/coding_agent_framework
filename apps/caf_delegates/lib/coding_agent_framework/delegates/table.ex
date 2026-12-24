@@ -75,7 +75,11 @@ defmodule CodingAgentFramework.Delegates.Table do
     taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER, start_id TEXT,
     place BLOB, version INTEGER NOT NULL DEFAULT 0)
   """
-  @schema "CREATE TABLE IF NOT EXISTS delegates #{@create};" <> Clock.schema()
+  # F-860c: each name's rows by id, so `latest/2` reads the index, not the table. An index
+  # changes no row: an earlier build that opens the file reads and writes as before, and SQLite
+  # keeps the index on its writes too. `rebuild/1` makes it again on the table it makes.
+  @index "CREATE INDEX IF NOT EXISTS delegates_name ON delegates (host, name, id)"
+  @schema "CREATE TABLE IF NOT EXISTS delegates #{@create}; #{@index};" <> Clock.schema()
   # Added after a file's table may have been made (`tell`, F-170; `effort`, F-200; the wait at
   # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437; `start_id`, F-593; the
   # feed clock's `version`, F-755, 0 on a row an earlier build wrote; `place`, F-834).
@@ -212,6 +216,7 @@ defmodule CodingAgentFramework.Delegates.Table do
 
         Store.query(db, "DROP TABLE delegates", [])
         Store.query(db, "ALTER TABLE delegates_f129 RENAME TO delegates", [])
+        Store.query(db, @index, [])
       end)
     end
 
@@ -311,7 +316,10 @@ defmodule CodingAgentFramework.Delegates.Table do
         host | statuses
       ])
 
-  @doc "Each name's latest row on the host, oldest first: the delegate each name is now."
+  @doc """
+  Each name's latest row on the host, oldest first: the delegate each name is now. The inner
+  read is on the index `delegates_name` alone (F-860c).
+  """
   @spec latest(db, String.t()) :: [map]
   def latest(db, host),
     do: select(db, "id IN (SELECT max(id) FROM delegates WHERE host = ?1 GROUP BY name)", [host])
