@@ -526,6 +526,9 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     plain = Path.join(c.dir, "plain")
     File.mkdir_p!(plain)
     agent(c, "app-plain", plain, "sp")
+    # Two running sessions with no directory: neither is in the other's (F-860d).
+    agent(c, "app-nowhere", nil, "sn")
+    agent(c, "app-nowhere-too", nil, "sn2")
 
     unit = &refusal(c, "app-unit", "s1", &1)
 
@@ -547,7 +550,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
        unit.(tool: "WebFetch", input: ~s({"url":"https://x"}))},
       {:shared_directory, "app-a", refusal(c, "app-a", "sa", [])},
       {:tracked, "app-tracked", refusal(c, "app-tracked", "st", [])},
-      {:not_git, "app-plain", refusal(c, "app-plain", "sp", [])}
+      {:not_git, "app-plain", refusal(c, "app-plain", "sp", [])},
+      {:no_worktree, "app-nowhere", refusal(c, "app-nowhere", "sn", [])}
     ]
 
     for {reason, agent, id} <- cases, reason != :not_git do
@@ -570,7 +574,7 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
 
     for {reason, _agent, id} <- cases, id in Map.keys(verdicts) do
       expected =
-        if reason in [:not_found, :ended, :shared_directory, :tracked, :not_git],
+        if reason in [:not_found, :ended, :shared_directory, :tracked, :not_git, :no_worktree],
           do: {:ok, "Bash(mix test)"},
           else: {:refused, reason}
 
