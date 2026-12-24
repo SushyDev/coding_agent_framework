@@ -4257,8 +4257,8 @@ defmodule CodingAgentFramework.Sessions do
   def rebuild_settings(agents, accounts, programs, waiter) do
     {rebuilt, skipped} =
       agents
-      |> Agents.rows()
-      |> Enum.reject(&(Agents.ended?(&1) or is_nil(&1.account)))
+      |> Agents.live()
+      |> Enum.reject(&is_nil(&1.account))
       |> Enum.reduce({[], []}, fn row, {rebuilt, skipped} ->
         case rebuild(accounts, programs, waiter, row) do
           {:ok, :absent} ->

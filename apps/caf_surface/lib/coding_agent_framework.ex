@@ -2655,7 +2655,8 @@ defmodule CodingAgentFramework do
 
   # The agents whose session runs Claude Code on a screen, so `/mcp reconnect` can be typed.
   defp live_interactive(agents) do
-    for row <- Sessions.Agents.rows(agents),
+    # F-860c: `active?/1` takes no ended row.
+    for row <- Sessions.Agents.live(agents),
         Sessions.Agents.active?(row),
         Sessions.Agents.running?(row),
         not Sessions.Agents.headless?(row),
