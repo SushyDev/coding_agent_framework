@@ -9,17 +9,21 @@ defmodule CodingAgentFramework.Cli.DeliveryLinesTest do
   use CodingAgentFramework.CliCase, async: true
 
   alias CodingAgentFramework.Example.Run
+  alias CodingAgentFramework.Mailbox
   alias CodingAgentFramework.MCP
 
   @moduletag cli: :record
 
   # Each turn's scenario is named by its last user text, `go <name>`. A text that a hook or the
   # framework adds to a turn names none, so it never picks a scenario.
+  # The first call runs 40 s: long enough on a loaded host for the launch row to settle and the
+  # `now` row to be stored while it runs.
   defp script do
     sleep = %{"command" => "sleep 8", "description" => "Wait eight seconds"}
+    long = %{"command" => "sleep 40", "description" => "Wait forty seconds"}
 
     %{
-      "lines" => [{:tool, "Bash", sleep}, {:text, "Ran."}],
+      "lines" => [{:tool, "Bash", long}, {:text, "Ran."}],
       "woke" => [{:text, "Woke."}],
       "slow" => [{:tool, "Bash", sleep}, {:text, "Slept."}],
       "done" => [{:text, "Done."}]
@@ -39,12 +43,23 @@ defmodule CodingAgentFramework.Cli.DeliveryLinesTest do
     answer_trust(ctx, ctx.main)
 
     # A `now` row while the turn's Bash call runs: it goes in that call's `PostToolUse` context.
+    # The take gives nothing while a row to the agent is in flight, so the launch's own row
+    # must have settled first; the first recording sent it before and got the waiter instead.
     seen!(ctx, ~s("name":"Bash"), "the first Bash call")
-    {:ok, _} = message(ctx, "Now text.", "now")
+    mailbox = Run.parts(ctx.run).mailbox
+    launch = settled!(ctx, mailbox)
+    record(ctx, "launch", inspect(launch))
+
+    {:ok, {:queued, now}} =
+      Mailbox.message(mailbox, "operator", ctx.main, "Now text.", mode: :now)
+
     # Two rows for the turn's end: the waiter takes both, one riding the other's mark.
     {:ok, _} = message(ctx, "Next one.", "next_turn")
     {:ok, _} = message(ctx, "Next two. go woke", "next_turn")
     shown!(ctx, "Woke.")
+    status = Mailbox.status(mailbox, now)
+    record(ctx, "now", inspect(status))
+    assert {:ok, %{status: "delivered", via: "tool_context"}} = status
 
     # A person's turn while the waiter is held: a row handed to it goes into the running turn.
     type!(ctx, ctx.main, "go slow")
@@ -92,6 +107,21 @@ defmodule CodingAgentFramework.Cli.DeliveryLinesTest do
       "SessionStart" => [%{"hooks" => [%{"type" => "command", "command" => start}]}],
       "PreToolUse" => [%{"matcher" => "Bash", "hooks" => pre}]
     }
+  end
+
+  # Waits, within the first call's 40 s, until no row to the main is still sending.
+  defp settled!(ctx, mailbox) do
+    await!(
+      ctx,
+      "the launch row settled while the first call runs",
+      fn ->
+        case Mailbox.open_to(mailbox, ctx.main, status: :sending) do
+          {:ok, []} -> {:ok, Mailbox.pending(mailbox, ctx.main)}
+          other -> {:not_yet, other}
+        end
+      end,
+      25_000
+    )
   end
 
   defp seen!(ctx, text, what) do
