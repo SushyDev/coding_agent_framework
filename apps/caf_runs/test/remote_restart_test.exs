@@ -595,6 +595,40 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert {:ok, :released} = await(released, scaled(30_000))
   end
 
+  # F-874, `RemoteRun.tla`'s `LateStands`: a `Scheduler` that reads its mailbox later than 5 s,
+  # held still (`:sys.suspend/1`) until the request is 6 s old. The run's one request keeps its
+  # place there and stands once it is read. Given up at 5 s, it would be read as nobody's, and
+  # the run's next request would start at the mailbox's end.
+  test "LateStands: a pool run's request read late stands in the queue, and is the one that runs",
+       c do
+    c = Map.put(c, :follow, false)
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    scheduler = part(c.tab, :scheduler)
+    :ok = :sys.suspend(scheduler)
+    {run, err} = wrapper(c, "toolu_l1", "--pool", ": suite; echo x >> #{marker}; echo ran")
+    {:ok, _call} = await(fn -> requesting(scheduler) end, scaled(30_000))
+    read_at = System.monotonic_time(:millisecond) + 6_000
+
+    late = fn ->
+      left = read_at - System.monotonic_time(:millisecond)
+      if left <= 0, do: {:ok, :late}, else: {:waiting, left}
+    end
+
+    assert {:ok, :late} = await(late, scaled(30_000))
+    :ok = :sys.resume(scheduler)
+
+    # No host beats yet, so a request that was read and stands is in the queue.
+    ids = for %{id: id} <- Scheduler.waits(scheduler, "fix-1").queued, do: id
+    assert ids == ["job:run-toolu_l1-1"], "queued: #{inspect(ids)}; said: #{File.read!(err)}"
+
+    beat(c)
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    assert File.read!(err) =~ "caf-run: started on a (job run-toolu_l1-1)\n"
+    assert File.read!(marker) == "x\n"
+    assert [_one] = granted(c, "job:run-toolu_l1-1")
+  end
+
   # F-825: the lease request answers unknown at every ask. The wrapper's wait is one clock over
   # all its asks (each ask again sends its first ask's time), so it ends 75 at that one wait,
   # with nothing run. The held `Scheduler` read none of the requests: they wait in its mailbox,

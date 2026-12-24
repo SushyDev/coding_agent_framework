@@ -154,6 +154,30 @@
 (* sends back on each ask again, so no ask restarts it (Break              *)
 (* `BoundRestarts`, weak fairness, fails `WrapperEnds`).                   *)
 (*                                                                         *)
+(* F-874: a Scheduler slow to read. The lease request is a call, and a call*)
+(* waits in the Scheduler's mailbox behind the messages sent before it     *)
+(* (`mail`: "sent", then "next", then "stands" once it is read and queued).*)
+(* Before F-874 the call had a bound of its own, 5 s, far under the run's  *)
+(* wait. While the mailbox was longer than that, each ask was given up     *)
+(* unread (`CallBound`) and the next went to the mailbox's end, so no      *)
+(* request of the run ever stood (Break `ShortCall`, fails `LateStands`).  *)
+(* The call's bound is now the run's own wait: the one request keeps its   *)
+(* place in the mailbox until it is read. That wait runs from the ask, not *)
+(* from the read: once it passed (`over`), a request read late is never    *)
+(* granted (`NoGrantPastWait`, Break `WaitFromRead`). A busy store still   *)
+(* answers unknown, but only to a request it read (`LeaseUnknown`). Only   *)
+(* RemoteRun_Late.cfg and its Breaks take it (`Delay <- WithLate`).        *)
+(* `WaitPasses` has no fairness: the wait may be longer than any delay, so *)
+(* `LateStands` is not met by the wait's end alone.                        *)
+(*                                                                         *)
+(* F-874: Jobs does not answer, before anything of the run was sent        *)
+(* (`JobsUnknown`). Nothing says how the run's end would come, since it has*)
+(* no job: its wrapper is told to ask again, as for an unknown lease.      *)
+(* Before F-874 it was told to follow the run's row, which nothing would   *)
+(* ever send, and Runs.Follow ended it at the kind's bound from its first  *)
+(* ask, `refused deadline`, under the run's own wait (Break                *)
+(* `FollowUnsent`, fails `RestartEndsNoWaiter`).                           *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -193,7 +217,12 @@ Breaks == {
     "LateCode",       \* an ask again after a lost answer exits with the end read late
     "UnknownRefuses", \* a run whose lease request answered unknown is refused (75), as before
                       \* F-825
-    "BoundRestarts"   \* each ask again restarts the wrapper's wait: weak fairness of RetryEnds
+    "BoundRestarts",  \* each ask again restarts the wrapper's wait: weak fairness of RetryEnds
+    "ShortCall",      \* the lease request's call is given up unread at a bound under the wait, as
+                      \* before F-874
+    "WaitFromRead",   \* the wait of a request read late runs from its read, not from its ask
+    "FollowUnsent"    \* a run with nothing sent, whose Jobs did not answer, is followed to the
+                      \* follow's deadline, as before F-874
 }
 
 ASSUME Break \in Breaks
@@ -221,6 +250,11 @@ WithLegacy == {1}
 \* WithUnknown in RemoteRun_Unknown.cfg and its Break.
 Unknowns == FALSE
 WithUnknown == TRUE
+
+\* Whether the lease request waits in the Scheduler's mailbox before it is read (F-874): FALSE
+\* here (it is read at once), WithLate in RemoteRun_Late.cfg and its Breaks.
+Delay == FALSE
+WithLate == TRUE
 
 Runs == 1..2
 \* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
@@ -260,17 +294,30 @@ VARIABLES
     starts, \* ghost: r -> how many of r's jobs were started under its first grant's path
     gone,   \* ghost: the waiting wrappers ended refused (75) before their own wait passed: by the
             \*      stop itself, the Scheduler's end (F-418) or an unknown lease (F-825)
-    twin    \* r -> the exit of a second caller's wrapper asking under r's id (F-745), "none"
+    twin,   \* r -> the exit of a second caller's wrapper asking under r's id (F-745), "none"
             \*      until it exits
+    mail,   \* r -> the queued run's lease request (F-874): "sent" (in the Scheduler's mailbox,
+            \*      behind others), "next" (the messages before it are read) or "stands" (read
+            \*      and queued); "none" when r waits for no lease, or without Delay
+    over    \* r -> r's own wait passed while its request was out (F-874)
 
 vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept,
-          job2, result, copy, old, starts, gone, twin>>
+          job2, result, copy, old, starts, gone, twin, mail, over>>
 
 \* The variables of the run's record (F-371).
 record == <<job2, result, copy>>
 
 \* The variables only a stop and the ask again change (F-414).
 again == <<old, gone>>
+
+\* Every step but F-874's own: an ask puts its request in the mailbox, and a run that no longer
+\* waits for its lease has none there.
+Mails ==
+    /\ mail' = [r \in Runs |->
+                  IF w'[r] # "queued" THEN "none"
+                  ELSE IF w[r] = "queued" THEN mail[r]
+                  ELSE IF Delay THEN "sent" ELSE "none"]
+    /\ UNCHANGED over
 
 -----------------------------------------------------------------------------
 
@@ -321,6 +368,8 @@ Init ==
     /\ starts = [r \in Runs |-> 0]
     /\ gone = {}
     /\ twin = [r \in Runs |-> "none"]
+    /\ mail = [r \in Runs |-> "none"]
+    /\ over = [r \in Runs |-> FALSE]
 
 \* The wrapper asks. Once the stop's drain ran (F-354) no drain would follow the run: nothing is
 \* asked, and the wrapper is told to ask again (F-414), or refused (75) under the Break. Else a
@@ -345,8 +394,10 @@ Ask(r) ==
               /\ UNCHANGED <<row, gone>>
     /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up, old, starts>>
 
-\* Placed, leased and started in one step: the row is the lease's holder, the call watches.
+\* Placed, leased and started in one step: the row is the lease's holder, the call watches. Only a
+\* request that stands is granted, and never once its caller's wait passed (F-874).
 Grant(r) ==
+    /\ Delay => mail[r] = "stands" /\ (~over[r] \/ Break = "WaitFromRead")
     /\ w[r] = "queued"
     /\ row[r] = "asked"
     /\ up
@@ -362,6 +413,7 @@ Grant(r) ==
 \* A queued ask ends at its wait: refused, nothing ran.
 Expire(r) ==
     /\ w[r] = "queued"
+    /\ Delay => over[r]
     /\ w' = [w EXCEPT ![r] = "done"]
     /\ out' = [out EXCEPT ![r] = "refused"]
     /\ row' = [row EXCEPT ![r] = "refused"]
@@ -653,11 +705,72 @@ SchedulerEnds(r) ==
 \* read by nobody (`old`): its holder is the refused row, so the Scheduler releases it.
 LeaseUnknown(r) ==
     /\ Unknowns
+    /\ Delay => mail[r] = "next"
     /\ stop = "run"
     /\ w[r] = "queued"
     /\ row[r] = "asked"
     /\ row' = [row EXCEPT ![r] = "refused"]
     /\ IF Break = "UnknownRefuses"
+         THEN /\ w' = [w EXCEPT ![r] = "done"]
+              /\ out' = [out EXCEPT ![r] = "refused"]
+              /\ gone' = gone \cup {r}
+         ELSE /\ w' = [w EXCEPT ![r] = "retry"]
+              /\ UNCHANGED <<out, gone>>
+    /\ \E h \in {old[r], "held"} : old' = [old EXCEPT ![r] = h]
+    /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up, stop, cut, kept, job2,
+                   result, copy, starts>>
+
+\* F-874. The Scheduler read the messages before r's request. A request that stays in the mailbox
+\* is reached (weak fairness); one asked anew starts at the mailbox's end.
+Reach(r) ==
+    /\ w[r] = "queued"
+    /\ mail[r] = "sent"
+    /\ mail' = [mail EXCEPT ![r] = "next"]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
+                   kept, job2, result, copy, old, starts, gone, twin, over>>
+
+\* The Scheduler reads r's request, its caller still waiting, and queues it: it stands. One read
+\* once its caller's wait passed holds nothing (Schedule.tla's LateHoldsNothing).
+Stand(r) ==
+    /\ w[r] = "queued"
+    /\ mail[r] = "next"
+    /\ ~over[r] \/ Break = "WaitFromRead"
+    /\ mail' = [mail EXCEPT ![r] = "stands"]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
+                   kept, job2, result, copy, old, starts, gone, twin, over>>
+
+\* The run's own wait passes, its request out: read or not.
+WaitPasses(r) ==
+    /\ Delay
+    /\ w[r] = "queued"
+    /\ ~over[r]
+    /\ over' = [over EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
+                   kept, job2, result, copy, old, starts, gone, twin, mail>>
+
+\* Before F-874 (ShortCall): the call's own bound passes with the request unread. The row is
+\* refused and the wrapper told to ask again; the request, read later, holds nothing.
+CallBound(r) ==
+    /\ Break = "ShortCall"
+    /\ w[r] = "queued"
+    /\ mail[r] = "sent"
+    /\ w' = [w EXCEPT ![r] = "retry"]
+    /\ row' = [row EXCEPT ![r] = "refused"]
+    /\ UNCHANGED <<out, job, code, wrote, sent, call, cancel, ends, lease, up, stop, cut, kept,
+                   job2, result, copy, old, starts, gone>>
+
+\* F-874. Jobs answers one call of the run unknown before its start: nothing was sent, and the end
+\* of the run's process leaves the row interrupted. Its wrapper is told to ask again. Under
+\* FollowUnsent the follow ends it refused before its own wait passed. The run calls Jobs before
+\* its lease request goes, or once it is granted (`old`: that grant is released with the row),
+\* never while the request waits, so Delay, which asks about that wait, leaves it out.
+JobsUnknown(r) ==
+    /\ Unknowns
+    /\ ~Delay
+    /\ w[r] = "queued"
+    /\ row[r] = "asked"
+    /\ row' = [row EXCEPT ![r] = "refused"]
+    /\ IF Break = "FollowUnsent"
          THEN /\ w' = [w EXCEPT ![r] = "done"]
               /\ out' = [out EXCEPT ![r] = "refused"]
               /\ gone' = gone \cup {r}
@@ -682,6 +795,7 @@ RetryEnds(r) ==
 \* (one lease) or released (started unleased). Under RetryRunning the rows are not read.
 Reask(r) ==
     /\ w[r] = "retry"
+    /\ ~over[r]
     /\ stop = "started" \/ (Unknowns /\ stop = "run")
     /\ job[r] = "none" \/ Break = "RetryRunning"
     /\ IF Break = "SameId" /\ old[r] # "none" /\ up
@@ -723,7 +837,7 @@ Reuse(r) ==
                       [] job[r] = "none" -> "refused"
                       [] OTHER -> "unknown"]
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
-                   kept, job2, result, copy, old, starts, gone>>
+                   kept, job2, result, copy, old, starts, gone, mail, over>>
 
 \* F-759: the wrapper's stream is cut before any line of it reached the wrapper, so it read no
 \* answer: it asks again under its id. The plug abandons the run's process, as at a cut.
@@ -745,13 +859,12 @@ AskAgain(r) ==
 
 \* The steps before F-354 keep the stop's variables, and those before F-371 the run's record;
 \* those before F-414 its own, and those before F-745 the second caller's.
-Kept(A) == A /\ UNCHANGED twin
+Kept(A) == A /\ UNCHANGED twin /\ Mails
 Same(A) == Kept(A) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED again
 Old(A) == Same(A) /\ UNCHANGED record /\ UNCHANGED starts
 
 Next ==
-    \/ /\ UNCHANGED twin
-       /\ \/ \E r \in Runs :
+    \/ /\ \/ \E r \in Runs :
                \/ Old(
                    \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
                    \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
@@ -762,10 +875,12 @@ Next ==
                    \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
                    \/ ReleaseLost(r)) /\ UNCHANGED starts
                \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r) \/ SchedulerEnds(r)
-               \/ LeaseUnknown(r)
+               \/ LeaseUnknown(r) \/ JobsUnknown(r) \/ CallBound(r)
           \/ Old(Go \/ Back)
           \/ Drain \/ Restart
-    \/ \E r \in Runs : Reuse(r)
+       /\ UNCHANGED twin
+       /\ Mails
+    \/ \E r \in Runs : Reuse(r) \/ Reach(r) \/ Stand(r) \/ WaitPasses(r)
 
 \* The steps fairness is stated over, one group each, so the check stays small: the host's own
 \* (the job ends, a killed group dies), the plug's (each ends the wrapper or nears its end, and
@@ -778,8 +893,9 @@ Second(r) == Same(Exit2(r) \/ Read2(r) \/ ReleaseLost(r)) /\ UNCHANGED starts
 
 \* F-825: the wrapper's wait is one clock over all its asks, so a told wrapper whose asks cycle
 \* still meets its end. Only where a lease may answer unknown: elsewhere the conjunct is never
-\* enabled, and the older configurations check as before.
-OneClock == Unknowns /\ Break # "BoundRestarts"
+\* enabled, and the older configurations check as before. Not with Delay, which asks what a run
+\* gets while its wait lasts.
+OneClock == Unknowns /\ ~Delay /\ Break # "BoundRestarts"
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -791,6 +907,8 @@ Spec ==
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
         /\ WF_vars(Kept(RetryEnds(r))) /\ WF_vars(Kept(ReleaseOld(r)))
         /\ SF_vars(Kept(RetryEnds(r)) /\ OneClock)
+        \* F-874: the mailbox moves on, and the store is not busy at every read.
+        /\ WF_vars(Reach(r)) /\ SF_vars(Stand(r))
 
 -----------------------------------------------------------------------------
 
@@ -817,6 +935,8 @@ TypeOK ==
     /\ starts \in [Runs -> 0..2]
     /\ gone \subseteq Runs
     /\ twin \in [Runs -> Outs]
+    /\ mail \in [Runs -> {"none", "sent", "next", "stands"}]
+    /\ over \in [Runs -> BOOLEAN]
 
 \* The jobs running on the host never pass its slots, a host away or not.
 HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
@@ -860,12 +980,16 @@ StopRefusesQueued == \A r \in Runs : out[r] = "unknown" => job[r] # "none"
 \* F-414: the stop ends no waiting wrapper: one queued, or asking in the gap, is told to ask
 \* again; it ends at its own deadline, or with what its ask again gives. Nor does the end of the
 \* Scheduler alone (F-418): a run it held queued is told to ask again too. Nor does an unknown
-\* answer to the lease request (F-825).
+\* answer to the lease request (F-825), or of Jobs before anything was sent (F-874).
 RestartEndsNoWaiter == gone = {}
 
 \* A run starts its job once: the ask again after a stop never starts a second (the rows are
 \* read, so a run whose job was sent is never asked again; its end is F-371's).
 NoSecondStart == \A r \in Runs : starts[r] <= 1
+
+\* F-874: a run whose own wait passed before its grant is never started: a request read late waits
+\* no longer than its caller does.
+NoGrantPastWait == \A r \in Runs : over[r] => w[r] # "running"
 
 \* The end read from the host is the row's end once, whoever read it.
 EndOnce == \A r \in Runs : ends[r] <= 1
@@ -882,6 +1006,11 @@ RunEndKept ==
 
 \* Every wrapper exits.
 WrapperEnds == \A r \in Runs : w[r] \in {"queued", "running", "retry", "again"} ~> w[r] = "done"
+
+\* F-874: a lease request in a slow Scheduler's mailbox comes to stand in its queue, unless the
+\* wrapper ends first. No fairness makes the wait pass, so a run that asks for ever, each request
+\* given up unread, fails it.
+LateStands == \A r \in Runs : mail[r] = "sent" ~> (mail[r] = "stands" \/ w[r] = "done")
 
 \* Every slot is freed, a host away, a cut or an interrupt included: once the job's end is read,
 \* or, for a lease lost to a second grant whose host never answers, at the lost bound (F-371).
