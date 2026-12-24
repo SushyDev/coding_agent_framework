@@ -1213,10 +1213,13 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       text: text,
       at: ms(e["timestamp"]),
       offset: base.offset,
-      message: mark(text),
-      messages: marks(text)
+      message: nil,
+      messages: []
     }
 
+    # The waiter's text is a notification, its marks the transport's; any other is typed (F-864).
+    marks = if notification(text), do: marks(text), else: typed_marks(text)
+    entry = %{entry | message: List.last(marks), messages: marks}
     Enum.take(queue ++ [entry], -@kept_open)
   end
 
@@ -1264,15 +1267,19 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     Map.merge(call, Map.put(ended, :ended_at, ended_at))
   end
 
-  defp prompt_entry(content, base) do
+  # A prompt's marks (F-864): a line typed into the session, by a person or by the framework's
+  # paste, counts them only when it ends with one (`typed_marks/1`); a text the framework
+  # wrapped (`:wrapped`, a notification's or a hook's) counts each, as `marks/1` does.
+  defp prompt_entry(content, base, rule \\ :typed) do
     texts = if is_binary(content), do: [content], else: block_texts(content)
     text = Enum.join(texts, "\n")
 
     images =
       if is_list(content), do: Enum.count(content, &match?(%{"type" => "image"}, &1)), else: 0
 
-    entry = %{kind: "prompt", text: text, images: images, message: mark(text)}
-    entry = Map.put(entry, :messages, marks(text))
+    marks = if rule == :wrapped, do: marks(text), else: typed_marks(text)
+    entry = %{kind: "prompt", text: text, images: images, message: List.last(marks)}
+    entry = Map.put(entry, :messages, marks)
     base |> Map.merge(entry) |> Map.merge(split(text, base.at))
   end
 
@@ -1357,8 +1364,6 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # The uuid of the message a delivered line carries, nil without one: its last mark, where
   # each transport puts the mark of the row it hands on (`Mailbox.Transport`); rows riding it
   # put theirs before it.
-  defp mark(text), do: List.last(marks(text))
-
   @mark ~r/\[delivery ([^\]\s]+)\]/
 
   @doc """
@@ -1375,6 +1380,28 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   """
   @spec marks(String.t()) :: [String.t()]
   def marks(text) when is_binary(text), do: for([_, uuid] <- Regex.scan(@mark, text), do: uuid)
+
+  # A mark at the end, once trimmed, or just inside the closing tag of a long paste (2.1.354,
+  # F-749).
+  @last_mark ~r/\[delivery [^\]\s]+\]\s*(?:<\/pasted_content id="[^"]*">\s*)?\z/
+
+  @doc """
+  The marks of a typed line, a user line or queued text the framework did not wrap (F-864):
+  `marks/1`'s when the text ends with a mark, else none. The typed transport puts the row's own
+  mark last, its riders' before it, and quotes each mark in the row's text, so a line it pasted
+  always ends with one. A person who quotes a mark mid-text names no delivery.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> Fold.typed_marks("Go. [delivery r1] [delivery u1]")
+      ["r1", "u1"]
+      iex> Fold.typed_marks("quoting [delivery u2] mid-text")
+      []
+      iex> Fold.typed_marks(~s(<pasted_content id="p">Go. [delivery u1]</pasted_content id="p">))
+      ["u1"]
+  """
+  @spec typed_marks(String.t()) :: [String.t()]
+  def typed_marks(text) when is_binary(text),
+    do: if(text =~ @last_mark, do: marks(text), else: [])
 
   # A line the framework handed in (F-858): one with a mark is a prompt with its text and its
   # marks, nil without one. The waiter's known shape, a Stop hook's block inside a task
@@ -1395,7 +1422,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
           Map.merge(base, Map.merge(entry, %{message: List.last(marks), messages: marks}))
 
         _ ->
-          prompt_entry(text, base)
+          prompt_entry(text, base, :wrapped)
       end
     else
       [] -> nil

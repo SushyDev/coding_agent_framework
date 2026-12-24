@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
   alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.WaiterStandIn
 
-  doctest Fold, only: [marks: 1]
+  doctest Fold, only: [marks: 1, typed_marks: 1]
 
   defp line(map), do: JSON.encode!(map) <> "\n"
 
@@ -266,6 +266,49 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
       text = "From d1 (report):\n\nIt said [quoted delivery x1].\n\n[delivery u1]"
       assert [%{messages: ["u1"]}] = prompts(waiter(text, :idle))
       assert Fold.marked_at(waiter(text, :busy), "[delivery x1]") == nil
+    end
+  end
+
+  # F-864: a line the framework did not wrap counts its marks only when it ends with one, since
+  # the typed transport always puts the row's own mark last. A person's words that quote a mark
+  # mid-text are theirs: a prompt with no message, shown as typed.
+  describe "a typed line that quotes a mark mid-text" do
+    @quoting "quoting [delivery u2] mid-text"
+
+    test "as a user line" do
+      assert [%{text: @quoting, typed: @quoting, message: nil, messages: []}] =
+               prompts(user(@quoting))
+
+      blocks = [%{type: "text", text: @quoting}, %{type: "image", source: %{}}]
+      assert [%{message: nil, messages: [], images: 1}] = prompts(user(blocks))
+    end
+
+    test "queued into a running turn" do
+      assert [%{message: nil, messages: []}] = prompts(queued(@quoting))
+      enqueue = line(%{type: "queue-operation", operation: "enqueue", content: @quoting})
+      assert %{queue: [%{message: nil, messages: []}]} = Fold.entries(enqueue, limit: 10)
+    end
+
+    test "inside a long paste, or after a paste's end" do
+      pasted = ~s|<pasted_content id="p1">#{@quoting}</pasted_content id="p1">|
+      assert [%{message: nil, messages: []}] = prompts(user(pasted))
+      after_paste = ~s|<pasted_content id="p1">Go. [delivery u1]</pasted_content id="p1"> ok|
+      assert [%{message: nil, messages: []}] = prompts(user(after_paste))
+    end
+
+    # The typed rule cannot tell a person's mark at the end from the transport's (finding 1).
+    test "a person's words that end with a mark still count" do
+      assert [%{message: "u2", messages: ["u2"]}] = prompts(user("see [delivery u2]"))
+      assert [%{message: "u2", messages: ["u2"]}] = prompts(user("see [delivery u2]\n\n "))
+    end
+
+    # The wrapped shapes keep their rule: the waiter's text quotes each mark of a row's own, so
+    # each mark it carries is the transport's, and the riders' come before the row's own.
+    test "the wrapped shapes count each mark" do
+      text = "From d1 (message): one\n\n[delivery u2]\n\nFrom d1 (message): two\n\n[delivery u1]"
+      assert [%{message: "u1", messages: ["u2", "u1"]}] = prompts(waiter(text, :idle))
+      hooked = hook("hook_additional_context", ["Go.\n\n[delivery u1]\n\nThen stop."])
+      assert [%{message: "u1", messages: ["u1"]}] = prompts(hooked)
     end
   end
 
