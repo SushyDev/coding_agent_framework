@@ -230,7 +230,10 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
       end
     end
 
-    opts = [widget_rules: {Fun, slow}, widget_bound: 100, widget_budget: 150]
+    # The second call starts only while the budget lasts, so what is left of it after the first
+    # call's bound grows with the host's load.
+    bounds = [widget_bound: scaled(100), widget_budget: scaled(200)]
+    opts = [widget_rules: {Fun, slow}] ++ bounds
     {:ok, %{entries: entries}} = read(ctx, opts)
 
     assert Enum.map(entries, & &1[:widget_problems]) == [
