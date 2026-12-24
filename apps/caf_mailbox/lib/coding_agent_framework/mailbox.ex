@@ -3441,12 +3441,16 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The text an agent reads of row `m`, framed with its sender by `frame/1` or the app's
   # `frame:` (F-170); a brief and a word to go on are the delegate's own prompt, as they are.
-  defp framed(_s, %{kind: kind} = m) when kind in ["brief", "resume"], do: {:ok, m.text}
+  # Every transport's text comes from here, so a mark the row's text quotes is quoted on every
+  # route (`Transport.Waiter.quoted/1`, F-858), and each bound is checked on that text.
+  defp framed(_s, %{kind: kind} = m) when kind in ["brief", "resume"],
+    do: {:ok, Transport.Waiter.quoted(m.text)}
 
   defp framed(s, m) do
     {from, kind} = sender_of(&Table.by_uuid(s.db, &1), m)
     account = with %{account: a} <- Agents.get(s.agents, from), do: a
-    row = %{from: from, kind: kind, to: m.to_agent, text: m.text, account: account, head: m.head}
+    text = Transport.Waiter.quoted(m.text)
+    row = %{from: from, kind: kind, to: m.to_agent, text: text, account: account, head: m.head}
 
     case s.frame.(row) do
       text when is_binary(text) and text != "" -> {:ok, text}

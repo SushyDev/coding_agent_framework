@@ -15,6 +15,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
   alias CodingAgentFramework.{Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.Table, as: Agents
+  alias CodingAgentFramework.Transcripts.Fold
 
   doctest Transport.ToolContext
 
@@ -141,6 +142,55 @@ defmodule CodingAgentFramework.MailboxNowTest do
     for opts <- [[mode: :later], [mode: nil], [mode: :now, kind: :notice]] do
       assert Mailbox.notify(ctx.mailbox, "main", "No.", opts) == {:refused, {:bad, :mode}}
     end
+  end
+
+  # F-858: Mailbox, Intake and the fold together. A `now` row goes in a running turn's tool call
+  # context. Once it is delivered, the line Claude Code writes for that context shows it in the
+  # conversation, once, in the turn it went into. The line is made by hand: its shape is not
+  # recorded yet.
+  test "a `now` message into a running turn is in the conversation once delivered", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Stop.", mode: :now)
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+    {hold, ref, context} = held_call(ctx, main, "t1")
+    Intake.written(ctx.intake, hold, ref)
+    assert {:ok, _} = until(ctx, one, &(&1.status == "delivered"))
+
+    call = %{type: "tool_use", id: "t1", name: "Bash", input: %{}}
+    done = %{type: "tool_result", tool_use_id: "t1", content: ""}
+
+    turn =
+      Enum.map_join(
+        [
+          %{type: "user", message: %{content: "Fix the build."}},
+          %{type: "assistant", message: %{id: "m1", content: [call]}},
+          %{
+            type: "attachment",
+            attachment: %{type: "hook_additional_context", content: [context]}
+          },
+          %{type: "user", message: %{content: [done]}},
+          %{
+            type: "assistant",
+            uuid: "r1",
+            message: %{
+              id: "m2",
+              stop_reason: "end_turn",
+              content: [%{type: "text", text: "Stopped."}]
+            }
+          }
+        ],
+        &(JSON.encode!(&1) <> "\n")
+      )
+
+    File.write!(main.transcript, turn, [:append])
+    entries = Fold.entries(File.read!(main.transcript), limit: 1_000).entries
+
+    assert [%{messages: [^uuid]} = shown] =
+             for(%{kind: "prompt", message: ^uuid} = e <- entries, do: e)
+
+    assert shown.text =~ "From d1 (message): Stop."
+    assert [%{marks: [^uuid], own: false, text: "Stopped."}] = Fold.turns(turn, &Fold.marks/1)
+    assert %{status: "delivered", via: "tool_context"} = Table.get(ctx.mtable, one)
   end
 
   # ToolContextTake takes every `now` row open to the session, in order, in one answer.

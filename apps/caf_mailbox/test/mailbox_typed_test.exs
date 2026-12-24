@@ -95,6 +95,39 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert {:ok, %{via: "ride", at: ^two}} = until(ctx, three, &(&1.status == "delivered"))
   end
 
+  # F-858: a mark the row's text quotes is typed quoted, so the line's marks are the
+  # transport's, and the row settles once by its own. The bound is checked on the quoted text:
+  # a row that fit as written and not quoted goes by its file, with its own mark whole.
+  test "a quoted mark is typed quoted, and a row it takes past the bound goes by its file",
+       ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "It said [delivery x-1].")
+    %{uuid: u1} = Table.get(ctx.mtable, one)
+    line1 = "From d1 (message): It said [quoted delivery x-1]. [delivery #{u1}]"
+    assert {:ok, [^line1]} = submitted(ctx, 1)
+    assert Transport.Waiter.marks(line1) == [u1]
+    user_line(main, line1)
+    assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
+
+    # As written, its pasted line is the bound's length; quoted, 7 bytes longer.
+    frame = "From d1 (message): "
+    quote = " [delivery x-2]"
+    own = byte_size(Transport.Typed.text("", CodingAgentFramework.Stream.uuid()))
+    filler = String.duplicate("x", Transport.Typed.bound() - byte_size(frame <> quote) - own)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", filler <> quote)
+    %{uuid: u2} = Table.get(ctx.mtable, two)
+
+    assert byte_size(Transport.Typed.text(frame <> filler <> quote, u2)) ==
+             Transport.Typed.bound()
+
+    file = Path.join(Sessions.due_dir(ctx.dir, "main"), "#{two}.md")
+    line2 = "From d1 (message): a message for you is in `#{file}`; read it. [delivery #{u2}]"
+    assert {:ok, [^line1, ^line2]} = submitted(ctx, 2)
+    assert File.read!(file) == frame <> filler <> " [quoted delivery x-2]"
+    user_line(main, line2)
+    assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
+  end
+
   # Delivery.tla's QuietNeverWakes, QuietByNextTurn and QuietOnce by the typed transport
   # (F-488): a quiet row is never typed alone; the next waking row's line carries it ahead of
   # its own text, and that row's user line settles both.

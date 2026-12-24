@@ -177,8 +177,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @kept_open_agents 50
   @kept_name 256
   # What a stored place holds, by number: raised with any change of its keys or of the folds in
-  # it, nested ones too, so a place an earlier build stored is read again from its mark.
-  @place_version 1
+  # it, nested ones too, or of which lines carry a mark, so a place an earlier build stored is
+  # read again from its mark. 2 (F-858): marks in a hook's text and queued texts count, so a
+  # place folded past one without them would leave its message unread.
+  @place_version 2
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -465,7 +467,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   # A framework row's mark, read as `Transport.Waiter.marks/1` reads it for `turns/2`.
-  defp delivery?(text) when is_binary(text), do: Regex.match?(~r/\[delivery [^\]\s]+\]/, text)
+  defp delivery?(text) when is_binary(text), do: marks(text) != []
   defp delivery?(_), do: false
 
   defp chain_answer(c) do
@@ -870,11 +872,19 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   one), `offset` the byte its line starts at (`at:` below plus its place), and `agent` the
   subagent whose file it is (nil for the session's own). By `kind`:
 
-  - `"prompt"`: `text`, `images` and `message`, the uuid of a delivered message's
-    `[delivery <uuid>]` mark (nil without one), and `typed` and `injected`, the text a person
+  - `"prompt"`: `text`, `images`, `messages`, the uuids of the `[delivery <uuid>]` marks it
+    carries in order (`marks/1`), and `message`, the last of them, the row its transport handed
+    on (nil without one). Also `typed` and `injected`, the text a person
     typed and a widget per block Claude Code wrote (`Intake.Injected.split/1`, F-449). A
     compact summary (its line's `isCompactSummary`) also has `widget`, a `compact.summary`
-    (`compact/2`), and nothing typed. A delivered message gets its `widget` from `join/2`;
+    (`compact/2`), and nothing typed. A delivered message gets its `widget` from `join/2`.
+    Every line the framework handed in with a mark is a prompt (F-858): a user line, a task
+    notification (the waiter's text into an ended turn), a `queued_command` (into a running
+    turn) and a hook's text (a tool call's context). The waiter's text shows as the message
+    alone, without its notification, its Stop hook's words and its marks. Such a text joins
+    the turn it went into: a line begins a turn only as `turns/2` reads it. A notification or
+    a hook's text with no mark stays as before. A mark an earlier entry of the same read holds
+    is left out of a later one, so a message shows once. A subagent's file names no message;
   - `"assistant"`: `text`, one text block of a reply;
   - `"tool_call"`: `id`, `name`, `input`, `result` (its text, at most 20,000 characters),
     `is_error`, `duration_ms`, `done`, and once done `ended_at`, its result's time (F-478). A
@@ -932,7 +942,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       agent: Keyword.get(opts, :agent),
       boundary: nil,
       undone: %{},
-      done: %{}
+      done: %{},
+      seen: MapSet.new()
     }
 
     acc = entry_lines(acc, bytes)
@@ -994,6 +1005,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp add_entries(acc, new) do
     Enum.reduce(new, acc, fn entry, acc ->
+      {entry, seen} = once(entry, acc.seen)
+      acc = %{acc | seen: seen}
       at = acc.count
       acc = %{acc | entries: [entry | acc.entries], count: at + 1}
       acc = if entry[:subtype] == "compact_boundary", do: %{acc | boundary: entry}, else: acc
@@ -1029,8 +1042,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       {:ok, %{"type" => "queue-operation"} = e} ->
         %{none | queue: queued(acc.queue, queue_operation(e), e, base)}
 
+      # A subagent's prompt is its parent's text, which may quote a mark: caf hands nothing to
+      # a subagent, so its file names no delivery (F-858).
       {:ok, %{"type" => type} = e} when type in ["user", "assistant", "attachment", "system"] ->
-        of_line(type, e, %{base | at: ms(e["timestamp"]), uuid: e["uuid"]}, none, acc)
+        got = of_line(type, e, %{base | at: ms(e["timestamp"]), uuid: e["uuid"]}, none, acc)
+        if acc.agent, do: %{got | new: Enum.map(got.new, &undelivered/1)}, else: got
 
       _ ->
         none
@@ -1045,8 +1061,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       {:results, results} ->
         Enum.reduce(results, none, &ended_call(&1, &2, base, acc))
 
+      # The waiter's text into an ended turn is a notification that carries its mark (F-858).
       :notice ->
-        %{none | new: [notice(content, base)]}
+        text = if is_binary(content), do: content, else: Enum.join(block_texts(content), "\n")
+        %{none | new: [delivered(text, base) || notice(content, base)]}
 
       :meta ->
         none
@@ -1055,7 +1073,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         entry = prompt_entry(content, base)
         widget = %{compact(entry.text, acc.boundary && acc.boundary.compact) | at: base.at}
         # The summary quotes earlier prompts, marks and all, so it names no delivery.
-        joined = %{message: nil, typed: "", injected: [], widget: widget}
+        joined = %{message: nil, messages: [], typed: "", injected: [], widget: widget}
         %{none | new: [Map.merge(entry, joined)]}
 
       :prompt ->
@@ -1072,8 +1090,17 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp of_line("attachment", %{"attachment" => %{"prompt" => p}}, base, none, _acc)
        when is_binary(p) do
     if notification(p),
-      do: %{none | new: [notice(p, base)]},
+      do: %{none | new: [delivered(p, base) || notice(p, base)]},
       else: %{none | new: [prompt_entry(p, base)]}
+  end
+
+  # A hook's text into the running turn: a `now` row in a tool call's context (F-458), by its
+  # mark (F-858). Other hooks write the same kinds, so a text with no mark has no entry.
+  defp of_line("attachment", %{"attachment" => %{"type" => "hook_" <> _} = a}, base, none, _acc) do
+    case hook_text(a["content"]) do
+      nil -> none
+      text -> if entry = delivered(text, base), do: %{none | new: [entry]}, else: none
+    end
   end
 
   defp of_line("assistant", %{"isApiErrorMessage" => true, "message" => m} = e, base, none, _acc)
@@ -1186,7 +1213,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       text: text,
       at: ms(e["timestamp"]),
       offset: base.offset,
-      message: mark(text)
+      message: mark(text),
+      messages: marks(text)
     }
 
     Enum.take(queue ++ [entry], -@kept_open)
@@ -1244,6 +1272,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       if is_list(content), do: Enum.count(content, &match?(%{"type" => "image"}, &1)), else: 0
 
     entry = %{kind: "prompt", text: text, images: images, message: mark(text)}
+    entry = Map.put(entry, :messages, marks(text))
     base |> Map.merge(entry) |> Map.merge(split(text, base.at))
   end
 
@@ -1325,14 +1354,70 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp numbered?(body, {[_, {at, len}, _], n}), do: binary_part(body, at, len) == "#{n}"
 
-  # The uuid of a delivered message's `[delivery <uuid>]` mark, nil without one. `Transport`
-  # puts the mark on the text's last line of its own, so a mark the body quotes is no mark.
-  defp mark(text) do
-    case Regex.run(~r/\n\n\[delivery ([^\]\s]+)\]\z/, text) do
-      [_, uuid] -> uuid
-      nil -> nil
+  # The uuid of the message a delivered line carries, nil without one: its last mark, where
+  # each transport puts the mark of the row it hands on (`Mailbox.Transport`); rows riding it
+  # put theirs before it.
+  defp mark(text), do: List.last(marks(text))
+
+  @mark ~r/\[delivery ([^\]\s]+)\]/
+
+  @doc """
+  The uuids of the `[delivery <uuid>]` marks in `text`, in order (F-858). `Mailbox` quotes each
+  mark a row's own text holds (`Transport.Waiter.quoted/1`), so the marks of a line it handed
+  in are its transport's: the row it hands on, and the rows riding it. A line written before
+  that change may still hold a quoted mark unquoted.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> Fold.marks("One.\\n\\n[delivery u2]\\n\\nTwo. [delivery u1]")
+      ["u2", "u1"]
+      iex> Fold.marks("It said [quoted delivery u3].")
+      []
+  """
+  @spec marks(String.t()) :: [String.t()]
+  def marks(text) when is_binary(text), do: for([_, uuid] <- Regex.scan(@mark, text), do: uuid)
+
+  # A line the framework handed in (F-858): one with a mark is a prompt with its text and its
+  # marks, nil without one. The waiter's known shape, a Stop hook's block inside a task
+  # notification (2.1.322, `Transport.Waiter`), shows the message alone: the wrapper and the
+  # marks come off. Any other shape shows as it is, so no message is lost to an unknown one.
+  defp delivered(text, base) do
+    with [_ | _] = marks <- marks(text) do
+      case Injected.split(text) do
+        %{
+          typed: "",
+          injected: [
+            %{kind: "injected.task_notification", data: %{summary: "Stop hook feedback"}},
+            %{kind: "injected.hook_feedback", data: %{hook: "Stop", text: inner}}
+          ]
+        } ->
+          shown = unmarked(inner)
+          entry = %{kind: "prompt", text: shown, images: 0, typed: shown, injected: []}
+          Map.merge(base, Map.merge(entry, %{message: List.last(marks), messages: marks}))
+
+        _ ->
+          prompt_entry(text, base)
+      end
+    else
+      [] -> nil
     end
   end
+
+  defp undelivered(%{kind: "prompt"} = e), do: %{e | message: nil, messages: []}
+  defp undelivered(e), do: e
+
+  # A message two lines of one read carry shows once (F-858): the later line keeps its entry,
+  # without the marks an earlier entry holds, and names no message whose mark that one holds.
+  defp once(%{kind: "prompt", messages: [_ | _] = marks} = e, seen) do
+    fresh = Enum.reject(marks, &MapSet.member?(seen, &1))
+    message = if e.message in fresh, do: e.message
+    {%{e | messages: fresh, message: message}, Enum.into(marks, seen)}
+  end
+
+  defp once(e, seen), do: {e, seen}
+
+  # The text without its marks, each with the blank line or the space a transport put before it.
+  defp unmarked(text),
+    do: ~r/(?:\n\n| )?\[delivery [^\]\s]+\]/ |> Regex.replace(text, "") |> String.trim()
 
   defp notice(content, base) do
     text = if is_binary(content), do: content, else: Enum.join(block_texts(content), "\n")
@@ -1395,12 +1480,17 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     end
   end
 
+  # A user line, or a text queued or handed into the running turn (F-858): a row the waiter or
+  # a tool call's context took in carries its mark there.
   defp marked?(line, mark) do
     case JSON.decode(line) do
-      {:ok, %{"type" => "user"} = e} -> Enum.any?(texts(e), &String.contains?(&1, mark))
+      {:ok, %{} = e} -> Enum.any?(texts(e), &String.contains?(&1, mark))
       _ -> false
     end
   end
+
+  # A compact summary quotes earlier prompts, marks and all: it carries no delivery (F-858).
+  defp texts(%{"isCompactSummary" => true}), do: []
 
   defp texts(%{"type" => "user", "message" => %{"content" => c}}) when is_binary(c), do: [c]
 
@@ -1410,7 +1500,18 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp texts(%{"type" => "attachment", "attachment" => %{"prompt" => p}}) when is_binary(p),
     do: [p]
 
+  defp texts(%{"type" => "attachment", "attachment" => %{"type" => "hook_" <> _} = a}),
+    do: List.wrap(hook_text(a["content"]))
+
   defp texts(_), do: []
+
+  # A hook attachment's `content`: a string, or a list of strings (F-858).
+  defp hook_text(c) when is_binary(c), do: c
+
+  defp hook_text([_ | _] = c),
+    do: if(Enum.all?(c, &is_binary/1), do: Enum.join(c, "\n"), else: nil)
+
+  defp hook_text(_), do: nil
 
   # `agent` is nil for the main file, or the subagent whose own file the bytes are.
   defp lines(fold, rest, agent \\ nil) do

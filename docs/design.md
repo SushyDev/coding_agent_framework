@@ -1196,7 +1196,10 @@ first match wins:
 
 No shape is `operator` by default. Which row a `start` or `message` delivered is read from
 `messages.kind` (brief, resume, msg, reply, notice, answer), never copied: `message_kind` is a
-group key of `TurnCosts.read/2` and the `cost` tool.
+group key of `TurnCosts.read/2` and the `cost` tool. A `cause_id` is the line's first mark, a
+riding row's when rows ride (F-638); a conversation entry's `message` is the last, the row
+handed on, and its `messages` all of them (`conversation/3`, F-858). A `[quoted delivery
+<uuid>]`, as `Mailbox` writes a mark a row's own text holds, is no mark.
 
 ### Extensions
 
@@ -1882,7 +1885,9 @@ start of the same name waits for the old holder and keeper to end within `restar
 waits for the old `Registry`. `home_kind/1` takes no lock. F-260 added `conversation/3`: an agent's
 conversation as entries (`prompt`, `assistant`, `tool_call`, `notice`, `interrupt`, `system`),
 each read by the fold's own rules (`Transcripts.Fold.entries/2`), a delivered message's entry
-with its row's uuid, an opaque cursor for what came since, and the rows still queued for the
+with its row's uuid (F-858: every line caf handed in with a mark is a `prompt` entry, whatever
+transport wrote it; `messages` has all its marks in order, the rows riding it and then the row
+handed on, and `message` is the last of them), an opaque cursor for what came since, and the rows still queued for the
 agent. The read runs in the host's `Transcripts` (`Transcripts.conversation/3`), through that
 host's shell, at most `limit` entries and `max_bytes` per file, so no call reads a whole
 transcript again; a cursor whose bytes changed, or of another file, starts that file again
@@ -5418,7 +5423,11 @@ stderr and exits 2, and Claude Code starts a turn with it, even when the session
 anything else, a failed post included, exits 0. Each turn's end starts the next waiter, and
 the last turn's waiter still waits while a person's typed input runs a turn. The text carries the
 row's uuid on a last line of its own (`[delivery <uuid>]`), which the transcript keeps, so
-the settle finds that row's lines and never a look-alike (F-125's new-4). Claude Code
+the settle finds that row's lines and never a look-alike (F-125's new-4). A row riding it has
+its own mark after its own part, so the carrier's comes last; a mark the row's own text holds
+goes as `[quoted delivery <uuid>]` ("Delivery", F-858). The conversation shows the line as one
+`prompt` entry of the message alone, without the notification and the Stop hook's words, its
+`messages` every mark and its `message` the last (F-858). Claude Code
 2.1.322 queues the text: within about a second a `queue-operation` line `enqueue` holds it;
 then an idle session takes it with a `dequeue` and a user line (`Stop hook blocking error
 from command "Stop": <text>`, inside a `task-notification` and a `system-reminder`), and a
@@ -6108,6 +6117,12 @@ changed (R6).
   17.6 s before; after, calls answered in 8 to 151 ms and a resume's launch in 332 to 395 ms
   (`Delivery.tla`'s `Read`, `Apply`, `CallInBound`, `Break_Delivery_ReadInMailbox`,
   `Break_Delivery_StaleEvidence`).
+- **A mark is only the transport's** (F-858). Every transport's text, a brief's and a resume's
+  word to go on included, comes from one framing of the row, which writes each `[delivery ` in
+  the row's own text as `[quoted delivery `. So a report that quotes a message's mark never
+  settles that message, and the conversation never shows the report as it. The stored row
+  keeps its text as written, which the panel and `look` show, and each bound is checked on the
+  framed text. Lines written before F-858 keep their quoted marks unframed.
 - **Into an ended turn only, to the current process only.** The turn state is `Sessions`'
   function for the target's kind; the process is the agent row's. The waiter's row is the one
   exception: Claude Code queues a waiter's answer and takes it into a person's turn still
