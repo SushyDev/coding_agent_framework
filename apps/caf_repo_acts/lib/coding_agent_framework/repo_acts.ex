@@ -41,7 +41,8 @@ defmodule CodingAgentFramework.RepoActs do
   it is refused `{:not_reserved, name}`, or `{:reserved_by, other, key}` for another caller's
   number. A path in the checkout outside the folder is refused `{:outside_folder, path}`, and
   a folder outside the checkout `{:unchecked_folder, path}`, as the check cannot tell where its
-  files land. A refused land runs nothing. A holder may land its number past its deadline, as
+  files land. A listing of 16 MiB or more is refused `{:listing_too_long, command}` (F-867). A
+  refused land runs nothing. A holder may land its number past its deadline, as
   no one else is ever handed it.
 
   **A land that passes** (F-804, `Mark`, `Push`, `Record`) first marks the rows of the files new
@@ -80,6 +81,8 @@ defmodule CodingAgentFramework.RepoActs do
   @line_max 500
   # The most output kept of a command: its tail, which holds the last line.
   @output_max 65_536
+  # The most output read of a git listing, whose every name counts (F-867).
+  @listing_max 16_777_216
   # Every git runs with no hook of the repo's.
   @no_hooks ["-c", "core.hooksPath=/dev/null"]
 
@@ -289,7 +292,7 @@ defmodule CodingAgentFramework.RepoActs do
              :ok <- numbered?(folder, prefix),
              :ok <- clean(s),
              {:ok, listed} <-
-               git(s, ["ls-tree", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
+               listing(s, ["ls-tree", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
           reserve(s, caller, folder, prefix, highest(listed, prefix))
         end
 
@@ -387,7 +390,7 @@ defmodule CodingAgentFramework.RepoActs do
   # file and its holder's last land act.
   defp candidates(s, folder, rows) do
     with {:ok, listed} <-
-           git(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
+           listing(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
       at_origin = String.split(listed, <<0>>, trim: true)
 
       rows
@@ -527,7 +530,7 @@ defmodule CodingAgentFramework.RepoActs do
   # first: each file new at origin that holds its caller's own number not yet landed.
   defp own_numbers(s, caller, %{lands: folder} = act, args) when is_binary(folder) do
     with {:ok, listed} <-
-           git(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]),
+           listing(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]),
          {:ok, files} <- writes(s, folder, act, args),
          at_origin = String.split(listed, <<0>>, trim: true),
          {:ok, marks} <- checked(files, &own_number(s, caller, folder, at_origin, &1)) do
@@ -673,8 +676,8 @@ defmodule CodingAgentFramework.RepoActs do
       dir
     ]
 
-    with {:ok, new} <- git(s, env, untracked),
-         {:ok, edited} <- git(s, env, tracked) do
+    with {:ok, new} <- listing(s, env, untracked),
+         {:ok, edited} <- listing(s, env, tracked) do
       (String.split(new, <<0>>, trim: true) ++ String.split(edited, <<0>>, trim: true))
       |> Enum.uniq()
       |> Enum.map(&{&1, Path.join(checkout, &1)})
@@ -733,10 +736,24 @@ defmodule CodingAgentFramework.RepoActs do
   # reaches it.
   defp git(s, args), do: git(s, Shell.git_env(), args)
 
-  defp git(s, env, args) do
+  # A listing read whole. The shell keeps the tail of an output past its bound, and a name lost
+  # there reads as a file not at origin, so an output that reached the bound is no listing.
+  defp listing(s, args), do: listing(s, Shell.git_env(), args)
+
+  defp listing(s, env, args) do
+    case git(s, env, args, max_output: @listing_max) do
+      {:ok, out} when byte_size(out) >= @listing_max ->
+        {:refused, {:listing_too_long, hd(args)}}
+
+      other ->
+        other
+    end
+  end
+
+  defp git(s, env, args, opts \\ []) do
     words = env ++ [s.paths.git | @no_hooks] ++ ["-C", s.repo.path | args]
 
-    case Shell.run(s.host, s.paths.env, words, run_opts(s)) do
+    case Shell.run(s.host, s.paths.env, words, Keyword.merge(run_opts(s), opts)) do
       {:ok, %{status: 0, output: out}} ->
         {:ok, out}
 
