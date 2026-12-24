@@ -177,6 +177,49 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     assert running == for(r <- Table.latest(table, "test"), r.status == "running", do: r.id)
   end
 
+  # Each settle reads every name's latest row twice, ended ones too, and drops nearly all of
+  # them (`Table.latest/2`, then `done?/2`). Beside it, a read of the rows that can still move:
+  # not settled, or of an agent that has not ended.
+  test "every name's latest row beside the rows that can still move", ctx do
+    {:ok, table} = Table.open(Path.join(ctx.dir, "caf.db"))
+    text = String.duplicate("A line of the report. ", 200)
+    place = Fold.place_binary(Fold.place("[delivery u]"))
+    live = for n <- 1..40, do: "l-#{n}"
+
+    for {name, status} <-
+          Enum.map(1..@ended, &{"e-#{&1}", "ended"}) ++ Enum.map(live, &{&1, "live"}) do
+      delegate(table, name, status)
+      %{id: id} = Table.latest_of(table, "test", name)
+      Table.update(table, id, text: text, place: place)
+    end
+
+    %{load: load, cores: cores} = read_load!()
+
+    IO.puts(
+      "\nF-877: #{@ended} ended and #{length(live)} live rows, load #{load} on #{cores} cores"
+    )
+
+    where = fn marks ->
+      "id IN (SELECT max(id) FROM delegates WHERE host = ?1 GROUP BY name) AND (name IN " <>
+        "(#{marks}) OR status IN ('starting', 'resuming', 'going_on', 'running') OR (status IN " <>
+        "('finished', 'failed') AND report NOT IN ('taken', 'unreported'))) ORDER BY id"
+    end
+
+    all = table |> Table.latest("test") |> hd() |> Map.keys()
+    moving = where.(Store.marks(length(live), 2))
+    open = fn -> Store.select(table, "delegates", all, moving, ["test" | live]) end
+    assert length(open.()) == length(live)
+    assert length(Table.latest(table, "test")) == @ended + length(live)
+
+    for {what, read} <- [{"latest/2", fn -> Table.latest(table, "test") end}, {"open only", open}] do
+      times = for _ <- 1..20, do: read |> :timer.tc() |> elem(0)
+
+      IO.puts(
+        "  #{what}: median #{Enum.at(Enum.sort(times), 10)} us, worst #{Enum.max(times)} us"
+      )
+    end
+  end
+
   # `Delegates` folds a running row's transcript from its brief to its end, in its own process,
   # each time the transcript moved: once for the report's turn and once for its later turns.
   test "the folds of one moved row, by the size of its transcript after its brief" do
