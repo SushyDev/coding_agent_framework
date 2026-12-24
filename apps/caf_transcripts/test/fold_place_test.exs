@@ -143,13 +143,24 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     end)
   end
 
-  # Delegates' rule over the whole text (`interactive_turns/3`): a turn of its own told is
-  # closed, past the first, not the report's turn, and not the chain's progress.
+  # The rule over the whole text: a turn of its own told is closed and after the report's turn.
+  # A turn is known by its index, not by its reply's uuid: two turns may end with a line of one
+  # uuid (F-887).
   defp told_whole(turn, i, chain) do
-    progress = for %{uuid: u} when is_binary(u) <- chain.progress, do: u
+    turn.closed and turn.own and i > 0 and chain.at != nil and i > chain.at and
+      is_binary(turn.uuid)
+  end
 
-    turn.closed and turn.own and i > 0 and i != chain.at and is_binary(turn.uuid) and
-      turn.uuid not in progress
+  # Why a turn before the report's is never told: it is the chain's progress (F-834's new-3).
+  # The uuids are counted, so a line that ends two of these turns has to be there twice.
+  defp not_progress(turns, chain) do
+    before =
+      for {t, i} <- Enum.with_index(turns),
+          t.closed and (i == 0 or t.own) and (chain.at == nil or i < chain.at),
+          is_binary(t.uuid),
+          do: t.uuid
+
+    before -- Enum.map(chain.progress, & &1.uuid)
   end
 
   defp told_place(turn, at),
@@ -193,9 +204,36 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
         do: assert(place.at == chain.at),
         else: assert(chain.at in [nil, length(turns) - 1])
 
+      assert not_progress(turns, chain) == []
+
       # A turn's class at its close is its class in the whole text.
       for {{t, at}, w} <- Enum.zip(closed, turns),
           do: assert(told_place(t, at) == told_whole(w, t.i, chain), inspect({t, at, chain}))
+    end
+  end
+
+  # F-887: found by the property with `--seed 664048`, and cut to its fewest lines.
+  test "a turn after the report is told, though its reply repeats a progress turn's line" do
+    bg = assistant("m1", "r1", nil, [call("tu1", "Bash", %{run_in_background: true})])
+    reply = assistant("m1", "r2", "end_turn", [text("Done.")])
+    wake = user(notice("T1", "tu1"))
+    lines = [brief(), bg, reply, wake, wake, reply, user("go on")]
+    whole = IO.iodata_to_binary(lines)
+
+    # The brief's turn ended with the command open: progress. The first notice's turn is the
+    # report's, with no reply. The second's is a turn of its own after it.
+    {:ok, chain} = Fold.reply_to(whole, @mark)
+    assert %{at: 1, reply: nil, progress: [%{uuid: "r2"}]} = chain
+    turns = Fold.turns(whole, &marks/1)
+    assert not_progress(turns, chain) == []
+
+    for cut <- 0..(length(lines) - 1) do
+      {%{at: 1}, closed} = fold(chunks(lines, [cut]), true)
+      told = for {t, at} <- closed, do: told_place(t, at)
+      assert told == [false, false, true]
+
+      assert told ==
+               for({w, i} <- Enum.with_index(Enum.drop(turns, -1)), do: told_whole(w, i, chain))
     end
   end
 
