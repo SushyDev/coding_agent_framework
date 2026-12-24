@@ -70,6 +70,14 @@ defmodule CodingAgentFramework.Jobs.Table do
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_live_key ON jobs(key)
     WHERE key IS NOT NULL AND state IN ('asked', 'starting', 'running');
   """
+  # The two reads of `Jobs`' start (F-868): the first reads no ended row, and the second reads
+  # its index alone: `state` is in it because SQLite checks it again for each entry.
+  @start_reads """
+  CREATE INDEX IF NOT EXISTS jobs_cut ON jobs(state)
+    WHERE late IS NULL AND state IN ('asked', 'starting', 'running');
+  CREATE INDEX IF NOT EXISTS jobs_ended_worktree ON jobs(worktree, state)
+    WHERE worktree IS NOT NULL AND state IN ('exited', 'timedout');
+  """
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, host TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
@@ -104,7 +112,11 @@ defmodule CodingAgentFramework.Jobs.Table do
   @doc "Opens (and creates) the file at `path`, with the table and `run_history` (F-369)."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path),
-    do: Store.open(path, @schema <> History.schema(), added: [jobs: @added], then: @live_key)
+    do:
+      Store.open(path, @schema <> History.schema(),
+        added: [jobs: @added],
+        then: @live_key <> @start_reads
+      )
 
   @doc "The row of `id`, or nil."
   @spec get(db, String.t()) :: map | nil
@@ -113,6 +125,49 @@ defmodule CodingAgentFramework.Jobs.Table do
   @doc "Every row."
   @spec all(db) :: [map]
   def all(db), do: Store.select(db, "jobs", @columns, "1 = 1", [])
+
+  @doc """
+  The rows a restart cut: `asked`, `starting` or `running`, and not `late` yet, in the order
+  they were last written (F-868). `Jobs` reads them once, at its start, and marks each.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "cut.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", state: "running"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, Map.merge(row, %{id: "j2", late: "owed"}))
+      iex> Table.put(db, %{row | id: "j3", state: "exited"})
+      iex> Enum.map(Table.cut(db), & &1.id)
+      ["j1"]
+  """
+  @spec cut(db) :: [map]
+  def cut(db) do
+    where = "late IS NULL AND state IN ('asked', 'starting', 'running') ORDER BY rowid"
+    Store.select(db, "jobs", @columns, where, [])
+  end
+
+  @doc """
+  The worktrees of the rows `exited` or `timedout`, each once (F-868). A fetch starts once such
+  an end is written, so only these can hold the temporary folder of a fetch a restart cut.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "ended.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", worktree: "/w", state: "exited"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | id: "j2", state: "timedout"})
+      iex> Table.put(db, %{row | id: "j3", worktree: "/v", state: "running"})
+      iex> Table.ended_worktrees(db)
+      ["/w"]
+  """
+  @spec ended_worktrees(db) :: [String.t()]
+  def ended_worktrees(db) do
+    sql =
+      "SELECT DISTINCT worktree FROM jobs " <>
+        "WHERE worktree IS NOT NULL AND state IN ('exited', 'timedout')"
+
+    for [worktree] <- Store.query(db, sql, []), do: worktree
+  end
 
   @doc """
   The rows of run `run` (F-371): each job that names it, and the job whose id it is when that

@@ -1637,20 +1637,17 @@ defmodule CodingAgentFramework.Jobs do
       # Nothing of an `asked` row reached the host: it is interrupted, handed on once, never run.
       # The rows are read here and written after the start (`mark/1`, F-810), so a busy store
       # fails no start.
-      rows = Table.all(db)
-
       marks =
-        for %{state: state, late: nil} = row <- rows, state in ~w(asked starting running) do
-          if state == "asked",
+        for row <- Table.cut(db) do
+          if row.state == "asked",
             do: %{row | state: "interrupted", late: "owed"},
             else: %{row | late: "owed"}
         end
 
       # A fetch starts once a job's end is written, so only such a row's worktree can hold the
-      # temporary folder of a fetch the restart cut.
-      for %{state: state, worktree: wt} <- rows,
-          state in ~w(exited timedout) and is_binary(wt),
-          do: Copies.sweep_fetch(wt)
+      # temporary folder of a fetch the restart cut. The sweep ends before `init` does, so
+      # before the first fetch can start: beside one, it could remove that fetch's live folder.
+      Enum.each(Table.ended_worktrees(db), &Copies.sweep_fetch/1)
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
       s = Map.put(s, :marks, marks)

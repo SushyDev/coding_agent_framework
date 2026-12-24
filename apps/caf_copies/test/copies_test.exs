@@ -944,6 +944,18 @@ defmodule CodingAgentFramework.CopiesTest do
     File.write!(Path.join(c.wt, ".caf-fetch-7/lib/y.txt"), "y\n")
   end
 
+  test "the sweep answers the fetch folders it removed, and none for a missing worktree", c do
+    fetch_folder(c)
+    File.mkdir_p!(Path.join(c.wt, ".caf-fetch-x"))
+    File.write!(Path.join(c.wt, "é.txt"), "")
+    before = File.ls!(c.wt)
+
+    assert Copies.sweep_fetch(c.wt) == [".caf-fetch-7"]
+    assert Enum.sort(File.ls!(c.wt)) == Enum.sort(before -- [".caf-fetch-7"])
+    assert Copies.sweep_fetch(c.wt) == []
+    assert Copies.sweep_fetch(Path.join(c.dir, "no-such-worktree")) == []
+  end
+
   test "a sync never sends a fetch's temporary folder", c do
     fetch_folder(c)
     synced(c, c.remote, "r1")
