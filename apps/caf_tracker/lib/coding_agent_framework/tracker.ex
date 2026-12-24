@@ -43,6 +43,9 @@ defmodule CodingAgentFramework.Tracker do
 
   @second 1_000
   @timeout 5_000
+  # A first read slower than this is worth a line: the start of every part after the
+  # `Tracker` waits on it (F-856).
+  @slow_read 1_000
 
   @doc """
   Starts a `Tracker`. Options: `sources:` (a list of `{module, opts}`), and optionally
@@ -53,7 +56,9 @@ defmodule CodingAgentFramework.Tracker do
   file's base name, whose `flag` takes whole seconds, so a background command of one names
   its end (`Tree.agents/2`; a call's own `timeout` always does), and
   `name:`, a `GenServer` name the caller gives so an app finds it (a `:via` of the instance's
-  own registry; never a global one).
+  own registry; never a global one), and `slow_read:` (ms, default #{@slow_read}): a source
+  whose first read at the start takes longer is logged, with its topic, the ms its read and its
+  fold took, and its rows (F-856).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -170,11 +175,12 @@ defmodule CodingAgentFramework.Tracker do
       open_work: Keyword.get(opts, :open_work, []),
       last: %{},
       held: %{},
-      armed: MapSet.new()
+      armed: MapSet.new(),
+      slow_read: Keyword.get(opts, :slow_read, @slow_read)
     }
 
     state = Enum.reduce(Keyword.get(opts, :sources, []), state, &add_source/2)
-    {:ok, Enum.reduce(Map.keys(state.sources), state, &reload(&2, &1, :all))}
+    {:ok, Enum.reduce(Map.keys(state.sources), state, &reload(&2, &1, :all, :first))}
   end
 
   # A source that cannot open is still shown, with its problem, rather than stopping the boot.
@@ -260,12 +266,15 @@ defmodule CodingAgentFramework.Tracker do
     reload(state, topic, ids)
   end
 
-  defp reload(state, topic, ids) do
+  defp reload(state, topic, ids, at \\ :later) do
     case state.sources do
       %{^topic => {module, source}} ->
+        began = now_us()
         outcome = safe(fn -> module.read(source, ids) end)
+        read = now_us()
         failed(topic, ids, outcome)
         {fold, changed} = Fold.read(state.fold, topic, ids, outcome)
+        if at == :first, do: slow(state, topic, outcome, read - began, now_us() - read)
         hold(%{state | fold: fold}, topic, changed)
 
       _ ->
@@ -287,6 +296,23 @@ defmodule CodingAgentFramework.Tracker do
 
     Logger.warning("tracker: a read of #{topic} failed, #{owed} owed: #{inspect(outcome)}")
   end
+
+  # One line for a first read past `slow_read`: the read is the query and the decode of its rows,
+  # the fold is the view built from them.
+  defp slow(state, topic, outcome, read, fold) do
+    if read + fold > state.slow_read * 1_000 do
+      Logger.warning(
+        "tracker: the first read of #{topic} took #{div(read + fold, 1_000)} ms: " <>
+          "read #{div(read, 1_000)} ms, fold #{div(fold, 1_000)} ms, #{rows(outcome)}"
+      )
+    end
+  end
+
+  defp rows({:ok, %{rows: rows}}) when is_list(rows), do: "#{length(rows)} rows"
+  defp rows({:ok, %{rows: rows}}) when is_map(rows), do: "#{map_size(rows)} rows"
+  defp rows(outcome), do: "no rows: #{inspect(outcome, limit: 5)}"
+
+  defp now_us, do: System.monotonic_time(:microsecond)
 
   defp safe(fun) do
     fun.()
