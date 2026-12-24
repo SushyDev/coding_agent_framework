@@ -371,6 +371,153 @@ defmodule CodingAgentFramework.RegistryTest do
 
   defp version(db), do: CodingAgentFramework.Store.query(db, "PRAGMA data_version", [])
 
+  describe "shared reads (F-847, RegistryRead.tla)" do
+    # A `ps` that marks `took-<n>` (the read has taken the files: n counts the reads, one line
+    # each in `began`), then holds while `hold` exists, until `release-<n>` does. Each read runs
+    # one `ps` while a file names a pid. With `fail`, the read's sh fails as a shell does.
+    defp gated(dir) do
+      [ps, sh] = Enum.map(["gated-ps", "failing-sh"], &Path.join(dir, &1))
+      [real_ps, real_sh, pause] = Enum.map([:ps, :sh, :sleep], &TestHost.program!/1)
+
+      File.write!(ps, """
+      #!#{real_sh}
+      d='#{dir}'
+      echo >> "$d/began"; n=0; while read -r _; do n=$((n + 1)); done < "$d/began"
+      : > "$d/took-$n"
+      if [ -e "$d/hold" ]; then while [ ! -e "$d/release-$n" ]; do #{pause} 0.02; done; fi
+      exec #{real_ps} "$@"
+      """)
+
+      File.write!(sh, "#!#{real_sh}\n[ -e '#{dir}/fail' ] && exit 3\nexec #{real_sh} \"$@\"\n")
+      Enum.each([ps, sh], &File.chmod!(&1, 0o755))
+      start(dir, programs: TestHost.programs(TestHost.host(), %{ps: ps, sh: sh}))
+    end
+
+    # Read n has taken the files.
+    defp took(dir, n) do
+      TestHost.await(fn ->
+        if File.exists?(Path.join(dir, "took-#{n}")), do: {:ok, n}, else: {:not_yet, n}
+      end)
+    end
+
+    defp waiting(reg, n) do
+      TestHost.await(fn ->
+        case :sys.get_state(reg).waiting do
+          calls when length(calls) == n -> {:ok, n}
+          calls -> {:not_yet, length(calls)}
+        end
+      end)
+    end
+
+    # A call's answer. A read call ends by its own bound (`Registry.read/2`, 20 s); the wait is
+    # longer and sized by the load (F-421), so the answer, not the wait, ends it.
+    defp answer(task), do: Task.await(task, TestHost.scaled(25_000))
+
+    defp release(dir, n), do: File.touch!(Path.join(dir, "release-#{n}"))
+    defp session(status), do: JSON.encode!(%{pid: 1, sessionId: "s1", status: status})
+
+    test "rows answers during a read; calls made then share one later read, its rows written first" do
+      dir = TestHost.test_dir()
+      reg = gated(dir)
+      put(dir, "1.json", session("busy"))
+      assert {:ok, %{files: 1}} = Registry.read(reg)
+      File.touch!(Path.join(dir, "hold"))
+
+      first = Task.async(fn -> Registry.read(reg) end)
+      {:ok, 2} = took(dir, 2)
+      assert %{"1.json" => %{status: "busy"}} = by_file(reg)
+
+      # The change comes after read 2 took the files: only a read that began later holds it.
+      put(dir, "1.json", session("idle"))
+      db = Path.join(dir, "registry.db")
+
+      sharers =
+        for _ <- 1..2 do
+          Task.async(fn ->
+            {:ok, conn} = Table.open(db)
+            answer = Registry.read(reg)
+            {answer, Table.rows(conn, "test", "a")}
+          end)
+        end
+
+      {:ok, 2} = waiting(reg, 2)
+      release(dir, 2)
+      assert {:ok, %{files: 1}} = answer(first)
+      assert %{"1.json" => %{status: "busy"}} = by_file(reg)
+
+      {:ok, 3} = took(dir, 3)
+      assert Enum.map(sharers, &Task.yield(&1, 0)) == [nil, nil]
+      release(dir, 3)
+
+      for {answer, {:ok, %{rows: [row]}}} <- Enum.map(sharers, &answer/1) do
+        assert {:ok, %{files: 1}} = answer
+        assert row.status == "idle"
+      end
+
+      assert File.read!(Path.join(dir, "began")) == "\n\n\n"
+    end
+
+    test "a failed read answers each call it serves unknown, and the next read answers" do
+      dir = TestHost.test_dir()
+      reg = gated(dir)
+      put(dir, "1.json", session("busy"))
+      File.touch!(Path.join(dir, "hold"))
+
+      first = Task.async(fn -> Registry.read(reg) end)
+      {:ok, 1} = took(dir, 1)
+      sharers = for _ <- 1..2, do: Task.async(fn -> Registry.read(reg) end)
+      {:ok, 2} = waiting(reg, 2)
+      File.touch!(Path.join(dir, "fail"))
+      release(dir, 1)
+      assert {:ok, %{files: 1}} = answer(first)
+      assert [{:unknown, {:sh, 3, _}}, {:unknown, {:sh, 3, _}}] = Enum.map(sharers, &answer/1)
+
+      File.rm!(Path.join(dir, "fail"))
+      release(dir, 2)
+      assert {:ok, %{files: 1}} = Registry.read(reg)
+    end
+
+    test "a crash of the reading process answers its calls unknown, and the Registry lives on" do
+      dir = TestHost.test_dir()
+      reg = gated(dir)
+      put(dir, "1.json", session("busy"))
+      File.touch!(Path.join(dir, "hold"))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          call = Task.async(fn -> Registry.read(reg) end)
+          {:ok, 1} = took(dir, 1)
+          %{reading: %{pid: reading}} = :sys.get_state(reg)
+          Process.exit(reading, :kill)
+          assert answer(call) == {:unknown, {:read_down, :killed}}
+        end)
+
+      assert log =~ "Registry's read ended: :killed"
+      release(dir, 1)
+      release(dir, 2)
+      assert {:ok, %{files: 1}} = Registry.read(reg)
+    end
+
+    test "a held read of one Registry holds no other in the same VM" do
+      held = TestHost.test_dir()
+      other = Path.join(held, "other")
+      File.mkdir_p!(other)
+      reg = gated(held)
+      put(held, "1.json", session("busy"))
+      File.touch!(Path.join(held, "hold"))
+      call = Task.async(fn -> Registry.read(reg) end)
+      {:ok, 1} = took(held, 1)
+
+      free = start(other)
+      put(other, "1.json", session("idle"))
+      assert {:ok, %{files: 1}} = Registry.read(free)
+      assert %{"1.json" => %{status: "idle"}} = by_file(free)
+
+      release(held, 1)
+      assert {:ok, %{files: 1}} = answer(call)
+    end
+  end
+
   describe "a busy store (F-469)" do
     # Another connection holds the file's write lock past `Store.busy_bound/0`, as a long
     # transaction under load did: the tick is skipped and counted, the part lives on, and the
@@ -384,11 +531,22 @@ defmodule CodingAgentFramework.RegistryTest do
 
       {:ok, held} = Store.hold(db)
 
+      # A tick's read ends in its own time (F-847), so each tick is sent once the last was counted.
+      skipped = fn n ->
+        TestHost.await(fn ->
+          case :sys.get_state(reg)[:busy] do
+            %{skipped: ^n, streak: ^n} -> {:ok, n}
+            other -> {:not_yet, other}
+          end
+        end)
+      end
+
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           send(reg, :tick)
+          {:ok, 1} = skipped.(1)
           send(reg, :tick)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(reg, 10_000)
+          {:ok, 2} = skipped.(2)
         end)
 
       assert length(String.split(log, "Registry skipped a tick")) == 2

@@ -66,6 +66,8 @@ defmodule CodingAgentFramework.Registry do
 
   use GenServer
 
+  require Logger
+
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Holder, Programs, Reader, Shell, Store}
   alias CodingAgentFramework.Registry.{SessionFile, Table}
@@ -136,13 +138,18 @@ defmodule CodingAgentFramework.Registry do
   def writes, do: ~w(registry:*:*)
 
   @doc """
-  Reads every account's session files now. Returns `{:ok, %{files: n, problems: n, ids: ids}}`,
-  where `ids` are the rows written, or `{:unknown, reason}` when the shell failed.
+  Reads every account's session files, with a read that begins after this call. Returns `{:ok,
+  %{files: n, problems: n, ids: ids}}` once that read's rows are written, where `ids` are the
+  rows written, or `{:unknown, reason}` when the read failed. The calls made while a read runs
+  share the next one, so a call waits for at most the rest of one read and one more (F-847).
   """
   @spec read(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def read(registry, opts \\ []), do: call(registry, :read, opts)
 
-  @doc "An account's rows as `Table.rows/3` gives them: `:unread` before its first read."
+  @doc """
+  An account's rows as `Table.rows/3` gives them: `:unread` before its first read. It never
+  waits for a read under way: the table holds every read that answered.
+  """
   @spec rows(GenServer.server(), String.t(), keyword) ::
           :unread | {:ok, map} | {:refused, term} | {:unknown, term}
   def rows(registry, account, opts \\ []), do: call(registry, {:rows, account}, opts)
@@ -247,7 +254,10 @@ defmodule CodingAgentFramework.Registry do
         timeout: Keyword.get(opts, :timeout, @timeout),
         proc: proc_dir(opts),
         follow: Keyword.get(opts, :follow, @follow),
-        timer: nil
+        timer: nil,
+        reading: nil,
+        waiting: [],
+        answer: nil
       }
 
       {:ok, Map.merge(state, Reader.loop(opts))}
@@ -256,29 +266,76 @@ defmodule CodingAgentFramework.Registry do
     end
   end
 
+  # A read's shell, parse and `ps` run in a process of their own, so `rows` never waits behind
+  # them (F-847, `RegistryRead.tla`). A `read` made while one runs waits for the next, which
+  # begins once that one ends and serves every call that waits: that read began after each of
+  # them (`Fresh`). Only this process writes the table, and it writes a read's rows before it
+  # answers any call that read serves (`RowsFresh`).
   @impl true
-  def handle_call(request, from, state),
-    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+  def handle_call(:read, from, state),
+    do: {:noreply, begin(%{state | waiting: [from | state.waiting]}, false)}
 
-  defp handle_request(:read, _from, state) do
-    {reply, state} = read_now(state)
-    {:reply, reply, schedule(state, false)}
-  end
-
-  defp handle_request({:rows, account}, _from, state),
-    do: {:reply, Table.rows(state.db, state.host.name, account), state}
+  def handle_call({:rows, account}, _from, state),
+    do:
+      Skip.call(state, fn -> {:reply, Table.rows(state.db, state.host.name, account), state} end)
 
   @impl true
   # The first tick is `Reader.loop/1`'s; each later one names its timer, so a tick a nearer one
-  # replaced, sent before its timer was canceled, reads nothing.
+  # replaced, sent before its timer was canceled, reads nothing. A tick that comes during a read
+  # takes that read as its own: its end arms the next tick.
   def handle_info(:tick, state), do: {:noreply, tick(state)}
   def handle_info({:tick, ref}, %{timer: {_, ref, _}} = state), do: {:noreply, tick(state)}
   def handle_info({:tick, _replaced}, state), do: {:noreply, state}
 
-  # A busy store skips the read, never the next tick (F-469).
-  defp tick(state) do
-    state = Skip.tick(__MODULE__, %{state | timer: nil}, &elem(read_now(&1), 1))
-    schedule(state, true)
+  # The reading process ends with its outcome. Any other end is a crash of its own: each call it
+  # serves answers unknown, and this process lives on, as at a failed shell.
+  def handle_info({:DOWN, ref, :process, _, why}, %{reading: %{ref: ref} = reading} = state) do
+    outcome =
+      case why do
+        {:read, outcome} ->
+          outcome
+
+        crash ->
+          Logger.error("Registry's read ended: #{inspect(crash)}")
+          {:unknown, {:read_down, crash}}
+      end
+
+    {:noreply, ended(state, reading, outcome)}
+  end
+
+  defp tick(%{reading: nil} = state), do: begin(%{state | timer: nil}, true)
+  defp tick(state), do: %{state | timer: nil, reading: %{state.reading | tick: true}}
+
+  # A read begins when none runs, for every call that waits, or for a tick.
+  defp begin(%{reading: nil, waiting: waiting} = state, tick) when waiting != [] or tick do
+    reader = Map.take(state, [:host, :programs, :timeout, :proc, :accounts, :cache])
+    {pid, ref} = spawn_monitor(fn -> exit({:read, take(reader)}) end)
+    reading = %{pid: pid, ref: ref, sharers: waiting, tick: tick}
+    %{state | reading: reading, waiting: []}
+  end
+
+  defp begin(state, _tick), do: state
+
+  # Writes a read's rows, then answers each call it serves. A busy store answers them
+  # `{:unknown, :store_busy}` and, for a tick's read, skips it (F-469); the next tick is armed
+  # either way, and a read begins for the calls that came during this one.
+  defp ended(state, reading, outcome) do
+    run = fn state ->
+      case outcome do
+        {:ok, taken} -> write(state, taken)
+        other -> %{state | answer: other}
+      end
+    end
+
+    busy = %{state | answer: {:unknown, :store_busy}}
+
+    state =
+      if reading.tick,
+        do: Skip.tick(__MODULE__, busy, run),
+        else: elem(Skip.call(busy, fn -> {:reply, :ok, run.(busy)} end), 2)
+
+    for from <- reading.sharers, do: GenServer.reply(from, state.answer)
+    %{state | answer: nil, reading: nil} |> schedule(reading.tick) |> begin(false)
   end
 
   # The next tick: the interval's, or `follow`'s while a file reads a turn in flight, so its end
@@ -308,12 +365,14 @@ defmodule CodingAgentFramework.Registry do
     end)
   end
 
-  defp read_now(state) do
-    {names, dirs} = Enum.unzip(state.accounts)
+  # In the reading process: every account's files, parsed against the rows as they were when the
+  # read began (no other read writes them meanwhile), and each process judged.
+  defp take(reader) do
+    {names, dirs} = Enum.unzip(reader.accounts)
 
-    case read_files(state.host, state.programs, dirs, state.timeout) do
-      {:ok, by_dir} -> write(state, names |> Enum.zip(by_dir) |> Map.new())
-      other -> {other, state}
+    case read_files(reader.host, reader.programs, dirs, reader.timeout) do
+      {:ok, by_dir} -> {:ok, judge(reader, names |> Enum.zip(by_dir) |> Map.new())}
+      other -> other
     end
   end
 
@@ -355,12 +414,13 @@ defmodule CodingAgentFramework.Registry do
     end
   end
 
-  defp write(state, by_account) do
+  # Each file's row, with its process judged by one `ps`, and the time of the read.
+  defp judge(reader, by_account) do
     at = System.os_time(:millisecond)
 
     parsed =
       Map.new(by_account, fn {account, files} ->
-        cached = Map.get(state.cache, account, %{})
+        cached = Map.get(reader.cache, account, %{})
 
         {account,
          Map.new(files, fn {file, {bytes, line}} ->
@@ -376,7 +436,7 @@ defmodule CodingAgentFramework.Registry do
           uniq: true,
           do: {row.pid, row.proc_start}
 
-    judged = judged(state, procs)
+    judged = judged(reader, procs)
 
     rows =
       Map.new(parsed, fn {account, files} ->
@@ -387,6 +447,11 @@ defmodule CodingAgentFramework.Registry do
          end)}
       end)
 
+    {rows, at}
+  end
+
+  # The table's write of a read's rows, then their cues; the answer for its calls in `answer`.
+  defp write(state, {rows, at}) do
     writes =
       for {account, files} <- rows do
         problems = Enum.count(files, fn {_, row} -> row.problem end)
@@ -405,7 +470,8 @@ defmodule CodingAgentFramework.Registry do
 
     all = rows |> Map.values() |> Enum.flat_map(&Map.values/1)
     summary = %{files: length(all), problems: Enum.count(all, & &1.problem)}
-    {{:ok, Map.put(summary, :ids, Enum.flat_map(results, & &1.ids))}, %{state | cache: rows}}
+    answer = {:ok, Map.put(summary, :ids, Enum.flat_map(results, & &1.ids))}
+    %{state | cache: rows, answer: answer}
   end
 
   # A row's data and its problem as text; a file that cannot be parsed keeps its last good data.
