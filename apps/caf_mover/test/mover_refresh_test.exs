@@ -356,6 +356,29 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert JSON.decode!(answer) == %{"blockers" => [%{"kind" => "draft", "refused" => refused}]}
   end
 
+  # F-849, Move.tla's PickRefused (Break SameAccountUnchecked): a refresh on its own account
+  # asks the app's check too, since the restart can lose the feature. A no fails the act with
+  # nothing begun, and the process runs on untouched.
+  test "a refresh the app's account check refuses on its own account begins nothing", ctx do
+    test = self()
+
+    check = fn request ->
+      send(test, {:checked, request})
+      {:refused, "lacks a feature"}
+    end
+
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :account_check, check)})
+
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["check", "work", ["app", "lacks a feature"]]
+    assert %{move: nil, status: "running", pid: pid} = row(ctx)
+    assert pid == ctx.old and alive?(ctx.old)
+    assert asked(ctx) == []
+    assert_received {:checked, %{account: "work", act: :refresh, program: @new, agent: "main"}}
+  end
+
   # RefreshRead refused: the act names what held it in the drain's words, and the row runs on.
   test "a refused stop leaves the session running, and the act names the refusal", ctx do
     plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])

@@ -652,6 +652,10 @@ defmodule CodingAgentFramework.Handover do
       iex> Handover.outcome(%{status: "settled", outcome: "failed", reason: ["trust", "v", "why"],
       ...>   answer: nil})
       {:failed, %{outcome: :kept, new: {:refused, {:trust, "v", "why"}}, old: nil}}
+      iex> Handover.outcome(%{status: "settled", outcome: "failed",
+      ...>   reason: ["check", "v", ["app", "lacks a feature"]], answer: nil})
+      {:failed,
+       %{outcome: :kept, new: {:refused, {:check, "v", ["app", "lacks a feature"]}}, old: nil}}
   """
   @spec outcome(map) :: :open | :done | {:refused | :waiting, term} | {:failed, map}
   def outcome(%{status: status}) when status in ["claimed", "acted"], do: :open
@@ -679,6 +683,11 @@ defmodule CodingAgentFramework.Handover do
 
       ["trust", to, why | _] ->
         {:failed, %{outcome: :kept, new: {:refused, {:trust, to, why}}, old: nil}}
+
+      # F-849: the app's account check refused the target before the stop. It holds the queue
+      # as any failure does, so the next agent is never restarted into the same refusal.
+      ["check", to, why | _] ->
+        {:failed, %{outcome: :kept, new: {:refused, {:check, to, why}}, old: nil}}
 
       other ->
         {:failed, %{outcome: :unknown, new: other, old: nil}}

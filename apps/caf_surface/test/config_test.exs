@@ -336,6 +336,30 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(merge_check: bad) == {:refused, {:bad, :merge_check, why}})
   end
 
+  defmodule Signed do
+    @behaviour CodingAgentFramework.AccountCheck
+
+    @impl true
+    def check(%{account: account}, opts, _part),
+      do: if(account in opts[:signed], do: :ok, else: {:refused, :unsigned})
+  end
+
+  # F-849: the app's account check, as data; none by default; anything else refused.
+  test "account_check: a module's check with plain options; none by default; the rest refused" do
+    assert {:ok, %Config{account_check: {Signed, [signed: ["work"]]}}} =
+             new(account_check: {Signed, signed: ["work"]})
+
+    assert {:ok, %Config{account_check: nil}} = new([])
+    fun = fn _request -> :ok end
+
+    for {bad, why} <- [
+          {fun, {:not_account_check, fun}},
+          {{Enum, []}, {:not_account_check, {Enum, []}}},
+          {{Signed, to: self()}, {:not_data, Signed}}
+        ],
+        do: assert(new(account_check: bad) == {:refused, {:bad, :account_check, why}})
+  end
+
   # F-433: the shared Claude Code settings, the decided defaults with the config's keys over
   # them, and never a key the framework writes.
   test "claude_settings: defaults, a value overridden or dropped, a framework key refused" do
