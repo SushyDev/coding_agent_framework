@@ -4401,4 +4401,72 @@ defmodule CodingAgentFramework.DelegatesTest do
   catch
     :exit, {:noproc, _} -> true
   end
+
+  # F-860 (`CueMerge.tla`): the `:seats` queued before a seat pass are that one pass, and it reads
+  # the rows Mailbox stored by the last cue. A call trace on the process counts its passes.
+  test "a thousand queued seat cues are one pass, which asks for the last cue's seat", ctx do
+    ctx = with_seats(ctx, 2)
+    one = finished(ctx, "unit/one")
+    %{name: name} = Table.get(ctx.dtable, one)
+    delegates = restart(ctx, scheduler: ctx.scheduler)
+    # The start's own pass, and any read queued behind it.
+    :sys.get_state(delegates)
+    :sys.get_state(delegates)
+    :erlang.trace_pattern({Delegates, :seats, 1}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({Delegates, :seats, 1}, false, [:local]) end)
+    1 = :erlang.trace(delegates, true, [:call])
+
+    :sys.suspend(delegates)
+    for _ <- 1..999, do: GenServer.cast(delegates, :seats)
+    {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+    GenServer.cast(delegates, :seats)
+    :sys.resume(delegates)
+    :sys.get_state(delegates)
+
+    :erlang.trace(delegates, false, [:call])
+    ref = :erlang.trace_delivered(delegates)
+    assert_receive {:trace_delivered, ^delegates, ^ref}, scaled(5_000)
+    assert seat_passes(0) == 1
+    assert %{asked_for: ^mid} = Table.get(ctx.dtable, one)
+  end
+
+  # F-860: the `:seats` cue is taken, so a pass a busy store skipped is brought again by a
+  # bounded timer (`again_after:`), with no cue. The pass's write of the seat's ask meets the
+  # held store.
+  test "a seat pass a busy store skipped is passed again by a timer, with no cue", ctx do
+    ctx = with_seats(ctx, 2)
+    one = finished(ctx, "unit/one")
+    %{name: name} = Table.get(ctx.dtable, one)
+    delegates = restart(ctx, scheduler: ctx.scheduler, again_after: 50)
+    :sys.get_state(delegates)
+    :sys.get_state(delegates)
+    {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+    {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.dopts[:db]) end, scaled(10_000))
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      GenServer.cast(delegates, :seats)
+
+      assert {:ok, _} =
+               await(
+                 fn ->
+                   case :sys.get_state(delegates, scaled(10_000)) do
+                     %{busy: %{streak: n}} when n >= 1 -> {:ok, n}
+                     other -> {:not_yet, Map.get(other, :busy)}
+                   end
+                 end,
+                 scaled(20_000)
+               )
+    end)
+
+    :ok = CodingAgentFramework.Store.let_go(held)
+    {:ok, _} = await(fn -> {:ok, Table.get(ctx.dtable, one)} end, &(&1.asked_for == mid))
+  end
+
+  defp seat_passes(n) do
+    receive do
+      {:trace, _, :call, {Delegates, :seats, _}} -> seat_passes(n + 1)
+    after
+      0 -> n
+    end
+  end
 end

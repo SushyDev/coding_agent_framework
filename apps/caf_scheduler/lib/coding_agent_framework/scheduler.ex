@@ -308,7 +308,7 @@ defmodule CodingAgentFramework.Scheduler do
   use GenServer
 
   alias CodingAgentFramework.Store
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
 
   require Logger
 
@@ -349,8 +349,9 @@ defmodule CodingAgentFramework.Scheduler do
   queue holds, default 4, or a map by class), `max_wait:` (ms a queued request waits, default
   240 000, or a map by class), `age:` (ms after which a request goes first in its class, default
   120 000; nil for none), `interval:` (ms between asks of the holders' owners; without it only
-  at cues), `notify:`, `clock:` (wall-clock ms, which the beats' times are on too), and `pool:`
-  (F-370): `hosts:` (the pool hosts' names), `beats:` (a function answering their
+  at cues), `again_after:` (ms after a check a busy store skipped until it checks again,
+  default 5 000), `notify:`, `clock:` (wall-clock ms, which the beats' times are on too), and
+  `pool:` (F-370): `hosts:` (the pool hosts' names), `beats:` (a function answering their
   `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
   `history:` (a function of a key answering its `run_history` rows), `has:` (F-613, each pool
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
@@ -780,6 +781,9 @@ defmodule CodingAgentFramework.Scheduler do
         draining: false,
         # F-810: the `:serve` timer, armed once after a serve skipped by a busy store.
         serve_timer: nil,
+        # F-860: the timer that brings a check a busy store skipped (`Queued.again/4`).
+        again: nil,
+        again_after: Keyword.get(opts, :again_after, 5_000),
         # After a restart every unreleased row is read again by the reclaimer.
         reclaim: MapSet.new(Table.unreleased(db), & &1.id),
         place_grace: place_grace,
@@ -801,7 +805,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   @impl true
   # A busy store skips the start's check (F-810): `:tick` runs it again.
-  def handle_continue(:check, s), do: {:noreply, Skip.tick(__MODULE__, s, &check/1)}
+  def handle_continue(:check, s),
+    do: {:noreply, __MODULE__ |> Skip.tick(s, &check/1) |> checked()}
 
   # F-756: a busy store skips only the serve. Under `Skip.call/2` it put the drain back and
   # answered `store_busy`, and the drain's child, which does not ask again, left the queue
@@ -1039,9 +1044,12 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   @impl true
+  # F-299: on a busy host cues come faster than a check ends, each asking every lease's owner.
+  # One check asks each owner afresh, and a cue is sent after the write it tells of, so it
+  # answers every cue queued before it. Only the cues are taken: requests keep their order.
   def handle_cast(:check, s) do
-    drain_checks()
-    {:noreply, Skip.tick(__MODULE__, s, &check/1)}
+    Queued.take({:"$gen_cast", :check})
+    {:noreply, __MODULE__ |> Skip.tick(s, &check/1) |> checked()}
   end
 
   @impl true
@@ -1975,15 +1983,13 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp age_timer(_s, _req, _seq), do: :ok
 
-  # F-299: on a busy host cues come faster than a check ends, each asking every lease's owner.
-  # One check asks each owner afresh, and a cue is sent after the write it tells of, so it
-  # answers every cue queued before it. Only the cues are taken: requests keep their order.
-  defp drain_checks do
-    receive do
-      {:"$gen_cast", :check} -> drain_checks()
-    after
-      0 -> :ok
-    end
+  # F-860: the cues are taken, so a check a busy store skipped arms one more after
+  # `again_after:`. Without `interval:` only a later cue would bring it, and a lease whose
+  # holder is gone would stay held until then.
+  defp checked(s) do
+    if Skip.count(s).streak > 0,
+      do: %{s | again: Queued.again(:busy, s.again, {:"$gen_cast", :check}, s.again_after)},
+      else: s
   end
 
   # The monitor and the reclaimer: each lease's owner is asked whether its work ended. A
