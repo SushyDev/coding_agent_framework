@@ -207,4 +207,29 @@ defmodule CodingAgentFramework.FeedsTest do
     refute_received {:caf_feed, ^ref, _}
     :ok = Sqlite3.close(lock)
   end
+
+  # F-860 (`CueMerge.tla`): the wakes queued behind one are that one read, and it sends the row
+  # written before the last of them. A call trace on the feed counts its reads.
+  test "a thousand queued wakes are one read, which sends the last wake's row", ctx do
+    {:ok, %{ref: ref}} = Feeds.subscribe(ctx.names, :agents, :all, self())
+    feed = ctx.feed
+    :erlang.trace_pattern({Feeds, :read, 1}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({Feeds, :read, 1}, false, [:local]) end)
+    1 = :erlang.trace(feed, true, [:call])
+
+    :ok = :sys.suspend(feed)
+    for _ <- 1..999, do: wake(ctx)
+    agent(ctx, "app-one", "app")
+    wake(ctx)
+    :ok = :sys.resume(feed)
+
+    assert_receive {:caf_feed, ^ref, {:changes, batch}}, TestHost.scaled(5_000)
+    assert keys(batch.upserts) == [{:agent, "app-one"}]
+    _ = :sys.get_state(feed)
+    :erlang.trace(feed, false, [:call])
+    traced = :erlang.trace_delivered(feed)
+    assert_receive {:trace_delivered, ^feed, ^traced}, TestHost.scaled(5_000)
+    assert_received {:trace, ^feed, :call, {Feeds, :read, _}}
+    refute_received {:trace, ^feed, :call, _}
+  end
 end

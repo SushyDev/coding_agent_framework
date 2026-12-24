@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.LoginEvents do
 
   alias CodingAgentFramework.{Intake, Logins}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.Stream.Fold
 
   # Its names among the readers whose places `Intake` keeps, one per event it reads.
@@ -127,26 +127,23 @@ defmodule CodingAgentFramework.LoginEvents do
 
   @impl true
   def handle_info(:check, s) do
-    drain_checks()
-    {:noreply, Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))}
+    Queued.take(:check)
+    {:noreply, checked(s)}
   end
 
-  def handle_info(:retry, s) do
-    {:noreply, Skip.tick(__MODULE__, %{s | retrying: false}, &elem(check_now(&1), 1))}
-  end
+  def handle_info(:retry, s), do: {:noreply, checked(%{s | retrying: false})}
 
   def handle_info(:place, s) do
     Process.send_after(self(), :place, s.place_every)
     {:noreply, Skip.tick(__MODULE__, %{s | stored: nil}, &store/1)}
   end
 
-  # F-261: one read answers every cue queued before it, since it reads afresh.
-  defp drain_checks do
-    receive do
-      :check -> drain_checks()
-    after
-      0 -> :ok
-    end
+  # F-261: one check answers every cue queued before it, since it reads afresh (`Queued.take/1`).
+  # F-860: a check a busy store skipped gives the state from before, so `retry:` brings it
+  # again, as it brings a row whose answer was unknown.
+  defp checked(s) do
+    s = Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))
+    if Skip.count(s).streak > 0, do: retry(s), else: s
   end
 
   defp check_now(s) do

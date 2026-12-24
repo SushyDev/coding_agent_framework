@@ -51,7 +51,7 @@ defmodule CodingAgentFramework.Interventions do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Acts, Intake, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Injected
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
@@ -74,8 +74,9 @@ defmodule CodingAgentFramework.Interventions do
   `intake:` (the host's `Intake`, which stores its place), `intake_db:` (the file of
   `Intake`'s table), `mailbox_db:` (the file of `Mailbox`'s), `acts:`,
   `host:`, and optionally `person:` (the actor of its rows, default `"person"`), `settle:` and
-  `slack:` (ms), `clock:` (wall-clock ms) and `place_every:` (ms between gives of its place
-  when it has not moved: at most half `Intake`'s `place_stale:`, a day by default).
+  `slack:` (ms), `clock:` (wall-clock ms), `place_every:` (ms between gives of its place
+  when it has not moved: at most half `Intake`'s `place_stale:`, a day by default) and
+  `again_after:` (ms after a check that did not record until it checks again, default 5 000).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -152,7 +153,10 @@ defmodule CodingAgentFramework.Interventions do
         past: past,
         # The place `Intake` last stored, or nil before it took one.
         stored: nil,
-        place_every: Keyword.get(opts, :place_every, @place_every)
+        place_every: Keyword.get(opts, :place_every, @place_every),
+        # F-860: the timer that brings a check that did not record (`Queued.again/4`).
+        again: nil,
+        again_after: Keyword.get(opts, :again_after, 5_000)
       }
 
       {:ok, s, {:continue, :read}}
@@ -191,8 +195,9 @@ defmodule CodingAgentFramework.Interventions do
 
   @impl true
   def handle_info(:check, s) do
-    drain_checks()
-    {:noreply, Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))}
+    Queued.take(:check)
+    s = Skip.tick(__MODULE__, s, &checked/1)
+    {:noreply, if(Skip.count(s).streak > 0, do: again(s, :busy), else: s)}
   end
 
   # F-351: the place is given again each `place_every:`, moved or not, so its row's time says
@@ -205,14 +210,15 @@ defmodule CodingAgentFramework.Interventions do
   end
 
   # F-261: on a busy host cues come faster than a read ends; one read answers every cue queued
-  # before it, since it reads afresh.
-  defp drain_checks do
-    receive do
-      :check -> drain_checks()
-    after
-      0 -> :ok
-    end
+  # before it, since it reads afresh (`Queued.take/1`). F-860: so a check whose write did not go
+  # brings one more after `again_after:`; only a later cue brought it before. It keeps the place,
+  # so that check reads again from there.
+  defp checked(s) do
+    {reply, s} = check_now(s)
+    again(s, reply)
   end
+
+  defp again(s, outcome), do: %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}
 
   defp check_now(s) do
     rows = Sessions.Agents.rows(s.agents)

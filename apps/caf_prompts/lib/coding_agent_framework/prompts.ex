@@ -208,7 +208,7 @@ defmodule CodingAgentFramework.Prompts do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Refusals}
   alias CodingAgentFramework.Refusals.Rule
   alias CodingAgentFramework.{Sessions, Stream}
@@ -322,11 +322,12 @@ defmodule CodingAgentFramework.Prompts do
   file, where a remedy answered `act` is read),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
   a deadline), `press:` (the press bound a dialog's press waits, as `Sessions`' `Inlet` answers
-  it; without it a dialog's answer is refused `{:bad, :press}`, F-828), `take:` and
-  `claim_margin:` (an answer's clock and its claim's margin, 15 000 and 2 000 by default; see
-  `answer/5`), `tool_input_bound:` (the most bytes of a permission's input
-  its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
-  embedding app's tree; the library looks up no name).
+  it; without it a dialog's answer is refused `{:bad, :press}`, F-828), `again_after:`
+  (ms after a read whose facts did not all go in until it reads again, default 5 000, F-860),
+  `take:` and `claim_margin:` (an answer's clock and its claim's margin, 15 000 and 2 000 by
+  default; see `answer/5`), `tool_input_bound:` (the most bytes of a permission's input its
+  `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the embedding
+  app's tree; the library looks up no name).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -785,6 +786,9 @@ defmodule CodingAgentFramework.Prompts do
         clock: clock,
         # The timer of the next answer row past its `until` (`sweep/1`), and when it fires.
         sweep: nil,
+        # F-860: the timer that brings a read whose facts did not all go in (`read_again/2`).
+        read_again: nil,
+        again_after: Keyword.get(opts, :again_after, 5_000),
         tool_input_bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
         # id -> status, as the last read found them: what the next cue says moved.
         shown: %{},
@@ -805,13 +809,12 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  # Takes only the queued `:read` casts; every other message keeps its place and its order.
-  defp drain_reads do
-    receive do
-      {:"$gen_cast", :read} -> drain_reads()
-    after
-      0 -> :ok
-    end
+  # F-860: the queued `:read` casts are taken (`Queued.take/1`), so a read a busy store skipped,
+  # or one with a fact `Acts` did not write, brings one more after `again_after:`. Only a later
+  # cue brought it before. The sweep's own timer settles answer rows and never reads, so this
+  # one alone brings a read back, and one skip arms one of them.
+  defp read_again(s, outcome) do
+    %{s | read_again: Queued.again(outcome, s.read_again, {:"$gen_cast", :read}, s.again_after)}
   end
 
   defp logins_db(nil), do: {:ok, nil}
@@ -830,8 +833,9 @@ defmodule CodingAgentFramework.Prompts do
   # Every cue queued before this one is answered by this one read (F-316), as `HooksSilent`'s
   # queued checks are by one check (F-261): it reads the tables afresh, so it sees all they cued.
   def handle_cast(:read, s) do
-    drain_reads()
-    {:noreply, Skip.tick(__MODULE__, s, &reread/1)}
+    Queued.take({:"$gen_cast", :read})
+    s = Skip.tick(__MODULE__, s, &reread/1)
+    {:noreply, if(Skip.count(s).streak > 0, do: read_again(s, :busy), else: s)}
   end
 
   # An answer's row settled (F-295): its caller cues the prompt itself. A prompt no read listed
@@ -1245,7 +1249,7 @@ defmodule CodingAgentFramework.Prompts do
         case Acts.record(s.owners.acts, actor, p.agent || p.id, :opened, :verified, detail, key) do
           {:ok, _} -> %{s | opened: MapSet.put(s.opened, p.id)}
           {:refused, {:already_claimed, _}} -> %{s | opened: MapSet.put(s.opened, p.id)}
-          _not_written -> s
+          not_written -> read_again(s, not_written)
         end
     end
   end
@@ -1262,12 +1266,15 @@ defmodule CodingAgentFramework.Prompts do
     open = Map.new(all, &{&1.id, &1})
     # A prompt the start's first read knew again from its closed rows closed while the inbox
     # was down (`rebuild/1`): its close is `late`.
-    left =
+    tried =
       for {id, p} <- s.seen,
           not Map.has_key?(open, id),
-          close(s, p, Map.get(p, :late, false)) != :ok,
-          do: p
+          do: {p, close(s, p, Map.get(p, :late, false))}
 
+    left = for {p, done} <- tried, done != :ok, do: p
+    # A close that waits on an answer row still open waits for that answer, not for the store.
+    failed = for {_p, done} <- tried, done not in [:ok, :settling], do: done
+    s = Enum.reduce(failed, s, &read_again(&2, &1))
     %{s | seen: Map.merge(Map.new(left, &{&1.id, &1}), open)}
   end
 

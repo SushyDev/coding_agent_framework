@@ -1568,8 +1568,8 @@ defmodule CodingAgentFramework.PromptsTest do
     1 = :erlang.trace(prompts, true, [:call])
 
     :ok = :sys.suspend(prompts)
-    for _ <- 1..20, do: Prompts.cue(prompts, %{topic: "mailbox"})
-    assert {:message_queue_len, 20} = Process.info(prompts, :message_queue_len)
+    for _ <- 1..1_000, do: Prompts.cue(prompts, %{topic: "mailbox"})
+    assert {:message_queue_len, 1_000} = Process.info(prompts, :message_queue_len)
 
     # An ask written before that read is in it.
     {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
@@ -1578,7 +1578,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, 5_000
     assert ids == ["ask:#{id}"]
 
-    # One read in all for the twenty cues.
+    # One read in all for the thousand cues.
     :sys.get_state(prompts)
     assert {:message_queue_len, 0} = Process.info(prompts, :message_queue_len)
     refute_received {:trace, ^prompts, :call, _}
@@ -1850,6 +1850,32 @@ defmodule CodingAgentFramework.PromptsTest do
   end
 
   defp answers(ctx), do: Acts.rows(ctx.acts, act: "answer", target: "alpha")
+  # F-860: a read whose open fact a busy store kept out of `Acts` reads again after
+  # `again_after:`, with no cue. The sweep's timer settles answer rows and never reads, so this
+  # timer alone brings the read back.
+  test "a read whose fact a busy store kept out reads again by a timer, with no cue", ctx do
+    :ok = stop_supervised(Prompts)
+    pid = start_supervised!({Prompts, ctx.popts ++ [again_after: 50]})
+    _ = :sys.get_state(pid, scaled(5_000))
+    {:ok, {:asked, _id}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
+    assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, 5_000
+    flush_cues()
+
+    {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+    Prompts.cue(pid, cue)
+    assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, 10_000
+    assert %{opened: opened} = :sys.get_state(pid, 10_000)
+    assert MapSet.size(opened) == 0
+    :ok = CodingAgentFramework.Store.let_go(held)
+
+    assert {:ok, [%{act: "opened"}]} =
+             await(fn ->
+               case Acts.rows(ctx.acts, act: "opened") do
+                 {:ok, [_]} = rows -> rows
+                 other -> {:not_yet, other}
+               end
+             end)
+  end
 end
 
 defmodule CodingAgentFramework.PromptsTest.SlowSettle do

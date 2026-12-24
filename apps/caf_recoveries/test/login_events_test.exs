@@ -212,4 +212,27 @@ defmodule CodingAgentFramework.LoginEventsTest do
     assert length(String.split(log, "Session over")) == 2
     assert Logins.check(ctx.logins, "work") == {:refused, {:login, :lost}}
   end
+
+  # F-860 (`CueMerge.tla`): the checks queued behind one are that one check, and it marks the
+  # row posted before the last of them. A call trace on the reader counts its checks.
+  test "a thousand queued checks are one check, which marks the last check's row", ctx do
+    r = reader(ctx)
+    :erlang.trace_pattern({LoginEvents, :check_now, 1}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({LoginEvents, :check_now, 1}, false, [:local]) end)
+    1 = :erlang.trace(r, true, [:call])
+
+    :ok = :sys.suspend(r)
+    for _ <- 1..999, do: LoginEvents.cue(r)
+    lost(ctx, "s1", 1_000_001)
+    LoginEvents.cue(r)
+    :ok = :sys.resume(r)
+
+    _ = :sys.get_state(r)
+    :erlang.trace(r, false, [:call])
+    traced = :erlang.trace_delivered(r)
+    assert_receive {:trace_delivered, ^r, ^traced}, scaled(5_000)
+    assert_received {:trace, ^r, :call, {LoginEvents, :check_now, _}}
+    refute_received {:trace, ^r, :call, _}
+    assert marked(ctx) == {:ok, true}
+  end
 end
