@@ -38,7 +38,8 @@ defmodule CodingAgentFramework.PromptsReaderTest do
       if act == "answer", do: {"sam", nil}, else: {"prompts:test", "#{act}:test:#{prompt}"}
 
     detail = JSON.encode!(%{prompt: prompt, kind: "ask", agent: "app-unit", opened_at: 1})
-    row = [actor: actor, target: "app-unit", state: state, act: act, start_id: "s0"]
+    # Of the running start: `Acts` closes another start's claims as interrupted at any time.
+    row = [actor: actor, target: "app-unit", state: state, act: act, start_id: "s1"]
     row = row ++ [status: "settled", detail: detail, claimed_at: 1]
     [[id]] = Store.insert(c.adb, "acts", Keyword.merge(row, fields), "RETURNING id")
     id
