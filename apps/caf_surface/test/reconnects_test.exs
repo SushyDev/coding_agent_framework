@@ -342,4 +342,39 @@ defmodule CodingAgentFramework.ReconnectsTest do
       other -> {:not_yet, other}
     end
   end
+
+  defp live_reads(reads) do
+    receive do
+      {:live, names} -> live_reads(reads ++ [names])
+    after
+      0 -> reads
+    end
+  end
+
+  # F-860 (`CueMerge.tla`): the cues queued before a pass are that one pass, and it reads the
+  # live agents as they are at the last cue. Each read of `live:` tells the test what it read.
+  test "a thousand queued cues are one pass, which reads the last cue's live agents", ctx do
+    me = self()
+    Agent.update(ctx.live, fn _ -> [] end)
+
+    live = fn ->
+      names = Agent.get(ctx.live, & &1)
+      send(me, {:live, names})
+      names
+    end
+
+    reconnects = start(ctx, Reconnects, live: live)
+    assert {:ok, _} = await(fn -> idle(reconnects) end)
+    live_reads([])
+
+    :sys.suspend(reconnects)
+    for _ <- 1..999, do: Reconnects.cue(reconnects, %{topic: "sessions:laptop"})
+    Agent.update(ctx.live, fn _ -> ["app-z"] end)
+    Reconnects.cue(reconnects, %{topic: "sessions:laptop"})
+    :sys.resume(reconnects)
+
+    # The call waits behind the queued cues, so their one pass is done once it answers.
+    assert {:ok, _} = Reconnects.due(reconnects)
+    assert live_reads([]) == [["app-z"]]
+  end
 end

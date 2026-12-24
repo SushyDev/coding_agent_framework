@@ -49,7 +49,7 @@ defmodule CodingAgentFramework.Records do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
@@ -74,7 +74,8 @@ defmodule CodingAgentFramework.Records do
 
   @doc """
   Starts it. Options: `db:` (its SQLite path); optionally `notify:` (a function of one cue),
-  `clock:` (a function answering ms), `role:` (a function of a caller's name answering
+  `clock:` (a function answering ms), `again_after:` (ms after a cue's read a busy store
+  skipped until it reads again, default 5 000), `role:` (a function of a caller's name answering
   `"operator"`, `"main"` or anything else; everyone is a `"main"` by default), `prefixes:`
   (each project's prefix, `%{"app" => "CAT"}`), `table:` (an app's status table,
   `CodingAgentFramework.Records.Status.new/1`; caf's feature table by default) and `guards:`
@@ -282,7 +283,9 @@ defmodule CodingAgentFramework.Records do
         events: events,
         intake: Keyword.get(opts, :intake, fn -> nil end),
         # The place `Intake` last stored for this reader.
-        given: nil
+        given: nil,
+        again: nil,
+        again_after: Keyword.get(opts, :again_after, 5_000)
       }
 
       {:ok, s, {:continue, :sweep}}
@@ -344,7 +347,19 @@ defmodule CodingAgentFramework.Records do
   end
 
   @impl true
-  def handle_cast(:events, s), do: {:noreply, Skip.tick(__MODULE__, s, &read_events/1)}
+  # F-860 (`CueMerge.tla`): the read goes on from the stored place, so it answers every cue
+  # queued before it.
+  def handle_cast(:events, s) do
+    Queued.take({:"$gen_cast", :events})
+    {:noreply, __MODULE__ |> Skip.tick(s, &read_events/1) |> merged(:events)}
+  end
+
+  # F-860: taken, the queued cues bring nothing more, so a check a busy store skipped arms its
+  # cue again after `again_after:` (`Queued.again/4`).
+  defp merged(%{busy: %{streak: n}} = s, cue) when n > 0,
+    do: %{s | again: Queued.again(:busy, s.again, {:"$gen_cast", cue}, s.again_after)}
+
+  defp merged(s, _cue), do: s
 
   @impl true
   def handle_info(:place, s) do

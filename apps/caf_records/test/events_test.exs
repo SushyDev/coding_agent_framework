@@ -19,24 +19,27 @@ defmodule CodingAgentFramework.RecordsEventsTest do
   @host "test"
   @roles %{"op" => "operator", "app-main" => "main"}
 
-  setup do
+  # A test tagged `again_after:` gives its `Records` that bound (F-860).
+  setup tags do
     db = Path.join(test_dir(), "caf.db")
     {:ok, delegates} = DelegatesTable.open_read(db)
     {:ok, sessions} = SessionsTable.open_read(db)
     ctx = %{db: db, delegates: delegates, sessions: sessions}
-    Map.put(ctx, :records, start(ctx))
+    Map.put(ctx, :records, start(ctx, Map.to_list(Map.take(tags, [:again_after]))))
   end
 
-  defp start(ctx) do
+  defp start(ctx, opts \\ []) do
     me = self()
 
     {:ok, records} =
       Records.start_link(
-        db: ctx.db,
-        delegates_db: ctx.db,
-        host: @host,
-        notify: &send(me, {:cue, &1}),
-        role: &Map.get(@roles, &1, "delegate")
+        [
+          db: ctx.db,
+          delegates_db: ctx.db,
+          host: @host,
+          notify: &send(me, {:cue, &1}),
+          role: &Map.get(@roles, &1, "delegate")
+        ] ++ opts
       )
 
     records
@@ -348,6 +351,8 @@ defmodule CodingAgentFramework.RecordsEventsTest do
   # read is skipped and counted, Records lives on, a call answers store_busy, and the next cue
   # reads as usual.
   describe "a busy store (F-469)" do
+    # No timer brings a skipped read again within the test: each skip is a cue's.
+    @tag again_after: 600_000
     test "a cue's read is skipped, a call answers store_busy, and the next cue reads", ctx do
       r = ctx.records
       a = feature(r, "Researched")
@@ -356,7 +361,9 @@ defmodule CodingAgentFramework.RecordsEventsTest do
 
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          # F-860: cues queued before a read are one read, so each cue here waits for its skip.
           Records.cue(r, %{topic: "delegates:#{@host}"})
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(r, 10_000)
           Records.cue(r, %{topic: "delegates:#{@host}"})
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(r, 10_000)
         end)
@@ -373,6 +380,32 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       assert status(r, a) == "research"
       assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(r)
     end
+
+    # F-860: the cue is taken, so a bounded timer brings its skipped read again, with no cue.
+    @tag again_after: 50
+    test "a cue's read a busy store skipped is read again by a timer, with no cue", ctx do
+      r = ctx.records
+      a = feature(r, "Researched")
+      delegate(ctx, "app-research", tie(a, "research"))
+      {:ok, held} = Store.hold(ctx.db)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        Records.cue(r, %{topic: "delegates:#{@host}"})
+        assert {:ok, _} = await(fn -> skipped(r, 2) end)
+      end)
+
+      :ok = Store.let_go(held)
+
+      assert {:ok, _} =
+               await(fn -> if status(r, a) == "research", do: {:ok, a}, else: {:not_yet, a} end)
+    end
+  end
+
+  defp skipped(r, n) do
+    case :sys.get_state(r, 10_000) do
+      %{busy: %{skipped: skipped}} when skipped >= n -> {:ok, skipped}
+      s -> {:not_yet, s[:busy]}
+    end
   end
 
   defp table(ctx) do
@@ -384,5 +417,43 @@ defmodule CodingAgentFramework.RecordsEventsTest do
   defp skips(log, pid, part) do
     from = "pid=#{:erlang.pid_to_list(pid)}"
     log |> String.split("\n") |> Enum.count(&(&1 =~ from and &1 =~ "#{part} skipped a tick"))
+  end
+
+  # The trace messages `pid` gave, once the runtime has delivered them all.
+  defp traced(pid) do
+    :erlang.trace(pid, false, [:call])
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+    traces([])
+  end
+
+  defp traces(seen) do
+    receive do
+      {:trace, _pid, :call, _what} = t -> traces(seen ++ [t])
+    after
+      0 -> seen
+    end
+  end
+
+  # F-860 (`CueMerge.tla`): the cues queued before a read of the events are that one read, and
+  # it sees the start written before the last cue. A call trace on the part's own process
+  # counts its reads.
+  test "a thousand queued cues are one read of the events, which moves the last cue's start",
+       ctx do
+    r = ctx.records
+    a = feature(r, "Researched")
+    cue(r)
+    :erlang.trace_pattern({Records, :read_events, 1}, true, [:local])
+    1 = :erlang.trace(r, true, [:call])
+
+    :sys.suspend(r)
+    for _ <- 1..999, do: Records.cue(r, %{topic: "delegates:#{@host}"})
+    delegate(ctx, "app-research", tie(a, "research"))
+    Records.cue(r, %{topic: "delegates:#{@host}"})
+    :sys.resume(r)
+
+    # The call waits behind the queued cues, so their one read is done once it answers.
+    assert status(r, a) == "research"
+    assert [{:trace, ^r, :call, {Records, :read_events, _}}] = traced(r)
   end
 end

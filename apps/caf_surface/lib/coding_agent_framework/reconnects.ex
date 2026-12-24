@@ -41,6 +41,7 @@ defmodule CodingAgentFramework.Reconnects do
   require Logger
 
   alias CodingAgentFramework.Acts
+  alias CodingAgentFramework.Store.Queued
 
   @act "reconnect_mcp"
   # A refusal that typed nothing: the try comes again after the agent's rest.
@@ -115,7 +116,12 @@ defmodule CodingAgentFramework.Reconnects do
   def handle_continue(:start, s), do: {:noreply, pass(s)}
 
   @impl true
-  def handle_cast(:try, s), do: {:noreply, pass(s)}
+  # F-860 (`CueMerge.tla`): a pass reads the live agents afresh, so it answers every cue
+  # queued before it. One that could not read is brought again by its tick.
+  def handle_cast(:try, s) do
+    Queued.take({:"$gen_cast", :try})
+    {:noreply, pass(s)}
+  end
 
   @impl true
   def handle_call(:due, _from, s),
