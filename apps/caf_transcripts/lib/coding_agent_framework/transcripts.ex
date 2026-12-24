@@ -539,8 +539,8 @@ defmodule CodingAgentFramework.Transcripts do
   each read runs the host's tail and head through `Shell`, so over ssh for another host, and
   only the bytes read cross. It changes no row and needs no read of the session before.
 
-  Answers `{:ok, %{entries: entries, next: cursor, older: cursor, reset: reset, queue: queue}}`,
-  the entries as `Fold.entries/2` gives them, in file order. A read with no cursor answers the
+  Answers `{:ok, %{entries: entries, next: cursor, older: cursor, reset: reset, queue: queue,
+  file: file}}`, the entries as `Fold.entries/2` gives them, in file order. A read with no cursor answers the
   newest entries (F-267): it reads the file's last `max_bytes:` and keeps the newest lines'
   entries within `limit:`, so a long transcript is never read from its start.
 
@@ -557,6 +557,8 @@ defmodule CodingAgentFramework.Transcripts do
   - `queue` is Claude Code's own queue after the newest line read: the texts its
     `queue-operation` lines enqueued and did not yet take (`Fold.entries/2`). A first read
     finds only what its block holds.
+  - `file` is true when the read found the transcript, false when there is none yet (only with
+    `no_file: :empty`), and nil for a `before:` read, which may need no file to answer.
 
   Entries are merged by `id` across reads: a call whose result is in a newer read than its call
   comes in each, and the one with `done: true` holds the result.
@@ -606,6 +608,14 @@ defmodule CodingAgentFramework.Transcripts do
   `limit` of them a page; the cursors carry where they are, so the pages hold each one once
   (`Transcripts.AppPages`, F-479). It runs in the caller after the read, as `widgets:` does.
 
+  With `no_file: :empty` (default `:refuse`) a transcript with no file yet is an answer, not a
+  refusal (F-861): `file: false`, `queue: []` and no entries but the app's widgets. Its `next`
+  is the `from:` cursor at the file's start, so once the file is there it reads every entry
+  from the first, `limit` a call. `path` is `""` for a session not known yet, and a cursor of
+  such a read goes on in the path the next call names, with no `reset`. A `from:` cursor that
+  has read some of the file, and a `before:` cursor of its entries, are still refused
+  `:no_file`: their file was there and is gone.
+
   `{:refused, :no_file}` for a path with no file, `{:refused, {:bad, key}}` for an option or a
   cursor out of shape (both `from:` and `before:` is `{:bad, :before}`), `{:unknown, {:host,
   reason}}` when the host's shell fails or cannot be reached, `{:refused, {:host, reason}}`
@@ -626,6 +636,7 @@ defmodule CodingAgentFramework.Transcripts do
          true <- app == nil or is_function(app, 1) or {:refused, {:bad, :app_widgets}},
          {:ok, read} <- conversation_opts(opts),
          {:ok, cursor} <- cursor(read),
+         cursor = in_path(cursor, path),
          {:ok, state} <- reader(transcripts, read.timeout),
          {:ok, got} <- read_conversation(state, path, cursor, read),
          {:ok, got} <- AppPages.merge(got, cursor, path, read.limit, app),
@@ -634,6 +645,10 @@ defmodule CodingAgentFramework.Transcripts do
       {:ok, %{got | next: got.next && encode_cursor(got.next), older: older}}
     end
   end
+
+  # A cursor of a session not known yet read no file, so it goes on in the one now known.
+  defp in_path(%{path: ""} = cursor, path), do: %{cursor | path: path}
+  defp in_path(cursor, _path), do: cursor
 
   # The reader's host, programs and run timeout, which it never changes after its start, read
   # from its table, with the call's deadline: what a conversation read needs, and nothing the
@@ -669,7 +684,7 @@ defmodule CodingAgentFramework.Transcripts do
         {:ok, answer}
 
       :no_file ->
-        {:refused, :no_file}
+        no_file(path, cursor, read)
 
       {:deadline, ms} ->
         {:unknown, {:timeout, ms}}
@@ -684,6 +699,24 @@ defmodule CodingAgentFramework.Transcripts do
       {:refused, reason} ->
         {:refused, {:host, reason}}
     end
+  end
+
+  # No file: the start of one to come (F-861), unless the cursor shows it was there.
+  defp no_file(path, cursor, %{no_file: :empty}) do
+    case cursor do
+      nil -> {:ok, no_line(path, nil)}
+      %{older: _} -> {:refused, :no_file}
+      %{path: other} when other != path -> {:ok, no_line(path, :new_file)}
+      %{main: %{offset: 0}, files: files} when files == %{} -> {:ok, no_line(path, nil)}
+      _read -> {:refused, :no_file}
+    end
+  end
+
+  defp no_file(_path, _cursor, _read), do: {:refused, :no_file}
+
+  defp no_line(path, reset) do
+    next = %{path: path, main: position(), files: %{}}
+    %{entries: [], next: next, older: nil, reset: reset, queue: [], file: false}
   end
 
   defp shown(got, %{rules: nil}, _path, _tables), do: got
@@ -717,7 +750,8 @@ defmodule CodingAgentFramework.Transcripts do
       rules: Keyword.get(opts, :widget_rules),
       context: Keyword.get(opts, :widget_context, %{}),
       bound: Keyword.get(opts, :widget_bound, 500),
-      budget: Keyword.get(opts, :widget_budget, 2_000)
+      budget: Keyword.get(opts, :widget_budget, 2_000),
+      no_file: Keyword.get(opts, :no_file, :refuse)
     }
 
     cond do
@@ -747,6 +781,9 @@ defmodule CodingAgentFramework.Transcripts do
 
       not (is_integer(read.budget) and read.budget > 0) ->
         {:refused, {:bad, :widget_budget}}
+
+      read.no_file not in [:refuse, :empty] ->
+        {:refused, {:bad, :no_file}}
 
       true ->
         {:ok, read}
@@ -958,7 +995,8 @@ defmodule CodingAgentFramework.Transcripts do
            next: %{path: path, main: main, files: files},
            older: older_cursor(path, back.older, agents),
            reset: reset,
-           queue: main.queue
+           queue: main.queue,
+           file: true
          }}
       end
     end
@@ -1019,7 +1057,14 @@ defmodule CodingAgentFramework.Transcripts do
           next = %{path: path, main: main, files: files}
 
           {:ok,
-           %{entries: entries ++ more, next: next, older: nil, reset: nil, queue: main.queue}}
+           %{
+             entries: entries ++ more,
+             next: next,
+             older: nil,
+             reset: nil,
+             queue: main.queue,
+             file: true
+           }}
         end
 
       :rewritten ->
@@ -1049,7 +1094,8 @@ defmodule CodingAgentFramework.Transcripts do
              next: nil,
              older: older_cursor(path, back.older, agents),
              reset: nil,
-             queue: nil
+             queue: nil,
+             file: nil
            }}
         end
 
