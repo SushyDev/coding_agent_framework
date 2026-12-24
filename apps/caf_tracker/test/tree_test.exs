@@ -196,7 +196,7 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     record = ~s({"at":9,"start":5,"reason":"expired"})
     i = %{d | id: 3, name: "a-y", role: "parent", session_id: "s3"}
     i = Map.merge(i, %{started_at: 5, logged_out: record})
-    lost = %{is_error: true, text: "Not logged in · Please run /login"}
+    lost = %{error: "authentication_failed", text: "Not logged in · Please run /login"}
 
     view = fn rows, stream ->
       agents = for {r, k} <- Enum.with_index(rows), do: %{key: k, row: r}

@@ -49,6 +49,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           requests: %{String.t() => map},
           lines: %{String.t() => map},
           last_result: map | nil,
+          error: String.t() | nil,
           own: [map],
           tasks: %{String.t() => map},
           background: %{tasks: [String.t()], changes: non_neg_integer},
@@ -74,6 +75,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       requests: %{},
       lines: %{},
       last_result: nil,
+      error: nil,
       own: [],
       tasks: %{},
       background: %{tasks: [], changes: 0},
@@ -156,9 +158,9 @@ defmodule CodingAgentFramework.Stream.Fold do
     # `text` is the turn's last message, a finished delegate's report (`Delegates`).
     text = if is_binary(e["result"]), do: e["result"]
     result = %{subtype: e["subtype"], is_error: e["is_error"], user_message_uuids: uuids}
-    result = Map.merge(result, %{text: text, api_error: e["api_error"]})
+    result = Map.merge(result, %{text: text, api_error: e["api_error"], error: fold.error})
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
-    fold = %{fold | idle: true, waking: nil, last_result: result, messages: messages}
+    fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
     if Enum.any?(uuids, &Map.has_key?(messages, &1)), do: fold, else: own(fold, e["uuid"], result)
   end
 
@@ -187,6 +189,15 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   def event(fold, %{"type" => "rate_limit_event", "rate_limit_info" => info}) when is_map(info),
     do: %{fold | rate_limit: info}
+
+  # The `error` of the turn's last assistant line, which its `result` takes (F-857): a lost
+  # login's line carries `"authentication_failed"`, and the result's text alone does not say it.
+  # A subagent's line carries its call's `parent_tool_use_id`: it is no line of the turn's own,
+  # so it neither sets nor clears the turn's error.
+  def event(fold, %{"type" => "assistant", "parent_tool_use_id" => id}) when id != nil, do: fold
+
+  def event(fold, %{"type" => "assistant"} = e),
+    do: %{fold | error: if(is_binary(e["error"]), do: e["error"])}
 
   def event(fold, _event), do: fold
 
@@ -392,7 +403,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   marked, its state (`:writing`, `:undelivered`, `:delivered`), `{:result, result}` once it is
   delivered and a `result` named it in `user_message_uuids`, or `:exited` once it was delivered
   and its process ended with no result naming it. `result` is the turn's last message as `text`
-  (`""` when it had none), its `subtype` and `is_error`. It is kept on the message, so a later
+  (`""` when it had none), its `subtype` and `is_error`, and the `error` of the turn's last
+  assistant line (F-857), nil when it had none. It is kept on the message, so a later
   result never replaces it.
 
       iex> alias CodingAgentFramework.Stream.Fold
@@ -406,7 +418,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       ...>   "subtype" => "success", "user_message_uuids" => ["u1"]})
       iex> fold = Fold.event(fold, %{"type" => "result", "result" => "a turn of its own"})
       iex> {Fold.outcome(fold, "u1"), Fold.outcome(fold, "u2")}
-      {{:result, %{text: "ok", subtype: "success", is_error: nil}}, :none}
+      {{:result, %{text: "ok", subtype: "success", is_error: nil, error: nil}}, :none}
   """
   @spec outcome(t | map, String.t()) ::
           :none | :writing | :undelivered | :delivered | :exited | {:result, map}
@@ -419,35 +431,59 @@ defmodule CodingAgentFramework.Stream.Fold do
     end
   end
 
-  defp result(r), do: %{text: r[:text] || "", subtype: r[:subtype], is_error: r[:is_error]}
+  defp result(r),
+    do: %{text: r[:text] || "", subtype: r[:subtype], is_error: r[:is_error], error: r[:error]}
 
   # The lines Claude Code ends a turn on when the account's login is lost, as the screen's
-  # reading table holds them for 2.1.322 (F-545's fixtures `login-expired`, `not-logged-in`).
+  # reading table holds them for 2.1.322: F-545's fixtures `login-expired` and `not-logged-in`,
+  # a helper's line seen on 23 December (F-857), and F-571's revoked token.
   @logged_out %{
     "Login expired · Please run /login" => :expired,
+    "Login reached its time limit · Please run /login" => :expired,
+    "OAuth token revoked · Please run /login" => :expired,
     "Not logged in · Please run /login" => :logged_out
   }
 
   @doc """
   Reads a `result` (`outcome/2`'s, or a fold's `last_result`) as a lost login (F-570,
-  `Login.tla`'s `Lose` for a headless delegate): `:expired` or `:logged_out` when it is an
-  error (`is_error` true) whose whole text, trimmed, is "Login expired · Please run /login" or
-  "Not logged in · Please run /login"; else nil. A reply that quotes either line among other
-  text is no error result, and reads nil.
+  `Login.tla`'s `Lose` for a headless delegate). The turn's last assistant line decides it, not
+  the text: its `error` is `"authentication_failed"` (F-857; the field's place is F-181's
+  measure, its value the hooks reference's). The reason is `lost_reason/1`'s of the result's
+  text. Any other result reads nil, so a reply that quotes a line reads nil.
 
       iex> alias CodingAgentFramework.Stream.Fold
+      iex> lost = %{error: "authentication_failed", text: "Not logged in · Please run /login"}
+      iex> Fold.logged_out(lost)
+      :logged_out
       iex> Fold.logged_out(%{is_error: true, text: "Login expired · Please run /login"})
-      :expired
-      iex> Fold.logged_out(%{is_error: false, text: "Not logged in · Please run /login"})
       nil
       iex> Fold.logged_out(nil)
       nil
   """
   @spec logged_out(map | nil) :: :expired | :logged_out | nil
-  def logged_out(%{is_error: true, text: text}) when is_binary(text),
-    do: @logged_out[String.trim(text)]
+  def logged_out(%{error: "authentication_failed"} = result),
+    do: elem(lost_reason(result[:text]), 1)
 
   def logged_out(_result), do: nil
+
+  @doc """
+  The reason a lost login's text gives: `{:known, reason}` for a line the table holds, else
+  `{:unknown, :expired}`, so a release's new line still marks the login, and its reader logs
+  the text (F-857). Pure.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> Fold.lost_reason("Login reached its time limit · Please run /login")
+      {:known, :expired}
+      iex> Fold.lost_reason("Session ended · Please run /login")
+      {:unknown, :expired}
+  """
+  @spec lost_reason(String.t() | nil) :: {:known | :unknown, :expired | :logged_out}
+  def lost_reason(text) do
+    case @logged_out[String.trim(text || "")] do
+      nil -> {:unknown, :expired}
+      reason -> {:known, reason}
+    end
+  end
 
   @doc """
   A message a fold of an earlier build stored has no `result` or `exited`. `Stream.Table` loads
@@ -458,7 +494,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       iex> old = %{Fold.new() | messages: %{"u1" => %{state: :delivered}},
       ...>   last_result: %{text: "ok", user_message_uuids: ["u1"]}}
       iex> Fold.outcome(Fold.upgrade(old), "u1")
-      {:result, %{text: "ok", subtype: nil, is_error: nil}}
+      {:result, %{text: "ok", subtype: nil, is_error: nil, error: nil}}
   """
   @spec upgrade(t) :: t
   def upgrade(%{messages: messages, last_result: last} = fold) when is_map(messages) do

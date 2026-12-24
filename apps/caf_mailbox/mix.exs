@@ -31,6 +31,7 @@ defmodule CafMailbox.MixProject do
       {:exqlite, "~> 0.43.0", only: :test},
       {:bandit, "~> 1.14", only: :test},
       {:caf_logins, in_umbrella: true, only: :test},
+      {:caf_tmux, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end

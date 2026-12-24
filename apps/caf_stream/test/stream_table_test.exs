@@ -90,9 +90,22 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert %{load_problems: []} = row(db)
 
     assert Fold.outcome(writers_fold(db), "u1") ==
-             {:result, Map.delete(old.last_result, :user_message_uuids)}
+             {:result, old.last_result |> Map.delete(:user_message_uuids) |> Map.put(:error, nil)}
 
     assert %{result: nil, exited: false} = writers_fold(db).messages["u2"]
+  end
+
+  # F-857: the writer may start again between a turn's failed line and its result. The line's
+  # error is part of the stored fold, so the result still reads as a lost login.
+  test "a stored fold keeps the turn's error until its result", %{db: db} do
+    line = %{"type" => "assistant", "error" => "authentication_failed"}
+    rewrite(db, :erlang.term_to_binary(Fold.event(Fold.new(), line)))
+
+    assert %{load_problems: []} = row(db)
+    text = "Login expired · Please run /login"
+    ended = Fold.event(writers_fold(db), %{"type" => "result", "result" => text})
+    assert Fold.logged_out(ended.last_result) == :expired
+    assert ended.error == nil
   end
 
   test "a fold with an extra field loses it and names it", %{db: db, fold: fold} do

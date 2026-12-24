@@ -282,13 +282,13 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   # Sessions is suspended: the read's answer waits in its mailbox.
   defp menu_looked(sessions) do
     {:messages, messages} = Process.info(sessions, :messages)
-    if Enum.any?(messages, &match?({_ref, {:menu_looked, _, _, _, _}}, &1)), do: {:ok, :looked}
+    if Enum.any?(messages, &match?({_ref, {:menu_looked, _, _, _, _, _}}, &1)), do: {:ok, :looked}
   end
 
   defp menu_owed(sessions) do
     state = :sys.get_state(sessions, scaled(10_000))
 
-    if Enum.any?(state.owed, &match?({_ref, {:menu_looked, "alpha", _, _, _}}, &1)),
+    if Enum.any?(state.owed, &match?({_ref, {:menu_looked, "alpha", _, _, _, _}}, &1)),
       do: {:ok, state}
   end
 

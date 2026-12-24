@@ -55,13 +55,44 @@
 (* logged in. A resume is a new start, so it starts with no record of    *)
 (* the line. caf does not resume it by itself.                            *)
 (*                                                                         *)
+(* The loss as a hook event (F-857): a turn an API error ended posts a    *)
+(* `StopFailure` with `error: "authentication_failed"`, and a turn that   *)
+(* ended well posts a `Stop`. Intake stores each as a row of the account *)
+(* whose settings posted it, so the row names the session's account at  *)
+(* the event, though the session moves after. A row's place in Intake's  *)
+(* rows is its time here: the stale rule and the clear both go by it.    *)
+(* Session 1 is the one whose screen is read; session 2 has no screen,   *)
+(* may fail too, may move to account B, and may end a turn on a token    *)
+(* still good in its memory before its own request fails. `Pane` says   *)
+(* whether the look reads the logged-out line at all; the incident is   *)
+(* `Pane = FALSE`, the event the only source.                            *)
+(*                                                                         *)
+(* The reader (`LoginEvents`) reads the rows past its stored place, in   *)
+(* order. A failure written at or before the last login (`loginAt`) is  *)
+(* stale and passed. Any other failure marks the account through         *)
+(* `Logins.lost/4`, which keeps the first mark, so the prompt opens once, *)
+(* and records the session as failed with its row's place. The place    *)
+(* moves only once the mark answered: a busy store answers `unknown` and *)
+(* the row is read again later; a restart after the mark but before the  *)
+(* place was stored reads it again too, which marks nothing new. A Stop  *)
+(* clears the mark only when its session failed while the mark stood and *)
+(* the Stop is after that failure: its own request was refused, so a    *)
+(* good answer proves a new login. The clear sets `loginAt` to the       *)
+(* Stop's place. A person's `/login` in the pane draws its success line  *)
+(* ("in"); a look at it, on a session that failed, runs `recheck/3` once *)
+(* for that line, since the mark holds the mailbox and no turn may come. *)
+(* A login from the panel and a `recheck/3` set `loginAt` as well.       *)
+(*                                                                         *)
 (* Models `CodingAgentFramework.Logins` (`login_start/3`, `send/4`,       *)
 (* `lost/3`, its read of each running login, its kill list),             *)
 (* `Logins.Window`, `Sessions`' look at a running session's screen, and, *)
 (* headless, `Delegates.Turn.next/2`, `Stream.Fold.logged_out/1` and     *)
 (* `Sessions.Turn.stream/1`; the pickup: `Inlet.type/4`'s `logged_out:`,  *)
 (* `Mailbox`'s hold and its cue on `logins:<host>`; the headless resume: *)
-(* `Delegates.fix/5`'s `:resume` of a row failed `{:logged_out, _}`.     *)
+(* `Delegates.fix/5`'s `:resume` of a row failed `{:logged_out, _}`; the *)
+(* event: `LoginEvents` (its read of `Intake.Table.events/4` past its    *)
+(* place, `Intake.place/5`), `Logins.lost/4`'s failed sessions, its      *)
+(* `login_at` and `stopped/4`, and `Sessions`' look at the success line. *)
 (*                                                                         *)
 (* Left abstract: the screen's text (a read that changed it is a cue, not *)
 (* a state); the operator's read of a login (`screen/3`, by its id or by *)
@@ -84,24 +115,41 @@
 (* "ReportLoggedOut" takes a headless turn that ended on the line as the  *)
 (* delegate's report; "TypeMarked" lets a held delivery into a logged-   *)
 (* out screen the look read while the mark is still set; "OtherAccount"  *)
-(* reads this account's mark for a session on another account. Each has *)
-(* a Break_Login_*.cfg that must fail.                                    *)
+(* reads this account's mark for a session on another account.           *)
+(* The event's: "StaleEvent" compares the time of the read, not the      *)
+(* row's, with the last login; "EventReopen" opens a prompt at each      *)
+(* failure read; "DropBusy" moves the place past a row whose mark the   *)
+(* busy store did not take; "SkipOnRestart" starts a restarted reader at *)
+(* the end of the rows; "ReadAccount" marks the session's account at the *)
+(* read, not the row's; "AnyStop" clears the mark at a Stop of any       *)
+(* session; "NoPaneCheck" reads nothing of the pane's success line. Each *)
+(* has a Break_Login_*.cfg that must fail.                                *)
 (***************************************************************************)
-EXTENDS Integers, FiniteSets
+EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS
     N,      \* the logins started, one after another, on one account
     E,      \* the ticks a login may run
     Lost,     \* whether the login may be lost on a session's screen
     Headless, \* whether that session is a headless delegate, read from its stream
+    Events,   \* whether sessions' hook events reach Intake (F-857)
+    Pane,     \* whether the look (or the stream's read) reads the logged-out line
+    R,        \* the rows Intake may store
     Break     \* "none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen",
-              \* "ReportLoggedOut", "TypeMarked", "OtherAccount"
+              \* "ReportLoggedOut", "TypeMarked", "OtherAccount", "StaleEvent",
+              \* "EventReopen", "DropBusy", "SkipOnRestart", "ReadAccount", "AnyStop",
+              \* "NoPaneCheck"
 
 ASSUME Break \in {"none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen",
-                  "ReportLoggedOut", "TypeMarked", "OtherAccount"}
+                  "ReportLoggedOut", "TypeMarked", "OtherAccount", "StaleEvent",
+                  "EventReopen", "DropBusy", "SkipOnRestart", "ReadAccount", "AnyStop",
+                  "NoPaneCheck"}
 ASSUME N \in Nat /\ N >= 1 /\ E \in Nat /\ E >= 1 /\ Lost \in BOOLEAN /\ Headless \in BOOLEAN
+ASSUME Events \in BOOLEAN /\ Pane \in BOOLEAN /\ R \in Nat
 
 Ids == 1..N
+Sessions == {1, 2}
+NoFail == [s \in Sessions |-> -1]
 
 VARIABLES
     state,    \* each login: "none", "running", "done", "failed"
@@ -113,8 +161,9 @@ VARIABLES
     age,      \* ticks each login has run
     loggedIn, \* what `claude auth status` reads of the account
     good,     \* whether the server takes the login on disk
-    screen,   \* a session's screen on the account: "ok", "lost" (the line is its last), or
-              \* "busy" (a turn a pickup or a resume started runs)
+    screen,   \* a session's screen on the account: "ok", "lost" (the line is its last),
+              \* "busy" (a turn a pickup or a resume started runs), or "in" (the success
+              \* line of a person's `/login` in the pane is its last)
     lostOnce, \* whether the login was lost yet
     seen,     \* the agent row's record that its screen shows the line
     mark,     \* the account's row reads `lost`
@@ -123,11 +172,25 @@ VARIABLES
     report,   \* a headless delegate's turn: "none", "report" (its report), "failed",
               \* "resumed" (its parent's resume runs)
     resumes,  \* the headless delegate's resumes by its parent
-    other     \* whether anything was typed into a session on another account, still marked
+    other,    \* whether anything was typed into a session on another account, still marked
+    rows,     \* Intake's rows, in order: [kind: "fail" or "stop", s: session, acct: account]
+    place,    \* the reader's stored place: the rows it has taken
+    loginAt,  \* the place in the rows of the account's last login
+    failedAt, \* each session's failure the mark recorded, by its place; -1 for none
+    markB,    \* whether account B was marked, which never loses its login here
+    dropped,  \* whether the reader passed a failure it owed a mark
+    acct,     \* each session's account now
+    failed,   \* whether each session's own request was refused since the loss
+    stale,    \* whether a failure written before the last login marked the account
+    badClear, \* whether a Stop cleared the mark while the server refuses the login
+    rechecked \* whether the success line now on the screen ran its recheck
 
 login == <<state, window, found, kill, prog, code, age>>
 lost == <<screen, lostOnce, seen, mark, opened, typed, report, resumes, other>>
-vars == <<login, loggedIn, good, lost>>
+marks == <<loginAt, failedAt>>
+evRest == <<rows, place, markB, dropped, acct, failed, stale, badClear, rechecked>>
+ev == <<marks, evRest>>
+vars == <<login, loggedIn, good, lost, ev>>
 
 Running == {i \in Ids : state[i] = "running"}
 
@@ -150,6 +213,17 @@ Init ==
     /\ report = "none"
     /\ resumes = 0
     /\ other = FALSE
+    /\ rows = <<>>
+    /\ place = 0
+    /\ loginAt = 0
+    /\ failedAt = NoFail
+    /\ markB = FALSE
+    /\ dropped = FALSE
+    /\ acct = [s \in Sessions |-> "A"]
+    /\ failed = [s \in Sessions |-> FALSE]
+    /\ stale = FALSE
+    /\ badClear = FALSE
+    /\ rechecked = FALSE
 
 \* `login_start`: refused `login_running` or `already_logged_in`, else a window of its own. tmux
 \* answers the pane, or its answer is lost and the window may or may not have opened. An account
@@ -166,7 +240,7 @@ Start(i) ==
                 /\ window' = [window EXCEPT ![i] = w]
                 /\ prog' = [prog EXCEPT ![i] = IF w = "open" THEN "url" ELSE "none"]
           /\ UNCHANGED found
-    /\ UNCHANGED <<kill, code, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<kill, code, age, loggedIn, good, lost, ev>>
 
 \* A read of a login with no known pane finds its window by the session's tag.
 Find(i) ==
@@ -174,7 +248,7 @@ Find(i) ==
     /\ ~found[i]
     /\ window[i] = "open"
     /\ found' = [found EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<state, window, kill, prog, code, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<state, window, kill, prog, code, age, loggedIn, good, lost, ev>>
 
 \* `send/4`: refused unless the login runs and its pane is known; the program reads the line.
 Send(i, c) ==
@@ -183,7 +257,7 @@ Send(i, c) ==
     /\ prog[i] = "url"
     /\ code' = [code EXCEPT ![i] = c]
     /\ prog' = [prog EXCEPT ![i] = "read"]
-    /\ UNCHANGED <<state, window, found, kill, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<state, window, found, kill, age, loggedIn, good, lost, ev>>
 
 \* The program exits, with a code it checked or with none; only a good code logs the account in,
 \* and writes a login the server takes.
@@ -192,14 +266,14 @@ Exit(i) ==
     /\ prog' = [prog EXCEPT ![i] = "exited"]
     /\ loggedIn' = (loggedIn \/ code[i] = "good")
     /\ good' = (good \/ code[i] = "good")
-    /\ UNCHANGED <<state, window, found, kill, code, age, lost>>
+    /\ UNCHANGED <<state, window, found, kill, code, age, lost, ev>>
 
 \* The window ends under the login (its read answers `no_pane`), its program with it.
 Vanish(i) ==
     /\ window[i] = "open"
     /\ window' = [window EXCEPT ![i] = "gone"]
     /\ prog' = [prog EXCEPT ![i] = IF @ = "exited" THEN "exited" ELSE "killed"]
-    /\ UNCHANGED <<state, found, kill, code, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<state, found, kill, code, age, loggedIn, good, lost, ev>>
 
 \* An end puts the window on the kill list; "IgnoreKill" takes the kill as done whatever tmux
 \* answered, so the window may stay.
@@ -213,9 +287,15 @@ EndAs(i, s) ==
                /\ UNCHANGED window
 
 \* A check that read the account logged in clears its `lost` mark, and its prompt leaves. The
-\* clear is cued on `logins:<host>`, and `Mailbox` reads its held rows again at that cue.
+\* clear is cued on `logins:<host>`, and `Mailbox` reads its held rows again at that cue. The
+\* login's place is now, the rows stored so far (F-857): a failure among them is stale.
 Cleared(yes) ==
-    IF yes THEN mark' = FALSE /\ opened' = 0 ELSE UNCHANGED <<mark, opened>>
+    IF yes
+    THEN /\ mark' = FALSE
+         /\ opened' = 0
+         /\ loginAt' = Len(rows)
+         /\ failedAt' = NoFail
+    ELSE UNCHANGED <<mark, opened, marks>>
 
 \* Logins' read finds the program exited (its marker, once its pane is known) or the window
 \* gone: the status check decides. Logged in is `done`, a check that could not tell `failed`.
@@ -227,20 +307,20 @@ Settle(i) ==
           /\ EndAs(i, s)
           /\ Cleared(s = "done")
     /\ UNCHANGED <<found, prog, code, age, loggedIn, good, screen, lostOnce, seen, typed, report,
-                   resumes, other>>
+                   resumes, other, evRest>>
 
 Tick(i) ==
     /\ state[i] = "running"
     /\ age[i] < E
     /\ age' = [age EXCEPT ![i] = @ + 1]
-    /\ UNCHANGED <<state, window, found, kill, prog, code, loggedIn, good, lost>>
+    /\ UNCHANGED <<state, window, found, kill, prog, code, loggedIn, good, lost, ev>>
 
 \* Past its bound: ended `failed`, its window on the kill list.
 Expire(i) ==
     /\ state[i] = "running"
     /\ age[i] >= E
     /\ EndAs(i, "failed")
-    /\ UNCHANGED <<found, prog, code, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<found, prog, code, age, loggedIn, good, lost, ev>>
 
 \* tmux answers a kill: the pane is gone, killed now or before.
 KillDone(i) ==
@@ -248,7 +328,7 @@ KillDone(i) ==
     /\ kill' = [kill EXCEPT ![i] = "none"]
     /\ window' = [window EXCEPT ![i] = IF @ = "open" THEN "gone" ELSE @]
     /\ prog' = [prog EXCEPT ![i] = IF @ \in {"url", "read"} THEN "killed" ELSE @]
-    /\ UNCHANGED <<state, found, code, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<state, found, code, age, loggedIn, good, lost, ev>>
 
 \* A kill whose answer is lost: it may have ended the window, and it stays on the kill list.
 KillLost(i) ==
@@ -257,32 +337,47 @@ KillLost(i) ==
           /\ window' = [window EXCEPT ![i] = w]
           /\ prog' = [prog EXCEPT ![i] =
                          IF w = "gone" /\ @ \in {"url", "read"} THEN "killed" ELSE @]
-    /\ UNCHANGED <<state, found, kill, code, age, loggedIn, good, lost>>
+    /\ UNCHANGED <<state, found, kill, code, age, loggedIn, good, lost, ev>>
 
 \* The account's login is lost under a running session: its next turn ends on "Login expired"
 \* (a refresh refused, the status still logged in or not) or "Not logged in" (the credentials
 \* gone, the status not logged in). Headless, the brief turn's result reads the line.
+\* With `Events`, the failed turn posts its `StopFailure`, stored as session 1's row (F-857).
+Fail(s) == [kind |-> "fail", s |-> s, acct |-> acct[s]]
+Stop(s) == [kind |-> "stop", s |-> s, acct |-> acct[s]]
+
 Lose ==
     /\ Lost /\ ~lostOnce
     /\ ~Headless \/ report = "none"
+    /\ ~Events \/ Len(rows) < R
     /\ screen' = "lost"
     /\ lostOnce' = TRUE
     /\ \E l \in {loggedIn, FALSE} : loggedIn' = l
     /\ good' = FALSE
-    /\ UNCHANGED <<login, seen, mark, opened, typed, report, resumes, other>>
+    /\ IF Events
+          THEN /\ rows' = Append(rows, Fail(1))
+               /\ failed' = [failed EXCEPT ![1] = TRUE]
+          ELSE UNCHANGED <<rows, failed>>
+    /\ UNCHANGED <<login, seen, mark, opened, typed, report, resumes, other, marks, place, markB,
+                   dropped, acct, stale, badClear, rechecked>>
 
 \* Sessions' look reads the line: recorded on the agent row once, and the account marked `lost`,
 \* which opens its prompt unless the mark is already there. "Reopen" marks at every look, each
 \* a new prompt, as a mark that kept no first time would. Headless, `Delegates` reads the line
-\* in the stream and, in the same step, ends the delegate's turn failed.
+\* in the stream and, in the same step, ends the delegate's turn failed. The mark records the
+\* session as failed, at the rows stored so far. With `Pane` false the look misses the line.
 Read ==
+    /\ Pane
     /\ screen = "lost"
     /\ Break = "Reopen" \/ ~seen
     /\ seen' = TRUE
     /\ mark' = TRUE
     /\ opened' = IF mark /\ Break /= "Reopen" THEN opened ELSE opened + 1
+    /\ failedAt' = IF failedAt[1] >= 0 THEN failedAt ELSE [failedAt EXCEPT ![1] = Len(rows)]
+    /\ UNCHANGED rechecked
     /\ report' = IF Headless /\ report \in {"none", "resumed"} THEN "failed" ELSE report
-    /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, typed, resumes, other>>
+    /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, typed, resumes, other, loginAt, rows,
+                   place, markB, dropped, acct, failed, stale, badClear>>
 
 \* A headless turn's result taken as the delegate's report: only one that ended and does not read
 \* the line. "ReportLoggedOut" takes any result, as `Delegates.Turn.next/2` did before F-570.
@@ -291,7 +386,7 @@ Report ==
     /\ Break = "ReportLoggedOut" \/ screen = "ok"
     /\ report' = "report"
     /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, mark, opened, typed, resumes,
-                   other>>
+                   other, ev>>
 
 \* A look that reads any other screen, a turn running among them, clears the agent row's record.
 Clear ==
@@ -299,7 +394,7 @@ Clear ==
     /\ seen
     /\ seen' = FALSE
     /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, mark, opened, typed, report, resumes,
-                   other>>
+                   other, ev>>
 
 \* The pickup: an interactive session's screen reads logged out, the look recorded the line, and
 \* the account's mark was cleared since.
@@ -309,38 +404,170 @@ Pickup == ~Headless /\ screen = "lost" /\ seen /\ ~mark
 \* turn with an empty box. A logged-out screen takes one only as the pickup: its turn runs on
 \* the login on disk. Headless, `Mailbox` writes only into a stream `Sessions.Turn` reads ended,
 \* which a logged-out one is not. "TypeLoggedOut" types into any logged-out screen;
-\* "TypeMarked" reads the row's record and not the account's mark.
+\* "TypeMarked" reads the row's record and not the account's mark. A screen that shows the
+\* success line of a person's `/login` takes a delivery only once the mark is cleared: the
+\* mark holds the mailbox's rows (F-857), so no turn comes to clear it.
 Type ==
     /\ \/ screen = "ok"
+       \/ screen = "in" /\ ~mark
        \/ Pickup
        \/ Break = "TypeLoggedOut" /\ screen = "lost"
        \/ Break = "TypeMarked" /\ ~Headless /\ screen = "lost" /\ seen
     /\ typed' = (typed \/ (screen = "lost" /\ ~Pickup))
-    /\ screen' = IF screen = "lost" THEN "busy" ELSE screen
-    /\ UNCHANGED <<login, loggedIn, good, lostOnce, seen, mark, opened, report, resumes, other>>
+    /\ screen' = IF screen \in {"lost", "in"} THEN "busy" ELSE screen
+    /\ rechecked' = IF screen = "in" THEN FALSE ELSE rechecked
+    /\ UNCHANGED <<login, loggedIn, good, lostOnce, seen, mark, opened, report, resumes, other,
+                   marks, rows, place, markB, dropped, acct, failed, stale, badClear>>
 
-\* A turn a pickup or a resume started ends: on the login the server takes, or on the line again.
+\* A turn a pickup or a resume started ends: on the login the server takes, or on the line
+\* again, which posts its own `StopFailure` while Intake has room (F-857): after a status read
+\* that cleared the mark wrongly, the next failure marks again.
 TurnEnd ==
     /\ screen = "busy"
     /\ screen' = IF good THEN "ok" ELSE "lost"
+    /\ IF Events /\ ~good /\ Len(rows) < R
+          THEN /\ rows' = Append(rows, Fail(1))
+               /\ failed' = [failed EXCEPT ![1] = TRUE]
+          ELSE UNCHANGED <<rows, failed>>
     /\ UNCHANGED <<login, loggedIn, good, lostOnce, seen, mark, opened, typed, report, resumes,
-                   other>>
+                   other, marks, place, markB, dropped, acct, stale, badClear, rechecked>>
 
-\* A person's `/login` inside the session: the account is logged in, and the screen moves on.
-\* A headless delegate has no pane to type it into.
+\* A person's `/login` inside the session: the account is logged in, and the screen shows the
+\* success line ("Login successful", `docs/cli-screens.md` S-99) under the `/login` echo. A
+\* second `/login` draws a new line, which runs its own recheck. A headless delegate has no
+\* pane to type it into.
 PaneLogin ==
     /\ ~Headless
-    /\ screen = "lost"
-    /\ screen' = "ok"
+    /\ screen \in {"lost", "in"}
+    /\ screen' = "in"
     /\ loggedIn' = TRUE
     /\ good' = TRUE
-    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed, report, resumes, other>>
+    /\ rechecked' = FALSE
+    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed, report, resumes, other, marks,
+                   rows, place, markB, dropped, acct, failed, stale, badClear>>
 
 \* The prompt answered `check` (`recheck/3`): the status read now; logged in clears the mark.
 Recheck ==
     /\ mark
     /\ Cleared(loggedIn)
-    /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, typed, report, resumes, other>>
+    /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, typed, report, resumes, other,
+                   evRest>>
+
+\* Sessions' look at a session that failed reads the success line: `recheck/3` runs once for
+\* that line, and again for a new one. A person just logged in, so the status read is fair
+\* here. "NoPaneCheck" reads
+\* nothing of the line.
+PaneRead ==
+    /\ Break /= "NoPaneCheck"
+    /\ screen = "in" /\ mark /\ failedAt[1] >= 0 /\ ~rechecked
+    /\ rechecked' = TRUE
+    /\ Cleared(loggedIn)
+    /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, typed, report, resumes, other,
+                   rows, place, markB, dropped, acct, failed, stale, badClear>>
+
+\* Session 2's own request is refused: its turn ends and posts its `StopFailure`.
+FailEvent ==
+    /\ Events /\ Len(rows) < R
+    /\ lostOnce /\ ~good /\ acct[2] = "A" /\ ~failed[2]
+    /\ rows' = Append(rows, Fail(2))
+    /\ failed' = [failed EXCEPT ![2] = TRUE]
+    /\ UNCHANGED <<login, loggedIn, good, lost, marks, place, markB, dropped, acct, stale,
+                   badClear, rechecked>>
+
+\* A turn that ended well posts its `Stop`: session 1's once its screen shows an ended turn on a
+\* login the server takes; session 2's on account B, on that login, or on a token still good in
+\* its memory while its own request was not refused yet.
+StopEvent(s) ==
+    /\ Events /\ Len(rows) < R
+    /\ IF s = 1 THEN screen = "ok" /\ good
+                ELSE acct[2] = "B" \/ good \/ ~failed[2]
+    /\ rows' = Append(rows, Stop(s))
+    /\ UNCHANGED <<login, loggedIn, good, lost, marks, place, markB, dropped, acct, failed, stale,
+                   badClear, rechecked>>
+
+\* Session 2 moves to account B (the `Mover`): its next process runs under B's settings.
+Move ==
+    /\ Events /\ acct[2] = "A"
+    /\ acct' = [acct EXCEPT ![2] = "B"]
+    /\ UNCHANGED <<login, loggedIn, good, lost, marks, rows, place, markB, dropped, failed, stale,
+                   badClear, rechecked>>
+
+\* The reader. A failure is stale when written at or before the last login, a tie included;
+\* "StaleEvent" compares the rows stored at the read instead, the time it was read.
+StaleAt(k) == IF Break = "StaleEvent" THEN Len(rows) <= loginAt ELSE k <= loginAt
+
+\* The account a row marks: the one whose settings posted it. "ReadAccount" takes the
+\* session's account at the read.
+Owner(r) == IF Break = "ReadAccount" THEN acct[r.s] ELSE r.acct
+
+\* A Stop clears the mark when its session failed while the mark stood, and comes after that
+\* failure in the rows. "AnyStop" takes a Stop of any session on the account.
+Clears(k, r) ==
+    /\ r.acct = "A" /\ mark
+    /\ Break = "AnyStop" \/ (failedAt[r.s] >= 0 /\ k > failedAt[r.s])
+
+\* What `Logins` does with row k: a fresh failure marks its account, keeping the first mark,
+\* and records its session; a Stop that clears sets the login's place to its own.
+Take(k) ==
+    LET r == rows[k] IN
+    IF r.kind = "fail" /\ ~StaleAt(k) /\ Owner(r) = "B"
+    THEN /\ markB' = TRUE
+         /\ UNCHANGED <<mark, opened, loginAt, failedAt, stale, badClear, rechecked>>
+    ELSE IF r.kind = "fail" /\ ~StaleAt(k)
+    THEN /\ mark' = TRUE
+         /\ opened' = IF mark /\ Break /= "EventReopen" THEN opened ELSE opened + 1
+         /\ failedAt' = IF failedAt[r.s] >= 0 THEN failedAt ELSE [failedAt EXCEPT ![r.s] = k]
+         /\ UNCHANGED rechecked
+         /\ stale' = (stale \/ k <= loginAt)
+         /\ UNCHANGED <<loginAt, markB, badClear>>
+    ELSE IF r.kind = "stop" /\ Clears(k, r)
+    THEN /\ mark' = FALSE
+         /\ opened' = 0
+         /\ loginAt' = IF k > loginAt THEN k ELSE loginAt
+         /\ failedAt' = NoFail
+         /\ badClear' = (badClear \/ ~good)
+         /\ UNCHANGED <<markB, stale, rechecked>>
+    ELSE UNCHANGED <<mark, opened, loginAt, failedAt, markB, stale, badClear, rechecked>>
+
+ReaderQuiet ==
+    UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, typed, report, resumes, other,
+                rows, dropped, acct, failed>>
+
+\* Logins answered the row, and the place after it is stored.
+ReadOk ==
+    /\ Events /\ place < Len(rows)
+    /\ place' = place + 1
+    /\ Take(place + 1)
+    /\ ReaderQuiet
+
+\* Logins took the row, but the place was not stored (a restart came first): the row is read
+\* again, as Intake may hand a row over again.
+ReadAgain ==
+    /\ Events /\ place < Len(rows)
+    /\ Take(place + 1)
+    /\ UNCHANGED place
+    /\ ReaderQuiet
+
+\* A failure the reader owes a mark: account A's, fresh.
+Owed(k) == rows[k].kind = "fail" /\ rows[k].acct = "A" /\ k > loginAt
+
+\* A busy store answers `unknown`: the design reads the row again later, a step that changes
+\* nothing. "DropBusy" moves the place on.
+ReadBusy ==
+    /\ Break = "DropBusy" /\ Events /\ place < Len(rows)
+    /\ place' = place + 1
+    /\ dropped' = (dropped \/ Owed(place + 1))
+    /\ UNCHANGED <<login, loggedIn, good, lost, marks, rows, markB, acct, failed, stale, badClear,
+                   rechecked>>
+
+\* A restart reads on from the stored place, a step that changes nothing. "SkipOnRestart"
+\* starts at the end of the rows.
+Restart ==
+    /\ Break = "SkipOnRestart" /\ Events /\ place < Len(rows)
+    /\ place' = Len(rows)
+    /\ dropped' = (dropped \/ \E j \in (place + 1)..Len(rows) : Owed(j))
+    /\ UNCHANGED <<login, loggedIn, good, lost, marks, rows, markB, acct, failed, stale, badClear,
+                   rechecked>>
 
 \* The parent's resume of its headless delegate failed on the line (`Delegates.fix/5`, `:resume`):
 \* once, and only while the account's check reads it logged in, which no check does while the
@@ -352,7 +579,7 @@ Resume ==
     /\ resumes' = 1
     /\ screen' = "busy"
     /\ seen' = FALSE
-    /\ UNCHANGED <<login, loggedIn, good, lostOnce, mark, opened, typed, other>>
+    /\ UNCHANGED <<login, loggedIn, good, lostOnce, mark, opened, typed, other, ev>>
 
 \* A held delivery to a session on another account, whose screen reads logged out too: its own
 \* account's mark holds it, set all through this model. "OtherAccount" reads this account's.
@@ -363,11 +590,12 @@ TypeOther ==
     /\ ~OtherMark
     /\ other' = TRUE
     /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, mark, opened, typed, report,
-                   resumes>>
+                   resumes, ev>>
 
 Next ==
     \/ Lose \/ Read \/ Clear \/ Type \/ TurnEnd \/ PaneLogin \/ Recheck \/ Report \/ Resume
-    \/ TypeOther
+    \/ TypeOther \/ PaneRead \/ FailEvent \/ Move \/ ReadOk \/ ReadAgain \/ ReadBusy \/ Restart
+    \/ \E s \in Sessions : StopEvent(s)
     \/ \E i \in Ids :
         \/ Start(i) \/ Find(i)
         \/ \E c \in {"good", "bad"} : Send(i, c)
@@ -379,6 +607,7 @@ Spec ==
     /\ \A i \in Ids : WF_vars(Find(i)) /\ WF_vars(Exit(i)) /\ WF_vars(Settle(i))
                       /\ WF_vars(Tick(i)) /\ WF_vars(Expire(i)) /\ WF_vars(KillDone(i))
     /\ WF_vars(Read) /\ WF_vars(Clear) /\ WF_vars(TurnEnd)
+    /\ WF_vars(ReadOk) /\ WF_vars(PaneRead)
 
 TypeOK ==
     /\ state \in [Ids -> {"none", "running", "done", "failed"}]
@@ -390,7 +619,7 @@ TypeOK ==
     /\ age \in [Ids -> 0..E]
     /\ loggedIn \in BOOLEAN
     /\ good \in BOOLEAN
-    /\ screen \in {"ok", "lost", "busy"}
+    /\ screen \in {"ok", "lost", "busy", "in"}
     /\ lostOnce \in BOOLEAN
     /\ seen \in BOOLEAN
     /\ mark \in BOOLEAN
@@ -399,6 +628,18 @@ TypeOK ==
     /\ report \in {"none", "report", "failed", "resumed"}
     /\ resumes \in 0..1
     /\ other \in BOOLEAN
+    /\ rows \in Seq([kind : {"fail", "stop"}, s : Sessions, acct : {"A", "B"}])
+    /\ Len(rows) <= R
+    /\ place \in 0..Len(rows)
+    /\ loginAt \in 0..R
+    /\ failedAt \in [Sessions -> -1..R]
+    /\ markB \in BOOLEAN
+    /\ dropped \in BOOLEAN
+    /\ acct \in [Sessions -> {"A", "B"}]
+    /\ failed \in [Sessions -> BOOLEAN]
+    /\ stale \in BOOLEAN
+    /\ badClear \in BOOLEAN
+    /\ rechecked \in BOOLEAN
 
 \* One login per account at a time.
 OnePerAccount == Cardinality(Running) <= 1
@@ -434,7 +675,7 @@ WindowGoes == \A i \in Ids : state[i] \in {"done", "failed"} ~> window[i] /= "op
 
 \* A screen that shows the line is read and the account marked, unless a person's `/login`
 \* drew over it first.
-LostRead == screen = "lost" ~> (seen \/ screen = "ok")
+LostRead == screen = "lost" ~> (seen \/ screen \in {"ok", "in"})
 
 \* A headless delegate whose turn ended on the line ends failed, and its parent is told.
 LostFails == Headless /\ screen = "lost" ~> report = "failed"
@@ -452,5 +693,37 @@ PickupOnlyCleared ==
 \* The row's record of the line goes once its screen shows a turn that ended on a login the
 \* server takes, so a later loss is read and marked again.
 RecordClears == seen /\ screen = "ok" ~> ~seen
+
+\* F-857's rules. A failure written before the last login never marks the account.
+NoStaleMark == ~stale
+
+\* A fresh failure is never passed without its mark: not at a busy store, nor at a restart.
+NoDrop == ~dropped
+
+\* A failure marks the account the session ran on at the event, though it moved since.
+NoMarkOther == ~markB
+
+\* A Stop clears the mark only while the server takes the login.
+NoBadClear == ~badClear
+
+\* Every fresh failure stored is marked, unless a login comes after it first.
+OwedMarks ==
+    \A k \in 1..R : (k <= Len(rows) /\ Owed(k)) ~> (mark \/ k <= loginAt)
+
+\* A Stop of a session that failed while the mark stood, after that failure, clears the mark.
+StopClears ==
+    \A k \in 1..R :
+        (/\ k <= Len(rows) /\ rows[k].kind = "stop" /\ rows[k].acct = "A" /\ mark
+         /\ failedAt[rows[k].s] >= 0 /\ k > failedAt[rows[k].s])
+        ~> ~mark
+
+\* Session 1's failure is the mark's: recorded already, or a fresh row the reader will take.
+OwnFailure ==
+    \/ failedAt[1] >= 0
+    \/ \E k \in 1..Len(rows) : rows[k].kind = "fail" /\ rows[k].s = 1 /\ k > loginAt
+
+\* A person's `/login` in the pane of a session that failed clears the mark with no new turn,
+\* though the mark holds the mailbox.
+PaneClears == (screen = "in" /\ mark /\ OwnFailure) ~> ~mark
 
 =============================================================================

@@ -134,7 +134,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - written with `logged_out: :expired`, each turn an Enter ends draws "● Login expired ·
     Please run /login" and a `done` line; with `logged_out: :logged_out`, "● Stop hook feedback"
     and its result "Not logged in · Please run /login" (F-545's captures, F-563). An Enter of
-    `/login` clears what was drawn, and the turns after it end as usual. So does a turn once
+    `/login` draws its echo and "⎿  Login successful" under what was drawn, as F-857's
+    recording on 2.1.322 does, and the turns after it end as usual. The real CLI then sends
+    the failed turn again; the stand-in does not. The turns end as usual too once
     `$CLAUDE_CONFIG_DIR/.credentials.json` holds other bytes than at its start: a new login
     written outside it, which 2.1.322 takes up on its next request (F-571's new-1, F-582). The
     real CLI compares the file's modification time; the stand-in compares its bytes.
@@ -1132,10 +1134,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
           shown="$shown❯ /reload-plugins"$'\\n'
           [ -n "$reloaded" ] && shown="$shown  ⎿  Reloaded: 1 plugin · 0 skills · 0 agents · 0 hooks"$'\\n'
         fi
-        # A person's `/login` logs the session in and clears what was drawn, an assumption no
-        # capture shows (F-563's new-2); any other turn ends on the line again.
+        # A person's `/login` logs the session in and draws its success line (F-857's
+        # recording); any other turn ends on the line again.
         if [ -n "$lost" ] && [ "$box" = /login ]; then
-          shown='' lost=''
+          shown="$shown❯ /login"$'\\n'"  ⎿  Login successful"$'\\n' lost=''
         elif [ -n "$lost" ] && [ "$(creds)" != "$login_seen" ]; then
           # A login written since: this turn's request takes it up, and the turn ends on a reply.
           lost='' shown="$shown● Done."$'\\n'"✻ Baked for 0s · done"$'\\n'

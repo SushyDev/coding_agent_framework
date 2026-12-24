@@ -292,11 +292,16 @@ defmodule CodingAgentFramework.Sessions do
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
     `name` that are open, or only `sending`, as `Mailbox.open_to/3` answers them; a stop reads
     it (`stop/3`);
-  - `logged_out:`, `fn account, :expired | :logged_out -> :ok | refusal end`, as
-    `Logins.lost/4` answers: called once a look reads a running row's screen logged out
-    (F-563, `Login.tla`'s Read), from the look's task. The row records the line
-    (`Agents.logged_out/1`) once it answered `:ok`, and is not asked again until a look reads
-    anything else;
+  - `logged_out:`, `fn account, :expired | :logged_out, session_id -> :ok | refusal end`,
+    as `Logins.lost/4` answers with the session as its `session:` (F-857): called once a look
+    reads a running row's screen logged out (F-563, `Login.tla`'s Read), from the look's
+    task. The row records the line (`Agents.logged_out/1`) once it answered `:ok`, and is not
+    asked again until a look reads anything else;
+  - `pane_login:`, `fn account, session_id -> answer end`, as `Logins.pane_login/4` answers:
+    called from the look's task once a look reads that a person's `/login` in the row's pane
+    succeeded (the screen's `login: :success`, F-857, `Login.tla`'s PaneRead), once for that
+    line. An unknown answer does not count, so the next look calls again. A look that reads
+    the screen without the line lets a new line call again;
   - `waiter:`, `%{port: port, secret: secret}`, `Intake`'s: an interactive session's start
     puts the waiter hook (`Intake.waiter_hook/5`, with the host's sh and curl) into its launch
     overlay, beside the account's hooks, so `Mailbox` delivers to it ("Delivery into a main
@@ -1179,6 +1184,9 @@ defmodule CodingAgentFramework.Sessions do
         reaper: Keyword.get(opts, :reaper),
         open_to: Keyword.get(opts, :open_to),
         logged_out: Keyword.get(opts, :logged_out),
+        pane_login: Keyword.get(opts, :pane_login),
+        # The rows, by name, whose pane's success line has run its `pane_login:` (F-857).
+        pane_logins: MapSet.new(),
         acts: Keyword.get(opts, :acts),
         waiter: waiter,
         git: Programs.fetch(programs, :git),
@@ -2375,9 +2383,10 @@ defmodule CodingAgentFramework.Sessions do
   # that start, running, with no call under way for its name, and this read is the one asked
   # last (an answer's press drops the one before it). Its write may meet the busy store, and
   # then it is owed (F-824).
-  def handle_info({ref, {:menu_looked, name, started, answer, marked}} = message, state)
+  def handle_info({ref, {:menu_looked, name, started, answer, marked, ran}} = message, state)
       when is_reference(ref) do
     Process.demonitor(ref, [:flush])
+    state = pane_ran(state, name, answer, ran)
     {:noreply, owing(state, message, &menu_seen(&1, ref, name, started, answer, marked))}
   end
 
@@ -3248,7 +3257,9 @@ defmodule CodingAgentFramework.Sessions do
         reduce: state do
       state ->
         {inlet, name, release, started} = {state.inlet, row.name, row.release, row.started_at}
-        lost = {state.logged_out, row.account, Agents.logged_out(row)}
+        lost = {state.logged_out, row.account, row.session_id, Agents.logged_out(row)}
+        ran = MapSet.member?(state.pane_logins, name)
+        pane = {state.pane_login, row.account, row.session_id, ran}
 
         task =
           Task.async(fn ->
@@ -3259,7 +3270,8 @@ defmodule CodingAgentFramework.Sessions do
                 how, _ -> {:unknown, {how, :look}}
               end
 
-            {:menu_looked, name, started, answer, mark_lost(lost, answer)}
+            {:menu_looked, name, started, answer, mark_lost(lost, answer),
+             pane_login(pane, answer)}
           end)
 
         %{state | menus: Map.put(state.menus, name, task.ref)}
@@ -3269,10 +3281,10 @@ defmodule CodingAgentFramework.Sessions do
   # F-563 (`Login.tla`'s Read): the account marked from the look's task, so a slow mark never
   # holds this process, and only for a line the row has not recorded. With no `logged_out:`
   # there is nothing to mark, and the row records the line alone.
-  defp mark_lost({fun, account, nil}, {:ok, %{state: :logged_out, reason: reason}}) do
+  defp mark_lost({fun, account, session, nil}, {:ok, %{state: :logged_out, reason: reason}}) do
     if fun do
       try do
-        fun.(account, reason)
+        fun.(account, reason, session)
       catch
         how, _ -> {:unknown, {how, :logged_out}}
       end
@@ -3282,6 +3294,36 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp mark_lost(_lost, _answer), do: nil
+
+  # F-857 (`Login.tla`'s PaneRead): a person's `/login` in the pane succeeded, so `pane_login:`
+  # runs from the look's task, once for the line. Nil when nothing ran.
+  defp pane_login({fun, account, session, false}, {:ok, %{login: :success}})
+       when is_function(fun, 2) do
+    try do
+      fun.(account, session)
+    catch
+      how, _ -> {:unknown, {how, :pane_login}}
+    end
+  end
+
+  defp pane_login(_pane, _answer), do: nil
+
+  # The line ran once any answer but an unknown one came. A look that reads the screen without
+  # it lets a new line run again (`Login.tla`'s Type); a failed look reads nothing.
+  defp pane_ran(state, name, answer, ran) do
+    case answer do
+      {:ok, %{login: :success}} ->
+        if match?({:unknown, _}, ran) or ran == nil,
+          do: state,
+          else: %{state | pane_logins: MapSet.put(state.pane_logins, name)}
+
+      {:ok, _screen} ->
+        %{state | pane_logins: MapSet.delete(state.pane_logins, name)}
+
+      _failed ->
+        state
+    end
+  end
 
   # The row's record of the line (`Login.tla`'s Read and Clear): written once its mark answered
   # `:ok`, kept while the screen reads logged out, and cleared once a look reads anything else.

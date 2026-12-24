@@ -87,7 +87,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++
         ~w(prompts prompts_reader mains absent_mains limits stuck_backgrounds hooks_silent)a ++
-        ~w(interventions records mcp mcp_http ends refusals pane_watch feed_agents reconnects)a
+        ~w(interventions records mcp mcp_http ends refusals pane_watch feed_agents reconnects)a ++
+        ~w(login_events)a
 
     # A part per records repo the config declares (F-492).
     keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
@@ -1665,7 +1666,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).
     # A StopFailure or a quota_auto_resume_* is the limit's screen to read again (F-186).
     # An allow waits on its session's ConfigChange; an ended agent's rules go (sessions; F-385).
-    "intake" => [:prompts, :hooks_silent, :limits, :interventions, :refusals],
+    # A StopFailure or a Stop marks or clears a lost login (F-857).
+    "intake" => [:prompts, :hooks_silent, :limits, :interventions, :refusals, :login_events],
     # An idle turn's waiter is the moment `/mcp reconnect all` can be typed (F-720b).
     "waiters" => [
       :mailbox,
@@ -1674,7 +1676,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :limits,
       :interventions,
       :refusals,
-      :reconnects
+      :reconnects,
+      :login_events
     ],
     # A symptom the healer asks about is a remedy prompt (F-182); its answer is the healers'
     # clear (F-183).

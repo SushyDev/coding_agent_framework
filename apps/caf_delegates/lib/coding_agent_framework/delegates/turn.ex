@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
       iex> fold = %{gone: false, idle: true, last_result: nil,
       ...>   messages: %{"b1" => %{state: :delivered, result: %{text: "done"}}}}
       iex> Turn.next(row, fold)
-      {:finished, %{text: "done", subtype: nil, is_error: nil}}
+      {:finished, %{text: "done", subtype: nil, is_error: nil, error: nil}}
   """
 
   alias CodingAgentFramework.Delegates.Table
@@ -141,9 +141,10 @@ defmodule CodingAgentFramework.Delegates.Turn do
   reset.
 
   `{:logged_out, reason}` (F-570, `Login.tla`'s `Read` for a headless delegate): the result
-  that names the message is an error that reads the account's login lost
-  (`Stream.Fold.logged_out/1`, `reason` `:expired` or `:logged_out`). It is no report: the
-  turn ends failed, and the account is marked.
+  that names the message reads the account's login lost (`Stream.Fold.logged_out/1`: its
+  turn's last assistant line carries `error: "authentication_failed"`, F-857; `reason`
+  `:expired` or `:logged_out`). It is no report: the turn ends failed, and the account is
+  marked.
 
       iex> alias CodingAgentFramework.Delegates.Turn
       iex> limit = %{text: "You've hit your limit", api_error: "usage_limit_reached"}
@@ -153,7 +154,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
       :limited
       iex> Turn.next(%{brief_uuid: "b1", resume_uuid: "w1"}, fold)
       :limited
-      iex> lost = %{text: "Login expired · Please run /login", is_error: true}
+      iex> lost = %{text: "Login expired · Please run /login", error: "authentication_failed"}
       iex> fold = %{fold | messages: %{"b1" => %{state: :delivered, result: lost}}}
       iex> Turn.next(%{brief_uuid: "b1", resume_uuid: nil}, fold)
       {:logged_out, :expired}

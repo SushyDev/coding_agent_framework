@@ -99,10 +99,26 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       error: ~r/\A((?:API Error: \d{3}\b|Request timed out \(API_TIMEOUT_MS=).*)\z/u,
       # A turn that ends with the login lost (F-545's captures): a refresh refused, or a plan on
       # hold, draws the first as a reply; the credentials gone, the second as a result line.
+      # F-857 adds a helper's line seen on 23 December and F-571's revoked token, read as the
+      # first. 2.1.354 keeps this table.
       logged_out: %{
         "Login expired · Please run /login" => :expired,
+        "Login reached its time limit · Please run /login" => :expired,
+        "OAuth token revoked · Please run /login" => :expired,
         "Not logged in · Please run /login" => :logged_out
       },
+      # What helpers draw under a turn's last line while they run (`docs/cli-screens.md` S-35,
+      # as recorded there; no fixture holds it): the `Agent` call's block with its
+      # "Backgrounded agent" result, and the line that waits for them. A logged-out line is read
+      # past them (F-857).
+      notices: %{
+        agent: ~r/\A[●⏺] Agent\(.*\)\z/u,
+        backgrounded: ~r/\A  ⎿[ \x{a0}]+Backgrounded agent \(/u,
+        waiting: ~r/\A[·✢✳✶✻✽*] Waiting for \d+ background agents? to finish\z/u
+      },
+      # A person's `/login` in the pane that succeeded: the result line under its echo (F-857's
+      # recording, `pane-login-success`). 2.1.354 draws the same.
+      login_success: "Login successful",
       exited: "Resume this session with:",
       resume: "claude --resume ",
       # A menu's footer: most dialogs', a permission dialog's that offers to amend (F-228), and

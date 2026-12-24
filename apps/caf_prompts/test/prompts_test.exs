@@ -667,9 +667,9 @@ defmodule CodingAgentFramework.PromptsTest do
       lopts = [accounts: accounts, host: "test", db: db, run: fn _ -> said end, notify: notify]
       logins = start_supervised!({Logins, lopts})
 
-      lost = fn account, why ->
+      lost = fn account, why, session ->
         send(me, {:lost, account, why})
-        Logins.lost(logins, account, why, timeout: 5_000)
+        Logins.lost(logins, account, why, session: session, timeout: 5_000)
       end
 
       :ok = stop_supervised(:dialogs)
