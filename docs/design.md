@@ -7208,7 +7208,9 @@ The repo and its acts are the app's config, never the framework's code:
   would replace it. A new file must begin with a number handed out to its caller: else
   `{:not_reserved, name}`, or `{:reserved_by, other, key}` for another caller's number. A path
   in the checkout outside the folder is refused `{:outside_folder, path}`, and a folder outside
-  the checkout `{:unchecked_folder, path}`: the check cannot tell where its files land. A
+  the checkout `{:unchecked_folder, path}`: the check cannot tell where its files land. The
+  check reads the whole listing at origin; one of 16 MiB or more is refused
+  `{:listing_too_long, command}`, never read in part (F-867). A
   refused land runs nothing. A holder may land its number past its deadline, as no one else is
   ever handed it. A land ends only its caller's reservations. Every new record's number comes
   from `next_number`: without a reservation the check knows no prefix to read a number by.

@@ -542,6 +542,36 @@ defmodule CodingAgentFramework.RepoActsTest do
       end
     end
 
+    # F-867: the listing at origin is longer than the output the part keeps of an act, and git
+    # sorts names as text, so K-1 and K-10000 come first in it.
+    test "a folder whose listing is long is still read whole", c do
+      long = String.duplicate("x", 70)
+
+      for n <- 2_000..3_199,
+          do: File.write!(Path.join(c.work, "facts/K-#{n}-#{long}.md"), "#{n}")
+
+      File.write!(Path.join(c.work, "facts/K-10000.md"), "ten thousand")
+      commit!(c.git, c.work, "many")
+      listed = run!(c.git, ["-C", c.work, "ls-tree", "--name-only", "HEAD", "facts/"], c.dir)
+      assert byte_size(listed) > 65_536
+
+      repos = c.start.(%{})
+      # An edit of a record at origin, by a caller with no number.
+      assert land(c, repos, "m2", "K-1.md") == {:ok, ["landed 1"]}
+      assert at_origin(c, "facts/K-1.md") == "m2 K-1.md"
+
+      # The next number is past the highest one.
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 10_001}
+
+      # A number taken by hand is seen, so its holder's land does not go beside it.
+      run!(c.git, ["pull", "-q", "--ff-only", "origin", "main"], c.work)
+      File.write!(Path.join(c.work, "facts/K-10001-hand.md"), "by hand")
+      commit!(c.git, c.work, "by hand")
+
+      assert land(c, repos, "m1", "K-10001.md") ==
+               {:refused, {:taken_at_origin, "facts/K-10001-hand.md"}}
+    end
+
     test "a holder's first land over a record pushed by hand is refused, never replaces it", c do
       repos = c.start.(%{})
 
