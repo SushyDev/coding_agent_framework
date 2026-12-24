@@ -49,16 +49,20 @@ defmodule CodingAgentFramework.AbsentMains do
   alias CodingAgentFramework.{Acts, Sessions, Watch}
   alias CodingAgentFramework.Mains.Starts
   alias CodingAgentFramework.Recoveries.Cut
+  alias CodingAgentFramework.Store.Queued
 
   @kind "absent_main"
   @remedy "resume"
   @timeout 330_000
+  # A check that could not read brings the next one this much later (F-860).
+  @again_after 5_000
 
   @doc """
   Starts the healer. Options: `agents:` (a `Sessions.Agents` reader), `acts:`, `watch:`,
   `mains_db:` (`Mains`' file, whose start rows a waited resume is read from), `resume:` (name
   -> `{:ok, _} | {:refused, _} | {:unknown, _}`), `host:` (for its actor,
-  `absent_mains:<host>`) and optionally `clock:` (ms). Fails to start with `Acts`' answer when
+  `absent_mains:<host>`) and optionally `clock:` (ms) and `again_after:` (ms after a check that
+  could not read before the next one, default 5 s). Fails to start with `Acts`' answer when
   it cannot close the rows a restart cut, or the file's refusal.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -117,6 +121,8 @@ defmodule CodingAgentFramework.AbsentMains do
         resume: Keyword.fetch!(opts, :resume),
         actor: "absent_mains:#{Keyword.fetch!(opts, :host)}",
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+        again: nil,
+        again_after: Keyword.get(opts, :again_after, @again_after),
         cut: :owed
       }
 
@@ -135,10 +141,13 @@ defmodule CodingAgentFramework.AbsentMains do
   end
 
   @impl true
+  # One check answers every `:check` queued before its first read; one that comes after brings
+  # one more (`model/tla/CueMerge.tla`, F-860). A check that could not read arms a bounded timer.
   def handle_info(:check, s) do
+    Queued.take(:check)
     s = take_cut(s)
-    if s.cut == :done, do: check_now(s)
-    {:noreply, s}
+    outcome = if s.cut == :done, do: check_now(s), else: s.cut
+    {:noreply, %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}}
   end
 
   # A claim this actor wrote, or a person's it took (F-192), and did not act on: never acted on;

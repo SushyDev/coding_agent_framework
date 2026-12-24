@@ -1777,6 +1777,50 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
   end
 
+  # F-860, `CueMerge.tla`: each new offset of a working delegate that a settle reads arms its own
+  # `:deadline` at the stall bound, so its wakes come as often as it writes. One settle answers
+  # every cue and every `:deadline` queued before it starts. The trace session is this test's
+  # own: it counts the wakes the process arms and the settles it runs.
+  test "one settle answers the queued deadlines and cues, though each offset arms a wake", ctx do
+    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000])
+    {id, name, _u, _path} = open_turn(ctx)
+    %{session_id: sid} = Agents.get(ctx.agents, name)
+    shell!(ctx, sid)
+    hook!(ctx, sid)
+    first = stall_seen(ctx, id, :none)
+
+    session = :trace.session_create(:merged_deadlines, self(), [])
+    1 = :trace.process(session, ctx.delegates, true, [:call, :arity])
+
+    1 =
+      :trace.function(session, {:erlang, :send_after, 4}, [{[:_, :_, :deadline, :_], [], []}], [])
+
+    1 = :trace.function(session, {Delegates, :settle, 1}, true, [:local])
+
+    Enum.reduce(1..10, first, fn _, offset ->
+      hook!(ctx, sid)
+      stall_seen(ctx, id, offset)
+    end)
+
+    trace_delivered(ctx.delegates)
+    assert trace_count({:erlang, :send_after, 4}) >= 10
+    trace_count({Delegates, :settle, 1})
+
+    :sys.suspend(ctx.delegates)
+
+    for _ <- 1..100 do
+      send(ctx.delegates, :deadline)
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    end
+
+    :sys.resume(ctx.delegates)
+    :sys.get_state(ctx.delegates)
+    trace_delivered(ctx.delegates)
+    # One for all two hundred; a wake of `again/1` that fires after its read brings one more.
+    assert trace_count({Delegates, :settle, 1}) in 1..2
+    :trace.session_destroy(session)
+  end
+
   # F-722, `Watchdog.tla`'s WaitNotStall: the delegate's turn ended with a heavy run open whose
   # lease ask the `Scheduler` holds queued, the one slot held by other work. It waits; it is not
   # stalled. Past both bounds while queued, its parent is told nothing and its row stays
@@ -2802,6 +2846,20 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # Cues until the watchdog reads a stall state at an offset other than `before`; its offset.
+  # Every trace message the process made so far has come.
+  defp trace_delivered(pid) do
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
+  end
+
+  defp trace_count(mfa, n \\ 0) do
+    receive do
+      {:trace, _, :call, ^mfa} -> trace_count(mfa, n + 1)
+    after
+      0 -> n
+    end
+  end
+
   defp stall_seen(ctx, id, before) do
     {:ok, offset} =
       await(fn ->

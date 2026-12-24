@@ -116,6 +116,7 @@ defmodule CodingAgentFramework.Limits do
   alias CodingAgentFramework.Usage.Limit, as: Record
   alias CodingAgentFramework.Usage.Room
   alias CodingAgentFramework.Recoveries.Cut
+  alias CodingAgentFramework.Store.Queued
 
   @margin 120_000
   @credits 600_000
@@ -130,6 +131,8 @@ defmodule CodingAgentFramework.Limits do
   # A weekly window is 7 days; a claim older than that names a crossing already reset.
   @week 8 * 86_400_000
   @timeout 60_000
+  # A check that could not read brings the next one this much later (F-860).
+  @again_after 5_000
   @limit_api "usage_limit_reached"
   # One text for every agent (F-187's new-3): true whether it moved or waited for the reset.
   @word "Your turn stopped at a usage limit. Go on with your task from where it stopped."
@@ -164,7 +167,9 @@ defmodule CodingAgentFramework.Limits do
   long the account's prompt waits for an answer before it moves each main it lists to an
   account with room, default 30 min), `share:` (the share of an account's weekly
   allowance, above 0 and at most 1, at which its agents move, default 0.9: the design's 90 %),
-  `share_cap:` (share moves open at once, default 3) and `clock:` (ms).
+  `share_cap:` (share moves open at once, default 3), `again_after:` (ms after a check that could
+  not read, the `Watch` or the restart's cut not answering, before the next one, default 5 s)
+  and `clock:` (ms).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -288,6 +293,8 @@ defmodule CodingAgentFramework.Limits do
       bound: Keyword.get(opts, :bound, @bound),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
       timer: nil,
+      again: nil,
+      again_after: Keyword.get(opts, :again_after, @again_after),
       cut: :owed
     }
 
@@ -333,7 +340,13 @@ defmodule CodingAgentFramework.Limits do
   end
 
   @impl true
-  def handle_info(:check, s), do: {:noreply, elem(check_now(s), 1)}
+  # One check answers every `:check` queued before its first read; one that comes after brings
+  # one more (`model/tla/CueMerge.tla`, F-860). A check that could not read arms a bounded timer.
+  def handle_info(:check, s) do
+    Queued.take(:check)
+    {outcome, s} = check_now(s)
+    {:noreply, %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}}
+  end
 
   defp check_now(s) do
     case take_cut(s) do
