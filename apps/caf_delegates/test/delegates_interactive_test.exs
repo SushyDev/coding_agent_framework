@@ -594,6 +594,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # the row is settled at once with the notice, never with the waiting turn's reply as report.
   test "a process gone with background work open is settled with a notice", ctx do
     {id, name, _u, _path} = open_turn(ctx)
+    settled!(ctx, name)
     assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
     assert {:ok, %{taken_by: "open_work", text: text}} =
@@ -915,6 +916,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert {:unknown, {:turn_unread, :no_line}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
+  end
+
+  # The start's first turn has ended (F-401): a stop before that is refused `not_idle`.
+  defp settled!(ctx, name) do
+    pid = Agents.get(ctx.agents, name).pid
+    assert {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(30_000))
   end
 
   # The brief's turn of an interactive delegate: a `Bash` call in the background, its result
@@ -2341,6 +2348,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     lines(path, [user(text), hit])
     # The process ends at its limit (a person's exit, say): no kill, no report.
+    settled!(ctx, name)
     assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
     for _ <- 1..3, do: cue_until(ctx, id, fn _ -> true end)
