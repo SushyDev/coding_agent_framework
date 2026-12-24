@@ -36,12 +36,19 @@ defmodule CodingAgentFramework.ScriptedApi do
     `invalid_request_error`); `{:error, status, message}` names its message, for the texts the
     CLI matches (`docs/build-notes/F-545.md`);
   - `{:stall, ms}`: no answer; the connection closes after `ms`, past the CLI's
-    `API_TIMEOUT_MS`.
+    `API_TIMEOUT_MS`;
+  - `{:usage, tokens, step}`: a `:text` or `:tool` step whose answer reports `tokens` input
+    tokens, so the CLI reads its context as that full (F-884);
+  - `{:hold, ms, step}`: the answer's status and first events, then nothing until `release/1`,
+    `ms` at most, then the rest: a test acts while the answer is under way (F-884). A step that
+    streams no events is answered whole once released.
 
   A request that asks for a compaction (its last user text holds "Your summary should include
   the following sections:") gets a summary with one section per numbered heading of the
   prompt's `<summary>` example, in its order, whatever the scenario. Its log entry's scenario
   is `"compact"` and its `titles` are those headings, so a test sees what the prompt asked for.
+  `compact:` scripts those answers instead (F-884): a list of steps, one per compaction request
+  in the order they come, where `:summary` is that summary. A request past its end gets it too.
 
   Every answer carries the `anthropic-ratelimit-unified-*` headers the CLI reads for its limits
   and its status line. Their names and values are F-506's measured set (`docs/cli-screens.md`,
@@ -66,8 +73,9 @@ defmodule CodingAgentFramework.ScriptedApi do
 
   @doc """
   Starts the server. Options: `dir:` (where the authority's `ca.pem` goes), `script:` (the
-  scenarios), and `accounts:`, a map of `{method, host, path}` to `{status, body}` that replaces
-  the default account answers (`answers/0`).
+  scenarios), `compact:` (the compaction requests' steps, none by default), and `accounts:`, a
+  map of `{method, host, path}` to `{status, body}` that replaces the default account answers
+  (`answers/0`).
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -95,6 +103,9 @@ defmodule CodingAgentFramework.ScriptedApi do
   request's bearer token, or nil: which login the CLI used.
   """
   def requests(api), do: GenServer.call(api, :requests)
+
+  @doc "Lets every answer a `:hold` step holds now go on. Answers how many it released."
+  def release(api), do: GenServer.call(api, :release)
 
   @doc """
   Replaces account answers from now on, as `start_link/1`'s `accounts:` does: a plan that
@@ -176,6 +187,8 @@ defmodule CodingAgentFramework.ScriptedApi do
        ca: ca,
        listen: listen,
        script: script,
+       compact: Keyword.get(opts, :compact, []),
+       held: [],
        accounts: Map.merge(answers(), Keyword.get(opts, :accounts, %{})),
        log: [],
        first: %{}
@@ -186,6 +199,11 @@ defmodule CodingAgentFramework.ScriptedApi do
   def handle_call(:info, _from, s), do: {:reply, Map.take(s, [:port, :ca]), s}
   def handle_call(:requests, _from, s), do: {:reply, Enum.reverse(s.log), s}
 
+  def handle_call(:release, _from, s) do
+    for pid <- s.held, do: send(pid, :release)
+    {:reply, length(s.held), %{s | held: []}}
+  end
+
   def handle_call({:account, method, host, path, token}, _from, s) do
     {status, body} = Map.get(s.accounts, {method, host, path}, {404, not_found()})
     entry = %{method: method, host: host, path: path, scenario: nil, status: status, token: token}
@@ -195,7 +213,7 @@ defmodule CodingAgentFramework.ScriptedApi do
   def handle_call({:put_accounts, answers}, _from, s),
     do: {:reply, :ok, %{s | accounts: Map.merge(s.accounts, answers)}}
 
-  def handle_call({:messages, request, token}, _from, s) do
+  def handle_call({:messages, request, token}, {from, _tag}, s) do
     now = System.os_time(:second)
 
     {name, s} =
@@ -213,19 +231,25 @@ defmodule CodingAgentFramework.ScriptedApi do
            %{scenario: if(name == :side, do: :side, else: elem(name, 0))}}
 
         titles ->
-          {summary(titles, script, now), %{scenario: "compact", titles: titles}}
+          served = Enum.count(s.log, &(&1.scenario == "compact"))
+          step = Enum.at(s.compact, served, :summary)
+          {step(step, titles, script, now), %{scenario: "compact", titles: titles}}
       end
 
     answer = if request["stream"] == true, do: answer, else: whole(answer)
+    s = if match?({:hold, _, _}, answer), do: %{s | held: [from | s.held]}, else: s
 
     entry =
       Map.merge(
-        %{method: "POST", host: nil, path: "/v1/messages", status: elem(answer, 0), token: token},
+        %{method: "POST", host: nil, path: "/v1/messages", status: status(answer), token: token},
         entry
       )
 
     {:reply, answer, %{s | log: [entry | s.log]}}
   end
+
+  defp status({:hold, _ms, answer}), do: status(answer)
+  defp status(answer), do: elem(answer, 0)
 
   # A `:limit_soon` step's reset counts from its scenario's first request; before that request
   # the step is `:pending`, which no answer names.
@@ -288,7 +312,15 @@ defmodule CodingAgentFramework.ScriptedApi do
     steps = Map.get(script, name, [])
     passed = Enum.count(steps, &match?({:limit, _, at} when at <= now, &1))
 
-    case Enum.at(steps, step + passed, {:text, "Done."}) do
+    step(Enum.at(steps, step + passed, {:text, "Done."}), [], script, now)
+  end
+
+  # One step's answer; `titles` are a compaction request's headings, for `:summary`.
+  defp step(step, titles, script, now) do
+    case step do
+      :summary ->
+        summary(titles, script, now)
+
       {:text, text} ->
         reply([{:text, text}], "end_turn", script, now)
 
@@ -297,6 +329,16 @@ defmodule CodingAgentFramework.ScriptedApi do
 
       {:tool, tool, input} ->
         reply([{:text, "Calling #{tool}."}, {:tool, tool, input}], "tool_use", script, now)
+
+      {:usage, tokens, {:text, text}} ->
+        reply([{:text, text}], "end_turn", script, now, tokens)
+
+      {:usage, tokens, {:tool, tool, input}} ->
+        blocks = [{:text, "Calling #{tool}."}, {:tool, tool, input}]
+        reply(blocks, "tool_use", script, now, tokens)
+
+      {:hold, ms, step} ->
+        {:hold, ms, step(step, titles, script, now)}
 
       {:limit, window, at} ->
         limit(window, at)
@@ -399,6 +441,7 @@ defmodule CodingAgentFramework.ScriptedApi do
     {200, [{"content-type", "application/json"} | headers], JSON.encode!(message)}
   end
 
+  defp whole({:hold, ms, answer}), do: {:hold, ms, whole(answer)}
   defp whole(error), do: error
 
   defp block({{:text, text}, i}),
@@ -564,14 +607,42 @@ defmodule CodingAgentFramework.ScriptedApi do
     end
   end
 
-  defp respond({_, send} = io, server, host, rest, {status, out, payload}) do
+  # A held answer sends its head and its first two events (the message's start and its block's),
+  # so the CLI reads an answer under way, then waits for `release/1`.
+  defp respond({_, send} = io, server, host, rest, {:hold, ms, answer}) do
+    text = text(answer)
+
+    first =
+      case String.split(text, "\n\n", parts: 3) do
+        [one, two, _] -> byte_size(one) + byte_size(two) + 4
+        _ -> 0
+      end
+
+    <<now::binary-size(^first), later::binary>> = text
+    if first > 0, do: send.(now)
+
+    receive do
+      :release -> :ok
+    after
+      ms -> :ok
+    end
+
+    send.(later)
+    serve(io, server, host, rest)
+  end
+
+  defp respond({_, send} = io, server, host, rest, answer) do
+    send.(text(answer))
+    serve(io, server, host, rest)
+  end
+
+  defp text({status, out, payload}) do
     lines = ["HTTP/1.1 #{status} Scripted", "content-length: #{byte_size(payload)}"]
 
     lines =
       lines ++ ["request-id: req_scripted"] ++ Enum.map(out, fn {k, v} -> "#{k}: #{v}" end)
 
-    send.(Enum.join(lines, "\r\n") <> "\r\n\r\n" <> payload)
-    serve(io, server, host, rest)
+    Enum.join(lines, "\r\n") <> "\r\n\r\n" <> payload
   end
 
   defp decode(body) do
