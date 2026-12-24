@@ -194,6 +194,7 @@ defmodule CodingAgentFramework.Delegates do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Queued
   alias CodingAgentFramework.Store.Skip
   require Logger
 
@@ -218,6 +219,8 @@ defmodule CodingAgentFramework.Delegates do
   # F-355: what a settle's row step may take in all, its reads together, by default: half a
   # fix's state read, so a read that waited out one row still has half its bound left.
   @row_budget 7_500
+  # F-860: a settle that runs longer than this (ms) logs its length and the queue it left.
+  @long_settle 10_000
   # What a fix's read leaves of the caller's bound, for the answer to reach it in time.
   @room 500
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
@@ -978,10 +981,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   @impl true
-  def handle_cast(:cue, s) do
-    drain_cues()
-    {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
-  end
+  def handle_cast(:cue, s), do: {:noreply, merged(s)}
 
   def handle_cast(:seats, s) do
     drain_seats()
@@ -1005,6 +1005,27 @@ defmodule CodingAgentFramework.Delegates do
   # F-261: on a busy host cues come faster than a settle ends, and each queued cue would run a
   # whole settle of its own while a fix's call waits behind them all. A settle reads every row
   # afresh, so one settle answers every cue queued before it.
+  # One settle answers every cue and every `:deadline` queued before its first read; one that
+  # comes after brings one more (`model/tla/CueMerge.tla`, F-860). A wake whose timer fired is
+  # taken as a cue is: the settle reads afresh. A settle that could not read leaves its own
+  # timer (`again/1`, `woken/2`), as before.
+  defp merged(s) do
+    drain_cues()
+    Queued.take(:deadline)
+    started = System.monotonic_time(:millisecond)
+    s = Skip.tick(__MODULE__, s, &settle/1)
+    long(System.monotonic_time(:millisecond) - started)
+    s
+  end
+
+  # Once per settle, so the next live start shows how long one ran and what waited behind it.
+  defp long(ms) when ms > @long_settle do
+    {:message_queue_len, queued} = Process.info(self(), :message_queue_len)
+    Logger.warning("Delegates' settle took #{ms} ms and left #{queued} messages queued")
+  end
+
+  defp long(_ms), do: :ok
+
   defp drain_cues do
     receive do
       {:"$gen_cast", :cue} -> drain_cues()
@@ -1240,7 +1261,7 @@ defmodule CodingAgentFramework.Delegates do
     {:noreply, s}
   end
 
-  def handle_info(:deadline, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
+  def handle_info(:deadline, s), do: {:noreply, merged(s)}
 
   def handle_info({:lease, _request, _answer} = message, s) do
     {_ok_or_busy, s} = taken(message, s)

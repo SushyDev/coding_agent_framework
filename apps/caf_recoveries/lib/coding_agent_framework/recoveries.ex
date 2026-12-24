@@ -87,8 +87,11 @@ defmodule CodingAgentFramework.Recoveries do
 
   alias CodingAgentFramework.{Acts, Holder, Sessions, Tmux, TmuxSampler, Watch}
   alias CodingAgentFramework.Recoveries.Cut
+  alias CodingAgentFramework.Store.Queued
 
   @timeout 60_000
+  # A check that could not read brings the next one this much later (F-860).
+  @again_after 5_000
   @lost [:unviewed, :no_server]
   # Each act's symptom kind on the allow-list.
   @kinds %{"reopen" => "lost_viewer", "end" => "end_owed"}
@@ -99,7 +102,8 @@ defmodule CodingAgentFramework.Recoveries do
   the ends owed), `server:` (its `Tmux` server, for the key and the viewers it opens), `acts:` (the instance's `Acts`), `watch:` (the instance's `Watch`: the symptom record and the allow-list),
   and optionally `size:` (a viewer's `{columns, rows}`, default `{200, 50}`), `max_age:` (ms,
   default 30 000), `window:` (ms, default 60 000), `end_grace:` (ms between an end's TERM and
-  its KILL, default 5 000) and `clock:` (a function answering the time in ms, by default the
+  its KILL, default 5 000), `again_after:` (ms after a check that could not read before the next
+  one, default 5 000) and `clock:` (a function answering the time in ms, by default the
   system's; give the sampler and `Acts` the same one). It fails to start with
   `{:host_mismatch, server_host, holder_host}`, or `Acts`' answer when it cannot close the rows
   a restart cut.
@@ -215,6 +219,8 @@ defmodule CodingAgentFramework.Recoveries do
          # The keys of the lost viewers in the last two samples checked, by `read_at`.
          last: nil,
          before: nil,
+         again: nil,
+         again_after: Keyword.get(opts, :again_after, @again_after),
          cut: :owed
        }, {:continue, :interrupt}}
     else
@@ -240,9 +246,12 @@ defmodule CodingAgentFramework.Recoveries do
   end
 
   @impl true
+  # One check answers every `:check` queued before its first read; one that comes after brings
+  # one more (`model/tla/CueMerge.tla`, F-860). A check that could not read arms a bounded timer.
   def handle_info(:check, state) do
-    {_, state} = check_now(state)
-    {:noreply, state}
+    Queued.take(:check)
+    {outcome, state} = check_now(state)
+    {:noreply, %{state | again: Queued.again(outcome, state.again, :check, state.again_after)}}
   end
 
   # The rows that wait for a person, never cleared: a loss that repeated, or an end that settled

@@ -48,19 +48,23 @@ defmodule CodingAgentFramework.StuckBackgrounds do
   alias CodingAgentFramework.{Acts, Holder, Recoveries, Sessions, Watch}
   alias CodingAgentFramework.StuckBackgrounds.Groups
   alias CodingAgentFramework.Recoveries.Cut
+  alias CodingAgentFramework.Store.Queued
 
   @kind "stuck_background"
   @remedy "end"
   @quiet 600_000
   @timeout 30_000
+  # A check that could not read brings the next one this much later (F-860).
+  @again_after 5_000
 
   @doc """
   Starts the healer. Options: `agents:` (a `Sessions.Agents` reader), `folds:`, `acts:`,
   `watch:`, `host:` (for its actor, `stuck_backgrounds:<host>`), and either `holder:` and
   `programs:` or the functions they make: `groups:` (a record to `Groups.read/3`'s answer) and
   `signal:` (a group's record to `Holder.Process.signal/4`'s). Optionally `quiet:` (ms with no
-  CPU time, default ten minutes), `interval:` (ms between checks; without it, only at cues)
-  and `clock:` (ms). Fails to start with `Acts`' answer when it
+  CPU time, default ten minutes), `interval:` (ms between checks; without it, only at cues),
+  `again_after:` (ms after a check that could not read before the next one, when no `interval:`
+  is given, default 5 s) and `clock:` (ms). Fails to start with `Acts`' answer when it
   cannot close the rows a restart cut, or with the programs a record needs.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -131,6 +135,8 @@ defmodule CodingAgentFramework.StuckBackgrounds do
         actor: "stuck_backgrounds:#{Keyword.fetch!(opts, :host)}",
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         seen: %{},
+        again: nil,
+        again_after: Keyword.get(opts, :again_after, @again_after),
         cut: :owed
       }
 
@@ -168,11 +174,24 @@ defmodule CodingAgentFramework.StuckBackgrounds do
   end
 
   @impl true
-  def handle_info(:check, s), do: {:noreply, elem(check_now(s), 1)}
+  # One check answers every `:check` queued before its first read; one that comes after brings
+  # one more (`model/tla/CueMerge.tla`, F-860). A tick is a check too. A
+  # check that could not read is brought again by the next tick, or without `interval:` by a
+  # bounded timer.
+  def handle_info(:check, s), do: {:noreply, merged(s)}
 
   def handle_info(:tick, s) do
     if s.interval, do: Process.send_after(self(), :tick, s.interval)
-    {:noreply, elem(check_now(s), 1)}
+    {:noreply, merged(s)}
+  end
+
+  defp merged(s) do
+    Queued.take(:check)
+    {outcome, s} = check_now(s)
+
+    if s.interval,
+      do: s,
+      else: %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}
   end
 
   defp check_now(s) do
