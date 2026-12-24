@@ -140,7 +140,8 @@ defmodule CodingAgentFramework.TrackerLoadTest do
 
   test "a loader that dies fails what it left, and the next call starts one, the culprit last" do
     [a, b] = [table([row(1, "running")]), table([])]
-    t = start([{"sessions:h", :agents, table: a}, {"stream:h", :stream, table: b}])
+    # Given last, the agents are read first.
+    t = start([{"stream:h", :stream, table: b}, {"sessions:h", :agents, table: a}])
 
     log =
       capture_log(fn ->
