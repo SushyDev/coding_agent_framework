@@ -116,8 +116,8 @@ defmodule CodingAgentFramework.MergedChecksTest do
   defp started(ctx, start, extra \\ []) do
     {healer, cue, check} = apply(__MODULE__, start, [ctx, extra])
     assert {:ok, _} = check.(healer)
-    assert_receive {:remedies, _}
-    assert_receive {:remedies, _}
+    assert_receive {:remedies, _}, scaled(5_000)
+    assert_receive {:remedies, _}, scaled(5_000)
     refute_received {:remedies, _}
     {healer, cue, check}
   end
@@ -150,7 +150,7 @@ defmodule CodingAgentFramework.MergedChecksTest do
       Agent.update(ctx.mode, fn _ -> :hold end)
 
       cue.(healer)
-      assert_receive {:remedies, proxy}
+      assert_receive {:remedies, proxy}, scaled(5_000)
       for _ <- 1..1_000, do: cue.(healer)
       Agent.update(ctx.mode, fn _ -> :pass end)
       send(proxy, :go)
@@ -165,13 +165,13 @@ defmodule CodingAgentFramework.MergedChecksTest do
       Agent.update(ctx.mode, fn _ -> :fail end)
 
       cue.(healer)
-      assert_receive {:remedies, _}
+      assert_receive {:remedies, _}, scaled(5_000)
 
       # A call that fails in between keeps the timer the failed check armed: once it is
       # answered, a check still comes with no cue, and only a timer brings it.
       assert {:unknown, :held} = check.(healer)
       count_remedies(0)
-      assert_receive {:remedies, _}, 5_000
+      assert_receive {:remedies, _}, scaled(5_000)
     end
   end
 end

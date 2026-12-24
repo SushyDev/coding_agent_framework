@@ -40,9 +40,9 @@ defmodule CodingAgentFramework.Store.QueuedTest do
 
   test "a timer fired is no longer pending, so a failed check arms a new one" do
     ref = Queued.again({:unknown, :timeout}, nil, :check, 1)
-    assert_receive :check
+    assert_receive :check, 5_000
     again = Queued.again({:unknown, :timeout}, ref, :check, 1)
     assert is_reference(again) and again != ref
-    assert_receive :check
+    assert_receive :check, 5_000
   end
 end

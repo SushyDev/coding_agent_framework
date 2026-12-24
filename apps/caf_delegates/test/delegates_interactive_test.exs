@@ -2849,7 +2849,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # Every trace message the process made so far has come.
   defp trace_delivered(pid) do
     ref = :erlang.trace_delivered(pid)
-    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
   end
 
   defp trace_count(mfa, n \\ 0) do

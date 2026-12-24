@@ -215,7 +215,9 @@ defmodule CodingAgentFramework.AbsentMainsTest do
       {:ok, %{name: name}}
     end
 
+    # F-860: a failed check brings the next by a timer; kept past the test, only its checks run.
     opts = [agents: ctx.agents, acts: ctx.acts, watch: ctx.watch, host: "test", clock: ctx.clock]
+    opts = [again_after: 600_000] ++ opts
 
     :ok = :sys.suspend(ctx.acts)
     {:ok, healer} = AbsentMains.start_link([mains_db: ctx.db, resume: resume] ++ opts)
