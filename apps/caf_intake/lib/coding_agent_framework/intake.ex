@@ -1276,7 +1276,8 @@ defmodule CodingAgentFramework.Intake do
               hold
 
             :tool ->
-              ask(state, id, hold, state.pre_tool_use, &tool_event(row, &1, &2))
+              until = at + state.deadlines[kind]
+              ask(state, id, hold, state.pre_tool_use, &tool_event(row, &1, &2), until)
 
             :post_tool ->
               ask(state, id, hold, post_decider(state, row, stored), &tool_event(row, &1, &2))
@@ -1338,13 +1339,36 @@ defmodule CodingAgentFramework.Intake do
   defp hold_data(_kind, _row), do: nil
 
   # Spec action ToolHeld: the app's callback is asked in a process of its own, with the event
-  # `event` builds there from the account and the `agent` lookup.
-  defp ask(state, id, hold, callback, event) do
+  # `event` builds there from the account and the `agent` lookup. `until` is a PreToolUse's
+  # deadline, wall-clock ms, for `keep_deny/3`; `nil` for the other kinds.
+  defp ask(state, id, hold, callback, event, until \\ nil) do
     {me, %{agent: agent}} = {self(), state}
-    ask = fn -> send(me, {:tool_answer, id, callback.(event.(hold.account, agent))}) end
+
+    ask = fn ->
+      answer = callback.(event.(hold.account, agent))
+      keep_deny(hold, answer, until)
+      send(me, {:tool_answer, id, answer})
+    end
+
     {_, wmon} = spawn_monitor(ask)
     Map.put(hold, :wmon, wmon)
   end
+
+  # F-851, `HoldBusy.tla`'s Answers: a PreToolUse deny given before the deadline goes to the
+  # plug too, from the callback's own process, so a step that holds this process past the plug's
+  # bound never turns it into an empty response. The plug sends it at its bound or at this
+  # process's end; this process still reads the answer and writes the row as before. Its body
+  # is the one `tool_answered/4` sends. An allow, an ask, a correction and a late deny are not
+  # kept: only a deny may go out before its row says deciding.
+  defp keep_deny(%{kind: :tool, pid: pid, ref: ref}, answer, until) when is_integer(until) do
+    with {:decision, body} <- tool_answer(:tool, answer),
+         true <- deny?(body),
+         true <- now() < until do
+      send(pid, {ref, {:kept, body}})
+    end
+  end
+
+  defp keep_deny(_hold, _answer, _until), do: :ok
 
   # A PostToolUse's decider: the app's callback (a pass without one), then, with
   # `tool_context:`, the `now` rows for the session, added to the answer's context (F-458,
