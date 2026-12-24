@@ -2023,13 +2023,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # F-877, `Watchdog.tla`'s WaitNotStall: the pass asks the Scheduler of a row only once its
   # stall bound is due, again a rest later while it waits, and tells no stall for a wait.
   test "the pass asks for a row's lease waits only once its stall bound is due", ctx do
-    {id, name, _u, _path} = open_turn(ctx)
-    %{session_id: sid} = Agents.get(ctx.agents, name)
+    # No work open after its turn, so the open bound asks for no waits: only the pass does.
+    {id, sid} = idle_delegate(ctx, "unit/one")
+    %{name: name} = Table.get(ctx.dtable, id)
     queued = %{queued: [%{id: "run:tu-1", class: :heavy, place: 1}], answered: nil}
     sched = start_supervised!({__MODULE__.Waits, {self(), queued}})
     opts = [stall_bound: 60_000, scheduler: sched]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
-    shell!(ctx, sid)
+    shell!(ctx, sid, "busy")
     hook!(ctx, sid)
     stall_seen(ctx, id, :none)
     Agent.update(ctx.clock, &(&1 + 59_000))
