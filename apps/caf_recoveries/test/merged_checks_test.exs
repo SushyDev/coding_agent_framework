@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.MergedChecksTest do
       acts: ctx.acts,
       watch: ctx.proxy,
       host: "test",
-      transcripts: fn _account -> {:ok, %{rows: []}} end,
+      transcript: fn _account, _sid -> {:refused, :unknown_session} end,
       folds: fn -> {:ok, %{rows: []}} end,
       look: fn _row -> {:ok, %{state: :idle}} end,
       word: fn _name, _text, _key -> {:ok, {:queued, 1}} end

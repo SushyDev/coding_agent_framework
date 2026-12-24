@@ -950,7 +950,9 @@ defmodule CodingAgentFramework.PromptsTest do
         watch: ctx.watch,
         host: "test",
         margin: 1_000,
-        transcripts: fn _account -> {:ok, %{rows: transcripts}} end,
+        transcript: fn _account, sid ->
+          {:ok, Enum.find(transcripts, &(&1.session_id == sid))}
+        end,
         folds: fn -> {:ok, %{rows: []}} end,
         look: fn
           %{name: "alpha"} -> {:ok, %{state: :idle, box: :empty}}

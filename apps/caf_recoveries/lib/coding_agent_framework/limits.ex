@@ -141,7 +141,7 @@ defmodule CodingAgentFramework.Limits do
   Starts the healer. Options: `agents:` (a `Sessions.Agents` reader), `sessions:`, `acts:`,
   `watch:`, `host:` (its actor, `limits:<host>`), and the functions it reads and acts by:
 
-  - `transcripts:`, account -> `Transcripts.rows/3`'s answer;
+  - `transcript:`, `(account, session_id) ->` `Transcripts.session/4`'s answer;
   - `folds:`, `-> {:ok, %{rows: folds}}`, `Stream.rows/2`'s;
   - `look:`, agent row -> `Inlet.look/4`'s answer for its pane;
   - `word:`, `(name, text, key) ->` `Mailbox.notify/4`'s answer;
@@ -272,7 +272,7 @@ defmodule CodingAgentFramework.Limits do
       sessions: sessions,
       acts: Keyword.fetch!(opts, :acts),
       watch: Keyword.fetch!(opts, :watch),
-      transcripts: Keyword.fetch!(opts, :transcripts),
+      transcript: Keyword.fetch!(opts, :transcript),
       folds: Keyword.fetch!(opts, :folds),
       look: Keyword.fetch!(opts, :look),
       word: Keyword.fetch!(opts, :word),
@@ -399,20 +399,24 @@ defmodule CodingAgentFramework.Limits do
         _ -> %{}
       end
 
-    transcripts =
-      for account <- rows |> Enum.map(& &1.account) |> Enum.uniq(),
-          {:ok, %{rows: ts}} <- [s.transcripts.(account)],
-          t <- ts,
-          into: %{},
-          do: {{account, t.session_id}, t}
+    {headless, interactive} = Enum.split_with(rows, &Agents.headless?/1)
+    reads = Map.new(headless, &{&1.name, folds[&1.session_id]})
+    reads = Map.merge(reads, transcripts(s, interactive))
+    Map.new(rows, &{&1.name, evidence(&1, reads[&1.name])})
+  end
 
-    Map.new(rows, fn row ->
-      read =
-        if Agents.headless?(row),
-          do: folds[row.session_id],
-          else: transcripts[{row.account, row.session_id}]
+  # Each agent's own transcript row, never its account's whole table (F-872): a check comes at
+  # every cue, and that table keeps every ended session. After an `unknown` (a reader that does
+  # not answer) the rest are left unread, so one check waits for the reader's bound once.
+  defp transcripts(s, rows) do
+    known = Enum.filter(rows, &(is_binary(&1.account) and is_binary(&1.session_id)))
 
-      {row.name, evidence(row, read)}
+    Enum.reduce_while(known, %{}, fn row, read ->
+      case s.transcript.(row.account, row.session_id) do
+        {:ok, t} -> {:cont, Map.put(read, row.name, t)}
+        {:refused, _} -> {:cont, read}
+        {:unknown, _} -> {:halt, read}
+      end
     end)
   end
 

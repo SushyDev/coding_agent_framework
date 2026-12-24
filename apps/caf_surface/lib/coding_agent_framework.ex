@@ -2431,7 +2431,7 @@ defmodule CodingAgentFramework do
             watch: pid.(:watch),
             host: host,
             press: &Sessions.press_limit(sessions, &1, &2, press: press(c, w)),
-            transcripts: &Transcripts.rows(transcripts, &1),
+            transcript: &Transcripts.session(transcripts, &1, &2),
             folds: fn -> Stream.rows(stream) end,
             look: &Inlet.look(inlet, &1.name, &1.release),
             word: &Mailbox.notify(mailbox, &1, &2, key: &3, kind: :notice),
