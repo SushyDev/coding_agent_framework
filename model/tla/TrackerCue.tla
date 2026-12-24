@@ -14,9 +14,10 @@
 (* source starts loading, and one linked loader reads each in full and     *)
 (* sends its rows. They may be older than a write cued meanwhile, so a     *)
 (* cue for a loading source is owed, and its id is read once the rows are  *)
-(* folded. A call that asks for a loading source is told so. A load that   *)
-(* fails, or whose loader dies, leaves the source failed, with its         *)
-(* problem; its next cue or call starts a new loader.                      *)
+(* folded. A call that asks for a loading or failed source is told so,     *)
+(* and gets no rows. A load that fails, or whose loader dies, leaves the   *)
+(* source failed, with its problem; its next cue or call starts a new      *)
+(* loader. A source that ran out of its time is read last in the next load.*)
 (*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
 (*   Tracker        cue/2 and its read of the cued ids with the owed       *)
@@ -51,6 +52,7 @@
 (*   "ReadInLoad"    a cue during the load reads its id at once, and the   *)
 (*                   load's older rows then replace it: ViewTrue;          *)
 (*   "AnswerLoading" a call answers a loading source's rows: NoEmpty;      *)
+(*   "AnswerFailed"  a call answers a failed source's rows: NoEmpty;       *)
 (*   "FailAsRead"    a failed load leaves its source read, with no         *)
 (*                   problem: ViewTrue and NoEmpty;                        *)
 (*   "DeathUnseen"   the loader's death changes no source: LoadingServed;  *)
@@ -283,12 +285,13 @@ FairSpec ==
 
 -----------------------------------------------------------------------------
 
-\* What a call that asks for the sources `asked` gets now: that some are loading, or their rows,
-\* each source with its problem. `agents/2` asks for the tree's sources, `view/2` for its parts'.
+\* What a call that asks for the sources `asked` gets now: that some are loading, that a load of
+\* some gave no rows, or their rows. `agents/2` asks for the tree's sources, `view/2` for its
+\* parts'.
 Answer(asked) ==
-    IF Break # "AnswerLoading" /\ \E s \in asked : status[s] = "loading"
-    THEN "loading"
-    ELSE "rows"
+    LET loading == {s \in asked : status[s] = "loading" /\ Break # "AnswerLoading"}
+        failed == {s \in asked : status[s] = "failed" /\ Break # "AnswerFailed"} IN
+    IF loading # {} THEN "loading" ELSE IF failed # {} THEN "unread" ELSE "rows"
 
 TypeOK ==
     /\ table \in [Ids -> 0..MaxWrites]
@@ -324,12 +327,12 @@ ViewTrue ==
 OwedShown ==
     \A s \in Sources : owed \cap s # {} /\ status[s] # "loading" => problem[s]
 
-\* No call answers a source's rows as absent before they were read, unless it names the source's
-\* problem.
+\* No call answers a source's rows as absent before they were read, not even with its problem:
+\* a list built from such an answer reads as "nothing runs".
 NoEmpty ==
     \A asked \in SUBSET Sources :
         Answer(asked) = "rows" =>
-            \A s \in asked : problem[s] \/ \A i \in s : shown[i] # Absent
+            \A s \in asked : \A i \in s : shown[i] # Absent
 
 \* A source whose load gave no rows names its problem and owes every row.
 FailedShown == \A s \in Failed : problem[s] /\ s \subseteq owed
