@@ -312,6 +312,64 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
     end
   end
 
+  # F-865: a mark is the first line's that carries it, wherever it stands in that line, as
+  # `TurnPlace.tla` has one line per mark. A later line that carries it again quotes it.
+  describe "a mark a later line carries again" do
+    # u2's real turn, a person's turn that quotes it, a pointer line with a rider's mark before
+    # its own, and a last prompt that closes it.
+    defp quoted_later do
+      user("From d1 (message): Go. [delivery u2]") <>
+        reply("r1", "Done.") <>
+        user("about [delivery u2] earlier") <>
+        reply("r2", "Seen.") <>
+        user("From d1 (message): read `/d/1.md`. [delivery u3] [delivery u4]") <>
+        reply("r3", "Read.") <> user("Next.")
+    end
+
+    test "gives the mark to no later turn, in turns/2 and in the place" do
+      bytes = quoted_later()
+      turns = Fold.turns(bytes, &Fold.marks/1)
+
+      assert Enum.map(turns, &{&1.marks, &1.own}) == [
+               {["u2"], false},
+               {[], false},
+               {["u3", "u4"], false},
+               {[], false}
+             ]
+
+      place = Fold.place("[delivery u2]")
+      {placed, closed} = Fold.fold_place(place, bytes, 0, &Fold.marks/1)
+      assert Enum.map(closed, &{&1.i, &1.marks}) == [{0, ["u2"]}, {1, []}, {2, ["u3", "u4"]}]
+      assert %{marks: []} = Fold.open_turn(placed)
+
+      # The same, read in chunks: the place keeps the marks of the turns it closed.
+      [first, rest] = String.split(bytes, "\n", parts: 2)
+      {half, []} = Fold.fold_place(place, first <> "\n", 0, &Fold.marks/1)
+      {:ok, half} = half |> Fold.place_binary() |> Fold.place_from_binary()
+      {_, closed} = Fold.fold_place(half, rest, byte_size(first) + 1, &Fold.marks/1)
+      assert Enum.map(closed, & &1.marks) == [["u2"], [], ["u3", "u4"]]
+    end
+
+    test "leaves reply_to/2 and marked_at/2 at the real line" do
+      bytes = quoted_later()
+      assert {:ok, %{reply: "Done."}} = Fold.reply_to(bytes, "[delivery u2]")
+      assert Fold.marked_at(bytes, "[delivery u2]") == 0
+    end
+
+    # A person's keys can land between the paste and its Enter: the line is still u1's.
+    test "a line with words after its mark is still that mark's turn" do
+      bytes =
+        user("Go. [delivery b1]") <>
+          reply("r1", "Ok.") <>
+          user("From d1 (message): Go. [delivery u1] and some words") <> reply("r2", "Done.")
+
+      assert Enum.map(Fold.turns(bytes, &Fold.marks/1), & &1.marks) == [["b1"], ["u1"]]
+      {place, [_]} = Fold.fold_place(Fold.place("[delivery b1]"), bytes, 0, &Fold.marks/1)
+      assert %{marks: ["u1"], reply: %{uuid: "r2"}} = Fold.open_turn(place)
+      assert {:ok, %{reply: "Done."}} = Fold.reply_to(bytes, "[delivery u1]")
+    end
+  end
+
   # Rule 5: a text queued or handed into a running turn joins it: it ends no turn, begins none
   # and changes no turn's owner; the reply after its mark is that turn's.
   test "a queued or hooked text joins the running turn" do
@@ -369,8 +427,8 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
     {place, []} = Fold.fold_place(Fold.place("[delivery b1]"), bytes, 0, &Fold.marks/1)
     assert %{marks: ["b1", "m2"]} = Fold.open_turn(place)
 
-    old = :erlang.term_to_binary({1, place})
-    assert Fold.place_version() == 2
+    old = :erlang.term_to_binary({2, place})
+    assert Fold.place_version() == 3
     assert {:refused, :other_version} = Fold.place_from_binary(old)
   end
 end
