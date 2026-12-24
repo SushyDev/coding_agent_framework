@@ -464,4 +464,24 @@ defmodule CodingAgentFramework.Records.OrderTest do
     :ok = Exqlite.Sqlite3.close(file)
     assert order(start(db), box) == ~w(b a x)
   end
+
+  test "of two members with one place, the one listed second stands after the first", %{
+    r: r,
+    db: db
+  } do
+    %{"box" => box, "a" => a, "b" => b} = box(r, ~w(a b))
+    GenServer.stop(r)
+
+    # No act writes this: it is what a fault in the file would look like.
+    {:ok, file} = Store.open(db, "")
+    Store.query(file, "UPDATE record_links SET place = 1", [])
+    :ok = Exqlite.Sqlite3.close(file)
+
+    r = start(db)
+    assert order(r, box) == ~w(a b)
+    assert {:ok, :already} = Records.place(r, "m", box, a, %{before: b})
+    assert {:ok, :already} = Records.place(r, "m", box, b, %{last: true})
+    assert {:ok, :placed} = Records.place(r, "m", box, a, %{last: true})
+    assert order(r, box) == ~w(b a)
+  end
 end

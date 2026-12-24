@@ -53,8 +53,8 @@ defmodule CodingAgentFramework.Records.Order do
   @spec next(Store.db(), integer, integer) :: integer | nil
   def next(db, container, id) do
     sql =
-      "SELECT to_id FROM record_links WHERE #{@contains} AND place > (SELECT place FROM " <>
-        "record_links WHERE #{@contains} AND to_id = ?2) ORDER BY place LIMIT 1"
+      "SELECT to_id FROM record_links WHERE #{@contains} AND (place, id) > (SELECT place, id FROM " <>
+        "record_links WHERE #{@contains} AND to_id = ?2) ORDER BY place, id LIMIT 1"
 
     case Store.query(db, sql, [container, id]) do
       [[next]] -> next
