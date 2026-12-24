@@ -2462,25 +2462,29 @@ defmodule CodingAgentFramework.Delegates do
   defp idle_row(s, row, files, now) do
     agent = agent(s, row)
     first = idle_state(s, row, agent, files)
-    state = if notice_due?(s, row, first, now), do: idle_state(s, row, agent, :now), else: first
-    idle_entry(s, row, agent, state, now)
+
+    case notice_due(s, row, first, now) do
+      true -> idle_entry(s, row, agent, idle_state(s, row, agent, :now), now)
+      false -> idle_entry(s, row, agent, first, now)
+      :rests -> s.idle[row.id]
+    end
   end
 
-  # Whether a notice is due by the pass's first read. A row that waited for a lease at its last
-  # ask is asked of again at its entry's `at`, a rest later.
-  defp notice_due?(s, row, {kind, offset, _why}, now) do
+  # Whether a notice is due by the pass's first read. `:rests` for a due row that waited for a
+  # lease when last asked of: it is asked of again at its entry's `at`, and told nothing before.
+  defp notice_due(s, row, {kind, offset, _why}, now) do
     bound = idle_bound(s, kind)
 
     case s.idle[row.id] do
       _ when bound == nil -> false
       %{key: {^kind, ^offset}, told: true} -> false
-      %{key: {^kind, ^offset}, waits: true, at: at} when at > now -> false
+      %{key: {^kind, ^offset}, waits: true, at: at} when at > now -> :rests
       %{key: {^kind, ^offset}, since: since} -> now - since >= bound
       _new -> bound <= 0
     end
   end
 
-  defp notice_due?(_s, _row, _unread_or_busy, _now), do: false
+  defp notice_due(_s, _row, _unread_or_busy, _now), do: false
 
   defp idle_bound(s, :idle), do: s.idle_bound
   defp idle_bound(s, :stall), do: s.stall_bound
