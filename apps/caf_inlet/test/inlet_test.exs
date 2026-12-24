@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.InletTest.Probe do
 
   alias CodingAgentFramework.Tmux
 
-  defstruct [:inner, :test]
+  # `frames:`, a counter and a tuple of screens: each `capture` answers the next one, in turn.
+  defstruct [:inner, :test, :frames]
 
   @impl true
   def key(s), do: Tmux.key(s.inner)
@@ -20,7 +21,14 @@ defmodule CodingAgentFramework.InletTest.Probe do
   @impl true
   def list_clients(s), do: Tmux.list_clients(s.inner)
   @impl true
-  def capture(s, pane, session), do: Tmux.capture(s.inner, pane, session)
+  def capture(%{frames: nil} = s, pane, session), do: Tmux.capture(s.inner, pane, session)
+
+  def capture(%{frames: {counter, screens}}, _pane, _session) do
+    n = :counters.get(counter, 1)
+    :counters.add(counter, 1, 1)
+    {:ok, elem(screens, rem(n, tuple_size(screens)))}
+  end
+
   @impl true
   def kill_pane(s, pane, session), do: Tmux.kill_pane(s.inner, pane, session)
   @impl true
@@ -649,15 +657,20 @@ defmodule CodingAgentFramework.InletTest do
     refute_received {:write, ^inlet, _}
   end
 
-  # F-246: a dialog that never reads the same for the settle (drawn again every 300 ms, the
-  # marker moving each time) takes no key: refused at its bound, `settle/0` past `see:`.
+  # F-246: a dialog that never reads the same for the settle takes no key: refused at its bound,
+  # `settle/0` past `see:`. Each read gets the other one of the dialog's two screens. A stand-in
+  # that moved its marker by the clock was read a second apart on a loaded host, with the marker
+  # back where it was, and so passed for settled (F-889).
   test "a dialog that never settles is refused at its bound, no key sent", ctx do
-    script =
-      ScreenStandIn.write!(ctx.dir, @release, stand_in_idle(), trust: true, redraw: {:every, 300})
-
+    script = ScreenStandIn.write!(ctx.dir, @release, stand_in_idle(), trust: true)
     {:ok, _} = Tmux.new_session(ctx.server, "alpha", [script], size: {120, 40})
-    {:ok, _} = screen(ctx, "alpha", &match?(%{state: :dialog, kind: :trust}, &1))
-    probe = %Probe{inner: ctx.server, test: self()}
+    {:ok, _} = screen(ctx, "alpha", &match?(%{state: :dialog, selected: "No, exit"}, &1))
+    {:ok, pane} = pane(ctx, "alpha")
+    {:ok, no} = Tmux.capture(ctx.server, pane, "alpha")
+    {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["Down"]})
+    {:ok, _} = screen(ctx, "alpha", &match?(%{state: :dialog, selected: @trust}, &1))
+    {:ok, yes} = Tmux.capture(ctx.server, pane, "alpha")
+    probe = %Probe{inner: ctx.server, test: self(), frames: {:counters.new(1, []), {no, yes}}}
     inlet = start_supervised!({Inlet, tmux: probe, see: 1_000}, id: :one_second)
 
     {took, answer} =
@@ -666,7 +679,8 @@ defmodule CodingAgentFramework.InletTest do
     assert {:refused, {:unsettled, _}} = answer
     assert div(took, 1_000) >= Inlet.settle() + 1_000
     refute_received {:write, _, _}
-    assert ScreenStandIn.dialog_keys(ctx.dir) == []
+    # The one key is the test's own.
+    assert ScreenStandIn.dialog_keys(ctx.dir) == ["down"]
     assert {:ok, _} = screen(ctx, "alpha", &match?(%{state: :dialog, kind: :trust}, &1))
   end
 
