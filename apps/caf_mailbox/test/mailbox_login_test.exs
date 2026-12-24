@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Logins, Mailbox, ScreenStandIn, Tmux}
   alias CodingAgentFramework.{Registry, Sessions, SessionsSetup, Store, Transcripts}
-  alias CodingAgentFramework.Mailbox.Table
+  alias CodingAgentFramework.Mailbox.{Table, Transport}
 
   @logged_in ~s({"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": null})
 
@@ -29,19 +29,19 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   exit 1
   """
 
-  # The Mailbox's Inlet in the tests of a refusal: it refuses the first typed write as a
-  # logged-out screen, and hands every other call on to the real one.
+  # The Mailbox's Inlet in the tests of a refusal: it refuses the first typed write for
+  # `why`, and hands every other call on to the real one.
   defmodule RefusesOnce do
     use GenServer
 
-    def start_link(inlet), do: GenServer.start_link(__MODULE__, inlet)
+    def start_link(arg), do: GenServer.start_link(__MODULE__, arg)
 
     @impl true
-    def init(inlet), do: {:ok, %{inlet: inlet, refused: 0}}
+    def init({inlet, why}), do: {:ok, %{inlet: inlet, why: why, refused: 0}}
 
     @impl true
     def handle_call({{:type, _, _, _, _}, _, _}, _from, %{refused: 0} = s),
-      do: {:reply, {:refused, {:logged_out, :expired}}, %{s | refused: 1}}
+      do: {:reply, {:refused, s.why}, %{s | refused: 1}}
 
     def handle_call(:refused, _from, s), do: {:reply, s.refused, s}
     def handle_call(request, _from, s), do: {:reply, GenServer.call(s.inlet, request, 15_000), s}
@@ -109,15 +109,21 @@ defmodule CodingAgentFramework.MailboxLoginTest do
       home: ctx.dir
     ]
 
-    # While `unread` is 1, the account's mark does not answer (`Logins` busy or gone).
+    # While `unread` is 1, the account's mark does not answer (`Logins` busy or gone); while it is
+    # 2, it is refused. With `silent`, the test ends each wait for the answer itself.
     unread = :atomics.new(1, [])
     marked = mopts[:marked]
 
     mark = fn account ->
-      if :atomics.get(unread, 1) == 1, do: {:unknown, {:timeout, 5_000}}, else: marked.(account)
+      case :atomics.get(unread, 1) do
+        0 -> marked.(account)
+        1 -> no_answer(me, account, ctx[:silent])
+        2 -> {:refused, :no_marked}
+      end
     end
 
-    typed = if ctx[:refuses_once], do: start_supervised!({RefusesOnce, inlet}), else: inlet
+    why = ctx[:refuses_once]
+    typed = if why, do: start_supervised!({RefusesOnce, {inlet, why}}), else: inlet
     mopts = Keyword.merge(mopts, marked: mark, inlet: typed)
 
     {:ok, mtable} = Table.open(db)
@@ -201,22 +207,87 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
   # F-881: the one cue of the login's end meets a mark that does not answer. No later cue comes,
   # as in a quiet tree, so only the Mailbox's own timer can hand the row in.
-  @tag skip: "F-881: an unread mark holds the row and arms no timer; the fix is not built"
   test "a row goes in after a login whose cue met a mark that did not answer", ctx do
     lost_session(ctx)
-    stored_idle(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
-    :atomics.put(ctx.unread, 1, 1)
+    unread(ctx)
     login_done(ctx, "work")
-    :atomics.put(ctx.unread, 1, 0)
+    assert ScreenStandIn.submitted(ctx.dir) == ["hello"]
+    assert {:ok, %{"main" => %{id: ^one, why: why}}} = Mailbox.held(ctx.mailbox)
+    assert why =~ "account work's login could not be read yet"
+    refute why =~ "lost its login"
+    answers(ctx)
     goes_in(ctx, one)
+  end
+
+  # F-881: a mark that is refused stays so until a cue: the row is held, and no timer is armed.
+  test "a mark that is refused holds the row and arms no timer", ctx do
+    lost_session(ctx)
+    :atomics.put(ctx.unread, 1, 2)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    login_done(ctx, "work")
+    assert %{status: "queued", attempt: nil} = Table.get(ctx.mtable, one)
+    assert %{pass_timer: nil} = :sys.get_state(ctx.mailbox)
+    assert {:ok, %{"main" => %{why: why}}} = Mailbox.held(ctx.mailbox)
+    assert why =~ "account work lost its login"
+  end
+
+  # F-881: `Logins` stays silent. The pass asks for the mark once, in its task, though two rows
+  # wait: the Mailbox answers meanwhile, and later passes do not ask again until the timer's.
+  @tag :silent
+  test "a silent mark is asked once per pass, and never stops the Mailbox", ctx do
+    lost_session(ctx)
+    unread(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    assert_receive {:asked, "work", task}, scaled(5_000)
+    assert %{pass: pass} = :sys.get_state(ctx.mailbox)
+    assert is_reference(pass)
+
+    # The pass waits for the mark here. A send and a read are answered, and ask nothing.
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "and on")
+    assert {:ok, %{"main" => %{id: ^one}}} = Mailbox.held(ctx.mailbox)
+    refute_received {:asked, _, _}
+    send(task, :no_answer)
+
+    # The pass the second row asked for, and one more, find the answer still young.
+    cue(ctx)
+    assert %{pass_timer: timer} = :sys.get_state(ctx.mailbox)
+    assert is_reference(timer)
+    refute_received {:asked, _, _}
+
+    # The timer's pass asks again, once.
+    assert_receive {:asked, "work", task}, scaled(10_000)
+    send(task, :no_answer)
+    cue(ctx)
+    refute_received {:asked, _, _}
+    assert for(id <- [one, two], do: Table.get(ctx.mtable, id).status) == ~w(queued queued)
+  end
+
+  # F-881: the first write after the login meets a dialog. A screen's refusal is final for the
+  # text (F-540): one wake line goes in its place at once, and the row stays queued behind it.
+  @tag refuses_once: {:screen, %{state: :dialog, kind: :menu, options: ["Yes"], selected: "Yes"}}
+  test "a row a dialog refused after the login gets one wake line and stays queued", ctx do
+    lost_session(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    login_done(ctx, "work")
+
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+    wake = Transport.Typed.wake(uuid)
+    assert {:ok, ["hello", ^wake]} = submitted(ctx, 2)
+    cue(ctx)
+
+    assert %{status: "queued", attempt: ~s(["screen",) <> _, woke_at: at} =
+             Table.get(ctx.mtable, one)
+
+    assert is_integer(at)
+    assert ScreenStandIn.submitted(ctx.dir) == ["hello", wake]
+    assert GenServer.call(ctx.typed, :refused) == 1
   end
 
   # F-881: the store's write lock is held for the whole of the cue's pass. The pass writes the
   # row's mark, so it is skipped, and the Mailbox's timer makes it again (F-810).
   test "a row goes in after a login whose cue met a busy store", ctx do
     lost_session(ctx)
-    stored_idle(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     cue = login_ended(ctx, "work")
     {:ok, held} = await(fn -> with({:refused, :held} <- Store.hold(ctx.db), do: nil) end)
@@ -228,10 +299,9 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   end
 
   # F-881: the Inlet refuses the row once after the login; the timer hands it on again (F-844).
-  @tag :refuses_once
+  @tag refuses_once: {:logged_out, :expired}
   test "a row the Inlet refused once after the login goes in", ctx do
     lost_session(ctx)
-    stored_idle(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     login_done(ctx, "work")
     goes_in(ctx, one)
@@ -259,21 +329,27 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     goes_in(ctx, one)
   end
 
-  # The Registry reads only when asked here, and may have stored `busy` at the start (F-881's
-  # new-2), which holds the row by itself. These tests check another hold, so it reads again.
-  defp stored_idle(ctx) do
-    assert {:ok, [%{status: "idle"}]} =
-             await(fn ->
-               {:ok, _} = Registry.read(ctx.registry)
-               {:ok, %{rows: rows}} = Registry.rows(ctx.registry, "work")
-               if match?([%{status: "idle"}], rows), do: {:ok, rows}, else: rows
-             end)
-  end
-
   defp goes_in(ctx, one) do
     %{uuid: uuid} = Table.get(ctx.mtable, one)
     line = "From d1 (message): go on [delivery #{uuid}]"
     assert {:ok, ["hello", ^line]} = submitted(ctx, 2)
+  end
+
+  defp unread(ctx), do: :atomics.put(ctx.unread, 1, 1)
+  defp answers(ctx), do: :atomics.put(ctx.unread, 1, 0)
+
+  defp no_answer(me, account, silent) do
+    if silent do
+      send(me, {:asked, account, self()})
+
+      receive do
+        :no_answer -> :ok
+      after
+        scaled(10_000) -> :ok
+      end
+    end
+
+    {:unknown, {:timeout, 5_000}}
   end
 
   defp unmarked(ctx) do
@@ -297,6 +373,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     assert {:ok, :sent} = Inlet.type(ctx.inlet, "main", "hello", type)
     assert {:ok, %{"reason" => "expired"}} = await(fn -> record(ctx) end, scaled(10_000))
     assert {:ok, true} = Logins.marked(ctx.logins, "work")
+    SessionsSetup.stored_idle(ctx, pid)
     {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
     %{pid: pid, transcript: transcript, session_id: sid}
   end

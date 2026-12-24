@@ -111,7 +111,9 @@ defmodule CodingAgentFramework.Mailbox do
   `Login.tla`'s Type). A check that clears the mark is cued on `logins:<host>`, and the rows go
   in at that cue: the `Inlet` types into the logged-out screen once `logged_out:` reads the line
   recorded and the mark cleared, and the turn's own request takes up the new login (F-571's
-  new-1). Nothing is typed into the pane to log it in.
+  new-1). Nothing is typed into the pane to log it in. A pass reads each such account's mark once,
+  outside the Mailbox's process. A mark that does not answer (`{:unknown, _}`) holds the rows too,
+  and a pass 5 s later reads it again (F-881). A refusal holds them with no such pass.
 
   While a finished delegate's seat is not held (F-301, `delegate:`, `Delegate.tla`'s `Gated`), no
   row to it is marked either: its lease was released, and a row handed in would start a turn
@@ -1121,12 +1123,13 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
       # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
       # `operators`: the rows to the operator an earlier build stored are not yet kept (F-810).
-      # `pass_timer`: the `:pass` timer, armed once after a pass a busy store skipped.
+      # `pass_timer`: the `:pass` timer, armed once after a pass that must be made again.
       s = Map.merge(s, %{repay_timer: nil, operators: true, pass_timer: nil})
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :sessions, opts[:sessions])
-      s = Map.put(s, :marked, opts[:marked])
+      # `marks`: each account's mark as the last pass read it, with when (F-881).
+      s = Map.merge(s, %{marked: opts[:marked], marks: %{}})
 
       s =
         Map.put(s, :switch, %{
@@ -2165,7 +2168,9 @@ defmodule CodingAgentFramework.Mailbox do
 
     ended = if s.acts, do: for({to, g} <- groups, sending?(g), do: to), else: []
     r = Map.take(s, [:agents, :stream, :acts, :typed, :waiter, :first, :marked, :read_bound])
-    task = Task.async(fn -> guarded(fn -> reads(r, seen, looks, ended) end) end)
+    r = Map.put(r, :marks, s.marks)
+    names = Map.keys(groups)
+    task = Task.async(fn -> guarded(fn -> reads(marks(r, names), seen, looks, ended) end) end)
     %{s | pass: task.ref, first: false}
   end
 
@@ -2310,8 +2315,35 @@ defmodule CodingAgentFramework.Mailbox do
     missed = for {_, {_, part}} <- seen, miss <- Map.get(part, :missed, []), do: miss
     missed = missed ++ for({_, why} <- cut, do: {"a pass's read", why})
     slow_pass(now, {forced_ms, registry_ms}, {counts, read_ms, missed})
-    %{now: now, folds: folds, forced: forced, seen: seen, looks: looks, unreached: unreached}
+    read = %{now: now, folds: folds, forced: forced, seen: seen, looks: looks}
+    Map.merge(read, %{unreached: unreached, marks: r.marks})
   end
+
+  # F-881: the `lost` mark of each account a waiting row's session lost its login on, read once
+  # per pass and here in the task, so a `Logins` that does not answer never stops the Mailbox.
+  # A mark that did not answer is not asked again within `@repay`: the passes other cues make
+  # meanwhile do not wait for it.
+  defp marks(r, names) do
+    accounts =
+      for name <- names,
+          row = Agents.get(r.agents, name),
+          lost_screen?(row),
+          uniq: true,
+          do: row.account
+
+    {kept, asked} = Enum.split_with(accounts, &unread_lately?(r.marks[&1]))
+
+    answers =
+      for {account, answer} <- parallel(asked, r.read_bound, &marked(r, &1)), into: %{} do
+        answer = with {:ok, mark} <- answer, do: mark, else: ({:cut, why} -> {:unknown, why})
+        {account, {answer, now()}}
+      end
+
+    %{r | marks: r.marks |> Map.take(kept) |> Map.merge(answers)}
+  end
+
+  defp unread_lately?({{:unknown, _}, at}), do: now() - at < @repay
+  defp unread_lately?(_mark), do: false
 
   # F-835: a pass's reads, at most `@readers` at once, each in its own task within `bound`
   # (`read_bound:`). One that runs past it is killed, and one that raises or exits is caught:
@@ -2436,6 +2468,8 @@ defmodule CodingAgentFramework.Mailbox do
   # before it acts outside the process: a busy store stops the pass at the step it met and
   # keeps the steps before it, with the hands, marks and calls they made (F-469).
   defp applied(s, %{now: _} = read) do
+    s = %{s | marks: read.marks}
+
     applied =
       with {:ok, s} <- forced(s, read.forced),
            {:ok, s} <- step(s, &reported/1) do
@@ -2908,8 +2942,9 @@ defmodule CodingAgentFramework.Mailbox do
 
       # A screen the look read logged out, its account still marked (F-582, `Login.tla`'s
       # Type): held, never handed to the Inlet, until a check clears the mark.
-      lost_held?(s, srow) ->
-        :logged_out
+      # An unread mark holds it too, and is read again (F-881).
+      lost = lost_held(s, srow) ->
+        lost
 
       Agents.headless?(srow) and is_binary(srow.session_id) ->
         {:stream, srow, folds[srow.session_id]}
@@ -2981,11 +3016,17 @@ defmodule CodingAgentFramework.Mailbox do
       Agents.moving?(srow) -> "a move of it under way"
       limit != nil -> limit_cause(limit)
       not seated?(s, to) -> "its seat is not held: it is finished, and waits for a lease"
-      lost_held?(s, srow) -> "account #{srow.account} lost its login, and waits for a login"
+      lost = lost_held(s, srow) -> lost_cause(lost, srow.account)
       is_binary(oldest.attempt) -> "its last try was refused: #{oldest.attempt}"
       true -> "its turn has not ended"
     end
   end
+
+  defp lost_cause(:logged_out, account),
+    do: "account #{account} lost its login, and waits for a login"
+
+  defp lost_cause(:mark_unread, account),
+    do: "its screen reads logged out, and account #{account}'s login could not be read yet"
 
   defp limit_cause(%{"until" => until} = limit) do
     whose =
@@ -3016,10 +3057,22 @@ defmodule CodingAgentFramework.Mailbox do
 
   # An interactive row whose screen a look read logged out (`Agents.logged_out/1`), its account
   # not read unmarked. With no `marked:` nothing clears it but a look that reads another screen.
-  defp lost_held?(s, srow) do
-    srow != nil and not Agents.headless?(srow) and Agents.logged_out(srow) != nil and
-      marked(s, srow.account) != {:ok, false}
+  # The mark is the pass's own read (`marks/2`), never asked here, in the Mailbox's process. The
+  # `Inlet` reads it once more before it types (`pickup/2`).
+  defp lost_held(s, srow) do
+    if lost_screen?(srow) do
+      case s.marks[srow.account] do
+        {{:ok, false}, _at} -> nil
+        # The screen was read logged out after this pass read the marks.
+        nil -> :mark_unread
+        {{:unknown, _}, _at} -> :mark_unread
+        _marked_or_refused -> :logged_out
+      end
+    end
   end
+
+  defp lost_screen?(srow),
+    do: srow != nil and not Agents.headless?(srow) and Agents.logged_out(srow) != nil
 
   defp marked(%{marked: marked}, account) when is_function(marked, 1), do: marked.(account)
   defp marked(_s, _account), do: {:refused, :no_marked}
@@ -3048,6 +3101,9 @@ defmodule CodingAgentFramework.Mailbox do
   defp deliver(s, _rows, :moving), do: s
   defp deliver(s, _rows, :limited), do: s
   defp deliver(s, _rows, :logged_out), do: s
+  # F-881: the login's end is cued once, and this pass may have spent that cue, so the timer's
+  # pass reads the mark again (`Login.tla`'s UnreadMark and PassAgain).
+  defp deliver(s, _rows, :mark_unread), do: pass_later(s)
   defp deliver(s, _rows, :unseated), do: s
 
   # An agent that ended takes nothing: no process of it runs again (EndedNotDelivered). A row
