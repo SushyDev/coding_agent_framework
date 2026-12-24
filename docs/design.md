@@ -2330,11 +2330,25 @@ any reply does (new-4).
     the row is `refused`. Nothing was sent, since the request comes before the start. A grant
     the ended `Scheduler` may have written is held by that row and released, and the ask
     again is a new job id, so it is never handed back. `SchedulerEnds` takes any row `asked`,
-    queued or not. Every other unknown answer to the lease request, such as `store_busy` or a
-    timeout of its call, is answered the same way under its own word (F-825, `RemoteRun.tla`'s
-    `LeaseUnknown`, Break `UnknownRefuses`): `retry store_busy …`. A grant written before the
-    answer (F-706's busy store after the commit, or one made after the call's timeout) is
-    held by the refused row and released at the holder check. The wrapper's wait is one clock
+    queued or not. Every other unknown answer to the lease request, such as `store_busy`, is
+    answered the same way under its own word (F-825, `RemoteRun.tla`'s `LeaseUnknown`, Break
+    `UnknownRefuses`): `retry store_busy …`. A grant written before the answer (F-706's busy
+    store after the commit) is held by the refused row and released at the holder check. A
+    `Scheduler` that reads its mailbox late is no unknown answer (F-874, `LateStands`, Break
+    `ShortCall`): the request's call is bound by the run's whole wait, not by 5 s, so its one
+    request keeps its place in the mailbox. The wait runs from the ask, not from the read
+    (`NoGrantPastWait`, Break `WaitFromRead`): the request carries the time it was asked, and
+    one read or still unread at the wait's end is refused `caller_gone` (75), with nothing
+    granted. A `Jobs` that does not answer before the job's start sent nothing either
+    (`JobsUnknown`, Break `FollowUnsent`): the run's process tells `Runs.Remote` when it is
+    about to send, so an unknown answer before that is `retry jobs …`, never `follow`. That
+    process writes its row `interrupted` after the call that gave up, so a lease `Jobs` reads
+    late is released and its job never starts. An ask again that finds a job still `asked` is
+    told `retry job_asked …`. `Runs.Follow` ends a run with nothing sent no earlier than its own
+    wait. While a run waits, it says why and for how long, each 60 s (`say:` of the plug and of
+    `prepare/5`): a `note` line while its stream is open, and the wrapper's `still waiting after
+    <n> s (<why>)` between two asks. A wait that ends says `waited <n> s; the last reason:
+    <why>`. None of these lines is a start, and none moves a bound. The wrapper's wait is one clock
     over all its asks, each ask again sending its first ask's time, so asks that keep
     answering unknown end 75 at that one wait (the strong fairness of `RetryEnds`, Break
     `BoundRestarts`).
@@ -7840,7 +7854,12 @@ caller (Break `CallerUnchecked`); `RemoteRun_Legacy` gives the run rows with no 
 before F-759, where it is refused while nothing was sent and unknown (69) after (Break
 `LegacyTrusted`). In every configuration a wrapper whose stream is cut before any line reached
 it (`Lost`) asks again (`AskAgain`) and exits 69, the end read late or not: `WholeStream`
-holds (Break `LateCode`, which exits with the late code).
+holds (Break `LateCode`, which exits with the late code). `RemoteRun_Late` (F-874, one run) puts
+the lease request in the `Scheduler`'s mailbox, read late, and lets the run's wait pass. Liveness
+`LateStands` (a request in the mailbox comes to stand in the queue unless its wrapper ends) and
+invariant `NoGrantPastWait` (no run starts once its own wait passed). Breaks `ShortCall` (the
+call gives up unread and the run asks again at the mailbox's end), `WaitFromRead` (the wait
+starts at the read) and `FollowUnsent` (a run with nothing sent is followed, not asked again).
 
 `RunFollow.tla` (F-456, step 1 of durable waits) models the run followed after a stop, kept
 apart from `RemoteRun.tla` so both stay small. Durable: the runs row, its fence, its rerun count,

@@ -778,7 +778,8 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, %{status: 75, output: out}} =
                wrapped(ctx.runs, "toolu_n", "touch '#{mark}'; echo ran")
 
-      assert out == "caf-run: not run: no lease (no_scheduler); try again\n"
+      assert [end_line, "caf-run: waited " <> _] = String.split(out, "\n", trim: true)
+      assert end_line == "caf-run: not run: no lease (no_scheduler); try again"
       refute File.exists?(mark)
       # It asked more than once: a restart of the app's tree inside the bound is ridden out.
       assert_received :asked
@@ -809,7 +810,8 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, %{status: 75, output: out}} = wrapped(ctx.runs, "toolu_d", "echo ran")
       waited = System.monotonic_time(:millisecond) - from
 
-      assert out == "caf-run: not run: no lease (the framework did not answer); try again\n"
+      assert [end_line, "caf-run: waited " <> _] = String.split(out, "\n", trim: true)
+      assert end_line == "caf-run: not run: no lease (the framework did not answer); try again"
 
       assert waited in 2_000..(2_000 + 1_500)
     end
@@ -833,7 +835,8 @@ defmodule CodingAgentFramework.RunsTest do
                wrapped(ctx.runs, "toolu_s", "echo ran", 40_000)
 
       waited = System.monotonic_time(:millisecond) - from
-      assert out == "caf-run: not run: no lease (the framework did not answer); try again\n"
+      assert [end_line, "caf-run: waited " <> _] = String.split(out, "\n", trim: true)
+      assert end_line == "caf-run: not run: no lease (the framework did not answer); try again"
 
       # Two asks were accepted: the first was cut at its bound and, the no-answer bound being
       # 1 s, the wrapper asked once more after a second's pause. Each bound has 3 s of stated

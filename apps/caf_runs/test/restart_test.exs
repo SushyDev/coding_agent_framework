@@ -192,7 +192,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     assert {:ok, %{status: 75, output: ""}} = Task.await(b, 40_000)
 
     assert File.read!(err) =~
-             ~r/\Acaf-run: queued \(position 1\)\ncaf-run: not granted yet \(stopping\); asking again for up to \d s\ncaf-run: not run: the lease was refused \(caller_gone\); its place was not kept \(no --place\); try again after \S+\n\z/
+             ~r/\Acaf-run: queued \(position 1\)\ncaf-run: not granted yet \(stopping\); asking again for up to \d s\ncaf-run: not run: the lease was refused \(caller_gone\); its place was not kept \(no --place\); try again after \S+\ncaf-run: waited \d+ s; the last reason: the framework did not answer\n\z/
 
     File.write!(gate, "go\n")
     assert {:ok, %{status: 0}} = Task.await(h, 40_000)

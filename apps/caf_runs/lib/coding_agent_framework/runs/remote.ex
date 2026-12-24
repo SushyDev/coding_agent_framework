@@ -158,6 +158,17 @@ defmodule CodingAgentFramework.Runs.Remote do
   its asks, as each ask again sends its first ask's time, so a run whose asks keep answering
   unknown still ends 75 at that wait, `caller_gone`.
 
+  **Nothing sent** (F-874, `RemoteRun.tla`'s `JobsUnknown`). The run's process says when it is
+  about to send its job (`Jobs.run/6`'s `:tell`). An unknown answer before that, such as a `Jobs`
+  that did not answer, sent nothing and never will, so it is answered `retry <why> …` too, never
+  `follow`: nothing would ever end that run but the follow's deadline. An ask again that finds a
+  job of the run still `asked` is told `retry job_asked …`, until that job starts or ends.
+
+  **A wait says so** (F-874). Each `say:` ms (60 000) that the job has not started, the stream
+  has one `note` line: the time waited from the run's first ask, and why: the queue has not read
+  the request, the place it was read at, its grant's copy not ready, the copy's turn, or `Jobs`
+  not answering. The wrapper prints it. It is no sign of a start and moves no bound.
+
   **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
   (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
   (nothing of the run was sent), it is a new job of the run, the next `n`: `run-<ask id>-<n>`,
@@ -191,6 +202,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   @away 30_000
   @poll 1_000
+  @say 60_000
   @read 5_000
   @max 16_384
   # How long a stop waits for a killed run's process to read dead before its row is read.
@@ -206,6 +218,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   @doc "How often, in ms, a run's log is read: 1 000, one ssh connection each."
   @spec poll() :: pos_integer
   def poll, do: @poll
+
+  @doc "How often, in ms, a run whose job has not started says why it waits: 60 000."
+  @spec say() :: pos_integer
+  def say, do: @say
 
   @doc """
   Runs `ask` (`Runs.ask/1`'s, with a host) on its host under `units`, streaming on `conn`, a
@@ -234,6 +250,8 @@ defmodule CodingAgentFramework.Runs.Remote do
       st = Map.merge(st, %{beat: now() + opts.beat, fallback: fallback, drain: drain, ref: ref})
       st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait, ask: ask})
       st = Map.merge(st, %{follow: follower(opts), timeout: run_timeout(ask, opts)})
+      # F-874: the job's row as last read while it waits, and when the next line says why.
+      st = Map.merge(st, %{row: nil, say: now() + Map.get(opts, :say, @say)})
 
       conn =
         case next(st) do
@@ -303,12 +321,20 @@ defmodule CodingAgentFramework.Runs.Remote do
           {:none, true} -> {:end, "refused run_exists -"}
           {:none, false} -> {:end, "ended unknown no_caller"}
           {:own, true} -> {:ok, Enum.max(Enum.map(rows, &nth(st.run, &1.id))) + 1}
-          {:own, false} -> {:end, end_line(st, st.run, exists(st))}
+          {:own, false} -> {:end, sent(st, rows)}
         end
 
       {:unknown, why} ->
         {:end, "unknown #{Runs.Plug.word(why)}"}
     end
+  end
+
+  # F-874: a job still `asked` sent nothing yet, and its row may trail its process's end in a busy
+  # `Jobs`: followed, a run with nothing sent would wait for an end nothing brings.
+  defp sent(st, rows) do
+    if Enum.all?(rows, &(&1.state in ~w(asked interrupted refused))),
+      do: Runs.Plug.retry(:job_asked, st.ask),
+      else: end_line(st, st.run, exists(st))
   end
 
   # Whose a run's rows are, for this ask: a first ask's never (F-745).
@@ -355,10 +381,12 @@ defmodule CodingAgentFramework.Runs.Remote do
           {"#{pool.run}-#{pool.n}", Map.delete(where, :host), more}
       end
 
-    run_opts = run_opts ++ opts.sync ++ st.job.opts
+    me = self()
+    # F-874: the run's process says that its request was queued, and when it is about to send.
+    tell = fn what -> send(me, {:caf_runs_job, id, what}) end
+    run_opts = [tell: tell] ++ run_opts ++ opts.sync ++ st.job.opts
     spec = %{where: where, worktree: worktree, argv: argv, opts: run_opts}
     if st.follow, do: Follow.job(st.follow, st.run, id, spec)
-    me = self()
 
     # Linked, so a crash of either ends both; every other end of this request ends it too.
     pid =
@@ -366,6 +394,7 @@ defmodule CodingAgentFramework.Runs.Remote do
         send(me, {:remote, id, Jobs.run(st.jobs, id, where, worktree, argv, run_opts)})
       end)
 
+    st = Map.merge(st, %{sending: false, queued: nil, row: nil})
     Map.merge(st, %{id: id, pid: pid, offset: 0, rest: "", started: false, failing: nil})
   end
 
@@ -397,7 +426,18 @@ defmodule CodingAgentFramework.Runs.Remote do
   # dropped, since the drain takes the leave as that answer.
   defp leave(st) do
     if st.follow, do: Follow.detach(st.follow, st.run)
+    untold()
     unfollow(st)
+  end
+
+  # What a job's process told after its answer was no longer read: this process serves the
+  # listener's next request.
+  defp untold do
+    receive do
+      {:caf_runs_job, _id, _what} -> untold()
+    after
+      0 -> :ok
+    end
   end
 
   defp unfollow(%{ref: nil}), do: :ok
@@ -416,6 +456,10 @@ defmodule CodingAgentFramework.Runs.Remote do
     receive do
       {:remote, id, answer} when id == st.id ->
         finish(st, opts, answer)
+
+      # Told before the answer by the same process, so read before it.
+      {:caf_runs_job, id, what} ->
+        loop(if(id == st.id, do: job_told(st, what), else: st), opts)
 
       # A stop (F-354): the run's process ends with no cancel, so the job runs on, its row owed
       # and its slot held, as a restart leaves them; the wrapper reads its end unknown, or that
@@ -448,8 +492,38 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   defp tick(st, opts) do
-    with {:ok, st} <- start(st), {:ok, st} <- away(read(st, opts)), do: beat(st, opts)
+    with {:ok, st} <- start(st),
+         {:ok, st} <- away(read(st, opts)),
+         {:ok, st} <- say(st, opts),
+         do: beat(st, opts)
   end
+
+  defp job_told(st, :sending), do: %{st | sending: true}
+  defp job_told(st, {:queued, queued}), do: %{st | queued: queued}
+
+  # F-874: a run whose job has not started says how long it waited and why, each `say:` ms.
+  defp say(%{started: true} = st, _opts), do: {:ok, st}
+
+  defp say(st, opts) do
+    if now() >= st.say do
+      st = %{st | say: now() + Map.get(opts, :say, @say)}
+      waited = div(st.ask.total - (st.deadline - now()), 1000)
+      send_text(st, "note #{st.id} waited #{waited} s: #{waits(st)}\n")
+    else
+      {:ok, st}
+    end
+  end
+
+  defp waits(%{turn_wait: true}), do: "its copy's turn is another run's"
+  defp waits(%{row: {:unknown, _}}), do: "Jobs does not answer"
+
+  defp waits(%{row: {:ok, %{lease: lease}}}) when lease != nil,
+    do: "it has its lease, and its copy is not ready"
+
+  defp waits(%{queued: nil}), do: "the queue has not read its request"
+
+  defp waits(%{queued: %{position: n} = queued}),
+    do: "the queue read its request at position #{n}#{Runs.Plug.why_queued(queued[:barred])}"
 
   # A pool run's host away does not end it (F-387's new-1, `RemotePlace.tla`'s `Regrant`): its
   # reads go on, and `Jobs.run/6` answers once the host answers or its lease is lost.
@@ -470,8 +544,8 @@ defmodule CodingAgentFramework.Runs.Remote do
         text = "started on #{host} (job #{st.id})\n" <> followed
         send_text(%{st | started: true, host: host}, text)
 
-      _ ->
-        {:ok, st}
+      row ->
+        {:ok, %{st | row: row}}
     end
   end
 
@@ -532,6 +606,14 @@ defmodule CodingAgentFramework.Runs.Remote do
       # holder. Nothing was sent; the wrapper runs the command here, as a local run.
       {:ok, %{local: lease}} when pool != nil ->
         local(st, lease)
+
+      # F-874, `RemoteRun.tla`'s `JobsUnknown`: its process never came to send its job, and it
+      # has ended, so nothing of this job was sent or will be. A job lost before it may still run.
+      {:unknown, _why} when not st.sending and pool != nil and pool.lost != nil ->
+        done(st, "ended unknown lost")
+
+      {:unknown, why} when not st.sending ->
+        done(st, Runs.Plug.retry(why, st.ask))
 
       # A pool run (F-388, `RemotePlace.tla`'s `Refuse` and `Regrant`): a placement refused after
       # the grant sent nothing, and a lost lease leaves its job to its row; either asks again.
@@ -992,7 +1074,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   defp register(st, ask) do
     run = %{id: st.run, agent: ask.agent, key: ask[:history], class: ask.class}
-    run = Map.merge(run, %{command: ask.command, first: ask[:first]})
+    run = Map.merge(run, %{command: ask.command, first: ask[:first], wait: ask[:total]})
 
     with {:ok, _row} <- Follow.ask(st.follow, run),
          :ok <- Follow.attach(st.follow, st.run, self()) do

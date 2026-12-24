@@ -215,6 +215,8 @@ defmodule CodingAgentFramework.Runs.Plug do
       lease_read: Keyword.get(opts, :lease_read),
       away: Keyword.get(opts, :away, Runs.Remote.away()),
       poll: Keyword.get(opts, :poll, Runs.Remote.poll()),
+      # How often a run whose job has not started says why it waits (F-874).
+      say: Keyword.get(opts, :say, Runs.Remote.say()),
       # The stop's drain of the runs on another host (F-354, `Runs.Drain`), looked up at each
       # run; nil when the app runs none, and then nothing follows them.
       drain: Keyword.get(opts, :drain),
@@ -760,8 +762,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   def kept(reason, at, %{place: key, until: until}),
     do: refused(reason, at) <> " place #{key} until #{time(until)}"
 
-  defp why_queued({:pressure, level, reading}), do: "; pressure #{pressure(level, reading)}"
-  defp why_queued(_not_barred), do: ""
+  @doc false
+  def why_queued({:pressure, level, reading}), do: "; pressure #{pressure(level, reading)}"
+  def why_queued(_not_barred), do: ""
 
   # `severe: memory full 2.00% over 1.00%`, or for a level source `high: level 2 at 2`.
   defp pressure(level, %{file: :level, share: n, threshold: t}),
