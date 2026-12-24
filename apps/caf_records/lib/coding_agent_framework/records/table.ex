@@ -11,13 +11,15 @@ defmodule CodingAgentFramework.Records.Table do
     and `deleted_at` (ms, a tombstone; nil while live).
   - `records_facts`: the records' history, one row per write to a record: `record`, `fact`
     (`created`, `moved`, `event_not_moved`, `prioritized`, `typed`, `edited`, `linked`,
-    `unlinked`, `aliased`, `deleted`), `from_status`, `to_status`, `priority`, `mover` (on a
+    `unlinked`, `placed`, `aliased`, `deleted`), `from_status`, `to_status`, `priority`, `mover` (on a
     status move only, one of `Records.Status.movers/0`), `by` (who asked), `reason` and `at`.
     Since F-883 also `project`, the record's at that write; on `linked` and `unlinked`, whose
     `record` is the one the link goes from, `other` (the record it goes to), `other_project`
-    and `link_type`; and on `edited` the record's whole `old_title` and `old_body`. A row
+    and `link_type`; on `placed` the member as `record` and its container as `other`; on
+    `linked` and `placed` the member it was put `before`; and on `edited` the record's whole `old_title` and `old_body`. A row
     written before has its record's project, filled in at the first open, and none of the rest.
-  - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three.
+  - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three, and on a
+    `contains` its member's `place` in the list (F-883, `CodingAgentFramework.Records.Order`).
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
   - `record_marks` (F-430b): each request as it was first read, by its `source`
@@ -39,6 +41,7 @@ defmodule CodingAgentFramework.Records.Table do
       1
   """
 
+  alias CodingAgentFramework.Records.Order
   alias CodingAgentFramework.Store
 
   @schema """
@@ -84,8 +87,10 @@ defmodule CodingAgentFramework.Records.Table do
       "other_project TEXT",
       "link_type TEXT",
       "old_title TEXT",
-      "old_body TEXT"
-    ]
+      "old_body TEXT",
+      "before INTEGER"
+    ],
+    record_links: ["place INTEGER"]
   ]
 
   # A fact written before F-883 belongs to its record's project, which no act changes.
@@ -103,14 +108,19 @@ defmodule CodingAgentFramework.Records.Table do
 
   # A fact as `changes/4` reads it: without the old body, which only the history gives.
   @change ~w(id record fact from_status to_status priority mover by reason at project other
-             other_project link_type old_title)a
+             other_project link_type before old_title)a
 
   @type db :: Store.db()
 
-  @doc "Opens (and creates) the file at `path` with the tables."
+  @doc """
+  Opens (and creates) the file at `path` with the tables. Each `contains` link with no place gets
+  one here: at the open that adds the column, or at the next when that one stopped half-way.
+  """
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path),
-    do: Store.open(path, @schema, added: @added, when_added: @when_added, then: @indexes)
+  def open(path) do
+    opts = [added: @added, when_added: @when_added, then: @indexes, finish: &Order.seal/1]
+    Store.open(path, @schema, opts)
+  end
 
   @doc "The columns of a record's row."
   @spec columns() :: [atom]
@@ -224,14 +234,14 @@ defmodule CodingAgentFramework.Records.Table do
     for [id, kind, number] <- Store.query(db, sql, ids), into: %{}, do: {id, {kind, number}}
   end
 
-  @doc "Every link to or from `id`, as `{from_id, to_id, type}`."
+  @doc "Every link to or from `id`, as `{from_id, to_id, type}`, its own members in their order."
   @spec links_of(db, integer) :: [{integer, integer, String.t()}]
   def links_of(db, id) do
     for [f, t, ty] <-
           Store.query(
             db,
             "SELECT from_id, to_id, type FROM record_links WHERE from_id = ?1 OR to_id = ?1 " <>
-              "ORDER BY type, id",
+              "ORDER BY type, CASE WHEN from_id = ?1 THEN place END, id",
             [id]
           ),
         do: {f, t, ty}
@@ -242,6 +252,13 @@ defmodule CodingAgentFramework.Records.Table do
   def links_by_type(db, type) do
     Store.query(db, "SELECT from_id, to_id FROM record_links WHERE type = ?1", [type])
     |> Enum.group_by(&hd/1, &List.last/1)
+  end
+
+  @doc "Whether the link is there."
+  @spec linked?(db, integer, integer, String.t()) :: boolean
+  def linked?(db, from, to, type) do
+    where = "from_id = ?1 AND to_id = ?2 AND type = ?3"
+    Store.query(db, "SELECT 1 FROM record_links WHERE #{where}", [from, to, type]) != []
   end
 
   @doc "Writes a link; `:already` when it is there."

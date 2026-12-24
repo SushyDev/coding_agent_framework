@@ -6962,6 +6962,14 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   link between two projects belongs to both. `list`, `search` and `get` answer `seen`, the newest
   fact's id at that read, over every project. A reader that passes it as `since:` misses nothing
   written after its read and reads nothing twice.
+- **A container's members have an order** (F-883, `RecordPlans.tla`): `list` of what a record
+  `contains`, and `get`, show it. `link/6` puts a new member `before:` another or `last: true`;
+  with neither it takes the last position that contradicts no `blocks` link. `place/5` moves a
+  member, by the operator or a main session, and leaves one fact, `placed`. Of two live members
+  the one that blocks stands first (`OrderKeepsBlocks`): a link or a place that would break that
+  is refused `block_order` with the pairs, in every live container that holds both. An older
+  file's members get their order at the first open, as they were listed (priority, kind, number),
+  but a blocker before what it blocks (`Break_RecordPlans_SealAsListed`). That leaves no fact.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or

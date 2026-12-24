@@ -22,8 +22,13 @@ defmodule CodingAgentFramework.Records do
   that writes it: both ends there and not deleted, and, for `contains`, no cycle with the links
   written (`ContainsAcyclic`). A delete keeps every link, which then reads broken.
 
+  **A container's members have an order** (F-883, `RecordPlans.tla`), the one of their `contains`
+  links: `link/6` and `place/5` say where a member goes, and `list/2` and `get/2` show it. It
+  never contradicts a `blocks` link between two live members (`OrderKeepsBlocks`): a write that
+  would is refused.
+
   **Every write leaves a fact** (F-883) in the history: a create, a move, an edit, a link and an
-  unlink, an alias and a delete. A call that finds it already so writes nothing and leaves none.
+  unlink, a place, an alias and a delete. A call that finds it already so writes nothing and leaves none.
 
   **A feature's status** moves only along its table (`CodingAgentFramework.Records.Status`:
   caf's feature table, or the app's own, F-558), when the app's guard holds, by hand with a
@@ -56,7 +61,7 @@ defmodule CodingAgentFramework.Records do
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
-  alias CodingAgentFramework.Records.{Events, Keys, Requests, Status, Table}
+  alias CodingAgentFramework.Records.{Events, Keys, Order, Requests, Status, Table}
 
   @types ~w(contains proves relates blocks supersedes split_from)
   @max_list 50
@@ -164,7 +169,8 @@ defmodule CodingAgentFramework.Records do
   instance's types), `project`, `linked: %{key: key,
   type: type, direction: "out" | "in"}` (the records `key` links to, or that link to it),
   `after` (the cursor a previous answer gave) and `limit` (at most #{@max_list}). The backlog's
-  order: priority first (none last), then kind and number. Answers `{:ok, %{records: rows,
+  order: priority first (none last), then kind and number; but what a record `contains`
+  (`linked` out) comes in its own order. Answers `{:ok, %{records: rows,
   count: all_that_match, cursor: next_or_nil, seen: id}}`: `seen` is the newest fact's id, read
   with the rows, so `changes/3` since it gives what came after them.
   """
@@ -184,10 +190,39 @@ defmodule CodingAgentFramework.Records do
   `{:refused, {:bad, :type}}`, `{:refused, {:no_record, key}}`, `{:refused, {:deleted, key}}`,
   or `{:refused, {:cycle, keys}}` for a `contains` or a `blocks` that would close a cycle of
   its type, `keys` its path.
+
+  A `contains` puts the new member in `from`'s order. `opts` says where: `before: key`, a member,
+  or `last: true`. With neither it takes the last position that contradicts no `blocks` link, and
+  when that is not the end, the fact `linked` names the member it stands `before`. One already a
+  member keeps its place (`place/5` moves it). Refused besides:
+
+    * `{:block_order, %{container: key, pairs: [{blocker, blocked}]}}`: the position named, or
+      every one, contradicts these links; or, for a `blocks`, the two are members of `container`
+      in the other order
+    * `{:not_in, %{container: key, member: key}}`: `before` is no member
+    * `{:bad, :before}`, `{:bad, :last}`, `{:bad, :opts}`: another type of link, the member itself,
+      both options, or none of them
+
+      {:ok, :written} = Records.link(records, "app-main", "FEAT-1", "contains", "FEAT-3", before: "FEAT-2")
   """
-  @spec link(GenServer.server(), String.t(), String.t(), String.t(), String.t()) ::
+  @spec link(GenServer.server(), String.t(), String.t(), String.t(), String.t(), keyword) ::
           {:ok, :written | :already} | {:refused, term} | {:unknown, term}
-  def link(records, by, from, type, to), do: call(records, {:link, by, from, type, to})
+  def link(records, by, from, type, to, opts \\ []),
+    do: call(records, {:link, by, from, type, to, opts})
+
+  @doc """
+  Moves a member in its container's order, by an operator or a main session: `change` is
+  `%{before: key}` or `%{last: true}`, and optionally `reason`. Answers `{:ok, :placed}`, or `{:ok,
+  :already}` when it stands there. Refused `{:bad, :change}`, `{:bad, :before}`, `{:bad, :reason}`,
+  `{:not_a_mover, by}`, `{:no_record, key}`, `{:deleted, key}`, and `{:not_in, …}` and
+  `{:block_order, …}` as `link/6`'s.
+
+      {:ok, :placed} = Records.place(records, "app-main", "FEAT-1", "FEAT-3", %{before: "FEAT-2"})
+  """
+  @spec place(GenServer.server(), String.t(), String.t(), String.t(), map) ::
+          {:ok, :placed | :already} | {:refused, term} | {:unknown, term}
+  def place(records, by, container, member, change),
+    do: call(records, {:place, by, container, member, change})
 
   @doc "Removes a link, broken ones included: `{:ok, :removed}` or `{:ok, :gone}`."
   @spec unlink(GenServer.server(), String.t(), String.t(), String.t(), String.t()) ::
@@ -256,7 +291,9 @@ defmodule CodingAgentFramework.Records do
     * `prioritized`: `priority`; `typed`: a `reason` as `"bug -> task"`, then `": "` and the
       caller's reason when it gave one
     * `linked`, `unlinked`: `type`, and `other`, the key it goes to, with `other_project`. The
-      fact is in the history of both ends; `key` is the one the link goes from
+      fact is in the history of both ends; `key` is the one the link goes from. A `linked` with
+      `before` was put before that member
+    * `placed`: `key` the member, `other` its container, and `before`, or nil for the end
     * `edited`: `old_title` and `old_body`, whole
     * `aliased`: the alias as its `reason`; `deleted`
 
@@ -505,7 +542,10 @@ defmodule CodingAgentFramework.Records do
   defp handle_request({kind, by, _, _} = request, _from, s) when kind in [:move, :edit, :delete],
     do: write_call(request, by, s)
 
-  defp handle_request({kind, by, _, _, _} = request, _from, s) when kind in [:link, :unlink],
+  defp handle_request({kind, by, _, _, _} = request, _from, s) when kind in [:unlink, :place],
+    do: write_call(request, by, s)
+
+  defp handle_request({:link, by, _, _, _, _} = request, _from, s),
     do: write_call(request, by, s)
 
   defp handle_request({:alias, _, _} = request, _from, s), do: write_call(request, "app", s)
@@ -575,23 +615,54 @@ defmodule CodingAgentFramework.Records do
     |> written()
   end
 
-  defp write(s, {:link, by, from, type, to}) do
+  defp write(s, {:link, by, from, type, to, opts}) do
     with true <- type in @types or {:refused, {:bad, :type}},
+         {:ok, want} <- link_want(type, opts),
          {:ok, a} <- live(s, from),
          {:ok, b} <- live(s, to),
-         :ok <- acyclic(s, type, a, b) do
-      case Table.link(s.db, a.id, b.id, type, by, s.clock.()) do
-        :written ->
-          link_fact(s, by, "linked", a, type, b)
+         {:ok, want} <- named(s, want, a, b),
+         :ok <- acyclic(s, type, a, b),
+         {:new, true} <- {:new, not Table.linked?(s.db, a.id, b.id, type)},
+         {:ok, before} <- room(s, type, a, b, want) do
+      :written = Table.link(s.db, a.id, b.id, type, by, s.clock.())
+      if type == "contains", do: Order.put(s.db, a.id, b.id, before)
+      link_fact(s, by, "linked", a, type, b, before: before)
 
-          if type == "proves" and a.kind == "proof" and b.kind == "feature" and
-               is_binary(s.table.events["proves"]),
-             do: event_move(s, b, s.table.events["proves"], by, "#{a.key} proves it")
+      if type == "proves" and a.kind == "proof" and b.kind == "feature" and
+           is_binary(s.table.events["proves"]),
+         do: event_move(s, b, s.table.events["proves"], by, "#{a.key} proves it")
 
-          {{:ok, :written}, [a.id, b.id]}
+      {{:ok, :written}, [a.id, b.id]}
+    else
+      {:new, false} -> {{:ok, :already}, []}
+      refused -> refused
+    end
+    |> written()
+  end
 
-        :already ->
+  defp write(s, {:place, by, container, member, change}) do
+    with true <- mover(s, by) in ~w(operator main) or {:refused, {:not_a_mover, by}},
+         {:ok, want} <- place_want(change),
+         :ok <- optional(change[:reason], &is_binary/1, :reason),
+         {:ok, a} <- live(s, container),
+         {:ok, b} <- live(s, member),
+         members = Order.members(s.db, a.id),
+         true <- List.keymember?(members, b.id, 0) or not_in(a, b),
+         {:ok, want} <- named(s, want, a, b),
+         {:ok, before} <- room(s, "contains", a, b, want) do
+      # Its place now is before the next one, a deleted one too, as `room/5` answers a place.
+      case Enum.drop_while(members, &(elem(&1, 0) != b.id)) do
+        [_] when before == nil ->
           {{:ok, :already}, []}
+
+        [_, {^before, _} | _] ->
+          {{:ok, :already}, []}
+
+        _ ->
+          Order.put(s.db, a.id, b.id, before)
+          other = [other: a.id, other_project: a.project, before: before]
+          fact(s, b, by, "placed", nil, [{:reason, change[:reason]} | other])
+          {{:ok, :placed}, [a.id, b.id]}
       end
     end
     |> written()
@@ -1056,6 +1127,59 @@ defmodule CodingAgentFramework.Records do
     error -> {:refused, {:guard, {:raised, Exception.message(error)}}}
   end
 
+  # Where a new member is to go: `Order`'s want, its member still a key.
+  defp link_want(_type, []), do: {:ok, :any}
+  defp link_want("contains", before: key) when is_binary(key), do: {:ok, {:before, key}}
+  defp link_want("contains", last: true), do: {:ok, :last}
+
+  defp link_want(_type, [{field, _} | _]) when field in [:before, :last],
+    do: {:refused, {:bad, field}}
+
+  defp link_want(_type, _opts), do: {:refused, {:bad, :opts}}
+
+  defp place_want(%{before: _, last: _}), do: {:refused, {:bad, :change}}
+  defp place_want(%{before: key}) when is_binary(key), do: {:ok, {:before, key}}
+  defp place_want(%{before: _}), do: {:refused, {:bad, :before}}
+  defp place_want(%{last: true}), do: {:ok, :last}
+  defp place_want(_change), do: {:refused, {:bad, :change}}
+
+  # The member a call names to stand before: live, in `a`, and not `b` itself.
+  defp named(s, {:before, key}, a, b) do
+    with {:ok, m} <- live(s, key),
+         true <- m.id != b.id or {:refused, {:bad, :before}},
+         true <- Table.linked?(s.db, a.id, m.id, "contains") or not_in(a, m),
+         do: {:ok, {:before, m.id}}
+  end
+
+  defp named(_s, want, _a, _b), do: {:ok, want}
+
+  defp not_in(a, b), do: {:refused, {:not_in, %{container: a.key, member: b.key}}}
+
+  # Whether the order holds this link (`RecordPlans.tla`'s OrderKeepsBlocks), read in the write's
+  # transaction: for a `contains`, the member `b` then stands before, or nil; for a `blocks`, no
+  # container has the two the other way round.
+  defp room(s, "contains", a, b, want) do
+    others = s.db |> Order.members(a.id) |> List.keydelete(b.id, 0)
+
+    with {:wrong, pairs} <- Order.position(others, b.id, Order.pairs(s.db, b.id), want),
+         do: block_order(s, a.id, pairs)
+  end
+
+  defp room(s, "blocks", a, b, _want) do
+    case Order.against(s.db, a.id, b.id) do
+      nil -> {:ok, nil}
+      container -> block_order(s, container, [{a.id, b.id}])
+    end
+  end
+
+  defp room(_s, _type, _a, _b, _want), do: {:ok, nil}
+
+  defp block_order(s, container, pairs) do
+    keys = keys(s, [container | Enum.flat_map(pairs, &Tuple.to_list/1)])
+    pairs = Enum.map(pairs, fn {a, b} -> {keys[a], keys[b]} end)
+    {:refused, {:block_order, %{container: keys[container], pairs: pairs}}}
+  end
+
   # A `contains` or a `blocks` from `a` to `b` closes a cycle when `a` is `b` or `b` reaches
   # `a` by links of that type, however indirectly, by the links written: read here, in the
   # write's transaction.
@@ -1102,7 +1226,10 @@ defmodule CodingAgentFramework.Records do
           args
         )
 
-      order = " ORDER BY priority IS NULL, priority, kind, number LIMIT #{limit} OFFSET #{offset}"
+      order =
+        " ORDER BY #{if text, do: "", else: placed(s, filter[:linked])}priority IS NULL, " <>
+          "priority, kind, number LIMIT #{limit} OFFSET #{offset}"
+
       rows = Enum.map(Table.rows(s.db, where <> order, args), &view(s, &1))
       rows = if text, do: Enum.map(rows, &Map.put(&1, :match, match(&1.body, text))), else: rows
       cursor = if offset + length(rows) < count, do: offset + length(rows)
@@ -1110,6 +1237,18 @@ defmodule CodingAgentFramework.Records do
       {:ok, %{records: rows, count: count, cursor: cursor, seen: seen}}
     end
   end
+
+  # What a record contains is listed in its order; `where/3` has checked the filter.
+  defp placed(s, %{key: key, type: "contains"} = l) do
+    with "out" <- Map.get(l, :direction, "out"), {:ok, r, _} <- find(s, key) do
+      "(SELECT place FROM record_links WHERE from_id = #{r.id} AND to_id = records.id " <>
+        "AND type = 'contains'), "
+    else
+      _ -> ""
+    end
+  end
+
+  defp placed(_s, _linked), do: ""
 
   defp where(s, filter, text) do
     conds = [{"deleted_at IS NULL", []}]
@@ -1280,8 +1419,10 @@ defmodule CodingAgentFramework.Records do
   end
 
   # A link's one fact: of the record it goes from, naming the one it goes to.
-  defp link_fact(s, by, fact, a, type, b),
-    do: fact(s, a, by, fact, nil, other: b.id, other_project: b.project, link_type: type)
+  defp link_fact(s, by, fact, a, type, b, more \\ []) do
+    fields = [other: b.id, other_project: b.project, link_type: type]
+    fact(s, a, by, fact, nil, fields ++ more)
+  end
 
   defp page(project, _opts)
        when not (is_nil(project) or project == :all or (is_binary(project) and project != "")),
@@ -1304,14 +1445,20 @@ defmodule CodingAgentFramework.Records do
 
   # Facts as an answer gives them, their records as keys.
   defp fact_views(s, facts) do
-    ids = facts |> Enum.flat_map(&[&1.record, &1.other]) |> Enum.uniq() |> Enum.reject(&is_nil/1)
-    keys = Map.new(Table.numbers(s.db, ids), fn {id, {k, n}} -> {id, Keys.key(s.keys, k, n)} end)
+    keys = keys(s, Enum.flat_map(facts, &[&1.record, &1.other, &1.before]))
 
     for f <- facts do
       f
       |> Map.drop([:record, :link_type])
-      |> Map.merge(%{key: keys[f.record], other: keys[f.other], type: f.link_type})
+      |> Map.merge(%{key: keys[f.record], other: keys[f.other], before: keys[f.before]})
+      |> Map.put(:type, f.link_type)
     end
+  end
+
+  # Each record's key, by its id.
+  defp keys(s, ids) do
+    ids = ids |> Enum.uniq() |> Enum.reject(&is_nil/1)
+    Map.new(Table.numbers(s.db, ids), fn {id, {kind, n}} -> {id, Keys.key(s.keys, kind, n)} end)
   end
 
   defp typed_reason(r, type, change) do
