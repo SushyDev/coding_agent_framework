@@ -221,6 +221,9 @@ defmodule CodingAgentFramework.Delegates do
   @row_budget 7_500
   # F-860: a settle that runs longer than this (ms) logs its length and the queue it left.
   @long_settle 10_000
+  # F-860b: the least wait (ms) of the one wake a settle arms, for a time already past or soon
+  # to come, so a held part makes no busy loop.
+  @least_wake 1_000
   # What a fix's read leaves of the caller's bound, for the answer to reach it in time.
   @room 500
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
@@ -828,12 +831,21 @@ defmodule CodingAgentFramework.Delegates do
           # F-839: the later-turn reads of finished delegates in one settle share
           # `finished_budget:`. `reads`: row id to when its later turns were last read and its
           # rest key then; `pass`: what is left of the shared budget in the walk under way and
-          # whether a row was left unread, nil outside it; `again`: the timer of the next settle.
+          # whether a row was left unread, nil outside it.
           finished_budget: Keyword.get(opts, :finished_budget, @finished_budget),
           chunk: Keyword.get(opts, :chunk, @chunk),
           reads: %{},
           pass: nil,
-          again: nil,
+          # F-860b (`OneWake.tla`): `again_at`, when a settle is owed with no row's time (one
+          # left a row unread, or a call untold), cleared as each settle starts; `wake`, the one
+          # `:deadline` timer as `%{ref, at}`; `deadlines`, the waiting and calling rows'
+          # deadlines read at each settle; within a settle, the rows it walked (`walked`, as
+          # `{:row | :idle, id}`) and those it may walk again (`live`).
+          again_at: nil,
+          wake: nil,
+          deadlines: %{},
+          walked: nil,
+          live: nil,
           # F-842: `tell`: what is left of a row step's reserve for its calls that hand on what
           # it read, and whether one ran out; nil outside a step. `untold`: a call of this settle
           # was not made or not answered, so its timer brings the next one.
@@ -916,7 +928,6 @@ defmodule CodingAgentFramework.Delegates do
     # a fix's among them, wait up to 5 s for it. The first settle reads `Stream`'s rows as last
     # folded, as every settle does; `Stream` reads each log on its own interval and cues what
     # it writes, and that cue settles again.
-    for row <- Table.with_status(s.db, s.host, ["waiting" | Table.calling()]), do: wake(s, row)
     # F-654: the seat pass's mark is in memory, so a new process's first pass reads every name:
     # a row stored before the restart still asks for its seat.
     GenServer.cast(self(), :seats)
@@ -927,7 +938,7 @@ defmodule CodingAgentFramework.Delegates do
           do: row.id
 
     s = %{s | take_up: MapSet.new(kept)}
-    {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
+    {:noreply, merged(s)}
   end
 
   # F-646 (`StartQueue.tla`'s Up): a start queued for its lease keeps its request on its row
@@ -994,8 +1005,8 @@ defmodule CodingAgentFramework.Delegates do
   def handle_cast({:own_end_failed, id, key}, s) do
     case s.quiet[id] do
       %{key: ^key, stopped: true} = entry ->
-        wake = woken(entry.wake, @end_retry)
-        {:noreply, put_in(s.quiet[id], %{entry | stopped: false, wake: wake})}
+        retry = retry_at(s, entry)
+        {:noreply, sooner(put_in(s.quiet[id], %{entry | stopped: false, retry: retry}), retry)}
 
       _ ->
         {:noreply, s}
@@ -1007,16 +1018,97 @@ defmodule CodingAgentFramework.Delegates do
   # afresh, so one settle answers every cue queued before it.
   # One settle answers every cue and every `:deadline` queued before its first read; one that
   # comes after brings one more (`model/tla/CueMerge.tla`, F-860). A wake whose timer fired is
-  # taken as a cue is: the settle reads afresh. A settle that could not read leaves its own
-  # timer (`again/1`, `woken/2`), as before.
+  # taken as a cue is: the settle reads afresh.
+  #
+  # F-860b (`OneWake.tla`): the settle's end arms the one wake from what it keeps. A settle a
+  # busy store skipped served nothing: its state is as at its start, and the least wait
+  # brings the next. `again_at` is cleared as the settle starts, inside the tick, so a skip
+  # keeps it.
   defp merged(s) do
     drain_cues()
     Queued.take(:deadline)
     started = System.monotonic_time(:millisecond)
-    s = Skip.tick(__MODULE__, s, &settle/1)
+    t0 = s.clock.()
+    %{skipped: before} = Skip.count(s)
+    begun = fn s -> settle(%{s | again_at: nil, walked: MapSet.new(), live: nil}) end
+    s = Skip.tick(__MODULE__, s, begun)
     long(System.monotonic_time(:millisecond) - started)
-    s
+    %{skipped: skipped} = Skip.count(s)
+    s = if skipped > before, do: arm(s, s.clock.() + @least_wake), else: rewake(s, t0)
+    %{s | walked: nil, live: nil}
   end
+
+  # The one wake at the soonest time kept, at least `@least_wake` from now; none when nothing
+  # is kept. A time not after the settle's start, of a row it walked, it served.
+  defp rewake(s, t0) do
+    times = for {key, at} <- wake_times(s), at > t0 or not served?(s, key), do: at
+    if times == [], do: arm(s, nil), else: arm(s, max(Enum.min(times), s.clock.() + @least_wake))
+  end
+
+  defp served?(_s, :again), do: false
+  defp served?(s, key), do: MapSet.member?(s.walked, key)
+
+  # Each time this process keeps, under its row's key: the idle and stall bounds (`idle`), the
+  # open bound, a quiet end's bound or retry, a rest's end, a waiting or calling row's
+  # deadline, and `again_at`. Within a settle, only rows it may walk again count.
+  defp wake_times(s) do
+    live? = fn id -> s.live == nil or MapSet.member?(s.live, id) end
+
+    idle =
+      for {id, %{at: at, told: false}} <- s.idle,
+          is_integer(at),
+          live?.(id),
+          do: {{:idle, id}, at}
+
+    open = for {id, %{at: at}} <- s.open_work, is_integer(at), live?.(id), do: {{:row, id}, at}
+
+    quiet =
+      for {id, e} <- s.quiet, at <- List.wrap(quiet_at(s, e)), live?.(id), do: {{:row, id}, at}
+
+    rests = for {id, %{until: at}} <- s.rests, live?.(id), do: {{:row, id}, at}
+    deadlines = for {id, at} <- s.deadlines, live?.(id), do: {{:row, id}, at}
+    again = if s.again_at, do: [{:again, s.again_at}], else: []
+    Enum.concat([idle, open, quiet, rests, deadlines, again])
+  end
+
+  defp quiet_at(_s, %{stopped: true}), do: nil
+  defp quiet_at(_s, %{retry: at}) when is_integer(at), do: at
+  defp quiet_at(s, entry), do: entry.since + s.end_bound
+
+  # The one timer at `at` (the app's clock), replacing the last; nil cancels it. A pending
+  # timer at the same time is kept.
+  defp arm(%{wake: %{ref: ref, at: at}} = s, at) when is_reference(ref) do
+    if pending?(ref), do: s, else: arm(%{s | wake: nil}, at)
+  end
+
+  defp arm(s, at) do
+    if s.wake, do: Process.cancel_timer(s.wake.ref)
+
+    wake =
+      if at, do: %{ref: Process.send_after(self(), :deadline, max(at - s.clock.(), 0)), at: at}
+
+    %{s | wake: wake}
+  end
+
+  defp pending?(ref), do: is_integer(Process.read_timer(ref))
+
+  # A time kept by a step outside a settle moves the one wake sooner, never later. Within a
+  # settle, its end arms the wake.
+  defp sooner(%{walked: nil, wake: %{ref: ref, at: pending}} = s, at) when pending <= at do
+    if pending?(ref), do: s, else: arm(s, at)
+  end
+
+  defp sooner(%{walked: nil} = s, at), do: arm(s, at)
+  defp sooner(s, _at), do: s
+
+  defp walked(%{walked: nil} = s, _key), do: s
+  defp walked(s, key), do: %{s | walked: MapSet.put(s.walked, key)}
+
+  # A row's deadline kept under its key, by a step that wrote it.
+  defp keep_deadline(s, %{id: id, deadline: at}) when is_integer(at),
+    do: sooner(put_in(s.deadlines[id], at), at)
+
+  defp keep_deadline(s, _row), do: s
 
   # Once per settle, so the next live start shows how long one ran and what waited behind it.
   defp long(ms) when ms > @long_settle do
@@ -1137,7 +1229,7 @@ defmodule CodingAgentFramework.Delegates do
           announce(s, id)
           superseded(s, old)
           row = Table.get(s.db, id)
-          wake(s, row)
+          s = keep_deadline(s, row)
           answer = %{started(row, nil) | account: nil}
           {:reply, {:ok, Map.put(answer, :waiting, until)}, s}
       end
@@ -1767,7 +1859,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp answered(s, row, {:unknown, why} = unknown) do
     write(s, row, reason: why)
-    wake(s, row)
+    s = keep_deadline(s, row)
     {unknown, s}
   end
 
@@ -1784,8 +1876,10 @@ defmodule CodingAgentFramework.Delegates do
     settled =
       with {:ok, s} <- take_up(s),
            {:ok, s} <- repair(s),
-           {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
+           {s, waiting} = deadlines(s),
+           {:ok, s} <- steps(s, waits(s, waiting), &walked(repick(&2, &1), {:row, &1.id})),
            {rows, done} = movable(s),
+           s = %{s | live: MapSet.new(rows ++ waiting, & &1.id)},
            s = forget(s, done),
            s = %{s | pass: %{left: s.finished_budget, unread: false}, untold: false},
            {:ok, s} <- steps(s, in_turn(s, rows), &serve_fixes(walk_row(&2, &1))) do
@@ -1903,7 +1997,7 @@ defmodule CodingAgentFramework.Delegates do
   defp walk_row(s, row) do
     row = Table.get(s.db, row.id)
     {_, s} = budgeted(s, row, "", &{:walked, settle_row(&1, row, agent(&1, row))})
-    s
+    walked(s, {:row, row.id})
   end
 
   # One row's step within `row_budget:`: `step` gets the state with the budget's end and answers
@@ -2039,10 +2133,10 @@ defmodule CodingAgentFramework.Delegates do
   defp untold(%{ends: nil} = s), do: again(%{s | untold: true})
   defp untold(s), do: %{s | untold: true}
 
-  # The next settle 1 s from now. One such timer at a time: a new one cancels the last.
+  # The next settle 1 s from now, kept as `again_at` under the one wake (F-860b).
   defp again(s) do
-    if s.again, do: Process.cancel_timer(s.again)
-    %{s | again: Process.send_after(self(), :deadline, @unread_again)}
+    at = s.clock.() + @unread_again
+    sooner(%{s | again_at: at}, at)
   end
 
   # Limit.tla's StartAtReset (F-196): a waiting start, at its deadline (the reset plus the
@@ -2052,11 +2146,17 @@ defmodule CodingAgentFramework.Delegates do
   # F-503b (`Stall.tla`'s Recheck): every settle, a `usage` cue's among them, also picks once
   # for the rows before their deadline, and an account with room makes them all due, so a
   # start never waits for a reset days away once an account's record reads room.
-  defp waits(s) do
-    now = s.clock.()
+  # F-860b: the waiting and calling rows' deadlines, read at each settle: times the rows hold,
+  # which the one wake counts. Answers the waiting rows too.
+  defp deadlines(s) do
+    rows = Table.with_status(s.db, s.host, ["waiting" | Table.calling()])
+    kept = for %{deadline: at} = row <- rows, is_integer(at), into: %{}, do: {row.id, at}
+    {%{s | deadlines: kept}, Enum.filter(rows, &(&1.status == "waiting"))}
+  end
 
-    {due, early} =
-      Enum.split_with(Table.with_status(s.db, s.host, ["waiting"]), &(&1.deadline <= now))
+  defp waits(s, waiting) do
+    now = s.clock.()
+    {due, early} = Enum.split_with(waiting, &(&1.deadline <= now))
 
     room? = fn row -> match?({:ok, _}, pick(s, nil, model: row.model)) end
     due ++ Enum.filter(early, room?)
@@ -2082,8 +2182,7 @@ defmodule CodingAgentFramework.Delegates do
     else
       {:refused, {:allowance, until}} ->
         write(s, row, until: until, deadline: until + s.margin, waited: nil)
-        wake(s, Table.get(s.db, row.id))
-        s
+        keep_deadline(s, Table.get(s.db, row.id))
 
       {:refused, {:usage, :unread}} ->
         s
@@ -2262,7 +2361,7 @@ defmodule CodingAgentFramework.Delegates do
     step = fn row, s ->
       {entry, s} = idle_step(s, Table.get(s.db, row.id), now)
       seen = if entry, do: Map.put(s.idle_seen, row.id, entry), else: s.idle_seen
-      serve_fixes(%{s | idle_seen: seen})
+      serve_fixes(walked(%{s | idle_seen: seen}, {:idle, row.id}))
     end
 
     case steps(%{s | idle_seen: %{}}, rows, step) do
@@ -2303,11 +2402,9 @@ defmodule CodingAgentFramework.Delegates do
     # F-722: a wait answered after the first read moves the start to its answer.
     start = Enum.max([since || now, min(after_wait(why), now)])
 
-    # One wake at the bound from each start, when the notice may go; not a poll.
-    if start != since, do: Process.send_after(self(), :deadline, max(bound - (now - start), 0))
-
     told = told or (now - start >= bound and tell(s, row, agent, kind, offset, why, now - start))
-    %{key: key, since: start, told: told}
+    # The bound's end is kept for the one wake (F-860b).
+    %{key: key, since: start, told: told, at: start + bound}
   end
 
   defp after_wait(%{after: at}) when is_integer(at), do: at
@@ -2556,8 +2653,7 @@ defmodule CodingAgentFramework.Delegates do
     if key != nil and read == :cut do
       last = s.rests[row.id]
       ms = if match?(%{key: ^key}, last), do: min(last.ms * 2, @rest_most), else: @rest
-      wake = woken(last[:wake], ms)
-      put_in(s.rests[row.id], %{key: key, until: s.clock.() + ms, ms: ms, wake: wake})
+      put_in(s.rests[row.id], %{key: key, until: s.clock.() + ms, ms: ms})
     else
       %{s | rests: Map.delete(s.rests, row.id)}
     end
@@ -3214,8 +3310,8 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # The bound's start for the chain's latest open turn: this process's first read of it, or
-  # `from` when that is later (a wait's answer, or now while a run waits). One wake at the
-  # bound from each start, but none while a run waits; not a poll.
+  # `from` when that is later (a wait's answer, or now while a run waits). The bound's end is
+  # kept for the one wake, but none while a run waits; not a poll.
   defp open_since(s, row, reply, turn, from) do
     key = List.last(turn.progress)[:uuid] || {:open, reply}
     now = s.clock.()
@@ -3232,10 +3328,8 @@ defmodule CodingAgentFramework.Delegates do
         at -> {max(since || now, at), true}
       end
 
-    if wake and start != since,
-      do: Process.send_after(self(), :deadline, max(s.open_bound - (now - start), 0))
-
-    {put_in(s.open_work[row.id], %{key: key, since: start}), start}
+    at = if wake, do: start + s.open_bound
+    {put_in(s.open_work[row.id], %{key: key, since: start, at: at}), start}
   end
 
   defp open_notice(row, reply, open, why) do
@@ -3623,7 +3717,7 @@ defmodule CodingAgentFramework.Delegates do
         entry =
           case s.quiet[row.id] do
             %{key: ^key} = entry -> entry
-            _ -> %{key: key, since: now, stopped: false, tries: 0, wake: nil}
+            _ -> %{key: key, since: now, stopped: false, tries: 0, retry: nil}
           end
 
         left = s.end_bound - (now - entry.since)
@@ -3635,12 +3729,12 @@ defmodule CodingAgentFramework.Delegates do
           left <= 0 ->
             stopped = end_quiet(s, row, agent, entry, fold)
             # Not handed on (its log moved, or its claim was not taken): a wake to try again.
-            wake = if stopped, do: entry.wake, else: woken(entry.wake, @end_retry)
-            entry = %{entry | stopped: stopped, tries: entry.tries + 1, wake: wake}
+            retry = if stopped, do: entry.retry, else: retry_at(s, entry)
+            entry = %{entry | stopped: stopped, tries: entry.tries + 1, retry: retry}
             put_in(s.quiet[row.id], entry)
 
           true ->
-            put_in(s.quiet[row.id], %{entry | wake: woken(entry.wake, left)})
+            put_in(s.quiet[row.id], entry)
         end
 
       :busy ->
@@ -3687,13 +3781,14 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # A wake at the bound in this process's own time: the bound is read on the app's clock, so a
-  # wake that came before it passed is set again for what is left. One is pending at a time.
-  defp woken(ref, ms) do
-    if is_reference(ref) and Process.read_timer(ref),
-      do: ref,
-      else: Process.send_after(self(), :deadline, max(ms, 0))
+  # A quiet end's retry still to come is kept; a passed one, or none, is `@end_retry` from now.
+  # The time is on the app's clock: a wake that came before it finds it kept again.
+  defp retry_at(s, %{retry: at}) when is_integer(at) do
+    now = s.clock.()
+    if at > now, do: at, else: now + @end_retry
   end
+
+  defp retry_at(s, _entry), do: s.clock.() + @end_retry
 
   defp still(s, agent, fold) do
     with true <- Agents.headless?(agent) or :interactive,
@@ -4752,8 +4847,6 @@ defmodule CodingAgentFramework.Delegates do
   defp deadline(s, p), do: s.clock.() + @call + p.setup_timeout + @slack
 
   # One wake at a cut-off call's deadline, when Settled may decide; not a poll.
-  defp wake(s, row), do: Process.send_after(self(), :deadline, max(row.deadline - s.clock.(), 0))
-
   defp write(s, row, fields) do
     Table.update(s.db, row.id, fields)
     announce(s, row.id)

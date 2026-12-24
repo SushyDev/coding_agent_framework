@@ -3019,6 +3019,28 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{"id" => ^id, "status" => "finished", "report" => "taken"} = JSON.decode!(state)
   end
 
+  # F-860b, `OneWake.tla`: a finished quiet delegate is a row the settle walks again, so its
+  # bound is kept under the one wake. Past it, the timer alone brings the settle that ends it.
+  test "a finished quiet delegate ends at its bound by the one wake, with no cue", ctx do
+    _acts = with_acts(ctx)
+    {id, name} = delivered(ctx)
+    since = quiet_seen(ctx, id)
+
+    # 1 s short of the bound on the app's clock: the settle arms the wake at the bound.
+    tick(ctx, 600_000 - 1_000)
+    cue(ctx, current(ctx))
+    assert %{wake: %{at: at}} = :sys.get_state(current(ctx))
+    assert at <= since + 600_000
+    tick(ctx, 1_000)
+    ended(ctx, name)
+  end
+
+  # F-860b: with no row that may move and nothing owed, a settle keeps no time and arms no wake.
+  test "a settle with no open rows arms no wake", ctx do
+    cue(ctx, current(ctx))
+    assert %{wake: nil, again_at: nil} = :sys.get_state(current(ctx))
+  end
+
   # F-842: an own end's claim has what its step's reads left, with a deadline on the clock Acts
   # reads. Here a stand-in for `Acts` holds the claim of the end, and only that: the step's
   # reads of `Acts` are answered. The step's claim runs out, and Delegates is held. The clock
