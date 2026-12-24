@@ -215,6 +215,31 @@ defmodule CodingAgentFramework.Records.FactsTest do
     assert words(r, a) == ~w(created)
   end
 
+  test "a body of more than 262144 bytes is refused, counted in bytes", %{r: r} do
+    most = String.duplicate("é", 131_072)
+    over = {:too_long, :body, 262_144}
+    a = create(r, "A", %{body: most})
+
+    fields = %{kind: "knowledge", title: "B", body: most <> "x"}
+    assert {:refused, ^over} = Records.create(r, "op", fields)
+    assert {:refused, ^over} = Records.edit(r, "op", a, %{title: "C", body: most <> "x"})
+    assert {:ok, %{record: %{title: "A", body: ^most}}} = Records.lookup(r, a)
+    assert words(r, a) == ~w(created)
+  end
+
+  test "a longer body stored before still reads, and its title is still edited", %{r: r, db: db} do
+    a = create(r, "A")
+    long = String.duplicate("x", 300_000)
+    {:ok, file} = Store.open(db, "")
+    Store.query(file, "UPDATE records SET body = ?1", [long])
+
+    assert {:ok, %{record: %{body: ^long}}} = Records.get(r, a)
+    assert {:ok, %{title: "B", body: ^long}} = Records.edit(r, "op", a, %{title: "B"})
+    assert {:refused, {:too_long, :body, _}} = Records.edit(r, "op", a, %{body: long})
+    assert {:ok, %{body: "short"}} = Records.edit(r, "op", a, %{body: "short"})
+    assert [_, %{old_body: ^long}, %{old_body: ^long}] = history(r, a)
+  end
+
   test "a file made before opens, reads as it did, and its facts gain their project" do
     path = Path.join(test_dir(), "old.db")
     {:ok, db} = Store.open(path, @old_schema)
