@@ -78,6 +78,19 @@ defmodule CodingAgentFramework.Jobs.Table do
   CREATE INDEX IF NOT EXISTS jobs_ended_worktree ON jobs(worktree, state)
     WHERE worktree IS NOT NULL AND state IN ('exited', 'timedout');
   """
+  # The reads of each settle, and of a run `alone` (F-869). Each index holds only the rows its
+  # read answers, or a copy's few open ones, so a settled row is in none of them. Each but
+  # `jobs_cloned` is on columns its read compares with `=` or `IS NULL`, so the rows come in the
+  # table's order.
+  @settle_reads """
+  CREATE INDEX IF NOT EXISTS jobs_owed ON jobs(late) WHERE late = 'owed';
+  CREATE INDEX IF NOT EXISTS jobs_unwoken ON jobs(woke)
+    WHERE woke IS NULL AND key IS NOT NULL
+      AND state IN ('exited', 'timedout', 'canceled', 'lost', 'refused', 'interrupted');
+  CREATE INDEX IF NOT EXISTS jobs_cloned ON jobs(clone) WHERE clone IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS jobs_open_copy ON jobs(host, project, name)
+    WHERE state IN ('asked', 'starting', 'running');
+  """
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, host TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
@@ -115,7 +128,7 @@ defmodule CodingAgentFramework.Jobs.Table do
     do:
       Store.open(path, @schema <> History.schema(),
         added: [jobs: @added],
-        then: @live_key <> @start_reads
+        then: @live_key <> @start_reads <> @settle_reads
       )
 
   @doc "The row of `id`, or nil."
@@ -167,6 +180,71 @@ defmodule CodingAgentFramework.Jobs.Table do
         "WHERE worktree IS NOT NULL AND state IN ('exited', 'timedout')"
 
     for [worktree] <- Store.query(db, sql, []), do: worktree
+  end
+
+  @doc """
+  The rows with `late` `owed`, in every state, in the order they were last written (F-869): an
+  ended one's end is to be handed on, and an open one's job is to be read on its host.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "owed.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", state: "exited", late: "owed"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | id: "j2", state: "running"})
+      iex> Table.put(db, %{row | id: "j3", late: "told"})
+      iex> Enum.map(Table.owed(db), & &1.id)
+      ["j1", "j2"]
+  """
+  @spec owed(db) :: [map]
+  def owed(db), do: Store.select(db, "jobs", @columns, "late = 'owed' ORDER BY rowid", [])
+
+  @doc """
+  The ids of the ended rows started by key whose starter was not woken yet, in the order they
+  were last written (F-576, F-869).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "unwoken.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", state: "exited", key: "k"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, Map.merge(row, %{id: "j2", woke: "told"}))
+      iex> Table.put(db, %{row | id: "j3", key: nil})
+      iex> Table.unwoken(db)
+      ["j1"]
+  """
+  @spec unwoken(db) :: [String.t()]
+  def unwoken(db) do
+    where =
+      "woke IS NULL AND key IS NOT NULL AND state IN " <>
+        "('exited', 'timedout', 'canceled', 'lost', 'refused', 'interrupted') ORDER BY rowid"
+
+    for r <- Store.select(db, "jobs", [:id], where, []), do: r.id
+  end
+
+  @doc """
+  The id of another row of `row`'s copy that may still start, runs, or ran with its end not yet
+  read (`asked`, `starting` or `running`), or nil (F-869). Of several, it is the one whose last
+  write is the oldest. A run `alone` is refused while there is one.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "beside.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", state: "running"}
+      iex> Table.put(db, row)
+      iex> {Table.open_beside(db, row), Table.open_beside(db, %{row | id: "j2"})}
+      {nil, "j1"}
+  """
+  @spec open_beside(db, map) :: String.t() | nil
+  def open_beside(db, row) do
+    where =
+      "host = ?1 AND project = ?2 AND name = ?3 AND id <> ?4 " <>
+        "AND state IN ('asked', 'starting', 'running') ORDER BY rowid LIMIT 1"
+
+    case Store.select(db, "jobs", [:id], where, [row.host, row.project, row.name, row.id]) do
+      [%{id: id}] -> id
+      [] -> nil
+    end
   end
 
   @doc """
@@ -245,9 +323,16 @@ defmodule CodingAgentFramework.Jobs.Table do
     List.first(Store.select(db, "jobs", @columns, where, [key]))
   end
 
-  @doc "The rows that name a clone (F-372): one that may still be on its host."
+  @doc """
+  The rows that name a clone (F-372), in the order they were last written: one that may still be
+  on its host.
+  """
   @spec cloned(db) :: [map]
-  def cloned(db), do: Store.select(db, "jobs", @columns, "clone IS NOT NULL", [])
+  def cloned(db) do
+    # The index is named: SQLite would scan the table rather than sort the few rows by `rowid`.
+    where = "clone IS NOT NULL ORDER BY rowid"
+    Store.select(db, "jobs INDEXED BY jobs_cloned", @columns, where, [])
+  end
 
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok

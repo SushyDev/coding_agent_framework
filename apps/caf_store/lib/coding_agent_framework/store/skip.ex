@@ -26,6 +26,11 @@ defmodule CodingAgentFramework.Store.Skip do
   starts tasks or arms timers between them, runs each write in `steps/4` or `write/3` instead,
   so a step that committed and was told keeps its own state changes.
 
+  A part's open of its file is not guarded here. An up-to-date file's open takes no write lock,
+  so a busy store fails no start (F-810). The exception is a file's first open after an update
+  that adds a column or an index: it writes the change, so a store that stays busy for the whole
+  bound refuses that open (`{:refused, {:sqlite, :busy}}`), and the part does not start.
+
       iex> alias CodingAgentFramework.Store
       iex> busy = fn _state -> raise Store.Busy, waited: 2001 end
       iex> state = Store.Skip.tick(Example, %{n: 1}, busy)
