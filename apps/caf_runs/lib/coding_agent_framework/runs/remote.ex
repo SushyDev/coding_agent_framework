@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   The answer is chunked, one line each:
 
-    * `started on <host> (job <id>)` once the job's row reads it running;
+    * `started on <host> (job <id>)` once the job's row reads it running, or at its end when it
+      ended before a read found it so (F-871);
     * `o <line>` for each line of the job's log (its output and its errors, as one), read from
       an offset every `poll:` ms, and `p <text>` for text with no newline yet (at the end, or
       past 16 KiB);
@@ -866,10 +867,12 @@ defmodule CodingAgentFramework.Runs.Remote do
     end
   end
 
+  # A job that ended between two ticks was never seen running (F-871), so `started`, and the
+  # follow's row of it, come here first. A row that does not say it started leaves both out.
   defp drained(st, opts, line) do
-    case drain(%{st | started: true}, opts) do
-      {:ok, %{rest: ""} = st} -> done(st, line)
-      {:ok, st} -> done(st, "p " <> st.rest <> "\n" <> line)
+    with {:ok, st} <- start(st), {:ok, st} <- drain(%{st | started: true}, opts) do
+      if st.rest == "", do: done(st, line), else: done(st, "p " <> st.rest <> "\n" <> line)
+    else
       {:away, st} -> done(st, "ended unknown log_cut")
       {:gone, st} -> st.conn
     end
