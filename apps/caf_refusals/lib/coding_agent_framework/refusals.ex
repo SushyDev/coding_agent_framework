@@ -723,7 +723,8 @@ defmodule CodingAgentFramework.Refusals do
     if holds == [] do
       s
     else
-      agents = Agents.rows(s.agents)
+      # F-860c: `same_session?/2` takes only an agent that has not ended.
+      agents = Agents.live(s.agents)
       allowed = Table.allowed_rows(s.db, s.host, nil, nil)
 
       Skip.steps(__MODULE__, s, holds, fn hold, s ->
@@ -1075,9 +1076,7 @@ defmodule CodingAgentFramework.Refusals do
   # F-382's new-2: a rule in a directory reaches every session there.
   defp alone(s, agent, cwd) do
     shared =
-      Enum.any?(Agents.rows(s.agents), fn r ->
-        r.name != agent and r.cwd == cwd and Agents.active?(r)
-      end)
+      Enum.any?(Agents.at_cwd(s.agents, cwd), &(&1.name != agent and Agents.active?(&1)))
 
     if shared, do: {:refused, :shared_directory}, else: :ok
   end
@@ -1389,7 +1388,9 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   defp write(s, missing) do
-    names = Map.new(Agents.rows(s.agents), &{{&1.account, &1.session_id}, &1.name})
+    sids = for {_account, sid, _refusals} <- missing, do: sid
+    owners = Agents.in_sessions(s.agents, sids)
+    names = Map.new(owners, &{{&1.account, &1.session_id}, &1.name})
 
     rows =
       for {account, sid, refusals} <- missing,

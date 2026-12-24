@@ -578,6 +578,50 @@ defmodule CodingAgentFramework.Sessions.Table do
     select(db, where, [host | statuses])
   end
 
+  @doc "The host's rows of these names, oldest first, by `UNIQUE (host, name)` (F-860c)."
+  @spec named(db, String.t(), [String.t()]) :: [row]
+  def named(_db, _host, []), do: []
+
+  def named(db, host, names),
+    do: select(db, "host = ?1 AND name IN (#{Store.marks(length(names), 2)})", [host | names])
+
+  @doc "The host's rows whose session is one of these, oldest first, by `agents_session`."
+  @spec in_sessions(db, String.t(), [String.t()]) :: [row]
+  def in_sessions(_db, _host, []), do: []
+
+  def in_sessions(db, host, ids),
+    do: select(db, "host = ?1 AND session_id IN (#{Store.marks(length(ids), 2)})", [host | ids])
+
+  @doc "The host's rows in the directory `cwd`, oldest first, by `agents_cwd` (F-860c)."
+  @spec at_cwd(db, String.t(), String.t()) :: [row]
+  def at_cwd(db, host, cwd), do: select(db, "host = ?1 AND cwd = ?2", [host, cwd])
+
+  @doc """
+  The host's rows that keep a usage limit, every status, oldest first (F-860c). No index: the
+  read passes over the host's rows in the file, and only the few that keep one are returned.
+  """
+  @spec limited(db, String.t()) :: [row]
+  def limited(db, host), do: select(db, "host = ?1 AND usage_limit IS NOT NULL", [host])
+
+  @doc "The names of the host's rows of agents that have ended, every one (F-860c): one column."
+  @spec ended_names(db, String.t()) :: [String.t()]
+  def ended_names(db, host) do
+    # As `Agents.ended?/1`; the IN lets the read use `agents_status`.
+    where =
+      "host = ?1 AND status IN ('ended', 'refused') AND " <>
+        "NOT (status = 'refused' AND kind <> 'delegate')"
+
+    for [name] <- Store.query(db, "SELECT name FROM agents WHERE #{where} ORDER BY id", [host]),
+        do: name
+  end
+
+  @doc "Whether any of the host's rows, of any status, is on `account` (F-860c)."
+  @spec on_account?(db, String.t(), String.t()) :: boolean
+  def on_account?(db, host, account) do
+    sql = "SELECT 1 FROM agents WHERE host = ?1 AND account = ?2 LIMIT 1"
+    Store.query(db, sql, [host, account]) != []
+  end
+
   @doc "The host's rows other than `name`'s whose `cwd` is `cwd` and whose process may live."
   @spec holding(db, String.t(), String.t(), String.t()) :: [row]
   def holding(db, host, cwd, name) do

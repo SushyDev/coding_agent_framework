@@ -284,7 +284,7 @@ defmodule CodingAgentFramework.Mains.Import do
 
   defp idle(path, host, account) do
     with {:ok, agents} <- Agents.open(path, host) do
-      case for(r <- Agents.rows(agents), r.account == account, not Agents.free?(r), do: r.name) do
+      case for(r <- Agents.not_free(agents), r.account == account, do: r.name) do
         [] -> :ok
         names -> {:refused, {:running, names}}
       end

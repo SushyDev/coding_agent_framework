@@ -143,7 +143,8 @@ defmodule CodingAgentFramework.HooksSilent do
   # and only the agents of this check are kept.
   defp check_now(s) do
     now = s.clock.()
-    read = for r <- Sessions.Agents.rows(s.agents), do: silent(s, r, now)
+    # F-860c: `silent/3` reads only a running row.
+    read = for r <- Sessions.Agents.with_status(s.agents, ["running"]), do: silent(s, r, now)
     s = %{s | seen: Map.new(for {_, seen} <- read, seen, do: seen)}
     silent = for {sym, _} <- read, sym, do: sym
 

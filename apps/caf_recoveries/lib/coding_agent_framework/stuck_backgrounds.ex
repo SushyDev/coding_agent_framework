@@ -204,7 +204,8 @@ defmodule CodingAgentFramework.StuckBackgrounds do
   defp checked(s) do
     with {:ok, list} <- Watch.remedies(s.watch, :list),
          {:ok, folds} <- s.folds.() do
-      owed = owed(Sessions.Agents.rows(s.agents), folds)
+      # F-860c: `owed/2` keeps only running rows.
+      owed = owed(Sessions.Agents.with_status(s.agents, ["running"]), folds)
       verify(s, folds)
       {stuck, s} = stuck(s, owed)
       ended = for g <- stuck, id = heal(s, list, g), is_integer(id), do: id

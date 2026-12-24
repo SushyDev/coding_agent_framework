@@ -1460,7 +1460,8 @@ defmodule CodingAgentFramework.Prompts do
 
   # Prompt.tla's Notice: one notice per prompt of a delegate, under the prompt's key.
   defp tell(s, all) do
-    rows = Map.new(Agents.rows(s.agents), &{&1.name, &1})
+    # F-860c: the live rows and each prompt's owner, an ended one too, as `rows/1` gave them.
+    rows = Map.new(Agents.live_and(s.agents, Enum.map(all, & &1.agent), []), &{&1.name, &1})
 
     # A remedy prompt is the Watch's about an agent, not the agent's own wait.
     for %{status: "open", agent: agent, parent: parent} = p <- all,
@@ -1493,8 +1494,31 @@ defmodule CodingAgentFramework.Prompts do
   `list/1`'s prompts that `filter` keeps, as `read/3` answers them.
   """
   @spec look(map, keyword) :: {:ok, [prompt]}
-  def look(s, filter),
-    do: with({:ok, all} <- list(s), do: {:ok, filtered(all, filter, Agents.rows(s.agents))})
+  def look(s, filter) do
+    with {:ok, all} <- list(s) do
+      rows = if Enum.any?(filter, &match?({:subtree, _}, &1)), do: lineage(s, all), else: []
+      {:ok, filtered(all, filter, rows)}
+    end
+  end
+
+  # F-860c: the rows `subtree/2` needs to place each prompt as it placed it in `rows/1`: each
+  # prompt's owner and parent, and every row above them by the parent edges, ended ones too.
+  # A row under the subtree's root that is above no prompt changes no answer. Each level of
+  # parents not yet read is one query.
+  defp lineage(s, all) do
+    names = for p <- all, n <- [p.agent, p.parent], is_binary(n), uniq: true, do: n
+    above(s, Agents.named(s.agents, names))
+  end
+
+  defp above(s, rows) do
+    known = MapSet.new(rows, & &1.name)
+    missing = for %{parent: p} <- rows, is_binary(p), p not in known, uniq: true, do: p
+
+    case Agents.named(s.agents, missing) do
+      [] -> rows
+      more -> above(s, rows ++ more)
+    end
+  end
 
   @doc false
   def tool_input_bound, do: @tool_input_bound
@@ -1510,20 +1534,30 @@ defmodule CodingAgentFramework.Prompts do
   """
   @spec list(map) :: {:ok, [prompt]}
   def list(s) do
-    rows = Agents.rows(s.agents)
+    # F-860c: each owner's source is read first, then the agent rows once: the live ones, and
+    # each owner they lack by name or by session, in one query each, so an ended owner is found
+    # as `rows/1` found it. The rows that keep a usage limit are read too, of every status.
+    waiting = Intake.Table.waiting(s.idb, s.host)
+    folds = folds(s)
+    asks = Mailbox.Table.open_asks(s.mbdb)
+    asked = Watch.Table.asked(s.wdb)
+    acted = acted(s)
+    names = Enum.map(asks, & &1.from) ++ Enum.map(asked ++ acted, & &1.target)
+    sessions = Enum.map(waiting, & &1.session_id) ++ Enum.map(folds, & &1.session)
+    rows = Agents.live_and(s.agents, names, sessions, Agents.limited(s.agents))
     # F-503b (`Stall.tla`'s PromptOwnerLive): an agent row keeps the menu or dialog it last
     # read after its process ended, and a prompt is only a live owner's.
     live = Enum.reject(rows, &gone?/1)
 
     prompts =
-      holds(s, rows) ++
-        requests(s, rows) ++
+      holds(s, rows, waiting) ++
+        requests(s, rows, folds) ++
         dialogs(live) ++
         menus(live) ++
         unreadables(live) ++
-        Enum.map(Mailbox.Table.open_asks(s.mbdb), &ask(&1, rows)) ++
-        remedies(s, rows) ++
-        acting(s, rows) ++
+        Enum.map(asks, &ask(&1, rows)) ++
+        remedies(rows, asked) ++
+        acting(s, rows, acted) ++
         logins(s) ++
         limits(rows) ++ starts(s)
 
@@ -1593,9 +1627,8 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  defp holds(s, rows) do
+  defp holds(s, rows, waiting) do
     by_session = Map.new(rows, &{{&1.account, &1.session_id}, &1})
-    waiting = Intake.Table.waiting(s.idb, s.host)
     allowed = allowed(s, waiting)
 
     # Allow once needs each PreToolUse held (F-660): asked once a read, with a denial open.
@@ -1743,30 +1776,34 @@ defmodule CodingAgentFramework.Prompts do
 
   # A headless delegate's `can_use_tool` requests, held in its fold (F-189's new-2): answered
   # through `Stream`, whose fold moves a request only from `held`.
-  defp requests(%{sdb: nil}, _rows), do: []
+  # The stream's folds that `requests/3` reads; none with no stream, or one not read.
+  defp folds(%{sdb: nil}), do: []
 
-  defp requests(s, rows) do
+  defp folds(s) do
+    case Stream.Table.rows(s.sdb, s.host) do
+      {:ok, %{rows: folds}} -> folds
+      :unread -> []
+    end
+  end
+
+  defp requests(s, rows, folds) do
     by_session = Map.new(rows, &{&1.session_id, &1})
 
-    with {:ok, %{rows: folds}} <- Stream.Table.rows(s.sdb, s.host) do
-      for %{gone: false, session: session, requests: requests} <- folds,
-          {id, %{state: state} = r} <- Enum.sort(requests),
-          state in [:held, :answering] do
-        fields = %{
-          id: "permission:stream:#{session}:#{id}",
-          kind: "permission",
-          status: if(state == :held, do: "open", else: "answering"),
-          subagent: nil,
-          opened_at: r[:held_at],
-          deadline: nil
-        }
+    for %{gone: false, session: session, requests: requests} <- folds,
+        {id, %{state: state} = r} <- Enum.sort(requests),
+        state in [:held, :answering] do
+      fields = %{
+        id: "permission:stream:#{session}:#{id}",
+        kind: "permission",
+        status: if(state == :held, do: "open", else: "answering"),
+        subagent: nil,
+        opened_at: r[:held_at],
+        deadline: nil
+      }
 
-        data = %{"tool_name" => r[:tool_name], "tool_input" => r[:input]}
-        fields = Map.merge(fields, tool("permission", data, s.tool_input_bound))
-        Map.merge(of(by_session[session]), Map.merge(fields, hold_text("permission", data)))
-      end
-    else
-      :unread -> []
+      data = %{"tool_name" => r[:tool_name], "tool_input" => r[:input]}
+      fields = Map.merge(fields, tool("permission", data, s.tool_input_bound))
+      Map.merge(of(by_session[session]), Map.merge(fields, hold_text("permission", data)))
     end
   end
 
@@ -1863,10 +1900,10 @@ defmodule CodingAgentFramework.Prompts do
     Map.merge(of(row), fields)
   end
 
-  defp remedies(s, rows) do
+  defp remedies(rows, asked) do
     by_name = Map.new(rows, &{&1.name, &1})
 
-    for sym <- Watch.Table.asked(s.wdb) do
+    for sym <- asked do
       fields = %{
         id: "remedy:#{sym.id}",
         kind: "remedy",
@@ -1886,13 +1923,16 @@ defmodule CodingAgentFramework.Prompts do
   # A remedy answered `act` (F-196): `answering` while the person's act is the healer's to take
   # or under way, gone once its row in `Acts` has ended, whatever its outcome. A state that
   # passed with no act is gone too, passed before its act (F-203).
-  defp acting(%{adb: nil}, _rows), do: []
+  # The remedies answered `act` that `acting/3` reads; none with no `Acts`.
+  defp acted(%{adb: nil}), do: []
 
-  defp acting(s, rows) do
+  defp acted(s),
+    do: Watch.Table.select(s.wdb, "status IN ('answered', 'passed') AND answer = 'act'", [])
+
+  defp acting(s, rows, acted) do
     by_name = Map.new(rows, &{&1.name, &1})
-    answered = "status IN ('answered', 'passed') AND answer = 'act'"
 
-    for sym <- Watch.Table.select(s.wdb, answered, []),
+    for sym <- acted,
         act <- [person_act(s, sym)],
         if(act, do: act.status in ["claimed", "acted"], else: sym.status == "answered") do
       fields = %{
@@ -2133,7 +2173,7 @@ defmodule CodingAgentFramework.Prompts do
         settled_if(Mains.Starts.get(s.mdb, int(n)) != nil)
 
       ["limit", "account", account, _until] ->
-        settled_if(Enum.any?(Agents.rows(s.agents), &(&1.account == account)))
+        settled_if(Agents.on_account?(s.agents, account))
 
       [kind, agent, _until] when kind in ["limit", "usage_credits"] ->
         settled_if(Agents.get(s.agents, agent) != nil)

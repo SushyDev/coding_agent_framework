@@ -1255,10 +1255,7 @@ defmodule CodingAgentFramework.Mains do
   # The agents whose process may live in the project's checkout or its worktrees: a rename
   # under them would move their files away (Checkout.tla's RenameOld guard).
   defp running_in(s, p, old) do
-    for row <- Agents.rows(s.agents),
-        row.project == p.name or row.cwd == old,
-        not Agents.free?(row),
-        do: row.name
+    for row <- Agents.not_free(s.agents), row.project == p.name or row.cwd == old, do: row.name
   end
 
   defp held_rename(s, name, reason) do

@@ -86,6 +86,53 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec live(t) :: [row]
   def live(%__MODULE__{db: db, host: host}), do: Table.live(db, host)
 
+  @doc """
+  The live rows (`live/1`), `also`, the rows of `names` they lack, and every row of each of
+  `sessions`, each read in one query by the indexes (F-860c), oldest first, each row once.
+
+  A name has one row (`UNIQUE (host, name)`), and a session may have more than one, so a
+  reader that keys these by name, or by session, finds for each of `names` and `sessions` what
+  it found in `rows/1`, an ended owner too, and reads no other ended row.
+  """
+  @spec live_and(t, [String.t() | nil], [String.t() | nil], [row]) :: [row]
+  def live_and(%__MODULE__{db: db, host: host} = agents, names, sessions, also \\ []) do
+    rows = Map.new(live(agents) ++ also, &{&1.id, &1})
+    known = MapSet.new(Map.values(rows), & &1.name)
+    names = for n <- names, is_binary(n), not MapSet.member?(known, n), uniq: true, do: n
+    ids = for id <- sessions, is_binary(id), uniq: true, do: id
+    more = Table.named(db, host, names) ++ Table.in_sessions(db, host, ids)
+    rows |> Map.merge(Map.new(more, &{&1.id, &1})) |> Map.values() |> Enum.sort_by(& &1.id)
+  end
+
+  @doc """
+  The host's rows whose name may not start again (`free?/1` false), oldest first, by the index
+  on `(host, status)` (F-860c).
+  """
+  @spec not_free(t) :: [row]
+  def not_free(agents), do: with_status(agents, Table.statuses() -- Table.free())
+
+  @doc "The host's rows of these names, every status, oldest first, by the key."
+  @spec named(t, [String.t()]) :: [row]
+  def named(%__MODULE__{db: db, host: host}, names), do: Table.named(db, host, names)
+
+  @doc "Every row of the host whose session is one of `ids`, oldest first, by the index."
+  @spec in_sessions(t, [String.t() | nil]) :: [row]
+  def in_sessions(%__MODULE__{db: db, host: host}, ids),
+    do: Table.in_sessions(db, host, for(id <- ids, is_binary(id), uniq: true, do: id))
+
+  @doc "Every row of the host in the directory `cwd`, oldest first, by the index `agents_cwd`."
+  @spec at_cwd(t, String.t()) :: [row]
+  def at_cwd(%__MODULE__{db: db, host: host}, cwd), do: Table.at_cwd(db, host, cwd)
+
+  @doc "The host's rows that keep a usage limit, every status, oldest first (`Table.limited/2`)."
+  @spec limited(t) :: [row]
+  def limited(%__MODULE__{db: db, host: host}), do: Table.limited(db, host)
+
+  @doc "Whether any of the host's rows, of any status, is on `account`."
+  @spec on_account?(t, String.t()) :: boolean
+  def on_account?(%__MODULE__{db: db, host: host}, account),
+    do: Table.on_account?(db, host, account)
+
   @doc "The host's delegate rows whose parent is `parent`, oldest first, by the parent index."
   @spec delegates_of(t, String.t()) :: [row]
   def delegates_of(%__MODULE__{db: db, host: host}, parent),
@@ -490,7 +537,9 @@ defmodule CodingAgentFramework.Sessions.Agents do
       [{"work", "s1", "/h/accounts/work/claude/projects/-a/s1.jsonl"}]
   """
   @spec live_sessions(t | [row], Accounts.t()) :: [{String.t(), String.t(), String.t()}]
-  def live_sessions(%__MODULE__{} = agents, accounts), do: live_sessions(rows(agents), accounts)
+  # F-860c: the clause below keeps only rows that are not free.
+  def live_sessions(%__MODULE__{} = agents, accounts),
+    do: live_sessions(not_free(agents), accounts)
 
   def live_sessions(rows, accounts) when is_list(rows) do
     for row <- rows,
@@ -507,7 +556,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @doc "The name of the agent whose session on `account` is `session_id`, or nil."
   @spec by_session(t, String.t(), String.t()) :: String.t() | nil
   def by_session(agents, account, session_id) do
-    Enum.find_value(rows(agents), fn row ->
+    Enum.find_value(in_sessions(agents, [session_id]), fn row ->
       if row.account == account and row.session_id == session_id, do: row.name
     end)
   end
@@ -530,9 +579,10 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   @doc "The names among the rows with these ids (or all, `:all`) whose agent has ended."
   @spec ended_names(t, :all | [integer]) :: [String.t()]
+  def ended_names(%__MODULE__{db: db, host: host}, :all), do: Table.ended_names(db, host)
+
   def ended_names(%__MODULE__{db: db} = agents, ids) do
-    rows = if ids == :all, do: rows(agents), else: Table.rows_by_id(db, ids)
-    for row <- rows, row.host == agents.host, ended?(row), do: row.name
+    for row <- Table.rows_by_id(db, ids), row.host == agents.host, ended?(row), do: row.name
   end
 
   @doc "How many of `parent`'s delegates have not ended, besides the names in `also`: its cap."

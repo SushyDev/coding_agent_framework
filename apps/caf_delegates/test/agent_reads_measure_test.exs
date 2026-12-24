@@ -5,6 +5,7 @@ defmodule CodingAgentFramework.AgentReadsMeasureTest do
   # what it needs, and `latest/2` reads the index `delegates_name`. A pass here is the reads of
   # one Limits check (two reads, and one for its shared moves), one AbsentMains check and one
   # Delegates settle's `movable/1` (the agents, and each name's latest row twice).
+  # Part 2 adds Prompts' `list/1` and `ended_names(:all)`.
   # Not a gate: `mix test --only measure test/agent_reads_measure_test.exs`.
   use ExUnit.Case, async: false
 
@@ -43,7 +44,10 @@ defmodule CodingAgentFramework.AgentReadsMeasureTest do
             {"Limits' check", fn -> limits_before(agents) end, fn -> limits_now(agents) end},
             {"AbsentMains' check", fn -> Agents.rows(agents) end,
              fn -> Agents.with_status(agents, ["stopped"]) end},
-            {"movable/1's agents", fn -> Agents.rows(agents) end, fn -> Agents.live(agents) end}
+            {"movable/1's agents", fn -> Agents.rows(agents) end, fn -> Agents.live(agents) end},
+            {"Prompts' list/1", fn -> Agents.rows(agents) end, fn -> prompts_now(agents) end},
+            {"ended_names(:all)", fn -> ended_before(agents) end,
+             fn -> Agents.ended_names(agents, :all) end}
           ] do
         IO.puts("  #{what}: #{timed(old)} ms before, #{timed(new)} ms after")
       end
@@ -161,6 +165,18 @@ defmodule CodingAgentFramework.AgentReadsMeasureTest do
     Agents.with_status(agents, ["running"])
   end
 
+  # F-860c part 2: Prompts' `list/1` reads the live rows, the rows that keep a limit, and its
+  # owners: here three ended by name and three by session, as open prompts of ended owners.
+  defp prompts_now(agents) do
+    names = for n <- (@live + 1)..(@live + 3), do: name(n)
+    sessions = for n <- (@live + 4)..(@live + 6), do: "s-#{name(n)}"
+    Agents.live_and(agents, names, sessions, Agents.limited(agents))
+  end
+
+  defp ended_before(agents), do: for(r <- Agents.rows(agents), Agents.ended?(r), do: r.name)
+
+  defp name(n), do: if(rem(n, 5) == 0, do: "m-#{n}", else: "d-#{n}")
+
   # The reads after give the rows the filters in memory gave before.
   defp same!(agents) do
     all = Agents.rows(agents)
@@ -168,6 +184,8 @@ defmodule CodingAgentFramework.AgentReadsMeasureTest do
     ^live = Agents.live(agents)
     stopped = Enum.filter(all, &(&1.status == "stopped"))
     ^stopped = Agents.with_status(agents, ["stopped"])
+    ended = for r <- all, Agents.ended?(r), do: r.name
+    ^ended = Agents.ended_names(agents, :all)
     :ok
   end
 
