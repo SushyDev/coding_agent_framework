@@ -43,6 +43,12 @@
 (* clears the row's record. A session on another account is held by     *)
 (* that account's mark, which stays set here.                           *)
 (*                                                                         *)
+(* The pass (F-881): `Mailbox` hands a held row in only in a pass, and    *)
+(* the cleared mark is cued once (`cue`). A pass whose read of the mark   *)
+(* did not answer (`UnreadMark`: `Logins` slow or gone) hands nothing in, *)
+(* and arms the timer that makes the pass again (`PassAgain`). The mark   *)
+(* answers again and again, so the row goes in (`PickupGoes`).            *)
+(*                                                                         *)
 (* A headless delegate on the account (F-570, `Headless`): its `Stream`   *)
 (* result reads the same lines, so `Lose` and `Read` are the same steps,  *)
 (* `Delegates`' read of the fold in place of the look at a screen. What   *)
@@ -116,6 +122,8 @@
 (* delegate's report; "TypeMarked" lets a held delivery into a logged-   *)
 (* out screen the look read while the mark is still set; "OtherAccount"  *)
 (* reads this account's mark for a session on another account.           *)
+(* "DropUnread" arms no timer after a mark that did not answer, as the    *)
+(* code did before F-881: the cue is spent and the row stays.             *)
 (* The event's: "StaleEvent" compares the time of the read, not the      *)
 (* row's, with the last login; "EventReopen" opens a prompt at each      *)
 (* failure read; "DropBusy" moves the place past a row whose mark the   *)
@@ -138,12 +146,12 @@ CONSTANTS
     Break     \* "none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen",
               \* "ReportLoggedOut", "TypeMarked", "OtherAccount", "StaleEvent",
               \* "EventReopen", "DropBusy", "SkipOnRestart", "ReadAccount", "AnyStop",
-              \* "NoPaneCheck"
+              \* "NoPaneCheck", "DropUnread"
 
 ASSUME Break \in {"none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen",
                   "ReportLoggedOut", "TypeMarked", "OtherAccount", "StaleEvent",
                   "EventReopen", "DropBusy", "SkipOnRestart", "ReadAccount", "AnyStop",
-                  "NoPaneCheck"}
+                  "NoPaneCheck", "DropUnread"}
 ASSUME N \in Nat /\ N >= 1 /\ E \in Nat /\ E >= 1 /\ Lost \in BOOLEAN /\ Headless \in BOOLEAN
 ASSUME Events \in BOOLEAN /\ Pane \in BOOLEAN /\ R \in Nat
 
@@ -183,14 +191,16 @@ VARIABLES
     failed,   \* whether each session's own request was refused since the loss
     stale,    \* whether a failure written before the last login marked the account
     badClear, \* whether a Stop cleared the mark while the server refuses the login
-    rechecked \* whether the success line now on the screen ran its recheck
+    rechecked, \* whether the success line now on the screen ran its recheck
+    cue       \* the Mailbox's pass for the held row: "none", "due", or "timer" (armed)
 
 login == <<state, window, found, kill, prog, code, age>>
 lost == <<screen, lostOnce, seen, mark, opened, typed, report, resumes, other>>
 marks == <<loginAt, failedAt>>
 evRest == <<rows, place, markB, dropped, acct, failed, stale, badClear, rechecked>>
 ev == <<marks, evRest>>
-vars == <<login, loggedIn, good, lost, ev>>
+part == <<login, loggedIn, good, lost, ev>>
+vars == <<part, cue>>
 
 Running == {i \in Ids : state[i] = "running"}
 
@@ -224,6 +234,7 @@ Init ==
     /\ stale = FALSE
     /\ badClear = FALSE
     /\ rechecked = FALSE
+    /\ cue = "due"
 
 \* `login_start`: refused `login_running` or `already_logged_in`, else a window of its own. tmux
 \* answers the pane, or its answer is lost and the window may or may not have opened. An account
@@ -406,8 +417,9 @@ Pickup == ~Headless /\ screen = "lost" /\ seen /\ ~mark
 \* which a logged-out one is not. "TypeLoggedOut" types into any logged-out screen;
 \* "TypeMarked" reads the row's record and not the account's mark. A screen that shows the
 \* success line of a person's `/login` takes a delivery only once the mark is cleared: the
-\* mark holds the mailbox's rows (F-857), so no turn comes to clear it.
+\* mark holds the mailbox's rows (F-857), so no turn comes to clear it. The pickup is a pass's.
 Type ==
+    /\ Pickup => cue = "due"
     /\ \/ screen = "ok"
        \/ screen = "in" /\ ~mark
        \/ Pickup
@@ -418,6 +430,19 @@ Type ==
     /\ rechecked' = IF screen = "in" THEN FALSE ELSE rechecked
     /\ UNCHANGED <<login, loggedIn, good, lostOnce, seen, mark, opened, report, resumes, other,
                    marks, rows, place, markB, dropped, acct, failed, stale, badClear>>
+
+\* The due pass reads the mark and gets no answer: the row stays held, and the timer is armed.
+\* "DropUnread" arms none.
+UnreadMark ==
+    /\ Pickup /\ cue = "due"
+    /\ cue' = IF Break = "DropUnread" THEN "none" ELSE "timer"
+    /\ UNCHANGED part
+
+\* The timer makes the pass again.
+PassAgain ==
+    /\ cue = "timer"
+    /\ cue' = "due"
+    /\ UNCHANGED part
 
 \* A turn a pickup or a resume started ends: on the login the server takes, or on the line
 \* again, which posts its own `StopFailure` while Intake has room (F-857): after a status read
@@ -592,7 +617,7 @@ TypeOther ==
     /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, seen, mark, opened, typed, report,
                    resumes, ev>>
 
-Next ==
+Steps ==
     \/ Lose \/ Read \/ Clear \/ Type \/ TurnEnd \/ PaneLogin \/ Recheck \/ Report \/ Resume
     \/ TypeOther \/ PaneRead \/ FailEvent \/ Move \/ ReadOk \/ ReadAgain \/ ReadBusy \/ Restart
     \/ \E s \in Sessions : StopEvent(s)
@@ -602,12 +627,22 @@ Next ==
         \/ Exit(i) \/ Vanish(i) \/ Settle(i) \/ Tick(i) \/ Expire(i)
         \/ KillDone(i) \/ KillLost(i)
 
+\* Any step but the pass's own. What makes the held row free to go in, the mark cleared or the
+\* line recorded, is cued, so a pass is due. With no such row `cue` rests at "due".
+Cued(A) == A /\ cue' = IF ~Pickup \/ ~Pickup' THEN "due" ELSE cue
+
+Next == Cued(Steps) \/ UnreadMark \/ PassAgain
+
+\* Type is strongly fair: a mark that does not answer takes a due pass from it, and a later
+\* pass reads an answer.
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ \A i \in Ids : WF_vars(Find(i)) /\ WF_vars(Exit(i)) /\ WF_vars(Settle(i))
-                      /\ WF_vars(Tick(i)) /\ WF_vars(Expire(i)) /\ WF_vars(KillDone(i))
-    /\ WF_vars(Read) /\ WF_vars(Clear) /\ WF_vars(TurnEnd)
-    /\ WF_vars(ReadOk) /\ WF_vars(PaneRead)
+    /\ \A i \in Ids : /\ WF_vars(Cued(Find(i))) /\ WF_vars(Cued(Exit(i)))
+                      /\ WF_vars(Cued(Settle(i))) /\ WF_vars(Cued(Tick(i)))
+                      /\ WF_vars(Cued(Expire(i))) /\ WF_vars(Cued(KillDone(i)))
+    /\ WF_vars(Cued(Read)) /\ WF_vars(Cued(Clear)) /\ WF_vars(Cued(TurnEnd))
+    /\ WF_vars(Cued(ReadOk)) /\ WF_vars(Cued(PaneRead))
+    /\ WF_vars(PassAgain) /\ SF_vars(Cued(Type))
 
 TypeOK ==
     /\ state \in [Ids -> {"none", "running", "done", "failed"}]
@@ -640,6 +675,7 @@ TypeOK ==
     /\ stale \in BOOLEAN
     /\ badClear \in BOOLEAN
     /\ rechecked \in BOOLEAN
+    /\ cue \in {"none", "due", "timer"}
 
 \* One login per account at a time.
 OnePerAccount == Cardinality(Running) <= 1
@@ -683,8 +719,12 @@ LostFails == Headless /\ screen = "lost" ~> report = "failed"
 \* A marked account can be logged in from the panel: a start is open to it while none runs.
 MarkedCanStart == mark /\ Running = {} => \A i \in Ids : state[i] = "none" => ENABLED Start(i)
 
-\* Once the mark is cleared after the look read the line, a held delivery can go in.
-PickupCanRun == Pickup => ENABLED Type
+\* Once the mark is cleared after the look read the line, a held delivery can go in, now or in
+\* the pass its timer makes.
+PickupCanRun == Pickup => ENABLED Type \/ cue = "timer"
+
+\* And it goes in, though a pass's read of the mark may not answer (F-881).
+PickupGoes == Pickup ~> ~Pickup
 
 \* A logged-out interactive screen takes a delivery only as the pickup.
 PickupOnlyCleared ==
