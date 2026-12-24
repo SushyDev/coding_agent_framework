@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
   defp hook(type, content),
     do: line(%{type: "attachment", attachment: %{type: type, content: content}})
 
-  defp use(id),
+  defp called(id),
     do:
       line(%{
         type: "assistant",
@@ -103,6 +103,94 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
     assert Fold.contains?(marked, "[delivery u1]", "Stop.")
   end
 
+  # The waiter's texts as 2.1.322 and 2.1.354 recorded them, the same on both: a blank line
+  # before `</system-reminder>`, which the stand-in does not write, and two rows' marks after
+  # both their texts.
+  test "the recorded waiter lines are prompts of the message alone" do
+    wrap =
+      &("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n" <>
+          "<system-reminder>\nStop hook blocking error from command \"Stop\": #{&1}\n\n" <>
+          "</system-reminder>")
+
+    one = wrap.("From operator (message): Now text.\n\n[delivery 7eafda2e]")
+
+    two =
+      wrap.(
+        "From operator (message): Next one.\n\nFrom operator (message): Next two. go woke" <>
+          "\n\n[delivery 2c86776b]\n\n[delivery f2d748c0]"
+      )
+
+    for bytes <- [user(one), queued(one)] do
+      assert [%{text: "From operator (message): Now text.", messages: ["7eafda2e"]}] =
+               prompts(bytes)
+    end
+
+    for bytes <- [user(two), queued(two)] do
+      assert [%{text: text, message: "f2d748c0", messages: ["2c86776b", "f2d748c0"]}] =
+               prompts(bytes)
+
+      assert text ==
+               "From operator (message): Next one.\n\nFrom operator (message): Next two. go woke"
+    end
+  end
+
+  # A `SessionStart` context as 2.1.322 and 2.1.354 recorded it (F-858's recording): the hook's
+  # `hook_success`, its mark only in `stdout`, then the context, a list of strings, 2.1.354
+  # adding `isStartup`. The message shows once, from the context.
+  test "a start's context and its hook's success show the message once" do
+    text = "Start context.\n\n[delivery rec-start]"
+
+    out =
+      JSON.encode!(%{
+        hookSpecificOutput: %{hookEventName: "SessionStart", additionalContext: text}
+      })
+
+    for startup <- [%{}, %{isStartup: true}] do
+      success = %{
+        type: "hook_success",
+        hookName: "SessionStart:startup",
+        hookEvent: "SessionStart",
+        content: "",
+        stdout: out,
+        stderr: "",
+        exitCode: 0
+      }
+
+      context =
+        Map.merge(
+          %{type: "hook_additional_context", content: [text], hookName: "SessionStart"},
+          startup
+        )
+
+      bytes =
+        line(%{type: "attachment", attachment: success}) <>
+          line(%{type: "attachment", attachment: context})
+
+      assert [%{text: ^text, message: "rec-start", messages: ["rec-start"]}] = prompts(bytes)
+      assert length(entries(bytes)) == 1
+    end
+  end
+
+  # The recording's other lines that hold a mark: the CLI's `last-prompt`, the request it sent
+  # (`api-request-blob`, as a user's and a system's message) and its queue. None is an entry, and
+  # none is evidence of a delivery.
+  test "a mark in a last prompt, a request blob or a queue operation is no entry" do
+    mark = "[delivery u1]"
+    blob = fn role -> %{role: role, content: [%{type: "text", text: "Go.\n\n#{mark}"}]} end
+
+    bytes =
+      line(%{type: "last-prompt", lastPrompt: "go  #{mark}", leafUuid: "l1", sessionId: "s1"}) <>
+        line(%{type: "api-request-blob", hash: "h1", sessionId: "s1", message: blob.("user")}) <>
+        line(%{type: "api-request-blob", hash: "h2", sessionId: "s1", message: blob.("system")}) <>
+        line(%{type: "queue-operation", operation: "enqueue", content: "Go. #{mark}"}) <>
+        line(%{type: "queue-operation", operation: "dequeue"})
+
+    assert %{entries: [], queue: []} = Fold.entries(bytes, limit: 10)
+    assert Fold.marked_at(bytes, mark) == nil
+    refute Fold.contains?(bytes, mark, "Go.")
+    assert Fold.turns(bytes, &Fold.marks/1) == []
+  end
+
   # Table row 5: the typed line, its mark after a space; a pointer line with the marks of the
   # rows riding it; a long paste in `<pasted_content>`, its mark inside.
   test "a typed line's marks, space-joined, are its messages" do
@@ -130,7 +218,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
 
   # Table rows 7 and 8: a call's answer is a tool's result; a headless row has no mark.
   test "a call's answer and a headless row name no message" do
-    bytes = use("t1") <> result("t1", ~s({"text":"Go.\\n\\n[delivery c1]"}))
+    bytes = called("t1") <> result("t1", ~s({"text":"Go.\\n\\n[delivery c1]"}))
     assert prompts(bytes) == []
     assert Fold.marked_at(bytes, "[delivery c1]") == nil
     assert [%{message: nil, messages: []}] = prompts(user("From d1 (message): Go."))
@@ -150,7 +238,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
   # subagent's prompt, or a row's text that `Mailbox` quoted, is no delivery.
   describe "a quoted mark" do
     test "in a tool's result" do
-      bytes = use("t1") <> result("t1", "It said: [delivery x1]")
+      bytes = called("t1") <> result("t1", "It said: [delivery x1]")
       assert prompts(bytes) == []
       assert Fold.reply_to(bytes, "[delivery x1]") == :absent
     end
@@ -188,7 +276,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
 
     bytes =
       user("Review it. [delivery b1]") <>
-        use("t1") <> context <> result("t1", "ok") <> queue <> reply("r1", "Reviewed.")
+        called("t1") <> context <> result("t1", "ok") <> queue <> reply("r1", "Reviewed.")
 
     assert [turn] = Fold.turns(bytes, &Fold.marks/1)
     assert %{marks: ["b1", "m2", "m1"], own: false, text: "Reviewed."} = turn
@@ -233,7 +321,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
   # before these marks counted is folded again from its mark.
   test "a stored place counts a hook's mark, and the old version is read again" do
     context = hook("hook_additional_context", ["From d1 (message): Stop.\n\n[delivery m2]"])
-    bytes = user("Review it. [delivery b1]") <> use("t1") <> context <> result("t1", "ok")
+    bytes = user("Review it. [delivery b1]") <> called("t1") <> context <> result("t1", "ok")
     {place, []} = Fold.fold_place(Fold.place("[delivery b1]"), bytes, 0, &Fold.marks/1)
     assert %{marks: ["b1", "m2"]} = Fold.open_turn(place)
 
