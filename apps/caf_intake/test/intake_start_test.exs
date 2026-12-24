@@ -150,9 +150,12 @@ defmodule CodingAgentFramework.IntakeStartTest do
     end
 
     # Runs the hook's command as Claude Code does, the input on stdin: its exit status and
-    # stdout.
+    # stdout. The command reads `secret` from a file (F-863).
     defp run_hook(c, source, secret \\ secret()) do
-      {:ok, hooks} = Intake.start_hook(c.port, "work", secret, c.paths)
+      file = Path.join(c.dir, "secret-#{System.unique_integer([:positive])}")
+      File.write!(file, secret)
+      File.chmod!(file, 0o600)
+      {:ok, hooks} = Intake.start_hook(c.port, "work", file, c.paths)
       [%{"hooks" => [%{"command" => command}]}] = hooks["SessionStart"]
       input = Path.join(c.dir, "input-#{System.unique_integer([:positive])}.json")
       File.write!(input, start_body(source))

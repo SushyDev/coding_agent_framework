@@ -57,7 +57,9 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
       with pid when is_pid(pid) <- Agent.get(route, & &1), do: Mailbox.cue(pid, cue)
     end
 
-    secret = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    # The waiter's command reads the secret from its file (F-863).
+    secret_file = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.secret")
+    {:ok, secret} = Intake.secret(secret_file)
     intake = start_supervised!({Intake, db: db, host: "test", notify: notify})
     plug = {Intake.Plug, intake: intake, secret: secret}
 
@@ -67,7 +69,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
     # A Sessions that puts the waiter hook into a main session's overlay.
-    opts = ctx.opts ++ [waiter: %{port: port, secret: secret}]
+    opts = ctx.opts ++ [waiter: %{port: port, secret_file: secret_file}]
     sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :waiting))
 
     {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])

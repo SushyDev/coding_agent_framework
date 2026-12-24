@@ -136,7 +136,8 @@ defmodule CodingAgentFramework.Accounts do
   that kind's file), `:hooks` (the settings' `hooks` map) and
   `:mcp_servers` (a map of server name to its config) and `:programs` (the host's `Programs`,
   for the status line command, which needs its sh and cat) and `:intake` (`%{port: port, secret:
-  secret}`, and `tools:`, the tool callbacks the app gives `Intake`: the http hooks of
+  secret}`, with `secret_file:`, the secret's path, for the command hook, and `tools:`, the tool
+  callbacks the app gives `Intake`: the http hooks of
   `CodingAgentFramework.Intake.hooks/4`, after any `:hooks` of the same event, and with
   `:session_start` the command hook of `CodingAgentFramework.Intake.start_hook/4`, which needs
   `:programs`' sh and curl), each optional. A file is written whole to a temporary name and renamed, so a
@@ -800,15 +801,18 @@ defmodule CodingAgentFramework.Accounts do
       %{port: port, secret: secret} = intake ->
         tools = Map.get(intake, :tools, [])
 
-        with {:ok, start} <- start_hook(port, name, secret, tools, Map.get(data, :programs)) do
+        file = Map.get(intake, :secret_file)
+
+        with {:ok, start} <- start_hook(port, name, file, tools, Map.get(data, :programs)) do
           ours = Map.merge(Intake.hooks(port, name, secret, tools), start)
           {:ok, Map.merge(hooks || %{}, ours, fn _, own, ours -> own ++ ours end)}
         end
     end
   end
 
-  # Only an app that takes a session's start has the start's command hook (F-236).
-  defp start_hook(port, name, secret, tools, programs) do
+  # Only an app that takes a session's start has the start's command hook (F-236). Its command
+  # names the secret's file, not the secret, since a transcript keeps it (F-863).
+  defp start_hook(port, name, secret_file, tools, programs) do
     cond do
       :session_start not in tools ->
         {:ok, %{}}
@@ -818,7 +822,7 @@ defmodule CodingAgentFramework.Accounts do
 
       true ->
         with {:ok, paths} <- Programs.take(programs, [:sh, :curl]),
-             do: Intake.start_hook(port, name, secret, paths)
+             do: Intake.start_hook(port, name, secret_file, paths)
     end
   end
 

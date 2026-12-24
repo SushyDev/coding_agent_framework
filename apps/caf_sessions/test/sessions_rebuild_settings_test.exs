@@ -35,7 +35,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
   defp rebuild(ctx, port),
     do: Sessions.rebuild_settings(ctx.agents, ctx.accounts, ctx.programs, waiter(port))
 
-  defp waiter(port), do: %{port: port, secret: @secret}
+  defp waiter(port), do: %{port: port, secret_file: "/h/intake.secret"}
 
   test "a start whose intake port changed leaves exactly the launch's one set of hooks", ctx do
     account = prepare!(ctx, 4790)
@@ -49,7 +49,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
 
     # The hooks are what a launch on port 4791 writes, and nothing of port 4790 is left.
     {:ok, paths} = Programs.take(ctx.programs, [:sh, :curl])
-    {:ok, waiter} = Intake.waiter_hook(4791, "work", @secret, paths)
+    {:ok, waiter} = Intake.waiter_hook(4791, "work", "/h/intake.secret", paths)
     {:ok, fresh} = Accounts.overlay(account, :parent, "fresh-main", %{"hooks" => waiter})
     rebuilt = JSON.decode!(File.read!(path))
     assert rebuilt["hooks"] == JSON.decode!(File.read!(fresh))["hooks"]

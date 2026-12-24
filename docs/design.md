@@ -5420,13 +5420,17 @@ main session's launch overlay (item 11's settings overlay, for the main role) na
 Stop hook with `asyncRewake: true` and a `timeout` of 7,200 s; the account's settings do not,
 since a headless delegate's transport is `stream` (F-121's new-3). `Intake.waiter_hook/5` gives
 the fragment, as `hooks/4` gives the account's; `Sessions` puts it into an interactive
-session's overlay at its start when the app gives it `Intake`'s port and secret (`waiter:`,
-R7). An overlay's `hooks` add to the account's per event, the account's first, so the waiter
+session's overlay at its start when the app gives it `Intake`'s port and the secret's file
+(`waiter:`, R7). An overlay's `hooks` add to the account's per event, the account's first, so the waiter
 never drops `Intake`'s own `Stop` hook (F-123's new-2). The hook is `sh -c` around `curl` (F-121's new-2): it posts the Stop hook's input
 to `/hooks/<account>/waiter` (a path of its own, so the body is not stored as a `Stop` event)
-and waits. The secret reaches curl as a config on file descriptor 3, by a here-document
-(`-K /dev/fd/3`), and the shell that reads it `exec`s, so the secret is in no process's
-arguments while it waits. `Intake` holds it: a hold of kind `waiter`, one per session, whose
+and waits. Claude Code keeps a command hook's text in the session's transcript, so the
+command names the secret's file (`secret_file`), never the secret (F-863). When the hook
+runs, the shell reads the file's first line with its builtin `read`, checks it against the
+secret's characters and length, and puts it in a here-document that curl reads as a config
+on file descriptor 3 (`-K /dev/fd/3`); then it `exec`s, so the secret is in no process's
+arguments while it waits. A file it cannot read, or one that fails the check, exits 0 before
+any post, as a failed post does: no wake, and `Intake` holds no waiter. `Intake` holds it: a hold of kind `waiter`, one per session, whose
 decider is `Mailbox`. When a row is due, `Mailbox` marks it sending by the waiter and calls
 `Intake.deliver`, which hands the text to the session's waiter: `{:ok, :sent}` once written,
 `{:refused, :no_waiter}`, or `{:unknown, reason}` when the connection closed before the write
@@ -6676,7 +6680,8 @@ section.
   `problem`, `["tool_context", …]`, and the answer goes without rows.
 - **A held `SessionStart`** (F-236). With the app's `session_start` callback, each account's
   settings have a `command` `SessionStart` hook (`Intake.start_hook/4`), the waiter's shape:
-  `sh -c` around `curl`, the secret on file descriptor 3, a `timeout` of 10 s. It posts the
+  `sh -c` around `curl`, the secret read from its file onto file descriptor 3, a `timeout` of
+  10 s; a file it cannot read prints nothing and exits 0, as a failed post does. It posts the
   hook's input to `/hooks/<account>` and prints the response on stdout; it always exits 0.
   `Intake` holds the start as a `PostToolUse` is held, under the same `tool_deadline`, and the
   callback gets the agent, account, session, `cwd` and `source` (`startup`, `resume`, `clear`

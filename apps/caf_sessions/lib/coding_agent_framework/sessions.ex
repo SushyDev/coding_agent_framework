@@ -302,10 +302,11 @@ defmodule CodingAgentFramework.Sessions do
     succeeded (the screen's `login: :success`, F-857, `Login.tla`'s PaneRead), once for that
     line. An unknown answer does not count, so the next look calls again. A look that reads
     the screen without the line lets a new line call again;
-  - `waiter:`, `%{port: port, secret: secret}`, `Intake`'s: an interactive session's start
-    puts the waiter hook (`Intake.waiter_hook/5`, with the host's sh and curl) into its launch
-    overlay, beside the account's hooks, so `Mailbox` delivers to it ("Delivery into a main
-    session"). `programs:` then names curl.
+  - `waiter:`, `%{port: port, secret_file: path}`, `Intake`'s port and the path of its secret's
+    file (`Intake.secret/1`), which the hook's command reads when it runs: an interactive
+    session's start puts the waiter hook (`Intake.waiter_hook/5`, with the host's sh and curl)
+    into its launch overlay, beside the account's hooks, so `Mailbox` delivers to it
+    ("Delivery into a main session"). `programs:` then names curl.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -4248,7 +4249,7 @@ defmodule CodingAgentFramework.Sessions do
   or resume. No agent stops a start: one whose account the config no longer names, whose
   options or files cannot be read, or whose file cannot be written is skipped and logged.
 
-      Sessions.rebuild_settings(agents, accounts, programs, %{port: 4000, secret: "s"})
+      Sessions.rebuild_settings(agents, accounts, programs, %{port: 4000, secret_file: "/h/s"})
       #=> {:ok, %{rebuilt: ["app-main"], skipped: [{"old-main", {:unknown_account, "gone"}}]}}
   """
   @spec rebuild_settings(Agents.t(), Accounts.t(), Programs.t() | nil, map | nil) ::
@@ -4307,9 +4308,9 @@ defmodule CodingAgentFramework.Sessions do
 
   defp waiter(_programs, nil), do: {:ok, nil}
 
-  defp waiter(programs, %{port: port, secret: secret}) do
+  defp waiter(programs, %{port: port, secret_file: file}) do
     with {:ok, paths} <- Programs.take(programs, [:sh, :curl]),
-         do: {:ok, %{port: port, secret: secret, paths: paths}}
+         do: {:ok, %{port: port, secret_file: file, paths: paths}}
   end
 
   defp waiter(_programs, other), do: {:refused, {:bad, {:waiter, other}}}
@@ -4317,7 +4318,7 @@ defmodule CodingAgentFramework.Sessions do
   defp waiter_hooks(%{waiter: nil}, _account), do: {:ok, nil}
 
   defp waiter_hooks(%{waiter: w}, account),
-    do: Intake.waiter_hook(w.port, account.name, w.secret, w.paths)
+    do: Intake.waiter_hook(w.port, account.name, w.secret_file, w.paths)
 
   # What a start holds, checked before its row is written: an interactive session's own
   # command, or a headless delegate's with the session id the framework chose ("Headless
