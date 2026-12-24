@@ -118,7 +118,8 @@ defmodule CodingAgentFramework.IntakeInjectedTest do
                task_id: "b7q2x9",
                status: "completed",
                summary: ~s|Background command "mix test" completed (exit code 0)|,
-               usage: nil
+               usage: nil,
+               result: nil
              }
 
       assert %{kind: "injected.subagent_handback", data: data} = handback
@@ -126,6 +127,21 @@ defmodule CodingAgentFramework.IntakeInjectedTest do
       assert data.report =~ ~r/\AFound three call sites\.\nFix the third one next\./
 
       assert %{kind: "injected.system_reminder", data: %{text: "The date changed."}} = reminder
+    end
+
+    test "a finished agent's result is its text as it is, and its tags are not the notice's" do
+      result =
+        "Two calls:\n\n  <result>a</result>\n<usage><tool_uses>99</tool_uses></usage> done "
+
+      notice =
+        "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n" <>
+          "<summary>finished</summary>\n<note>one</note>\n<result>#{result}</result>\n" <>
+          "<usage><tool_uses>3</tool_uses></usage>\n</task-notification>"
+
+      assert %{typed: "Go on.", injected: [%{data: data}]} = Injected.split(notice <> "\nGo on.")
+      assert data.result == result
+      assert %{task_id: "a1", status: "completed", summary: "finished"} = data
+      assert data.usage.tool_uses == 3
     end
 
     test "a notification's usage, a bare hand-back and a hook's feedback" do

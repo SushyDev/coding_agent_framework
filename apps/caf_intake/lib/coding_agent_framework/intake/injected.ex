@@ -35,9 +35,10 @@ defmodule CodingAgentFramework.Intake.Injected do
   **Widgets** (F-449): `split/1` answers the same typed text and each removed block as one
   `CodingAgentFramework.Widget`, read from the block's own tags:
 
-  - `injected.task_notification`: `task_id`, `status`, `summary` and `usage` (its
+  - `injected.task_notification`: `task_id`, `status`, `summary`, `usage` (its
     `subagent_tokens`, `total_tokens`, `tool_uses` and `duration_ms` as integers, nil
-    without a `<usage>`);
+    without a `<usage>`) and `result` (a finished agent's last text, as it is, up to the last
+    `</result>`; nil without a `<result>`);
   - `injected.subagent_handback`: `report` and `note` (the lines under and above the frame,
     their indent removed), with `agent_id` and `description` from the `from` and `from-name`
     of the `<cross-session-message>` it came in, nil when it came bare;
@@ -272,14 +273,18 @@ defmodule CodingAgentFramework.Intake.Injected do
   defp widget({:handback, note, report}),
     do: handback(%{agent_id: nil, description: nil}, note, report)
 
+  # The result is an agent's free text, which may hold any of the other tags: it is cut out
+  # before they are read (F-873).
   defp widget({:envelope, "task-notification", _tag, body}) do
+    {body, result} = cut_result(body)
     usage = inner(body, "usage")
 
     data = %{
       task_id: inner(body, "task-id"),
       status: inner(body, "status"),
       summary: inner(body, "summary"),
-      usage: usage && Map.new(@usage, &{String.to_atom(&1), count(inner(usage, &1))})
+      usage: usage && Map.new(@usage, &{String.to_atom(&1), count(inner(usage, &1))}),
+      result: result
     }
 
     Widget.new("injected.task_notification", nil, nil, data)
@@ -318,6 +323,14 @@ defmodule CodingAgentFramework.Intake.Injected do
   defp handback(from, note, report) do
     data = Map.merge(from, %{note: note, report: report})
     Widget.new("injected.subagent_handback", nil, nil, data)
+  end
+
+  # `body` without its `<result>`, and that one's text: from the first tag to the last closing one.
+  defp cut_result(body) do
+    case Regex.run(~r/\A([\s\S]*?)<result>([\s\S]*)<\/result>([\s\S]*)\z/, body) do
+      [_, before, result, rest] -> {before <> rest, result}
+      nil -> {body, nil}
+    end
   end
 
   # The text of the first `<name>…</name>` in `body`, nil without one.
