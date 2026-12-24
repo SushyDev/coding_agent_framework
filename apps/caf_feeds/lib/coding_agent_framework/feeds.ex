@@ -31,6 +31,7 @@ defmodule CodingAgentFramework.Feeds do
 
   alias CodingAgentFramework.Feeds.Agents
   alias CodingAgentFramework.Store
+  alias CodingAgentFramework.Store.Queued
 
   @kinds %{agents: :feed_agents}
   @timeout 5_000
@@ -172,20 +173,17 @@ defmodule CodingAgentFramework.Feeds do
   end
 
   @impl true
-  def handle_info(:wake, s), do: s |> flush_wakes() |> read()
+  # Wake-ups that came while the feed read are one read (`Queued.take/1`, F-860). A read a busy
+  # store refused reads again at `:busy_over`, with no wake.
+  def handle_info(:wake, s) do
+    Queued.take(:wake)
+    read(s)
+  end
+
   def handle_info(:busy_over, s), do: read(%{s | timer: nil})
 
   def handle_info({:DOWN, mon, :process, _pid, _}, s),
     do: {:noreply, %{s | subs: Map.reject(s.subs, fn {_, sub} -> sub.mon == mon end)}}
-
-  # Wake-ups that came while the feed read are one read.
-  defp flush_wakes(s) do
-    receive do
-      :wake -> flush_wakes(s)
-    after
-      0 -> s
-    end
-  end
 
   defp free(s, scope, pid) do
     case Enum.find(s.subs, fn {_, sub} -> sub.scope == scope and sub.pid != pid end) do

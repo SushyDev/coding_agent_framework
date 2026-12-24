@@ -41,17 +41,9 @@ defmodule CodingAgentFramework.HooksSilentTest do
     File.write!(path, "")
     {:ok, _} = Transcripts.read(transcripts, [{"work", "s1", path}])
 
-    detector =
-      start_supervised!(
-        {HooksSilent,
-         agents: agents,
-         transcripts: transcripts,
-         intake_db: db,
-         watch: watch,
-         host: "test",
-         bound: @bound,
-         clock: fn -> Agent.get(clock, & &1) end}
-      )
+    opts = [agents: agents, transcripts: transcripts, intake_db: db, watch: watch, host: "test"]
+    opts = opts ++ [bound: @bound, clock: fn -> Agent.get(clock, & &1) end]
+    detector = start_supervised!({HooksSilent, opts})
 
     %{
       watch: watch,
@@ -59,6 +51,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
       transcripts: transcripts,
       path: path,
       clock: clock,
+      opts: opts,
       detector: detector
     }
   end
@@ -178,6 +171,65 @@ defmodule CodingAgentFramework.HooksSilentTest do
         true
     after
       0 -> nil
+    end
+  end
+
+  # F-860 (`CueMerge.tla`): the checks queued behind one are that one check, and it reads the
+  # call written before the last of them. A call trace on the detector counts its checks.
+  test "a thousand queued checks are one check, which finds the last check's call", ctx do
+    pid = ctx.detector
+    _ = :sys.get_state(pid)
+    :erlang.trace_pattern({HooksSilent, :check_now, 1}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({HooksSilent, :check_now, 1}, false, [:local]) end)
+    1 = :erlang.trace(pid, true, [:call])
+
+    :ok = :sys.suspend(pid)
+    for _ <- 1..999, do: send(pid, :check)
+    call(ctx, "tu-1", @t0)
+    tick(ctx, @bound)
+    send(pid, :check)
+    :ok = :sys.resume(pid)
+
+    _ = :sys.get_state(pid)
+    assert checks(pid) == 1
+    assert {:ok, [%{status: "open"}]} = Watch.read(ctx.watch, kind: "hooks_silent")
+  end
+
+  # F-860: a silence sends no cue, so with no `interval:` a check whose write a busy store
+  # refused checks again after `again_after:`; its kept call makes that check find it again.
+  @tag capture_log: true
+  test "a check whose write a busy store refused checks again by a timer, with no cue", ctx do
+    stop_supervised!(HooksSilent)
+    pid = start_supervised!({HooksSilent, ctx.opts ++ [again_after: 50]})
+    _ = :sys.get_state(pid)
+    call(ctx, "tu-1", @t0)
+    tick(ctx, @bound)
+    {:ok, held} = CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "w.db"))
+    send(pid, :check)
+    _ = :sys.get_state(pid, 10_000)
+    :ok = CodingAgentFramework.Store.let_go(held)
+
+    assert {:ok, [%{status: "open"}]} =
+             await(fn ->
+               case Watch.read(ctx.watch, kind: "hooks_silent") do
+                 {:ok, [_]} = read -> read
+                 other -> {:not_yet, other}
+               end
+             end)
+  end
+
+  defp checks(pid) do
+    :erlang.trace(pid, false, [:call])
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+    count_checks(0)
+  end
+
+  defp count_checks(n) do
+    receive do
+      {:trace, _pid, :call, {_m, :check_now, _a}} -> count_checks(n + 1)
+    after
+      0 -> n
     end
   end
 end

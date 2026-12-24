@@ -290,4 +290,62 @@ defmodule CodingAgentFramework.InterventionsTest do
     assert at == @t0 + 5_000
     assert {:ok, %{recorded: []}} = Interventions.check(ctx.reader)
   end
+
+  # F-860 (`CueMerge.tla`): the checks queued behind one are that one check, and it reads the
+  # prompt posted before the last of them. A call trace on the reader counts its checks.
+  test "a thousand queued checks are one check, which records the last check's prompt", ctx do
+    reader = ctx.reader
+    :erlang.trace_pattern({Interventions, :check_now, 1}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({Interventions, :check_now, 1}, false, [:local]) end)
+    1 = :erlang.trace(reader, true, [:call])
+
+    :ok = :sys.suspend(reader)
+    for _ <- 1..999, do: send(reader, :check)
+    typed = prompt(ctx, "s1", "p1", "also look at the tests")
+    send(reader, :check)
+    :ok = :sys.resume(reader)
+
+    assert %{past: ^typed} = :sys.get_state(reader)
+    assert checks(reader) == 1
+    assert {:ok, [%{act: "typed"}]} = Acts.rows(ctx.acts, act: "typed")
+  end
+
+  # F-860: a check whose write a busy store refused keeps its place and checks again after
+  # `again_after:`, with no cue; `:place` only stores the place.
+  @tag capture_log: true
+  test "a check whose write a busy store refused checks again by a timer, with no cue", ctx do
+    stop_supervised!(Interventions)
+    reader = start_supervised!({Interventions, Keyword.put(ctx.opts, :again_after, 50)})
+    {:ok, %{recorded: []}} = Interventions.check(reader)
+    typed = prompt(ctx, "s1", "p1", "also look at the tests")
+    {:ok, held} = CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+    send(reader, :check)
+    assert %{past: 0} = :sys.get_state(reader, 20_000)
+    :ok = CodingAgentFramework.Store.let_go(held)
+
+    assert {:ok, ^typed} =
+             await(fn ->
+               case :sys.get_state(reader) do
+                 %{past: ^typed} -> {:ok, typed}
+                 s -> {:not_yet, s.past}
+               end
+             end)
+
+    assert {:ok, [%{act: "typed"}]} = Acts.rows(ctx.acts, act: "typed")
+  end
+
+  defp checks(pid) do
+    :erlang.trace(pid, false, [:call])
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+    count_checks(0)
+  end
+
+  defp count_checks(n) do
+    receive do
+      {:trace, _pid, :call, {_m, :check_now, _a}} -> count_checks(n + 1)
+    after
+      0 -> n
+    end
+  end
 end

@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.HooksSilent do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Sessions, Transcripts, Watch}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Transcripts.Fold
@@ -45,7 +45,9 @@ defmodule CodingAgentFramework.HooksSilent do
   Starts the detector. Options: `agents:` (a `Sessions.Agents` reader), `transcripts:`,
   `intake_db:` (the file of `Intake`'s table), `watch:`, `host:` (for its source,
   `hooks_silent:<host>`), and optionally `bound:` (ms, default two minutes), `slack:` (ms,
-  default 5 s), `interval:` (ms) and `clock:` (wall-clock ms).
+  default 5 s), `interval:` (ms), `clock:` (wall-clock ms) and `again_after:` (ms
+  after a check that did not record until it checks again when there is no `interval:`, default
+  5 000).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -96,6 +98,9 @@ defmodule CodingAgentFramework.HooksSilent do
         bound: Keyword.get(opts, :bound, @bound),
         slack: Keyword.get(opts, :slack, @slack),
         interval: Keyword.get(opts, :interval),
+        # F-860: the timer that brings a check that did not record (`again/2`).
+        again: nil,
+        again_after: Keyword.get(opts, :again_after, 5_000),
         seen: %{},
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end)
       }
@@ -118,26 +123,36 @@ defmodule CodingAgentFramework.HooksSilent do
 
   @impl true
   def handle_info(:check, s) do
-    drain_checks()
-    s = Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))
-    {:noreply, s}
+    Queued.take(:check)
+    {:noreply, checked(s)}
   end
 
+  # The first tick comes at the start, with `interval:` or not.
   def handle_info(:tick, s) do
-    s = Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))
+    s = checked(s)
     if s.interval, do: Process.send_after(self(), :tick, s.interval)
     {:noreply, s}
   end
 
   # F-261: on a busy host cues come faster than a check ends; one check answers every cue
-  # queued before it, since it reads afresh.
-  defp drain_checks do
-    receive do
-      :check -> drain_checks()
-    after
-      0 -> :ok
-    end
+  # queued before it, since it reads afresh (`Queued.take/1`).
+  defp checked(s) do
+    s =
+      Skip.tick(__MODULE__, s, fn s ->
+        {reply, s} = check_now(s)
+        again(s, reply)
+      end)
+
+    if Skip.count(s).streak > 0, do: again(s, :busy), else: s
   end
+
+  # F-860: a check whose write did not go, or that a busy store skipped, brings one more after
+  # `again_after:`. A silence sends no cue, so without `interval:` only a later cue brought it
+  # before; with it, the tick does. Its kept calls (`seen`) make that check find it again.
+  defp again(%{interval: nil} = s, outcome),
+    do: %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}
+
+  defp again(s, _outcome), do: s
 
   # Each running agent's newest tool call is kept with the transcript's offset it was read at,
   # and only the agents of this check are kept.
