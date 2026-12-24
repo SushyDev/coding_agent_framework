@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.SessionsSetup do
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, ClaudeStandIn, HeadlessStandIn, Holder, Registry}
-  alias CodingAgentFramework.{Inlet, Sessions, Shell, Stream, Tmux}
+  alias CodingAgentFramework.{Inlet, ScreenStandIn, Sessions, Shell, Stream, Tmux}
   alias CodingAgentFramework.Sessions.{Table, Turn}
   alias CodingAgentFramework.Stream.Fold
   alias CodingAgentFramework.Tmux.CLI
@@ -212,6 +212,32 @@ defmodule CodingAgentFramework.SessionsSetup do
       prompt: "brief",
       tool_timeout: 3_600_000
     ]
+  end
+
+  @doc """
+  Waits until the `Registry` stored the session of `pid` as `idle`, its start prompt's turn over.
+
+  A pass of `Mailbox` looks at the rows the `Registry` stored at its last read, and this one reads
+  only when asked: it has no interval and sends no `registry` cue. A start may have read the
+  file `busy`, inside its prompt's turn. Every later look then finds a turn running, which no
+  timer reads again, and no row is typed (F-881). So a test that types into a session it just
+  started calls this first. `pid` is the session of `ScreenStandIn`.
+  """
+  def stored_idle(ctx, pid) do
+    {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(10_000))
+
+    {:ok, _} =
+      await(
+        fn ->
+          {:ok, _} = Registry.read(ctx.registry)
+          {:ok, %{rows: rows}} = Registry.rows(ctx.registry, "work")
+          row = Enum.find(rows, &(&1.pid == pid))
+          if match?(%{status: "idle"}, row), do: {:ok, row}, else: row
+        end,
+        scaled(10_000)
+      )
+
+    :ok
   end
 
   @doc """

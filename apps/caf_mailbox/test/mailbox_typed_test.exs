@@ -589,6 +589,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     {:ok, %{pid: pid, session_id: sid}} =
       Sessions.start(ctx.sessions, name, ctx.account, launch)
 
+    SessionsSetup.stored_idle(ctx, pid)
     {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
     %{pid: pid, transcript: transcript}
   end

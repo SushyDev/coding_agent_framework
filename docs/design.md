@@ -1479,7 +1479,11 @@ brings both back without typing `/login` or a key.
 account marked; a `done` panel login or a recheck that reads it logged in clears the mark and is
 cued on `logins:<host>`, and at that cue the row goes in: the `Inlet` types into the logged-out
 screen only when its `logged_out:` reads the record and the mark cleared, and the turn's own
-request takes up the new login (F-571's new-1). The look then reads the turn's screen and clears
+request takes up the new login (F-571's new-1). A mark that does not answer (`{:unknown, _}`)
+holds the row too, and `Mailbox` reads it again in a pass 5 s later, since the login's one cue may
+be spent (F-881, `UnreadMark` and `PassAgain`). A refused mark holds the row and arms no pass. Each
+pass reads an account's mark once, in its task, never in `Mailbox`'s own process; `held` says the
+login could not be read. The look then reads the turn's screen and clears
 the record. A headless delegate failed on a lost login comes back only by its parent's resume,
 once, on its own account: refused `{:login, :lost}` while the account is marked, else its row
 runs again and goes on with a word, as a limit's healer's does (`Login.tla`'s Resume).
