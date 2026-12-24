@@ -73,6 +73,38 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldNotice do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.NotTakenStall do
+  @moduledoc false
+  # Plays `Mailbox` for a stall notice (F-860b): every call and cast goes to the real `Mailbox`
+  # but the first stall notice, which it answers with `answer`, stores nothing for, and names
+  # to the test. A later one passes on.
+  use GenServer
+
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+
+  @impl true
+  def init({mailbox, test, answer}),
+    do: {:ok, %{mailbox: mailbox, test: test, answer: answer, refused: false}}
+
+  @impl true
+  def handle_call(
+        {:notify, _, _, "stall:" <> _ = key, _, _, _, _, _},
+        _from,
+        %{refused: false} = s
+      ) do
+    send(s.test, {:not_taken, key})
+    {:reply, s.answer, %{s | refused: true}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
   @moduledoc false
   # Plays a server (`Mailbox`, `Sessions`) for the idle pass (F-627): every call goes to the real
@@ -1176,7 +1208,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     chunks = trace_chunks(ctx)
     s = settle(ctx)
     assert s.rests[id] == nil
-    assert is_reference(s.again)
+    assert is_integer(s.again_at) and is_integer(Process.read_timer(s.wake.ref))
     assert place_of(ctx, id).read.offset in (stored + 1)..(File.stat!(path).size - 1)
 
     assert {:ok, notices} = told_after_read(ctx, path, 7)
@@ -1784,33 +1816,39 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
   end
 
-  # F-860, `CueMerge.tla`: each new offset of a working delegate that a settle reads arms its own
-  # `:deadline` at the stall bound, so its wakes come as often as it writes. One settle answers
-  # every cue and every `:deadline` queued before it starts. The trace session is this test's
-  # own: it counts the wakes the process arms and the settles it runs.
-  test "one settle answers the queued deadlines and cues, though each offset arms a wake", ctx do
-    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000])
+  # F-860b, `OneWake.tla`: each new offset of a working delegate that a settle reads replaces
+  # its stall time, so ten offsets leave one pending `:deadline` timer, not one each. F-860,
+  # `CueMerge.tla`: one settle answers every cue and every `:deadline` queued before it starts.
+  # The trace session is this test's own: it collects the timers the process arms and counts
+  # the settles it runs.
+  test "ten offsets of a working delegate leave one timer, and one settle answers the queue",
+       ctx do
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid)
     hook!(ctx, sid)
     first = stall_seen(ctx, id, :none)
 
-    session = :trace.session_create(:merged_deadlines, self(), [])
+    %{wake: %{ref: before}} = :sys.get_state(ctx.delegates)
+    session = :trace.session_create(:one_wake, self(), [])
     1 = :trace.process(session, ctx.delegates, true, [:call, :arity])
-
-    1 =
-      :trace.function(session, {:erlang, :send_after, 4}, [{[:_, :_, :deadline, :_], [], []}], [])
-
+    armed = [{[:_, :_, :deadline, :_], [], [{:return_trace}]}]
+    1 = :trace.function(session, {:erlang, :send_after, 4}, armed, [])
     1 = :trace.function(session, {Delegates, :settle, 1}, true, [:local])
 
+    # Each offset a second later on the app's clock, so each stall time is a new one.
     Enum.reduce(1..10, first, fn _, offset ->
+      Agent.update(ctx.clock, &(&1 + 1_000))
       hook!(ctx, sid)
       stall_seen(ctx, id, offset)
     end)
 
     trace_delivered(ctx.delegates)
-    assert trace_count({:erlang, :send_after, 4}) >= 10
+    %{wake: %{ref: last}} = :sys.get_state(ctx.delegates)
+    refs = armed_refs([before])
+    assert length(refs) > 1
+    assert Enum.filter(refs, &is_integer(Process.read_timer(&1))) == [last]
     trace_count({Delegates, :settle, 1})
 
     :sys.suspend(ctx.delegates)
@@ -1826,6 +1864,59 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # One for all two hundred; a wake of `again/1` that fires after its read brings one more.
     assert trace_count({Delegates, :settle, 1}) in 1..2
     :trace.session_destroy(session)
+  end
+
+  # F-860b: a stall is told at its bound by the one wake alone. 59 s in on the app's clock, a
+  # settle arms the wake at the bound, the least wait from now; no cue comes after it.
+  test "a stall is told at its bound by the one wake, with no cue", ctx do
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
+    {id, name, _u, _path} = open_turn(ctx)
+    %{session_id: sid} = Agents.get(ctx.agents, name)
+    shell!(ctx, sid)
+    hook!(ctx, sid)
+    stall_seen(ctx, id, :none)
+    %{idle: %{^id => %{since: since}}} = :sys.get_state(ctx.delegates)
+
+    Agent.update(ctx.clock, &(&1 + 59_000))
+    assert %{wake: %{at: at}} = settle(ctx)
+    assert at <= since + 60_000
+    assert stalls(ctx) == []
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
+  end
+
+  # F-860b: a stall notice `Mailbox` did not answer at its bound is owed. The settle that tried
+  # it keeps `again_at`, so the next settle tells it, with no cue after the first try.
+  test "a stall notice not answered at its bound is told by the next wake, with no cue", ctx do
+    ctx = stall_at_bound(ctx, {:unknown, :stand_in})
+    assert %{again_at: again, wake: %{ref: ref}} = settle(ctx)
+    assert_receive {:not_taken, "stall:" <> _}, scaled(5_000)
+    assert is_integer(again) and is_integer(Process.read_timer(ref))
+    assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
+  end
+
+  # F-860b: a refused stall notice, as for a parent that has ended, does not change at the next
+  # try. It is tried again after the rest of 60 s on the app's clock, not at each least wait.
+  test "a stall notice refused at its bound is tried again after the rest", ctx do
+    ctx = stall_at_bound(ctx, {:refused, :stand_in})
+    assert %{again_at: nil, wake: %{ref: ref, at: at}} = settle(ctx)
+    assert_receive {:not_taken, "stall:" <> _}, scaled(5_000)
+    assert at == Agent.get(ctx.clock, & &1) + 60_000
+    assert is_integer(Process.read_timer(ref))
+  end
+
+  # A working delegate under a stand-in `Mailbox` that answers its first stall notice with
+  # `answer`, its stall seen, and the app's clock at the stall bound of 60 s.
+  defp stall_at_bound(ctx, answer) do
+    standin = start_supervised!({__MODULE__.NotTakenStall, {ctx.mailbox, self(), answer}})
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000, mailbox: standin))
+    {id, name, _u, _path} = open_turn(ctx)
+    %{session_id: sid} = Agents.get(ctx.agents, name)
+    shell!(ctx, sid)
+    hook!(ctx, sid)
+    stall_seen(ctx, id, :none)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    ctx
   end
 
   # F-722, `Watchdog.tla`'s WaitNotStall: the delegate's turn ended with a heavy run open whose
@@ -2858,6 +2949,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp trace_delivered(pid) do
     ref = :erlang.trace_delivered(pid)
     assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+  end
+
+  # The timers the traced process armed, with `before`, oldest first.
+  defp armed_refs(refs) do
+    receive do
+      {:trace, _, :return_from, {:erlang, :send_after, 4}, ref} -> armed_refs(refs ++ [ref])
+    after
+      0 -> refs
+    end
   end
 
   defp trace_count(mfa, n \\ 0) do
