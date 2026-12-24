@@ -204,6 +204,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   @tag skip: "F-881: an unread mark holds the row and arms no timer; the fix is not built"
   test "a row goes in after a login whose cue met a mark that did not answer", ctx do
     lost_session(ctx)
+    stored_idle(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     :atomics.put(ctx.unread, 1, 1)
     login_done(ctx, "work")
@@ -215,6 +216,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   # row's mark, so it is skipped, and the Mailbox's timer makes it again (F-810).
   test "a row goes in after a login whose cue met a busy store", ctx do
     lost_session(ctx)
+    stored_idle(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     cue = login_ended(ctx, "work")
     {:ok, held} = await(fn -> with({:refused, :held} <- Store.hold(ctx.db), do: nil) end)
@@ -229,6 +231,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   @tag :refuses_once
   test "a row the Inlet refused once after the login goes in", ctx do
     lost_session(ctx)
+    stored_idle(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     login_done(ctx, "work")
     goes_in(ctx, one)
@@ -254,6 +257,17 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     assert {:ok, _} = Registry.read(ctx.registry)
     cued(ctx.mailbox, %{topic: "registry:test:work", ids: []})
     goes_in(ctx, one)
+  end
+
+  # The Registry reads only when asked here, and may have stored `busy` at the start (F-881's
+  # new-2), which holds the row by itself. These tests check another hold, so it reads again.
+  defp stored_idle(ctx) do
+    assert {:ok, [%{status: "idle"}]} =
+             await(fn ->
+               {:ok, _} = Registry.read(ctx.registry)
+               {:ok, %{rows: rows}} = Registry.rows(ctx.registry, "work")
+               if match?([%{status: "idle"}], rows), do: {:ok, rows}, else: rows
+             end)
   end
 
   defp goes_in(ctx, one) do
