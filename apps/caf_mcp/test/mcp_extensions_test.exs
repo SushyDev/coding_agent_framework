@@ -20,8 +20,9 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       {:ok, %{name: name}}
     end
 
-    # A `Mailbox` that stores every outcome's message (F-709).
+    # A `Mailbox` that stores every outcome's message (F-709), each a `now` row (F-859).
     def notify(test, to, text, opts) do
+      :now = opts[:mode]
       send(test, {:notify, to, text, opts[:key]})
       {:ok, {:queued, 1}}
     end
@@ -336,6 +337,40 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert_receive {:land, worker}, 5_000
     send(worker, {:go, {:ok, :landed}})
     assert Task.await(call) == {:ok, :landed}
+  end
+
+  defmodule Full do
+    @moduledoc false
+    # A `Mailbox` that stores nothing.
+    def notify(test, _to, _text, opts) do
+      send(test, {:not_stored, opts[:key], self()})
+      {:unknown, {:timeout, 5}}
+    end
+  end
+
+  # F-859: an outcome `Mailbox` did not store leaves its row `later`, for the next start, and
+  # says so in the log, by its call's id.
+  test "an outcome that is not stored is logged with its call, and its row stays later", ctx do
+    stop_supervised!(MCP)
+    mcp = start_supervised!({MCP, Keyword.put(ctx.opts, :mailbox, {Full, self()})})
+
+    assert %{"ok" => %{"call" => id}} =
+             tool(mcp, ctx.tokens["app-main"], "board_land", %{"column" => "done"})
+
+    assert_receive {:land, worker}, scaled(5_000)
+    key = "mcp-call:#{id}"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(worker, {:go, {:ok, :landed}})
+        assert_receive {:not_stored, ^key, teller}, scaled(5_000)
+        # The process that told writes the line after `Mailbox`'s answer, then ends.
+        ref = Process.monitor(teller)
+        assert_receive {:DOWN, ^ref, :process, _, _}, scaled(5_000)
+      end)
+
+    assert log =~ "app-main's board_land call #{id} was not stored as a message"
+    assert %{state: "later"} = Enum.find(MCP.calls(mcp), &(&1.id == id))
   end
 
   # `Later.tla`'s Start: a call still `later` when `MCP` starts, its worker cut or not by the restart,

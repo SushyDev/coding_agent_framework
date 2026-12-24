@@ -496,9 +496,11 @@ defmodule CodingAgentFramework.Mailbox do
   to the operator's phone (F-483, `ask/4`), which no turn answers. Option `:wake`: false stores
   it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. Option
   `:quiet`: true marks it as its sender's progress, as `message/5`'s does (F-449); it changes
-  only its widget. Answers `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or
-  `{:refused, reason}` with no row (`{:bad, :kind}` for another kind, `{:bad, :wake}` or
-  `{:bad, :quiet}` for one that is no boolean).
+  only its widget. Option `:mode` (F-859): `:next_turn` (the default), or `:now`, as `message/5`'s:
+  the row goes into a running turn at its next tool call. Only a `:msg` may be `:now`. Answers
+  `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row
+  (`{:bad, :kind}` for another kind, `{:bad, :wake}` or `{:bad, :quiet}` for one that is no
+  boolean, `{:bad, :mode}` for another mode or a `:now` of another kind).
 
       Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
       #=> {:ok, {:queued, 9}}
@@ -512,8 +514,8 @@ defmodule CodingAgentFramework.Mailbox do
   def notify(mailbox, to, text, opts \\ []) do
     {key, kind} = {Keyword.get(opts, :key), Keyword.get(opts, :kind, :msg)}
     {from, wake} = {Keyword.get(opts, :from, @framework), Keyword.get(opts, :wake, true)}
-    quiet = Keyword.get(opts, :quiet, false)
-    call(mailbox, {:notify, to, text, key, kind, from, wake, quiet}, opts)
+    {quiet, mode} = {Keyword.get(opts, :quiet, false), Keyword.get(opts, :mode, :next_turn)}
+    call(mailbox, {:notify, to, text, key, kind, from, wake, quiet, mode}, opts)
   end
 
   @doc """
@@ -1299,8 +1301,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
   # row's uuid, since it carries its own prefix, nor a message's key, whose prefix is `msg:`.
-  defp handle_request({:notify, to, text, key, kind, from, wake, quiet}, _from, s) do
+  defp handle_request({:notify, to, text, key, kind, from, wake, quiet, mode}, _from, s) do
     with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
+         true <-
+           mode == :next_turn or (mode == :now and kind == :msg) or {:refused, {:bad, :mode}},
          true <- is_boolean(wake) or {:refused, {:bad, :wake}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <-
@@ -1319,7 +1323,8 @@ defmodule CodingAgentFramework.Mailbox do
         uuid: Stream.uuid(),
         kind: Atom.to_string(kind),
         wake: wake,
-        quiet: quiet
+        quiet: quiet,
+        mode: Atom.to_string(mode)
       }
 
       stored(s, put(s, Map.put(row, :reply_to, key && "key:" <> key)))

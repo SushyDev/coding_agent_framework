@@ -123,6 +123,26 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "delivered", via: "tool_context"} = Table.get(ctx.mtable, one)
   end
 
+  # F-859: the framework's own word may be a `now` row; without the mode it waits for the turn's end.
+  test "a `now` notify reaches a running turn at its next tool call, a plain one does not", ctx do
+    main = main(ctx)
+    {:ok, {:queued, plain}} = Mailbox.notify(ctx.mailbox, "main", "Later.")
+    assert tool_call(ctx, main, "t1") == nil
+    {:ok, {:queued, now}} = Mailbox.notify(ctx.mailbox, "main", "Done.", key: "k", mode: :now)
+    %{uuid: uuid} = Table.get(ctx.mtable, now)
+
+    {hold, ref, context} = held_call(ctx, main, "t2")
+    assert context =~ "Done.\n\n[delivery #{uuid}]"
+    refute context =~ "Later."
+    Intake.written(ctx.intake, hold, ref)
+    assert {:ok, %{via: "tool_context"}} = until(ctx, now, &(&1.status == "delivered"))
+    assert %{status: "queued", mode: "next_turn"} = Table.get(ctx.mtable, plain)
+
+    for opts <- [[mode: :later], [mode: nil], [mode: :now, kind: :notice]] do
+      assert Mailbox.notify(ctx.mailbox, "main", "No.", opts) == {:refused, {:bad, :mode}}
+    end
+  end
+
   # ToolContextTake takes every `now` row open to the session, in order, in one answer.
   test "two `now` rows in one turn go in together, in order", ctx do
     main = main(ctx)
