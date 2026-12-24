@@ -218,6 +218,8 @@ defmodule CodingAgentFramework.Config do
     every agent through that server. Its dtach sockets stay the tree's alone. `nil` by default:
     no other user is admitted. A name other than `user`, else `{:refused, {:bad, :operator_user}}`;
   - `interval`: ms between the reads of the readers that read on a timer.
+  - `slow_start`: ms past which a part's start, or the `Tracker`'s first read of a source, is
+    logged with its times (F-856); 1 000 by default.
   - `resources`: each resource the `Scheduler` leases, name to capacity; by default
     `%{"seat" => 4, "slot" => 2}`, an agent's seat and a heavy run's slot. Placeholders until
     they are measured on the workstation. Another host's is `{name, host}`, as
@@ -715,6 +717,7 @@ defmodule CodingAgentFramework.Config do
     tool_timeout: 3_600_000,
     margin: 60_000,
     interval: 2_000,
+    slow_start: 1_000,
     resources: @resources,
     lease: %{"seat" => 1},
     job_lease: %{heavy: %{"slot" => 1}, delegate: %{"slot" => 1}, landing: %{"slot" => 1}},

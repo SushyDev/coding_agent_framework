@@ -1513,18 +1513,42 @@ defmodule CodingAgentFramework do
   # Runs in the supervisor: `build` gets the current process of each part started before it,
   # and the config's `parts` for this key go over its wiring. A build that cannot be made
   # (an extension that refuses now) fails the start with its refusal.
+  #
+  # A part whose start takes longer than the config's `slow_start` ms is logged, its build and
+  # its `start_link` timed apart, since a build can call other parts (F-856).
   def start_part(tab, key, build, c) do
-    case build.(&lookup(tab, &1)) do
+    {built, build_us} = timed(fn -> build.(&lookup(tab, &1)) end)
+
+    case built do
       {:refused, _} = refused ->
+        slow_start(c, key, build_us, 0)
         {:error, refused}
 
       {module, opts} ->
-        with {:ok, pid} <- module.start_link(part_options(c, key, opts)) do
+        {started, start_us} = timed(fn -> module.start_link(part_options(c, key, opts)) end)
+        slow_start(c, key, build_us, start_us)
+
+        with {:ok, pid} <- started do
           :ets.insert(tab, {key, pid})
           Cues.started(lookup(tab, :cues), key, pid)
           watch(tab, key, pid)
           {:ok, pid}
         end
+    end
+  end
+
+  defp timed(fun) do
+    began = System.monotonic_time(:microsecond)
+    result = fun.()
+    {result, System.monotonic_time(:microsecond) - began}
+  end
+
+  defp slow_start(c, key, build, start) do
+    if build + start > c.slow_start * 1_000 do
+      Logger.warning(
+        "caf: part #{inspect(key)} took #{div(build + start, 1_000)} ms to start: " <>
+          "build #{div(build, 1_000)} ms, start_link #{div(start, 1_000)} ms"
+      )
     end
   end
 
@@ -2123,6 +2147,7 @@ defmodule CodingAgentFramework do
            {Tracker,
             Config.options(c, :tracker,
               sources: sources(w),
+              slow_read: c.slow_start,
               name: {:via, Elixir.Registry, {names(c.instance), :tracker}}
             )}
          end},
