@@ -393,24 +393,27 @@ defmodule CodingAgentFramework.Intake do
   the wake.
 
   The command is `sh -c` around `curl`. It posts the Stop hook's input to
-  `/hooks/<account>/waiter` and waits. The secret reaches curl as a config on file descriptor
-  3, by a here-document (`-K /dev/fd/3`); the shell that reads it `exec`s, so the secret is in
-  no process's arguments while it waits. A response that is not empty once whitespace is
-  stripped goes to stderr with exit 2, which wakes the session; anything else, a failed post
-  included, exits 0. A secret outside `[A-Za-z0-9._~+/=-]` is refused.
+  `/hooks/<account>/waiter` and waits. `secret_file` is the absolute path of the secret's file
+  (`secret/1`'s), and the command names only that path: Claude Code keeps a command hook's text
+  in the session's transcript (F-863). The shell reads the file when the hook runs, and the
+  secret reaches curl as a config on file descriptor 3, by a here-document (`-K /dev/fd/3`);
+  that shell `exec`s, so the secret is in no process's arguments while it waits. A response
+  that is not empty once whitespace is stripped goes to stderr with exit 2, which wakes the
+  session; anything else exits 0: a failed post, and a file that cannot be read or holds no
+  secret of `secret/1`'s characters, before any post.
 
       iex> paths = %{sh: "/bin/sh", curl: "/usr/bin/curl"}
-      iex> {:ok, hooks} = CodingAgentFramework.Intake.waiter_hook(4790, "work", "s3", paths)
+      iex> {:ok, hooks} = CodingAgentFramework.Intake.waiter_hook(4790, "work", "/h/s", paths)
       iex> [%{"hooks" => [hook]}] = hooks["Stop"]
-      iex> {hook["type"], hook["asyncRewake"], hook["timeout"], hook["command"] =~ "s3"}
+      iex> {hook["type"], hook["asyncRewake"], hook["timeout"], hook["command"] =~ "'/h/s'"}
       {"command", true, 7200, true}
-      iex> CodingAgentFramework.Intake.waiter_hook(4790, "work", "s'3", paths)
-      {:refused, :bad_secret}
+      iex> CodingAgentFramework.Intake.waiter_hook(4790, "work", "s", paths)
+      {:refused, {:bad_secret_file, "s"}}
   """
-  @spec waiter_hook(:inet.port_number(), String.t(), String.t(), map, keyword) ::
+  @spec waiter_hook(:inet.port_number(), String.t(), Path.t(), map, keyword) ::
           {:ok, map} | {:refused, term}
-  def waiter_hook(port, account, secret, paths, opts \\ []) do
-    with {:secret, true} <- {:secret, is_binary(secret) and secret =~ @secret_chars},
+  def waiter_hook(port, account, secret_file, paths, opts \\ []) do
+    with {:file, "/" <> _} <- {:file, secret_file},
          %{sh: "/" <> _ = sh, curl: "/" <> _ = curl} <- paths do
       url = "http://127.0.0.1:#{port}/hooks/#{account}/waiter"
 
@@ -428,14 +431,14 @@ defmodule CodingAgentFramework.Intake do
 
       hook = %{
         "type" => "command",
-        "command" => curl_command(sh, curl, url, secret, "caf-waiter", script),
+        "command" => curl_command(sh, curl, url, secret_file, "caf-waiter", script),
         "asyncRewake" => true,
         "timeout" => Keyword.get(opts, :timeout, @waiter_timeout)
       }
 
       {:ok, %{"Stop" => [%{"hooks" => [hook]}]}}
     else
-      {:secret, false} -> {:refused, :bad_secret}
+      {:file, _} -> {:refused, {:bad_secret_file, secret_file}}
       _ -> {:refused, {:bad_paths, paths}}
     end
   end
@@ -540,23 +543,24 @@ defmodule CodingAgentFramework.Intake do
   `session_start:` callback. `paths` has the absolute paths of `:sh` and `:curl`, as
   `waiter_hook/5`'s does.
 
-  The command is `sh -c` around `curl`, as the waiter's is, the secret on file descriptor 3. It
-  posts the hook's input to `/hooks/<account>` and prints the response, the hook's JSON, on
-  stdout. A pass, the deadline, a refusal or a failed post prints nothing; it always exits 0, so
-  a framework that is down never keeps a session from starting.
+  The command is `sh -c` around `curl`, as the waiter's is: it names `secret_file`, reads the
+  secret from it when it runs, and gives it to curl on file descriptor 3. It posts the hook's
+  input to `/hooks/<account>` and prints the response, the hook's JSON, on stdout. A pass, the
+  deadline, a refusal, a failed post, or a file that cannot be read or holds no secret prints
+  nothing; it always exits 0, so a framework that is down never keeps a session from starting.
 
       iex> paths = %{sh: "/bin/sh", curl: "/usr/bin/curl"}
-      iex> {:ok, hooks} = CodingAgentFramework.Intake.start_hook(4790, "work", "s3", paths)
+      iex> {:ok, hooks} = CodingAgentFramework.Intake.start_hook(4790, "work", "/h/s", paths)
       iex> [%{"hooks" => [hook]}] = hooks["SessionStart"]
       iex> {hook["type"], hook["timeout"], hook["command"] =~ "caf-start"}
       {"command", 10, true}
-      iex> CodingAgentFramework.Intake.start_hook(4790, "work", "s'3", paths)
-      {:refused, :bad_secret}
+      iex> CodingAgentFramework.Intake.start_hook(4790, "work", "s", paths)
+      {:refused, {:bad_secret_file, "s"}}
   """
-  @spec start_hook(:inet.port_number(), String.t(), String.t(), map) ::
+  @spec start_hook(:inet.port_number(), String.t(), Path.t(), map) ::
           {:ok, map} | {:refused, term}
-  def start_hook(port, account, secret, paths) do
-    with {:secret, true} <- {:secret, is_binary(secret) and secret =~ @secret_chars},
+  def start_hook(port, account, secret_file, paths) do
+    with {:file, "/" <> _} <- {:file, secret_file},
          %{sh: "/" <> _ = sh, curl: "/" <> _ = curl} <- paths do
       url = "http://127.0.0.1:#{port}/hooks/#{account}"
 
@@ -570,22 +574,34 @@ defmodule CodingAgentFramework.Intake do
 
       hook = %{
         "type" => "command",
-        "command" => curl_command(sh, curl, url, secret, "caf-start", script),
+        "command" => curl_command(sh, curl, url, secret_file, "caf-start", script),
         "timeout" => 10
       }
 
       {:ok, %{"SessionStart" => [%{"hooks" => [hook]}]}}
     else
-      {:secret, false} -> {:refused, :bad_secret}
+      {:file, _} -> {:refused, {:bad_secret_file, secret_file}}
       _ -> {:refused, {:bad_paths, paths}}
     end
   end
 
-  # The outer shell reads the here-document onto fd 3 and execs the inner one, whose arguments
-  # hold no secret.
-  defp curl_command(sh, curl, url, secret, name, script) do
-    "exec #{sh_quote(sh)} -c #{sh_quote(script)} #{name} #{sh_quote(curl)} #{sh_quote(url)} " <>
-      "3<<'CAF_SECRET'\nheader = \"x-caf-secret: #{secret}\"\nCAF_SECRET\n"
+  # The outer shell reads the secret's first line with its builtin `read`, into a variable it
+  # does not export, so no process starts and no argument holds it. The value is checked as
+  # `@secret_chars` checks it, since an unusual file could otherwise add lines to curl's
+  # config; a file it cannot read, or one that fails the check, exits 0 before any post, as a
+  # failed post does. The unquoted here-document then puts it on fd 3, and the shell execs the
+  # inner one. The command text names only the file (F-863).
+  defp curl_command(sh, curl, url, secret_file, name, script) do
+    read = ~S"""
+    caf_secret=''
+    { read -r caf_secret < FILE; } 2>/dev/null
+    case $caf_secret in ''|*[!A-Za-z0-9._~+/=-]*) exit 0 ;; esac
+    [ ${#caf_secret} -le 256 ] || exit 0
+    """
+
+    String.replace(read, "FILE", sh_quote(secret_file)) <>
+      "exec #{sh_quote(sh)} -c #{sh_quote(script)} #{name} #{sh_quote(curl)} #{sh_quote(url)} " <>
+      "3<<CAF_SECRET\nheader = \"x-caf-secret: $caf_secret\"\nCAF_SECRET\n"
   end
 
   defp sh_quote(text), do: "'" <> String.replace(text, "'", ~S('\'')) <> "'"

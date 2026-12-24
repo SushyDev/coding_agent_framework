@@ -30,7 +30,9 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     # The account's status line command, which the stand-in draws through (F-347).
     {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
     {:ok, _} = Accounts.prepare(accounts, "work", %{programs: programs()})
-    secret = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    # The waiter's command reads the secret from its file (F-863).
+    secret_file = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.secret")
+    {:ok, secret} = Intake.secret(secret_file)
     intake = start_supervised!({Intake, db: db, host: "test"})
     plug = {Intake.Plug, intake: intake, secret: secret}
 
@@ -38,7 +40,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
       start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    opts = ctx.opts ++ [waiter: %{port: port, secret: secret}]
+    opts = ctx.opts ++ [waiter: %{port: port, secret_file: secret_file}]
     waiting = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :waiting))
 
     transcripts =

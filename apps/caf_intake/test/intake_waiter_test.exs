@@ -254,8 +254,9 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
   describe "the hook program" do
     setup %{start: start, dir: dir} do
       # Long and random: the test looks for it in every process's arguments, and a short one
-      # (`t72`) matched another program's.
-      secret = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+      # (`t72`) matched another program's. The command reads it from its file (F-863).
+      secret_file = Path.join(dir, "intake.secret")
+      {:ok, secret} = Intake.secret(secret_file)
       intake = start.(beat: 20, waiter_deadline: 2_000)
       plug = {Intake.Plug, intake: intake, secret: secret}
 
@@ -266,7 +267,14 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
       input = Path.join(dir, "input.json")
       File.write!(input, @stop)
       paths = %{sh: program!(:sh), curl: program!(:curl)}
-      {:ok, intake: intake, port: port, secret: secret, input: input, paths: paths}
+
+      {:ok,
+       intake: intake,
+       port: port,
+       secret: secret,
+       secret_file: secret_file,
+       input: input,
+       paths: paths}
     end
 
     # Runs the hook's command as Claude Code does, the input on stdin; stderr to a file.
@@ -290,8 +298,10 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
       end)
     end
 
+    # The waiter's command, reading `secret` from a file of its own when one is given.
     defp command(c, secret \\ nil) do
-      {:ok, hooks} = Intake.waiter_hook(c.port, "work", secret || c.secret, c.paths)
+      file = if secret, do: secret_file!(c, secret), else: c.secret_file
+      {:ok, hooks} = Intake.waiter_hook(c.port, "work", file, c.paths)
       [%{"hooks" => [%{"command" => command}]}] = hooks["Stop"]
       command
     end
@@ -308,9 +318,18 @@ defmodule CodingAgentFramework.IntakeWaiterTest do
       assert {:ok, true} = await_waiter(c.intake, true)
       {ps, 0} = System.cmd(program!(:ps), ["-ww", "-A", "-o", "command="])
       assert ps =~ "caf-waiter"
-      refute ps =~ c.secret
+      # A boolean, so a failure does not print the secret.
+      held = String.contains?(ps, c.secret)
+      refute held, "a process's arguments hold the secret"
       assert {:ok, :sent} = Intake.deliver(c.intake, "work", "s1", "done")
       assert {2, _} = Task.await(task, 15_000)
+    end
+
+    defp secret_file!(c, secret) do
+      path = Path.join(Path.dirname(c.secret_file), "other-#{System.unique_integer([:positive])}")
+      File.write!(path, secret)
+      File.chmod!(path, 0o600)
+      path
     end
 
     test "the deadline, and a wrong secret, exit 0 with nothing on stderr", %{dir: dir} = c do

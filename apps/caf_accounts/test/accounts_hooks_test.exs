@@ -43,7 +43,15 @@ defmodule CodingAgentFramework.AccountsHooksTest do
              )
     end
 
-    intake = %{port: 4790, secret: @secret, tools: [:pre_tool_use, :session_start]}
+    file = "/h/intake.secret"
+
+    intake = %{
+      port: 4790,
+      secret: @secret,
+      secret_file: file,
+      tools: [:pre_tool_use, :session_start]
+    }
+
     {:ok, account} = Accounts.prepare(accounts, "work", %{intake: intake, programs: programs})
 
     for role <- [:parent, :delegate] do
@@ -51,6 +59,10 @@ defmodule CodingAgentFramework.AccountsHooksTest do
       assert [%{"hooks" => [start]}] = hooks["SessionStart"]
       assert %{"type" => "command", "timeout" => 10, "command" => command} = start
       assert command =~ "caf-start" and command =~ "http://127.0.0.1:4790/hooks/work"
+      # A transcript keeps the command's text, so it names the file, never the secret (F-863).
+      assert command =~ "'/h/intake.secret'"
+      named = String.contains?(command, @secret)
+      refute named, "the start hook's command holds the secret"
       assert [%{"hooks" => [%{"type" => "http"}]}] = hooks["PreToolUse"]
     end
 

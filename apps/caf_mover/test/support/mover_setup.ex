@@ -64,7 +64,9 @@ defmodule CodingAgentFramework.MoverSetup do
     clock = start_supervised!({Agent, fn -> System.os_time(:millisecond) end})
     now = fn -> Agent.get(clock, & &1) end
 
-    secret = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    # The waiter's command reads the secret from its file (F-863).
+    secret_file = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.secret")
+    {:ok, secret} = Intake.secret(secret_file)
     intake = start_supervised!({Intake, db: db, host: "test", notify: notify})
     plug = {Intake.Plug, intake: intake, secret: secret}
 
@@ -113,7 +115,7 @@ defmodule CodingAgentFramework.MoverSetup do
          inlet: inlet,
          press: press,
          open_to: &Mailbox.open_to(mailbox, &1, status: &2),
-         waiter: %{port: port, secret: secret}}
+         waiter: %{port: port, secret_file: secret_file}}
       )
 
     acts =

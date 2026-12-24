@@ -289,7 +289,7 @@ defmodule CodingAgentFramework do
          {:ok, secret} <- Intake.secret(c.secret_file),
          :ok <- prepare(c, accounts, programs, secret),
          # F-447: every live agent's own file, rebuilt as its launch would build it now.
-         waiter = %{port: c.ports.intake, secret: secret},
+         waiter = %{port: c.ports.intake, secret_file: c.secret_file},
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
          :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
@@ -2108,7 +2108,7 @@ defmodule CodingAgentFramework do
              open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
              logged_out: &Logins.lost(pid.(:logins), &1, &2, session: &3, timeout: 5_000),
              pane_login: &Logins.pane_login(pid.(:logins), &1, &2, timeout: 15_000),
-             waiter: %{port: c.ports.intake, secret: w.secret},
+             waiter: %{port: c.ports.intake, secret_file: c.secret_file},
              acts: pid.(:acts),
              uses: &worktree_uses(c, &1),
              heavy: fn -> heavy_held(c) end,
@@ -3238,7 +3238,7 @@ defmodule CodingAgentFramework do
 
   defp prepare(c, accounts, programs, secret) do
     tools = [:pre_tool_use | Config.hooks(c) -- [:pre_tool_use]]
-    intake = %{port: c.ports.intake, secret: secret, tools: tools}
+    intake = %{port: c.ports.intake, secret: secret, secret_file: c.secret_file, tools: tools}
     # F-433: the shared settings go under the framework's own, which `Accounts` puts over them.
     data = %{
       programs: programs,
