@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
   alias CodingAgentFramework.{Accounts, Delegates, Grants, Mailbox, MCP, Sessions, SessionsSetup}
   alias CodingAgentFramework.Stream
-  alias CodingAgentFramework.{Tracker, Transcripts, Usage}
+  alias CodingAgentFramework.{Tracker, TrackerSetup, Transcripts, Usage}
   alias CodingAgentFramework.Delegates.Table
   alias CodingAgentFramework.Acts
   alias CodingAgentFramework.{HeadlessStandIn, Operator}
@@ -107,7 +107,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
       {Tracker.TableSource, table: Stream.Table, db: db, host: "test"}
     ]
 
-    tracker = start_supervised!({Tracker, sources: sources, timer: false})
+    tracker =
+      TrackerSetup.loaded([sources: sources, timer: false], &start_supervised!({Tracker, &1}))
 
     acts =
       start_supervised!(

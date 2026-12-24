@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Tracker.ToolsTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.Tracker
+  alias CodingAgentFramework.{Tracker, TrackerSetup}
   alias CodingAgentFramework.Tracker.Tree
   alias CodingAgentFramework.Transcripts.Fold
 
@@ -344,7 +344,8 @@ defmodule CodingAgentFramework.Tracker.ToolsTest do
        topic: "transcripts:h:w", scope: {"h", "w"}, kind: :transcripts, rows: [transcript(fold)]}
     ]
 
-    {:ok, tracker} = Tracker.start_link(sources: sources, timer: false)
+    tracker =
+      TrackerSetup.loaded([sources: sources, timer: false], &start_supervised!({Tracker, &1}))
 
     assert {:ok, [%{id: "tu-1", name: "Bash", ended_at: nil}]} =
              Tracker.tool_calls(tracker, "a-x")

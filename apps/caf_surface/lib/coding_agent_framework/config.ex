@@ -498,7 +498,8 @@ defmodule CodingAgentFramework.Config do
     bytes of a held permission's input as JSON its prompt's `tool_input` carries (a count,
     16 384 by default, F-345); `refusals` `tool_input_bound`, the same bound of a refused
     call's `tool_input` (F-381); `tracker` `open_work`, `[until_flags: [{program, flag}]]`
-    (F-446, each a string that is not empty; `Tracker.start_link/1`). Each is ms but for a
+    (F-446, each a string that is not empty; `Tracker.start_link/1`), and `load_timeout`, the bound
+    of each source's first read (60 s by default, F-866). Each is ms but for a
     count, a boolean, a name, an fd and the shapes named above. An option not named is the
     part's own default. A part or option it does not know, or a value out of shape, is refused
     naming both, `{:refused, {:bad, :parts, {part, option}}}`.
@@ -1272,7 +1273,7 @@ defmodule CodingAgentFramework.Config do
     intake_http: [shutdown_timeout: :ms, fd: :fd],
     intake_drain: [timeout: :ms],
     mcp_http: [shutdown_timeout: :ms, fd: :fd],
-    tracker: [open_work: :open_work]
+    tracker: [open_work: :open_work, load_timeout: :ms]
   }
 
   @doc """

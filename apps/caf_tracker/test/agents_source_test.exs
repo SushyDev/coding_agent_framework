@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.AgentsSourceTest do
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Sessions, SessionsSetup, Tracker}
+  alias CodingAgentFramework.{Sessions, SessionsSetup, Tracker, TrackerSetup}
   alias CodingAgentFramework.Sessions.{Agents, Table}
   alias CodingAgentFramework.Tracker.TableSource
 
@@ -80,8 +80,9 @@ defmodule CodingAgentFramework.AgentsSourceTest do
     {:ok, %{session_id: sid}} = Sessions.start(ctx.sessions, "app-fix", ctx.account, launch)
 
     tracker =
-      start_supervised!(
-        {Tracker, sources: [{TableSource, table: Table, db: ctx.opts[:db], host: "test"}]}
+      TrackerSetup.loaded(
+        [sources: [{TableSource, table: Table, db: ctx.opts[:db], host: "test"}]],
+        &start_supervised!({Tracker, &1})
       )
 
     {:ok, %{agents: agents}} = Tracker.agents(tracker)

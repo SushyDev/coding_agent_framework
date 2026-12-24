@@ -788,7 +788,10 @@ defmodule CodingAgentFramework do
   (`Tracker.Tree`'s), and `subagents`: its transcript's subagents as the tree gives them, each
   with `ended_at`, the ms it ended, nil while it runs (F-594; `Tracker.Tree` says more), and
   `owing`: the tree's sources whose rows a failed read left to their next cue, `[]` for none
-  (F-766). While one is named, `turn` may be old.
+  (F-766). While one is named, `turn` may be old. After a start, until the tree's sources are
+  loaded, every row's `turn` is `"unread"` and `owing` names the sources not read (F-866): ask
+  again on the cue `tracker:loaded`. With `"unread"`, `lost_login` and `subagents` are not known:
+  their nil and `[]` say nothing.
 
   Answers `{:ok, rows}`, oldest first (`{:ok, []}` for no match); `{:refused, {:bad, key}}` for
   a key of no read or a value out of shape (`{:bad, :by}` for a `by` that is not one pair);
@@ -826,9 +829,19 @@ defmodule CodingAgentFramework do
 
   def agent_rows(instance, _by) when is_binary(instance), do: {:refused, {:bad, :by}}
 
-  # No row matched: the tree is not read.
+  # No row matched: the tree is not read. While the tree is not loaded the rows are still true,
+  # so they are answered, each `unread`, with the sources the tree waits on (F-866).
   defp turns([], _tracker), do: {:ok, %{agents: []}}
-  defp turns(_rows, tracker), do: Tracker.agents(tracker, all: true)
+
+  defp turns(_rows, tracker) do
+    case Tracker.agents(tracker, all: true) do
+      {:unknown, {why, topics}} when why in [:loading, :unread] ->
+        {:ok, %{agents: [], owing: topics}}
+
+      answer ->
+        answer
+    end
+  end
 
   @doc """
   The kind of the home `config` names, read now (F-214): `{:ok, :agents}` or `{:ok,
@@ -989,6 +1002,7 @@ defmodule CodingAgentFramework do
   | `prompts` | `ids`: the prompts that opened, moved or closed (`prompts/2`, `Prompts`) |
   | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
+  | `tracker:loaded` | `part`: a kind of row (`:agents`, `:sessions`, …) whose sources the `Tracker` has all read since its start (`Tracker.view/2`); subscribe before the call it answers |
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`login_start/2`) |
   | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
 
@@ -1456,6 +1470,7 @@ defmodule CodingAgentFramework do
       prompts: Prompts.writes(),
       refusals: Refusals.writes(),
       watch: Watch.writes(),
+      tracker: Tracker.writes(),
       logins: Logins.writes(),
       records: Records.writes(),
       handover: Handover.writes()
@@ -2151,6 +2166,8 @@ defmodule CodingAgentFramework do
             Config.options(c, :tracker,
               sources: sources(w),
               slow_read: c.slow_start,
+              # An app hears that a kind is loaded; each row's change it hears from its writer.
+              notify: fn cue -> if cue.topic in Tracker.writes(), do: notify.(cue), else: :ok end,
               name: {:via, Elixir.Registry, {names(c.instance), :tracker}}
             )}
          end},

@@ -87,8 +87,61 @@ defmodule CodingAgentFramework.Tracker.Fold do
 
   def mark(fold, _topic, _at), do: fold
 
-  @doc "Whether a source has not been read yet; an unknown topic is `:unknown`."
-  @spec status(t, topic) :: :unread | :read | :unknown
+  @doc """
+  Marks a source as `:loading`: a read of all its rows runs beside the `Tracker` (F-866,
+  `TrackerCue.tla`). That read starts after every write cued so far, so nothing is owed until a
+  cue comes during it (`owe/3`). `read/4` ends it: rows make the source `:read` and keep what was
+  owed, a source with no table yet is `:unread`, and a read that failed makes it `:failed`.
+
+      iex> alias CodingAgentFramework.Tracker.Fold
+      iex> fold = Fold.new() |> Fold.source("t:h", {"h", "a"}, :agents) |> Fold.loading("t:h")
+      iex> fold = Fold.owe(fold, "t:h", [3])
+      iex> {fold, _} = Fold.read(fold, "t:h", :all, {:ok, %{read_at: 1, rows: []}})
+      iex> {Fold.status(fold, "t:h"), Fold.owed(fold, "t:h")}
+      {:read, [3]}
+  """
+  @spec loading(t, topic) :: t
+  def loading(fold, topic), do: update(fold, topic, &%{&1 | status: :loading, owed: []})
+
+  @doc "Owes `ids` to the source's next read (`owed/2`)."
+  @spec owe(t, topic, :all | [term]) :: t
+  def owe(fold, topic, ids), do: update(fold, topic, &%{&1 | owed: owing(&1.owed, ids)})
+
+  defp update(fold, topic, fun), do: %{fold | sources: Map.update!(fold.sources, topic, fun)}
+
+  @doc """
+  Why the rows of `kinds` cannot be answered yet: `{:loading, topics}` while one of their sources
+  is loading, `{:unread, topics}` when a load of one failed, each with every source of `kinds` in
+  either state; or nil. An answer built without them would read as "nothing runs" (F-866).
+
+      iex> alias CodingAgentFramework.Tracker.Fold
+      iex> fold = Fold.new() |> Fold.source("t:h", {"h", "a"}, :agents) |> Fold.loading("t:h")
+      iex> {Fold.unready(fold, [:agents]), Fold.unready(fold, [:leases])}
+      {{:loading, ["t:h"]}, nil}
+  """
+  @spec unready(t, :all | [atom]) :: nil | {:loading | :unread, [topic]}
+  def unready(fold, kinds) do
+    waiting =
+      for {topic, %{status: status} = source} <- Enum.sort(fold.sources),
+          kinds == :all or source.kind in kinds,
+          status in [:loading, :failed],
+          do: {topic, status}
+
+    topics = Enum.map(waiting, &elem(&1, 0))
+
+    cond do
+      waiting == [] -> nil
+      List.keymember?(waiting, :loading, 1) -> {:loading, topics}
+      true -> {:unread, topics}
+    end
+  end
+
+  @doc """
+  A source's status: `:loading` (`loading/2`), `:failed` once a load of it failed, `:unread`
+  before its table was ever written or when it cannot open, `:read`, or `:unknown` for a topic the
+  fold does not know.
+  """
+  @spec status(t, topic) :: :loading | :failed | :unread | :read | :unknown
   def status(fold, topic), do: get_in(fold.sources, [topic, :status]) || :unknown
 
   @doc """
@@ -128,17 +181,22 @@ defmodule CodingAgentFramework.Tracker.Fold do
       case outcome do
         {:ok, %{rows: rows} = ok} when is_list(rows) ->
           # The problem stays while an id is owed: rows it left may be old (`TrackerCue.tla`).
-          owed = answered(source.owed, ids)
+          # A load's rows may predate what was cued during it, so its ids stay owed.
+          owed =
+            if source.status == :loading, do: source.owed, else: answered(source.owed, ids)
+
           problem = if owed == [], do: nil, else: source.problem
 
           {%{source | status: :read, read_at: int(ok[:read_at]), problem: problem, owed: owed},
            rows}
 
         :unread ->
-          {%{source | status: :unread, owed: owe(source.owed, ids)}, nil}
+          {%{source | status: :unread, owed: owing(source.owed, ids)}, nil}
 
         other ->
-          {%{source | problem: problem(other), owed: owe(source.owed, ids)}, nil}
+          status = if source.status == :loading, do: :failed, else: source.status
+          owed = owing(source.owed, ids)
+          {%{source | status: status, problem: problem(other), owed: owed}, nil}
       end
 
     old = fold.rows[topic]
@@ -148,7 +206,7 @@ defmodule CodingAgentFramework.Tracker.Fold do
       for id <- touched(old, new, ids, rows), old[id] != new[id], do: {topic, id}
 
     changed =
-      if Map.take(source, [:status, :problem]) == Map.take(new_source, [:status, :problem]),
+      if seen(source) == seen(new_source),
         do: changed,
         else: [{topic, :source} | changed]
 
@@ -158,6 +216,10 @@ defmodule CodingAgentFramework.Tracker.Fold do
          rows: Map.put(fold.rows, topic, new)
      }, changed}
   end
+
+  # What a change of a source is told by. A load that found no table changed nothing.
+  defp seen(%{status: :loading, problem: problem}), do: {:unread, problem}
+  defp seen(%{status: status, problem: problem}), do: {status, problem}
 
   # The keys a read may have changed. A read of some ids drops only those and puts only the rows
   # it answered, so no other key can change: a cue of one row of a large source compares one
@@ -173,9 +235,9 @@ defmodule CodingAgentFramework.Tracker.Fold do
   defp answered(:all, _ids), do: :all
   defp answered(owed, ids), do: owed -- ids
 
-  defp owe(_owed, :all), do: :all
-  defp owe(:all, _ids), do: :all
-  defp owe(owed, ids), do: Enum.uniq(owed ++ ids)
+  defp owing(_owed, :all), do: :all
+  defp owing(:all, _ids), do: :all
+  defp owing(owed, ids), do: Enum.uniq(owed ++ ids)
 
   defp problem({:unknown, reason}), do: reason
   defp problem(other), do: {:unexpected, other}

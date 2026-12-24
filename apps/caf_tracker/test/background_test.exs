@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.Tracker.BackgroundTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Holder, Intake, IntakeSetup, Registry, Sessions, Stream, Tracker}
+  alias CodingAgentFramework.TrackerSetup
   alias CodingAgentFramework.StuckBackgrounds.Groups
   alias CodingAgentFramework.Tracker.{Background, TableSource}
 
@@ -30,7 +31,9 @@ defmodule CodingAgentFramework.Tracker.BackgroundTest do
       {TableSource, table: Intake.Table, db: intake_db, host: "test", account: "work"}
     ]
 
-    tracker = start_supervised!({Tracker, sources: sources, timer: false})
+    tracker =
+      TrackerSetup.loaded([sources: sources, timer: false], &start_supervised!({Tracker, &1}))
+
     notify = &Tracker.cue(tracker, &1)
     intake = start_supervised!({Intake, db: intake_db, host: "test", notify: notify})
     {:ok, tracker: tracker, intake: intake}

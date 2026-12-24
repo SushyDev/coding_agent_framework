@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.SubscribeTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, Cues, HeadlessStandIn, Tmux}
+  alias CodingAgentFramework.{Config, Cues, HeadlessStandIn, Tmux, Tracker}
 
   setup do
     dir = test_dir()
@@ -101,6 +101,24 @@ defmodule CodingAgentFramework.SubscribeTest do
 
     # The tree did not notice: every part still runs in the process it started in.
     assert CodingAgentFramework.parts(sup) == parts
+  end
+
+  # F-866: what an app that got `:loading` waits on.
+  test "a restarted Tracker announces the agents as loaded, and a view then has them", ctx do
+    sup = start_supervised!({CodingAgentFramework, ctx.a})
+    parts = CodingAgentFramework.parts(sup)
+    # The first start's announcements are over before the test subscribes.
+    assert {:ok, _} = await(fn -> Tracker.view(parts.tracker) end, 20_000)
+    {:ok, _} = Cues.subscriptions(parts.cues)
+    {:ok, %{ref: _}} = CodingAgentFramework.subscribe(ctx.a.instance, ["tracker:loaded"])
+    refute_received {:caf_cue, _}
+
+    Process.exit(parts.tracker, :kill)
+
+    assert_receive {:caf_cue, %{topic: "tracker:loaded", part: :agents}}, scaled(20_000)
+    {:ok, tracker} = await(fn -> {:ok, CodingAgentFramework.parts(sup).tracker} end)
+    assert tracker != parts.tracker
+    assert {:ok, _} = Tracker.view(tracker, parts: [:agents])
   end
 
   test "a topic no part declares is refused; the declared ones are listed", ctx do

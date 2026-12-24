@@ -1062,6 +1062,8 @@ defmodule CodingAgentFramework.ConfigTest do
            ]
 
     assert {:ok, _} = new(parts: %{tracker: %{open_work: []}})
+    assert {:ok, c} = new(parts: %{tracker: %{load_timeout: 5_000}})
+    assert Config.options(c, :tracker, sources: []) == [sources: [], load_timeout: 5_000]
 
     for bad <- [
           [until_flags: [{"check", :timeout}]],
