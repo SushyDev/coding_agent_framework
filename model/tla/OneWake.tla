@@ -4,67 +4,97 @@
 (* bound from a start, a retry, a row's deadline. The bug: each such time *)
 (* armed a timer of its own and kept no reference, so a working delegate *)
 (* armed one per write it was read at, and the part settled nearly       *)
-(* without a pause. Now the part keeps each row's time in its state and   *)
-(* one timer for the soonest. A settle's end recomputes it from every    *)
-(* time kept and replaces the old timer. A step outside a settle that     *)
-(* keeps a time moves the timer sooner, never later.                      *)
+(* without a pause. Now the part keeps each time in its memory under one *)
+(* key per row, and one timer for the soonest.                            *)
 (*                                                                         *)
-(* A time is served by a settle that starts at or after it: the settle    *)
-(* reads the rows as they are then. A settle that ends keeps the times    *)
-(* after its own start; one already past at its end gives the timer a    *)
-(* bounded least wait, never none, so a held part makes no busy loop. A  *)
-(* settle a busy store skips reverts the state to its start, and arms    *)
-(* the least wait: the times it would have kept are kept again by the     *)
-(* next settle.                                                            *)
+(* A row's need is what the store and the row hold: a settle that walks  *)
+(* the row to its end reads it again and puts the row's time again under *)
+(* its key, whether or not the time is new. A row's new time replaces its *)
+(* old one. A settle serves a row's need when it walks the row and the   *)
+(* time is not after its start; the row then needs nothing, or a later   *)
+(* time. Serving is at a settle's end: a settle a busy store skips serves *)
+(* nothing, and its revert puts the memory back as at its start.          *)
+(*                                                                         *)
+(* The settle's end arms the one timer at the soonest time kept, at least *)
+(* `Least` from now, and replaces the old timer; with nothing kept it    *)
+(* arms none. A settle that did not walk every row (a row its steps      *)
+(* passed over, a finished one the shared budget left) keeps the others' *)
+(* times as they were and keeps `again`, the least wait. `again` is      *)
+(* memory only: no row holds it. Any settle that ends answers it, so a  *)
+(* settle clears it at its start and sets it again when it needs one;    *)
+(* it is never dropped by comparing clocks. A step outside a settle (a    *)
+(* call, a cast) keeps a time and moves the timer sooner, never later.   *)
 (*                                                                         *)
 (* Models these modules of CodingAgentFramework:                          *)
-(*   Delegates      its one `:deadline` timer (`rewake/2`), the times its *)
-(*                  rows keep (idle and stall bounds, the open bound, a   *)
-(*                  quiet end's bound and retry, a rest, a waiting or     *)
-(*                  calling row's deadline, the unread settle's again),   *)
-(*                  and a step outside a settle that keeps one;           *)
-(*   Store.Skip     tick/3, a busy store's skip of a settle.              *)
+(*   Delegates      its one `:deadline` timer and the times kept under    *)
+(*                  its rows' keys (idle and stall bounds, the open bound, *)
+(*                  a quiet end's bound and retry, a rest, a waiting or   *)
+(*                  calling row's deadline) and under `:again`; a step    *)
+(*                  outside a settle that keeps one;                       *)
+(*   Store.Skip     tick/3, a busy store's skip of a settle, and steps/3, *)
+(*                  a walk that stops before its last row.                *)
 (*                                                                         *)
-(* Left abstract: time as whole ticks on one clock (the code computes on  *)
-(* the app's clock and arms in the process's own; a wake before the time  *)
-(* finds it kept again); the rows, as the set of times they keep; the    *)
-(* settle's work, as times it keeps for later.                            *)
+(* Left abstract: time as whole ticks. The code computes times on the     *)
+(* app's clock and arms the timer in the process's own, so the timer may *)
+(* fire before or after the time: `Fire` may come whenever the timer is  *)
+(* armed, and a wake before the time finds it kept again, at the cost of *)
+(* one least wait. The settle's work, as the needs it serves and sets.   *)
 (*                                                                         *)
-(* Breaks, each breaking Covered: "Unrecorded" (a step outside a settle   *)
-(* arms a sooner timer but does not keep its time, so the next settle    *)
-(* replaces it with a later one), "EndTime" (a settle keeps only the      *)
-(* times after its end, so one that passed while it ran is lost), and    *)
-(* "BusyForgets" (a skipped settle arms nothing for what it reverted).    *)
+(* Breaks, each breaking Covered: "NotRekept" (a settle that walks a row  *)
+(* puts its time only when it is new to the settle's memory, as a check  *)
+(* of `start != since` does), "PartialForgets" (a settle that did not    *)
+(* walk every row keeps no `again`), and "BusyForgets" (a skipped settle *)
+(* arms the timer from its reverted memory alone, without the least      *)
+(* wait).                                                                  *)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS
-    MaxTime,   \* the last tick
-    Least,     \* the least wait of a timer armed at a settle's end, > 0
-    MaxNeeds,  \* the times kept in all
-    MaxBusy,   \* the skipped settles in all
-    Break      \* "none", or the bug checked
+    Rows,        \* the rows' keys
+    MaxTime,     \* the last tick
+    Least,       \* the least wait of a timer a settle arms, > 0
+    MaxNeeds,    \* the times set in all
+    MaxBusy,     \* the skipped settles in all
+    MaxPartial,  \* the settles that do not walk every row, in all
+    Break        \* "none", or the bug checked
 
 ASSUME Least > 0
 
+\* 0 is no time: every time set is after now, so it is 1 or more.
 Times == 0..(MaxTime + Least)
+Keys == Rows \cup {"again"}
 
 VARIABLES
-    now,     \* the clock
-    phase,   \* "idle", or "settle" while one runs
-    t0,      \* the running settle's start
-    kept,    \* the times the part's state keeps
-    saved,   \* `kept` at the running settle's start, for a busy store's revert
-    owed,    \* ghost: the times no settle has served yet
-    armed,   \* the one timer is pending
-    at,      \* its time
-    needs,   \* the times kept in all
-    busy     \* the skipped settles in all
+    now,        \* the clock
+    phase,      \* "idle", or "settle" while one runs
+    t0,         \* the running settle's start
+    need,       \* what each row holds: the time it needs a settle at, or 0
+    kept,       \* the part's memory: a time under each key, or 0
+    saved,      \* `kept` at the running settle's start, for a busy store's revert
+    againOwed,  \* ghost: a step outside a settle kept `again`, and no settle has ended since
+    againAt,    \* ghost: that time
+    armed,      \* the one timer is pending
+    at,         \* its time
+    needs,      \* the times set in all
+    busy,       \* the skipped settles in all
+    partial     \* the settles that did not walk every row, in all
 
-vars == <<now, phase, t0, kept, saved, owed, armed, at, needs, busy>>
+vars == <<now, phase, t0, need, kept, saved, againOwed, againAt, armed, at, needs, busy,
+          partial>>
 
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Max2(a, b) == IF a >= b THEN a ELSE b
+Set(m) == {m[k] : k \in Keys} \ {0}
+
+\* The one timer from a memory: none when it keeps nothing.
+Arm(m) ==
+    /\ armed' = (Set(m) # {})
+    /\ at' = IF Set(m) # {} THEN Max2(Min(Set(m)), now + Least) ELSE 0
+
+\* A step outside a settle keeps `d` under key `k`: the timer moves sooner, never later.
+Sooner(d) ==
+    /\ armed' = TRUE
+    /\ at' = IF armed THEN Min({at, d}) ELSE d
 
 -----------------------------------------------------------------------------
 
@@ -72,86 +102,105 @@ Init ==
     /\ now = 0
     /\ phase = "idle"
     /\ t0 = 0
-    /\ kept = {}
-    /\ saved = {}
-    /\ owed = {}
+    /\ need = [r \in Rows |-> 0]
+    /\ kept = [k \in Keys |-> 0]
+    /\ saved = [k \in Keys |-> 0]
+    /\ againOwed = FALSE
+    /\ againAt = 0
     /\ armed = FALSE
     /\ at = 0
     /\ needs = 0
     /\ busy = 0
+    /\ partial = 0
 
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
-    /\ UNCHANGED <<phase, t0, kept, saved, owed, armed, at, needs, busy>>
+    /\ UNCHANGED <<phase, t0, need, kept, saved, againOwed, againAt, armed, at, needs, busy,
+                   partial>>
 
-\* A row needs a settle at `d`. In a settle, the time is kept for its end to arm. Outside one
-\* (a call, a cast), it is kept and moves the timer sooner.
-Need(d) ==
+\* Row `r` comes to need a settle at `d`, replacing its old time: in a settle's step, or in a
+\* step outside one. Either keeps it under the row's key and moves the timer sooner.
+Need(r, d) ==
     /\ needs < MaxNeeds
     /\ d > now
     /\ needs' = needs + 1
-    /\ owed' = owed \cup {d}
-    /\ IF phase = "settle"
-          THEN /\ kept' = kept \cup {d}
-               /\ UNCHANGED <<armed, at>>
-          ELSE /\ kept' = IF Break = "Unrecorded" THEN kept ELSE kept \cup {d}
-               /\ armed' = TRUE
-               /\ at' = IF armed THEN Min({at, d}) ELSE d
-    /\ UNCHANGED <<now, phase, t0, saved, busy>>
+    /\ need' = [need EXCEPT ![r] = d]
+    /\ kept' = [kept EXCEPT ![r] = d]
+    /\ Sooner(d)
+    /\ UNCHANGED <<now, phase, t0, saved, againOwed, againAt, busy, partial>>
 
-\* A settle starts, on the timer or on a cue, and serves every time not after now.
+\* A step outside a settle that left something for the next one keeps `again`.
+Again ==
+    /\ phase = "idle"
+    /\ needs < MaxNeeds
+    /\ needs' = needs + 1
+    /\ kept' = [kept EXCEPT !["again"] = now + Least]
+    /\ againOwed' = TRUE
+    /\ againAt' = now + Least
+    /\ Sooner(now + Least)
+    /\ UNCHANGED <<now, phase, t0, need, saved, busy, partial>>
+
+\* A settle starts, on the timer or on a cue. It clears `again`, which it answers.
 Begin ==
+    /\ phase = "idle"
     /\ phase' = "settle"
     /\ t0' = now
     /\ saved' = kept
-    /\ owed' = {d \in owed : d > now}
-    /\ UNCHANGED <<now, kept, needs, busy>>
+    /\ kept' = [kept EXCEPT !["again"] = 0]
+    /\ UNCHANGED <<now, need, againOwed, againAt, needs, busy, partial>>
 
 Fire ==
-    /\ phase = "idle"
     /\ armed
-    /\ at <= now
     /\ armed' = FALSE
     /\ Begin
     /\ UNCHANGED at
 
 Cue ==
-    /\ phase = "idle"
     /\ Begin
     /\ UNCHANGED <<armed, at>>
 
-\* The settle ends: it keeps the times after its start, and arms the one timer at the soonest,
-\* at least `Least` from now. The old timer is replaced.
-End ==
+\* The settle ends, having walked the rows `w` to their end. It serves each walked row's need
+\* that is not after its start, and puts each walked row's time again under its key. A settle
+\* that did not walk every row keeps the others as they were, and `again`.
+End(w) ==
     /\ phase = "settle"
-    /\ LET left == {d \in kept : d > (IF Break = "EndTime" THEN now ELSE t0)}
-       IN /\ kept' = left
-          /\ armed' = (left # {})
-          /\ at' = IF left # {} THEN Max2(Min(left), now + Least) ELSE 0
+    /\ w = Rows \/ partial < MaxPartial
+    /\ partial' = IF w = Rows THEN partial ELSE partial + 1
+    /\ LET served == [r \in Rows |-> IF r \in w /\ need[r] # 0 /\ need[r] <= t0
+                                       THEN 0 ELSE need[r]]
+           put(r) == IF Break = "NotRekept" /\ served[r] = saved[r] THEN 0 ELSE served[r]
+           again == IF w # Rows /\ Break # "PartialForgets" THEN now + Least ELSE kept["again"]
+           m == [k \in Keys |-> IF k = "again" THEN again
+                                ELSE IF k \in w THEN put(k) ELSE kept[k]]
+       IN /\ need' = served
+          /\ kept' = m
+          /\ Arm(m)
     /\ phase' = "idle"
-    /\ UNCHANGED <<now, t0, saved, owed, needs, busy>>
+    /\ againOwed' = FALSE
+    /\ UNCHANGED <<now, t0, saved, againAt, needs, busy>>
 
-\* A busy store skips the settle: its state is as at its start, and the least wait is armed.
+\* A busy store skips the settle: it serves nothing, its memory is as at its start, and the
+\* least wait is armed.
 Skipped ==
     /\ phase = "settle"
     /\ busy < MaxBusy
     /\ busy' = busy + 1
-    /\ kept' = {d \in saved : d > t0}
+    /\ kept' = saved
     /\ IF Break = "BusyForgets"
-          THEN /\ armed' = ({d \in saved : d > t0} # {})
-               /\ at' = IF armed' THEN Max2(Min({d \in saved : d > t0}), now + Least) ELSE 0
+          THEN Arm(saved)
           ELSE /\ armed' = TRUE
                /\ at' = now + Least
     /\ phase' = "idle"
-    /\ UNCHANGED <<now, t0, saved, owed, needs>>
+    /\ UNCHANGED <<now, t0, need, saved, againOwed, againAt, needs, partial>>
 
 Next ==
     \/ Tick
-    \/ \E d \in 1..MaxTime : Need(d)
+    \/ \E r \in Rows, d \in 1..MaxTime : Need(r, d)
+    \/ Again
     \/ Fire
     \/ Cue
-    \/ End
+    \/ \E w \in SUBSET Rows : End(w)
     \/ Skipped
 
 Spec == Init /\ [][Next]_vars
@@ -162,19 +211,28 @@ TypeOK ==
     /\ now \in 0..MaxTime
     /\ phase \in {"idle", "settle"}
     /\ t0 \in 0..MaxTime
-    /\ kept \subseteq Times
-    /\ saved \subseteq Times
-    /\ owed \subseteq Times
+    /\ need \in [Rows -> 0..MaxTime]
+    /\ kept \in [Keys -> Times]
+    /\ saved \in [Keys -> Times]
+    /\ againOwed \in BOOLEAN
+    /\ againAt \in Times
     /\ armed \in BOOLEAN
     /\ at \in Times
     /\ needs \in 0..MaxNeeds
     /\ busy \in 0..MaxBusy
+    /\ partial \in 0..MaxPartial
 
-\* Between settles, every time not yet served has the timer pending at it or sooner, or, when
-\* it has passed, at most the least wait after now.
-Covered == phase = "idle" => \A d \in owed : armed /\ at <= Max2(d, now + Least)
+\* Between settles, every row's need, and an `again` a step outside a settle kept, has the timer
+\* pending at its time or sooner, or, once that has passed, at most the least wait after now.
+Covered ==
+    phase = "idle" =>
+        /\ \A r \in Rows : need[r] # 0 => armed /\ at <= Max2(need[r], now + Least)
+        /\ againOwed => armed /\ at <= Max2(againAt, now + Least)
 
-\* A settle's end never arms a timer that is already due: no busy loop.
-NoBusyLoop == [][End /\ armed' => at' > now]_vars
+\* With no row needing anything and no `again`, no timer is left pending after a settle.
+NoIdleTimer == [][(\E w \in SUBSET Rows : End(w)) /\ Set(kept') = {} => ~armed']_vars
+
+\* A settle's end never arms a timer already due: no busy loop.
+NoBusyLoop == [][(\E w \in SUBSET Rows : End(w)) /\ armed' => at' > now]_vars
 
 =============================================================================
