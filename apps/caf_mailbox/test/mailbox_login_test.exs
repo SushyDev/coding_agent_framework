@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Logins, Mailbox, ScreenStandIn, Tmux}
-  alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts}
+  alias CodingAgentFramework.{Registry, Sessions, SessionsSetup, Store, Transcripts}
   alias CodingAgentFramework.Mailbox.Table
 
   @logged_in ~s({"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": null})
@@ -28,6 +28,24 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   fi
   exit 1
   """
+
+  # The Mailbox's Inlet in the tests of a refusal: it refuses the first typed write as a
+  # logged-out screen, and hands every other call on to the real one.
+  defmodule RefusesOnce do
+    use GenServer
+
+    def start_link(inlet), do: GenServer.start_link(__MODULE__, inlet)
+
+    @impl true
+    def init(inlet), do: {:ok, %{inlet: inlet, refused: 0}}
+
+    @impl true
+    def handle_call({{:type, _, _, _, _}, _, _}, _from, %{refused: 0} = s),
+      do: {:reply, {:refused, {:logged_out, :expired}}, %{s | refused: 1}}
+
+    def handle_call(:refused, _from, s), do: {:reply, s.refused, s}
+    def handle_call(request, _from, s), do: {:reply, GenServer.call(s.inlet, request, 15_000), s}
+  end
 
   setup {SessionsSetup, :sessions}
 
@@ -91,9 +109,29 @@ defmodule CodingAgentFramework.MailboxLoginTest do
       home: ctx.dir
     ]
 
+    # While `unread` is 1, the account's mark does not answer (`Logins` busy or gone).
+    unread = :atomics.new(1, [])
+    marked = mopts[:marked]
+
+    mark = fn account ->
+      if :atomics.get(unread, 1) == 1, do: {:unknown, {:timeout, 5_000}}, else: marked.(account)
+    end
+
+    typed = if ctx[:refuses_once], do: start_supervised!({RefusesOnce, inlet}), else: inlet
+    mopts = Keyword.merge(mopts, marked: mark, inlet: typed)
+
     {:ok, mtable} = Table.open(db)
     mailbox = start_supervised!({Mailbox, mopts})
-    {:ok, logins: logins, inlet: inlet, sessions: sessions, mailbox: mailbox, mtable: mtable}
+
+    {:ok,
+     logins: logins,
+     inlet: inlet,
+     typed: typed,
+     sessions: sessions,
+     mailbox: mailbox,
+     mtable: mtable,
+     unread: unread,
+     db: db}
   end
 
   # Type's guard and Pickup: no row goes into the logged-out screen while the mark is set; the
@@ -161,6 +199,69 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     refute_received {:pane_login, _, _}
   end
 
+  # F-881: the one cue of the login's end meets a mark that does not answer. No later cue comes,
+  # as in a quiet tree, so only the Mailbox's own timer can hand the row in.
+  @tag skip: "F-881: an unread mark holds the row and arms no timer; the fix is not built"
+  test "a row goes in after a login whose cue met a mark that did not answer", ctx do
+    lost_session(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    :atomics.put(ctx.unread, 1, 1)
+    login_done(ctx, "work")
+    :atomics.put(ctx.unread, 1, 0)
+    goes_in(ctx, one)
+  end
+
+  # F-881: the store's write lock is held for the whole of the cue's pass. The pass writes the
+  # row's mark, so it is skipped, and the Mailbox's timer makes it again (F-810).
+  test "a row goes in after a login whose cue met a busy store", ctx do
+    lost_session(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    cue = login_ended(ctx, "work")
+    {:ok, held} = await(fn -> with({:refused, :held} <- Store.hold(ctx.db), do: nil) end)
+    cued(ctx.mailbox, cue)
+    Store.let_go(held)
+    assert %{busy: %{skipped: skipped}} = :sys.get_state(ctx.mailbox)
+    assert skipped > 0
+    goes_in(ctx, one)
+  end
+
+  # F-881: the Inlet refuses the row once after the login; the timer hands it on again (F-844).
+  @tag :refuses_once
+  test "a row the Inlet refused once after the login goes in", ctx do
+    lost_session(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    login_done(ctx, "work")
+    goes_in(ctx, one)
+    assert GenServer.call(ctx.typed, :refused) == 1
+  end
+
+  # F-881: the Registry's stored row still says `busy` from a read inside a turn that ended
+  # since. The pass looks at stored rows only, so this row waits for the Registry's next read.
+  test "a row held by a stale busy session row goes in at the Registry's next read", ctx do
+    main = lost_session(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    file = Path.join([ctx.account.config_dir, "sessions", "#{main.pid}.json"])
+    idle = File.read!(file)
+    assert idle =~ ~s("idle")
+    File.write!(file, String.replace(idle, ~s("idle"), ~s("busy")))
+    assert {:ok, _} = Registry.read(ctx.registry)
+    File.write!(file, idle)
+
+    login_done(ctx, "work")
+    assert %{status: "queued", attempt: "running"} = Table.get(ctx.mtable, one)
+    assert %{pass_timer: nil} = :sys.get_state(ctx.mailbox)
+
+    assert {:ok, _} = Registry.read(ctx.registry)
+    cued(ctx.mailbox, %{topic: "registry:test:work", ids: []})
+    goes_in(ctx, one)
+  end
+
+  defp goes_in(ctx, one) do
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+    line = "From d1 (message): go on [delivery #{uuid}]"
+    assert {:ok, ["hello", ^line]} = submitted(ctx, 2)
+  end
+
   defp unmarked(ctx) do
     case Logins.marked(ctx.logins, "work") do
       {:ok, false} -> {:ok, false}
@@ -192,14 +293,17 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   end
 
   # A login from the panel to `done`; its cue is handed to the Mailbox once it is announced.
-  defp login_done(ctx, account) do
+  defp login_done(ctx, account), do: cued(ctx.mailbox, login_ended(ctx, account))
+
+  # Its cue, once it is announced.
+  defp login_ended(ctx, account) do
     assert {:ok, id} = Logins.login_start(ctx.logins, account)
 
     assert {:ok, :sent} =
              await(fn -> sent(Logins.send(ctx.logins, id, "good-code")) end, scaled(5_000))
 
     assert_receive {:logins, %{login: {:login, ^id, :done}} = cue}, scaled(5_000)
-    cued(ctx.mailbox, cue)
+    cue
   end
 
   # The login's window may not read its line yet; a send before it is refused, not lost.
