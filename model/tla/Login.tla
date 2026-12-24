@@ -80,7 +80,7 @@
 (* good answer proves a new login. The clear sets `loginAt` to the       *)
 (* Stop's place. A person's `/login` in the pane draws its success line  *)
 (* ("in"); a look at it, on a session that failed, runs `recheck/3` once *)
-(* for that mark, since the mark holds the mailbox and no turn may come. *)
+(* for that line, since the mark holds the mailbox and no turn may come. *)
 (* A login from the panel and a `recheck/3` set `loginAt` as well.       *)
 (*                                                                         *)
 (* Models `CodingAgentFramework.Logins` (`login_start/3`, `send/4`,       *)
@@ -183,7 +183,7 @@ VARIABLES
     failed,   \* whether each session's own request was refused since the loss
     stale,    \* whether a failure written before the last login marked the account
     badClear, \* whether a Stop cleared the mark while the server refuses the login
-    rechecked \* whether the pane's success line ran its recheck for this mark
+    rechecked \* whether the success line now on the screen ran its recheck
 
 login == <<state, window, found, kill, prog, code, age>>
 lost == <<screen, lostOnce, seen, mark, opened, typed, report, resumes, other>>
@@ -374,7 +374,7 @@ Read ==
     /\ mark' = TRUE
     /\ opened' = IF mark /\ Break /= "Reopen" THEN opened ELSE opened + 1
     /\ failedAt' = IF failedAt[1] >= 0 THEN failedAt ELSE [failedAt EXCEPT ![1] = Len(rows)]
-    /\ rechecked' = IF mark THEN rechecked ELSE FALSE
+    /\ UNCHANGED rechecked
     /\ report' = IF Headless /\ report \in {"none", "resumed"} THEN "failed" ELSE report
     /\ UNCHANGED <<login, loggedIn, good, screen, lostOnce, typed, resumes, other, loginAt, rows,
                    place, markB, dropped, acct, failed, stale, badClear>>
@@ -415,26 +415,36 @@ Type ==
        \/ Break = "TypeMarked" /\ ~Headless /\ screen = "lost" /\ seen
     /\ typed' = (typed \/ (screen = "lost" /\ ~Pickup))
     /\ screen' = IF screen \in {"lost", "in"} THEN "busy" ELSE screen
+    /\ rechecked' = IF screen = "in" THEN FALSE ELSE rechecked
     /\ UNCHANGED <<login, loggedIn, good, lostOnce, seen, mark, opened, report, resumes, other,
-                   ev>>
+                   marks, rows, place, markB, dropped, acct, failed, stale, badClear>>
 
-\* A turn a pickup or a resume started ends: on the login the server takes, or on the line again.
+\* A turn a pickup or a resume started ends: on the login the server takes, or on the line
+\* again, which posts its own `StopFailure` while Intake has room (F-857): after a status read
+\* that cleared the mark wrongly, the next failure marks again.
 TurnEnd ==
     /\ screen = "busy"
     /\ screen' = IF good THEN "ok" ELSE "lost"
+    /\ IF Events /\ ~good /\ Len(rows) < R
+          THEN /\ rows' = Append(rows, Fail(1))
+               /\ failed' = [failed EXCEPT ![1] = TRUE]
+          ELSE UNCHANGED <<rows, failed>>
     /\ UNCHANGED <<login, loggedIn, good, lostOnce, seen, mark, opened, typed, report, resumes,
-                   other, ev>>
+                   other, marks, place, markB, dropped, acct, stale, badClear, rechecked>>
 
 \* A person's `/login` inside the session: the account is logged in, and the screen shows the
 \* success line ("Login successful", `docs/cli-screens.md` S-99) under the `/login` echo. A
-\* headless delegate has no pane to type it into.
+\* second `/login` draws a new line, which runs its own recheck. A headless delegate has no
+\* pane to type it into.
 PaneLogin ==
     /\ ~Headless
-    /\ screen = "lost"
+    /\ screen \in {"lost", "in"}
     /\ screen' = "in"
     /\ loggedIn' = TRUE
     /\ good' = TRUE
-    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed, report, resumes, other, ev>>
+    /\ rechecked' = FALSE
+    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed, report, resumes, other, marks,
+                   rows, place, markB, dropped, acct, failed, stale, badClear>>
 
 \* The prompt answered `check` (`recheck/3`): the status read now; logged in clears the mark.
 Recheck ==
@@ -444,7 +454,8 @@ Recheck ==
                    evRest>>
 
 \* Sessions' look at a session that failed reads the success line: `recheck/3` runs once for
-\* this mark. A person just logged in, so the status read is fair here. "NoPaneCheck" reads
+\* that line, and again for a new one. A person just logged in, so the status read is fair
+\* here. "NoPaneCheck" reads
 \* nothing of the line.
 PaneRead ==
     /\ Break /= "NoPaneCheck"
@@ -506,7 +517,7 @@ Take(k) ==
     THEN /\ mark' = TRUE
          /\ opened' = IF mark /\ Break /= "EventReopen" THEN opened ELSE opened + 1
          /\ failedAt' = IF failedAt[r.s] >= 0 THEN failedAt ELSE [failedAt EXCEPT ![r.s] = k]
-         /\ rechecked' = IF mark THEN rechecked ELSE FALSE
+         /\ UNCHANGED rechecked
          /\ stale' = (stale \/ k <= loginAt)
          /\ UNCHANGED <<loginAt, markB, badClear>>
     ELSE IF r.kind = "stop" /\ Clears(k, r)
