@@ -86,6 +86,61 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
     )
   end
 
+  # The screen the reading of a lost login must read past helpers' notices (F-857's incident):
+  # a turn that starts a background agent and then loses its login while the agent runs. The
+  # agent's request gets no answer for two minutes, so it still runs while the screen is read.
+  # Its request and the main's failing one race; the requests record says which came first.
+  @tag cli: :record
+  test "a lost login while a background agent runs, with its notices on the screen" do
+    agent = %{
+      description: "hold in the background",
+      prompt: "go pbsub",
+      run_in_background: true
+    }
+
+    script = %{
+      "pbon" => [{:text, "Working."}],
+      "pbmain" => [{:tool, "Agent", agent}, {:error, 401, "OAuth access token has been revoked"}],
+      "pbsub" => [{:stall, 120_000}, {:text, "Sub done."}]
+    }
+
+    ctx = start_cli_tree!("panebg", script, accounts: %{@token => @refused})
+    op(ctx, :start_main, [ctx.project, ctx.main, "go pbon", "sonnet"])
+    answer_trust(ctx, ctx.main)
+    await_screen!(ctx, ctx.main, "Working.", 180_000)
+
+    assert {:ok, _} = op(ctx, :message, [ctx.main, "go pbmain"])
+    await_screen!(ctx, ctx.main, "Login expired", 240_000)
+    record_screen!(ctx, ctx.main, "pane-bg-lost", inspect(reading(ctx, ctx.main)))
+
+    # The waiting line may come a moment after the turn's last line; the screen is recorded
+    # whether or not it came, so a release that draws none is seen too.
+    waited =
+      TestHost.await_or_timeout(
+        fn ->
+          if capture(ctx, ctx.main) =~ "background agent",
+            do: {:ok, true},
+            else: {:not_yet, nil}
+        end,
+        30_000
+      )
+
+    record_screen!(
+      ctx,
+      ctx.main,
+      "pane-bg-lost-waiting",
+      inspect({waited, reading(ctx, ctx.main)})
+    )
+
+    record(
+      ctx,
+      "pane-bg-requests",
+      Enum.map_join(ScriptedApi.requests(ctx.api), "\n", &inspect/1)
+    )
+
+    assert waited == {:ok, true}
+  end
+
   # The pane with wrapped lines joined, so the address reads whole.
   defp joined(ctx) do
     socket = ["-S", Path.join(ctx.home, "tmux.sock")]
