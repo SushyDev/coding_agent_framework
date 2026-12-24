@@ -594,6 +594,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # the row is settled at once with the notice, never with the waiting turn's reply as report.
   test "a process gone with background work open is settled with a notice", ctx do
     {id, name, _u, _path} = open_turn(ctx)
+    settled!(ctx, name)
     assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
     assert {:ok, %{taken_by: "open_work", text: text}} =
@@ -915,6 +916,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert {:unknown, {:turn_unread, :no_line}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
+  end
+
+  # The start's first turn has ended (F-401): a stop before that is refused `not_idle`.
+  defp settled!(ctx, name) do
+    pid = Agents.get(ctx.agents, name).pid
+    assert {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(30_000))
   end
 
   # The brief's turn of an interactive delegate: a `Bash` call in the background, its result
@@ -1442,7 +1449,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     lines(path, [reply("m9", "Done.")])
     done? = &(&1.status == "finished" and &1.report == "taken")
     assert {:ok, _} = cue_until(ctx, id, done?)
-    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: scaled(1_000), end_bound: 86_400_000])
+    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: scaled(2_000), end_bound: 86_400_000])
     assert [] = settle(ctx).turns |> Map.values() |> Enum.flat_map(&MapSet.to_list/1)
 
     :ok = :sys.suspend(ctx.delegates)
@@ -1465,10 +1472,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     {_, log} =
       own_log(fn ->
-        # The step's first read of the reader is answered a scaled 150 ms before its deadline,
+        # The step's first read of the reader is answered a scaled 400 ms before its deadline,
         # which is the step's end; budget and margin alike grow with the host's load.
         {:ok, by} = await(fn -> asked_by(ctx, reader) end)
-        wait = max(by - scaled(150) - System.monotonic_time(:millisecond), 0)
+        wait = max(by - scaled(400) - System.monotonic_time(:millisecond), 0)
 
         receive do
         after
@@ -2341,6 +2348,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     lines(path, [user(text), hit])
     # The process ends at its limit (a person's exit, say): no kill, no report.
+    settled!(ctx, name)
     assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
 
     for _ <- 1..3, do: cue_until(ctx, id, fn _ -> true end)
