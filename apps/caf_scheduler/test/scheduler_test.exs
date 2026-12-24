@@ -883,6 +883,30 @@ defmodule CodingAgentFramework.SchedulerTest do
              Scheduler.request(s, req("next", :delegate, %{"seat" => 1}))
   end
 
+  test "a request's wait runs from its ask, not from its read (F-874)", ctx do
+    {s, scheduler} = held(ctx)
+    req = Map.put(req("late", :delegate, %{"seat" => 1}), :wait, 300)
+    call = Task.async(fn -> Scheduler.request(s, req, timeout: 60_000) end)
+
+    # Its call is in the mailbox, and its own wait has passed while its caller waits on.
+    unread = fn ->
+      {:messages, calls} = Process.info(scheduler, :messages)
+      asked = for {:"$gen_call", _, {:request, _, _, {asked, _by}}} <- calls, do: asked
+      now = System.monotonic_time(:millisecond)
+      if match?([at] when now - at > 300, asked), do: {:ok, :passed}, else: {:waiting, asked}
+    end
+
+    assert {:ok, :passed} = await(unread, scaled(10_000))
+    send(scheduler, :go)
+    assert {:refused, {:caller_gone, _at}} = Task.await(call, scaled(10_000))
+
+    # The seat was free all along: nothing was granted, and the next request takes it.
+    refute Enum.any?(Scheduler.leases(s), &(&1.request_id == "late" and &1.outcome == "granted"))
+
+    assert {:ok, %{request_id: "next"}} =
+             Scheduler.request(s, req("next", :delegate, %{"seat" => 1}))
+  end
+
   test "a late refusal its caller still reads is the unknown its timer gives (F-832)", ctx do
     # The refusal of a call read past its bound, come before the caller's own timer fired.
     late = fn answer ->

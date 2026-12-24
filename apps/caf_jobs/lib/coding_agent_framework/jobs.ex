@@ -326,7 +326,9 @@ defmodule CodingAgentFramework.Jobs do
   wait that ends under it keeps the run's place for the next job's request under the key,
   and answers `{:refused, {:lease, {reason, at, %{place: key, until: ms}}}}`. A queued lease is
   waited for 2 s past `:lease_wait`, so that refusal is what the call answers, not
-  `unanswered`. `:lease_read` (ms, 15 000 by default) bounds each wait on its host. Without a
+  `unanswered`. That wait is one clock from the ask (F-874): the request stays in the mailbox of
+  a `Scheduler` that reads late, and one not read within the whole wait is refused
+  `{:refused, {:lease, {:caller_gone, at}}}`. `:lease_read` (ms, 15 000 by default) bounds each wait on its host. Without a
   `scheduler:` or a `:pool_lost` it is refused `:no_pool`, and one too long for the pool
   `:too_long_for_pool`, before any row:
 
@@ -342,7 +344,10 @@ defmodule CodingAgentFramework.Jobs do
   job is a grant of, a non-empty string, when its caller grants a run again as a new job ("A
   run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
   :run}}` before any row. `:caller` (F-759): who asked for the job, a string kept on its row as
-  `caller`, such as a wrapper's pid and start time. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
+  `caller`, such as a wrapper's pid and start time. `:tell` (F-874): a function of one term,
+  called in the caller's process: `{:queued, queued}` with the `Scheduler`'s answer once the
+  lease request was read and waits, and `:sending` right before the first act that may start the
+  job. An unknown answer with no `:sending` told before it sent nothing and never will. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
   caller holds a run on the workstation by. The pool may then grant the workstation, under
   that holder: nothing is placed or sent, the row ends `refused` with reason `local` (it took
   the run's fence), and the call answers `{:ok, %{local: lease}}`, for its caller to run.
@@ -438,6 +443,8 @@ defmodule CodingAgentFramework.Jobs do
 
     run = Keyword.get(opts, :run)
 
+    tell = Keyword.get(opts, :tell, fn _what -> :ok end)
+
     with :ok <- named(paths),
          :ok <- Forwards.check(forwards),
          :ok <- Database.check(db),
@@ -497,8 +504,9 @@ defmodule CodingAgentFramework.Jobs do
       answer =
         with :ok <- still_up(jobs, ctx, id, fwd),
              :ok <- not_held(jobs, ctx, id, check),
-             :ok <- advance(jobs, ctx, id, starting),
-             :ok <- Held.starting(ctx, &started(put, &1)),
+             :ok <- unsent(put, advance(jobs, ctx, id, starting)),
+             :ok <- unsent(put, Held.starting(ctx, &started(put, &1))),
+             _told = tell.(:sending),
              held = Held.hold(ctx, @wrapper, args, argv, env, nice),
              {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
              slice = Keyword.get(opts, :lease_read, @lease_read),
@@ -943,16 +951,37 @@ defmodule CodingAgentFramework.Jobs do
   # `busy/2`'s project and name, the host being the grant's.
   defp copy_key(where), do: JSON.encode!([where.project, where.name])
 
+  # F-874: a call to `Jobs` that gave up may still be read by it later, so the row may come to
+  # read `starting` for a job this process will not send. This write follows that call from the
+  # same process, so it is read after it: the row is interrupted, as at this process's end, and
+  # its lease released.
+  defp unsent(put, {:unknown, _} = unknown) do
+    put.(%{state: "interrupted", late: "owed"})
+    unknown
+  end
+
+  defp unsent(_put, answer), do: answer
+
   # Schedule.tla: the row (`asked`) is the lease's holder, written before the lease is asked for.
-  # A queued request's one more answer comes to this process, the caller's.
+  # A queued request's one more answer comes to this process, the caller's. `RemoteRun.tla`'s
+  # `LateStands` (F-874): the request is asked once, for the job's whole wait, so it keeps its
+  # place in the mailbox of a `Scheduler` that reads late. One clock from here bounds both waits.
   defp lease(_jobs, _id, nil, nil, _opts, _alone), do: {:ok, nil}
 
   defp lease(jobs, id, scheduler, ask, opts, alone) do
     place = if ask.where == :pool, do: %{alone: alone}
 
-    case Scheduler.request(scheduler, ask) do
-      {:queued, %{id: request}} ->
-        await_lease(scheduler, request, opts) |> leased(jobs, id, place)
+    until = mono() + ask.wait
+
+    case Scheduler.request(scheduler, ask, timeout: ask.wait) do
+      {:queued, %{id: request} = queued} ->
+        Keyword.get(opts, :tell, fn _what -> :ok end).({:queued, queued})
+        await_lease(scheduler, request, until) |> leased(jobs, id, place)
+
+      # The whole wait passed with the request unread: the wait's end, as the `Scheduler` words
+      # its own. A grant written as it passed is held by this row, now refused, so it is released.
+      {:unknown, {:timeout, _}} ->
+        leased({:refused, {:caller_gone, now()}}, jobs, id, place)
 
       answer ->
         leased(answer, jobs, id, place)
@@ -1057,7 +1086,7 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  defp await_lease(scheduler, request, opts) do
+  defp await_lease(scheduler, request, until) do
     ref = Process.monitor(scheduler)
 
     receive do
@@ -1068,7 +1097,7 @@ defmodule CodingAgentFramework.Jobs do
       {:DOWN, ^ref, :process, _, _} ->
         {:refused, {:scheduler_ended, now()}}
     after
-      Keyword.get(opts, :lease_wait, @lease_wait) + @lease_slack ->
+      max(until - mono(), 0) + @lease_slack ->
         Process.demonitor(ref, [:flush])
         {:refused, {:unanswered, now()}}
     end

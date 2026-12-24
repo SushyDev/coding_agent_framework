@@ -93,6 +93,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       poll: 50,
       beat: 200,
       pool_timeout: 30_000,
+      say: Map.get(c, :say, 60_000),
       lease_read: 300
     ]
 
@@ -114,6 +115,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
         "hold" => fn _ -> if :ets.member(c.tab, :hold), do: :live, else: :ended end
       },
       interval: 50,
+      notify: Map.get(c, :notify, fn _cue -> :ok end),
       pool: [hosts: ["a"], beats: fn -> Agent.get(c.world, &Map.values/1) end, lost: 600_000]
     ]
 
@@ -165,7 +167,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
     case start_tree(c, port) do
       {:ok, _sup} ->
-        :ok = Runs.prepare(c.runs, programs(), port, c.secret)
+        :ok = Runs.prepare(c.runs, programs(), port, c.secret, say: Map.get(c, :say, 60_000))
         port
 
       {:error, _} when tries > 1 ->
@@ -555,44 +557,97 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r4")
   end
 
+  # A busy store met after a grant's commit (F-706): the `Scheduler`'s call answers `store_busy`,
+  # though the lease's row stands. It is raised from `notify:`, at the first cue of each lease,
+  # for the first `times` leases; a lease's later cue, its release, passes.
+  defp busy_grants(c, times) do
+    {:ok, seen} = Agent.start_link(fn -> [] end)
+
+    notify = fn cue ->
+      new =
+        Agent.get_and_update(seen, &{Map.get(cue, :ids, []) -- &1, Map.get(cue, :ids, []) ++ &1})
+
+      met = Agent.get(seen, &length(Enum.uniq(&1)))
+      if new != [] and met <= times, do: raise(CodingAgentFramework.Store.Busy, waited: 2_001)
+      :ok
+    end
+
+    Map.put(c, :notify, notify)
+  end
+
   # F-825, `RemoteRun.tla`'s `LeaseUnknown`: the lease request answers unknown before anything
-  # was sent. The `Scheduler` is held still (`:sys.suspend/1`) past the request's call bound
-  # (5 s), so the call answers `{:unknown, {:timeout, 5000}}`. A held leases file does not do
-  # it: a pool request whose grant meets a busy store is queued (see the build note).
+  # was sent, here from a store busy as its grant was told.
+  @tag :capture_log
   test "LeaseUnknown: a pool run whose lease request answers unknown asks again, and runs once",
        c do
-    c = Map.put(c, :follow, false)
+    c = c |> Map.put(:follow, false) |> busy_grants(1)
     first_tree(c)
-    marker = Path.join(c.dir, "ran")
-    scheduler = part(c.tab, :scheduler)
-    :ok = :sys.suspend(scheduler)
-    {run, err} = wrapper(c, "toolu_r8", "--pool", ": suite; echo x >> #{marker}; echo ran")
-    {:ok, _call} = await(fn -> requesting(scheduler) end, scaled(30_000))
-
-    # Told to ask again under the real reason, never refused (`not run: …`).
-    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), scaled(30_000))
-    assert said =~ "caf-run: not granted yet (timeout)"
-    :ok = :sys.resume(scheduler)
     beat(c)
+    marker = Path.join(c.dir, "ran")
+    {run, err} = wrapper(c, "toolu_r8", "--pool", ": suite; echo x >> #{marker}; echo ran")
 
     assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    # Told to ask again under the real reason, never refused (`not run: …`).
     log = File.read!(err)
-    assert [_once] = Regex.scan(~r/caf-run: not granted yet \(timeout\); asking again/, log)
+    assert [_once] = Regex.scan(~r/caf-run: not granted yet \(store_busy\); asking again/, log)
+    refute log =~ "caf-run: not run"
     assert log =~ ~r/caf-run: started on a \(job run-toolu_r8-\d+\)\n/
     # One job ran in all.
     assert File.read!(marker) == "x\n"
     assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r8-1")
+    # The grant nobody was told of is held by the refused row, so it is released.
+    assert {:ok, :released} = await(fn -> released(c, "job:run-toolu_r8-1") end, scaled(30_000))
+  end
 
-    # The first request, read once the `Scheduler` was resumed, may still be granted: its
-    # holder is the refused row, so the holder check releases it, and it ran nothing.
-    released = fn ->
-      case Enum.filter(granted(c, "job:run-toolu_r8-1"), &(&1.released_at == nil)) do
-        [] -> {:ok, :released}
-        held -> {:waiting, held}
-      end
+  defp released(c, request) do
+    case granted(c, request) do
+      [%{released_at: at}] when at != nil -> {:ok, :released}
+      held -> {:waiting, held}
+    end
+  end
+
+  # F-825: the lease request answers unknown at every ask. The wrapper's wait is one clock over
+  # all its asks (each ask again sends its first ask's time), so it ends 75 at that one wait,
+  # with nothing run, and says why it last waited and for how long (F-874).
+  @tag :capture_log
+  test "LeaseUnknown: a run whose every lease request answers unknown ends 75 at its one wait",
+       c do
+    c = c |> Map.merge(%{follow: false, say: 2_000}) |> busy_grants(1_000)
+    first_tree(c)
+    beat(c)
+    marker = Path.join(c.dir, "ran")
+    {run, err} = wrapper(c, "toolu_r9", "--pool --wait 12", ": suite; : > #{marker}")
+
+    assert {:ok, %{status: 75}} = Task.await(run, scaled(90_000))
+    log = File.read!(err)
+    assert log =~ "caf-run: not granted yet (store_busy); asking again for up to"
+    assert log =~ "caf-run: not run: the lease was refused (caller_gone)"
+    assert log =~ ~r/caf-run: still waiting after \d+ s \(store_busy\)\n/
+
+    assert [_, waited] =
+             Regex.run(~r/caf-run: waited (\d+) s; the last reason: .*store_busy/, log)
+
+    assert String.to_integer(waited) >= 11
+    refute File.exists?(marker)
+
+    # It asked more than once (each ask is a new job of the run), every ask under its first
+    # ask's time: one clock, never started again by an ask.
+    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-1")
+    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-2")
+    assert [%{asked_at: first}] = granted(c, "job:run-toolu_r9-1")
+    assert [%{asked_at: ^first}] = granted(c, "job:run-toolu_r9-2")
+  end
+
+  # Waits until `ms` passed by the clock, for a test whose cause is a bound that passes.
+  defp passes(ms) do
+    at = System.monotonic_time(:millisecond) + ms
+
+    left = fn ->
+      left = at - System.monotonic_time(:millisecond)
+      if left <= 0, do: {:ok, :passed}, else: {:waiting, left}
     end
 
-    assert {:ok, :released} = await(released, scaled(30_000))
+    assert {:ok, :passed} = await(left, scaled(ms + 10_000))
   end
 
   # F-874, `RemoteRun.tla`'s `LateStands`: a `Scheduler` that reads its mailbox later than 5 s,
@@ -601,26 +656,27 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   # the run's next request would start at the mailbox's end.
   test "LateStands: a pool run's request read late stands in the queue, and is the one that runs",
        c do
-    c = Map.put(c, :follow, false)
+    c = Map.merge(c, %{follow: false, say: 1_000})
     first_tree(c)
     marker = Path.join(c.dir, "ran")
     scheduler = part(c.tab, :scheduler)
     :ok = :sys.suspend(scheduler)
     {run, err} = wrapper(c, "toolu_l1", "--pool", ": suite; echo x >> #{marker}; echo ran")
     {:ok, _call} = await(fn -> requesting(scheduler) end, scaled(30_000))
-    read_at = System.monotonic_time(:millisecond) + 6_000
+    passes(6_000)
 
-    late = fn ->
-      left = read_at - System.monotonic_time(:millisecond)
-      if left <= 0, do: {:ok, :late}, else: {:waiting, left}
-    end
-
-    assert {:ok, :late} = await(late, scaled(30_000))
+    # It says why it waits, and how long, as notes that are no start and no end.
+    unread = ~r/caf-run: run-toolu_l1-1 waited \d+ s: the queue has not read its request\n/
+    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ unread), scaled(30_000))
+    refute said =~ "not granted yet"
+    refute said =~ "started on"
     :ok = :sys.resume(scheduler)
 
     # No host beats yet, so a request that was read and stands is in the queue.
     ids = for %{id: id} <- Scheduler.waits(scheduler, "fix-1").queued, do: id
     assert ids == ["job:run-toolu_l1-1"], "queued: #{inspect(ids)}; said: #{File.read!(err)}"
+    read = ~r/caf-run: run-toolu_l1-1 waited \d+ s: the queue read its request at position 1\n/
+    assert {:ok, _} = await(fn -> File.read(err) end, &(&1 =~ read), scaled(30_000))
 
     beat(c)
     assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
@@ -629,40 +685,63 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert [_one] = granted(c, "job:run-toolu_l1-1")
   end
 
-  # F-825: the lease request answers unknown at every ask. The wrapper's wait is one clock over
-  # all its asks (each ask again sends its first ask's time), so it ends 75 at that one wait,
-  # with nothing run. The held `Scheduler` read none of the requests: they wait in its mailbox,
-  # and each carries the time its wait runs from.
-  test "LeaseUnknown: a run whose every lease request answers unknown ends 75 at its one wait",
-       c do
+  # F-874: a request never read ends at the run's own wait, 75, as one job and one request; it is
+  # not told to ask again with a new one.
+  test "a pool run whose request is never read ends 75 at its wait, with one request", c do
     c = Map.put(c, :follow, false)
     first_tree(c)
     marker = Path.join(c.dir, "ran")
     scheduler = part(c.tab, :scheduler)
     :ok = :sys.suspend(scheduler)
-    {run, err} = wrapper(c, "toolu_r9", "--pool --wait 12", ": suite; : > #{marker}")
-
+    {run, err} = wrapper(c, "toolu_l2", "--pool --wait 8", ": suite; : > #{marker}")
     assert {:ok, %{status: 75}} = Task.await(run, scaled(90_000))
+
     {:messages, calls} = Process.info(scheduler, :messages)
-
-    firsts =
-      for {:"$gen_call", _from, {:request, %{id: "job:run-toolu_r9-" <> _, first: f}, _, _}} <-
-            calls,
-          do: f
-
+    asks = for {:"$gen_call", _, {:request, %{id: "job:" <> id}, _, _}} <- calls, do: id
     :ok = :sys.resume(scheduler)
+    assert asks == ["run-toolu_l2-1"]
 
     log = File.read!(err)
-    assert log =~ "caf-run: not granted yet (timeout); asking again for up to"
     assert log =~ "caf-run: not run: the lease was refused (caller_gone)"
+    assert log =~ ~r/caf-run: waited \d+ s; the last reason: caller_gone\n/
+    refute log =~ "not granted yet"
     refute File.exists?(marker)
+    assert {:ok, %{state: "refused", reason: "caller_gone"}} = row(c, "run-toolu_l2-1")
+    # Read after it all, it holds nothing.
+    assert Scheduler.waits(scheduler, "fix-1").queued == []
+    assert granted(c, "job:run-toolu_l2-1") == []
+  end
 
-    # It asked more than once (each ask is a new job of the run), every ask under its first
-    # ask's time: one clock, never started again by an ask.
-    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-1")
-    assert {:ok, %{state: "refused"}} = row(c, "run-toolu_r9-2")
-    assert [first | _] = firsts
-    assert length(firsts) >= 2
-    assert Enum.uniq(firsts) == [first]
+  # F-874, `RemoteRun.tla`'s `JobsUnknown` and `NoSecondStart`: the grant's call to `Jobs` gives
+  # up at 5 s, and `Jobs` reads it only later. The run's process has ended by then, so the old
+  # job never starts, its lease is released, and the run's next job runs alone.
+  test "JobsUnknown: a grant Jobs reads after its call gave up is released, and the next job runs once",
+       c do
+    c = Map.put(c, :follow, false)
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    {run, err} = wrapper(c, "toolu_l3", "--pool", ": suite; echo x >> #{marker}; echo ran")
+    scheduler = part(c.tab, :scheduler)
+    {:ok, call} = await(fn -> queued(scheduler) end, scaled(30_000))
+    ended = Process.monitor(call)
+    jobs = part(c.tab, :jobs)
+    :ok = :sys.suspend(jobs)
+    beat(c)
+
+    # Its call gave up with the grant in hand, and its process ended: nothing can send the job.
+    assert_receive {:DOWN, ^ended, :process, _, _}, scaled(30_000)
+    {:messages, calls} = Process.info(jobs, :messages)
+    assert Enum.any?(calls, &match?({:"$gen_call", _, {:lease, "run-toolu_l3-1", _, _}}, &1))
+    :ok = :sys.resume(jobs)
+
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    log = File.read!(err)
+    assert log =~ "caf-run: not granted yet (jobs); asking again"
+    refute log =~ "following"
+    refute log =~ "(job run-toolu_l3-1)"
+    assert log =~ "caf-run: started on a (job run-toolu_l3-2)\n"
+    assert File.read!(marker) == "x\n"
+    assert {:ok, %{state: "interrupted"}} = row(c, "run-toolu_l3-1")
+    assert {:ok, :released} = await(fn -> released(c, "job:run-toolu_l3-1") end, scaled(30_000))
   end
 end

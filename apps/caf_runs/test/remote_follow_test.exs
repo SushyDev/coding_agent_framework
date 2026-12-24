@@ -642,7 +642,16 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     run = Task.async(fn -> wrapped(c, "toolu_f5", command, err) end)
     {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
     follow = part(c.tab, :follow)
-    {:ok, %{deadline_at: first}} = Runs.Follow.row(follow, "run-toolu_f5")
+
+    # Until its row reads sent, its deadline counts the run's own wait (F-874).
+    sent = fn ->
+      case Runs.Follow.row(follow, "run-toolu_f5") do
+        {:ok, %{state: "sent"} = row} -> {:ok, row}
+        other -> {:waiting, other}
+      end
+    end
+
+    {:ok, %{deadline_at: first}} = await(sent, 10_000)
 
     assert {:ok, %{state: "sent", deadline_at: later}} =
              await(

@@ -394,6 +394,11 @@ defmodule CodingAgentFramework.Scheduler do
   Asks for a lease (see the module's doc). Option `timeout:` (ms, default 5 000). A call the
   `Scheduler` read after that bound answers `{:unknown, {:timeout, ms}}`, whichever comes
   first, its late refusal or this caller's own timer (F-832).
+
+  A longer bound keeps the one request in the mailbox of a `Scheduler` that reads late, in the
+  place it was sent (F-874). The request's wait, its own `wait` or its class's, runs from this
+  call and not from the read, so a late read never lengthens it: one read after its wait passed
+  is refused as at its wait's end, and nothing is granted.
   """
   @spec request(GenServer.server(), map, keyword) ::
           {:ok, map}
@@ -405,12 +410,13 @@ defmodule CodingAgentFramework.Scheduler do
     # The time this caller stops waiting rides with the call, so a call read after it is
     # refused rather than granted to nobody (F-306).
     timeout = Keyword.get(opts, :timeout, @call)
-    by = mono() + timeout
+    asked = mono()
+    by = asked + timeout
 
     # F-832: that refusal can come just before this caller's own timer fires, and then it is
     # read. It says what the timer would have said, so it is the same answer: a caller that
     # asks again after an unknown one must not end for a refusal meant for nobody.
-    case call(scheduler, {:request, request, self(), by}, opts) do
+    case call(scheduler, {:request, request, self(), {asked, by}}, opts) do
       {:refused, :caller_gone} -> {:unknown, {:timeout, timeout}}
       answer -> answer
     end
@@ -828,16 +834,18 @@ defmodule CodingAgentFramework.Scheduler do
   defp read?({:waits, _module}), do: true
   defp read?(_request), do: false
 
-  defp handle_request({:request, req, pid, by}, _from, s) do
+  defp handle_request({:request, req, pid, {asked, by}}, _from, s) do
     case checked(req, s) do
       # A lander's row outlives its caller, so its ask is never refused `caller_gone`.
       {:ok, %{lander: _} = req} ->
         lander_ask(s, Map.put(req, :asked_at, asked_at(req, s)), pid)
 
       {:ok, req} ->
+        req = Map.merge(req, %{asked_at: asked_at(req, s), unread: unread(pid, asked)})
+
         if caller_gone?(pid, by),
           do: {:reply, gone(req), s},
-          else: receive_request(s, Map.put(req, :asked_at, asked_at(req, s)), pid)
+          else: receive_request(s, req, pid)
 
       refused ->
         {:reply, refused, s}
@@ -1131,6 +1139,11 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp caller_gone?(_pid, _by), do: false
 
+  # `RemoteRun.tla`'s `WaitFromRead` (F-874): the part of its wait a request spent unread. A
+  # caller on another node has its own clock, so its wait runs from the read.
+  defp unread(pid, asked) when node(pid) == node(), do: max(mono() - asked, 0)
+  defp unread(_pid, _asked), do: 0
+
   defp gone(req) do
     meta = %{class: req.class, module: req.module, account: req.account, reason: :caller_gone}
     :telemetry.execute([:coding_agent_framework, :scheduler, :refusal], %{count: 1}, meta)
@@ -1164,6 +1177,13 @@ defmodule CodingAgentFramework.Scheduler do
         {reason, retry_at} = refusal
         refused(s, req, reason, retry_at)
         {:reply, {:refused, refusal}, s}
+
+      # F-874: its wait passed before this read, though its caller waits on.
+      match?({left, _why} when left <= 0, wait(s, req)) ->
+        {_left, why} = wait(s, req)
+        at = now(s)
+        refused(s, req, why, at)
+        {:reply, {:refused, {why, at}}, s}
 
       # F-635, `Pool.tla`'s Ask: before a kept place is taken, so a refusal takes none.
       reasons = no_member(s, req, now(s) + elem(wait(s, req), 0), pool_read(s, req)) ->
@@ -1414,13 +1434,14 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # The deadline is the class's, or the caller's own wait when that ends first.
+  # The deadline is the class's, or the caller's own wait when that ends first; both run from
+  # the ask, so what a request spent unread is gone (F-874).
   defp wait(s, req) do
     class_wait = by_class(s.max_wait, req.class)
 
     if is_integer(req.wait) and req.wait < class_wait,
-      do: {req.wait, :caller_gone},
-      else: {class_wait, :deadline}
+      do: {req.wait - req.unread, :caller_gone},
+      else: {class_wait - req.unread, :deadline}
   end
 
   # A queued answer says why it waits when pressure bars its class, and a pool request why each

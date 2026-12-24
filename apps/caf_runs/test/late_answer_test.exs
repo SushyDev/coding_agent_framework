@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Runs.LateAnswerTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Runs
+  alias CodingAgentFramework.{Runs, Shell}
 
   defmodule BusyJobs do
     use GenServer
@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.Runs.LateAnswerTest do
         poll: 20
       )
 
-    %{dir: dir, opts: opts, secret: secret}
+    %{dir: dir, opts: opts, secret: secret, follow: follow, runs: runs}
   end
 
   # The last line the plug answers a wrapper's ask of these fields.
@@ -66,6 +66,50 @@ defmodule CodingAgentFramework.Runs.LateAnswerTest do
     # A wrapper told `follow` asks for no lease again: it reads the run's row until that ends.
     then = if first == "follow", do: ask(c, follow: "run-t1", again: "1")
 
-    assert {"retry " <> _, nil} = {first, then}
+    assert {"retry jobs " <> _, nil} = {first, then}
+  end
+
+  # The follow's floor is 300 ms, and it reads its rows each 50 ms.
+  test "a run with nothing sent is refused at its own wait, not at its kind's bound before it",
+       c do
+    now = System.os_time(:millisecond)
+    run = %{agent: "fix-1", key: nil, class: :heavy, command: ": suite", first: now - 10_000}
+    {:ok, long} = Runs.Follow.ask(c.follow, Map.merge(run, %{id: "run-long", wait: 60_000}))
+    {:ok, short} = Runs.Follow.ask(c.follow, Map.merge(run, %{id: "run-short", wait: 1_000}))
+    assert long.deadline_at == run.first + 60_000
+    assert short.deadline_at == run.first + 1_000
+
+    # `short`'s wait passed, so it is refused at the next read, which leaves `long` queued.
+    assert {:ok, %{state: "refused", line: "refused deadline -"}} =
+             Runs.Follow.wait(c.follow, "run-short", scaled(10_000))
+
+    assert {:ok, %{state: "queued"}} = Runs.Follow.row(c.follow, "run-long")
+
+    # Once its job started, its deadline is its kind's bound from then.
+    :ok = Runs.Follow.sent(c.follow, "run-long", "run-long-1", 1)
+    assert {:ok, %{state: "sent", deadline_at: at}} = Runs.Follow.row(c.follow, "run-long")
+    assert at < run.first + 60_000
+  end
+
+  # Nobody listens on the port: this listener's, closed.
+  test "a wrapper that nobody answers says so on its schedule, and at its end", c do
+    {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(listener)
+    :ok = :gen_tcp.close(listener)
+    opts = [unanswered: 5_000, say: 2_000]
+    :ok = Runs.prepare(c.runs, programs(), port, c.secret, opts)
+
+    sh = ~s('#{Runs.wrapper(c.runs)}' heavy toolu_n1 fix-1 -- 'echo ran' 2>&1)
+    sh = Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
+    assert {:ok, %{status: 75, output: out}} = sh
+
+    why = "the framework did not answer"
+    assert [_ | _] = said = Regex.scan(~r/caf-run: still waiting after (\d+) s \(#{why}\)\n/, out)
+    # At most one line each 2 s, though it asks each second.
+    times = for [_, s] <- said, do: String.to_integer(s)
+    assert Enum.all?(Enum.zip([0 | times], times), fn {a, b} -> b - a >= 2 end)
+
+    assert out =~
+             ~r/caf-run: not run: no lease \(#{why}\); try again\ncaf-run: waited \d+ s; the last reason: #{why}\n\z/
   end
 end

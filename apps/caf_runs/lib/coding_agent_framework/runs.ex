@@ -275,6 +275,11 @@ defmodule CodingAgentFramework.Runs do
   #
   # One ask's bound is curl's `--max-time` (F-218). A cut ask prints no answer, so it takes the
   # path of an ask nobody answered.
+  #
+  # F-874: between two asks, for a `retry`, an `unknown` and no answer alike, the wrapper says
+  # why it waits and how long it did, at most once each `every` seconds, and once more at its
+  # wait's end. The time is `ps`' for this process, less what it had at the start (`exec` keeps
+  # the pid), so it is by the clock. With none from `ps`, only the end's line is printed.
   @wrapper ~S"""
   exec 3>&1
   w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= fetch= beside= unleased=${CAF_RUN_UNLEASED-}
@@ -351,6 +356,23 @@ defmodule CodingAgentFramework.Runs do
   }
   [ -z "$host$pool" ] || { trap 'cancel 130' INT; trap 'cancel 143' TERM; }
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
+  # The seconds this process has run, from `[[days-]hours:]minutes:seconds`.
+  ran() {
+    e=$(LC_ALL=C "$ps" -o etime= -p $$) || return 1
+    e=${e##* } days=0 secs=0
+    case $e in *-*) days=${e%%-*} e=${e#*-} ;; esac
+    case $days$e in *[!0-9:]*) return 1 ;; esac
+    case $e in ??:??|??:??:??) e=$e: ;; *) return 1 ;; esac
+    while [ -n "$e" ]; do
+      secs=$((secs * 60 + 1${e%%:*} - 100)) e=${e#*:}
+    done
+    echo $((secs + days * 86400))
+  }
+  waited() { [ -n "$began" ] && e=$(ran) && echo $((e - began)); }
+  began=$(ran) || began=
+  spoke=0 prior=
+  # The last line of a wait that ended: how long it was, and its last reason.
+  over() { printf 'caf-run: waited %s s; the last reason: %s\n' "$(waited || echo '?')" "$1" >&2; }
   again=0 d= first= until= p=1 ordered= count= following=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
   # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
@@ -382,6 +404,7 @@ defmodule CodingAgentFramework.Runs do
     if [ -n "$until" ]; then
       printf 'caf-run: not run: the lease was refused (caller_gone); its place was not kept (%s); try again after %s\n' \
         "$(unkept)" "$until" >&2
+      over "$1"
       exit 75
     fi
     if [ "$unleased" = 1 ]; then
@@ -390,6 +413,7 @@ defmodule CodingAgentFramework.Runs do
     fi
     ! timer || kill "$d" 2>/dev/null
     printf 'caf-run: not run: no lease (%s); try again\n' "$1" >&2
+    over "$1"
     exit 75
   }
   why='the framework did not answer'
@@ -472,6 +496,7 @@ defmodule CodingAgentFramework.Runs do
           printf 'caf-run: not run: the lease was refused (%s)%s; try again after %s\n' "$why" "$note" "$at" >&2
           [ -z "$kept" ] || printf 'caf-run: its place is kept until %s for an ask with --place %s\n' \
             "${kept#* }" "${kept%% *}" >&2
+          case $why in caller_gone|deadline) over "$why${prior:+; it asked again for $prior}" ;; esac
         elif [ "$why" = used ]; then
           printf 'caf-run: not run: the lease was refused (%s)\n' "$why" >&2
         else
@@ -482,7 +507,7 @@ defmodule CodingAgentFramework.Runs do
       # Scheduler lost. Not an end: it asks again under the same id with its first ask's time,
       # while what is left of its own wait lasts, the timer now that bound.
       retry*)
-        r=${last#retry } why=${r%% *}
+        r=${last#retry } why=${r%% *} prior=${r%% *}
         r=${r#* } first=${r%% *}
         r=${r#* } left=${r%% *}
         r=${r#* } at=${r%% *}
@@ -510,6 +535,10 @@ defmodule CodingAgentFramework.Runs do
     esac
     [ -n "$d" ] || { "$sleep" "$unanswered" </dev/null >/dev/null 2>&1 3>&- & d=$!; }
     timer || closed "$why"
+    if [ -z "$following" ] && s=$(waited) && [ $((s - spoke)) -ge "$every" ]; then
+      printf 'caf-run: still waiting after %s s (%s)\n' "$s" "$why" >&2
+      spoke=$s
+    fi
     again=1
     # After a `retry` the pause grows, 1 s to 8 s: a node's restart takes a minute or more.
     "$sleep" "$p"
@@ -1051,7 +1080,8 @@ defmodule CodingAgentFramework.Runs do
   left out runs at the agent's niceness. Answers `:ok`, `{:refused, reason}` for a program
   missing, a secret out of shape, a niceness out of range (`:bad_nice`), or a bound that is not
   a positive integer (`:bad_unanswered`, `:bad_wait`, `:bad_remote_timeout`), or `{:unknown,
-  reason}` when a write fails.
+  reason}` when a write fails. Option `:say` (ms, 60 000 by default, rounded up to a second;
+  `:bad_say`): how often a wrapper with no lease says between its asks why it waits (F-874).
   """
   @spec prepare(t, Programs.t(), :inet.port_number(), String.t(), keyword) ::
           :ok | {:refused, term} | {:unknown, term}
@@ -1060,6 +1090,7 @@ defmodule CodingAgentFramework.Runs do
     unanswered = Keyword.get(opts, :unanswered, 30_000)
     wait = Keyword.get(opts, :wait, @wait)
     remote = Keyword.get(opts, :remote_timeout, @remote_timeout)
+    say = Keyword.get(opts, :say, 60_000)
     nice = Map.take(Keyword.get(opts, :nice, %{}), @classes)
     lowers? = Enum.any?(nice, fn {_, n} -> n > 0 end)
     needs = if lowers?, do: [:sh, :curl, :ps, :sleep, :nice], else: [:sh, :curl, :ps, :sleep]
@@ -1068,6 +1099,7 @@ defmodule CodingAgentFramework.Runs do
          true <- (is_integer(unanswered) and unanswered > 0) or {:refused, :bad_unanswered},
          true <- (is_integer(wait) and wait > 0) or {:refused, :bad_wait},
          true <- (is_integer(remote) and remote > 0) or {:refused, :bad_remote_timeout},
+         true <- (is_integer(say) and say > 0) or {:refused, :bad_say},
          true <- Enum.all?(nice, fn {_, n} -> n in 0..19 end) or {:refused, :bad_nice},
          {:ok, p} <- Programs.take(programs, needs),
          :ok <- write(cfg, ~s(header = "x-caf-secret: #{secret}"\n), 0o600) do
@@ -1086,6 +1118,7 @@ defmodule CodingAgentFramework.Runs do
           waits: "#{div(wait + 999, 1000)}",
           remote: "#{div(remote + @remote_slack + 999, 1000)}",
           slack: "#{div(@remote_slack, 1000)}",
+          every: "#{div(say + 999, 1000)}",
           nice: Map.get(p, :nice, "")
         ]
         |> Kernel.++(Enum.map(@classes, &{:"nice_#{&1}", "#{Map.get(nice, &1, "")}"}))

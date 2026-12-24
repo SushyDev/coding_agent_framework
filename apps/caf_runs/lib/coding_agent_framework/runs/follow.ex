@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.Runs.Follow do
   only once it took the job's fence, so that job never starts after.
 
   A row `queued` whose jobs were never sent waits for its wrapper's ask again (F-414), and is
-  refused at its deadline, `refused deadline -`.
+  refused at its deadline, `refused deadline -`, never before its own wait passed (F-874).
 
   **The rerun.** A run the host has no record of is run again once, under a new job id and so
   a new fence, only when its kind is safe to repeat (`safe?/2`) and the host proves that no
@@ -40,7 +40,10 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   **The deadline.** `deadline_at` is the first ask's time plus the larger of the run's kind's
   declared bound (`:bounds`, by heavy entry key), twice the 95th percentile of that kind's past
-  times (`Jobs.history/2`), and the `:floor`. Once it passes, the host is read: a job still
+  times (`Jobs.history/2`), and the `:floor`. While nothing of the run was sent it is never
+  before the first ask plus the run's own wait (`ask/2`'s `wait`), and a job read started sets it
+  to the bound from then (F-874): a run may wait in the queue longer than its kind's bound.
+  Once it passes, the host is read: a job still
   alive moves the deadline on by the same bound, and only no record decides `lost`. A run a
   stream still follows is only read at its deadline (its job's row), never settled nor
   fetched: the stream owns those.
@@ -128,7 +131,8 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   @doc """
   Writes run `run.id`'s row `queued` unless it has one: `run` is `%{id, agent, key, class,
-  command}` and optionally `first` (wall-clock ms of its first ask). Answers `{:ok, row}`, the
+  command}` and optionally `first` (wall-clock ms of its first ask) and `wait` (ms, its whole
+  wait from then). Answers `{:ok, row}`, the
   row as it is now.
   """
   @spec ask(GenServer.server(), map) :: {:ok, map} | {:unknown, term}
@@ -314,7 +318,8 @@ defmodule CodingAgentFramework.Runs.Follow do
         first = Map.get(run, :first) || now()
         safe = if s.safe.(run.class, run.command), do: 1, else: 0
         row = %{id: run.id, agent: run.agent, first_at: first, state: "queued", key: run.key}
-        row = Map.merge(row, %{deadline_at: first + bound(s, run.key), safe: safe})
+        within = max(bound(s, run.key), Map.get(run, :wait) || 0)
+        row = Map.merge(row, %{deadline_at: first + within, safe: safe})
         row = Map.merge(row, %{reruns: 0, told: 0})
         {:reply, {:ok, row}, put(s, row)}
     end
@@ -330,7 +335,8 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   def handle_call({:sent, id, job, fence}, _from, s) do
     with_row(s, id, fn row ->
-      %{row | state: "sent", job: job, fence: fence, missing_at: nil}
+      row = %{row | state: "sent", job: job, fence: fence, missing_at: nil}
+      %{row | deadline_at: now() + bound(s, row.key)}
     end)
   end
 
@@ -571,6 +577,8 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   defp seen(s, row, {:live, job}) do
     host = Map.get(job, :host) || row.host
+    # F-874: while it was queued its deadline counted its wait; from its start only its bound.
+    begun = row.state == "queued"
     row = %{row | state: "sent", job: job.id, fence: job.lease, missing_at: nil, host: host}
     now = now()
 
@@ -583,7 +591,7 @@ defmodule CodingAgentFramework.Runs.Follow do
         put(s, row)
 
       # A job alive in the quiet, or past the deadline, moves the deadline on.
-      row.quiet_at || now >= row.deadline_at ->
+      begun || row.quiet_at || now >= row.deadline_at ->
         put(s, %{row | quiet_at: nil, deadline_at: now + bound(s, row.key)})
 
       true ->

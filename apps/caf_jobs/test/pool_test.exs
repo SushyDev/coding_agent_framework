@@ -92,6 +92,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       )
 
     c = %{dir: dir, wt: wt, sshd: sshd, pg: pg, world: world, scheduler: scheduler, jobs: jobs}
+    c = Map.merge(c, %{copies: copies, on: on})
     for name <- ["a", "b"], do: beat(c, name)
     c
   end
@@ -164,6 +165,49 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert String.starts_with?(log, Path.join(c.dir, host) <> "/")
     assert {:ok, _} = released(c, "p1")
   end
+
+  # F-874: one clock from the ask. A stand-in `Scheduler` answers the request `queued` only once
+  # 9 s of its 10 s wait passed, then never again, so the job ends 2 s past its wait, `unanswered`,
+  # and not a whole wait after the late answer. Nothing was sent, so `:sending` was never told.
+  test "a lease queued late is waited for only for what is left of its wait", c do
+    test = self()
+
+    late =
+      spawn_link(fn ->
+        receive do
+          {:"$gen_call", from, {:request, %{id: id, wait: 10_000}, _pid, {asked, by}}} ->
+            Process.send_after(self(), :answer, max(asked + 9_000 - mono(), 0))
+            receive do: (:answer -> GenServer.reply(from, {:queued, %{id: id, position: 1}}))
+            send(test, {:bound, by - asked})
+            receive do: (:stop -> :ok)
+        end
+      end)
+
+    opts = [
+      dir: Path.join(c.dir, "jobs-late"),
+      copies: c.copies,
+      hosts: c.on,
+      on_late_end: fn _ -> :ok end,
+      scheduler: late,
+      pool_lost: 600_000
+    ]
+
+    jobs = start_supervised!(Supervisor.child_spec({Jobs, opts}, id: :late_jobs))
+    from = mono()
+    tell = &send(test, {:told, &1})
+    ran = run(%{c | jobs: jobs}, "q1", pool(lease_wait: 10_000, tell: tell))
+    waited = mono() - from
+
+    assert {:refused, {:lease, {:unanswered, _at}}} = ran
+    # The request's own call is bound at the whole wait, and both waits together are one.
+    assert_received {:bound, 10_000}
+    assert waited in 12_000..18_999
+    assert_received {:told, {:queued, %{position: 1}}}
+    refute_received {:told, :sending}
+    refute ran?(c, "q1")
+  end
+
+  defp mono, do: System.monotonic_time(:millisecond)
 
   test "Refuse: a placement that finds its host away is refused, its lease released, nothing sent",
        c do
