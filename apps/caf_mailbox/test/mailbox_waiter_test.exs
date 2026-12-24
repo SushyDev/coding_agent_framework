@@ -334,6 +334,35 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     GenServer.reply(from, {:ok, :sent})
   end
 
+  # F-858: a mark a row's own text quotes, as a report that quotes a message, goes quoted. The
+  # transcript's lines then carry only the waiter's mark: the row settles once by it, and the
+  # row it quotes, still open, is not settled by them. The stored row keeps its text.
+  test "a mark a row's text quotes goes quoted, and settles no other row", ctx do
+    main = main(ctx)
+    m = mailbox(ctx)
+    {:ok, {:queued, open}} = Mailbox.message(m, "main", "d1", "Look at the API.")
+    %{uuid: uo} = Table.get(ctx.mtable, open)
+    quoting = "It said:\n\nLook at the API.\n\n[delivery #{uo}]"
+    {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", quoting)
+
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {2, text} = Task.await(turn, 10_000)
+    %{uuid: u1} = Table.get(ctx.mtable, one)
+
+    assert text ==
+             "From d1 (message):\n\nIt said:\n\nLook at the API.\n\n[quoted delivery #{uo}]" <>
+               "\n\n[delivery #{u1}]"
+
+    assert Transport.Waiter.marks(text) == [u1]
+    assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
+
+    bytes = File.read!(main.transcript)
+    assert Transport.Waiter.seen(bytes, uo) == :none
+    assert Transport.ToolContext.seen(bytes, uo) == :none
+    assert %{status: "queued"} = Table.get(ctx.mtable, open)
+    assert %{text: ^quoting} = Table.get(ctx.mtable, one)
+  end
+
   # Delivery.tla's ForceSettled (F-170): once the session is free after a forced end, the row
   # in flight to it is unknown, never due again, and its hand-on's late answer changes nothing.
   test "a row still sending at a forced end settles unknown, never resent", ctx do

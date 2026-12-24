@@ -210,6 +210,21 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
              end)
   end
 
+  # F-858: a brief is the start's prompt as written, but for a mark it quotes, which goes
+  # quoted, so the prompt's only mark is the launch's.
+  test "a brief's quoted mark goes quoted in the start's prompt", ctx do
+    m = mailbox(ctx)
+    uuid = CodingAgentFramework.Stream.uuid()
+    brief = "Answer this:\n\nIs it done?\n\n[delivery q-1]"
+    {:ok, {:queued, id}} = Mailbox.brief(m, "main", "d1", brief, uuid)
+    deadline = System.os_time(:millisecond) + 30_000
+
+    assert {:ok, %{id: ^id, uuid: ^uuid, text: text}} = Mailbox.launch(m, "d1", deadline)
+    assert text == "Answer this:\n\nIs it done?\n\n[quoted delivery q-1]\n\n[delivery #{uuid}]"
+    assert Transport.Waiter.marks(text) == [uuid]
+    assert %{text: ^brief} = Table.get(ctx.mtable, id)
+  end
+
   # F-153's new-1 (`Delivery.tla`'s SettleSeen, `Break_Delivery_LaunchBound`): the trust
   # dialog holds the first turn for as long as a person takes, here past the take bound, and
   # the row stays `sending` by launch, handed to no other transport, until the transcript's

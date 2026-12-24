@@ -110,6 +110,18 @@ defmodule CodingAgentFramework.Mailbox.Transport.Waiter do
   def marks(text), do: for([_, uuid] <- Regex.scan(~r/\[delivery ([^\]\s]+)\]/, text), do: uuid)
 
   @doc """
+  A row's own text as a transport carries it (F-858): each mark it quotes, such as a report
+  that quotes a message, reads `[quoted delivery …]`. So the marks of a handed-on text are
+  only those its transport put there, and a quoted mark settles no other row. The stored row
+  keeps its text as written.
+
+      iex> CodingAgentFramework.Mailbox.Transport.Waiter.quoted("It said: [delivery u1]")
+      "It said: [quoted delivery u1]"
+  """
+  @spec quoted(String.t()) :: String.t()
+  def quoted(text), do: String.replace(text, "[delivery ", "[quoted delivery ")
+
+  @doc """
   What the transcript `bytes` (whole lines) show of the row stored under `uuid`: `:taken` (a
   `dequeue` or `remove`, a user line or a `queued_command` attachment carrying its mark),
   `:queued` (only its `enqueue`), or `:none`.
