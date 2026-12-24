@@ -546,10 +546,37 @@ defmodule CodingAgentFramework.Sessions.Table do
     end
   end
 
-  @doc "The host's rows whose status is `status`."
-  @spec with_status(db, String.t(), String.t()) :: [row]
+  @doc """
+  The host's rows whose status is `status`, or one of the list `status`, by the index on
+  `(host, status)` (F-860c).
+  """
+  @spec with_status(db, String.t(), String.t() | [String.t()]) :: [row]
+  def with_status(_db, _host, []), do: []
+
+  def with_status(db, host, statuses) when is_list(statuses),
+    do:
+      select(db, "host = ?1 AND status IN (#{Store.marks(length(statuses), 2)})", [
+        host | statuses
+      ])
+
   def with_status(db, host, status),
     do: select(db, "host = ?1 AND status = ?2", [host, status])
+
+  @doc """
+  The host's rows of agents that have not ended (`Agents.ended?/1`), by the index on
+  `(host, status)` (F-860c): every status but `ended`, less a refused delegate. A main session
+  whose start was refused has not ended.
+  """
+  @spec live(db, String.t()) :: [row]
+  def live(db, host) do
+    statuses = @statuses -- ["ended"]
+    marks = Store.marks(length(statuses), 2)
+
+    where =
+      "host = ?1 AND status IN (#{marks}) AND NOT (kind = 'delegate' AND status = 'refused')"
+
+    select(db, where, [host | statuses])
+  end
 
   @doc "The host's rows other than `name`'s whose `cwd` is `cwd` and whose process may live."
   @spec holding(db, String.t(), String.t(), String.t()) :: [row]

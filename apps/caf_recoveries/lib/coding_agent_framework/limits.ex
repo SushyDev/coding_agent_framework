@@ -355,10 +355,13 @@ defmodule CodingAgentFramework.Limits do
     end
   end
 
+  # F-860c: the statuses `healed?/1` keeps, read by the index, so a check reads no ended agent.
+  @healed ["running", "stopped"]
+
   defp checked(s) do
     case Watch.remedies(s.watch, :list) do
       {:ok, list} ->
-        rows = Enum.filter(Agents.rows(s.agents), &healed?/1)
+        rows = Enum.filter(Agents.with_status(s.agents, @healed), &healed?/1)
         read = reads(s, rows)
 
         acted =
@@ -367,7 +370,7 @@ defmodule CodingAgentFramework.Limits do
               is_integer(id),
               do: id
 
-        rows = Enum.filter(Agents.rows(s.agents), &healed?/1)
+        rows = Enum.filter(Agents.with_status(s.agents, @healed), &healed?/1)
         if mark(s, rows) != [], do: send(self(), :check)
         pass(s, rows)
         acted = acted ++ share(s, list)
@@ -1213,7 +1216,7 @@ defmodule CodingAgentFramework.Limits do
       open = Enum.count(mine, &(&1.status in ["claimed", "acted"]))
 
       due =
-        for row <- Agents.rows(s.agents),
+        for row <- Agents.with_status(s.agents, ["running"]),
             state = share_state(s, row, readings[row.account], now),
             do: {row, state}
 

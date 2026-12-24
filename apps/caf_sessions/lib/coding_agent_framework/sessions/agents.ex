@@ -71,6 +71,26 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec rows(t) :: [row]
   def rows(%__MODULE__{db: db, host: host}), do: Table.rows(db, host)
 
+  @doc """
+  The host's rows whose status is one of `statuses`, oldest first, filtered in the query
+  (F-860c): a reader that needs a few statuses reads only them, not every ended agent.
+  """
+  @spec with_status(t, [String.t()]) :: [row]
+  def with_status(%__MODULE__{db: db, host: host}, statuses) when is_list(statuses),
+    do: Table.with_status(db, host, statuses)
+
+  @doc """
+  The host's rows of agents that have not ended (`ended?/1` false), oldest first, filtered in
+  the query (F-860c). A name with no row here has ended, or has no row at all.
+  """
+  @spec live(t) :: [row]
+  def live(%__MODULE__{db: db, host: host}), do: Table.live(db, host)
+
+  @doc "The host's delegate rows whose parent is `parent`, oldest first, by the parent index."
+  @spec delegates_of(t, String.t()) :: [row]
+  def delegates_of(%__MODULE__{db: db, host: host}, parent),
+    do: for(%{kind: "delegate"} = row <- Table.children(db, host, parent), do: row)
+
   @doc "Agent `name`'s row, or nil."
   @spec get(t, String.t()) :: row | nil
   def get(%__MODULE__{db: db, host: host}, name), do: Table.get(db, host, name)
@@ -518,10 +538,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @doc "How many of `parent`'s delegates have not ended, besides the names in `also`: its cap."
   @spec children(t, String.t(), [String.t()]) :: non_neg_integer
   def children(agents, parent, also \\ []) do
-    named =
-      for %{kind: "delegate", name: n} = row <- Table.children(agents.db, agents.host, parent),
-          active?(row),
-          do: n
+    named = for %{name: n} = row <- delegates_of(agents, parent), active?(row), do: n
 
     length(Enum.uniq(named ++ also))
   end
