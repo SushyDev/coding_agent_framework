@@ -428,7 +428,17 @@ defmodule CodingAgentFramework.SessionsTest do
 
     File.rm!(hold)
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "crashed")) end, 10_000)
-    assert {:ok, %{held: 0}} = TmuxSampler.sample(sampler)
+
+    # A sample made while tmux ends its server can answer unknown ("no current target", F-482's
+    # new-5), so it is taken again.
+    assert {:ok, %{held: 0}} =
+             await(fn ->
+               case TmuxSampler.sample(sampler) do
+                 {:ok, %{held: 0}} = sampled -> sampled
+                 other -> {:waiting, other}
+               end
+             end)
+
     assert {:ok, %{reason: "exited"}} = row_when(ctx, "crashed", &(&1.status == "stopped"))
   end
 
