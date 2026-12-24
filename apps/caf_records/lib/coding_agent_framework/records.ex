@@ -25,7 +25,8 @@ defmodule CodingAgentFramework.Records do
   **A container's members have an order** (F-883, `RecordPlans.tla`), the one of their `contains`
   links: `link/6` and `place/5` say where a member goes, and `list/2` and `get/2` show it. It
   never contradicts a `blocks` link between two live members (`OrderKeepsBlocks`): a write that
-  would is refused.
+  would is refused. A place the operator set holds (`OperatorOrder`): no other caller moves or
+  unlinks that member, moves another across it, or gets round it by an unlink and a link.
 
   **Every write leaves a fact** (F-883) in the history: a create, a move, an edit, a link and an
   unlink, a place, an alias and a delete. A call that finds it already so writes nothing and leaves none.
@@ -170,7 +171,8 @@ defmodule CodingAgentFramework.Records do
   type: type, direction: "out" | "in"}` (the records `key` links to, or that link to it),
   `after` (the cursor a previous answer gave) and `limit` (at most #{@max_list}). The backlog's
   order: priority first (none last), then kind and number; but what a record `contains`
-  (`linked` out) comes in its own order. Answers `{:ok, %{records: rows,
+  (`linked` out) comes in its own order, each with `placed_by`: `"operator"` when the operator set
+  its place, else nil. Answers `{:ok, %{records: rows,
   count: all_that_match, cursor: next_or_nil, seen: id}}`: `seen` is the newest fact's id, read
   with the rows, so `changes/3` since it gives what came after them.
   """
@@ -196,12 +198,16 @@ defmodule CodingAgentFramework.Records do
   when that is not the end, the fact `linked` names the member it stands `before`. One already a
   member keeps its place (`place/5` moves it). Refused besides:
 
-    * `{:block_order, %{container: key, pairs: [{blocker, blocked}]}}`: the position named, or
-      every one, contradicts these links; or, for a `blocks`, the two are members of `container`
-      in the other order
+    * `{:block_order, %{container: key, pairs: [{blocker, blocked}], placed: [key]}}`: the
+      position named, or every one, contradicts these links; or, for a `blocks`, the two are
+      members of `container` in the other order. `placed` are those of them the operator placed
+    * `{:operator_placed, keys}`: a caller that is not the operator unlinked the record there, and
+      it would come back on the other side of these members, which the operator placed
     * `{:not_in, %{container: key, member: key}}`: `before` is no member
     * `{:bad, :before}`, `{:bad, :last}`, `{:bad, :opts}`: another type of link, the member itself,
       both options, or none of them
+
+  The operator's link with `before:` or `last:` is a place the operator set, as `place/5`'s.
 
       {:ok, :written} = Records.link(records, "app-main", "FEAT-1", "contains", "FEAT-3", before: "FEAT-2")
   """
@@ -217,14 +223,29 @@ defmodule CodingAgentFramework.Records do
   `{:not_a_mover, by}`, `{:no_record, key}`, `{:deleted, key}`, and `{:not_in, …}` and
   `{:block_order, …}` as `link/6`'s.
 
+  The operator's place holds, also when the member stood there already: `list/2` shows the member
+  with `placed_by: "operator"`. A main session is then refused `{:operator_placed, keys}`: `keys` is
+  that member when it would move it, else each placed member its own would cross.
+
+  `%{release: true}` gives such a place up, and the member keeps its position: `{:ok, :released}`,
+  or `{:ok, :already}` when the operator set no place there. Only the operator does: a main session
+  is refused `{:operator_placed, [key]}`, or `:operator_only` when there is nothing to release.
+
       {:ok, :placed} = Records.place(records, "app-main", "FEAT-1", "FEAT-3", %{before: "FEAT-2"})
+      {:ok, :placed} = Records.place(records, "operator", "FEAT-1", "FEAT-2", %{last: true})
+      {:refused, {:operator_placed, ["FEAT-2"]}} =
+        Records.place(records, "app-main", "FEAT-1", "FEAT-3", %{last: true})
   """
   @spec place(GenServer.server(), String.t(), String.t(), String.t(), map) ::
-          {:ok, :placed | :already} | {:refused, term} | {:unknown, term}
+          {:ok, :placed | :released | :already} | {:refused, term} | {:unknown, term}
   def place(records, by, container, member, change),
     do: call(records, {:place, by, container, member, change})
 
-  @doc "Removes a link, broken ones included: `{:ok, :removed}` or `{:ok, :gone}`."
+  @doc """
+  Removes a link, broken ones included: `{:ok, :removed}` or `{:ok, :gone}`. A live member whose
+  place the operator set is unlinked by the operator alone; anyone else is refused
+  `{:operator_placed, [key]}`.
+  """
   @spec unlink(GenServer.server(), String.t(), String.t(), String.t(), String.t()) ::
           {:ok, :removed | :gone} | {:refused, term} | {:unknown, term}
   def unlink(records, by, from, type, to), do: call(records, {:unlink, by, from, type, to})
@@ -293,7 +314,8 @@ defmodule CodingAgentFramework.Records do
     * `linked`, `unlinked`: `type`, and `other`, the key it goes to, with `other_project`. The
       fact is in the history of both ends; `key` is the one the link goes from. A `linked` with
       `before` was put before that member
-    * `placed`: `key` the member, `other` its container, and `before`, or nil for the end
+    * `placed`: `key` the member, `other` its container, and `before`, or nil for the end;
+      `released`: the same two, when the operator gave its place up
     * `edited`: `old_title` and `old_body`, whole
     * `aliased`: the alias as its `reason`; `deleted`
 
@@ -623,9 +645,16 @@ defmodule CodingAgentFramework.Records do
          {:ok, want} <- named(s, want, a, b),
          :ok <- acyclic(s, type, a, b),
          {:new, true} <- {:new, not Table.linked?(s.db, a.id, b.id, type)},
-         {:ok, before} <- room(s, type, a, b, want) do
+         {:ok, before} <- room(s, type, a, b, want),
+         :ok <- if(type == "contains", do: uncrossed(s, by, a, b, before), else: :ok) do
       :written = Table.link(s.db, a.id, b.id, type, by, s.clock.())
-      if type == "contains", do: Order.put(s.db, a.id, b.id, before)
+
+      if type == "contains" do
+        Order.put(s.db, a.id, b.id, before)
+        # A position the operator did not name is no place of theirs.
+        if want != :any and operator?(s, by), do: Order.pin(s.db, a.id, b.id, "operator")
+      end
+
       link_fact(s, by, "linked", a, type, b, before: before)
 
       if type == "proves" and a.kind == "proof" and b.kind == "feature" and
@@ -648,22 +677,11 @@ defmodule CodingAgentFramework.Records do
          {:ok, b} <- live(s, member),
          members = Order.members(s.db, a.id),
          true <- List.keymember?(members, b.id, 0) or not_in(a, b),
-         {:ok, want} <- named(s, want, a, b),
-         {:ok, before} <- room(s, "contains", a, b, want) do
-      # Its place now is before the next one, a deleted one too, as `room/5` answers a place.
-      case Enum.drop_while(members, &(elem(&1, 0) != b.id)) do
-        [_] when before == nil ->
-          {{:ok, :already}, []}
-
-        [_, {^before, _} | _] ->
-          {{:ok, :already}, []}
-
-        _ ->
-          Order.put(s.db, a.id, b.id, before)
-          other = [other: a.id, other_project: a.project, before: before]
-          fact(s, b, by, "placed", nil, [{:reason, change[:reason]} | other])
-          {{:ok, :placed}, [a.id, b.id]}
-      end
+         pinned = b.id in Order.pins(s.db, a.id),
+         true <- operator?(s, by) or not pinned or {:refused, {:operator_placed, [b.key]}} do
+      if want == :release,
+        do: release(s, by, a, b, pinned, change[:reason]),
+        else: put_member(s, by, a, b, members, pinned, want, change[:reason])
     end
     |> written()
   end
@@ -671,9 +689,11 @@ defmodule CodingAgentFramework.Records do
   defp write(s, {:unlink, by, from, type, to}) do
     with true <- type in @types or {:refused, {:bad, :type}},
          {:ok, a, _} <- find(s, from),
-         {:ok, b, _} <- find(s, to) do
+         {:ok, b, _} <- find(s, to),
+         :ok <- if(type == "contains", do: leaves(s, by, a, b), else: :ok) do
       case Table.unlink(s.db, a.id, b.id, type) do
         :removed ->
+          if type == "contains", do: Order.tidy(s.db, a.id)
           link_fact(s, by, "unlinked", a, type, b)
           {{:ok, :removed}, [a.id, b.id]}
 
@@ -760,6 +780,8 @@ defmodule CodingAgentFramework.Records do
          {:ok, r} <- live(s, key) do
       now = s.clock.()
       Table.update(s.db, r.id, deleted_at: now, updated_at: now)
+      # Deleted, it pins nothing.
+      for container <- Order.pinned_in(s.db, r.id), do: Order.tidy(s.db, container)
       fact(s, r, by, "deleted", nil, reason: reason)
       {{:ok, view(s, Table.row(s.db, r.id))}, [r.id]}
     end
@@ -1137,10 +1159,16 @@ defmodule CodingAgentFramework.Records do
 
   defp link_want(_type, _opts), do: {:refused, {:bad, :opts}}
 
-  defp place_want(%{before: _, last: _}), do: {:refused, {:bad, :change}}
-  defp place_want(%{before: key}) when is_binary(key), do: {:ok, {:before, key}}
-  defp place_want(%{before: _}), do: {:refused, {:bad, :before}}
-  defp place_want(%{last: true}), do: {:ok, :last}
+  defp place_want(change) when is_map(change) do
+    case Map.to_list(Map.take(change, [:before, :last, :release])) do
+      [before: key] when is_binary(key) -> {:ok, {:before, key}}
+      [before: _] -> {:refused, {:bad, :before}}
+      [last: true] -> {:ok, :last}
+      [release: true] -> {:ok, :release}
+      _ -> {:refused, {:bad, :change}}
+    end
+  end
+
   defp place_want(_change), do: {:refused, {:bad, :change}}
 
   # The member a call names to stand before: live, in `a`, and not `b` itself.
@@ -1154,6 +1182,75 @@ defmodule CodingAgentFramework.Records do
   defp named(_s, want, _a, _b), do: {:ok, want}
 
   defp not_in(a, b), do: {:refused, {:not_in, %{container: a.key, member: b.key}}}
+
+  defp put_member(s, by, a, b, members, pinned, want, reason) do
+    with {:ok, want} <- named(s, want, a, b),
+         {:ok, before} <- room(s, "contains", a, b, want),
+         :ok <- uncrossed(s, by, a, b, before) do
+      # Its place now is before the next one, a deleted one too, as `room/5` answers a place.
+      stands =
+        case Enum.drop_while(members, &(elem(&1, 0) != b.id)) do
+          [_] -> before == nil
+          [_, {next, _} | _] -> before == next
+        end
+
+      # The operator's place is written also where the member stands: it holds from then on.
+      pin = operator?(s, by) and not pinned
+
+      if stands and not pin do
+        {{:ok, :already}, []}
+      else
+        if not stands, do: Order.put(s.db, a.id, b.id, before)
+        if pin, do: Order.pin(s.db, a.id, b.id, "operator")
+        place_fact(s, by, "placed", a, b, before: before, reason: reason)
+        {{:ok, :placed}, [a.id, b.id]}
+      end
+    end
+  end
+
+  defp release(s, by, a, b, pinned, reason) do
+    cond do
+      not operator?(s, by) ->
+        {:refused, :operator_only}
+
+      not pinned ->
+        {{:ok, :already}, []}
+
+      true ->
+        Order.pin(s.db, a.id, b.id, nil)
+        Order.tidy(s.db, a.id)
+        place_fact(s, by, "released", a, b, reason: reason)
+        {{:ok, :released}, [a.id, b.id]}
+    end
+  end
+
+  # A place's one fact: of the member, naming its container.
+  defp place_fact(s, by, fact, a, b, more),
+    do: fact(s, b, by, fact, nil, [other: a.id, other_project: a.project] ++ more)
+
+  defp operator?(s, by), do: mover(s, by) == "operator"
+
+  # Whether `b` gets before `before` in `a` past no member the operator placed (`RecordPlans.tla`'s
+  # Crosses), unless the operator moves it. A record that never was in `a` crosses none.
+  defp uncrossed(s, by, a, b, before) do
+    with false <- operator?(s, by),
+         [_ | _] = ids <- Order.crossed(s.db, a.id, b.id, before) do
+      keys = keys(s, ids)
+      {:refused, {:operator_placed, Enum.map(ids, &keys[&1])}}
+    else
+      _ -> :ok
+    end
+  end
+
+  # Whether `by` may unlink member `b` of `a`; its slot is kept when it is not the operator's
+  # unlink. A deleted member or container holds no place.
+  defp leaves(s, by, a, b) do
+    cond do
+      operator?(s, by) or a.deleted_at != nil or b.deleted_at != nil -> :ok
+      b.id in Order.pins(s.db, a.id) -> {:refused, {:operator_placed, [b.key]}}
+      true -> Order.leave(s.db, a.id, b.id)
+    end
+  end
 
   # Whether the order holds this link (`RecordPlans.tla`'s OrderKeepsBlocks), read in the write's
   # transaction: for a `contains`, the member `b` then stands before, or nil; for a `blocks`, no
@@ -1175,9 +1272,12 @@ defmodule CodingAgentFramework.Records do
   defp room(_s, _type, _a, _b, _want), do: {:ok, nil}
 
   defp block_order(s, container, pairs) do
-    keys = keys(s, [container | Enum.flat_map(pairs, &Tuple.to_list/1)])
+    ids = pairs |> Enum.flat_map(&Tuple.to_list/1) |> Enum.uniq()
+    pins = Order.pins(s.db, container)
+    keys = keys(s, [container | ids])
+    placed = for id <- ids, id in pins, do: keys[id]
     pairs = Enum.map(pairs, fn {a, b} -> {keys[a], keys[b]} end)
-    {:refused, {:block_order, %{container: keys[container], pairs: pairs}}}
+    {:refused, {:block_order, %{container: keys[container], pairs: pairs, placed: placed}}}
   end
 
   # A `contains` or a `blocks` from `a` to `b` closes a cycle when `a` is `b` or `b` reaches
@@ -1226,11 +1326,20 @@ defmodule CodingAgentFramework.Records do
           args
         )
 
+      container = if text, do: nil, else: container(s, filter[:linked])
+
+      place =
+        if container,
+          do:
+            "(SELECT place FROM record_links WHERE from_id = #{container} AND " <>
+              "to_id = records.id AND type = 'contains'), "
+
       order =
-        " ORDER BY #{if text, do: "", else: placed(s, filter[:linked])}priority IS NULL, " <>
-          "priority, kind, number LIMIT #{limit} OFFSET #{offset}"
+        " ORDER BY #{place}priority IS NULL, priority, kind, number " <>
+          "LIMIT #{limit} OFFSET #{offset}"
 
       rows = Enum.map(Table.rows(s.db, where <> order, args), &view(s, &1))
+      rows = if container, do: placed_by(rows, Order.pins(s.db, container)), else: rows
       rows = if text, do: Enum.map(rows, &Map.put(&1, :match, match(&1.body, text))), else: rows
       cursor = if offset + length(rows) < count, do: offset + length(rows)
       seen = Table.newest_fact(s.db)
@@ -1238,17 +1347,19 @@ defmodule CodingAgentFramework.Records do
     end
   end
 
-  # What a record contains is listed in its order; `where/3` has checked the filter.
-  defp placed(s, %{key: key, type: "contains"} = l) do
+  # The record whose members a list shows, in their order; `where/3` has checked the filter.
+  defp container(s, %{key: key, type: "contains"} = l) do
     with "out" <- Map.get(l, :direction, "out"), {:ok, r, _} <- find(s, key) do
-      "(SELECT place FROM record_links WHERE from_id = #{r.id} AND to_id = records.id " <>
-        "AND type = 'contains'), "
+      r.id
     else
-      _ -> ""
+      _ -> nil
     end
   end
 
-  defp placed(_s, _linked), do: ""
+  defp container(_s, _linked), do: nil
+
+  defp placed_by(rows, pins),
+    do: Enum.map(rows, &Map.put(&1, :placed_by, if(&1.id in pins, do: "operator")))
 
   defp where(s, filter, text) do
     conds = [{"deleted_at IS NULL", []}]
