@@ -421,7 +421,7 @@ defmodule CodingAgentFramework do
   the bytes read cross. The agent's row names its host, account, working directory and session.
 
   Answers `{:ok, %{entries: entries, next: cursor, older: cursor, queued: queued, reset:
-  reset}}`. A read with no cursor answers the newest entries; `next` is an opaque cursor to
+  reset, file: file}}`. A read with no cursor answers the newest entries; `next` is an opaque cursor to
   pass as `from:` to read only what came since, and `older` one to pass as `before:` to read
   the entries before these, nil at the transcript's start (`Transcripts.conversation/3` says
   how each reads). `reset` is nil, or why the read began the transcript again from its end
@@ -447,6 +447,17 @@ defmodule CodingAgentFramework do
   merged with the session's own entries by time, at most `limit` of them a page
   (`Transcripts.AppPages` says how the cursors page them with no gap or repeat).
 
+  `file` tells a conversation with no transcript yet from an empty page (F-861): true when the
+  transcript was read, false when there is none, nil for a `before:` read. Claude Code writes
+  the file with its first line, so an agent that just started, or whose session is not known
+  yet, has none, and what waits for it is still answered: `%{entries: widgets, next: cursor,
+  older: older, queued: queued, reset: reset, file: false}`, the entries the app's widgets
+  only, `older` nil unless more than `limit` of them are left. That `next`, passed as `from:`,
+  answers the same until the file is there, then every entry from its start, `limit` a call.
+  A file that was read and is gone is `{:refused, :no_file}` for the cursors that read it. A
+  read with no cursor cannot know that it was there, and answers `file: false`. While a resume
+  waits for its session's id, the conversation is the one it resumes.
+
   The agent's row and the queued rows are one read-only read of the store, at one instant. A
   reader of the store's WAL file never waits for the tree's writers, and a statement that meets
   a lock waits at most `Store.busy_bound/0`; then the read answers `{:refused, {:sqlite,
@@ -462,8 +473,7 @@ defmodule CodingAgentFramework do
   `widget_problems: [{:version, why}]` and no widgets.
 
   `{:refused, :no_instance}`; `{:refused, :unknown_agent}` for a name with no agent row;
-  `{:refused, {:no_session, status}}` before its session is known; `{:refused, :no_file}`;
-  `{:refused, {:bad, key}}`; `{:unknown, {:host, reason}}` when the host's shell fails, or
+  `{:refused, :no_file}` for a cursor whose file is gone; `{:refused, {:bad, key}}`; `{:unknown, {:host, reason}}` when the host's shell fails, or
   `{:no_reader, host}` for a host the tree reads no transcript on; or the store's refusal.
 
       {:ok, %{entries: [%{kind: "prompt", message: uuid} | _], next: next, older: older}} =
@@ -477,17 +487,27 @@ defmodule CodingAgentFramework do
   def conversation(instance, agent, opts \\ []) when is_binary(agent) do
     with {:ok, c} <- config(instance),
          {:ok, row, queued} <- conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
-         {:ok, path} <- transcript_path(c, row),
+         {:ok, path} <- conversation_path(c, row),
          {:ok, reader} <- transcript_reader(instance, c, row.host),
          app = &AppWidgets.read(Config.path(c, "caf.db"), agent, &1),
          {:ok, read} <-
            Transcripts.conversation(
              reader,
              path,
-             [app_widgets: app] ++ opts ++ widget_opts(c, row, opts)
+             [app_widgets: app, no_file: :empty] ++ opts ++ widget_opts(c, row, opts)
            ) do
       {queue, read} = Map.pop(read, :queue)
       {:ok, Map.put(read, :queued, queue && queued ++ queue)}
+    end
+  end
+
+  # The transcript a conversation is read from (F-861): `""`, which is no file, while the session
+  # is not known. A resume's row has no session until Claude Code names it, but it names the one
+  # it resumes: read as unknown, a page would lose its entries for the length of each resume.
+  defp conversation_path(c, row) do
+    case transcript_path(c, %{row | session_id: row.session_id || row.resume}) do
+      {:refused, {:no_session, _status}} -> {:ok, ""}
+      other -> other
     end
   end
 

@@ -7105,6 +7105,19 @@ the name that leads the row's stored `attempt` (`"wait_bound"` for a row no wait
 within the bound, `"no_waiter"`), and nil when none was recorded. It is a read of the same
 snapshot as the agent's row and changes nothing about delivery, so no spec models it.
 
+**Built** (F-861): a conversation with no transcript file yet is an answer. Claude Code writes
+the file with its first line, and until F-861 `conversation/3` answered `{:refused, :no_file}`
+then and lost the rows it had read, so a message just sent seemed gone. It now answers its usual
+shape with `file: false`: the waiting rows in `queued`, the app's widgets as entries, and a
+`next` that is the ordinary `from:` cursor at the file's start, so the reads from it answer
+every entry once the file is there. `file` is true when the transcript was read, and nil for a
+`before:` read. An agent whose session is not known yet is answered the same, its cursor going
+on in the session's file once it is named; while a resume waits for that name, the read is of
+the session it resumes. A cursor that read lines of a file now gone is still refused
+`:no_file`. `Transcripts.conversation/3` answers so only with `no_file: :empty`, which
+`conversation/3` passes; without it, it refuses `:no_file` as before. The read is stateless and
+its cursor form is the one before, so no spec models it.
+
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
 session, text and time, and its mark: the feature it is filed to, or `no_request` with a
 reason) and `record_places` (how far the reader has read each source; a first start reads from

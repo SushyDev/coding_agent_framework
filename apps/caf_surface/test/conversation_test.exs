@@ -53,7 +53,9 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
 
     config_dir = Path.join([ctx.home, "accounts", "work", "claude"])
     {:ok, path} = Transcripts.path(config_dir, cwd, "s-1")
-    assert {:refused, :no_file} = CodingAgentFramework.conversation(instance, "app-main")
+
+    assert {:ok, %{entries: [], file: false}} =
+             CodingAgentFramework.conversation(instance, "app-main")
 
     File.mkdir_p!(Path.dirname(path))
 
@@ -278,5 +280,150 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
     {:ok, mailbox} = Mailbox.Table.open(db_path)
     assert [] = Mailbox.Table.rows(mailbox)
     assert File.read!(path) == bytes
+  end
+
+  # F-861: Claude Code writes the transcript with its first line, so a page that opens before it
+  # must still show what a person just sent.
+  describe "with no transcript file yet" do
+    setup ctx do
+      start_supervised!({CodingAgentFramework, ctx.config})
+      db_path = Path.join(ctx.home, "caf.db")
+      cwd = Path.join(ctx.dir, "work")
+      {:ok, sessions} = Table.open(db_path)
+      {:ok, mailbox} = Mailbox.Table.open(db_path)
+      fields = %{account: "work", session_id: "s-1", cwd: cwd, project: nil, meta: nil}
+      row = Table.imported(sessions, "ws", "app-main", fields)
+
+      {:ok, path} =
+        Transcripts.path(Path.join([ctx.home, "accounts", "work", "claude"]), cwd, "s-1")
+
+      File.mkdir_p!(Path.dirname(path))
+      %{sessions: sessions, row: row, mailbox: mailbox, path: path}
+    end
+
+    defp read(ctx, opts \\ []),
+      do: CodingAgentFramework.conversation(ctx.config.instance, "app-main", opts)
+
+    defp send_row(ctx, uuid) do
+      row = %{from: "operator", to: "app-main", text: "Go.", uuid: uuid, kind: "msg"}
+      Mailbox.Table.store(ctx.mailbox, row)
+    end
+
+    defp prompt(uuid, text), do: line(%{type: "user", uuid: uuid, message: %{content: text}})
+
+    defp post(ctx, ref) do
+      widget = %{at: 1_795_597_201_500, kind: "show.run_ended", data: %{}, ref: ref}
+      {:ok, :posted} = CodingAgentFramework.post_widget(ctx.config.instance, "app-main", widget)
+    end
+
+    test "a waiting row shows, and once delivered it is one entry and waits no more", ctx do
+      id = send_row(ctx, "row-1")
+
+      assert {:ok, %{queued: [%{uuid: "row-1", status: "queued"}], next: next} = first} =
+               read(ctx)
+
+      assert %{entries: [], older: nil, reset: nil, file: false} = first
+
+      assert {:ok, %{queued: [%{uuid: "row-1"}], entries: [], reset: nil, file: false} = again} =
+               read(ctx, from: next)
+
+      File.write!(ctx.path, prompt("u1", "Go.\n\n[delivery row-1]"))
+      Mailbox.Table.update(ctx.mailbox, id, status: "delivered")
+
+      assert {:ok, %{entries: [%{kind: "prompt", message: "row-1"}], queued: []} = read} =
+               read(ctx, from: again.next)
+
+      assert %{reset: nil, file: true} = read
+      assert {:ok, %{entries: [], queued: [], file: true}} = read(ctx, from: read.next)
+    end
+
+    test "the first read's cursor reads every line and widget once, from the file's start", ctx do
+      post(ctx, "before")
+      assert {:ok, %{entries: [%{widget: %{ref: "before"}}], next: next}} = read(ctx)
+
+      post(ctx, "after")
+      File.write!(ctx.path, for(n <- 1..5, do: prompt("u#{n}", "Line #{n}.")))
+
+      {entries, _next} =
+        Enum.flat_map_reduce(1..4, next, fn _, from ->
+          assert {:ok, %{entries: entries, next: next, reset: nil}} =
+                   read(ctx, from: from, limit: 2)
+
+          {entries, next}
+        end)
+
+      assert ~w(u1 u2 u3 u4 u5) = for(%{kind: "prompt", uuid: uuid} <- entries, do: uuid)
+      assert ["after"] = for(%{kind: "widget", widget: w} <- entries, do: w.ref)
+    end
+
+    test "more widgets than a page are read back with no file", ctx do
+      for ref <- ~w(w1 w2 w3), do: post(ctx, ref)
+
+      assert {:ok, %{entries: newest, older: older, file: false}} = read(ctx, limit: 2)
+      assert {:ok, %{entries: oldest, older: nil} = back} = read(ctx, before: older, limit: 2)
+      assert %{next: nil, queued: nil, file: nil} = back
+      assert ~w(w1 w2 w3) = for(%{widget: w} <- oldest ++ newest, do: w.ref)
+    end
+
+    test "a file removed after it was read is refused to the cursors that read it", ctx do
+      File.write!(ctx.path, [prompt("u1", "One."), prompt("u2", "Two.")])
+      assert {:ok, %{next: next, older: older, file: true}} = read(ctx, limit: 1)
+      File.rm!(ctx.path)
+
+      assert {:refused, :no_file} = read(ctx, from: next)
+      assert {:refused, :no_file} = read(ctx, before: older)
+      assert {:ok, %{entries: [], file: false}} = read(ctx)
+    end
+
+    test "every other refusal and unknown stays one", ctx do
+      send_row(ctx, "row-1")
+
+      assert {:refused, :unknown_agent} =
+               CodingAgentFramework.conversation(ctx.config.instance, "app-nobody")
+
+      assert {:refused, {:bad, :from}} = read(ctx, from: "nope")
+      assert {:refused, {:bad, :before}} = read(ctx, before: "nope")
+      assert {:refused, {:bad, :limit}} = read(ctx, limit: 0)
+      assert {:unknown, {:timeout, 0}} = read(ctx, timeout: 0)
+
+      # The host's shell fails on a file it cannot read.
+      File.write!(ctx.path, prompt("u1", "One."))
+      File.chmod!(ctx.path, 0o000)
+      assert {:unknown, {:host, {:sh, 1, _}}} = read(ctx)
+    end
+
+    test "a session not known yet is read the same, and its cursor goes on in its file", ctx do
+      send_row(ctx, "row-1")
+      Table.update(ctx.sessions, ctx.row, session_id: nil)
+      File.write!(ctx.path, for(n <- 1..3, do: prompt("u#{n}", "Line #{n}.")))
+
+      assert {:ok, %{entries: [], queued: [%{uuid: "row-1"}], file: false, next: next}} =
+               read(ctx)
+
+      Table.update(ctx.sessions, ctx.row, session_id: "s-1")
+
+      assert {:ok, %{entries: entries, reset: nil, file: true}} = read(ctx, from: next)
+      assert ~w(u1 u2 u3) = Enum.map(entries, & &1.uuid)
+    end
+
+    test "a resume whose session is not named yet reads the one it resumes", ctx do
+      File.write!(ctx.path, prompt("u1", "One."))
+      assert {:ok, %{next: next}} = read(ctx)
+      Table.update(ctx.sessions, ctx.row, session_id: nil, resume: "s-1")
+
+      assert {:ok, %{entries: [], reset: nil, file: true}} = read(ctx, from: next)
+    end
+
+    test "a cursor of the session before begins again in the new one, once", ctx do
+      File.write!(ctx.path, prompt("u1", "One."))
+      assert {:ok, %{next: next}} = read(ctx)
+      Table.update(ctx.sessions, ctx.row, session_id: "s-2")
+
+      assert {:ok, %{entries: [], reset: :new_file, file: false, next: next}} =
+               read(ctx, from: next)
+
+      File.write!(Path.join(Path.dirname(ctx.path), "s-2.jsonl"), prompt("u2", "Two."))
+      assert {:ok, %{entries: [%{uuid: "u2"}], reset: nil}} = read(ctx, from: next)
+    end
   end
 end
