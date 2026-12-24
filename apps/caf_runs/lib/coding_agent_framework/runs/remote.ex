@@ -113,9 +113,11 @@ defmodule CodingAgentFramework.Runs.Remote do
   write bound, `closed` for a wrapper gone), or `host_away`.
 
   **A followed run's cancel** (F-562, `RunFollow.tla`'s `Cancel`). A Ctrl-C reads the same as
-  a cut here, so the wrapper traps it and asks `cancel=run-<id>` (`Runs.Plug`). A stream that
-  still runs is sent `{:caf_runs_cancel, from, ref}`: its process ends and its job is
-  canceled, as for a wrapper gone, and it answers `{:caf_runs_canceled, ref}`.
+  a cut here, so the wrapper traps it and asks `cancel=run-<id>` (`Runs.Plug`). Once the run's
+  row holds the cancel, `Runs.Follow` sends a stream that still runs `{:caf_runs_cancel, from,
+  ref}`: its process ends and its job is canceled, as for a wrapper gone, and it answers
+  `{:caf_runs_canceled, ref}`. Its last line is `follow`, for a wrapper that still reads it
+  because the run's owner asked the cancel (F-879). A run whose row holds a cancel sends no job.
 
   **Its forwards** (F-334). The job's `forwards:` are the matched entry's of the app's list
   (`Runs.forwards/2`, which the plug reads), never a field of the wrapper's: sockets of this
@@ -256,11 +258,18 @@ defmodule CodingAgentFramework.Runs.Remote do
       conn =
         case next(st) do
           {:ok, n} ->
-            :ok = register(st, ask)
-            st = begin(st, ask, n, opts)
-            conn = loop(st, opts)
-            leave(st)
-            conn
+            case register(st, ask, opts) do
+              {:ok, st} ->
+                st = begin(st, ask, n, opts)
+                conn = loop(st, opts)
+                leave(st)
+                conn
+
+              # The row is another wrapper's: this one never attached to it.
+              {:refused, why} ->
+                unfollow(st)
+                last(conn, "refused #{Runs.Plug.word(why)} -")
+            end
 
           {:end, line} ->
             leave(st)
@@ -386,12 +395,18 @@ defmodule CodingAgentFramework.Runs.Remote do
     tell = fn what -> send(me, {:caf_runs_job, id, what}) end
     run_opts = [tell: tell] ++ run_opts ++ opts.sync ++ st.job.opts
     spec = %{where: where, worktree: worktree, argv: argv, opts: run_opts}
-    if st.follow, do: Follow.job(st.follow, st.run, id, spec)
+    kept = if st.follow, do: Follow.job(st.follow, st.run, id, spec)
 
     # Linked, so a crash of either ends both; every other end of this request ends it too.
     pid =
       spawn_link(fn ->
-        send(me, {:remote, id, Jobs.run(st.jobs, id, where, worktree, argv, run_opts)})
+        # F-879, `KeptCancel.tla`'s `NoStartOnceKept`: a canceled run's job is never sent.
+        answer =
+          if kept == {:refused, :canceled},
+            do: kept,
+            else: Jobs.run(st.jobs, id, where, worktree, argv, run_opts)
+
+        send(me, {:remote, id, answer})
       end)
 
     st = Map.merge(st, %{sending: false, queued: nil, row: nil})
@@ -435,6 +450,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp untold do
     receive do
       {:caf_runs_job, _id, _what} -> untold()
+      # Sent before the detach, to a stream that had ended by itself.
+      {:caf_runs_cancel, _from, _ref} -> untold()
     after
       0 -> :ok
     end
@@ -469,11 +486,12 @@ defmodule CodingAgentFramework.Runs.Remote do
         send(from, {:caf_runs_stopped, ref})
         conn
 
-      # F-562: the wrapper asked its run's cancel (`Runs.Plug`): it is gone, so its job is too.
+      # F-562: the run's row holds its cancel. Its wrapper is gone, or, when the owner asked it
+      # (F-879), still reads: told `follow`, it ends as the row does.
       {:caf_runs_cancel, from, ref} ->
         stop(st)
         send(from, {:caf_runs_canceled, ref})
-        st.conn
+        last(st.conn, "follow")
     after
       opts.poll ->
         case tick(st, opts) do
@@ -602,6 +620,10 @@ defmodule CodingAgentFramework.Runs.Remote do
     pool = st.pool
 
     case answer do
+      # F-879: the run's row holds its cancel, so no job was sent.
+      {:refused, :canceled} ->
+        done(st, "ended unknown canceled")
+
       # F-619, `Pool.tla`'s `GrantWs`: the pool granted the workstation, under the wrapper's own
       # holder. Nothing was sent; the wrapper runs the command here, as a local run.
       {:ok, %{local: lease}} when pool != nil ->
@@ -1069,21 +1091,42 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   # The run's row is written before anything is sent, and this request follows it while it
-  # streams (`RunFollow.tla`'s `Ask`).
-  defp register(%{follow: nil}, _ask), do: :ok
+  # streams (`RunFollow.tla`'s `Ask`). The run's owner is read here, before its row and its job
+  # (F-879, `RunOwner.tla`'s `Store`), and each job of the run carries it.
+  defp register(%{follow: nil} = st, ask, opts), do: {:ok, owned(st, owner(opts, ask.holder))}
 
-  defp register(st, ask) do
+  defp register(st, ask, opts) do
+    owner = owner(opts, ask.holder)
     run = %{id: st.run, agent: ask.agent, key: ask[:history], class: ask.class}
     run = Map.merge(run, %{command: ask.command, first: ask[:first], wait: ask[:total]})
+    run = Map.merge(run, %{caller: ask.holder, owner: owner})
 
-    with {:ok, _row} <- Follow.ask(st.follow, run),
+    with {:ok, row} <- Follow.ask(st.follow, run),
          :ok <- Follow.attach(st.follow, st.run, self()) do
-      :ok
+      {:ok, owned(st, row.owner)}
     else
+      {:refused, why} -> {:refused, why}
       # A follow that does not answer leaves the run to this stream alone, as with none.
-      _ -> :ok
+      _ -> {:ok, owned(st, owner)}
     end
   end
+
+  # The agent, `-` for a wrapper in no agent's scope, or `?` for one not read (`Runs.Table`).
+  defp owner(opts, caller) do
+    case Map.get(opts, :owner) do
+      nil ->
+        "-"
+
+      find ->
+        case find.(caller) do
+          {:ok, agent} -> agent
+          {:refused, _why} -> "-"
+          {:unknown, _why} -> "?"
+        end
+    end
+  end
+
+  defp owned(st, owner), do: %{st | job: %{st.job | opts: [owner: owner] ++ st.job.opts}}
 
   # A run with a job sent and no end yet: its wrapper follows its row (F-456).
   defp exists(%{follow: nil}), do: "ended unknown job_exists"

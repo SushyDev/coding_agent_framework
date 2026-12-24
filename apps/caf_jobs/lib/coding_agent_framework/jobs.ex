@@ -344,7 +344,8 @@ defmodule CodingAgentFramework.Jobs do
   job is a grant of, a non-empty string, when its caller grants a run again as a new job ("A
   run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
   :run}}` before any row. `:caller` (F-759): who asked for the job, a string kept on its row as
-  `caller`, such as a wrapper's pid and start time. `:tell` (F-874): a function of one term,
+  `caller`, such as a wrapper's pid and start time. `:owner` (F-879): the agent proven to own the
+  run, a string kept on its row as `owner`, which `Own.prove/3` reads. `:tell` (F-874): a function of one term,
   called in the caller's process: `{:queued, queued}` with the `Scheduler`'s answer once the
   lease request was read and waits, and `:sending` right before the first act that may start the
   job. An unknown answer with no `:sending` told before it sent nothing and never will. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
@@ -460,6 +461,7 @@ defmodule CodingAgentFramework.Jobs do
          caller = Keyword.get(opts, :caller),
          row = row(id, where, worktree, argv, ctx),
          row = Map.merge(row, %{history: history, run: run, caller: caller}),
+         row = Map.put(row, :owner, Keyword.get(opts, :owner)),
          # A pool job's copy is known only once the grant names its host: checked there.
          :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),

@@ -157,7 +157,11 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     follow = fn ->
       {Runs.Follow,
-       [dir: Path.join(c.dir, "follow"), jobs: follow_jobs(c, find.(:jobs))] ++ c.follow}
+       [
+         dir: Path.join(c.dir, "follow"),
+         jobs: follow_jobs(c, find.(:jobs)),
+         cancels: Runs.cancels(c.runs)
+       ] ++ c.follow}
     end
 
     children = [
@@ -524,6 +528,108 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     jobs = part(c.tab, :jobs)
     assert {:ok, %{cancel: "asked"}} = job_state(jobs, "run-toolu_f13", "canceled")
     refute File.exists?(gate <> ".after")
+  end
+
+  # F-879, `KeptCancel.tla`: the ask meets a framework that is down, and the wrapper's mark is
+  # taken at the next start.
+  test "an INT while the framework is down cancels the job at its next start", c do
+    port = first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f14.err")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo after > '#{gate}.after')
+
+    {run, group} = grouped(c, "toolu_f14", command, err)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f14"), scaled(10_000))
+    :ok = stop_supervised(:tree)
+    text = started("toolu_f14") <> following("toolu_f14")
+    {:ok, _} = read_when(err, text, scaled(10_000))
+
+    signal(group, "-INT")
+    assert {:ok, %{status: 130}} = Task.await(run, scaled(30_000))
+    assert File.read!(err) == text <> "caf-run: interrupted; unknown no_answer\n"
+    assert [_mark] = File.ls!(Runs.cancels(c.runs))
+
+    tree(c, port)
+    line = "ended unknown canceled"
+    assert_receive {:told, %{run: "run-toolu_f14", line: ^line}}, scaled(30_000)
+    assert {:ok, %{state: "canceled"}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f14")
+    assert File.ls!(Runs.cancels(c.runs)) == []
+    refute File.exists?(gate <> ".after")
+  end
+
+  # F-879: a wrapper that vanished asked no cancel. The run goes on, and its owner ends it.
+  test "a KILL of the wrapper alone cancels nothing, and the run's owner then ends it", c do
+    test = self()
+
+    owner = fn caller ->
+      send(test, {:owner_of, caller})
+      {:ok, "app-fix"}
+    end
+
+    c = Map.put(c, :plug, owner: owner)
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f15.err")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo after > '#{gate}.after')
+
+    {run, group} = grouped(c, "toolu_f15", command, err)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f15"), scaled(10_000))
+    {follow, jobs} = {part(c.tab, :follow), part(c.tab, :jobs)}
+    {:ok, [stream]} = ThousandIsland.connection_pids(part(c.tab, :listener))
+    watch = Process.monitor(stream)
+
+    signal(group, "-KILL")
+    assert {:ok, %{status: 137}} = Task.await(run, scaled(30_000))
+    assert_receive {:DOWN, ^watch, :process, _, _}, scaled(10_000)
+    assert File.ls!(Runs.cancels(c.runs)) == []
+    assert {:ok, %{state: "running", cancel: nil}} = Jobs.row(jobs, "run-toolu_f15")
+
+    # The wrapper's own process is what the owner is read by, and the copy's name is another.
+    assert_received {:owner_of, caller}
+    row = Runs.Follow.row(follow, "run-toolu_f15")
+    assert {:ok, %{owner: "app-fix", agent: "fix-1", caller: ^caller, cancel: nil}} = row
+    assert {:ok, %{owner: "app-fix", name: "fix-1"}} = Jobs.row(jobs, "run-toolu_f15")
+
+    assert {:ok, :kept, _} = Runs.Follow.cancel(follow, "run-toolu_f15", :owner)
+    line = "ended unknown canceled"
+    assert_receive {:told, %{run: "run-toolu_f15", line: ^line}}, scaled(30_000)
+    assert {:ok, %{state: "canceled"}} = Jobs.row(jobs, "run-toolu_f15")
+    refute File.exists?(gate <> ".after")
+  end
+
+  test "an owner's cancel of a run whose wrapper still reads ends that wrapper too", c do
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f16.err")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo after > '#{gate}.after')
+
+    run = Task.async(fn -> wrapped(c, "toolu_f16", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_f16"), scaled(10_000))
+    assert {:ok, :kept, _} = Runs.Follow.cancel(part(c.tab, :follow), "run-toolu_f16", :owner)
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(60_000))
+
+    assert File.read!(err) ==
+             started("toolu_f16") <>
+               following("toolu_f16") <>
+               "caf-run: the run on box has no end (canceled); its job may still run there\n" <>
+               "caf-run: fetch not_fetched\n"
+
+    refute File.exists?(gate <> ".after")
+  end
+
+  defp signal(group, name) do
+    {:ok, pgid} = await(fn -> whole_line(group) end)
+    args = [name, "--", "-" <> pgid]
+    {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), args, timeout: 5_000)
   end
 
   defp whole_line(path) do

@@ -187,9 +187,10 @@ defmodule CodingAgentFramework.MCP do
   - `kill_own(pid | run_id, signal)` (F-697): exactly one target (`{:bad, :target}` else) and
     `signal` `term`, the default, or `kill` (`{:bad, :signal}` else). The checker's `prove/3`
     (`CodingAgentFramework.Own`) proves the target the caller's, or refuses it (`:not_own`,
-    `:self`, `:unsupported`, …) with nothing sent; then an act `kill_own` in `Acts`, its
+    `:no_owner`, `:self`, `:unsupported`, …) with nothing sent; then an act `kill_own` in `Acts`, its
     detail the proof and the signal, and `signal/3`, whose answer settles it and is the
-    tool's: `%{pid, signal, sent, gone}`, or a run's `%{run, ended}`. Refused `:no_own`
+    tool's: `%{pid, signal, sent, gone}`, or a run's `%{run, ended}`, with `kept: true` once
+    the run's row holds its cancel (F-879). Refused `:no_own`
     without `own:`.
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
@@ -848,8 +849,9 @@ defmodule CodingAgentFramework.MCP do
       description:
         "Stops one process of your own: a stray test run, dev server or browser you started. " <>
           "Give `pid` (a process in your own scope, read with its start time, so a reused pid " <>
-          "is never taken) or `run_id` (a run or job you started; its jobs are canceled). " <>
-          "Refused not_own for anything else, and self for your own Claude, its wrappers and " <>
+          "is never taken) or `run_id` (a run or job you started; its jobs are canceled, also " <>
+          "when its caf-run is gone). Refused not_own for anything else, no_owner for a run " <>
+          "whose caf-run was in no agent's scope, and self for your own Claude, its wrappers and " <>
           "hooks. `signal` is term (the default) or kill; it is never raised for you. The " <>
           "answer says whether the process is gone. A service is stopped with service_stop.",
       inputSchema: %{
