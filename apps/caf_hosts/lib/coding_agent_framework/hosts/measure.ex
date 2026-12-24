@@ -12,7 +12,8 @@ defmodule CodingAgentFramework.Hosts.Measure do
       `<proc>/loadavg`, the memory and the free memory from `<proc>/meminfo`'s `MemTotal` and
       `MemAvailable`, the pressure from `<proc>/pressure/{cpu,memory}`'s `some avg60`, and
       the room of each cgroup above the shell's own (`<proc>/self/cgroup`, under the cgroup
-      root) that caps its memory, `memory.max` less `memory.current` (F-370);
+      root) that caps its memory: `memory.max` less what it uses, `memory.current` without
+      `memory.stat`'s `inactive_file` (F-370, F-875);
     * **macOS**: `sysctl -n` of `hw.ncpu`, `hw.memsize`, `vm.loadavg`, `kern.memorystatus_level`
       (the share of memory free, in percent) and `kern.memorystatus_vm_pressure_level` (1
       normal, 2 warn, 4 critical);
@@ -20,6 +21,9 @@ defmodule CodingAgentFramework.Hosts.Measure do
 
   **Free memory** on Linux is the lesser of `MemAvailable` and each such cgroup's room: the
   `caf` user's slice may cap what its jobs get below what the host has free (F-368's new-2).
+  A cgroup's `memory.current` counts the file cache its jobs left behind. The kernel drops the
+  inactive part of it when the cgroup nears its cap, as `MemAvailable` assumes for the host, so
+  that part is room (F-875). A cgroup whose `memory.stat` cannot be read counts it all as used.
 
   **Free cores** are the cores less the 1-minute load, rounded down and never below 0. The load,
   not the run queue: on the workstation the run queue read once a second swung from 13 to 68
@@ -87,8 +91,13 @@ defmodule CodingAgentFramework.Hosts.Measure do
     {
       read -r g < "$P/self/cgroup" && d=$4${g#0::} &&
         while [ "${#d}" -gt "${#4}" ]; do
-          read -r m < "$d/memory.max" && [ "$m" != max ] && read -r c < "$d/memory.current" &&
-            echo "$m $c"
+          read -r m < "$d/memory.max" && [ "$m" != max ] && read -r c < "$d/memory.current" && {
+            f=0
+            while read -r k v; do
+              [ "$k" != inactive_file ] || { f=$v; break; }
+            done < "$d/memory.stat"
+            echo "$m $c $f"
+          }
           d=${d%/*}
         done
     } 2>/dev/null
@@ -242,14 +251,14 @@ defmodule CodingAgentFramework.Hosts.Measure do
   defp level(n) when n in [1, 2, 4], do: n
   defp level(_), do: nil
 
-  # Each capping cgroup's room, one `max current` line each; a line out of shape is left out.
+  # Each capping cgroup's room, one `max current inactive_file` line each; a line out of shape is
+  # left out. The three are read one after another, so the cache may exceed the use read before.
   defp slice(text) do
     for line <- lines(text),
-        [m, c] <- [String.split(line)],
-        m = int(m),
-        c = int(c),
-        m != nil and c != nil,
-        do: max(0, m - c)
+        [m, c, f] <- [String.split(line)],
+        [m, c, f] = Enum.map([m, c, f], &int/1),
+        nil not in [m, c, f],
+        do: max(0, m - max(0, c - f))
   end
 
   defp avg60(nil), do: nil

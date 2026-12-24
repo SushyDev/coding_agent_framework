@@ -143,6 +143,23 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     assert row.free_memory == 3_000_000_000
   end
 
+  # F-875: a slice full of the file cache of ended jobs read as a host with no memory free.
+  test "a capping cgroup's inactive file cache is room, its other cache is used", c do
+    File.mkdir_p!(Path.join(c.proc, "self"))
+    File.write!(Path.join([c.proc, "self", "cgroup"]), "0::/user.slice\n")
+    root = Path.join(c.dir, "cgroup")
+    slice = Path.join(root, "user.slice")
+    File.mkdir_p!(slice)
+    File.write!(Path.join(slice, "memory.max"), "4000000000\n")
+    File.write!(Path.join(slice, "memory.current"), "3900000000\n")
+    stat = "anon 900000000\nfile 3000000000\ninactive_file 2100000000\nactive_file 900000000\n"
+    File.write!(Path.join(slice, "memory.stat"), stat)
+
+    beat(c, hosts(c), cgroup: root)
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert row.free_memory == 2_200_000_000
+  end
+
   test "a Linux host whose pressure cannot be read is vetoed, never taken for none", c do
     File.rm!(Path.join([c.proc, "pressure", "memory"]))
     beat(c, hosts(c))

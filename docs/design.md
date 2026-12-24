@@ -3441,9 +3441,9 @@ its next beat that is read registers it again. `Hosts.states/2` and the app's pa
 (`CodingAgentFramework.holds/2`) show each pool host's beat, whether it is late or expired, and
 whether its revision is the expected one. The `Scheduler` grants pool requests from these rows
 ("The pool", under "A lease"; F-370). On Linux the beat also reads the room of each cgroup
-above its shell that caps memory (`memory.max` less `memory.current`), and its free memory is
-the least of those and `MemAvailable`. An entry without `pool: true` has no beat and no row.
-A pool host's entry may declare `has:`, labels of what it offers a run, `["browser",
+above its shell that caps memory (`memory.max` less `memory.current`, whose inactive file cache
+counts as room: F-875), and its free memory is the least of those and `MemAvailable`. An entry
+without `pool: true` has no beat and no row. A pool host's entry may declare `has:`, labels of what it offers a run, `["browser",
 "postgres"]`, each a non-empty string, none by default (F-613, `Pool.tla`'s `Covers`). They are
 the app's word, not measured: the beat does not read them, and the grant reads them from the
 config (`Hosts.pool_has/1`, the `Scheduler`'s `pool: [has: ...]`). Labels out of shape, or on
