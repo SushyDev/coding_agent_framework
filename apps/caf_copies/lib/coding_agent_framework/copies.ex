@@ -808,12 +808,15 @@ defmodule CodingAgentFramework.Copies do
   Removes the temporary folders a cut fetch left directly under `worktree` (a restart ends the
   fetch before it removes its own). Only a folder named as `fetch/5` names its own is removed,
   and only directly under `worktree`. Answers the names removed.
+
+  The listing bypasses the VM's one file server (F-868), so it does not wait behind other
+  processes' file calls.
   """
   @spec sweep_fetch(String.t()) :: [String.t()]
   def sweep_fetch(worktree) do
-    case File.ls(worktree) do
+    case :prim_file.list_dir(worktree) do
       {:ok, names} ->
-        for name <- names,
+        for name <- Enum.map(names, &IO.chardata_to_string/1),
             fetch_name?(name),
             match?({:ok, _}, File.rm_rf(Path.join(worktree, name))),
             do: name
