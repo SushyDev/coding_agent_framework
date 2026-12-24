@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
   end
 
   # Each settle reads every name's latest row twice, ended ones too, and drops nearly all of
-  # them (`Table.latest/2`, then `done?/2`). Beside it, a read of the rows that can still move:
+  # them (`Table.latest/2`, and what `done?/2` dropped). Beside it, a read of the rows that can still move:
   # not settled, or of an agent that has not ended.
   test "every name's latest row beside the rows that can still move", ctx do
     {:ok, table} = Table.open(Path.join(ctx.dir, "caf.db"))
@@ -199,19 +199,11 @@ defmodule CodingAgentFramework.SettleMeasureTest do
       "\nF-877: #{@ended} ended and #{length(live)} live rows, load #{load} on #{cores} cores"
     )
 
-    where = fn marks ->
-      "id IN (SELECT max(id) FROM delegates WHERE host = ?1 GROUP BY name) AND (name IN " <>
-        "(#{marks}) OR status IN ('starting', 'resuming', 'going_on', 'running') OR (status IN " <>
-        "('finished', 'failed') AND report NOT IN ('taken', 'unreported'))) ORDER BY id"
-    end
-
-    all = table |> Table.latest("test") |> hd() |> Map.keys()
-    moving = where.(Store.marks(length(live), 2))
-    open = fn -> Store.select(table, "delegates", all, moving, ["test" | live]) end
+    open = fn -> Table.moving(table, "test", live) end
     assert length(open.()) == length(live)
     assert length(Table.latest(table, "test")) == @ended + length(live)
 
-    for {what, read} <- [{"latest/2", fn -> Table.latest(table, "test") end}, {"open only", open}] do
+    for {what, read} <- [{"latest/2", fn -> Table.latest(table, "test") end}, {"moving/3", open}] do
       times = for _ <- 1..20, do: read |> :timer.tc() |> elem(0)
 
       IO.puts(

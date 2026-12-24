@@ -1577,15 +1577,17 @@ defmodule CodingAgentFramework.Delegates do
       for %{tell: ^parent, name: n} <- Table.with_status(s.db, s.host, ["waiting"]),
           do: {n, :waiting}
 
+    active = Enum.filter(Agents.delegates_of(s.agents, parent), &Agents.active?/1)
+
     done =
-      for %{status: status, report: "taken", name: n} = row <- Table.latest(s.db, s.host),
+      for %{status: status, report: "taken", name: n} = row <-
+            Table.latest_among(s.db, s.host, Enum.map(active, & &1.name)),
           status in Table.reported(),
           into: %{},
           do: {n, row}
 
     held =
-      for %{name: n} = agent <- Agents.delegates_of(s.agents, parent),
-          Agents.active?(agent),
+      for %{name: n} = agent <- active,
           why = held_why(s, done[n], agent),
           why != nil,
           do: {n, why}
@@ -1904,14 +1906,14 @@ defmodule CodingAgentFramework.Delegates do
            {:ok, s} <- repair(s),
            {s, waiting} = deadlines(s),
            {:ok, s} <- steps(s, waits(s, waiting), &walked(repick(&2, &1), {:row, &1.id})),
-           {rows, done} = movable(s),
+           rows = moving(s),
            s = %{s | live: MapSet.new(rows ++ waiting, & &1.id)},
-           s = forget(s, done),
+           s = forget(s, rows),
            s = %{s | pass: %{left: s.finished_budget, unread: false}, untold: false},
            {:ok, s} <- steps(s, in_turn(s, rows), &serve_fixes(walk_row(&2, &1))) do
         # The rows read for the own turns are this settle's alone.
         s = Map.delete(s, :rows)
-        s = idle(s, Enum.filter(open_rows(s), &(&1.status == "running")))
+        s = idle(s, idle_rows(s, rows))
         Skip.write(__MODULE__, s, fn -> tell_starts(s) end)
       end
 
@@ -1978,10 +1980,10 @@ defmodule CodingAgentFramework.Delegates do
         serve_fixes(serve(request, from, s))
 
       {ref, _answer} = message when is_reference(ref) and is_map_key(pending, ref) ->
-        serve_taken(taken(message, s))
+        serve_answer(message, s)
 
       {:lease, request, _answer} = message when is_map_key(pending, request) ->
-        serve_taken(taken(message, s))
+        serve_answer(message, s)
 
       # F-638: a row stored to a finished delegate whose seat is free; see `seats/1`.
       {:"$gen_cast", :seats} ->
@@ -1994,6 +1996,13 @@ defmodule CodingAgentFramework.Delegates do
     after
       0 -> s
     end
+  end
+
+  # The row of an answer served between two rows is not one this settle read, so a cue brings the
+  # next settle for it: `Sessions`' own cue may have come before this settle began (F-877).
+  defp serve_answer(message, s) do
+    GenServer.cast(self(), :cue)
+    serve_taken(taken(message, s))
   end
 
   # A busy store stops the serving: what is left is served at the next step, or on its own.
@@ -2328,47 +2337,41 @@ defmodule CodingAgentFramework.Delegates do
   defp refusal(nil), do: "no reason was kept"
   defp refusal(reason), do: to_string(reason)
 
-  # The rows a settle walks, and the ids of those it no longer walks (`done?/2`). The agent rows
-  # are read once for all of them, not once per row. F-860c: only the agents that have not
-  # ended are read; on a long-lived tree they are a few of many. A name with no row among them
-  # has ended (`:ended`), or has no agent row at all, which a reported or refused row's walk
-  # read as nothing to do: either is done.
-  defp movable(s) do
-    agents = Map.new(Agents.live(s.agents), &{&1.name, &1})
-    {done, rows} = Enum.split_with(open_rows(s), &done?(&1, Map.get(agents, &1.name, :ended)))
-    {rows, Enum.map(done, & &1.id)}
+  # The rows a settle walks: each name's latest that may still move, with no call under way. The
+  # live agents are read first (F-860c), and their names say which settled rows to read. F-877:
+  # one read a settle. It read every name's latest row twice, decoded each with its text and
+  # blobs, and dropped nearly all: on a long-lived tree most have ended.
+  #
+  # F-344: a row not read here can no longer move. Its agent has ended, so no process of it
+  # runs again, and its report, if it has one, is taken; or it was refused. Its status stays as
+  # it is, so the delegate list and the cap show it as before. `Team.tla`'s Walked.
+  defp moving(s) do
+    live = Enum.map(Agents.live(s.agents), & &1.name)
+    not_called(s, Table.moving(s.db, s.host, live))
   end
 
-  defp open_rows(s) do
-    busy = MapSet.new(Map.values(s.pending), & &1.id)
-
-    Table.latest(s.db, s.host)
-    |> Enum.filter(&(&1.status in Table.open() or &1.status == "refused"))
-    |> Enum.reject(&MapSet.member?(busy, &1.id))
+  defp not_called(s, rows) do
+    busy = called(s)
+    Enum.reject(rows, &MapSet.member?(busy, &1.id))
   end
 
-  # F-344: a row that can no longer move. Its agent has ended, so no process of it runs again,
-  # and its report, if it has one, is taken: a finished or failed row whose report is `taken`,
-  # or a refused one. Such a row's settle did nothing but read it (`settle_row/3`), and on a
-  # long-lived tree they are most rows. Its status stays as it is, so the delegate list and the
-  # cap (its agent row, ended) show it as before. `Team.tla`'s Walked.
-  defp done?(row, agent) do
-    (agent == :ended or Agents.ended?(agent)) and
-      ((row.status in Table.reported() and row.report in ["taken", "unreported"]) or
-         row.status == "refused")
-  end
+  defp called(s), do: MapSet.new(Map.values(s.pending), & &1.id)
 
-  # What this process kept of a row it no longer walks.
-  defp forget(s, ids) do
-    %{
-      s
-      | own: Map.drop(s.own, ids),
-        turns: Map.drop(s.turns, ids),
-        answered: Map.drop(s.answered, ids),
-        quiet: Map.drop(s.quiet, ids),
-        rests: Map.drop(s.rests, ids),
-        reads: Map.drop(s.reads, ids)
-    }
+  # The idle pass's rows, from the settle's one read: those running then, or with a call of
+  # `Sessions` the walk may have settled. Each is read again at its step, which leaves one not
+  # running. A row that begins to run between two rows of a settle has the next one, which its
+  # answer brings (`serve_answer/2`).
+  defp idle_rows(s, rows),
+    do: not_called(s, Enum.filter(rows, &(&1.status in ["running" | Table.calling()])))
+
+  # What this process kept is kept only of the rows the settle read, and of those with a call
+  # under way, which it left out.
+  defp forget(s, rows) do
+    ids = MapSet.to_list(called(s)) ++ Enum.map(rows, & &1.id)
+
+    Enum.reduce(~w(own turns answered quiet rests reads)a, s, fn key, s ->
+      Map.update!(s, key, &Map.take(&1, ids))
+    end)
   end
 
   # A delegate idle with no report (`Delegate.tla`'s BoundPasses and IdleTold): its row running
@@ -3755,14 +3758,10 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp seat_rows(s, :all), do: Table.latest(s.db, s.host)
+  defp seat_rows(s, :all), do: Table.free_seats(s.db, s.host)
 
-  defp seat_rows(s, names) do
-    for name <- Enum.uniq(names ++ MapSet.to_list(s.seat_names)),
-        row = Table.latest_of(s.db, s.host, name),
-        row != nil,
-        do: row
-  end
+  defp seat_rows(s, names),
+    do: Table.latest_among(s.db, s.host, Enum.uniq(names ++ MapSet.to_list(s.seat_names)))
 
   defp seat_pass(s, %{status: "finished", seat: "free"} = row) do
     agent = agent(s, row)

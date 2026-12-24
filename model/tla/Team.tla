@@ -879,8 +879,8 @@ ServiceOwnerEnded(s) ==
 (* and a fix's call that came meanwhile is served before the next row      *)
 
 \* A row a settle walks: one that may still move. An ended delegate's row,
-\* its report taken, moves no more, so it is not walked (`Delegates`'
-\* `done?/2`; a report is taken before its delegate ends here).
+\* its report taken, moves no more, so it is not walked (`Delegates.Table`'s
+\* `moving/3`; a report is taken before its delegate ends here).
 Walked(d) == proc[d] # "ended"
 
 \* A cue starts a settle once the last one is done (F-261: queued cues are

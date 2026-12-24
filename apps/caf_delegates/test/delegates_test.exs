@@ -550,6 +550,42 @@ defmodule CodingAgentFramework.DelegatesTest do
      mtable: mtable}
   end
 
+  # F-877: `moving/3` is what a settle walks. An ended agent's settled row is its history.
+  test "the rows that may still move leave out an ended agent's settled row", ctx do
+    row = fn name, fields ->
+      start = %{host: "test", name: name, branch: "unit/#{name}", model: "opus", deadline: 0}
+      id = Table.starting(ctx.dtable, Map.put(start, :brief_uuid, name))
+      if fields != [], do: Table.update(ctx.dtable, id, fields)
+      id
+    end
+
+    names = fn live -> for r <- Table.moving(ctx.dtable, "test", live), do: r.name end
+
+    row.("taken", status: "finished", report: "taken")
+    row.("unreported", status: "finished", report: "unreported")
+    row.("refused", status: "refused")
+    row.("waiting", status: "waiting")
+    row.("owed", status: "finished", report: "held")
+    row.("failed", status: "failed", report: "held")
+    row.("running", status: "running")
+    row.("starting", [])
+    # An older row of a name is its history, whatever it says.
+    row.("again", status: "running")
+    row.("again", status: "finished", report: "taken")
+
+    assert names.([]) == ~w(owed failed running starting)
+    assert names.(~w(taken refused waiting)) == ~w(taken refused owed failed running starting)
+
+    assert [%{name: "taken"}, %{name: "again", status: "finished"}] =
+             Table.latest_among(ctx.dtable, "test", ~w(again taken none))
+
+    assert Table.free_seats(ctx.dtable, "test") == []
+    Table.update(ctx.dtable, row.("seat", status: "finished"), seat: "free")
+    row.("later", status: "finished", seat: "free")
+    row.("later", status: "running")
+    assert [%{name: "seat"}] = Table.free_seats(ctx.dtable, "test")
+  end
+
   test "a start's row comes first, its brief goes in once, and its result is the report", ctx do
     # StartAsked, Called, CallAnswered, InputWritten, StopHandled.
     assert {:refused, {:unknown_project, "web"}} = start(ctx, "web", "unit/one")
