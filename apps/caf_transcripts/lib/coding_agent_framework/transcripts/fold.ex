@@ -173,6 +173,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # Open background commands and pending stops (F-443): at most this many of each are kept.
   @kept_shells 50
   @command_bound 4_096
+  # A stored place (F-834): the subagents not yet ended it keeps, and the longest name of one.
+  @kept_open_agents 50
+  @kept_name 256
+  # What a stored place holds, by number: raised with any change of its keys or of the folds in
+  # it, nested ones too, so a place an earlier build stored is read again from its mark.
+  @place_version 1
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -569,6 +575,243 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       }
     end
   end
+
+  @doc """
+  The place a reading of a delegate's turns has come to, for a transcript read in chunks from
+  the line `mark` is in (F-834, `model/tla/TurnPlace.tla`). `fold_place/4` folds each chunk's
+  whole lines into it, and it answers what `turns/2` and `reply_to/2` answer over the whole
+  text from the mark, with no text kept:
+
+    * `at`: the report's turn, `reply_to/2`'s `at`, once a later turn closed the chain. A turn
+      of its own that is told is one after it; every own turn before it is the chain's.
+    * the turn open at the place: its marks, whether it is its own so far, and where its last
+      reply is (the bytes from its API message's first line to its `end_turn` line), read
+      again by `reply_text/2` when it is told.
+    * while the chain is open, the background work it keeps open across turns, by id alone.
+
+  What it keeps is bounded: the open turn's marks (one per message delivered into that turn),
+  and of the chain's work at most #{@kept_shells} commands, #{@kept_shells} stops and
+  #{@kept_inputs} calls waiting for their results, as the fold keeps them, and the newest
+  #{@kept_open_agents} subagents not yet ended, each by its ids and a name of at most
+  #{@kept_name} bytes. Past those, the oldest is dropped, so a chain with more work open at
+  once may end at an earlier turn than the whole text's; a longer name is not kept, so a
+  `TaskStop` by that name does not end its subagent here.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> brief = ~s({"type":"user","message":{"content":"Look. [delivery b-1]"}}\\n)
+      iex> reply = ~s({"type":"assistant","uuid":"r-1","message":{"id":"m1",) <>
+      ...>   ~s("stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}\\n)
+      iex> wake = ~s({"type":"user","message":{"content":"<task-notification>x"}}\\n)
+      iex> marks = &List.flatten(Regex.scan(~r/\\[delivery ([^\\]]+)\\]/, &1, capture: :all_but_first))
+      iex> {place, []} = Fold.fold_place(Fold.place("[delivery b-1]"), brief <> reply, 0, marks)
+      iex> {place, [report]} = Fold.fold_place(place, wake, byte_size(brief <> reply), marks)
+      iex> {place.at, report.marks, report.reply}
+      {0, ["b-1"], %{uuid: "r-1", from: byte_size(brief), to: byte_size(brief <> reply)}}
+  """
+  @spec place(String.t()) :: map
+  def place(mark), do: %{mark: mark, found: false, at: nil, chain: nil, turn: nil}
+
+  @doc """
+  Folds `bytes`, whole lines of the transcript from byte `from`, into `place` (`place/1`).
+  Answers the place and the turns these lines closed, oldest first, each `%{i, marks, own,
+  uuid, reply}`: its index among the turns from the mark, its marks (`marks` reads them as
+  for `turns/2`), whether it is its own, its last reply's uuid, and that reply's bytes
+  `%{uuid, from, to}`, or nil for none. A turn's class is final once it closes: no later line
+  changes it.
+  """
+  @spec fold_place(map, binary, non_neg_integer, (String.t() -> [String.t()])) :: {map, [map]}
+  def fold_place(place, bytes, from, marks) do
+    {place, closed, _at} =
+      bytes
+      |> String.split("\n")
+      |> Enum.drop(-1)
+      |> Enum.reduce({place, [], from}, fn l, {p, closed, at} ->
+        {p, c} = place_line(p, l, at, marks)
+        {p, c ++ closed, at + byte_size(l) + 1}
+      end)
+
+    {compact_place(place), Enum.reverse(closed)}
+  end
+
+  @doc """
+  The turn open at the place, as `fold_place/4` answers a closed one, or nil before the mark.
+  """
+  @spec open_turn(map) :: map | nil
+  def open_turn(%{turn: nil}), do: nil
+  def open_turn(%{turn: turn}), do: closed_turn(turn)
+
+  @doc """
+  The text of the reply in `bytes`, the whole lines a turn's `reply` names: `{:ok, text}` when
+  its last reply there has that `uuid`, else `:not_read`, as a file rewritten since shows.
+  """
+  @spec reply_text(binary, String.t() | nil) :: {:ok, String.t()} | :not_read
+  def reply_text(bytes, uuid) do
+    case lines(new(), bytes).last_reply do
+      %{uuid: ^uuid, text: text} -> {:ok, text}
+      _ -> :not_read
+    end
+  end
+
+  @doc """
+  The place as bytes to store, with the version of what a place holds (`place_version/0`).
+  A stored place outlives the build that wrote it, and its folds' fields change with the fold.
+  """
+  @spec place_binary(map) :: binary
+  def place_binary(place), do: :erlang.term_to_binary({@place_version, place})
+
+  @doc """
+  The place `place_binary/1` stored: `{:ok, place}`, `{:refused, :other_version}` for one
+  another version of this module stored, or `{:refused, :bad_place}` for bytes that are no
+  place. Either refusal means the place is folded again from its mark. Only terms the place
+  holds are read back, never new atoms.
+  """
+  @spec place_from_binary(binary) :: {:ok, map} | {:refused, :bad_place | :other_version}
+  def place_from_binary(bytes) do
+    case :erlang.binary_to_term(bytes, [:safe]) do
+      {@place_version, %{mark: _, found: _, at: _, chain: _, turn: _} = place} ->
+        {:ok, place}
+
+      {version, %{}} when is_integer(version) and version != @place_version ->
+        {:refused, :other_version}
+
+      _ ->
+        {:refused, :bad_place}
+    end
+  rescue
+    ArgumentError -> {:refused, :bad_place}
+  end
+
+  @doc "The version of what a stored place holds: raised with any change of it."
+  @spec place_version() :: pos_integer
+  def place_version, do: @place_version
+
+  defp place_line(%{found: false} = p, l, at, marks) do
+    if marked?(l, p.mark) do
+      chain = %{fold: line(new(), l), i: 0, in: true, ended: false, last: nil, done: nil}
+
+      {%{p | found: true, chain: Map.put(chain, :progress, []), turn: turn_at(0, l, at, marks)},
+       []}
+    else
+      {p, []}
+    end
+  end
+
+  # The same steps as `turns/2` for the turn, and `reply_to/2` for the chain, one line at a time.
+  defp place_line(p, l, at, marks) do
+    {p, closed} =
+      if opens?(l),
+        do: {%{p | turn: turn_at(p.turn.i + 1, l, at, marks)}, [closed_turn(p.turn)]},
+        else: {%{p | turn: turn_line(p.turn, l, at, marks)}, []}
+
+    {chain_line(p, l), closed}
+  end
+
+  defp chain_line(%{chain: nil} = p, _l), do: p
+
+  defp chain_line(%{chain: c} = p, l) do
+    if opens?(l) do
+      c = turn_over(c, true)
+      if c.done, do: %{p | at: c.done.at, chain: nil}, else: %{p | chain: next_turn(c, l)}
+    else
+      %{p | chain: %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended)}}
+    end
+  end
+
+  defp turn_at(i, l, at, marks) do
+    notice = Enum.any?(line_texts(l), &notification/1)
+
+    turn_line(
+      %{i: i, notice: notice, marks: [], fold: new(), from: nil, reply: nil},
+      l,
+      at,
+      marks
+    )
+  end
+
+  # A reply's text joins its API message's lines (`read/4`), so its bytes start at the line
+  # that began that message.
+  defp turn_line(t, l, at, marks) do
+    fold = line(t.fold, l)
+    found = l |> line_texts() |> Enum.flat_map(marks)
+    from = if message_id(fold) != message_id(t.fold), do: at, else: t.from
+
+    reply =
+      if fold.last_reply != t.fold.last_reply,
+        do: %{uuid: fold.last_reply.uuid, from: from, to: at + byte_size(l) + 1},
+        else: t.reply
+
+    %{t | fold: fold, marks: Enum.uniq(t.marks ++ found), from: from, reply: reply}
+  end
+
+  defp message_id(%{message: %{id: id}}), do: id
+  defp message_id(_fold), do: nil
+
+  defp closed_turn(t) do
+    %{
+      i: t.i,
+      marks: t.marks,
+      own: t.marks == [] and t.notice,
+      uuid: t.reply && t.reply.uuid,
+      reply: t.reply
+    }
+  end
+
+  # What a stored place keeps of its folds: what decides a reply and the chain's open work.
+  defp compact_place(%{turn: nil} = p), do: p
+
+  defp compact_place(p) do
+    turn = %{p.turn | fold: replies(p.turn.fold)}
+    chain = p.chain && %{p.chain | fold: work(p.chain.fold), last: nil, progress: []}
+    %{p | turn: turn, chain: chain}
+  end
+
+  # The reply under way: its API message by id, and whether it has a text yet; the last reply
+  # by what tells it apart. Its text is read again where it is (`reply_text/2`).
+  defp replies(fold) do
+    message =
+      fold.message &&
+        %{
+          fold.message
+          | texts: if(fold.message.texts == [], do: [], else: [""]),
+            usage: zero()
+        }
+
+    reply = fold.last_reply && %{fold.last_reply | text: ""}
+    %{new() | message: message, last_reply: reply}
+  end
+
+  # The open work by its ids, each entry as the fold bounds it, with no text of the transcript.
+  defp work(fold) do
+    shells = Map.new(fold.shells, fn {id, sh} -> {id, %{sh | summary: nil, command: nil}} end)
+
+    inputs =
+      Map.new(fold.inputs, fn {id, call} ->
+        {id, %{call | input: background_input(call), cut: nil}}
+      end)
+
+    agents =
+      fold.subagents
+      |> Enum.reject(fn {_, a} -> a.state == :ended end)
+      |> Enum.sort_by(fn {_, a} -> a.started_at || "" end, :desc)
+      |> Enum.take(@kept_open_agents)
+      |> Map.new(fn {id, a} ->
+        name = if is_binary(a.name) and byte_size(a.name) <= @kept_name, do: a.name
+        {id, %{a | type: nil, description: nil, name: name}}
+      end)
+
+    %{replies(fold) | shells: shells, stops: fold.stops, inputs: inputs, subagents: agents}
+  end
+
+  # A moved command opens from its call's input only by whether it asked for the background.
+  defp background_input(%{name: "Bash", input: json}) when is_binary(json) do
+    case JSON.decode(json) do
+      {:ok, %{"run_in_background" => true}} -> ~s({"run_in_background":true})
+      {:ok, %{}} -> "{}"
+      _ -> nil
+    end
+  end
+
+  defp background_input(_call), do: nil
 
   # A user line's texts, or a queued text's; none for any other line.
   defp line_texts(line) do

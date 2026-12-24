@@ -1,0 +1,293 @@
+defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
+  # F-834 (`model/tla/TurnPlace.tla`): a place folded chunk by chunk, stored and read back
+  # between chunks, answers what `Fold.turns/2` and `Fold.reply_to/2` answer over the whole text.
+  # Its lines come from small pools of ids, so commands, subagents, stops, notifications and
+  # marks meet each other, within a chain and across a chunk's end.
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias CodingAgentFramework.Transcripts.Fold
+
+  @mark "[delivery b-1]"
+
+  defp marks(text),
+    do: List.flatten(Regex.scan(~r/\[delivery ([^\]]+)\]/, text, capture: :all_but_first))
+
+  defp line(map), do: JSON.encode!(map) <> "\n"
+
+  defp user(content), do: line(%{type: "user", message: %{role: "user", content: content}})
+
+  defp notice(task, tool_use, extra \\ ""),
+    do:
+      "<task-notification><task-id>#{task}</task-id><tool-use-id>#{tool_use}</tool-use-id>" <>
+        "<status>completed</status></task-notification>#{extra}"
+
+  defp assistant(id, uuid, stop, content),
+    do:
+      line(%{
+        type: "assistant",
+        uuid: uuid,
+        message: %{id: id, stop_reason: stop, content: content}
+      })
+
+  defp text(t), do: %{type: "text", text: t}
+  defp call(id, name, input), do: %{type: "tool_use", id: id, name: name, input: input}
+
+  defp result(tu, extra),
+    do:
+      line(%{
+        type: "user",
+        message: %{
+          role: "user",
+          content: [%{type: "tool_result", tool_use_id: tu, content: "ok"}]
+        },
+        toolUseResult: extra
+      })
+
+  defp brief, do: user("Review it. #{@mark}")
+
+  defp line_gen do
+    tu = member_of(~w(tu1 tu2 tu3))
+    msg = member_of(~w(m1 m2 m3))
+    uuid = member_of(~w(r1 r2 r3 r4))
+
+    one_of([
+      member_of([
+        user("go on"),
+        user("And this? [delivery m-1]"),
+        user(notice("T1", "tu1")),
+        user(notice("a1", "tu2")),
+        user(notice("T2", "tu3", " [delivery m-2]")),
+        line(%{
+          type: "attachment",
+          attachment: %{type: "queued_command", prompt: "q [delivery m-3]"}
+        }),
+        line(%{
+          type: "attachment",
+          attachment: %{type: "queued_command", prompt: notice("T1", "tu1")}
+        }),
+        line(%{type: "system", subtype: "turn_duration", durationMs: 900})
+      ]),
+      bind(
+        {msg, uuid, member_of(["end_turn", nil]), member_of(["Done.", "More.", " "])},
+        fn {m, u, stop, t} -> constant(assistant(m, u, stop, [text(t)])) end
+      ),
+      bind({msg, uuid, tu, member_of([:bg, :fg, :agent, :named, :stop, :stop_name])}, fn
+        {m, u, id, :bg} ->
+          constant(
+            assistant(m, u, nil, [
+              call(id, "Bash", %{command: "sleep 9", run_in_background: true})
+            ])
+          )
+
+        {m, u, id, :fg} ->
+          constant(assistant(m, u, nil, [call(id, "Bash", %{command: "make"})]))
+
+        {m, u, id, :agent} ->
+          constant(assistant(m, u, nil, [call(id, "Agent", %{description: "look"})]))
+
+        {m, u, id, :named} ->
+          constant(assistant(m, u, nil, [call(id, "Agent", %{name: "w1"})]))
+
+        {m, u, id, :stop} ->
+          constant(assistant(m, u, nil, [call(id, "TaskStop", %{task_id: "T1"})]))
+
+        {m, u, id, :stop_name} ->
+          constant(assistant(m, u, nil, [call(id, "TaskStop", %{task_id: "w1"})]))
+      end),
+      bind({tu, member_of([:async, :task, :done, :error])}, fn
+        {id, :async} -> constant(result(id, %{status: "async_launched", agentId: "a1"}))
+        {id, :task} -> constant(result(id, %{backgroundTaskId: "T1"}))
+        {id, :done} -> constant(result(id, %{status: "completed", totalTokens: 5}))
+        {id, :error} -> constant(result(id, %{}))
+      end)
+    ])
+  end
+
+  # The lines from `cuts` cut into chunks, each `{from, bytes}`.
+  defp chunks(lines, cuts) do
+    cuts = MapSet.new(cuts)
+
+    {chunks, last, _from, _at} =
+      lines
+      |> Enum.with_index()
+      |> Enum.reduce({[], [], 0, 0}, fn {l, i}, {done, cur, from, at} ->
+        cur = [l | cur]
+        at = at + byte_size(l)
+
+        if MapSet.member?(cuts, i),
+          do: {[{from, IO.iodata_to_binary(Enum.reverse(cur))} | done], [], at, at},
+          else: {done, cur, from, at}
+      end)
+
+    last = IO.iodata_to_binary(Enum.reverse(last))
+    Enum.reverse(done_with(chunks, last, lines))
+  end
+
+  defp done_with(chunks, "", _lines), do: chunks
+
+  defp done_with(chunks, last, lines),
+    do: [{IO.iodata_length(lines) - byte_size(last), last} | chunks]
+
+  # Folds the chunks, the place stored and read back before each; each closed turn with the
+  # report's turn known right after the chunk that closed it.
+  defp fold(chunks, stored?) do
+    Enum.reduce(chunks, {Fold.place(@mark), []}, fn {from, bytes}, {place, closed} ->
+      place =
+        if stored?,
+          do: elem({:ok, _} = Fold.place_from_binary(Fold.place_binary(place)), 1),
+          else: place
+
+      {place, now} = Fold.fold_place(place, bytes, from, &marks/1)
+      {place, closed ++ Enum.map(now, &{&1, place.at})}
+    end)
+  end
+
+  # Delegates' rule over the whole text (`interactive_turns/3`): a turn of its own told is
+  # closed, past the first, not the report's turn, and not the chain's progress.
+  defp told_whole(turn, i, chain) do
+    progress = for %{uuid: u} when is_binary(u) <- chain.progress, do: u
+
+    turn.closed and turn.own and i > 0 and i != chain.at and is_binary(turn.uuid) and
+      turn.uuid not in progress
+  end
+
+  defp told_place(turn, at),
+    do: turn.own and turn.i > 0 and at != nil and turn.i > at and is_binary(turn.uuid)
+
+  defp text(_whole, %{reply: nil}), do: nil
+
+  defp text(whole, %{reply: r}) do
+    {:ok, text} = Fold.reply_text(binary_part(whole, r.from, r.to - r.from), r.uuid)
+    text
+  end
+
+  property "a place folded in chunks answers what the whole text does, after every chunk" do
+    check all before <- list_of(line_gen(), max_length: 4),
+              lines <- list_of(line_gen(), max_length: 24),
+              cuts <- list_of(integer(0..30), max_length: 8),
+              max_runs: 500 do
+      lines = before ++ [brief() | lines]
+      whole = IO.iodata_to_binary(lines)
+
+      from_mark =
+        binary_part(whole, IO.iodata_length(before), byte_size(whole) - IO.iodata_length(before))
+
+      turns = Fold.turns(from_mark, &marks/1)
+      {:ok, chain} = Fold.reply_to(whole, @mark)
+
+      {place, closed} = fold(chunks(lines, cuts), true)
+      {unstored, unstored_closed} = fold(chunks(lines, cuts), false)
+      assert {place.at, closed} == {unstored.at, unstored_closed}
+
+      all = Enum.map(closed, &elem(&1, 0)) ++ [Fold.open_turn(place)]
+      assert length(all) == length(turns)
+
+      for {t, w} <- Enum.zip(all, turns) do
+        assert {t.marks, t.own, t.uuid} == {w.marks, w.own, w.uuid}
+        assert text(whole, t) == w.text
+      end
+
+      # The report's turn: final once a later turn closed it, else the whole text's is open too.
+      if place.at,
+        do: assert(place.at == chain.at),
+        else: assert(chain.at in [nil, length(turns) - 1])
+
+      # A turn's class at its close is its class in the whole text.
+      for {{t, at}, w} <- Enum.zip(closed, turns),
+          do: assert(told_place(t, at) == told_whole(w, t.i, chain), inspect({t, at, chain}))
+    end
+  end
+
+  test "a chain whose work stays open across a cut ends where the whole text's does" do
+    bg =
+      assistant("m1", "r1", nil, [call("tu1", "Bash", %{command: "x", run_in_background: true})])
+
+    done = assistant("m1", "r1", "end_turn", [text("Started.")])
+    wake = user(notice("T1", "tu1"))
+    late = assistant("m2", "r2", "end_turn", [text("Finished.")])
+    next = user("And now? [delivery m-1]")
+    reply = assistant("m3", "r3", "end_turn", [text("Yes.")])
+    lines = [brief(), bg, result("tu1", %{backgroundTaskId: "T1"}), done, wake, late, next, reply]
+
+    for cut <- 0..(length(lines) - 2) do
+      {place, closed} = fold(chunks(lines, [cut]), true)
+      # The first turn ended with the command open: progress. The notice's turn is the report's.
+      assert place.at == 1
+      assert [%{i: 0}, %{i: 1, uuid: "r2"}] = Enum.map(closed, &elem(&1, 0))
+      assert %{i: 2, marks: ["m-1"], uuid: "r3"} = Fold.open_turn(place)
+    end
+  end
+
+  test "a reply's bytes are its API message's lines, and another reply there is not read" do
+    first = assistant("m1", "r0", nil, [text("Part one.")])
+    last = assistant("m1", "r1", "end_turn", [text("Part two.")])
+    bytes = brief() <> first <> last
+    {place, []} = Fold.fold_place(Fold.place(@mark), bytes, 0, &marks/1)
+    %{reply: %{from: from, to: to}} = Fold.open_turn(place)
+    assert {from, to} == {byte_size(brief()), byte_size(bytes)}
+
+    assert {:ok, "Part one.\n\nPart two."} =
+             Fold.reply_text(binary_part(bytes, from, to - from), "r1")
+
+    assert :not_read = Fold.reply_text(binary_part(bytes, from, to - from), "r9")
+  end
+
+  test "a place's stored bytes are read back only as a place" do
+    assert {:refused, :bad_place} = Fold.place_from_binary("not a term")
+    assert {:refused, :bad_place} = Fold.place_from_binary(:erlang.term_to_binary(%{a: 1}))
+    version = Fold.place_version()
+    bad = :erlang.term_to_binary({version, %{a: 1}})
+    assert {:refused, :bad_place} = Fold.place_from_binary(bad)
+    place = Fold.place(@mark)
+    assert {:ok, ^place} = Fold.place_from_binary(Fold.place_binary(place))
+  end
+
+  # A place stored by another build of the fold may hold folds of another shape, which a map
+  # update in the fold would raise on, at every settle. It is refused, and read again from its
+  # mark.
+  test "a place another version stored is refused" do
+    place = Fold.place(@mark)
+    other = :erlang.term_to_binary({Fold.place_version() + 1, place})
+    assert {:refused, :other_version} = Fold.place_from_binary(other)
+  end
+
+  # The shape of a stored place: its keys, nested ones too, with every part a place can hold
+  # filled. A change of it fails here until `@place_version` is raised and the shape's hash
+  # below is set to the new one.
+  test "what a stored place holds changes only with its version" do
+    lines = [
+      brief(),
+      assistant("m1", "r1", nil, [call("tu1", "Bash", %{command: "x", run_in_background: true})]),
+      result("tu1", %{backgroundTaskId: "T1"}),
+      assistant("m1", "r1", nil, [call("tu2", "Agent", %{name: "w1", description: "look"})]),
+      result("tu2", %{status: "async_launched", agentId: "a1"}),
+      assistant("m1", "r1", nil, [call("tu3", "TaskStop", %{task_id: "T9"})]),
+      assistant("m1", "r1", nil, [call("tu4", "Bash", %{command: "make"})]),
+      assistant("m2", "r2", "end_turn", [text("Started.")]),
+      assistant("m3", "r3", nil, [text("And")])
+    ]
+
+    {place, []} = fold(chunks(lines, [3]), true)
+    work = place.chain.fold
+
+    # Every part of the chain's work is filled: a command, a subagent, two calls, a stop.
+    sizes = Enum.map([work.shells, work.subagents, work.inputs, work.stops], &map_size/1)
+    assert sizes == [1, 1, 2, 1]
+    assert %{fold: %{message: %{}}, reply: %{}} = place.turn
+
+    # Raise the version with the hash: a place of the old shape is then read again from its mark.
+    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {1, 57_121_147}
+  end
+
+  defp shape(%{} = map) do
+    if Enum.all?(Map.keys(map), &is_atom/1),
+      do: Map.new(map, fn {k, v} -> {k, shape(v)} end),
+      else: map |> Map.values() |> shape()
+  end
+
+  defp shape(list) when is_list(list),
+    do: list |> Enum.map(&shape/1) |> Enum.uniq() |> Enum.sort()
+
+  defp shape(_leaf), do: :leaf
+end

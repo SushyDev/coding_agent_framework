@@ -121,6 +121,16 @@ defmodule CodingAgentFramework.Transcripts do
   printf 'file'
   if [ -n "$4" ]; then "$2" -c "+$3" "$1" 2>/dev/null | "$5" -c "$4"; else exec "$2" -c "+$3" "$1"; fi
   """
+  # One line from byte `$3`, whole however long: head stops at its newline (F-834). As in
+  # `@read`, a file that cannot be read is refused before the pipe hides tail's status.
+  @line ~S"""
+  [ -f "$1" ] || { printf 'nofile'; exit 0; }
+  [ -r "$1" ] || exit 1
+  printf 'file'
+  "$2" -c "+$3" "$1" 2>/dev/null | "$4" -n 1
+  """
+  # The most bytes of a seam: the last bytes before a place, which show the file is the same.
+  @seam 64
   # A main file's first read: its size from the host's wc (`$3`), then from one byte before its
   # last `$4` bytes, so a line that starts at the bound is kept whole, to its end; the byte it
   # starts at is printed first. A file that grows between the two runs only gives more bytes.
@@ -333,6 +343,133 @@ defmodule CodingAgentFramework.Transcripts do
       :no_file -> {:refused, :no_file}
       {:deadline, ms} -> {:unknown, {:timeout, ms}}
       other -> other
+    end
+  end
+
+  @doc """
+  The whole lines of the transcript at `path` from a caller's stored place, at most `max:`
+  bytes of them, read in the caller's process as `file_text/4` reads (F-834,
+  `model/tla/TurnPlace.tla`). A caller that reads a long file in chunks keeps the answer's
+  `to` and `seam` as its next place, so a read cut by its budget loses only that read.
+
+  The place is `%{offset: bytes, seam: bytes}`: the seam is the last bytes before the offset,
+  at most 64, as the answer gives them, and a place at 0 has none. The seam is read in the same
+  read as the chunk. When the file no longer holds it there, the file is not the one the place
+  was read in: the read starts again at byte 0 and the answer says `rewritten: true`. The seam
+  cannot tell apart a new file whose bytes just before the place are the old file's; neither
+  can the reader's own seam (`text/5`'s `folded`).
+
+  Only whole lines are taken: a line cut at the chunk's end is left for the next read, which
+  starts at it. A chunk that holds no whole line is a line longer than `max:`: that line is
+  read whole, by itself, so the reading still moves. A last line with no newline yet is not
+  taken. `at_end: true` says the read met the file's end, with no whole line past `to`.
+
+  Options: `max:` (bytes, required) and `timeout:` (ms, #{@timeout} by default), the whole
+  call's bound. Answers `{:ok, %{bytes: lines, from: from, to: to, seam: seam, rewritten:
+  boolean, at_end: boolean}}`, `{:refused, :no_file}`, `{:refused, :no_transcripts}`,
+  `{:refused, {:bad, option}}`, or `{:unknown, reason}`.
+
+      Transcripts.chunk(transcripts, path, %{offset: 0, seam: ""}, max: 262_144)
+      #=> {:ok, %{bytes: "{…}\\n{…}\\n", from: 0, to: 812, seam: "…}\\n", rewritten: false, at_end: true}}
+  """
+  @spec chunk(GenServer.server(), Path.t(), %{offset: non_neg_integer, seam: binary}, keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def chunk(transcripts, path, %{offset: offset, seam: seam}, opts) do
+    timeout = Keyword.get(opts, :timeout, @timeout)
+    max = Keyword.get(opts, :max)
+
+    with :ok <- chunk_options(offset, seam, max, timeout),
+         {:ok, state} <- reader(transcripts, timeout) do
+      reply =
+        case chunk_at(state, path, offset, seam, max) do
+          :seam -> with {:ok, c} <- chunk_at(state, path, 0, "", max), do: {:ok, rewritten(c)}
+          other -> other
+        end
+
+      case reply do
+        :no_file -> {:refused, :no_file}
+        {:deadline, ms} -> {:unknown, {:timeout, ms}}
+        other -> other
+      end
+    end
+  end
+
+  defp chunk_options(offset, seam, max, timeout) do
+    cond do
+      not (is_integer(max) and max > 0) -> {:refused, {:bad, :max}}
+      not (is_integer(timeout) and timeout >= 0) -> {:refused, {:bad, :timeout}}
+      not (is_integer(offset) and offset >= 0) -> {:refused, {:bad, :offset}}
+      not is_binary(seam) or byte_size(seam) > @seam -> {:refused, {:bad, :seam}}
+      # A place past 0 with no seam could go on in any file: it is not a place.
+      offset == 0 != (seam == "") or byte_size(seam) > offset -> {:refused, {:bad, :seam}}
+      true -> :ok
+    end
+  end
+
+  defp rewritten(chunk), do: %{chunk | rewritten: true}
+
+  # One read of the seam and the chunk after it: `:seam` when the bytes before the offset are
+  # not the seam, or the file ends before them.
+  defp chunk_at(state, path, offset, seam, max) do
+    n = byte_size(seam)
+
+    with {:ok, read} <- tail(state, path, offset - n, n + max) do
+      if byte_size(read) >= n and binary_part(read, 0, n) == seam,
+        do: lines(state, path, offset, seam, binary_part(read, n, byte_size(read) - n), max),
+        else: :seam
+    end
+  end
+
+  defp lines(state, path, offset, seam, chunk, max) do
+    case :binary.matches(chunk, "\n") do
+      [] when byte_size(chunk) < max ->
+        {:ok, taken(offset, seam, "", true)}
+
+      [] ->
+        with {:ok, line} <- line(state, path, offset) do
+          whole = if String.ends_with?(line, "\n"), do: line, else: ""
+          {:ok, taken(offset, seam, whole, whole == "")}
+        end
+
+      newlines ->
+        {at, 1} = List.last(newlines)
+        whole = binary_part(chunk, 0, at + 1)
+        {:ok, taken(offset, seam, whole, byte_size(chunk) < max)}
+    end
+  end
+
+  # The lines taken, and the place after them: its seam is the last bytes before it, from
+  # the old seam too when the lines are shorter than one.
+  defp taken(offset, seam, whole, at_end) do
+    read = seam <> whole
+    kept = min(@seam, byte_size(read))
+
+    %{
+      bytes: whole,
+      from: offset,
+      to: offset + byte_size(whole),
+      seam: binary_part(read, byte_size(read), -kept),
+      rewritten: false,
+      at_end: at_end
+    }
+  end
+
+  # The one line from byte `from`, however long: head stops at its newline.
+  defp line(state, path, from) do
+    args = ["-c", @line, "sh", path, state.programs.tail, Integer.to_string(from + 1)]
+
+    case run(state, args ++ [state.programs.head]) do
+      {:ok, %{status: 0, output: "nofile"}} ->
+        :no_file
+
+      {:ok, %{status: 0, output: "file" <> bytes}} ->
+        {:ok, bytes}
+
+      {:ok, %{status: status, output: out}} ->
+        {:unknown, {:sh, status, String.slice(out, 0, 200)}}
+
+      other ->
+        other
     end
   end
 
@@ -804,8 +941,6 @@ defmodule CodingAgentFramework.Transcripts do
   # seam, whether a line too long to read is being passed over, the calls open, and Claude
   # Code's queue after those lines.
   defp position, do: %{offset: 0, seam: "", skip: false, open: %{}, queue: []}
-
-  @seam 64
 
   # A read with no place to go on from (F-267): the file's last `max_bytes`, of which the
   # newest entries within `limit`. Its `next` goes on from the last whole line, its `older`
