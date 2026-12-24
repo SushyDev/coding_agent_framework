@@ -235,6 +235,8 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
     }
 
     Timeline.add(ctx.timeline, :note, what, said)
+    # Printed too, so a run on another host brings its screens back in its log.
+    IO.puts("\nF-884 #{ctx.project} #{what}:\n" <> screen(ctx, ctx.main))
     record_screen!(ctx, ctx.main, what, inspect(said, limit: :infinity))
   end
 
