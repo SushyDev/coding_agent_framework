@@ -81,8 +81,12 @@ defmodule CodingAgentFramework.LimitsTest do
       margin: @margin,
       credits: 5_000,
       clock: ctx.clock,
-      transcripts: fn _account ->
-        {:ok, %{rows: Agent.get(w, &Map.get(&1, :transcripts, []))}}
+      transcript: fn account, sid ->
+        send(me, {:read, account, sid})
+        found = Enum.find(Agent.get(w, &Map.get(&1, :transcripts, [])), &(&1.session_id == sid))
+
+        Agent.get(w, & &1[:unread]) ||
+          if(found, do: {:ok, found}, else: {:refused, :unknown_session})
       end,
       folds: fn -> {:ok, %{rows: Agent.get(w, &Map.get(&1, :folds, []))}} end,
       go_on: fn name, text, key, opts ->
@@ -177,6 +181,33 @@ defmodule CodingAgentFramework.LimitsTest do
 
   # MenuPressedOnce, GoOnOnce and NoAgentLeftLimited: the menu is pressed once, by its stop's
   # label; at the reset plus the margin one word goes, under its key; a turn after it clears.
+  test "a check reads each interactive agent's own transcript, and none after an unknown (F-872)",
+       ctx do
+    agent!(ctx, "app-epic")
+    agent!(ctx, "app-other")
+    fields = [kind: "delegate", role: "delegate", status: "stopped", reason: "exited"]
+    agent!(ctx, "app-delegate", fields)
+    healer = healer!(ctx)
+    assert {:ok, _} = Limits.check(healer)
+    flush()
+
+    assert {:ok, _} = Limits.check(healer)
+    assert flush() == [{"work", "sid-app-epic"}, {"work", "sid-app-other"}]
+
+    Agent.update(ctx.world, &Map.put(&1, :unread, {:unknown, :timeout}))
+    assert {:ok, _} = Limits.check(healer)
+    assert length(flush()) == 1
+  end
+
+  # The transcripts read since the last call, sorted.
+  defp flush(read \\ []) do
+    receive do
+      {:read, account, sid} -> flush([{account, sid} | read])
+    after
+      0 -> Enum.sort(read)
+    end
+  end
+
   test "a menu is pressed once, the word goes once at the reset, and a turn clears it", ctx do
     agent!(ctx, "app-epic")
     hit!(ctx, "app-epic", "a1")
