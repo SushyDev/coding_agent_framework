@@ -125,7 +125,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   """
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path) do
-    with {:ok, db} <- Store.open(path, @schema, added: [messages: @added], then: @indexes) do
+    finish = fn db ->
       with {:reset, counts} <- rename_reset(db),
            true <- Enum.any?(counts, fn {_column, count} -> count > 0 end) do
         by_column =
@@ -135,8 +135,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
       end
 
       Store.convert(db, "messages", [:attempt])
-      {:ok, db}
     end
+
+    Store.open(path, @schema, added: [messages: @added], then: @indexes, finish: finish)
   end
 
   @doc """

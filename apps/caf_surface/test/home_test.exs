@@ -8,7 +8,41 @@ defmodule CodingAgentFramework.HomeTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, Delegates, HeadlessStandIn, Home, Sessions, Store, Tmux}
+  alias CodingAgentFramework.{Config, Delegates, HeadlessStandIn, Home, Mailbox, Sessions}
+  alias CodingAgentFramework.{Store, Tmux}
+
+  defmodule Starts do
+    # A `:logger` handler, which runs in the process that logs: it tells `to` of each line a tree
+    # `parent` started logs. With `slow_start: 0` that is one line for each part, as it starts.
+    def log(_event, %{config: %{to: to, parent: parent}}) do
+      if parent in Process.get(:"$ancestors", []), do: send(to, :started)
+    end
+  end
+
+  # Holds `path` until no `:started` has come for `ms`: what starts then waits for the file.
+  defp hold_until_quiet(path, ms) do
+    me = self()
+
+    holder =
+      spawn_link(fn ->
+        {:ok, held} = Store.hold(path)
+        send(me, :held)
+        quiet(ms)
+        Store.let_go(held)
+        send(me, :let_go)
+      end)
+
+    assert_receive :held
+    holder
+  end
+
+  defp quiet(ms) do
+    receive do
+      :started -> quiet(ms)
+    after
+      ms -> :ok
+    end
+  end
 
   setup do
     %{dir: test_dir()}
@@ -108,6 +142,34 @@ defmodule CodingAgentFramework.HomeTest do
     assert CodingAgentFramework.home_kind(less) == {:ok, :agentless}
     assert mark(full) == [%{id: 1, kind: "agents"}]
     assert mark(less) == [%{id: 1, kind: "agentless"}]
+  end
+
+  # F-855: one part's busy store ended the whole tree's start after 2 s.
+  @tag :capture_log
+  test "a tree whose Mailbox's store is held as it starts waits for it, then works", ctx do
+    c = agentful(ctx.dir, Path.join(ctx.dir, "held"))
+    path = Path.join(ctx.dir, "mailbox.db")
+    # A file of the Mailbox's own, so only its start meets the lock.
+    c = %{c | parts: %{mailbox: %{db: path}}, slow_start: 0}
+    holder = hold_until_quiet(path, 3_000)
+    config = %{to: holder, parent: self()}
+    :ok = :logger.add_handler(:busy_start, Starts, %{config: config})
+    on_exit(fn -> :logger.remove_handler(:busy_start) end)
+
+    assert {:ok, sup} = CodingAgentFramework.start_link(c)
+    assert_receive :let_go, scaled(5_000)
+    assert {:ok, []} = Mailbox.open_asks(CodingAgentFramework.parts(sup).mailbox)
+    Supervisor.stop(sup)
+  end
+
+  @tag :capture_log
+  test "a home whose database is held as its tree starts is marked once it is let go", ctx do
+    c = agentless(Path.join(ctx.dir, "held"))
+    File.mkdir_p!(c.home)
+    hold_until_quiet(db(c), 3_000)
+    assert Home.mark(c) == :ok
+    assert_receive :let_go, scaled(5_000)
+    assert mark(c) == [%{id: 1, kind: "agentless"}]
   end
 
   for kind <- [:agents, :agentless] do

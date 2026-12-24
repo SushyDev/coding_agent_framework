@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.AppWidgets do
   Keeps the widgets an app posts into an agent's conversation for events outside its
   transcript (F-479; `docs/design.md`, "Widgets"): a run ending, a proof attached, a landing.
   A pure module over one table of `caf.db`, `app_widgets`: it starts no process and keeps no
-  connection (`Store.write/3`, `Store.snapshot/2`). Ids are in commit order because every
+  connection (`Store.write/4`, `Store.snapshot/2`). Ids are in commit order because every
   insert takes the write lock first and no insert names its own id.
 
   A posted widget is shown in the agent's conversation (`Transcripts.conversation/3`'s

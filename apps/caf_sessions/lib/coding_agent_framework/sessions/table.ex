@@ -264,13 +264,14 @@ defmodule CodingAgentFramework.Sessions.Table do
   """
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path) do
-    with {:ok, db} <- Store.open(path, @schema, added: @added) do
+    finish = fn db ->
       migrate(db)
       Store.convert(db, "agents", [:reason, :viewer])
       end_times(db)
       :ok = Clock.ensure(db)
-      {:ok, db}
     end
+
+    Store.open(path, @schema, added: @added, finish: finish)
   end
 
   # A done row an earlier build wrote has no end time; its last write is the best one it kept.

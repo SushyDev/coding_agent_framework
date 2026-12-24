@@ -1,6 +1,8 @@
 defmodule CodingAgentFramework.StoreTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias CodingAgentFramework.{Store, TestHost}
 
   # Store.Skip's doctest logs its skipped tick.
@@ -259,9 +261,10 @@ defmodule CodingAgentFramework.StoreTest do
 
     # Two columns to add: two statements that each meet the lock, and one bound for both.
     added = [added: [t: ["b TEXT", "c TEXT"]]]
-    open = fn -> Store.open(path, @schema, added) end
-    assert {{:refused, {:sqlite, :busy}}, ms} = against_held(path, open)
+    open = fn -> Store.open(path, @schema, [wait: Store.busy_bound()] ++ added) end
+    assert {{:refused, {:sqlite, {:busy, ^path, waited}}}, ms} = against_held(path, open)
     assert_bounded(ms)
+    assert waited >= Store.busy_bound() and waited <= ms
 
     assert {:ok, []} = write.()
     assert {:ok, _} = open.()
@@ -309,6 +312,17 @@ defmodule CodingAgentFramework.StoreTest do
   test "a write waits while the lock is held and runs once it is let go, before the bound" do
     path = path()
     {:ok, db} = Store.open(path, @schema)
+    began = System.monotonic_time(:millisecond)
+    hold_for(path, 200)
+    assert [[1]] = Store.insert(db, "t", [host: "h"], "RETURNING id")
+    ms = System.monotonic_time(:millisecond) - began
+    assert_receive :let_go
+    assert ms >= 200 and ms < Store.busy_bound()
+  end
+
+  # Another process holds `path` until a timer's message comes to it, `ms` from now; then this
+  # process gets `:let_go`.
+  defp hold_for(path, ms) do
     me = self()
 
     holder =
@@ -320,12 +334,55 @@ defmodule CodingAgentFramework.StoreTest do
       end)
 
     assert_receive :held
-    began = System.monotonic_time(:millisecond)
-    Process.send_after(holder, :let_go, 200)
-    assert [[1]] = Store.insert(db, "t", [host: "h"], "RETURNING id")
-    ms = System.monotonic_time(:millisecond) - began
-    assert_receive :let_go
-    assert ms >= 200 and ms < Store.busy_bound()
+    Process.send_after(holder, :let_go, ms)
+  end
+
+  # F-855: what a part does in its `init`, with a bound of the test's own.
+  defmodule Part do
+    use GenServer
+
+    @impl true
+    def init({path, schema, opts}) do
+      case Store.open(path, schema, opts) do
+        {:ok, db} -> {:ok, db}
+        {:refused, reason} -> {:stop, reason}
+      end
+    end
+  end
+
+  test "an open's finish waits past the busy bound, runs to its end once, and is logged" do
+    path = path()
+    {:ok, db} = Store.open(path, @schema)
+    close([db])
+    hold_for(path, 3_000)
+    finish = &Store.insert(&1, "t", host: "h")
+
+    log =
+      capture_log(fn ->
+        assert {:ok, db} = Store.open(path, @schema, finish: finish)
+        assert_receive :let_go, TestHost.scaled(5_000)
+        assert [%{host: "h"}] = Store.select(db, "t", [:host], "1 = 1", [])
+      end)
+
+    assert [line] = log |> String.split("\n") |> Enum.filter(&(&1 =~ path))
+    assert line =~ ~r/a start waited \d{4,} ms for /
+  end
+
+  test "a part whose store is held past its bound stops, its reason the file and the wait" do
+    path = path()
+    {:ok, held} = Store.hold(path)
+
+    try do
+      assert {:error, {:sqlite, {:busy, ^path, ms}}} =
+               GenServer.start(Part, {path, @schema, wait: 100})
+
+      assert ms in 100..(100 + TestHost.scaled(@slack))
+    after
+      Store.let_go(held)
+    end
+
+    assert {:ok, part} = GenServer.start(Part, {path, @schema, wait: 100})
+    GenServer.stop(part)
   end
 
   # F-327: a hold refused on a file no other test touches was the test's own connection, closed

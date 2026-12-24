@@ -66,7 +66,7 @@ defmodule CodingAgentFramework.ReaderTest do
       {:ok, held} = Store.hold(path)
 
       try do
-        assert Reader.open(meta, path) == {:refused, {:sqlite, :busy}}
+        assert {:refused, {:sqlite, {:busy, ^path, _}}} = Reader.open(meta, path, wait: 1)
       after
         Store.let_go(held)
       end

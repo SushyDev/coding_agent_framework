@@ -15,15 +15,20 @@ defmodule CodingAgentFramework.Store do
   **A busy file is waited for by the clock** (F-216). When another connection holds the file's
   write lock, a statement tries again, sleeping 1 ms and then twice as long each time up to
   5 ms, until `busy_bound/0` (2 s) has passed on the monotonic clock since its first try. Then
-  it is busy: `open/3`, `write/3`, `read_only/4` and `snapshot/2` answer `{:refused, {:sqlite,
+  it is busy: `write/4`, `read_only/4` and `snapshot/2` answer `{:refused, {:sqlite,
   :busy}}`, and `query/3`, `transaction/2` and the functions on them raise `Store.Busy`, as any
   statement's error raises. A busy answer never comes before the bound. After it, `Store` waits
   no more: the last sleep ends at the deadline and one try follows it. The sleeps are short
   because a longer sleep wakes later on a loaded host. What the answer takes past the bound is
   that try's own run and the scheduler's, which `Store` does not hold: about 100 ms on an idle
   host, under 500 ms at a normal load (F-224), and more on a host loaded past its cores (F-701).
-  `open/3` and `write/3` run several statements under one deadline. SQLite's own busy wait is
+  `open/3` and `write/4` run several statements under one deadline. SQLite's own busy wait is
   off, because exqlite's handler waits about four times its bound (F-215's new-2).
+
+  **An open waits longer** (F-855). A part opens its store as it starts, and a start that fails
+  ends the whole tree's start. So `open/3` waits `start_bound/0` (30 s) for a busy file, not
+  `busy_bound/0`. Past it the refusal names the file and the time: `{:sqlite, {:busy, path,
+  ms}}`. An open that took `busy_bound/0` or more logs one line with its file and its time.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> alias CodingAgentFramework.Store
@@ -34,6 +39,8 @@ defmodule CodingAgentFramework.Store do
       iex> Store.rows_by_id(db, "t", [:id, :a], [id])
       [%{id: 1, a: "y"}]
   """
+
+  require Logger
 
   alias CodingAgentFramework.Store.Held
   alias Exqlite.Sqlite3
@@ -53,6 +60,8 @@ defmodule CodingAgentFramework.Store do
   # Every part's call timeout over a write is at least 5 s, and a call may run two writes, so
   # the bound and its slack fit twice under it (F-216).
   @busy_bound 2_000
+  # Later parts need the same file, so a start that waits for it loses nothing (F-855).
+  @start_bound 30_000
   # A sleep of 25 ms woke up to 70 ms late on a loaded macOS host, one of 5 ms up to 33 ms.
   @busy_poll 5
   # What each kind of statement answers when SQLite refuses it busy.
@@ -73,9 +82,19 @@ defmodule CodingAgentFramework.Store do
   def busy_bound, do: @busy_bound
 
   @doc """
+  How long, in ms by the monotonic clock, `open/3` waits for a busy file unless its `wait:` says
+  otherwise (F-855).
+
+      iex> CodingAgentFramework.Store.start_bound()
+      30000
+  """
+  @spec start_bound() :: pos_integer
+  def start_bound, do: @start_bound
+
+  @doc """
   Opens (and creates) the file at `path` with WAL and a bounded busy wait, and runs `schema`.
-  Answers `{:refused, {:sqlite, :busy}}` when another connection holds the file's write lock for
-  all of `busy_bound/0`, over every statement it runs.
+  Answers `{:refused, {:sqlite, {:busy, path, ms}}}`, `ms` the time it waited, when another
+  connection holds the file's write lock for all of `wait:`, over every statement it runs.
 
   Options:
 
@@ -88,9 +107,38 @@ defmodule CodingAgentFramework.Store do
       was, and the next open adds them and runs it. An up-to-date file's open finds every column
       by a read and begins no transaction, so it takes no write lock there.
     * `:then`: a statement run after the columns are added, such as an index on one of them.
+    * `:finish`: a function of the connection, run last: what a writer brings to this build in
+      the rows an earlier one wrote. A statement in it waits `busy_bound/0`, as everywhere; one
+      that is busy runs the whole function again, until `wait:` has passed. So it must be safe
+      to run twice, and a refusal may come up to `busy_bound/0` after `wait:`.
+    * `:wait`: how long, in ms, to wait for a busy file: `start_bound/0` by default.
   """
   @spec open(String.t(), String.t(), keyword) :: {:ok, db} | {:refused, {:sqlite, term}}
-  def open(path, schema, opts \\ []), do: open(path, schema, opts, deadline())
+  def open(path, schema, opts \\ []) do
+    wait = Keyword.get(opts, :wait, @start_bound)
+    began = now()
+
+    case open(path, schema, opts, began + wait) do
+      {:refused, {:sqlite, :busy}} ->
+        {:refused, {:sqlite, {:busy, path, now() - began}}}
+
+      answer ->
+        waited(path, wait, began)
+        answer
+    end
+  end
+
+  # One line for a start a busy file held up. A wait bounded as a running part's is none.
+  defp waited(path, wait, began) do
+    took = now() - began
+
+    if wait > @busy_bound and took >= @busy_bound do
+      Logger.warning(
+        "store: a start waited #{took} ms for #{path}: another connection held it, or the " <>
+          "disk is slow (a start waits up to #{wait} ms for a busy file)"
+      )
+    end
+  end
 
   defp open(path, schema, opts, deadline) do
     with {:ok, db} <- Sqlite3.open(path) do
@@ -98,7 +146,8 @@ defmodule CodingAgentFramework.Store do
            :ok <- execute(db, "PRAGMA journal_mode = WAL;", deadline),
            :ok <- execute(db, schema, deadline),
            :ok <- add_columns(db, Keyword.get(opts, :added, []), opts[:when_added], deadline),
-           :ok <- after_added(db, opts[:then], deadline) do
+           :ok <- after_added(db, opts[:then], deadline),
+           :ok <- finish(db, opts[:finish], deadline) do
         {:ok, db}
       else
         {:error, reason} ->
@@ -180,6 +229,8 @@ defmodule CodingAgentFramework.Store do
   process, which reads and writes once and keeps no connection. Answers `{:ok, fun.(db)}`, or
   `{:refused, {:sqlite, reason}}` for a file it cannot open. What `fun` writes is saved together
   or not at all, and a statement's error raises, as it does everywhere else in this module.
+  `wait:` is how long, in ms, it waits for a busy file: `busy_bound/0` by default, and
+  `start_bound/0` for a write a tree's start needs (F-855).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "write.db")
       iex> alias CodingAgentFramework.Store
@@ -189,15 +240,19 @@ defmodule CodingAgentFramework.Store do
       iex> Store.read_only(path, "t", [], &Store.query(&1, "SELECT a FROM t", []))
       {:ok, [["x"]]}
   """
-  @spec write(String.t(), String.t(), (db -> result)) ::
+  @spec write(String.t(), String.t(), (db -> result), wait: pos_integer) ::
           {:ok, result} | {:refused, {:sqlite, term}}
         when result: term
-  def write(path, schema, fun) do
-    deadline = deadline()
+  def write(path, schema, fun, opts \\ []) do
+    wait = Keyword.get(opts, :wait, @busy_bound)
+    began = now()
+    deadline = began + wait
 
     with {:ok, db} <- open(path, schema, [], deadline) do
       try do
-        {:ok, in_transaction(db, fn -> fun.(db) end, deadline, [])}
+        result = in_transaction(db, fn -> fun.(db) end, deadline, [])
+        waited(path, wait, began)
+        {:ok, result}
       rescue
         Busy -> {:refused, {:sqlite, :busy}}
       after
@@ -379,6 +434,16 @@ defmodule CodingAgentFramework.Store do
 
   defp after_added(_db, sql, _deadline) when sql in [nil, false], do: :ok
   defp after_added(db, sql, deadline), do: execute(db, sql, deadline)
+
+  # Each try's statements wait `busy_bound/0` on their own; a try begins only before `deadline`.
+  defp finish(_db, nil, _deadline), do: :ok
+
+  defp finish(db, fun, deadline) do
+    fun.(db)
+    :ok
+  rescue
+    Busy -> if now() < deadline, do: finish(db, fun, deadline), else: {:error, :busy}
+  end
 
   defp deadline, do: now() + @busy_bound
   defp now, do: System.monotonic_time(:millisecond)
