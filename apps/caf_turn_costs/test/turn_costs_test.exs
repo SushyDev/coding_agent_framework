@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.TurnCostsTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{InjectedTurns, Store, TestHost, TurnCosts}
+  alias CodingAgentFramework.{InjectedTurns, Reader, Store, TestHost, TurnCosts}
   alias CodingAgentFramework.TurnCosts.Fold
 
   doctest CodingAgentFramework.TurnCosts
@@ -350,5 +350,37 @@ defmodule CodingAgentFramework.TurnCostsTest do
       {%{rows: [r]}, _} = Fold.take(Fold.message(costs, "ag1", line))
       assert {r.subagent, r.cause_kind, r.cause_id, r.chain} == {"ag1", "subagent", "tu-9", "su1"}
     end
+  end
+
+  # F-866: the read sorted every row of the host for its newest hundred.
+  test "the newest rows come from an index, those with no time last, as a sort gives them" do
+    {:ok, db} = Store.open(Path.join(TestHost.test_dir(), "newest.db"), TurnCosts.schema(), [])
+
+    # Every fifth row has no time, and times repeat, so the id breaks ties. Few enough rows have
+    # a time that the hundred reach those with none.
+    for n <- 1..130, host <- ["h", "other"] do
+      at = if rem(n, 5) > 0 and n < 100, do: rem(n * 7, 40)
+
+      Store.query(
+        db,
+        "INSERT INTO turn_costs (host, account, session_id, message_id, at, input, output, " <>
+          "cache_read, cache_write, subagent, chain, cause_kind, tools, partial, written_at) " <>
+          "VALUES (?1, 'a', 's', ?2, ?3, 0, 0, 0, 0, 0, 0, 'start', '[]', 0, 0)",
+        [host, "m#{n}", at]
+      )
+    end
+
+    read = fn -> Reader.source_read(TurnCosts.meta(), db, [host: "h"], :all) end
+    assert {:ok, %{rows: rows}} = read.()
+
+    all = Store.query(db, "SELECT id, at FROM turn_costs WHERE host = 'h'", [])
+    sorted = Enum.sort_by(all, fn [id, at] -> {-(at || 0), -id} end)
+    assert Enum.map(rows, &[&1.id, &1.at]) == Enum.take(sorted, 100)
+    assert Enum.any?(rows, &is_nil(&1.at))
+
+    sql = "SELECT * FROM turn_costs WHERE " <> TurnCosts.newest_where()
+    plan = Enum.map(Store.query(db, "EXPLAIN QUERY PLAN " <> sql, ["h"]), &List.last/1)
+    assert [search] = plan
+    assert search =~ "SEARCH turn_costs USING INDEX turn_costs_newest (host=?)"
   end
 end

@@ -52,6 +52,7 @@ defmodule CodingAgentFramework.TurnCosts do
     worktree TEXT, partial INTEGER NOT NULL, written_at INTEGER NOT NULL,
     UNIQUE (host, account, session_id, message_id));
   CREATE INDEX IF NOT EXISTS turn_costs_at ON turn_costs (at, id);
+  CREATE INDEX IF NOT EXISTS turn_costs_newest ON turn_costs (host, coalesce(at, 0), id);
   CREATE INDEX IF NOT EXISTS turn_costs_agent ON turn_costs (agent, at);
   CREATE INDEX IF NOT EXISTS turn_costs_project ON turn_costs (project, at);
   CREATE TABLE IF NOT EXISTS turn_tools (
@@ -108,15 +109,15 @@ defmodule CodingAgentFramework.TurnCosts do
     }
   end
 
-  defp newest(db, filter) do
-    Store.select(
-      db,
-      "turn_costs",
-      @columns,
-      "host = ?1 ORDER BY coalesce(at, 0) DESC, id DESC LIMIT #{@shown}",
-      [filter[:host]]
-    )
-  end
+  # The index `turn_costs_newest` holds this very order, so the read takes its first rows and
+  # sorts none. SQLite uses it only while both name the same expression.
+  @newest "host = ?1 ORDER BY coalesce(at, 0) DESC, id DESC LIMIT #{@shown}"
+
+  @doc false
+  def newest_where, do: @newest
+
+  defp newest(db, filter),
+    do: Store.select(db, "turn_costs", @columns, @newest, [filter[:host]])
 
   @doc """
   Writes the rows and results `TurnCosts.Fold.take/1` gave for one session, inside the
