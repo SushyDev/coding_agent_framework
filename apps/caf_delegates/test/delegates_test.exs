@@ -951,6 +951,16 @@ defmodule CodingAgentFramework.DelegatesTest do
         await(fn -> ok(List.first(Table.with_status(ctx.dtable, "test", ["starting"]))) end)
 
       assert Work.state(work, "test:#{id}") == :live
+      # The row is written before the Scheduler is asked. A stop before the request waits there
+      # is the other refusal, `:no_scheduler`.
+      assert {:ok, _} =
+               await(fn ->
+                 case Scheduler.waiting(scheduler) do
+                   %{"seat" => 1} -> {:ok, :waits}
+                   other -> {:not_yet, other}
+                 end
+               end)
+
       GenServer.stop(scheduler)
       assert {:refused, {:lease, :scheduler_ended}} = Task.await(task)
       assert %{status: "refused"} = Table.get(ctx.dtable, id)
