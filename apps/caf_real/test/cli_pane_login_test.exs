@@ -36,7 +36,11 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
       "plback" => [{:text, @answer}]
     }
 
-    env = [{"BROWSER", TestHost.program!(:env)}]
+    # The browser the CLI opens writes the address it was given and fails, so the screen still
+    # shows the address, and the address with its state is on file for a release whose screen
+    # draws a short one.
+    opened = Path.join(TestHost.test_dir(), "opened.txt")
+    env = [{"BROWSER", browser!(opened)}]
     ctx = start_cli_tree!("panelogin", script, accounts: %{@token => @refused}, env: env)
     op(ctx, :start_main, [ctx.project, ctx.main, "go plon", "sonnet"])
     answer_trust(ctx, ctx.main)
@@ -44,23 +48,30 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
 
     assert {:ok, _} = op(ctx, :message, [ctx.main, "go ploff"])
     await_screen!(ctx, ctx.main, "Login expired", 240_000)
-    record_screen!(ctx, ctx.main, "pane-login-lost", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-login-lost", inspect(shown(ctx)))
 
     # From here a code exchange is granted.
     :ok = ScriptedApi.put_accounts(ctx.api, %{@token => @granted})
     type!(ctx, ctx.main, "/login")
     await_screen!(ctx, ctx.main, @menu, 30_000)
-    record_screen!(ctx, ctx.main, "pane-login-menu", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-login-menu", inspect(shown(ctx)))
 
     # The first method, a subscription account, is the one selected.
     keys!(ctx, ["Enter"])
     await_screen!(ctx, ctx.main, @code, 30_000)
-    record_screen!(ctx, ctx.main, "pane-login-code", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-login-code", inspect(shown(ctx)))
 
-    [_, state] = Regex.run(~r/[?&]state=([A-Za-z0-9_-]+)/, joined(ctx))
+    {from, state} = state!(ctx, opened)
+
+    record(
+      ctx,
+      "pane-login-state",
+      "from #{from}\n" <> (File.read(opened) |> elem(1) |> to_string())
+    )
+
     type!(ctx, ctx.main, "cli-tier-code#" <> state)
     await_screen!(ctx, ctx.main, @press, 60_000)
-    record_screen!(ctx, ctx.main, "pane-login-press-enter", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-login-press-enter", inspect(shown(ctx)))
 
     keys!(ctx, ["Enter"])
 
@@ -72,12 +83,12 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
            ) == {:ok, true}
 
     await_screen!(ctx, ctx.main, "Login successful", 30_000)
-    record_screen!(ctx, ctx.main, "pane-login-success", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-login-success", inspect(shown(ctx)))
 
     # The next turn, typed by a person, runs on the new login.
     type!(ctx, ctx.main, "go plback")
     await_screen!(ctx, ctx.main, @answer, 240_000)
-    record_screen!(ctx, ctx.main, "pane-login-next-turn", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-login-next-turn", inspect(shown(ctx)))
 
     record(
       ctx,
@@ -109,9 +120,16 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
     answer_trust(ctx, ctx.main)
     await_screen!(ctx, ctx.main, "Working.", 180_000)
 
+    # Auto mode asks a server-side check about the Agent call, which the scripted server does
+    # not answer, so the pane would stop on "Auto mode can't check actions in this session".
+    # Accept edits mode runs a subagent without asking, as that dialog says, so the session
+    # leaves auto mode first, in its own pane.
+    leave_auto!(ctx)
+    record_screen!(ctx, ctx.main, "pane-bg-mode", inspect(shown(ctx)))
+
     assert {:ok, _} = op(ctx, :message, [ctx.main, "go pbmain"])
     await_screen!(ctx, ctx.main, "Login expired", 240_000)
-    record_screen!(ctx, ctx.main, "pane-bg-lost", inspect(reading(ctx, ctx.main)))
+    record_screen!(ctx, ctx.main, "pane-bg-lost", inspect(shown(ctx)))
 
     # The waiting line may come a moment after the turn's last line; the screen is recorded
     # whether or not it came, so a release that draws none is seen too.
@@ -129,7 +147,7 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
       ctx,
       ctx.main,
       "pane-bg-lost-waiting",
-      inspect({waited, reading(ctx, ctx.main)})
+      inspect({waited, shown(ctx)})
     )
 
     record(
@@ -139,6 +157,60 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
     )
 
     assert waited == {:ok, true}
+  end
+
+  # What `Screen` reads of the pane by the release its banner names, so a note names the
+  # release that drew the screen, not the one `CliCase` pins.
+  defp shown(ctx) do
+    screen = capture(ctx, ctx.main, true)
+
+    case Regex.run(~r/Claude Code v(\d+\.\d+\.\d+)/, screen) do
+      [_, release] -> CodingAgentFramework.Screen.read(screen, release)
+      nil -> reading(ctx, ctx.main)
+    end
+  end
+
+  # A browser that writes the address it is given and fails, as no browser runs here.
+  defp browser!(opened) do
+    path = Path.join(Path.dirname(opened), "browser")
+    sh = TestHost.program!(:sh)
+    File.write!(path, "#!#{sh}\nprintf '%s\\n' \"$*\" >> '#{opened}'\nexit 1\n")
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  # The login's state, and where it was read: the address on the screen when it names one
+  # (2.1.322), else the address the browser was given, else the short address's query, the one
+  # token a 2.1.354 screen draws; whether the CLI takes it as the state is what the run shows.
+  defp state!(ctx, opened) do
+    state = ~r/[?&]state=([A-Za-z0-9_-]+)/
+    short = ~r{/oauth/authorize\?([A-Za-z0-9_-]+)(?:[^A-Za-z0-9_=&-]|$)}m
+    browser = with {:ok, text} <- File.read(opened), do: text
+
+    cond do
+      m = Regex.run(state, joined(ctx)) -> {:screen, Enum.at(m, 1)}
+      is_binary(browser) and (m = Regex.run(state, browser)) -> {:browser, Enum.at(m, 1)}
+      m = Regex.run(short, joined(ctx)) -> {:short, Enum.at(m, 1)}
+      true -> flunk("no state on the screen or in #{inspect(browser)}")
+    end
+  end
+
+  # Shift+Tab until the footer reads accept edits mode, at most six times.
+  defp leave_auto!(ctx) do
+    found =
+      Enum.find_value(1..6, fn _ ->
+        keys!(ctx, ["BTab"])
+
+        TestHost.await_or_timeout(
+          fn ->
+            if capture(ctx, ctx.main) =~ "accept edits on", do: {:ok, true}, else: {:not_yet, nil}
+          end,
+          3_000
+        )
+        |> then(&if(&1 == {:ok, true}, do: true))
+      end)
+
+    assert found, "the pane never showed accept edits mode:\n" <> capture(ctx, ctx.main)
   end
 
   # The pane with wrapped lines joined, so the address reads whole.
