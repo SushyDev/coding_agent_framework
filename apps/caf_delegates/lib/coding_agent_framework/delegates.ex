@@ -307,7 +307,9 @@ defmodule CodingAgentFramework.Delegates do
   home leaves for an agent's socket, `Config.name_room/1`), a start whose delegate's name is
   longer is refused `{:bad, :name, {:longer_than, n}}` before any row (F-172). With
   `limit_margin:` (ms, default 120 000), a start that waits at a usage limit picks again that
-  long after its reset (F-196). With `row_budget:` (ms, default 7 500), the bound of one row's
+  long after its reset (F-196). With `again_after:` (ms, default 5 000), a seat pass that a
+  busy store skipped, or whose reads did not all answer, runs again that long after (F-860).
+  With `row_budget:` (ms, default 7 500), the bound of one row's
   step in a settle, all its reads together (F-355), in the walk of the rows and in the idle
   pass after it alike (F-360): each read takes what is left of it, a read with none left is not
   made, and the step ends as a read that failed ends it, deciding nothing more. It is logged
@@ -882,7 +884,10 @@ defmodule CodingAgentFramework.Delegates do
           # answer, read again at the next pass.
           seat_mark: nil,
           idle_seen: %{},
-          seat_names: MapSet.new()
+          seat_names: MapSet.new(),
+          # F-860: the timer that brings a seat pass that did not finish (`Queued.again/4`).
+          seats_again: nil,
+          again_after: Keyword.get(opts, :again_after, 5_000)
         })
 
       # A start waiting for its lease when the Scheduler ends is refused: its queue is gone.
@@ -998,8 +1003,9 @@ defmodule CodingAgentFramework.Delegates do
   def handle_cast(:cue, s), do: {:noreply, merged(s)}
 
   def handle_cast(:seats, s) do
-    drain_seats()
-    {:noreply, Skip.tick(__MODULE__, s, &seats/1)}
+    Queued.take({:"$gen_cast", :seats})
+    s = Skip.tick(__MODULE__, s, &seats/1)
+    {:noreply, if(Skip.count(s).streak > 0, do: seats_again(s, :busy), else: s)}
   end
 
   # F-437: an own end whose stop was not made, or did not answer ok: while the delegate is still
@@ -1028,7 +1034,7 @@ defmodule CodingAgentFramework.Delegates do
   # brings the next. `again_at` is cleared as the settle starts, inside the tick, so a skip
   # keeps it.
   defp merged(s) do
-    drain_cues()
+    Queued.take({:"$gen_cast", :cue})
     Queued.take(:deadline)
     started = System.monotonic_time(:millisecond)
     t0 = s.clock.()
@@ -1134,20 +1140,12 @@ defmodule CodingAgentFramework.Delegates do
 
   defp long(_ms), do: :ok
 
-  defp drain_cues do
-    receive do
-      {:"$gen_cast", :cue} -> drain_cues()
-    after
-      0 -> :ok
-    end
-  end
-
-  defp drain_seats do
-    receive do
-      {:"$gen_cast", :seats} -> drain_seats()
-    after
-      0 -> :ok
-    end
+  # F-860: the queued `:seats` are taken, so a pass a busy store skipped, or one whose reads did
+  # not all answer, arms one more after `again_after:`. Only a later `mailbox` cue would bring
+  # it, and a free seat's message would wait until then.
+  defp seats_again(s, outcome) do
+    ref = Queued.again(outcome, s.seats_again, {:"$gen_cast", :seats}, s.again_after)
+    %{s | seats_again: ref}
   end
 
   # The room the home leaves for the delegate's socket (`Config.name_room/1`, F-172), checked
@@ -1987,9 +1985,12 @@ defmodule CodingAgentFramework.Delegates do
 
       # F-638: a row stored to a finished delegate whose seat is free; see `seats/1`.
       {:"$gen_cast", :seats} ->
-        drain_seats()
+        Queued.take({:"$gen_cast", :seats})
 
-        serve_taken(Skip.write(__MODULE__, s, fn -> seats(s) end))
+        case Skip.write(__MODULE__, s, fn -> seats(s) end) do
+          {:busy, s} -> serve_taken({:busy, seats_again(s, :busy)})
+          written -> serve_taken(written)
+        end
     after
       0 -> s
     end
@@ -3635,8 +3636,9 @@ defmodule CodingAgentFramework.Delegates do
   # moves the mark to the newest row it read, and steps only those names and the ones whose read
   # did not answer last time. A row stored during the pass is above that mark: its cue makes the
   # next pass. With no mark (a new process's first pass) it reads every name. A pass whose Mailbox
-  # read does not answer changes nothing, and the next cue reads again. `Team.tla`'s SeatRead,
-  # SeatStep, NoLostAsk; `Break_Team_SeatMarkAtEnd`, `Break_Team_SeatNoFullPass`.
+  # read does not answer changes nothing, and one more pass comes after `again_after:` (F-860).
+  # `Team.tla`'s SeatRead, SeatStep, NoLostAsk; `Break_Team_SeatMarkAtEnd`,
+  # `Break_Team_SeatNoFullPass`.
   defp seats(%{scheduler: nil} = s), do: s
 
   defp seats(s) do
@@ -3646,10 +3648,11 @@ defmodule CodingAgentFramework.Delegates do
       {:ok, %{last: last, to: to}} ->
         rows = seat_rows(s, to)
         s = %{s | seat_mark: last, seat_names: MapSet.new()}
-        Enum.reduce(rows, s, &seat_pass(&2, &1))
+        s = Enum.reduce(rows, s, &seat_pass(&2, &1))
+        if MapSet.size(s.seat_names) == 0, do: s, else: seats_again(s, :unread)
 
       _unread ->
-        s
+        seats_again(s, :unread)
     end
   end
 

@@ -1165,4 +1165,64 @@ defmodule CodingAgentFramework.SchedulerTest do
       0 -> :ok
     end
   end
+
+  # F-860 (`CueMerge.tla`): the cues queued before a check are that one check, and it asks the
+  # owners as they answer at the last cue: a holder ended before the last cue is released.
+  test "a thousand queued cues are one check, which reads the last cue's owner", ctx do
+    asks = :counters.new(1, [])
+
+    counted = fn key ->
+      :counters.add(asks, 1, 1)
+      owner(ctx.work, key)
+    end
+
+    s = start(ctx.opts, holders: %{"work" => counted}, resources: %{"seat" => 3})
+    for id <- ~w(a b), do: {:ok, _} = Scheduler.request(s, req(id, :delegate, %{"seat" => 1}))
+    Scheduler.leases(s)
+    before = :counters.get(asks, 1)
+
+    :sys.suspend(s)
+    for _ <- 1..999, do: Scheduler.cue(s, %{topic: "sessions:ws"})
+    Agent.update(ctx.work, &Map.put(&1, "a", :ended))
+    Scheduler.cue(s, %{topic: "sessions:ws"})
+    :sys.resume(s)
+
+    leases = Scheduler.leases(s)
+    assert :counters.get(asks, 1) - before == 2
+    assert %{released_by: by} = Enum.find(leases, &(&1.request_id == "a"))
+    assert is_binary(by)
+  end
+
+  # F-860: the cue is taken, so a check a busy store skipped is brought again by a bounded
+  # timer (`again_after:`), with no cue and no `interval:`. Its release meets the held store.
+  test "a check a busy store skipped is checked again by a timer, with no cue", ctx do
+    s = start(ctx.opts, again_after: 50)
+    {:ok, _} = Scheduler.request(s, req("a", :delegate, %{"seat" => 1}))
+    Scheduler.leases(s)
+    Agent.update(ctx.work, &Map.put(&1, "a", :ended))
+    db = ctx.opts[:db]
+    {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(db) end, scaled(10_000))
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Scheduler.cue(s, %{topic: "sessions:ws"})
+      assert {:ok, _} = await(fn -> streak(s) end, scaled(20_000))
+    end)
+
+    :ok = CodingAgentFramework.Store.let_go(held)
+
+    assert {:ok, _} =
+             await(fn ->
+               case Enum.find(Scheduler.leases(s), &(&1.request_id == "a")) do
+                 %{released_by: by} = lease when is_binary(by) -> {:ok, lease}
+                 other -> {:not_yet, other}
+               end
+             end)
+  end
+
+  defp streak(pid) do
+    case :sys.get_state(pid, scaled(10_000)) do
+      %{busy: %{streak: n}} when n >= 1 -> {:ok, n}
+      other -> {:not_yet, Map.get(other, :busy)}
+    end
+  end
 end
