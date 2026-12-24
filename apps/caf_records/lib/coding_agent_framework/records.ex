@@ -22,6 +22,9 @@ defmodule CodingAgentFramework.Records do
   that writes it: both ends there and not deleted, and, for `contains`, no cycle with the links
   written (`ContainsAcyclic`). A delete keeps every link, which then reads broken.
 
+  **Every write leaves a fact** (F-883) in the history: a create, a move, an edit, a link and an
+  unlink, an alias and a delete. A call that finds it already so writes nothing and leaves none.
+
   **A feature's status** moves only along its table (`CodingAgentFramework.Records.Status`:
   caf's feature table, or the app's own, F-558), when the app's guard holds, by hand with a
   reason, each move a row of the history with its mover and reason
@@ -201,6 +204,21 @@ defmodule CodingAgentFramework.Records do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def moves(records, by, key), do: call(records, {:moves, by, key})
 
+  @doc """
+  Changes a live record's text, by an operator or a main session: `change` holds `title` (one
+  line), `body` (a text, or nil for none) or both, and optionally `reason`. The history keeps a
+  fact `edited` with the whole title and body from before. Text that is already so writes
+  nothing. A body has no bound, as in `create/3`, so an edit writes the old one and the new one
+  in its transaction. Answers `{:ok, record}`; `{:refused, {:bad, :change}}` for neither;
+  `{:refused, {:bad, field}}`, `{:not_a_mover, by}`, `{:no_record, key}` or `{:deleted, key}`.
+
+      {:ok, %{title: "Dark theme"}} =
+        Records.edit(records, "app-main", "FEAT-1", %{title: "Dark theme", reason: "its name"})
+  """
+  @spec edit(GenServer.server(), String.t(), String.t(), map) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def edit(records, by, key, change), do: call(records, {:edit, by, key, change})
+
   @doc "Deletes a record, the app's act: a tombstone; its links and aliases stay."
   @spec delete(GenServer.server(), String.t(), String.t(), String.t()) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -214,7 +232,20 @@ defmodule CodingAgentFramework.Records do
           :ok | {:refused, term} | {:unknown, term}
   def add_alias(records, name, key), do: call(records, {:alias, name, key})
 
-  @doc "A record's history, oldest first: each create, move, priority change and delete."
+  @doc """
+  The facts that name a record, oldest first. Each has `fact`, `by`, `reason`, `at` and its
+  record's `key` and `project`, and where they apply:
+
+    * `moved`, `event_not_moved`: `from_status`, `to_status`, `mover`; `created`: `to_status`
+    * `prioritized`: `priority`; `typed`: a `reason` as `"bug -> task"`, then `": "` and the
+      caller's reason when it gave one
+    * `linked`, `unlinked`: `type`, and `other`, the key it goes to, with `other_project`. The
+      fact is in the history of both ends; `key` is the one the link goes from
+    * `edited`: `old_title` and `old_body`, whole
+    * `aliased`: the alias as its `reason`; `deleted`
+
+  A later version may write a fact of another word, so a reader passes over one it does not know.
+  """
   @spec history(GenServer.server(), String.t()) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
   def history(records, key), do: call(records, {:history, key})
@@ -378,7 +409,7 @@ defmodule CodingAgentFramework.Records do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   defp handle_request({:history, key}, _from, s) do
-    {:reply, with({:ok, r, _} <- find(s, key), do: {:ok, Table.facts(s.db, r.id)}), s}
+    {:reply, with({:ok, r, _} <- find(s, key), do: {:ok, fact_views(s, r)}), s}
   end
 
   defp handle_request({:lookup, key}, _from, s) do
@@ -420,7 +451,7 @@ defmodule CodingAgentFramework.Records do
 
   defp handle_request({:create, by, _} = request, _from, s), do: write_call(request, by, s)
 
-  defp handle_request({kind, by, _, _} = request, _from, s) when kind in [:move, :delete],
+  defp handle_request({kind, by, _, _} = request, _from, s) when kind in [:move, :edit, :delete],
     do: write_call(request, by, s)
 
   defp handle_request({kind, by, _, _, _} = request, _from, s) when kind in [:link, :unlink],
@@ -484,7 +515,8 @@ defmodule CodingAgentFramework.Records do
           updated_at: now
         )
 
-      fact(s, id, by, "created", nil, to_status: if(feature, do: s.table.create))
+      made = %{id: id, project: f[:project]}
+      fact(s, made, by, "created", nil, to_status: if(feature, do: s.table.create))
       # `asked: true` marks the caller's newest open request with it (`Records.tla`'s Record).
       marked = if f[:asked] == true, do: mark_newest(s, by, record: id)
       {{:ok, Map.put(view(s, Table.row(s.db, id)), :marked, marked)}, [id]}
@@ -499,6 +531,8 @@ defmodule CodingAgentFramework.Records do
          :ok <- acyclic(s, type, a, b) do
       case Table.link(s.db, a.id, b.id, type, by, s.clock.()) do
         :written ->
+          link_fact(s, by, "linked", a, type, b)
+
           if type == "proves" and a.kind == "proof" and b.kind == "feature" and
                is_binary(s.table.events["proves"]),
              do: event_move(s, b, s.table.events["proves"], by, "#{a.key} proves it")
@@ -512,13 +546,17 @@ defmodule CodingAgentFramework.Records do
     |> written()
   end
 
-  defp write(s, {:unlink, _by, from, type, to}) do
+  defp write(s, {:unlink, by, from, type, to}) do
     with true <- type in @types or {:refused, {:bad, :type}},
          {:ok, a, _} <- find(s, from),
          {:ok, b, _} <- find(s, to) do
       case Table.unlink(s.db, a.id, b.id, type) do
-        :removed -> {{:ok, :removed}, [a.id, b.id]}
-        :gone -> {{:ok, :gone}, []}
+        :removed ->
+          link_fact(s, by, "unlinked", a, type, b)
+          {{:ok, :removed}, [a.id, b.id]}
+
+        :gone ->
+          {{:ok, :gone}, []}
       end
     end
     |> written()
@@ -545,8 +583,9 @@ defmodule CodingAgentFramework.Records do
       typed = type != nil and type != r.type
       fields = if typed, do: [{:type, type} | fields], else: fields
 
-      if fields == [] and type == nil do
-        {{:refused, {:bad, :change}}, []}
+      # The type it has already: nothing is written, so no fact is left.
+      if fields == [] do
+        {if(type, do: {:ok, r}, else: {:refused, {:bad, :change}}), []}
       else
         Table.update(s.db, r.id, [{:updated_at, s.clock.()} | fields])
 
@@ -554,7 +593,7 @@ defmodule CodingAgentFramework.Records do
         moved = fields[:status] != nil
 
         if moved or fields[:priority] != nil do
-          fact(s, r.id, by, if(moved, do: "moved", else: "prioritized"), if(moved, do: mover),
+          fact(s, r, by, if(moved, do: "moved", else: "prioritized"), if(moved, do: mover),
             from_status: fields[:status] && r.status,
             to_status: fields[:status],
             priority: fields[:priority],
@@ -563,9 +602,31 @@ defmodule CodingAgentFramework.Records do
         end
 
         # A type change is its own history row, its reason the old type and the new.
-        if typed, do: fact(s, r.id, by, "typed", nil, reason: "#{r.type || "none"} -> #{type}")
+        if typed, do: fact(s, r, by, "typed", nil, reason: typed_reason(r, type, change))
 
         {{:ok, view(s, Table.row(s.db, r.id))}, [r.id]}
+      end
+    end
+    |> written()
+  end
+
+  defp write(_s, {:edit, _by, _key, change}) when not is_map(change),
+    do: {:refused, {:bad, :change}}
+
+  defp write(s, {:edit, by, key, change}) do
+    with true <- mover(s, by) in ~w(operator main) or {:refused, {:not_a_mover, by}},
+         {:ok, text} <- edit_text(change),
+         :ok <- optional(change[:reason], &is_binary/1, :reason),
+         {:ok, r} <- live(s, key) do
+      case Enum.reject(text, fn {field, v} -> Map.fetch!(r, field) == v end) do
+        [] ->
+          {{:ok, r}, []}
+
+        fields ->
+          Table.update(s.db, r.id, [{:updated_at, s.clock.()} | fields])
+          old = [old_title: r.title, old_body: r.body]
+          fact(s, r, by, "edited", nil, [{:reason, change[:reason]} | old])
+          {{:ok, view(s, Table.row(s.db, r.id))}, [r.id]}
       end
     end
     |> written()
@@ -576,7 +637,7 @@ defmodule CodingAgentFramework.Records do
          {:ok, r} <- live(s, key) do
       now = s.clock.()
       Table.update(s.db, r.id, deleted_at: now, updated_at: now)
-      fact(s, r.id, by, "deleted", nil, reason: reason)
+      fact(s, r, by, "deleted", nil, reason: reason)
       {{:ok, view(s, Table.row(s.db, r.id))}, [r.id]}
     end
     |> written()
@@ -590,8 +651,15 @@ defmodule CodingAgentFramework.Records do
              {:refused, {:bad, :alias}},
          {:ok, r, _} <- find(s, key) do
       case Table.add_alias(s.db, name, r.id, s.clock.()) do
-        :ok -> {:ok, [r.id]}
-        {:taken, _} -> {{:refused, {:alias_taken, name}}, []}
+        :written ->
+          fact(s, r, "app", "aliased", nil, reason: name)
+          {:ok, [r.id]}
+
+        :already ->
+          {:ok, []}
+
+        {:taken, _} ->
+          {{:refused, {:alias_taken, name}}, []}
       end
     end
     |> written()
@@ -691,7 +759,7 @@ defmodule CodingAgentFramework.Records do
     if allowed do
       Table.update(s.db, r.id, status: to, blocked_from: left(s, r, to), updated_at: s.clock.())
 
-      fact(s, r.id, by, "moved", "event",
+      fact(s, r, by, "moved", "event",
         from_status: r.status,
         to_status: to,
         reason: reason
@@ -699,7 +767,7 @@ defmodule CodingAgentFramework.Records do
 
       "moved"
     else
-      fact(s, r.id, by, "event_not_moved", "event",
+      fact(s, r, by, "event_not_moved", "event",
         from_status: r.status,
         to_status: to,
         reason: reason
@@ -847,7 +915,7 @@ defmodule CodingAgentFramework.Records do
         updated_at: now
       )
 
-    fact(s, id, "records", "created", "records",
+    fact(s, %{id: id, project: nil}, "records", "created", "records",
       to_status: s.table.create,
       reason: "unrecorded_request"
     )
@@ -1152,8 +1220,45 @@ defmodule CodingAgentFramework.Records do
   defp mover(s, by) when is_binary(by), do: to_string(s.role.(by))
   defp mover(_s, _by), do: "unknown"
 
-  defp fact(s, id, by, fact, mover, fields) do
-    Table.fact(s.db, [record: id, fact: fact, mover: mover, by: by, at: s.clock.()] ++ fields)
+  # One fact of record `r`, in the write's transaction, with the project it has now.
+  defp fact(s, r, by, fact, mover, fields) do
+    row = [record: r.id, project: r.project, fact: fact, mover: mover, by: by, at: s.clock.()]
+    Table.fact(s.db, row ++ fields)
+  end
+
+  # A link's one fact: of the record it goes from, naming the one it goes to.
+  defp link_fact(s, by, fact, a, type, b),
+    do: fact(s, a, by, fact, nil, other: b.id, other_project: b.project, link_type: type)
+
+  # The facts that name `r`, their records as keys.
+  defp fact_views(s, r) do
+    facts = Table.facts(s.db, r.id)
+    ids = facts |> Enum.flat_map(&[&1.record, &1.other]) |> Enum.uniq() |> Enum.reject(&is_nil/1)
+    keys = Map.new(ids, &{&1, key(s, Table.row(s.db, &1))})
+
+    for f <- facts do
+      f
+      |> Map.drop([:record, :link_type])
+      |> Map.merge(%{key: keys[f.record], other: keys[f.other], type: f.link_type})
+    end
+  end
+
+  defp typed_reason(r, type, change) do
+    reason = change[:reason]
+    why = if is_binary(reason) and String.trim(reason) != "", do: ": " <> reason, else: ""
+    "#{r.type || "none"} -> #{type}" <> why
+  end
+
+  # An edit's fields, those given: a key that is there with nil is a body taken away.
+  defp edit_text(change) do
+    given = Map.take(change, [:title, :body])
+
+    with true <- given != %{} or {:refused, {:bad, :change}},
+         {:ok, title} <-
+           if(is_map_key(given, :title), do: line(given.title, :title), else: {:ok, nil}),
+         :ok <- optional(given[:body], &is_binary/1, :body) do
+      {:ok, if(title, do: %{given | title: title}, else: given)}
+    end
   end
 
   defp fetch_in(map, field, allowed) do
