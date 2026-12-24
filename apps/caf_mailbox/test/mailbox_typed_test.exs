@@ -415,7 +415,10 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     # Typed once, within its take bound.
     user_line(main, line1)
     assert {:ok, %{again: 0}} = until(ctx, one, &(&1.status == "delivered"))
-    assert %{status: "queued"} = Table.get(ctx.mtable, two)
+    # A pass that read the turn before it ran may have marked the row: the Inlet reads the turn
+    # again before it types, refuses, and the row is queued again.
+    assert {:ok, _} = until(ctx, two, &(&1.status == "queued"))
+    assert [^line1] = ScreenStandIn.submitted(ctx.dir)
 
     set_turn(ctx, main, "idle")
     assert {:ok, [^line1, "From d1 (message): two [delivery " <> _ = line2]} = submitted(ctx, 2)

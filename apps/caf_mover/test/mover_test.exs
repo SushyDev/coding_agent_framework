@@ -1730,7 +1730,7 @@ defmodule CodingAgentFramework.MoverTest do
         {MailboxGate,
          mailbox: ctx.mailbox,
          answer: fn
-           {:notify, _, _, "drain:" <> _, _, _, _, _} -> {:answer, {:ok, {:queued, 0}}}
+           {:notify, _, _, "drain:" <> _, _, _, _, _, _} -> {:answer, {:ok, {:queued, 0}}}
            _ -> :pass
          end}
       )
@@ -1806,7 +1806,7 @@ defmodule CodingAgentFramework.MoverTest do
     tick(ctx, 1_000)
     :sys.get_state(mover())
 
-    assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _}] =
+    assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _, _}] =
              MailboxGate.answered(d.gate)
 
     assert text =~ "pid #{d.child.pid}" and text =~ "sleep"

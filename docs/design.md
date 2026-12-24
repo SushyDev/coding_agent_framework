@@ -434,7 +434,8 @@ answered, then comes as one message from the framework, `Outcome of your <tool> 
 the message is stored. The message is stored under the key `mcp-call:<id>`, and `Mailbox`
 stores one row per key. At start, `MCP` sends each row still `later` the outcome `unknown{cut}`
 under that key, so a worker the restart killed loses no outcome, and one that ran on adds no
-second message. The operator's calls answer their outcome as before, since no message reaches
+second message. The message is a `now` row (F-859), so a caller whose turn still runs reads it at
+its next tool call. An outcome `Mailbox` did not store is logged with its call's id. The operator's calls answer their outcome as before, since no message reaches
 the operator. An extension's tool opts in with `later`, a function of the args. A plain
 `records` read stays synchronous.
 
@@ -6258,7 +6259,8 @@ which would say it never went in. Each of those settles is a row in `Acts` as th
 mode is the default, and any other value is refused `{:bad, :mode}`. A `now` row to a session
 whose turn runs goes in as the `additionalContext` of that turn's next held `PostToolUse`
 answer, by the `tool_context` transport. A `next_turn` row waits for the turn's end. Only a
-message has a mode: a brief, a reply, a notice and an answer go at the turn's end.
+message has a mode: a brief, a reply, a notice and an answer go at the turn's end. The app's or
+the framework's own word (`Mailbox.notify/4`) goes at the turn's end unless its `mode:` is `now`.
 
 - **Take.** `Intake` asks `Mailbox.tool_context/6` once the app's `post_tool_use` callback (a
   pass without one) answered a pass, a context or a replacement, never for a subagent's call (its

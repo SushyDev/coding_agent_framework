@@ -162,7 +162,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldSeatNotice do
   def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, held: nil}}
 
   @impl true
-  def handle_call({:notify, _, _, "seat:" <> _ = key, _, _, _, _}, from, %{held: nil} = s) do
+  def handle_call({:notify, _, _, "seat:" <> _ = key, _, _, _, _, _}, from, %{held: nil} = s) do
     send(s.test, {:holding, key})
     {:noreply, %{s | held: from}}
   end

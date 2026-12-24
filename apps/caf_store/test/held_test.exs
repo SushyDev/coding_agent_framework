@@ -23,7 +23,8 @@ defmodule CodingAgentFramework.Store.HeldTest do
 
     log = capture_log(fn -> write_held(db) end)
 
-    [line] = for l <- String.split(log, "\n"), l =~ "held the write lock", do: l
+    # Another file's write may log in the same moment: only this process's line counts.
+    [line] = for l <- String.split(log, "\n"), l =~ "held the write lock", l =~ "#{name}", do: l
     [_, ms, body, commit] = Regex.run(~r/lock (\d+) ms \(body (\d+) ms, commit (\d+) ms\)/, line)
     assert String.to_integer(body) >= 150
     assert String.to_integer(ms) == String.to_integer(body) + String.to_integer(commit)

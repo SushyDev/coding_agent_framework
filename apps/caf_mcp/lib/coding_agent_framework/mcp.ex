@@ -1429,10 +1429,19 @@ defmodule CodingAgentFramework.MCP do
         encoded = JSON.encode!(json(outcome))
         text = Later.text(id, tool, encoded)
 
-        case mod.notify(server, agent, text, key: Later.key(id), timeout: ctx.step) do
-          {:ok, _} -> ask(mcp, {:answered, id, encoded, nil})
+        # `:now`: the caller's turn often still runs, and it acts on the outcome (F-859).
+        opts = [key: Later.key(id), mode: :now, timeout: ctx.step]
+
+        case mod.notify(server, agent, text, opts) do
+          {:ok, _} ->
+            ask(mcp, {:answered, id, encoded, nil})
+
           # The row stays `later`: the next start's sweep tells it unknown.
-          _not_stored -> :ok
+          not_stored ->
+            Logger.error(
+              "MCP: the outcome of #{agent}'s #{tool} call #{id} was not stored as a message: " <>
+                "#{inspect(not_stored)}; the next start tells it unknown"
+            )
         end
       end
     })
@@ -3450,7 +3459,9 @@ defmodule CodingAgentFramework.MCP do
     rows = Enum.filter(Table.laters(s.db), &(&1.id in s.cut))
 
     step = fn %{id: id, agent: agent, tool: tool}, s ->
-      case mod.notify(server, agent, Later.text(id, tool, encoded), key: Later.key(id)) do
+      opts = [key: Later.key(id), mode: :now]
+
+      case mod.notify(server, agent, Later.text(id, tool, encoded), opts) do
         {:unknown, _} -> :ok
         _told_or_refused -> Table.answered(s.db, id, encoded, nil)
       end

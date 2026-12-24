@@ -2,16 +2,18 @@ defmodule CodingAgentFramework.MailboxGate do
   @moduledoc """
   A stand-in for `Mailbox` in front of the real one, as the `Mover`'s `mailbox:`: each call goes
   on to the real `Mailbox`, except those `answer` answers itself. `answer` is a function of the
-  request (`{:notify, to, text, key, kind, from}`, `{:launch, to, deadline, via}`, …) that
+  request (`{:notify, to, text, key, kind, from, wake, quiet, mode}`,
+  `{:launch, to, deadline, via}`, …) that
   answers `:pass` or `{:answer, reply}`. It lets a test make one answer of `Mailbox` unknown
   while the rest of it runs for real.
 
       gate = start_supervised!({MailboxGate, mailbox: mailbox, answer: fn
-        {:notify, _, _, _, _, _} -> {:answer, {:unknown, :cannot_store}}
+        {:notify, _, _, _, _, _, _, _, _} -> {:answer, {:unknown, :cannot_store}}
         _ -> :pass
       end})
       MailboxGate.answered(gate)
-      #=> [{:notify, "d1", "This session was moved …", "move:d1:…", :notice, "framework"}]
+      #=> [{:notify, "d1", "This session was moved …", "move:d1:…", :notice, "framework", true,
+      #=>   false, :next_turn}]
   """
 
   use GenServer
