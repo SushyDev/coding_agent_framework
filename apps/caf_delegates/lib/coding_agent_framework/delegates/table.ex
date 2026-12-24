@@ -169,11 +169,12 @@ defmodule CodingAgentFramework.Delegates.Table do
   """
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path) do
-    with {:ok, db} <- Store.open(path, @schema, added: @added) do
+    finish = fn db ->
       Store.convert(db, "delegates", [:reason])
       :ok = Clock.ensure(db)
-      {:ok, db}
     end
+
+    Store.open(path, @schema, added: @added, finish: finish)
   end
 
   @doc "Opens the file at `path` for a reader of its own (`Delegates.Work`): it converts nothing."

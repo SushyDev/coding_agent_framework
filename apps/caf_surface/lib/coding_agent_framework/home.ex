@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.Home do
   unasked (F-214's new-3).
 
   A pure module: it starts no process and keeps no connection. The read and the write of the
-  mark are one immediate transaction (`Store.write/3`). A start marks the home only once it
+  mark are one immediate transaction (`Store.write/4`). A start marks the home only once it
   holds it (`CodingAgentFramework.Home.Lock`, F-215), so no two trees mark one home at once;
   the transaction still keeps the read and the write together for any other writer of
   `caf.db`.
@@ -60,16 +60,19 @@ defmodule CodingAgentFramework.Home do
   was marked `agents` for the rows it already held, and `config` starts agents);
   `{:refused, {:home_kind, recorded}}` when the mark, or the rows of a home with none, say the
   other kind, writing nothing but that mark; `{:refused, {:sqlite, reason}}` when the database
-  cannot be opened; or `{:unknown, {:home_mark, text}}` when a statement failed, so that the
-  mark may or may not be written.
+  cannot be opened, `{:busy, path, ms}` its reason when another connection held it for all of
+  `Store.start_bound/0`, the bound of every open at a start (F-855); or `{:unknown,
+  {:home_mark, text}}` when a statement failed, so that the mark may or may not be written.
   """
   @spec mark(Config.t()) :: :ok | {:refused, term} | {:unknown, term}
   def mark(%Config{} = c) do
     wanted = wanted(c)
+    bound = Store.start_bound()
 
-    case Store.write(path(c), @schema, &claim(&1, wanted)) do
+    case Store.write(path(c), @schema, &claim(&1, wanted), wait: bound) do
       {:ok, ^wanted} -> :ok
       {:ok, recorded} -> {:refused, {:home_kind, recorded}}
+      {:refused, {:sqlite, :busy}} -> {:refused, {:sqlite, {:busy, path(c), bound}}}
       {:refused, _} = refused -> refused
     end
   rescue

@@ -220,11 +220,9 @@ defmodule CodingAgentFramework.Intake.Table do
   @doc "Opens (and creates) the file at `path`, with the tables. A reader opens its own."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path) do
-    with {:ok, db} <- Store.open(path, @schema, @open) do
-      # A problem an earlier build stored as `inspect` text (F-130's new-2).
-      Store.convert(db, "intake_events", [:problem])
-      {:ok, db}
-    end
+    # A problem an earlier build stored as `inspect` text (F-130's new-2).
+    finish = &Store.convert(&1, "intake_events", [:problem])
+    Store.open(path, @schema, @open ++ [finish: finish])
   end
 
   @doc """

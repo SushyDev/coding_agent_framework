@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.WatchTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Watch
+  alias CodingAgentFramework.{Store, Watch}
   alias CodingAgentFramework.Watch.Table
 
   doctest Watch
@@ -48,6 +48,36 @@ defmodule CodingAgentFramework.WatchTest do
     assert {:refused, {:unknown_kind, "stuck"}} = Watch.record(ctx.watch, symptom("k1", "stuck"))
     assert {:refused, {:bad, :symptom}} = Watch.record(ctx.watch, %{kind: "lost_viewer"})
     assert {:refused, {:bad, :filter}} = Watch.read(ctx.watch, color: "red")
+  end
+
+  # F-855: the open at a start waits longer than a write of a part that runs.
+  @tag :capture_log
+  test "a store held as the part starts is waited for; held later, a write keeps its bound" do
+    db = Path.join(test_dir(), "held.db")
+    me = self()
+
+    holder =
+      spawn_link(fn ->
+        {:ok, held} = Store.hold(db)
+        send(me, :held)
+        receive(do: (:let_go -> Store.let_go(held)))
+        send(me, :let_go)
+      end)
+
+    assert_receive :held
+    Process.send_after(holder, :let_go, 3_000)
+    watch = start_supervised!({Watch, db: db, remedies: @remedies})
+    assert_receive :let_go, scaled(5_000)
+    assert {:ok, %{status: "open"}} = Watch.record(watch, symptom("k1"))
+
+    {:ok, held} = Store.hold(db)
+    began = System.monotonic_time(:millisecond)
+    assert Watch.record(watch, symptom("k2"), timeout: scaled(10_000)) == {:unknown, :store_busy}
+    ms = System.monotonic_time(:millisecond) - began
+    Store.let_go(held)
+
+    assert ms >= Store.busy_bound() and ms <= Store.busy_bound() + scaled(500)
+    assert {:ok, %{status: "open"}} = Watch.record(watch, symptom("k2"))
   end
 
   test "a state is asked once, and its prompt answered once", ctx do
