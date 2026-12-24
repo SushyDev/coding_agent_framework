@@ -1636,7 +1636,8 @@ defmodule CodingAgentFramework.Jobs do
       # A row whose start or run was under way lost its call with the restart: it is owed.
       # Nothing of an `asked` row reached the host: it is interrupted, handed on once, never run.
       # The rows are read here and written after the start (`mark/1`, F-810), so a busy store
-      # fails no start.
+      # fails no start, but the first open after an update that adds a column or an index:
+      # `Table.open/1` above writes it, and is refused when the store stays busy.
       marks =
         for row <- Table.cut(db) do
           if row.state == "asked",
@@ -1798,7 +1799,7 @@ defmodule CodingAgentFramework.Jobs do
     %{s | marks: []}
   end
 
-  defp read?(request) when request in [:config, :rows, :host_work], do: true
+  defp read?(request) when request in [:config, :rows, :owed, :cloned, :host_work], do: true
   defp read?({kind, _key}) when kind in [:get, :history, :config], do: true
   defp read?(_request), do: false
 
@@ -1843,6 +1844,8 @@ defmodule CodingAgentFramework.Jobs do
   defp handle_request({:worked, _id, _fields}, _from, s), do: {:reply, {:refused, :stale}, s}
   defp handle_request({:dropped, _id}, _from, s), do: {:reply, {:refused, :stale}, s}
   defp handle_request(:rows, _from, s), do: {:reply, Table.all(s.db), s}
+  defp handle_request(:owed, _from, s), do: {:reply, Table.owed(s.db), s}
+  defp handle_request(:cloned, _from, s), do: {:reply, Table.cloned(s.db), s}
   defp handle_request({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
   defp handle_request({:history, key}, _from, s), do: {:reply, History.of(s.db, key), s}
   defp handle_request({:of_run, run}, _from, s), do: {:reply, Table.of_run(s.db, run), s}
@@ -1851,7 +1854,7 @@ defmodule CodingAgentFramework.Jobs do
   # A started job's row was written `asked` at its start (F-576): its own runner takes it on,
   # with its key and starter kept, and is already watched.
   defp handle_request({:ask, %{id: id} = row, caller, alone}, _from, s) do
-    other = if alone, do: busy(s.db, row)
+    other = if alone, do: Table.open_beside(s.db, row)
     kept = Table.get(s.db, id)
     adopt = match?(%{state: "asked"}, kept) and {id, caller} in Map.values(s.runners)
 
@@ -1953,7 +1956,7 @@ defmodule CodingAgentFramework.Jobs do
             write(s, %{row | state: "refused", reason: "run_ended", retry_at: nil})
             {:reply, {:refused, {:run_ended, other.id}}, forget(s, id, %{state: "refused"})}
 
-          holder = place && place.alone && busy(s.db, granted) ->
+          holder = place && place.alone && Table.open_beside(s.db, granted) ->
             # The grant is the row's still, as a placement refused away keeps it: every grant
             # of the run counts toward its fence.
             write(s, %{granted | state: "refused", reason: "copy_busy", retry_at: nil})
@@ -2052,14 +2055,6 @@ defmodule CodingAgentFramework.Jobs do
 
   defp forget(s, _id, _fields), do: s
 
-  # Another row of the same copy that may still start, runs, or ran with its end not yet read.
-  defp busy(db, row) do
-    Enum.find_value(Table.all(db), fn r ->
-      same = {r.host, r.project, r.name} == {row.host, row.project, row.name}
-      if same and r.state in @open and r.id != row.id, do: r.id
-    end)
-  end
-
   # F-760: once `init` settled its rows, a turn kept `starting` for a row that owes nothing goes
   # back. A service's turn is `Services`' own (`service:<name>`).
   defp kept(s) do
@@ -2082,11 +2077,8 @@ defmodule CodingAgentFramework.Jobs do
   # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
   # starter (F-576). Then the host work reads each owed row's job on its host.
   defp settle_owed(s) do
-    for %{late: "owed", state: state} = row <- Table.all(s.db), state in @ended, do: write(s, row)
-
-    for %{key: key, woke: nil, state: state, id: id} <- Table.all(s.db),
-        is_binary(key) and state in @ended,
-        do: wake(s, id)
+    for %{state: state} = row <- Table.owed(s.db), state in @ended, do: write(s, row)
+    for id <- Table.unwoken(s.db), do: wake(s, id)
 
     host_work(s, :settle)
   end
@@ -2125,8 +2117,8 @@ defmodule CodingAgentFramework.Jobs do
   # Reads each owed row's job on the host once; its end is written by `Jobs`, the one writer
   # that hands it on. A row still live, or unread, waits for the next cue.
   defp work(jobs, config, :settle) do
-    with rows when is_list(rows) <- call(jobs, :rows) do
-      for %{late: "owed"} = row <- rows do
+    with rows when is_list(rows) <- call(jobs, :owed) do
+      for row <- rows do
         put = &call(jobs, {:worked, row.id, &1})
 
         with {:ok, ctx} <- context_of(config, row.id, row, @settle_read, :reach) do
@@ -2137,7 +2129,7 @@ defmodule CodingAgentFramework.Jobs do
         end
       end
 
-      with rows when is_list(rows) <- call(jobs, :rows), do: drop_clones(jobs, config, rows)
+      with rows when is_list(rows) <- call(jobs, :cloned), do: drop_clones(jobs, config, rows)
     end
   end
 
