@@ -16,6 +16,9 @@ defmodule CafRecords.MixProject do
     ]
   end
 
+  # A plan's steps are kept as their digest.
+  def application, do: [extra_applications: [:crypto]]
+
   defp deps do
     [
       {:caf_delegates, in_umbrella: true},

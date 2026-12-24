@@ -6993,6 +6993,16 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   (`Break_RecordPlans_UnlinkForgets`). The operator gives a place up with `release: true`, one
   fact, `released`. The slots go with the container's last such place. A `blocks` link holds
   against the operator too, and a refused `block_order` names in `placed` whom the operator placed.
+- **A plan is all or none** (F-883, `RecordPlans.tla`). `Records.plan/3` writes several creates,
+  edits, moves, links, unlinks and places in one transaction, by the operator or a main session,
+  each step with a reason and checked as its single act on what the steps before it wrote. The
+  first step refused undoes them all (`AllOrNone`). The plan names the project its caller read and
+  the `seen` of that read: a step on another project's record is refused, and so is a plan when
+  what a step changes has a newer fact, `{:changed, …}` with every such part (`NoLostUpdate`). It
+  carries a key of the caller's own, kept in `record_plans` with its answer, so the same plan sent
+  again after an unknown answer writes nothing and answers the same (`PlanOnce`). It has at most
+  50 steps, and its bodies at most 1,048,576 bytes together, as it holds the shared file's write
+  lock throughout; both are checked before the lock is taken.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
