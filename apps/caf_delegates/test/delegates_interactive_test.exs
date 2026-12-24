@@ -1823,7 +1823,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # the settles it runs.
   test "ten offsets of a working delegate leave one timer, and one settle answers the queue",
        ctx do
-    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000])
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid)
@@ -1869,7 +1869,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # F-860b: a stall is told at its bound by the one wake alone. 59 s in on the app's clock, a
   # settle arms the wake at the bound, the least wait from now; no cue comes after it.
   test "a stall is told at its bound by the one wake, with no cue", ctx do
-    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000])
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid)
@@ -1909,7 +1909,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # `answer`, its stall seen, and the app's clock at the stall bound of 60 s.
   defp stall_at_bound(ctx, answer) do
     standin = start_supervised!({__MODULE__.NotTakenStall, {ctx.mailbox, self(), answer}})
-    ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000, mailbox: standin])
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, stall_bound: 60_000, mailbox: standin))
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid)

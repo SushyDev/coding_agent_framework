@@ -224,6 +224,9 @@ defmodule CodingAgentFramework.Delegates do
   # F-860b: the least wait (ms) of the one wake a settle arms, for a time already past or soon
   # to come, so a held part makes no busy loop.
   @least_wake 1_000
+  # F-860b: the slack (ms) of a kept timer's wait over its time on the app's clock now, for the
+  # whole milliseconds both round to (`in_time?/2`).
+  @wake_slack 10
   # What a fix's read leaves of the caller's bound, for the answer to reach it in time.
   @room 500
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
@@ -1075,13 +1078,15 @@ defmodule CodingAgentFramework.Delegates do
   defp quiet_at(_s, %{retry: at}) when is_integer(at), do: at
   defp quiet_at(s, entry), do: entry.since + s.end_bound
 
-  # The one timer at `at` (the app's clock), replacing the last; nil cancels it. A pending
-  # timer at the same time is kept.
-  defp arm(%{wake: %{ref: ref, at: at}} = s, at) when is_reference(ref) do
-    if pending?(ref), do: s, else: arm(%{s | wake: nil}, at)
+  # The one timer at `at` (the app's clock), replacing the last; nil cancels it. A timer at the
+  # same time is kept while it is in time (`in_time?/2`).
+  defp arm(%{wake: %{at: at} = wake} = s, at) do
+    if in_time?(s, wake), do: s, else: rearm(s, at)
   end
 
-  defp arm(s, at) do
+  defp arm(s, at), do: rearm(s, at)
+
+  defp rearm(s, at) do
     if s.wake, do: Process.cancel_timer(s.wake.ref)
 
     wake =
@@ -1090,12 +1095,23 @@ defmodule CodingAgentFramework.Delegates do
     %{s | wake: wake}
   end
 
-  defp pending?(ref), do: is_integer(Process.read_timer(ref))
+  # The timer's wait runs in real time; `at` is on the app's clock. A pending timer is in time
+  # when it fires no later than `at` reads on the app's clock now, within `@wake_slack` for the
+  # whole milliseconds both round to. So a clock that jumped forward (a suspend, a correction)
+  # arms it again, at what is left. A clock that went back makes the timer early: its settle
+  # finds the time not yet come and arms again (`OneWake.tla`'s early `Fire`).
+  defp in_time?(s, %{ref: ref, at: at}) do
+    case Process.read_timer(ref) do
+      left when is_integer(left) -> left <= max(at - s.clock.(), 0) + @wake_slack
+      false -> false
+    end
+  end
 
-  # A time kept by a step outside a settle moves the one wake sooner, never later. Within a
+  # A time kept by a step outside a settle moves the one wake sooner, never later: a timer at
+  # or before it is kept while in time, and armed again at its own time when not. Within a
   # settle, its end arms the wake.
-  defp sooner(%{walked: nil, wake: %{ref: ref, at: pending}} = s, at) when pending <= at do
-    if pending?(ref), do: s, else: arm(s, at)
+  defp sooner(%{walked: nil, wake: %{at: pending} = wake} = s, at) when pending <= at do
+    if in_time?(s, wake), do: s, else: rearm(s, pending)
   end
 
   defp sooner(%{walked: nil} = s, at), do: arm(s, at)
