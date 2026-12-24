@@ -5,24 +5,50 @@ defmodule CodingAgentFramework.StreamFoldTest do
 
   alias CodingAgentFramework.Stream.{Fold, Line}
 
-  # F-570: the whole text of an error result, trimmed, is the rule; a line inside any longer
-  # text never is, whatever text surrounds it.
-  property "a lost login is read only from an error result whose whole text is its line" do
+  # F-857: the turn's last assistant line's `error` is the rule, never the text. With the field,
+  # any text marks, a line the table does not know as expired; without it, no text does.
+  property "a lost login is read from the assistant line's error, never from the text" do
     check all(
             line <-
               member_of([
                 "Login expired · Please run /login",
+                "Login reached its time limit · Please run /login",
+                "OAuth token revoked · Please run /login",
                 "Not logged in · Please run /login"
               ]),
-            before <- string(:printable, min_length: 1),
-            after_text <- string(:printable),
-            String.trim(before) != ""
+            other <- string(:printable),
+            error <- member_of([nil, "rate_limit", "server_error", "unknown"])
           ) do
-      assert Fold.logged_out(%{is_error: true, text: " #{line}\n"}) in [:expired, :logged_out]
-      assert Fold.logged_out(%{is_error: false, text: line}) == nil
-      assert Fold.logged_out(%{is_error: true, text: before <> line <> after_text}) == nil
-      assert Fold.logged_out(%{is_error: true, text: before <> "\n" <> line}) == nil
+      lost = fn text -> %{is_error: true, error: "authentication_failed", text: text} end
+      assert Fold.logged_out(lost.(" #{line}\n")) in [:expired, :logged_out]
+      assert Fold.lost_reason(line) |> elem(0) == :known
+
+      assert Fold.logged_out(lost.(other)) ==
+               Fold.lost_reason(other) |> elem(1)
+
+      assert Fold.logged_out(%{is_error: true, error: error, text: line}) == nil
+      assert Fold.logged_out(%{is_error: true, text: line}) == nil
     end
+  end
+
+  # F-857: the field rides from the assistant line onto its turn's result, and the next turn's
+  # result, with no such line, carries none.
+  test "a lost login's assistant line marks its turn's result, and only that one" do
+    lines = [
+      ~s({"type":"assistant","error":"authentication_failed","message":{"content":[]}}),
+      ~s({"type":"result","is_error":true,"result":"Login reached its time limit · ) <>
+        ~s(Please run /login","user_message_uuids":["u1"]}),
+      ~s({"type":"assistant","message":{"content":[]}}),
+      ~s({"type":"result","is_error":false,"result":"done","user_message_uuids":["u2"]})
+    ]
+
+    [first, second] =
+      for n <- [2, 4] do
+        Fold.take(Fold.new(), Enum.join(Enum.take(lines, n), "\n") <> "\n").last_result
+      end
+
+    assert Fold.logged_out(first) == :expired
+    assert Fold.logged_out(second) == nil
   end
 
   property "every message is one whole JSON line that decodes to its text" do
@@ -47,7 +73,7 @@ defmodule CodingAgentFramework.StreamFoldTest do
     end
   end
 
-  @empty %{text: "", subtype: nil, is_error: nil}
+  @empty %{text: "", subtype: nil, is_error: nil, error: nil}
 
   test "a message's outcome: its result only once delivered and named by a result" do
     fold = Fold.mark(Fold.new(), {:message, "m1", "hi"}, "", 0)
@@ -74,10 +100,10 @@ defmodule CodingAgentFramework.StreamFoldTest do
       |> named(["m2"], %{"subtype" => "error_during_execution", "is_error" => true})
 
     assert Fold.outcome(fold, "m1") ==
-             {:result, %{text: "yes", subtype: "success", is_error: false}}
+             {:result, %{text: "yes", subtype: "success", is_error: false, error: nil}}
 
     assert Fold.outcome(fold, "m2") ==
-             {:result, %{text: "", subtype: "error_during_execution", is_error: true}}
+             {:result, %{text: "", subtype: "error_during_execution", is_error: true, error: nil}}
 
     assert fold.last_result.subtype == "error_during_execution"
   end
@@ -126,7 +152,10 @@ defmodule CodingAgentFramework.StreamFoldTest do
 
     own = named(own, [], %{"result" => "the command ended", "uuid" => "r-own"})
     assert own.idle
-    assert Fold.outcome(own, "b1") == {:result, %{text: "report", subtype: nil, is_error: nil}}
+
+    assert Fold.outcome(own, "b1") ==
+             {:result, %{text: "report", subtype: nil, is_error: nil, error: nil}}
+
     assert [%{uuid: "r-own", text: "the command ended"}] = own.own
   end
 

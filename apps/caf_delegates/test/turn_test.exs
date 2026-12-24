@@ -59,27 +59,38 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
     assert {:finished, %{text: ""}} = Turn.next(@row, done)
   end
 
-  # F-570, `Login.tla`'s Read and NoReportLoggedOut: an error result whose whole text is a lost
-  # login's line is no report. Its near misses are: a reply that is not an error, one that
-  # quotes the line inside a longer answer, and one whose last line alone is the line.
+  # F-570 and F-857, `Login.tla`'s Read and NoReportLoggedOut: a result whose turn's last
+  # assistant line carries `error: "authentication_failed"` is no report, whatever its text; a
+  # line Claude Code adds later reads expired. Its near misses carry no such field: the line as
+  # a plain error, another error, and a reply that quotes the line.
   test "a result that reads the login lost is no report; a reply that quotes it is one" do
     delivered = %{"b1" => %{state: :delivered}}
     expired = "Login expired · Please run /login"
-    lost = fn text, error -> Map.put(result(text, "b1"), :is_error, error) end
+    auth = "authentication_failed"
 
-    assert {:logged_out, :expired} = Turn.next(@row, fold(delivered, true, lost.(expired, true)))
+    lost = fn text, error ->
+      Map.merge(result(text, "b1"), %{is_error: error != nil, error: error})
+    end
+
+    assert {:logged_out, :expired} = Turn.next(@row, fold(delivered, true, lost.(expired, auth)))
 
     assert {:logged_out, :logged_out} =
              Turn.next(
                @row,
-               fold(delivered, true, lost.("Not logged in · Please run /login\n", true))
+               fold(delivered, true, lost.("Not logged in · Please run /login\n", auth))
+             )
+
+    assert {:logged_out, :expired} =
+             Turn.next(
+               @row,
+               fold(delivered, true, lost.("Session over · Please run /login", auth))
              )
 
     for {text, error} <- [
-          {expired, false},
           {expired, nil},
-          {"The CLI said \"#{expired}\" once; I logged in and finished.", true},
-          {"Here is my report.\n#{expired}", true}
+          {expired, "rate_limit"},
+          {"The CLI said \"#{expired}\" once; I logged in and finished.", nil},
+          {"Here is my report.\n#{expired}", nil}
         ] do
       assert {:finished, %{text: ^text}} =
                Turn.next(@row, fold(delivered, true, lost.(text, error)))

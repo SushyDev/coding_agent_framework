@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Grants, Inlet, Logins, Mailbox, ScreenStandIn}
+  alias CodingAgentFramework.{Accounts, Grants, Inlet, Logins, Mailbox, ScreenStandIn, Tmux}
   alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts}
   alias CodingAgentFramework.Mailbox.Table
 
@@ -57,9 +57,15 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
     logins = start_supervised!({Logins, lopts})
     inlet = start_supervised!({Inlet, tmux: ctx.server})
-    lost = &Logins.lost(logins, &1, &2, timeout: 5_000)
+    lost = &Logins.lost(logins, &1, &2, session: &3, timeout: 5_000)
+
+    pane = fn account, session ->
+      send(me, {:pane_login, account, session})
+      Logins.pane_login(logins, account, session, timeout: 5_000)
+    end
+
     :ok = stop_supervised(Sessions)
-    opts = Keyword.merge(ctx.opts, inlet: inlet, look: 50, logged_out: lost)
+    opts = Keyword.merge(ctx.opts, inlet: inlet, look: 50, logged_out: lost, pane_login: pane)
     sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :lost))
 
     tree = [
@@ -129,6 +135,40 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     assert {:ok, false} = Logins.marked(ctx.logins, "spare")
   end
 
+  # F-857, `Login.tla`'s PaneRead: a person types `/login` into the pane, whose success line the
+  # look reads. The session failed under the mark, so the login is checked once for that line;
+  # the check reads it logged in and clears the mark, and the held row goes in. Each look reads
+  # the line until the row's turn draws under it, so a second check would show here.
+  test "a pane login's success line checks the login once and lets the held row in", ctx do
+    main = lost_session(ctx)
+    sid = main.session_id
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
+    cue(ctx)
+    assert %{status: "queued"} = Table.get(ctx.mtable, one)
+
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    pane = Enum.find_value(panes, &(&1.tag == "main" && &1.pane))
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "main", {:text, "/login"})
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "main", {:keys, ["Enter"]})
+
+    assert_receive {:pane_login, "work", ^sid}, scaled(10_000)
+    assert {:ok, false} = await(fn -> unmarked(ctx) end, scaled(10_000))
+    cued(ctx.mailbox, %{topic: "logins:test", ids: []})
+
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+    line = "From d1 (message): go on [delivery #{uuid}]"
+    assert {:ok, ["hello", "/login", ^line]} = submitted(ctx, 3)
+    refute_received {:pane_login, _, _}
+  end
+
+  defp unmarked(ctx) do
+    case Logins.marked(ctx.logins, "work") do
+      {:ok, false} -> {:ok, false}
+      {:ok, true} -> {:not_yet, true}
+      other -> other
+    end
+  end
+
   # Starts `main`, whose first typed turn ends on the logged-out line, and waits until the
   # account is marked and the look recorded the line on the row.
   defp lost_session(ctx) do
@@ -143,7 +183,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     assert {:ok, %{"reason" => "expired"}} = await(fn -> record(ctx) end, scaled(10_000))
     assert {:ok, true} = Logins.marked(ctx.logins, "work")
     {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
-    %{pid: pid, transcript: transcript}
+    %{pid: pid, transcript: transcript, session_id: sid}
   end
 
   defp record(ctx) do

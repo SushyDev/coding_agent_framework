@@ -177,6 +177,34 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     end
   end
 
+  # F-857's recordings (`apps/caf_real/test/cli_pane_login_test.exs`) at 200 columns, out of the
+  # manifest. The turn sent again after the login draws its retry line under the success line.
+  test "a pane login's success line reads past the retry line, and only while it is last" do
+    success = fixture("pane-login-success.ansi")
+    assert success =~ "retrying in 1s"
+    assert {:ok, %{state: :running, login: :success}} = Screen.read(success, @release)
+
+    next = fixture("pane-login-next-turn.ansi")
+    assert {:ok, %{state: :idle, box: :empty} = idle} = Screen.read(next, @release)
+    refute Map.has_key?(idle, :login)
+
+    # The turn sent again was refused too ("OAuth token revoked" under "Login successful"):
+    # with the next turn cut away, that line is the last result, and it reads lost.
+    lines = String.split(next, "\n")
+    from = Enum.find_index(lines, &String.contains?(&1, "go plback"))
+    to = Enum.find_index(lines, &String.contains?(&1, "Crunched for"))
+    again = Enum.join(Enum.take(lines, from) ++ Enum.drop(lines, to + 1), "\n")
+    assert again =~ "Login successful"
+    assert Screen.read(again, @release) == {:ok, %{state: :logged_out, reason: :expired}}
+  end
+
+  test "a recorded lost login with a background agent's notices under it reads lost" do
+    screen = fixture("pane-bg-lost.ansi")
+    # The count is drawn bold, so the line holds escapes in its middle.
+    assert screen =~ "background agent to finish"
+    assert Screen.read(screen, @release) == {:ok, %{state: :logged_out, reason: :expired}}
+  end
+
   test "the placeholder drawn dim with the cursor on its first letter is an empty box" do
     screen = fixture("api-error-500.ansi")
     assert screen =~ "\e[7mS\e[0;2mend a message to try again"

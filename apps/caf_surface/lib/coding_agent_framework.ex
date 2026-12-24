@@ -108,7 +108,7 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.{Logins, PaneWatch}
+  alias CodingAgentFramework.{LoginEvents, Logins, PaneWatch}
   alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
@@ -1421,6 +1421,7 @@ defmodule CodingAgentFramework do
       stuck_backgrounds: StuckBackgrounds.reads(),
       hooks_silent: HooksSilent.reads(),
       interventions: Interventions.reads(),
+      login_events: LoginEvents.reads(),
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
       ends: Ends.reads(),
@@ -2089,6 +2090,7 @@ defmodule CodingAgentFramework do
              # F-689: the tidy pass: no pass while a heavy run holds its lease, and each project's
              # repository, trunk and remote.
              # F-705: an agent of a project with `test_dbs` launches with `CAF_DB_PREFIX`.
+             # A check runs `claude auth status`, so it may take longer than a mark.
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -2104,7 +2106,8 @@ defmodule CodingAgentFramework do
              permission_modes: c.permission_modes,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
-             logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
+             logged_out: &Logins.lost(pid.(:logins), &1, &2, session: &3, timeout: 5_000),
+             pane_login: &Logins.pane_login(pid.(:logins), &1, &2, timeout: 15_000),
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),
              uses: &worktree_uses(c, &1),
@@ -2444,6 +2447,14 @@ defmodule CodingAgentFramework do
               acts: pid.(:acts),
               host: host
             ] ++ place_every(c)}
+         end},
+        # The reader of lost logins in the hooks' rows (F-857): a session's `StopFailure` that
+        # names `authentication_failed` marks its account, and its later `Stop` clears it.
+        {:login_events,
+         fn pid ->
+           {LoginEvents,
+            [intake: pid.(:intake), intake_db: db, logins: pid.(:logins), host: host] ++
+              place_every(c)}
          end},
         {:hosts,
          fn _ -> {Hosts, hosts: c.hosts, dir: Config.path(c, "parts/hosts"), pool: c.pool} end},

@@ -208,6 +208,41 @@ defmodule CodingAgentFramework.ScreenTest do
 
   @suggested "yes, run the end-to-end rerun"
 
+  # F-857: a person's `/login` in a pane whose login expired, recorded on 2.1.322 by
+  # `apps/caf_real/test/cli_pane_login_test.exs`, at 200 columns. Out of the manifest, which
+  # the capture script writes.
+  test "a pane login's success line is read only while it is the last line drawn" do
+    success = fixture("pane-login-success.ansi")
+    assert {:ok, %{state: :running, login: :success}} = Screen.read(success, @release)
+
+    # Another result under the echo is no success.
+    other = edit("pane-login-success.ansi", "Login successful", "Login interrupted")
+    assert {:ok, %{state: :running} = running} = Screen.read(other, @release)
+    refute Map.has_key?(running, :login)
+
+    # A reply after it: the next turn ran, and the line is no longer read.
+    next = fixture("pane-login-next-turn.ansi")
+    assert {:ok, %{state: :idle, box: :empty} = idle} = Screen.read(next, @release)
+    refute Map.has_key?(idle, :login)
+
+    # The turn Claude Code sent again after the login lost it again, its line drawn under the
+    # success line: read as lost, never as a success.
+    lines = String.split(next, "\n")
+    from = Enum.find_index(lines, &String.contains?(&1, "go plback"))
+    to = Enum.find_index(lines, &String.contains?(&1, "Crunched for"))
+    again = Enum.join(Enum.take(lines, from) ++ Enum.drop(lines, to + 1), "\n")
+    assert Screen.read(again, @release) == {:ok, %{state: :logged_out, reason: :expired}}
+  end
+
+  # F-857: a lost login while a background agent runs, recorded by the same file: the `Agent`
+  # block and the line that waits for it are drawn under the logged-out line, which still reads.
+  test "a recorded lost login with a background agent's notices under it reads lost" do
+    screen = fixture("pane-bg-lost.ansi")
+    # The count is drawn bold, so the line holds escapes in its middle.
+    assert screen =~ "background agent to finish"
+    assert Screen.read(screen, @release) == {:ok, %{state: :logged_out, reason: :expired}}
+  end
+
   defp fixture(name), do: File.read!(Path.join(@fixtures, name))
 
   # The fixture `api-error-500` with its error line replaced by `drawn`.
@@ -580,11 +615,46 @@ defmodule CodingAgentFramework.ScreenTest do
           "✻ Baked for 0s · done 12:29 AM\n\n❯ /login\n\n  ⎿  Login successful\n"
         )
 
-      assert Screen.read(later, @release) == {:ok, %{state: :idle, box: :empty}}
+      # The pane login's success line is the last block, so the screen reads it (F-857).
+      assert Screen.read(later, @release) == {:ok, %{state: :idle, box: :empty, login: :success}}
 
       for line <- ["● Run /login: Login expired · Please run /login", "● Login expired"] do
         quoted = edit("login-expired.txt", "● Login expired · Please run /login", line)
         assert Screen.read(quoted, @release) == {:ok, %{state: :idle, box: :empty}}, line
+      end
+    end
+
+    # F-857: helpers' notices (`docs/cli-screens.md` S-35's text) drawn under the turn's last
+    # line hide nothing; a line under a later prompt's echo or a later reply is an older turn's.
+    test "a logged-out line is read past helpers' notices, and only this turn's" do
+      done = "✻ Baked for 0s · done 12:29 AM\n"
+      agent = "● Agent(fix tests)\n  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)\n"
+      waiting = "✻ Waiting for 2 background agents to finish\n"
+
+      for under <- [waiting, agent, agent <> "\n" <> waiting, waiting <> "\n" <> agent] do
+        screen = edit("login-expired.txt", done, done <> "\n" <> under)
+        assert {:ok, %{state: :logged_out, reason: :expired}} = Screen.read(screen, @release)
+
+        no_done = edit("login-expired.txt", done, under)
+        assert {:ok, %{state: :logged_out, reason: :expired}} = Screen.read(no_done, @release)
+      end
+
+      for later <- [
+            "❯ go on\n\n" <> agent,
+            "● Working on it.\n\n" <> agent,
+            agent <> "\n● Working on it.\n\n" <> waiting,
+            "● Agent(fix tests)\n  ⎿  Done (3 tool uses)\n"
+          ] do
+        screen = edit("login-expired.txt", done, done <> "\n" <> later)
+        assert Screen.read(screen, @release) == {:ok, %{state: :idle, box: :empty}}, later
+      end
+
+      for line <- [
+            "Login reached its time limit · Please run /login",
+            "OAuth token revoked · Please run /login"
+          ] do
+        screen = edit("login-expired.txt", "Login expired · Please run /login", line)
+        assert {:ok, %{state: :logged_out, reason: :expired}} = Screen.read(screen, @release)
       end
     end
 

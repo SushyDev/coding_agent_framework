@@ -8,7 +8,11 @@ defmodule CodingAgentFramework.Logins.Table do
   screen showed the login lost, or `unknown` when the check could not tell), `method` (Claude
   Code's `authMethod`), `expires_at` (ms, or nil), `problem` (why a check could not tell, as
   text, or a `lost` row's reason: `expired`, `logged_out`), `checked_at` (ms) and `refused_at` (ms, when
-  the login was first found refused since it was last logged in; nil while logged in).
+  the login was first found refused since it was last logged in; nil while logged in). F-857
+  adds `login_at` (ms: when the login was last found again after a refusal, by a check, a
+  panel login or a session's Stop; a failure written at or before it is stale) and `failed`
+  (JSON: each session that failed while the mark stands, by session id, with its `Intake` row
+  id when an event said so, and its time).
 
   `login_windows`: one row per window of a login from the panel that tmux has not answered
   gone (F-482): its `session` and its `pane` id, nil until tmux answered the start.
@@ -27,13 +31,14 @@ defmodule CodingAgentFramework.Logins.Table do
     expires_at INTEGER, problem TEXT, checked_at INTEGER NOT NULL, refused_at INTEGER);
   CREATE TABLE IF NOT EXISTS login_windows (session TEXT PRIMARY KEY, pane TEXT);
   """
-  @columns ~w(id account state method expires_at problem checked_at refused_at)a
+  @added ["login_at INTEGER", "failed TEXT"]
+  @columns ~w(id account state method expires_at problem checked_at refused_at login_at failed)a
 
   @type db :: Store.db()
 
   @doc "Opens (and creates) the file at `path` with its tables."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: [logins: @added])
 
   @doc "Every row, by account."
   @spec rows(db) :: %{String.t() => map}

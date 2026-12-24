@@ -39,9 +39,15 @@ defmodule CodingAgentFramework.Screen do
     * `%{state: :logged_out, reason: :expired | :logged_out}`: a turn that ended with the
       account's login lost, its box empty, its last message one of the release's logged-out
       lines: "Login expired · Please run /login" as a reply, or "Not logged in · Please run
-      /login" as the first result line under the last block (F-545's captures). A plan on hold
+      /login" as the last result line under the last block (F-545's captures). A plan on hold
       draws the first too. It is no ended turn: Claude Code makes no call until a new login, so
       nothing may be typed into it (F-563, `Login.tla`);
+    * `login: :success` on an `:idle` or `:running` screen: a person's `/login` in the pane
+      succeeded, and its line is the last one drawn. The last block above the box, past one
+      spinner, retry or `done` line, is the `/login` echo, and the release's success line is
+      the only result line under it. Claude Code sends the failed turn again after the login,
+      and a logged-out line it draws under the echo is never read past (F-857). A release with
+      no recorded line reads none;
     * `%{state: :running}`: a turn runs. The footer under the box says so, or the first line of
       the last block above the box (under it only indented lines: a `⎿` tip, the effort hint)
       is the release's retry line ("Request timed out. · Retrying in 2s · attempt 2/2") or its
@@ -99,9 +105,14 @@ defmodule CodingAgentFramework.Screen do
 
   @type box :: :empty | {:text, String.t()} | {:lines, [String.t(), ...]}
   @type t ::
-          %{required(:state) => :idle, required(:box) => box, optional(:error) => String.t()}
+          %{
+            required(:state) => :idle,
+            required(:box) => box,
+            optional(:error) => String.t(),
+            optional(:login) => :success
+          }
           | %{state: :logged_out, reason: :expired | :logged_out}
-          | %{state: :running}
+          | %{required(:state) => :running, optional(:login) => :success}
           | %{
               required(:state) => :dialog,
               required(:kind) => atom,
@@ -782,17 +793,18 @@ defmodule CodingAgentFramework.Screen do
           {:ok, %{state: :usage_limit_wait, at: wait_time(wait)}}
 
         Enum.any?(footer, &String.contains?(&1, reading.running)) ->
-          {:ok, %{state: :running}}
+          login({:ok, %{state: :running}}, before, reading)
 
         runs?(head, reading) ->
-          {:ok, %{state: :running}}
+          login({:ok, %{state: :running}}, before, reading)
 
         length(inside) == 1 ->
-          ended(%{state: :idle, box: box_text(first, reading)}, head, under, rest, reading)
+          idle = %{state: :idle, box: box_text(first, reading)}
+          login(ended(idle, head, under, rest, reading), before, reading)
 
         true ->
           with {:ok, idle} <- box_lines(first, tl(inside), reading),
-               do: ended(idle, head, under, rest, reading)
+               do: login(ended(idle, head, under, rest, reading), before, reading)
       end
     else
       _ -> :error
@@ -812,13 +824,15 @@ defmodule CodingAgentFramework.Screen do
   # ended turn, then) or the release's error line: the turn ended in an error after its last
   # try, and that line is all it answered.
   defp ended(idle, head, under, rest, reading) do
+    {lost, lost_under} = past_notices({head, under, rest}, reading)
+
     {head, under} =
       case Regex.match?(reading.done, head) && last_block(rest) do
         {message, wrapped, _above} -> {message, wrapped}
         false -> {head, under}
       end
 
-    with nil <- logged_out(idle, head, under, reading),
+    with nil <- logged_out(idle, lost, lost_under, reading),
          {first, more} <- message(head, under, reading),
          [text] <- Regex.run(reading.error, first, capture: :all_but_first) do
       {:ok, Map.put(idle, :error, Enum.join([text | more], " "))}
@@ -828,13 +842,15 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
-  # The login lost (F-563): the last block's reply, or the first result line under it, is a
-  # whole logged-out line of the release. Text in the box is a person's, so it reads as typed.
+  # The login lost (F-563): the last block's reply, or the last result line under it, is a
+  # whole logged-out line of the release. The last, since a turn sent again after a pane login
+  # draws its line under the success line (F-857). Text in the box is a person's, so it reads
+  # as typed.
   defp logged_out(%{box: :empty}, head, under, %{logged_out: lines} = reading) do
     reply = if Regex.match?(reading.message, head), do: Regex.replace(reading.message, head, "")
 
     result =
-      Enum.find_value(under, fn line ->
+      Enum.find_value(Enum.reverse(under), fn line ->
         Regex.match?(reading.result.mark, line) && Regex.replace(reading.result.mark, line, "")
       end)
 
@@ -845,6 +861,64 @@ defmodule CodingAgentFramework.Screen do
   end
 
   defp logged_out(_idle, _head, _under, _reading), do: nil
+
+  # F-857: `login: :success` on an idle or running screen whose last block is a pane login that
+  # succeeded (`login_success?/2`), taken only from what the screen draws.
+  defp login({:ok, %{state: state} = screen}, before, reading) when state in [:idle, :running] do
+    if login_success?(before, reading),
+      do: {:ok, Map.put(screen, :login, :success)},
+      else: {:ok, screen}
+  end
+
+  defp login(answer, _before, _reading), do: answer
+
+  # The last block above the box, past one spinner, retry or `done` line, is the `/login` echo,
+  # and the only result line under it is the release's success line. The turn sent again after
+  # the login draws its spinner or, on 2.1.354, its retry line there (F-857's recordings).
+  defp login_success?(before, %{login_success: line} = reading) when is_binary(line) do
+    {head, under, rest} = last_block(before)
+
+    turn_line? =
+      Enum.any?([reading.spinner, reading.retrying, reading.done], &Regex.match?(&1, head))
+
+    {head, under} = if turn_line? and rest != [], do: pick(last_block(rest)), else: {head, under}
+    mark = reading.result.mark
+    results = for l <- under, Regex.match?(mark, l), do: Regex.replace(mark, l, "")
+    head == reading.echo <> "/login" and results == [line]
+  end
+
+  defp login_success?(_before, _reading), do: false
+
+  # The block a logged-out line is read from (F-857): the last one above the box, past the
+  # turn's `done` line, once, and past any helpers' notices (the reading's `notices`), in any
+  # order. Any other block stops it, so a line an earlier turn drew, under a prompt's echo or a
+  # later reply, is never read as this turn's.
+  defp past_notices(block, reading, done? \\ false)
+
+  defp past_notices({head, under, [_ | _] = rest} = block, reading, done?) do
+    cond do
+      not done? and Regex.match?(reading.done, head) ->
+        past_notices(last_block(rest), reading, true)
+
+      notice?(head, under, reading[:notices]) ->
+        past_notices(last_block(rest), reading, done?)
+
+      true ->
+        pick(block)
+    end
+  end
+
+  defp past_notices(block, _reading, _done?), do: pick(block)
+
+  defp pick({head, under, _rest}), do: {head, under}
+
+  defp notice?(_head, _under, nil), do: false
+
+  defp notice?(head, under, notices) do
+    Regex.match?(notices.waiting, head) or
+      (Regex.match?(notices.agent, head) and
+         Enum.any?(under, &Regex.match?(notices.backgrounded, &1)))
+  end
 
   # A block's message and the lines it wraps to: a reply after its mark, or, under an echoed
   # prompt, the first result line after its `⎿`, where the release draws an error that came

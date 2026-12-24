@@ -23,9 +23,11 @@ defmodule CafRecoveries.MixProject do
       {:caf_acts, in_umbrella: true},
       {:caf_holder, in_umbrella: true},
       {:caf_intake, in_umbrella: true},
+      {:caf_logins, in_umbrella: true},
       {:caf_mailbox, in_umbrella: true},
       {:caf_mains, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
+      {:caf_stream, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_sampler, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
@@ -33,6 +35,7 @@ defmodule CafRecoveries.MixProject do
       {:caf_transcripts, in_umbrella: true},
       {:caf_usage, in_umbrella: true},
       {:caf_watch, in_umbrella: true},
+      {:caf_accounts, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end

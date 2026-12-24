@@ -61,6 +61,7 @@ defmodule CodingAgentFramework.Logins do
 
   alias CodingAgentFramework.{Accounts, Tmux}
   alias CodingAgentFramework.Logins.{Secret, Status, Table, Window}
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Skip
 
   @max_age 10 * 60 * 1000
@@ -103,18 +104,73 @@ defmodule CodingAgentFramework.Logins do
   "Login expired" (`reason` `:expired`; a refresh refused, or a plan on hold) or "Not logged in"
   (`:logged_out`). The row reads `lost`, with the reason as its `problem`, and its `login`
   prompt opens; a refusal already kept keeps its time, so the prompt opens once. The mark stays
-  until `recheck/3` reads the account logged in or a login from the panel ends `done`: `check/3`
-  answers `{:refused, {:login, :lost}}` meanwhile and runs no status check, which may read
-  logged in what the server refuses. Answers `:ok`, or `{:refused, {:unknown_account, name}}`.
-  Option `:timeout` (ms).
+  until `recheck/3` reads the account logged in, a login from the panel ends `done`, or a
+  session that failed under it ends a turn (`stopped/4`): `check/3` answers `{:refused,
+  {:login, :lost}}` meanwhile and runs no status check, which may read logged in what the
+  server refuses. Option `session:` (the session's id) records that session as failed under
+  the mark, at the time of the mark (F-857). Answers `:ok`, or `{:refused, {:unknown_account,
+  name}}`. Option `:timeout` (ms).
 
-      Logins.lost(logins, "home", :expired)
+      Logins.lost(logins, "home", :expired, session: "s-1")
       #=> :ok
   """
   @spec lost(GenServer.server(), String.t(), :expired | :logged_out, keyword) ::
           :ok | {:refused, term} | {:unknown, term}
   def lost(logins, account, reason, opts \\ []) when reason in [:expired, :logged_out],
-    do: call(logins, {:lost, account, reason}, opts)
+    do: call(logins, {:lost, account, reason, opts[:session]}, opts)
+
+  @doc """
+  Marks `account`'s login lost from a session's hook event (F-857, `Login.tla`'s Take): a
+  `StopFailure` with `error: "authentication_failed"`, as `CodingAgentFramework.LoginEvents`
+  reads it from `Intake`'s row. `failure` is `%{session: id, id: row_id, at: ms, reason:
+  :expired | :logged_out}`, with the row's id and its `written_at`. A failure at or before the
+  row's `login_at`, a tie too, is stale and marks nothing: `{:ok, :stale}`. Else it marks as
+  `lost/4` does, keeping a first mark, so many sessions failing open one prompt, and records the
+  session as failed under the mark, once: `{:ok, :marked}`. `{:refused, {:unknown_account,
+  name}}` otherwise. Option `:timeout` (ms).
+
+      Logins.failed(logins, "home", %{session: "s-1", id: 41, at: 1_000, reason: :expired})
+      #=> {:ok, :marked}
+  """
+  @spec failed(GenServer.server(), String.t(), map, keyword) ::
+          {:ok, :marked | :stale} | {:refused, term} | {:unknown, term}
+  def failed(logins, account, %{reason: reason} = failure, opts \\ [])
+      when reason in [:expired, :logged_out],
+      do: call(logins, {:failed, account, failure}, opts)
+
+  @doc """
+  A session's turn ended on `account` with no error (F-857, `Login.tla`'s Take of a Stop):
+  `stop` is `%{session: id, id: row_id, at: ms}`, its `Intake` row's id and `written_at`. The
+  server took a request on the login, so a mark under which that session failed clears, when
+  the Stop came after its failure: by row order when both are rows, else by time. The row reads
+  logged in, its `login_at` the Stop's time, and its `login` prompt closes: `{:ok, :cleared}`.
+  A Stop of any other session clears nothing (`{:ok, :kept}`): it may run on a login a person
+  replaced on disk, and say nothing of this one. `{:refused, {:unknown_account, name}}`
+  otherwise. Option `:timeout` (ms).
+
+      Logins.stopped(logins, "home", %{session: "s-1", id: 57, at: 2_000})
+      #=> {:ok, :cleared}
+  """
+  @spec stopped(GenServer.server(), String.t(), map, keyword) ::
+          {:ok, :cleared | :kept} | {:refused, term} | {:unknown, term}
+  def stopped(logins, account, %{session: _, id: _, at: _} = stop, opts \\ []),
+    do: call(logins, {:stopped, account, stop}, opts)
+
+  @doc """
+  A session's pane shows the success line of a person's `/login` (F-857, `Login.tla`'s
+  PaneRead): the mark holds the session's mailbox, so no turn may come to clear it. When that
+  session failed under the mark, the login is checked now, as `recheck/3`, and answers as it
+  does; a check that reads it logged in clears the mark. Any other session's line runs nothing
+  (`{:refused, :not_failed}`): a line may stay on a screen from an earlier login. Option
+  `:timeout` (ms).
+
+      Logins.pane_login(logins, "home", "s-1")
+      #=> :ok
+  """
+  @spec pane_login(GenServer.server(), String.t(), String.t(), keyword) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def pane_login(logins, account, session, opts \\ []),
+    do: call(logins, {:pane, account, session}, opts)
 
   @doc """
   Whether `account` is marked lost (`lost/4`), or a check since read it logged out or expired,
@@ -287,23 +343,69 @@ defmodule CodingAgentFramework.Logins do
       else: {:reply, {:refused, {:unknown_account, account}}, s}
   end
 
-  # The first mark keeps its row's refusal time, and a second changes nothing.
-  defp handle_request({:lost, account, reason}, _from, s) do
+  # A look's failure has no `Intake` row, so it is kept by the look's time.
+  defp handle_request({:lost, account, reason, session}, _from, s) do
+    if account in s.accounts.names do
+      now = s.clock.()
+      mark(s, account, reason, session, %{"at" => now}, now)
+      {:reply, :ok, s}
+    else
+      {:reply, {:refused, {:unknown_account, account}}, s}
+    end
+  end
+
+  # `Login.tla`'s Take of a failure row: stale at or before the last login, a tie too.
+  defp handle_request({:failed, account, %{session: session, id: id, at: at, reason: why}}, _, s) do
     row = Table.rows(s.db)[account]
 
     cond do
       account not in s.accounts.names ->
         {:reply, {:refused, {:unknown_account, account}}, s}
 
-      match?(%{state: "lost"}, row) ->
-        {:reply, :ok, s}
+      stale?(row, at) ->
+        {:reply, {:ok, :stale}, s}
 
       true ->
-        now = s.clock.()
-        fields = %{state: "lost", problem: Atom.to_string(reason), checked_at: now}
-        id = Table.put(s.db, account, Map.put(fields, :refused_at, refused_at(row, now)))
+        mark(s, account, why, session, %{"id" => id, "at" => at}, s.clock.())
+        {:reply, {:ok, :marked}, s}
+    end
+  end
+
+  # `Login.tla`'s Take of a Stop row: it clears the mark only for a session that failed under
+  # it, and only when it came after that failure (`StopClears`; any other Stop is "AnyStop").
+  defp handle_request({:stopped, account, %{session: session} = stop}, _from, s) do
+    row = Table.rows(s.db)[account]
+
+    cond do
+      account not in s.accounts.names ->
+        {:reply, {:refused, {:unknown_account, account}}, s}
+
+      marked_row?(row) and after?(stop, failed(row)[session]) ->
+        login_at = max(stop.at, row.login_at || stop.at)
+        fields = %{state: "logged_in", problem: nil, refused_at: nil, checked_at: s.clock.()}
+        id = Table.put(s.db, account, Map.merge(fields, %{login_at: login_at, failed: nil}))
         s.notify.(%{topic: "logins:#{s.host}", ids: [id]})
-        {:reply, :ok, s}
+        {:reply, {:ok, :cleared}, s}
+
+      true ->
+        {:reply, {:ok, :kept}, s}
+    end
+  end
+
+  # `Login.tla`'s PaneRead: a person logged in at that session's pane, so a status read now is
+  # fair; it runs only for a session that failed under the mark.
+  defp handle_request({:pane, account, session}, from, s) do
+    row = Table.rows(s.db)[account]
+
+    cond do
+      account not in s.accounts.names ->
+        {:reply, {:refused, {:unknown_account, account}}, s}
+
+      marked_row?(row) and Map.has_key?(failed(row), session) ->
+        {:noreply, checking(s, account, {:reply, from})}
+
+      true ->
+        {:reply, {:refused, :not_failed}, s}
     end
   end
 
@@ -671,6 +773,14 @@ defmodule CodingAgentFramework.Logins do
       end
 
     fields = Map.put(fields, :checked_at, now)
+
+    # A refused login found again (`Login.tla`'s Cleared): each failure written up to the check's
+    # start is stale from now on, and no session has failed under a mark.
+    fields =
+      if fields.state == "logged_in" and marked_row?(row),
+        do: Map.merge(fields, %{login_at: now, failed: nil}),
+        else: fields
+
     id = Table.put(s.db, account, fields)
 
     if row == nil or row.state != fields.state,
@@ -694,6 +804,60 @@ defmodule CodingAgentFramework.Logins do
 
   # Any refusal on record keeps a logged-out screen shut: a recheck that reads the account
   # logged out or expired replaces the mark, and only a login clears it (F-582).
-  defp marked?(s, account),
-    do: match?(%{state: state} when state != "logged_in", Table.rows(s.db)[account])
+  defp marked?(s, account), do: marked_row?(Table.rows(s.db)[account])
+
+  defp marked_row?(row), do: match?(%{state: state} when state != "logged_in", row)
+
+  # The first mark keeps its row's refusal time, and a second changes nothing but the sessions
+  # that failed under it: each is recorded once, with its first failure (`Login.tla`'s
+  # `failedAt`).
+  defp mark(s, account, reason, session, failure, now) do
+    row = Table.rows(s.db)[account]
+    was = failed(row)
+
+    failed =
+      if is_binary(session) and not Map.has_key?(was, session),
+        do: Map.put(was, session, failure),
+        else: was
+
+    cond do
+      match?(%{state: "lost"}, row) and failed == was ->
+        :ok
+
+      match?(%{state: "lost"}, row) ->
+        # The upsert's row must hold the NOT NULL columns, so it repeats the row's own.
+        fields = %{state: row.state, checked_at: row.checked_at, failed: Store.text(failed)}
+        Table.put(s.db, account, fields)
+
+      true ->
+        fields = %{state: "lost", problem: Atom.to_string(reason), checked_at: now}
+
+        fields =
+          Map.merge(fields, %{refused_at: refused_at(row, now), failed: Store.text(failed)})
+
+        id = Table.put(s.db, account, fields)
+        s.notify.(%{topic: "logins:#{s.host}", ids: [id]})
+    end
+  end
+
+  # The sessions that failed under the mark, by session id.
+  defp failed(%{failed: text}) when is_binary(text) do
+    case JSON.decode(text) do
+      {:ok, %{} = failed} -> failed
+      _ -> %{}
+    end
+  end
+
+  defp failed(_row), do: %{}
+
+  defp stale?(%{login_at: at}, failed_at) when is_integer(at), do: failed_at <= at
+  defp stale?(_row, _failed_at), do: false
+
+  # A Stop after a failure: by `Intake`'s row order when both are rows, else by time, since a
+  # look's failure has no row.
+  defp after?(%{id: id}, %{"id" => failed}) when is_integer(id) and is_integer(failed),
+    do: id > failed
+
+  defp after?(%{at: at}, %{"at" => failed}) when is_integer(failed), do: at > failed
+  defp after?(_stop, _failure), do: false
 end

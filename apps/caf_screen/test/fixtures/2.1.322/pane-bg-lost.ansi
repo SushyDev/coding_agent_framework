@@ -1,0 +1,51 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.322[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · Claude Max[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/tmp/caf-3471270/t1926/checkouts/panebgrtqjhgr[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mgo pbon[39m
+
+  [38;5;231m[delivery cdbc7dfd-7deb-4ef3-9eca-287dc6e2137e][39m
+
+[38;5;231m[49m●[39m Working.
+
+[38;5;246m✻[39m [38;5;246mCogitated for 2s · done 7:43 AM[39m
+
+[38;5;246m●[39m [38;5;246mAuto mode lets Claude handle permission prompts automatically — Claude checks each tool call for risky actions and prompt injection before executing. Actions Claude identifies as safe are [39m
+  [38;5;246mexecuted, while actions Claude identifies as risky are blocked and Claude may try a different approach. Ideal for long-running tasks. Claude can make mistakes that allow harmful commands to [39m
+  [38;5;246mrun, it's recommended to only use in isolated environments. Shift+Tab to change mode.[39m
+
+[38;5;231m●[39m Stop hook feedback
+
+[38;5;231m●[39m Calling Agent.
+
+[38;5;114m●[39m [1mAgent[0m(hold in the background)
+[38;5;246m  ⎿  [39mBackgrounded agent[38;5;246m (↓ to manage · ctrl+o to expand)[39m
+
+[38;5;220m●[39m [38;5;220mLogin expired · Please run /login[39m
+
+[38;5;246m✻[39m [38;5;246mWaiting for [1m1[0m[38;5;246m background agent to finish[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── panebgrtqjhgr-main ─
+[39m❯ [7m [0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39m  [38;5;147m⏵⏵ accept edits on[38;5;246m (shift+tab to cycle)[39m
+
+[1m  ● main[0m
+[38;5;246m  ◯ general-purpose[39m  [38;5;246mhold in the background[39m                                                                                                                                                         [38;5;246m1s[39m
+

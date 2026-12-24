@@ -2747,7 +2747,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, fold} <- followed(s, agent) do
       case Turn.next(row, fold) do
         {:finished, r} -> finish(s, row, "finished", {:reply, r.text, r}, "result")
-        {:logged_out, why} -> logged_out(s, row, agent, why)
+        {:logged_out, why} -> logged_out(s, row, agent, why, fold)
         :exited -> exited(s, row, agent, fold)
         # Its turn is at a usage limit: no report and no resume here; the healer goes on.
         :limited -> s
@@ -2762,13 +2762,16 @@ defmodule CodingAgentFramework.Delegates do
   # `Login.tla`'s Read for a headless delegate (F-570): the account is marked, then the turn
   # ends failed in the same settle, so the parent never takes the line as a report. The mark
   # comes first: an unknown answer leaves the row running, and the next cue marks again, which
-  # `Logins.lost/4` keeps as one prompt.
-  defp logged_out(s, row, agent, why) do
+  # `Logins.lost/4` keeps as one prompt. A line no table knows is logged once, as the row ends
+  # (F-857).
+  defp logged_out(s, row, agent, why, fold) do
     case mark_lost(s.logged_out, agent.account, why) do
       {:unknown, _} ->
         s
 
       marked ->
+        unknown_line(row, fold)
+
         text =
           "Delegate #{row.name} stopped: account #{agent.account} lost its login " <>
             "(#{why}), and its turn ended on \"Please run /login\". No report will come. " <>
@@ -2777,6 +2780,16 @@ defmodule CodingAgentFramework.Delegates do
         write(s, row, reason: {:logged_out, why})
         finish(s, row, "failed", {:notice, text})
     end
+  end
+
+  defp unknown_line(row, fold) do
+    text = get_in(fold, [:last_result, :text])
+
+    with {:unknown, _} <- CodingAgentFramework.Stream.Fold.lost_reason(text),
+         do:
+           Logger.warning(
+             "Delegate #{row.name} lost its login on a line no table holds: #{inspect(text)}"
+           )
   end
 
   # The parent's resume of a delegate failed on a lost login (F-582, `Login.tla`'s Resume), the

@@ -46,10 +46,11 @@ defmodule CodingAgentFramework.Sessions.TurnTest do
   # ended as before.
   test "a headless turn that ended on a lost login is not an ended turn" do
     row = %{status: "running", role: "delegate"}
-    expired = %{is_error: true, text: "Login expired · Please run /login"}
+    text = "Login expired · Please run /login"
+    expired = %{is_error: true, error: "authentication_failed", text: text}
     fold = %{idle: true, gone: false, ending: false, requests: %{}, last_result: expired}
     assert Turn.headless(row, fold) == :logged_out
-    assert Turn.headless(row, %{fold | last_result: %{expired | is_error: false}}) == :ended
+    assert Turn.headless(row, %{fold | last_result: %{expired | error: nil}}) == :ended
     assert Turn.headless(row, %{fold | gone: true}) == :gone
   end
 

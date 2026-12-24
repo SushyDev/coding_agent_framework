@@ -101,7 +101,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
       iex> CodingAgentFramework.Sessions.Turn.stream(%{idle: true, gone: false, ending: false})
       :ended
-      iex> lost = %{is_error: true, text: "Not logged in · Please run /login"}
+      iex> lost = %{error: "authentication_failed", text: "Not logged in · Please run /login"}
       iex> CodingAgentFramework.Sessions.Turn.stream(%{idle: true, last_result: lost})
       :logged_out
       iex> CodingAgentFramework.Sessions.Turn.stream(%{idle: true, tasks: %{"b1" => %{}}})
@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
   its fold's last `result` reads the line, as `stream/1` reads `:logged_out`, whatever the row's
   status; else nil. So a reader still sees why a delegate ended once its row did.
 
-      iex> lost = %{is_error: true, text: "Login expired · Please run /login"}
+      iex> lost = %{error: "authentication_failed", text: "Login expired · Please run /login"}
       iex> CodingAgentFramework.Sessions.Turn.lost_login(%{gone: true, last_result: lost})
       "expired"
       iex> CodingAgentFramework.Sessions.Turn.lost_login(nil)

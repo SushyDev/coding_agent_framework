@@ -186,10 +186,11 @@ defmodule CodingAgentFramework.Cli.PaneLoginTest do
     state = ~r/[?&]state=([A-Za-z0-9_-]+)/
     short = ~r{/oauth/authorize\?([A-Za-z0-9_-]+)(?:[^A-Za-z0-9_=&-]|$)}m
     browser = with {:ok, text} <- File.read(opened), do: text
+    asked = is_binary(browser) && Regex.run(state, browser)
 
     cond do
       m = Regex.run(state, joined(ctx)) -> {:screen, Enum.at(m, 1)}
-      is_binary(browser) and (m = Regex.run(state, browser)) -> {:browser, Enum.at(m, 1)}
+      asked -> {:browser, Enum.at(asked, 1)}
       m = Regex.run(short, joined(ctx)) -> {:short, Enum.at(m, 1)}
       true -> flunk("no state on the screen or in #{inspect(browser)}")
     end

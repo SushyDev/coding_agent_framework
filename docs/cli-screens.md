@@ -685,8 +685,12 @@ Not run in F-506, by what `/help` says they do (restated):
   and "Paste code here if prompted >", which masks what is typed. After a code: "Logged in as
   <email>", "Login successful. Press Enter to continue…", then "⎿ Login successful" in the
   session, which goes on.
-- **Reads**: unrecognized. **Acts**: none in the session. caf logs in with `claude auth login`
-  in a window of its own (`login_start`, `login_screen`, `login_send`). *Captured.*
+- **Reads**: unrecognized while the dialog shows. After it, on 2.1.322 and 2.1.354, the
+  session's screen reads `login: :success` while the echo and "⎿ Login successful" are its
+  last block (F-857's recordings). The session then sends the failed turn again by itself,
+  and a line that turn draws goes under the same echo. **Acts**: none in the session. caf
+  logs in with `claude auth login` in a window of its own (`login_start`, `login_screen`,
+  `login_send`). *Captured.*
 - **Test**: the proxy answering the code exchange and the profile; type any `<code>#<state>`,
   the state copied from the address.
 
