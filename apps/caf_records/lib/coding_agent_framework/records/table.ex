@@ -92,8 +92,18 @@ defmodule CodingAgentFramework.Records.Table do
   @when_added "UPDATE records_facts SET project = (SELECT r.project FROM records r " <>
                 "WHERE r.id = records_facts.record) WHERE project IS NULL"
 
-  @indexes "CREATE INDEX IF NOT EXISTS records_facts_other ON records_facts (other) " <>
-             "WHERE other IS NOT NULL"
+  # The last two are what a page of `changes/4` reads.
+  @indexes """
+  CREATE INDEX IF NOT EXISTS records_facts_other ON records_facts (other)
+    WHERE other IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS records_facts_project ON records_facts (project, id);
+  CREATE INDEX IF NOT EXISTS records_facts_other_project ON records_facts (other_project, id)
+    WHERE other IS NOT NULL;
+  """
+
+  # A fact as `changes/4` reads it: without the old body, which only the history gives.
+  @change ~w(id record fact from_status to_status priority mover by reason at project other
+             other_project link_type old_title)a
 
   @type db :: Store.db()
 
@@ -174,10 +184,44 @@ defmodule CodingAgentFramework.Records.Table do
   @doc "The facts that name record `id`, as their record or as a link's other end, oldest first."
   @spec facts(db, integer) :: [map]
   def facts(db, id) do
-    cols = ~w(id record fact from_status to_status priority mover by reason at project other
-              other_project link_type old_title old_body)a
+    where = "record = ?1 OR other = ?1 ORDER BY id"
+    Store.select(db, "records_facts", @change ++ [:old_body], where, [id])
+  end
 
-    Store.select(db, "records_facts", cols, "record = ?1 OR other = ?1 ORDER BY id", [id])
+  @doc """
+  At most `limit` facts past id `since`, oldest first: those of `project` (nil: of no project),
+  on either end of a link, or every one for `:all`.
+  """
+  @spec changes(db, String.t() | nil | :all, non_neg_integer, pos_integer) :: [map]
+  def changes(db, :all, since, limit),
+    do: Store.select(db, "records_facts", @change, "id > ?1 ORDER BY id LIMIT ?2", [since, limit])
+
+  # Each end by its own index and no further than `limit`, so a page costs its own size and not
+  # the file's. The union gives a fact with both ends in the project once.
+  def changes(db, project, since, limit) do
+    page = fn cond ->
+      "SELECT * FROM (SELECT id FROM records_facts WHERE #{cond} AND id > ?2 " <>
+        "ORDER BY id LIMIT ?3)"
+    end
+
+    ends = [page.("project IS ?1"), page.("other IS NOT NULL AND other_project IS ?1")]
+    where = "id IN (#{Enum.join(ends, " UNION ")}) ORDER BY id LIMIT ?3"
+    Store.select(db, "records_facts", @change, where, [project, since, limit])
+  end
+
+  @doc "The newest fact's id, 0 when there is none."
+  @spec newest_fact(db) :: non_neg_integer
+  def newest_fact(db) do
+    [[id]] = Store.query(db, "SELECT MAX(id) FROM records_facts", [])
+    id || 0
+  end
+
+  @doc "Each of `ids`, as a map to its record's `{kind, number}`."
+  @spec numbers(db, [integer]) :: %{integer => {String.t(), integer}}
+  def numbers(db, ids) do
+    marks = Enum.map_join(1..length(ids)//1, ",", &"?#{&1}")
+    sql = "SELECT id, kind, number FROM records WHERE id IN (#{marks})"
+    for [id, kind, number] <- Store.query(db, sql, ids), into: %{}, do: {id, {kind, number}}
   end
 
   @doc "Every link to or from `id`, as `{from_id, to_id, type}`."
