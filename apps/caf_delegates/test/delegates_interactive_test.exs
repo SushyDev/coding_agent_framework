@@ -73,17 +73,18 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldNotice do
   end
 end
 
-defmodule CodingAgentFramework.DelegatesInteractiveTest.RefusedStall do
+defmodule CodingAgentFramework.DelegatesInteractiveTest.NotTakenStall do
   @moduledoc false
   # Plays `Mailbox` for a stall notice (F-860b): every call and cast goes to the real `Mailbox`
-  # but the first stall notice, which it answers refused and names to the test. A later one
-  # passes on.
+  # but the first stall notice, which it answers with `answer`, stores nothing for, and names
+  # to the test. A later one passes on.
   use GenServer
 
-  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
   @impl true
-  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, refused: false}}
+  def init({mailbox, test, answer}),
+    do: {:ok, %{mailbox: mailbox, test: test, answer: answer, refused: false}}
 
   @impl true
   def handle_call(
@@ -91,8 +92,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.RefusedStall do
         _from,
         %{refused: false} = s
       ) do
-    send(s.test, {:refused, key})
-    {:reply, {:refused, :stand_in}, %{s | refused: true}}
+    send(s.test, {:not_taken, key})
+    {:reply, s.answer, %{s | refused: true}}
   end
 
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
@@ -1884,23 +1885,38 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
   end
 
-  # F-860b: a stall notice that `Mailbox` refused at its bound is owed. The settle that tried it
-  # keeps `again_at`, so the next settle tells it, with no cue after the refusal.
-  test "a stall notice refused at its bound is told by the next wake, with no cue", ctx do
-    standin = start_supervised!({__MODULE__.RefusedStall, {ctx.mailbox, self()}})
+  # F-860b: a stall notice `Mailbox` did not answer at its bound is owed. The settle that tried
+  # it keeps `again_at`, so the next settle tells it, with no cue after the first try.
+  test "a stall notice not answered at its bound is told by the next wake, with no cue", ctx do
+    ctx = stall_at_bound(ctx, {:unknown, :stand_in})
+    assert %{again_at: again, wake: %{ref: ref}} = settle(ctx)
+    assert_receive {:not_taken, "stall:" <> _}, scaled(5_000)
+    assert is_integer(again) and is_integer(Process.read_timer(ref))
+    assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
+  end
+
+  # F-860b: a refused stall notice, as for a parent that has ended, does not change at the next
+  # try. It is tried again after the rest of 60 s on the app's clock, not at each least wait.
+  test "a stall notice refused at its bound is tried again after the rest", ctx do
+    ctx = stall_at_bound(ctx, {:refused, :stand_in})
+    assert %{again_at: nil, wake: %{ref: ref, at: at}} = settle(ctx)
+    assert_receive {:not_taken, "stall:" <> _}, scaled(5_000)
+    assert at == Agent.get(ctx.clock, & &1) + 60_000
+    assert is_integer(Process.read_timer(ref))
+  end
+
+  # A working delegate under a stand-in `Mailbox` that answers its first stall notice with
+  # `answer`, its stall seen, and the app's clock at the stall bound of 60 s.
+  defp stall_at_bound(ctx, answer) do
+    standin = start_supervised!({__MODULE__.NotTakenStall, {ctx.mailbox, self(), answer}})
     ctx = restart_with(ctx, ctx.dopts ++ [stall_bound: 60_000, mailbox: standin])
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     shell!(ctx, sid)
     hook!(ctx, sid)
     stall_seen(ctx, id, :none)
-
     Agent.update(ctx.clock, &(&1 + 60_000))
-    assert %{again_at: again, wake: %{ref: ref}} = settle(ctx)
-    assert_receive {:refused, "stall:" <> _}, 5_000
-    assert is_integer(again) and is_integer(Process.read_timer(ref))
-    assert stalls(ctx) == []
-    assert {:ok, [_]} = await(fn -> nonempty(stalls(ctx)) end)
+    ctx
   end
 
   # F-722, `Watchdog.tla`'s WaitNotStall: the delegate's turn ended with a heavy run open whose

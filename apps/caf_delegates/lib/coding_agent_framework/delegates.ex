@@ -2383,8 +2383,9 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # F-860b: a bound passed whose notice was not taken is owed. The settle marks it `untold`, so
-  # its end keeps `again_at`: the row's time it walked is not served, and the next settle tells.
+  # F-860b: a bound passed whose notice was not answered is owed. The settle marks it `untold`,
+  # so its end keeps `again_at`: the row's time it walked is not served, and the next settle
+  # tells. A refused notice, or an entry kept unread, keeps its next try in `at` instead.
   defp owed?(%{told: false, at: at}, now) when is_integer(at), do: at <= now
   defp owed?(_entry, _now), do: false
 
@@ -2405,7 +2406,13 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp idle_entry(s, row, _agent, :unread, _now), do: s.idle[row.id]
+  # F-860b: an entry kept unread past its bound tries again after `@rest`, not at each least
+  # wait, so a read that keeps failing brings no settle each second. A cue may try sooner.
+  defp idle_entry(s, row, _agent, :unread, now) do
+    entry = s.idle[row.id]
+    if owed?(entry, now), do: %{entry | at: now + @rest}, else: entry
+  end
+
   defp idle_entry(_s, _row, _agent, :busy, _now), do: nil
 
   defp watched(s, row, agent, {kind, offset, why}, bound, now) do
@@ -2420,10 +2427,29 @@ defmodule CodingAgentFramework.Delegates do
     # F-722: a wait answered after the first read moves the start to its answer.
     start = Enum.max([since || now, min(after_wait(why), now)])
 
-    told = told or (now - start >= bound and tell(s, row, agent, kind, offset, why, now - start))
-    # The bound's end is kept for the one wake (F-860b).
-    %{key: key, since: start, told: told, at: start + bound}
+    # The bound's end is kept for the one wake (F-860b). A notice `Mailbox` refused, as for a
+    # parent that has ended, is tried again after `@rest`: the answer does not change, and a
+    # try each second would bring a whole settle each second. One not answered is owed
+    # (`owed?/2`). `since` stays the bound's start, so the notice's text and key stay the same.
+    {told, at} =
+      cond do
+        told or now - start < bound ->
+          {told, start + bound}
+
+        true ->
+          case tell(s, row, agent, kind, offset, why, now - start) do
+            :told -> {true, start + bound}
+            :refused -> {false, now + @rest}
+            :unknown -> {false, start + bound}
+          end
+      end
+
+    %{key: key, since: start, told: told, at: at}
   end
+
+  defp notice_answer({:ok, _}), do: :told
+  defp notice_answer({:refused, _}), do: :refused
+  defp notice_answer(_unknown), do: :unknown
 
   defp after_wait(%{after: at}) when is_integer(at), do: at
   defp after_wait(_why), do: 0
@@ -2491,8 +2517,7 @@ defmodule CodingAgentFramework.Delegates do
       "Delegate #{row.name} is idle with no report: its turn ended at least " <>
         "#{div(ms, 1000)} s ago and nothing is due to it."
 
-    match?(
-      {:ok, _},
+    notice_answer(
       Mailbox.notify(s.mailbox, agent.parent, text, key: "idle:#{s.host}:#{row.id}:#{offset}")
     )
   end
@@ -2505,8 +2530,7 @@ defmodule CodingAgentFramework.Delegates do
         "#{div(ms, 1000)} s (the stall bound is #{div(s.stall_bound, 1000)} s); " <>
         stall_why(why) <> ". Read its status with look."
 
-    match?(
-      {:ok, _},
+    notice_answer(
       Mailbox.notify(s.mailbox, agent.parent, text, key: "stall:#{s.host}:#{row.id}:#{offset}")
     )
   end
