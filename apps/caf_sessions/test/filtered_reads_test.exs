@@ -77,6 +77,12 @@ defmodule CodingAgentFramework.Sessions.FilteredReadsTest do
     assert Agents.named(ctx.agents, []) == [] and Agents.in_sessions(ctx.agents, [nil]) == []
   end
 
+  test "sessions/1 is who has which session, of every status", ctx do
+    all = Agents.rows(ctx.agents)
+    want = for r <- all, r.session_id, do: Map.take(r, ~w(id name role account session_id)a)
+    assert want != [] and Agents.sessions(ctx.agents) == want
+  end
+
   test "ended_names(:all) and on_account?/2 read every status", ctx do
     all = Agents.rows(ctx.agents)
     want = for r <- all, Agents.ended?(r), do: r.name

@@ -771,5 +771,44 @@ defmodule CodingAgentFramework.TranscriptsTest do
     assert new != row
   end
 
+  # F-870: a part that a cue wakes skips a session whose place did not move, so the place moves
+  # before the cue. The notify function runs in the reader, between the two.
+  test "a cue comes after its sessions' places moved, and every place is read at once" do
+    dir = TestHost.test_dir()
+    me = self()
+
+    notify = fn %{topic: topic} ->
+      send(me, {:cued, topic, Transcripts.all_reached(self())})
+    end
+
+    db = Path.join(dir, "t.db")
+    opts = [programs: TestHost.programs(), accounts: ["a", "b"], db: db, notify: notify]
+    {:ok, t} = Transcripts.start_link(opts)
+    assert Transcripts.all_reached(t) == {:ok, %{}}
+    line = prompt("p1", "go") <> "\n"
+
+    sessions =
+      for {account, sid} <- [{"a", "s1"}, {"a", "s2"}, {"b", "s1"}] do
+        path = Path.join(dir, "#{account}-#{sid}.jsonl")
+        File.write!(path, line)
+        {account, sid, path}
+      end
+
+    assert {:ok, %{failed: []}} = Transcripts.read(t, sessions)
+    place = %{offset: byte_size(line), rewrites: 0}
+    all = {:ok, for({a, sid, _} <- sessions, into: %{}, do: {{a, sid}, place})}
+    assert_receive {:cued, "transcripts:test:a", ^all}
+    assert_receive {:cued, "transcripts:test:b", ^all}
+    assert Transcripts.all_reached(t) == all
+
+    # One session's row is the account's row of it, found by the table's key.
+    {:ok, %{rows: rows}} = Transcripts.rows(t, "a")
+    for row <- rows, do: assert(Transcripts.session(t, "a", row.session_id) == {:ok, row})
+    assert {:refused, :unknown_session} = Transcripts.session(t, "b", "s2")
+
+    GenServer.stop(t)
+    assert Transcripts.all_reached(t) == {:refused, :no_transcripts}
+  end
+
   defp version(db), do: CodingAgentFramework.Store.query(db, "PRAGMA data_version", [])
 end

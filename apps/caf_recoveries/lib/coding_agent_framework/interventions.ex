@@ -37,6 +37,16 @@ defmodule CodingAgentFramework.Interventions do
   again at the next read. It is also given each `place_every:`, moved or not (F-351), so a
   place goes stale only when this reader has been gone for `Intake`'s `place_stale:`.
 
+  **What a check reads** (F-870). An ended agent's transcript is read as any other's, since its
+  last lines can be an interrupt. But a transcript is read only when it moved: `Transcripts`
+  tells how far it has read each session (`Transcripts.all_reached/1`), and a session at the
+  place where a check looked at it holds nothing new. That place is kept, in memory, only by a
+  check that recorded every fact, so a check whose write failed looks at the same transcripts
+  again, and so does the first check after a start. It is kept per agent, account and session, so
+  a move, or a second agent with the session, is looked at anew. A transcript that could not be
+  read is not one with no interrupts: its place is not kept, and a cue's check that met one
+  checks again after `again_after:`. The check's answer does not name it.
+
   The embedding app's tree starts one per host, after `Acts`, `Transcripts` and `Mailbox`. It
   reads at start, at each cue of `intake` or `transcripts` (`reads/0`), and by `check/2`.
 
@@ -151,6 +161,9 @@ defmodule CodingAgentFramework.Interventions do
         # the stored place, and the states keep each fact to one row.
         seen: nil,
         past: past,
+        # F-870: by `{agent, account, session}`, how far `Transcripts` had read when the last
+        # check that recorded looked at that transcript.
+        looked: %{},
         # The place `Intake` last stored, or nil before it took one.
         stored: nil,
         place_every: Keyword.get(opts, :place_every, @place_every),
@@ -189,7 +202,7 @@ defmodule CodingAgentFramework.Interventions do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   defp handle_request(:check, _from, s) do
-    {reply, s} = check_now(s)
+    {reply, _unread, s} = check_now(s)
     {:reply, reply, s}
   end
 
@@ -212,23 +225,26 @@ defmodule CodingAgentFramework.Interventions do
   # F-261: on a busy host cues come faster than a read ends; one read answers every cue queued
   # before it, since it reads afresh (`Queued.take/1`). F-860: so a check whose write did not go
   # brings one more after `again_after:`; only a later cue brought it before. It keeps the place,
-  # so that check reads again from there.
+  # so that check reads again from there. F-870: a transcript that was not read brings one too.
   defp checked(s) do
-    {reply, s} = check_now(s)
-    again(s, reply)
+    {reply, unread, s} = check_now(s)
+    again(s, if(unread, do: :unread, else: reply))
   end
 
   defp again(s, outcome), do: %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}
 
+  # Answers the reply, whether a transcript could not be read, and the state.
   defp check_now(s) do
-    rows = Sessions.Agents.rows(s.agents)
+    rows = Sessions.Agents.sessions(s.agents)
     interactive = for r <- rows, not Sessions.Agents.headless?(r), into: %{}, do: {r.name, r}
     # A move keeps the session's id on its new account, so the id alone names the agent.
-    by_session = for %{session_id: sid} = r <- rows, is_binary(sid), into: %{}, do: {sid, r.name}
+    by_session = Map.new(rows, &{&1.session_id, &1.name})
     {typed, past} = typed(s, interactive, by_session)
-    facts = typed ++ Enum.flat_map(Map.values(interactive), &interrupts(s, &1))
+    {interrupts, looked, unread} = moved(s, Map.values(interactive))
+    facts = typed ++ interrupts
 
-    # A write that did not go keeps the place, so its prompt is read again.
+    # A write that did not go keeps the place, so its prompt is read again, and what was looked
+    # at, so its transcripts are.
     Enum.reduce_while(facts, {:ok, s, []}, fn fact, {:ok, s, done} ->
       case record(s, fact) do
         {:ok, s, :new} -> {:cont, {:ok, s, done ++ [fact.state]}}
@@ -237,8 +253,11 @@ defmodule CodingAgentFramework.Interventions do
       end
     end)
     |> case do
-      {:ok, s, done} -> {{:ok, %{recorded: done}}, store(%{s | past: past})}
-      {other, s} -> {other, s}
+      {:ok, s, done} ->
+        {{:ok, %{recorded: done}}, unread, store(%{s | past: past, looked: looked})}
+
+      {other, s} ->
+        {other, unread, s}
     end
   end
 
@@ -326,36 +345,65 @@ defmodule CodingAgentFramework.Interventions do
     )
   end
 
-  # The interrupt lines of an interactive agent's transcript that no act of the framework's
-  # explains.
-  defp interrupts(s, %{session_id: sid, account: account, name: name})
-       when is_binary(sid) and is_binary(account) do
-    with {:ok, %{interrupts: lines}} <- Transcripts.session(s.transcripts, account, sid),
-         new = Enum.reject(lines, &MapSet.member?(s.seen, interrupt_state(name, &1))),
-         true <- new != [],
-         {:ok, own} <- Acts.rows(s.acts, act: "interrupt", target: name) do
-      own = Enum.reject(own, &(&1.actor == s.person))
+  # The interrupts of the transcripts that moved since a check that recorded looked at them, the
+  # places to keep once these are recorded, and whether a read failed (F-870). The places are
+  # read before the transcripts, so a line written between the two moves its session again. A
+  # session with no place was never read: it has no row.
+  defp moved(s, rows) do
+    case Transcripts.all_reached(s.transcripts) do
+      {:ok, reached} ->
+        Enum.reduce(rows, {[], %{}, false}, fn row, {facts, looked, unread} ->
+          key = {row.name, row.account, row.session_id}
+          place = reached[{row.account, row.session_id}]
 
-      for line <- new, not framework?(line, own, s.slack) do
-        %{
-          state: interrupt_state(name, line),
-          agent: name,
-          act: :interrupt,
-          detail: %{
-            session_id: sid,
-            uuid: line.uuid,
-            at: line.at,
-            turn_at: line.turn_at,
-            tool_use: line.tool_use
-          }
-        }
-      end
-    else
-      _ -> []
+          with true <- place != nil and s.looked[key] != place,
+               {:ok, new} <- interrupts(s, row) do
+            {facts ++ new, Map.put(looked, key, place), unread}
+          else
+            false when place == nil -> {facts, looked, unread}
+            false -> {facts, Map.put(looked, key, place), unread}
+            _failed -> {facts, looked, true}
+          end
+        end)
+
+      {:refused, _} ->
+        {[], s.looked, true}
     end
   end
 
-  defp interrupts(_s, _row), do: []
+  # The interrupt lines of an interactive agent's transcript that no act of the framework's
+  # explains, or the answer of the read that failed.
+  defp interrupts(s, %{session_id: sid, account: account, name: name}) do
+    with {:ok, %{interrupts: lines}} <- Transcripts.session(s.transcripts, account, sid),
+         new = Enum.reject(lines, &MapSet.member?(s.seen, interrupt_state(name, &1))),
+         {:ok, own} <- own_interrupts(s, name, new) do
+      facts =
+        for line <- new, not framework?(line, own, s.slack) do
+          %{
+            state: interrupt_state(name, line),
+            agent: name,
+            act: :interrupt,
+            detail: %{
+              session_id: sid,
+              uuid: line.uuid,
+              at: line.at,
+              turn_at: line.turn_at,
+              tool_use: line.tool_use
+            }
+          }
+        end
+
+      {:ok, facts}
+    end
+  end
+
+  # The framework's own interrupts of agent `name`, read only for a new line.
+  defp own_interrupts(_s, _name, []), do: {:ok, []}
+
+  defp own_interrupts(s, name, _new) do
+    with {:ok, own} <- Acts.rows(s.acts, act: "interrupt", target: name),
+         do: {:ok, Enum.reject(own, &(&1.actor == s.person))}
+  end
 
   defp interrupt_state(name, line), do: "interrupt:#{name}:#{line.uuid || line.at}"
 
