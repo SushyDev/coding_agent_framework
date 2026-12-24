@@ -133,7 +133,8 @@ defmodule CodingAgentFramework.HostQuietTest do
   test "NoGrantClosed: a remote member inside its window is passed over, as one held is", ctx do
     s = start(pool_with(ctx, workstation: nil, quiet: %{"host_b" => [@night]}))
 
-    now(ctx, at("07:29"))
+    # Its wait is 60 s and runs from its ask (F-874), so it ends 30 s past the window's end.
+    now(ctx, at("07:29") + 30_000)
     beat(ctx)
     assert {:queued, _} = Scheduler.request(s, pool("w1"))
     assert {:ok, [%{host: "host_b", why: :quiet}]} = Scheduler.held_hosts(s)
