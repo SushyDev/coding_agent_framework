@@ -74,9 +74,9 @@ defmodule CodingAgentFramework.Store.HeldTest do
     assert log =~ "2 rows changed, 2 bytes bound"
   end
 
-  test "a read is not a write and is never timed", %{db: db} do
+  test "a read is not timed as a write", %{db: db} do
     log = capture_log(fn -> Store.query(db, "SELECT a FROM t", [], long: 0) end)
-    refute own(log) =~ "store:"
+    refute own(log) =~ "write lock"
   end
 
   test "a process whose writes held a large share of a window logs their sum", %{db: db} do

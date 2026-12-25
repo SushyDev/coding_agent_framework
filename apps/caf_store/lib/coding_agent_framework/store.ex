@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.Store do
 
   require Logger
 
-  alias CodingAgentFramework.Store.Held
+  alias CodingAgentFramework.Store.{Held, Reads}
   alias Exqlite.Sqlite3
 
   defmodule Busy do
@@ -447,6 +447,7 @@ defmodule CodingAgentFramework.Store do
 
   defp deadline, do: now() + @busy_bound
   defp now, do: System.monotonic_time(:millisecond)
+  defp micros, do: System.monotonic_time(:microsecond)
 
   # `{:error, :busy}` once the deadline has passed with the lock still held.
   defp execute(db, sql, deadline) do
@@ -484,6 +485,11 @@ defmodule CodingAgentFramework.Store do
 
   A write outside a transaction that held the lock `long:` ms or more logs it, as
   `transaction/3` says; `opts` are the same.
+
+  A read is timed too (F-897). One that took `long:` ms or more (50 by default), or a statement
+  whose reads took a large share of a minute, logs its SQL text and never a bound value: see
+  `CodingAgentFramework.Store.Reads` for the line, `every:` and `share:`. `clock:` is the clock
+  a read is timed by, a function that answers microseconds: the monotonic clock by default.
   """
   @spec query(db, String.t(), [term], keyword) :: [[term]]
   def query(db, sql, args, opts \\ []) do
@@ -493,10 +499,14 @@ defmodule CodingAgentFramework.Store do
 
     try do
       :ok = Sqlite3.bind(stmt, args)
-      {:ok, rows, at} = busy!(until_free(fn -> fetch(db, stmt, kind) end, deadline), deadline)
+      clock = if kind == :read, do: Keyword.get(opts, :clock, &micros/0), else: &now/0
+
+      {:ok, rows, at} =
+        busy!(until_free(fn -> fetch(db, stmt, kind, clock) end, deadline), deadline)
 
       case kind do
-        :read -> :ok
+        :other -> :ok
+        :read -> Reads.read(db, sql, length(rows), at, clock.(), opts)
         :counted -> Held.count(db, args)
         :timed -> Held.statement(db, args, at, now(), opts)
       end
@@ -507,13 +517,13 @@ defmodule CodingAgentFramework.Store do
     end
   end
 
-  # Only a bare write reads the clock: the lock is its own from its first step.
-  defp fetch(db, stmt, :timed) do
-    at = now()
+  # The clock starts again at each try, so the wait for a lock is not in it.
+  defp fetch(db, stmt, kind, clock) when kind in [:timed, :read] do
+    at = clock.()
     with {:ok, rows} <- Sqlite3.fetch_all(db, stmt), do: {:ok, rows, at}
   end
 
-  defp fetch(db, stmt, _kind) do
+  defp fetch(db, stmt, _kind, _clock) do
     with {:ok, rows} <- Sqlite3.fetch_all(db, stmt), do: {:ok, rows, nil}
   end
 

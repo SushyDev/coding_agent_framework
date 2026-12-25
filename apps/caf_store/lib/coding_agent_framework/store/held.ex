@@ -25,8 +25,8 @@ defmodule CodingAgentFramework.Store.Held do
   however many connections it opens.
 
   What the measure adds to a write that is not long: three clock reads to a transaction, two to
-  a bare write and none to a read, a count of changed rows per write statement in a
-  transaction, and two reads and a write of the process dictionary per write.
+  a bare write, a count of changed rows per write statement in a transaction, and two reads and
+  a write of the process dictionary per write. `CodingAgentFramework.Store.Reads` times a read.
   """
 
   require Logger
@@ -45,15 +45,16 @@ defmodule CodingAgentFramework.Store.Held do
   def abort(db), do: Process.delete({__MODULE__, db})
 
   @doc false
-  # What a statement is to the measure, known before it runs: a read (nothing), a write in a
-  # transaction (counted into it), or a bare write (timed on its own).
-  def kind(db, sql) do
-    cond do
-      not write?(sql) -> :read
-      Process.get({__MODULE__, db}) -> :counted
-      true -> :timed
-    end
-  end
+  # What a statement is, known before it runs by its first letter: a write (INSERT, UPDATE,
+  # DELETE or REPLACE) in a transaction (counted into it), a bare one (timed on its own), a read
+  # (SELECT or WITH, timed by `Reads`), or another, such as a PRAGMA (not timed).
+  def kind(db, <<c, rest::binary>>) when c in ~c" \n\t\r", do: kind(db, rest)
+
+  def kind(db, <<c, _::binary>>) when c in ~c"IiUuDdRr",
+    do: if(Process.get({__MODULE__, db}), do: :counted, else: :timed)
+
+  def kind(_db, <<c, _::binary>>) when c in ~c"SsWw", do: :read
+  def kind(_db, _sql), do: :other
 
   @doc false
   # A write in a transaction ran: its rows and bytes count into the transaction.
@@ -119,11 +120,6 @@ defmodule CodingAgentFramework.Store.Held do
     end
   end
 
-  # INSERT, UPDATE, DELETE or REPLACE, by the statement's first letter.
-  defp write?(<<c, rest::binary>>) when c in ~c" \n\t\r", do: write?(rest)
-  defp write?(<<c, _::binary>>), do: c in ~c"IiUuDdRr"
-  defp write?(_), do: false
-
   defp changes(db) do
     {:ok, n} = Sqlite3.changes(db)
     n
@@ -168,7 +164,9 @@ defmodule CodingAgentFramework.Store.Held do
   ]
   defp own?(m), do: m in @own
 
-  defp part do
+  @doc false
+  # The part a line names.
+  def part do
     case {Process.info(self(), :registered_name), Process.get(:"$initial_call")} do
       {{:registered_name, name}, _} when is_atom(name) -> inspect(name)
       {_, {module, _, _}} -> inspect(module)
