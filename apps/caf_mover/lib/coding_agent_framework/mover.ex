@@ -150,6 +150,13 @@ defmodule CodingAgentFramework.Mover do
      when the way back is refused for anything else is the row left `stopped` with its
      session id, and the act says `{:down, first, second}`.
 
+  A restart (F-899, `Move.tla`'s Restart) is a refresh its caller asks for with `restart: true`:
+  the release, model and account stay, and the new process reads the settings only a start reads.
+  Its row's `move_program` says `restart`. The old drawing names the wanted program too, so only
+  the new process's own report ends it. That report decides by its release: the row may name the
+  model by a word (`opus`) and a report by its full id, and a way back would start the same
+  program again, so another model is named in the act's answer and nothing goes back.
+
   A handover's switch (`Move.tla`'s Switch) is a refresh to another account, `account:`. Its
   target is read usable before anything begins (PickRefused). In `stopping`, once the old
   process is gone, the conversation is copied to the target (CopiedTo), never over turns the
@@ -199,6 +206,9 @@ defmodule CodingAgentFramework.Mover do
   @launch_timeout 30_000
   # The word a headless session moved with nothing due goes on with (F-193).
   @moved "This session was moved between Claude accounts. Go on with your task from where it stopped."
+
+  # What a restart keeps (F-899).
+  @restarted [:release, :model, :account]
 
   @type outcome(ok) :: {:ok, ok} | {:refused, term} | {:unknown, term}
 
@@ -339,6 +349,17 @@ defmodule CodingAgentFramework.Mover do
   first copies what the new process wrote back to the old account, the same way. What cannot
   come back stays on the target, and the act's reason ends with `{:turns, why}`.
 
+  `restart: true` restarts the session in place (`Move.tla`'s Restart, F-899): `program` and the
+  account are then the row's own, which is refused `{:same_program, program}` without it. Any
+  other is refused `{:not_a_restart, %{release: r, model: m, account: a}}` with the row's, so a
+  restart never becomes an update unseen. The act's detail has `restart: true`, and so has the
+  map answered. Done, its answer names the release and model reported; the model is `%{wanted: m,
+  reported: id}` when the row names a full id and the report another. A value that is no boolean
+  is refused `{:bad, :restart}`.
+
+      Mover.refresh(mover, "operator", "app-main", %{release: "2.1.322", model: "opus"},
+        restart: true)
+
   `key:` is the state the act claims in place of its own, as a move's `key:`: the handover
   queue's one key per agent, target and attempt (`Handover.tla`'s OneActPerAttempt). A claim
   under a key still open is refused `{:claimed, by}`, and the queue finds its act again by
@@ -353,11 +374,19 @@ defmodule CodingAgentFramework.Mover do
   """
   @spec refresh(GenServer.server(), String.t(), String.t(), map, keyword) :: outcome(map)
   def refresh(mover, actor, name, program, opts \\ []) do
+    {restart, opts} = Keyword.pop(opts, :restart, false)
     {own, other} = Keyword.split(opts, [:account, :key])
 
-    if other == [] and Enum.all?(Keyword.values(own), &(is_binary(&1) and &1 != "")),
-      do: call(mover, {:refresh, actor, name, program, own[:account], own[:key]}),
-      else: {:refused, {:bad, {:opts, Keyword.keys(opts)}}}
+    cond do
+      not is_boolean(restart) ->
+        {:refused, {:bad, :restart}}
+
+      other == [] and Enum.all?(Keyword.values(own), &(is_binary(&1) and &1 != "")) ->
+        call(mover, {:refresh, actor, name, program, own[:account], own[:key], restart})
+
+      true ->
+        {:refused, {:bad, {:opts, Keyword.keys(opts)}}}
+    end
   end
 
   @doc """
@@ -575,19 +604,19 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp request({:refresh, actor, name, program, account, key}, _from, s) do
+  defp request({:refresh, actor, name, program, account, key, restart}, _from, s) do
     row = Agents.get(s.agents, name)
 
     with %{} <- row || {:refused, :no_session},
          to = account || row.account,
-         :ok <- refreshable(s, row, program, to),
+         :ok <- refreshable(s, row, program, to, restart),
          {:ok, state} <- move_state(s, row, key, "refresh"),
-         detail = refresh_detail(row, program, to),
+         detail = refresh_detail(row, program, to, restart),
          {:ok, act} <- Acts.claim(s.acts, actor, name, state, :refresh, detail: detail),
          by = s.clock.() + s.resume_wait,
          {:ok, _} <- Acts.acted(s.acts, act, detail: %{begin_by: by}) do
       wake(s, by)
-      s = async(s, row, :begin, fn -> begin_refresh(s, row, program, to, act, by) end)
+      s = async(s, row, :begin, fn -> begin_refresh(s, row, program, to, act, by, restart) end)
       {:reply, {:ok, Map.put(detail, :act, act)}, s}
     else
       refused -> {:reply, refused, s}
@@ -832,7 +861,7 @@ defmodule CodingAgentFramework.Mover do
   defp run(s, %{move: "resuming"} = row, _why), do: resuming(s, row)
 
   # F-788: what a refresh is refused by without reading anything that may wait.
-  defp refreshable(s, row, program, to) do
+  defp refreshable(s, row, program, to, restart) do
     same = to == row.account and Map.take(row, [:release, :model]) == program
 
     cond do
@@ -842,15 +871,21 @@ defmodule CodingAgentFramework.Mover do
       Agents.moving?(row) -> {:refused, {:moving, row.move}}
       Map.has_key?(s.calls, row.name) -> {:refused, {:moving, :begin}}
       not Agents.running?(row) -> {:refused, {:not_running, row.status}}
-      same -> {:refused, {:same_program, program}}
+      same and not restart -> {:refused, {:same_program, program}}
       not program?(program) -> {:refused, {:bad, :program}}
+      # The row's own words, never a reported id.
+      restart and not same -> {:refused, {:not_a_restart, Map.take(row, @restarted)}}
       # The forward launch's own check, before anything is claimed or stopped.
       true -> s.programs.(program)
     end
   end
 
-  # What the act changes: the program, and for a switch the account.
-  defp refresh_detail(row, program, to) do
+  # What the act changes: the program, and for a switch the account. A restart changes neither,
+  # and says that it is one.
+  defp refresh_detail(row, program, _to, true),
+    do: %{from: Map.take(row, [:release, :model]), to: program, restart: true}
+
+  defp refresh_detail(row, program, to, false) do
     from = Map.take(row, [:release, :model])
 
     if to == row.account,
@@ -867,10 +902,13 @@ defmodule CodingAgentFramework.Mover do
   # under a deadline that bounds an unknown of its launch. A switch's target is read usable
   # first (`Move.tla`'s PickRefused), so a target that is not refuses it untouched. A begin that
   # answers unknown leaves the act open for the sweep, as the move's does.
-  defp begin_refresh(s, row, program, to, act, deadline) do
+  defp begin_refresh(s, row, program, to, act, deadline, restart) do
     # The path the last start ran is the way back's first choice (Move.tla's BackProgram).
     old = %{release: row.release, model: row.model, effort: row.effort, claude: row.claude}
-    move = %{to: to, act: act, deadline: deadline, program: %{old: old, new: program}}
+    programs = %{old: old, new: program}
+    # A person who reads the row sees why its program does not change (F-899).
+    programs = if restart, do: Map.put(programs, :restart, true), else: programs
+    move = %{to: to, act: act, deadline: deadline, program: programs}
 
     with :ok <- picked(s, row, to),
          :ok <- switch_trusted(s, row, to),
@@ -1112,11 +1150,8 @@ defmodule CodingAgentFramework.Mover do
       {:current, %{drawn: drawn}} when drawn == base or not is_binary(drawn) ->
         unreported(s, row)
 
-      {:current, %{release: r, model: m}} when r == want.release and m == want.model ->
-        with :ok <- settled(s, row, :verified, answer: want), do: clear(s, row)
-
       {:current, facts} ->
-        wrong(s, row, {:verify, {:wrong, Map.take(facts, [:release, :model])}})
+        reported(s, row, want, Map.take(facts, [:release, :model]))
 
       why when is_binary(why) ->
         stop_wrong(s, row)
@@ -1124,6 +1159,25 @@ defmodule CodingAgentFramework.Mover do
       _unread ->
         unreported(s, row)
     end
+  end
+
+  # Move.tla's Right: a restart's release alone decides, and its answer names the model reported.
+  defp reported(s, row, want, facts) do
+    restart = raw(row)["restart"] == true
+
+    if facts == want or (restart and facts.release == want.release) do
+      answer = if restart, do: %{facts | model: model(want.model, facts.model)}, else: want
+      with :ok <- settled(s, row, :verified, answer: answer), do: clear(s, row)
+    else
+      wrong(s, row, {:verify, {:wrong, facts}})
+    end
+  end
+
+  # A row's full id (`claude-…`) differs from the one reported; a word (`opus`) always would.
+  defp model(wanted, reported) do
+    if wanted != reported and String.contains?(wanted, "claude-"),
+      do: %{wanted: wanted, reported: reported},
+      else: reported
   end
 
   # `wrong/3` writes the row's own program back, so it is read again after a base went on it.

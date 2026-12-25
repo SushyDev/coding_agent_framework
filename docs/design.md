@@ -4773,6 +4773,9 @@ safe moment, by the `Mover`'s refresh (`Mover.refresh/5` with `account:`), and v
 A refresh is verified only by a drawing its new process made (F-899, `Move.tla`'s `BaseRead` and
 `JudgedOnOwnReport`): the session's status file outlives the old process, so the first drawing
 read is the base, its digest (`line_digest`) on the row, and one that differs is the report.
+With `restart: true` a refresh restarts the session in place, on the row's own release, model and
+account, so that it reads the settings only a start reads (F-899, `Move.tla`'s `Restart`). The
+report's release alone ends it, and the act's answer names the model reported.
 Its rows survive a restart. It is the last part of the tree, so its end restarts no other
 part.
 
