@@ -66,6 +66,19 @@ defmodule CodingAgentFramework.StandInTest do
     assert alive?(pid)
   end
 
+  test "end_recorded never follows a link: a pids folder behind one is left as it was" do
+    dir = test_dir()
+    outside = dir <> "-outside"
+    File.mkdir_p!(Path.join(outside, "pids"))
+    on_exit(fn -> File.rm_rf(outside) end)
+    File.ln_s!(outside, Path.join(dir, "link"))
+    File.mkdir_p!(Path.join(dir, "inner/pids"))
+
+    assert end_recorded(dir) == []
+    assert File.ls!(outside) == ["pids"]
+    refute File.exists?(Path.join(dir, "inner/pids"))
+  end
+
   # F-218: the waiter stand-in's wait for the hook has the test's own 5 s bound. A hook that
   # never exits is ended with its group, the task answers `{:timeout, 5_000}`, and nothing is
   # written to the transcript.
