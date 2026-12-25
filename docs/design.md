@@ -3481,14 +3481,13 @@ is not there counts as empty only when its directory holds no other database; ot
 move looked in the wrong place, and the check is unknown. A refused job is named with its host,
 run and deadline and what ends it: an app's start for a job `asked`, a cancel or its deadline
 for one that may run. A refused move or start is named with what settles it. Then it moves each
-tree (a rename, or across filesystems a copy compared and synced before it is renamed into
-place), renames
-the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
-values, found by a scan of every text column and never by a list of columns; Claude Code's
-project folders are renamed when their name is exactly a moved folder's encoded path. Each
-renamed folder's full path is a pair of the rewrite's mapping too, so a stored transcript path
-names the renamed folder (F-601's new-1, F-817). The pairs are read from the folders under
-either name, so a run that dies after the renames finds the same pairs.
+tree (a rename, or across filesystems a copy compared and synced before it is renamed into place),
+renames the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
+values, found by a scan of every text column and never by a list of columns; Claude Code's project
+folders are renamed when their name is exactly a moved folder's encoded path. Each renamed folder's
+full path is a pair of the rewrite's mapping too, so a stored transcript path names the renamed
+folder (F-601's new-1, F-817). The pairs are read from the folders under either name, so a run that
+dies after the renames finds the same pairs.
 A value a text search cannot read is declared (F-815): `HomeMove.Encoded` lists each encoded
 column by file, table and column, with its codec and, for a stored offset, its owner's pure
 function. The rewrite decodes each such value, rewrites every binary and character list in
@@ -3502,14 +3501,17 @@ check before anything changes. In another file it is listed and journaled as for
 `Stream`'s event logs (`Stream.logs/1`) are kept as they are, since `Stream` reads them by
 byte offset with no seam; the rewrite journals each, and the verify allows the old prefix only
 in a kept log the journal records.
-A copy clones each file when GNU `cp --reflink=always` can clone one file of the tree to the
-new place (F-694), so a copy between subvolumes of one btrfs filesystem takes no space;
-otherwise it copies bytes. The run prints and journals which way it copied, and a clone that
-fails partway refuses with its file named, never going on by bytes. One `cp` clones many of a
-directory's files at once (F-896), their names after `--`; when it fails, the refusal names the
-first file whose clone is missing or of another size, and that directory's copy is removed
-whole, so nothing of it counts as copied. Both ways keep each file's and folder's modification
-time, as a rename does, but not a link's.
+A copy clones each file when GNU `cp --reflink=always` can clone one file of the tree to the new
+place (F-694), so a copy between subvolumes of one btrfs filesystem takes no space; otherwise it
+copies bytes. The run prints and journals which way it copied, and a clone that fails partway
+refuses with its file named, never going on by bytes. One `cp` clones many of a directory's files at
+once (F-896), their names after `--`; when it fails, the refusal names the first file whose clone is
+missing or of another size, and that directory's copy is removed whole, so nothing of it counts as
+copied. Both ways keep each file's and folder's modification time, as a rename does, but not a
+link's. A change of an entry's mode or owner keeps its times too, or the code says why they do not
+matter: Erlang's `chmod`, `chown` and `chgrp` each set the modification time to now, so the chown
+step writes owner, group and mode in one `File.write_stat/3` with the entry's own times, and a
+clone's mode is set before its time (F-896's new-8).
 
 What the move writes lasts through a power loss before the journal says so (F-896). A rename
 can be durable while the bytes it names are not, so a copy is synced before its rename into
@@ -3525,26 +3527,25 @@ writes are done, so each file is synced on its own. The journal records, synced,
 began the rewrite before its first temporary; only a run that finds that record walks the
 trees for the temporaries an earlier run left, so a first run walks no more.
 
-A
-binary file that holds an old path, such as a build's `_build` or `deps`, is never rewritten: the
+A binary file that holds an old path, such as a build's `_build` or `deps`, is never rewritten: the
 dry run and the rewrite list it by its build folder and the journal records it, and the user
 rebuilds it. It runs `git worktree repair` in each checkout, and `git repack -a -d
---keep-unreachable` in each checkout whose git objects another name links to (a clone from a
-local path), so each object has one name the chown reaches. It gives the trees to the user with the group's read (a
-tree marked `group_read: false`, such as the agents' database's data directory, keeps the
-owner's bits alone), and verifies: no old prefix left, no prunable worktree, every entry the
-user's and the group's, and the `cwd` of every agent row that may run or resume there when it
+--keep-unreachable` in each checkout whose git objects another name links to (a clone from a local
+path), so each object has one name the chown reaches. It gives the trees to the user with the
+group's read (a tree marked `group_read: false`, such as the agents' database's data directory,
+keeps the owner's bits alone), and verifies: no old prefix left, no prunable worktree, every entry
+the user's and the group's, and the `cwd` of every agent row that may run or resume there when it
 lies inside the trees. A row `ended`, `refused` or `declared`, or `stopped` with no session, is
-never resumed, and its worktree may have been removed on purpose; the dry run names a row that
-holds to a folder already gone, so the operator ends that agent first. A file the chown left
-alone, as a name outside the trees links to it, refuses the verify by name until the operator
-gives it to the user by hand. A verify that cannot read `caf.db` or run git is
-unknown, never a pass. Only with `--remove-old` does it remove the old places: it verifies
-again, deletes only what its journal records (a copy's old place while it is as it was copied,
-and the old home's lock files), then removes each old place with `rmdir`; anything else there
-refuses the remove by name and stays. It refuses a move whose paths nest, and touches nothing
-outside its trees: a walk never follows a link nor leaves its root's device, the chown leaves a
-file another name links to alone, and no mode it writes keeps a setuid, setgid or sticky bit.
+never resumed, and its worktree may have been removed on purpose; the dry run names a row that holds
+to a folder already gone, so the operator ends that agent first. A file the chown left alone, as a
+name outside the trees links to it, refuses the verify by name until the operator gives it to the
+user by hand. A verify that cannot read `caf.db` or run git is unknown, never a pass. Only with
+`--remove-old` does it remove the old places: it verifies again, deletes only what its journal
+records (a copy's old place while it is as it was copied, and the old home's lock files), then
+removes each old place with `rmdir`; anything else there refuses the remove by name and stays. It
+refuses a move whose paths nest, and touches nothing outside its trees: a walk never follows a link
+nor leaves its root's device, the chown leaves a file another name links to alone, and no mode it
+writes keeps a setuid, setgid or sticky bit.
 
 A journal whose first line is not a plan is `journal_unreadable`. An empty journal is one the
 host lost while the run made it, before any step: the operator removes it and runs again. Any
