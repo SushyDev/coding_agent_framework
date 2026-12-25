@@ -32,6 +32,7 @@ defmodule CafHomeMove.MixProject do
       {:caf_jobs, in_umbrella: true, only: :test},
       {:caf_runs, in_umbrella: true, only: :test},
       {:caf_services, in_umbrella: true, only: :test},
+      {:stream_data, "~> 1.4", only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end

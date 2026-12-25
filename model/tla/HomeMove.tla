@@ -26,10 +26,35 @@
 (* and a whole copy at the new place), `new` (at the new place only), or   *)
 (* `lost` (neither place holds it whole). A rename is atomic. A run that   *)
 (* finds a partial copy removes it and copies again, which the spec folds  *)
-(* into the copy's end. The rewrite is one step over many files, each      *)
-(* written whole, so a run that dies in it leaves it `part` done; a later  *)
-(* run does it again, and a path already rewritten holds no old prefix to  *)
-(* rewrite. The repair and the chown are each one idempotent step.         *)
+(* into the copy's end. The rewrite goes over many files, each written     *)
+(* whole, so a run that dies in it leaves it `part` done; a later run does *)
+(* it again, and a path already rewritten holds no old prefix to rewrite.  *)
+(* The repair and the chown are each one idempotent step.                  *)
+(*                                                                         *)
+(* The rewrite's files and syncs (F-896): a changed text file is written   *)
+(* to a temporary beside it, then renamed over it. One sync of the         *)
+(* filesystem costs about what one file's own costs, so the files go in    *)
+(* batches of at most MaxBatch (and, in the code, a number of bytes): each *)
+(* batch writes its temporaries, syncs, renames them all, and syncs again. *)
+(* A power loss (PowerLoss) loses what was not synced: a temporary's bytes *)
+(* and a rename. So a name is never given bytes that are not durable (a    *)
+(* rename after its sync: RenameBeforeSync breaks it), and a lost rename   *)
+(* leaves the old file with its temporary beside it. The next run first    *)
+(* removes every temporary (StraysKept: not), then rewrites what is still  *)
+(* old: files new and old after a loss, and temporaries, are all taken.    *)
+(* A temporary is made new, never opened over one that is there. A first   *)
+(* run has no strays to remove: the rewrite writes a durable `begun`       *)
+(* record before its first temporary, and only a run that finds it         *)
+(* sweeps. The last sync comes after the databases are written and before  *)
+(* the rewrite's end is journaled.                                         *)
+(*                                                                         *)
+(* A copy across filesystems is durable only once synced (F-896): the move *)
+(* copies under the partial name, compares, syncs the target filesystem,   *)
+(* and only then renames the copy into place (CopyUnsynced: no sync;       *)
+(* CopyRenamedFirst: the rename before the sync). A rename can be durable  *)
+(* while the bytes are not, so a power loss after an early rename may      *)
+(* leave a `torn` tree: the old whole and a copy at the new name that is   *)
+(* not. The move refuses a copy that differs, so a run never ends there.   *)
 (*                                                                         *)
 (* Hard links (F-601): a checkout cloned from a local path shares git's    *)
 (* objects by hard links, maybe with a folder outside the trees, and the   *)
@@ -92,7 +117,11 @@ Breaks == {
     "VerifyBlind",      \* the verify reads that the chown ran, not each entry's owner
     "CheckOpaque",      \* the check lets a value it cannot read or an undeclared column through
     "KeptUnjournaled",  \* a kept file is skipped by the owner's list, never journaled
-    "OffsetTrusted"     \* the rewrite leaves a stored offset into a rewritten file trusted
+    "OffsetTrusted",    \* the rewrite leaves a stored offset into a rewritten file trusted
+    "RenameBeforeSync", \* a batch renames its temporaries before the sync that makes them durable
+    "StraysKept",       \* a run does not remove the temporaries a run before it left
+    "CopyUnsynced",     \* a copy across filesystems is journaled without a sync of its bytes
+    "CopyRenamedFirst"  \* a copy is renamed into place before the sync of its bytes
 }
 
 ASSUME Break \in Breaks
@@ -102,13 +131,17 @@ MaxCrash == 2
 MaxWake == 1
 MaxWrite == 1
 
+\* The text files the rewrite changes, and how many temporaries one batch may hold.
+Files == {"f1", "f2", "f3"}
+MaxBatch == 2
+
 \* The steps, in order. "check" is not one: it runs at every start and is never journaled,
 \* except under CheckOnce.
 Order == <<"move_t1", "move_t2", "rewrite", "repair", "chown", "verify", "remove">>
 Steps == {Order[i] : i \in 1..Len(Order)}
 MoveOf == [t \in Trees |-> IF t = "t1" THEN "move_t1" ELSE "move_t2"]
 
-Places == {"old", "partial", "both", "new", "lost"}
+Places == {"old", "partial", "both", "new", "lost", "torn"}
 
 VARIABLES
     fs,       \* t -> "same" (old and new place on one filesystem) or "cross"
@@ -129,12 +162,23 @@ VARIABLES
     opaque,   \* a value the move cannot read, or an undeclared column, holds the old prefix
     listed,   \* the journal records the kept files, which hold the old prefix
     shifted,  \* a rewritten file's bytes moved
-    trusted   \* a stored offset into a rewritten file is taken as good
+    trusted,  \* a stored offset into a rewritten file is taken as good
+    at,       \* f -> what f's name holds: "old", "new", "torn" (new bytes not yet durable),
+              \* or "lost" (a power loss took a torn file's bytes)
+    tmp,      \* f -> f's temporary: "none", "dirty" (not synced) or "durable"
+    firm,     \* f -> f's last rename is durable
+    batch,    \* the files of the batch under way
+    phase,    \* the batch's phase: "idle", "write" or "rename"
+    swept,    \* this run removed the temporaries a run before it left
+    begun,    \* the journal's durable record that a run began the rewrite
+    synced    \* t -> t's copy's bytes are durable (a tree not under copy: TRUE)
 
 enc == <<opaque, listed, shifted, trusted>>
 
+files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
+
 vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
-          wakes, writes, enc>>
+          wakes, writes, enc, files>>
 
 Moved(t) == loc[t] \in {"both", "new"}
 
@@ -165,7 +209,7 @@ Verified ==
 
 \* What each step's end means, as the files show it.
 Holds(s) ==
-    CASE s = "rewrite" -> rw = "yes"
+    CASE s = "rewrite" -> rw = "yes" /\ \A f \in Files : at[f] = "new" /\ tmp[f] = "none"
       [] s = "repair" -> fixed
       [] s = "chown" -> owned # "no"
       [] s = "verify" -> Whole
@@ -182,7 +226,12 @@ NextStep(j) ==
 Finished == "remove" \in journal
 
 \* What the step's own check finds: the verify's is `Verified`.
-Passes(s) == IF s = "verify" THEN Verified ELSE Holds(s)
+Passes(s) ==
+    CASE s = "verify" -> Verified
+      \* A copy's end needs its sync too: the files show a copy whole before it is durable.
+      [] \E t \in Trees : s = MoveOf[t] ->
+            Holds(s) /\ (synced[CHOOSE t \in Trees : s = MoveOf[t]] \/ Break = "CopyUnsynced")
+      [] OTHER -> Holds(s)
 
 \* The run ends: its process lets go of the locks.
 End == /\ pc' = "idle"
@@ -210,11 +259,20 @@ Init ==
     /\ listed = FALSE
     /\ shifted = FALSE
     /\ trusted = TRUE
+    /\ at = [f \in Files |-> "old"]
+    /\ tmp = [f \in Files |-> "none"]
+    /\ firm = [f \in Files |-> TRUE]
+    /\ batch = {}
+    /\ phase = "idle"
+    /\ swept = FALSE
+    /\ begun = FALSE
+    /\ synced = [t \in Trees |-> TRUE]
 
 \* The operator runs `mix caf.move --apply`.
 Start ==
     /\ pc = "idle"
     /\ pc' = "check"
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -233,31 +291,140 @@ Check ==
                THEN End
                ELSE /\ pc' = NextStep(journal)
                     /\ held' = (Break # "NoHold")
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
                    writes>>
 
 \* A move's work: a rename within one filesystem, else a copy under a partial name, then (once
-\* compared with the old) renamed into place.
+\* compared with the old and synced on the target filesystem) renamed into place, which the
+\* step syncs in the parent folder. CopyUnsynced: no sync of the bytes; CopyRenamedFirst: the
+\* sync after the rename. A torn tree enables no move: the move refuses it.
 Move(t) ==
     /\ pc = MoveOf[t]
-    /\ \/ loc[t] = "old" /\ fs[t] = "same" /\ loc' = [loc EXCEPT ![t] = "new"]
-       \/ loc[t] = "old" /\ fs[t] = "cross" /\ loc' = [loc EXCEPT ![t] = "partial"]
-       \/ loc[t] = "partial" /\ loc' = [loc EXCEPT ![t] = "both"]
+    /\ \/ /\ loc[t] = "old" /\ fs[t] = "same"
+          /\ loc' = [loc EXCEPT ![t] = "new"]
+          /\ UNCHANGED synced
+       \/ /\ loc[t] = "old" /\ fs[t] = "cross"
+          /\ loc' = [loc EXCEPT ![t] = "partial"]
+          /\ synced' = [synced EXCEPT ![t] = FALSE]
+       \/ /\ loc[t] = IF Break = "CopyRenamedFirst" THEN "both" ELSE "partial"
+          /\ ~synced[t] /\ Break # "CopyUnsynced"
+          /\ synced' = [synced EXCEPT ![t] = TRUE]
+          /\ UNCHANGED loc
+       \/ /\ loc[t] = "partial"
+          /\ synced[t] \/ Break \in {"CopyUnsynced", "CopyRenamedFirst"}
+          /\ loc' = [loc EXCEPT ![t] = "both"]
+          /\ UNCHANGED synced
+    /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
-\* The rewrite skips the kept files and journals them (KeptUnjournaled: not). Each file it writes
-\* moves its bytes; once whole, it has run the owner's function on every stored offset into one
-\* (OffsetTrusted: not), which a crash before it leaves for the next run.
-Rewrite ==
+\* The rewrite, first in each run: it removes every temporary a run before it left
+\* (StraysKept: not), journals the kept files (KeptUnjournaled: not), and syncs once; a first
+\* run, which finds no `begun` record, has none to remove and writes the record. The sync
+\* makes the removals durable, and any rename a run that died left unsynced: a power loss could
+\* otherwise undo that rename, and its temporary would stand beside a later batch's.
+Sweep ==
     /\ pc = "rewrite"
-    /\ rw # "yes"
-    /\ rw' = IF rw = "no" THEN "part" ELSE "yes"
+    /\ ~swept
+    /\ swept' = TRUE
+    /\ begun' = TRUE
+    /\ IF begun
+       THEN /\ tmp' = IF Break = "StraysKept" THEN tmp ELSE [f \in Files |-> "none"]
+            /\ at' = [f \in Files |-> IF at[f] = "torn" THEN "new" ELSE at[f]]
+            /\ firm' = [f \in Files |-> TRUE]
+       ELSE UNCHANGED <<tmp, at, firm>>
     /\ listed' = (listed \/ Break # "KeptUnjournaled")
+    /\ UNCHANGED synced
+    /\ UNCHANGED <<batch, phase, opaque, shifted, trusted, fs, loc, rw, fixed, linked, owned,
+                   journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+
+\* A batch: some files still old, at most MaxBatch.
+Begin(b) ==
+    /\ pc = "rewrite"
+    /\ swept
+    /\ phase = "idle"
+    /\ b # {}
+    /\ Cardinality(b) <= MaxBatch
+    /\ \A f \in b : at[f] = "old"
+    /\ batch' = b
+    /\ phase' = "write"
+    /\ rw' = "part"
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<at, tmp, firm, swept, enc, fs, loc, fixed, linked, owned, journal, pc, held,
+                   live, extra, lostWrite, crashes, wakes, writes>>
+
+\* A temporary is made new: a file whose temporary is there is not written.
+Write(f) ==
+    /\ pc = "rewrite"
+    /\ phase = "write"
+    /\ f \in batch
+    /\ tmp[f] = "none"
+    /\ tmp' = [tmp EXCEPT ![f] = "dirty"]
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<at, firm, batch, phase, swept, enc, fs, loc, rw, fixed, linked, owned, journal,
+                   pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+
+\* One sync once every temporary of the batch is written (RenameBeforeSync: no sync).
+SyncTemps ==
+    /\ pc = "rewrite"
+    /\ phase = "write"
+    /\ \A f \in batch : tmp[f] # "none"
+    /\ tmp' = IF Break = "RenameBeforeSync" THEN tmp
+              ELSE [f \in Files |-> IF f \in batch THEN "durable" ELSE tmp[f]]
+    /\ phase' = "rename"
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<at, firm, batch, swept, enc, fs, loc, rw, fixed, linked, owned, journal, pc,
+                   held, live, extra, lostWrite, crashes, wakes, writes>>
+
+\* A temporary renamed over its file: the file's bytes moved, and the rename is not yet durable.
+Rename(f) ==
+    /\ pc = "rewrite"
+    /\ phase = "rename"
+    /\ f \in batch
+    /\ tmp[f] # "none"
+    /\ at' = [at EXCEPT ![f] = IF tmp[f] = "durable" THEN "new" ELSE "torn"]
+    /\ tmp' = [tmp EXCEPT ![f] = "none"]
+    /\ firm' = [firm EXCEPT ![f] = FALSE]
     /\ shifted' = TRUE
-    /\ trusted' = IF rw = "part" /\ Break # "OffsetTrusted" THEN FALSE ELSE trusted
-    /\ UNCHANGED <<opaque, fs, loc, fixed, linked, owned, journal, pc, held, live, extra,
-                   lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<batch, phase, swept, opaque, listed, trusted, fs, loc, rw, fixed, linked, owned,
+                   journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+
+\* One sync once every file of the batch is renamed: the renames, and any bytes, are durable.
+SyncRenames ==
+    /\ pc = "rewrite"
+    /\ phase = "rename"
+    /\ \A f \in batch : tmp[f] = "none"
+    /\ at' = [f \in Files |-> IF at[f] = "torn" THEN "new" ELSE at[f]]
+    /\ firm' = [f \in Files |-> TRUE]
+    /\ batch' = {}
+    /\ phase' = "idle"
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<tmp, swept, enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live,
+                   extra, lostWrite, crashes, wakes, writes>>
+
+\* The rewrite ends once no file is old and no batch is under way, with one more sync: a run
+\* that died after a batch's renames left them for this one, which renames nothing of them. It
+\* has run the owner's function on every stored offset into a rewritten file (OffsetTrusted:
+\* not), which a crash before it leaves for the next run.
+RewriteEnd ==
+    /\ pc = "rewrite"
+    /\ swept
+    /\ phase = "idle"
+    /\ rw # "yes"
+    /\ \A f \in Files : at[f] = "new"
+    /\ rw' = "yes"
+    /\ firm' = [f \in Files |-> TRUE]
+    /\ trusted' = IF Break # "OffsetTrusted" THEN FALSE ELSE trusted
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<at, tmp, batch, phase, swept, opaque, listed, shifted, fs, loc, fixed, linked,
+                   owned, journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+
+Rewrite ==
+    \/ Sweep \/ SyncTemps \/ SyncRenames \/ RewriteEnd
+    \/ \E b \in SUBSET Files : Begin(b)
+    \/ \E f \in Files : Write(f) \/ Rename(f)
 
 \* `git worktree repair`, and a repack of each checkout whose objects are hard-linked (NoRepack:
 \* no repack), in one idempotent step.
@@ -266,6 +433,7 @@ Repair ==
     /\ ~fixed
     /\ fixed' = TRUE
     /\ linked' = IF Break = "NoRepack" THEN linked ELSE linked \ {"objects"}
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, owned, journal, pc, held, live, extra, lostWrite, crashes,
                    wakes, writes>>
 
@@ -274,6 +442,7 @@ Chown ==
     /\ pc = "chown"
     /\ owned = "no"
     /\ owned' = IF linked = {} THEN "yes" ELSE "part"
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -287,13 +456,16 @@ Remove(t) ==
     /\ loc[t] \in {"partial", "both"} \/ extra[t]
     /\ IF extra[t] /\ Break # "RemoveBlind"
        THEN /\ End
+            /\ UNCHANGED files
             /\ UNCHANGED <<enc, loc, extra, lostWrite>>
        ELSE /\ loc' = [loc EXCEPT ![t] = CASE loc[t] = "both" -> "new"
                                            [] loc[t] = "partial" -> "lost"
                                            [] OTHER -> loc[t]]
             /\ extra' = [extra EXCEPT ![t] = FALSE]
             /\ lostWrite' = (lostWrite \/ extra[t])
+            /\ UNCHANGED files
             /\ UNCHANGED <<enc, pc, held>>
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, live, crashes, wakes, writes>>
 
 \* A step whose work is done writes its end to the journal, and the run goes on to the next
@@ -310,16 +482,52 @@ Mark ==
        ELSE /\ pc = "verify"
             /\ End
             /\ UNCHANGED journal
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
                    writes>>
 
-\* The run dies anywhere: what it wrote stays, a partial copy and a rewrite half done included.
+\* The run dies anywhere: what it wrote stays, a partial copy and a rewrite half done included,
+\* in the page cache if not yet synced.
 Crash ==
     /\ pc # "idle"
     /\ crashes < MaxCrash
     /\ End
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, live, extra, lostWrite, wakes,
+    /\ batch' = {}
+    /\ phase' = "idle"
+    /\ swept' = FALSE
+    /\ UNCHANGED <<begun, synced>>
+    /\ UNCHANGED <<at, tmp, firm, enc, fs, loc, rw, fixed, linked, owned, journal, live, extra,
+                   lostWrite, wakes, writes>>
+
+\* The host loses power, in a run or after one: what was not synced is lost. A temporary's bytes
+\* become garbage, a stray for the next run; a torn file's bytes are lost; and each rename not
+\* yet durable may be undone, which gives the old file back with its temporary beside it. A copy
+\* whose bytes are not yet synced stays to be copied again; renamed into place, it goes back to
+\* partial or is torn, as the rename is durable or not, and is lost if its old place is gone.
+PowerLoss ==
+    /\ crashes < MaxCrash
+    /\ \E torn \in SUBSET {t \in Trees : loc[t] = "both" /\ ~synced[t]} :
+          loc' = [t \in Trees |-> IF synced[t] THEN loc[t]
+                                  ELSE CASE t \in torn -> "torn"
+                                         [] loc[t] = "both" -> "partial"
+                                         [] loc[t] = "new" -> "lost"
+                                         [] OTHER -> loc[t]]
+    /\ UNCHANGED synced
+    /\ \E back \in SUBSET {f \in Files : at[f] \in {"new", "torn"} /\ ~firm[f]} :
+          /\ at' = [f \in Files |-> IF f \in back THEN "old"
+                                    ELSE IF at[f] = "torn" THEN "lost" ELSE at[f]]
+          /\ tmp' = [f \in Files |-> IF f \in back
+                                     THEN (IF at[f] = "new" THEN "durable" ELSE "dirty")
+                                     ELSE tmp[f]]
+    /\ firm' = [f \in Files |-> TRUE]
+    /\ crashes' = crashes + 1
+    /\ batch' = {}
+    /\ phase' = "idle"
+    /\ swept' = FALSE
+    /\ IF pc # "idle" THEN End ELSE UNCHANGED <<pc, held>>
+    /\ UNCHANGED begun
+    /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, live, extra, lostWrite, wakes,
                    writes>>
 
 \* The operator starts the tree again, at any time: the app takes the lock a run holds, and is
@@ -331,12 +539,14 @@ Wake ==
     /\ ~live
     /\ live' = TRUE
     /\ wakes' = wakes + 1
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, extra, lostWrite,
                    crashes, writes>>
 
 Drain ==
     /\ live
     /\ live' = FALSE
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -347,6 +557,7 @@ WriteOld(t) ==
     /\ writes < MaxWrite
     /\ extra' = [extra EXCEPT ![t] = TRUE]
     /\ writes' = writes + 1
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes>>
 
@@ -355,6 +566,7 @@ Clear(t) ==
     /\ extra[t]
     /\ pc = "idle"
     /\ extra' = [extra EXCEPT ![t] = FALSE]
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes, writes>>
 
@@ -364,6 +576,7 @@ OwnByHand ==
     /\ owned = "part"
     /\ owned' = "yes"
     /\ linked' = {}
+    /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, journal, pc, held, live, extra, lostWrite, crashes,
                    wakes, writes>>
 
@@ -372,6 +585,7 @@ Declare ==
     /\ pc = "idle"
     /\ opaque
     /\ opaque' = FALSE
+    /\ UNCHANGED files
     /\ UNCHANGED <<listed, shifted, trusted, fs, loc, rw, fixed, linked, owned, journal, pc, held,
                    live, extra, lostWrite, crashes, wakes, writes>>
 
@@ -382,7 +596,7 @@ Done ==
 
 Next ==
     \/ Start \/ Check \/ Rewrite \/ Repair \/ Chown \/ Mark \/ Crash \/ Wake \/ Drain \/ Done
-    \/ OwnByHand \/ Declare
+    \/ OwnByHand \/ Declare \/ PowerLoss
     \/ \E t \in Trees : Move(t) \/ Remove(t) \/ WriteOld(t) \/ Clear(t)
 
 \* The operator starts the tool again while the move is not finished; a second apply after it
@@ -419,9 +633,26 @@ TypeOK ==
     /\ listed \in BOOLEAN
     /\ shifted \in BOOLEAN
     /\ trusted \in BOOLEAN
+    /\ at \in [Files -> {"old", "new", "torn", "lost"}]
+    /\ tmp \in [Files -> {"none", "dirty", "durable"}]
+    /\ firm \in [Files -> BOOLEAN]
+    /\ batch \subseteq Files
+    /\ phase \in {"idle", "write", "rename"}
+    /\ swept \in BOOLEAN
+    /\ begun \in BOOLEAN
+    /\ synced \in [Trees -> BOOLEAN]
+
+\* No file's name ever holds bytes a power loss took: each rename comes after its sync.
+NoTornFile == \A f \in Files : at[f] # "lost"
+
+\* At most one batch's temporaries stand at once, strays from a run before included.
+TempsBounded == Cardinality({f \in Files : tmp[f] # "none"}) <= MaxBatch
 
 \* Every tree is whole somewhere at every moment.
 NoLoss == \A t \in Trees : loc[t] # "lost"
+
+\* No tree's new name holds a copy that is not whole: a copy is synced before its rename.
+NoTornCopy == \A t \in Trees : loc[t] # "torn"
 
 \* The journal never holds the end of a step that is not done.
 JournalTrue == \A s \in journal \cap Steps : Holds(s)

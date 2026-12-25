@@ -74,16 +74,42 @@ defmodule CodingAgentFramework.HomeMove.Files do
       iex> CodingAgentFramework.HomeMove.Files.replace(~s({"/o/x": 1, "/o2": 2}), [{"/o", "/n"}])
       ~s({"/n/x": 1, "/o2": 2})
   """
-  @spec replace(String.t(), mapping) :: String.t()
-  def replace(text, mapping) do
-    mapping = expand(mapping)
-    news = Map.new(mapping)
-    Regex.replace(regex(mapping), text, &Map.fetch!(news, &1))
-  end
+  @spec replace(String.t(), mapping | compiled) :: String.t()
+  def replace(text, %{regex: regex, news: news}),
+    do: Regex.replace(regex, text, &Map.fetch!(news, &1))
+
+  def replace(text, mapping) when is_list(mapping), do: replace(text, compile(mapping))
 
   @doc "How many old prefixes `text` holds, by `mapping`."
-  @spec count(String.t(), mapping) :: non_neg_integer
-  def count(text, mapping), do: length(Regex.scan(regex(expand(mapping)), text))
+  @spec count(String.t(), mapping | compiled) :: non_neg_integer
+  def count(text, %{regex: regex}), do: length(Regex.scan(regex, text))
+  def count(text, mapping) when is_list(mapping), do: count(text, compile(mapping))
+
+  @typedoc "A mapping made ready once (`compile/1`), for `replace/2` and `count/2`."
+  @type compiled :: %{mapping: mapping, olds: [String.t()], regex: Regex.t(), news: map}
+
+  @doc """
+  `mapping` made ready for `replace/2` and `count/2`: its JSON forms added and its regex
+  compiled. A walk compiles its mapping once and hands this down, as compiling it again for
+  each value cost a pass over a database most of its time (F-896). `olds` are the old prefixes,
+  JSON forms included, the longest first.
+
+      iex> alias CodingAgentFramework.HomeMove.Files
+      iex> compiled = Files.compile([{"/a/b", "/n"}])
+      iex> {Files.replace("/a/b/x", compiled), Files.count("/a/b /a/bc", compiled), compiled.olds}
+      {"/n/x", 1, ["\\\\/a\\\\/b", "/a/b"]}
+  """
+  @spec compile(mapping) :: compiled
+  def compile(mapping) do
+    expanded = expand(mapping)
+
+    %{
+      mapping: mapping,
+      olds: Enum.map(expanded, &elem(&1, 0)),
+      regex: regex(expanded),
+      news: Map.new(expanded)
+    }
+  end
 
   # Each pair, and each pair as JSON may write it (`\/` for `/`), the longest old first.
   defp expand(mapping) do
@@ -278,11 +304,17 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Claude Code's project folders (with their new name). Changes nothing; `skip` names paths not
   read (the journal, the held locks). Answers `{:ok, found}` or `{:unknown, {:sqlite, path,
   reason}}`.
+
+  Options, so the verify reads each file once (F-896):
+
+    * `kept:`, paths not scanned, though their owners are still read;
+    * `owners: {uid, gid}`, every entry `not_owned/4` would answer, `.git/objects` included, as
+      `{:not_owned, path, uid, gid}` after the rest, in the walk's order.
   """
-  @spec scan([String.t()], mapping, [String.t()], place) ::
+  @spec scan([String.t()], mapping, [String.t()], place, keyword) ::
           {:ok, [found]} | {:unknown, {:sqlite, String.t(), term}}
-  def scan(roots, mapping, skip \\ [], place \\ &nowhere/1),
-    do: over(roots, mapping, skip, :scan, place)
+  def scan(roots, mapping, skip \\ [], place \\ &nowhere/1, opts \\ []),
+    do: as_walk(:scan, mapping, opts, fn -> over(roots, mapping, skip, :scan, place, opts) end)
 
   @doc """
   Rewrites what `scan/3` finds: each text file and link written whole with every old prefix
@@ -291,18 +323,42 @@ defmodule CodingAgentFramework.HomeMove.Files do
   renamed (`rename_folders/2`, first). Answers `{:ok, done}`, `done` as `scan/3`'s, or
   `{:refused, {:target_exists, path}}` for a folder whose new name is taken, or `{:unknown,
   {:sqlite, path, reason}}`.
-  """
-  @spec rewrite([String.t()], mapping, [String.t()], place) ::
-          {:ok, [found]} | {:refused, term} | {:unknown, term}
-  def rewrite(roots, mapping, skip \\ [], place \\ &nowhere/1) do
-    remove_strays(roots)
 
-    with {:ok, folders} <- rename_folders(roots, mapping),
-         {:ok, done} <- over(roots, mapping, skip, :rewrite, place) do
-      case Enum.filter(done, &match?({:opaque, _}, &1)) do
-        [] -> {:ok, folders ++ done}
-        opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
-      end
+  Options, so the rewrite reads each file once (F-896):
+
+    * `kept:`, paths not rewritten, though they are still read for `binaries:`;
+    * `binaries: true`, what `binaries/3` would answer, after the rest;
+    * `sweep: false`, the strays not looked for: the caller knows no run before it began a
+      rewrite there (the default, `true`, removes them, `remove_strays/1`);
+    * `syncs: :filesystem` with `sync:` the `sync` program, the writes made durable in batches
+      (below). The default, `:file`, syncs each file before its rename and leaves the folders'
+      sync to the caller.
+    * `batch: {files, bytes}`, a batch's bounds under `:filesystem`: by default `{1_000,
+      256 * 1_048_576}`.
+
+  **Batches** (F-896). One sync of a filesystem costs about what one file's own costs, so under
+  `:filesystem` a text file's temporary is not synced alone. The temporaries of up to 1,000
+  files, or 256 MB of them, are written; each filesystem they lie on is synced once
+  (`sync_filesystems/2`); all are renamed over their files; and the filesystems are synced
+  again. A name is never given bytes that are not durable, and at most one batch of
+  temporaries stands at once. After the walk, every filesystem the rewrite wrote to, its
+  databases' included, is synced once more. A sync that fails stops the rewrite before the
+  batch's renames: `{:unknown, {:sync, status, output}}`, its temporaries left for the next
+  run's sweep.
+  """
+  @spec rewrite([String.t()], mapping, [String.t()], place, keyword) ::
+          {:ok, [found]} | {:refused, term} | {:unknown, term}
+  def rewrite(roots, mapping, skip \\ [], place \\ &nowhere/1, opts \\ []) do
+    with :ok <- swept(roots, opts) do
+      as_walk(:rewrite, mapping, opts, fn ->
+        with {:ok, folders} <- rename_folders(roots, mapping),
+             {:ok, done} <- over(roots, mapping, skip, :rewrite, place, opts) do
+          case Enum.filter(done, &match?({:opaque, _}, &1)) do
+            [] -> {:ok, folders ++ done}
+            opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
+          end
+        end
+      end)
     end
   end
 
@@ -311,21 +367,177 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp nowhere(_path), do: %{declared: [], ours: false}
 
+  # The removals made durable before any new temporary: a power loss could otherwise bring a
+  # stray back beside a batch's own.
+  defp swept(roots, opts) do
+    cond do
+      not Keyword.get(opts, :sweep, true) -> :ok
+      Keyword.get(opts, :syncs, :file) == :file -> remove_strays(roots)
+      true -> with :ok <- remove_strays(roots), do: sync_filesystems(opts[:sync], roots)
+    end
+  end
+
   # The walk reads with the mapping and each project folder's pair (`folder_pairs/2`), so a
   # stored transcript path names the renamed folder.
-  defp over(roots, mapping, skip, mode, place) do
+  # The binaries are read with `mapping` alone, as `binaries/3` reads them, and the owners of
+  # every entry, `.git/objects` included, as `not_owned/4` does: one walk answers all three.
+  defp over(roots, mapping, skip, mode, place, opts) do
     names = encodings(roots, mapping)
-    full = full_mapping(roots, mapping)
+    full = compile(longest_first(mapping ++ pairs(roots, mapping, names)))
 
-    found =
-      for root <- roots, reduce: [] do
-        acc -> walk(root, acc, &visit(&1, &2, &3, {full, place}, mode), skip: skip)
-      end
+    # One kept log per delegate session the home ever had: thousands, read for millions of entries.
+    kept = MapSet.new(Keyword.get(opts, :kept, []))
+    owners = Keyword.get(opts, :owners)
+    binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
+    syncs = if mode == :rewrite, do: Keyword.get(opts, :syncs, :file), else: :file
+    cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
+    # At most this many temporaries, or bytes of them, stand at once under `:filesystem`.
+    batch = Keyword.get(opts, :batch, {1_000, 256 * 1_048_576})
+    cx = Map.merge(cx, %{syncs: syncs, sync: opts[:sync], batch: batch})
+
+    with {:ok, found} <- batched(roots, cx, fn -> walk_roots(roots, skip, cx) end),
+         do: found_in(roots, names, found)
+  end
+
+  defp walk_roots(roots, skip, cx) do
+    for root <- roots, reduce: {[], nil} do
+      acc -> walk(root, acc, &entry_in(&1, &2, &3, cx), skip: skip, objects: cx.owners != nil)
+    end
+  end
+
+  # A failed sync ends the walk at once (`flushed/2`), before its batch's renames.
+  defp batched(roots, %{syncs: :filesystem} = cx, fun) do
+    {found, batch} = fun.()
+
+    with :ok <- flushed(batch, cx.sync),
+         :ok <- sync_filesystems(cx.sync, roots),
+         do: {:ok, found}
+  catch
+    {:sync_failed, unknown} -> unknown
+  end
+
+  defp batched(_roots, _cx, fun), do: {:ok, elem(fun.(), 0)}
+
+  defp found_in(roots, names, found) do
+    {extra, found} =
+      Enum.split_with(found, &match?({:binary_file, _}, &1))
+
+    {owned, found} = Enum.split_with(found, &match?({:not_owned, _, _, _}, &1))
 
     case Enum.find(found, &match?({:unknown, _}, &1)) do
-      nil -> {:ok, Enum.reverse(found) ++ named(roots, names)}
-      unknown -> unknown
+      nil ->
+        {:ok,
+         Enum.reverse(found) ++
+           named(roots, names) ++ grouped(Enum.reverse(extra)) ++ Enum.reverse(owned)}
+
+      unknown ->
+        unknown
     end
+  end
+
+  # The scan or rewrite named as a whole: the walks for the folders' names and the configs come
+  # before the walk of the files, and an error in any of them is this one's.
+  defp as_walk(mode, mapping, opts, fun) do
+    binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
+    named_walk(walk_name(mode, binaries, Keyword.get(opts, :owners)), fun)
+  end
+
+  defp batch_with(nil, path, bytes, stat),
+    do: batch_with(%{files: [], n: 0, bytes: 0, on: %{}}, path, bytes, stat)
+
+  defp batch_with(batch, path, bytes, stat) do
+    %{
+      files: [path | batch.files],
+      n: batch.n + 1,
+      bytes: batch.bytes + bytes,
+      on: Map.put_new(batch.on, device(stat), Path.dirname(path))
+    }
+  end
+
+  # Each filesystem synced, every temporary renamed over its file, each filesystem synced again.
+  defp flushed(nil, _sync), do: :ok
+
+  defp flushed(batch, sync) do
+    dirs = Map.values(batch.on)
+
+    with :ok <- sync_filesystems(sync, dirs) do
+      for path <- Enum.reverse(batch.files), do: File.rename!(path <> @tmp, path)
+      sync_filesystems(sync, dirs)
+    end
+  end
+
+  defp flush_full(%{n: n, bytes: bytes} = batch, %{batch: {files, temp_bytes}} = cx)
+       when n >= files or bytes >= temp_bytes do
+    case flushed(batch, cx.sync) do
+      :ok -> nil
+      unknown -> throw({:sync_failed, unknown})
+    end
+  end
+
+  defp flush_full(batch, _cx), do: batch
+
+  defp walk_name(:rewrite, nil, _), do: "the rewrite walk"
+  defp walk_name(:rewrite, _, _), do: "the rewrite walk, binaries read in it"
+  defp walk_name(:scan, _, nil), do: "the scan walk"
+  defp walk_name(:scan, _, _), do: "the scan walk, owners read in it"
+
+  # A file error inside a walk names the walk too, as one walk now does what three did.
+  defp named_walk(name, fun) do
+    fun.()
+  rescue
+    error in File.Error ->
+      reraise %{error | action: "#{error.action} (#{name})"}, __STACKTRACE__
+  end
+
+  # A text file whose temporary waits for its batch comes back as `{:temp, path, bytes}` first.
+  defp entry_in(path, stat, {found, batch}, cx) do
+    case entry_of(path, stat, found, cx) do
+      [{:temp, file, bytes} | found] ->
+        {found, flush_full(batch_with(batch, file, bytes, stat), cx)}
+
+      found ->
+        {found, batch}
+    end
+  end
+
+  defp entry_of(path, stat, acc, cx) do
+    acc = if cx.owners, do: owner_of(path, stat, acc, cx.owners), else: acc
+
+    cond do
+      # `.git/objects`, walked for its owners alone: the scan and rewrite never read it.
+      cx.owners != nil and String.contains?(path, "/.git/objects/") -> acc
+      inside?(path, cx.kept) -> binary_of(path, stat, acc, cx.binaries)
+      true -> visit(path, stat, acc, cx)
+    end
+  end
+
+  # `path` is a kept path or lies under one: the path and each of its parents looked up.
+  defp inside?(path, kept) do
+    cond do
+      MapSet.member?(kept, path) -> true
+      Path.dirname(path) == path -> false
+      true -> inside?(Path.dirname(path), kept)
+    end
+  end
+
+  defp owner_of(path, stat, acc, {uid, gid}) do
+    if stat.uid == uid and stat.gid == gid,
+      do: acc,
+      else: [{:not_owned, path, stat.uid, stat.gid} | acc]
+  end
+
+  defp binary_of(_path, _stat, acc, nil), do: acc
+
+  defp binary_of(path, %File.Stat{type: :regular}, acc, binaries) do
+    if kind(path) == :binary, do: binary_held(path, acc, binaries), else: acc
+  end
+
+  defp binary_of(_path, _stat, acc, _binaries), do: acc
+
+  defp binary_held(_path, acc, nil), do: acc
+
+  defp binary_held(path, acc, {pattern, longest}) do
+    if bytes_hold?(path, pattern, longest), do: [{:binary_file, path} | acc], else: acc
   end
 
   @doc """
@@ -344,39 +556,46 @@ defmodule CodingAgentFramework.HomeMove.Files do
   read refuses the move before anything changes.
   """
   @spec database(String.t(), mapping, %{declared: list, ours: boolean}) :: [found]
-  def database(path, mapping, info), do: sqlite(path, mapping, :scan, info)
+  def database(path, mapping, info), do: sqlite(path, compile(mapping), :scan, info)
 
   defp longest_first(mapping), do: Enum.sort_by(Enum.uniq(mapping), &(-byte_size(elem(&1, 0))))
 
-  defp visit(path, %File.Stat{type: :symlink}, acc, {mapping, _place}, mode) do
+  defp visit(path, %File.Stat{type: :symlink}, acc, cx) do
     target = File.read_link!(path)
 
-    case replace(target, mapping) do
+    case replace(target, cx.full) do
       ^target ->
         acc
 
       new ->
-        if mode == :rewrite, do: relink(path, new)
+        if cx.mode == :rewrite, do: relink(path, new)
         [{:link, path, target, new} | acc]
     end
   end
 
-  defp visit(path, %File.Stat{type: :regular} = stat, acc, {mapping, place}, mode) do
+  defp visit(path, %File.Stat{type: :regular} = stat, acc, cx) do
     case kind(path) do
-      :binary -> acc
-      :text -> text(path, stat, acc, mapping, mode)
-      :sqlite when mode == :rewrite and stat.links > 1 -> [{:hardlinked, path} | acc]
-      :sqlite -> Enum.reverse(sqlite(path, mapping, mode, place.(path))) ++ acc
+      :binary -> binary_held(path, acc, cx.binaries)
+      :text -> text(path, stat, acc, cx)
+      :sqlite when cx.mode == :rewrite and stat.links > 1 -> [{:hardlinked, path} | acc]
+      :sqlite -> Enum.reverse(sqlite(path, cx.full, cx.mode, cx.place.(path))) ++ acc
     end
   end
 
-  defp visit(_path, _stat, acc, _mapping, _mode), do: acc
+  defp visit(_path, _stat, acc, _cx), do: acc
 
-  defp text(path, stat, acc, mapping, mode) do
-    case fold_text(path, 0, fn piece, n -> n + count(piece, mapping) end) do
-      {:ok, n} when n > 0 ->
-        if mode == :rewrite, do: write_whole(path, mapping, stat.mode)
+  defp text(path, stat, acc, cx) do
+    case fold_text(path, 0, fn piece, n -> n + count(piece, cx.full) end) do
+      {:ok, n} when n > 0 and cx.mode == :scan ->
         [{:text, path, n} | acc]
+
+      {:ok, n} when n > 0 and cx.syncs == :file ->
+        File.rename!(written(path, cx.full, stat.mode, true), path)
+        [{:text, path, n} | acc]
+
+      {:ok, n} when n > 0 ->
+        written(path, cx.full, stat.mode, false)
+        [{:temp, path, stat.size}, {:text, path, n} | acc]
 
       _ ->
         acc
@@ -384,8 +603,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   # A temporary file made new (`:exclusive`), so a link or file already at its name is never
-  # opened, let alone written through.
-  defp write_whole(path, mapping, mode) do
+  # opened, let alone written through. Synced here only when no batch syncs it.
+  defp written(path, mapping, mode, sync?) do
     tmp = path <> @tmp
     out = File.open!(tmp, [:write, :binary, :exclusive])
 
@@ -393,13 +612,13 @@ defmodule CodingAgentFramework.HomeMove.Files do
       {:ok, :ok} =
         fold_text(path, :ok, fn piece, :ok -> IO.binwrite(out, replace(piece, mapping)) end)
 
-      :ok = :file.sync(out)
+      if sync?, do: :ok = :file.sync(out)
     after
       File.close(out)
     end
 
     File.chmod!(tmp, mode &&& 0o777)
-    File.rename!(tmp, path)
+    tmp
   end
 
   defp relink(path, target) do
@@ -415,8 +634,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
     strays =
       for root <- roots, reduce: [] do
         acc ->
-          walk(root, acc, fn path, _stat, acc ->
-            if String.ends_with?(path, @tmp), do: [path | acc], else: acc
+          named_walk("the sweep walk", fn ->
+            walk(root, acc, fn path, _stat, acc ->
+              if String.ends_with?(path, @tmp), do: [path | acc], else: acc
+            end)
           end)
       end
 
@@ -426,9 +647,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # Each table's text columns that hold an old prefix, as `{:sqlite, path, table, column,
   # rows}`, and its encoded values (`column/3`), rewritten in one transaction under `:rewrite`.
   # A value it cannot read leaves the whole file as it was.
-  defp sqlite(path, mapping, mode, info) do
+  defp sqlite(path, %{mapping: plain} = mapping, mode, info) do
     open = if mode == :scan, do: :readonly, else: :readwrite
-    olds = Enum.map(mapping, &elem(&1, 0))
+    olds = Enum.map(plain, &elem(&1, 0))
     cx = %{path: path, mapping: mapping, mode: mode, info: info, hints: Encoded.fragments(olds)}
 
     case Sqlite3.open(path, mode: open) do
@@ -470,28 +691,35 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   defp tables(db, cx) do
-    with {:ok, rows} <- query(db, "SELECT name, sql FROM sqlite_master WHERE type = 'table'", []) do
-      virtual = for [name, sql] <- rows, virtual?(sql), do: name
+    # `wr`: the table is `WITHOUT ROWID`, as SQLite itself reads its schema.
+    tables =
+      "SELECT m.name, m.sql, l.wr FROM sqlite_master m JOIN pragma_table_list l " <>
+        "ON l.schema = 'main' AND l.name = m.name WHERE m.type = 'table'"
+
+    with {:ok, rows} <- query(db, tables, []) do
+      virtual = for [name, sql, _wr] <- rows, virtual?(sql), do: name
 
       # A virtual table's own shadow tables are its to write, through it.
-      names =
-        for [name, _sql] <- rows,
+      tables =
+        for [name, _sql, wr] <- rows,
             not String.starts_with?(name, "sqlite_"),
             not Enum.any?(virtual, &String.starts_with?(name, &1 <> "_")),
-            do: name
+            do: {name, wr}
 
-      collect(names, fn table -> columns(db, table, cx) end)
+      collect(tables, fn {table, wr} -> columns(db, table, wr, cx) end)
     end
   end
 
   defp virtual?(sql), do: is_binary(sql) and sql =~ ~r/\A\s*CREATE\s+VIRTUAL/i
 
-  defp columns(db, table, cx) do
-    with {:ok, rows} <- query(db, "SELECT name FROM pragma_table_info(?1)", [table]) do
-      collect(rows, fn [column] ->
+  defp columns(db, table, wr, cx) do
+    with {:ok, rows} <- query(db, "SELECT name, pk FROM pragma_table_info(?1)", [table]) do
+      key = row_key(wr, rows)
+
+      collect(rows, fn [column, _pk] ->
         declared = Enum.find(cx.info.declared, &(&1.table == table and &1.column == column))
 
-        with {:ok, plain} <- text_column(db, cx.path, table, column, cx.mapping, cx.mode),
+        with {:ok, plain} <- text_column(db, {table, key}, column, cx),
              {:ok, more} <- column(db, {table, column, declared}, cx),
              do: {:ok, plain ++ more}
       end)
@@ -683,34 +911,134 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp text_column(db, path, table, column, mapping, mode) do
+  # How the text pass names a row (F-896): by its rowid, through the first of SQLite's three
+  # names for it that no column of the table takes; in a table `WITHOUT ROWID` (`wr`, from
+  # `pragma_table_list`), by its primary key, in the key's order. A table whose columns take all
+  # three names has no key to name.
+  defp row_key(wr, columns) do
+    names = for [name, _pk] <- columns, do: String.downcase(name)
+
+    cond do
+      wr == 1 ->
+        for [name, pk] <- Enum.sort_by(columns, &Enum.at(&1, 1)), pk > 0, do: quote_name(name)
+
+      name = Enum.find(~w(rowid _rowid_ oid), &(&1 not in names)) ->
+        [name]
+
+      true ->
+        nil
+    end
+  end
+
+  # A column's text values that hold an old prefix, read a page at a time in the key's order and
+  # each changed row written by its key (F-896): no value is held beyond its page, and an update
+  # scans no table. A page is read whole, its statement released, before any row of it is
+  # written, so no SELECT steps over the table while it changes.
+  #
+  # Each key value is read with its type and bound back as that type: a blob read back is a
+  # binary, which would bind as text, and SQLite holds no text equal to a blob. Each update must
+  # change exactly one row, else the file is `{:error, {:row_not_written, table}}`.
+  #
+  # A row whose key changed in its page may be read again in a later one. It is written once:
+  # its value holds no old prefix any more, because the move refuses a new home inside the old
+  # one or the old inside the new (`HomeMove.new/1`), so no new path holds an old prefix.
+  # `rewrite/5` called alone does not check this. A write the table refuses, as a UNIQUE index
+  # refuses a value another row has, is the file's `{:error, reason}`; its transaction is rolled
+  # back.
+  @page 500
+
+  defp text_column(db, {table, key}, column, cx) do
     {t, c} = {quote_name(table), quote_name(column)}
-    olds = Enum.map(expand(mapping), &elem(&1, 0))
+    olds = cx.mapping.olds
 
     any =
       olds
       |> Enum.with_index(1)
       |> Enum.map_join(" OR ", fn {_, i} -> "instr(#{c}, ?#{i}) > 0" end)
 
-    sql = "SELECT #{c}, count(*) FROM #{t} WHERE typeof(#{c}) = 'text' AND (#{any}) GROUP BY #{c}"
+    holding = "typeof(#{c}) = 'text' AND (#{or_false(any)})"
 
-    with {:ok, values} <- query(db, sql, olds) do
-      changed = for [value, n] <- values, replace(value, mapping) != value, do: {value, n}
-      update = "UPDATE #{t} SET #{c} = ?1 WHERE #{c} = ?2"
+    case key do
+      nil ->
+        with {:ok, [[0]]} <- query(db, "SELECT count(*) FROM #{t} WHERE #{holding}", olds),
+             do: {:ok, []},
+             else: (
+               {:ok, _} -> {:error, {:no_row_key, table}}
+               error -> error
+             )
 
-      result =
-        if mode == :rewrite,
-          do:
-            collect(changed, fn {value, _} ->
-              query(db, update, [replace(value, mapping), value])
-            end),
+      key ->
+        q = %{name: table, table: t, column: c, holding: holding, olds: olds, key: key}
+
+        with {:ok, rows} <- text_pages(db, q, nil, 0, cx) do
+          {:ok, if(rows > 0, do: [{:sqlite, cx.path, table, column, rows}], else: [])}
+        end
+    end
+  end
+
+  defp text_pages(db, q, last, changed, cx) do
+    {sql, args} = text_page(q, last)
+
+    with {:ok, rows} <- query(db, sql, args) do
+      k = length(q.key)
+      keys = for row <- rows, do: typed(Enum.take(row, 2 * k))
+
+      writes =
+        for {row, at} <- Enum.zip(rows, keys),
+            value = List.last(row),
+            new = replace(value, cx.mapping),
+            new != value,
+            do: [new | at]
+
+      written =
+        if cx.mode == :rewrite,
+          do: collect(writes, &write_row(db, q, &1)),
           else: {:ok, []}
 
-      with {:ok, _} <- result do
-        rows = changed |> Enum.map(&elem(&1, 1)) |> Enum.sum()
-        {:ok, if(rows > 0, do: [{:sqlite, path, table, column, rows}], else: [])}
+      with {:ok, _} <- written do
+        if length(rows) < @page,
+          do: {:ok, changed + length(writes)},
+          else: text_pages(db, q, List.last(keys), changed + length(writes), cx)
       end
     end
+  end
+
+  # `[value, type, value, type, ...]` as values to bind: a blob as `{:blob, value}`.
+  defp typed(pairs) do
+    for [value, type] <- Enum.chunk_every(pairs, 2),
+        do: if(type == "blob", do: {:blob, value}, else: value)
+  end
+
+  defp write_row(db, q, args) do
+    with {:ok, _} <- query(db, text_update(q), args) do
+      case Sqlite3.changes(db) do
+        {:ok, 1} -> {:ok, []}
+        {:ok, _} -> {:error, {:row_not_written, q.name}}
+        error -> error
+      end
+    end
+  end
+
+  defp text_page(q, last) do
+    keys = Enum.join(q.key, ", ")
+    read = Enum.map_join(q.key, ", ", &"#{&1}, typeof(#{&1})")
+    select = "SELECT #{read}, #{q.column} FROM #{q.table} WHERE "
+    tail = " ORDER BY #{keys} LIMIT #{@page}"
+
+    case last do
+      nil ->
+        {select <> q.holding <> tail, q.olds}
+
+      last ->
+        n = length(q.olds)
+        after_last = Enum.map_join(1..length(last), ", ", &"?#{n + &1}")
+        {select <> "(#{keys}) > (#{after_last}) AND " <> q.holding <> tail, q.olds ++ last}
+    end
+  end
+
+  defp text_update(q) do
+    at = Enum.map_join(2..(length(q.key) + 1), ", ", &"?#{&1}")
+    "UPDATE #{q.table} SET #{q.column} = ?1 WHERE (#{Enum.join(q.key, ", ")}) = (#{at})"
   end
 
   defp collect(items, fun) do
@@ -768,7 +1096,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp pairs(roots, mapping, names) do
     olds = Map.new(names, fn {old, new} -> {new, old} end)
-    back = longest_first(for {old, new} <- mapping, do: {new, old})
+    back = compile(longest_first(for {old, new} <- mapping, do: {new, old}))
+    forth = compile(mapping)
 
     for root <- roots,
         dir <- config_dirs(root),
@@ -778,7 +1107,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
         {old, new} <- renamed(name, names, olds),
         at = replace(projects, back),
         uniq: true,
-        do: {Path.join(at, old), Path.join(replace(at, mapping), new)}
+        do: {Path.join(at, old), Path.join(replace(at, forth), new)}
   end
 
   defp renamed(name, names, olds) do
@@ -790,12 +1119,13 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   defp encodings(roots, mapping) do
-    back = Enum.sort_by(for({old, new} <- mapping, do: {new, old}), &(-byte_size(elem(&1, 0))))
+    back = compile(longest_first(for {old, new} <- mapping, do: {new, old}))
+    forth = compile(mapping)
 
     for root <- roots,
         dir <- dirs(root),
         old <- Enum.uniq([dir, replace(dir, back)]),
-        new = replace(old, mapping),
+        new = replace(old, forth),
         new != old,
         into: %{},
         do: {encode(old), encode(new)}
@@ -843,7 +1173,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Moves `source` to `target`, idempotent, so a run that died is started again on it:
 
     * `source` there, `target` not: a rename, `{:ok, :renamed}`; across filesystems a copy
-      with the `cp` program at `cp` (`copy/3`), `{:ok, {:copied, way}, print}`;
+      with the `cp` and `sync` programs at `cp` and `sync` (`copy/4`), `{:ok, {:copied, way},
+      print}`;
     * `source` gone, `target` there: an earlier run renamed it, `{:ok, :moved_before}`;
     * both there: an earlier run copied it, `{:ok, :copied_before, print}` when the two compare
       equal (`digest/1`), else `{:refused, {:copy_differs, target}}`;
@@ -851,11 +1182,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   `print` is `fingerprint/1` of `source` as it was copied, for the remove to compare again.
   """
-  @spec move(String.t(), String.t(), String.t()) ::
+  @spec move(String.t(), String.t(), String.t(), String.t()) ::
           {:ok, :renamed | :moved_before}
           | {:ok, {:copied, way} | :copied_before, String.t()}
           | {:refused, term}
-  def move(source, target, cp) do
+          | {:unknown, term}
+  def move(source, target, cp, sync) do
     case {exists?(source), exists?(target)} do
       {true, false} ->
         case File.rename(source, target) do
@@ -863,7 +1195,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
             {:ok, :renamed}
 
           {:error, :exdev} ->
-            copy(source, target, cp)
+            copy(source, target, cp, sync)
 
           {:error, reason} ->
             raise File.RenameError,
@@ -890,20 +1222,27 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   Copies `source` to `target` across filesystems: into `<target>.caf-move-partial` (a partial
-  copy an earlier run left removed first), compared with `source` (`digest/1`), then renamed to
-  `target`. Each directory and file keeps its mode, masked with `0o777`, and each link its
+  copy an earlier run left removed first), compared with `source` (`digest/1`), made durable,
+  then renamed to `target`. A rename can last through a power loss while the bytes do not, so the
+  copy is synced before its rename (F-896), and a tree at its new name is always whole: one
+  `sync -f` of the target's filesystem on Linux, each file and directory synced elsewhere
+  (`syncs/0`). A sync that fails answers `{:unknown, {:sync, status, output}}`, with nothing
+  at `target`. Each directory and file keeps its mode, masked with `0o777`, and each link its
   target. A socket, a pipe, a device or a mount point is not copied: the tree makes its sockets
   anew.
 
-  **The way** is `clone_probe/3`'s, chosen once before the first file. `:clone` copies each
-  file with `cp --reflink=always`, which shares the file's blocks and takes no space; `:bytes`
-  copies each file's bytes. A clone that fails is refused with its file named, `{:refused,
-  {:clone_failed, path, output}}`, and never becomes a byte copy partway. Answers `{:ok,
-  {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
+  **The way** is `clone_probe/3`'s, chosen once before the first file. `:clone` copies a
+  directory's files with one `cp --reflink=always -t dir -- files...` per 100 KB of their paths,
+  which shares the files' blocks and takes no space; `:bytes` copies each file's bytes. A clone
+  that fails is refused with its file named, `{:refused, {:clone_failed, path, output}}`, and
+  never becomes a byte copy partway. Its file is the first of its `cp` whose copy is missing or
+  of another size, or its directory when none is; nothing of that directory is left copied.
+  Either way keeps each file's and directory's modification time, as a rename does; a link's is
+  not kept. Answers `{:ok, {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
-  @spec copy(String.t(), String.t(), String.t()) ::
-          {:ok, {:copied, way}, String.t()} | {:refused, term}
-  def copy(source, target, cp) do
+  @spec copy(String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, {:copied, way}, String.t()} | {:refused, term} | {:unknown, term}
+  def copy(source, target, cp, sync) do
     partial = target <> @partial
     File.rm_rf!(partial)
     way = clone_probe(source, target, cp)
@@ -912,19 +1251,21 @@ defmodule CodingAgentFramework.HomeMove.Files do
       digest = digest(source)
 
       if digest == digest(partial) do
-        File.rename!(partial, target)
-        {:ok, {:copied, way}, print(digest)}
+        with :ok <- durable(partial, sync, syncs()) do
+          File.rename!(partial, target)
+          {:ok, {:copied, way}, print(digest)}
+        end
       else
         {:refused, {:copy_differs, partial}}
       end
     end
   end
 
-  @typedoc "How `copy/3` copies a file: by a clone of its blocks, or by its bytes."
+  @typedoc "How `copy/4` copies a file: by a clone of its blocks, or by its bytes."
   @type way :: :clone | :bytes
 
   @doc """
-  How `copy/3` copies `source` to `target`: `:clone` when the `cp` program at `cp` clones one
+  How `copy/4` copies `source` to `target`: `:clone` when the `cp` program at `cp` clones one
   regular file of `source` beside `target` (as `<target>.caf-move-probe`, removed after) with
   `--reflink=always`, else `:bytes`. A clone works within one btrfs or XFS filesystem, across
   its subvolumes and mounts, so the probe tests the very pair the copy uses. A `source` with no
@@ -947,7 +1288,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
         File.rm_rf!(probe)
 
         {_, status} =
-          System.cmd(cp, ["--reflink=always", "--", file, probe], stderr_to_stdout: true)
+          System.cmd(cp, ["--reflink=always", "--preserve=timestamps", "--", file, probe],
+            stderr_to_stdout: true
+          )
 
         File.rm_rf!(probe)
         if status == 0, do: :clone, else: :bytes
@@ -970,6 +1313,15 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp first_file(_path, _stat, _device), do: nil
 
+  # A copy keeps each file's and directory's modification time, as a rename does (F-896): git
+  # and rsync take a file whose size and time changed as one to read again. Erlang's file API
+  # keeps the seconds. A link keeps none: setting it would follow it. The time is set after the
+  # mode, because Erlang's chmod sets it to now, also after a `cp` that kept it.
+  defp kept_as(target, stat) do
+    File.chmod!(target, stat.mode &&& 0o777)
+    File.touch!(target, stat.mtime)
+  end
+
   defp copy_entry(source, target, device, how) do
     stat = File.lstat!(source)
     if device(stat) == device, do: copy_kind(source, target, stat, device, how), else: :ok
@@ -980,22 +1332,21 @@ defmodule CodingAgentFramework.HomeMove.Files do
       :directory ->
         File.mkdir!(target)
 
-        result =
-          source
-          |> File.ls!()
-          |> Enum.reduce_while(:ok, fn name, :ok ->
-            case copy_entry(Path.join(source, name), Path.join(target, name), device, how) do
-              :ok -> {:cont, :ok}
-              refused -> {:halt, refused}
-            end
-          end)
+        entries =
+          for name <- File.ls!(source),
+              path = Path.join(source, name),
+              do: {name, path, File.lstat!(path)}
 
-        File.chmod!(target, stat.mode &&& 0o777)
-        result
+        result =
+          with :ok <- copy_files(entries, source, target, device, how),
+               do: copy_rest(entries, target, device, how)
+
+        # A refused batch removed `target`: there is nothing left to chmod. The time is set
+        # after the entries, whose making changed it.
+        with :ok <- result, do: kept_as(target, stat)
 
       :regular ->
-        with :ok <- copy_file(source, target, how),
-             do: File.chmod!(target, stat.mode &&& 0o777)
+        with :ok <- copy_file(source, target, how), do: kept_as(target, stat)
 
       :symlink ->
         File.ln_s!(File.read_link!(source), target)
@@ -1005,10 +1356,102 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
+  # A directory's regular files on the copy's device. By clone, one `cp` takes many of them
+  # (F-896): a process per file cost 3.4 ms, the clone itself next to nothing.
+  defp copy_files(entries, source, target, device, {:clone, cp}) do
+    files =
+      for {_name, path, %File.Stat{type: :regular} = stat} <- entries,
+          device(stat) == device,
+          do: {path, stat}
+
+    files
+    |> batches()
+    |> Enum.reduce_while(:ok, fn batch, :ok ->
+      case clone_batch(batch, source, target, cp) do
+        :ok -> {:cont, :ok}
+        refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  defp copy_files(_entries, _source, _target, _device, {:bytes, _cp}), do: :ok
+
+  # The rest of a directory: by clone, what `copy_files/5` did not take; by bytes, everything.
+  defp copy_rest(entries, target, device, how) do
+    Enum.reduce_while(entries, :ok, fn {name, path, stat}, :ok ->
+      if match?({:clone, _}, how) and stat.type == :regular do
+        {:cont, :ok}
+      else
+        case copy_entry(path, Path.join(target, name), device, how) do
+          :ok -> {:cont, :ok}
+          refused -> {:halt, refused}
+        end
+      end
+    end)
+  end
+
+  # Batches whose paths take at most @batch_bytes of arguments: far under Linux's 2 MB for
+  # arguments and environment together.
+  @batch_bytes 100_000
+
+  defp batches(files) do
+    files
+    |> Enum.chunk_while(
+      {[], 0},
+      fn {path, _} = file, {batch, bytes} ->
+        size = byte_size(path) + 1
+
+        if batch != [] and bytes + size > @batch_bytes,
+          do: {:cont, Enum.reverse(batch), {[file], size}},
+          else: {:cont, {[file | batch], bytes + size}}
+      end,
+      fn
+        {[], _} -> {:cont, {[], 0}}
+        {batch, _} -> {:cont, Enum.reverse(batch), {[], 0}}
+      end
+    )
+  end
+
+  # The names come after `--`, so a name that starts with `-` is a name. A failed `cp` leaves
+  # nothing of the directory: its copy is removed, and the refusal names the first file of the
+  # batch whose copy is missing or of another size, or the directory when every copy looks whole.
+  defp clone_batch(batch, source, target, cp) do
+    args = [
+      "--reflink=always",
+      "--preserve=timestamps",
+      "-t",
+      target,
+      "--" | Enum.map(batch, &elem(&1, 0))
+    ]
+
+    case System.cmd(cp, args, stderr_to_stdout: true) do
+      {_, 0} ->
+        for {path, stat} <- batch,
+            do: kept_as(Path.join(target, Path.basename(path)), stat)
+
+        :ok
+
+      {output, _} ->
+        failed = Enum.find_value(batch, source, &unmatched(&1, target))
+        File.rm_rf!(target)
+        {:refused, {:clone_failed, failed, output}}
+    end
+  end
+
+  defp unmatched({path, stat}, target) do
+    case File.lstat(Path.join(target, Path.basename(path))) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size == stat.size -> nil
+      _ -> path
+    end
+  end
+
   defp copy_file(source, target, {:bytes, _cp}), do: File.copy!(source, target) && :ok
 
+  # A regular file copied alone: a root that is a file, not a directory.
   defp copy_file(source, target, {:clone, cp}) do
-    case System.cmd(cp, ["--reflink=always", "--", source, target], stderr_to_stdout: true) do
+    case System.cmd(cp, ["--reflink=always", "--preserve=timestamps", "--", source, target],
+           stderr_to_stdout: true
+         ) do
       {_, 0} -> :ok
       {output, _} -> {:refused, {:clone_failed, source, output}}
     end
@@ -1092,9 +1535,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
               {n, links, [{:changed, path} | skipped]}
 
             true ->
-              File.chown!(path, uid)
-              File.chgrp!(path, gid)
-              File.chmod!(path, role_mode(stat, group_read))
+              # One write, with the entry's own times: Erlang's chown, chgrp and chmod each set
+              # the modification time to now (F-896). The seconds are kept, not the nanoseconds.
+              mode = role_mode(stat, group_read)
+              File.write_stat!(path, %{stat | uid: uid, gid: gid, mode: mode})
               {n + 1, links, skipped}
           end
         end,
@@ -1168,6 +1612,81 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end)
   end
 
+  @typedoc "How a write is made durable: one sync per filesystem, or one per file."
+  @type syncs :: :filesystem | :file
+
+  @doc """
+  How this host makes a write durable. Linux's `sync -f` (`syncfs`) returns once the
+  filesystem's writes are on the disk, so one call covers every file written there:
+  `:filesystem`. Elsewhere, as on macOS, a whole sync may return before the writes are done,
+  so each file is synced: `:file`.
+  """
+  @spec syncs() :: syncs
+  def syncs, do: if(match?({:unix, :linux}, :os.type()), do: :filesystem, else: :file)
+
+  @doc """
+  Syncs the filesystem of each path in `paths` once, with `sync -f` at `sync`: one call for
+  all, each filesystem named by one path on it. A path not there (`:enoent`) is passed over;
+  a path that cannot be read otherwise is never taken as synced. Answers `:ok`, `{:unknown,
+  {:sync, path, reason}}` for that path, or `{:unknown, {:sync, status, output}}`.
+  """
+  @spec sync_filesystems(String.t(), [String.t()]) :: :ok | {:unknown, term}
+  def sync_filesystems(sync, paths) do
+    on =
+      Enum.reduce_while(Enum.uniq(paths), %{}, fn path, on ->
+        case File.lstat(path) do
+          {:ok, stat} -> {:cont, Map.put_new(on, device(stat), path)}
+          {:error, :enoent} -> {:cont, on}
+          {:error, reason} -> {:halt, {:unknown, {:sync, path, reason}}}
+        end
+      end)
+
+    case on do
+      {:unknown, _} = unknown ->
+        unknown
+
+      on when on == %{} ->
+        :ok
+
+      on ->
+        reps = Map.values(on)
+
+        case System.cmd(sync, ["-f", "--" | reps], stderr_to_stdout: true) do
+          {_, 0} -> :ok
+          {out, status} -> {:unknown, {:sync, status, out}}
+        end
+    end
+  end
+
+  # The copy's parent folder names the target's filesystem: the copy itself may be a link,
+  # which `sync` would follow, to nothing or to another filesystem. The walk reads each entry
+  # by `lstat`, so a link inside is never followed either.
+  defp durable(tree, sync, :filesystem), do: sync_filesystems(sync, [Path.dirname(tree)])
+
+  defp durable(tree, sync, :file) do
+    {files, dirs} =
+      walk(tree, {[], []}, fn path, stat, {files, dirs} ->
+        case stat.type do
+          :regular -> {[path | files], dirs}
+          :directory -> {files, [path | dirs]}
+          _ -> {files, dirs}
+        end
+      end)
+
+    Enum.each(files, &file_synced/1)
+    sync_dirs(sync, [Path.dirname(tree) | dirs])
+  end
+
+  defp file_synced(path) do
+    {:ok, io} = :file.open(path, [:read, :raw, :binary])
+
+    try do
+      :ok = :file.sync(io)
+    after
+      :file.close(io)
+    end
+  end
+
   @doc """
   The binary files under `roots` that hold an old prefix of `mapping` as bytes, which the move
   neither rewrites nor verifies (F-601): a compiled build's files and manifests, or a native
@@ -1181,27 +1700,26 @@ defmodule CodingAgentFramework.HomeMove.Files do
   """
   @spec binaries([String.t()], mapping, [String.t()]) :: [{:binary, String.t(), pos_integer}]
   def binaries(roots, mapping, skip \\ []) do
-    pattern = regex(expand(mapping))
-    longest = mapping |> expand() |> Enum.map(&byte_size(elem(&1, 0))) |> Enum.max(fn -> 0 end)
+    binaries = binary_pattern(mapping)
 
     found =
       for root <- roots, reduce: [] do
-        acc ->
-          walk(
-            root,
-            acc,
-            fn path, stat, acc ->
-              if stat.type == :regular and kind(path) == :binary and
-                   bytes_hold?(path, pattern, longest),
-                 do: [path | acc],
-                 else: acc
-            end,
-            skip: skip
-          )
+        acc -> walk(root, acc, &binary_of(&1, &2, &3, binaries), skip: skip)
       end
 
+    grouped(Enum.reverse(found))
+  end
+
+  defp binary_pattern(mapping) do
+    longest = mapping |> expand() |> Enum.map(&byte_size(elem(&1, 0))) |> Enum.max(fn -> 0 end)
+    {regex(expand(mapping)), longest}
+  end
+
+  # Each binary file that holds an old prefix, as `{:binary_file, path}`, counted by the build
+  # folder it lies in.
+  defp grouped(found) do
     found
-    |> Enum.reverse()
+    |> Enum.map(fn {:binary_file, path} -> path end)
     |> Enum.group_by(&build_folder/1)
     |> Enum.map(fn {folder, paths} -> {:binary, folder, length(paths)} end)
     |> Enum.sort()
