@@ -26,6 +26,6 @@ defmodule CodingAgentFramework.Real.SharedLoginTest do
 
     # Without these the steps after them say nothing. The others are what is measured.
     assert found.both == {:answered, :answered}
-    assert found.first_renewed == :answered
+    assert found.first_renewed == {:answered, :renewed}
   end
 end

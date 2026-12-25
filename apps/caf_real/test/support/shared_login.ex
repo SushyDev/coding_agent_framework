@@ -15,8 +15,12 @@ defmodule CodingAgentFramework.SharedLogin do
   4. `second_renewed`: the second folder's token is marked expired, so it renews with the old one;
   5. `first_after`: the first folder renews again, after the second one did.
 
-  The two folders can share one login only if every step answers. A step's answer is `:answered`,
-  `:logged_out` or `{:failed, status}`. No token is printed, logged or part of an answer.
+  The two folders can share one login only if every step answers and each renewal is `:renewed`. A
+  turn's answer is `:answered`, `:logged_out` or `{:failed, status}`. A step that renews answers
+  `{turn, file}`, with what the login file holds after it: `:renewed`, `:blank` (the renewal was
+  refused) or `:kept` (nothing was renewed). The turn alone is no proof: after a refused renewal
+  2.1.322 still answers that one turn, and only the next one is logged out. No token is printed,
+  logged or part of an answer.
 
   The login is spent by this: which copy is the last good one depends on the outcome. So it must
   be a spare one that nothing else uses, and it is not used after.
@@ -70,16 +74,17 @@ defmodule CodingAgentFramework.SharedLogin do
 
     turn = &turn(&1, claude, vars)
     both = {turn.(one), turn.(two)}
+    renew = fn dir -> {turn.(expire!(dir)), file(dir)} end
     before = renewal(one)
-    first = turn.(expire!(one))
+    first = renew.(one)
 
     %{
       both: both,
       first_renewed: first,
-      new_renewal_token: renewal(one) != before,
+      new_renewal_token: file(one) == :renewed and renewal(one) != before,
       second_on_old_token: turn.(two),
-      second_renewed: turn.(expire!(two)),
-      first_after: turn.(expire!(one))
+      second_renewed: renew.(two),
+      first_after: renew.(one)
     }
   end
 
@@ -124,6 +129,17 @@ defmodule CodingAgentFramework.SharedLogin do
     login = put_in(JSON.decode!(File.read!(file)), ["claudeAiOauth", "expiresAt"], 1)
     File.write!(file, JSON.encode!(login))
     dir
+  end
+
+  # What the turn after `expire!/1` left in the file.
+  defp file(dir) do
+    login = JSON.decode!(File.read!(Path.join(dir, @file_name)))["claudeAiOauth"] || %{}
+
+    cond do
+      login["refreshToken"] in [nil, ""] -> :blank
+      login["expiresAt"] == 1 -> :kept
+      true -> :renewed
+    end
   end
 
   # Only ever compared, and as a hash, so a failure cannot print the token.
