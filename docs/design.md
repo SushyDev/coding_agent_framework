@@ -6357,7 +6357,9 @@ own per step (`tell_reserve:`, 2 s by default), the first that runs out ending t
 that step. The end's claim carries a deadline on the clock Acts reads, so a claim read after
 the step gave up on it is refused and leaves nothing claimed. A call not made or not answered
 moves nothing on, and a timer brings it again: the settle's 1 s one, also outside a step, or
-for an end's claim its own retry. A step past its budget logs the time of each call, each fold
+for an end's claim its own retry. A settle past `long_settle:` (10 s by default) logs
+where its time went: the look, each part asked with its calls, what is left over and the slowest
+row (F-903, `Delegates.SettleTime`). A step past its budget logs the time of each call, each fold
 and its store writes by name, and the rest as `unbounded`. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As
