@@ -36,6 +36,26 @@ defmodule CodingAgentFramework.SessionsStopNowTest do
     assert %{status: "stopped"} = Table.get(ctx.table, "test", "d1")
     # The signal ended it: no `end_session` line went in.
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{launch[:first].uuid}", "message #{u}"]
+
+    # Asked again, as after a restart of its caller, it answers the same. No other way does.
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press, for: :now)
+
+    for how <- [:end, :move] do
+      assert {:refused, {:not_running, "stopped"}} =
+               Sessions.stop(ctx.sessions, "d1", press: @press, for: how)
+    end
+  end
+
+  test "a stop now signals no process but the one its row names by pid and start time", ctx do
+    {:ok, %{pid: pid}} =
+      Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))
+
+    # The row's process ended, its socket with it, and another process has its pid now.
+    other = [proc_start: "Thu Jan  1 00:00:00 1970", socket: "gone"]
+    Table.update(ctx.table, row(ctx).id, other)
+
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: @press, for: :now)
+    assert alive?(pid)
   end
 
   test "a stop now ends a start that never confirmed, as an end does", ctx do

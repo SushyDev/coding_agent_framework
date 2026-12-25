@@ -224,6 +224,8 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Worktree}
 
   @timeout 30_000
+  # The statuses of a row no process of which lives.
+  @free Table.free()
   # Each short git command of a worktree. The add has bounds of its own (`Tree.bound/1`).
   @git 10_000
   # The fetch of the remote trunk before a new branch's add, which reaches over the network.
@@ -511,7 +513,8 @@ defmodule CodingAgentFramework.Sessions do
   process by pid and start time, with no read of its turn and no wait for a row to it. It cuts a
   running turn, whose report is then lost, so only an end that a person or a give-up forces asks
   for it. Its caller first takes back what has not gone in (`Stream.take_back/4`). A session
-  that is no delegate is refused `{:not_delegate, role}`.
+  that is no delegate is refused `{:not_delegate, role}`. One whose row says that no process of
+  it lives answers `{:ok, :stopped}`, so a caller that asks again gets the same answer.
 
   `caller_deadline:` (F-827, `Move.tla`'s LateStopRead) is wall-clock ms on this `Sessions`'
   `clock:`, the last moment the caller takes the stop to be in time. A stop `Sessions` takes
@@ -2009,6 +2012,10 @@ defmodule CodingAgentFramework.Sessions do
 
       nil ->
         {:reply, {:refused, :no_session}, state}
+
+      # What it asked for is so. Its caller may ask again after a restart.
+      %{status: status} when how == :now and status in @free ->
+        {:reply, {:ok, :stopped}, state}
 
       row ->
         {:reply, {:refused, {:not_running, row.status}}, state}
