@@ -367,7 +367,8 @@ defmodule CodingAgentFramework.HomeMove do
   Options: `remove_old` (`false` unless given) adds the `remove` step; `until` names the last
   step to run, so the operator can go one step at a time (a name that is no step is refused,
   `{:unknown_step, name}`). Answers `{:ok, [{step, what}]}`, `what` being `:journaled` for a step
-  an earlier run did; the check's refusal; or the first step's `{:refused, {step, reason}}` or
+  an earlier run did; the check's refusal, `{:refused, {:git, checkout, status, output}}` for a
+  checkout git cannot read on a first run among them; or the first step's `{:refused, {step, reason}}` or
   `{:unknown, {step, reason}}`, its work kept and not journaled.
   """
   @spec run(t, keyword) :: {:ok, [{String.t(), term}]} | {:refused, term} | {:unknown, term}
@@ -383,6 +384,7 @@ defmodule CodingAgentFramework.HomeMove do
       holding(move, journal, fn ->
         with :ok <- running(move),
              :ok <- readable(move),
+             :ok <- repositories(move, journal),
              {:ok, more} <- begin(move, journal) do
           try do
             {:ok, %{done: done}} = Journal.read(path)
@@ -390,6 +392,22 @@ defmodule CodingAgentFramework.HomeMove do
           after
             Enum.each(more, &Store.let_go/1)
           end
+        end
+      end)
+    end
+  end
+
+  # A first run reads each checkout with git before its first step (F-907, `HomeMove.tla`'s
+  # `bare`): the repair runs git in each, hours later, after the copy and the rewrite. A run that
+  # goes on from the journal finds them moved, and its first run read them.
+  defp repositories(move, journal) do
+    if journal != nil and MapSet.size(journal.done) > 0 do
+      :ok
+    else
+      Enum.find_value(Files.checkouts(sources(move)), :ok, fn {repo, _} ->
+        case git(move, repo, ["rev-parse", "--git-dir"]) do
+          {_, 0} -> nil
+          {out, status} -> {:refused, {:git, repo, status, out}}
         end
       end)
     end

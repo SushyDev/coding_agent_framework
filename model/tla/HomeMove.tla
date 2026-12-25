@@ -85,6 +85,13 @@
 (* form, is `opaque`: the check refuses it before anything changes, until  *)
 (* it is declared (Declare). The verify decodes the same way.              *)
 (*                                                                         *)
+(* Checkouts (F-907): the repair runs git in each checkout it finds, and   *)
+(* git refuses a `.git` folder that is no repository (`bare`). A first     *)
+(* run checks every checkout with git before its first step, so such a     *)
+(* folder refuses the move before anything changes, until the operator     *)
+(* mends it (Mend). A run that goes on from the journal finds them moved   *)
+(* already, and the first run checked them.                                *)
+(*                                                                         *)
 (* Kept files and offsets (F-815): a log a part reads by byte offset with  *)
 (* nothing to tell that its bytes moved (Stream's event logs) is never     *)
 (* rewritten: its owner names it, the rewrite skips it and journals it as  *)
@@ -121,7 +128,8 @@ Breaks == {
     "RenameBeforeSync", \* a batch renames its temporaries before the sync that makes them durable
     "StraysKept",       \* a run does not remove the temporaries a run before it left
     "CopyUnsynced",     \* a copy across filesystems is journaled without a sync of its bytes
-    "CopyRenamedFirst"  \* a copy is renamed into place before the sync of its bytes
+    "CopyRenamedFirst", \* a copy is renamed into place before the sync of its bytes
+    "CheckGitLate"      \* the check leaves the checkouts to the repair, after the copy
 }
 
 ASSUME Break \in Breaks
@@ -163,6 +171,7 @@ VARIABLES
     listed,   \* the journal records the kept files, which hold the old prefix
     shifted,  \* a rewritten file's bytes moved
     trusted,  \* a stored offset into a rewritten file is taken as good
+    bare,     \* a checkout git cannot read: a `.git` folder that is no repository
     at,       \* f -> what f's name holds: "old", "new", "torn" (new bytes not yet durable),
               \* or "lost" (a power loss took a torn file's bytes)
     tmp,      \* f -> f's temporary: "none", "dirty" (not synced) or "durable"
@@ -173,7 +182,7 @@ VARIABLES
     begun,    \* the journal's durable record that a run began the rewrite
     synced    \* t -> t's copy's bytes are durable (a tree not under copy: TRUE)
 
-enc == <<opaque, listed, shifted, trusted>>
+enc == <<opaque, listed, shifted, trusted, bare>>
 
 files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
 
@@ -259,6 +268,7 @@ Init ==
     /\ listed = FALSE
     /\ shifted = FALSE
     /\ trusted = TRUE
+    /\ bare \in BOOLEAN
     /\ at = [f \in Files |-> "old"]
     /\ tmp = [f \in Files |-> "none"]
     /\ firm = [f \in Files |-> TRUE]
@@ -277,13 +287,15 @@ Start ==
                    crashes, wakes, writes>>
 
 \* The check: the run takes both homes' locks, which a live tree holds, the tree is drained, and
-\* every stored value is readable. Refused otherwise, having changed nothing. Under CheckOnce, a
-\* journal that holds "check" skips it; under NoHold, the locks are given back at once; under
-\* CheckOpaque, a value it cannot read goes through.
+\* every stored value is readable. On a first run, git reads every checkout too. Refused
+\* otherwise, having changed nothing. Under CheckOnce, a journal that holds "check" skips it;
+\* under NoHold, the locks are given back at once; under CheckOpaque, a value it cannot read goes
+\* through; under CheckGitLate, a checkout git cannot read goes through.
 Check ==
     /\ pc = "check"
     /\ IF \/ live /\ ~(Break = "CheckOnce" /\ "check" \in journal)
           \/ opaque /\ Break # "CheckOpaque"
+          \/ bare /\ journal \cap Steps = {} /\ Break # "CheckGitLate"
        THEN /\ End
             /\ UNCHANGED journal
        ELSE /\ journal' = IF Break = "CheckOnce" THEN journal \cup {"check"} ELSE journal
@@ -336,7 +348,7 @@ Sweep ==
        ELSE UNCHANGED <<tmp, at, firm>>
     /\ listed' = (listed \/ Break # "KeptUnjournaled")
     /\ UNCHANGED synced
-    /\ UNCHANGED <<batch, phase, opaque, shifted, trusted, fs, loc, rw, fixed, linked, owned,
+    /\ UNCHANGED <<batch, phase, opaque, shifted, trusted, bare, fs, loc, rw, fixed, linked, owned,
                    journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
 
 \* A batch: some files still old, at most MaxBatch.
@@ -388,8 +400,8 @@ Rename(f) ==
     /\ firm' = [firm EXCEPT ![f] = FALSE]
     /\ shifted' = TRUE
     /\ UNCHANGED <<begun, synced>>
-    /\ UNCHANGED <<batch, phase, swept, opaque, listed, trusted, fs, loc, rw, fixed, linked, owned,
-                   journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED <<batch, phase, swept, opaque, listed, trusted, bare, fs, loc, rw, fixed, linked,
+                   owned, journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
 
 \* One sync once every file of the batch is renamed: the renames, and any bytes, are durable.
 SyncRenames ==
@@ -418,8 +430,9 @@ RewriteEnd ==
     /\ firm' = [f \in Files |-> TRUE]
     /\ trusted' = IF Break # "OffsetTrusted" THEN FALSE ELSE trusted
     /\ UNCHANGED <<begun, synced>>
-    /\ UNCHANGED <<at, tmp, batch, phase, swept, opaque, listed, shifted, fs, loc, fixed, linked,
-                   owned, journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED <<at, tmp, batch, phase, swept, opaque, listed, shifted, bare, fs, loc, fixed,
+                   linked, owned, journal, pc, held, live, extra, lostWrite, crashes, wakes,
+                   writes>>
 
 Rewrite ==
     \/ Sweep \/ SyncTemps \/ SyncRenames \/ RewriteEnd
@@ -427,15 +440,20 @@ Rewrite ==
     \/ \E f \in Files : Write(f) \/ Rename(f)
 
 \* `git worktree repair`, and a repack of each checkout whose objects are hard-linked (NoRepack:
-\* no repack), in one idempotent step.
+\* no repack), in one idempotent step. git refuses a checkout that is no repository, and the run
+\* ends with the journal as it was.
 Repair ==
     /\ pc = "repair"
     /\ ~fixed
-    /\ fixed' = TRUE
-    /\ linked' = IF Break = "NoRepack" THEN linked ELSE linked \ {"objects"}
+    /\ IF bare
+       THEN /\ End
+            /\ UNCHANGED <<fixed, linked>>
+       ELSE /\ fixed' = TRUE
+            /\ linked' = IF Break = "NoRepack" THEN linked ELSE linked \ {"objects"}
+            /\ UNCHANGED <<pc, held>>
     /\ UNCHANGED files
-    /\ UNCHANGED <<enc, fs, loc, rw, owned, journal, pc, held, live, extra, lostWrite, crashes,
-                   wakes, writes>>
+    /\ UNCHANGED <<enc, fs, loc, rw, owned, journal, live, extra, lostWrite, crashes, wakes,
+                   writes>>
 
 \* The chown leaves a file another name links to alone.
 Chown ==
@@ -586,8 +604,17 @@ Declare ==
     /\ opaque
     /\ opaque' = FALSE
     /\ UNCHANGED files
-    /\ UNCHANGED <<listed, shifted, trusted, fs, loc, rw, fixed, linked, owned, journal, pc, held,
-                   live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED <<listed, shifted, trusted, bare, fs, loc, rw, fixed, linked, owned, journal, pc,
+                   held, live, extra, lostWrite, crashes, wakes, writes>>
+
+\* The operator makes the checkout the check refused a repository again, or moves it away.
+Mend ==
+    /\ pc = "idle"
+    /\ bare
+    /\ bare' = FALSE
+    /\ UNCHANGED files
+    /\ UNCHANGED <<opaque, listed, shifted, trusted, fs, loc, rw, fixed, linked, owned, journal,
+                   pc, held, live, extra, lostWrite, crashes, wakes, writes>>
 
 Done ==
     /\ Finished
@@ -596,7 +623,7 @@ Done ==
 
 Next ==
     \/ Start \/ Check \/ Rewrite \/ Repair \/ Chown \/ Mark \/ Crash \/ Wake \/ Drain \/ Done
-    \/ OwnByHand \/ Declare \/ PowerLoss
+    \/ OwnByHand \/ Declare \/ Mend \/ PowerLoss
     \/ \E t \in Trees : Move(t) \/ Remove(t) \/ WriteOld(t) \/ Clear(t)
 
 \* The operator starts the tool again while the move is not finished; a second apply after it
@@ -609,7 +636,7 @@ Spec ==
     /\ WF_vars(Drain)
     /\ WF_vars(Rewrite) /\ WF_vars(Repair) /\ WF_vars(Chown) /\ WF_vars(Mark)
     /\ \A t \in Trees : WF_vars(Move(t)) /\ WF_vars(Remove(t)) /\ SF_vars(Clear(t))
-    /\ SF_vars(OwnByHand) /\ SF_vars(Declare)
+    /\ SF_vars(OwnByHand) /\ SF_vars(Declare) /\ SF_vars(Mend)
 
 -----------------------------------------------------------------------------
 
@@ -633,6 +660,7 @@ TypeOK ==
     /\ listed \in BOOLEAN
     /\ shifted \in BOOLEAN
     /\ trusted \in BOOLEAN
+    /\ bare \in BOOLEAN
     /\ at \in [Files -> {"old", "new", "torn", "lost"}]
     /\ tmp \in [Files -> {"none", "dirty", "durable"}]
     /\ firm \in [Files -> BOOLEAN]
@@ -674,6 +702,9 @@ ObjectsRepacked == owned # "no" => "objects" \notin linked
 
 \* No step changes a file while a value the move cannot read holds the old prefix.
 ActsReadable == pc \in Steps => ~opaque
+
+\* No step changes a file while a checkout git cannot read stands: the repair would refuse it.
+ActsRepairable == pc \in Steps => ~bare
 
 \* A verify that passed found the files that keep the old prefix recorded in the journal.
 KeptJournaled == "verify" \in journal => listed

@@ -306,6 +306,28 @@ defmodule CodingAgentFramework.HomeMoveTest do
     Sqlite3.close(held)
   end
 
+  test "a first run refuses a checkout git cannot read before its first step", c do
+    # A `.git` folder that holds objects alone is no repository: the repair's git refuses it.
+    bare = Path.join(c.old, "other/bare")
+    File.mkdir_p!(Path.join(bare, ".git/objects"))
+    before = Files.digest(c.root)
+
+    assert {:refused, {:git, ^bare, 128, out}} = HomeMove.run(c.move)
+    assert out =~ "not a git repository"
+
+    assert Map.drop(Files.digest(c.root), ["old/agents/home.lock", "old/agents/home.lock-journal"]) ==
+             before
+  end
+
+  test "a run that goes on from the journal leaves its checkouts to the repair", c do
+    {:ok, _} = HomeMove.run(c.move, until: "move 0")
+    bare = Path.join(c.new, "other/bare")
+    File.mkdir_p!(Path.join(bare, ".git/objects"))
+
+    assert {:ok, _} = HomeMove.run(c.move, until: "rewrite")
+    assert {:refused, {"repair", {:git, ^bare, 128, _}}} = HomeMove.run(c.move)
+  end
+
   test "a move whose homes nest, either way, is refused", c do
     fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
     assert HomeMove.new([home: {"/a/b", "/a"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}

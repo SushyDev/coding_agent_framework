@@ -3672,14 +3672,17 @@ starts in `caf.db`, the services and jobs in their parts' own files under `parts
 is not there counts as empty only when its directory holds no other database; otherwise the
 move looked in the wrong place, and the check is unknown. A refused job is named with its host,
 run and deadline and what ends it: an app's start for a job `asked`, a cancel or its deadline
-for one that may run. A refused move or start is named with what settles it. Then it moves each
-tree (a rename, or across filesystems a copy compared and synced before it is renamed into place),
-renames the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
-values, found by a scan of every text column and never by a list of columns; Claude Code's project
-folders are renamed when their name is exactly a moved folder's encoded path. Each renamed folder's
-full path is a pair of the rewrite's mapping too, so a stored transcript path names the renamed
-folder (F-601's new-1, F-817). The pairs are read from the folders under either name, so a run that
-dies after the renames finds the same pairs.
+for one that may run. A refused move or start is named with what settles it. On a first run,
+git also reads each checkout under the trees (F-907): the repair runs git in each after the copy
+and the rewrite, so a `.git` folder that is no repository would refuse the move hours in. A run
+that goes on from the journal finds the checkouts moved, and its first run read them. Then it moves
+each tree (a rename, or across filesystems a copy compared and synced before it is renamed into
+place), renames the folders, and rewrites every old prefix in the new trees' text files, links and
+SQLite values, found by a scan of every text column and never by a list of columns; Claude Code's
+project folders are renamed when their name is exactly a moved folder's encoded path. Each renamed
+folder's full path is a pair of the rewrite's mapping too, so a stored transcript path names the
+renamed folder (F-601's new-1, F-817). The pairs are read from the folders under either name, so a
+run that dies after the renames finds the same pairs.
 A value a text search cannot read is declared (F-815): `HomeMove.Encoded` lists each encoded
 column by file, table and column, with its codec and, for a stored offset, its owner's pure
 function. The rewrite decodes each such value, rewrites every binary and character list in
@@ -8700,7 +8703,8 @@ operator deals with when the remove refuses it. Invariants `NoLoss` (each tree i
 place or the other), `JournalTrue` (the journal never holds a step not done), `ActsDrained` (no
 step works while the tree runs), `CopyOnlyAcross` and `NoLostWrite` (the remove never deletes
 such a write), `VerifiedOwned` (a verify passed only with every file owned) and
-`ObjectsRepacked` (the chown never meets a hard-linked git object), `NoTornFile` (no file's
+`ObjectsRepacked` (the chown never meets a hard-linked git object), `ActsRepairable` (no step
+works while a checkout git cannot read stands, F-907), `NoTornFile` (no file's
 name holds bytes a power loss took), `TempsBounded` (at most one batch of temporaries stands)
 and `NoTornCopy` (no tree's new name holds a copy that is not whole); properties `SecondRunNoOp`
 and `Finishes` (each tree ends at its new place
@@ -8709,8 +8713,9 @@ old place removed before a verify passed), `CheckOnce` (the drain checked only a
 start), `NoHold` (the lock checked and let go, not held), `RemoveBlind` (the old place
 deleted whole), `NoRepack` (the repair repacks nothing), `VerifyBlind` (the verify reads that
 the chown ran, not each owner), `RenameBeforeSync` (a batch renamed before its sync),
-`StraysKept` (a run keeps an earlier run's temporaries), `CopyUnsynced` (a copy never synced)
-and `CopyRenamedFirst` (a copy renamed before its sync).
+`StraysKept` (a run keeps an earlier run's temporaries), `CopyUnsynced` (a copy never synced),
+`CopyRenamedFirst` (a copy renamed before its sync) and `CheckGitLate` (the checkouts left to
+the repair).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its
