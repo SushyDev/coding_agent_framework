@@ -386,6 +386,22 @@ defmodule CodingAgentFramework.Records.PlanTest do
     assert "edited" in for(%{key: ^b, fact: f} <- facts(r, last, "app"), do: f)
   end
 
+  test "a link from another project, changed by another caller, holds `seen` back", %{r: r} do
+    %{"a" => a, "b" => b} = made(r, ~w(a b))
+    %{"s" => s} = made(r, ["s"], "site")
+    {:ok, :written} = Records.link(r, "m", s, "blocks", a)
+    since = seen(r)
+
+    # The fact is of `s`, in the other project, and names `a` in this one.
+    {:ok, _} = Records.unlink(r, "m2", s, "blocks", a)
+    assert [%{id: id, project: "site", other_project: "app"}] = facts(r, since, "app")
+    assert {:ok, %{seen: ^since}} = plan(r, [edit(b, "x")], %{seen: since})
+
+    link = %{act: "link", from: s, type: "blocks", to: a, reason: "r"}
+    assert {:refused, {:changed, %{newest: ^id, parts: [part]}}} = plan(r, [link], %{seen: since})
+    assert part == %{step: 0, key: s, part: {:link, "blocks"}, fact: id}
+  end
+
   # A record written before, which no fact since `seen` edits.
   defp create_key(r) do
     {:ok, %{records: rows}} = Records.list(r, %{project: "app"})
