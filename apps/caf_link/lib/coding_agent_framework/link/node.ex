@@ -1,0 +1,123 @@
+defmodule CodingAgentFramework.Link.Node do
+  @moduledoc """
+  The node's side of the link (`model/tla/Link.tla`; `docs/build-notes/F-891.md`, B.3): it stores
+  the instance's orders, and writes the facts of its host. Neither crosses yet: today it writes
+  facts and says who it is. `CodingAgentFramework.Link.Side` says what a carrier is,
+  the states and the events.
+
+  Its store has an id of its own, made with it, so a store that was lost is seen at the next
+  hello (rule 8). `era` is the instance's count of the numberings, 0 before the first hello.
+
+  Options: `path:`, the node's store file; `commit:`, the app's build; `notify:`.
+
+      {:ok, node} = Link.Node.start_link(path: path, commit: commit)
+      :ok = Link.Node.connect(node, carrier)
+      {:ok, [1]} = Link.Node.write(node, [%{agent: "a", kind: "gone", fence: 1, body: %{}}])
+
+  A fact is `%{agent, kind, fence, body}`, and `about:`, an order's number, when it settles one:
+  then its kind is the order's outcome.
+  """
+
+  @behaviour CodingAgentFramework.Link.Side
+
+  alias CodingAgentFramework.Link.{Side, Wire}
+  alias CodingAgentFramework.Store
+
+  @schema """
+  CREATE TABLE IF NOT EXISTS node_self (one INTEGER PRIMARY KEY CHECK (one = 1),
+    node TEXT NOT NULL, era INTEGER NOT NULL, stored INTEGER NOT NULL,
+    written INTEGER NOT NULL, dropped INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS node_orders (n INTEGER PRIMARY KEY, agent TEXT NOT NULL,
+    kind TEXT NOT NULL, fence INTEGER NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS node_facts (n INTEGER PRIMARY KEY, agent TEXT NOT NULL,
+    kind TEXT NOT NULL, fence INTEGER NOT NULL, about INTEGER, body TEXT NOT NULL,
+    at INTEGER NOT NULL);
+  """
+
+  @doc "Starts the node's side."
+  @spec start_link(keyword) :: GenServer.on_start()
+  def start_link(opts), do: Side.start_link(__MODULE__, opts)
+
+  @doc "Gives it a carrier, in place of the one it has."
+  @spec connect(GenServer.server(), pid) :: :ok | {:refused, term} | {:unknown, term}
+  def connect(node, carrier), do: Side.call(node, {:connect, carrier})
+
+  @doc """
+  Stores facts and answers their numbers. A function gets the store and answers the facts, so
+  what it writes and its facts are one commit: an offset in an agent's log, for one.
+  """
+  @spec write(GenServer.server(), [map] | (Store.db() -> [map])) ::
+          {:ok, [pos_integer]} | {:refused, term} | {:unknown, term}
+  def write(node, facts) when is_list(facts), do: write(node, fn _ -> facts end)
+  def write(node, fun) when is_function(fun, 1), do: Side.call(node, {:write, fun})
+
+  @doc "Its state, its store's id, the instance's commit and the cursors."
+  @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def status(node), do: Side.call(node, :status)
+
+  @impl true
+  def open(opts) do
+    with {:ok, db} <- Store.open(Keyword.fetch!(opts, :path), @schema) do
+      id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+      first = [one: 1, node: id, era: 0, stored: 0, written: 0, dropped: 0]
+      Store.insert(db, "node_self", first, "ON CONFLICT DO NOTHING")
+      columns = [:node, :era, :stored, :written, :dropped]
+      [self] = Store.select(db, "node_self", columns, "one = 1", [])
+      {:ok, Map.merge(self, %{db: db, commit: Keyword.fetch!(opts, :commit)})}
+    end
+  end
+
+  @impl true
+  def first?, do: true
+
+  @impl true
+  def hello(s, _state) do
+    s
+    |> Map.take([:commit, :node, :era, :stored, :written, :dropped])
+    |> Map.put(:v, Wire.version())
+  end
+
+  # The instance judged the two stores and says how.
+  @impl true
+  def greeted(s, %{"state" => "up", "node" => node, "era" => era})
+      when node == s.node and s.era in [0, era],
+      do: {:up, keep(s, era: era), []}
+
+  def greeted(s, %{"state" => word}) when word in ["ahead", "behind", "stuck"],
+    do: {String.to_existing_atom(word), s, []}
+
+  def greeted(_, _), do: {:refused, :bad_hello}
+
+  @impl true
+  def store(s, fun) do
+    Side.atomic(s.db, fn ->
+      {numbers, last} =
+        Enum.map_reduce(fun.(s.db), s.written, fn fact, last ->
+          Side.fits!(last + 1, Map.put_new(fact, :about, nil))
+          fields = [about: fact[:about], body: Store.text(fact.body), at: now()]
+          Store.insert(s.db, "node_facts", [n: last + 1] ++ head(fact) ++ fields)
+          {last + 1, last + 1}
+        end)
+
+      {numbers, keep(s, written: last)}
+    end)
+  end
+
+  defp head(row), do: [agent: row.agent, kind: row.kind, fence: row.fence]
+
+  defp keep(s, [{column, n}]) do
+    Store.query(s.db, "UPDATE node_self SET #{column} = ?1", [n])
+    Map.put(s, column, n)
+  end
+
+  @impl true
+  def since(s, n) do
+    [[at]] = Store.query(s.db, "SELECT min(at) FROM node_facts WHERE n > ?1", [n])
+    at
+  end
+
+  @impl true
+  def cursors(s), do: %{written: s.written, said: s.dropped, taken: s.stored}
+
+  defp now, do: System.system_time(:millisecond)
+end

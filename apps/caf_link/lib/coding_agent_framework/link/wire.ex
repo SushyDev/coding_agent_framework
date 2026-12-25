@@ -1,0 +1,65 @@
+defmodule CodingAgentFramework.Link.Wire do
+  @moduledoc """
+  The lines the two sides of a link send each other (`docs/build-notes/F-891.md`, B.3), one JSON
+  object each. A pure module.
+
+  - `{:hello, map}`: who speaks. Its `"v"` is `version/0` and its `"commit"` the app's build.
+  - `{:row, n, map}`: the sender's row number `n`, an order down or a fact up.
+  - `{:got, n}`: every row up to `n` is on the reader's disk.
+
+      iex> alias CodingAgentFramework.Link.Wire
+      iex> Wire.encode({:got, 7})
+      ~s({"got":7})
+      iex> Wire.decode(~s({"got":7}))
+      {:ok, {:got, 7}}
+      iex> Wire.decode("a banner of some shell")
+      {:refused, :bad_line}
+  """
+
+  @version 1
+  # A message holds what a person or an agent wrote, never a file. The bound keeps one row from
+  # holding up every other on the link.
+  @longest 1_048_576
+
+  @type message :: {:hello, map} | {:row, pos_integer, map} | {:got, non_neg_integer}
+
+  @doc "The protocol's version. Two sides with different ones exchange nothing but their hellos."
+  @spec version() :: pos_integer
+  def version, do: @version
+
+  @doc "The longest line, in bytes. A row that would be longer is refused before it is stored."
+  @spec longest() :: pos_integer
+  def longest, do: @longest
+
+  @doc "Whether row `n` fits in a line."
+  @spec fits(pos_integer, map) :: :ok | {:refused, {:too_large, pos_integer, pos_integer}}
+  def fits(n, row) do
+    size = byte_size(encode({:row, n, row}))
+    if size > @longest, do: {:refused, {:too_large, size, @longest}}, else: :ok
+  end
+
+  @doc "One message as one line, without its newline."
+  @spec encode(message) :: String.t()
+  def encode({:hello, hello}), do: JSON.encode!(%{hello: hello})
+  def encode({:row, n, row}), do: JSON.encode!(%{n: n, row: row})
+  def encode({:got, n}), do: JSON.encode!(%{got: n})
+
+  @doc "The message in a line. The refusal holds none of the line, which may be a person's text."
+  @spec decode(String.t()) :: {:ok, message} | {:refused, :bad_line}
+  def decode(line) do
+    case JSON.decode(line) do
+      {:ok, %{"hello" => %{"v" => v, "commit" => c} = hello}}
+      when is_integer(v) and is_binary(c) ->
+        {:ok, {:hello, hello}}
+
+      {:ok, %{"n" => n, "row" => %{} = row}} when is_integer(n) and n > 0 ->
+        {:ok, {:row, n, row}}
+
+      {:ok, %{"got" => n}} when is_integer(n) and n >= 0 ->
+        {:ok, {:got, n}}
+
+      _ ->
+        {:refused, :bad_line}
+    end
+  end
+end
