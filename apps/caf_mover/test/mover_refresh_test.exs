@@ -603,7 +603,8 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
     assert {:ok, held} = row_when(ctx, &(&1.move == "verifying" and blockers(&1) != []))
     assert [%{"kind" => "stop", "refused" => "{:unread, :no_inlet}"}] = blockers(held)
-    assert alive?(held.pid)
+    # The Mover's timer runs meanwhile and may have ended the process by now, so whether it lives
+    # is not asked here: the test above does, whose every stop is refused until its cue.
 
     assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
     assert ["back", "{:verify, {:wrong, %{" <> _] = JSON.decode!(reason)

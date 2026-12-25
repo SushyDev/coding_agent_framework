@@ -207,8 +207,16 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
                wait: scaled(15_000)
              )
 
-    # The session read the rule back before the retry went: the hold's answer is the notice.
-    assert "config_change" in HeadlessStandIn.taken(c.dir)
+    # The session read the rule back before the retry went: the hold's answer is the notice. The
+    # stand-in records that only after its post, which is what the allow waits for, and applies the
+    # file last.
+    applied = fn ->
+      taken = HeadlessStandIn.taken(c.dir)
+      if "applied" in taken, do: {:ok, taken}, else: {:not_yet, taken}
+    end
+
+    assert {:ok, taken} = await(applied)
+    assert "config_change" in taken
 
     assert output(task)["hookSpecificOutput"] == %{
              "hookEventName" => "PermissionDenied",

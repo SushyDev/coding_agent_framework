@@ -4392,9 +4392,12 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Cues until Delegates has read row `id`'s idle state: its bound runs from that read.
+  # `Mailbox`'s own cue goes too, as its write of a delivered row brings it: a settle before that
+  # write read the row busy, and nothing else has it walked again.
   defp idle_seen(ctx, id) do
     {:ok, _} =
       await(fn ->
+        mailbox_cued(ctx)
         cue(ctx, current(ctx))
         if :sys.get_state(current(ctx)).idle[id], do: {:ok, 1}
       end)

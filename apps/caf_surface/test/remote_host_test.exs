@@ -172,6 +172,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # `mac`'s dir is the test's, outside caf's home, so it is reached as the test's own user;
     # `box` is reached as caf, its dir in caf's home (F-375). Neither is placed on here.
     {:ssh, ssh, "mac"} = c.mac.reach
+    # On Linux a beat reads the load with `cat`: without it `mac` would have no beat.
+    link(c.bin, "cat", program!(:cat))
 
     box = %{
       host: Host.ssh("box", ssh, "box", program!(:kill)),
@@ -215,12 +217,25 @@ defmodule CodingAgentFramework.RemoteHostTest do
     assert {:ok, %{host: %{reach: {:ssh, _, "caf@box"}}}} = Hosts.beat_of(parts[:hosts], "box")
     assert {:ok, %{host: %{reach: {:ssh, _, "me@mac"}}}} = Hosts.beat_of(parts[:hosts], "mac")
 
-    # The tree's Scheduler grants from the beats (F-370): the host has no revision file, so
-    # its beat vetoes it and a pool request waits; a request naming the pool host is refused.
+    # The tree's Scheduler grants from the beats (F-370): no host here runs the revision "abc", so
+    # once both beats are in, no member can take a pool request (F-635). Before that it would wait.
+    fresh = fn ->
+      {:ok, %{hosts: hosts}} = CodingAgentFramework.holds(config.instance)
+      states = for name <- ["box", "mac"], do: hosts[name].pool.state
+      if states == [:fresh, :fresh], do: {:ok, states}, else: {:not_yet, states}
+    end
+
+    assert {:ok, _} = await(fresh, scaled(30_000))
+
     ask = %{id: "p1", class: :heavy, module: "m", units: %{}, holder: {"job", "p1"}}
 
-    assert {:queued, %{barred: nil}} =
+    assert {:refused, {:no_member, [{"box", {:vetoed, box}}, {"mac", {:vetoed, mac}}]}} =
              Scheduler.request(parts[:scheduler], Map.merge(ask, %{where: :pool, needs: %{}}))
+
+    assert [{:revision, _, "abc"} | _] = box
+    assert [{:revision, _, "abc"} | _] = mac
+
+    # A request naming the pool host is refused.
 
     assert {:refused, {:pool_host, "mac"}} =
              Scheduler.request(

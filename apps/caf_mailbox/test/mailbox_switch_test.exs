@@ -195,7 +195,7 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert {:refused, {:no_agent, "main"}} = Mailbox.set_effort(m, "main", "high")
 
     # A session that draws no status line has nothing to read the switch back by.
-    main(ctx, ctx.sessions, [])
+    %{pid: pid} = main(ctx, ctx.sessions, [])
     assert {:refused, :no_status_line} = Mailbox.set_effort(m, "main", "high")
 
     # A headless delegate has no screen.
@@ -209,6 +209,8 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
 
     assert {:refused, :headless} = Mailbox.set_model(m, "d1", "sonnet")
 
+    # A stop is refused while the turn of the start's prompt still runs.
+    SessionsSetup.stored_idle(ctx, pid)
     assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main", press: @press)
     assert {:refused, :ended} = Mailbox.set_effort(m, "main", "high")
     assert ScreenStandIn.submitted(ctx.dir) == []

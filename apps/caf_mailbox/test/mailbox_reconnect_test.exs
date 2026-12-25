@@ -176,7 +176,9 @@ defmodule CodingAgentFramework.MailboxReconnectTest do
   defp main(ctx, release) do
     claude = ScreenStandIn.write!(ctx.dir, release, stand_in_idle())
     launch = Keyword.put(SessionsSetup.launch(ctx, :at_start), :claude, claude)
-    {:ok, _} = Sessions.start(ctx.sessions, "main", ctx.account, launch)
+    {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, "main", ctx.account, launch)
+    # Nothing is typed while the turn of the start's prompt still runs.
+    SessionsSetup.stored_idle(ctx, pid)
     :ok
   end
 end

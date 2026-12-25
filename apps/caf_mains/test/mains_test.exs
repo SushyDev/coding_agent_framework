@@ -772,7 +772,11 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} =
              Mains.start_main(mains, "app", "app-epic", "Plan.", title: title)
 
-    assert {:ok, %{title: ^title, session_id: sid}} = await(fn -> running(ctx, "app-epic") end)
+    assert {:ok, %{title: ^title, session_id: sid, pid: pid}} =
+             await(fn -> running(ctx, "app-epic") end)
+
+    # A stop is refused while the turn of the start's prompt still runs.
+    assert {:ok, _} = await(fn -> ScreenStandIn.settled(ctx.dir, pid) end, scaled(10_000))
     assert {:ok, [argv]} = await(fn -> nonempty(ScreenStandIn.argvs(ctx.dir)) end)
     assert {title, title, title} == flags.(argv, title)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
