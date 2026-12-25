@@ -33,6 +33,7 @@ defmodule CafSurface.MixProject do
       {:caf_holder, in_umbrella: true},
       {:caf_inlet, in_umbrella: true},
       {:caf_intake, in_umbrella: true},
+      {:caf_link, in_umbrella: true},
       {:caf_jobs, in_umbrella: true},
       {:caf_logins, in_umbrella: true},
       {:caf_mailbox, in_umbrella: true},

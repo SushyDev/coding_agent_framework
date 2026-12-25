@@ -1721,8 +1721,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # clear (F-183).
     "watch" => [:prompts, :recoveries, :absent_mains, :stuck_backgrounds, :limits],
     # A login a check refused is a login prompt (F-181); a mark cleared lets rows held at a
-    # logged-out screen go in (F-582).
-    "logins" => [:prompts, :mailbox]
+    # logged-out screen go in (F-582). A node tells its instance each change (F-891).
+    "logins" => [:prompts, :mailbox, :login_facts]
   }
 
   test "an app that wires only the parts' declarations hands each part every cue it needs" do

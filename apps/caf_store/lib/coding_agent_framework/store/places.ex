@@ -23,13 +23,17 @@ defmodule CodingAgentFramework.Store.Places do
   @spec caf_db() :: String.t()
   def caf_db, do: "caf.db"
 
+  @doc "The one database file of a node's home (F-891), which has no `caf.db`."
+  @spec node_db() :: String.t()
+  def node_db, do: "node.db"
+
   @doc "The file of the claims the app's `Scheduler` keeps."
   @spec claims_db() :: String.t()
   def claims_db, do: "claims.db"
 
   @doc """
   Whether `path`, relative to the home, is a database file of the framework's own: `caf.db`,
-  `claims.db`, or a file under `parts/`. A home move refuses a value it cannot read in such a
+  `node.db`, `claims.db`, or a file under `parts/`. A home move refuses a value it cannot read in such a
   file, and only lists one in another, such as a project's own database in a checkout (F-815).
 
       iex> alias CodingAgentFramework.Store.Places
@@ -38,7 +42,7 @@ defmodule CodingAgentFramework.Store.Places do
   """
   @spec ours?(String.t()) :: boolean
   def ours?(path),
-    do: path in [caf_db(), claims_db()] or String.starts_with?(path, "parts/")
+    do: path in [caf_db(), node_db(), claims_db()] or String.starts_with?(path, "parts/")
 
   @doc "The parts that keep a database in a directory of their own."
   @spec parts() :: [atom]

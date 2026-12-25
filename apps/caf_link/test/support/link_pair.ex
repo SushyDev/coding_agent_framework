@@ -58,29 +58,29 @@ defmodule CodingAgentFramework.LinkPair do
     log
   end
 
-  @doc "A new connection. What the one before had on the wire is lost."
-  def connect(pair) do
-    flush()
+  @doc "A new connection. What the one before had on the wire is lost, and no other pair's lines."
+  def connect(%{link: link, node: node} = pair) do
+    flush(link, node)
     :ok = Link.connect(pair.link, self())
     :ok = Link.Node.connect(pair.node, self())
     pair
   end
 
-  defp flush do
+  defp flush(link, node) do
     receive do
-      {:link_out, _, _} -> flush()
+      {:link_out, from, _} when from in [link, node] -> flush(link, node)
     after
       0 -> :ok
     end
   end
 
   @doc "Brings the oldest line over, `times` times, and answers it; `nil` when none is there."
-  def carry(pair, times \\ 1) do
+  def carry(%{link: link, node: node} = pair, times \\ 1) do
     idle(pair)
 
     receive do
-      {:link_out, from, line} ->
-        to = if from == pair.link, do: pair.node, else: pair.link
+      {:link_out, from, line} when from in [link, node] ->
+        to = if from == link, do: node, else: link
         for _ <- 1..times//1, do: send(to, {:link_in, self(), line})
         line
     after
