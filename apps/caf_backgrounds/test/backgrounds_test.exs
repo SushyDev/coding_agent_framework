@@ -114,6 +114,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     end)
   end
 
+  @tag :linux_proc
   test "a subagent's command is listed with its owner and pid, and left out once it ended", ctx do
     {port, pid} = command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
@@ -143,6 +144,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     none_runs(ctx)
   end
 
+  @tag :linux_proc
   test "a park tells the agent of each command once, and wakes it once past the bound", ctx do
     {_, pid} = command(output(ctx, "b1"))
     command(output(ctx, "b2"))
@@ -180,6 +182,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     refute_received {:told, _, _, _, _}
   end
 
+  @tag :linux_proc
   test "a command that ended before the notice is due is told to no one", ctx do
     {port, _} = command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
@@ -203,6 +206,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   # The framework's waiter hook runs under the session, leads its own group and has a pipe as its
   # stdout. A `Stop` that cut it would cut the agent's mail.
+  @tag :linux_proc
   test "the framework's own waiter is never listed, nor taken for a command's process", ctx do
     {waiter, _} = command("/dev/null", "caf-waiter")
     {_, pid} = command(output(ctx, "b1"))
@@ -233,6 +237,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert [] = running(ctx)
   end
 
+  @tag :linux_proc
   test "a stop's list does not end a command that runs, nor one just started", ctx do
     command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
@@ -243,6 +248,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert [%{task: "b1"}, %{task: "m1"}] = running(ctx)
   end
 
+  @tag :linux_proc
   test "a command that ended before its first look ends at its own agent's stop", ctx do
     started(ctx, "b1", "a1")
     started(ctx, "b2", nil)
@@ -327,6 +333,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert running(ctx) == []
   end
 
+  @tag :linux_proc
   test "an ended command's row is pruned after `keep:`", ctx do
     {port, _} = command(output(ctx, "b1"))
     started(ctx, "b1", "a1")

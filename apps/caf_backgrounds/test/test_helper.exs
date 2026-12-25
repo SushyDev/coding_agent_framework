@@ -16,5 +16,10 @@ IO.puts(
 
 # A message a test waits for is announced, but under a heavy load it can take longer than
 # ExUnit's 100 ms default to arrive. A wait still ends on the message, not on the timeout.
+# A test that reads `/proc` runs only where `/proc/self/stat` is.
 # Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).
-ExUnit.start(timeout: CodingAgentFramework.TestHost.test_timeout(), assert_receive_timeout: 5_000)
+ExUnit.start(
+  timeout: CodingAgentFramework.TestHost.test_timeout(),
+  assert_receive_timeout: 5_000,
+  exclude: CodingAgentFramework.TestHost.linux_proc_excludes()
+)
