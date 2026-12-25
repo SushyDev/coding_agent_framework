@@ -355,7 +355,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp over(roots, mapping, skip, mode, place, opts) do
     names = encodings(roots, mapping)
     full = compile(longest_first(mapping ++ pairs(roots, mapping, names)))
-    kept = Keyword.get(opts, :kept, [])
+
+    # One kept log per delegate session the home ever had: thousands, read for millions of entries.
+    kept = MapSet.new(Keyword.get(opts, :kept, []))
     owners = Keyword.get(opts, :owners)
     binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
     cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
@@ -409,8 +411,14 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp inside?(path, paths),
-    do: Enum.any?(paths, &(path == &1 or String.starts_with?(path, &1 <> "/")))
+  # `path` is a kept path or lies under one: the path and each of its parents looked up.
+  defp inside?(path, kept) do
+    cond do
+      MapSet.member?(kept, path) -> true
+      Path.dirname(path) == path -> false
+      true -> inside?(Path.dirname(path), kept)
+    end
+  end
 
   defp owner_of(path, stat, acc, {uid, gid}) do
     if stat.uid == uid and stat.gid == gid,
@@ -1113,8 +1121,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   which shares the files' blocks and takes no space; `:bytes` copies each file's bytes. A clone
   that fails is refused with its file named, `{:refused, {:clone_failed, path, output}}`, and
   never becomes a byte copy partway. Its file is the first of its `cp` whose copy is missing or
-  of another size, or its directory when none is; nothing of that directory is left copied. Answers `{:ok,
-  {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
+  of another size, or its directory when none is; nothing of that directory is left copied.
+  Either way keeps each file's and directory's modification time, as a rename does; a link's is
+  not kept. Answers `{:ok, {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
   @spec copy(String.t(), String.t(), String.t()) ::
           {:ok, {:copied, way}, String.t()} | {:refused, term}
@@ -1162,7 +1171,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
         File.rm_rf!(probe)
 
         {_, status} =
-          System.cmd(cp, ["--reflink=always", "--", file, probe], stderr_to_stdout: true)
+          System.cmd(cp, ["--reflink=always", "--preserve=timestamps", "--", file, probe],
+            stderr_to_stdout: true
+          )
 
         File.rm_rf!(probe)
         if status == 0, do: :clone, else: :bytes
@@ -1185,6 +1196,14 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp first_file(_path, _stat, _device), do: nil
 
+  # A copy keeps each file's and directory's modification time, as a rename does (F-896): git
+  # and rsync take a file whose size and time changed as one to read again. `cp` keeps the
+  # nanoseconds, Erlang's file API the seconds. A link keeps none: setting it would follow it.
+  defp kept_as(target, stat) do
+    File.chmod!(target, stat.mode &&& 0o777)
+    File.touch!(target, stat.mtime)
+  end
+
   defp copy_entry(source, target, device, how) do
     stat = File.lstat!(source)
     if device(stat) == device, do: copy_kind(source, target, stat, device, how), else: :ok
@@ -1204,12 +1223,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
           with :ok <- copy_files(entries, source, target, device, how),
                do: copy_rest(entries, target, device, how)
 
-        # A refused batch removed `target`: there is nothing left to chmod.
-        with :ok <- result, do: File.chmod!(target, stat.mode &&& 0o777)
+        # A refused batch removed `target`: there is nothing left to chmod. The time is set
+        # after the entries, whose making changed it.
+        with :ok <- result, do: kept_as(target, stat)
 
       :regular ->
-        with :ok <- copy_file(source, target, how),
-             do: File.chmod!(target, stat.mode &&& 0o777)
+        with :ok <- copy_file(source, target, how), do: kept_as(target, stat)
 
       :symlink ->
         File.ln_s!(File.read_link!(source), target)
@@ -1279,7 +1298,13 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # nothing of the directory: its copy is removed, and the refusal names the first file of the
   # batch whose copy is missing or of another size, or the directory when every copy looks whole.
   defp clone_batch(batch, source, target, cp) do
-    args = ["--reflink=always", "-t", target, "--" | Enum.map(batch, &elem(&1, 0))]
+    args = [
+      "--reflink=always",
+      "--preserve=timestamps",
+      "-t",
+      target,
+      "--" | Enum.map(batch, &elem(&1, 0))
+    ]
 
     case System.cmd(cp, args, stderr_to_stdout: true) do
       {_, 0} ->
@@ -1306,7 +1331,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   # A regular file copied alone: a root that is a file, not a directory.
   defp copy_file(source, target, {:clone, cp}) do
-    case System.cmd(cp, ["--reflink=always", "--", source, target], stderr_to_stdout: true) do
+    case System.cmd(cp, ["--reflink=always", "--preserve=timestamps", "--", source, target],
+           stderr_to_stdout: true
+         ) do
       {_, 0} -> :ok
       {output, _} -> {:refused, {:clone_failed, source, output}}
     end

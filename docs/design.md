@@ -3506,8 +3506,9 @@ new place (F-694), so a copy between subvolumes of one btrfs filesystem takes no
 otherwise it copies bytes. The run prints and journals which way it copied, and a clone that
 fails partway refuses with its file named, never going on by bytes. One `cp` clones many of a
 directory's files at once (F-896), their names after `--`; when it fails, the refusal names the
-first file whose clone is missing or short, and that directory's copy is removed whole, so nothing
-of it counts as copied. A
+first file whose clone is missing or of another size, and that directory's copy is removed
+whole, so nothing of it counts as copied. Both ways keep each file's and folder's modification
+time, as a rename does, but not a link's. A
 binary file that holds an old path, such as a build's `_build` or `deps`, is never rewritten: the
 dry run and the rewrite list it by its build folder and the journal records it, and the user
 rebuilds it. It runs `git worktree repair` in each checkout, and `git repack -a -d

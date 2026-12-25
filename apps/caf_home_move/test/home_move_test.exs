@@ -324,12 +324,33 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Files.move(c.old, target, c.move.programs.cp) == {:refused, {:copy_differs, target}}
   end
 
-  # A stand-in `cp`, called as `cp --reflink=always -- source target` for one file, or as `cp
-  # --reflink=always -t dir -- sources...` for a directory's files: it runs `body` with the real
-  # `cp` as `$CP`.
+  # A stand-in `cp`. It runs `body` with the real `cp` as `$CP`, and finds its words by name, not
+  # by place, so a flag added to the call changes nothing: `$TARGET` is the word after `-t` (a
+  # directory's files), `$FIRST` the first word after `--`, `$LAST` the last word (one file's copy,
+  # the probe's included). `real "$@"` runs the real `cp` with `--reflink=auto`, as the test's
+  # filesystem may not clone.
+  @cp_words """
+  TARGET=; FIRST=; LAST=; next=; after=
+  for a in "$@"; do
+    if [ -n "$after" ]; then [ -z "$FIRST" ] && FIRST=$a
+    elif [ "$next" = t ]; then TARGET=$a; next=
+    elif [ "$a" = -t ]; then next=t
+    elif [ "$a" = -- ]; then after=1
+    fi
+    LAST=$a
+  done
+  real() {
+    for a in "$@"; do
+      shift
+      if [ "$a" = --reflink=always ]; then set -- "$@" --reflink=auto; else set -- "$@" "$a"; fi
+    done
+    "$CP" "$@"
+  }
+  """
+
   defp fake_cp(c, name, body) do
     path = Path.join(c.root, name)
-    File.write!(path, "#!#{program!(:sh)}\nCP=#{program!(:cp)}\n#{body}\n")
+    File.write!(path, "#!#{program!(:sh)}\nCP=#{program!(:cp)}\n#{@cp_words}#{body}\n")
     File.chmod!(path, 0o755)
     path
   end
@@ -346,7 +367,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a filesystem that clones copies each file by clone", c do
-    cp = fake_cp(c, "clone-cp", ~s(shift; exec "$CP" "$@"))
+    cp = fake_cp(c, "clone-cp", ~s(real "$@"))
     target = Path.join(c.root, "copy")
     assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp)
     assert Files.digest(target) == Files.digest(c.old)
@@ -356,8 +377,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
        c do
     cp =
       fake_cp(c, "half-clone-cp", """
-      case "$4" in *.caf-move-probe) exec "$CP" "$3" "$4";; esac
-      echo "cp: failed to clone from '$5'"; exit 1
+      case "$LAST" in *.caf-move-probe) real "$@"; exit;; esac
+      echo "cp: failed to clone from '$FIRST'"; exit 1
       """)
 
     target = Path.join(c.root, "copy")
@@ -365,6 +386,24 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert String.starts_with?(file, c.old <> "/")
     assert output =~ file
     refute File.exists?(target)
+  end
+
+  test "a copy keeps the files' and directories' times, by clone and by bytes", c do
+    dir = Path.join(c.old, "dated")
+    File.mkdir_p!(dir)
+    file = Path.join(dir, "f")
+    File.write!(file, "x")
+    File.touch!(file, 1_000_000_000)
+    File.touch!(dir, 1_100_000_000)
+    clone = fake_cp(c, "clone-cp", ~s(real "$@"))
+    bytes = fake_cp(c, "no-clone-cp", ~s(echo "cp: failed to clone"; exit 1))
+
+    for {cp, way} <- [{clone, :clone}, {bytes, :bytes}] do
+      target = Path.join(c.root, "copy-#{way}")
+      assert {:ok, {:copied, ^way}, _} = Files.copy(c.old, target, cp)
+      assert File.stat!(Path.join(target, "dated/f"), time: :posix).mtime == 1_000_000_000
+      assert File.stat!(Path.join(target, "dated"), time: :posix).mtime == 1_100_000_000
+    end
   end
 
   test "one cp clones a directory's files, names with a newline or a leading dash included", c do
@@ -377,8 +416,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     cp =
       fake_cp(c, "counting-cp", """
-      case "$2" in -t) echo x >> "#{calls}";; esac
-      shift; exec "$CP" "$@"
+      [ -n "$TARGET" ] && echo x >> "#{calls}"
+      real "$@"
       """)
 
     target = Path.join(c.root, "copy")
@@ -399,8 +438,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
     # The real `cp` copies them all, then this stand-in drops the copy of `-bad` and fails.
     cp =
       fake_cp(c, "drop-cp", """
-      shift; "$CP" "$@" || exit 1
-      case "$2" in */odd) rm -f -- "$2/-bad"; echo "cp: failed on -bad"; exit 1;; esac
+      real "$@" || exit 1
+      case "$TARGET" in */odd) rm -f -- "$TARGET/-bad"; echo "cp: failed on -bad"; exit 1;; esac
       """)
 
     target = Path.join(c.root, "copy")
