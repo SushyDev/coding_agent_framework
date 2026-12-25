@@ -1135,6 +1135,35 @@ it in `unwoken` (`ReadsIdleAgain`, `Break_Remedies_NoBound`). The model takes th
 longer than the gap between an end and its init, so it passes only where no init comes; the
 release check records that gap with the background command.
 
+**An agent's compaction while it runs** (F-884, `Compaction.tla`). Each agent in the tree has
+`compacting`, and `conversation/3` answers the same value as `compaction`: nil, or `%{state,
+since, trigger, why}`. `Sessions.Compaction.of/2` reads it. `state` is `:running`, or `:unknown`
+when it ran and nothing says yet that it ended; an app may say "may be compacting" for that. `why`
+says which: `restart` (nothing was read since the tree came up), `unread` (the last read failed) or
+`retrying` (a retry line is drawn in the spinner's place). `since` is wall-clock ms. `trigger` is
+nil while it runs, since no source names it; the transcript's `compact_boundary` does at the end.
+
+- **An interactive session's** is the agent row's `compacting`, written by the look that reads its
+  pane for a menu every `look:` ms, so no pane is read more. The spinner sets it. Any other screen
+  that can be placed clears it. A retry line, a failed read or a screen that cannot be placed makes
+  a running one unknown (`Settles`, `Break_Compaction_KeepAtFailed`). `since` is the read's time
+  less the spinner's clock, and is kept while the clock agrees within 10 s.
+- **A headless session's** is its `Stream` row's `compacting`, written with its fold. A
+  `system`/`status` line of `compacting` sets it. A `status: null` line with a `compact_result`,
+  `compact_boundary`, `result`, a new `init`, the exit or a resume clears it. A `status: null` with
+  no `compact_result` is something else, such as a change of the permission mode.
+- **A start of the tree** makes a stored `running` unknown until a read of this life
+  (`SeenThisLife`). A field that names another start of the agent, or a row that is not running,
+  reads nil (`OwnStart`, `NotGone`).
+- **No hook is asked.** `PreCompact` comes for a subagent's compaction and for a summary made
+  ahead too, and no hook says that one failed or was interrupted (`Break_Compaction_Hooks`,
+  `Break_Compaction_HooksEnd`). A compaction that succeeds also posts a `SubagentStop` with an
+  empty `agent_type`: its summary's, for an agent nobody started.
+- **How late.** A pane's start and end show within `look:` ms and the read; a compaction shorter
+  than that may never show. An open chat has both within a quarter second by `watch_pane/3`, whose
+  `pane.activity` says `compacting`. The feed of agents holds the agent row, so it has an
+  interactive session's. A headless one's is in the tree, cued on `stream:<host>`.
+
 **An agent's background commands in the tree** (F-259, `Background.tla`). `Tracker.agents/2`
 gives each agent `background`: `%{count, since, source, groups}`, or `{:unknown, reason}` where
 no source can know, never a count of 0. A headless delegate's is its `Stream` fold's `tasks`, each
@@ -6834,7 +6863,7 @@ mark: the rows settle by their carrier, and only the carrier's mark ends the tex
   (`NoneLost`, `Break_Digest_EndSilent`).
 - **A move.** `Mailbox` marks no row while a move is under way, a digest included. The period
   and the max hold do not count the move's time, and the digest goes to the new process.
-- **A compaction** changes no row. A digest that went in before it may be summarized away, but
+- **A compaction** changes no digest row. A digest that went in before it may be summarized away, but
   its rows' files stay in the due directory, so each pointer still reads.
 - **A digest in flight** settles as any carrier: delivered, due again, or `unknown` with its
   rides. One hand-on is in flight per addressee, so no row goes in two digests
