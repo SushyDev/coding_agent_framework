@@ -199,6 +199,13 @@ defmodule CodingAgentFramework.IntakeClosedTest do
     {:ok, held} = await(fn -> Store.hold(db) end, scaled(10_000))
     send(callback, {:answer, :allow})
     assert %{status: 503, resp_body: ""} = got(task)
+    # The plug's own bound may give the 503 while `Intake` still tries the store. Let go then, the
+    # rules' word would be stored, and the next post would rightly read it.
+    dropped = fn ->
+      if :sys.get_state(intake, scaled(10_000)).holds == %{}, do: {:ok, :dropped}
+    end
+
+    assert {:ok, :dropped} = await(dropped, scaled(15_000))
     :ok = Store.let_go(held)
     assert [%{decision: nil}] = rows(db)
 
