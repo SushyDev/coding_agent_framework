@@ -1,12 +1,15 @@
 defmodule CodingAgentFramework.Link.Node do
   @moduledoc """
   The node's side of the link (`model/tla/Link.tla`; `docs/build-notes/F-891.md`, B.3): it stores
-  the instance's orders, and writes the facts of its host. Neither crosses yet: today it writes
-  facts and says who it is. `CodingAgentFramework.Link.Side` says what a carrier is,
+  the instance's orders, and writes the facts of its host until the instance has applied them.
+  What an order does is not its work. `CodingAgentFramework.Link.Side` says what a carrier is,
   the states and the events.
 
   Its store has an id of its own, made with it, so a store that was lost is seen at the next
   hello (rule 8). `era` is the instance's count of the numberings, 0 before the first hello.
+
+  A fact goes once the instance said it applied it, and with it the order it settled: the
+  `stored` cursor refuses that order's number from then on.
 
   Options: `path:`, the node's store file; `commit:`, the app's build; `notify:`.
 
@@ -33,6 +36,8 @@ defmodule CodingAgentFramework.Link.Node do
     kind TEXT NOT NULL, fence INTEGER NOT NULL, about INTEGER, body TEXT NOT NULL,
     at INTEGER NOT NULL);
   """
+  @order [:n, :agent, :kind, :fence, :body, :at]
+  @fact [:n, :agent, :kind, :fence, :about, :body]
 
   @doc "Starts the node's side."
   @spec start_link(keyword) :: GenServer.on_start()
@@ -51,9 +56,19 @@ defmodule CodingAgentFramework.Link.Node do
   def write(node, facts) when is_list(facts), do: write(node, fn _ -> facts end)
   def write(node, fun) when is_function(fun, 1), do: Side.call(node, {:write, fun})
 
+  @doc "The orders stored past number `n` and not gone yet, oldest first."
+  @spec orders(GenServer.server(), non_neg_integer) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def orders(node, n), do: Side.call(node, {:read, &stored(&1.db, n)})
+
   @doc "Its state, its store's id, the instance's commit and the cursors."
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def status(node), do: Side.call(node, :status)
+
+  defp stored(db, n) do
+    for order <- Store.select(db, "node_orders", @order, "n > ?1 ORDER BY n", [n]),
+        do: %{order | body: JSON.decode!(order.body)}
+  end
 
   @impl true
   def open(opts) do
@@ -77,11 +92,11 @@ defmodule CodingAgentFramework.Link.Node do
     |> Map.put(:v, Wire.version())
   end
 
-  # The instance judged the two stores and says how.
+  # The instance judged the two stores and says how. What it applied may be dropped here.
   @impl true
-  def greeted(s, %{"state" => "up", "node" => node, "era" => era})
-      when node == s.node and s.era in [0, era],
-      do: {:up, keep(s, era: era), []}
+  def greeted(s, %{"state" => "up", "node" => node, "era" => era, "applied" => applied})
+      when node == s.node and s.era in [0, era] and applied in s.dropped..s.written//1,
+      do: {:up, s |> keep(era: era) |> said(applied), []}
 
   def greeted(s, %{"state" => word}) when word in ["ahead", "behind", "stuck"],
     do: {String.to_existing_atom(word), s, []}
@@ -105,9 +120,39 @@ defmodule CodingAgentFramework.Link.Node do
 
   defp head(row), do: [agent: row.agent, kind: row.kind, fence: row.fence]
 
+  @impl true
+  def take(s, n, %{"agent" => a, "kind" => k, "fence" => f, "body" => %{} = body})
+      when is_binary(a) and is_binary(k) and is_integer(f) do
+    Side.atomic(s.db, fn ->
+      order = [n: n, agent: a, kind: k, fence: f, body: Store.text(body), at: now()]
+      Store.insert(s.db, "node_orders", order)
+      {keep(s, stored: n), []}
+    end)
+  end
+
+  def take(_, _, _), do: {:refused, :bad_row}
+
+  @impl true
+  def said(s, n) when n == s.dropped, do: s
+
+  def said(s, n) do
+    Store.transaction(s.db, fn ->
+      settled = "SELECT about FROM node_facts WHERE n <= ?1 AND about IS NOT NULL"
+      Store.query(s.db, "DELETE FROM node_orders WHERE n IN (#{settled})", [n])
+      Store.query(s.db, "DELETE FROM node_facts WHERE n <= ?1", [n])
+      keep(s, dropped: n)
+    end)
+  end
+
   defp keep(s, [{column, n}]) do
     Store.query(s.db, "UPDATE node_self SET #{column} = ?1", [n])
     Map.put(s, column, n)
+  end
+
+  @impl true
+  def rows(s, n, limit) do
+    for fact <- Store.select(s.db, "node_facts", @fact, "n > ?1 ORDER BY n LIMIT ?2", [n, limit]),
+        do: {fact.n, %{Map.delete(fact, :n) | body: JSON.decode!(fact.body)}}
   end
 
   @impl true

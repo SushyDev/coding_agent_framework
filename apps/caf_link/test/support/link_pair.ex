@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.LinkPair do
   @doc "Starts both sides, each on a store of its own. The test process gets their events."
   def start(opts \\ []) do
     dir = TestHost.test_dir()
-    given = [host: "mac", lost: fn _, _ -> {:ok, [], []} end]
+    given = [host: "mac", apply: &apply_fact/2, lost: fn _, _ -> {:ok, [], []} end]
 
     %{
       opts: %{
@@ -91,5 +91,20 @@ defmodule CodingAgentFramework.LinkPair do
   def read(pair, name, sql) do
     {:ok, rows} = Store.snapshot(pair.opts[name][:path], fn db, _ -> Store.query(db, sql, []) end)
     rows
+  end
+
+  # Writes a row for each fact it applies, before it answers, and an order for each call.
+  defp apply_fact(db, fact) do
+    Store.query(db, "CREATE TABLE IF NOT EXISTS seen (n INTEGER, about INTEGER)", [])
+    Store.insert(db, "seen", n: fact.n, about: fact.order && fact.order.n)
+
+    case fact.kind do
+      "call" -> {:ok, [row("reply")], [{:called, fact.n}]}
+      "raises" -> raise ArgumentError, "the text of a message"
+      "alien" -> {:refused, :unknown_kind}
+      "odd" -> :ok
+      "nests" -> Store.transaction(db, fn -> {:ok, [], []} end)
+      _ -> {:ok, [], []}
+    end
   end
 end

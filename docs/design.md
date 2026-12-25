@@ -2071,11 +2071,13 @@ not at run time in three others.
 **A write in another part's transaction** (F-891). What a fact from another host changes and the
 cursor over the facts are one commit, or a crash between them would apply the fact twice or never
 (`model/tla/Link.tla`, rule 4). So `Link` runs the transaction, and the owning parts' functions,
-called with its connection, write their own tables in it. `Link` names no other part's table. Three
+called with its connection, write their own tables in it. `Link` names no other part's table. Four
 conditions hold for such a function:
 
-- Each write compares in the statement itself (the row's status or fence in its `WHERE`). It uses no
-  value read earlier in memory, since the owner may write the same row on its own connection.
+- It opens no transaction: `Link` holds one, and SQLite refuses a second inside it.
+- Each write compares in the statement itself (the row's status or fence in its `WHERE`), or with a
+  value read inside this same transaction, which holds the write lock. A value read before it is not
+  safe, since the owner may have written the same row on its own connection.
 - It answers the cues of what it wrote, and `Link` announces them after the commit. An owner that
   keeps rows in memory reads them again on that cue.
 - It calls no other process, no file and no host: it holds the store's write lock.
