@@ -742,6 +742,7 @@ defmodule CodingAgentFramework.MCP do
         "An agent's state, open requests, transcript path, newest conversation entries (at most 10, 4 KB) " <>
           "and last, the age of its last event: a delegate's status, which no notice pushes while it works; " <>
           "retrying: its last API request failed and was tried again, which may have worked since; " <>
+          "start_errors: MCP servers and plugins that failed to load, so it runs without them; " <>
           "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
@@ -2366,6 +2367,10 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-893: what a headless delegate runs without, as its newest start said.
+  defp start_errors_of(%{start_errors: [_ | _] = errors}), do: %{start_errors: errors}
+  defp start_errors_of(_a), do: %{}
+
   defp look(ctx, a, flags) do
     with {:ok, {tmod, t}} <- transcripts(ctx, a) do
       read =
@@ -2389,6 +2394,7 @@ defmodule CodingAgentFramework.MCP do
           |> Map.merge(held_of(mailbox_held(ctx), a.name))
           |> Map.merge(move_of(a))
           |> Map.merge(retrying_of(a))
+          |> Map.merge(start_errors_of(a))
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )

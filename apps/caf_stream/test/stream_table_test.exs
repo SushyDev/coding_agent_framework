@@ -86,6 +86,18 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert {later.offset, Fold.progress(later)} == {42 + byte_size(line), 42}
   end
 
+  # F-893: a row a release before `start_errors` stored, then an init this one reads.
+  test "a fold stored before the start's errors loads whole, with none", %{db: db, fold: fold} do
+    rewrite(db, :erlang.term_to_binary(Map.delete(fold, :start_errors)))
+
+    assert %{offset: 42, start_errors: [], load_problems: []} = row(db)
+    assert writers_fold(db) == fold
+    servers = [%{"name" => "tools", "status" => "failed"}]
+    init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+    later = Fold.event(writers_fold(db), Map.put(init, "mcp_servers", servers))
+    assert later.start_errors == [%{kind: "mcp", name: "tools", reason: "failed"}]
+  end
+
   test "a message an earlier build stored takes its result from the last one", %{db: db} do
     old = %{
       Fold.new()

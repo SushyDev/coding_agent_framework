@@ -36,8 +36,12 @@ defmodule CodingAgentFramework.Stream.Fold do
   line of the turn's own (an assistant line or a tool's result), the turn's `result`, a new `init`
   or the exit. A subagent's line does not end it. It is the last thing seen, not proof that the
   session still retries: a try that worked writes no line before its answer's first one. A retry
-  is no progress, so `progress/1` leaves its lines out. The fold is total: a line that is not a
-  JSON object is counted as a problem.
+  is no progress, so `progress/1` leaves its lines out.
+
+  Each `system`/`init` says which MCP servers and plugins failed to load. The fold keeps them in
+  `start_errors` (`start_errors/1`): the newest init's, also once the process is gone, and none
+  after a resume before its own init. The fold is total: a line that is not a JSON object is
+  counted as a problem.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, ~s({"x":1}\\n), 0)
@@ -66,6 +70,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           unwoken: non_neg_integer,
           retrying: map | nil,
           retry_bytes: non_neg_integer,
+          start_errors: [%{kind: String.t(), name: String.t(), reason: String.t()}],
           rate_limit: map | nil,
           events: non_neg_integer,
           problems: non_neg_integer
@@ -94,6 +99,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       unwoken: 0,
       retrying: nil,
       retry_bytes: 0,
+      start_errors: [],
       rate_limit: nil,
       events: 0,
       problems: 0
@@ -139,9 +145,9 @@ defmodule CodingAgentFramework.Stream.Fold do
   # A later init while the turn reads ended begins a turn of Claude Code's own: a background
   # command's end woke it (measured on 2.1.322, F-184). Its result ends it, as any turn's. The
   # init a command's end waits for (`waking`) begins that turn too.
-  def event(fold, %{"type" => "system", "subtype" => "init", "session_id" => id})
+  def event(fold, %{"type" => "system", "subtype" => "init", "session_id" => id} = e)
       when is_binary(id) do
-    fold = %{fold | retrying: nil}
+    fold = %{fold | retrying: nil, start_errors: start_errors(e)}
 
     if fold.session_id != nil and fold.idle and not fold.gone,
       do: %{fold | session_id: id, idle: false, waking: nil},
@@ -253,6 +259,51 @@ defmodule CodingAgentFramework.Stream.Fold do
     do: if(text =~ ~r/\A[A-Za-z0-9_-]{1,64}\z/, do: text, else: "unknown")
 
   defp word(_), do: "unknown"
+
+  # The statuses of 2.1.322 that are no failure: `cached` and `pending` still connect, and a
+  # person turned a `disabled` server off. `failed`, `needs-auth` and any new word are kept.
+  @no_failure ~w(connected cached pending disabled)
+
+  @doc """
+  The MCP servers and plugins an `init` event says failed to load (F-893), each its `kind`
+  (`"mcp"` or `"plugin"`), `name` and `reason`: the error's `type` for a plugin (`plugin_errors`)
+  and for a server whose config was skipped (`mcp_server_errors`), else the server's status
+  (`mcp_servers`). An error's `message` and `path` are never kept, as they may quote a URL or a
+  header. A name or reason that is not one of a plain name's characters reads `"unknown"`. Pure.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> Fold.start_errors(%{
+      ...>   "mcp_servers" => [%{"name" => "a", "status" => "connected"},
+      ...>                     %{"name" => "b", "status" => "needs-auth"}],
+      ...>   "mcp_server_errors" => [%{"name" => "c", "type" => "url_missing_type",
+      ...>                             "message" => "https://host/?key=1"}]})
+      [%{kind: "mcp", name: "c", reason: "url_missing_type"},
+       %{kind: "mcp", name: "b", reason: "needs-auth"}]
+  """
+  @spec start_errors(map) :: [%{kind: String.t(), name: String.t(), reason: String.t()}]
+  def start_errors(init) do
+    skipped = for e <- maps(init["mcp_server_errors"]), do: failed("mcp", e["name"], e["type"])
+
+    servers =
+      for s <- maps(init["mcp_servers"]),
+          s["status"] not in @no_failure,
+          do: failed("mcp", s["name"], s["status"])
+
+    plugins = for e <- maps(init["plugin_errors"]), do: failed("plugin", e["plugin"], e["type"])
+    skipped ++ servers ++ plugins
+  end
+
+  defp maps(list) when is_list(list), do: Enum.filter(list, &is_map/1)
+  defp maps(_), do: []
+
+  defp failed(kind, name, reason), do: %{kind: kind, name: name(name), reason: word(reason)}
+
+  # A server's or a plugin's name, such as `claude.ai Mail`, `lint@tools` or `inline[0]`. No
+  # `/`, so neither a URL nor a path passes.
+  defp name(text) when is_binary(text),
+    do: if(text =~ ~r/\A[A-Za-z0-9_.@:\[\] -]{1,128}\z/, do: text, else: "unknown")
+
+  defp name(_), do: "unknown"
 
   # `Delegate.tla`'s OwnTurnEnds: the turn of its own, by its result's uuid.
   defp own(fold, uuid, result) when is_binary(uuid),
@@ -434,7 +485,7 @@ defmodule CodingAgentFramework.Stream.Fold do
         ending: false,
         tasks: %{}
     }
-    |> Map.merge(%{waking: nil, retrying: nil})
+    |> Map.merge(%{waking: nil, retrying: nil, start_errors: []})
     |> no_background()
   end
 
@@ -569,6 +620,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:unwoken, 0)
     |> Map.put_new(:retrying, nil)
     |> Map.put_new(:retry_bytes, 0)
+    |> Map.put_new(:start_errors, [])
   end
 
   def upgrade(fold), do: fold
