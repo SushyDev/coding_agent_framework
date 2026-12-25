@@ -22,6 +22,7 @@ defmodule CafSurface.MixProject do
       {:caf_app_widgets, in_umbrella: true},
       {:caf_acts, in_umbrella: true},
       {:caf_backgrounds, in_umbrella: true},
+      {:caf_waits, in_umbrella: true},
       {:caf_cli, in_umbrella: true},
       {:caf_copies, in_umbrella: true},
       {:caf_hosts, in_umbrella: true},

@@ -45,6 +45,45 @@ defmodule CodingAgentFramework.Waits.Table do
 
   @type db :: Store.db()
 
+  @doc """
+  The table's metadata for `CodingAgentFramework.Reader`'s `Tracker` source: a writer's table,
+  read now; topic `waits` (one topic for every host), scope `{host, "waits"}`, rows of kind
+  `:waits`. It answers the open rows alone, so a wait that ended leaves the view at its cue. Each
+  row has `on`, the ask's own map, beside `awaited`.
+
+      iex> alias CodingAgentFramework.{Reader, Waits.Table}
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "waits.db")
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{host: "laptop", agent: "app-main", kind: "run", key: "run-7",
+      ...>   awaited: ~s({"run":"run-7"}), asked_at: 5, until: 10}
+      iex> id = Table.add(db, row)
+      iex> Table.add(db, %{row | host: "box"})
+      iex> read = &Reader.source_read(Table.meta(), db, [host: "laptop"], &1)
+      iex> {:ok, %{rows: [%{id: ^id, on: %{"run" => "run-7"}}]}} = read.(:all)
+      iex> Table.finish(db, id, state: "ended", ended_at: 9)
+      iex> {:ok, %{rows: rows}} = read.([id])
+      iex> rows
+      []
+  """
+  @spec meta() :: map
+  def meta do
+    %{
+      schema: @schema,
+      table: "waits",
+      reads: nil,
+      columns: @columns,
+      scope: [],
+      filter: [:host],
+      load: &Map.put(&1, :on, JSON.decode!(&1.awaited)),
+      view: fn rows, _opts -> Enum.filter(rows, &(&1.state == "waiting")) end,
+      topic: "waits",
+      host_topic: false,
+      group: "waits",
+      kind: :waits,
+      name: nil
+    }
+  end
+
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Store.open(path, @schema)

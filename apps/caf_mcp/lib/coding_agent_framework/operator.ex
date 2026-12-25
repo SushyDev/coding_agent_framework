@@ -444,5 +444,16 @@ defmodule CodingAgentFramework.Operator do
     MCP.operate(mcp, "stop_background", args)
   end
 
+  @doc """
+  Cancels the held wait `id` of any agent (F-888, `Waits.cancel/4`) and wakes that agent, which
+  may have ended its turn on it. What it waited on goes on. The rows of
+  `CodingAgentFramework.waits/2` name the ids.
+
+      Operator.cancel_wait(mcp, 7)
+      #=> {:ok, {:canceled, 7}}
+  """
+  @spec cancel_wait(GenServer.server(), integer) :: answer
+  def cancel_wait(mcp, id), do: MCP.operate(mcp, "cancel_wait", %{"id" => id})
+
   defp fix(mcp, tool, agent), do: MCP.operate(mcp, tool, %{"agent" => agent})
 end

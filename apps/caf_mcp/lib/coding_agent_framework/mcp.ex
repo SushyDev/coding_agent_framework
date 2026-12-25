@@ -189,6 +189,13 @@ defmodule CodingAgentFramework.MCP do
     the agent's background command, whose answer it is. Each call is an act `stop_background` in
     `Acts`, its detail the task, written before it and settled by the answer. Refused
     `:no_backgrounds` without `backgrounds:`.
+  - `hold_wait(on, timeout, note)` (F-888): a main session's (`Grants.main_project/2`), then
+    `Waits.ask/4`. Any other caller is refused with `why` (`not_main`) and `next`, what a delegate
+    does instead: its report is taken from a turn that ends, so a held wait would end it.
+    `waits()` lists the caller's own open waits, the operator's call every agent's.
+    `cancel_wait(id)` cancels the caller's own, quietly. The operator's cancels anyone's, wakes the
+    agent, and is an act `cancel_wait` in `Acts`. All three are refused `:no_waits` without
+    `waits:`.
   - `kill_own(pid | run_id, signal)` (F-697): exactly one target (`{:bad, :target}` else) and
     `signal` `term`, the default, or `kill` (`{:bad, :signal}` else). The checker's `prove/3`
     (`CodingAgentFramework.Own`) proves the target the caller's, or refuses it (`:not_own`,
@@ -685,12 +692,12 @@ defmodule CodingAgentFramework.MCP do
       name: "agents",
       description:
         "The tree, one line per agent in name order: name kind state parent= project= account=, then only when set: " <>
-          "waits_on= (how many requests it waits on), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
+          "waits_on= (how many requests it waits on), held_waits= (how many waits the framework holds for it), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
           "A state followed by \"· message waiting <age>: <why>\" is held, such as by a usage limit. " <>
           "Filters: name (exact; a name ending in * is always a prefix), parent (one agent's children), project, state. " <>
           "limit is at most 100 lines, and 25 when not set; a page also ends at 20,000 bytes, and a long value ends in …; next, when more are left, is the name to pass as after for the next page, and left how many are left. " <>
           "stale names sources not read for a minute, and at once one owing rows a failed read left (its states may be old). detail: true with an exact name answers that agent's whole record: " <>
-          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, subagents, " <>
+          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, held_waits, subagents, " <>
           "pending (the framework's rows not yet in: id, from, kind, status, wake, via, sent_at). " <>
           "An agent that ended shows only with all: true, and ended counts those the filters keep that a page leaves out; detail on one needs all: true too. " <>
           "Changed in F-587: the line has account=, the default limit is 25 (was 100), and a page has left and ended. " <>
@@ -869,6 +876,32 @@ defmodule CodingAgentFramework.MCP do
         },
         required: ["agent", "task"]
       }
+    },
+    %{
+      name: "hold_wait",
+      description:
+        "Waits for something with no process of yours: ask, end your turn, and one message wakes " <>
+          "you when it ends. Use it in place of a loop, a sleep or a background command that only " <>
+          "waits, since those keep your session from a move. `on` is one of {\"run\": id} (a " <>
+          "caf-run on another host), {\"job\": id} or {\"pid\": n} (any process of this host). " <>
+          "Answers held (id, until), or ended when it has ended already, and then no message " <>
+          "comes. After `timeout` you are woken too, and nothing is stopped. `note` is your own " <>
+          "words, which the message repeats. A main session's.",
+      inputSchema: %{
+        type: "object",
+        properties: %{on: %{type: "object"}, timeout: @timeout, note: @str},
+        required: ["on", "timeout"]
+      }
+    },
+    %{
+      name: "waits",
+      description: "Your open waits: id, on, note, asked_at, until, and what the last read said.",
+      inputSchema: %{type: "object", properties: %{}}
+    },
+    %{
+      name: "cancel_wait",
+      description: "Cancels your wait `id`. No message comes, and what it waited on goes on.",
+      inputSchema: %{type: "object", properties: %{id: %{type: "integer"}}, required: ["id"]}
     },
     %{
       name: "kill_own",
@@ -1224,7 +1257,9 @@ defmodule CodingAgentFramework.MCP do
   Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:own` (optional, F-697) is `{CodingAgentFramework.Own, own}`, which `kill_own`
   calls; without it that tool is refused `:no_own`. `:backgrounds` (optional, F-888) is
-  `{CodingAgentFramework.Backgrounds, backgrounds}`, which `stop_background` calls. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
+  `{CodingAgentFramework.Backgrounds, backgrounds}`, which `stop_background` calls. `:waits`
+  (optional, F-888) is `{CodingAgentFramework.Waits, waits}`, which `hold_wait`, `waits` and
+  `cancel_wait` call. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
   makes into `Mailbox`, `Delegates` or another part waits: one table write behind that process's
   queue. A host under load may give more; the library never scales it by load.
@@ -1750,6 +1785,51 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-888: held waits. The agent's own call's row is its record; only the operator's cancel, which
+  # wakes another, is an act.
+  defp act(%{waits: nil}, _caller, _id, tool, _args) when tool in ~w(hold_wait waits cancel_wait),
+    do: {:refused, :no_waits}
+
+  defp act(ctx, caller, _id, "hold_wait", %{"on" => on, "timeout" => timeout} = a) do
+    {mod, server} = ctx.waits
+
+    with {:ok, _project} <- Grants.main_project(ctx.grants, caller),
+         ask = %{on: on, timeout: timeout, note: a["note"]},
+         {:ok, {what, wait}} <- mod.ask(server, caller, ask, []) do
+      {:ok, %{what => utc(wait, [:until])}}
+    else
+      {:refused, :not_main} ->
+        next = "run the command with run_in_background and end your turn: its end wakes you"
+        {:refused, %{why: :not_main, next: next}}
+
+      other ->
+        other
+    end
+  end
+
+  defp act(ctx, caller, _id, "waits", _args) do
+    {mod, server} = ctx.waits
+    whose = if caller == Grants.operator(ctx.grants), do: nil, else: caller
+
+    with :ok <- Grants.may_use?(ctx.grants, caller),
+         {:ok, rows} <- mod.list(server, whose, []) do
+      row =
+        &(&1 |> utc([:asked_at, :until]) |> Map.update!(:last_read, fn r -> utc(r, [:at]) end))
+
+      {:ok, Enum.map(rows, row)}
+    end
+  end
+
+  defp act(ctx, caller, _id, "cancel_wait", %{"id" => id}) when is_integer(id) do
+    {mod, server} = ctx.waits
+
+    with :ok <- Grants.may_use?(ctx.grants, caller) do
+      if caller == Grants.operator(ctx.grants),
+        do: cancel_any(ctx, caller, id),
+        else: mod.cancel(server, id, {:agent, caller}, [])
+    end
+  end
+
   # F-697: an agent stops a process of its own, proved so first. The act is written after the
   # proof, so its row names what was proved (pid, command line, directory) and the signal; a
   # refused proof sent nothing, and its call's row is its record.
@@ -2221,6 +2301,34 @@ defmodule CodingAgentFramework.MCP do
     if Enum.any?(@tools, &(&1.name == tool)),
       do: {:refused, {:bad, :args}},
       else: {:refused, Renamed.refusal(tool)}
+  end
+
+  # The act's row names the wait's agent, so the open waits are read first. A wait that is not
+  # open changes nothing, and `Waits` says why.
+  defp cancel_any(ctx, caller, id) do
+    {mod, server} = ctx.waits
+    cancel = fn -> mod.cancel(server, id, {:operator, caller}, []) end
+
+    with {:ok, rows} <- mod.list(server, nil, []),
+         %{agent: agent, on: on} <- Enum.find(rows, cancel, &(&1.id == id)),
+         detail = %{wait: id, on: on},
+         {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, "cancel_wait", detail: detail) do
+      outcome = cancel.()
+      Acts.answered(ctx.acts, act, outcome)
+      outcome
+    else
+      none when is_function(none) -> none.()
+      other -> other
+    end
+  end
+
+  # Times an agent reads: `Waits` keeps ms.
+  defp utc(nil, _keys), do: nil
+
+  defp utc(row, keys) do
+    for {key, ms} <- row, into: %{} do
+      if key in keys, do: {key, DateTime.from_unix!(ms, :millisecond)}, else: {key, ms}
+    end
   end
 
   # Read in the Inlet's step, where the keys would go; a call answered or gone is not open.
@@ -3462,6 +3570,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
       ctx = Map.put(ctx, :own, Keyword.get(opts, :own))
       ctx = Map.put(ctx, :backgrounds, Keyword.get(opts, :backgrounds))
+      ctx = Map.put(ctx, :waits, Keyword.get(opts, :waits))
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})

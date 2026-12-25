@@ -161,6 +161,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert text =~ "Subagent a1 (general-purpose) is parked, waiting on background command b1"
     assert text =~ "(pid #{pid}, `mix test`)"
     assert text =~ "`TaskStop b1` ends it."
+    assert text =~ "`hold_wait` waits in its place"
 
     # It wakes, works and parks again: the bound starts again, and no notice is repeated.
     pass(ctx, 9 * @min)

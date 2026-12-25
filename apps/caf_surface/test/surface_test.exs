@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       keys ++
         ~w(prompts prompts_reader mains absent_mains limits stuck_backgrounds hooks_silent)a ++
         ~w(interventions records mcp mcp_http ends refusals pane_watch feed_agents reconnects)a ++
-        ~w(login_events backgrounds)a
+        ~w(login_events backgrounds waits)a
 
     # A part per records repo the config declares (F-492).
     keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
@@ -1685,7 +1685,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     # An account's record marks and moves its delegates (F-416b), and starts a delegate's start
     # waiting at a usage limit once it reads room (F-503b).
     "usage" => [:scheduler, :limits, :delegates],
-    "jobs" => [:scheduler],
+    # A run's or a job's end is a held wait's (F-888).
+    "jobs" => [:scheduler, :waits],
+    "runs" => [:waits],
     # An allow once message's delivery starts its grant's window (F-691).
     "mailbox" => [:delegates, :mover, :prompts, :refusals],
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).

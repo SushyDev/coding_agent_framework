@@ -110,7 +110,7 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.{Backgrounds, Link, LoginEvents, Logins, PaneWatch}
+  alias CodingAgentFramework.{Backgrounds, Link, LoginEvents, Logins, PaneWatch, Waits}
   alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
@@ -1198,6 +1198,8 @@ defmodule CodingAgentFramework do
   | `prompts` | `ids`: the prompts that opened, moved or closed (`prompts/2`, `Prompts`) |
   | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
   | `backgrounds` | `ids`: the ids of the background commands' rows that changed (`background_commands/2`, `Backgrounds`) |
+  | `waits` | `ids`: the ids of the held waits that were asked for, ended or told (`waits/2`, `Waits`) |
+  | `runs` | `ids`: the ids of the runs on other hosts whose rows changed (`Runs.Follow`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
   | `tracker:loaded` | `part`: a kind of row (`:agents`, `:sessions`, …) whose sources the `Tracker` has all read since its start (`Tracker.view/2`); subscribe before the call it answers |
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`login_start/2`) |
@@ -1417,6 +1419,24 @@ defmodule CodingAgentFramework do
   def background_commands(instance, agent \\ nil) do
     with {:ok, backgrounds} <- part(instance, :backgrounds),
          do: Backgrounds.running(backgrounds, agent)
+  end
+
+  @doc """
+  What `agent`, or every agent, waits for in the instance the config named `instance` (F-888,
+  `CodingAgentFramework.Waits.list/3`), oldest first. `on` is what it waits on, `note` the agent's
+  own words, `asked_at` and `until` ms, and `last_read` what the last read said and when, or nil.
+  Each change is cued on `waits` (`subscribe/2`), but a read that finds a wait still open is not.
+  `Operator.cancel_wait/2` ends one. Answers `{:ok, rows}`, `{:refused, reason}` or
+  `{:unknown, reason}`.
+
+      CodingAgentFramework.waits("a", "app-main")
+      #=> {:ok, [%{id: 7, agent: "app-main", on: %{"job" => "job-5f"}, note: "then land it",
+      #     asked_at: 1_795_251_600_000, until: 1_795_255_200_000,
+      #     last_read: %{at: 1_795_251_630_000, said: "open"}}]}
+  """
+  @spec waits(String.t(), String.t() | nil) :: {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def waits(instance, agent \\ nil) do
+    with {:ok, waits} <- part(instance, :waits), do: Waits.list(waits, agent)
   end
 
   @doc """
@@ -1655,6 +1675,7 @@ defmodule CodingAgentFramework do
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
       backgrounds: Backgrounds.reads(),
+      waits: %{topics: Waits.Kinds.topics(), cue: &Waits.cue/2},
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
       ends: Ends.reads(),
@@ -1689,6 +1710,8 @@ defmodule CodingAgentFramework do
       prompts: Prompts.writes(),
       refusals: Refusals.writes(),
       backgrounds: Backgrounds.writes(),
+      waits: Waits.writes(),
+      runs_follow: Runs.Follow.writes(),
       watch: Watch.writes(),
       tracker: Tracker.writes(),
       logins: Logins.writes(),
@@ -2815,7 +2838,8 @@ defmodule CodingAgentFramework do
            dir: Config.path(c, Places.part(:runs)),
            jobs: pid.(:jobs),
            cancels: Runs.cancels(w.runs),
-           tell: &tell_run(fn -> pid.(:mailbox) end, &1)
+           tell: &tell_run(fn -> pid.(:mailbox) end, &1),
+           notify: notify
          }
        end},
       # Right after `Jobs` and its follow, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
@@ -2845,6 +2869,9 @@ defmodule CodingAgentFramework do
       # Right after `Services`, so `rest_for_one` ends the follows a merge woke (F-710) with
       # it; a follow's claim then goes at the next settle.
       {:follows, fn _ -> {Task.Supervisor, []} end},
+      # What agents wait for (F-888), after `Services`: it reads the rows of `Jobs` and
+      # its follow, and no part before it needs it.
+      {:waits, &waits_part(c, w, notify, &1)},
       # Records (F-430): before `MCP`, whose `records` verb, the extension the library ships,
       # calls it when the app registers that extension. A hand move's mover is who the caller
       # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
@@ -2908,6 +2935,7 @@ defmodule CodingAgentFramework do
               unit_git: unit_git,
               own: own(w, pid),
               backgrounds: {Backgrounds, pid.(:backgrounds)},
+              waits: {Waits, pid.(:waits)},
               test_dbs: w.test_dbs && {TestDbs.Projects, w.test_dbs}}
            end
          end},
@@ -3237,6 +3265,7 @@ defmodule CodingAgentFramework do
         {Tracker.TableSource, [table: Sessions.Table] ++ on},
         {Tracker.TableSource, [table: Delegates.Table] ++ on},
         {Tracker.TableSource, [table: Mains.Table] ++ on},
+        {Tracker.TableSource, table: Waits.Table, db: waits_db(c), host: c.workstation},
         {Tracker.TableSource, [table: TurnCosts] ++ on},
         {Tracker.TableSource, [table: TmuxSampler.Table] ++ on ++ [server: server]}
       ]
@@ -3668,6 +3697,42 @@ defmodule CodingAgentFramework do
     {:ok, own} = Own.new(w.holder, jobs: {Jobs, pid.(:jobs)}, runs: runs)
     {Own, own}
   end
+
+  # F-888. The wake goes into a running turn at its next tool call. Its `ps` has less time than
+  # `Waits` gives a read, so a slow one is that read's answer.
+  defp waits_part(c, w, notify, pid) do
+    {mailbox, jobs, follow} = {pid.(:mailbox), pid.(:jobs), pid.(:runs_follow)}
+    host = w.programs.host
+
+    with {:ok, %{env: env, ps: ps}} <- Programs.take(w.programs, [:env, :ps]) do
+      opts = [env: env, ps: ps, timeout: 4_000]
+
+      kinds =
+        Waits.Kinds.new(%{
+          run: &Runs.Follow.row(follow, &1),
+          job: &Jobs.read(jobs, &1),
+          started: &Holder.Process.started(host, &1, opts),
+          running: &Holder.Process.running(host, &1, [proc: "/proc"] ++ opts)
+        })
+
+      {Waits,
+       db: waits_db(c),
+       host: c.workstation,
+       kinds: kinds,
+       tell: &Mailbox.notify(mailbox, &1, &2, key: &3, mode: :now),
+       ended: &waits_ended(w.agents, &1),
+       notify: notify,
+       name: {:via, Elixir.Registry, {names(c.instance), :waits}}}
+    end
+  end
+
+  # The file of the held waits' table, named here alone.
+  defp waits_db(c), do: home_db(c)
+
+  # The agents among `names` that ended for good. One with no row, stopped or moving has not. A
+  # read that fails raises, which `Waits` takes as no answer, so no wait is canceled by it.
+  defp waits_ended(agents, names),
+    do: {:ok, Enum.filter(names, &Sessions.Agents.ended?(Sessions.Agents.get(agents, &1)))}
 
   # F-705: each project's `test_dbs` server, on the workstation, under `Jobs`' instance name,
   # whose prefixes are `x`'s where an agent's are `a`'s; nil when no project declares one.

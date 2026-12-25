@@ -77,6 +77,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
     transcript's first read took only the file's last part (F-244): calls and subagents started
     before that part are absent, and a subagent the fold knows only from its file's meta has its
     `type` and `description` from the meta and no `started_at`.
+  - **What the framework waits for in its place** (F-888): `held_waits`, the agent's open rows of
+    `Waits`, oldest first, each `%{id, on, note, asked_at, until}`, the times in ms. A stopped
+    session keeps them, as `Waits` does. `waits_on` is what the agent itself waits on.
 
   A delegate that ended keeps its place in the tree, but `agents/2` leaves it out unless asked
   (`all: true`): a busy day ends many (F-129's new-5).
@@ -103,7 +106,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
   alias CodingAgentFramework.Sessions.{Agents, Compaction, Turn}
   alias CodingAgentFramework.Tracker.{Background, Join}
 
-  @read ["sessions:", "registry:", "stream:", "transcripts:"]
+  @read ["sessions:", "registry:", "stream:", "transcripts:", "waits"]
   @subagent [:agent_id, :type, :description, :state, :status, :tokens]
 
   @doc """
@@ -111,10 +114,10 @@ defmodule CodingAgentFramework.Tracker.Tree do
   these alone (`Tracker.view/2`'s `parts:`) gives each the answer the whole view gives (F-299).
 
       iex> CodingAgentFramework.Tracker.Tree.kinds()
-      [:agents, :sessions, :stream, :transcripts, :events]
+      [:agents, :sessions, :stream, :transcripts, :events, :waits]
   """
   @spec kinds() :: [atom]
-  def kinds, do: [:agents, :sessions, :stream, :transcripts, :events]
+  def kinds, do: [:agents, :sessions, :stream, :transcripts, :events, :waits]
 
   @doc """
   The tree in `view`: `%{agents: rows, sources: ages, owing: topics, problems: problems}`.
@@ -157,7 +160,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
     ev = %{streams: streams, transcripts: transcripts, files: files, full: full}
     ev = Map.put(ev, :hooks, hooks(entries.(:events)))
     ev = Map.merge(ev, %{stops: stops(entries.(:events)), groups: opts[:groups] || %{}})
-    ev = Map.put(ev, :until_flags, until_flags(opts))
+    ev = Map.merge(ev, %{until_flags: until_flags(opts), waits: held_waits(entries.(:waits))})
     shown = if opts[:all], do: good, else: Enum.reject(good, &Agents.ended?(&1.row))
     rows = Enum.map(Agents.tree(Enum.map(shown, & &1.row)), &row(&1, ev))
 
@@ -212,6 +215,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
     Map.merge(Map.take(entry, [:name, :kind, :project, :parent, :account, :session_id, :host]), %{
       state: state,
       waits_on: waits,
+      held_waits: Map.get(ev.waits, {entry.host, entry.name}, []),
       lost_login: lost_login(full, ev),
       retrying: retrying(full, state, ev),
       compacting: compacting(full, state, ev),
@@ -226,6 +230,13 @@ defmodule CodingAgentFramework.Tracker.Tree do
     })
     |> Map.merge(activity(full, state, ev))
     |> Map.merge(open_work(ev.transcripts[key(full)], state, full, ev.until_flags))
+  end
+
+  # The open waits by their agent, oldest first: the source answers no row that ended.
+  defp held_waits(entries) do
+    rows = for %{row: %{id: _, host: _, agent: _} = r} <- entries, do: r
+    shown = &Map.take(&1, [:id, :on, :note, :asked_at, :until])
+    rows |> Enum.sort_by(& &1.id) |> Enum.group_by(&{&1.host, &1.agent}, shown)
   end
 
   # The path the transcripts' source read, never one built from the cwd: nil until it has one.

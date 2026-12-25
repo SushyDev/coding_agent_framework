@@ -158,6 +158,42 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
              Tree.agents(%{{"h", "agents"} => %{agents: [%{key: 1, row: m}]}})
   end
 
+  # F-888: the waits the framework holds for an agent, by its host and name.
+  test "the tree shows each agent's held waits, oldest first, also while it is stopped" do
+    m = Map.merge(@main, %{status: "stopped", session_id: nil})
+    other = Map.merge(@main, %{id: 2, name: "n", status: "stopped", session_id: nil})
+
+    wait = %{
+      id: 7,
+      host: "h",
+      agent: "m",
+      on: %{"run" => "run-7"},
+      note: "land",
+      state: "waiting"
+    }
+
+    wait = Map.merge(wait, %{asked_at: 5, until: 65, key: "run-7"})
+    rows = [%{wait | id: 9, note: nil}, wait, %{wait | id: 8, host: "box"}, :junk]
+
+    view = %{
+      {"h", "agents"} => %{agents: [%{key: 1, row: m}, %{key: 2, row: other}]},
+      {"h", "waits"} => %{
+        waits: Enum.map(rows, &%{key: 1, row: &1}),
+        sources: %{"waits" => %{age: 3}}
+      }
+    }
+
+    assert %{agents: [%{held_waits: held}, %{held_waits: []}], sources: sources} =
+             Tree.agents(view)
+
+    assert held == [
+             %{id: 7, on: %{"run" => "run-7"}, note: "land", asked_at: 5, until: 65},
+             %{id: 9, on: %{"run" => "run-7"}, note: nil, asked_at: 5, until: 65}
+           ]
+
+    assert sources == %{"waits" => 3}
+  end
+
   # Claude Code ends a process's commands on exit and writes no notification of them, so after
   # a resume (a start, which writes the row's `started_at`) the earlier process's items go.
   test "items started before the row's newest start are an earlier process's and are left out" do

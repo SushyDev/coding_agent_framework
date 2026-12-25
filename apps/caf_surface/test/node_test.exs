@@ -8,14 +8,15 @@ defmodule CodingAgentFramework.NodeTest do
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
   alias CodingAgentFramework.{Accounts.LiveKeys, Prompts, Tmux}
 
-  # The order an instance started its parts in before the tree was split in two lists.
+  # The order an instance started its parts in before the tree was split in two lists, with
+  # `waits` (F-888), added since.
   @before_split ~w(home_keeper home
     reaper names cues acts inlet stream usage logins intake intake_http intake_drain sampler
     registry transcripts sessions
     watch recoveries tracker scheduler scheduler_drain mailbox delegates mover mains refusals
     prompts prompts_reader absent_mains limits stuck_backgrounds hooks_silent interventions
-    login_events backgrounds hosts copies jobs runs_follow runs_drain services follows records
-    mcp mcp_http ends pane_watch feed_agents reconnects)a
+    login_events backgrounds hosts copies jobs runs_follow runs_drain services follows waits
+    records mcp mcp_http ends pane_watch feed_agents reconnects)a
 
   setup do
     %{dir: test_dir()}
@@ -90,6 +91,8 @@ defmodule CodingAgentFramework.NodeTest do
 
     # The hooks' port answers no one: no listener runs on a node yet.
     assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", c.ports.intake, [], 1_000)
+    # What an agent waits for is held by the instance, whose jobs and mailbox it needs (F-888).
+    assert CodingAgentFramework.waits(c.instance) == {:unknown, {:no_part, :waits}}
     # With no tmux server a login has no window.
     parts = CodingAgentFramework.parts(sup)
     assert {:refused, :no_login} = Logins.login_start(parts.logins, "work")

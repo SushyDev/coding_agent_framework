@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Mains, MCP, TestDbs, Tmux}
+  alias CodingAgentFramework.{Config, HeadlessStandIn, Mains, MCP, Operator, TestDbs, Tmux}
+  alias CodingAgentFramework.{Tracker, Waits}
   alias CodingAgentFramework.Sessions.Table
 
   setup do
@@ -100,6 +101,68 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     # A run id no job has is refused by `Own`'s proof, not `:no_own`: the checker is wired.
     assert MCP.call(parts.mcp, "app-main", "kill_own", %{"run_id" => "run-none"}) ==
              {:refused, {:no_run, "run-none"}}
+  end
+
+  # F-888: the tree starts `Waits`, whose kinds read its own `Jobs`, `Runs.Follow` and `ps`.
+  test "a held wait ends with its process and wakes its agent; the operator cancels one", ctx do
+    parts = start(ctx.config)
+    instance = ctx.config.instance
+    {:ok, _} = CodingAgentFramework.subscribe(instance, ["waits"])
+    hold = &MCP.call(parts.mcp, "app-main", "hold_wait", %{"on" => &1, "timeout" => 3_600_000})
+    assert hold.(%{"run" => "run-none"}) == {:refused, {:no_run, "run-none"}}
+    assert hold.(%{"job" => "job-none"}) == {:refused, {:no_job, "job-none"}}
+
+    # It ends once the port that holds its input closes.
+    port = Port.open({:spawn_executable, program!(:sh)}, args: ["-c", "read x"])
+    {:os_pid, pid} = Port.info(port, :os_pid)
+    assert {:ok, %{held: %{id: id}}} = hold.(%{"pid" => pid})
+    assert_receive {:caf_cue, %{topic: "waits", ids: [^id]}}, scaled(5_000)
+
+    assert {:ok, [%{id: ^id, agent: "app-main", on: %{"pid" => ^pid}}]} =
+             CodingAgentFramework.waits(instance)
+
+    # The tree shows it from the same row, and no longer once it ended.
+    in_tree = fn wanted ->
+      fn ->
+        with {:ok, %{agents: agents}} <- Tracker.agents(parts.tracker, all: true),
+             %{held_waits: held} <- Enum.find(agents, &(&1.name == "app-main")),
+             ^wanted <- Enum.map(held, &{&1.id, &1.on}),
+             do: {:ok, held},
+             else: (other -> {:not_ready, other})
+      end
+    end
+
+    assert {:ok, _} = await(in_tree.([{id, %{"pid" => pid}}]), scaled(20_000))
+    Port.close(port)
+
+    told = fn ->
+      send(parts.waits, :look)
+      row = Waits.Table.row(ctx.sessions, ctx.config.workstation, id)
+      if row.told, do: {:ok, row}, else: {:not_ready, row}
+    end
+
+    assert {:ok, %{state: "ended", told: "told"}} = await(told, scaled(20_000))
+    assert CodingAgentFramework.waits(instance, "app-main") == {:ok, []}
+    assert {:ok, []} = await(in_tree.([]), scaled(20_000))
+
+    assert {:ok, %{held: %{id: id}}} = hold.(%{"pid" => String.to_integer(System.pid())})
+    assert Operator.cancel_wait(parts.mcp, id) == {:ok, {:canceled, id}}
+    assert CodingAgentFramework.waits("nope") == {:refused, :no_instance}
+  end
+
+  test "only an agent that ended for good loses its waits; app kinds are refused by name", ctx do
+    parts = start(ctx.config)
+    ended = :sys.get_state(parts.waits).ended
+    row = Table.get(ctx.sessions, ctx.config.workstation, "app-main")
+
+    for status <- ~w(running stopped refused) do
+      Table.update(ctx.sessions, row.id, status: status)
+      assert {status, ended.(["app-main", "no-row"])} == {status, {:ok, []}}
+    end
+
+    Table.update(ctx.sessions, row.id, status: "ended")
+    assert ended.(["app-main", "no-row"]) == {:ok, ["app-main"]}
+    assert Config.new(ctx.fields ++ [wait_kinds: %{}]) == {:refused, {:bad, :wait_kinds}}
   end
 
   test "test_db_reset is offered and resets the caller's own databases; another project's " <>

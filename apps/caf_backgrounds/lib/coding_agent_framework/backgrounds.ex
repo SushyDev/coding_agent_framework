@@ -689,7 +689,8 @@ defmodule CodingAgentFramework.Backgrounds do
     "Subagent #{row.owner}#{type} is parked, waiting on background command #{row.task} " <>
       "(#{process}, `#{line(row.command)}`), started #{minutes(now - row.started_at)} ago, " <>
       "as read at #{time(now)} UTC. The subagent wakes when the command ends. Until then the " <>
-      "command holds a move of this session. `TaskStop #{row.task}` ends it."
+      "command holds a move of this session. `TaskStop #{row.task}` ends it. If it only waits for " <>
+      "a run, a job or a process, `hold_wait` waits in its place and holds no move."
   end
 
   defp line(nil), do: "no command text"
