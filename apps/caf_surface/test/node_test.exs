@@ -280,6 +280,22 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, [%{id: "login:pi:work:" <> _}]} = Prompts.read(instance.prompts, kind: "login")
   end
 
+  test "a node checks its logins once it is connected, and its rows go with its host", ctx do
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    instance = CodingAgentFramework.parts(start(ws))
+    # Nobody asks for the check here.
+    told(pair(ctx.dir, "mac", ws), instance)
+    assert {:ok, [%{id: "login:mac:work:" <> _}]} = Prompts.read(instance.prompts, kind: "login")
+
+    # The config names no node on that host, as after its entry was taken out.
+    stop_supervised!({:link, "mac"})
+    stop(ws)
+    again = CodingAgentFramework.parts(start(ws))
+    assert {:ok, []} = Prompts.read(again.prompts, kind: "login")
+    {:ok, db} = Logins.Table.open(Path.join(ws.home, "caf.db"))
+    assert Logins.Hosts.rows(db) == %{}
+  end
+
   # A node, and the instance's end of its link on the instance's own file.
   defp pair(dir, host, ws, c \\ nil) do
     me = self()
@@ -325,12 +341,13 @@ defmodule CodingAgentFramework.NodeTest do
     written = fn parts -> parts.link |> Link.Node.status() |> elem(1) |> Map.fetch!(:written) end
     # The cue went to `Cues` before the check answered, and each hands on in its own process.
     settle(parts)
-    assert written.(parts) == 1
+    # The names of its accounts, and the one login.
+    assert written.(parts) == 2
 
     stop(c)
     again = CodingAgentFramework.parts(start(c))
     settle(again)
-    assert written.(again) == 1
+    assert written.(again) == 2
   end
 
   defp settle(parts) do

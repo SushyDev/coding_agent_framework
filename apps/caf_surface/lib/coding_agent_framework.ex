@@ -316,6 +316,8 @@ defmodule CodingAgentFramework do
          {:ok, work} <- Delegates.Work.open(db, db, c.workstation),
          # Mailbox's own, read in its process: a finished delegate's seat (F-301).
          {:ok, seats} <- Delegates.Work.open(db, db, c.workstation),
+         {:ok, logins} <- Logins.Table.open(db),
+         :ok <- Logins.Hosts.keep(logins, for({host, %{node: true}} <- c.hosts, do: host)),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -2225,8 +2227,27 @@ defmodule CodingAgentFramework do
   # that tells it are one commit.
   defp node_parts(%{c: c, db: db}) do
     [
-      {:link, fn _ -> {Link.Node, path: db, commit: c.commit} end},
-      {:login_facts, fn pid -> {Logins.Facts, write: &Link.Node.write(pid.(:link), &1)} end}
+      # `Logins.Facts` starts after it: it is looked up at each event, and asks at its start.
+      {:link,
+       fn pid ->
+         up = fn event ->
+           facts = event == {:state, :up} && pid.(:login_facts)
+           if facts, do: Logins.Facts.up(facts), else: :ok
+         end
+
+         {Link.Node, path: db, commit: c.commit, notify: up}
+       end},
+      {:login_facts,
+       fn pid ->
+         {
+           Logins.Facts,
+           # The check's own run of Claude Code is bounded at 30 s.
+           accounts: c.accounts,
+           write: &Link.Node.write(pid.(:link), &1),
+           check: &Logins.check(pid.(:logins), &1, timeout: 35_000),
+           up?: fn -> match?({:ok, %{state: :up}}, Link.Node.status(pid.(:link))) end
+         }
+       end}
     ]
   end
 
