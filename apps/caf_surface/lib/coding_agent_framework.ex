@@ -1369,8 +1369,9 @@ defmodule CodingAgentFramework do
   the instance the config named `instance` (F-888, `CodingAgentFramework.Backgrounds.running/3`,
   which says each field), oldest first: each with the subagent that started it and its pid. Each
   change is cued on `backgrounds` (`subscribe/2`). A command started before the part first ran has
-  no row, so no rows does not mean that none runs. Answers `{:ok, rows}`, `{:refused,
-  :no_instance}`, or `{:unknown, reason}`.
+  no row, so no rows does not mean that none runs. `Operator.stop_background/4` ends one:
+  `cancels_run` says before it whether a `caf-run` run ends too, and `stop` where a stop is.
+  Answers `{:ok, rows}`, `{:refused, :no_instance}`, or `{:unknown, reason}`.
 
       {:ok, [%{agent: "app-main", task: "b12", command: "mix test", owner: "a3f", pid: 4242}]} =
         CodingAgentFramework.background_commands("a", "app-main")
@@ -2676,6 +2677,8 @@ defmodule CodingAgentFramework do
               programs: w.programs,
               tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
               notify: notify,
+              caf_run: Runs.wrapper(w.runs),
+              runs: &Runs.Follow.called(pid.(:runs_follow), &1),
               name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
             ] ++ place_every(c)}
          end},
@@ -2807,6 +2810,7 @@ defmodule CodingAgentFramework do
               deps_bump: deps_bumper(c, p, pid),
               unit_git: unit_git,
               own: own(w, pid),
+              backgrounds: {Backgrounds, pid.(:backgrounds)},
               test_dbs: w.test_dbs && {TestDbs.Projects, w.test_dbs}}
            end
          end},
