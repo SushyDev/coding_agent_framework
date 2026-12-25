@@ -87,6 +87,20 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
       end
     end
 
+    test "a message is passed over once it reads undelivered, and again after a restart", ctx do
+      s = planted(ctx, "s1", :marked)
+      assert Stream.pass_over(s, "none", "u1") == {:refused, :not_followed}
+      assert Stream.pass_over(s, "s1", "u2") == {:refused, :no_message}
+      assert Stream.pass_over(s, "s1", "u1") == {:refused, {:message, :writing}}
+      assert Stream.take_back(s, "s1", "u1") == {:ok, :back}
+      assert Stream.pass_over(s, "s1", "u1") == {:ok, :passed}
+      assert Stream.pass_over(s, "s1", "u1") == {:ok, :passed}
+      :ok = GenServer.stop(s)
+      s = start!(ctx)
+      assert Stream.pass_over(s, "s1", "u1") == {:ok, :passed}
+      assert Fold.passed?(fold(ctx, "s1"), "u1")
+    end
+
     test "refuses a line that a claim took, and leaves its row to the evidence", ctx do
       s = planted(ctx, "s1", :spooled)
       File.rm!(out(ctx, "s1"))

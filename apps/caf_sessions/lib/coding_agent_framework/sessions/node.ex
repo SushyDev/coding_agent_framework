@@ -10,7 +10,8 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   **A mark is stored before its act.** An act runs only when the node's store says it was begun
   (`node_acts`), so a node that starts again finds each act it may have made, and makes it again
-  under the same key. An outcome, the facts it makes due and what was told (`agents_told`) are one
+  under the same key. `Stream` is told to pass over an undelivered message only once its outcome is
+  stored (`model/tla/PassedOver.tla`). An outcome, the facts it makes due and what was told (`agents_told`) are one
   commit, the one `write:` runs its function in (`CodingAgentFramework.Link.Node.write/2`). The plan
   is made again inside that commit, so a write whose answer was lost tells nothing twice.
 
@@ -149,6 +150,13 @@ defmodule CodingAgentFramework.Sessions.Node do
   # A record that can't be read may be there: the reason then says that a process ran.
   defp replied(s, _agent, _n, {:ran, key}, {:unknown, {:record, _}}), do: put_in(s.ran[key], true)
   defp replied(s, agent, _n, {:ran, _key}, _reply), do: put_in(s.answers[agent], :later)
+  defp replied(s, _agent, _n, {:word, _uuid}, {:ok, :passed}), do: s
+
+  defp replied(s, agent, _n, {:word, uuid}, reply) do
+    Logger.warning("sessions: #{agent} waits, #{uuid} is not passed over: #{inspect(reply)}")
+    put_in(s.answers[agent], :later)
+  end
+
   defp replied(s, agent, n, job, reply), do: put_in(s.answers[agent], {n, job, reply})
 
   defp look_all(s) do
@@ -228,7 +236,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       store: s.store
     }
 
-    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, hold: at.hold}
+    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, hold: at.hold, owed?: false}
     p = p |> answer(s.answers[at.agent], at.orders, view) |> next(s, at.orders, view, key)
     open? = Enum.any?(p.acts, fn {_, act} -> act.state != :settled end)
     now = %{row: row, fold: fold, start: started(p.told, key), open?: open?}
@@ -243,7 +251,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       changed: Map.reject(Map.merge(p.acts, p.mark || %{}), fn {n, act} -> acts[n] == act end),
       told?: told_now != told,
       writes?: p.mark != nil or p.acts != acts or told_now != told,
-      open?: Enum.any?(at.orders, &(get_in(p.acts, [&1.n, :state]) != :settled))
+      open?: p.owed? or Enum.any?(at.orders, &(get_in(p.acts, [&1.n, :state]) != :settled))
     })
   end
 
@@ -276,6 +284,11 @@ defmodule CodingAgentFramework.Sessions.Node do
         {:settle, n, outcome, reason} ->
           order = Enum.find(orders, &(&1.n == n))
           p |> settle(order, outcome, reason, view) |> next(s, orders, view, key)
+
+        # It needs no mark: the rows say that it is owed until `Stream` took it. A plan that writes
+        # makes no act, so the outcome is stored by then.
+        {:word, uuid} ->
+          %{p | owed?: true, job: unless(p.hold, do: {nil, {:word, uuid}, nil})}
 
         {:act, _n, _job} when p.hold ->
           p
@@ -329,12 +342,23 @@ defmodule CodingAgentFramework.Sessions.Node do
         do: Map.put(p.told, "start", [key, Atom.to_string(outcome)]),
         else: p.told
 
+    told = unsure(told, Orders.uuid(order), outcome)
+
     %{
       p
       | acts: Map.put(p.acts, order.n, Map.put(act, :state, :settled)),
         facts: p.facts ++ [Facts.outcome(order, outcome, reason)],
         told: told
     }
+  end
+
+  # The messages that may still turn up, for the `late` fact.
+  defp unsure(told, nil, _outcome), do: told
+
+  defp unsure(told, uuid, outcome) do
+    before = told["unsure"] || []
+    now = List.delete(before, uuid) ++ if(outcome == :done, do: [], else: [uuid])
+    if now == before, do: told, else: Map.put(told, "unsure", now)
   end
 
   defp started(told, key) do
@@ -399,6 +423,9 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp make(s, _agent, session, {:take_back, uuid}, _act),
     do: Stream.take_back(s.stream, session, uuid)
+
+  defp make(s, _agent, session, {:word, uuid}, _act),
+    do: Stream.pass_over(s.stream, session, uuid)
 
   defp make(s, agent, _session, {:end, how}, _act) do
     how = if how == :now, do: :now, else: :end

@@ -248,8 +248,12 @@ defmodule CodingAgentFramework.Stream.Fold do
       else: fold
   end
 
-  def event(fold, %{"type" => "user", "isReplay" => true, "uuid" => uuid}),
-    do: settle(fold, :messages, uuid, :writing, :delivered)
+  # One that was passed over and turns up after all is delivered (`PassedOver.tla`, TurnsUp).
+  def event(fold, %{"type" => "user", "isReplay" => true, "uuid" => uuid}) do
+    fold
+    |> settle(:messages, uuid, :writing, :delivered)
+    |> settle(:messages, uuid, :passed, :delivered)
+  end
 
   # A tool's result in the turn's own thread: the turn goes on, so no request is being retried.
   def event(fold, %{"type" => "user"} = e) do
@@ -386,11 +390,18 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   defp own(fold, _uuid, _result), do: %{fold | problems: fold.problems + 1}
 
-  # The first result that names a message is its own; a later one never replaces it.
+  # The first result that names a message is its own; a later one never replaces it. One that
+  # names a message passed over says that it went in after all.
   defp keep(messages, uuid, result) do
     case messages do
-      %{^uuid => %{result: nil} = m} -> %{messages | uuid => %{m | result: result}}
-      _ -> messages
+      %{^uuid => %{state: :passed} = m} ->
+        %{messages | uuid => %{m | state: :delivered, result: result}}
+
+      %{^uuid => %{result: nil} = m} ->
+        %{messages | uuid => %{m | result: result}}
+
+      _ ->
+        messages
     end
   end
 
@@ -408,8 +419,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   Whether `line` may be marked now, and why not (`Mark`, `EndMarked`). A message needs no end
   marked, the turn ended (`idle`) and every other message delivered: one waiting for its replay
   refuses it as `:message_waiting`, one found undelivered as `{:undelivered, uuid}`, since that
-  one goes again first, under its own uuid. A uuid already used is refused unless its message
-  was found undelivered. An answer needs its request held. An end needs the turn ended and no
+  one goes again first, under its own uuid. One passed over (`pass_over/2`) refuses nothing. A
+  uuid already used is refused unless its message was found undelivered. An answer needs its request held. An end needs the turn ended and no
   message under way or found undelivered; behind `Sessions`' check of the report, this is
   defense in depth.
 
@@ -427,7 +438,8 @@ defmodule CodingAgentFramework.Stream.Fold do
       fold.ending ->
         {:refused, :ending}
 
-      Map.has_key?(fold.messages, uuid) and fold.messages[uuid].state != :undelivered ->
+      Map.has_key?(fold.messages, uuid) and
+          fold.messages[uuid].state not in [:undelivered, :passed] ->
         {:refused, :duplicate_uuid}
 
       not fold.idle ->
@@ -458,7 +470,9 @@ defmodule CodingAgentFramework.Stream.Fold do
   def check(_fold, _line), do: :ok
 
   defp others(fold, uuid) do
-    case Enum.find(fold.messages, fn {u, m} -> u != uuid and m.state != :delivered end) do
+    case Enum.find(fold.messages, fn {u, m} ->
+           u != uuid and m.state not in [:delivered, :passed]
+         end) do
       nil -> :ok
       {_, %{state: :writing}} -> {:refused, :message_waiting}
       {u, %{state: :undelivered}} -> {:refused, {:undelivered, u}}
@@ -515,6 +529,26 @@ defmodule CodingAgentFramework.Stream.Fold do
   def taken_back(fold, uuid) do
     settle(%{fold | lines: Map.delete(fold.lines, uuid)}, :messages, uuid, :writing, :undelivered)
   end
+
+  @doc """
+  Message `uuid`, found undelivered, is passed over (`PassedOver.tla`, Word): the others no longer
+  wait for it. It still reads undelivered, and may be marked again. Any other message stays as it
+  is, so the word given twice says the same.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0)
+      iex> fold = Fold.exit_seen(fold, fn _ -> false end) |> Fold.again() |> Fold.pass_over("u1")
+      iex> {Fold.check(fold, {:message, "u2", "x"}), Fold.outcome(fold, "u1")}
+      {:ok, :undelivered}
+      iex> {Fold.passed?(fold, "u1"), Fold.pass_over(fold, "u1") == fold}
+      {true, true}
+  """
+  @spec pass_over(t, String.t()) :: t
+  def pass_over(fold, uuid), do: settle(fold, :messages, uuid, :undelivered, :passed)
+
+  @doc "Whether message `uuid` was passed over, and nothing was read of it since."
+  @spec passed?(t, String.t()) :: boolean
+  def passed?(fold, uuid), do: match?(%{state: :passed}, fold.messages[uuid])
 
   @doc """
   `ExitSeen`: the delegate is gone and its log read to its end. Each message still writing is
@@ -622,6 +656,8 @@ defmodule CodingAgentFramework.Stream.Fold do
       nil -> :none
       %{state: :delivered, result: %{} = r} -> {:result, result(r)}
       %{state: :delivered, exited: true} -> :exited
+      # Whoever reads any other state as delivered would be wrong about this one.
+      %{state: :passed} -> :undelivered
       %{state: state} -> state
     end
   end

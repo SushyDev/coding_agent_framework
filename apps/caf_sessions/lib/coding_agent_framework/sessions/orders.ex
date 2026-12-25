@@ -12,6 +12,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
   once a claim took its line (`:handed`), so an end behind it does not wait for its turn. An end
   `now` passes the messages before it: each that did not go in is taken back or refused.
 
+  A message that has its outcome and still reads undelivered keeps every other one out of the
+  session. `Stream` is told to pass over it (`{:word, uuid}`) before anything else of the agent goes
+  on (`model/tla/PassedOver.tla`).
+
   An act is marked in the node's store before it is made: `state` is `:begun`, `:handed` or
   `:settled`, `boot` names the boot it began under, and `deadline` is wall-clock ms.
 
@@ -56,7 +60,11 @@ defmodule CodingAgentFramework.Sessions.Orders do
           | {:message, String.t(), String.t()}
           | {:take_back, String.t()}
           | {:end, :after_messages | :now}
-  @type step :: {:settle, pos_integer, outcome, term} | {:act, pos_integer, job} | :wait
+  @type step ::
+          {:settle, pos_integer, outcome, term}
+          | {:act, pos_integer, job}
+          | {:word, String.t()}
+          | :wait
 
   # What the instance may set in an agent's environment, each with its shape. No secret and no
   # path fits: a node has its own.
@@ -198,7 +206,34 @@ defmodule CodingAgentFramework.Sessions.Orders do
   @spec next([order], %{pos_integer => act}, view) :: step
   def next(orders, acts, view) do
     open = Enum.reject(orders, &(state(acts, &1) == :settled))
-    line(open, acts, view)
+    if uuid = owed(open, view.fold), do: {:word, uuid}, else: line(open, acts, view)
+  end
+
+  # The word that is owed (`Owed`): an undelivered message with no open order has its outcome, since
+  # an order goes only once its outcome is stored. So a node that starts again finds it here.
+  defp owed(_open, nil), do: nil
+
+  defp owed(open, fold) do
+    lost = for {uuid, %{state: :undelivered}} <- fold.messages, do: uuid
+    if lost != [], do: Enum.min(lost -- Enum.map(open, &uuid/1), fn -> nil end)
+  end
+
+  @doc """
+  The uuid of the message that an order carries, a start's first one too: nil for one with none.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> Orders.uuid(%{kind: "message", body: %{"uuid" => "u1", "text" => "hi"}})
+      "u1"
+      iex> Orders.uuid(%{kind: "end", body: %{"how" => "now"}})
+      nil
+  """
+  @spec uuid(order | map) :: String.t() | nil
+  def uuid(order) do
+    case read(order) do
+      {:ok, {:start, start}} -> start.first.uuid
+      {:ok, {:message, uuid, _}} -> uuid
+      _ -> nil
+    end
   end
 
   defp line([], _acts, _view), do: :wait
@@ -329,8 +364,6 @@ defmodule CodingAgentFramework.Sessions.Orders do
   end
 
   defp message_goes(:ok, job), do: {:act, job}
-  # Only that other message, sent again, would let this one in (F-891-unit-4e4, new-1).
-  defp message_goes({:refused, {:undelivered, _} = reason}, _job), do: {:refused, reason}
   defp message_goes({:refused, _}, _job), do: :wait
 
   # An end (`JudgedEnd`). A row that is free has no process and a dead socket.
@@ -362,11 +395,16 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   defp idle?(%{fold: fold}), do: fold != nil and fold.idle and not fold.gone
 
-  defp delivered?(view, uuid),
+  @doc "Whether the session of an agent's `fold`, or nil, took message `uuid`."
+  @spec delivered?(%{:fold => map | nil, optional(any) => any}, String.t()) :: boolean
+  def delivered?(view, uuid),
     do: marked?(view, uuid) and Fold.outcome(view.fold, uuid) not in [:writing, :undelivered]
 
+  # A mark that was passed over is of an earlier order, and that one has its outcome.
   defp marked?(%{fold: nil}, _uuid), do: false
-  defp marked?(%{fold: fold}, uuid), do: Fold.outcome(fold, uuid) != :none
+
+  defp marked?(%{fold: fold}, uuid),
+    do: Fold.outcome(fold, uuid) != :none and not Fold.passed?(fold, uuid)
 
   defp dark?(act, view), do: act != nil and act.boot != view.boot
   defp late?(act, view), do: view.now >= act.deadline

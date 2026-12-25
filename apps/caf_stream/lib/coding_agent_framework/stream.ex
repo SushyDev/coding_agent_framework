@@ -168,6 +168,20 @@ defmodule CodingAgentFramework.Stream do
     call(stream, {:take_back, session, uuid, deadline}, timeout: 3 * deadline)
   end
 
+  @doc """
+  Passes over message `uuid`, which reads undelivered, so that others go in though it never does
+  (`PassedOver.tla`). Only for a caller that stored what became of the message: a node, which sends
+  none again. `Mailbox` writes its own again instead.
+
+  Answers `{:ok, :passed}`, and the same when asked again. `{:refused, {:message, state}}` when the
+  message does not read undelivered, `{:refused, :no_message}` when it was never marked,
+  `{:refused, :not_followed}`, or `{:unknown, reason}`: ask again.
+
+      Stream.pass_over(stream, "6f1c…", "0b7e…")
+      #=> {:ok, :passed}
+  """
+  def pass_over(stream, session, uuid), do: call(stream, {:pass_over, session, uuid}, [])
+
   @doc "Interrupts the delegate's turn: `write(stream, session, :interrupt, opts)`."
   def interrupt(stream, session, opts \\ []), do: write(stream, session, :interrupt, opts)
 
@@ -356,6 +370,25 @@ defmodule CodingAgentFramework.Stream do
       nil -> {:reply, {:refused, :not_followed}, s}
       %{fold: %{messages: %{^uuid => m}}} -> take_back(s, session, uuid, m.state, deadline)
       _ -> {:reply, {:refused, :no_message}, s}
+    end
+  end
+
+  defp handle_request({:pass_over, session, uuid}, _from, s) do
+    case s.delegates[session] do
+      nil ->
+        {:reply, {:refused, :not_followed}, s}
+
+      %{fold: %{messages: %{^uuid => %{state: :undelivered}}}} ->
+        {:reply, {:ok, :passed}, save(s, session, &Fold.pass_over(&1, uuid))}
+
+      %{fold: %{messages: %{^uuid => %{state: :passed}}}} ->
+        {:reply, {:ok, :passed}, s}
+
+      %{fold: %{messages: %{^uuid => %{state: state}}}} ->
+        {:reply, {:refused, {:message, state}}, s}
+
+      _ ->
+        {:reply, {:refused, :no_message}, s}
     end
   end
 

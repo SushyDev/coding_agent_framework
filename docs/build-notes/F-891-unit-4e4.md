@@ -83,3 +83,5 @@ I built nothing. `next/3` refuses such a message with that reason, which is true
 Recommendation: a small unit before unit 7, model first. The node tells `Stream` that a message has its
 outcome, and `Fold.check/2` then passes over it. The transaction that settles the order is not `Stream`'s, so
 the word must be safe to say twice, and it is said again before each resume.
+
+Built in unit 4e7.
