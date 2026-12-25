@@ -126,18 +126,17 @@ defmodule CodingAgentFramework.Sessions.Worktree do
   def remote_env_args(project), do: env_args(project) ++ ["GIT_TERMINAL_PROMPT=0"]
 
   @doc """
-  git's arguments: `:list`, `{:status, path}`, `{:branch?, b}`, `:fetch`, `{:add, …}`,
-  `{:remove, path}`. `:fetch` moves the remote-tracking trunk only forward, and the add of a
-  new branch starts it there, with no upstream: the branch is the session's own.
+  git's arguments: `:list`, `{:status, path}`, `{:branch?, b}`, `:fetch`, `{:add, path, b}`,
+  `{:remove, path}`. `:fetch` moves the remote-tracking trunk only forward. The add makes the
+  directory and git's record of it, on a branch that is there, and writes no file: `Tree` does
+  that under its own bound (F-901).
 
       iex> alias CodingAgentFramework.Sessions.Worktree
       iex> p = %{repo: "/r", trunk: "main", remote: "origin"}
       iex> Worktree.git(p, :fetch)
       ["-C", "/r", "fetch", "--quiet", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main"]
-      iex> Worktree.git(p, {:add, "/w", "b", false}) |> Enum.take(-2)
-      ["/w", "refs/remotes/origin/main"]
-      iex> Worktree.git(%{p | remote: nil}, {:add, "/w", "b", false}) |> Enum.take(-2)
-      ["/w", "main"]
+      iex> Worktree.git(p, {:add, "/w", "b"})
+      ["-C", "/r", "worktree", "add", "--no-checkout", "--", "/w", "b"]
   """
   @spec git(project, term) :: [String.t()]
   def git(p, :list), do: ["-C", p.repo, "worktree", "list", "--porcelain", "-z"]
@@ -149,16 +148,14 @@ defmodule CodingAgentFramework.Sessions.Worktree do
   def git(p, {:branch?, b}),
     do: ["-C", p.repo, "show-ref", "--verify", "--quiet", "refs/heads/" <> b]
 
-  def git(p, {:add, path, b, true}), do: ["-C", p.repo, "worktree", "add", "--", path, b]
+  def git(p, {:add, path, b}),
+    do: ["-C", p.repo, "worktree", "add", "--no-checkout", "--", path, b]
 
   # No `+` in the refspec: a remote trunk that was rewritten refuses the fetch, never moves back.
   def git(%{remote: remote} = p, :fetch) when is_binary(remote) do
     refspec = "refs/heads/#{p.trunk}:refs/remotes/#{remote}/#{p.trunk}"
     ["-C", p.repo, "fetch", "--quiet", "--no-tags", remote, refspec]
   end
-
-  def git(p, {:add, path, b, false}),
-    do: ["-C", p.repo, "worktree", "add", "--no-track", "-b", b, "--", path, base(p)]
 
   def git(p, {:remove, path}), do: ["-C", p.repo, "worktree", "remove", "--", path]
 
@@ -414,8 +411,15 @@ defmodule CodingAgentFramework.Sessions.Worktree do
   def tidy({:branch, _}, _dirty, _used, _saved, false), do: {:keep, :dirty}
   def tidy(listed, _status, _used, _saved, _), do: {:keep, {:worktree, listed}}
 
-  defp base(%{remote: nil, trunk: trunk}), do: trunk
-  defp base(%{remote: remote, trunk: trunk}), do: "refs/remotes/#{remote}/#{trunk}"
+  @doc """
+  The ref a new branch starts from: the remote's trunk as fetched, or the local one.
+
+      iex> CodingAgentFramework.Sessions.Worktree.base(%{remote: "origin", trunk: "main"})
+      "refs/remotes/origin/main"
+  """
+  @spec base(map) :: String.t()
+  def base(%{remote: nil, trunk: trunk}), do: trunk
+  def base(%{remote: remote, trunk: trunk}), do: "refs/remotes/#{remote}/#{trunk}"
 
   defp command?([program | args]), do: absolute?(program) and Enum.all?(args, &is_binary/1)
   defp command?(_), do: false

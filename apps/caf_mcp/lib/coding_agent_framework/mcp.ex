@@ -28,7 +28,8 @@ defmodule CodingAgentFramework.MCP do
     start that does not say `wait: true` answers at once (F-708, `MCP.Later`) once its row
     claims the name, `%{delegate: name, act: id, call: call, outcome: :message}` (`id` the
     row's), and the answer above comes later as the call's one message, unknown
-    `{:timeout, 300000}` at the start's bound; a refusal before the row is the answer itself.
+    `{:timeout, ms}` at the start's bound (`Delegates.start_wait/1`); a
+    refusal before the row is the answer itself.
     `wait: true`, and the operator's start, answer the outcome as before. With
     `wait: false`, the default for an agent (it keeps working), a start whose lease is queued
     answers `%{delegate: name, queued: position}` at once, and its outcome comes later as a
@@ -380,7 +381,7 @@ defmodule CodingAgentFramework.MCP do
   # The default cap on a call's timeout: a wait the caller forgot still ends within a day.
   @day 86_400_000
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
-  # The most a delegate's start may take of a `run_delegate`'s timeout: `Delegates`' own default.
+  # A main session's start: it has no worktree.
   @start_wait 300_000
   @options %{type: "object", description: "the delegate's own launch options (ClaudeCLI.Options)"}
   # `Delegates` checks the level against `ClaudeCLI.efforts/0`; this part, which does not use
@@ -1616,13 +1617,14 @@ defmodule CodingAgentFramework.MCP do
   # reaches, and one that says `wait: true` answer the outcome, as before.
   defp act(ctx, caller, _id, "start_delegate", args) do
     with {:ok, wait} <- lease_wait(ctx, caller, args),
-         {:ok, start} <- start_args(ctx, args, caller) do
+         {:ok, start} <- start_args(ctx, args, caller),
+         bound when is_integer(bound) <- start_wait(ctx) do
       if wait or caller == Grants.operator(ctx.grants) do
-        started(start_delegate(ctx, caller, start, @start_wait, wait))
+        started(start_delegate(ctx, caller, start, bound, wait))
       else
         claimed = fn early -> &early.(%{delegate: &2, act: &1}) end
-        work = &started(start_delegate(ctx, caller, start, @start_wait, false, claimed.(&1)))
-        {:later, work, @start_wait + ctx.step}
+        work = &started(start_delegate(ctx, caller, start, bound, false, claimed.(&1)))
+        {:later, work, bound + ctx.step}
       end
     end
   end
@@ -1635,8 +1637,9 @@ defmodule CodingAgentFramework.MCP do
 
     with true <- t < under or {:refused, {:timeout, {:under, under}}},
          {:ok, [parent | _] = start} <- start_args(ctx, args, caller),
+         bound when is_integer(bound) <- start_wait(ctx),
          {:ok, %{name: name} = started} <-
-           start_delegate(ctx, caller, start, min(t, @start_wait), true) do
+           start_delegate(ctx, caller, start, min(t, bound), true) do
       case started do
         # A reset hours away outlasts any await (F-203, from F-196's new-3): the start's answer
         # is the tool's, and the report comes later as a message, as for `start_delegate`.
@@ -3243,6 +3246,9 @@ defmodule CodingAgentFramework.MCP do
     with :ok <- Grants.may_start_delegate?(ctx.grants, caller, parent),
          do: mod.start_delegate(server, parent, project, branch, model, brief, opts)
   end
+
+  # The longest a delegate's start may take, as `Delegates` counts it (F-901).
+  defp start_wait(%{delegates: {mod, server}}), do: mod.start_wait(server)
 
   # A start's answer, as the tool gives it: the delegate's name and how it was answered.
   defp started({:ok, %{name: name} = started}),

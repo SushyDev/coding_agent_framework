@@ -5,6 +5,7 @@ defmodule CodingAgentFramework.Sessions.WorktreeTest do
   alias CodingAgentFramework.Sessions.Worktree
 
   doctest Worktree
+  doctest CodingAgentFramework.Sessions.Tree
 
   test "a branch name is never read as an option or a revision" do
     for bad <- ["-b", "a..b", "a//b", "a/", ".a", "a.lock", "a b", "a~1", "a^", "a:b", ""],

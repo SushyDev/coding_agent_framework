@@ -1849,7 +1849,7 @@ defmodule CodingAgentFramework.Mains do
     tell_starts(s)
   end
 
-  defp deadline(s), do: s.clock.() + @call + @slack
+  defp deadline(s), do: s.clock.() + Sessions.start_wait(@call, nil) + @slack
 
   # One wake at a start's deadline, when a cut call may be settled; not a poll.
   defp wake(s, row),

@@ -697,6 +697,18 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Delegate.tla's StartAsked, CallerLate, Called past the deadline and CallAnswered (F-166):
   # RefusedHoldsNothing against a request that waited in Sessions' mailbox.
+  test "a start's caller and its row wait at least as long as Sessions may take (F-901)", ctx do
+    :ok = :sys.suspend(ctx.sessions)
+    held = Task.async(fn -> start(ctx, "app", "unit/one") end)
+    assert {:ok, _} = await(fn -> queued(ctx.sessions) end)
+    [%{deadline: deadline}] = Table.latest(ctx.dtable, "test")
+    wait = Delegates.start_wait(ctx.delegates)
+    assert deadline == Agent.get(ctx.clock, & &1) + wait
+    assert wait > Sessions.start_wait(30_000, %{project: %{setup_timeout: 1}})
+    :ok = :sys.resume(ctx.sessions)
+    assert {:ok, _} = Task.await(held, 30_000)
+  end
+
   test "a start Sessions takes past its caller's deadline is refused and makes nothing", ctx do
     :ok = :sys.suspend(ctx.sessions)
     late = Task.async(fn -> start(ctx, "app", "unit/one") end)

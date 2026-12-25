@@ -211,7 +211,7 @@ defmodule CodingAgentFramework.Delegates do
   alias CodingAgentFramework.Delegates.{Table, Turn, Work}
   alias CodingAgentFramework.Sessions.{Agents, StartCheck}
 
-  # Sessions' own timeout for a start or a resume; its git bounds and slack come on top.
+  # Sessions' own timeout for a start or a resume; `Sessions.start_wait/2` adds the rest.
   @call 30_000
   # A stop's fixes: a parent's, the operator's forced one, a parent's with no report (F-688).
   @ends [:end, {:end, :force}, {:end, :unreported}]
@@ -446,8 +446,18 @@ defmodule CodingAgentFramework.Delegates do
     keep = Keyword.get(opts, :keep, false)
     claimed = Keyword.get(opts, :claimed, fn _id, _name -> :ok end)
     own = {Keyword.get(opts, :options), meta, wait, Keyword.get(opts, :effort), keep, claimed}
-    call(delegates, {:start, parent, project, branch, model, brief, own, how}, opts, 300_000)
+    request = {:start, parent, project, branch, model, brief, own, how}
+    call(delegates, request, opts, fn -> start_wait(delegates) end)
   end
+
+  @doc """
+  The longest one start or resume of a delegate may take once `Sessions` is called, in ms: that
+  of the project with the longest setup (`Sessions.start_wait/2`), and this process's own slack.
+  The default bound of `start_delegate/7` and `go_on/5` (F-901).
+  A wait for a lease is the caller's own.
+  """
+  @spec start_wait(GenServer.server()) :: pos_integer | {:refused, term} | {:unknown, term}
+  def start_wait(delegates), do: call(delegates, :start_wait, [], @call)
 
   @doc """
   The state of `parent`'s delegate `name` that a fix claims (`Team.tla`'s `epoch`): the row's
@@ -741,7 +751,9 @@ defmodule CodingAgentFramework.Delegates do
   """
   def go_on(delegates, name, text, key, opts \\ []),
     do:
-      call(delegates, {:go_on, name, text, key, Keyword.get(opts, :resume, true)}, opts, 300_000)
+      call(delegates, {:go_on, name, text, key, Keyword.get(opts, :resume, true)}, opts, fn ->
+        start_wait(delegates)
+      end)
 
   @doc """
   Answers the `limit` prompt of start row `id`, which waits at a usage limit (F-196;
@@ -785,9 +797,13 @@ defmodule CodingAgentFramework.Delegates do
   # (the MCP is served from the framework's node). Not `clock:`, which a test moves.
   defp now, do: System.monotonic_time(:millisecond)
 
+  defp call(delegates, request, opts, default) when is_function(default) do
+    with timeout when is_integer(timeout) <- opts[:timeout] || default.(),
+         do: call(delegates, request, opts, timeout)
+  end
+
   defp call(delegates, request, opts, default) do
-    timeout = Keyword.get(opts, :timeout, default)
-    GenServer.call(delegates, request, timeout)
+    GenServer.call(delegates, request, Keyword.get(opts, :timeout, default))
   catch
     :exit, {:noproc, _} -> {:refused, :no_delegates}
     :exit, {:timeout, _} -> {:unknown, {:timeout, Keyword.get(opts, :timeout, default)}}
@@ -1312,6 +1328,11 @@ defmodule CodingAgentFramework.Delegates do
       end
 
     {:reply, reply, s}
+  end
+
+  defp handle_request(:start_wait, _from, s) do
+    waits = for {_, p} <- s.projects, do: Sessions.start_wait(@call, %{project: p})
+    {:reply, Enum.max(waits, fn -> @call end) + @slack, s}
   end
 
   defp handle_request({:waiting, name}, _from, s) do
@@ -2174,6 +2195,10 @@ defmodule CodingAgentFramework.Delegates do
 
       {:"$gen_call", from, {:start, _, _, _, _, _, _, _} = request} ->
         serve_fixes(serve(request, from, s))
+
+      # F-901: a start asks this first, so it is served as the start is.
+      {:"$gen_call", from, :start_wait} ->
+        serve_fixes(serve(:start_wait, from, s))
 
       {ref, _answer} = message when is_reference(ref) and is_map_key(pending, ref) ->
         serve_answer(message, s)
@@ -5317,8 +5342,8 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # A call's wall-clock deadline: Sessions' own timeout, the setup's and Sessions' slack.
-  defp deadline(s, p), do: s.clock.() + @call + p.setup_timeout + @slack
+  # A call's wall-clock deadline: the longest `Sessions` may take to answer it, and a slack.
+  defp deadline(s, p), do: s.clock.() + Sessions.start_wait(@call, %{project: p}) + @slack
 
   defp write(s, row, fields) do
     named(:store_write, fn -> Table.update(s.db, row.id, fields) end)

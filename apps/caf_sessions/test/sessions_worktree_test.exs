@@ -128,16 +128,17 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     assert %{worktree: "reused; not trusted: " <> _, resume: "earlier-2"} = row(ctx, "w2")
   end
 
-  test "OnlyInTrees: an add at a taken path leaves its branch, which is not the tree", ctx do
+  test "Read: a start at a taken path makes nothing, an empty directory there too", ctx do
     path = Path.join(ctx.root, "w3")
     File.mkdir_p!(path)
+    assert {:refused, {:worktree, {:taken, ^path}}} = start(ctx, "w3", "unit/three")
     File.write!(Path.join(path, "someone's"), "")
+    assert {:refused, {:worktree, {:taken, ^path}}} = start(ctx, "w3", "unit/three")
 
-    assert {:refused, {:worktree, {:add, {:git, :add, 128, _}}}} = start(ctx, "w3", "unit/three")
-    assert {_, 0} = git(ctx, ["-C", ctx.repo, "show-ref", "--verify", "refs/heads/unit/three"])
+    assert {_, 128} = git(ctx, ["-C", ctx.repo, "show-ref", "--verify", "refs/heads/unit/three"])
+    assert File.ls!(path) == ["someone's"]
     assert %{status: "refused"} = row(ctx, "w3")
 
-    # Once the path is free, the branch left behind is checked out, without -b.
     File.rm_rf!(path)
     assert {:ok, _} = start(ctx, "w3", "unit/three")
     assert %{worktree: "added; not trusted: " <> _} = row(ctx, "w3")
@@ -191,7 +192,9 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     # The reaper ended each setup with the task that ran it.
     for pid <- pids, do: assert({:ok, :gone} = await(fn -> gone(pid) end))
 
-    Agent.update(ctx.clock, &(&1 + 600_000))
+    # Past the cut rows' deadline.
+    past = Sessions.start_wait(30_000, tree_launch(ctx, "unit/seven")[:worktree])
+    Agent.update(ctx.clock, &(&1 + past))
     start_supervised!(Supervisor.child_spec({Sessions, ctx.opts}, id: :again))
     # F-640: a cut start's tree may be a resume's, which its main still needs.
     assert {:ok, %{worktree: "kept"}} = row_when(ctx, "w7", &(&1.status == "refused"))

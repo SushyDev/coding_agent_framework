@@ -5366,19 +5366,45 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - A path is held by an agent when a row that has not ended has it as its `cwd`. A start whose
   path another row holds is refused before its row is written.
 - "On the branch" is read from `git worktree list --porcelain` of the checkout: the path with
-  `branch refs/heads/<branch>`. Never from whether the branch exists: an add that fails leaves
-  its branch behind. "Clean" is `git status --porcelain --untracked-files=all` listing nothing:
+  `branch refs/heads/<branch>`. Never from whether the branch exists. "Clean" is `git status --porcelain --untracked-files=all` listing nothing:
   no change to a tracked file and no untracked file that is not ignored. Ignored files, such as
   the build state the setup made, do not count, and `git worktree remove` deletes them.
-- A free path is added with `git worktree add <path> <branch>` when the branch exists, as it
+- A free path is added on the branch when it exists, as it
   is, with no fetch. When it does not, the start first fetches the trunk from the remote
   (`git fetch <remote> refs/heads/<trunk>:refs/remotes/<remote>/<trunk>`, only forward) and
-  adds `--no-track -b <branch> <path> refs/remotes/<remote>/<trunk>`. **A new branch starts
+  makes the branch at `refs/remotes/<remote>/<trunk>`, with no upstream. **A new branch starts
   from the remote trunk as fetched at its start, never from the local trunk branch** (F-510,
   `Start.tla`'s BaseFresh): changes land on the remote and the checkout runs detached, so
   nothing moves the local branch. A fetch that fails refuses the start
   `{:git, :fetch, status, output}`, one past its bound is `unknown`, and neither falls back to
-  the local trunk. A path that holds anything else is refused.
+  the local trunk. A path that holds anything else, an empty directory too, is refused
+  `{:worktree, {:taken, path}}` with nothing made.
+- **The add is made in steps, and is taken back whole** (F-901, `StartTree.tla`,
+  `Sessions.Tree`). A mark, the ref `refs/caf/adds/<name>-<hash>/made|found/<branch>`, is written
+  in one transaction with the new branch, and says whether this start made it. Then come
+  `git worktree add --no-checkout`, `git reset --hard` in the tree, and the repository's
+  `post-checkout` hook, with the arguments git gives it after an add. A hook that fails refuses
+  nothing. The mark goes last, before the setup, so a marked tree holds no one's work.
+- The checkout has 300 s of its own; every other git command has 10 s and the fetch 60 s. A
+  checkout of 20,000 files took 60 s with four at once, at nice 19 on a host at 13 times its
+  cores' load. So a start's worktree takes at most 577 s before its setup (`Tree.bound/1`).
+- An add that fails or passes its bound is taken back before the start answers. First git's whole
+  process group is gone. Then the directory is renamed to `<home>/worktrees/.taking-back/`, only
+  when its `.git` file is this checkout's, for this path and branch. Then git's record of the path
+  goes, and last, in one transaction, the mark and the branch, if this start made it and it still
+  stands on its commit. The answer is `{:worktree, {:add, why}}`, or
+  `{:worktree, {:add, why, left: […]}}` naming what stays, with the mark. Never
+  `git worktree prune`, which drops other trees' records.
+- The rename is there because git deletes a tree file by file. A removal that is cut leaves a
+  directory without its `.git` file, which git refuses to remove again. The renamed files are
+  deleted in a turn of the sweeps, which no answer waits for. A deletion that fails is logged,
+  and the next start or sweep goes on with it.
+- A start or resume that finds a mark, left by a restart or by a taking back that failed, takes
+  that tree back first and then reads again. What it cannot take back refuses it
+  `{:worktree, {:half_made, left: […]}}`.
+- Whoever waits on a start counts from one function, `Sessions.start_wait/2`: `Sessions.start/5`
+  itself, the row's deadline in `Delegates` and in `Mains`, and `Delegates.start_wait/1`, which
+  `Delegates.start_delegate/7`, `go_on/5` and MCP's `start_delegate` and `run_delegate` wait by.
 - Every start runs the setup, in a reused worktree too, so a project's setup must be safe to run
   again: a setup that failed or passed its deadline leaves the worktree as it is, and the start
   answers `refused{setup, …}`; the next start of the name reuses it when clean and runs the
@@ -9612,8 +9638,9 @@ reads no credential and calls no API.
 - Never kill by pattern. Kill only processes you started, by pid.
 - `git stash` is shared by every worktree of a repository, so delegates never use it.
 - `git worktree add -b` at a taken path fails but leaves the new branch behind.
-- A repository's hook can make `git worktree add` exit non-zero with the worktree added: read
-  the worktree list for what an add did, never its exit status or the branch's existence.
+- A repository's hook can make `git worktree add` exit non-zero with the worktree added, and a
+  killed add leaves a directory, a record or a branch. Mark an add, and take it back by its mark.
+- `git worktree remove` that is cut leaves a directory git refuses to remove again.
 
 **Parts**
 - Build a mechanism once and give it a home before its second use. A shared SQLite helper
