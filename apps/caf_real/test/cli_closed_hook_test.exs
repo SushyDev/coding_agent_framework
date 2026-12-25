@@ -141,8 +141,9 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
           no_session: said =~ "No conversation found"
         }
 
-        # A process cut before it wrote a line leaves no session, and that is a reading too.
-        assert new.lines != [] or (cut.lines == [] and summary.no_session),
+        # Cut before the call's line, the transcript may hold no conversation, though it has other
+        # lines: nothing to resume, and that is a reading too.
+        assert new.lines != [] or (name == "cut-at-once" and summary.no_session),
                "#{name}: the resume wrote no line:\n#{said}"
 
         keep!(ctx, name, id, summary, seen)
