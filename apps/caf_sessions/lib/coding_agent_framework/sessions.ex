@@ -220,8 +220,8 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.{ClaudeCLI, Holder, Programs, Registry, Shell, Stream, Tmux}
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI.Options, Inlet, Intake, Store}
   alias CodingAgentFramework.Transcripts
-  alias CodingAgentFramework.Sessions.{Agents, Compaction, Dialog, Limit, Memory, Menu, StartCheck}
-  alias CodingAgentFramework.Sessions.{Table, Turn, Worktree}
+  alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Memory, Menu, StartCheck, Table}
+  alias CodingAgentFramework.Sessions.{Compaction, Turn, Worktree}
 
   @timeout 30_000
   # Each git command of a worktree, and the checks and the add before a setup: three lists or
