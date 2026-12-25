@@ -22,6 +22,7 @@ defmodule CafAccounts.MixProject do
     [
       {:caf_intake, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
+      {:caf_store, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end
