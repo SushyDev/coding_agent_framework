@@ -174,8 +174,9 @@ defmodule CodingAgentFramework.StoreTest do
   # slack covers the last try's own run and the scheduler on a loaded host: 100 ms failed at
   # 2,168 ms with three gate runs and a live end-to-end run on one machine (F-224). Neither is
   # `Store`'s to keep, and the slack grows with the load as they do: 552 ms failed at load 120
-  # on 12 cores (F-701). What `Store` keeps is `short_sleeps/1`'s.
-  @slack 500
+  # on 12 cores (F-701). The load is read once, at the suite's start: 1,043 ms failed when it rose
+  # from 15 to 118 on 15 cores in the suite (F-889). What `Store` keeps is `short_sleeps/1`'s.
+  @slack 1_500
 
   # Holds `path`'s write lock from a second connection while `write` runs, and answers what
   # `write` answered or raised and how long it took, in ms by the monotonic clock.
