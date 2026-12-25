@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.WaitFasterTest do
       "host_c" => [24 * @min, 24 * @min, 47 * @min]
     }
 
-    world = %{now: @t0, ended: MapSet.new(), vetoes: %{}, history: history}
+    world = %{now: @t0, ended: MapSet.new(), vetoes: %{}, history: history, unread: 0}
     {:ok, world} = Agent.start_link(fn -> world end)
     state = fn key -> if key in Agent.get(world, & &1.ended), do: :ended, else: :live end
 
@@ -35,7 +35,7 @@ defmodule CodingAgentFramework.WaitFasterTest do
       pool: [
         hosts: ["host_a", "host_b", "host_c"],
         beats: fn -> Agent.get(world, &beats/1) end,
-        history: fn "suite" -> Agent.get(world, &rows/1) end,
+        history: fn "suite" -> Agent.get_and_update(world, &read/1) end,
         lost: @hour,
         runs: %{"host_a" => 1, "host_b" => 1}
       ],
@@ -62,6 +62,10 @@ defmodule CodingAgentFramework.WaitFasterTest do
       }
     end
   end
+
+  # The next `unread` reads find no rows yet, as before a job's end wrote them.
+  defp read(%{unread: 0} = w), do: {rows(w), w}
+  defp read(w), do: {[], %{w | unread: w.unread - 1}}
 
   defp rows(w), do: for({host, ds} <- w.history, d <- ds, do: %{host: host, duration: d})
 
@@ -232,5 +236,51 @@ defmodule CodingAgentFramework.WaitFasterTest do
     assert {:queued, _} = Scheduler.request(s, run("r2"))
     set(ctx, now: @t0 + 50)
     assert_receive {:lease, "r2", {:ok, %{host: "host_c"}}}, scaled(5_000)
+  end
+
+  test "a timer decides again when the history came between the pass and the grant", ctx do
+    set(ctx, vetoes: veto(["host_b"]))
+    history(ctx, %{"host_a" => [50], "host_c" => [@min]})
+    s = start(ctx.opts)
+    assert {:ok, _} = Scheduler.request(s, run("r1"))
+
+    # The pass reads no history and picks host_c. The grant reads it, and gives none.
+    set(ctx, unread: 1)
+    assert {:queued, _} = Scheduler.request(s, run("r2"))
+    set(ctx, now: @t0 + 50)
+    assert_receive {:lease, "r2", {:ok, %{host: "host_c"}}}, scaled(5_000)
+  end
+
+  test "a landing's part queued behind full hosts still waits when the slow one frees", ctx do
+    # A real case. host_a's median is 2 minutes, and one past run took 5.
+    history(ctx, %{"host_a" => [2 * @min, 2 * @min, 5 * @min]})
+    s = start(put_in(ctx.opts, [:pool, :runs, "host_c"], 1))
+    on = &run(&1, %{class: :landing, needs: %{host: &2}})
+
+    for {id, host} <- [{"a", "host_a"}, {"b", "host_b"}, {"c", "host_c"}],
+        do: assert({:ok, %{host: ^host}} = Scheduler.request(s, on.(id, host)))
+
+    assert {:queued, _} = Scheduler.request(s, on.("other", "host_a"))
+    assert {:queued, %{members: members}} = Scheduler.request(s, run("part", %{class: :landing}))
+    assert {"host_c", :full} in members
+
+    # 7.5 minutes after the ask host_c frees, 1 min 46 s after host_a took the other part.
+    free = @t0 + 450_000
+    set(ctx, now: free - 106_000)
+    ended(ctx, s, "a")
+    assert_receive {:lease, "other", {:ok, %{host: "host_a"}}}, scaled(5_000)
+    set(ctx, now: free)
+    ended(ctx, s, "c")
+    due = free + 14_000
+    assert %{"part" => %{"host_c" => {:slower, "host_a", ^due}}} = whys(s)
+
+    # The other part outlasts the median: it is expected at 5 minutes, and ends before.
+    set(ctx, now: free + 2 * @min)
+    cue(s)
+    due = free - 106_000 + 5 * @min
+    assert %{"part" => %{"host_c" => {:slower, "host_a", ^due}}} = whys(s)
+    set(ctx, now: free + 3 * @min)
+    ended(ctx, s, "other")
+    assert_receive {:lease, "part", {:ok, %{host: "host_a"}}}, scaled(5_000)
   end
 end
