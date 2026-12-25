@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Tracker.Fold do
   `:unread` or read and when, and its rows by id. `read/4` takes what a source answered for a
   cue; `view/2` builds what views show. Nothing here raises on a row's shape: a row that is not
   a map, a nil timestamp, a column of the wrong type or a missing one all fold, and the problem
-  is named on that row's entry alone.
+  is named on that row's entry alone. `view_of/4` builds the view of only some rows' agents.
 
       iex> alias CodingAgentFramework.Tracker.Fold
       iex> fold = Fold.new() |> Fold.source("registry:h:a", {"h", "a"}, :sessions)
@@ -19,7 +19,11 @@ defmodule CodingAgentFramework.Tracker.Fold do
       {7, :live, [:not_a_map]}
   """
 
-  defstruct sources: %{}, rows: %{}
+  alias CodingAgentFramework.Tracker.Join
+
+  # `index` holds, per topic, the ids of its rows by `Join`'s keys. Only `read/4` writes rows, and
+  # it writes the index in the same step.
+  defstruct sources: %{}, rows: %{}, index: %{}
 
   @type topic :: String.t()
   @type scope :: {String.t(), String.t()}
@@ -56,7 +60,8 @@ defmodule CodingAgentFramework.Tracker.Fold do
     %{
       fold
       | sources: Map.put_new(fold.sources, topic, entry),
-        rows: Map.put_new(fold.rows, topic, %{})
+        rows: Map.put_new(fold.rows, topic, %{}),
+        index: Map.put_new(fold.index, topic, %{})
     }
   end
 
@@ -202,8 +207,8 @@ defmodule CodingAgentFramework.Tracker.Fold do
     old = fold.rows[topic]
     new = if rows, do: merge(old, ids, rows), else: old
 
-    changed =
-      for id <- touched(old, new, ids, rows), old[id] != new[id], do: {topic, id}
+    touched = touched(old, new, ids, rows)
+    changed = for id <- touched, old[id] != new[id], do: {topic, id}
 
     changed =
       if seen(source) == seen(new_source),
@@ -213,8 +218,29 @@ defmodule CodingAgentFramework.Tracker.Fold do
     {%{
        fold
        | sources: Map.put(fold.sources, topic, new_source),
-         rows: Map.put(fold.rows, topic, new)
+         rows: Map.put(fold.rows, topic, new),
+         index: Map.put(fold.index, topic, index(fold.index[topic], source, touched, old, new))
      }, changed}
+  end
+
+  # Moves each touched id from its old row's keys to its new row's. Most writes change no key.
+  defp index(index, source, touched, old, new) do
+    for id <- touched, old[id] !== new[id], reduce: index do
+      index ->
+        was = Join.keys(source.kind, source.scope, old[id])
+        now = Join.keys(source.kind, source.scope, new[id])
+        index = Enum.reduce(was -- now, index, &unlist(&2, &1, id))
+
+        Enum.reduce(now -- was, index, fn key, index ->
+          Map.update(index, key, %{id => true}, &Map.put(&1, id, true))
+        end)
+    end
+  end
+
+  # A key with no id left goes, so the index holds only the keys of the rows there are.
+  defp unlist(index, key, id) do
+    ids = Map.delete(index[key], id)
+    if ids == %{}, do: Map.delete(index, key), else: Map.put(index, key, ids)
   end
 
   # What a change of a source is told by. A load that found no table changed nothing.
@@ -268,7 +294,10 @@ defmodule CodingAgentFramework.Tracker.Fold do
       [:age, :sources]
   """
   @spec view(t, integer, :all | [atom]) :: %{scope => map}
-  def view(fold, now, kinds \\ :all) do
+  def view(fold, now, kinds \\ :all), do: build(fold, now, kinds, &fold.rows[&1])
+
+  # The view of the rows `rows_of` answers for each topic, as `{id, row}` pairs.
+  defp build(fold, now, kinds, rows_of) do
     Enum.reduce(fold.sources, %{}, fn {topic, source}, acc ->
       shown = %{
         status: source.status,
@@ -281,7 +310,7 @@ defmodule CodingAgentFramework.Tracker.Fold do
       # A kind not asked for is not built: its rows stay in the fold (F-299).
       rows =
         if kinds == :all or source.kind in kinds,
-          do: [{source.kind, entries(fold, topic, source.kind)}],
+          do: [{source.kind, entries(rows_of.(topic), topic, source.kind)}],
           else: []
 
       Map.update(acc, source.scope, part(kinds, rows, topic, shown), fn part ->
@@ -294,8 +323,99 @@ defmodule CodingAgentFramework.Tracker.Fold do
     |> Map.new(fn {scope, part} -> {scope, sorted(part)} end)
   end
 
-  defp entries(fold, topic, kind),
-    do: Enum.map(fold.rows[topic], fn {id, row} -> entry(kind, {topic, id}, row) end)
+  defp entries(rows, topic, kind),
+    do: Enum.map(rows, fn {id, row} -> entry(kind, {topic, id}, row) end)
+
+  @doc """
+  The kinds that must be read before `view_of/4` can answer for the rows `named`: the asked
+  `kinds`, and with a row named, the agents and the named topics' own kinds, since a row of a
+  source not yet read would look missing. Refuses topics no source has, by name.
+
+      iex> alias CodingAgentFramework.Tracker.Fold
+      iex> fold = Fold.source(Fold.new(), "t:h", {"h", "a"}, :stream)
+      iex> Fold.needs(fold, [:events], [{"t:h", 1}])
+      {:ok, [:events, :agents, :stream]}
+      iex> Fold.needs(fold, [:events], [{"x:h", 1}])
+      {:refused, {:unknown_topics, ["x:h"]}}
+  """
+  @spec needs(t, :all | [atom], [{topic, term}]) ::
+          {:ok, :all | [atom]} | {:refused, {:unknown_topics, [topic]}}
+  def needs(fold, kinds, named) do
+    topics = named |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+    case Enum.reject(topics, &is_map_key(fold.sources, &1)) do
+      [] when kinds == :all or topics == [] -> {:ok, kinds}
+      [] -> {:ok, Enum.uniq(kinds ++ [:agents | Enum.map(topics, &fold.sources[&1].kind)])}
+      unknown -> {:refused, {:unknown_topics, Enum.sort(unknown)}}
+    end
+  end
+
+  @doc """
+  The view (`view/3`) of only the agents the rows `named` belong to, by `Tracker.Join`'s rule:
+  those agents' own rows, and every row of the asked kinds that belongs to one of them. `sources`
+  and `age` are every source's still. `missing` lists the named ids with no row in the fold.
+  `joined` gives each other named row the agent rows it belongs to now, `[]` for none.
+  Every named topic must be a source's (`needs/3`). The rows are found by the fold's index, so
+  the work grows with the rows answered.
+
+      iex> alias CodingAgentFramework.Tracker.Fold
+      iex> fold = Fold.new()
+      ...>   |> Fold.source("sessions:h", {"h", "agents"}, :agents)
+      ...>   |> Fold.source("stream:h", {"h", "stream"}, :stream)
+      iex> agents = for i <- 1..3, do: %{id: i, host: "h", name: "a\#{i}", session_id: "s\#{i}"}
+      iex> {fold, _} = Fold.read(fold, "sessions:h", :all, {:ok, %{read_at: 1, rows: agents}})
+      iex> streams = [%{id: 7, session: "s2"}, %{id: 8, session: "old"}]
+      iex> {fold, _} = Fold.read(fold, "stream:h", :all, {:ok, %{read_at: 1, rows: streams}})
+      iex> named = [{"stream:h", 7}, {"stream:h", 8}, {"stream:h", 9}]
+      iex> answer = Fold.view_of(fold, 1, :all, named)
+      iex> for %{row: row} <- answer.view[{"h", "agents"}].agents, do: row.name
+      ["a2"]
+      iex> {answer.missing, answer.joined}
+      {[{"stream:h", 9}], %{{"stream:h", 7} => [{"sessions:h", 2}], {"stream:h", 8} => []}}
+  """
+  @spec view_of(t, integer, :all | [atom], [{topic, term}]) ::
+          %{
+            view: %{scope => map},
+            missing: [{topic, term}],
+            joined: %{{topic, term} => [{topic, term}]}
+          }
+  def view_of(fold, now, kinds, named) do
+    {held, missing} =
+      named |> Enum.uniq() |> Enum.split_with(fn {t, id} -> is_map_key(fold.rows[t], id) end)
+
+    sources = for {topic, %{kind: :agents}} <- fold.sources, do: topic
+    joined = Map.new(held, &{&1, owners(fold, sources, &1)})
+    agents = joined |> Map.values() |> Enum.concat() |> Enum.uniq()
+    keys = agents |> Enum.flat_map(&keys(fold, &1)) |> Enum.uniq()
+    own = Enum.group_by(agents, &elem(&1, 0), &elem(&1, 1))
+
+    rows_of = fn topic ->
+      ids = if topic in sources, do: Map.get(own, topic, []), else: ids(fold, topic, keys)
+      Enum.map(ids, &{&1, fold.rows[topic][&1]})
+    end
+
+    %{view: build(fold, now, kinds, rows_of), missing: missing, joined: joined}
+  end
+
+  # The agent rows a held row belongs to: an agent's row to itself alone.
+  defp owners(fold, sources, {topic, _id} = row) do
+    if topic in sources do
+      [row]
+    else
+      keys = keys(fold, row)
+      for agents <- sources, id <- ids(fold, agents, keys), uniq: true, do: {agents, id}
+    end
+  end
+
+  defp keys(fold, {topic, id}) do
+    source = fold.sources[topic]
+    Join.keys(source.kind, source.scope, fold.rows[topic][id])
+  end
+
+  defp ids(fold, topic, keys) do
+    index = fold.index[topic]
+    for key <- keys, {id, _} <- Map.get(index, key, %{}), uniq: true, do: id
+  end
 
   defp sorted(%{sessions: s} = part), do: %{part | sessions: sort(s)}
   defp sorted(part), do: part

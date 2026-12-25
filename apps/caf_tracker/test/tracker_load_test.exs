@@ -118,6 +118,44 @@ defmodule CodingAgentFramework.TrackerLoadTest do
     refute_received {:notify, %{topic: "tracker:loaded"}}
   end
 
+  test "a view of rows waits on the agents and the named topic, whatever its parts (F-886)" do
+    agents = table([%{row(1, "running") | session_id: "s1"}])
+    streams = table([%{id: 7, session: "s1"}])
+    leases = table([%{id: 1}], false)
+
+    t =
+      start([
+        {"sessions:h", :agents, table: agents},
+        {"stream:h", :stream, table: streams},
+        {"scheduler:h", :leases, table: leases}
+      ])
+
+    loader = reading("sessions:h")
+    ask = &Tracker.view(t, rows: &1, parts: [:leases])
+    all = ["scheduler:h", "sessions:h", "stream:h"]
+    assert ask.([{"stream:h", 7}]) == {:unknown, {:loading, all}}
+    assert ask.([{"scheduler:h", 1}]) == {:unknown, {:loading, all -- ["stream:h"]}}
+    assert ask.([{"x:h", 1}]) == {:refused, {:unknown_topics, ["x:h"]}}
+
+    send(loader, :go)
+    loaded(:agents)
+
+    # The streams' load fails: the row is not missing, its source is unread.
+    capture_log(fn ->
+      send(reading("stream:h"), :fail)
+      await(fn -> if :sys.get_state(t).load == nil, do: {:ok, :ended} end)
+      assert ask.([{"stream:h", 7}]) == {:unknown, {:unread, ["stream:h"]}}
+      send(reading("stream:h"), :go)
+      loaded(:stream)
+      loaded(:leases)
+    end)
+
+    assert {:ok, %{missing: [{"stream:h", 8}], joined: joined}} =
+             ask.([{"stream:h", 7}, {"stream:h", 8}])
+
+    assert joined == %{{"stream:h", 7} => [{"sessions:h", 1}]}
+  end
+
   test "a write cued during the load is in the view once the load is done" do
     agents = table([row(1, "starting")])
     t = start([{"sessions:h", :agents, table: agents}])

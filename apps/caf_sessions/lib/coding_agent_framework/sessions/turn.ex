@@ -211,12 +211,26 @@ defmodule CodingAgentFramework.Sessions.Turn do
   """
   @spec file(map, [map]) :: map | nil
   def file(%{pid: pid} = row, files) when is_integer(pid) do
-    start = Holder.Process.normal(row[:proc_start] || "")
-
-    Enum.find(files, fn f ->
-      f[:pid] == pid and Holder.Process.normal(f[:proc_start] || "") == start
-    end)
+    own = process(row)
+    Enum.find(files, &(&1[:pid] == pid and process(&1) == own))
   end
 
   def file(_row, _files), do: nil
+
+  @doc """
+  The process an agent's row or a session file names, as `file/2` compares it: its pid and its
+  start time with spaces made single, `""` for none. Nil with no pid.
+
+      iex> CodingAgentFramework.Sessions.Turn.process(%{pid: 7, proc_start: "Sat Nov  1"})
+      {7, "Sat Nov 1"}
+      iex> CodingAgentFramework.Sessions.Turn.process(%{pid: nil})
+      nil
+  """
+  @spec process(map) :: {integer, String.t()} | nil
+  def process(%{pid: pid} = row) when is_integer(pid) do
+    start = Map.get(row, :proc_start)
+    {pid, if(is_binary(start), do: Holder.Process.normal(start), else: "")}
+  end
+
+  def process(_row), do: nil
 end

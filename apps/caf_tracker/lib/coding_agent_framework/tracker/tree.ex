@@ -70,6 +70,8 @@ defmodule CodingAgentFramework.Tracker.Tree do
   A delegate that ended keeps its place in the tree, but `agents/2` leaves it out unless asked
   (`all: true`): a busy day ends many (F-129's new-5).
 
+  Which transcript, stream, event and session file is whose agent's is `Tracker.Join`'s rule.
+
   `stuck` is never answered: nothing reads it yet. A row of the wrong shape is named in
   `problems`, and the others still show. `sources` gives each source's age, `:unread` before
   its first read.
@@ -88,7 +90,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
   """
 
   alias CodingAgentFramework.Sessions.{Agents, Turn}
-  alias CodingAgentFramework.Tracker.Background
+  alias CodingAgentFramework.Tracker.{Background, Join}
 
   @read ["sessions:", "registry:", "stream:", "transcripts:"]
   @subagent [:agent_id, :type, :description, :state, :status, :tokens]
@@ -124,16 +126,21 @@ defmodule CodingAgentFramework.Tracker.Tree do
     entries = fn kind -> for p <- parts, %{row: %{}} = e <- List.wrap(p[kind]), do: e end
     {good, bad} = Enum.split_with(entries.(:agents), &agent?(&1.row))
 
-    streams = for %{row: r} <- entries.(:stream), into: %{}, do: {r[:session], r}
-    transcripts = for %{row: r} <- entries.(:transcripts), into: %{}, do: {key(r), r}
+    streams =
+      for %{row: r} <- entries.(:stream), k = Join.stream(r[:session]), into: %{}, do: {k, r}
 
-    # The session files by `{host, account}`, the scope the view keys them by: a session entry
-    # is the fold's own (`Tracker.Fold`), with no row inside it and no scope of its own.
+    transcripts = for %{row: r} <- entries.(:transcripts), k = key(r), into: %{}, do: {k, r}
+
+    # The session files by their process in `{host, account}`, the scope the view keys them by: a
+    # session entry is the fold's own (`Tracker.Fold`), with no row inside it and no scope of its
+    # own. The first of a process is its file, as in `Turn.file/2`.
     files =
       for {{_, _} = scope, %{sessions: entries}} <- view,
           is_list(entries),
+          %{} = e <- Enum.reverse(entries),
+          k = Join.process(scope, e),
           into: %{},
-          do: {scope, Enum.filter(entries, &is_map/1)}
+          do: {k, e}
 
     full = Map.new(good, &{{&1.row.host, &1.row.name}, &1.row})
     ev = %{streams: streams, transcripts: transcripts, files: files, full: full}
@@ -184,7 +191,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
 
   defp agent?(_), do: false
 
-  defp key(r), do: {r[:account], r[:session_id]}
+  defp key(r), do: Join.session(r[:account], r[:session_id])
 
   # `entry` is the tree's entry; its full row holds the process the evidence names.
   defp row(entry, ev) do
@@ -347,7 +354,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
         state in ["ended", "gone"] -> Background.none()
         state == "starting" -> {:unknown, :starting}
         state == "dialog" -> {:unknown, :dialog}
-        Agents.headless?(row) -> Background.headless(ev.streams[row[:session_id]])
+        Agents.headless?(row) -> Background.headless(own_stream(row, ev))
         true -> Background.interactive(file(row, ev), ev.stops[key(row)] || [])
       end
 
@@ -357,7 +364,8 @@ defmodule CodingAgentFramework.Tracker.Tree do
     end
   end
 
-  defp file(row, ev), do: Turn.file(row, ev.files[{row[:host], row[:account]}] || [])
+  defp file(row, ev), do: ev.files[Join.process({row[:host], row[:account]}, row)]
+  defp own_stream(row, ev), do: ev.streams[Join.stream(row[:session_id])]
 
   defp newer(nil, b), do: b
   defp newer(a, nil), do: a
@@ -396,7 +404,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
     limit = Keyword.get(opts, :limit, 50)
     parts = Enum.filter(Map.values(view), &is_map/1)
     entries = fn kind -> for p <- parts, %{row: %{}} = e <- List.wrap(p[kind]), do: e.row end
-    transcripts = for r <- entries.(:transcripts), into: %{}, do: {key(r), r}
+    transcripts = for r <- entries.(:transcripts), k = key(r), into: %{}, do: {k, r}
     durations = durations(entries.(:events))
 
     named =
@@ -464,7 +472,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
         {"starting", []}
 
       Agents.headless?(row) ->
-        stream(ev.streams[row[:session_id]])
+        stream(own_stream(row, ev))
 
       Agents.free?(row) ->
         {"gone", []}
@@ -514,7 +522,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
   # from its stream's last result, an interactive one's from its look's record of the line.
   defp lost_login(row, ev) do
     if Agents.headless?(row),
-      do: Turn.lost_login(ev.streams[row[:session_id]]),
+      do: Turn.lost_login(own_stream(row, ev)),
       else: Agents.lost_login(row)
   end
 

@@ -115,9 +115,39 @@ defmodule CodingAgentFramework.Tracker do
 
       Tracker.view(tracker, parts: [:agents])
       #=> {:ok, %{{"laptop", "agents"} => %{agents: [...], sources: %{...}, age: 120}, ...}}
+
+  Option `rows:`, a list of `{topic, id}` as a cue names them, builds and copies only the agents
+  those rows belong to, each with all its rows of the asked kinds (`Fold.view_of/4`; `Tracker.Join`
+  says what belongs to whom). It answers `{:ok, %{view: view, missing: rows, joined: joined}}`:
+
+  - `missing`: ids with no row now, deleted or never seen, which the `Tracker` cannot tell apart.
+  - `joined`: each other named row, with the agent rows it belongs to now: `[]` for a row of no
+    agent, such as an earlier session's or a lease.
+
+  For a row of a `registry:` topic, name beside it the agent rows your last answer joined it to.
+  A session file can pass from one agent to another, or to none, with no cue for the first, whose
+  state then changes too. The `Tracker` does not know what each caller saw last.
+
+  `sources` and `age` are every source's still, and `rows: []` answers them with no row. While
+  the agents' source, or a named topic's, loads or has failed, it answers so even when `parts:`
+  leaves that kind out. A topic no source has is `{:refused, {:unknown_topics, topics}}`.
+
+      Tracker.view(tracker, rows: [{"transcripts:laptop:work", 7}], parts: Tracker.Tree.kinds())
+      #=> {:ok, %{view: %{{"laptop", "agents"} => %{agents: [one], ...}, ...}, missing: [],
+      #=>   joined: %{{"transcripts:laptop:work", 7} => [{"sessions:laptop", 3}]}}}
   """
   @spec view(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
-  def view(tracker, opts \\ []), do: call(tracker, {:view, Keyword.get(opts, :parts, :all)}, opts)
+  def view(tracker, opts \\ []) do
+    kinds = Keyword.get(opts, :parts, :all)
+
+    case Keyword.fetch(opts, :rows) do
+      :error -> call(tracker, {:view, kinds}, opts)
+      {:ok, rows} -> if rows?(rows), do: call(tracker, {:view_of, kinds, rows}, opts), else: bad()
+    end
+  end
+
+  defp rows?(rows), do: is_list(rows) and Enum.all?(rows, &match?({t, _id} when is_binary(t), &1))
+  defp bad, do: {:refused, {:bad, :rows}}
 
   @doc """
   The tree, read from the view as `view/2` gives it (`CodingAgentFramework.Tracker.Tree`).
@@ -257,6 +287,16 @@ defmodule CodingAgentFramework.Tracker do
   @impl true
   def handle_call({:view, kinds}, _from, state),
     do: answer(state, kinds, &{:ok, Fold.view(&1.fold, &1.clock.(), kinds)})
+
+  def handle_call({:view_of, kinds, rows}, _from, state) do
+    case Fold.needs(state.fold, kinds, rows) do
+      {:ok, needs} ->
+        answer(state, needs, &{:ok, Fold.view_of(&1.fold, &1.clock.(), kinds, rows)})
+
+      refused ->
+        {:reply, refused, state}
+    end
+  end
 
   # The tree and the tool calls are folded here from the kinds they read, so only their answer
   # is copied out. A fold that raises answers unknown and leaves the `Tracker` as it was.
