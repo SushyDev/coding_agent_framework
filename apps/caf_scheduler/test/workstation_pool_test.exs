@@ -124,6 +124,15 @@ defmodule CodingAgentFramework.WorkstationPoolTest do
     assert {:ok, %{host: "host_b", holder: {"work", "job-w1"}}} = Scheduler.request(s, pool("w1"))
   end
 
+  test "a full workstation is not waited for, though the history has a faster time on it", ctx do
+    beat(ctx)
+    rows = [%{host: "ws", duration: 1_000}, %{host: "host_b", duration: 50_000}]
+    s = start(put_in(ctx.opts[:pool][:history], fn "suite" -> rows end))
+
+    assert {:ok, %{host: nil}} = Scheduler.request(s, local("l1", :heavy))
+    assert {:ok, %{host: "host_b"}} = Scheduler.request(s, %{pool("w1") | key: "suite"})
+  end
+
   test "WsRoomHolds: a local heavy lease and a pool grant never pass the workstation's room",
        ctx do
     s = start(ctx)

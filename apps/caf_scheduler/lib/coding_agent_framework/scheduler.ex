@@ -1667,7 +1667,7 @@ defmodule CodingAgentFramework.Scheduler do
 
         case Skip.write(__MODULE__, s, fn -> grant(s, e, reserved, beats, t) end) do
           {:ok, {:ok, lease}} -> serve(granted(s, e, lease))
-          {:ok, {:full, _}} -> s
+          {:ok, {:full, _}} -> hold_back(s, p)
           {:busy, s} -> s
         end
     end
@@ -1725,7 +1725,8 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # The faster host `e` waits for (`Pool.Faster.wait/7`), or nil. Only its own times count: a key
-  # with none on the free host or on the full one waits for nothing.
+  # with none on the free host or on the full one waits for nothing. Nor is the workstation waited
+  # for, whatever the history holds: its room is its units, which no lease's end is read for.
   defp faster(_s, %{req: %{now: now, key: key}}, _members, _beats, _read, _t)
        when now or key == nil,
        do: nil
@@ -1733,7 +1734,12 @@ defmodule CodingAgentFramework.Scheduler do
   defp faster(s, %{req: req} = e, members, beats, {leases, holds}, t) do
     history = history(s, req.key)
     times = Place.times(history)
-    full = for m <- members, times[m.name], Place.why_not(req.needs, m) == :full, do: m.name
+
+    full =
+      for m <- members,
+          m.name != s.host and times[m.name] != nil,
+          Place.why_not(req.needs, m) == :full,
+          do: m.name
 
     with [_ | _] <- full,
          [{best, _estimate} | _] <- Place.rank(req.needs, members, history),
