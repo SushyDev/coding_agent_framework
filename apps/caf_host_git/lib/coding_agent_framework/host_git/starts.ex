@@ -1,0 +1,324 @@
+defmodule CodingAgentFramework.HostGit.Starts do
+  @moduledoc """
+  `host_starts`: one row per start on a branch, over all hosts (`model/tla/HostGit.tla`'s half on
+  the workstation). The rows say who holds a branch, what an agent's end named, what was fetched
+  of it, and whether it may land. No host is asked, and no git runs: `CodingAgentFramework.HostGit`
+  does that, and the caller writes its answers here.
+
+  The row's `id` is the start: the model's fence, and the `<start>` of the ref its commits are
+  fetched into. SQLite never gives an id twice, and a later start has a higher one. The branch's
+  holder is the row with `holds = 1`. An index lets a branch have one such row, whatever host it
+  names, so two starts can never both hold it.
+
+  Each function that writes is one transaction on the caller's `db`, except `told/3`: it writes in
+  the caller's transaction, so an end is kept in one commit with what told it. None starts a
+  process. A row holds no path: `HostGit.path/2` makes it from the host's folder, the project and
+  the agent.
+
+  A landing takes time, so it is two calls. `land/2` checks that the start may land, marks it
+  `landing` and holds the branch, also when it was released before, so that no other start is
+  asked meanwhile. Then the caller merges the row's `ended` commit. It calls `landed/2` when that
+  is done, or `not_landed/2` when the merge failed. After a crash in between, `landing/1` lists
+  the rows whose merge may or may not have reached trunk. The model lands in one step;
+  `docs/build-notes/F-891f.md` says why that is enough.
+
+      iex> alias CodingAgentFramework.HostGit.Starts
+      iex> {:ok, db} = Starts.open(Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db"))
+      iex> base = String.duplicate("a", 40)
+      iex> ask = %{project: "app", agent: "app-fix", branch: "fix/1", host: "box", base: base}
+      iex> {:ok, first} = Starts.ask(db, ask)
+      iex> {:refused, {:held, held}} = Starts.ask(db, %{ask | agent: "app-two", host: "laptop"})
+      iex> {held.id == first.id, held.host}
+      {true, "box"}
+      iex> Starts.release(db, first.id)
+      {:refused, :not_told}
+  """
+
+  alias CodingAgentFramework.Store
+
+  @columns ~w(id project agent branch host base ended got holds given landing landed
+              lost)a
+  @flags ~w(holds given landing landed lost)a
+  @schema """
+  CREATE TABLE IF NOT EXISTS host_starts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, agent TEXT NOT NULL,
+    branch TEXT NOT NULL, host TEXT NOT NULL, base TEXT NOT NULL, ended TEXT, got TEXT,
+    holds INTEGER NOT NULL DEFAULT 1, given INTEGER NOT NULL DEFAULT 0,
+    landing INTEGER NOT NULL DEFAULT 0, landed INTEGER NOT NULL DEFAULT 0,
+    lost INTEGER NOT NULL DEFAULT 0);
+  CREATE UNIQUE INDEX IF NOT EXISTS host_starts_holder
+    ON host_starts (project, branch) WHERE holds = 1;
+  CREATE INDEX IF NOT EXISTS host_starts_branch ON host_starts (project, branch);
+  """
+
+  # As `Sessions.Worktree.name?/1`: one part of a path and of a ref.
+  @name ~r/\A[A-Za-z0-9_-]{1,64}\z/
+  # A host's name is one part of the fetched ref too, and may hold a dot.
+  @host ~r/\A[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\z/
+  @commit ~r/\A([0-9a-f]{40}|[0-9a-f]{64})\z/
+
+  @type db :: Store.db()
+  @typedoc """
+  A start. `base` is the commit it was asked to begin at, `ended` the commit its end named, `got`
+  the commit fetched last. `lost` says that its host answered and does not have the commit.
+  """
+  @type row :: %{
+          id: pos_integer,
+          project: String.t(),
+          agent: String.t(),
+          branch: String.t(),
+          host: String.t(),
+          base: String.t(),
+          ended: String.t() | nil,
+          got: String.t() | nil,
+          holds: boolean,
+          given: boolean,
+          landing: boolean,
+          landed: boolean,
+          lost: boolean
+        }
+  @typedoc "Why the commit a start ended at is not here."
+  @type not_here ::
+          :not_told
+          | {:not_fetched, String.t()}
+          | {:moved, %{told: String.t(), fetched: String.t()}}
+          | {:lost, String.t()}
+
+  @doc "Opens (and creates) the file at `path`, with the table."
+  @spec open(String.t()) :: {:ok, db} | {:refused, term}
+  def open(path), do: Store.open(path, @schema)
+
+  @doc "The table's schema, for a part that opens the instance's file with its own beside it."
+  @spec schema() :: String.t()
+  def schema, do: @schema
+
+  @doc "Start `id`'s row, or nil."
+  @spec get(db, pos_integer) :: row | nil
+  def get(db, id), do: db |> select("id = ?1", [id]) |> List.first()
+
+  @doc "The row that holds `branch` of `project`, or nil when the branch is free."
+  @spec holder(db, String.t(), String.t()) :: row | nil
+  def holder(db, project, branch) do
+    db
+    |> select("project = ?1 AND branch = ?2 AND holds = 1", [project, branch])
+    |> List.first()
+  end
+
+  @doc """
+  `Ask`: a start on `branch`, which it holds from now on. `base` is the full id of the commit it
+  begins at. Refused `{:held, row}`, naming the holder, while another start holds the branch on
+  any host, and `{:bad, field}` for a value no path or ref can hold.
+  """
+  @spec ask(db, %{
+          project: String.t(),
+          agent: String.t(),
+          branch: String.t(),
+          host: String.t(),
+          base: String.t()
+        }) :: {:ok, row} | {:refused, {:held, row} | {:bad, atom}}
+  def ask(db, %{project: project, agent: agent, branch: branch, host: host, base: base}) do
+    fields = [project: project, agent: agent, branch: branch, host: host, base: base]
+
+    case Enum.find(fields, fn {field, value} -> not good?(field, value) end) do
+      {field, _} ->
+        {:refused, {:bad, field}}
+
+      nil ->
+        Store.transaction(db, fn ->
+          case holder(db, project, branch) do
+            nil ->
+              [[id]] = Store.insert(db, "host_starts", fields, "RETURNING id")
+              {:ok, get(db, id)}
+
+            row ->
+              {:refused, {:held, row}}
+          end
+        end)
+    end
+  end
+
+  @doc """
+  `Tell`: the start's process ended, with its branch at `commit`. The same word again changes
+  nothing; another commit is refused `{:told, commit}`, naming the first.
+
+  It opens no transaction. Call it inside a `Store.transaction/3` on `db`, with the write that
+  must be kept or lost with it. That transaction holds the write lock from its start, so the row
+  read here is still the one that is written.
+
+      Store.transaction(db, fn ->
+        keep_cursor(db, cursor)
+        Starts.told(db, id, commit)
+      end)
+  """
+  @spec told(db, pos_integer, String.t()) :: {:ok, row} | {:refused, term}
+  def told(db, id, commit) do
+    change_within(db, id, fn
+      row when row.ended == commit -> {:ok, []}
+      %{ended: nil} -> if good?(:base, commit), do: {:ok, ended: commit}, else: bad(:commit)
+      row -> {:refused, {:told, row.ended}}
+    end)
+  end
+
+  @doc """
+  What `HostGit.fetch/3` answered: the commit the start's ref here holds now, or `:lost` when its
+  host answered that it does not have it. A later fetch that brings it takes the loss back.
+  """
+  @spec fetched(db, pos_integer, String.t() | :lost) :: {:ok, row} | {:refused, term}
+  def fetched(db, id, :lost), do: change(db, id, fn _row -> {:ok, lost: 1} end)
+
+  def fetched(db, id, commit) do
+    change(db, id, fn _row ->
+      if good?(:base, commit), do: {:ok, got: commit, lost: 0}, else: bad(:commit)
+    end)
+  end
+
+  @doc """
+  `GiveUp`: a person's word that the start is given up, though its host does not answer. The
+  branch is free for another start. What the old one still does is fetched under its own ref and
+  kept, and never lands. Refused `:told` once its end is known: then `release/2` frees it.
+  """
+  @spec give_up(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def give_up(db, id) do
+    change(db, id, fn
+      %{given: true} -> {:ok, []}
+      %{ended: nil} -> {:ok, given: 1, holds: 0}
+      _row -> {:refused, :told}
+    end)
+  end
+
+  @doc """
+  `Release`: lets the branch go with no landing. Only once the start's end was told and the commit
+  it named is here, so another start can go on from it. Refused `:not_held` by a start that does
+  not hold the branch, `{:landing, id}` while its merge goes on (`not_landed/2` ends that), else
+  with `t:not_here/0`.
+  """
+  @spec release(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def release(db, id) do
+    change(db, id, fn
+      %{holds: false} -> {:refused, :not_held}
+      %{landing: true} -> {:refused, {:landing, id}}
+      row -> with :ok <- here(row), do: {:ok, holds: 0}
+    end)
+  end
+
+  @doc """
+  `Land`'s check: whether the start may land its `ended` commit. It is `landing` from now on, and
+  holds the branch until `landed/2` or `not_landed/2`. Refused `:given_up`; `:landed`, already;
+  `{:landing, id}` while its merge goes on; `{:later, ids}` when later starts on the branch were
+  not given up, held or released; or with `t:not_here/0`.
+  """
+  @spec land(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def land(db, id) do
+    change(db, id, fn
+      %{given: true} -> {:refused, :given_up}
+      %{landed: true} -> {:refused, :landed}
+      %{landing: true} -> {:refused, {:landing, id}}
+      row -> with [] <- later(db, row), :ok <- here(row), do: {:ok, landing: 1, holds: 1}
+    end)
+  end
+
+  @doc """
+  `Land`: the start's commit is on trunk, and the branch is free. The same word again changes
+  nothing. Refused `:not_landing` without `land/2` before it. Nothing else is checked again: no
+  start was asked since `land/2`, and the commit its end named does not change.
+  """
+  @spec landed(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def landed(db, id) do
+    change(db, id, fn
+      %{landed: true} -> {:ok, []}
+      %{landing: true} -> {:ok, landed: 1, landing: 0, holds: 0}
+      _row -> {:refused, :not_landing}
+    end)
+  end
+
+  @doc """
+  The merge that followed `land/2` did not reach trunk. The start holds the branch, so it may
+  land again, or be released. Refused `:not_landing` without `land/2` before it.
+  """
+  @spec not_landed(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def not_landed(db, id) do
+    change(db, id, fn
+      %{landing: true} -> {:ok, landing: 0}
+      _row -> {:refused, :not_landing}
+    end)
+  end
+
+  @doc """
+  The rows whose merge was begun and not settled, oldest first. After a restart the caller looks
+  whether trunk has each row's `ended` commit, then calls `landed/2` or `not_landed/2`.
+  """
+  @spec landing(db) :: [row]
+  def landing(db), do: select(db, "landing = 1 ORDER BY id", [])
+
+  @doc """
+  Whether the commit the start ended at is here, by its row: `:ok`, or why not. The report comes
+  over one way and the commits over another, so either may be first.
+
+      iex> alias CodingAgentFramework.HostGit.Starts
+      iex> Starts.here(%{ended: "c2", got: "c1", lost: false})
+      {:refused, {:moved, %{told: "c2", fetched: "c1"}}}
+      iex> Starts.here(%{ended: "c2", got: "c1", lost: true})
+      {:refused, {:lost, "c2"}}
+      iex> Starts.here(%{ended: "c2", got: "c2", lost: false})
+      :ok
+  """
+  @spec here(row | map) :: :ok | {:refused, not_here}
+  def here(%{ended: nil}), do: {:refused, :not_told}
+  def here(%{ended: commit, got: commit}), do: :ok
+  def here(%{ended: commit, lost: true}), do: {:refused, {:lost, commit}}
+  def here(%{ended: commit, got: nil}), do: {:refused, {:not_fetched, commit}}
+  def here(%{ended: told, got: got}), do: {:refused, {:moved, %{told: told, fetched: got}}}
+
+  @doc """
+  Whether `name` is a plain branch name: one that git takes, and that is never read as an option
+  or a revision. The rule of `Sessions.Worktree.branch/1`, whose app will use this one.
+
+      iex> alias CodingAgentFramework.HostGit.Starts
+      iex> Enum.map(["fix/1", "-x", "a..b", "a/.b", "a.lock"], &Starts.branch?/1)
+      [true, false, false, false, false]
+  """
+  @spec branch?(term) :: boolean
+  def branch?(name) do
+    is_binary(name) and name =~ ~r/\A[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}\z/ and
+      not String.contains?(name, "..") and
+      Enum.all?(String.split(name, "/"), fn part ->
+        part != "" and not String.starts_with?(part, ".") and
+          not String.ends_with?(part, [".", ".lock"])
+      end)
+  end
+
+  # The later starts on the branch that were not given up: the refusal that names them, or none.
+  defp later(db, row) do
+    where = "project = ?1 AND branch = ?2 AND id > ?3 AND given = 0 ORDER BY id"
+
+    case select(db, where, [row.project, row.branch, row.id]) do
+      [] -> []
+      rows -> {:refused, {:later, Enum.map(rows, & &1.id)}}
+    end
+  end
+
+  # Reads row `id`, asks `fun` what to set, and sets it, in one transaction.
+  defp change(db, id, fun),
+    do: Store.transaction(db, fn -> change_within(db, id, fun) end, named_by: fun)
+
+  # The same in a transaction that the caller holds.
+  defp change_within(db, id, fun) do
+    with %{} = row <- get(db, id) || {:refused, {:no_start, id}},
+         {:ok, fields} <- fun.(row) do
+      if fields != [], do: Store.update(db, "host_starts", id, fields)
+      {:ok, get(db, id)}
+    end
+  end
+
+  defp select(db, where, args) do
+    for row <- Store.select(db, "host_starts", @columns, where, args),
+        do: Enum.reduce(@flags, row, fn flag, row -> Map.update!(row, flag, &(&1 == 1)) end)
+  end
+
+  defp good?(:branch, value), do: branch?(value)
+  defp good?(:base, value), do: is_binary(value) and value =~ @commit
+  defp good?(:host, value), do: is_binary(value) and value =~ @host and branch?("h/" <> value)
+  defp good?(_name, value), do: is_binary(value) and value =~ @name
+
+  defp bad(field), do: {:refused, {:bad, field}}
+end
