@@ -36,8 +36,8 @@ defmodule CodingAgentFramework.Accounts do
   - `mcp.json`: the MCP servers, loaded with `--mcp-config` and `--strict-mcp-config`, so no
     server from `.claude.json` joins them;
   - `agents/<agent>.settings.json`: an agent's own settings over the account's (`overlay/5`),
-    which `Sessions` writes for every delegate, with `includeGitInstructions: false` under them
-    (F-200);
+    which `Sessions` writes at every start and resume (F-895), for a delegate with
+    `includeGitInstructions: false` under them (F-200);
   - `statusline.sh`, when `prepare/3` is given the host's `Programs`: the settings' `statusLine`
     command. Claude Code hands it a JSON text with the account's rate limits; it copies a text
     that has the weekly window to `usage_file/2`, which `CodingAgentFramework.Usage` reads, and
@@ -421,12 +421,13 @@ defmodule CodingAgentFramework.Accounts do
   `skillOverrides` entries merge one by one, with `skill_overrides/0`'s over them; any other
   key replaces it. `defaults` (a map, none by default) sit under the account's file: a key
   the account's file or `settings` gives wins over it, so a default is only what nobody said
-  (a delegate's `includeGitInstructions: false`, F-200). Answers `{:ok, path}`,
+  (a delegate's `includeGitInstructions: false`, F-200). Answers `{:ok, path, live}`,
+  `live` the live keys (`LiveKeys.keys/0`) the written file holds, with their values (F-895),
   `{:refused, {:bad, :name}}`, `{:refused, {:not_prepared, account}}` or
   `{:unknown, {path, reason}}`.
   """
   @spec overlay(Account.t(), :parent | :delegate, String.t(), map, map) ::
-          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+          {:ok, String.t(), map} | {:refused, term} | {:unknown, term}
   def overlay(account, which, name, settings, defaults \\ %{})
 
   def overlay(%Account{} = account, role, name, settings, defaults)
@@ -438,7 +439,7 @@ defmodule CodingAgentFramework.Accounts do
          {:ok, merged} <- build(account, role, settings, defaults),
          :ok <- mkdir(dir),
          :ok <- write_all([{path, JSON.encode!(merged)}]) do
-      {:ok, path}
+      {:ok, path, Map.take(merged, LiveKeys.keys())}
     end
   end
 

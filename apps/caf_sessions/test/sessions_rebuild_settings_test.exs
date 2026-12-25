@@ -40,7 +40,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
   test "a start whose intake port changed leaves exactly the launch's one set of hooks", ctx do
     account = prepare!(ctx, 4790)
     row!(ctx.table, "app-main", %{account: "work"})
-    {:ok, path} = Accounts.overlay(account, :parent, "app-main", %{})
+    {:ok, path, _} = Accounts.overlay(account, :parent, "app-main", %{})
     assert rebuild(ctx, 4790) == {:ok, %{rebuilt: ["app-main"], skipped: []}}
     assert File.read!(path) =~ "4790"
 
@@ -50,14 +50,14 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
     # The hooks are what a launch on port 4791 writes, and nothing of port 4790 is left.
     {:ok, paths} = Programs.take(ctx.programs, [:sh, :curl])
     {:ok, waiter} = Intake.waiter_hook(4791, "work", "/h/intake.secret", paths)
-    {:ok, fresh} = Accounts.overlay(account, :parent, "fresh-main", %{"hooks" => waiter})
+    {:ok, fresh, _} = Accounts.overlay(account, :parent, "fresh-main", %{"hooks" => waiter})
     rebuilt = JSON.decode!(File.read!(path))
     assert rebuilt["hooks"] == JSON.decode!(File.read!(fresh))["hooks"]
     refute File.read!(path) =~ "4790"
 
     # A headless delegate's launch has no waiter hook: its file holds only the account's.
     row!(ctx.table, "app-one", %{account: "work", kind: "delegate", role: "delegate"})
-    {:ok, one} = Accounts.overlay(account, :delegate, "app-one", %{"hooks" => waiter})
+    {:ok, one, _} = Accounts.overlay(account, :delegate, "app-one", %{"hooks" => waiter})
     assert {:ok, %{rebuilt: ["app-main", "app-one"]}} = rebuild(ctx, 4791)
     delegate = JSON.decode!(File.read!(account.settings[:delegate]))
     assert JSON.decode!(File.read!(one))["hooks"] == delegate["hooks"]
@@ -66,7 +66,7 @@ defmodule CodingAgentFramework.SessionsRebuildSettingsTest do
   test "an agent that cannot be rebuilt is skipped and named; the others are rebuilt", ctx do
     account = prepare!(ctx, 4790)
     row!(ctx.table, "app-main", %{account: "work"})
-    {:ok, _} = Accounts.overlay(account, :parent, "app-main", %{})
+    {:ok, _, _} = Accounts.overlay(account, :parent, "app-main", %{})
     # An account the config no longer names, and one it names that was never prepared.
     row!(ctx.table, "gone-main", %{account: "gone"})
     row!(ctx.table, "spare-main", %{account: "spare"})

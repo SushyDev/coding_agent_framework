@@ -9266,7 +9266,9 @@ without it.
   worktree it made ("Startup dialogs", F-255), one key of `.claude.json` written under Claude
   Code's own lock, and the managed rules and live keys it writes into the account's `settings.json` (below). A checkout's trust is the rule's press, never a write there (F-286). An agent's settings are one file: its launch
   options' overlay merged over its account's settings, since `--settings` takes one value
-  (F-110).
+  (F-110). Every start and resume writes that file, a main session's too, and the live keys in
+  it go on the agent's row (`launch_settings`) before the process runs (F-895). A running
+  session never reads the file again, so the row says what it launched with.
 - Every settings file the framework writes, a main's and a delegate's, carries
   `skillOverrides` with `"auto-mode-setup": "off"` (F-285): Claude Code 2.1.322 otherwise
   offers "Teach auto mode about your environment?" at a turn's end once auto mode has blocked a
