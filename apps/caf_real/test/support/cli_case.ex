@@ -45,8 +45,9 @@ defmodule CodingAgentFramework.CliCase do
   @doc """
   Starts the scripted server with `script` and the example app's tree against it, as
   `RealCase.start_tree!/3` does, in a new home. Answers `RealCase`'s context with `api` added.
-  Options: `accounts:`, the server's account answers that differ, and `env:`, more variables
-  for the CLI's environment (`API_TIMEOUT_MS`, `CLAUDE_CODE_MAX_RETRIES`).
+  Options: `accounts:`, the server's account answers that differ, `env:`, more variables
+  for the CLI's environment (`API_TIMEOUT_MS`, `CLAUDE_CODE_MAX_RETRIES`), and `adjust:`, a
+  function that changes the tree's `Config` before it starts.
 
   With `CAF_CLI_RECORDS` set, the test's records folder (`RealCase.record_screen!/4`) is copied
   there at its end, so its captures outlive the test VM's directory and can become fixtures.
@@ -56,7 +57,8 @@ defmodule CodingAgentFramework.CliCase do
     person = cli_home(%{home: home})
     File.mkdir_p!(person)
     launch = %{"user" => TestHost.user(), "claude" => claude, "home" => person}
-    ctx = RealCase.start_tree!(name, & &1, %{"home" => home, "launch" => launch})
+    adjust = opts[:adjust] || (& &1)
+    ctx = RealCase.start_tree!(name, adjust, %{"home" => home, "launch" => launch})
 
     if keep = System.get_env("CAF_CLI_RECORDS") do
       ExUnit.Callbacks.on_exit(fn -> File.cp_r(RealCase.records_dir(ctx), keep) end)
