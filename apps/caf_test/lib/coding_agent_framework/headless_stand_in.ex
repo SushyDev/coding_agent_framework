@@ -28,6 +28,8 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     `rate_limit_event` line, and the next message finishes it; `self` ends its turn, then
     starts one of its own at once, whose `result` (`on its own`, uuid `r-self-<uuid>`) names no message; `quiet`
     ends its turn with an empty `result` that names no message, so no report is read from it;
+    `retry` writes one `system`/`api_retry` line, in the documented shape (F-893), and leaves the
+    turn open; a test appends the lines that follow to the log;
     `bg` plays a background command as Claude Code 2.1.322 does (F-184): `task_started` and
     `background_tasks_changed` listing it, then the turn's `result` while it runs; a line the
     test writes to the FIFO `<dir>/bg.fifo` ends it (`task_updated`, `task_notification` and the
@@ -255,6 +257,8 @@ defmodule CodingAgentFramework.HeadlessStandIn do
               ) & ;;
             *'"content":"quiet'*|*'"content":"From '*'): quiet'*)
               ev '{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"'"$sid"'","uuid":"r-quiet-'"$u"'","user_message_uuids":[]}' ;;
+            *'"content":"retry'*|*'"content":"From '*'): retry'*)
+              ev '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded","session_id":"'"$sid"'","uuid":"y-'"$u"'"}' ;;
             *'"content":"half'*|*'"content":"From '*'): half'*)
               turn_end "$u"; half=1
               printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed",' ;;

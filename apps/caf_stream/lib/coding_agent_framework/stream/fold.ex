@@ -27,8 +27,17 @@ defmodule CodingAgentFramework.Stream.Fold do
   command's end while the turn reads ended clears `idle` already: the fold is `waking`, stamped
   with the read's time (`stamp/2`), until the init comes or a result ends the turn. A release
   that starts no turn at the end would leave it waking for ever, so `Stream` ends it past its
-  bound (`unwake/3`), reads the turn ended and counts it in `unwoken`. It is total: a line that
-  is not a JSON object is counted as a problem.
+  bound (`unwake/3`), reads the turn ended and counts it in `unwoken`.
+
+  A request to the API that failed and is tried again writes a `system`/`api_retry` line per try
+  (F-893). The fold keeps the newest in `retrying`: `since`, the time of the read that saw the
+  first of them (`stamp/2`), `attempt`, `max` (the bound), `error` (the error's kind, such as
+  `"overloaded"`) and `status` (the HTTP status, nil when no answer came). It ends with the next
+  line of the turn's own (an assistant line or a tool's result), the turn's `result`, a new `init`
+  or the exit. A subagent's line does not end it. It is the last thing seen, not proof that the
+  session still retries: a try that worked writes no line before its answer's first one. A retry
+  is no progress, so `progress/1` leaves its lines out. The fold is total: a line that is not a
+  JSON object is counted as a problem.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, ~s({"x":1}\\n), 0)
@@ -55,6 +64,8 @@ defmodule CodingAgentFramework.Stream.Fold do
           background: %{tasks: [String.t()], changes: non_neg_integer},
           waking: %{at: integer | nil} | nil,
           unwoken: non_neg_integer,
+          retrying: map | nil,
+          retry_bytes: non_neg_integer,
           rate_limit: map | nil,
           events: non_neg_integer,
           problems: non_neg_integer
@@ -81,6 +92,8 @@ defmodule CodingAgentFramework.Stream.Fold do
       background: %{tasks: [], changes: 0},
       waking: nil,
       unwoken: 0,
+      retrying: nil,
+      retry_bytes: 0,
       rate_limit: nil,
       events: 0,
       problems: 0
@@ -109,8 +122,15 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   defp line(text, fold) do
     case JSON.decode(text) do
-      {:ok, %{} = event} -> event(%{fold | events: fold.events + 1}, event)
-      _ -> %{fold | problems: fold.problems + 1}
+      {:ok, %{"type" => "system", "subtype" => "api_retry"} = event} ->
+        bytes = fold.retry_bytes + byte_size(text) + 1
+        event(%{fold | events: fold.events + 1, retry_bytes: bytes}, event)
+
+      {:ok, %{} = event} ->
+        event(%{fold | events: fold.events + 1}, event)
+
+      _ ->
+        %{fold | problems: fold.problems + 1}
     end
   end
 
@@ -121,9 +141,24 @@ defmodule CodingAgentFramework.Stream.Fold do
   # init a command's end waits for (`waking`) begins that turn too.
   def event(fold, %{"type" => "system", "subtype" => "init", "session_id" => id})
       when is_binary(id) do
+    fold = %{fold | retrying: nil}
+
     if fold.session_id != nil and fold.idle and not fold.gone,
       do: %{fold | session_id: id, idle: false, waking: nil},
       else: %{fold | session_id: id, waking: nil}
+  end
+
+  # `Watchdog.tla`'s Retry (F-893). Only the error's kind is kept, never its text.
+  def event(fold, %{"type" => "system", "subtype" => "api_retry"} = e) do
+    retry = %{
+      since: fold.retrying && fold.retrying.since,
+      attempt: int(e["attempt"]),
+      max: int(e["max_retries"]),
+      error: word(e["error"]),
+      status: int(e["error_status"])
+    }
+
+    %{fold | retrying: retry}
   end
 
   # Claude Code's own list of its background tasks, as it last said it, and how many times.
@@ -153,6 +188,13 @@ defmodule CodingAgentFramework.Stream.Fold do
   def event(fold, %{"type" => "user", "isReplay" => true, "uuid" => uuid}),
     do: settle(fold, :messages, uuid, :writing, :delivered)
 
+  # A tool's result in the turn's own thread: the turn goes on, so no request is being retried.
+  def event(fold, %{"type" => "user"} = e) do
+    if e["isReplay"] == true or e["parent_tool_use_id"] != nil,
+      do: fold,
+      else: %{fold | retrying: nil}
+  end
+
   def event(fold, %{"type" => "result"} = e) do
     uuids = Map.get(e, "user_message_uuids", [])
     # `text` is the turn's last message, a finished delegate's report (`Delegates`).
@@ -161,6 +203,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     result = Map.merge(result, %{text: text, api_error: e["api_error"], error: fold.error})
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
     fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
+    fold = %{fold | retrying: nil}
     if Enum.any?(uuids, &Map.has_key?(messages, &1)), do: fold, else: own(fold, e["uuid"], result)
   end
 
@@ -197,9 +240,19 @@ defmodule CodingAgentFramework.Stream.Fold do
   def event(fold, %{"type" => "assistant", "parent_tool_use_id" => id}) when id != nil, do: fold
 
   def event(fold, %{"type" => "assistant"} = e),
-    do: %{fold | error: if(is_binary(e["error"]), do: e["error"])}
+    do: %{fold | retrying: nil, error: if(is_binary(e["error"]), do: e["error"])}
 
   def event(fold, _event), do: fold
+
+  defp int(n) when is_integer(n), do: n
+  defp int(_), do: nil
+
+  # One of Claude Code's own category names. Anything else could be free text, which may quote
+  # what must not be kept, so it reads `"unknown"`, a category of theirs too.
+  defp word(text) when is_binary(text),
+    do: if(text =~ ~r/\A[A-Za-z0-9_-]{1,64}\z/, do: text, else: "unknown")
+
+  defp word(_), do: "unknown"
 
   # `Delegate.tla`'s OwnTurnEnds: the turn of its own, by its result's uuid.
   defp own(fold, uuid, result) when is_binary(uuid),
@@ -348,7 +401,7 @@ defmodule CodingAgentFramework.Stream.Fold do
 
     # A background command is a child of the process, and ended with it.
     %{fold | gone: true, messages: messages, requests: requests, lines: %{}, tasks: %{}}
-    |> Map.put(:waking, nil)
+    |> Map.merge(%{waking: nil, retrying: nil})
     |> no_background()
   end
 
@@ -381,7 +434,7 @@ defmodule CodingAgentFramework.Stream.Fold do
         ending: false,
         tasks: %{}
     }
-    |> Map.put(:waking, nil)
+    |> Map.merge(%{waking: nil, retrying: nil})
     |> no_background()
   end
 
@@ -514,6 +567,8 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:background, %{tasks: [], changes: 0})
     |> Map.put_new(:waking, nil)
     |> Map.put_new(:unwoken, 0)
+    |> Map.put_new(:retrying, nil)
+    |> Map.put_new(:retry_bytes, 0)
   end
 
   def upgrade(fold), do: fold
@@ -523,7 +578,7 @@ defmodule CodingAgentFramework.Stream.Fold do
   folded it: when `Prompts` shows it opened (F-189's new-2). Each background command with no
   `at` is stamped the same way: when the tree shows it running since (F-259). A request or
   command stamped before keeps its time, and so does a `waking` fold: the read that saw the
-  command's end. Pure.
+  command's end, and a `retrying` fold's `since`: the read that saw the first try. Pure.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> fold = %{Fold.new() | requests: %{"r1" => %{state: :held}},
@@ -538,11 +593,34 @@ defmodule CodingAgentFramework.Stream.Fold do
     tasks = Map.new(Map.get(fold, :tasks, %{}), fn {id, t} -> {id, Map.put_new(t, :at, at)} end)
     fold = Map.put(%{fold | requests: requests}, :tasks, tasks)
 
+    fold =
+      case fold do
+        %{waking: %{at: nil}} -> %{fold | waking: %{at: at}}
+        _ -> fold
+      end
+
     case fold do
-      %{waking: %{at: nil}} -> %{fold | waking: %{at: at}}
+      %{retrying: %{since: nil} = retry} -> %{fold | retrying: %{retry | since: at}}
       _ -> fold
     end
   end
+
+  @doc """
+  How far the delegate got, as the stall watch measures it (`Watchdog.tla`'s `mark`, F-893): the
+  offset less the `api_retry` lines read. Every other line moves it, and it never falls. A map
+  with no `retry_bytes`, such as an interactive delegate's hook mark, answers its offset.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> retry = ~s({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10}\\n)
+      iex> fold = Fold.take(Fold.new(), retry)
+      iex> {fold.offset, Fold.progress(fold), fold.retrying.attempt}
+      {69, 0, 1}
+      iex> Fold.progress(%{offset: 7})
+      7
+  """
+  @spec progress(map) :: integer | nil
+  def progress(%{offset: offset, retry_bytes: retries}), do: offset - retries
+  def progress(%{offset: offset}), do: offset
 
   @doc """
   `Unwake`: a fold `waking` since a read `bound` ms or more before `now` (wall-clock ms) with

@@ -25,6 +25,10 @@ defmodule CodingAgentFramework.Tracker.Tree do
     headless delegate's is its `Stream` row's last `result` (`Sessions.Turn.lost_login/1`), and
     an interactive session's the look's record of the line on its row
     (`Sessions.Agents.lost_login/1`).
+  - A headless delegate's `retrying` (F-893) says its last API request failed and was tried
+    again, from its `Stream` row: `%{since, attempt, max, error, status}` (`Stream.Fold`), else
+    nil. Its state stays `working`. It is the last thing seen: a try that worked writes no line
+    before its answer's first one.
   - **An interactive delegate** (role `parent`) has no `Stream` row: its state is its session
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
@@ -202,6 +206,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       state: state,
       waits_on: waits,
       lost_login: lost_login(full, ev),
+      retrying: retrying(full, state, ev),
       session_name: full[:session_name],
       cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
@@ -524,6 +529,15 @@ defmodule CodingAgentFramework.Tracker.Tree do
     if Agents.headless?(row),
       do: Turn.lost_login(own_stream(row, ev)),
       else: Agents.lost_login(row)
+  end
+
+  defp retrying(row, state, ev) do
+    with true <- state not in ["ended", "gone", "starting"] and Agents.headless?(row),
+         %{retrying: %{} = retry} <- own_stream(row, ev) do
+      retry
+    else
+      _ -> nil
+    end
   end
 
   defp subagents(%{subagents: %{} = agents} = t) do

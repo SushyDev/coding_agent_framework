@@ -1175,6 +1175,22 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     refute Map.has_key?(quoted, "widget")
   end
 
+  # F-893: the stand-in's turn writes one retry of the API and stays open.
+  test "look and agents show a delegate that retries the API, and since when", ctx do
+    args = %{"project" => "app", "branch" => "unit/one", "model" => "opus", "brief" => "retry"}
+    %{"ok" => %{"delegate" => name}} = started(ctx, "main", args)
+    {:ok, _} = settle(ctx, 1, &is_map(&1.retrying))
+
+    assert %{"ok" => %{"state" => "working", "retrying" => retrying}} =
+             tool(ctx, "main", "look", %{"agent" => name})
+
+    assert %{"error" => "overloaded", "status" => 529, "attempt" => 1, "max" => 10} = retrying
+    assert retrying["since"] =~ ~r/\A\d+[smhd]\z/
+
+    assert %{"ok" => %{"agents" => [line]}} = tool(ctx, "main", "agents", %{"name" => name})
+    assert line =~ ~r/ retrying=overloaded\(1\/10,\d+s\)/
+  end
+
   test "look shows a held request and the log's end; a close read is refused off the edges",
        ctx do
     # While the file is there, the stand-in's turn waits on a permission request.

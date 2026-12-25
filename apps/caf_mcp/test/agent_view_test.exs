@@ -196,6 +196,17 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
            ) ==
              "app-y delegate idle parent=main project=app account=work dialog=refused:no_prompts"
 
+    # F-893: the error's kind, the try of how many, and since when.
+    retry = %{since: @now - 180_000, attempt: 4, max: 10, error: "overloaded", status: 529}
+    retrying = agent("app-r", %{state: "working", retrying: retry, last_event_at: nil})
+
+    assert AgentView.line(retrying, @now) ==
+             "app-r delegate working parent=main project=app account=work retrying=overloaded(4/10,3m)"
+
+    bare = %{since: nil, attempt: nil, max: nil, error: "unknown", status: nil}
+    assert AgentView.line(%{retrying | retrying: bare}, @now) =~ ~r/ retrying=unknown\(\?\/\?\)$/
+    assert AgentView.retrying(bare, @now) == %{error: "unknown"}
+
     timeout = agent("app-z", %{dialog: {:unknown, {:timeout, 5_000}}, last_event_at: nil})
     assert AgentView.line(timeout, @now) =~ ~r/ dialog=unknown:timeout$/
   end

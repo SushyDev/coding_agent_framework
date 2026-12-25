@@ -2399,6 +2399,10 @@ defmodule CodingAgentFramework.Delegates do
   # once, under the stall's key; a new offset starts the time again, so a delegate that makes
   # progress is never told. Its notice wakes the parent, as a stall needs it.
   #
+  # F-893 (`Watchdog.tla`'s Retry): a retry of the API moves the log's offset but is no progress.
+  # So the offset of every state here is `Stream.Fold.progress/1`, in the pass's first read and
+  # in the row's step alike: a retry between the two leaves the row due.
+  #
   # F-877 (`Watchdog.tla`'s Look and Act): the pass reads the session files once for all its
   # rows, in a step of its own, and asks the `Scheduler` of no row whose bound is not due. That
   # first read may decide that nothing is due, or start a row's time. For a due row its step
@@ -2567,10 +2571,13 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, turn} <- turn_state(s, agent, fold, files),
          held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
          {:ok, open} <- if(turn == :ended, do: open_to(s, row), else: {:ok, []}) do
+      mark = Stream.Fold.progress(fold)
+      why = %{turn: turn, held: held, open: length(open), retrying: fold[:retrying]}
+
       cond do
-        turn != :ended -> waited(s, row, fold.offset, %{turn: turn, held: held, open: 0}, files)
-        open == [] -> {:idle, fold.offset, nil}
-        true -> waited(s, row, fold.offset, %{turn: turn, held: held, open: length(open)}, files)
+        turn != :ended -> waited(s, row, mark, why, files)
+        open == [] -> {:idle, mark, nil}
+        true -> waited(s, row, mark, why, files)
       end
     else
       :busy -> :busy
@@ -2645,6 +2652,12 @@ defmodule CodingAgentFramework.Delegates do
   defp stall_why(%{open: n}) when n > 0, do: "its turn ended and #{n} row(s) to it wait to go in"
 
   defp stall_why(%{turn: :limited}), do: "it is at a usage limit"
+
+  # F-893: only what the log says. The last try may have worked, its answer still on the way.
+  defp stall_why(%{retrying: %{attempt: n, max: max, error: error}}) do
+    "its last API request failed and was tried again " <>
+      "(#{error}, attempt #{n || "?"} of #{max || "?"})"
+  end
 
   defp stall_why(%{turn: :background}),
     do: "its turn ended with background work still running"

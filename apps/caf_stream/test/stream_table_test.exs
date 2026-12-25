@@ -73,6 +73,19 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert %{"u1" => %{state: :delivered}} = writers_fold(db).messages
   end
 
+  # F-893: a row a release before `retrying` stored, then followed on by this one.
+  test "a fold stored before the retry fields loads whole, and its progress is its offset",
+       %{db: db, fold: fold} do
+    rewrite(db, :erlang.term_to_binary(Map.drop(fold, [:retrying, :retry_bytes])))
+
+    assert %{offset: 42, retrying: nil, retry_bytes: 0, load_problems: []} = row(db)
+    assert writers_fold(db) == fold
+    assert Fold.progress(writers_fold(db)) == 42
+    line = ~s({"type":"system","subtype":"api_retry","attempt":1}\n)
+    assert %{retrying: %{attempt: 1}} = later = Fold.take(writers_fold(db), line)
+    assert {later.offset, Fold.progress(later)} == {42 + byte_size(line), 42}
+  end
+
   test "a message an earlier build stored takes its result from the last one", %{db: db} do
     old = %{
       Fold.new()

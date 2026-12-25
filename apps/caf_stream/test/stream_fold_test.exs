@@ -203,6 +203,82 @@ defmodule CodingAgentFramework.StreamFoldTest do
     assert Fold.again(waking).waking == nil
   end
 
+  # Watchdog.tla's Retry and RetryEnds (F-893).
+  test "a retry of the API is kept until the turn's next line of its own, its result or its exit" do
+    retry = fn n, more ->
+      Map.merge(
+        %{
+          "type" => "system",
+          "subtype" => "api_retry",
+          "attempt" => n,
+          "max_retries" => 10,
+          "retry_delay_ms" => 500,
+          "error_status" => 529,
+          "error" => "overloaded"
+        },
+        more
+      )
+    end
+
+    running = Fold.mark(Fold.new(), {:message, "m1", "hi"}, "", 0)
+    first = running |> Fold.event(retry.(1, %{})) |> Fold.stamp(100)
+    fold = first |> Fold.event(retry.(2, %{})) |> Fold.stamp(200)
+
+    # Since the first try, with the newest one's numbers; the turn still runs.
+    assert fold.retrying ==
+             %{since: 100, attempt: 2, max: 10, error: "overloaded", status: 529}
+
+    refute fold.idle
+
+    # A subagent's line and a replayed message are not the turn's own.
+    for line <- [
+          %{"type" => "assistant", "parent_tool_use_id" => "tu", "message" => %{}},
+          %{"type" => "user", "parent_tool_use_id" => "tu", "message" => %{}},
+          %{"type" => "user", "isReplay" => true, "uuid" => "m1"}
+        ],
+        do: assert(Fold.event(fold, line).retrying == fold.retrying)
+
+    for line <- [
+          %{"type" => "assistant", "message" => %{}},
+          %{"type" => "user", "message" => %{}},
+          %{"type" => "result", "user_message_uuids" => ["m1"]},
+          %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+        ],
+        do: assert(Fold.event(fold, line).retrying == nil)
+
+    assert Fold.exit_seen(fold, fn _ -> true end).retrying == nil
+    assert Fold.again(fold).retrying == nil
+
+    # No answer came: no status. A kind that is not one of their words is not kept.
+    odd = retry.(1, %{"error_status" => nil, "error" => "x-api-key: abc", "attempt" => "1"})
+
+    assert Fold.event(running, odd).retrying ==
+             %{since: nil, attempt: nil, max: 10, error: "unknown", status: nil}
+  end
+
+  # Watchdog.tla's RetryCounts: only a retry leaves the stall watch's mark where it was, however
+  # the reads cut the log.
+  property "a retry line moves the offset and not the progress; every other line moves both" do
+    retry = ~s({"type":"system","subtype":"api_retry","attempt":1,"note":"é"}\n)
+    other = [~s({"type":"assistant","message":{}}\n), ~s({"type":"system"}\n), "junk\n"]
+
+    check all(
+            lines <- list_of(member_of([retry | other]), max_length: 20),
+            cut <- integer(0..2_000)
+          ) do
+      log = Enum.join(lines)
+      cut = min(cut, byte_size(log))
+      fold = Fold.take(Fold.new(), binary_part(log, 0, cut))
+      rest = binary_part(log, fold.offset, byte_size(log) - fold.offset)
+      fold = Fold.take(fold, rest)
+
+      assert fold.offset == byte_size(log)
+
+      assert Fold.progress(fold) ==
+               lines |> Enum.reject(&(&1 == retry)) |> Enum.join() |> byte_size()
+    end
+  end
+
   # Team.tla's fold[i] = "exited": delivered, its turn begun, the process gone with no result.
   test "a delivered message no result named is exited at the exit; one answered is not" do
     fold =
