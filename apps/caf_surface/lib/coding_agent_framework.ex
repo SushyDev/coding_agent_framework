@@ -72,7 +72,9 @@ defmodule CodingAgentFramework do
   **Once per start.** `start_link/1` makes `Acts`' `start_id`, reads the hooks' secret from the
   config's `secret_file` (`Intake.secret/1`, `<home>/intake.secret` by default, made at the
   first start), and writes each account's files with that secret, before any part starts. A
-  session held across a restart keeps its hooks: its settings name the same secret.
+  session held across a restart keeps its hooks: its settings name the same secret. After the
+  secret was replaced, the config's `previous_secret` keeps the old one accepted until its end
+  (`Intake.secrets/3`, F-878).
 
   **The config's keys** (F-188). The tree reads nothing but the config: each part's own
   options in its `parts` go over the tree's wiring (`Config.options/3`), the holder's too; a
@@ -286,7 +288,8 @@ defmodule CodingAgentFramework do
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
-         {:ok, secret} <- Intake.secret(c.secret_file),
+         {:ok, secrets} <- Intake.secrets(c.secret_file, c.previous_secret),
+         secret = Intake.Secrets.current(secrets),
          :ok <- prepare(c, accounts, programs, secret),
          # F-447: every live agent's own file, rebuilt as its launch would build it now.
          waiter = %{port: c.ports.intake, secret_file: c.secret_file},
@@ -294,7 +297,9 @@ defmodule CodingAgentFramework do
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
          :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
          {:ok, test_dbs} <- test_dbs(c, programs, agents) do
-      w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret: secret}
+      # The supervisor keeps `w`, so it holds the check, never a secret (F-878).
+      check = Intake.Secrets.checker(secrets)
+      w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret_check: check}
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
       w = Map.merge(w, %{mains_allowance: mains_allowance, pane_agents: pane_agents})
       {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs})}
@@ -2086,7 +2091,7 @@ defmodule CodingAgentFramework do
              max_timeout: c.run_timeout_bound
            ] ++ runs_pool(w)
 
-         opts = [intake: pid.(:intake), secret: w.secret, runs: runs]
+         opts = [intake: pid.(:intake), secret: w.secret_check, runs: runs]
          listener(c, :intake_http, plug: {Endpoint, opts}, port: c.ports.intake)
        end},
       # Right after the hooks' listener, so `rest_for_one` stops it first: its stop drains the

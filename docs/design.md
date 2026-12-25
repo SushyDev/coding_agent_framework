@@ -1996,6 +1996,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `extensions` | the app's bundles, each `{module, opts}`, made by the module's `bundle/2` | none |
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
 | `secret_file` | the file of the hooks' secret, never the secret itself | `<home>/intake.secret` |
+| `previous_secret` | the file of the secret it replaced and the UTC time its overlap ends, `%{file, until}` (F-878) | none |
 | `restarts` | the tree's `%{max_restarts, max_seconds}` | 3 in 5 s |
 | `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314) and `fd` (F-413); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) and the remote runs' drain's wait (F-354); the `Registry`'s `follow`, its next read while a turn is in flight, at most 60 s (F-731) | each part's; `follow` 1 s |
 | `remedies`, `remedy_bound` | the healer's allow-list and its caps' window | the healer's acts, 1 h |
@@ -2152,7 +2153,9 @@ the operator's console in IEx (F-146; the end-to-end run is `docs/e2e.md`); one 
 tree starts every part in the order each needs, the reaper first, and one `Cues` per instance;
 it makes the `start_id` of `Acts` once per start, and reads the hook secret, kept per home
 (`Intake.secret/1`: made at the first start, readable only by its user, changed only by a
-person, F-146's new-2, built in F-147), so a session held across a restart keeps its hooks. It
+person, F-146's new-2, built in F-147), so a session held across a restart keeps its hooks.
+A replaced secret is accepted beside the current one until the end `previous_secret` declares,
+judged at each post (`Intake.Secrets`, `HookSecret.tla`, F-878). It
 routes no cue by hand:
 each part declares the topics it reads, `Cues` routes them, and `Jobs` and `Services` cue like
 every other part, so no ticker sends a made-up topic (R11). It opens no part's table: the tree,

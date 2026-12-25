@@ -427,6 +427,19 @@ defmodule CodingAgentFramework.Config do
         iex> c.secret_file
         "/srv/caf/intake.secret"
 
+  - `previous_secret`: the hooks' secret that `secret_file`'s replaced, accepted beside it for a
+    declared time (F-878): `%{file: path, until: time}`, the absolute path of its file, another
+    than `secret_file`, and a UTC `DateTime`. The sessions that ran across the replacement post
+    with it. A start before `until` refuses when the file cannot be read or holds no secret
+    (`Intake.secrets/3`); from `until` on it is refused at each post, with no restart, and its
+    file is not read. nil by default: only the current secret is accepted;
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"},
+        ...>   user: "me", previous_secret: %{file: "/srv/caf/old.secret", until: nil})
+        {:refused, {:bad, :previous_secret}}
+
   - `restarts`: the tree's restart budget, `%{max_restarts: n, max_seconds: s}` as OTP's
     supervisor takes it: more than `n` restarts in `s` seconds end the tree, and the app's
     supervisor decides. `%{max_restarts: 3, max_seconds: 5}`, OTP's own, by default;
@@ -674,6 +687,7 @@ defmodule CodingAgentFramework.Config do
     :claude_settings_by_kind,
     :sync_bound,
     :run_timeout_bound,
+    :previous_secret,
     :handover
   ]
   # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
@@ -735,6 +749,7 @@ defmodule CodingAgentFramework.Config do
     repo_acts: %{},
     handover: nil,
     secret_file: nil,
+    previous_secret: nil,
     restarts: %{max_restarts: 3, max_seconds: 5},
     parts: %{},
     remedies: Watch.default_remedies(),
@@ -977,6 +992,9 @@ defmodule CodingAgentFramework.Config do
       not secret_file?(Map.get(fields, :secret_file)) ->
         {:refused, {:bad, :secret_file}}
 
+      not previous_secret?(fields) ->
+        {:refused, {:bad, :previous_secret}}
+
       not restarts?(Map.get(fields, :restarts, %{max_restarts: 3, max_seconds: 5})) ->
         {:refused, {:bad, :restarts}}
 
@@ -1188,6 +1206,22 @@ defmodule CodingAgentFramework.Config do
 
   defp secret_file?(nil), do: true
   defp secret_file?(path), do: path?(path)
+
+  # The same file under both keys would be no replacement: refused, not read twice.
+  defp previous_secret?(fields) do
+    current = Map.get(fields, :secret_file) || Path.join(fields.home, "intake.secret")
+
+    case Map.get(fields, :previous_secret) do
+      nil ->
+        true
+
+      %{file: file, until: %DateTime{time_zone: "Etc/UTC"}} = previous ->
+        map_size(previous) == 2 and path?(file) and Path.expand(file) != Path.expand(current)
+
+      _ ->
+        false
+    end
+  end
 
   defp path?(path), do: is_binary(path) and Path.type(path) == :absolute
 

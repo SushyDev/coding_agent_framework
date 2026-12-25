@@ -4,6 +4,8 @@ defmodule CodingAgentFramework.Endpoint do
   `CodingAgentFramework.Runs.Plug` (a heavy command's wrapper asking for its lease, F-171),
   and everything else to `CodingAgentFramework.Intake.Plug` (the hooks). Options: `intake:`
   and `secret:`, as `Intake.Plug` takes them, and `runs:`, `Runs.Plug`'s own but the secret.
+  The tree gives `secret:` as `Intake.Secrets.checker/2` makes it, so both plugs judge a post
+  by the same secrets and the same clock (F-878).
 
       iex> opts = CodingAgentFramework.Endpoint.init(intake: self(), secret: "s3",
       ...>   runs: [scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end])

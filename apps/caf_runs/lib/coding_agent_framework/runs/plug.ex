@@ -182,15 +182,13 @@ defmodule CodingAgentFramework.Runs.Plug do
 
   @impl true
   def init(opts) do
-    secret = Keyword.fetch!(opts, :secret)
-
     %{
       scheduler: Keyword.fetch!(opts, :scheduler),
       units: Keyword.fetch!(opts, :units),
       # A pool run's units, without a host's room (F-623); nil refuses a pool run.
       pool_units: Keyword.get(opts, :pool_units),
       # Kept behind a function, so a crash report or `inspect` of the options never shows it.
-      secret: fn -> secret end,
+      secret: checker(Keyword.fetch!(opts, :secret)),
       beat: Keyword.get(opts, :beat, @beat),
       rejoin: Keyword.get(opts, :rejoin, @rejoin),
       wait: Keyword.get(opts, :wait, Runs.wait()),
@@ -227,6 +225,16 @@ defmodule CodingAgentFramework.Runs.Plug do
     }
   end
 
+  # `secret:` is the one secret, or the app's own function of a given one (F-878), which the
+  # tree makes from the current secret and the one it replaced.
+  defp checker(check) when is_function(check, 1), do: check
+
+  defp checker(secret) when is_binary(secret) do
+    fn given ->
+      if Plug.Crypto.secure_compare(given, secret), do: {:ok, :current}, else: :refused
+    end
+  end
+
   @impl true
   def call(conn, opts) do
     given = get_req_header(conn, @header)
@@ -235,7 +243,7 @@ defmodule CodingAgentFramework.Runs.Plug do
     with {:path, ["runs"]} <- {:path, conn.path_info},
          {:method, "POST"} <- {:method, conn.method},
          {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
-         {:secret, true} <- {:secret, secret?(given, opts.secret.())},
+         {:secret, {:ok, _which}} <- {:secret, check(given, opts.secret)},
          {:ok, body, conn} <- read_body(conn, length: @max_body) do
       fields = URI.decode_query(body)
 
@@ -255,8 +263,8 @@ defmodule CodingAgentFramework.Runs.Plug do
     end
   end
 
-  defp secret?([given], secret), do: Plug.Crypto.secure_compare(given, secret)
-  defp secret?(_, _), do: false
+  defp check([given], check), do: check.(given)
+  defp check(_, _), do: :refused
 
   # F-456, `RunFollow.tla`'s `Tell`: a wrapper whose stream ended before its run did reads its
   # run's row by run id. An ended row answers its end line; an open one `follow`, after up to
