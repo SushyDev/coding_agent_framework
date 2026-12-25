@@ -38,6 +38,33 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
   defp launch(ctx, kind), do: read!(Path.join([ctx.dir, "framework", "#{kind}.settings.json"]))
   defp row(ctx), do: with({:ok, rows} <- LiveKeys.read(ctx.at), do: rows[@key])
 
+  test "a row in a state of a newer build is left alone, and so is its key in the file", ctx do
+    assert {:ok, _} = prepare(ctx, %{@key => false})
+    assert row(ctx).state == :written
+    state = "UPDATE account_settings SET state = 'paused'"
+    table = "CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY);"
+    {:ok, _} = Store.write(ctx.live.db, table, &Store.query(&1, state, []), wait: 1_000)
+    before = row(ctx)
+    assert before.state == :unknown
+
+    # Our value, another and none, each with the key declared the same, anew and no more.
+    for held <- [%{@key => false}, %{@key => true}, %{}],
+        declared <- [%{@key => false}, %{@key => true}, %{}] do
+      write!(ctx.user, held)
+      live = %{ctx.live | rev: 2}
+      assert {:ok, _} = prepare(ctx, declared, %{live: live})
+      assert Map.take(read!(ctx.user), [@key]) == held
+      assert row(ctx) == before
+      # A new session still gets the declared value.
+      assert Map.take(launch(ctx, :parent), [@key]) == declared
+    end
+
+    sql = "SELECT state FROM account_settings"
+
+    assert {:ok, [["paused"]]} =
+             Store.write(ctx.live.db, table, &Store.query(&1, sql, []), wait: 1_000)
+  end
+
   # Another writer, who writes just before the reads whose numbers `at` names; the first is 1.
   defp reader(at, change) do
     count = :counters.new(1, [])
