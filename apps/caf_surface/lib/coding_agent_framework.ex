@@ -2144,7 +2144,7 @@ defmodule CodingAgentFramework do
   # What both lists read.
   defp wiring(w, notify) do
     %{c: c, programs: p, db: db} = w
-    grants = Grants.new(fn -> Sessions.Agents.read_tree(w.agents) end, operator: c.operator)
+    grants = Grants.new(fn -> Sessions.Agents.read_edges(w.agents) end, operator: c.operator)
     {host, every} = {c.workstation, c.interval}
     # A job or service on the workstation runs with the home's tool state and devenv's PATH.
     held_env = c.env.tools ++ [{"PATH", c.env.path}]

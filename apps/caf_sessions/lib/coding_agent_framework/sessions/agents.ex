@@ -169,6 +169,15 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec read_tree(t) :: [map]
   def read_tree(agents), do: tree(rows(agents))
 
+  @doc """
+  The tree as `Grants` asks it: each agent's `name`, `project` and `parent`, and nothing else of
+  its row (F-900). It holds the agents `read_tree/1` holds, an ended one too, in no order.
+  """
+  @spec read_edges(t) :: [
+          %{name: String.t(), project: String.t() | nil, parent: String.t() | nil}
+        ]
+  def read_edges(%__MODULE__{db: db, host: host}), do: Table.edges(db, host)
+
   @doc "The tree of `rows`, as the module doc says: a total function of the rows it is given."
   @spec tree([row]) :: [map]
   def tree(rows) when is_list(rows) do
@@ -177,7 +186,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   @doc """
   Whether a row is an agent of the tree: a main session's always, a delegate's when it names
-  its parent. A row of no known kind is none.
+  its parent. A row of no known kind is none. `Table.edges/2` asks the same in SQL.
 
       iex> CodingAgentFramework.Sessions.Agents.holds?(%{kind: "delegate", parent: "m", status: "ended"})
       true

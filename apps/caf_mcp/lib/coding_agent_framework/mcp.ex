@@ -1291,6 +1291,8 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp listed(ctx, agent) do
+    ctx = read_once(ctx)
+
     own =
       if agent == Grants.operator(ctx.grants),
         do: ctx.tools,
@@ -1316,6 +1318,10 @@ defmodule CodingAgentFramework.MCP do
   @spec extensions(term, pos_integer, pos_integer) :: {:ok, [map]} | {:refused, term}
   def extensions(extensions, tool_timeout, margin),
     do: Extension.check(extensions, taken_names(), tool_timeout - margin)
+
+  # For a request that asks `Grants` more than once: every check of it asks one reading of the
+  # tree, so a list of tools reads no agent row again for each of the app's tools (F-900).
+  defp read_once(ctx), do: %{ctx | grants: Grants.read(ctx.grants)}
 
   # A renamed tool's old name and an alias stay the framework's, so no app tool hides them.
   defp taken_names, do: Enum.map(@tools, & &1.name) ++ Renamed.names()
@@ -1671,6 +1677,8 @@ defmodule CodingAgentFramework.MCP do
   # An agent's end of a delegate answers once its claim is taken, and its outcome comes as a
   # message (F-709); the operator's, which no message reaches, answers its outcome.
   defp act(ctx, caller, _id, "end", %{"agent" => agent} = a) when is_binary(agent) do
+    ctx = read_once(ctx)
+
     case Grants.parent(ctx.grants, agent) do
       {:refused, :main_has_no_parent} ->
         end_main(ctx, caller, agent, a)
@@ -1701,6 +1709,7 @@ defmodule CodingAgentFramework.MCP do
   defp act(ctx, caller, _id, "move", %{"agent" => agent} = a) when is_binary(agent) do
     with true <- is_nil(a["to"]) or is_binary(a["to"]) or {:refused, {:bad, :args}},
          true <- ctx.mover != nil or {:refused, :no_mover},
+         ctx = read_once(ctx),
          :ok <- Grants.may_fix?(ctx.grants, caller, agent, :move),
          {:ok, key} <- move_key(ctx, agent) do
       {mod, server} = ctx.mover
@@ -1999,6 +2008,8 @@ defmodule CodingAgentFramework.MCP do
   # delegate reads the leases and requests asked under its own name alone (a run's wrapper asks
   # under its agent's), and every host. The bound is this endpoint's step.
   defp act(ctx, caller, _id, "leases", args) do
+    ctx = read_once(ctx)
+
     with :ok <- Grants.may_use?(ctx.grants, caller),
          true <- ctx.scheduler != nil or {:refused, :no_scheduler},
          {:ok, opts} <- view_args(args) do
@@ -2234,6 +2245,7 @@ defmodule CodingAgentFramework.MCP do
   defp fix_act(ctx, caller, agent, tool, a, claimed \\ fn _id -> :ok end) do
     with {:ok, fix} <- fix(tool, a),
          :ok <- forced_by(ctx, caller, fix),
+         ctx = read_once(ctx),
          :ok <- may_fix(ctx, caller, agent, fix),
          {:ok, by} <- fixer(ctx, agent, tool) do
       by = %{

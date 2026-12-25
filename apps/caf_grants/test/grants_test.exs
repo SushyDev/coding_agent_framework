@@ -60,6 +60,29 @@ defmodule CodingAgentFramework.GrantsTest do
     end
   end
 
+  property "a tree read once answers each check as a tree read at each does" do
+    check all tree <- tree_gen() do
+      each = grants(tree)
+      once = Grants.read(each)
+      names = ["nobody" | Map.keys(places(tree))]
+      scope = %{roles: [:main], projects: ["app"]}
+
+      for c <- names do
+        assert Grants.parent(once, c) == Grants.parent(each, c)
+        assert Grants.main_project(once, c) == Grants.main_project(each, c)
+        assert Grants.may_call?(once, c, scope) == Grants.may_call?(each, c, scope)
+        for t <- names, do: assert(Grants.may_fix?(once, c, t) == Grants.may_fix?(each, c, t))
+      end
+    end
+
+    # A tree every check refuses is refused from one reading too.
+    two = [%{name: "d", parent: "a"}, %{name: "d", parent: "b"}]
+    grants = Grants.read(Grants.new(fn -> two end))
+    assert Grants.may_use?(grants, "d") == {:refused, {:two_parents, "d"}}
+    reserved = Grants.new(fn -> [%{name: "op", parent: nil}] end, operator: "op")
+    assert Grants.may_use?(Grants.read(reserved), "op") == {:refused, {:reserved, "op"}}
+  end
+
   property "OnlyParentFixes, NoSelfFix, MainFixedByOperatorOnly: a parent's or the operator's" do
     check all tree <- tree_gen() do
       places = places(tree)
