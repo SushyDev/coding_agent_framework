@@ -117,12 +117,12 @@ defmodule CodingAgentFramework.Store.Reads do
     )
   end
 
-  defp ms(us), do: Float.round(us / 1000, 1)
+  defp ms(us), do: :erlang.float_to_binary(us / 1000, decimals: 1)
 
-  # The connection's file, asked of SQLite once. The key is the reference's text, which does not
-  # keep the connection open as the reference would.
+  # The connection's file, asked of SQLite once. The key is a hash of its reference, which cannot
+  # keep the connection open as the reference itself would.
   defp file(files, db) do
-    id = :erlang.ref_to_list(db)
+    id = :erlang.phash2(db, 4_294_967_296)
 
     case files do
       %{^id => file} -> {file, files}
