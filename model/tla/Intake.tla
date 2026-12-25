@@ -152,9 +152,12 @@
 (*    the row says "held" until there is evidence.                         *)
 (* 5. The evidence is the call's result line in the agent's transcript,    *)
 (*    which Claude Code writes on the host's disk whether the node runs or *)
-(*    not. A line that says the call was refused, by whomever: it never    *)
-(*    ran, and what it took is given back. Any other: it ran. A broken     *)
-(*    connection, a restart or a missing PostToolUse is no evidence.       *)
+(*    not. A line that says a hook or a rule refused the call: it never    *)
+(*    ran, and what it took is given back. A line that says a person       *)
+(*    rejected it tells nothing: an interrupt writes the same one whether  *)
+(*    the tool ran or its hook still held it. The outcome is unknown, as   *)
+(*    in rule 6. Any other line: it ran. A broken connection, a restart or *)
+(*    a missing PostToolUse is no evidence.                                *)
 (* 6. A line comes for every call, unless the agent's process ends first.  *)
 (*    Then nothing will ever tell. The outcome is unknown: a grant is not  *)
 (*    given back, and the person who gave it is told, who may give         *)
@@ -221,6 +224,7 @@ Breaks == {
     "NeverBack",        \* what the allow of a refused call took is not given back
     "BackAtBreak",      \* what an allow took is given back once the call's connection is gone
     "NoLineBack",       \* what an allow took is given back when no line can come any more
+    "RejectedBack",     \* a line that a person rejected the call is taken as one that never ran
     "LateRowStays",     \* only a line read after what the allow took was written settles it
     "SharesDoubt"       \* a repeated call is allowed with what the first one still holds
 }
@@ -269,14 +273,15 @@ VARIABLES
     handed,    \* c -> what Intake handed the plug for c, in order: "decision" or "empty"
     twrong,    \* decisions that took another call's hold: none, as each names its own
     ncall,     \* c -> the call on a node: "none", "asking" (its hook has no connection), "in" (the
-               \*      node has it), "go" (let run), "running", "ended", "refused", or "cut" (its
-               \*      process ended before its line was written)
+               \*      node has it), "go" (let run), "running", "ended", "refused",
+               \*      "rejected" (a person interrupted it, before its tool ran or while it ran), or
+               \*      "cut" (its process ended before its line was written)
     nrow,      \* table: c -> its decision: "none", "allow", "deny", "refuse", or "pass" (a break's)
     take,      \* table: c -> what its allow took: "none", "held", "used", "back" or "unknown"
     deciding,  \* in memory: the calls whose rules run on the node
     seen,      \* table: the calls whose end the node has read: the line, or, once the process
                \*      that made the call is gone, that there is none
-    line,      \* c -> its result line in the transcript: "none", "ran" or "refused"
+    line,      \* c -> its result line in the transcript: "none", "ran", "refused" or "rejected"
     ran,       \* ghost: the calls whose tool ran
     alive,     \* the agent's process on the node lives
     deaths,    \* its ends so far
@@ -697,10 +702,17 @@ CallEnds(c) ==
     /\ ncall[c] = "running" /\ ncall' = [ncall EXCEPT ![c] = "ended"]
     /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
 
-\* Claude Code writes the call's result line, soon but not at once.
+\* A person interrupts the call, while its hook still holds it, before its tool runs or while it runs.
+CallInterrupted(c) ==
+    /\ alive /\ ncall[c] \in {"asking", "in", "go", "running"}
+    /\ ncall' = [ncall EXCEPT ![c] = "rejected"]
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
+
+\* Claude Code writes the call's result line, soon but not at once. The one of an interrupt does not
+\* say whether the tool ran.
 LineWritten(c) ==
-    /\ ncall[c] \in {"refused", "ended"} /\ line[c] = "none"
-    /\ line' = [line EXCEPT ![c] = IF ncall[c] = "ended" THEN "ran" ELSE "refused"]
+    /\ ncall[c] \in {"refused", "rejected", "ended"} /\ line[c] = "none"
+    /\ line' = [line EXCEPT ![c] = IF ncall[c] = "ended" THEN "ran" ELSE ncall[c]]
     /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, ran, alive, deaths>>
 
 \* The agent's process ends at any step. A call with no line yet never gets one.
@@ -724,6 +736,8 @@ EndRead(c) ==
                   IF @ # "held" THEN @
                   ELSE CASE line[c] = "ran" -> "used"
                          [] line[c] = "refused" -> IF Break = "NeverBack" THEN "held" ELSE "back"
+                         [] line[c] = "rejected" ->
+                              IF Break = "RejectedBack" THEN "back" ELSE "unknown"
                          [] OTHER -> IF Break = "NoLineBack" THEN "back" ELSE "unknown"]
     /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, line, ran, alive, deaths>>
 
@@ -1000,7 +1014,8 @@ Next ==
          \/ ToolSettled(c)
     \/ \E c \in NodeCalls :
          \/ CallMade(c) \/ CallAsked(c) \/ CallDecided(c) \/ CallDeadline(c) \/ CallAnswered(c)
-         \/ HookGivesUp(c) \/ CallRuns(c) \/ CallEnds(c) \/ LineWritten(c)
+         \/ HookGivesUp(c) \/ CallRuns(c) \/ CallEnds(c) \/ CallInterrupted(c)
+         \/ LineWritten(c)
          \/ EndRead(c) \/ LateRowBack(c) \/ TakeGuessed(c)
     \/ AgentDies \/ AgentResumed
     \/ \E e \in Events : Posted(e) \/ Stored(e) \/ Acked(e) \/ AckedFirst(e) \/ StoredLate(e)
@@ -1064,10 +1079,11 @@ TypeOK ==
     /\ cb \in [Calls -> {"none", "asked", "decision", "pass", "used"}]
     /\ HT!TypeOK
     /\ \A c \in Calls : tconn[c] => up
-    /\ ncall \in [NodeCalls -> {"none", "asking", "in", "go", "running", "ended", "refused", "cut"}]
+    /\ ncall \in [NodeCalls -> {"none", "asking", "in", "go", "running", "ended", "refused",
+                              "rejected", "cut"}]
     /\ nrow \in [NodeCalls -> {"none", "allow", "deny", "refuse", "pass"}]
     /\ take \in [NodeCalls -> {"none", "held", "used", "back", "unknown"}]
-    /\ line \in [NodeCalls -> {"none", "ran", "refused"}]
+    /\ line \in [NodeCalls -> {"none", "ran", "refused", "rejected"}]
     /\ deciding \subseteq NodeCalls /\ seen \subseteq NodeCalls
     /\ ran \subseteq NodeCalls /\ alive \in BOOLEAN /\ deaths \in 0..MaxDeaths
     /\ prog \in [Waiters -> {"none", "waiting", "woke", "idle", "failed", "gone"}]
@@ -1139,9 +1155,9 @@ SeatOnce == ~Once => Cardinality({c \in NodeCalls : ncall[c] = "running"}) <= 1
 \* that ran, and "unknown" only where nothing tells.
 TakeIsTrue ==
     \A c \in NodeCalls :
-      /\ take[c] = "back" => c \notin ran /\ ncall[c] \in {"refused", "cut"}
+      /\ take[c] = "back" => c \notin ran /\ ncall[c] \in {"refused", "rejected", "cut"}
       /\ take[c] = "used" => c \in ran
-      /\ take[c] = "unknown" => line[c] = "none"
+      /\ take[c] = "unknown" => line[c] \in {"none", "rejected"}
 
 \* A stored decision stands, however often its call is asked again.
 DecisionStands == [][\A c \in NodeCalls : nrow[c] # "none" => nrow'[c] = nrow[c]]_vars
