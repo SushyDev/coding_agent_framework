@@ -101,6 +101,54 @@ defmodule CodingAgentFramework.Sessions.NarrowReadsTest do
     assert [@all <> _] = plans(ctx, &Table.processes(&1, "ws"))
   end
 
+  @kept ~w(id name role account session_id)a
+
+  test "sessions_since/2, kept by id, holds what every row holds after each write", ctx do
+    # A write that changes one of these is a write the feed clock stamps.
+    assert @kept -- [:id | Table.fed()] == []
+
+    held = fn {rows, version} ->
+      changed = Agents.sessions_since(ctx.agents, version)
+      rows = Map.merge(rows, Map.new(changed, &{&1.id, Map.take(&1, @kept)}))
+      assert rows == Map.new(Agents.rows(ctx.agents), &{&1.id, Map.take(&1, @kept)})
+      {rows, Enum.max([version | Enum.map(changed, & &1.version)])}
+    end
+
+    # The rows of the setup have version 0, as an earlier build's.
+    first = held.({%{}, -1})
+
+    Enum.reduce(1..150, first, fn n, kept ->
+      write(ctx.db, n)
+      held.(kept)
+    end)
+
+    [%{id: id} | _] = Table.rows(ctx.db, "ws")
+    {_, version} = held.({%{}, -1})
+    Table.update(ctx.db, id, session_id: "last")
+    assert [%{id: ^id, session_id: "last"}] = Agents.sessions_since(ctx.agents, version)
+
+    assert ["SEARCH agents USING INDEX agents_version (host=? AND version>?)"] =
+             plans(ctx, &Table.sessions_since(&1, "ws", 5))
+  end
+
+  # One write of each kind `Sessions` makes, of a row of either host.
+  defp write(db, n) do
+    host = Enum.random(@hosts)
+    name = Enum.random(@names)
+    session = Enum.random([nil, "s1", "s2", "s#{n}"])
+    start = %{host: host, name: name, socket: name, role: "parent", session_id: session}
+
+    case {Table.get(db, host, name), Enum.random(1..5)} do
+      {nil, 1} -> Table.declare(db, host, name, "app")
+      {nil, 2} -> Table.imported(db, host, name, %{account: "work", session_id: session})
+      {nil, _} -> Table.starting(db, start)
+      {_, 1} -> Table.starting(db, %{start | role: "delegate"})
+      {row, 2} -> Table.update(db, row.id, account: Enum.random(~w(work home)))
+      {row, 3} -> Table.update(db, row.id, status: Enum.random(Table.statuses()))
+      {row, _} -> Table.update(db, row.id, session_id: session)
+    end
+  end
+
   test "the reads of a file by status are its rows of those statuses", ctx do
     {:ok, rows} = Agents.read_only(ctx.path, "ws")
     running = Enum.filter(rows, &(&1.status == "running"))

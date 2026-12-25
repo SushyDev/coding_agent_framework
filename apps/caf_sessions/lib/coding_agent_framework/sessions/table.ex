@@ -646,12 +646,16 @@ defmodule CodingAgentFramework.Sessions.Table do
   @spec limited(db, String.t()) :: [row]
   def limited(db, host), do: select(db, "host = ?1 AND usage_limit IS NOT NULL", [host])
 
-  @doc "Each of the host's rows with a session, oldest first (F-870): these five columns."
-  @spec sessions(db, String.t()) :: [map]
-  def sessions(db, host) do
-    columns = [:id, :name, :role, :account, :session_id]
-
-    Store.select(db, "agents", columns, "host = ?1 AND session_id IS NOT NULL ORDER BY id", [host])
+  @doc """
+  The host's rows stamped past `version`, in no order, as these five columns and the `version`,
+  by `agents_version` (F-905). -1 asks for every row, one an earlier build wrote (0) too. Each
+  of the five but `id`, which never changes, is `fed/0`, so a write that changes one stamps
+  its row.
+  """
+  @spec sessions_since(db, String.t(), integer) :: [map]
+  def sessions_since(db, host, version) do
+    columns = [:id, :name, :role, :account, :session_id, :version]
+    Store.select(db, "agents", columns, "host = ?1 AND version > ?2", [host, version])
   end
 
   # As `Agents.ended?/1`; the IN lets a read use `agents_status`.

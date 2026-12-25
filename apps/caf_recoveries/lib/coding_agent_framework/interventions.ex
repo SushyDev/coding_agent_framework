@@ -47,6 +47,10 @@ defmodule CodingAgentFramework.Interventions do
   read is not one with no interrupts: its place is not kept, and a cue's check that met one
   checks again after `again_after:`. The check's answer does not name it.
 
+  Who has which session is kept in memory too, and a check reads only the agent rows stamped
+  since the last one (F-905, `Sessions.Agents.sessions_since/2`): the feed clock's version makes
+  each kept row stale. The first check after a start reads every row.
+
   The embedding app's tree starts one per host, after `Acts`, `Transcripts` and `Mailbox`. It
   reads at start, at each cue of `intake` or `transcripts` (`reads/0`), and by `check/2`.
 
@@ -161,6 +165,8 @@ defmodule CodingAgentFramework.Interventions do
         # the stored place, and the states keep each fact to one row.
         seen: nil,
         past: past,
+        # F-905: who has which session, as `who/1` last read it.
+        who: %{version: -1, rows: %{}, interactive: %{}, by_session: %{}},
         # F-870: by `{agent, account, session}`, how far `Transcripts` had read when the last
         # check that recorded looked at that transcript.
         looked: %{},
@@ -235,10 +241,7 @@ defmodule CodingAgentFramework.Interventions do
 
   # Answers the reply, whether a transcript could not be read, and the state.
   defp check_now(s) do
-    rows = Sessions.Agents.sessions(s.agents)
-    interactive = for r <- rows, not Sessions.Agents.headless?(r), into: %{}, do: {r.name, r}
-    # A move keeps the session's id on its new account, so the id alone names the agent.
-    by_session = Map.new(rows, &{&1.session_id, &1.name})
+    %{who: %{interactive: interactive, by_session: by_session}} = s = who(s)
     {typed, past} = typed(s, interactive, by_session)
     {interrupts, looked, unread} = moved(s, Map.values(interactive))
     facts = typed ++ interrupts
@@ -258,6 +261,32 @@ defmodule CodingAgentFramework.Interventions do
 
       {other, s} ->
         {other, unread, s}
+    end
+  end
+
+  # Reads the agent rows that changed since the last read, and keeps the others (F-905). A row is
+  # stamped with a higher version by each write that changes what is kept of it, and none is ever
+  # deleted, so what is kept is what the table holds (`Agents.sessions_since/2`).
+  defp who(%{who: who} = s) do
+    case Sessions.Agents.sessions_since(s.agents, who.version) do
+      [] ->
+        s
+
+      changed ->
+        rows = Map.merge(who.rows, Map.new(changed, &{&1.id, &1}))
+        held = rows |> Map.values() |> Enum.filter(& &1.session_id) |> Enum.sort_by(& &1.id)
+
+        who = %{
+          version: changed |> Enum.map(& &1.version) |> Enum.max(),
+          rows: rows,
+          interactive:
+            for(r <- held, not Sessions.Agents.headless?(r), into: %{}, do: {r.name, r}),
+          # A move keeps the session's id on its new account, so the id alone names the agent. Of
+          # two agents with one session, the newer row's.
+          by_session: Map.new(held, &{&1.session_id, &1.name})
+        }
+
+        %{s | who: who}
     end
   end
 

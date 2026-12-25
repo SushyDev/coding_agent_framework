@@ -144,12 +144,16 @@ defmodule CodingAgentFramework.Sessions.Agents do
     do: Table.in_sessions(db, host, for(id <- ids, is_binary(id), uniq: true, do: id))
 
   @doc """
-  Which agent has which session: of each of the host's rows with a session, every status,
-  oldest first, its `id`, `name`, `role`, `account` and `session_id` alone (F-870), so a reader
-  of every agent's session does not read the rest of each ended row. `headless?/1` reads it.
+  Which agent has which session, of each row that changed since `version`: its `id`, `name`,
+  `role`, `account`, `session_id` (nil for none) and `version`, every status, in no order
+  (F-905). -1 gives every row. A reader that keeps them by `id` and asks past the highest
+  `version` it has seen holds what the table holds: a write that changes one of these stamps
+  its row with a higher version in the same transaction (`Store.Clock`), and no row is ever
+  deleted. `headless?/1` reads such a row.
   """
-  @spec sessions(t) :: [map]
-  def sessions(%__MODULE__{db: db, host: host}), do: Table.sessions(db, host)
+  @spec sessions_since(t, integer) :: [map]
+  def sessions_since(%__MODULE__{db: db, host: host}, version),
+    do: Table.sessions_since(db, host, version)
 
   @doc """
   Every row of the host in the directory `cwd`, oldest first, by the index `agents_cwd`. `cwd`
