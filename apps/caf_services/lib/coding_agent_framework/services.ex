@@ -527,6 +527,53 @@ defmodule CodingAgentFramework.Services do
     end
   end
 
+  @doc """
+  One look at what `wait/4` waits for, with no wait, for a caller that comes back later: a held
+  wait (F-888). `since` is nil at the first look, then what the last look's `{:open, since}`
+  gave. `timeout` (ms) bounds each of its reads.
+
+    * `{:ok, met}`: what `wait/4` answers once met.
+    * `{:ok, :exited}`: the start that `since` names has ended, also when another one runs now. The
+      log is read after that, so a line that is there comes first.
+    * `{:open, since}`: not yet. `since` holds the start's `pid`, `started` and `log_from`, and
+      `from`, the byte of the log that a line's next look begins at.
+    * `{:unknown, {:state, state}}`: at the first look, the service is on its way to a start.
+
+      Services.look(services, "db", {:line, "ready"}, nil, 2_000)
+      #=> {:open, %{pid: 4242, started: "Sat Nov 14 09:00:00 2026", log_from: 0, from: 412}}
+  """
+  @spec look(GenServer.server(), String.t(), term, map | nil, pos_integer) ::
+          {:ok, term} | {:open, map} | {:refused, term} | {:unknown, term}
+  def look(services, name, until, since, timeout) do
+    with {:ok, until} <- until_ok(until),
+         {:ok, row} <- row_of(services, name),
+         :ok <- if(since == nil, do: started(row), else: :ok),
+         {:ok, ctx} <- context(services, row, timeout),
+         {:ok, nc} <- nc(ctx, until) do
+      now = Map.take(row, [:pid, :started, :log_from])
+      since = since || now
+      from = since[:from] || since.log_from || 0
+      until = with {:line, regex, :start} <- until, do: {:line, regex, from}
+      same? = {since.pid, since.started} == {now.pid, now.started}
+      state = Holder.state(%{ctx.holder | timeout: timeout}, ctx.name)
+
+      case {met(Map.put(ctx, :nc, nc), until, timeout), state} do
+        {{:ok, _} = met, _} -> met
+        {{:no, _}, _} when not same? -> {:ok, :exited}
+        {{:no, _}, {:ok, dead}} when dead in [:absent, :stale] -> {:ok, :exited}
+        {{:no, {:line, _, next}}, {:ok, _}} -> {:open, Map.put(since, :from, next)}
+        {{:no, _}, {:ok, _}} -> {:open, since}
+        _ -> {:unknown, :dropped}
+      end
+    end
+  end
+
+  # Its pid is not known yet, so nothing says which start is meant.
+  defp started(%{state: state}) when state in ~w(asked starting restarting),
+    do: {:unknown, {:state, state}}
+
+  defp started(_row), do: :ok
+
   defp from_start({:line, regex, :start}, row), do: {:line, regex, row.log_from || 0}
   defp from_start(until, _row), do: until
 

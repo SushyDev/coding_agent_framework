@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.WaitsKindsTest do
 
   defp kinds(readers) do
     none = fn _ -> {:unknown, :not_played} end
-    none = %{run: none, job: none, started: none, running: none, lines: 1_000}
+    none = %{run: none, job: none, started: none, running: none, service: fn _, _, _ -> none end}
+    none = Map.put(none, :each, scaled(1_000))
     Kinds.new(Map.merge(none, readers))
   end
 
@@ -92,6 +93,56 @@ defmodule CodingAgentFramework.WaitsKindsTest do
 
     assert_received {:ps, [{7, @start}, {8, @start}, {9, @start}, {10, @start}]}
     refute_received {:ps, _}
+  end
+
+  test "a service is waited on from the start that runs at the ask, each in its own process" do
+    test = self()
+    since = %{pid: 7, started: @start, log_from: 5}
+
+    look = fn name, until, given ->
+      send(test, {:look, name, until, given})
+
+      case {name, until, given} do
+        {"db", {:line, _}, %{from: 90}} -> {:ok, {:line, "ready", 96}}
+        {"db", {:line, _}, _} -> {:open, Map.put(since, :from, 90)}
+        {"db", :exit, _} -> {:open, since}
+        {"web", {:port, port}, _} -> {:ok, {:port, port}}
+        {"old", _, nil} -> {:open, since}
+        {"old", _, _} -> {:ok, :exited}
+        {"slow", _, nil} -> {:open, since}
+        {"slow", _, _} -> receive(do: (:never -> :ok))
+        {name, _, nil} when name != "gone" -> {:refused, {:no_service, name}}
+        {"gone", _, nil} -> {:open, since}
+        {"gone", _, _} -> {:refused, {:no_service, "gone"}}
+      end
+    end
+
+    kind = kinds(%{service: look})["service"]
+    assert {kind.cues, kind.needs} == {["services"], ["until"]}
+    take = &kind.take.(%{"service" => &1, "until" => &2})
+
+    assert take.("web", %{"port" => 80}) == {:ended, "Port 80 listens."}
+    assert take.("none", "exit") == {:refused, {:no_service, "none"}}
+    assert take.(7, "exit") == {:refused, {:bad, "service"}}
+
+    for bad <- ["end", %{"line" => 1}, %{"line" => "a", "port" => 1}, 5],
+        do: assert(take.("db", bad) == {:refused, {:bad, "until"}})
+
+    assert {:ok, line} = take.("db", %{"line" => "ready"})
+    [exit, old, slow, gone] = for n <- ~w(db old slow gone), do: elem(take.(n, "exit"), 1)
+
+    assert kind.read.(Map.new([line, exit, old, slow, gone], &{&1, nil})) == %{
+             line => {:open, "90"},
+             exit => :open,
+             old => {:ended, "The service exited."},
+             slow => {:unknown, :timeout},
+             gone => :gone
+           }
+
+    # The start that ran at the ask is what each later look is given, and a line's place.
+    given = Map.put(since, :from, nil)
+    assert_received {:look, "db", {:line, "ready"}, ^given}
+    assert kind.read.(%{line => "90"}) == %{line => {:ended, "Its line: ready"}}
   end
 
   defmodule Landing do

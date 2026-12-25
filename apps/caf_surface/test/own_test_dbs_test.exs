@@ -111,6 +111,8 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     hold = &MCP.call(parts.mcp, "app-main", "hold_wait", %{"on" => &1, "timeout" => 3_600_000})
     assert hold.(%{"run" => "run-none"}) == {:refused, {:no_run, "run-none"}}
     assert hold.(%{"job" => "job-none"}) == {:refused, {:no_job, "job-none"}}
+    service = %{"service" => "none", "until" => "exit"}
+    assert hold.(service) == {:refused, {:no_service, "none"}}
 
     # It ends once the port that holds its input closes.
     port = Port.open({:spawn_executable, program!(:sh)}, args: ["-c", "read x"])
@@ -187,7 +189,7 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     hold = &MCP.call(parts.mcp, "app-main", "hold_wait", %{"on" => &1, "timeout" => 3_600_000})
     on = %{"app-start" => "app"}
 
-    assert hold.(%{"x" => 1}) == {:refused, {:no_kind, ~w(app-start job line pid run)}}
+    assert hold.(%{"x" => 1}) == {:refused, {:no_kind, ~w(app-start job line pid run service)}}
     assert hold.(%{"line" => "^ready"}) == {:refused, {:needs, ~w(file from)}}
     # A read alone cannot tell the new start from the one that runs.
     assert hold.(on) == {:refused, {:needs, ["since"]}}

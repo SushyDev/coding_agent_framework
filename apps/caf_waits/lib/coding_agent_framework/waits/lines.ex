@@ -16,6 +16,8 @@ defmodule CodingAgentFramework.Waits.Lines do
     Each file is read in a process of its own, so that is the answer of its own wait alone.
   """
 
+  alias CodingAgentFramework.Waits.Kind
+
   @block 1_048_576
   @blocks 16
   @before 64
@@ -39,7 +41,21 @@ defmodule CodingAgentFramework.Waits.Lines do
   """
   @spec kind(pos_integer) :: map
   def kind(timeout),
-    do: %{needs: ["file", "from"], cues: [], take: &take/1, read: &read(&1, timeout)}
+    do: %{
+      needs: ["file", "from"],
+      cues: [],
+      take: &take/1,
+      read: &Kind.each(&1, timeout, fn key, mark -> read_one(key, mark) end)
+    }
+
+  @doc """
+  The end of a wait by the line that matched, cut to #{@shown} characters.
+
+      iex> CodingAgentFramework.Waits.Lines.ended("ready")
+      {:ended, "Its line: ready"}
+  """
+  @spec ended(binary) :: {:ended, String.t()}
+  def ended(line), do: {:ended, "Its line: #{shown(line)}"}
 
   defp take(%{"line" => source, "file" => path, "from" => from}) do
     with :ok <- shape("line", is_binary(source)),
@@ -66,17 +82,6 @@ defmodule CodingAgentFramework.Waits.Lines do
   # At the ask a file that cannot be read is a refusal: nothing was ever waited on.
   defp refused({:error, why}, path), do: {:refused, {why, path}}
   defp refused(answer, _path), do: answer
-
-  # Every file at once, each with the whole time, so no file waits for a slow one.
-  defp read(marks, timeout) do
-    opts = [max_concurrency: map_size(marks), timeout: timeout, on_timeout: :kill_task]
-    says = Task.async_stream(marks, fn {key, mark} -> read_one(key, mark) end, opts)
-
-    Map.new(Enum.zip(marks, says), fn
-      {{key, _mark}, {:ok, says}} -> {key, says}
-      {{key, _mark}, {:exit, why}} -> {key, {:unknown, why}}
-    end)
-  end
 
   defp read_one(key, mark) do
     [path, id, source, first] = JSON.decode!(key)
@@ -156,7 +161,7 @@ defmodule CodingAgentFramework.Waits.Lines do
   defp match(lines, pattern) do
     Enum.find_value(lines, :none, fn line ->
       case :re.run(line, pattern, [:report_errors, capture: :none]) do
-        :match -> {:ended, "Its line: #{shown(line)}"}
+        :match -> ended(line)
         :nomatch -> nil
         {:error, why} -> {:unknown, {:pattern, why}}
       end

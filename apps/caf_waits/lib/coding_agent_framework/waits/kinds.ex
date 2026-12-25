@@ -9,14 +9,21 @@ defmodule CodingAgentFramework.Waits.Kinds do
   | `%{"job" => id}` | The job's row holds a reason | `{:no_job, id}` |
   | `%{"pid" => n}` | No process has that pid with the start time read at the ask | `{:no_process, n}` |
   | `%{"line" => pattern, "file" => path, "from" => "start" \| "now"}` | A whole line of the file matches (`Waits.Lines`) | `{:bad_pattern, pattern}`, or `{reason, path}` of a file that cannot be read |
+  | `%{"service" => name, "until" => %{"line" => pattern}}`, or an `until` of `%{"port" => n}` or `"exit"` | As `service_wait`: a log line matches, the port listens, or the service exits. The exit of the start that ran at the ask ends each of them | `{:no_service, name}` |
 
   A wait on a pid signals nothing, so it may be any process of the host. Its exit code is not
   known: only its parent can read that.
   """
 
-  alias CodingAgentFramework.Waits.Lines
+  alias CodingAgentFramework.Waits.{Kind, Lines}
 
-  @cues %{"run" => ["runs"], "job" => ["jobs"], "pid" => [], "line" => []}
+  @cues %{
+    "run" => ["runs"],
+    "job" => ["jobs"],
+    "pid" => [],
+    "line" => [],
+    "service" => ["services"]
+  }
 
   @type fetch :: (String.t() -> {:ok, map} | {:refused, term} | {:unknown, term})
   @type proc :: {pos_integer, String.t()}
@@ -24,15 +31,17 @@ defmodule CodingAgentFramework.Waits.Kinds do
   @doc """
   The kinds, by name. `readers` has `run:` (`Runs.Follow.row/2` of an id), `job:` (`Jobs.read/2`
   of an id), `started:` (`Holder.Process.started/3` of a pid), `running:`
-  (`Holder.Process.running/3` of a list of `{pid, start}`, so many waits cost one `ps`) and
-  `lines:`, the ms one file may take in a read of `line`.
+  (`Holder.Process.running/3` of a list of `{pid, start}`, so many waits cost one `ps`),
+  `service:` (`Services.look/5` of a name, an `until` and a `since`) and `each:`, the ms that one
+  file or one service may take in a read.
 
       iex> kinds = CodingAgentFramework.Waits.Kinds.new(%{
       ...>   run: fn "run-7" -> {:ok, %{state: "ended", line: "ended exit 0"}} end,
       ...>   job: fn id -> {:refused, {:no_job, id}} end,
       ...>   started: fn 42 -> {:ok, "Sat Nov 14 09:00:00 2026"} end,
       ...>   running: fn procs -> Map.new(procs, &{&1, :live}) end,
-      ...>   lines: 4_000})
+      ...>   service: fn "db", {:port, 5432}, nil -> {:ok, {:port, 5432}} end,
+      ...>   each: 4_000})
       iex> kinds["run"].take.(%{"run" => "run-7"})
       {:ended, "Its end: ended exit 0."}
       iex> kinds["job"].take.(%{"job" => "job-1"})
@@ -47,11 +56,20 @@ defmodule CodingAgentFramework.Waits.Kinds do
           job: fetch,
           started: (pos_integer -> {:ok, String.t()} | :gone | :unknown),
           running: ([proc] -> %{proc => :live | :replaced | :gone | :unknown}),
-          lines: pos_integer
+          service: (String.t(), term, map | nil -> {:ok | :open | :refused | :unknown, term}),
+          each: pos_integer
         }) :: map
-  def new(%{run: run, job: job, started: started, running: running, lines: lines}) do
+  def new(%{run: run, job: job, started: started, running: running} = readers) do
+    %{service: look, each: each} = readers
+
     %{
-      "line" => Lines.kind(lines),
+      "line" => Lines.kind(each),
+      "service" => %{
+        cues: @cues["service"],
+        needs: ["until"],
+        take: &take_service(&1, look),
+        read: &Kind.each(&1, each, fn key, mark -> read_service(key, mark, look) end)
+      },
       "run" => row("run", :no_run, run, &run/1),
       "job" => row("job", :no_job, job, &job/1),
       "pid" => %{
@@ -66,7 +84,7 @@ defmodule CodingAgentFramework.Waits.Kinds do
   The topics after whose cues a kind is read, for a caller that has no readers yet.
 
       iex> CodingAgentFramework.Waits.Kinds.topics()
-      ["jobs", "runs"]
+      ["jobs", "runs", "services"]
   """
   @spec topics() :: [String.t()]
   def topics, do: @cues |> Map.values() |> Enum.concat() |> Enum.sort()
@@ -75,7 +93,7 @@ defmodule CodingAgentFramework.Waits.Kinds do
   The names of the framework's kinds, which no kind of an app may take.
 
       iex> CodingAgentFramework.Waits.Kinds.names()
-      ["job", "line", "pid", "run"]
+      ["job", "line", "pid", "run", "service"]
   """
   @spec names() :: [String.t()]
   def names, do: @cues |> Map.keys() |> Enum.sort()
@@ -134,6 +152,43 @@ defmodule CodingAgentFramework.Waits.Kinds do
       end
     end)
   end
+
+  # The key names the start that runs at the ask, so a restart between two reads is its exit.
+  defp take_service(%{"service" => name, "until" => asked}, look) when is_binary(name) do
+    with {:ok, until} <- until(asked) do
+      case look.(name, until, nil) do
+        {:open, s} -> {:ok, JSON.encode!([name, asked, s.pid, s.started, s.log_from])}
+        met -> service(met)
+      end
+    end
+  end
+
+  defp take_service(_on, _look), do: {:refused, {:bad, "service"}}
+
+  defp read_service(key, mark, look) do
+    [name, asked, pid, started, log_from] = JSON.decode!(key)
+    {:ok, until} = until(asked)
+    from = mark && String.to_integer(mark)
+
+    case look.(name, until, %{pid: pid, started: started, log_from: log_from, from: from}) do
+      {:open, %{from: from}} when is_integer(from) -> {:open, Integer.to_string(from)}
+      {:open, _since} -> :open
+      {:refused, {:no_service, _}} -> :gone
+      met -> service(met)
+    end
+  end
+
+  defp until(%{"line" => pattern} = u) when map_size(u) == 1 and is_binary(pattern),
+    do: {:ok, {:line, pattern}}
+
+  defp until(%{"port" => port} = u) when map_size(u) == 1, do: {:ok, {:port, port}}
+  defp until("exit"), do: {:ok, :exit}
+  defp until(_other), do: {:refused, {:bad, "until"}}
+
+  defp service({:ok, {:line, line, _next}}), do: Lines.ended(line)
+  defp service({:ok, {:port, port}}), do: {:ended, "Port #{port} listens."}
+  defp service({:ok, :exited}), do: {:ended, "The service exited."}
+  defp service(refused_or_unknown), do: refused_or_unknown
 
   defp proc(key) do
     [pid, start] = String.split(key, " ", parts: 2)

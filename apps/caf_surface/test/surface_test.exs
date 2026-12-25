@@ -1631,6 +1631,8 @@ defmodule CodingAgentFramework.SurfaceTest do
   # What each part must be handed to settle (`docs/design.md`, "The parts"): beside the
   # `Tracker`, which reads every topic.
   @needs %{
+    # A held wait on a service is read at each change of its row (F-888).
+    "services" => [:waits],
     # A row waiting on a busy agent goes once its session file reads idle (F-835).
     # The handover queue judges an agent by its process and its acts (F-788).
     # A delegate whose session file moved is walked again (F-877).

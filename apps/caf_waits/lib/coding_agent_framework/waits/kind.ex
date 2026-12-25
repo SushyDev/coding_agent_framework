@@ -9,8 +9,8 @@ defmodule CodingAgentFramework.Waits.Kind do
   framework hears of no topic of the app's own. So a wake may come up to 30 s after the end.
 
   Each call runs in a process of its own, 5 s at most. A kind that hangs or raises has no answer
-  for its own keys, and delays no other kind. One read is given all open keys of its kind, so one
-  slow key leaves the others of that kind unanswered too.
+  for its own keys, and delays no other kind. One read is given all open keys of its kind. So one
+  slow key leaves the others of that kind unanswered too, unless `c:read/2` reads with `each/3`.
 
       defmodule App.Landing do
         @behaviour CodingAgentFramework.Waits.Kind
@@ -101,6 +101,34 @@ defmodule CodingAgentFramework.Waits.Kind do
     names? = is_list(needs) and Enum.all?(needs, &(is_binary(&1) and &1 != ""))
     clash = if names?, do: Enum.filter(needs, &(&1 in kinds)), else: needs
     if clash != [], do: {:needs, module, clash}
+  end
+
+  @doc """
+  Reads each key in a process of its own, all at once, for a `c:read/2` that costs a call per key.
+  `fun` takes a key and its mark, and answers what `c:read/2` says of it. One that raises, or takes
+  over `timeout` ms, is `{:unknown, reason}` of that key alone. Keep `timeout` below the 5 s of the
+  whole read.
+
+      iex> says = fn "a", _mark -> :open; "b", _mark -> raise "oops" end
+      iex> CodingAgentFramework.Waits.Kind.each(%{"a" => nil, "b" => nil}, 4_000, says)
+      %{"a" => :open, "b" => {:unknown, {:raised, "oops"}}}
+  """
+  @spec each(%{key => mark}, pos_integer, (key, mark -> says)) :: %{key => says}
+        when key: String.t(), mark: String.t() | nil
+  def each(marks, timeout, fun) do
+    opts = [max_concurrency: map_size(marks), timeout: timeout, on_timeout: :kill_task]
+    says = Task.async_stream(marks, fn {key, mark} -> one(fun, key, mark) end, opts)
+
+    Map.new(Enum.zip(marks, says), fn
+      {{key, _mark}, {:ok, says}} -> {key, says}
+      {{key, _mark}, {:exit, why}} -> {key, {:unknown, why}}
+    end)
+  end
+
+  defp one(fun, key, mark) do
+    fun.(key, mark)
+  rescue
+    e -> {:unknown, {:raised, Exception.message(e)}}
   end
 
   @doc "The app's declared kinds as `Waits`' `kinds:` takes them."

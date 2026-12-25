@@ -3702,7 +3702,7 @@ defmodule CodingAgentFramework do
   # `Waits` gives a read, so a slow one is that read's answer.
   defp waits_part(c, w, notify, pid) do
     {mailbox, jobs, follow} = {pid.(:mailbox), pid.(:jobs), pid.(:runs_follow)}
-    host = w.programs.host
+    {services, host} = {pid.(:services), w.programs.host}
 
     with {:ok, %{env: env, ps: ps}} <- Programs.take(w.programs, [:env, :ps]) do
       opts = [env: env, ps: ps, timeout: 4_000]
@@ -3713,7 +3713,8 @@ defmodule CodingAgentFramework do
           job: &Jobs.read(jobs, &1),
           started: &Holder.Process.started(host, &1, opts),
           running: &Holder.Process.running(host, &1, [proc: "/proc"] ++ opts),
-          lines: 4_000
+          service: &Services.look(services, &1, &2, &3, 2_000),
+          each: 4_000
         })
 
       {Waits,
