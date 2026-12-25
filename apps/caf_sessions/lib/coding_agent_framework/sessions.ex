@@ -4308,7 +4308,7 @@ defmodule CodingAgentFramework.Sessions do
   #
   # A main session has one too, with or without settings of its own (F-895): the account's file
   # may change between the row's write and the process's read, this one does not. `live` is what
-  # it holds of the live keys, for the row.
+  # it holds of the declared settings, for the row.
   defp own(state, role, account, name, resume, launch, hooks \\ nil) do
     row = Table.get(state.db, state.host.name, name)
     kept = resume && not Keyword.has_key?(launch, :options) && row

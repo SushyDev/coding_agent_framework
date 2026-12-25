@@ -48,13 +48,18 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
     assert Enum.member?(Enum.chunk_every(argv, 2, 1), ["--settings", own(ctx, "m1")])
 
     assert %{"idleCompaction" => false} = recorded(ctx, "m1")
-    assert recorded(ctx, "m1") == live(own(ctx, "m1"))
+    assert live(recorded(ctx, "m1")) == live(own(ctx, "m1"))
 
-    # The file's hooks carry the secret; the row has the live keys alone.
+    # The file's hooks carry the secret; the row has the declared keys alone.
     assert File.read!(own(ctx, "m1")) =~ @secret
     text = Table.get(ctx.table, "test", "m1").launch_settings
     refute text =~ @secret
-    assert Map.keys(JSON.decode!(text)) -- LiveKeys.keys() == []
+
+    assert JSON.decode!(text) == %{
+             "form" => 2,
+             "declared" => %{"autoCompactWindow" => 300_000, "idleCompaction" => false},
+             "own" => []
+           }
   end
 
   test "the record is in the row while the start still waits for its process", ctx do
@@ -67,7 +72,7 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
                     do: {:ok, row}
              end)
 
-    assert %{"idleCompaction" => false} = JSON.decode!(text)
+    assert %{"declared" => %{"idleCompaction" => false}} = JSON.decode!(text)
 
     # The stand-in writes its session file only once told to, so the start is held here.
     assert {:ok, _} =
@@ -79,8 +84,9 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
     assert {:ok, _} = Task.await(start, 60_000)
   end
 
-  test "a session's own value is the one recorded, for each kind of start", ctx do
-    own = [options: %{settings: %{"idleCompaction" => true}}]
+  test "a session's own keys are recorded by name alone, for each kind of start", ctx do
+    settings = %{"idleCompaction" => true, "apiKeyHelper" => @secret, "skillOverrides" => %{}}
+    own = [options: %{settings: settings}]
     main = in_folder(ctx, "m1")
     assert {:ok, _} = Sessions.start(ctx.sessions, "m1", ctx.account, main ++ own)
 
@@ -95,10 +101,14 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
              own(ctx, "d1")
            ])
 
-    assert %{"idleCompaction" => true} = recorded(ctx, "m1")
+    row = Table.get(ctx.table, "test", "m1")
+    refute row.launch_settings =~ @secret
+    assert {:ok, record} = Agents.launch_settings(row)
+    assert record.own == ["apiKeyHelper", "idleCompaction"]
+    assert record.values == %{"autoCompactWindow" => 300_000}
     assert %{"idleCompaction" => false} = recorded(ctx, "i1")
     assert %{"idleCompaction" => false} = recorded(ctx, "d1")
-    for name <- ~w(m1 i1 d1), do: assert(recorded(ctx, name) == live(own(ctx, name)))
+    for name <- ~w(i1 d1), do: assert(live(recorded(ctx, name)) == live(own(ctx, name)))
   end
 
   test "a changed account file leaves the record as it was, and a resume writes a new one",
@@ -127,7 +137,10 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
     {:ok, old} = Table.open(path)
     row = %{host: "h", name: "old", socket: "old", launch_settings: "{}"}
     Table.starting(old, row)
-    assert Agents.launch_settings(Table.get(old, "h", "old")) == {:ok, %{}}
+    # The first form named the live keys alone, so it says nothing of another key.
+    assert Agents.launch_settings(Table.get(old, "h", "old")) ==
+             {:ok, %{values: %{}, own: [], covers: :live}}
+
     :ok = Exqlite.Sqlite3.execute(old, "ALTER TABLE agents DROP COLUMN launch_settings")
     Exqlite.Sqlite3.close(old)
 
@@ -141,19 +154,23 @@ defmodule CodingAgentFramework.SessionsLaunchSettingsTest do
   # a kind declares stays in its launch file.
   defp declare(ctx, value) do
     kind = %{"idleCompaction" => value}
-    opts = %{by_kind: %{main: kind, delegate: kind}, intake: %{port: 4790, secret: @secret}}
+    intake = %{port: 4790, secret: @secret}
+    shared = %{"autoCompactWindow" => 300_000, "env" => %{"TOKEN" => @secret}}
+    opts = %{settings: shared, by_kind: %{main: kind, delegate: kind}, intake: intake}
     assert {:ok, _} = Accounts.prepare(ctx.accounts, "work", opts)
   end
 
   defp recorded(ctx, name) do
-    assert {:ok, live} = Agents.launch_settings(Table.get(ctx.table, "test", name))
-    live
+    row = Table.get(ctx.table, "test", name)
+    assert {:ok, %{covers: :all, values: values}} = Agents.launch_settings(row)
+    values
   end
 
   defp own(ctx, name),
     do: Path.join(ctx.account.config_dir, "framework/agents/#{name}.settings.json")
 
-  defp live(path), do: path |> File.read!() |> JSON.decode!() |> Map.take(LiveKeys.keys())
+  defp live(%{} = settings), do: Map.take(settings, LiveKeys.keys())
+  defp live(path), do: path |> File.read!() |> JSON.decode!() |> live()
 
   # A stand-in in a folder of its own, its cwd, so several run side by side.
   defp in_folder(ctx, name) do

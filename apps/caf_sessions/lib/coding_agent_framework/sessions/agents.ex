@@ -361,20 +361,37 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def logged_out(_), do: nil
 
   @doc """
-  The live settings the row's last start had in its own settings file (F-895), by key: `{:ok,
-  map}`, an empty one when the file named none. A running session never reads that file again,
-  so they hold until its next start. `{:unknown, :not_recorded_at_start}` for a row an earlier
-  build started, or one never started.
+  What the row's last start had of the declared settings in its own settings file (F-895). A
+  running session never reads that file again, so this holds until its next start.
+
+  `values` are the keys the declaration gave the file, and `own` the names of those the agent's
+  own launch options set, which win over a declared one. `covers` is `:all`, or `:live` for a
+  record of the first form, which names only the live keys: it says nothing of another key.
+  `{:unknown, :not_recorded_at_start}` for a row an earlier build started, or one never started.
 
       iex> alias CodingAgentFramework.Sessions.Agents
+      iex> text = ~s({"form":2,"declared":{"autoCompactWindow":300000},"own":["model"]})
+      iex> Agents.launch_settings(%{launch_settings: text})
+      {:ok, %{values: %{"autoCompactWindow" => 300_000}, own: ["model"], covers: :all}}
       iex> Agents.launch_settings(%{launch_settings: ~s({"idleCompaction":false})})
-      {:ok, %{"idleCompaction" => false}}
+      {:ok, %{values: %{"idleCompaction" => false}, own: [], covers: :live}}
       iex> Agents.launch_settings(%{launch_settings: nil})
       {:unknown, :not_recorded_at_start}
   """
-  @spec launch_settings(row) :: {:ok, map} | {:unknown, :not_recorded_at_start}
+  @spec launch_settings(row) ::
+          {:ok, %{values: map, own: [String.t()], covers: :all | :live}}
+          | {:unknown, :not_recorded_at_start}
   def launch_settings(%{launch_settings: nil}), do: {:unknown, :not_recorded_at_start}
-  def launch_settings(%{launch_settings: text}), do: {:ok, JSON.decode!(text)}
+
+  def launch_settings(%{launch_settings: text}) do
+    case JSON.decode!(text) do
+      %{"form" => 2, "declared" => values, "own" => own} ->
+        {:ok, %{values: values, own: own, covers: :all}}
+
+      live ->
+        {:ok, %{values: live, own: [], covers: :live}}
+    end
+  end
 
   @doc """
   Why the row's last start lost its login, kept once the row ended (F-589): the `reason` of its
