@@ -16,10 +16,10 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
   # Over the smallest window (100,000) and under the point where the CLI compacts by itself.
   @context 150_000
 
-  def script do
+  def script(big \\ {:text, "Big answer.", @context}) do
     %{
       "small" => [{:text, "Small answer."}],
-      "big" => [{:text, "Big answer.", @context}],
+      "big" => [big],
       "next" => [{:text, "Next answer.", @context}]
     }
   end
@@ -29,9 +29,12 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
   def start!(name, opts \\ []) do
     {window, opts} = Keyword.pop(opts, :window)
     {drop, opts} = Keyword.pop(opts, :drop, [])
+    {cached, opts} = Keyword.pop(opts, :cached, false)
     drop = if window == :launch, do: drop, else: ["autoCompactWindow" | drop]
     adjust = &%{&1 | claude_settings: Map.drop(&1.claude_settings, drop)}
-    ctx = start_cli_tree!(name, script(), [adjust: adjust] ++ opts)
+    warm = {:usage, {:cached, @context}, {:text, "Big answer."}}
+    script = if cached, do: script(warm), else: script()
+    ctx = start_cli_tree!(name, script, [adjust: adjust] ++ opts)
     record(ctx, "release", version())
     ctx
   end
@@ -342,7 +345,9 @@ for {module, change} <- [{IdleControlTest, nil}, {IdleTurnedOffTest, false}] do
 
     test "idleCompaction over an idle hour, changed to #{inspect(change)} while it runs" do
       name = if @change == nil, do: "idle-control", else: "idle-off"
-      ctx = start!(name, env: [{"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "100000"}])
+      # With no cached tokens in the last answer, the CLI never sets the hour's timer.
+      env = [{"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "100000"}]
+      ctx = start!(name, cached: true, env: env)
       one = Path.join(config_dir(ctx, "one"), "settings.json")
       merge!(one, %{"idleCompaction" => true, "promptCacheTtl" => "1h"})
       main!(ctx)
