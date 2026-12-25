@@ -379,4 +379,25 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     # No boot time (no /proc, as on macOS): nothing is read gone.
     assert Holder.Process.proc_liveness(Path.join(ctx.dir, "none"), 8, "x") == :unknown
   end
+
+  # F-888: a pid is waited on by the start time read at the ask.
+  test "a pid's start is read, and tells that process from a later one of the pid" do
+    programs = programs()
+    {:ok, paths} = CodingAgentFramework.Programs.take(programs, [:env, :ps])
+    opts = Map.to_list(paths) ++ [timeout: scaled(10_000)]
+    pid = String.to_integer(System.pid())
+    assert {:ok, start} = Holder.Process.started(programs.host, pid, opts)
+    # A shell that has ended.
+    {out, 0} = System.cmd(program!(:sh), ["-c", "echo $$"])
+    none = out |> String.trim() |> String.to_integer()
+    assert Holder.Process.started(programs.host, none, opts) == :gone
+    assert Holder.Process.started(programs.host, pid, [ps: "/none"] ++ opts) == :unknown
+
+    other = "Sat Nov 7 09:00:00 2015"
+    procs = [{pid, start}, {pid, other}, {none, start}]
+    read = %{{pid, start} => :live, {pid, other} => :replaced, {none, start} => :gone}
+    # With this host's `/proc`, and as on a host that has none.
+    for proc <- ["/proc", "/none"],
+        do: assert(Holder.Process.running(programs.host, procs, [proc: proc] ++ opts) == read)
+  end
 end

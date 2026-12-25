@@ -657,13 +657,49 @@ defmodule CodingAgentFramework.Holder.Process do
         }
   def liveness(_host, [], _opts), do: %{}
 
-  def liveness(%Host{} = host, procs, opts) do
-    pids = procs |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.join(",")
-    args = ["LC_ALL=C", "TZ=UTC", Keyword.fetch!(opts, :ps), "-o", "pid=,lstart=", "-p", pids]
+  def liveness(%Host{} = host, procs, opts),
+    do: host |> starts(Enum.map(procs, &elem(&1, 0)), opts) |> judge(procs)
 
-    host
-    |> Shell.run(Keyword.fetch!(opts, :env), args, timeout: Keyword.fetch!(opts, :timeout))
-    |> judge(procs)
+  defp starts(host, pids, opts) do
+    pids = pids |> Enum.uniq() |> Enum.join(",")
+    args = ["LC_ALL=C", "TZ=UTC", Keyword.fetch!(opts, :ps), "-o", "pid=,lstart=", "-p", pids]
+    Shell.run(host, Keyword.fetch!(opts, :env), args, timeout: Keyword.fetch!(opts, :timeout))
+  end
+
+  @doc """
+  The start time of the process that has `pid` now, in this module's form: `{:ok, start}`, `:gone`
+  when no process has it, or `:unknown` when `ps` failed. Options as `liveness/3`'s.
+
+      Holder.Process.started(host, 4242, env: env, ps: ps, timeout: 4_000)
+      #=> {:ok, "Sat Nov 7 09:00:00 2026"}
+  """
+  @spec started(Host.t(), pos_integer, keyword) :: {:ok, String.t()} | :gone | :unknown
+  def started(%Host{} = host, pid, opts) do
+    case host |> starts([pid], opts) |> read_starts() do
+      {:ok, %{^pid => start}} -> {:ok, start}
+      {:ok, _none} -> :gone
+      :unknown -> :unknown
+    end
+  end
+
+  @doc """
+  As `liveness/3`, and on a host of this machine it reads `proc:` (the directory that stands for
+  `/proc`) first, as `proc_liveness/3` does. So a clock that NTP stepped since boot takes no live
+  process for a replaced one, and `ps` runs only for what that read leaves unknown.
+  """
+  @spec running(Host.t(), [{pos_integer, String.t()}], keyword) :: %{
+          {pos_integer, String.t()} => :live | :replaced | :gone | :unknown
+        }
+  def running(%Host{} = host, procs, opts) do
+    {proc, opts} = Keyword.pop!(opts, :proc)
+
+    read =
+      for {pid, start} <- procs, host.reach == :local, into: %{} do
+        {{pid, start}, proc_liveness(proc, pid, start)}
+      end
+
+    known = Map.reject(read, &match?({_, :unknown}, &1))
+    Map.merge(liveness(host, procs -- Map.keys(known), opts), known)
   end
 
   @doc """
@@ -997,16 +1033,14 @@ defmodule CodingAgentFramework.Holder.Process do
           {pos_integer, String.t() | nil} => :live | :replaced | :gone | :unknown
         }
   def judge(outcome, procs) do
-    listed =
-      case outcome do
-        {:ok, %{status: 0, output: out}} -> listed(out)
-        # ps exits 1 with no output when none of the pids exists.
-        {:ok, %{status: 1, output: ""}} -> {:ok, %{}}
-        _ -> :unknown
-      end
-
+    listed = read_starts(outcome)
     Map.new(procs, fn {pid, start} -> {{pid, start}, judge_one(listed, pid, start)} end)
   end
+
+  defp read_starts({:ok, %{status: 0, output: out}}), do: listed(out)
+  # ps exits 1 with no output when none of the pids exists.
+  defp read_starts({:ok, %{status: 1, output: ""}}), do: {:ok, %{}}
+  defp read_starts(_outcome), do: :unknown
 
   defp judge_one(:unknown, _, _), do: :unknown
   defp judge_one({:ok, listed}, pid, start), do: judge_one(Map.get(listed, pid), start)

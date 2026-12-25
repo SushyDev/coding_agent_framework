@@ -229,6 +229,7 @@ library parts.
 | `caf_transcripts` | `Transcripts`, `WidgetRules` | Sessions | Reads transcripts; the app's widget rules. |
 | `caf_turn_costs` | `TurnCosts` | — | The token cost of each turn. |
 | `caf_usage` | `Usage` | Scheduler | Each account's allowance and usage limit. |
+| `caf_waits` | `Waits` | Sessions | What agents wait for, held by the framework, and the wake at its end. |
 | `caf_watch` | `Watch` | — (shares the `Watch` box's name) | The symptom record and the remedies' allow-list. |
 | `caf_widgets` | `Widget` | — | The one envelope every automated text is shown as. |
 
