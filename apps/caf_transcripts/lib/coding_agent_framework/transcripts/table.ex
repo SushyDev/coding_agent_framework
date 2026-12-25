@@ -63,6 +63,13 @@ defmodule CodingAgentFramework.Transcripts.Table do
   def open(path), do: Reader.open(meta(), path)
 
   @doc """
+  Opens the file as `open/1` does, for its writer, and sets the turn costs an earlier build
+  keyed by account aside, to be copied (`CodingAgentFramework.TurnCosts.Repair`, F-892).
+  """
+  @spec open_writer(String.t()) :: {:ok, db} | {:refused, term}
+  def open_writer(path), do: Store.open(path, @schema, finish: &TurnCosts.Repair.set_aside/1)
+
+  @doc """
   A `{host, account}`'s rows and when it was first read, or last read a change (a quiet table,
   F-325); `:unread` before its first read.
   """

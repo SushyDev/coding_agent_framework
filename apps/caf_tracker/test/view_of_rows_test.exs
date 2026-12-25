@@ -77,8 +77,11 @@ defmodule CodingAgentFramework.ViewOfRowsTest do
     do: Enum.reduce(reads, empty(), fn {t, i, o}, f -> elem(Fold.read(f, t, i, o), 0) end)
 
   # The join rule, written out: whether an entry of the whole view belongs to an agent's row.
-  defp own?(kind, _scope, %{row: %{} = r}, a) when kind in [:transcripts, :events, :turn_costs],
+  defp own?(kind, _scope, %{row: %{} = r}, a) when kind in [:transcripts, :events],
     do: is_binary(r.session_id) and {r.account, r.session_id} == {a.account, a.session_id}
+
+  defp own?(:turn_costs, _scope, %{row: %{} = r}, a),
+    do: is_binary(r.session_id) and r.session_id == a.session_id
 
   defp own?(:stream, _scope, %{row: %{} = r}, a),
     do: is_binary(r.session) and r.session == a.session_id
@@ -353,6 +356,36 @@ defmodule CodingAgentFramework.ViewOfRowsTest do
     @impl true
     def read(rows, :all), do: {:ok, %{read_at: 1, rows: Map.values(rows)}}
     def read(rows, ids), do: {:ok, %{read_at: 1, rows: Enum.flat_map(ids, &List.wrap(rows[&1]))}}
+  end
+
+  # A turn stays under the account it ran on (F-892), and its agent's row names the newest one.
+  test "an agent that moved to another account keeps its turns from before the move" do
+    source = fn topic, scope, kind, rows ->
+      {Memory, topic: topic, scope: {"h1", scope}, kind: kind, rows: rows}
+    end
+
+    turns = [
+      %{id: 1, account: "a", session_id: "s1"},
+      %{id: 2, account: "b", session_id: "s1"},
+      %{id: 3, account: "b", session_id: "s2"}
+    ]
+
+    opts = [
+      timer: false,
+      clock: fn -> 10 end,
+      sources: [
+        source.("sessions:h1", "agents", :agents, [agent(1, %{account: "b"})]),
+        source.("turn_costs:h1", "turn_costs", :turn_costs, turns)
+      ]
+    ]
+
+    t = TrackerSetup.loaded(opts, &start_supervised!({Tracker, &1}))
+    before = {"turn_costs:h1", 1}
+    assert {:ok, answer} = Tracker.view(t, rows: [before])
+    assert answer.joined == %{before => [{"sessions:h1", 1}]}
+    assert names(answer) == ["n1"]
+    shown = for e <- answer.view[{"h1", "turn_costs"}].turn_costs, do: e.row.id
+    assert Enum.sort(shown) == [1, 2]
   end
 
   test "Tracker.view/2 takes rows beside parts, and refuses a topic no source has by name" do
