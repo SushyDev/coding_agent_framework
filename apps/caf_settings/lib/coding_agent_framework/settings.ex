@@ -343,22 +343,12 @@ defmodule CodingAgentFramework.Settings do
     |> Map.merge(%{live: live, judged_at: now(), until: until})
   end
 
-  # The settings of the agent's kind, as `Accounts` puts them into its launch file.
   defp declared(declared, kind) do
     kinds =
       for name <- [:main, :delegate], do: {name, declared.by_kind[Atom.to_string(name)] || %{}}
 
-    own = declared.by_kind[kind] || %{}
-
-    whole =
-      declared.settings
-      |> Map.merge(own, fn
-        "skillOverrides", %{} = shared, %{} = own -> Map.merge(shared, own)
-        _key, _shared, own -> own
-      end)
-      |> Map.reject(fn {_key, value} -> value == nil end)
-
-    %{declared: whole, live: LiveKeys.declared(declared.settings, Map.new(kinds))}
+    live = LiveKeys.declared(declared.settings, Map.new(kinds))
+    %{declared: Declared.of_kind(declared, kind), live: live}
   end
 
   # The posts of the account's own file after each time of `since`, oldest first.

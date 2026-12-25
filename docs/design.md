@@ -9529,6 +9529,11 @@ without it.
     declared is said while the session may still run it. Only a post or a start
     after the write is evidence, and only on a release the live keys were recorded on. A set-back
     takes `applied` back in the write that stores it.
+  - `settings_state/1` is what an app shows: per running session one word (`judging`, `old`,
+    `unknown`, `overridden`, `current`), and for each old key what runs, what is declared and since
+    when (`Settings.State`). It is a read of its own, not fields of the agents feed, whose versions
+    follow only the writes of `agents` and `delegates`. Its values come from the launch record and
+    the declarations, never from a settings file.
   - Another value found is set back, three times within an hour. Then the row is `contested`,
     and the other value stands until a new declaration, of the same value too.
   - A key no longer declared gets the value from before back, or goes when there was none. If

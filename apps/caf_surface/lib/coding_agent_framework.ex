@@ -1303,6 +1303,33 @@ defmodule CodingAgentFramework do
     with {:ok, part} <- part(instance, :settings), do: Settings.declare(part, settings, by)
   end
 
+  @doc """
+  Whether each running session of the instance's workstation runs the declared settings, read
+  now (F-895): `{:ok, %{declared: %{rev, at, by}, agents: %{name => state}}}`.
+  `Settings.State` says each field. It takes a config or the name of a running instance, as
+  `agent_rows/1` does, opens the store read-only and writes nothing. `declared` is nil before
+  the first tree start. `{:refused, :no_instance}`, or `{:refused, {:sqlite, reason}}`.
+
+  **Read again at two cues** (`subscribe/2`): `settings`, when a session's answers changed, and
+  `sessions`, when an agent started or ended. A new declaration cues `settings` only once a
+  session was judged by it, so read once after `apply_settings/3` too.
+
+  Each value comes from the launch record or the declaration, never from a settings file.
+
+      {:ok, %{declared: %{rev: 7}, agents: %{"app-main" => %{state: :old, old: [old]}}}} =
+        CodingAgentFramework.settings_state("a")
+      old
+      #=> %{key: "autoCompactWindow", runs: {:value, 300_000}, declared: {:value, 450_000},
+      #     since: 1_790_000_000_000, why: :not_recorded}
+  """
+  @spec settings_state(Config.t() | String.t()) :: {:ok, map} | {:refused, term}
+  def settings_state(instance) when is_binary(instance) do
+    with {:ok, c} <- config(instance), do: settings_state(c)
+  end
+
+  def settings_state(%Config{} = c),
+    do: Settings.State.read(%{db: home_db(c), host: c.workstation})
+
   defp registry(instance) when is_binary(instance) do
     name = String.to_existing_atom(@names <> instance)
     if Process.whereis(name), do: {:ok, name}, else: {:refused, :no_instance}

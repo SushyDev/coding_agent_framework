@@ -112,6 +112,9 @@ defmodule CodingAgentFramework.NodeTest do
       # The same config again is the same declaration.
       assert {:ok, %{rev: 1, by: "config", settings: declared}} = Declared.newest(at)
       assert declared == c.claude_settings
+      # No session runs on a node yet.
+      assert {:ok, %{declared: %{rev: 1}, agents: none}} = CodingAgentFramework.settings_state(c)
+      assert none == %{}
       refute_file(c, "caf.db")
       stop(c)
     end

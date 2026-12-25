@@ -259,6 +259,15 @@ defmodule CodingAgentFramework.SurfaceTest do
         end
       end)
 
+    # The delegate that runs, by the config or the instance's name.
+    for instance <- [ctx.config, ctx.i] do
+      assert {:ok, %{declared: %{rev: 2, by: "operator"}, agents: %{^name => state}}} =
+               CodingAgentFramework.settings_state(instance)
+
+      assert %{account: "work", state: _, old: _} = state
+    end
+
+    assert CodingAgentFramework.settings_state("no-such") == {:refused, :no_instance}
     parent = Path.join([Path.dirname(user), "framework", "parent.settings.json"])
     assert %{"theme" => "dark", "hooks" => %{"Stop" => _}} = JSON.decode!(File.read!(parent))
     refused = {:refused, {:config_only, ["hooks"]}}

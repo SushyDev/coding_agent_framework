@@ -191,6 +191,37 @@ defmodule CodingAgentFramework.Accounts.Declared do
   end
 
   @doc """
+  Every declaration of the host, newest first; `{:ok, []}` before its first tree start. Nothing
+  removes one, and each comes from a changed config or an act.
+  """
+  @spec history(at) :: {:ok, [t]} | {:refused, {:sqlite, term}}
+  def history(at) do
+    Store.read_only(at.db, @table, [], fn db ->
+      db
+      |> Store.select(@table, @columns, "host = ?1 ORDER BY rev DESC", [at.host])
+      |> Enum.map(&decoded/1)
+    end)
+  end
+
+  @doc """
+  The settings `declared` gives a session of `kind` (`"main"` or `"delegate"`), as `Accounts`
+  puts them into its launch file: the kind's own over the shared ones, a nil dropping a key.
+
+      iex> declared = %{settings: %{"a" => 1, "b" => 2}, by_kind: %{"main" => %{"a" => nil}}}
+      iex> CodingAgentFramework.Accounts.Declared.of_kind(declared, "main")
+      %{"b" => 2}
+  """
+  @spec of_kind(%{:settings => map, :by_kind => map, optional(atom) => term}, String.t()) :: map
+  def of_kind(declared, kind) do
+    declared.settings
+    |> Map.merge(declared.by_kind[kind] || %{}, fn
+      "skillOverrides", %{} = shared, %{} = own -> Map.merge(shared, own)
+      _key, _shared, own -> own
+    end)
+    |> Map.reject(fn {_key, value} -> value == nil end)
+  end
+
+  @doc """
   The whole shared settings of `declared`: its own, with the config-only keys of the config's.
 
       iex> CodingAgentFramework.Accounts.Declared.settings(
@@ -236,18 +267,19 @@ defmodule CodingAgentFramework.Accounts.Declared do
 
   defp one(db, where, args) do
     case Store.select(db, @table, @columns, where, args) do
-      [] ->
-        nil
-
-      [r] ->
-        %{
-          r
-          | settings: JSON.decode!(r.settings),
-            by_kind: JSON.decode!(r.by_kind),
-            in_config: r.in_config == 1,
-            replaced: replaced(r.replaced)
-        }
+      [] -> nil
+      [r] -> decoded(r)
     end
+  end
+
+  defp decoded(r) do
+    %{
+      r
+      | settings: JSON.decode!(r.settings),
+        by_kind: JSON.decode!(r.by_kind),
+        in_config: r.in_config == 1,
+        replaced: replaced(r.replaced)
+    }
   end
 
   defp replaced(nil), do: nil
