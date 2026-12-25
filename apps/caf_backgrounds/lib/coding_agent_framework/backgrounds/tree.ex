@@ -21,7 +21,7 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
 
       iex> alias CodingAgentFramework.Backgrounds.Tree
       iex> proc = fn pid, ppid, pgid -> {pid, %{pid: pid, ppid: ppid, pgid: pgid, sid: 9,
-      ...>   zombie: false, start: "t"}} end
+      ...>   ended: false, start: "t"}} end
       iex> read = %{procs: Map.new([proc.(9, 1, 9), proc.(10, 9, 10), proc.(11, 9, 9)]),
       ...>   clients: [10], servers: %{11 => :dtach}}
       iex> tree = Tree.find(read, [%{pid: 9, start: "t"}], nil, [])
@@ -61,7 +61,7 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
   """
   @spec find(Processes.t() | map, [held, ...], String.t() | nil, [guard]) :: t
   def find(read, [root | _] = known, boot, guards) do
-    live = for {pid, %{zombie: false} = proc} <- read.procs, into: %{}, do: {pid, proc}
+    live = for {pid, %{ended: false} = proc} <- read.procs, into: %{}, do: {pid, proc}
     servers = for {pid, kind} <- read.servers, do: %{pid: pid, what: kind}
 
     # A guard given by its record says more than a server's kind, so it wins.

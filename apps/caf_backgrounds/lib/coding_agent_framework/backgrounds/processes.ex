@@ -17,6 +17,11 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
   | The processes whose stdout is a command's output file | `/proc/<pid>/fd/1` | `lsof -d 1` |
   | A tmux or dtach server | `/proc/<pid>/exe`, or its name in `ps` | Its file or its name in `ps` |
 
+  `ps` still lists a process for a moment after it ended, with its old group. `ended` marks one: a
+  zombie, and on macOS one whose arguments are only its name in parentheses, such as `(bash)`
+  (recorded there). So a live process of the reader's own user that names itself in parentheses is
+  taken for ended on macOS.
+
   A server is known by its name too, since one that an earlier release's program started runs
   from another file. `clients` are the shells whose script is the framework's `caf-run` file, by
   its path or a link to it. One started by a relative path is not seen as a client. With no `lsof` on
@@ -46,7 +51,7 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
           ppid: non_neg_integer,
           pgid: non_neg_integer,
           sid: non_neg_integer | nil,
-          zombie: boolean,
+          ended: boolean,
           start: String.t()
         }
   @type t :: %{
@@ -60,6 +65,7 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
   # $1 ps, $2 the caf-run file, $3 tmux, $4 dtach, $5 lsof (all but ps may be empty), then the
   # output files. `-ef` is the shell's own test, so no program runs per process, and a file named
   # through a link is the same file. A command line is only compared: no more than a pid is printed.
+  # `ps -x` lists the reader's own processes: another user's may hide its arguments while it runs.
   # `lsof` always prints the pid. It exits 1 when one file is missing or has no process, so its
   # status says nothing.
   @read ~S"""
@@ -86,6 +92,9 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
     esac
   done
   if [ -z "$proc" ]; then
+    "$ps" -x -ww -o pid=,args= | while read -r p a; do
+      case $a in \(*\)) echo "ended $p" ;; esac
+    done
     [ $# -gt 0 ] || exit 0
     [ -x "$lsof" ] || { echo no-lsof; exit 0; }
     "$lsof" -w -a -d 1 -Fn -- "$@" 2>/dev/null | while read -r l; do
@@ -136,6 +145,8 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
 
       servers = %{"tmux" => :tmux, "dtach" => :dtach}
       number = &String.to_integer/1
+      ended = for ["ended", pid] <- marks, do: number.(pid)
+      procs = Map.new(procs, fn {pid, p} -> {pid, %{p | ended: p.ended or pid in ended}} end)
 
       {:ok,
        %{
@@ -152,7 +163,10 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
 
   @doc "Whether the process `pid` that started at `start` ran at the read."
   @spec runs?(t, pos_integer, String.t()) :: boolean
-  def runs?(read, pid, start), do: read.procs[pid][:start] == Holder.Process.normal(start)
+  def runs?(read, pid, start) do
+    start = Holder.Process.normal(start)
+    match?(%{ended: false, start: ^start}, read.procs[pid])
+  end
 
   @doc """
   When the host itself started, as its first process says, or nil when that was not listed. A
@@ -169,7 +183,7 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
         [pid, ppid, pgid | sid] <- [Enum.map(numbers, &String.to_integer/1)],
         into: %{} do
       proc = %{pid: pid, ppid: ppid, pgid: pgid, sid: List.first(sid)}
-      {pid, Map.merge(proc, %{zombie: stat =~ ~r/^Z/, start: Enum.join(start, " ")})}
+      {pid, Map.merge(proc, %{ended: stat =~ ~r/^Z/, start: Enum.join(start, " ")})}
     end
   end
 
@@ -188,7 +202,7 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
   defp leader(pids, procs, none) do
     leads =
       for pid <- pids,
-          %{pgid: ^pid, ppid: ppid} = proc <- [procs[pid]],
+          %{pgid: ^pid, ppid: ppid, ended: false} = proc <- [procs[pid]],
           ppid not in pids,
           do: Map.take(proc, [:pid, :start])
 

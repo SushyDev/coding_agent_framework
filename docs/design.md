@@ -1187,8 +1187,9 @@ is made only from the `PostToolUse` row of the call, which `Intake` keeps with t
 runs under the session too, is never listed and never taken for a command.
 
 A `Bash` command's process is the one that leads its own group and has the task's output file as
-its stdout (`Backgrounds.Processes`, one shell on the host: `/proc` on Linux, `lsof` on macOS). From then on its pid and
-start time say whether it runs, read each `interval:` (60 s) while a command is open. A command
+its stdout (`Backgrounds.Processes`, one shell on the host: `/proc` on Linux, `lsof` on macOS). When
+the call's response names no file, it is taken from beside the session's scratchpad. From then on its
+pid and start time say whether it runs, read each `interval:` (60 s) while a command is open. A command
 with no known process says why (`unread`: a `Monitor` never has one). It is taken as ended when the
 list of a `Stop` or `SubagentStop` of its session leaves its task out, or when its session's process
 is gone. The stop of the agent that started it counts at once. Another agent's counts only when it

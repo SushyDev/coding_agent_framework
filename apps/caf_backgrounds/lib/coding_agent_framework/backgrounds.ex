@@ -540,7 +540,7 @@ defmodule CodingAgentFramework.Backgrounds do
             kind: kind,
             command: started["command"],
             output: started["output"],
-            unread: if(kind == "monitor", do: "monitor", else: "not_read"),
+            unread: unread(kind, started["output"]),
             session_pid: agent.pid,
             session_start: agent.proc_start,
             started_at: event.written_at
@@ -550,6 +550,10 @@ defmodule CodingAgentFramework.Backgrounds do
         %{s | look: true}
     end
   end
+
+  defp unread("monitor", _output), do: "monitor"
+  defp unread("bash", nil), do: "no_output"
+  defp unread("bash", _output), do: "not_read"
 
   defp rows(s, event),
     do: Enum.filter(Table.open_rows(s.db, s.host), &(&1.session == event.session_id))

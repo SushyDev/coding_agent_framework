@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Backgrounds.Table do
   subagent that started the command, nil for the session itself, and `owner_type` its type.
   `kind` is `bash` or `monitor`, and `output` the file a `bash` command writes to. `pid` and
   `proc_start` are the command's process, or `unread` says why none is known: `monitor`,
-  `not_read` (no read yet), `not_found` (no process has the output file as its stdout), `many`
+  `not_read` (no read yet), `no_output` (its call named no output file), `not_found` (no process has the output file as its stdout), `many`
   or `no_lsof` (a host with neither `/proc` nor `lsof`). None of them says that it ended. `session_pid` and `session_start` are the session's
   process. `boot` is when the host had started as `pid` was read, and `cancels_run` whether a
   `caf-run` client ran below it at the last look (1 or 0).

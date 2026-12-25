@@ -117,7 +117,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
     read
   end
 
-  defp runs?(ctx, pid), do: match?(%{zombie: false}, read(ctx).procs[pid])
+  defp runs?(ctx, pid), do: match?(%{ended: false}, read(ctx).procs[pid])
 
   defp row(ctx, task, pid, more \\ %{}) do
     read = read(ctx)

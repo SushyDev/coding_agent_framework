@@ -324,6 +324,16 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert_receive {:told, "app-main", _, "background:s1:b1", false}, scaled(5_000)
   end
 
+  # macOS names the file through `/private/tmp`, and a hook may name it through `/tmp`.
+  test "a command is found by a link to its output file, and one with no file says so", ctx do
+    {_, pid} = command(output(ctx, "b1"))
+    link = output(ctx, "link")
+    File.ln_s!(output(ctx, "b1"), link)
+    started(ctx, "b1", "a1", %{"output" => link})
+    started(ctx, "b2", "a1", %{"output" => nil})
+    assert [%{pid: ^pid, unread: nil}, %{pid: nil, unread: "no_output"}] = running(ctx)
+  end
+
   test "a session no agent runs has no row", ctx do
     hook(ctx, "PostToolUse", %{"background" => %{"task" => "b9", "kind" => "bash"}}, "stranger")
     assert running(ctx) == []

@@ -33,8 +33,10 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
     813   812   812 Z+   Fri Dec  4 09:05:02 2026
     900   812   900 Ss   Fri Dec 25 07:00:00 2026
     901   900   901 S    Fri Dec 25 07:00:01 2026
+    902   900   900 S    Fri Dec 25 07:00:00 2026
   --
   tmux 812
+  ended 902
   out 1 900
   out 1 901
   """
@@ -49,18 +51,24 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
              ppid: 893,
              pgid: 4_156_158,
              sid: 4_156_157,
-             zombie: false,
+             ended: false,
              start: "Sun Dec 20 06:25:07 2026"
            }
 
-    assert linux.procs[4_176_532].zombie
+    assert linux.procs[4_176_532].ended
     assert {linux.clients, linux.servers} == {[4_161_357], %{4_156_161 => :dtach, 893 => :tmux}}
     assert %{"/t/b1.output" => {:ok, %{pid: 4_161_357}}} = linux.leaders
 
     assert {:ok, macos} = Processes.parse(@macos, ["/t/b1.output"])
     assert macos.form == :no_proc
     assert macos.procs[812] |> Map.take([:ppid, :pgid, :sid]) == %{ppid: 1, pgid: 812, sid: nil}
-    assert macos.procs[813].zombie
+    assert macos.procs[813].ended
+
+    # 902 has just ended: `ps` lists it in its old group, with `(bash)` for its arguments.
+    assert %{ended: true, pgid: 900} = macos.procs[902]
+    refute Processes.runs?(macos, 902, @start)
+    root = %{pid: 900, start: @start}
+    assert Tree.find(macos, [root], Processes.boot(macos), []).found == [900, 901]
     assert Processes.runs?(macos, 812, "Fri Dec 4 09:05:01 2026")
     # 901 made a group of its own and kept the file: its parent is the command.
     assert macos.leaders == %{"/t/b1.output" => {:ok, %{pid: 900, start: @start}}}
@@ -81,7 +89,7 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
     procs =
       for {pid, ppid, pgid, sid} <- [{1, 0, 1, 1} | procs], into: %{} do
         start = if pid == 1, do: @boot, else: @start
-        {pid, %{pid: pid, ppid: ppid, pgid: pgid, sid: sid, zombie: false, start: start}}
+        {pid, %{pid: pid, ppid: ppid, pgid: pgid, sid: sid, ended: false, start: start}}
       end
 
     Map.merge(%{procs: procs, clients: [], servers: %{}}, more)
@@ -128,7 +136,7 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
 
   test "a zombie is not found, and does not hold its group" do
     read = host([{10, 5, 10, 10}, {11, 10, 10, 10}])
-    read = put_in(read.procs[11].zombie, true)
+    read = put_in(read.procs[11].ended, true)
     assert %{found: [10], targets: [group: @root]} = Tree.find(read, [@root], @boot, [])
   end
 
