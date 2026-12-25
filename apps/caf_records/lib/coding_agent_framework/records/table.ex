@@ -23,6 +23,9 @@ defmodule CodingAgentFramework.Records.Table do
     and `placed_by`: `operator` when the operator set that place, else nil.
   - `record_slots` (F-883): the `place` a `member` left in a `container`, unique on the two, kept
     while the operator's place of another member stands there.
+  - `record_plans` (F-883): each plan applied, once, by its `key`: `by` whom, a `digest` of its
+    steps, and what it answered: `refs` (JSON, each name to its key), its `first` and `last` fact
+    (null when it wrote none) and `seen`.
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
   - `record_marks` (F-430b): each request as it was first read, by its `source`
@@ -65,6 +68,9 @@ defmodule CodingAgentFramework.Records.Table do
   CREATE TABLE IF NOT EXISTS record_slots (
     container INTEGER NOT NULL, member INTEGER NOT NULL, place INTEGER NOT NULL,
     PRIMARY KEY (container, member));
+  CREATE TABLE IF NOT EXISTS record_plans (
+    key TEXT PRIMARY KEY, by TEXT NOT NULL, digest BLOB NOT NULL, refs TEXT NOT NULL,
+    first INTEGER, last INTEGER, seen INTEGER NOT NULL, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS record_aliases (
     alias TEXT PRIMARY KEY, record INTEGER NOT NULL, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS record_sequences (kind TEXT PRIMARY KEY, next INTEGER NOT NULL);
@@ -230,6 +236,49 @@ defmodule CodingAgentFramework.Records.Table do
   def newest_fact(db) do
     [[id]] = Store.query(db, "SELECT MAX(id) FROM records_facts", [])
     id || 0
+  end
+
+  @doc """
+  The newest fact past id `since` that changed `part` of a record, or nil: its `:text`, `:status`,
+  `:priority` or `:type`, the `:members` of a container and their order, or the one `{:link, type}`
+  between two.
+  """
+  @spec newest_of(db, {atom | {:link, String.t()}, [integer]}, non_neg_integer) :: integer | nil
+  def newest_of(db, {part, ids}, since) do
+    {conds, more} =
+      case part do
+        :text -> {["record = ?2 AND fact = 'edited'"], []}
+        :status -> {["record = ?2 AND fact = 'moved'"], []}
+        :priority -> {["record = ?2 AND priority IS NOT NULL"], []}
+        :type -> {["record = ?2 AND fact = 'typed'"], []}
+        :members -> {[linked("'contains'"), "other = ?2 AND fact IN ('placed', 'released')"], []}
+        {:link, type} -> {[linked("?4") <> " AND other = ?3"], [type]}
+      end
+
+    newest = fn cond ->
+      sql = "SELECT MAX(id) FROM records_facts WHERE id > ?1 AND #{cond}"
+      [[id]] = Store.query(db, sql, [since | ids] ++ more)
+      id
+    end
+
+    conds |> Enum.map(newest) |> Enum.reject(&is_nil/1) |> Enum.max(fn -> nil end)
+  end
+
+  defp linked(type), do: "record = ?2 AND fact IN ('linked', 'unlinked') AND link_type = #{type}"
+
+  @doc "The plan applied under `key`, or nil."
+  @spec plan(db, String.t()) :: map | nil
+  def plan(db, key) do
+    columns = ~w(by digest refs first last seen)a
+    List.first(Store.select(db, "record_plans", columns, "key = ?1", [key]))
+  end
+
+  @doc "Keeps a plan that was applied."
+  @spec put_plan(db, [{atom, term}]) :: :ok
+  def put_plan(db, fields) do
+    fields = Keyword.update!(fields, :digest, &{:blob, &1})
+    Store.insert(db, "record_plans", fields)
+    :ok
   end
 
   @doc "Each of `ids`, as a map to its record's `{kind, number}`."

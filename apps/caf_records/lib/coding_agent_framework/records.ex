@@ -31,6 +31,9 @@ defmodule CodingAgentFramework.Records do
   **Every write leaves a fact** (F-883) in the history: a create, a move, an edit, a link and an
   unlink, a place, an alias and a delete. A call that finds it already so writes nothing and leaves none.
 
+  **A plan** (F-883, `CodingAgentFramework.Records.Plan`) is several of these acts in one
+  transaction, all or none, against what its caller last read (`plan/3`).
+
   **A feature's status** moves only along its table (`CodingAgentFramework.Records.Status`:
   caf's feature table, or the app's own, F-558), when the app's guard holds, by hand with a
   reason, each move a row of the history with its mover and reason
@@ -62,7 +65,7 @@ defmodule CodingAgentFramework.Records do
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
-  alias CodingAgentFramework.Records.{Events, Keys, Order, Requests, Status, Table}
+  alias CodingAgentFramework.Records.{Events, Keys, Order, Plan, Requests, Status, Table}
 
   @types ~w(contains proves relates blocks supersedes split_from)
   @max_list 50
@@ -347,6 +350,61 @@ defmodule CodingAgentFramework.Records do
   def changes(records, project, opts \\ []), do: call(records, {:changes, project, opts})
 
   @doc """
+  Applies several acts in one transaction, all or none, by an operator or a main session. `plan` is
+
+    * `key`: a text of the caller's own. The same steps sent again under it, after an unknown
+      answer, write nothing and answer as before, with `again: true`
+    * `project`: the one its caller read, nil for the records with none, or `:all`. A step on a
+      record of another is refused; a link needs one end in it, a `contains` its container
+    * `seen`: what its caller has read, from `list/2`, `get/2`, `changes/3` or the plan before
+    * `steps`: 1 to #{Plan.limits().steps}, in the order they are written. Their bodies have at
+      most #{Plan.limits().bodies} bytes together
+
+  A step is a map of `act`, a `reason` that is never empty, and the act's fields:
+
+    * `"create"`: `create/3`'s but `asked`, its `project` the plan's; `ref`, a name for later steps
+    * `"edit"`: `key`, and `title`, `body` or both
+    * `"move"`: `key`, and `to`, `priority`, `type` or several
+    * `"link"`: `from`, `type`, `to`, and `before` or `last`; `"unlink"`: `from`, `type`, `to`
+    * `"place"`: `container`, `member`, and `before`, `last` or `release`
+
+  Where a step names a record it may also name one an earlier step creates, `%{ref: name}`. Each
+  step is checked as its single act, on what the steps before it wrote.
+
+  Answers `{:ok, %{refs: %{name => key}, facts: {first, last} | nil, seen: id, again: boolean}}`:
+  the ids of its facts, nil when all was so already, and the `seen` for the next plan. That is
+  its own last fact, or the `seen` given when the project has facts its caller did not read.
+  Refused, with nothing written:
+
+    * `{:bad, field}`, `{:not_a_mover, by}`
+    * `{:too_many, %{steps: n, max: max}}`, `{:too_large, %{bodies: bytes, max: max}}`
+    * `{:key_taken, key}`: the key was used for other steps, or by another caller
+    * `{:changed, %{newest: id, parts: parts}}`: written since `seen`. Each part is `%{step: i, key:
+      key, part: part, fact: id}`, `part` one of `:text`, `:status`, `:priority`, `:type`, `:members`
+      (a container's) and `{:link, type}`. The caller reads `changes/3` from its `seen` up to
+      `newest`, and no less, before it plans again
+    * `{:step, i, reason}`: step `i`, from 0, is refused: its single act's reason, or `{:bad,
+      field}`, `{:no_reason, act}`, `{:no_ref, name}`, `{:ref_taken, name}`, `{:other_project, key}`
+
+      {:ok, %{refs: %{"new" => "FEAT-9"}, seen: seen}} =
+        Records.plan(records, "app-main", %{
+          key: "split FEAT-1",
+          project: "app",
+          seen: seen,
+          steps: [
+            %{act: "create", kind: "feature", title: "Themes", project: "app", ref: "new", reason: "split"},
+            %{act: "link", from: "FEAT-1", type: "contains", to: %{ref: "new"}, reason: "a part of it"},
+            %{act: "move", key: "FEAT-1", priority: 1, reason: "first"}
+          ]
+        })
+  """
+  @spec plan(GenServer.server(), String.t(), map) ::
+          {:ok, %{refs: map, facts: {integer, integer} | nil, seen: integer, again: boolean}}
+          | {:refused, term}
+          | {:unknown, term}
+  def plan(records, by, plan), do: call(records, {:plan, by, plan})
+
+  @doc """
   Marks `by`'s newest open request (`CodingAgentFramework.Records.Requests`) as filed: `change`
   is `%{key: "FEAT-n"}`, a live feature it is filed to, or `%{key: "none", reason: text}` for a
   prompt that asks nothing. Answers `{:ok, %{source: source, record: key | nil}}`,
@@ -409,6 +467,8 @@ defmodule CodingAgentFramework.Records do
         requests: requests,
         events: events,
         intake: Keyword.get(opts, :intake, fn -> nil end),
+        # The reason of the plan's step being written; nil for a single act.
+        why: nil,
         # The place `Intake` last stored for this reader.
         given: nil,
         again: nil,
@@ -571,6 +631,24 @@ defmodule CodingAgentFramework.Records do
     do: write_call(request, by, s)
 
   defp handle_request({:alias, _, _} = request, _from, s), do: write_call(request, "app", s)
+
+  defp handle_request({:plan, by, _}, _from, s) when not is_binary(by) or by == "",
+    do: {:reply, {:refused, {:bad, :by}}, s}
+
+  defp handle_request({:plan, by, plan}, _from, s) do
+    with {:ok, plan} <- Plan.new(plan),
+         true <- mover(s, by) in ~w(operator main) or {:refused, {:not_a_mover, by}},
+         true <- plan.seen <= Table.newest_fact(s.db) or {:refused, {:bad, :seen}} do
+      write = fn request, reason -> write(%{s | why: reason}, request) end
+      context = %{db: s.db, by: by, at: s.clock.(), find: &find(s, &1), write: write}
+      {reply, ids} = Plan.run(plan, context)
+      if ids != [], do: s.notify.(%{topic: "records", ids: ids})
+      {:reply, reply, s}
+    else
+      refused -> {:reply, refused, s}
+    end
+  end
+
   defp handle_request({:mark, by, _} = request, _from, s), do: write_call(request, by, s)
 
   defp handle_request({:stop, event}, _from, s), do: {:reply, stop(s, event), s}
@@ -1526,7 +1604,8 @@ defmodule CodingAgentFramework.Records do
   # One fact of record `r`, in the write's transaction, with the project it has now.
   defp fact(s, r, by, fact, mover, fields) do
     row = [record: r.id, project: r.project, fact: fact, mover: mover, by: by, at: s.clock.()]
-    Table.fact(s.db, row ++ fields)
+    # A create, a link and an unlink take no reason of their own; a plan's step has one.
+    Table.fact(s.db, row ++ Keyword.put_new(fields, :reason, s.why))
   end
 
   # A link's one fact: of the record it goes from, naming the one it goes to.
