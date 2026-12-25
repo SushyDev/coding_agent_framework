@@ -28,11 +28,15 @@ defmodule CodingAgentFramework.Cli.BackgroundCeilingTest do
       "run_in_background" => true
     }
 
-    sleep = %{"command" => "sleep 40", "description" => "Wait forty seconds"}
+    # 2.1.322 refuses a `sleep` that stands alone, and the subagent would end at once.
+    slow = %{
+      "command" => "timeout 40 tail -f /dev/null || true",
+      "description" => "Wait forty seconds"
+    }
 
     %{
       "ceiling" => [{:tool, "Agent", agent}, {:text, "It runs."}],
-      "slow" => [{:tool, "Bash", sleep}, {:text, "Slept."}]
+      "slow" => [{:tool, "Bash", slow}, {:text, "Slept."}]
     }
   end
 
