@@ -101,7 +101,8 @@ defmodule CodingAgentFramework.SharedLogin do
     args =
       ["-c", "exec \"$0\" \"$@\" </dev/null", TestHost.program!(:env), "-i"] ++
         Enum.map(given, fn {k, v} -> "#{k}=#{v}" end) ++
-        [claude, "-p", "Answer with one word. go ready", "--model", "haiku"]
+        [claude, "-p", "Answer with one word. go ready", "--model", "haiku"] ++
+        ~w(--output-format stream-json --verbose)
 
     case Shell.run(TestHost.host(), TestHost.program!(:sh), args, timeout: @bound, cd: dir) do
       {:ok, %{status: 0}} -> :answered
@@ -110,8 +111,11 @@ defmodule CodingAgentFramework.SharedLogin do
     end
   end
 
-  defp failed(status, output),
-    do: if(output =~ ~r{/login|not logged in}i, do: :logged_out, else: {:failed, status})
+  # The turn's own word for a lost login (F-857), not its text: headless, the text differs from
+  # the screen's.
+  defp failed(status, output) do
+    if output =~ ~s("error":"authentication_failed"), do: :logged_out, else: {:failed, status}
+  end
 
   # The CLI renews a token whose time has passed before its next call. A refused renewal blanks
   # the tokens and keeps the file (`docs/cli-screens.md`, S-66).
