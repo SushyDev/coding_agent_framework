@@ -50,11 +50,14 @@ defmodule CodingAgentFramework.Link.Dial do
 
   @impl true
   def handle_continue(opts, s) do
-    Process.monitor(s.link)
+    # Its pid, once: a name may be free by the time a line is sent, and `send/2` takes no `:via`.
+    s = %{s | link: GenServer.whereis(s.link)}
+    if s.link, do: Process.monitor(s.link)
     words = ssh_words(opts)
     args = ["-N", "-U", opts.socket]
 
-    with {:ok, ssh} <- Shell.start(opts.host, opts.nc, args, ssh: words, reaper: s.reaper),
+    with {:link, link} when link != nil <- {:link, s.link},
+         {:ok, ssh} <- Shell.start(opts.host, opts.nc, args, ssh: words, reaper: s.reaper),
          s = %{s | ssh: ssh},
          {:connect, s, :ok} <- {:connect, s, Link.connect(s.link, self())} do
       Process.send_after(self(), :no_hello, opts.hello)
@@ -62,6 +65,7 @@ defmodule CodingAgentFramework.Link.Dial do
       port = ssh.port
       {:noreply, Map.put(s, :writer, spawn_link(fn -> write(port) end))}
     else
+      {:link, nil} -> {:stop, {:shutdown, :no_link}, s}
       {:connect, s, _} -> {:stop, {:shutdown, :no_link}, s}
       {:refused, reason} -> {:stop, {:shutdown, reason}, s}
     end
@@ -94,20 +98,22 @@ defmodule CodingAgentFramework.Link.Dial do
   end
 
   @impl true
-  def handle_info({port, {:data, bytes}}, %{ssh: %{port: port}} = s) do
+  def handle_info(message, s), do: Wire.hushed(fn -> info(message, s) end)
+
+  defp info({port, {:data, bytes}}, %{ssh: %{port: port}} = s) do
     case Wire.lines(s.rest, bytes) do
       {:ok, lines, rest} -> {:noreply, Enum.reduce(lines, %{s | rest: rest}, &line/2)}
       {:refused, reason} -> {:stop, {:shutdown, reason}, s}
     end
   end
 
-  def handle_info({port, {:exit_status, status}}, %{ssh: %{port: port}} = s), do: ended(status, s)
+  defp info({port, {:exit_status, status}}, %{ssh: %{port: port}} = s), do: ended(status, s)
   # With rows still queued for its program, a port says that a write failed, and never the status.
   # ssh closed its input, so it has ended or is about to.
-  def handle_info({:EXIT, port, _}, %{ssh: %{port: port}} = s), do: ended(nil, s)
+  defp info({:EXIT, port, _}, %{ssh: %{port: port}} = s), do: ended(nil, s)
 
   # The instance speaks only once it read a hello.
-  def handle_info({:link_out, _, line}, s) do
+  defp info({:link_out, _, line}, s) do
     unless s.heard, do: send(s.carrier, {:hello, self()})
     send(s.writer, line)
     {:noreply, %{s | heard: true}}
@@ -115,17 +121,17 @@ defmodule CodingAgentFramework.Link.Dial do
 
   # ssh prints its last word to where the rows come, maybe right behind half a row. `Link` cannot
   # read that, but the reason is that ssh ended.
-  def handle_info({:link_close, _, :bad_line}, s) do
+  defp info({:link_close, _, :bad_line}, s) do
     Process.send_after(self(), :no_end, s.last_word)
     {:noreply, s}
   end
 
-  def handle_info(:no_end, s), do: {:stop, {:shutdown, :bad_line}, s}
-  def handle_info({:link_close, _, reason}, s), do: {:stop, {:shutdown, reason}, s}
-  def handle_info(:no_hello, %{heard: false} = s), do: {:stop, {:shutdown, :no_hello}, s}
-  def handle_info(:no_hello, s), do: {:noreply, s}
-  def handle_info({:DOWN, _, _, _, _}, s), do: {:stop, {:shutdown, :no_link}, s}
-  def handle_info({:EXIT, _, _}, s), do: {:noreply, s}
+  defp info(:no_end, s), do: {:stop, {:shutdown, :bad_line}, s}
+  defp info({:link_close, _, reason}, s), do: {:stop, {:shutdown, reason}, s}
+  defp info(:no_hello, %{heard: false} = s), do: {:stop, {:shutdown, :no_hello}, s}
+  defp info(:no_hello, s), do: {:noreply, s}
+  defp info({:DOWN, _, _, _, _}, s), do: {:stop, {:shutdown, :no_link}, s}
+  defp info({:EXIT, _, _}, s), do: {:noreply, s}
 
   defp ended(status, %{ssh: %{pgid: pgid}} = s) do
     if s.reaper && pgid, do: Reaper.drop(s.reaper, pgid)
@@ -160,6 +166,9 @@ defmodule CodingAgentFramework.Link.Dial do
   # A login shell may have printed before it.
   defp why(status, text, false),
     do: if(status == 1 and text =~ ~r/^nc: /m, do: {:no_node, text}, else: {:ended, status, text})
+
+  @impl true
+  def format_status(status), do: Wire.hide(status)
 
   @impl true
   def terminate(_, %{ssh: nil}), do: :ok

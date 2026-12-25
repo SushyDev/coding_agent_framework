@@ -18,7 +18,9 @@ defmodule CodingAgentFramework.Link.Listener do
   - `{:in_use, path}`: a process answers there.
   - `{:not_a_socket, path}`: another kind of file has the name.
 
-  A socket that refuses a connection was left by a node that died, and is replaced.
+  A socket that refuses a connection was left by a node that died, and is replaced. That question is
+  a connection too: a second node started on a live one's path is refused, but it cuts the first
+  one's link once, and the instance dials again.
   """
 
   use GenServer
@@ -164,7 +166,40 @@ defmodule CodingAgentFramework.Link.Listener.Connection do
   end
 
   @impl true
-  def handle_info(:yours, s) do
+  def handle_info(message, s), do: Wire.hushed(fn -> info(message, s) end)
+
+  defp info(:yours, s) do
+    # Its pid, once: a name may be free by the time a line is sent, and `send/2` takes no `:via`.
+    case GenServer.whereis(s.node) do
+      nil -> {:stop, {:shutdown, :no_link}, s}
+      node -> join(%{s | node: node})
+    end
+  end
+
+  defp info({:tcp, _, bytes}, s) do
+    with {:ok, lines, rest} <- Wire.lines(s.rest, bytes),
+         _ = Enum.each(lines, &send(s.node, {:link_in, self(), &1})),
+         :ok <- more(s) do
+      {:noreply, %{s | rest: rest}}
+    else
+      no -> {:stop, {:shutdown, no}, s}
+    end
+  end
+
+  defp info({:link_out, _, line}, s) do
+    case :gen_tcp.send(s.socket, [line, "\n"]) do
+      :ok -> {:noreply, s}
+      no -> {:stop, {:shutdown, no}, s}
+    end
+  end
+
+  defp info({:link_close, _, reason}, s), do: {:stop, {:shutdown, reason}, s}
+  defp info({:tcp_closed, _}, s), do: {:stop, {:shutdown, :closed}, s}
+  defp info({:tcp_error, _, reason}, s), do: {:stop, {:shutdown, reason}, s}
+  # The listener or the node ended.
+  defp info({:DOWN, _, _, _, _}, s), do: {:stop, {:shutdown, :node_ended}, s}
+
+  defp join(s) do
     Process.monitor(s.node)
     :ok = :inet.setopts(s.socket, send_timeout: @send, send_timeout_close: true)
 
@@ -175,30 +210,10 @@ defmodule CodingAgentFramework.Link.Listener.Connection do
     end
   end
 
-  def handle_info({:tcp, _, bytes}, s) do
-    with {:ok, lines, rest} <- Wire.lines(s.rest, bytes),
-         _ = Enum.each(lines, &send(s.node, {:link_in, self(), &1})),
-         :ok <- more(s) do
-      {:noreply, %{s | rest: rest}}
-    else
-      no -> {:stop, {:shutdown, no}, s}
-    end
-  end
-
-  def handle_info({:link_out, _, line}, s) do
-    case :gen_tcp.send(s.socket, [line, "\n"]) do
-      :ok -> {:noreply, s}
-      no -> {:stop, {:shutdown, no}, s}
-    end
-  end
-
-  def handle_info({:link_close, _, reason}, s), do: {:stop, {:shutdown, reason}, s}
-  def handle_info({:tcp_closed, _}, s), do: {:stop, {:shutdown, :closed}, s}
-  def handle_info({:tcp_error, _, reason}, s), do: {:stop, {:shutdown, reason}, s}
-  # The listener or the node ended.
-  def handle_info({:DOWN, _, _, _, _}, s), do: {:stop, {:shutdown, :node_ended}, s}
-
   defp more(s), do: :inet.setopts(s.socket, active: :once)
+
+  @impl true
+  def format_status(status), do: Wire.hide(status)
 
   @impl true
   def terminate(_, s), do: :gen_tcp.close(s.socket)

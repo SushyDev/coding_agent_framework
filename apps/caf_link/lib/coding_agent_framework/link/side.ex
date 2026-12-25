@@ -132,14 +132,23 @@ defmodule CodingAgentFramework.Link.Side do
   defp down(s), do: Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
 
   @impl true
-  def handle_call({:connect, carrier}, _from, s) do
+  def handle_call(request, _from, s), do: Wire.hushed(fn -> answer(request, s) end)
+
+  # A step of its own: a busy read here must not lose the cursors that a step before it saved.
+  @impl true
+  def handle_continue(:send, s), do: Wire.hushed(fn -> {:noreply, or_cut(s, &pump/1)} end)
+
+  @impl true
+  def handle_info(message, s), do: Wire.hushed(fn -> info(message, s) end)
+
+  defp answer({:connect, carrier}, s) do
     s = if s.carrier, do: cut(s, :replaced), else: s
     s = %{s | carrier: carrier, mon: Process.monitor(carrier), state: :greeting}
     if s.role.first?(), do: say(s, {:hello, s.role.hello(s.side, :greeting)})
     {:reply, :ok, s}
   end
 
-  def handle_call({:write, fun}, _from, s) do
+  defp answer({:write, fun}, s) do
     case s.role.store(s.side, fun) do
       {:ok, {numbers, side}} -> {:reply, {:ok, numbers}, %{s | side: side}, {:continue, :send}}
       no -> {:reply, no, s}
@@ -148,7 +157,7 @@ defmodule CodingAgentFramework.Link.Side do
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
-  def handle_call(:status, _from, s) do
+  defp answer(:status, s) do
     cursors = s.role.cursors(s.side)
     rows = cursors.written - cursors.said
     waiting = %{rows: rows, since: if(rows > 0, do: s.role.since(s.side, cursors.said))}
@@ -158,29 +167,27 @@ defmodule CodingAgentFramework.Link.Side do
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
-  def handle_call({:read, fun}, _from, s) do
+  defp answer({:read, fun}, s) do
     {:reply, {:ok, fun.(s.side)}, s}
   rescue
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
-  # A step of its own: a busy read here must not lose the cursors that a step before it saved.
-  @impl true
-  def handle_continue(:send, s), do: {:noreply, or_cut(s, &pump/1)}
-
-  @impl true
-  def handle_info({:link_in, carrier, line}, %{carrier: carrier} = s) when carrier != nil do
+  defp info({:link_in, carrier, line}, %{carrier: carrier} = s) when carrier != nil do
     case Wire.decode(line) do
       {:ok, message} -> {:noreply, or_cut(s, &read(&1, message)), {:continue, :send}}
       {:refused, reason} -> {:noreply, cut(s, reason)}
     end
   end
 
-  def handle_info({:DOWN, mon, :process, _, reason}, %{mon: mon} = s),
+  defp info({:DOWN, mon, :process, _, reason}, %{mon: mon} = s),
     do: {:noreply, cut(s, {:carrier, reason})}
 
   # A line of a carrier that was let go.
-  def handle_info(_, s), do: {:noreply, s}
+  defp info(_, s), do: {:noreply, s}
+
+  @impl true
+  def format_status(status), do: Wire.hide(status)
 
   defp read(s, {:hello, %{"v" => v, "commit" => commit} = hello}) do
     greeted =

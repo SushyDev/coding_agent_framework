@@ -87,6 +87,14 @@ defmodule CodingAgentFramework.LinkListenerTest do
     refute_received {:node, {:cut, _}}
   end
 
+  test "a node may be a name, and a connection ends while nobody holds it", c do
+    key = {:node, self()}
+    {:ok, _} = Listener.start_link(path: c.path, node: {:via, :global, key})
+    assert {:error, :closed} = :gen_tcp.recv(dial(c.path), 0, TestHost.scaled(5_000))
+    :yes = :global.register_name(key, c.pair.node)
+    assert {:ok, ~s({"hello":) <> _} = :gen_tcp.recv(dial(c.path), 0, TestHost.scaled(5_000))
+  end
+
   test "a line may be as long as the bound, in however many pieces, and not one byte longer" do
     longest = Wire.longest()
     line = String.duplicate("a", longest)

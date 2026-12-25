@@ -65,6 +65,50 @@ defmodule CodingAgentFramework.Link.Wire do
   def encode({:row, n, row}), do: JSON.encode!(%{n: n, row: row})
   def encode({:got, n}), do: JSON.encode!(%{got: n})
 
+  @doc """
+  What a crash report may say of a process that holds lines: its `format_status/1`. A line may hold
+  a person's text, so the message keeps only its tag, and the state loses its bytes. The reason and
+  the stack are `hushed/1`'s, since `format_status/1` does not get the stack.
+
+      iex> status = %{message: {:link_in, self(), "a text"}, state: %{rest: "a te", dials: 1}}
+      iex> CodingAgentFramework.Link.Wire.hide(status)
+      %{message: :link_in, state: %{dials: 1}}
+  """
+  @spec hide(map) :: map
+  def hide(status) do
+    Map.new(status, fn
+      {:message, message} -> {:message, tag(message)}
+      {:state, %{} = state} -> {:state, Map.drop(state, [:rest, :text])}
+      {:log, _} -> {:log, []}
+      other -> other
+    end)
+  end
+
+  @doc """
+  Runs a callback of a process that holds lines. A crash in it goes on as one that holds no value:
+  what was raised, and the arguments that a stack may have, can be a line. Its kind and its places
+  stay.
+
+      iex> CodingAgentFramework.Link.Wire.hushed(fn -> raise "a text" end)
+      ** (ErlangError) Erlang error: RuntimeError
+  """
+  @spec hushed((-> answer)) :: answer when answer: term
+  def hushed(fun) do
+    fun.()
+  catch
+    class, reason ->
+      places =
+        for {m, f, a, at} <- __STACKTRACE__,
+            do: {m, f, if(is_list(a), do: length(a), else: a), Keyword.take(at, [:file, :line])}
+
+      :erlang.raise(class, tag(reason), places)
+  end
+
+  defp tag(%struct{}), do: struct
+  defp tag(atom) when is_atom(atom), do: atom
+  defp tag(tuple) when is_tuple(tuple) and is_atom(elem(tuple, 0)), do: elem(tuple, 0)
+  defp tag(_), do: :hidden
+
   @doc "The message in a line. The refusal holds none of the line, which may be a person's text."
   @spec decode(String.t()) :: {:ok, message} | {:refused, :bad_line}
   def decode(line) do

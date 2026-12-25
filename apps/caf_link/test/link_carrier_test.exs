@@ -240,15 +240,44 @@ defmodule CodingAgentFramework.LinkCarrierTest do
   test "a new Link is dialed for, since a restart of the side is a cut", c do
     mode(c, :join)
     listen(c)
-    name = :"link-#{System.unique_integer([:positive])}"
-    Process.register(c.pair.link, name)
+    # A name that only `GenServer` can look up, and that nobody holds between the two.
+    key = {:link, self()}
+    name = {:via, :global, key}
+    :yes = :global.register_name(key, c.pair.link)
     carrier = carry_with(c, link: name)
     assert_receive {:carrier, {:hello, 1}}
     pair = restart(c.pair, :link)
     assert_receive {:carrier, {:cut, 1, :no_link, 500}}
-    Process.register(pair.link, name)
     again(carrier)
-    assert_receive {:carrier, {:hello, 2}}
+    assert_receive {:carrier, {:cut, 2, :no_link, 1_000}}
+    :yes = :global.register_name(key, pair.link)
+    again(carrier)
+    assert_receive {:carrier, {:hello, 3}}
+  end
+
+  # Each crash comes while the process holds the marked text, in its state and in its last message.
+  @mark "a person's words"
+
+  test "a dial that crashes logs nothing of a line", c do
+    mode(c, :hang, ~s(#{@mark}\n{"hello":{"v":99,"commit":"c9"}}\n{"n":1,"row":"#{@mark}))
+    carrier = carry_with(c)
+    assert_receive {:carrier, {:hello, 1}}
+    dial = :sys.get_state(carrier).pid
+    assert %{text: @mark <> _, rest: "{\"n\":1" <> _} = :sys.get_state(dial)
+    refute crash(dial, fn -> send(dial, {:no_such, @mark}) end) =~ @mark
+    assert_receive {:carrier, {:cut, 1, reason, _}}
+    refute inspect(reason) =~ @mark
+  end
+
+  test "a connection of the node that crashes logs nothing of a line", c do
+    listen(c)
+    {:ok, socket} = :gen_tcp.connect({:local, c.socket}, 0, [:binary, active: false])
+    :ok = :gen_tcp.send(socket, ~s({"got":0}\n{"n":1,"row":"#{@mark}))
+    assert_receive {:reached, {:link_in, connection, _}}
+    assert %{rest: "{\"n\":1" <> _} = :sys.get_state(connection)
+    refute crash(connection, fn -> send(connection, {:no_such, @mark}) end) =~ @mark
+    assert_receive {:node, {:cut, {:carrier, reason}}}
+    refute inspect(reason) =~ @mark
   end
 
   test "the real ssh and nc carry a fact, and each says why it could not", c do
