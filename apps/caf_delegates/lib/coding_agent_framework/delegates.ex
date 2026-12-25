@@ -186,7 +186,8 @@ defmodule CodingAgentFramework.Delegates do
   longer move, its agent ended and its report taken (or a refused one), is not read (F-344).
   Between two rows a settle answers a `fix_state/4` and a stop's `fix/5` already waiting, so
   they wait for one row, not the whole settle; every other call waits for its end. After each write `notify` gets `%{topic:
-  "delegates:<host>", ids: [id]}`.
+  "delegates:<host>", ids: [id]}`, and once at the end of its start, with no `ids`, which names
+  every row.
 
   **Migration** (F-129): a table an earlier build made holds each delegate's parent and
   project; at its start `Delegates` hands them to `Sessions` (`Sessions.adopt_tree/3`), then
@@ -995,7 +996,11 @@ defmodule CodingAgentFramework.Delegates do
           do: row.id
 
     s = %{s | take_up: MapSet.new(kept)}
-    {:noreply, merged(s)}
+    s = merged(s)
+    # `TrackerCue.tla`'s Started: the last start may have died after a row's write and before its
+    # cue, so one cue with no ids, after this start's own writes, says to read every row.
+    s.notify.(%{topic: "delegates:#{s.host}"})
+    {:noreply, s}
   end
 
   # F-646 (`StartQueue.tla`'s Up): a start queued for its lease keeps its request on its row
