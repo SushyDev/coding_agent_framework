@@ -31,6 +31,13 @@ defmodule CodingAgentFramework.LinkRowsTest do
     assert [[1, "settled"], _] = read(pair, :link, "SELECT n, outcome FROM link_orders")
   end
 
+  test "a side that crashes logs nothing of a line" do
+    pair = start(notify: &if(match?({:took, _}, &1), do: raise(inspect(&1)))) |> connect()
+    {:ok, [1]} = Link.Node.write(pair.node, [row("call", body: %{text: "a person's words"})])
+    log = crash(pair.link, fn -> for _ <- 1..3, do: assert(carry(pair)) end)
+    refute log =~ "a person's words"
+  end
+
   test "a fact's orders and cues come with it" do
     pair = start() |> connect() |> carry_all()
     {:ok, [1]} = Link.Node.write(pair.node, [row("call")])

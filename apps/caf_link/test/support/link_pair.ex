@@ -5,7 +5,9 @@ defmodule CodingAgentFramework.LinkPair do
   what it was sent, and said what it says, once it answers `status`.
   """
 
+  import ExUnit.Assertions
   import ExUnit.Callbacks, only: [start_supervised!: 1, stop_supervised!: 1]
+  import ExUnit.CaptureLog, only: [capture_log: 1]
 
   alias CodingAgentFramework.{Link, Store, TestHost}
 
@@ -40,6 +42,20 @@ defmodule CodingAgentFramework.LinkPair do
   def restart(pair, name) do
     :ok = stop_supervised!(name)
     run(pair, name)
+  end
+
+  @doc "What is logged while `how` crashes the process `pid`."
+  def crash(pid, how) do
+    monitor = Process.monitor(pid)
+
+    log =
+      capture_log(fn ->
+        how.()
+        assert_receive {:DOWN, ^monitor, _, _, _}, TestHost.scaled(5_000)
+      end)
+
+    assert log =~ "GenServer #{inspect(pid)} terminating"
+    log
   end
 
   @doc "A new connection. What the one before had on the wire is lost."
