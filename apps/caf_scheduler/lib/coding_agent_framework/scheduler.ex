@@ -154,6 +154,12 @@ defmodule CodingAgentFramework.Scheduler do
   one only full, busy, under pressure or quiet until before its deadline, waits, and its
   queued answer's `members` lists the reasons (`Scheduler.Pool.line/1` says them in a line).
 
+  **A request answered at once** (F-894, `RemotePlace.tla`'s `Here`). A pool request with `now:
+  true` never waits in the queue: it is granted in the step that reads it, or refused `{:no_member,
+  reasons}` whatever its reasons are, those that may pass included. A member that would take it
+  but for the requests asked before it reads `:others_first`. `now:` is a boolean, false when left
+  out, and only a pool request may carry it, else `{:bad, :now}`.
+
   **The workstation as a member** (F-619, `Pool.tla`'s shape "ws"). With the pool's
   `workstation: %{os: os, cores: n, mem: bytes, has: labels, units: units}`, this host is a
   member too, under its own name, ranked by `Pool.Place.rank/3` as any member is: its `os`,
@@ -1205,6 +1211,15 @@ defmodule CodingAgentFramework.Scheduler do
         s = serve(%{s | seq: seq, entries: s.entries ++ [e]})
 
         case Table.lease(s.db, req.id) do
+          nil when req.now ->
+            s = drop(s, e)
+
+            reasons =
+              for {name, why} <- whys(s, req, pool_read(s, req)), do: {name, why || :others_first}
+
+            refused(s, req, {:no_member, reasons}, nil)
+            {:reply, {:refused, {:no_member, reasons}}, s}
+
           nil ->
             e = %{e | pid: pid, ref: Process.monitor(pid)}
             s = %{s | entries: Enum.map(s.entries, &if(&1.seq == seq, do: e, else: &1))}
@@ -1780,10 +1795,12 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # Each member's reason, or nil when one takes the request or may before `deadline`.
+  # Each member's reason, or nil when one takes the request or may before `deadline`; for a
+  # request answered at once (F-894), nil only when one takes it.
   defp no_member(s, %{host: :pool} = req, deadline, read) do
     whys = whys(s, req, read)
-    if Enum.all?(whys, fn {_, why} -> why != nil and Place.final?(why, deadline) end), do: whys
+    out? = &(&1 != nil and (req.now or Place.final?(&1, deadline)))
+    if Enum.all?(whys, fn {_, why} -> out?.(why) end), do: whys
   end
 
   defp no_member(_s, _req, _deadline, _read), do: nil
@@ -2350,14 +2367,18 @@ defmodule CodingAgentFramework.Scheduler do
           not (local == nil or match?({k, v} when is_binary(k) and is_binary(v), local)) ->
             {:refused, {:bad, :local}}
 
+          not is_boolean(Map.get(req, :now, false)) ->
+            {:refused, {:bad, :now}}
+
           true ->
             fields = %{needs: needs, key: key, run: run, copy: copy, alone: alone, local: local}
-            {:ok, Map.merge(req, fields)}
+            {:ok, req |> Map.put_new(:now, false) |> Map.merge(fields)}
         end
     end
   end
 
-  defp pool_fields(req, _host), do: {:ok, req}
+  defp pool_fields(%{now: true}, _host), do: {:refused, {:bad, :now}}
+  defp pool_fields(req, _host), do: {:ok, Map.put(req, :now, false)}
 
   defp name?(name), do: is_nil(name) or (is_binary(name) and name != "")
 

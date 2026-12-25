@@ -191,16 +191,8 @@ defmodule CodingAgentFramework.NoMemberTest do
   end
 
   test "full members keep the request waiting, and the line names each", ctx do
-    workstation = %{
-      os: "linux",
-      cores: 8,
-      mem: 32 * @gb,
-      has: ["postgres"],
-      units: %{"slot" => 1}
-    }
-
     beat(ctx, free_cores: 0)
-    s = start(ctx, workstation: workstation)
+    s = start(ctx, workstation: workstation(["postgres"]))
 
     # A local heavy run holds the workstation's one slot.
     local = %{id: "l1", class: :heavy, module: "m", units: %{"slot" => 1}, holder: {"work", "l1"}}
@@ -210,6 +202,50 @@ defmodule CodingAgentFramework.NoMemberTest do
     assert members == [{"host_b", :full}, {"ws", :full}]
     assert Scheduler.Pool.line(members) == "host_b full; ws full"
   end
+
+  # F-894: a bench is a heavy entry with a label one host has. The workstation is judged by its
+  # labels as any member, free slot or not.
+  test "a label only one host has keeps a run off the workstation, free as it is", ctx do
+    beat(ctx, free_cores: 0)
+    s = start(ctx, workstation: workstation([]))
+    needs = %{has: ["postgres"]}
+
+    assert {:queued, %{members: [{"host_b", :full}, {"ws", {:lacks, ["postgres"]}}]}} =
+             Scheduler.request(s, pool("r1", needs))
+
+    beat(ctx)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r1", {:ok, %{host: "host_b"}}}, 5_000
+
+    assert {:ok, :held} = Scheduler.hold_host(s, "host_b", "off")
+
+    assert {:refused, {:no_member, [{"host_b", {:held, "off"}}, {"ws", {:lacks, ["postgres"]}}]}} =
+             Scheduler.request(s, pool("r2", needs))
+  end
+
+  # F-894, `RemotePlace.tla`'s `Here`.
+  test "a request answered at once is granted, or refused for a reason that may pass", ctx do
+    beat(ctx, free_cores: 0)
+    s = start(ctx)
+    now = &Map.put(pool(&1), :now, true)
+
+    assert {:refused, {:no_member, [{"host_b", :full}]}} = Scheduler.request(s, now.("r1"))
+    assert reason(s, "r1") == ~s(["no_member",[["host_b","full"]]])
+    assert :sys.get_state(s).entries == []
+
+    beat(ctx)
+    assert {:ok, %{host: "host_b"}} = Scheduler.request(s, now.("r2"))
+  end
+
+  test "only a pool request may be answered at once, and by a boolean", ctx do
+    s = start(ctx)
+    local = %{id: "l1", class: :heavy, module: "m", units: %{"slot" => 1}, holder: {"work", "l1"}}
+    assert {:refused, {:bad, :now}} = Scheduler.request(s, Map.put(local, :now, true))
+    assert {:refused, {:bad, :now}} = Scheduler.request(s, Map.put(pool("r1"), :now, 1))
+  end
+
+  defp workstation(has),
+    do: %{os: "linux", cores: 8, mem: 32 * @gb, has: has, units: %{"slot" => 1}}
 
   test "a waiting request is refused at the pass after its last member turns final", ctx do
     beat(ctx, free_cores: 0)

@@ -255,6 +255,7 @@ defmodule CodingAgentFramework.Runs.Plug do
       case {fields["cancel"], fields["follow"], Runs.ask(fields)} do
         {run, _, _ask} when run not in [nil, ""] -> cancel(conn, opts, fields)
         {_, run, _ask} when run not in [nil, ""] -> followed(conn, opts, run)
+        {_, _, {:ok, %{class: :light} = ask}} -> light(conn, opts, ask)
         {_, _, {:ok, ask}} -> lease(conn, opts, ask)
         {_, _, {:refused, {:bad, field}}} -> answer(conn, "refused bad_#{field} -")
       end
@@ -334,6 +335,29 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp follow_of(%{follow: nil}), do: nil
   defp follow_of(%{follow: find}), do: find.()
 
+  # F-894: a light run is the app's word: the entry its caller names, whose `match` takes the whole
+  # command. Without `--pool` its wrapper runs it here, with no lease (`here`).
+  defp light(conn, opts, ask) do
+    with %Runs{} = policy <- opts.policy,
+         {:ok, entry} <- Runs.named(policy, ask.as, ask.command) do
+      cond do
+        ask.timeout != nil and ask.timeout > entry.timeout ->
+          answer(conn, "refused bad_timeout -")
+
+        not ask.pool ->
+          answer(conn, "here")
+
+        not entry.pool ->
+          answer(conn, "refused bad_pool -")
+
+        true ->
+          lease(conn, opts, %{ask | timeout: ask.timeout || entry.timeout})
+      end
+    else
+      _ -> answer(conn, "refused unlisted -")
+    end
+  end
+
   defp lease(conn, opts, ask) do
     total = ask.wait || opts.wait
     now = wall()
@@ -375,9 +399,16 @@ defmodule CodingAgentFramework.Runs.Plug do
   # A pool run asks for no unit of a host's room: its grant takes the room of the host it
   # chooses, so a run granted a remote member holds no workstation slot (F-623).
   defp units(%{pool_units: nil}, %{pool: true}, _place), do: {:refused, :bad_pool}
-  defp units(opts, %{pool: true} = ask, place), do: opts.pool_units.(ask.class, ask.agent, place)
+
+  defp units(opts, %{pool: true} = ask, place),
+    do: opts.pool_units.(queue_class(ask.class), ask.agent, place)
 
   defp units(opts, ask, place), do: opts.units.(ask.class, ask.agent, place)
+
+  # F-894: the queue has no class for a light run yet, so it asks as the lowest one.
+  @doc false
+  def queue_class(:light), do: :heavy
+  def queue_class(class), do: class
 
   # The landing class is the app's word, never the asker's alone (F-315): its command must
   # match an entry of class `:landing` in the app's list, the first match deciding, as the
@@ -422,7 +453,7 @@ defmodule CodingAgentFramework.Runs.Plug do
   # the pool and places the job where the grant says.
   defp pool(conn, opts, ask, units) do
     with %Runs{} = policy <- opts.policy,
-         {:ok, %{pool: true} = entry} <- Runs.entry(policy, ask.command) do
+         {:ok, %{pool: true} = entry} <- pool_entry(policy, ask) do
       pool = Map.take(entry, [:needs, :key, :db])
       ask = Map.merge(ask, %{forwards: entry.forwards, history: entry.key, pool: pool})
       Runs.Remote.run(chunked(conn), opts, ask, units)
@@ -430,6 +461,9 @@ defmodule CodingAgentFramework.Runs.Plug do
       _ -> answer(conn, "refused bad_pool -")
     end
   end
+
+  defp pool_entry(policy, %{class: :light} = ask), do: Runs.named(policy, ask.as, ask.command)
+  defp pool_entry(policy, ask), do: Runs.entry(policy, ask.command)
 
   # The first host of `order` that the operator does not hold (`Scheduler.held_hosts/2`, F-624)
   # and `Hosts` does not hold away or lacking, read from what it keeps: no ssh here, so a host

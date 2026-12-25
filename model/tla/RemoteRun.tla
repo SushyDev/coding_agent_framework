@@ -185,6 +185,10 @@
 (* errors (`ChangeTold`, Break `ChangeUnsaid`). A wrapper that exits 69    *)
 (* gets no code, so nothing says its run was clean. Only                   *)
 (* RemoteRun_Changed.cfg and its Break take it (`Dirties <- WithDirty`).   *)
+(* A light run's wrapper is told so too, and exits `changed` (73) in place *)
+(* of the code, so an exit 0 never hides a change (`LightSaysChange`,      *)
+(* Break `ChangeHidden`). RemoteRun_Light.cfg takes it (`Lights <-         *)
+(* WithLight`).                                                            *)
 (*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
@@ -230,6 +234,7 @@ Breaks == {
                       \* before F-874
     "WaitFromRead",   \* the wait of a request read late runs from its read, not from its ask
     "ChangeUnsaid",   \* a wrapper exits with the code of a job that changed its copy, unsaid
+    "ChangeHidden",   \* a light run's wrapper exits with the code of a job that changed its copy
     "FollowUnsent"    \* a run with nothing sent, whose Jobs did not answer, is followed to the
                       \* follow's deadline, as before F-874
 }
@@ -270,13 +275,17 @@ WithLate == TRUE
 Dirties == {}
 WithDirty == {1}
 
+\* The light runs (F-894): none here, WithLight in RemoteRun_Light.cfg and its Break.
+Lights == {}
+WithLight == {1}
+
 Runs == 1..2
 \* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
 OneRun == 1..1
 Cap == 2
 Lines == 1
 Codes == {"0"}
-Outs == Codes \cup {"none", "unknown", "refused", "killed"}
+Outs == Codes \cup {"none", "unknown", "refused", "killed", "changed"}
 
 VARIABLES
     w,      \* r -> "idle", "queued", "running", "retry" (told to ask again, F-414) or "done":
@@ -328,9 +337,11 @@ record == <<job2, result, copy>>
 again == <<old, gone>>
 
 \* F-894, beside every step: a job that exits with a code may have changed its copy, and a wrapper
-\* that exits with that job's code is told so first.
+\* that exits with that job's code, or `changed` in its place, is told so first.
 Exited(r) == job[r] = "live" /\ job'[r] = "ended" /\ code'[r] \in Codes
-Coded(r) == w[r] # "done" /\ w'[r] = "done" /\ out'[r] \in Codes /\ result[r] = 1
+Coded(r) ==
+    /\ w[r] # "done" /\ w'[r] = "done"
+    /\ out'[r] \in Codes \cup {"changed"} /\ result[r] = 1
 Changes ==
     /\ \E d \in SUBSET {r \in Dirties : Exited(r)} : dirty' = dirty \cup d
     /\ told' = told \cup {r \in dirty : Coded(r) /\ Break # "ChangeUnsaid"}
@@ -491,7 +502,8 @@ Put(r) ==
     /\ UNCHANGED <<w, out, job, code, wrote, sent, cancel, lease, up, job2>>
 
 \* The run answered the end its call wrote, as the run's; the plug sends the end line once the
-\* log is read to its end, and the wrapper exits with the job's code.
+\* log is read to its end, and the wrapper exits with the job's code. A light run whose job
+\* changed its copy exits `changed` (F-894).
 Finish(r) ==
     /\ w[r] = "running"
     /\ up
@@ -499,7 +511,8 @@ Finish(r) ==
     /\ result[r] = 1
     /\ sent[r] = wrote[r] \/ Break = "CodeBeforeLog"
     /\ w' = [w EXCEPT ![r] = "done"]
-    /\ out' = [out EXCEPT ![r] = code[r]]
+    /\ out' = [out EXCEPT ![r] = IF r \in Lights \cap dirty /\ Break # "ChangeHidden"
+                                   THEN "changed" ELSE code[r]]
     /\ UNCHANGED <<job, code, wrote, sent, row, call, cancel, ends, lease, up>>
 
 \* The plug ends the run's process because nobody will read the job: its row, while it holds no
@@ -985,7 +998,14 @@ TrueCode ==
 WholeStream == \A r \in Runs : out[r] \in Codes /\ result[r] # 2 => sent[r] = wrote[r]
 
 \* F-894: a wrapper that exits with the code of a job that changed its copy was told so.
-ChangeTold == \A r \in dirty : out[r] \in Codes /\ result[r] = 1 => r \in told
+ChangeTold == \A r \in dirty : out[r] \in Codes \cup {"changed"} /\ result[r] = 1 => r \in told
+
+\* F-894: a light run never exits with the code of a job that changed its copy, and exits
+\* `changed` only for one that did.
+LightSaysChange ==
+    \A r \in Lights :
+        /\ r \in dirty /\ result[r] = 1 => out[r] \notin Codes
+        /\ out[r] = "changed" => r \in dirty
 
 \* F-745: a wrapper whose own ask started no job never exits with a code: a second caller under
 \* a used id is refused, never handed the older run's end.

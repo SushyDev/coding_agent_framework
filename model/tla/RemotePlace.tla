@@ -43,6 +43,15 @@
 (* other hosts: its grant runs the run in the wrapper's own worktree, with *)
 (* nothing placed or sent (Pool.tla's `GrantWs`).                         *)
 (*                                                                         *)
+(* A light run (F-894, `Lights <- WithLight`) asks the pool as any other,   *)
+(* and never waits for it: with no member that takes it now, its wrapper   *)
+(* runs it here, in its own worktree and under no lease (`Here`). It does  *)
+(* so only while no job of the run was sent (`HereAlone`, Break            *)
+(* `HereAfterLost`): past a lost lease its end is unknown. It is never      *)
+(* refused for want of room (`LightStays`, Break `LightWaits`), and never  *)
+(* runs here while a member takes it (`HereOnlyWhenNone`, Break            *)
+(* `HereAnyway`).                                                          *)
+(*                                                                         *)
 (* Models CodingAgentFramework.Runs.Plug (the choice over the entry's      *)
 (* hosts, read from `Hosts.held/2` and the holds from                      *)
 (* `Scheduler.held_hosts/2`, and the one fallback; the pool ask and        *)
@@ -99,10 +108,19 @@ Breaks == {
     "SilentStage",      \* a stage that fails after the grant ends the run without naming itself
     \* Holds (F-624):
     "HoldIgnored",      \* the plug's choice and fallback do not read the holds
-    "WsHoldIgnored"     \* the pool's grant on the workstation member does not read its hold
+    "WsHoldIgnored",    \* the pool's grant on the workstation member does not read its hold
+    \* A light run (F-894):
+    "HereAfterLost",    \* it runs here though a job of it was sent to a host now lost
+    "LightWaits",       \* it waits in the queue as a heavy run does, and is refused at its deadline
+    "HereAnyway"        \* it runs here without reading whether a member takes it
 }
 
 ASSUME Break \in Breaks
+
+\* Whether the run is a light one (F-894): FALSE here, WithLight in RemotePlace_Light.cfg and its
+\* Breaks.
+Lights == FALSE
+WithLight == TRUE
 
 Order == <<"r1", "r2", "ws">>
 Local == "ws"
@@ -125,7 +143,8 @@ VARIABLES
     lease,    \* h -> the run holds h's slot
     job,      \* h -> the run's job on h
     ran,      \* how many times the command started, on any host
-    out,      \* the wrapper's end: "none", "code", "unknown" or "refused"
+    out,      \* the wrapper's end: "none", "code", "unknown", "refused", "held" or "here" (a light
+              \*   run, run by its wrapper with no lease)
     \* The pool shape's; constant in the order shape.
     beat,     \* r -> its last beat: "fresh", "late" (one period without one) or "expired"
     lost,     \* r -> the run's lease on r is marked lost (its host expired)
@@ -567,12 +586,41 @@ Regrant(r) ==
     /\ at' = "none"
     /\ UNCHANGED <<up, lease, job, ran, out>> /\ UNCHANGED orderVars /\ UNCHANGED poolVars
 
-\* A queued run's caller reaches its deadline: refused, holding nothing new.
+\* A queued run's caller reaches its deadline: refused, holding nothing new. A light run is
+\* answered at once, so it reaches none.
 Deadline ==
+    /\ ~Lights \/ Break = "LightWaits"
     /\ step = "queued"
     /\ step' = "done"
     /\ out' = "refused"
     /\ UNCHANGED <<up, at, lease, job, ran>> /\ UNCHANGED orderVars /\ UNCHANGED poolVars
+
+\* A member the grant would name for the queued run now.
+Takes(h) ==
+    /\ ~hold[h]
+    /\ ~lease[h]
+    /\ IF h = Local THEN job[Local] = "none" ELSE beat[h] = "fresh"
+
+\* The run's grants are the model's bound: past it no member takes the run.
+NoneTakes == grants = MaxGrants \/ \A h \in Hosts : ~Takes(h)
+
+\* No job of the run was sent, or its start was fenced: its command runs nowhere.
+Unsent == \A r \in Remote : job[r] \in {"none", "fenced"}
+
+\* F-894: no member takes the light run now. Its wrapper runs it here, once, or ends unknown when
+\* a job of it may run on a lost host.
+Here ==
+    /\ Lights
+    /\ Break # "LightWaits"
+    /\ step = "queued"
+    /\ NoneTakes \/ Break = "HereAnyway"
+    /\ step' = "done"
+    /\ IF Unsent \/ Break = "HereAfterLost"
+         THEN /\ out' = "here"
+              /\ ran' = ran + 1
+         ELSE /\ out' = "unknown"
+              /\ UNCHANGED ran
+    /\ UNCHANGED <<up, at, lease, job>> /\ UNCHANGED orderVars /\ UNCHANGED poolVars
 
 \* A lease is released once its job's end is read there, or its start was fenced; a lost one
 \* too, its end the row's own (RemoteRun.tla's fenced end).
@@ -603,7 +651,7 @@ PoolOperator == \E h \in {"r1", Local} : Hold(h) \/ Unhold(h)
 WsSteps == (Exit(Local) \/ Finish(Local) \/ Release(Local)) /\ UNCHANGED poolVars
 
 PoolNext ==
-    \/ /\ \/ Ask \/ Deadline \/ PoolGrantWs \/ WsSteps
+    \/ /\ \/ Ask \/ Deadline \/ Here \/ PoolGrantWs \/ WsSteps
           \/ \E r \in Remote :
               \/ PoolGrant(r) \/ Place(r) \/ Refuse(r) \/ Regrant(r) \/ PoolRelease(r)
               \/ \E s \in Stages : Fail(r, s)
@@ -613,7 +661,7 @@ PoolNext ==
     \/ PoolOperator
 
 PoolMoves ==
-    /\ \/ Ask \/ Deadline \/ PoolGrantWs \/ (Exit(Local) /\ UNCHANGED poolVars)
+    /\ \/ Ask \/ Deadline \/ Here \/ PoolGrantWs \/ (Exit(Local) /\ UNCHANGED poolVars)
        \/ \E r \in Remote : PoolGrant(r) \/ ((Land(r) \/ Exit(r)) /\ UNCHANGED poolVars)
     /\ UNCHANGED hold
 
@@ -642,7 +690,7 @@ TypeOK ==
     /\ lease \in [Hosts -> BOOLEAN]
     /\ job \in [Hosts -> Jobs]
     /\ ran \in 0..3
-    /\ out \in {"none", "code", "unknown", "refused", "held"}
+    /\ out \in {"none", "code", "unknown", "refused", "held", "here"}
     /\ beat \in [Remote -> {"fresh", "late", "expired"}]
     /\ lost \in [Remote -> BOOLEAN]
     /\ placing \in [Remote -> BOOLEAN]
@@ -691,6 +739,16 @@ MovedOnlyWhenLost ==
 \* No new placement goes to a host the operator holds (F-624): neither the order's choice nor
 \* its fallback, nor the pool's grant on a remote member or on the workstation.
 NoPlaceOnHeld == [][at' # at /\ at' \in Hosts => ~hold[at']]_vars
+
+\* F-894: a light run that runs here runs nowhere else, before or after.
+HereAlone == out = "here" => Unsent /\ \A r \in Remote : ~placing[r]
+
+\* A light run in the pool's queue leaves it for a member, or ends here or unknown: never
+\* refused for want of room.
+LightStays == [][step = "queued" /\ step' = "done" => out' \in {"here", "unknown"}]_vars
+
+\* It runs here only when no member takes it.
+HereOnlyWhenNone == [][out' = "here" /\ out # "here" => NoneTakes]_vars
 
 \* A run is refused `held` only when the operator holds every host of its order.
 HeldOnlyWhenAllHeld == [][out' = "held" /\ out # "held" => \A h \in Hosts : hold[h]]_vars

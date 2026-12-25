@@ -954,6 +954,8 @@ defmodule CodingAgentFramework.Jobs do
            # F-653: its run's place key: a wait that ends keeps its place under it, which the
            # next job's request under the key takes, as a local run's ask again does.
            place: Map.get(lease, :place),
+           # F-894: granted or refused at once, never queued.
+           now: Map.get(lease, :now, false),
            wait: Keyword.get(opts, :lease_wait, @lease_wait)
          }}
 
