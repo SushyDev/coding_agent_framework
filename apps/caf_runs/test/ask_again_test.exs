@@ -64,4 +64,40 @@ defmodule CodingAgentFramework.Runs.AskAgainTest do
     assert {again["id"], again["pid"], again["start"]} ==
              {"toolu_a1", first["pid"], first["start"]}
   end
+
+  # F-894, `RemoteRun.tla`'s `ChangeTold`: the end line's field says what the run changed.
+  for {line, status, said} <- [
+        {"ended exit 3 fetch done changed unknown", 3,
+         "whether the run changed files on box is not known"},
+        {"ended exit 0 fetch none changed 1 a changed unknown", 0,
+         "the run changed 1 file(s) on box, not brought back: a changed unknown"},
+        {"ended timeout 5 fetch none changed 2 a, b", 124,
+         "the run changed 2 file(s) on box, not brought back: a, b"}
+      ] do
+    test "ChangeTold: the wrapper reads `#{line}`", c do
+      {status, err} = answered(c, unquote(line))
+      assert status == unquote(status)
+      assert err =~ "caf-run: #{unquote(said)}\n"
+    end
+  end
+
+  test "ChangeTold: an unknown end whose reason holds the word is said whole", c do
+    {status, err} = answered(c, "ended unknown sync changed 2 words")
+    assert status == 69
+    assert err =~ "has no end (sync changed 2 words)"
+    refute err =~ "the run changed"
+  end
+
+  # The wrapper's exit and errors once its one ask is answered `line`.
+  defp answered(c, line) do
+    Agent.update(c.agent, &%{&1 | answers: [line <> "\n"]})
+    err = Path.join(c.dir, "err")
+    w = Runs.wrapper(c.runs)
+    sh = ~s(cd '#{c.wt}' && '#{w}' --host box heavy toolu_a2 fix-1 -- ': pinned' 2> '#{err}')
+
+    {:ok, %{status: status}} =
+      Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
+
+    {status, File.read!(err)}
+  end
 end

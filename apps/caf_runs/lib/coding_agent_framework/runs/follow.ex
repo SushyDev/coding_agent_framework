@@ -81,7 +81,7 @@ defmodule CodingAgentFramework.Runs.Follow do
   use GenServer
 
   alias CodingAgentFramework.{Jobs, Runs}
-  alias CodingAgentFramework.Runs.Table
+  alias CodingAgentFramework.Runs.{Changed, Table}
   alias CodingAgentFramework.Store.Places
 
   @interval 5_000
@@ -829,10 +829,10 @@ defmodule CodingAgentFramework.Runs.Follow do
   end
 
   defp rerun_answer(s, row, {:ok, %{exit: code} = e}),
-    do: finish(s, row, "ended", "ended exit #{code}#{fetched(e)}")
+    do: finish(s, row, "ended", "ended exit #{code}#{fetched(e)}#{changed(e)}")
 
   defp rerun_answer(s, row, {:unknown, {:timeout, e}}),
-    do: finish(s, row, "ended", "ended timeout#{timed(row)}#{fetched(e)}")
+    do: finish(s, row, "ended", "ended timeout#{timed(row)}#{fetched(e)}#{changed(e)}")
 
   defp rerun_answer(s, %{cancel: by} = row, {:refused, _why}) when is_binary(by),
     do: canceled(s, row)
@@ -855,11 +855,11 @@ defmodule CodingAgentFramework.Runs.Follow do
     "ended unknown not_stopped #{reason(why)} job #{row.job || "-"} host #{host} lease #{row.fence || "-"}"
   end
 
-  defp end_line(_row, %{state: "exited", code: code}, fetch),
-    do: "ended exit #{code}#{fetch_word(fetch)}"
+  defp end_line(_row, %{state: "exited", code: code} = job, fetch),
+    do: "ended exit #{code}#{fetch_word(fetch)}#{Changed.words(Jobs.changed(job))}"
 
-  defp end_line(row, %{state: "timedout"}, fetch),
-    do: "ended timeout#{timed(row)}#{fetch_word(fetch)}"
+  defp end_line(row, %{state: "timedout"} = job, fetch),
+    do: "ended timeout#{timed(row)}#{fetch_word(fetch)}#{Changed.words(Jobs.changed(job))}"
 
   defp end_line(_row, %{state: state}, _fetch), do: "ended unknown #{state}"
 
@@ -881,6 +881,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp fetched(%{fetch: :none}), do: " fetch none"
   defp fetched(%{fetch: {:conflict, _}}), do: " fetch not_fetched conflict"
   defp fetched(_), do: " fetch not_fetched unknown"
+
+  defp changed(e), do: Changed.words(Map.get(e, :changed, :not_compared))
 
   defp finish(s, row, state, line) do
     row = %{row | state: state, line: line}

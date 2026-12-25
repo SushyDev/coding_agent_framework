@@ -10,7 +10,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   <command>` there, with the host's environment. Nothing is fetched back but the paths the
   wrapper's `--fetch` names (F-304), relative to the worktree, which `Jobs.run/6` brings back
   once the end is read (its `fetch:`); the end line says how, `fetch done`, `fetch none` or
-  `fetch not_fetched <why>`, and `ended unknown` means nothing came back. The checkouts the
+  `fetch not_fetched <why>`, and `ended unknown` means nothing came back. A run that changed
+  other files of its copy has ` changed <n> <paths>` after it, or ` changed unknown` when the
+  compare did not answer (F-894, `Runs.Changed`). The checkouts the
   wrapper's `--beside` names (F-611) go to the job as its `beside:`, synced beside its own tree
   before it. A run no agent asks
   for (the app's own, F-304) is placed by the wrapper's directory instead, when that is a
@@ -200,7 +202,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   import Plug.Conn
 
   alias CodingAgentFramework.{Jobs, Runs}
-  alias CodingAgentFramework.Runs.{Drain, Follow}
+  alias CodingAgentFramework.Runs.{Changed, Drain, Follow}
 
   @away 30_000
   @poll 1_000
@@ -668,10 +670,10 @@ defmodule CodingAgentFramework.Runs.Remote do
         done(st, "refused turn_held -" <> held(why))
 
       {:ok, %{exit: code} = e} ->
-        drained(st, opts, "ended exit #{code}#{fetched(e)}")
+        drained(st, opts, "ended exit #{code}#{fetched(e)}#{changed(e)}")
 
       {:unknown, {:timeout, e}} ->
-        drained(st, opts, "ended timeout #{seconds(st.timeout)}#{fetched(e)}")
+        drained(st, opts, "ended timeout #{seconds(st.timeout)}#{fetched(e)}#{changed(e)}")
 
       {:unknown, :dropped} ->
         done(st, "ended unknown dropped")
@@ -930,10 +932,17 @@ defmodule CodingAgentFramework.Runs.Remote do
   # the wrapper's exit (`WholeStream`): `ended unread <code | timeout>` exits 69 and says the code.
   defp end_line(st, run, none) do
     case Jobs.result(st.jobs, run) do
-      {:ok, %{state: "exited", code: code}} -> "ended unread #{code} fetch not_fetched late"
-      {:ok, %{state: "timedout"}} -> "ended unread timeout fetch not_fetched late"
-      {:ok, %{state: state}} -> "ended unknown #{state}"
-      _ -> none
+      {:ok, %{state: "exited", code: code} = row} ->
+        "ended unread #{code} fetch not_fetched late" <> Changed.words(Jobs.changed(row))
+
+      {:ok, %{state: "timedout"} = row} ->
+        "ended unread timeout fetch not_fetched late" <> Changed.words(Jobs.changed(row))
+
+      {:ok, %{state: state}} ->
+        "ended unknown #{state}"
+
+      _ ->
+        none
     end
   end
 
@@ -955,6 +964,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp fetched(%{fetch: :none}), do: " fetch none"
   defp fetched(%{fetch: {:conflict, _}}), do: " fetch not_fetched conflict"
   defp fetched(_), do: " fetch not_fetched unknown"
+
+  # What the run changed in its copy that did not come back (F-894).
+  defp changed(e), do: Changed.words(Map.get(e, :changed, :not_compared))
 
   # The placement found the host away: `Jobs` refuses it before the job's row and its lease, so
   # no row means nothing was sent, and only then does the run go on elsewhere. A row, or a read

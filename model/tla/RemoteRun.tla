@@ -178,6 +178,14 @@
 (* ask, `refused deadline`, under the run's own wait (Break                *)
 (* `FollowUnsent`, fails `RestartEndsNoWaiter`).                           *)
 (*                                                                         *)
+(* F-894: a job that changed its copy. The end of a job is written with    *)
+(* what the compare of its copy said (CopyVerify.tla), by the run's call   *)
+(* (`Put`) or by the settle of an end read late (`Settle`). The wrapper    *)
+(* that exits with the job's code is told of the change first, on its      *)
+(* errors (`ChangeTold`, Break `ChangeUnsaid`). A wrapper that exits 69    *)
+(* gets no code, so nothing says its run was clean. Only                   *)
+(* RemoteRun_Changed.cfg and its Break take it (`Dirties <- WithDirty`).   *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -221,6 +229,7 @@ Breaks == {
     "ShortCall",      \* the lease request's call is given up unread at a bound under the wait, as
                       \* before F-874
     "WaitFromRead",   \* the wait of a request read late runs from its read, not from its ask
+    "ChangeUnsaid",   \* a wrapper exits with the code of a job that changed its copy, unsaid
     "FollowUnsent"    \* a run with nothing sent, whose Jobs did not answer, is followed to the
                       \* follow's deadline, as before F-874
 }
@@ -255,6 +264,11 @@ WithUnknown == TRUE
 \* here (it is read at once), WithLate in RemoteRun_Late.cfg and its Breaks.
 Delay == FALSE
 WithLate == TRUE
+
+\* The runs whose job may change files of its copy (F-894): none here, WithDirty in
+\* RemoteRun_Changed.cfg.
+Dirties == {}
+WithDirty == {1}
 
 Runs == 1..2
 \* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
@@ -299,16 +313,27 @@ VARIABLES
     mail,   \* r -> the queued run's lease request (F-874): "sent" (in the Scheduler's mailbox,
             \*      behind others), "next" (the messages before it are read) or "stands" (read
             \*      and queued); "none" when r waits for no lease, or without Delay
-    over    \* r -> r's own wait passed while its request was out (F-874)
+    over,   \* r -> r's own wait passed while its request was out (F-874)
+    dirty,  \* the runs whose first job changed its copy (F-894)
+    told    \* the runs whose wrapper was told so
 
 vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept,
-          job2, result, copy, old, starts, gone, twin, mail, over>>
+          job2, result, copy, old, starts, gone, twin, mail, over,
+          dirty, told>>
 
 \* The variables of the run's record (F-371).
 record == <<job2, result, copy>>
 
 \* The variables only a stop and the ask again change (F-414).
 again == <<old, gone>>
+
+\* F-894, beside every step: a job that exits with a code may have changed its copy, and a wrapper
+\* that exits with that job's code is told so first.
+Exited(r) == job[r] = "live" /\ job'[r] = "ended" /\ code'[r] \in Codes
+Coded(r) == w[r] # "done" /\ w'[r] = "done" /\ out'[r] \in Codes /\ result[r] = 1
+Changes ==
+    /\ \E d \in SUBSET {r \in Dirties : Exited(r)} : dirty' = dirty \cup d
+    /\ told' = told \cup {r \in dirty : Coded(r) /\ Break # "ChangeUnsaid"}
 
 \* Every step but F-874's own: an ask puts its request in the mailbox, and a run that no longer
 \* waits for its lease has none there.
@@ -318,6 +343,7 @@ Mails ==
                   ELSE IF w[r] = "queued" THEN mail[r]
                   ELSE IF Delay THEN "sent" ELSE "none"]
     /\ UNCHANGED over
+/\ Changes
 
 -----------------------------------------------------------------------------
 
@@ -370,6 +396,8 @@ Init ==
     /\ twin = [r \in Runs |-> "none"]
     /\ mail = [r \in Runs |-> "none"]
     /\ over = [r \in Runs |-> FALSE]
+    /\ dirty = {}
+    /\ told = {}
 
 \* The wrapper asks. Once the stop's drain ran (F-354) no drain would follow the run: nothing is
 \* asked, and the wrapper is told to ask again (F-414), or refused (75) under the Break. Else a
@@ -727,7 +755,7 @@ Reach(r) ==
     /\ mail[r] = "sent"
     /\ mail' = [mail EXCEPT ![r] = "next"]
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
-                   kept, job2, result, copy, old, starts, gone, twin, over>>
+                   kept, job2, result, copy, old, starts, gone, twin, over, dirty, told>>
 
 \* The Scheduler reads r's request, its caller still waiting, and queues it: it stands. One read
 \* once its caller's wait passed holds nothing (Schedule.tla's LateHoldsNothing).
@@ -737,7 +765,7 @@ Stand(r) ==
     /\ ~over[r] \/ Break = "WaitFromRead"
     /\ mail' = [mail EXCEPT ![r] = "stands"]
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
-                   kept, job2, result, copy, old, starts, gone, twin, over>>
+                   kept, job2, result, copy, old, starts, gone, twin, over, dirty, told>>
 
 \* The run's own wait passes, its request out: read or not.
 WaitPasses(r) ==
@@ -746,7 +774,7 @@ WaitPasses(r) ==
     /\ ~over[r]
     /\ over' = [over EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
-                   kept, job2, result, copy, old, starts, gone, twin, mail>>
+                   kept, job2, result, copy, old, starts, gone, twin, mail, dirty, told>>
 
 \* Before F-874 (ShortCall): the call's own bound passes with the request unread. The row is
 \* refused and the wrapper told to ask again; the request, read later, holds nothing.
@@ -837,7 +865,7 @@ Reuse(r) ==
                       [] job[r] = "none" -> "refused"
                       [] OTHER -> "unknown"]
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
-                   kept, job2, result, copy, old, starts, gone, mail, over>>
+                   kept, job2, result, copy, old, starts, gone, mail, over, dirty, told>>
 
 \* F-759: the wrapper's stream is cut before any line of it reached the wrapper, so it read no
 \* answer: it asks again under its id. The plug abandons the run's process, as at a cut.
@@ -937,6 +965,8 @@ TypeOK ==
     /\ twin \in [Runs -> Outs]
     /\ mail \in [Runs -> {"none", "sent", "next", "stands"}]
     /\ over \in [Runs -> BOOLEAN]
+    /\ dirty \subseteq Dirties
+    /\ told \subseteq dirty
 
 \* The jobs running on the host never pass its slots, a host away or not.
 HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
@@ -953,6 +983,9 @@ TrueCode ==
 
 \* A wrapper exits with the first job's code only once every line of its log reached it.
 WholeStream == \A r \in Runs : out[r] \in Codes /\ result[r] # 2 => sent[r] = wrote[r]
+
+\* F-894: a wrapper that exits with the code of a job that changed its copy was told so.
+ChangeTold == \A r \in dirty : out[r] \in Codes /\ result[r] = 1 => r \in told
 
 \* F-745: a wrapper whose own ask started no job never exits with a code: a second caller under
 \* a used id is refused, never handed the older run's end.

@@ -9,8 +9,10 @@ defmodule CodingAgentFramework.Jobs do
   holds the job on the host under a wrapper, settles the start and gives the turn back, waits
   for the job's end, and answers:
 
-    * `{:ok, %{exit: code, log: tail, fetch: fetch}}`: the command exited with `code`;
-    * `{:unknown, {:timeout, %{fetch: fetch}}}`: the host ended the job at its timeout;
+    * `{:ok, %{exit: code, log: tail, fetch: fetch, changed: changed}}`: the command exited with
+      `code`; `changed` is what it changed in its copy that no fetch named (`changed/1`, F-894);
+    * `{:unknown, {:timeout, %{fetch: fetch, changed: changed}}}`: the host ended the job at its
+      timeout;
     * `{:unknown, :canceled}`: `cancel/2` ended the job on its host; nothing is fetched;
     * `{:unknown, {:settled, state}}`: the row already held an end, `state`, when this call
       read the job's (`Jobs` settled it first); the row keeps that one;
@@ -219,6 +221,8 @@ defmodule CodingAgentFramework.Jobs do
   """
   # How long a read of `Jobs`' host work (its start's sweep, a settle) waits on the host.
   @settle_read 2_000
+  # How long the compare of a job's copy may take when its end is read late (F-894).
+  @late_compare 15_000
   @ended ~w(exited timedout canceled lost refused interrupted)
   # The ends read from the host: the job ran.
   @host_ends ~w(exited timedout canceled lost)
@@ -462,6 +466,7 @@ defmodule CodingAgentFramework.Jobs do
          row = row(id, where, worktree, argv, ctx),
          row = Map.merge(row, %{history: history, run: run, caller: caller}),
          row = Map.put(row, :owner, Keyword.get(opts, :owner)),
+         row = if(alone, do: Map.put(row, :changed, "owed"), else: row),
          # A pool job's copy is known only once the grant names its host: checked there.
          :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
@@ -513,9 +518,11 @@ defmodule CodingAgentFramework.Jobs do
              {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
              slice = Keyword.get(opts, :lease_read, @lease_read),
              {:ok, value} <- wait_end(ctx, bound, interval, check && {check, slice}),
-             :ok <- put_end(put, value) do
+             changed = changed(ctx, alone and value, Map.keys(record), Held.copy_opts(opts)),
+             :ok <- put_end(put, value, changed) do
           fetch = fn -> fetch(ctx, worktree, record, opts) end
-          answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
+          answer = answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
+          with_changed(answer, changed)
         end
 
       # The call's hold of the forward ends before it answers (F-330): a job whose end it read
@@ -678,6 +685,10 @@ defmodule CodingAgentFramework.Jobs do
   unknown: a start whose reply was cut, once its deadline passed, is read as running or
   refused, and its copy's turn is given back; a running job read dead gets its end. Answers
   the row.
+
+  It waits on the host for its reads, 5 s, and then, for a job alone in its copy that ended, up
+  to 15 s more for the compare of the copy (`changed/1`), the wait of up to 5 s for the copy's
+  lock included. So call it from a process that may wait that long.
   """
   @spec settle(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def settle(jobs, id) do
@@ -798,6 +809,30 @@ defmodule CodingAgentFramework.Jobs do
   @spec result(GenServer.server(), String.t()) ::
           {:ok, map | :none} | {:refused, term} | {:unknown, term}
   def result(jobs, run), do: call(jobs, {:result, run})
+
+  @doc """
+  What the compare of a job's copy said, from its row (F-894): `{:ok, %{count: n, paths: paths}}`,
+  the files its run changed there that no fetch named, at most 50 of them; `{:unknown, why}` when
+  the compare did not answer; `:not_compared` for a job with no end, one canceled or lost, or one
+  that did not run alone in its copy. `run/6` answers the same as its `:changed`.
+
+      iex> CodingAgentFramework.Jobs.changed(%{changed: ~s({"count":1,"paths":["a.ex"]})})
+      {:ok, %{count: 1, paths: ["a.ex"]}}
+      iex> CodingAgentFramework.Jobs.changed(%{changed: "owed"})
+      :not_compared
+  """
+  @spec changed(map) ::
+          {:ok, %{count: non_neg_integer, paths: [String.t()]}}
+          | {:unknown, String.t()}
+          | :not_compared
+  def changed(%{changed: text}) when is_binary(text) and text != "owed" do
+    case JSON.decode!(text) do
+      %{"unknown" => why} -> {:unknown, why}
+      %{"count" => n, "paths" => paths} -> {:ok, %{count: n, paths: paths}}
+    end
+  end
+
+  def changed(_row), do: :not_compared
 
   @doc """
   Fetches the paths of job `id`'s run once its end was read late, after a restart or a call
@@ -1369,9 +1404,28 @@ defmodule CodingAgentFramework.Jobs do
   defp fetch(ctx, worktree, record, opts),
     do: Copies.fetch(ctx.copies, ctx.copy, worktree, record, Held.copy_opts(opts))
 
+  # F-894, `CopyVerify.tla`'s `Compare`: a job that exited or timed out, alone in its copy, has its
+  # copy compared before its end is written, since that write frees the copy for the next run.
+  defp changed(_ctx, value, _except, _opts) when value in [false, "canceled", "none"],
+    do: :not_compared
+
+  defp changed(ctx, _value, except, opts),
+    do: Copies.changed(ctx.copies, ctx.copy, [except: except] ++ opts)
+
+  defp kept_changed(:not_compared), do: nil
+  defp kept_changed({:ok, changed}), do: Store.text(changed)
+  defp kept_changed({:unknown, why}), do: Store.text(%{"unknown" => word(why)})
+
+  defp with_changed({:ok, answer}, changed), do: {:ok, Map.put(answer, :changed, changed)}
+
+  defp with_changed({:unknown, {:timeout, answer}}, changed),
+    do: {:unknown, {:timeout, Map.put(answer, :changed, changed)}}
+
+  defp with_changed(answer, _changed), do: answer
+
   # The end this call read is the row's only while the row holds none (`EndOnce`).
-  defp put_end(put, value) do
-    case put.(ended(value)) do
+  defp put_end(put, value, changed) do
+    case put.(Map.put(ended(value), :changed, kept_changed(changed))) do
       {:refused, {:ended, state}} -> {:unknown, {:settled, state}}
       other -> other
     end
@@ -1409,13 +1463,28 @@ defmodule CodingAgentFramework.Jobs do
 
       "running" ->
         case read(ctx, :once, timeout) do
-          {:ok, {:end, value}} -> put.(ended(value))
-          {:ok, :live} -> :ok
-          other -> other
+          {:ok, {:end, value}} ->
+            opts = [timeout: @late_compare, lock_wait: @call]
+            changed = changed(ctx, row.changed == "owed" and value, recorded(row), opts)
+            put.(Map.put(ended(value), :changed, kept_changed(changed)))
+
+          {:ok, :live} ->
+            :ok
+
+          other ->
+            other
         end
 
       _ ->
         :ok
+    end
+  end
+
+  # The paths the job's sync recorded for its fetch, none for a row with no record.
+  defp recorded(row) do
+    case record(row) do
+      {:ok, record} -> Map.keys(record)
+      {:refused, _no_record} -> []
     end
   end
 
