@@ -199,6 +199,20 @@ defmodule CodingAgentFramework.Records.VerbTest do
     assert text == "applied; facts: 0; seen: #{seen(r)}"
   end
 
+  test "a plan of the records with no project names it as its steps do", %{r: r} do
+    create = %{
+      "act" => "create",
+      "kind" => "feature",
+      "title" => "n",
+      "project" => "",
+      "reason" => "r"
+    }
+
+    assert {:ok, "applied; facts: 1;" <> _} = plan(r, [create], %{"project" => ""})
+    assert {:ok, %{record: %{title: "n", project: nil}}} = Records.get(r, "FEAT-5")
+    assert {["created [[FEAT-5]] (triage): r"], _} = changes(r, %{"project" => ""})
+  end
+
   test "each refusal of the library reaches the caller as it is", %{r: r} do
     now = seen(r)
     edit = %{"act" => "edit", "key" => "FEAT-2", "title" => "x", "reason" => "r"}
@@ -213,6 +227,14 @@ defmodule CodingAgentFramework.Records.VerbTest do
 
     cycle = {:cycle, ["FEAT-2", "FEAT-1", "FEAT-2"]}
 
+    create = %{
+      "act" => "create",
+      "kind" => "feature",
+      "title" => "n",
+      "project" => "app",
+      "reason" => "r"
+    }
+
     for {steps, reason} <- [
           {[edit, bad], {:step, 1, cycle}},
           {[edit, Map.delete(edit, "reason")], {:step, 1, {:no_reason, "edit"}}},
@@ -222,6 +244,9 @@ defmodule CodingAgentFramework.Records.VerbTest do
           {[edit, Map.put(edit, "color", 1)], {:step, 1, {:bad, "color"}}},
           {[%{"act" => "move", "key" => "FEAT-2", "to" => "research", "reason" => "r"}],
            {:step, 0, {:bad, "to"}}},
+          {[edit, Map.put(create, "asked", true)], {:step, 1, {:bad, "asked"}}},
+          {[edit, Map.delete(create, "project")], {:step, 1, {:bad, :project}}},
+          {[edit, %{create | "project" => ""}], {:step, 1, {:bad, :project}}},
           {[], {:bad, :steps}},
           {["x"], {:bad, :steps}},
           {nil, {:bad, :steps}},

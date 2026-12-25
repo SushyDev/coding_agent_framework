@@ -15,8 +15,9 @@ defmodule CodingAgentFramework.Records.Extension do
 
   **Changes and plans** (F-883). `changes` gives a project's facts past `after`, a line each, at
   most 50, and always ends with `after: <id>`, the `after` of the next call, then `, more` when
-  there is a next page. That id is also a plan's `seen`; a `list`, `search` or `get` ends with
-  its own as `seen: <id>` only with `seen: true`. The project is always named: `""` for the
+  there is a next page. That id is also a plan's `seen`; a `list`, `search` or `get` gives
+  its own as a last line `seen: <id>` only with `seen: true`, a `get` before the body, which may
+  hold such a line itself. The project is always named: `""` for the
   records with none, `"*"` for all. A step of a `plan` has the fields of its single act, by the
   same names, and a `reason`. The caller is who the endpoint says, never a field of the call.
 
@@ -38,7 +39,7 @@ defmodule CodingAgentFramework.Records.Extension do
   # A plan's step by its fields' names in the verb: those of the single acts. A name that is not
   # here is refused, so no text of an agent's becomes an atom, and no step names a caller.
   @fields Map.new(
-            ~w(act reason kind title body project priority type asked ref key from to before last
+            ~w(act reason kind title body project priority type ref key from to before last
                container member release)a,
             &{Atom.to_string(&1), &1}
           )
@@ -60,7 +61,7 @@ defmodule CodingAgentFramework.Records.Extension do
   changes (project, "" none, "*" all; after, limit) | \
   plan: all steps or none (key: a new name of yours, the same to send it again; project; \
   seen: the id from changes, or from get, list, search with seen: true; steps: at most 50 \
-  {act: create|edit|move|link|unlink|place, reason, that act's fields}; a create's ref: "x" is \
+  {act: create|edit|move|link|unlink|place, reason, that act's fields}; a create names the plan's project and takes no asked; its ref: "x" is \
   the key {ref: "x"} in later steps) | \
   mark (key: a feature filed to, or none with a reason) | \
   repo (repo, op: an act the repo declares or next_number, args; then: {op, args} runs after \
@@ -378,6 +379,8 @@ defmodule CodingAgentFramework.Records.Extension do
   defp step_value(name, %{"ref" => ref} = v) when name in @keys and map_size(v) == 1,
     do: %{ref: ref}
 
+  # No project, as in the plan itself.
+  defp step_value("project", ""), do: nil
   defp step_value(_name, value), do: value
 
   # One fact as a line. A word it does not know is shown as it is, with its record.

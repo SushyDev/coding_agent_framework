@@ -7077,8 +7077,8 @@ next one. That id is the next call's `after`, and a plan's `seen`.
 than the call needs: a record as `[[KEY]] title (status)`; a list and a search as such lines, at
 most 50, with a count and a cursor for the rest; a `get` as the record's line, its links as
 lines of their own grouped by type, broken ones marked, and its body only with `body: true`; a
-search's match as one line of the body. A `get`, a `list` and a `search` end with `seen: <id>` only
-with `seen: true`. No answer carries a linked record's body, a history, or
+search's match as one line of the body. A `list` and a `search` end with `seen: <id>`,
+and a `get` has it as its last line before the body, only with `seen: true`. No answer carries a linked record's body, a history, or
 a field the call did not ask for, and a refusal is one line with its reason. The extension's
 skill teaches the verb; its context at a brief is a short pointer per record, never the record
 ("Extensions").
