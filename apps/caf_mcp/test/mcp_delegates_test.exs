@@ -1195,6 +1195,39 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert line =~ ~r/ retrying=overloaded\(1\/10,\d+s\)/
   end
 
+  # F-893: the test appends an init that names a server and a plugin that did not load.
+  test "look and agents show what a delegate's start failed to load, with no message", ctx do
+    args = %{"project" => "app", "branch" => "unit/one", "model" => "opus", "brief" => "retry"}
+    %{"ok" => %{"delegate" => name}} = started(ctx, "main", args)
+    # The retry comes after the stand-in's own init, which would clear the appended one's errors.
+    {:ok, %{agents: agents}} = settle(ctx, 1, &is_map(&1.retrying))
+    %{session_id: sid, start_errors: []} = Enum.find(agents, &(&1.name == name))
+
+    init = %{
+      type: "system",
+      subtype: "init",
+      session_id: sid,
+      mcp_servers: [%{name: "tools", status: "failed"}, %{name: "up", status: "connected"}],
+      plugin_errors: [%{plugin: "lint@market", type: "x", message: "key=s3cret"}]
+    }
+
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    File.write!(log, JSON.encode!(init) <> "\n", [:append])
+    {:ok, _} = settle(ctx, 1, &(&1.start_errors != []))
+
+    assert %{"ok" => %{"start_errors" => errors} = answer} =
+             tool(ctx, "main", "look", %{"agent" => name})
+
+    assert errors == [
+             %{"kind" => "mcp", "name" => "tools", "reason" => "failed"},
+             %{"kind" => "plugin", "name" => "lint@market", "reason" => "x"}
+           ]
+
+    refute inspect(answer, limit: :infinity, printable_limit: :infinity) =~ "s3cret"
+    assert %{"ok" => %{"agents" => [line]}} = tool(ctx, "main", "agents", %{"name" => name})
+    assert line =~ " start_errors=2"
+  end
+
   test "look shows a held request and the log's end; a close read is refused off the edges",
        ctx do
     # While the file is there, the stand-in's turn waits on a permission request.

@@ -29,6 +29,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
     again, from its `Stream` row: `%{since, attempt, max, error, status}` (`Stream.Fold`), else
     nil. Its state stays `working`. It is the last thing seen: a try that worked writes no line
     before its answer's first one.
+  - A headless delegate's `start_errors` (F-893) names the MCP servers and plugins its newest
+    init says failed to load, from its `Stream` row (`Stream.Fold.start_errors/1`), else `[]`.
+    They stay once the agent ended, so a reader still sees what it ran without.
   - **An interactive delegate** (role `parent`) has no `Stream` row: its state is its session
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
@@ -207,6 +210,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       waits_on: waits,
       lost_login: lost_login(full, ev),
       retrying: retrying(full, state, ev),
+      start_errors: start_errors(full, ev),
       session_name: full[:session_name],
       cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
@@ -537,6 +541,15 @@ defmodule CodingAgentFramework.Tracker.Tree do
       retry
     else
       _ -> nil
+    end
+  end
+
+  defp start_errors(row, ev) do
+    with true <- Agents.headless?(row),
+         %{start_errors: errors} when is_list(errors) <- own_stream(row, ev) do
+      errors
+    else
+      _ -> []
     end
   end
 

@@ -207,6 +207,14 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     assert AgentView.line(%{retrying | retrying: bare}, @now) =~ ~r/ retrying=unknown\(\?\/\?\)$/
     assert AgentView.retrying(bare, @now) == %{error: "unknown"}
 
+    # F-893: how many servers and plugins failed to load; which ones is in the detail.
+    errors = [%{kind: "mcp", name: "tools", reason: "failed"}]
+    without = agent("app-e", %{start_errors: errors, last_event_at: nil})
+    assert AgentView.line(without, @now) =~ ~r/ start_errors=1$/
+    refute AgentView.line(%{without | start_errors: []}, @now) =~ "start_errors"
+    assert {:ok, %{agents: [shown]}} = AgentView.detail(%{agents: [without]}, "app-e", @now)
+    assert shown.start_errors == errors
+
     timeout = agent("app-z", %{dialog: {:unknown, {:timeout, 5_000}}, last_event_at: nil})
     assert AgentView.line(timeout, @now) =~ ~r/ dialog=unknown:timeout$/
   end

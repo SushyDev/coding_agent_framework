@@ -256,6 +256,54 @@ defmodule CodingAgentFramework.StreamFoldTest do
              %{since: nil, attempt: nil, max: 10, error: "unknown", status: nil}
   end
 
+  # F-893: names and categories only. A message or a path may quote a header, a URL or a key.
+  test "an init's failed servers and plugins are kept by name and reason, never by message" do
+    secret = "Authorization: Bearer s3cret"
+
+    init = fn more ->
+      Map.merge(%{"type" => "system", "subtype" => "init", "session_id" => "s1"}, more)
+    end
+
+    failed =
+      init.(%{
+        "mcp_servers" => [
+          %{"name" => "up", "status" => "connected"},
+          %{"name" => "soon", "status" => "pending"},
+          %{"name" => "off", "status" => "disabled"},
+          %{"name" => "claude.ai Mail", "status" => "needs-auth"},
+          %{"name" => "down", "status" => "failed", "error" => secret},
+          %{"name" => "https://u:s3cret@host/mcp", "status" => secret}
+        ],
+        "mcp_server_errors" => [
+          %{"name" => "tools", "type" => "url_missing_type", "message" => secret}
+        ],
+        "plugin_errors" => [
+          %{"plugin" => "inline[0]", "type" => "x", "message" => secret, "path" => "/s3cret"},
+          "not a map"
+        ]
+      })
+
+    fold = Fold.event(Fold.new(), failed)
+
+    assert fold.start_errors == [
+             %{kind: "mcp", name: "tools", reason: "url_missing_type"},
+             %{kind: "mcp", name: "claude.ai Mail", reason: "needs-auth"},
+             %{kind: "mcp", name: "down", reason: "failed"},
+             %{kind: "mcp", name: "unknown", reason: "unknown"},
+             %{kind: "plugin", name: "inline[0]", reason: "x"}
+           ]
+
+    refute inspect(fold, limit: :infinity, printable_limit: :infinity) =~ "s3cret"
+
+    # They stay through the turn and the exit, and go with a resume or an init with none.
+    result = Fold.event(fold, %{"type" => "result", "user_message_uuids" => []})
+    assert result.start_errors == fold.start_errors
+    assert Fold.exit_seen(fold, fn _ -> true end).start_errors == fold.start_errors
+    assert Fold.again(fold).start_errors == []
+    assert Fold.event(fold, init.(%{})).start_errors == []
+    assert Fold.event(fold, init.(%{"mcp_servers" => nil})).start_errors == []
+  end
+
   # Watchdog.tla's RetryCounts: only a retry leaves the stall watch's mark where it was, however
   # the reads cut the log.
   property "a retry line moves the offset and not the progress; every other line moves both" do

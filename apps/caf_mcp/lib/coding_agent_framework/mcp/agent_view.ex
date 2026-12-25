@@ -16,6 +16,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
   - `retrying`, when a headless delegate's last API request failed and was tried again (F-893):
     the `error`'s kind, its HTTP `status` when one came, the `attempt`, its bound `max`, and
     `since` as an age. It is the last thing seen, not proof that it still retries.
+  - `start_errors`, the MCP servers and plugins a headless delegate runs without, as its newest
+    start said (F-893): each its `kind`, `name` and `reason`.
   - `session_name`, the name Claude Code shows for the session (F-427b), when it is not `name`:
     a title, a name Claude Code chose when a live session held the launch's, or a `/rename`.
   - `tool`, the call it runs now, as its name and age (`"Bash 3s"`): whether it is stuck.
@@ -180,10 +182,11 @@ defmodule CodingAgentFramework.MCP.AgentView do
   @doc """
   One agent as one line: its name, kind and state, then `parent=`, `project=` and
   `account=` (F-587), then only what is set and short: `waits_on=` the count of what it waits
-  on, `dialog=` the startup dialog's id, `retrying=` its last API request's error, `tool=` the
-  call it runs with its age, and `last=` the age of its last act. Lists and paths are in `detail: true` (F-489). A name, kind, state,
-  parent, project or account longer than 64 characters, a tool longer than 40 and a dialog
-  longer than 60 are cut and end in `…`.
+  on, `dialog=` the startup dialog's id, `retrying=` its last API request's error,
+  `start_errors=` the count of servers and plugins that failed to load, `tool=` the call it runs
+  with its age, and `last=` the age of its last act. Lists and paths are in `detail: true`
+  (F-489). A name, kind, state, parent, project or account longer than 64 characters, a tool
+  longer than 40 and a dialog longer than 60 are cut and end in `…`.
 
       iex> CodingAgentFramework.MCP.AgentView.line(%{name: "app-fix", kind: "delegate",
       ...>   state: "working", parent: "main", project: "app", account: "work",
@@ -211,6 +214,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
       flag("dialog", cut(dialog(a[:dialog]), :dialog)),
       flag("retrying", cut(retry_word(a[:retrying], now), :retrying)),
+      flag("start_errors", if(List.wrap(a[:start_errors]) != [], do: length(a.start_errors))),
       # F-690: a move under way, and how many things its drain waits on.
       flag("move", a[:move] && a.move.phase),
       flag("move_waits_on", move_waits(a[:move])),
@@ -280,6 +284,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
         dialog: a[:dialog],
         held: held(a[:held], now),
         retrying: retrying(a[:retrying], now),
+        start_errors: a[:start_errors],
         session_name: if(a[:session_name] != a[:name], do: a[:session_name]),
         tool: call(a[:tool], now),
         last: ago(a[:last_event_at], now),

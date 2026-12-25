@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
   end
 
   # F-893: a delegate that tries a failed request again still works, and says so.
-  test "a headless delegate's retry shows from its stream row, and not once it is gone" do
+  test "a headless delegate's retry shows while it runs, and its start's errors also once gone" do
     m = Map.merge(@main, %{status: "running", session_id: nil})
     d = Map.merge(@main, %{id: 2, name: "a-x", kind: "delegate", role: "delegate", parent: "m"})
     d = Map.merge(d, %{status: "running", session_id: "s"})
@@ -60,7 +60,13 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert [%{retrying: nil}, %{state: "working", retrying: ^retry}] = agents.(%{retrying: retry})
     assert [_, %{state: "gone", retrying: nil}] = agents.(%{retrying: retry, gone: true})
     # A row an earlier build's reader gave has no such field.
-    assert [_, %{state: "working", retrying: nil}] = agents.(%{})
+    assert [_, %{state: "working", retrying: nil, start_errors: []}] = agents.(%{})
+
+    # What failed to load at its start stays, once it is gone too.
+    errors = [%{kind: "mcp", name: "tools", reason: "failed"}]
+    assert [%{start_errors: []}, %{start_errors: ^errors}] = agents.(%{start_errors: errors})
+    assert [_, %{state: "gone"} = gone] = agents.(%{start_errors: errors, gone: true})
+    assert gone.start_errors == errors
   end
 
   test "the tree names each session's transcript, nil before it has one, and each subagent's id" do
