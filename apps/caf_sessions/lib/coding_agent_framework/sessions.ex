@@ -507,6 +507,12 @@ defmodule CodingAgentFramework.Sessions do
   screen_state}`, `{:unread, reason}` (`{:unread, :no_inlet}` with no `Inlet`), or `{:not_main,
   kind}` for a delegate. `force:` does not apply to it.
 
+  `for: :now` ends a delegate whatever it does (F-891, `StreamLink.tla`'s Kills): SIGTERM to its
+  process by pid and start time, with no read of its turn and no wait for a row to it. It cuts a
+  running turn, whose report is then lost, so only an end that a person or a give-up forces asks
+  for it. Its caller first takes back what has not gone in (`Stream.take_back/4`). A session
+  that is no delegate is refused `{:not_delegate, role}`.
+
   `caller_deadline:` (F-827, `Move.tla`'s LateStopRead) is wall-clock ms on this `Sessions`'
   `clock:`, the last moment the caller takes the stop to be in time. A stop `Sessions` takes
   from its mailbox at or past it answers `{:refused, :caller_gone}` and writes nothing, so a
@@ -1944,6 +1950,9 @@ defmodule CodingAgentFramework.Sessions do
       %{kind: kind} when how == :refresh and kind != "main" ->
         {:reply, {:refused, {:not_main, kind}}, state}
 
+      %{role: role} when how == :now and role != "delegate" ->
+        {:reply, {:refused, {:not_delegate, role}}, state}
+
       %{status: "running", pid: pid} = row when is_integer(pid) ->
         # StopAsked, with the stop's own deadline in the row: from here `Mailbox` marks no row
         # to the session, so a row it marked before is the only one the idle read waits for.
@@ -1995,7 +2004,7 @@ defmodule CodingAgentFramework.Sessions do
       # idle from either: its held program's record takes the SIGTERM, and the start is
       # refused once its process is gone.
       %{status: status, role: "delegate"} = row
-      when status in ~w(starting unknown) and how == :end ->
+      when status in ~w(starting unknown) and how in [:end, :now] ->
         stop_unconfirmed(state, name, row, from, deadline)
 
       nil ->
@@ -2126,6 +2135,10 @@ defmodule CodingAgentFramework.Sessions do
       refused -> refused
     end
   end
+
+  # An end that waits for nothing (`StreamLink.tla`'s Kills). Its caller settles the rows to it.
+  defp ask_end(state, %{role: "delegate"} = row, :now, _force),
+    do: Holder.Process.signal(state.procs, %{pid: row.pid, start: row.proc_start}, "TERM")
 
   # A handover's refresh (F-788, `Move.tla`'s RefreshRead): one read, in the move's order, then
   # the input box last, since a person may be typing into it. Its SIGTERM follows the box's
