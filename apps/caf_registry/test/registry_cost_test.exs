@@ -42,6 +42,45 @@ defmodule CodingAgentFramework.RegistryCostTest do
     end
   end
 
+  # F-898: 48 live processes of this test's own, each file with its start in clock ticks, as
+  # Claude Code writes it on Linux. Every read after the first finds nothing moved.
+  @tag :linux_proc
+  test "one read over 48 live sessions with starts in clock ticks" do
+    dir = TestHost.test_dir()
+
+    for _ <- 1..48 do
+      # `cat` waits on its stdin, and ends when this test's process closes the port.
+      port = Port.open({:spawn_executable, System.find_executable("cat")}, [:binary])
+      {:os_pid, pid} = Port.info(port, :os_pid)
+      put(dir, pid, {pid, ticks(pid)})
+    end
+
+    {:ok, reg} =
+      Registry.start_link(
+        programs: TestHost.programs(),
+        accounts: %{"a" => dir},
+        db: Path.join(dir, "registry.db")
+      )
+
+    first = timed(fn -> {:ok, %{files: 48}} = Registry.read(reg) end)
+
+    for run <- 1..3 do
+      reads = for _ <- 1..@runs, do: timed(fn -> {:ok, _} = Registry.read(reg) end)
+      row("48 live in ticks, load #{load()}, run #{run}: read/2", reads)
+    end
+
+    {:ok, %{rows: rows}} = Registry.rows(reg, "a")
+    assert Enum.all?(rows, &(&1.alive == :live))
+    row("48 live in ticks: the first read", [first])
+  end
+
+  defp ticks(pid) do
+    line = File.read!("/proc/#{pid}/stat")
+    line |> String.split(")") |> List.last() |> String.split() |> Enum.at(19)
+  end
+
+  defp load, do: "/proc/loadavg" |> File.read!() |> String.split() |> hd()
+
   # Session file `n`, live as `{pid, start}` or else of a pid that does not run, and its
   # session's status line reading.
   defp put(dir, n, live) do

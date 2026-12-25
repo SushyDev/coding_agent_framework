@@ -710,7 +710,7 @@ defmodule CodingAgentFramework.Holder.Process do
     end
   end
 
-  # The start is field 22; fields are counted from after the name's last `)`, as `judge_ticks/2`
+  # The start is field 22; fields are counted from after the name's last `)`, as `stat/1`
   # counts them.
   defp start_ticks(line) do
     with [_, rest] <- Regex.run(~r/\)([^)]*)\z/s, String.trim_trailing(line)),
@@ -776,44 +776,122 @@ defmodule CodingAgentFramework.Holder.Process do
   @spec ticks?(term) :: boolean
   def ticks?(start), do: is_binary(start) and start =~ ~r/\A\d+\z/
 
-  # $1 ps, $2 the directory that stands for /proc; then the pids. Per pid, four lines: the pid,
-  # its stat line, what ps prints for it, and its stat line again. A stat file that is not there
-  # is `gone`; one that is there and cannot be read, `failed`. The two stat reads around the ps
-  # show that the ps read the process the ticks name, not one that took its pid between.
-  @from_ticks ~S"""
-  p=$1 d=$2; shift 2
-  st() {
-    if [ ! -e "$d/$1/stat" ]; then echo gone
-    elif { read -r l < "$d/$1/stat"; } 2>/dev/null; then printf 'stat %s\n' "$l"
-    else echo failed; fi
+  # A process's stat line and the host's boot time, by sh's builtins alone, so any number of
+  # them starts no program. A stat file that is not there is `gone`; one that is there and
+  # cannot be read, `failed`.
+  @stat_sh ~S"""
+  caf_stat() {
+    if [ ! -e "$1/$2/stat" ]; then printf gone
+    elif { IFS= read -r caf_l <"$1/$2/stat"; } 2>/dev/null; then printf 'stat %s' "$caf_l"
+    else printf failed; fi
   }
-  for q in "$@"; do
-    printf 'pid %s\n' "$q"
-    st "$q"
-    if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then printf 'ps %s\n' "$(echo $t)"
-    elif [ -z "$t" ]; then echo gone; else echo failed; fi
-    st "$q"
-  done
-  exit 0
+  caf_boot() {
+    caf_b=
+    { while read -r caf_k caf_v; do
+        case $caf_k in btime) caf_b=$caf_v; break ;; esac
+      done <"$1/stat"; } 2>/dev/null
+    printf %s "$caf_b"
+  }
   """
 
   @doc """
+  Two sh functions for a script that reads starts in clock ticks without starting a program:
+  `caf_stat <proc> <pid>` prints what `stat/1` takes, `caf_boot <proc>` what `boot/1` takes.
+  """
+  @spec stat_sh() :: String.t()
+  def stat_sh, do: @stat_sh
+
+  @doc """
+  What `caf_stat` (`stat_sh/0`) printed: the pid's start in clock ticks, `:gone` when it has no
+  stat file, or `:unknown` when the file could not be read. A stat line's second field is the
+  program's name in parentheses, which may itself hold spaces and parentheses, so its fields are
+  counted from after the line's last `)`: the start is the 20th of them (field 22 of the line).
+
+      iex> CodingAgentFramework.Holder.Process.stat(
+      ...>   "stat 7 (a) (b c) S 1 7 7 0 -1 0 1 0 0 0 0 0 0 0 20 0 1 0 90 1")
+      "90"
+      iex> CodingAgentFramework.Holder.Process.stat("failed")
+      :unknown
+  """
+  @spec stat(String.t()) :: String.t() | :gone | :unknown
+  def stat("stat " <> line), do: started(line)
+  def stat("gone"), do: :gone
+  def stat(_), do: :unknown
+
+  @doc """
+  What `caf_boot` (`stat_sh/0`) printed: the host's boot time, or nil when it could not be read.
+  `ps` adds a start in ticks to it, so a pid and its ticks have one `ps` form only while the
+  boot time stays. A stepped clock moves it.
+
+      iex> CodingAgentFramework.Holder.Process.boot("1798000000")
+      "1798000000"
+      iex> CodingAgentFramework.Holder.Process.boot("")
+      nil
+  """
+  @spec boot(String.t()) :: String.t() | nil
+  def boot(text), do: if(text =~ ~r/\A\d+\z/, do: text)
+
+  @doc """
+  Judges a pid by its `stat/1` readings against the start `ticks` it should have, exactly:
+  `:live` when every reading holds them, `:replaced` when one holds another start (the pid was
+  reused), `:gone` when one found no process, and `:unknown` otherwise, with no reading too.
+
+      iex> judge = &CodingAgentFramework.Holder.Process.judge_stats(&1, "90")
+      iex> {judge.(["90", "90"]), judge.(["90", "91"]), judge.([:gone]), judge.([:unknown]), judge.([])}
+      {:live, :replaced, :gone, :unknown, :unknown}
+  """
+  @spec judge_stats([String.t() | :gone | :unknown], String.t()) ::
+          :live | :replaced | :gone | :unknown
+  def judge_stats(readings, ticks) do
+    cond do
+      Enum.any?(readings, &(is_binary(&1) and &1 != ticks)) -> :replaced
+      :gone in readings -> :gone
+      readings != [] and Enum.all?(readings, &(&1 == ticks)) -> :live
+      true -> :unknown
+    end
+  end
+
+  # $1 ps, $2 the directory that stands for /proc; then the pids. The boot time and every pid's
+  # stat line, one ps for all the pids, then the stat lines and the boot time again. The stat
+  # reads around the ps show that it read the processes the ticks name, not ones that took their
+  # pids between; the boot times, that no clock step came while it ran.
+  @from_ticks @stat_sh <>
+                ~S"""
+                p=$1 d=$2; shift 2
+                stats() { for q in "$@"; do printf '%s ' "$q"; caf_stat "$d" "$q"; echo; done; }
+                caf_boot "$d"; echo
+                stats "$@"
+                l=; for q in "$@"; do l="$l${l:+,}$q"; done
+                echo ps
+                LC_ALL=C TZ=UTC "$p" -o pid=,lstart= -p "$l" 2>&1
+                echo "status $?"
+                stats "$@"
+                caf_boot "$d"
+                """
+
+  @doc """
   Turns each `{pid, ticks}`, a start in clock ticks (`ticks?/1`), into this module's one form,
-  in one shell on `host`. For each pid it reads the start time in `<proc>/<pid>/stat`, then `ps
-  -o lstart=`, then the stat file again. When both stat reads hold `ticks`, the answer is
-  `{:live, start}`, the `ps` text with its runs of spaces made one (`normal/1`). Otherwise it is
-  `:replaced` (a stat read holds another start: the pid was reused), `:gone` (no stat file, or
-  `ps` lists nothing), or `:unknown` (a read failed). A start in ticks never leaves this
-  function: every check and signal compares the `ps` form, so it is turned once, where it is
-  read.
+  with one shell and one `ps` on `host`, however many there are. It reads each start time in
+  `<proc>/<pid>/stat`, then `ps -o lstart=`, then the stat files again. When both stat reads
+  hold `ticks`, the answer is `{:live, start}`, the `ps` text with its runs of spaces made one
+  (`normal/1`). Otherwise it is `:replaced` (a stat read holds another start: the pid was
+  reused), `:gone` (no stat file, or `ps` does not list it), or `:unknown` (a read failed). A
+  start in ticks never leaves the part that reads it: every check and signal compares the `ps`
+  form.
+
+  Answers `{boot, judged}`. `boot` is the host's boot time (`boot/1`), the same before and after
+  the `ps`, else nil. A caller may use a form again while it reads that same boot time and the
+  pid's stat file still holds those ticks; with nil it may keep none.
 
   Options, all required: `:sh` and `:ps` (the host's programs), `:proc` (the directory that
   stands for `/proc`, `"/proc"` on a Linux host) and `:timeout` (ms).
   """
-  @spec from_ticks(Host.t(), [{pos_integer, String.t()}], keyword) :: %{
-          {pos_integer, String.t()} => {:live, String.t()} | :replaced | :gone | :unknown
-        }
-  def from_ticks(_host, [], _opts), do: %{}
+  @spec from_ticks(Host.t(), [{pos_integer, String.t()}], keyword) ::
+          {String.t() | nil,
+           %{
+             {pos_integer, String.t()} => {:live, String.t()} | :replaced | :gone | :unknown
+           }}
+  def from_ticks(_host, [], _opts), do: {nil, %{}}
 
   def from_ticks(%Host{} = host, procs, opts) do
     pids = procs |> Enum.map(&Integer.to_string(elem(&1, 0))) |> Enum.uniq()
@@ -827,57 +905,60 @@ defmodule CodingAgentFramework.Holder.Process do
   end
 
   @doc """
-  Judges each `{pid, ticks}` from a `Shell` outcome of `from_ticks/3`'s shell. Pure. A stat
-  line's second field is the program's name in parentheses, which may itself hold spaces and
-  parentheses, so its fields are counted from after the line's last `)`: the start time is the
-  20th of them (field 22 of the line).
+  Judges each `{pid, ticks}` from a `Shell` outcome of `from_ticks/3`'s shell, as it answers.
+  Pure.
 
-      iex> stat = fn start -> "stat 7 (a) (b c) S 1 7 7 0 -1 0 1 0 0 0 0 0 0 0 20 0 1 0 \#{start} 1\\n" end
-      iex> ps = "ps Sat Nov 7 09:00:00 2026\\n"
-      iex> out = "pid 7\\n" <> stat.(90) <> ps <> stat.(90) <> "pid 8\\n" <> stat.(90) <> ps <> stat.(91)
+      iex> stat = fn pid, start -> "\#{pid} stat \#{pid} (a) S 1 7 7 0 -1 0 1 0 0 0 0 0 0 0 20 0 1 0 \#{start} 1\\n" end
+      iex> ps = "ps\\n  7 Sat Nov  7 09:00:00 2026\\n  8 Sat Nov  7 09:00:00 2026\\nstatus 0\\n"
+      iex> out = "5\\n" <> stat.(7, 90) <> stat.(8, 90) <> ps <> stat.(7, 90) <> stat.(8, 91) <> "5"
       iex> CodingAgentFramework.Holder.Process.judge_ticks({:ok, %{status: 0, output: out}},
       ...>   [{7, "90"}, {8, "90"}, {9, "90"}])
-      %{{7, "90"} => {:live, "Sat Nov 7 09:00:00 2026"}, {8, "90"} => :replaced, {9, "90"} => :unknown}
+      {"5", %{{7, "90"} => {:live, "Sat Nov 7 09:00:00 2026"}, {8, "90"} => :replaced, {9, "90"} => :unknown}}
   """
-  @spec judge_ticks(Shell.outcome(), [{pos_integer, String.t()}]) :: %{
-          {pos_integer, String.t()} => {:live, String.t()} | :replaced | :gone | :unknown
-        }
-  def judge_ticks({:ok, %{status: 0, output: out}}, procs) do
-    read = out |> String.split("\n", trim: true) |> by_pid(%{})
-    Map.new(procs, fn {pid, ticks} -> {{pid, ticks}, ticked(Map.get(read, pid), ticks)} end)
-  end
+  @spec judge_ticks(Shell.outcome(), [{pos_integer, String.t()}]) ::
+          {String.t() | nil,
+           %{
+             {pos_integer, String.t()} => {:live, String.t()} | :replaced | :gone | :unknown
+           }}
+  def judge_ticks(outcome, procs) do
+    with {:ok, %{status: 0, output: out}} <- outcome,
+         lines = String.split(out, "\n"),
+         {[before | first], ["ps" | rest]} <- Enum.split_while(lines, &(&1 != "ps")),
+         {ps, ["status " <> status | rest]} <-
+           Enum.split_while(rest, &(not String.starts_with?(&1, "status "))) do
+      {again, last} = Enum.split(rest, -1)
+      stats = Enum.group_by(first ++ again, &line_pid/1, &line_stat/1)
+      listed = ticks_ps(status, Enum.join(ps, "\n"))
 
-  def judge_ticks(_outcome, procs), do: Map.new(procs, &{&1, :unknown})
-
-  defp by_pid(["pid " <> pid, first, ps, again | rest], acc) do
-    case Integer.parse(pid) do
-      {pid, ""} -> by_pid(rest, Map.put(acc, pid, {stat(first), ps(ps), stat(again)}))
-      _ -> acc
+      {if(last == [before], do: boot(before)),
+       Map.new(procs, fn {pid, ticks} ->
+         {{pid, ticks}, ticked(stats[pid], listed, pid, ticks)}
+       end)}
+    else
+      _ -> {nil, Map.new(procs, &{&1, :unknown})}
     end
   end
 
-  defp by_pid(_lines, acc), do: acc
+  # A line `<pid> <what caf_stat printed>`.
+  defp line_pid(line), do: with({pid, _} <- Integer.parse(line), do: pid)
+  defp line_stat(line), do: line |> String.split(" ", parts: 2) |> List.last() |> stat()
 
-  defp stat("stat " <> line), do: started(line)
-  defp stat("gone"), do: :gone
-  defp stat(_), do: :unknown
+  # ps exits 1 with no output when none of the pids exists.
+  defp ticks_ps("0", out), do: listed(out)
+  defp ticks_ps("1", ""), do: {:ok, %{}}
+  defp ticks_ps(_status, _out), do: :unknown
 
-  defp ps("ps " <> start), do: {:ok, normal(start)}
-  defp ps("gone"), do: :gone
-  defp ps(_), do: :unknown
-
-  defp ticked(nil, _ticks), do: :unknown
-
-  defp ticked({first, ps, again}, ticks) do
-    reads = [first, ps, again]
-
-    cond do
-      Enum.any?([first, again], &(is_binary(&1) and &1 != ticks)) -> :replaced
-      :gone in reads -> :gone
-      first == ticks and again == ticks and match?({:ok, _}, ps) -> {:live, elem(ps, 1)}
-      true -> :unknown
+  # Two readings, one on each side of the ps.
+  defp ticked([_, _] = readings, listed, pid, ticks) do
+    case {judge_stats(readings, ticks), listed} do
+      {:live, {:ok, %{^pid => start}}} -> {:live, start}
+      {:live, {:ok, _}} -> :gone
+      {:live, :unknown} -> :unknown
+      {other, _} -> other
     end
   end
+
+  defp ticked(_readings, _listed, _pid, _ticks), do: :unknown
 
   # `<pid> (<comm>) <state> …`: the start time, the 20th field after the line's last `)`.
   defp started(line) do
