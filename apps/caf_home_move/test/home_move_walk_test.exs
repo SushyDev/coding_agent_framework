@@ -309,6 +309,15 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
       assert Exception.message(error) =~ "the sweep walk"
       assert Exception.message(error) =~ locked
 
+      # A rewrite that does not sweep reaches its own walk.
+      error =
+        assert_raise File.Error, fn ->
+          Files.rewrite([c.old], c.mapping, [], &nowhere/1, binaries: true, sweep: false)
+        end
+
+      assert Exception.message(error) =~ "the rewrite walk, binaries read in it"
+      assert Exception.message(error) =~ locked
+
       error =
         assert_raise File.Error, fn ->
           Files.scan([c.old], c.mapping, [], &nowhere/1, owners: ids())
