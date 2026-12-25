@@ -15,7 +15,9 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
       `before` is NULL when the file had no such key;
     * `state`: `fresh` (stored, not yet seen in the file), `writing`, `written`, `contested`
       (something insists on another value, so the framework writes no more), `removing`, or
-      `removed`: its `written_at` says since when the file has no value of ours (`removed/1`);
+      `removed`: its `written_at` says since when the file has no value of ours (`removed/1`).
+      A state of a newer build reads as `:unknown`, and `decide/4` leaves its row and the key in
+      the file alone: a declared key then stays in the launch files;
     * `was`, our older value that `value` replaces, JSON: the file holds it until the change
       reaches the file, and so may still hold it after a crash. NULL once `value` was seen there;
     * `rev`, the declaration (`Accounts.Declared`) the row answers, and `written_at` (ms);
@@ -73,7 +75,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
           value: term,
           before: held,
           was: held,
-          state: :fresh | :writing | :written | :contested | :removing,
+          state: :fresh | :writing | :written | :contested | :removing | :removed | :unknown,
           rev: pos_integer,
           theirs: held,
           set_backs: [integer],
@@ -142,8 +144,12 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     |> Enum.reduce({rows, settings}, fn key, {rows, settings} ->
       held = Map.fetch(settings, key)
 
-      case keys do
-        %{^key => value} ->
+      case {rows, keys} do
+        # A newer build's row: only that build knows whose value the file has.
+        {%{^key => %{state: :unknown}}, _} ->
+          {rows, settings}
+
+        {_, %{^key => value}} ->
           row = wanted(rows[key], value, held, rev, now)
 
           settings =
@@ -341,7 +347,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
          value: JSON.decode!(r.value),
          before: decode(r.before),
          was: decode(r.was),
-         state: Enum.find(@states, &(Atom.to_string(&1) == r.state)),
+         state: Enum.find(@states, :unknown, &(Atom.to_string(&1) == r.state)),
          rev: r.rev,
          theirs: decode(r.theirs),
          set_backs: JSON.decode!(r.set_backs),
