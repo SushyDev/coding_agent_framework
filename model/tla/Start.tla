@@ -1608,14 +1608,10 @@ StoppingSettles ==
 \* for a person (F-128). After the person's clear, the same holds again: the
 \* end is tried once more. An orphan that has no record (a delegate's whose
 \* wrapper wrote none) is the code's, not this spec's: every hold here writes
-\* one.
+\* one. A start that failed for its hooks (F-893) is such an orphan too.
 OrphanEnds ==
     \A s \in S : row[s] = "orphan" /\ rowProc[s] # NoProc ~> row[s] \in Ended \/ WaitsForPerson(s)
 LateStopEnds ==
     \A s \in S : row[s] = "stopping" /\ late[s] ~> row[s] # "stopping" \/ WaitsForPerson(s)
-
-\* F-893: a start that failed for its hooks ends free, its process ended by
-\* Recoveries or by itself, or waits for a person as any orphan does.
-BareEnds == \A s \in S : off[s] ~> row[s] \in Ended \/ WaitsForPerson(s)
 
 =============================================================================
