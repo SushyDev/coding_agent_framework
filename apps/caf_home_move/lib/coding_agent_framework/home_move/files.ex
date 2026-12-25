@@ -584,7 +584,75 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp visit(path, %File.Stat{type: :regular} = stat, acc, cx) do
+  # A file of up to one chunk is read once in a rewrite that syncs by filesystem (F-909): that
+  # read gives its kind, its count, its new text and the binary check, where `chunked/4` opens
+  # it two or three times. A read of other than the size `lstat` gave (the file grew, shrank,
+  # or the read came back short) takes `chunked/4`, which reads it to its end in chunks: no
+  # file is ever written from a read that may be cut short.
+  defp visit(path, %File.Stat{type: :regular, size: size} = stat, acc, %{syncs: :filesystem} = cx)
+       when size <= @chunk do
+    case read_small(path) do
+      content when byte_size(content) == size -> small(path, content, stat, acc, cx)
+      _other -> chunked(path, stat, acc, cx)
+    end
+  end
+
+  defp visit(path, %File.Stat{type: :regular} = stat, acc, cx), do: chunked(path, stat, acc, cx)
+  defp visit(_path, _stat, acc, _cx), do: acc
+
+  # At most one byte over the chunk, so a file that grew past it is never read whole.
+  defp read_small(path) do
+    case :file.open(path, [:read, :raw, :binary]) do
+      {:ok, io} ->
+        try do
+          case :file.read(io, @chunk + 1) do
+            {:ok, data} -> data
+            :eof -> ""
+            {:error, reason} -> raise File.Error, reason: reason, action: "read", path: path
+          end
+        after
+          :file.close(io)
+        end
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "open", path: path
+    end
+  end
+
+  defp small(path, content, stat, acc, cx) do
+    head = binary_part(content, 0, min(8192, byte_size(content)))
+
+    cond do
+      String.starts_with?(head, @sqlite) -> chunked(path, stat, acc, cx)
+      :binary.match(head, <<0>>) != :nomatch -> binary_in(path, content, acc, cx.binaries)
+      true -> text_in(path, content, stat, acc, cx)
+    end
+  end
+
+  defp binary_in(_path, _content, acc, nil), do: acc
+
+  defp binary_in(path, content, acc, {pattern, _longest}),
+    do: if(Regex.match?(pattern, content), do: [{:binary_file, path} | acc], else: acc)
+
+  defp text_in(path, content, stat, acc, cx) do
+    n = if text?(content), do: count(content, cx.full), else: 0
+
+    if n == 0 do
+      acc
+    else
+      Progress.add(cx.progress, :files, 1)
+      tmp = path <> @tmp
+
+      case :file.write_file(tmp, replace(content, cx.full), [:exclusive, :raw]) do
+        :ok -> File.chmod!(tmp, stat.mode &&& 0o777)
+        {:error, reason} -> raise File.Error, reason: reason, action: "write", path: tmp
+      end
+
+      [{:temp, path, stat.size}, {:text, path, n} | acc]
+    end
+  end
+
+  defp chunked(path, stat, acc, cx) do
     case kind(path) do
       :binary -> binary_held(path, acc, cx.binaries)
       :text -> text(path, stat, acc, cx)
@@ -592,8 +660,6 @@ defmodule CodingAgentFramework.HomeMove.Files do
       :sqlite -> Enum.reverse(sqlite(path, cx.full, cx.mode, cx.place.(path))) ++ acc
     end
   end
-
-  defp visit(_path, _stat, acc, _cx), do: acc
 
   defp text(path, stat, acc, cx) do
     case fold_text(path, 0, fn piece, n -> n + count(piece, cx.full) end) do

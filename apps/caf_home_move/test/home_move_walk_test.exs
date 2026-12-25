@@ -280,6 +280,61 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
     assert File.read!(kept) == <<0>> <> "#{c.old}/w"
   end
 
+  # F-909: a file of up to 1 MB is read once in a rewrite that syncs by filesystem. A rewrite
+  # that syncs each file takes the chunked path for all; both must answer and write the same.
+  test "a rewrite that reads each small file once answers and writes as the chunked one", c do
+    chunk = 1_048_576
+    opts = [binaries: true, sync: program!(:sync)]
+
+    # Names of one length, so the padding before each path is the same in both.
+    [{a, ma}, {b, mb}] =
+      for name <- ["t1", "t2"] do
+        old = Path.join([c.root, name, "o"])
+        File.mkdir_p!(old)
+        last = " #{old}/x\n"
+        # The limit exactly, and one byte over it, each with a match at its very end.
+        File.write!(
+          Path.join(old, "exact.txt"),
+          String.duplicate("a", chunk - byte_size(last)) <> last
+        )
+
+        File.write!(
+          Path.join(old, "over.txt"),
+          String.duplicate("a", chunk + 1 - byte_size(last)) <> last
+        )
+
+        File.write!(Path.join(old, "empty.txt"), "")
+        File.write!(Path.join(old, "small.txt"), "cd #{old}/w\n")
+        File.chmod!(Path.join(old, "small.txt"), 0o640)
+        File.write!(Path.join(old, "binary"), <<0>> <> "#{old}/w")
+        {old, [{old, Path.join([c.root, name, "n"])}]}
+      end
+
+    {:ok, chunked} = Files.rewrite([a], ma, [], &nowhere/1, [syncs: :file] ++ opts)
+    {:ok, once} = Files.rewrite([b], mb, [], &nowhere/1, [syncs: :filesystem] ++ opts)
+
+    same = fn term, old ->
+      String.replace(inspect(term, limit: :infinity), Path.dirname(old), "R")
+    end
+
+    assert same.(once, b) == same.(chunked, a)
+    assert {:text, Path.join(b, "exact.txt"), 1} in once
+    assert {:text, Path.join(b, "over.txt"), 1} in once
+
+    for name <- ~w(exact.txt over.txt empty.txt small.txt binary) do
+      bytes = fn old ->
+        String.replace(File.read!(Path.join(old, name)), Path.dirname(old), "R")
+      end
+
+      assert bytes.(b) == bytes.(a)
+      assert File.stat!(Path.join(b, name)).mode == File.stat!(Path.join(a, name)).mode
+    end
+
+    assert String.ends_with?(File.read!(Path.join(b, "exact.txt")), "#{Path.dirname(b)}/n/x\n")
+    assert File.read!(Path.join(b, "empty.txt")) == ""
+    assert File.ls!(b) |> Enum.filter(&String.ends_with?(&1, ".caf-move-tmp")) == []
+  end
+
   test "one scan walk answers what the scan and owners walks answered apart", c do
     kept = tree(c)
     {uid, gid} = ids()
