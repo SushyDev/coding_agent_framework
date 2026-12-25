@@ -116,6 +116,10 @@ defmodule CodingAgentFramework.Runs.Follow do
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
+  @doc "The topics of the cues it writes: `runs`, with the ids of the rows that changed."
+  @spec writes() :: [String.t()]
+  def writes, do: ~w(runs)
+
   @doc ~S"""
   Whether a run of `class` running `command` may be run again when its host lost it: a bare
   `mix test …` or `bin/e2e …` on one line, never a landing, and never a second command after

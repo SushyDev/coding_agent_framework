@@ -1268,9 +1268,17 @@ from the row.
 
 **A held wait** (F-888, `HeldWait.tla`). An agent that waits in a shell of its own session keeps that
 session from a move. `Waits` (`caf_waits`, one per host) holds the wait instead: one row in the table
-`waits`, and one message that wakes the agent when the wait ends. The part is built, and nothing starts
-it yet. What can be waited on is the start option `kinds:`. A kind is two functions: `take` makes the key
-to wait by, and `read` says of all open keys at once what became of each.
+`waits`, and one message that wakes the agent when the wait ends. What can be waited on is the start
+option `kinds:`. A kind is two functions: `take` makes the key to wait by, and `read` says of all open
+keys at once what became of each.
+
+- **The framework's kinds** (`Waits.Kinds`, pure): `run`, a `caf-run` on another host, by its row in
+  `Runs.Follow`; `job`, by its row in `Jobs`; and `pid`, any process of this host, by the start time read
+  at the ask. A run on this host has no row, so its `pid` is waited on.
+- **Who asks**: a main session, with `hold_wait`. A delegate is refused `not_main`, with what it does
+  instead: its report is taken from a turn that ends, so a held wait would end its work.
+- **A person** reads the open waits with `CodingAgentFramework.waits/2`, cued on `waits`, and cancels one
+  with `Operator.cancel_wait/2`, an act in `Acts`.
 
 - **Read, not only cued.** A kind is read at the start, after its cues and every 30 s, in one bounded
   process. One that hangs or raises has no answer for its own keys, and delays no other kind.
@@ -2290,7 +2298,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `AbsentMains` | the healer of `absent_main` (F-183, `Remedies.tla`): a main session whose process exited by itself, resumed once per absence through `Mains` under the `Scheduler`'s lease, on the same shape as `Recoveries`; a second absence of one main within the bound is asked | no table of its own |
 | `Limits` | the healer of a usage limit (F-186, `Limit.tla`): each agent's limit record read onto its row, and each phase's remedy (`press_stop`, `go_on`, and F-191's `move` of a limit far from its reset through the `Mover`) on the same shape, written through `Sessions`, pressed through its checked press, the word stored through `Mailbox` or `Delegates` ("Usage limits") | no table of its own: the phase is the agent row's `usage_limit` |
 | `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min; ends one, with every process of it, when a stop is asked (F-888) | `backgrounds` |
-| `Waits` | what agents wait for (F-888): a row per wait, read by its kind at the start, on cues and at an interval; ends it once and wakes its agent once, through `Mailbox`; nothing starts it yet | `waits` |
+| `Waits` | what agents wait for (F-888): a row per wait, read by its kind at the start, on cues and at an interval; ends it once and wakes its agent once, through `Mailbox` | `waits` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function, which reads the name, project and parent of each agent. `read/1` reads the tree once for all checks of one request (F-900) | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
@@ -2325,7 +2333,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `usage:<host>:<account>` | `Usage` | `Scheduler` (a queued request's window ran out) |
 | `jobs` | `Jobs` | `Scheduler` (a job's work ended) |
 | `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194), `LoginEvents` (a `StopFailure` or a `Stop`: a lost login marked or cleared, F-857), `Backgrounds` (a background call, a `Stop` or a `SubagentStop`, F-888) |
-| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `backgrounds`, `waits` (F-888), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
+| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `backgrounds`, `waits` and `runs` (F-888), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
 
 No cue says that a host's job or service changed, so `Jobs` and `Services` settle their rows on
 their own interval, as a reader reads, and `Stream` reads its logs on one; each of the three
@@ -6182,6 +6190,9 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a parent's end answers once the claim is taken and its outcome comes as a message (F-709); a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
 | `stop_background(agent, task, ask)` | parent; the operator for any agent | ends every process of an agent's background command, or with `ask` asks the agent to (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`); an act of its own |
+| `hold_wait(on, timeout, note)` | main session | holds a wait on a `run`, a `job` or a `pid`, and answers at once: `held`, or `ended` when it has ended already; one message wakes the caller at its end or at `timeout` (F-888, `Waits.ask/4`, `HeldWait.tla`) |
+| `waits()` | any agent; the operator sees every agent's | the caller's open waits, each with what its last read said |
+| `cancel_wait(id)` | the wait's agent, quietly; the operator, which wakes that agent | cancels a wait; what it waited on goes on. The operator's is an act of its own |
 | `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run is the caller's when the owner proven at its first ask is the caller (F-879, `RunOwner.tla`), and a job started by key when the caller is its starter. The cancel is written on the run's row first, so it holds through a restart and no rerun follows; then `Jobs.cancel/2` ends its jobs. A run nobody was proven to own is refused `no_owner`. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); the answer's `blockers` name what holds the drain now (F-888); a self move answers at once and the caller's next turn runs on the new account |
 | `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
