@@ -214,9 +214,33 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   """
   @spec position([entry], entry, map, integer, integer | nil) :: pos_integer
   def position(entries, entry, rot, now, age) do
-    same = Enum.filter(entries, &(&1.req.class == entry.req.class))
+    entries
+    |> in_order(entry.req.class, rot, now, age)
+    |> Enum.find_index(&(&1.seq == entry.seq))
+    |> Kernel.+(1)
+  end
 
-    Stream.unfold({same, rot[entry.req.class]}, fn
+  @doc """
+  The `entries` served before `entry` were they all to fit now, in that order: those of the
+  higher classes, then those before it in its own (F-904).
+
+      iex> alias CodingAgentFramework.Scheduler.Queue
+      iex> [a, b, c] = for {seq, class} <- [{1, :heavy}, {2, :heavy}, {3, :landing}],
+      ...>   do: %{seq: seq, asked_at: 0, req: %{class: class, module: "m", units: %{}}}
+      iex> Queue.ahead([a, b, c], b, %{}, 0, nil) |> Enum.map(& &1.seq)
+      [3, 1]
+  """
+  @spec ahead([entry], entry, map, integer, integer | nil) :: [entry]
+  def ahead(entries, entry, rot, now, age) do
+    @classes
+    |> Enum.flat_map(&in_order(entries, &1, rot, now, age))
+    |> Enum.take_while(&(&1.seq != entry.seq))
+  end
+
+  defp in_order(entries, class, rot, now, age) do
+    same = Enum.filter(entries, &(&1.req.class == class))
+
+    Stream.unfold({same, rot[class]}, fn
       {[], _} ->
         nil
 
@@ -224,8 +248,6 @@ defmodule CodingAgentFramework.Scheduler.Queue do
         e = pick(left, last, now, age)
         {e, {List.delete(left, e), e.req.module}}
     end)
-    |> Enum.find_index(&(&1.seq == entry.seq))
-    |> Kernel.+(1)
   end
 
   # The units a request is checked by: a long run's name the long runs' share of a kept

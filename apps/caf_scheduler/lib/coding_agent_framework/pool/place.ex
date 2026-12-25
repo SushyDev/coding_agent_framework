@@ -212,7 +212,8 @@ defmodule CodingAgentFramework.Pool.Place do
   ms or nil for none (F-635). With a deadline: a window that opens after it, a revision
   veto, a hold and a lack. Without one, only what no time clears: a revision veto and a lack.
   Full, busy, pressure and no fresh beat never: room frees, pressure falls, and the next beat,
-  the app's start or a `Scheduler` restart may bring a member back.
+  the app's start or a `Scheduler` restart may bring a member back. Nor is `{:slower,
+  faster_host, until_ms}` (F-904), a free host the `Scheduler` passes over for a faster one.
 
       iex> alias CodingAgentFramework.Pool.Place
       iex> Place.final?({:quiet, 2_000}, 1_000)
@@ -225,6 +226,8 @@ defmodule CodingAgentFramework.Pool.Place do
       false
       iex> Place.final?(:no_beat, 1_000)
       false
+      iex> Place.final?({:slower, "host_a", 500}, 1_000)
+      false
   """
   @spec final?(term, integer | nil) :: boolean
   def final?({:quiet, until}, deadline),
@@ -232,6 +235,7 @@ defmodule CodingAgentFramework.Pool.Place do
 
   def final?({kind, _}, _deadline) when kind in [:vetoed, :lacks], do: true
   def final?({:held, _}, deadline), do: deadline != nil
+  def final?({:slower, _faster, _until}, _deadline), do: false
   def final?(_why, _deadline), do: false
 
   # Pool.tla's Fits: the declared needs, then those a beat measures, when the member has one.
@@ -325,7 +329,22 @@ defmodule CodingAgentFramework.Pool.Place do
     end
   end
 
-  defp median(values) do
+  @doc """
+  Each host's own time in `history`: the median of its durations, in ms (F-904).
+
+      iex> CodingAgentFramework.Pool.Place.times([%{host: "a", duration: 2}, %{host: "a", duration: 6}])
+      %{"a" => 4}
+  """
+  @spec times([map]) :: %{String.t() => non_neg_integer}
+  def times(history) do
+    for {host, own} <- Enum.group_by(history, & &1.host, & &1.duration),
+        into: %{},
+        do: {host, round(median(own))}
+  end
+
+  @doc "The median of a list of at least one number."
+  @spec median([number, ...]) :: number
+  def median(values) do
     sorted = Enum.sort(values)
     n = length(sorted)
     mid = div(n, 2)

@@ -102,6 +102,23 @@ defmodule CodingAgentFramework.Pool.Quiet do
   @spec until([window], integer, module | nil) :: integer | nil
   def until(windows, ms, db), do: until(windows, ms, db, 7)
 
+  @doc """
+  The next wall-clock ms after `ms` at which a window of `windows` starts (F-904), or nil for
+  none.
+
+      iex> night = [%{from: "22:00", to: "06:00", tz: "Etc/UTC"}]
+      iex> at = DateTime.to_unix(~U[2026-12-14 21:00:00Z], :millisecond)
+      iex> CodingAgentFramework.Pool.Quiet.starts(night, at, nil) - at
+      3_600_000
+  """
+  @spec starts([window], integer, module | nil) :: integer | nil
+  def starts(windows, ms, db) do
+    starts =
+      for %{from: from, tz: tz} = w <- windows, do: ends(%{w | to: from}, local(ms, tz, db), db)
+
+    starts |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+  end
+
   # Each round moves to the latest end among the windows that hold the time, and a window that
   # starts there is read in the next round.
   defp until(_windows, _ms, _db, 0), do: nil

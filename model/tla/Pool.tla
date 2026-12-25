@@ -238,6 +238,27 @@
 (* (`MeasureOnlyOrders`). Break MeasureBars (the measure bars there too)   *)
 (* fails it.                                                              *)
 (*                                                                         *)
+(* Waiting for a faster host (F-904, the shape "faster"). A request may    *)
+(* leave a free host for a faster one that is out only for its room        *)
+(* (`OutForRoom`), while it is expected to end sooner there (`HeldBack`).  *)
+(* What the code reads from the history, the leases' starts and the        *)
+(* requests ahead is one free choice here (`worth`), so every rule holds   *)
+(* however wrong the estimates are. The bound's time passes at any step    *)
+(* (`PastBound`); when it starts to run is the code's. Host b is fast and  *)
+(* takes one run, host a is slow. Run 1 names b and fills it, run 2 has    *)
+(* history on both, and run 3 has none and names a. A run past its bound   *)
+(* takes the free host (`WaitIsBounded`; Break WaitPastBound). None waits  *)
+(* for a host that is vetoed, held, quiet, late or expired, or whose only  *)
+(* lease is lost (`NoWaitForOut`; Break WaitForOut). A run with no history *)
+(* is held back neither by its own wait nor by another's (`OthersPass`;    *)
+(* Break HeldBackBlocks). A run that may wait is not granted the slow host *)
+(* (`FasterIsWaitedFor`; Break SlowAtOnce, the rule before F-904). The     *)
+(* invariants say what the grant may do, not how long a run waits in all:  *)
+(* run 3 may take the last place on host a while run 2 waits for b.        *)
+(* Models CodingAgentFramework.Scheduler (the grant and its bound),        *)
+(* CodingAgentFramework.Pool.Faster (the wait) and                         *)
+(* CodingAgentFramework.Pool.Place (`{:slower, host, until}`).             *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -253,7 +274,8 @@ CONSTANTS
                \* "ws": the workstation is a member beside host b (F-619); "named": as
                \* "ws", with a slot request naming host b (F-623); "member": as "held", with
                \* run 1 needing the label only a declares, and a quiet window (F-635); "runs":
-               \* both runs on host a alone, which takes one run at a time (F-820)
+               \* both runs on host a alone, which takes one run at a time (F-820); "faster":
+               \* three runs, one of which may leave the slow host a for the fast b (F-904)
 
 Breaks == {
     "none",
@@ -281,13 +303,17 @@ Breaks == {
     "EarlyRefuse",      \* a request is refused `no_member` while a member may still take it in time
     "DrainEarly",       \* a held host is said drained while a lease on it is unreleased (F-716)
     "RunsIgnored",      \* the grant does not read a host's most runs at once (F-820)
-    "MeasureBars"       \* the measure bars a host that names its most runs (F-902)
+    "MeasureBars",      \* the measure bars a host that names its most runs (F-902)
+    "SlowAtOnce",       \* a run takes the free host though a faster one is worth its wait (F-904)
+    "WaitPastBound",    \* a run waits for a faster host with no bound
+    "WaitForOut",       \* a run waits for a full host without reading why else it is out
+    "HeldBackBlocks"    \* a run held back also holds up the runs behind it
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named", "member",
-                  "runs"}
+                  "runs", "faster"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -302,6 +328,16 @@ NamedShape == Shape = "named"
 
 \* The shape "runs" (F-820): host a alone registers, and takes one run at a time.
 RunsShape == Shape = "runs"
+
+\* The shape "faster" (F-904): run 2 may leave the slow host for the fast one.
+FasterShape == Shape = "faster"
+FastHost == "b"
+SlowHost == "a"
+WithHistory == IF FasterShape THEN {2} ELSE {}
+\* What keeps the shape small: only run 1's job is sent, a caller does not leave, a host is not said
+\* drained, and one thing at a time (a veto, a hold, a quiet window) bars the fast host. The other
+\* shapes check those steps.
+Sends(r) == FasterShape => r = 1
 
 \* The remote members, which beat. The workstation is none of them.
 Hosts == IF WsShape THEN {"b"} ELSE {"a", "b"}
@@ -327,13 +363,16 @@ RunsOf == [h \in Limited |-> 1]
 \* "labels" the runs need what they do in "shared", and run 1 also needs the label only host a
 \* declares (F-613): b fits run 1 in every other need, so only the labels keep it off b
 \* (Break_Pool_LabelsIgnored).
-Runs == 1..2
+Runs == IF FasterShape THEN 1..3 ELSE 1..2
 WholeShape == Shape = "whole"
 CopyOf == [r \in Runs |-> IF Shape \in {"copy", "mixed"} THEN 1 ELSE r]
 IsAlone == [r \in Runs |-> ~(Shape = "mixed" /\ r = 1)]
 NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 \* In the shape "runs" run 2 names host a (F-820): its lease counts there as any other.
-NeedHost == [r \in Runs |-> IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
+\* In the shape "faster" run 1 names the fast host, and run 3 the slow one (F-904).
+NeedHost == [r \in Runs |->
+    IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 -> SlowHost [] OTHER -> "any")
+    ELSE IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
 Whole == [r \in Runs |-> r = 2 /\ WholeShape]
 NeedCores == [r \in Runs |-> 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
@@ -397,10 +436,13 @@ VARIABLES
     lq,      \* n -> one of LocalStates: the requests outside the pool, the workstation's and b's
     wsveto,  \* the workstation's pressure bars the heavy class
     quiet,   \* h -> one of Quiets (F-635)
-    said     \* h -> the Scheduler said the held host h drained (F-716)
+    said,    \* h -> the Scheduler said the held host h drained (F-716)
+    worth,   \* r -> the fast host is expected to end r sooner than the free one, its wait counted
+    past     \* r -> the bound on r's wait for a faster host has passed (F-904)
 
 vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen, said,
-          wsp, lq, wsveto, quiet>>
+          wsp, lq, wsveto, quiet, worth, past>>
+fvars == <<worth, past>>
 wsvars == <<wsp, lq, wsveto>>
 
 -----------------------------------------------------------------------------
@@ -475,9 +517,11 @@ WsUsed == Cardinality(wsp) + LocalHeld + Cardinality({l \in leases : l.ws})
 \* The units the queue's hold keeps for a class below the landing: one per landing waiting.
 Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
 
-\* A beat's measure: any free cores up to what the host has, and a veto or none.
+\* A beat's measure: any free cores up to what the host has, and a veto or none. In the shape
+\* "faster" every core is free and only the fast host is vetoed, which keeps it small.
 Measure(h) ==
     \E m \in 0..CoresOf[h], v \in BOOLEAN :
+        /\ FasterShape => m = CoresOf[h] /\ (v => h = FastHost /\ ~seen[h] /\ quiet[h] = "no")
         /\ meas' = [meas EXCEPT ![h] = m]
         /\ veto' = [veto EXCEPT ![h] = v]
 
@@ -506,6 +550,8 @@ Init ==
     /\ wsveto = FALSE
     /\ quiet = [h \in Hosts |-> "no"]
     /\ said = [h \in Hosts |-> FALSE]
+    /\ worth = [r \in Runs |-> FALSE]
+    /\ past = [r \in Runs |-> FALSE]
 
 \* A run is asked for with its needs, into the one queue. The shapes "held" and "member" ask
 \* run 1 only. One no member can take before its deadline is refused at once (F-635).
@@ -517,7 +563,7 @@ Ask(r) ==
               /\ UNCHANGED waits
          ELSE /\ rq' = [rq EXCEPT ![r] = "queued"]
               /\ waits' = [waits EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* A host registers, first or after it expired, with a first beat. In the shape "member" b,
 \* which lacks run 1's label whatever its beat, never does, which keeps the shape small.
@@ -529,7 +575,7 @@ Register(h) ==
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
     /\ Cleared(h)
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, leases>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases>>
 
 \* The framework beats a live host: renewed, with a new measure.
 Beat(h) ==
@@ -537,14 +583,15 @@ Beat(h) ==
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
     /\ Cleared(h)
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, leases, hs>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases, hs>>
 
 \* A beat period passes with no beat.
 Late(h) ==
     /\ hs[h] = "live"
+    /\ FasterShape => h = FastHost
     /\ age[h] = 0
     /\ age' = [age EXCEPT ![h] = 1]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, leases, hs, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases, hs, meas, veto, away, tried>>
 
 \* The next period passes with no beat: the host expires, and every lease whose job was sent
 \* there is lost to its run.
@@ -554,7 +601,7 @@ Expire(h) ==
     /\ hs' = [hs EXCEPT ![h] = "expired"]
     /\ leases' = {IF l.h = h /\ l.st # "granted" THEN [l EXCEPT !.lost = TRUE] ELSE l :
                     l \in leases}
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, age, meas, veto, away, tried>>
 
 \* The expired host passes the bound. Every job sent there has ended on it by then, by its own
 \* timeout, which is the environment's promise the bound rests on.
@@ -562,7 +609,7 @@ Gone(h) ==
     /\ hs[h] = "expired"
     /\ \A l \in On(h) : l.st # "running"
     /\ hs' = [hs EXCEPT ![h] = "gone"]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, leases, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, leases, age, meas, veto, away, tried>>
 
 \* A lost lease of a host past the bound is released (`host_lost`), its end never read.
 ReleaseLost(l) ==
@@ -570,7 +617,30 @@ ReleaseLost(l) ==
     /\ l.lost
     /\ hs[l.h] = "gone" \/ Break = "ReleaseEarly"
     /\ leases' = leases \ {l}
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+
+\* Host f is out for run r only for its room, as a lease on it not lost holds that (F-904).
+OutForRoom(r, f) ==
+    /\ hs[f] = "live" /\ age[f] = 0 /\ ~veto[f] /\ ~away[f] /\ ~seen[f] /\ quiet[f] = "no"
+    /\ Fits(r, f) /\ CopyFree(r, f)
+    /\ ~DeclaredRoom(r, f)
+    /\ \E l \in On(f) : ~l.lost
+
+\* Run r has history on both hosts, and is expected to end sooner on the fast one than on h.
+Worthy(r, h) == r \in WithHistory /\ h = SlowHost /\ worth[r]
+
+\* Run r may leave the free host h for the faster one: the design's rule, whatever the break.
+MayWait(r, h) == Worthy(r, h) /\ ~past[r] /\ OutForRoom(r, FastHost)
+
+\* The grant's own reading of it.
+HeldBack(r, h) ==
+    CASE Break = "SlowAtOnce" -> FALSE
+      [] Break = "WaitPastBound" -> Worthy(r, h) /\ OutForRoom(r, FastHost)
+      [] Break = "WaitForOut" -> Worthy(r, h) /\ ~past[r] /\ ~DeclaredRoom(r, FastHost)
+      [] OTHER -> MayWait(r, h)
+
+\* A run asked before r is held back, which bars r only under HeldBackBlocks.
+BehindHeld(r) == \E q \in Runs, h \in Hosts : q < r /\ rq[q] = "queued" /\ MayWait(q, h)
 
 \* The grant: one step that reads the host's state and last beat, the run's needs, and the
 \* host's leases, and writes the lease with its host and a new fence. Only a fresh beat counts.
@@ -589,6 +659,8 @@ Grant(r, h) ==
     /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
     /\ Alone(r, h) \/ Break = "WholeShared"
     /\ CopyFree(r, h) \/ Break = "BesideOwn"
+    /\ ~HeldBack(r, h)
+    /\ Break = "HeldBackBlocks" => ~BehindHeld(r)
     \* Under RemoteTakesWs the request carries a workstation unit, which the queue checks too.
     /\ Break = "RemoteTakesWs" => WsUsed + 1 + Reserved <= WsRoom
     /\ rq' = [rq EXCEPT ![r] = "granted"]
@@ -597,19 +669,20 @@ Grant(r, h) ==
     /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> next, st |-> "granted", lost |-> FALSE,
                                 stop |-> FALSE, ws |-> Break = "RemoteTakesWs"]}
     /\ meas' = [meas EXCEPT ![h] = IF @ < NeedCores[r] THEN 0 ELSE @ - NeedCores[r]]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, waits, result, hs, age, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, result, hs, age, veto, away, tried>>
 
 \* The placement on the granted host, sent once the host answers while it is live and its
 \* lease is not marked to end (F-465: Jobs reads the mark just before the start).
 Place(l) ==
     /\ l \in leases
     /\ l.st = "granted"
+    /\ Sends(l.r)
     /\ rq[l.r] = "granted"
     /\ hs[l.h] = "live"
     /\ ~l.stop
     /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "running"]}
     /\ rq' = [rq EXCEPT ![l.r] = "sent"]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* The placement refused, nothing sent: `why` "away" when the host did not answer at the send or
 \* is no longer live, which marks it away to the grant until its next beat (not under
@@ -619,6 +692,7 @@ Place(l) ==
 Refuse(l, why) ==
     /\ l \in leases
     /\ l.st = "granted"
+    /\ Sends(l.r)
     /\ rq[l.r] = "granted"
     /\ leases' = IF Break = "PlaceKeepsLease" THEN leases ELSE leases \ {l}
     /\ rq' = [rq EXCEPT ![l.r] = IF waits[l.r] THEN "queued" ELSE "refused"]
@@ -626,14 +700,14 @@ Refuse(l, why) ==
          THEN /\ away' = [away EXCEPT ![l.h] = Break # "AwayUnmarked"]
               /\ tried' = [tried EXCEPT ![l.h] = @ \cup {l.r}]
          ELSE UNCHANGED <<away, tried>>
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, waits, fence, result, next, hs, age, meas, veto>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, fence, result, next, hs, age, meas, veto>>
 
 \* A job ends on its host, whether or not the host answers.
 End(l) ==
     /\ l \in leases
     /\ l.st = "running"
     /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "ended"]}
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* A job's end is read from its host once it answers, and the lease is released. Its result
 \* is written only when its fence is the run's current one; else it is dropped. A run refused
@@ -646,7 +720,7 @@ Read(l) ==
          THEN /\ result' = [result EXCEPT ![l.r] = l.f]
               /\ rq' = [rq EXCEPT ![l.r] = IF @ \in {"queued", "sent"} THEN "done" ELSE @]
          ELSE UNCHANGED <<result, rq>>
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, waits, fence, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, fence, next, hs, age, meas, veto, away, tried>>
 
 \* A run whose current lease was lost goes back to the queue while its caller waits, to be
 \* granted again. Under RegrantEarly a host only late is taken as lost.
@@ -657,34 +731,35 @@ Requeue(r) ==
         \/ l.lost
         \/ Break = "RegrantEarly" /\ hs[l.h] = "live" /\ age[l.h] = 1
     /\ rq' = [rq EXCEPT ![r] = "queued"]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* A queued run's caller reaches its deadline, or goes: refused, holding nothing.
 Deadline(r) ==
     /\ rq[r] = "queued"
     /\ rq' = [rq EXCEPT ![r] = "refused"]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The caller of a granted or sent run stops waiting; its run goes on, and is not granted again.
 Leave(r) ==
+    /\ ~FasterShape
     /\ rq[r] \in {"granted", "sent"}
     /\ waits[r]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, rq, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The operator holds host a (F-465): one write of its row, read by every grant after it.
 \* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
 \* holds); "keep" changes no lease.
 Hold(h, how) ==
-    /\ OneRun /\ h = "a"
+    /\ (OneRun /\ h = "a") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
     /\ held[h] = "no"
     /\ held' = [held EXCEPT ![h] = how]
     /\ seen' = [seen EXCEPT ![h] = TRUE]
     /\ leases' = IF how = "end"
                    THEN {IF l.h = h THEN [l EXCEPT !.stop = TRUE] ELSE l : l \in leases}
                    ELSE leases
-    /\ UNCHANGED <<said, wsp, lq, wsveto, quiet, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<said, wsp, lq, wsveto, quiet, fvars, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* The operator releases the host: its row goes, and grants go there again. A lease marked to
 \* end stays so.
@@ -693,7 +768,7 @@ Release(h) ==
     /\ held' = [held EXCEPT ![h] = "no"]
     /\ seen' = [seen EXCEPT ![h] = FALSE]
     /\ said' = [said EXCEPT ![h] = FALSE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The Scheduler restarts and reads the hold rows again. Under HoldInMemory nothing is read
 \* back, and the hold is lost. (The away mark's loss at a restart is F-394's, and not modeled
@@ -701,18 +776,19 @@ Release(h) ==
 Restart ==
     /\ HeldShape
     /\ seen' = [h \in Hosts |-> held[h] # "no" /\ Break # "HoldInMemory"]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried,
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried,
                    held, said>>
 
 \* The Scheduler says the held host drained (F-716): the hosts' read shows it, and `notify` is
 \* told once, at the release that left the host no lease, or at the hold when it had none. It
 \* reads the rows in the same step. Under DrainEarly it says so with a lease still open.
 Drained(h) ==
+    /\ ~FasterShape
     /\ held[h] # "no"
     /\ ~said[h]
     /\ On(h) = {} \/ Break = "DrainEarly"
     /\ said' = [said EXCEPT ![h] = TRUE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, rq, waits, fence, result, next, leases, hs, age, meas,
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, rq, waits, fence, result, next, leases, hs, age, meas,
                    veto, away, tried, held, seen>>
 
 \* Jobs reads its lease marked to end while its job runs: it cancels the job (`End`, fair for
@@ -723,24 +799,24 @@ Tell(r) ==
     /\ \E l \in Current(r) : l.stop /\ l.st = "running"
     /\ rq' = [rq EXCEPT ![r] = "lost"]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 -----------------------------------------------------------------------------
 \* No member in time (F-635).
 
 \* A quiet window starts on host a, opening before run 1's deadline or after it.
 QuietStarts(h, when) ==
-    /\ MemberShape /\ h = "a"
+    /\ (MemberShape /\ h = "a") \/ (FasterShape /\ h = FastHost /\ when = "soon" /\ ~veto[h] /\ ~seen[h])
     /\ quiet[h] = "no"
     /\ quiet' = [quiet EXCEPT ![h] = when]
-    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
+    /\ UNCHANGED <<fvars, wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
 \* A window that opens before the deadline opens. One that opens after it holds till then.
 QuietEnds(h) ==
     /\ quiet[h] = "soon"
     /\ quiet' = [quiet EXCEPT ![h] = "no"]
-    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
+    /\ UNCHANGED <<fvars, wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
 \* A placement pass finds no member that can take the waiting run before its deadline, and
@@ -753,13 +829,35 @@ NoMember(r) ==
          ELSE NoneInTime(r)
     /\ rq' = [rq EXCEPT ![r] = "nomember"]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, fence, result, next, leases, hs, age, meas,
+    /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, fence, result, next, leases, hs, age, meas,
                    veto, away, tried>>
 
 MemberNext ==
     \/ \E h \in Hosts, when \in {"soon", "late"} : QuietStarts(h, when)
     \/ \E h \in Hosts : QuietEnds(h)
     \/ \E r \in Runs : NoMember(r)
+
+-----------------------------------------------------------------------------
+\* Waiting for a faster host (F-904).
+
+\* A lease starts, ends or overruns, or a request ahead comes or goes: what run r expects of the
+\* fast host changes, either way.
+Expect(r) ==
+    /\ r \in WithHistory /\ rq[r] = "queued"
+    /\ worth' = [worth EXCEPT ![r] = ~@]
+    /\ UNCHANGED <<past, quiet>>
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
+                   away, tried, held, seen, said>>
+
+\* The bound on run r's wait passes.
+PastBound(r) ==
+    /\ r \in WithHistory /\ rq[r] = "queued" /\ ~past[r]
+    /\ past' = [past EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<worth, quiet>>
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
+                   away, tried, held, seen, said>>
+
+FasterNext == \E r \in Runs : Expect(r) \/ PastBound(r)
 
 -----------------------------------------------------------------------------
 \* The workstation as a member (F-619).
@@ -776,7 +874,7 @@ AskLocal(n) ==
     /\ n = "named" => NamedShape
     /\ lq[n] = "idle"
     /\ lq' = [lq EXCEPT ![n] = "queued"]
-    /\ UNCHANGED <<wsp, wsveto, quiet>>
+    /\ UNCHANGED <<wsp, wsveto, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen, said>>
 
@@ -788,7 +886,7 @@ GrantLocal(n) ==
     /\ n = "heavy" => ~wsveto
     /\ LocalCounts + 1 + (IF n = "heavy" THEN Reserved ELSE 0) <= WsRoom
     /\ lq' = [lq EXCEPT ![n] = "held"]
-    /\ UNCHANGED <<wsp, wsveto, quiet>>
+    /\ UNCHANGED <<wsp, wsveto, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen, said>>
 
@@ -796,7 +894,7 @@ GrantLocal(n) ==
 EndLocal(n) ==
     /\ lq[n] = "held"
     /\ lq' = [lq EXCEPT ![n] = "done"]
-    /\ UNCHANGED <<wsp, wsveto, quiet>>
+    /\ UNCHANGED <<wsp, wsveto, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen, said>>
 
@@ -807,7 +905,7 @@ GrantNamed ==
     /\ lq["named"] = "queued"
     /\ Break = "NamedOnPool"
     /\ lq' = [lq EXCEPT !["named"] = "held"]
-    /\ UNCHANGED <<wsp, wsveto, quiet>>
+    /\ UNCHANGED <<wsp, wsveto, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen, said>>
 
@@ -815,7 +913,7 @@ RefuseNamed ==
     /\ lq["named"] = "queued"
     /\ Break # "NamedOnPool"
     /\ lq' = [lq EXCEPT !["named"] = "refused"]
-    /\ UNCHANGED <<wsp, wsveto, quiet>>
+    /\ UNCHANGED <<wsp, wsveto, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen, said>>
 
@@ -834,7 +932,7 @@ GrantWs(r) ==
     /\ fence' = [fence EXCEPT ![r] = next]
     /\ next' = next + 1
     /\ wsp' = wsp \cup {r}
-    /\ UNCHANGED <<lq, wsveto, quiet>>
+    /\ UNCHANGED <<lq, wsveto, quiet, fvars>>
     /\ UNCHANGED <<held, seen, said, waits, result, leases, hs, age, meas, veto, away, tried>>
 
 \* The run's wrapper ends: its lease is released and its end is the run's, under its fence.
@@ -843,14 +941,14 @@ WsEnd(r) ==
     /\ wsp' = wsp \ {r}
     /\ result' = [result EXCEPT ![r] = fence[r]]
     /\ rq' = [rq EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<lq, wsveto, quiet>>
+    /\ UNCHANGED <<lq, wsveto, quiet, fvars>>
     /\ UNCHANGED <<held, seen, said, waits, fence, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The workstation's pressure rises past the heavy class's level, or falls back.
 WsPressure ==
     /\ WsShape
     /\ wsveto' = ~wsveto
-    /\ UNCHANGED <<wsp, lq, quiet>>
+    /\ UNCHANGED <<wsp, lq, quiet, fvars>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen, said>>
 
@@ -871,6 +969,7 @@ Next ==
     \/ Restart
     \/ WsNext
     \/ MemberNext
+    \/ FasterNext
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -905,6 +1004,8 @@ TypeOK ==
     /\ wsveto \in BOOLEAN
     /\ quiet \in [Hosts -> Quiets]
     /\ said \in [Hosts -> BOOLEAN]
+    /\ worth \in [Runs -> BOOLEAN]
+    /\ past \in [Runs -> BOOLEAN]
 
 \* A result written is the run's current grant's: a lost host's late result never overwrites
 \* a newer one.
@@ -930,14 +1031,33 @@ RoomHolds ==
 \* lease not yet released, so every one whose job has not ended or whose end is not yet read.
 RunsHold == \A h \in Limited : Cardinality(On(h)) <= RunsOf[h]
 
+\* Host h is open to queued run r: every guard of the grant but the measure and the wait for a
+\* faster host, whatever the break.
+Open(r, h) ==
+    /\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
+    /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
+    /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h)
+
 \* A host that names its most runs takes a run its limit, its declared room and its veto leave
 \* room for, whatever its last beat measured free (F-902).
 MeasureOnlyOrders ==
-    \A r \in Runs, h \in Limited :
-        (/\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
-         /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
-         /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h))
-        => ENABLED Grant(r, h)
+    \A r \in Runs, h \in Limited : Open(r, h) => ENABLED Grant(r, h)
+
+\* Host h would take run r now, but for a wait for a faster host (F-904).
+Free(r, h) == Open(r, h) /\ MeasuredRoom(r, h)
+
+\* A run past its bound takes the free host.
+WaitIsBounded ==
+    \A r \in WithHistory, h \in Hosts : Free(r, h) /\ past[r] => ENABLED Grant(r, h)
+
+\* A run is held back only for a host that is out for its room alone.
+NoWaitForOut ==
+    \A r \in WithHistory, h \in Hosts :
+        Free(r, h) /\ ~OutForRoom(r, FastHost) => ENABLED Grant(r, h)
+
+\* A run with no history to go by takes the free host at once, whoever is held back before it.
+OthersPass ==
+    \A r \in Runs \ WithHistory, h \in Hosts : Free(r, h) => ENABLED Grant(r, h)
 
 \* A run has at most one lease it still counts as its grant.
 NoDoubleGrant ==
@@ -950,6 +1070,9 @@ New == {l \in leases' : l.st = "granted" /\ ~\E m \in leases : m.f = l.f}
 
 \* A grant goes only to a host whose labels cover every label its run needs (F-613).
 GrantCoversLabels == [][\A l \in New : NeedHas[l.r] \subseteq HasOf[l.h]]_vars
+
+\* A run that may wait for a faster host is not granted the slow one (F-904).
+FasterIsWaitedFor == [][\A l \in New : ~MayWait(l.r, l.h)]_vars
 
 \* No grant goes to a host that is not registered or has expired.
 NoGrantToExpired == [][\A l \in New : hs[l.h] = "live"]_vars

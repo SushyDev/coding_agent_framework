@@ -154,6 +154,17 @@ defmodule CodingAgentFramework.Scheduler do
   one only full, busy, under pressure or quiet until before its deadline, waits, and its
   queued answer's `members` lists the reasons (`Scheduler.Pool.line/1` says them in a line).
 
+  **Waiting for a faster host** (F-904, `Pool.tla`'s shape "faster"; `Pool.Faster`). A request
+  whose `key:` has history on the free host and on a faster one that is only `:full` waits for
+  the faster one while it is expected to end sooner there, its wait and the requests ahead of it
+  counted. The free host's reason is then `{:slower, faster_host, until_ms}`. It waits so at most
+  the difference of its two times, counted once, from the first pass that held it back. Each
+  serve decides again, and a timer serves at the latest when time alone may change the answer.
+  A request held back holds up no other: a later one may take the free host. The workstation is
+  passed over so too, and never waited for. `history:` has no rows for it, as no job runs there:
+  its times are this `Scheduler`'s own leases of the key there (`Table.own_times/4`), which the
+  ranking reads as well. Each pass reads each key's history once.
+
   **A request answered at once** (F-894, `RemotePlace.tla`'s `Here`). A pool request with `now:
   true` never waits in the queue: it is granted in the step that reads it, or refused `{:no_member,
   reasons}` whatever its reasons are, those that may pass included. A member that would take it
@@ -318,7 +329,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   require Logger
 
-  alias CodingAgentFramework.Pool.{Place, Quiet}
+  alias CodingAgentFramework.Pool.{Faster, Place, Quiet}
   alias CodingAgentFramework.Scheduler.{Landers, Pool, Pressure, Queue, Reserve, Short, Table}
 
   @call 5_000
@@ -793,6 +804,8 @@ defmodule CodingAgentFramework.Scheduler do
         draining: false,
         # F-810: the `:serve` timer, armed once after a serve skipped by a busy store.
         serve_timer: nil,
+        # F-904: the timer that decides again on the requests held back for a faster host.
+        faster_timer: nil,
         # F-860: the timer that brings a check a busy store skipped (`Queued.again/4`).
         again: nil,
         again_after: Keyword.get(opts, :again_after, 5_000),
@@ -946,7 +959,8 @@ defmodule CodingAgentFramework.Scheduler do
           {:held, ids} ->
             Enum.each(ids, &announce(s, &1))
             drained(s, host)
-            {:reply, {:ok, :held}, s}
+            # F-904: a request that waited for this host waits for it no more.
+            {:reply, {:ok, :held}, served(s)}
 
           :already_held ->
             {:reply, {:ok, :already_held}, s}
@@ -1132,6 +1146,9 @@ defmodule CodingAgentFramework.Scheduler do
   # F-668: a lander row's hold or grace may have run out (`due/1`).
   def handle_info(:serve, s), do: {:noreply, served(%{s | serve_timer: nil})}
 
+  # F-904: a wait for a faster host may no longer be worth it.
+  def handle_info(:faster, s), do: {:noreply, served(%{s | faster_timer: nil})}
+
   def handle_info(:landers, s), do: {:noreply, Skip.tick(__MODULE__, s, &due_served/1)}
 
   # `Schedule.tla`'s Receive (F-306): a call read once its caller stopped waiting, its bound
@@ -1221,6 +1238,8 @@ defmodule CodingAgentFramework.Scheduler do
             {:reply, {:refused, {:no_member, reasons}}, s}
 
           nil ->
+            # The entry as the serve left it: it may keep when it was first held back (F-904).
+            e = Enum.find(s.entries, &(&1.seq == seq))
             e = %{e | pid: pid, ref: Process.monitor(pid)}
             s = %{s | entries: Enum.map(s.entries, &if(&1.seq == seq, do: e, else: &1))}
             {:reply, {:queued, queued(s, e)}, s}
@@ -1464,8 +1483,14 @@ defmodule CodingAgentFramework.Scheduler do
   defp queued(s, e) do
     barred = veto(s, e, landing?(s))
     taken = if Map.get(e.req, :kept, 0) > 0, do: %{at: e.asked_at, kept: e.req.kept}
-    members = if e.req.host == :pool, do: whys(s, e.req, pool_read(s, e.req))
+    members = if e.req.host == :pool, do: pool_whys(s, e)
     %{id: e.req.id, position: position(s, e), barred: barred, taken: taken, members: members}
+  end
+
+  defp pool_whys(s, e) do
+    {beats, leases, holds, held} = pool_read(s, e.req)
+    {whys, _wait} = weighed(s, e, {beats, leases, holds, held, histories(s, leases)}, now(s))
+    whys
   end
 
   # F-412, `Schedule.tla`'s `Place`: a request asked again after a stop carries its first
@@ -1633,11 +1658,11 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp serve_next(s) do
-    %{held: held, t: t, beats: beats, turn: turn, waiting: waiting, why: why} = pass(s)
+    %{held: held, t: t, turn: turn, waiting: waiting, why: why} = p = pass(s)
 
     case Queue.next(waiting, s.rot, held, s.capacity, why, t, s.age, turn) do
       :none ->
-        s
+        hold_back(s, p)
 
       {:grant, e, reserved} ->
         # `Schedule.tla`'s Insert reads InReserve before the grant: with the leases held now. The
@@ -1648,9 +1673,9 @@ defmodule CodingAgentFramework.Scheduler do
             do: %{e | req: Map.put(e.req, :in_reserve, true)},
             else: e
 
-        case Skip.write(__MODULE__, s, fn -> grant(s, e, reserved, beats, t) end) do
+        case Skip.write(__MODULE__, s, fn -> grant(s, e, reserved, p.read, t) end) do
           {:ok, {:ok, lease}} -> serve(granted(s, e, lease))
-          {:ok, {:full, _}} -> s
+          {:ok, {:full, _}} -> hold_back(s, p)
           {:busy, s} -> s
         end
     end
@@ -1662,16 +1687,22 @@ defmodule CodingAgentFramework.Scheduler do
   defp pass(s) do
     held = Table.held(s.db, s.capacity)
     t = now(s)
-    pool? = Enum.any?(s.entries, &(&1.req.host == :pool))
+    pool? = pool?(s)
     beats = if pool?, do: beats(s), else: []
     leases = if pool?, do: Table.unreleased(s.db), else: []
     holds = if pool?, do: holds(s), else: %{}
     landing = landing?(s)
     turn = turn(s)
-    why = &why(s, &1, {beats, leases, holds, held}, t, {landing, turn})
+    history = if pool?, do: histories(s, leases), else: %{}
+    read = {beats, leases, holds, held, history}
+    why = &why(s, &1, read, t, {landing, turn})
     waiting = Enum.filter(s.entries, &waits?(s, &1))
+
     %{held: held, t: t, beats: beats, turn: turn, waiting: waiting, why: why, landing: landing}
+    |> Map.put(:read, read)
   end
+
+  defp pool?(s), do: Enum.any?(s.entries, &(&1.req.host == :pool))
 
   # The gates' reason that holds queued entry `e`, nil when none does (F-729). A pool request is
   # vetoed by its host's own beat, inside `members/6`, and by this host's pressure only for this
@@ -1679,43 +1710,153 @@ defmodule CodingAgentFramework.Scheduler do
   # with each member's `Pool.Place.why_not/2`, which `Pool.Place.rank/3` filters by, so
   # `place/6` finds a member exactly when one reason is nil. This host's room counts the units
   # the higher classes hold, as `Queue.next/8` reads them for the request's class.
-  defp why(s, %{req: %{host: :pool} = req}, {beats, leases, holds, held}, t, {_, turn}) do
-    reserved = Queue.reserved(s.entries, req.class, held, s.capacity, turn)
-    whys = member_whys(s, req, beats, {leases, holds}, t, {held, reserved})
+  defp why(s, %{req: %{host: :pool}} = e, read, t, {_, turn}) do
+    {whys, _wait} = weighed(s, e, read, t, turn)
     if Enum.all?(whys, fn {_, why} -> why != nil end), do: {:members, whys}
   end
 
   defp why(s, e, _read, _t, {landing, _turn}), do: veto(s, e, landing)
 
+  # Each member's reason for entry `e`, a free one's `{:slower, faster, until}` while `e` waits for
+  # a faster host, and that wait or nil (F-904, `Pool.tla`'s HeldBack).
+  defp weighed(s, %{req: req} = e, {beats, leases, holds, held, history}, t, turn \\ nil) do
+    reserved = Queue.reserved(s.entries, req.class, held, s.capacity, turn)
+    members = members(s, req, beats, {leases, holds}, t, {held, reserved})
+    wait = faster(s, e, members, beats, {leases, holds, history}, t)
+
+    whys =
+      for m <- members do
+        why = Place.why_not(req.needs, m)
+        {m.name, if(why == nil and wait != nil, do: {:slower, wait.host, wait.until}, else: why)}
+      end
+
+    {whys, wait}
+  end
+
+  # The faster host `e` waits for (`Pool.Faster.wait/7`), or nil. Only its own times count: a key
+  # with none on the free host or on the full one waits for nothing. Nor is the workstation waited
+  # for, whatever the history holds: its room is its units, which no lease's end is read for.
+  defp faster(_s, %{req: %{now: now, key: key}}, _members, _beats, _read, _t)
+       when now or key == nil,
+       do: nil
+
+  defp faster(s, %{req: req} = e, members, beats, {leases, holds, histories}, t) do
+    history = Map.get(histories, req.key, [])
+    times = Place.times(history)
+
+    full =
+      for m <- members,
+          m.name != s.host and times[m.name] != nil,
+          Place.why_not(req.needs, m) == :full,
+          do: m.name
+
+    with [_ | _] <- full,
+         [{best, _estimate} | _] <- Place.rank(req.needs, members, history),
+         free when free != nil <- times[best] do
+      beats = Map.new(beats, &{&1.host, &1})
+      request = %{needs: req.needs, times: times, hosts: full}
+      ahead = ahead(s, e, beats, {leases, holds, histories}, t)
+      leases = expected(s, leases, histories, t)
+      takes? = &Place.takes?(&1, declared(s, Pool.host(beats[&2], &3)))
+      Faster.wait(request, free, ahead, leases, takes?, t, e[:held_since] || t)
+    else
+      _nothing_to_wait_for -> nil
+    end
+  end
+
+  # The pool requests served before `e`, as `Pool.Faster` reads them. The units are not read:
+  # `:full` and nil are the remote members' answers alone here.
+  defp ahead(s, e, beats, {leases, holds, histories}, t) do
+    entries = Enum.filter(s.entries, &(&1.req.host == :pool))
+    quiet = quiet_now(s, t)
+
+    for %{req: req} <- Queue.ahead(entries, e, s.rot, t, s.age) do
+      hosts =
+        for m <- remote(s, req, Map.values(beats), {leases, holds}, t, quiet),
+            Place.why_not(req.needs, m) in [nil, :full],
+            do: m.name
+
+      %{needs: req.needs, times: Place.times(Map.get(histories, req.key, [])), hosts: hosts}
+    end
+  end
+
+  # Each pool host's unreleased leases with their expected ends, by their own keys' times there.
+  defp expected(s, leases, histories, t) do
+    for host <- s.pool.hosts, into: %{} do
+      {host,
+       for %{host: ^host} = l <- leases do
+         rows = Map.get(histories, l.key, [])
+         Faster.expect(l, for(%{host: ^host, duration: d} <- rows, do: d), t)
+       end}
+    end
+  end
+
+  # F-904, at a serve that grants nothing more: a request held back for the first time keeps when,
+  # as its bound runs from then and never again, and one timer brings the next decision. A
+  # request its units hold is not held back. The timer also names the times known ahead at which
+  # the faster host leaves: its beat goes late, or its quiet window starts.
+  defp hold_back(s, p) do
+    if s.faster_timer, do: Process.cancel_timer(s.faster_timer)
+
+    held =
+      for %{req: %{host: :pool}} = e <- p.waiting,
+          {_whys, %{} = wait} <- [weighed(s, e, p.read, p.t, p.turn)],
+          match?({:members, _}, held_by(s, e, p)),
+          into: %{},
+          do: {e.seq, wait}
+
+    entries =
+      for e <- s.entries,
+          do: if(is_map_key(held, e.seq), do: Map.put_new(e, :held_since, p.t), else: e)
+
+    late = Map.new(p.beats, &{&1.host, &1.late_at})
+
+    times =
+      for {_seq, %{host: host, again: again}} <- held,
+          at <- [again, late[host], quiet_from(s, host, p.t)],
+          at != nil,
+          do: at
+
+    timer =
+      if times != [], do: Process.send_after(self(), :faster, max(Enum.min(times) - p.t, 1))
+
+    %{s | entries: entries, faster_timer: timer}
+  end
+
+  defp quiet_from(%{pool: %{quiet: quiet, time_zone_database: db}}, host, t),
+    do: Quiet.starts(Map.get(quiet, host, []), t, db)
+
+  defp quiet_from(_s, _host, _t), do: nil
+
   # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
-  # the leases and the units they hold, ranks the members and writes the lease on the first,
+  # the leases and the units they hold, ranks the members by the pass's history (F-904) and writes the lease on the first,
   # with its host; its id is the fence.
-  defp grant(s, %{req: %{host: :pool} = req}, reserved, beats, t),
+  defp grant(s, %{req: %{host: :pool} = req} = e, reserved, {beats, _, _, _, history}, t),
     do:
       Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases, held ->
-        place(s, req, beats, {leases, holds(s)}, t, {held, reserved})
+        place(s, e, beats, {leases, holds(s), history}, t, {held, reserved})
       end)
 
   # A lander row's grant is written in the lease's own transaction (`Lander.tla`'s Grant).
-  defp grant(s, %{lander: id, req: req}, reserved, _beats, t),
+  defp grant(s, %{lander: id, req: req}, reserved, _read, t),
     do: Table.grant(s.db, req, s.capacity, reserved, t, &Landers.grant(s.db, id, &1.id, t))
 
-  defp grant(s, %{req: req}, reserved, _beats, t),
+  defp grant(s, %{req: req}, reserved, _read, t),
     do: Table.grant(s.db, req, s.capacity, reserved, t)
 
-  # The first member `Pool.Place.rank/3` gives among `members/6`, or nil. Answers the lease's
-  # host, units and holder.
-  defp place(s, req, beats, {leases, holds}, t, room) do
-    case Place.rank(
-           req.needs,
-           members(s, req, beats, {leases, holds}, t, room),
-           history(s, req.key)
-         ) do
-      [{name, _estimate} | _] when name == s.host -> on_member(s, req)
-      [{name, _estimate} | _] -> %{host: name, units: req.units, holder: req.holder}
+  # The first member `Pool.Place.rank/3` gives among `members/6`, or nil, as when the request
+  # waits for a faster one (F-904). Answers the lease's host, units and holder.
+  defp place(s, %{req: req} = e, beats, {leases, holds, histories} = read, t, room) do
+    members = members(s, req, beats, {leases, holds}, t, room)
+
+    case Place.rank(req.needs, members, Map.get(histories, req.key, [])) do
       [] -> nil
+      [{name, _estimate} | _] -> if !faster(s, e, members, beats, read, t), do: on(s, req, name)
     end
   end
+
+  defp on(%{host: host} = s, req, host), do: on_member(s, req)
+  defp on(_s, req, name), do: %{host: name, units: req.units, holder: req.holder}
 
   # Every member, the pool hosts and this host when it is one (F-619), each marked `out` where
   # the grant passes it over before `Pool.Place.why_not/2` reads its fit and room (F-635): held
@@ -1723,22 +1864,30 @@ defmodule CodingAgentFramework.Scheduler do
   # `HostQuiet.tla`'s `Open`), with no fresh beat or marked away, or holding a lease of the
   # request's run (F-399) or, alone, its copy (F-400, F-402).
   defp members(s, req, beats, {leases, holds}, t, room) do
-    own = Map.take(req, [:run, :copy, :alone])
     quiet = quiet_now(s, t)
+    own = own(req)
 
-    remote =
-      for m <- Pool.members(beats, leases, s.pool.hosts, t, s.away, own) do
-        m = Map.merge(m, %{has: Map.get(s.pool.has, m.name, []), runs: s.pool.runs[m.name]})
-
-        cond do
-          Map.has_key?(holds, m.name) -> Map.put(m, :out, {:held, holds[m.name]})
-          Map.has_key?(quiet, m.name) -> Map.put(m, :out, {:quiet, quiet[m.name]})
-          true -> m
-        end
-      end
-
-    remote ++ held_member(member(s, req, leases, own, room, quiet), holds)
+    remote(s, req, beats, {leases, holds}, t, quiet) ++
+      held_member(member(s, req, leases, own, room, quiet), holds)
   end
+
+  defp remote(s, req, beats, {leases, holds}, t, quiet) do
+    for m <- Pool.members(beats, leases, s.pool.hosts, t, s.away, own(req)) do
+      m = declared(s, m)
+
+      cond do
+        Map.has_key?(holds, m.name) -> Map.put(m, :out, {:held, holds[m.name]})
+        Map.has_key?(quiet, m.name) -> Map.put(m, :out, {:quiet, quiet[m.name]})
+        true -> m
+      end
+    end
+  end
+
+  # What a pool host's entry declares, beside its beat.
+  defp declared(s, m),
+    do: Map.merge(m, %{has: Map.get(s.pool.has, m.name, []), runs: s.pool.runs[m.name]})
+
+  defp own(req), do: Map.take(req, [:run, :copy, :alone])
 
   # F-624 (`RemotePlace.tla`'s `NoPlaceOnHeld`): an operator's hold on this host passes it over
   # as a hold passes over a remote member, ahead of its quiet window and its room.
@@ -1854,10 +2003,29 @@ defmodule CodingAgentFramework.Scheduler do
   # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate.
   defp beats(s), do: with(rows when is_list(rows) <- s.pool.beats.(), do: rows, else: (_ -> []))
 
-  defp history(_s, nil), do: []
+  # The history of each key a pool pass may read, a waiting request's and a pool lease's, each
+  # read once (F-904): the `Scheduler` answers nobody while it reads.
+  defp histories(s, leases) do
+    asked = for %{req: %{host: :pool, key: key}} <- s.entries, do: key
+    held = for %{host: host, key: key} <- leases, host in s.pool.hosts, do: key
 
-  defp history(s, key),
-    do: with(rows when is_list(rows) <- s.pool.history.(key), do: rows, else: (_ -> []))
+    for key <- Enum.uniq(asked ++ held), key != nil, into: %{}, do: {key, history(s, key)}
+  end
+
+  # The workstation's rows are its own leases', never the app's (`Table.own_times/4`).
+  defp history(s, key) do
+    rows = with(rows when is_list(rows) <- s.pool.history.(key), do: rows, else: (_ -> []))
+    Enum.reject(rows, &(&1.host == s.host)) ++ own_history(s, key)
+  end
+
+  defp own_history(%{pool: %{workstation: nil}}, _key), do: []
+
+  defp own_history(s, key),
+    do:
+      for(
+        ms <- Table.own_times(s.db, key, s.host, Short.keep()),
+        do: %{host: s.host, duration: ms}
+      )
 
   # Pool.tla's Expire and ReleaseLost: a lease on a pool host whose beat expired is marked lost
   # and keeps its room; once the host has been expired for the pool's `lost` bound it is

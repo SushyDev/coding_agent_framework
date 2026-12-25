@@ -130,6 +130,8 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       "host_b quiet until 07:30Z; ws full"
       iex> CodingAgentFramework.Scheduler.Pool.line([{"host_a", {:lacks, [:os, "browser"]}}])
       "host_a lacks os, browser"
+      iex> CodingAgentFramework.Scheduler.Pool.line([{"host_b", {:slower, "host_a", at}}])
+      "host_b free but slower: waiting for host_a until 07:30Z"
   """
   @spec line([{String.t(), term}]) :: String.t()
   def line(whys), do: Enum.map_join(whys, "; ", fn {name, why} -> name <> " " <> said(why) end)
@@ -151,14 +153,18 @@ defmodule CodingAgentFramework.Scheduler.Pool do
 
   defp said(nil), do: "takes it"
   defp said({:quiet, nil}), do: "quiet"
-  defp said({:quiet, at}), do: "quiet until " <> Calendar.strftime(utc(at), "%H:%MZ")
+  defp said({:quiet, at}), do: "quiet until " <> clock(at)
+
+  defp said({:slower, faster, until}),
+    do: "free but slower: waiting for #{faster} until " <> clock(until)
+
   defp said({:held, why}), do: "held: #{why}"
   defp said({:lacks, what}), do: "lacks " <> Enum.map_join(what, ", ", &to_string/1)
   defp said({:vetoed, veto}), do: "vetoed " <> inspect(veto)
   defp said({:pressure, _veto}), do: "under pressure"
   defp said(why) when is_atom(why), do: why |> Atom.to_string() |> String.replace("_", " ")
 
-  defp utc(ms), do: DateTime.from_unix!(ms, :millisecond)
+  defp clock(ms), do: ms |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%H:%MZ")
 
   # The run's own lease (F-399), or, for a request alone, one of its copy (F-400, F-402), as
   # one job per copy refuses only a job alone. The run's check stays beside the copy's: it keeps
