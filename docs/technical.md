@@ -868,8 +868,8 @@ app's `mix.exs` and leaves out the apps only tests use. Each app belongs to one 
 - the `Scheduler` holds `caf_scheduler` and `caf_usage`;
 - `Hosts` holds `caf_hosts` (what the framework knows of each host, and each pool host's
   beats, F-280, F-366), `caf_link` (the orders and facts between the instance and a host's
-  node, F-891), `caf_copies`, `caf_host_git` (git between hosts, F-891, which nothing
-  calls yet), `caf_jobs`, `caf_services`, `caf_runs` and `caf_test_dbs`
+  node, and the ssh that carries them, F-891), `caf_copies`, `caf_host_git` (git between hosts,
+  F-891, which nothing calls yet), `caf_jobs`, `caf_services`, `caf_runs` and `caf_test_dbs`
   (an agent's own test databases, which `test_db_reset` resets, F-699);
 - the `Watch` holds `caf_tracker`, `caf_recoveries` and `caf_watch` (the symptom record and
   the allow-list, F-182).
@@ -952,7 +952,7 @@ flowchart BT
   intake --> store & widgets
   jobs --> shell & holder & copies & store & scheduler & acts
   test_dbs --> shell
-  link --> store
+  link --> shell & store
   logins --> accounts & store
   mailbox --> accounts & acts & cli & grants & inlet & intake & registry & sessions & shell & stream & store & transcripts & widgets
   mains --> accounts & acts & cli & inlet & intake & mailbox & registry & scheduler & sessions & shell & store & stream & transcripts & usage

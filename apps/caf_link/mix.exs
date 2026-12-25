@@ -2,7 +2,7 @@ defmodule CafLink.MixProject do
   use Mix.Project
 
   # The link between the instance and the node of one other host: the numbered rows of both
-  # sides, over a carrier given to it. It knows no agent, no process and no ssh.
+  # sides, and what carries them: an ssh to the node's Unix socket. It knows no agent.
   def project do
     [
       app: :caf_link,
@@ -23,6 +23,7 @@ defmodule CafLink.MixProject do
 
   defp deps do
     [
+      {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test}
     ]

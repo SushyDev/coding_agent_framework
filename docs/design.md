@@ -2191,7 +2191,7 @@ that only make sense together), under `apps/`. An app declares, directly, every 
 (Elixir alone accepts a module from any app in the dependency tree), a use outside the tree does
 not compile, and the layers stay one way: base (`caf_shell`,
 `caf_tmux`, `caf_holder` with `Holder.Process`, `caf_store` with `Reader`, `caf_cues`,
-`caf_tool_home`, `caf_link`, which uses only `caf_store`), then
+`caf_tool_home`, `caf_link`, which uses only `caf_shell` and `caf_store`), then
 readers and writers (`caf_registry`, `caf_transcripts`, `caf_usage`, `caf_accounts`, `caf_cli`,
 `caf_screen`, `caf_inlet`, `caf_stream`, `caf_intake`, `caf_sampler`, `caf_acts`,
 `caf_scheduler`, which uses only `caf_store`: the owners' answers and the allowance are
