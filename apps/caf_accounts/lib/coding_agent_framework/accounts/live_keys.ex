@@ -15,6 +15,8 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
       `before` is NULL when the file had no such key;
     * `state`: `fresh` (stored, not yet seen in the file), `writing`, `written`, `contested`
       (something insists on another value, so the framework writes no more) or `removing`;
+    * `was`, our older value that `value` replaces, JSON: the file holds it until the change
+      reaches the file, and so may still hold it after a crash. NULL once `value` was seen there;
     * `rev`, which goes up with each new declaration of the key, and `written_at` (ms);
     * `set_backs`, the times (ms, a JSON list) the declared value was put back, those of one
       hour, and `theirs`, the other value found last, NULL when the key was gone.
@@ -45,6 +47,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     key TEXT NOT NULL,
     value TEXT NOT NULL,
     before TEXT,
+    was TEXT,
     state TEXT NOT NULL,
     rev INTEGER NOT NULL,
     theirs TEXT,
@@ -53,7 +56,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     PRIMARY KEY (host, account, key)
   );
   """
-  @columns [:key, :value, :before, :state, :rev, :theirs, :set_backs, :written_at]
+  @columns [:key, :value, :before, :was, :state, :rev, :theirs, :set_backs, :written_at]
   @states ~w(fresh writing written contested removing)a
 
   # Something that puts its value back this often within the hour is not a person's one change.
@@ -67,6 +70,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   @type row :: %{
           value: term,
           before: held,
+          was: held,
           state: :fresh | :writing | :written | :contested | :removing,
           rev: pos_integer,
           theirs: held,
@@ -113,8 +117,9 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   - A key with no row starts one, with what the file holds as its `before`.
   - A written key that holds another value is set back. After three set-backs within an hour it
     is `contested`: the file is left as it is until another value is declared.
-  - A key no longer declared gets its `before` back when the file still holds our value. When it
-    holds another, that one is the person's and stays, and the row goes.
+  - A key no longer declared gets its `before` back when the file still holds our value, or the
+    older one of a change that was cut short. When it holds another, that one is the person's and
+    stays, and the row goes.
   """
   @spec decide(rows, map, %{String.t() => boolean}, integer) :: {rows, map}
   def decide(rows, settings, declared, now) do
@@ -135,12 +140,16 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
         _ ->
           row = rows[key]
 
-          if held == {:ok, row.value},
+          if ours?(row, held),
             do: {Map.put(rows, key, %{row | state: :removing}), put(settings, key, row.before)},
             else: {Map.delete(rows, key), settings}
       end
     end)
   end
+
+  # Whether what the file holds is ours: the row's value, or the one it was to replace.
+  defp ours?(_row, :error), do: false
+  defp ours?(row, held), do: held in [{:ok, row.value}, row.was]
 
   defp put(settings, key, {:ok, value}), do: Map.put(settings, key, value)
   defp put(settings, key, :error), do: Map.delete(settings, key)
@@ -149,8 +158,8 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
 
   # A removal cut short, and the key declared again: `before` holds only if our value does.
   defp wanted(%{state: :removing} = row, value, held, _now) do
-    if held == {:ok, row.value},
-      do: anew(row, value),
+    if ours?(row, held),
+      do: anew(row, value, held),
       else: fresh(value, held, row.rev + 1)
   end
 
@@ -168,7 +177,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   defp wanted(%{state: :fresh} = row, value, held, _now) when held != {:ok, row.value},
     do: fresh(value, held, row.rev + 1)
 
-  defp wanted(row, value, _held, _now), do: anew(row, value)
+  defp wanted(row, value, held, _now), do: anew(row, value, held)
 
   defp set_back(row, held, now) do
     recent = Enum.filter(row.set_backs, &(&1 > now - @hour))
@@ -182,6 +191,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     %{
       value: value,
       before: before,
+      was: :error,
       state: :fresh,
       rev: rev,
       theirs: :error,
@@ -190,15 +200,18 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     }
   end
 
-  defp anew(row, value),
-    do: %{row | value: value, state: :writing, rev: row.rev + 1, theirs: :error, set_backs: []}
+  defp anew(row, value, held) do
+    was = if value != row.value and held == {:ok, row.value}, do: held, else: row.was
+    row = %{row | value: value, was: was, state: :writing, rev: row.rev + 1}
+    %{row | theirs: :error, set_backs: []}
+  end
 
   @doc "The rows once the file holds what `decide/4` answered, at `now` (ms)."
   @spec settled(rows, integer) :: rows
   def settled(rows, now) do
     for {key, row} <- rows, row.state != :removing, into: %{} do
       if row.state in [:fresh, :writing],
-        do: {key, %{row | state: :written, written_at: now}},
+        do: {key, %{row | state: :written, was: :error, written_at: now}},
         else: {key, row}
     end
   end
@@ -276,6 +289,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
        %{
          value: JSON.decode!(r.value),
          before: decode(r.before),
+         was: decode(r.was),
          state: Enum.find(@states, &(Atom.to_string(&1) == r.state)),
          rev: r.rev,
          theirs: decode(r.theirs),
@@ -289,6 +303,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     [
       value: JSON.encode!(row.value),
       before: encode(row.before),
+      was: encode(row.was),
       state: Atom.to_string(row.state),
       rev: row.rev,
       theirs: encode(row.theirs),
