@@ -34,6 +34,9 @@ defmodule CodingAgentFramework.Logins.Table do
     id INTEGER PRIMARY KEY, account TEXT NOT NULL UNIQUE, state TEXT NOT NULL, method TEXT,
     expires_at INTEGER, problem TEXT, checked_at INTEGER NOT NULL, refused_at INTEGER);
   CREATE TABLE IF NOT EXISTS login_windows (session TEXT PRIMARY KEY, pane TEXT);
+  CREATE TABLE IF NOT EXISTS lent_logins (host TEXT NOT NULL, account TEXT NOT NULL,
+    n INTEGER NOT NULL DEFAULT 0, hash TEXT, ends_at INTEGER, problem TEXT,
+    PRIMARY KEY (host, account));
   """
   @added ["login_at INTEGER", "failed TEXT"]
   @columns ~w(id account state method expires_at problem checked_at refused_at login_at failed)a
@@ -48,7 +51,10 @@ defmodule CodingAgentFramework.Logins.Table do
   @spec rows(db) :: %{String.t() => map}
   def rows(db), do: Map.new(Store.select(db, "logins", @columns, "1 = 1", []), &{&1.account, &1})
 
-  @doc "The rows of a login refused (`logged_out`, `expired` or `lost`), oldest refusal first."
+  @doc """
+  The rows of a login refused (`logged_out`, `expired` or `lost`), oldest refusal first. A lent
+  login that waits for its next copy (`waiting`) is none: no person can log in there.
+  """
   @spec refused(db) :: [map]
   def refused(db),
     do: Store.select(db, "logins", @columns, "refused_at IS NOT NULL ORDER BY refused_at, id", [])
@@ -68,6 +74,29 @@ defmodule CodingAgentFramework.Logins.Table do
       )
 
     id
+  end
+
+  @doc """
+  What is kept of the login of `loan.account` lent to `loan.host` (`Logins.Lender`): `n` 0 and the
+  rest nil when none was sent.
+  """
+  @spec loan(db, %{host: String.t(), account: String.t()}) :: map
+  def loan(db, %{host: host, account: account}) do
+    columns = ~w(n hash ends_at problem)a
+
+    case Store.select(db, "lent_logins", columns, "host = ?1 AND account = ?2", [host, account]) do
+      [row] -> row
+      [] -> %{n: 0, hash: nil, ends_at: nil, problem: nil}
+    end
+  end
+
+  @doc "Writes `fields` of a loan's row, and never a token: its columns hold none."
+  @spec put_loan(db, %{host: String.t(), account: String.t()}, keyword) :: :ok
+  def put_loan(db, %{host: host, account: account}, fields) do
+    sets = Enum.map_join(Keyword.keys(fields), ",", &"#{&1} = excluded.#{&1}")
+    row = [host: host, account: account] ++ fields
+    Store.insert(db, "lent_logins", row, "ON CONFLICT (host, account) DO UPDATE SET #{sets}")
+    :ok
   end
 
   @doc "Every stored login window, by session: its pane id, or nil when tmux never gave one."
