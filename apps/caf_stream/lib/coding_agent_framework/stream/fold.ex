@@ -40,8 +40,13 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   Each `system`/`init` says which MCP servers and plugins failed to load. The fold keeps them in
   `start_errors` (`start_errors/1`): the newest init's, also once the process is gone, and none
-  after a resume before its own init. The fold is total: a line that is not a JSON object is
-  counted as a problem.
+  after a resume before its own init.
+
+  `start_hook` says whether the process's `SessionStart` hook wrote a `system`/`hook_started` line
+  before its first init: true or false from that init on, and nil while it is not known. A fold
+  an older build stored after its init stays nil. A later line does not count, since a compaction
+  runs those hooks again. The fold is total: a line that is not a JSON object is counted as a
+  problem.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, ~s({"x":1}\\n), 0)
@@ -71,6 +76,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           retrying: map | nil,
           retry_bytes: non_neg_integer,
           start_errors: [%{kind: String.t(), name: String.t(), reason: String.t()}],
+          start_hook: boolean | nil,
           rate_limit: map | nil,
           events: non_neg_integer,
           problems: non_neg_integer
@@ -100,6 +106,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       retrying: nil,
       retry_bytes: 0,
       start_errors: [],
+      start_hook: nil,
       rate_limit: nil,
       events: 0,
       problems: 0
@@ -148,11 +155,19 @@ defmodule CodingAgentFramework.Stream.Fold do
   def event(fold, %{"type" => "system", "subtype" => "init", "session_id" => id} = e)
       when is_binary(id) do
     fold = %{fold | retrying: nil, start_errors: start_errors(e)}
+    # Only the process's first init settles it; `again/1` cleared the session's id.
+    fold = if fold.session_id, do: fold, else: %{fold | start_hook: fold.start_hook == true}
 
     if fold.session_id != nil and fold.idle and not fold.gone,
       do: %{fold | session_id: id, idle: false, waking: nil},
       else: %{fold | session_id: id, waking: nil}
   end
+
+  def event(
+        %{session_id: nil} = fold,
+        %{"type" => "system", "subtype" => "hook_started", "hook_event" => "SessionStart"}
+      ),
+      do: %{fold | start_hook: true}
 
   # `Watchdog.tla`'s Retry (F-893). Only the error's kind is kept, never its text.
   def event(fold, %{"type" => "system", "subtype" => "api_retry"} = e) do
@@ -485,7 +500,7 @@ defmodule CodingAgentFramework.Stream.Fold do
         ending: false,
         tasks: %{}
     }
-    |> Map.merge(%{waking: nil, retrying: nil, start_errors: []})
+    |> Map.merge(%{waking: nil, retrying: nil, start_errors: [], start_hook: nil})
     |> no_background()
   end
 
@@ -621,6 +636,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:retrying, nil)
     |> Map.put_new(:retry_bytes, 0)
     |> Map.put_new(:start_errors, [])
+    |> Map.put_new(:start_hook, nil)
   end
 
   def upgrade(fold), do: fold

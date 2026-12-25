@@ -304,6 +304,28 @@ defmodule CodingAgentFramework.StreamFoldTest do
     assert Fold.event(fold, init.(%{"mcp_servers" => nil})).start_errors == []
   end
 
+  test "a SessionStart hook's line counts only before its process's first init" do
+    init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+    hook = %{"type" => "system", "subtype" => "hook_started", "hook_event" => "SessionStart"}
+    read = fn fold, events -> Enum.reduce(events, fold, &Fold.event(&2, &1)) end
+
+    assert Fold.new().start_hook == nil
+    ran = read.(Fold.new(), [hook, init])
+    assert ran.start_hook == true
+    # A later turn's init has no such line before it.
+    assert read.(ran, [init]).start_hook == true
+
+    off = read.(Fold.new(), [Map.put(hook, "hook_event", "Setup"), init])
+    assert off.start_hook == false
+    # A compaction runs the hook later; that says nothing of the start.
+    assert read.(off, [hook, init]).start_hook == false
+
+    # A resume is a new process, and its own first init settles it.
+    assert Fold.again(ran).start_hook == nil
+    assert read.(Fold.again(ran), [init]).start_hook == false
+    assert read.(Fold.again(off), [hook, init]).start_hook == true
+  end
+
   # Watchdog.tla's RetryCounts: only a retry leaves the stall watch's mark where it was, however
   # the reads cut the log.
   property "a retry line moves the offset and not the progress; every other line moves both" do
