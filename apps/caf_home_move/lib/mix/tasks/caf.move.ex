@@ -157,6 +157,10 @@ defmodule Mix.Tasks.Caf.Move do
             binary <- binaries,
             do: Mix.shell().info(line(binary))
 
+        for {"rewrite", %{kept: kept, foreign: foreign}} <- steps,
+            item <- Enum.map(kept, &{:kept, &1}) ++ foreign,
+            do: Mix.shell().info(line(item))
+
       other ->
         Enum.each(not_drained(other), &Mix.shell().info(&1))
         Mix.raise("caf.move: #{inspect(other, limit: 1_000)}")
@@ -199,11 +203,28 @@ defmodule Mix.Tasks.Caf.Move do
   def line({:chown_skipped, tree}), do: "chown #{tree} skipped"
   def line({:remove, old}), do: "remove #{old} (only with --remove-old, after a verify passed)"
 
+  def line({:kept, path}),
+    do: "keep #{path} as it is: a log read by byte offset; its old paths stay, journaled"
+
+  def line({:foreign, path, table, column, n}),
+    do:
+      "list #{path} #{table}.#{column} (#{n} rows): not the framework's file, its values hold " <>
+        "an old path in a form the move cannot read; left as they are"
+
+  def line({:owner, path, table, column, n}),
+    do: "reset #{path} #{table}.#{column} (#{n} rows): the owner's function, offsets read again"
+
+  def line({:opaque, what}), do: "refuse: #{opaque(what)}"
+
   @doc """
   What to end before the move, one line each, from a `{:not_drained, running}` refusal, a run's
   or the dry run's check; nothing for any other answer.
   """
   def not_drained({:refused, {:not_drained, running}}), do: Enum.map(running, &ending/1)
+
+  def not_drained({:refused, {:opaque, opaque}}),
+    do: Enum.map(opaque, &"#{opaque(&1)}: declare it in HomeMove.Encoded, or end what holds it")
+
   def not_drained(_other), do: []
 
   defp ending({:job, id, state, %{ends: :app_start} = job}),
@@ -236,6 +257,21 @@ defmodule Mix.Tasks.Caf.Move do
 
   defp owner(:main), do: "Mains"
   defp owner(:delegate), do: "Delegates"
+
+  defp opaque({:undecodable, path, table, column, rowid}),
+    do: "#{path} #{table}.#{column} row #{rowid} does not decode"
+
+  defp opaque({:key_clash, path, table, column, rowid, key}),
+    do: "#{path} #{table}.#{column} row #{rowid}: two keys would become #{inspect(key)}"
+
+  defp opaque({:left, path, table, column, rowid}),
+    do: "#{path} #{table}.#{column} row #{rowid} keeps an old path the rewrite cannot reach"
+
+  defp opaque({:undeclared, path, table, column, n}),
+    do: "#{path} #{table}.#{column} (#{n} rows) holds an old path encoded, and is not declared"
+
+  defp opaque({:compressed, path, table, column, n}),
+    do: "#{path} #{table}.#{column} (#{n} rows) holds compressed terms, and is not declared"
 
   defp on(job) do
     [host: job.host, run: job.run, deadline: job.deadline]

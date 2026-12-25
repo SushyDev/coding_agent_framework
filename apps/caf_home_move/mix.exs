@@ -24,7 +24,14 @@ defmodule CafHomeMove.MixProject do
       {:caf_sessions, in_umbrella: true},
       {:caf_mains, in_umbrella: true},
       {:caf_delegates, in_umbrella: true},
+      {:caf_transcripts, in_umbrella: true},
+      {:caf_mailbox, in_umbrella: true},
+      {:caf_stream, in_umbrella: true},
       {:exqlite, "~> 0.43.0"},
+      {:caf_handover, in_umbrella: true, only: :test},
+      {:caf_jobs, in_umbrella: true, only: :test},
+      {:caf_runs, in_umbrella: true, only: :test},
+      {:caf_services, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end

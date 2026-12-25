@@ -205,6 +205,24 @@ defmodule CodingAgentFramework.MailboxEvidenceTest do
     assert %{status: "delivered"} = Table.get(c.mt, w)
   end
 
+  # A home move sets a row's `from_byte` to 0 (`Table.moved_from_byte/2`, F-815), so the settle
+  # reads the whole transcript. That read has no byte bound: a mark near the end of a transcript
+  # four times the transcripts reader's first read (1 MiB) still settles the row.
+  test "a row read from byte 0 finds its mark at the end of a long transcript" do
+    now = System.os_time(:millisecond)
+    c = start([[status: "sending", via: "waiter", sent_at: now, from_byte: 0]], [])
+    [w] = c.ids
+    [path] = c.paths
+    line = ~s({"type":"assistant","message":{"content":"#{String.duplicate("x", 1_000)}"}}\n)
+    File.write!(path, String.duplicate(line, 4_200), [:append])
+    File.write!(path, took("m-r1"), [:append])
+    assert File.stat!(path).size > 4 * 1_048_576
+
+    pass(c.mailbox)
+
+    assert %{status: "delivered"} = Table.get(c.mt, w)
+  end
+
   test "a mark's place holds in its process's file until the reader finds it rewritten" do
     now = System.os_time(:millisecond)
     c = start([[status: "sending", via: "waiter", sent_at: now, from_byte: 0]], [])

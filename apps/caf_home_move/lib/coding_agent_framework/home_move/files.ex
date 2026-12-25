@@ -15,7 +15,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
   it is neither visited nor entered, and `mounts/1` lists them. It never follows a link.
 
   **What is read.** A file whose first bytes are SQLite's header is read through SQL: every text
-  value of every column of every table. Any other file is text when it holds no NUL byte and is
+  value of every column of every table, and the encoded values `HomeMove.Encoded` declares for
+  that file, decoded (F-815). A value nobody declared that holds an old prefix in a form a text
+  search cannot read is `{:opaque, …}` in a file of the framework's own, which refuses the move,
+  and `{:foreign, path, table, column, rows}` in another, which is listed. A walk is given a
+  `place` function, `HomeMove.Encoded.place/1`'s, that tells it, for a SQLite file, what is
+  declared there and whether the file is the framework's. Any other file is text when it holds no NUL byte and is
   valid UTF-8, and binary otherwise (git's objects, packs and index, compiled code), which is
   neither read nor rewritten. A text file is read a megabyte at a time, cut after its last
   newline, so a large one is never held whole. A link's target is read, and never followed. The
@@ -38,6 +43,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
       "-home-me--local-agents"
   """
 
+  alias CodingAgentFramework.HomeMove.Encoded
   alias Exqlite.Sqlite3
 
   import Bitwise
@@ -52,6 +58,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
           {:text, String.t(), pos_integer}
           | {:link, String.t(), String.t(), String.t()}
           | {:sqlite, String.t(), String.t(), String.t(), pos_integer}
+          | {:owner, String.t(), String.t(), String.t(), pos_integer}
+          | {:foreign, String.t(), String.t(), String.t(), pos_integer}
+          | {:opaque, term}
           | {:hardlinked, String.t()}
           | {:folder, String.t(), String.t()}
 
@@ -147,8 +156,27 @@ defmodule CodingAgentFramework.HomeMove.Files do
       |> Enum.sort()
       |> Enum.reduce(acc, fn name, acc ->
         child = Path.join(path, name)
-        if child in walker.skip, do: acc, else: entry(child, File.lstat!(child), acc, walker)
+        if child in walker.skip, do: acc, else: listed(child, acc, walker)
       end)
+    end
+  end
+
+  # SQLite removes a database's `-wal` and `-shm` files when the last connection to it closes,
+  # and the walk's own connection to the database beside them is one: a side file listed before
+  # the database was read may be gone when its turn comes, with nothing in it to read. Any other
+  # entry that is gone is an error, as a drained tree changes under no one else.
+  defp listed(child, acc, walker) do
+    case File.lstat(child) do
+      {:ok, stat} ->
+        entry(child, stat, acc, walker)
+
+      {:error, :enoent} ->
+        if String.ends_with?(child, ["-wal", "-shm"]),
+          do: acc,
+          else: raise(File.Error, reason: :enoent, action: "read file stats", path: child)
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "read file stats", path: child
     end
   end
 
@@ -251,9 +279,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
   read (the journal, the held locks). Answers `{:ok, found}` or `{:unknown, {:sqlite, path,
   reason}}`.
   """
-  @spec scan([String.t()], mapping, [String.t()]) ::
+  @spec scan([String.t()], mapping, [String.t()], place) ::
           {:ok, [found]} | {:unknown, {:sqlite, String.t(), term}}
-  def scan(roots, mapping, skip \\ []), do: over(roots, mapping, skip, :scan)
+  def scan(roots, mapping, skip \\ [], place \\ &nowhere/1),
+    do: over(roots, mapping, skip, :scan, place)
 
   @doc """
   Rewrites what `scan/3` finds: each text file and link written whole with every old prefix
@@ -263,25 +292,34 @@ defmodule CodingAgentFramework.HomeMove.Files do
   `{:refused, {:target_exists, path}}` for a folder whose new name is taken, or `{:unknown,
   {:sqlite, path, reason}}`.
   """
-  @spec rewrite([String.t()], mapping, [String.t()]) ::
+  @spec rewrite([String.t()], mapping, [String.t()], place) ::
           {:ok, [found]} | {:refused, term} | {:unknown, term}
-  def rewrite(roots, mapping, skip \\ []) do
+  def rewrite(roots, mapping, skip \\ [], place \\ &nowhere/1) do
     remove_strays(roots)
 
     with {:ok, folders} <- rename_folders(roots, mapping),
-         {:ok, done} <- over(roots, mapping, skip, :rewrite),
-         do: {:ok, folders ++ done}
+         {:ok, done} <- over(roots, mapping, skip, :rewrite, place) do
+      case Enum.filter(done, &match?({:opaque, _}, &1)) do
+        [] -> {:ok, folders ++ done}
+        opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
+      end
+    end
   end
+
+  @typedoc "What a walk knows of a SQLite file: `HomeMove.Encoded.place/1`."
+  @type place :: (String.t() -> %{declared: [Encoded.column()], ours: boolean})
+
+  defp nowhere(_path), do: %{declared: [], ours: false}
 
   # The walk reads with the mapping and each project folder's pair (`folder_pairs/2`), so a
   # stored transcript path names the renamed folder.
-  defp over(roots, mapping, skip, mode) do
+  defp over(roots, mapping, skip, mode, place) do
     names = encodings(roots, mapping)
-    full = longest_first(mapping ++ pairs(roots, mapping, names))
+    full = full_mapping(roots, mapping)
 
     found =
       for root <- roots, reduce: [] do
-        acc -> walk(root, acc, &visit(&1, &2, &3, full, mode), skip: skip)
+        acc -> walk(root, acc, &visit(&1, &2, &3, {full, place}, mode), skip: skip)
       end
 
     case Enum.find(found, &match?({:unknown, _}, &1)) do
@@ -290,9 +328,27 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
+  @doc """
+  `mapping` with each Claude Code project folder's pair under `roots` (`folder_pairs/2`),
+  longest first: the mapping a walk reads with. The move's check reads with it too, so a
+  value the rewrite would refuse is refused before any step.
+  """
+  @spec full_mapping([String.t()], mapping) :: mapping
+  def full_mapping(roots, mapping),
+    do: longest_first(mapping ++ pairs(roots, mapping, encodings(roots, mapping)))
+
+  @doc """
+  What the SQLite file at `path` holds of `mapping`'s old prefixes, as `scan/4` finds it there,
+  `info` being what its place declares (`HomeMove.Encoded.place/1`). Changes nothing: the
+  move's check reads the framework's own files with it before any step, so a value it cannot
+  read refuses the move before anything changes.
+  """
+  @spec database(String.t(), mapping, %{declared: list, ours: boolean}) :: [found]
+  def database(path, mapping, info), do: sqlite(path, mapping, :scan, info)
+
   defp longest_first(mapping), do: Enum.sort_by(Enum.uniq(mapping), &(-byte_size(elem(&1, 0))))
 
-  defp visit(path, %File.Stat{type: :symlink}, acc, mapping, mode) do
+  defp visit(path, %File.Stat{type: :symlink}, acc, {mapping, _place}, mode) do
     target = File.read_link!(path)
 
     case replace(target, mapping) do
@@ -305,12 +361,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp visit(path, %File.Stat{type: :regular} = stat, acc, mapping, mode) do
+  defp visit(path, %File.Stat{type: :regular} = stat, acc, {mapping, place}, mode) do
     case kind(path) do
       :binary -> acc
       :text -> text(path, stat, acc, mapping, mode)
       :sqlite when mode == :rewrite and stat.links > 1 -> [{:hardlinked, path} | acc]
-      :sqlite -> sqlite(path, mapping, mode) ++ acc
+      :sqlite -> Enum.reverse(sqlite(path, mapping, mode, place.(path))) ++ acc
     end
   end
 
@@ -368,14 +424,17 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   # Each table's text columns that hold an old prefix, as `{:sqlite, path, table, column,
-  # rows}`, rewritten in one transaction under `:rewrite`.
-  defp sqlite(path, mapping, mode) do
+  # rows}`, and its encoded values (`column/3`), rewritten in one transaction under `:rewrite`.
+  # A value it cannot read leaves the whole file as it was.
+  defp sqlite(path, mapping, mode, info) do
     open = if mode == :scan, do: :readonly, else: :readwrite
+    olds = Enum.map(mapping, &elem(&1, 0))
+    cx = %{path: path, mapping: mapping, mode: mode, info: info, hints: Encoded.fragments(olds)}
 
     case Sqlite3.open(path, mode: open) do
       {:ok, db} ->
         try do
-          case in_transaction(db, mode, fn -> tables(db, path, mapping, mode) end) do
+          case in_transaction(db, mode, fn -> tables(db, cx) end) do
             {:ok, found} -> found
             {:error, reason} -> [{:unknown, {:sqlite, path, reason}}]
           end
@@ -394,7 +453,14 @@ defmodule CodingAgentFramework.HomeMove.Files do
     with :ok <- Sqlite3.execute(db, "BEGIN IMMEDIATE") do
       case fun.() do
         {:ok, found} ->
-          with :ok <- Sqlite3.execute(db, "COMMIT"), do: {:ok, found}
+          case Enum.filter(found, &match?({:opaque, _}, &1)) do
+            [] ->
+              with :ok <- Sqlite3.execute(db, "COMMIT"), do: {:ok, found}
+
+            opaque ->
+              Sqlite3.execute(db, "ROLLBACK")
+              {:ok, opaque}
+          end
 
         error ->
           Sqlite3.execute(db, "ROLLBACK")
@@ -403,7 +469,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp tables(db, path, mapping, mode) do
+  defp tables(db, cx) do
     with {:ok, rows} <- query(db, "SELECT name, sql FROM sqlite_master WHERE type = 'table'", []) do
       virtual = for [name, sql] <- rows, virtual?(sql), do: name
 
@@ -414,19 +480,210 @@ defmodule CodingAgentFramework.HomeMove.Files do
             not Enum.any?(virtual, &String.starts_with?(name, &1 <> "_")),
             do: name
 
-      collect(names, fn table -> columns(db, path, table, mapping, mode) end)
+      collect(names, fn table -> columns(db, table, cx) end)
     end
   end
 
   defp virtual?(sql), do: is_binary(sql) and sql =~ ~r/\A\s*CREATE\s+VIRTUAL/i
 
-  defp columns(db, path, table, mapping, mode) do
+  defp columns(db, table, cx) do
     with {:ok, rows} <- query(db, "SELECT name FROM pragma_table_info(?1)", [table]) do
-      collect(rows, fn [column] -> column(db, path, table, column, mapping, mode) end)
+      collect(rows, fn [column] ->
+        declared = Enum.find(cx.info.declared, &(&1.table == table and &1.column == column))
+
+        with {:ok, plain} <- text_column(db, cx.path, table, column, cx.mapping, cx.mode),
+             {:ok, more} <- column(db, {table, column, declared}, cx),
+             do: {:ok, plain ++ more}
+      end)
     end
   end
 
-  defp column(db, path, table, column, mapping, mode) do
+  # A declared column: its values decoded, walked and encoded again (`encoded/4`).
+  defp column(db, {table, column, %{} = declared}, cx),
+    do: encoded(db, {table, column}, declared, cx)
+
+  # A column nobody declared: a value holding an old prefix in a form a text search cannot read.
+  # A BLOB holding the prefix's bytes, or a TEXT its base64, is counted as found. A BLOB that
+  # starts as a compressed term does (131, 80) says nothing by its bytes, and random bytes, a
+  # token's hash, start so once in 65,536: it is decoded, and counts only when it is a term
+  # with an old path in it (`Encoded.left/2`).
+  defp column(db, {table, column, nil}, cx) do
+    {t, c} = {quote_name(table), quote_name(column)}
+    {bytes, base64} = {cx.hints.bytes, cx.hints.base64}
+    blob = Enum.map_join(1..length(bytes)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
+    at = length(bytes)
+    text = Enum.map_join(1..length(base64)//1, " OR ", &"instr(#{c}, ?#{at + &1}) > 0")
+    in_blob = "typeof(#{c}) = 'blob' AND (#{or_false(blob)})"
+
+    plain =
+      "SELECT count(*) FROM #{t} WHERE (#{in_blob}) OR " <>
+        "(typeof(#{c}) = 'text' AND (#{or_false(text)}))"
+
+    zipped =
+      "SELECT #{c} FROM #{t} WHERE typeof(#{c}) = 'blob' AND substr(#{c}, 1, 2) = x'8350' " <>
+        "AND NOT (#{in_blob})"
+
+    args = Enum.map(bytes, &{:blob, &1})
+
+    with {:ok, [[n]]} <- query(db, plain, args ++ base64),
+         {:ok, values} <- query(db, zipped, args) do
+      compressed = Enum.count(values, fn [value] -> holds_path?(value, cx.mapping) end)
+      {:ok, hidden(cx, table, column, n, compressed)}
+    end
+  end
+
+  defp holds_path?(value, mapping) do
+    case Encoded.decode(:term, value) do
+      {:ok, term} -> Encoded.left(term, &count(&1, mapping)) > 0
+      :error -> false
+    end
+  end
+
+  defp or_false(""), do: "0"
+  defp or_false(terms), do: terms
+
+  defp hidden(%{info: %{ours: false}} = cx, table, column, n, compressed) do
+    if n + compressed > 0, do: [{:foreign, cx.path, table, column, n + compressed}], else: []
+  end
+
+  defp hidden(cx, table, column, n, compressed) do
+    Enum.reject(
+      [
+        {:opaque, {:undeclared, cx.path, table, column, n}},
+        {:opaque, {:compressed, cx.path, table, column, compressed}}
+      ],
+      &(elem(elem(&1, 1), 4) == 0)
+    )
+  end
+
+  # The rows of a declared column a walk must read: those holding an old prefix as bytes or in
+  # base64, and a compressed term, whose bytes say nothing; and every row of a column with an
+  # owner's function, whose stored offset may point at moved bytes even where no path is left
+  # (a run cut after the file was rewritten). The check reads the same rows the rewrite does,
+  # so nothing the rewrite refuses is unseen by the check; only the rewrite runs the function.
+  defp encoded(db, {table, column}, declared, cx) do
+    c = quote_name(column)
+    {extra, owner} = owner(declared, cx.mode)
+    also = Enum.map_join(extra, &", #{quote_name(&1)}")
+    {where, args} = rows_holding(c, declared, cx.hints)
+    sql = "SELECT rowid, #{c}#{also} FROM #{quote_name(table)} WHERE #{c} IS NOT NULL#{where}"
+
+    with {:ok, rows} <- query(db, sql, args) do
+      update = "UPDATE #{quote_name(table)} SET #{c} = ?1 WHERE rowid = ?2"
+      seen = rows |> Enum.map(&row(&1, declared, owner, cx)) |> Enum.reject(&(&1 == :as_is))
+
+      case for({:opaque, _} = o <- seen, do: o) do
+        [] -> written(db, update, seen, declared, cx)
+        opaque -> {:ok, opaque}
+      end
+    end
+  end
+
+  defp owner(%{owner: {m, f, extra}}, :rewrite), do: {extra, {m, f}}
+  defp owner(_declared, _mode), do: {[], nil}
+
+  defp rows_holding(_c, %{owner: {_m, _f, _extra}}, _hints), do: {"", []}
+  defp rows_holding(c, %{codec: codec}, hints), do: rows_holding(c, codec, hints)
+
+  defp rows_holding(_c, :integer, _hints), do: {" AND 0", []}
+
+  defp rows_holding(c, :term, hints) do
+    terms = Enum.map_join(1..length(hints.bytes)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
+
+    {" AND typeof(#{c}) = 'blob' AND (#{or_false(terms)} OR substr(#{c}, 1, 2) = x'8350')",
+     Enum.map(hints.bytes, &{:blob, &1})}
+  end
+
+  defp rows_holding(c, :base64_term, hints) do
+    terms = Enum.map_join(1..length(hints.base64)//1, " OR ", &"instr(#{c}, ?#{&1}) > 0")
+    {" AND typeof(#{c}) = 'text' AND (#{or_false(terms)})", hints.base64}
+  end
+
+  # One row: decoded, walked, the owner's function run, and read for an old path left anywhere.
+  # A value of a column with an owner's function that does not decode, holds no old prefix as
+  # bytes and is no compressed term is left as it is, `:as_is`, in both modes: its owner reads
+  # such a value as nothing kept (`Transcripts.Table.load_fold/1` gives a new fold).
+  defp row([rowid, value | extra], declared, owner, cx) do
+    where = {cx.path, declared.table, declared.column, rowid}
+
+    if broken_alone?(declared, value, cx.hints) do
+      :as_is
+    else
+      read_row(rowid, value, extra, declared, owner, cx, where)
+    end
+  end
+
+  defp broken_alone?(%{owner: nil}, _value, _hints), do: false
+
+  defp broken_alone?(declared, value, hints) do
+    is_binary(value) and Encoded.decode(declared.codec, value) == :error and
+      not String.contains?(value, hints.bytes) and not match?(<<131, 80, _::binary>>, value)
+  end
+
+  defp read_row(rowid, value, extra, declared, owner, cx, where) do
+    with {:ok, term} <- decoded(declared.codec, value, where),
+         {:ok, walked} <- walked(term, cx.mapping, where),
+         owned = owned(walked, owner, extra),
+         :ok <- nothing_left(owned, cx.mapping, where) do
+      {rowid, value, term, walked, owned}
+    end
+  end
+
+  defp decoded(codec, value, where) do
+    case Encoded.decode(codec, value) do
+      {:ok, term} -> {:ok, term}
+      :error -> {:opaque, Tuple.insert_at(where, 0, :undecodable)}
+    end
+  end
+
+  defp walked(term, mapping, where) do
+    case Encoded.walk(term, &replace(&1, mapping)) do
+      {:ok, walked} ->
+        {:ok, walked}
+
+      {:refused, {:key_clash, key}} ->
+        {:opaque, Tuple.insert_at(Tuple.insert_at(where, 0, :key_clash), 5, key)}
+    end
+  end
+
+  defp owned(term, nil, _extra), do: term
+  defp owned(term, {m, f}, extra), do: apply(m, f, [term | extra])
+
+  defp nothing_left(term, mapping, where) do
+    if Encoded.left(term, &count(&1, mapping)) == 0,
+      do: :ok,
+      else: {:opaque, Tuple.insert_at(where, 0, :left)}
+  end
+
+  # The rows the walk changed, as `{:sqlite, …}`, and those only the owner's function changed,
+  # as `{:owner, …}`; written under `:rewrite`.
+  defp written(db, update, seen, declared, cx) do
+    paths = for {_, _, term, walked, _} <- seen, walked !== term, do: 1
+    owners = for {_, _, term, walked, owned} <- seen, walked === term, owned !== term, do: 1
+
+    changed =
+      for {rowid, value, term, _, owned} <- seen,
+          owned !== term,
+          do: [Encoded.encode(declared.codec, owned, value), rowid]
+
+    result =
+      if cx.mode == :rewrite,
+        do: collect(changed, &query(db, update, &1)),
+        else: {:ok, []}
+
+    with {:ok, _} <- result do
+      {:ok,
+       Enum.reject(
+         [
+           {:sqlite, cx.path, declared.table, declared.column, length(paths)},
+           {:owner, cx.path, declared.table, declared.column, length(owners)}
+         ],
+         &(elem(&1, 4) == 0)
+       )}
+    end
+  end
+
+  defp text_column(db, path, table, column, mapping, mode) do
     {t, c} = {quote_name(table), quote_name(column)}
     olds = Enum.map(expand(mapping), &elem(&1, 0))
 

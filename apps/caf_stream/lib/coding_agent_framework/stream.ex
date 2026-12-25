@@ -80,6 +80,31 @@ defmodule CodingAgentFramework.Stream do
   @spec dir(String.t(), String.t()) :: String.t()
   def dir(home, session), do: Path.join([home, "streams", session])
 
+  @doc ~S"""
+  A delegate's event log under `home`, which `Stream` reads by byte offset.
+
+      iex> CodingAgentFramework.Stream.log("/h", "s1")
+      "/h/streams/s1/events.jsonl"
+  """
+  @spec log(String.t(), String.t()) :: String.t()
+  def log(home, session), do: Path.join(dir(home, session), "events.jsonl")
+
+  @doc """
+  Every delegate's event log there is under `home`. `Stream` keeps an offset into each and
+  nothing that tells it the bytes before it moved, so a home move keeps these files as they
+  are and journals them, never rewriting a path in them (F-815).
+  """
+  @spec logs(String.t()) :: [String.t()]
+  def logs(home) do
+    case File.ls(Path.join(home, "streams")) do
+      {:ok, names} ->
+        for name <- Enum.sort(names), path = log(home, name), File.regular?(path), do: path
+
+      {:error, _} ->
+        []
+    end
+  end
+
   @doc """
   Makes `session`'s directory and its next process's FIFO and starts following it: its dtach
   socket is `socket` in the holder, and `transcript` is its transcript's path, read only to
@@ -323,7 +348,7 @@ defmodule CodingAgentFramework.Stream do
   defp handle_request({:log, session, from}, _from, s) do
     with %{fold: fold} <- s.delegates[session] || {:refused, :not_followed},
          at = with({:last, n} <- from, do: max(fold.offset - n, 0)),
-         {:ok, bytes} <- tail(s, Path.join(dir(s.home, session), "events.jsonl"), at) do
+         {:ok, bytes} <- tail(s, log(s.home, session), at) do
       {:reply, {:ok, %{bytes: bytes, from: at}}, s}
     else
       other -> {:reply, other, s}
@@ -366,7 +391,7 @@ defmodule CodingAgentFramework.Stream do
   # `ends`, a caller's deadline (`read_session/3`), bounds each shell run of the read; nil, for
   # `Stream`'s own reads, leaves each its `timeout:`.
   defp read_one(s, session, d, ends \\ nil) do
-    log = Path.join(dir(s.home, session), "events.jsonl")
+    log = log(s.home, session)
 
     # The pid is checked before the log is read, so a delegate seen gone has written its last
     # whole line before this read.

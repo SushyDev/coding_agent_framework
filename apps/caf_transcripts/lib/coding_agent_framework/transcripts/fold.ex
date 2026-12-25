@@ -255,6 +255,31 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     }
   end
 
+  @doc ~S"""
+  The fold a home move leaves after it rewrote the fold's files (F-815, `HomeMove.tla`'s
+  `NoTrustedShift`): every offset it keeps, the main file's and each subagent file's, is taken
+  as rewritten by the next read, whatever the lengths of the old and new paths, and whether or
+  not the bytes before it held a path. Its seam becomes one NUL byte, which no transcript holds
+  (a transcript is JSON lines in UTF-8), so `take/2` answers `:rewritten` and the reader folds
+  the file again. A place that read nothing keeps no offset and is left as it is. Running it
+  twice gives the same fold.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> moved = Fold.moved(%{Fold.new() | offset: 3, seam: "{}\n"})
+      iex> {moved.offset, Fold.take(moved, "{}\n{}\n"), Fold.moved(moved) == moved}
+      {3, :rewritten, true}
+  """
+  @spec moved(t) :: t
+  def moved(fold) do
+    files = Map.new(fold.files, fn {agent, file} -> {agent, unseamed(file)} end)
+    %{unseamed(fold) | files: files}
+  end
+
+  defp unseamed(%{offset: offset} = place) when is_integer(offset) and offset > 0,
+    do: %{place | seam: <<0>>}
+
+  defp unseamed(place), do: place
+
   @doc "The byte a read starts at: the seam's first byte, before the offset."
   @spec read_from(t) :: non_neg_integer
   def read_from(fold), do: fold.offset - byte_size(fold.seam)
@@ -695,6 +720,25 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   rescue
     ArgumentError -> {:refused, :bad_place}
   end
+
+  @doc """
+  A stored place's term (`place_binary/1`'s) as a home move leaves it once it rewrote the
+  transcripts (F-815): a place that read some bytes gets the seam `<<0>>`, as `moved/1` gives a
+  fold, so its next chunk reads as rewritten and is folded again from its mark. The offset is
+  kept. Any other term is left as it is.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> place = Map.put(Fold.place("m"), :read, %{offset: 9, seam: "x"})
+      iex> {_, moved} = Fold.moved_place({Fold.place_version(), place})
+      iex> {moved.read, Fold.moved_place(:other)}
+      {%{offset: 9, seam: <<0>>}, :other}
+  """
+  @spec moved_place(term) :: term
+  def moved_place({version, %{read: %{offset: offset} = read} = place})
+      when is_integer(offset) and offset > 0,
+      do: {version, %{place | read: %{read | seam: <<0>>}}}
+
+  def moved_place(other), do: other
 
   @doc "The version of what a stored place holds: raised with any change of it."
   @spec place_version() :: pos_integer

@@ -2126,7 +2126,7 @@ defmodule CodingAgentFramework do
           host: host,
           instance: c.instance,
           notify: notify,
-          claims: Config.path(c, "claims.db")}
+          claims: Config.path(c, Places.claims_db())}
        end},
       # Its reads wait the config's `press_see`: the one place it is set. `Sessions` asks it its
       # press bound (F-245); a dialog's, a menu's and a limit's caller hold the same bound,
@@ -2671,7 +2671,7 @@ defmodule CodingAgentFramework do
            {
              Runs.Follow,
              # Where a stopped wrapper marks its run's cancel (F-879).
-             dir: Config.path(c, "parts/runs"),
+             dir: Config.path(c, Places.part(:runs)),
              jobs: pid.(:jobs),
              cancels: Runs.cancels(w.runs),
              tell: &tell_run(fn -> pid.(:mailbox) end, &1)
