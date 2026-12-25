@@ -4627,8 +4627,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     :sys.get_state(delegates)
   end
 
-  # The fix state of delegate `name` once its process is gone and its agent row free. Sessions
-  # settles the row on a stream cue, as the tree cues it; a read answers once that is handled.
   # From here each start is given a SessionStart hook, and its process runs none and ends its turn
   # logged out, as Claude Code 2.1.354 was recorded to with `--bare`.
   defp hooks_off(ctx) do
@@ -4655,6 +4653,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     if row.status == "ended", do: {:ok, row}, else: {:not_yet, row}
   end
 
+  # The fix state of delegate `name` once its process is gone and its agent row free. Sessions
+  # settles the row on a stream cue, as the tree cues it; a read answers once that is handled.
   defp freed(ctx, name) do
     Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
     Sessions.viewer_argv(ctx.sessions, name)

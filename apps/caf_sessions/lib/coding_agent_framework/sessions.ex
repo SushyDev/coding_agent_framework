@@ -4559,6 +4559,7 @@ defmodule CodingAgentFramework.Sessions do
   # What a headless start's first init should show (F-893), read from the files its argv names
   # before anything runs, since a file may change later. Only names are kept, never a value. A
   # file that does not read leaves nothing to expect; the start itself does not depend on it.
+  # `ClaudeCLI.headless/2` always writes `--settings` and its file, or refuses the launch.
   defp expects(%{stream: _, cli: %{argv: argv}}, mcp) do
     [_, settings | _] = Enum.drop_while(argv, &(&1 != "--settings"))
 
