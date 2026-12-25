@@ -35,6 +35,7 @@ defmodule CafSessions.MixProject do
       {:caf_transcripts, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_copies, in_umbrella: true, only: :test},
+      {:caf_link, in_umbrella: true, only: :test},
       {:caf_scheduler, in_umbrella: true, only: :test},
       {:caf_sampler, in_umbrella: true, only: :test},
       {:caf_screen, in_umbrella: true, only: :test},

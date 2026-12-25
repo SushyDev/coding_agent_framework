@@ -1,0 +1,427 @@
+defmodule CodingAgentFramework.Sessions.Node do
+  @moduledoc """
+  Carries out the instance's orders for the agents of a node, and tells the instance what became of
+  them (F-891; `model/tla/StartLink.tla` and `StreamLink.tla`). It runs on a node only.
+
+  `Sessions.Orders` says the next step for an agent and `Sessions.Facts` what is due to be told; this
+  process reads the rows, stores the step and makes the act. It reads at its start, at each cue of
+  `Sessions` and `Stream`, at `look/1` (an order came), and every `again_after:` ms while an order is
+  open, since a deadline that passes cues nobody.
+
+  **A mark is stored before its act.** An act runs only when the node's store says it was begun
+  (`node_acts`), so a node that starts again finds each act it may have made, and makes it again
+  under the same key. An outcome, the facts it makes due and what was told (`agents_told`) are one
+  commit, the one `write:` runs its function in (`CodingAgentFramework.Link.Node.write/2`). The plan
+  is made again inside that commit, so a write whose answer was lost tells nothing twice.
+
+  An act runs in a process of its own: one at a time for an agent, side by side for two. So this
+  process never waits for one. An `end` behind a start waits at most until the start's deadline, and
+  one `now` also for each message it takes back, `Stream.take_back/4`'s bound each.
+
+  An end that is `unknown` says that the agent's process may still run on this host.
+
+      {:ok, node} = Sessions.Node.start_link(db: path, host: "linux-1", store: id, commit: commit,
+        orders: fn -> Link.Node.orders(link, 0) end, write: &Link.Node.write(link, &1),
+        sessions: sessions, stream: stream, launch: launch, press: press)
+  """
+
+  use GenServer
+
+  require Logger
+
+  alias CodingAgentFramework.{Sessions, Store, Stream}
+  alias CodingAgentFramework.Sessions.{Facts, Orders, Table}
+
+  @again 5_000
+  @timeout 30_000
+  @boot "/proc/sys/kernel/random/boot_id"
+  @schema """
+  CREATE TABLE IF NOT EXISTS node_acts (n INTEGER PRIMARY KEY, state TEXT NOT NULL,
+    boot TEXT NOT NULL, deadline INTEGER);
+  CREATE TABLE IF NOT EXISTS agents_told (agent TEXT PRIMARY KEY, body TEXT NOT NULL);
+  """
+  @states %{"begun" => :begun, "handed" => :handed, "settled" => :settled}
+  @outcomes %{"done" => :done, "refused" => :refused, "unknown" => :unknown}
+
+  @doc """
+  Starts it. Options:
+
+  - `db:`, the node's store file, and `host:`, the host its rows name;
+  - `store:`, the id of that store, and `commit:`, the node's build;
+  - `orders:`, a function that answers `{:ok, orders}`, every order not gone yet, oldest first;
+  - `write:`, a function of a function of the store that answers facts, which runs it in one
+    transaction and answers `{:ok, numbers}` or why not;
+  - `sessions:`, `stream:`, and `press:`, the bound that `Sessions.stop/3` takes;
+  - `launch:`, a function of a start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
+    this host adds to it (`claude:`, `worktree:`, `env:` with the start's variables), or
+    `{:refused, reason}`. It waits for nothing;
+  - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
+    default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, read by
+    `boot/0` when it is not given. A host whose boot can't be told does not start.
+  """
+  @spec start_link(keyword) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc "What it reads, for `Cues`: `sessions:<host>` and `stream:<host>`."
+  @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
+  def reads, do: %{topics: ~w(sessions:* stream:*), cue: &cue/2}
+
+  @doc "Hands it a cue: the rows are read again. Answers `:ok` at once."
+  @spec cue(GenServer.server(), map) :: :ok
+  def cue(node, _cue), do: look(node)
+
+  @doc "Tells it that an order came. Answers `:ok` at once."
+  @spec look(GenServer.server()) :: :ok
+  def look(node), do: GenServer.cast(node, :look)
+
+  @doc """
+  The id of this boot of the host, from the kernel. Without it a row written before a loss of power
+  reads as one written since, so a host that gives none is refused.
+  """
+  @spec boot(String.t()) :: {:ok, String.t()} | {:refused, {:boot, term}}
+  def boot(path \\ @boot) do
+    case File.read(path) do
+      {:ok, text} -> {:ok, String.trim(text)}
+      {:error, reason} -> {:refused, {:boot, reason}}
+    end
+  end
+
+  @impl true
+  def init(opts) do
+    path = Keyword.fetch!(opts, :db)
+
+    with {:ok, boot} <- if(id = opts[:boot], do: {:ok, id}, else: boot()),
+         {:ok, _} <- Table.open(path),
+         {:ok, _} <- Stream.Table.open(path),
+         {:ok, db} <- Store.open(path, @schema) do
+      given = for key <- ~w(host store commit orders write sessions stream launch press)a, do: key
+      s = Map.new(given, &{&1, Keyword.fetch!(opts, &1)})
+
+      own = %{
+        db: db,
+        boot: boot,
+        timeout: Keyword.get(opts, :timeout, @timeout),
+        again: Keyword.get(opts, :again_after, @again),
+        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+        # The act that runs, by its monitor; and by agent the answer of one that no look read yet.
+        jobs: %{},
+        answers: %{},
+        # Whether a process of a refused start ran, by the start's key.
+        ran: %{},
+        timer: nil,
+        due: false
+      }
+
+      {:ok, s |> Map.merge(own) |> soon()}
+    else
+      {:refused, reason} -> {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_cast(:look, s), do: {:noreply, soon(s)}
+
+  @impl true
+  def handle_info(:look, s), do: {:noreply, look_all(%{s | due: false})}
+  def handle_info(:again, s), do: {:noreply, look_all(%{s | timer: nil})}
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, s) do
+    {{agent, n, job}, jobs} = Map.pop!(s.jobs, ref)
+
+    reply =
+      case reason do
+        {:answer, reply} -> reply
+        reason -> {:unknown, {:exit, reason}}
+      end
+
+    {:noreply, %{s | jobs: jobs} |> replied(agent, n, job, reply) |> soon()}
+  end
+
+  # Many cues that wait in the mailbox make one look.
+  defp soon(%{due: true} = s), do: s
+
+  defp soon(s) do
+    send(self(), :look)
+    %{s | due: true}
+  end
+
+  defp replied(s, _agent, _n, {:ran, key}, {:ok, ran?}), do: put_in(s.ran[key], ran?)
+  # A record that can't be read may be there: the reason then says that a process ran.
+  defp replied(s, _agent, _n, {:ran, key}, {:unknown, {:record, _}}), do: put_in(s.ran[key], true)
+  defp replied(s, agent, _n, {:ran, _key}, _reply), do: put_in(s.answers[agent], :later)
+  defp replied(s, agent, n, job, reply), do: put_in(s.answers[agent], {n, job, reply})
+
+  defp look_all(s) do
+    case s.orders.() do
+      {:ok, orders} ->
+        by_agent = Enum.group_by(orders, & &1.agent)
+        keys = for %{kind: "start"} = order <- orders, do: Orders.key(s.store, order)
+        s = %{s | ran: Map.take(s.ran, keys)}
+        busy = for {_, {agent, _, _}} <- s.jobs, do: agent
+        agents = Enum.uniq(Map.keys(by_agent) ++ telling(s)) -- busy
+        numbers = Enum.map(orders, & &1.n)
+
+        Enum.reduce(agents, s, fn agent, s ->
+          one(s, %{agent: agent, orders: by_agent[agent] || [], numbers: numbers, hold: false})
+        end)
+
+      no ->
+        not_yet(s, no)
+    end
+  rescue
+    e in Store.Busy -> not_yet(s, e)
+  end
+
+  # The agents that may have more to tell, though no order of theirs is left.
+  defp telling(s) do
+    told = Map.new(Store.query(s.db, "SELECT agent, body FROM agents_told", []), &List.to_tuple/1)
+
+    for %{start_order: key} = row when key != nil <- Table.rows(s.db, s.host),
+        body = JSON.decode!(told[row.name] || "{}"),
+        not (row.status in Table.free() and body["gone"] == key),
+        do: row.name
+  end
+
+  # Steps that need no act are stored one commit at a time until none is left. Then the act that
+  # is marked runs.
+  defp one(s, at) do
+    plan = plan(s.db, s, at)
+
+    if plan.writes? do
+      case s.write.(&store(&1, plan(&1, s, at), at)) do
+        {:ok, _numbers} -> one(answered(s, at), %{at | hold: at.hold or plan.hold})
+        no -> not_yet(s, no)
+      end
+    else
+      s = answered(s, at)
+      s = if plan.job, do: run(s, at.agent, plan), else: s
+      if plan.open?, do: again(s), else: s
+    end
+  end
+
+  defp answered(s, at), do: %{s | answers: Map.delete(s.answers, at.agent)}
+
+  defp not_yet(s, why) do
+    Logger.warning("sessions: the node's orders wait, again in #{s.again} ms: #{inspect(why)}")
+    again(s)
+  end
+
+  defp again(%{timer: nil} = s), do: %{s | timer: Process.send_after(self(), :again, s.again)}
+  defp again(s), do: s
+
+  # What the rows of an agent, its orders and the last act's answer come to: the facts, the acts
+  # that change, and the act to make next. It reads `db` alone, so it holds in a transaction too.
+  defp plan(db, s, at) do
+    row = Table.get(db, s.host, at.agent)
+    fold = row && row.session_id && Stream.Table.get(db, s.host, row.session_id)
+    acts = acts(db, at.orders)
+    told = told(db, at.agent)
+    key = row && row.start_order
+
+    view = %{
+      row: row,
+      fold: fold,
+      ran: Map.get(s.ran, key, false),
+      boot: s.boot,
+      now: s.clock.(),
+      commit: s.commit,
+      store: s.store
+    }
+
+    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, hold: at.hold}
+    p = p |> answer(s.answers[at.agent], at.orders, view) |> next(s, at.orders, view, key)
+    open? = Enum.any?(p.acts, fn {_, act} -> act.state != :settled end)
+    now = %{row: row, fold: fold, start: started(p.told, key), open?: open?}
+    # A run is told gone before the next start's mark: that start makes the row its own.
+    {facts, told_now} = Facts.due(p.told, now)
+
+    Map.merge(p, %{
+      told: told_now,
+      facts: p.facts ++ facts,
+      acts: Map.merge(p.acts, p.mark || %{}),
+      session: row && row.session_id,
+      changed: Map.reject(Map.merge(p.acts, p.mark || %{}), fn {n, act} -> acts[n] == act end),
+      told?: told_now != told,
+      writes?: p.mark != nil or p.acts != acts or told_now != told,
+      open?: Enum.any?(at.orders, &(get_in(p.acts, [&1.n, :state]) != :settled))
+    })
+  end
+
+  defp answer(p, nil, _orders, _view), do: p
+  defp answer(p, :later, _orders, _view), do: %{p | hold: true}
+
+  defp answer(p, {n, job, reply}, orders, view) do
+    order = Enum.find(orders, &(&1.n == n))
+    # Settled already when the write that settled it lost its own answer.
+    open? = order != nil and p.acts[n].state != :settled
+
+    case open? && Orders.answered(job, reply, p.acts[n], view) do
+      false -> p
+      :look -> p
+      # Asked again at once, it would answer the same.
+      :wait -> %{p | hold: true}
+      :handed -> put_in(p.acts[n].state, :handed)
+      {outcome, reason} -> settle(p, order, outcome, reason, view)
+    end
+  end
+
+  defp next(p, s, orders, view, key) do
+    if ask_ran?(s, orders, p.acts, view) do
+      %{p | job: unless(p.hold, do: {nil, {:ran, key}, nil})}
+    else
+      case Orders.next(orders, p.acts, view) do
+        :wait ->
+          p
+
+        {:settle, n, outcome, reason} ->
+          order = Enum.find(orders, &(&1.n == n))
+          p |> settle(order, outcome, reason, view) |> next(s, orders, view, key)
+
+        {:act, _n, _job} when p.hold ->
+          p
+
+        {:act, n, job} when is_map_key(p.acts, n) ->
+          %{p | job: {n, job, p.acts[n]}}
+
+        {:act, n, job} ->
+          # Unit 7: a look for an end that is stored behind this start goes here, in the
+          # transaction that begins it (`NoDoomedStart`).
+          case deadline(s, job, view.now) do
+            {:ok, deadline} ->
+              act = %{state: :begun, boot: s.boot, deadline: deadline}
+              %{p | mark: %{n => act}, job: {n, job, act}}
+
+            {:refused, reason} ->
+              order = Enum.find(orders, &(&1.n == n))
+              p |> settle(order, :refused, reason, view) |> next(s, orders, view, key)
+          end
+      end
+    end
+  end
+
+  # Only a refused start's reason says whether a process ran.
+  defp ask_ran?(s, orders, acts, %{row: %{status: "refused", start_order: key}}) do
+    not is_map_key(s.ran, key) and
+      Enum.any?(orders, fn order ->
+        order.kind == "start" and Orders.key(s.store, order) == key and
+          get_in(acts, [order.n, :state]) != :settled
+      end)
+  end
+
+  defp ask_ran?(_s, _orders, _acts, _view), do: false
+
+  # A start may be called again for `timeout:` ms after its mark, and the last call answers by the
+  # deadline. So an end behind it waits no longer than this.
+  defp deadline(s, {:start, start}, now) do
+    with {:ok, _account, launch} <- s.launch.(start),
+         do: {:ok, now + s.timeout + Sessions.start_wait(s.timeout, launch[:worktree])}
+  end
+
+  defp deadline(_s, _job, _now), do: {:ok, nil}
+
+  defp settle(p, order, outcome, reason, view) do
+    act = Map.merge(%{boot: view.boot, deadline: nil}, p.acts[order.n] || %{})
+    key = view.row && view.row.start_order
+
+    # The run's `gone` asks what became of its start, and the order may be gone by then.
+    told =
+      if order.kind == "start" and Orders.key(view.store, order) == key,
+        do: Map.put(p.told, "start", [key, Atom.to_string(outcome)]),
+        else: p.told
+
+    %{
+      p
+      | acts: Map.put(p.acts, order.n, Map.put(act, :state, :settled)),
+        facts: p.facts ++ [Facts.outcome(order, outcome, reason)],
+        told: told
+    }
+  end
+
+  defp started(told, key) do
+    case told["start"] do
+      [^key, outcome] -> @outcomes[outcome]
+      _ -> nil
+    end
+  end
+
+  defp acts(db, orders) do
+    numbers = Store.text(Enum.map(orders, & &1.n))
+    where = "n IN (SELECT value FROM json_each(?1))"
+
+    for act <- Store.select(db, "node_acts", [:n, :state, :boot, :deadline], where, [numbers]),
+        into: %{},
+        do: {act.n, %{state: @states[act.state], boot: act.boot, deadline: act.deadline}}
+  end
+
+  defp told(db, agent) do
+    case Store.query(db, "SELECT body FROM agents_told WHERE agent = ?1", [agent]) do
+      [[body]] -> JSON.decode!(body)
+      [] -> %{}
+    end
+  end
+
+  defp store(db, plan, at) do
+    # The instance applied the outcome of each order that is gone, and its number comes no more.
+    gone = "state = 'settled' AND n NOT IN (SELECT value FROM json_each(?1))"
+    Store.query(db, "DELETE FROM node_acts WHERE #{gone}", [Store.text(at.numbers)])
+
+    for {n, act} <- plan.changed do
+      row = [n: n, state: Atom.to_string(act.state), boot: act.boot, deadline: act.deadline]
+      Store.upsert(db, "node_acts", row)
+    end
+
+    if plan.told?,
+      do: Store.upsert(db, "agents_told", agent: at.agent, body: Store.text(plan.told))
+
+    plan.facts
+  end
+
+  defp run(s, agent, %{job: {n, job, act}, session: session}) do
+    {_pid, ref} = spawn_monitor(fn -> exit({:answer, make(s, agent, session, job, act)}) end)
+    put_in(s.jobs[ref], {agent, n, job})
+  end
+
+  defp make(s, agent, _session, {:start, start}, act) do
+    with {:ok, account, launch} <- s.launch.(start) do
+      # The last call that is taken still answers by the deadline.
+      by = act.deadline - Sessions.start_wait(s.timeout, launch[:worktree])
+      opts = [timeout: s.timeout, caller_deadline: by]
+      launch = order(start) ++ launch
+
+      if start.resume,
+        do: Sessions.resume(s.sessions, agent, account, start.resume, launch, opts),
+        else: Sessions.start(s.sessions, agent, account, launch, opts)
+    end
+  end
+
+  defp make(s, _agent, session, {:message, _, _} = line, _act),
+    do: Stream.write(s.stream, session, line)
+
+  defp make(s, _agent, session, {:take_back, uuid}, _act),
+    do: Stream.take_back(s.stream, session, uuid)
+
+  defp make(s, agent, _session, {:end, how}, _act) do
+    how = if how == :now, do: :now, else: :end
+    Sessions.stop(s.sessions, agent, press: s.press, for: how)
+  end
+
+  defp make(s, agent, _session, {:ran, _key}, _act), do: Sessions.ran(s.sessions, agent)
+
+  # What the instance decided of the start. Everything else of a launch is this host's.
+  defp order(start) do
+    maybe =
+      for {key, value} when value != nil <- [effort: start.effort, meta: start.meta],
+          do: {key, value}
+
+    [
+      role: :delegate,
+      kind: :delegate,
+      parent: start.parent,
+      model: start.model,
+      permission_mode: start.permission_mode,
+      size: start.viewer,
+      order: start.order,
+      first: start.first
+    ] ++ maybe
+  end
+end

@@ -22,10 +22,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
   - `fold`: the fold of the row's session in `Stream`, or nil;
   - `ran`: whether the record of a process is newer than the row;
   - `boot` and `now`: this boot's id and the wall-clock time;
-  - `commit` and `era`: the node's build, and the count of the link's numberings.
+  - `commit` and `store`: the node's build, and the id of its store.
 
       iex> alias CodingAgentFramework.Sessions.Orders
-      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", era: 1}
+      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", store: "5f"}
       iex> Orders.next([%{n: 1, kind: "end", fence: 1, body: %{"how" => "now"}}], %{}, view)
       {:settle, 1, :refused, :no_session}
   """
@@ -48,7 +48,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
           boot: String.t(),
           now: integer,
           commit: String.t(),
-          era: integer
+          store: String.t()
         }
   @type outcome :: :done | :refused | :unknown
   @type job ::
@@ -158,14 +158,14 @@ defmodule CodingAgentFramework.Sessions.Orders do
   defp variables?(_), do: false
 
   @doc """
-  The key a start carries onto its row: the era, the order's number and its fence. The numbers
-  begin again in a new era, so the number alone could name two orders.
+  The key a start carries onto its row: the id of the node's store, the order's number and its
+  fence. The numbers begin again with a new store, so the number alone could name two orders.
 
-      iex> CodingAgentFramework.Sessions.Orders.key(3, %{n: 17, fence: 2})
-      "3:17:2"
+      iex> CodingAgentFramework.Sessions.Orders.key("5f", %{n: 17, fence: 2})
+      "5f:17:2"
   """
-  @spec key(integer, map) :: String.t()
-  def key(era, %{n: n, fence: fence}), do: "#{era}:#{n}:#{fence}"
+  @spec key(String.t(), map) :: String.t()
+  def key(store, %{n: n, fence: fence}), do: "#{store}:#{n}:#{fence}"
 
   @doc """
   The fence of the run that a row holds, from its key: nil for a row that no order made.
@@ -228,7 +228,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
   defp step(order, act, passed, view) do
     case read(order) do
-      {:ok, {:start, start}} -> start(start, key(view.era, order), act, view)
+      {:ok, {:start, start}} -> start(start, key(view.store, order), act, view)
       {:ok, {:message, uuid, _} = job} -> message(job, uuid, order, act, passed, view)
       {:ok, {:end, _} = job} -> stop(job, view)
       # Nothing of it was begun: the body is read before each mark.
@@ -247,6 +247,10 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
       _ when act == nil and start.commit != view.commit ->
         {:refused, {:commit, view.commit}}
+
+      # The run before it ended, and its log is not read to the end: its last report comes first.
+      %{status: status} when act == nil and status in @free ->
+        if over?(view), do: {:act, {:start, Map.put(start, :order, key)}}, else: :wait
 
       # No call of it runs now, but a late one may still write its row.
       _ ->
@@ -373,7 +377,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
   only a later cue can: asked again at once, the same act would get the same answer.
 
       iex> alias CodingAgentFramework.Sessions.Orders
-      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", era: 1}
+      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", store: "5f"}
       iex> act = %{state: :begun, boot: "b", deadline: nil}
       iex> Orders.answered({:take_back, "u1"}, {:ok, :back}, act, view)
       {:refused, :no_process}
@@ -417,6 +421,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
   def answered({:take_back, _}, _other, _act, _view), do: :wait
 
   def answered({:end, _}, {:ok, :stopped}, _act, _view), do: {:done, nil}
+  # Its first write met a busy store, so it did nothing (`Sessions.stop/3`).
+  def answered({:end, _}, {:unknown, :store_busy}, _act, _view), do: :wait
   def answered({:end, _}, {:unknown, reason}, _act, _view), do: {:unknown, reason}
 
   def answered({:end, _}, {:refused, {:not_delegate, _} = reason}, _act, _view),
