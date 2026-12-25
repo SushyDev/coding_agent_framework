@@ -33,7 +33,6 @@ defmodule CafReal.MixProject do
       {:caf_mailbox, in_umbrella: true, only: :test},
       {:caf_mains, in_umbrella: true, only: :test},
       {:caf_sessions, in_umbrella: true, only: :test},
-      {:caf_shell, in_umbrella: true, only: :test},
       {:caf_acts, in_umbrella: true, only: :test},
       {:caf_stream, in_umbrella: true, only: :test},
       {:caf_screen, in_umbrella: true, only: :test},
