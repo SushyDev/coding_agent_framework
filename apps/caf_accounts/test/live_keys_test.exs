@@ -39,6 +39,12 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
     assert LiveKeys.decide(seen, held, %{}, 6) == {%{}, held}
   end
 
+  test "a store not made yet has no rows, and a read makes no file" do
+    db = Path.join(TestHost.test_dir(), "none-#{System.unique_integer([:positive])}.db")
+    assert LiveKeys.read(%{db: db, host: "ws", account: "work"}) == {:ok, %{}}
+    refute File.exists?(db)
+  end
+
   test "an earlier build's store reads as no rows, and gets the table with the first one" do
     db = Path.join(TestHost.test_dir(), "older-#{System.unique_integer([:positive])}.db")
     {:ok, old} = Store.open(db, "CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY);")

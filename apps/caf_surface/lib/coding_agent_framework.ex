@@ -3626,7 +3626,7 @@ defmodule CodingAgentFramework do
       settings: c.claude_settings,
       by_kind: c.claude_settings_by_kind,
       # F-895: the rows of the keys written into each account's own `settings.json`.
-      live: %{db: Config.path(c, Places.caf_db()), host: c.workstation}
+      live: %{db: home_db(c), host: c.workstation}
     }
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->
@@ -3636,6 +3636,10 @@ defmodule CodingAgentFramework do
       end
     end)
   end
+
+  # The home's own database: a node keeps all it stores in its one file (F-891).
+  defp home_db(%Config{role: :node} = c), do: Config.path(c, Places.node_db())
+  defp home_db(c), do: Config.path(c, Places.caf_db())
 
   # F-696: `unit_git`, with the tool home's git environment, each agent's row, its project's
   # trunk and remote, and F-689's checks for a removal. `Sessions` starts before `MCP`.

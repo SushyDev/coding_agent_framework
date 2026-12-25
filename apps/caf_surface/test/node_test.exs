@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.NodeTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
-  alias CodingAgentFramework.{Prompts, Tmux}
+  alias CodingAgentFramework.{Accounts.LiveKeys, Prompts, Tmux}
 
   # The order an instance started its parts in before the tree was split in two lists.
   @before_split ~w(home_keeper home
@@ -96,6 +96,23 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   defp refute_file(c, name), do: refute(File.exists?(Path.join(c.home, name)))
+
+  # F-895: its prepare runs before any part, so before `node.db` is made.
+  test "a node writes the live keys into its account and keeps their rows in its one file", ctx do
+    fields = Map.take(Map.from_struct(node_config(ctx.dir, "mac")), kept())
+    {:ok, c} = Config.new(Map.put(fields, :claude_settings, %{"idleCompaction" => false}))
+    at = %{db: Path.join(c.home, "node.db"), host: "mac", account: "work"}
+
+    for _ <- 1..2 do
+      start(c)
+      assert {:ok, %{"idleCompaction" => %{state: :written, rev: 1}}} = LiveKeys.read(at)
+      refute_file(c, "caf.db")
+      stop(c)
+    end
+
+    settings = Path.join(c.home, "accounts/work/claude/settings.json")
+    assert %{"idleCompaction" => false} = settings |> File.read!() |> JSON.decode!()
+  end
 
   test "an instance's parts start in the order they did before the split", ctx do
     assert order(start(instance_config(ctx.dir, Path.join(ctx.dir, "ws")))) == @before_split
