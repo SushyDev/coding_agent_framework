@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Holder, Sessions, StuckBackgrounds, Watch}
+  alias CodingAgentFramework.{Acts, Holder, Intake, Sessions, StuckBackgrounds, Watch}
   alias CodingAgentFramework.StuckBackgrounds.Groups
 
   doctest StuckBackgrounds
@@ -214,6 +214,71 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
     if File.dir?("/proc/self"),
       do: assert({:ok, []} = answer),
       else: assert(answer == {:unknown, :no_proc})
+  end
+
+  test "a group says what it is below, and whether it is the framework's waiter" do
+    start = "Sat Nov 21 09:00:00 2026"
+    waiter = "/bin/sh -c out=$(\"$1\" -s)#{String.duplicate(" x", 90)} caf-waiter /bin/curl"
+
+    # 9 is a command, 11 its runner's group two processes down, 20 the waiter, 21 one that names it.
+    stat =
+      for {pid, parent, group} <-
+            [
+              {7, 1, 7},
+              {9, 7, 9},
+              {10, 9, 9},
+              {11, 10, 11},
+              {20, 7, 20},
+              {21, 7, 21},
+              {30, 1, 30}
+            ],
+          do: "#{pid} (x) S #{parent} #{group} #{group} 0 -1 0 0 0 0 0 1 0 0 0 20 0 1 0 9 0\n"
+
+    args = %{
+      20 => waiter <> " http://127.0.0.1:4790/hooks/work/waiter",
+      21 => "grep caf-waiter f"
+    }
+
+    ps = for pid <- [7, 9, 10, 11, 20, 21, 30], do: "#{pid} #{start} #{args[pid] || "x"}\n"
+
+    assert {:ok, groups} = Groups.parse("#{stat}--\n#{ps}", %{pid: 7, start: start})
+
+    assert for(g <- groups, do: {g.pid, g.above, g.waiter}) ==
+             [{9, [], false}, {11, [10, 9], false}, {20, [], true}, {21, [], false}]
+
+    assert Enum.all?(groups, &(String.length(&1.command) <= 120))
+  end
+
+  # The hook's own command, run as Claude Code runs it: a shell in a group of its own. `curl` is a
+  # stand-in that waits. macOS has no /proc to read it from.
+  @tag :linux_proc
+  test "the framework's own waiter hook is read as the waiter", ctx do
+    dir = test_dir()
+    {secret, curl} = {Path.join(dir, "secret"), Path.join(dir, "curl")}
+    File.write!(secret, "abc123\n")
+    File.write!(curl, "#!#{program!(:sh)}\nexec #{program!(:sleep)} 60\n")
+    File.chmod!(curl, 0o755)
+    paths = %{sh: program!(:sh), curl: curl}
+    {:ok, %{"Stop" => [%{"hooks" => [hook]}]}} = Intake.waiter_hook(4790, "work", secret, paths)
+
+    run = [program!(:sh), "-c", ~s(set -m; "$0" -c "$1" & wait), program!(:sh), hook["command"]]
+    {:ok, _} = Holder.Process.hold(ctx.procs, "session", run)
+
+    {:ok, %{"session" => %{record: record}}} =
+      Holder.Process.read(ctx.procs, ["session"], wait: 5_000)
+
+    on_exit(fn -> Holder.Process.signal(ctx.procs, record, "KILL", group: true) end)
+
+    {:ok, group} =
+      await(fn ->
+        case Groups.read(ctx.procs, record) do
+          {:ok, [%{waiter: true} = group]} -> {:ok, group}
+          other -> other |> elem(1) |> then(&{:not_yet, &1})
+        end
+      end)
+
+    on_exit(fn -> Holder.Process.signal(ctx.procs, group, "KILL", group: true) end)
+    assert group.above == []
   end
 
   defp flush_reads do

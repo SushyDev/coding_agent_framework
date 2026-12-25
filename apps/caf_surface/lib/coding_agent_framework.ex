@@ -462,6 +462,11 @@ defmodule CodingAgentFramework do
     end
   end
 
+  defp commands(instance, agent) do
+    backgrounds = {:via, Elixir.Registry, {names(instance), :backgrounds}}
+    Backgrounds.running(backgrounds, agent, timeout: 5_000)
+  end
+
   @doc """
   The holder of processes the tree makes from `config` (`Holder.Process` over `<home>/d`): what
   reads an agent's process by its record (pid and start time), for a reader outside the tree,
@@ -2442,6 +2447,7 @@ defmodule CodingAgentFramework do
            {
              Mover,
              # F-690: the drain names the session's background commands and escalates once.
+             # By its name, read at each call: `Backgrounds` starts after the `Mover` (F-888).
              host: host,
              sessions: pid.(:sessions),
              sessions_db: db,
@@ -2455,6 +2461,7 @@ defmodule CodingAgentFramework do
              programs: &launchable(c, &1),
              facts: &refresh_facts(w, pid, &1, &2),
              groups: drain_groups(w),
+             commands: &commands(c.instance, &1),
              watch: pid.(:watch),
              press: press(c, w)
            }

@@ -11,7 +11,9 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
   sum of `utime`, `stime`, `cutime` and `cstime` of its members, in clock ticks. Each group
   also names its leader's command line, cut to 120 characters (`command`), and its start as
   wall-clock ms (`started_at`), so a move's drain can say what it waits on and for how long
-  (F-690).
+  (F-690). `above` has the pids between the leader and the delegate's process, so a group that a
+  command's own runner made can be told from a command. `waiter` is true for the framework's own
+  waiter hook (`Intake.waiter_hook/5`), which is no command of the session's (F-888).
 
   It is read in one shell on the host: every `/proc/<pid>/stat`, then `ps` of every process's
   start time. A host with no `/proc` (macOS) answers `{:unknown, :no_proc}`, so no command of
@@ -24,7 +26,7 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
       iex> ps = "  7 Sat Nov 21 09:00:00 2026 claude\\n  9 Sat Nov 21 09:01:00 2026 bash -c serve\\n"
       iex> Groups.parse(stat <> "--\\n" <> ps, %{pid: 7, start: "Sat Nov 21 09:00:00 2026"})
       {:ok, [%{pid: 9, start: "Sat Nov 21 09:01:00 2026", cpu: 4, command: "bash -c serve",
-        started_at: 1_795_251_660_000}]}
+        started_at: 1_795_251_660_000, above: [], waiter: false}]}
   """
 
   alias CodingAgentFramework.{Holder, Shell}
@@ -34,7 +36,9 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
           start: String.t(),
           cpu: non_neg_integer,
           command: String.t(),
-          started_at: integer | nil
+          started_at: integer | nil,
+          above: [pos_integer],
+          waiter: boolean
         }
 
   # A command line longer than this is cut, so a long one does not fill a reader's context.
@@ -90,23 +94,38 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
 
   defp groups(procs, by_pid, starts, pid, own) do
     leaders =
-      for p <- procs, p.pgrp == p.pid, p.pgrp != own, descends?(by_pid, p.pid, pid, 64), do: p
+      for p <- procs,
+          p.pgrp == p.pid,
+          p.pgrp != own,
+          above = above(by_pid, p.pid, pid, 64),
+          do: {p.pid, above}
 
-    for l <- Enum.sort_by(leaders, & &1.pid), is_map_key(starts, l.pid) do
-      cpu = procs |> Enum.filter(&(&1.pgrp == l.pid)) |> Enum.map(& &1.cpu) |> Enum.sum()
-      {start, command} = starts[l.pid]
-      %{pid: l.pid, start: start, cpu: cpu, command: command, started_at: started_at(start)}
+    for {leader, above} <- Enum.sort(leaders), is_map_key(starts, leader) do
+      cpu = procs |> Enum.filter(&(&1.pgrp == leader)) |> Enum.map(& &1.cpu) |> Enum.sum()
+      {start, command} = starts[leader]
+
+      %{
+        pid: leader,
+        start: start,
+        cpu: cpu,
+        command: String.slice(command, 0, @command),
+        started_at: started_at(start),
+        above: above,
+        # Its name, curl and the URL come after its whole script, so they are read before the cut.
+        waiter: command =~ ~r{ caf-waiter \S+ http://\S+/waiter\s*$}
+      }
     end
   end
 
-  # Up its parents to the delegate's process; a bounded walk, since a read is not atomic.
-  defp descends?(_by_pid, _p, _root, 0), do: false
+  # Its parents up to the delegate's process, nearest first, or nil when it is not below that one;
+  # a bounded walk, since a read is not atomic.
+  defp above(_by_pid, _p, _root, 0), do: nil
 
-  defp descends?(by_pid, p, root, n) do
+  defp above(by_pid, p, root, n) do
     case by_pid[p] do
-      %{ppid: ^root} -> true
-      %{ppid: parent} when parent > 1 -> descends?(by_pid, parent, root, n - 1)
-      _ -> false
+      %{ppid: ^root} -> []
+      %{ppid: up} when up > 1 -> (more = above(by_pid, up, root, n - 1)) && [up | more]
+      _ -> nil
     end
   end
 
@@ -170,8 +189,8 @@ defmodule CodingAgentFramework.StuckBackgrounds.Groups do
            true <- length(rest) >= 5,
            {pid, ""} <- Integer.parse(pid) do
         {start, args} = Enum.split(rest, 5)
-        command = args |> Enum.join(" ") |> String.slice(0, @command)
-        {:cont, {:ok, Map.put(acc, pid, {Holder.Process.normal(Enum.join(start, " ")), command})}}
+        start = Holder.Process.normal(Enum.join(start, " "))
+        {:cont, {:ok, Map.put(acc, pid, {start, Enum.join(args, " ")})}}
       else
         _ -> {:halt, :unreadable}
       end

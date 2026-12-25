@@ -892,6 +892,7 @@ defmodule CodingAgentFramework.MCP do
       name: "move",
       description:
         "Moves an agent to another account (to: its name, or the usable one with the most room): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account. " <>
+          "blockers in the answer is what holds the drain now: each background command with its task, which stop_background and TaskStop take, and its owner, the subagent that started it. " <>
           "cancel: true is the operator's: it ends a move still draining, refused, and the agent runs on where it is. " <>
           "Nothing is ever killed: look names what a drain waits on.",
       inputSchema: %{
