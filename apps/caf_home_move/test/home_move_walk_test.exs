@@ -83,6 +83,9 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
 
   setup do
     root = test_dir()
+    # A new file takes its folder's group on macOS, and the creator's primary group on Linux:
+    # the root in the user's primary group gives every file the group the owners walk expects.
+    File.chgrp!(root, elem(ids(), 1))
     old = Path.join(root, "o")
     File.mkdir_p!(old)
     %{root: root, old: old, mapping: [{old, Path.join(root, "n")}]}
