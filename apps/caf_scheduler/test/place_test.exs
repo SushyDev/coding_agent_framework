@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
   `PlaceCrash`). A caller that died keeps its place for an ask again by the same unit, and a
   kept place is a row, so a restart keeps it (F-607, shape `Requeue`). A kept place passes a full
   queue (F-765, shape `PlaceBound`). The clock is the test's, so
-  the grace passes when the test says; the waits are real timers of a few ms.
+  the grace passes when the test says; the waits are real timers, short but
+  sized to the load: one that passes before its request is queued is refused at once.
   """
   use ExUnit.Case, async: true
 
@@ -52,7 +53,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
   # "a1" asks under the key and its wait ends; "b" asked after it, with no key.
   defp ended_wait(ctx, s) do
     {:ok, _} = Scheduler.request(s, req("held"))
-    {:queued, _} = Scheduler.request(s, req("a1", place: "fix-1.run-42", wait: 30))
+    {:queued, _} = Scheduler.request(s, req("a1", place: "fix-1.run-42", wait: scaled(30)))
     later(ctx, 10)
     {:queued, _} = Scheduler.request(s, req("b"))
 
@@ -94,7 +95,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
 
     # The kept place, its wait ending too: its time was kept once, so it keeps no place.
     assert {:queued, %{position: 1}} =
-             Scheduler.request(s, req("a2", place: "fix-1.run-42", wait: 30))
+             Scheduler.request(s, req("a2", place: "fix-1.run-42", wait: scaled(30)))
 
     assert_receive {:lease, "a2", {:refused, {:caller_gone, _}}}
     assert {:queued, %{position: 2}} = Scheduler.request(s, req("a3", place: "fix-1.run-42"))
@@ -106,12 +107,12 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
 
     # a2 takes a1's place and keeps it again when its wait ends; a3 takes it a second time.
     assert {:queued, %{position: 1}} =
-             Scheduler.request(s, req("a2", place: "fix-1.run-42", wait: 30))
+             Scheduler.request(s, req("a2", place: "fix-1.run-42", wait: scaled(30)))
 
     assert_receive {:lease, "a2", {:refused, {:caller_gone, _, %{place: "fix-1.run-42"}}}}
 
     assert {:queued, %{position: 1}} =
-             Scheduler.request(s, req("a3", place: "fix-1.run-42", wait: 30))
+             Scheduler.request(s, req("a3", place: "fix-1.run-42", wait: scaled(30)))
 
     # Its time was kept twice, so its ended wait keeps none, and the next ask is new.
     assert_receive {:lease, "a3", {:refused, {:caller_gone, _}}}
@@ -136,7 +137,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
       id = "a#{n}"
 
       assert {:queued, %{position: 1, taken: taken}} =
-               Scheduler.request(s, req(id, place: "fix-1.run-42", wait: 30))
+               Scheduler.request(s, req(id, place: "fix-1.run-42", wait: scaled(30)))
 
       assert taken == if(n > 0, do: %{at: 1_000_000, kept: n})
       assert_receive {:lease, ^id, {:refused, {:caller_gone, _, place}}}
@@ -146,7 +147,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
 
     # The 24th ask again takes the place a 24th time, and its ended wait keeps none.
     assert {:queued, %{taken: %{kept: 24}}} =
-             Scheduler.request(s, req("a24", place: "fix-1.run-42", wait: 30))
+             Scheduler.request(s, req("a24", place: "fix-1.run-42", wait: scaled(30)))
 
     assert_receive {:lease, "a24", {:refused, {:caller_gone, _}}}
     assert {:queued, %{taken: nil}} = Scheduler.request(s, req("a25", place: "fix-1.run-42"))
@@ -276,7 +277,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
 
   test "a kept place's count is not reset by a stop", ctx do
     %{s: s, first: first, taken: taken} = through_stop(ctx, place_keeps: 1)
-    a2 = req("a2", place: "fix-1.run-42", first: first, taken: taken, wait: 30)
+    a2 = req("a2", place: "fix-1.run-42", first: first, taken: taken, wait: scaled(30))
 
     assert {:queued, %{position: 1}} = Scheduler.request(s, a2)
 
@@ -347,7 +348,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
   end
 
   test "a wait that ends at its class's deadline keeps its place too", ctx do
-    s = start(ctx, max_wait: 30)
+    s = start(ctx, max_wait: scaled(30))
     {:ok, _} = Scheduler.request(s, req("held"))
     {:queued, _} = Scheduler.request(s, req("a1", place: "fix-1.run-42"))
     later(ctx, 10)
@@ -357,7 +358,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
 
     assert until == at + 120_000
 
-    # Every heavy request waits 30 ms here, so the taken place shows in the answer itself.
+    # Every heavy request waits that short time here, so the taken place shows in the answer itself.
     assert {:queued, %{taken: %{at: 1_000_000, kept: 1}}} =
              Scheduler.request(s, req("a2", place: "fix-1.run-42"))
   end
