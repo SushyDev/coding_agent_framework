@@ -165,7 +165,9 @@ defmodule CodingAgentFramework.Config do
     under it;
   - `claude_settings`: the Claude Code settings every session the framework starts shares
     (F-433), written into each account's settings files (`Accounts.prepare/3`'s `:settings`),
-    so a main session and every delegate start with them. `claude_settings/0` gives the
+    so a main session and every delegate start with them. The keys of
+    `Accounts.LiveKeys.keys/0` that no kind names go into each account's own `settings.json`
+    instead, which running sessions read again (F-895). `claude_settings/0` gives the
     defaults; a key the config names replaces its default, and a key set to nil drops it,
     leaving Claude Code's own default. A session's own launch options still go over them. A
     key the framework writes itself, the ones `ClaudeCLI.Options` refuses an agent

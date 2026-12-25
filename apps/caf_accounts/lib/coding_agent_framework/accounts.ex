@@ -13,7 +13,8 @@ defmodule CodingAgentFramework.Accounts do
   keeps in `projects/`, `sessions/`, `todos/`, `logs/` and the like. The framework touches none
   of them but two keys of `.claude.json`, each under Claude Code's own lock: `trust/3` marks a
   worktree the framework made as trusted, and `side_panel_off/1` closes the diff side panel
-  (`diffSidebarOpen`). Otherwise it writes only its own files under
+  (`diffSidebarOpen`); and in `settings.json` the managed rules and the live keys, which
+  `prepare/3` writes. Otherwise it writes only its own files under
   `<config>/framework/`, which Claude Code reads because each launch names them
   (`CodingAgentFramework.ClaudeCLI`) and never writes:
 
@@ -55,7 +56,7 @@ defmodule CodingAgentFramework.Accounts do
       {:refused, {:unknown_account, "other"}}
   """
 
-  alias CodingAgentFramework.Accounts.Account
+  alias CodingAgentFramework.Accounts.{Account, LiveKeys, UserFile}
   alias CodingAgentFramework.{Intake, Programs}
   require Logger
 
@@ -146,12 +147,22 @@ defmodule CodingAgentFramework.Accounts do
   (`allowed_tools/0`, `skill_overrides/0`), its other entries kept, written the same way; one
   that already has them is not written, and one that cannot be read or written is skipped and
   logged (F-447). The account's own `settings.json` gets the rules of `managed_rules/1` it lacks;
-  a link there is skipped and logged. The embedding app prepares each account at its
+  a link there, or a file that is no JSON object, is left as it is and logged.
+
+  With `:live` (`%{db: path, host: host}`, the file and the host of `LiveKeys`' rows) that file
+  also gets the live keys of `:settings` (F-895), which running sessions then take up with no
+  restart. `:settings` still says the value: another one there is set back, up to
+  `LiveKeys.decide/4`'s bound. A live key leaves the launch files only once it was seen in
+  `settings.json`, and is in them while that file is a link, is no JSON object or keeps
+  changing (`UserFile.update/3`), which is logged with the account and the keys. Without
+  `:live` every key stays in the launch files.
+
+  The embedding app prepares each account at its
   tree's start, before any part runs, so no launch of the tree reads a file being written.
 
   Returns `{:ok, account}` (see `ready/2`), or `{:refused, reason}` for an unknown account,
-  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), an account `settings.json`
-  that is not a JSON object (`{:not_settings, path}`), or `{:unknown, {path, reason}}` when a write fails.
+  data that is not JSON, a `:by_kind` out of shape (`{:bad, :by_kind}`) or rows' file that stays
+  busy (`{:sqlite, reason}`), or `{:unknown, {path, reason}}` when a write fails.
   """
   @spec prepare(t, String.t(), map) :: {:ok, Account.t()} | {:refused, term} | {:unknown, term}
   def prepare(%__MODULE__{} = accounts, name, data) when is_map(data) do
@@ -163,29 +174,101 @@ defmodule CodingAgentFramework.Accounts do
          account = Account.at(name, dir),
          {:ok, line} <- status_line(accounts, name, dir, Map.get(data, :programs)),
          own = if(hooks, do: Map.put(line.settings, "hooks", hooks), else: line.settings),
-         {:ok, files} <-
-           encode(account, settings, kinds, own, Map.get(data, :mcp_servers, %{})),
+         # The launch files without the live keys `out`, which `settings.json` holds.
+         files = fn out ->
+           shared = Map.drop(settings, out)
+           encode(account, shared, kinds, own, Map.get(data, :mcp_servers, %{}))
+         end,
+         live = live(name, data, settings, kinds),
+         {:ok, out} <- out(account, live),
+         {:ok, texts} <- files.(out),
          :ok <- mkdir(Path.join(dir, "framework")),
          :ok <- Enum.reduce_while(line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
-         :ok <- write_all(line.files ++ files),
+         :ok <- write_all(line.files ++ texts),
          :ok <- refresh_overlays(dir),
-         :ok <- user_rules(dir, settings) do
+         {:ok, now_out} <- user_settings(dir, settings, live, out),
+         :ok <- if(now_out == out, do: :ok, else: rewrite(files.(now_out))) do
       {:ok, account}
     end
   end
 
-  # F-447: Claude Code 2.1.322 watches the account's own `settings.json` (its user settings) and
-  # never the `--settings` file, so this is the one file a running session reads again. The
-  # managed rules (`managed_rules/1`) missing from it are added; every other key and rule stays,
-  # and none is ever removed, so a rule a person added stays. The file keeps its mode. A link is
-  # never replaced by a file: it is skipped, and logged.
-  defp user_rules(dir, shared) do
-    path = Path.join(dir, "settings.json")
+  defp rewrite({:ok, texts}), do: write_all(texts)
+  defp rewrite(failed), do: failed
 
-    with {:ok, managed} <- managed_rules(shared),
-         :ok <- not_linked(path),
-         {:ok, settings, mode} <- read_user(path),
-         {:ok, permissions} <- user_permissions(settings, path) do
+  # F-895: the live keys declared for the account's own `settings.json`, and where the rows of
+  # the written ones are. With no such place no key moves: nothing would say whose it is.
+  defp live(name, data, settings, kinds) do
+    case data[:live] do
+      nil ->
+        %{name: name, at: nil, declared: %{}, file: []}
+
+      %{db: db, host: host} = given ->
+        %{
+          name: name,
+          at: %{db: db, host: host, account: name},
+          declared: LiveKeys.declared(settings, kinds),
+          # `read:` is `UserFile.update/3`'s, which a test gives to change the file in between.
+          file: given |> Map.take([:read]) |> Map.to_list()
+        }
+    end
+  end
+
+  # The keys the first write of the launch files leaves out: in force by their rows, and not in
+  # the launch file of the last start. Any other declared key is in it until `settings.json`
+  # is known to hold it.
+  defp out(_account, %{at: nil}), do: {:ok, []}
+
+  defp out(account, live) do
+    with {:ok, rows} <- LiveKeys.read(live.at) do
+      had =
+        with {:ok, text} <- File.read(account.settings.parent),
+             {:ok, %{} = old} <- JSON.decode(text),
+             do: Map.keys(old),
+             else: (_ -> [])
+
+      {:ok, in_force(rows, live, [:writing, :written, :contested]) -- had}
+    end
+  end
+
+  defp in_force(rows, live, states) do
+    for key <- Map.keys(live.declared), row = rows[key], row.state in states, do: key
+  end
+
+  # F-447, F-895: Claude Code watches the account's own `settings.json` (its user settings) and
+  # never the `--settings` file, so this is the one file a running session reads again. The
+  # managed rules (`managed_rules/1`) missing from it are added, and none is ever removed, so a
+  # rule a person added stays; the live keys are written by their rows. Every other key stays.
+  #
+  # Answers the live keys the launch files leave out. A link, a busy file and one that is no JSON
+  # object stop no start and are left as they are: the launch files carry the rules and the keys
+  # this file lacks until the next start, and the log names those keys, never a value.
+  defp user_settings(dir, shared, live, out) do
+    with {:ok, managed} <- managed_rules(shared) do
+      path = Path.join(dir, "settings.json")
+
+      case UserFile.update(path, &user_change(&1, path, managed, live), live.file) do
+        {:ok, _} -> settle(live, out)
+        {:skip, reason} -> not_written(reason, live, {:ok, []})
+        {:refused, {:not_settings, _} = reason} -> not_written(reason, live, {:ok, []})
+        {:unknown, :file_busy} -> not_written({:file_busy, path}, live, known(live, out))
+        failed -> failed
+      end
+    end
+  end
+
+  defp not_written(reason, live, answer) do
+    with {:ok, out} <- answer do
+      stay = Map.keys(live.declared) -- out
+      keys = if stay == [], do: "no live key", else: Enum.join(stay, ", ")
+      why = "#{live.name}: #{inspect(reason)} skipped"
+      Logger.warning("caf accounts: #{why}, the launch files keep: #{keys}")
+      answer
+    end
+  end
+
+  defp user_change(settings, path, managed, live) do
+    with {:ok, permissions} <- user_permissions(settings, path),
+         {:ok, settings} <- live_change(settings, live) do
       # An empty managed list adds no key: a new file holds only the entries.
       added =
         for {key, rules} <- managed, rules != [], into: %{} do
@@ -195,25 +278,40 @@ defmodule CodingAgentFramework.Accounts do
 
       merged = Map.merge(permissions, added)
 
-      if merged == permissions,
-        do: :ok,
-        else: write_user(path, Map.put(settings, "permissions", merged), mode)
-    else
-      {:skip, reason} ->
-        Logger.warning("caf accounts: #{inspect(reason)} skipped")
-        :ok
-
-      failed ->
-        failed
+      {:ok,
+       if(merged == permissions, do: settings, else: Map.put(settings, "permissions", merged))}
     end
   end
 
-  defp not_linked(path) do
-    case File.lstat(path) do
-      {:ok, %{type: :symlink}} -> {:skip, {:symlink, path}}
-      _ -> :ok
+  # The rows are stored before the file is written, so a crash leaves no key of ours unknown.
+  defp live_change(settings, %{at: nil}), do: {:ok, settings}
+
+  defp live_change(settings, live) do
+    with {:ok, rows} <- LiveKeys.read(live.at),
+         {new, settings} = LiveKeys.decide(rows, settings, live.declared, now()),
+         :ok <- LiveKeys.store(live.at, rows, new),
+         do: {:ok, settings}
+  end
+
+  defp settle(%{at: nil}, _out), do: {:ok, []}
+
+  defp settle(live, out) do
+    with {:ok, rows} <- LiveKeys.read(live.at),
+         :ok <- LiveKeys.store(live.at, rows, LiveKeys.settled(rows, now())),
+         do: known(live, out)
+  end
+
+  # The keys seen in `settings.json`, and the contested ones the launch files did not have.
+  defp known(%{at: nil}, _out), do: {:ok, []}
+
+  defp known(live, out) do
+    with {:ok, rows} <- LiveKeys.read(live.at) do
+      contested = Enum.filter(in_force(rows, live, [:contested]), &(&1 in out))
+      {:ok, Enum.sort(in_force(rows, live, [:written]) ++ contested)}
     end
   end
+
+  defp now, do: System.os_time(:millisecond)
 
   @doc """
   The rules every account's own `settings.json` carries (F-447): the framework's
@@ -246,49 +344,6 @@ defmodule CodingAgentFramework.Accounts do
 
       _ ->
         {:refused, {:not_settings, path}}
-    end
-  end
-
-  defp read_user(path) do
-    with {:ok, text} <- read_or_new(path),
-         {:ok, settings} <- text |> JSON.decode() |> settings_object(path),
-         {:ok, mode} <- mode_of(path) do
-      {:ok, settings, mode}
-    end
-  end
-
-  defp read_or_new(path) do
-    case File.read(path) do
-      {:ok, text} -> {:ok, text}
-      {:error, :enoent} -> {:ok, "{}"}
-      {:error, reason} -> {:unknown, {path, reason}}
-    end
-  end
-
-  # Claude Code writes its settings with mode 0600; a new file is made so too.
-  defp mode_of(path) do
-    case File.lstat(path) do
-      {:ok, %{mode: mode}} -> {:ok, Bitwise.band(mode, 0o7777)}
-      {:error, :enoent} -> {:ok, 0o600}
-      {:error, reason} -> {:unknown, {path, reason}}
-    end
-  end
-
-  defp write_user(path, settings, mode) do
-    tmp = path <> ".framework.tmp"
-    _ = File.rm(tmp)
-
-    # Made 0600 while empty, so the rules are never readable by others, even for a moment.
-    with :ok <- File.write(tmp, ""),
-         :ok <- File.chmod(tmp, 0o600),
-         :ok <- File.write(tmp, JSON.encode!(settings)),
-         :ok <- File.chmod(tmp, mode),
-         :ok <- File.rename(tmp, path) do
-      :ok
-    else
-      {:error, reason} ->
-        _ = File.rm(tmp)
-        {:unknown, {path, reason}}
     end
   end
 
@@ -393,7 +448,8 @@ defmodule CodingAgentFramework.Accounts do
   Rebuilds agent `name`'s own settings file, written by an earlier start, as `overlay/5` would
   build it now from the same arguments, and keeps what only the old file has (F-447). A key
   the new build gives replaces the old one, and `hooks` is the new build's alone, since an old
-  hook names an old port, secret or path; the `permissions` rule lists keep the old file's
+  hook names an old port, secret or path, and so is a live key (`LiveKeys.keys/0`), which may have
+  moved to the account's `settings.json`; the `permissions` rule lists keep the old file's
   entries after the new ones, and `skillOverrides` keep the old file's other entries. The file is written
   whole to a temporary name and renamed, and only when it changes. Answers `{:ok, path}`,
   `{:ok, :absent}` when the agent has no file (nothing is written), or `overlay/5`'s
@@ -410,8 +466,10 @@ defmodule CodingAgentFramework.Accounts do
          path = Path.join([account.config_dir, "framework", "agents", name <> ".settings.json"]),
          {:ok, old} <- read_overlay(path),
          {:ok, fresh} <- build(account, role, settings, defaults) do
-      # The hooks are the launch's own, whole: an old hook names an old port, secret or path.
-      kept = if old, do: old |> Map.delete("hooks") |> Map.merge(fresh, &keep/3), else: nil
+      # The hooks are the launch's own, whole: an old hook names an old port, secret or path. A
+      # live key only the old file has would win over `settings.json` for ever (F-895).
+      dropped = ["hooks" | LiveKeys.keys()]
+      kept = if old, do: old |> Map.drop(dropped) |> Map.merge(fresh, &keep/3), else: nil
 
       cond do
         old == nil -> {:ok, :absent}

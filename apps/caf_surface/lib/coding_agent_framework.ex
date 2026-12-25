@@ -3482,7 +3482,9 @@ defmodule CodingAgentFramework do
       programs: programs,
       intake: intake,
       settings: c.claude_settings,
-      by_kind: c.claude_settings_by_kind
+      by_kind: c.claude_settings_by_kind,
+      # F-895: the rows of the keys written into each account's own `settings.json`.
+      live: %{db: Config.path(c, Places.caf_db()), host: c.workstation}
     }
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->

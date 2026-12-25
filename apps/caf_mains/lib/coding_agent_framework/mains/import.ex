@@ -17,9 +17,11 @@ defmodule CodingAgentFramework.Mains.Import do
   - that directory's memory, `projects/<encoded old cwd>/memory/`, into the home's one memory
     folder of the checkout (`Sessions.Memory.dir/2`, F-155), file by file;
   - the person's settings: `settings.json`, `CLAUDE.md`, `agents/`, `commands/` and `skills/`,
-    each only when the account has none of its own. A `settings.json` holding only the
-    permission rules a prepare wrote is not the account's own: the copy replaces it and keeps
-    those rules. A setting of a copied `settings.json` that
+    each only when the account has none of its own. A `settings.json` holding only what a
+    prepare wrote, permission rules and the live keys its rows name (`Accounts.LiveKeys`), is
+    not the account's own: the copy replaces it and keeps those rules and keys. What the
+    person's file held of such a key goes into the key's row first, so the framework gives it
+    back when the app no longer declares the key (F-895). A setting of a copied `settings.json` that
     names an absolute path this host lacks (a hook's command, an additional directory) is kept
     as it is, never rewritten, and named in the report with its key (`missing_paths/2`, F-177).
 
@@ -29,8 +31,8 @@ defmodule CodingAgentFramework.Mains.Import do
   **Where the checkout is**: the `checkouts` row of the mapped project (`Mains.Table`), which
   `Mains` writes from its first start on, in the app's tables: `--db`, by default the home's
   `caf.db`, the name the app's surface gives them (F-177). So the app starts once on the new
-  host, which makes the checkouts, before an import. The file is read and never written:
-  `Sessions` and `Mains` are its writers.
+  host, which makes the checkouts, before an import. The import writes nothing in that file but
+  the `before` of a live key's row: `Sessions` and `Mains` write the rest.
 
   **Refused** with nothing copied: while any agent row of the account may hold a process
   (`Sessions.Agents.free?/1`, `{:running, names}`), and while a Claude Code the person runs by
@@ -40,7 +42,8 @@ defmodule CodingAgentFramework.Mains.Import do
   one `ps` lists whose start time is not known; since Claude Code rewrites what it keeps from
   memory; for a
   conversation whose files are already in the account and differ, or memory files that differ
-  (`{:conflicts, paths}`); for a name given twice, or to a session not found under a mapped
+  (`{:conflicts, paths}`); when the tables stay busy as a live key's row is to be written
+  (`{:rows_not_written, path, :busy}`); for a name given twice, or to a session not found under a mapped
   cwd. Each file is copied whole under a temporary name and renamed.
 
   **The manifest.** Each conversation copied is recorded in
@@ -65,6 +68,7 @@ defmodule CodingAgentFramework.Mains.Import do
   """
 
   alias CodingAgentFramework.{Accounts, Host, Programs, Registry, Transcripts}
+  alias CodingAgentFramework.Accounts.{LiveKeys, UserFile}
   alias CodingAgentFramework.Mains.Table
   alias CodingAgentFramework.Sessions.{Agents, Memory, Worktree}
   alias CodingAgentFramework.Store.Places
@@ -187,7 +191,7 @@ defmodule CodingAgentFramework.Mains.Import do
          :ok <- by_hand(programs, [config, source]),
          {:ok, plan} <- plan(o, config, paths),
          :ok <- conflicts(plan) do
-      act(plan)
+      act(plan, %{db: path, host: host, account: account})
     end
   end
 
@@ -452,8 +456,8 @@ defmodule CodingAgentFramework.Mains.Import do
   defp leaves(text, at) when is_binary(text), do: [{at, text}]
   defp leaves(_other, _at), do: []
 
-  defp act(plan) do
-    with {:ok, settings} <- each(plan.settings, &setting/1),
+  defp act(plan, rows) do
+    with {:ok, settings} <- each(plan.settings, &setting(&1, rows)),
          {:ok, memory} <- each(plan.memory, &memory_file/1),
          {:ok, sessions} <- each(plan.sessions, &session/1) do
       copied = Enum.count(memory, &(&1 == :copied))
@@ -474,66 +478,95 @@ defmodule CodingAgentFramework.Mains.Import do
     end)
   end
 
-  defp setting({name, from, to}) do
-    case {exists?(to), rules_only(name, to)} do
-      {true, {:ok, rules}} ->
-        with :ok <- copy_with_rules(from, to, rules),
-             do: {:ok, ["settings: #{name} copied, the framework's rules kept" | named_paths(to)]}
-
-      {true, :no} ->
-        {:ok, "settings: #{name} kept: the account has its own"}
-
-      {false, _} ->
+  defp setting({name, from, to}, rows) do
+    cond do
+      not exists?(to) ->
         with :ok <- copy_whole(from, to),
              do: {:ok, ["settings: #{name} copied" | named_paths(to)]}
+
+      name == "settings.json" ->
+        user_settings(from, to, rows)
+
+      true ->
+        kept(name)
+    end
+  end
+
+  defp kept(name), do: {:ok, "settings: #{name} kept: the account has its own"}
+
+  # A prepare makes an account's `settings.json` holding only permission rules (F-447) and live
+  # keys (F-895). Such a file is not the person's own, so theirs replaces it, with ours added.
+  defp user_settings(from, to, at) do
+    with {:ok, rows} <- LiveKeys.read(at) do
+      source = source(from)
+
+      # The rows first, so an import cut before the file runs again to the same end.
+      change = fn ours ->
+        with true <- framework_made?(ours, rows, source) or :kept,
+             {:ok, theirs} <- source,
+             :ok <- LiveKeys.imported(at, Map.take(theirs, Map.keys(rows))) do
+          {rules, keys} = Map.pop(ours, "permissions")
+          {:ok, theirs |> with_rules(rules) |> Map.merge(keys)}
+        end
+      end
+
+      case UserFile.update(to, change, tmp: ".importing") do
+        {:ok, _} ->
+          line = "settings: settings.json copied, the framework's rules and keys kept"
+          {:ok, [line | named_paths(to)]}
+
+        kept when kept == :kept or kept == {:refused, {:not_settings, to}} ->
+          kept("settings.json")
+
+        {:skip, _link} ->
+          kept("settings.json")
+
+        {:refused, {:sqlite, why}} ->
+          {:refused, {:rows_not_written, at.db, why}}
+
+        failed ->
+          failed
+      end
+    end
+  end
+
+  defp source(from) do
+    with {:ok, text} <- File.read(from) |> named(from),
+         {:ok, %{} = theirs} <- JSON.decode(text),
+         %{} <- Map.get(theirs, "permissions", %{}) do
+      {:ok, theirs}
+    else
+      {:unknown, _} = failed -> failed
+      _ -> {:refused, {:not_settings, from}}
     end
   end
 
   @rule_lists ~w(allow deny ask)
 
-  # A prepare makes an account's `settings.json` holding only permission rules (F-447). Such a
-  # file is not the person's own, so their copied file replaces it, its rules added.
-  defp rules_only("settings.json", to) do
-    with {:ok, text} <- File.read(to),
-         {:ok, %{"permissions" => %{} = permissions} = settings} <- JSON.decode(text),
-         [] <- Map.keys(settings) -- ["permissions"],
-         [] <- Map.keys(permissions) -- @rule_lists do
-      {:ok, permissions}
-    else
-      _ -> :no
-    end
+  # Whether a prepare alone wrote the account's file: permission rules, and keys whose row says
+  # that the framework put them there where nothing was. A row that already has the person's
+  # value is an import's that was cut before its file was written.
+  defp framework_made?(%{"permissions" => %{} = permissions} = settings, rows, source) do
+    theirs = with({:ok, theirs} <- source, do: theirs, else: (_ -> %{}))
+
+    Map.keys(permissions) -- @rule_lists == [] and
+      Enum.all?(Map.delete(settings, "permissions"), fn {key, value} ->
+        match?(%{state: :written, value: ^value}, rows[key]) and
+          rows[key].before in [:error, Map.fetch(theirs, key)]
+      end)
   end
 
-  defp rules_only(_name, _to), do: :no
+  defp framework_made?(_settings, _rows, _source), do: false
 
-  defp copy_with_rules(from, to, rules) do
-    with {:ok, text} <- File.read(from) |> named(from),
-         {:ok, %{} = settings} <- JSON.decode(text),
-         %{} = have <- Map.get(settings, "permissions", %{}) do
-      merged =
-        Enum.reduce(rules, have, fn {key, list}, acc ->
-          Map.update(acc, key, list, &(List.wrap(&1) ++ (list -- List.wrap(&1))))
-        end)
+  defp with_rules(theirs, rules) do
+    have = Map.get(theirs, "permissions", %{})
 
-      tmp = to <> ".importing"
-      _ = File.rm_rf(tmp)
-      text = JSON.encode!(Map.put(settings, "permissions", merged))
+    merged =
+      Enum.reduce(rules, have, fn {key, list}, acc ->
+        Map.update(acc, key, list, &(List.wrap(&1) ++ (list -- List.wrap(&1))))
+      end)
 
-      # Made 0600 while empty, so the person's settings are never readable by others.
-      with :ok <- File.write(tmp, "") |> named(tmp),
-           :ok <- File.chmod(tmp, 0o600) |> named(tmp),
-           :ok <- File.write(tmp, text) |> named(tmp),
-           :ok <- File.rename(tmp, to) |> named(to) do
-        :ok
-      else
-        failed ->
-          _ = File.rm_rf(tmp)
-          failed
-      end
-    else
-      {:unknown, _} = failed -> failed
-      _ -> {:refused, {:not_settings, from}}
-    end
+    Map.put(theirs, "permissions", merged)
   end
 
   # The copied settings' paths this host lacks, kept as they are, for a person to see to
