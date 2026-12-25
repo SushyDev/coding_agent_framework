@@ -40,6 +40,22 @@ defmodule CodingAgentFramework.Intake.Secrets do
       when is_binary(current) and is_binary(previous),
       do: %__MODULE__{current: fn -> current end, previous: fn -> previous end, until: until}
 
+  @doc """
+  Whether the secret was replaced: `false` when both are one secret, as in a replacement that
+  stopped before its new secret was made, and `:unknown` with no previous one here, as in a
+  start after the end, which does not read it.
+
+      iex> alias CodingAgentFramework.Intake.Secrets
+      iex> until = ~U[2027-01-02 00:00:00Z]
+      iex> for old <- ["old", "new"], do: Secrets.replaced(Secrets.new("new", old, until))
+      [true, false]
+      iex> Secrets.replaced(Secrets.new("new"))
+      :unknown
+  """
+  @spec replaced(t) :: boolean | :unknown
+  def replaced(%__MODULE__{previous: nil}), do: :unknown
+  def replaced(%__MODULE__{} = s), do: not same?(s.previous.(), s.current)
+
   @doc "The current secret itself, for what writes it into the hooks' settings."
   @spec current(t) :: String.t()
   def current(%__MODULE__{} = s), do: s.current.()

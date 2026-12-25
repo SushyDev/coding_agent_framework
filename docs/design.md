@@ -2155,8 +2155,11 @@ it makes the `start_id` of `Acts` once per start, and reads the hook secret, kep
 (`Intake.secret/1`: made at the first start, readable only by its user, changed only by a
 person, F-146's new-2, built in F-147), so a session held across a restart keeps its hooks.
 A replaced secret is accepted beside the current one until the end `previous_secret` declares,
-judged at each post (`Intake.Secrets`, `HookSecret.tla`, F-878). It
-routes no cue by hand:
+judged at each post (`Intake.Secrets`, `HookSecret.tla`, F-878). `replace_secret/1` makes the
+new one while no tree runs, and its doc gives the whole order. Until the field is dropped,
+`previous_secret/1` says which secret each session posted last since the start, from `Intake`'s
+memory (`Intake.SecretPosts`), and counts the posts refused for their secret by account
+(`Intake.RefusedPosts`). It routes no cue by hand:
 each part declares the topics it reads, `Cues` routes them, and `Jobs` and `Services` cue like
 every other part, so no ticker sends a made-up topic (R11). It opens no part's table: the tree,
 an agent's worktree and the agent a hook names are `Sessions`' functions (R9). What it still

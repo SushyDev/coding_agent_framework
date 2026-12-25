@@ -74,7 +74,7 @@ defmodule CodingAgentFramework do
   first start), and writes each account's files with that secret, before any part starts. A
   session held across a restart keeps its hooks: its settings name the same secret. After the
   secret was replaced, the config's `previous_secret` keeps the old one accepted until its end
-  (`Intake.secrets/3`, F-878).
+  (`Intake.secrets/3`, F-878); `replace_secret/1` gives the steps.
 
   **The config's keys** (F-188). The tree reads nothing but the config: each part's own
   options in its `parts` go over the tree's wiring (`Config.options/3`), the holder's too; a
@@ -302,9 +302,142 @@ defmodule CodingAgentFramework do
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret_check: check}
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
       w = Map.merge(w, %{mains_allowance: mains_allowance, pane_agents: pane_agents})
+      w = Map.put(w, :previous, previous(c, secrets, agents))
       {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs})}
     end
   end
+
+  # What `Intake` and the hooks' plug keep while a previous secret is declared (F-878), or nil.
+  defp previous(%Config{previous_secret: nil}, _secrets, _agents), do: nil
+
+  defp previous(c, secrets, agents) do
+    live = fn -> for a <- Sessions.Agents.not_free(agents), do: {a.account, a.session_id} end
+
+    %{
+      until: c.previous_secret.until,
+      replaced: Intake.Secrets.replaced(secrets),
+      live: live,
+      refused: Intake.RefusedPosts.new(c.accounts)
+    }
+  end
+
+  @doc """
+  Replaces the hooks' secret of the home `config` names with a new one, while no tree runs on
+  it (F-878, `model/tla/HookSecret.tla`). It is step 4 of these, which keep every running
+  session's hooks accepted:
+
+  1. **Keep the old secret.** `Intake.keep_previous(config.secret_file, file)` gives it a second
+     name, `file`. The tree runs on. Interrupts nothing.
+  2. **Declare it.** Set `previous_secret: %{file: file, until: time}` in the app's config.
+     `until` is a UTC time that leaves room to restart every session. Interrupts nothing.
+  3. **Stop the tree.** Sessions run on, but nothing answers their hooks until step 5: the
+     stop passes held requests, and a hook posted meanwhile fails, which Claude Code lets
+     pass. No tool call is judged and no message is delivered.
+  4. **Call `replace_secret(config)`** with the config of step 2. It answers after the new file
+     and its directory are synced. The tree is still down.
+  5. **Start the tree** with that config. It writes the new secret into every settings file,
+     then accepts both. This ends what step 3 interrupted.
+  6. **Ask `previous_secret/1`**, and restart each session it shows as `:previous` or
+     `:unknown`, before `until`. A restart interrupts that one session: it ends and resumes.
+  7. **After `until`**, the old secret is refused, with no restart. A session not restarted by
+     then loses its hooks until it is: `previous_secret/1` counts its refused posts. Take
+     `previous_secret` out of the config, then remove `file`. The next start reads it.
+     Interrupts nothing.
+
+  Every step can be asked again after a crash, and a start between any two of them serves every
+  session. A crash of step 4 leaves the old secret or the new one, never none. Asked again after
+  it was done, it answers `{:refused, {:secrets_differ, file}}` and changes nothing: go on with
+  step 5.
+
+  It takes the home's lock, as a start does. So with a tree on the home it is refused as a
+  second start is: `{:refused, {:home_held, holder}}` or `{:refused, {:instance_running, name}}`.
+  `{:refused, :no_previous_secret}` when the config declares none; `{:refused, {:no_home,
+  home}}`; `Home.Owner.check/1`'s, for another user than the home's; and
+  `Intake.replace_secret/3`'s. No answer names a secret.
+
+      {:ok, :kept} = CodingAgentFramework.Intake.keep_previous(config.secret_file, file)
+      # the config now declares `file` and the end, and the tree is stopped
+      {:ok, :replaced} = CodingAgentFramework.replace_secret(config)
+  """
+  @spec replace_secret(Config.t()) :: {:ok, :replaced} | {:refused, term} | {:unknown, term}
+  def replace_secret(%Config{previous_secret: nil}), do: {:refused, :no_previous_secret}
+
+  def replace_secret(%Config{} = c) do
+    # The lock makes a home that is missing, so a wrong path is refused before it.
+    with true <- File.dir?(c.home) || {:refused, {:no_home, c.home}},
+         :ok <- Home.Owner.check(c),
+         {:ok, lock} <- Home.Lock.take(c) do
+      try do
+        Intake.replace_secret(c.secret_file, c.previous_secret)
+      after
+        Home.Lock.release(lock)
+      end
+    end
+  end
+
+  @doc """
+  Who still posts with the hooks' secret that was replaced, in the running instance named
+  `instance` (F-878): step 6 of `replace_secret/1`. Answers `{:ok, map}` with:
+
+    * `until`: when the previous secret ends, as the config declares it;
+    * `replaced`: `false` when both files held one secret at the start, so `replace_secret/1`
+      is still to do and `sessions` says nothing yet; `:unknown` when the tree started after
+      `until`, since it did not read the previous one;
+    * `sessions`: each agent that may have a process, oldest first, `%{agent, session_id,
+      secret, previous_at, started_at}`. `previous_at` is its last post with the previous
+      secret, or nil. The times are UTC;
+    * `refused`: by each account the config declares, `%{count, last_at}`: the hooks' posts
+      refused for their secret since the start, and the time of the last one. After `until` a
+      count that grows is a session that still holds the previous secret.
+
+  A session's `secret` is what it posted since the tree started:
+
+    * `:current`: its last `http` hook held the current secret. It is done;
+    * `:previous`: its last post held the previous one. Restart it before `until`;
+    * `:unknown`: it posted no `http` hook. Restart it, or let it run a turn and ask again. Its
+      command hooks do not count: they read the secret's file, whatever the session holds.
+
+  A session can go from `:current` back to `:previous`. A resume keeps the session's id, so a
+  process it replaced that still runs, or whose post is read late, posts the previous one under
+  the same id. Its next `http` hook makes it `:current` again, once that process is gone.
+
+  It is kept in memory, only while a previous secret is declared, and starts again with the
+  tree, so ask before the config drops the field. `{:refused, :no_previous_secret}` with none
+  declared, `{:refused, :no_instance}`, the store's `{:refused, {:sqlite, reason}}`, or
+  `{:unknown, reason}`.
+
+      {:ok, %{until: ~U[2027-01-07 12:00:00Z], replaced: true,
+              sessions: [%{agent: "app-main", secret: :previous, previous_at: at} | _],
+              refused: %{"work" => %{count: 0, last_at: nil}}}} =
+        CodingAgentFramework.previous_secret("a")
+  """
+  @spec previous_secret(String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def previous_secret(instance) do
+    with {:ok, c} <- config(instance),
+         true <- c.previous_secret != nil || {:refused, :no_previous_secret},
+         {:ok, intake} <- tree_part(instance, :intake),
+         {:ok, seen} <- Intake.secret_posts(intake),
+         {:ok, rows} <- Sessions.Agents.read_only(Config.path(c, "caf.db"), c.workstation) do
+      sessions =
+        for a <- rows, not Sessions.Agents.free?(a) do
+          post = seen.posts[{a.account, a.session_id}] || %{secret: :unknown, previous_at: nil}
+
+          %{
+            agent: a.name,
+            session_id: a.session_id,
+            secret: post.secret,
+            previous_at: utc(post.previous_at),
+            started_at: utc(a.started_at)
+          }
+        end
+
+      refused = Map.new(seen.refused, fn {a, r} -> {a, %{r | last_at: utc(r.last_at)}} end)
+      {:ok, %{until: seen.until, replaced: seen.replaced, sessions: sessions, refused: refused}}
+    end
+  end
+
+  defp utc(nil), do: nil
+  defp utc(ms), do: DateTime.from_unix!(ms, :millisecond)
 
   @doc """
   The framework's own tmux server: a socket in the home, which admits the config's
@@ -2058,6 +2191,7 @@ defmodule CodingAgentFramework do
          }
 
          opts = [db: db, host: host, notify: notify, agent: agent, project: project]
+         opts = opts ++ [previous: w.previous]
          {Intake, opts ++ [tool_context: tool_context] ++ tools}
        end},
       # The hooks, and the heavy commands' wrapper, which asks the `Scheduler` started later:
@@ -2091,7 +2225,8 @@ defmodule CodingAgentFramework do
              max_timeout: c.run_timeout_bound
            ] ++ runs_pool(w)
 
-         opts = [intake: pid.(:intake), secret: w.secret_check, runs: runs]
+         refused = w.previous && w.previous.refused
+         opts = [intake: pid.(:intake), secret: w.secret_check, refused: refused, runs: runs]
          listener(c, :intake_http, plug: {Endpoint, opts}, port: c.ports.intake)
        end},
       # Right after the hooks' listener, so `rest_for_one` stops it first: its stop drains the

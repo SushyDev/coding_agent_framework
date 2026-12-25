@@ -5,7 +5,8 @@ defmodule CodingAgentFramework.Endpoint do
   and everything else to `CodingAgentFramework.Intake.Plug` (the hooks). Options: `intake:`
   and `secret:`, as `Intake.Plug` takes them, and `runs:`, `Runs.Plug`'s own but the secret.
   The tree gives `secret:` as `Intake.Secrets.checker/2` makes it, so both plugs judge a post
-  by the same secrets and the same clock (F-878).
+  by the same secrets and the same clock (F-878). `refused:` is `Intake.Plug`'s, or nil: a run's
+  post names no account.
 
       iex> opts = CodingAgentFramework.Endpoint.init(intake: self(), secret: "s3",
       ...>   runs: [scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end])
@@ -22,7 +23,7 @@ defmodule CodingAgentFramework.Endpoint do
     secret = Keyword.fetch!(opts, :secret)
 
     %{
-      intake: Intake.Plug.init(intake: Keyword.fetch!(opts, :intake), secret: secret),
+      intake: Intake.Plug.init([secret: secret] ++ Keyword.take(opts, [:intake, :refused])),
       runs: Runs.Plug.init(Keyword.fetch!(opts, :runs) ++ [secret: secret])
     }
   end

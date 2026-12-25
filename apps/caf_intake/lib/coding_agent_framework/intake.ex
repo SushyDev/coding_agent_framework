@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.Intake do
 
   require Logger
 
-  alias CodingAgentFramework.Intake.{Event, Secrets, Table}
+  alias CodingAgentFramework.Intake.{Event, RefusedPosts, SecretPosts, Secrets, Table}
 
   @deadline 570_000
   @tool_deadline 5_000
@@ -303,8 +303,11 @@ defmodule CodingAgentFramework.Intake do
   span of a `PostToolUse` or `PostToolUseFailure` row, 7 days), `place_stale:` (ms a reader's
   place may go unwritten and still hold the prune; twice the longer kept span by default),
   `repay:` (ms between tries of the writes a busy store left owed, 1,000), `owed_cap:` (the
-  most owed writes kept, 1,000) and `name:` (for the embedding app's tree; the library looks
-  up no name).
+  most owed writes kept, 1,000), `previous:` (`%{until: time, replaced: boolean | :unknown,
+  live: fun() -> [{account, session_id}], refused: RefusedPosts}` while a previous secret is
+  declared, F-878: it then keeps which secret each session posted, and at each prune forgets
+  those not in `live`; `secret_posts/2`) and `name:` (for the embedding app's tree; the library
+  looks up no name).
 
   A busy store (F-805, `model/tla/HoldBusy.tla`) never ends this process. A row's write that
   meets it is owed: kept in memory, in order, and tried again every `repay:` ms, while the
@@ -470,10 +473,8 @@ defmodule CodingAgentFramework.Intake do
   ends, so the secret outlives every start.
 
   Never replace it by removing the file: the next start makes a new secret and refuses every
-  hook of every session that ran on, with nothing said. A replacement keeps the old secret's
-  file under another name and declares it with an end (`secrets/3`, F-878), while the tree is
-  stopped: the hooks that read this file when they run would post a secret that a running tree
-  does not know.
+  hook of every session that ran on. `CodingAgentFramework.replace_secret/1` is the way, and
+  its doc gives the whole order (F-878).
 
   It is made whole, under a name of its own, and linked into place, so a start never reads half
   a secret and never replaces one. A file that is not a secret, or that others may read, is
@@ -532,7 +533,7 @@ defmodule CodingAgentFramework.Intake do
 
   def secrets(path, %{file: file, until: until}, clock) do
     if DateTime.compare(clock.(), until) == :lt do
-      with {:ok, previous} <- previous_secret(file),
+      with {:ok, previous} <- read_secret(file),
            {:ok, current} <- secret(path),
            do: {:ok, Secrets.new(current, previous, until)}
     else
@@ -542,7 +543,7 @@ defmodule CodingAgentFramework.Intake do
 
   # A start that cannot read the previous secret would refuse the sessions that hold it, so no
   # answer here is `:unknown`: each is a refusal the app names to a person.
-  defp previous_secret(file) do
+  defp read_secret(file) do
     read =
       with {:ok, text} <- File.read(file),
            do: kept_secret(file, text)
@@ -572,17 +573,12 @@ defmodule CodingAgentFramework.Intake do
   # Made with no access for others before a byte is written, then linked: a link fails on a
   # name that is taken, so a secret another start made first is read, never replaced.
   defp make_secret(path) do
-    secret = Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
-    tmp = "#{path}.#{System.os_time(:nanosecond)}.#{System.unique_integer([:positive])}"
+    {secret, tmp} = new_secret(path)
 
     result =
       with :ok <- File.mkdir_p(Path.dirname(path)),
-           {:ok, file} <- File.open(tmp, [:write, :exclusive, :binary]),
-           :ok <- secret_chmod(file, tmp),
-           :ok <- IO.binwrite(file, secret),
-           :ok <- File.close(file) do
-        File.ln(tmp, path)
-      end
+           :ok <- write_secret(tmp, secret),
+           do: File.ln(tmp, path)
 
     File.rm(tmp)
 
@@ -593,11 +589,192 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  defp secret_chmod(file, tmp) do
-    with {:error, _} = error <- File.chmod(tmp, 0o600) do
-      File.close(file)
-      error
+  # A new secret, and the name its file has until it is whole.
+  defp new_secret(path) do
+    secret = Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
+    {secret, "#{path}.#{System.os_time(:nanosecond)}.#{System.unique_integer([:positive])}"}
+  end
+
+  # Synced before it gets the secret's own name, so a power cut leaves no empty secret there.
+  defp write_secret(tmp, secret) do
+    with {:ok, file} <- File.open(tmp, [:write, :exclusive, :binary]) do
+      written =
+        with :ok <- File.chmod(tmp, 0o600),
+             :ok <- IO.binwrite(file, secret),
+             do: :file.sync(file)
+
+      closed = File.close(file)
+      if written == :ok, do: closed, else: written
     end
+  end
+
+  @doc """
+  Keeps the current secret, whose file is `secret_file`, under a second name too, `file`: the
+  first step of a replacement (F-878, `HookSecret.tla`'s `Link`). The tree may run, and
+  nothing changes for it. `CodingAgentFramework.replace_secret/1`'s doc gives all the steps.
+
+  It makes a hard link, so the second name has the mode and the owner of the first, and it
+  syncs the link's directory before it answers. Both names must be on one file system. Asked
+  again, it answers `{:ok, :kept}` again: a stop at any point leaves the link or no link.
+
+  It never writes a secret, and never replaces a file. Each refusal names a path and no
+  secret:
+
+  - `{:previous_exists, file}`: `file` holds another secret, such as the one of an earlier
+    replacement. Remove it once its end has passed.
+  - `{:same_file, file}`: the two paths name one place.
+  - `{:not_a_file, path}`: a symbolic link, say, which would follow the replacement.
+  - `{:secret, path, reason}`, `{:secret_readable, path}` and `{:bad_secret, path}`, as
+    `secrets/3` refuses them.
+
+  A directory that could not be synced is `{:unknown, {:secret, file, reason}}`: ask again.
+
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> [now, old] = for name <- ["now", "old"], do: Path.join(dir, name <> ".secret")
+      iex> {:ok, secret} = CodingAgentFramework.Intake.secret(now)
+      iex> CodingAgentFramework.Intake.keep_previous(now, old)
+      {:ok, :kept}
+      iex> CodingAgentFramework.Intake.secret(old) == {:ok, secret}
+      true
+
+  Option `step:` is a function called with the name of each file step once it is done,
+  `:linked` and `:synced`: a test stops there.
+  """
+  @spec keep_previous(Path.t(), Path.t(), keyword) ::
+          {:ok, :kept} | {:refused, term} | {:unknown, term}
+  def keep_previous(secret_file, file, opts \\ []) do
+    step = Keyword.get(opts, :step, fn _ -> :ok end)
+
+    with :ok <- two_places(secret_file, file),
+         {:ok, secret} <- own_secret(secret_file),
+         :ok <- link(secret_file, file),
+         {:ok, kept} <- own_secret(file),
+         :ok <- if(kept == secret, do: :ok, else: {:refused, {:previous_exists, file}}),
+         _ = step.(:linked),
+         :ok <- sync_dir(file) do
+      step.(:synced)
+      {:ok, :kept}
+    end
+  end
+
+  @doc """
+  Replaces the secret at `secret_file` with a new one, once the previous one is kept (F-878,
+  `HookSecret.tla`'s `Swap`). `previous` is the config's `previous_secret`. Call
+  `CodingAgentFramework.replace_secret/1`, not this: a tree that runs would refuse every hook
+  that reads the file, and only that function holds the home while the file changes.
+
+  The new secret is written whole and synced under a name of its own, with mode 0600. Then it
+  is renamed over `secret_file`, and the directory is synced. So `secret_file` holds the one
+  secret or the other at every point. A stop before the rename may leave the file with the
+  name of its own, which nothing reads. A person may remove it.
+
+  Answers `{:ok, :replaced}`. Each refusal leaves both files as they were:
+
+  - `{:secrets_differ, file}`: the two files hold two secrets, so the replacement was done and
+    is never done twice; or `file` is an earlier replacement's, and `keep_previous/3` was not
+    asked.
+  - `{:previous_ended, until}`: the end has passed, so the old secret would get no time.
+  - `{:same_file, file}`, `{:not_a_file, path}`, `{:secret, path, reason}`,
+    `{:secret_readable, path}` and `{:bad_secret, path}`, as `keep_previous/3` refuses them.
+
+  A directory that could not be synced is `{:unknown, {:secret, secret_file, reason}}`: the
+  file is replaced, and a power cut may still bring the old one back. Ask again: the answer
+  `:secrets_differ` comes after a sync that worked.
+
+  Options: `clock:`, which answers the time, and `step:`, as `keep_previous/3`'s, with the
+  steps `:written`, `:renamed` and `:synced`.
+  """
+  @spec replace_secret(Path.t(), %{file: Path.t(), until: DateTime.t()}, keyword) ::
+          {:ok, :replaced} | {:refused, term} | {:unknown, term}
+  def replace_secret(secret_file, %{file: file, until: until}, opts \\ []) do
+    clock = Keyword.get(opts, :clock, &DateTime.utc_now/0)
+    step = Keyword.get(opts, :step, fn _ -> :ok end)
+
+    with :ok <- two_places(secret_file, file),
+         {:ok, current} <- own_secret(secret_file),
+         {:ok, previous} <- own_secret(file),
+         :ok <- not_replaced(secret_file, file, current == previous),
+         :ok <- not_ended(until, clock.()),
+         :ok <- swap(secret_file, step),
+         :ok <- sync_dir(secret_file) do
+      step.(:synced)
+      {:ok, :replaced}
+    end
+  end
+
+  defp not_replaced(_secret_file, _file, true), do: :ok
+
+  # The replacement asked again after a stop: its rename may not be synced yet.
+  defp not_replaced(secret_file, file, false),
+    do: with(:ok <- sync_dir(secret_file), do: {:refused, {:secrets_differ, file}})
+
+  defp not_ended(until, now),
+    do:
+      if(DateTime.compare(now, until) == :lt, do: :ok, else: {:refused, {:previous_ended, until}})
+
+  defp swap(path, step) do
+    {secret, tmp} = new_secret(path)
+
+    renamed =
+      with :ok <- write_secret(tmp, secret),
+           _ = step.(:written),
+           do: File.rename(tmp, path)
+
+    case renamed do
+      :ok ->
+        step.(:renamed)
+        :ok
+
+      {:error, reason} ->
+        File.rm(tmp)
+        {:refused, {:secret, path, reason}}
+    end
+  end
+
+  # One directory entry under two spellings would be replaced under both, and the old secret
+  # lost. Two names of one file are what a kept secret is, so the directories are compared.
+  defp two_places(a, b) do
+    with {:ok, one} <- File.stat(Path.dirname(a)),
+         {:ok, two} <- File.stat(Path.dirname(b)) do
+      same_dir? = {one.major_device, one.inode} == {two.major_device, two.inode}
+
+      if same_dir? and Path.basename(a) == Path.basename(b),
+        do: {:refused, {:same_file, b}},
+        else: :ok
+    else
+      {:error, reason} -> {:refused, {:secret, b, reason}}
+    end
+  end
+
+  defp own_secret(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :regular}} -> read_secret(path)
+      {:ok, _} -> {:refused, {:not_a_file, path}}
+      {:error, reason} -> {:refused, {:secret, path, reason}}
+    end
+  end
+
+  # A name that is taken is judged by what it holds.
+  defp link(from, to) do
+    case File.ln(from, to) do
+      :ok -> :ok
+      {:error, :eexist} -> :ok
+      {:error, reason} -> {:refused, {:secret, to, reason}}
+    end
+  end
+
+  # A name made or changed in a directory outlives a power cut once the directory is synced.
+  defp sync_dir(path) do
+    dir = path |> Path.dirname() |> String.to_charlist()
+
+    synced =
+      with {:ok, fd} <- :file.open(dir, [:read, :raw, :directory]) do
+        synced = :file.sync(fd)
+        :file.close(fd)
+        synced
+      end
+
+    with {:error, reason} <- synced, do: {:unknown, {:secret, path, reason}}
   end
 
   @doc """
@@ -676,7 +853,8 @@ defmodule CodingAgentFramework.Intake do
   hold of any kind: the caller holds the request and waits up to `wait` ms for
   `{ref, {:decision, body}}` or `{ref, :release}`, and after writing a decision calls
   `written/3`. A tool call whose row has a decision is `{:ok, {:decided, body}}`. A tool event
-  with no callback is `{:ok, :not_read}`.
+  with no callback is `{:ok, :not_read}`. Option `secret:` says which secret the post held,
+  `:current` or `:previous`, as `Intake.Secrets.check/3` told it (`secret_posts/2`).
   """
   @spec post(GenServer.server(), String.t(), binary, keyword) ::
           {:ok,
@@ -687,7 +865,8 @@ defmodule CodingAgentFramework.Intake do
            | {:decided, binary}}
           | {:refused, term}
           | {:unknown, term}
-  def post(intake, account, body, opts \\ []), do: call(intake, {:post, account, body}, opts)
+  def post(intake, account, body, opts \\ []),
+    do: call(intake, {:post, account, body, opts[:secret]}, opts)
 
   @doc """
   Answers held row `id` with `decision`. A `PermissionRequest`'s: `:allow`, `{:allow,
@@ -771,13 +950,26 @@ defmodule CodingAgentFramework.Intake do
   heartbeat chunk every `beat` ms and on `{ref, :beat}`, and waits up to `wait` ms for
   `{ref, {:decision, text}}` (it writes the text, then calls `written/3`, or `closed/3` when
   the write fails) or `{ref, :release}`. A failed heartbeat is `closed/3`. A body that names
-  no session is `{:refused, {:bad, "session_id"}}`.
+  no session is `{:refused, {:bad, "session_id"}}`. Option `secret:` is `post/4`'s.
   """
   @spec wait(GenServer.server(), String.t(), binary, keyword) ::
           {:ok, {:waiting, term, reference, pos_integer, pos_integer}}
           | {:refused, term}
           | {:unknown, term}
-  def wait(intake, account, body, opts \\ []), do: call(intake, {:wait, account, body}, opts)
+  def wait(intake, account, body, opts \\ []),
+    do: call(intake, {:wait, account, body, opts[:secret]}, opts)
+
+  @doc """
+  What it knows of the posts since a secret was replaced (F-878), while the `previous:` option
+  is given; `{:refused, :no_previous_secret}` without it. Answers `{:ok, %{until: time,
+  replaced: replaced, posts: posts, refused: refused}}`: `until` and `replaced` as the option
+  gave them, `posts` each session's (`Intake.SecretPosts`), and `refused` each account's
+  refused posts (`Intake.RefusedPosts.read/1`). `CodingAgentFramework.previous_secret/1` joins
+  them with the agents.
+  """
+  @spec secret_posts(GenServer.server(), keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def secret_posts(intake, opts \\ []), do: call(intake, :secret_posts, opts)
 
   @doc """
   Hands `text` to the waiter of `account`'s session `session_id`: the waiter's response ends
@@ -920,6 +1112,9 @@ defmodule CodingAgentFramework.Intake do
           # `tool_use_id` its `ask` went to, nil while it is free. Kept in memory: a restart
           # drops it, and the call meets the classifier again.
           grants: %{},
+          # F-878: the previous secret declared, or nil, and which secret each session posted.
+          previous: Keyword.get(opts, :previous),
+          secret_posts: SecretPosts.new(),
           grant_deadline: Keyword.get(opts, :grant_deadline, @grant_deadline),
           # {account, session_id} -> the key of the session's waiter
           waiters: %{},
@@ -974,12 +1169,28 @@ defmodule CodingAgentFramework.Intake do
   @impl true
   def handle_continue({:start, upto}, state), do: {:noreply, write(state, {:start, upto})}
 
+  # HookSecret.tla's PostHttp: noted before the row, so a busy store never loses it.
   @impl true
+  def handle_call({:post, account, body, which}, from, state) do
+    row = Event.parse(body)
+    state = secret_post(state, {account, row.session_id}, row.event, which)
+    Skip.call(state, fn -> handle_request({:post, account, row}, from, state) end)
+  end
+
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
-  defp handle_request({:post, account, body}, from, state) do
-    case Event.parse(body) do
+  defp handle_request(:secret_posts, _from, %{previous: nil} = state),
+    do: {:reply, {:refused, :no_previous_secret}, state}
+
+  defp handle_request(:secret_posts, _from, %{previous: previous} = state) do
+    kept = Map.take(previous, [:until, :replaced])
+    refused = RefusedPosts.read(previous.refused)
+    {:reply, {:ok, Map.merge(kept, %{posts: state.secret_posts, refused: refused})}, state}
+  end
+
+  defp handle_request({:post, account, row}, from, state) do
+    case row do
       %{event: "PreToolUse"} when state.pre_tool_use == nil ->
         {:reply, {:ok, :not_read}, state}
 
@@ -1121,9 +1332,10 @@ defmodule CodingAgentFramework.Intake do
   defp handle_request({:lift, scope}, _from, state),
     do: {:reply, {:refused, {:bad_scope, scope}}, state}
 
-  defp handle_request({:wait, account, body}, {pid, _}, state) do
+  defp handle_request({:wait, account, body, which}, {pid, _}, state) do
     case JSON.decode(body) do
       {:ok, %{"session_id" => session}} when is_binary(session) and session != "" ->
+        state = secret_post(state, {account, session}, :waiter, which)
         # Spec action WaiterHeld (Hold's Held): no row; the session's waiter if it has none.
         key = {:waiter, System.unique_integer([:positive, :monotonic])}
         hold = %{kind: :waiter, account: account, session: session, pid: pid, ref: make_ref()}
@@ -1881,7 +2093,19 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  # Nothing is kept while no previous secret is declared.
+  defp secret_post(%{previous: nil} = state, _key, _event, _which), do: state
+
+  defp secret_post(state, key, event, which),
+    do: update_in(state.secret_posts, &SecretPosts.add(&1, key, event, which, now()))
+
+  defp forget_ended(%{secret_posts: posts} = state) when posts == %{}, do: state
+
+  defp forget_ended(state),
+    do: %{state | secret_posts: SecretPosts.keep(state.secret_posts, state.previous.live.())}
+
   defp prune(state) do
+    state = forget_ended(state)
     at = now()
     %{keep: keep, tool_keep: tool_keep, stale: bound, batch: batch} = state.prune
     before = %{rows: at - keep, tool_rows: at - tool_keep, places: at - bound}
