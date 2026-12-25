@@ -2371,10 +2371,6 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {Enum.sort(for {_, :settle_row, [_, row, _]} <- traced([]), do: row.id), s}
   end
 
-  defp unwrapped({:by, _deadline, request}), do: request
-  defp unwrapped({request, _timeout}), do: request
-  defp unwrapped(request), do: request
-
   defp transcript_path(ctx, sid) do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     [path] = Path.wildcard(Path.join([dir, "projects", "*", sid <> ".jsonl"]))
