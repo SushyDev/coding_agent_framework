@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.StoreTest do
 
   doctest Store
   doctest Store.Skip
+  doctest Store.Hushed
   doctest Store.Places
 
   @columns [:id, :host, :a]

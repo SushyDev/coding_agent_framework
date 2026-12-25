@@ -481,7 +481,9 @@ a heavy command's wrapper) are policies too. Each decision is a row, written bef
 answer, so every check is counted and replayed. A rule that must never be broken is a
 permission deny rule in each agent's Claude Code settings, from the app's config, which Claude
 Code enforces itself and which holds while the framework is down (decided, F-162's new-9);
-hooks keep the soft and helpful work (corrections, context, counts, leases) and fail open. No
+hooks keep the soft and helpful work (corrections, context, counts, leases) and fail open. On
+another host's node `PreToolUse` alone fails closed (the operator's decision, F-891 unit 5): a
+call runs only by the rules' stored word, and is refused after 10 s without one. No
 supervised session is launched with `--bare`, which skips hooks.
 
 **Intercepted, not added.** Native Claude Code goes on as the agent knows it, with the
@@ -878,7 +880,10 @@ pointer to its file). Claude Code's hooks fail open: a hook that times out or er
 call go on, and the design keeps `onFailure` at "continue" so a framework that is down never
 refuses a tool call. So an intercept is enforced only while the framework answers; what must
 hold regardless is a deny rule in the launch settings, never a hook alone, and a call that went
-on unanswered is a fact the `Watch` counts (F-162's new-9).
+on unanswered is a fact the `Watch` counts (F-162's new-9). This holds for an agent on the
+instance's own host. On another host the node answers `PreToolUse`, with `onFailure` at "block":
+a node that is down, hangs or has no row for the agent refuses the call (`Intake.tla`'s closed
+tool hook, F-891 unit 5).
 
 **A merge is the framework's act, not a raw command** (decided, F-481; `Merge.tla`). Claude
 Code's auto mode rightly refuses a raw `gh pr merge`, so a main session lands an approved pull

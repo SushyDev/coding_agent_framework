@@ -2,7 +2,24 @@
 
 On another host an agent's `PreToolUse` hook is answered by that host's node. It fails closed: only the
 rules' word lets a call run. The workstation's hooks keep their behavior. This note has the model's
-change and the shape. No code is written yet.
+change, the shape and what is built: 5a.
+
+## Built: 5a
+
+- `Intake` takes `closed: true`, and the table under "`Intake` on a node" holds. `Intake.Plug` answers
+  503 where a closed hook gets no word. Nothing starts it with this option yet: 5c does.
+- A second post of a call's id joins the one being decided, and both get the answer. The rules are
+  asked once. A post that breaks off leaves its rules running, and their word is stored for the next.
+- The deny without a row says that the row may still come, to repeat once, and to stop and report it if
+  it is refused again. It is logged once per session.
+- `Store.Hushed` is the crash hiding that `Link.Wire` had, moved so that `Intake` uses the same. It hides
+  a crash of `Intake` on the workstation too. The rules' own crash is hidden only on a node.
+- The rules' crash is logged by its exception's name, with no message and no stack.
+- `docs/design.md` and F-162's decision 9 name the exception for a node.
+
+Checked: the tests of `caf_intake`, `caf_link` and `caf_store` pass, 374 in all, 13 of them new. The
+crash test fails when the stack's arguments are left in, and when the state is. No other app's tests
+were run.
 
 ## What the models lacked
 
@@ -135,3 +152,10 @@ What happened: today a pass by the callback, a crash of it and an answer out of 
 `passed` with no decision. Why: on the workstation all three have the same effect. On a node only the first
 is the rules' word. What I did: the shape stores a decision for each on a node. What the design should
 change: nothing on the workstation.
+
+### new-3. On the workstation a crash of the app's rules prints the call
+
+What happened: the process that asks the app's `pre_tool_use` crashes with its own report, and that
+report can hold the call's input. Why: only a node's ask catches the crash. What I did: nothing on the
+workstation, since its hooks keep their behavior. What the design should change: decide whether the
+report there also names the exception alone. It costs the stack that an app's author reads.

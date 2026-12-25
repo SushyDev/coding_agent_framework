@@ -17,6 +17,9 @@ defmodule CodingAgentFramework.Intake.Plug do
   the app's callback gave before the deadline is kept here too (F-851). So it still goes out
   when the `Intake` is held past this plug's own bound, or stops, though no row says so yet.
 
+  An `Intake` with `closed: true` marks a `PreToolUse`'s hold: then an end with no decision is 503,
+  never an empty 200, so the hook on a node knows it has no answer yet and asks again.
+
   A waiter (`Intake.waiter_hook/5`) gets 200 at once and a chunked response: a newline every
   `beat` ms, and one at once on `{ref, :beat}`, then its text as the last chunk, or nothing
   more at its deadline. A failed write ends the hold (`Intake.closed/3`): Bandit tells a
@@ -93,6 +96,14 @@ defmodule CodingAgentFramework.Intake.Plug do
 
   defp post(conn, intake, account, body, which) do
     case Intake.post(intake, account, body, secret: which) do
+      {:ok, {:closed, held}} -> answer(conn, intake, {:ok, held}, 503)
+      answer -> answer(conn, intake, answer, 200)
+    end
+  end
+
+  # `none` is the status of a held request's end with no decision.
+  defp answer(conn, intake, answer, none) do
+    case answer do
       # `:owed` and `:passed` (F-805): the row waits for a busy store, and the response does
       # not.
       {:ok, stored} when stored in [:stored, :seen, :not_read, :owed, :passed] ->
@@ -100,10 +111,10 @@ defmodule CodingAgentFramework.Intake.Plug do
 
       # `wait` is past the hold's own deadline, in case the `Intake` stops answering.
       {:ok, {:held, id, ref, wait}} ->
-        hold(conn, intake, id, ref, wait)
+        hold(conn, intake, id, ref, wait, none)
 
       {:ok, {:waiting, ref, wait}} ->
-        waiting(conn, intake, ref, wait)
+        waiting(conn, intake, ref, wait, none)
 
       {:ok, {:decided, body}} ->
         decision(conn, body)
@@ -116,15 +127,15 @@ defmodule CodingAgentFramework.Intake.Plug do
   defp decision(conn, body),
     do: conn |> put_resp_content_type("application/json") |> send_resp(200, body)
 
-  defp hold(conn, intake, id, ref, wait) do
+  defp hold(conn, intake, id, ref, wait, none) do
     mon = Process.monitor(GenServer.whereis(intake) || self())
-    held(conn, intake, id, ref, mon, System.monotonic_time(:millisecond) + wait, nil)
+    held(conn, intake, id, ref, mon, System.monotonic_time(:millisecond) + wait, {none, nil})
   end
 
   # `kept` is a deny the callback's own process sent before the hold's deadline (F-851,
   # `HoldBusy.tla`'s Answers). This bound and the `Intake`'s end send it, so a step that holds
   # the `Intake` past this bound never turns a deny into an empty response.
-  defp held(conn, intake, id, ref, mon, until, kept) do
+  defp held(conn, intake, id, ref, mon, until, {none, kept}) do
     receive do
       {^ref, {:decision, body}} ->
         # Spec actions AnswerWritten and DecisionHanded: the decision is the response, and the
@@ -134,12 +145,12 @@ defmodule CodingAgentFramework.Intake.Plug do
         conn
 
       {^ref, {:kept, body}} ->
-        held(conn, intake, id, ref, mon, until, body)
+        held(conn, intake, id, ref, mon, until, {none, body})
 
       # The `Intake` ended the hold with no decision, and its row says so: a kept deny stays
       # unsent.
       {^ref, :release} ->
-        send_resp(conn, 200, "")
+        send_resp(conn, none, "")
 
       # Spec action Drains (F-335): a stop's pass, then the `Intake` is told it is written, and
       # the row says passed. A write that fails ends this process, and the row settles lost.
@@ -151,7 +162,7 @@ defmodule CodingAgentFramework.Intake.Plug do
       # The `Intake` stopped: its next start marks this row lost, and a kept deny still goes
       # (`HoldBusy.tla`'s Lose with `down`).
       {:DOWN, ^mon, :process, _, _} ->
-        if kept, do: decision(conn, kept), else: send_resp(conn, 200, "")
+        if kept, do: decision(conn, kept), else: send_resp(conn, none, "")
     after
       max(until - System.monotonic_time(:millisecond), 0) ->
         # `HoldBusy.tla`'s PlugBound: a step holds the `Intake` past the hold's deadline, so
@@ -162,31 +173,31 @@ defmodule CodingAgentFramework.Intake.Plug do
           Intake.written(intake, id, ref)
           conn
         else
-          send_resp(conn, 200, "")
+          send_resp(conn, none, "")
         end
     end
   end
 
   # F-805: a tool call's post whose row waits for a busy store. The `Intake` tells it the hold
   # once the row is written, or the empty response at the hold's deadline.
-  defp waiting(conn, intake, ref, wait) do
+  defp waiting(conn, intake, ref, wait, none) do
     mon = Process.monitor(GenServer.whereis(intake) || self())
 
     receive do
       {^ref, {:held, id, wait}} ->
         Process.demonitor(mon, [:flush])
-        hold(conn, intake, id, ref, wait)
+        hold(conn, intake, id, ref, wait, none)
 
       {^ref, {:decided, body}} ->
         decision(conn, body)
 
       {^ref, :release} ->
-        send_resp(conn, 200, "")
+        send_resp(conn, none, "")
 
       {:DOWN, ^mon, :process, _, _} ->
-        send_resp(conn, 200, "")
+        send_resp(conn, none, "")
     after
-      wait -> send_resp(conn, 200, "")
+      wait -> send_resp(conn, none, "")
     end
   end
 
