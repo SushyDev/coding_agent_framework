@@ -110,6 +110,10 @@ defmodule CodingAgentFramework.Sessions.Table do
   `hooks`, `env` or `autoMode`, nor the value of an agent's own option: those may be private. Every start and resume writes it anew, in the row's
   own write, before the process runs. NULL on a row an earlier build started.
 
+  **The order of the start** (F-891; `model/tla/StartLink.tla`, rule 2): `start_order` is the key of
+  the order that the row's start or resume carries out, on a host whose agents another host
+  starts (`Sessions.start/5`'s `order:`). NULL for a start that no order asked for.
+
   **Indexes.** Nothing is pruned (an ended delegate keeps its row), so each hot read has one:
   by name (the unique key), by status (each settle), by cwd (a start's check that no other
   process holds it), by parent (a parent's delegates), by move (the moves under way) and by
@@ -136,13 +140,14 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at move_waits mcp move_program launch_settings expects compacting)a
+              released_at move_waits mcp move_program launch_settings expects compacting
+              start_order)a
 
   # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
   # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
   # process of a pid from another and moves with `pid`; `launch_settings`, evidence that only
-  # the framework reads.
-  @fed @columns -- [:id, :updated_at, :proc_start, :launch_settings]
+  # the framework reads; `start_order`, a key that only a node reads.
+  @fed @columns -- [:id, :updated_at, :proc_start, :launch_settings, :start_order]
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -156,7 +161,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
-    launch_settings TEXT, expects TEXT, compacting TEXT,
+    launch_settings TEXT, expects TEXT, compacting TEXT, start_order TEXT,
     version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -185,7 +190,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
   # the MCP config files its launch named (F-781c), a refresh's programs (F-788), the live settings
   # a start's own file held (F-895), what a headless start's init should show (F-893), a compaction
-  # that runs (F-884), and the feed clock's version (F-755): 0 on a row an earlier build wrote,
+  # that runs (F-884), the order a start carries out (F-891), and the feed clock's version (F-755): 0 on a row an earlier build wrote,
   # before any stamped change.
   @added [
     agents: [
@@ -220,6 +225,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       "launch_settings TEXT",
       "expects TEXT",
       "compacting TEXT",
+      "start_order TEXT",
       "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
@@ -351,7 +357,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :move_program,
                :launch_settings,
                :expects,
-               :compacting
+               :compacting,
+               :start_order
              ])
 
       Store.transaction(db, fn ->
@@ -414,7 +421,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
          branch options model model_id effort effort_source release claude meta title trust mcp
-         launch_settings expects)a
+         launch_settings expects start_order)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]
