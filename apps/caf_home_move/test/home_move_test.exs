@@ -233,10 +233,12 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {:ok, steps} = HomeMove.run(c.move, until: "rename checkouts")
     assert List.last(steps) == {"rename checkouts", :renamed}
 
-    # It died after the rename's work and before its end was journaled, with a file half written.
+    # It died after the rename's work and before its end was journaled, with a file half written
+    # by a rewrite it began: the rewrite records that first, so the next run sweeps.
     journal = Journal.path(c.new)
     lines = journal |> File.read!() |> String.split("\n", trim: true)
-    File.write!(journal, Enum.join(Enum.drop(lines, -1), "\n") <> "\ndone rew")
+    begun = "entry " <> JSON.encode!(%{step: "rewrite", kind: "begun"})
+    File.write!(journal, Enum.join(Enum.drop(lines, -1) ++ [begun], "\n") <> "\ndone rew")
     stray = Path.join(c.new, "notes.txt" <> Files.tmp_suffix())
     File.write!(stray, "half")
 
