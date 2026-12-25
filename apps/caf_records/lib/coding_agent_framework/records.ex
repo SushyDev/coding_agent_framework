@@ -60,8 +60,13 @@ defmodule CodingAgentFramework.Records do
 
   @types ~w(contains proves relates blocks supersedes split_from)
   @max_list 50
+  # The most facts one page of `changes/3` has, and how many it has when not told.
+  @max_changes 200
+  @changes 50
   # The most a priority or a cursor may be: far inside SQLite's 64-bit integers.
   @max_int 1_000_000_000
+  # The largest id SQLite gives a row.
+  @max_id 9_223_372_036_854_775_807
   @timeout 5_000
   # The most bytes a body given to `create/3` or `edit/4` may have (F-883): an edit writes the
   # old body and the new one under the shared file's write lock.
@@ -148,7 +153,8 @@ defmodule CodingAgentFramework.Records do
   @doc """
   As `lookup/2`, with the record's links: `links`, each `%{type: type, direction: :out | :in,
   record: other}`, `other` a tombstone for a broken link, at most #{@max_list} of each type and
-  direction; and `link_counts`, how many there are of each `{type, direction}`.
+  direction; `link_counts`, how many there are of each `{type, direction}`; and `seen`, as
+  `list/2`'s.
   """
   @spec get(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def get(records, text), do: call(records, {:get, text})
@@ -159,7 +165,8 @@ defmodule CodingAgentFramework.Records do
   type: type, direction: "out" | "in"}` (the records `key` links to, or that link to it),
   `after` (the cursor a previous answer gave) and `limit` (at most #{@max_list}). The backlog's
   order: priority first (none last), then kind and number. Answers `{:ok, %{records: rows,
-  count: all_that_match, cursor: next_or_nil}}`.
+  count: all_that_match, cursor: next_or_nil, seen: id}}`: `seen` is the newest fact's id, read
+  with the rows, so `changes/3` since it gives what came after them.
   """
   @spec list(GenServer.server(), map) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def list(records, filter), do: call(records, {:list, filter})
@@ -258,6 +265,27 @@ defmodule CodingAgentFramework.Records do
   @spec history(GenServer.server(), String.t()) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
   def history(records, key), do: call(records, {:history, key})
+
+  @doc """
+  What was written since: the facts of `project` (a name, nil for the records with no project, or
+  `:all`), oldest first. `opts` is `since:` (a fact's id, 0 by default: from the first) and
+  `limit:` (1 to #{@max_changes}, #{@changes} by default). Answers `{:ok, %{facts: facts, next:
+  id, more: more?}}`: `next` is the last fact's id, or `since` when there is none, and is the
+  `since:` of the next page. Refused `{:bad, :project}`, `{:bad, :since}`, `{:bad, :limit}` or
+  `{:bad, :opts}`.
+
+  A fact is as `history/2` gives it, but for `old_body`, which only the history has. A link
+  between two projects is one fact and belongs to both, each as it was at that write.
+
+      {:ok, %{seen: seen}} = Records.list(records, %{project: "app"})
+      {:ok, %{facts: [%{fact: "moved", key: "FEAT-1"}], next: next, more: false}} =
+        Records.changes(records, "app", since: seen)
+  """
+  @spec changes(GenServer.server(), String.t() | nil | :all, keyword) ::
+          {:ok, %{facts: [map], next: non_neg_integer, more: boolean}}
+          | {:refused, term}
+          | {:unknown, term}
+  def changes(records, project, opts \\ []), do: call(records, {:changes, project, opts})
 
   @doc """
   Marks `by`'s newest open request (`CodingAgentFramework.Records.Requests`) as filed: `change`
@@ -418,7 +446,20 @@ defmodule CodingAgentFramework.Records do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   defp handle_request({:history, key}, _from, s) do
-    {:reply, with({:ok, r, _} <- find(s, key), do: {:ok, fact_views(s, r)}), s}
+    {:reply, with({:ok, r, _} <- find(s, key), do: {:ok, fact_views(s, Table.facts(s.db, r.id))}),
+     s}
+  end
+
+  # One more than the page is read, which says whether there is more.
+  defp handle_request({:changes, project, opts}, _from, s) do
+    reply =
+      with {:ok, since, limit} <- page(project, opts) do
+        {facts, rest} = s.db |> Table.changes(project, since, limit + 1) |> Enum.split(limit)
+        next = if facts == [], do: since, else: List.last(facts).id
+        {:ok, %{facts: fact_views(s, facts), next: next, more: rest != []}}
+      end
+
+    {:reply, reply, s}
   end
 
   defp handle_request({:lookup, key}, _from, s) do
@@ -430,7 +471,8 @@ defmodule CodingAgentFramework.Records do
       with {:ok, r, form} <- find(s, key) do
         counts = Map.new(link_groups(s, r), fn {group, all} -> {group, length(all)} end)
         links = link_views(s, r, @max_list)
-        {:ok, %{record: r, form: form, links: links, link_counts: counts}}
+        seen = Table.newest_fact(s.db)
+        {:ok, %{record: r, form: form, links: links, link_counts: counts, seen: seen}}
       end
 
     {:reply, reply, s}
@@ -1064,7 +1106,8 @@ defmodule CodingAgentFramework.Records do
       rows = Enum.map(Table.rows(s.db, where <> order, args), &view(s, &1))
       rows = if text, do: Enum.map(rows, &Map.put(&1, :match, match(&1.body, text))), else: rows
       cursor = if offset + length(rows) < count, do: offset + length(rows)
-      {:ok, %{records: rows, count: count, cursor: cursor}}
+      seen = Table.newest_fact(s.db)
+      {:ok, %{records: rows, count: count, cursor: cursor, seen: seen}}
     end
   end
 
@@ -1240,11 +1283,29 @@ defmodule CodingAgentFramework.Records do
   defp link_fact(s, by, fact, a, type, b),
     do: fact(s, a, by, fact, nil, other: b.id, other_project: b.project, link_type: type)
 
-  # The facts that name `r`, their records as keys.
-  defp fact_views(s, r) do
-    facts = Table.facts(s.db, r.id)
+  defp page(project, _opts)
+       when not (is_nil(project) or project == :all or (is_binary(project) and project != "")),
+       do: {:refused, {:bad, :project}}
+
+  defp page(_project, opts) do
+    with true <-
+           (Keyword.keyword?(opts) and Keyword.keys(opts) -- [:since, :limit] == []) or
+             {:refused, {:bad, :opts}},
+         since when is_integer(since) and since in 0..@max_id <- Keyword.get(opts, :since, 0),
+         {_, n} when is_integer(n) and n in 1..@max_changes <-
+           {:limit, Keyword.get(opts, :limit, @changes)} do
+      {:ok, since, n}
+    else
+      {:refused, _} = refused -> refused
+      {:limit, _} -> {:refused, {:bad, :limit}}
+      _ -> {:refused, {:bad, :since}}
+    end
+  end
+
+  # Facts as an answer gives them, their records as keys.
+  defp fact_views(s, facts) do
     ids = facts |> Enum.flat_map(&[&1.record, &1.other]) |> Enum.uniq() |> Enum.reject(&is_nil/1)
-    keys = Map.new(ids, &{&1, key(s, Table.row(s.db, &1))})
+    keys = Map.new(Table.numbers(s.db, ids), fn {id, {k, n}} -> {id, Keys.key(s.keys, k, n)} end)
 
     for f <- facts do
       f

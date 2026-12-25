@@ -6957,6 +6957,11 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   given to a create or an edit has at most 262,144 bytes, else `{:too_long, :body, 262144}`, since
   an edit writes the old one and the new one under the shared file's write lock. A longer one
   stored before still reads, and its title is still edited. A reader of the history passes over a fact whose word it does not know.
+- **What changed since** (F-883, `RecordPlans.tla`). `Records.changes/3` gives a project's facts
+  past one id, oldest first, a page at a time; the project is a name, nil for none, or `:all`. A
+  link between two projects belongs to both. `list`, `search` and `get` answer `seen`, the newest
+  fact's id at that read, over every project. A reader that passes it as `since:` misses nothing
+  written after its read and reads nothing twice.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
