@@ -360,6 +360,9 @@ defmodule CodingAgentFramework.Mover do
       Mover.refresh(mover, "operator", "app-main", %{release: "2.1.322", model: "opus"},
         restart: true)
 
+  Without it, `program`'s model is the full id a status line reports: a word (`opus`) is refused
+  `{:model_word, "opus"}`, since no report would ever name it.
+
   `key:` is the state the act claims in place of its own, as a move's `key:`: the handover
   queue's one key per agent, target and attempt (`Handover.tla`'s OneActPerAttempt). A claim
   under a key still open is refused `{:claimed, by}`, and the queue finds its act again by
@@ -369,7 +372,7 @@ defmodule CodingAgentFramework.Mover do
   a map with its `kind` (`sending`, `call`, `background`, `turn`, `dialog`, `draft` or `stop`),
   as the drain writes them on the row.
 
-      Mover.refresh(mover, "handover", "app-main", %{release: "2.1.330", model: "m-2"})
+      Mover.refresh(mover, "handover", "app-main", %{release: "2.1.330", model: "claude-opus-5-5"})
       #=> {:ok, %{act: 15, from: %{release: "2.1.322", model: "m-1"}, to: %{...}}}
   """
   @spec refresh(GenServer.server(), String.t(), String.t(), map, keyword) :: outcome(map)
@@ -875,6 +878,8 @@ defmodule CodingAgentFramework.Mover do
       not program?(program) -> {:refused, {:bad, :program}}
       # The row's own words, never a reported id.
       restart and not same -> {:refused, {:not_a_restart, Map.take(row, @restarted)}}
+      # A report names the full id, so a refresh to a word would always go back.
+      not restart and not full_id?(program.model) -> {:refused, {:model_word, program.model}}
       # The forward launch's own check, before anything is claimed or stopped.
       true -> s.programs.(program)
     end
@@ -1173,12 +1178,16 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  # A row's full id (`claude-…`) differs from the one reported; a word (`opus`) always would.
+  # A row's full id differs from the one reported; a word always would.
   defp model(wanted, reported) do
-    if wanted != reported and String.contains?(wanted, "claude-"),
+    if wanted != reported and full_id?(wanted),
       do: %{wanted: wanted, reported: reported},
       else: reported
   end
+
+  # Whether a model is the full id a status line reports (`claude-opus-5-5`), not a word (`opus`).
+  # A provider may put its own prefix before `claude-`.
+  defp full_id?(model), do: String.contains?(model, "claude-")
 
   # `wrong/3` writes the row's own program back, so it is read again after a base went on it.
   defp unreported(s, row) do
