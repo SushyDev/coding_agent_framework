@@ -38,6 +38,27 @@ defmodule CodingAgentFramework.Link.Wire do
     if size > @longest, do: {:refused, {:too_large, size, @longest}}, else: :ok
   end
 
+  @doc """
+  The whole lines in `rest <> bytes`, and the new rest. A line that grows past `longest/0` with no
+  end is refused, so a broken peer fills no memory. Start with `""`.
+
+      iex> alias CodingAgentFramework.Link.Wire
+      iex> {:ok, [], rest} = Wire.lines("", ~s({"got))
+      iex> Wire.lines(rest, ~s(":7}\\n{"g))
+      {:ok, [~s({"got":7})], ~s({"g)}
+  """
+  @spec lines(binary, binary) ::
+          {:ok, [String.t()], binary} | {:refused, {:line_too_long, pos_integer}}
+  def lines(rest, bytes) do
+    # Only the new bytes are searched, so a long line that comes in many pieces stays cheap.
+    [first | more] = :binary.split(bytes, "\n", [:global])
+    {lines, [rest]} = Enum.split([rest <> first | more], -1)
+
+    if Enum.any?([rest | lines], &(byte_size(&1) > @longest)),
+      do: {:refused, {:line_too_long, @longest}},
+      else: {:ok, lines, rest}
+  end
+
   @doc "One message as one line, without its newline."
   @spec encode(message) :: String.t()
   def encode({:hello, hello}), do: JSON.encode!(%{hello: hello})
