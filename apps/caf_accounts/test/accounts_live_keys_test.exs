@@ -217,7 +217,7 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
 
   test "a tree start takes a live key out of a live agent's own file", ctx do
     {:ok, account} = prepare(ctx, %{@key => false}, %{live: nil})
-    assert {:ok, path} = Accounts.overlay(account, :parent, "app-main", %{"theme" => "x"})
+    assert {:ok, path, _} = Accounts.overlay(account, :parent, "app-main", %{"theme" => "x"})
     assert read!(path)[@key] == false
 
     {:ok, account} = prepare(ctx, %{@key => false})

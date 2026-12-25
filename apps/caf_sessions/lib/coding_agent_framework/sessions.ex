@@ -4222,6 +4222,10 @@ defmodule CodingAgentFramework.Sessions do
   # Code reads the setting as `?? true`, so a main session, which has none, keeps the git
   # instructions, and an app that wants a delegate's back sets it true in the delegate's options.
   # The overlay is over the kind's file, so no delegate, interactive or not, has Remote Control.
+  #
+  # A main session has one too, with or without settings of its own (F-895): the account's file
+  # may change between the row's write and the process's read, this one does not. `live` is what
+  # it holds of the live keys, for the row.
   defp own(state, role, account, name, resume, launch, hooks \\ nil) do
     row = Table.get(state.db, state.host.name, name)
     kept = resume && not Keyword.has_key?(launch, :options) && row
@@ -4229,13 +4233,11 @@ defmodule CodingAgentFramework.Sessions do
     delegate? = kind(row, role, launch, resume) == :delegate
 
     with {:ok, options} <- given,
-         s = with_hooks(options[:settings], hooks),
-         s = if(delegate?, do: s || %{}, else: s),
+         s = with_hooks(options[:settings], hooks) || %{},
          defaults = if(delegate?, do: @delegate_settings, else: %{}),
          base = if(delegate?, do: :delegate, else: :parent),
-         {:ok, file} <-
-           if(s, do: Accounts.overlay(account, base, name, s, defaults), else: {:ok, nil}),
-         do: {:ok, options, [options: options] ++ if(file, do: [settings: file], else: [])}
+         {:ok, file, live} <- Accounts.overlay(account, base, name, s, defaults),
+         do: {:ok, options, [options: options, settings: file], live}
   end
 
   @doc """
@@ -4332,12 +4334,12 @@ defmodule CodingAgentFramework.Sessions do
     # The id names the delegate's directory, so a resume's is a plain id, never a path.
     with {:ok, stream} <- if(state.stream && state.home, do: {:ok, state.stream}, else: :error),
          true <- id =~ ~r/\A[A-Za-z0-9_-]{1,64}\z/ or {:refused, {:bad, :session_id}},
-         {:ok, options, own} <- own(state, :delegate, account, name, resume, launch),
+         {:ok, options, own, live} <- own(state, :delegate, account, name, resume, launch),
          {:ok, cli} <- ClaudeCLI.headless(account, Keyword.take(launch, keys) ++ start ++ own),
          {:ok, transcript} <- Transcripts.path(account.config_dir, cwd, id),
          {:ok, first} <- first(launch[:first]) do
       way = %{stream: stream, session_id: id, cli: cli, transcript: transcript, options: options}
-      {:ok, Map.merge(way, %{first: first, kind: :delegate})}
+      {:ok, Map.merge(way, %{first: first, kind: :delegate, live: live})}
     else
       :error -> {:refused, :no_stream}
       refused -> refused
@@ -4355,10 +4357,10 @@ defmodule CodingAgentFramework.Sessions do
 
     with {:ok, prompt} <- prompt(state, launch[:prompt]),
          {:ok, hooks} <- waiter_hooks(state, account),
-         {:ok, options, own} <- own(state, role, account, name, resume, launch, hooks),
+         {:ok, options, own, live} <- own(state, role, account, name, resume, launch, hooks),
          {:ok, own} <- due(state, name, own),
          {:ok, cli} <- cli(role, account, name, resume, Keyword.delete(launch, :prompt), own),
-         do: {:ok, %{cli: cli, options: options, prompt: prompt, kind: kind}}
+         do: {:ok, %{cli: cli, options: options, prompt: prompt, kind: kind, live: live}}
   end
 
   # A delegate's first line (F-152): the row `Mailbox` marked for this start, by its uuid.
@@ -4472,6 +4474,7 @@ defmodule CodingAgentFramework.Sessions do
       deadline: deadline,
       session_id: way[:session_id],
       options: Options.encode(way.options),
+      launch_settings: JSON.encode!(way.live),
       model: launch[:model],
       effort: launch[:effort],
       effort_source: if(launch[:effort], do: "launch"),

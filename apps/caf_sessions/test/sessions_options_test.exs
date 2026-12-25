@@ -67,7 +67,7 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     assert Enum.chunk_every(HeadlessStandIn.argv(ctx.dir, id), 2, 1)
            |> Enum.member?(["--settings", own])
 
-    # A main session's file is the account's, or its overlay over it: never the default.
+    # A main session's file is its overlay over the account's: never the default.
     assert Map.has_key?(written.(ctx.account.settings.parent), "includeGitInstructions") == false
 
     main = launch(ctx, :at_start) ++ [options: %{settings: deny}]

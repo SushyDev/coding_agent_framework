@@ -13,7 +13,9 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     {:ok, account} = Accounts.prepare(accounts, "work", data)
     own = %{"permissions" => %{"deny" => ["Bash(x *)", "Bash(rm *)"], "defaultMode" => "plan"}}
 
-    assert {:ok, path} = Accounts.overlay(account, :delegate, "a-1", Map.put(own, "model", "m"))
+    assert {:ok, path, _} =
+             Accounts.overlay(account, :delegate, "a-1", Map.put(own, "model", "m"))
+
     assert path == Path.join(account.config_dir, "framework/agents/a-1.settings.json")
     deny = ["Bash(rm *)", "Bash(x *)"]
 
@@ -28,7 +30,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
              JSON.decode!(File.read!(path))
 
     # The role's file is the base, and it stays as it was.
-    assert {:ok, main} = Accounts.overlay(account, :parent, "main", %{})
+    assert {:ok, main, _} = Accounts.overlay(account, :parent, "main", %{})
     assert %{"remoteControlAtStartup" => true} = JSON.decode!(File.read!(main))
     assert JSON.decode!(File.read!(account.settings.delegate))["model"] == "opus"
     assert Accounts.overlay(account, :delegate, "../x", %{}) == {:refused, {:bad, :name}}
@@ -82,7 +84,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
         do: assert(JSON.decode!(File.read!(file))["skillOverrides"] == account_wide)
 
     own = %{"skillOverrides" => %{"notes" => "off", "draw" => "name-only"}}
-    assert {:ok, path} = Accounts.overlay(account, :delegate, "d-1", own)
+    assert {:ok, path, _} = Accounts.overlay(account, :delegate, "d-1", own)
 
     assert JSON.decode!(File.read!(path))["skillOverrides"] ==
              %{
@@ -94,12 +96,12 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
 
     # Even an overlay given the framework's own entry keeps it off.
     off = %{"skillOverrides" => %{"auto-mode-setup" => "on"}}
-    assert {:ok, path} = Accounts.overlay(account, :parent, "main", off)
+    assert {:ok, path, _} = Accounts.overlay(account, :parent, "main", off)
     assert JSON.decode!(File.read!(path))["skillOverrides"] == account_wide
 
     # An account file written before F-285 has no entry; its overlay gets one.
     File.write!(account.settings.delegate, JSON.encode!(%{"theme" => "dark"}))
-    assert {:ok, path} = Accounts.overlay(account, :delegate, "d-2", %{})
+    assert {:ok, path, _} = Accounts.overlay(account, :delegate, "d-2", %{})
     assert JSON.decode!(File.read!(path))["skillOverrides"] == %{"auto-mode-setup" => "off"}
 
     assert Accounts.prepare(accounts, "work", %{settings: %{"skillOverrides" => ["x"]}}) ==
@@ -125,7 +127,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     own = %{"permissions" => %{"allow" => ["Bash(mix test)"]}}
 
     for {role, name} <- [delegate: "d-1", parent: "main"] do
-      assert {:ok, path} = Accounts.overlay(account, role, name, own)
+      assert {:ok, path, _} = Accounts.overlay(account, role, name, own)
 
       assert JSON.decode!(File.read!(path))["permissions"]["allow"] ==
                ["Read", "Artifact", "mcp__caf__screen", "Bash(mix test)"]
@@ -133,7 +135,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
 
     # An account file written before F-298 has no rule; its overlay gets one.
     File.write!(account.settings.delegate, JSON.encode!(%{"theme" => "dark"}))
-    assert {:ok, path} = Accounts.overlay(account, :delegate, "d-2", %{})
+    assert {:ok, path, _} = Accounts.overlay(account, :delegate, "d-2", %{})
     assert JSON.decode!(File.read!(path))["permissions"] == %{"allow" => Accounts.allowed_tools()}
 
     assert Accounts.prepare(accounts, "work", %{settings: %{"permissions" => ["x"]}}) ==
@@ -162,7 +164,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     before = File.stat!(old_path).inode
 
     # One this build wrote already is left as it is.
-    {:ok, current_path} = Accounts.overlay(account, :delegate, "d-2", %{"model" => "m"})
+    {:ok, current_path, _} = Accounts.overlay(account, :delegate, "d-2", %{"model" => "m"})
     current = File.read!(current_path)
     current_inode = File.stat!(current_path).inode
 
@@ -258,7 +260,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
       assert file.(:delegate)["remoteControlAtStartup"] == false
 
       # An agent's own file builds on its kind's file, so the kind's rule reaches it.
-      assert {:ok, path} = Accounts.overlay(account, role(kind), "a-1", %{})
+      assert {:ok, path, _} = Accounts.overlay(account, role(kind), "a-1", %{})
       assert JSON.decode!(File.read!(path))["permissions"]["allow"] == rules
     end
 
@@ -311,7 +313,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     base = JSON.decode!(File.read!(account.settings.parent))["hooks"]
     waiter = %{"hooks" => [%{"type" => "command", "command" => "waiter", "asyncRewake" => true}]}
 
-    assert {:ok, path} =
+    assert {:ok, path, _} =
              Accounts.overlay(account, :parent, "main", %{"hooks" => %{"Stop" => [waiter]}})
 
     hooks = JSON.decode!(File.read!(path))["hooks"]

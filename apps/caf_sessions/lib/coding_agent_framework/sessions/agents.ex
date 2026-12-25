@@ -348,6 +348,22 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def logged_out(_), do: nil
 
   @doc """
+  The live settings the row's last start had in its own settings file (F-895), by key: `{:ok,
+  map}`, an empty one when the file named none. A running session never reads that file again,
+  so they hold until its next start. `{:unknown, :not_recorded_at_start}` for a row an earlier
+  build started, or one never started.
+
+      iex> alias CodingAgentFramework.Sessions.Agents
+      iex> Agents.launch_settings(%{launch_settings: ~s({"idleCompaction":false})})
+      {:ok, %{"idleCompaction" => false}}
+      iex> Agents.launch_settings(%{launch_settings: nil})
+      {:unknown, :not_recorded_at_start}
+  """
+  @spec launch_settings(row) :: {:ok, map} | {:unknown, :not_recorded_at_start}
+  def launch_settings(%{launch_settings: nil}), do: {:unknown, :not_recorded_at_start}
+  def launch_settings(%{launch_settings: text}), do: {:ok, JSON.decode!(text)}
+
+  @doc """
   Why the row's last start lost its login, kept once the row ended (F-589): the `reason` of its
   record of the line (`logged_out/1`'s field), `"expired"` or `"logged_out"`. It reads a row
   of any status, while the record names the row's start. Nil with no record of that start.

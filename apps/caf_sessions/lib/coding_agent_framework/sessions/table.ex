@@ -94,6 +94,12 @@ defmodule CodingAgentFramework.Sessions.Table do
   `CodingAgentFramework.Sessions.Agents.meta/1`; the framework reads two keys alone, a
   delegate's `feature` and `role`, whose start moves a feature record (`Records`, F-431).
 
+  **The live settings of the start** (F-895): `launch_settings` is, as JSON, each live key
+  (`Accounts.LiveKeys.keys/0`) in the settings file the start named and its value there, `{}`
+  for none (`CodingAgentFramework.Sessions.Agents.launch_settings/1`). It holds no other key of
+  that file, whose hooks carry a secret. Every start and resume writes it anew, in the row's
+  own write, before the process runs. NULL on a row an earlier build started.
+
   **Indexes.** Nothing is pruned (an ended delegate keeps its row), so each hot read has one:
   by name (the unique key), by status (each settle), by cwd (a start's check that no other
   process holds it), by parent (a parent's delegates), by move (the moves under way) and by
@@ -120,12 +126,13 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at move_waits mcp move_program)a
+              released_at move_waits mcp move_program launch_settings)a
 
   # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
   # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
-  # process of a pid from another and moves with `pid`.
-  @fed @columns -- [:id, :updated_at, :proc_start]
+  # process of a pid from another and moves with `pid`; `launch_settings`, evidence that only
+  # the framework reads.
+  @fed @columns -- [:id, :updated_at, :proc_start, :launch_settings]
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -139,6 +146,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
+    launch_settings TEXT,
     version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -162,7 +170,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # confirmed (F-357), and the program a start launched (F-424), and the
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
-  # the MCP config files its launch named (F-781c), a refresh's programs (F-788), and the feed
+  # the MCP config files its launch named (F-781c), a refresh's programs (F-788), and the live
+  # settings a start's own file held (F-895), and the feed
   # clock's version (F-755): 0 on a row an earlier build wrote, before any stamped change.
   @added [
     agents: [
@@ -194,6 +203,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       "move_waits TEXT",
       "mcp TEXT",
       "move_program TEXT",
+      "launch_settings TEXT",
       "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
@@ -322,7 +332,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :released_at,
                :move_waits,
                :mcp,
-               :move_program
+               :move_program,
+               :launch_settings
              ])
 
       Store.transaction(db, fn ->
@@ -384,7 +395,8 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
-         branch options model model_id effort effort_source release claude meta title trust mcp)a
+         branch options model model_id effort effort_source release claude meta title trust mcp
+         launch_settings)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]
