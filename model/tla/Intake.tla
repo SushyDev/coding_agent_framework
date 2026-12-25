@@ -133,15 +133,18 @@
 (* a row (EachChangeRow), which an allow's read-back counts on             *)
 (* (Allow.tla). Every other event is stored once (StoredOnce).            *)
 (*                                                                         *)
-(* The closed tool hook (F-891, unit 5; not built yet): PreToolUse on      *)
+(* The closed tool hook (F-891, unit 5; built part by part): PreToolUse on *)
 (* another host's node. All of the above is the workstation's hook, which  *)
 (* stays open: with nobody to answer, the call goes on. On a node "the     *)
 (* framework" is the node, and its PreToolUse fails closed. The other      *)
 (* hooks are the same there. The rules:                                    *)
 (* 1. The hook is a small program on the host. While no node answers it,   *)
 (*    or its connection breaks, it holds the call and asks again under the *)
-(*    call's own id, for 10 s at most. Then it refuses the call, with a    *)
-(*    text that says to repeat it.                                         *)
+(*    call's own id. The 10 s count from its start, over every ask, and    *)
+(*    also while a node holds the connection and gives no word. Then it    *)
+(*    refuses the call, with a text that says to repeat it. A hook that is *)
+(*    missing, fails or meets Claude Code's timeout refuses it too         *)
+(*    (onFailure "block"), which is the same step here.                    *)
 (* 2. The node's own deadline refuses the call too. Only the rules' word   *)
 (*    lets a call run.                                                     *)
 (* 3. A decision is a row of the call's id before it is an answer, and it  *)
@@ -152,8 +155,9 @@
 (*    the row says "held" until there is evidence.                         *)
 (* 5. The evidence is the call's result line in the agent's transcript,    *)
 (*    which Claude Code writes on the host's disk whether the node runs or *)
-(*    not. A line that says a hook or a rule refused the call: it never    *)
-(*    ran, and what it took is given back. A line that says a person       *)
+(*    not. A line that says a hook, a rule or the classifier refused the   *)
+(*    call: it never ran, and what it took is given back. A line of a kind *)
+(*    that is not known tells nothing. A line that says a person           *)
 (*    rejected it tells nothing: an interrupt writes the same one whether  *)
 (*    the tool ran or its hook still held it. The outcome is unknown, as   *)
 (*    in rule 6. Any other line: it ran. A broken connection, a restart or *)
@@ -161,7 +165,8 @@
 (* 6. A line comes for every call, unless the agent's process ends first.  *)
 (*    Then nothing will ever tell. The outcome is unknown: a grant is not  *)
 (*    given back, and the person who gave it is told, who may give         *)
-(*    another. A seat is free, since nothing runs in it.                   *)
+(*    another. What is still to be told is read from the row, so a restart *)
+(*    forgets none. A seat is free, since nothing runs in it.              *)
 (* 7. The rules may still run when the hook has given up, so an allow and  *)
 (*    its row can come after the node read how the call ended. That        *)
 (*    reading is a row too, and is looked up from both sides: it settles   *)
@@ -170,8 +175,14 @@
 (* 8. A refused call that is repeated is a new call with an id of its own. *)
 (*    What the first one took is not its own while that is held. Given     *)
 (*    back, it goes to whichever call asks next.                           *)
-(* Left abstract: the 10 s (the bound may pass whenever the hook has no    *)
-(* connection); the rules' decision, which is any; which calls a grant     *)
+(* 9. A call is allowed only while the node's store has the row of its     *)
+(*    agent, read in the decision's own transaction. Without one the call  *)
+(*    is denied and the rules' word is not used. That deny stands for its  *)
+(*    id; the call made again once the row is there is decided anew.       *)
+(* Left abstract: the 10 s (the bound may pass at any step before the hook *)
+(* has its answer); how the agent's row comes and goes (it may at any      *)
+(* step); how the person is told (Link.tla's facts); the rules' decision,  *)
+(* which is any; which calls a grant                                       *)
 (* matches (AllowOnce.tla; here all are the same call); a grant's window;  *)
 (* what a resume writes for a call that was cut, which is no evidence;     *)
 (* that a tool's processes end with the agent's, or the node waits for     *)
@@ -226,6 +237,9 @@ Breaks == {
     "NoLineBack",       \* what an allow took is given back when no line can come any more
     "RejectedBack",     \* a line that a person rejected the call is taken as one that never ran
     "LateRowStays",     \* only a line read after what the allow took was written settles it
+    "BoundWhileApart",  \* the closed hook's bound does not count while a node holds its connection
+    "UnknownAsked",     \* the rules' word is used for a call whose agent has no row in the store
+    "ToldInMemory",     \* a restart forgets that the person is still to be told of an unknown take
     "SharesDoubt"       \* a repeated call is allowed with what the first one still holds
 }
 
@@ -285,6 +299,9 @@ VARIABLES
     ran,       \* ghost: the calls whose tool ran
     alive,     \* the agent's process on the node lives
     deaths,    \* its ends so far
+    known,     \* table: the node's store has the agent's row
+    told,      \* table: c -> the person was told that what c took is unknown: "no", "yes", or
+               \*      "lost" (a break's)
     prog,      \* w -> "none", "waiting", "woke" (read text, exit 2), "idle" (read
                \*      nothing, exit 0), "failed" (read an error), "gone" (ended unseen)
     \* w's hold, as Hold.tla's variables (HW)
@@ -318,7 +335,7 @@ VARIABLES
 eventVars == <<posts, inflight, toStore, toAck, rows, acked>>
 dialogVars == <<dialog, outcome, hook, conn, hold, written, sent, heard, typed, wrong>>
 openToolVars == <<call, cb, tconn, trow, tmarking, handed, twrong>>
-closedVars == <<ncall, nrow, take, deciding, seen, line, ran, alive, deaths>>
+closedVars == <<ncall, nrow, take, deciding, seen, line, ran, alive, deaths, known, told>>
 toolVars == <<openToolVars, closedVars>>
 waiterVars == <<prog, wconn, wrow, wmarking, wout, wwrong, cur, gave, mail, read, superseded>>
 stopVars == <<turn, stp, scb, capq, sconn, srow, smarking, sout, swrong, ccBlocks, fBlocks,
@@ -376,6 +393,8 @@ Init ==
     /\ ncall = [c \in NodeCalls |-> "none"] /\ nrow = [c \in NodeCalls |-> "none"]
     /\ take = [c \in NodeCalls |-> "none"] /\ line = [c \in NodeCalls |-> "none"]
     /\ deciding = {} /\ seen = {} /\ ran = {} /\ alive = TRUE /\ deaths = 0
+    /\ known \in (IF MaxNodeCalls = 0 THEN {TRUE} ELSE BOOLEAN)
+    /\ told = [c \in NodeCalls |-> "no"]
     /\ prog = [w \in Waiters |-> "none"]
     /\ wconn = [w \in Waiters |-> FALSE]
     /\ wrow = [w \in Waiters |-> "none"]
@@ -427,7 +446,10 @@ FrameworkDies ==
     /\ take' = IF Break = "TakeInMemory"
                  THEN [c \in NodeCalls |-> IF take[c] = "held" THEN "used" ELSE take[c]] ELSE take
     /\ deciding' = {}
-    /\ UNCHANGED <<nrow, seen, line, ran, alive, deaths>>
+    /\ told' = IF Break = "ToldInMemory"
+                 THEN [c \in NodeCalls |-> IF take[c] = "unknown" /\ told[c] = "no" THEN "lost"
+                                           ELSE told[c]] ELSE told
+    /\ UNCHANGED <<nrow, seen, line, ran, alive, deaths, known>>
     /\ UNCHANGED <<posts, rows, acked, dialog, outcome, heard, typed, cb>>
     /\ UNCHANGED <<wrow, wout, wwrong, gave, mail, read, superseded>>
     /\ UNCHANGED <<scb, capq, srow, sout, swrong, ccBlocks, toolsRun, paused, pauses, faults>>
@@ -647,14 +669,14 @@ ClosedOnly == UNCHANGED <<up, restarts, eventVars, dialogVars, openToolVars, wai
 CallMade(c) ==
     /\ alive /\ ncall[c] = "none" /\ \A d \in NodeCalls : d < c => ncall[d] # "none"
     /\ ncall' = [ncall EXCEPT ![c] = "asking"]
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths, known, told>>
 
 \* The hook reaches the node, which asks the rules unless the call has its row.
 CallAsked(c) ==
     /\ up /\ ncall[c] = "asking" /\ ncall' = [ncall EXCEPT ![c] = "in"]
     /\ deciding' = IF nrow[c] = "none" \/ Break = "DecidesAgain"
                      THEN deciding \cup {c} ELSE deciding
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, seen, line, ran, alive, deaths, known, told>>
 
 \* What an allow of c takes is there. A grant is gone once a call ran with it, or may have.
 Free(c) ==
@@ -664,19 +686,20 @@ Free(c) ==
 
 \* The rules decide, and the row and what an allow takes are written in one transaction. A call
 \* that has its row is not decided again. The rules do not know whether the hook still waits: it may
-\* have given up, or its agent's process may be gone.
+\* have given up, or its agent's process may be gone. Without the agent's row the call is denied.
 CallDecided(c) ==
     /\ up /\ c \in deciding /\ deciding' = deciding \ {c}
-    /\ \/ /\ Free(c) /\ nrow' = [nrow EXCEPT ![c] = "allow"]
+    /\ \/ /\ known \/ Break = "UnknownAsked"
+          /\ Free(c) /\ nrow' = [nrow EXCEPT ![c] = "allow"]
           /\ take' = [take EXCEPT ![c] = "held"]
        \/ nrow' = [nrow EXCEPT ![c] = "deny"] /\ UNCHANGED take
-    /\ ClosedOnly /\ UNCHANGED <<ncall, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, seen, line, ran, alive, deaths, known, told>>
 
 \* The rules gave no word in time, or what the call needs is held by another.
 CallDeadline(c) ==
     /\ up /\ c \in deciding /\ deciding' = deciding \ {c}
     /\ nrow' = [nrow EXCEPT ![c] = IF Break = "OpenAtDeadline" THEN "pass" ELSE "refuse"]
-    /\ ClosedOnly /\ UNCHANGED <<ncall, take, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, take, seen, line, ran, alive, deaths, known, told>>
 
 \* The answer goes out. The hook reads it, or the connection breaks first and it asks again. The
 \* node cannot tell the two apart.
@@ -684,47 +707,50 @@ CallAnswered(c) ==
     /\ up /\ ncall[c] = "in" /\ nrow[c] # "none"
     /\ \/ ncall' = [ncall EXCEPT ![c] = IF nrow[c] \in {"allow", "pass"} THEN "go" ELSE "refused"]
        \/ ncall' = [ncall EXCEPT ![c] = "asking"]
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths, known, told>>
 
+\* The hook's own bound, or its failure. It may pass while the node has the call, which may then be
+\* about to answer, or may hang and never answer.
 HookGivesUp(c) ==
-    /\ ncall[c] = "asking" /\ Break # "NoBound"
+    /\ ncall[c] = "asking" \/ (ncall[c] = "in" /\ Break # "BoundWhileApart")
+    /\ Break # "NoBound"
     /\ ncall' = [ncall EXCEPT ![c] = IF Break = "OpenAtBound" THEN "go" ELSE "refused"]
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths, known, told>>
 
 \* The tool runs, or Claude Code's own rules refuse the call after the hook allowed it.
 CallRuns(c) ==
     /\ ncall[c] = "go"
     /\ \/ ncall' = [ncall EXCEPT ![c] = "running"] /\ ran' = ran \cup {c}
        \/ ncall' = [ncall EXCEPT ![c] = "refused"] /\ UNCHANGED ran
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, alive, deaths, known, told>>
 
 CallEnds(c) ==
     /\ ncall[c] = "running" /\ ncall' = [ncall EXCEPT ![c] = "ended"]
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths, known, told>>
 
 \* A person interrupts the call, while its hook still holds it, before its tool runs or while it runs.
 CallInterrupted(c) ==
     /\ alive /\ ncall[c] \in {"asking", "in", "go", "running"}
     /\ ncall' = [ncall EXCEPT ![c] = "rejected"]
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, alive, deaths, known, told>>
 
 \* Claude Code writes the call's result line, soon but not at once. The one of an interrupt does not
 \* say whether the tool ran.
 LineWritten(c) ==
     /\ ncall[c] \in {"refused", "rejected", "ended"} /\ line[c] = "none"
     /\ line' = [line EXCEPT ![c] = IF ncall[c] = "ended" THEN "ran" ELSE ncall[c]]
-    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, ran, alive, deaths, known, told>>
 
 \* The agent's process ends at any step. A call with no line yet never gets one.
 AgentDies ==
     /\ alive /\ deaths < MaxDeaths /\ alive' = FALSE /\ deaths' = deaths + 1
     /\ ncall' = [c \in NodeCalls |->
                    IF ncall[c] # "none" /\ line[c] = "none" THEN "cut" ELSE ncall[c]]
-    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran>>
+    /\ ClosedOnly /\ UNCHANGED <<nrow, take, deciding, seen, line, ran, known, told>>
 
 AgentResumed ==
     /\ ~alive /\ alive' = TRUE
-    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, line, ran, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, line, ran, deaths, known, told>>
 
 \* The node reads how the call ended, once: its line, or, when the process that made the call is
 \* gone and its transcript is read to the end, that no line will come. What the call's allow took
@@ -739,19 +765,30 @@ EndRead(c) ==
                          [] line[c] = "rejected" ->
                               IF Break = "RejectedBack" THEN "back" ELSE "unknown"
                          [] OTHER -> IF Break = "NoLineBack" THEN "back" ELSE "unknown"]
-    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, line, ran, alive, deaths, known, told>>
 
 \* The allow was written after that reading. No hook was left to read it, so the call did not run.
 LateRowBack(c) ==
     /\ up /\ take[c] = "held" /\ c \in seen /\ Break \notin {"LateRowStays", "NeverBack"}
     /\ take' = [take EXCEPT ![c] = "back"]
-    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, seen, line, ran, alive, deaths, known, told>>
+
+\* The person who gave the grant is told that nothing says what became of it.
+PersonTold(c) ==
+    /\ up /\ Once /\ take[c] = "unknown" /\ told[c] = "no"
+    /\ told' = [told EXCEPT ![c] = "yes"]
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, line, ran, alive, deaths, known>>
+
+\* The agent's row is written, with its start or later, or is gone while a process still calls.
+AgentRowMoves ==
+    /\ up /\ MaxNodeCalls > 0 /\ known' = ~known
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, take, deciding, seen, line, ran, alive, deaths, told>>
 
 \* Under BackAtBreak: the call's connection is gone, and its answer is taken as not delivered.
 TakeGuessed(c) ==
     /\ Break = "BackAtBreak" /\ up /\ take[c] = "held" /\ ncall[c] # "in"
     /\ take' = [take EXCEPT ![c] = "back"]
-    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, seen, line, ran, alive, deaths>>
+    /\ ClosedOnly /\ UNCHANGED <<ncall, nrow, deciding, seen, line, ran, alive, deaths, known, told>>
 
 -----------------------------------------------------------------------------
 (* The waiter: one session's asyncRewake Stop hooks, each a hold (HW) *)
@@ -1016,8 +1053,8 @@ Next ==
          \/ CallMade(c) \/ CallAsked(c) \/ CallDecided(c) \/ CallDeadline(c) \/ CallAnswered(c)
          \/ HookGivesUp(c) \/ CallRuns(c) \/ CallEnds(c) \/ CallInterrupted(c)
          \/ LineWritten(c)
-         \/ EndRead(c) \/ LateRowBack(c) \/ TakeGuessed(c)
-    \/ AgentDies \/ AgentResumed
+         \/ EndRead(c) \/ LateRowBack(c) \/ TakeGuessed(c) \/ PersonTold(c)
+    \/ AgentDies \/ AgentResumed \/ AgentRowMoves
     \/ \E e \in Events : Posted(e) \/ Stored(e) \/ Acked(e) \/ AckedFirst(e) \/ StoredLate(e)
     \/ \E p \in Dialogs :
          \/ DialogOpens(p) \/ PersonAnswers(p) \/ HookTimesOut(p) \/ HoldStored(p)
@@ -1046,12 +1083,12 @@ Fairness ==
     /\ \A c \in Calls : WF_vars(ToolHeld(c)) /\ WF_vars(DecisionHanded(c))
                         /\ WF_vars(ToolMarked(c)) /\ WF_vars(ToolDeadline(c))
                         /\ WF_vars(ToolSettled(c))
-    \* The bound passes though the connection comes back and breaks again and again.
-    /\ \A c \in NodeCalls : WF_vars(CallAsked(c)) /\ WF_vars(CallDeadline(c))
-                            /\ WF_vars(CallAnswered(c)) /\ SF_vars(HookGivesUp(c))
+    \* The bound passes though the connection comes back and breaks again and again. The node's
+    \* steps on a call in hand get no fairness: a node that hangs ends no call, and the hook does.
+    /\ \A c \in NodeCalls : SF_vars(HookGivesUp(c))
                             /\ WF_vars(CallRuns(c)) /\ WF_vars(CallEnds(c))
                             /\ WF_vars(LineWritten(c)) /\ WF_vars(EndRead(c))
-                            /\ WF_vars(LateRowBack(c))
+                            /\ WF_vars(LateRowBack(c)) /\ WF_vars(PersonTold(c))
     /\ \A w \in Waiters : WF_vars(WaiterHeld(w)) /\ WF_vars(TurnedAway(w))
                           /\ WF_vars(HeartbeatFails(w)) /\ WF_vars(TextWritten(w))
                           /\ WF_vars(TextMarked(w)) /\ WF_vars(WaiterExpires(w))
@@ -1086,6 +1123,7 @@ TypeOK ==
     /\ line \in [NodeCalls -> {"none", "ran", "refused", "rejected"}]
     /\ deciding \subseteq NodeCalls /\ seen \subseteq NodeCalls
     /\ ran \subseteq NodeCalls /\ alive \in BOOLEAN /\ deaths \in 0..MaxDeaths
+    /\ known \in BOOLEAN /\ told \in [NodeCalls -> {"no", "yes", "lost"}]
     /\ prog \in [Waiters -> {"none", "waiting", "woke", "idle", "failed", "gone"}]
     /\ HW!TypeOK /\ cur \in 0..MaxWaiters
     /\ gave \in [Waiters -> 0..MaxTexts]
@@ -1158,15 +1196,22 @@ TakeIsTrue ==
       /\ take[c] = "back" => c \notin ran /\ ncall[c] \in {"refused", "rejected", "cut"}
       /\ take[c] = "used" => c \in ran
       /\ take[c] = "unknown" => line[c] \in {"none", "rejected"}
+      /\ told[c] = "yes" => take[c] = "unknown"
+
+\* No call is allowed at a moment when the store has no row of its agent.
+OnlyKnown == [][\A c \in NodeCalls : nrow[c] = "none" /\ nrow'[c] = "allow" => known]_vars
 
 \* A stored decision stands, however often its call is asked again.
 DecisionStands == [][\A c \in NodeCalls : nrow[c] # "none" => nrow'[c] = nrow[c]]_vars
 
-\* Every call on a node gets an answer or the hook's refusal.
+\* Every call on a node gets an answer or the hook's refusal, though the node hangs.
 NodeCallsEnd == \A c \in NodeCalls : ncall[c] \in {"asking", "in"} ~> ncall[c] \notin {"asking", "in"}
 
 \* What an allow took does not stay in doubt: it was used, is given back, or is told as unknown.
 TakeSettles == \A c \in NodeCalls : take[c] = "held" ~> take[c] # "held"
+
+\* The person hears of every grant whose outcome nothing tells.
+UnknownIsTold == \A c \in NodeCalls : (Once /\ take[c] = "unknown") ~> told[c] = "yes"
 
 \* A waiter's request gets one response: its text, or an empty one.
 WaiterOneResponse == HW!OneResponse

@@ -1,0 +1,137 @@
+# F-891 unit 5: the hooks on the node
+
+On another host an agent's `PreToolUse` hook is answered by that host's node. It fails closed: only the
+rules' word lets a call run. The workstation's hooks keep their behavior. This note has the model's
+change and the shape. No code is written yet.
+
+## What the models lacked
+
+| Spec | It lacked | Now |
+|---|---|---|
+| `Intake.tla` | The agent's row in the node's store | Rule 9: a call is allowed only while the row is there, read in the decision's own transaction. `OnlyKnown`, break `UnknownAsked` |
+| `Intake.tla` | A node that has the call and hangs. The hook's bound passed only while it had no connection | The bound counts from the hook's start. No step of the node on a call in hand is assumed to come, and each call still ends (`NodeCallsEnd`). Break `BoundWhileApart` |
+| `Intake.tla` | That the person is told of an unknown grant | `UnknownIsTold`, across a restart. Break `ToldInMemory` |
+| `NodeSwitch.tla` | A repeated call was the same call, and found the old row | It has a new id and is decided anew. `RepeatIsNew`, break `SameId` |
+| `NodeSwitch.tla` | The node's own deadline, and a bound while a node has the call | Both refuse. Break `OpenDeadline` |
+
+Rule 5's evidence names the classifier too. `CallRuns` had that step already: Claude Code refuses the
+call after the hook allowed it.
+
+## The model checks
+
+Fast configurations, one TLC at a time with one worker. The host was busy (load 99 to 216 on 12 cores), so
+the seconds are high.
+
+| Configuration | Distinct states | Before | Depth | Seconds |
+|---|---|---|---|---|
+| `Intake_NodeGrant` | 40,168 | 16,155 | 22 | 131 |
+| `Intake_NodeSeat` | 38,832 | 17,170 | 22 | 120 |
+| `NodeSwitch_Good` | 126 | 99 | 9 | 3 |
+| `NodeSwitch_Bad` | 174 | 139 | 11 | 3 |
+
+`bin/check-model Intake`: 38 of 38. `bin/check-model NodeSwitch`: 9 of 9. The five new breaks each fail on
+their own rule: `BoundWhileApart` and `ToldInMemory` on a temporal property, `UnknownAsked` on
+`OnlyKnown`, `SameId` on `RepeatIsNew`, `OpenDeadline` on `NotLetThrough`. After these runs only a comment
+in `Intake.tla` changed.
+
+**Not run:** `slow/Intake_NodeGrant3` and `slow/Intake_NodeSeat3`, with three calls. Both check the two
+new properties too. They had about 600,000 states before, so about 1.5 million are to be expected.
+
+## The shape
+
+### The hook program
+
+- On a node `PreToolUse` is a `command` hook with `onFailure: "block"` and a `timeout` of 15 s. The other
+  events stay as they are.
+- It is `sh` around `curl`, as the start's hook is. The secret comes from its file by the shell's own
+  `read` and reaches `curl` on file descriptor 3. The command's text names only the file.
+- It reads the hook's input once. Then it posts, and posts again after a short pause, until 10 s after
+  its start. Each `curl` gets only the time that is left. The call's `tool_use_id` is in the input, so
+  each post has the same id.
+- Only status 200 with a body is an answer, and is printed. Anything else is no word: an empty body, a 401,
+  a 503, a broken connection. At the bound it writes the text to stderr and exits with 2.
+- A secret's file that cannot be read refuses the call too. Today's hooks exit with 0 there.
+- The text is always "caf gave no answer in time. Repeat the call."
+
+### `Intake` on a node
+
+One option, `closed: true`. Without it nothing changes.
+
+| Case | Workstation | Node |
+|---|---|---|
+| The deadline (5 s) | Empty body | A stored deny with the text |
+| The callback crashes, or answers out of shape | Empty body | The same stored deny |
+| The callback passes | Empty body, no decision in the row | A stored `{}`: the rules have no objection, and Claude Code's own rules decide |
+| A second post of the call's id | The row's decision, or an empty body | The row's decision, or it waits for the one being made |
+| The store is busy past the deadline | Empty body | 503: no word, since nothing is stored |
+| The node stops | Empty body | 503 for a `PreToolUse`, so the hook asks the next node |
+| No row for the session's agent | The callback is asked, with no agent | A stored deny, and the callback is not asked |
+
+A row that a restart left as held has no decision. The next post of its id is decided anew.
+
+### The agent's row
+
+`Intake` already takes `agent:`, a lookup by account and session. On a node it reads `Sessions`' own row in
+`agents` of `node.db`, in the transaction that writes the decision. Unit 4 writes that row before the
+process starts. Unit 5 writes nothing there and adds no table for it. Its tests write the row themselves
+until unit 4d has landed.
+
+### The rules on the node
+
+- The app's `pre_tool_use`, `post_tool_use` and `stop` run as they are.
+- The check of a background command's stdin runs. It reads only the call.
+- A heavy command is denied with a reason, until unit 10.
+- A move's drain does not run, until unit 15.
+- A rule that reads the instance's state says so when it is registered, and is denied with a reason.
+  Unit 8 gives it a way to ask.
+
+### What an allow took
+
+- The grant is a row in the node's store: bound to a call's id in the transaction that stores the
+  decision, then `held`, `used`, `back` or `unknown`.
+- The call's line in the transcript settles it. `permission-rule` and the classifier's three kinds
+  (`automode-blocked`, `automode-unavailable`, `automode-parsing-error`) give it back. A result with no
+  denial kind says used. `user-rejected`, a kind that is not known, and a process that is gone with no
+  line say unknown.
+- `unknown` is written with its fact for the instance in one commit (`Link.Node.write/2`), which shows it
+  to the person. So a restart forgets none.
+- How a person's allow reaches a node is unit 9's order. Until then the grant is given by a call on the
+  node, in tests.
+- No seat is built. No allow takes one today.
+
+### A lent account
+
+On a node only a `StopFailure` marks a lent account. `LoginEvents` runs there, and a mark from a screen
+is refused for a lent account.
+
+### Secrets
+
+`Intake` hides its state, its last message and its stack's arguments in a crash. The secret goes to
+`curl` only, and no function takes it with the command's text.
+
+## The split
+
+| Part | What | Lines | Needs |
+|---|---|---|---|
+| 5a | `Intake` closed: the table above, the deny without a row, the crash hides. The design's lines on decision 9 | 400 | Nothing |
+| 5b | The hook program, and `Accounts` writes it for a node. Tested with a real `sh` and `curl` against a listener that is down, hangs, breaks and answers | 300 | Nothing |
+| 5c | The tree: `Intake`, its listener and its drain on a node, the rules above, `LoginEvents` and the lent account | 400 | 5a, 5b, unit 4d |
+| 5d | The grant's row, the reader of the evidence, the fact for the person | 450 | 5a; unit 4d, which starts `Transcripts` there |
+
+5a and 5b can be built at the same time. The lines are guesses.
+
+## Findings
+
+### new-1. The hook's timeout must leave room for its last ask
+
+What happened: today's tool hooks have a `timeout` of 10 s, and the closed hook holds a call for 10 s. Why:
+with both at 10 s, Claude Code could end the program before it prints its text. The call is refused either
+way, but the agent does not read what to do. What I did: the shape gives this one hook 15 s. What the
+design should change: nothing.
+
+### new-2. A row that says "passed" does not say who let the call go
+
+What happened: today a pass by the callback, a crash of it and an answer out of shape are all stored as
+`passed` with no decision. Why: on the workstation all three have the same effect. On a node only the first
+is the rules' word. What I did: the shape stores a decision for each on a node. What the design should
+change: nothing on the workstation.
