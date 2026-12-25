@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.NodeTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
-  alias CodingAgentFramework.{Accounts.Declared, Accounts.LiveKeys, Prompts, Tmux}
+  alias CodingAgentFramework.{Accounts, Accounts.Declared, Accounts.LiveKeys, Prompts}
+  alias CodingAgentFramework.{Sessions, Stream, Tmux}
 
   # The order an instance started its parts in before the tree was split in two lists, with
   # `waits` (F-888), added since.
@@ -56,6 +57,9 @@ defmodule CodingAgentFramework.NodeTest do
     own = [role: :node, instance: name(host), commit: "c1", workstation: host]
     own = own ++ [claude: claude(dir, host), ports: %{intake: free_port()}]
     {:ok, c} = Config.new(fields(dir, home || Path.join(dir, "home-#{host}")) ++ own)
+    # A delegate's viewer starts the server of this home; with none it is not there to end.
+    {:ok, server} = CodingAgentFramework.server(c)
+    on_exit(fn -> Tmux.kill_server(server) end)
     c
   end
 
@@ -86,16 +90,95 @@ defmodule CodingAgentFramework.NodeTest do
 
     # Its one database is its own, and the parts an instance would make are not there.
     assert File.exists?(Path.join(c.home, "node.db"))
-    for none <- ["caf.db", "tmux.sock", "d", "ws", "parts"], do: refute_file(c, none)
+    for none <- ["caf.db", "tmux.sock", "ws", "parts"], do: refute_file(c, none)
     assert CodingAgentFramework.home_kind(c) == {:ok, :node}
 
     # The hooks' port answers no one: no listener runs on a node yet.
     assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", c.ports.intake, [], 1_000)
     # What an agent waits for is held by the instance, whose jobs and mailbox it needs (F-888).
     assert CodingAgentFramework.waits(c.instance) == {:unknown, {:no_part, :waits}}
-    # With no tmux server a login has no window.
+    # A person logs in from a panel, and a node has none.
     parts = CodingAgentFramework.parts(sup)
     assert {:refused, :no_login} = Logins.login_start(parts.logins, "work")
+  end
+
+  # Two hosts, each with an agent of the same name, whose row has the same id in each `node.db`.
+  test "a node runs a delegate on its own file, and keeps it when its tree starts again", ctx do
+    [mac, pi] = for host <- ["mac", "pi"], do: delegate(ctx.dir, host)
+    assert mac.row.id == pi.row.id
+    assert mac.row.pid != pi.row.pid
+    assert mac.row.viewer == "open"
+
+    before = say(mac, mac.parts, "go on")
+    stop(mac.c)
+    parts = CodingAgentFramework.parts(start(mac.c))
+    # The same process, found by its row and its record, reads the next message.
+    later = say(mac, parts, "and now")
+    assert row(mac.c).pid == mac.row.pid
+    assert row(mac.c).status == "running"
+
+    # Each message went in once, and none to the other host's agent.
+    taken = for u <- [mac.first, before, later], do: "message " <> u
+    assert Enum.filter(HeadlessStandIn.taken(mac.dir), &(&1 =~ "message")) == taken
+
+    assert Enum.filter(HeadlessStandIn.taken(pi.dir), &(&1 =~ "message")) == [
+             "message " <> pi.first
+           ]
+
+    idle(mac, parts)
+    # Every stop names the bound of a press, though a delegate has no pane to press in.
+    assert {:ok, _} = Sessions.stop(parts.sessions, "d1", press: 60_000)
+    assert row(mac.c).status == "stopped"
+    assert row(pi.c).status == "running"
+    # What only an instance can tell a sweep is not there, so none is made.
+    assert Sessions.sweep(parts.sessions, ["d1"]) == {:refused, :no_uses}
+    for c <- [mac.c, pi.c], do: refute_file(c, "caf.db")
+  end
+
+  defp delegate(dir, host) do
+    c = node_config(dir, host)
+    own = Path.join(dir, "agent-#{host}")
+    claude = HeadlessStandIn.write!(own)
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    parts = CodingAgentFramework.parts(start(c))
+    {:ok, accounts} = Accounts.new(c.home, c.accounts)
+    {:ok, account} = Accounts.ready(accounts, "work")
+    first = %{uuid: Stream.uuid(), text: "begin"}
+
+    launch = [role: :delegate, parent: "main", cwd: own, claude: claude, model: "opus"]
+    launch = launch ++ [env: c.env, tool_timeout: 3_600_000, first: first]
+    assert {:ok, %{session_id: sid}} = Sessions.start(parts.sessions, "d1", account, launch)
+    %{c: c, dir: own, parts: parts, sid: sid, first: first.uuid, row: row(c)}
+  end
+
+  defp row(c) do
+    {:ok, agents} = Sessions.Agents.open(Path.join(c.home, "node.db"), c.workstation)
+    Sessions.Agents.get(agents, "d1")
+  end
+
+  # Waits until the agent is between two turns, as its `Stream` read it.
+  defp idle(agent, parts) do
+    assert {:ok, _} =
+             await(fn ->
+               with {:ok, %{rows: rows}} <- Stream.rows(parts.stream),
+                    %{idle: true} = row <- Enum.find(rows, &(&1.session == agent.sid)),
+                    do: {:ok, row},
+                    else: (other -> {:not_yet, other})
+             end)
+  end
+
+  # Sends `text` between two turns, and answers its uuid once the agent took it.
+  defp say(agent, parts, text) do
+    idle(agent, parts)
+    assert {:ok, %{uuid: uuid}} = Stream.write(parts.stream, agent.sid, {:message, text})
+
+    assert {:ok, _} =
+             await(fn ->
+               taken = HeadlessStandIn.taken(agent.dir)
+               if "message #{uuid}" in taken, do: {:ok, taken}, else: {:not_yet, taken}
+             end)
+
+    uuid
   end
 
   defp refute_file(c, name), do: refute(File.exists?(Path.join(c.home, name)))

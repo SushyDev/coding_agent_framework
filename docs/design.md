@@ -1462,8 +1462,11 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   *node* of another host. The tree is two lists of children, one after the other: the parts that
   run beside the agents, then the parts that hold a row or a decision of the whole instance. An
   instance starts both. A node starts those of the first list it has a use for, then two of its
-  own: its end of the link (`Link.Node`) and `Logins.Facts` (`Config.node_parts/0`). It opens no
-  listener and starts no tmux server yet. Its home is its own, with one database, `node.db`,
+  own: its end of the link (`Link.Node`) and `Logins.Facts` (`Config.node_parts/0`). `Registry`,
+  `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
+  So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
+  it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
+  of the node's own home. It opens no listener yet. Its home is its own, with one database, `node.db`,
   which is also the mark of its kind: a node is refused on an instance's home and an instance on
   a node's, `{:home_kind, recorded}`, before either writes anything.
 - **One agent process per agent.** `Sessions` keeps a `DynamicSupervisor` of agent processes,
