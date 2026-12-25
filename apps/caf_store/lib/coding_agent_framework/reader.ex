@@ -211,7 +211,7 @@ defmodule CodingAgentFramework.Reader do
   end
 
   @doc "The rows with these ids within `filter`; an id with no row there is absent."
-  @spec rows_by_id(meta, Store.db(), [integer], scope) :: [map]
+  @spec rows_by_id(meta, Store.db(), [integer | String.t()], scope) :: [map]
   def rows_by_id(meta, db, ids, filter \\ []) do
     db
     |> Store.rows_by_id(meta.table, columns(meta), ids, filter)
@@ -359,7 +359,7 @@ defmodule CodingAgentFramework.Reader do
   `failed_at` answers `{:unknown, {failed, at, problem}}`, so the fold keeps the last good rows.
   An id is global to the table, so a row of another scope is absent from the answer.
   """
-  @spec source_read(meta, Store.db(), keyword, :all | [integer]) ::
+  @spec source_read(meta, Store.db(), keyword, :all | [integer | String.t()]) ::
           :unread | {:ok, map} | {:unknown, term}
   def source_read(%{reads: nil} = meta, db, opts, ids) do
     filter = for k <- Map.get(meta, :filter, []), do: {k, Keyword.fetch!(opts, k)}

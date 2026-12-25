@@ -23,7 +23,8 @@ defmodule CodingAgentFramework.Tracker do
   not answered `:loading` for the kind. An app asks again on it, and needs no timer.
 
   A reader's cue (`cue/2`, which `Cues` hands it for every topic) names a topic and
-  row ids; the `Tracker` re-reads those rows from the table by id. A cue is never the data, so
+  row ids, integers or texts as its table has them; the `Tracker` re-reads those rows from the
+  table by id, and `[]` names none. A cue is never the data, so
   cues may come late, twice, out of order or before their rows. An id read and absent is
   dropped: `Intake`'s prune cues the ids it deleted, and so they leave the view (F-341). A cue for a source still
   `:unread`, or one with no list of ids, re-reads the whole topic; a cue for an unknown topic,
@@ -271,7 +272,8 @@ defmodule CodingAgentFramework.Tracker do
 
   @impl true
   def handle_cast({:cue, %{topic: topic, ids: ids}}, state) when is_list(ids) do
-    if Enum.all?(ids, &is_integer/1),
+    # A table's ids are integers or, as `Jobs`' are, texts (F-905).
+    if Enum.all?(ids, &(is_integer(&1) or is_binary(&1))),
       do: {:noreply, cued(state, topic, ids)},
       else: {:noreply, cued(state, topic, :all)}
   end
