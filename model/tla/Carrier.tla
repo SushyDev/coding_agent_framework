@@ -18,6 +18,12 @@
 (*    from the cut. A dial that fails in between does not start the count  *)
 (*    again. A connection with no hello is no word from the host: it       *)
 (*    neither ends the count nor takes the state away. A hello does both.  *)
+(* 5. ssh's keepalive asks the host's sshd, and says nothing of the node.  *)
+(*    So once no line came for a while, the instance asks the node itself. *)
+(*    Any line is a word from the node, not only the answer. A node that   *)
+(*    says nothing for the bound after the question is let go of. The      *)
+(*    bound is longer than a node that lives may take: it handles one      *)
+(*    thing at a time, and the question waits behind what it has begun.    *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Link.Carrier and .Link.Dial (the dials),    *)
 (* .Link.Listener (the node's socket) and .Link.Heard (the state unheard). *)
@@ -33,12 +39,19 @@
 (* agrees on nothing (another version, a store that is ahead) is a word    *)
 (* from the host all the same, so here every hello is one that agrees.     *)
 (* Nothing reads the state unheard to decide: here nothing can.            *)
+(* A node that hangs keeps its connections, and the kernel takes new ones  *)
+(* for it: here such a dial waits, with no hello, until the node goes on.  *)
+(* In the code it ends with no hello, and the next one waits. The rows     *)
+(* down are left out: the node says each that it stored, which is a word.  *)
+(* Time is urgent only where rule 5 is checked (Ask > 0): no tick passes   *)
+(* while the instance has a line to read or a question to ask, or while a  *)
+(* node that lives has had a line for Busy ticks.                          *)
 (*                                                                         *)
 (* Fairness: the instance's dial and all it reads, the arrival of the      *)
 (* connection it holds, what the node reads and sends, and time. Cuts and  *)
 (* restarts of the node get none and are bounded. Nor does the node's      *)
 (* notice that a connection ended, or the late arrival of one that was let *)
-(* go of: neither may ever come.                                           *)
+(* go of: neither may ever come. A node that hangs may hang for ever.      *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_Carrier_<value>.cfg that TLC must fail.                         *)
@@ -50,6 +63,10 @@ CONSTANTS
     MaxRestarts, \* restarts of the node, each with its store or with a new one
     MaxFacts,    \* the facts each store of the node holds
     Away,        \* TRUE: the host is off, and ssh refuses each dial
+    MaxHangs,    \* the times the node hangs while its host and its connections live
+    Ask,         \* the ticks without a line after which the instance asks, or 0: rule 5 is left out
+    Answer,      \* the ticks after the question in which a line must come
+    Busy,        \* the most ticks that a node that lives takes to read its next line
     Bound,       \* the ticks without a hello after which the host is shown as unheard
     Break        \* "none", or the rule changed (see Breaks)
 
@@ -60,19 +77,24 @@ Breaks == {
     "OldEndCuts",     \* the end of a connection that was let go of ends the new one
     "TimerStays",     \* a hello does not take back the timer that a cut had set
     "ConnectIsHeard", \* a connection with no hello takes the state unheard away
-    "DialRearms"      \* each dial that fails starts the count again
+    "DialRearms",     \* each dial that fails starts the count again
+    "NoQuestion",     \* the instance trusts ssh's keepalive alone
+    "ShortBound"      \* the bound for the answer is the time of one line, not of two
 }
 
 ASSUME
-    /\ {MaxCuts, MaxRestarts, MaxFacts, Bound} \subseteq Nat /\ Bound > 0
+    /\ {MaxCuts, MaxRestarts, MaxFacts, MaxHangs, Ask, Answer, Busy, Bound} \subseteq Nat
+    /\ Bound > 0 /\ (Ask > 0 => Answer >= 2 * Busy /\ Busy > 0)
     /\ Away \in BOOLEAN
     /\ Break \in Breaks
 
 \* One dial at first, one for each cut and restart, and one for each connection that arrives after
-\* the instance let go of it, which ends the one that is up.
-MaxDials == 1 + 2 * MaxCuts + MaxRestarts
+\* the instance let go of it, which ends the one that is up. One more for each time the node hangs.
+MaxDials == 1 + 2 * MaxCuts + MaxRestarts + MaxHangs
 Conns == 1..MaxDials
 Off == Bound + 1
+Question == MaxFacts + 1 \* in `down`, beside the facts applied
+Patience == Ask + (IF Break = "ShortBound" THEN Busy ELSE Answer)
 
 VARIABLES
     \* The instance.
@@ -83,6 +105,8 @@ VARIABLES
     applied, \* the facts applied
     timer,   \* ticks until the host is shown as unheard, or Off
     shown,   \* the host is shown as unheard
+    silent,  \* the ticks since a line came on the connection that is up
+    asked,   \* the question went out since then
     \* The node.
     came,    \* the connections that reached its socket
     its,     \* the one it holds, or 0
@@ -90,19 +114,24 @@ VARIABLES
     store,   \* its store's id
     fsent,   \* the facts sent on the connection it holds
     left,    \* the connections it let go of whose end it did not see yet
+    hung,    \* it does nothing, while its host and its connections live
+    held,    \* the ticks its next line has waited
     \* On the way: c -> the lines, oldest first.
     up,      \* to the instance: <<"hello", store, 0>> or <<"fact", store, n>>
-    down,    \* to the node: the facts applied, which is all of the hello that counts here
+    down,    \* to the node: the facts applied, all of the hello that counts here, or the Question
     \* Bounds and ghosts.
-    cuts, restarts,
+    cuts, restarts, hangs,
     quiet,   \* ghost: the ticks since the last hello's connection ended, at most Bound
-    mixed    \* ghost: a fact of one store was counted in another's numbering
+    mixed,   \* ghost: a fact of one store was counted in another's numbering
+    doubt    \* ghost: the node hung at some time since the last line came
 
 inst == <<dials, mine, state, knows, applied>>
 view == <<timer, shown, quiet>>
 node == <<came, its, nstate, store, fsent, left>>
 faults == <<cuts, restarts>>
-vars == <<inst, view, node, up, down, faults, mixed>>
+ask == <<silent, asked, doubt>>
+live == <<hung, held, hangs>>
+vars == <<inst, view, node, up, down, faults, mixed, ask, live>>
 
 -----------------------------------------------------------------------------
 
@@ -112,6 +141,8 @@ Init ==
     /\ came = {} /\ its = 0 /\ nstate = "down" /\ store = 1 /\ fsent = 0 /\ left = {}
     /\ up = [c \in Conns |-> <<>>] /\ down = [c \in Conns |-> <<>>]
     /\ cuts = 0 /\ restarts = 0 /\ mixed = FALSE
+    /\ silent = 0 /\ asked = FALSE /\ doubt = FALSE
+    /\ hung = FALSE /\ held = 0 /\ hangs = 0
 
 -----------------------------------------------------------------------------
 \* The instance.
@@ -122,31 +153,49 @@ Dial ==
     /\ IF Break = "ConnectIsHeard"
          THEN shown' = FALSE /\ timer' = Bound /\ UNCHANGED quiet
          ELSE UNCHANGED view
-    /\ UNCHANGED <<knows, applied, node, up, down, faults, mixed>>
+    /\ UNCHANGED <<knows, applied, node, up, down, faults, mixed, ask, live>>
 
 \* A dial that ends before it reaches a node. It changes nothing.
 Refused ==
     /\ mine = 0
     /\ timer' = IF Break = "DialRearms" /\ timer # Off THEN Bound ELSE timer
-    /\ UNCHANGED <<inst, shown, quiet, node, up, down, faults, mixed>>
+    /\ UNCHANGED <<inst, shown, quiet, node, up, down, faults, mixed, ask, live>>
+
+\* A line came, or the connection ended.
+Word == silent' = 0 /\ asked' = FALSE /\ doubt' = hung
 
 \* The instance lets go of its connection. The count starts only when a host that was heard is not.
 LetGo ==
     /\ mine' = 0 /\ state' = "down"
     /\ IF state = "up" THEN timer' = Bound /\ quiet' = 0 ELSE UNCHANGED <<timer, quiet>>
     /\ UNCHANGED <<dials, knows, applied, shown>>
+    /\ Word
 
 \* The ssh died, its keepalive had no answer, or no hello came in time. The node may not know.
 Cut ==
     /\ mine # 0 /\ cuts < MaxCuts
     /\ cuts' = cuts + 1 /\ LetGo
-    /\ UNCHANGED <<node, up, down, restarts, mixed>>
+    /\ UNCHANGED <<node, up, down, restarts, mixed, live>>
 
 \* The node let go of it, and all that it had said was read.
 SeeEnd ==
     /\ mine # 0 /\ mine \in came /\ mine # its /\ up[mine] = <<>>
     /\ LetGo
-    /\ UNCHANGED <<node, up, down, faults, mixed>>
+    /\ UNCHANGED <<node, up, down, faults, mixed, live>>
+
+\* No line came for a while: the instance asks. It asks once until a line comes.
+MustAsk == Ask > 0 /\ Break # "NoQuestion" /\ state = "up" /\ ~asked /\ silent >= Ask
+
+AskNode ==
+    /\ MustAsk
+    /\ asked' = TRUE /\ down' = [down EXCEPT ![mine] = Append(@, Question)]
+    /\ UNCHANGED <<inst, view, node, up, faults, mixed, silent, doubt, live>>
+
+\* Nor did one come for the bound after the question.
+GiveUp ==
+    /\ state = "up" /\ asked /\ silent = Patience /\ up[mine] = <<>>
+    /\ LetGo
+    /\ UNCHANGED <<node, up, down, faults, mixed, live>>
 
 \* What a line does. A fact is applied if it has the next number (Link.tla, rule 1).
 Take(line) ==
@@ -157,15 +206,15 @@ Take(line) ==
            /\ timer' = IF Break = "TimerStays" THEN timer ELSE Off
            /\ down' = [down EXCEPT ![mine] = Append(@, applied')]
            /\ UNCHANGED <<dials, mine, mixed>>
-      ELSE /\ IF state = "up" /\ line[3] = applied + 1
+      ELSE /\ IF state = "up" /\ line[1] = "fact" /\ line[3] = applied + 1
                 THEN applied' = applied + 1 /\ mixed' = (mixed \/ line[2] # knows)
                 ELSE UNCHANGED <<applied, mixed>>
            /\ UNCHANGED <<dials, mine, state, knows, view, down>>
 
 Read ==
     /\ mine # 0 /\ up[mine] # <<>>
-    /\ Take(Head(up[mine])) /\ up' = [up EXCEPT ![mine] = Tail(@)]
-    /\ UNCHANGED <<node, faults>>
+    /\ Take(Head(up[mine])) /\ up' = [up EXCEPT ![mine] = Tail(@)] /\ Word
+    /\ UNCHANGED <<node, faults, live>>
 
 \* A line of a connection that was let go of.
 ReadLate ==
@@ -175,71 +224,95 @@ ReadLate ==
         /\ IF Break = "LateLineRead" /\ mine # 0
              THEN Take(Head(up[c]))
              ELSE UNCHANGED <<inst, view, down, mixed>>
-        /\ UNCHANGED <<node, faults>>
+        /\ UNCHANGED <<node, faults, ask, live>>
 
 -----------------------------------------------------------------------------
-\* The state unheard.
+\* Time, and the state unheard.
+
+Waits == its # 0 /\ down[its] # <<>> \* a line for the node
+Counts == Ask > 0 /\ state = "up" /\ silent < Patience
+
+\* What a side that lives does before the next tick.
+Urgent ==
+    \/ mine # 0 /\ up[mine] # <<>>
+    \/ MustAsk
+    \/ Waits /\ ~hung /\ held = Busy
 
 Tick ==
-    /\ timer \in 1..Bound \/ (state # "up" /\ quiet < Bound)
+    /\ timer \in 1..Bound \/ (state # "up" /\ quiet < Bound) \/ Counts
+    /\ Ask > 0 => ~Urgent
+    /\ silent' = IF Counts THEN silent + 1 ELSE silent
+    /\ held' = IF Ask > 0 /\ Waits /\ ~hung THEN held + 1 ELSE held
     /\ timer' = IF timer \in 1..Bound THEN timer - 1 ELSE timer
     /\ quiet' = IF state # "up" /\ quiet < Bound THEN quiet + 1 ELSE quiet
-    /\ UNCHANGED <<inst, shown, node, up, down, faults, mixed>>
+    /\ UNCHANGED <<inst, shown, node, up, down, faults, mixed, asked, doubt, hung, hangs>>
 
 Show ==
     /\ timer = 0
     /\ timer' = Off /\ shown' = TRUE
-    /\ UNCHANGED <<inst, quiet, node, up, down, faults, mixed>>
+    /\ UNCHANGED <<inst, quiet, node, up, down, faults, mixed, ask, live>>
 
 -----------------------------------------------------------------------------
 \* The node.
 
 \* A connection reaches the socket, perhaps after the instance let go of it. The node speaks first.
 Arrive(c) ==
-    /\ c <= dials /\ c \notin came /\ came' = came \cup {c}
+    /\ ~hung /\ c <= dials /\ c \notin came /\ came' = came \cup {c}
     /\ IF Break = "KeepsOld" /\ its # 0
-         THEN UNCHANGED <<its, nstate, store, fsent, left, up>>
-         ELSE /\ its' = c /\ nstate' = "greeting" /\ fsent' = 0
+         THEN UNCHANGED <<its, nstate, store, fsent, left, up, held>>
+         ELSE /\ held' = 0 /\ its' = c /\ nstate' = "greeting" /\ fsent' = 0
               /\ left' = IF its = 0 THEN left ELSE left \cup {its}
               /\ up' = [up EXCEPT ![c] = <<<<"hello", store, 0>>>>]
               /\ UNCHANGED store
-    /\ UNCHANGED <<inst, view, down, faults, mixed>>
+    /\ UNCHANGED <<inst, view, down, faults, mixed, ask, hung, hangs>>
 
 NodeRead ==
-    /\ its # 0 /\ down[its] # <<>>
-    /\ nstate' = "up" /\ fsent' = Head(down[its])
-    /\ down' = [down EXCEPT ![its] = Tail(@)]
-    /\ UNCHANGED <<inst, view, came, its, store, left, up, faults, mixed>>
+    /\ ~hung /\ its # 0 /\ down[its] # <<>>
+    /\ IF Head(down[its]) = Question
+         THEN up' = [up EXCEPT ![its] = Append(@, <<"here", store, 0>>)] /\ UNCHANGED <<nstate, fsent>>
+         ELSE nstate' = "up" /\ fsent' = Head(down[its]) /\ UNCHANGED up
+    /\ down' = [down EXCEPT ![its] = Tail(@)] /\ held' = 0
+    /\ UNCHANGED <<inst, view, came, its, store, left, faults, mixed, ask, hung, hangs>>
 
 SendFact ==
-    /\ nstate = "up" /\ fsent < MaxFacts
+    /\ ~hung /\ nstate = "up" /\ fsent < MaxFacts
     /\ fsent' = fsent + 1 /\ up' = [up EXCEPT ![its] = Append(@, <<"fact", store, fsent + 1>>)]
-    /\ UNCHANGED <<inst, view, came, its, nstate, store, left, down, faults, mixed>>
+    /\ UNCHANGED <<inst, view, came, its, nstate, store, left, down, faults, mixed, ask, live>>
 
 \* The node sees that its connection ended.
 NodeSeeEnd ==
-    /\ its # 0 /\ its # mine
-    /\ its' = 0 /\ nstate' = "down"
-    /\ UNCHANGED <<inst, view, came, store, fsent, left, up, down, faults, mixed>>
+    /\ ~hung /\ its # 0 /\ its # mine
+    /\ its' = 0 /\ nstate' = "down" /\ held' = 0
+    /\ UNCHANGED <<inst, view, came, store, fsent, left, up, down, faults, mixed, ask, hung, hangs>>
 
 \* It sees the end of one that it let go of.
 OldEnd ==
     \E c \in left :
-        /\ left' = left \ {c}
+        /\ ~hung /\ left' = left \ {c}
         /\ IF Break = "OldEndCuts" THEN its' = 0 /\ nstate' = "down" ELSE UNCHANGED <<its, nstate>>
-        /\ UNCHANGED <<inst, view, came, store, fsent, up, down, faults, mixed>>
+        /\ UNCHANGED <<inst, view, came, store, fsent, up, down, faults, mixed, ask, live>>
 
 \* The node starts again, on its store or on a new one. Its connections end.
 Restart ==
     /\ restarts < MaxRestarts /\ restarts' = restarts + 1
     /\ store' \in {store, store + 1}
-    /\ its' = 0 /\ nstate' = "down" /\ fsent' = 0 /\ left' = {}
-    /\ UNCHANGED <<inst, view, came, up, down, cuts, mixed>>
+    /\ its' = 0 /\ nstate' = "down" /\ fsent' = 0 /\ left' = {} /\ hung' = FALSE /\ held' = 0
+    /\ UNCHANGED <<inst, view, came, up, down, cuts, mixed, ask, hangs>>
+
+\* The node's process stops doing anything, and may go on later. Its connections stay open.
+Hang ==
+    /\ ~hung /\ hangs < MaxHangs
+    /\ hung' = TRUE /\ hangs' = hangs + 1 /\ doubt' = TRUE
+    /\ UNCHANGED <<inst, view, node, up, down, faults, mixed, silent, asked, held>>
+
+GoOn ==
+    /\ hung /\ hung' = FALSE
+    /\ UNCHANGED <<inst, view, node, up, down, faults, mixed, ask, held, hangs>>
 
 -----------------------------------------------------------------------------
 
 Next ==
-    \/ Dial \/ Refused \/ Cut \/ SeeEnd \/ Read \/ ReadLate
+    \/ Dial \/ Refused \/ Cut \/ SeeEnd \/ Read \/ ReadLate \/ AskNode \/ GiveUp \/ Hang \/ GoOn
     \/ Tick \/ Show
     \/ (\E c \in Conns : Arrive(c)) \/ NodeRead \/ SendFact \/ NodeSeeEnd \/ OldEnd \/ Restart
 
@@ -247,6 +320,7 @@ Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Dial) /\ WF_vars(SeeEnd) /\ WF_vars(Read) /\ WF_vars(Tick) /\ WF_vars(Show)
     /\ WF_vars(mine # 0 /\ Arrive(mine)) /\ WF_vars(NodeRead) /\ WF_vars(SendFact)
+    /\ WF_vars(AskNode) /\ WF_vars(GiveUp)
 
 -----------------------------------------------------------------------------
 
@@ -257,6 +331,8 @@ TypeOK ==
     /\ came \subseteq 1..dials /\ its \in {0} \cup came /\ nstate \in {"down", "greeting", "up"}
     /\ store \in 1..(MaxRestarts + 1) /\ fsent \in 0..MaxFacts /\ left \subseteq came
     /\ cuts \in 0..MaxCuts /\ restarts \in 0..MaxRestarts /\ mixed \in BOOLEAN
+    /\ silent \in 0..Patience /\ asked \in BOOLEAN /\ doubt \in BOOLEAN
+    /\ hung \in BOOLEAN /\ held \in 0..Busy /\ hangs \in 0..MaxHangs
 
 \* The bound on the dials hides nothing: one is left whenever the instance needs one.
 DialsLeft == mine = 0 => dials < MaxDials
@@ -276,8 +352,16 @@ ShownAtLast == (state # "up" /\ quiet = Bound) ~> (shown \/ state = "up")
 \* The node drops the connection that the instance holds only for a newer arrival, or as it ends.
 EndIsItsOwn == [][its # 0 /\ its' = 0 => its # mine \/ restarts' # restarts]_vars
 
-\* Once the faults are over, both sides are up on one connection, and all facts are applied.
+\* A node that hangs for good is shown, though its host answers every keepalive.
+HungIsShown == <>[]hung => <>[]shown
+
+\* A connection that both sides hold is given up only if the node hung: never for a node at work.
+KeptIfAlive ==
+    [][state = "up" /\ mine' = 0 /\ cuts' = cuts /\ mine = its => doubt]_vars
+
+\* Once the faults are over, and the node does not hang for good, both sides are up on one
+\* connection, and all facts are applied.
 HeardAtLast ==
-    <>[](state = "up" /\ nstate = "up" /\ mine = its /\ knows = store /\ applied = MaxFacts)
+    <>[]~hung => <>[](state = "up" /\ nstate = "up" /\ mine = its /\ knows = store /\ applied = MaxFacts)
 
 =============================================================================
