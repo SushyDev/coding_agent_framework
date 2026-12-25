@@ -52,11 +52,21 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
     assert {%{@key => %{state: :writing, before: {:ok, 0}, was: {:ok, 1}}}, %{@key => 4}} =
              LiveKeys.decide(removing, held, declared(5, 4), 6)
 
-    # Any other value is the person's, and so is 1 once the file was seen to hold 3.
-    assert LiveKeys.decide(rows, %{@key => 9}, none, 5) == {%{}, %{@key => 9}}
+    # Any other value is the person's and stays, and so is 1 once the file was seen to hold 3.
+    assert {%{@key => %{state: :removing}}, %{@key => 9}} =
+             LiveKeys.decide(rows, %{@key => 9}, none, 5)
+
     seen = LiveKeys.settled(rows, 5)
     assert seen[@key].was == :error
-    assert LiveKeys.decide(seen, held, none, 6) == {%{}, held}
+    assert {%{@key => %{state: :removing}} = going, ^held} = LiveKeys.decide(seen, held, none, 6)
+
+    # A removed row says only when, and the key declared again starts a new one.
+    at = %{db: Path.join(TestHost.test_dir(), "removed.db"), host: "ws", account: "work"}
+    :ok = LiveKeys.store(at, %{}, LiveKeys.settled(going, 7), wait: 1_000)
+    assert {LiveKeys.read(at), LiveKeys.removed(at)} == {{:ok, %{}}, {:ok, %{@key => 7}}}
+    {again, _} = LiveKeys.decide(%{}, %{}, declared(5, 4), 8)
+    :ok = LiveKeys.store(at, %{}, again, wait: 1_000)
+    assert {LiveKeys.read(at), LiveKeys.removed(at)} == {{:ok, again}, {:ok, %{}}}
   end
 
   test "a store not made yet has no rows, and a read makes no file" do

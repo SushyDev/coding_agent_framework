@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.NodeTest do
     watch recoveries tracker scheduler scheduler_drain mailbox delegates mover mains refusals
     prompts prompts_reader absent_mains limits stuck_backgrounds hooks_silent interventions
     login_events backgrounds hosts copies jobs runs_follow runs_drain services follows waits
-    records mcp mcp_http ends pane_watch feed_agents reconnects)a
+    records mcp mcp_http ends pane_watch settings feed_agents reconnects)a
 
   setup do
     %{dir: test_dir()}

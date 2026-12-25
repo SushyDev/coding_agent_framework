@@ -47,6 +47,7 @@ defmodule CafSurface.MixProject do
       {:caf_pane_watch, in_umbrella: true},
       {:caf_own, in_umbrella: true},
       {:caf_recoveries, in_umbrella: true},
+      {:caf_settings, in_umbrella: true},
       {:caf_records, in_umbrella: true},
       {:caf_runs, in_umbrella: true},
       {:caf_prompts, in_umbrella: true},

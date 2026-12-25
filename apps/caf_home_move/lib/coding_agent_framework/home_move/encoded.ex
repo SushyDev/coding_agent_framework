@@ -70,6 +70,7 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
       column(caf, "delegates", "start", :term),
       column(caf, "delegates", "place", :term, {Transcripts.Fold, :moved_place, []}),
       column(caf, "handover_rows", "data", :term),
+      column(caf, "settings_answers", "answers", :term),
       column(caf, "stream_delegates", "fold", :term),
       column(caf, "transcripts_sessions", "fold", :term, {Transcripts.Table, :moved, []}),
       column(
@@ -98,7 +99,7 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
       iex> alias CodingAgentFramework.HomeMove.Encoded
       iex> place = Encoded.place(["/h"])
       iex> {length(place.("/h/caf.db").declared), place.("/h/caf.db").ours, place.("/x/a.db").ours}
-      {7, true, false}
+      {8, true, false}
   """
   @spec place([String.t()]) :: (String.t() -> %{declared: [column], ours: boolean})
   def place(homes) do

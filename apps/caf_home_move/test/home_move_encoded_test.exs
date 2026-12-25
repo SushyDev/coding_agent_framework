@@ -4,8 +4,17 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   # with only databases, so each test moves one tree, as this VM's own user, with no chown.
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Delegates, Handover, HomeMove, Mailbox, Sessions, Store, Stream}
-  alias CodingAgentFramework.Transcripts
+  alias CodingAgentFramework.{
+    Accounts,
+    Delegates,
+    Handover,
+    HomeMove,
+    Mailbox,
+    Sessions,
+    Settings
+  }
+
+  alias CodingAgentFramework.{Store, Stream, Transcripts}
   alias CodingAgentFramework.HomeMove.{Encoded, Files, Journal}
   alias CodingAgentFramework.Jobs.Table, as: Jobs
   alias CodingAgentFramework.Mains.Starts
@@ -76,6 +85,14 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
         Handover.Table.save(db, "h", [Map.merge(row, %{reason: {:copy, w}, passed: false})], [])
         {"handover_rows", "data"}
       end),
+      (
+        at = %{db: caf, host: "h"}
+        {:ok, %{rev: rev}} = Accounts.Declared.start(at, %{}, %{}, 1)
+        waits = [{:waits_for_start, [{"idleCompaction", {:symlink, Path.join(w, "s.json")}}]}]
+        row = %{account: "a", started_at: 1, rev: rev, answers: waits, live: %{}, judged_at: 1}
+        {:ok, ["m"]} = Settings.Table.put(at, rev, ["m"], %{"m" => row})
+        {"settings_answers", "answers"}
+      ),
       with_db(Stream.Table.open(caf), fn db ->
         fold = %{Stream.Fold.new() | last_result: %{"cwd" => w}}
         Stream.Table.write(db, "h", [{"s1", %{socket: "s1", transcript: w, fold: fold}}], nil)

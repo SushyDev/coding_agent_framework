@@ -28,10 +28,12 @@ defmodule CafHomeMove.MixProject do
       {:caf_mailbox, in_umbrella: true},
       {:caf_stream, in_umbrella: true},
       {:exqlite, "~> 0.43.0"},
+      {:caf_accounts, in_umbrella: true, only: :test},
       {:caf_handover, in_umbrella: true, only: :test},
       {:caf_jobs, in_umbrella: true, only: :test},
       {:caf_runs, in_umbrella: true, only: :test},
       {:caf_services, in_umbrella: true, only: :test},
+      {:caf_settings, in_umbrella: true, only: :test},
       {:stream_data, "~> 1.4", only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]

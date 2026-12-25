@@ -150,7 +150,9 @@ defmodule CodingAgentFramework.Accounts do
   a link there, or a file that is no JSON object, is left as it is and logged.
 
   With `:live` (`%{db: path, host: host, rev: rev}`: the file and the host of `LiveKeys`' rows,
-  and the `rev` of the declaration (`Accounts.Declared`) that `:settings` are) that file
+  and the `rev` of the declaration (`Accounts.Declared`) that `:settings` are; and `taken_back:`,
+  a function of the connection, the account and the keys that `LiveKeys.taken_back/2` answers,
+  which runs in the write that stores them) that file
   also gets the live keys of `:settings` (F-895), which running sessions then take up with no
   restart. `:settings` still says the value: another one there is set back, up to
   `LiveKeys.decide/4`'s bound. A live key leaves the launch files only once it was seen in
@@ -264,6 +266,7 @@ defmodule CodingAgentFramework.Accounts do
           at: %{db: db, host: host, account: name},
           rev: rev,
           keys: LiveKeys.declared(settings, kinds),
+          taken_back: given[:taken_back],
           # `read:` is `UserFile.update/3`'s, which a test gives to change the file in between.
           file: given |> Map.take([:read]) |> Map.to_list()
         }
@@ -346,8 +349,17 @@ defmodule CodingAgentFramework.Accounts do
   defp live_change(settings, live) do
     with {:ok, rows} <- LiveKeys.read(live.at),
          {new, settings} = LiveKeys.decide(rows, settings, Map.take(live, [:rev, :keys]), now()),
-         :ok <- LiveKeys.store(live.at, rows, new, wait: live.wait),
+         :ok <- LiveKeys.store(live.at, rows, new, wait: live.wait, also: also(live, rows, new)),
          do: {:ok, settings}
+  end
+
+  defp also(%{taken_back: nil}, _rows, _new), do: nil
+
+  defp also(live, rows, new) do
+    case LiveKeys.taken_back(rows, new) do
+      [] -> nil
+      keys -> &live.taken_back.(&1, live.name, keys)
+    end
   end
 
   defp settle(%{at: nil}, _out), do: {:ok, []}
@@ -468,6 +480,14 @@ defmodule CodingAgentFramework.Accounts do
   @spec allowed_tools() :: [String.t()]
   def allowed_tools, do: @allowed_tools
 
+  @typedoc """
+  What a launch had of the declared settings (F-895), as the agent's row keeps it: `declared`, the
+  keys the declaration gave the file, with their values; `own`, the names alone of those the
+  agent's own launch options set, which win; and `form`, since the first form was a plain map
+  of the live keys. The framework's own keys and `Declared.config_only/0` are in neither.
+  """
+  @type launched :: %{String.t() => 2 | map | [String.t()]}
+
   @doc """
   Writes agent `name`'s own settings file, `<config>/framework/agents/<name>.settings.json`:
   the account's `which` settings file (`:parent`, a main session's, or `:delegate`, every
@@ -483,13 +503,6 @@ defmodule CodingAgentFramework.Accounts do
   `{:refused, {:bad, :name}}`, `{:refused, {:not_prepared, account}}` or
   `{:unknown, {path, reason}}`.
   """
-  @typedoc """
-  What a launch had of the declared settings (F-895), as the agent's row keeps it: `declared`, the
-  keys the declaration gave the file, with their values; `own`, the names alone of those the
-  agent's own launch options set, which win; and `form`, since the first form was a plain map
-  of the live keys. The framework's own keys and `Declared.config_only/0` are in neither.
-  """
-  @type launched :: %{String.t() => 2 | map | [String.t()]}
   @spec overlay(Account.t(), :parent | :delegate, String.t(), map, map) ::
           {:ok, String.t(), launched} | {:refused, term} | {:unknown, term}
   def overlay(account, which, name, settings, defaults \\ %{})
@@ -1074,9 +1087,13 @@ defmodule CodingAgentFramework.Accounts do
     Enum.reduce_while(files, :ok, fn {path, text}, :ok ->
       tmp = path <> ".tmp"
 
-      with :ok <- File.write(tmp, text), :ok <- File.rename(tmp, path) do
+      # A compare in a running tree comes with each turn's end, and mostly finds nothing new.
+      with false <- File.read(path) == {:ok, text},
+           :ok <- File.write(tmp, text),
+           :ok <- File.rename(tmp, path) do
         {:cont, :ok}
       else
+        true -> {:cont, :ok}
         {:error, reason} -> {:halt, {:unknown, {path, reason}}}
       end
     end)

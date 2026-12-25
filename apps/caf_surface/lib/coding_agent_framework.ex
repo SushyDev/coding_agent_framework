@@ -129,6 +129,7 @@ defmodule CodingAgentFramework do
     Refusals,
     Registry,
     Services,
+    Settings,
     Watch
   }
 
@@ -263,7 +264,7 @@ defmodule CodingAgentFramework do
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
          {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
          {:ok, declared} <- declare(c),
-         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets), declared.rev) do
+         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets), declared) do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock}
       Supervisor.start_link(__MODULE__, Map.put(w, :db, Config.path(c, Places.node_db())))
     end
@@ -309,7 +310,7 @@ defmodule CodingAgentFramework do
          {:ok, secrets} <- Intake.secrets(c.secret_file, c.previous_secret),
          secret = Intake.Secrets.current(secrets),
          {:ok, declared} <- declare(c),
-         :ok <- prepare(c, accounts, programs, secret, declared.rev),
+         :ok <- prepare(c, accounts, programs, secret, declared),
          # F-447: every live agent's own file, rebuilt as its launch would build it now.
          waiter = %{port: c.ports.intake, secret_file: c.secret_file},
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
@@ -1277,6 +1278,31 @@ defmodule CodingAgentFramework do
   # the atom is made only at a start, and an app's lookup never makes one.
   defp names(instance), do: String.to_atom(@names <> instance)
 
+  @doc """
+  Declares `settings` for every session of the running instance named `instance`, in the place
+  of the shared `claude_settings` declared so far (F-895), without a restart. For the app alone:
+  it is no agent's tool. `settings` are whole, as a config's `claude_settings` are, with the same
+  checks and defaults; `by:` names who acts. A live key reaches running sessions within seconds;
+  any other one waits for each session's next start.
+
+  **Store the new settings where your config comes from first, then call it.** A tree start
+  declares what the config says, so an act the config never got is replaced at the next start,
+  and its row then says `not_stored`.
+
+  Answers `{:ok, rev}` once the declaration is stored. Each session's answer comes after, in
+  `Settings.Table.answers/1`, with a cue on `settings` (`subscribe/2`). `permissions`, `hooks`,
+  `env` and `autoMode` are the config's alone: `{:refused, {:config_only, keys}}`. Otherwise the
+  config's refusal, `Settings.declare/3`'s, or `{:refused, :no_instance}`.
+
+      {:ok, 7} =
+        CodingAgentFramework.apply_settings("a", %{"idleCompaction" => false}, by: "operator")
+  """
+  @spec apply_settings(String.t(), map, by: String.t()) ::
+          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
+  def apply_settings(instance, settings, by: by) do
+    with {:ok, part} <- part(instance, :settings), do: Settings.declare(part, settings, by)
+  end
+
   defp registry(instance) when is_binary(instance) do
     name = String.to_existing_atom(@names <> instance)
     if Process.whereis(name), do: {:ok, name}, else: {:refused, :no_instance}
@@ -1683,6 +1709,7 @@ defmodule CodingAgentFramework do
       ends: Ends.reads(),
       records: Records.reads(),
       handover: Handover.reads(),
+      settings: Settings.reads(),
       reconnects: Reconnects.reads()
     ]
   end
@@ -1718,7 +1745,8 @@ defmodule CodingAgentFramework do
       tracker: Tracker.writes(),
       logins: Logins.writes(),
       records: Records.writes(),
-      handover: Handover.writes()
+      handover: Handover.writes(),
+      settings: Settings.writes()
     ]
   end
 
@@ -2967,6 +2995,9 @@ defmodule CodingAgentFramework do
       handover(c, w, notify) ++
       lender(c, w) ++
       [
+        # F-895: the one writer of the accounts' settings while the tree runs. Nothing after it
+        # calls it.
+        {:settings, fn _ -> {Settings, settings(c, w, notify)} end},
         # Next to last, so its restart, a new file's included, restarts only `Reconnects`. It
         # comes after `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the
         # feed reads the whole table when it starts (F-755b).
@@ -3654,18 +3685,49 @@ defmodule CodingAgentFramework do
     Accounts.Declared.start(at, c.claude_settings, c.claude_settings_by_kind, now)
   end
 
-  defp prepare(c, accounts, programs, secret, rev) do
+  # What an account's files are written from, at a tree start and at an act.
+  defp account_data(c, programs, secret, declared) do
     tools = [:pre_tool_use | Config.hooks(c) -- [:pre_tool_use]]
     intake = %{port: c.ports.intake, secret: secret, secret_file: c.secret_file, tools: tools}
     # F-433: the shared settings go under the framework's own, which `Accounts` puts over them.
-    data = %{
+    %{
       programs: programs,
       intake: intake,
-      settings: c.claude_settings,
+      settings: Accounts.Declared.settings(declared, c.claude_settings),
       by_kind: c.claude_settings_by_kind,
       # F-895: the rows of the keys written into each account's own `settings.json`.
-      live: %{db: home_db(c), host: c.workstation, rev: rev}
+      live: %{
+        db: home_db(c),
+        host: c.workstation,
+        rev: declared.rev,
+        taken_back: &Settings.Table.take_back(&1, c.workstation, &2, &3)
+      }
     }
+  end
+
+  # The secret is read again for each write: the supervisor keeps none (F-878).
+  defp settings(c, w, notify) do
+    write = fn account, declared ->
+      with {:ok, secrets} <- Intake.secrets(c.secret_file, c.previous_secret) do
+        data = account_data(c, w.programs, Intake.Secrets.current(secrets), declared)
+        Accounts.apply_declared(w.accounts, account, data)
+      end
+    end
+
+    [
+      db: home_db(c),
+      host: c.workstation,
+      accounts: w.accounts,
+      names: c.accounts,
+      write: write,
+      check: &Config.shared_settings/1,
+      notify: notify,
+      name: {:via, Elixir.Registry, {names(c.instance), :settings}}
+    ]
+  end
+
+  defp prepare(c, accounts, programs, secret, declared) do
+    data = account_data(c, programs, secret, declared)
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->
       case Accounts.prepare(accounts, a, data) do

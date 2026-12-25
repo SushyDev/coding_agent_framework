@@ -149,7 +149,14 @@ defmodule CodingAgentFramework.Accounts.Declared do
     end
   end
 
-  defp may_act(settings) when is_map(settings) do
+  @doc """
+  Whether an act may declare `settings`: `:ok`, or `act/4`'s refusal by the keys alone.
+
+      iex> CodingAgentFramework.Accounts.Declared.may_act(%{"hooks" => %{}})
+      {:refused, {:config_only, ["hooks"]}}
+  """
+  @spec may_act(term) :: :ok | {:refused, term}
+  def may_act(settings) when is_map(settings) do
     own = Enum.filter(@config_only, &is_map_key(settings, &1))
 
     cond do
@@ -159,11 +166,18 @@ defmodule CodingAgentFramework.Accounts.Declared do
     end
   end
 
-  defp may_act(_settings), do: {:refused, {:bad, :settings}}
+  def may_act(_settings), do: {:refused, {:bad, :settings}}
 
   @doc "The declaration in force, `{:ok, nil}` before the host's first tree start."
   @spec newest(at) :: {:ok, t | nil} | {:refused, {:sqlite, term}}
   def newest(at), do: Store.read_only(at.db, @table, nil, &last(&1, at.host))
+
+  @doc "The newest `rev` of `host` on the connection `db`, nil for none. The table must exist."
+  @spec rev(Store.db(), String.t()) :: pos_integer | nil
+  def rev(db, host) do
+    [[rev]] = Store.query(db, "SELECT max(rev) FROM #{@table} WHERE host = ?1", [host])
+    rev
+  end
 
   @doc """
   The declaration of `rev`, `{:ok, nil}` for none. Its `replaced` says what became of an act:
