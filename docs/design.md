@@ -1266,6 +1266,22 @@ from the row.
 - **Not found**: a process in a session of its own whose parent ended before a read saw it. macOS gives
   no session numbers, so there it is one in a process group of its own.
 
+**A held wait** (F-888, `HeldWait.tla`). An agent that waits in a shell of its own session keeps that
+session from a move. `Waits` (`caf_waits`, one per host) holds the wait instead: one row in the table
+`waits`, and one message that wakes the agent when the wait ends. The part is built, and nothing starts
+it yet. What can be waited on is the start option `kinds:`. A kind is two functions: `take` makes the key
+to wait by, and `read` says of all open keys at once what became of each.
+
+- **Read, not only cued.** A kind is read at the start, after its cues and every 30 s, in one bounded
+  process. One that hangs or raises has no answer for its own keys, and delays no other kind.
+- **An end is one write on an open row**: `ended`, `expired` (it still ran after `until`; nothing is
+  stopped), `unknown` (its record is gone, or no answer after `until`) or `canceled`. Only a read that
+  began after `until` may end a wait by it.
+- **The wake** has the key `wait:<host>:<id>`, and an id is never given again. Only an answer that says it
+  is stored marks the row told. Until then it is told again every 30 s, and `Mailbox` stores it once.
+- **A cancel** by the agent is quiet. The operator's wakes the agent, which may have ended its turn on
+  that wait. An agent that ended for good has its waits closed.
+
 Built in F-184: `stuck_background` (`StuckBackgrounds`, in `caf_recoveries`, one per host):
 a running headless delegate whose fold's turn ended with a result while Claude Code still
 lists a task (`Stream.Fold`'s `background`), and a process group its process started that has
@@ -2274,6 +2290,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `AbsentMains` | the healer of `absent_main` (F-183, `Remedies.tla`): a main session whose process exited by itself, resumed once per absence through `Mains` under the `Scheduler`'s lease, on the same shape as `Recoveries`; a second absence of one main within the bound is asked | no table of its own |
 | `Limits` | the healer of a usage limit (F-186, `Limit.tla`): each agent's limit record read onto its row, and each phase's remedy (`press_stop`, `go_on`, and F-191's `move` of a limit far from its reset through the `Mover`) on the same shape, written through `Sessions`, pressed through its checked press, the word stored through `Mailbox` or `Delegates` ("Usage limits") | no table of its own: the phase is the agent row's `usage_limit` |
 | `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min; ends one, with every process of it, when a stop is asked (F-888) | `backgrounds` |
+| `Waits` | what agents wait for (F-888): a row per wait, read by its kind at the start, on cues and at an interval; ends it once and wakes its agent once, through `Mailbox`; nothing starts it yet | `waits` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function, which reads the name, project and parent of each agent. `read/1` reads the tree once for all checks of one request (F-900) | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
@@ -2308,7 +2325,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `usage:<host>:<account>` | `Usage` | `Scheduler` (a queued request's window ran out) |
 | `jobs` | `Jobs` | `Scheduler` (a job's work ended) |
 | `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194), `LoginEvents` (a `StopFailure` or a `Stop`: a lost login marked or cleared, F-857), `Backgrounds` (a background call, a `Stop` or a `SubagentStop`, F-888) |
-| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `backgrounds` (F-888), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
+| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `backgrounds`, `waits` (F-888), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
 
 No cue says that a host's job or service changed, so `Jobs` and `Services` settle their rows on
 their own interval, as a reader reads, and `Stream` reads its logs on one; each of the three
@@ -8350,11 +8367,13 @@ job may run only as `unknown` at the end of its kill), `UnknownAfterKill` and `K
 unanswered read ends the run), `KillUnstopped` (the cancel's ask ends it killed) and
 `KillOverEnd` (an end read during the kill is reported killed) each fail one of them.
 
-`HeldWait.tla` (F-888, step 2 of durable waits; no code yet) models a wait the framework holds for
+`HeldWait.tla` (F-888, step 2 of durable waits; `Waits`) models a wait the framework holds for
 an agent, so no shell of its session waits. The wait is a row, its end is read and not only cued,
 and its wake is one `Mailbox` row under the wait's key. It checks one wake per wait, a true end, and
-that every wait ends and wakes, through restarts and moves. Breaks: `CueOnly`, `TellInMemory`,
-`NoKey`, `PushToProcess`, `GoneIsEnded` and `NoBound`.
+that every wait ends and wakes, through restarts and moves. A read begins, looks and lands apart, so a
+bound or a cancel may come between. An agent has one open wait for a thing, and an operator's cancel wakes it.
+Breaks: `CueOnly`, `TellInMemory`, `NoKey`, `ToldUnsaid`, `PushToProcess`, `GoneIsEnded`, `NoBound`,
+`WriteBlind`, `EarlyRead`, `SilentCancel`, `IdAgain` and `AskTwice`. A delegate is left out: its turn's end is its report.
 
 `BackgroundOwner.tla` (F-888) models who owns a background command. A subagent ends its turn with a
 command running and is parked; it wakes when one ends and may start more. The session is told of
