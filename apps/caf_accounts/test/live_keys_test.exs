@@ -18,6 +18,27 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
              LiveKeys.decide(%{@key => row}, %{@key => true}, %{@key => false}, now)
   end
 
+  # The live keys are booleans; three values show which one is kept.
+  test "two changes cut before the file keep the value the file still holds" do
+    {rows, held} = LiveKeys.decide(%{}, %{@key => 0}, %{@key => 1}, 1)
+    {rows, _} = rows |> LiveKeys.settled(2) |> LiveKeys.decide(held, %{@key => 2}, 3)
+    {rows, _} = LiveKeys.decide(rows, held, %{@key => 3}, 4)
+    assert %{state: :writing, value: 3, was: {:ok, 1}, before: {:ok, 0}} = rows[@key]
+
+    assert {%{@key => %{state: :removing}} = removing, %{@key => 0}} =
+             LiveKeys.decide(rows, held, %{}, 5)
+
+    # The removal cut too, and the key declared again: 1 is still ours, never a `before`.
+    assert {%{@key => %{state: :writing, before: {:ok, 0}, was: {:ok, 1}}}, %{@key => 4}} =
+             LiveKeys.decide(removing, held, %{@key => 4}, 6)
+
+    # Any other value is the person's, and so is 1 once the file was seen to hold 3.
+    assert LiveKeys.decide(rows, %{@key => 9}, %{}, 5) == {%{}, %{@key => 9}}
+    seen = LiveKeys.settled(rows, 5)
+    assert seen[@key].was == :error
+    assert LiveKeys.decide(seen, held, %{}, 6) == {%{}, held}
+  end
+
   test "an earlier build's store reads as no rows, and gets the table with the first one" do
     db = Path.join(TestHost.test_dir(), "older-#{System.unique_integer([:positive])}.db")
     {:ok, old} = Store.open(db, "CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY);")

@@ -169,6 +169,42 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     assert %{state: :written, before: :error} = row(ctx)
   end
 
+  # F-895's new-6: the row says the new value, and the file still holds the one before it.
+  test "a change cut before its file, then a removal, leaves no value of ours", ctx do
+    for theirs <- [%{}, %{@key => true}] do
+      write!(ctx.user, theirs)
+      assert {:ok, _} = prepare(ctx, %{@key => false})
+      cut!(ctx, %{@key => true})
+      assert read!(ctx.user)[@key] == false
+
+      assert {:ok, _} = prepare(ctx, %{})
+      assert Map.delete(read!(ctx.user), "permissions") == theirs
+      assert row(ctx) == nil
+    end
+  end
+
+  test "a change cut before its file, then the older value declared again", ctx do
+    assert {:ok, _} = prepare(ctx, %{@key => false})
+    cut!(ctx, %{@key => true})
+    assert %{state: :writing, value: true, was: {:ok, false}} = row(ctx)
+
+    assert {:ok, _} = prepare(ctx, %{@key => false})
+    assert read!(ctx.user)[@key] == false
+    assert %{state: :written, value: false, was: :error, before: :error, rev: 3} = row(ctx)
+
+    # The value that never reached the file is not ours there: a person's own stays.
+    write!(ctx.user, %{@key => true})
+    assert {:ok, _} = prepare(ctx, %{})
+    assert read!(ctx.user)[@key] == true
+  end
+
+  # A tree that died with its rows stored and its file not written.
+  defp cut!(ctx, declared) do
+    {:ok, rows} = LiveKeys.read(ctx.at)
+    {new, _} = LiveKeys.decide(rows, read!(ctx.user), declared, 1)
+    :ok = LiveKeys.store(ctx.at, rows, new)
+  end
+
   test "a linked settings.json leaves the key in the launch files, then takes it", ctx do
     assert {:ok, _} = prepare(ctx, %{@key => false})
     target = Path.join(ctx.dir, "elsewhere.json")
