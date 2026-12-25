@@ -29,6 +29,8 @@ defmodule CodingAgentFramework.Intake.Background do
   asks that callback first, on the call as the agent made it. A deny from it stays as it is.
   Any other answer, for a background command that is not closed, becomes this deny, so the
   command the agent sends again goes through the callback again, as written.
+
+  `kept/1` is the other half: what a started command's row keeps, for its owner's record.
   """
 
   @prefix "exec </dev/null; "
@@ -40,6 +42,45 @@ defmodule CodingAgentFramework.Intake.Background do
   @why "Claude Code gives a background command a stdin that never closes, so a program that " <>
          "reads stdin would wait for ever. A `<` redirect, a here-doc or a pipe still gives a " <>
          "program its own stdin."
+
+  # A command longer than this is cut, so a long script does not fill a row.
+  @kept_command 500
+
+  @doc """
+  What the row of a `PostToolUse` keeps of the background command its call started (F-888): its
+  task id, its tool (`bash` or `monitor`), its command, the file its output goes to, and the
+  type of the subagent that ran the call. `%{}` for a call that started none. `Backgrounds`
+  reads it.
+
+      iex> CodingAgentFramework.Intake.Background.kept(%{"tool_name" => "Bash",
+      ...>   "tool_input" => %{"command" => "make it"},
+      ...>   "tool_response" => %{"backgroundTaskId" => "b1", "backgroundOutputPath" => "/t/b1.output"}})
+      %{"background" => %{"task" => "b1", "kind" => "bash", "command" => "make it",
+        "output" => "/t/b1.output", "agent_type" => nil}}
+      iex> CodingAgentFramework.Intake.Background.kept(%{"tool_name" => "Bash", "tool_response" => %{}})
+      %{}
+  """
+  @spec kept(map) :: map
+  def kept(%{"tool_name" => "Bash", "tool_response" => %{"backgroundTaskId" => id} = ran} = data)
+      when is_binary(id),
+      do: started(data, "bash", id, ran["backgroundOutputPath"])
+
+  def kept(%{"tool_name" => "Monitor", "tool_response" => %{"taskId" => id}} = data)
+      when is_binary(id),
+      do: started(data, "monitor", id, nil)
+
+  def kept(_data), do: %{}
+
+  defp started(data, kind, id, output) do
+    command =
+      case data["tool_input"] do
+        %{"command" => text} when is_binary(text) -> String.slice(text, 0, @kept_command)
+        _other -> nil
+      end
+
+    kept = %{"task" => id, "kind" => kind, "command" => command, "output" => output}
+    %{"background" => Map.put(kept, "agent_type", data["agent_type"])}
+  end
 
   @doc """
   The check around `then` (the next callback, or nil for none). A callback that raises is taken

@@ -1156,6 +1156,37 @@ rebuilt from the transcript gives the same lists; closing depends on no timing, 
 model. A fold whose first read was bounded (F-244) does not know commands started before its
 part.
 
+**A background command has an owner** (F-888, `BackgroundOwner.tla`). Claude Code keeps the
+commands of a subagent that ends its turn normally: the subagent is parked, and wakes when one of
+them ends. An interactive session puts no bound on that, so a forgotten command once held a move
+for days. `Backgrounds` (`caf_backgrounds`, one per host) keeps one row per background command in
+the table `backgrounds`: its agent, session, task, command, and the subagent that started it. A row
+is made only from the `PostToolUse` row of the call, which `Intake` keeps with the subagent's
+`agent_id` and the task. A process never makes a row, so the framework's own waiter hook, which
+runs under the session too, is never listed and never taken for a command.
+
+A `Bash` command's process is the one that leads its own group and has the task's output file as
+its stdout (`Backgrounds.Processes`, one shell on the host, Linux only). From then on its pid and
+start time say whether it runs, read each `interval:` (60 s) while a command is open. A command
+with no known process says why (`unread`: a `Monitor` never has one). It is taken as ended when the
+list of a `Stop` or `SubagentStop` of its session leaves its task out, or when its session's process
+is gone. The stop of the agent that started it counts at once. Another agent's counts only when it
+was posted over 5 s after the command's start, as its list may be older than the command.
+
+A `SubagentStop` whose `agent_id` owns open commands parks them. Claude Code posts one for its
+internal forks too, which own none. The subagent's next tool call ends the park. The session's
+agent is told of each command once, 10 s after the park (`settle:`) with `wake: false`, so a
+command that ended by then costs nothing. One still parked after 10 min (`parked_bound:`) wakes the
+agent, once. The framework ends none of them: the text names the task, which `TaskStop` ends. A
+notice's key is the command's, so a restart tells nothing twice.
+
+`background_commands/2` (`Backgrounds.running/3`) lists the open commands, cued on `backgrounds`.
+A command whose hook did not reach the framework has no row, so an empty list never means that none
+runs.
+Each row says `only_waits: false`, since the framework wrote none of these commands, so each is
+work. `looks_like` is `"wait"` when the text reads as a sleep or a waiting loop: for display only,
+and nothing is ended, or moved, because of it (`Break_BackgroundOwner_GuessFromText`).
+
 Built in F-184: `stuck_background` (`StuckBackgrounds`, in `caf_recoveries`, one per host):
 a running headless delegate whose fold's turn ended with a result while Claude Code still
 lists a task (`Stream.Fold`'s `background`), and a process group its process started that has
@@ -2114,6 +2145,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Recoveries` | the healer (F-182): records each broken state in `Watch`, acts only by the allow-list's remedy for its kind and under its cap, takes its act in `Acts`, acts once per state, verifies, drops a remedy whose verify failed, and asks for the rest; reopens a lost viewer, and so starts a host's tmux server again after it dies; ends an orphan's process, or one that did not exit after its end within its stop's deadline, by `Holder.Process` (`Sessions` itself never kills). Two states wait for a person, whose clear (the `remedy` prompt's answer, F-183) makes the next one new: a viewer lost a third time within a window, and an end whose process outlived the KILL (`unknown`, F-118's new-5); the fault ledger shows both | no table of its own |
 | `AbsentMains` | the healer of `absent_main` (F-183, `Remedies.tla`): a main session whose process exited by itself, resumed once per absence through `Mains` under the `Scheduler`'s lease, on the same shape as `Recoveries`; a second absence of one main within the bound is asked | no table of its own |
 | `Limits` | the healer of a usage limit (F-186, `Limit.tla`): each agent's limit record read onto its row, and each phase's remedy (`press_stop`, `go_on`, and F-191's `move` of a limit far from its reset through the `Mover`) on the same shape, written through `Sessions`, pressed through its checked press, the word stored through `Mailbox` or `Delegates` ("Usage limits") | no table of its own: the phase is the agent row's `usage_limit` |
+| `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min (F-888) | `backgrounds` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
@@ -2147,8 +2179,8 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `intake:<host>:<account>:waiters` | `Intake` | `Mailbox`, `Limits` (a turn ended: its screen read again) |
 | `usage:<host>:<account>` | `Usage` | `Scheduler` (a queued request's window ran out) |
 | `jobs` | `Jobs` | `Scheduler` (a job's work ended) |
-| `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194), `LoginEvents` (a `StopFailure` or a `Stop`: a lost login marked or cleared, F-857) |
-| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
+| `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194), `LoginEvents` (a `StopFailure` or a `Stop`: a lost login marked or cleared, F-857), `Backgrounds` (a background call, a `Stop` or a `SubagentStop`, F-888) |
+| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `backgrounds` (F-888), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
 
 No cue says that a host's job or service changed, so `Jobs` and `Services` settle their rows on
 their own interval, as a reader reads, and `Stream` reads its logs on one; each of the three
@@ -6712,7 +6744,9 @@ section.
   written only when the app gives `Intake` a callback for them, and are not stored as they come:
   they carry every tool input and output, and `Transcripts` reads those. `PostToolUse` and
   `PostToolUseFailure` are always written (F-253), and their rows keep only `tool_name`,
-  `tool_use_id` and `duration_ms`, the call's own time. They are kept `tool_rows_keep:` (7 days) and then pruned by the prune's rules ("Pruned", F-351); an older call shows `duration_ms` nil. A main session's waiter is the one `command` hook: it
+  `tool_use_id`, `duration_ms` (the call's own time), the `agent_id` of a subagent's call, and
+  the background command the call started (`background`, F-888: its task, kind, command and
+  output file). They are kept `tool_rows_keep:` (7 days) and then pruned by the prune's rules ("Pruned", F-351); an older call shows `duration_ms` nil. A main session's waiter is the one `command` hook: it
   posts to `/hooks/<account>/waiter` ("Delivery into a main session").
 - **One hold, seven kinds** (F-115, R5; `denied` F-490d). A hook that waits is a hold: a key, a deadline under
   the hook's `timeout`, a named decider, exactly one response, a late answer dropped, and a
