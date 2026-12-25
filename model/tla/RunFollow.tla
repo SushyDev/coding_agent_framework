@@ -65,6 +65,15 @@
 (* only past the deadline and the quiet, so F-562 still holds for the cut  *)
 (* and the host away.                                                      *)
 (*                                                                         *)
+(* F-888: a move of the agent's session ends the wrapper of a sent run and *)
+(* keeps the run. The wrapper only reads its run's row, so nothing is lost *)
+(* with it but its log. First the move stores a held wait on the run       *)
+(* (`Hold`, HeldWait.tla), then it ends the wrapper's processes by KILL    *)
+(* (`EndClient`). A TERM would run the wrapper's trap, which asks the      *)
+(* run's cancel. The held wait tells the agent the run's end (`Wake`). The *)
+(* wrapper of a queued run is not ended: its run may have no job yet, and  *)
+(* only the wrapper asks for one.                                          *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_RunFollow_<value>.cfg that TLC must fail.                       *)
 (***************************************************************************)
@@ -76,6 +85,7 @@ CONSTANTS
     Safe,       \* the runs of a kind declared safe to repeat
     Cancelers,  \* the runs whose wrapper may ask a cancel (F-562), to keep the state count small
     Silent,     \* the runs whose host may stop answering (F-715), to keep the state count small
+    Movers,     \* the runs whose agent's session may move (F-888), to keep the state count small
     MaxCrashes, \* how many times the framework may crash
     MaxTime,    \* the clock's last tick
     Bound,      \* the run kind's deadline from its first ask
@@ -93,10 +103,15 @@ Breaks == {
     "AwayCancels",    \* the give-up at a host away cancels the job, as F-296 did
     "OneRead",        \* F-715: one unanswered read at the deadline ends the run unknown
     "KillUnstopped",  \* F-715: the cancel's ask ends the run killed, its job not read stopped
-    "KillOverEnd"     \* F-715: a recorded end read during the kill is reported killed
+    "KillOverEnd",    \* F-715: a recorded end read during the kill is reported killed
+    "MoveTerms",      \* F-888: a move ends a wrapper by TERM, so its trap asks the cancel
+    "EndBeforeHold",  \* F-888: a move ends a wrapper before its held wait is stored
+    "EndQueued",      \* F-888: a move ends the wrapper of a run not read started
+    "HoldInMemory"    \* F-888: the held wait is lost with the framework
 }
 
 ASSUME Break \in Breaks /\ Safe \subseteq Runs /\ Cancelers \subseteq Runs /\ Silent \subseteq Runs
+       /\ Movers \subseteq Runs
 
 \* The values the configurations give the sets: one run or two, and which are safe.
 One == {1}
@@ -126,14 +141,17 @@ VARIABLES
     pushed,  \* r -> the end was pushed down the stream (PushOnly)
     miss,    \* r -> the host had no record of the job at the last probe (the grace)
     stream,  \* r -> a request streams the run to its wrapper
+    client,  \* r -> a mover's wrapper: "none", "runs" or "left" (a move ended it, F-888)
+    held,    \* r -> the agent's held wait on the run: "none", "open" or "told" (durable)
     now,     \* the clock
     down,    \* how many ticks the framework has been down
     crashes  \* how many times it crashed
 
 durable == <<row, fence, reruns, told, dl, host, answers, asked, phase>>
 volatile == <<up, follow, pushed, miss, stream>>
+move == <<client, held>>
 vars == <<row, fence, reruns, told, dl, host, answers, asked, phase, up, follow, pushed, miss, stream,
-          now, down, crashes>>
+          client, held, now, down, crashes>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 
@@ -155,6 +173,8 @@ Init ==
     /\ pushed = [r \in Runs |-> FALSE]
     /\ miss = [r \in Runs |-> FALSE]
     /\ stream = [r \in Runs |-> FALSE]
+    /\ client = [r \in Runs |-> "none"]
+    /\ held = [r \in Runs |-> "none"]
     /\ now = 0
     /\ down = 0
     /\ crashes = 0
@@ -169,16 +189,19 @@ Ask(r) ==
     /\ dl' = [dl EXCEPT ![r] = Min(now + Bound, MaxTime)]
     /\ follow' = [follow EXCEPT ![r] = "on"]
     /\ stream' = [stream EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<fence, reruns, told, host, answers, asked, phase, up, pushed, miss, now, down, crashes>>
+    /\ client' = [client EXCEPT ![r] = IF r \in Movers THEN "runs" ELSE @]
+    /\ UNCHANGED <<fence, reruns, told, host, answers, asked, phase, up, pushed, miss, held, now, down,
+                   crashes>>
 
 \* The wrapper asks again after a restart (F-414): its row is still queued. A waiter's step.
 Reask(r) ==
     /\ up
     /\ row[r] = "queued"
     /\ follow[r] = "none"
+    /\ client[r] # "left"
     /\ follow' = [follow EXCEPT ![r] = "on"]
     /\ stream' = [stream EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<durable, up, pushed, miss, now, down, crashes>>
+    /\ UNCHANGED <<durable, move, up, pushed, miss, now, down, crashes>>
 
 \* F-559: the stream of a sent run is cut while the framework runs (a write to its wrapper
 \* fails). Its wrapper was told `followed`, so it reads the run's row from now. The run's
@@ -193,8 +216,8 @@ Cut(r) ==
     /\ IF Break = "CutCancels" /\ host[r][fence[r]] \in {"pending", "live"}
          THEN host' = [host EXCEPT ![r][fence[r]] = "canceled"]
          ELSE UNCHANGED host
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, up, follow, pushed, miss, now,
-                   down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, up, follow, pushed, miss,
+                   now, down, crashes>>
 
 \* F-562: the host is away while a sent run streams: its log reads failed for the away bound,
 \* and the stream gives up. A followed run's process ends with no cancel, as at a cut: the job
@@ -210,8 +233,8 @@ GiveUp(r) ==
     /\ IF Break = "AwayCancels" /\ host[r][fence[r]] \in {"pending", "live"}
          THEN host' = [host EXCEPT ![r][fence[r]] = "canceled"]
          ELSE UNCHANGED host
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, up, follow, pushed, miss, now,
-                   down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, up, follow, pushed, miss,
+                   now, down, crashes>>
 
 \* F-562: the wrapper asks to cancel its sent run (`cancel=run-<id>`, a person's Ctrl-C). The
 \* cancel is written on the job's row, and the stream, if one still runs, ends with it. A job
@@ -228,8 +251,47 @@ Cancel(r) ==
     /\ IF host[r][fence[r]] \in {"pending", "live"}
          THEN host' = [host EXCEPT ![r][fence[r]] = "canceled"]
          ELSE UNCHANGED host
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, phase, up, follow, pushed, miss, now, down,
-                   crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, phase, move, up, follow, pushed, miss, now,
+                   down, crashes>>
+
+\* F-888: the agent's session is to move, and this wrapper's command is one that only waits. The
+\* move stores a held wait on its run, which outlives the wrapper and the framework.
+Hold(r) ==
+    /\ up
+    /\ r \in Movers
+    /\ client[r] = "runs"
+    /\ held[r] = "none"
+    /\ row[r] = "sent"
+    /\ held' = [held EXCEPT ![r] = "open"]
+    /\ UNCHANGED <<durable, volatile, client, now, down, crashes>>
+
+\* F-888: then it ends the wrapper by KILL, which runs no trap: to the framework it is a cut
+\* (Cut). The run may have ended since it was held. Under MoveTerms the trap asks the cancel,
+\* which no person asked. Under EndQueued the wrapper of a queued run is ended: its cut
+\* cancels a job sent, as RemoteRun.tla's gone step does, and with none sent nobody asks again.
+EndClient(r) ==
+    /\ up
+    /\ client[r] = "runs"
+    /\ held[r] # "none" \/ Break \in {"EndBeforeHold", "EndQueued"}
+    /\ row[r] # "queued" \/ Break = "EndQueued"
+    /\ client' = [client EXCEPT ![r] = "left"]
+    /\ stream' = [stream EXCEPT ![r] = FALSE]
+    /\ IF /\ Break = "MoveTerms" \/ row[r] = "queued"
+          /\ fence[r] > 0
+          /\ host[r][fence[r]] \in Running
+         THEN host' = [host EXCEPT ![r][fence[r]] = "canceled"]
+         ELSE UNCHANGED host
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, held, up, follow, pushed, miss,
+                   now, down, crashes>>
+
+\* F-888: the held wait reads the run's row ended, and tells the agent, whatever its session's
+\* process is by then. Its delivery is Delivery.tla's.
+Wake(r) ==
+    /\ up
+    /\ held[r] = "open"
+    /\ row[r] \in Final
+    /\ held' = [held EXCEPT ![r] = "told"]
+    /\ UNCHANGED <<durable, volatile, client, now, down, crashes>>
 
 \* The lease came: the row names the job (`Runs.Follow.job/4`) before its start is sent. The
 \* row stays queued: it is written sent only once the job reads started (Probe).
@@ -240,8 +302,8 @@ Send(r) ==
     /\ fence[r] = 0
     /\ fence' = [fence EXCEPT ![r] = 1]
     /\ follow' = [follow EXCEPT ![r] = "sending"]
-    /\ UNCHANGED <<row, reruns, told, dl, host, answers, asked, phase, up, pushed, miss, stream, now, down,
-                   crashes>>
+    /\ UNCHANGED <<row, reruns, told, dl, host, answers, asked, phase, move, up, pushed, miss, stream,
+                   now, down, crashes>>
 
 \* The start goes to the host, under the fence the row names.
 Launch(r) ==
@@ -249,24 +311,24 @@ Launch(r) ==
     /\ follow[r] = "sending"
     /\ host' = [host EXCEPT ![r][fence[r]] = "pending"]
     /\ follow' = [follow EXCEPT ![r] = "on"]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, up, pushed, miss, stream, now, down,
-                   crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, up, pushed, miss, stream, now,
+                   down, crashes>>
 
 \* The host's steps: a start lands, a job ends and writes its status file, or the host loses it.
 Land(r, f) ==
     /\ host[r][f] = "pending"
     /\ host' = [host EXCEPT ![r][f] = "live"]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, volatile, now, down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, volatile, now, down, crashes>>
 
 Exit(r, f) ==
     /\ host[r][f] = "live"
     /\ host' = [host EXCEPT ![r][f] = "ended"]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, volatile, now, down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, volatile, now, down, crashes>>
 
 Vanish(r, f) ==
     /\ host[r][f] = "live"
     /\ host' = [host EXCEPT ![r][f] = "gone"]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, volatile, now, down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, volatile, now, down, crashes>>
 
 \* The host stops answering reads, or answers again. Neither is fair: a host may never answer
 \* again, and the run still ends (Sweep).
@@ -274,12 +336,12 @@ Away(r) ==
     /\ r \in Silent
     /\ answers[r]
     /\ answers' = [answers EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, host, asked, phase, volatile, now, down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, host, asked, phase, move, volatile, now, down, crashes>>
 
 Back(r) ==
     /\ ~answers[r]
     /\ answers' = [answers EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, host, asked, phase, volatile, now, down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, host, asked, phase, move, volatile, now, down, crashes>>
 
 \* The host has no record of the job after the grace: run again once, when the run's kind is
 \* safe to repeat and the host proves nothing of the run is live, under a new fence and with a
@@ -345,7 +407,7 @@ Probe(r) ==
           \* A live sent job is followed on, and a queued row with no record of its job waits
           \* for its deadline: nothing to write.
           [] OTHER -> FALSE
-    /\ UNCHANGED <<answers, asked, up, stream, now, down, crashes>>
+    /\ UNCHANGED <<answers, asked, move, up, stream, now, down, crashes>>
 
 \* The deadline passed. A queued row with no job, or whose job the host reads no record of, is
 \* refused. F-715: a host that does not answer decides nothing at once: the quiet starts, with
@@ -395,7 +457,7 @@ Sweep(r) ==
               /\ follow' = [follow EXCEPT ![r] = IF @ = "none" THEN "on" ELSE @]
               /\ phase' = [phase EXCEPT ![r] = "read"]
               /\ UNCHANGED row
-    /\ UNCHANGED <<fence, reruns, told, host, answers, asked, pushed, miss, stream, up, now, down,
+    /\ UNCHANGED <<fence, reruns, told, host, answers, asked, move, pushed, miss, stream, up, now, down,
                    crashes>>
 
 \* F-715: the follow's cancel reaches the host: Jobs ends the job there, or takes the fence of
@@ -407,7 +469,7 @@ Stop(r) ==
     /\ fence[r] > 0
     /\ host[r][fence[r]] \in Running
     /\ host' = [host EXCEPT ![r][fence[r]] = IF @ = "pending" THEN "fenced" ELSE "canceled"]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, volatile, now, down,
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, asked, phase, move, volatile, now, down,
                    crashes>>
 
 \* The framework tells the waiter the run's end: from the row, or under PushOnly from the
@@ -422,7 +484,7 @@ Tell(r) ==
          ELSE /\ row[r] \in Final
               /\ UNCHANGED row
     /\ told' = [told EXCEPT ![r] = "end"]
-    /\ UNCHANGED <<fence, reruns, dl, host, answers, asked, phase, volatile, now, down, crashes>>
+    /\ UNCHANGED <<fence, reruns, dl, host, answers, asked, phase, move, volatile, now, down, crashes>>
 
 \* The framework ends: every volatile thing is lost, the rows and the host's jobs stay.
 Crash ==
@@ -433,9 +495,10 @@ Crash ==
     /\ pushed' = [r \in Runs |-> FALSE]
     /\ miss' = [r \in Runs |-> FALSE]
     /\ stream' = [r \in Runs |-> FALSE]
+    /\ held' = [r \in Runs |-> IF Break = "HoldInMemory" /\ held[r] = "open" THEN "none" ELSE held[r]]
     /\ crashes' = crashes + 1
     /\ down' = 0
-    /\ UNCHANGED <<durable, now>>
+    /\ UNCHANGED <<durable, client, now>>
 
 \* The framework starts: the follow takes every open row that names a job, in this one step,
 \* before it answers a request; its reads of the hosts (Probe) come after, while requests are
@@ -456,7 +519,8 @@ Recover ==
                               THEN [host[r] EXCEPT ![fence[r] + 1] = "pending"]
                               ELSE host[r]]
          ELSE UNCHANGED <<fence, host>>
-    /\ UNCHANGED <<row, reruns, told, dl, answers, asked, phase, pushed, miss, stream, now, down, crashes>>
+    /\ UNCHANGED <<row, reruns, told, dl, answers, asked, phase, move, pushed, miss, stream, now, down,
+                   crashes>>
 
 \* Time passes. While the framework runs, its timer fires at each open row's deadline, so the
 \* clock waits for the sweep there; while it is down, at most RestartBound ticks pass.
@@ -466,7 +530,7 @@ Tick ==
     /\ ~up => down < RestartBound
     /\ now' = now + 1
     /\ down' = IF up THEN down ELSE down + 1
-    /\ UNCHANGED <<durable, volatile, crashes>>
+    /\ UNCHANGED <<durable, volatile, move, crashes>>
 
 \* Once every run is told its end, nothing is left to do.
 Done ==
@@ -477,11 +541,12 @@ Next ==
     \/ \E r \in Runs :
         \/ Ask(r) \/ Reask(r) \/ Send(r) \/ Launch(r) \/ Probe(r) \/ Sweep(r) \/ Tell(r)
         \/ Cut(r) \/ GiveUp(r) \/ Cancel(r) \/ Away(r) \/ Back(r) \/ Stop(r)
+        \/ Hold(r) \/ EndClient(r) \/ Wake(r)
         \/ \E f \in Fences : Land(r, f) \/ Exit(r, f) \/ Vanish(r, f)
     \/ Crash \/ Recover \/ Tick \/ Done
 
 \* No fairness on Ask, Reask and Cancel (the waiter's), Cut, GiveUp, Vanish, Away and Back
-\* (the host's), or Crash.
+\* (the host's), Hold and EndClient (a move may come or not, and be given up), or Crash.
 \* Probe, Sweep and Stop are strongly fair: a host may stop answering and answer again any
 \* number of times, and the follow reads it again at each interval, so one that answers again
 \* and again is read answering.
@@ -489,7 +554,7 @@ Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Recover) /\ WF_vars(Tick)
     /\ \A r \in Runs :
-        /\ WF_vars(Send(r)) /\ WF_vars(Launch(r)) /\ WF_vars(Tell(r))
+        /\ WF_vars(Send(r)) /\ WF_vars(Launch(r)) /\ WF_vars(Tell(r)) /\ WF_vars(Wake(r))
         /\ SF_vars(Probe(r)) /\ SF_vars(Sweep(r)) /\ SF_vars(Stop(r))
         /\ \A f \in Fences : WF_vars(Land(r, f)) /\ WF_vars(Exit(r, f))
 
@@ -511,6 +576,8 @@ TypeOK ==
     /\ pushed \in [Runs -> BOOLEAN]
     /\ miss \in [Runs -> BOOLEAN]
     /\ stream \in [Runs -> BOOLEAN]
+    /\ client \in [Runs -> {"none", "runs", "left"}]
+    /\ held \in [Runs -> {"none", "open", "told"}]
     /\ now \in 0..MaxTime
     /\ down \in 0..RestartBound
     /\ crashes \in 0..MaxCrashes
@@ -546,6 +613,15 @@ UnknownAfterKill == \A r \in Runs : row[r] = "unknown" => phase[r] = "kill"
 \* F-715: a run ends killed only once its job reads stopped or gone, never over a recorded end.
 KilledIsStopped ==
     \A r \in Runs : row[r] = "killed" => host[r][fence[r]] \in NoRecord \cup {"canceled"}
+
+\* F-888: a wrapper a move ended has its held wait, through any restart, and its run was sent:
+\* it is never refused for want of a wrapper that asks. That its run is not canceled is
+\* CancelOnlyAsked's.
+LeftIsHeld == \A r \in Runs : client[r] = "left" => held[r] # "none"
+LeftWasSent == \A r \in Runs : client[r] = "left" => row[r] \notin {"queued", "refused"}
+
+\* F-888: the agent whose wrapper a move ended is told the run's end.
+LeftIsTold == \A r \in Runs : client[r] = "left" ~> held[r] = "told"
 
 \* Every run that ends canceled had its cancel asked.
 CanceledWasAsked == \A r \in Runs : row[r] = "canceled" => asked[r]

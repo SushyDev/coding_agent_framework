@@ -8585,7 +8585,11 @@ kill's cancel too. Every design configuration checks `NoEndWhileRunning` (a run 
 job may run only as `unknown` at the end of its kill), `UnknownAfterKill` and `KilledIsStopped`
 (`killed` only once the job reads canceled or gone, never over an end). Breaks `OneRead` (one
 unanswered read ends the run), `KillUnstopped` (the cancel's ask ends it killed) and
-`KillOverEnd` (an end read during the kill is reported killed) each fail one of them.
+`KillOverEnd` (an end read during the kill is reported killed) each fail one of them. F-888 adds a move
+of the agent's session, for the runs in `Movers`: `Hold` stores a held wait on a sent run, `EndClient`
+ends its wrapper by KILL, and `Wake` tells the agent the run's end. `LeftIsHeld`, `LeftWasSent` and
+`LeftIsTold` say that no such agent is left without its answer. Breaks: `MoveTerms` (the wrapper's trap
+cancels the run), `EndBeforeHold`, `EndQueued` and `HoldInMemory`.
 
 `HeldWait.tla` (F-888, step 2 of durable waits; `Waits`) models a wait the framework holds for
 an agent, so no shell of its session waits. The wait is a row, its end is read and not only cued,
@@ -8614,7 +8618,8 @@ checks that `stopped` is true of all that a read could see, that only the comman
 signaled, that each is stored first, that a run is said to be canceled only when it is, and that every
 stop has its answer. Breaks: `FirstGroup`, `ReadOnce`, `SaidEarly`, `StoredLate`, `PidAlone`,
 `NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `LeadersOnly`, `LeftUnstored`, `PollForgets`,
-`NoBound` and `SaidCanceled`.
+`NoBound` and `SaidCanceled`. With `By` a move, the stop begins past the TERM, so a client's trap never
+runs and its run goes on (`MoveKeepsRun`, Break `MoveTermsToo`).
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
