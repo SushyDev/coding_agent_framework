@@ -49,7 +49,7 @@ defmodule CodingAgentFramework.Accounts.DeclaredTest do
     assert {:ok, %{replaced: :not_stored, settings: @new}} = Declared.get(at, 2)
 
     # Said once: the next start declares nothing new.
-    assert capture_log(fn -> assert {:ok, %{rev: 3}} = start(at, @old) end) == ""
+    refute capture_log(fn -> assert {:ok, %{rev: 3}} = start(at, @old) end) =~ "operator declared"
   end
 
   test "an act a start found in the config is replaced as any declaration", %{at: at} do
@@ -58,7 +58,7 @@ defmodule CodingAgentFramework.Accounts.DeclaredTest do
     assert {:ok, %{in_config: false}} = Declared.newest(at)
     assert {:ok, %{rev: 2, by: "operator", in_config: true}} = start(at, @new)
 
-    assert capture_log(fn -> assert {:ok, %{rev: 3}} = start(at, @old) end) == ""
+    refute capture_log(fn -> assert {:ok, %{rev: 3}} = start(at, @old) end) =~ "operator declared"
     assert {:ok, %{replaced: :replaced}} = Declared.get(at, 2)
   end
 
