@@ -1452,7 +1452,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, _git} <- state.git do
       names =
         if names == :all,
-          do: for(row <- Table.rows(state.db, state.host.name), Agents.ended?(row), do: row.name),
+          do: Table.ended_names(state.db, state.host.name),
           else: Enum.uniq(names)
 
       new = names -- [state.sweeps.at[:name] | state.sweeps.queue]
@@ -3953,8 +3953,9 @@ defmodule CodingAgentFramework.Sessions do
   defp own_files(_state, _row, _no_record_yet, _files), do: {:ok, []}
 
   defp children(state, row, pid, files) do
-    others = for r <- Table.rows(state.db, state.host.name), r.id != row.id, r.pid, do: r.pid
-    named = Enum.filter(files, &(&1.name == (row[:title] || row.name) and &1.pid not in others))
+    named = Enum.filter(files, &(&1.name == (row[:title] || row.name)))
+    others = Table.pids_beside(state.db, state.host.name, row.id, Enum.map(named, & &1.pid))
+    named = Enum.reject(named, &(&1.pid in others))
     opts = [env: state.ps.env, ps: state.ps.ps, timeout: 5_000]
 
     with {:ok, parents} <- Holder.Process.parents(state.host, Enum.map(named, & &1.pid), opts),
@@ -5249,8 +5250,8 @@ defmodule CodingAgentFramework.Sessions do
   # `:ended`: the trees of rows that ended for good. `:all`: every `<root>/<project>/<name>`.
   defp tidy_paths(state, :ended, root) do
     paths =
-      for row <- Table.rows(state.db, state.host.name),
-          Agents.ended?(row) and Worktree.made?(root, row.project, row.name, row.cwd),
+      for row <- Table.ended_places(state.db, state.host.name),
+          Worktree.made?(root, row.project, row.name, row.cwd),
           uniq: true,
           do: row.cwd
 

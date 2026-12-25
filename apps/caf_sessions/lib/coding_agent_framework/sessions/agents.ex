@@ -67,6 +67,25 @@ defmodule CodingAgentFramework.Sessions.Agents do
          do: CodingAgentFramework.Store.read_only(path, "agents", [], &Table.by(&1, host, by))
   end
 
+  @doc """
+  The host's rows whose status is one of `statuses` in `Sessions`' file at `path`, read once as
+  `read_only/2` reads (F-905), so a reader of the running agents decodes no ended one.
+  """
+  @spec read_only_with_status(String.t(), String.t(), [String.t()]) ::
+          {:ok, [row]} | {:refused, term}
+  def read_only_with_status(path, host, statuses) do
+    read = &Table.with_status(&1, host, statuses)
+    CodingAgentFramework.Store.read_only(path, "agents", [], read)
+  end
+
+  @doc """
+  The host's rows whose name may not start again (`free?/1` false) in `Sessions`' file at `path`,
+  read once as `read_only/2` reads (F-905).
+  """
+  @spec read_only_not_free(String.t(), String.t()) :: {:ok, [row]} | {:refused, term}
+  def read_only_not_free(path, host),
+    do: read_only_with_status(path, host, Table.statuses() -- Table.free())
+
   @doc "The host's rows, oldest first."
   @spec rows(t) :: [row]
   def rows(%__MODULE__{db: db, host: host}), do: Table.rows(db, host)
@@ -125,12 +144,16 @@ defmodule CodingAgentFramework.Sessions.Agents do
     do: Table.in_sessions(db, host, for(id <- ids, is_binary(id), uniq: true, do: id))
 
   @doc """
-  Which agent has which session: of each of the host's rows with a session, every status,
-  oldest first, its `id`, `name`, `role`, `account` and `session_id` alone (F-870), so a reader
-  of every agent's session does not read the rest of each ended row. `headless?/1` reads it.
+  Which agent has which session, of each row that changed since `version`: its `id`, `name`,
+  `role`, `account`, `session_id` (nil for none) and `version`, every status, in no order
+  (F-905). -1 gives every row. A reader that keeps them by `id` and asks past the highest
+  `version` it has seen holds what the table holds: a write that changes one of these stamps
+  its row with a higher version in the same transaction (`Store.Clock`), and no row is ever
+  deleted. `headless?/1` reads such a row.
   """
-  @spec sessions(t) :: [map]
-  def sessions(%__MODULE__{db: db, host: host}), do: Table.sessions(db, host)
+  @spec sessions_since(t, integer) :: [map]
+  def sessions_since(%__MODULE__{db: db, host: host}, version),
+    do: Table.sessions_since(db, host, version)
 
   @doc """
   Every row of the host in the directory `cwd`, oldest first, by the index `agents_cwd`. `cwd`
@@ -139,6 +162,13 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec at_cwd(t, String.t()) :: [row]
   def at_cwd(%__MODULE__{db: db, host: host}, cwd) when is_binary(cwd),
     do: Table.at_cwd(db, host, cwd)
+
+  @doc """
+  Each of the host's agents with a process and its start time, every status, oldest first, as
+  its `name`, `pid` and `proc_start` alone (F-905).
+  """
+  @spec processes(t) :: [map]
+  def processes(%__MODULE__{db: db, host: host}), do: Table.processes(db, host)
 
   @doc "The host's rows that keep a usage limit, every status, oldest first (`Table.limited/2`)."
   @spec limited(t) :: [row]

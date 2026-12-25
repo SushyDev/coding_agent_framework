@@ -438,9 +438,10 @@ defmodule CodingAgentFramework do
          true <- c.previous_secret != nil || {:refused, :no_previous_secret},
          {:ok, intake} <- tree_part(instance, :intake),
          {:ok, seen} <- Intake.secret_posts(intake),
-         {:ok, rows} <- Sessions.Agents.read_only(Config.path(c, "caf.db"), c.workstation) do
+         {:ok, rows} <-
+           Sessions.Agents.read_only_not_free(Config.path(c, "caf.db"), c.workstation) do
       sessions =
-        for a <- rows, not Sessions.Agents.free?(a) do
+        for a <- rows do
           post = seen.posts[{a.account, a.session_id}] || %{secret: :unknown, previous_at: nil}
 
           %{
@@ -713,13 +714,7 @@ defmodule CodingAgentFramework do
     hosts = [c.workstation | Map.keys(c.hosts)]
 
     read = fn db, tables ->
-      row =
-        if "agents" in tables,
-          do:
-            Enum.find_value(
-              hosts,
-              &Enum.find(Sessions.Table.rows(db, &1), fn r -> r.name == agent end)
-            )
+      row = if "agents" in tables, do: Sessions.Table.first(db, hosts, agent)
 
       queued =
         if queued? and "messages" in tables,

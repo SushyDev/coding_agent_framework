@@ -578,6 +578,18 @@ defmodule CodingAgentFramework.Sessions.Table do
   end
 
   @doc """
+  The row of `name` on the first of `hosts` that has one, or nil: a name is unique on its host
+  alone. One read by `UNIQUE (host, name)` for each host asked (F-905).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "first.db")
+      iex> {:ok, db} = CodingAgentFramework.Sessions.Table.open(path)
+      iex> CodingAgentFramework.Sessions.Table.first(db, ["laptop", "server"], "alpha")
+      nil
+  """
+  @spec first(db, [String.t()], String.t()) :: row | nil
+  def first(db, hosts, name), do: Enum.find_value(hosts, &get(db, &1, name))
+
+  @doc """
   The host's rows whose status is `status`, or one of the list `status`, by the index on
   `(host, status)` (F-860c).
   """
@@ -634,24 +646,59 @@ defmodule CodingAgentFramework.Sessions.Table do
   @spec limited(db, String.t()) :: [row]
   def limited(db, host), do: select(db, "host = ?1 AND usage_limit IS NOT NULL", [host])
 
-  @doc "Each of the host's rows with a session, oldest first (F-870): these five columns."
-  @spec sessions(db, String.t()) :: [map]
-  def sessions(db, host) do
-    columns = [:id, :name, :role, :account, :session_id]
-
-    Store.select(db, "agents", columns, "host = ?1 AND session_id IS NOT NULL ORDER BY id", [host])
+  @doc """
+  The host's rows stamped past `version`, in no order, as these five columns and the `version`,
+  by `agents_version` (F-905). -1 asks for every row, one an earlier build wrote (0) too. Each
+  of the five but `id`, which never changes, is `fed/0`, so a write that changes one stamps
+  its row.
+  """
+  @spec sessions_since(db, String.t(), integer) :: [map]
+  def sessions_since(db, host, version) do
+    columns = [:id, :name, :role, :account, :session_id, :version]
+    Store.select(db, "agents", columns, "host = ?1 AND version > ?2", [host, version])
   end
+
+  # As `Agents.ended?/1`; the IN lets a read use `agents_status`.
+  @ended "status IN ('ended', 'refused') AND NOT (status = 'refused' AND kind <> 'delegate')"
 
   @doc "The names of the host's rows of agents that have ended, every one (F-860d): one column."
   @spec ended_names(db, String.t()) :: [String.t()]
   def ended_names(db, host) do
-    # As `Agents.ended?/1`; the IN lets the read use `agents_status`.
-    where =
-      "host = ?1 AND status IN ('ended', 'refused') AND " <>
-        "NOT (status = 'refused' AND kind <> 'delegate')"
+    sql = "SELECT name FROM agents WHERE host = ?1 AND #{@ended} ORDER BY id"
+    for [name] <- Store.query(db, sql, [host]), do: name
+  end
 
-    for [name] <- Store.query(db, "SELECT name FROM agents WHERE #{where} ORDER BY id", [host]),
-        do: name
+  @doc """
+  Each of the host's rows of agents that have ended (`Agents.ended?/1`), oldest first, as its
+  `name`, `project` and `cwd` alone (F-905): a tidy pass looks at each such worktree again.
+  """
+  @spec ended_places(db, String.t()) :: [map]
+  def ended_places(db, host) do
+    where = "host = ?1 AND #{@ended} ORDER BY id"
+    Store.select(db, "agents", [:name, :project, :cwd], where, [host])
+  end
+
+  @doc """
+  Each of the host's rows with a process and its start time, of every status, oldest first, as
+  its `name`, `pid` and `proc_start` alone (F-905).
+  """
+  @spec processes(db, String.t()) :: [map]
+  def processes(db, host) do
+    where = "host = ?1 AND pid IS NOT NULL AND proc_start IS NOT NULL ORDER BY id"
+    Store.select(db, "agents", [:name, :pid, :proc_start], where, [host])
+  end
+
+  @doc """
+  Which of `pids` a row of the host other than row `id` has, in any status (F-905). It passes
+  over the host's rows in the file, so it asks nothing for no pid.
+  """
+  @spec pids_beside(db, String.t(), integer, [integer]) :: [integer]
+  def pids_beside(_db, _host, _id, []), do: []
+
+  def pids_beside(db, host, id, pids) do
+    where = "host = ?1 AND id != ?2 AND pid IN (#{Store.marks(length(pids), 3)})"
+    sql = "SELECT DISTINCT pid FROM agents WHERE #{where}"
+    for [pid] <- Store.query(db, sql, [host, id | pids]), do: pid
   end
 
   @doc "Whether any of the host's rows, of any status, is on `account` (F-860d)."
