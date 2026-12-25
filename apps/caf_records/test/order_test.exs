@@ -3,6 +3,7 @@ defmodule CodingAgentFramework.Records.OrderTest do
   # `blocks` link between two live members (`OrderKeepsBlocks`), and an older file gets its first
   # order at the open that adds the column.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import CodingAgentFramework.TestHost
 
@@ -126,6 +127,96 @@ defmodule CodingAgentFramework.Records.OrderTest do
     assert order(r, box) == ~w(a b)
   end
 
+  # The member that moves crosses the other one of its pair, which neither moves nor is named.
+  test "a move past a member its links name is refused, whatever the call names", %{r: r} do
+    %{"box" => box, "a" => a, "b" => b, "c" => c, "d" => d, "e" => e} = box(r, ~w(a b c d e))
+    {:ok, :written} = Records.link(r, "m", b, "blocks", d)
+    wrong = {:refused, {:block_order, %{container: box, pairs: [{b, d}], placed: []}}}
+
+    assert wrong == Records.place(r, "m", box, b, %{before: e})
+    assert wrong == Records.place(r, "m", box, b, %{last: true})
+    assert wrong == Records.place(r, "m", box, d, %{before: a})
+    assert order(r, box) == ~w(a b c d e)
+
+    # Up to the other one it goes, and members no link names cross both.
+    assert {:ok, :placed} = Records.place(r, "m", box, b, %{before: d})
+    assert {:ok, :placed} = Records.place(r, "m", box, c, %{last: true})
+    assert {:ok, :placed} = Records.place(r, "m", box, a, %{before: e})
+    assert order(r, box) == ~w(b d a e c)
+
+    # A new member between two it has links with, and past one of them.
+    %{"x" => x} = made(r, ["x"])
+    {:ok, :written} = Records.link(r, "m", b, "blocks", x)
+    {:ok, :written} = Records.link(r, "m", x, "blocks", e)
+
+    assert {:refused, {:block_order, %{pairs: [{^x, ^e}]}}} =
+             Records.link(r, "m", box, "contains", x, before: c)
+
+    assert {:refused, {:block_order, %{pairs: [{^b, ^x}]}}} =
+             Records.link(r, "m", box, "contains", x, before: b)
+
+    assert {:ok, :written} = Records.link(r, "m", box, "contains", x, before: a)
+    assert order(r, box) == ~w(b d x a e c)
+  end
+
+  test "a cycle through many records is found, by contains and by blocks", %{r: r} do
+    names = for i <- 1..30, do: "r#{i}"
+    made = made(r, names)
+    keys = for n <- names, do: made[n]
+    [first, second | _] = keys
+    last = List.last(keys)
+
+    for type <- ~w(contains blocks) do
+      for [a, b] <- Enum.chunk_every(keys, 2, 1, :discard),
+          do: assert({:ok, :written} = Records.link(r, "m", a, type, b))
+
+      assert {:refused, {:cycle, [^last | ^keys]}} = Records.link(r, "m", last, type, first)
+    end
+
+    # A deleted record's links still close one.
+    {:ok, _} = Records.delete(r, "op", second, nil)
+    assert {:refused, {:cycle, [^last | ^keys]}} = Records.link(r, "m", last, "contains", first)
+    assert {:refused, {:cycle, _}} = Records.link(r, "m", last, "blocks", first)
+  end
+
+  # Against a walk of every link written: refused when, and only when, it would close a cycle of
+  # its own type.
+  property "a link closes a cycle of its type or it is written", %{r: r} do
+    link = {integer(0..5), member_of(~w(contains contains blocks blocks relates)), integer(0..5)}
+
+    check all(links <- list_of(link, max_length: 25), max_runs: 40) do
+      made = made(r, ~w(a b c d e f))
+      k = List.to_tuple(for w <- ~w(a b c d e f), do: made[w])
+
+      Enum.reduce(links, [], fn {a, type, b} = link, done ->
+        cycle = type != "relates" and a in reached(done, type, [b])
+
+        case Records.link(r, "m", elem(k, a), type, elem(k, b)) do
+          {:refused, {:cycle, path}} ->
+            assert cycle
+            assert hd(path) == elem(k, a) and List.last(path) == elem(k, a)
+            done
+
+          # Two members in the other order, which is another rule.
+          {:refused, {:block_order, _}} ->
+            refute cycle
+            done
+
+          {:ok, _} ->
+            refute cycle
+            [link | done]
+        end
+      end)
+    end
+  end
+
+  defp reached(links, type, ids) do
+    case Enum.uniq(ids ++ for({a, ^type, b} <- links, a in ids, do: b)) do
+      ^ids -> ids
+      more -> reached(links, type, more)
+    end
+  end
+
   test "a deleted container or member holds no order", %{r: r} do
     %{"box" => box, "a" => a, "b" => b, "c" => c} = box(r, ~w(a b c))
     {:ok, :written} = Records.link(r, "m", a, "blocks", c)
@@ -244,6 +335,13 @@ defmodule CodingAgentFramework.Records.OrderTest do
 
       got = Order.position(members, 9, blocks, :any)
 
+      # With the members no link and no call names left out, as `Records` reads them.
+      few = fn more -> Enum.filter(members, fn {m, _} -> m in more or named?(blocks, m) end) end
+      assert Order.position(few.([]), 9, blocks, :any) == got
+
+      assert Order.position(few.([]), 9, blocks, :last) ==
+               Order.position(members, 9, blocks, :last)
+
       case Enum.filter(0..n, fits) do
         [] -> assert {:wrong, [_, _ | _]} = got
         all -> assert got == {:ok, Enum.at(ids, List.last(all))}
@@ -254,9 +352,14 @@ defmodule CodingAgentFramework.Records.OrderTest do
       for m <- live do
         ok = Order.position(members, 9, blocks, {:before, m}) == {:ok, m}
         assert ok == fits.(m - 1)
+
+        assert Order.position(few.([m]), 9, blocks, {:before, m}) ==
+                 Order.position(members, 9, blocks, {:before, m})
       end
     end
   end
+
+  defp named?(blocks, m), do: Enum.any?(blocks, fn {a, b} -> m in [a, b] end)
 
   defp subsets([]), do: [[]]
   defp subsets([x | rest]), do: for(s <- subsets(rest), more <- [[], [x]], do: more ++ s)
