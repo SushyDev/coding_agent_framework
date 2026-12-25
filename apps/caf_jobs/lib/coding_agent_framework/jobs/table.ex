@@ -97,6 +97,9 @@ defmodule CodingAgentFramework.Jobs.Table do
   CREATE INDEX IF NOT EXISTS jobs_open_copy ON jobs(host, project, name)
     WHERE state IN ('asked', 'starting', 'running');
   """
+  # A run's jobs (F-905), by the text `of_run/2` compares, so SQLite finds a job with no `run` too.
+  # The rows of one run come in the table's order, as they did from a walk of it.
+  @run_read "CREATE INDEX IF NOT EXISTS jobs_run ON jobs(COALESCE(run, id));"
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, host TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
@@ -134,7 +137,7 @@ defmodule CodingAgentFramework.Jobs.Table do
     do:
       Store.open(path, @schema <> History.schema(),
         added: [jobs: @added],
-        then: @live_key <> @start_reads <> @settle_reads
+        then: @live_key <> @start_reads <> @settle_reads <> @run_read
       )
 
   @doc "The row of `id`, or nil."
@@ -255,7 +258,7 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @doc """
   The rows of run `run` (F-371): each job that names it, and the job whose id it is when that
-  job names none.
+  job names none, in the order they were last written, by the index `jobs_run` (F-905).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "run.db")
       iex> alias CodingAgentFramework.Jobs.Table
@@ -267,7 +270,8 @@ defmodule CodingAgentFramework.Jobs.Table do
       [1, 2]
   """
   @spec of_run(db, String.t()) :: [map]
-  def of_run(db, run), do: Store.select(db, "jobs", @columns, "COALESCE(run, id) = ?1", [run])
+  def of_run(db, run),
+    do: Store.select(db, "jobs", @columns, "COALESCE(run, id) = ?1 ORDER BY rowid", [run])
 
   @doc """
   The jobs that may still run in a copy of `worktree`, or fetch into it: `asked`, `starting`

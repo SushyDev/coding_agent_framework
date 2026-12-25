@@ -260,9 +260,9 @@ defmodule CodingAgentFramework.Scheduler do
   a landing holds a lease on this host, aged or not, and a landing never.
 
   Each change of the level is cued,
-  `%{topic: "scheduler:<host>", pressure: level}`, and `pressure/2` answers the level with the
-  reading that set it, its source and its last sample's time; a sample that could not be read (an unknown value
-  included) changes nothing and is named there, never read as `ok`. A request its class is barred
+  `%{topic: "scheduler:<host>", pressure: level, ids: []}`, and `pressure/2` answers the level
+  with the reading that set it, its source and its last sample's time; a sample that could not
+  be read (an unknown value included) changes nothing and is named there, never read as `ok`. A request its class is barred
   from queues like any other and keeps its place (F-276, `KeepsPlace`): it is served in order
   once the level falls, or refused at its deadline. The allowance, the function
   `allowance:`, answers `:room` or `{:spent, retry_at}` for an account: a spent one is refused at
@@ -301,7 +301,7 @@ defmodule CodingAgentFramework.Scheduler do
   `[:coding_agent_framework, :scheduler, :refusal]` with `%{count: 1}`, each with the class,
   module and account (and the reason) as metadata. After each write `notify` gets
   `%{topic: "scheduler:<host>", ids: [id]}`, and once a held pool host drains,
-  `%{topic: "scheduler:<host>", drained: host}` (`held_hosts/2`).
+  `%{topic: "scheduler:<host>", drained: host, ids: []}` (`held_hosts/2`).
 
       {:ok, s} = Scheduler.start_link(db: path, host: "ws", resources: %{"seat" => 4},
         holders: %{"delegate" => &Delegates.Work.state(work, &1)},
@@ -575,7 +575,7 @@ defmodule CodingAgentFramework.Scheduler do
   leases not yet released and `state` is `:draining` while there are some, `:drained` once
   there are none (F-716, `Pool.tla`'s `Drained`): nothing runs there for this `Scheduler`, and
   nothing is granted there until its release, so it may be powered off. `notify` is told
-  `%{topic: "scheduler:<host>", drained: host}` once, at the release of the host's last lease,
+  `%{topic: "scheduler:<host>", drained: host, ids: []}` once, at the release of the host's last lease,
   or at the hold when it had none. Any other host takes the requests that name it while held,
   so its `state` and `open` are nil. A member in a quiet window now and held by no row follows
   the rows, with `why: :quiet`, `since: nil`, `end_work: false`, `state: nil` and `open: nil`
@@ -1495,8 +1495,12 @@ defmodule CodingAgentFramework.Scheduler do
       %{id: id, asked_at: first, kept: kept} ->
         # A row's place is taken once: one taken already is no place.
         case Table.take(s.db, id, req.id) do
-          :taken -> {%{req | asked_at: first, kept: (kept || 0) + 1}, s}
-          :already -> {req, s}
+          :taken ->
+            announce(s, id)
+            {%{req | asked_at: first, kept: (kept || 0) + 1}, s}
+
+          :already ->
+            {req, s}
         end
 
       nil ->
@@ -2103,7 +2107,7 @@ defmodule CodingAgentFramework.Scheduler do
 
         :live ->
           # `Schedule.tla`'s ReadLive: a known answer ends the line of unknown ones.
-          if row.unknown_since, do: Table.unknown(s.db, id, nil)
+          if row.unknown_since, do: unknown_since(s, id, nil)
           %{forget(s, id) | monitored: MapSet.put(s.monitored, id)}
 
         {:unknown, reason} ->
@@ -2122,7 +2126,7 @@ defmodule CodingAgentFramework.Scheduler do
   # the line of them about this lease has lasted the bound; then its holder counts as gone. The
   # line's first time is in the row, so a restart, as at every deploy, does not start it again.
   defp unknown(s, id, nil) do
-    Table.unknown(s.db, id, now(s))
+    unknown_since(s, id, now(s))
     s
   end
 
@@ -2590,7 +2594,8 @@ defmodule CodingAgentFramework.Scheduler do
     {p.level, p.rest.level, free}
   end
 
-  defp cue_level(s), do: s.notify.(%{topic: "scheduler:#{s.host}", pressure: s.pressure.level})
+  defp cue_level(s),
+    do: s.notify.(%{topic: "scheduler:#{s.host}", pressure: s.pressure.level, ids: []})
 
   # Free memory is read beside each sample where a path is set; one not read changes nothing.
   defp read_free(%{meminfo: nil} = s), do: s
@@ -2766,6 +2771,13 @@ defmodule CodingAgentFramework.Scheduler do
   defp by_class(%{} = map, class), do: Map.fetch!(map, class)
   defp by_class(n, _class), do: n
 
+  # Cued as every other write of a lease is: a level's cue names no row, so nothing else would
+  # show it (F-905).
+  defp unknown_since(s, id, at) do
+    Table.unknown(s.db, id, at)
+    announce(s, id)
+  end
+
   defp announce(s, id), do: s.notify.(%{topic: "scheduler:#{s.host}", ids: [id]})
 
   # A release that this call made is announced; one that leaves a held pool host no lease says
@@ -2784,7 +2796,7 @@ defmodule CodingAgentFramework.Scheduler do
     held = Enum.any?(Table.held_hosts(s.db), &(&1.host == host))
 
     if held and drain_of(s, host).state == :drained,
-      do: s.notify.(%{topic: "scheduler:#{s.host}", drained: host})
+      do: s.notify.(%{topic: "scheduler:#{s.host}", drained: host, ids: []})
   end
 
   # Only a remote pool host is said drained: any other host takes the requests that name it

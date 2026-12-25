@@ -582,7 +582,7 @@ defmodule CodingAgentFramework.Store do
   The rows of `table` with these ids, oldest first; an id with no row is absent. `scope` narrows
   them by equal columns, such as `[host: "laptop"]`.
   """
-  @spec rows_by_id(db, String.t(), [atom], [integer], keyword) :: [row]
+  @spec rows_by_id(db, String.t(), [atom], [integer | String.t()], keyword) :: [row]
   def rows_by_id(db, table, columns, ids, scope \\ [])
   def rows_by_id(_db, _table, _columns, [], _scope), do: []
 
