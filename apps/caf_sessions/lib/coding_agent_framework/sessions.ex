@@ -221,15 +221,13 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI.Options, Inlet, Intake, Store}
   alias CodingAgentFramework.Transcripts
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Memory, Menu, StartCheck, Table}
-  alias CodingAgentFramework.Sessions.{Compaction, Turn, Worktree}
+  alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Worktree}
 
   @timeout 30_000
-  # Each git command of a worktree, and the checks and the add before a setup: three lists or
-  # reads and the add.
+  # Each short git command of a worktree. The add has bounds of its own (`Tree.bound/1`).
   @git 10_000
   # The fetch of the remote trunk before a new branch's add, which reaches over the network.
   @fetch 60_000
-  @tree 4 * @git + @fetch
   # The physical path of the worktrees' root, made first; `$2` is mkdir.
   @root ~S("$2" -p -- "$1" && cd -- "$1" && pwd -P)
   # A read of a row, which waits only for a start's own steps ahead of it in the queue.
@@ -390,8 +388,8 @@ defmodule CodingAgentFramework.Sessions do
   or one on a delegate or a worktree's start, is refused `{:bad, :trusted}` before any row. A
   start in a worktree is trusted by that rule with no word from its caller. Options:
   `:timeout`, to which a worktree's start adds its setup's deadline and its git commands'
-  bounds; and `:caller_deadline`, wall-clock ms on this `Sessions`' `clock:`, the last moment
-  the caller takes the start to be in time. A start `Sessions` takes from its mailbox at or
+  bounds (`start_wait/2` is the whole); and `:caller_deadline`, wall-clock ms on this
+  `Sessions`' `clock:`, the last moment the caller takes the start to be in time. A start `Sessions` takes from its mailbox at or
   past it answers `{:refused, :caller_gone}` and starts nothing: no act, no row, no process
   (`Delegate.tla`'s `Called`, F-166). A caller that gives up on a start and then reads the
   absence of its row as "never reached `Sessions`" passes it, earlier than that reading.
@@ -1145,17 +1143,25 @@ defmodule CodingAgentFramework.Sessions do
 
   defp request(sessions, request, opts) do
     timeout = Keyword.get(opts, :timeout, @timeout)
-
-    budget =
-      with {:start, _, _, launch, _, _} <- request,
-           do: budget(launch[:worktree]),
-           else: (_ -> 0)
-
-    call(sessions, {request, timeout}, timeout + budget + @slack)
+    tree = with {:start, _, _, launch, _, _} <- request, do: launch[:worktree], else: (_ -> nil)
+    call(sessions, {request, timeout}, start_wait(timeout, tree))
   end
 
+  @doc """
+  The longest a start or a resume with `timeout:` `timeout` may take to answer, in ms, with the
+  launch's `worktree:` or nil. `start/5` waits so long, and whoever waits on a start or keeps a
+  deadline for one counts from this (F-901), so none gives up before the start may answer.
+
+      iex> CodingAgentFramework.Sessions.start_wait(30_000, nil)
+      60_000
+  """
+  @spec start_wait(pos_integer, map | nil) :: pos_integer
+  def start_wait(timeout, worktree), do: timeout + budget(worktree) + @slack
+
   # A worktree start's time before its hold: its setup's deadline and its git commands' bounds.
-  defp budget(%{project: %{setup_timeout: t}}) when is_integer(t) and t > 0, do: t + @tree
+  defp budget(%{project: %{setup_timeout: t}}) when is_integer(t) and t > 0,
+    do: t + Tree.bound(@fetch)
+
   defp budget(_), do: 0
 
   defp call(sessions, message, wait) do
@@ -1201,6 +1207,8 @@ defmodule CodingAgentFramework.Sessions do
         acts: Keyword.get(opts, :acts),
         waiter: waiter,
         git: Programs.fetch(programs, :git),
+        # What a tree is taken back with (F-901).
+        tools: Programs.take(programs, [:mv, :mkdir, :rm, :sleep]),
         cat: Programs.fetch(programs, :cat),
         prompt_max: ClaudeCLI.prompt_max(Programs.os(programs)),
         inlet: Keyword.get(opts, :inlet),
@@ -1448,7 +1456,7 @@ defmodule CodingAgentFramework.Sessions do
           else: Enum.uniq(names)
 
       new = names -- [state.sweeps.at[:name] | state.sweeps.queue]
-      state = next_sweep(put_in(state.sweeps.queue, state.sweeps.queue ++ new))
+      state = clear_aside(put_in(state.sweeps.queue, state.sweeps.queue ++ new))
 
       # F-689: with `tidy: :ends`, a pass after the queue. F-809: the end is counted, and owed
       # until a pass that started after it has answered (`TidyOwed.tla`'s Ends).
@@ -2483,7 +2491,11 @@ defmodule CodingAgentFramework.Sessions do
 
   # A sweep ended (F-311): its path is given back, and the next name's turn is taken. Its
   # outcome is its act's.
-  def handle_info({ref, {:swept, _answer}}, %{sweeps: %{at: %{ref: ref}}} = state) do
+  def handle_info({ref, {:swept, answer}}, %{sweeps: %{at: %{ref: ref} = at}} = state) do
+    # F-901: a deletion that failed goes on at the next start or sweep.
+    if at.name == nil and answer != :ok,
+      do: Logger.warning("Sessions: #{at.path} is not deleted: #{inspect(answer)}")
+
     Process.demonitor(ref, [:flush])
     {:noreply, next_sweep(put_in(state.sweeps.at, nil))}
   end
@@ -2533,11 +2545,11 @@ defmodule CodingAgentFramework.Sessions do
         case prepared do
           {how, :ok} ->
             write(state, pending.row, worktree: how)
-            hold_and_view(state, name, %{pending | kind: :start})
+            hold_and_view(clear_aside(state), name, %{pending | kind: :start})
 
           {how, {_, reason}} ->
             write(state, pending.row, status: "refused", reason: reason, worktree: how)
-            done(state, name, pending, {:refused, reason})
+            done(clear_aside(state), name, pending, {:refused, reason})
         end
     end
   end
@@ -4177,6 +4189,7 @@ defmodule CodingAgentFramework.Sessions do
              true <- Worktree.name?(name) or {:refused, {:bad, :name}},
              {:ok, root} <- state.worktrees,
              {:ok, _} <- state.git,
+             {:ok, _} <- state.tools,
              true <- state.reaper != nil or {:refused, :no_reaper},
              path = Worktree.path(root, project, name),
              true <- state.sweeps.at[:path] != path or {:refused, {:worktree, :removing}},
@@ -4631,8 +4644,10 @@ defmodule CodingAgentFramework.Sessions do
   # What a worktree's commands run with, handed to its task.
   defp runner(state) do
     {:ok, git} = state.git
+    tools = with {:ok, tools} <- state.tools, do: tools
 
     %{
+      tools: tools,
       host: state.host,
       env: state.ps.env,
       git: git,
@@ -4646,13 +4661,17 @@ defmodule CodingAgentFramework.Sessions do
   # the setup passed (`Trust.tla`). Runs in the start's task. Answers what the start did with
   # the tree (nil before it had one) and the setup's outcome. A mark not written leaves the
   # trust dialog to a press; the row's `worktree` says which.
+  # First what an earlier start of the name left half made is taken back (F-901).
   defp prepare(run, %{project: project, branch: branch} = tree, path, kind, account) do
-    with {:ok, list} <- git(run, project, :list),
+    made = %{path: path, branch: branch, aside: Tree.aside(tree.root)}
+
+    with :ok <- Tree.recover(run, project, made),
+         {:ok, list} <- git(run, project, :list),
          listed = Worktree.listed(list, path),
          {:ok, status} <- status(run, project, listed, branch, path),
          how when how in [:add, :reuse] <- Worktree.decide(listed, status, branch, kind),
          :ok <- Worktree.branch_free(list, path, branch),
-         :ok <- add(run, project, how, path, branch) do
+         {:ok, _} <- if(how == :add, do: add(run, project, made), else: {:ok, :there}) do
       how = if how == :add, do: "added", else: "reused"
 
       case setup(run, project, path) do
@@ -4679,23 +4698,17 @@ defmodule CodingAgentFramework.Sessions do
 
   defp status(_run, _project, _listed, _branch, _path), do: {:ok, nil}
 
-  # The list read again, not the add's exit status or the branch, says what the add did: a
-  # failing post-checkout hook makes the add exit 1 with the tree in place, and `-b` at a taken
-  # path fails and still leaves its branch behind.
-  defp add(_run, _project, :reuse, _path, _branch), do: :ok
-
-  defp add(run, project, :add, path, branch) do
-    with {:ok, exists?} <- branch?(run, project, branch),
-         :ok <- fetch(run, project, exists?) do
-      added = git(run, project, {:add, path, branch, exists?})
-
-      with {:ok, list} <- git(run, project, :list) do
-        cond do
-          Worktree.listed(list, path) == {:branch, branch} -> :ok
-          match?({:ok, _}, added) -> {:refused, {:worktree, :not_listed}}
-          true -> {:refused, {:worktree, {:add, elem(added, 1)}}}
-        end
-      end
+  # The path is free, or the start is refused with nothing made: an empty directory there is
+  # someone's too. `Tree.add/4` makes the tree whole or takes it back (F-901, `StartTree.tla`).
+  defp add(run, project, %{path: path, branch: branch} = tree) do
+    with {:ok, :absent} <- absent(run, path),
+         {:ok, exists?} <- branch?(run, project, branch),
+         :ok <- fetch(run, project, exists?),
+         :ok <- Tree.add(run, project, tree, exists?) do
+      {:ok, :added}
+    else
+      {:ok, :unlisted} -> {:refused, {:worktree, {:taken, path}}}
+      failed -> failed
     end
   end
 
@@ -4768,6 +4781,13 @@ defmodule CodingAgentFramework.Sessions do
 
   # SweepBegins (F-311): one sweep at a time. A name's turn is taken here, in this process, so
   # no row is written at its path between the check and the take.
+  defp next_sweep(%{sweeps: %{at: nil, queue: [:aside | rest]}} = state) do
+    {run, {:ok, root}} = {runner(state), state.worktrees}
+    aside = Tree.aside(root)
+    task = Task.async(fn -> {:swept, Tree.clear(run, aside)} end)
+    put_in(state.sweeps, %{queue: rest, at: %{ref: task.ref, name: nil, path: aside}})
+  end
+
   defp next_sweep(%{sweeps: %{at: nil, queue: [entry | rest]}} = state) do
     state = put_in(state.sweeps.queue, rest)
 
@@ -4786,6 +4806,13 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp next_sweep(state), do: state
+
+  # F-901: the trees taken back are deleted in a turn of the sweeps', asked once and after the
+  # sweeps that wait. It starts a task, so a caller's write to the store comes before it.
+  defp clear_aside(%{sweeps: %{queue: queue}} = state) do
+    asked = if match?({:ok, _}, state.tools) and :aside not in queue, do: [:aside], else: []
+    next_sweep(put_in(state.sweeps.queue, queue ++ asked))
+  end
 
   # The row, when its agent ended for good, its cwd is the tree the framework made for it, every
   # row at that path ended too (none stopped and resumable) and was released by its main

@@ -37,6 +37,8 @@ defmodule CodingAgentFramework.MCPTest do
     # A `Delegates` whose every start answers at once, and a `Mailbox` whose every report is
     # ready at once; each tells the test what it was told.
     # A start of `unit/queued` that does not wait answers its place in the queue (F-170).
+    def start_wait(_test), do: 300_000
+
     def start_delegate(test, parent, _project, branch, _model, _brief, opts) do
       send(test, {:start, parent, branch})
       send(test, {:start_opts, branch, opts})

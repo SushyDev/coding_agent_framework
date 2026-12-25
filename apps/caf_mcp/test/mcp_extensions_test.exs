@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
   defmodule StandIn do
     @moduledoc false
+    def start_wait(_test), do: 300_000
+
     def start_delegate(test, parent, _project, branch, _model, _brief, opts) do
       send(test, {:start, parent, branch, opts[:meta]})
       {:ok, %{id: 9, name: "app-" <> branch, brief_uuid: "b9"}}
