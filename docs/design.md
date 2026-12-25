@@ -599,7 +599,8 @@ framework's hooks deciding:
     A refused sync names what cut it, `sync:lock`, `sync:status`, `sync:git_reset`, ….
     The job's row keeps the same reason. Neither `caf-run` nor the plug runs a pool command
     anywhere but on the granted host, or in the wrapper's worktree when the pool grants the
-    workstation (F-619). Whether asking again unchanged may pass, by the refusal's `why`:
+    workstation (F-619) or no host takes a light run now (F-894, below). Whether asking again
+    unchanged may pass, by the refusal's `why`:
 
     | `why` | class |
     |---|---|
@@ -611,6 +612,24 @@ framework's hooks deciding:
     | a sync step's own failure: `{:sync, {:git, step, status, _}}`, `{:sync, {:status, status, _}}`, `{:sync, {:git_config, …}}` | final |
     | a setup step's: `{:setup, tree, {:exit \| :status, status, _}}`, `{:no_key, path}`, `{:marker, _}` | final |
     | the start's own steps (`{:host, …}`, `{:forward, …}`, `{:db, …}`), the worktree's git (`{:index, …}`, `{:git, …}`), `{:run_ended, job}`, any other | final |
+  - **light runs** (F-894, `RemotePlace.tla`'s `Here`, `RemoteRun.tla`'s `LightSaysChange`): an
+    entry of class `light` is a small command that changes no tracked file, such as a model check.
+    It names a `name:`, a `timeout:` in ms and a `match:` written `\A…\z`; without them it is
+    `{:bad, :heavy, {:name | :timeout | :whole, i}}`, and with a `host:` `{:host, i}`. The
+    `PreToolUse` rewrite passes over it, so a plain command never becomes one. A caller asks for it
+    by name: `caf-run --as <name> [--pool] light <id> <agent> -- '<command>'`. The plug finds the
+    entry by that name, and its `match:` must take the whole command, else the run is refused
+    `unlisted` (75) and nothing ran. Without `--pool` it runs here, with no lease. With it the run
+    is a pool run, in the queue's class `heavy`, whose ask never waits (`now:`, F-635 below). When
+    no host takes it now, or its copy there is another run's, it runs here with no lease and says
+    why: `caf-run: no host takes it now: host_b quiet until 07:30Z; ws full; running here`
+    (`Scheduler.Pool.none_now/1`). A run that may have started on a host never runs here too: its
+    end is unknown (69). A sync, setup or start that fails refuses it (75), as it does a heavy run.
+    The entry's `timeout:` bounds it on another host, or a shorter `--timeout`; a longer one is
+    refused `bad_timeout`. A light run that ended but changed a file of its copy, or whose compare
+    got no answer, exits 73, and the wrapper names the command's own code. A timeout stays 124 and
+    an unknown end 69. The plug cannot tell a landing's worktree from another, so the app that
+    lands sends no light run from one: the run would hold the copy the landing needs;
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
     synced from its worktree by `Jobs.run/6` before each run, as a job's is. The copy is a group
     folder, `copies/<project>/<copy>` (F-615), and the worktree's tree sits in it at the
@@ -3025,7 +3044,9 @@ any reply does (new-4).
     `Scheduler` restart brings it back, so a run whose host was found away still waits for its
     next beat (F-394). The queued answer's `members` lists every reason
     (`Scheduler.Pool.line/1`: `host_b quiet until 07:30Z; ws full`). Every request has a
-    deadline today, since `max_wait` is always a number.
+    deadline today, since `max_wait` is always a number. A request with `now: true` (F-894)
+    never waits: it is granted in the step that reads it, or refused `no_member` for any reason,
+    `:others_first` for a member that only the requests asked before it keep it from.
     **A run is not granted a host where its older job still holds
     the copy** (F-399, `Pool.tla`'s `NoGrantBesideOwn`): the request carries the job's `run:`,
     written on its lease, and the grant passes over a host where an unreleased lease of the same
@@ -3800,7 +3821,8 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   since that write frees the copy. The answer and the row name the files changed, new or removed
   that git does not ignore and no fetch named: at most 50, with the count of all. A compare that
   gets no answer is `unknown`, never "nothing changed". A canceled or lost job is not compared.
-  The wrapper prints the files on one line, and the exit code stays the command's. Trees synced
+  The wrapper prints the files on one line, and the exit code stays the command's; only a light
+  run's is 73. Trees synced
   beside the run's own are not compared, and what a setup step writes counts as the run's.
   A sync has a bound, its `:sync_timeout` (60 s by default). A copy with no sync completed on
   its host, the same new copy as an eviction's (no last use, `Copies.first?/2`), has a longer
@@ -7887,7 +7909,8 @@ after the compare. Invariant `ChangeSaid` (a run that changed its copy never end
 changed nothing); property `EndsWritten`. Its breaks: `NoCompare`, `EndFirst` (the end is written
 before the compare, so the next sync may come between) and `CutAsClean` (a cut compare read as
 nothing changed). `RemoteRun.tla`'s `ChangeTold` says the wrapper is told; its break is
-`ChangeUnsaid`.
+`ChangeUnsaid`. `RemoteRun_Light` makes one run light: `LightSaysChange` says it never exits with
+the command's code once it changed a file; its break is `ChangeHidden`.
 
 `Evict.tla` (F-667) models a copy's removal racing runs, syncs and a seed. Three copies of one
 project share a host; runs take turns, lock copies, sync, seed from a synced sibling (F-662)
@@ -8234,7 +8257,12 @@ and the fallback pass a held host over, and the pool shape's workstation member
 placement goes to a held host) and `HeldOnlyWhenAllHeld` (a run is refused `held` only with
 every host held); a hold that lands after the choice lets its run go on, as work already
 granted does. Breaks: `HoldIgnored` (the choice reads no hold) and `WsHoldIgnored` (the pool
-grants a held workstation).
+grants a held workstation). `RemotePlace_Light` (F-894) makes the run a light one: with no
+member taking it, it runs here in the same step (`Here`), or ends unknown once a job of it was
+sent. Invariant `HereAlone` (a run that ran here started nowhere else); action properties
+`HereOnlyWhenNone` (it runs here only when no member takes it) and `LightStays` (it never ends
+refused for want of room). Breaks: `HereAfterLost` (it runs here after its host was lost),
+`HereAnyway` (here while a member takes it) and `LightWaits` (it waits in the queue as a heavy run).
 
 `Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of the
 placement's code (F-371, F-373); until they land, `HostSlots.tla` and `RemotePlace.tla` model

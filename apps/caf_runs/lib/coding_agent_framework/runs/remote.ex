@@ -201,7 +201,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   import Plug.Conn
 
-  alias CodingAgentFramework.{Jobs, Runs}
+  alias CodingAgentFramework.{Jobs, Runs, Scheduler}
   alias CodingAgentFramework.Runs.{Changed, Drain, Follow}
 
   @away 30_000
@@ -244,7 +244,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       run = "run-" <> ask.id
       where = %{host: ask.host, project: place.project, name: place.name}
       argv = ["/bin/sh", "-c", @in_dir, "caf-run", dir, ask.command]
-      lease = %{class: ask.class, module: ask.agent, units: units}
+      lease = %{class: Runs.Plug.queue_class(ask.class), module: ask.agent, units: units}
       run_opts = [fetch: Map.get(ask, :fetch) || [], alone: true, first: ask[:first]]
       run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, []), history: ask[:history]]
       run_opts = run_opts ++ [beside: Map.get(ask, :beside) || [], caller: ask.holder]
@@ -383,6 +383,8 @@ defmodule CodingAgentFramework.Runs.Remote do
           # F-653: the wrapper's place key, so a wait that ends keeps its place as a local one
           # does, and the next job's request under the key takes it.
           lease = Map.put(lease, :place, st.ask[:place_key])
+          # F-894: a light run never waits for a host.
+          lease = Map.put(lease, :now, st.ask.class == :light)
           left = max(st.deadline - now(), 1)
           more = [timeout: st.timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
           # F-619: a grant on the workstation is held as the wrapper's local run is.
@@ -658,6 +660,14 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, _} when pool != nil and pool.lost != nil ->
         done(st, "ended unknown lost")
 
+      # F-894, `RemotePlace.tla`'s `Here`: no host takes the light run now, or the granted one's
+      # copy is another run's. No job of it was sent (the clause above), so it runs here.
+      {:refused, {:lease, {{:no_member, whys}, _at}}} when st.ask.class == :light ->
+        here(st, whys)
+
+      {:refused, {:turn_held, _holder, _until}} when st.ask.class == :light ->
+        here(st, [{host(st), :busy}])
+
       # F-746: a pool run whose copy's turn is held waits for its release within the caller's
       # wait, then asks the pool again; once the wait runs out, it is refused naming the holder.
       {:refused, {:turn_held, _holder, _until} = why} when pool != nil ->
@@ -849,6 +859,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   # `Runs.Follow` ends with that line: nothing of the run is left to follow there.
   defp local(st, lease) do
     line = "granted #{lease.id}"
+    if st.follow, do: Follow.ended(st.follow, st.run, "ended", line)
+    last(st.conn, line)
+  end
+
+  # F-894: a light run's wrapper runs it here, told why. Its row ends as a local grant's does.
+  defp here(st, whys) do
+    line = "here " <> Scheduler.Pool.none_now(whys)
     if st.follow, do: Follow.ended(st.follow, st.run, "ended", line)
     last(st.conn, line)
   end

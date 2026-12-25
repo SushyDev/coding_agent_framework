@@ -88,12 +88,44 @@ defmodule CodingAgentFramework.Runs.AskAgainTest do
     refute err =~ "the run changed"
   end
 
+  # F-894, `RemoteRun.tla`'s `LightSaysChange`: a light run that changed a file, or may have, never
+  # reads as its command's own end.
+  for {line, status, said} <- [
+        {"ended exit 0 fetch none changed 1 a", 73,
+         "the command ended 0; a light run may change"},
+        {"ended exit 3 fetch none changed unknown", 73, "the command ended 3; a light run may"},
+        {"ended exit 3 fetch none", 3, ""},
+        {"ended timeout 5 fetch none changed 1 a", 124, "the run changed 1 file(s)"},
+        {"ended unknown lost", 69, "has no end (lost)"}
+      ] do
+    test "LightSaysChange: a light run reads `#{line}`", c do
+      {status, err} = answered(c, unquote(line), "--as x --pool light")
+      assert status == unquote(status)
+      assert err =~ unquote(said)
+    end
+  end
+
+  test "Here: a light run answered `here` runs in the worktree and keeps its code", c do
+    command = "pwd > ran; exit 4"
+
+    {status, err} =
+      answered(c, "here no host takes it now: b full", "--as x --pool light", command)
+
+    assert {status, err} == {4, "caf-run: no host takes it now: b full; running here\n"}
+    assert File.read!(Path.join(c.wt, "ran")) == c.wt <> "\n"
+
+    assert {4, ""} = answered(c, "here", "--as x light", command)
+
+    assert %{"as" => "x", "class" => "light", "cmd" => ^command} =
+             List.last(Agent.get(c.agent, & &1.asks))
+  end
+
   # The wrapper's exit and errors once its one ask is answered `line`.
-  defp answered(c, line) do
+  defp answered(c, line, how \\ "--host box heavy", command \\ ": pinned") do
     Agent.update(c.agent, &%{&1 | answers: [line <> "\n"]})
     err = Path.join(c.dir, "err")
     w = Runs.wrapper(c.runs)
-    sh = ~s(cd '#{c.wt}' && '#{w}' --host box heavy toolu_a2 fix-1 -- ': pinned' 2> '#{err}')
+    sh = ~s(cd '#{c.wt}' && '#{w}' #{how} toolu_a2 fix-1 -- '#{command}' 2> '#{err}')
 
     {:ok, %{status: status}} =
       Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))

@@ -98,6 +98,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert c.resources == %{"seat" => 4, "slot" => 2} and c.lease == %{"seat" => 1}
     assert c.job_lease.landing == %{"slot" => 1}
     assert c.heavy == [] and c.hosts == %{} and c.workstation == "ws"
+    # F-894: a light entry, its timeout passed on for `Runs.heavy/1` to check.
+    light = %{"match" => ~S"\Amake\z", "class" => "light", "name" => "make", "timeout" => 60_000}
+    data = put_in(ctx.data, ["scheduler"], %{"heavy" => [light]})
+
+    assert {:ok, %Config{heavy: [%{class: :light, name: "make", timeout: 60_000}]}} =
+             ConfigFile.read(write!(ctx, data), ctx.env)
+
     heavy = [%{"match" => "^mix test", "class" => "delegate"}]
     data = put_in(ctx.data, ["scheduler"], %{"heavy" => heavy})
 

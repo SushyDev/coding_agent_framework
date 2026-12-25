@@ -182,7 +182,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
           ~w(revision interval timeout expiry cpu memory level lost)a,
           &{Atom.to_string(&1), &1}
         )
-  @heavy ~w(match class host forwards needs name pool db)
+  @heavy ~w(match class host forwards needs name pool db timeout)
   # A pool entry's database (F-372, F-388).
   @db ~w(template migrate when)
   # A run's needs (F-369): each key's atom.
@@ -191,7 +191,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   # A forward's `env` value: one of these words is its atom, any other string is itself.
   @words %{"dir" => :dir, "path" => :path, "host" => :host, "port" => :port}
   @locale ~r/\A[A-Za-z0-9_.@-]+\z/
-  @classes %{"heavy" => :heavy, "delegate" => :delegate, "landing" => :landing}
+  @classes %{
+    "heavy" => :heavy,
+    "delegate" => :delegate,
+    "landing" => :landing,
+    "light" => :light
+  }
   @short ~r/\A[a-z0-9][a-z0-9_-]{0,31}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
 
@@ -524,6 +529,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       entry = %{match: m, class: @classes[c]}
       entry = if Map.has_key?(e, "host"), do: Map.put(entry, :host, e["host"]), else: entry
       entry = if Map.has_key?(e, "name"), do: Map.put(entry, :name, e["name"]), else: entry
+
+      entry =
+        if Map.has_key?(e, "timeout"), do: Map.put(entry, :timeout, e["timeout"]), else: entry
+
       entry = if needs, do: Map.put(entry, :needs, needs), else: entry
       entry = Map.merge(entry, pool)
       entry = if db, do: Map.put(entry, :db, db), else: entry

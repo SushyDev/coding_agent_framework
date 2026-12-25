@@ -132,7 +132,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
         pool: true,
         db: %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
       },
-      %{match: ~r/^: pinned\b/, class: :heavy, host: "a"}
+      %{match: ~r/^: pinned\b/, class: :heavy, host: "a"},
+      %{match: ~r/\A: light\b.*\z/, class: :light, pool: true, name: "light", timeout: 60_000},
+      %{match: ~r/\A: short\b.*\z/, class: :light, pool: true, name: "short", timeout: 1_000},
+      %{match: ~r/\A: local\b.*\z/, class: :light, name: "local", timeout: 60_000}
     ]
 
     {:ok, runs} = Runs.new(Path.join(dir, "runs"), programs(), heavy)
@@ -221,6 +224,74 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     sh = "cd '#{c.wt}' && #{env} #{line}"
     Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
+  end
+
+  # F-894: a light run, asked for by its entry's name as a caller types it.
+  defp light(c, id, options, command) do
+    line = "'#{Runs.wrapper(c.runs)}' #{options} light #{id} fix-1 -- '#{command}'"
+
+    {:ok, r} =
+      Shell.run(host(), program!(:sh), ["-c", "cd '#{c.wt}' && #{line}"], timeout: 90_000)
+
+    {r.status, r.output}
+  end
+
+  test "a light run goes to a pool host, and its entry's history keeps its time", c do
+    beat(c, "b", free_cores: 8)
+    {status, out} = light(c, "toolu_s1", "--as light --pool", ~s(: light; echo "on $PWD"; exit 3))
+    assert status == 3
+    assert out =~ "caf-run: started on b (job run-toolu_s1-1)\n"
+    assert out =~ "on #{c.dir}/b/"
+    assert [%{host: "b"}] = Jobs.history(c.jobs, "light")
+  end
+
+  test "LightSaysChange: a light run that writes a synced file exits 73, the worktree's as it was",
+       c do
+    {status, out} =
+      light(c, "toolu_s2", "--as light --pool", ": light; echo x > migrations/001.sql")
+
+    assert status == 73
+    assert out =~ "migrations/001.sql"
+    assert out =~ "the command ended 0; a light run may change no file"
+    assert File.read!(Path.join(c.wt, "migrations/001.sql")) =~ "CREATE TABLE"
+  end
+
+  test "Here: with no host free a light run says why, runs in the worktree and holds no lease",
+       c do
+    no_beat(c, "a")
+    beat(c, "b", free_cores: 0)
+    {status, out} = light(c, "toolu_s3", "--as light --pool", ~s(: light; echo "on $PWD"))
+    assert status == 0
+    assert out =~ "caf-run: no host takes it now: a no beat; b full; running here\n"
+    assert out =~ "on #{c.wt}\n"
+    assert %{state: "refused"} = row(c, "run-toolu_s3-1")
+    assert %{outcome: "refused"} = lease(c, "job:run-toolu_s3-1")
+  end
+
+  test "a light run without --pool runs here, with no job and no lease", c do
+    {status, out} = light(c, "toolu_s4", "--as local", ~s(: local; echo "on $PWD"))
+    assert {status, out} == {0, "on #{c.wt}\n"}
+    assert Jobs.rows(c.jobs) == []
+  end
+
+  test "a light run with no --timeout ends at its entry's, on the host", c do
+    {status, out} = light(c, "toolu_s9", "--as short --pool", ": short; #{program!(:sleep)} 60")
+    assert {status, out =~ "started on"} == {124, true}
+  end
+
+  test "a light run its entry does not allow is not run", c do
+    for {id, options, command, why} <- [
+          {"toolu_s5", "--as nothing --pool", ": light", "unlisted"},
+          {"toolu_s6", "--as light --pool", "touch ran; : light", "unlisted"},
+          {"toolu_s7", "--as local --pool", ": local; touch ran", "bad_pool"},
+          {"toolu_s8", "--as light --pool --timeout 61", ": light; touch ran", "bad_timeout"}
+        ] do
+      {status, out} = light(c, id, options, command)
+      assert {status, out =~ why} == {75, true}, "#{id}: #{status} #{out}"
+    end
+
+    refute File.exists?(Path.join(c.wt, "ran"))
+    assert Jobs.rows(c.jobs) == []
   end
 
   # The job prints its copy's directory; on host a it first waits (bounded) for the test's `go`.

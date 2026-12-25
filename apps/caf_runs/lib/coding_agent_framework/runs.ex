@@ -186,6 +186,29 @@ defmodule CodingAgentFramework.Runs do
   more: 75 with `not run (pool_deadline)` when the wait passed with nothing run, and 69 with
   `no end (lost)` when it passed after a job of the run may still run.
 
+  **A light run** (F-894, `RemotePlace.tla`'s `Here`, `RemoteRun.tla`'s `LightSaysChange`). An
+  entry of class `:light` is a small command that changes no tracked file. The rewrite passes over
+  it, so only a caller that names it asks for it:
+
+      caf-run --as model-check --pool light <id> <agent> -- 'bin/check-model Pool'
+
+  The plug finds the entry by that name, and its `match:` must take the whole command; else the
+  run ends `refused unlisted` (75) and nothing ran. Without `--pool` the command runs here, with no
+  lease. With it the run goes to the pool as any pool run, asking the queue as class `:heavy`, but
+  it never waits for a host. When none takes it now the wrapper says why and runs it here, with no
+  lease:
+
+      caf-run: no host takes it now: host_b quiet until 07:30Z; ws full; running here
+
+  It never runs here once a job of it may run on a host: that end is unknown (69). On another host
+  the entry's `timeout:` bounds it, or a shorter `--timeout`; a longer one is `bad_timeout`. Here
+  nothing bounds it. A light run whose command ended, but changed files of its copy, or whose copy
+  could not be compared, exits 73 and says the command's own code: an exit 0 never hides a change
+  that did not come back. A light run takes no `--host` and no `--place`.
+
+  Only the caller knows a landing's worktree: it sends no light run from one, since a light run
+  holds the copy a landing there needs.
+
   **The end.** The lease's owner is the process itself (`state/2`, for the `Scheduler`'s
   `holders:`): live while that pid runs with that start time, ended once it does not, read by
   `ps` (`Holder.Process.liveness/3`) on the `Scheduler`'s interval and after its restart. So
@@ -209,7 +232,7 @@ defmodule CodingAgentFramework.Runs do
   defstruct [:home, :heavy, :host, :env, :ps, proc: "/proc"]
 
   @type t :: %__MODULE__{}
-  @type class :: :heavy | :delegate | :landing
+  @type class :: :heavy | :delegate | :landing | :light
   @typedoc "Why `heavy/1` refuses an entry (F-349)."
   @type refusal ::
           :entry
@@ -222,11 +245,13 @@ defmodule CodingAgentFramework.Runs do
           | :pool
           | :pool_and_host
           | :db
+          | :timeout
+          | :whole
   @typedoc """
   An entry as `heavy/1` reads it: its pattern compiled anchored, its class, its hosts in order
   (nil for none), its forwards, its needs (`CodingAgentFramework.Pool.Place.needs/1`'s, every
   default filled in), the key its runs' history goes by (F-369), and whether it is a pool entry
-  with its job's database or nil (F-388).
+  with its job's database or nil (F-388), and a light entry's timeout in ms, else nil (F-894).
   """
   @type entry :: %{
           match: Regex.t(),
@@ -236,10 +261,11 @@ defmodule CodingAgentFramework.Runs do
           needs: Place.needs(),
           key: String.t(),
           pool: boolean,
-          db: map | nil
+          db: map | nil,
+          timeout: pos_integer | nil
         }
 
-  @classes [:heavy, :delegate, :landing]
+  @classes [:heavy, :delegate, :landing, :light]
   @id ~r/\A[A-Za-z0-9_-]{1,128}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
   # A place key (F-451): the run's own name for its place, at most 64 bytes.
@@ -288,7 +314,7 @@ defmodule CodingAgentFramework.Runs do
   # the pid), so it is by the clock. With none from `ps`, only the end's line is printed.
   @wrapper ~S"""
   exec 3>&1
-  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= fetch= beside= unleased=${CAF_RUN_UNLEASED-}
+  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= as= fetch= beside= unleased=${CAF_RUN_UNLEASED-}
   t=${CAF_RUN_TIMEOUT-}
   while [ "$#" -ge 2 ]; do
     case $1 in
@@ -297,6 +323,7 @@ defmodule CodingAgentFramework.Runs do
       --place) place=$2; shift 2 ;;
       --host) host=$2; shift 2 ;;
       --pool) pool=1; shift ;;
+      --as) as=$2; shift 2 ;;
       --fetch) fetch="$fetch$2
   "; shift 2 ;;
       --beside) beside="$beside$2
@@ -305,7 +332,7 @@ defmodule CodingAgentFramework.Runs do
     esac
   done
   [ "$#" -eq 5 ] && [ "$4" = -- ] || {
-    echo 'caf-run: usage: caf-run [--wait <seconds>] [--timeout <seconds>] [--place <key>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... <class> <id> <agent> -- <command>' >&2
+    echo 'caf-run: usage: caf-run [--wait <seconds>] [--timeout <seconds>] [--place <key>] [--as <name>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... <class> <id> <agent> -- <command>' >&2
     exit 64; }
   case $w in
     '') ;;
@@ -340,9 +367,9 @@ defmodule CodingAgentFramework.Runs do
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
       --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch" --data-urlencode "beside=$beside"
-  elif [ "$class" = landing ]; then
+  elif [ "$class" = landing ] || [ "$class" = light ]; then
     # F-315: the app's list grants a landing by its command, and a run with no agent takes its
-    # project from its folder.
+    # project from its folder. F-894: it grants a light run by its name and its command.
     set -- --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD"
   else
     set --
@@ -436,7 +463,7 @@ defmodule CodingAgentFramework.Runs do
     last=$("$curl" -sN --max-time "$asked" -K "$cfg" --data-urlencode "class=$class" \
         --data-urlencode "id=$id" --data-urlencode "agent=$agent" --data-urlencode "pid=$$" \
         --data-urlencode "start=$start" --data-urlencode "again=$again" --data-urlencode "wait=$w" \
-        --data-urlencode "timeout=$t" \
+        --data-urlencode "timeout=$t" --data-urlencode "as=$as" \
         --data-urlencode "first=$first" --data-urlencode "place=$place" \
         --data-urlencode "at=$ordered" --data-urlencode "kept=$count" "$@" "$url" 2>/dev/null |
       { s= f=
@@ -448,16 +475,21 @@ defmodule CodingAgentFramework.Runs do
             'p '*) printf '%s' "${line#p }" >&3 ;;
             started*) s=1; printf 'caf-run: %s\n' "$line" >&2 ;;
             followed) f=1 ;;
-            granted*|refused*|unknown*|ended*|retry*|follow) printf '%s\n' "$line"; exit 0 ;;
+            granted*|here*|refused*|unknown*|ended*|retry*|follow) printf '%s\n' "$line"; exit 0 ;;
           esac
         done
         [ -z "$s" ] || { [ -z "$f" ] && echo cut || echo follow; }; })
     case $last in
       granted*) run ;;
+      # F-894: a light run no host takes now, or one asked to run here.
+      here*)
+        [ "$last" = here ] || printf 'caf-run: %s; running here\n' "${last#here }" >&2
+        run ;;
       ended*)
         ! timer || kill "$d" 2>/dev/null
         # F-894: files the run changed in its copy, which the next sync there writes over. The
-        # exit code stays the command's.
+        # exit code stays the command's, but a light run's, whose caller reads no such line.
+        hid=
         # Only an end with a `fetch` word has the field, after it; an unknown end's reason may
         # hold any word.
         case $last in
@@ -465,6 +497,7 @@ defmodule CodingAgentFramework.Runs do
             case $last in
               *' fetch '*' changed '*)
                 ch=${last#* changed } last=${last%% changed *}
+                [ "$class" != light ] || hid=1
                 if [ "$ch" = unknown ]; then
                   printf 'caf-run: whether the run changed files on %s is not known\n' "$on" >&2
                 else
@@ -475,7 +508,12 @@ defmodule CodingAgentFramework.Runs do
         esac
         set -- $last
         case $2 in
-          exit) fetched "${last#* fetch }"; exit "$3" ;;
+          exit)
+            fetched "${last#* fetch }"
+            [ -z "$hid" ] || {
+              printf 'caf-run: the command ended %s; a light run may change no file, so this is 73\n' "$3" >&2
+              exit 73; }
+            exit "$3" ;;
           # F-734: `ended timeout <seconds> fetch …` names the job's run timeout.
           timeout)
             case ${3-} in ''|*[!0-9]*) of= ;; *) of=" of $3 s" ;; esac
@@ -650,7 +688,8 @@ defmodule CodingAgentFramework.Runs do
   that is not a list is `{:refused, {:bad, :heavy}}`; an entry refused is `{:refused, {:bad,
   :heavy, {reason, i}}}`, `i` its index from 0 (F-349), and `reason` one of:
 
-  - `:entry`: not a map with `match` and a `class` of `:heavy`, `:delegate` or `:landing`;
+  - `:entry`: not a map with `match` and a `class` of `:heavy`, `:delegate`, `:landing` or
+    `:light`;
   - `:regex`: a `match` that is neither a `Regex` nor a string that compiles as one;
   - `:unanchored`: a pattern that does not begin with `^` or `\\A` (F-348);
   - `:host`: a `host` that is not a name or a list of names, each once;
@@ -660,7 +699,24 @@ defmodule CodingAgentFramework.Runs do
   - `:pool`: a `pool` that is not a boolean (F-388);
   - `:pool_and_host`: `pool: true` beside a `host` (F-388): a pool run goes where its grant
     says, never to a host the entry names;
-  - `:db`: a `db` out of shape, or on an entry that is not a pool entry (F-388).
+  - `:db`: a `db` out of shape, or on an entry that is not a pool entry (F-388);
+  - `:timeout`: a `timeout` on an entry not light, or a light one without a positive integer.
+
+  An entry of class `:light` (F-894) is asked for by its name (`named/3`), never by a command's
+  text. It must carry `name:`, one no other light entry has (`:name`), `timeout:`, the longest it
+  may run on another host in ms, and a `match:` written `\\A…\\z` (`:whole`), and no `host:`
+  (`:host`):
+
+      iex> check = %{match: ~S"\\Abin/check-model \\w+\\z", class: :light, name: "model-check",
+      ...>   pool: true, timeout: 1_800_000}
+      iex> {:ok, [%{class: :light, key: "model-check", timeout: 1_800_000}]} =
+      ...>   CodingAgentFramework.Runs.heavy([check])
+      iex> CodingAgentFramework.Runs.heavy([%{check | match: "^bin/check-model"}])
+      {:refused, {:bad, :heavy, {:whole, 0}}}
+      iex> CodingAgentFramework.Runs.heavy([check, check])
+      {:refused, {:bad, :heavy, {:name, 1}}}
+      iex> CodingAgentFramework.Runs.heavy([Map.delete(check, :timeout)])
+      {:refused, {:bad, :heavy, {:timeout, 0}}}
 
   Each pattern is compiled with PCRE's `anchored` option, a `Regex` recompiled from its source
   with its own options: every branch then matches only at the command's start, so `^make|mix
@@ -700,9 +756,15 @@ defmodule CodingAgentFramework.Runs do
     list
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, []}, fn {entry, i}, {:ok, acc} ->
-      case read_entry(entry, i) do
-        {:ok, e} -> {:cont, {:ok, acc ++ [e]}}
-        {:refused, _} = refused -> {:halt, refused}
+      with {:ok, e} <- read_entry(entry, i),
+           :ok <- light(entry, e, acc) do
+        {:cont, {:ok, acc ++ [%{e | timeout: entry[:timeout]}]}}
+      else
+        {:refused, reason} when is_atom(reason) ->
+          {:halt, {:refused, {:bad, :heavy, {reason, i}}}}
+
+        refused ->
+          {:halt, refused}
       end
     end)
   end
@@ -735,11 +797,40 @@ defmodule CodingAgentFramework.Runs do
       {{r, hosts, :ok}, {:ok, needs}, name, {:ok, pool, db}} ->
         key = name || Regex.source(r)
         e = %{match: r, class: class, hosts: hosts, forwards: forwards, needs: needs, key: key}
-        {:ok, Map.merge(e, %{pool: pool, db: db})}
+        {:ok, Map.merge(e, %{pool: pool, db: db, timeout: nil})}
     end
   end
 
   defp read_entry(_, i), do: {:refused, {:bad, :heavy, {:entry, i}}}
+
+  # F-894: a light entry's own rules, `e` its entry as read and `before` the ones before it. Its
+  # `match` is written whole, so a reader of the config sees both anchors; `named/3` holds it.
+  defp light(%{class: :light} = given, e, before) do
+    source = Regex.source(e.match)
+
+    cond do
+      not Map.has_key?(given, :name) ->
+        {:refused, :name}
+
+      Enum.any?(before, &(&1.class == :light and &1.key == e.key)) ->
+        {:refused, :name}
+
+      e.hosts != nil ->
+        {:refused, :host}
+
+      not (String.starts_with?(source, "\\A") and String.ends_with?(source, "\\z")) ->
+        {:refused, :whole}
+
+      not (is_integer(given[:timeout]) and given.timeout > 0) ->
+        {:refused, :timeout}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp light(%{timeout: _}, _e, _before), do: {:refused, :timeout}
+  defp light(_given, _e, _before), do: :ok
 
   # F-388: a pool entry names no host, and only a pool entry names a database.
   defp pool(e) do
@@ -901,8 +992,35 @@ defmodule CodingAgentFramework.Runs do
     end
   end
 
+  # A light entry is asked for by its name alone (F-894), so no plain command is one.
   defp first(%__MODULE__{heavy: heavy}, command),
-    do: Enum.find(heavy, &Regex.match?(&1.match, command))
+    do: Enum.find(heavy, &(&1.class != :light and Regex.match?(&1.match, command)))
+
+  @doc """
+  The light entry named `name`, when its `match` takes the whole of `command` (F-894), else
+  `:none`. Both must hold, so a caller that types a listed name sends no other command under it.
+
+      iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(),
+      ...>   [%{match: ~S"\\Amake (a|b)\\z", class: :light, name: "make", timeout: 60_000}])
+      iex> {:ok, %{timeout: 60_000}} = CodingAgentFramework.Runs.named(runs, "make", "make a")
+      iex> CodingAgentFramework.Runs.named(runs, "make", "make a; rm b")
+      :none
+      iex> CodingAgentFramework.Runs.named(runs, "other", "make a")
+      :none
+      iex> CodingAgentFramework.Runs.class(runs, "make a")
+      :none
+  """
+  @spec named(t, String.t(), String.t()) :: {:ok, entry} | :none
+  def named(%__MODULE__{heavy: heavy}, name, command) do
+    with %{} = entry <- Enum.find(heavy, &(&1.class == :light and &1.key == name)),
+         [{0, size} | _] when size == byte_size(command) <-
+           Regex.run(entry.match, command, return: :index) do
+      {:ok, entry}
+    else
+      _ -> :none
+    end
+  end
 
   @doc """
   The folders the framework knows, as `folder/2` reads them: `checkouts`, each configured
@@ -1352,7 +1470,7 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  timeout, first, place_key, host, pool, command, cwd, fetch, beside}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  timeout, first, place_key, as, host, pool, command, cwd, fetch, beside}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `timeout` is its
   run timeout in ms (`--timeout`, F-734), of the same shape, or nil; the plug bounds it and
@@ -1371,7 +1489,10 @@ defmodule CodingAgentFramework.Runs do
   `beside` is the checkouts its `--beside` names, one a line (F-611), which `Jobs.run/6`
   checks and syncs beside the run's copy. A run on the plug's own host fetches nothing and
   syncs no sibling, since its files are already there (`fetch` and `beside` nil); it sends its
-  command and its directory only for class `landing` (F-315), and each is nil when not sent.
+  command and its directory only for class `landing` (F-315) or `light`, and each is nil when not
+  sent. `as` is the light entry its `--as` names (F-894), nil for every other class: a light run
+  without one, or another class with one, is `{:bad, :as}`. A light run names no host (`{:bad,
+  :host}`) and no place (`{:bad, :place}`), since it never waits for one.
 
       iex> CodingAgentFramework.Runs.ask(%{"class" => "heavy", "id" => "toolu_1",
       ...>   "agent" => "fix-1", "pid" => "42", "start" => "Thu Nov 19  01:00:00 2026",
@@ -1379,7 +1500,7 @@ defmodule CodingAgentFramework.Runs do
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
         holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, timeout: nil, first: nil,
         place_key: nil,
-        taken: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil}}
+        taken: nil, as: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
   def ask(fields) do
@@ -1418,6 +1539,15 @@ defmodule CodingAgentFramework.Runs do
       fields["place"] not in [nil, ""] and fields["host"] not in [nil, ""] ->
         {:refused, {:bad, :place}}
 
+      fields["class"] == "light" != fields["as"] not in [nil, ""] ->
+        {:refused, {:bad, :as}}
+
+      fields["class"] == "light" and fields["host"] not in [nil, ""] ->
+        {:refused, {:bad, :host}}
+
+      fields["class"] == "light" and fields["place"] not in [nil, ""] ->
+        {:refused, {:bad, :place}}
+
       not taken_fields?(fields) ->
         {:refused, {:bad, :taken}}
 
@@ -1454,7 +1584,7 @@ defmodule CodingAgentFramework.Runs do
     {cmd, cwd} = {fields["cmd"], fields["cwd"]}
 
     cond do
-      not (cmd == nil or (is_binary(cmd) and cmd != "")) ->
+      not ((cmd == nil and fields["class"] != "light") or (is_binary(cmd) and cmd != "")) ->
         {:refused, {:bad, :cmd}}
 
       not (cwd == nil or (is_binary(cwd) and Path.type(cwd) == :absolute)) ->
@@ -1492,7 +1622,8 @@ defmodule CodingAgentFramework.Runs do
       timeout: seconds_ms(fields["timeout"]),
       first: if(fields["first"] in [nil, ""], do: nil, else: String.to_integer(fields["first"])),
       place_key: if(fields["place"] in [nil, ""], do: nil, else: fields["place"]),
-      taken: taken(fields)
+      taken: taken(fields),
+      as: if(fields["as"] in [nil, ""], do: nil, else: fields["as"])
     }
   end
 

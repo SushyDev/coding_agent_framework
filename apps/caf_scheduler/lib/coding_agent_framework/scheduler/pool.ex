@@ -134,6 +134,21 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   @spec line([{String.t(), term}]) :: String.t()
   def line(whys), do: Enum.map_join(whys, "; ", fn {name, why} -> name <> " " <> said(why) end)
 
+  @doc """
+  Why the pool takes a run nowhere now, for the caller to end with what it does instead: a light
+  run runs here (F-894). One line, whatever a hold's why holds.
+
+      iex> CodingAgentFramework.Scheduler.Pool.none_now([{"a", :no_beat}, {"b", {:held, "a\\nb"}}])
+      "no host takes it now: a no beat; b held: a b"
+      iex> CodingAgentFramework.Scheduler.Pool.none_now([])
+      "no host takes it now: the pool has none"
+  """
+  @spec none_now([{String.t(), term}]) :: String.t()
+  def none_now(whys) do
+    line = if whys == [], do: "the pool has none", else: line(whys)
+    "no host takes it now: " <> String.replace(line, ~r/\s+/, " ")
+  end
+
   defp said(nil), do: "takes it"
   defp said({:quiet, nil}), do: "quiet"
   defp said({:quiet, at}), do: "quiet until " <> Calendar.strftime(utc(at), "%H:%MZ")
