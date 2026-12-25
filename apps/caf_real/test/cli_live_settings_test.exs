@@ -92,13 +92,23 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
   def compactions(ctx),
     do: Enum.count(ScriptedApi.requests(ctx.api), &(&1.scenario == "compact"))
 
-  # Waits up to `ms` for a compaction request: how many came, and whether the wait ran out.
+  # Waits up to `ms` for a compaction request: how many came, and whether the wait ran out. It says
+  # every five minutes that it still waits, as a runner may take a silent run for a stuck one.
   def await_compaction(ctx, ms) do
     check = fn ->
       if (n = compactions(ctx)) > 0, do: {:ok, n}, else: {:not_yet, n}
     end
 
-    TestHost.await_or_timeout(check, ms)
+    part = min(ms, 5 * 60_000)
+
+    case TestHost.await_or_timeout(check, part) do
+      {:timeout, _} when ms > part ->
+        IO.puts("no compaction yet, for at most #{div(ms - part, 60_000)} more minutes")
+        await_compaction(ctx, ms - part)
+
+      result ->
+        result
+    end
   end
 
   # Waits for `text` on the screen. Auto mode's check cannot reach the scripted server, so the
