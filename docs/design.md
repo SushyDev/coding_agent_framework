@@ -5316,6 +5316,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   session runs in it. Each op is an act in `Acts` with its caller, branch, and old and new
   sha.
 
+- **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
+  called yet: agents still run on the workstation only. A host has no login to the forge. The
+  workstation pushes the commit a start begins at over ssh, and fetches what the agent committed
+  into `refs/caf/hosts/<host>/<start>/<branch>`. A branch has one holder over all hosts, a row of
+  `host_starts` (`HostGit.Starts`). It is released once the start's end was told and the commit it
+  named is here. A landing marks its row for the time of the merge, so a cut one is found again.
+  A worktree goes from its host with its branch, by the commit fetched and the start's own mark
+  there, and never with uncommitted work in it.
+
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and
 its timeout, not a hidden one. Everything else follows the reader's cue.
