@@ -42,7 +42,15 @@ host, as the queue chose. A stand-in played Claude Code.
 | `node_test.exs` | The modules as they are | 14 tests, 0 failures |
 | All of `caf_sessions` and `caf_stream` | The same | 464 tests, 0 failures |
 
-`mix caf.deps` passes. In the three specs only the headers changed. The declared gates and the whole suite were not run on this commit.
+`mix caf.deps` passes. The declared gates and the whole suite were not run on this commit.
+
+In the three specs only the headers changed. Each was checked by its name, breaks included:
+
+| Command | Configurations run | Passed | Failed |
+|---|---|---|---|
+| `bin/check-model StartLink` | 13 | 13 | 0 |
+| `bin/check-model StreamLink` | 11 | 11 | 0 |
+| `bin/check-model Link` | 40 | 40 | 0 |
 
 Each rule was taken out in the working tree, a few at a time, and `node_test.exs` run:
 
@@ -86,14 +94,16 @@ What happens: a start whose program exits at once stays `starting` until its dea
 `unknown`, reason `no_first_event`, and so does the outcome. A `refused` that says a process ran comes only
 when `Sessions` itself started again during the start (`interrupted`), or when it was stopped. Why: `Sessions`
 waits for the first event and does not look at the process before the deadline. The outcome is true, but an
-order behind it waits for the whole start. I built nothing. What I propose: `Sessions` looks at the held
-process while it waits, for its own delegates too. That is a unit of its own.
+order behind it waits for the whole start. The workstation does the same: its delegates start through the
+same `Sessions.start`, whose check reads a dead program as one not confirmed yet, until the deadline
+(`check/3`). I read this in the code and did not run it there. I built nothing. What I propose: `Sessions`
+ends the wait once the held process is gone and its log is read, for both. That is a unit of its own.
 
 ### new-3. A turn may be told before the outcome of its start
 
 What happens: `Stream` may read the log before `Sessions` has written that the start is confirmed. I saw the
 fact `turn` stored before the start's `done` in three runs. Both are true, and `gone` still comes last. What
-4f must do: take a `turn` of an agent whose start has no outcome yet.
+4f must do: take a `turn` of an agent whose start has no outcome yet, as a step of its model too.
 
 ### new-4. Each cue reads the whole fold of each agent that is not gone
 
