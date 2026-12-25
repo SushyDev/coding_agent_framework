@@ -3048,7 +3048,9 @@ any reply does (new-4).
     writes the lease on the first with its `host` and `needs`; its id is the fence the job's
     result is later written under. Room is counted both ways the model asks: by the leases
     against what the host has (granted and not yet running included, lost ones included) and
-    by the beat's measure less what was granted since that beat. On Linux the measured free
+    by the beat's measure less what was granted since that beat. On a host whose entry names
+    `runs:` the measured cores bar nothing and only order (F-902, `MeasureOnlyOrders`): its
+    limit and its veto hold it. On Linux the measured free
     memory is already the lesser of the host's and its `caf` slice's room (`Hosts.Measure`).
     With no host that takes it, the request waits in the queue like any other and is refused
     `deadline` at its class's `max_wait`. **Pressure is per host**: a pool grant is vetoed by
@@ -3698,7 +3700,11 @@ leases, granted or sent, running, lost or ended with its end not yet read, from 
 restart keeps the count, and a run that names the host counts as any other. At the limit the
 host is `:full`, whatever its last beat measured: a measure moves only at the next beat, and
 a run's declared cores may be fewer than it uses, so a burst of grants between two beats is
-held to the limit (`Hosts.pool_runs/1`, the `Scheduler`'s `pool: [runs: ...]`). Any other
+held to the limit (`Hosts.pool_runs/1`, the `Scheduler`'s `pool: [runs: ...]`). Where `runs:` is
+named, the measured free cores bar no run (F-902): they come from the load, which counts each
+process that waits a moment, so one suite could make a mostly idle host read full. The limit,
+the declared cores and memory, the measured memory and the veto bar it. macOS measures no CPU
+pressure, so there the limit alone holds the cores. Any other
 value, or one on an entry without `pool: true`, is `{:bad, :hosts, {name, :runs}}`. A pool
 host's entry, and
 the workstation's as a member, may declare `quiet:`, windows of local time in which the pool
