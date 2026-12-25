@@ -3122,7 +3122,13 @@ any reply does (new-4).
     limit and its veto hold it. On Linux the measured free
     memory is already the lesser of the host's and its `caf` slice's room (`Hosts.Measure`).
     With no host that takes it, the request waits in the queue like any other and is refused
-    `deadline` at its class's `max_wait`. **Pressure is per host**: a pool grant is vetoed by
+    `deadline` at its class's `max_wait`. A request may also leave a free host for a faster one
+    that is only full (F-904, `Pool.Faster`): its key has history on both, and it is expected to
+    end sooner there, its wait counted. The wait comes from the leases' expected ends, each the
+    median of its key's times there that it has not outlasted, and from the requests ahead. The
+    free host's reason is then `{:slower, faster_host, until_ms}`. It is held back at most the
+    difference of its two times, from the first pass that held it back, and it holds up no
+    other request. **Pressure is per host**: a pool grant is vetoed by
     its host's beat (its PSI or memory level, or a revision behind), never by the
     workstation's pressure, which the pressure check reads only for requests on the workstation, as
     before. A lease on a pool host whose beat expired is marked `lost_at` and keeps its room: its
@@ -8603,6 +8609,12 @@ restart too), `KeptUnlessEnded` (a lease is marked to end only by a hold that as
 it is unreleased, and stays true until its release). Breaks: `GrantWhileHeld` (the grant does
 not read the hold), `HoldInMemory` (a restart loses it) and `DrainEarly` (drained is said with
 a lease still open).
+The shape `"faster"` (F-904, `Pool_Faster`) has three runs: run 1 fills the fast host b, run 2
+may leave the slow host a for it, and run 3, with no history, names a. What the estimates say is
+a free choice (`worth`), so the rules hold however wrong they are. Invariants `WaitIsBounded` (a
+run past its bound takes the free host), `NoWaitForOut` (none waits for a host out for more than
+its room) and `OthersPass` (a run held back holds up no other); action property
+`FasterIsWaitedFor`. Breaks: `WaitPastBound`, `WaitForOut`, `HeldBackBlocks` and `SlowAtOnce`.
 Each host declares labels (`HasOf`: `"postgres"` on a, `"browser"` on b) and each run needs
 some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Pool_Labels`,
 one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a
