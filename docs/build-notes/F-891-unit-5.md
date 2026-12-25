@@ -2,7 +2,7 @@
 
 On another host an agent's `PreToolUse` hook is answered by that host's node. It fails closed: only the
 rules' word lets a call run. The workstation's hooks keep their behavior. This note has the model's
-change, the shape and what is built: 5a.
+change, the shape and what is built: 5a and 5b.
 
 ## Built: 5a
 
@@ -20,6 +20,24 @@ change, the shape and what is built: 5a.
 Checked: the tests of `caf_intake`, `caf_link` and `caf_store` pass, 374 in all, 13 of them new. The
 crash test fails when the stack's arguments are left in, and when the state is. No other app's tests
 were run.
+
+## Built: 5b
+
+- `Intake.closed_hook/4` is the program under "The hook program". `Accounts` writes it as the one
+  `PreToolUse` hook when `intake:` has `closed: true`, for an app without `:pre_tool_use` too. Nothing
+  passes that yet: 5c does.
+- Its clock is the shell's own age by `ps`. No change of the host's clock moves it, and an age that cannot
+  be read refuses the call. `ps` counts whole seconds, so the bound falls up to a second late.
+- A word must also be a JSON object. Claude Code reads other text on stdout with exit 0 as no decision, so
+  another program that took the node's port could let a call run with a plain page.
+- curl ignores the person's `.curlrc` and proxy, so the secret goes to this host alone.
+- The input reaches curl by the shell's builtin `printf`, so no argument holds the call or the secret.
+
+Checked: the tests of `caf_intake` and `caf_accounts` pass, 291 in all, 8 of them new. They ran on Linux
+only, with devenv's sh (bash) and curl. No other app's tests were run, and no real Claude Code took the
+hook. One run failed 5a's busy-store test: the plug's own bound gave the 503 while `Intake` still tried
+the store, which then took the rules' word, and the next post read it. That is right, so the test now
+holds the store until `Intake` has dropped the call. It passed 6 times since.
 
 ## What the models lacked
 
@@ -51,8 +69,13 @@ their own rule: `BoundWhileApart` and `ToldInMemory` on a temporal property, `Un
 `OnlyKnown`, `SameId` on `RepeatIsNew`, `OpenDeadline` on `NotLetThrough`. After these runs only a comment
 in `Intake.tla` changed.
 
-**Not run:** `slow/Intake_NodeGrant3` and `slow/Intake_NodeSeat3`, with three calls. Both check the two
-new properties too. They had about 600,000 states before, so about 1.5 million are to be expected.
+The slow configurations have three calls and check the two new properties too. They ran on another host
+with 4 workers, and both passed.
+
+| Configuration | Distinct states | Depth | Seconds |
+|---|---|---|---|
+| `slow/Intake_NodeGrant3` | 1,580,542 | 29 | 1,828 |
+| `slow/Intake_NodeSeat3` | 1,634,402 | 30 | 1,892 |
 
 ## The shape
 

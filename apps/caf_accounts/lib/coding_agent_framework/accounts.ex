@@ -141,7 +141,9 @@ defmodule CodingAgentFramework.Accounts do
   callbacks the app gives `Intake`: the http hooks of
   `CodingAgentFramework.Intake.hooks/4`, after any `:hooks` of the same event, and with
   `:session_start` the command hook of `CodingAgentFramework.Intake.start_hook/4`, which needs
-  `:programs`' sh and curl), each optional. A file is written whole to a temporary name and renamed, so a
+  `:programs`' sh and curl; on another host's node `closed: true` makes `PreToolUse` the command
+  hook of `CodingAgentFramework.Intake.closed_hook/4`, which needs `secret_file:` and
+  `:programs`), each optional. A file is written whole to a temporary name and renamed, so a
   launch never reads half of one. Each agent's own file an earlier start wrote
   (`agents/<agent>.settings.json`, `overlay/5`) then gets the framework's entries of this build
   (`allowed_tools/0`, `skill_overrides/0`), its other entries kept, written the same way; one
@@ -1010,8 +1012,21 @@ defmodule CodingAgentFramework.Accounts do
 
         file = Map.get(intake, :secret_file)
 
-        with {:ok, start} <- start_hook(port, name, file, tools, Map.get(data, :programs)) do
-          ours = Map.merge(Intake.hooks(port, name, secret, tools), start)
+        programs = Map.get(data, :programs)
+        closed = Map.get(intake, :closed, false)
+
+        with {:ok, start} <- start_hook(port, name, file, tools, programs),
+             {:ok, tool} <- closed_hook(port, name, file, closed, programs) do
+          # A node's closed hook is the only one that asks about a tool call.
+          http =
+            Intake.hooks(
+              port,
+              name,
+              secret,
+              if(closed, do: tools -- [:pre_tool_use], else: tools)
+            )
+
+          ours = http |> Map.merge(start) |> Map.merge(tool)
           {:ok, Map.merge(hooks || %{}, ours, fn _, own, ours -> own ++ ours end)}
         end
     end
@@ -1031,6 +1046,18 @@ defmodule CodingAgentFramework.Accounts do
         with {:ok, paths} <- Programs.take(programs, [:sh, :curl]),
              do: Intake.start_hook(port, name, secret_file, paths)
     end
+  end
+
+  # Written on a node for every app, one without `:pre_tool_use` too: the node denies a session
+  # that has no agent's row (F-891).
+  defp closed_hook(_port, _name, _file, false, _programs), do: {:ok, %{}}
+
+  defp closed_hook(_port, _name, _file, true, nil),
+    do: {:refused, {:no_program, [:sh, :curl, :cat, :ps, :sleep]}}
+
+  defp closed_hook(port, name, secret_file, true, programs) do
+    with {:ok, paths} <- Programs.take(programs, [:sh, :curl, :cat, :ps, :sleep]),
+         do: Intake.closed_hook(port, name, secret_file, paths)
   end
 
   defp status_line(_accounts, _name, _dir, nil), do: {:ok, %{settings: %{}, dirs: [], files: []}}

@@ -182,11 +182,12 @@ defmodule CodingAgentFramework.Intake do
   # The closed hook's refusals (F-891, `Intake.tla`'s closed tool hook): no word of the rules in
   # time, and no row of the session's agent in the node's store. The row may come with the agent's
   # start, so its text says to repeat once, and what to do when it never comes.
+  @no_word_text "caf gave no answer in time. Repeat the call."
   @no_word JSON.encode!(%{
              "hookSpecificOutput" => %{
                "hookEventName" => "PreToolUse",
                "permissionDecision" => "deny",
-               "permissionDecisionReason" => "caf gave no answer in time. Repeat the call."
+               "permissionDecisionReason" => @no_word_text
              }
            })
   @no_row JSON.encode!(%{
@@ -860,6 +861,90 @@ defmodule CodingAgentFramework.Intake do
       {:file, _} -> {:refused, {:bad_secret_file, secret_file}}
       _ -> {:refused, {:bad_paths, paths}}
     end
+  end
+
+  @doc """
+  The settings' `hooks` fragment that asks another host's node about each tool call (F-891,
+  `Intake.tla`'s closed tool hook), for an `Intake` with `closed: true`: a `command` PreToolUse
+  hook that lets a call run only by a word. `paths` has the absolute paths of `:sh`, `:curl`,
+  `:cat`, `:ps` and `:sleep`.
+
+  It posts the hook's input to `/hooks/<account>`, and again after a second, until the program is
+  10 s old. Only a 200 whose body is a JSON object is a word, and is printed. An empty body,
+  another status and a broken connection are none. With no word in time, and with a secret's file
+  it cannot use, it writes what to do to stderr and exits 2, which refuses the call. `timeout` is
+  15 s and `onFailure` is "block", so a program that is ended or cannot start refuses it too.
+
+  As with `waiter_hook/5`, the command names only `secret_file`, and curl gets the secret on file
+  descriptor 3.
+
+      iex> paths = Map.new([:sh, :curl, :cat, :ps, :sleep], &{&1, "/bin/\#{&1}"})
+      iex> {:ok, hooks} = CodingAgentFramework.Intake.closed_hook(4790, "work", "/h/s", paths)
+      iex> [%{"hooks" => [hook]}] = hooks["PreToolUse"]
+      iex> {hook["type"], hook["timeout"], hook["onFailure"]}
+      {"command", 15, "block"}
+      iex> CodingAgentFramework.Intake.closed_hook(4790, "work", "s", paths)
+      {:refused, {:bad_secret_file, "s"}}
+  """
+  @spec closed_hook(:inet.port_number(), String.t(), Path.t(), map) ::
+          {:ok, map} | {:refused, term}
+  def closed_hook(port, account, secret_file, paths) do
+    with {:file, "/" <> _} <- {:file, secret_file},
+         %{sh: sh, curl: curl, cat: cat, ps: ps, sleep: sleep} <- paths,
+         programs = [curl, cat, ps, sleep],
+         true <- Enum.all?([sh | programs], &match?("/" <> _, &1)) do
+      url = "http://127.0.0.1:#{port}/hooks/#{account}"
+      args = [closed_script(), "caf-tool", secret_file, url, @no_word_text | programs]
+
+      hook = %{
+        "type" => "command",
+        "command" => "exec #{sh_quote(sh)} -c " <> Enum.map_join(args, " ", &sh_quote/1),
+        "timeout" => 15,
+        "onFailure" => "block"
+      }
+
+      {:ok, %{"PreToolUse" => [%{"hooks" => [hook]}]}}
+    else
+      {:file, _} -> {:refused, {:bad_secret_file, secret_file}}
+      _ -> {:refused, {:bad_paths, paths}}
+    end
+  end
+
+  # The clock is the shell's own age by `ps`, `00:07`: no change of the host's clock moves it, and
+  # an age that cannot be read refuses the call. Each curl gets the time that is left, so one that
+  # hangs (28) was the last. The input goes to curl by the builtin `printf`, so no argument holds
+  # it, and `x` keeps its last newlines. The person's `.curlrc` and proxy are not used: the secret
+  # goes to this host alone.
+  defp closed_script do
+    ~S"""
+    file=$1 url=$2 text=$3 curl=$4 cat=$5 ps=$6 sleep=$7
+    LC_ALL=C
+    refuse() { printf '%s\n' "$text" >&2; exit 2; }
+    unset caf_secret input
+    caf_secret=''
+    { read -r caf_secret < "$file"; } 2>/dev/null
+    case $caf_secret in ''|*[!A-Za-z0-9._~+/=-]*) refuse ;; esac
+    [ ${#caf_secret} -le 256 ] || refuse
+    input=$("$cat"; printf x)
+    input=${input%x}
+    while :; do
+      age=$("$ps" -o etime= -p $$)
+      age=${age##* }
+      case $age in 00:0[0-9]) ;; *) refuse ;; esac
+      out=$(printf '%s' "$input" | "$curl" -q -s --noproxy '*' -K /dev/fd/3 \
+        -m $((10 - ${age#00:0})) -H "content-type: application/json" \
+        -w '%{http_code}' --data-binary @- "$url" 3<<CAF_SECRET
+    header = "x-caf-secret: $caf_secret"
+    CAF_SECRET
+      )
+      code=$?
+      [ $code -ne 28 ] || refuse
+      if [ $code -eq 0 ]; then
+        case $out in '{'*'}200') printf '%s' "${out%200}"; exit 0 ;; esac
+      fi
+      "$sleep" 1
+    done
+    """
   end
 
   # The outer shell reads the secret's first line with its builtin `read`, into a variable it

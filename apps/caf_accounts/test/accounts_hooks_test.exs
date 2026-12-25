@@ -70,6 +70,39 @@ defmodule CodingAgentFramework.AccountsHooksTest do
              {:refused, {:no_program, [:sh, :curl]}}
   end
 
+  # F-891: on another host's node the one PreToolUse hook is the closed program, for any app.
+  test "a node's PreToolUse is the closed command hook alone, and the others stay http" do
+    {:ok, accounts} = Accounts.new(test_dir(), ["work"])
+    node = %{port: 4790, secret: @secret, secret_file: "/h/intake.secret", closed: true}
+
+    for tools <- [[], [:pre_tool_use, :post_tool_use]] do
+      data = %{intake: Map.put(node, :tools, tools), programs: programs()}
+      {:ok, account} = Accounts.prepare(accounts, "work", data)
+
+      for role <- [:parent, :delegate] do
+        hooks = JSON.decode!(File.read!(account.settings[role]))["hooks"]
+        assert [%{"hooks" => [hook]}] = hooks["PreToolUse"]
+        assert %{"type" => "command", "timeout" => 15, "onFailure" => "block"} = hook
+        assert hook["command"] =~ "'/h/intake.secret'"
+        named = String.contains?(hook["command"], @secret)
+        refute named, "the tool hook's command holds the secret"
+
+        for {event, [%{"hooks" => [other]}]} <- hooks, event != "PreToolUse" do
+          assert other["type"] == "http"
+          refute Map.has_key?(other, "onFailure")
+        end
+      end
+    end
+
+    assert {:refused, {:no_program, _}} = Accounts.prepare(accounts, "work", %{intake: node})
+
+    assert {:refused, {:bad_secret_file, nil}} =
+             Accounts.prepare(accounts, "work", %{
+               intake: Map.delete(node, :secret_file),
+               programs: programs()
+             })
+  end
+
   test "a tool hook is written only for a callback the app gives Intake" do
     {:ok, accounts} = Accounts.new(test_dir(), ["work"])
 
