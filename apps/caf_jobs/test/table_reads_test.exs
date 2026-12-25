@@ -112,6 +112,24 @@ defmodule CodingAgentFramework.Jobs.TableReadsTest do
              plan(c.db, &Table.ended_worktrees/1)
   end
 
+  test "of_run/2 is the rows a walk finds, in its order, by jobs_run", c do
+    # Few names, so a run has several jobs, and one job's id is another's run. Rows are written
+    # again, so the table's order is not the order of their ids.
+    names = for n <- 1..12, do: "r#{n}"
+
+    for _ <- 1..150 do
+      row = row(Enum.random(names), Enum.random(@states), nil, nil)
+      :ok = Table.put(c.db, Map.put(row, :run, Enum.random([nil | names])))
+    end
+
+    # `all/1` reads in the table's order.
+    for run <- ["none" | names] do
+      assert Table.of_run(c.db, run) == Enum.filter(Table.all(c.db), &((&1.run || &1.id) == run))
+    end
+
+    assert plan(c.db, &Table.of_run(&1, "r1")) == ["SEARCH jobs USING INDEX jobs_run (<expr>=?)"]
+  end
+
   # Every state, with every `late`, `woke`, key and clone, over two copies. The rows are then
   # written again in another order, so the table's order is not the order of their ids.
   defp every_row(db) do
