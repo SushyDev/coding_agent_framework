@@ -428,5 +428,20 @@ defmodule CodingAgentFramework.Operator do
   def login_send(mcp, id, text),
     do: MCP.operate(mcp, "login_send", %{"login" => id, "text" => text})
 
+  @doc """
+  Ends the background command `task` of `agent`'s session, with every process of it (F-888,
+  `Backgrounds.stop/5`, which says each answer). With `ask: true`, for a command whose process is not
+  known, it asks the agent to end it instead. The row of `background_commands/2` says before the
+  call whether a run ends with it (`cancels_run`).
+
+      Operator.stop_background(mcp, "app-main", "b12")
+      #=> {:ok, %{stopped: true, runs: [], spared: []}}
+  """
+  @spec stop_background(GenServer.server(), String.t(), String.t(), keyword) :: answer
+  def stop_background(mcp, agent, task, opts \\ []) do
+    args = %{"agent" => agent, "task" => task, "ask" => Keyword.get(opts, :ask, false)}
+    MCP.operate(mcp, "stop_background", args)
+  end
+
   defp fix(mcp, tool, agent), do: MCP.operate(mcp, tool, %{"agent" => agent})
 end

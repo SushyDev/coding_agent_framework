@@ -1187,8 +1187,9 @@ is made only from the `PostToolUse` row of the call, which `Intake` keeps with t
 runs under the session too, is never listed and never taken for a command.
 
 A `Bash` command's process is the one that leads its own group and has the task's output file as
-its stdout (`Backgrounds.Processes`, one shell on the host, Linux only). From then on its pid and
-start time say whether it runs, read each `interval:` (60 s) while a command is open. A command
+its stdout (`Backgrounds.Processes`, one shell on the host: `/proc` on Linux, `lsof` on macOS). When
+the call's response names no file, it is taken from beside the session's scratchpad. From then on its
+pid and start time say whether it runs, read each `interval:` (60 s) while a command is open. A command
 with no known process says why (`unread`: a `Monitor` never has one). It is taken as ended when the
 list of a `Stop` or `SubagentStop` of its session leaves its task out, or when its session's process
 is gone. The stop of the agent that started it counts at once. Another agent's counts only when it
@@ -1198,8 +1199,8 @@ A `SubagentStop` whose `agent_id` owns open commands parks them. Claude Code pos
 internal forks too, which own none. The subagent's next tool call ends the park. The session's
 agent is told of each command once, 10 s after the park (`settle:`) with `wake: false`, so a
 command that ended by then costs nothing. One still parked after 10 min (`parked_bound:`) wakes the
-agent, once. The framework ends none of them: the text names the task, which `TaskStop` ends. A
-notice's key is the command's, so a restart tells nothing twice.
+agent, once. The framework ends none of them by itself: the text names the task, which `TaskStop`
+ends. A notice's key is the command's, so a restart tells nothing twice.
 
 `background_commands/2` (`Backgrounds.running/3`) lists the open commands, cued on `backgrounds`.
 A command whose hook did not reach the framework has no row, so an empty list never means that none
@@ -1207,6 +1208,34 @@ runs.
 Each row says `only_waits: false`, since the framework wrote none of these commands, so each is
 work. `looks_like` is `"wait"` when the text reads as a sleep or a waiting loop: for display only,
 and nothing is ended, or moved, because of it (`Break_BackgroundOwner_GuessFromText`).
+
+**A stop of a background command** (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`; the tool
+`stop_background`) is asked by a person, or by a parent for its delegate. It ends every process of the
+command, since a runner puts its work in process groups of their own. Each round reads the host
+(`Backgrounds.Processes`), works out what is the command's (`Backgrounds.Tree`), stores the new ones on
+the row by pid and start time, and only then signals them. TERM goes to all first. What still runs
+after 5 s gets KILL, for at most three rounds. The reads within the 5 s store what is new too, since its
+parent may end before the next one. Only a read that finds nothing says `stopped`. Past the
+last round the answer is unknown, names what is left, and the stop may be asked again. The stop runs in
+a process of its own (`Backgrounds.Stop`), so the part answers other calls meanwhile. A restart goes on
+from the row.
+
+- **What is the command's**: what descends from it, and what is in a process group or a session of one
+  of its processes. A known number is not followed when the host started again since, as a daemon's
+  group may then have it.
+- **Never signaled**: an agent's process, the framework, another recorded command, a tmux or dtach
+  server, and what runs below one of them. The answer names each one it met, and a server's socket.
+  A command whose own process is one is refused `protected`. When it became one after a signal, the
+  answer is unknown, since a refusal says that nothing was done.
+- **A run**: a `caf-run` client below the command cancels its run at TERM. The row says before the stop
+  that a client is there (`cancels_run`). The answer says `canceled` only when the run's row holds the
+  cancel (`Runs.Follow.called/2`), and else `not_known`.
+- **No known process**, as a `Monitor`'s: refused `no_pid`, naming `TaskStop` by its agent. Asked again
+  with `ask: true`, the framework sends the agent that ask as a message that wakes it. The command may
+  still run, so its row stays open. On macOS one is not found when `lsof` escapes a character of its
+  output file's path.
+- **Not found**: a process in a session of its own whose parent ended before a read saw it. macOS gives
+  no session numbers, so there it is one in a process group of its own.
 
 Built in F-184: `stuck_background` (`StuckBackgrounds`, in `caf_recoveries`, one per host):
 a running headless delegate whose fold's turn ended with a result while Claude Code still
@@ -2200,7 +2229,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Recoveries` | the healer (F-182): records each broken state in `Watch`, acts only by the allow-list's remedy for its kind and under its cap, takes its act in `Acts`, acts once per state, verifies, drops a remedy whose verify failed, and asks for the rest; reopens a lost viewer, and so starts a host's tmux server again after it dies; ends an orphan's process, or one that did not exit after its end within its stop's deadline, by `Holder.Process` (`Sessions` itself never kills). Two states wait for a person, whose clear (the `remedy` prompt's answer, F-183) makes the next one new: a viewer lost a third time within a window, and an end whose process outlived the KILL (`unknown`, F-118's new-5); the fault ledger shows both | no table of its own |
 | `AbsentMains` | the healer of `absent_main` (F-183, `Remedies.tla`): a main session whose process exited by itself, resumed once per absence through `Mains` under the `Scheduler`'s lease, on the same shape as `Recoveries`; a second absence of one main within the bound is asked | no table of its own |
 | `Limits` | the healer of a usage limit (F-186, `Limit.tla`): each agent's limit record read onto its row, and each phase's remedy (`press_stop`, `go_on`, and F-191's `move` of a limit far from its reset through the `Mover`) on the same shape, written through `Sessions`, pressed through its checked press, the word stored through `Mailbox` or `Delegates` ("Usage limits") | no table of its own: the phase is the agent row's `usage_limit` |
-| `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min (F-888) | `backgrounds` |
+| `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min; ends one, with every process of it, when a stop is asked (F-888) | `backgrounds` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
@@ -6012,6 +6041,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `resume(agent)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a parent's end answers once the claim is taken and its outcome comes as a message (F-709); a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
+| `stop_background(agent, task, ask)` | parent; the operator for any agent | ends every process of an agent's background command, or with `ask` asks the agent to (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`); an act of its own |
 | `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run is the caller's when the owner proven at its first ask is the caller (F-879, `RunOwner.tla`), and a job started by key when the caller is its starter. The cancel is written on the run's row first, so it holds through a restart and no rerun follows; then `Jobs.cancel/2` ends its jobs. A run nobody was proven to own is refused `no_owner`. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
 | `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
@@ -8211,6 +8241,16 @@ only what the framework declared a wait, stored first as a held one. Breaks: `Le
 `KeepForever`, `TermOnly`, `StopInMemory`, `HooksOnly`, `RowsGoWithSession`, `RecordOnly`,
 `GuessFromText`, `WaitsHold`, `EndBeforeStore` and `PidAlone`. The shape of both parts is in
 `docs/build-notes/F-888.md`.
+
+`BackgroundStop.tla` (F-888, `Backgrounds.Stop` and `Backgrounds.Tree`) models that stop down to the processes, since a command can
+run its work in several groups and sessions. Each round reads the command's processes, stores the new
+ones by pid and start time, and signals them: TERM first, then KILL for a bounded number of rounds. A
+read in the grace (`Poll`) stores what it found and signals nothing. It
+checks that `stopped` is true of all that a read could see, that only the command's own processes are
+signaled, that each is stored first, that a run is said to be canceled only when it is, and that every
+stop has its answer. Breaks: `FirstGroup`, `ReadOnce`, `SaidEarly`, `StoredLate`, `PidAlone`,
+`NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `LeadersOnly`, `LeftUnstored`, `PollForgets`,
+`NoBound` and `SaidCanceled`.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the

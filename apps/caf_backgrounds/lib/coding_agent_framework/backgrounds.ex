@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Backgrounds do
   Claude Code keeps the commands of a subagent that ends its turn normally: the subagent is
   **parked**, and wakes when one of them ends. In an interactive session nothing bounds that, so
   a forgotten command holds the session, and any move of it, for days. This part tells the
-  session's agent in time. It ends no command.
+  session's agent in time. It ends no command by itself: only `stop/5` does, when one is asked.
 
   **The record.** One row per command (`Backgrounds.Table`), made only from the `PostToolUse`
   row its call left in `Intake`, which names the subagent and the task. A process never makes a
@@ -25,6 +25,10 @@ defmodule CodingAgentFramework.Backgrounds do
   it costs no turn; a command that ended by then is not told of. A command still parked after
   `parked_bound:` wakes the agent, once.
 
+  **A stop** (`stop/5`, `model/tla/BackgroundStop.tla`) ends every process group of one command. It
+  runs in a process of its own (`Backgrounds.Stop`), so its waits hold no other call. Its place is
+  on the row, so a restart goes on from it.
+
   It reads at start, at each cue of `intake`, when a notice is due, and each `interval:` while
   a command runs. Its places in `Intake`'s rows are stored, so a restart loses no row and tells
   nothing twice: a notice's key is the command's. A first start begins past the last row.
@@ -39,8 +43,8 @@ defmodule CodingAgentFramework.Backgrounds do
 
   require Logger
 
-  alias CodingAgentFramework.Backgrounds.{Processes, Table}
-  alias CodingAgentFramework.{Holder, Intake}
+  alias CodingAgentFramework.Backgrounds.{Processes, Stop, Table, Tree}
+  alias CodingAgentFramework.{Holder, Intake, Programs}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Store.{Queued, Skip}
@@ -58,6 +62,13 @@ defmodule CodingAgentFramework.Backgrounds do
   @keep 7 * 24 * 60 * 60_000
   @place_every 24 * 60 * 60_000
   @timeout 30_000
+  # A stop's times, and how long its caller waits: more than all its rounds on a host that answers.
+  @stop_grace 5_000
+  @stop_pause 1_000
+  @stop_poll 500
+  @stop_rounds 3
+  @stop_timeout 60_000
+  @stopping ~w(asked termed killed)
   # A stop's list was built before it was posted, so it says nothing of a command that another
   # agent of the session started then. Its own agent's calls all came before it.
   @list_margin 5_000
@@ -74,6 +85,13 @@ defmodule CodingAgentFramework.Backgrounds do
   again, or a check that a busy store skipped runs again), `keep:` (#{@keep}: how long an ended command's row is kept) and
   `place_every:` (a day: between gives of its places). `notify:` is a function of one cue,
   `clock:` gives wall-clock ms, and `name:` is the process's, a `:via` name of the instance.
+
+  For a stop, in ms: `stop_grace:` (#{@stop_grace}: from TERM to KILL), `stop_pause:`
+  (#{@stop_pause}: between rounds of KILL) and `stop_poll:` (#{@stop_poll}: between its reads), and
+  `stop_rounds:` (#{@stop_rounds}), the rounds of KILL. `caf_run:` is the path of the framework's
+  `caf-run` file, without which no client is seen. `runs:` is a function of clients' callers,
+  `"<pid> <start>"` each, that answers as `Runs.Follow.called/2`. `caf:` is the framework's own pid,
+  this VM's by default on a local host.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -91,10 +109,15 @@ defmodule CodingAgentFramework.Backgrounds do
   commands, so each is work. `looks_like` is `"wait"` when the text reads as a sleep or a
   waiting loop. It is for display only: nothing may be ended, or moved, because of it.
 
+  `cancels_run` is true when the last look found a `caf-run` client below the command, so a stop
+  of it ends that run too; nil when its process is not known. `stop` is where a stop of it is
+  (`asked`, `termed` or `killed`), `"unknown"` when the last one left something running, or nil.
+
       Backgrounds.running(backgrounds, "app-main")
       #=> {:ok, [%{agent: "app-main", task: "b12", kind: "bash", command: "mix test",
       #     owner: "a3f", owner_type: "general-purpose", pid: 4242, unread: nil,
-      #     started_at: 1_795_251_600_000, parked_at: nil, only_waits: false, looks_like: nil}]}
+      #     started_at: 1_795_251_600_000, parked_at: nil, only_waits: false, looks_like: nil,
+      #     cancels_run: false, stop: nil}]}
   """
   @spec running(GenServer.server(), String.t() | nil, keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -107,6 +130,48 @@ defmodule CodingAgentFramework.Backgrounds do
   """
   @spec check(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def check(backgrounds, opts \\ []), do: call(backgrounds, :check, opts)
+
+  @doc """
+  Ends the background command `task` of `agent`'s session, with every process of it, for `by`. The
+  caller checks that `by` may. TERM goes to all of its process groups, and what still runs after 5
+  s gets KILL, for at most three rounds. Each process is known by its pid and start time.
+
+  | Answer | When |
+  |---|---|
+  | `{:ok, %{stopped: true, runs: runs, spared: spared}}` | It was signaled, and a read then found nothing of it |
+  | `{:ok, %{gone: true}}` | Nothing of it ran; nothing was signaled |
+  | `{:refused, :no_task}` | No such command is known to run |
+  | `{:refused, {:no_pid, %{unread: why, works: :task_stop, by: agent}}}` | Its process is not known, as a `Monitor`'s never is. `TaskStop` by its agent ends it; `ask: true` sends the agent that ask |
+  | `{:ok, %{asked: agent}}` | With `ask: true`, for such a command: the ask is stored and wakes the agent |
+  | `{:refused, {:protected, spared}}` | The command's own process is a protected one; nothing was signaled |
+  | `{:unknown, {:protected, spared}}` | It became a protected one after a signal, so it was not ended |
+  | `{:unknown, {:left, processes}}` | They still run after the last KILL. `stop/5` may be asked again |
+  | `{:unknown, reason}` | The host or the store did not answer, or `timeout:` (#{@stop_timeout} ms) passed. A stop under way goes on, and asking again joins it |
+
+  `runs` has an entry for each `caf-run` client that ran below the command. `said` is `:canceled`
+  only when the run's row holds the cancel, `:ended` when it had ended or ran on this host, below the
+  command, and else `:not_known`. `id` is nil when no row names the client.
+
+  **Never signaled**, nor what runs below them: an agent's own process, the framework, another
+  recorded command, and a tmux or dtach server. `spared` names each one met: `pid`, `what` (`:agent`,
+  `:caf`, `:command`, `:tmux` or `:dtach`), and a server's `socket` where `lsof` gives it.
+
+  **`no_pid` never means that the command ended**: it may still run. On macOS a running command is
+  `not_found` when its output file's path has a character that `lsof` escapes.
+
+  **Not found**, so not ended: a process in a session of its own whose parent ended before a read
+  saw it, as a daemon's. On macOS, which gives no session, that holds for one in a process group
+  of its own. What the command asked of another service, such as a container, is not below it.
+
+      Backgrounds.stop(backgrounds, "app-main", "b12", "operator")
+      #=> {:ok, %{stopped: true, runs: [%{id: "run-7", said: :canceled}], spared: []}}
+  """
+  @spec stop(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def stop(backgrounds, agent, task, by, opts \\ []) do
+    request = {:stop, agent, task, by, Keyword.get(opts, :ask, false)}
+    call(backgrounds, request, Keyword.put_new(opts, :timeout, @stop_timeout))
+  end
 
   defp call(backgrounds, request, opts) do
     timeout = Keyword.get(opts, :timeout, @timeout)
@@ -151,8 +216,11 @@ defmodule CodingAgentFramework.Backgrounds do
 
   def looks_like(_none), do: nil
 
+  # A stop's process is linked, so none outlives this part, and its crash is an answer.
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     with {:ok, intake} <- IntakeTable.open(Keyword.fetch!(opts, :intake_db)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, procs} <-
@@ -181,13 +249,42 @@ defmodule CodingAgentFramework.Backgrounds do
         stored: nil,
         # Whether the host is to be read at this check, and the timer of the next look.
         look: true,
-        timer: nil
+        timer: nil,
+        # Each stop under way, by its row's id: its process and who waits for its answer.
+        stops: %{}
       }
 
-      {:ok, s, {:continue, :read}}
+      {:ok, Map.merge(s, stop_opts(opts, procs)), {:continue, :read}}
     else
       {_, reason} -> {:stop, reason}
     end
+  end
+
+  defp stop_opts(opts, procs) do
+    program = fn name ->
+      case Programs.fetch(Keyword.fetch!(opts, :programs), name) do
+        {:ok, path} -> path
+        {:refused, _} -> nil
+      end
+    end
+
+    own = if procs.holder.host.reach == :local, do: String.to_integer(System.pid())
+
+    %{
+      files: %{
+        caf_run: Keyword.get(opts, :caf_run),
+        tmux: program.(:tmux),
+        lsof: program.(:lsof)
+      },
+      caf: Keyword.get(opts, :caf, own),
+      stop_with: %{
+        runs: Keyword.get(opts, :runs, fn _callers -> {:unknown, :no_runs} end),
+        grace: Keyword.get(opts, :stop_grace, @stop_grace),
+        pause: Keyword.get(opts, :stop_pause, @stop_pause),
+        poll: Keyword.get(opts, :stop_poll, @stop_poll),
+        rounds: Keyword.get(opts, :stop_rounds, @stop_rounds)
+      }
+    }
   end
 
   # The place is given at once, after the start (F-739), so a prune before the first read keeps
@@ -214,6 +311,41 @@ defmodule CodingAgentFramework.Backgrounds do
     end)
   end
 
+  # Spec action Ask. The row says it before the host is read, so a restart goes on with it.
+  def handle_call({:stop, agent, task, by, ask}, from, s) do
+    Skip.call(s, fn ->
+      rows = Table.open_rows(s.db, s.host)
+      row = List.last(for %{agent: ^agent, task: ^task} = row <- rows, do: row)
+
+      cond do
+        row == nil ->
+          {:reply, {:refused, :no_task}, s}
+
+        is_map_key(s.stops, row.id) ->
+          {:noreply, update_in(s.stops[row.id].from, &[from | &1])}
+
+        row.pid == nil and ask ->
+          {:reply, ask_agent(s, row, by), s}
+
+        row.pid == nil ->
+          works = %{unread: row.unread, works: :task_stop, by: row.agent}
+          {:reply, {:refused, {:no_pid, works}}, s}
+
+        true ->
+          fields = [stop: "asked", stop_by: by, stop_at: s.clock.(), stop_round: 0]
+          s = write(s, row, fields)
+          {:noreply, start_stop(s, Map.merge(row, Map.new(fields)), [from])}
+      end
+    end)
+  end
+
+  # A stop's process asks these two: this part alone writes and reads its rows.
+  def handle_call({:stop_store, id, fields}, _from, s),
+    do: Skip.call(s, fn -> {:reply, :ok, write(s, %{id: id}, fields)} end)
+
+  def handle_call(:stop_guards, _from, s),
+    do: Skip.call(s, fn -> {:reply, {:ok, guards(s, Table.open_rows(s.db, s.host))}, s} end)
+
   @impl true
   def handle_info(:check, s) do
     Queued.take(:check)
@@ -226,6 +358,106 @@ defmodule CodingAgentFramework.Backgrounds do
     Process.send_after(self(), :place, s.place_every)
     {:noreply, Skip.tick(__MODULE__, %{s | stored: nil}, &store/1)}
   end
+
+  def handle_info({ref, answer}, s) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, answered(s, ref, answer)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, s),
+    do: {:noreply, answered(s, ref, {:unknown, {:exit, reason}})}
+
+  # A stop's process says its end above. A closed port says one here too.
+  def handle_info({:EXIT, _from, _reason}, s), do: {:noreply, s}
+
+  defp start_stop(s, row, from) do
+    part = self()
+    [command | stored] = known(row)
+    {_, clients} = Stop.stored(row.stop_found)
+
+    c =
+      Map.merge(s.stop_with, %{
+        procs: s.procs,
+        files: s.files,
+        command: command,
+        boot: row.boot,
+        stored: stored,
+        clients: clients,
+        spared: [],
+        stop: row.stop,
+        round: row.stop_round,
+        store: &call(part, {:stop_store, row.id, &1}, []),
+        guards: fn ->
+          with {:ok, guards} <- call(part, :stop_guards, []), do: {:ok, others(guards, row)}
+        end
+      })
+
+    task = Task.async(fn -> Stop.run(c) end)
+    put_in(s.stops[row.id], %{ref: task.ref, from: from})
+  end
+
+  # A row that a busy store did not let it write goes on at a later check (`resume/1`), which reads
+  # the host once more and says the same.
+  defp answered(s, ref, answer) do
+    case Enum.find(s.stops, fn {_id, stop} -> stop.ref == ref end) do
+      nil ->
+        s
+
+      {id, %{from: from}} ->
+        fields =
+          case answer do
+            {:ok, %{gone: true}} -> [stop: "gone"] ++ ended(s)
+            {:ok, _} -> [stop: "stopped"] ++ ended(s)
+            {:refused, _} -> [stop: nil]
+            {:unknown, _} -> [stop: "unknown"]
+          end
+
+        s = Skip.tick(__MODULE__, s, &write(&1, %{id: id}, fields))
+        Enum.each(from, &GenServer.reply(&1, answer))
+        %{s | stops: Map.delete(s.stops, id)}
+    end
+  end
+
+  # Spec action Recover: a stop on its row that no process runs.
+  defp resume(s) do
+    for %{stop: stop} = row when stop in @stopping <- Table.open_rows(s.db, s.host),
+        not is_map_key(s.stops, row.id),
+        reduce: s,
+        do: (s -> start_stop(s, row, []))
+  end
+
+  defp ask_agent(s, row, by) do
+    text =
+      "#{by} asks you to end background command #{row.task} (`#{line(row.command)}`). The " <>
+        "framework cannot: its process is not known (#{row.unread}). Call `TaskStop #{row.task}`."
+
+    with {:ok, _} <- s.tell.(row.agent, text, key: key(row) <> ":stop", wake: true),
+         do: {:ok, %{asked: row.agent}}
+  end
+
+  # The command itself, first, then what a stop of it stored.
+  defp known(row) do
+    {stored, _clients} = Stop.stored(row.stop_found)
+    [%{pid: row.pid, start: row.proc_start} | stored]
+  end
+
+  # What no stop signals. Each has a pid and a start time from its own record, but for this VM.
+  defp guards(s, open) do
+    caf = if s.caf, do: [%{pid: s.caf, what: :caf}], else: []
+
+    agents =
+      for %{pid: pid, proc_start: start, name: name} <- Agents.rows(s.agents),
+          is_integer(pid) and is_binary(start),
+          do: %{pid: pid, start: Holder.Process.normal(start), what: :agent, agent: name}
+
+    commands =
+      for %{pid: pid} = row when is_integer(pid) <- open,
+          do: %{pid: pid, start: row.proc_start, what: :command, agent: row.agent, task: row.task}
+
+    caf ++ agents ++ commands
+  end
+
+  defp others(guards, row), do: Enum.reject(guards, &(&1.what == :command and &1.pid == row.pid))
 
   # A check a busy store skipped gives the state from before, so its rows are read again.
   defp checked(s) do
@@ -241,6 +473,7 @@ defmodule CodingAgentFramework.Backgrounds do
       |> Enum.sort_by(& &1.id)
 
     s = Enum.reduce(rows, s, &%{take(&2, &1, decode(&1.data)) | past: &1.id})
+    s = resume(s)
     s = if s.look, do: look(s), else: s
     {length(rows), store(s)}
   end
@@ -308,7 +541,7 @@ defmodule CodingAgentFramework.Backgrounds do
             kind: kind,
             command: started["command"],
             output: started["output"],
-            unread: if(kind == "monitor", do: "monitor", else: "not_read"),
+            unread: unread(kind, started["output"]),
             session_pid: agent.pid,
             session_start: agent.proc_start,
             started_at: event.written_at
@@ -318,6 +551,10 @@ defmodule CodingAgentFramework.Backgrounds do
         %{s | look: true}
     end
   end
+
+  defp unread("monitor", _output), do: "monitor"
+  defp unread("bash", nil), do: "no_output"
+  defp unread("bash", _output), do: "not_read"
 
   defp rows(s, event),
     do: Enum.filter(Table.open_rows(s.db, s.host), &(&1.session == event.session_id))
@@ -342,9 +579,10 @@ defmodule CodingAgentFramework.Backgrounds do
   defp processes(s, open) do
     outputs = for %{pid: nil, kind: "bash", output: "/" <> _ = file} <- open, uniq: true, do: file
 
-    case Processes.read(s.procs, outputs) do
+    case Processes.read(s.procs, outputs, s.files) do
       {:ok, read} ->
-        Enum.reduce(open, s, &judge(&2, &1, read))
+        guards = guards(s, open)
+        Enum.reduce(open, s, &judge(&2, &1, read, guards))
 
       {:unknown, reason} ->
         Logger.warning("Backgrounds could not read #{s.host}'s processes: #{inspect(reason)}")
@@ -352,13 +590,33 @@ defmodule CodingAgentFramework.Backgrounds do
     end
   end
 
-  defp judge(s, %{pid: pid} = row, read) when is_integer(pid),
-    do: if(Processes.runs?(read, pid, row.proc_start), do: s, else: write(s, row, ended(s)))
+  # A stop under way says itself when its command has ended. One that left something running keeps
+  # the row open until that has ended too.
+  defp judge(s, %{pid: pid} = row, read, guards) when is_integer(pid) do
+    tree = Tree.find(read, known(row), row.boot, others(guards, row))
+    cancels = if tree.clients == [], do: 0, else: 1
 
-  defp judge(s, row, read) do
+    runs =
+      if row.stop == "unknown",
+        do: tree.found != [],
+        else: Processes.runs?(read, pid, row.proc_start)
+
+    cond do
+      is_map_key(s.stops, row.id) -> s
+      not runs -> write(s, row, ended(s))
+      cancels != row.cancels_run -> write(s, row, cancels_run: cancels)
+      true -> s
+    end
+  end
+
+  defp judge(s, row, read, guards) do
     case Map.get(read.leaders, row.output) do
-      {:ok, held} -> write(s, row, pid: held.pid, proc_start: held.start, unread: nil)
-      why -> session_gone(s, row, read, why)
+      {:ok, held} ->
+        fields = [pid: held.pid, proc_start: held.start, unread: nil, boot: Processes.boot(read)]
+        judge(write(s, row, fields), Map.merge(row, Map.new(fields)), read, guards)
+
+      why ->
+        session_gone(s, row, read, why)
     end
   end
 
@@ -467,8 +725,11 @@ defmodule CodingAgentFramework.Backgrounds do
 
   defp shown(row) do
     row
-    |> Map.take(~w(agent task kind command owner owner_type pid unread started_at parked_at)a)
+    |> Map.take(
+      ~w(agent task kind command owner owner_type pid unread started_at parked_at stop)a
+    )
     |> Map.merge(%{only_waits: false, looks_like: looks_like(row.command)})
+    |> Map.put(:cancels_run, row.cancels_run && row.cancels_run == 1)
   end
 
   defp decode(data) when is_binary(data) do

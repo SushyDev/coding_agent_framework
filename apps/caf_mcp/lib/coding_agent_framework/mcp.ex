@@ -184,6 +184,10 @@ defmodule CodingAgentFramework.MCP do
     sweep remove the tree once it is clean and unused. Each call is an act of its own in `Acts`,
     written before it acts and settled by the answer: `{:ok, :released}`, `{:ok, :already}`,
     `{:refused, {:not_ended, status}}`. Refused `:no_sessions` without `sessions:`.
+  - `stop_background(agent, task, ask)` (F-888): `Grants.may_fix?/3`, then `Backgrounds.stop/5` of
+    the agent's background command, whose answer it is. Each call is an act `stop_background` in
+    `Acts`, its detail the task, written before it and settled by the answer. Refused
+    `:no_backgrounds` without `backgrounds:`.
   - `kill_own(pid | run_id, signal)` (F-697): exactly one target (`{:bad, :target}` else) and
     `signal` `term`, the default, or `kill` (`{:bad, :signal}` else). The checker's `prove/3`
     (`CodingAgentFramework.Own`) proves the target the caller's, or refuses it (`:not_own`,
@@ -847,6 +851,25 @@ defmodule CodingAgentFramework.MCP do
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
+      name: "stop_background",
+      description:
+        "Ends a background command of your delegate, with every process of it: TERM, then KILL " <>
+          "after 5 s. `task` is the id its agent's TaskStop takes. A run that a caf-run below it " <>
+          "waits on ends too: `runs` says canceled, ended or not_known. Never ended: an agent, a " <>
+          "tmux or dtach server, another recorded command; `spared` names them. Refused no_pid " <>
+          "when its process is not known: `ask: true` then asks its agent to call TaskStop. " <>
+          "Your own command you end with TaskStop.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          agent: @str,
+          task: @str,
+          ask: %{type: "boolean", description: "for a command with no known process"}
+        },
+        required: ["agent", "task"]
+      }
+    },
+    %{
       name: "kill_own",
       description:
         "Stops one process of your own: a stray test run, dev server or browser you started. " <>
@@ -1198,7 +1221,8 @@ defmodule CodingAgentFramework.MCP do
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:own` (optional, F-697) is `{CodingAgentFramework.Own, own}`, which `kill_own`
-  calls; without it that tool is refused `:no_own`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
+  calls; without it that tool is refused `:no_own`. `:backgrounds` (optional, F-888) is
+  `{CodingAgentFramework.Backgrounds, backgrounds}`, which `stop_background` calls. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
   makes into `Mailbox`, `Delegates` or another part waits: one table write behind that process's
   queue. A host under load may give more; the library never scales it by load.
@@ -1689,6 +1713,25 @@ defmodule CodingAgentFramework.MCP do
          {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, "release_worktree") do
       {mod, server} = ctx.sessions
       outcome = mod.release_worktree(server, agent, [])
+      Acts.answered(ctx.acts, act, outcome)
+      outcome
+    end
+  end
+
+  # F-888: a parent's stop of its delegate's background command (the operator's of any agent's).
+  # Asking again joins the stop under way, so it claims no state: each call is an act of its own.
+  defp act(ctx, caller, _id, "stop_background", %{"agent" => agent, "task" => task} = a)
+       when is_binary(agent) and is_binary(task) do
+    ask = a["ask"] || false
+
+    with true <- is_boolean(ask) or {:refused, {:bad, :args}},
+         true <- ctx.backgrounds != nil or {:refused, :no_backgrounds},
+         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         detail = %{task: task, ask: ask},
+         {:ok, act} <-
+           Acts.claim(ctx.acts, caller, agent, nil, "stop_background", detail: detail) do
+      {mod, server} = ctx.backgrounds
+      outcome = mod.stop(server, agent, task, caller, ask: ask)
       Acts.answered(ctx.acts, act, outcome)
       outcome
     end
@@ -3399,6 +3442,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :test_dbs, Keyword.get(opts, :test_dbs))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
       ctx = Map.put(ctx, :own, Keyword.get(opts, :own))
+      ctx = Map.put(ctx, :backgrounds, Keyword.get(opts, :backgrounds))
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})

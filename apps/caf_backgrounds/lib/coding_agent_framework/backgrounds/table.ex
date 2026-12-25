@@ -8,9 +8,16 @@ defmodule CodingAgentFramework.Backgrounds.Table do
   subagent that started the command, nil for the session itself, and `owner_type` its type.
   `kind` is `bash` or `monitor`, and `output` the file a `bash` command writes to. `pid` and
   `proc_start` are the command's process, or `unread` says why none is known: `monitor`,
-  `not_read` (no read yet), `not_found` (no process has the output file as its stdout), `many`
-  or `no_proc` (a host with no `/proc`). `session_pid` and `session_start` are the session's
-  process. `parked_at` is when the owner last ended its turn, nil while it works. `noted` and
+  `not_read` (no read yet), `no_output` (its call named no output file), `not_found` (no process has the output file as its stdout), `many`
+  or `no_lsof` (a host with neither `/proc` nor `lsof`). None of them says that it ended. `session_pid` and `session_start` are the session's
+  process. `boot` is when the host had started as `pid` was read, and `cancels_run` whether a
+  `caf-run` client ran below it at the last look (1 or 0).
+
+  `stop` is where its last stop is: `asked`, `termed` (TERM was sent to all), `killed` (KILL was,
+  `stop_round` times), then `stopped`, `gone` or `unknown`. `stop_by` asked it at `stop_at`.
+  `stop_found` is what it found and stored before it signaled (`Backgrounds.Stop.stored/1`).
+
+  `parked_at` is when the owner last ended its turn, nil while it works. `noted` and
   `woke` are when the agent was told of the park, and woken for it. Times are wall-clock ms.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "backgrounds.db")
@@ -30,7 +37,18 @@ defmodule CodingAgentFramework.Backgrounds.Table do
 
   @columns ~w(id host agent session task owner owner_type tool_use_id kind command output pid
               proc_start unread session_pid session_start started_at parked_at noted woke
-              ended_at)a
+              ended_at boot cancels_run stop stop_by stop_at stop_round stop_found)a
+  @added [
+    backgrounds: [
+      "boot TEXT",
+      "cancels_run INTEGER",
+      "stop TEXT",
+      "stop_by TEXT",
+      "stop_at INTEGER",
+      "stop_round INTEGER",
+      "stop_found TEXT"
+    ]
+  ]
   @schema """
   CREATE TABLE IF NOT EXISTS backgrounds (
     id INTEGER PRIMARY KEY, host TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
@@ -45,7 +63,7 @@ defmodule CodingAgentFramework.Backgrounds.Table do
 
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc "Writes a new row and answers its id, or nil when its session's task has one already."
   @spec add(db, map) :: pos_integer | nil

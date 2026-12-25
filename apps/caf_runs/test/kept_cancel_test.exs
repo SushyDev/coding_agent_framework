@@ -137,7 +137,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     assert %{"cancel" => "run-t1", "agent" => "fix-1"} = cancel
     assert Map.take(cancel, ["pid", "start"]) == Map.take(c.asked, ["pid", "start"])
 
-    # A second TERM does not end the ask.
+    # A second TERM does not end the ask, nor the mark: a stop that begins again sends one (F-888).
     signal(c, "-TERM")
     signal(c, "-KILL")
     assert {:ok, %{status: 137}} = Task.await(c.task, scaled(30_000))
@@ -147,6 +147,10 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     # The framework takes it once it reads the marks.
     follow = follow(c.dir, job("running"), cancels: cancels)
     assert {:ok, %{cancel: "wrapper"}} = Follow.ask(follow, run("run-t1", c.caller))
+
+    assert Follow.called(follow, [c.caller, "1 none"]) ==
+             {:ok, [%{id: "run-t1", caller: c.caller, said: :canceled}]}
+
     assert_receive {:told, %{run: "run-t1", line: "ended unknown canceled"}}, scaled(10_000)
     assert_received {:jobs_cancel, "run-t1"}
     assert File.ls!(cancels) == []
@@ -164,6 +168,15 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
 
     # The wrapper has ended, so an ask it had made again would be here by now.
     refute_received {:cancel, _}
+    assert marks(Runs.cancels(c.runs)) == [{:ok, "run-t1", c.caller}]
+  end
+
+  test "two TERMs in a row still make the mark and the ask" do
+    c = started(:empty)
+    signal(c, "-TERM")
+    signal(c, "-TERM")
+    assert_receive {:cancel, %{"cancel" => "run-t1"}}, scaled(10_000)
+    assert {:ok, %{status: 143}} = Task.await(c.task, scaled(30_000))
     assert marks(Runs.cancels(c.runs)) == [{:ok, "run-t1", c.caller}]
   end
 

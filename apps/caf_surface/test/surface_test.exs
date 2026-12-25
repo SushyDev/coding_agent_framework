@@ -1977,6 +1977,10 @@ defmodule CodingAgentFramework.SurfaceTest do
              CodingAgentFramework.background_commands(ctx.i, "app-bg")
 
     assert {:refused, :no_instance} = CodingAgentFramework.background_commands("nope")
+
+    # Its stop reaches the part through the tool; a `Monitor` has no process to end.
+    assert {:refused, {:no_pid, %{unread: "monitor", works: :task_stop, by: "app-bg"}}} =
+             CodingAgentFramework.Operator.stop_background(parts.mcp, "app-bg", "b1")
   end
 
   # F-381: a call Claude Code's check refused, in a transcript the tree's `Transcripts` reads,

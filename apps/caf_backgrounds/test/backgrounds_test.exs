@@ -131,7 +131,9 @@ defmodule CodingAgentFramework.BackgroundsTest do
              started_at: @t0,
              parked_at: nil,
              only_waits: false,
-             looks_like: nil
+             looks_like: nil,
+             cancels_run: false,
+             stop: nil
            }
 
     assert_received {:cue, %{topic: "backgrounds", ids: [_]}}
@@ -261,7 +263,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
   test "a command with no known process ends with its session's process", ctx do
     {session, pid} = command("/dev/null", "session")
     {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
-    {:ok, %{starts: %{^pid => start}}} = Processes.read(procs, [])
+    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
     Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
     started(ctx, "m1", "a1", %{"kind" => "monitor", "output" => nil})
     assert [_] = running(ctx)
@@ -320,6 +322,16 @@ defmodule CodingAgentFramework.BackgroundsTest do
     :ok = Backgrounds.cue(part)
     assert_receive {:cue, %{topic: "backgrounds"}}, scaled(5_000)
     assert_receive {:told, "app-main", _, "background:s1:b1", false}, scaled(5_000)
+  end
+
+  # macOS names the file through `/private/tmp`, and a hook may name it through `/tmp`.
+  test "a command is found by a link to its output file, and one with no file says so", ctx do
+    {_, pid} = command(output(ctx, "b1"))
+    link = output(ctx, "link")
+    File.ln_s!(output(ctx, "b1"), link)
+    started(ctx, "b1", "a1", %{"output" => link})
+    started(ctx, "b2", "a1", %{"output" => nil})
+    assert [%{pid: ^pid, unread: nil}, %{pid: nil, unread: "no_output"}] = running(ctx)
   end
 
   test "a session no agent runs has no row", ctx do

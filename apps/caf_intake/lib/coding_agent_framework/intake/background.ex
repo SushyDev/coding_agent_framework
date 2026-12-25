@@ -52,24 +52,37 @@ defmodule CodingAgentFramework.Intake.Background do
   type of the subagent that ran the call. `%{}` for a call that started none. `Backgrounds`
   reads it.
 
+  Claude Code does not always name the output file. It keeps it in `tasks`, beside the session's
+  scratchpad (read in 2.1.322's code), so the file is then taken from `scratchpad_dir`. With
+  neither it is nil.
+
       iex> CodingAgentFramework.Intake.Background.kept(%{"tool_name" => "Bash",
       ...>   "tool_input" => %{"command" => "make it"},
       ...>   "tool_response" => %{"backgroundTaskId" => "b1", "backgroundOutputPath" => "/t/b1.output"}})
       %{"background" => %{"task" => "b1", "kind" => "bash", "command" => "make it",
         "output" => "/t/b1.output", "agent_type" => nil}}
+      iex> CodingAgentFramework.Intake.Background.kept(%{"tool_name" => "Bash",
+      ...>   "scratchpad_dir" => "/t/s1/scratchpad",
+      ...>   "tool_response" => %{"backgroundTaskId" => "b1"}})["background"]["output"]
+      "/t/s1/tasks/b1.output"
       iex> CodingAgentFramework.Intake.Background.kept(%{"tool_name" => "Bash", "tool_response" => %{}})
       %{}
   """
   @spec kept(map) :: map
   def kept(%{"tool_name" => "Bash", "tool_response" => %{"backgroundTaskId" => id} = ran} = data)
       when is_binary(id),
-      do: started(data, "bash", id, ran["backgroundOutputPath"])
+      do: started(data, "bash", id, ran["backgroundOutputPath"] || beside(data, id))
 
   def kept(%{"tool_name" => "Monitor", "tool_response" => %{"taskId" => id}} = data)
       when is_binary(id),
       do: started(data, "monitor", id, nil)
 
   def kept(_data), do: %{}
+
+  defp beside(%{"scratchpad_dir" => "/" <> _ = dir}, id),
+    do: Path.join([Path.dirname(dir), "tasks", id <> ".output"])
+
+  defp beside(_data, _id), do: nil
 
   defp started(data, kind, id, output) do
     command =
