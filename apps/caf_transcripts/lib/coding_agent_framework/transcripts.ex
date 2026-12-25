@@ -178,15 +178,22 @@ defmodule CodingAgentFramework.Transcripts do
   # there is named `nofile`; then one wc sizes every main file and every file in its session's
   # `subagents/`. A file wc cannot size is left out (its complaint goes to /dev/null): a main
   # file is then unsized, and a subagent's file is gone, as `@list` has it.
+  #
+  # The shell becomes the wc, so a run is one program, and its status is wc's: 1 when a file could
+  # not be sized. `$c` names each argument by its number, `"${3}" "${3%.jsonl}"/subagents/agent-*`,
+  # and never holds a path, so the list is made once. One `set -- "$@" …` for each session copied
+  # the whole list each time (F-898).
   @sizes ~S"""
   w="$1"; shift
-  for f; do [ -f "$f" ] || printf 'nofile %s\n' "$f"; done
-  for f; do set -- "$@" "${f%.jsonl}"/subagents/agent-*; done
-  "$w" -c -- "$@" 2>/dev/null
-  exit 0
+  i=0 c=
+  for f; do
+    [ -f "$f" ] || printf 'nofile %s\n' "$f"
+    i=$((i + 1)); c="$c \"\${$i}\" \"\${$i%.jsonl}\"/subagents/agent-*"
+  done
+  eval "exec \"\$w\" -c -- $c" 2>/dev/null
   """
   # Sessions per sizing run: the run's arguments, with every subagent's file, stay far below
-  # the host's argument limit.
+  # the host's argument limit. Past it wc does not start, and the shell's status says so.
   @sizes_per_run 200
 
   @doc """
@@ -1743,7 +1750,9 @@ defmodule CodingAgentFramework.Transcripts do
     end)
   end
 
-  defp sized(chunk, {:ok, %{status: 0, output: out}}) do
+  # wc ends 1 when it could not size a file, which its output leaves out. Any other status is a wc
+  # that did not start or did not end: what it printed may be a part, so it sizes no session.
+  defp sized(chunk, {:ok, %{status: status, output: out}}) when status in [0, 1] do
     lines = String.split(out, "\n", trim: true)
     gone = MapSet.new(for "nofile " <> path <- lines, do: path)
 

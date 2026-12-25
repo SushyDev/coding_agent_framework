@@ -80,6 +80,42 @@ defmodule CodingAgentFramework.TranscriptsPassMeasureTest do
     )
   end
 
+  # F-898: one sizing run over many subagents' files, which is where its list cost most.
+  for each <- [4, 20] do
+    test "a pass over 200 sessions with #{each} subagent files each" do
+      dir = test_dir()
+
+      sessions =
+        for n <- 1..200 do
+          path = Path.join(dir, "s#{n}.jsonl")
+          File.write!(path, line(n, 1))
+          sub = Path.join([dir, "s#{n}", "subagents"])
+          File.mkdir_p!(sub)
+
+          for a <- 1..div(unquote(each), 2) do
+            File.write!(Path.join(sub, "agent-g#{a}.meta.json"), ~s({"toolUseId":"t#{a}"}\n))
+            File.write!(Path.join(sub, "agent-g#{a}.jsonl"), line(n, a))
+          end
+
+          {"work", "s#{n}", path}
+        end
+
+      t =
+        start_supervised!(
+          {Transcripts, programs: programs(), accounts: ["work"], db: Path.join(dir, "t.db")}
+        )
+
+      {:ok, %{failed: []}} = Transcripts.read(t, sessions, timeout: 3_000_000)
+
+      for run <- 1..3 do
+        idle = median(fn -> Transcripts.read(t, :known, timeout: 3_000_000) end)
+        %{load: load} = read_load!()
+        files = 200 * unquote(each)
+        IO.puts("F-898 measure at load #{load}: #{files} files, run #{run}: pass #{idle} ms")
+      end
+    end
+  end
+
   # The median of five runs of a read that answers `{:ok, _}`.
   defp median(read) do
     runs =
