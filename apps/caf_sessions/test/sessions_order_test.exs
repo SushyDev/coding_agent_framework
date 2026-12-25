@@ -6,8 +6,9 @@ defmodule CodingAgentFramework.SessionsOrderTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.SessionsSetup
+  import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Sessions, SessionsSetup}
+  alias CodingAgentFramework.{HeadlessStandIn, Holder, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
@@ -21,12 +22,23 @@ defmodule CodingAgentFramework.SessionsOrderTest do
   end
 
   test "a start called again for its order makes no second process once the first is over", ctx do
-    assert {:ok, _} = start(ctx, order: "1:4")
-    # The row is free for a new start, and still names what was done.
-    :ok = Table.update(ctx.table, row(ctx).id, status: "refused", reason: "test")
-    assert %{start_order: "1:4", started_at: at} = row(ctx)
+    assert {:ok, %{session_id: id}} = start(ctx, order: "1:4")
+    turn_ended(ctx, id)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: 60_000)
+    # The process is gone by pid; its socket goes a moment later.
+    gone = fn -> if(Holder.state(ctx.holder, "d1") == {:ok, :absent}, do: {:ok, :gone}) end
+    assert await(gone) == {:ok, :gone}
+    taken = HeadlessStandIn.taken(ctx.dir)
+
+    # Nothing is in the way of a new start but the order on the row.
+    assert %{start_order: "1:4", status: "stopped", started_at: at} = row(ctx)
     assert start(ctx, order: "1:4") == {:refused, {:order_made, "1:4"}}
-    assert %{started_at: ^at, status: "refused"} = row(ctx)
+    assert %{started_at: ^at, status: "stopped"} = row(ctx)
+    assert HeadlessStandIn.taken(ctx.dir) == taken
+
+    # The next order's start is made, and the row names it.
+    assert {:ok, _} = start(ctx, order: "1:6")
+    assert %{start_order: "1:6"} = row(ctx)
   end
 
   test "a start that is refused before its row is written leaves its order free", ctx do
