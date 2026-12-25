@@ -12,10 +12,9 @@ IO.puts(
 
 # The real Claude Code runs only under `mix test.real` (`--only real`) and `mix test.cli`
 # (`--only cli:true`); every other run of the suite, the gates' among them, leaves these tests
-# out. A person alone runs `:shared_login`, which spends a login (F-891). Each test's own
-# timeout is ExUnit's 60 s, scaled as its waits are (F-342).
+# out. Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
-  exclude: [:real, :cli, :known_gap, :shared_login],
+  exclude: [:real, :cli, :known_gap],
   assert_receive_timeout: 5_000
 )

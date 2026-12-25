@@ -116,6 +116,12 @@ defmodule CodingAgentFramework.ScriptedApi do
   def put_accounts(api, answers), do: GenServer.call(api, {:put_accounts, answers})
 
   @doc """
+  Answers every later model request that brings `token` with a 401, as the real service does once
+  a token's time has passed (F-891).
+  """
+  def refuse_token(api, token), do: GenServer.call(api, {:refuse_token, token})
+
+  @doc """
   The account answers by default, each placeholder: the onboarding checks, a Max plan's profile
   (`docs/cli-screens.md`, the `/api/oauth/profile` row), and the usage of both windows (the
   `/api/oauth/usage` row).
@@ -191,6 +197,7 @@ defmodule CodingAgentFramework.ScriptedApi do
        script: script,
        compact: Keyword.get(opts, :compact, []),
        held: [],
+       refused: [],
        accounts: Map.merge(answers(), Keyword.get(opts, :accounts, %{})),
        log: [],
        first: %{}
@@ -215,6 +222,9 @@ defmodule CodingAgentFramework.ScriptedApi do
   def handle_call({:put_accounts, answers}, _from, s),
     do: {:reply, :ok, %{s | accounts: Map.merge(s.accounts, answers)}}
 
+  def handle_call({:refuse_token, token}, _from, s),
+    do: {:reply, :ok, %{s | refused: [token | s.refused]}}
+
   def handle_call({:messages, request, token}, {from, _tag}, s) do
     now = System.os_time(:second)
 
@@ -237,6 +247,11 @@ defmodule CodingAgentFramework.ScriptedApi do
           step = compact_step(s.compact, served)
           {step(step, titles, script, now), %{scenario: "compact", titles: titles}}
       end
+
+    answer =
+      if token in s.refused,
+        do: error(401, "OAuth token has expired."),
+        else: answer
 
     answer = if request["stream"] == true, do: answer, else: whole(answer)
     s = if match?({:hold, _, _}, answer), do: %{s | held: [from | s.held]}, else: s
