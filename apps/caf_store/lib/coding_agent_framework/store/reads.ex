@@ -12,6 +12,12 @@ defmodule CodingAgentFramework.Store.Reads do
   After a line, the statement logs no other for `every:` ms. What it reads in that time is
   counted, and if that is a cause too, the first read after that time logs it.
 
+  That does not bound processes that live for one read, such as a request's. So until `every:` ms
+  after a process's first read, a cause with no read of `sure:` ms (500) logs for about one in 20
+  only, and its line says so. `draw:` decides it, by default from a hash of the pid and the time.
+  A cause not drawn stays counted: a process that lasts logs it at the statement's first read
+  after that time.
+
       store: slow reads, 3 in 61204.0 ms: 181.5 ms in all, the longest 70.2 ms, 12 rows, of
       /srv/caf.db, in CodingAgentFramework.Acts: SELECT id FROM acts WHERE act = ?
 
@@ -40,6 +46,9 @@ defmodule CodingAgentFramework.Store.Reads do
   @long 50
   @every 60_000
   @share 5
+  @sure 500
+  # In a process's first `every:`, one cause in this many logs.
+  @one_in 20
   # Statements counted, texts and files remembered, and the longest SQL text remembered.
   @most 64
   @most_files 16
@@ -49,14 +58,19 @@ defmodule CodingAgentFramework.Store.Reads do
   @doc false
   # A read of `sql` on `db` answered `rows` rows, from `at` to `done` in microseconds.
   def read(db, sql, rows, at, done, opts) do
-    {files, texts, counts} = Process.get(__MODULE__, {%{}, %{}, %{}})
+    {first, files, texts, counts} = Process.get(__MODULE__, {at, %{}, %{}, %{}})
     {file, files} = file(files, db)
     {{text, _} = statement, texts} = statement(texts, sql)
 
+    every = Keyword.get(opts, :every, @every)
+
     bounds = %{
       long: 1000 * Keyword.get(opts, :long, @long),
-      every: 1000 * Keyword.get(opts, :every, @every),
-      share: 10 * Keyword.get(opts, :every, @every) * Keyword.get(opts, :share, @share)
+      every: 1000 * every,
+      share: 10 * every * Keyword.get(opts, :share, @share),
+      sure: 1000 * Keyword.get(opts, :sure, @sure),
+      young: done - first < 1000 * every,
+      draw: Keyword.get(opts, :draw, &draw/1)
     }
 
     {key, counts} = place(counts, {file, statement}, done, bounds)
@@ -64,32 +78,53 @@ defmodule CodingAgentFramework.Store.Reads do
 
     Process.put(
       __MODULE__,
-      {files, texts, Map.put(counts, key, settle(entry, key, done, bounds))}
+      {first, files, texts, Map.put(counts, key, settle(entry, key, done, bounds))}
     )
 
     :ok
   end
 
-  # {since, reads, sum, longest, rows, whether a line was logged at `since`, the longest's name}
-  defp add(nil, us, rows, at, name), do: {at, 1, us, us, rows, false, name}
+  @doc false
+  # Whether a cause of a young process logs: true for about one in 20 of `{pid, microseconds}`.
+  def draw(at), do: :erlang.phash2(at, @one_in) == 0
 
-  defp add({from, n, sum, top, all, said, named}, us, rows, _at, name),
+  # {since, reads, sum, longest, rows, state, the longest's name}. The state is `:said` when a
+  # line was logged at `since`, `:kept` when a cause was not drawn, else `:new`.
+  defp add(nil, us, rows, at, name), do: {at, 1, us, us, rows, :new, name}
+
+  defp add({from, n, sum, top, all, state, named}, us, rows, _at, name),
     do:
-      {from, n + 1, sum + us, max(top, us), all + rows, said, if(us > top, do: name, else: named)}
+      {from, n + 1, sum + us, max(top, us), all + rows, state,
+       if(us > top, do: name, else: named)}
 
-  defp settle({from, _, _, _, _, said, name} = entry, key, done, bounds) do
+  defp settle({from, _, _, _, _, _, name} = entry, key, done, bounds) do
     over = done - from >= bounds.every
 
-    cond do
-      slow?(entry, bounds) and (over or not said) ->
-        say(entry, key, done)
-        {done, 0, 0, 0, 0, true, name}
+    case if(slow?(entry, bounds), do: turn(entry, over, done, bounds), else: :none) do
+      :none when over ->
+        {done, 0, 0, 0, 0, :new, name}
 
-      over ->
-        {done, 0, 0, 0, 0, false, name}
-
-      true ->
+      :none ->
         entry
+
+      :kept ->
+        put_elem(entry, 5, :kept)
+
+      line ->
+        say(entry, key, done, line)
+        {done, 0, 0, 0, 0, :said, name}
+    end
+  end
+
+  # What a cause does now: a line, a line that stands for others, nothing yet (`:kept`), or, in
+  # the time after a line, `:none`. A cause is drawn once, or each later read would draw again.
+  defp turn({_, _, _, top, _, state, _}, over, done, bounds) do
+    cond do
+      state == :said and not over -> :none
+      not bounds.young or top >= bounds.sure -> :line
+      state == :kept -> :kept
+      bounds.draw.({self(), done}) -> :drawn
+      true -> :kept
     end
   end
 
@@ -104,15 +139,16 @@ defmodule CodingAgentFramework.Store.Reads do
 
   defp place(counts, key, done, bounds) do
     {over, kept} = Map.split_with(counts, fn {_, e} -> done - elem(e, 0) >= bounds.every end)
-    for {k, entry} <- over, slow?(entry, bounds), do: say(entry, k, done)
+    for {k, entry} <- over, slow?(entry, bounds), do: say(entry, k, done, :line)
     {if(map_size(kept) < @most, do: key, else: :others), kept}
   end
 
-  defp say({from, n, sum, top, rows, _, {file, text}}, key, done) do
+  defp say({from, n, sum, top, rows, _, {file, text}}, key, done, line) do
     others = if key == :others, do: "(statements past the #{@most} counted; the longest) "
+    drawn = if line == :drawn, do: " (one of about #{@one_in} such lines)"
 
     Logger.warning(
-      "store: slow reads, #{n} in #{ms(done - from)} ms: #{ms(sum)} ms in all, the longest " <>
+      "store: slow reads#{drawn}, #{n} in #{ms(done - from)} ms: #{ms(sum)} ms in all, the longest " <>
         "#{ms(top)} ms, #{rows} rows, of #{file}, in #{Held.part()}: #{others}#{text}"
     )
   end

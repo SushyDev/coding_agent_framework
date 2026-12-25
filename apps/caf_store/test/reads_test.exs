@@ -31,7 +31,13 @@ defmodule CodingAgentFramework.Store.ReadsTest do
   defp read(db, ms, opts \\ []) do
     {sql, opts} = Keyword.pop(opts, :sql, @select)
     {args, opts} = Keyword.pop(opts, :args, ["x"])
-    Store.query(db, sql, args, [clock: clock(ms)] ++ opts)
+
+    Store.query(
+      db,
+      sql,
+      args,
+      [clock: clock(ms)] ++ Keyword.put_new(opts, :draw, fn _ -> true end)
+    )
   end
 
   # Each second call is a read's end.
@@ -65,7 +71,10 @@ defmodule CodingAgentFramework.Store.ReadsTest do
       capture_log(fn -> send(self(), read(db, 60, sql: sql, args: ["a-secret"])) end)
 
     assert_received [["a-secret"]]
-    assert log =~ "slow reads, 1 in 60.0 ms: 60.0 ms in all, the longest 60.0 ms, 1 rows"
+
+    assert log =~
+             "slow reads (one of about 20 such lines), 1 in 60.0 ms: 60.0 ms in all, the longest 60.0 ms, 1 rows"
+
     assert log =~ Path.basename(path)
     assert log =~ "SELECT a FROM t WHERE a = ?"
     refute log =~ "a-secret"
@@ -182,7 +191,56 @@ defmodule CodingAgentFramework.Store.ReadsTest do
         |> Task.await()
       end)
 
-    assert log =~ "slow reads, 1 in 60.0 ms"
+    assert log =~ ", 1 in 60.0 ms"
+  end
+
+  test "a process of one read logs when it is drawn, or when the read took 500 ms", %{db: db} do
+    one = fn ms, draw ->
+      Process.delete(Reads)
+      lines(fn -> read(db, ms, draw: draw) end)
+    end
+
+    test = self()
+
+    no = fn at ->
+      send(test, at)
+      false
+    end
+
+    assert [] == one.(499, no)
+    assert_received {^test, 499_000}
+    assert [line] = one.(499, fn _ -> true end)
+    assert line =~ "slow reads (one of about 20 such lines), 1 in"
+    assert [line] = one.(500, no)
+    assert line =~ "slow reads, 1 in 500.0 ms"
+    refute_received {^test, _}
+  end
+
+  test "a lasting process logs what was not drawn, once its first minute has passed", %{db: db} do
+    test = self()
+
+    opts = [
+      draw: fn _ ->
+        send(test, :drawn)
+        false
+      end
+    ]
+
+    # One cause is drawn once, not again at each read after it.
+    assert [] == lines(fn -> for _ <- 1..3, do: read(db, 60, opts) end)
+    assert_received :drawn
+    refute_received :drawn
+    pass(60_000)
+    assert [line] = lines(fn -> read(db, 1, opts) end)
+    assert line =~ "slow reads, 4 in 60181.0 ms: 181.0 ms in all"
+    # From then on a cause logs at once: a statement new to it, or one a minute after its line.
+    assert [_] = lines(fn -> read(db, 60, opts ++ [sql: "SELECT id FROM t WHERE a = ?1"]) end)
+    refute_received :drawn
+  end
+
+  test "the draw takes about one in 20 processes" do
+    drawn = Enum.count(1..20_000, &Reads.draw({self(), &1}))
+    assert drawn in 800..1_200
   end
 
   test "a read in a transaction and in a snapshot counts", %{db: db, path: path} do
@@ -202,7 +260,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
              end)
 
     assert line =~ "WHERE id IN (?) AND a = ?"
-    assert {_, _, counts} = Process.get(Reads)
+    assert {_, _, _, counts} = Process.get(Reads)
     assert map_size(counts) == 1
   end
 
@@ -218,7 +276,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
     assert line =~ "500 in 500.0 ms"
     assert line =~ "(statements past the 64 counted; the longest) SELECT a AS a65 FROM t"
 
-    {files, texts, counts} = Process.get(Reads)
+    {_, files, texts, counts} = Process.get(Reads)
     assert map_size(files) == 1
     assert map_size(texts) <= 64
     assert map_size(counts) == 65
@@ -226,7 +284,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
     # Once their time has passed, the old ones go.
     pass(10_000)
     read_all.(565..565, 1)
-    assert {_, _, counts} = Process.get(Reads)
+    assert {_, _, _, counts} = Process.get(Reads)
     assert map_size(counts) == 1
   end
 
