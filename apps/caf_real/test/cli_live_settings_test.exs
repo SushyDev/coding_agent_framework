@@ -193,6 +193,13 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
       note(ctx, name, posts(ctx, at), panel(ctx))
     end
 
+    # A write that changes nothing, then a change taken back at once: does either post?
+    at = merge!(user_file(ctx), %{"idleCompaction" => true})
+    note(ctx, "2b-same-content", posts(ctx, at), "")
+    at = merge!(user_file(ctx), %{"idleCompaction" => false})
+    merge!(user_file(ctx), %{"idleCompaction" => true})
+    note(ctx, "2c-false-and-back", posts(ctx, at), "")
+
     # The launch file says false and `settings.json` true: a change of the launch file alone,
     # then of the watched file too. Does the running session read the launch file again?
     at = merge!(own_file(ctx), %{"idleCompaction" => false})
