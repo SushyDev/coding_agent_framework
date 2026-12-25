@@ -101,20 +101,19 @@ defmodule CodingAgentFramework.Cli.BackgroundCeilingTest do
   # end, which is the last one. A subagent that ends before its session's first result line is
   # followed up to that line, which may say why; the end keeps its own time.
   defp until_ended(port, t0, part, lines, ended \\ nil) do
-    ms = System.monotonic_time(:millisecond) - t0
-
     receive do
       {^port, {:data, {:noeol, text}}} ->
         until_ended(port, t0, part <> text, lines, ended)
 
       {^port, {:data, {:eol, text}}} ->
+        ms = since(t0)
         text = part <> text
         lines = [{ms, "line", text} | lines]
 
         ended =
           case event(text) do
-            %{"type" => "system", "subtype" => "task_notification", "status" => status} ->
-              ended || {ms, "end", "ended #{status}"}
+            %{"subtype" => "task_notification", "task_id" => id, "status" => status} ->
+              ended || if(id == subagent(lines), do: {ms, "end", "ended #{status}"})
 
             _ ->
               ended
@@ -125,18 +124,33 @@ defmodule CodingAgentFramework.Cli.BackgroundCeilingTest do
           else: until_ended(port, t0, "", lines, ended)
 
       {^port, {:exit_status, status}} ->
-        Enum.reverse([ended || {ms, "end", "ended by the program's exit #{status}"} | lines])
+        Enum.reverse([
+          ended || {since(t0), "end", "ended by the program's exit #{status}"} | lines
+        ])
     after
-      max(@wait - ms, 0) ->
-        Enum.reverse([ended || {ms, "end", "not seen in #{@wait} ms"} | lines])
+      max(@wait - since(t0), 0) ->
+        Enum.reverse([ended || {since(t0), "end", "not seen in #{@wait} ms"} | lines])
     end
   end
+
+  # Read once a line is here: read before the wait, it would be the time of the line before.
+  defp since(t0), do: System.monotonic_time(:millisecond) - t0
 
   defp event(text) do
     case JSON.decode(text) do
       {:ok, %{} = event} -> event
       _ -> %{}
     end
+  end
+
+  # The subagent's task. Its own `Bash` call is a task too, which ends before it does.
+  defp subagent(lines) do
+    Enum.find_value(lines, fn {_ms, _kind, text} ->
+      case event(text) do
+        %{"subtype" => "task_started", "task_type" => "local_agent", "task_id" => id} -> id
+        _ -> nil
+      end
+    end)
   end
 
   defp result?({_ms, _kind, text}), do: match?(%{"type" => "result"}, event(text))
