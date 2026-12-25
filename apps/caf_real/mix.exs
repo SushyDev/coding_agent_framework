@@ -39,6 +39,7 @@ defmodule CafReal.MixProject do
       {:caf_usage, in_umbrella: true, only: :test},
       {:caf_tmux, in_umbrella: true, only: :test},
       {:caf_holder, in_umbrella: true, only: :test},
+      {:caf_shell, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},
       {:bandit, "~> 1.14", only: :test},
       {:plug, "~> 1.20", only: :test}

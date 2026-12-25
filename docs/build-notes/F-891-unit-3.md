@@ -43,6 +43,75 @@ On another Linux host, no real Claude Code: the tests of the link, logins, store
 apps, and of the tree, its home, its config and the node: 355 passed, 0 failed. The whole suite was
 not run. macOS was not run.
 
+## 3b. What was built
+
+| Rule of `LentLogin.tla` | Where |
+|---|---|
+| 1, a copy has no renewal token | `Logins.Lent.copy/1` takes named fields only, and refuses to lend what is itself a copy |
+| 2, the workstation renews | `Logins.Lender` runs `ClaudeCLI.renew/2` for a token near its end, then has `Logins` check the login |
+| 3, written beside and renamed | The script in `Lent.send/4`, under a lock in the account's folder |
+| 4, a number for each send | `lent_logins.n`, stored before the send. The host keeps its highest in `.caf-lent` |
+| 5, there once the program said so | The answer's hash is compared with the copy's, then stored |
+| 6, an ended copy waits | `Logins` with `lent:`, the state `waiting` |
+| 7, only the workstation's login is lost | The `Lender` sends and renews nothing for an account refused here |
+
+- **The hash is git's** (`git hash-object`). Every host has git, and Linux and macOS have no other
+  hash program of one name.
+- **The copy is read by the shell itself**, one line with its end, so no program has it as an
+  argument. A line without its end is a cut.
+- **The host keeps the number before it renames the copy.** A program that ends between the two
+  leaves the old copy, and the next send has a higher number. The model has this step.
+- **When a wait ends.** The node looks at the time of the file, and never at its content. A copy
+  newer than the last check is checked once. A turn that failed within a minute of a new copy may
+  have asked with the old one, so it marks nothing. The next failure does.
+- **Settings.** The instance's host entry has `lend: %{home: dir, accounts: names}`. The node's config
+  has `lent: names`. With no `lend` the instance starts no `Lender`.
+
+## 3b. What was measured
+
+**The command that renews.** Claude Code 2.1.354 on Linux, placeholder tokens and the scripted
+server (`cli_renew_login_test.exs`, tagged `cli: :record`). Each command ran on a login with one
+minute left:
+
+| Command | Renewed | What it asked the service for |
+|---|---|---|
+| `auth status` | the first time only | the token, the profile |
+| `mcp list` | yes | the token, the profile |
+| `plugin list` | yes | the token, the profile |
+| `-p /status` | yes | those and 4 more |
+| `-p /cost` | yes | those and 5 more |
+| `-p /usage` | yes | those and 6 more |
+| `-p /context` | yes | those, 4 more, and 30 requests to the model's endpoint |
+| `-p "go ready"` | yes | those, 4 more, and one turn of the model |
+
+- A plain turn, `mcp list` and `plugin list` renewed with 240 s left and with a token that had ended.
+  With 360 s left they did not. So the `Lender` asks at 4 minutes.
+- `auth status` renewed as the first command in a new folder. After that it asked for nothing at any
+  distance, a token that had ended among them, and still exited 0. So the framework's own check of a
+  login never renews it.
+- The framework runs `plugin list`. `mcp list` asks for as little, but it is about the account's tool
+  servers, which a renewal has no business with.
+- **2.1.322, on Linux and on macOS**, recorded by the main agent. On macOS a stand-in played the
+  Keychain's program, so the login was a file. On both, `plugin list` did as on 2.1.354: one renewal
+  with 240 s left, with 60 s left and after the end, none with 360 s or 900 s left, and no request to
+  the model, in about 0.15 s. On macOS `mcp list` did the same, and `auth status` renewed only as the
+  first command in a new folder.
+- Not recorded: an account with plugins, and 2.1.354 on macOS.
+
+**Tests**, on Linux, with no real login: those of the logins, CLI, hosts and tree apps pass at 3b's
+head. An earlier run of the logins and CLI tests, the copy's script among them, was on macOS; its one
+failure there was a fault in a test, since fixed. The whole suite was not run.
+
+## For unit 4
+
+- On the instance, `Link.Heard` is fed by its `Link`'s events. One that restarts alone misses what the
+  other knew. So a host's `Link`, `Heard` and `Carrier` are one group that restarts together
+  (`:one_for_all`), and each host has its own group.
+- A row of `host_logins` never goes away. An account the node no longer has keeps its row, and so does
+  a host taken out of the config. A refused one keeps its prompt open, and nobody can answer it. Unit 4
+  removes the rows of hosts not in the config at a start, and needs a way for a node to say which
+  accounts it has.
+
 ## Findings
 
 ### new-1. A fact of a host has no agent
@@ -64,5 +133,24 @@ line of one went to the other. It now takes only the lines of its two sides.
 
 ### new-4. `mix caf.deps` is red on the base
 
-`caf_real` declares `caf_shell` for its tests, and no test of it names a module of `caf_shell`. 3a
-does not touch that app. The recording of 3b uses `Shell`, which ends the finding.
+`caf_real` declared `caf_shell` for its tests, and no test of it named a module of `caf_shell`. Main
+removes it. The recording of 3b uses `Shell`, so 3b declares it again.
+
+### new-5. A host that lost its copy waits until the next renewal
+
+`lent_logins` says which copy a host has. A host that was set up again has none, and the workstation
+does not know. The node tells `waiting`, but nothing reads that as a reason to send. The unit that
+connects the link should have a `waiting` fact clear that host's hash, so the copy goes again.
+Decided: unit 4 does it, model first, and the same copy goes again at most once per `waiting` fact.
+
+### new-6. A workstation on macOS has nothing to lend
+
+Claude Code keeps the login in the Keychain there, so there is no file to copy. Decided: the
+framework never reads the Keychain. `Lender` logs one line for an account with no file to lend.
+
+### new-7. An old screen can start a wait
+
+`Logins.lost/4` has no time of the failure, only of the look at the screen. A screen that still shows
+"Login expired" long after a new copy came would mark the account `waiting` until the next copy. A
+node's agents should be marked by their `StopFailure` alone, which has its time. Decided: unit 5
+does it.

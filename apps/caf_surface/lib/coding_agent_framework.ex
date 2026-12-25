@@ -2264,6 +2264,7 @@ defmodule CodingAgentFramework do
            host: host,
            db: db,
            run: &auth_status(c, w, &1),
+           lent: c.lent,
            notify: notify,
            tmux: w[:tmux],
            sh: login_sh(w.programs),
@@ -2773,8 +2774,8 @@ defmodule CodingAgentFramework do
             programs: w.programs,
             tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
             notify: notify,
-             caf_run: Runs.wrapper(w.runs),
-             runs: &Runs.Follow.called(pid.(:runs_follow), &1),
+            caf_run: Runs.wrapper(w.runs),
+            runs: &Runs.Follow.called(pid.(:runs_follow), &1),
             name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
           ] ++ place_every(c)}
        end},
@@ -2934,6 +2935,7 @@ defmodule CodingAgentFramework do
          end}
       ] ++
       handover(c, w, notify) ++
+      lender(c, w) ++
       [
         # Next to last, so its restart, a new file's included, restarts only `Reconnects`. It
         # comes after `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the
@@ -2943,6 +2945,43 @@ defmodule CodingAgentFramework do
            {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
          end}
       ] ++ [reconnects(w, host, every)]
+  end
+
+  # F-891: the logins lent to the hosts with a node, and no part when none is.
+  defp lender(c, w) do
+    homes = for {host, %{lend: lend}} <- c.hosts, into: %{}, do: {host, lend}
+    loans = for {host, lend} <- homes, a <- lend.accounts, do: %{host: host, account: a}
+
+    lender = fn pid ->
+      {
+        Logins.Lender,
+        # The check makes a login the service refused a prompt.
+        db: w.db,
+        loans: loans,
+        file: fn account ->
+          with {:ok, dir} <- Accounts.config_dir(w.accounts, account),
+               do: {:ok, Logins.Lent.file(dir)}
+        end,
+        send: &lend(pid.(:hosts), pid.(:reaper), homes, &1, &2),
+        renew: fn account ->
+          answer = renew_login(c, w, account)
+          Logins.recheck(pid.(:logins), account)
+          answer
+        end
+      }
+    end
+
+    if loans == [], do: [], else: [{:lender, lender}]
+  end
+
+  defp lend(hosts, reaper, homes, %{host: host, account: account}, numbered) do
+    %{home: home, accounts: names} = homes[host]
+
+    with {:ok, %{programs: programs}} <- Hosts.reach(hosts, host, :reach, 30_000),
+         {:ok, there} <- Accounts.new(home, names),
+         {:ok, dir} <- Accounts.config_dir(there, account) do
+      Logins.Lent.send(programs, dir, numbered, timeout: 30_000, reaper: reaper)
+    end
   end
 
   # F-720b: last in the tree, after the listener and the feed. A start of `mcp_http` so starts
@@ -3511,6 +3550,20 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # The run of Claude Code that renews an account's login (F-891), on the launch's own environment.
+  # Its stdin is empty, as in the recording that chose it.
+  defp renew_login(c, w, name) do
+    opts = [claude: c.claude, env: c.env, tool_timeout: c.tool_timeout]
+
+    with {:ok, account} <- Accounts.ready(w.accounts, name),
+         {:ok, %{argv: argv, env: env}} <- ClaudeCLI.renew(account, opts),
+         {:ok, %{env: env_program, sh: sh}} <- Programs.take(w.programs, [:env, :sh]) do
+      vars = Enum.map(env, fn {k, v} -> "#{k}=#{v}" end)
+      closed = [sh, "-c", ~S(exec "$@" < /dev/null), "caf-renew"]
+      Shell.run(w.programs.host, env_program, ["-i" | vars] ++ closed ++ argv, timeout: 60_000)
+    end
+  end
+
   # `claude auth login` on an account, with the launch's own environment (F-482): `Logins` runs it
   # in a window of its own. Not `Accounts.ready/2`: an account never prepared may log in too.
   defp auth_login(c, w, name) do
@@ -3573,7 +3626,7 @@ defmodule CodingAgentFramework do
       settings: c.claude_settings,
       by_kind: c.claude_settings_by_kind,
       # F-895: the rows of the keys written into each account's own `settings.json`.
-      live: %{db: Config.path(c, Places.caf_db()), host: c.workstation}
+      live: %{db: home_db(c), host: c.workstation}
     }
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->
@@ -3583,6 +3636,10 @@ defmodule CodingAgentFramework do
       end
     end)
   end
+
+  # The home's own database: a node keeps all it stores in its one file (F-891).
+  defp home_db(%Config{role: :node} = c), do: Config.path(c, Places.node_db())
+  defp home_db(c), do: Config.path(c, Places.caf_db())
 
   # F-696: `unit_git`, with the tool home's git environment, each agent's row, its project's
   # trunk and remote, and F-689's checks for a removal. `Sessions` starts before `MCP`.

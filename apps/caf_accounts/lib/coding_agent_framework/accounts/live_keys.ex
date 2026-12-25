@@ -216,11 +216,15 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     end
   end
 
-  @doc "An account's rows, by key."
+  @doc "An account's rows, by key. A file not made yet, such as at a node's first start, has none."
   @spec read(at) :: {:ok, rows} | {:refused, {:sqlite, term}}
   def read(at) do
-    with {:ok, rows} <- Store.read_only(at.db, @table, [], &select(&1, at)),
-         do: {:ok, Map.new(rows)}
+    if File.exists?(at.db) do
+      with {:ok, rows} <- Store.read_only(at.db, @table, [], &select(&1, at)),
+           do: {:ok, Map.new(rows)}
+    else
+      {:ok, %{}}
+    end
   end
 
   @doc """

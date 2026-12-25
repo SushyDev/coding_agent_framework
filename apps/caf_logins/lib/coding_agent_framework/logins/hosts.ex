@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.Logins.Hosts do
   alias CodingAgentFramework.Store
 
   @columns ~w(host account state method expires_at problem refused_at n)a
-  @states ~w(logged_in logged_out expired lost unknown)
+  @states ~w(logged_in logged_out expired lost waiting unknown)
 
   @doc "The table, which `Logins.Table.open/1` makes beside its own."
   @spec schema() :: String.t()

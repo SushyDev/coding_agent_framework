@@ -19,6 +19,7 @@ defmodule CafLogins.MixProject do
   defp deps do
     [
       {:caf_accounts, in_umbrella: true},
+      {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_tmux, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test}

@@ -38,6 +38,11 @@ defmodule CodingAgentFramework.Logins do
   and URL, and a code on its way, are held in a `Logins.Secret`, which inspect never shows: no
   crash report or `:sys.get_status/1` holds them.
 
+  **A lent login** (`lent:`, F-891, `model/tla/LentLogin.tla`). On a host whose accounts run on
+  copies the instance sends (`CodingAgentFramework.Logins.Lender`), a login that is refused is
+  `waiting`: its copy ended or never came. It has no refusal time and so no prompt, as no person
+  can log in there. Once a newer copy is in the account's folder, it is checked, and the wait ends.
+
   The caller's supervision tree starts one per instance, named, if at all, in the instance's
   own registry (`name:`).
 
@@ -60,7 +65,7 @@ defmodule CodingAgentFramework.Logins do
   use GenServer
 
   alias CodingAgentFramework.{Accounts, Tmux}
-  alias CodingAgentFramework.Logins.{Secret, Status, Table, Window}
+  alias CodingAgentFramework.Logins.{Lent, Secret, Status, Table, Window}
   alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Skip
 
@@ -69,6 +74,10 @@ defmodule CodingAgentFramework.Logins do
   @call 60_000
   @login_max 15 * 60 * 1000
   @tick 1_000
+  # The longest one request of a turn runs on the login it was started with.
+  @just_came 60_000
+  # The shortest time between two checks of a new copy that could not tell.
+  @look_again 60_000
 
   @doc """
   Starts it. Options: `accounts:` (an `Accounts`), `host:` (for the topic), `db:` (its SQLite
@@ -80,7 +89,9 @@ defmodule CodingAgentFramework.Logins do
   shell's path) and `login:` (a function of an account's name answering `{:ok, argv}`, the
   `claude auth login` command with the launch's environment, or a refusal); without them
   `login_start/2` is refused `:no_login`. `login_max:` (ms, default 15 minutes) bounds a
-  login, and `tick:` (ms, default 1 000) is how often a running login's window is read.
+  login, and `tick:` (ms, default 1 000) is how often a running login's window is read, and the
+  folder of a lent login that waits. `lent:` names the accounts whose login here is lent (none by
+  default).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -92,6 +103,7 @@ defmodule CodingAgentFramework.Logins do
   @doc """
   `account`'s login, checked now unless a check younger than `max_age` says it: `:ok` (logged
   in), `{:refused, {:login, :logged_out | :expired | :lost}}` (`:lost`: see `lost/4`),
+  `{:refused, {:login, :waiting}}` (a lent login whose copy ended or never came),
   `{:refused, {:unknown_account, name}}`,
   or `{:unknown, reason}` when the check could not tell. Option `:timeout` (ms).
   """
@@ -287,7 +299,11 @@ defmodule CodingAgentFramework.Logins do
         # The accounts whose start waits on its status check: a second start is refused.
         starting: MapSet.new(),
         # The windows of ended logins whose kill tmux has not confirmed, by session: pane or nil.
-        kills: %{}
+        kills: %{},
+        # The accounts whose login here is a copy the instance lends (F-891).
+        lent: Keyword.get(opts, :lent, []),
+        # When the last check of a new copy began, by account, until one says logged in.
+        looked: %{}
       }
 
       # The windows a run before this one left (its stored rows): each is killed by its own pane
@@ -348,7 +364,7 @@ defmodule CodingAgentFramework.Logins do
     if account in s.accounts.names do
       now = s.clock.()
       mark(s, account, reason, session, %{"at" => now}, now)
-      {:reply, :ok, s}
+      {:reply, :ok, ticking(s)}
     else
       {:reply, {:refused, {:unknown_account, account}}, s}
     end
@@ -362,12 +378,12 @@ defmodule CodingAgentFramework.Logins do
       account not in s.accounts.names ->
         {:reply, {:refused, {:unknown_account, account}}, s}
 
-      stale?(row, at) ->
+      stale?(row, at) or just_came?(s, account, at) ->
         {:reply, {:ok, :stale}, s}
 
       true ->
         mark(s, account, why, session, %{"id" => id, "at" => at}, s.clock.())
-        {:reply, {:ok, :marked}, s}
+        {:reply, {:ok, :marked}, ticking(s)}
     end
   end
 
@@ -448,7 +464,8 @@ defmodule CodingAgentFramework.Logins do
     s =
       Skip.tick(__MODULE__, %{s | ticking: false}, fn s ->
         s = kill_pending(s)
-        Enum.reduce(running(s), s, fn l, s -> if l.checking, do: s, else: read_login(s, l) end)
+        s = Enum.reduce(running(s), s, &if(&1.checking, do: &2, else: read_login(&2, &1)))
+        Enum.reduce(waiting(s), s, &look_for_copy/2)
       end)
 
     {:noreply, ticking(s)}
@@ -496,6 +513,9 @@ defmodule CodingAgentFramework.Logins do
     s
   end
 
+  defp checked(s, account, :ok, :came), do: %{s | looked: Map.delete(s.looked, account)}
+  defp checked(s, _account, _outcome, :came), do: s
+
   defp checked(s, _account, outcome, {:settle, id}) do
     case s.logins[id] do
       %{state: :running} = login when outcome == :ok -> ended(s, login, :done, nil)
@@ -515,6 +535,8 @@ defmodule CodingAgentFramework.Logins do
     GenServer.reply(from, {:unknown, :store_busy})
     %{s | starting: MapSet.delete(s.starting, account)}
   end
+
+  defp unchecked(s, _account, :came), do: s
 
   defp unchecked(s, _account, {:settle, id}) do
     case s.logins[id] do
@@ -603,7 +625,7 @@ defmodule CodingAgentFramework.Logins do
   defp running(s, account), do: for(%{account: ^account} = l <- running(s), do: l)
 
   defp ticking(%{ticking: false} = s) do
-    if running(s) != [] or s.kills != %{} do
+    if running(s) != [] or s.kills != %{} or waiting(s) != [] do
       Process.send_after(self(), :tick, s.tick)
       %{s | ticking: true}
     else
@@ -612,6 +634,45 @@ defmodule CodingAgentFramework.Logins do
   end
 
   defp ticking(s), do: s
+
+  # The lent logins here whose copy ended, or never came (`LentLogin.tla`'s Refused).
+  defp waiting(%{lent: []}), do: []
+
+  defp waiting(s) do
+    rows = Table.rows(s.db)
+    for a <- s.lent, match?(%{state: "waiting"}, rows[a]), do: rows[a]
+  end
+
+  # A copy that came since the wait began, or since its last check, is checked once (GoesOn). A
+  # file's time is in whole seconds. A check that could not tell leaves the copy as new, so the next
+  # one waits its time.
+  defp look_for_copy(%{account: account, checked_at: at}, s) do
+    checking? = Enum.any?(s.checks, fn {_ref, {a, _, why}} -> a == account and why == :came end)
+    came = came_at(s, account)
+    now = s.clock.()
+    due? = now >= Map.get(s.looked, account, now - @look_again) + @look_again
+
+    if came && came + 999 >= at && due? && not checking?,
+      do: checking(%{s | looked: Map.put(s.looked, account, now)}, account, :came),
+      else: s
+  end
+
+  # When the file of `account`'s copy was written, or nil. Its content is not read.
+  defp came_at(s, account) do
+    with {:ok, dir} <- Accounts.config_dir(s.accounts, account),
+         {:ok, %{mtime: seconds}} <- File.stat(Lent.file(dir), time: :posix) do
+      seconds * 1_000
+    else
+      _ -> nil
+    end
+  end
+
+  # A turn that failed soon after a copy came may have asked with the one before it. So the new
+  # one is not taken for ended: the next failure says that.
+  defp just_came?(s, account, failed_at) do
+    came = if account in s.lent, do: came_at(s, account)
+    came != nil and came + @just_came >= failed_at
+  end
 
   # One read of a running login (`Login.tla`): expired past its bound, else its window read, and
   # once the program ended (its marker shows, or its window is gone) the status check decides.
@@ -735,7 +796,8 @@ defmodule CodingAgentFramework.Logins do
   end
 
   # A login a screen found lost is kept whatever its age, until a check asked again (`recheck/3`).
-  defp fresh?(%{state: "lost"}, _now, _max_age), do: true
+  # So is one that waits for its next copy: `look_for_copy/2` checks that copy.
+  defp fresh?(%{state: state}, _now, _max_age) when state in ["lost", "waiting"], do: true
 
   defp fresh?(%{state: state, checked_at: at}, now, max_age) when state != "unknown",
     do: now - at < max_age
@@ -772,7 +834,11 @@ defmodule CodingAgentFramework.Logins do
           %{state: "unknown", problem: inspect(reason)}
       end
 
-    fields = Map.put(fields, :checked_at, now)
+    # A check that could not tell ends no wait, and the copy it was for is checked again.
+    fields =
+      if fields.state == "unknown" and match?(%{state: "waiting"}, row),
+        do: %{state: "waiting", problem: fields.problem, checked_at: row.checked_at},
+        else: fields |> Map.put(:checked_at, now) |> lent(s, account)
 
     # A refused login found again (`Login.tla`'s Cleared): each failure written up to the check's
     # start is stale from now on, and no session has failed under a mark.
@@ -789,11 +855,21 @@ defmodule CodingAgentFramework.Logins do
     outcome(Map.merge(row || %{}, fields))
   end
 
+  # A lent login is never lost here: its copy ended, and the next one comes from the instance. So
+  # it has no refusal, and no prompt.
+  defp lent(%{state: state} = fields, s, account) do
+    if state in ~w(logged_out expired lost) and account in s.lent,
+      do: Map.merge(fields, %{state: "waiting", refused_at: nil}),
+      else: fields
+  end
+
   # The first refusal since the account was last logged in opens the prompt; later ones keep it.
   defp refused_at(%{refused_at: at}, _now) when is_integer(at), do: at
   defp refused_at(_row, now), do: now
 
   defp outcome(%{state: "logged_in"}), do: :ok
+
+  defp outcome(%{state: "waiting"}), do: {:refused, {:login, :waiting}}
 
   defp outcome(%{state: state}) when state in ["logged_out", "expired", "lost"],
     do: {:refused, {:login, String.to_existing_atom(state)}}
@@ -820,11 +896,13 @@ defmodule CodingAgentFramework.Logins do
         do: Map.put(was, session, failure),
         else: was
 
+    marked = match?(%{state: state} when state in ["lost", "waiting"], row)
+
     cond do
-      match?(%{state: "lost"}, row) and failed == was ->
+      marked and failed == was ->
         :ok
 
-      match?(%{state: "lost"}, row) ->
+      marked ->
         # The upsert's row must hold the NOT NULL columns, so it repeats the row's own.
         fields = %{state: row.state, checked_at: row.checked_at, failed: Store.text(failed)}
         Table.put(s.db, account, fields)
@@ -833,7 +911,9 @@ defmodule CodingAgentFramework.Logins do
         fields = %{state: "lost", problem: Atom.to_string(reason), checked_at: now}
 
         fields =
-          Map.merge(fields, %{refused_at: refused_at(row, now), failed: Store.text(failed)})
+          fields
+          |> Map.merge(%{refused_at: refused_at(row, now), failed: Store.text(failed)})
+          |> lent(s, account)
 
         id = Table.put(s.db, account, fields)
         s.notify.(%{topic: "logins:#{s.host}", ids: [id]})

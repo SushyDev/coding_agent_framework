@@ -5,7 +5,8 @@ defmodule CodingAgentFramework.NodeTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Link, LinkPair, Logins, Prompts, Tmux}
+  alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
+  alias CodingAgentFramework.{Accounts.LiveKeys, Prompts, Tmux}
 
   # The order an instance started its parts in before the tree was split in two lists.
   @before_split ~w(home_keeper home
@@ -57,15 +58,19 @@ defmodule CodingAgentFramework.NodeTest do
     c
   end
 
-  defp instance_config(dir, home) do
+  defp instance_config(dir, home, more \\ []) do
     own = [instance: name("ws"), claude: HeadlessStandIn.write!(dir, :on_message), interval: 200]
     own = own ++ [ports: %{intake: free_port(), mcp: free_port()}, pressure: calm_pressure(dir)]
-    {:ok, c} = Config.new(fields(dir, home) ++ own)
+    {:ok, c} = Config.new(fields(dir, home) ++ own ++ more)
     File.mkdir_p!(home)
     {:ok, server} = CodingAgentFramework.server(c)
     on_exit(fn -> Tmux.kill_server(server) end)
     c
   end
+
+  # The keys a node's config is made of here.
+  defp kept,
+    do: ~w(role commit home instance workstation programs env user accounts claude ports)a
 
   defp start(c), do: start_supervised!({CodingAgentFramework, c})
   defp stop(c), do: stop_supervised!({CodingAgentFramework, c.instance})
@@ -92,8 +97,70 @@ defmodule CodingAgentFramework.NodeTest do
 
   defp refute_file(c, name), do: refute(File.exists?(Path.join(c.home, name)))
 
+  # F-895: its prepare runs before any part, so before `node.db` is made.
+  test "a node writes the live keys into its account and keeps their rows in its one file", ctx do
+    fields = Map.take(Map.from_struct(node_config(ctx.dir, "mac")), kept())
+    {:ok, c} = Config.new(Map.put(fields, :claude_settings, %{"idleCompaction" => false}))
+    at = %{db: Path.join(c.home, "node.db"), host: "mac", account: "work"}
+
+    for _ <- 1..2 do
+      start(c)
+      assert {:ok, %{"idleCompaction" => %{state: :written, rev: 1}}} = LiveKeys.read(at)
+      refute_file(c, "caf.db")
+      stop(c)
+    end
+
+    settings = Path.join(c.home, "accounts/work/claude/settings.json")
+    assert %{"idleCompaction" => false} = settings |> File.read!() |> JSON.decode!()
+  end
+
   test "an instance's parts start in the order they did before the split", ctx do
     assert order(start(instance_config(ctx.dir, Path.join(ctx.dir, "ws")))) == @before_split
+  end
+
+  defp lending(lend, node \\ true) do
+    host = Host.ssh("mac", "/nonexistent/ssh", "caf@mac", program!(:kill))
+    %{"mac" => %{host: host, dir: "/var/lib/caf/fw", pool: true, node: node, lend: lend}}
+  end
+
+  test "an instance that lends a login has one part more, and is refused a loan of none", ctx do
+    lend = %{home: "/var/lib/caf/node", accounts: ["work"]}
+    pool = %{revision: "abc"}
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), hosts: lending(lend), pool: pool)
+    # A node's host is a pool host, which has a beat.
+    assert Enum.sort(order(start(c)) -- @before_split) == [:lender, {:beat, "mac"}]
+
+    fields = Map.from_struct(c)
+
+    for bad <- [
+          lending(%{lend | accounts: ["other"]}),
+          lending(%{lend | accounts: []}),
+          lending(%{lend | home: "node"}),
+          lending(lend, false)
+        ] do
+      assert Config.new(%{fields | hosts: bad}) == {:refused, {:bad, :hosts, {"mac", :lend}}}
+    end
+
+    assert Config.new(%{fields | lent: ["work"]}) == {:refused, {:bad, :lent}}
+  end
+
+  test "a node whose login is lent waits for it, and tells so with no prompt", ctx do
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    instance = CodingAgentFramework.parts(start(ws))
+
+    {:ok, c} =
+      Config.new(
+        %{Map.from_struct(node_config(ctx.dir, "mac")) | lent: ["work"]}
+        |> Map.take(kept() ++ [:lent])
+      )
+
+    pair = pair(ctx.dir, "mac", ws, c)
+    assert Logins.check(pair.parts.logins, "work") == {:refused, {:login, :waiting}}
+    told(pair, instance)
+    assert {:ok, []} = Prompts.read(instance.prompts, kind: "login")
+
+    assert Config.new(%{Map.take(Map.from_struct(c), kept() ++ [:lent]) | lent: ["x"]}) ==
+             {:refused, {:bad, :lent}}
   end
 
   # The account is logged out on two hosts, each a node with its own home, and on neither does it
@@ -122,9 +189,9 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # A node, and the instance's end of its link on the instance's own file.
-  defp pair(dir, host, ws) do
+  defp pair(dir, host, ws, c \\ nil) do
     me = self()
-    parts = CodingAgentFramework.parts(start(node_config(dir, host)))
+    parts = CodingAgentFramework.parts(start(c || node_config(dir, host)))
 
     opts = [
       path: Path.join(ws.home, "caf.db"),
@@ -215,10 +282,6 @@ defmodule CodingAgentFramework.NodeTest do
   describe "a node's config" do
     setup ctx do
       %{fields: Map.from_struct(node_config(ctx.dir, "mac")) |> Map.take(kept())}
-    end
-
-    defp kept do
-      ~w(role commit home instance workstation programs env user accounts claude ports)a
     end
 
     test "needs what a node reads", ctx do

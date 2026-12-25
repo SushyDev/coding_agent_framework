@@ -67,7 +67,11 @@ defmodule CodingAgentFramework.Config do
         {:refused, {:bad, :hosts, {:not_a_host, "mac"}}}
 
     An entry with `node: true`, a pool host's, is a host whose agents a node of its own is to run
-    (F-891). On any other host it is `{:bad, :hosts, {name, :node}}`.
+    (F-891). On any other host it is `{:bad, :hosts, {name, :node}}`. `lend: %{home: dir,
+    accounts: names}` on such an entry sends the node whose `home` is `dir` there a copy of each
+    named account's login, without the token that renews it (`Logins.Lender`). A `lend` out of
+    shape, on another host, or with an account not in `accounts` is `{:bad, :hosts, {name,
+    :lend}}`.
 
     An entry with `pool: true` is a pool host (F-368): one `Hosts.Beat` reads its room, its
     pressure and its flake revision on the `pool`'s interval, into its row of `host_beats`.
@@ -596,6 +600,9 @@ defmodule CodingAgentFramework.Config do
 
   - `commit`: the app's build, as text, which the two ends of a link compare (`Link`). A node
     needs it. An instance may give it, and reads it nowhere yet.
+  - `lent`: a node's accounts whose login there is a copy its instance sends (F-891), none by
+    default. Such a login waits when its copy ended, and is never a `login` prompt. A name not in
+    `accounts`, or the key on an instance, is `{:bad, :lent}`.
   - `agents`: `false` for a tree that runs no agent (F-195): it starts only the parts a lease
     needs, `agentless/0`'s, the reaper, the instance's `Registry`, `Cues`, `Acts`, the
     `Scheduler`, the `Tracker`, `Copies` and `Jobs`, and none that runs or reads an agent: no
@@ -719,6 +726,7 @@ defmodule CodingAgentFramework.Config do
   @node_keys [
     :role,
     :commit,
+    :lent,
     :home,
     :instance,
     :workstation,
@@ -810,6 +818,7 @@ defmodule CodingAgentFramework.Config do
     agents: true,
     role: :instance,
     commit: nil,
+    lent: [],
     restart_wait: 5_000,
     sync_bound: %{usual: Runs.sync_timeout(), first: Runs.first_sync_timeout()},
     run_timeout_bound: Runs.max_timeout(),
@@ -906,6 +915,9 @@ defmodule CodingAgentFramework.Config do
       not commit?(fields, node?) ->
         {:refused, {:bad, :commit}}
 
+      not lent?(Map.get(fields, :lent, []), fields, node?) ->
+        {:refused, {:bad, :lent}}
+
       agents? and not ports?(fields.ports, node?) ->
         {:refused, {:bad, :ports}}
 
@@ -982,6 +994,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_hosts(Map.get(fields, :hosts, %{}), Map.get(fields, :workstation, "ws"))) != nil ->
         {:refused, {:bad, :hosts, bad}}
+
+      (bad = bad_lend(fields)) != nil ->
+        {:refused, {:bad, :hosts, {bad, :lend}}}
 
       (bad = bad_pool(fields)) != nil ->
         {:refused, {:bad, :pool, bad}}
@@ -1672,6 +1687,25 @@ defmodule CodingAgentFramework.Config do
   defp bad_node(name, decl) do
     module? = Map.get(decl, :pool) == true and Host.caf?(decl.host)
     if decl.node != false and not (decl.node == true and module?), do: {name, :node}
+  end
+
+  # F-891: only a node reads whose login is lent to it.
+  defp lent?([], _fields, _node?), do: true
+  defp lent?(lent, fields, node?), do: node? and names?(lent, fields.accounts)
+
+  defp names?(some, all), do: is_list(some) and is_list(all) and some -- all == []
+
+  # F-891: a login is lent to a host with a node, whose home says where the copy goes.
+  defp bad_lend(fields) do
+    accounts = Map.get(fields, :accounts, [])
+
+    Enum.find_value(Map.get(fields, :hosts, %{}), fn
+      {name, %{lend: %{home: "/" <> _, accounts: [_ | _] = lent}, node: true}} ->
+        if not names?(lent, accounts), do: name
+
+      {name, decl} ->
+        if is_map_key(decl, :lend), do: name
+    end)
   end
 
   # F-667: a host's copy bounds, as `Hosts.copies/1` checks them.
