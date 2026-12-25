@@ -19,6 +19,7 @@ defmodule CodingAgentFramework.Prompts do
   | `remedy` | `Watch`'s symptom state the healer left to a person (F-182) | the row is `asked` |
   | `remedy` | the same row answered `act` (F-196), shown `answering` | no row in `Acts` of that act has ended, and its state did not pass before its act (F-203) |
   | `login` | `Logins`' row of an account whose login a check refused (F-181) | no check found it logged in since |
+  | `login` | another host's login, as its node told it (F-891, `Logins.Hosts`) | the node told no login there since |
   | `limit` | `Sessions`' agent row at a usage limit the healer left to a person (F-186) | its step is `prompt` |
   | `unreadable` | `Sessions`' running row whose screen still read unrecognized after a typed write's one redraw (F-503c, `Sessions.unreadable/3`) | the row's `unreadable` field is this start's |
   | `limit` | the `Sessions` rows of an account's mains whose move to another account is asked, one prompt per account and limit (F-416c) | a row of its `pool` is at step `prompt` |
@@ -36,7 +37,8 @@ defmodule CodingAgentFramework.Prompts do
   is its own prompt, F-206),
   `"ask:<mailbox id>"`, `"remedy:<symptom id>"`, `"login:<account>:<refused_at>"` (`refused_at`
   the wall-clock ms of the check that refused it, so an account refused again after a login
-  is a new prompt, F-205), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
+  is a new prompt, F-205), `"login:<host>:<account>:<refused_at>"` (another host's, F-891: the
+  workstation's own keeps the form without a host), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
   `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`
   and `"unreadable:<agent>:<at>"`, `at` the wall-clock ms it opened);
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
@@ -505,7 +507,9 @@ defmodule CodingAgentFramework.Prompts do
   - `login`: `"check"`, once a person logged the account in (`bin/caf-login`): its login is
     checked again now (`Logins.recheck/3`), and the prompt closes when it is logged in. Its
     id, `login:<account>:<refused_at>`, names the refusal: an account refused again after a
-    login is a new prompt with a new id, and the old id answers `{:refused, :settled}`;
+    login is a new prompt with a new id, and the old id answers `{:refused, :settled}`.
+    Another host's login is refused `{:on_host, host}` (F-891): the instance cannot run that
+    host's check, and the prompt closes when the host tells the account logged in;
   - a start's `limit` (`limit:start:…`): `"wait"` (its default: the row waits for its reset,
     and the prompt leaves) or `"leave"` (the row refused `left`, its parent told),
     `Delegates.answer_wait/4` or `Mains.answer_wait/4`;
@@ -2035,10 +2039,14 @@ defmodule CodingAgentFramework.Prompts do
 
   defp logins(%{ldb: nil}), do: []
 
+  # The workstation's own, then each other host's (F-891): one login of one host is one prompt.
   defp logins(s) do
-    for row <- Logins.Table.refused(s.ldb) do
+    own = for r <- Logins.Table.refused(s.ldb), do: {"login:#{r.account}", r}
+    told = for r <- Logins.Hosts.refused(s.ldb), do: {"login:#{r.host}:#{r.account}", r}
+
+    for {key, row} <- own ++ told do
       fields = %{
-        id: "login:#{row.account}:#{row.refused_at}",
+        id: "#{key}:#{row.refused_at}",
         kind: "login",
         status: "open",
         subagent: nil,
@@ -2050,6 +2058,13 @@ defmodule CodingAgentFramework.Prompts do
 
       Map.merge(of(nil), fields)
     end
+  end
+
+  defp login_text(%{host: host} = row) do
+    why = if row.state == "lost", do: "lost in a session: #{row.problem}", else: row.state
+
+    "account #{row.account} is not logged in on host #{host} (#{why}): log it in on that host; " <>
+      "this closes once the host reads it logged in"
   end
 
   # A plan on hold draws "Login expired" too (F-545's new-5), so a lost login may be a lapse.
@@ -2195,6 +2210,9 @@ defmodule CodingAgentFramework.Prompts do
 
       ["login", account, _refused_at] when s.ldb != nil ->
         settled_if(Map.has_key?(Logins.Table.rows(s.ldb), account))
+
+      ["login", host, account, _refused_at] when s.ldb != nil ->
+        settled_if(Map.has_key?(Logins.Hosts.rows(s.ldb), {host, account}))
 
       _ ->
         {:refused, :no_prompt}
@@ -2351,12 +2369,13 @@ defmodule CodingAgentFramework.Prompts do
 
   # A check that finds it logged in closes the prompt; one still refused leaves it open.
   defp hand(owners, %{kind: "login", id: id}, :check, _who) do
-    # An account's name has no `:`; the id's last part is the refusal's time.
-    ["login", account, _refused_at] = String.split(id, ":")
+    # Neither a host's name nor an account's has a `:`; the last part is the refusal's time.
+    case String.split(id, ":") do
+      ["login", account, _refused_at] ->
+        with :ok <- Logins.recheck(owners.logins, account), do: {:ok, :logged_in}
 
-    case Logins.recheck(owners.logins, account) do
-      :ok -> {:ok, :logged_in}
-      other -> other
+      ["login", host, _account, _refused_at] ->
+        {:refused, {:on_host, host}}
     end
   end
 

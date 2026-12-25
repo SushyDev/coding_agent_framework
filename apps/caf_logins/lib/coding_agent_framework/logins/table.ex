@@ -17,12 +17,16 @@ defmodule CodingAgentFramework.Logins.Table do
   `login_windows`: one row per window of a login from the panel that tmux has not answered
   gone (F-482): its `session` and its `pane` id, nil until tmux answered the start.
 
+  These are the logins of the host this runs on. Those of the other hosts are `host_logins`, a
+  table with its own one writer (`CodingAgentFramework.Logins.Hosts`).
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "logins.db")
       iex> {:ok, db} = CodingAgentFramework.Logins.Table.open(path)
       iex> CodingAgentFramework.Logins.Table.refused(db)
       []
   """
 
+  alias CodingAgentFramework.Logins.Hosts
   alias CodingAgentFramework.Store
 
   @schema """
@@ -36,9 +40,9 @@ defmodule CodingAgentFramework.Logins.Table do
 
   @type db :: Store.db()
 
-  @doc "Opens (and creates) the file at `path` with its tables."
+  @doc "Opens (and creates) the file at `path` with its tables, `host_logins` among them."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema, added: [logins: @added])
+  def open(path), do: Store.open(path, @schema <> Hosts.schema(), added: [logins: @added])
 
   @doc "Every row, by account."
   @spec rows(db) :: %{String.t() => map}
