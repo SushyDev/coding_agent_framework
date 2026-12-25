@@ -48,7 +48,9 @@ defmodule CodingAgentFramework.ScriptedApi do
   prompt's `<summary>` example, in its order, whatever the scenario. Its log entry's scenario
   is `"compact"` and its `titles` are those headings, so a test sees what the prompt asked for.
   `compact:` scripts those answers instead (F-884): a list of steps, one per compaction request
-  in the order they come, where `:summary` is that summary. A request past its end gets it too.
+  in the order they come, where `:summary` is that summary. A request past its end gets it too,
+  unless the last step is `{:always, step}`, which answers every request from there on. A
+  compaction fails only so: after one 400 the CLI asks for the summary again.
 
   Every answer carries the `anthropic-ratelimit-unified-*` headers the CLI reads for its limits
   and its status line. Their names and values are F-506's measured set (`docs/cli-screens.md`,
@@ -232,7 +234,7 @@ defmodule CodingAgentFramework.ScriptedApi do
 
         titles ->
           served = Enum.count(s.log, &(&1.scenario == "compact"))
-          step = Enum.at(s.compact, served, :summary)
+          step = compact_step(s.compact, served)
           {step(step, titles, script, now), %{scenario: "compact", titles: titles}}
       end
 
@@ -247,6 +249,11 @@ defmodule CodingAgentFramework.ScriptedApi do
 
     {:reply, answer, %{s | log: [entry | s.log]}}
   end
+
+  defp compact_step([{:always, step} | _], _served), do: step
+  defp compact_step([], _served), do: :summary
+  defp compact_step([step | _], 0), do: step
+  defp compact_step([_ | steps], served), do: compact_step(steps, served - 1)
 
   defp status({:hold, _ms, answer}), do: status(answer)
   defp status(answer), do: elem(answer, 0)

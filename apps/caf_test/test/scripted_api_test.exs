@@ -53,6 +53,12 @@ defmodule CodingAgentFramework.ScriptedApiTest do
     assert ctx |> ask(@asks) |> until("message_stop") =~ "Scripted 1."
   end
 
+  test "an `:always` step answers every compaction request from there on" do
+    ctx = start!(script: %{}, compact: [:summary, {:always, {:error, 400}}])
+    assert ctx |> ask(@asks) |> until("message_stop") =~ "Scripted 1."
+    for _ <- 1..3, do: assert(ctx |> ask(@asks) |> until("scripted bad request") =~ " 400")
+  end
+
   test "a usage step reports its input tokens" do
     ctx = start!(script: %{"full" => [{:usage, 290_000, {:text, "Full."}}]})
     assert ctx |> ask("go full") |> until("message_stop") =~ ~s("input_tokens":290000)

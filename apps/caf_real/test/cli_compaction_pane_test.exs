@@ -2,8 +2,9 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
   # What an interactive Claude Code draws, posts to its hooks and writes around a compaction
   # (F-884): typed with and without instructions, automatic, failed, interrupted with Escape,
   # blocked by a hook, retried, cut by the process's death, and a subagent's. It records the
-  # screens (`docs/cli-screens.md` S-75 was never captured), the framework's own readings of them,
-  # the session file, the row and the transcript's lines, and checks only that each case came.
+  # screens (`docs/cli-screens.md` S-75), the framework's own readings of them, the session file,
+  # the row and the transcript's lines, and checks only that each case came. Each way to end has a
+  # session of its own, so a case that goes otherwise than planned spoils no other.
   # Tagged `cli: :record`, so `mix test.cli` leaves it out; run it with
   #
   #     CAF_CLI_RECORDS=<dir> mix test --only cli:record apps/caf_real/test/cli_compaction_pane_test.exs
@@ -21,98 +22,118 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
   @compacting "Compacting conversation"
 
   test "records a typed compaction, with and without instructions" do
-    ctx = start!("typed", [{:hold, @hold, :summary}, {:hold, @hold, :summary}])
-
-    for {text, what} <- [{"/compact", "plain"}, {"/compact Keep the names.", "instructions"}] do
+    record!("typed", [{:hold, @hold, :summary}, {:hold, @hold, :summary}], fn ctx ->
       turn!(ctx, "go work", "Noted.")
-      type!(ctx, ctx.main, text)
-      held(ctx, what)
+      type!(ctx, ctx.main, "/compact")
+      held(ctx, "plain")
+      # The spinner once its clock shows tens of seconds: what `since` is worked out from.
+      shown(ctx, "plain-later", ~r/#{@compacting}… \(\d\ds/u, 30_000)
       ScriptedApi.release(ctx.api)
-      gone(ctx, what)
-    end
+      gone(ctx, "plain")
 
-    finish(ctx)
+      turn!(ctx, "go work", "Noted.")
+      type!(ctx, ctx.main, "/compact Keep the names.")
+      held(ctx, "instructions")
+      ScriptedApi.release(ctx.api)
+      gone(ctx, "instructions")
+    end)
   end
 
-  test "records an automatic compaction, and one that fails" do
-    ctx = start!("auto", [{:hold, @hold, :summary}, {:hold, @hold, {:error, 400}}])
-
-    for what <- ["done", "failed"] do
+  test "records an automatic compaction" do
+    record!("auto", [{:hold, @hold, :summary}], fn ctx ->
       turn!(ctx, "go full", "Full.")
       type!(ctx, ctx.main, "go after")
-      held(ctx, what)
+      held(ctx, "auto")
       ScriptedApi.release(ctx.api)
-      gone(ctx, what)
-    end
-
-    finish(ctx)
+      gone(ctx, "auto")
+    end)
   end
 
-  test "records a compaction that fails, one Escape interrupts and one a hook blocks" do
-    ctx = start!("ends", [{:hold, @hold, {:error, 400}}, {:hold, @hold, :summary}])
-    turn!(ctx, "go work", "Noted.")
-    type!(ctx, ctx.main, "/compact")
-    held(ctx, "failed")
-    ScriptedApi.release(ctx.api)
-    gone(ctx, "failed")
+  test "records an automatic compaction that fails" do
+    record!("auto-failed", failing(), fn ctx ->
+      turn!(ctx, "go full", "Full.")
+      type!(ctx, ctx.main, "go after")
+      held(ctx, "auto-failed")
+      ScriptedApi.release(ctx.api)
+      gone(ctx, "auto-failed")
+    end)
+  end
 
-    turn!(ctx, "go work", "Noted.")
-    type!(ctx, ctx.main, "/compact")
-    held(ctx, "escape")
-    press(ctx, "Escape")
-    gone(ctx, "escape")
-    ScriptedApi.release(ctx.api)
+  test "records a typed compaction that fails" do
+    record!("failed", failing(), fn ctx ->
+      turn!(ctx, "go work", "Noted.")
+      type!(ctx, ctx.main, "/compact")
+      held(ctx, "failed")
+      ScriptedApi.release(ctx.api)
+      gone(ctx, "failed")
+    end)
+  end
 
-    turn!(ctx, "go work", "Noted.")
-    type!(ctx, ctx.main, "/compact BLOCKME")
-    shown(ctx, "blocked", "locked by", 60_000)
-    finish(ctx)
+  test "records a compaction Escape interrupts" do
+    record!("escape", [{:hold, @hold, :summary}], fn ctx ->
+      turn!(ctx, "go work", "Noted.")
+      type!(ctx, ctx.main, "/compact")
+      held(ctx, "escape")
+      press(ctx, "Escape")
+      gone(ctx, "escape")
+    end)
+  end
+
+  test "records a compaction a hook blocks" do
+    record!("blocked", [], fn ctx ->
+      turn!(ctx, "go work", "Noted.")
+      type!(ctx, ctx.main, "/compact BLOCKME")
+      shown(ctx, "blocked", "locked by", 60_000)
+    end)
   end
 
   test "records a compaction whose request is retried" do
-    ctx = start!("retried", [{:error, 529}, {:error, 529}, {:hold, @hold, :summary}])
-    turn!(ctx, "go work", "Noted.")
-    type!(ctx, ctx.main, "/compact")
-    shown(ctx, "retrying", "etrying in", 60_000)
-    held(ctx, "after-retries", 3)
-    ScriptedApi.release(ctx.api)
-    gone(ctx, "after-retries")
-    finish(ctx)
+    record!("retried", [{:error, 529}, {:error, 529}, {:hold, @hold, :summary}], fn ctx ->
+      turn!(ctx, "go work", "Noted.")
+      type!(ctx, ctx.main, "/compact")
+      shown(ctx, "retrying", "etrying in", 60_000)
+      held(ctx, "after-retries", 3)
+      ScriptedApi.release(ctx.api)
+      gone(ctx, "after-retries")
+    end)
   end
 
   test "records a compaction the process's death cuts" do
-    ctx = start!("killed", [{:hold, @hold, :summary}])
-    turn!(ctx, "go work", "Noted.")
-    type!(ctx, ctx.main, "/compact")
-    held(ctx, "before")
-    pid = row(ctx, ctx.main).pid
-    {_, 0} = System.cmd(TestHost.program!(:kill), ["-KILL", "#{pid}"])
-    Timeline.add(ctx.timeline, :note, "killed", pid)
+    record!("killed", [{:hold, @hold, :summary}], fn ctx ->
+      turn!(ctx, "go work", "Noted.")
+      type!(ctx, ctx.main, "/compact")
+      held(ctx, "before")
+      pid = row(ctx, ctx.main).pid
+      {_, 0} = System.cmd(TestHost.program!(:kill), ["-KILL", "#{pid}"])
+      Timeline.add(ctx.timeline, :note, "killed", pid)
 
-    ended =
-      TestHost.await_or_timeout(
-        fn ->
-          case row(ctx, ctx.main) do
-            %{status: "running"} -> {:not_yet, nil}
-            row -> {:ok, Map.take(row, [:status, :reason])}
-          end
-        end,
-        60_000
-      )
+      ended =
+        TestHost.await_or_timeout(
+          fn ->
+            case row(ctx, ctx.main) do
+              %{status: "running"} -> {:not_yet, nil}
+              row -> {:ok, Map.take(row, [:status, :reason])}
+            end
+          end,
+          60_000
+        )
 
-    Timeline.add(ctx.timeline, :note, "the row after the kill", ended)
-    note(ctx, "killed")
-    finish(ctx)
+      Timeline.add(ctx.timeline, :note, "the row after the kill", ended)
+      note(ctx, "killed")
+    end)
   end
 
   test "records a subagent's compaction: what the main session's pane and hooks say" do
-    ctx = start!("subagent", [{:hold, @hold, :summary}])
-    type!(ctx, ctx.main, "go agent")
-    held(ctx, "running")
-    ScriptedApi.release(ctx.api)
-    shown(ctx, "ended", "Main done.", 120_000)
-    finish(ctx)
+    record!("subagent", [{:hold, @hold, :summary}], fn ctx ->
+      type!(ctx, ctx.main, "go agent")
+      held(ctx, "running")
+      ScriptedApi.release(ctx.api)
+      shown(ctx, "ended", "Main done.", 120_000)
+    end)
   end
+
+  # The first request is held, so the spinner is seen; every later one fails at once.
+  defp failing, do: [{:hold, @hold, {:error, 400}}, {:always, {:error, 400}}]
 
   defp script do
     agent = %{description: "Read a file", prompt: "go sub", subagent_type: "general-purpose"}
@@ -124,12 +145,25 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       "full" => [{:usage, @full, {:text, "Full."}}],
       "after" => [{:text, "After."}],
       "agent" => [{:tool, "Agent", agent}, {:text, "Main done."}],
-      "sub" => [{:usage, @full, read}, {:text, "Sub done."}]
+      # Two rounds before the full one: Claude Code compacts no conversation of one round.
+      "sub" => [read, read, {:usage, @full, read}, {:text, "Sub done."}]
     }
   end
 
+  # Runs `fun` on a session of its own, and prints the timeline however it ends.
+  defp record!(name, compact, fun) do
+    ctx = start!(name, compact)
+
+    try do
+      fun.(ctx)
+    after
+      finish(ctx)
+    end
+  end
+
   # The example app's tree with a main session at an ended turn, its account's hooks posting to
-  # the test beside the framework's own.
+  # the test beside the framework's own. Auto mode's check of a tool runs on a server the
+  # stand-in is not, so a hook allows the tools the script calls.
   defp start!(name, compact) do
     env = [{"CLAUDE_CODE_MAX_RETRIES", "3"}]
     ctx = start_cli_tree!("compaction-" <> name, script(), compact: compact, env: env)
@@ -137,15 +171,18 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
     ctx = Map.put(ctx, :timeline, timeline)
 
     allow = ~s|{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}|
-    pre = [%{matcher: "Bash", hooks: [%{type: "command", command: "printf '%s' '#{allow}'"}]}]
+
+    pre = [
+      %{matcher: "Bash|Agent", hooks: [%{type: "command", command: "printf '%s' '#{allow}'"}]}
+    ]
+
     hooks = Map.put(Timeline.hooks(Timeline.listen!(timeline), "BLOCKME"), "PreToolUse", pre)
     own = Path.join(config_dir(ctx, "one"), "settings.json")
     settings = if File.exists?(own), do: JSON.decode!(File.read!(own)), else: %{}
     File.write!(own, JSON.encode!(Map.put(settings, "hooks", hooks)))
 
-    op(ctx, :start_main, [ctx.project, ctx.main, "go ready", "sonnet"])
-    answer_trust(ctx, ctx.main)
-    await_screen!(ctx, ctx.main, "Ready.", 180_000)
+    # It waits for the checkout first: a start is refused while the project is still cloned.
+    start_main!(ctx, "go ready", "sonnet", "Ready.")
     ctx
   end
 
@@ -231,7 +268,12 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       activity: Screen.activity(pane, row.release),
       session_files: files(ctx),
       row: Map.take(row, [:status, :reason, :menu, :logged_out, :unreadable]),
-      transcript: ctx |> transcript(ctx.main) |> kinds()
+      transcript: ctx |> transcript(ctx.main) |> kinds(),
+      subagent_files:
+        for(
+          path <- Path.wildcard(Path.join(config_dir(ctx, "one"), "projects/*/*/subagents/*")),
+          do: {Path.basename(path), File.stat!(path).size}
+        )
     }
 
     Timeline.add(ctx.timeline, :note, what, said)
@@ -247,12 +289,15 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
         do: Map.take(file, ~w(pid sessionId status waitingFor updatedAt))
   end
 
+  # Each line's type, with a system line's or an attachment's own; a boundary's with the names of
+  # what it says of the compaction.
   defp kinds(text) do
     for line <- String.split(text, "\n", trim: true),
         {:ok, %{} = e} <- [JSON.decode(line)],
         do:
           Enum.join(
-            [e["type"] | List.wrap(e["subtype"] || get_in(e, ["attachment", "type"]))],
+            [e["type"] | List.wrap(e["subtype"] || get_in(e, ["attachment", "type"]))] ++
+              Map.keys(e["compactMetadata"] || %{}),
             "/"
           )
   end
