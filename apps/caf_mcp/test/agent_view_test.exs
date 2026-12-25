@@ -492,4 +492,24 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     assert %{agents: [quiet]} = AgentView.tree(%{agents: [agent("app-fix", %{})]}, @now)
     refute Map.has_key?(quiet, :bg_open) or Map.has_key?(quiet, :subagents_open)
   end
+
+  # F-888: what the framework waits for in the agent's place.
+  test "held waits show as a count on the line, and each with its ages in the detail" do
+    wait = %{id: 7, on: %{"run" => "run-7"}, note: "land"}
+    wait = Map.merge(wait, %{asked_at: @now - 120_000, until: @now + 240_000})
+    late = %{wait | id: 8, note: nil, until: @now - 5_000}
+    row = agent("main", %{held_waits: [wait, late]})
+    assert %{agents: [a]} = AgentView.tree(%{agents: [row]}, @now)
+
+    assert a.held_waits == [
+             %{id: 7, on: %{"run" => "run-7"}, note: "land", since: "2m", until: "in 4m"},
+             %{id: 8, on: %{"run" => "run-7"}, since: "2m", until: "over 5s"}
+           ]
+
+    assert AgentView.line(row, @now) =~ " held_waits=2"
+    quiet = agent("main", %{held_waits: []})
+    refute AgentView.line(quiet, @now) =~ "held_waits"
+    assert %{agents: [shown]} = AgentView.tree(%{agents: [quiet]}, @now)
+    refute Map.has_key?(shown, :held_waits)
+  end
 end

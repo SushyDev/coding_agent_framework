@@ -692,12 +692,12 @@ defmodule CodingAgentFramework.MCP do
       name: "agents",
       description:
         "The tree, one line per agent in name order: name kind state parent= project= account=, then only when set: " <>
-          "waits_on= (how many requests it waits on), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
+          "waits_on= (how many requests it waits on), held_waits= (how many waits the framework holds for it), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
           "A state followed by \"· message waiting <age>: <why>\" is held, such as by a usage limit. " <>
           "Filters: name (exact; a name ending in * is always a prefix), parent (one agent's children), project, state. " <>
           "limit is at most 100 lines, and 25 when not set; a page also ends at 20,000 bytes, and a long value ends in …; next, when more are left, is the name to pass as after for the next page, and left how many are left. " <>
           "stale names sources not read for a minute, and at once one owing rows a failed read left (its states may be old). detail: true with an exact name answers that agent's whole record: " <>
-          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, subagents, " <>
+          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, held_waits, subagents, " <>
           "pending (the framework's rows not yet in: id, from, kind, status, wake, via, sent_at). " <>
           "An agent that ended shows only with all: true, and ended counts those the filters keep that a page leaves out; detail on one needs all: true too. " <>
           "Changed in F-587: the line has account=, the default limit is 25 (was 100), and a page has left and ended. " <>

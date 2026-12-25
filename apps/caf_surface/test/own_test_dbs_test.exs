@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Mains, MCP, Operator, TestDbs, Tmux, Waits}
+  alias CodingAgentFramework.{Config, HeadlessStandIn, Mains, MCP, Operator, TestDbs, Tmux}
+  alias CodingAgentFramework.{Tracker, Waits}
   alias CodingAgentFramework.Sessions.Table
 
   setup do
@@ -120,6 +121,18 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     assert {:ok, [%{id: ^id, agent: "app-main", on: %{"pid" => ^pid}}]} =
              CodingAgentFramework.waits(instance)
 
+    # The tree shows it from the same row, and no longer once it ended.
+    in_tree = fn wanted ->
+      fn ->
+        with {:ok, %{agents: agents}} <- Tracker.agents(parts.tracker, all: true),
+             %{held_waits: held} <- Enum.find(agents, &(&1.name == "app-main")),
+             ^wanted <- Enum.map(held, &{&1.id, &1.on}),
+             do: {:ok, held},
+             else: (other -> {:not_ready, other})
+      end
+    end
+
+    assert {:ok, _} = await(in_tree.([{id, %{"pid" => pid}}]), scaled(20_000))
     Port.close(port)
 
     told = fn ->
@@ -130,6 +143,7 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
 
     assert {:ok, %{state: "ended", told: "told"}} = await(told, scaled(20_000))
     assert CodingAgentFramework.waits(instance, "app-main") == {:ok, []}
+    assert {:ok, []} = await(in_tree.([]), scaled(20_000))
 
     assert {:ok, %{held: %{id: id}}} = hold.(%{"pid" => String.to_integer(System.pid())})
     assert Operator.cancel_wait(parts.mcp, id) == {:ok, {:canceled, id}}

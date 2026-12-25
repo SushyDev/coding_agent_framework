@@ -28,6 +28,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
     background command and subagent its transcript shows open, oldest first, with its `id`,
     its `summary` or `description`, `since` as an age, and `until`, the end its call names, as
     a time left (`"in 4m"`) or past (`"over 2m"`), when it names one.
+  - `held_waits`, what the framework waits for in its place (F-888), oldest first: each its `id`
+    (what `cancel_wait` takes), `on`, `note`, `since` as an age and `until` as a time left or past.
   - `partial: true` when its transcript's first read took only the file's end.
   - `move`, a move under way (F-690): its `phase`, `to`, `deadline` and the drain's `bound` as a
     time left or past, `waits_on`, each thing its drain waits on (a background command's `pid`,
@@ -182,7 +184,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
   @doc """
   One agent as one line: its name, kind and state, then `parent=`, `project=` and
   `account=` (F-587), then only what is set and short: `waits_on=` the count of what it waits
-  on, `dialog=` the startup dialog's id, `retrying=` its last API request's error,
+  on, `held_waits=` the count of waits the framework holds for it (F-888), `dialog=` the
+  startup dialog's id, `retrying=` its last API request's error,
   `start_errors=` the count of servers and plugins that failed to load, `tool=` the call it runs
   with its age, and `last=` the age of its last act. Lists and paths are in `detail: true`
   (F-489). A name, kind, state, parent, project or account longer than 64 characters, a tool
@@ -212,6 +215,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       flag("project", cut(a[:project], :project)),
       flag("account", cut(a[:account], :account)),
       flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
+      flag("held_waits", if(List.wrap(a[:held_waits]) != [], do: length(a.held_waits))),
       flag("dialog", cut(dialog(a[:dialog]), :dialog)),
       flag("retrying", cut(retry_word(a[:retrying], now), :retrying)),
       flag("start_errors", if(List.wrap(a[:start_errors]) != [], do: length(a.start_errors))),
@@ -291,6 +295,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
         bg: background(a[:background], a[:state], now),
         bg_open: Enum.map(List.wrap(a[:background_open]), &open(&1, :summary, now)),
         subagents_open: Enum.map(List.wrap(a[:subagents_open]), &open(&1, :description, now)),
+        held_waits: Enum.map(List.wrap(a[:held_waits]), &held_wait(&1, now)),
         partial: a[:partial] == true,
         move: move(a[:move], now),
         subagents: Enum.map(List.wrap(a[:subagents]), &subagent(&1, now))
@@ -392,18 +397,18 @@ defmodule CodingAgentFramework.MCP.AgentView do
   # An open command or subagent as an agent reads it: its id and words, its age, and the end
   # its call names as a time left (`"in 4m"`) or past (`"over 2m"`).
   defp open(item, words, now) do
-    left =
-      case item[:until] do
-        at when is_integer(at) and at > now -> "in " <> ago(now, at)
-        at when is_integer(at) -> "over " <> ago(at, now)
-        _ -> nil
-      end
-
     %{}
     |> set(:id, item[:id])
     |> set(words, item[words])
     |> set(:since, ago(item[:started_at], now))
-    |> set(:until, left)
+    |> set(:until, left(item[:until], now))
+  end
+
+  defp held_wait(wait, now) do
+    %{id: wait.id, on: wait.on}
+    |> set(:note, wait[:note])
+    |> set(:since, ago(wait[:asked_at], now))
+    |> set(:until, left(wait[:until], now))
   end
 
   # A source owing rows a failed read left is named at once, whatever its age (F-766).

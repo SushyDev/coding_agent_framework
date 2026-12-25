@@ -3265,6 +3265,7 @@ defmodule CodingAgentFramework do
         {Tracker.TableSource, [table: Sessions.Table] ++ on},
         {Tracker.TableSource, [table: Delegates.Table] ++ on},
         {Tracker.TableSource, [table: Mains.Table] ++ on},
+        {Tracker.TableSource, table: Waits.Table, db: waits_db(c), host: c.workstation},
         {Tracker.TableSource, [table: TurnCosts] ++ on},
         {Tracker.TableSource, [table: TmuxSampler.Table] ++ on ++ [server: server]}
       ]
