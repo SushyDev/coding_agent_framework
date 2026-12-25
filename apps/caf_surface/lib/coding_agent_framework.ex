@@ -2774,8 +2774,8 @@ defmodule CodingAgentFramework do
             programs: w.programs,
             tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
             notify: notify,
-             caf_run: Runs.wrapper(w.runs),
-             runs: &Runs.Follow.called(pid.(:runs_follow), &1),
+            caf_run: Runs.wrapper(w.runs),
+            runs: &Runs.Follow.called(pid.(:runs_follow), &1),
             name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
           ] ++ place_every(c)}
        end},
