@@ -6,7 +6,7 @@
 (* files, which win over it. Claude Code writes the same file, with no     *)
 (* lock both sides take: each reads it, merges and replaces it whole.      *)
 (*                                                                         *)
-(* A write of the framework: read the file, store the key's row (`fresh`, *)
+(* A write of the framework: read the file, store the key's row (`fresh`,  *)
 (* with what was there `before`), make the new file ready, read the file   *)
 (* again, rename only if it is as first read, mark the row `written`, and  *)
 (* only then take the key out of the launch files. A file that keeps       *)
@@ -26,6 +26,11 @@
 (* contested key takes `applied` back in the same step, and the session is *)
 (* judged again. The set-back count belongs to one declaration (`rev`), so *)
 (* declaring again, the same value too, starts it anew.                    *)
+(*                                                                         *)
+(* A key no longer declared may still run in a session begun before. Its    *)
+(* launch file has it, and it waits for a start; or a post or a launch     *)
+(* after the key left the file shows that it is gone, and nothing is said  *)
+(* (`clear`); or it is `unknown`. So a row that goes keeps its last write. *)
 (*                                                                         *)
 (* An import (`MayImport`) is a third writer, with no session on the       *)
 (* account: the person's own file takes the place of ours. It keeps our    *)
@@ -48,11 +53,13 @@
 (*                                                                         *)
 (* Models CodingAgentFramework.Accounts.LiveKeys (the row and what a       *)
 (* compare decides), CodingAgentFramework.Accounts.UserFile (the reads and *)
-(* the rename), `Accounts.prepare/3` (the tree start), the settings of      *)
+(* the rename), `Accounts.prepare/3` (the tree start), the settings of     *)
 (* CodingAgentFramework.Mains.Import, and the record a start writes        *)
-(* (`launch_settings`, CodingAgentFramework.Sessions). The events, the act and the answers  *)
-(* are the part `caf_settings`, not built yet (F-895's unit 4). It will    *)
-(* read the `ConfigChange` rows CodingAgentFramework.Intake keeps.         *)
+(* (`launch_settings`, CodingAgentFramework.Sessions). The events and the  *)
+(* act are CodingAgentFramework.Settings, which reads the `ConfigChange`   *)
+(* rows CodingAgentFramework.Intake keeps. The answers are its `Judge`, and *)
+(* its `Table` stores them and takes `applied` back. A key that an agent's *)
+(* own launch options set is `overridden`, as a project's file makes it.   *)
 (*                                                                         *)
 (* Left abstract: time (`ver` counts the file's writes, and stands for the *)
 (* write's and the post's times); the hour in which set-backs are counted; *)
@@ -107,7 +114,8 @@ Breaks == {
     "BootConfig",      \* a running tree declares what its config said at its start
     "GuessLaunch",     \* a session with no record is judged by the launch files of now
     "SharedLaunchFile",\* a session reads the account's launch file, not its own
-    "ForgetsOld"       \* a removal knows only the newest value, not the one before it
+    "ForgetsOld",      \* a removal knows only the newest value, not the one before it
+    "DropSilent"       \* nothing is said of a key no longer declared
 }
 
 ASSUME Break \in Breaks
@@ -132,6 +140,8 @@ ASSUME Other \notin Ours
 
 NoRow == [st |-> "none", value |-> 0, before |-> 0, at |-> 0, backs |-> 0, theirs |-> 0,
           last |-> 0, rev |-> 0, was |-> 0]
+\* What a removed key leaves: the write that took it out, for the evidence.
+Gone(at) == [NoRow EXCEPT !.at = at]
 Idle == [pc |-> "idle", k |-> 0, p |-> 0, new |-> 0, ready |-> 0, tries |-> 0]
 
 VARIABLES
@@ -158,8 +168,8 @@ VARIABLES
              \* Code's, or an import's
     writes,
     ans,     \* s -> its answer now to the newest declaration, which its agent's row shows:
-             \* "none", "applied", "waits", "overridden", "unknown"
-    lie,     \* ghost: a session was told applied and ran another value
+             \* "none", "applied", "waits", "overridden", "unknown", or "clear", nothing to say
+    lie,     \* ghost: a session was told applied and ran another value, or clear and ran ours
     lost,    \* ghost: a rename lost a write made before the file was ready
     marks    \* ghosts: "robbed", a removal replaced a person's value seen in the file;
              \* "stale", a new row's `before` is not what the file held, or an imported
@@ -297,7 +307,7 @@ Compare ==
              THEN /\ Read(row.before, 1)
                   /\ row' = [row EXCEPT !.st = "removing"]
                   /\ Mark("robbed", file.k \notin Held)
-             ELSE /\ row' = NoRow
+             ELSE /\ row' = Gone(file.ver)
                   /\ UNCHANGED <<fw, marks>>
           /\ UNCHANGED ans
     /\ UNCHANGED <<file, link, app, up, crashes, ses, cw, writes, lie, lost>>
@@ -344,7 +354,7 @@ Settle ==
     /\ up /\ fw.pc = "settle"
     /\ fw' = Idle
     /\ IF row.st = "removing"
-       THEN row' = NoRow /\ UNCHANGED launch
+       THEN row' = Gone(file.ver) /\ UNCHANGED launch
        ELSE /\ row' = [row EXCEPT !.st = "written", !.at = file.ver, !.value = fw.new, !.was = 0,
                                   !.before = IF row.st = "none" THEN fw.k ELSE @]
             /\ launch' = 0
@@ -509,12 +519,32 @@ Judge(s) ==
              /\ lie' = (lie \/ ses[s].runs # Decl)
     /\ UNCHANGED <<file, link, launch, app, row, fw, up, due, crashes, ses, cw, writes, lost, marks>>
 
+\* No key is declared. A deadline ends the wait for evidence, so `unknown` may come
+\* before it.
+JudgeDropped(s) ==
+    /\ up /\ Live(s) /\ ans[s] = "none" /\ Decl = 0
+    /\ LET said == Said(s)
+           silent == Break = "DropSilent"
+           clear == /\ said = 0
+                    /\ ses[s].shadow \/ (row.st = "none" /\ (row.at = 0 \/ Evidence(s)))
+       IN \/ /\ silent \/ (said # NoRecord /\ clear)
+             /\ ans' = [ans EXCEPT ![s] = "clear"]
+             /\ lie' = (lie \/ (ses[s].runs \in Ours /\ "echo" \notin marks))
+          \/ /\ ~silent /\ said \notin {0, NoRecord}
+             /\ ans' = [ans EXCEPT ![s] = "waits"]
+             /\ UNCHANGED lie
+          \/ /\ ~silent /\ (said = NoRecord \/ (said = 0 /\ ~clear))
+             /\ ans' = [ans EXCEPT ![s] = "unknown"]
+             /\ UNCHANGED lie
+    /\ UNCHANGED <<file, link, launch, app, row, fw, up, due, crashes, ses, cw, writes, lost, marks>>
+
 Framework == Compare \/ Merge \/ Check \/ Rename \/ Settle \/ TreeStart
 Next ==
     \/ (\E stored \in Stores : Declare(stored)) \/ Edit \/ Framework \/ Crash \/ WriteEnds
     \/ ImportReads \/ ImportEnds \/ ImportCut
     \/ \E s \in Sessions :
          \/ (\E recorded \in Records : Launch(s, recorded)) \/ Reads(s) \/ Post(s) \/ Quiet(s) \/ TurnEnds(s) \/ Judge(s)
+         \/ JudgeDropped(s)
          \/ WriteReads(s, "key") \/ WriteReads(s, "other")
 
 \* The framework's steps, the watcher and a write once begun go on. No person
@@ -531,9 +561,10 @@ TypeOK ==
     /\ launch \in Ours \cup {0}
     /\ row.st \in {"none", "fresh", "writing", "written", "contested", "removing"}
     /\ fw.pc \in {"idle", "merge", "check", "rename", "settle"}
-    /\ ans \in [Sessions -> {"none", "applied", "waits", "overridden", "unknown"}]
+    /\ ans \in [Sessions -> {"none", "applied", "waits", "overridden", "unknown", "clear"}]
 
-\* A session told applied ran the declared value then.
+\* A session told applied ran the declared value then, and one of which nothing is said
+\* of a dropped key ran no value of ours, but for the second loss.
 AppliedIsTrue == ~lie
 \* No session waits for a start that would change nothing: its launch file has the value.
 WaitsIsTrue == \A s \in Sessions : ans[s] = "waits" => ses[s].had # Decl

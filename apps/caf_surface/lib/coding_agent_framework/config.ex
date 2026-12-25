@@ -1103,7 +1103,7 @@ defmodule CodingAgentFramework.Config do
 
       true ->
         fields = Map.update(fields, :nice, %{default: 10}, &Map.merge(%{default: 10}, &1))
-        fields = Map.update(fields, :claude_settings, @claude_settings, &shared_settings/1)
+        fields = Map.update(fields, :claude_settings, @claude_settings, &with_defaults/1)
         c = struct!(__MODULE__, fields)
         c = if c.user && is_map(c.env), do: %{c | env: Map.put(c.env, :user, c.user)}, else: c
         c = %{c | secret_file: c.secret_file || path(c, "intake.secret")}
@@ -1984,8 +1984,23 @@ defmodule CodingAgentFramework.Config do
   @spec claude_settings() :: %{String.t() => term}
   def claude_settings, do: @claude_settings
 
+  @doc """
+  The whole shared settings for `own`, checked as a config's `claude_settings` are and with the
+  same defaults under them, or the config's refusal.
+
+      iex> CodingAgentFramework.Config.shared_settings(%{"hooks" => %{}})
+      {:refused, {:bad, :claude_settings, {:reserved, "hooks"}}}
+  """
+  @spec shared_settings(term) :: {:ok, map} | {:refused, term}
+  def shared_settings(own) do
+    case bad_claude_settings(own) do
+      nil -> {:ok, with_defaults(own)}
+      bad -> {:refused, {:bad, :claude_settings, bad}}
+    end
+  end
+
   # The defaults with the config's keys over them; a key set to nil is dropped.
-  defp shared_settings(own) do
+  defp with_defaults(own) do
     @claude_settings
     |> Map.merge(own)
     |> Map.reject(fn {_key, value} -> value == nil end)
@@ -1994,7 +2009,7 @@ defmodule CodingAgentFramework.Config do
   # Why `claude_settings` is out of shape, or nil. The keys the framework writes are refused as
   # an agent's own options refuse them, by the one list in `ClaudeCLI.Options`.
   defp bad_claude_settings(settings) when is_map(settings),
-    do: bad_settings(settings, shared_settings(settings), shared_settings(settings))
+    do: bad_settings(settings, with_defaults(settings), with_defaults(settings))
 
   defp bad_claude_settings(_settings), do: :not_a_map
 

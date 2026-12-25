@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.NodeTest do
     watch recoveries tracker scheduler scheduler_drain mailbox delegates mover mains refusals
     prompts prompts_reader absent_mains limits stuck_backgrounds hooks_silent interventions
     login_events backgrounds hosts copies jobs runs_follow runs_drain services follows waits
-    records mcp mcp_http ends pane_watch feed_agents reconnects)a
+    records mcp mcp_http ends pane_watch settings feed_agents reconnects)a
 
   setup do
     %{dir: test_dir()}
@@ -112,6 +112,9 @@ defmodule CodingAgentFramework.NodeTest do
       # The same config again is the same declaration.
       assert {:ok, %{rev: 1, by: "config", settings: declared}} = Declared.newest(at)
       assert declared == c.claude_settings
+      # No session runs on a node yet.
+      assert {:ok, %{declared: %{rev: 1}, agents: none}} = CodingAgentFramework.settings_state(c)
+      assert none == %{}
       refute_file(c, "caf.db")
       stop(c)
     end

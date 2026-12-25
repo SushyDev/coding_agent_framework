@@ -2248,7 +2248,8 @@ readers and writers (`caf_registry`, `caf_transcripts`, `caf_usage`, `caf_accoun
 `caf_scheduler`, which uses only `caf_store`: the owners' answers and the allowance are
 functions the embedding app hands it), then
 `caf_sessions`, then `caf_tracker` (its sources made from the tables' metadata: the readers',
-`Acts`', `Sessions`' and `Delegates`') and `caf_recoveries`, then the parts built later. The remodel adds `caf_store` (R1),
+`Acts`', `Sessions`' and `Delegates`') and `caf_recoveries`, then the parts built later
+(`caf_settings`, which uses `caf_accounts`, `caf_intake` and `caf_sessions`, among them). The remodel adds `caf_store` (R1),
 `caf_acts` (R10, in place of `Grants.Claims` and `Recoveries`' table) and `caf_cues` (R11), and
 `caf_control` becomes `caf_inlet` (R8), which uses `caf_screen`'s pure reading. Shared test aids that use no part above `caf_shell` live in `caf_test`,
 used only in tests; setup a part's tests share with a higher app's tests lives in that part's
@@ -9517,7 +9518,22 @@ without it.
     its row says `not_stored` and the log names it. An act that names `permissions`, `hooks`,
     `env` or `autoMode` is refused: the config alone declares those, and they are not stored.
   - A tree start and an act write an account's files by one step (`Accounts.prepare/3`,
-    `Accounts.apply_declared/3`). No part calls the act yet (F-895's unit 4c).
+    `Accounts.apply_declared/3`).
+  - `Settings` (`caf_settings`, one per host) is the one writer of these files in a running tree.
+    `CodingAgentFramework.apply_settings/3` hands it an act, for the app alone. It answers the
+    `rev` once that is stored, and a pass in a process of its own writes the files and judges the
+    running sessions. A pass also follows each `ConfigChange` and `Stop` post, an agent's start and
+    the 60 s deadline. There is no poll.
+  - Each session's answer is in `settings_answers`: `applied` with its evidence, `waits_for_start`,
+    `overridden` or `unknown` (`Settings.Judge`), and `:judging` until then. A key no longer
+    declared is said while the session may still run it. Only a post or a start
+    after the write is evidence, and only on a release the live keys were recorded on. A set-back
+    takes `applied` back in the write that stores it.
+  - `settings_state/1` is what an app shows: per running session one word (`judging`, `old`,
+    `unknown`, `overridden`, `current`), and for each old key what runs, what is declared and since
+    when (`Settings.State`). It is a read of its own, not fields of the agents feed, whose versions
+    follow only the writes of `agents` and `delegates`. Its values come from the launch record and
+    the declarations, never from a settings file.
   - Another value found is set back, three times within an hour. Then the row is `contested`,
     and the other value stands until a new declaration, of the same value too.
   - A key no longer declared gets the value from before back, or goes when there was none. If

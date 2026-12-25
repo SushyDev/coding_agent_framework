@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       keys ++
         ~w(prompts prompts_reader mains absent_mains limits stuck_backgrounds hooks_silent)a ++
         ~w(interventions records mcp mcp_http ends refusals pane_watch feed_agents reconnects)a ++
-        ~w(login_events backgrounds waits)a
+        ~w(login_events backgrounds waits settings)a
 
     # A part per records repo the config declares (F-492).
     keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
@@ -247,7 +247,34 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     # F-895: the start declared its config. An act the config never has comes meanwhile.
     at = %{db: Path.join(ctx.home, "caf.db"), host: "ws"}
-    {:ok, 2} = Accounts.Declared.act(at, %{"theme" => "dark"}, "operator", 1)
+    act = %{"theme" => "dark", "awaySummaryEnabled" => true}
+    assert {:ok, 2} = CodingAgentFramework.apply_settings(ctx.i, act, by: "operator")
+
+    # The running tree writes it: the live key into the account's file, the rest for a start.
+    {:ok, _} =
+      await(fn ->
+        case JSON.decode!(File.read!(user)) do
+          %{"awaySummaryEnabled" => true} = held -> {:ok, held}
+          held -> {:not_yet, held}
+        end
+      end)
+
+    # The delegate that runs, by the config or the instance's name.
+    for instance <- [ctx.config, ctx.i] do
+      assert {:ok, %{declared: %{rev: 2, by: "operator"}, agents: %{^name => state}}} =
+               CodingAgentFramework.settings_state(instance)
+
+      assert %{account: "work", state: _, old: _} = state
+    end
+
+    assert CodingAgentFramework.settings_state("no-such") == {:refused, :no_instance}
+    parent = Path.join([Path.dirname(user), "framework", "parent.settings.json"])
+    assert %{"theme" => "dark", "hooks" => %{"Stop" => _}} = JSON.decode!(File.read!(parent))
+    refused = {:refused, {:config_only, ["hooks"]}}
+    assert CodingAgentFramework.apply_settings(ctx.i, %{"hooks" => %{}}, by: "a") == refused
+
+    assert CodingAgentFramework.apply_settings(ctx.i, %{"autoCompactWindow" => 1}, by: "a") ==
+             {:refused, {:bad, :claude_settings, {:autoCompactWindow, 1}}}
 
     # A start with a config of its own: the account's files carry its value, and the defaults it
     # does not name.
@@ -1672,6 +1699,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :handover,
       # The feed of agents reads both tables at their writers' cues (F-755).
       :feed_agents,
+      # A session that began to run is judged (F-895).
+      :settings,
       :reconnects
     ],
     # A start that waits at a usage limit is a limit prompt (F-196), and a waited resume's end
@@ -1707,6 +1736,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     # A background call, a stop and a subagent's stop make its command's record (F-888).
     # A delegate whose session had an event is walked again (F-877).
     "intake" => [
+      :settings,
       :prompts,
       :hooks_silent,
       :limits,
@@ -1718,6 +1748,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     ],
     # An idle turn's waiter is the moment `/mcp reconnect all` can be typed (F-720b).
     "waiters" => [
+      # Its pattern takes them in, and it reads no row for them (F-895).
+      :settings,
       :mailbox,
       :prompts,
       :hooks_silent,

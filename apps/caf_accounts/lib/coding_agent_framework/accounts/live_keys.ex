@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     * `value`, what the framework wrote, and `before`, what the file held first, both JSON;
       `before` is NULL when the file had no such key;
     * `state`: `fresh` (stored, not yet seen in the file), `writing`, `written`, `contested`
-      (something insists on another value, so the framework writes no more) or `removing`;
+      (something insists on another value, so the framework writes no more), `removing`, or
+      `removed`: its `written_at` says since when the file has no value of ours (`removed/1`);
     * `was`, our older value that `value` replaces, JSON: the file holds it until the change
       reaches the file, and so may still hold it after a crash. NULL once `value` was seen there;
     * `rev`, the declaration (`Accounts.Declared`) the row answers, and `written_at` (ms);
@@ -58,7 +59,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   );
   """
   @columns [:key, :value, :before, :was, :state, :rev, :theirs, :set_backs, :written_at]
-  @states ~w(fresh writing written contested removing)a
+  @states ~w(fresh writing written contested removing removed)a
 
   # Something that puts its value back this often within the hour is not a person's one change.
   @max_set_backs 3
@@ -92,6 +93,15 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   def keys, do: @keys
 
   @doc """
+  The Claude Code releases `keys/0` was recorded on.
+
+      iex> "2.1.354" in CodingAgentFramework.Accounts.LiveKeys.releases()
+      true
+  """
+  @spec releases() :: [String.t()]
+  def releases, do: ["2.1.322", "2.1.354"]
+
+  @doc """
   The live keys the shared settings declare that go to `settings.json`. A key a kind's settings
   name stays in the launch files, since the account's file reaches every kind. So does one whose
   value is no boolean, as each live key's is: Claude Code might drop the person's whole file for
@@ -122,7 +132,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     value too, which starts the set-backs anew.
   - A key no longer declared gets its `before` back when the file still holds our value, or the
     older one of a change that was cut short. When it holds another, that one is the person's and
-    stays, and the row goes.
+    stays. Either way the row is `removing`, and `settled/2` ends it.
   """
   @spec decide(rows, map, %{rev: pos_integer, keys: %{String.t() => boolean}}, integer) ::
           {rows, map}
@@ -143,10 +153,8 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
 
         _ ->
           row = rows[key]
-
-          if ours?(row, held),
-            do: {Map.put(rows, key, %{row | state: :removing}), put(settings, key, row.before)},
-            else: {Map.delete(rows, key), settings}
+          settings = if ours?(row, held), do: put(settings, key, row.before), else: settings
+          {Map.put(rows, key, %{row | state: :removing}), settings}
       end
     end)
   end
@@ -214,46 +222,76 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     %{row | theirs: :error, set_backs: []}
   end
 
+  @doc """
+  The keys of `old` whose value the file no longer holds, by the rows `new` of a compare for the
+  same declaration: set back, or contested. What a session was told of them is no longer true.
+  """
+  @spec taken_back(rows, rows) :: [String.t()]
+  def taken_back(old, new) do
+    for {key, %{state: :written, rev: rev}} <- old,
+        match?(%{rev: ^rev, state: state} when state in [:writing, :contested], new[key]),
+        do: key
+  end
+
   @doc "The rows once the file holds what `decide/4` answered, at `now` (ms)."
   @spec settled(rows, integer) :: rows
   def settled(rows, now) do
-    for {key, row} <- rows, row.state != :removing, into: %{} do
-      if row.state in [:fresh, :writing],
-        do: {key, %{row | state: :written, was: :error, written_at: now}},
-        else: {key, row}
-    end
+    Map.new(rows, fn {key, row} ->
+      case row.state do
+        :removing -> {key, %{row | state: :removed, written_at: now}}
+        state when state in [:fresh, :writing] -> {key, seen(row, now)}
+        _ -> {key, row}
+      end
+    end)
   end
 
-  @doc "An account's rows, by key. A file not made yet, such as at a node's first start, has none."
+  defp seen(row, now), do: %{row | state: :written, was: :error, written_at: now}
+
+  @doc "An account's rows, by key, without the removed ones: the framework has nothing in force there."
   @spec read(at) :: {:ok, rows} | {:refused, {:sqlite, term}}
   def read(at) do
-    if File.exists?(at.db) do
-      with {:ok, rows} <- Store.read_only(at.db, @table, [], &select(&1, at)),
-           do: {:ok, Map.new(rows)}
-    else
-      {:ok, %{}}
-    end
+    with {:ok, rows} <- all(at),
+         do: {:ok, for({key, row} <- rows, row.state != :removed, into: %{}, do: {key, row})}
+  end
+
+  @doc """
+  The keys the framework took out of the account's file, each with when (ms): a session that
+  began or posted after it no longer runs our value.
+  """
+  @spec removed(at) :: {:ok, %{String.t() => integer}} | {:refused, {:sqlite, term}}
+  def removed(at) do
+    with {:ok, rows} <- all(at),
+         do: {:ok, for({key, %{state: :removed} = r} <- rows, into: %{}, do: {key, r.written_at})}
+  end
+
+  # A file not made yet, such as at a node's first start, has none.
+  defp all(at) do
+    if File.exists?(at.db),
+      do: Store.read_only(at.db, @table, [], &select(&1, at)),
+      else: {:ok, []}
   end
 
   @doc """
   Stores what changed from `old` to `new`, all or nothing. Only the changed columns of a row are
   written, so a `before` an import stores meanwhile stays. `wait:` is how long, in ms, it waits
   for a busy file: a tree's start needs this write and waits as an open does
-  (`Store.start_bound/0`), and an act in a running tree does not (`Store.busy_bound/0`).
+  (`Store.start_bound/0`), and an act in a running tree does not (`Store.busy_bound/0`). `also:`
+  is a function of the connection that runs in the same write.
   """
-  @spec store(at, rows, rows, wait: pos_integer) :: :ok | {:refused, {:sqlite, term}}
-  def store(_at, same, same, wait: _), do: :ok
+  @spec store(at, rows, rows, keyword) :: :ok | {:refused, {:sqlite, term}}
+  def store(_at, same, same, _opts), do: :ok
 
-  def store(at, old, new, wait: wait) do
+  def store(at, old, new, opts) do
     set = fn db ->
       for {key, _} <- old, not is_map_key(new, key) do
         Store.query(db, "DELETE FROM #{@table} WHERE #{own(1)}", ids(at, key))
       end
 
       for {key, row} <- new, row != old[key], do: save(db, at, key, old[key], row)
+      if also = opts[:also], do: also.(db)
     end
 
-    write(at, set, wait)
+    write(at, set, Keyword.fetch!(opts, :wait))
   end
 
   @doc """
