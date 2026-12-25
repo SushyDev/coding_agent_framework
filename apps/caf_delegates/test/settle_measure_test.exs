@@ -127,31 +127,31 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     waits = slow.(:slow_scheduler, scheduler)
 
     delegates =
-      start_supervised!(
-        {Delegates,
-         host: "test",
-         db: db,
-         sessions_db: db,
-         sessions: ctx.sessions,
-         stream: ctx.stream,
-         usage: start_supervised!({Usage, accounts: accounts, host: "test", db: db}),
-         accounts: accounts,
-         transcripts: transcripts,
-         registry: registry,
-         scheduler: waits,
-         mailbox: mailbox,
-         launch: [],
-         projects: %{},
-         intake: intake,
-         intake_db: db,
-         idle_bound: @day,
-         stall_bound: @day}
-      )
+      {Delegates,
+       host: "test",
+       db: db,
+       sessions_db: db,
+       sessions: ctx.sessions,
+       stream: ctx.stream,
+       usage: start_supervised!({Usage, accounts: accounts, host: "test", db: db}),
+       accounts: accounts,
+       transcripts: transcripts,
+       registry: registry,
+       scheduler: waits,
+       mailbox: mailbox,
+       launch: [],
+       projects: %{},
+       intake: intake,
+       intake_db: db,
+       idle_bound: @day,
+       stall_bound: @day}
 
-    # The start's own settle, and one more, so every turn is kept.
-    _ = :sys.get_state(delegates, 600_000)
     names = %{registry => "Registry", waits => "Scheduler", transcripts => "Transcripts"}
     names = Map.merge(names, %{mailbox => "Mailbox", ctx.stream => "Stream"})
+
+    # The start's own settle, which reads every transcript for the first time, and one more, so
+    # every turn is kept.
+    {delegates, first} = started(delegates, names)
     cued = fn topic, change -> settle(delegates, names, topic, change) end
     run = &cued.("transcripts:test:work", &1)
     run.(fn -> :ok end)
@@ -161,6 +161,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     %{load: load, cores: cores} = read_load!()
     IO.puts("\nF-877: #{@live} running and #{@ended} ended, load #{load} on #{cores} cores")
 
+    report("the first settle, no transcript read before", [first])
     report("nothing moved", for(_ <- 1..@rounds, do: run.(fn -> :ok end)))
 
     report(
@@ -168,6 +169,17 @@ defmodule CodingAgentFramework.SettleMeasureTest do
       for n <- 1..@rounds do
         run.(fn ->
           File.write!(paths[n], line(tool(@tools + 1)), [:append])
+          {:ok, _} = Transcripts.read(transcripts)
+        end)
+      end
+    )
+
+    report(
+      "all #{@live} rows moved",
+      for n <- 1..@rounds do
+        run.(fn ->
+          more = line(tool(@tools + 1 + n))
+          for {_, path} <- paths, do: File.write!(path, more, [:append])
           {:ok, _} = Transcripts.read(transcripts)
         end)
       end
@@ -244,32 +256,51 @@ defmodule CodingAgentFramework.SettleMeasureTest do
 
   # One cue of `topic` after `change`, and what `Delegates` did until its settle was over.
   defp settle(delegates, names, topic, change) do
+    patterns()
+    change.()
+    1 = :erlang.trace(delegates, true, [:call, :monotonic_timestamp])
+    Delegates.cue(delegates, %{topic: topic, ids: [1]})
+    counted(delegates, names)
+  end
+
+  # `child` started, and what its first settle did.
+  defp started(child, names) do
+    patterns()
+    :erlang.trace(:new_processes, true, [:call, :monotonic_timestamp])
+    delegates = start_supervised!(child)
+    :erlang.trace(:new_processes, false, [:call])
+    {delegates, counted(delegates, names)}
+  end
+
+  defp patterns do
     returns = [{:_, [], [{:return_trace}]}]
     folds = for {f, a} <- Fold.__info__(:functions), do: {Fold, f, a}
     store = for {f, a} <- Store.__info__(:functions), do: {Store, f, a}
     :erlang.trace_pattern({GenServer, :call, 3}, returns, [:local])
-    :erlang.trace_pattern({Delegates, :settle, 1}, returns, [:local])
+    # A module not loaded has no function to trace, and the first settle is its first use.
+    {:module, _} = Code.ensure_loaded(Delegates)
+    1 = :erlang.trace_pattern({Delegates, :settle, 1}, returns, [:local])
     for mfa <- folds ++ store, do: :erlang.trace_pattern(mfa, returns, [])
-    change.()
-    1 = :erlang.trace(delegates, true, [:call, :monotonic_timestamp])
-    Delegates.cue(delegates, %{topic: topic, ids: [1]})
+  end
+
+  defp counted(delegates, names) do
     _ = :sys.get_state(delegates, 1_800_000)
     :erlang.trace(delegates, false, [:call])
     ref = :erlang.trace_delivered(delegates)
     assert_receive {:trace_delivered, ^delegates, ^ref}, scaled(5_000)
     :erlang.trace_pattern({:_, :_, :_}, false, [:local])
     :erlang.trace_pattern({:_, :_, :_}, false, [])
-    folded([], %{}, names)
+    folded(delegates, [], %{}, names)
   end
 
   # The trace as `%{name => {calls, own native time}}`: a stack of the calls under way, each
   # with the time of the calls inside it.
-  defp folded(stack, sums, names) do
+  defp folded(pid, stack, sums, names) do
     receive do
-      {:trace_ts, _, :call, {m, f, args}, at} ->
-        folded([{name(m, f, args, names), at, 0} | stack], sums, names)
+      {:trace_ts, ^pid, :call, {m, f, args}, at} ->
+        folded(pid, [{name(m, f, args, names), at, 0} | stack], sums, names)
 
-      {:trace_ts, _, :return_from, _mfa, _value, at} ->
+      {:trace_ts, ^pid, :return_from, _mfa, _value, at} ->
         [{name, from, inside} | stack] = stack
         whole = at - from
         add = fn {calls, time} -> {calls + 1, time + whole - inside} end
@@ -282,7 +313,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
             [] -> []
           end
 
-        folded(stack, sums, names)
+        folded(pid, stack, sums, names)
     after
       0 -> sums
     end

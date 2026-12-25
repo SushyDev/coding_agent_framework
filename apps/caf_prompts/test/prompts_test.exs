@@ -421,7 +421,9 @@ defmodule CodingAgentFramework.PromptsTest do
     limit = %{"status" => "rejected", "resetsAt" => resets, "rateLimitType" => "five_hour"}
     fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
     {:ok, _} = Usage.take(usage, "work", fact)
-    transcripts = {Transcripts, programs: programs(), accounts: ["work"], db: db}
+
+    transcripts =
+      {Transcripts, programs: programs(), accounts: ["work"], db: db, interval: 3_600_000}
 
     project = %{
       name: "app",

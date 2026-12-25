@@ -6123,7 +6123,17 @@ start passed its caller's 300 s with no row written. A start writes only its own
 most the row it supersedes, which the walk reads again at that row's step. Every other call and
 cue waits for the settle's end. A settle walks no row that can no longer move: a
 finished or failed one whose report is taken, or a refused one, once its agent row has ended
-(`Walked`). Its status stays, so the delegate list and the cap read it as before. One row is
+(`Walked`). Its status stays, so the delegate list and the cap read it as before. Of the rows
+that may still move, a settle walks those that did (F-877, `RowMoves.tla`). It reads each row's
+signs once, before its first step: its own row and its agent's, its session's place in
+`Transcripts` or `Stream`, its newest event and held requests in `Intake`, and its session file in
+`Registry`. A row is walked when a sign differs from the one its last whole step stood on, when a
+time of its own has come, or, once a `mailbox` cue came, when its last step asked `Mailbox`. A row
+whose step was cut, not answered or not reached stays owed until a step of it is whole, and a sign
+not read brings the next settle within 60 s. The first settle after a start walks every row. So
+`Delegates` reads the topics `registry` and `intake` too, and refuses to run on a `Transcripts`, a
+`Stream` or a given `Registry` with no interval: what only it read would move no row, and no cue
+would say that a process ended. One row is
 also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,
 7.5 s by default, half a state read's bound), each read taking what is left of it; past it the
 step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle

@@ -197,6 +197,29 @@ defmodule CodingAgentFramework.Transcripts do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
+  The ms between its own passes, as `interval:` gave them: `{:ok, ms}`, or `{:ok, nil}` when it
+  reads only on `read/3`. `Delegates` asks it once, at its start, and refuses a `Transcripts`
+  with none (F-877): it walks a row whose transcript this reader has read further. It is read from
+  the reader's own table, so a reader in the middle of a long pass answers at once.
+
+      Transcripts.interval(transcripts)
+      #=> {:ok, 2_000}
+  """
+  @spec interval(GenServer.server()) :: {:ok, pos_integer | nil} | {:refused, :no_transcripts}
+  def interval(transcripts) do
+    with {:ok, table} <- offsets(transcripts),
+         [{:interval, ms}] <- :ets.lookup(table, :interval) do
+      {:ok, ms}
+    else
+      [] -> {:refused, :no_transcripts}
+      refused -> refused
+    end
+  rescue
+    # The reader ended between finding its table and reading it: the table ended with it.
+    ArgumentError -> {:refused, :no_transcripts}
+  end
+
+  @doc """
   The topics of the cues it writes, each as its whole shape, `*` for a word it fills in
   (`CodingAgentFramework.Cues`): `transcripts:<host>:<account>`, and `turn_costs:<host>` with the
   ids of the turn rows a read wrote (`CodingAgentFramework.TurnCosts`).
@@ -888,6 +911,7 @@ defmodule CodingAgentFramework.Transcripts do
 
       # What `conversation/3` reads with, in the caller's process (F-453): set once, here.
       true = :ets.insert(offsets, {:reader, reader})
+      true = :ets.insert(offsets, {:interval, Keyword.get(opts, :interval)})
 
       state =
         Map.merge(reader, %{

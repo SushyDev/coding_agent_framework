@@ -131,6 +131,18 @@ defmodule CodingAgentFramework.Registry do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
+  The ms between its own reads, as `interval:` gave them: `{:ok, ms}`, or `{:ok, nil}` when it
+  reads only on `read/2`. `Delegates` asks it once, at its start, and refuses a `Registry` with
+  none (F-877): no cue would tell it that a process ended.
+
+      Registry.interval(registry)
+      #=> {:ok, 2_000}
+  """
+  @spec interval(GenServer.server(), keyword) ::
+          {:ok, pos_integer | nil} | {:refused, term} | {:unknown, term}
+  def interval(registry, opts \\ []), do: call(registry, :interval, opts)
+
+  @doc """
   The topics of the cues it writes, each as its whole shape, `*` for a word it fills in
   (`CodingAgentFramework.Cues`): `registry:<host>:<account>`.
   """
@@ -274,6 +286,8 @@ defmodule CodingAgentFramework.Registry do
   @impl true
   def handle_call(:read, from, state),
     do: {:noreply, begin(%{state | waiting: [from | state.waiting]}, false)}
+
+  def handle_call(:interval, _from, state), do: {:reply, {:ok, state.interval}, state}
 
   def handle_call({:rows, account}, _from, state),
     do:

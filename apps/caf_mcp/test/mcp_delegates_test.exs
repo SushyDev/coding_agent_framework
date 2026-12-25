@@ -36,7 +36,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     {:ok, _} = Usage.read(usage)
 
     transcripts =
-      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+      start_supervised!(
+        {Transcripts, programs: programs(), accounts: ["work"], db: db, interval: 3_600_000}
+      )
 
     project = %{
       name: "app",
@@ -103,6 +105,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     sources = [
       {Tracker.TableSource, table: Transcripts.Table, db: db, host: "test", account: "work"},
+      # An account no reader reads, so its source stays unread.
+      {Tracker.TableSource, table: Transcripts.Table, db: db, host: "test", account: "spare"},
       {Tracker.TableSource, table: Sessions.Table, db: db, host: "test"},
       {Tracker.TableSource, table: Stream.Table, db: db, host: "test"}
     ]
@@ -733,7 +737,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     # map holds for this caller, so the scoping is the full answer's.
     [%{"text" => text}] = content(ctx, "app-unit-one", "agents", %{})
     assert %{"ok" => %{"agents" => lines} = answer} = JSON.decode!(text)
-    # Only the sources not read are named: here the ones the tracker has had no cue for.
+    # Only the sources not read are named: here the account no reader reads.
     unread = for {topic, "unread"} <- full["ok"]["sources"], into: %{}, do: {topic, "unread"}
     assert unread != %{} and Map.keys(full["ok"]["sources"]) -- Map.keys(unread) != []
     assert answer == %{"agents" => lines, "stale" => unread}

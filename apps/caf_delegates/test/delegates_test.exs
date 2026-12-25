@@ -1,3 +1,14 @@
+defmodule CodingAgentFramework.DelegatesTest.Interval do
+  @moduledoc false
+  # A stand-in `Transcripts` reads on an interval, or `Delegates` refuses it (F-877). The real one
+  # answers its interval from its table, so a stand-in makes that table with nothing else in it.
+  def stated do
+    table = :ets.new(CodingAgentFramework.Transcripts.Offsets, [:set, :protected])
+    true = :ets.insert(table, {:interval, 3_600_000})
+    :ok
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   @moduledoc false
   # Plays `Transcripts` for a settle's walk (F-344): every read answers unknown at once, but
@@ -12,7 +23,10 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   def release(standin, again), do: GenServer.call(standin, {:release, again})
 
   @impl true
-  def init(test), do: {:ok, %{test: test, hold: true, held: nil}}
+  def init(test) do
+    :ok = CodingAgentFramework.DelegatesTest.Interval.stated()
+    {:ok, %{test: test, hold: true, held: nil}}
+  end
 
   @impl true
   def handle_call({:release, again}, _from, s) do
@@ -116,7 +130,10 @@ defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
 
   @impl true
-  def init(test), do: {:ok, %{test: test, held: false}}
+  def init(test) do
+    :ok = CodingAgentFramework.DelegatesTest.Interval.stated()
+    {:ok, %{test: test, held: false}}
+  end
 
   @impl true
   def handle_call({:by, _deadline, {:read, [{_account, session, _path}]}}, _from, s) do
@@ -137,7 +154,10 @@ defmodule CodingAgentFramework.DelegatesTest.SilentTranscripts do
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
 
   @impl true
-  def init(test), do: {:ok, test}
+  def init(test) do
+    :ok = CodingAgentFramework.DelegatesTest.Interval.stated()
+    {:ok, test}
+  end
 
   @impl true
   def handle_call({:by, _deadline, {:read, [{_account, session, _path}]}}, _from, test) do
@@ -508,7 +528,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} = Usage.read(usage)
 
     transcripts =
-      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+      start_supervised!(
+        {Transcripts, programs: programs(), accounts: ["work"], db: db, interval: 3_600_000}
+      )
 
     fifo = Path.join(ctx.dir, "setup.fifo")
     {_, 0} = System.cmd(program!(:mkfifo), [fifo])
@@ -1226,6 +1248,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       # A message to the first: its seat is asked for and queued; the row is not marked.
       {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+      mailbox_cued(ctx)
       {:ok, _} = cue_until(ctx, one, &(&1.seat == "asking"))
       assert [_] = :sys.get_state(scheduler).entries
       cue(ctx, current(ctx))
@@ -1259,6 +1282,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       stream_row(ctx, two, &(&1.requests["req-" <> u2] != nil))
 
       {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+      mailbox_cued(ctx)
       {:ok, _} = cue_until(ctx, one, &(&1.seats == 1 and &1.seat == "free"))
       {:ok, told} = await(fn -> ok(Enum.find(rows(ctx), &(&1.text =~ "was not granted"))) end)
       assert told.to_agent == "main" and told.text =~ "deadline"
@@ -1271,6 +1295,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       cue(ctx, current(ctx))
       assert %{seats: 1} = Table.get(ctx.dtable, one)
       {:ok, {:queued, _}} = Mailbox.message(mailbox(ctx), "main", name, "Later.")
+      mailbox_cued(ctx)
       {:ok, _} = cue_until(ctx, one, &(&1.seats == 2))
     end
 
@@ -1288,6 +1313,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       stream_row(ctx, two, &(&1.requests["req-" <> u2] != nil))
 
       {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+      mailbox_cued(ctx)
       # Cued without waiting on Delegates, which the held notice holds for its 5 s.
       {:ok, _} =
         await(
@@ -1872,7 +1898,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     wait = caller(ctx, u, 10_000)
     assert_receive {:took, {:ok, _}}, 10_000
     assert {:ok, :delivered} = settle(wait, :written)
+    mailbox_cued(ctx)
   end
+
+  # The cue a write of `Mailbox` (a message stored, a delivery) brings `Delegates` in the app: the
+  # finished row that asked it is walked again (F-877).
+  defp mailbox_cued(ctx), do: Delegates.cue(current(ctx), %{topic: "mailbox", ids: []})
 
   # Cues until row `id`'s seat is free, then cues the Scheduler, as the app's wiring would at
   # that row's write, until it released every lease of the row.
@@ -3280,6 +3311,43 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
   end
 
+  # F-877: `Stream`'s own read may show the turn's end before `Mailbox` has settled the message, so
+  # a settle between the two reads the row busy. No sign of the row moves after that: only the
+  # cue `Mailbox`'s write brings has it walked again.
+  test "a turn read as ended before its message is settled is read quiet at Mailbox's cue", ctx do
+    {id, name} = delivered(ctx)
+    first = quiet_seen(ctx, id)
+    tick(ctx, 300_000)
+
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    %{session_id: sid} = session_row(ctx, name)
+
+    {:ok, _} =
+      await(
+        fn ->
+          {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
+          %{uuid: mu} = Mailbox.Table.get(ctx.mtable, m)
+          row = Enum.find(rows, &(&1.session == sid))
+
+          if row.idle and match?(%{state: :delivered}, row.messages[mu]),
+            do: {:ok, row},
+            else: row
+        end,
+        10_000
+      )
+
+    # Delegates alone is cued, twice: the second finds nothing moved.
+    assert %{status: "sending"} = Mailbox.Table.get(ctx.mtable, m)
+    for _ <- 1..2, do: Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
+    assert :sys.get_state(current(ctx)).quiet[id] == nil
+
+    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    assert cue(ctx, current(ctx)).quiet[id] == nil
+    mailbox_cued(ctx)
+    assert %{since: since} = :sys.get_state(current(ctx)).quiet[id]
+    assert since > first
+  end
+
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
   test "a message to a quiet finished delegate before its bound goes in, and it is not ended",
        ctx do
@@ -3882,6 +3950,19 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert_receive {:EXIT, ^tree, :shutdown}, 5_000
   end
 
+  # F-877: nor is a transcript that only this process reads one that moved.
+  test "a Transcripts with no interval stops Delegates by name", ctx do
+    db = Path.join(ctx.dir, "still.db")
+    still = [programs: programs(), accounts: ["work"], db: db]
+    still = start_supervised!(Supervisor.child_spec({Transcripts, still}, id: :still))
+    assert {:ok, nil} = Transcripts.interval(still)
+    assert {:ok, 3_600_000} = Transcripts.interval(ctx.dopts[:transcripts])
+
+    opts = ctx.dopts |> Keyword.put(:mailbox, mailbox(ctx)) |> Keyword.put(:transcripts, still)
+    assert {:ok, {_, ref}} = :gen_server.start_monitor(Delegates, opts, [])
+    assert_receive {:DOWN, ^ref, :process, _, {:bad, :transcripts_interval}}, scaled(5_000)
+  end
+
   # F-153's new-7 (`Team.tla`'s RefusedEnded): a start refused once its call reached Sessions,
   # its process gone with no report, as the first end-to-end run left one whose init never
   # came. No process of it runs again, so its agent row is ended, and it holds its parent's end
@@ -4221,14 +4302,16 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
     assert_receive {:took, {:ok, _}}, 10_000
     assert {:ok, :delivered} = settle(wait, :written)
+    mailbox_cued(ctx)
     {id, name}
   end
 
   # Cues until Delegates has read row `id` quiet (F-437): its bound runs from that read, whose
-  # time it answers.
+  # time it answers. `Mailbox`'s own cue goes too, as its write of the delivered row brings it.
   defp quiet_seen(ctx, id) do
     {:ok, since} =
       await(fn ->
+        mailbox_cued(ctx)
         cue(ctx, current(ctx))
         if entry = :sys.get_state(current(ctx)).quiet[id], do: {:ok, entry.since}
       end)

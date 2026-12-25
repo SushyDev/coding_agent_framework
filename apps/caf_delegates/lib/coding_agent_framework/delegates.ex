@@ -180,7 +180,8 @@ defmodule CodingAgentFramework.Delegates do
   lease's work has ended and its seat is released (F-608). The first settle after a start does
   the same to each such row an earlier build left `running`, and logs each.
 
-  It reads every row again when it starts and at each `cue/2`: `Cues` hands it the topics
+  It walks every row that may move when it starts, and at each `cue/2` those that moved (F-877,
+  `model/tla/RowMoves.tla`): `Cues` hands it the topics
   `reads/0` declares. A row that can no
   longer move, its agent ended and its report taken (or a refused one), is not read (F-344).
   Between two rows a settle answers a `fix_state/4` and a stop's `fix/5` already waiting, so
@@ -248,6 +249,11 @@ defmodule CodingAgentFramework.Delegates do
   @tell_reserve 2_000
   # F-842: the time each call of a row's step took, for its log line; only while the step runs.
   @spent {__MODULE__, :spent}
+  # What the step under way noted of itself (`note/1`), while one runs.
+  @noted {__MODULE__, :noted}
+  # The calls whose answer is `Mailbox`'s, by the names a step gives them.
+  @mail_steps ~w(mailbox mailbox_answered mailbox_notify mailbox_report mailbox_go_on
+                 mailbox_launch_lost)a
   # F-842: how long before an own end's claim call ends Acts stops taking it.
   @claim_slack 250
   # F-543: 4 h, longer than the longest gate run a delegate waits on in the background.
@@ -343,7 +349,9 @@ defmodule CodingAgentFramework.Delegates do
   changed. The ask comes right after the start, before any message is read (F-739, "A start
   waits on nothing"): a `Stream` with none stops the process with `{:bad, :stream_interval}`
   (F-393), and a `Stream` that does not answer stops it with that call's `{:unknown, reason}`'s
-  reason. Its supervisor restarts it.
+  reason. Its supervisor restarts it. The same goes for `transcripts:` and for `registry:` when
+  given (`{:bad, :transcripts_interval}` and `{:bad, :registry_interval}`, F-877): their readers
+  tell which transcripts and session files moved.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -677,13 +685,14 @@ defmodule CodingAgentFramework.Delegates do
   defp fix_stop(%{report: report}), do: {:refused, {:report, report}}
 
   @doc """
-  Hands it a reader's cue: every row is read again. Answers `:ok` at once. A `mailbox` cue
-  also asks for the seat of each finished delegate whose seat is free and to which a row was
-  stored since its last ask, at once or between two rows of a settle under way (F-638).
+  Hands it a reader's cue: the rows that moved are read again. Answers `:ok` at once. The topic
+  goes with it: a `mailbox` cue is the only sign of what `Mailbox` answers (F-877). It also asks
+  for the seat of each finished delegate whose seat is free and to which a row was stored since
+  its last ask, at once or between two rows of a settle under way (F-638).
   """
   def cue(delegates, %{topic: topic}) do
     if topic == "mailbox", do: GenServer.cast(delegates, :seats)
-    GenServer.cast(delegates, :cue)
+    GenServer.cast(delegates, {:cue, topic})
   end
 
   @doc """
@@ -762,10 +771,15 @@ defmodule CodingAgentFramework.Delegates do
   @doc """
   What `Delegates` reads, for `Cues`: a stream's events and a transcript's lines (a turn's end
   and its report), the agent rows (a start or an end), `Mailbox`'s rows (a report taken) and `Usage`'s
-  records (an account with room for a waiting start, F-503b).
+  records (an account with room for a waiting start, F-503b). `Registry`'s session files and
+  `Intake`'s hook events too (F-877): a row is walked when its session file or its newest event
+  moved, so their cues must bring the settle that sees it.
   """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
-  def reads, do: %{topics: ~w(stream transcripts sessions mailbox usage), cue: &cue/2}
+  def reads do
+    topics = ~w(stream transcripts sessions mailbox usage registry intake)
+    %{topics: topics, cue: &cue/2}
+  end
 
   # A bound's end, on the clock of this node, where Delegates and every caller of a fix run
   # (the MCP is served from the framework's node). Not `clock:`, which a test moves.
@@ -883,7 +897,14 @@ defmodule CodingAgentFramework.Delegates do
           # its first pass, which reads every name; and the names whose seat read did not
           # answer, read again at the next pass.
           seat_mark: nil,
-          idle_seen: %{},
+          # F-877 (`RowMoves.tla`), each by `{:row | :idle, id}`, the walk's step of a row or the
+          # idle pass's: `looked`, the signs its last whole step stood on; `owed`, those picked
+          # and not yet whole; `mailed`, those whose last step asked `Mailbox`. `mail`: a
+          # `mailbox` cue came that no settle has looked at.
+          looked: %{},
+          owed: MapSet.new(),
+          mailed: MapSet.new(),
+          mail: false,
           seat_names: MapSet.new(),
           # F-860: the timer that brings a seat pass that did not finish (`Queued.again/4`).
           seats_again: nil,
@@ -903,13 +924,19 @@ defmodule CodingAgentFramework.Delegates do
   # no interval would fold nothing for it. The tree starts `Stream` before it, so the call
   # needs no process that was not already up; its bound is a start's, so a `Stream` busy in a
   # slow read of every log delays the start rather than failing it.
-  defp reads_alone(stream) do
-    case Stream.interval(stream, timeout: @call) do
+  # F-877: nor of `Transcripts` or a `Registry`: what only this process read would move no row,
+  # and no cue would say that a process ended.
+  defp reads_alone(answer, name) do
+    case answer do
       {:ok, ms} when is_integer(ms) and ms > 0 -> :ok
-      {:ok, _} -> {:refused, {:bad, :stream_interval}}
+      {:ok, _} -> {:refused, {:bad, name}}
       other -> other
     end
   end
+
+  # With no `registry:` no step reads one, so there is none to refuse.
+  defp registry_interval(nil), do: {:ok, 1}
+  defp registry_interval(registry), do: Registry.interval(registry, timeout: @call)
 
   # The migration's hand-over: what `Sessions` takes before the old columns go.
   defp hand_over(_sessions, []), do: {:ok, 0}
@@ -920,7 +947,9 @@ defmodule CodingAgentFramework.Delegates do
   # row; any answer but `:ok` stops this process, which its supervisor restarts.
   @impl true
   def handle_continue(:settle, s) do
-    with :ok <- reads_alone(s.stream),
+    with :ok <- reads_alone(Stream.interval(s.stream, timeout: @call), :stream_interval),
+         :ok <- reads_alone(Transcripts.interval(s.transcripts), :transcripts_interval),
+         :ok <- reads_alone(registry_interval(s.registry), :registry_interval),
          {:ok, _} <- hand_over(s.sessions, Table.old_tree(s.db)),
          :ok <- Table.rebuild(s.db) do
       settle_first(s)
@@ -1001,6 +1030,7 @@ defmodule CodingAgentFramework.Delegates do
 
   @impl true
   def handle_cast(:cue, s), do: {:noreply, merged(s)}
+  def handle_cast({:cue, topic}, s), do: {:noreply, merged(cued(s, topic))}
 
   def handle_cast(:seats, s) do
     Queued.take({:"$gen_cast", :seats})
@@ -1015,7 +1045,8 @@ defmodule CodingAgentFramework.Delegates do
     case s.quiet[id] do
       %{key: ^key, stopped: true} = entry ->
         retry = retry_at(s, entry)
-        {:noreply, sooner(put_in(s.quiet[id], %{entry | stopped: false, retry: retry}), retry)}
+        s = put_in(s.quiet[id], %{entry | stopped: false, retry: retry})
+        {:noreply, sooner(%{s | owed: MapSet.put(s.owed, {:row, id})}, retry)}
 
       _ ->
         {:noreply, s}
@@ -1034,7 +1065,7 @@ defmodule CodingAgentFramework.Delegates do
   # brings the next. `again_at` is cleared as the settle starts, inside the tick, so a skip
   # keeps it.
   defp merged(s) do
-    Queued.take({:"$gen_cast", :cue})
+    s = queued_cues(s)
     Queued.take(:deadline)
     started = System.monotonic_time(:millisecond)
     t0 = s.clock.()
@@ -1046,6 +1077,20 @@ defmodule CodingAgentFramework.Delegates do
     s = if skipped > before, do: arm(s, s.clock.() + @least_wake), else: rewake(s, t0)
     %{s | walked: nil, live: nil}
   end
+
+  # Every cue queued, as `Queued.take/1` takes the copies of one: here each keeps its topic.
+  defp queued_cues(s) do
+    receive do
+      {:"$gen_cast", :cue} -> queued_cues(s)
+      {:"$gen_cast", {:cue, topic}} -> queued_cues(cued(s, topic))
+    after
+      0 -> s
+    end
+  end
+
+  # `RowMoves.tla`'s mail: kept until a settle looks, so one a busy store skipped keeps it.
+  defp cued(s, "mailbox" <> _), do: %{s | mail: true}
+  defp cued(s, _topic), do: s
 
   # The one wake at the soonest time kept, at least `@least_wake` from now; none when nothing
   # is kept. A time not after the settle's start, of a row it walked, it served.
@@ -1906,14 +1951,16 @@ defmodule CodingAgentFramework.Delegates do
            {:ok, s} <- repair(s),
            {s, waiting} = deadlines(s),
            {:ok, s} <- steps(s, waits(s, waiting), &walked(repick(&2, &1), {:row, &1.id})),
-           rows = moving(s),
+           {rows, agents} = moving(s),
            s = %{s | live: MapSet.new(rows ++ waiting, & &1.id)},
            s = forget(s, rows),
            s = %{s | pass: %{left: s.finished_budget, unread: false}, untold: false},
-           {:ok, s} <- steps(s, in_turn(s, rows), &serve_fixes(walk_row(&2, &1))) do
+           {signs, s} = look(s, rows, agents),
+           walk = Enum.filter(rows, &owed?(s, :row, &1)),
+           {:ok, s} <- steps(s, in_turn(s, walk), &serve_fixes(walk_row(&2, &1, signs))) do
         # The rows read for the own turns are this settle's alone.
         s = Map.delete(s, :rows)
-        s = idle(s, idle_rows(s, rows))
+        s = idle(s, idle_rows(s, rows), signs)
         Skip.write(__MODULE__, s, fn -> tell_starts(s) end)
       end
 
@@ -1921,6 +1968,155 @@ defmodule CodingAgentFramework.Delegates do
     {_ok_or_busy, s} = settled
     s |> Map.delete(:rows) |> unread_again()
   end
+
+  # F-877 (`RowMoves.tla`'s Look): every row's signs, read once before the first step, and the
+  # steps they pick put in `owed`: a row never walked, one whose sign differs from the one its
+  # last whole step stood on, one whose time has come, one whose step asked `Mailbox` when a
+  # `mailbox` cue came. A pick leaves `owed` only by a whole step (`stepped/4`), so a step cut,
+  # or not reached in a settle a busy store stopped, is made again.
+  #
+  # A write after the look brings a cue of its own, and the sign kept is the one read before the
+  # step, so the next look finds it moved. The sign only picks: a step reads all it decides on
+  # again, a reply first and the session file after (NoOlderEnd). A sign its part did not answer
+  # stands as it was kept (LookCut), and `@rest` later the next settle looks again.
+  defp look(s, rows, agents) do
+    now = s.clock.()
+    {read, s} = signs(s, for(r <- rows, a = agents[r.name], do: a))
+    signs = Map.new(rows, &{&1.id, sign(read, &1, agents[&1.name])})
+    due = for {key, at} <- wake_times(s), at <= now, into: MapSet.new(), do: key
+
+    picked =
+      for row <- rows,
+          kind <- if(runs?(row), do: [:row, :idle], else: [:row]),
+          key = {kind, row.id},
+          moved?(s, key, row, signs, due),
+          do: key
+
+    s = %{s | owed: MapSet.union(s.owed, MapSet.new(picked)), mail: false}
+    unread? = Enum.any?(Map.values(read), &(&1 == :unread or :unread in Map.values(&1)))
+    {signs, if(unread?, do: rest_again(s, now), else: s)}
+  end
+
+  # A row with a call of `Sessions` under way moves by that call and its deadline, and a report
+  # still held is handed again: both are walked at every settle.
+  defp moved?(s, {kind, _id} = key, row, signs, due) do
+    (kind == :row and (row.status in Table.calling() or row.report == "held")) or
+      MapSet.member?(due, key) or (s.mail and MapSet.member?(s.mailed, key)) or
+      not same?(s.looked[key], signs[row.id])
+  end
+
+  defp same?(nil, _sign), do: false
+  defp same?(kept, sign), do: kept == stands(sign, kept)
+
+  # A sign with each part not read as it was kept.
+  defp stands(sign, nil), do: sign
+  defp stands(sign, kept), do: Map.merge(kept, Map.reject(sign, &match?({_, :unread}, &1)))
+
+  defp owed?(s, kind, row), do: MapSet.member?(s.owed, {kind, row.id})
+
+  # What each part holds of these agents' sessions: one read of a part, and of `Registry` one
+  # an account. `:unread` for a part that did not answer.
+  defp signs(s, agents) do
+    {headless, interactive} = Enum.split_with(agents, &Agents.headless?/1)
+    interactive = Enum.filter(interactive, &is_binary(&1.session_id))
+    s = if headless == [], do: s, else: settle_rows(s)
+
+    read = %{
+      stream: if(headless == [], do: %{}, else: by_session(s.rows)),
+      places: if(interactive == [], do: %{}, else: places(s)),
+      hooks: hooks(s, for(a <- interactive, do: {a.account, a.session_id})),
+      files: files(s, for(a <- interactive, uniq: true, do: a.account))
+    }
+
+    {read, s}
+  end
+
+  defp by_session({:ok, %{rows: rows}}), do: Map.new(rows, &{&1.session, &1})
+  defp by_session(_unread), do: :unread
+
+  defp places(s) do
+    case Transcripts.all_reached(s.transcripts) do
+      {:ok, places} -> places
+      _unread -> :unread
+    end
+  end
+
+  defp hooks(%{intake: nil}, _sessions), do: %{}
+  defp hooks(s, sessions), do: IntakeTable.marks(s.intake.db, s.host, sessions)
+
+  defp files(%{registry: nil}, _accounts), do: %{}
+
+  defp files(s, accounts) do
+    Map.new(accounts, fn account ->
+      with {:ok, rows} <- account_files(s, account),
+           do: {account, rows},
+           else: (_ -> {account, :unread})
+    end)
+  end
+
+  # `place` is this process's own, and `updated_at` moves with it.
+  defp sign(read, row, agent) do
+    own = %{row: Map.drop(row, [:place, :updated_at]), agent: agent}
+
+    cond do
+      agent == nil or not is_binary(agent.session_id) ->
+        own
+
+      Agents.headless?(agent) ->
+        Map.put(own, :stream, found(read.stream, agent.session_id))
+
+      true ->
+        key = {agent.account, agent.session_id}
+
+        file =
+          with rows when is_list(rows) <- Map.get(read.files, agent.account),
+               do: SessionsTurn.file(agent, rows)
+
+        Map.merge(own, %{place: found(read.places, key), hook: found(read.hooks, key), file: file})
+    end
+  end
+
+  defp found(:unread, _key), do: :unread
+  defp found(map, key), do: Map.get(map, key)
+
+  # The end of a step (`RowMoves.tla`'s StepEnd and StepCut), by what it noted of itself
+  # (`note/1`). Whole: the look's sign is kept. A step that read nothing of something, or told
+  # nothing of it, is owed, and one cut by a read or a call not answered has the timer too.
+  defp stepped(s, key, signs, noted) do
+    s = if :cut in noted, do: rest_again(s, s.clock.()), else: s
+    set = if :mail in noted, do: &MapSet.put/2, else: &MapSet.delete/2
+    s = %{s | mailed: set.(s.mailed, key)}
+
+    if :cut in noted or :owed in noted do
+      %{s | owed: MapSet.put(s.owed, key)}
+    else
+      looked = Map.put(s.looked, key, stands(signs[elem(key, 1)], s.looked[key]))
+      %{s | owed: MapSet.delete(s.owed, key), looked: looked}
+    end
+  end
+
+  # What the step under way notes: `:mail`, it asked `Mailbox`; `:cut`, a read or a call of it
+  # was not answered; `:owed`, a refusal it asks of again at the next settle.
+  defp note(what) do
+    case Process.get(@noted) do
+      nil -> :ok
+      noted -> Process.put(@noted, [what | noted])
+    end
+  end
+
+  defp unheard(s), do: noted(s, :cut)
+  defp owe(s), do: noted(s, :owed)
+
+  # Outside a step, as in a fix's answer, no one row is known to owe it: the next settle walks
+  # every row again.
+  defp noted(s, what) do
+    note(what)
+    if Process.get(@noted), do: s, else: %{s | looked: %{}}
+  end
+
+  defp heard({:unknown, _} = answer), do: tap(answer, fn _ -> note(:cut) end)
+  defp heard(:unread), do: tap(:unread, fn _ -> note(:cut) end)
+  defp heard(answer), do: answer
 
   # F-839: a settle's rows with its finished ones last, the longest unread first, so the shared
   # budget of their reads reaches each in turn over the settles. A row never read comes first.
@@ -2032,10 +2228,21 @@ defmodule CodingAgentFramework.Delegates do
   # F-622 (`Delegate.tla`'s EndedStays): the row is read at its step, not as the settle read it
   # at its start. A stop served between two rows writes it `finished`; walked as `running`,
   # with its process gone, it read as killed and was resumed.
-  defp walk_row(s, row) do
+  defp walk_row(s, row, signs) do
     row = Table.get(s.db, row.id)
-    {_, s} = budgeted(s, row, "", &{:walked, settle_row(&1, row, agent(&1, row))})
-    walked(s, {:row, row.id})
+    step = &{:walked, settle_row(&1, row, agent(&1, row))}
+    {noted, s} = noting(fn -> elem(budgeted(s, row, "", step), 1) end)
+    key = {:row, row.id}
+    s |> stepped(key, signs, noted) |> walked(key)
+  end
+
+  # What `step` noted, and its state. A busy store throws the step away, its notes with it.
+  defp noting(step) do
+    Process.put(@noted, [])
+    s = step.()
+    {Process.get(@noted), s}
+  after
+    Process.delete(@noted)
   end
 
   # One row's step within `row_budget:`: `step` gets the state with the budget's end and answers
@@ -2077,6 +2284,8 @@ defmodule CodingAgentFramework.Delegates do
 
   # Kept only while a row's step runs (`budgeted/4`); a call outside one is not counted.
   defp took(step, ms) do
+    if step in @mail_steps, do: note(:mail)
+
     case Process.get(@spent) do
       nil -> :ok
       list -> Process.put(@spent, [{step, ms} | list])
@@ -2115,17 +2324,17 @@ defmodule CodingAgentFramework.Delegates do
             ran_out(step, left)
 
           answer ->
-            answer
+            heard(answer)
         end
 
       _none ->
-        {:unknown, {:timeout, step}}
+        heard({:unknown, {:timeout, step}})
     end
   end
 
   defp ran_out(step, left) do
     Logger.warning("Delegates: its read #{step} ran out of the #{left} ms it was given")
-    {:unknown, {:timeout, step}}
+    heard({:unknown, {:timeout, step}})
   end
 
   # F-842: a call that hands on what the step read (Mailbox's `answered`, `notify`, `report`)
@@ -2159,6 +2368,9 @@ defmodule CodingAgentFramework.Delegates do
       {:unknown, _} = unknown ->
         {unknown, untold(s)}
 
+      {:refused, _} = refused ->
+        {refused, owe(s)}
+
       answer ->
         {answer, s}
     end
@@ -2180,8 +2392,8 @@ defmodule CodingAgentFramework.Delegates do
 
   # Within a row's step, the settle's end arms the timer for it (`unread_again/1`). Outside one
   # (`ends` nil), no settle's end may come, so it is armed here: a cue is never waited for.
-  defp untold(%{ends: nil} = s), do: again(%{s | untold: true})
-  defp untold(s), do: %{s | untold: true}
+  defp untold(%{ends: nil} = s), do: again(unheard(%{s | untold: true}))
+  defp untold(s), do: unheard(%{s | untold: true})
 
   # The next settle 1 s from now, kept as `again_at` under the one wake (F-860b).
   defp again(s) do
@@ -2337,8 +2549,9 @@ defmodule CodingAgentFramework.Delegates do
   defp refusal(nil), do: "no reason was kept"
   defp refusal(reason), do: to_string(reason)
 
-  # The rows a settle walks: each name's latest that may still move, with no call under way. The
-  # live agents are read first (F-860c), and their names say which settled rows to read. F-877:
+  # The rows a settle looks at: each name's latest that may still move, with no call under way,
+  # and the live agents by name. Those are read first (F-860c), and their names say which
+  # settled rows to read. F-877:
   # one read a settle. It read every name's latest row twice, decoded each with its text and
   # blobs, and dropped nearly all: on a long-lived tree most have ended.
   #
@@ -2346,8 +2559,8 @@ defmodule CodingAgentFramework.Delegates do
   # runs again, and its report, if it has one, is taken; or it was refused. Its status stays as
   # it is, so the delegate list and the cap show it as before. `Team.tla`'s Walked.
   defp moving(s) do
-    live = Enum.map(Agents.live(s.agents), & &1.name)
-    not_called(s, Table.moving(s.db, s.host, live))
+    agents = Map.new(Agents.live(s.agents), &{&1.name, &1})
+    {not_called(s, Table.moving(s.db, s.host, Map.keys(agents))), agents}
   end
 
   defp not_called(s, rows) do
@@ -2361,17 +2574,32 @@ defmodule CodingAgentFramework.Delegates do
   # `Sessions` the walk may have settled. Each is read again at its step, which leaves one not
   # running. A row that begins to run between two rows of a settle has the next one, which its
   # answer brings (`serve_answer/2`).
-  defp idle_rows(s, rows),
-    do: not_called(s, Enum.filter(rows, &(&1.status in ["running" | Table.calling()])))
+  #
+  # F-877: of those, the ones whose signs moved or whose time has come (`look/3`). An entry of a
+  # row left out stands: nothing it was read from moved.
+  defp idle_rows(s, rows) do
+    not_called(s, Enum.filter(rows, &(runs?(&1) and owed?(s, :idle, &1))))
+  end
+
+  defp runs?(row), do: row.status in ["running" | Table.calling()]
 
   # What this process kept is kept only of the rows the settle read, and of those with a call
   # under way, which it left out.
   defp forget(s, rows) do
     ids = MapSet.to_list(called(s)) ++ Enum.map(rows, & &1.id)
 
-    Enum.reduce(~w(own turns answered quiet rests reads)a, s, fn key, s ->
-      Map.update!(s, key, &Map.take(&1, ids))
-    end)
+    s =
+      Enum.reduce(~w(own turns answered quiet rests reads)a, s, fn key, s ->
+        Map.update!(s, key, &Map.take(&1, ids))
+      end)
+
+    # A row that no longer runs has no idle state.
+    running = for row <- rows, runs?(row), do: row.id
+    keys = MapSet.new(for(id <- ids, do: {:row, id}) ++ for(id <- running, do: {:idle, id}))
+    s = %{s | idle: Map.take(s.idle, running)}
+    owed = MapSet.intersection(s.owed, keys)
+    mailed = MapSet.intersection(s.mailed, keys)
+    %{s | looked: Map.take(s.looked, MapSet.to_list(keys)), owed: owed, mailed: mailed}
   end
 
   # A delegate idle with no report (`Delegate.tla`'s BoundPasses and IdleTold): its row running
@@ -2409,9 +2637,10 @@ defmodule CodingAgentFramework.Delegates do
   # reads the row's turn, its files and its lease waits again, and the notice stands on the
   # newer answer. Not answered, the first read decides nothing for a row it was for, and the
   # pass is made again after `@rest` by the one wake, whether a cue comes or not.
-  defp idle(%{idle_bound: nil, stall_bound: nil} = s, _rows), do: s
+  defp idle(%{idle_bound: nil, stall_bound: nil} = s, _rows, _signs), do: s
+  defp idle(s, [], _signs), do: s
 
-  defp idle(s, rows) do
+  defp idle(s, rows, signs) do
     now = s.clock.()
     {files, s} = pass_files(s, rows)
     unread? = Enum.any?(files, &match?({_account, :unread}, &1))
@@ -2420,23 +2649,29 @@ defmodule CodingAgentFramework.Delegates do
     # F-757: each row is a step, so a busy store keeps what was served after the rows before it.
     # A pass it stops keeps the entries of the rows it did not reach.
     step = fn row, s ->
-      {entry, s} = idle_step(s, Table.get(s.db, row.id), files, now)
-      seen = if entry, do: Map.put(s.idle_seen, row.id, entry), else: s.idle_seen
-      s = if owed?(entry, now), do: %{s | untold: true}, else: s
-      serve_fixes(walked(%{s | idle_seen: seen}, {:idle, row.id}))
+      key = {:idle, row.id}
+
+      {noted, s} =
+        noting(fn ->
+          {entry, s} = idle_step(s, Table.get(s.db, row.id), files, now)
+          s = if unanswered?(entry, now), do: untold(s), else: s
+          if entry, do: put_in(s.idle[row.id], entry), else: drop_idle(s, row.id)
+        end)
+
+      s |> stepped(key, signs, noted) |> walked(key) |> serve_fixes()
     end
 
-    case steps(%{s | idle_seen: %{}}, rows, step) do
-      {:ok, s} -> %{s | idle: s.idle_seen}
-      {:busy, s} -> %{s | idle: Map.merge(s.idle, s.idle_seen)}
-    end
+    {_ok_or_busy, s} = steps(s, rows, step)
+    s
   end
+
+  defp drop_idle(s, id), do: %{s | idle: Map.delete(s.idle, id)}
 
   # F-860b: a bound passed whose notice was not answered is owed. The settle marks it `untold`,
   # so its end keeps `again_at`: the row's time it walked is not served, and the next settle
   # tells. A refused notice, or an entry kept unread, keeps its next try in `at` instead.
-  defp owed?(%{told: false, at: at}, now) when is_integer(at), do: at <= now
-  defp owed?(_entry, _now), do: false
+  defp unanswered?(%{told: false, at: at}, now) when is_integer(at), do: at <= now
+  defp unanswered?(_entry, _now), do: false
 
   # The session files of the pass's interactive rows, by account, each `:unread` when its read
   # did not answer. A pass of headless rows reads none.
@@ -2514,7 +2749,7 @@ defmodule CodingAgentFramework.Delegates do
   # wait, so a read that keeps failing brings no settle each second. A cue may try sooner.
   defp idle_entry(s, row, _agent, :unread, now) do
     entry = s.idle[row.id]
-    if owed?(entry, now), do: %{entry | at: now + @rest}, else: entry
+    if unanswered?(entry, now), do: %{entry | at: now + @rest}, else: entry
   end
 
   defp idle_entry(_s, _row, _agent, :busy, _now), do: nil
@@ -2530,7 +2765,8 @@ defmodule CodingAgentFramework.Delegates do
     # The bound's end is kept for the one wake (F-860b). A notice `Mailbox` refused, as for a
     # parent that has ended, is tried again after `@rest`: the answer does not change, and a
     # try each second would bring a whole settle each second. One not answered is owed
-    # (`owed?/2`). `since` stays the bound's start, so the notice's text and key stay the same.
+    # (`unanswered?/2`). `since` stays the bound's start, so the notice's text and key stay the
+    # same.
     {told, at} =
       cond do
         told or now - start < bound ->
@@ -2580,8 +2816,12 @@ defmodule CodingAgentFramework.Delegates do
         true -> waited(s, row, mark, why, files)
       end
     else
-      :busy -> :busy
-      _unread -> :unread
+      :busy ->
+        :busy
+
+      _unread ->
+        note(:cut)
+        :unread
     end
   end
 
@@ -2605,7 +2845,7 @@ defmodule CodingAgentFramework.Delegates do
   defp lease_wait(s, row) do
     case bounded(s, :scheduler_waits, &Scheduler.waits(s.scheduler, row.name, timeout: &1)) do
       %{queued: _, answered: _} = waits -> {:ok, waits}
-      _unread -> :unread
+      _unread -> heard(:unread)
     end
   end
 
@@ -2769,7 +3009,7 @@ defmodule CodingAgentFramework.Delegates do
 
     cond do
       shared? and s.pass.left <= 0 ->
-        {false, put_in(s.pass.unread, true)}
+        {false, owe(put_in(s.pass.unread, true))}
 
       shared? ->
         ends = s.ends
@@ -2842,7 +3082,7 @@ defmodule CodingAgentFramework.Delegates do
 
     case named(:mailbox_launch_lost, lost) do
       {:ok, _} -> elem(answered(s, row, {:refused, "interrupted"}), 1)
-      _not_undone -> s
+      _not_undone -> unheard(s)
     end
   end
 
@@ -2872,7 +3112,7 @@ defmodule CodingAgentFramework.Delegates do
   defp logged_out(s, row, agent, why, fold) do
     case mark_lost(s.logged_out, agent.account, why) do
       {:unknown, _} ->
-        s
+        unheard(s)
 
       marked ->
         unknown_line(row, fold)
@@ -3153,7 +3393,7 @@ defmodule CodingAgentFramework.Delegates do
         {:read, if(c.at_end, do: s, else: untold(s))}
 
       _unread ->
-        {:cut, s}
+        {:cut, unheard(s)}
     end
   end
 
@@ -3227,8 +3467,12 @@ defmodule CodingAgentFramework.Delegates do
     read = &Transcripts.file_text(s.transcripts, path, f, max: t - f, timeout: &1)
 
     case bounded(s, :transcript_reply, read) do
-      {:ok, %{bytes: bytes}} when byte_size(bytes) == t - f -> {:ok, bytes}
-      _unread -> :not_read
+      {:ok, %{bytes: bytes}} when byte_size(bytes) == t - f ->
+        {:ok, bytes}
+
+      _unread ->
+        note(:cut)
+        :not_read
     end
   end
 
@@ -3252,7 +3496,7 @@ defmodule CodingAgentFramework.Delegates do
            named(:store_write, fn -> Table.update(s.db, row.id, place: place) end)
          end) do
       {:ok, :ok} -> s
-      {:busy, s} -> keep(s, row, :place, nil, nil)
+      {:busy, s} -> unheard(keep(s, row, :place, nil, nil))
     end
   end
 
@@ -3425,7 +3669,7 @@ defmodule CodingAgentFramework.Delegates do
           finish(s, row, "finished", {:reply, reply, %{}}, "transcript", drops)
 
         Agents.free?(agent) and kill_seen(s, row) != :ok ->
-          s
+          unheard(s)
 
         Agents.free?(agent) and row.resumes > 0 ->
           finish(s, row, "failed", {:notice, @twice}, nil, drops)
@@ -3468,7 +3712,7 @@ defmodule CodingAgentFramework.Delegates do
     now = s.clock.()
 
     case lease_wait(s, row) do
-      # No wake while it waits: the wait's answer starts the bound again, with its wake.
+      # Asked again after `@rest`: the wait's answer starts the bound again.
       {:ok, %{queued: [_ | _]}} -> elem(open_since(s, row, reply, turn, {:waits, now}), 0)
       {:ok, %{answered: at}} -> open_settle(s, row, reply, open, turn, min(at || 0, now))
       :unread -> s
@@ -3490,7 +3734,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # The bound's start for the chain's latest open turn: this process's first read of it, or
   # `from` when that is later (a wait's answer, or now while a run waits). The bound's end is
-  # kept for the one wake, but none while a run waits; not a poll.
+  # kept for the one wake; while a run waits, `@rest` from now.
   defp open_since(s, row, reply, turn, from) do
     key = List.last(turn.progress)[:uuid] || {:open, reply}
     now = s.clock.()
@@ -3507,7 +3751,8 @@ defmodule CodingAgentFramework.Delegates do
         at -> {max(since || now, at), true}
       end
 
-    at = if wake, do: start + s.open_bound
+    # F-877: no part tells of the wait's end, so the row's time while it waits is the next ask.
+    at = if wake, do: start + s.open_bound, else: start + @rest
     {put_in(s.open_work[row.id], %{key: key, since: start, at: at}), start}
   end
 
@@ -3572,8 +3817,13 @@ defmodule CodingAgentFramework.Delegates do
              s,
              :transcript_read,
              &Transcripts.read(s.transcripts, [{agent.account, sid, path}], timeout: &1)
-           ),
-         do: {:ok, path}
+           ) do
+      {:ok, path}
+    else
+      other ->
+        note(:cut)
+        other
+    end
   end
 
   defp turn_at(s, row, agent, uuid, stamp) do
@@ -3615,6 +3865,7 @@ defmodule CodingAgentFramework.Delegates do
         {:ok, :absent}
 
       other ->
+        note(:cut)
         {:unread, other}
     end
   end
@@ -3682,7 +3933,11 @@ defmodule CodingAgentFramework.Delegates do
   # F-842: within what the reads left. Not made or not answered, the row is ended at the next
   # settle, which the timer brings: nothing here moves on before Sessions answers.
   defp ended(s, row) do
-    untold(s, made(s, :sessions_ended, &Sessions.ended(s.sessions, row.name, timeout: &1)))
+    case made(s, :sessions_ended, &Sessions.ended(s.sessions, row.name, timeout: &1)) do
+      # Asked again at the next settle: what it refused for is no fact of the row's signs.
+      {:refused, _} -> owe(s)
+      answer -> untold(s, answer)
+    end
   end
 
   # F-301, `Delegate.tla`'s seat: a finished delegate's lease ends with its turn once its
@@ -4063,7 +4318,7 @@ defmodule CodingAgentFramework.Delegates do
           finish(s, row, "finished", {:reply, tr.last_reply.text, %{}}, "transcript")
 
         decides? and kill_seen(s, row) != :ok ->
-          s
+          unheard(s)
 
         row.resumes > 0 ->
           finish(s, row, "failed", {:notice, @twice})
@@ -4075,7 +4330,7 @@ defmodule CodingAgentFramework.Delegates do
           s
       end
     else
-      _ -> s
+      _ -> unheard(s)
     end
   end
 
@@ -4111,7 +4366,7 @@ defmodule CodingAgentFramework.Delegates do
       if act, do: put_in(s.pending, Map.new(s.pending, &with_act(&1, row.id, act))), else: s
     else
       {:refused, _} = refused -> elem(answered(s, row, refused), 1)
-      _not_taken -> s
+      _not_taken -> unheard(s)
     end
   end
 
@@ -4157,7 +4412,7 @@ defmodule CodingAgentFramework.Delegates do
            ) do
       if match?(%{followed: false}, tr[:limit]), do: :limited, else: :none
     else
-      _ -> :unread
+      _ -> heard(:unread)
     end
   end
 

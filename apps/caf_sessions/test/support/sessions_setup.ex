@@ -40,7 +40,12 @@ defmodule CodingAgentFramework.SessionsSetup do
 
     registry =
       start_supervised!(
-        {Registry, programs: programs(), accounts: %{"work" => account.config_dir}, db: db}
+        {Registry,
+         programs: programs(),
+         accounts: %{"work" => account.config_dir},
+         db: db,
+         interval: 3_600_000,
+         follow: 3_600_000}
       )
 
     dtach = Path.join(dir, "d")
@@ -218,7 +223,7 @@ defmodule CodingAgentFramework.SessionsSetup do
   Waits until the `Registry` stored the session of `pid` as `idle`, its start prompt's turn over.
 
   A pass of `Mailbox` looks at the rows the `Registry` stored at its last read, and this one reads
-  only when asked: it has no interval and sends no `registry` cue. A start may have read the
+  only when asked: its interval is an hour and it sends no `registry` cue. A start may have read the
   file `busy`, inside its prompt's turn. Every later look then finds a turn running, which no
   timer reads again, and no row is typed (F-881). So a test that types into a session it just
   started calls this first. `pid` is the session of `ScreenStandIn`.
