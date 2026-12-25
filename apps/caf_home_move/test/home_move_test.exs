@@ -324,8 +324,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Files.move(c.old, target, c.move.programs.cp) == {:refused, {:copy_differs, target}}
   end
 
-  # A stand-in `cp`, called as `cp --reflink=always -- source target`: it runs `body` with the
-  # real `cp` as `$CP`.
+  # A stand-in `cp`, called as `cp --reflink=always -- source target` for one file, or as `cp
+  # --reflink=always -t dir -- sources...` for a directory's files: it runs `body` with the real
+  # `cp` as `$CP`.
   defp fake_cp(c, name, body) do
     path = Path.join(c.root, name)
     File.write!(path, "#!#{program!(:sh)}\nCP=#{program!(:cp)}\n#{body}\n")
@@ -345,7 +346,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   end
 
   test "a filesystem that clones copies each file by clone", c do
-    cp = fake_cp(c, "clone-cp", ~s(exec "$CP" "$3" "$4"))
+    cp = fake_cp(c, "clone-cp", ~s(shift; exec "$CP" "$@"))
     target = Path.join(c.root, "copy")
     assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp)
     assert Files.digest(target) == Files.digest(c.old)
@@ -356,13 +357,57 @@ defmodule CodingAgentFramework.HomeMoveTest do
     cp =
       fake_cp(c, "half-clone-cp", """
       case "$4" in *.caf-move-probe) exec "$CP" "$3" "$4";; esac
-      echo "cp: failed to clone '$4' from '$3'"; exit 1
+      echo "cp: failed to clone from '$5'"; exit 1
       """)
 
     target = Path.join(c.root, "copy")
     assert {:refused, {:clone_failed, file, output}} = Files.copy(c.old, target, cp)
     assert String.starts_with?(file, c.old <> "/")
     assert output =~ file
+    refute File.exists?(target)
+  end
+
+  test "one cp clones a directory's files, names with a newline or a leading dash included", c do
+    odd = Path.join(c.old, "odd")
+    File.mkdir_p!(odd)
+    names = ["-n", "--help", "a\nb", "-t x"]
+    for {name, i} <- Enum.with_index(names), do: File.write!(Path.join(odd, name), "#{i}")
+    File.chmod!(Path.join(odd, "-n"), 0o600)
+    calls = Path.join(c.root, "calls")
+
+    cp =
+      fake_cp(c, "counting-cp", """
+      case "$2" in -t) echo x >> "#{calls}";; esac
+      shift; exec "$CP" "$@"
+      """)
+
+    target = Path.join(c.root, "copy")
+    assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp)
+    assert Files.digest(target) == Files.digest(c.old)
+    for name <- names, do: assert(File.exists?(Path.join([target, "odd", name])))
+    # One `cp` per directory that holds files, not one per file.
+    dirs = Files.walk(c.old, 0, fn _, s, n -> if s.type == :directory, do: n + 1, else: n end)
+    assert length(String.split(File.read!(calls), "\n", trim: true)) <= dirs
+  end
+
+  test "a cp that fails in a directory names its file and leaves nothing of the directory", c do
+    odd = Path.join(c.old, "odd")
+    File.mkdir_p!(odd)
+    File.write!(Path.join(odd, "a"), "a")
+    File.write!(Path.join(odd, "-bad"), "b")
+
+    # The real `cp` copies them all, then this stand-in drops the copy of `-bad` and fails.
+    cp =
+      fake_cp(c, "drop-cp", """
+      shift; "$CP" "$@" || exit 1
+      case "$2" in */odd) rm -f -- "$2/-bad"; echo "cp: failed on -bad"; exit 1;; esac
+      """)
+
+    target = Path.join(c.root, "copy")
+    bad = Path.join(odd, "-bad")
+    assert {:refused, {:clone_failed, ^bad, output}} = Files.copy(c.old, target, cp)
+    assert output =~ "-bad"
+    refute File.exists?(Path.join(target <> ".caf-move-partial", "odd"))
     refute File.exists?(target)
   end
 

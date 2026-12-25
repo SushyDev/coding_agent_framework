@@ -3504,7 +3504,10 @@ in a kept log the journal records.
 A copy clones each file when GNU `cp --reflink=always` can clone one file of the tree to the
 new place (F-694), so a copy between subvolumes of one btrfs filesystem takes no space;
 otherwise it copies bytes. The run prints and journals which way it copied, and a clone that
-fails partway refuses with its file named, never going on by bytes. A
+fails partway refuses with its file named, never going on by bytes. One `cp` clones many of a
+directory's files at once (F-896), their names after `--`; when it fails, the refusal names the
+first file whose clone is missing or short, and that directory's copy is removed whole, so nothing
+of it counts as copied. A
 binary file that holds an old path, such as a build's `_build` or `deps`, is never rewritten: the
 dry run and the rewrite list it by its build folder and the journal records it, and the user
 rebuilds it. It runs `git worktree repair` in each checkout, and `git repack -a -d

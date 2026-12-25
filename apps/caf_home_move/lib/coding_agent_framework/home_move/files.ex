@@ -1108,10 +1108,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
   target. A socket, a pipe, a device or a mount point is not copied: the tree makes its sockets
   anew.
 
-  **The way** is `clone_probe/3`'s, chosen once before the first file. `:clone` copies each
-  file with `cp --reflink=always`, which shares the file's blocks and takes no space; `:bytes`
-  copies each file's bytes. A clone that fails is refused with its file named, `{:refused,
-  {:clone_failed, path, output}}`, and never becomes a byte copy partway. Answers `{:ok,
+  **The way** is `clone_probe/3`'s, chosen once before the first file. `:clone` copies a
+  directory's files with one `cp --reflink=always -t dir -- files...` per 100 KB of their paths,
+  which shares the files' blocks and takes no space; `:bytes` copies each file's bytes. A clone
+  that fails is refused with its file named, `{:refused, {:clone_failed, path, output}}`, and
+  never becomes a byte copy partway. Its file is the first of its `cp` whose copy is missing or
+  of another size, or its directory when none is; nothing of that directory is left copied. Answers `{:ok,
   {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
   @spec copy(String.t(), String.t(), String.t()) ::
@@ -1193,18 +1195,17 @@ defmodule CodingAgentFramework.HomeMove.Files do
       :directory ->
         File.mkdir!(target)
 
-        result =
-          source
-          |> File.ls!()
-          |> Enum.reduce_while(:ok, fn name, :ok ->
-            case copy_entry(Path.join(source, name), Path.join(target, name), device, how) do
-              :ok -> {:cont, :ok}
-              refused -> {:halt, refused}
-            end
-          end)
+        entries =
+          for name <- File.ls!(source),
+              path = Path.join(source, name),
+              do: {name, path, File.lstat!(path)}
 
-        File.chmod!(target, stat.mode &&& 0o777)
-        result
+        result =
+          with :ok <- copy_files(entries, source, target, device, how),
+               do: copy_rest(entries, target, device, how)
+
+        # A refused batch removed `target`: there is nothing left to chmod.
+        with :ok <- result, do: File.chmod!(target, stat.mode &&& 0o777)
 
       :regular ->
         with :ok <- copy_file(source, target, how),
@@ -1218,8 +1219,92 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
+  # A directory's regular files on the copy's device. By clone, one `cp` takes many of them
+  # (F-896): a process per file cost 3.4 ms, the clone itself next to nothing.
+  defp copy_files(entries, source, target, device, {:clone, cp}) do
+    files =
+      for {_name, path, %File.Stat{type: :regular} = stat} <- entries,
+          device(stat) == device,
+          do: {path, stat}
+
+    files
+    |> batches()
+    |> Enum.reduce_while(:ok, fn batch, :ok ->
+      case clone_batch(batch, source, target, cp) do
+        :ok -> {:cont, :ok}
+        refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  defp copy_files(_entries, _source, _target, _device, {:bytes, _cp}), do: :ok
+
+  # The rest of a directory: by clone, what `copy_files/5` did not take; by bytes, everything.
+  defp copy_rest(entries, target, device, how) do
+    Enum.reduce_while(entries, :ok, fn {name, path, stat}, :ok ->
+      if match?({:clone, _}, how) and stat.type == :regular do
+        {:cont, :ok}
+      else
+        case copy_entry(path, Path.join(target, name), device, how) do
+          :ok -> {:cont, :ok}
+          refused -> {:halt, refused}
+        end
+      end
+    end)
+  end
+
+  # Batches whose paths take at most @batch_bytes of arguments: far under Linux's 2 MB for
+  # arguments and environment together.
+  @batch_bytes 100_000
+
+  defp batches(files) do
+    files
+    |> Enum.chunk_while(
+      {[], 0},
+      fn {path, _} = file, {batch, bytes} ->
+        size = byte_size(path) + 1
+
+        if batch != [] and bytes + size > @batch_bytes,
+          do: {:cont, Enum.reverse(batch), {[file], size}},
+          else: {:cont, {[file | batch], bytes + size}}
+      end,
+      fn
+        {[], _} -> {:cont, {[], 0}}
+        {batch, _} -> {:cont, Enum.reverse(batch), {[], 0}}
+      end
+    )
+  end
+
+  # The names come after `--`, so a name that starts with `-` is a name. A failed `cp` leaves
+  # nothing of the directory: its copy is removed, and the refusal names the first file of the
+  # batch whose copy is missing or of another size, or the directory when every copy looks whole.
+  defp clone_batch(batch, source, target, cp) do
+    args = ["--reflink=always", "-t", target, "--" | Enum.map(batch, &elem(&1, 0))]
+
+    case System.cmd(cp, args, stderr_to_stdout: true) do
+      {_, 0} ->
+        for {path, stat} <- batch,
+            do: File.chmod!(Path.join(target, Path.basename(path)), stat.mode &&& 0o777)
+
+        :ok
+
+      {output, _} ->
+        failed = Enum.find_value(batch, source, &unmatched(&1, target))
+        File.rm_rf!(target)
+        {:refused, {:clone_failed, failed, output}}
+    end
+  end
+
+  defp unmatched({path, stat}, target) do
+    case File.lstat(Path.join(target, Path.basename(path))) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size == stat.size -> nil
+      _ -> path
+    end
+  end
+
   defp copy_file(source, target, {:bytes, _cp}), do: File.copy!(source, target) && :ok
 
+  # A regular file copied alone: a root that is a file, not a directory.
   defp copy_file(source, target, {:clone, cp}) do
     case System.cmd(cp, ["--reflink=always", "--", source, target], stderr_to_stdout: true) do
       {_, 0} -> :ok
