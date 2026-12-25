@@ -7,6 +7,10 @@ defmodule CodingAgentFramework.Stream.Table do
   writes no time (F-322), so `read_at` is not a sign that `Stream` still reads. `Stream` is the
   one writer; any process may open the file and read.
 
+  `compacting` is the fold's own field again (F-884), as JSON (`state`, `since`, `why`), NULL when
+  no compaction runs: it stands apart so that a reader of it alone decodes no fold. A row an
+  earlier build wrote has none until `Stream` writes it again.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Stream.Table.open(path)
       iex> CodingAgentFramework.Stream.Table.rows(db, "laptop")
@@ -19,11 +23,13 @@ defmodule CodingAgentFramework.Stream.Table do
   @schema """
   CREATE TABLE IF NOT EXISTS stream_delegates (
     id INTEGER PRIMARY KEY, host TEXT NOT NULL, session TEXT NOT NULL, socket TEXT NOT NULL,
-    transcript TEXT NOT NULL, fold BLOB NOT NULL, written_at INTEGER NOT NULL,
+    transcript TEXT NOT NULL, fold BLOB NOT NULL, written_at INTEGER NOT NULL, compacting TEXT,
     UNIQUE (host, session));
   CREATE TABLE IF NOT EXISTS stream_reads (host TEXT PRIMARY KEY, read_at INTEGER NOT NULL);
   """
+  # `compacting` is not read here: `to_row/1` gives the fold's own.
   @columns ~w(id session socket transcript fold written_at)a
+  @added [stream_delegates: ["compacting TEXT"]]
 
   @type db :: Store.db()
 
@@ -51,7 +57,21 @@ defmodule CodingAgentFramework.Stream.Table do
 
   @doc "Opens (and creates) the file at `path`, with the tables."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
+
+  @doc """
+  The `compacting` of `host`'s `session` as its column holds it (F-884): the fold's field as JSON,
+  or nil. One read by the unique key, for a reader that wants no more of the row.
+  """
+  @spec compacting(db, String.t(), String.t()) :: String.t() | nil
+  def compacting(db, host, session) do
+    sql = "SELECT compacting FROM stream_delegates WHERE host = ?1 AND session = ?2"
+
+    case Store.query(db, sql, [host, session]) do
+      [[text]] -> text
+      [] -> nil
+    end
+  end
 
   @doc """
   A host's rows and the time of the last read that wrote (the first, or one that changed a
@@ -104,17 +124,21 @@ defmodule CodingAgentFramework.Stream.Table do
     at = read_at || System.os_time(:millisecond)
 
     rows =
-      for {session, d} <- puts,
-          do: [host, session, d.socket, d.transcript, {:blob, :erlang.term_to_binary(d.fold)}, at]
+      for {session, d} <- puts do
+        fold = {:blob, :erlang.term_to_binary(d.fold)}
+        compacting = d.fold[:compacting] && Store.text(d.fold.compacting)
+        [host, session, d.socket, d.transcript, fold, at, compacting]
+      end
 
     Store.transaction(db, fn ->
       ids =
         Enum.flat_map(rows, fn row ->
           db
           |> Store.query(
-            "INSERT INTO stream_delegates (host, session, socket, transcript, fold, written_at) " <>
-              "VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (host, session) DO UPDATE SET " <>
-              "fold = excluded.fold, written_at = excluded.written_at RETURNING id",
+            "INSERT INTO stream_delegates (host, session, socket, transcript, fold, written_at, " <>
+              "compacting) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (host, session) DO " <>
+              "UPDATE SET fold = excluded.fold, written_at = excluded.written_at, " <>
+              "compacting = excluded.compacting RETURNING id",
             row
           )
           |> List.flatten()

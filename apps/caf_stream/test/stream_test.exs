@@ -281,6 +281,45 @@ defmodule CodingAgentFramework.StreamTest do
     assert later > at
   end
 
+  # F-884, Compaction.tla's Break_Compaction_KeepAtFailed and Break_Compaction_KeepAtBoot: a read
+  # that failed, or none since a start, never ends it and never leaves it running.
+  test "a compaction is unknown after a failed read and a restart, until the log is read", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    s = hold!(ctx, "c1")
+    {:ok, %{uuid: u}} = Stream.write(s, "c1", {:message, "then idle"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+    log = Path.join([ctx.dir, "streams", "c1", "events.jsonl"])
+    status = &(JSON.encode!(Map.merge(%{type: "system", subtype: "status"}, &1)) <> "\n")
+    shown = fn -> with({:ok, %{rows: [row]}} <- Table.rows(db, "test"), do: row.compacting) end
+
+    # The stand-in ends its log with half a line, which this one's newline ends.
+    File.write!(log, "\n" <> status.(%{status: "compacting"}), [:append])
+    assert {:ok, [_]} = Stream.read(s) |> ids()
+    assert %{state: :running, since: since, why: nil} = shown.()
+
+    File.chmod!(log, 0o000)
+    assert {:ok, %{ids: [_], failed: [{"c1", _}]}} = Stream.read(s)
+    assert shown.() == %{state: :unknown, since: since, why: "unread"}
+    assert {:ok, %{ids: [], failed: [{"c1", _}]}} = Stream.read(s)
+
+    File.chmod!(log, 0o600)
+    assert {:ok, [id]} = Stream.read(s) |> ids()
+    assert shown.() == %{state: :running, since: since, why: nil}
+
+    :ok = GenServer.stop(s)
+    me = self()
+    s = start!(ctx, notify: &send(me, {:cue, &1}))
+    assert_receive {:cue, %{topic: "stream:test", ids: [^id]}}, scaled(5_000)
+    assert shown.() == %{state: :unknown, since: since, why: "restart"}
+    assert {:ok, [^id]} = Stream.read(s) |> ids()
+    assert shown.() == %{state: :running, since: since, why: nil}
+
+    File.write!(log, status.(%{status: nil, compact_result: "success"}), [:append])
+    assert {:ok, [^id]} = Stream.read(s) |> ids()
+    assert shown.() == nil
+    assert Table.compacting(db, "test", "c1") == nil
+  end
+
   # F-355's new-2: a stop reads its session's log alone just before it acts. A turn the
   # delegate began by itself since the last read (a later `init` while idle) is in the row it
   # answers, saved, and every other session is left unread.
