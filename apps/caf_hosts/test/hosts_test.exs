@@ -319,6 +319,82 @@ defmodule CodingAgentFramework.HostsTest do
              Hosts.reach(c.hosts, "mac", :place, 5_000)
   end
 
+  describe "a host for a node (F-891)" do
+    setup c do
+      mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+      # The profile is a link, as on a real host: a new one is another directory behind it.
+      profile(c, "one")
+      %{node: pool(c, %{"mac" => %{host: mac, dir: "/caf", pool: true, node: true}}, :node)}
+    end
+
+    # Publishes the programs' directory `name`, with `changed` in place of the ones there.
+    defp profile(c, name, changed \\ []) do
+      dir = Path.join(c.dir, "profile-#{name}")
+      File.mkdir_p!(dir)
+      kept = File.ls!(c.bin) -- for({program, _} <- changed, do: to_string(program))
+      for file <- kept, do: File.cp_r!(Path.join(c.bin, file), Path.join(dir, file))
+
+      for {program, body} <- changed do
+        path = Path.join(dir, to_string(program))
+        File.write!(path, "#!#{program!(:sh)}\n#{body}\n")
+        File.chmod!(path, 0o755)
+      end
+
+      File.rm_rf!(c.bin)
+      File.ln_s!(dir, c.bin)
+    end
+
+    defp place(c), do: Hosts.reach(c.node, "mac", :place, 5_000)
+
+    test "its git and netcat are asked once for each profile it publishes", c do
+      assert {:ok, _} = place(c)
+      assert ssh_count(c) == 2
+      for _ <- 1..3, do: assert({:ok, _} = place(c))
+      assert ssh_count(c) == 5
+
+      profile(c, "two")
+      assert {:ok, _} = place(c)
+      assert ssh_count(c) == 7
+    end
+
+    test "a git too old is refused by name, and the host joins with its next profile", c do
+      real = File.read_link!(Path.join(c.bin, "git"))
+      profile(c, "old", git: "echo 'git version 2.42.4'")
+      assert place(c) == {:refused, {:old_git, "mac", "git version 2.42.4"}}
+      assert ssh_count(c) == 2
+      # The same profile says the same: it is not asked again.
+      assert place(c) == {:refused, {:old_git, "mac", "git version 2.42.4"}}
+      assert ssh_count(c) == 3
+      assert Hosts.held(c.node, "mac") == {:refused, {:old_git, "mac", "git version 2.42.4"}}
+
+      profile(c, "new", git: "exec #{real} \"$@\"")
+      assert {:ok, _} = place(c)
+    end
+
+    test "another netcat than the profile's is refused by its path", c do
+      profile(c, "bsd", nc: "echo 'usage: nc [-46CDdFhklNnrStUuvZz] [-I length]' >&2; exit 1")
+      nc = Host.caf_path() <> "/nc"
+      assert place(c) == {:refused, {:other_netcat, "mac", nc}}
+    end
+
+    test "a check with no answer is unknown, and nothing is kept from it", c do
+      assert {:ok, _} = place(c)
+      profile(c, "cut", git: "exit 1")
+      assert place(c) == {:unknown, {:node_check, "mac"}}
+      assert %{"mac" => %{state: :ready}} = Hosts.states(c.node)
+      # Asked again at the next placement, of the same profile.
+      before = ssh_count(c)
+      assert place(c) == {:unknown, {:node_check, "mac"}}
+      assert ssh_count(c) == before + 2
+    end
+
+    test "a host with no profile is refused by name", c do
+      File.rm!(c.bin)
+      File.write!(c.bin, "")
+      assert place(c) == {:refused, {:no_facts, "mac", [:profile]}}
+    end
+  end
+
   # F-332: the locale a host declares is the one every command there runs in; a host that lacks
   # it is refused at the placement with what its `locale charmap` printed, never run in `C`.
   test "a host that lacks the locale it declares is refused with the reason", c do

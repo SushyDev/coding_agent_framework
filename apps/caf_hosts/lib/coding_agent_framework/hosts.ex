@@ -31,6 +31,20 @@ defmodule CodingAgentFramework.Hosts do
     * a published locale that is not its entry's: `{:refused, {:other_locale, host, locale,
       published}}`.
 
+  **A host for a node** (F-891): a pool host reached as `caf` whose entry says `node: true`. A
+  node needs a git of 2.43 or later and the netcat of the module's profile (LibreSSL's), so such
+  a host also answers:
+
+    * a git too old: `{:refused, {:old_git, host, version}}`, `version` what `git --version`
+      printed;
+    * another netcat at the published path: `{:refused, {:other_netcat, host, path}}`;
+    * no profile there: `{:refused, {:no_facts, host, [:profile]}}`;
+    * no whole answer to this check: `{:unknown, {:node_check, host}}`. Nothing is kept from it.
+
+  Both programs change only with the published profile. So the check runs once for each profile,
+  known by its path in the store, which the read of the files prints too: one more ssh on the
+  first placement, and none until the profile changes. Its answer is kept, a refusal too.
+
   **An awake host** (F-663): an entry with `awake: true` keeps its macOS host from sleeping
   while caf's work runs there. Its host is `awake` (`CodingAgentFramework.Host.awake_argv/3`),
   so each held program and each host side of a copy's sync or setup step runs beside
@@ -96,7 +110,8 @@ defmodule CodingAgentFramework.Hosts do
   # The directory the host module publishes its files in (F-367, F-375).
   @facts "/etc/caf-host"
   # Reads each named file there with the shell's builtins alone, so no program is needed before
-  # the programs are known: a line `<tag>\t<line>` for each of its lines, or `missing\t<tag>`.
+  # the programs are known: a line `<tag>\t<line>` for each of its lines, or `missing\t<tag>`. An
+  # argument past the pairs is a directory, whose path with no link in it is the line `profile`.
   @read_facts ~S"""
   while [ $# -gt 1 ]; do
     tag=$1 file=$2; shift 2
@@ -106,7 +121,21 @@ defmodule CodingAgentFramework.Hosts do
       printf 'missing\t%s\n' "$tag"
     fi
   done
+  if [ $# -gt 0 ] && cd -P -- "$1" 2>/dev/null; then printf 'profile\t%s\n' "$(pwd -P)"; fi
   """
+
+  # What a node's git and netcat say they are: git's one line, then nc's usage, whose exit status
+  # differs between netcats. A git that fails ends it, which is no answer.
+  @node_programs ~S"""
+  git=$("$1" --version) || exit 1
+  printf '%s\n' "$git"
+  nc=$("$2" -h 2>&1)
+  printf '%s\n' "$nc"
+  """
+  # `show-ref --exists`, which a node's git commands use, came in git 2.43.
+  @git {2, 43}
+  # Only LibreSSL's netcat takes a certificate with `-C`: OpenBSD's own reads `-C` as CRLF.
+  @netcat "-C certfile"
 
   # The file the host module writes for a pool host's PostgreSQL server (F-372): its socket's
   # directory, its port and its psql.
@@ -156,6 +185,7 @@ defmodule CodingAgentFramework.Hosts do
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
   `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`),
+  `node: true` for a pool host a node is to run on (F-891; see the module doc),
   `awake: true` for a host kept awake while work runs there (F-663; a boolean, `false` when
   left out, and any other value stops the start with `{:refused, {:awake, name}}`), and
   `copies_max` and `copies_floor`, the bounds eviction keeps its copies within (`copies/1`);
@@ -175,11 +205,11 @@ defmodule CodingAgentFramework.Hosts do
   @spec reach(GenServer.server(), String.t(), mode, pos_integer) ::
           {:ok, entry} | {:refused, term} | {:unknown, term}
   def reach(hosts, name, mode, timeout) when mode in [:place, :reach] do
-    with {:ok, %{decl: decl, kept: kept, facts: facts}} <- call(hosts, {:get, name}) do
+    with {:ok, %{kept: kept} = got} <- call(hosts, {:get, name}) do
       case {mode, kept} do
         {:reach, %{state: :ready, entry: entry}} -> {:ok, entry}
         {:reach, %{due: false} = kept} -> from_kept(name, kept)
-        _ -> find(hosts, name, %{decl: decl, kept: kept, facts: facts}, timeout)
+        _ -> find(hosts, name, got, timeout)
       end
     end
   end
@@ -415,10 +445,13 @@ defmodule CodingAgentFramework.Hosts do
 
     answer =
       if Map.get(decl, :pool) == true and Host.caf?(decl.host),
-        do: read_facts(name, decl, got.facts, timeout),
+        do: read_facts(hosts, name, got, timeout),
         else: probe(name, decl, got.kept, timeout)
 
-    GenServer.cast(hosts, {:found, name, begun, answer})
+    # A check with no answer says nothing of the host, so what was kept stays.
+    if not match?({:unknown, _}, answer),
+      do: GenServer.cast(hosts, {:found, name, begun, answer})
+
     answer
   end
 
@@ -433,8 +466,10 @@ defmodule CodingAgentFramework.Hosts do
 
   # F-375: a caf pool host's programs and locale, from the files its module publishes, in one
   # ssh. The module's own check refuses an old rsync, so its version is not asked.
-  defp read_facts(name, decl, facts, timeout) do
+  defp read_facts(hosts, name, %{decl: decl, facts: facts} = got, timeout) do
+    node? = Map.get(decl, :node) == true
     files = ["programs", Path.join(facts, "programs"), "locale", Path.join(facts, "locale")]
+    files = if node?, do: files ++ [Host.caf_path()], else: files
 
     with {:ok, %{status: 0, output: out}} <-
            Shell.run(decl.host, "/bin/sh", ["-c", @read_facts, "sh" | files], timeout: timeout),
@@ -444,13 +479,54 @@ defmodule CodingAgentFramework.Hosts do
          [locale | _] = locales,
          true <- locale == decl.host.locale || {:other_locale, locale},
          text = Enum.map_join(for({"programs", l} <- lines, do: l), &(&1 <> "\n")),
-         {:ok, programs} <- Programs.read(decl.host, text, needs(decl.host)) do
+         {:ok, programs} <- Programs.read(decl.host, text, needs(decl.host)),
+         profile = for({"profile", l} <- lines, do: l),
+         :ok <-
+           if(node?, do: node(hosts, name, got.checked, profile, programs, timeout), else: :ok) do
       {:ok, entry(decl, %{programs | charmap: "UTF-8"})}
     else
+      {:node, answer} -> answer
       [_ | _] = missing -> {:refused, {:no_facts, name, missing}}
       {:other_locale, locale} -> {:refused, {:other_locale, name, decl.host.locale, locale}}
       {:refused, {:not_found, missing}} -> {:refused, {:no_program, name, missing}}
       _no_answer -> {:refused, {:host_away, name}}
+    end
+  end
+
+  # F-891: whether a node can run on the host, asked once for each profile it publishes.
+  defp node(_hosts, name, _checked, [], _programs, _timeout),
+    do: {:node, {:refused, {:no_facts, name, [:profile]}}}
+
+  defp node(_hosts, _name, {profile, answer}, [profile], _programs, _timeout), do: answer
+
+  defp node(hosts, name, _checked, [profile], %{paths: paths} = programs, timeout) do
+    argv = ["-c", @node_programs, "sh", paths.git, paths.nc]
+
+    with {:ok, %{status: 0, output: out}} <-
+           Shell.run(programs.host, "/bin/sh", argv, timeout: timeout),
+         ["git version " <> _ = git, usage] <- String.split(out, "\n", parts: 2),
+         true <- String.trim(usage) != "" do
+      answer =
+        cond do
+          git_version(git) < @git -> {:node, {:refused, {:old_git, name, git}}}
+          not String.contains?(usage, @netcat) -> other_netcat(name, paths.nc)
+          true -> :ok
+        end
+
+      GenServer.cast(hosts, {:checked, name, profile, answer})
+      answer
+    else
+      _no_answer -> {:node, {:unknown, {:node_check, name}}}
+    end
+  end
+
+  defp other_netcat(name, path), do: {:node, {:refused, {:other_netcat, name, path}}}
+
+  # `git version 2.43.0`, or `git version 2.39.5 (Apple Git-154)`.
+  defp git_version(line) do
+    case Regex.run(~r/\Agit version (\d+)\.(\d+)/, line) do
+      [_, major, minor] -> {String.to_integer(major), String.to_integer(minor)}
+      nil -> {0, 0}
     end
   end
 
@@ -527,6 +603,8 @@ defmodule CodingAgentFramework.Hosts do
     decls = Map.new(Keyword.fetch!(opts, :hosts), fn {name, decl} -> {name, declare(decl)} end)
     s = %{decls: decls, retry: Keyword.get(opts, :retry, @retry), kept: %{}, pool: nil, db: nil}
     s = Map.put(s, :facts, Keyword.get(opts, :facts, @facts))
+    # Each node host's last check: the profile it was asked of, and its answer.
+    s = Map.put(s, :checked, %{})
 
     # An `awake` that is not a boolean would otherwise read as false, and the host would sleep.
     # F-667: an entry's copy bounds out of shape stop the start, so each entry has its own.
@@ -584,7 +662,7 @@ defmodule CodingAgentFramework.Hosts do
           with %{at: at} = kept <- Map.get(s.kept, name, :none),
                do: Map.put(kept, :due, mono() >= at + s.retry)
 
-        {:reply, {:ok, %{decl: decl, kept: kept, facts: s.facts}}, s}
+        {:reply, {:ok, %{decl: decl, kept: kept, facts: s.facts, checked: s.checked[name]}}, s}
 
       :error ->
         {:reply, {:refused, {:no_host, name}}, s}
@@ -646,6 +724,10 @@ defmodule CodingAgentFramework.Hosts do
       _ -> {:noreply, put_in(s.kept[name], kept(answer, begun))}
     end
   end
+
+  # A read compares the profile, so one kept late from an older find only costs a new check.
+  def handle_cast({:checked, name, profile, answer}, s),
+    do: {:noreply, put_in(s.checked[name], {profile, answer})}
 
   defp pool_state(nil, _now, _expected),
     do: %{beat: nil, state: :none, late: false, expired: false, revision: nil}
