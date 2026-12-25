@@ -3,8 +3,9 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
   # (F-884): typed with and without instructions, automatic, failed, interrupted with Escape,
   # blocked by a hook, retried, cut by the process's death, and a subagent's. It records the
   # screens (`docs/cli-screens.md` S-75), the framework's own readings of them, the session file,
-  # the row and the transcript's lines, and checks only that each case came. Each way to end has a
-  # session of its own, so a case that goes otherwise than planned spoils no other.
+  # the row and the transcript's lines, and checks only that each case came, by the count of
+  # `PostCompact`, which only a success posts. Each way to end has a session of its own, so a case
+  # that goes otherwise than planned spoils no other.
   # Tagged `cli: :record`, so `mix test.cli` leaves it out; run it with
   #
   #     CAF_CLI_RECORDS=<dir> mix test --only cli:record apps/caf_real/test/cli_compaction_pane_test.exs
@@ -36,6 +37,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       held(ctx, "instructions")
       ScriptedApi.release(ctx.api)
       gone(ctx, "instructions")
+      succeeded!(ctx, 2)
     end)
   end
 
@@ -46,6 +48,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       held(ctx, "auto")
       ScriptedApi.release(ctx.api)
       gone(ctx, "auto")
+      succeeded!(ctx, 1)
     end)
   end
 
@@ -56,6 +59,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       held(ctx, "auto-failed")
       ScriptedApi.release(ctx.api)
       gone(ctx, "auto-failed")
+      succeeded!(ctx, 0)
     end)
   end
 
@@ -66,6 +70,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       held(ctx, "failed")
       ScriptedApi.release(ctx.api)
       gone(ctx, "failed")
+      succeeded!(ctx, 0)
     end)
   end
 
@@ -76,6 +81,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       held(ctx, "escape")
       press(ctx, "Escape")
       gone(ctx, "escape")
+      succeeded!(ctx, 0)
     end)
   end
 
@@ -95,6 +101,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
       held(ctx, "after-retries", 3)
       ScriptedApi.release(ctx.api)
       gone(ctx, "after-retries")
+      succeeded!(ctx, 1)
     end)
   end
 
@@ -200,6 +207,9 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
 
     await_screen!(ctx, ctx.main, shown, 30_000)
   end
+
+  # Claude Code waits for this hook before it takes the spinner away, so the count is final here.
+  defp succeeded!(ctx, n), do: assert(count(ctx, "PostCompact") == n)
 
   defp count(ctx, event), do: Enum.count(Timeline.entries(ctx.timeline), &(&1.what == event))
 
@@ -309,7 +319,7 @@ defmodule CodingAgentFramework.Cli.CompactionPaneTest do
   end
 
   defp finish(ctx) do
-    text = Timeline.text(ctx.timeline)
+    text = Timeline.text(ctx.timeline) <> "\n\n" <> asked(ctx)
     path = record(ctx, "timeline", text)
     IO.puts("\nF-884 #{ctx.project}: #{path}\n#{text}")
   end

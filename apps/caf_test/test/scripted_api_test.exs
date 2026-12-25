@@ -13,12 +13,14 @@ defmodule CodingAgentFramework.ScriptedApiTest do
     %{api: api, port: URI.parse(url).port}
   end
 
-  defp ask(ctx, text) do
+  defp ask(ctx, text) when is_binary(text), do: ask(ctx, [%{role: "user", content: text}])
+
+  defp ask(ctx, messages) do
     body =
       JSON.encode!(%{
         stream: true,
         tools: [%{name: "Bash"}],
-        messages: [%{role: "user", content: text}]
+        messages: messages
       })
 
     {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, ctx.port, [:binary, active: false])
@@ -51,6 +53,28 @@ defmodule CodingAgentFramework.ScriptedApiTest do
     ctx = start!(script: %{}, compact: [{:error, 400}])
     assert ctx |> ask(@asks) |> until("scripted bad request") =~ "HTTP/1.1 400"
     assert ctx |> ask(@asks) |> until("message_stop") =~ "Scripted 1."
+  end
+
+  test "a compaction is known by its prompt, whatever follows it" do
+    ctx = start!(script: %{"work" => [{:text, "Noted."}]})
+    prompt = %{role: "user", content: [%{type: "text", text: @asks}]}
+    work = [%{role: "user", content: "go work"}, %{role: "assistant", content: "Noted."}]
+    after_it = [%{role: "system", content: "A reminder."}, %{role: "user", content: "1. More:"}]
+
+    assert ctx |> ask(work ++ [prompt | after_it]) |> until("message_stop") =~ "Scripted 1."
+
+    assert [%{scenario: "compact", titles: [{1, "Work"}], asked: asked}] =
+             ScriptedApi.requests(ctx.api)
+
+    assert [%{role: "user"}, %{role: "system", size: 11, head: "A reminder."}, _] = asked
+  end
+
+  test "an answered compaction prompt is none of a later turn" do
+    ctx = start!(script: %{"work" => [{:text, "Noted."}]})
+    prompt = %{role: "user", content: @asks}
+    later = [%{role: "assistant", content: "No."}, %{role: "user", content: "go work"}]
+    assert ctx |> ask([prompt | later]) |> until("message_stop") =~ "Noted."
+    assert [%{scenario: "work"}] = ScriptedApi.requests(ctx.api)
   end
 
   test "an `:always` step answers every compaction request from there on" do

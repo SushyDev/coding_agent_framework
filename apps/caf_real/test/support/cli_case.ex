@@ -122,6 +122,20 @@ defmodule CodingAgentFramework.CliCase do
     :ok
   end
 
+  @doc """
+  What the scripted model was asked, for a recording's end: one line a Messages API request, with
+  the scenario it was answered as and its messages after the last answer (`ScriptedApi.requests/1`).
+  """
+  def asked(ctx) do
+    lines =
+      for %{asked: asked} = request <- ScriptedApi.requests(ctx.api) do
+        shapes = Enum.map_join(asked, " | ", &"#{&1.role} #{&1.size} #{inspect(&1.head)}")
+        "#{request.status} #{request.scenario}: #{shapes}"
+      end
+
+    Enum.join(["what the model was asked:" | lines], "\n")
+  end
+
   defp seed!(dir) do
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, ".claude.json"), JSON.encode!(%{hasCompletedOnboarding: true}))

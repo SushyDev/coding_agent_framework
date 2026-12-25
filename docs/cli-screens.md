@@ -594,7 +594,8 @@ a `permission` prompt, and the `answer` tool answers it.
   footer says "esc to interrupt". The clock counts from the compaction's start. A failed request
   puts "✻ API error · retrying in 1s · attempt 1/3" in the spinner's place.
 - **Reads**: running; `Screen.activity/2` gives the verb "Compacting conversation" and the clock,
-  and neither on the retry line. **Acts**: `interrupt`, not measured. *Captured* on 2.1.354.
+  and neither on the retry line. **Acts**: `interrupt` (Escape) ends it: the box is idle and holds
+  `/compact` and its hint again. *Captured* on 2.1.354.
 - **Test**: a summary answer held back (`ScriptedApi`'s `compact:` with `:hold`).
 
 ### S-76. Compacted
