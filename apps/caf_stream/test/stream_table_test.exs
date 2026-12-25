@@ -86,7 +86,6 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert {later.offset, Fold.progress(later)} == {42 + byte_size(line), 42}
   end
 
-  # F-893: a row a release before `start_errors` stored, then an init this one reads.
   # F-884: the file a release before `compacting` made, then written by this one.
   test "a file with no compacting column opens, reads none, and takes one", ctx do
     path = Path.join(TestHost.test_dir(), "older.db")
@@ -116,6 +115,7 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert Table.compacting(db, @host, "s2") == nil
   end
 
+  # F-893: a row a release before `start_errors` stored, then an init this one reads.
   test "a fold stored before the start's errors loads whole, with none", %{db: db, fold: fold} do
     rewrite(db, :erlang.term_to_binary(Map.delete(fold, :start_errors)))
 
