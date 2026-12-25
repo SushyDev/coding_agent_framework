@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
   rewrite, whether or not the row holds an old path. It takes the row's decoded value (and the
   columns it names, in order) and gives the value to store: `Transcripts.Table.moved/1` makes a
   transcript's fold one the next read takes as rewritten, and `Mailbox.Table.moved_from_byte/2`
-  makes a row not settled read its transcript from the start. Both keep nothing that points at
+  makes a row not settled read its transcript from the start, and `Transcripts.Fold.moved_place/1`
+  makes a delegate's stored place read its next chunk as rewritten. Both keep nothing that points at
   a byte a rewrite may have moved.
 
   **Decoding.** A term is read with `:erlang.binary_to_term/1`, without `:safe`, so an atom
@@ -67,6 +68,8 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
     [
       column(caf, "main_starts", "start", :term),
       column(caf, "delegates", "start", :term),
+      column(caf, "delegates", "place", :term, {Transcripts.Fold, :moved_place, []}),
+      column(caf, "handover_rows", "data", :term),
       column(caf, "stream_delegates", "fold", :term),
       column(caf, "transcripts_sessions", "fold", :term, {Transcripts.Table, :moved, []}),
       column(
@@ -95,7 +98,7 @@ defmodule CodingAgentFramework.HomeMove.Encoded do
       iex> alias CodingAgentFramework.HomeMove.Encoded
       iex> place = Encoded.place(["/h"])
       iex> {length(place.("/h/caf.db").declared), place.("/h/caf.db").ours, place.("/x/a.db").ours}
-      {5, true, false}
+      {7, true, false}
   """
   @spec place([String.t()]) :: (String.t() -> %{declared: [column], ours: boolean})
   def place(homes) do

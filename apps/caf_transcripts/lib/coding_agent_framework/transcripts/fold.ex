@@ -721,6 +721,25 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     ArgumentError -> {:refused, :bad_place}
   end
 
+  @doc """
+  A stored place's term (`place_binary/1`'s) as a home move leaves it once it rewrote the
+  transcripts (F-815): a place that read some bytes gets the seam `<<0>>`, as `moved/1` gives a
+  fold, so its next chunk reads as rewritten and is folded again from its mark. The offset is
+  kept. Any other term is left as it is.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> place = Map.put(Fold.place("m"), :read, %{offset: 9, seam: "x"})
+      iex> {_, moved} = Fold.moved_place({Fold.place_version(), place})
+      iex> {moved.read, Fold.moved_place(:other)}
+      {%{offset: 9, seam: <<0>>}, :other}
+  """
+  @spec moved_place(term) :: term
+  def moved_place({version, %{read: %{offset: offset} = read} = place})
+      when is_integer(offset) and offset > 0,
+      do: {version, %{place | read: %{read | seam: <<0>>}}}
+
+  def moved_place(other), do: other
+
   @doc "The version of what a stored place holds: raised with any change of it."
   @spec place_version() :: pos_integer
   def place_version, do: @place_version

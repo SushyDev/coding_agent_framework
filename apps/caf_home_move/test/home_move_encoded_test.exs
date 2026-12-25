@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   # with only databases, so each test moves one tree, as this VM's own user, with no chown.
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Delegates, HomeMove, Mailbox, Sessions, Store, Stream, Transcripts}
+  alias CodingAgentFramework.{Delegates, Handover, HomeMove, Mailbox, Sessions, Store, Stream}
+  alias CodingAgentFramework.Transcripts
   alias CodingAgentFramework.HomeMove.{Encoded, Files, Journal}
   alias CodingAgentFramework.Jobs.Table, as: Jobs
   alias CodingAgentFramework.Mains.Starts
@@ -64,7 +65,16 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
       with_db(Delegates.Table.open(caf), fn db ->
         id = Delegates.Table.waiting(db, delegate(%{cwd: w}))
         Delegates.Table.update(db, id, status: "finished")
-        {"delegates", "start"}
+        # A finished delegate's place (F-834): an offset into its transcript, and its seam.
+        place = %{Transcripts.Fold.place("m") | seen: ["#{w}/x"]}
+        place = Map.put(place, :read, %{offset: 200, seam: "#{w}\"}\n"})
+        Delegates.Table.update(db, id, place: Transcripts.Fold.place_binary(place))
+        [{"delegates", "start"}, {"delegates", "place"}]
+      end),
+      with_db(Handover.Table.open(caf), fn db ->
+        row = %{agent: "m", state: :failed, attempt: 1, act: 3, since: 1, target: %{}}
+        Handover.Table.save(db, "h", [Map.merge(row, %{reason: {:copy, w}, passed: false})], [])
+        {"handover_rows", "data"}
       end),
       with_db(Stream.Table.open(caf), fn db ->
         fold = %{Stream.Fold.new() | last_result: %{"cwd" => w}}
@@ -194,6 +204,15 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
 
     assert start(c.new, "main_starts") == %{cwd: w, argv: [~c"#{w}/bin"]}
     assert start(c.new, "delegates") == %{cwd: w}
+
+    # The delegate's place: its paths moved, its offset kept, and its next chunk refolds.
+    [[bytes]] = read(c.new, Places.caf_db(), "SELECT place FROM delegates")
+    assert {:ok, place} = Transcripts.Fold.place_from_binary(bytes)
+    assert {place.seen, place.read} == {["#{w}/x"], %{offset: 200, seam: <<0>>}}
+
+    {:ok, db} = Handover.Table.open(caf)
+    assert [%{agent: "m", reason: {:copy, ^w}}] = Handover.Table.rows(db, "h")
+    Store.let_go(db)
 
     {:ok, db} = Stream.Table.open(caf)
 
