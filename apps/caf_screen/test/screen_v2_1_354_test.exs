@@ -75,9 +75,9 @@ defmodule CodingAgentFramework.Screen.V2_1_354Test do
     "box-newline-ctrl-l" => %{state: :idle, box: {:lines, ["first line", "second lineQ"]}},
     "box-paste-fold" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]"}},
     "box-paste-fold-ctrl-l" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]Q"}},
-    "api-retrying" => %{state: :running},
-    "api-retrying-529" => %{state: :running},
-    "api-retrying-timeout" => %{state: :running},
+    "api-retrying" => %{state: :running, retrying: true},
+    "api-retrying-529" => %{state: :running, retrying: true},
+    "api-retrying-timeout" => %{state: :running, retrying: true},
     "api-error-500" => %{
       state: :idle,
       box: :empty,

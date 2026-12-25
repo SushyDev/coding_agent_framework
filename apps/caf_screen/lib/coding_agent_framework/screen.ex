@@ -53,7 +53,10 @@ defmodule CodingAgentFramework.Screen do
       is the release's retry line ("Request timed out. · Retrying in 2s · attempt 2/2") or its
       spinner ("Roosting… (running Stop hooks… 1/2 · 0s)"): between two tries, and while the
       turn's Stop hooks run, the footer says nothing, yet the turn still runs. An ended turn's
-      `… · done` line in that place is no spinner;
+      `… · done` line in that place is no spinner. It has `retrying: true` when that line is the
+      retry line, and `compacting: %{elapsed_s: seconds | nil}` when it is the spinner of a
+      compaction, with its clock (F-884). A retry line does not say what is tried again, and a
+      spinner that runs the compaction's hooks is not one of these;
     * `%{state: :usage_limit_wait, at: time}`: Claude Code's own wait at a usage limit, `at` the
       time its notice under the box names as drawn ("Continuing automatically at <time> · Esc to
       cancel"), or nil past that time, when the notice names none ("Continuing shortly · Esc to
@@ -112,7 +115,12 @@ defmodule CodingAgentFramework.Screen do
             optional(:login) => :success
           }
           | %{state: :logged_out, reason: :expired | :logged_out}
-          | %{required(:state) => :running, optional(:login) => :success}
+          | %{
+              required(:state) => :running,
+              optional(:login) => :success,
+              optional(:retrying) => true,
+              optional(:compacting) => %{elapsed_s: non_neg_integer | nil}
+            }
           | %{
               required(:state) => :dialog,
               required(:kind) => atom,
@@ -792,11 +800,8 @@ defmodule CodingAgentFramework.Screen do
         wait ->
           {:ok, %{state: :usage_limit_wait, at: wait_time(wait)}}
 
-        Enum.any?(footer, &String.contains?(&1, reading.running)) ->
-          login({:ok, %{state: :running}}, before, reading)
-
-        runs?(head, reading) ->
-          login({:ok, %{state: :running}}, before, reading)
+        Enum.any?(footer, &String.contains?(&1, reading.running)) or runs?(head, reading) ->
+          login({:ok, running(head, reading)}, before, reading)
 
         length(inside) == 1 ->
           idle = %{state: :idle, box: box_text(first, reading)}
@@ -819,6 +824,17 @@ defmodule CodingAgentFramework.Screen do
   # to try again), or its spinner line (the turn's Stop hooks run with no footer that says so).
   defp runs?(head, reading),
     do: Regex.match?(reading.retrying, head) or Regex.match?(reading.spinner, head)
+
+  # What that line says of the turn that runs: a request tried again, or a compaction (F-884).
+  defp running(head, %{activity: parts} = reading) do
+    compacting = parts.compacting
+
+    case Regex.match?(reading.retrying, head) || spinner(head, parts) do
+      true -> %{state: :running, retrying: true}
+      %{verb: ^compacting, elapsed_s: s} -> %{state: :running, compacting: %{elapsed_s: s}}
+      _other -> %{state: :running}
+    end
+  end
 
   # An ended turn whose last message, under its `done` line or not, is a logged-out line (no
   # ended turn, then) or the release's error line: the turn ended in an error after its last
