@@ -1481,8 +1481,9 @@ and a crash is healed by its supervisor, deterministically, from the rows.
 - **One build, two roles** (F-891). The config's `role` starts the app as an *instance* or as the
   *node* of another host. The tree is two lists of children, one after the other: the parts that
   run beside the agents, then the parts that hold a row or a decision of the whole instance. An
-  instance starts both. A node starts those of the first list it has a use for, then two of its
-  own: its end of the link (`Link.Node`) and `Logins.Facts` (`Config.node_parts/0`). `Registry`,
+  instance starts both. A node starts those of the first list it has a use for, then three of its
+  own: its end of the link (`Link.Node`), `Sessions.Node`, which carries out the instance's orders,
+  and `Logins.Facts` (`Config.node_parts/0`). `Registry`,
   `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
   So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
@@ -2378,12 +2379,12 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | Topic | Sent by | Reaches, beside the `Tracker` (which reads every topic) |
 |---|---|---|
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
-| `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit) |
+| `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
 | `tracker:loaded` (`part`: a row kind, no `ids`) | `Tracker`, once per kind after its start, when the kind's sources are all read (F-866) | none; an app that was answered `:loading` asks again |
-| `sessions:<host>` | `Sessions` | `Delegates`, `Mailbox`, `Mover`, `Scheduler`, `Mains` (a start that runs or is refused), `Prompts`, `AbsentMains`, `Limits` (a limit's phase moved, or a person's answer), the app's end of an owner's services |
+| `sessions:<host>` | `Sessions` | `Delegates`, `Mailbox`, `Mover`, `Scheduler`, `Mains` (a start that runs or is refused), `Prompts`, `AbsentMains`, `Limits` (a limit's phase moved, or a person's answer), a node's `Sessions.Node` (F-891), the app's end of an owner's services |
 | `mains:<host>` | `Mains` | `Scheduler` (a main session's start ended) |
 | `transcripts:<host>:<account>` | `Transcripts` | `Delegates`, `Mailbox` (a waiter row's lines are read only on this cue, the waiters' and the take bound), `Usage` (a transcript's limit line, F-185), `Limits` (an agent's limit line, and a turn after it), `Interventions` (an interrupt line, F-194), `Refusals` (a refused call, F-381) |
 | `delegates:<host>` | `Delegates` | `Mailbox`, `Scheduler` (a delegate's work ended) |
@@ -5665,8 +5666,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   account, and at its start the rows of a host that its config names no node on. When its link is first
   up after its start, a node checks each account's login once.
 
-- **The orders on a node** (F-891, `StartLink.tla`, `StreamLink.tla`, `Sessions.Node`). Built, and not
-  started by a node yet. It carries out the instance's starts, messages and ends, one at a time for
+- **The orders on a node** (F-891, `StartLink.tla`, `StreamLink.tla`, `Sessions.Node`). A node starts
+  it. Every start is refused, `:no_checkout`, until `HostGit` brings a commit to the node. It carries out the instance's starts, messages and ends, one at a time for
   each agent. It stores a mark before each act, and each order gets one outcome: `done`, `refused` or
   `unknown`. An `unknown` is never tried again: after one of an end, the process may still run on that
   host. The outcome, the facts it makes due and what was told are one commit. A message that did not

@@ -851,8 +851,8 @@ defmodule CodingAgentFramework.Config do
   # The parts of the tree's first list a node starts, then its own (F-891). The rest of that list
   # joins as the units that give a node its agents build it.
   @node_parts [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http] ++
-                [:intake_drain, :registry, :transcripts, :sessions, :link, :login_facts] ++
-                [:login_events]
+                [:intake_drain, :registry, :transcripts, :sessions, :link, :orders] ++
+                [:login_facts, :login_events]
 
   # macOS cuts a unix socket path at 103 bytes (`Holder`). The tmux server's socket,
   # `<home>/tmux.sock`, is the one whose name is fixed, and tmux would fail on it only at its
@@ -1691,11 +1691,12 @@ defmodule CodingAgentFramework.Config do
   @doc """
   The parts a node starts (`role: :node`, F-891), by their keys, in the tree's order: what its
   host's logins and its delegates need, the hooks with their listener and drain, its end of the
-  link to the instance, what tells the instance of the logins, and the reader of failed logins.
+  link to the instance, what carries out the instance's orders, what tells the instance of the
+  logins, and the reader of failed logins.
 
       iex> CodingAgentFramework.Config.node_parts()
       [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http, :intake_drain,
-       :registry, :transcripts, :sessions, :link, :login_facts, :login_events]
+       :registry, :transcripts, :sessions, :link, :orders, :login_facts, :login_events]
   """
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts

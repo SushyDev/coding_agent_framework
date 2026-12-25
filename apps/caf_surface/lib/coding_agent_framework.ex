@@ -1749,6 +1749,7 @@ defmodule CodingAgentFramework do
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
+      orders: Sessions.Node.reads(),
       backgrounds: Backgrounds.reads(),
       waits: %{topics: Waits.Kinds.topics(), cue: &Waits.cue/2},
       prompts: Prompts.reads(),
@@ -2236,17 +2237,38 @@ defmodule CodingAgentFramework do
 
   # What only a node has. The link's store is the node's one file, so a write there and the fact
   # that tells it are one commit.
-  defp node_parts(%{c: c, db: db}) do
+  defp node_parts(%{c: c, db: db} = w) do
     [
-      # `Logins.Facts` starts after it: it is looked up at each event, and asks at its start.
+      # The other two start after it: each is looked up at its event, and reads at its own start.
       {:link,
        fn pid ->
-         up = fn event ->
-           facts = event == {:state, :up} && pid.(:login_facts)
-           if facts, do: Logins.Facts.up(facts), else: :ok
+         told = fn
+           {:state, :up} -> if facts = pid.(:login_facts), do: Logins.Facts.up(facts), else: :ok
+           {:took, _n} -> if orders = pid.(:orders), do: Sessions.Node.look(orders), else: :ok
+           _event -> :ok
          end
 
-         {Link.Node, path: db, commit: c.commit, notify: up}
+         {Link.Node, path: db, commit: c.commit, notify: told}
+       end},
+      {:orders,
+       fn pid ->
+         {:ok, %{node: store}} = Link.Node.status(pid.(:link))
+
+         {
+           Sessions.Node,
+           # A start needs a checkout of its commit, and nothing brings one to a node yet.
+           db: db,
+           host: c.workstation,
+           programs: w.programs,
+           store: store,
+           commit: c.commit,
+           orders: fn -> Link.Node.orders(pid.(:link), 0) end,
+           write: &Link.Node.write(pid.(:link), &1),
+           sessions: pid.(:sessions),
+           stream: pid.(:stream),
+           press: press(c, w),
+           launch: fn _start -> {:refused, :no_checkout} end
+         }
        end},
       {:login_facts,
        fn pid ->

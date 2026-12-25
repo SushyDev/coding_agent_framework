@@ -30,7 +30,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   require Logger
 
-  alias CodingAgentFramework.{Sessions, Store, Stream}
+  alias CodingAgentFramework.{Programs, Sessions, Shell, Store, Stream}
   alias CodingAgentFramework.Sessions.{Facts, Orders, Table}
 
   @again 5_000
@@ -57,8 +57,9 @@ defmodule CodingAgentFramework.Sessions.Node do
     this host adds to it (`claude:`, `worktree:`, `env:` with the start's variables), or
     `{:refused, reason}`. It waits for nothing;
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
-    default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, read by
-    `boot/0` when it is not given. A host whose boot can't be told does not start.
+    default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
+    `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
+    start.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -76,14 +77,32 @@ defmodule CodingAgentFramework.Sessions.Node do
   def look(node), do: GenServer.cast(node, :look)
 
   @doc """
-  The id of this boot of the host, from the kernel. Without it a row written before a loss of power
-  reads as one written since, so a host that gives none is refused.
+  The id of this boot of the host, from the kernel: a file on Linux, and
+  `sysctl -n kern.bootsessionuuid` on macOS. Without it a row written before a loss of power reads
+  as one written since, so a host that gives none is refused.
   """
-  @spec boot(String.t()) :: {:ok, String.t()} | {:refused, {:boot, term}}
-  def boot(path \\ @boot) do
-    case File.read(path) do
-      {:ok, text} -> {:ok, String.trim(text)}
-      {:error, reason} -> {:refused, {:boot, reason}}
+  @spec boot(Programs.t(), String.t()) :: {:ok, String.t()} | {:refused, {:boot, term}}
+  def boot(programs, path \\ @boot) do
+    text =
+      with :darwin <- Programs.os(programs),
+           {:ok, sysctl} <- Programs.fetch(programs, :sysctl) do
+        Shell.run(programs.host, sysctl, ["-n", "kern.bootsessionuuid"], timeout: 5_000)
+      else
+        {:refused, _} = refused -> refused
+        _linux -> File.read(path)
+      end
+
+    case text do
+      {:ok, %{status: 0, output: out}} -> boot_id(out)
+      {:ok, out} when is_binary(out) -> boot_id(out)
+      {_, reason} -> {:refused, {:boot, reason}}
+    end
+  end
+
+  defp boot_id(text) do
+    case String.trim(text) do
+      "" -> {:refused, {:boot, :empty}}
+      id -> {:ok, id}
     end
   end
 
@@ -91,7 +110,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   def init(opts) do
     path = Keyword.fetch!(opts, :db)
 
-    with {:ok, boot} <- if(id = opts[:boot], do: {:ok, id}, else: boot()),
+    with {:ok, boot} <- if(id = opts[:boot], do: {:ok, id}, else: boot(opts[:programs])),
          {:ok, _} <- Table.open(path),
          {:ok, _} <- Stream.Table.open(path),
          {:ok, db} <- Store.open(path, @schema) do

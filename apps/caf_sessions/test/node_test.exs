@@ -351,9 +351,30 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   test "a boot has one id, and a host that gives none is refused", ctx do
     path = Path.join(ctx.dir, "boot_id")
-    assert Sessions.Node.boot(path) == {:refused, {:boot, :enoent}}
+    linux = %{programs() | os: :linux}
+    assert Sessions.Node.boot(linux, path) == {:refused, {:boot, :enoent}}
     File.write!(path, "5f0c\n")
-    assert Sessions.Node.boot(path) == {:ok, "5f0c"}
+    assert Sessions.Node.boot(linux, path) == {:ok, "5f0c"}
+    File.write!(path, "\n")
+    assert Sessions.Node.boot(linux, path) == {:refused, {:boot, :empty}}
+
+    # macOS has no such file. This `sysctl` answers only for the name of the boot's id.
+    sysctl = Path.join(ctx.dir, "sysctl")
+
+    File.write!(
+      sysctl,
+      ~s(#!#{program!(:sh)}\n[ "$*" = "-n kern.bootsessionuuid" ] && echo 7A1E\n)
+    )
+
+    File.chmod!(sysctl, 0o755)
+    mac = %{linux | os: :darwin, paths: Map.put(linux.paths, :sysctl, sysctl)}
+    assert Sessions.Node.boot(mac, path) == {:ok, "7A1E"}
+    none = %{mac | paths: Map.delete(mac.paths, :sysctl)}
+    assert Sessions.Node.boot(none, path) == {:refused, {:boot, {:no_program, :sysctl}}}
+
+    # The host that runs this test has one.
+    assert {:ok, id} = Sessions.Node.boot(programs())
+    assert Sessions.Node.boot(programs()) == {:ok, id}
   end
 
   defp db(ctx), do: Path.join(ctx.dir, "caf.db")
