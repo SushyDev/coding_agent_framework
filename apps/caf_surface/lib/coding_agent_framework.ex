@@ -257,22 +257,35 @@ defmodule CodingAgentFramework do
   # A node (F-891) opens no listener, makes no folder of an instance's parts, and keeps all it
   # stores in its one file.
   defp start_tree(%Config{role: :node} = c, lock) do
+    db = Config.path(c, Places.node_db())
+
     # Before anything is written under the home, as below.
     with :ok <- Home.mark(c),
          {:ok, programs} <- programs(c),
          {:ok, c} <- tools(c, programs),
+         {:ok, tmux} <- server(c),
+         :ok <- mkdirs(c, ["d"]),
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
+         {:ok, holder} <- holder(c, programs),
          {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
          {:ok, declared} <- declare(c),
-         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets), declared) do
-      w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock}
-      Supervisor.start_link(__MODULE__, Map.put(w, :db, Config.path(c, Places.node_db())))
+         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets), declared),
+         {:ok, agents} <- Sessions.Agents.open(db, c.workstation),
+         # No waiter: a node's agents are delegates, and only an interactive session has one.
+         {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, nil),
+         {:ok, _} <- Sessions.remove_settings(agents, accounts) do
+      w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock, db: db}
+
+      Supervisor.start_link(
+        __MODULE__,
+        Map.merge(w, %{tmux: tmux, holder: holder, agents: agents})
+      )
     end
   end
 
   defp start_tree(c, lock) do
     with :ok <- listener_fds(c),
-         :ok <- mkdirs(c),
+         :ok <- mkdirs(c, ["d", Places.part(:jobs), "parts/copies", "ws"]),
          # Before anything else is written under the home, a refused kind included.
          :ok <- Home.mark(c),
          {:ok, programs} <- programs(c),
@@ -296,8 +309,7 @@ defmodule CodingAgentFramework do
 
     with {:ok, tmux} <- server(c),
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
-         {:ok, holder} <-
-           Holder.new(programs, Config.path(c, "d"), Config.options(c, :holder, [])),
+         {:ok, holder} <- holder(c, programs),
          {:ok, agents} <- Sessions.Agents.open(db, c.workstation),
          # `PaneWatch`'s own, read by each pane read, four a second for each agent watched.
          {:ok, pane_agents} <- Sessions.Agents.open(db, c.workstation),
@@ -2336,14 +2348,15 @@ defmodule CodingAgentFramework do
        fn _ ->
          {
            Logins,
-           # A node has no tmux server yet, so a login's window there is refused `:no_login`.
+           # A node has no panel a person logs in from, so a login's window there is refused
+           # `:no_login`.
            accounts: w.accounts,
            host: host,
            db: db,
            run: &auth_status(c, w, &1),
            lent: c.lent,
            notify: notify,
-           tmux: w[:tmux],
+           tmux: if(c.role != :node, do: w[:tmux]),
            sh: login_sh(w.programs),
            login: &auth_login(c, w, &1),
            name: {:via, Elixir.Registry, {names(c.instance), :logins}}
@@ -2442,19 +2455,9 @@ defmodule CodingAgentFramework do
       [
         {:sessions,
          fn pid ->
-           {
-             Sessions,
-             # Mailbox starts after Sessions: it is looked up at each read.
-             # `Mains` declares the main sessions the config names, as agent rows.
-             # A startup dialog the config's `dialogs` does not answer waits on a person
-             # (F-140), who answers it through the inbox (`answer/4`).
-             # One viewer size for the first open and the healer's reopen (F-188's new-2).
-             # A main session's class is `main`, a delegate's `delegate`, as their leases' are.
-             # A screen that shows the login lost marks its account, from a look's task (F-563).
-             # `pane_login:`'s check runs `claude auth status`, so it may take longer than a mark.
-             # F-689: the tidy pass: no pass while a heavy run holds its lease, and each project's
-             # repository, trunk and remote.
-             # F-705: an agent of a project with `test_dbs` launches with `CAF_DB_PREFIX`.
+           # One viewer size for the first open and the healer's reopen (F-188's new-2).
+           # A main session's class is `main`, a delegate's `delegate`, as their leases' are.
+           own = [
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -2464,28 +2467,48 @@ defmodule CodingAgentFramework do
              home: c.home,
              db: db,
              notify: notify,
-             inlet: pid.(:inlet),
-             press: press(c, w),
-             dialog: &Config.dialog(c, &1, &2),
              permission_modes: c.permission_modes,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
-             open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
-             logged_out: &Logins.lost(pid.(:logins), &1, &2, session: &3, timeout: 5_000),
-             pane_login: &Logins.pane_login(pid.(:logins), &1, &2, timeout: 15_000),
-             waiter: %{port: c.ports.intake, secret_file: c.secret_file},
              acts: pid.(:acts),
-             uses: &worktree_uses(c, &1),
-             heavy: fn -> heavy_held(c) end,
-             projects: &tidy_project(c, &1),
-             tidy: c.tidy.at,
-             tidy_cap: c.tidy.cap,
-             tidy_retry: Map.get(c.tidy, :retry),
-             copies: &worktree_copies(c, %{hosts: hosts.(pid), copies: pid.(:copies)}, &1),
-             size: c.viewer,
-             launch_env: w.test_dbs && (&TestDbs.Projects.env(w.test_dbs, &1, &2))
-           }
+             size: c.viewer
+           ]
+
+           {Sessions, own ++ instance_sessions(w, hosts, pid)}
          end}
       ]
+  end
+
+  # What `Sessions` asks the parts and the config of an instance. A node has none of them: its
+  # agents are delegates, with no pane to press in, and mail, leases, projects and copies are the
+  # instance's (F-891). So a node's `Sessions` refuses a sweep, `:no_uses`, and runs no tidy pass.
+  defp instance_sessions(%{c: %{role: :node}}, _hosts, _pid), do: []
+
+  defp instance_sessions(%{c: c} = w, hosts, pid) do
+    [
+      inlet: pid.(:inlet),
+      press: press(c, w),
+      # A startup dialog the config's `dialogs` does not answer waits on a person (F-140), who
+      # answers it through the inbox (`answer/4`).
+      dialog: &Config.dialog(c, &1, &2),
+      # `Mailbox` starts after `Sessions`: it is looked up at each read.
+      open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
+      # A screen that shows the login lost marks its account, from a look's task (F-563).
+      logged_out: &Logins.lost(pid.(:logins), &1, &2, session: &3, timeout: 5_000),
+      # Its check runs `claude auth status`, so it may take longer than a mark.
+      pane_login: &Logins.pane_login(pid.(:logins), &1, &2, timeout: 15_000),
+      waiter: %{port: c.ports.intake, secret_file: c.secret_file},
+      uses: &worktree_uses(c, &1),
+      # F-689: the tidy pass: no pass while a heavy run holds its lease, and each project's
+      # repository, trunk and remote.
+      heavy: fn -> heavy_held(c) end,
+      projects: &tidy_project(c, &1),
+      tidy: c.tidy.at,
+      tidy_cap: c.tidy.cap,
+      tidy_retry: Map.get(c.tidy, :retry),
+      copies: &worktree_copies(c, %{hosts: hosts.(pid), copies: pid.(:copies)}, &1),
+      # F-705: an agent of a project with `test_dbs` launches with `CAF_DB_PREFIX`.
+      launch_env: w.test_dbs && (&TestDbs.Projects.env(w.test_dbs, &1, &2))
+    ]
   end
 
   # The parts that hold a row or a decision of the whole instance.
@@ -3939,8 +3962,11 @@ defmodule CodingAgentFramework do
     end
   end
 
-  defp mkdirs(c) do
-    Enum.reduce_while(["d", Places.part(:jobs), "parts/copies", "ws"], :ok, fn dir, :ok ->
+  defp holder(c, programs),
+    do: Holder.new(programs, Config.path(c, "d"), Config.options(c, :holder, []))
+
+  defp mkdirs(c, dirs) do
+    Enum.reduce_while(dirs, :ok, fn dir, :ok ->
       case File.mkdir_p(Config.path(c, dir)) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:unknown, {Config.path(c, dir), reason}}}
@@ -3948,7 +3974,7 @@ defmodule CodingAgentFramework do
     end)
   end
 
-  # A node runs no agent yet, so its login check needs no git, gh or ssh of its own.
+  # Nothing orders an agent on a node yet, so it needs no git, gh or ssh of its own.
   defp no_tools(c), do: {:ok, %{c | env: Map.put(c.env, :tools, [])}}
 
   # F-351: a reader gives its place at least each half of `Intake`'s `place_stale`, and at
