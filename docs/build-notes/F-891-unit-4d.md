@@ -1,7 +1,7 @@
 # F-891 unit 4d: a node runs delegates
 
 The tree of a node starts the parts that hold and read an agent, on its own file. Nothing orders an
-agent there yet: the orders over the link are unit 4c, and the hooks' listener is unit 5.
+agent there yet: the orders over the link are unit 4e, and the hooks' listener is unit 5.
 
 ## What was built
 
@@ -18,7 +18,7 @@ agent there yet: the orders over the link are unit 4c, and the hooks' listener i
   Now the tree says so itself: a person logs in from a panel, and a node has none.
 
 `Sessions.stop/3` refuses a call with no `press:`, `{:bad, :press}`, for a delegate too. So the node's part
-that carries out an end (unit 4c) passes one, though a node has no `Inlet`.
+that carries out an end (unit 4e) passes one, though a node has no `Inlet`.
 
 An instance's tree is the same: the same parts in the same order, each with the same options.
 
