@@ -9,9 +9,18 @@ defmodule CodingAgentFramework.Backgrounds do
   a forgotten command holds the session, and any move of it, for days. This part tells the
   session's agent in time. It ends no command by itself: only `stop/5` does, when one is asked.
 
-  **The record.** One row per command (`Backgrounds.Table`), made only from the `PostToolUse`
-  row its call left in `Intake`, which names the subagent and the task. A process never makes a
-  row, so the framework's own waiter hook, which runs under the session too, is never listed.
+  **The record.** One row per command (`Backgrounds.Table`), made from the `PostToolUse` row its
+  call left in `Intake`, which names the subagent and the task. A process never makes a row, so
+  the framework's own waiter hook, which runs under the session too, is never listed.
+
+  **A command with no record** is one a `Stop` or `SubagentStop` lists, whose call's hook was not
+  heard. Those lists also name commands that ended long ago, so its row stays only when a process
+  has its output file. Its hook may still come, and then names its owner. Else, after `settle:`,
+  the agent is told once, with `wake: false`, that it counts as the session's own.
+
+  **A command left by its session's process.** That process is gone, as after a move or a crash,
+  and the command still runs. It is the session's own from then on, and the agent is told once,
+  the same way. Claude Code no longer knows it, so `TaskStop` does not end it: `stop/5` does.
 
   **What still runs.** A `Bash` command's process is found by its output file
   (`Backgrounds.Processes`), and from then on its pid and start time say whether it runs. A
@@ -45,6 +54,7 @@ defmodule CodingAgentFramework.Backgrounds do
 
   alias CodingAgentFramework.Backgrounds.{Processes, Stop, Table, Tree}
   alias CodingAgentFramework.{Holder, Intake, Programs}
+  alias CodingAgentFramework.Intake.Background
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Store.{Queued, Skip}
@@ -72,6 +82,8 @@ defmodule CodingAgentFramework.Backgrounds do
   # A stop's list was built before it was posted, so it says nothing of a command that another
   # agent of the session started then. Its own agent's calls all came before it.
   @list_margin 5_000
+  # As long as `Intake` keeps a call's.
+  @kept_command 500
 
   @doc """
   Starts the part. Options: `intake:` (the host's `Intake`, which stores its places),
@@ -100,12 +112,14 @@ defmodule CodingAgentFramework.Backgrounds do
   The background commands not known to have ended, oldest first: `agent`'s, or every agent's.
   Answers `{:ok, rows}`, `{:refused, :no_backgrounds}` or `{:unknown, reason}`.
 
-  No rows does not mean that none runs: a command started before this part first ran, or while
-  it was down past `Intake`'s rows, has no row.
+  No rows does not mean that none runs: a command whose call's hook was not heard has no row until
+  a `Stop` of its session lists it, and a `Monitor` of that kind has none at all.
 
   Each row has `agent`, `task` (what `TaskStop` takes), `kind`, `command`, `owner` (the
   subagent's `agent_id`, or nil for the session) and `owner_type`, `pid` or why it is `unread`,
-  `started_at` and `parked_at`. `only_waits` is false: the framework wrote none of these
+  `started_at` and `parked_at`. `found` is `"call"`, or `"listed"` for a command known only from a
+  `Stop`: its `owner` is not known, and `started_at` is when it was first listed. `left_at` is when
+  its session's process was read gone while it ran on, or nil. `only_waits` is false: the framework wrote none of these
   commands, so each is work. `looks_like` is `"wait"` when the text reads as a sleep or a
   waiting loop. It is for display only: nothing may be ended, or moved, because of it.
 
@@ -117,7 +131,7 @@ defmodule CodingAgentFramework.Backgrounds do
       #=> {:ok, [%{agent: "app-main", task: "b12", kind: "bash", command: "mix test",
       #     owner: "a3f", owner_type: "general-purpose", pid: 4242, unread: nil,
       #     started_at: 1_795_251_600_000, parked_at: nil, only_waits: false, looks_like: nil,
-      #     cancels_run: false, stop: nil}]}
+      #     cancels_run: false, stop: nil, found: "call", left_at: nil}]}
   """
   @spec running(GenServer.server(), String.t() | nil, keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -143,6 +157,7 @@ defmodule CodingAgentFramework.Backgrounds do
   | `{:refused, :no_task}` | No such command is known to run |
   | `{:refused, {:no_pid, %{unread: why, works: :task_stop, by: agent}}}` | Its process is not known, as a `Monitor`'s never is. `TaskStop` by its agent ends it; `ask: true` sends the agent that ask |
   | `{:ok, %{asked: agent}}` | With `ask: true`, for such a command: the ask is stored and wakes the agent |
+  | `{:refused, {:not_left, %{works: :task_stop, by: agent}}}` | With `left: true`, which an agent's own call has: its session still knows the command, so `TaskStop` ends it |
   | `{:refused, {:protected, spared}}` | The command's own process is a protected one; nothing was signaled |
   | `{:unknown, {:protected, spared}}` | It became a protected one after a signal, so it was not ended |
   | `{:unknown, {:left, processes}}` | They still run after the last KILL. `stop/5` may be asked again |
@@ -169,7 +184,7 @@ defmodule CodingAgentFramework.Backgrounds do
   @spec stop(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def stop(backgrounds, agent, task, by, opts \\ []) do
-    request = {:stop, agent, task, by, Keyword.get(opts, :ask, false)}
+    request = {:stop, agent, task, by, Map.new(Keyword.take(opts, [:ask, :left]))}
     call(backgrounds, request, Keyword.put_new(opts, :timeout, @stop_timeout))
   end
 
@@ -312,7 +327,7 @@ defmodule CodingAgentFramework.Backgrounds do
   end
 
   # Spec action Ask. The row says it before the host is read, so a restart goes on with it.
-  def handle_call({:stop, agent, task, by, ask}, from, s) do
+  def handle_call({:stop, agent, task, by, opts}, from, s) do
     Skip.call(s, fn ->
       rows = Table.open_rows(s.db, s.host)
       row = List.last(for %{agent: ^agent, task: ^task} = row <- rows, do: row)
@@ -321,10 +336,13 @@ defmodule CodingAgentFramework.Backgrounds do
         row == nil ->
           {:reply, {:refused, :no_task}, s}
 
+        opts[:left] == true and row.left_at == nil ->
+          {:reply, {:refused, {:not_left, %{works: :task_stop, by: row.agent}}}, s}
+
         is_map_key(s.stops, row.id) ->
           {:noreply, update_in(s.stops[row.id].from, &[from | &1])}
 
-        row.pid == nil and ask ->
+        row.pid == nil and opts[:ask] == true ->
           {:reply, ask_agent(s, row, by), s}
 
         row.pid == nil ->
@@ -483,7 +501,7 @@ defmodule CodingAgentFramework.Backgrounds do
     s = if data["agent_id"], do: park(s, event, data["agent_id"], nil), else: s
 
     case data["background"] do
-      %{"task" => task} = started when is_binary(task) -> add(s, event, data, started)
+      %{"task" => task} = started when is_binary(task) -> heard(s, event, data, started)
       _none -> s
     end
   end
@@ -498,11 +516,14 @@ defmodule CodingAgentFramework.Backgrounds do
           # Whose turn ended: nil is the session's own agent, as in a row's `owner`.
           stopped = if event.event == "SubagentStop", do: data["agent_id"] || :unsaid
 
-          for %{pid: nil} = row <- rows(s, event), row.task not in listed, reduce: s do
-            s when row.owner == stopped -> write(s, row, ended(s))
-            s when row.started_at + @list_margin < event.written_at -> write(s, row, ended(s))
-            s -> s
-          end
+          s =
+            for %{pid: nil} = row <- rows(s, event), row.task not in listed, reduce: s do
+              s when row.owner == stopped -> write(s, row, ended(s))
+              s when row.started_at + @list_margin < event.written_at -> write(s, row, ended(s))
+              s -> s
+            end
+
+          listed(s, event, data, tasks)
 
         _unsaid ->
           s
@@ -520,33 +541,77 @@ defmodule CodingAgentFramework.Backgrounds do
     end
   end
 
-  defp add(s, event, data, started) do
+  # Spec action Record: the call names the owner, also of a command that a `Stop` listed first.
+  defp heard(s, event, data, started) do
+    kind = if started["kind"] == "monitor", do: "monitor", else: "bash"
+
+    fields = %{
+      task: started["task"],
+      owner: data["agent_id"],
+      owner_type: started["agent_type"],
+      tool_use_id: data["tool_use_id"],
+      kind: kind,
+      command: started["command"],
+      output: started["output"],
+      unread: unread(kind, started["output"]),
+      found: "call"
+    }
+
+    case Enum.find(session_rows(s, event), &(&1.task == started["task"])) do
+      nil -> add(s, event, fields)
+      %{found: "listed"} = row -> %{write(s, row, named(row, fields)) | look: true}
+      _heard -> s
+    end
+  end
+
+  # A left command stays the session's: its subagent went with that process. One whose process no
+  # look found is open again, as any command that was just started.
+  defp named(row, fields) do
+    fields = if row.left_at, do: Map.drop(fields, [:owner, :owner_type]), else: fields
+
+    if row.pid,
+      do: fields |> Map.drop([:output, :unread]) |> Map.to_list(),
+      else: fields |> Map.put(:ended_at, nil) |> Map.to_list()
+  end
+
+  # Spec action Adopt, for a command with no record. The list also names commands that ended long
+  # ago, so `judge/4` closes the row of one that no process is found for. One whose output file is
+  # not known could never be found, so it gets no row.
+  defp listed(s, event, data, tasks) do
+    shells = for %{"id" => id, "type" => "shell"} = t <- tasks, is_binary(id), do: {id, t}
+    known = if shells == [], do: [], else: Enum.map(session_rows(s, event), & &1.task)
+
+    for {id, shell} <- shells,
+        id not in known,
+        output = Background.beside(data, id),
+        reduce: s do
+      s ->
+        text = shell["command"]
+        command = if is_binary(text), do: String.slice(text, 0, @kept_command)
+        fields = %{task: id, kind: "bash", command: command, output: output, found: "listed"}
+        add(s, event, Map.put(fields, :unread, unread("bash", output)))
+    end
+  end
+
+  defp session_rows(s, event), do: Table.session_rows(s.db, s.host, event.session_id)
+
+  defp add(s, event, fields) do
     case List.last(Agents.in_sessions(s.agents, [event.session_id])) do
       # No agent of this instance runs that session, so no one here owns the command.
       nil ->
         s
 
       agent ->
-        kind = if started["kind"] == "monitor", do: "monitor", else: "bash"
+        row = %{
+          host: s.host,
+          agent: agent.name,
+          session: event.session_id,
+          session_pid: agent.pid,
+          session_start: agent.proc_start,
+          started_at: event.written_at
+        }
 
-        id =
-          Table.add(s.db, %{
-            host: s.host,
-            agent: agent.name,
-            session: event.session_id,
-            task: started["task"],
-            owner: data["agent_id"],
-            owner_type: started["agent_type"],
-            tool_use_id: data["tool_use_id"],
-            kind: kind,
-            command: started["command"],
-            output: started["output"],
-            unread: unread(kind, started["output"]),
-            session_pid: agent.pid,
-            session_start: agent.proc_start,
-            started_at: event.written_at
-          })
-
+        id = Table.add(s.db, Map.merge(row, fields))
         if id, do: s.notify.(%{topic: "backgrounds", ids: [id]})
         %{s | look: true}
     end
@@ -601,10 +666,13 @@ defmodule CodingAgentFramework.Backgrounds do
         do: tree.found != [],
         else: Processes.runs?(read, pid, row.proc_start)
 
+    changed = if cancels != row.cancels_run, do: [cancels_run: cancels], else: []
+    changed = changed ++ left(s, row, read)
+
     cond do
       is_map_key(s.stops, row.id) -> s
       not runs -> write(s, row, ended(s))
-      cancels != row.cancels_run -> write(s, row, cancels_run: cancels)
+      changed != [] -> write(s, row, changed)
       true -> s
     end
   end
@@ -615,17 +683,28 @@ defmodule CodingAgentFramework.Backgrounds do
         fields = [pid: held.pid, proc_start: held.start, unread: nil, boot: Processes.boot(read)]
         judge(write(s, row, fields), Map.merge(row, Map.new(fields)), read, guards)
 
+      {:none, "not_found"} when row.found == "listed" ->
+        write(s, row, ended(s))
+
       why ->
         session_gone(s, row, read, why)
     end
   end
 
+  # Spec action Adopt, for a command that runs on with its session's process gone.
+  defp left(s, row, read) do
+    if row.left_at == nil and gone?(row, read),
+      do: [left_at: s.clock.(), owner: nil, owner_type: nil, parked_at: nil, own_told: nil],
+      else: []
+  end
+
+  defp gone?(%{session_pid: pid, session_start: start}, read),
+    do: is_integer(pid) and is_binary(start) and not Processes.runs?(read, pid, start)
+
   # With no process of its own to read, a command counts as ended with its session's process.
   defp session_gone(s, row, read, why) do
-    known = is_integer(row.session_pid) and is_binary(row.session_start)
-
     cond do
-      known and not Processes.runs?(read, row.session_pid, row.session_start) ->
+      gone?(row, read) ->
         write(s, row, ended(s))
 
       match?({:none, _}, why) and elem(why, 1) != row.unread ->
@@ -657,7 +736,24 @@ defmodule CodingAgentFramework.Backgrounds do
     end
   end
 
+  # Spec action Adopt. The time counts from the row, so a restart does not start it again.
+  defp tell(s, %{own_told: nil} = row) do
+    now = s.clock.()
+    at = own_since(row)
+    key = key(row) <> if(row.left_at, do: ":left", else: ":own")
+
+    if at && at + s.settle <= now,
+      do: told(s, row, own(row, now), [key: key, wake: false], own_told: now),
+      else: s
+  end
+
   defp tell(s, _row), do: s
+
+  # Since when a command counts as the session's own with no call that says so, or nil. With no
+  # known process, a listed one may have ended, so no one is told of it.
+  defp own_since(%{left_at: at}) when is_integer(at), do: at
+  defp own_since(%{found: "listed", pid: pid} = row) when is_integer(pid), do: row.started_at
+  defp own_since(_row), do: nil
 
   defp told(s, row, text, opts, fields) do
     case s.tell.(row.agent, text, opts) do
@@ -693,6 +789,23 @@ defmodule CodingAgentFramework.Backgrounds do
       "a run, a job or a process, `hold_wait` waits in its place and holds no move."
   end
 
+  defp own(row, now) do
+    runs = "Background command #{row.task} (pid #{row.pid}, `#{line(row.command)}`) still runs, "
+
+    if row.left_at,
+      do:
+        runs <>
+          "as read at #{time(now)} UTC. The process your session had when it started is gone. The " <>
+          "command counts as your own now, and holds no move. `TaskStop` does not know it. If " <>
+          "nothing needs it, `stop_background` with agent `#{row.agent}` and task `#{row.task}` " <>
+          "ends it.",
+      else:
+        runs <>
+          "as read at #{time(now)} UTC. The framework did not hear its start, so it does not know " <>
+          "which agent of your session started it. It counts as your own, and holds a move of this " <>
+          "session until it ends. `TaskStop #{row.task}` ends it."
+  end
+
   defp line(nil), do: "no command text"
   defp line(command), do: command |> String.split() |> Enum.join(" ") |> String.slice(0, 120)
 
@@ -707,6 +820,15 @@ defmodule CodingAgentFramework.Backgrounds do
     now = s.clock.()
     ats = [{row.noted, at + s.settle}, {row.woke, at + s.parked_bound}]
     for {nil, due} <- ats, do: if(due <= now, do: s.retry, else: due - now)
+  end
+
+  defp due(s, %{own_told: nil} = row) do
+    now = s.clock.()
+
+    case own_since(row) do
+      nil -> []
+      at -> [if(at + s.settle <= now, do: s.retry, else: at + s.settle - now)]
+    end
   end
 
   defp due(_s, _row), do: []
@@ -727,9 +849,10 @@ defmodule CodingAgentFramework.Backgrounds do
   defp shown(row) do
     row
     |> Map.take(
-      ~w(agent task kind command owner owner_type pid unread started_at parked_at stop)a
+      ~w(agent task kind command owner owner_type pid unread started_at parked_at stop left_at)a
     )
     |> Map.merge(%{only_waits: false, looks_like: looks_like(row.command)})
+    |> Map.put(:found, row.found || "call")
     |> Map.put(:cancels_run, row.cancels_run && row.cancels_run == 1)
   end
 

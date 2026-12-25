@@ -74,6 +74,19 @@ defmodule CodingAgentFramework.MCPStopBackgroundTest do
     assert_received {:stop, "app-main", "m1", "op", [ask: true]}
   end
 
+  test "an agent asks for its own command only as one its session's earlier process left" do
+    {mcp, acts} = start(backgrounds: {StandIn, self()})
+
+    for agent <- ["app-main", "app-fix"] do
+      assert {:ok, _} =
+               MCP.call(mcp, agent, "stop_background", %{"agent" => agent, "task" => "b1"})
+
+      assert_received {:stop, ^agent, "b1", ^agent, [ask: false, left: true]}
+    end
+
+    assert {:ok, [%{act: "stop_background"}, %{act: "stop_background"}]} = Acts.rows(acts)
+  end
+
   test "no right, a wrong argument and no part are refused, and nothing is asked" do
     {mcp, _acts} = start(backgrounds: {StandIn, self()})
 

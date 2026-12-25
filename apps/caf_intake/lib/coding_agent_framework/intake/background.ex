@@ -79,10 +79,18 @@ defmodule CodingAgentFramework.Intake.Background do
 
   def kept(_data), do: %{}
 
-  defp beside(%{"scratchpad_dir" => "/" <> _ = dir}, id),
+  @doc """
+  The output file of task `id`, from the `scratchpad_dir` that each hook's input carries, or nil.
+
+      iex> alias CodingAgentFramework.Intake.Background
+      iex> Background.beside(%{"scratchpad_dir" => "/t/s1/scratchpad"}, "b1")
+      "/t/s1/tasks/b1.output"
+  """
+  @spec beside(map, String.t()) :: String.t() | nil
+  def beside(%{"scratchpad_dir" => "/" <> _ = dir}, id),
     do: Path.join([Path.dirname(dir), "tasks", id <> ".output"])
 
-  defp beside(_data, _id), do: nil
+  def beside(_data, _id), do: nil
 
   defp started(data, kind, id, output) do
     command =

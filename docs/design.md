@@ -1211,7 +1211,7 @@ commands of a subagent that ends its turn normally: the subagent is parked, and 
 them ends. An interactive session puts no bound on that, so a forgotten command once held a move
 for days. `Backgrounds` (`caf_backgrounds`, one per host) keeps one row per background command in
 the table `backgrounds`: its agent, session, task, command, and the subagent that started it. A row
-is made only from the `PostToolUse` row of the call, which `Intake` keeps with the subagent's
+is made from the `PostToolUse` row of the call, which `Intake` keeps with the subagent's
 `agent_id` and the task. A process never makes a row, so the framework's own waiter hook, which
 runs under the session too, is never listed and never taken for a command.
 
@@ -1231,9 +1231,21 @@ command that ended by then costs nothing. One still parked after 10 min (`parked
 agent, once. The framework ends none of them by itself: the text names the task, which `TaskStop`
 ends. A notice's key is the command's, so a restart tells nothing twice.
 
+**A command with no record** has one from the first `Stop` or `SubagentStop` that lists it (`Adopt`).
+Those lists also name shells that ended long ago, so its row stays only when a process has its output
+file. The row says `found: "listed"`, its `owner` is nil, and `started_at` is when it was listed. The
+call's hook may still come, as another agent's stop can be heard first. It then names the owner
+(`Record`). With none 10 s after the listing, the agent is told once, with `wake: false`, that the
+command counts as its own. A `Monitor` is never found so, since it has no output file.
+
+**A command whose session's process is gone** may run on. The row then has `left_at`, the command is
+the session's own, and its park ends. The agent is told once, 10 s later and in the same way. Such a
+command holds no move, and `TaskStop` does not know it. So the agent itself may end it with
+`stop_background`, which refuses an agent its own command in every other case (`not_left`).
+
 `background_commands/2` (`Backgrounds.running/3`) lists the open commands, cued on `backgrounds`.
-A command whose hook did not reach the framework has no row, so an empty list never means that none
-runs.
+A command whose hook did not reach the framework has no row until a stop lists it, so an empty list
+never means that none runs.
 Each row says `only_waits: false`, since the framework wrote none of these commands, so each is
 work. `looks_like` is `"wait"` when the text reads as a sleep or a waiting loop: for display only,
 and nothing is ended, or moved, because of it (`Break_BackgroundOwner_GuessFromText`).
@@ -6205,7 +6217,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `resume(agent)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a parent's end answers once the claim is taken and its outcome comes as a message (F-709); a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
-| `stop_background(agent, task, ask)` | parent; the operator for any agent | ends every process of an agent's background command, or with `ask` asks the agent to (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`); an act of its own |
+| `stop_background(agent, task, ask)` | parent; the operator for any agent; the agent itself, for a command that an earlier process of its session left | ends every process of an agent's background command, or with `ask` asks the agent to (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`); an act of its own |
 | `hold_wait(on, timeout, note)` | main session | holds a wait on a `run`, a `job`, a `pid`, a `line` of a file, a `service` or a kind the app declares, and answers at once: `held`, or `ended` when it has ended already; one message wakes the caller at its end or at `timeout` (F-888, `Waits.ask/4`, `HeldWait.tla`) |
 | `waits()` | any agent; the operator sees every agent's | the caller's open waits, each with what its last read said |
 | `cancel_wait(id)` | the wait's agent, quietly; the operator, which wakes that agent | cancels a wait; what it waited on goes on. The operator's is an act of its own |

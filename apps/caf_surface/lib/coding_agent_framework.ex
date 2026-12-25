@@ -1461,8 +1461,8 @@ defmodule CodingAgentFramework do
   The background commands of `agent`'s session, or of every session, not known to have ended, in
   the instance the config named `instance` (F-888, `CodingAgentFramework.Backgrounds.running/3`,
   which says each field), oldest first: each with the subagent that started it and its pid. Each
-  change is cued on `backgrounds` (`subscribe/2`). A command started before the part first ran has
-  no row, so no rows does not mean that none runs. `Operator.stop_background/4` ends one:
+  change is cued on `backgrounds` (`subscribe/2`). A command whose start was not heard has no row
+  until a `Stop` lists it, so no rows does not mean that none runs. `Operator.stop_background/4` ends one:
   `cancels_run` says before it whether a `caf-run` run ends too, and `stop` where a stop is.
   Answers `{:ok, rows}`, `{:refused, :no_instance}`, or `{:unknown, reason}`.
 

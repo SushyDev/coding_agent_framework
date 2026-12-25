@@ -187,7 +187,8 @@ defmodule CodingAgentFramework.MCP do
     `{:refused, {:not_ended, status}}`. Refused `:no_sessions` without `sessions:`.
   - `stop_background(agent, task, ask)` (F-888): `Grants.may_fix?/3`, then `Backgrounds.stop/5` of
     the agent's background command, whose answer it is. Each call is an act `stop_background` in
-    `Acts`, its detail the task, written before it and settled by the answer. Refused
+    `Acts`, its detail the task, written before it and settled by the answer. An agent's own call
+    has `left: true`, so it ends only what an earlier process of its session left. Refused
     `:no_backgrounds` without `backgrounds:`.
   - `hold_wait(on, timeout, note)` (F-888): a main session's (`Grants.main_project/2`), then
     `Waits.ask/4`. Any other caller is refused with `why` (`not_main`) and `next`, what a delegate
@@ -866,7 +867,8 @@ defmodule CodingAgentFramework.MCP do
           "waits on ends too: `runs` says canceled, ended or not_known. Never ended: an agent, a " <>
           "tmux or dtach server, another recorded command; `spared` names them. Refused no_pid " <>
           "when its process is not known: `ask: true` then asks its agent to call TaskStop. " <>
-          "Your own command you end with TaskStop.",
+          "Your own command you end with TaskStop. Only one that an earlier process of your " <>
+          "session left, which TaskStop does not know, you end here, with your own name.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -1777,12 +1779,12 @@ defmodule CodingAgentFramework.MCP do
 
     with true <- is_boolean(ask) or {:refused, {:bad, :args}},
          true <- ctx.backgrounds != nil or {:refused, :no_backgrounds},
-         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         {:ok, own} <- may_stop(ctx, caller, agent),
          detail = %{task: task, ask: ask},
          {:ok, act} <-
            Acts.claim(ctx.acts, caller, agent, nil, "stop_background", detail: detail) do
       {mod, server} = ctx.backgrounds
-      outcome = mod.stop(server, agent, task, caller, ask: ask)
+      outcome = mod.stop(server, agent, task, caller, [ask: ask] ++ own)
       Acts.answered(ctx.acts, act, outcome)
       outcome
     end
@@ -2322,6 +2324,16 @@ defmodule CodingAgentFramework.MCP do
     else
       none when is_function(none) -> none.()
       other -> other
+    end
+  end
+
+  # An agent ends its own command with `TaskStop`, which does not know one that an earlier process
+  # of its session left. Which one that is, `Backgrounds` alone reads, on the agent's row.
+  defp may_stop(ctx, caller, agent) do
+    case Grants.may_fix?(ctx.grants, caller, agent) do
+      :ok -> {:ok, []}
+      {:refused, :no_self_fix} -> {:ok, [left: true]}
+      refused -> refused
     end
   end
 
