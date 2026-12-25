@@ -94,6 +94,10 @@ defmodule CodingAgentFramework.Sessions.Table do
   another account, leaves it read as no limit (`Sessions.Limit.belongs?/2`), and the healer
   clears it.
 
+  **A compaction** (F-884; `model/tla/Compaction.tla`): `compacting` is the compaction an
+  interactive session's pane was last read in, as JSON (`Sessions.Compaction`), NULL when none.
+  It names the start it was read of, so a later one reads none.
+
   **The app's metadata** (F-154): `meta` is a map of the embedding app's own keys as JSON
   (`meta_text/1`), given at a start (`Sessions.start/5`'s `meta:`) or set since
   (`Sessions.put_meta/4`), NULL for none. The app reads it back through
@@ -132,7 +136,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at move_waits mcp move_program launch_settings expects)a
+              released_at move_waits mcp move_program launch_settings expects compacting)a
 
   # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
   # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
@@ -152,7 +156,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
-    launch_settings TEXT, expects TEXT,
+    launch_settings TEXT, expects TEXT, compacting TEXT,
     version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -177,8 +181,9 @@ defmodule CodingAgentFramework.Sessions.Table do
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
   # the MCP config files its launch named (F-781c), a refresh's programs (F-788), the live settings
-  # a start's own file held (F-895), what a headless start's init should show (F-893), and the feed
-  # clock's version (F-755): 0 on a row an earlier build wrote, before any stamped change.
+  # a start's own file held (F-895), what a headless start's init should show (F-893), a compaction
+  # that runs (F-884), and the feed clock's version (F-755): 0 on a row an earlier build wrote,
+  # before any stamped change.
   @added [
     agents: [
       "release TEXT",
@@ -211,6 +216,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       "move_program TEXT",
       "launch_settings TEXT",
       "expects TEXT",
+      "compacting TEXT",
       "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
@@ -341,7 +347,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :mcp,
                :move_program,
                :launch_settings,
-               :expects
+               :expects,
+               :compacting
              ])
 
       Store.transaction(db, fn ->

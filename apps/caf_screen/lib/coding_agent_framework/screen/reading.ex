@@ -28,7 +28,8 @@ defmodule CodingAgentFramework.Screen.Reading do
       does not say a turn runs (while its Stop hooks run);
     * `done`: the line an ended turn leaves above the box, which says how long it ran;
     * `activity`: what a turn that runs shows it doing (F-750): `spinner`, the spinner line,
-      its captures the verb and what its parentheses hold; `elapsed` and `tokens`, a part of
+      its captures the verb and what its parentheses hold; `compacting`, the verb while the
+      session compacts (F-884); `elapsed` and `tokens`, a part of
       those parentheses between ` · `, the time as hours, minutes and seconds and the tokens as a
       number and `k`; and `tool`, a tool's line as it runs, its capture the line's text;
     * `partial`: how a reply's text is drawn, for `Screen.Partial` (F-751): `marks`, the
@@ -106,7 +107,13 @@ defmodule CodingAgentFramework.Screen.Reading do
           retrying: Regex.t(),
           spinner: Regex.t(),
           done: Regex.t(),
-          activity: %{spinner: Regex.t(), elapsed: Regex.t(), tokens: Regex.t(), tool: Regex.t()},
+          activity: %{
+            spinner: Regex.t(),
+            compacting: String.t(),
+            elapsed: Regex.t(),
+            tokens: Regex.t(),
+            tool: Regex.t()
+          },
           partial: %{marks: [String.t()], mark: 0..255, tool: 0..255},
           message: Regex.t(),
           echo: String.t(),

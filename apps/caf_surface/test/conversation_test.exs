@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Mailbox, Tmux, Transcripts}
+  alias CodingAgentFramework.{Config, HeadlessStandIn, Mailbox, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.Sessions.Table
 
   setup do
@@ -36,6 +36,46 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
   end
 
   defp line(map), do: JSON.encode!(map) <> "\n"
+
+  # F-884. No process of these rows runs, so the tree may settle one between the write and the
+  # read: each try writes it again.
+  test "a session's compaction while it runs, an interactive one's and a headless one's", ctx do
+    start_supervised!({CodingAgentFramework, ctx.config})
+    path = Path.join(ctx.home, "caf.db")
+    {:ok, db} = Table.open(path)
+    {:ok, stream} = Stream.Table.open(path)
+    read = &CodingAgentFramework.conversation(ctx.config.instance, &1, &2)
+
+    for {name, session} <- [{"app-main", "s-1"}, {"app-unit", "s-2"}] do
+      fields = %{account: "work", session_id: session, cwd: ctx.dir, project: nil, meta: nil}
+      Table.imported(db, "ws", name, fields)
+      assert {:ok, %{compaction: nil}} = read.(name, [])
+    end
+
+    shows = fn name, fields, expected ->
+      %{id: id} = Table.get(db, "ws", name)
+
+      assert {:ok, older} =
+               await(fn ->
+                 :ok = Table.update(db, id, [status: "running", started_at: 7] ++ fields)
+
+                 with {:ok, %{compaction: ^expected, next: next}} <- read.(name, []),
+                      do: {:ok, next}
+               end)
+
+      older
+    end
+
+    field = JSON.encode!(%{state: "running", since: 5, why: nil, start: 7})
+    running = %{state: :running, since: 5, trigger: nil, why: nil}
+    shows.("app-main", [compacting: field], running)
+
+    fold = %{Stream.Fold.new() | compacting: %{state: :unknown, since: 9, why: "unread"}}
+    delegate = %{socket: "/none", transcript: "/none", fold: fold}
+    Stream.Table.write(stream, "ws", [{"s-2", delegate}], 1)
+    unknown = %{state: :unknown, since: 9, trigger: nil, why: "unread"}
+    shows.("app-unit", [role: "delegate"], unknown)
+  end
 
   test "a session's entries by cursor, a delivered message's id, and the rows queued for it",
        ctx do
@@ -101,7 +141,7 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
              %{source: :framework, uuid: "row-3", status: "queued", wake: false}
            ] = queued
 
-    assert {:ok, %{entries: [prompt], older: nil, queued: nil}} =
+    assert {:ok, %{entries: [prompt], older: nil, queued: nil, compaction: nil}} =
              CodingAgentFramework.conversation(instance, "app-main", before: older)
 
     assert %{kind: "prompt", uuid: "u1", message: "row-1"} = prompt

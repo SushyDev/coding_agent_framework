@@ -14,6 +14,9 @@ defmodule CodingAgentFramework.Stream do
   the framework, and a restart claims again only what no claim took. `read/2` folds the whole
   lines of each log from its saved offset (`CodingAgentFramework.Stream.Fold`).
 
+  A read that fails changes one thing: a compaction that ran reads unknown (F-884,
+  `Compaction.tla`), as it does at this process's start, until a read reaches the log's end again.
+
   Nothing here kills a process: an end is the `end_session` line, and a claim still waiting past
   its deadline is `Shell`'s to end, by its pid.
   """
@@ -185,7 +188,8 @@ defmodule CodingAgentFramework.Stream do
 
   @doc """
   Reads each followed delegate's log, claims again what a restart left unclaimed, and sees its
-  exit. Answers `{:ok, %{ids: ids, failed: [{session, reason}]}}`; a failed read changes nothing.
+  exit. Answers `{:ok, %{ids: ids, failed: [{session, reason}]}}`; a failed read changes nothing
+  but a running compaction, which it makes unknown (F-884).
   A read that changes no row writes nothing, its time included, except the host's first, which
   records that it was read (F-322).
   """
@@ -263,10 +267,28 @@ defmodule CodingAgentFramework.Stream do
          delegates: Table.delegates(db, host.name),
          read?: Table.last_read(db, host.name) != :unread
        }
-       |> Map.merge(Reader.loop(opts))}
+       |> Map.merge(Reader.loop(opts)), {:continue, :restarted}}
     else
       {:refused, reason} -> {:stop, reason}
     end
+  end
+
+  # A compaction read before this start may have ended since (`Compaction.tla`'s Up). One write
+  # for all: a busy store skips it whole, and the first read then writes what it finds.
+  @impl true
+  def handle_continue(:restarted, s) do
+    {:noreply,
+     Skip.tick(__MODULE__, s, fn s ->
+       case Enum.flat_map(s.delegates, fn {session, d} -> unread(session, d, "restart") end) do
+         [] ->
+           s
+
+         unread ->
+           ids = Table.write(s.db, s.host.name, unread, nil)
+           s.notify.(%{topic: topic(s), ids: ids})
+           %{s | delegates: Map.merge(s.delegates, Map.new(unread))}
+       end
+     end)}
   end
 
   @impl true
@@ -368,7 +390,7 @@ defmodule CodingAgentFramework.Stream do
           case read_one(s, session, d) do
             {:ok, ^d} -> {s, ids, failed}
             {:ok, d} -> {s, [{session, d} | ids], failed}
-            other -> {s, ids, [{session, other} | failed]}
+            other -> {s, unread(session, d, "unread") ++ ids, [{session, other} | failed]}
           end
       end)
 
@@ -388,6 +410,12 @@ defmodule CodingAgentFramework.Stream do
     {{:ok, %{ids: written, failed: Enum.reverse(failed)}}, s}
   end
 
+  # The delegate to write when its compaction ran and was not read, for `why`; else none.
+  defp unread(session, d, why) do
+    fold = Fold.compaction_unknown(d.fold, why)
+    if fold == d.fold, do: [], else: [{session, %{d | fold: fold}}]
+  end
+
   # `ends`, a caller's deadline (`read_session/3`), bounds each shell run of the read; nil, for
   # `Stream`'s own reads, leaves each its `timeout:`.
   defp read_one(s, session, d, ends \\ nil) do
@@ -401,6 +429,7 @@ defmodule CodingAgentFramework.Stream do
       fold = %{Fold.take(d.fold, bytes) | live_seen: d.fold.live_seen or state == :live}
       now = System.os_time(:millisecond)
       fold = fold |> Fold.stamp(now) |> Fold.unwake(now, s.wake)
+      fold = if state == :live, do: Fold.compaction_read(fold), else: fold
 
       if state != :live and fold.live_seen,
         do: exit_seen(within(s, ends), %{d | fold: fold}),

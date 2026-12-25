@@ -29,6 +29,10 @@ defmodule CodingAgentFramework.Tracker.Tree do
     again, from its `Stream` row: `%{since, attempt, max, error, status}` (`Stream.Fold`), else
     nil. Its state stays `working`. It is the last thing seen: a try that worked writes no line
     before its answer's first one.
+  - Each agent's `compacting` (F-884) says its session is compacted now: `%{state, since,
+    trigger, why}` (`Sessions.Compaction.of/2`), from its row, or a headless one's `Stream` row,
+    else nil. Its `state` is `:unknown` when one ran and nothing read its end. The agent's own
+    state stays what its turn says.
   - A headless delegate's `start_errors` (F-893) names the MCP servers and plugins its newest
     init says failed to load, from its `Stream` row (`Stream.Fold.start_errors/1`), else `[]`.
     They stay once the agent ended, so a reader still sees what it ran without.
@@ -96,7 +100,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       {"main", "working", "main"}
   """
 
-  alias CodingAgentFramework.Sessions.{Agents, Turn}
+  alias CodingAgentFramework.Sessions.{Agents, Compaction, Turn}
   alias CodingAgentFramework.Tracker.{Background, Join}
 
   @read ["sessions:", "registry:", "stream:", "transcripts:"]
@@ -210,6 +214,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       waits_on: waits,
       lost_login: lost_login(full, ev),
       retrying: retrying(full, state, ev),
+      compacting: compacting(full, state, ev),
       start_errors: start_errors(full, ev),
       session_name: full[:session_name],
       cwd: full[:cwd],
@@ -543,6 +548,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
       _ -> nil
     end
   end
+
+  defp compacting(_row, state, _ev) when state in ["ended", "gone", "starting"], do: nil
+  defp compacting(row, _state, ev), do: Compaction.of(row, own_stream(row, ev))
 
   defp start_errors(row, ev) do
     with true <- Agents.headless?(row),

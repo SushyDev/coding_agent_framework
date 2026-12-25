@@ -256,6 +256,52 @@ defmodule CodingAgentFramework.StreamFoldTest do
              %{since: nil, attempt: nil, max: 10, error: "unknown", status: nil}
   end
 
+  @compacting %{"type" => "system", "subtype" => "status", "status" => "compacting"}
+
+  # Compaction.tla's EndSeen, NotGone and OwnStart for a headless session (F-884).
+  test "a compaction runs from its first line to its end, its turn's, its exit's or a resume's" do
+    line = Map.put(@compacting, "written_at", "2026-12-25T10:00:00.250Z")
+    fold = Fold.event(Fold.new(), line)
+    since = DateTime.to_unix(~U[2026-12-25 10:00:00.250Z], :millisecond)
+    assert fold.compacting == %{state: :running, since: since, why: nil}
+
+    # The same line every 30 s keeps the first one's time.
+    again = %{line | "written_at" => "2026-12-25T10:00:30.250Z"}
+    assert Fold.event(fold, again).compacting == fold.compacting
+
+    status = &Map.merge(%{"type" => "system", "subtype" => "status", "status" => nil}, &1)
+
+    # A mode change's line, and a subagent's own compaction, are not this one's end.
+    for other <- [
+          status.(%{"permissionMode" => "default"}),
+          status.(%{"compact_result" => "success", "parent_tool_use_id" => "tu"}),
+          %{"type" => "system", "subtype" => "compact_boundary", "parent_tool_use_id" => "tu"},
+          %{"type" => "assistant", "message" => %{}}
+        ],
+        do: assert(Fold.event(fold, other).compacting == fold.compacting)
+
+    for ends <- [
+          status.(%{"compact_result" => "success"}),
+          status.(%{"compact_result" => "failed", "compact_error" => "no"}),
+          %{"type" => "system", "subtype" => "compact_boundary"},
+          %{"type" => "result"},
+          %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+        ],
+        do: assert(Fold.event(fold, ends).compacting == nil)
+
+    assert Fold.exit_seen(fold, fn _ -> true end).compacting == nil
+    assert Fold.again(fold).compacting == nil
+
+    subagent = Map.put(@compacting, "parent_tool_use_id", "tu")
+    assert Fold.event(Fold.new(), subagent).compacting == nil
+  end
+
+  test "a compaction whose line has no time starts at the read that saw it" do
+    fold = Fold.new() |> Fold.event(@compacting) |> Fold.stamp(100)
+    assert fold.compacting.since == 100
+    assert (fold |> Fold.event(@compacting) |> Fold.stamp(200)).compacting == fold.compacting
+  end
+
   # F-893: names and categories only. A message or a path may quote a header, a URL or a key.
   test "an init's failed servers and plugins are kept by name and reason, never by message" do
     secret = "Authorization: Bearer s3cret"

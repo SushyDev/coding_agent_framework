@@ -98,6 +98,11 @@ defmodule CodingAgentFramework.Sessions do
   press is checked and read back: the marker on the label before Enter, or Escape for `esc`. A
   press sent or unknown is never made again; a restart makes a `pressing` one `unknown`.
 
+  **A compaction** (F-884, `model/tla/Compaction.tla`). The same read of the pane keeps the row's
+  `compacting` (`Sessions.Compaction`), so no pane is read more: written with a cue when the
+  spinner of a compaction comes or goes. A look that failed makes a running one unknown, never
+  ended, and so does a restart.
+
   **A delegate** (role `:delegate`) runs headless ("Headless delegates"): after its row, which
   keeps the session id the framework chose, `Stream.follow/5` makes its directory and FIFO under
   `<home>/streams/<session id>/`, then `ClaudeCLI.headless/2`'s argv is held inside
@@ -216,7 +221,7 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI.Options, Inlet, Intake, Store}
   alias CodingAgentFramework.Transcripts
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Memory, Menu, StartCheck, Table}
-  alias CodingAgentFramework.Sessions.{Turn, Worktree}
+  alias CodingAgentFramework.Sessions.{Compaction, Turn, Worktree}
 
   @timeout 30_000
   # Each git command of a worktree, and the checks and the add before a setup: three lists or
@@ -1297,6 +1302,12 @@ defmodule CodingAgentFramework.Sessions do
 
       write(state, row, menu: Store.text(field))
     end
+
+    # A compaction read before then may have ended since: unknown, until a look reads the pane
+    # (Compaction.tla's Up).
+    for row <- Table.with_status(state.db, state.host.name, "running"),
+        field = Compaction.after_restart(Compaction.field(row)),
+        do: write(state, row, compacting: Store.text(field))
 
     settle(state, :all, true)
 
@@ -3236,23 +3247,31 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp menu_write(state, name, started, answer, marked) do
-    with {:ok, screen} <- answer,
-         %{status: "running", started_at: ^started} = row <-
+    with %{status: "running", started_at: ^started} = row <-
            Table.get(state.db, state.host.name, name) do
-      menu =
-        case Menu.seen(Agents.menu(row), screen, started, state.clock.()) do
-          {:write, field} -> [menu: field && Store.text(field)]
-          :same -> []
-        end
+      now = state.clock.()
+      # F-884 (`Compaction.tla`'s Apply): a look that failed says something of a compaction alone.
+      compacting =
+        seen_field(:compacting, Compaction.seen(Compaction.field(row), answer, started, now))
 
-      # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
-      readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
-      fields = menu ++ readable ++ lost_field(row, screen, marked, state.clock.())
+      fields = compacting ++ screen_fields(row, answer, marked, now)
       if fields != [], do: write(state, row, fields)
     end
 
     :ok
   end
+
+  defp screen_fields(row, {:ok, screen}, marked, now) do
+    menu = seen_field(:menu, Menu.seen(Agents.menu(row), screen, row.started_at, now))
+    # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
+    readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
+    menu ++ readable ++ lost_field(row, screen, marked, now)
+  end
+
+  defp screen_fields(_row, _failed, _marked, _now), do: []
+
+  defp seen_field(column, {:write, field}), do: [{column, field && Store.text(field)}]
+  defp seen_field(_column, :same), do: []
 
   # Each running interactive row's pane, read for a menu in a task (Menu.tla's Read), one read
   # per name at a time, none while a call or a menu's press is under way for it.

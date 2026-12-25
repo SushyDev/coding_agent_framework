@@ -592,10 +592,14 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Trigger**: `/compact`, or the next prompt after S-74.
 - **Shows**: "✢ Compacting conversation… (0s)" with a tip line under it, over an empty box. The
   footer says "esc to interrupt". The clock counts from the compaction's start. A failed request
-  puts "✻ API error · retrying in 1s · attempt 1/3" in the spinner's place.
-- **Reads**: running; `Screen.activity/2` gives the verb "Compacting conversation" and the clock,
-  and neither on the retry line. **Acts**: `interrupt` (Escape) ends it: the box is idle and holds
-  `/compact` and its hint again. *Captured* on 2.1.354.
+  puts "✻ API error · retrying in 1s · attempt 1/3" in the spinner's place, and 2.1.322 writes
+  "Retrying". While its hooks run the spinner says "Running PreCompact hooks…" or "Running
+  PostCompact hooks…".
+- **Reads**: running, with `compacting: %{elapsed_s: 0}`; on the retry line running with
+  `retrying: true`, and on a hooks' spinner running alone. `Screen.activity/2` gives the verb
+  "Compacting conversation", the clock and `compacting: true`, and none of them on the retry line.
+  **Acts**: `interrupt` (Escape) ends it: the box is idle and holds `/compact` and its hint again.
+  *Captured* on 2.1.322 and 2.1.354.
 - **Test**: a summary answer held back (`ScriptedApi`'s `compact:` with `:hold`).
 
 ### S-76. Compacted

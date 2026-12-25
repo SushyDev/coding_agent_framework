@@ -86,6 +86,35 @@ defmodule CodingAgentFramework.StreamTableTest do
     assert {later.offset, Fold.progress(later)} == {42 + byte_size(line), 42}
   end
 
+  # F-884: the file a release before `compacting` made, then written by this one.
+  test "a file with no compacting column opens, reads none, and takes one", ctx do
+    path = Path.join(TestHost.test_dir(), "older.db")
+    {:ok, old} = Table.open(path)
+    delegate = %{socket: "/tmp/s", transcript: "/tmp/t.jsonl", fold: ctx.fold}
+    [_id] = Table.write(old, @host, [{"s1", delegate}], 1_000)
+    rewrite(old, :erlang.term_to_binary(Map.delete(ctx.fold, :compacting)))
+    :ok = Sqlite3.execute(old, "ALTER TABLE stream_delegates DROP COLUMN compacting")
+    Sqlite3.close(old)
+    {:ok, db} = Table.open(path)
+    assert %{compacting: nil, load_problems: []} = row(db)
+    assert Table.compacting(db, @host, "s1") == nil
+
+    running = %{state: :running, since: 5, why: nil}
+
+    delegate = %{
+      Table.delegates(db, @host)["s1"]
+      | fold: %{writers_fold(db) | compacting: running}
+    }
+
+    Table.write(db, @host, [{"s1", delegate}], 2_000)
+    assert row(db).compacting == running
+
+    assert JSON.decode!(Table.compacting(db, @host, "s1")) ==
+             %{"state" => "running", "since" => 5, "why" => nil}
+
+    assert Table.compacting(db, @host, "s2") == nil
+  end
+
   # F-893: a row a release before `start_errors` stored, then an init this one reads.
   test "a fold stored before the start's errors loads whole, with none", %{db: db, fold: fold} do
     rewrite(db, :erlang.term_to_binary(Map.delete(fold, :start_errors)))

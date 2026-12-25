@@ -38,6 +38,15 @@ defmodule CodingAgentFramework.Stream.Fold do
   session still retries: a try that worked writes no line before its answer's first one. A retry
   is no progress, so `progress/1` leaves its lines out.
 
+  A compaction of the session writes a `system`/`status` line of `compacting` as it starts and
+  every 30 s (F-884, `model/tla/Compaction.tla`). The fold keeps it in `compacting`: `state`
+  (`:running`, or `:unknown` with its `why`) and `since`, the first line's own `written_at` in
+  wall-clock ms, or the time of the read that saw it (`stamp/2`) on a release that writes none.
+  A `status: null` line with a `compact_result` ends it, whatever the result, and so do
+  `compact_boundary`, a `result`, a new `init`, the exit and a resume. A `status: null` line with
+  no result says something else, such as a change of the permission mode. `compaction_unknown/2`
+  and `compaction_read/1` are what a failed and a good read make of one.
+
   Each `system`/`init` says which MCP servers and plugins failed to load. The fold keeps them in
   `start_errors` (`start_errors/1`): the newest init's, also once the process is gone, and none
   after a resume before its own init.
@@ -56,6 +65,12 @@ defmodule CodingAgentFramework.Stream.Fold do
       iex> {fold.offset, fold.messages["u1"].state, fold.idle}
       {44, :delivered, false}
   """
+
+  @type compacting :: %{
+          state: :running | :unknown,
+          since: integer | nil,
+          why: String.t() | nil
+        }
 
   @type t :: %{
           offset: non_neg_integer,
@@ -77,6 +92,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           unwoken: non_neg_integer,
           retrying: map | nil,
           retry_bytes: non_neg_integer,
+          compacting: compacting | nil,
           start_errors: [%{kind: String.t(), name: String.t(), reason: String.t()}],
           start_hook: boolean | nil,
           first_init: %{release: String.t() | nil, servers: [String.t()]} | nil,
@@ -108,6 +124,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       unwoken: 0,
       retrying: nil,
       retry_bytes: 0,
+      compacting: nil,
       start_errors: [],
       start_hook: nil,
       first_init: nil,
@@ -158,7 +175,7 @@ defmodule CodingAgentFramework.Stream.Fold do
   # init a command's end waits for (`waking`) begins that turn too.
   def event(fold, %{"type" => "system", "subtype" => "init", "session_id" => id} = e)
       when is_binary(id) do
-    fold = %{fold | retrying: nil, start_errors: start_errors(e)}
+    fold = %{fold | retrying: nil, compacting: nil, start_errors: start_errors(e)}
     # Only the process's first init settles it; `again/1` cleared the session's id.
     fold =
       if fold.session_id,
@@ -188,6 +205,24 @@ defmodule CodingAgentFramework.Stream.Fold do
 
     %{fold | retrying: retry}
   end
+
+  # A compaction of the session's own (F-884). A subagent's line, which carries its call's
+  # `parent_tool_use_id`, is none.
+  def event(fold, %{"type" => "system", "subtype" => subtype, "parent_tool_use_id" => id})
+      when subtype in ["status", "compact_boundary"] and id != nil,
+      do: fold
+
+  def event(fold, %{"type" => "system", "subtype" => "status", "status" => "compacting"} = e) do
+    since = (fold.compacting && fold.compacting.since) || ms(e["written_at"])
+    %{fold | compacting: %{state: :running, since: since, why: nil}}
+  end
+
+  def event(fold, %{"type" => "system", "subtype" => "status", "compact_result" => result} = e)
+      when is_binary(result),
+      do: if(e["status"] == nil, do: %{fold | compacting: nil}, else: fold)
+
+  def event(fold, %{"type" => "system", "subtype" => "compact_boundary"}),
+    do: %{fold | compacting: nil}
 
   # Claude Code's own list of its background tasks, as it last said it, and how many times.
   def event(fold, %{"type" => "system", "subtype" => "background_tasks_changed", "tasks" => t})
@@ -231,7 +266,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     result = Map.merge(result, %{text: text, api_error: e["api_error"], error: fold.error})
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
     fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
-    fold = %{fold | retrying: nil}
+    fold = %{fold | retrying: nil, compacting: nil}
     if Enum.any?(uuids, &Map.has_key?(messages, &1)), do: fold, else: own(fold, e["uuid"], result)
   end
 
@@ -274,6 +309,16 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   defp int(n) when is_integer(n), do: n
   defp int(_), do: nil
+
+  # An ISO time as wall-clock ms.
+  defp ms(text) when is_binary(text) do
+    case DateTime.from_iso8601(text) do
+      {:ok, at, _offset} -> DateTime.to_unix(at, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp ms(_), do: nil
 
   # One of Claude Code's own category names. Anything else could be free text, which may quote
   # what must not be kept, so it reads `"unknown"`, a category of theirs too.
@@ -482,7 +527,7 @@ defmodule CodingAgentFramework.Stream.Fold do
 
     # A background command is a child of the process, and ended with it.
     %{fold | gone: true, messages: messages, requests: requests, lines: %{}, tasks: %{}}
-    |> Map.merge(%{waking: nil, retrying: nil})
+    |> Map.merge(%{waking: nil, retrying: nil, compacting: nil})
     |> no_background()
   end
 
@@ -515,7 +560,7 @@ defmodule CodingAgentFramework.Stream.Fold do
         ending: false,
         tasks: %{}
     }
-    |> Map.merge(%{waking: nil, retrying: nil, start_errors: []})
+    |> Map.merge(%{waking: nil, retrying: nil, compacting: nil, start_errors: []})
     |> Map.merge(%{start_hook: nil, first_init: nil})
     |> no_background()
   end
@@ -651,6 +696,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:unwoken, 0)
     |> Map.put_new(:retrying, nil)
     |> Map.put_new(:retry_bytes, 0)
+    |> Map.put_new(:compacting, nil)
     |> Map.put_new(:start_errors, [])
     |> Map.put_new(:start_hook, nil)
     |> Map.put_new(:first_init, nil)
@@ -663,7 +709,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   folded it: when `Prompts` shows it opened (F-189's new-2). Each background command with no
   `at` is stamped the same way: when the tree shows it running since (F-259). A request or
   command stamped before keeps its time, and so does a `waking` fold: the read that saw the
-  command's end, and a `retrying` fold's `since`: the read that saw the first try. Pure.
+  command's end, and a `retrying` fold's `since`: the read that saw the first try. A
+  `compacting` one's is stamped when its line had no time. Pure.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> fold = %{Fold.new() | requests: %{"r1" => %{state: :held}},
@@ -684,11 +731,46 @@ defmodule CodingAgentFramework.Stream.Fold do
         _ -> fold
       end
 
+    fold =
+      case fold do
+        %{retrying: %{since: nil} = retry} -> %{fold | retrying: %{retry | since: at}}
+        _ -> fold
+      end
+
     case fold do
-      %{retrying: %{since: nil} = retry} -> %{fold | retrying: %{retry | since: at}}
+      %{compacting: %{since: nil} = c} -> %{fold | compacting: %{c | since: at}}
       _ -> fold
     end
   end
+
+  @doc """
+  A running compaction whose session was not read (F-884; `Compaction.tla`'s Written of a failed
+  read, and its Up): unknown, for `why` (`"unread"`, or `"restart"` at `Stream`'s start). Any
+  other fold is unchanged. Pure.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> line = %{"type" => "system", "subtype" => "status", "status" => "compacting"}
+      iex> fold = Fold.new() |> Fold.event(line) |> Fold.stamp(5) |> Fold.compaction_unknown("unread")
+      iex> fold.compacting
+      %{state: :unknown, since: 5, why: "unread"}
+      iex> Fold.compaction_read(fold).compacting
+      %{state: :running, since: 5, why: nil}
+  """
+  @spec compaction_unknown(t, String.t()) :: t
+  def compaction_unknown(%{compacting: %{state: :running} = c} = fold, why),
+    do: %{fold | compacting: %{c | state: :unknown, why: why}}
+
+  def compaction_unknown(fold, _why), do: fold
+
+  @doc """
+  A read reached the log's end with the process alive: a compaction with no end read runs still.
+  Any other fold is unchanged. Pure.
+  """
+  @spec compaction_read(t) :: t
+  def compaction_read(%{compacting: %{state: :unknown} = c} = fold),
+    do: %{fold | compacting: %{c | state: :running, why: nil}}
+
+  def compaction_read(fold), do: fold
 
   @doc """
   How far the delegate got, as the stall watch measures it (`Watchdog.tla`'s `mark`, F-893): the

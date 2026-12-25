@@ -81,6 +81,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       # line as it runs, two columns in above the spinner (F-679's capture, "Running rm …").
       activity: %{
         spinner: ~r/\A[·✢✳✶✻✽*] (\S[^·…]*)…(?: \((.+)\))?\z/u,
+        # F-884's recordings, on both releases: "✢ Compacting conversation… (0s)".
+        compacting: "Compacting conversation",
         elapsed: ~r/\A(?:(\d+)h )?(?:(\d+)m )?(\d+)s\z/u,
         tokens: ~r/\A↓ (\d+(?:\.\d+)?)(k?) tokens\z/u,
         tool: ~r/\A  (Running .+)\z/u

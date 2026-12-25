@@ -187,8 +187,8 @@ defmodule CodingAgentFramework.ScreenTest do
     "not-logged-in" => %{state: :logged_out, reason: :logged_out},
     "login-interrupted" => %{state: :idle, box: :empty},
     "api-error-500" => %{state: :idle, box: :empty, error: @error_500},
-    "api-retrying" => %{state: :running},
-    "api-retrying-529" => %{state: :running},
+    "api-retrying" => %{state: :running, retrying: true},
+    "api-retrying-529" => %{state: :running, retrying: true},
     "api-error-529" => %{
       state: :idle,
       box: :empty,
@@ -718,18 +718,47 @@ defmodule CodingAgentFramework.ScreenTest do
       assert Screen.read(screen, @release) == {:ok, %{state: :usage_limit_wait, at: nil}}
     end
 
+    # The spinner's lines as F-884 recorded them on both releases, its marks and its tokens too.
+    test "a compaction is a turn that runs, with its clock" do
+      for release <- [@release, "2.1.354"],
+          {drawn, elapsed} <- [
+            {"✢ Compacting conversation… (0s)", 0},
+            {"* Compacting conversation… (0s · ↓ 2 tokens)", 0},
+            {"✽ Compacting conversation… (1m 5s)", 65},
+            {"✻ Compacting conversation…", nil}
+          ] do
+        screen = edit("turn-running.txt", "✳ Ionizing…", drawn)
+
+        assert Screen.read(screen, release) ==
+                 {:ok, %{state: :running, compacting: %{elapsed_s: elapsed}}},
+               "#{release} #{drawn}"
+      end
+
+      # Its hooks' spinner, and the words in a reply, are not one.
+      for other <- ["✢ Running PreCompact hooks… (0s)", "● Compacting conversation… (0s)"] do
+        screen = edit("turn-running.txt", "✳ Ionizing…", other)
+        assert Screen.read(screen, @release) == {:ok, %{state: :running}}, other
+      end
+    end
+
     test "a request tried again is a turn that runs, only while its line is above the box" do
       retry = "✻ Request timed out. · Retrying in 2s · attempt 2/2"
       other = "✻ API Error: 529 Overloaded. · Retrying in 8s · attempt 3/10"
 
       assert Screen.read(edit("api-retrying.txt", retry, other), @release) ==
-               {:ok, %{state: :running}}
+               {:ok, %{state: :running, retrying: true}}
 
       # A 529's later tries, as F-555 sampled them on the CLI tier with four retries.
       later = "✻ 529 Overloaded · Retrying in 2s · attempt 3/4"
 
       assert Screen.read(edit("api-retrying.txt", retry, later), @release) ==
-               {:ok, %{state: :running}}
+               {:ok, %{state: :running, retrying: true}}
+
+      # A compaction's retry, as F-884 recorded it.
+      compaction = "✻ API error · Retrying in 1s · attempt 1/3"
+
+      assert Screen.read(edit("api-retrying.txt", retry, compaction), @release) ==
+               {:ok, %{state: :running, retrying: true}}
 
       # The turn ended: its `done` line is under the retry line, the last above the box.
       ended = edit("api-retrying.txt", retry, retry <> "\n✻ Worked for 9s · done 12:31 AM")

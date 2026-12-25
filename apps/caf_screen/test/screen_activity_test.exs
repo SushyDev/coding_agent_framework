@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.ScreenActivityTest do
   @fixtures Path.expand("fixtures/2.1.322", __DIR__)
   @fixtures_354 Path.expand("fixtures/2.1.354", __DIR__)
   @release "2.1.322"
-  @none %{verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil}
+  @none %{verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil, compacting: false}
 
   test "a turn that runs is working, with its spinner's verb" do
     assert activity("turn-running.txt") ==
@@ -23,6 +23,20 @@ defmodule CodingAgentFramework.ScreenActivityTest do
 
     # A retry draws no spinner: working, and nothing more is read.
     assert activity("api-retrying.txt") == {:ok, Map.merge(@none, %{state: :working, why: nil})}
+  end
+
+  # F-884: the words are the release's, so an app never compares the verb.
+  test "a compaction's spinner says so, and a verb of its own does not" do
+    rule = String.duplicate("─", 20)
+    screen = &"✳ #{&1}… (2m 5s · ↓ 1.2k tokens)\n#{rule}\n❯ \n#{rule}\n"
+
+    for release <- ["2.1.322", "2.1.354"] do
+      assert {:ok, %{state: :working, compacting: true, elapsed_s: 125, tokens_down: 1_200}} =
+               Screen.activity(screen.("Compacting conversation"), release)
+
+      assert {:ok, %{state: :working, compacting: false, verb: "Compacting"}} =
+               Screen.activity(screen.("Compacting"), release)
+    end
   end
 
   test "an ended turn is idle, and why says what holds it" do
