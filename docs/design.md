@@ -258,9 +258,11 @@ Every part follows these, and a unit that cannot is a finding, not an exception.
 3. **Every protocol is modeled before it is built, and enforced as modeled**: one mechanism is
    one spec that others instance or read, and each verb is legal only where the spec's
    transitions allow it, refused with a reason elsewhere.
-4. **One writer per row, one interface per box.** Each row has one process that writes it (a
-   table's part, or an agent's own process for its row); a box is read and driven only through
-   its interface, and what is inside may change without its users knowing.
+4. **One writer per row, one interface per box.** Only the owning part's functions read or write
+   a row, and one process runs them (the table's part, or an agent's own process for its row); a
+   box is read and driven only through its interface, and what is inside may change without its
+   users knowing. The one other process that runs them is `Link`, for what a fact from another
+   host changes ("Inside the boxes").
 5. **Every outcome is explicit**: `{:ok, …}`, `{:refused, reason}` or `{:unknown, reason}`, with
    a finite timeout. No hidden retry, wait or fallback. A stated bound is a bound by the clock:
    a wait takes its deadline once (`System.monotonic_time`, or one sleep of the whole bound in a
@@ -2066,6 +2068,18 @@ opening its table, and a list of statuses (which statuses hold an agent, which h
 once, in the part that owns them. So a status renamed in one part fails at compile time there,
 not at run time in three others.
 
+**A write in another part's transaction** (F-891). What a fact from another host changes and the
+cursor over the facts are one commit, or a crash between them would apply the fact twice or never
+(`model/tla/Link.tla`, rule 4). So `Link` runs the transaction, and the owning parts' functions,
+called with its connection, write their own tables in it. `Link` names no other part's table. Three
+conditions hold for such a function:
+
+- Each write compares in the statement itself (the row's status or fence in its `WHERE`). It uses no
+  value read earlier in memory, since the owner may write the same row on its own connection.
+- It answers the cues of what it wrote, and `Link` announces them after the commit. An owner that
+  keeps rows in memory reads them again on that cue.
+- It calls no other process, no file and no host: it holds the store's write lock.
+
 **Remodel.** The table below is the target shape F-115 proposed and F-116 took. The code reaches
 it through units R1 to R12 ("Order of the first units"); until a unit lands, its part runs in
 the shape it was built in (F-115's build note says where each one is today). Each later unit is
@@ -2078,7 +2092,7 @@ that only make sense together), under `apps/`. An app declares, directly, every 
 (Elixir alone accepts a module from any app in the dependency tree), a use outside the tree does
 not compile, and the layers stay one way: base (`caf_shell`,
 `caf_tmux`, `caf_holder` with `Holder.Process`, `caf_store` with `Reader`, `caf_cues`,
-`caf_tool_home`), then
+`caf_tool_home`, `caf_link`, which uses only `caf_store`), then
 readers and writers (`caf_registry`, `caf_transcripts`, `caf_usage`, `caf_accounts`, `caf_cli`,
 `caf_screen`, `caf_inlet`, `caf_stream`, `caf_intake`, `caf_sampler`, `caf_acts`,
 `caf_scheduler`, which uses only `caf_store`: the owners' answers and the allowance are
