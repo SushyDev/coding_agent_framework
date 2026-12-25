@@ -135,7 +135,12 @@ defmodule CodingAgentFramework.BackgroundsTest do
              cancels_run: false,
              stop: nil,
              found: "call",
-             left_at: nil
+             left_at: nil,
+             named: 0,
+             named_at: nil,
+             kept_until: nil,
+             kept_by: nil,
+             kept_why: nil
            }
 
     assert_received {:cue, %{topic: "backgrounds", ids: [_]}}
@@ -180,7 +185,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert_received {:told, "app-main", _, "background:s1:b2:late", true}
     assert late =~ "still runs 10 min after the subagent ended its turn"
 
-    pass(ctx, 60 * @min)
+    pass(ctx, 30 * @min)
     check(ctx)
     refute_received {:told, _, _, _, _}
   end
@@ -389,7 +394,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert text =~ "`TaskStop b1` ends it."
 
     lists(ctx, ["b1"])
-    pass(ctx, 60 * @min)
+    pass(ctx, 30 * @min)
     assert [%{started_at: @t0}] = running(ctx)
     refute_received {:told, _, _, _, _}
   end
@@ -460,11 +465,114 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
     # Neither a later list of the new process nor time says anything more.
     hook(ctx, "Stop", %{"background_tasks" => []})
-    pass(ctx, 60 * @min)
+    pass(ctx, 30 * @min)
     assert [%{task: "b1"}] = running(ctx)
     refute_received {:told, _, _, _, _}
 
     assert {:ok, %{stopped: true}} = own.()
     assert running(ctx) == []
+  end
+
+  # Every notice since the last call, as who was told, the key's end, and whether it wakes.
+  defp notices do
+    receive do
+      {:told, agent, _text, "background:s1:" <> key, wake} -> [{agent, key, wake} | notices()]
+    after
+      0 -> []
+    end
+  end
+
+  defp starts(ctx, task, owner) do
+    command(output(ctx, task))
+    started(ctx, task, owner)
+    check(ctx)
+  end
+
+  test "a main's command is named at 1 h, 2 h and 4 h, and the row tells the operator", ctx do
+    starts(ctx, "b1", nil)
+    pass(ctx, 60 * @min - 1)
+    assert [%{named: 0, named_at: nil}] = running(ctx)
+    pass(ctx, 1)
+    check(ctx)
+    assert_received {:told, "app-main", text, "background:s1:b1:bound:1", false}
+    assert text =~ "has run for 60 min"
+    assert text =~ "`keep_background` with task `b1`, a time and why"
+    assert text =~ "`TaskStop b1` ends it."
+    check(ctx)
+    pass(ctx, 59 * @min)
+    assert [%{named: 1}] = running(ctx)
+    assert notices() == []
+
+    pass(ctx, @min)
+    assert [%{named: 2, named_at: at}] = running(ctx)
+    assert at == @t0 + 120 * @min
+    assert notices() == [{"app-main", "b1:bound:2", false}]
+
+    # The bounds of 4 h and 8 h passed while the part was down: one notice.
+    :ok = stop_supervised(Backgrounds)
+    pass(ctx, 7 * 60 * @min)
+    ctx = %{ctx | part: start_supervised!({Backgrounds, ctx.opts})}
+    assert [%{named: 4}] = running(ctx)
+    assert notices() == [{"app-main", "b1:bound:4", false}]
+  end
+
+  test "a delegate's parent is woken from the second bound, and an owed notice comes again",
+       ctx do
+    Sessions.Table.update(ctx.table, ctx.id, kind: "delegate", parent: "web-main")
+    command(output(ctx, "b1"))
+    started(ctx, "b1", nil, %{"command" => "mix test\n" <> String.duplicate("long ", 100)})
+    check(ctx)
+    pass(ctx, 60 * @min)
+    check(ctx)
+    assert notices() == [{"app-main", "b1:bound:1", false}]
+
+    pass(ctx, 60 * @min)
+    Agent.update(ctx.answers, fn _ -> {:refused, :no_mailbox} end)
+    assert [%{named: 1}] = running(ctx)
+    assert notices() == [{"app-main", "b1:bound:2", false}]
+    Agent.update(ctx.answers, fn _ -> {:ok, {:queued, 1}} end)
+    assert [%{named: 2}] = running(ctx)
+    assert_received {:told, "app-main", _, "background:s1:b1:bound:2", false}
+    assert_received {:told, "web-main", text, "background:s1:b1:bound:2:parent", true}
+    assert text =~ "of your delegate app-main has run for 120 min"
+    assert text =~ "`stop_background` with agent `app-main` and task `b1` ends it."
+    assert [_, line, _] = String.split(text, "`", parts: 3)
+    assert String.length(line) <= 120 and not String.contains?(text, "\n")
+  end
+
+  test "a keep quiets the bounds and the waking notice until its end, then each comes once",
+       ctx do
+    starts(ctx, "b1", "a1")
+    parks(ctx, "a1", ["b1"])
+    pass(ctx, 10_000)
+    check(ctx)
+    assert notices() == [{"app-main", "b1", false}]
+
+    keep = &Backgrounds.keep(ctx.part, "app-main", &1, "app-main", &2)
+    assert keep.("b1", timeout: 9, why: " ") == {:refused, {:bad, :why}}
+    assert keep.("b1", timeout: 0, why: "soak") == {:refused, {:bad, :timeout}}
+    assert keep.("b1", timeout: 24 * 60 * @min + 1, why: "soak") == {:refused, {:bad, :timeout}}
+    assert keep.("b9", timeout: 9, why: "soak") == {:refused, :no_task}
+
+    assert {:ok, _} = keep.("b1", timeout: 9, why: "soak")
+    until = @t0 + 10_000 + 300 * @min
+    assert keep.("b1", timeout: 300 * @min, why: "a soak") == {:ok, %{kept: "b1", until: until}}
+    pass(ctx, 300 * @min - 1)
+    assert [row] = running(ctx)
+    assert %{kept_until: ^until, kept_by: "app-main", kept_why: "a soak", named: 0} = row
+    assert notices() == []
+
+    pass(ctx, 1)
+    assert [%{named: 3}] = running(ctx)
+
+    assert notices() == [{"app-main", "b1:late", true}, {"app-main", "b1:bound:3", false}]
+  end
+
+  test "a Monitor is named, and a command whose process was not found is not", ctx do
+    started(ctx, "m1", nil, %{"kind" => "monitor", "output" => nil})
+    started(ctx, "b1", nil)
+    pass(ctx, 60 * @min)
+    assert [%{task: "m1", named: 1}, %{task: "b1", named: 0, unread: "not_found"}] = running(ctx)
+    assert notices() == [{"app-main", "m1:bound:1", false}]
   end
 end

@@ -1464,6 +1464,8 @@ defmodule CodingAgentFramework do
   change is cued on `backgrounds` (`subscribe/2`). A command whose start was not heard has no row
   until a `Stop` lists it, so no rows does not mean that none runs. `Operator.stop_background/4` ends one:
   `cancels_run` says before it whether a `caf-run` run ends too, and `stop` where a stop is.
+  `Operator.keep_background/5` keeps one until a time. A main session's row with `named` at 2 or more
+  has run past its second bound: no message tells the operator so, only this row and its cue.
   Answers `{:ok, rows}`, `{:refused, :no_instance}`, or `{:unknown, reason}`.
 
       {:ok, [%{agent: "app-main", task: "b12", command: "mix test", owner: "a3f", pid: 4242}]} =

@@ -1243,6 +1243,17 @@ the session's own, and its park ends. The agent is told once, 10 s later and in 
 command holds no move, and `TaskStop` does not know it. So the agent itself may end it with
 `stop_background`, which refuses an agent its own command in every other case (`not_left`).
 
+**A command that runs on is named again and again** (`Name`): 1 h after its start (`bound:`), then at
+2 h, 4 h and so on. Its agent is told with `wake: false`. From the second bound on, a delegate's
+parent is told too, and woken, with the command's text cut to one short line. A main session has no
+parent, and `Mailbox` takes no message to the operator. So the row says it: `named` (how many bounds)
+and `named_at`, with the cue `backgrounds`. Bounds that passed while the framework was down are named
+once. A command whose process was looked for and not found is not named, as it may have ended.
+
+`keep_background(task, timeout, why)` (`Backgrounds.keep/5`, `Keep`) quiets the bounds and the 10 min
+wake until a time, 24 h at most. A session's agent keeps its own command, and the operator any. When it
+ends, what passed meanwhile is named once. A second keep replaces the first. Nothing is ended by it.
+
 `background_commands/2` (`Backgrounds.running/3`) lists the open commands, cued on `backgrounds`.
 A command whose hook did not reach the framework has no row until a stop lists it, so an empty list
 never means that none runs.
@@ -6220,6 +6231,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `stop_background(agent, task, ask)` | parent; the operator for any agent; the agent itself, for a command that an earlier process of its session left | ends every process of an agent's background command, or with `ask` asks the agent to (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`); an act of its own |
 | `hold_wait(on, timeout, note)` | main session | holds a wait on a `run`, a `job`, a `pid`, a `line` of a file, a `service` or a kind the app declares, and answers at once: `held`, or `ended` when it has ended already; one message wakes the caller at its end or at `timeout` (F-888, `Waits.ask/4`, `HeldWait.tla`) |
 | `waits()` | any agent; the operator sees every agent's | the caller's open waits, each with what its last read said |
+| `keep_background(task, timeout, why)` | the session's agent, for its own; the operator for any agent | no notice says that the command still runs, for `timeout` ms, 24 h at most (F-888, `Backgrounds.keep/5`); an act of its own |
 | `cancel_wait(id)` | the wait's agent, quietly; the operator, which wakes that agent | cancels a wait; what it waited on goes on. The operator's is an act of its own |
 | `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run is the caller's when the owner proven at its first ask is the caller (F-879, `RunOwner.tla`), and a job started by key when the caller is its starter. The cancel is written on the run's row first, so it holds through a restart and no rerun follows; then `Jobs.cancel/2` ends its jobs. A run nobody was proven to own is refused `no_owner`. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); the answer's `blockers` name what holds the drain now (F-888); a self move answers at once and the caller's next turn runs on the new account |

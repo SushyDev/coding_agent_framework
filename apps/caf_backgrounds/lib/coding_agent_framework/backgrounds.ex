@@ -34,6 +34,13 @@ defmodule CodingAgentFramework.Backgrounds do
   it costs no turn; a command that ended by then is not told of. A command still parked after
   `parked_bound:` wakes the agent, once.
 
+  **A command that runs on** is named at each bound: `bound:` after its start, then at twice that,
+  four times and so on. Its agent is told with `wake: false`. From the second bound on, a
+  delegate's parent is told too, and woken. The operator of a main session has the row: `named`,
+  `named_at` and their cue. Bounds that passed while this part was down are named once. `keep/5`
+  quiets the bounds, and a park's waking notice, until a time. A command whose process was looked
+  for and not found is not named, since it may have ended.
+
   **A stop** (`stop/5`, `model/tla/BackgroundStop.tla`) ends every process group of one command. It
   runs in a process of its own (`Backgrounds.Stop`), so its waits hold no other call. Its place is
   on the row, so a restart goes on from it.
@@ -67,6 +74,9 @@ defmodule CodingAgentFramework.Backgrounds do
   }
   @settle 10_000
   @parked_bound 10 * 60_000
+  @bound 60 * 60_000
+  @longest_keep 24 * 60 * 60_000
+  @why 500
   @interval 60_000
   @retry 30_000
   @keep 7 * 24 * 60 * 60_000
@@ -92,7 +102,8 @@ defmodule CodingAgentFramework.Backgrounds do
   `key:` and `wake:` that answers as `Mailbox.notify/4`.
 
   Optionally, in ms: `settle:` (#{@settle}: from a park to its quiet notice), `parked_bound:`
-  (#{@parked_bound}: from a park to the notice that wakes), `interval:` (#{@interval}: between
+  (#{@parked_bound}: from a park to the notice that wakes), `bound:` (#{@bound}: from a command's
+  start to the first time it is named), `interval:` (#{@interval}: between
   reads of the host while a command runs), `retry:` (#{@retry}: before an owed notice is told
   again, or a check that a busy store skipped runs again), `keep:` (#{@keep}: how long an ended command's row is kept) and
   `place_every:` (a day: between gives of its places). `notify:` is a function of one cue,
@@ -127,11 +138,16 @@ defmodule CodingAgentFramework.Backgrounds do
   of it ends that run too; nil when its process is not known. `stop` is where a stop of it is
   (`asked`, `termed` or `killed`), `"unknown"` when the last one left something running, or nil.
 
+  `named` is how many bounds it was named for, 0 before the first, and `named_at` when last. At 2
+  or more, a main session's command waits on the operator, whom no message reaches. `kept_until`,
+  `kept_by` and `kept_why` are its last keep's, or nil.
+
       Backgrounds.running(backgrounds, "app-main")
       #=> {:ok, [%{agent: "app-main", task: "b12", kind: "bash", command: "mix test",
       #     owner: "a3f", owner_type: "general-purpose", pid: 4242, unread: nil,
       #     started_at: 1_795_251_600_000, parked_at: nil, only_waits: false, looks_like: nil,
-      #     cancels_run: false, stop: nil, found: "call", left_at: nil}]}
+      #     cancels_run: false, stop: nil, found: "call", left_at: nil, named: 0,
+      #     named_at: nil, kept_until: nil, kept_by: nil, kept_why: nil}]}
   """
   @spec running(GenServer.server(), String.t() | nil, keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -144,6 +160,37 @@ defmodule CodingAgentFramework.Backgrounds do
   """
   @spec check(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def check(backgrounds, opts \\ []), do: call(backgrounds, :check, opts)
+
+  @doc """
+  Keeps the background command `task` of `agent`'s session for `timeout:` ms, 24 h at most, `why:`
+  in the caller's own words (at most #{@why} characters), for `by`. Until then no bound names it
+  and no park of it wakes the agent. Bounds that pass meanwhile are named once after it. Nothing
+  is ended by it, nor then. A second keep replaces the first. The caller checks that `by` may.
+
+  Answers `{:ok, %{kept: task, until: ms}}`, `{:refused, {:bad, :timeout | :why}}`, `{:refused,
+  :no_task}` when no such command is known to run, `{:refused, :no_backgrounds}` or
+  `{:unknown, reason}`.
+
+      Backgrounds.keep(backgrounds, "app-main", "b12", "app-main",
+        timeout: 14_400_000, why: "the soak test runs until the evening")
+      #=> {:ok, %{kept: "b12", until: 1_795_266_000_000}}
+  """
+  @spec keep(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def keep(backgrounds, agent, task, by, ask) do
+    {timeout, why} = {ask[:timeout], ask[:why]}
+
+    cond do
+      not (is_integer(timeout) and timeout in 1..@longest_keep) ->
+        {:refused, {:bad, :timeout}}
+
+      not (is_binary(why) and String.trim(why) != "" and String.length(why) <= @why) ->
+        {:refused, {:bad, :why}}
+
+      true ->
+        call(backgrounds, {:keep, agent, task, by, timeout, why}, [])
+    end
+  end
 
   @doc """
   Ends the background command `task` of `agent`'s session, with every process of it, for `by`. The
@@ -253,6 +300,7 @@ defmodule CodingAgentFramework.Backgrounds do
         tell: Keyword.fetch!(opts, :tell),
         settle: Keyword.get(opts, :settle, @settle),
         parked_bound: Keyword.get(opts, :parked_bound, @parked_bound),
+        bound: Keyword.get(opts, :bound, @bound),
         interval: Keyword.get(opts, :interval, @interval),
         retry: Keyword.get(opts, :retry, @retry),
         keep: Keyword.get(opts, :keep, @keep),
@@ -329,8 +377,7 @@ defmodule CodingAgentFramework.Backgrounds do
   # Spec action Ask. The row says it before the host is read, so a restart goes on with it.
   def handle_call({:stop, agent, task, by, opts}, from, s) do
     Skip.call(s, fn ->
-      rows = Table.open_rows(s.db, s.host)
-      row = List.last(for %{agent: ^agent, task: ^task} = row <- rows, do: row)
+      row = open_row(s, agent, task)
 
       cond do
         row == nil ->
@@ -353,6 +400,21 @@ defmodule CodingAgentFramework.Backgrounds do
           fields = [stop: "asked", stop_by: by, stop_at: s.clock.(), stop_round: 0]
           s = write(s, row, fields)
           {:noreply, start_stop(s, Map.merge(row, Map.new(fields)), [from])}
+      end
+    end)
+  end
+
+  # Spec action Keep.
+  def handle_call({:keep, agent, task, by, timeout, why}, _from, s) do
+    Skip.call(s, fn ->
+      case open_row(s, agent, task) do
+        nil ->
+          {:reply, {:refused, :no_task}, s}
+
+        row ->
+          until = s.clock.() + timeout
+          s = write(s, row, kept_until: until, kept_by: by, kept_why: why)
+          {:reply, {:ok, %{kept: task, until: until}}, s}
       end
     end)
   end
@@ -387,6 +449,11 @@ defmodule CodingAgentFramework.Backgrounds do
 
   # A stop's process says its end above. A closed port says one here too.
   def handle_info({:EXIT, _from, _reason}, s), do: {:noreply, s}
+
+  defp open_row(s, agent, task) do
+    rows = Table.open_rows(s.db, s.host)
+    List.last(for %{agent: ^agent, task: ^task} = row <- rows, do: row)
+  end
 
   defp start_stop(s, row, from) do
     part = self()
@@ -634,8 +701,8 @@ defmodule CodingAgentFramework.Backgrounds do
 
       open ->
         s = processes(s, open)
-        s = Enum.reduce(Table.open_rows(s.db, s.host), s, &tell(&2, &1))
-        due = s.db |> Table.open_rows(s.host) |> Enum.flat_map(&due(s, &1))
+        s = Enum.reduce(Table.open_rows(s.db, s.host), s, &(&2 |> tell(&1) |> name(&1)))
+        due = s.db |> Table.open_rows(s.host) |> Enum.flat_map(&(due(s, &1) ++ next_bound(s, &1)))
         next_look(%{s | look: false}, Enum.min([s.interval | due]))
     end
   end
@@ -721,7 +788,7 @@ defmodule CodingAgentFramework.Backgrounds do
     now = s.clock.()
 
     cond do
-      is_nil(row.woke) and at + s.parked_bound <= now ->
+      is_nil(row.woke) and at + s.parked_bound <= now and not kept?(row, now) ->
         text =
           parked(row, now) <>
             " It still runs #{minutes(now - at)} after the subagent ended its turn."
@@ -755,35 +822,73 @@ defmodule CodingAgentFramework.Backgrounds do
   defp own_since(%{found: "listed", pid: pid} = row) when is_integer(pid), do: row.started_at
   defp own_since(_row), do: nil
 
-  defp told(s, row, text, opts, fields) do
-    case s.tell.(row.agent, text, opts) do
-      {:ok, _} ->
-        write(s, row, fields)
+  # Spec action Name. The row is marked once both notices are stored, so one owed is told again
+  # with its key, which stores no second one of the other.
+  defp name(s, row) do
+    now = s.clock.()
+    n = bounds(now - row.started_at, s.bound)
+    key = "#{key(row)}:bound:#{n}"
 
-      # Owed: told at a later look, under the same key.
+    if nameable?(row) and n > (row.named || 0) and not kept?(row, now) and
+         sent?(s, row, row.agent, long(row, now), key: key, wake: false) and
+         (n == 1 or parent_told?(s, row, now, key)),
+       do: write(s, row, named: n, named_at: now),
+       else: s
+  end
+
+  # A main session has no parent: the operator reads the row.
+  defp parent_told?(s, row, now, key) do
+    case Agents.get(s.agents, row.agent) do
+      %{kind: "delegate", parent: parent} when is_binary(parent) ->
+        text =
+          "Background command #{row.task} (`#{line(row.command)}`) of your delegate #{row.agent} " <>
+            "has run for #{minutes(now - row.started_at)}, as read at #{time(now)} UTC. If nothing " <>
+            "needs it, `stop_background` with agent `#{row.agent}` and task `#{row.task}` ends it."
+
+        sent?(s, row, parent, text, key: key <> ":parent", wake: true)
+
+      _main ->
+        true
+    end
+  end
+
+  # A `Monitor` never has a known process. Any other command without one may have ended.
+  defp nameable?(row), do: is_integer(row.pid) or row.kind == "monitor"
+
+  defp kept?(row, now), do: is_integer(row.kept_until) and row.kept_until > now
+
+  # How many bounds have passed: at `bound`, twice that, four times and so on.
+  defp bounds(age, bound) when age < bound, do: 0
+  defp bounds(age, bound), do: 1 + bounds(age, 2 * bound)
+
+  defp told(s, row, text, opts, fields),
+    do: if(sent?(s, row, row.agent, text, opts), do: write(s, row, fields), else: s)
+
+  # False when it is owed: it is told at a later look, under the same key.
+  defp sent?(s, row, to, text, opts) do
+    case s.tell.(to, text, opts) do
+      {:ok, _} ->
+        true
+
       {:refused, :no_mailbox} ->
-        s
+        false
 
       {:unknown, _} ->
-        s
+        false
 
       {:refused, reason} ->
-        Logger.warning(
-          "Backgrounds could not tell #{row.agent} of #{row.task}: #{inspect(reason)}"
-        )
-
-        write(s, row, fields)
+        Logger.warning("Backgrounds could not tell #{to} of #{row.task}: #{inspect(reason)}")
+        true
     end
   end
 
   defp key(row), do: "background:#{row.session}:#{row.task}"
 
   defp parked(row, now) do
-    process = if row.pid, do: "pid #{row.pid}", else: "its process is not known: #{row.unread}"
     type = if row.owner_type, do: " (#{row.owner_type})", else: ""
 
     "Subagent #{row.owner}#{type} is parked, waiting on background command #{row.task} " <>
-      "(#{process}, `#{line(row.command)}`), started #{minutes(now - row.started_at)} ago, " <>
+      "(#{process(row)}, `#{line(row.command)}`), started #{minutes(now - row.started_at)} ago, " <>
       "as read at #{time(now)} UTC. The subagent wakes when the command ends. Until then the " <>
       "command holds a move of this session. `TaskStop #{row.task}` ends it. If it only waits for " <>
       "a run, a job or a process, `hold_wait` waits in its place and holds no move."
@@ -797,14 +902,28 @@ defmodule CodingAgentFramework.Backgrounds do
         runs <>
           "as read at #{time(now)} UTC. The process your session had when it started is gone. The " <>
           "command counts as your own now, and holds no move. `TaskStop` does not know it. If " <>
-          "nothing needs it, `stop_background` with agent `#{row.agent}` and task `#{row.task}` " <>
-          "ends it.",
+          "nothing needs it, #{ends(row)}",
       else:
         runs <>
           "as read at #{time(now)} UTC. The framework did not hear its start, so it does not know " <>
           "which agent of your session started it. It counts as your own, and holds a move of this " <>
-          "session until it ends. `TaskStop #{row.task}` ends it."
+          "session until it ends. #{ends(row)}"
   end
+
+  defp long(row, now) do
+    "Background command #{row.task} (#{process(row)}, `#{line(row.command)}`) has run for " <>
+      "#{minutes(now - row.started_at)}, as read at #{time(now)} UTC. If you need it, " <>
+      "`keep_background` with task `#{row.task}`, a time and why stops these notices until then. " <>
+      "If nothing needs it, #{ends(row)}"
+  end
+
+  defp process(%{pid: nil} = row), do: "its process is not known: #{row.unread}"
+  defp process(row), do: "pid #{row.pid}"
+
+  defp ends(%{left_at: nil} = row), do: "`TaskStop #{row.task}` ends it."
+
+  defp ends(row),
+    do: "`stop_background` with agent `#{row.agent}` and task `#{row.task}` ends it."
 
   defp line(nil), do: "no command text"
   defp line(command), do: command |> String.split() |> Enum.join(" ") |> String.slice(0, 120)
@@ -818,7 +937,7 @@ defmodule CodingAgentFramework.Backgrounds do
   # When the next notice of `row` is due, in ms. One due already was not taken: it is owed.
   defp due(s, %{parked_at: at} = row) when is_integer(at) do
     now = s.clock.()
-    ats = [{row.noted, at + s.settle}, {row.woke, at + s.parked_bound}]
+    ats = [{row.noted, at + s.settle}, {row.woke, max(at + s.parked_bound, row.kept_until || 0)}]
     for {nil, due} <- ats, do: if(due <= now, do: s.retry, else: due - now)
   end
 
@@ -832,6 +951,15 @@ defmodule CodingAgentFramework.Backgrounds do
   end
 
   defp due(_s, _row), do: []
+
+  # When `row` is named next, in ms: at its next bound, or at once when one has passed.
+  defp next_bound(s, row) do
+    now = s.clock.()
+    n = bounds(now - row.started_at, s.bound)
+    at = if n > (row.named || 0), do: now, else: row.started_at + s.bound * Integer.pow(2, n)
+    at = max(at, row.kept_until || 0)
+    if nameable?(row), do: [if(at <= now, do: s.retry, else: at - now)], else: []
+  end
 
   defp next_look(s, ms) do
     if s.timer, do: Process.cancel_timer(s.timer)
@@ -849,10 +977,11 @@ defmodule CodingAgentFramework.Backgrounds do
   defp shown(row) do
     row
     |> Map.take(
-      ~w(agent task kind command owner owner_type pid unread started_at parked_at stop left_at)a
+      ~w(agent task kind command owner owner_type pid unread started_at parked_at stop left_at
+         named_at kept_until kept_by kept_why)a
     )
     |> Map.merge(%{only_waits: false, looks_like: looks_like(row.command)})
-    |> Map.put(:found, row.found || "call")
+    |> Map.merge(%{found: row.found || "call", named: row.named || 0})
     |> Map.put(:cancels_run, row.cancels_run && row.cancels_run == 1)
   end
 
