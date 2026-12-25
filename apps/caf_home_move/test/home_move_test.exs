@@ -435,6 +435,96 @@ defmodule CodingAgentFramework.HomeMoveTest do
     end
   end
 
+  test "a sync passes over a path not there, and refuses one it cannot read", c do
+    # It notes its words and ends well, on any host: the test is of the paths it is given.
+    sync = Path.join(c.root, "noting-sync")
+    log = sync <> ".log"
+    File.write!(sync, "#!#{program!(:sh)}\necho \"$*\" >> '#{log}'\n")
+    File.chmod!(sync, 0o755)
+    missing = Path.join(c.root, "missing")
+
+    assert Files.sync_filesystems(sync, [missing]) == :ok
+    refute File.exists?(log)
+
+    assert Files.sync_filesystems(sync, [missing, c.old]) == :ok
+    assert lines(log) == ["-f -- #{c.old}"]
+
+    locked = Path.join(c.root, "locked")
+    File.mkdir_p!(locked)
+    File.chmod!(locked, 0o000)
+
+    try do
+      unread = Path.join(locked, "x")
+      assert Files.sync_filesystems(sync, [unread]) == {:unknown, {:sync, unread, :eacces}}
+      assert length(lines(log)) == 1
+    after
+      File.chmod!(locked, 0o755)
+    end
+  end
+
+  # A stand-in `sync` that notes how many temporaries stand in `dir` at each call, and fails at
+  # call `fail` (0: never).
+  defp counting_sync(c, name, dir, fail) do
+    path = Path.join(c.root, name)
+    log = path <> ".log"
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    n=0
+    for f in '#{dir}'/*.caf-move-tmp; do [ -e "$f" ] && n=$((n+1)); done
+    echo "$n" >> '#{log}'
+    calls=0
+    while read -r _; do calls=$((calls+1)); done < '#{log}'
+    if [ "$calls" -eq #{fail} ]; then echo 'sync: failed'; exit 1; fi
+    exit 0
+    """)
+
+    File.chmod!(path, 0o755)
+    {path, log}
+  end
+
+  test "a rewrite's batches are bounded, each synced before and after its renames", c do
+    dir = Path.join(c.root, "batched")
+    File.mkdir_p!(dir)
+    files = for i <- 1..5, do: Path.join(dir, "f#{i}.txt")
+    for file <- files, do: File.write!(file, "in #{c.old}/x\n")
+    mapping = [{c.old, c.new}]
+    {sync, log} = counting_sync(c, "counting-sync", dir, 0)
+    opts = [sweep: false, syncs: :filesystem, sync: sync, batch: {2, 1_048_576}]
+
+    assert {:ok, _} = Files.rewrite([dir], mapping, [], &nowhere/1, opts)
+    # Two, two and one temporaries, each batch synced before its renames and after; then the
+    # rewrite's last sync.
+    assert lines(log) == ~w(2 0 2 0 1 0 0)
+    for file <- files, do: assert(File.read!(file) == "in #{c.new}/x\n")
+  end
+
+  test "a sync that fails in the middle of a rewrite's walk stops it, and a second run ends it",
+       c do
+    dir = Path.join(c.root, "batched")
+    File.mkdir_p!(dir)
+    files = for i <- 1..5, do: Path.join(dir, "f#{i}.txt")
+    for file <- files, do: File.write!(file, "in #{c.old}/x\n")
+    mapping = [{c.old, c.new}]
+    # The third call is the second batch's first sync.
+    {fails, _} = counting_sync(c, "failing-sync", dir, 3)
+    opts = [sweep: false, syncs: :filesystem, sync: fails, batch: {2, 1_048_576}]
+
+    assert Files.rewrite([dir], mapping, [], &nowhere/1, opts) ==
+             {:unknown, {:sync, 1, "sync: failed\n"}}
+
+    assert Enum.map(files, &File.read!/1) ==
+             List.duplicate("in #{c.new}/x\n", 2) ++ List.duplicate("in #{c.old}/x\n", 3)
+
+    {sync, _} = counting_sync(c, "counting-sync", dir, 0)
+    opts = [sweep: true, syncs: :filesystem, sync: sync, batch: {2, 1_048_576}]
+    assert {:ok, _} = Files.rewrite([dir], mapping, [], &nowhere/1, opts)
+    for file <- files, do: assert(File.read!(file) == "in #{c.new}/x\n")
+    assert Path.wildcard(Path.join(dir, "*.caf-move-tmp")) == []
+  end
+
+  defp nowhere(_path), do: %{declared: [], ours: false}
+
   # A stand-in `cp`. It runs `body` with the real `cp` as `$CP`, and finds its words by name, not
   # by place, so a flag added to the call changes nothing: `$TARGET` is the word after `-t` (a
   # directory's files), `$FIRST` the first word after `--`, `$LAST` the last word (one file's copy,

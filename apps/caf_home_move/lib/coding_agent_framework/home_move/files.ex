@@ -333,6 +333,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
     * `syncs: :filesystem` with `sync:` the `sync` program, the writes made durable in batches
       (below). The default, `:file`, syncs each file before its rename and leaves the folders'
       sync to the caller.
+    * `batch: {files, bytes}`, a batch's bounds under `:filesystem`: by default `{1_000,
+      256 * 1_048_576}`.
 
   **Batches** (F-896). One sync of a filesystem costs about what one file's own costs, so under
   `:filesystem` a text file's temporary is not synced alone. The temporaries of up to 1,000
@@ -389,7 +391,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
     binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
     syncs = if mode == :rewrite, do: Keyword.get(opts, :syncs, :file), else: :file
     cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
-    cx = Map.merge(cx, %{syncs: syncs, sync: opts[:sync]})
+    # At most this many temporaries, or bytes of them, stand at once under `:filesystem`.
+    batch = Keyword.get(opts, :batch, {1_000, 256 * 1_048_576})
+    cx = Map.merge(cx, %{syncs: syncs, sync: opts[:sync], batch: batch})
 
     with {:ok, found} <- batched(roots, cx, fn -> walk_roots(roots, skip, cx) end),
          do: found_in(roots, names, found)
@@ -438,10 +442,6 @@ defmodule CodingAgentFramework.HomeMove.Files do
     named_walk(walk_name(mode, binaries, Keyword.get(opts, :owners)), fun)
   end
 
-  # At most this many temporaries, or bytes of them, stand at once under `:filesystem`.
-  @batch_files 1_000
-  @batch_temp_bytes 256 * 1_048_576
-
   defp batch_with(nil, path, bytes, stat),
     do: batch_with(%{files: [], n: 0, bytes: 0, on: %{}}, path, bytes, stat)
 
@@ -466,15 +466,15 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp flush_full(%{n: n, bytes: bytes} = batch, sync)
-       when n >= @batch_files or bytes >= @batch_temp_bytes do
-    case flushed(batch, sync) do
+  defp flush_full(%{n: n, bytes: bytes} = batch, %{batch: {files, temp_bytes}} = cx)
+       when n >= files or bytes >= temp_bytes do
+    case flushed(batch, cx.sync) do
       :ok -> nil
       unknown -> throw({:sync_failed, unknown})
     end
   end
 
-  defp flush_full(batch, _sync), do: batch
+  defp flush_full(batch, _cx), do: batch
 
   defp walk_name(:rewrite, nil, _), do: "the rewrite walk"
   defp walk_name(:rewrite, _, _), do: "the rewrite walk, binaries read in it"
@@ -493,7 +493,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp entry_in(path, stat, {found, batch}, cx) do
     case entry_of(path, stat, found, cx) do
       [{:temp, file, bytes} | found] ->
-        {found, flush_full(batch_with(batch, file, bytes, stat), cx.sync)}
+        {found, flush_full(batch_with(batch, file, bytes, stat), cx)}
 
       found ->
         {found, batch}
@@ -1626,21 +1626,31 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   Syncs the filesystem of each path in `paths` once, with `sync -f` at `sync`: one call for
-  all, each filesystem named by one path on it. A path not there is passed over. Answers `:ok`
-  or `{:unknown, {:sync, status, output}}`.
+  all, each filesystem named by one path on it. A path not there (`:enoent`) is passed over;
+  a path that cannot be read otherwise is never taken as synced. Answers `:ok`, `{:unknown,
+  {:sync, path, reason}}` for that path, or `{:unknown, {:sync, status, output}}`.
   """
   @spec sync_filesystems(String.t(), [String.t()]) :: :ok | {:unknown, term}
   def sync_filesystems(sync, paths) do
     on =
-      for path <- Enum.uniq(paths), {:ok, stat} = File.lstat(path), reduce: %{} do
-        on -> Map.put_new(on, device(stat), path)
-      end
+      Enum.reduce_while(Enum.uniq(paths), %{}, fn path, on ->
+        case File.lstat(path) do
+          {:ok, stat} -> {:cont, Map.put_new(on, device(stat), path)}
+          {:error, :enoent} -> {:cont, on}
+          {:error, reason} -> {:halt, {:unknown, {:sync, path, reason}}}
+        end
+      end)
 
-    case Map.values(on) do
-      [] ->
+    case on do
+      {:unknown, _} = unknown ->
+        unknown
+
+      on when on == %{} ->
         :ok
 
-      reps ->
+      on ->
+        reps = Map.values(on)
+
         case System.cmd(sync, ["-f", "--" | reps], stderr_to_stdout: true) do
           {_, 0} -> :ok
           {out, status} -> {:unknown, {:sync, status, out}}
