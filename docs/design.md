@@ -7222,7 +7222,8 @@ know a kind shows `data.text`. Every field is read from structure, never parsed 
   `ask_id`, `answered_by` and `answered_at` (who answered and when it was stored, F-468), and
   per question its `header`, `picked` labels and `notes`.
 - **A compact summary** (its line's `isCompactSummary`): at its line's time, `text`, the
-  `trigger` and `pre_tokens` of the boundary line before it, and `sections`, `[%{title, text}]`
+  `trigger`, `pre_tokens`, `post_tokens` and `duration_ms` of the boundary line before it (the
+  last two nil when it has no such integer), and `sections`, `[%{title, text}]`
   when the summary has `<n>. <title>:` headings numbered 1 to n in order, whatever their titles
   (FEAT-162); else nil, and the panel shows `text` whole. The CLI tier's `/compact` test fails
   when the pinned version's compaction prompt stops asking for numbered headings.

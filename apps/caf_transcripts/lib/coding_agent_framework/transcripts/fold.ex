@@ -1211,11 +1211,16 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     text = if is_binary(e["content"]), do: e["content"], else: ""
     entry = Map.merge(base, %{kind: "system", subtype: e["subtype"], text: text})
 
-    # A compaction's boundary keeps its trigger and size for the summary after it (F-449).
+    # A compaction's boundary keeps its trigger, sizes and length for the summary after it (F-449).
     entry =
       case e do
         %{"subtype" => "compact_boundary", "compactMetadata" => %{} = m} ->
-          Map.put(entry, :compact, %{trigger: m["trigger"], pre_tokens: m["preTokens"]})
+          Map.put(entry, :compact, %{
+            trigger: m["trigger"],
+            pre_tokens: m["preTokens"],
+            post_tokens: int(m["postTokens"]),
+            duration_ms: int(m["durationMs"])
+          })
 
         %{"subtype" => "compact_boundary"} ->
           Map.put(entry, :compact, nil)
@@ -1384,12 +1389,13 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @trailers ~r/\n\nIf you need specific details from before compaction \(like exact code snippets, error messages, or content you generated\), read the full transcript at: |\n\nNote: part of the earlier conversation was too large to include and is NOT covered by this summary|\n\nNote: (?:\d+ tool results? \(|The text of \d+ refused or stopped call)|\nContinue the conversation from where it left off without asking the user any further questions\.|\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim\./
 
   @doc """
-  The `compact.summary` widget of a compact summary's `text`, with `compact`, the `trigger` and
-  `pre_tokens` of the compaction's boundary line before it (nil when this read did not hold
-  it). `sections` is `[%{title, text}]` when the summary, after the release's `Summary:` line,
-  has numbered headings (`<n>. <title>:` at a line's start) numbered 1 to n in order, whatever
-  their titles; else nil, and a panel shows `text` whole. Titles are not checked: the model
-  writes them, and a release's compaction prompt may word them otherwise.
+  The `compact.summary` widget of a compact summary's `text`, with `compact`, the `trigger`,
+  `pre_tokens`, `post_tokens` and `duration_ms` of the compaction's boundary line before it (nil
+  when this read did not hold it). The last two are nil too when the line has no such integer.
+  `sections` is `[%{title, text}]` when the summary, after the release's `Summary:` line, has
+  numbered headings (`<n>. <title>:` at a line's start) numbered 1 to n in order, whatever their
+  titles; else nil, and a panel shows `text` whole. Titles are not checked: the model writes
+  them, and a release's compaction prompt may word them otherwise.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> w = Fold.compact("Summary:\\n1. Intent:\\n  Ship it.\\n2. Next:\\n  Test.", nil)
@@ -1400,8 +1406,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   def compact(text, compact) do
     data = %{
       text: text,
-      trigger: compact && compact.trigger,
-      pre_tokens: compact && compact.pre_tokens,
+      trigger: compact[:trigger],
+      pre_tokens: compact[:pre_tokens],
+      post_tokens: compact[:post_tokens],
+      duration_ms: compact[:duration_ms],
       sections: sections(text)
     }
 
