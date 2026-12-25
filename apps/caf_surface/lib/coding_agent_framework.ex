@@ -2202,6 +2202,8 @@ defmodule CodingAgentFramework do
          # app's list places on another host runs there as a job, in the agent's copy (F-296).
          units = fn class, agent, place -> run_units(:job, c, w, class, agent, place) end
          known = run_known(c)
+         # Whose a run is, by the scope of the wrapper that asks for it (F-879).
+         {:ok, own} = Own.new(w.holder)
 
          runs =
            [
@@ -2218,6 +2220,7 @@ defmodule CodingAgentFramework do
              drain: fn -> pid.(:runs_drain) end,
              # Each run on another host is a row it follows through restarts (F-456).
              follow: fn -> pid.(:runs_follow) end,
+             owner: &Own.owner(own, &1),
              # The instance's sync bounds, a first sync's apart (F-711).
              sync_timeout: c.sync_bound.usual,
              first_sync_timeout: c.sync_bound.first,
@@ -2663,10 +2666,14 @@ defmodule CodingAgentFramework do
         # another host still open, and tells each run's waiter its end through `Mailbox`.
         {:runs_follow,
          fn pid ->
-           {Runs.Follow,
-            dir: Config.path(c, "parts/runs"),
-            jobs: pid.(:jobs),
-            tell: &tell_run(fn -> pid.(:mailbox) end, &1)}
+           {
+             Runs.Follow,
+             # Where a stopped wrapper marks its run's cancel (F-879).
+             dir: Config.path(c, "parts/runs"),
+             jobs: pid.(:jobs),
+             cancels: Runs.cancels(w.runs),
+             tell: &tell_run(fn -> pid.(:mailbox) end, &1)
+           }
          end},
         # Right after `Jobs` and its follow, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
         # its stop ends each run on another host's stream `ended unknown stopping`, the job left
@@ -3456,7 +3463,8 @@ defmodule CodingAgentFramework do
   # run by id. `Own.new/2` never refuses: on a host with no systemd user scope each pid is
   # refused `:unsupported` at the call, and a run by id still works.
   defp own(w, pid) do
-    {:ok, own} = Own.new(w.holder, jobs: {Jobs, pid.(:jobs)})
+    runs = {Runs.Follow, pid.(:runs_follow)}
+    {:ok, own} = Own.new(w.holder, jobs: {Jobs, pid.(:jobs)}, runs: runs)
     {Own, own}
   end
 

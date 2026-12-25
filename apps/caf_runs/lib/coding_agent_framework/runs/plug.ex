@@ -138,14 +138,19 @@ defmodule CodingAgentFramework.Runs.Plug do
   else `follow` (ask again), `ended unknown no_run` for no such row, `unknown <why>` when the follow did not answer, and
   `refused bad_follow -` for a malformed id.
 
-  **A followed run's cancel** (F-562, `RunFollow.tla`'s `Cancel`). A cut stream keeps its job,
-  so the wrapper traps a person's Ctrl-C and asks `cancel=run-<id>` with its `agent`. The run's
-  row must be that agent's. A stream of it that still runs ends and cancels its job, as for a
-  wrapper gone (`Runs.Remote`), waited for up to 5 s; with none, or none that answered, the
-  row's job is canceled here (`Jobs.cancel/2`). The answer: `cancel asked <job>`,
-  `cancel ended <job>` (it already ended), the row's end line once the row ended, `refused
-  not_yours -`, `refused no_run -`, `refused bad_cancel -` for a malformed id, or `unknown
-  <why>`.
+  **A followed run's cancel** (F-562, F-879, `KeptCancel.tla`). A cut stream keeps its job, so
+  the wrapper traps a person's Ctrl-C, marks the cancel, and asks `cancel=run-<id>` with its
+  `pid` and `start`, which must be the row's caller. `Runs.Follow.cancel/3` writes the cancel on
+  the row, and the answer comes then, before the job is ended. The answer: `cancel asked <job>`
+  (the run's id when it has no job yet), `cancel marked run-<id>` when the mark waits for the
+  run's row, the row's end line once the row ended, `refused not_yours -`, `refused no_run -`,
+  `refused bad_cancel -` for a malformed id or caller, or `unknown <why>`. An ask with an
+  `agent` and no `pid` and `start` is a wrapper's from before F-879, and is matched by the agent.
+
+  **The run's owner** (F-879, `model/tla/RunOwner.tla`). `owner:` is a function of a wrapper's
+  `"<pid> <start time>"` that answers `{:ok, agent}`, the agent proven to own the runs it asks
+  for, `{:refused, reason}` for none, or `{:unknown, reason}` (`Own.owner/2`). Without it no
+  run has an owner. The agent a wrapper's line names proves nothing.
 
       iex> plug = CodingAgentFramework.Runs.Plug
       iex> opts = plug.init(scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end,
@@ -159,7 +164,7 @@ defmodule CodingAgentFramework.Runs.Plug do
 
   import Plug.Conn
 
-  alias CodingAgentFramework.{Jobs, Runs, Scheduler}
+  alias CodingAgentFramework.{Runs, Scheduler}
 
   @header "x-caf-secret"
   # A run on another host sends its command, which one argument of the wrapper bounds at 128 KiB
@@ -176,8 +181,6 @@ defmodule CodingAgentFramework.Runs.Plug do
   @find_every 50
   # How long one follow ask waits for its run's end before it answers `follow` again (F-456).
   @follow_wait 20_000
-  # How long a cancel waits for the run's stream to end and cancel its job (F-562).
-  @cancel_wait 5_000
   @run_id ~r/\Arun-[A-Za-z0-9_-]{1,128}\z/
 
   @impl true
@@ -221,7 +224,9 @@ defmodule CodingAgentFramework.Runs.Plug do
       # F-456: the app's `Runs.Follow`, looked up at each run and each follow ask; nil when
       # it runs none. A follow ask is held up to `follow_wait:` ms for the row's end.
       follow: Keyword.get(opts, :follow),
-      follow_wait: Keyword.get(opts, :follow_wait, @follow_wait)
+      follow_wait: Keyword.get(opts, :follow_wait, @follow_wait),
+      # Whose a wrapper's runs are, by its own process (F-879, `Own.owner/2`).
+      owner: Keyword.get(opts, :owner, fn _caller -> {:refused, :no_owner} end)
     }
   end
 
@@ -292,52 +297,38 @@ defmodule CodingAgentFramework.Runs.Plug do
     end
   end
 
-  # F-562, `RunFollow.tla`'s `Cancel`: only the run's own agent cancels it. Its stream, if one
-  # still runs, ends first, so `Jobs` alone settles the row, as for a wrapper gone.
+  # F-879, `KeptCancel.tla`'s `ReadCancel`: answered once the row holds the cancel, which
+  # `Runs.Follow` then works off, so a busy `Jobs` or host never makes the wrapper wait.
   defp cancel(conn, opts, %{"cancel" => run} = fields) do
     with true <- run =~ @run_id or :bad,
-         follow when is_pid(follow) <- follow_of(opts),
-         {:ok, %{state: state} = row, stream} when state in ~w(queued sent) <-
-           Runs.Follow.target(follow, run, fields["agent"]) do
-      canceled =
-        cond do
-          end_stream(stream) == :canceled -> {:ok, :asked}
-          row.job -> Jobs.cancel(opts.jobs.(), row.job)
-          true -> {:refused, :no_job}
-        end
-
-      case canceled do
-        {:ok, done} -> answer(conn, "cancel #{done} #{row.job}")
+         {:ok, by} <- asker(fields),
+         follow when is_pid(follow) <- follow_of(opts) do
+      case Runs.Follow.cancel(follow, run, by) do
+        {:ok, :kept, row} -> answer(conn, "cancel asked #{row.job || run}")
+        {:ok, :ended, row} -> answer(conn, row.line)
+        {:ok, :marked} -> answer(conn, "cancel marked #{run}")
         {:refused, why} -> answer(conn, "refused #{word(why)} -")
         {:unknown, why} -> answer(conn, "unknown #{word(why)}")
       end
     else
       :bad -> answer(conn, "refused bad_cancel -")
       nil -> answer(conn, "unknown no_follow")
-      {:ok, %{line: line}, _stream} -> answer(conn, line)
-      {:refused, why} -> answer(conn, "refused #{word(why)} -")
-      {:unknown, why} -> answer(conn, "unknown #{word(why)}")
     end
   end
 
-  defp end_stream(nil), do: :none
+  # Who asks a cancel: the wrapper, by its pid and start time.
+  #
+  # F-879's new-3: a wrapper started before that unit was deployed sends its agent alone, and is
+  # taken by that name as before. Remove this clause, and `Runs.Follow.cancel/3`'s `{:agent, _}`,
+  # in the release after the one that ships F-879: no such wrapper is left once the longest wait
+  # and run timeout (`Runs.max_wait/0`, `Runs.max_timeout/0`) passed since the deploy.
+  defp asker(%{"agent" => agent} = fields)
+       when not is_map_key(fields, "pid") and not is_map_key(fields, "start"),
+       do: {:ok, {:agent, agent}}
 
-  defp end_stream(stream) do
-    ref = Process.monitor(stream)
-    send(stream, {:caf_runs_cancel, self(), ref})
-
-    receive do
-      {:caf_runs_canceled, ^ref} ->
-        Process.demonitor(ref, [:flush])
-        :canceled
-
-      {:DOWN, ^ref, :process, _, _} ->
-        :ended
-    after
-      @cancel_wait ->
-        Process.demonitor(ref, [:flush])
-        :ended
-    end
+  defp asker(fields) do
+    with {:ok, caller} <- Runs.caller(fields["pid"], fields["start"]),
+         do: {:ok, {:caller, caller}}
   end
 
   defp follow_of(%{follow: nil}), do: nil

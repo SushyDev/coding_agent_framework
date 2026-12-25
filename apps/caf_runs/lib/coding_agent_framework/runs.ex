@@ -133,7 +133,13 @@ defmodule CodingAgentFramework.Runs do
   past its own wait does it print the not-followed line and exit 69. A cut stream does not
   cancel a followed job, so an INT (a person's Ctrl-C) or a TERM asks it (F-562): the wrapper
   asks `cancel=run-<id>`, prints `caf-run: interrupted; cancel asked run-<id>` (the plug's
-  answer) and exits 130 or 143. A wrapper that
+  answer) and exits 130 or 143. Before that ask it marks the cancel, an empty file in
+  `cancels/1` (F-879, `model/tla/KeptCancel.tla`), so the cancel holds when the wrapper is then
+  killed, or the framework is busy or down; a mark it cannot make is said, `interrupted; not
+  marked; <answer>`. **A caller that stops the wrapper must signal its process group**: the shell
+  runs its trap only once the ask it waits on ends, which a TERM to the wrapper's pid alone
+  does not end. A wrapper killed with no INT or TERM first asked nothing, and its job runs on;
+  its owner ends it (`CodingAgentFramework.Own`). A wrapper that
   got its `started` line never runs the command itself. One ask's bound is its wait, the
   job's timeout and 300 s.
 
@@ -346,16 +352,25 @@ defmodule CodingAgentFramework.Runs do
   # F-562: a cut stream keeps a followed run's job, so a person's Ctrl-C (INT) or an end asked
   # (TERM) of a run on another host asks its cancel by run id. The shell runs the trap once
   # the ask it waits on ends, which the same signal ends.
+  #
+  # F-879, `KeptCancel.tla`'s `Trap`: its first step makes the mark, an empty file whose name says
+  # which wrapper asks, so a KILL or a framework that is down loses no cancel. `true` is a builtin,
+  # and a redirection it cannot open does not end the shell as `:`'s would. From the mark on, INT
+  # and TERM are ignored, by the ask's `curl` too, which only makes the framework quicker.
   cancel() {
-    trap - INT TERM
+    { true >"$mark"; } 2>/dev/null && kept= || kept='not marked; '
+    trap '' INT TERM
     ! timer || kill "$d" 2>/dev/null
     c=$("$curl" -s --max-time 10 -K "$cfg" --data-urlencode "cancel=run-$id" \
-      --data-urlencode "agent=$agent" "$url" 2>/dev/null) || c=
-    printf 'caf-run: interrupted; %s\n' "${c:-unknown no_answer}" >&2
+      --data-urlencode "agent=$agent" --data-urlencode "pid=$$" --data-urlencode "start=$start" \
+      "$url" 2>/dev/null) || c=
+    printf 'caf-run: interrupted; %s%s\n' "$kept" "${c:-unknown no_answer}" >&2
     exit "$1"
   }
-  [ -z "$host$pool" ] || { trap 'cancel 130' INT; trap 'cancel 143' TERM; }
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
+  # An id the framework refuses names no file: it could hold a `/`.
+  case $id in ''|*[!A-Za-z0-9_-]*) mark= ;; *) mark=$cancels/$id.$$.$start ;; esac
+  [ -z "$host$pool" ] || { trap 'cancel 130' INT; trap 'cancel 143' TERM; }
   # The seconds this process has run, from `[[days-]hours:]minutes:seconds`.
   ran() {
     e=$(LC_ALL=C "$ps" -o etime= -p $$) || return 1
@@ -1066,7 +1081,8 @@ defmodule CodingAgentFramework.Runs do
   @doc """
   Writes the wrapper, `<home>/bin/caf-run` (mode 0700), with the workstation's `sh`, `curl`,
   `ps` and `sleep` from `programs` and the intake's `port`, and the curl config that carries
-  the secret, `<home>/runs.curl` (mode 0600), so no secret is in a command line. Option
+  the secret, `<home>/runs.curl` (mode 0600), so no secret is in a command line. It makes
+  `cancels/1` too. Option
   `:unanswered` (ms, default 30 s): how long, from its first ask with no answer, the wrapper
   asks again before it exits 75 (F-302), or runs the command unleased under `CAF_RUN_UNLEASED=1`;
   a wrapper given a longer wait uses that. Option `:wait` (ms, `wait/0` by
@@ -1102,6 +1118,7 @@ defmodule CodingAgentFramework.Runs do
          true <- (is_integer(say) and say > 0) or {:refused, :bad_say},
          true <- Enum.all?(nice, fn {_, n} -> n in 0..19 end) or {:refused, :bad_nice},
          {:ok, p} <- Programs.take(programs, needs),
+         :ok <- private_dir(cancels(runs)),
          :ok <- write(cfg, ~s(header = "x-caf-secret: #{secret}"\n), 0o600) do
       secs = &:erlang.float_to_binary(&1 / 1000, decimals: 3)
 
@@ -1112,6 +1129,7 @@ defmodule CodingAgentFramework.Runs do
           ps: p.ps,
           sleep: p.sleep,
           cfg: cfg,
+          cancels: cancels(runs),
           unanswered: secs.(unanswered),
           asked: secs.(wait + @ask_slack),
           # Whole seconds, for the shell's arithmetic: a run on another host (F-296).
@@ -1130,6 +1148,63 @@ defmodule CodingAgentFramework.Runs do
 
       write(wrapper(runs), script, 0o700)
     end
+  end
+
+  defp private_dir(dir) do
+    with :ok <- File.mkdir_p(dir), :ok <- File.chmod(dir, 0o700) do
+      :ok
+    else
+      {:error, reason} -> {:unknown, {:write, dir, reason}}
+    end
+  end
+
+  @doc """
+  Where a stopped wrapper marks its run's cancel (F-879), for `Runs.Follow`'s `:cancels`:
+  `<home>/runs/cancels`, which `prepare/5` makes with mode 0700. A mark is an empty file named
+  `<id>.<pid>.<start time>`.
+
+      iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(), [])
+      iex> CodingAgentFramework.Runs.cancels(runs)
+      "/srv/caf/runs/cancels"
+  """
+  @spec cancels(t) :: String.t()
+  def cancels(%__MODULE__{home: home}), do: Path.join([home, "runs", "cancels"])
+
+  @doc """
+  The run and the wrapper a mark's file name says (`cancels/1`): `{:ok, run id, caller}`, the
+  caller as `ask/1`'s holder, or `:bad` for any other name.
+
+      iex> CodingAgentFramework.Runs.mark("toolu_1.42.Thu Nov 19  01:00:00 2026")
+      {:ok, "run-toolu_1", "42 Thu Nov 19 01:00:00 2026"}
+      iex> CodingAgentFramework.Runs.mark("notes.txt")
+      :bad
+  """
+  @spec mark(String.t()) :: {:ok, String.t(), String.t()} | :bad
+  def mark(name) do
+    with [id, pid, start] <- String.split(name, ".", parts: 3),
+         true <- id =~ @id,
+         {:ok, caller} <- caller(pid, start) do
+      {:ok, "run-" <> id, caller}
+    else
+      _ -> :bad
+    end
+  end
+
+  @doc """
+  A wrapper's name for itself, `"<pid> <start time>"`, from its pid and `ps`' start time, or
+  `:bad`: the holder `ask/1` reads and the caller a run's row keeps.
+
+      iex> CodingAgentFramework.Runs.caller("42", "Thu Nov 19  01:00:00 2026")
+      {:ok, "42 Thu Nov 19 01:00:00 2026"}
+      iex> CodingAgentFramework.Runs.caller("42", "")
+      :bad
+  """
+  @spec caller(String.t() | nil, String.t() | nil) :: {:ok, String.t()} | :bad
+  def caller(pid, start) do
+    start = Holder.Process.normal(start || "")
+    pid? = match?({n, ""} when n > 0, Integer.parse(pid || ""))
+    if pid? and start != "", do: {:ok, pid <> " " <> start}, else: :bad
   end
 
   # Written whole under another name, then renamed, so a wrapper running now never reads half.

@@ -18,9 +18,14 @@ defmodule CodingAgentFramework.Own do
   A pid in no such scope is refused `:not_own`, another agent's among them, and so is a pid
   whose start time changed: a reused pid is never taken. Nothing is found by its name.
 
-  **A run** is the caller's when every job row of it in `CodingAgentFramework.Jobs` names the
-  caller as its `starter` or its copy (`name`, the agent's name): `Jobs.cancel/2` ends each one
-  on its host. A run on the workstation is a process in the caller's scope, killed by its pid.
+  **A run** is the caller's when the framework proved it so at the run's first ask (F-879,
+  `model/tla/RunOwner.tla`): `owner/2` reads which agent's scope holds the wrapper's process,
+  and then its start time, and the run's row (`:runs`) and job rows keep that agent as `owner`.
+  A job started by key is its `starter`'s. The agent typed on the wrapper's line and the name of
+  the copy it runs in prove nothing. The run's cancel is written on its row first, so it holds
+  through a restart and no rerun follows it; then `Jobs.cancel/2` ends each job on its host. A
+  run whose wrapper is gone is ended the same way. A run on the workstation is a process in the
+  caller's scope, killed by its pid.
 
   **The signal** (`signal/3`) is `:term` or `:kill`, never raised on its own. The start time and
   the scope are read again in the same shell that sends it, so a pid that changed hands since the
@@ -44,6 +49,7 @@ defmodule CodingAgentFramework.Own do
     :holder,
     :control_group,
     :jobs,
+    :runs,
     proc: "/proc",
     cgroups: "/sys/fs/cgroup",
     wait: 2_000
@@ -55,6 +61,7 @@ defmodule CodingAgentFramework.Own do
             (String.t() -> {:ok, String.t()} | {:refused, term} | {:unknown, term})
             | nil,
           jobs: {module, GenServer.server()} | nil,
+          runs: {module, GenServer.server()} | nil,
           proc: String.t(),
           cgroups: String.t(),
           wait: non_neg_integer
@@ -90,7 +97,8 @@ defmodule CodingAgentFramework.Own do
 
   @doc """
   The checker for `holder`'s agents. Options: `:jobs` (`{CodingAgentFramework.Jobs, pid}`, for
-  a run by id; without it a run is refused `:no_jobs`), `:wait` (ms a signal's answer waits for
+  a run by id; without it a run is refused `:no_jobs`), `:runs` (`{CodingAgentFramework.Runs.Follow,
+  pid}`, whose rows hold a run's owner and its cancel; without it the job rows alone say), `:wait` (ms a signal's answer waits for
   the process to be gone, 2 000 by default), `:proc` and `:cgroups` (the roots read, `/proc`
   and `/sys/fs/cgroup`), and `:control_group`, a function of a unit's name that answers its
   cgroup's path (`{:ok, "/user.slice/…/caf-….scope"}`), `{:refused, :no_scope}` for a unit not
@@ -109,7 +117,7 @@ defmodule CodingAgentFramework.Own do
   @spec new(Holder.t(), keyword) :: {:ok, t}
   def new(%Holder{} = holder, opts \\ []) do
     reader = Keyword.get_lazy(opts, :control_group, fn -> systemctl(holder, opts) end)
-    fields = Keyword.take(opts, [:jobs, :proc, :cgroups, :wait])
+    fields = Keyword.take(opts, [:jobs, :runs, :proc, :cgroups, :wait])
     {:ok, struct!(__MODULE__, [holder: holder, control_group: reader] ++ fields)}
   end
 
@@ -134,10 +142,11 @@ defmodule CodingAgentFramework.Own do
   @doc """
   Proves `target` the caller's, as the module's doc says. Answers `{:ok, proof}`: for a pid,
   `%{pid, start, cgroup, args, cwd}` (`args` its command line, `cwd` its directory, for the act's
-  record); for a run, `%{run, jobs}`, the ids of its job rows. Refused `:unsupported`,
-  `:no_scope` (the caller has no scope unit loaded), `:no_process`, `:not_own`, `:self`,
-  `:no_record` (the caller's program has no record to tell it by), `:no_jobs` or
-  `{:no_run, id}`; `{:unknown, reason}` for a read that failed.
+  record); for a run, `%{run, jobs, row}`, the ids of its jobs and whether it has a row in
+  `:runs`. Refused `:unsupported`, `:no_scope` (the caller has no scope unit loaded),
+  `:no_process`, `:not_own`, `:self`, `:no_record` (the caller's program has no record to tell
+  it by), `:no_jobs`, `:no_owner` (a run nobody was proven to own) or `{:no_run, id}`;
+  `{:unknown, reason}` for a read that failed, `{:unknown, :owner}` when the owner's own did.
   """
   @spec prove(t, String.t(), target) :: {:ok, proof} | {:refused, term} | {:unknown, term}
   def prove(%__MODULE__{control_group: nil}, _caller, {:pid, _}), do: {:refused, :unsupported}
@@ -161,24 +170,82 @@ defmodule CodingAgentFramework.Own do
 
   def prove(%__MODULE__{jobs: nil}, _caller, {:run, _}), do: {:refused, :no_jobs}
 
-  def prove(%__MODULE__{jobs: {mod, server}}, caller, {:run, id}) when is_binary(id) do
-    with {:ok, rows} <- run_rows(mod, server, id),
-         true <- rows != [] or {:refused, {:no_run, id}},
-         true <-
-           Enum.all?(rows, &(&1[:starter] == caller or &1[:name] == caller)) or
-             {:refused, :not_own} do
-      {:ok, %{run: id, jobs: rows |> Enum.map(& &1.id) |> Enum.sort()}}
+  def prove(%__MODULE__{jobs: {mod, server}} = own, caller, {:run, id}) when is_binary(id) do
+    with {:ok, row} <- run_row(own.runs, id),
+         {:ok, rows} <- run_rows(mod, server, id),
+         true <- row != nil or rows != [] or {:refused, {:no_run, id}},
+         :ok <- owned(if(row, do: [row.owner], else: Enum.map(rows, &job_owner/1)), caller) do
+      # A rerun's job is not under its run's id in `Jobs`: the run's row names it.
+      ids = if(row, do: List.wrap(row.job), else: []) ++ Enum.map(rows, & &1.id)
+      {:ok, %{run: id, jobs: ids |> Enum.uniq() |> Enum.sort(), row: row != nil}}
     end
   end
 
   def prove(_own, _caller, _target), do: {:refused, {:bad, :target}}
 
   @doc """
+  The agent whose scope holds the process `key` names, `"<pid> <start time>"` with `ps`' start
+  time, as `Runs.ask/1`'s holder is: `{:ok, agent}`. The scope is read first and the start time
+  after it (`RunOwner.tla`'s `Look` and `Store`), so a pid another process took since names
+  nobody. `{:refused, :no_owner}` for a process in no agent's scope, for one that is gone, and
+  on a host with no scopes; `{:unknown, reason}` for a read that failed, or a start time that is
+  not the one read.
+
+      iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill")
+      iex> paths = %{dtach: "/d", sh: "/s", env: "/e", rm: "/r"}
+      iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, paths)
+      iex> {:ok, holder} = CodingAgentFramework.Holder.new(programs, "/tmp/agents")
+      iex> {:ok, own} = CodingAgentFramework.Own.new(holder)
+      iex> CodingAgentFramework.Own.owner(own, "4242 Thu Nov 19 01:00:00 2026")
+      {:refused, :no_owner}
+  """
+  @spec owner(t, String.t()) :: {:ok, String.t()} | {:refused, :no_owner} | {:unknown, term}
+  def owner(%__MODULE__{control_group: nil}, _key), do: {:refused, :no_owner}
+
+  def owner(%__MODULE__{} = own, key) do
+    with [pid, start] <- String.split(key, " ", parts: 2),
+         {pid, ""} when pid > 1 <- Integer.parse(pid),
+         {:ok, agent} <- agent(own, pid) do
+      case Holder.Process.proc_liveness(own.proc, pid, start) do
+        :live -> {:ok, agent}
+        :gone -> {:refused, :no_owner}
+        :unknown -> {:unknown, :start}
+      end
+    else
+      {:refused, why} -> {:refused, why}
+      {:unknown, why} -> {:unknown, why}
+      _ -> {:unknown, {:bad_key, key}}
+    end
+  end
+
+  # The unit of this holder in the process's cgroup path names its agent (`Holder.unit/2`).
+  defp agent(own, pid) do
+    case File.read(Path.join([own.proc, Integer.to_string(pid), "cgroup"])) do
+      {:ok, text} ->
+        unit = Regex.escape(Holder.unit(own.holder, ""))
+
+        case Regex.run(~r/\/#{unit}([A-Za-z0-9_-]+)\.scope(?:\/|$)/m, text) do
+          [_, agent] -> {:ok, agent}
+          nil -> {:refused, :no_owner}
+        end
+
+      {:error, reason} when reason in [:enoent, :esrch] ->
+        {:refused, :no_owner}
+
+      {:error, reason} ->
+        {:unknown, {:cgroup, reason}}
+    end
+  end
+
+  @doc """
   Sends `signal` (`:term` or `:kill`) to what `proof` names. A pid's answer: `{:ok, %{pid,
   signal, sent, gone}}`, `sent: false` when it was gone before the signal; `{:refused,
   :not_own}` when its start time or its scope changed since the proof, with nothing sent; or
   `{:unknown, reason}`. A run's: `{:ok, %{run, ended}}`, each job's `Jobs.cancel/2` answer, or
-  `{:unknown, %{run, ended}}` when any was unknown. A run takes `:term` alone (`{:refused, {:bad,
+  `{:unknown, %{run, ended}}` when any was not `{:ok, _}`. A run with a row (`:runs`) has its
+  cancel written there first, and `kept: true` says so: `Runs.Follow` asks it again until the
+  run ends, so a job's unknown answer leaves the whole `:ok`. A cancel its row did not take is
+  that refusal or unknown, with no job asked. A run takes `:term` alone (`{:refused, {:bad,
   :signal}}` else): `Jobs` ends a job on its host, TERM then KILL at its own grace.
   """
   @spec signal(t, proof, :term | :kill) :: {:ok, map} | {:refused, term} | {:unknown, term}
@@ -215,13 +282,45 @@ defmodule CodingAgentFramework.Own do
     end
   end
 
-  def signal(%__MODULE__{jobs: {mod, server}}, %{run: run, jobs: jobs}, :term) do
-    ended = Map.new(jobs, &{&1, mod.cancel(server, &1)})
+  def signal(%__MODULE__{runs: {follow, pid}} = own, %{run: run, jobs: jobs, row: true}, :term) do
+    # `KeptCancel.tla`'s row write: before any job is ended, so no rerun follows it. An ended
+    # row's job may still run (`not_stopped`), so its jobs are asked too.
+    with {:ok, _kept_or_ended, _row} <- follow.cancel(pid, run, :owner) do
+      {:ok, %{run: run, kept: true, ended: cancel(own.jobs, jobs)}}
+    end
+  end
+
+  def signal(%__MODULE__{} = own, %{run: run, jobs: jobs}, :term) do
+    ended = cancel(own.jobs, jobs)
     all_ok? = Enum.all?(ended, fn {_job, answer} -> match?({:ok, _}, answer) end)
     if all_ok?, do: {:ok, %{run: run, ended: ended}}, else: {:unknown, %{run: run, ended: ended}}
   end
 
   def signal(_own, _proof, _signal), do: {:refused, {:bad, :signal}}
+
+  defp cancel({mod, server}, jobs), do: Map.new(jobs, &{&1, mod.cancel(server, &1)})
+
+  # The run's own row, or nil for a job by its id and a run nothing follows.
+  defp run_row(nil, _id), do: {:ok, nil}
+
+  defp run_row({mod, server}, id) do
+    case mod.row(server, id) do
+      {:refused, {:no_run, _}} -> {:ok, nil}
+      other -> other
+    end
+  end
+
+  defp job_owner(row), do: row[:starter] || row[:owner]
+
+  # `-` and nil say nobody was proven, and `?` that it was not read (`Runs.Table`).
+  defp owned(owners, caller) do
+    cond do
+      Enum.all?(owners, &(&1 == caller)) -> :ok
+      Enum.any?(owners, &(&1 not in [nil, "-", "?", caller])) -> {:refused, :not_own}
+      "?" in owners -> {:unknown, :owner}
+      true -> {:refused, :no_owner}
+    end
+  end
 
   # A run's rows: the row of that id, if any, and every job of the run by that id.
   defp run_rows(mod, server, id) do

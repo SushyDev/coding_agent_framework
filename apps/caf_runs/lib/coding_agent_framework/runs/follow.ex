@@ -57,6 +57,17 @@ defmodule CodingAgentFramework.Runs.Follow do
   its end. A job not read stopped by then ends the row `ended unknown not_stopped <reason>
   job <job> host <host> lease <fence>`, so a person can stop it.
 
+  **The cancel** (F-879, `model/tla/KeptCancel.tla`). A stopped wrapper marks its run's cancel
+  before it asks: an empty file in `:cancels` whose name says the run id and the wrapper's pid
+  and start time (`Runs.cancels/1`). The marks are read at the start, before any row, on each
+  tick, and on each ask. One counts only for a row whose `caller` is that wrapper, so an id used
+  again never takes an older run's cancel. The cancel is written on the row, and only then is
+  the mark removed: a stop between the two reads it again and changes nothing. A mark with no
+  row of its wrapper stays, since the run's own ask may still be unread, until it is `:mark_age`
+  old. A row that holds a cancel starts nothing (`job/4` refuses) and is never run again. Its
+  stream is told to end, and each read asks `Jobs.cancel/2` of its jobs first, after a restart
+  too, until the row ends. The run's owner cancels it the same way (`cancel/3`'s `:owner`).
+
   **The waiter.** `caf-run` reads its run's row by run id (`wait/3`, through `Runs.Plug`) until
   the row ends, within its own wait. `:tell`, a function of one map, is handed `%{run: id,
   agent: agent, what: :rerun | :ended | :lost | :refused | :unknown, line: line}`; the row is
@@ -69,7 +80,7 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   use GenServer
 
-  alias CodingAgentFramework.Jobs
+  alias CodingAgentFramework.{Jobs, Runs}
   alias CodingAgentFramework.Runs.Table
 
   @interval 5_000
@@ -77,6 +88,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   @floor 600_000
   @quiet 60_000
   @call 5_000
+  # How long past the longest wait and run timeout a wrapper's ask may still come.
+  @mark_slack 600_000
   @final ~w(ended lost refused unknown)
   @what %{"ended" => :ended, "lost" => :lost, "refused" => :refused, "unknown" => :unknown}
   # The job rows whose job the host has no record of: never sent, or dead with no status file.
@@ -94,7 +107,9 @@ defmodule CodingAgentFramework.Runs.Follow do
   the least deadline, 600 000), `:quiet` (ms of the quiet, and then of the kill, 60 000),
   `:bounds` (a heavy entry's key to its declared bound in ms),
   `:tell` (above), `:safe`, a function of a run's class and command that says whether its kind
-  is safe to repeat (`safe?/2` by default), and `:notify`, a function of one cue: after each write of a row it gets
+  is safe to repeat (`safe?/2` by default), `:cancels`, the directory of the wrappers' marks
+  (`Runs.cancels/1`; without it no mark is read), `:mark_age` (ms a mark that meets no row is
+  kept, by default the longest wait and run timeout a wrapper may name and 10 minutes), and `:notify`, a function of one cue: after each write of a row it gets
   `%{topic: "runs", ids: [id]}`. One out of shape stops the start with `{:bad, option}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -131,19 +146,24 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   @doc """
   Writes run `run.id`'s row `queued` unless it has one: `run` is `%{id, agent, key, class,
-  command}` and optionally `first` (wall-clock ms of its first ask) and `wait` (ms, its whole
-  wait from then). Answers `{:ok, row}`, the
-  row as it is now.
+  command}` and optionally `first` (wall-clock ms of its first ask), `wait` (ms, its whole
+  wait from then), `caller` (the wrapper, `Runs.caller/2`) and `owner` (`Own.owner/2`'s agent,
+  `"-"` or `"?"`). Answers `{:ok, row}`, the row as it is now, with its `cancel` when the
+  caller's mark is already there. An ask again of the same caller sets an owner that was not
+  read. Another caller's row that ended gives way to a new one, and an open one is
+  `{:refused, :run_exists}`.
   """
-  @spec ask(GenServer.server(), map) :: {:ok, map} | {:unknown, term}
+  @spec ask(GenServer.server(), map) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def ask(follow, run), do: call(follow, {:ask, run})
 
   @doc """
   Run `id`'s current job and how to send it again: `spec` is `%{where, worktree, argv, opts}`.
   Only data is stored: an option whose value is a function, a pid, a port or a reference is
-  dropped, and so is `lease_wait`, which a rerun takes anew from the run's bound.
+  dropped, and so is `lease_wait`, which a rerun takes anew from the run's bound. A run whose
+  cancel is kept is `{:refused, :canceled}`: its job must not be sent (F-879).
   """
-  @spec job(GenServer.server(), String.t(), String.t(), map) :: :ok | {:unknown, term}
+  @spec job(GenServer.server(), String.t(), String.t(), map) ::
+          :ok | {:refused, term} | {:unknown, term}
   def job(follow, id, job, spec), do: call(follow, {:job, id, job, spec})
 
   @doc "Run `id`'s job `job` read started on its host, under lease `fence`: the row is `sent`."
@@ -167,13 +187,21 @@ defmodule CodingAgentFramework.Runs.Follow do
   def cut(follow, id, why), do: call(follow, {:cut, id, why})
 
   @doc """
-  What a cancel of run `id` asked by `agent` ends (F-562): `{:ok, row, stream}`, the run's row
-  and the process that streams it, or nil. `{:refused, :not_yours}` when the row's agent is
-  another, `{:refused, {:no_run, id}}` when there is no row. Changes nothing.
+  Writes run `id`'s cancel on its row, and answers before the work of it (F-562, F-879). `by` is
+  who asks: `{:caller, caller}`, the run's own wrapper; `:owner`, for a caller that proved the
+  owner itself (`Own.signal/3`); or `{:agent, agent}`, the name on a wrapper's line, which only a
+  wrapper from before F-879 asks by. Answers `{:ok, :kept, row}`, `{:ok, :ended, row}` for a run
+  that ended before, or `{:ok, :marked}` when the wrapper's mark waits for its run's row.
+  `{:refused, :not_yours}` when the row is another's, and `{:refused, {:no_run, id}}` with no
+  row and no mark.
   """
-  @spec target(GenServer.server(), String.t(), String.t()) ::
-          {:ok, map, pid | nil} | {:refused, term} | {:unknown, term}
-  def target(follow, id, agent), do: call(follow, {:target, id, agent})
+  @spec cancel(
+          GenServer.server(),
+          String.t(),
+          {:caller, String.t()} | {:agent, String.t()} | :owner
+        ) ::
+          {:ok, :kept | :ended, map} | {:ok, :marked} | {:refused, term} | {:unknown, term}
+  def cancel(follow, id, by), do: call(follow, {:cancel, id, by})
 
   @doc "Process `pid` streams run `id`: the run is left to it while it lives, or until `detach/2`."
   @spec attach(GenServer.server(), String.t(), pid) :: :ok | {:unknown, term}
@@ -217,6 +245,8 @@ defmodule CodingAgentFramework.Runs.Follow do
          {:ok, tell} <- option(opts, :tell, nil, &(is_nil(&1) or is_function(&1, 1))),
          {:ok, notify} <- option(opts, :notify, nil, &(is_nil(&1) or is_function(&1, 1))),
          {:ok, safe} <- option(opts, :safe, &safe?/2, &is_function(&1, 2)),
+         {:ok, cancels} <- option(opts, :cancels, nil, &(is_nil(&1) or is_binary(&1))),
+         {:ok, mark_age} <- option(opts, :mark_age, mark_age(), &pos_int?/1),
          :ok <- File.mkdir_p(dir),
          {:ok, db} <- Table.open(Path.join(dir, "runs.db")) do
       s = %{db: db, jobs: jobs, interval: interval, grace: grace, floor: floor, bounds: bounds}
@@ -227,6 +257,8 @@ defmodule CodingAgentFramework.Runs.Follow do
           quiet: quiet,
           notify: notify,
           safe: safe,
+          cancels: cancels,
+          mark_age: mark_age,
           attached: %{},
           busy: %{},
           waiters: %{}
@@ -253,6 +285,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   end
 
   defp pos_int?(n), do: is_integer(n) and n > 0
+
+  defp mark_age, do: Runs.max_wait() + Runs.max_timeout() + @mark_slack
 
   # Before any call: every open row is read from its host (`RunFollow.tla`'s `Recover`).
   @impl true
@@ -297,8 +331,11 @@ defmodule CodingAgentFramework.Runs.Follow do
     {:noreply, reply_waiter(s, id, from)}
   end
 
+  # A stream told to end answers so (`Runs.Remote`); its detach, or its end, says it too.
+  def handle_info({:caf_runs_canceled, _ref}, s), do: {:noreply, s}
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
-    case Enum.find(s.attached, fn {_id, {_pid, r}} -> r == ref end) do
+    case Enum.find(s.attached, fn {_id, {_pid, r, _kind}} -> r == ref end) do
       {id, _} ->
         {:noreply, %{s | attached: Map.delete(s.attached, id)}}
 
@@ -310,27 +347,42 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   @impl true
   def handle_call({:ask, run}, _from, s) do
-    case Table.get(s.db, run.id) do
-      %{} = row ->
-        {:reply, {:ok, row}, s}
+    run = Map.merge(%{caller: nil, owner: nil}, run)
+    row = Table.get(s.db, run.id)
+    other = row != nil and run.caller != nil and row.caller != run.caller
 
-      nil ->
-        first = Map.get(run, :first) || now()
-        safe = if s.safe.(run.class, run.command), do: 1, else: 0
-        row = %{id: run.id, agent: run.agent, first_at: first, state: "queued", key: run.key}
-        within = max(bound(s, run.key), Map.get(run, :wait) || 0)
-        row = Map.merge(row, %{deadline_at: first + within, safe: safe})
-        row = Map.merge(row, %{reruns: 0, told: 0})
-        {:reply, {:ok, row}, put(s, row)}
+    cond do
+      row == nil ->
+        asked(s, new_row(s, run))
+
+      # Its id is free again: `Runs.Remote` read no job of it before it asked (`Expire`).
+      other and row.state in @final ->
+        asked(s, new_row(s, run))
+
+      other and row.caller != nil ->
+        {:reply, {:refused, :run_exists}, s}
+
+      # The same wrapper again, or an open row from before F-879, which names none.
+      true ->
+        owner = if row.owner in [nil, "?"], do: run.owner || row.owner, else: row.owner
+        new = %{row | caller: row.caller || run.caller, owner: owner}
+        if new == row, do: {:reply, {:ok, row}, s}, else: asked(s, new)
     end
   end
 
   def handle_call({:job, id, job, spec}, _from, s) do
     spec = %{spec | opts: data(spec.opts)}
 
-    with_row(s, id, fn row ->
-      %{row | job: job, spec: Base.encode64(:erlang.term_to_binary(spec))}
-    end)
+    case Table.get(s.db, id) do
+      # `KeptCancel.tla`'s `NoStartOnceKept`.
+      %{cancel: by} when is_binary(by) ->
+        {:reply, {:refused, :canceled}, s}
+
+      _ ->
+        with_row(s, id, fn row ->
+          %{row | job: job, spec: Base.encode64(:erlang.term_to_binary(spec))}
+        end)
+    end
   end
 
   def handle_call({:sent, id, job, fence}, _from, s) do
@@ -352,19 +404,43 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   def handle_call({:attach, id, pid}, _from, s) do
     s = drop_attached(s, id)
-    {:reply, :ok, %{s | attached: Map.put(s.attached, id, {pid, Process.monitor(pid)})}}
+    {:reply, :ok, %{s | attached: Map.put(s.attached, id, {pid, Process.monitor(pid), :stream})}}
   end
 
-  def handle_call({:detach, id}, _from, s), do: {:reply, :ok, drop_attached(s, id)}
+  def handle_call({:detach, id}, _from, s) do
+    s = drop_attached(s, id)
+
+    # A canceled run's stream ended: the rest of its cancel is worked off now, not at the tick.
+    case Table.get(s.db, id) do
+      %{state: state, cancel: by} = row when state in ~w(queued sent) and is_binary(by) ->
+        {:reply, :ok, check_row(s, row)}
+
+      _ ->
+        {:reply, :ok, s}
+    end
+  end
 
   def handle_call({:cut, id, why}, _from, s), do: with_row(s, id, &%{&1 | cut: why})
 
-  def handle_call({:target, id, agent}, _from, s) do
-    case {Table.get(s.db, id), s.attached[id]} do
-      {nil, _} -> {:reply, {:refused, {:no_run, id}}, s}
-      {%{agent: ^agent} = row, {pid, _ref}} -> {:reply, {:ok, row, pid}, s}
-      {%{agent: ^agent} = row, nil} -> {:reply, {:ok, row, nil}, s}
-      {_other, _} -> {:reply, {:refused, :not_yours}, s}
+  def handle_call({:cancel, id, by}, _from, s) do
+    s = take_marks(s)
+    row = Table.get(s.db, id)
+
+    cond do
+      row == nil and marked?(s, id, by) ->
+        {:reply, {:ok, :marked}, s}
+
+      row == nil ->
+        {:reply, {:refused, {:no_run, id}}, s}
+
+      not asker?(row, by) ->
+        {:reply, {:refused, :not_yours}, s}
+
+      row.state in @final ->
+        {:reply, {:ok, :ended, row}, s}
+
+      true ->
+        {:reply, {:ok, :kept, row}, keep(s, row, if(by == :owner, do: "owner", else: "wrapper"))}
     end
   end
 
@@ -390,6 +466,74 @@ defmodule CodingAgentFramework.Runs.Follow do
     end
   end
 
+  defp new_row(s, run) do
+    first = Map.get(run, :first) || now()
+    safe = if s.safe.(run.class, run.command), do: 1, else: 0
+    row = Map.new(Table.columns(), &{&1, nil})
+    row = Map.merge(row, Map.take(run, [:id, :agent, :key, :caller, :owner]))
+    within = max(bound(s, run.key), Map.get(run, :wait) || 0)
+    row = Map.merge(row, %{first_at: first, deadline_at: first + within, safe: safe})
+    Map.merge(row, %{state: "queued", reruns: 0, told: 0})
+  end
+
+  # The row is written, and then a mark its wrapper already made is taken, before the answer.
+  defp asked(s, row) do
+    s = s |> put(row) |> take_marks()
+    {:reply, {:ok, Table.get(s.db, row.id)}, s}
+  end
+
+  defp asker?(_row, :owner), do: true
+  defp asker?(row, {:caller, caller}), do: row.caller == caller
+  defp asker?(row, {:agent, agent}), do: row.agent == agent
+
+  # A directory that cannot be read is read again at the next tick.
+  defp marks(%{cancels: nil}), do: []
+  defp marks(s), do: with({:ok, names} <- File.ls(s.cancels), do: names, else: (_ -> []))
+
+  defp marked?(s, id, {:caller, caller}),
+    do: Enum.any?(marks(s), &(Runs.mark(&1) == {:ok, id, caller}))
+
+  defp marked?(_s, _id, _by), do: false
+
+  # `KeptCancel.tla`'s `TakeMark`: the row's write first, the removal after it.
+  defp take_marks(s), do: Enum.reduce(marks(s), s, &take_mark(&2, &1))
+
+  defp take_mark(s, name) do
+    path = Path.join(s.cancels, name)
+
+    with {:ok, id, caller} <- Runs.mark(name),
+         %{caller: ^caller} = row <- Table.get(s.db, id) do
+      s = keep(s, row, "wrapper")
+      # One that stays is taken again at the next read, which changes nothing.
+      _ = File.rm(path)
+      s
+    else
+      _ ->
+        prune(s, path)
+        s
+    end
+  end
+
+  # `Prune`: no ask of its wrapper can still be read.
+  defp prune(s, path) do
+    with {:ok, %{type: :regular, mtime: made}} <- File.lstat(path, time: :posix),
+         true <- System.os_time(:second) - made > div(s.mark_age, 1000),
+         do: File.rm(path)
+  end
+
+  # The cancel on an open row, once: its stream is told to end, and its jobs are canceled.
+  defp keep(s, %{state: state, cancel: nil} = row, by) when state in ~w(queued sent) do
+    row = %{row | cancel: by}
+    s = put(s, row)
+
+    with {pid, _ref, :stream} <- s.attached[row.id],
+         do: send(pid, {:caf_runs_cancel, self(), make_ref()})
+
+    check_row(s, row)
+  end
+
+  defp keep(s, _row, _by), do: s
+
   defp with_row(s, id, change) do
     case Table.get(s.db, id) do
       %{state: state} = row when state in ~w(queued sent) -> {:reply, :ok, put(s, change.(row))}
@@ -402,7 +546,7 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   defp drop_attached(s, id) do
     case Map.pop(s.attached, id) do
-      {{_pid, ref}, attached} ->
+      {{_pid, ref, _kind}, attached} ->
         Process.demonitor(ref, [:flush])
         %{s | attached: attached}
 
@@ -423,30 +567,50 @@ defmodule CodingAgentFramework.Runs.Follow do
   # Each open row nobody follows is read in a process of its own, so a slow host holds no call.
   # A row a stream follows is read only past its deadline, and then only its job's row: the
   # stream settles and fetches its job itself. An end its waiter was not told is told again
-  # (`RunFollow.tla`'s weakly fair `Tell`).
+  # (`RunFollow.tla`'s weakly fair `Tell`). The marks come first, so no row is followed on
+  # whose wrapper asked its cancel while the framework was down (F-879).
   defp check_all(s) do
-    s = tell_untold(s)
+    s = s |> take_marks() |> tell_untold()
 
     s.db
     |> Table.open_rows()
-    |> Enum.reject(
-      &(is_map_key(s.busy, &1.id) or (attached?(s, &1.id) and now() < &1.deadline_at))
-    )
-    |> Enum.reduce(s, fn row, s ->
-      {me, jobs, attached} = {self(), s.jobs, attached?(s, row.id)}
+    |> Enum.reject(&(attached?(s, &1.id) and now() < &1.deadline_at and &1.cancel == nil))
+    |> Enum.reduce(s, &check_row(&2, &1))
+  end
 
-      read =
-        cond do
-          attached -> fn -> peek(jobs, row) end
-          # F-715: each read of the kill asks the cancel again first, until the job reads
-          # stopped: a cancel `Jobs` did not answer is asked at the next interval.
-          row.kill_at && row.job -> fn -> kill_look(jobs, row) end
-          true -> fn -> look(jobs, row) end
-        end
+  # Nothing for a row whose last read still goes on: the next tick reads it.
+  defp check_row(s, row) when is_map_key(s.busy, row.id), do: s
 
-      {_pid, ref} = spawn_monitor(fn -> send(me, {:checked, row.id, read.()}) end)
-      %{s | busy: Map.put(s.busy, row.id, ref)}
-    end)
+  defp check_row(s, row) do
+    {me, jobs, attached} = {self(), s.jobs, attached?(s, row.id)}
+
+    read =
+      cond do
+        # F-879, `KeptCancel.tla`'s `Work`: asked again at each read until the row ends.
+        row.cancel -> fn -> cancel_look(jobs, row, attached) end
+        attached -> fn -> peek(jobs, row) end
+        # F-715: each read of the kill asks the cancel again first, until the job reads
+        # stopped: a cancel `Jobs` did not answer is asked at the next interval.
+        row.kill_at && row.job -> fn -> kill_look(jobs, row) end
+        true -> fn -> look(jobs, row) end
+      end
+
+    {_pid, ref} = spawn_monitor(fn -> send(me, {:checked, row.id, read.()}) end)
+    %{s | busy: Map.put(s.busy, row.id, ref)}
+  end
+
+  # Every job of the run that may run: those under its id, and its row's own, since a rerun's is
+  # not under the run's id in `Jobs`. What each cancel answers is not read: the read after it
+  # decides, and the next one asks again.
+  defp cancel_look(jobs, row, attached) do
+    open =
+      case Jobs.of_run(jobs, row.id) do
+        rows when is_list(rows) -> for %{id: id, state: s} <- rows, s in @open_jobs, do: id
+        _unknown -> []
+      end
+
+    (open ++ List.wrap(row.job)) |> Enum.uniq() |> Enum.each(&Jobs.cancel(jobs, &1))
+    if attached, do: peek(jobs, row), else: look(jobs, row)
   end
 
   defp tell_untold(%{tell: nil} = s), do: s
@@ -573,7 +737,7 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   defp seen(s, row, {:end, job, fetch}), do: finish(s, row, "ended", end_line(row, job, fetch))
   defp seen(s, %{kill_at: at} = row, :canceled) when is_integer(at), do: killed(s, row)
-  defp seen(s, row, :canceled), do: finish(s, row, "ended", "ended unknown canceled")
+  defp seen(s, row, :canceled), do: canceled(s, row)
 
   defp seen(s, row, {:live, job}) do
     host = Map.get(job, :host) || row.host
@@ -599,6 +763,9 @@ defmodule CodingAgentFramework.Runs.Follow do
     end
   end
 
+  # F-879: canceled with nothing sent, and nothing will be (`job/4`).
+  defp seen(s, %{cancel: by} = row, :queued) when is_binary(by), do: canceled(s, row)
+
   defp seen(s, row, :queued) do
     if now() >= row.deadline_at,
       do: finish(s, row, "refused", "refused deadline -"),
@@ -617,16 +784,24 @@ defmodule CodingAgentFramework.Runs.Follow do
     end
   end
 
+  # F-879: canceled, and the host proves that no job of it is live.
+  defp seen(s, %{cancel: by} = row, {:none, true, _next}) when is_binary(by),
+    do: canceled(s, row)
+
   defp seen(s, %{missing_at: nil} = row, {:none, _proof, _next}),
     do: put(s, %{row | missing_at: now()})
 
   defp seen(s, row, {:none, proof, next}) do
+    again = row.safe == 1 and row.reruns == 0 and proof and is_binary(row.spec)
+
     cond do
       now() - row.missing_at < s.grace -> s
-      row.safe == 1 and row.reruns == 0 and proof and is_binary(row.spec) -> rerun(s, row, next)
+      again and row.cancel == nil -> rerun(s, row, next)
       true -> finish(s, row, "lost", "ended unknown lost")
     end
   end
+
+  defp canceled(s, row), do: finish(s, row, "ended", "ended unknown canceled")
 
   # Run again once, under a new job id and so a new fence, the waiter told. The rerun has a
   # deadline and a lease wait of its own, the run's bound from now, and runs linked to this
@@ -649,7 +824,7 @@ defmodule CodingAgentFramework.Runs.Follow do
     row = %{row | deadline_at: now() + wait}
     s = put(s, row)
     tell(s, row, :rerun, "rerun #{job}")
-    %{s | attached: Map.put(s.attached, id, {pid, Process.monitor(pid)})}
+    %{s | attached: Map.put(s.attached, id, {pid, Process.monitor(pid), :rerun})}
   end
 
   defp rerun_answer(s, row, {:ok, %{exit: code} = e}),
@@ -657,6 +832,9 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   defp rerun_answer(s, row, {:unknown, {:timeout, e}}),
     do: finish(s, row, "ended", "ended timeout#{timed(row)}#{fetched(e)}")
+
+  defp rerun_answer(s, %{cancel: by} = row, {:refused, _why}) when is_binary(by),
+    do: canceled(s, row)
 
   # Nothing ran: the one rerun is spent, so the run is lost.
   defp rerun_answer(s, row, {:refused, _why}), do: finish(s, row, "lost", "ended unknown lost")

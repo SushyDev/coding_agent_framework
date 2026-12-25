@@ -734,11 +734,26 @@ framework's hooks deciding:
     failed write ends only the run's process. The job keeps its lease, and the follow reads
     its end from the host's status file, as after a restart. The runs row's `cut` keeps the
     failed write's reason, `timeout` (the listener's write bound) or `closed`. A Ctrl-C
-    reads the same as a cut there, so the wrapper traps INT and TERM and asks
-    `cancel=run-<id>` with its agent (F-562, `Cancel`). The plug checks the row is that
-    agent's, ends a stream of the run that still runs with its cancel, as for a wrapper gone,
-    or else cancels the row's job; the wrapper exits 130 or 143. A followed job is canceled
-    only so (`CancelOnlyAsked`);
+    reads the same as a cut there, so the wrapper traps INT and TERM (F-562, `Cancel`). A
+    followed job is canceled only so, or by its owner's `kill_own` (`CancelOnlyAsked`);
+  - **a cancel is kept until it is taken** (F-879, `model/tla/KeptCancel.tla`). The trap's first
+    step makes a mark, an empty file in the instance's `runs/cancels/` named by the run's id and
+    the wrapper's pid and start time. A framework that is busy, or down, so loses no cancel, and
+    neither does a KILL after that step. The wrapper then ignores INT and TERM, asks
+    `cancel=run-<id>` with its pid and start time, and exits 130 or 143. `Runs.Follow` reads the
+    marks at its start, at each interval and at the ask. It takes a mark only for the row of the
+    same caller, writes the cancel on that row, and then removes the mark. The ask is answered
+    once the row holds the cancel, before the job is ended. A row with a cancel sends no job and
+    is not rerun, and `Jobs.cancel/2` is asked at each read until the job reads ended. A mark
+    with no row waits, and goes by its age. A mark that cannot be made is said: `interrupted;
+    not marked; <answer>`. A caller that stops a wrapper must signal its process group: a shell
+    runs its trap only once the command it waits on ends. A KILL with no TERM asks nothing: the
+    run goes on, and its owner ends it with `kill_own`;
+  - **a run's owner is proven** (F-879, `model/tla/RunOwner.tla`). At a run's first ask,
+    `Own.owner/2` reads the scope of the wrapper's pid and then its start time, which must be the
+    ask's. The scope is one agent's, so it names the owner, kept on the run's row and its job
+    rows. The agent typed on the wrapper's line and the copy's name prove nothing. A wrapper in
+    no agent's scope, and a host with no scopes, give a run with no owner;
   - **a stop of the framework** (F-354, `RemoteRun.tla`'s `Drain` and `StopDrained`) answers
     the wrapper before the hooks' listener goes, never a cut. The plug's process that streams
     a run registers with `Runs.Drain` (the plug's `drain:`), a child right after `Jobs`, so
@@ -5812,7 +5827,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `resume(agent)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a parent's end answers once the claim is taken and its outcome comes as a message (F-709); a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
-| `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run or job id is the caller's when each of its job rows names the caller as starter or copy, and `Jobs.cancel/2` ends them. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
+| `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run is the caller's when the owner proven at its first ask is the caller (F-879, `RunOwner.tla`), and a job started by key when the caller is its starter. The cancel is written on the run's row first, so it holds through a restart and no rerun follows; then `Jobs.cancel/2` ends its jobs. A run nobody was proven to own is refused `no_owner`. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
 | `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
 | `unit_git(op, force_with_lease, agent)` | any agent, on its own branch and tree; `remove_worktree` also a parent on its ended delegate's | `push` (with a lease on the sha caf last recorded), `sync` (fetch and rebase onto trunk, refused dirty), `remove_worktree` (the tidy checks); each an act (F-696) |
@@ -5860,7 +5875,7 @@ in its place, which is dropped at its end. A run on another host without a datab
 |---|---|---|---|
 | `unit_git` | `unit_git: {UnitGit, t}` | the tool home's git environment, the agent rows, each project's trunk and remote | refused `:no_unit_git` |
 | `deps_bump` | `deps_bump: {DepsBump, t}` | each project's `env` over the launch's `HOME` and `PATH` | refused `:no_deps_bump` |
-| `kill_own` | `own: {Own, t}` | `Own.new/2` over the holder the agents are held by, with `Jobs` for a run by id | refused `:no_own` |
+| `kill_own` | `own: {Own, t}` | `Own.new/2` over the holder the agents are held by, with `Jobs` and `Runs.Follow` for a run by id | refused `:no_own` |
 | `test_db_reset` | `test_dbs: {TestDbs, t}` or `{TestDbs.Projects, t}` | each project's `test_dbs` config: `%{psql:, socket:, port:, timeout:}`, on the workstation, under `Jobs`' instance name | not listed; a call is refused `:no_test_dbs` |
 
 `Own.new/2` never refuses. On a host with no systemd user scope per agent, the surface still
@@ -7903,6 +7918,15 @@ the lease request in the `Scheduler`'s mailbox, read late, and lets the run's wa
 invariant `NoGrantPastWait` (no run starts once its own wait passed). Breaks `ShortCall` (the
 call gives up unread and the run asks again at the mailbox's end), `WaitFromRead` (the wait
 starts at the read) and `FollowUnsent` (a run with nothing sent is followed, not asked again).
+
+`KeptCancel.tla` (F-879) models a stopped wrapper's mark, its ask, and the follow that takes it,
+with crashes, a KILL at any step and a second wrapper under the same run id. `CancelTaken`: once
+the trap's first step ran, the run's job is over for good. `OnlyAsked`: no other run is canceled.
+`NoStartOnceKept`: a canceled row starts nothing. `MarksGo`: no mark stays for ever. Seven Breaks
+each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
+the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
+ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
+copy's name, the typed name, or the pid with no start time.
 
 `RunFollow.tla` (F-456, step 1 of durable waits) models the run followed after a stop, kept
 apart from `RemoteRun.tla` so both stay small. Durable: the runs row, its fence, its rerun count,
