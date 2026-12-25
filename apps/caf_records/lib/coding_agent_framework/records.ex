@@ -63,6 +63,9 @@ defmodule CodingAgentFramework.Records do
   # The most a priority or a cursor may be: far inside SQLite's 64-bit integers.
   @max_int 1_000_000_000
   @timeout 5_000
+  # The most bytes a body given to `create/3` or `edit/4` may have (F-883): an edit writes the
+  # old body and the new one under the shared file's write lock.
+  @max_body 262_144
   # Its place in `Intake`'s prompts is given again this often, as `Interventions`' is (F-351).
   @place_every 24 * 60 * 60 * 1000
   # The same work after a busy store skipped it, so a start's sweep never waits a day (F-787).
@@ -126,7 +129,8 @@ defmodule CodingAgentFramework.Records do
   `meta` (a map) and, for a feature, `priority` (an integer from 0, lower first) and `type`
   (one of the instance's `types`). A feature starts in the table's `create` state (`triage` by
   default). Answers `{:ok, record}`, `{:refused, {:bad, field}}`, or `{:refused, {:missing,
-  :type}}` for a feature with no type when the instance requires one.
+  :type}}` for a feature with no type when the instance requires one, or `{:refused, {:too_long,
+  :body, #{@max_body}}}` for a body of more bytes than that.
   """
   @spec create(GenServer.server(), String.t(), map) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -208,9 +212,10 @@ defmodule CodingAgentFramework.Records do
   Changes a live record's text, by an operator or a main session: `change` holds `title` (one
   line), `body` (a text, or nil for none) or both, and optionally `reason`. The history keeps a
   fact `edited` with the whole title and body from before. Text that is already so writes
-  nothing. A body has no bound, as in `create/3`, so an edit writes the old one and the new one
-  in its transaction. Answers `{:ok, record}`; `{:refused, {:bad, :change}}` for neither;
-  `{:refused, {:bad, field}}`, `{:not_a_mover, by}`, `{:no_record, key}` or `{:deleted, key}`.
+  nothing. A body given is at most #{@max_body} bytes, as in `create/3`; one stored before that
+  limit still reads, and its title is still edited. Answers `{:ok, record}`; `{:refused, {:bad,
+  :change}}` for neither; `{:refused, reason}` with `{:bad, field}`, `{:too_long, :body,
+  #{@max_body}}`, `{:not_a_mover, by}`, `{:no_record, key}` or `{:deleted, key}`.
 
       {:ok, %{title: "Dark theme"}} =
         Records.edit(records, "app-main", "FEAT-1", %{title: "Dark theme", reason: "its name"})
@@ -491,7 +496,7 @@ defmodule CodingAgentFramework.Records do
   defp write(s, {:create, by, f}) do
     with {:ok, kind} <- fetch_in(f, :kind, Map.keys(Keys.kinds())),
          {:ok, title} <- line(f[:title], :title),
-         :ok <- optional(f[:body], &is_binary/1, :body),
+         :ok <- body(f[:body]),
          :ok <- optional(f[:project], &(is_binary(&1) and &1 != ""), :project),
          {:ok, meta} <- meta(f[:meta]),
          :ok <- priority(kind, f[:priority]),
@@ -1261,7 +1266,7 @@ defmodule CodingAgentFramework.Records do
     with true <- given != %{} or {:refused, {:bad, :change}},
          {:ok, title} <-
            if(is_map_key(given, :title), do: line(given.title, :title), else: {:ok, nil}),
-         :ok <- optional(given[:body], &is_binary/1, :body) do
+         :ok <- body(given[:body]) do
       {:ok, if(title, do: %{given | title: title}, else: given)}
     end
   end
@@ -1276,6 +1281,12 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp line(_v, field), do: {:refused, {:bad, field}}
+
+  # Only a body that is given is checked: a longer one stored before still reads.
+  defp body(b) when is_binary(b) and byte_size(b) > @max_body,
+    do: {:refused, {:too_long, :body, @max_body}}
+
+  defp body(b), do: optional(b, &is_binary/1, :body)
 
   defp optional(nil, _check, _field), do: :ok
   defp optional(v, check, field), do: if(check.(v), do: :ok, else: {:refused, {:bad, field}})
