@@ -66,3 +66,38 @@ the failed run also says that a start waited 2,315 ms for a `caf.db`.
 
 A slow disk is a likely cause, but no run proves it. I changed nothing. Recommendation: give that test a
 clock that it moves itself, so its window does not end by real time.
+
+### new-2. On macOS a node's check of a login asks the Keychain
+
+**What happens.** A node runs `claude auth status` for each account when its link is first up. Before a
+start or a resume, `Logins.usable/3` runs it again. Claude Code on macOS keeps a login in the Keychain and
+runs the program `security` to read it (F-884, new-3). The operator's rule is that no real Keychain is
+touched. This was found by reading. No node has run on a Mac.
+
+**What the check would read for a lent account.** The login is lent as a file, `.credentials.json`.
+
+- Recorded for unit 3, with 2.1.322 on macOS and a stand-in for `security` that answers "not found":
+  Claude Code then reads the file. So for a lent account the Keychain has nothing to give, but it is asked.
+- With a `HOME` that has no login keychain, the system opened a dialog on the screen (F-884, new-3). A
+  service user may be such a case.
+- Not known: which of the two wins when the Keychain has an item too, how 2.1.354 calls `security`, and
+  what a real service user's Keychain answers.
+
+**Can the check be left out for a lent account?** Yes, I think so, in both places.
+
+- The instance sent the copy, so it knows that the host has it and when it ends.
+- `Accounts.login/2` on the node says whether the file is there, and opens nothing.
+- A login that the service refuses is not found by the check anyway: in unit 3's recording it exited
+  0 with a token that had ended. The refused turn of an agent tells it, as a `lost` login.
+
+The node must then know that an account is lent. Today only the instance does.
+
+**The agent's own Claude Code** has the same question, and leaving out the check does not answer it. Each
+run of Claude Code there may ask the Keychain. No variable that turns this off was found in either release
+(F-884). A `security` of the node's own, first on the `PATH`, that always answers "not found" would keep
+2.1.322 away from it, for that release calls it by name. 2.1.354 holds the text `/usr/bin/security`, and a
+call by that path would pass it.
+
+**Recommendation.** No node starts on a Mac until the operator has decided this. If lent logins are the
+only ones there, decide two things together: no check for a lent account, and what stands in for
+`security` for every run of Claude Code. Record 2.1.354 on macOS with a stand-in first. I built nothing.

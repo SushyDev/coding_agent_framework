@@ -19,6 +19,9 @@
 (*    end `now` waits for none: it refuses each message that is not begun, *)
 (*    and takes back each line that is not claimed, by a rename. A rename  *)
 (*    that finds no file leaves that line to its evidence.                 *)
+(*    A claim is a command with two steps: it opens the file, then removes *)
+(*    it. Only one of its remove and a rename finds the file, and it       *)
+(*    writes only if its remove did.                                       *)
 (* 6. The report of each turn is told before `gone`, and `gone` only once  *)
 (*    the log is read to its end and each message begun has its outcome.   *)
 (*                                                                         *)
@@ -60,6 +63,7 @@ LinkBreaks == {
     "ClaimedIsBack", \* a claimed line with no evidence is refused
     "DarkIsBack",    \* after a loss of power, a file in the spool says that its line did not go in
     "NoTakeBack",    \* an end refuses a line that is not claimed, and leaves its file
+    "WritesAnyway",  \* a claim writes its line although its remove found no file
     "EndWaits",      \* an end `now` waits for the outcome of each message before it
     "PassedSilent",  \* a message that an end passed gets no outcome
     "GoneFirst"      \* `gone` is told once the process is gone, its log unread
@@ -76,9 +80,10 @@ VARIABLES
     told,     \* table: the turns told
     goneTold, \* table: `gone` is told
     dark,     \* table: the orders begun under a boot that a loss of power ended
-    offs      \* the losses so far
+    offs,     \* the losses so far
+    opened    \* the messages whose file a claim command has open and has not removed
 
-linkVars == <<inbox, did, out, back, told, goneTold, dark, offs>>
+linkVars == <<inbox, did, out, back, told, goneTold, dark, offs, opened>>
 lvars == <<vars, linkVars>>
 
 End == MaxMsgs + 1
@@ -88,6 +93,7 @@ LInit ==
     /\ Init
     /\ inbox = 0 /\ did = [o \in Orders |-> "none"] /\ out = [o \in Orders |-> "none"]
     /\ back = {} /\ told = 0 /\ goneTold = FALSE /\ dark = {} /\ offs = 0
+    /\ opened = {}
 
 Results(n) == Cardinality({i \in 1..n : log[i].k = "result"})
 Claimed(m) == \E g \in Gens : spool[<<m, g>>] = "claimed"
@@ -106,8 +112,8 @@ Follows ==
          \* Its row is stored, and its line marked, for an order in hand only.
          /\ row[m].st # row'[m].st /\ row'[m].st \in {"due", "sending"} /\ ~row'[m].again
               => did[m] = "begun" /\ out[m] = "none"
-         \* A file taken back is not there to be claimed.
-         /\ m \in back => \A g \in Gens : spool'[<<m, g>>] = spool[<<m, g>>]
+         \* Stream's Claim is one step; here it is Opens and Removes.
+         /\ \A g \in Gens : spool'[<<m, g>>] = spool[<<m, g>>]
     \* The turn's fact stands for the delivery of the report (TellTurn).
     /\ ~(report = "ready" /\ report' = "delivered")
     /\ ending = "none" /\ ending' = "marked" => How = "after" /\ did[End] = "begun"
@@ -119,21 +125,45 @@ F(A) == A /\ Follows
 
 Arrives ==
     /\ up /\ inbox < End /\ inbox' = inbox + 1
-    /\ UNCHANGED <<vars, did, out, back, told, goneTold, dark, offs>>
+    /\ UNCHANGED <<vars, did, out, back, told, goneTold, dark, offs, opened>>
 
 BeginsMsg(m) ==
     /\ up /\ m <= inbox /\ did[m] = "none" /\ out[m] = "none"
     /\ \A p \in 1..(m - 1) : Left(p)
     /\ idle /\ ~Over /\ ~Passed
     /\ did' = [did EXCEPT ![m] = "begun"]
-    /\ UNCHANGED <<vars, inbox, out, back, told, goneTold, dark, offs>>
+    /\ UNCHANGED <<vars, inbox, out, back, told, goneTold, dark, offs, opened>>
+
+\* Stream's Claim, in two steps. The node starts the command, which opens the file.
+\* A node that restarts may start a second one. Of two, one alone removes the file.
+Opens(m) ==
+    /\ up /\ Writing(m) /\ spool[Line(m)] = "none" /\ m \notin back
+    /\ opened' = opened \cup {m} /\ mine' = mine \cup {Line(m)} /\ hand' = hand \ {m}
+    /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, gen, hold,
+                   report, ending, reading, wmem, begun, telling, ghosts>>
+    /\ UNCHANGED <<inbox, did, out, back, told, goneTold, dark, offs>>
+
+\* It removes the file, whether or not the node still runs. That is the claim.
+Removes(m) ==
+    /\ m \in opened /\ m \notin back /\ opened' = opened \ {m}
+    /\ spool' = [spool EXCEPT ![Line(m)] = "claimed"]
+    /\ cat' = [cat EXCEPT ![Line(m)] = "running"]
+    /\ cfifo' = [cfifo EXCEPT ![Line(m)] = resumes]
+    /\ UNCHANGED <<cc, aspool, fw, ghosts, inbox, did, out, back, told, goneTold, dark, offs>>
+
+\* The rename came between the two, so there is nothing to remove, and it ends.
+RemoveFails(m) ==
+    /\ m \in opened /\ m \in back /\ opened' = opened \ {m}
+    /\ cat' = IF LinkBreak = "WritesAnyway" THEN [cat EXCEPT ![Line(m)] = "running"] ELSE cat
+    /\ UNCHANGED <<cc, spool, cfifo, aspool, fw, ghosts>>
+    /\ UNCHANGED <<inbox, did, out, back, told, goneTold, dark, offs>>
 
 \* The rename that takes a line's file back. It finds the file only while no feeder claimed it.
 TakesBack(m) ==
     /\ up /\ Passed /\ out[m] = "none" /\ m \notin back
     /\ Writing(m) /\ ~Claimed(m) /\ LinkBreak # "NoTakeBack"
     /\ back' = back \union {m}
-    /\ UNCHANGED <<vars, inbox, did, out, told, goneTold, dark, offs>>
+    /\ UNCHANGED <<vars, inbox, did, out, told, goneTold, dark, offs, opened>>
 
 \* What a message's rows and files say, or "none" while they do not say it yet.
 Judged(m) ==
@@ -152,7 +182,7 @@ Judged(m) ==
 SettlesMsg(m) ==
     /\ up /\ m <= inbox /\ out[m] = "none" /\ Judged(m) # "none"
     /\ out' = [out EXCEPT ![m] = Judged(m)]
-    /\ UNCHANGED <<vars, inbox, did, back, told, goneTold, dark, offs>>
+    /\ UNCHANGED <<vars, inbox, did, back, told, goneTold, dark, offs, opened>>
 
 BeginsEnd ==
     /\ up /\ inbox = End /\ did[End] = "none"
@@ -160,7 +190,7 @@ BeginsEnd ==
          IF How = "now" /\ LinkBreak # "EndWaits" THEN Left(m) \/ LinkBreak = "PassedSilent"
                                                   ELSE out[m] # "none"
     /\ did' = [did EXCEPT ![End] = "begun"]
-    /\ UNCHANGED <<vars, inbox, out, back, told, goneTold, dark, offs>>
+    /\ UNCHANGED <<vars, inbox, out, back, told, goneTold, dark, offs, opened>>
 
 \* An end `now` ends the process by its record, whatever it does.
 Kills == up /\ How = "now" /\ did[End] = "begun" /\ F(Exit)
@@ -168,7 +198,7 @@ Kills == up /\ How = "now" /\ did[End] = "begun" /\ F(Exit)
 SettlesEnd ==
     /\ up /\ did[End] = "begun" /\ out[End] = "none" /\ ~alive
     /\ out' = [out EXCEPT ![End] = "done"]
-    /\ UNCHANGED <<vars, inbox, did, back, told, goneTold, dark, offs>>
+    /\ UNCHANGED <<vars, inbox, did, back, told, goneTold, dark, offs, opened>>
 
 \* The facts of the turns read so far, one commit with the mark that they are told.
 TellsTurn ==
@@ -177,7 +207,7 @@ TellsTurn ==
     /\ report' = IF report = "ready" THEN "delivered" ELSE report
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, gen, hold, ending,
                    reading, mine, wmem, begun, telling, hand, ghosts>>
-    /\ UNCHANGED <<inbox, did, out, back, goneTold, dark, offs>>
+    /\ UNCHANGED <<inbox, did, out, back, goneTold, dark, offs, opened>>
 
 TellsGone ==
     /\ up /\ ~goneTold /\ ~alive
@@ -185,7 +215,7 @@ TellsGone ==
        \/ /\ Over /\ told = Results(offset)
           /\ \A m \in Msgs : did[m] = "begun" => out[m] # "none"
     /\ goneTold' = TRUE
-    /\ UNCHANGED <<vars, inbox, did, out, back, told, dark, offs>>
+    /\ UNCHANGED <<vars, inbox, did, out, back, told, dark, offs, opened>>
 
 \* The host loses its power. The rows are synced, and nothing else is.
 PowerOff ==
@@ -200,7 +230,7 @@ PowerOff ==
     /\ back' \in {back, {}}
     /\ dark' = dark \union {o \in Orders : did[o] = "begun" /\ out[o] = "none"}
     /\ reading' = 0 /\ mine' = {} /\ wmem' = <<0, 0>> /\ begun' = {} /\ telling' = FALSE
-    /\ hand' = {}
+    /\ hand' = {} /\ opened' = {}
     /\ UNCHANGED <<lives, turn, turns, ansTaken, cfifo, aspool, restarts, resumes, offset, idle, seen,
                    gone, row, gen, hold, report, ending, written, awritten, partialRead, malformed,
                    dwrong, wrong, endCut, endEarly, endLost, joined, inbox, did, out, told, goneTold>>
@@ -217,6 +247,7 @@ ForgetsClaim(m) ==
 LNext ==
     \/ F(Next) \/ Arrives \/ BeginsEnd \/ Kills \/ SettlesEnd \/ TellsTurn \/ TellsGone \/ PowerOff
     \/ \E m \in Msgs : BeginsMsg(m) \/ TakesBack(m) \/ SettlesMsg(m) \/ ForgetsClaim(m)
+                       \/ Opens(m) \/ Removes(m) \/ RemoveFails(m)
 
 LFairness ==
     /\ WF_lvars(F(FrameworkStarts)) /\ WF_lvars(F(Read)) /\ WF_lvars(F(EventWritten))
@@ -224,7 +255,8 @@ LFairness ==
     /\ WF_lvars(F(MsgStored)) /\ WF_lvars(F(EndMarked)) /\ WF_lvars(F(EndClaimed))
     /\ \A l \in Lines : /\ WF_lvars(F(CatBegins(l))) /\ WF_lvars(F(CatEnds(l)))
                         /\ WF_lvars(F(ClaimTimesOut(l)))
-    /\ \A m \in Msgs : /\ WF_lvars(F(Mark(m))) /\ WF_lvars(F(Claim(m)))
+    /\ \A m \in Msgs : /\ WF_lvars(F(Mark(m)))
+                       /\ WF_lvars(Opens(m)) /\ WF_lvars(Removes(m)) /\ WF_lvars(RemoveFails(m))
                        /\ WF_lvars(BeginsMsg(m)) /\ WF_lvars(TakesBack(m)) /\ WF_lvars(SettlesMsg(m))
     /\ WF_lvars(Arrives) /\ WF_lvars(BeginsEnd) /\ WF_lvars(Kills) /\ WF_lvars(SettlesEnd)
     /\ WF_lvars(TellsTurn) /\ WF_lvars(TellsGone)
@@ -240,6 +272,7 @@ LTypeOK ==
     /\ inbox \in 0..End /\ did \in [Orders -> {"none", "begun"}]
     /\ out \in [Orders -> {"none", "done", "refused", "unknown"}]
     /\ back \subseteq Msgs /\ dark \subseteq Orders /\ goneTold \in BOOLEAN /\ offs \in 0..MaxOffs
+    /\ opened \subseteq Msgs
 
 \* `done` is said only of a message the agent took.
 DoneIsTrue == \A m \in Msgs : out[m] = "done" => turns[m] = 1
