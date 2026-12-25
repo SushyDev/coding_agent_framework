@@ -175,7 +175,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       test = self()
 
       notify = fn cue ->
-        if Map.has_key?(cue, :ids) and Agent.get_and_update(arm, &{&1, :done}) == :armed,
+        if match?(%{ids: [_ | _]}, cue) and Agent.get_and_update(arm, &{&1, :done}) == :armed,
           do: raise(CodingAgentFramework.Store.Busy, waited: 2_001)
 
         send(test, {:cue, cue})
@@ -206,10 +206,13 @@ defmodule CodingAgentFramework.SchedulerTest do
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
       assert_receive {:cue, %{ids: [^a]}}
 
+      # The row's `unknown_since` is written and cued once, at the line's first answer.
       answers(ctx, "a", {:unknown, :ps})
       assert %{released_at: nil} = checked(s)[a]
+      assert_received {:cue, %{ids: [^a]}}
       at(ctx, 999)
       assert %{released_at: nil} = checked(s)[a]
+      refute_received {:cue, %{ids: [^a]}}
 
       at(ctx, 1)
       assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
@@ -1145,7 +1148,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
       notify = fn cue ->
         # Called in the Scheduler as the first grant is announced, after its write.
-        if Map.has_key?(cue, :ids) and Agent.get_and_update(arm, &{&1, :done}) == :armed do
+        if match?(%{ids: [_ | _]}, cue) and Agent.get_and_update(arm, &{&1, :done}) == :armed do
           {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
           send(test, {:held, held})
         end

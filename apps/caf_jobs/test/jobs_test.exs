@@ -696,6 +696,22 @@ defmodule CodingAgentFramework.JobsTest do
     {:ok, _} = await(fn -> ok_told(db, "ji") end, scaled(5_000))
   end
 
+  # A start writes the rows the stop cut. Each is cued as it is then: the `Tracker` reads only
+  # the rows a cue names, so no other job's cue shows them (F-905).
+  test "a start cues each row it marks owed", c do
+    stop_supervised!(Jobs)
+    {:ok, db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
+    row = %{id: "jr", host: "test", project: "p", name: "w", state: "running", worktree: c.wt}
+    :ok = Jobs.Table.put(db, row)
+    test = self()
+    notify = fn cue -> send(test, {:cue, cue, Jobs.Table.get(db, "jr")}) end
+    start_supervised!({Jobs, c.opts ++ [notify: notify]})
+
+    assert_receive {:cue, first, seen}, 5_000
+    assert %{topic: "jobs", ids: ["jr"]} = first
+    assert %{state: "running", late: "owed"} = seen
+  end
+
   # F-760, `Copy.tla`'s `GiveBackKept`: a store from before F-746 holds turns marked `starting`
   # for rows that never started. At its start, once its rows are settled, `Jobs` gives back the
   # turn of a row of its own that owes nothing, and leaves every other one.

@@ -1895,7 +1895,8 @@ defmodule CodingAgentFramework.Jobs do
   defp mark(%{marks: []} = s), do: s
 
   defp mark(s) do
-    for row <- s.marks, do: Table.put(s.db, row)
+    # Each is cued as every write is: a cue shows only the rows it names (F-905).
+    for row <- s.marks, do: store(s, row)
     %{s | marks: []}
   end
 

@@ -45,17 +45,18 @@ defmodule CodingAgentFramework.TrackerTextIdsTest do
     for n <- 1..40, do: Store.insert(db, "texts", id: "t#{n}", v: 0)
     opts = [table: Texts, db: path, host: "h", test: self()]
 
-    tracker =
-      TrackerSetup.loaded(
-        [sources: [{Source, opts}], clock: fn -> 0 end, timer: false],
-        fn opts ->
-          {:ok, t} = Tracker.start_link(opts)
-          t
-        end
-      )
+    start = fn ->
+      sources = [sources: [{Source, opts}], clock: fn -> 0 end, timer: false]
+
+      TrackerSetup.loaded(sources, fn opts ->
+        with({:ok, t} <- Tracker.start_link(opts), do: t)
+      end)
+    end
+
+    tracker = start.()
 
     assert_received {:read, :all}
-    %{db: db, opts: opts, tracker: tracker}
+    %{db: db, opts: opts, start: start, tracker: tracker}
   end
 
   test "random writes and deletes, cued by text id, show what every row shows", ctx do
@@ -83,6 +84,23 @@ defmodule CodingAgentFramework.TrackerTextIdsTest do
     Tracker.cue(ctx.tracker, %{topic: "texts"})
     shown(ctx)
     assert_received {:read, :all}
+  end
+
+  test "a write whose cue was lost is shown after a restart, which reads every row", ctx do
+    Store.upsert(ctx.db, "texts", id: "t1", v: 7)
+    refute shown(ctx) == every(ctx)
+    GenServer.stop(ctx.tracker)
+    again = ctx.start.()
+    assert_received {:read, :all}
+    assert shown(%{ctx | tracker: again}) == every(ctx)
+  end
+
+  test "a write whose cue was lost is shown by the next cue that names no ids", ctx do
+    Store.upsert(ctx.db, "texts", id: "t1", v: 7)
+    Tracker.cue(ctx.tracker, %{topic: "texts", ids: ["t2"]})
+    refute shown(ctx) == every(ctx)
+    Tracker.cue(ctx.tracker, %{topic: "texts"})
+    assert shown(ctx) == every(ctx)
   end
 
   defp shown(ctx) do

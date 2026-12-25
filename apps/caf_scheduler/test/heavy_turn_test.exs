@@ -149,6 +149,10 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     assert_receive {:lease, "h1", {:refused, {:caller_gone, _, %{place: "k1"}}}}, 2_000
     later.()
     assert {:queued, _} = Scheduler.request(s, heavy.("h1-1", place: "k1"))
+    # h1's row is cued as it is refused and again as its place is taken (F-905).
+    assert %{id: h1} = Enum.find(Scheduler.leases(s), &(&1.taken_by == "h1-1"))
+    assert_received {:cue, %{ids: [^h1]}}
+    assert_received {:cue, %{ids: [^h1]}}
     later.()
     h2 = at.()
     assert {:queued, _} = Scheduler.request(s, heavy.("h2", []))

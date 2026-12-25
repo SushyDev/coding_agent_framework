@@ -260,9 +260,9 @@ defmodule CodingAgentFramework.Scheduler do
   a landing holds a lease on this host, aged or not, and a landing never.
 
   Each change of the level is cued,
-  `%{topic: "scheduler:<host>", pressure: level, ids: []}`, and `pressure/2` answers the level with the
-  reading that set it, its source and its last sample's time; a sample that could not be read (an unknown value
-  included) changes nothing and is named there, never read as `ok`. A request its class is barred
+  `%{topic: "scheduler:<host>", pressure: level, ids: []}`, and `pressure/2` answers the level
+  with the reading that set it, its source and its last sample's time; a sample that could not
+  be read (an unknown value included) changes nothing and is named there, never read as `ok`. A request its class is barred
   from queues like any other and keeps its place (F-276, `KeepsPlace`): it is served in order
   once the level falls, or refused at its deadline. The allowance, the function
   `allowance:`, answers `:room` or `{:spent, retry_at}` for an account: a spent one is refused at
@@ -1495,8 +1495,12 @@ defmodule CodingAgentFramework.Scheduler do
       %{id: id, asked_at: first, kept: kept} ->
         # A row's place is taken once: one taken already is no place.
         case Table.take(s.db, id, req.id) do
-          :taken -> {%{req | asked_at: first, kept: (kept || 0) + 1}, s}
-          :already -> {req, s}
+          :taken ->
+            announce(s, id)
+            {%{req | asked_at: first, kept: (kept || 0) + 1}, s}
+
+          :already ->
+            {req, s}
         end
 
       nil ->
