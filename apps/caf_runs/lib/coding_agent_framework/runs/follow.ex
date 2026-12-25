@@ -224,6 +224,18 @@ defmodule CodingAgentFramework.Runs.Follow do
   @spec row(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def row(follow, id), do: call(follow, {:row, id})
 
+  @doc """
+  The runs whose caf-run is one of `callers` (`"<pid> <start>"`, a row's `caller`), with the cancels
+  their marks ask taken first (`Runs.cancels/1`). Answers `{:ok, [%{id: id, caller: caller, said:
+  said}]}`, or `{:unknown, reason}`. `said` is `:canceled` when the row holds a cancel, `:ended`
+  when the run ended without one, and else `:open`. A run on this host has no row.
+
+      Runs.Follow.called(follow, ["4242 Thu Nov 19 01:00:00 2026"])
+      #=> {:ok, [%{id: "run-7", caller: "4242 Thu Nov 19 01:00:00 2026", said: :canceled}]}
+  """
+  @spec called(GenServer.server(), [String.t()]) :: {:ok, [map]} | {:unknown, term}
+  def called(follow, callers), do: call(follow, {:called, callers})
+
   @doc "Reads every open row nobody attached to now, as each tick does. Answers `:ok` at once."
   @spec check(GenServer.server()) :: :ok
   def check(follow), do: GenServer.cast(follow, :check)
@@ -443,6 +455,24 @@ defmodule CodingAgentFramework.Runs.Follow do
       true ->
         {:reply, {:ok, :kept, row}, keep(s, row, if(by == :owner, do: "owner", else: "wrapper"))}
     end
+  end
+
+  def handle_call({:called, callers}, _from, s) do
+    s = take_marks(s)
+
+    runs =
+      for %{caller: caller} = row <- Table.all(s.db), caller in callers do
+        said =
+          cond do
+            row.cancel != nil -> :canceled
+            row.state in @final -> :ended
+            true -> :open
+          end
+
+        %{id: row.id, caller: caller, said: said}
+      end
+
+    {:reply, {:ok, runs}, s}
   end
 
   def handle_call({:row, id}, _from, s) do

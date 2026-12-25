@@ -189,7 +189,7 @@ library parts.
 | `caf_accounts` | `Accounts` | Sessions | The Claude accounts, each with its config directory. |
 | `caf_acts` | `Acts` | base ("Ledger") | The ledger of acts: written before, settled after. |
 | `caf_app_widgets` | `AppWidgets` | — | Widgets an app posts into an agent's conversation. |
-| `caf_backgrounds` | `Backgrounds` | Sessions | Who started each background command, and what still runs. |
+| `caf_backgrounds` | `Backgrounds` | Sessions | Who started each background command, what still runs, and the stop of one. |
 | `caf_cli` | `ClaudeCLI` | Sessions | One session's command line and environment. |
 | `caf_copies` | `Copies` | Hosts | A host's copy of each worktree. |
 | `caf_cues` | `Cues` | base ("Ledger") | Hands each cue to the parts that read its topic. |

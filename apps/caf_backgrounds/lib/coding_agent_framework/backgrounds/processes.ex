@@ -1,6 +1,6 @@
 defmodule CodingAgentFramework.Backgrounds.Processes do
   @moduledoc """
-  The processes of a host's background commands, in one read (F-888).
+  A host's processes, in one read, as the background commands need them (F-888).
 
   Claude Code runs a background `Bash` command as the leader of a process group of its own, and
   its stdout is the task's own output file (recorded on 2.1.354). So the group leader whose
@@ -8,17 +8,32 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
   A program that is not a recorded command, such as the framework's own waiter hook, never
   has a task's file there, so it is never taken for one.
 
-  The read is one shell on the host: `ps` of every process's start time, then each
-  `/proc/<pid>/fd/1` compared with each output file by the shell itself, with no program run
-  per process. A host with no `/proc` (macOS) answers `:no_proc` for each file.
+  The read is one shell on the host, with a form per system, which the shell picks:
+
+  | | Linux (`:proc`) | macOS (`:no_proc`) |
+  |---|---|---|
+  | Parent, group, state, start time | `ps` | `ps` |
+  | Session | `ps` | Not given: `sid` is nil |
+  | The processes whose stdout is a command's output file | `/proc/<pid>/fd/1` | `lsof -d 1` |
+  | A tmux or dtach server | `/proc/<pid>/exe`, or its name in `ps` | Its file or its name in `ps` |
+
+  A server is known by its name too, since one that an earlier release's program started runs
+  from another file. `clients` are the shells whose script is the framework's `caf-run` file, by
+  its path or a link to it. One started by a relative path is not seen as a client. With no `lsof` on
+  a host that needs it, each file answers `no_lsof`. `lsof` escapes a path's unusual characters, so a
+  command whose output file has one is `not_found` there.
 
       iex> alias CodingAgentFramework.Backgrounds.Processes
-      iex> ps = "  9 Sat Nov 21 09:01:00 2026\\n 10 Sat Nov 21 09:01:00 2026\\n"
-      iex> found = "1 9 (bash) S 7 9 9 0 -1\\n1 10 (sleep) S 9 9 9 0 -1\\n"
-      iex> {:ok, read} = Processes.parse(ps <> "--\\n" <> found, ["/t/b1.output", "/t/b2.output"])
+      iex> ps = "  9     7     9     9 Ss   Sat Nov 21 09:01:00 2026\\n" <>
+      ...>      " 10     9     9     9 S    Sat Nov 21 09:01:00 2026\\n"
+      iex> marks = "client 10\\nout 1 9\\nout 1 10\\n"
+      iex> out = "proc\\n" <> ps <> "--\\n" <> marks
+      iex> {:ok, read} = Processes.parse(out, ["/t/b1.output", "/t/b2.output"])
       iex> read.leaders
       %{"/t/b1.output" => {:ok, %{pid: 9, start: "Sat Nov 21 09:01:00 2026"}},
         "/t/b2.output" => {:none, "not_found"}}
+      iex> {read.procs[10].ppid, read.procs[10].sid, read.clients, read.servers}
+      {9, 9, [10], %{}}
       iex> {Processes.runs?(read, 9, "Sat Nov 21 09:01:00 2026"),
       ...>  Processes.runs?(read, 9, "Sat Nov 21 08:00:00 2026"), Processes.runs?(read, 8, "x")}
       {true, false, false}
@@ -26,35 +41,82 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
 
   alias CodingAgentFramework.{Holder, Shell}
 
+  @type proc :: %{
+          pid: pos_integer,
+          ppid: non_neg_integer,
+          pgid: non_neg_integer,
+          sid: non_neg_integer | nil,
+          zombie: boolean,
+          start: String.t()
+        }
   @type t :: %{
-          starts: %{pos_integer => String.t()},
-          leaders: %{String.t() => {:ok, Holder.Process.held()} | {:none, String.t()}}
+          form: :proc | :no_proc,
+          procs: %{pos_integer => proc},
+          leaders: %{String.t() => {:ok, Holder.Process.held()} | {:none, String.t()}},
+          clients: [pos_integer],
+          servers: %{pos_integer => :tmux | :dtach}
         }
 
-  # $1 ps, then the output files. `-ef` is the shell's own test, so no program runs per process.
-  # A process gone between the list and its read is skipped.
+  # $1 ps, $2 the caf-run file, $3 tmux, $4 dtach, $5 lsof (all but ps may be empty), then the
+  # output files. `-ef` is the shell's own test, so no program runs per process, and a file named
+  # through a link is the same file. A command line is only compared: no more than a pid is printed.
+  # `lsof` always prints the pid. It exits 1 when one file is missing or has no process, so its
+  # status says nothing.
   @read ~S"""
-  ps=$1; shift
-  LC_ALL=C TZ=UTC "$ps" -A -o pid=,lstart= || exit 1
+  ps=$1 run=$2 tmux=$3 dtach=$4 lsof=$5; shift 5
+  if [ -r /proc/self/stat ]; then proc=1 f=pid=,ppid=,pgid=,sid=,stat=,lstart=; echo proc
+  else proc= f=pid=,ppid=,pgid=,stat=,lstart=; echo no-proc; fi
+  LC_ALL=C TZ=UTC "$ps" -A -o "$f" || exit 1
   echo --
-  [ $# -eq 0 ] && exit 0
-  [ -r /proc/self/stat ] || { echo no-proc; exit 0; }
+  [ -z "$run" ] || "$ps" -A -ww -o pid=,args= | while read -r p i s; do
+    case ${i##*/} in sh|bash|dash|zsh|ksh) ;; *) continue ;; esac
+    case $s in
+      "$run"|"$run "*) echo "client $p" ;;
+      /*) [ "${s%% *}" -ef "$run" ] && echo "client $p" ;;
+    esac
+  done
+  "$ps" -A -o pid=,comm= | while read -r p c; do
+    case ${c##*/} in
+      tmux|tmux:*) echo "tmux $p"; continue ;;
+      dtach) echo "dtach $p"; continue ;;
+    esac
+    [ -n "$proc" ] || case $c in /*)
+      if [ "$c" -ef "$tmux" ]; then echo "tmux $p"
+      elif [ "$c" -ef "$dtach" ]; then echo "dtach $p"; fi ;;
+    esac
+  done
+  if [ -z "$proc" ]; then
+    [ $# -gt 0 ] || exit 0
+    [ -x "$lsof" ] || { echo no-lsof; exit 0; }
+    "$lsof" -w -a -d 1 -Fn -- "$@" 2>/dev/null | while read -r l; do
+      case $l in
+        p*) p=${l#p} ;;
+        n*) i=0; for f; do i=$((i + 1)); [ "${l#n}" -ef "$f" ] && echo "out $i $p"; done ;;
+      esac
+    done
+    exit 0
+  fi
   for p in /proc/[0-9]*; do
+    if [ "$p/exe" -ef "$tmux" ]; then echo "tmux ${p##*/}"
+    elif [ "$p/exe" -ef "$dtach" ]; then echo "dtach ${p##*/}"; fi
     i=0
     for f; do
       i=$((i + 1))
-      if [ "$p/fd/1" -ef "$f" ]; then
-        { read -r l < "$p/stat"; } 2>/dev/null && printf '%s %s\n' "$i" "$l"
-      fi
+      [ "$p/fd/1" -ef "$f" ] && echo "out $i ${p##*/}"
     done
   done
   exit 0
   """
 
-  @doc "Reads `procs`' host for the commands that write to `outputs`. `{:unknown, reason}` when it failed."
-  @spec read(Holder.Process.t(), [String.t()]) :: {:ok, t} | {:unknown, term}
-  def read(%Holder.Process{holder: h, ps: ps}, outputs) do
-    args = ["-c", @read, "caf-backgrounds", ps | outputs]
+  @doc """
+  Reads `procs`' host, with the leaders of the commands that write to `outputs`. `files` names the
+  host's `caf_run:` file and its `tmux:` and `lsof:` programs; one left out is not used.
+  Answers `{:ok, read}`, or `{:unknown, reason}` when it failed.
+  """
+  @spec read(Holder.Process.t(), [String.t()], map) :: {:ok, t} | {:unknown, term}
+  def read(%Holder.Process{holder: h, ps: ps}, outputs, files \\ %{}) do
+    named = [files[:caf_run] || "", files[:tmux] || "", h.dtach, files[:lsof] || ""]
+    args = ["-c", @read, "caf-backgrounds", ps] ++ named ++ outputs
 
     case Shell.run(h.host, h.sh, args, timeout: h.timeout) do
       {:ok, %{status: 0, output: out}} -> parse(out, outputs)
@@ -62,12 +124,27 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
     end
   end
 
-  @doc "Parses what `read/2`'s shell printed for `outputs`. Pure."
+  @doc "Parses what `read/3`'s shell printed for `outputs`. Pure."
   @spec parse(String.t(), [String.t()]) :: {:ok, t} | {:unknown, term}
   def parse(out, outputs) do
-    with [ps, found] <- String.split(out, "--\n", parts: 2),
-         starts when map_size(starts) > 0 <- starts(ps) do
-      {:ok, %{starts: starts, leaders: leaders(found, outputs, starts)}}
+    with [ps, marks] <- String.split(out, "--\n", parts: 2),
+         [form, ps] when form in ~w(proc no-proc) <- String.split(ps, "\n", parts: 2),
+         form = if(form == "proc", do: :proc, else: :no_proc),
+         procs when map_size(procs) > 0 <- procs(ps, form) do
+      marks =
+        marks |> String.split("\n", trim: true) |> Enum.map(&String.split(&1, " ", parts: 2))
+
+      servers = %{"tmux" => :tmux, "dtach" => :dtach}
+      number = &String.to_integer/1
+
+      {:ok,
+       %{
+         form: form,
+         procs: procs,
+         leaders: leaders(marks, outputs, procs),
+         clients: for(["client", pid] <- marks, do: number.(pid)),
+         servers: for([k, pid] <- marks, kind = servers[k], into: %{}, do: {number.(pid), kind})
+       }}
     else
       _ -> {:unknown, {:unreadable, String.slice(out, 0, 200)}}
     end
@@ -75,49 +152,50 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
 
   @doc "Whether the process `pid` that started at `start` ran at the read."
   @spec runs?(t, pos_integer, String.t()) :: boolean
-  def runs?(read, pid, start), do: read.starts[pid] == Holder.Process.normal(start)
+  def runs?(read, pid, start), do: read.procs[pid][:start] == Holder.Process.normal(start)
 
-  defp starts(ps) do
+  @doc """
+  When the host itself started, as its first process says, or nil when that was not listed. A
+  pid stored before then says nothing now.
+  """
+  @spec boot(t | map) :: String.t() | nil
+  def boot(read), do: read.procs[1][:start]
+
+  defp procs(ps, form) do
+    ids = if form == :proc, do: 4, else: 3
+
     for line <- String.split(ps, "\n", trim: true),
-        [pid, start] <- [String.split(String.trim(line), ~r/\s+/, parts: 2)],
-        {pid, ""} <- [Integer.parse(pid)],
-        into: %{},
-        do: {pid, Holder.Process.normal(start)}
+        {numbers, [stat | start]} when start != [] <- [Enum.split(String.split(line), ids)],
+        [pid, ppid, pgid | sid] <- [Enum.map(numbers, &String.to_integer/1)],
+        into: %{} do
+      proc = %{pid: pid, ppid: ppid, pgid: pgid, sid: List.first(sid)}
+      {pid, Map.merge(proc, %{zombie: stat =~ ~r/^Z/, start: Enum.join(start, " ")})}
+    end
   end
 
-  defp leaders("no-proc\n", outputs, _starts), do: Map.new(outputs, &{&1, {:none, "no_proc"}})
-
-  defp leaders(found, outputs, starts) do
-    by_file = found |> String.split("\n", trim: true) |> Enum.flat_map(&line/1)
-    by_file = Enum.group_by(by_file, &elem(&1, 0), &elem(&1, 1))
+  defp leaders(marks, outputs, procs) do
+    found = for ["out", at] <- marks, do: at |> String.split() |> Enum.map(&String.to_integer/1)
+    by_file = Enum.group_by(found, &hd/1, &List.last/1)
 
     for {file, i} <- Enum.with_index(outputs, 1), into: %{} do
-      {file, leader(Map.get(by_file, i, []), starts)}
+      none = if ["no-lsof"] in marks, do: "no_lsof", else: "not_found"
+      {file, leader(Map.get(by_file, i, []), procs, none)}
     end
   end
 
   # A child that made a group of its own keeps the file too, so the command is the leader whose
-  # parent has not that file.
-  defp leader(procs, starts) do
-    pids = Enum.map(procs, & &1.pid)
+  # parent has not that file. One that started after `ps` listed the host is found by the next read.
+  defp leader(pids, procs, none) do
+    leads =
+      for pid <- pids,
+          %{pgid: ^pid, ppid: ppid} = proc <- [procs[pid]],
+          ppid not in pids,
+          do: Map.take(proc, [:pid, :start])
 
-    case for(%{pid: pid, pgrp: pid, ppid: ppid} <- procs, ppid not in pids, do: pid) do
-      [pid] when is_map_key(starts, pid) -> {:ok, %{pid: pid, start: starts[pid]}}
-      [_, _ | _] -> {:none, "many"}
-      _none -> {:none, "not_found"}
-    end
-  end
-
-  # `<file> <pid> (<name>) <state> <ppid> <pgrp> …`: the name may hold spaces and parentheses,
-  # so the fields are read after its last `)`.
-  defp line(line) do
-    case Regex.run(~r/^(\d+) (\d+) \(.*\) \S (\d+) (\d+) /, line, capture: :all_but_first) do
-      nil ->
-        []
-
-      numbers ->
-        [file, pid, ppid, pgrp] = Enum.map(numbers, &String.to_integer/1)
-        [{file, %{pid: pid, ppid: ppid, pgrp: pgrp}}]
+    case leads do
+      [held] -> {:ok, held}
+      [] -> {:none, none}
+      _more -> {:none, "many"}
     end
   end
 end

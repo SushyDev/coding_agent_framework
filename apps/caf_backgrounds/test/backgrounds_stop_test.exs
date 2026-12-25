@@ -1,0 +1,466 @@
+defmodule CodingAgentFramework.BackgroundsStopTest do
+  @moduledoc """
+  A stop of a background command, on real processes of this test alone (F-888,
+  `model/tla/BackgroundStop.tla`). Each process a test starts reads one pipe of the test's, so all
+  of them end with the test, whatever the stop did. Each says its name and pid as it starts.
+
+  Beside each command runs a neighbor, started the same way, that no stop may end: `stop!/3`
+  asserts after each stop that it still answers. The rows are written as a look writes them, with
+  the pid, so the tests run on a host with no `/proc` too.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Backgrounds, Holder, Intake, Sessions, Shell}
+  alias CodingAgentFramework.Backgrounds.{Processes, Stop, Table}
+
+  doctest Stop
+
+  @t0 1_795_251_600_000
+
+  # Its process: $1 its output file, $2 a shell, $3 a child's script, then the test's own words.
+  @pipes ~S(exec 4<&0 3>&1; )
+  @named ~S(exec >"$1"; sh=$2 kid=$3; shift 3; echo "up $$" >&3; )
+  @head @pipes <> @named
+  @kid ~S(echo "$0 $$" >&3; read -r _ <&4)
+  @wait ~S(read -r _ <&4)
+
+  setup do
+    dir = test_dir()
+    db = Path.join(dir, "caf.db")
+    test = self()
+    {:ok, table} = Sessions.Table.open(db)
+    {:ok, agents} = Sessions.Agents.open(db, "test")
+    owner = start_supervised!({Intake, db: db, host: "test", prune_every: 3_600_000})
+    hold_dir = Path.join(dir, "d")
+    File.mkdir_p!(hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir)
+    {:ok, procs} = Holder.Process.new(programs(), holder)
+    {:ok, rows} = Table.open(db)
+
+    opts = [
+      intake: owner,
+      intake_db: db,
+      db: db,
+      agents: agents,
+      host: "test",
+      programs: programs(),
+      holder: holder,
+      interval: 3_600_000,
+      clock: fn -> @t0 end,
+      notify: &send(test, {:cue, &1}),
+      tell: fn agent, text, opts ->
+        send(test, {:told, agent, text, opts[:key], opts[:wake]})
+        {:ok, {:queued, 1}}
+      end,
+      stop_grace: 400,
+      stop_pause: 200,
+      stop_poll: 50
+    ]
+
+    ctx = %{dir: dir, table: table, rows: rows, procs: procs, opts: opts}
+
+    Map.put(
+      ctx,
+      :neighbor,
+      command(ctx, "neighbor", ~S(while read -r l <&4; do echo "$l" >&3; done))
+    )
+  end
+
+  # A command as a port of this test's: it leads a group of its own, in the test's session.
+  defp command(ctx, task, script, more \\ []) do
+    open(program!(:bash), ["-c", @head <> script | words(ctx, task, more)])
+  end
+
+  # The same in a session of its own, as Claude Code starts one. The holder is a copy of dtach, and
+  # so no server of the framework's.
+  defp session_command(ctx, task, script, more \\ []) do
+    # The holder gives it a terminal, so the test's pipe is passed on beside it.
+    args = [holder(ctx), "-N", Path.join(ctx.dir, task <> ".s"), program!(:bash), "-c"]
+    args = args ++ [@named <> script | words(ctx, task, more)]
+    open(program!(:bash), ["-c", @pipes <> ~S(exec "$@"), "holder" | args])
+  end
+
+  defp holder(ctx) do
+    copy = Path.join(ctx.dir, "holder")
+    unless File.exists?(copy), do: File.cp!(program!(:dtach), copy)
+    File.chmod!(copy, 0o755)
+    copy
+  end
+
+  defp words(ctx, task, more),
+    do: [task, Path.join(ctx.dir, task <> ".output"), program!(:bash), @kid | more]
+
+  defp open(program, args) do
+    port = Port.open({:spawn_executable, program}, [:binary, line: 500, args: args])
+    %{port: port, pid: heard(port, "up")}
+  end
+
+  defp heard(port, name) do
+    size = byte_size(name)
+
+    assert_receive {^port, {:data, {:eol, <<^name::binary-size(^size), " ", pid::binary>>}}},
+                   scaled(10_000)
+
+    String.to_integer(pid)
+  end
+
+  defp part(ctx, more \\ []) do
+    part = start_supervised!({Backgrounds, Keyword.merge(ctx.opts, more)})
+    {:ok, _} = Backgrounds.check(part)
+    part
+  end
+
+  defp read(ctx) do
+    {:ok, read} = Processes.read(ctx.procs, [])
+    read
+  end
+
+  defp runs?(ctx, pid), do: match?(%{zombie: false}, read(ctx).procs[pid])
+
+  defp row(ctx, task, pid, more \\ %{}) do
+    read = read(ctx)
+
+    row = %{
+      host: "test",
+      agent: "app-main",
+      session: "s1",
+      task: task,
+      kind: "bash",
+      command: "mix test",
+      pid: pid,
+      proc_start: read.procs[pid].start,
+      boot: Processes.boot(read),
+      started_at: @t0
+    }
+
+    Table.add(ctx.rows, Map.merge(row, more))
+  end
+
+  # An agent's session whose process is `pid`.
+  defp agent(ctx, name, pid) do
+    row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
+    id = Sessions.Table.starting(ctx.table, Map.merge(row, %{role: "parent", resume: nil}))
+    fields = [status: "running", pid: pid, proc_start: read(ctx).procs[pid].start]
+    Sessions.Table.update(ctx.table, id, fields)
+  end
+
+  defp stop!(ctx, part, task \\ "b1") do
+    answer = Backgrounds.stop(part, "app-main", task, "operator")
+    neighbor_lives(ctx)
+    answer
+  end
+
+  defp neighbor_lives(ctx) do
+    port = ctx.neighbor.port
+    Port.command(port, "still here\n")
+    assert_receive {^port, {:data, {:eol, "still here"}}}, scaled(10_000)
+  end
+
+  defp stored(ctx, id), do: Enum.find(Table.open_rows(ctx.rows, "test"), &(&1.id == id))
+
+  test "a child in a process group of its own ends too", ctx do
+    c = command(ctx, "b1", ~s(set -m; "$sh" -c "$kid" kid & set +m; #{@wait}))
+    kid = heard(c.port, "kid")
+    assert read(ctx).procs[kid].pgid == kid
+    id = row(ctx, "b1", c.pid)
+    part = part(ctx)
+    assert stop!(ctx, part) == {:ok, %{stopped: true, runs: [], spared: []}}
+    refute runs?(ctx, c.pid) or runs?(ctx, kid)
+    assert Backgrounds.running(part) == {:ok, []}
+    assert_received {:cue, %{topic: "backgrounds", ids: [^id]}}
+    assert stop!(ctx, part) == {:refused, :no_task}
+  end
+
+  test "a child in a session of its own ends too", ctx do
+    script = ~s("$1" -N "$2" "$sh" -c "$kid" kid & #{@wait})
+    c = command(ctx, "b1", script, [holder(ctx), Path.join(ctx.dir, "kid.s")])
+    kid = heard(c.port, "kid")
+    %{procs: procs} = read(ctx)
+    assert procs[kid].pgid == kid
+    assert procs[kid].sid in [kid, nil]
+    row(ctx, "b1", c.pid)
+    assert {:ok, %{stopped: true, spared: []}} = stop!(ctx, part(ctx))
+    refute runs?(ctx, c.pid) or runs?(ctx, kid)
+  end
+
+  # The kid's group is its own, and the shell that started it has ended: on Linux its session
+  # finds it. macOS gives no session, so there it is the limit that `stop/5` names.
+  test "a child whose parent ended is found by the command's session", ctx do
+    script = ~s("$sh" -c 'set -m; "$0" -c "$1" kid & echo "gone $$" >&3' "$sh" "$kid"; #{@wait})
+    c = session_command(ctx, "b1", script)
+    kid = heard(c.port, "kid")
+    parent = heard(c.port, "gone")
+    await(fn -> if runs?(ctx, parent), do: {:not_yet, parent}, else: {:ok, parent} end)
+    %{form: form, procs: procs} = read(ctx)
+    assert %{pgid: ^kid} = procs[kid]
+    refute procs[kid].ppid == c.pid
+    row(ctx, "b1", c.pid)
+    assert {:ok, %{stopped: true}} = stop!(ctx, part(ctx))
+    refute runs?(ctx, c.pid)
+    assert runs?(ctx, kid) == (form == :no_proc)
+  end
+
+  test "a child started after the TERM ends too", ctx do
+    script =
+      ~s(trap 'set -m; "$sh" -c "$kid" kid & set +m' TERM; while :; do #{@wait} && exit; done)
+
+    # At the pipe's end `read` fails at once, so the loop asks whether the test still runs.
+    script = String.replace(script, "&& exit", "; [ $? -eq 1 ] && exit")
+    c = command(ctx, "b1", script)
+    row(ctx, "b1", c.pid)
+    assert {:ok, %{stopped: true}} = stop!(ctx, part(ctx))
+    kid = heard(c.port, "kid")
+    refute runs?(ctx, c.pid) or runs?(ctx, kid)
+  end
+
+  test "one that ignores TERM gets KILL, and one still left is named and asked again", ctx do
+    c = command(ctx, "b1", "trap '' TERM; echo \"deaf $$\" >&3; #{@wait}")
+    heard(c.port, "deaf")
+    id = row(ctx, "b1", c.pid)
+    start = read(ctx).procs[c.pid].start
+
+    # With no round of KILL, TERM leaves it.
+    assert stop!(ctx, part(ctx, stop_rounds: 0)) ==
+             {:unknown, {:left, [%{pid: c.pid, start: start}]}}
+
+    assert %{stop: "unknown", ended_at: nil, stop_by: "operator"} = row = stored(ctx, id)
+    assert Stop.stored(row.stop_found) == {[%{pid: c.pid, start: start}], []}
+    assert runs?(ctx, c.pid)
+    stop_supervised!(Backgrounds)
+
+    assert {:ok, %{stopped: true}} = stop!(ctx, part(ctx))
+    refute runs?(ctx, c.pid)
+  end
+
+  describe "never signaled:" do
+    # A child in the command's own group is the protected one, with a child of its own there.
+    @below ~s("$sh" -c '"$0" -c "$1" kid & echo "held $$" >&3; read -r _ <&4' "$sh" "$kid" & ) <>
+             @wait
+
+    defp spares(ctx, c, held, alive, spared, more \\ []) do
+      # dtach alone makes a session of its own, so it is met by descent and not in the group.
+      assert read(ctx).procs[held].pgid == if(spared.what == :dtach, do: held, else: c.pid)
+      row(ctx, "b1", c.pid)
+      assert {:ok, %{stopped: true, spared: [one]}} = stop!(ctx, part(ctx, more))
+      assert one == Map.put(spared, :pid, held)
+      refute runs?(ctx, c.pid)
+      assert for(pid <- [held | alive], not runs?(ctx, pid), do: pid) == []
+    end
+
+    test "an agent's process, and what runs below it", ctx do
+      c = command(ctx, "b1", @below)
+      {held, kid} = {heard(c.port, "held"), heard(c.port, "kid")}
+      agent(ctx, "app-other", held)
+      spares(ctx, c, held, [kid], %{what: :agent, agent: "app-other"})
+    end
+
+    test "the framework", ctx do
+      c = command(ctx, "b1", @below)
+      {held, kid} = {heard(c.port, "held"), heard(c.port, "kid")}
+      spares(ctx, c, held, [kid], %{what: :caf}, caf: held)
+    end
+
+    test "another recorded command", ctx do
+      c = command(ctx, "b1", @below)
+      {held, kid} = {heard(c.port, "held"), heard(c.port, "kid")}
+      row(ctx, "b2", held, %{agent: "app-other"})
+      spares(ctx, c, held, [kid], %{what: :command, agent: "app-other", task: "b2"})
+    end
+
+    test "a dtach server, named with its socket", ctx do
+      socket = Path.join(ctx.dir, "own.s")
+      script = ~s(echo "held $$" >&3; exec "$1" -N "$2" "$sh" -c "$kid" kid)
+      script = ~s{(#{String.replace(script, "$$", "$BASHPID")}) & #{@wait}}
+      c = command(ctx, "b1", script, [program!(:dtach), socket])
+      {held, kid} = {heard(c.port, "held"), heard(c.port, "kid")}
+      spares(ctx, c, held, [kid], %{what: :dtach, socket: socket})
+    end
+
+    test "a tmux server, named with its socket", ctx do
+      socket = Path.join(ctx.dir, "own.t")
+      script = ~s{(echo "held $BASHPID" >&3; exec "$1" -S "$2" -f /dev/null -D) & #{@wait}}
+      tmux = program!(:tmux)
+
+      on_exit(fn ->
+        Shell.run(host(), tmux, ["-S", socket, "kill-server"], timeout: scaled(5_000))
+      end)
+
+      c = command(ctx, "b1", script, [tmux, socket])
+      held = heard(c.port, "held")
+      await(fn -> if File.exists?(socket), do: {:ok, socket}, else: {:not_yet, socket} end)
+      spares(ctx, c, held, [], %{what: :tmux, socket: Path.expand(socket)})
+    end
+
+    test "a process whose start time is not the row's", ctx do
+      c = command(ctx, "b1", @wait)
+      row(ctx, "b1", c.pid, %{proc_start: "Sat Nov 21 09:01:00 2026"})
+      part = start_supervised!({Backgrounds, ctx.opts})
+
+      # Its start's own look may end the row first; either way nothing was signaled.
+      assert stop!(ctx, part) in [{:ok, %{gone: true}}, {:refused, :no_task}]
+      assert runs?(ctx, c.pid)
+    end
+
+    test "a command whose own process is a server", ctx do
+      socket = Path.join(ctx.dir, "own.s")
+      script = ~s(exec "$1" -N "$2" "$sh" -c "$kid" kid)
+      c = command(ctx, "b1", script, [program!(:dtach), socket])
+      kid = heard(c.port, "kid")
+      row(ctx, "b1", c.pid)
+      spared = %{pid: c.pid, what: :dtach, socket: socket}
+      assert stop!(ctx, part(ctx)) == {:refused, {:protected, [spared]}}
+      assert runs?(ctx, c.pid) and runs?(ctx, kid)
+    end
+  end
+
+  test "during a stop's grace the part answers a read and another stop, and a second ask joins",
+       ctx do
+    c =
+      command(
+        ctx,
+        "b1",
+        ~s(trap 'echo "term $$" >&3' TERM; while :; do #{@wait}; [ $? -eq 1 ] && exit; done)
+      )
+
+    other = command(ctx, "b2", @wait)
+    row(ctx, "b1", c.pid)
+    row(ctx, "b2", other.pid)
+    part = part(ctx, stop_grace: scaled(60_000))
+    ask = fn -> Backgrounds.stop(part, "app-main", "b1", "operator") end
+    first = Task.async(ask)
+    heard(c.port, "term")
+
+    assert {:ok, [%{task: "b1", stop: stop}, %{task: "b2", stop: nil}]} =
+             Backgrounds.running(part)
+
+    assert stop in ~w(asked termed)
+    assert {:ok, %{stopped: true}} = stop!(ctx, part, "b2")
+    second = Task.async(ask)
+    assert {:ok, [%{task: "b1"}]} = Backgrounds.running(part)
+    assert Task.yield(first, 0) == nil
+
+    # It ends by itself, well before the grace does.
+    Port.close(c.port)
+    assert [{:ok, %{stopped: true}} = one, one] = Task.await_many([first, second], scaled(30_000))
+  end
+
+  test "a restart goes on from the row", ctx do
+    c =
+      command(
+        ctx,
+        "b1",
+        ~s(trap 'echo "term $$" >&3' TERM; while :; do #{@wait}; [ $? -eq 1 ] && exit; done)
+      )
+
+    id = row(ctx, "b1", c.pid)
+    part = part(ctx, stop_grace: scaled(60_000))
+    test = self()
+
+    spawn(fn ->
+      send(test, {:cut, Backgrounds.stop(part, "app-main", "b1", "operator")})
+    end)
+
+    heard(c.port, "term")
+
+    await(fn ->
+      case stored(ctx, id) do
+        %{stop: "termed"} = row -> {:ok, row}
+        row -> {:not_yet, row}
+      end
+    end)
+
+    stop_supervised!(Backgrounds)
+    assert_receive {:cut, {:unknown, {:exit, _}}}, scaled(10_000)
+    assert runs?(ctx, c.pid)
+
+    # No one asks again: the row says that it was asked.
+    part(ctx)
+
+    await(fn ->
+      if stored(ctx, id) == nil, do: {:ok, :ended}, else: {:not_yet, stored(ctx, id)}
+    end)
+
+    refute runs?(ctx, c.pid)
+    neighbor_lives(ctx)
+  end
+
+  describe "a caf-run client below the command" do
+    defp client(ctx) do
+      file = Path.join(ctx.dir, "caf-run")
+      File.write!(file, "#!#{program!(:sh)}\necho \"client $$\" >&3\nread -r _ <&4\n")
+      File.chmod!(file, 0o755)
+      c = command(ctx, "b1", ~s("$1" --host box & #{@wait}), [file])
+      client = heard(c.port, "client")
+      row(ctx, "b1", c.pid)
+      caller = "#{client} #{read(ctx).procs[client].start}"
+      Map.merge(c, %{file: file, caller: caller})
+    end
+
+    test "is said before the stop, and the stop says whether its run is canceled", ctx do
+      c = client(ctx)
+      runs = fn [caller] -> {:ok, [%{id: "run-1", caller: caller, said: :canceled}]} end
+      part = part(ctx, caf_run: c.file, runs: runs)
+      assert {:ok, [%{cancels_run: true}]} = Backgrounds.running(part)
+      assert {:ok, %{runs: [run]}} = stop!(ctx, part)
+      assert run == %{id: "run-1", said: :canceled}
+    end
+
+    test "is not said to be canceled when its row does not hold it", ctx do
+      c = client(ctx)
+      runs = fn [caller] -> {:ok, [%{id: "run-1", caller: caller, said: :open}]} end
+      part = part(ctx, caf_run: c.file, runs: runs)
+      assert {:ok, %{runs: [%{id: "run-1", said: :not_known}]}} = stop!(ctx, part)
+    end
+
+    test "with no row ran its command on this host, which ended with it", ctx do
+      c = client(ctx)
+      part = part(ctx, caf_run: c.file, runs: fn _ -> {:ok, []} end)
+      assert {:ok, %{runs: [%{id: nil, said: :ended}]}} = stop!(ctx, part)
+    end
+
+    test "is not seen in a command that only names the file", ctx do
+      file = Path.join(ctx.dir, "caf-run")
+      File.write!(file, "")
+      c = command(ctx, "b1", ~s("$sh" -c "$kid" kid "$1" & #{@wait}), [file])
+      heard(c.port, "kid")
+      row(ctx, "b1", c.pid)
+      assert {:ok, [%{cancels_run: false}]} = Backgrounds.running(part(ctx, caf_run: file))
+    end
+  end
+
+  test "a command with no known process names what works, and its agent is asked on request",
+       ctx do
+    more = %{kind: "monitor", pid: nil, proc_start: nil, unread: "monitor"}
+    row(ctx, "m1", ctx.neighbor.pid, more)
+    part = part(ctx)
+    works = %{unread: "monitor", works: :task_stop, by: "app-main"}
+    assert stop!(ctx, part, "m1") == {:refused, {:no_pid, works}}
+    refute_received {:told, _, _, _, _}
+
+    assert Backgrounds.stop(part, "app-main", "m1", "operator", ask: true) ==
+             {:ok, %{asked: "app-main"}}
+
+    assert_received {:told, "app-main", text, "background:s1:m1:stop", true}
+    assert text =~ "operator asks you to end background command m1 (`mix test`)"
+    assert text =~ "Call `TaskStop m1`."
+    assert Backgrounds.stop(part, "app-main", "none", "operator") == {:refused, :no_task}
+  end
+
+  test "a command whose process is not found is not taken for ended", ctx do
+    c = command(ctx, "b1", "read -r _ <&4")
+    output = Path.join(ctx.dir, "another.output")
+    row(ctx, "b1", c.pid, %{pid: nil, proc_start: nil, output: output})
+    part = part(ctx)
+    {:ok, _} = Backgrounds.check(part)
+    works = %{unread: "not_found", works: :task_stop, by: "app-main"}
+    assert stop!(ctx, part) == {:refused, {:no_pid, works}}
+    {:ok, _} = Backgrounds.check(part)
+
+    assert {:ok, [%{task: "b1", unread: "not_found", stop: nil}]} =
+             Backgrounds.running(part, "app-main")
+
+    assert runs?(ctx, c.pid)
+  end
+end
