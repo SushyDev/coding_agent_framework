@@ -133,7 +133,9 @@ defmodule CodingAgentFramework.BackgroundsTest do
              only_waits: false,
              looks_like: nil,
              cancels_run: false,
-             stop: nil
+             stop: nil,
+             found: "call",
+             left_at: nil
            }
 
     assert_received {:cue, %{topic: "backgrounds", ids: [_]}}
@@ -352,5 +354,117 @@ defmodule CodingAgentFramework.BackgroundsTest do
     pass(ctx, 7 * 24 * 60 * @min + 1)
     check(ctx)
     assert count.() == [[0]]
+  end
+
+  # A `Stop` of the session, whose list names `tasks`, with the folder their output files are in.
+  defp lists(ctx, tasks) do
+    shells = for task <- tasks, do: %{"id" => task, "type" => "shell", "command" => "mix test"}
+    subagent = %{"id" => "a9", "type" => "subagent", "description" => "a review"}
+    pad = Path.join(ctx.dir, "scratchpad")
+    hook(ctx, "Stop", %{"background_tasks" => [subagent | shells], "scratchpad_dir" => pad})
+  end
+
+  defp beside(ctx, task) do
+    File.mkdir_p!(Path.join(ctx.dir, "tasks"))
+    Path.join([ctx.dir, "tasks", task <> ".output"])
+  end
+
+  test "a listed command with no record is the session's own, and its agent is told once", ctx do
+    {_, pid} = command(beside(ctx, "b1"))
+    lists(ctx, ["b1"])
+    assert [row] = running(ctx)
+    assert %{task: "b1", owner: nil, pid: ^pid, found: "listed", started_at: @t0} = row
+    refute_received {:told, _, _, _, _}
+
+    # The time is held in the row: a restart in it does not start it again.
+    pass(ctx, 9_000)
+    :ok = stop_supervised(Backgrounds)
+    ctx = %{ctx | part: start_supervised!({Backgrounds, ctx.opts})}
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+    pass(ctx, 1_000)
+    check(ctx)
+    assert_received {:told, "app-main", text, "background:s1:b1:own", false}
+    assert text =~ "did not hear its start"
+    assert text =~ "`TaskStop b1` ends it."
+
+    lists(ctx, ["b1"])
+    pass(ctx, 60 * @min)
+    assert [%{started_at: @t0}] = running(ctx)
+    refute_received {:told, _, _, _, _}
+  end
+
+  # A list still names a command a day after it ended.
+  test "a listed command that no process is found for has no row, however often it is listed",
+       ctx do
+    File.write!(beside(ctx, "b1"), "done")
+    lists(ctx, ["b1", "b2"])
+    assert running(ctx) == []
+    assert_received {:cue, %{topic: "backgrounds"}}
+    lists(ctx, ["b1", "b2"])
+    pass(ctx, @min)
+    assert running(ctx) == []
+
+    # With no folder named it could never be found.
+    hook(ctx, "Stop", %{"background_tasks" => [%{"id" => "b3", "type" => "shell"}]})
+    assert running(ctx) == []
+    refute_received {:told, _, _, _, _}
+  end
+
+  test "a call heard after another agent's stop listed its command names the owner", ctx do
+    {_, pid} = command(beside(ctx, "b1"))
+    lists(ctx, ["b1", "b2"])
+    assert [%{task: "b1", found: "listed", owner: nil}] = running(ctx)
+
+    for task <- ["b1", "b2"], do: started(ctx, task, "a1", %{"output" => beside(ctx, task)})
+    {_, late} = command(beside(ctx, "b2"))
+    assert [%{pid: ^pid} = b1, %{pid: ^late} = b2] = running(ctx)
+    for row <- [b1, b2], do: assert(%{owner: "a1", found: "call", started_at: @t0} = row)
+
+    pass(ctx, @min)
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+    parks(ctx, "a1", ["b1"])
+    assert [%{parked_at: at}, %{parked_at: at}] = running(ctx)
+    assert at == @t0 + @min
+  end
+
+  test "a command left by its session's process is the agent's own, which it alone may stop",
+       ctx do
+    {session, pid} = command("/dev/null", "session")
+    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
+    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
+    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    parks(ctx, "a1", ["b1"])
+    assert [%{owner: "a1", left_at: nil, parked_at: @t0}] = running(ctx)
+    own = fn -> Backgrounds.stop(ctx.part, "app-main", "b1", "app-main", left: true) end
+    assert own.() == {:refused, {:not_left, %{works: :task_stop, by: "app-main"}}}
+
+    Port.close(session)
+
+    await(fn ->
+      case running(ctx) do
+        [%{left_at: @t0} = row] -> {:ok, row}
+        rows -> {:not_yet, rows}
+      end
+    end)
+
+    assert [%{owner: nil, owner_type: nil, parked_at: nil}] = running(ctx)
+    pass(ctx, 10_000)
+    check(ctx)
+    assert_received {:told, "app-main", text, "background:s1:b1:left", false}
+    assert text =~ "`TaskStop` does not know it"
+    assert text =~ "`stop_background` with agent `app-main` and task `b1` ends it."
+
+    # Neither a later list of the new process nor time says anything more.
+    hook(ctx, "Stop", %{"background_tasks" => []})
+    pass(ctx, 60 * @min)
+    assert [%{task: "b1"}] = running(ctx)
+    refute_received {:told, _, _, _, _}
+
+    assert {:ok, %{stopped: true}} = own.()
+    assert running(ctx) == []
   end
 end

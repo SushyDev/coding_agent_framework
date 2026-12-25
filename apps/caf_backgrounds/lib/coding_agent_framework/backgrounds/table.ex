@@ -20,6 +20,11 @@ defmodule CodingAgentFramework.Backgrounds.Table do
   `parked_at` is when the owner last ended its turn, nil while it works. `noted` and
   `woke` are when the agent was told of the park, and woken for it. Times are wall-clock ms.
 
+  `found` is `call` for a row its call's hook made (nil in rows from before the column), or
+  `listed` for one a `Stop` listed first, whose `started_at` is when it was listed. `left_at` is
+  when its session's process was first read gone while it ran. `own_told` is when the agent was
+  told that such a command counts as the session's own.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "backgrounds.db")
       iex> {:ok, db} = CodingAgentFramework.Backgrounds.Table.open(path)
       iex> alias CodingAgentFramework.Backgrounds.Table
@@ -37,7 +42,8 @@ defmodule CodingAgentFramework.Backgrounds.Table do
 
   @columns ~w(id host agent session task owner owner_type tool_use_id kind command output pid
               proc_start unread session_pid session_start started_at parked_at noted woke
-              ended_at boot cancels_run stop stop_by stop_at stop_round stop_found)a
+              ended_at boot cancels_run stop stop_by stop_at stop_round stop_found found left_at
+              own_told)a
   @added [
     backgrounds: [
       "boot TEXT",
@@ -46,7 +52,10 @@ defmodule CodingAgentFramework.Backgrounds.Table do
       "stop_by TEXT",
       "stop_at INTEGER",
       "stop_round INTEGER",
-      "stop_found TEXT"
+      "stop_found TEXT",
+      "found TEXT",
+      "left_at INTEGER",
+      "own_told INTEGER"
     ]
   ]
   @schema """
@@ -82,6 +91,11 @@ defmodule CodingAgentFramework.Backgrounds.Table do
     where = "host = ?1 AND ended_at IS NULL ORDER BY id"
     Store.select(db, "backgrounds", @columns, where, [host])
   end
+
+  @doc "The rows of a session's commands, ended ones too."
+  @spec session_rows(db, String.t(), String.t()) :: [map]
+  def session_rows(db, host, session),
+    do: Store.select(db, "backgrounds", @columns, "host = ?1 AND session = ?2", [host, session])
 
   @doc "Sets `fields` on row `id`."
   @spec update(db, pos_integer, keyword) :: :ok

@@ -24,9 +24,12 @@
 (* The record comes from a hook, which is lost while the framework is      *)
 (* down. So the running commands are read too: one with no record becomes  *)
 (* the session's own. So does one that outlived its session's process.     *)
+(* The hook may also come late: a stop of another agent of the session can *)
+(* list a command before that command's own hook is heard. Its hook then   *)
+(* still says who owns it.                                                 *)
 (*                                                                         *)
-(* Models CodingAgentFramework.Backgrounds and its table, not built yet,   *)
-(* and the blockers of CodingAgentFramework.Mover's drain: the shape is in *)
+(* Models CodingAgentFramework.Backgrounds and its table, and the blockers *)
+(* of CodingAgentFramework.Mover's drain: the shape is in                  *)
 (* docs/build-notes/F-888.md.                                              *)
 (*                                                                         *)
 (* Left abstract: the move's own phases (Move.tla): here it is asked, and  *)
@@ -65,6 +68,7 @@ Breaks == {
     "TermOnly",          \* a stop sends no KILL
     "StopInMemory",      \* a restart forgets a stop on its way
     "HooksOnly",         \* a command the hook did not record is never found
+    "FirstRowWins",      \* a hook that comes after its command was found is dropped
     "RowsGoWithSession", \* a replaced session's rows are dropped
     "RecordOnly",        \* a move names the recorded, not the running
     "GuessFromText",     \* a command that looks like a wait is taken as one
@@ -89,6 +93,7 @@ VARIABLES
     looks,     \* the commands whose text looks like a wait
     left,      \* the commands that outlived their session's process
     owner,     \* c -> its recorded owner, "none" with no record
+    hook,      \* the commands whose hook is posted and not heard yet
     told,      \* c -> "no", "own" (told it is the session's) or "left"
     noted,     \* the commands whose park the session was told, with no wake
     late,      \* the commands past the short bound of the present park
@@ -113,7 +118,7 @@ VARIABLES
 
 agents == <<sub, known>>
 text == <<starter, declared, looks>>
-record == <<owner, told>>
+record == <<owner, hook, told>>
 parks == <<noted, woke>>
 bounds == <<age, named, up, kept>>
 stops == <<stop, asked>>
@@ -139,6 +144,7 @@ Init ==
     /\ looks \in IF Break = "GuessFromText" THEN SUBSET Commands ELSE {{}}
     /\ left = {}
     /\ owner = [c \in Commands |-> "none"]
+    /\ hook = {}
     /\ told = [c \in Commands |-> "no"]
     /\ noted = {} /\ late = {} /\ woke = {}
     /\ age = [c \in Commands |-> 0] /\ named = age
@@ -154,8 +160,8 @@ Init ==
 (* The session *)
 
 \* A background call of a running subagent or of the session's own turn. Its
-\* hook names the starter; with the framework down no one hears it. During a
-\* move the framework denies the call.
+\* hook names the starter (Record); with the framework down no one hears it.
+\* During a move the framework denies the call.
 Start(c, a) ==
     /\ proc[c] = "none" /\ move = "none"
     /\ a \in Subagents => sub[a] = "running"
@@ -163,8 +169,8 @@ Start(c, a) ==
     /\ starter' = [starter EXCEPT ![c] = a]
     /\ \/ declared' = declared
        \/ "declare" \in With /\ declared' = declared \cup {c}
-    /\ owner' = IF tree = "up" THEN [owner EXCEPT ![c] = a] ELSE owner
-    /\ UNCHANGED <<agents, looks, left, told, parks, late, bounds, stops, waits,
+    /\ hook' = IF tree = "up" THEN hook \cup {c} ELSE hook
+    /\ UNCHANGED <<agents, looks, left, owner, told, parks, late, bounds, stops, waits,
                    reused, signals, moving, replaced, framework>>
 
 \* A command is gone, by whatever way: Claude Code wakes its parked subagent.
@@ -209,11 +215,22 @@ Replaced(S) ==
     /\ late' = {}
     /\ owner' = IF Break = "RowsGoWithSession"
                   THEN [c \in Commands |-> "none"] ELSE owner
-    /\ UNCHANGED <<known, text, told, parks, bounds, stops, waits, reused,
+    /\ UNCHANGED <<known, text, hook, told, parks, bounds, stops, waits, reused,
                    signals, moving, framework>>
 
 -----------------------------------------------------------------------------
 (* The framework: owners and parks *)
+
+\* The hook is heard: the row has its owner, also when the command was found and
+\* told of before. One told to be left by a process that is gone stays the
+\* session's: its subagent went with that process.
+Record(c) ==
+    /\ tree = "up" /\ c \in hook
+    /\ hook' = hook \ {c}
+    /\ owner' = IF told[c] = "left" \/ (Break = "FirstRowWins" /\ owner[c] # "none")
+                  THEN owner ELSE [owner EXCEPT ![c] = starter[c]]
+    /\ UNCHANGED <<agents, proc, text, left, told, parks, late, bounds, stops,
+                   waits, reused, signals, moving, replaced, framework>>
 
 \* What a subagent does now, by its hooks or, after a restart, its transcript.
 Learn(a) ==
@@ -258,7 +275,7 @@ Adopt(c) ==
        \/ c \in left /\ told[c] # "left" /\ Break # "RowsGoWithSession"
     /\ owner' = [owner EXCEPT ![c] = Session]
     /\ told' = [told EXCEPT ![c] = IF c \in left THEN "left" ELSE "own"]
-    /\ UNCHANGED <<agents, proc, text, left, parks, late, bounds, stops, waits,
+    /\ UNCHANGED <<agents, proc, text, left, hook, parks, late, bounds, stops, waits,
                    reused, signals, moving, replaced, framework>>
 
 -----------------------------------------------------------------------------
@@ -402,7 +419,9 @@ Crash ==
                  THEN [c \in Commands |->
                         IF stop[c] \in StopWay THEN "forgotten" ELSE stop[c]]
                  ELSE stop
-    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, bounds, asked,
+    \* A hook not heard by now is lost.
+    /\ hook' = {}
+    /\ UNCHANGED <<agents, proc, text, left, owner, told, parks, late, bounds, asked,
                    held, reused, signals, moving, replaced>>
 
 Recover ==
@@ -416,7 +435,7 @@ Next ==
     \/ \E c \in Commands :
          \/ \E a \in Owners : Start(c, a)
          \/ Ends(c) \/ PidTaken(c)
-         \/ NotePark(c) \/ ShortBoundPasses(c) \/ WakeFor(c) \/ Adopt(c)
+         \/ Record(c) \/ NotePark(c) \/ ShortBoundPasses(c) \/ WakeFor(c) \/ Adopt(c)
          \/ BoundPasses(c) \/ Name(c) \/ Keep(c) \/ KeepEnds(c)
          \/ StopAsk(c) \/ StopTerm(c) \/ StopKill(c)
          \/ Store(c) \/ Aim(c) \/ Signal(c)
@@ -430,7 +449,8 @@ Fairness ==
     /\ WF_vars(Recover) /\ WF_vars(MoveDone)
     /\ \A a \in Subagents : WF_vars(Learn(a))
     /\ \A c \in Commands :
-         /\ WF_vars(NotePark(c)) /\ WF_vars(WakeFor(c)) /\ WF_vars(Adopt(c))
+         /\ WF_vars(Record(c)) /\ WF_vars(Adopt(c))
+         /\ WF_vars(NotePark(c)) /\ WF_vars(WakeFor(c))
          /\ WF_vars(Name(c)) /\ WF_vars(KeepEnds(c))
          /\ WF_vars(StopTerm(c)) /\ WF_vars(StopKill(c))
          /\ WF_vars(Store(c)) /\ WF_vars(Aim(c)) /\ WF_vars(Signal(c))
@@ -447,7 +467,7 @@ TypeOK ==
     /\ starter \in [Commands -> Owners \cup {"none"}]
     /\ owner \in [Commands -> Owners \cup {"none"}]
     /\ told \in [Commands -> {"no", "own", "left"}]
-    /\ UNION {declared, looks, left, noted, late, woke, up, kept, asked, held,
+    /\ UNION {declared, looks, left, hook, noted, late, woke, up, kept, asked, held,
               aim, reused, cut, missed} \subseteq Commands
     /\ age \in [Commands -> 0..MaxAge] /\ named \in [Commands -> 0..MaxAge]
     /\ stop \in [Commands -> {"none", "forgotten"} \cup StopWay \cup StopAnswers]
@@ -480,6 +500,11 @@ OwnerIsTrue ==
         owner[c] # "none" =>
             owner[c] = starter[c] \/ (owner[c] = Session /\ told[c] # "no")
 
+\* A hook that is heard says who owns its command, however late it comes.
+HookIsTaken ==
+    [][\A c \in hook \ hook' :
+         tree' = "up" => owner'[c] = starter[c] \/ told[c] = "left"]_vars
+
 \* The session is woken only for a command past the short bound of a park.
 WakesOnlyLate == [][woke' \ woke \subseteq late]_vars
 
@@ -500,14 +525,17 @@ LateWakes ==
     \A c \in Commands :
         c \in late ~> (c \in woke \/ told[c] # "no" \/ c \notin late \/ Quiet(c))
 
-\* No command runs on with an owner that ended, or with none.
+\* No command runs on with an owner that ended, or with none: its hook names an
+\* owner that has not ended, or the session is told that it is its own.
 NoneOrphaned ==
     \A c \in Commands :
         (/\ proc[c] = "running"
          /\ \/ owner[c] = "none" \/ c \in left
             \/ owner[c] \in Subagents /\ sub[owner[c]] = "ended")
           ~> \/ proc[c] = "gone"
-             \/ /\ owner[c] = Session /\ told[c] # "no"
+             \/ owner[c] \in Subagents /\ sub[owner[c]] # "ended"
+             \/ /\ owner[c] = Session
+                /\ told[c] # "no" \/ starter[c] = Session
                 /\ c \in left => told[c] = "left"
 
 \* Every bound that passes is named, not only the first.
