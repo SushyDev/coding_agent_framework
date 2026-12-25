@@ -461,7 +461,8 @@ defmodule CodingAgentFramework.Screen do
           verb: String.t() | nil,
           elapsed_s: non_neg_integer | nil,
           tokens_down: non_neg_integer | nil,
-          tool: String.t() | nil
+          tool: String.t() | nil,
+          compacting: boolean
         }
 
   @doc ~S"""
@@ -471,11 +472,14 @@ defmodule CodingAgentFramework.Screen do
   `"exited"`). A turn that runs reads its spinner by the release's `activity` reading: `verb`,
   and from what its parentheses hold `elapsed_s` and `tokens_down`; and `tool`, a tool's line
   drawn as it runs in the block above the spinner. Each is nil when the screen does not draw it.
+  `compacting` is true while the spinner is a compaction's (F-884), whose words are the release's,
+  so a reader never compares `verb`. A retry line in the spinner's place reads false.
   Answers as `read/2` for a screen it cannot place.
 
       iex> rule = String.duplicate("─", 20)
       iex> CodingAgentFramework.Screen.activity("✳ Ionizing… (4s)\n#{rule}\n❯ \n#{rule}\n", "2.1.322")
-      {:ok, %{state: :working, why: nil, verb: "Ionizing", elapsed_s: 4, tokens_down: nil, tool: nil}}
+      {:ok, %{state: :working, why: nil, verb: "Ionizing", elapsed_s: 4, tokens_down: nil,
+        tool: nil, compacting: false}}
   """
   @spec activity(String.t(), String.t()) ::
           {:ok, activity}
@@ -487,7 +491,7 @@ defmodule CodingAgentFramework.Screen do
          {:ok, lines, _typed} <- lines(capture, reading) do
       {:ok,
        Map.merge(
-         %{verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil},
+         %{verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil, compacting: false},
          doing(screen, lines, reading)
        )}
     end
@@ -527,6 +531,7 @@ defmodule CodingAgentFramework.Screen do
 
         %{
           verb: verb,
+          compacting: verb == parts.compacting,
           elapsed_s:
             Enum.find_value(
               inside,

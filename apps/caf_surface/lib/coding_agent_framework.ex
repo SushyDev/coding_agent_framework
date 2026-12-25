@@ -1515,7 +1515,8 @@ defmodule CodingAgentFramework do
   @doc """
   Subscribes `subscriber` to what agent `agent`'s pane shows it doing, in the instance the
   config named `instance` (F-750, F-768): a `pane.activity` event at the first read after the
-  watch, then at each change, as `PaneWatch` says. For an app's open chat; it is lossy. The
+  watch, then at each change, as `PaneWatch` says. For an app's open chat; it is lossy. Its
+  `compacting` is the soonest sign of a compaction (F-884). The
   tree's `PaneWatch` reads the agent's row for the release its running session started with,
   so an agent unknown, ended or not running reads `state: :unreadable, why: "not_located"`.
 

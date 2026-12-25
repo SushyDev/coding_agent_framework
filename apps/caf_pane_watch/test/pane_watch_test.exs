@@ -79,6 +79,7 @@ defmodule CodingAgentFramework.PaneWatchTest do
                      working
 
     assert %{verb: "Ionizing", why: nil, elapsed_s: nil, tokens_down: nil, tool: nil} = working
+    assert working.compacting == false
     assert is_integer(working.at)
 
     escape(ctx, "alpha")

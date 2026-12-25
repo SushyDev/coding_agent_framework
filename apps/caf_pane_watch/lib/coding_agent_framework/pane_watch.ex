@@ -17,8 +17,10 @@ defmodule CodingAgentFramework.PaneWatch do
   sends it again. A subscriber that exits is dropped.
 
       %{event: "pane.activity", agent: "app-main", session: "6f1c…", state: :working,
-        why: nil, verb: "Ionizing", elapsed_s: 4, tokens_down: nil, tool: nil, at: 1_766_000_000_000}
+        why: nil, verb: "Ionizing", elapsed_s: 4, tokens_down: nil, tool: nil, compacting: false,
+        at: 1_766_000_000_000}
 
+  `compacting` is true while the pane draws a compaction's spinner (F-884).
   `state` is `:working`, `:idle` (`why` names what holds an idle agent, as `Screen.activity/2`
   does) or `:unreadable` (`why`: `"unrecognized"`, `"unknown_release"`, `"no_pane"`,
   `"not_located"`, `"capture"`, `"timeout"` or `"crashed"`). `at` is when the read ended, in ms of the OS
@@ -417,7 +419,8 @@ defmodule CodingAgentFramework.PaneWatch do
   defp unreadable(why), do: %{state: :unreadable, why: why, session: nil}
 
   defp event(agent, result) do
-    %{why: nil, verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil, session: nil}
+    %{why: nil, verb: nil, elapsed_s: nil, tokens_down: nil, tool: nil, compacting: false}
+    |> Map.put(:session, nil)
     |> Map.merge(result)
     |> Map.merge(%{event: "pane.activity", agent: agent, at: System.os_time(:millisecond)})
   end
