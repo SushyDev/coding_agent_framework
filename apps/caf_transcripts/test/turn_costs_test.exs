@@ -85,6 +85,113 @@ defmodule CodingAgentFramework.Transcripts.TurnCostsTest do
     assert_receive {:cue, %{topic: "turn_costs:test", ids: [^id]}}
   end
 
+  test "a session moved to another account keeps one row per turn, under the account it ran on",
+       ctx do
+    File.write!(
+      ctx.path,
+      prompt("u1", "go") <>
+        assistant("m1", call("t1", "Read"), 4) <>
+        result("t1", "abc") <> assistant("m2", call("t2", "Read"), 2)
+    )
+
+    read(ctx)
+    before = rows(ctx)
+    assert [%{message_id: "m1", account: "a"}, %{message_id: "m2", account: "a"}] = before
+
+    # The old process wrote m2's last line after the last read there, and then the move copied
+    # the file; the new process goes on in the copy.
+    [from, to] = for a <- ["a", "b"], do: Path.join(ctx.dir, a)
+    {:ok, source} = Transcripts.path(from, "/srv/app", "s1")
+    {:ok, copy} = Transcripts.path(to, "/srv/app", "s1")
+    File.mkdir_p!(Path.dirname(source))
+    File.write!(ctx.path, assistant("m2", call("t3", "Bash"), 9), [:append])
+    File.cp!(ctx.path, source)
+    :ok = Transcripts.Copy.copy(from, to, "/srv/app", "s1")
+    File.write!(copy, result("t3", "abcd") <> assistant("m3", text("Done."), 5), [:append])
+    {:ok, %{failed: []}} = Transcripts.read(ctx.t, [{"b", "s1", copy}])
+
+    assert [m1, m2, m3] = rows(ctx)
+    assert m1 == hd(before)
+    assert {m2.account, m2.output, m2.tools, m2.result_bytes} == {"a", 9, ["Read", "Bash"], 6}
+    assert {m3.account, m3.message_id} == {"b", "m3"}
+
+    # The file left behind is read later: nothing goes back.
+    read(ctx)
+
+    assert Enum.map(rows(ctx), &Map.delete(&1, :written_at)) ==
+             Enum.map([m1, m2, m3], &Map.delete(&1, :written_at))
+
+    {:ok, %{groups: groups}} = TurnCosts.read(ctx.db, group_by: [:account])
+
+    assert Map.new(groups, &{&1.key.account, {&1.turns, &1.output}}) == %{
+             "a" => {2, 13},
+             "b" => {1, 5}
+           }
+  end
+
+  @keyed_by_account Path.join(
+                      __DIR__,
+                      "../../caf_turn_costs/test/fixtures/keyed_by_account.sql"
+                    )
+
+  test "a file keyed by account is copied while the part works, and a failed step ends nothing",
+       ctx do
+    path = Path.join(ctx.dir, "old.db")
+    {:ok, db} = Store.open(path, File.read!(@keyed_by_account))
+
+    for {account, message} <- [{"a", "m0"}, {"a", "m1"}, {"b", "m0"}, {"b", "m1"}] do
+      Store.insert(db, "turn_costs",
+        host: "test",
+        account: account,
+        session_id: "s1",
+        message_id: message,
+        at: 1,
+        input: 1,
+        output: 2,
+        cache_read: 0,
+        cache_write: 0,
+        cause_kind: "operator",
+        tools: "[]",
+        partial: 0,
+        written_at: 1
+      )
+    end
+
+    # Every step fails while this stands: m0 is in the first one.
+    {:ok, db} = Table.open_writer(path)
+
+    Store.query(
+      db,
+      "CREATE TRIGGER held BEFORE INSERT ON turn_costs WHEN new.message_id = 'm0' " <>
+        "BEGIN SELECT RAISE(ABORT, 'held'); END",
+      []
+    )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, t} = Transcripts.start_link(Keyword.put(ctx.opts, :db, path))
+        File.write!(ctx.path, prompt("u1", "go") <> assistant("m1", text("Done."), 9))
+        {:ok, %{failed: []}} = Transcripts.read(t, [{"b", "s1", ctx.path}])
+
+        # The part answered with the copy not begun, and the turn it wrote kept its account.
+        assert {:ok, %{rows: [row], partial: true}} = TurnCosts.read(path, [])
+        assert {row.message_id, row.account, row.output} == {"m1", "a", 9}
+        send(self(), {:part, t})
+      end)
+
+    assert_received {:part, t}
+    assert log =~ "cannot copy the older turn costs"
+
+    Store.query(db, "DROP TRIGGER held", [])
+    send(t, :copy_turns)
+    assert_receive {:cue, cue} when cue == %{topic: "turn_costs:test"}
+
+    assert {:ok, %{rows: rows, partial: false}} = TurnCosts.read(path, [])
+
+    assert Enum.sort(for r <- rows, do: {r.message_id, r.account, r.output}) ==
+             [{"m0", "a", 2}, {"m1", "a", 9}]
+  end
+
   test "a restart reads on from the stored fold with no doubles", ctx do
     File.write!(ctx.path, prompt("u1", "go") <> assistant("m1", call("t1", "Read"), 2))
     read(ctx)

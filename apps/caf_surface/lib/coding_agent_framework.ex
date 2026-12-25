@@ -1155,7 +1155,7 @@ defmodule CodingAgentFramework do
   | `registry:<host>:<account>` | `ids`: Claude Code's session rows' ids (`Registry.Table`) |
   | `transcripts:<host>:<account>` | `ids`: the transcript rows' ids (`Transcripts.Table`) |
   | `usage:<host>:<account>` | `ids`: the usage rows' ids (`Usage.Table`) |
-  | `turn_costs:<host>` | `ids`: the turn cost rows' ids a transcript read wrote (`TurnCosts`) |
+  | `turn_costs:<host>` | `ids`: the turn cost rows' ids a transcript read wrote (`TurnCosts`); no `ids` once an older file's rows are copied |
   | `tmux:<host>:<server>` | `ids`: the tmux sampler's row ids, `[]` for a failed sample |
   | `intake:<host>:<account>` | `ids`: the hooks' rows' ids (`Intake.Table`) |
   | `intake:<host>:<account>:waiters` | `ids`: the session id whose waiter came or went |

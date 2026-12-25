@@ -1271,6 +1271,26 @@ riding row's when rows ride (F-638); a conversation entry's `message` is the las
 handed on, and its `messages` all of them (`conversation/3`, F-858). A `[quoted delivery
 <uuid>]`, as `Mailbox` writes a mark a row's own text holds, is no mark.
 
+**A turn is counted once, whatever account its session moves to** (F-892). A move copies the
+transcript, so the same messages are read again under the new account. A row's key is therefore
+`host, session_id, message_id`, and a tool call's `host, session_id, tool_use_id`. The row's
+`account` is the one that first stored it, where the turn ran. A reading under another account
+adds no row. It changes the usage, the model and the tools only when it read further into the
+message: more output, or as much output and more calls. It never changes the account, the cause or
+the partial mark. The session stays in the key: whether a forked session repeats message ids is
+not known.
+
+A file an earlier build made has such turns twice. `Transcripts` sets its old tables aside as it
+opens it, in one short transaction, makes empty ones and is started (`TurnCosts.Repair`). Then it
+copies the old rows, oldest first, one step of 1,000 rows a message to itself, between its other
+work. Each step stores how far it got, so a restart goes on there; a step that failed is logged
+and tried again after 5 s, and never ends the part. A write first brings over the old rows of its
+turns and calls that are not copied yet, in its own transaction, so the oldest row's account,
+cause and agent stay. The last steps drop the old tables, and a `turn_costs:<host>` cue with no
+`ids` says so. Until then `TurnCosts.read/2` answers `partial: true`. So a past day's total may go
+down once: the doubled turns leave the account the session moved to. Going back to an earlier
+build needs the file from before.
+
 ### Extensions
 
 An app brings its own powers (a knowledge base, connectors to issue trackers, pull requests and
@@ -8225,15 +8245,28 @@ an event or an ask comes first). Breaks: `Relay`, `Repeats`, `OnProgress`, `Repo
 `Cached`, `WaitCounts`, `FirstRead` (the notice stands on the pass's first read, though an event
 came since; F-877), `RetryCounts` and `RetryStays`.
 
-`TurnCost.tla` (F-487) models a turn's cost row:
- a transcript grows by lines, an API message's
-lines can be cut across two reads, the reader saves its fold and the rows of what it read in
-one transaction, it can crash between reads, a fold that read nothing starts from a cut near
-the file's end, and the file can be rewritten. `TurnCost_Safety` checks `NoDouble` (a message
-has at most one row), `NoRowLost` (every message a saved fold read has its row, with the last
-line's usage, through crashes and a rewrite), `FinishedOneRow`, `PartialMarked` and the action
-property `RowsKept`. Breaks: `RowsOutsideFold` (the rows are written after the fold, so a
-crash loses them) and `InsertNotUpsert` (a message cut across reads gets two rows).
+`TurnCost.tla` (F-487, F-892) models a turn's cost row: a transcript grows by lines, an API
+message's lines can be cut across two reads, the reader saves its fold and the rows of what it
+read in one transaction, it can crash between reads, a fold that read nothing starts from a cut
+near the file's end, the file can be rewritten, and the session can move to another account, whose
+copy is read under a fold of its own while the file left behind may still be read.
+`TurnCost_Safety` checks `NoDouble` (a message has at most one row), `NoRowLost` (every message a
+saved fold read has its row, with the usage of the furthest line read, through crashes, a rewrite
+and a move), `FinishedOneRow`, `PartialMarked` and the action properties `RowsKept` and
+`AccountKept`; the slow `TurnCost_MovesBack` moves the session back too. Breaks: `RowsOutsideFold`
+(the rows are written after the fold, so a crash loses them), `InsertNotUpsert` (a message cut
+across reads gets two rows), `AccountInKey` (a moved session's turns are stored again) and
+`LastReadWins` (the file left behind, read late, takes a message's usage back).
+
+`TurnCopy.tla` (F-892) models the copy of an older file's turns while the reader writes: the old
+table, set aside, with a turn once per account; steps that copy its next rows and store the place;
+writes of any turn between two steps, which first bring over its old rows; and a restart within a
+step. `TurnCopy_Safety` proves, over every such table of two turns and two accounts, `FirstAccount`
+(a turn is under the account that first stored it, during the copy too), `CauseKept` (the copy
+never puts an older cause back) and `AllCopied` (once the old table is gone every turn has its row,
+with its furthest usage). Breaks: `NoLookBack` (a write that does not look in the old table gives
+a turn not copied yet the account that writes it now) and `LeavesOld` (a write leaves the old rows
+it brought over, and the copy puts the older cause back).
 
 `RemotePlace.tla` (F-304) models where a run goes when its entry names two other hosts and then
 the workstation: the choice from what `Hosts` keeps, the placement's find, the one fallback on a

@@ -6,15 +6,17 @@ defmodule CodingAgentFramework.Tracker.Join do
 
   | Kind | Key |
   |---|---|
-  | `:transcripts`, `:events`, `:turn_costs` | `session/2`: the account and the session id |
-  | `:stream` | `stream/1`: the session id |
+  | `:transcripts`, `:events` | `session/2`: the account and the session id |
+  | `:stream`, `:turn_costs` | `stream/1`: the session id |
   | `:sessions` (session files) | `process/2`: the source's scope, the pid and its start time |
   | `:delegates` | the host and the agent's name |
   | `:agents` | all four, from its own columns |
 
   A row of any other kind, such as a lease, has no key and belongs to no agent. An agent row names
   one session, its newest, and one account, so the rows of an earlier session, or of the account
-  it moved from, are no longer its own. Total: a row of any shape has a list of keys.
+  it moved from, are no longer its own. Its turn costs are the exception: a turn stays under the
+  account it ran on, so they are found by the session alone (F-892). Total: a row of any
+  shape has a list of keys.
 
       iex> alias CodingAgentFramework.Tracker.Join
       iex> agent = %{host: "h", name: "fix", account: "work", session_id: "s1"}
@@ -44,7 +46,7 @@ defmodule CodingAgentFramework.Tracker.Join do
   defp own(kind, _scope, row) when kind in [:transcripts, :events],
     do: [session(row[:account], row[:session_id])]
 
-  defp own(:turn_costs, _scope, row), do: [session(row[:account], row[:session_id])]
+  defp own(:turn_costs, _scope, row), do: [stream(row[:session_id])]
 
   defp own(:stream, _scope, row), do: [stream(row[:session])]
   defp own(:sessions, scope, row), do: [process(scope, row)]
@@ -54,12 +56,12 @@ defmodule CodingAgentFramework.Tracker.Join do
   defp name(%{host: host, name: name}) when is_binary(name), do: {:name, host, name}
   defp name(_row), do: nil
 
-  @doc "The key of a session's transcript, events and turn costs, or nil with no session id."
+  @doc "The key of a session's transcript and events, or nil with no session id."
   @spec session(term, term) :: key | nil
   def session(account, id) when is_binary(id), do: {:session, account, id}
   def session(_account, _id), do: nil
 
-  @doc "The key of a headless session's stream, or nil with no session id."
+  @doc "The key of a headless session's stream and of a session's turn costs, or nil with no session id."
   @spec stream(term) :: key | nil
   def stream(id) when is_binary(id), do: {:stream, id}
   def stream(_id), do: nil

@@ -95,7 +95,9 @@ defmodule CodingAgentFramework.Transcripts do
   **Turn costs** (F-487): each read writes the cost rows of the turns it read
   (`CodingAgentFramework.TurnCosts`) in the transaction that saves the folds, so a restart
   neither loses nor doubles a turn (`model/tla/TurnCost.tla`), and cues
-  `turn_costs:<host>` with their ids.
+  `turn_costs:<host>` with their ids. A file whose turns an earlier build keyed by account is
+  copied to today's key a step at a time between the other work
+  (`CodingAgentFramework.TurnCosts.Repair`, F-892), and a cue with no `ids` says it is done.
   """
 
   use GenServer
@@ -106,6 +108,7 @@ defmodule CodingAgentFramework.Transcripts do
   alias CodingAgentFramework.{Programs, Reader, Shell}
   alias CodingAgentFramework.Transcripts.{AppPages, Fold, Shows, Table}
   alias CodingAgentFramework.TurnCosts.Fold, as: TurnFold
+  alias CodingAgentFramework.TurnCosts.Repair
 
   @timeout 10_000
   # The label of each reader's table of offsets (`offset/4`); not a registered name.
@@ -131,6 +134,10 @@ defmodule CodingAgentFramework.Transcripts do
   """
   # The most bytes of a seam: the last bytes before a place, which show the file is the same.
   @seam 64
+  # Between two steps of the turn costs' copy: another writer that waits for the file's lock
+  # tries every 5 ms (`Store`), so it gets in. After a step that failed, the rest.
+  @copy_pause 10
+  @copy_rest 5_000
   # A main file's first read: its size from the host's wc (`$3`), then from one byte before its
   # last `$4` bytes, so a line that starts at the bound is kept whole, to its end; the byte it
   # starts at is printed first. A file that grows between the two runs only gives more bytes.
@@ -892,7 +899,7 @@ defmodule CodingAgentFramework.Transcripts do
     %Programs{host: host} = programs = Keyword.fetch!(opts, :programs)
 
     with {:ok, paths} <- Programs.take(programs, [:sh, :tail, :head, :wc]),
-         {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
+         {:ok, db} <- Table.open_writer(Keyword.fetch!(opts, :db)) do
       folds = Table.folds(db, host.name)
       # Protected: only this process writes it, any process reads it. No heir, so it ends
       # with this process, and no caller trusts an offset a reader that died left behind.
@@ -923,6 +930,8 @@ defmodule CodingAgentFramework.Transcripts do
           live: Keyword.get(opts, :live),
           # Why the live function last failed, or nil: a change either way is logged once.
           live_failed: nil,
+          # Why the last step of the turn costs' copy failed, or nil; logged as `live_failed` is.
+          copy_failed: nil,
           # F-845: the last answered list, and the sessions that left it (or a read by name
           # found changed) not yet found unchanged by a whole read; each by key, to its path.
           # A start settles every known session, so its first pass reads each once.
@@ -934,6 +943,7 @@ defmodule CodingAgentFramework.Transcripts do
             )
         })
 
+      if Repair.left?(db), do: send(self(), :copy_turns)
       {:ok, Map.merge(state, Reader.loop(opts))}
     else
       {:refused, reason} -> {:stop, reason}
@@ -1015,6 +1025,39 @@ defmodule CodingAgentFramework.Transcripts do
   @impl true
   def handle_info(:tick, state),
     do: {:noreply, Reader.tick(__MODULE__, state, &read_now(&1, :known))}
+
+  # F-892: one step a message, so calls and passes run between two. A step that failed kept
+  # nothing, and never ends this process. A second message would only run a second chain: each
+  # step reads its place under the lock, and at worst the cue at the end is sent twice.
+  def handle_info(:copy_turns, state) do
+    case copy_step(state.db) do
+      {:ok, :more} ->
+        Process.send_after(self(), :copy_turns, @copy_pause)
+        {:noreply, %{state | copy_failed: nil}}
+
+      {:ok, :done} ->
+        # No ids: a reader of the newest rows reads them again.
+        state.notify.(%{topic: "turn_costs:#{state.host.name}"})
+        {:noreply, %{state | copy_failed: nil}}
+
+      {:failed, reason} ->
+        if state.copy_failed == nil,
+          do:
+            Logger.warning(
+              "caf: transcripts on #{state.host.name} cannot copy the older turn costs " <>
+                "(#{inspect(reason)}); it tries again every #{@copy_rest} ms"
+            )
+
+        Process.send_after(self(), :copy_turns, @copy_rest)
+        {:noreply, %{state | copy_failed: reason}}
+    end
+  end
+
+  defp copy_step(db) do
+    {:ok, Repair.step(db)}
+  catch
+    kind, reason -> {:failed, {kind, reason}}
+  end
 
   # A file's place in a newer read: the whole lines read, the bytes before them as a fold's
   # seam, whether a line too long to read is being passed over, the calls open, and Claude

@@ -59,9 +59,9 @@ defmodule CodingAgentFramework.TurnCostsTest do
     )
   end
 
-  defp write(db, session, rows, results \\ []) do
+  defp write(db, session, rows, results \\ [], account \\ "work") do
     Store.transaction(db, fn ->
-      TurnCosts.write(db, "h", "work", session, %{rows: rows, results: results})
+      TurnCosts.write(db, "h", account, session, %{rows: rows, results: results})
     end)
   end
 
@@ -100,6 +100,36 @@ defmodule CodingAgentFramework.TurnCostsTest do
                {"m2", "other"},
                {"m1", "b-app-main"}
              ]
+    end
+
+    test "another account's reading changes a row only when it read further", %{
+      db: db,
+      path: path
+    } do
+      agent(db, "app-main", nil, "app", "s1")
+      calls = [{"t1", "Read"}]
+      [id] = write(db, "s1", [row("m1", 100, usage: usage(5, 4), calls: calls)])
+
+      # Cut near the file's end: no cause, a partial mark, and no more of the message.
+      cut = [cause: "unknown", chain: nil, partial: true]
+      again = row("m1", 100, [usage: usage(5, 4), calls: calls] ++ cut)
+      assert [] = write(db, "s1", [again], [{"t1", 7}], "spare")
+
+      calls = calls ++ [{"t2", "Bash"}]
+      further = row("m1", 100, [usage: usage(5, 9), calls: calls] ++ cut)
+      assert [^id] = write(db, "s1", [further], [], "spare")
+
+      # The first account's file, read late, has less of it.
+      write(db, "s1", [row("m1", 100, usage: usage(5, 4), calls: [{"t1", "Read"}])])
+
+      {:ok, %{rows: [r]}} = TurnCosts.read(path, [])
+
+      assert {r.account, r.output, r.tools, r.result_bytes, r.agent} ==
+               {"work", 9, ["Read", "Bash"], 7, "app-main"}
+
+      assert {r.cause_kind, r.chain, r.partial} == {"operator", "u1", false}
+      {:ok, %{groups: groups}} = TurnCosts.read(path, group_by: [:account])
+      assert [%{key: %{account: "work"}, turns: 1, output: 9}] = groups
     end
 
     test "a result's bytes land on its call's row, nil until then", %{db: db, path: path} do

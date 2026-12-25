@@ -6,7 +6,11 @@ defmodule CodingAgentFramework.TurnCosts do
   with `write/5` inside the transaction that saves its fold, so a restart neither loses nor
   doubles a turn (`model/tla/TurnCost.tla`); `read/2` reads them.
 
-  A row of `turn_costs`, keyed by `host, account, session_id, message_id`:
+  A row of `turn_costs`, keyed by `host, session_id, message_id`. A session that moves to another
+  account has its transcript copied there, and its older turns are read again under it: they are
+  the same turns (F-892). `account` is the one the turn ran under, the first that stored it.
+  `CodingAgentFramework.TurnCosts.Repair` brings an older file, keyed by account too, to this,
+  while turns are written.
 
     * `at` (ms, the message's first line read), `model`, and the message's usage as its last
       line read gives it: `input`, `output`, `cache_read`, `cache_write`;
@@ -20,8 +24,8 @@ defmodule CodingAgentFramework.TurnCosts do
     * `partial`: true when a bounded first read read it, so turns before that read's cut are
       not counted.
 
-  A row of `turn_tools`, keyed by `host, account, session_id, tool_use_id`: its turn's
-  `message_id`, the tool's `name`, and `result_bytes`, the byte size of its result's `content`
+  A row of `turn_tools`, keyed by `host, session_id, tool_use_id`: its turn's `message_id`,
+  the tool's `name`, and `result_bytes`, the byte size of its result's `content`
   as JSON once its result is read, nil before.
 
   Tokens only: no price. A price table is the embedding app's.
@@ -41,6 +45,7 @@ defmodule CodingAgentFramework.TurnCosts do
   """
 
   alias CodingAgentFramework.Store
+  alias CodingAgentFramework.TurnCosts.Repair
 
   @schema """
   CREATE TABLE IF NOT EXISTS turn_costs (
@@ -50,18 +55,42 @@ defmodule CodingAgentFramework.TurnCosts do
     cache_write INTEGER NOT NULL, subagent TEXT, chain TEXT, cause_kind TEXT NOT NULL,
     cause_id TEXT, tools TEXT NOT NULL, agent TEXT, parent TEXT, project TEXT, branch TEXT,
     worktree TEXT, partial INTEGER NOT NULL, written_at INTEGER NOT NULL,
-    UNIQUE (host, account, session_id, message_id));
+    UNIQUE (host, session_id, message_id));
   CREATE INDEX IF NOT EXISTS turn_costs_at ON turn_costs (at, id);
   CREATE INDEX IF NOT EXISTS turn_costs_newest ON turn_costs (host, coalesce(at, 0), id);
   CREATE INDEX IF NOT EXISTS turn_costs_agent ON turn_costs (agent, at);
   CREATE INDEX IF NOT EXISTS turn_costs_project ON turn_costs (project, at);
   CREATE TABLE IF NOT EXISTS turn_tools (
-    host TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT NOT NULL,
-    message_id TEXT NOT NULL, tool_use_id TEXT NOT NULL, name TEXT NOT NULL,
-    result_bytes INTEGER,
-    PRIMARY KEY (host, account, session_id, tool_use_id));
-  CREATE INDEX IF NOT EXISTS turn_tools_turn ON turn_tools (host, account, session_id, message_id);
+    host TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+    tool_use_id TEXT NOT NULL, name TEXT NOT NULL, result_bytes INTEGER,
+    PRIMARY KEY (host, session_id, tool_use_id));
+  CREATE INDEX IF NOT EXISTS turn_tools_turn ON turn_tools (host, session_id, message_id);
   """
+
+  # How far a reading of a message got: its lines only add output and calls.
+  @old "(turn_costs.output, json_array_length(turn_costs.tools))"
+  @new "(excluded.output, json_array_length(excluded.tools))"
+  @own "excluded.account = turn_costs.account"
+
+  # `TurnCost.tla`'s Put. The usage is the furthest reading's, so a file a move left behind, read
+  # late, takes nothing back. Another account's reading changes nothing else: one cut near the
+  # file's end knows no cause, and its cut is not the row's.
+  @on_conflict "ON CONFLICT (host, session_id, message_id) DO UPDATE SET " <>
+                 Enum.map_join(
+                   ~w(model input output cache_read cache_write tools),
+                   ", ",
+                   &("#{&1} = CASE WHEN #{@new} >= #{@old} " <>
+                       "THEN excluded.#{&1} ELSE turn_costs.#{&1} END")
+                 ) <>
+                 ", " <>
+                 Enum.map_join(
+                   ~w(chain cause_kind cause_id),
+                   ", ",
+                   &"#{&1} = CASE WHEN #{@own} THEN excluded.#{&1} ELSE turn_costs.#{&1} END"
+                 ) <>
+                 ", partial = CASE WHEN #{@own} THEN max(turn_costs.partial, excluded.partial) " <>
+                 "ELSE turn_costs.partial END, written_at = excluded.written_at " <>
+                 "WHERE #{@own} OR #{@new} > #{@old}"
 
   @columns ~w(id host account session_id message_id at model input output cache_read
               cache_write subagent chain cause_kind cause_id tools agent parent project branch
@@ -75,13 +104,17 @@ defmodule CodingAgentFramework.TurnCosts do
   # The newest rows a `Tracker` source's read of every row answers.
   @shown 100
 
+  @doc false
+  def on_conflict, do: @on_conflict
+
   @doc "The SQL that creates both tables; `Transcripts`' table opens it with its own."
   @spec schema() :: String.t()
   def schema, do: @schema
 
   @doc """
   The topics of the cues the writer sends (`CodingAgentFramework.Cues`): `turn_costs:<host>`,
-  with the ids of the rows written.
+  with the ids of the rows written, or with no `ids` once an older file's rows are copied
+  (`CodingAgentFramework.TurnCosts.Repair`): any row may have changed.
   """
   @spec writes() :: [String.t()]
   def writes, do: ~w(turn_costs:*)
@@ -122,22 +155,30 @@ defmodule CodingAgentFramework.TurnCosts do
   @doc """
   Writes the rows and results `TurnCosts.Fold.take/1` gave for one session, inside the
   caller's open transaction: each row in place of any row with its message id, its usage the
-  newest, its attribution the first write's; each call's `turn_tools` row once; each result's
-  bytes on its call's row. A row's attribution is read from `agents` in the same transaction.
-  Answers the ids of the `turn_costs` rows written.
+  furthest reading's, its account and attribution the first write's; each call's `turn_tools`
+  row once; each result's bytes on its call's row. A row's attribution is read from `agents` in
+  the same transaction. A row stored under another account changes only when this reading got
+  further, and then only its usage, model and tools. While an older file is copied, the old rows
+  of these turns and calls are brought over first (`Repair.bring/5`). Answers the ids of the
+  `turn_costs` rows written.
   """
   @spec write(Store.db(), String.t(), String.t(), String.t(), %{rows: [map], results: list}) ::
           [integer]
   def write(db, host, account, session_id, %{rows: rows, results: results}) do
+    calls =
+      for(row <- rows, {call, _} <- row.calls, do: call) ++ for({call, _} <- results, do: call)
+
+    :ok = Repair.bring(db, host, session_id, Enum.map(rows, & &1.message_id), calls)
     who = attribution(db, host, account, session_id)
     now = System.os_time(:millisecond)
-    key = [host: host, account: account, session_id: session_id]
+    key = [host: host, session_id: session_id]
 
     ids =
-      for row <- rows do
+      Enum.flat_map(rows, fn row ->
         fields =
           key ++
             [
+              account: account,
               message_id: row.message_id,
               at: row.at,
               model: row.model,
@@ -159,19 +200,7 @@ defmodule CodingAgentFramework.TurnCosts do
               written_at: now
             ]
 
-        # The attribution stays the first write's; a cut message's later lines bring the rest.
-        set =
-          ~w(model input output cache_read cache_write chain cause_kind cause_id tools written_at)
-          |> Enum.map_join(", ", &"#{&1} = excluded.#{&1}")
-
-        [[id]] =
-          Store.insert(
-            db,
-            "turn_costs",
-            fields,
-            "ON CONFLICT (host, account, session_id, message_id) DO UPDATE SET #{set}, " <>
-              "partial = max(turn_costs.partial, excluded.partial) RETURNING id"
-          )
+        written = Store.insert(db, "turn_costs", fields, @on_conflict <> " RETURNING id")
 
         for {call, name} <- row.calls do
           Store.insert(
@@ -182,15 +211,15 @@ defmodule CodingAgentFramework.TurnCosts do
           )
         end
 
-        id
-      end
+        List.flatten(written)
+      end)
 
     for {call, bytes} <- results do
       Store.query(
         db,
-        "UPDATE turn_tools SET result_bytes = ?5 " <>
-          "WHERE host = ?1 AND account = ?2 AND session_id = ?3 AND tool_use_id = ?4",
-        [host, account, session_id, call, bytes]
+        "UPDATE turn_tools SET result_bytes = ?4 " <>
+          "WHERE host = ?1 AND session_id = ?2 AND tool_use_id = ?3",
+        [host, session_id, call, bytes]
       )
     end
 
@@ -244,8 +273,10 @@ defmodule CodingAgentFramework.TurnCosts do
   result_bytes, shared_turns}`, the most tokens first; `totals` the same sums over every turn
   the filters take. With no `group_by`, `rows:` in place of `groups:`: the rows themselves,
   newest first, each with its `result_bytes` and `message_kind`: for a `start` or `message`
-  cause, the delivered row's `kind` in `messages`, else nil, and a group key too. `partial` is true when a row the filters take was
-  read by a bounded first read: turns before its cut are not counted. `next` is an opaque
+  cause, the delivered row's `kind` in `messages`, else nil, and a group key too. `partial` is
+  true when turns may be missing: a row the filters take was read by a bounded first read, and
+  turns before its cut are not counted, or an older file's turns are still being copied
+  (`CodingAgentFramework.TurnCosts.Repair`). `next` is an opaque
   cursor for the next page, nil on the last.
 
   `{:refused, {:bad, key}}` for a key or value out of shape, or `{:refused, {:sqlite,
@@ -344,7 +375,10 @@ defmodule CodingAgentFramework.TurnCosts do
           do: rows(db, base, args, q),
           else: groups(db, base, args, q)
 
-      Map.merge(body, %{totals: totals, partial: totals.partial})
+      Map.merge(body, %{
+        totals: totals,
+        partial: totals.partial or "turn_costs_before" in tables
+      })
       |> Map.update!(:totals, &Map.delete(&1, :partial))
     else
       empty = Map.new(@sums ++ ~w(turns result_bytes shared_turns)a, &{&1, 0})
@@ -371,7 +405,7 @@ defmodule CodingAgentFramework.TurnCosts do
 
   defp same(x),
     do:
-      "#{x}.host = t.host AND #{x}.account = t.account AND #{x}.session_id = t.session_id " <>
+      "#{x}.host = t.host AND #{x}.session_id = t.session_id " <>
         "AND #{x}.message_id = t.message_id"
 
   defp where(q) do
@@ -490,9 +524,9 @@ defmodule CodingAgentFramework.TurnCosts do
     from =
       if tool?,
         do:
-          "FROM base b LEFT JOIN (SELECT host, account, session_id, message_id, name, " <>
-            "sum(result_bytes) AS rb FROM turn_tools GROUP BY 1, 2, 3, 4, 5) x " <>
-            "ON x.host = b.host AND x.account = b.account AND x.session_id = b.session_id " <>
+          "FROM base b LEFT JOIN (SELECT host, session_id, message_id, name, " <>
+            "sum(result_bytes) AS rb FROM turn_tools GROUP BY 1, 2, 3, 4) x " <>
+            "ON x.host = b.host AND x.session_id = b.session_id " <>
             "AND x.message_id = b.message_id",
         else: "FROM base b"
 
