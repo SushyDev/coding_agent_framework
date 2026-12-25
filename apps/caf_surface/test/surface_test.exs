@@ -1305,6 +1305,21 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, %{form: :prefixed}} =
              CodingAgentFramework.Records.lookup(parts.records, "CAT-FEAT-1")
 
+    # A plan (F-883): the endpoint says who calls, and the refusal names the step, as JSON.
+    edit = %{"act" => "edit", "key" => "FEAT-1", "title" => "Night mode", "reason" => "its name"}
+    plan = %{"act" => "plan", "key" => "p", "project" => "app", "seen" => 1, "steps" => [edit]}
+    twice = %{plan | "steps" => [edit, Map.put(edit, "by", "operator")]}
+
+    refused = MCP.call(parts.mcp, "app-main", "records", twice)
+    assert MCP.json(refused) == %{"refused" => ["step", 1, ["bad", "by"]]}
+    claimed = Map.merge(plan, %{"by" => "operator", "role" => "operator"})
+
+    assert {:ok, "applied; facts: 1; seen: 2"} =
+             MCP.call(parts.mcp, "app-main", "records", claimed)
+
+    assert {:ok, %{facts: [%{fact: "edited", by: "app-main"}]}} =
+             CodingAgentFramework.Records.changes(parts.records, "app", since: 1)
+
     # A records repo the config declares (F-492): its own part, reached through the verb by a
     # main of its project.
     say = %{"act" => "repo", "repo" => "kb", "op" => "say", "args" => %{"words" => ["a", "hi"]}}

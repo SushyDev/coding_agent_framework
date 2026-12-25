@@ -7054,19 +7054,31 @@ verb `records(act:, …)`:
 | `create` | a record of a kind, with a title and, for an article or a proof, a body; for a feature, `asked: true` marks the session's newest unmarked typed input |
 | `get` | one record by key, prefixed key or alias, with its links |
 | `list` | records by kind, status, project, or link (`linked: {key, type, direction}`) |
-| `link`, `unlink` | a typed link, by keys |
+| `link`, `unlink` | a typed link, by keys; a `contains` link `before` a member or `last` |
 | `move` | a feature's status by hand, with a reason; refused off the table, naming the moves it allows |
 | `search` | keys and titles whose title or body match |
 | `mark` | the caller's newest open request as filed: to a feature (`key`), or `none` with a reason (F-430b) |
+| `edit` | a record's title, body or both (F-883) |
+| `place` | a `member` of a `container` `before` another, or `last` (F-883) |
+| `changes` | a project's facts past `after`, a line each, at most 50 a page (F-883) |
+| `plan` | several steps, all or none, each with its act's fields and a reason (F-883) |
 
 The app reads the same functions through `Records`, and alone deletes and imports; a delete is
 the operator's, and any other caller is refused `:operator_only` (F-883).
+
+**The verb's caller** is who the endpoint says, so an agent's `place` or `plan` is never the
+operator's: a `by` or a `role` in a call is read by nothing, and in a plan's step it is refused.
+A refusal of the part goes to the agent as it is. A plan's names the step, `{:step, i, reason}`.
+`changes` and `plan` always name a project, `""` for the records with none and `"*"` for all; one
+left out is refused. A page of `changes` ends with `after: <id>`, and `, more` when there is a
+next one. That id is the next call's `after`, and a plan's `seen`.
 
 **Token-light answers.** An agent's context is the scarce thing, so the verb answers no more
 than the call needs: a record as `[[KEY]] title (status)`; a list and a search as such lines, at
 most 50, with a count and a cursor for the rest; a `get` as the record's line, its links as
 lines of their own grouped by type, broken ones marked, and its body only with `body: true`; a
-search's match as one line of the body. No answer carries a linked record's body, a history, or
+search's match as one line of the body. A `list` and a `search` end with `seen: <id>`,
+and a `get` has it as its last line before the body, only with `seen: true`. No answer carries a linked record's body, a history, or
 a field the call did not ask for, and a refusal is one line with its reason. The extension's
 skill teaches the verb; its context at a brief is a short pointer per record, never the record
 ("Extensions").
