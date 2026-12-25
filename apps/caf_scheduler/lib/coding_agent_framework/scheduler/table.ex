@@ -102,11 +102,12 @@ defmodule CodingAgentFramework.Scheduler.Table do
     "in_reserve INTEGER"
   ]
   # A request asked again is looked up by the place it took (F-452), and a new request under a
-  # place key by the place its unit kept (F-607).
+  # place key by the place its unit kept (F-607). A key's times are read at each serve (F-904).
   @then """
   CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;
   CREATE INDEX IF NOT EXISTS leases_place ON leases (module, class, place) WHERE place IS NOT NULL;
   CREATE INDEX IF NOT EXISTS leases_module ON leases (module, decided_at);
+  CREATE INDEX IF NOT EXISTS leases_key ON leases (key, id) WHERE key IS NOT NULL;
   """
   @needs [:os, :host, :whole, :cores, :mem_per_core, :has]
 
@@ -201,6 +202,32 @@ defmodule CodingAgentFramework.Scheduler.Table do
         "(released_at IS NULL OR released_by = 'monitor') ORDER BY id DESC LIMIT ?2"
 
     db |> Store.select("leases", @columns, where, [key, n]) |> Enum.map(&load/1)
+  end
+
+  @doc """
+  How long the runs of history `key` took on `host`, the `Scheduler`'s own, in ms, newest
+  first, at most `n` (F-904): its local leases and the pool's there, estimated or not, that were
+  released by their holder's end as the monitor read it. A row does not say how its run ended,
+  so a canceled run's time is among them.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "own.db")
+      iex> alias CodingAgentFramework.Scheduler.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> req = %{id: "r1", class: :heavy, module: "m", units: %{}, asked_at: 0, key: "suite"}
+      iex> {:ok, lease} = Table.grant(db, req, %{}, %{}, 5)
+      iex> Table.own_times(db, "suite", "ws", 20)
+      []
+      iex> Table.release(db, lease.id, "monitor", 605)
+      iex> Table.own_times(db, "suite", "ws", 20)
+      [600]
+  """
+  @spec own_times(db, String.t(), String.t(), pos_integer) :: [non_neg_integer]
+  def own_times(db, key, host, n) do
+    sql =
+      "SELECT released_at - decided_at FROM leases WHERE key = ?1 AND outcome = 'granted' AND " <>
+        "released_by = 'monitor' AND (host IS NULL OR host = ?2) ORDER BY id DESC LIMIT ?3"
+
+    for [ms] <- Store.query(db, sql, [key, host, n]), do: max(ms, 0)
   end
 
   @doc """

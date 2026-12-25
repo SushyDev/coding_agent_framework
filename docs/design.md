@@ -3128,7 +3128,8 @@ any reply does (new-4).
     median of its key's times there that it has not outlasted, and from the requests ahead. The
     free host's reason is then `{:slower, faster_host, until_ms}`. It is held back at most the
     difference of its two times, from the first pass that held it back, and it holds up no
-    other request. **Pressure is per host**: a pool grant is vetoed by
+    other request. The workstation is passed over so too, never waited for: its times are the
+    `Scheduler`'s own leases of the key there, which the ranking reads as well. **Pressure is per host**: a pool grant is vetoed by
     its host's beat (its PSI or memory level, or a revision behind), never by the
     workstation's pressure, which the pressure check reads only for requests on the workstation, as
     before. A lease on a pool host whose beat expired is marked `lost_at` and keeps its room: its

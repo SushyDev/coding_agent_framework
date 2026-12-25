@@ -124,13 +124,34 @@ defmodule CodingAgentFramework.WorkstationPoolTest do
     assert {:ok, %{host: "host_b", holder: {"work", "job-w1"}}} = Scheduler.request(s, pool("w1"))
   end
 
-  test "a full workstation is not waited for, though the history has a faster time on it", ctx do
+  # The workstation's own time of key "suite": one local run of it, `ms` long.
+  defp own_time(ctx, s, ms) do
+    assert {:ok, _} = Scheduler.request(s, Map.put(local("past", :heavy), :key, "suite"))
+    Agent.update(ctx.world, &%{&1 | now: &1.now + ms})
+    ended(ctx, s, "past")
     beat(ctx)
-    rows = [%{host: "ws", duration: 1_000}, %{host: "host_b", duration: 50_000}]
-    s = start(put_in(ctx.opts[:pool][:history], fn "suite" -> rows end))
+  end
+
+  defp history(ctx, rows), do: put_in(ctx.opts[:pool][:history], fn "suite" -> rows end)
+
+  test "a full workstation is not waited for, though its own time is the faster one", ctx do
+    s = start(history(ctx, [%{host: "host_b", duration: 50_000}]))
+    own_time(ctx, s, 1_000)
 
     assert {:ok, %{host: nil}} = Scheduler.request(s, local("l1", :heavy))
     assert {:ok, %{host: "host_b"}} = Scheduler.request(s, %{pool("w1") | key: "suite"})
+  end
+
+  test "the ranking reads the workstation's own time, not one scaled by its cores", ctx do
+    s = start(history(ctx, [%{host: "host_b", duration: 2_000}]))
+    beat(ctx)
+
+    # With no time of its own, its 8 cores against host_b's 4 make it twice as fast.
+    assert {:ok, %{host: "ws"}} = Scheduler.request(s, %{pool("w1") | key: "suite"})
+    ended(ctx, s, "w1")
+
+    own_time(ctx, s, 24_000)
+    assert {:ok, %{host: "host_b"}} = Scheduler.request(s, %{pool("w2") | key: "suite"})
   end
 
   test "WsRoomHolds: a local heavy lease and a pool grant never pass the workstation's room",

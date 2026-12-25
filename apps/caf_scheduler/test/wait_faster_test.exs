@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.WaitFasterTest do
       "host_c" => [24 * @min, 24 * @min, 47 * @min]
     }
 
-    world = %{now: @t0, ended: MapSet.new(), vetoes: %{}, history: history, unread: 0}
+    world = %{now: @t0, ended: MapSet.new(), vetoes: %{}, history: history, reads: 0}
     {:ok, world} = Agent.start_link(fn -> world end)
     state = fn key -> if key in Agent.get(world, & &1.ended), do: :ended, else: :live end
 
@@ -30,7 +30,7 @@ defmodule CodingAgentFramework.WaitFasterTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"slot" => 1},
-      holders: %{"work" => state},
+      holders: %{"work" => state, "run" => state},
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: [
         hosts: ["host_a", "host_b", "host_c"],
@@ -63,9 +63,7 @@ defmodule CodingAgentFramework.WaitFasterTest do
     end
   end
 
-  # The next `unread` reads find no rows yet, as before a job's end wrote them.
-  defp read(%{unread: 0} = w), do: {rows(w), w}
-  defp read(w), do: {[], %{w | unread: w.unread - 1}}
+  defp read(w), do: {rows(w), %{w | reads: w.reads + 1}}
 
   defp rows(w), do: for({host, ds} <- w.history, d <- ds, do: %{host: host, duration: d})
 
@@ -79,7 +77,8 @@ defmodule CodingAgentFramework.WaitFasterTest do
         holder: {"work", id},
         where: :pool,
         needs: %{},
-        key: "suite"
+        key: "suite",
+        local: {"run", id}
       },
       more
     )
@@ -238,49 +237,91 @@ defmodule CodingAgentFramework.WaitFasterTest do
     assert_receive {:lease, "r2", {:ok, %{host: "host_c"}}}, scaled(5_000)
   end
 
-  test "a timer decides again when the history came between the pass and the grant", ctx do
-    set(ctx, vetoes: veto(["host_b"]))
-    history(ctx, %{"host_a" => [50], "host_c" => [@min]})
+  test "a serve reads a key's history once, however many of its runs wait", ctx do
     s = start(ctx.opts)
-    assert {:ok, _} = Scheduler.request(s, run("r1"))
-
-    # The pass reads no history and picks host_c. The grant reads it, and gives none.
-    set(ctx, unread: 1)
-    assert {:queued, _} = Scheduler.request(s, run("r2"))
-    set(ctx, now: @t0 + 50)
-    assert_receive {:lease, "r2", {:ok, %{host: "host_c"}}}, scaled(5_000)
+    for id <- ["r1", "r2"], do: assert({:ok, _} = Scheduler.request(s, run(id)))
+    for id <- ["r3", "r4", "r5"], do: assert({:queued, _} = Scheduler.request(s, run(id)))
+    set(ctx, reads: 0)
+    cue(s)
+    # The answer comes after the cue's serve.
+    assert [_ | _] = Scheduler.leases(s)
+    assert Agent.get(ctx.world, & &1.reads) == 1
   end
 
-  test "a landing's part queued behind full hosts still waits when the slow one frees", ctx do
-    # A real case. host_a's median is 2 minutes, and one past run took 5.
-    history(ctx, %{"host_a" => [2 * @min, 2 * @min, 5 * @min]})
-    s = start(put_in(ctx.opts, [:pool, :runs, "host_c"], 1))
-    on = &run(&1, %{class: :landing, needs: %{host: &2}})
+  describe "the workstation as the slow host, its times from the Scheduler's own leases" do
+    setup ctx do
+      workstation = %{os: "linux", cores: 8, mem: 64 * @gb, has: [], units: %{"slot" => 1}}
+      pool = Keyword.merge(ctx.opts[:pool], hosts: ["host_a", "host_b"], workstation: workstation)
+      Agent.update(ctx.world, &%{&1 | history: Map.delete(&1.history, "host_c")})
+      s = start(Keyword.put(ctx.opts, :pool, pool))
 
-    for {id, host} <- [{"a", "host_a"}, {"b", "host_b"}, {"c", "host_c"}],
-        do: assert({:ok, %{host: ^host}} = Scheduler.request(s, on.(id, host)))
+      # Its past runs of the key, run here with no pool: 24, 24 and 47 minutes.
+      for {id, minutes} <- [{"p1", 24}, {"p2", 24}, {"p3", 47}] do
+        assert {:ok, _} = Scheduler.request(s, here(id, "suite"))
+        Agent.update(ctx.world, &%{&1 | now: &1.now + minutes * @min})
+        ended(ctx, s, id)
+        assert %{released_by: "monitor"} = List.last(Scheduler.leases(s))
+      end
 
-    assert {:queued, _} = Scheduler.request(s, on.("other", "host_a"))
-    assert {:queued, %{members: members}} = Scheduler.request(s, run("part", %{class: :landing}))
-    assert {"host_c", :full} in members
+      %{s: s, now: Agent.get(ctx.world, & &1.now)}
+    end
 
-    # 7.5 minutes after the ask host_c frees, 1 min 46 s after host_a took the other part.
-    free = @t0 + 450_000
-    set(ctx, now: free - 106_000)
-    ended(ctx, s, "a")
-    assert_receive {:lease, "other", {:ok, %{host: "host_a"}}}, scaled(5_000)
-    set(ctx, now: free)
-    ended(ctx, s, "c")
-    due = free + 14_000
-    assert %{"part" => %{"host_c" => {:slower, "host_a", ^due}}} = whys(s)
+    test "of three equal runs asked at once, the third waits for a fast host", ctx do
+      assert {:ok, %{host: "host_a"}} = Scheduler.request(ctx.s, run("r1"))
+      assert {:ok, %{host: "host_b"}} = Scheduler.request(ctx.s, run("r2"))
+      due = ctx.now + 2 * @min
+      assert {:queued, %{members: members}} = Scheduler.request(ctx.s, run("r3"))
+      assert {"ws", {:slower, "host_a", ^due}} = List.keyfind(members, "ws", 0)
 
-    # The other part outlasts the median: it is expected at 5 minutes, and ends before.
-    set(ctx, now: free + 2 * @min)
-    cue(s)
-    due = free - 106_000 + 5 * @min
-    assert %{"part" => %{"host_c" => {:slower, "host_a", ^due}}} = whys(s)
-    set(ctx, now: free + 3 * @min)
-    ended(ctx, s, "other")
-    assert_receive {:lease, "part", {:ok, %{host: "host_a"}}}, scaled(5_000)
+      ended(ctx, ctx.s, "r1")
+      assert_receive {:lease, "r3", {:ok, %{host: "host_a"}}}, scaled(5_000)
+    end
+
+    test "with the fast hosts vetoed it runs on the workstation at once", ctx do
+      set(ctx, vetoes: veto(["host_a", "host_b"]))
+      assert {:ok, %{host: "ws"}} = Scheduler.request(ctx.s, run("r1"))
+    end
+
+    test "a landing's part queued behind full hosts still waits when it frees", ctx do
+      # A real case. host_a's median is 2 minutes, and one past run took 5.
+      history(ctx, %{"host_a" => [2 * @min, 2 * @min, 5 * @min]})
+      %{s: s, now: now} = ctx
+      on = &run(&1, %{class: :landing, needs: %{host: &2}})
+
+      for {id, host} <- [{"a", "host_a"}, {"b", "host_b"}],
+          do: assert({:ok, %{host: ^host}} = Scheduler.request(s, on.(id, host)))
+
+      assert {:ok, _} = Scheduler.request(s, here("c", nil))
+      assert {:queued, _} = Scheduler.request(s, on.("other", "host_a"))
+
+      assert {:queued, %{members: members}} =
+               Scheduler.request(s, run("part", %{class: :landing}))
+
+      assert {"ws", :full} in members
+
+      # 7.5 minutes after the ask it frees, 1 min 46 s after host_a took the other part.
+      free = now + 450_000
+      set(ctx, now: free - 106_000)
+      ended(ctx, s, "a")
+      assert_receive {:lease, "other", {:ok, %{host: "host_a"}}}, scaled(5_000)
+      set(ctx, now: free)
+      ended(ctx, s, "c")
+      due = free + 14_000
+      assert %{"part" => %{"ws" => {:slower, "host_a", ^due}}} = whys(s)
+
+      # The other part outlasts the median: it is expected at 5 minutes, and ends before.
+      set(ctx, now: free + 2 * @min)
+      cue(s)
+      due = free - 106_000 + 5 * @min
+      assert %{"part" => %{"ws" => {:slower, "host_a", ^due}}} = whys(s)
+      set(ctx, now: free + 3 * @min)
+      ended(ctx, s, "other")
+      assert_receive {:lease, "part", {:ok, %{host: "host_a"}}}, scaled(5_000)
+    end
+  end
+
+  # A run on this host asked with no pool, as a local run's wrapper asks.
+  defp here(id, key) do
+    %{id: id, class: :heavy, module: "m", units: %{"slot" => 1}, holder: {"work", id}, key: key}
   end
 end
