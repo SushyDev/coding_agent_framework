@@ -27,7 +27,7 @@
 (*                                                                         *)
 (* Models CodingAgentFramework.Link.Carrier and .Link.Dial (the dials),    *)
 (* .Link.Listener (the node's socket) and .Link.Heard (the state unheard). *)
-(* The dropped lines are CodingAgentFramework.Link.Side's.                 *)
+(* The dropped lines and rule 5 are CodingAgentFramework.Link.Side's.      *)
 (*                                                                         *)
 (* What it abstracts. One host. The node's facts stand for all rows; how   *)
 (* rows are stored, sent again and settled is Link.tla's, and here the     *)

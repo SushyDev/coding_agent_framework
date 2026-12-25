@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.LinkCarrierTest do
   import CodingAgentFramework.LinkPair
 
   alias CodingAgentFramework.{Host, Link, TestHost, TestSshd}
-  alias CodingAgentFramework.Link.{Carrier, Listener}
+  alias CodingAgentFramework.Link.{Carrier, Heard, Listener}
 
   # Longer than what the pipes and the sockets between the two sides hold at once.
   defp text, do: String.duplicate("é", 400_000)
@@ -253,6 +253,44 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     :yes = :global.register_name(key, pair.link)
     again(carrier)
     assert_receive {:carrier, {:hello, 3}}
+  end
+
+  test "HungIsShown: a node that hangs behind a live ssh is cut, and its orders come once", c do
+    me = self()
+    timer = &send(me, {:heard_timer, &1, &2})
+    heard = start_supervised!({Heard, host: "mac", timer: timer})
+    assert_receive {:heard_timer, _, _}
+
+    notify = fn event ->
+      Heard.event(heard, event)
+      send(me, {:link, event})
+    end
+
+    bound = TestHost.scaled(1_000)
+    opts = Keyword.merge(c.pair.opts.link, ask: bound, answer: bound, notify: notify)
+    pair = put_in(c.pair, [:opts, :link], opts) |> restart(:link)
+    mode(c, :join)
+    listen(c)
+    carrier = carry_with(c, link: pair.link)
+    assert_receive {:link, {:state, :up}}
+
+    :ok = :sys.suspend(pair.node)
+    {:ok, [1, 2]} = Link.write(pair.link, [row("start"), row("msg")])
+    assert_receive {:link, {:cut, :no_answer}}, TestHost.scaled(10_000)
+    assert_receive {:carrier, {:cut, 1, :no_answer, 500}}
+    assert %{waiting: %{rows: 2}} = status(pair, :link)
+    assert_receive {:heard_timer, unheard, 15_000}
+    send(heard, unheard)
+    assert {:ok, %{state: :unheard}} = Heard.read(heard)
+
+    :ok = :sys.resume(pair.node)
+    again(carrier)
+    assert_receive {:link, {:state, :up}}
+    assert_receive {:node, {:took, 1}}
+    assert_receive {:node, {:took, 2}}
+    assert {:ok, [%{n: 1}, %{n: 2}]} = Link.Node.orders(pair.node, 0)
+    refute_received {:node, {:took, _}}
+    assert {:ok, %{state: :heard}} = Heard.read(heard)
   end
 
   # Each crash comes while the process holds the marked text, in its state and in its last message.

@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.Link.Wire do
   - `{:hello, map}`: who speaks. Its `"v"` is `version/0` and its `"commit"` the app's build.
   - `{:row, n, map}`: the sender's row number `n`, an order down or a fact up.
   - `{:got, n}`: every row up to `n` is on the reader's disk.
+  - `:ask`: the instance heard nothing for a while. `:here`: the node's answer.
 
       iex> alias CodingAgentFramework.Link.Wire
       iex> Wire.encode({:got, 7})
@@ -21,9 +22,13 @@ defmodule CodingAgentFramework.Link.Wire do
   # holding up every other on the link.
   @longest 1_048_576
 
-  @type message :: {:hello, map} | {:row, pos_integer, map} | {:got, non_neg_integer}
+  @type message ::
+          {:hello, map} | {:row, pos_integer, map} | {:got, non_neg_integer} | :ask | :here
 
-  @doc "The protocol's version. Two sides with different ones exchange nothing but their hellos."
+  @doc """
+  The protocol's version. Two sides with different ones exchange nothing but their hellos. A side
+  cuts at a line it does not know, so a new kind of line needs a new version.
+  """
   @spec version() :: pos_integer
   def version, do: @version
 
@@ -64,6 +69,8 @@ defmodule CodingAgentFramework.Link.Wire do
   def encode({:hello, hello}), do: JSON.encode!(%{hello: hello})
   def encode({:row, n, row}), do: JSON.encode!(%{n: n, row: row})
   def encode({:got, n}), do: JSON.encode!(%{got: n})
+  def encode(:ask), do: ~s({"ask":true})
+  def encode(:here), do: ~s({"here":true})
 
   @doc """
   What a crash report may say of a process that holds lines: its `format_status/1`. A line may hold
@@ -122,6 +129,12 @@ defmodule CodingAgentFramework.Link.Wire do
 
       {:ok, %{"got" => n}} when is_integer(n) and n >= 0 ->
         {:ok, {:got, n}}
+
+      {:ok, %{"ask" => true}} ->
+        {:ok, :ask}
+
+      {:ok, %{"here" => true}} ->
+        {:ok, :here}
 
       _ ->
         {:refused, :bad_line}

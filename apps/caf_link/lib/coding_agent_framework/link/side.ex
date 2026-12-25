@@ -30,6 +30,12 @@ defmodule CodingAgentFramework.Link.Side do
   A store that stays busy cuts the link with `:store_busy`, and nothing is lost: the rows are
   sent again after the next hello. `write` answers it as a refusal.
 
+  **A node that hangs** (`model/tla/Carrier.tla`, rule 5). A carrier may live on while the node behind
+  it does nothing. So once no line came for `ask:` ms the instance's side sends `:ask`, and the
+  node answers `:here` in every state, before it reads its store. With no line at all for `answer:`
+  ms after the question, the link is cut with `:no_answer`. It asks after a hello of its own version
+  only. The node's side asks nothing: a dead carrier there goes when the next one comes.
+
   **Bounds**: a line is at most `Wire.longest/0`, at most 32 rows are out before the other side
   said it has them, and each row is taken in a transaction of its own. So a long backlog holds the
   store's write lock for one row at a time.
@@ -122,7 +128,9 @@ defmodule CodingAgentFramework.Link.Side do
     case role.open(opts) do
       {:ok, side} ->
         notify = Keyword.get(opts, :notify, fn _ -> :ok end)
-        {:ok, down(%{role: role, side: side, notify: notify})}
+        # Only `Link` gives the two bounds.
+        quiet = %{ask: opts[:ask], answer: opts[:answer], timer: nil}
+        {:ok, down(Map.merge(quiet, %{role: role, side: side, notify: notify}))}
 
       {:refused, reason} ->
         {:stop, reason}
@@ -175,19 +183,46 @@ defmodule CodingAgentFramework.Link.Side do
 
   defp info({:link_in, carrier, line}, %{carrier: carrier} = s) when carrier != nil do
     case Wire.decode(line) do
-      {:ok, message} -> {:noreply, or_cut(s, &read(&1, message)), {:continue, :send}}
+      {:ok, message} -> {:noreply, s |> or_cut(&read(&1, message)) |> word(), {:continue, :send}}
       {:refused, reason} -> {:noreply, cut(s, reason)}
     end
   end
 
+  # Carrier.tla's AskNode and GiveUp. Any other timer is of a time before the last line, or before
+  # the last cut, and says nothing.
+  defp info({:timeout, timer, :ask}, %{timer: timer} = s),
+    do: {:noreply, s |> say(:ask) |> wait(:answer)}
+
+  defp info({:timeout, timer, :answer}, %{timer: timer} = s),
+    do: {:noreply, cut(s, :no_answer)}
+
   defp info({:DOWN, mon, :process, _, reason}, %{mon: mon} = s),
     do: {:noreply, cut(s, {:carrier, reason})}
 
-  # A line of a carrier that was let go.
+  # A line of a carrier that was let go, or an old timer.
   defp info(_, s), do: {:noreply, s}
 
   @impl true
   def format_status(status), do: Wire.hide(status)
+
+  # Any line is a word of the node, and its silence counts from here.
+  defp word(%{ask: nil} = s), do: s
+  defp word(%{state: {:old, _, _}} = s), do: still(s)
+  defp word(%{state: state} = s) when state in [:down, :greeting], do: still(s)
+  defp word(s), do: wait(s, :ask)
+
+  defp wait(s, step) do
+    s = still(s)
+    %{s | timer: :erlang.start_timer(Map.fetch!(s, step), self(), step)}
+  end
+
+  defp still(s) do
+    if s.timer, do: :erlang.cancel_timer(s.timer)
+    %{s | timer: nil}
+  end
+
+  # First, and in every state: it says that this process lives, whatever its store does.
+  defp read(s, :ask), do: say(s, :here)
 
   defp read(s, {:hello, %{"v" => v, "commit" => commit} = hello}) do
     greeted =
@@ -269,6 +304,6 @@ defmodule CodingAgentFramework.Link.Side do
     Process.demonitor(s.mon, [:flush])
     send(s.carrier, {:link_close, self(), reason})
     s.notify.({:cut, reason})
-    down(s)
+    s |> still() |> down()
   end
 end

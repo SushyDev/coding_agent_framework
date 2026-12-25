@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.Link do
   `CodingAgentFramework.Link.Side` says what a carrier is, the states and the events.
 
   Options: `host:`, its name; `path:`, the instance's store file; `commit:`, the app's build;
-  `notify:`; and two functions that run inside this process's transaction, on its connection:
+  `notify:`; `ask:` and `answer:`, 10 s and 30 s in ms, the bounds of the question to a node that
+  says nothing (`Link.Side`, "A node that hangs"); and two functions that run inside this process's transaction, on its connection:
 
   - `apply:`, `fun.(db, fact)`, writes what a fact changes. The cursor over the facts moves in the
     same commit (rule 4). `fact` is `%{n, agent, kind, fence, body, order}`, `order` the row of the
@@ -53,9 +54,12 @@ defmodule CodingAgentFramework.Link do
   @node [:node, :era, :written, :acked, :applied]
   @order [:n, :agent, :kind, :fence, :body, :at, :outcome]
 
+  # `answer` is longer than the node may take over two lines: each may wait 2 s for its store.
+  @quiet [ask: 10_000, answer: 30_000]
+
   @doc "Starts the instance's side for one host."
   @spec start_link(keyword) :: GenServer.on_start()
-  def start_link(opts), do: Side.start_link(__MODULE__, opts)
+  def start_link(opts), do: Side.start_link(__MODULE__, Keyword.merge(@quiet, opts))
 
   @doc "Gives it a carrier, in place of the one it has."
   @spec connect(GenServer.server(), pid) :: :ok | {:refused, term} | {:unknown, term}
