@@ -22,11 +22,20 @@
 (*             come only after it, so a marked tree holds no one's work    *)
 (*   Gone      past the bound the git's group gets TERM, then KILL, and    *)
 (*             the start waits, for a bounded time, until it is gone       *)
-(*   TakeTree  `git worktree remove --force --force`, which refuses a      *)
-(*             directory without the tree's own .git file; or `rmdir`, of  *)
-(*             a directory git has no record of. Never `rm -r`             *)
+(*   TakeTree  an empty directory goes by `rmdir`. One with the tree's own *)
+(*             .git file is renamed to a new name under a directory that   *)
+(*             only the framework makes, in one step. Anything else stays  *)
+(*   Forget    `git worktree remove --force --force` of the missing path,  *)
+(*             which drops git's record of it and of no other tree         *)
 (*   TakeRefs  one transaction: the mark, and the branch if this start     *)
 (*             made it and it still stands on its base                     *)
+(*   Clear     what was renamed is deleted, by path: it is ours by its     *)
+(*             place. No answer waits for it. One that fails or is cut is  *)
+(*             tried again at a later start or sweep                       *)
+(*                                                                         *)
+(* The rename is there because `git worktree remove` deletes file by file. *)
+(* One cut after the .git file went leaves a "husk": git refuses to remove *)
+(* it again, and nothing at the path says whose it is (RemoveInPlace).     *)
 (*                                                                         *)
 (* A start that finds a mark takes back first, then reads again. So a mark *)
 (* a restart left, or one a failed cleaning left, is cleared by the next   *)
@@ -37,10 +46,10 @@
 (* most the call it is in: it can make a removal fail, never undo one. A   *)
 (* restart makes a running git dying: Shell.Reaper ends its group.         *)
 (*                                                                         *)
-(* A directory is "none", "ours" or "theirs". People may make a directory  *)
-(* at a free path, delete ours, put their own in its place, and commit on  *)
-(* the branch (`MaxOutside` such acts). Assumed: no one keeps work of      *)
-(* their own inside a tree that is still marked.                           *)
+(* A directory is "none", "ours", "husk" (above) or "theirs". People may   *)
+(* make a directory at a free path, delete ours, put their own in its      *)
+(* place, and commit on the branch (`MaxOutside` such acts). Assumed: no   *)
+(* one keeps work of their own inside a tree that is still marked.         *)
 (*                                                                         *)
 (* Left abstract: the fetch and the base's freshness (Start.tla), a tree   *)
 (* that is reused, the setup's outcome, the sweep, and an add cut so early *)
@@ -66,6 +75,7 @@ Breaks == {
     "NoMark",             \* no mark is written, as before F-901
     "ListedIsWhole",      \* a tree git lists is taken as whole, as before F-901
     "RemoveWhileRunning", \* the taking back does not wait for git's end
+    "RemoveInPlace",      \* git removes the tree at its path, file by file, and may be cut
     "RemoveByPath",       \* the directory at the path is removed, whoever made it
     "DeleteFound",        \* a branch that was there before the start is deleted
     "DeleteMoved",        \* a branch with a commit of its own is deleted
@@ -80,7 +90,8 @@ VARIABLES
     pc,       \* in memory: the start's step
     starts, restarts, outside, \* the bounds' counts
     git,      \* the checkout's process: "none", "run" or "dying"
-    dir,      \* disk: the path: "none", "ours" or "theirs"
+    dir,      \* disk: the path: "none", "ours", "husk" or "theirs"
+    aside,    \* disk: a tree was renamed away and is not deleted yet
     record,   \* git: the worktree list has the path
     whole,    \* disk: the checkout finished
     finished, \* ghost: a start made its tree whole. The next start reuses it (Start.tla)
@@ -97,12 +108,13 @@ VARIABLES
 
 counts == <<starts, restarts, outside>>
 ghosts == <<badly, lost, halfSetup, wrongTaken, finished>>
-disk == <<dir, record, whole, work>>
+disk == <<dir, record, whole, work, aside>>
 refs == <<branch, byStart, mark>>
 vars == <<pc, counts, git, disk, refs, first, answer, ghosts>>
 
-\* Something a start of this name made and did not finish is there.
-Leftover == dir = "ours" \/ record \/ mark # "none" \/ (branch = "base" /\ byStart)
+\* Something a start of this name made and did not finish is there. What was
+\* renamed away is at no path a start uses, and does not count.
+Leftover == dir \in {"ours", "husk"} \/ record \/ mark # "none" \/ (branch = "base" /\ byStart)
 
 Answer(a) ==
     /\ pc' = "idle" /\ answer' = a /\ first' = FALSE
@@ -146,7 +158,7 @@ Add ==
        \/ /\ pc' = "tree" /\ UNCHANGED git
           /\ \/ UNCHANGED <<dir, record>>
              \/ dir = "none" /\ dir' = "ours" /\ record' \in BOOLEAN
-    /\ UNCHANGED <<counts, whole, work, refs, first, answer, ghosts>>
+    /\ UNCHANGED <<counts, whole, work, aside, refs, first, answer, ghosts>>
 
 \* The long step ends whole, fails, or passes its bound with git running.
 Checkout ==
@@ -158,7 +170,7 @@ Checkout ==
           /\ pc' = IF Break = "RemoveWhileRunning" THEN "tree"
                    ELSE IF Break = "ListedIsWhole" /\ record THEN "drop" ELSE "gone"
           /\ UNCHANGED whole
-    /\ UNCHANGED <<counts, dir, record, work, refs, first, answer, ghosts>>
+    /\ UNCHANGED <<counts, dir, record, work, aside, refs, first, answer, ghosts>>
 
 \* The start sees the killed git gone, or its bounded wait passes: then
 \* nothing is removed, and the answer names what is there.
@@ -181,7 +193,8 @@ Setup ==
     /\ halfSetup' = (halfSetup \/ (dir = "ours" /\ ~whole))
     /\ work' = (dir = "ours")
     /\ Answer("ok")
-    /\ UNCHANGED <<counts, git, dir, record, whole, refs, badly, lost, wrongTaken, finished>>
+    /\ UNCHANGED <<counts, git, dir, record, whole, aside, refs, badly, lost, wrongTaken,
+                   finished>>
 
 -----------------------------------------------------------------------------
 (* The taking back *)
@@ -192,23 +205,39 @@ Refuse(left) ==
       ELSE /\ Answer(IF left /\ Break # "SayDone" THEN "left" ELSE "refused")
            /\ badly' = (badly \/ (answer' = "refused" /\ (Leftover')))
 
-\* git removes the tree it has a record of; one whose directory someone
-\* deleted loses its record; a directory without the tree's .git is refused.
-\* Any removal may fail. A failed one stops here, and the mark stays.
+\* Our directory leaves the path in one step. Any step here may fail: it stops
+\* there, the mark stays, and what is at the path is named. Under RemoveInPlace
+\* git deletes at the path: a cut removal leaves a husk, and every later one
+\* is refused, which is a start stopped by its own name's leftover.
 TakeTree ==
     /\ pc = "tree"
-    /\ UNCHANGED <<counts, git, refs, halfSetup, wrongTaken, finished>>
-    /\ \/ /\ dir # "theirs" \/ Break = "RemoveByPath"
-          /\ dir' = "none" /\ record' = FALSE /\ whole' = FALSE /\ work' = FALSE
+    /\ UNCHANGED <<counts, git, refs, halfSetup, finished>>
+    /\ \/ /\ dir \in {"none", "ours"} \/ Break = "RemoveByPath"
+          /\ dir' = "none" /\ whole' = FALSE /\ work' = FALSE
+          /\ aside' = (aside \/ (dir # "none" /\ Break # "RemoveInPlace"))
           /\ lost' = (lost \/ dir = "theirs" \/ work)
+          /\ pc' = "record"
+          /\ UNCHANGED <<record, first, answer, badly, wrongTaken>>
+       \* A directory that was taken before our add: nothing of ours is at it.
+       \/ /\ dir = "theirs" /\ ~record /\ Break # "RemoveByPath"
+          /\ pc' = "refs" /\ UNCHANGED <<disk, lost, first, answer, badly, wrongTaken>>
+       \/ /\ (dir = "theirs" /\ record) \/ dir \in {"ours", "husk"}
+          /\ dir' = IF Break = "RemoveInPlace" /\ dir = "ours" THEN "husk" ELSE dir
+          /\ wrongTaken' = (wrongTaken \/ dir = "husk")
+          /\ UNCHANGED <<record, whole, work, aside, lost>> /\ Refuse(TRUE)
+
+\* The record of the path, whose directory is gone. A directory someone made
+\* there since makes git refuse, as any failure does: the mark stays.
+Forget ==
+    /\ pc = "record"
+    /\ UNCHANGED <<counts, git, dir, whole, work, aside, refs, lost, halfSetup, wrongTaken,
+                   finished>>
+    /\ \/ /\ dir = "none" \/ ~record
+          /\ record' = FALSE
           /\ IF Break = "RefsFirst"
                THEN Refuse(FALSE)
                ELSE pc' = "refs" /\ UNCHANGED <<first, answer, badly>>
-       \* A directory that was taken before our add: nothing of ours is at it.
-       \/ /\ dir = "theirs" /\ ~record /\ Break # "RemoveByPath"
-          /\ pc' = "refs" /\ UNCHANGED <<disk, lost, first, answer, badly>>
-       \/ /\ (dir = "theirs" /\ record) \/ dir = "ours"
-          /\ UNCHANGED <<disk, lost>> /\ Refuse(TRUE)
+       \/ UNCHANGED record /\ Refuse(TRUE)
 
 \* The mark and the branch in one transaction. A branch that has moved stays,
 \* and is named. The transaction may fail: then both stay.
@@ -225,6 +254,11 @@ TakeRefs ==
                   THEN pc' = "tree" /\ UNCHANGED <<first, answer, badly>>
                   ELSE Refuse(moved /\ ~first)
           \/ /\ UNCHANGED <<refs, lost>> /\ Refuse(TRUE)
+
+\* What was renamed away is deleted, now or later.
+Clear ==
+    /\ aside /\ aside' = FALSE
+    /\ UNCHANGED <<pc, counts, git, dir, record, whole, work, refs, first, answer, ghosts>>
 
 -----------------------------------------------------------------------------
 (* The outside *)
@@ -245,8 +279,8 @@ GitWrites ==
     /\ git = "run" /\ pc # "checkout" /\ dir = "none"
     /\ dir' = "ours"
     /\ badly' = (badly \/ answer = "refused")
-    /\ UNCHANGED <<pc, counts, git, record, whole, work, refs, first, answer, lost, halfSetup,
-                   wrongTaken, finished>>
+    /\ UNCHANGED <<pc, counts, git, record, whole, work, aside, refs, first, answer, lost,
+                   halfSetup, wrongTaken, finished>>
 
 People ==
     /\ outside < MaxOutside /\ outside' = outside + 1
@@ -254,8 +288,8 @@ People ==
        \* Ours is deleted by hand, or replaced by a directory of theirs.
        \/ /\ dir = "ours" /\ dir' \in {"none", "theirs"}
           /\ whole' = FALSE /\ work' = FALSE /\ UNCHANGED <<record, branch>>
-       \/ /\ branch = "base" /\ branch' = "moved" /\ UNCHANGED disk
-    /\ UNCHANGED <<pc, starts, restarts, git, byStart, mark, first, answer, ghosts>>
+       \/ /\ branch = "base" /\ branch' = "moved" /\ UNCHANGED <<dir, record, whole, work>>
+    /\ UNCHANGED <<pc, starts, restarts, git, aside, byStart, mark, first, answer, ghosts>>
 
 -----------------------------------------------------------------------------
 
@@ -265,12 +299,12 @@ Init ==
     /\ work = FALSE /\ branch \in {"none", "base", "moved"} /\ byStart = FALSE
     /\ mark = "none" /\ first = FALSE /\ answer = "none"
     /\ badly = FALSE /\ lost = FALSE /\ halfSetup = FALSE /\ wrongTaken = FALSE
-    /\ finished = FALSE
+    /\ finished = FALSE /\ aside = FALSE
 
 Steps ==
-    Read \/ Mark \/ Add \/ Checkout \/ Gone \/ Drop \/ Setup \/ TakeTree \/ TakeRefs
+    Read \/ Mark \/ Add \/ Checkout \/ Gone \/ Drop \/ Setup \/ TakeTree \/ Forget \/ TakeRefs
 
-Next == Start \/ Steps \/ Restart \/ GitEnds \/ GitWrites \/ People
+Next == Start \/ Steps \/ Restart \/ GitEnds \/ GitWrites \/ People \/ Clear
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Steps) /\ WF_vars(GitEnds)
 
@@ -278,10 +312,11 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Steps) /\ WF_vars(GitEnds)
 (* What must hold *)
 
 TypeOK ==
-    /\ pc \in {"idle", "read", "mark", "add", "checkout", "gone", "drop", "setup", "tree", "refs"}
+    /\ pc \in {"idle", "read", "mark", "add", "checkout", "gone", "drop", "setup", "tree", "record",
+               "refs"}
     /\ starts \in 0..MaxStarts /\ restarts \in 0..MaxRestarts /\ outside \in 0..MaxOutside
-    /\ git \in {"none", "run", "dying"} /\ dir \in {"none", "ours", "theirs"}
-    /\ {record, whole, work, byStart, first, badly, lost, halfSetup, wrongTaken,
+    /\ git \in {"none", "run", "dying"} /\ dir \in {"none", "ours", "husk", "theirs"}
+    /\ {aside, record, whole, work, byStart, first, badly, lost, halfSetup, wrongTaken,
         finished} \subseteq BOOLEAN
     /\ branch \in {"none", "base", "moved"} /\ mark \in {"none", "made", "found"}
     /\ answer \in {"none", "ok", "taken", "refused", "left"}
@@ -298,7 +333,8 @@ OnlyOwnRemoved == ~lost
 SetupInWhole == ~halfSetup
 
 \* A start is refused for what is at its path only when that is another's:
-\* a half-made tree of the name's own never stops its next start.
+\* a half-made tree of the name's own never stops its next start, and no
+\* taking back leaves one that no later start can take back.
 OwnNeverBlocks == ~wrongTaken
 
 \* A marked tree holds no work, so taking it back loses none.
