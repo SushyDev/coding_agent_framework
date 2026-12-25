@@ -112,7 +112,8 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Registry, Sessions, Store}
+  alias CodingAgentFramework.{Accounts, Acts, Mailbox, Mover, MoverSetup, Registry, Sessions}
+  alias CodingAgentFramework.{Store, WaiterStandIn, Waits}
   alias CodingAgentFramework.Handover.Facts
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Transcripts
@@ -728,6 +729,70 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert ["unbegun", _] = JSON.decode!(reason)
     assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
     assert pid == ctx.old and alive?(ctx.old)
+  end
+
+  # F-895: a held wait is a row under the agent's name, so it does not stop a restart, and its
+  # wake reaches the new process.
+  @tag take_bound: 60_000
+  test "a main that holds a wait is restarted, and its new process gets the wake once", ctx do
+    says = start_supervised!(Supervisor.child_spec({Agent, fn -> :open end}, id: :says))
+
+    kind = %{
+      take: fn %{"thing" => name} -> {:ok, name} end,
+      read: fn marks -> Map.new(marks, fn {key, _} -> {key, Agent.get(says, & &1)} end) end,
+      cues: ["things"]
+    }
+
+    # As the surface wires it.
+    opts = [
+      db: ctx.mover_opts[:sessions_db],
+      host: "test",
+      kinds: %{"thing" => kind},
+      tell: &Mailbox.notify(ctx.mailbox, &1, &2, key: &3, mode: :now),
+      ended: fn _names -> {:ok, []} end
+    ]
+
+    waits = start_supervised!({Waits, opts})
+    ask = %{on: %{"thing" => "t1"}, timeout: 3_600_000}
+    assert {:ok, {:held, %{id: id}}} = Waits.ask(waits, "main", ask)
+
+    own = Map.take(ctx.before, [:release, :model])
+    set_facts(ctx, {:current, own})
+    assert {:ok, %{act: act}} = refresh(own, restart: true)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert pid != ctx.old
+    refute alive?(ctx.old)
+    assert {:ok, [%{id: ^id}]} = Waits.list(waits, "main")
+
+    {:ok, mail} = Mailbox.Table.open(ctx.mover_opts[:sessions_db])
+    wakes = fn -> Enum.filter(Mailbox.Table.rows(mail), &(&1.to_agent == "main")) end
+    assert wakes.() == []
+    Agent.update(says, fn _ -> {:ended, "t1 ended"} end)
+    Waits.cue(waits, %{topic: "things"})
+    assert {:ok, wake} = await(fn -> with [wake] <- wakes.(), do: {:ok, wake} end)
+
+    # The new process's turn ends, and its waiter takes the wake.
+    settings = Path.join(ctx.dirs["work"], "framework/agents/main.settings.json")
+    turn = WaiterStandIn.turn_end(settings, ctx.sid, transcript(ctx, "work"), :idle)
+    assert {2, text} = Task.await(turn, 10_000)
+    assert text =~ "t1 ended"
+
+    taken = fn ->
+      Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+      with [%{status: "delivered"} = row] <- wakes.(), do: {:ok, row}
+    end
+
+    assert {:ok, %{id: row, again: 0}} = await(taken, scaled(20_000))
+    assert row == wake.id
+
+    # Neither a later read nor a new start of the part wakes it again.
+    :ok = stop_supervised(Waits)
+    waits = start_supervised!({Waits, opts})
+    assert {:ok, []} = Waits.list(waits, "main")
+    assert [%{id: ^row}] = wakes.()
+    lines = ctx |> transcript("work") |> File.read!() |> String.split("\n")
+    assert Enum.count(lines, &(&1 =~ ~s("type":"user") and &1 =~ "t1 ended")) == 1
   end
 
   # A restart of the framework while it verifies: the base is on the row, so the act goes on.

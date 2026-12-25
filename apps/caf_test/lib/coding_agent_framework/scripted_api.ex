@@ -78,8 +78,9 @@ defmodule CodingAgentFramework.ScriptedApi do
 
   @doc """
   Starts the server. Options: `dir:` (where the authority's `ca.pem` goes), `script:` (the
-  scenarios), `compact:` (the compaction requests' steps, none by default), and `accounts:`, a
-  map of `{method, host, path}` to `{status, body}` that replaces the default account answers
+  scenarios), `compact:` (the compaction requests' steps, none by default), `sent:` (a folder
+  where each Messages request's body is kept as the CLI sent it, `0001.json` the first; none by
+  default), and `accounts:`, a map of `{method, host, path}` to `{status, body}` that replaces the default account answers
   (`answers/0`).
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -205,6 +206,7 @@ defmodule CodingAgentFramework.ScriptedApi do
        refused: [],
        accounts: Map.merge(answers(), Keyword.get(opts, :accounts, %{})),
        log: [],
+       sent: opts[:sent],
        first: %{}
      }}
   end
@@ -230,7 +232,8 @@ defmodule CodingAgentFramework.ScriptedApi do
   def handle_call({:refuse_token, token}, _from, s),
     do: {:reply, :ok, %{s | refused: [token | s.refused]}}
 
-  def handle_call({:messages, request, token}, {from, _tag}, s) do
+  def handle_call({:messages, request, token, body}, {from, _tag}, s) do
+    if s.sent, do: keep(s.sent, body)
     now = System.os_time(:second)
 
     {name, s} =
@@ -275,6 +278,13 @@ defmodule CodingAgentFramework.ScriptedApi do
       )
 
     {:reply, answer, %{s | log: [entry | s.log]}}
+  end
+
+  # One server answers one request at a time, so the files are in the order they came.
+  defp keep(dir, body) do
+    File.mkdir_p!(dir)
+    n = length(File.ls!(dir)) + 1
+    File.write!(Path.join(dir, String.pad_leading("#{n}", 4, "0") <> ".json"), body)
   end
 
   defp compact_step([{:always, step} | _], _served), do: step
@@ -652,7 +662,7 @@ defmodule CodingAgentFramework.ScriptedApi do
       answer =
         if host,
           do: GenServer.call(server, {:account, method, host, path, token}),
-          else: GenServer.call(server, {:messages, decode(body), token})
+          else: GenServer.call(server, {:messages, decode(body), token, body})
 
       respond(io, server, host, rest, answer)
     end

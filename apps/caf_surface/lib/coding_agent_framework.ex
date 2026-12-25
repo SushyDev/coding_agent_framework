@@ -3158,7 +3158,8 @@ defmodule CodingAgentFramework do
           notify: notify,
           read: &handover_reading(w, pid, &1),
           safe: &handover_safe/1,
-          refresh: &handover_refresh(pid, &1, &2, &3),
+          refresh: &handover_refresh(w, pid, &1, &2, &3),
+          settings: fn -> settings_state(c) end,
           act: &handover_act(pid, &1)}
        end}
     ]
@@ -3190,22 +3191,36 @@ defmodule CodingAgentFramework do
 
   # The queue's ask: the `Mover`'s refresh under the attempt's key, to the target's account when
   # the app names one. A `Mover` not started yet is an unknown answer, asked again later.
-  defp handover_refresh(pid, agent, target, key) do
-    account = if target.account, do: [account: target.account], else: []
-
-    case pid.(:mover) do
-      nil ->
+  defp handover_refresh(w, pid, agent, target, key) do
+    case {pid.(:mover), handover_program(w, agent, target)} do
+      {nil, _} ->
         {:unknown, :no_mover}
 
-      mover ->
-        Mover.refresh(
-          mover,
-          "handover",
-          agent,
-          Map.take(target, [:release, :model]),
-          [key: key] ++ account
-        )
+      {mover, {:ok, program, opts}} ->
+        Mover.refresh(mover, "handover", agent, program, [key: key] ++ opts)
+
+      {_mover, refused} ->
+        refused
     end
+  end
+
+  # A restart in place (F-895) names the agent's own row's words: its model may be a word
+  # (`opus`), where the target has the full id. A row of another release or account is no restart.
+  defp handover_program(w, agent, %{restart: true} = target) do
+    case Sessions.Agents.get(w.agents, agent) do
+      nil ->
+        {:refused, :no_session}
+
+      row ->
+        if row.release == target.release and target.account in [nil, row.account],
+          do: {:ok, Map.take(row, [:release, :model]), [restart: true]},
+          else: {:refused, {:not_a_restart, Map.take(row, [:release, :model, :account])}}
+    end
+  end
+
+  defp handover_program(_w, _agent, target) do
+    account = if target.account, do: [account: target.account], else: []
+    {:ok, Map.take(target, [:release, :model]), account}
   end
 
   # The act claimed under a key, as `Handover.outcome/1` takes it, or nil.

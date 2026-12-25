@@ -12,8 +12,10 @@ defmodule CodingAgentFramework.Settings.State do
   An agent's state is a map:
 
     * `state`, one word, the first of these that holds: `:judging` (no answer to the newest
-      declaration yet; the lists are then empty), `:old` (a restart changes a value), `:unknown`,
-      `:overridden` (a restart does not help) or `:current`;
+      declaration yet; the lists are then empty), `:unknown` when its start has no whole record
+      (an older build started it), `:old` (a restart changes a value), `:unknown` for any other
+      reason, `:overridden` (a restart does not help) or `:current`. So a new build never reads
+      the sessions an older one started as old, and none is restarted for that;
     * `old`: `%{key, runs, declared, since, why}` per key that waits for a start. `runs` and
       `declared` are `{:value, value}` or `:unset`. A `runs` of `:unset` says that its launch did
       not set the key, and not what the session runs in its place. `since` (ms) is when the key's
@@ -129,8 +131,9 @@ defmodule CodingAgentFramework.Settings.State do
     end
   end
 
-  defp word(%{old: [_ | _]}), do: :old
-  defp word(%{unknown: [_ | _]}), do: :unknown
+  defp word(%{old: old, unknown: unknown}) when old != [] or unknown != [],
+    do: if(old != [] and :not_recorded_at_start not in unknown, do: :old, else: :unknown)
+
   defp word(%{overridden: [_ | _]}), do: :overridden
   defp word(_state), do: :current
 end

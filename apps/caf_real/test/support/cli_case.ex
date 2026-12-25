@@ -79,7 +79,8 @@ defmodule CodingAgentFramework.CliCase do
   Starts the scripted server with `script` and makes a new home for the pinned CLI, with no
   tree: accounts `one` and `two` seeded, and `bin/claude` the launch script. Answers
   `%{home:, api:, claude:}`, `claude` that script's path. `script` may be a function of the
-  home, for a script that names paths in it. Options as `start_cli_tree!/3`'s, and `program:`,
+  home, for a script that names paths in it. Options as `start_cli_tree!/3`'s, `sent: true`,
+  which keeps each model request's body in `<home>/sent` (`ScriptedApi`'s `sent:`), and `program:`,
   what the launch script runs instead of the pinned CLI, which is then no Claude Code.
   """
   def start_cli_home!(script, opts \\ []) do
@@ -89,6 +90,7 @@ defmodule CodingAgentFramework.CliCase do
       dir: Path.join(home, "api"),
       script: if(is_function(script, 1), do: script.(home), else: script),
       compact: opts[:compact] || [],
+      sent: if(opts[:sent], do: Path.join(home, "sent")),
       accounts: opts[:accounts] || %{}
     ]
 

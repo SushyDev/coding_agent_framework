@@ -73,6 +73,18 @@ defmodule CodingAgentFramework.SettingsStateTest do
     assert [%{at: 10, by: :launch}] = State.agent(@agent, record(%{}), launch, @history).applied
   end
 
+  # Else the first start on a new build would restart every main an older one started.
+  test "a session an older build started is unknown, never old, whatever its keys" do
+    waits = {:waits_for_start, [{@window, :in_launch_file}]}
+    answers = row([waits, {:unknown, :not_recorded_at_start}])
+
+    for launched <- [
+          {:unknown, :not_recorded_at_start},
+          {:ok, %{values: %{@window => 7}, own: [], covers: :live}}
+        ],
+        do: assert(State.agent(@agent, launched, answers, @history).state == :unknown)
+  end
+
   test "no answer, or one to another declaration or start, is judging" do
     for row <- [nil, row(:judging), row([], %{rev: 3}), row([], %{started_at: 9})] do
       state = State.agent(@agent, {:unknown, :not_recorded_at_start}, row, @history)

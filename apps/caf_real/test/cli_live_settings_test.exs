@@ -365,3 +365,195 @@ for {module, change} <- [{IdleControlTest, nil}, {IdleTurnedOffTest, false}] do
     end
   end
 end
+
+# A main restarted in place for a declared setting (F-895), on the Claude Code `CAF_CLAUDE` names:
+# the queue asks for it by itself, and what the next turn sends is compared with the turn before.
+# The prompt cache serves a request only as far as it starts with the same bytes as an earlier one,
+# so the record says how many bytes a restart leaves the same. Tagged `cli: :record`, so
+# `mix test.cli` leaves it out. Run it with `--only settings_restart`.
+defmodule CodingAgentFramework.Cli.SettingsRestartTest do
+  use CodingAgentFramework.CliCase, async: true
+
+  import CodingAgentFramework.Cli.LiveSettings, only: [main!: 1, shown!: 2]
+
+  @moduletag cli: :record, settings_restart: true
+
+  @key "autoCompactWindow"
+
+  test "a new window restarts the idle main once, and the next request's prefix is recorded" do
+    script = %{
+      "small" => [{:text, "Small answer."}],
+      "big" => [{:text, "Big answer."}],
+      "before" => [{:text, "Before the restart."}],
+      "after" => [{:text, "After the restart."}]
+    }
+
+    ctx = start_cli_tree!("settings-restart", script, sent: true, adjust: &handed_over/1)
+    main!(ctx)
+    turn!(ctx, "go before", "Before the restart.")
+    %{pid: old, session_id: sid} = row(ctx, ctx.main)
+
+    settings = Map.put(ctx.config.claude_settings, @key, 450_000)
+    instance = ctx.config.instance
+    assert {:ok, _} = CodingAgentFramework.apply_settings(instance, settings, by: "test")
+
+    await!(
+      ctx,
+      "the restart in place",
+      fn ->
+        case row(ctx, ctx.main) do
+          %{pid: pid, move: nil, status: "running"} when pid != old -> {:ok, pid}
+          row -> {:not_yet, {row.pid, row.move, row.status, state(ctx)}}
+        end
+      end,
+      300_000
+    )
+
+    await!(
+      ctx,
+      "the main reads current",
+      fn ->
+        case state(ctx) do
+          %{state: :current} = state -> {:ok, state}
+          other -> {:not_yet, other}
+        end
+      end,
+      120_000
+    )
+
+    assert %{session_id: ^sid, pid: new} = row(ctx, ctx.main)
+    await_state!(ctx, ctx.main, "idle", 120_000)
+    turn!(ctx, "go after", "After the restart.")
+    # Judged current, it was not restarted again.
+    assert %{pid: ^new} = row(ctx, ctx.main)
+
+    [first, before, later] = for go <- ["go big", "go before", "go after"], do: sent!(ctx, go)
+    text = "a turn in the same process:\n#{compare(first, before)}\n\n"
+    text = text <> "the turn after the restart:\n#{compare(before, later)}\n"
+    record(ctx, "prefix", text)
+    IO.puts(text)
+  end
+
+  # The queue wants what runs already, so only the settings can ask.
+  defp handed_over(c) do
+    [main] = Map.keys(c.mains)
+    agents = %{main => %{model: "claude-sonnet-5-5"}}
+    %{c | handover: %{release: release(), agents: agents, settings: true}}
+  end
+
+  defp state(ctx) do
+    {:ok, %{agents: agents}} = CodingAgentFramework.settings_state(ctx.config.instance)
+    agents[ctx.main]
+  end
+
+  defp turn!(ctx, go, answer) do
+    type!(ctx, ctx.main, go)
+    shown!(ctx, answer)
+    await_state!(ctx, ctx.main, "idle", 120_000)
+  end
+
+  # The main's request that asks `go`: its parts in the order the cache reads them,
+  # each its place and its bytes. A `cache_control` mark moves with each turn and is no content, so
+  # it is left out.
+  defp sent!(ctx, go) do
+    dir = Path.join(ctx.home, "sent")
+
+    bodies = for file <- Enum.sort(File.ls!(dir)), do: decode(File.read!(Path.join(dir, file)))
+
+    body =
+      Enum.find(bodies, fn body ->
+        get(body, "tools") not in [nil, []] and
+          body |> last_turn() |> Enum.any?(&String.contains?(encode(&1), go))
+      end)
+
+    assert body, "no request for #{go}"
+
+    parts =
+      for part <- ["tools", "system", "messages"],
+          {item, n} <- body |> get(part) |> List.wrap() |> Enum.with_index(1),
+          {text, at} <- pieces(item, "#{part} #{n}"),
+          do: {at, text}
+
+    {options(body), parts}
+  end
+
+  # The messages after the last answer: more than one may follow a prompt.
+  defp last_turn(body) do
+    messages = Enum.reverse(get(body, "messages"))
+    Enum.take_while(messages, &(get(&1, "role") != "assistant"))
+  end
+
+  # What a request says beside the three parts, by name.
+  defp options({:object, fields}) do
+    for {key, value} <- fields, key not in ~w(tools system messages), into: %{} do
+      {key, encode(value)}
+    end
+  end
+
+  # A message is compared block by block, so a difference is named by its block.
+  defp pieces({:object, _} = item, at) do
+    case get(item, "content") do
+      blocks when is_list(blocks) ->
+        for {block, n} <- Enum.with_index(blocks, 1),
+            do: {get(item, "role") <> encode(block), "#{at}, block #{n}"}
+
+      # A text alone is the same content as one text block.
+      text when is_binary(text) ->
+        block = {:object, [{"type", "text"}, {"text", text}]}
+        [{get(item, "role") <> encode(block), "#{at}, block 1"}]
+
+      nil ->
+        [{encode(item), at}]
+    end
+  end
+
+  defp pieces(text, at), do: [{encode(text), at}]
+
+  defp compare({options, one}, {options_now, two}) do
+    keys = Enum.uniq(Map.keys(options) ++ Map.keys(options_now))
+    other = Enum.filter(keys, &(options[&1] != options_now[&1]))
+    "options that differ: #{inspect(other)}\n" <> prefix(one, two)
+  end
+
+  defp prefix(one, two) do
+    same = Enum.take_while(Enum.zip(one, two), fn {{_, a}, {_, b}} -> a == b end)
+    n = length(same)
+    size = fn parts -> parts |> Enum.map(fn {_, text} -> byte_size(text) end) |> Enum.sum() end
+    head = "#{size.(Enum.take(one, n))} of #{size.(one)} bytes the same, of #{size.(two)} now"
+
+    case {Enum.at(one, n), Enum.at(two, n)} do
+      {nil, _} -> head <> "; the whole earlier request is a prefix"
+      {{at, was}, now} -> head <> "; first other at #{at}\n#{differs(was, now)}"
+    end
+  end
+
+  # Where two parts begin to differ, with some text around it.
+  defp differs(was, nil), do: "  was: #{String.slice(was, 0, 300)}\n  now: nothing"
+
+  defp differs(was, {_, now}) do
+    at = max(:binary.longest_common_prefix([was, now]) - 60, 0)
+    around = &(&1 |> binary_part(at, min(300, byte_size(&1) - at)) |> inspect())
+    "  was: #{around.(was)}\n  now: #{around.(now)}"
+  end
+
+  # JSON with each object's keys in the order they were sent.
+  defp decode(body) do
+    object = fn fields, old -> {{:object, Enum.reverse(fields)}, old} end
+
+    {value, :ok, ""} =
+      JSON.decode(body, :ok, object_push: &[{&1, &2} | &3], object_finish: object)
+
+    value
+  end
+
+  defp get({:object, fields}, key),
+    do: with({_, value} <- List.keyfind(fields, key, 0), do: value)
+
+  defp encode({:object, fields}) do
+    fields = Enum.reject(fields, fn {key, _} -> key == "cache_control" end)
+    "{" <> Enum.map_join(fields, ",", fn {k, v} -> encode(k) <> ":" <> encode(v) end) <> "}"
+  end
+
+  defp encode(list) when is_list(list), do: "[" <> Enum.map_join(list, ",", &encode/1) <> "]"
+  defp encode(value), do: JSON.encode!(value)
+end

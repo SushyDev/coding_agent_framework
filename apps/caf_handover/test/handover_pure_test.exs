@@ -16,6 +16,13 @@ defmodule CodingAgentFramework.HandoverPureTest do
   end
 
   describe "Config.new/1" do
+    test "restarts for settings are off by default, and only a boolean turns them on" do
+      spec = %{release: "2.1.322", agents: %{"a-main" => @m}}
+      assert {:ok, %Config{settings: false}} = Config.new(spec)
+      assert {:ok, %Config{settings: true}} = Config.new(Map.put(spec, :settings, true))
+      assert Config.new(Map.put(spec, :settings, nil)) == {:refused, {:settings, nil}}
+    end
+
     test "takes a declaration with no lists, and keeps what it was given" do
       assert {:ok, %Config{release: "2.1.322", agents: %{"a" => @m}, first: [], last: []}} =
                Config.new(%{release: "2.1.322", agents: %{"a" => @m}})

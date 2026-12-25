@@ -9,6 +9,10 @@ defmodule CodingAgentFramework.Handover.Config do
   `account` is moved there. A named account is taken as named. An agent not in `agents`
   takes no part. `first` and `last` are optional and default to `[]`.
 
+  With `settings: true` an agent whose only fault is that it was started before the newest
+  declared settings is restarted in place for them (F-895). The default is `false`: an app says
+  by its own word that its main sessions may restart for a setting.
+
       iex> alias CodingAgentFramework.Handover.Config
       iex> {:ok, config} =
       ...>   Config.new(%{
@@ -30,14 +34,15 @@ defmodule CodingAgentFramework.Handover.Config do
   """
 
   @enforce_keys [:release, :agents, :first, :last]
-  defstruct [:release, :agents, :first, :last]
+  defstruct [:release, :agents, :first, :last, settings: false]
 
   @type agent :: String.t()
   @type t :: %__MODULE__{
           release: String.t(),
           agents: %{agent => %{required(:model) => String.t(), optional(:account) => String.t()}},
           first: [agent],
-          last: [agent]
+          last: [agent],
+          settings: boolean
         }
 
   @typedoc "Why a declaration is refused: the first problem found, in the order the keys are read."
@@ -52,8 +57,9 @@ defmodule CodingAgentFramework.Handover.Config do
           | {:twice, :first | :last, agent}
           | {:not_in_agents, :first | :last, agent}
           | {:in_both, agent}
+          | {:settings, term}
 
-  @keys [:release, :agents, :first, :last]
+  @keys [:release, :agents, :first, :last, :settings]
 
   @doc """
   Checks a declaration. Every problem is a refusal; nothing is dropped or fixed.
@@ -72,8 +78,16 @@ defmodule CodingAgentFramework.Handover.Config do
          {:ok, agents} <- agents(spec),
          {:ok, first} <- list(spec, :first, agents),
          {:ok, last} <- list(spec, :last, agents),
-         :ok <- apart(first, last) do
-      {:ok, %__MODULE__{release: release, agents: agents, first: first, last: last}}
+         :ok <- apart(first, last),
+         {:ok, settings} <- settings(spec) do
+      {:ok,
+       %__MODULE__{
+         release: release,
+         agents: agents,
+         first: first,
+         last: last,
+         settings: settings
+       }}
     end
   end
 
@@ -199,6 +213,13 @@ defmodule CodingAgentFramework.Handover.Config do
 
       other ->
         {:refused, {:list, key, other}}
+    end
+  end
+
+  defp settings(spec) do
+    case Map.get(spec, :settings, false) do
+      on? when is_boolean(on?) -> {:ok, on?}
+      other -> {:refused, {:settings, other}}
     end
   end
 
