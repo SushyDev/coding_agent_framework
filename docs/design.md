@@ -9381,9 +9381,10 @@ without it.
 - An agent's appended system prompt is fixed at its first start: Claude Code records the system
   prompt at a conversation's first request and sends it as it was on every resume. A resume
   gives the same options again; an app cannot change the prompt by resuming with others.
-- An app's launch `env` may set Claude Code's own `CLAUDE_CODE_*` names on purpose; only the
-  names the framework sets itself (`CLAUDE_CONFIG_DIR`, the MCP timeouts, `CLAUDECODE`, …) are
-  refused. What "from nothing" keeps out is what is inherited, not what the app gives.
+- An app's launch `env` may set Claude Code's own `CLAUDE_CODE_*` names on purpose. Refused are
+  only the names the framework sets itself (`CLAUDE_CONFIG_DIR`, the MCP timeouts, `CLAUDECODE`,
+  …) and `CLAUDE_CODE_SIMPLE`, which would turn its hooks off. What "from nothing" keeps out is
+  what is inherited, not what the app gives.
 - A blocking `Stop` hook cannot deliver to an idle main session: it fires only as a turn ends
   (F-107). An `asyncRewake` one can: it runs in the background and its exit 2 starts a turn,
   measured on 2.1.322 after 12 minutes idle (F-114). Each pinned Claude Code version's check

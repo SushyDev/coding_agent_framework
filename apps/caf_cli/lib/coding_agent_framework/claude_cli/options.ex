@@ -30,8 +30,9 @@ defmodule CodingAgentFramework.ClaudeCLI.Options do
     disallowed_tools: "--disallowedTools"
   ]
   @own_settings ~w(hooks statusLine remoteControlAtStartup autoContinueAtUsageLimit disableAllHooks env)
+  # `CLAUDE_CODE_SIMPLE` turns bare mode on, which runs none of the framework's hooks.
   @own_env ~w(CLAUDE_CONFIG_DIR HOME PATH TERM LANG MCP_TOOL_TIMEOUT
-              CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT DISABLE_AUTOUPDATER CLAUDECODE)
+              CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT DISABLE_AUTOUPDATER CLAUDECODE CLAUDE_CODE_SIMPLE)
   @rules ~w(allow deny ask additionalDirectories)
   @variable ~r/\A[A-Za-z_][A-Za-z0-9_]{0,127}\z/
   # A tool's name, then an optional rule in parentheses with none inside.

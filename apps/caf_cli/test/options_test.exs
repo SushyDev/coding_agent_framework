@@ -60,6 +60,7 @@ defmodule CodingAgentFramework.ClaudeCLI.OptionsTest do
            {:settings, {:bad_rules, "Bash"}}},
           {%{env: %{"PATH" => "/x"}}, {:env, {:reserved, "PATH"}}},
           {%{env: %{"TMUX_PANE" => "%1"}}, {:env, {:reserved, "TMUX_PANE"}}},
+          {%{env: %{"CLAUDE_CODE_SIMPLE" => "1"}}, {:env, {:reserved, "CLAUDE_CODE_SIMPLE"}}},
           {%{env: %{"A=B" => "1"}}, {:env, {:bad_name, "A=B"}}},
           {%{add_dirs: ["/srv/../etc"]}, {:add_dirs, {:bad_dir, "/srv/../etc"}}},
           {%{append_system_prompt: String.duplicate("a", 65_537)},
