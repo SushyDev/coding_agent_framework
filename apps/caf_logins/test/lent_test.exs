@@ -8,7 +8,8 @@ defmodule CodingAgentFramework.LentTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Host, Logins}
-  alias CodingAgentFramework.Logins.{Lender, Lent, Table}
+  alias CodingAgentFramework.Logins.{Hosts, Lender, Lent, Table}
+  alias CodingAgentFramework.Store
 
   doctest Lent
 
@@ -132,6 +133,12 @@ defmodule CodingAgentFramework.LentTest do
 
   defp loan(db), do: Table.loan(db, %{host: "mac", account: "work"})
 
+  # What the link's transaction does with a node's fact `n` that its login waits.
+  defp waits(db, n) do
+    fact = %{kind: "login", n: n, body: %{"account" => "work", "state" => "waiting"}}
+    {:ok, [], _} = Store.transaction(db, fn -> Hosts.apply_fact(db, "ws", "mac", fact) end)
+  end
+
   # The process has handled what it was sent before this.
   defp settled(l), do: :sys.get_state(l.pid, scaled(5_000))
 
@@ -179,6 +186,45 @@ defmodule CodingAgentFramework.LentTest do
       assert_receive {:sent, "mac", 2, :ok}, scaled(5_000)
       settled(l)
       assert loan(l.db).problem == nil
+    end
+
+    # `LentLogin.tla`, rules 8 and 9.
+    test "sends the same copy once more for each fact that the host waits for it", c do
+      l = lender(c)
+      write!(l.file, login())
+      assert_receive {:sent, "mac", 1, :ok}, scaled(5_000)
+      settled(l)
+      assert loan(l.db).hash == copy().hash
+
+      # The host was set up again: its node tells that it waits. One fact brought twice is one.
+      for _ <- 1..2, do: waits(l.db, 1)
+      assert_receive {:sent, "mac", 2, :ok}, scaled(5_000)
+      for _ <- 1..2, do: send(l.pid, :tick)
+      settled(l)
+      assert %{n: 2, waits: 1, hash: hash} = loan(l.db)
+      assert hash == copy().hash
+      refute_received {:sent, _, _, _}
+    end
+
+    test "does not keep the answer of a send from before the host told that it waits", c do
+      me = self()
+
+      held = fn _loan, {n, _copy} ->
+        send(me, {:sending, n, self()})
+        receive do: (:go -> :ok)
+      end
+
+      l = lender(c, send: held)
+      write!(l.file, login())
+      assert_receive {:sending, 1, first}, scaled(5_000)
+      waits(l.db, 1)
+      send(first, :go)
+      # Kept, it would hide that the copy is gone, and no second send would come.
+      assert_receive {:sending, 2, second}, scaled(5_000)
+      send(second, :go)
+      kept = fn -> if(loan(l.db).hash, do: {:ok, 1}, else: {:not_yet, 0}) end
+      assert await_or_timeout(kept, scaled(5_000)) == {:ok, 1}
+      assert %{n: 2, waits: 1} = loan(l.db)
     end
 
     test "goes past the number of a host that saw a higher one", c do

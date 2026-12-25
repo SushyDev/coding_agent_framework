@@ -5601,7 +5601,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   remove the copy on the host: it works until its token ends. On the host an account whose copy ended is
   `waiting` (`Logins`' `lent:`): it is not lost and has no prompt, its held messages stay held, and it
   goes on once a newer copy is there. When the workstation's own login is lost, nothing is sent until
-  a person logged in there, once.
+  a person logged in there, once. A node tells each wait as a fact, which clears the hash. So a host
+  that was set up again gets the same copy once more, and the answer of a send from before is not kept.
+- **The logins of the other hosts** (F-891, `Logins.Hosts`, `Logins.Facts`). A node tells the names of
+  its accounts, then each login that changed. The instance removes that host's rows of any other
+  account, and at its start the rows of a host that its config names no node on. When its link is first
+  up after its start, a node checks each account's login once.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The

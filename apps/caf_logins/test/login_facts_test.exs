@@ -15,12 +15,21 @@ defmodule CodingAgentFramework.LoginFactsTest do
   end
 
   defp out(at), do: %{state: "logged_out", checked_at: at, refused_at: at}
-  defp changed(db), do: Store.transaction(db, fn -> Facts.changed(db) end)
+
+  defp changed(db, accounts \\ ~w(work home)),
+    do: Store.transaction(db, fn -> Facts.changed(db, accounts) end)
+
+  # Of a node whose accounts were told.
+  defp named(c) do
+    [%{kind: "accounts"}] = changed(c.node)
+    :ok
+  end
 
   defp fact(n, body), do: %{kind: "login", n: n, body: body}
   defp login(state, more \\ %{}), do: Map.merge(%{"account" => "work", "state" => state}, more)
 
   test "each login is told once, and again only when it changed", c do
+    named(c)
     assert changed(c.node) == []
     Table.put(c.node, "work", out(1_000))
     Table.put(c.node, "home", %{state: "logged_in", checked_at: 1_000})
@@ -43,18 +52,33 @@ defmodule CodingAgentFramework.LoginFactsTest do
 
     assert_raise RuntimeError, fn ->
       Store.transaction(c.node, fn ->
-        [_] = Facts.changed(c.node)
+        [_, _] = Facts.changed(c.node, ["work"])
         raise "the store's write failed"
       end)
     end
 
-    assert [_] = changed(c.node)
+    assert [%{kind: "accounts"}, %{kind: "login"}] = changed(c.node, ["work"])
+  end
+
+  test "the accounts are told first, and again only when they differ", c do
+    for a <- ~w(work home), do: Table.put(c.node, a, out(1_000))
+    kinds = &for(f <- changed(c.node, &1), do: {f.kind, f.body["accounts"] || f.body["account"]})
+    both = {"accounts", ~w(home work)}
+    assert kinds.(~w(work home)) == [both, {"login", "home"}, {"login", "work"}]
+    assert kinds.(~w(home work)) == []
+
+    # The login of an account that went is not told, and one that came back is told anew.
+    Table.put(c.node, "home", out(2_000))
+    assert kinds.(~w(work)) == [{"accounts", ~w(work)}]
+    # As it was last told: only what the node forgot makes it news.
+    Table.put(c.node, "home", out(1_000))
+    assert kinds.(~w(work home)) == [both, {"login", "home"}]
   end
 
   test "what a check printed stays on its host", c do
     Table.put(c.node, "work", %{state: "unknown", problem: "printed-this", checked_at: 1})
     Table.put(c.node, "home", Map.put(out(1), :problem, "expired") |> Map.put(:state, "lost"))
-    [home, work] = changed(c.node)
+    [_names, home, work] = changed(c.node)
     assert home.body["problem"] == "expired"
     refute inspect(work) =~ "printed-this"
   end
@@ -78,13 +102,64 @@ defmodule CodingAgentFramework.LoginFactsTest do
     end
 
     Table.put(c.node, "work", out(1_000))
-    facts = start_supervised!({Facts, write: write, again_after: 10})
+    facts = start_supervised!({Facts, accounts: ["work"], write: write, again_after: 10})
     assert_receive {:refused, _}
-    assert_receive {:told, ["logged_out"]}
+    # The names of the accounts have no state.
+    assert_receive {:told, [nil, "logged_out"]}
 
     Table.put(c.node, "work", %{state: "logged_in", checked_at: 2, refused_at: nil})
     Facts.cue(facts, %{topic: "logins:mac"})
     assert_receive {:told, ["logged_in"]}
+  end
+
+  test "each login is checked once, when the link is first up", c do
+    me = self()
+    write = fn fun -> {:ok, Store.transaction(c.node, fn -> fun.(c.node) end)} end
+    check = &send(me, {:checked, &1})
+    given = [accounts: ~w(work home), write: write, check: check]
+    facts = start_supervised!({Facts, given})
+    :sys.get_state(facts)
+    refute_received {:checked, _}
+
+    for _ <- 1..2, do: Facts.up(facts)
+    assert_receive {:checked, "work"}
+    assert_receive {:checked, "home"}
+    :sys.get_state(facts)
+    refute_received {:checked, _}
+
+    # Started again under a link that is up, it hears of no new one.
+    stop_supervised!(Facts)
+    start_supervised!({Facts, given ++ [up?: fn -> true end]})
+    assert_receive {:checked, "work"}
+    assert_receive {:checked, "home"}
+  end
+
+  test "a host's rows go with its accounts, and with the host", c do
+    db = c.instance
+
+    for host <- ~w(mac pi), a <- ~w(work home) do
+      body = %{login("logged_out", %{"refused_at" => 1}) | "account" => a}
+      {:ok, [], [_]} = Hosts.apply_fact(db, "ws", host, fact(1, body))
+    end
+
+    :ok = Table.put_loan(db, %{host: "mac", account: "home"}, n: 7)
+    names = &%{kind: "accounts", n: 2, body: %{"accounts" => &1}}
+    say = &Hosts.apply_fact(db, "ws", "mac", names.(&1))
+    assert say.(~w(work spare)) == {:ok, [], [%{topic: "logins:mac"}]}
+    assert say.(~w(work spare)) == {:ok, [], []}
+    assert say.([1]) == {:refused, :bad_login}
+    assert Hosts.apply_fact(db, "ws", "ws", names.([])) == {:refused, {:own_host, "ws"}}
+
+    assert Enum.sort(Map.keys(Hosts.rows(db))) == [
+             {"mac", "work"},
+             {"pi", "home"},
+             {"pi", "work"}
+           ]
+
+    assert Hosts.keep(db, ["pi"]) == :ok
+    assert Enum.sort(Map.keys(Hosts.rows(db))) == [{"pi", "home"}, {"pi", "work"}]
+    # The number of a send never goes back, whoever goes.
+    assert %{n: 7} = Table.loan(db, %{host: "mac", account: "home"})
   end
 
   test "two hosts that lose one account are two rows, the instance's own a third", c do

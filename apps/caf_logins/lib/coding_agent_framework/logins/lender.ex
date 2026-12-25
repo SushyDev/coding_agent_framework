@@ -18,6 +18,10 @@ defmodule CodingAgentFramework.Logins.Lender do
   it has, when that copy's token ends, and why the last send did not end well. It never has a
   token, and neither has this process's state: the file is read again at each tick.
 
+  A host that tells that a login waits for a copy has none that works, as after it was set up again.
+  The link's transaction then clears that hash (`Logins.Hosts.apply_fact/4`), so the same copy goes
+  once more. The answer of a send from before that is not kept.
+
   On macOS Claude Code keeps the workstation's login in the Keychain, so there is no file, and
   nothing is lent from there.
 
@@ -170,7 +174,8 @@ defmodule CodingAgentFramework.Logins.Lender do
       n = row.n + 1
       send = s.send
       :ok = Table.put_loan(s.db, loan, n: n)
-      run(s, {:send, loan}, fn -> send.(loan, {n, copy}) end, Map.take(copy, [:hash, :ends_at]))
+      of = {row.waits, Map.take(copy, [:hash, :ends_at])}
+      run(s, {:send, loan}, fn -> send.(loan, {n, copy}) end, of)
     else
       s
     end
@@ -191,10 +196,10 @@ defmodule CodingAgentFramework.Logins.Lender do
     %{s | running: Map.put(s.running, ref, {key, of})}
   end
 
-  defp ended(s, {{:send, loan} = key, copy}, exit) do
+  defp ended(s, {{:send, loan} = key, {waits, copy}}, exit) do
     case exit do
       {:answer, :ok} ->
-        :ok = Table.put_loan(s.db, loan, hash: copy.hash, ends_at: copy.ends_at, problem: nil)
+        :ok = Table.sent(s.db, loan, waits, copy)
         %{s | due: Map.delete(s.due, key)}
 
       {:answer, {:refused, {:older, mark}}} ->
