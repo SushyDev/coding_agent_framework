@@ -230,6 +230,14 @@
 (* and CodingAgentFramework.Scheduler.Pool (`granted.runs`, over the       *)
 (* unreleased rows the grant reads).                                       *)
 (*                                                                         *)
+(* On a host with a limit the measure bars nothing (F-902): it only orders *)
+(* the hosts in the ranking, which this model leaves a choice. Free cores  *)
+(* come from the load, which counts every process that waits a moment, so  *)
+(* one run could take a host's measure to none while most of its cores     *)
+(* idled. The limit, the declared room and the veto bar there             *)
+(* (`MeasureOnlyOrders`). Break MeasureBars (the measure bars there too)   *)
+(* fails it.                                                              *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -272,7 +280,8 @@ Breaks == {
     "SilentWait",       \* a request no member can take in time waits for its deadline (F-635)
     "EarlyRefuse",      \* a request is refused `no_member` while a member may still take it in time
     "DrainEarly",       \* a held host is said drained while a lease on it is unreleased (F-716)
-    "RunsIgnored"       \* the grant does not read a host's most runs at once (F-820)
+    "RunsIgnored",      \* the grant does not read a host's most runs at once (F-820)
+    "MeasureBars"       \* the measure bars a host that names its most runs (F-902)
 }
 
 ASSUME Break \in Breaks
@@ -424,6 +433,10 @@ DeclaredRoom(r, h) ==
     /\ MemIn(On(h)) + NeedMem(r) <= MemOf[h]
     /\ h \in Limited /\ Break # "RunsIgnored" => Cardinality(On(h)) + 1 <= RunsOf[h]
 
+\* The measured room: the beat's free cores, less those granted since, hold r. A host that
+\* names its most runs has that limit in its place (F-902; not under MeasureBars).
+MeasuredRoom(r, h) == NeedCores[r] <= meas[h] \/ (h \in Limited /\ Break # "MeasureBars")
+
 \* A whole run takes a host with nothing else on it, and nothing goes beside one.
 Alone(r, h) ==
     /\ Whole[r] => On(h) = {}
@@ -572,7 +585,7 @@ Grant(r, h) ==
     /\ ~away[h]
     /\ ~seen[h] \/ Break = "GrantWhileHeld"
     /\ quiet[h] = "no"
-    /\ NeedCores[r] <= meas[h]
+    /\ MeasuredRoom(r, h)
     /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
     /\ Alone(r, h) \/ Break = "WholeShared"
     /\ CopyFree(r, h) \/ Break = "BesideOwn"
@@ -583,7 +596,7 @@ Grant(r, h) ==
     /\ next' = next + 1
     /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> next, st |-> "granted", lost |-> FALSE,
                                 stop |-> FALSE, ws |-> Break = "RemoteTakesWs"]}
-    /\ meas' = [meas EXCEPT ![h] = @ - NeedCores[r]]
+    /\ meas' = [meas EXCEPT ![h] = IF @ < NeedCores[r] THEN 0 ELSE @ - NeedCores[r]]
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, held, seen, said, waits, result, hs, age, veto, away, tried>>
 
 \* The placement on the granted host, sent once the host answers while it is live and its
@@ -916,6 +929,15 @@ RoomHolds ==
 \* A host that names its most runs never holds more unreleased leases than that (F-820): every
 \* lease not yet released, so every one whose job has not ended or whose end is not yet read.
 RunsHold == \A h \in Limited : Cardinality(On(h)) <= RunsOf[h]
+
+\* A host that names its most runs takes a run its limit, its declared room and its veto leave
+\* room for, whatever its last beat measured free (F-902).
+MeasureOnlyOrders ==
+    \A r \in Runs, h \in Limited :
+        (/\ rq[r] = "queued" /\ waits[r] /\ next <= MaxGrants
+         /\ hs[h] = "live" /\ age[h] = 0 /\ ~veto[h] /\ ~away[h] /\ ~seen[h] /\ quiet[h] = "no"
+         /\ Fits(r, h) /\ DeclaredRoom(r, h) /\ Alone(r, h) /\ CopyFree(r, h))
+        => ENABLED Grant(r, h)
 
 \* A run has at most one lease it still counts as its grant.
 NoDoubleGrant ==

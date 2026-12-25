@@ -100,6 +100,25 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
              ["leased", "mem", "loaded", "since", "small"]
   end
 
+  # F-902, Pool.tla's MeasureOnlyOrders.
+  test "a host that names its runs takes one with no core measured free, and comes last" do
+    loaded = host("loaded", "linux", 18, %{free_cores: 0, runs: 6})
+    one = %{granted: %{cores: 1, mem: 0, runs: 1, whole: false}, since: %{cores: 1, mem: 0}}
+    idle = host("idle", "linux", 2, %{runs: 1})
+
+    assert names(Place.rank(needs(%{}), [Map.merge(loaded, one), idle], [])) == ["idle", "loaded"]
+
+    # Its limit, its declared cores, its memory's measure and a veto bar it as before.
+    at_limit = put_in(Map.merge(loaded, one), [:granted, :runs], 6)
+    leased = put_in(Map.merge(loaded, one), [:granted, :cores], 18)
+    no_mem = %{loaded | free_mem: 0}
+    assert Place.why_not(needs(%{}), at_limit) == :full
+    assert Place.why_not(needs(%{}), leased) == :full
+    assert Place.why_not(needs(%{mem_per_core: 1}), no_mem) == :full
+    veto = [{:cpu, 95.0, 90.0}]
+    assert Place.why_not(needs(%{}), %{loaded | veto: veto}) == {:pressure, veto}
+  end
+
   test "with history, the faster host comes first, by the median of its own runs" do
     hosts = [host("slow", "linux", 16), host("fast", "linux", 4)]
 
@@ -164,11 +183,13 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
           whole <- boolean(),
           s_cores <- integer(0..cores),
           s_mem <- integer(0..mem),
-          has <- gen_labels()
+          has <- gen_labels(),
+          limit <- member_of([nil, 1, 3])
         ) do
       %{
         name: nil,
         has: has,
+        runs: limit,
         os: os,
         cores: cores,
         mem: mem,
@@ -224,7 +245,9 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
         assert h.veto in [nil, false]
         assert h.granted.cores + needs.cores <= h.cores
         assert h.granted.mem + mem <= h.mem
-        assert needs.cores <= h.free_cores - h.since.cores
+        # The measure bars only a host with no limit of its own (F-902).
+        if h.runs == nil, do: assert(needs.cores <= h.free_cores - h.since.cores)
+        assert h.runs == nil or h.granted.runs < h.runs
         assert mem <= h.free_mem - h.since.mem
         refute h.granted.whole
         if needs.whole, do: assert(h.granted.runs == 0)

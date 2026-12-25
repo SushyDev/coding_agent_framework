@@ -37,8 +37,8 @@ defmodule CodingAgentFramework.PoolRunsTest do
     %{opts: opts, world: world}
   end
 
-  # One beat of host a: 16 cores, all of them measured free.
-  defp beat(ctx) do
+  # One beat of host a: 16 cores, all of them measured free unless `fields` says otherwise.
+  defp beat(ctx, fields \\ %{}) do
     Agent.update(ctx.world, fn w ->
       row = %{
         host: "a",
@@ -53,7 +53,7 @@ defmodule CodingAgentFramework.PoolRunsTest do
         expires_at: w.now + 2_000
       }
 
-      put_in(w.beats["a"], row)
+      put_in(w.beats["a"], Map.merge(row, fields))
     end)
   end
 
@@ -95,6 +95,23 @@ defmodule CodingAgentFramework.PoolRunsTest do
     # A call after the whole pass: a is full again, and r4 was not granted in it.
     assert {:queued, %{members: [{"a", :full}]}} = Scheduler.request(s, pool("r5"))
     refute_received {:lease, "r4", _}
+  end
+
+  # F-902: one suite's load left no core free by the measure while the host was mostly idle.
+  test "a load over its cores bars no run under the limit, and a pressure veto does", ctx do
+    beat(ctx, %{free_cores: 0})
+    s = start(ctx.opts)
+    assert {:ok, %{host: "a"}} = Scheduler.request(s, pool("r1"))
+
+    veto = [{:cpu, 95.0, 90.0}]
+    beat(ctx, %{free_cores: 0, veto: veto})
+
+    assert {:queued, %{members: [{"a", {:pressure, ^veto}}]}} = Scheduler.request(s, pool("r2"))
+
+    beat(ctx, %{free_cores: 0})
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r2", {:ok, %{host: "a"}}}, scaled(5_000)
+    assert {:queued, %{members: [{"a", :full}]}} = Scheduler.request(s, pool("r3"))
   end
 
   test "a restart reads the count from the rows", ctx do

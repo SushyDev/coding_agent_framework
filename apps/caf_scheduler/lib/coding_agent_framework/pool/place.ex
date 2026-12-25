@@ -17,7 +17,8 @@ defmodule CodingAgentFramework.Pool.Place do
     * `name`, `os` (`"linux"` or `"darwin"`), `cores` and `mem` (bytes): what it has;
     * `has` (optional, none by default): the labels its config entry declares;
     * `runs` (optional, nil by default for no limit): the most runs its config entry lets it
-      hold at once (F-820, `Pool.tla`'s `DeclaredRoom`), against `granted.runs`;
+      hold at once (F-820, `Pool.tla`'s `DeclaredRoom`), against `granted.runs`. On a host that
+      names it, `free_cores` bars no run and only orders (F-902, `MeasureOnlyOrders`);
     * `free_cores` and `free_mem` (bytes): what its last beat measured free;
     * `veto`: nil or false, or why its pressure bars new work;
     * `granted` (optional, none by default): `%{cores: n, mem: bytes, runs: n, whole: boolean}`,
@@ -108,7 +109,8 @@ defmodule CodingAgentFramework.Pool.Place do
   has, and every label the needs name among its `has`), is not vetoed, keeps a `whole` run alone (nothing granted there for a whole run, and
   nothing beside a whole one), holds fewer leases than its `runs` (F-820), and has room: the
   cores and memory granted there and the run's within what it has, and the run's within what
-  its beat measured free less what was granted since. The rest go by estimate: the median of the host's own durations; with none there,
+  its beat measured free less what was granted since (the memory alone on a host that names its
+  `runs`, F-902). The rest go by estimate: the median of the host's own durations; with none there,
   the median over every host's runs, each scaled by its host's cores against this host's
   (rows of a host not given are left out, as their cores are unknown); with none at all, by free
   cores, most first. Ties go by name.
@@ -187,6 +189,8 @@ defmodule CodingAgentFramework.Pool.Place do
       iex> runs = %{cores: 1, mem: 0, runs: 1, whole: false}
       iex> Place.why_not(needs, host |> Map.put(:runs, 1) |> Map.put(:granted, runs))
       :full
+      iex> Place.why_not(needs, %{host | free_cores: 0} |> Map.put(:runs, 1))
+      nil
       iex> Place.why_not(needs, %{name: "b", has: ["browser"], out: :no_beat})
       :no_beat
   """
@@ -299,14 +303,19 @@ defmodule CodingAgentFramework.Pool.Place do
   defp runs?(host), do: host[:runs] == nil or granted(host).runs < host.runs
 
   # Room by what it declared, against its leases, and by what it measured, against the grants
-  # since that beat (Pool.tla's DeclaredRoom and its measure).
+  # since that beat (Pool.tla's DeclaredRoom and MeasuredRoom).
   defp room?(needs, host) do
     granted = granted(host)
     since = since(host)
 
     granted.cores + needs.cores <= host.cores and granted.mem + mem(needs) <= host.mem and
-      needs.cores <= host.free_cores - since.cores and mem(needs) <= host.free_mem - since.mem
+      cores_free?(needs, host) and mem(needs) <= host.free_mem - since.mem
   end
+
+  # F-902: free cores come from the load, which counts each process that waits a moment, so one
+  # run can take the measure to none on a host that is mostly idle. Where the entry names `runs`,
+  # that limit and the pressure veto hold the host instead.
+  defp cores_free?(needs, host), do: host[:runs] != nil or needs.cores <= free_cores(host)
 
   defp estimate(host, history, scaled) do
     case for(%{host: h, duration: d} <- history, h == host.name, do: d) do
