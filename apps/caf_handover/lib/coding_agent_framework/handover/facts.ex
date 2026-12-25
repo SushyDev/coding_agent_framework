@@ -26,6 +26,23 @@ defmodule CodingAgentFramework.Handover.Facts do
       {:not_read, :model}
       iex> Facts.read(nil, want)
       :not_running
+
+  **The settings** (F-895) are a fourth fact, read only when the caller gives them: the agent's
+  state as `CodingAgentFramework.Settings.State` answers it, and the old keys its last hand-over
+  was for (`tried`), each with its `since`. An agent whose program is right is old while a key is
+  old and was not tried since its present declaration. A key tried is not asked for again, since
+  a restart did not change it. The facts then name every old key. Any state but `:old` asks for
+  nothing: a restart helps neither `:unknown` nor `:overridden`.
+
+      iex> alias CodingAgentFramework.Handover.Facts
+      iex> want = %{release: "2.1.322", model: "m-1"}
+      iex> row = %{alive: :live, version: "2.1.322", line_model: "m-1", account: "w"}
+      iex> state = %{state: :old, old: [%{key: "autoCompactWindow", since: 7}]}
+      iex> Facts.read(row, want, %{state: state, tried: %{}})
+      {:old, %{release: "2.1.322", model: "m-1", account: "w", settings: %{"autoCompactWindow" => 7}}}
+      iex> {:current, _} = Facts.read(row, want, %{state: state, tried: %{"autoCompactWindow" => 7}})
+      iex> Facts.read(row, want, %{state: %{state: :judging, old: []}, tried: %{}})
+      {:not_read, :settings}
   """
 
   @type reading :: nil | %{required(:alive) => atom, optional(atom) => term}
@@ -34,23 +51,62 @@ defmodule CodingAgentFramework.Handover.Facts do
           required(:model) => String.t(),
           optional(:account) => String.t()
         }
-  @type facts :: %{release: String.t(), model: String.t(), account: String.t() | nil}
+  @type keys :: %{String.t() => integer}
+  @type settings :: nil | %{state: nil | map, tried: keys}
+  @type facts :: %{
+          required(:release) => String.t(),
+          required(:model) => String.t(),
+          required(:account) => String.t() | nil,
+          optional(:settings) => keys
+        }
   @type t ::
           :not_running
-          | {:not_read, :release | :model | :account}
+          | {:not_read, :release | :model | :account | :settings}
           | {:current, facts}
           | {:old, facts}
 
   @doc """
   Judges a reading against `want`, the release, model and optional account the app declares
-  for the agent.
+  for the agent, and against its `settings` when given.
   """
-  @spec read(reading, want) :: t
-  def read(nil, %{release: _, model: _}), do: :not_running
+  @spec read(reading, want, settings) :: t
+  def read(reading, want, settings \\ nil), do: reading |> program(want) |> settings(settings)
 
-  def read(%{alive: alive}, %{release: _, model: _}) when alive != :live, do: :not_running
+  # Only an agent whose program is right waits for its settings to be judged: any other is handed
+  # over whatever they are, and its start takes the newest.
+  defp settings(read, nil), do: read
+  defp settings({:current, _}, %{state: nil}), do: {:not_read, :settings}
+  defp settings({:current, _}, %{state: %{state: :judging}}), do: {:not_read, :settings}
 
-  def read(%{} = row, %{release: release, model: model} = want) do
+  defp settings({kind, facts}, %{state: %{state: state} = found, tried: tried})
+       when kind in [:current, :old] and state != :judging do
+    old = if state == :old, do: Map.new(found.old, &{&1.key, &1.since}), else: %{}
+    untried? = Enum.any?(old, fn {key, since} -> tried[key] != since end)
+    {if(untried?, do: :old, else: kind), Map.put(facts, :settings, old)}
+  end
+
+  defp settings(read, _settings), do: read
+
+  @doc """
+  Whether `facts` read the target's release, model and account: such an agent needs no other
+  program, only a restart in place.
+
+      iex> target = %{release: "2.1.322", model: "m-1", account: nil}
+      iex> facts = %{release: "2.1.322", model: "m-1", account: "w"}
+      iex> CodingAgentFramework.Handover.Facts.program_right?(facts, target)
+      true
+  """
+  @spec program_right?(facts, map) :: boolean
+  def program_right?(facts, target) do
+    facts.release == target.release and facts.model == target.model and
+      target.account in [nil, facts.account]
+  end
+
+  defp program(nil, %{release: _, model: _}), do: :not_running
+
+  defp program(%{alive: alive}, %{release: _, model: _}) when alive != :live, do: :not_running
+
+  defp program(%{} = row, %{release: _, model: _} = want) do
     cond do
       not text?(row[:version]) ->
         {:not_read, :release}
@@ -63,8 +119,8 @@ defmodule CodingAgentFramework.Handover.Facts do
 
       true ->
         facts = %{release: row.version, model: row.line_model, account: row[:account]}
-        right = facts.release == release and facts.model == model and account_right?(facts, want)
-        if right, do: {:current, facts}, else: {:old, facts}
+        target = Map.put_new(want, :account, nil)
+        if program_right?(facts, target), do: {:current, facts}, else: {:old, facts}
     end
   end
 
@@ -91,9 +147,6 @@ defmodule CodingAgentFramework.Handover.Facts do
       other -> other
     end
   end
-
-  defp account_right?(facts, %{account: account}), do: facts.account == account
-  defp account_right?(_facts, _want), do: true
 
   defp text?(value), do: is_binary(value) and value != ""
 end

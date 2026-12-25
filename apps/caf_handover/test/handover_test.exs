@@ -4,7 +4,10 @@ defmodule CodingAgentFramework.HandoverTest do
   # from a stand-in `read:`; each test waits on the queue's own `handover` cue.
   use ExUnit.Case, async: true
 
+  @moduletag :capture_log
+
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Handover, Store}
   alias CodingAgentFramework.Handover.{Config, Table}
@@ -43,7 +46,11 @@ defmodule CodingAgentFramework.HandoverTest do
         notify: &send(test, {:cue, &1}),
         clock: fn -> Agent.get(ctx.clock, & &1) end,
         safe: &safe(ctx.plans, &1),
-        refresh: fn agent, _target, key -> refresh(ctx.plans, test, agent, key) end,
+        refresh: fn agent, target, key ->
+          send(test, {:target, agent, target})
+          refresh(ctx.plans, test, agent, key)
+        end,
+        settings: fn -> Agent.get(ctx.facts, &Map.fetch!(&1, :settings)) end,
         act: &act(ctx.plans, &1)
       ] ++ opts
 
@@ -507,6 +514,189 @@ defmodule CodingAgentFramework.HandoverTest do
     assert %{state: :waiting, reason: {:held, "a"}} = rows(pid)["b"]
   end
 
+  describe "declared settings (F-895)" do
+    test "a main on old settings is restarted once, and a key it did not change asks no more",
+         ctx do
+      runs(ctx, "a", @release)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5})})
+      plan(ctx, [{:claim, 1}, {:claim, 2}])
+      pid = start(ctx, on(~w(a)))
+      restart = %{release: @release, model: "m-1", account: nil, restart: true}
+      assert_receive {:target, "a", ^restart}
+      ends(ctx, pid, 1, "verified")
+
+      assert %{settings: %{tried: %{rev: 1, keys: %{"theme" => 5}}}} =
+               row_when(pid, "a", &done?/1)
+
+      # Its new start's answer: the restart left the key as it was.
+      cue(pid)
+      stuck = &(&1.reason == {:still_old, ["theme"]})
+      assert %{state: :done, attempt: 1} = row_when(pid, "a", stuck)
+
+      # A declaration of another key, which its launch did not need, asks nothing either.
+      declares(ctx, 2, %{"a" => old(%{"theme" => 5})})
+      cue(pid)
+      assert %{attempt: 1} = row_when(pid, "a", &(&1.state == :current and stuck.(&1)))
+
+      declares(ctx, 3, %{"a" => old(%{"theme" => 9})})
+      cue(pid)
+      assert %{attempt: 2, reason: :stopping} = row_when(pid, "a", &(&1.act == 2))
+      assert_receive {:target, "a", ^restart}
+      assert Agent.get(ctx.plans, & &1.asked) == 2
+    end
+
+    test "only a judged old state asks: judging waits, and the rest are current", ctx do
+      for a <- ~w(a b c d), do: runs(ctx, a, @release)
+      states = %{"a" => %{state: :judging, old: []}, "b" => %{state: :unknown, old: []}}
+      declares(ctx, 1, Map.put(states, "c", %{state: :overridden, old: []}))
+      pid = start(ctx, on(~w(a b c d)))
+
+      assert %{
+               "a" => %{state: :waiting, reason: {:not_read, :settings}},
+               "b" => %{state: :current, reason: nil},
+               "c" => %{state: :current, reason: nil},
+               "d" => %{state: :waiting, reason: {:not_read, :settings}}
+             } = rows(pid)
+
+      # A state no read gave leaves every row as it was.
+      Agent.update(ctx.facts, &Map.put(&1, :settings, {:refused, {:sqlite, :busy}}))
+      cue(pid)
+      assert %{"a" => %{reason: {:not_read, :settings}}, "b" => %{state: :current}} = rows(pid)
+      assert Agent.get(ctx.plans, & &1.asked) == 0
+    end
+
+    test "without the app's word no settings are read, and none restarts a main", ctx do
+      runs(ctx, "a", @release)
+      # No `settings` in the facts: a read of them would raise.
+      pid = start(ctx, config(~w(a)))
+      cue(pid)
+      assert %{"a" => %{state: :current, settings: nil}} = rows(pid)
+    end
+
+    test "an old program is handed over as before, and its start takes the settings too", ctx do
+      runs(ctx, "a", @old)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5})})
+      plan(ctx, [{:claim, 1}])
+      pid = start(ctx, on(~w(a)))
+      assert_receive {:target, "a", target}
+      refute Map.has_key?(target, :restart)
+      runs(ctx, "a", @release)
+      declares(ctx, 1, %{"a" => %{state: :current, old: []}})
+      ends(ctx, pid, 1, "verified")
+      assert %{reason: nil, attempt: 1} = row_when(pid, "a", &done?/1)
+    end
+
+    test "a declaration during a restart judges the main again before the next one begins",
+         ctx do
+      for a <- ~w(a b), do: runs(ctx, a, @release)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5}), "b" => old(%{"theme" => 5})})
+      plan(ctx, [{:claim, 1}])
+      pid = start(ctx, on(~w(a b), %{first: ["a"]}))
+      row_when(pid, "a", &(&1.act == 1))
+      judging = %{state: :judging, old: []}
+      declares(ctx, 2, %{"a" => judging, "b" => old(%{"theme" => 8})})
+      ends(ctx, pid, 1, "verified")
+      row_when(pid, "a", &(&1.reason == {:not_read, :settings}))
+      assert %{"b" => %{state: :waiting, reason: {:behind, "a"}}} = rows(pid)
+
+      # Its launch had taken the second declaration already: one restart was enough.
+      declares(ctx, 2, %{"a" => %{state: :current, old: []}, "b" => old(%{"theme" => 8})})
+      cue(pid)
+      row_when(pid, "b", &(&1.state == :handing_over))
+      assert %{"a" => %{state: :current, attempt: 1}} = rows(pid)
+    end
+
+    # `Handover.tla`'s FailureIsHeld and DeclareKeepsFailures.
+    test "a declaration hides no failure of the act under way, and releases none", ctx do
+      for a <- ~w(a b), do: runs(ctx, a, @release)
+      states = %{"a" => old(%{"theme" => 5}), "b" => old(%{"theme" => 5})}
+      declares(ctx, 1, states)
+      plan(ctx, [{:claim, 1}])
+      pid = start(ctx, on(~w(a b)))
+      row_when(pid, "a", &(&1.act == 1))
+      declares(ctx, 2, states)
+      ends(ctx, pid, 1, "failed", ["down", "x", "y"])
+      assert %{settings: %{tried: nil}} = row_when(pid, "a", &(&1.state == :failed))
+
+      declares(ctx, 3, states)
+      cue(pid)
+      assert %{"a" => %{state: :failed}, "b" => %{reason: {:held, "a"}}} = rows(pid)
+    end
+
+    test "a refused stop uses up no restart", ctx do
+      runs(ctx, "a", @release)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5})})
+      plan(ctx, [{:claim, 5}, {:claim, 2}])
+      pid = start(ctx, on(~w(a)))
+      refused(ctx, pid, "turn")
+      assert %{settings: %{tried: nil}} = row_when(pid, "a", &(&1.reason == :turn))
+      runs(ctx, "a", @release, "m-1", 2)
+      cue(pid)
+      assert %{attempt: 2} = row_when(pid, "a", &(&1.act == 2))
+    end
+
+    test "a restart refused as no restart waits, and holds nothing", ctx do
+      for a <- ~w(a b), do: runs(ctx, a, @release)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5}), "b" => old(%{"theme" => 5})})
+      why = {:not_a_restart, %{release: @old, model: "m-1", account: "w"}}
+      plan(ctx, [{:answer, {:refused, why}}, {:claim, 2}])
+      pid = start(ctx, on(~w(a b)))
+      assert %{state: :waiting} = row_when(pid, "a", &(&1.reason == why))
+      assert %{act: 2} = row_when(pid, "b", &(&1.act == 2))
+    end
+
+    test "a queue that restarts asks again for a restart in place, under the same key", ctx do
+      runs(ctx, "a", @release)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5})})
+      start(ctx, on(~w(a)))
+      assert_receive {:asked_for, "a", key}
+      assert_receive {:target, "a", %{restart: true}}
+      :ok = stop_supervised(:handover)
+      # The new start's judge may not have answered yet.
+      declares(ctx, 1, %{"a" => %{state: :judging, old: []}})
+      start(ctx, on(~w(a)))
+      assert_receive {:asked_for, "a", ^key}
+      assert_receive {:target, "a", %{restart: true}}
+    end
+
+    test "each restart asked for is one line, with the agent and its old keys", ctx do
+      runs(ctx, "a", @release)
+      declares(ctx, 1, %{"a" => old(%{"theme" => 5, "autoCompactWindow" => 5})})
+
+      log =
+        capture_log(fn ->
+          start(ctx, on(~w(a)))
+          assert_receive {:asked_for, "a", _key}
+        end)
+
+      line = "asks for a restart of a, whose settings are old: autoCompactWindow, theme"
+      assert length(String.split(log, line)) == 2
+      refute log =~ "private"
+    end
+  end
+
+  defp on(agents, lists \\ %{}), do: config(agents, Map.put(lists, :settings, true))
+
+  defp declares(ctx, rev, agents) do
+    answer = {:ok, %{declared: %{rev: rev, at: rev, by: "op"}, agents: agents}}
+    Agent.update(ctx.facts, &Map.put(&1, :settings, answer))
+  end
+
+  # An agent's state with old `keys`, each with its `since`, as `Settings.State` answers it.
+  defp old(keys) do
+    old = for {key, since} <- keys, do: %{key: key, since: since, runs: {:value, "private"}}
+    %{state: :old, old: old}
+  end
+
+  defp cue(pid), do: Handover.cue(pid, %{topic: "settings:ws", ids: []})
+  defp done?(row), do: row.state == :done
+
+  # Once the queue took the act, so the stand-in has claimed it.
+  defp ends(ctx, pid, id, outcome, reason \\ nil) do
+    row_when(pid, "a", &(&1.act == id))
+    settle(ctx, pid, key("a", id), outcome, reason)
+  end
+
   defp safe(plans, reading) do
     case Agent.get(plans, & &1.safe) do
       safe when is_function(safe, 1) -> safe.(reading)
@@ -549,6 +739,9 @@ defmodule CodingAgentFramework.HandoverTest do
       {:claim_hold, id} ->
         claim(plans, key, id)
         hold()
+
+      {:answer, answer} ->
+        answer
 
       :hold ->
         hold()
@@ -603,7 +796,8 @@ defmodule CodingAgentFramework.HandoverTest do
       target: %{release: @release, model: "m-1", account: nil},
       facts: nil,
       act: nil,
-      passed: nil
+      passed: nil,
+      settings: nil
     }
   end
 end

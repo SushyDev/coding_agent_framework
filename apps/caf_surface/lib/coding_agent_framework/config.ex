@@ -413,7 +413,8 @@ defmodule CodingAgentFramework.Config do
     default;
 
   - `handover`: the main sessions handed over to a new release, model or account (F-788),
-    `%{release:, agents: %{name => %{model:, account:}}, first: [], last: []}`, as
+    `%{release:, agents: %{name => %{model:, account:}}, first: [], last: []}`, and with
+    `settings: true` restarted in place for declared settings only a start reads (F-895), as
     `CodingAgentFramework.Handover.Config.new/1` checks it. The tree starts
     `CodingAgentFramework.Handover` with it, last. A declaration out of shape is refused
     `{:refused, {:bad, :handover, why}}`. With none, there is no queue at all. Agents only;

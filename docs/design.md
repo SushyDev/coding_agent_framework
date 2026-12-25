@@ -4804,8 +4804,8 @@ read (`answer_dialog/5`'s `at:`), so one meant for a menu that has gone never pr
 The trust and imports dialogs show once a start, so for them a read and a kind are one key.
 
 **The handover** (F-788, `Handover.tla`). The app may declare `handover: %{release:, agents:
-%{name => %{model:, account:}}, first: [], last: []}`: the Claude Code release it wants and,
-per main session, the model and, optionally, the account. With no `handover` there is no
+%{name => %{model:, account:}}, first: [], last: [], settings: false}`: the Claude Code release it
+wants and, per main session, the model and, optionally, the account. With no `handover` there is no
 `Handover` process at all. `Handover` hands each named agent over, one at a time and each at a
 safe moment, by the `Mover`'s refresh (`Mover.refresh/5` with `account:`), and verifies each.
 A refresh is verified only by a drawing its new process made (F-899, `Move.tla`'s `BaseRead` and
@@ -4814,24 +4814,35 @@ read is the base, its digest (`line_digest`) on the row, and one that differs is
 With `restart: true` a refresh restarts the session in place, on the row's own release, model and
 account, so that it reads the settings only a start reads (F-899, `Move.tla`'s `Restart`). The
 report's release alone ends it, and the act's answer names the model reported.
-Its rows survive a restart. It is the last part of the tree, so its end restarts no other
+
+With `settings: true` the queue asks for that restart by itself (F-895, `Handover.tla`'s
+`Declare`). It is `false` by default, so no app sees its mains restart by a default. A main asks
+only when its release, model and account are right and `settings_state/1` reads it `:old`; `:unknown`
+and `:overridden` never ask, since a restart helps neither. A main not judged yet waits. Each old key
+is tried once for each value declared: the row's `settings` keeps the keys of the last hand-over done.
+The settings are no part of the target, so a declaration made during an act hides no failure of it
+and releases none. An open held wait (F-888) does not stop a restart, since its wake reaches the
+new process. Each restart asked for is one log line, with the agent and the old keys.
+
+The rows of `Handover` survive a restart. It is the last part of the tree, so its end restarts no other
 part.
 
 `Handover.rows(handover)` answers `{:ok, rows}` or an unknown. A row is `%{agent, state,
-reason, since, attempt, target, facts, act, passed}`. `target` and `facts` are `%{release,
+reason, since, attempt, target, facts, act, passed, settings}`. `target` and `facts` are `%{release,
 model, account}`; with no `account` declared, the agent's own account is right. `passed` is
 `nil` or `%{by, at}`. Its cue topic is `handover`, sent on each row change. The states and their
 reasons:
 
-- `:current`: its facts read the target.
+- `:current`: its facts read the target. Its reason is `nil`, or `{:still_old, keys}` for settings a
+  restart did not change.
 - `:waiting`: `{:behind, agent}` (an agent before it is not settled, or another agent's act is
   under way), `{:held, agent}` (a failure holds the queue), `:not_running`, `{:not_read,
-  :release | :model | :account}`, or why the last stop was refused, each by its own name:
+  :release | :model | :account | :settings}`, or why the last stop was refused, each by its own name:
   `:turn`, `{:background, id, summary}`, `:sending`, `:draft`, `:dialog`, and `:not_begun` for
   an act the `Mover` swept as not begun.
 - `:handing_over`: `:stopping`, `{:verifying, since}`, `{:stopping_new, reason}` (a wrong new
   process, stopped on its safe read), `:returning`.
-- `:done`: it reported the target in force now.
+- `:done`: it reported the target in force now. Its reason is as `:current`'s.
 - `:failed`: `%{outcome: :back | :down | :kept, new: reason, old: reason | nil}`. `:kept` means
   the process was never touched: `new` is `{:refused, why}` and `old` is `nil`. Every outcome
   holds the queue.

@@ -41,7 +41,8 @@ defmodule CafMover.MixProject do
       {:caf_shell, in_umbrella: true, only: :test},
       {:caf_stream, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},
-      {:caf_tmux, in_umbrella: true, only: :test}
+      {:caf_tmux, in_umbrella: true, only: :test},
+      {:caf_waits, in_umbrella: true, only: :test}
     ]
   end
 end

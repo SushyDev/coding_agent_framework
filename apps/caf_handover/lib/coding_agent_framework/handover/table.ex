@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Handover.Table do
   is its one writer; this module is its SQL.
 
   The columns a person or a query reads are plain: `agent`, `state`, `attempt`, `act` and
-  `since`. The rest of the row (`reason`, `target`, `facts`, `passed`) holds atoms and tuples
+  `since`. The rest of the row (`reason`, `target`, `facts`, `passed`, `settings`) holds atoms and tuples
   that must read back as they were, so it is one Erlang term in `data`, as `Mains`' starts are.
   A row's `target` is the target it was judged against, or, while it hands over, its act's.
 
@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.Handover.Table do
       iex> {:ok, db} = Table.open(path)
       iex> row = %{agent: "a-main", state: :waiting, reason: {:not_read, :model}, since: 5,
       ...>   attempt: 0, target: %{release: "r", model: "m", account: nil}, facts: nil,
-      ...>   act: nil, passed: nil}
+      ...>   act: nil, passed: nil, settings: nil}
       iex> Table.save(db, "ws", [row], [])
       :ok
       iex> Table.rows(db, "ws") == [row]
@@ -61,7 +61,7 @@ defmodule CodingAgentFramework.Handover.Table do
   def save(db, host, rows, gone) do
     Store.transaction(db, fn ->
       for r <- rows do
-        data = Map.take(r, [:reason, :target, :facts, :passed])
+        data = Map.take(r, [:reason, :target, :facts, :passed, :settings])
 
         Store.upsert(db, "handover_rows",
           host: host,
@@ -88,6 +88,8 @@ defmodule CodingAgentFramework.Handover.Table do
     # yet names (a part's refusal); `:safe` would raise on it, and the raise would end the
     # queue at each start until the tree's restart budget is spent.
     rest = :erlang.binary_to_term(data)
-    Map.merge(%{agent: agent, state: state, attempt: attempt, act: act, since: since}, rest)
+    row = %{agent: agent, state: state, attempt: attempt, act: act, since: since}
+    # A row an earlier build wrote has no `settings`.
+    row |> Map.put(:settings, nil) |> Map.merge(rest)
   end
 end

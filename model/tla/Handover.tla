@@ -39,7 +39,14 @@
 (*            `current`, and the queue never starts it. A `done` or        *)
 (*            `failed` row is not judged again by later facts under the    *)
 (*            same target: the row's facts show the difference, and only   *)
-(*            a new target judges it again;                                *)
+(*            a new target judges it again, or a declaration (below);      *)
+(*   the settings (F-895): the app declares some in the running tree, and  *)
+(*            a start alone reads them (`Declare`, once Settings judged    *)
+(*            it). They are a fact beside the target, not a part of it.    *)
+(*            An agent launched without the newest is restarted in place,  *)
+(*            in this same queue, once per declaration: a key that a      *)
+(*            restart does not change (`Stuck`) asks no second time. A     *)
+(*            declaration ends no hold, and changes no act under way;      *)
 (*   Mover    the refresh (Move.tla's Refresh), abstract here: its stop    *)
 (*            refused (a turn began, a draft, a row sending), or its new  *)
 (*            process up and then reporting what was wanted, or back on    *)
@@ -75,6 +82,8 @@ CONSTANTS
     MaxOutside,   \* starts of an agent outside the queue
     MaxRetries,   \* a person's retries of failed agents
     LostBegin,    \* the Mover's begin of a refresh may be lost (counted with the refusals)
+    MaxDeclares,  \* declarations, in a running tree, of settings that only a start reads
+    Stuck,        \* a start may leave such a setting as it was
     MayDrop,      \* a restart may drop agents from the app's `agents`
     Break         \* "none", or the guard removed (see Breaks)
 
@@ -93,7 +102,12 @@ Breaks == {
     "NoSweep",          \* an act whose begin was lost is settled by no one
     "DropRunning",      \* a dropped agent loses its row while its act runs
     "RestartEndsAll",   \* one agent's new target judges every agent again and ends every hold
-    "KeptIsRefusal"     \* a failure before the stop is read as a refused stop: judged again
+    "KeptIsRefusal",    \* a failure before the stop is read as a refused stop: judged again
+    "DoneStays",        \* a done or current row is not judged again at a declaration
+    "AsksAgain",        \* a setting still old after its restart asks for another
+    "TriedAtAsk",       \* a restart counts as tried at its ask, before a new process started
+    "DeclareIsTarget",  \* a declaration puts the open act on an old target: its failure is lost
+    "DeclareReleases"   \* a declaration ends the holds of failures
 }
 
 \* A list is a set in numeric order, since a .cfg holds no sequence. The code keeps the order
@@ -102,9 +116,9 @@ Firsts == First
 Lasts == Last
 
 ASSUME Break \in Breaks
-ASSUME \A c \in {MaxRefusals, MaxRestarts, MaxOutside, MaxRetries} : c \in Nat
+ASSUME \A c \in {MaxRefusals, MaxRestarts, MaxOutside, MaxRetries, MaxDeclares} : c \in Nat
 ASSUME MaxTargets \in Nat \ {0}
-ASSUME LostBegin \in BOOLEAN /\ MayDrop \in BOOLEAN
+ASSUME LostBegin \in BOOLEAN /\ MayDrop \in BOOLEAN /\ Stuck \in BOOLEAN
 ASSUME Agents \subseteq Nat /\ First \subseteq Agents /\ Last \subseteq Agents
 ASSUME Firsts \cap Lasts = {}
 
@@ -147,12 +161,20 @@ VARIABLES
     outside,   \* starts outside the queue so far
     passed,    \* agents a person passed (`passed` on the row): no longer before any other
     retries,   \* a person's retries so far
-    fresh      \* ghost: agent -> the act on its row was claimed in its attempt now
+    fresh,     \* ghost: agent -> the act on its row was claimed in its attempt now
+    decl,      \* the newest declaration of settings that only a start reads; 0: the first
+    has,       \* agent -> the declaration whose settings its process was launched with
+    tried,     \* agent -> the declaration its last hand-over done was asked for (on its row)
+    onDecl,    \* agent -> the declaration in force when its act was asked for
+    inPlace    \* agent -> its act restarts it in place: its program was right already
 
 \* What only a person's pass and retry change, and the attempt's own ghost.
 pvars == <<passed, retries, fresh>>
 \* What only the app's declaration changes, at a restart.
-cvars == <<target, named>>
+dvars == <<target, named>>
+\* What the declared settings add (F-895).
+svars == <<decl, has, tried, onDecl, inPlace>>
+cvars == <<dvars, svars>>
 
 vars == <<cvars, st, act, actOn, claims, asked, safe, refusals, held, runs, restarts, outside,
           pvars>>
@@ -168,20 +190,32 @@ Ends(a, s) == IF a \in named THEN s ELSE "gone"
 \* Its act runs: claimed and not yet reported or ended. A lost begin may still land.
 Running(b) == act[b] \in {"open", "lost", "up"}
 
-\* The state its facts give an agent that is not handing over.
-Judged(r, t) == IF r = t THEN "current" ELSE "waiting"
+\* A restart would give the agent newer settings, and none was done for them yet: d is the
+\* newest declaration, h the one its launch had, and k the one its last hand-over was for.
+Lacks(h, k, d) == h < d /\ (k < d \/ Break = "AsksAgain")
+SettingsOld(a) == Lacks(has[a], tried[a], decl)
+
+\* The state its facts give an agent that is not handing over: r its program, t the target, and
+\* old whether it lacks settings.
+JudgedBy(r, t, old) == IF r = t /\ ~old THEN "current" ELSE "waiting"
+Judged(a, r, t) == JudgedBy(r, t, SettingsOld(a))
+
+\* What a process started now was launched with: the newest, or, when one is stuck, as before.
+Launched(a) == IF Stuck THEN {has[a], decl} ELSE {decl}
 
 -----------------------------------------------------------------------------
 Init ==
     /\ target = [a \in Agents |-> 1] /\ named = Agents
     /\ runs \in [Agents -> {Unread, 0, 1}]
-    /\ st = [a \in Agents |-> Judged(runs[a], 1)]
+    /\ st = [a \in Agents |-> JudgedBy(runs[a], 1, FALSE)]
     /\ act = [a \in Agents |-> "none"] /\ actOn = [a \in Agents |-> 0]
     /\ claims = [a \in Agents |-> 0] /\ asked = [a \in Agents |-> FALSE]
     /\ safe = [a \in Agents |-> FALSE]
     /\ refusals = [a \in Agents |-> 0]
     /\ held = {} /\ restarts = 0 /\ outside = 0
     /\ passed = {} /\ retries = 0 /\ fresh = [a \in Agents |-> FALSE]
+    /\ decl = 0 /\ has = [a \in Agents |-> 0] /\ tried = [a \in Agents |-> 0]
+    /\ onDecl = [a \in Agents |-> 0] /\ inPlace = [a \in Agents |-> FALSE]
 
 \* A cue: one of its reads changes, the turn ends or begins, a draft is typed, and so on.
 Cue(a) ==
@@ -218,9 +252,13 @@ Ask(a) ==
        THEN /\ claims' = [claims EXCEPT ![a] = @ + 1]
             /\ act' = [act EXCEPT ![a] = "open"] /\ actOn' = [actOn EXCEPT ![a] = target[a]]
             /\ fresh' = [fresh EXCEPT ![a] = TRUE]
-       ELSE UNCHANGED <<claims, act, actOn, fresh>>
+            /\ onDecl' = [onDecl EXCEPT ![a] = decl]
+            /\ inPlace' = [inPlace EXCEPT ![a] = runs[a] = target[a]]
+            /\ tried' = IF Break = "TriedAtAsk" THEN [tried EXCEPT ![a] = decl] ELSE tried
+       ELSE UNCHANGED <<claims, act, actOn, fresh, onDecl, inPlace, tried>>
     /\ \E heard \in BOOLEAN : asked' = [asked EXCEPT ![a] = heard]
-    /\ UNCHANGED <<cvars, st, safe, refusals, held, runs, restarts, outside, passed, retries>>
+    /\ UNCHANGED <<dvars, decl, has, st, safe, refusals, held, runs, restarts, outside, passed,
+                   retries>>
 
 \* The refresh's stop refused it: the act settles as not begun and the agent is judged again.
 \* Its safe moment is read again only at a cue. In the code a cue is a change of its reading
@@ -229,7 +267,7 @@ Ask(a) ==
 Refused(a) ==
     /\ act[a] = "open" /\ refusals[a] < MaxRefusals
     /\ act' = [act EXCEPT ![a] = "none"]
-    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(runs[a], target[a]))]
+    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(a, runs[a], target[a]))]
     /\ refusals' = [refusals EXCEPT ![a] = @ + 1]
     /\ safe' = [safe EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<cvars, actOn, claims, asked, held, runs, restarts, outside, pvars>>
@@ -256,16 +294,17 @@ Lands(a) ==
 Swept(a) ==
     /\ act[a] = "lost" /\ Break # "NoSweep"
     /\ act' = [act EXCEPT ![a] = "none"]
-    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(runs[a], target[a]))]
+    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(a, runs[a], target[a]))]
     /\ safe' = [safe EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<cvars, actOn, claims, asked, refusals, held, runs, restarts, outside, pvars>>
 
-\* The old process is gone and the new one is up.
+\* The old process is gone and the new one is up, launched with the settings declared by then.
 Up(a) ==
     /\ act[a] = "open"
     /\ act' = [act EXCEPT ![a] = "up"] /\ runs' = [runs EXCEPT ![a] = Unread]
-    /\ UNCHANGED <<cvars, st, actOn, claims, asked, safe, refusals, held, restarts, outside,
-                   pvars>>
+    /\ \E h \in Launched(a) : has' = [has EXCEPT ![a] = h]
+    /\ UNCHANGED <<dvars, decl, tried, onDecl, inPlace, st, actOn, claims, asked, safe, refusals,
+                   held, restarts, outside, pvars>>
 
 \* Its status line reports its act's target.
 Reported(a) ==
@@ -277,39 +316,50 @@ Reported(a) ==
 \* The new start failed, died, reported another or nothing by its deadline: back on the old
 \* program, or left down. Or, before its stop, the act was refused and the process never
 \* touched (`kept`, F-849): its pick, its target's trust, or the app's account check said no,
-\* and its facts stay as they were.
+\* and its facts stay as they were. The way back is a start too, so it reads the settings; the
+\* program a restart in place goes back to is the target's own.
 Fails(a) ==
     /\ act[a] \in {"open", "up"}
-    /\ \/ act' = [act EXCEPT ![a] = "back"] /\ runs' = [runs EXCEPT ![a] = 0]
-       \/ act' = [act EXCEPT ![a] = "failed"] /\ runs' = [runs EXCEPT ![a] = Unread]
-       \/ act[a] = "open" /\ act' = [act EXCEPT ![a] = "kept"] /\ UNCHANGED runs
-    /\ UNCHANGED <<cvars, st, actOn, claims, asked, safe, refusals, held, restarts, outside,
-                   pvars>>
+    /\ \/ /\ act' = [act EXCEPT ![a] = "back"]
+          /\ runs' = [runs EXCEPT ![a] = IF inPlace[a] THEN actOn[a] ELSE 0]
+          /\ \E h \in Launched(a) : has' = [has EXCEPT ![a] = h]
+       \/ /\ act' = [act EXCEPT ![a] = "failed"]
+          /\ runs' = [runs EXCEPT ![a] = Unread] /\ UNCHANGED has
+       \/ act[a] = "open" /\ act' = [act EXCEPT ![a] = "kept"] /\ UNCHANGED <<runs, has>>
+    /\ UNCHANGED <<dvars, decl, tried, onDecl, inPlace, st, actOn, claims, asked, safe, refusals,
+                   held, restarts, outside, pvars>>
 
 \* The queue reads the act: done once its target was reported (under EarlyNext once the new
-\* process is up). An act on an old target leaves the agent judged by its facts.
+\* process is up). An act on an old target leaves the agent judged by its facts. Only here does
+\* its row say which declaration it was handed over for: a refused stop started no process. One
+\* declared after its launch still asks, and one its launch took already does not.
 Done(a) ==
     /\ st[a] = "handing_over"
     /\ act[a] = "moved" \/ (Break = "EarlyNext" /\ act[a] = "up")
-    /\ st' = [st EXCEPT ![a] =
-                Ends(a, IF actOn[a] = target[a] THEN "done" ELSE Judged(runs[a], target[a]))]
-    /\ UNCHANGED <<cvars, act, actOn, claims, asked, safe, refusals, held, runs, restarts,
-                   outside, pvars>>
+    /\ tried' = [tried EXCEPT ![a] = onDecl[a]]
+    /\ LET old == Lacks(has[a], onDecl[a], decl) IN
+       st' = [st EXCEPT ![a] = Ends(a, IF actOn[a] = target[a] /\ ~old THEN "done"
+                                       ELSE JudgedBy(runs[a], target[a], old))]
+    /\ UNCHANGED <<dvars, decl, has, onDecl, inPlace, act, actOn, claims, asked, safe, refusals,
+                   held, runs, restarts, outside, pvars>>
 
 \* A failed act on the target fails the agent and holds the rest (under EarlyNext an agent
 \* counted done may fail later). A passed agent that fails again is a new failure: it holds
-\* again and is no longer passed. One on an old target, or of a dropped agent, holds nothing.
+\* again and is no longer passed. One on an old target, or of a dropped agent, holds nothing. A
+\* declaration made while it ran leaves it on its target, so its failure holds (under
+\* DeclareIsTarget it does not).
 Failed(a) ==
     /\ st[a] \in {"handing_over", "done"} /\ act[a] \in {"back", "failed", "kept"}
     /\ ~(act[a] = "kept" /\ Break = "KeptIsRefusal")
     /\ CASE a \notin named ->
               /\ st' = [st EXCEPT ![a] = "gone"]
               /\ UNCHANGED <<held, passed>>
-         [] actOn[a] = target[a] ->
+         [] a \in named /\ actOn[a] = target[a]
+                /\ (onDecl[a] = decl \/ Break # "DeclareIsTarget") ->
               /\ st' = [st EXCEPT ![a] = "failed"] /\ held' = held \cup {a}
               /\ passed' = passed \ {a}
          [] OTHER ->
-              /\ st' = [st EXCEPT ![a] = Judged(runs[a], target[a])]
+              /\ st' = [st EXCEPT ![a] = Judged(a, runs[a], target[a])]
               /\ UNCHANGED <<held, passed>>
     /\ UNCHANGED <<cvars, act, actOn, claims, asked, safe, refusals, runs, restarts, outside,
                    retries, fresh>>
@@ -320,7 +370,7 @@ Failed(a) ==
 KeptAgain(a) ==
     /\ Break = "KeptIsRefusal" /\ st[a] = "handing_over" /\ act[a] = "kept"
     /\ act' = [act EXCEPT ![a] = "none"]
-    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(runs[a], target[a]))]
+    /\ st' = [st EXCEPT ![a] = Ends(a, Judged(a, runs[a], target[a]))]
     /\ safe' = [safe EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<cvars, actOn, claims, asked, refusals, held, runs, restarts, outside, pvars>>
 
@@ -331,7 +381,7 @@ KeptAgain(a) ==
 Retry(a) ==
     /\ st[a] = "failed" /\ retries < MaxRetries
     /\ retries' = retries + 1
-    /\ st' = [st EXCEPT ![a] = Judged(runs[a], target[a])]
+    /\ st' = [st EXCEPT ![a] = Judged(a, runs[a], target[a])]
     /\ held' = IF Break = "RetryKeepsHold" THEN held ELSE held \ {a}
     /\ passed' = passed \ {a}
     /\ UNCHANGED <<cvars, act, actOn, claims, asked, safe, refusals, runs, restarts, outside,
@@ -354,8 +404,13 @@ Outside(a) ==
     /\ outside' = outside + 1
     /\ \E r \in {Unread, 0, target[a]} \ {runs[a]} :
          /\ runs' = [runs EXCEPT ![a] = r]
-         /\ st' = [st EXCEPT ![a] = IF @ \in {"waiting", "current"} THEN Judged(r, target[a]) ELSE @]
-    /\ UNCHANGED <<cvars, act, actOn, claims, asked, safe, refusals, held, restarts, pvars>>
+         /\ IF r = Unread THEN UNCHANGED has
+            ELSE \E h \in Launched(a) : has' = [has EXCEPT ![a] = h]
+         /\ st' = [st EXCEPT ![a] = IF @ \in {"waiting", "current"}
+                                         THEN JudgedBy(r, target[a], Lacks(has'[a], tried[a], decl))
+                                         ELSE @]
+    /\ UNCHANGED <<dvars, decl, tried, onDecl, inPlace, act, actOn, claims, asked, safe, refusals,
+                   held, restarts, pvars>>
 
 \* A dropped agent keeps its row while it hands over with a claimed act (under DropRunning it
 \* never does).
@@ -363,7 +418,7 @@ Keeps(a) == st[a] = "handing_over" /\ claims[a] > 0 /\ Break # "DropRunning"
 
 \* An agent handing over whose act is claimed keeps its row; any other is judged again.
 Rejudged(a, t) ==
-    IF st[a] = "handing_over" /\ claims[a] > 0 THEN st[a] ELSE Judged(runs[a], t)
+    IF st[a] = "handing_over" /\ claims[a] > 0 THEN st[a] ELSE Judged(a, runs[a], t)
 
 \* The app's node restarts. The queue's memory goes: it asks again. The agents it names may be
 \* fewer (`MayDrop`), and each one's target stays or is the next one. An agent with a new
@@ -387,10 +442,28 @@ Restart ==
                           ELSE IF a \in again THEN Rejudged(a, t[a]) ELSE st[a]]
                /\ held' = (held \cap kept) \ again
                /\ passed' = (passed \cap kept) \ again
-    /\ UNCHANGED <<act, actOn, claims, safe, refusals, runs, outside, retries, fresh>>
+    /\ UNCHANGED <<svars, act, actOn, claims, safe, refusals, runs, outside, retries, fresh>>
+
+\* The app declares other settings in the running tree, some of which only a start reads, and
+\* every agent's session is judged against them (F-895). A row current, done or waiting is judged
+\* again, whatever its last act was. An agent handing over goes on, on its own target. A failed
+\* one stays failed and held: new settings are no person's word on a failure (under
+\* DeclareReleases they are read as one).
+Declare ==
+    /\ decl < MaxDeclares /\ decl' = decl + 1
+    /\ LET ends == IF Break = "DeclareReleases" THEN held ELSE {}
+           judged(a) == \/ st[a] = "waiting" \/ a \in ends
+                        \/ st[a] \in {"current", "done"} /\ Break # "DoneStays"
+       IN /\ st' = [a \in Agents |->
+                      IF judged(a)
+                      THEN JudgedBy(runs[a], target[a], Lacks(has[a], tried[a], decl'))
+                      ELSE st[a]]
+          /\ held' = held \ ends
+    /\ UNCHANGED <<dvars, has, tried, onDecl, inPlace, act, actOn, claims, asked, safe, refusals,
+                   runs, restarts, outside, pvars>>
 
 Next ==
-    \/ Restart
+    \/ Restart \/ Declare
     \/ \E a \in Agents :
          \/ Cue(a) \/ Begin(a) \/ Ask(a) \/ Refused(a) \/ Up(a) \/ Reported(a) \/ Fails(a)
          \/ Lost(a) \/ Lands(a) \/ Swept(a)
@@ -423,6 +496,9 @@ TypeOK ==
     /\ held \subseteq Agents /\ runs \in [Agents -> Facts]
     /\ restarts \in 0..MaxRestarts /\ outside \in 0..MaxOutside
     /\ passed \subseteq Agents /\ retries \in 0..MaxRetries /\ fresh \in [Agents -> BOOLEAN]
+    /\ decl \in 0..MaxDeclares /\ has \in [Agents -> 0..MaxDeclares]
+    /\ tried \in [Agents -> 0..MaxDeclares] /\ onDecl \in [Agents -> 0..MaxDeclares]
+    /\ inPlace \in [Agents -> BOOLEAN]
 
 \* A hold is a failure's: a retry ends it with the failure.
 HoldIsFailure == \A a \in held : st[a] = "failed"
@@ -442,6 +518,13 @@ DoneIsVerified == \A a \in Agents : st[a] = "done" => (act[a] = "moved" /\ actOn
 
 \* An agent is current only when its facts read the target now.
 CurrentIsRead == \A a \in Agents : st[a] = "current" => runs[a] = target[a]
+
+\* No agent is settled by its facts while a restart would give it newer settings (F-895).
+SettledIsNew == \A a \in Agents : st[a] \in {"current", "done"} => ~SettingsOld(a)
+
+\* A hand-over counts for a declaration only once a process was launched with its settings: a
+\* refused stop uses up no restart. Where a start may leave a setting as it was, this cannot hold.
+TriedIsRun == ~Stuck => \A a \in Agents : tried[a] <= has[a]
 
 \* A dropped agent has no row, or the row of its claimed act, which it keeps until the act ends.
 DroppedKeepsOnlyItsAct ==
@@ -471,6 +554,18 @@ KeptHolds ==
          (/\ st[a] = "handing_over" /\ act[a] = "kept" /\ st'[a] # "handing_over"
           /\ a \in named /\ actOn[a] = target[a])
              => (st'[a] = "failed" /\ a \in held')]_vars
+
+\* A failure on the agent's target holds the rest, also when settings were declared during its act.
+FailureIsHeld ==
+    [][\A a \in Agents :
+         (/\ st[a] = "handing_over" /\ act[a] \in {"back", "failed", "kept"}
+          /\ st'[a] # "handing_over" /\ a \in named /\ actOn[a] = target[a])
+             => (st'[a] = "failed" /\ a \in held')]_vars
+
+\* A declaration releases no failure and ends no pass.
+DeclareKeepsFailures ==
+    [][decl' # decl => /\ held' = held /\ passed' = passed
+                       /\ \A a \in Agents : st[a] = "failed" => st'[a] = "failed"]_vars
 
 \* A restart never releases, tries again or unpasses an agent whose own target stays; a new
 \* target ends that agent's pass. Each agent named after it, on its own.

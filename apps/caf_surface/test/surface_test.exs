@@ -1721,6 +1721,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     "delegates" => [:mailbox, :scheduler, :prompts, :records, :feed_agents],
     # A remedy answered `act` stays in the inbox until its act's row ends (F-196).
     "acts" => [:prompts, :handover],
+    # A session judged again is one whose main may need a restart (F-895).
+    "settings" => [:handover],
     # An account's record marks and moves its delegates (F-416b), and starts a delegate's start
     # waiting at a usage limit once it reads room (F-503b).
     "usage" => [:scheduler, :limits, :delegates],
