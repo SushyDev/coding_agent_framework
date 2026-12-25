@@ -130,7 +130,10 @@ defmodule CodingAgentFramework.Mover do
   2. `verifying`: the launch asks `launch:` with `program:` and resumes the same session id.
      Its launch time goes on the row first, so a restart that finds the row free here does not
      launch it again but goes back (RefreshLaunch, RefreshDies). `facts:` then reads the new
-     process; once it reports the wanted release and model the act is `verified` (Verified).
+     process. The session's status file outlives the old process, so the first drawing read is
+     only the base, its digest on the row as `drawn` (BaseRead), and one that differs from it is
+     the new process's report (Report, F-899); once that names the wanted release and model
+     the act is `verified` (Verified).
      A report of another release or model, `{:verify, {:wrong, facts}}`, or none by the verify
      bound (`verify_wait:`), `{:verify, {:not_reported, ms}}`, makes it wrong (Wrong): a person
      may be using it, so it is ended only by the stop's safe read, asked again at each cue, the
@@ -225,8 +228,7 @@ defmodule CodingAgentFramework.Mover do
   function of an account answering `{:ok, account}` (the `Accounts.Account`) for one a launch
   may run on now, else why not: `CodingAgentFramework.Logins.usable/3`, prepared and logged in,
   then the app's own check; read at the pick and again at each resume; by default
-  `Accounts.ready/2`) and `clock:`
-  (wall-clock ms: the clock `Registry` stamps with, since a refresh's `facts:` compares them).
+  `Accounts.ready/2`) and `clock:` (wall-clock ms).
 
   `account_check:` is the app's check of a target account (F-849), a function of a request
   `%{account, config_dir, agent, act, program}` answering `:ok` or `{:refused, reason}`.
@@ -234,19 +236,19 @@ defmodule CodingAgentFramework.Mover do
   run on the target. It is asked through `Mover.Check.ask/3`, bounded by `check_bound:` (ms,
   10 s by default). None by default: nothing is asked.
 
-  A refresh (F-788) also needs `facts:`, a function of an agent row and `[since: ms]` that
-  answers as `CodingAgentFramework.Handover.Facts.reported/2` (read until `verify_wait:`, ms,
-  2 min by default): `:not_running`, `{:not_read, why}`,
-  `{:old, facts}`, or `{:current, %{release: r, model: m}}` for a report newer than `since`,
-  an equal time counting as old. It also needs `programs:`, a function of the refresh's
-  program answering `:ok` or `{:refused, why}` for one the app's launch cannot start, read at
-  the call, so such a refresh is refused `why` with nothing begun. Its `launch:` is given
-  `program: %{release: r, model: m}`, and its `{:ok, launch}` names what it starts the same
-  way, `program: %{release: r, model: m}`: a launch that lacks it or names another is refused
-  `{:launch, :program_ignored}` before anything starts. The way back's launch is given
-  `back: true` and the old program with its `effort:` and `claude:` (the path the last start
-  ran, or nil), and `gone: why` once that path vanished at a resume. It names what it starts
-  with the old model, and with the old release or `gone: why` and the release it runs instead.
+  A refresh (F-788) also needs `facts:`, a function of an agent row that answers as
+  `CodingAgentFramework.Handover.Facts.reported/1` (read until `verify_wait:`, ms, 2 min by
+  default): `:not_running`, `{:not_read, why}`, or `{:current, %{release: r, model: m, drawn:
+  digest}}` for the drawing its status file holds, whichever process drew it. It also needs
+  `programs:`, a function of the refresh's program answering `:ok` or `{:refused, why}` for one
+  the app's launch cannot start, read at the call, so such a refresh is refused `why` with nothing
+  begun. Its `launch:` is given `program: %{release: r, model: m}`, and its `{:ok, launch}`
+  names what it starts the same way, `program: %{release: r, model: m}`: a launch that lacks it or
+  names another is refused `{:launch, :program_ignored}` before anything starts. The way back's
+  launch is given `back: true` and the old program with its `effort:` and `claude:` (the
+  path the last start ran, or nil), and `gone: why` once that path vanished at a resume. It names
+  what it starts with the old model, and with the old release or `gone: why` and the
+  release it runs instead.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -1056,19 +1058,17 @@ defmodule CodingAgentFramework.Mover do
          do: Transcripts.Copy.grow(a, b, row.cwd, session(row))
   end
 
-  # Move.tla's RefreshLaunch: the old process is gone. The launch time goes on the row with the
-  # phase `verifying` before the resume, so a restart that finds the row free does not launch
+  # Move.tla's RefreshLaunch: the old process is gone. The phase `verifying` goes on the row
+  # before the resume, so a restart that finds the row free does not launch
   # it again: the start failed, and the way back follows. The verify bound is its deadline.
   defp launch_new(s, row) do
     case launch_for(s, row, row.move_to, program(row, "new")) do
       {:ok, account, launch} ->
-        since = s.clock.()
-        deadline = since + s.verify_wait
-        fields = [program: Map.put(raw(row), "since", since), deadline: deadline]
+        deadline = s.clock.() + s.verify_wait
         wake(s, deadline)
 
         # `row` keeps the launch's own deadline, which `launched/3` writes back on `stopping`.
-        case Sessions.move_phase(s.sessions, row.name, "verifying", fields) do
+        case Sessions.move_phase(s.sessions, row.name, "verifying", deadline: deadline) do
           {:ok, _} -> launched(s, row, resume_with(s, row, account, launch))
           _ -> :again
         end
@@ -1096,12 +1096,22 @@ defmodule CodingAgentFramework.Mover do
   defp launched(s, row, {:refused, why}), do: returning(s, row, {:resume, why})
   defp launched(_s, _row, _answer), do: :next
 
-  # Move.tla's Report, Verified and VerifyBoundPasses: the new process's own report, newer than
-  # its launch, read until the verify bound.
+  # Move.tla's BaseRead, Report, Verified and VerifyBoundPasses, until the verify bound. The
+  # status file is the session's, so the first drawing read may be the old process's: it is the
+  # base. One that differs from it is the new process's, since no other draws then.
   defp verify(s, row) do
     want = program(row, "new")
+    base = raw(row)["drawn"]
 
-    case raw(row)["why"] || s.facts.(row, since: raw(row)["since"]) do
+    case raw(row)["why"] || s.facts.(row) do
+      {:current, %{drawn: drawn}} when base == nil and is_binary(drawn) ->
+        program = Map.put(raw(row), "drawn", drawn)
+        Sessions.move_phase(s.sessions, row.name, "verifying", program: program)
+        unreported(s, row)
+
+      {:current, %{drawn: drawn}} when drawn == base or not is_binary(drawn) ->
+        unreported(s, row)
+
       {:current, %{release: r, model: m}} when r == want.release and m == want.model ->
         with :ok <- settled(s, row, :verified, answer: want), do: clear(s, row)
 
@@ -1112,10 +1122,15 @@ defmodule CodingAgentFramework.Mover do
         stop_wrong(s, row)
 
       _unread ->
-        if past?(s, row),
-          do: wrong(s, row, {:verify, {:not_reported, s.verify_wait}}),
-          else: :again
+        unreported(s, row)
     end
+  end
+
+  # `wrong/3` writes the row's own program back, so it is read again after a base went on it.
+  defp unreported(s, row) do
+    if past?(s, row),
+      do: wrong(s, Agents.get(s.agents, row.name), {:verify, {:not_reported, s.verify_wait}}),
+      else: :again
   end
 
   # Move.tla's Wrong: the reason goes on the row once, so a restart or a cue goes on stopping it.

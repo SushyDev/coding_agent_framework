@@ -86,7 +86,7 @@ defmodule CodingAgentFramework.HandoverPureTest do
 
   describe "Facts.read/3" do
     @want %{release: "2.1.322", model: "m-1"}
-    @row %{alive: :live, version: "2.1.322", line_model: "m-1", line_at: 100, account: "w"}
+    @row %{alive: :live, version: "2.1.322", line_model: "m-1", account: "w"}
     @facts %{release: "2.1.322", model: "m-1", account: "w"}
 
     test "a process that is not live is not running" do
@@ -118,23 +118,15 @@ defmodule CodingAgentFramework.HandoverPureTest do
                {:not_read, :account}
     end
 
-    test "a status line drawn before since: is not read" do
-      assert Facts.read(@row, @want, since: 100) == {:current, @facts}
+    test "a refresh reads what the status line names, whatever it is, with its digest" do
+      row = Map.put(@row, :line_digest, "d1")
+      drawn = Map.put(@facts, :drawn, "d1")
+      assert Facts.reported(row) == {:current, drawn}
 
-      assert Facts.read(@row, @want, since: 101) == {:not_read, :model}
-      assert Facts.read(%{@row | line_at: nil}, @want, since: 1) == {:not_read, :model}
-    end
+      assert Facts.reported(%{row | version: "2.1.300"}) ==
+               {:current, %{drawn | release: "2.1.300"}}
 
-    # The Mover counts a report at exactly its launch time as the old process's, so a line
-    # at `since` is not read and one a moment later is: none is counted twice.
-    test "a refresh reads a line drawn after since, whatever it names, and not one at since" do
-      assert Facts.reported(@row, 99) == {:current, @facts}
-      assert Facts.reported(@row, 100) == {:not_read, :model}
-
-      assert Facts.reported(%{@row | version: "2.1.300"}, 99) ==
-               {:current, %{@facts | release: "2.1.300"}}
-
-      assert Facts.reported(%{@row | alive: :gone}, 99) == :not_running
+      assert Facts.reported(%{@row | alive: :gone}) == :not_running
     end
   end
 end

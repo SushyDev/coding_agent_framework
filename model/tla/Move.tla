@@ -271,6 +271,16 @@
 (* from a target that already holds a transcript; the copy to it is      *)
 (* refused unless that is a prefix of the old account's, so no turn that *)
 (* only one side holds is lost.                                          *)
+(* The new process's own report (F-899). The status file belongs to the    *)
+(* session id, so it outlives the old process, and the first read of the   *)
+(* new process finds the old one's last drawing there (`reported.line` 0). *)
+(* When a read first found a drawing is no proof: a read keeps that time   *)
+(* by the process's own file, and a new process has a new one. So the first*)
+(* drawing read once the new process runs is only the base, kept on the    *)
+(* row, and a drawing that differs from it is the report (LineDrawn,       *)
+(* BaseRead, Report): no process but the new one draws then. Under         *)
+(* OldReport the first drawing read is the report: a refresh stops a right *)
+(* new process for the old one's program.                                  *)
 (* A lost begin (LostBegin): the Mover's write of the refresh's move onto*)
 (* Sessions' row answers unknown. Sessions may still take it until the    *)
 (* begin's deadline, and refuses it past that. The Mover's sweep, at     *)
@@ -396,6 +406,7 @@ Breaks == {
     "TryAgain",          \* a refresh's refused stop stays stopping and reads again (as a move's)
     "NoBoxRead",         \* a refresh's stop does not read the input box
     "NoVerify",          \* a refresh counts its new process done before it reported what was wanted
+    "OldReport",         \* a refresh takes the first drawing it reads as its new process's report
     "NoVerifyBound",     \* a refresh waits for its new process's report with no deadline
     "KillNoRead",        \* a refresh stops a new process that is wrong with no safe read first
     "NoCopyBack",        \* a switch's way back resumes on the old account with no copy back
@@ -544,7 +555,10 @@ VARIABLES
     refused,       \* its stop's read refused it
     box,           \* the input box: "empty", "draft", "late" (typed after the stop's read)
     reasons,       \* ghost: the reasons the refresh failed, "new" and "old"
-    reported,      \* the new process's status line reported its release and model
+    reported,      \* the new process's report: [line, base, said]. `line`: the drawing the status
+                   \* file holds, 0 for one of the process before it. `base`: the first drawing
+                   \* the Mover read (a field of the row), or NoLine. `said`: the program the
+                   \* report names, or "none" before it
     verifyPast,    \* the verify deadline passed with no report (a field of the row)
     copyTo,        \* a switch's copy to the target: "none", "done", "failed"
     copyBack,      \* a switch's copy back to the old account: "none", "done", "failed"
@@ -656,6 +670,12 @@ Aim == IF Switch THEN Other ELSE Home
 \* SameAccountUnchecked a refresh on its own account asks nothing).
 RefreshFit == Fit(Aim) \/ (Break = "SameAccountUnchecked" /\ ~Switch)
 
+\* The drawings of a new process that are told apart: the base, and one that differs from it.
+MaxLines == 2
+NoLine == -1
+Unreported == [line |-> 0, base |-> NoLine, said |-> "none"]
+Said == reported.said # "none"
+
 \* Sessions holds a start of the row (Slow): its row is not free, and the Mover asks nothing.
 Starting == record.status = "starting"
 
@@ -698,7 +718,7 @@ Init ==
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
     /\ stall = FALSE /\ lateRow = FALSE /\ settledAs = "none" /\ settledOn = Home
     /\ prog = "old" /\ asked = FALSE /\ refused = FALSE /\ box = "empty" /\ reasons = {}
-    /\ reported = FALSE /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
+    /\ reported = Unreported /\ verifyPast = FALSE /\ copyTo = "none" /\ copyBack = "none"
     /\ begin = "none" /\ beginPast = FALSE
     /\ queued = FALSE /\ twice = FALSE
 
@@ -1612,7 +1632,7 @@ RefreshProc(a, pg, ph) ==
     /\ record' = [pid |-> nextPid + 1, account |-> a, status |-> "running"]
     /\ resumedWith' = transcript[a]
     /\ phase' = ph /\ turned' = FALSE /\ prog' = pg /\ box' = "empty"
-    /\ reported' = FALSE /\ verifyPast' = FALSE
+    /\ reported' = Unreported /\ verifyPast' = FALSE
 
 \* What a refresh's launch and way back leave as they are.
 RefreshKeeps ==
@@ -1659,31 +1679,57 @@ VerifyKeeps ==
                 phase, ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, prog, asked,
                 refused, box, reasons, copyTo, copyBack, begin, beginPast>>
 
-\* The new process's status line reports its release and model. It may never report (a startup
-\* dialog, a status line that stays silent): nothing makes this step happen.
+\* The new process draws its status line, over whatever the file held: every drawing differs from
+\* the one before it, since its input names the session's running time. It may never draw (a
+\* startup dialog, a status line that stays silent): nothing makes this step happen. A drawing
+\* that changes nothing the Mover can tell is left out: a second one before the base is read, or
+\* after one that differs from it.
+LineDrawn ==
+    /\ Refresh /\ phase = "verifying" /\ Current # 0 /\ ~Said /\ ~verifyPast
+    /\ reported.line = 0 \/ (reported.line = reported.base /\ reported.line < MaxLines)
+    /\ reported' = [reported EXCEPT !.line = @ + 1]
+    /\ UNCHANGED verifyPast /\ VerifyKeeps
+
+\* The Mover's first read of a drawing once the new process runs: whose it is cannot be told, so
+\* it is the base only. Its digest goes on the row, so a restart of the framework keeps it.
+BaseRead ==
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ ~verifyPast
+    /\ reported.base = NoLine /\ Break # "OldReport"
+    /\ reported' = [reported EXCEPT !.base = reported.line]
+    /\ UNCHANGED verifyPast /\ VerifyKeeps
+
+\* What the drawing in the file names: a process before the new one ran the old program.
+Names == IF reported.line = 0 THEN "old" ELSE prog
+
+\* A drawing that differs from the base is the new process's: its report. Under OldReport the
+\* first drawing read is taken as it. The base is not read again, and only whether the drawing is
+\* the new process's is kept, which holds the state space down.
 Report ==
-    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ ~reported /\ ~verifyPast
-    /\ reported' = TRUE
+    /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0 /\ ~Said /\ ~verifyPast
+    /\ \/ reported.base # NoLine /\ reported.line # reported.base
+       \/ Break = "OldReport"
+    /\ reported' = [reported EXCEPT !.said = Names,
+                                    !.line = IF @ = 0 THEN 0 ELSE 1, !.base = NoLine]
     /\ UNCHANGED verifyPast /\ VerifyKeeps
 
 \* The verify deadline passes with no report (`verify_bound:`, a named option with a default;
 \* its reason is `{:not_reported, ms}`). Under NoVerifyBound there is none.
 VerifyBoundPasses ==
-    /\ Refresh /\ phase = "verifying" /\ ~reported /\ ~verifyPast /\ Break # "NoVerifyBound"
+    /\ Refresh /\ phase = "verifying" /\ ~Said /\ ~verifyPast /\ Break # "NoVerifyBound"
     /\ verifyPast' = TRUE
-    /\ UNCHANGED reported /\ VerifyKeeps
+    /\ reported' = Unreported /\ VerifyKeeps
 
 \* The new process reported the wanted release and model (its status line): the refresh is done.
 \* Under NoVerify it is done whatever it reported, or before it reported.
 Verified ==
     /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0
-    /\ (reported /\ prog = "new") \/ Break = "NoVerify"
+    /\ reported.said = "new" \/ Break = "NoVerify"
     /\ phase' = "moved"
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
 \* The new process is wrong: it reported another release or model, or its deadline passed.
-Wrong == (reported /\ prog # "new") \/ verifyPast
+Wrong == (Said /\ reported.said # "new") \/ verifyPast
 
 \* A person may be using it, so it is stopped only on the stop's own safe read, which waits on
 \* cues with no force, the act open meanwhile and its row saying why: the turn ended, no
@@ -1713,9 +1759,10 @@ RefreshDies(p) ==
     /\ ends' = ends \cup {p.pid}
     /\ D!Exited(Main, FALSE)
     /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
+    /\ reported' = Unreported
     /\ UNCHANGED <<up, restarts, level, nextPid, bgCount, delegates, prompts, msgs, transcript,
                    target, copied, resumedWith, record, readAt, lost, turned, lvars, outer,
-                   cvars, wvars, svars, prog, asked, refused, box, reported, verifyPast, copyTo,
+                   cvars, wvars, svars, prog, asked, refused, box, verifyPast, copyTo,
                    copyBack, begin, beginPast>>
 
 \* A switch's way back, once a new process ran on the target: the target's transcript, with
@@ -1835,6 +1882,7 @@ ClearsUnsettled ==
 
 RefreshNext ==
     \/ BoxTyped \/ BoxCleared \/ RefreshAsked \/ RefreshRead \/ RefreshLaunch \/ Report
+    \/ LineDrawn \/ BaseRead
     \/ VerifyBoundPasses \/ Verified \/ RefreshKill \/ \E p \in procs : RefreshDies(p)
     \/ RefreshBack \/ PickRefused \/ CopiedTo \/ CopiedBack
     \/ BeginLost \/ BeginLands \/ BeginDropped \/ BeginPasses \/ Swept \/ ClearsUnsettled
@@ -1913,6 +1961,7 @@ Fairness ==
     \* process waits on its safe read, enabled again and again, and a person in front of it
     \* clears the box at last (only while it verifies).
     /\ WF_vars(R(RefreshRead)) /\ WF_vars(R(RefreshLaunch)) /\ WF_vars(R(Verified))
+    /\ WF_vars(R(BaseRead))
     /\ WF_vars(R(VerifyBoundPasses)) /\ SF_vars(R(RefreshKill)) /\ WF_vars(R(RefreshBack))
     /\ WF_vars(R(phase = "verifying" /\ BoxCleared))
     /\ WF_vars(R(CopiedTo)) /\ WF_vars(R(CopiedBack))
@@ -1948,7 +1997,9 @@ TypeOK ==
     /\ act \in {"none", "open", "settled", "unbegun"}
     /\ prog \in {"old", "new", "other", "installed"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
     /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
-    /\ reported \in BOOLEAN /\ verifyPast \in BOOLEAN
+    /\ reported \in [line : 0..MaxLines, base : NoLine..MaxLines,
+                      said : {"none", "old", "new", "other"}]
+    /\ verifyPast \in BOOLEAN
     /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
     /\ begin \in {"none", "lost"} /\ beginPast \in BOOLEAN
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
@@ -2147,6 +2198,10 @@ RefreshTriedOnce ==
 \* A refresh is done only once its new process reported the wanted release and model. A row
 \* left down and resumed later (PlainResume) runs the old one, and its reasons say why.
 RefreshDoneIsWanted == (Refresh /\ phase = "moved" /\ reasons = {}) => prog = "new"
+
+\* F-899: a new process is judged, right or wrong, only on a drawing of its own. Under OldReport
+\* a refresh reads the old process's program as the new one's, and goes back from a right one.
+JudgedOnOwnReport == Said => reported.line > 0
 
 \* An act settled as not begun began nothing, and nothing begins under it later. Under
 \* LateBegin, Sessions takes a lost begin after the sweep settled its act.

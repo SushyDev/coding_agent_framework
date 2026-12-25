@@ -4732,6 +4732,9 @@ The trust and imports dialogs show once a start, so for them a read and a kind a
 per main session, the model and, optionally, the account. With no `handover` there is no
 `Handover` process at all. `Handover` hands each named agent over, one at a time and each at a
 safe moment, by the `Mover`'s refresh (`Mover.refresh/5` with `account:`), and verifies each.
+A refresh is verified only by a drawing its new process made (F-899, `Move.tla`'s `BaseRead` and
+`JudgedOnOwnReport`): the session's status file outlives the old process, so the first drawing
+read is the base, its digest (`line_digest`) on the row, and one that differs is the report.
 Its rows survive a restart. It is the last part of the tree, so its end restarts no other
 part.
 

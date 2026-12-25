@@ -32,6 +32,7 @@ defmodule CafMover.MixProject do
       {:bandit, "~> 1.14", only: :test},
       {:caf_cues, in_umbrella: true, only: :test},
       {:caf_grants, in_umbrella: true, only: :test},
+      {:caf_handover, in_umbrella: true, only: :test},
       {:caf_holder, in_umbrella: true, only: :test},
       {:caf_inlet, in_umbrella: true, only: :test},
       {:caf_intake, in_umbrella: true, only: :test},
