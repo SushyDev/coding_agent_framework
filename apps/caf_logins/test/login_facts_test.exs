@@ -70,6 +70,8 @@ defmodule CodingAgentFramework.LoginFactsTest do
     # The login of an account that went is not told, and one that came back is told anew.
     Table.put(c.node, "home", out(2_000))
     assert kinds.(~w(work)) == [{"accounts", ~w(work)}]
+    # As it was last told: only what the node forgot makes it news.
+    Table.put(c.node, "home", out(1_000))
     assert kinds.(~w(work home)) == [both, {"login", "home"}]
   end
 
