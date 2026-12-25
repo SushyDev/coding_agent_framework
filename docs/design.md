@@ -8033,6 +8033,23 @@ job may run only as `unknown` at the end of its kill), `UnknownAfterKill` and `K
 unanswered read ends the run), `KillUnstopped` (the cancel's ask ends it killed) and
 `KillOverEnd` (an end read during the kill is reported killed) each fail one of them.
 
+`HeldWait.tla` (F-888, step 2 of durable waits; no code yet) models a wait the framework holds for
+an agent, so no shell of its session waits. The wait is a row, its end is read and not only cued,
+and its wake is one `Mailbox` row under the wait's key. It checks one wake per wait, a true end, and
+that every wait ends and wakes, through restarts and moves. Breaks: `CueOnly`, `TellInMemory`,
+`NoKey`, `PushToProcess`, `GoneIsEnded` and `NoBound`.
+
+`BackgroundOwner.tla` (F-888) models who owns a background command. A subagent ends its turn with a
+command running and is parked; it wakes when one ends and may start more. The session is told of
+each park with no wake, and is woken only past a short bound. A command that runs on is named at
+every long bound, unless someone said to keep it for a time. The framework ends no work on its own:
+a person's stop does, through a restart, by pid and start time. A move names all that runs, and ends
+only what the framework declared a wait, stored first as a held one. Breaks: `LeftParked`,
+`WakeAtPark`, `NotedPerSubagent`, `NeverWakes`, `NamedOnce`, `NamedToAgentOnly`, `KeepIgnored`,
+`KeepForever`, `TermOnly`, `StopInMemory`, `HooksOnly`, `RowsGoWithSession`, `RecordOnly`,
+`GuessFromText`, `WaitsHold`, `EndBeforeStore` and `PidAlone`. The shape of both parts is in
+`docs/build-notes/F-888.md`.
+
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
 wake through a keyed Mailbox. Durable: the rows, their `woke` mark and the Mailbox's keys;
