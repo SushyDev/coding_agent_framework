@@ -5,9 +5,9 @@ defmodule CodingAgentFramework.Store.Reads do
 
   Each process sums its reads by file and statement. A statement logs one line for either cause:
 
-  - one read took `long:` ms or more (50 by default);
+  - one read took `long:` ms or more (100 by default);
   - its reads took `share:` percent (5) of `every:` ms (60,000) together, so many reads of 20 ms
-    are named as one of 60 ms is.
+    are named as one long read is.
 
   After a line, the statement logs no other for `every:` ms. What it reads in that time is
   counted, and if that is a cause too, the first read after that time logs it.
@@ -18,7 +18,7 @@ defmodule CodingAgentFramework.Store.Reads do
   A cause not drawn stays counted: a process that lasts logs it at the statement's first read
   after that time.
 
-      store: slow reads, 3 in 61204.0 ms: 181.5 ms in all, the longest 70.2 ms, 12 rows, of
+      store: slow reads, 3 in 61204.0 ms: 301.5 ms in all, the longest 120.2 ms, 12 rows, of
       /srv/caf.db, in CodingAgentFramework.Acts: SELECT id FROM acts WHERE act = ?
 
   A read is a statement that begins with SELECT or WITH, in a transaction or not, on any
@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.Store.Reads do
   alias CodingAgentFramework.Store.Held
   alias Exqlite.Sqlite3
 
-  @long 50
+  @long 100
   @every 60_000
   @share 5
   @sure 500

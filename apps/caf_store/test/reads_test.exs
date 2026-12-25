@@ -68,12 +68,12 @@ defmodule CodingAgentFramework.Store.ReadsTest do
     sql = "SELECT a\n   FROM t\n  WHERE a = ?1"
 
     log =
-      capture_log(fn -> send(self(), read(db, 60, sql: sql, args: ["a-secret"])) end)
+      capture_log(fn -> send(self(), read(db, 120, sql: sql, args: ["a-secret"])) end)
 
     assert_received [["a-secret"]]
 
     assert log =~
-             "slow reads (one of about 20 such lines), 1 in 60.0 ms: 60.0 ms in all, the longest 60.0 ms, 1 rows"
+             "slow reads (one of about 20 such lines), 1 in 120.0 ms: 120.0 ms in all, the longest 120.0 ms, 1 rows"
 
     assert log =~ Path.basename(path)
     assert log =~ "SELECT a FROM t WHERE a = ?"
@@ -85,7 +85,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
       capture_log(fn ->
         error =
           assert_raise MatchError, fn ->
-            read(db, 60, sql: "SELECT abs(-9223372036854775807 - ?1), ?2", args: [1, "a-secret"])
+            read(db, 120, sql: "SELECT abs(-9223372036854775807 - ?1), ?2", args: [1, "a-secret"])
           end
 
         refute Exception.message(error) =~ "a-secret"
@@ -95,7 +95,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
   end
 
   test "a fast read logs nothing", %{db: db} do
-    assert [] == lines(fn -> read(db, 49.9) end)
+    assert [] == lines(fn -> read(db, 99.9) end)
   end
 
   test "many small reads log once their share of the time is reached", %{db: db} do
@@ -117,11 +117,11 @@ defmodule CodingAgentFramework.Store.ReadsTest do
   end
 
   test "a second line within the time is held back, and its counts are in the next", %{db: db} do
-    assert [_] = lines(fn -> read(db, 60) end)
-    assert [] == lines(fn -> for _ <- 1..3, do: read(db, 70) end)
+    assert [_] = lines(fn -> read(db, 120) end)
+    assert [] == lines(fn -> for _ <- 1..3, do: read(db, 140) end)
     pass(60_000)
     assert [line] = lines(fn -> read(db, 1) end)
-    assert line =~ "4 in 60211.0 ms: 211.0 ms in all, the longest 70.0 ms"
+    assert line =~ "4 in 60421.0 ms: 421.0 ms in all, the longest 140.0 ms"
     pass(60_000)
     assert [] == lines(fn -> read(db, 1) end)
   end
@@ -180,18 +180,18 @@ defmodule CodingAgentFramework.Store.ReadsTest do
   end
 
   test "two processes stay apart", %{db: db} do
-    assert [_] = lines(fn -> read(db, 60) end)
+    assert [_] = lines(fn -> read(db, 120) end)
 
     log =
       capture_log(fn ->
         Task.async(fn ->
           Process.put(:clock, 0)
-          read(db, 60)
+          read(db, 120)
         end)
         |> Task.await()
       end)
 
-    assert log =~ ", 1 in 60.0 ms"
+    assert log =~ ", 1 in 120.0 ms"
   end
 
   test "a process of one read logs when it is drawn, or when the read took 500 ms", %{db: db} do
@@ -227,14 +227,14 @@ defmodule CodingAgentFramework.Store.ReadsTest do
     ]
 
     # One cause is drawn once, not again at each read after it.
-    assert [] == lines(fn -> for _ <- 1..3, do: read(db, 60, opts) end)
+    assert [] == lines(fn -> for _ <- 1..3, do: read(db, 120, opts) end)
     assert_received :drawn
     refute_received :drawn
     pass(60_000)
     assert [line] = lines(fn -> read(db, 1, opts) end)
-    assert line =~ "slow reads, 4 in 60181.0 ms: 181.0 ms in all"
+    assert line =~ "slow reads, 4 in 60361.0 ms: 361.0 ms in all"
     # From then on a cause logs at once: a statement new to it, or one a minute after its line.
-    assert [_] = lines(fn -> read(db, 60, opts ++ [sql: "SELECT id FROM t WHERE a = ?1"]) end)
+    assert [_] = lines(fn -> read(db, 120, opts ++ [sql: "SELECT id FROM t WHERE a = ?1"]) end)
     refute_received :drawn
   end
 
@@ -244,9 +244,9 @@ defmodule CodingAgentFramework.Store.ReadsTest do
   end
 
   test "a read in a transaction and in a snapshot counts", %{db: db, path: path} do
-    assert [_] = lines(fn -> Store.transaction(db, fn -> read(db, 60) end) end)
+    assert [_] = lines(fn -> Store.transaction(db, fn -> read(db, 120) end) end)
     sql = "SELECT id FROM t WHERE a = ?1"
-    assert [line] = lines(fn -> Store.snapshot(path, fn db, _ -> read(db, 60, sql: sql) end) end)
+    assert [line] = lines(fn -> Store.snapshot(path, fn db, _ -> read(db, 120, sql: sql) end) end)
     assert line =~ "SELECT id FROM t"
   end
 
@@ -255,7 +255,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
              lines(fn ->
                for n <- 1..200 do
                  sql = "SELECT a FROM t WHERE id IN (#{Store.marks(n)}) AND a = ?#{n + 1}"
-                 read(db, 60, sql: sql, args: Enum.to_list(1..(n + 1)))
+                 read(db, 120, sql: sql, args: Enum.to_list(1..(n + 1)))
                end
              end)
 
@@ -290,7 +290,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
 
   test "a long text is cut", %{db: db} do
     sql = "SELECT a FROM t WHERE a <> '#{String.duplicate("é", 400)}'"
-    assert [line] = lines(fn -> read(db, 60, sql: sql, args: []) end)
+    assert [line] = lines(fn -> read(db, 120, sql: sql, args: []) end)
     [_, text] = String.split(line, "SELECT", parts: 2)
     assert text =~ ~r/é…/
     assert String.length("SELECT" <> text) < 310

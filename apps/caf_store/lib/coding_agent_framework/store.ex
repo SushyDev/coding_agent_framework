@@ -486,7 +486,7 @@ defmodule CodingAgentFramework.Store do
   A write outside a transaction that held the lock `long:` ms or more logs it, as
   `transaction/3` says; `opts` are the same.
 
-  A read is timed too (F-897). One that took `long:` ms or more (50 by default), or a statement
+  A read is timed too (F-897). One that took `long:` ms or more (100 by default), or a statement
   whose reads took a large share of a minute, logs its SQL text and never a bound value: see
   `CodingAgentFramework.Store.Reads` for the line, `every:` and `share:`. `clock:` is the clock
   a read is timed by, a function that answers microseconds: the monotonic clock by default.
