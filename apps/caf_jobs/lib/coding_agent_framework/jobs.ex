@@ -280,7 +280,8 @@ defmodule CodingAgentFramework.Jobs do
   of one argument that is handed each late end and answers `:ok` or `{:unknown, reason}`; and
   optionally `:interval` (ms between settles of the owed rows; without it, they settle only at
   its start and at `cue/2`), `:notify`, a function of one cue: after each write of a row it
-  gets `%{topic: "jobs", ids: [id]}`, `:scheduler`, the instance's `Scheduler`, which every
+  gets `%{topic: "jobs", ids: [id]}`, and once at the end of its start, `%{topic: "jobs"}`, which
+  names every row; `:scheduler`, the instance's `Scheduler`, which every
   run then asks for a lease first, and `:nice`, the CPU niceness by lease class and `:default`
   (`%{heavy: 15, default: 10}`): each job starts at its lease's class's, or the default, under
   `Holder.Process.hold/4`'s `nice:`, on its own host (F-312). None by default: a job runs at
@@ -1768,10 +1769,10 @@ defmodule CodingAgentFramework.Jobs do
   # again. The sweep starts first, outside the skip, so a skip never forgets its process.
   @impl true
   def handle_continue(:start, %{swept: true} = s),
-    do: {:noreply, s |> settled() |> kept()}
+    do: {:noreply, s |> settled() |> kept() |> started()}
 
   def handle_continue(:start, s),
-    do: {:noreply, s |> host_work(:sweep) |> settled() |> kept()}
+    do: {:noreply, s |> host_work(:sweep) |> settled() |> kept() |> started()}
 
   def handle_continue(:settle, s), do: {:noreply, settled(s)}
   def handle_continue({:drop, id}, s), do: {:noreply, drop(s, id)}
@@ -1890,6 +1891,14 @@ defmodule CodingAgentFramework.Jobs do
       {:ok, s} -> Skip.tick(__MODULE__, s, &settle_owed/1)
       {:busy, s} -> s
     end
+  end
+
+  # `TrackerCue.tla`'s Started: the last start may have died after a row's write and before its
+  # cue, so one cue with no ids, after this start's own writes, says to read every row. A write
+  # a busy store put off is cued by its id when it is made.
+  defp started(s) do
+    s.notify.(%{topic: "jobs"})
+    s
   end
 
   defp mark(%{marks: []} = s), do: s

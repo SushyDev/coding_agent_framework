@@ -311,7 +311,8 @@ defmodule CodingAgentFramework.Scheduler do
   **Telemetry**: `[:coding_agent_framework, :scheduler, :grant]` with `%{wait: ms}`, and
   `[:coding_agent_framework, :scheduler, :refusal]` with `%{count: 1}`, each with the class,
   module and account (and the reason) as metadata. After each write `notify` gets
-  `%{topic: "scheduler:<host>", ids: [id]}`, and once a held pool host drains,
+  `%{topic: "scheduler:<host>", ids: [id]}`, at the end of its start once
+  `%{topic: "scheduler:<host>"}`, which names every row, and once a held pool host drains,
   `%{topic: "scheduler:<host>", drained: host, ids: []}` (`held_hosts/2`).
 
       {:ok, s} = Scheduler.start_link(db: path, host: "ws", resources: %{"seat" => 4},
@@ -831,7 +832,14 @@ defmodule CodingAgentFramework.Scheduler do
   @impl true
   # A busy store skips the start's check (F-810): `:tick` runs it again.
   def handle_continue(:check, s),
-    do: {:noreply, __MODULE__ |> Skip.tick(s, &check/1) |> checked()}
+    do: {:noreply, __MODULE__ |> Skip.tick(s, &check/1) |> checked() |> started()}
+
+  # `TrackerCue.tla`'s Started: the last start may have died after a row's write and before its
+  # cue, so one cue with no ids, after this start's own writes, says to read every row.
+  defp started(s) do
+    s.notify.(%{topic: "scheduler:#{s.host}"})
+    s
+  end
 
   # F-756: a busy store skips only the serve. Under `Skip.call/2` it put the drain back and
   # answered `store_busy`, and the drain's child, which does not ask again, left the queue

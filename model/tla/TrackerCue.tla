@@ -19,6 +19,11 @@
 (* source failed, with its problem; its next cue or call starts a new      *)
 (* loader. A source that ran out of its time is read last in the next load.*)
 (*                                                                         *)
+(* A writer can die after a write and before its cue, while the Tracker    *)
+(* lives on (F-905). Nothing else says that row changed. So a writer that  *)
+(* starts cues its topic once, with no ids, after the start's own writes,  *)
+(* and the Tracker reads every row of it.                                  *)
+(*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
 (*   Tracker        cue/2 and its read of the cued ids with the owed       *)
 (*                  ones; with ViewReads, the read of the owed ids each    *)
@@ -32,7 +37,9 @@
 (*                  the problem and owes the ids, and clears the problem   *)
 (*                  only once no id is owed; owed/2; a source's status;    *)
 (*   any writer     (Sessions, Delegates, Stream, ...): a write, then a    *)
-(*                  cue naming its row's id.                               *)
+(*                  cue naming its row's id;                               *)
+(*   Jobs, Scheduler, Delegates   the writers the Tracker outlives: a      *)
+(*                  start's own writes, then its cue of every row.         *)
 (*                                                                         *)
 (* Left abstract: a row as a count of its writes; a cue as one id (a cue   *)
 (* of several ids, or of none, which reads them all, is the same read of   *)
@@ -57,6 +64,8 @@
 (*                   problem: ViewTrue and NoEmpty;                        *)
 (*   "DeathUnseen"   the loader's death changes no source: LoadingServed;  *)
 (*   "NoReload"      no cue or call loads a failed source: ReadAgain.      *)
+(* The writer's: "StartUncued", a writer that starts cues nothing, breaks  *)
+(* ViewTrue.                                                               *)
 (***************************************************************************)
 EXTENDS Integers
 
@@ -65,6 +74,7 @@ CONSTANTS
     MaxWrites,    \* the writes in all
     MaxFails,     \* the failed reads and the loader's deaths in all
     MaxRestarts,  \* the Tracker's restarts
+    MaxDeaths,    \* the writers' deaths in all
     ViewReads,    \* whether a view call reads the owed ids first
     Loads,        \* whether a start loads its sources beside the Tracker, or reads them in it
     Break         \* "none", or the bug checked
@@ -90,10 +100,13 @@ VARIABLES
     loader,    \* "none", "up", or "down": it ended, and the Tracker has not seen its exit
     rest,      \* the sources the loader has not read yet
     sent,      \* per source: "none", or the loader's outcome in the mailbox, "rows" or "failed"
-    snap       \* the rows of an outcome in the mailbox, as the table had them at the read
+    snap,      \* the rows of an outcome in the mailbox, as the table had them at the read
+    dead,      \* the sources whose writer is down, or up and not yet done with its start
+    deaths     \* the writers' deaths in all
 
 load == <<status, loader, rest, sent, snap>>
-vars == <<table, writes, cues, shown, owed, problem, fails, restarts, load>>
+writer == <<dead, deaths>>
+vars == <<table, writes, cues, shown, owed, problem, fails, restarts, load, writer>>
 
 -----------------------------------------------------------------------------
 
@@ -118,14 +131,44 @@ Init ==
     /\ rest = Start.rest
     /\ sent = [s \in Sources |-> "none"]
     /\ snap = [i \in Ids |-> Absent]
+    /\ dead = {}
+    /\ deaths = 0
 
 \* A writer's step: one write of row i, then its cue.
 Write(i) ==
+    /\ Of(i) \notin dead
     /\ writes < MaxWrites
     /\ writes' = writes + 1
     /\ table' = [table EXCEPT ![i] = @ + 1]
     /\ cues' = cues \cup {i}
     /\ UNCHANGED <<shown, owed, problem, fails, restarts, load>>
+
+\* The writer of s dies, with no write open, or after a write of its row i and before the cue.
+\* The cues it sent before are still on their way.
+Die(s) ==
+    /\ s \notin dead /\ deaths < MaxDeaths
+    /\ dead' = dead \cup {s}
+    /\ deaths' = deaths + 1
+    /\ \/ UNCHANGED <<table, writes>>
+       \/ /\ writes < MaxWrites
+          /\ writes' = writes + 1
+          /\ \E i \in s : table' = [table EXCEPT ![i] = @ + 1]
+    /\ UNCHANGED <<cues, shown, owed, problem, fails, restarts, load>>
+
+\* A write of the writer's start, before the start's cue. It counts on no cue of its own.
+StartWrite(i) ==
+    /\ Of(i) \in dead
+    /\ writes < MaxWrites
+    /\ writes' = writes + 1
+    /\ table' = [table EXCEPT ![i] = @ + 1]
+    /\ UNCHANGED <<cues, shown, owed, problem, fails, restarts, load, writer>>
+
+\* The start is done: one cue with no ids, which is a cue of each row.
+Started(s) ==
+    /\ s \in dead
+    /\ dead' = dead \ {s}
+    /\ cues' = IF Break = "StartUncued" THEN cues ELSE cues \cup s
+    /\ UNCHANGED <<table, writes, shown, owed, problem, fails, restarts, load, deaths>>
 
 \* One read of `ids`, all of source s, and its fold: the rows as the table has them now, or,
 \* failed, the rows as they were, the problem shown and the ids owed to the next read.
@@ -261,27 +304,33 @@ Restart ==
 LoaderReads == \E s \in Sources, ok \in BOOLEAN : LoadRead(s, ok)
 TrackerTakes == \E s \in Sources, ok \in BOOLEAN : Take(s, ok)
 
+WriterSteps ==
+    \/ \E s \in Sources : Die(s) \/ Started(s)
+    \/ \E i \in Ids : StartWrite(i)
+
 Next ==
-    \/ \E i \in Ids : Write(i)
-    \/ \E i \in Ids, ok \in BOOLEAN : Deliver(i, ok)
-    \/ \E s \in Sources, ok \in BOOLEAN : View(s, ok)
-    \/ Ask
-    \/ LoaderReads
-    \/ LoaderEnds
-    \/ TrackerTakes
-    \/ LoaderSeen
-    \/ Restart
+    \/ WriterSteps
+    \/ /\ UNCHANGED writer
+       /\ \/ \E i \in Ids : Write(i)
+          \/ \E i \in Ids, ok \in BOOLEAN : Deliver(i, ok)
+          \/ \E s \in Sources, ok \in BOOLEAN : View(s, ok)
+          \/ Ask
+          \/ LoaderReads
+          \/ LoaderEnds
+          \/ TrackerTakes
+          \/ LoaderSeen
+          \/ Restart
 
 Spec == Init /\ [][Next]_vars
 
 \* The loader and the Tracker go on, and calls keep coming.
 FairSpec ==
     /\ Spec
-    /\ WF_vars(LoaderReads)
-    /\ WF_vars(LoaderEnds)
-    /\ WF_vars(TrackerTakes)
-    /\ WF_vars(LoaderSeen)
-    /\ WF_vars(Ask)
+    /\ WF_vars(LoaderReads /\ UNCHANGED writer)
+    /\ WF_vars(LoaderEnds /\ UNCHANGED writer)
+    /\ WF_vars(TrackerTakes /\ UNCHANGED writer)
+    /\ WF_vars(LoaderSeen /\ UNCHANGED writer)
+    /\ WF_vars(Ask /\ UNCHANGED writer)
 
 -----------------------------------------------------------------------------
 
@@ -307,6 +356,8 @@ TypeOK ==
     /\ rest \subseteq Sources
     /\ sent \in [Sources -> {"none", "rows", "failed"}]
     /\ snap \in [Ids -> Absent..MaxWrites]
+    /\ dead \subseteq Sources
+    /\ deaths \in 0..MaxDeaths
 
 \* The fold never shows a write the table does not have.
 NoFuture == \A i \in Ids : shown[i] <= table[i]
@@ -315,13 +366,14 @@ NoFuture == \A i \in Ids : shown[i] <= table[i]
 \* its way, or an id owed while the view shows the source's problem. A view never shows an old
 \* row as current, and nothing is left to a later write of the same row. A loading source shows
 \* no rows (NoEmpty); from the step its load is done, a write cued during the load is held to
-\* this as any other.
+\* this as any other. While a row's writer is down its start is still to come, which cues every row.
 ViewTrue ==
     \A i \in Ids :
         \/ status[Of(i)] = "loading"
         \/ shown[i] = table[i]
         \/ i \in cues
         \/ (i \in owed /\ problem[Of(i)])
+        \/ Of(i) \in dead
 
 \* While an id is owed, the view shows the source's problem, unless the source is loading.
 OwedShown ==
