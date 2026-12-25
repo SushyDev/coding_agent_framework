@@ -20,7 +20,8 @@ defmodule CodingAgentFramework.ScriptedApi do
   in F-506's hand runs. A request with no tools (a title, a summary) gets a short text. A step
   is one of:
 
-  - `{:text, text}`: an answer, ended `end_turn`;
+  - `{:text, text}`: an answer, ended `end_turn`; `{:text, text, tokens}` reports that many
+    input tokens, so the CLI takes its context to be that large;
   - `{:tool, name, input}`: a short text and one `tool_use`, ended `tool_use`;
   - `{:limit, window, seconds}`: a 429 with the unified `rejected` headers for `window`
     (`"five_hour"`, `"seven_day"`, `"seven_day_opus"` or `"seven_day_sonnet"`), its reset that
@@ -291,6 +292,9 @@ defmodule CodingAgentFramework.ScriptedApi do
       {:text, text} ->
         reply([{:text, text}], "end_turn", script, now)
 
+      {:text, text, tokens} ->
+        reply([{:text, text}], "end_turn", script, now, tokens)
+
       {:tool, tool, input} ->
         reply([{:text, "Calling #{tool}."}, {:tool, tool, input}], "tool_use", script, now)
 
@@ -349,8 +353,8 @@ defmodule CodingAgentFramework.ScriptedApi do
   end
 
   # An answer as `{status, headers, body}`; the body is streamed as server-sent events.
-  defp reply(blocks, stop, script, now) do
-    usage = %{input_tokens: 1200, output_tokens: 20, cache_read_input_tokens: 0}
+  defp reply(blocks, stop, script, now, tokens \\ 1200) do
+    usage = %{input_tokens: tokens, output_tokens: 20, cache_read_input_tokens: 0}
     message = %{id: "msg_#{System.unique_integer([:positive])}", type: "message"}
     message = Map.merge(message, %{role: "assistant", model: "claude-sonnet-5-5", content: []})
 
