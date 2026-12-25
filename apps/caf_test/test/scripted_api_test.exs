@@ -88,4 +88,12 @@ defmodule CodingAgentFramework.ScriptedApiTest do
     assert ctx |> ask("go full") |> until("message_stop") =~ ~s("input_tokens":290000)
     assert ctx |> ask("go on") |> until("message_stop") =~ ~s("input_tokens":1200)
   end
+
+  test "a usage step may report its tokens as cached for an hour" do
+    ctx = start!(script: %{"warm" => [{:usage, {:cached, 150_000}, {:text, "Warm."}}]})
+    answer = ctx |> ask("go warm") |> until("message_stop")
+    assert answer =~ ~s("cache_creation_input_tokens":150000)
+    assert answer =~ ~s("ephemeral_1h_input_tokens":150000)
+    assert answer =~ ~s("input_tokens":10)
+  end
 end

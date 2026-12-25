@@ -38,7 +38,9 @@ defmodule CodingAgentFramework.ScriptedApi do
   - `{:stall, ms}`: no answer; the connection closes after `ms`, past the CLI's
     `API_TIMEOUT_MS`;
   - `{:usage, tokens, step}`: a `:text` or `:tool` step whose answer reports `tokens` input
-    tokens, so the CLI reads its context as that full (F-884);
+    tokens, so the CLI reads its context as that full (F-884). `{:cached, tokens}` reports them
+    as written to a one-hour prompt cache: the CLI compacts an idle session only while it takes
+    its cache to be warm, which no answer without cached tokens makes it do (F-895);
   - `{:hold, ms, step}`: the answer's status and first events, then nothing until `release/1`,
     `ms` at most, then the rest: a test acts while the answer is under way (F-884). A step that
     streams no events is answered whole once released.
@@ -444,7 +446,7 @@ defmodule CodingAgentFramework.ScriptedApi do
 
   # An answer as `{status, headers, body}`; the body is streamed as server-sent events.
   defp reply(blocks, stop, script, now, tokens \\ 1200) do
-    usage = %{input_tokens: tokens, output_tokens: 20, cache_read_input_tokens: 0}
+    usage = Map.merge(%{output_tokens: 20, cache_read_input_tokens: 0}, input(tokens))
     message = %{id: "msg_#{System.unique_integer([:positive])}", type: "message"}
     message = Map.merge(message, %{role: "assistant", model: "claude-sonnet-5-5", content: []})
 
@@ -469,6 +471,16 @@ defmodule CodingAgentFramework.ScriptedApi do
 
     {200, [{"content-type", "text/event-stream"} | allowed(script, now)], body}
   end
+
+  defp input({:cached, tokens}) do
+    %{
+      input_tokens: 10,
+      cache_creation_input_tokens: tokens,
+      cache_creation: %{ephemeral_1h_input_tokens: tokens, ephemeral_5m_input_tokens: 0}
+    }
+  end
+
+  defp input(tokens), do: %{input_tokens: tokens}
 
   # A request that is not streamed (auto mode's check of an action) gets the same answer as one
   # JSON message.
