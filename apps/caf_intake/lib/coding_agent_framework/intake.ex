@@ -139,9 +139,11 @@ defmodule CodingAgentFramework.Intake do
   use GenServer
 
   alias CodingAgentFramework.Store
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Busy, Hushed, Skip}
 
   require Logger
+
+  @before_compile Hushed
 
   alias CodingAgentFramework.Intake.{Background, Event, RefusedPosts, SecretPosts, Secrets, Table}
 
@@ -177,6 +179,28 @@ defmodule CodingAgentFramework.Intake do
                 "permissionDecisionReason" => "The operator allowed this call once."
               }
             })
+  # The closed hook's refusals (F-891, `Intake.tla`'s closed tool hook): no word of the rules in
+  # time, and no row of the session's agent in the node's store. The row may come with the agent's
+  # start, so its text says to repeat once, and what to do when it never comes.
+  @no_word JSON.encode!(%{
+             "hookSpecificOutput" => %{
+               "hookEventName" => "PreToolUse",
+               "permissionDecision" => "deny",
+               "permissionDecisionReason" => "caf gave no answer in time. Repeat the call."
+             }
+           })
+  @no_row JSON.encode!(%{
+            "hookSpecificOutput" => %{
+              "hookEventName" => "PreToolUse",
+              "permissionDecision" => "deny",
+              "permissionDecisionReason" =>
+                "caf has no row for this session's agent on this host, so it allows no call. " <>
+                  "The row may still be on its way: repeat the call once. If it is refused " <>
+                  "again, the row is missing: stop and report that."
+            }
+          })
+  # The rules have no objection: Claude Code reads no decision, and its own rules decide.
+  @no_objection "{}"
   # Claude Code 2.1.322 honors this many Stop blocks in a row and overrides the next (F-157).
   @stop_cap 8
   # The waiter hook's `timeout` (s), and Intake's deadline 2 minutes under it.
@@ -302,7 +326,8 @@ defmodule CodingAgentFramework.Intake do
   prune deletes, 200; and the rows one prune reads, 10,000), `tool_rows_keep:` (the kept
   span of a `PostToolUse` or `PostToolUseFailure` row, 7 days), `place_stale:` (ms a reader's
   place may go unwritten and still hold the prune; twice the longer kept span by default),
-  `repay:` (ms between tries of the writes a busy store left owed, 1,000), `owed_cap:` (the
+  `closed:` (true on another host's node, below), `repay:` (ms between tries of the writes a
+  busy store left owed, 1,000), `owed_cap:` (the
   most owed writes kept, 1,000), `previous:` (`%{until: time, replaced: boolean | :unknown,
   live: fun() -> [{account, session_id}], refused: RefusedPosts}` while a previous secret is
   declared, F-878: it then keeps which secret each session posted, and at each prune forgets
@@ -323,6 +348,17 @@ defmodule CodingAgentFramework.Intake do
   transaction as its row. The settle of the last start's holds runs after `init/1`, and a busy
   store owes it like any write; the new holds are never settled, since it covers only the rows
   there when the process started.
+
+  With `closed: true` (F-891, `Intake.tla`'s closed tool hook) a `PreToolUse` runs only by the
+  rules' word; every other hook stays as it is. A pass of the callback is that word, stored as
+  `{}`. Its deadline, a crash and an answer out of shape are a stored deny that says to repeat the
+  call. A session for which `agent:` answers `nil` is denied and the callback is not asked; it is
+  read again in the transaction that stores the decision, so it must be a plain read of a store,
+  never a call to a process that writes. An answer goes out only once its row is written. With a
+  busy store at the deadline, or at a drain, the plug answers 503, nothing is decided, and the
+  hook asks again. A second post of a call's id gets the row's decision, or waits for the one
+  being made: the callback is not asked twice. A post that breaks off leaves its rules running,
+  and their word is stored.
 
   The prune (F-341, `model/tla/Prune.tla`) runs on a timer of this process, each
   `prune_every:` ms. It walks the table by id (F-811): a plain read of the next `prune_scan:`
@@ -862,6 +898,8 @@ defmodule CodingAgentFramework.Intake do
            | :seen
            | :not_read
            | {:held, integer, reference, pos_integer}
+           | {:closed,
+              {:held, integer, reference, pos_integer} | {:waiting, reference, pos_integer}}
            | {:decided, binary}}
           | {:refused, term}
           | {:unknown, term}
@@ -1087,9 +1125,28 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  # A crash shows no call: neither its message, nor the holds that keep each call's input.
+  @impl true
+  def format_status(status) do
+    Map.new(status, fn
+      {:message, message} ->
+        {:message, Hushed.tag(message)}
+
+      {:state, %{holds: holds, posts: posts}} ->
+        {:state, %{holds: map_size(holds), posts: map_size(posts)}}
+
+      {:log, _} ->
+        {:log, []}
+
+      other ->
+        other
+    end)
+  end
+
   @impl true
   def init(opts) do
     host = Keyword.fetch!(opts, :host)
+    closed = Keyword.get(opts, :closed, false)
 
     case Table.open(Keyword.fetch!(opts, :db)) do
       {:ok, db} ->
@@ -1118,7 +1175,12 @@ defmodule CodingAgentFramework.Intake do
           grant_deadline: Keyword.get(opts, :grant_deadline, @grant_deadline),
           # {account, session_id} -> the key of the session's waiter
           waiters: %{},
-          pre_tool_use: Keyword.get(opts, :pre_tool_use),
+          # F-891: a `PreToolUse` fails closed. With no callback the rules have no objection, but a
+          # session with no agent's row is still denied.
+          closed: closed,
+          # The sessions with no row, each logged once.
+          no_row: MapSet.new(),
+          pre_tool_use: Keyword.get(opts, :pre_tool_use) || if(closed, do: fn _ -> :pass end),
           tool_context: Keyword.get(opts, :tool_context),
           post_tool_use: Keyword.get(opts, :post_tool_use),
           session_start: Keyword.get(opts, :session_start),
@@ -1496,8 +1558,11 @@ defmodule CodingAgentFramework.Intake do
     case insert(state, post) do
       {:ok, inserted} ->
         case inserted(state, post, inserted, make_ref()) do
-          {:held, id, ref, wait, state} -> {:reply, {:ok, {:held, id, ref, wait}}, state}
-          {answer, state} -> {:reply, {:ok, answer}, state}
+          {:held, id, ref, wait, state} ->
+            {:reply, {:ok, as_closed(state, kind, {:held, id, ref, wait})}, state}
+
+          {answer, state} ->
+            {:reply, {:ok, answer}, state}
         end
 
       {:busy, state} ->
@@ -1505,11 +1570,27 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  # The post's row, unless the store is taken as busy or a write of the same key is owed.
-  defp insert(state, %{account: account, stored: stored, at: at}) do
-    try_now(state, {:key, account, stored.key}, fn ->
-      Table.insert(state.db, state.host, account, stored, at)
-    end)
+  # Tells the plug that an end with no decision is no word: 503, not an empty response.
+  defp as_closed(%{closed: true}, :tool, held), do: {:closed, held}
+  defp as_closed(_state, _kind, held), do: held
+
+  # The post's row, unless the store is taken as busy or a write of the same key is owed. A closed
+  # hook's may take its row again, which the start's settle must not end after.
+  defp insert(state, %{account: account, stored: stored} = post) do
+    keys = [{:key, account, stored.key} | if(state.closed, do: [:start], else: [])]
+    try_now(state, keys, fn -> put_row(state, post) end)
+  end
+
+  # `{:again, id}`: a closed hook asks again, and its call's row has no decision and nobody makes
+  # one, as a restart leaves it. It is held again and decided anew.
+  defp put_row(state, %{account: account, stored: stored, at: at, kind: kind}) do
+    with {:seen, id, hold, nil} = seen <-
+           Table.insert(state.db, state.host, account, stored, at) do
+      if state.closed and kind == :tool and stored.hold and not is_map_key(state.holds, id) and
+           Table.move(state.db, id, hold, "held", nil, at),
+         do: {:again, id},
+         else: seen
+    end
   end
 
   # F-805, `HoldBusy.tla`'s Held on a busy store. A tool call's post waits for its row, at most
@@ -1523,7 +1604,7 @@ defmodule CodingAgentFramework.Intake do
     timer = Process.send_after(self(), {:post_bound, ref}, left)
     state = put_in(state.posts[ref], Map.put(post, :timer, timer))
     state = owe(state, {:owed_post, ref})
-    {:reply, {:ok, {:waiting, ref, left + @margins[kind]}}, state}
+    {:reply, {:ok, as_closed(state, kind, {:waiting, ref, left + @margins[kind]})}, state}
   end
 
   defp busy_post(state, %{row: %{hold: true}} = post),
@@ -1542,6 +1623,15 @@ defmodule CodingAgentFramework.Intake do
       {:seen, _id, _hold, decision} when tool? and decision != nil ->
         {{:decided, decision}, state}
 
+      # An end still owed to the row is the end of the ask before.
+      {:again, id} ->
+        state = Skip.forget(state, &match?({:owed_write, {:move, ^id, _, _, _}}, &1))
+        inserted(state, post, {:new, id}, ref)
+
+      {:seen, id, _hold, _none}
+      when is_map_key(state.holds, id) and state.closed and kind == :tool ->
+        joined(state, id, pid, ref)
+
       {:seen, _id, _hold, _decision} ->
         {:seen, state}
 
@@ -1555,7 +1645,8 @@ defmodule CodingAgentFramework.Intake do
           pid: pid,
           ref: ref,
           mon: Process.monitor(pid),
-          data: hold_data(kind, row)
+          data: hold_data(kind, row),
+          closed: state.closed and kind == :tool
         }
 
         left = max(at + state.deadlines[kind] - now(), 0)
@@ -1608,6 +1699,23 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  # `Intake.tla`'s CallAsked of a call still being decided: this post waits for that decision, to
+  # the same deadline. The one before most likely broke off, but it is told too, in case it lives.
+  defp joined(state, id, pid, ref) do
+    hold = state.holds[id]
+    Process.demonitor(hold.mon, [:flush])
+    older = [{hold.pid, hold.ref} | Map.get(hold, :older, [])]
+    now = %{pid: pid, ref: ref, mon: Process.monitor(pid), older: older}
+    wait = (Process.read_timer(hold.timer) || 0) + @margins.tool
+    hold = hold |> Map.delete(:gone) |> Map.merge(now)
+    {:held, id, ref, wait, put_in(state.holds[id], hold)}
+  end
+
+  defp tell(hold, message) do
+    for {pid, ref} <- [{hold.pid, hold.ref} | Map.get(hold, :older, [])],
+        do: send(pid, {ref, message})
+  end
+
   # What a tool call's row keeps as `data` before a decision: nothing for a `PreToolUse`, and for
   # the post events the tool, the id, the call's own `duration_ms` (F-253), the subagent it ran
   # in, and the background command it started (F-888, `Background.kept/1`).
@@ -1641,7 +1749,11 @@ defmodule CodingAgentFramework.Intake do
     {me, %{agent: agent}} = {self(), state}
 
     ask = fn ->
-      answer = callback.(event.(hold.account, agent))
+      answer =
+        if hold.closed,
+          do: closed_ask(hold, callback, fn -> event.(hold.account, agent) end),
+          else: callback.(event.(hold.account, agent))
+
       keep_deny(hold, answer, until)
       send(me, {:tool_answer, id, answer})
     end
@@ -1650,13 +1762,33 @@ defmodule CodingAgentFramework.Intake do
     Map.put(hold, :wmon, wmon)
   end
 
+  # The rules are not asked for a session with no agent's row. A crash is caught, since its own
+  # report would show the call; the log names what was raised alone.
+  defp closed_ask(hold, callback, event) do
+    case event.() do
+      %{agent: nil} -> :no_row
+      event -> callback.(event)
+    end
+  catch
+    _kind, raised ->
+      name = Hushed.tag(raised)
+
+      Logger.error(
+        "Intake: the rules failed on a PreToolUse of session #{hold.session}: #{inspect(name)}"
+      )
+
+      {:crashed, name}
+  end
+
   # F-851, `HoldBusy.tla`'s Answers: a PreToolUse deny given before the deadline goes to the
   # plug too, from the callback's own process, so a step that holds this process past the plug's
   # bound never turns it into an empty response. The plug sends it at its bound or at this
   # process's end; this process still reads the answer and writes the row as before. Its body
   # is the one `tool_answered/4` sends. An allow, an ask, a correction and a late deny are not
-  # kept: only a deny may go out before its row says deciding.
-  defp keep_deny(%{kind: :tool, pid: pid, ref: ref}, answer, until) when is_integer(until) do
+  # kept: only a deny may go out before its row says deciding. A closed hook keeps none: there a
+  # decision is a row before it is an answer, and with no answer the call does not run.
+  defp keep_deny(%{kind: :tool, closed: false, pid: pid, ref: ref}, answer, until)
+       when is_integer(until) do
     with {:decision, body} <- tool_answer(:tool, answer),
          true <- deny?(body),
          true <- now() < until do
@@ -1793,6 +1925,7 @@ defmodule CodingAgentFramework.Intake do
 
         case try_now(state, keys, fn -> asked(state, id, hold, body, opts, blocks) end) do
           {:ok, true} -> {:ok, decided_now(state, id, hold, body)}
+          {:ok, {:instead, body}} -> {:ok, decided_now(state, id, hold, body)}
           {:ok, false} -> :not_held
           {:busy, state} -> {:busy, state}
         end
@@ -1800,7 +1933,18 @@ defmodule CodingAgentFramework.Intake do
   end
 
   # The row's move to deciding. A Stop's block writes its count with it, in one transaction, so
-  # both or neither are written; the count only when the row moved.
+  # both or neither are written; the count only when the row moved. A closed hook's allow is
+  # written only beside the agent's row, read in the same transaction (`Intake.tla`'s OnlyKnown);
+  # else the row gets the deny that `{:instead, body}` names.
+  defp asked(state, id, %{closed: true} = hold, body, opts, _blocks) do
+    Store.transaction(state.db, fn ->
+      instead = if deny?(body), do: body, else: allowed(state, hold, body)
+      opts = if instead == body, do: opts, else: Keyword.put(opts, :actor, "caf")
+
+      Table.move(state.db, id, "held", "deciding", instead, now(), opts) and {:instead, instead}
+    end)
+  end
+
   defp asked(state, id, _hold, body, opts, nil),
     do: Table.move(state.db, id, "held", "deciding", body, now(), opts)
 
@@ -1813,12 +1957,51 @@ defmodule CodingAgentFramework.Intake do
     end)
   end
 
-  # Hold's Decides: the row says deciding, so the decision goes out.
+  defp allowed(state, hold, body) do
+    if state.agent.(hold.account, hold.session), do: body, else: @no_row
+  rescue
+    busy in Busy -> reraise busy, __STACKTRACE__
+    _ -> @no_word
+  end
+
+  # Hold's Decides: the row says deciding, so the decision goes out. A closed hook that broke off
+  # reads nothing: its row keeps the decision for the next ask.
   defp decided_now(state, id, hold, body) do
-    send(hold.pid, {hold.ref, {:decision, body}})
+    tell(hold, {:decision, body})
     cue(state, hold, [id])
+    state = if body == @no_row, do: warn_no_row(state, hold), else: state
     hold = hold |> Map.delete(:owed) |> Map.put(:deciding, true) |> unwatch()
-    put_in(state.holds[id], hold)
+
+    if hold[:gone],
+      do: state |> put_move(id, hold, "deciding", "unknown") |> drop(id, hold),
+      else: put_in(state.holds[id], hold)
+  end
+
+  defp warn_no_row(state, %{account: account, session: session}) do
+    unless {account, session} in state.no_row,
+      do:
+        Logger.warning(
+          "Intake: session #{session} of #{account} has no agent's row on #{state.host}: " <>
+            "each of its tool calls is denied until it has one"
+        )
+
+    update_in(state.no_row, &MapSet.put(&1, {account, session}))
+  end
+
+  # A closed hook's refusal, stored as any decision is.
+  defp refuse(state, id, hold, problem) do
+    case decide(state, id, @no_word, "caf", problem) do
+      {:ok, state} -> state
+      :not_held -> no_word(state, id, hold)
+      {:busy, state} -> no_word(state, id, hold)
+    end
+  end
+
+  # Nothing could be stored, so nothing is decided: the hook asks again, and the call then takes
+  # its row again (`put_row/2`).
+  defp no_word(state, id, hold) do
+    tell(hold, :release)
+    state |> put_move(id, hold, "held", "lost") |> drop(id, hold)
   end
 
   # F-808, rule D: a callback's decision whose row meets the busy store is owed whole, as
@@ -1848,8 +2031,9 @@ defmodule CodingAgentFramework.Intake do
       %{deciding: :owed, owed: step} = hold ->
         opts = [actor: step.actor, data: hold[:data], problem: step.problem]
 
-        if asked(state, id, hold, step.body, opts, step.blocks) do
-          state = decided_now(state, id, hold, step.body)
+        if moved = asked(state, id, hold, step.body, opts, step.blocks) do
+          body = with true <- moved, do: step.body, else: ({:instead, body} -> body)
+          state = decided_now(state, id, hold, body)
 
           state =
             if step.ids == [], do: state, else: put_in(state.holds[id][:tool_context], step.ids)
@@ -1891,7 +2075,7 @@ defmodule CodingAgentFramework.Intake do
   # An owed decision whose row is no longer held, as a settle at another start leaves it: no
   # decision goes out, and the request gets the empty response.
   defp not_held(state, id, hold) do
-    send(hold.pid, {hold.ref, :release})
+    tell(hold, :release)
     drop(state, id, hold)
   end
 
@@ -2167,7 +2351,11 @@ defmodule CodingAgentFramework.Intake do
 
         send(post.pid, {ref, :release})
         state = Skip.forget(%{state | posts: posts}, &(&1 == {:owed_post, ref}))
-        {:noreply, write(state, {:insert, post, "expired"})}
+
+        # A closed hook got no word, and asks again: a row would say that its ask had ended.
+        if state.closed and post.kind == :tool,
+          do: {:noreply, state},
+          else: {:noreply, write(state, {:insert, post, "expired"})}
     end
   end
 
@@ -2176,6 +2364,8 @@ defmodule CodingAgentFramework.Intake do
       # Spec actions HoldExpires, ToolDeadline and WaiterExpires: no decision. A deciding hold
       # is past it.
       %{deciding: true} -> {:noreply, state}
+      %{deciding: :owed, closed: true} = hold -> {:noreply, no_word(state, id, hold)}
+      %{closed: true} = hold -> {:noreply, refuse(state, id, hold, nil)}
       %{deciding: :owed} = hold -> {:noreply, owed_end(state, id, hold)}
       %{} = hold -> {:noreply, release(state, id, hold, "expired")}
       nil -> {:noreply, state}
@@ -2265,12 +2455,28 @@ defmodule CodingAgentFramework.Intake do
 
   def handle_info({:DOWN, mon, :process, _, reason}, state) do
     case Enum.find(state.holds, fn {_, h} -> mon in [h.mon, h[:wmon]] end) do
+      {id, %{wmon: ^mon, closed: true} = hold} ->
+        {:noreply, refuse(state, id, hold, {:rules, :ended})}
+
+      # A closed hook's connection broke: its rules go on, and the hook asks again for their word.
+      # One whose answer went out is settled below: it may have been read.
+      {id, %{closed: true} = hold} when not is_map_key(hold, :deciding) ->
+        {:noreply, put_in(state.holds[id][:gone], true)}
+
+      {id, %{closed: true, deciding: :owed}} ->
+        {:noreply, put_in(state.holds[id][:gone], true)}
+
       # The callback crashed or exited before it answered: no decision.
-      {id, %{wmon: ^mon} = hold} -> {:noreply, release(state, id, hold, "passed")}
+      {id, %{wmon: ^mon} = hold} ->
+        {:noreply, release(state, id, hold, "passed")}
+
       # Spec actions HoldSettled and ToolSettled (Hold's Cut, then Settles): the request
       # closed before its response was written.
-      {id, hold} -> {:noreply, settle(state, id, hold, reason)}
-      nil -> {:noreply, drain_down(state, mon)}
+      {id, hold} ->
+        {:noreply, settle(state, id, hold, reason)}
+
+      nil ->
+        {:noreply, drain_down(state, mon)}
     end
   end
 
@@ -2294,6 +2500,9 @@ defmodule CodingAgentFramework.Intake do
   # deadline, decider or answer reaches it after; its row stays held until the plug says the
   # pass is written. One whose plug is gone settles lost at once (Hold's Settles).
   defp drain_hold(state, key, %{kind: :waiter} = hold), do: release(state, key, hold, "passed")
+
+  # `NodeSwitch.tla`'s rule 3: a node that stops gives a closed hook no word, and it asks the next.
+  defp drain_hold(state, id, %{closed: true} = hold), do: count(no_word(state, id, hold), "lost")
 
   defp drain_hold(state, id, hold) do
     if Process.alive?(hold.pid) do
@@ -2350,6 +2559,23 @@ defmodule CodingAgentFramework.Intake do
   defp decided(_state, {:ok, state}), do: state
   defp decided(state, :not_held), do: state
 
+  # A closed hook's answer: the rules' word, or a refusal that says why there is none.
+  defp tool_answered(state, id, %{closed: true}, answer) do
+    {body, actor, problem} =
+      case answer do
+        :pass -> {@no_objection, "app", nil}
+        :no_row -> {@no_row, "caf", nil}
+        {:crashed, name} -> {@no_word, "caf", {:rules, name}}
+        answer -> closed_answer(tool_answer(:tool, answer))
+      end
+
+    case decide(state, id, body, actor, problem) do
+      {:ok, state} -> {:noreply, state}
+      :not_held -> {:noreply, state}
+      {:busy, state} -> {:noreply, owe_decision(state, id, step(body, actor, problem))}
+    end
+  end
+
   # The app's callback's answer to a tool hold, with the `now` rows it carried (F-458).
   defp tool_answered(state, id, hold, answer) do
     {answer, ids, problem} =
@@ -2394,6 +2620,10 @@ defmodule CodingAgentFramework.Intake do
         end
     end
   end
+
+  defp closed_answer({:decision, body}), do: {body, "app", nil}
+  defp closed_answer({:refused, why}), do: {@no_word, "caf", why}
+  defp closed_answer(:pass), do: {@no_word, "caf", {:bad_answer, :shape}}
 
   # An owed decision's data: what `decide/6` takes.
   defp step(body, actor, problem, more \\ []) do
