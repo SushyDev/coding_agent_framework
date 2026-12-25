@@ -4290,6 +4290,50 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  @doc """
+  Removes the own settings files no session can run on any more (F-895), in every account of
+  `accounts`; answers their paths. The embedding app calls it at its tree's start, beside
+  `rebuild_settings/4`, before any part can start an agent. These go:
+
+    * one of an agent that ended for good (`Agents.ended?/1`): a main session or a delegate that
+      ended, or a delegate whose start was refused;
+    * one of a name with no row on any host, such as a renamed main session's old one;
+    * a running agent's in an account that is not its row's, left there by a move.
+
+  Every other stays: an agent's that may run or may be resumed, and any whose move is under way.
+  A finished delegate that can still be resumed is `stopped`, not
+  ended. Each start and resume writes the file anew (`own/7`), so none needs an old one.
+
+  The rows are read before the first removal, so a read that fails raises and removes nothing.
+  A store with no row at all removes nothing either: a lost store looks the same.
+
+      Sessions.remove_settings(agents, accounts)
+      #=> {:ok, ["/srv/caf/accounts/work/claude/framework/agents/app-old.settings.json"]}
+  """
+  @spec remove_settings(Agents.t(), Accounts.t()) :: {:ok, [String.t()]}
+  def remove_settings(agents, accounts) do
+    case agents |> Agents.seats() |> Enum.group_by(& &1.name) do
+      none when none == %{} ->
+        {:ok, []}
+
+      rows ->
+        gone? = fn account, name ->
+          rows |> Map.get(name, []) |> Enum.all?(&left?(&1, account))
+        end
+
+        {:ok, Accounts.remove_overlays(accounts, gone?)}
+    end
+  end
+
+  # Whether the row's agent has left its own file in `account` for good.
+  defp left?(row, account) do
+    cond do
+      Agents.moving?(row) -> false
+      Agents.ended?(row) -> true
+      true -> row.status == "running" and is_binary(row.account) and row.account != account
+    end
+  end
+
   # A headless delegate's launch has no waiter hook; an interactive session's has one.
   defp rebuild_hooks(programs, waiter, row, account) do
     with false <- Agents.headless?(row),

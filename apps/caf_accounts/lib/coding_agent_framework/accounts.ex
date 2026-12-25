@@ -483,6 +483,61 @@ defmodule CodingAgentFramework.Accounts do
   def refresh_overlay(_account, _role, _name, _settings, _defaults),
     do: {:refused, {:bad, :overlay}}
 
+  @doc """
+  Removes agents' own settings files (F-895): in the folder `overlay/5` writes to, of each
+  account, every one for which `gone?` answers true. `gone?` takes the account's name and the
+  agent's. A left file still carries the hooks of its last start, with the intake's secret of
+  that time. Only a regular file with an agent's name goes: never a link, and nothing else in
+  the folder. A file that cannot be removed is logged by its path and the reason, and the
+  others go on. Answers the paths removed.
+
+      Accounts.remove_overlays(accounts, fn "work", agent -> agent == "app-old" end)
+      #=> ["/srv/caf/accounts/work/claude/framework/agents/app-old.settings.json"]
+  """
+  @spec remove_overlays(t, (String.t(), String.t() -> boolean)) :: [String.t()]
+  def remove_overlays(%__MODULE__{} = accounts, gone?) when is_function(gone?, 2) do
+    for account <- accounts.names,
+        {:ok, config} = config_dir(accounts, account),
+        dir = Path.join([config, "framework", "agents"]),
+        file <- own_files(dir),
+        name = String.replace_suffix(file, ".settings.json", ""),
+        name != file and name =~ @agent,
+        path = Path.join(dir, file),
+        match?({:ok, %{type: :regular}}, File.lstat(path)),
+        gone?.(account, name),
+        removed?(path),
+        do: path
+  end
+
+  # A folder that is itself a link is another's, so its files are left too.
+  defp own_files(dir) do
+    with {:ok, %{type: :directory}} <- File.lstat(dir),
+         {:ok, files} <- File.ls(dir) do
+      Enum.sort(files)
+    else
+      {:error, :enoent} ->
+        []
+
+      other ->
+        Logger.warning("caf accounts: #{dir} left as it is: #{unread(other)}")
+        []
+    end
+  end
+
+  defp unread({:ok, %{type: type}}), do: "a #{type}, not a directory"
+  defp unread({:error, reason}), do: inspect(reason)
+
+  defp removed?(path) do
+    case File.rm(path) do
+      :ok ->
+        true
+
+      {:error, reason} ->
+        Logger.warning("caf accounts: #{path} not removed: #{inspect(reason)}")
+        false
+    end
+  end
+
   # The account's `role` file with the defaults under it and `settings` over it, then the
   # framework's entries: what a launch writes as the agent's own file.
   defp build(account, role, settings, defaults) do
