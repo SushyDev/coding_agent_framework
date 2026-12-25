@@ -216,6 +216,18 @@
 (* out a stop's call: its answer at its deadline with a busy store, and   *)
 (* its late write kept for the row, are the code's and its tests'.       *)
 (*                                                                         *)
+(* A start with its hooks off (F-893, `Bares`): a held process may run     *)
+(* without the hooks its launch configured, or with none of its servers    *)
+(* (`bare`). Only what it says at its start shows it, so the framework     *)
+(* reads it where the start is confirmed (Confirms): for a delegate, once  *)
+(* its init is read. Such a process never makes its row running. The row   *)
+(* becomes an orphan that keeps why (`off`), Recoveries ends the process   *)
+(* by its record as any orphan's, and the row settles stopped. `off` stays *)
+(* until the name's next start. A start that configured neither a hook nor *)
+(* a server has nothing to check: it is one that is not bare here. Left to *)
+(* the code: what the row says is missing, a process gone after its init,  *)
+(* and that a turn's lost login is not read before the start is confirmed. *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Start_<value>.cfg that TLC must fail.                       *)
 (*                                                                         *)
@@ -281,6 +293,7 @@ CONSTANTS
     SplitEnds,    \* Recoveries' claim and its end are two steps, so a restart may cut between
     Sweep,        \* rows end for good, and their trees are swept (F-311)
     Yields,       \* a session file may name the session other than its launch did (F-427b)
+    Bares,        \* a held process may run with its hooks off (F-893)
     MaxBusy,      \* F-790: times another connection holds the store's write lock past its bound
     Break        \* "none", or the guard removed (see Breaks)
 
@@ -333,14 +346,20 @@ Breaks == {
     "LocalTrunk",         \* a new branch starts from the checkout's local trunk, which lags
     \* F-790: a busy store
     "RepeatHold",         \* a store call after the hold meets a busy store, and the step runs whole again
-    "NoDeadline"          \* an owed call waits for the store, not for the start's deadline
+    "NoDeadline",         \* an owed call waits for the store, not for the start's deadline
+    \* F-893: a start with its hooks off
+    "BareUnchecked",      \* the start's own call confirms a bare process
+    "BareAdopted",        \* the adoption after a restart confirms a bare process
+    "BareReRead",         \* an unknown row read again confirms a bare process
+    "OffBeforeInit",      \* a start with no init yet is taken as one with its hooks off
+    "OffForgotten"        \* the orphan's settle drops why the start failed
 }
 
 ASSUME Break \in Breaks
 ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \in Nat
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
 ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN /\ Yields \in BOOLEAN
-ASSUME MaxBusy \in Nat
+ASSUME MaxBusy \in Nat /\ Bares \in BOOLEAN
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
@@ -417,7 +436,10 @@ VARIABLES
     staleBase,   \* ghost: a branch was made at a start from other than that start's fetch
     \* F-790: a busy store
     storeBusy,   \* another connection holds the store's write lock past its bound
-    busies       \* the times it has so far
+    busies,      \* the times it has so far
+    \* F-893: a start with its hooks off
+    bare,        \* s -> the process of s's last hold runs with its hooks off
+    off          \* table: s -> the current start failed because its hooks are off
 
 trunk == <<remote, fetched, staleBase>>
 trees == <<wt, dirty, ready, branch, setupRuns, outside, trunk>>
@@ -430,9 +452,10 @@ records == <<busy, pidFile, cutTurns, names>>
 claimVars == <<claims, acting, done, acted, twice, cutOff>>
 endVars == <<clears, claimVars>>
 storeVars == <<storeBusy, busies>>
+bareVars == <<bare, off>>
 before790 == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
                late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars,
-               sweepVars>>
+               sweepVars, bareVars>>
 vars == <<before790, storeVars>>
 
 \* F-790: a start's call that keeps an outcome its write could not store:
@@ -530,6 +553,7 @@ Init ==
     /\ rmAct = [p \in Paths |-> "none"] /\ removing = {}
     /\ remote = 0 /\ fetched = [s \in S |-> 0] /\ staleBase = FALSE
     /\ storeBusy = FALSE /\ busies = 0
+    /\ bare = [s \in S |-> FALSE] /\ off = [s \in S |-> FALSE]
 
 \* Writes row s's status; entering an ended status counts as its end. No
 \* write lands while the store is busy (F-790).
@@ -537,6 +561,15 @@ SetRow(s, st) ==
     /\ ~storeBusy
     /\ row' = [row EXCEPT ![s] = st]
     /\ ends' = IF st \in {"stopped", "refused"} THEN [ends EXCEPT ![s] = @ + 1] ELSE ends
+
+\* A start Confirms holds for (F-893): its row runs with the process the file
+\* names, or, when that process runs with its hooks off, is an orphan that
+\* keeps why, for Recoveries to end. Under the Break `brk` it is not checked.
+Confirmed(s, brk) ==
+    /\ rowProc' = [rowProc EXCEPT ![s] = file[s]]
+    /\ IF ~bare[s] \/ Break = brk
+         THEN SetRow(s, "running") /\ UNCHANGED off
+         ELSE SetRow(s, "orphan") /\ off' = [off EXCEPT ![s] = TRUE]
 
 \* A start refused at a step that acted outside: the row is written refused
 \* and the call ends; or the store is busy, and the call keeps the refusal
@@ -783,6 +816,7 @@ RowWritten(s) ==
     /\ past' = [past EXCEPT ![s] = FALSE]
     /\ onTime' = [onTime EXCEPT ![s] = FALSE]
     /\ ends' = [ends EXCEPT ![s] = 0]
+    /\ bare' = [bare EXCEPT ![s] = FALSE] /\ off' = [off EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<late, up, restarts, proc, file, foreign, clock, wrongKills, trees, treeGhosts,
                    socks, records, endVars>>
 
@@ -894,17 +928,18 @@ Held(s) ==
           /\ call' = [call EXCEPT ![s] = IF Break = "RepeatHold" /\ storeBusy THEN "hold"
                                                                            ELSE "viewer"]
           /\ offTree' = (offTree \/ (Worktrees /\ wt[PathOf(s)] # "tree"))
+          /\ \E b \in IF Bares THEN BOOLEAN ELSE {FALSE} : bare' = [bare EXCEPT ![s] = b]
           /\ UNCHANGED <<row, ends>>
        \/ /\ ~Live(s)
           /\ call' = [call EXCEPT ![s] = "viewer"]
           /\ pidFile' = [pidFile EXCEPT ![s] = NoProc]
-          /\ UNCHANGED <<row, ends, proc, clock, offTree, sock>>
+          /\ UNCHANGED <<row, ends, proc, clock, offTree, sock, bare>>
        \/ /\ Refused(s)
           /\ pidFile' = [pidFile EXCEPT ![s] = NoProc]
-          /\ UNCHANGED <<proc, clock, offTree, sock>>
+          /\ UNCHANGED <<proc, clock, offTree, sock, bare>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, file, foreign, onTime,
                    wrongKills, trees, touched, removedDirty, reusedDirty, removedKept, cued,
-                   hardKills, busy, cutTurns, names, endVars>>
+                   hardKills, busy, cutTurns, names, endVars, off>>
 
 \* The viewer opens, or fails and leaves the process running (Agent.tla).
 ViewerOpened(s) ==
@@ -914,15 +949,18 @@ ViewerOpened(s) ==
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
-\* The call reads the Registry until its deadline: running, or unknown.
+\* The call reads the Registry until its deadline: running, an orphan with
+\* its hooks off (F-893), or unknown.
 StartDecided(s) ==
     /\ up /\ call[s] = "wait" /\ row[s] = "starting"
-    /\ \/ /\ Confirms(s)
-          /\ SetRow(s, "running") /\ rowProc' = [rowProc EXCEPT ![s] = file[s]]
+    /\ \/ Confirms(s) /\ Confirmed(s, "BareUnchecked")
        \/ /\ ~Confirms(s) /\ past[s]
-          /\ SetRow(s, "unknown") /\ UNCHANGED rowProc
+          /\ SetRow(s, "unknown") /\ UNCHANGED <<rowProc, off>>
+       \/ /\ Break = "OffBeforeInit" /\ sock[s] /\ ~Confirms(s)
+          /\ SetRow(s, "orphan") /\ rowProc' = [rowProc EXCEPT ![s] = pidFile[s]]
+          /\ off' = [off EXCEPT ![s] = TRUE]
     /\ call' = [call EXCEPT ![s] = "none"]
-    /\ UNCHANGED <<late, up, restarts, starts, resume, past, proc, file, foreign, clock, onTime,
+    /\ UNCHANGED <<bare, late, up, restarts, starts, resume, past, proc, file, foreign, clock, onTime,
                    wrongKills, trees, treeGhosts, socks, records, endVars>>
 
 -----------------------------------------------------------------------------
@@ -979,10 +1017,9 @@ OwedPast(s) ==
 \* keeps its worktree (F-640; Remove under RemoveInterrupted).
 Adopt(s) ==
     /\ up /\ call[s] = "none" /\ row[s] = "starting"
-    /\ \/ /\ Confirms(s)
-          /\ SetRow(s, "running") /\ rowProc' = [rowProc EXCEPT ![s] = file[s]]
+    /\ \/ /\ Confirms(s) /\ Confirmed(s, "BareAdopted")
           /\ UNCHANGED <<trees, treeGhosts>>
-       \/ /\ ~Confirms(s) /\ (past[s] \/ Break = "DecideEarly")
+       \/ /\ ~Confirms(s) /\ (past[s] \/ Break = "DecideEarly") /\ UNCHANGED off
           /\ LET unheld == ~sock[s] /\ Named(s)
              IN IF \/ sock[s] /\ Break # "DropOrphan"
                    \/ unheld /\ Break # "AdoptBySocket"
@@ -991,7 +1028,7 @@ Adopt(s) ==
                                                                           ELSE pidFile[s]]
                        /\ UNCHANGED <<trees, treeGhosts>>
                   ELSE SetRow(s, "refused") /\ Remove(s) /\ UNCHANGED rowProc
-    /\ UNCHANGED <<late, up, restarts, starts, resume, call, past, proc, file, foreign, clock,
+    /\ UNCHANGED <<bare, late, up, restarts, starts, resume, call, past, proc, file, foreign, clock,
                    onTime, wrongKills, socks, records, endVars>>
 
 \* An unknown row is read again until it is running or gone: running when
@@ -999,13 +1036,12 @@ Adopt(s) ==
 \* while the file names a live process, stopped otherwise.
 ReRead(s) ==
     /\ up /\ call[s] = "none" /\ row[s] = "unknown" /\ Break # "NoReRead"
-    /\ \/ /\ Confirms(s)
-          /\ SetRow(s, "running") /\ rowProc' = [rowProc EXCEPT ![s] = file[s]]
-       \/ /\ ~sock[s] /\ Named(s) /\ Break # "ReReadBySocket"
+    /\ \/ Confirms(s) /\ Confirmed(s, "BareReRead")
+       \/ /\ ~sock[s] /\ Named(s) /\ Break # "ReReadBySocket" /\ UNCHANGED off
           /\ SetRow(s, "orphan") /\ rowProc' = [rowProc EXCEPT ![s] = file[s]]
        \/ /\ ~sock[s] /\ (~Named(s) \/ Break = "ReReadBySocket")
-          /\ SetRow(s, "stopped") /\ UNCHANGED rowProc
-    /\ UNCHANGED <<late, up, restarts, starts, resume, call, past, proc, file, foreign, clock,
+          /\ SetRow(s, "stopped") /\ UNCHANGED <<rowProc, off>>
+    /\ UNCHANGED <<bare, late, up, restarts, starts, resume, call, past, proc, file, foreign, clock,
                    onTime, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
 \* Under NameUnguarded only: a start, or an unknown row read again, that finds
@@ -1140,8 +1176,10 @@ RunningDecides(s) ==
 RunningSettled(s) ==
     /\ up /\ cued[s] /\ RunningDecides(s)
     /\ SetRow(s, "stopped") /\ Handled(s)
+    \* F-893: why the start failed stays on the row.
+    /\ off' = IF Break = "OffForgotten" THEN [off EXCEPT ![s] = FALSE] ELSE off
     /\ RC!Passes({s})
-    /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, call, past, proc, file, foreign,
+    /\ UNCHANGED <<bare, late, up, restarts, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, onTime, wrongKills, trees, treeGhosts, sock, hardKills, records, clears>>
 
 \* A cue whose settle decides nothing: a socket dtach has not removed yet, a
@@ -1317,7 +1355,13 @@ Sweeps ==
     \/ \E p \in Paths : CopySynced(p) \/ CopyStuck(p) \/ CopyCleared(p)
 
 -----------------------------------------------------------------------------
-\* The steps before F-311 leave the sweep's state as it is; the restarts set it.
+\* The steps that set what F-893 adds: the hold, the row's write, the three
+\* confirms and the settle. They leave the sweep's state as it is.
+SetsBare ==
+    \E s \in S : \/ RowWritten(s) \/ Held(s) \/ StartDecided(s) \/ Adopt(s) \/ ReRead(s)
+                 \/ RunningSettled(s)
+
+\* The other steps before F-311 leave the sweep's state as it is; the restarts set it.
 Before311 ==
     \/ ForeignStarts \/ Landed
     \/ \E p \in Paths : PathTaken(p) \/ TreeChanged(p) \/ LeftSetupEnds(p)
@@ -1325,24 +1369,25 @@ Before311 ==
          \/ ProcExits(s)\/ DtachExits(s) \/ DtachKilled(s) \/ FileWritten(s) \/ Tick(s)
          \/ Renamed(s) \/ NameHeld(s) \/ TakenByName(s)
          \/ TurnStarts(s) \/ TurnEnds(s)
-         \/ RowWritten(s) \/ Checked(s) \/ Added(s) \/ SetupStarts(s) \/ SetupEnds(s)
-         \/ Held(s) \/ ViewerOpened(s) \/ StartDecided(s)
+         \/ Checked(s) \/ Added(s) \/ SetupStarts(s) \/ SetupEnds(s)
+         \/ ViewerOpened(s)
          \/ CheckBusy(s) \/ Repay(s) \/ OwedPast(s)
-         \/ Adopt(s) \/ ReRead(s)
          \/ StopAsked(s) \/ StopSettled(s) \/ StopTimedOut(s)
          \/ EndClaimed(s) \/ PersonClears(s)
-         \/ RunningSettled(s) \/ CueIdle(s)
+         \/ CueIdle(s)
     \/ \E c \in acting : Kill(c)
     \/ \E c \in claims : EndSettled(c)
 
-\* A step of before F-311, with the sweep's state as it is, and the store's.
-K(A) == A /\ UNCHANGED <<sweepVars, storeVars>>
-\* A step with the store's state as it is (F-790).
-Z(A) == A /\ UNCHANGED storeVars
+\* A step of SetsBare, with the sweep's state as it is, and the store's.
+B(A) == A /\ UNCHANGED <<sweepVars, storeVars>>
+\* Another step of before F-311: what F-893 adds stays as it is too.
+K(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars>>
+\* A step with the store's state (F-790) and what F-893 adds as they are.
+Z(A) == A /\ UNCHANGED <<storeVars, bareVars>>
 
 Next ==
     \/ Z(FrameworkDies) \/ Z(FrameworkStarts) \/ \E s \in S : Z(RestartAgent(s))
-    \/ K(Before311)
+    \/ K(Before311) \/ B(SetsBare)
     \/ Z(Sweeps)
     \/ StoreBusy \/ StoreFree
 
@@ -1352,9 +1397,9 @@ Fairness ==
          /\ WF_vars(K(Tick(s))) /\ WF_vars(K(DtachExits(s)))
          /\ WF_vars(K(Checked(s))) /\ WF_vars(K(Added(s)))
          /\ WF_vars(K(SetupStarts(s))) /\ WF_vars(K(SetupEnds(s)))
-         /\ WF_vars(K(Held(s))) /\ WF_vars(K(ViewerOpened(s)))
-         /\ WF_vars(K(StartDecided(s))) /\ WF_vars(K(Adopt(s))) /\ WF_vars(K(ReRead(s)))
-         /\ WF_vars(K(StopSettled(s))) /\ WF_vars(K(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
+         /\ WF_vars(B(Held(s))) /\ WF_vars(K(ViewerOpened(s)))
+         /\ WF_vars(B(StartDecided(s))) /\ WF_vars(B(Adopt(s))) /\ WF_vars(B(ReRead(s)))
+         /\ WF_vars(K(StopSettled(s))) /\ WF_vars(B(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
          /\ WF_vars(K(EndClaimed(s)))
          \* F-790: an owed call is repaid once the store is free, or ended at its deadline.
          /\ WF_vars(K(Repay(s))) /\ WF_vars(K(OwedPast(s))) /\ WF_vars(K(CheckBusy(s)))
@@ -1384,6 +1429,7 @@ TypeOK ==
     /\ call \in [S -> {"none", "check", "add", "setup", "setting", "hold", "viewer", "wait",
                        "stop"} \cup Owe]
     /\ storeBusy \in BOOLEAN /\ busies \in 0..MaxBusy
+    /\ bare \in [S -> BOOLEAN] /\ off \in [S -> BOOLEAN]
     /\ late \in [S -> BOOLEAN] /\ resume \in [S -> BOOLEAN]
     /\ wt \in [Paths -> {"none", "tree", "other"}]
     /\ dirty \in [Paths -> BOOLEAN] /\ ready \in [Paths -> BOOLEAN]
@@ -1444,9 +1490,19 @@ TermsOnlyIdle == ~cutTurns
 
 \* A start whose live, held process wrote its file before the deadline is
 \* never given up as orphan or refused: the adoption waited for the deadline.
-\* One whose dtach was killed is an orphan however early its file came.
+\* One whose dtach was killed is an orphan however early its file came, and
+\* one with its hooks off is given up because its file came (F-893).
 NotGivenUpEarly ==
-    \A s \in S : row[s] \in {"orphan", "refused"} /\ Live(s) /\ sock[s] => ~onTime[s]
+    \A s \in S : row[s] \in {"orphan", "refused"} /\ Live(s) /\ sock[s] /\ ~off[s] => ~onTime[s]
+
+\* F-893: no row runs with a process whose hooks are off.
+BareNeverRuns == \A s \in S : row[s] = "running" => ~bare[s]
+
+\* F-893: a start fails for its hooks only when they are off.
+OnlyBareFails == \A s \in S : off[s] => bare[s]
+
+\* F-893: why a start failed stays on its row until the name's next start.
+OffStays == [][\A s \in S : off[s] /\ ~off'[s] => starts'[s] = starts[s] + 1]_vars
 
 \* A worktree a live process or a running setup is in is never reused, set
 \* up again or removed.
@@ -1552,7 +1608,7 @@ StoppingSettles ==
 \* for a person (F-128). After the person's clear, the same holds again: the
 \* end is tried once more. An orphan that has no record (a delegate's whose
 \* wrapper wrote none) is the code's, not this spec's: every hold here writes
-\* one.
+\* one. A start that failed for its hooks (F-893) is such an orphan too.
 OrphanEnds ==
     \A s \in S : row[s] = "orphan" /\ rowProc[s] # NoProc ~> row[s] \in Ended \/ WaitsForPerson(s)
 LateStopEnds ==

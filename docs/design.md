@@ -5644,6 +5644,30 @@ reading for delegates:
   tree, `agents` (`detail: true`) and `look` show it. The delegate runs on without them: nothing
   is refused, retried or told. A server `pending` at the init that fails later shows at the next
   init, since no line before it says so.
+- **A start without its hooks or servers fails** (F-893, `Start.tla`'s `BareNeverRuns`). Claude
+  Code's `--bare` runs no hook, may become the default for `-p`, and has no opt-out. Before the
+  hold, the start writes on the agent row what the first init should show (`expects`): whether the
+  settings have a `SessionStart` hook for every start, and the names of the MCP servers passed.
+  A process whose hook wrote no `hook_started` line before its first init has its hooks off. One
+  whose init names none of the servers, neither in `mcp_servers` nor in `mcp_server_errors`, took
+  none of them. A server listed as failed is listed.
+  - Such a process is never `running`. Its row is an `orphan` with the reason
+    `{:hooks_off, release}` or `{:servers_missing, names}`, `Recoveries` ends it once by its
+    record, and the row keeps the reason until the next start. The start or resume is refused with
+    it, so the parent is told, and nothing makes it again.
+  - `Delegates` reads the turn of a headless row only once its start is confirmed. Else the "Not
+    logged in" on which a bare process ends would mark a healthy account.
+  - The check may end a process only on a release whose start lines were recorded
+    (`Sessions.StartCheck.recorded/0`: 2.1.322 and 2.1.354). On any other the process runs, and
+    `expects` names the release as `unchecked` and says what was `missing`. So a new pinned release
+    needs a run of `cli_start_lines_test.exs`, then its line in that list.
+  - An app with no such hook and no servers has nothing to check, and is not checked. Nor is a row
+    of an older build, which has no `expects`.
+- **Claude Code's own bound on background work never acts** (F-893). For `-p` it stops background
+  work some time after the last turn, 10 minutes by default
+  (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`), but only once stdin has closed. A delegate's stdin
+  stays open, so no value of it changes anything here, as recorded on 2.1.322 and 2.1.354. Only a
+  stop of the delegate ends such work.
 - **No trust dialog.** A headless session skips the workspace trust dialog.
 - **Its viewer** is a tmux pane that renders the event log as readable text, opened and
   reopened like any viewer, with the command `Sessions` answers for the row. It waits for a log
@@ -9381,9 +9405,10 @@ without it.
 - An agent's appended system prompt is fixed at its first start: Claude Code records the system
   prompt at a conversation's first request and sends it as it was on every resume. A resume
   gives the same options again; an app cannot change the prompt by resuming with others.
-- An app's launch `env` may set Claude Code's own `CLAUDE_CODE_*` names on purpose; only the
-  names the framework sets itself (`CLAUDE_CONFIG_DIR`, the MCP timeouts, `CLAUDECODE`, …) are
-  refused. What "from nothing" keeps out is what is inherited, not what the app gives.
+- An app's launch `env` may set Claude Code's own `CLAUDE_CODE_*` names on purpose. Refused are
+  only the names the framework sets itself (`CLAUDE_CONFIG_DIR`, the MCP timeouts, `CLAUDECODE`,
+  …) and `CLAUDE_CODE_SIMPLE`, which would turn its hooks off. What "from nothing" keeps out is
+  what is inherited, not what the app gives.
 - A blocking `Stop` hook cannot deliver to an idle main session: it fires only as a turn ends
   (F-107). An `asyncRewake` one can: it runs in the background and its exit 2 starts a turn,
   measured on 2.1.322 after 12 minutes idle (F-114). Each pinned Claude Code version's check

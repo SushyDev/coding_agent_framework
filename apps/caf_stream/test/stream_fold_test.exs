@@ -304,6 +304,51 @@ defmodule CodingAgentFramework.StreamFoldTest do
     assert Fold.event(fold, init.(%{"mcp_servers" => nil})).start_errors == []
   end
 
+  test "the first init's release and servers are kept, and no later init's" do
+    init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+
+    servers = [
+      %{"name" => "up", "status" => "connected"},
+      %{"name" => "down", "status" => "failed"}
+    ]
+
+    errors = [%{"name" => "skipped", "type" => "url_missing_type", "message" => "https://h/?k=1"}]
+    first = Map.merge(init, %{"claude_code_version" => "2.1.354", "mcp_servers" => servers})
+    fold = Fold.event(Fold.new(), Map.put(first, "mcp_server_errors", errors))
+
+    assert Fold.new().first_init == nil
+    assert fold.first_init == %{release: "2.1.354", servers: ~w(up down skipped)}
+    assert Fold.event(fold, init).first_init == fold.first_init
+    assert Fold.again(fold).first_init == nil
+
+    # What is not a plain name or version is not kept.
+    odd = %{"claude_code_version" => "https://h/", "mcp_servers" => [%{"name" => "https://h/"}]}
+    odd = Fold.event(Fold.new(), Map.merge(init, odd))
+    assert odd.first_init == %{release: nil, servers: ["unknown"]}
+  end
+
+  test "a SessionStart hook's line counts only before its process's first init" do
+    init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+    hook = %{"type" => "system", "subtype" => "hook_started", "hook_event" => "SessionStart"}
+    read = fn fold, events -> Enum.reduce(events, fold, &Fold.event(&2, &1)) end
+
+    assert Fold.new().start_hook == nil
+    ran = read.(Fold.new(), [hook, init])
+    assert ran.start_hook == true
+    # A later turn's init has no such line before it.
+    assert read.(ran, [init]).start_hook == true
+
+    off = read.(Fold.new(), [Map.put(hook, "hook_event", "Setup"), init])
+    assert off.start_hook == false
+    # A compaction runs the hook later; that says nothing of the start.
+    assert read.(off, [hook, init]).start_hook == false
+
+    # A resume is a new process, and its own first init settles it.
+    assert Fold.again(ran).start_hook == nil
+    assert read.(Fold.again(ran), [init]).start_hook == false
+    assert read.(Fold.again(off), [hook, init]).start_hook == true
+  end
+
   # Watchdog.tla's RetryCounts: only a retry leaves the stall watch's mark where it was, however
   # the reads cut the log.
   property "a retry line moves the offset and not the progress; every other line moves both" do

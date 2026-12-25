@@ -2475,6 +2475,88 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-893: a process with its hooks off, as `--bare` runs it, also ends on "Not logged in". The
+  # account's login is fine, so nothing marks it, and the start fails by its own name.
+  test "a start with its hooks off that ends on a lost login marks no account", ctx do
+    restart(ctx, logged_out: told_lost())
+    hooks_off(ctx)
+
+    assert {:refused, {:hooks_off, "2.1.354"}} = start(ctx, "app", "unit/one")
+    why = ~s(["hooks_off","2.1.354"])
+    assert [%{id: id, status: "refused", reason: ^why}] = Table.latest(ctx.dtable, "test")
+
+    # The process exited by itself; its agent row ends once free, and the start is not retried.
+    assert {:ok, _} = await(fn -> ended_agent(ctx, "app-unit-one") end, 10_000)
+    assert %{status: "refused", resumes: 0} = Table.get(ctx.dtable, id)
+    assert ["message " <> _] = HeadlessStandIn.taken(ctx.dir)
+    refute_received {:lost, _, _}
+  end
+
+  test "a lost login is read only once its start is confirmed", ctx do
+    restart(ctx, logged_out: told_lost())
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
+
+    # The stand-in leaves this turn open, so the start is unconfirmed before the turn's end.
+    %{session: sid} = stream_row(ctx, id, &is_map(&1.retrying))
+    agent = session_row(ctx, name).id
+    :ok = Sessions.Table.update(ctx.table, agent, status: "unknown")
+
+    text = "Not logged in · Please run /login"
+    content = [%{type: "text", text: text}]
+    said = %{type: "assistant", error: "authentication_failed", message: %{content: content}}
+    ended = %{type: "result", subtype: "success", is_error: true, result: text, uuid: "r-#{u}"}
+    lines = [said, Map.put(ended, :user_message_uuids, [u])]
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    File.write!(log, Enum.map(lines, &[JSON.encode!(&1), "\n"]), [:append])
+    stream_row(ctx, id, & &1.idle)
+
+    # Both statuses of a start that `Sessions` has not judged.
+    for status <- ~w(unknown starting) do
+      :ok = Sessions.Table.update(ctx.table, agent, status: status)
+      cue(ctx, current(ctx))
+      assert %{status: "running"} = Table.get(ctx.dtable, id)
+      refute_received {:lost, _, _}
+    end
+
+    :ok = Sessions.Table.update(ctx.table, agent, status: "running")
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert_received {:lost, "work", :logged_out}
+  end
+
+  test "a resume with its hooks off fails the row by that name and marks no account", ctx do
+    restart(ctx, logged_out: told_lost())
+    limit = Path.join(ctx.dir, "limit")
+    File.write!(limit, "1800000000")
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+
+    {:ok, _} =
+      await(fn ->
+        Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+        cue(ctx, current(ctx))
+        if session_row(ctx, name).status == "stopped", do: {:ok, :exited}
+      end)
+
+    File.rm!(limit)
+    hooks_off(ctx)
+    key = "limit:#{name}:1800000000"
+
+    assert {:refused, {:hooks_off, "2.1.354"}} =
+             Delegates.go_on(current(ctx), name, "Go on.", key)
+
+    # The row runs on after a refused word, so this settle reads the turn that ended logged out.
+    assert {:ok, %{reason: why, text: text, resumes: 0}} =
+             cue_until(ctx, id, &(&1.status == "failed"))
+
+    assert why == ~s(["hooks_off","2.1.354"])
+    assert text =~ "Delegate #{name} was ended at its start: Claude Code 2.1.354 ran without"
+    assert {:ok, %{kind: "notice", to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
+    cue(ctx, current(ctx))
+    refute_received {:lost, _, _}
+    assert ["message " <> ^u, _word] = HeadlessStandIn.taken(ctx.dir)
+  end
+
   # F-582, `Login.tla`'s Resume with `Headless`: the parent's resume is the way back, and caf
   # resumes nothing by itself. While the account is marked, the resume is refused and nothing
   # changes; once a check clears the mark, it resumes once, and its word runs on the new login.
@@ -4543,6 +4625,32 @@ defmodule CodingAgentFramework.DelegatesTest do
     cued(mailbox(ctx), %{topic: "stream:test", ids: []})
     Delegates.cue(delegates, %{topic: "stream:test", ids: []})
     :sys.get_state(delegates)
+  end
+
+  # From here each start is given a SessionStart hook, and its process runs none and ends its turn
+  # logged out, as Claude Code 2.1.354 was recorded to with `--bare`.
+  defp hooks_off(ctx) do
+    hooks = %{SessionStart: [%{hooks: [%{type: "command", command: "true"}]}]}
+    File.write!(ctx.account.settings.delegate, JSON.encode!(%{hooks: hooks}))
+    File.write!(Path.join(ctx.dir, "init_fields"), ~s(,"claude_code_version":"2.1.354"))
+    File.write!(Path.join(ctx.dir, "logged_out"), "logged_out")
+  end
+
+  # An app's `logged_out:` that tells the test of each account it is asked to mark.
+  defp told_lost do
+    me = self()
+
+    fn account, why ->
+      send(me, {:lost, account, why})
+      :ok
+    end
+  end
+
+  defp ended_agent(ctx, name) do
+    Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+    cue(ctx, current(ctx))
+    row = session_row(ctx, name)
+    if row.status == "ended", do: {:ok, row}, else: {:not_yet, row}
   end
 
   # The fix state of delegate `name` once its process is gone and its agent row free. Sessions
