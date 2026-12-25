@@ -140,6 +140,7 @@ The constant that names a removed rule is `LinkBreak` in the two new specs. The 
 | | `ClaimedIsBack` | A claimed line with no evidence is `refused` | `refused` only if it did not go in |
 | | `DarkIsBack` | After a power loss, a file in the spool settles its line as `refused` | `refused` only if it did not go in |
 | | `NoTakeBack` | An end refuses an unclaimed line and leaves its file | `refused` only if it never goes in |
+| | `WritesAnyway` | A claim that had the file open writes its line although the file was taken back | `refused` only if it never goes in |
 | | `EndWaits` | An end `now` waits behind a message for a turn that never ends | The end is carried out |
 | | `PassedSilent` | A message that an end passed gets no outcome | Each sender learns an outcome |
 | | `GoneFirst` | `gone` is told before the log is read to its end | The last report comes before `gone` |
@@ -162,6 +163,23 @@ One worker, on a host with a load of 145 to 175 on 12 cores, unless the row says
 | `StartLink_Off` | The same with a loss of power | 13,739 | 31 | 32 |
 | `StartLink_Told` | A start and an end that the instance learns, a restart | 8,372 | 23 | 27 |
 | `slow/StartLink_Large` | All of it: three orders, told, a restart and a loss of power | 1,100,510 | 37 | 127 on another host, 4 workers |
+
+**The claim in two steps, added later.** The command that claims a line first opens its file and then
+removes it. The model had both as one step, so it could not show a rename between the two. `StreamLink`
+now has `Opens`, `Removes` and `RemoveFails` in place of `Stream`'s `Claim`. `Stream.tla` is not changed.
+The table above has the counts of the one step. These are the counts of both, at a load of 64 to 80 on
+12 cores, one worker:
+
+| Configuration | Distinct states, one step | Two steps | Depth now | Seconds now |
+|---|---|---|---|---|
+| `StreamLink_After` | 1,176 | 1,366 | 27 | 7 |
+| `StreamLink_Now` | 5,215 | 6,352 | 40 | 17 |
+| `StreamLink_OffAfter` | 2,707 | 3,331 | 27 | 8 |
+| `StreamLink_Off` | 4,409 | 6,416 | 27 | 11 |
+
+`bin/check-model StreamLink` ran 12 configurations: these four pass, and the eight breaks fail as they
+must. The new one, `WritesAnyway`, fails on `RefusedIsTrue`. So the model does reach a file taken back
+while a command has it open.
 
 The old specs, before and after:
 
