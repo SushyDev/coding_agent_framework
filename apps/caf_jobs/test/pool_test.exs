@@ -372,11 +372,22 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     spawn_link(fn -> send(me, {:answer, run(c, "wait-p1", pool(lease_read: 300))}) end)
     {:ok, _} = running(c, "wait-p1")
     %{lease: fence} = row(c, "wait-p1")
-    signal(c, "a", "STOP")
     # A failed assertion still lets the stopped sshd go on, so its end at exit is not held.
     pid = c.dir |> Path.join("sshd-a/sshd.pid") |> File.read!() |> String.trim()
     on_exit(fn -> System.cmd(program!(:kill), ["-CONT", pid]) end)
-    await(fn -> if sessions(pid) == [], do: {:ok, :quiet}, else: {:not_yet, sessions(pid)} end)
+
+    # A session that sshd had only just started waits for its stopped parent, and never ends. So
+    # an sshd stopped with a session goes on until it is stopped with none.
+    await(fn ->
+      signal(c, "a", "STOP")
+
+      with [_ | _] = open <- sessions(pid) do
+        signal(c, "a", "CONT")
+        {:not_yet, open}
+      else
+        [] -> {:ok, :quiet}
+      end
+    end)
 
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "power off", end: true)
     assert {:ok, [%{host: "a", state: :draining, open: 1}]} = Scheduler.held_hosts(c.scheduler)
