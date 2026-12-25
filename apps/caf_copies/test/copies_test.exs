@@ -427,6 +427,50 @@ defmodule CodingAgentFramework.CopiesTest do
     assert File.read!(Path.join(path, "a.txt")) == "one\n"
   end
 
+  test "ChangeSaid: the compare names what a run changed, not leftovers or ignored files", c do
+    opts = [timeout: scaled(10_000), lock_wait: scaled(5_000)]
+
+    for copy <- [c.local, c.remote] do
+      {:ok, {path, _}} = Copies.tree(copy)
+      # Before any sync there is no tree to compare with.
+      assert {:unknown, {:changed, _}} = Copies.changed(c.copies, copy, opts)
+      synced(c, copy, "r1")
+      assert Copies.changed(c.copies, copy, opts) == {:ok, %{count: 0, paths: []}}
+
+      File.write!(Path.join(path, "a.txt"), "by the run\n")
+      File.rm!(Path.join(path, "lib/b.txt"))
+      File.mkdir_p!(Path.join(path, "out"))
+      File.write!(Path.join(path, "out/new.txt"), "new\n")
+      File.write!(Path.join(path, "report.json"), "fetched\n")
+      File.mkdir_p!(Path.join(path, "_build"))
+      File.write!(Path.join(path, "_build/x"), "ignored\n")
+
+      paths = ["a.txt", "lib/b.txt", "out/new.txt"]
+      except = [except: ["report.json"]]
+      assert Copies.changed(c.copies, copy, except ++ opts) == {:ok, %{count: 3, paths: paths}}
+      # The fetched folder covers what is under it, and no path that only begins as it does.
+      assert {:ok, %{paths: ["a.txt", "lib/b.txt", "report.json"]}} =
+               Copies.changed(c.copies, copy, [except: ["out", "rep"]] ++ opts)
+
+      # The next sync puts the tracked files back, and its compare starts anew.
+      File.touch!(Path.join(c.wt, "a.txt"))
+      synced(c, copy, "r2")
+      assert Copies.changed(c.copies, copy, opts) == {:ok, %{count: 0, paths: []}}
+    end
+  end
+
+  test "ChangeSaid: a compare names at most 50 files, any name, and counts them all", c do
+    synced(c, c.remote, "r1")
+    {:ok, {path, _}} = Copies.tree(c.remote)
+    for n <- 1..60, do: File.write!(Path.join(path, "a b\n#{n}"), "")
+
+    assert {:ok, %{count: 60, paths: paths}} =
+             Copies.changed(c.copies, c.remote, timeout: scaled(10_000), lock_wait: scaled(5_000))
+
+    assert length(paths) == 50
+    assert "a b\n1" in paths
+  end
+
   test "StartsOnItsTree: edits, staged, deleted, intent to add and untracked all pass", c do
     File.write!(Path.join(c.wt, "a.txt"), "staged\n")
     c.git.(["add", "a.txt"])

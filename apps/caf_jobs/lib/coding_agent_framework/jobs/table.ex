@@ -31,6 +31,9 @@ defmodule CodingAgentFramework.Jobs.Table do
   `told` once its starter was woken by its end. `caller` is the wrapper that asked for a run's job
   (F-759, `Runs.Remote`), its pid and start time, or nil for a job no wrapper asked for. `owner`
   is the agent that may end the job by its id (F-879), as `Runs.Follow`'s row names it, or nil.
+  `changed` (F-894) is `owed` for a job alone in its copy until its end is written, and then what
+  the compare of its copy said, as JSON: `{"count": n, "paths": paths}` or `{"unknown": why}`. It is
+  nil for a job never compared.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -43,7 +46,7 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
               retry_at argv cancel history began clone run stale record key starter log fetched
-              woke caller owner)a
+              woke caller owner changed)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -64,7 +67,8 @@ defmodule CodingAgentFramework.Jobs.Table do
     "fetched TEXT",
     "woke TEXT",
     "caller TEXT",
-    "owner TEXT"
+    "owner TEXT",
+    "changed TEXT"
   ]
   # One live row per key (F-576, `model/tla/Job.tla`'s `OneLivePerKey`): the store refuses a
   # second, whatever the code above it checks.

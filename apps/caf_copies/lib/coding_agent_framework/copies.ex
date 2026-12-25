@@ -84,6 +84,11 @@ defmodule CodingAgentFramework.Copies do
   the turn goes back at once. A file edited after the rsync read it differs too. Untracked
   files are sent, not checked.
 
+  **The compare after a run** (F-894, `CopyVerify.tla`'s `Compare`): nothing a job writes comes
+  back but the paths its fetch names, and the next sync writes over the rest. So a check that
+  passes also keeps the copy as it is, its new files included, as a tree in the copy's own git
+  (named in `.git/caf-start`). Once the job is read dead, `changed/3` compares the copy with it.
+
   **The host's lock**: rsync's server runs under `flock` of `<copy>.lock` on the host, as its
   `--rsync-path`, so it holds the lock for its whole life, and the next sync takes it within
   `:lock_wait`. The workstation's rsync reaches it through a local stand-in for ssh, so both go
@@ -163,7 +168,17 @@ defmodule CodingAgentFramework.Copies do
            "\"$g\" -C \"$d\" read-tree -m -i \"$i\" >&2 && \"$g\" -C \"$d\" add -u >&2 && " <>
            "t=$(\"$g\" -C \"$d\" write-tree) || exit 1; echo \"caf-check: $t\"; " <>
            "[ \"$t\" = \"$w\" ] || exec \"$g\" -C \"$d\" diff-index --cached --raw -z " <>
-           "--no-abbrev \"$i\""
+           "--no-abbrev \"$i\"; y=\"$d/.git/caf-start\"; " <>
+           "{ \"$g\" -C \"$d\" add -A && \"$g\" -C \"$d\" write-tree > \"$y\"; } 2>/dev/null " <>
+           "|| \"$r\" -f -- \"$y\""
+  # The compare after a run (F-894): the copy's files git does not ignore, against the tree the
+  # check kept. It uses the check's index, so it hashes only the files whose stat changed. With no
+  # tree kept it exits 3. $3: rm. It prints each path that differs.
+  @changed "g=$1 d=$2 r=$3; x=\"$d/.git/caf-check-index\"; " <>
+             "read -r s 2>/dev/null < \"$d/.git/caf-start\" || exit 3; " <>
+             "\"$r\" -f -- \"$x.lock\" || exit 1; export GIT_INDEX_FILE=\"$x\"; " <>
+             "\"$g\" -C \"$d\" add -A 2>/dev/null || exit 1; echo caf-changed:; " <>
+             "exec \"$g\" -C \"$d\" diff-index --cached --name-only --no-renames -z \"$s\""
   # The most differing paths a refusal names.
   @differs_max 50
   # The branch of the copy's own .git the push writes. HEAD is detached, so no push to it is
@@ -758,6 +773,56 @@ defmodule CodingAgentFramework.Copies do
   defp step({:refused, reason}, _step, _wait), do: {:free, reason}
 
   defp last_lines(out, n), do: out |> String.split("\n", trim: true) |> Enum.take(-n)
+
+  @doc """
+  The files of the copy's tree that are not as the run's sync left them (F-894, "The compare after
+  a run" above): changed, new or removed, but none git ignores. The caller's job was read dead and
+  no other run has the copy yet. Options: `:timeout` and `:lock_wait` (ms), `:except`, the paths
+  the run fetches, which are not named, nor is anything under them.
+
+  Answers `{:ok, %{count: n, paths: paths}}`, at most 50 paths in order, or `{:unknown, reason}`:
+  the host did not answer, or the sync kept no tree to compare with.
+
+      Copies.changed(copies, copy, timeout: 60_000, lock_wait: 30_000, except: ["report.json"])
+      #=> {:ok, %{count: 1, paths: ["lib/a.ex"]}}
+  """
+  @spec changed(GenServer.server(), copy, keyword) ::
+          {:ok, %{count: non_neg_integer, paths: [String.t()]}} | {:unknown, term}
+  def changed(copies, copy, opts) do
+    wait = Keyword.fetch!(opts, :lock_wait)
+
+    with {:ok, {path, lock}} <- tree(copy),
+         {:ok, %{git: _, rm: rm}} <- Programs.take(copy.programs, host_needs(copy.programs.host)),
+         {:ok, %{shim: shim}} <- call(copies, :config) do
+      at = %{path: path, lock: lock, wait: wait, reach: reach(copy.programs.host, shim)}
+
+      [env | args] =
+        git_side_words(copy.programs, Map.put(at, :git, git_env(copy)), @changed, [rm])
+
+      run = Keyword.take(opts, [:timeout, :reaper])
+
+      with {:ok, out} <- copy.programs.host |> Shell.run(env, args, run) |> step(:changed, wait),
+           [_, names] <- Regex.run(~r/caf-changed:\n(.*)\z/s, out) do
+        paths =
+          names |> String.split(<<0>>, trim: true) |> Enum.reject(&under?(&1, opts[:except]))
+
+        # A name may be any bytes, and the row keeps these as JSON.
+        {:ok,
+         %{
+           count: length(paths),
+           paths: paths |> Enum.take(@differs_max) |> Enum.map(&String.replace_invalid(&1, "?"))
+         }}
+      else
+        {_cut_or_free, reason} -> {:unknown, {:changed, reason}}
+        nil -> {:unknown, {:changed, :no_answer}}
+      end
+    else
+      {_refused_or_unknown, reason} -> {:unknown, {:changed, reason}}
+    end
+  end
+
+  defp under?(path, except),
+    do: Enum.any?(except || [], &(path == &1 or String.starts_with?(path, &1 <> "/")))
 
   @doc """
   Brings each path of `record` (a sync's record) back from the copy into `worktree`, after a

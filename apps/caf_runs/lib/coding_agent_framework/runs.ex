@@ -456,6 +456,23 @@ defmodule CodingAgentFramework.Runs do
       granted*) run ;;
       ended*)
         ! timer || kill "$d" 2>/dev/null
+        # F-894: files the run changed in its copy, which the next sync there writes over. The
+        # exit code stays the command's.
+        # Only an end with a `fetch` word has the field, after it; an unknown end's reason may
+        # hold any word.
+        case $last in
+          'ended exit '*|'ended timeout '*|'ended unread '*)
+            case $last in
+              *' fetch '*' changed '*)
+                ch=${last#* changed } last=${last%% changed *}
+                if [ "$ch" = unknown ]; then
+                  printf 'caf-run: whether the run changed files on %s is not known\n' "$on" >&2
+                else
+                  printf 'caf-run: the run changed %s file(s) on %s, not brought back: %s\n' \
+                    "${ch%% *}" "$on" "${ch#* }" >&2
+                fi ;;
+            esac ;;
+        esac
         set -- $last
         case $2 in
           exit) fetched "${last#* fetch }"; exit "$3" ;;

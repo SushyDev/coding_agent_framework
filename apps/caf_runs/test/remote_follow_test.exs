@@ -668,6 +668,20 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
              Runs.Follow.row(part(c.tab, :follow), "run-toolu_f1")
   end
 
+  test "ChangeTold: the wrapper names what the run changed, and keeps the command's exit", c do
+    first_tree(c)
+    err = Path.join(c.dir, "f20.err")
+    command = ~s(: mix test; echo lost > lost.txt; echo result > out.txt; exit 3)
+
+    assert {:ok, %{status: 3, output: ""}} = wrapped(c, "toolu_f20", command, err)
+    refute File.exists?(Path.join(c.wt, "lost.txt"))
+
+    assert File.read!(err) ==
+             started("toolu_f20") <>
+               "caf-run: the run changed 1 file(s) on box, not brought back: lost.txt\n" <>
+               "caf-run: fetch done\n"
+  end
+
   test "a restart after the job ended: the end is adopted at boot", c do
     port = first_tree(c)
     gate = gate(c)
@@ -675,7 +689,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     command =
       ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; ) <>
-        ~s(echo ended > '#{gate}.done'; exit 4)
+        ~s(echo lost > lost.txt; echo ended > '#{gate}.done'; exit 4)
 
     run = Task.async(fn -> wrapped(c, "toolu_f2", command, err) end)
     {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
@@ -689,7 +703,9 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     assert {:ok, %{status: 4, output: ""}} = Task.await(run, 90_000)
     assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
-    assert_receive {:told, %{run: "run-toolu_f2", what: :ended, line: "ended exit 4 fetch done"}}
+    line = "ended exit 4 fetch done changed 1 lost.txt"
+    assert_receive {:told, %{run: "run-toolu_f2", what: :ended, line: ^line}}, scaled(5_000)
+    assert File.read!(err) =~ "the run changed 1 file(s) on box, not brought back: lost.txt\n"
   end
 
   test "a job its host has no record of, of a kind safe to repeat, is run again once under a new fence",

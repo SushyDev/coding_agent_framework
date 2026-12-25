@@ -3754,6 +3754,16 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   Untracked files are sent and not checked. Nothing on the host but the framework is assumed to
   write the copy between the check and the start: a job of an earlier run still running there
   may, as "a later run's sync" above may under it.
+  **The compare after a run** (F-894, `CopyVerify.tla`, ChangeSaid). Only the paths a run's fetch
+  names come back, and the next sync writes over the rest. A command that writes tracked files,
+  such as a formatter, would so end 0 with its work lost. So a check that passes also keeps the
+  copy as it is, untracked files included, as a tree in the copy's own git. Once a job alone in
+  its copy is read dead, `Jobs` compares the copy with that tree, and only then writes the end,
+  since that write frees the copy. The answer and the row name the files changed, new or removed
+  that git does not ignore and no fetch named: at most 50, with the count of all. A compare that
+  gets no answer is `unknown`, never "nothing changed". A canceled or lost job is not compared.
+  The wrapper prints the files on one line, and the exit code stays the command's. Trees synced
+  beside the run's own are not compared, and what a setup step writes counts as the run's.
   A sync has a bound, its `:sync_timeout` (60 s by default). A copy with no sync completed on
   its host, the same new copy as an eviction's (no last use, `Copies.first?/2`), has a longer
   one, `:first_sync_timeout`, since its push sends every object and its rsync every file
@@ -7815,6 +7825,12 @@ cut the rsync or the check, whose cut keeps the turn until its host side can no 
 lock. Invariants: `StartsOnItsTree` (a job starts only on a copy holding the tree its sync
 answered for) and `OneWriter`; properties `RunsEnd` and `TurnsGoBack`. Its breaks: `NoCheck`
 (a run starts once its rsync answered 0) and `CutAsEqual` (a cut check read as equal).
+It also models the compare after a run (F-894): a job may write the copy, and its end is written
+after the compare. Invariant `ChangeSaid` (a run that changed its copy never ends as one that
+changed nothing); property `EndsWritten`. Its breaks: `NoCompare`, `EndFirst` (the end is written
+before the compare, so the next sync may come between) and `CutAsClean` (a cut compare read as
+nothing changed). `RemoteRun.tla`'s `ChangeTold` says the wrapper is told; its break is
+`ChangeUnsaid`.
 
 `Evict.tla` (F-667) models a copy's removal racing runs, syncs and a seed. Three copies of one
 project share a host; runs take turns, lock copies, sync, seed from a synced sibling (F-662)

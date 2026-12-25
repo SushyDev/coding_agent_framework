@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.JobsTest do
   doctest CodingAgentFramework.Jobs.Table
   doctest CodingAgentFramework.Jobs.History
   doctest CodingAgentFramework.Jobs.Work
-  doctest CodingAgentFramework.Jobs, only: [refusal_class: 1]
+  doctest CodingAgentFramework.Jobs, only: [refusal_class: 1, changed: 1]
 
   import CodingAgentFramework.TestHost
 
@@ -231,6 +231,43 @@ defmodule CodingAgentFramework.JobsTest do
       refute File.exists?(Path.join(c.wt, "c.txt"))
       assert leftovers(c) == []
     end
+  end
+
+  test "ChangeSaid: a run alone in its copy answers what it changed, and its row keeps it", c do
+    args = ~w(write a.txt changed d/b.txt two c.txt three)
+    opts = [alone: true, fetch: ["d"]]
+    lost = {:ok, %{count: 2, paths: ["a.txt", "c.txt"]}}
+    assert {:ok, %{exit: 0, fetch: :done, changed: ^lost}} = run(c, "j1", "box", args, opts)
+    assert Jobs.changed(row(c, "j1")) == lost
+
+    # A job that ran beside others is not compared, and one that changed nothing says so.
+    assert {:ok, %{changed: :not_compared}} = run(c, "j2", "box", args)
+    assert Jobs.changed(row(c, "j2")) == :not_compared
+    assert {:ok, %{changed: {:ok, %{count: 0}}}} = run(c, "j3", "box", ~w(exit 0), alone: true)
+  end
+
+  test "ChangeSaid: a run ended at its timeout answers what it changed", c do
+    opts = [alone: true, timeout: scaled(500)]
+
+    assert {:unknown, {:timeout, %{changed: {:ok, %{paths: ["a.txt"]}}}}} =
+             run(c, "j1", "box", ~w(writewait a.txt job), opts)
+  end
+
+  test "EndsWritten: an end read late has its copy compared before the row holds it", c do
+    task = Task.async(fn -> run(c, "jl", "box", ~w(writewait a.txt job), alone: true) end)
+    {:ok, _} = pid(c, 1)
+    {:ok, _} = await(fn -> if row(c, "jl").state == "running", do: {:ok, 1} end, scaled(5_000))
+    assert %{changed: "owed"} = row(c, "jl")
+
+    stop_supervised!(Jobs)
+    Task.shutdown(task, :brutal_kill)
+    File.write!(Path.join(c.dir, "fifo"), "4\n")
+    {:ok, _} = read_when(Path.join(c.dir, "box/jobs/jl.exit"), "4\n", scaled(5_000))
+    jobs = start_supervised!({Jobs, c.opts})
+
+    assert {:ok, %{job: "jl", end: {:exit, 4}}} = late(jobs)
+    assert {:ok, %{state: "exited"} = row} = Jobs.settle(jobs, "jl")
+    assert Jobs.changed(row) == {:ok, %{count: 1, paths: ["a.txt"]}}
   end
 
   test "NoEditLost: an edit made in the worktree during the job is kept, as a conflict", c do
