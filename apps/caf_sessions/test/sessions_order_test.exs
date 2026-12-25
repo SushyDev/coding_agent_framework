@@ -12,16 +12,19 @@ defmodule CodingAgentFramework.SessionsOrderTest do
 
   setup {SessionsSetup, :sessions}
 
-  test "a start called again for its order is refused, while it runs and once it ended", ctx do
+  test "a start called again for its order is refused by its order while it runs", ctx do
     assert {:ok, %{pid: pid}} = start(ctx, order: "1:4")
-    assert %{start_order: "1:4", started_at: at} = row(ctx)
     assert start(ctx, order: "1:4") == {:refused, {:order_made, "1:4"}}
     # Another order is not this one's: it meets the agent that runs.
     assert start(ctx, order: "1:5") == {:refused, {:exists, "running"}}
     assert %{pid: ^pid, start_order: "1:4"} = row(ctx)
+  end
 
+  test "a start called again for its order makes no second process once the first is over", ctx do
+    assert {:ok, _} = start(ctx, order: "1:4")
     # The row is free for a new start, and still names what was done.
     :ok = Table.update(ctx.table, row(ctx).id, status: "refused", reason: "test")
+    assert %{start_order: "1:4", started_at: at} = row(ctx)
     assert start(ctx, order: "1:4") == {:refused, {:order_made, "1:4"}}
     assert %{started_at: ^at, status: "refused"} = row(ctx)
   end
