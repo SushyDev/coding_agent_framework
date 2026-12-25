@@ -117,7 +117,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Transcripts
 
-  @new %{release: "2.1.330", model: "m-2"}
+  @new %{release: "2.1.330", model: "claude-m-2"}
 
   setup {MoverSetup, :mover}
 
@@ -210,7 +210,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:refused, {:moving, _}} = refresh()
 
     assert {:ok, %{outcome: "verified", detail: detail}} = ended(ctx, act)
-    assert %{"to" => %{"release" => "2.1.330", "model" => "m-2"}} = JSON.decode!(detail)
+    assert %{"to" => %{"release" => "2.1.330", "model" => "claude-m-2"}} = JSON.decode!(detail)
     assert {:ok, row} = row_when(ctx, &(&1.move == nil))
     assert %{status: "running", account: "work", session_id: sid, move_program: nil} = row
     assert sid == ctx.sid and row.pid != ctx.old
@@ -338,7 +338,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # Handover.tla's OneActPerAttempt: the queue's key is the act's state, so the act is found
   # by it, and a claim of a key another act holds begins nothing.
   test "a refresh under the queue's key claims that state, and is found by it", ctx do
-    key = "handover:main:2.1.330:m-2:1"
+    key = "handover:main:2.1.330:claude-m-2:1"
     {:ok, _} = Acts.claim(ctx.acts, "other", "main", key <> "-held", :refresh)
 
     assert {:refused, {:claimed, "other"}} = refresh(@new, key: key <> "-held")
@@ -569,7 +569,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # again at a cue once it ended.
   test "a new process that reports another release is stopped on its safe read, then goes back",
        ctx do
-    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-2"}})
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "claude-m-2"}})
     busy = {:answer, {:refused, {:not_idle, "busy"}}}
     plan(ctx, :stop, [:move | List.duplicate(busy, 100)])
     assert {:ok, %{act: act}} = refresh()
@@ -585,7 +585,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
     # A map's keys are inspected in no fixed order, so each part is matched alone.
     assert ["back", "{:verify, {:wrong, %{" <> wrong] = JSON.decode!(reason)
-    assert wrong =~ ~s(release: "2.1.322") and wrong =~ ~s(model: "m-2")
+    assert wrong =~ ~s(release: "2.1.322") and wrong =~ ~s(model: "claude-m-2")
     refute alive?(held.pid)
     assert {:ok, back} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
     assert back.session_id == ctx.sid
@@ -595,7 +595,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # F-827, RefreshKill: an idle wrong process gives no cue, so a refused stop of it is asked
   # again by the Mover's own timer, the row naming the refusal meanwhile.
   test "a wrong new process whose stop is refused unread is asked again with no cue", ctx do
-    set_facts(ctx, {:current, %{release: "2.1.322", model: "m-2"}})
+    set_facts(ctx, {:current, %{release: "2.1.322", model: "claude-m-2"}})
     plan(ctx, :stop, [:move, {:answer, {:refused, {:unread, :no_inlet}}}])
     assert {:ok, %{act: act}} = refresh()
 
@@ -632,7 +632,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:ok, %{act: act}} = refresh()
     assert {:ok, :base} = based(ctx, act)
 
-    draw(ctx, "m-2", 700)
+    draw(ctx, "claude-m-2", 700)
     assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
     assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil))
     assert pid != ctx.old and asked(ctx) == [@new]
@@ -641,18 +641,18 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # Report: the same drawing read again is no report, and one that differs only in its
   # `total_duration_ms` is: an idle session's drawings differ in that alone.
   test "an equal drawing is no report, and one later by its duration alone is", ctx do
-    draw(ctx, "m-2", 700)
+    draw(ctx, "claude-m-2", 700)
     registry_facts(ctx)
     assert {:ok, %{act: act}} = refresh()
     assert {:ok, :base} = based(ctx, act)
 
-    draw(ctx, "m-2", 700)
+    draw(ctx, "claude-m-2", 700)
     read_again(ctx)
     read_again(ctx)
     assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
     assert %{move: "verifying"} = row(ctx)
 
-    draw(ctx, "m-2", 10_700)
+    draw(ctx, "claude-m-2", 10_700)
     assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
   end
 
@@ -752,6 +752,15 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:refused, {:bad, :restart}} = refresh(same, restart: "yes")
     assert {:refused, {:same_program, ^same}} = refresh(same, restart: false)
     assert {:ok, []} = Acts.rows(ctx.acts, act: "refresh")
+  end
+
+  # A report names the full id, so a refresh to a word would stop the session only to go back.
+  test "a refresh to a model's word is refused with nothing begun", ctx do
+    assert {:refused, {:model_word, "opus"}} = refresh(%{@new | model: "opus"})
+    assert {:refused, {:model_word, "sonnet"}} = refresh(%{@new | model: "sonnet"})
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "refresh")
+    assert %{move: nil, status: "running", pid: pid} = row(ctx)
+    assert pid == ctx.old and asked(ctx) == []
   end
 
   # RefreshDies: the new process ends by itself while it verifies, a failed start.
