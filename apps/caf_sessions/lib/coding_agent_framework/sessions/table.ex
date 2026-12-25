@@ -44,7 +44,9 @@ defmodule CodingAgentFramework.Sessions.Table do
   resume's first init should show, as JSON (F-893): `start_hook`, whether its settings have a
   `SessionStart` hook that runs at every start, and `servers`, the names in its MCP config
   files, both as the files were then. It is NULL when they did not read, for an interactive
-  session, and on a row an earlier build wrote: nothing is expected of that start. `title`
+  session, and on a row an earlier build wrote: nothing is expected of that start. On a release
+  whose start lines were not recorded, `unchecked` names that release, and `missing` what its
+  first init lacked, or null (`Sessions.StartCheck`). `title`
   is a main session's display title, which its launch gives `--name` and `--remote-control` in
   the name's place, or NULL for none (the name then); the name stays its address (F-275).
   `session_name` and `name_source` are the `name` and `nameSource` of the session file of the

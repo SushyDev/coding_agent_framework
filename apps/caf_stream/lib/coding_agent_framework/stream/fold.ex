@@ -45,8 +45,10 @@ defmodule CodingAgentFramework.Stream.Fold do
   `start_hook` says whether the process's `SessionStart` hook wrote a `system`/`hook_started` line
   before its first init: true or false from that init on, and nil while it is not known. A fold
   an older build stored after its init stays nil. A later line does not count, since a compaction
-  runs those hooks again. The fold is total: a line that is not a JSON object is counted as a
-  problem.
+  runs those hooks again. `first_init` is what that init says of the process: `release`, its
+  Claude Code version, and `servers`, the name of every MCP server it lists, whatever its status,
+  or names in an error. It is nil when `start_hook` is, by an older build's fold too. The fold is
+  total: a line that is not a JSON object is counted as a problem.
 
       iex> alias CodingAgentFramework.Stream.Fold
       iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, ~s({"x":1}\\n), 0)
@@ -77,6 +79,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           retry_bytes: non_neg_integer,
           start_errors: [%{kind: String.t(), name: String.t(), reason: String.t()}],
           start_hook: boolean | nil,
+          first_init: %{release: String.t() | nil, servers: [String.t()]} | nil,
           rate_limit: map | nil,
           events: non_neg_integer,
           problems: non_neg_integer
@@ -107,6 +110,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       retry_bytes: 0,
       start_errors: [],
       start_hook: nil,
+      first_init: nil,
       rate_limit: nil,
       events: 0,
       problems: 0
@@ -156,7 +160,10 @@ defmodule CodingAgentFramework.Stream.Fold do
       when is_binary(id) do
     fold = %{fold | retrying: nil, start_errors: start_errors(e)}
     # Only the process's first init settles it; `again/1` cleared the session's id.
-    fold = if fold.session_id, do: fold, else: %{fold | start_hook: fold.start_hook == true}
+    fold =
+      if fold.session_id,
+        do: fold,
+        else: %{fold | start_hook: fold.start_hook == true, first_init: first_init(e)}
 
     if fold.session_id != nil and fold.idle and not fold.gone,
       do: %{fold | session_id: id, idle: false, waking: nil},
@@ -306,6 +313,14 @@ defmodule CodingAgentFramework.Stream.Fold do
 
     plugins = for e <- maps(init["plugin_errors"]), do: failed("plugin", e["plugin"], e["type"])
     skipped ++ servers ++ plugins
+  end
+
+  defp first_init(init) do
+    listed = maps(init["mcp_servers"]) ++ maps(init["mcp_server_errors"])
+    release = init["claude_code_version"]
+    plain? = is_binary(release) and release =~ ~r/\A[A-Za-z0-9.+-]{1,64}\z/
+    names = listed |> Enum.map(&name(&1["name"])) |> Enum.uniq()
+    %{release: if(plain?, do: release), servers: names}
   end
 
   defp maps(list) when is_list(list), do: Enum.filter(list, &is_map/1)
@@ -500,7 +515,8 @@ defmodule CodingAgentFramework.Stream.Fold do
         ending: false,
         tasks: %{}
     }
-    |> Map.merge(%{waking: nil, retrying: nil, start_errors: [], start_hook: nil})
+    |> Map.merge(%{waking: nil, retrying: nil, start_errors: []})
+    |> Map.merge(%{start_hook: nil, first_init: nil})
     |> no_background()
   end
 
@@ -637,6 +653,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:retry_bytes, 0)
     |> Map.put_new(:start_errors, [])
     |> Map.put_new(:start_hook, nil)
+    |> Map.put_new(:first_init, nil)
   end
 
   def upgrade(fold), do: fold

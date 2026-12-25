@@ -7,6 +7,9 @@ defmodule CodingAgentFramework.HeadlessStandIn do
   - `system`/`init` with the `--session-id` or `--resume` id: on the first line it reads
     (`:on_message`, the default: Claude Code 2.1.322 writes it only then, F-152), at its start
     (`:at_start`, only for a test that needs it so and says why), or never (`:never`);
+  - before each init, the text of a file `<dir>/before_init`, such as a `SessionStart` hook's
+    line, and in it the fields a file `<dir>/init_fields` holds (`,"claude_code_version":"…"`),
+    each read then (F-893); with neither file, the init names its session alone;
   - for a user line: its replay (`isReplay` and its uuid), then `assistant`, a
     `rate_limit_event` and a `result` naming the uuid, whose text is `done <uuid>`. A message
     whose text starts with `ask` (after a `From <name> (<kind>): ` sender line, F-170) first asks a `can_use_tool` permission when launched with `--permission-prompt-tool stdio`, and is denied at once (`permission_denied`, no request) without it, as the real one is (F-221) (`request_id`
@@ -194,7 +197,12 @@ defmodule CodingAgentFramework.HeadlessStandIn do
       ev '{"type":"rate_limit_event","session_id":"'"$sid"'","rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utilization":0.25,"resetsAt":1900000000}}}}'
       ev '{"type":"result","subtype":"'"${2:-success}"'","is_error":false,"result":"done '"$1"'","session_id":"'"$sid"'","uuid":"r-'"$1"'","user_message_uuids":["'"$1"'"]}'
     }
-    init() { ev '{"type":"system","subtype":"init","session_id":"'"$sid"'","uuid":"init"}'; }
+    init() {
+      local more=''
+      [ -e "DIR/before_init" ] && ev "$(<"DIR/before_init")"
+      [ -e "DIR/init_fields" ] && more=$(<"DIR/init_fields")
+      ev '{"type":"system","subtype":"init","session_id":"'"$sid"'","uuid":"init"'"$more"'}'
+    }
     # The test's next line on bg.fifo. An open while the last write still holds the FIFO reads
     # end-of-file at once, so one write could pass two waits: wait for a whole line (F-204).
     word() { until read -r _ < "DIR/bg.fifo"; do :; done; }

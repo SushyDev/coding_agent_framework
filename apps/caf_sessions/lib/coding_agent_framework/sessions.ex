@@ -174,6 +174,10 @@ defmodule CodingAgentFramework.Sessions do
     dead socket otherwise;
   - `unknown`: `running` when confirmed, `orphan` when unheld, `stopped` when its socket is
     dead otherwise;
+  - a headless row whose process runs without the hooks or MCP servers its launch passed
+    (`Sessions.StartCheck`, F-893) is never confirmed `running`: it is an `orphan` with reason
+    `{:hooks_off, release}` or `{:servers_missing, names}`, which stays once it is `stopped`, and
+    its start or resume is refused with that reason;
   - `stopping`: `stopped` when its process is gone by pid and start time and its socket is
     dead; when it lives, `running` after a restart, but a late stop (`no_exit`) stays for
     `Recoveries`;
@@ -211,7 +215,8 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.{ClaudeCLI, Holder, Programs, Registry, Shell, Stream, Tmux}
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI.Options, Inlet, Intake, Store}
   alias CodingAgentFramework.Transcripts
-  alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Memory, Menu, Table, Turn, Worktree}
+  alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Memory, Menu, StartCheck, Table}
+  alias CodingAgentFramework.Sessions.{Turn, Worktree}
 
   @timeout 30_000
   # Each git command of a worktree, and the checks and the add before a setup: three lists or
@@ -2608,9 +2613,11 @@ defmodule CodingAgentFramework.Sessions do
   defp check(state, name, %{kind: :start, row: row} = pending) do
     case confirm(state, row, true) do
       {:ok, file} ->
-        running(state, row, file)
-        answer = %{name: name, pid: file.pid, session_id: file.session_id}
-        state |> done(name, pending, {:ok, answer}) |> look_later()
+        answer =
+          with :ok <- running(state, row, file),
+               do: {:ok, %{name: name, pid: file.pid, session_id: file.session_id}}
+
+        state |> done(name, pending, answer) |> look_later()
 
       _ ->
         case look_at(state, row) do
@@ -3648,22 +3655,25 @@ defmodule CodingAgentFramework.Sessions do
 
   # An orphan whose process exited or Recoveries ended: stopped (reason ended) once that
   # process is gone by its pid and start time and its socket is dead, so its name is free. One
-  # with no pid is judged by the held program's record alone.
+  # with no pid is judged by the held program's record alone. A start that failed for its hooks
+  # or servers keeps that reason (F-893, `Start.tla`'s OffStays).
   defp settle_row(state, %{status: "orphan", pid: pid} = row, _read?) when is_integer(pid) do
     if liveness(state, row) in [:gone, :replaced] and dead?(state, row),
-      do: write(state, row, status: "stopped", reason: "ended")
+      do: write(state, row, status: "stopped", reason: ended_reason(row))
   end
 
   defp settle_row(state, %{status: "orphan"} = row, _read?) do
     case held(state, row) do
       {:ok, reading} ->
         if Holder.Process.dead?(reading),
-          do: write(state, row, status: "stopped", reason: "ended")
+          do: write(state, row, status: "stopped", reason: ended_reason(row))
 
       _ ->
         :ok
     end
   end
+
+  defp ended_reason(row), do: StartCheck.failure(row.reason) || "ended"
 
   # RunningSettled: a running row whose process exited by itself is stopped, with reason
   # exited, once that process is gone by pid and start time and its socket is read as dead; a
@@ -3818,14 +3828,14 @@ defmodule CodingAgentFramework.Sessions do
     case held(state, row) do
       {:ok, %{socket: :live, process: :live, record: record}} ->
         case inited(state, row, read?) do
-          :ok -> {:ok, file_of(row, record)}
+          {:ok, fold} -> {:ok, file_of(row, record, fold)}
           :no -> {:live, :no_first_event}
           unknown -> unknown
         end
 
       {:ok, %{record: %{} = record, process: :gone} = reading} ->
         case inited(state, row, read?) do
-          :ok -> {:ok, file_of(row, record)}
+          {:ok, fold} -> {:ok, file_of(row, record, fold)}
           :no -> no_init(reading)
           unknown -> unknown
         end
@@ -3877,10 +3887,10 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # Whether Stream has read the init naming the row's session id: `:ok`, `:no`, or unknown.
+  # Whether Stream has read the init naming the row's session id: its fold, `:no`, or unknown.
   defp inited(state, row, read?) do
     case followed(state, row, read?) do
-      {:ok, %{session_id: id}} when id == row.session_id -> :ok
+      {:ok, %{session_id: id} = fold} when id == row.session_id -> {:ok, fold}
       {:ok, _} -> :no
       :unread -> {:unknown, :unread}
       {_, reason} -> {:unknown, reason}
@@ -3923,6 +3933,10 @@ defmodule CodingAgentFramework.Sessions do
   defp file_of(row, record),
     do: %{pid: record.pid, proc_start: record.start, session_id: row.session_id}
 
+  # ... with what its first init says of the hooks and servers the launch passed (F-893).
+  defp file_of(row, record, fold),
+    do: Map.put(file_of(row, record), :check, StartCheck.read(row.expects, fold))
+
   defp registry(%{registry: nil}), do: :error
   defp registry(%{registry: registry}), do: {:ok, registry}
 
@@ -3934,9 +3948,45 @@ defmodule CodingAgentFramework.Sessions do
     Holder.Process.liveness(state.host, Enum.map(rows, &{&1.pid, &1.proc_start}), opts)
   end
 
+  # F-893 (`Start.tla`'s StartDecided, Adopt and ReRead): a headless process that runs without
+  # the hooks or servers it was given is never running. Its row is an orphan with that reason, for
+  # Recoveries to end by its record, and the start is refused with it.
   defp running(state, row, file) do
     fields = [pid: file.pid, session_id: file.session_id, proc_start: file.proc_start]
-    write(state, row, [status: "running", reason: nil] ++ fields)
+
+    case file[:check] do
+      {:failed, why} ->
+        Logger.warning("sessions: #{row.name} failed to start: #{StartCheck.text(why)}")
+        write(state, row, [status: "orphan", reason: why] ++ fields)
+        {:refused, why}
+
+      {:unchecked, release, missing} ->
+        if missing, do: warn_unchecked(row, release, missing)
+        expects = unchecked(row.expects, release, missing)
+        write(state, row, [status: "running", reason: nil, expects: expects] ++ fields)
+        :ok
+
+      _ ->
+        write(state, row, [status: "running", reason: nil] ++ fields)
+        :ok
+    end
+  end
+
+  # A release with no recording of its start lines ends nothing: the row says what was read.
+  defp unchecked(expects, release, missing) do
+    said = %{
+      "unchecked" => release || "unknown",
+      "missing" => missing && StartCheck.text(missing)
+    }
+
+    expects |> JSON.decode!() |> Map.merge(said) |> JSON.encode!()
+  end
+
+  defp warn_unchecked(row, release, missing) do
+    Logger.warning(
+      "sessions: #{row.name} runs, though its first init reads as a failed start " <>
+        "(#{StartCheck.text(missing)}): release #{release || "unknown"} has no recording"
+    )
   end
 
   # Called (`Delegate.tla`, F-166): a start taken from the mailbox past its caller's deadline

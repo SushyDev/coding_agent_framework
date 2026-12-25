@@ -100,12 +100,12 @@ defmodule CodingAgentFramework.StreamTableTest do
 
   # F-893: a session whose init an earlier release read never reads as one with its hooks off.
   test "a fold stored after its init without the hook's field stays not known", %{db: db} do
-    old = Map.delete(%{Fold.new() | session_id: "s1"}, :start_hook)
+    old = Map.drop(%{Fold.new() | session_id: "s1"}, [:start_hook, :first_init])
     rewrite(db, :erlang.term_to_binary(old))
 
-    assert %{start_hook: nil, load_problems: []} = row(db)
+    assert %{start_hook: nil, first_init: nil, load_problems: []} = row(db)
     init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
-    assert Fold.event(writers_fold(db), init).start_hook == nil
+    assert %{start_hook: nil, first_init: nil} = Fold.event(writers_fold(db), init)
   end
 
   test "a message an earlier build stored takes its result from the last one", %{db: db} do

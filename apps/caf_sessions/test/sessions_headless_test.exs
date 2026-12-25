@@ -51,17 +51,20 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
       Table.get(ctx.table, "test", name).expects
     end
 
+    # The stand-in names no release, so the row says too that nothing was checked.
+    expected = &Map.take(JSON.decode!(&1), ~w(start_hook servers))
+
     hook = %{type: "command", command: "true s3cret"}
     servers = JSON.encode!(%{mcpServers: %{"tools" => %{url: "http://s3cret"}, "docs" => %{}}})
 
     text = expects.("d1", %{SessionStart: [%{hooks: [hook]}]}, servers)
-    assert JSON.decode!(text) == %{"start_hook" => true, "servers" => ["docs", "tools"]}
+    assert expected.(text) == %{"start_hook" => true, "servers" => ["docs", "tools"]}
     refute text =~ "s3cret"
 
     # A group for some sources alone may not run at this start, and an empty one runs nothing.
     some = [%{matcher: "compact", hooks: [hook]}, %{hooks: []}]
     text = expects.("d2", %{SessionStart: some}, ~s({"mcpServers":{}}))
-    assert JSON.decode!(text) == %{"start_hook" => false, "servers" => []}
+    assert expected.(text) == %{"start_hook" => false, "servers" => []}
 
     # A file that does not read leaves nothing to expect, and the start goes on.
     assert expects.("d3", %{SessionStart: [%{hooks: [hook]}]}, "{not json") == nil
@@ -345,6 +348,120 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
              Sessions.resume(ctx.sessions, "killed", ctx.account, id, headless(ctx, :on_message))
 
     assert %{status: "running", resume: ^id} = Table.get(ctx.table, "test", "killed")
+  end
+
+  # F-893, `Start.tla`'s StartDecided with a bare process, then EndClaimed's outcome and OffStays.
+  test "a start whose hooks are off is refused, an orphan by its record, and keeps why", ctx do
+    expect(ctx, ["tools"])
+    {dir, launch} = own_dir(ctx, "off", :on_message)
+    init(%{dir: dir}, "2.1.354", ["tools"])
+
+    assert {:refused, {:hooks_off, "2.1.354"}} =
+             Sessions.start(ctx.sessions, "off", ctx.account, launch)
+
+    why = ~s(["hooks_off","2.1.354"])
+    assert %{status: "orphan", reason: ^why, pid: pid} = Table.get(ctx.table, "test", "off")
+    assert alive?(pid)
+    # Recoveries is handed it at once, before the start's deadline.
+    assert {:ok, [%{name: "off", record: %{pid: ^pid}}]} = Sessions.ends_owed(ctx.sessions)
+
+    kill_held(ctx, dir, "off")
+    stopped = &(&1.status == "stopped")
+    assert {:ok, %{reason: ^why}} = cued_row_when(ctx, ctx.sessions, "off", stopped)
+
+    # The next start is judged by its own first init.
+    hook_ran(%{dir: dir})
+    assert {:ok, _} = Sessions.start(ctx.sessions, "off", ctx.account, launch)
+    assert %{status: "running", reason: nil} = Table.get(ctx.table, "test", "off")
+  end
+
+  test "a start fails when none of its servers is listed, not when one is listed as failed",
+       ctx do
+    expect(ctx, ["docs", "tools"])
+    hook_ran(ctx)
+    init(ctx, "2.1.322", [])
+    launch = headless(ctx, :on_message)
+
+    assert {:refused, {:servers_missing, ["docs", "tools"]}} =
+             Sessions.start(ctx.sessions, "none", ctx.account, launch)
+
+    init(ctx, "2.1.322", ["tools"])
+    assert {:ok, _} = Sessions.start(ctx.sessions, "one", ctx.account, launch)
+    refute Table.get(ctx.table, "test", "one").expects =~ "unchecked"
+  end
+
+  test "on a release with no recording a start runs, and its row says what was missing", ctx do
+    expect(ctx, ["tools"])
+    init(ctx, "9.9.9", ["tools"])
+    launch = headless(ctx, :on_message)
+    assert {:ok, _} = Sessions.start(ctx.sessions, "new", ctx.account, launch)
+    assert %{status: "running", expects: expects} = Table.get(ctx.table, "test", "new")
+    assert %{"unchecked" => "9.9.9", "missing" => missing} = JSON.decode!(expects)
+    assert missing =~ "without the hooks"
+  end
+
+  # Adopt, for a restart between the hold and the confirm: the init comes with no Sessions there.
+  test "after a restart a start whose hooks are off is an orphan, an older build's row runs",
+       ctx do
+    expect(ctx, ["tools"])
+    init(ctx, "2.1.354", ["tools"])
+    {claude, gate} = gated(ctx, HeadlessStandIn.write!(ctx.dir, :on_message))
+    launch = Keyword.put(headless(ctx, :on_message), :claude, claude)
+    tasks = for name <- ~w(off old), do: start_task(ctx, name, launch)
+    for name <- ~w(off old), do: assert({:ok, _} = row_when(ctx, name, &(&1.viewer != nil)))
+    Process.exit(ctx.sessions, :kill)
+    for task <- tasks, do: assert({:unknown, {:exit, :killed}} = Task.await(task))
+
+    # A row written before `expects` was kept has none.
+    Table.update(ctx.table, Table.get(ctx.table, "test", "old").id, expects: nil)
+    File.write!(gate, "")
+
+    for name <- ~w(off old) do
+      id = Table.get(ctx.table, "test", name).session_id
+      stream_row(ctx, id, &(&1.session_id == id))
+    end
+
+    restart(ctx, nil)
+    assert {:ok, %{reason: why}} = row_when(ctx, "off", &(&1.status == "orphan"))
+    assert why == ~s(["hooks_off","2.1.354"])
+    assert {:ok, %{reason: nil}} = row_when(ctx, "old", &(&1.status == "running"))
+  end
+
+  # ReRead: the start answered unknown at its deadline, before any init.
+  test "an unknown start whose init then shows its hooks off is an orphan, never running", ctx do
+    expect(ctx, [])
+    init(ctx, "2.1.354", [])
+    {claude, gate} = gated(ctx, HeadlessStandIn.write!(ctx.dir, :on_message))
+    launch = Keyword.put(headless(ctx, :on_message), :claude, claude)
+    assert {:unknown, :no_first_event} = unknown_start(ctx, "late", launch)
+    # No init yet says nothing of the hooks.
+    cue(ctx, ctx.sessions)
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+    assert %{status: "unknown"} = Table.get(ctx.table, "test", "late")
+
+    File.write!(gate, "")
+    assert {:ok, row} = cued_row_when(ctx, ctx.sessions, "late", &(&1.status != "unknown"))
+    assert %{status: "orphan", reason: ~s(["hooks_off","2.1.354"])} = row
+  end
+
+  # The files a headless launch names: a SessionStart hook for every start, and `servers`.
+  defp expect(ctx, servers) do
+    hooks = %{SessionStart: [%{hooks: [%{type: "command", command: "true"}]}]}
+    File.write!(ctx.account.settings.delegate, JSON.encode!(%{hooks: hooks}))
+    servers = Map.new(servers, &{&1, %{}})
+    File.write!(ctx.account.mcp_config, JSON.encode!(%{mcpServers: servers}))
+  end
+
+  # What the stand-in's init says, each server as failed: listed is enough.
+  defp init(ctx, release, servers) do
+    listed = JSON.encode!(for name <- servers, do: %{name: name, status: "failed"})
+    text = ~s(,"claude_code_version":"#{release}","mcp_servers":#{listed})
+    File.write!(Path.join(ctx.dir, "init_fields"), text)
+  end
+
+  defp hook_ran(ctx) do
+    line = ~s({"type":"system","subtype":"hook_started","hook_event":"SessionStart"})
+    File.write!(Path.join(ctx.dir, "before_init"), line)
   end
 
   defp start_task(ctx, name, launch),

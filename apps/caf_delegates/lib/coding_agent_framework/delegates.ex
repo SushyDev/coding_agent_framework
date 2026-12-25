@@ -209,7 +209,7 @@ defmodule CodingAgentFramework.Delegates do
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.ClaudeCLI.Options
   alias CodingAgentFramework.Delegates.{Table, Turn, Work}
-  alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Sessions.{Agents, StartCheck}
 
   # Sessions' own timeout for a start or a resume; its git bounds and slack come on top.
   @call 30_000
@@ -3089,6 +3089,7 @@ defmodule CodingAgentFramework.Delegates do
   defp live_row(s, row, agent) do
     with false <- Agents.moving?(agent),
          :headless <- how(agent),
+         :ok <- start_checked(agent),
          {:ok, fold} <- followed(s, agent) do
       case Turn.next(row, fold) do
         {:finished, r} -> finish(s, row, "finished", {:reply, r.text, r}, "result")
@@ -3100,8 +3101,30 @@ defmodule CodingAgentFramework.Delegates do
       end
     else
       :interactive -> s |> settle_interactive(row, agent) |> later_turns(row, agent)
+      {:not_taken, why} -> not_taken(s, row, why)
       _unread -> s
     end
+  end
+
+  # F-893: `Sessions` checks a headless start before its turn is read here. A process with its
+  # hooks off also ends on "Not logged in", which would mark a healthy account.
+  defp start_checked(%{status: status}) when status in ~w(starting unknown), do: :unconfirmed
+
+  defp start_checked(agent) do
+    case StartCheck.failure(agent.reason) do
+      nil -> :ok
+      why -> {:not_taken, why}
+    end
+  end
+
+  # A resume that failed so is the report, and is not made again: the next would fail as it did.
+  defp not_taken(s, row, why) do
+    text =
+      "Delegate #{row.name} was ended at its start: #{StartCheck.text(why)}. " <>
+        "No report will come, and it is not resumed again."
+
+    write(s, row, reason: why)
+    finish(s, row, "failed", {:notice, text})
   end
 
   # `Login.tla`'s Read for a headless delegate (F-570): the account is marked, then the turn
