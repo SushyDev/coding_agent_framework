@@ -24,35 +24,59 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
   # last `)`, since the program's name in field 2 may hold spaces and ") (".
   test "a start in ticks is live only when both stat reads hold it around the ps" do
     stat = fn pid, comm, start ->
-      "stat #{pid} (#{comm}) S 1 #{pid} #{pid} 0 -1 0 7 0 0 0 3 1 0 0 20 0 9 0 #{start} 8 9\n"
+      "#{pid} stat #{pid} (#{comm}) S 1 #{pid} #{pid} 0 -1 0 7 0 0 0 3 1 0 0 20 0 9 0 #{start} 8 9\n"
     end
 
-    ps = "ps Tue Nov 24 09:00:00 2026\n"
-
-    out =
+    first =
       Enum.join([
-        "pid 41\n" <> stat.(41, "claude) (x", 90) <> ps <> stat.(41, "claude) (x", 90),
-        "pid 42\n" <> stat.(42, ") (", 90) <> ps <> stat.(42, ") (", 91),
-        "pid 43\ngone\ngone\ngone\n",
-        "pid 44\n" <> stat.(44, "c", 90) <> "gone\ngone\n",
-        "pid 45\n" <> stat.(45, "c", 90) <> "failed\n" <> stat.(45, "c", 90),
-        "pid 46\nfailed\n" <> ps <> stat.(46, "c", 90)
+        stat.(41, "claude) (x", 90),
+        stat.(42, ") (", 90),
+        "43 gone\n",
+        stat.(44, "c", 90),
+        stat.(45, "c", 90),
+        "46 failed\n"
       ])
 
-    procs = for pid <- 41..47, do: {pid, "90"}
+    again =
+      Enum.join([
+        stat.(41, "claude) (x", 90),
+        stat.(42, ") (", 91),
+        "43 gone\n",
+        "44 gone\n",
+        stat.(45, "c", 90),
+        stat.(46, "c", 90)
+      ])
 
-    assert Holder.Process.judge_ticks({:ok, %{status: 0, output: out}}, procs) == %{
+    listed = for pid <- [41, 42, 46], do: "  #{pid} Tue Nov 24 09:00:00 2026\n"
+    ps = "ps\n#{listed}status 0\n"
+    procs = for pid <- 41..47, do: {pid, "90"}
+    judge = &Holder.Process.judge_ticks({:ok, %{status: 0, output: &1}}, procs)
+
+    assert {"5", judged} = judge.("5\n" <> first <> ps <> again <> "5")
+
+    assert judged == %{
              {41, "90"} => {:live, "Tue Nov 24 09:00:00 2026"},
              {42, "90"} => :replaced,
              {43, "90"} => :gone,
              {44, "90"} => :gone,
-             {45, "90"} => :unknown,
+             {45, "90"} => :gone,
              {46, "90"} => :unknown,
              {47, "90"} => :unknown
            }
 
+    # A clock step while the ps ran, or a boot time that could not be read, names none.
+    assert {nil, ^judged} = judge.("5\n" <> first <> ps <> again <> "6")
+    assert {nil, ^judged} = judge.("\n" <> first <> ps <> again)
+
+    # A ps that failed says nothing of a process that runs, and hides no reused pid.
+    failed = "ps\nps: cannot read\nstatus 1\n"
+    assert {"5", by_failed} = judge.("5\n" <> first <> failed <> again <> "5")
+    assert %{{41, "90"} => :unknown, {42, "90"} => :replaced} = by_failed
+
+    out = "5\n" <> first <> ps <> again <> "5"
+
     for outcome <- [{:ok, %{status: 2, output: out}}, {:unknown, :timeout}] do
-      assert Holder.Process.judge_ticks(outcome, [{41, "90"}]) == %{{41, "90"} => :unknown}
+      assert Holder.Process.judge_ticks(outcome, [{41, "90"}]) == {nil, %{{41, "90"} => :unknown}}
     end
   end
 
@@ -87,12 +111,19 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
     me = String.to_integer(me)
 
-    assert Holder.Process.from_ticks(host(), [{me, "777"}, {me, "778"}, {999_999, "1"}], opts) ==
-             %{
-               {me, "777"} => {:live, Holder.Process.normal(out)},
-               {me, "778"} => :replaced,
-               {999_999, "1"} => :gone
-             }
+    # The last pid is past what any `ps` takes; asked for it, `ps` fails for the others too.
+    procs = [{me, "777"}, {me, "778"}, {99_999_999_999, "1"}]
+    assert {nil, judged} = Holder.Process.from_ticks(host(), procs, opts)
+
+    assert judged == %{
+             {me, "777"} => {:live, Holder.Process.normal(out)},
+             {me, "778"} => :replaced,
+             {99_999_999_999, "1"} => :gone
+           }
+
+    # The boot time is the one the directory's own `stat` names.
+    File.write!(Path.join(proc, "stat"), "cpu  1 2\nbtime 1798000000\nprocesses 9\n")
+    assert {"1798000000", ^judged} = Holder.Process.from_ticks(host(), procs, opts)
   end
 
   test "a hold writes the program's record; a reading names it live, and it is not dead",

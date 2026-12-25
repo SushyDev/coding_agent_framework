@@ -23,17 +23,32 @@ defmodule CodingAgentFramework.Registry do
       iex> receive do: (cue -> cue)
       %{topic: "registry:laptop:work", ids: [id]}
 
-  Each read lists every account's files and reads them in one shell command, checks every pid
-  with one `ps` (`CodingAgentFramework.Holder.Process.liveness/3`), and writes only the rows that
-  changed, in one transaction.
+  Each read lists every account's files and reads them in one shell command, checks every pid,
+  and writes only the rows that changed, in one transaction.
 
   A row's `proc_start` is always in `Holder.Process`' one form, `LC_ALL=C TZ=UTC ps -o lstart=`
   with its runs of spaces made one, the form every check and signal of a start compares. Claude
   Code 2.1.322 writes that form on macOS, and on Linux a start in clock ticks since boot (F-246).
-  A start in ticks is turned into the `ps` form here, as it is read (`Holder.Process.from_ticks/3`,
-  one shell for every such file): it is the `ps` text when the pid's stat file holds those ticks
-  before and after the `ps`. Otherwise the row has no start, and its `alive` says why
-  (`:replaced`, `:gone` or `:unknown`). A file that is gone has its row deleted. A file that cannot be
+  A start in the `ps` form, or none, is checked by one `ps` for all of them
+  (`Holder.Process.liveness/3`).
+
+  **A start in ticks** (F-898, `model/tla/RegistryStart.tla`) is checked at every read by the
+  shell that reads the files. After `<pid>.json` it reads that pid's stat file, with no program
+  started, and the ticks are compared exactly, so a reused pid never passes. The `ps` form comes
+  from `Holder.Process.from_ticks/3`, one more shell and one `ps` for all of them, and is kept in
+  this process. So a read in which nothing moved starts one shell and no `ps`.
+
+    * A kept form is used only at the boot time it was kept under, read after the stat files:
+      `ps` counts from the boot time, and a clock step moves it.
+    * When any live pair has no such form, one `ps` gives them all again, so a read never mixes
+      the forms of two clocks. When that `ps` fails, each of them is `:unknown`.
+    * A boot time that cannot be read keeps nothing. A pair leaves when its file does, and a
+      start of this process begins with none.
+
+  A process not live by its ticks has a row with no start, and its `alive` says why
+  (`:replaced`, `:gone` or `:unknown`).
+
+  A file that is gone has its row deleted. A file that cannot be
   parsed (half written, not JSON, a required key missing or of the wrong type) is not dropped:
   its row keeps the last good data, if any, and names the problem in `problem`. A read whose
   shell fails writes nothing and answers `{:unknown, reason}`.
@@ -78,44 +93,53 @@ defmodule CodingAgentFramework.Registry do
   @in_flight ~w(busy shell waiting)
   @account "\0caf-account\0"
   @mark "\0caf-file\0"
+  @stat "\0caf-stat\0"
+  @boot "\0caf-boot\0"
   @line "\0caf-line\0"
   @line_keys [:line_effort, :line_model, :line_digest, :line_at]
   # Per account, a marker, then one listing and every file's bytes, each after a marker no JSON
-  # text holds (a raw NUL). The arguments are the accounts' config directories, in order. After a
-  # file's bytes, the status line reading of the session it names (F-347), when there is one:
+  # text holds (a raw NUL). The arguments are the directory that stands for /proc, then the
+  # accounts' config directories, in order. After the bytes of `<pid>.json`, that pid's stat
+  # line, and after everything the boot time, so a clock step before a stat read shows (F-898).
+  # After a file's stat line, the status line reading of the session it names (F-347), if any:
   # its id is cut out of the bytes by sh alone, as the status line's command cuts it, and only
   # an id of letters, digits and dashes names a file, so no text in a file names a path.
   # sh's own `read` takes every file, so a read starts no process per file (F-850): a session
   # file's bytes with their trailing newlines cut, as `$(cat …)` gave them, and a status line
   # reading's as they are. A file that cannot be opened fails its redirection alone: `if !` is
   # not used for it, since bash then takes neither branch.
-  @read ~S"""
-  n='
-  '
-  for a in "$@"; do
-    printf '\0caf-account\0'
-    d="$a/sessions"
-    if [ ! -d "$d" ]; then printf 'nodir'; continue; fi
-    printf 'dir'
-    for f in "$d"/*.json; do
-      [ -f "$f" ] || continue
-      printf '\0caf-file\0%s\0' "${f##*/}"
-      t= l=
-      { while IFS= read -r l; do t=$t$l$n; done; t=$t$l; } 2>/dev/null <"$f" ||
-        { printf '\0caf-unreadable'; continue; }
-      while :; do case $t in *"$n") t=${t%"$n"} ;; *) break ;; esac; done
-      printf '%s' "$t"
-      case "$t" in *'"sessionId"'*) ;; *) continue ;; esac
-      i=${t#*'"sessionId"'}; i=${i#*'"'}; i=${i%%'"'*}
-      case "$i" in ''|*[!A-Za-z0-9-]*) continue ;; esac
-      s="$a/framework/status/$i.json"
-      [ -f "$s" ] || continue
-      printf '\0caf-line\0'
-      l=
-      { while IFS= read -r l; do printf '%s\n' "$l"; done; printf '%s' "$l"; } 2>/dev/null <"$s"
-    done
-  done
-  """
+  @read Holder.Process.stat_sh() <>
+          ~S"""
+          n='
+          '
+          r=$1; shift
+          for a in "$@"; do
+            printf '\0caf-account\0'
+            d="$a/sessions"
+            if [ ! -d "$d" ]; then printf 'nodir'; continue; fi
+            printf 'dir'
+            for f in "$d"/*.json; do
+              [ -f "$f" ] || continue
+              printf '\0caf-file\0%s\0' "${f##*/}"
+              t= l=
+              { while IFS= read -r l; do t=$t$l$n; done; t=$t$l; } 2>/dev/null <"$f" ||
+                { printf '\0caf-unreadable'; continue; }
+              while :; do case $t in *"$n") t=${t%"$n"} ;; *) break ;; esac; done
+              printf '%s' "$t"
+              p=${f##*/}; p=${p%.json}
+              case "$p" in ''|*[!0-9]*) ;; *) printf '\0caf-stat\0'; caf_stat "$r" "$p" ;; esac
+              case "$t" in *'"sessionId"'*) ;; *) continue ;; esac
+              i=${t#*'"sessionId"'}; i=${i#*'"'}; i=${i%%'"'*}
+              case "$i" in ''|*[!A-Za-z0-9-]*) continue ;; esac
+              s="$a/framework/status/$i.json"
+              [ -f "$s" ] || continue
+              printf '\0caf-line\0'
+              l=
+              { while IFS= read -r l; do printf '%s\n' "$l"; done; printf '%s' "$l"; } 2>/dev/null <"$s"
+            done
+          done
+          printf '\0caf-boot\0'; caf_boot "$r"
+          """
 
   @doc """
   Starts a `Registry`. Options: `programs:` (the host's `Programs`, naming its sh, env and
@@ -174,7 +198,8 @@ defmodule CodingAgentFramework.Registry do
   its name. Answers `{:ok, %{live: pids, unknown: pids}}`: `unknown` holds a pid `ps` lists
   whose start time is not known, its file half written or naming none, or every pid when `ps`
   failed, so a caller that must be sure counts it as running. Or `{:unknown, reason}` when the
-  read failed, and `{:refused, {:no_program, names}}`. Options `timeout:` (ms, default 10 s) and
+  read failed, and `{:refused, {:no_program, names}}`. It keeps no start, so it turns every live
+  one in ticks into the `ps` form. Options `timeout:` (ms, default 10 s) and
   `proc:` (as `start_link/1` takes it).
   """
   @spec running(Programs.t(), [Path.t()], keyword) ::
@@ -183,15 +208,17 @@ defmodule CodingAgentFramework.Registry do
           | {:unknown, term}
   def running(%Programs{host: host} = programs, dirs, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, @timeout)
+    proc = proc_dir(opts)
 
     with {:ok, paths} <- Programs.take(programs, [:sh, :env, :ps]),
-         {:ok, by_dir} <- read_files(host, paths, dirs, timeout) do
+         {:ok, by_dir, seen} <- read_files(host, paths, proc, dirs, timeout) do
       procs =
         for files <- by_dir, {file, {bytes, _line}} <- files, uniq: true, do: proc(file, bytes)
 
       procs = Enum.reject(procs, &is_nil(elem(&1, 0)))
-      reader = %{host: host, programs: paths, timeout: timeout, proc: proc_dir(opts)}
-      alive = Map.new(judged(reader, procs), fn {proc, {alive, _start}} -> {proc, alive} end)
+      reader = %{host: host, programs: paths, timeout: timeout, proc: proc, kept: nil}
+      {judged, _kept} = judged(reader, procs, seen)
+      alive = Map.new(judged, fn {proc, {alive, _start}} -> {proc, alive} end)
       pids = fn want -> for({{pid, _}, ^want} <- alive, uniq: true, do: pid) |> Enum.sort() end
       {:ok, %{live: pids.(:live), unknown: pids.(:unknown) -- pids.(:live)}}
     end
@@ -215,10 +242,9 @@ defmodule CodingAgentFramework.Registry do
   defp proc_dir(opts), do: Keyword.get(opts, :proc, "/proc")
 
   # Each `{pid, start}` as a file gives it, to whether that process runs and its start in the
-  # `ps` form, or nil: a start in ticks by its stat file and `ps`, any other by one `ps`.
-  defp judged(_reader, []), do: %{}
-
-  defp judged(reader, procs) do
+  # `ps` form, or nil, with the forms to keep: a start in ticks by its stat file, any other by
+  # one `ps`.
+  defp judged(reader, procs, seen) do
     {ticks, rest} = Enum.split_with(procs, fn {_, start} -> Holder.Process.ticks?(start) end)
     rest = Enum.map(rest, fn {pid, start} -> {{pid, start}, normal(start)} end)
     opts = Map.to_list(reader.programs) ++ [timeout: reader.timeout, proc: reader.proc]
@@ -227,16 +253,46 @@ defmodule CodingAgentFramework.Registry do
     alive = Holder.Process.liveness(reader.host, checked, opts)
     by_ps = Map.new(rest, fn {{pid, _} = proc, start} -> {proc, {alive[{pid, start}], start}} end)
 
-    by_ticks =
-      reader.host
-      |> Holder.Process.from_ticks(ticks, opts)
-      |> Map.new(fn
-        {proc, {:live, start}} -> {proc, {:live, start}}
-        {proc, other} -> {proc, {other, nil}}
+    {by_ticks, kept} = by_ticks(reader, ticks, seen, opts)
+    {Map.merge(by_ps, by_ticks), kept}
+  end
+
+  # F-898 (`RegistryStart.tla`): each pair is judged by its stat file's ticks at every read, a
+  # kept one too (Break "TrustKept"). The live ones' forms are the kept ones only when each has
+  # one under this read's boot time (Break "KeepAcrossStep"); else one `ps` gives them all anew.
+  # Only pairs of this read's files are kept (Break "KeepGone").
+  defp by_ticks(reader, ticks, seen, opts) do
+    verdicts = Map.new(ticks, fn {pid, t} = proc -> {proc, by_stat(seen.stats[pid], t)} end)
+    live = for {proc, verdict} <- verdicts, verdict in [:live, :unread], do: proc
+    kept = kept_at(reader.kept, seen.boot)
+
+    {forms, keep} =
+      if Enum.all?(live, &(verdicts[&1] == :live and is_map_key(kept, &1))) do
+        {Map.new(live, &{&1, {:live, kept[&1]}}),
+         %{boot: seen.boot, forms: Map.take(kept, ticks)}}
+      else
+        {boot, forms} = Holder.Process.from_ticks(reader.host, live, opts)
+        keep = for {proc, {:live, form}} <- forms, into: %{}, do: {proc, form}
+        {forms, %{boot: boot, forms: keep}}
+      end
+
+    judged =
+      Map.new(verdicts, fn {proc, verdict} ->
+        case Map.get(forms, proc, verdict) do
+          {:live, form} -> {proc, {:live, form}}
+          other -> {proc, {other, nil}}
+        end
       end)
 
-    Map.merge(by_ps, by_ticks)
+    {judged, keep}
   end
+
+  # A pid that no file is named by has no stat line in this read: `from_ticks/3` reads it.
+  defp by_stat(nil, _ticks), do: :unread
+  defp by_stat(readings, ticks), do: Holder.Process.judge_stats(readings, ticks)
+
+  defp kept_at(%{boot: boot, forms: forms}, boot) when is_binary(boot), do: forms
+  defp kept_at(_kept, _boot), do: %{}
 
   defp normal(nil), do: nil
   defp normal(start), do: Holder.Process.normal(start)
@@ -266,6 +322,9 @@ defmodule CodingAgentFramework.Registry do
         timeout: Keyword.get(opts, :timeout, @timeout),
         proc: proc_dir(opts),
         follow: Keyword.get(opts, :follow, @follow),
+        # The `ps` form of each start in ticks, and the boot time it holds at (F-898). Never
+        # taken from the table, so nothing kept outlives this process.
+        kept: nil,
         timer: nil,
         reading: nil,
         waiting: [],
@@ -322,7 +381,7 @@ defmodule CodingAgentFramework.Registry do
 
   # A read begins when none runs, for every call that waits, or for a tick.
   defp begin(%{reading: nil, waiting: waiting} = state, tick) when waiting != [] or tick do
-    reader = Map.take(state, [:host, :programs, :timeout, :proc, :accounts, :cache])
+    reader = Map.take(state, [:host, :programs, :timeout, :proc, :accounts, :cache, :kept])
     {pid, ref} = spawn_monitor(fn -> exit({:read, take(reader)}) end)
     reading = %{pid: pid, ref: ref, sharers: waiting, tick: tick}
     %{state | reading: reading, waiting: []}
@@ -334,6 +393,9 @@ defmodule CodingAgentFramework.Registry do
   # `{:unknown, :store_busy}` and, for a tick's read, skips it (F-469); the next tick is armed
   # either way, and a read begins for the calls that came during this one.
   defp ended(state, reading, outcome) do
+    # The starts a read found hold whether or not its rows could be written.
+    state = with {:ok, {_, _, kept}} <- outcome, do: %{state | kept: kept}, else: (_ -> state)
+
     run = fn state ->
       case outcome do
         {:ok, taken} -> write(state, taken)
@@ -384,23 +446,29 @@ defmodule CodingAgentFramework.Registry do
   defp take(reader) do
     {names, dirs} = Enum.unzip(reader.accounts)
 
-    case read_files(reader.host, reader.programs, dirs, reader.timeout) do
-      {:ok, by_dir} -> {:ok, judge(reader, names |> Enum.zip(by_dir) |> Map.new())}
+    case read_files(reader.host, reader.programs, reader.proc, dirs, reader.timeout) do
+      {:ok, by_dir, seen} -> {:ok, judge(reader, names |> Enum.zip(by_dir) |> Map.new(), seen)}
       other -> other
     end
   end
 
-  # Each directory's session files, by file name, in one shell command, in the order given.
-  defp read_files(host, programs, dirs, timeout) do
-    args = ["-c", @read, "sh" | dirs]
+  # Each directory's session files, by file name, in one shell command, in the order given, and
+  # what that shell saw of the processes: each pid's stat readings, one per file named by it,
+  # and the boot time.
+  defp read_files(host, programs, proc, dirs, timeout) do
+    args = ["-c", @read, "sh", proc | dirs]
 
     case Shell.run(host, programs.sh, args, timeout: timeout) do
       {:ok, %{status: 0, output: out}} ->
-        parts = out |> :binary.split(@account, [:global]) |> tl()
-
-        if length(parts) == length(dirs),
-          do: {:ok, Enum.map(parts, &files/1)},
-          else: {:unknown, {:sh, 0, out}}
+        with [out, boot] <- :binary.split(out, @boot),
+             [_ | parts] when length(parts) == length(dirs) <-
+               :binary.split(out, @account, [:global]) do
+          {by_dir, stats} = parts |> Enum.map(&files/1) |> Enum.unzip()
+          stats = stats |> Enum.concat() |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+          {:ok, by_dir, %{stats: stats, boot: Holder.Process.boot(boot)}}
+        else
+          _ -> {:unknown, {:sh, 0, out}}
+        end
 
       {:ok, %{status: status, output: out}} ->
         {:unknown, {:sh, status, out}}
@@ -410,26 +478,32 @@ defmodule CodingAgentFramework.Registry do
     end
   end
 
-  defp files("nodir"), do: %{}
+  defp files("nodir"), do: {%{}, []}
 
-  # Each file's name to its bytes and its session's status line reading, nil for none.
+  # Each file's name to its bytes and its session's status line reading, nil for none; and the
+  # stat reading of each pid that names a file.
   defp files("dir" <> rest) do
-    for chunk <- :binary.split(rest, @mark, [:global]), chunk != "", into: %{} do
-      case :binary.split(chunk, "\0") do
-        [name, bytes] ->
-          case :binary.split(bytes, @line) do
-            [bytes, line] -> {name, {bytes, line}}
-            [bytes] -> {name, {bytes, nil}}
-          end
-
-        [name] ->
-          {name, {"", nil}}
+    read =
+      for chunk <- :binary.split(rest, @mark, [:global]), chunk != "" do
+        [name | bytes] = :binary.split(chunk, "\0")
+        {bytes, line} = cut(List.first(bytes, ""), @line)
+        {bytes, stat} = cut(bytes, @stat)
+        {name, {bytes, line}, stat}
       end
+
+    {Map.new(read, fn {name, file, _} -> {name, file} end),
+     for({name, _, stat} <- read, stat, do: {file_pid(name), Holder.Process.stat(stat)})}
+  end
+
+  defp cut(bytes, mark) do
+    case :binary.split(bytes, mark) do
+      [bytes, rest] -> {bytes, rest}
+      [bytes] -> {bytes, nil}
     end
   end
 
-  # Each file's row, with its process judged by one `ps`, and the time of the read.
-  defp judge(reader, by_account) do
+  # Each file's row, with its process judged, the time of the read, and the starts to keep.
+  defp judge(reader, by_account, seen) do
     at = System.os_time(:millisecond)
 
     parsed =
@@ -450,7 +524,7 @@ defmodule CodingAgentFramework.Registry do
           uniq: true,
           do: {row.pid, row.proc_start}
 
-    judged = judged(reader, procs)
+    {judged, kept} = judged(reader, procs, seen)
 
     rows =
       Map.new(parsed, fn {account, files} ->
@@ -461,11 +535,11 @@ defmodule CodingAgentFramework.Registry do
          end)}
       end)
 
-    {rows, at}
+    {rows, at, kept}
   end
 
   # The table's write of a read's rows, then their cues; the answer for its calls in `answer`.
-  defp write(state, {rows, at}) do
+  defp write(state, {rows, at, _kept}) do
     writes =
       for {account, files} <- rows do
         problems = Enum.count(files, fn {_, row} -> row.problem end)
