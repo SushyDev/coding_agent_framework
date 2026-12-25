@@ -125,6 +125,9 @@ defmodule CodingAgentFramework.Delegates.Table do
     account: nil
   }
 
+  # Each name's latest row on host `?1`, read on the index `delegates_name` alone (F-860c).
+  @latest "id IN (SELECT max(id) FROM delegates WHERE host = ?1 GROUP BY name)"
+
   @type db :: Store.db()
 
   @doc "The columns a feed of delegates sends: a write that changes none of them stamps nothing."
@@ -323,7 +326,48 @@ defmodule CodingAgentFramework.Delegates.Table do
   """
   @spec latest(db, String.t()) :: [map]
   def latest(db, host),
-    do: select(db, "id IN (SELECT max(id) FROM delegates WHERE host = ?1 GROUP BY name)", [host])
+    do: select(db, @latest, [host])
+
+  @doc """
+  The rows of `latest/2` that may still move (F-877): one open or refused whose name is in
+  `live` (the agents that have not ended), one with a call of `Sessions` under way or running,
+  and one whose report is still owed. An ended agent's settled row is not read, so a host's
+  history costs a settle the names' index and no row.
+  """
+  @spec moving(db, String.t(), [String.t()]) :: [map]
+  def moving(db, host, live) do
+    statuses = ["running" | @calling]
+    {from, reported} = {2 + length(live), 2 + length(live) + length(statuses)}
+
+    select(
+      db,
+      @latest <>
+        " AND status != 'waiting' AND (name IN (#{Store.marks(length(live), 2)}) OR " <>
+        "status IN (#{Store.marks(length(statuses), from)}) OR " <>
+        "(status IN (#{Store.marks(length(@reported), reported)}) AND " <>
+        "report NOT IN ('taken', 'unreported')))",
+      [host | live] ++ statuses ++ @reported
+    )
+  end
+
+  @doc "The latest row of each of `names` on the host, oldest first; a name with none is left out."
+  @spec latest_among(db, String.t(), [String.t()]) :: [map]
+  def latest_among(_db, _host, []), do: []
+
+  def latest_among(db, host, names) do
+    among = "name IN (#{Store.marks(length(names), 2)})"
+
+    select(
+      db,
+      "id IN (SELECT max(id) FROM delegates WHERE host = ?1 AND #{among} GROUP BY name)",
+      [host | names]
+    )
+  end
+
+  @doc "The rows of `latest/2` that are finished with their seat free."
+  @spec free_seats(db, String.t()) :: [map]
+  def free_seats(db, host),
+    do: select(db, @latest <> " AND status = 'finished' AND seat = 'free'", [host])
 
   @doc "The latest row of `name` on the host, or nil."
   @spec latest_of(db, String.t(), String.t()) :: map | nil
