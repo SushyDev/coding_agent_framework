@@ -267,7 +267,8 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # refresh. The store's wait is 2 s (`Store.busy_bound/0`), so all of it comes within that.
   test "a begin taken before its deadline and written after it is not swept", ctx do
     plan(ctx, :begin, [{:tell, self()}])
-    {:ok, held} = Store.hold(ctx.mover_opts[:sessions_db])
+    # `hold/1` waits for nobody, and a part of this test may be writing at that moment.
+    {:ok, held} = await(fn -> Store.hold(ctx.mover_opts[:sessions_db]) end)
     assert {:ok, %{act: act}} = refresh()
     assert {:ok, _} = await(fn -> if writing_move?(ctx.sessions), do: {:ok, :writing} end)
 
