@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
 
   setup do
     ctx = Map.put(start_cli_home!(&script/1), :project, "closedhook")
+    trust!(ctx)
 
     on_exit(fn ->
       # The panes of this test, on its own tmux server; one with no server left answers an error.
@@ -107,10 +108,11 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
         watcher = watch(ctx, name)
         port = open!(ctx, root, ["-p", "go #{name}" | args])
         {:os_pid, pid} = Port.info(port, :os_pid)
-        started = await(fn -> found(seen(watcher).marks[mark]) end, 120_000)
+        ready = fn -> seen(watcher) |> ready?(mark, name != "cut-at-once") |> found() end
+        started = await(ready, 120_000)
         TestHost.kill(pid, signal)
         out = finish(port, 60_000)
-        assert started != :none, "#{name}: no mark #{mark} before the cut:\n#{out}"
+        assert started != :none, "#{name}: no mark #{mark} and line before the cut:\n#{out}"
 
         # The process is gone, so what the watcher reads from now on is the resume's.
         cut = seen(watcher)
@@ -135,10 +137,14 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
           ran: is_map_key(cut.marks, "started"),
           before: results(cut),
           resumed: results(new),
-          resumed_kinds: Enum.map(new.lines, fn {_, file, line} -> {file, kind(line)} end)
+          resumed_kinds: Enum.map(new.lines, fn {_, file, line} -> {file, kind(line)} end),
+          no_session: said =~ "No conversation found"
         }
 
-        assert new.lines != [], "#{name}: the resume wrote no line:\n#{said}"
+        # A process cut before it wrote a line leaves no session, and that is a reading too.
+        assert new.lines != [] or (cut.lines == [] and summary.no_session),
+               "#{name}: the resume wrote no line:\n#{said}"
+
         keep!(ctx, name, id, summary, seen)
       end
 
@@ -230,9 +236,12 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
   end
 
   # Each with its hook, the mark after which the process gets the signal, and how it is resumed.
+  # The signal waits for the call's own line too: a headless process writes its transcript a moment
+  # after the call began. `cut-at-once` does not wait, so it may leave no session to resume.
   defp cuts do
     [
       {"cut-running", nil, "started", "-KILL", :print},
+      {"cut-at-once", nil, "started", "-KILL", :print},
       {"cut-term", nil, "started", "-TERM", :print},
       {"cut-in-hook", [body: "@begin\n@sleep 20"], "hook-begin", "-KILL", :print},
       {"cut-pane", nil, "started", "-KILL", :pane}
@@ -289,7 +298,24 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
   # outside it asks for a permission of its own.
   defp marks(root), do: Path.join([root, "work", "marks"])
 
-  # Makes the case's folders and settings, and marks its folder trusted, so no dialog asks.
+  # Marks every case's folder trusted, so no dialog asks. Before the first launch: a running Claude
+  # Code writes this file whole, and would take back what is written beside it.
+  defp trust!(ctx) do
+    names = Enum.map(refusals() ++ interrupts() ++ cuts() ++ permissions(), &elem(&1, 0))
+    own = Path.join(config_dir(ctx, "one"), ".claude.json")
+    state = JSON.decode!(File.read!(own))
+
+    trusted =
+      Map.new(
+        names,
+        &{Path.join(root(ctx.home, &1), "work"), %{"hasTrustDialogAccepted" => true}}
+      )
+
+    projects = Map.merge(state["projects"] || %{}, trusted)
+    File.write!(own, JSON.encode!(Map.put(state, "projects", projects)))
+  end
+
+  # Makes the case's folders and settings.
   # Answers the session's id and the arguments every launch of it has.
   defp session!(root, hooks, allow) do
     work = Path.join(root, "work")
@@ -298,11 +324,6 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
     settings = Path.join(root, "settings.json")
     json = %{"hooks" => hooks, "permissions" => %{"allow" => allow}}
     File.write!(settings, JSON.encode!(json))
-
-    own = Path.join(config_dir(%{home: Path.dirname(root)}, "one"), ".claude.json")
-    state = JSON.decode!(File.read!(own))
-    projects = Map.put(state["projects"] || %{}, work, %{"hasTrustDialogAccepted" => true})
-    File.write!(own, JSON.encode!(Map.put(state, "projects", projects)))
 
     id = uuid()
     {id, ["--session-id", id, "--settings", settings, "--permission-mode", "default"]}
@@ -456,6 +477,12 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
       receive do: ({:seen, ^watcher, seen} -> seen), after: (30_000 -> flunk("no watcher"))
     end
     |> List.last()
+  end
+
+  # Whether the mark is there, and with it, when asked, the line that holds the call.
+  defp ready?(seen, mark, line?) do
+    seen.marks[mark] != nil and
+      (not line? or Enum.any?(seen.lines, fn {_, _, line} -> line =~ ~s("type":"tool_use") end))
   end
 
   # The lines that hold a tool's result: which transcript, the denial's kind, the text, and the
