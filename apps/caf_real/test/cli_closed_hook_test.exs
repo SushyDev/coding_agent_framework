@@ -117,14 +117,16 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
         settings = Path.join(root, "settings.json")
         again = ["--resume", id, "--settings", settings, "--permission-mode", "default"]
 
-        case how do
-          :print ->
-            finish(open!(ctx, root, ["-p", "go after" | again]), 180_000)
+        said =
+          case how do
+            :print ->
+              finish(open!(ctx, root, ["-p", "go after" | again]), 180_000)
 
-          :pane ->
-            pane!(ctx, name, root, ["go after" | again])
-            await_pane!(ctx, name, "Back.", fn -> capture(ctx, name) =~ "Back." end)
-        end
+            :pane ->
+              pane!(ctx, name, root, ["go after" | again])
+              await_pane!(ctx, name, "Back.", fn -> capture(ctx, name) =~ "Back." end)
+              capture(ctx, name)
+          end
 
         seen = seen(watcher)
         new = %{seen | lines: seen.lines -- cut.lines}
@@ -136,7 +138,7 @@ defmodule CodingAgentFramework.Cli.ClosedHookTest do
           resumed_kinds: Enum.map(new.lines, fn {_, file, line} -> {file, kind(line)} end)
         }
 
-        assert new.lines != [], "#{name}: the resume wrote no line"
+        assert new.lines != [], "#{name}: the resume wrote no line:\n#{said}"
         keep!(ctx, name, id, summary, seen)
       end
 
