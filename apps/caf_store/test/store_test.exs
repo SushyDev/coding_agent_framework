@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.StoreTest do
 
   doctest Store
   doctest Store.Skip
+  doctest Store.Places
 
   @columns [:id, :host, :a]
   @schema "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, host TEXT NOT NULL, a TEXT);"

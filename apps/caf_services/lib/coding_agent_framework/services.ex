@@ -68,7 +68,7 @@ defmodule CodingAgentFramework.Services do
 
   use GenServer
 
-  alias CodingAgentFramework.Store.Skip
+  alias CodingAgentFramework.Store.{Places, Skip}
   alias CodingAgentFramework.{Acts, Copies, Grants, Holder, Host, Programs, Reader, Shell}
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Services.Table
@@ -1418,7 +1418,7 @@ defmodule CodingAgentFramework.Services do
     dir = Keyword.fetch!(opts, :dir)
 
     with :ok <- File.mkdir_p(dir),
-         {:ok, db} <- Table.open(Path.join(dir, "services.db")) do
+         {:ok, db} <- Table.open(Path.join(dir, Places.file(:services))) do
       keys = [:hosts, :copies, :grants, :ended]
       config = Map.new(keys, &{&1, Keyword.fetch!(opts, &1)})
       config = Map.put(config, :workstation, Keyword.get(opts, :workstation))

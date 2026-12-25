@@ -273,17 +273,24 @@ defmodule CodingAgentFramework.HomeMove.Files do
          do: {:ok, folders ++ done}
   end
 
+  # The walk reads with the mapping and each project folder's pair (`folder_pairs/2`), so a
+  # stored transcript path names the renamed folder.
   defp over(roots, mapping, skip, mode) do
+    names = encodings(roots, mapping)
+    full = longest_first(mapping ++ pairs(roots, mapping, names))
+
     found =
       for root <- roots, reduce: [] do
-        acc -> walk(root, acc, &visit(&1, &2, &3, mapping, mode), skip: skip)
+        acc -> walk(root, acc, &visit(&1, &2, &3, full, mode), skip: skip)
       end
 
     case Enum.find(found, &match?({:unknown, _}, &1)) do
-      nil -> {:ok, Enum.reverse(found) ++ folders(roots, mapping)}
+      nil -> {:ok, Enum.reverse(found) ++ named(roots, names)}
       unknown -> unknown
     end
   end
+
+  defp longest_first(mapping), do: Enum.sort_by(Enum.uniq(mapping), &(-byte_size(elem(&1, 0))))
 
   defp visit(path, %File.Stat{type: :symlink}, acc, mapping, mode) do
     target = File.read_link!(path)
@@ -479,9 +486,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   that is there decides.
   """
   @spec folders([String.t()], mapping) :: [{:folder, String.t(), String.t()}]
-  def folders(roots, mapping) do
-    names = encodings(roots, mapping)
+  def folders(roots, mapping), do: named(roots, encodings(roots, mapping))
 
+  defp named(roots, names) do
     for root <- roots,
         dir <- config_dirs(root),
         projects = Path.join(dir, "projects"),
@@ -490,6 +497,39 @@ defmodule CodingAgentFramework.HomeMove.Files do
         {:ok, new} <- [Map.fetch(names, name)],
         new != name,
         do: {:folder, Path.join(projects, name), Path.join(projects, new)}
+  end
+
+  @doc """
+  Each Claude Code project folder `folders/2` renames, or renamed, as its full path at its old
+  place and at its new, `{old, new}`, the pairs the rewrite adds to `mapping`: a stored
+  transcript path names its project folder, an encoding and not a path (F-601's new-1, F-817).
+  The folders are read as they are, under either name, so a run cut after the renames finds
+  the same pairs.
+  """
+  @spec folder_pairs([String.t()], mapping) :: mapping
+  def folder_pairs(roots, mapping), do: pairs(roots, mapping, encodings(roots, mapping))
+
+  defp pairs(roots, mapping, names) do
+    olds = Map.new(names, fn {old, new} -> {new, old} end)
+    back = longest_first(for {old, new} <- mapping, do: {new, old})
+
+    for root <- roots,
+        dir <- config_dirs(root),
+        projects = Path.join(dir, "projects"),
+        File.dir?(projects),
+        name <- Enum.sort(File.ls!(projects)),
+        {old, new} <- renamed(name, names, olds),
+        at = replace(projects, back),
+        uniq: true,
+        do: {Path.join(at, old), Path.join(replace(at, mapping), new)}
+  end
+
+  defp renamed(name, names, olds) do
+    case {Map.fetch(names, name), Map.fetch(olds, name)} do
+      {{:ok, new}, _} when new != name -> [{name, new}]
+      {_, {:ok, old}} when old != name -> [{old, name}]
+      _ -> []
+    end
   end
 
   defp encodings(roots, mapping) do

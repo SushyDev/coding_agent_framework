@@ -22,6 +22,8 @@ defmodule CafHomeMove.MixProject do
       {:caf_store, in_umbrella: true},
       {:caf_holder, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
+      {:caf_mains, in_umbrella: true},
+      {:caf_delegates, in_umbrella: true},
       {:exqlite, "~> 0.43.0"},
       {:caf_test, in_umbrella: true, only: :test}
     ]

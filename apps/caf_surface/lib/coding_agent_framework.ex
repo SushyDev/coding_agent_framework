@@ -133,6 +133,7 @@ defmodule CodingAgentFramework do
   }
 
   alias CodingAgentFramework.{Runs, Scheduler, Sessions, Shell, Store, Stream, StuckBackgrounds}
+  alias CodingAgentFramework.Store.Places
   alias CodingAgentFramework.{Tmux, TmuxSampler, UnitGit}
   alias CodingAgentFramework.{Own, TestDbs, Tracker}
   alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, TurnCosts, Usable, Usage}
@@ -258,12 +259,12 @@ defmodule CodingAgentFramework do
          :ok <- Home.mark(c),
          {:ok, programs} <- programs(c),
          {:ok, c} <- tools(c, programs),
-         {:ok, jobs_work} <- Jobs.Work.open(Config.path(c, "parts/jobs")),
+         {:ok, jobs_work} <- Jobs.Work.open(Config.path(c, Places.part(:jobs))),
          {:ok, beats} <- pool_beats(c),
          {:ok, w} <- agents_wiring(c, programs) do
       w = Map.merge(w, %{c: c, programs: programs, jobs_work: jobs_work, start_id: token()})
       w = Map.put(w, :beats, beats)
-      w = Map.merge(w, %{db: Config.path(c, "caf.db"), lock: lock})
+      w = Map.merge(w, %{db: Config.path(c, Places.caf_db()), lock: lock})
       Supervisor.start_link(__MODULE__, w)
     end
   end
@@ -273,7 +274,7 @@ defmodule CodingAgentFramework do
   defp agents_wiring(%Config{agents: false}, _programs), do: {:ok, %{}}
 
   defp agents_wiring(c, programs) do
-    db = Config.path(c, "caf.db")
+    db = Config.path(c, Places.caf_db())
 
     with {:ok, tmux} <- server(c),
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
@@ -501,7 +502,7 @@ defmodule CodingAgentFramework do
   end
 
   def agent_rows(%Config{} = c) do
-    path = Config.path(c, "caf.db")
+    path = Config.path(c, Places.caf_db())
 
     with {:ok, agents} <- Sessions.Agents.read_only(path, c.workstation),
          {:ok, delegates} <- Delegates.Table.read_only(path, c.workstation),
@@ -544,7 +545,7 @@ defmodule CodingAgentFramework do
   def post_widget(instance, agent, widget) when is_binary(agent) do
     with {:ok, c} <- config(instance),
          {:ok, _row, _queued} <- conversation_rows(c, agent, false),
-         do: AppWidgets.post(Config.path(c, "caf.db"), agent, widget)
+         do: AppWidgets.post(Config.path(c, Places.caf_db()), agent, widget)
   end
 
   def post_widget(_instance, _agent, _widget), do: {:refused, {:bad, :agent}}
@@ -627,7 +628,7 @@ defmodule CodingAgentFramework do
          {:ok, row, queued} <- conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
          {:ok, path} <- conversation_path(c, row),
          {:ok, reader} <- transcript_reader(instance, c, row.host),
-         app = &AppWidgets.read(Config.path(c, "caf.db"), agent, &1),
+         app = &AppWidgets.read(Config.path(c, Places.caf_db()), agent, &1),
          {:ok, read} <-
            Transcripts.conversation(
              reader,
@@ -694,7 +695,7 @@ defmodule CodingAgentFramework do
       {row, queued}
     end
 
-    case Store.snapshot(Config.path(c, "caf.db"), read) do
+    case Store.snapshot(Config.path(c, Places.caf_db()), read) do
       {:ok, {nil, _queued}} -> {:refused, :unknown_agent}
       {:ok, {row, queued}} -> {:ok, row, queued(queued)}
       refused -> refused
@@ -865,7 +866,7 @@ defmodule CodingAgentFramework do
       Scheduler.Table.unreleased(db) ++ released
     end
 
-    with {:ok, rows} <- Store.read_only(Config.path(c, "caf.db"), "leases", [], read) do
+    with {:ok, rows} <- Store.read_only(Config.path(c, Places.caf_db()), "leases", [], read) do
       {:ok,
        for l <- rows do
          l
@@ -878,7 +879,7 @@ defmodule CodingAgentFramework do
   defp job_rows(c, leases) do
     ids = for %{holder: {"job", id}} <- leases, do: id
     read = fn db -> for id <- ids, row = Jobs.Table.get(db, id), into: %{}, do: {id, row} end
-    Store.read_only(Config.path(c, "parts/jobs/jobs.db"), "jobs", %{}, read)
+    Store.read_only(Config.path(c, Places.db(:jobs)), "jobs", %{}, read)
   end
 
   defp copy_rows(c) do
@@ -966,7 +967,8 @@ defmodule CodingAgentFramework do
     with {:ok, _where, _args} <- Sessions.Table.where(by),
          {:ok, %Config{} = c} <- config(instance),
          {:ok, tracker} <- part(instance, :tracker),
-         {:ok, rows} <- Sessions.Agents.read_only(Config.path(c, "caf.db"), c.workstation, by),
+         {:ok, rows} <-
+           Sessions.Agents.read_only(Config.path(c, Places.caf_db()), c.workstation, by),
          {:ok, %{agents: tree} = turns} <- turns(rows, tracker) do
       read = Map.new(tree, &{{&1.host, &1.name}, &1})
       owing = Map.get(turns, :owing, [])
@@ -1045,7 +1047,7 @@ defmodule CodingAgentFramework do
   def metrics(%Config{} = c, opts) do
     read = &metric_rows(&1, &2, c.workstation)
 
-    with {:ok, rows} <- Store.snapshot(Config.path(c, "caf.db"), read),
+    with {:ok, rows} <- Store.snapshot(Config.path(c, Places.caf_db()), read),
          do: Watch.Metrics.fold(rows, Keyword.put(opts, :operator, c.operator))
   end
 
@@ -1059,7 +1061,7 @@ defmodule CodingAgentFramework do
         CodingAgentFramework.costs(config, project: "app", group_by: [:agent])
   """
   @spec costs(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
-  def costs(%Config{} = c, query), do: TurnCosts.read(Config.path(c, "caf.db"), query)
+  def costs(%Config{} = c, query), do: TurnCosts.read(Config.path(c, Places.caf_db()), query)
 
   # Who a caller is in the tree: the operator, a main session (no parent), or a delegate. A
   # records move (F-430) and a repo act (F-492) read it.
@@ -2649,7 +2651,7 @@ defmodule CodingAgentFramework do
          fn pid ->
            {Jobs,
             [
-              dir: Config.path(c, "parts/jobs"),
+              dir: Config.path(c, Places.part(:jobs)),
               copies: pid.(:copies),
               hosts: hosts.(pid),
               # A late end is stored in its job's row, which `Jobs` marks told: the app's own
@@ -2683,7 +2685,7 @@ defmodule CodingAgentFramework do
          fn pid ->
            {Services,
             [
-              dir: Config.path(c, "parts/services"),
+              dir: Config.path(c, Places.part(:services)),
               copies: pid.(:copies),
               grants: grants,
               ended: &Sessions.Agents.ended?(Sessions.Agents.get(w.agents, &1)),
@@ -2749,7 +2751,7 @@ defmodule CodingAgentFramework do
               acts: pid.(:acts),
               mover: {Mover, pid.(:mover)},
               sessions: {Sessions, pid.(:sessions)},
-              costs: {TurnCosts, Config.path(c, "caf.db")},
+              costs: {TurnCosts, Config.path(c, Places.caf_db())},
               prompts: {Prompts, pid.(:prompts)},
               mains: {Mains, pid.(:mains)},
               refusals: {Refusals, pid.(:refusals)},
@@ -2957,9 +2959,8 @@ defmodule CodingAgentFramework do
   # fails keeps the tree.
   defp worktree_uses(c, %{project: project, name: name, path: path}) do
     reads = [
-      {"parts/jobs/jobs.db", "jobs", &Jobs.Table.live(&1, path), &"job #{&1.id}"},
-      {"parts/services/services.db", "services", &Services.Table.live(&1, path),
-       &"service #{&1.name}"},
+      {Places.db(:jobs), "jobs", &Jobs.Table.live(&1, path), &"job #{&1.id}"},
+      {Places.db(:services), "services", &Services.Table.live(&1, path), &"service #{&1.name}"},
       {"parts/copies/copies.db", "copies", &Copies.Table.live(&1, project, name),
        &"copy on #{&1.host}"}
     ]
@@ -2976,8 +2977,8 @@ defmodule CodingAgentFramework do
   # read-only, which eviction keeps. A read that fails is unknown, and the pass removes nothing.
   defp copies_in_use(c, host) do
     reads = [
-      {"parts/jobs/jobs.db", "jobs", &Jobs.Table.live_copies(&1, host)},
-      {"parts/services/services.db", "services", &Services.Table.live_copies(&1, host)}
+      {Places.db(:jobs), "jobs", &Jobs.Table.live_copies(&1, host)},
+      {Places.db(:services), "services", &Services.Table.live_copies(&1, host)}
     ]
 
     Enum.reduce_while(reads, {:ok, []}, fn {file, table, read}, {:ok, used} ->
@@ -2993,7 +2994,7 @@ defmodule CodingAgentFramework do
   defp heavy_held(c) do
     read = fn db -> for %{class: "heavy", id: id} <- Scheduler.Table.unreleased(db), do: id end
 
-    case Store.read_only(Config.path(c, "caf.db"), "leases", [], read) do
+    case Store.read_only(Config.path(c, Places.caf_db()), "leases", [], read) do
       {:ok, []} -> :ok
       {:ok, ids} -> {:refused, {:held, ids}}
       other -> other
@@ -3034,7 +3035,7 @@ defmodule CodingAgentFramework do
       {Tracker.TableSource, [table: Scheduler.Table] ++ on},
       {Tracker.TableSource, [table: Acts.Table] ++ on ++ [instance: c.instance]},
       {Tracker.TableSource,
-       table: Jobs.Table, db: Config.path(c, "parts/jobs/jobs.db"), host: c.workstation},
+       table: Jobs.Table, db: Config.path(c, Places.db(:jobs)), host: c.workstation},
       {Tracker.TableSource,
        table: Copies.Table, db: Config.path(c, "parts/copies/copies.db"), host: c.workstation}
     ] ++ if(c.agents, do: agent_sources(w, on), else: [])
@@ -3474,7 +3475,7 @@ defmodule CodingAgentFramework do
     declared = for {name, %{test_dbs: %{} = d}} <- c.projects, do: {name, d}
 
     with [_ | _] <- declared,
-         {:ok, instance} <- Jobs.Database.instance(Config.path(c, "parts/jobs")),
+         {:ok, instance} <- Jobs.Database.instance(Config.path(c, Places.part(:jobs))),
          {:ok, servers} <- test_db_servers(declared, programs.host, instance) do
       project_of = fn agent ->
         case Sessions.Agents.get(agents, agent) do
@@ -3577,7 +3578,7 @@ defmodule CodingAgentFramework do
   end
 
   defp mkdirs(c) do
-    Enum.reduce_while(["d", "parts/jobs", "parts/copies", "ws"], :ok, fn dir, :ok ->
+    Enum.reduce_while(["d", Places.part(:jobs), "parts/copies", "ws"], :ok, fn dir, :ok ->
       case File.mkdir_p(Config.path(c, dir)) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:unknown, {Config.path(c, dir), reason}}}

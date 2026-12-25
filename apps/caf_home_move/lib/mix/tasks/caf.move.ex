@@ -217,11 +217,25 @@ defmodule Mix.Tasks.Caf.Move do
         "(Jobs.cancel/2, or its run's cancel) or let it reach its deadline; " <>
         "stop the app once its row reads ended"
 
+  defp ending({:move, name, phase}),
+    do:
+      "end agent #{name}'s move (#{phase}): with the app started, let it end or cancel it " <>
+        "(Mover.cancel/3); stop the app once the agent's row names no move"
+
+  defp ending({:start, kind, id, name, status}),
+    do:
+      "settle #{kind} start #{id} of #{name} (#{status}): with the app started, let it start " <>
+        "or answer its wait with leave (answer_wait/4 of #{owner(kind)}); stop the app once " <>
+        "it is settled"
+
   defp ending({:home_held, lock}), do: "stop the app that holds #{lock}"
   defp ending({kind, name, pid}), do: "stop #{kind} #{name} (pid #{pid})"
 
   defp ending({kind, name, pid, :unknown}),
     do: "stop #{kind} #{name} (pid #{pid}), or show that it does not run: ps could not judge it"
+
+  defp owner(:main), do: "Mains"
+  defp owner(:delegate), do: "Delegates"
 
   defp on(job) do
     [host: job.host, run: job.run, deadline: job.deadline]

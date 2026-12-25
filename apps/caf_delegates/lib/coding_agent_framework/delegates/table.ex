@@ -138,6 +138,13 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec calling() :: [String.t()]
   def calling, do: @calling
 
+  @doc """
+  The statuses of a start not settled yet, which a restart takes up: `waiting` for its lease,
+  or a call of `Sessions` under way (`calling/0`). The home move refuses while one is (F-817).
+  """
+  @spec pending() :: [String.t()]
+  def pending, do: ["waiting" | @calling]
+
   @doc "The statuses of a row that may still move."
   @spec open() :: [String.t()]
   def open, do: @open

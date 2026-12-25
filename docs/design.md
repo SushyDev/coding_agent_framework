@@ -3425,13 +3425,21 @@ written to `caf-move.journal` in the new home after its work, so a run that dies
 again and goes on. A run holds both homes' `home.lock` from its check to its end, so no app
 starts under it; the old home's lock stays at the old place. At every start it checks that it
 runs as root, that the user exists with the group as its primary group, and that each home is
-drained: no tree holds `home.lock`, no agent or service of `caf.db` runs by pid and start time,
-and no job is open. A refused job is named with its host, run and deadline and what ends it:
-an app's start for a job `asked`, a cancel or its deadline for one that may run. Then it moves each
+drained: no tree holds `home.lock`, no agent or service runs by pid and start time, no job is
+open, no agent's move is under way, and no main or delegate start waits or is being made. It
+reads each table in the file the app keeps it in (`Store.Places`, F-817): the agents, moves and
+starts in `caf.db`, the services and jobs in their parts' own files under `parts/`. A file that
+is not there counts as empty only when its directory holds no other database; otherwise the
+move looked in the wrong place, and the check is unknown. A refused job is named with its host,
+run and deadline and what ends it: an app's start for a job `asked`, a cancel or its deadline
+for one that may run. A refused move or start is named with what settles it. Then it moves each
 tree (a rename, or across filesystems a copy compared before it is renamed into place), renames
 the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
 values, found by a scan of every text column and never by a list of columns; Claude Code's
-project folders are renamed when their name is exactly a moved folder's encoded path.
+project folders are renamed when their name is exactly a moved folder's encoded path. Each
+renamed folder's full path is a pair of the rewrite's mapping too, so a stored transcript path
+names the renamed folder (F-601's new-1, F-817). The pairs are read from the folders under
+either name, so a run that dies after the renames finds the same pairs.
 A copy clones each file when GNU `cp --reflink=always` can clone one file of the tree to the
 new place (F-694), so a copy between subvolumes of one btrfs filesystem takes no space;
 otherwise it copies bytes. The run prints and journals which way it copied, and a clone that
