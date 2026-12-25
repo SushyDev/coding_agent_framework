@@ -531,8 +531,7 @@ defmodule CodingAgentFramework.Backgrounds do
     caf = if s.caf, do: [%{pid: s.caf, what: :caf}], else: []
 
     agents =
-      for %{pid: pid, proc_start: start, name: name} <- Agents.rows(s.agents),
-          is_integer(pid) and is_binary(start),
+      for %{pid: pid, proc_start: start, name: name} <- Agents.processes(s.agents),
           do: %{pid: pid, start: Holder.Process.normal(start), what: :agent, agent: name}
 
     commands =

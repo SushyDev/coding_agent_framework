@@ -67,6 +67,25 @@ defmodule CodingAgentFramework.Sessions.Agents do
          do: CodingAgentFramework.Store.read_only(path, "agents", [], &Table.by(&1, host, by))
   end
 
+  @doc """
+  The host's rows whose status is one of `statuses` in `Sessions`' file at `path`, read once as
+  `read_only/2` reads (F-905), so a reader of the running agents decodes no ended one.
+  """
+  @spec read_only_with_status(String.t(), String.t(), [String.t()]) ::
+          {:ok, [row]} | {:refused, term}
+  def read_only_with_status(path, host, statuses) do
+    read = &Table.with_status(&1, host, statuses)
+    CodingAgentFramework.Store.read_only(path, "agents", [], read)
+  end
+
+  @doc """
+  The host's rows whose name may not start again (`free?/1` false) in `Sessions`' file at `path`,
+  read once as `read_only/2` reads (F-905).
+  """
+  @spec read_only_not_free(String.t(), String.t()) :: {:ok, [row]} | {:refused, term}
+  def read_only_not_free(path, host),
+    do: read_only_with_status(path, host, Table.statuses() -- Table.free())
+
   @doc "The host's rows, oldest first."
   @spec rows(t) :: [row]
   def rows(%__MODULE__{db: db, host: host}), do: Table.rows(db, host)
@@ -139,6 +158,13 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec at_cwd(t, String.t()) :: [row]
   def at_cwd(%__MODULE__{db: db, host: host}, cwd) when is_binary(cwd),
     do: Table.at_cwd(db, host, cwd)
+
+  @doc """
+  Each of the host's agents with a process and its start time, every status, oldest first, as
+  its `name`, `pid` and `proc_start` alone (F-905).
+  """
+  @spec processes(t) :: [map]
+  def processes(%__MODULE__{db: db, host: host}), do: Table.processes(db, host)
 
   @doc "The host's rows that keep a usage limit, every status, oldest first (`Table.limited/2`)."
   @spec limited(t) :: [row]

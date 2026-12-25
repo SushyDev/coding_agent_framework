@@ -219,8 +219,8 @@ defmodule CodingAgentFramework.Settings do
   defp nothing(seen), do: %{changed: [], ends: [], seen: seen}
 
   defp run(job, due, posted) do
-    with {:ok, agents} <- Agents.read_only(job.at.db, job.at.host),
-         running = for(%{status: "running"} = a <- agents, a.account in job.names, do: a),
+    with {:ok, agents} <- Agents.read_only_with_status(job.at.db, job.at.host, ["running"]),
+         running = for(a <- agents, a.account in job.names, do: a),
          seen = Map.new(running, &{&1.name, {&1.account, &1.started_at}}),
          began = for(a <- running, job.seen[a.name] != seen[a.name], do: a.account),
          accounts = Enum.filter(job.names, &(&1 in (due.accounts ++ posted ++ began))),

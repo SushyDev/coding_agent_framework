@@ -54,10 +54,10 @@ defmodule CodingAgentFramework.Settings.State do
   def read(at) do
     # Three reads: an answer to another declaration or start than these reads as judging.
     with {:ok, [newest | _] = history} <- Declared.history(at),
-         {:ok, agents} <- Agents.read_only(at.db, at.host),
+         {:ok, agents} <- Agents.read_only_with_status(at.db, at.host, ["running"]),
          {:ok, answers} <- Table.answers(at) do
       states =
-        for %{status: "running"} = agent <- agents, into: %{} do
+        for agent <- agents, into: %{} do
           {agent.name, agent(agent, Agents.launch_settings(agent), answers[agent.name], history)}
         end
 

@@ -63,5 +63,57 @@ defmodule CodingAgentFramework.Sessions.NarrowReadsTest do
              )
   end
 
+  @all "SEARCH agents USING INDEX agents_"
+
+  test "pids_beside/4 is the pids that a row of another id has", ctx do
+    rows = Table.rows(ctx.db, "ws")
+
+    for row <- Enum.take_random(rows, 10), n <- [0, 1, 5] do
+      pids = Enum.take_random(1..25, n)
+      others = for r <- rows, r.id != row.id, r.pid, do: r.pid
+
+      assert Enum.sort(Table.pids_beside(ctx.db, "ws", row.id, pids)) ==
+               Enum.sort(Enum.filter(pids, &(&1 in others)))
+    end
+
+    assert plans(ctx, &Table.pids_beside(&1, "ws", 1, [])) == []
+    # The host's rows by an index on the host: no walk of another host's.
+    assert [@all <> _] = plans(ctx, &Table.pids_beside(&1, "ws", 1, [2, 3]))
+  end
+
+  test "ended_places/2 is the ended rows' names, projects and directories", ctx do
+    ended = Enum.filter(Table.rows(ctx.db, "ws"), &Agents.ended?/1)
+    want = Enum.map(ended, &Map.take(&1, [:name, :project, :cwd]))
+    assert want != [] and Table.ended_places(ctx.db, "ws") == want
+    assert Table.ended_names(ctx.db, "ws") == Enum.map(ended, & &1.name)
+
+    assert [@all <> "status (host=? AND status=?)" <> _] =
+             plans(ctx, &Table.ended_places(&1, "ws"))
+  end
+
+  test "processes/1 is each row's process whose start time is known", ctx do
+    want =
+      for %{pid: pid, proc_start: start} = r <- Agents.rows(ctx.agents),
+          is_integer(pid) and is_binary(start),
+          do: Map.take(r, [:name, :pid, :proc_start])
+
+    assert want != [] and Agents.processes(ctx.agents) == want
+    assert [@all <> _] = plans(ctx, &Table.processes(&1, "ws"))
+  end
+
+  test "the reads of a file by status are its rows of those statuses", ctx do
+    {:ok, rows} = Agents.read_only(ctx.path, "ws")
+    running = Enum.filter(rows, &(&1.status == "running"))
+    assert Agents.read_only_with_status(ctx.path, "ws", ["running"]) == {:ok, running}
+    held = Enum.reject(rows, &Agents.free?/1)
+    assert held != [] and Agents.read_only_not_free(ctx.path, "ws") == {:ok, held}
+
+    assert Agents.read_only_not_free(ctx.path <> "-none", "ws") ==
+             Agents.read_only(ctx.path <> "-none", "ws")
+
+    assert [@all <> "status (host=? AND status=?)" <> _] =
+             plans(ctx, &Table.with_status(&1, "ws", ["running"]))
+  end
+
   defp plans(ctx, read), do: TestPlan.plans(Store, ctx.db, fn -> read.(ctx.db) end)
 end
