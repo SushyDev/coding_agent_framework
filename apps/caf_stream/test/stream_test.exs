@@ -95,6 +95,23 @@ defmodule CodingAgentFramework.StreamTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u1}", "message u-marked"]
   end
 
+  # F-891, StreamLink.tla's rule 5: `Stream` died after the rename and before it saved the row.
+  test "a restart after a take-back's rename writes nothing and reads the message back", ctx do
+    s = hold!(ctx, "b1")
+    :ok = GenServer.stop(s)
+    {:ok, db} = Table.open(ctx.db)
+    %{"b1" => d} = Table.delegates(db, "test")
+    {:ok, line} = Line.encode({:message, "u1", "hi"})
+    fold = Fold.mark(d.fold, {:message, "u1", "hi"}, line, 0) |> Fold.phase("u1", :spooled)
+    Table.write(db, "test", [{"b1", %{d | fold: fold}}], nil)
+    File.write!(Path.join([ctx.dir, "streams", "b1", "out", "u1.json.back"]), line)
+
+    s = start!(ctx)
+    row!(ctx, s, &(&1.messages["u1"].state == :undelivered and &1.lines == %{}))
+    assert Stream.take_back(s, "b1", "u1") == {:ok, :back}
+    assert HeadlessStandIn.taken(ctx.dir) == []
+  end
+
   # F-221: without `--permission-prompt-tool stdio`, the pinned Claude Code denies what would
   # prompt and sends no `can_use_tool`, so nothing reaches the inbox. The stand-in does the same,
   # so a launch that loses the flag fails here.

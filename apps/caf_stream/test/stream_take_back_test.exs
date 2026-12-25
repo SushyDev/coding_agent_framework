@@ -1,0 +1,178 @@
+defmodule CodingAgentFramework.StreamTakeBackTest do
+  @moduledoc """
+  F-891 (`StreamLink.tla`, rules 3 and 5): a spooled line is claimed or taken back, never both.
+  The commands are the ones `Stream` runs, on real files in this test's own directory; a plain
+  file stands for the FIFO, so what a claim wrote can be read afterwards.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Holder, Stream}
+  alias CodingAgentFramework.Stream.{Fold, Line, Spool, Table}
+
+  doctest Spool
+
+  @line ~s({"type":"user","uuid":"u1"}\n)
+  # Each side must win this often, within this many rounds, or the race was none.
+  @wins 25
+  @rounds 3_000
+
+  setup do
+    dir = test_dir()
+    p = Map.new([:rm, :mv, :cat], &{&1, program!(&1)})
+    {:ok, %{dir: dir, p: p, spool: Path.join(dir, "u1.json"), pipe: Path.join(dir, "pipe")}}
+  end
+
+  test "a claim and a take-back that race for one file never both win", ctx do
+    wins = race(ctx, %{claim: 0, back: 0}, 1)
+    assert wins.claim >= @wins and wins.back >= @wins, "one side hardly won: #{inspect(wins)}"
+  end
+
+  test "a claim cut off between its open and its remove writes nothing once the line is back",
+       ctx do
+    # This `rm` says that the claim has the file open, then waits for the test's word.
+    [at, go, rm] = for n <- ~w(at go rm), do: Path.join(ctx.dir, n)
+    for fifo <- [at, go], do: {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+    script =
+      ~s(#!#{program!(:sh)}\necho open > "#{at}"\nread _ < "#{go}"\nexec "#{ctx.p.rm}" "$@"\n)
+
+    File.write!(rm, script)
+    File.chmod!(rm, 0o700)
+
+    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    claim = Task.async(fn -> sh(Spool.claim(%{ctx.p | rm: rm}, ctx.spool, ctx.pipe)) end)
+    assert {"open\n", 0} = System.cmd(program!(:cat), [at])
+
+    assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
+    File.write!(go, "go\n")
+    assert {_, status} = Task.await(claim)
+    refute status in [0, 9, 10]
+    refute File.exists?(ctx.pipe)
+    # The next claim of the line, as a later read starts it, learns that it is back.
+    assert {"", 10} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe))
+    refute File.exists?(ctx.pipe)
+  end
+
+  test "a line written again after it was taken back is a new one", ctx do
+    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    assert {"", 0} = sh(Spool.take_back(ctx.p, ctx.spool, :spooled))
+    {"", 0} = sh(Spool.write(ctx.p, ctx.spool, @line))
+    assert {"", 0} = sh(Spool.claim(ctx.p, ctx.spool, ctx.pipe))
+    assert File.read!(ctx.pipe) == @line
+    assert {"", 9} = sh(Spool.take_back(ctx.p, ctx.spool, nil))
+  end
+
+  describe "Stream.take_back/4" do
+    setup ctx do
+      {:ok, holder} = Holder.new(programs(), ctx.dir)
+      {:ok, Map.merge(ctx, %{holder: holder, db: Path.join(ctx.dir, "s.db")})}
+    end
+
+    test "takes back a line that is marked or spooled, and says so again", ctx do
+      for phase <- [:marked, :spooled] do
+        session = "s-#{phase}"
+        s = planted(ctx, session, phase)
+        assert Stream.take_back(s, session, "u1") == {:ok, :back}
+        assert %{messages: %{"u1" => %{state: :undelivered}}, lines: lines} = fold(ctx, session)
+        assert lines == %{}
+
+        # The answer was lost with the process that asked, or with `Stream`.
+        assert Stream.take_back(s, session, "u1") == {:ok, :back}
+        :ok = GenServer.stop(s)
+        s = start!(ctx)
+        assert Stream.take_back(s, session, "u1") == {:ok, :back}
+        :ok = GenServer.stop(s)
+      end
+    end
+
+    test "refuses a line that a claim took, and leaves its row to the evidence", ctx do
+      s = planted(ctx, "s1", :spooled)
+      File.rm!(out(ctx, "s1"))
+      assert Stream.take_back(s, "s1", "u1") == {:refused, :claimed}
+      assert %{messages: %{"u1" => %{state: :writing}}} = fold(ctx, "s1")
+    end
+
+    test "a rename that fails is unknown, and may be asked again", ctx do
+      s = planted(ctx, "s1", :spooled)
+      folder = Path.dirname(out(ctx, "s1"))
+      File.chmod!(folder, 0o500)
+      assert {:unknown, {:sh, 1, _}} = Stream.take_back(s, "s1", "u1")
+      assert %{messages: %{"u1" => %{state: :writing}}} = fold(ctx, "s1")
+      File.chmod!(folder, 0o700)
+      assert Stream.take_back(s, "s1", "u1") == {:ok, :back}
+    end
+
+    test "refuses a message or a session it does not know", ctx do
+      s = planted(ctx, "s1", :spooled)
+      assert Stream.take_back(s, "s1", "u2") == {:refused, :no_message}
+      assert Stream.take_back(s, "s2", "u1") == {:refused, :not_followed}
+    end
+  end
+
+  defp race(_ctx, wins, round) when round > @rounds, do: wins
+  defp race(_ctx, %{claim: c, back: b} = wins, _) when c >= @wins and b >= @wins, do: wins
+
+  defp race(ctx, wins, round) do
+    [file, pipe] = for path <- [ctx.spool, ctx.pipe], do: "#{path}.#{round}"
+    {"", 0} = sh(Spool.write(ctx.p, file, @line))
+    sides = [claim: Spool.claim(ctx.p, file, pipe), back: Spool.take_back(ctx.p, file, :spooled)]
+    # Each side starts first in every other round.
+    sides = if rem(round, 2) == 0, do: sides, else: Enum.reverse(sides)
+
+    ran =
+      sides
+      |> Enum.map(fn {side, command} -> {side, Task.async(fn -> sh(command) end)} end)
+      |> Map.new(fn {side, task} -> {side, Task.await(task)} end)
+
+    case ran.back do
+      {_, 0} ->
+        # Taken back: whatever the claim answered, it wrote nothing.
+        refute match?({_, status} when status in [0, 9], ran.claim), inspect(ran)
+        refute File.exists?(pipe)
+        assert File.read!(file <> ".back") == @line
+        race(ctx, %{wins | back: wins.back + 1}, round + 1)
+
+      {_, 9} ->
+        assert {"", 0} = ran.claim
+        assert File.read!(pipe) == @line
+        race(ctx, %{wins | claim: wins.claim + 1}, round + 1)
+    end
+  end
+
+  defp sh({script, args}),
+    do: System.cmd(program!(:sh), ["-c", script, "sh" | args], stderr_to_stdout: true)
+
+  # A Stream started on what one that died left: message u1 marked, or spooled and unclaimed. No
+  # process is held, so no read claims it.
+  defp planted(ctx, session, phase) do
+    s = start!(ctx)
+    {:ok, _} = Stream.follow(s, session, session, "/none")
+    :ok = GenServer.stop(s)
+    {:ok, db} = Table.open(ctx.db)
+    %{^session => d} = Table.delegates(db, "test")
+    {:ok, line} = Line.encode({:message, "u1", "hi"})
+    fold = Fold.mark(d.fold, {:message, "u1", "hi"}, line, 0)
+    fold = if phase == :spooled, do: Fold.phase(fold, "u1", :spooled), else: fold
+    if phase == :spooled, do: File.write!(out(ctx, session), line)
+    Table.write(db, "test", [{session, %{d | fold: fold}}], nil)
+    start!(ctx)
+  end
+
+  defp out(ctx, session), do: Path.join([ctx.dir, "streams", session, "out", "u1.json"])
+
+  defp start!(ctx) do
+    {:ok, s} =
+      Stream.start_link(programs: programs(), holder: ctx.holder, home: ctx.dir, db: ctx.db)
+
+    s
+  end
+
+  # The stored row, as a `Stream` started next would have it.
+  defp fold(ctx, session) do
+    {:ok, db} = Table.open(ctx.db)
+    %{^session => %{fold: fold}} = Table.delegates(db, "test")
+    fold
+  end
+end

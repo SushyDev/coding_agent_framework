@@ -11,7 +11,8 @@ defmodule CodingAgentFramework.Stream do
   delegate is held. A write marks its row, spools the line, and starts the claim command
   `exec 3<spool && rm spool && exec cat <&3 >fifo`, only for a live delegate and under the
   write's deadline. Removing the spool is the claim: a line is never written twice, never cut by
-  the framework, and a restart claims again only what no claim took. `read/2` folds the whole
+  the framework, and a restart claims again only what no claim took. `take_back/4` takes a line
+  that no claim took out of the spool for good. `read/2` folds the whole
   lines of each log from its saved offset (`CodingAgentFramework.Stream.Fold`).
 
   A read that fails changes one thing: a compaction that ran reads unknown (F-884,
@@ -25,7 +26,7 @@ defmodule CodingAgentFramework.Stream do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Holder, Programs, Reader, Shell}
-  alias CodingAgentFramework.Stream.{Fold, Line, Table}
+  alias CodingAgentFramework.Stream.{Fold, Line, Spool, Table}
 
   @timeout 5_000
   # How long a background command's end waits for the init of the turn it begins (F-204).
@@ -39,14 +40,6 @@ defmodule CodingAgentFramework.Stream do
   [ -s "$log" ] || exit 0
   [ -z "$("$5" -c 1 "$log")" ] || printf '\n' >> "$log"
   """
-  @spool ~S"""
-  printf '%s' "$2" > "$1"
-  """
-  # Exit 9: no spool, so a claim took it before (this run's or an earlier one's).
-  @claim ~S"""
-  [ -e "$1" ] || exit 9
-  exec 3<"$1" && "$3" "$1" && exec "$4" <&3 >"$2"
-  """
   @tail ~S"""
   [ -f "$1" ] || { printf 'nofile'; exit 0; }
   printf 'file'
@@ -54,7 +47,7 @@ defmodule CodingAgentFramework.Stream do
   """
 
   @doc """
-  Starts a `Stream`. Options: `programs:` (naming sh, rm, cat, tail, mkdir and mkfifo),
+  Starts a `Stream`. Options: `programs:` (naming sh, rm, mv, cat, tail, mkdir and mkfifo),
   `holder:` (the `Holder` whose sockets hold the delegates), `home:` (the framework home on the
   host), `db:`, and optionally `notify:`, `read_mark:` (`Reader.mark/3`), `interval:` (ms between reads, as `read/2` reads;
   without it, reads happen only on `read/2`, and a `Delegates` given this `Stream` refuses to
@@ -150,6 +143,29 @@ defmodule CodingAgentFramework.Stream do
   def write(stream, session, line, opts \\ []) do
     deadline = Keyword.get(opts, :timeout, @timeout)
     call(stream, {:write, session, line, deadline}, timeout: 3 * deadline)
+  end
+
+  @doc """
+  Takes message `uuid` back, so that it can go in no more (`StreamLink.tla`, rule 5), also once
+  its process is gone. For an end that waits for nothing: the caller ends the process next, so
+  the turn the message was marked for still reads as running. Option `:timeout` bounds the
+  rename (default 5 s); a write under way is waited for first, within its own deadline.
+
+  Answers `{:ok, :back}` when no claim took the line and none ever will: the message reads
+  `undelivered`. Asked again, it answers the same, until the message is written again.
+  `{:refused, :claimed}` when a claim was first: the log and the transcript say what became of
+  the message. `{:refused, :no_message}` when it was never marked, `{:refused, :not_followed}`,
+  or `{:unknown, reason}` when it may or may not be back: ask again.
+
+  A loss of power may undo a claim's remove, so after one `{:ok, :back}` proves nothing of a
+  message marked before it (rule 4). The caller knows of it, not `Stream`.
+
+      Stream.take_back(stream, "6f1c…", "0b7e…")
+      #=> {:ok, :back}
+  """
+  def take_back(stream, session, uuid, opts \\ []) do
+    deadline = Keyword.get(opts, :timeout, @timeout)
+    call(stream, {:take_back, session, uuid, deadline}, timeout: 3 * deadline)
   end
 
   @doc "Interrupts the delegate's turn: `write(stream, session, :interrupt, opts)`."
@@ -253,7 +269,7 @@ defmodule CodingAgentFramework.Stream do
   def init(opts) do
     %Programs{host: host} = programs = Keyword.fetch!(opts, :programs)
 
-    with {:ok, paths} <- Programs.take(programs, [:sh, :rm, :cat, :tail, :mkdir, :mkfifo]),
+    with {:ok, paths} <- Programs.take(programs, [:sh, :rm, :mv, :cat, :tail, :mkdir, :mkfifo]),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       {:ok,
        %{
@@ -332,6 +348,14 @@ defmodule CodingAgentFramework.Stream do
       {:reply, with({:ok, _} <- reply, do: {:ok, %{uuid: elem(line_term, 1)}}), s}
     else
       other -> {:reply, other, s}
+    end
+  end
+
+  defp handle_request({:take_back, session, uuid, deadline}, _from, s) do
+    case s.delegates[session] do
+      nil -> {:reply, {:refused, :not_followed}, s}
+      %{fold: %{messages: %{^uuid => m}}} -> take_back(s, session, uuid, m.state, deadline)
+      _ -> {:reply, {:refused, :no_message}, s}
     end
   end
 
@@ -464,6 +488,23 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
+  # Its replay was read, so a claim took it. The rename comes before the row's write: a busy store
+  # or a death between them loses the answer alone, since the file says it again.
+  defp take_back(s, _session, _uuid, :delivered, _deadline), do: {:reply, {:refused, :claimed}, s}
+
+  defp take_back(s, session, uuid, _state, deadline) do
+    phase = get_in(s.delegates[session].fold.lines, [uuid, :phase])
+    {script, args} = Spool.take_back(s.p, out(s, session, uuid), phase)
+
+    case sh(s, script, args, deadline) do
+      {:ok, %{status: 0}} -> {:reply, {:ok, :back}, save(s, session, &Fold.taken_back(&1, uuid))}
+      {:ok, %{status: 9}} -> {:reply, {:refused, :claimed}, s}
+      other -> {:reply, failed(other), s}
+    end
+  end
+
+  defp out(s, session, id), do: Path.join([dir(s.home, session), "out", id <> ".json"])
+
   # Each line to claim again, with its session's one deadline, read before the first claim.
   defp reclaims(s) do
     for {session, d} <- s.delegates,
@@ -480,7 +521,7 @@ defmodule CodingAgentFramework.Stream do
   defp claim(s, session, id, ends) do
     d = s.delegates[session]
     %{line: line, phase: phase} = d.fold.lines[id]
-    out = Path.join([dir(s.home, session), "out", id <> ".json"])
+    out = out(s, session, id)
 
     with {:ok, s} <- spool(s, session, id, phase, out, line, ends),
          {:ok, s} <- run_claim(s, session, id, out, ends) do
@@ -491,7 +532,9 @@ defmodule CodingAgentFramework.Stream do
   defp spool(s, _session, _id, :spooled, _out, _line, _ends), do: {:ok, s}
 
   defp spool(s, session, id, :marked, out, line, ends) do
-    case sh(s, @spool, [out, line], left(ends)) do
+    {script, args} = Spool.write(s.p, out, line)
+
+    case sh(s, script, args, left(ends)) do
       {:ok, %{status: 0}} -> {:ok, save(s, session, &Fold.phase(&1, id, :spooled))}
       other -> {failed(other), s}
     end
@@ -502,10 +545,16 @@ defmodule CodingAgentFramework.Stream do
   defp run_claim(s, session, id, out, ends) do
     fifo = Path.join(dir(s.home, session), Fold.fifo(s.delegates[session].fold))
 
-    case sh(s, @claim, [out, fifo, s.p.rm, s.p.cat], left(ends)) do
+    {script, args} = Spool.claim(s.p, out, fifo)
+
+    case sh(s, script, args, left(ends)) do
       # CatWrites: the line is in the pipe, whole; or an earlier claim took it.
       {:ok, %{status: status}} when status in [0, 9] ->
         {:ok, save(s, session, &Fold.phase(&1, id, :claimed))}
+
+      # Taken back by a run that ended before it saved the row. Only a message ever is.
+      {:ok, %{status: 10}} ->
+        {{:refused, :taken_back}, save(s, session, &Fold.taken_back(&1, id))}
 
       other ->
         {failed(other), s}
