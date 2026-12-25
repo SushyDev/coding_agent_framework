@@ -1,27 +1,35 @@
 defmodule CodingAgentFramework.Link do
   @moduledoc """
   The instance's side of the link to one other host (`model/tla/Link.tla`;
-  `docs/build-notes/F-891.md`, B.3): it stores the orders to the host's node, and judges the
-  node's store at each hello. Rows do not cross yet.
-
+  `docs/build-notes/F-891.md`, B.3): it stores the orders to the host's node until each has its
+  outcome, and applies the node's facts, each once and in order.
   `CodingAgentFramework.Link.Side` says what a carrier is, the states and the events.
 
   Options: `host:`, its name; `path:`, the instance's store file; `commit:`, the app's build;
-  `notify:`; and `lost:`, `fun.(db, orders)`, which runs inside this process's transaction, on its
-  connection, when the node comes back with another store (rule 8). `orders` are those with no
-  outcome. Each is `unknown` now: the lost store may have carried it out.
+  `notify:`; and two functions that run inside this process's transaction, on its connection:
 
-  It answers `{:ok, orders, cues}`: the first orders of the new numbering, and what to announce
-  once all of it is saved. `{:refused, reason}`, a raise or any other answer undoes it all, and the
-  link is stuck there (`Link.Side`, "States").
+  - `apply:`, `fun.(db, fact)`, writes what a fact changes. The cursor over the facts moves in the
+    same commit (rule 4). `fact` is `%{n, agent, kind, fence, body, order}`, `order` the row of the
+    order it settles as it was before, or nil.
+  - `lost:`, `fun.(db, orders)`, is called when the node comes back with another store (rule 8).
+    `orders` are those with no outcome. Each is `unknown` now: the lost store may have carried it
+    out.
+
+  Both answer `{:ok, orders, cues}`: the orders that follow, for `lost:` the first ones of the new
+  numbering, and what to announce once all of it is saved. `{:refused, reason}` (a kind of fact
+  this build does not know, for one), a raise or any other answer undoes it all, and the link is
+  stuck there (`Link.Side`, "States").
 
   **What a callback may do.** `Link` names no other part's table: a callback calls the owning
-  part's functions, with `db`. The owner may be writing the same row on its own connection, so each
-  write compares in the statement itself (the row's status or fence in its `WHERE`), and never uses
-  a value read earlier in memory. An owner that keeps rows in memory reads them again on the cue.
-  A callback calls no other process, no file and no host: it holds the store's write lock.
+  part's functions, with `db`. None of them opens a transaction: this one is open, SQLite refuses
+  a second inside it, and the link is stuck with a `MatchError` of `Store`. Each write compares in
+  the statement itself (the row's status or fence in its `WHERE`), or with a value read inside this
+  same transaction, which holds the write lock. A value read before it is not safe: the owner may
+  have written the same row on its own connection. An owner that keeps rows in memory reads them
+  again on the cue. A callback calls no other process, no file and no host.
 
-      {:ok, link} = Link.start_link(host: "mac", path: path, commit: c, lost: lost)
+      {:ok, link} = Link.start_link(host: "mac", path: path, commit: c,
+        apply: apply, lost: lost)
       {:ok, [1]} = Link.write(link, [%{agent: "a", kind: "start", fence: 1, body: %{}}])
       :ok = Link.connect(link, carrier)
 
@@ -75,7 +83,7 @@ defmodule CodingAgentFramework.Link do
       first = [host: host, era: 1, written: 0, acked: 0, applied: 0]
       Store.insert(db, "link_nodes", first, "ON CONFLICT DO NOTHING")
       [node] = Store.select(db, "link_nodes", @node, "host = ?1", [host])
-      given = Map.new([:commit, :lost], &{&1, Keyword.fetch!(opts, &1)})
+      given = Map.new([:commit, :apply, :lost], &{&1, Keyword.fetch!(opts, &1)})
       {:ok, node |> Map.merge(given) |> Map.merge(%{db: db, host: host})}
     end
   end
@@ -171,6 +179,43 @@ defmodule CodingAgentFramework.Link do
     s = Map.merge(s, Map.new(changes))
     Store.upsert(s.db, "link_nodes", [host: s.host] ++ Enum.map(@node, &{&1, s[&1]}))
     s
+  end
+
+  @impl true
+  def take(s, n, %{
+        "agent" => a,
+        "kind" => k,
+        "fence" => f,
+        "about" => about,
+        "body" => %{} = body
+      })
+      when is_binary(a) and is_binary(k) and is_integer(f) and
+             (is_nil(about) or is_integer(about)) do
+    Side.atomic(s.db, fn ->
+      order = if about, do: settle(s, about, k, body)
+      fact = %{n: n, agent: a, kind: k, fence: f, body: body, order: order}
+      {orders, cues} = answer!(s.apply.(s.db, fact))
+      {_, s} = append(s, orders)
+      {keep(s, applied: n), cues}
+    end)
+  end
+
+  def take(_, _, _), do: {:refused, :bad_row}
+
+  defp settle(s, n, outcome, body) do
+    order = s |> orders("n = ?3", [n]) |> List.first()
+    args = [s.host, s.era, n, outcome, Store.text(body)]
+    Store.query(s.db, "UPDATE link_orders SET #{unsettled(4)} AND n = ?3", args)
+    order
+  end
+
+  @impl true
+  def said(s, n), do: keep(s, acked: n)
+
+  @impl true
+  def rows(s, n, limit) do
+    for o <- orders(s, "n > ?3 ORDER BY n LIMIT ?4", [n, limit]),
+        do: {o.n, Map.take(o, [:agent, :kind, :fence, :body])}
   end
 
   defp orders(s, where, args) do

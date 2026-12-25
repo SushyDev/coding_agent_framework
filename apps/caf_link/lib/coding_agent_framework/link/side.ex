@@ -1,9 +1,9 @@
 defmodule CodingAgentFramework.Link.Side do
   @moduledoc """
   The process of one side of a link: `CodingAgentFramework.Link` in the instance and
-  `CodingAgentFramework.Link.Node` on the other host, which own the tables. It stores the
-  side's own numbered rows, and reads the other side's hello (`model/tla/Link.tla`, rule 8).
-  Sending the rows is still to come.
+  `CodingAgentFramework.Link.Node` on the other host, which own the tables. It sends the side's
+  own numbered rows until the other side says it stored them, and takes the other side's rows by
+  the next number only (`model/tla/Link.tla`, rules 1, 2 and 4).
 
   **The carrier** is a process that brings lines to the other side in order, or dies. It gets
   `{:link_out, side, line}` and sends `{:link_in, carrier, line}`. Its exit is a cut, and so is a
@@ -18,14 +18,21 @@ defmodule CodingAgentFramework.Link.Side do
   - `{:ahead, numbers}`: it holds more than this store can explain, as after this store was put
     back from a copy. `numbers` are both sides'. The node reads only `:ahead`.
   - `{:behind, numbers}`: it holds less than it said it stored.
-  - `{:stuck, :lost, reason}`: the `lost:` callback failed. What it wrote is undone, and the next
-    `connect` tries it again. The node reads only `:stuck`.
+  - `{:stuck, n, reason}`: the other side's row `n` could not be taken. What the callback wrote is
+    undone, the cursor stays, and no later row is taken. This side's own rows still go out, so an
+    end reaches its host. The next `connect` tries row `n` again. `n` is `:lost` when it was the
+    `lost:` callback, and then nothing goes out either.
 
-  **Events**, by `notify:`, each after its commit: `{:state, state}`, `{:cue, cue}` (one that a
-  callback answered) and `{:cut, reason}`.
+  **Events**, by `notify:`, each after its commit: `{:state, state}`, `{:took, n}` (the other
+  side's row `n` is stored or applied here), `{:cue, cue}` (one that a callback answered),
+  `{:said, n}` (the other side has ours up to `n`) and `{:cut, reason}`.
 
-  A store that stays busy cuts the link with `:store_busy`, and nothing is lost.
-  `write` answers it as a refusal.
+  A store that stays busy cuts the link with `:store_busy`, and nothing is lost: the rows are
+  sent again after the next hello. `write` answers it as a refusal.
+
+  **Bounds**: a line is at most `Wire.longest/0`, at most 32 rows are out before the other side
+  said it has them, and each row is taken in a transaction of its own. So a long backlog holds the
+  store's write lock for one row at a time.
   """
 
   use GenServer
@@ -35,14 +42,21 @@ defmodule CodingAgentFramework.Link.Side do
   alias CodingAgentFramework.Link.Wire
   alias CodingAgentFramework.Store
 
+  # Rows sent and not yet said to be stored. It bounds what a slow carrier holds in memory.
+  @window 32
   @call 5_000
 
   @type state ::
           (:down | :greeting | :up | :ahead | :behind | :stuck)
           | {:old, integer, String.t()}
           | {:ahead | :behind, map}
-          | {:stuck, :lost, term}
+          | {:stuck, pos_integer | :lost, term}
   @type cursors :: %{written: integer, said: integer, taken: integer}
+
+  # A side that is stuck at a row of the other side still sends its own.
+  defguardp carries(state)
+            when state == :up or
+                   (is_tuple(state) and elem(state, 0) == :stuck and is_integer(elem(state, 1)))
 
   @doc "Opens the side's tables."
   @callback open(keyword) :: {:ok, map} | {:refused, term}
@@ -55,6 +69,12 @@ defmodule CodingAgentFramework.Link.Side do
   @doc "Stores new rows of this side, those `fun` answers, with what `fun` writes itself."
   @callback store(side :: map, (Store.db() -> [map])) ::
               {:ok, {[pos_integer], map}} | {:refused, term}
+  @doc "Stores the other side's next row, with all it changes, in one transaction."
+  @callback take(side :: map, pos_integer, map) :: {:ok, {map, cues :: list}} | {:refused, term}
+  @doc "The other side has this side's rows up to a number."
+  @callback said(side :: map, pos_integer) :: map
+  @doc "This side's rows past a number, oldest first."
+  @callback rows(side :: map, non_neg_integer, pos_integer) :: [{pos_integer, map}]
   @doc "When the oldest of its rows past a number was written, in ms, or nil."
   @callback since(side :: map, non_neg_integer) :: integer | nil
   @doc "How far each numbering is."
@@ -109,7 +129,7 @@ defmodule CodingAgentFramework.Link.Side do
     end
   end
 
-  defp down(s), do: Map.merge(s, %{state: :down, carrier: nil, mon: nil, commit: nil})
+  defp down(s), do: Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
 
   @impl true
   def handle_call({:connect, carrier}, _from, s) do
@@ -121,7 +141,7 @@ defmodule CodingAgentFramework.Link.Side do
 
   def handle_call({:write, fun}, _from, s) do
     case s.role.store(s.side, fun) do
-      {:ok, {numbers, side}} -> {:reply, {:ok, numbers}, %{s | side: side}}
+      {:ok, {numbers, side}} -> {:reply, {:ok, numbers}, %{s | side: side}, {:continue, :send}}
       no -> {:reply, no, s}
     end
   rescue
@@ -138,10 +158,20 @@ defmodule CodingAgentFramework.Link.Side do
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
+  def handle_call({:read, fun}, _from, s) do
+    {:reply, {:ok, fun.(s.side)}, s}
+  rescue
+    Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
+  end
+
+  # A step of its own: a busy read here must not lose the cursors that a step before it saved.
+  @impl true
+  def handle_continue(:send, s), do: {:noreply, or_cut(s, &pump/1)}
+
   @impl true
   def handle_info({:link_in, carrier, line}, %{carrier: carrier} = s) when carrier != nil do
     case Wire.decode(line) do
-      {:ok, message} -> {:noreply, or_cut(s, &read(&1, message))}
+      {:ok, message} -> {:noreply, or_cut(s, &read(&1, message)), {:continue, :send}}
       {:refused, reason} -> {:noreply, cut(s, reason)}
     end
   end
@@ -163,7 +193,7 @@ defmodule CodingAgentFramework.Link.Side do
         cut(s, reason)
 
       {state, side, cues} ->
-        s = %{s | state: state, side: side, commit: commit}
+        s = %{s | state: state, side: side, commit: commit, sent: s.role.cursors(side).said}
         unless s.role.first?(), do: say(s, {:hello, s.role.hello(side, state)})
         s.notify.({:state, state})
         cue(s, cues)
@@ -171,10 +201,51 @@ defmodule CodingAgentFramework.Link.Side do
     end
   end
 
-  # No row is taken before both sides send them.
+  defp read(%{state: :up} = s, {:row, n, row}) do
+    case s.role.cursors(s.side).taken do
+      # Link.tla's TakeOrder and ApplyFact: the next number only, and one held is said again.
+      taken when n == taken + 1 -> took(s, n, s.role.take(s.side, n, row))
+      taken when n <= taken -> say(s, {:got, taken})
+      _ -> s
+    end
+  end
+
+  defp read(%{state: state} = s, {:got, n}) when carries(state) do
+    if n > s.role.cursors(s.side).said and n <= s.sent do
+      s = %{s | side: s.role.said(s.side, n)}
+      s.notify.({:said, n})
+      s
+    else
+      s
+    end
+  end
+
+  # Without two hellos that agree the link carries nothing, and a stuck side takes nothing.
   defp read(s, _), do: s
 
+  defp took(s, n, {:refused, reason}) do
+    s = %{s | state: {:stuck, n, reason}}
+    s.notify.({:state, s.state})
+    s
+  end
+
+  # The word goes out after the commit (rule 2): `take` has written before it answers.
+  defp took(s, n, {:ok, {side, cues}}) do
+    s = say(%{s | side: side}, {:got, n})
+    s.notify.({:took, n})
+    cue(s, cues)
+    s
+  end
+
   defp cue(s, cues), do: Enum.each(cues, &s.notify.({:cue, &1}))
+
+  defp pump(%{state: state} = s) when carries(state) do
+    room = @window - (s.sent - s.role.cursors(s.side).said)
+    rows = if room > 0, do: s.role.rows(s.side, s.sent, room), else: []
+    Enum.reduce(rows, s, fn {n, row}, s -> %{say(s, {:row, n, row}) | sent: n} end)
+  end
+
+  defp pump(s), do: s
 
   defp say(s, message) do
     send(s.carrier, {:link_out, self(), Wire.encode(message)})
