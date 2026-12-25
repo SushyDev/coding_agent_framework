@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.TurnCostsTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{InjectedTurns, Reader, Store, TestHost, TurnCosts}
+  alias CodingAgentFramework.{InjectedTurns, Reader, Store, TestHost, TestPlan, TurnCosts}
   alias CodingAgentFramework.TurnCosts.Fold
 
   doctest CodingAgentFramework.TurnCosts
@@ -379,6 +379,40 @@ defmodule CodingAgentFramework.TurnCostsTest do
       line = %{id: "m1", at: 1, model: nil, usage: nil, calls: [], cause: "tu-9"}
       {%{rows: [r]}, _} = Fold.take(Fold.message(costs, "ag1", line))
       assert {r.subagent, r.cause_kind, r.cause_id, r.chain} == {"ag1", "subagent", "tu-9", "su1"}
+    end
+  end
+
+  # F-900: a day's costs walked every turn the store holds.
+  test "a read from a time takes the index on it, and counts what the walk counted", ctx do
+    agent(ctx.db, "app-main", nil, "app", "s1")
+    times = [nil, -5, 0, 1, 50, 100, 101, nil, 200]
+    write(ctx.db, "s1", for({at, n} <- Enum.with_index(times), do: row("m#{n}", at)))
+
+    ids = fn query ->
+      {:ok, %{rows: rows, totals: totals}} = TurnCosts.read(ctx.path, query)
+      assert totals.turns == length(rows)
+      rows |> Enum.map(& &1.message_id) |> Enum.sort()
+    end
+
+    # A turn with no time counts as at 0.
+    for from <- [nil, -9, 0, 1, 100, 101, 201], until <- [nil, 0, 1, 101, 300] do
+      expected =
+        for {at, n} <- Enum.with_index(times),
+            (at || 0) >= (from || -100) and (at || 0) < (until || 1_000),
+            do: "m#{n}"
+
+      assert ids.(from: from, until: until) == expected, inspect({from, until})
+    end
+
+    for query <- [[from: 100], [from: 100, until: 200, group_by: [:model]]] do
+      plans = TestPlan.plans(Store, ctx.db, fn -> TurnCosts.read(ctx.path, query) end)
+      plans = Enum.filter(plans, &(&1 =~ ~r/(SCAN|SEARCH) t /))
+      assert length(plans) >= 2
+
+      for plan <- plans do
+        assert plan =~ "SEARCH t USING INDEX turn_costs_at (at>?)"
+        refute plan =~ "SCAN t\n"
+      end
     end
   end
 

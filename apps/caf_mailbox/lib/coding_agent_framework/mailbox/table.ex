@@ -106,13 +106,19 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "replaced_by INTEGER"
   ]
   # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
-  # Without these, each such read scans every row the store keeps.
+  # Without these, each such read scans every row the store keeps. F-900: nor does a read of the
+  # asks, a delegate's brief, the rows not delivered or the rows from one agent to another.
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
   CREATE UNIQUE INDEX IF NOT EXISTS messages_uuid ON messages (uuid);
   CREATE INDEX IF NOT EXISTS messages_open ON messages (status)
     WHERE status IN ('queued', 'sending', 'unknown');
   CREATE INDEX IF NOT EXISTS messages_ride ON messages (at) WHERE via = 'ride';
+  CREATE INDEX IF NOT EXISTS messages_undelivered ON messages (status)
+    WHERE status = 'undelivered';
+  CREATE INDEX IF NOT EXISTS messages_ask ON messages (kind) WHERE kind = 'ask';
+  CREATE INDEX IF NOT EXISTS messages_brief ON messages (to_agent) WHERE kind = 'brief';
+  CREATE INDEX IF NOT EXISTS messages_pair ON messages (from_agent, to_agent, created_at);
   """
 
   @type db :: Store.db()
@@ -280,9 +286,12 @@ defmodule CodingAgentFramework.Mailbox.Table do
   Read-only; `open_rows/1` stays what the `Mailbox` acts on.
   """
   @spec not_delivered_rows(db) :: [map]
+  # Each side of the OR is one partial index's condition, word for word, as in `open_rows/1`.
   def not_delivered_rows(db) do
+    where = "status IN ('queued', 'sending', 'unknown') OR status = 'undelivered' ORDER BY id"
+
     db
-    |> select("status IN ('queued', 'sending', 'unknown', 'undelivered') ORDER BY id", [])
+    |> select(where, [])
     |> Enum.reject(&(&1.status == "undelivered" and attempt_reason(&1.attempt) == "replaced"))
   end
 
@@ -355,7 +364,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc "The latest brief to `to`, or nil: its sender is `to`'s parent."
   @spec brief(db, String.t()) :: map | nil
   def brief(db, to),
-    do: List.last(select(db, "kind = 'brief' AND to_agent = ?1 ORDER BY id", [to]))
+    do: List.first(select(db, "kind = 'brief' AND to_agent = ?1 ORDER BY id DESC LIMIT 1", [to]))
 
   @doc "The answer (a reply or a notice) to the row stored under `uuid`, or nil."
   @spec answer(db, String.t()) :: map | nil

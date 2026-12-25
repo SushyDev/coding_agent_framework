@@ -649,7 +649,7 @@ defmodule CodingAgentFramework.Acts do
     reply =
       case Keyword.keys(filter) -- [:since | Table.columns()] do
         [] ->
-          {where, args} = where(filter)
+          {where, args} = Table.where(filter)
           rows = Table.select(s.db, where, args)
           {:ok, if(faults, do: Enum.filter(rows, &fault?/1), else: rows)}
 
@@ -764,29 +764,6 @@ defmodule CodingAgentFramework.Acts do
   end
 
   defp fetch(db, id), do: List.first(Table.select(db, "id = ?1", [id]))
-
-  defp where(filter) do
-    {clauses, args} =
-      Enum.reduce(filter, {[], []}, fn
-        {:since, at}, {clauses, args} ->
-          n = length(args) + 1
-
-          times =
-            Enum.map_join(~w(claimed_at acted_at ended_at cleared_at), " OR ", &"#{&1} >= ?#{n}")
-
-          {clauses ++ ["(#{times})"], args ++ [at]}
-
-        {k, nil}, {clauses, args} ->
-          {clauses ++ ["#{k} IS NULL"], args}
-
-        {k, v}, {clauses, args} ->
-          values = List.wrap(v)
-          marks = Store.marks(length(values), length(args) + 1)
-          {clauses ++ ["#{k} IN (#{marks})"], args ++ values}
-      end)
-
-    {if(clauses == [], do: "1 = 1", else: Enum.join(clauses, " AND ")), args}
-  end
 
   defp cue(s, ids), do: s.notify.(%{topic: s.topic, ids: ids})
 

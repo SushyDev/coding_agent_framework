@@ -419,7 +419,7 @@ defmodule CodingAgentFramework.TurnCosts do
         agents(q),
         tool(q),
         subagent(q[:subagent]),
-        bound("coalesce(t.at, 0) >= ?", q[:from]),
+        from(q[:from]),
         bound("coalesce(t.at, 0) < ?", q[:until])
       ]
       |> Enum.reject(&is_nil/1)
@@ -447,6 +447,11 @@ defmodule CodingAgentFramework.TurnCosts do
   end
 
   defp eq(q, key), do: if(q[key], do: {"t.#{key} = ?", [q[key]]})
+
+  # A turn with no time counts as at 0, so a `from:` above 0 leaves it out either way, and the
+  # bare column is what the index on `at` serves: a day's read then walks that day alone.
+  defp from(ms) when is_integer(ms) and ms > 0, do: {"t.at >= ?", [ms]}
+  defp from(ms), do: bound("coalesce(t.at, 0) >= ?", ms)
 
   defp bound(_sql, nil), do: nil
   defp bound(sql, ms), do: {sql, [ms]}

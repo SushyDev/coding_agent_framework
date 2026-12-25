@@ -170,6 +170,9 @@ defmodule CodingAgentFramework.Sessions.Table do
   CREATE INDEX IF NOT EXISTS agent_ends_name ON agent_ends (host, name);
   """
   @schema @schema <> Clock.schema()
+  # F-900: what a feed's wake asks, the host's rows past a version. Made after `@added`, since an
+  # earlier build's table has no `version` before it.
+  @version_index "CREATE INDEX IF NOT EXISTS agents_version ON agents (host, version);"
 
   # The columns a later build added to `agents`, so added if missing: the release a session
   # runs (R8), a move's phase on the row (F-133), the model (F-136), and a startup dialog and
@@ -294,7 +297,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       :ok = Clock.ensure(db)
     end
 
-    Store.open(path, @schema, added: @added, finish: finish)
+    Store.open(path, @schema, added: @added, then: @version_index, finish: finish)
   end
 
   # A done row an earlier build wrote has no end time; its last write is the best one it kept.
@@ -310,7 +313,7 @@ defmodule CodingAgentFramework.Sessions.Table do
 
   @doc "Opens the file at `path` to read: the table is made if absent, and nothing is taken."
   @spec open_read(String.t()) :: {:ok, db} | {:refused, term}
-  def open_read(path), do: Store.open(path, @schema, added: @added)
+  def open_read(path), do: Store.open(path, @schema, added: @added, then: @version_index)
 
   defp migrate(db) do
     if Store.query(db, "SELECT 1 FROM sqlite_master WHERE name = 'held_sessions'", []) != [] do

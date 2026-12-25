@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Mailbox.Table
-  alias CodingAgentFramework.{Store, TestHost}
+  alias CodingAgentFramework.{Store, TestHost, TestPlan}
   alias Exqlite.Sqlite3
 
   doctest Table
@@ -129,24 +129,84 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
              "INDEX messages_ride"
   end
 
-  # The read runs in a task that this process traces: a process gets no trace of itself.
+  # F-900: each of these walked every message, with its text.
+  test "the asks, a brief, a carrier, a supersede and the rows not delivered walk no table" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "plans.db"))
+
+    for {read, index} <- [
+          {fn -> Table.open_asks(db) end, "messages_ask (kind=?)"},
+          {fn -> Table.brief(db, "d1") end, "messages_brief (to_agent=?)"},
+          {fn -> Table.carrier(db, "d1", "main", "done", 5) end,
+           "messages_pair (from_agent=? AND to_agent=? AND created_at>?)"},
+          {fn -> Table.supersede(db, "d1", "main", "h", 9) end,
+           "messages_pair (from_agent=? AND to_agent=?)"},
+          {fn -> Table.not_delivered_rows(db) end, "messages_undelivered (status=?)"}
+        ] do
+      plan = plan(db, read)
+      assert plan =~ "INDEX #{index}"
+      refute plan =~ "SCAN"
+    end
+  end
+
+  test "the indexed reads answer what a walk of every row does, a row with no kind too" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "same.db"))
+    statuses = ~w(queued sending unknown undelivered delivered superseded ended kept)
+    kinds = ["msg", "reply", "brief", "ask", nil]
+
+    for {{kind, status}, n} <- Enum.with_index(for(s <- statuses, k <- kinds, do: {k, s})) do
+      [from, to] = if rem(n, 3) == 0, do: ["d2", "d1"], else: ["d1", "main"]
+
+      row = %{
+        reply(from, "u#{n}", nil)
+        | kind: kind || "msg",
+          to: to,
+          text: ~s(["q#{rem(n, 2)}"])
+      }
+
+      id = Table.store(db, row)
+      # An undelivered row whose report replaced it is left out of the rows not delivered.
+      attempt = if status == "undelivered" and rem(n, 2) == 1, do: ~s(["replaced","b"])
+
+      Store.query(
+        db,
+        "UPDATE messages SET kind = ?1, status = ?2, created_at = ?3, attempt = ?4 WHERE id = ?5",
+        [kind, status, n, attempt, id]
+      )
+    end
+
+    # Two asks are settled: one by an answer, one by a withdrawal.
+    [first, second | open] = for %{kind: "ask"} = m <- Table.rows(db), do: m
+    Table.store(db, %{reply("op", "a1", first.uuid) | kind: "answer"})
+    Table.store(db, %{reply("op", "a2", second.uuid) | kind: "withdrawn"})
+    all = Table.rows(db)
+
+    assert Enum.map(Table.open_asks(db), & &1.id) == Enum.map(open, & &1.id)
+
+    for to <- ["d1", "main", "none"] do
+      briefs = Enum.filter(all, &(&1.kind == "brief" and &1.to_agent == to))
+      assert Table.brief(db, to) == List.last(briefs)
+    end
+
+    waiting = ~w(queued sending unknown undelivered)
+    waits = Enum.filter(all, &(&1.status in waiting and &1.attempt != ~s(["replaced","b"])))
+    assert Table.not_delivered_rows(db) == waits
+    assert Enum.any?(waits, &(&1.status == "undelivered"))
+
+    for since <- [0, 17, 33, 99], text <- [~s(["q0"]), ~s( ["q1"]\n), "none"] do
+      found =
+        Enum.find(all, fn m ->
+          m.from_agent == "d1" and m.to_agent == "main" and m.created_at >= since and
+            m.kind in ["msg", "reply", nil] and m.status in ~w(queued sending delivered) and
+            m.text == String.trim(text)
+        end)
+
+      assert Table.carrier(db, "d1", "main", text, since) == (found && found.id)
+    end
+  end
+
   defp plan(db, read) do
-    reader = Task.async(fn -> receive(do: (:read -> read.())) end)
-    pid = reader.pid
-    :erlang.trace_pattern({Store, :query, 3}, true, [:local])
-    :erlang.trace(pid, true, [:call])
-    send(pid, :read)
-    Task.await(reader)
-    :erlang.trace_pattern({Store, :query, 3}, false, [:local])
-
-    # Trace messages arrive on their own time: every one sent is in once this answer is.
-    ref = :erlang.trace_delivered(pid)
-    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
-    assert_received {:trace, ^pid, :call, {Store, :query, [_, sql, args]}}
-
-    db
-    |> Store.query("EXPLAIN QUERY PLAN " <> sql, args)
-    |> Enum.map_join("\n", &List.last/1)
+    assert [plan] = TestPlan.plans(Store, db, read)
+    plan
   end
 
   defp reply(from, uuid, key),

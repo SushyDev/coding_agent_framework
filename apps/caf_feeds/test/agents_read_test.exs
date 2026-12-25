@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Feeds.AgentsReadTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Delegates, Sessions, Store, TestHost}
+  alias CodingAgentFramework.{Delegates, Sessions, Store, TestHost, TestPlan}
   alias CodingAgentFramework.Feeds.Agents
 
   doctest Agents
@@ -64,6 +64,22 @@ defmodule CodingAgentFramework.Feeds.AgentsReadTest do
     assert %{version: 3, project: "web"} = entries[{:agent, "app-one"}]
     assert %{version: 3, project: "web"} = entries[{:delegate, id}]
     assert read(ctx, 3) == %{}
+  end
+
+  # F-900: a wake read every agent and delegate of the host to find the few that changed.
+  test "a wake finds the rows past a version by the index on it", ctx do
+    agent(ctx, "app-one", "app")
+    delegate(ctx, "app-one")
+
+    read = fn -> Agents.read_in(ctx.agents, "h", 1) end
+    plans = TestPlan.plans(Store, ctx.agents, read)
+    [agents] = Enum.filter(plans, &(&1 =~ "agents" and not (&1 =~ "delegates")))
+    [delegates] = Enum.filter(plans, &(&1 =~ "delegates"))
+
+    assert agents == "SEARCH agents USING INDEX agents_version (host=? AND version>?)"
+    assert delegates =~ "INDEX delegates_version (host=? AND version>?)"
+    assert delegates =~ "INDEX agents_version (host=? AND version>?)"
+    refute Enum.any?(plans, &(&1 =~ "SCAN agents" or &1 =~ "SCAN delegates"))
   end
 
   test "a delegate whose agent row is not written is in no scope but :all, until it comes", ctx do
