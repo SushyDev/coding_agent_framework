@@ -854,16 +854,17 @@ defmodule CodingAgentFramework.Holder.Process do
   # $1 ps, $2 the directory that stands for /proc; then the pids. The boot time and every pid's
   # stat line, one ps for all the pids, then the stat lines and the boot time again. The stat
   # reads around the ps show that it read the processes the ticks name, not ones that took their
-  # pids between; the boot times, that no clock step came while it ran.
+  # pids between; the boot times, that no clock step came while it ran. The ps is asked only for
+  # pids with a stat file: a pid it finds out of range would fail it for all the others.
   @from_ticks @stat_sh <>
                 ~S"""
                 p=$1 d=$2; shift 2
                 stats() { for q in "$@"; do printf '%s ' "$q"; caf_stat "$d" "$q"; echo; done; }
                 caf_boot "$d"; echo
                 stats "$@"
-                l=; for q in "$@"; do l="$l${l:+,}$q"; done
+                l=; for q in "$@"; do [ ! -e "$d/$q/stat" ] || l="$l${l:+,}$q"; done
                 echo ps
-                LC_ALL=C TZ=UTC "$p" -o pid=,lstart= -p "$l" 2>&1
+                [ -n "$l" ] && LC_ALL=C TZ=UTC "$p" -o pid=,lstart= -p "$l" 2>&1
                 echo "status $?"
                 stats "$@"
                 caf_boot "$d"

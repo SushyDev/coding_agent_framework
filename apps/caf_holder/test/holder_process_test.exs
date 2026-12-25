@@ -111,13 +111,14 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
     me = String.to_integer(me)
 
-    procs = [{me, "777"}, {me, "778"}, {999_999, "1"}]
+    # The last pid is past what any `ps` takes; asked for it, `ps` fails for the others too.
+    procs = [{me, "777"}, {me, "778"}, {99_999_999_999, "1"}]
     assert {nil, judged} = Holder.Process.from_ticks(host(), procs, opts)
 
     assert judged == %{
              {me, "777"} => {:live, Holder.Process.normal(out)},
              {me, "778"} => :replaced,
-             {999_999, "1"} => :gone
+             {99_999_999_999, "1"} => :gone
            }
 
     # The boot time is the one the directory's own `stat` names.
