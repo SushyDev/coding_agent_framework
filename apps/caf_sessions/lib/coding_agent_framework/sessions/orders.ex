@@ -1,0 +1,430 @@
+defmodule CodingAgentFramework.Sessions.Orders do
+  @moduledoc """
+  What a node does next for one agent, from the orders of the instance and what its own rows say.
+  Pure (F-891; `model/tla/StartLink.tla` and `StreamLink.tla`). `Sessions.Node` reads the rows,
+  makes the act, and writes the outcome.
+
+  `read/1` checks an order's body, `next/3` says the next step, and `answered/4` says what an
+  act's answer settles. An order has one outcome: `:done`, when the evidence says so; `:refused`,
+  when it surely did not happen and never will; `:unknown`, for neither.
+
+  An agent's orders go one at a time, in the order of their numbers. A message leaves the line
+  once a claim took its line (`:handed`), so an end behind it does not wait for its turn. An end
+  `now` passes the messages before it: each that did not go in is taken back or refused.
+
+  An act is marked in the node's store before it is made: `state` is `:begun`, `:handed` or
+  `:settled`, `boot` names the boot it began under, and `deadline` is wall-clock ms.
+
+  The view of the agent:
+
+  - `row`: its row in `agents`, or nil. `start_order` is the key (`key/2`) of the start that made
+    it, so a row of an earlier run settles no other start;
+  - `fold`: the fold of the row's session in `Stream`, or nil;
+  - `ran`: whether the record of a process is newer than the row;
+  - `boot` and `now`: this boot's id and the wall-clock time;
+  - `commit` and `era`: the node's build, and the count of the link's numberings.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", era: 1}
+      iex> Orders.next([%{n: 1, kind: "end", fence: 1, body: %{"how" => "now"}}], %{}, view)
+      {:settle, 1, :refused, :no_session}
+  """
+
+  alias CodingAgentFramework.Sessions.Table
+  alias CodingAgentFramework.Stream.Fold
+
+  @type order :: %{
+          :n => pos_integer,
+          :kind => String.t(),
+          :fence => integer,
+          :body => map,
+          optional(any) => any
+        }
+  @type act :: %{state: :begun | :handed | :settled, boot: String.t(), deadline: integer | nil}
+  @type view :: %{
+          row: map | nil,
+          fold: map | nil,
+          ran: boolean,
+          boot: String.t(),
+          now: integer,
+          commit: String.t(),
+          era: integer
+        }
+  @type outcome :: :done | :refused | :unknown
+  @type job ::
+          {:start, map}
+          | {:message, String.t(), String.t()}
+          | {:take_back, String.t()}
+          | {:end, :after_messages | :now}
+  @type step :: {:settle, pos_integer, outcome, term} | {:act, pos_integer, job} | :wait
+
+  # What the instance may set in an agent's environment, each with its shape. No secret and no
+  # path fits: a node has its own.
+  @variables %{"CAF_DB_PREFIX" => ~r/\A[a-z0-9_]{1,63}\z/}
+
+  @free Table.free()
+
+  @doc "The names of the launch variables an order to start may set."
+  @spec variables() :: [String.t()]
+  def variables, do: Map.keys(@variables)
+
+  @doc """
+  An order's body, checked: every field it must have, and none it does not know. So a field that
+  a newer instance adds is refused by name, and never passed over.
+
+      iex> CodingAgentFramework.Sessions.Orders.read(%{kind: "message", body: %{"uuid" => "u1"}})
+      {:refused, {:bad, "text"}}
+      iex> CodingAgentFramework.Sessions.Orders.read(%{kind: "end", body: %{"how" => "now"}})
+      {:ok, {:end, :now}}
+  """
+  @spec read(map) :: {:ok, job} | {:refused, {:bad, String.t()} | {:unknown_kind, String.t()}}
+  def read(%{kind: "start", body: body}) do
+    with :ok <- fields(body, start_fields()) do
+      %{"viewer" => [columns, rows], "first" => first} = body
+
+      {:ok,
+       {:start,
+        %{
+          commit: body["commit"],
+          account: body["account"],
+          project: body["project"],
+          branch: body["branch"],
+          model: body["model"],
+          effort: body["effort"],
+          parent: body["parent"],
+          meta: body["meta"],
+          resume: body["resume"],
+          permission_mode: body["permission_mode"],
+          viewer: {columns, rows},
+          variables: body["variables"] || %{},
+          first: %{uuid: first["uuid"], text: first["text"]}
+        }}}
+    end
+  end
+
+  def read(%{kind: "message", body: body}) do
+    with :ok <- fields(body, message_fields()),
+         do: {:ok, {:message, body["uuid"], body["text"]}}
+  end
+
+  def read(%{kind: "end", body: body}) do
+    with :ok <- fields(body, %{"how" => &(&1 in ["after_messages", "now"])}),
+         do: {:ok, {:end, if(body["how"] == "now", do: :now, else: :after_messages)}}
+  end
+
+  def read(%{kind: kind}), do: {:refused, {:unknown_kind, kind}}
+
+  defp start_fields do
+    text = &text?/1
+    maybe = &(&1 == nil or text?(&1))
+
+    %{
+      "commit" => text,
+      "account" => text,
+      "project" => text,
+      "branch" => text,
+      "model" => text,
+      "parent" => text,
+      "permission_mode" => text,
+      "effort" => maybe,
+      "resume" => maybe,
+      "meta" => &(&1 == nil or is_map(&1)),
+      "first" => &(is_map(&1) and fields(&1, message_fields()) == :ok),
+      "viewer" => &match?([c, r] when is_integer(c) and is_integer(r) and c > 0 and r > 0, &1),
+      "variables" => &(&1 == nil or variables?(&1))
+    }
+  end
+
+  defp message_fields, do: %{"uuid" => &text?/1, "text" => &is_binary/1}
+
+  defp fields(body, checks) do
+    bad = Enum.find(Enum.sort(checks), fn {name, ok?} -> not ok?.(body[name]) end)
+
+    case {bad, Map.keys(body) -- Map.keys(checks)} do
+      {nil, []} -> :ok
+      {nil, [name | _]} -> {:refused, {:bad, name}}
+      {{name, _}, _} -> {:refused, {:bad, name}}
+    end
+  end
+
+  defp text?(value), do: is_binary(value) and value != ""
+
+  defp variables?(%{} = given) do
+    Enum.all?(given, fn {name, value} ->
+      is_map_key(@variables, name) and is_binary(value) and value =~ @variables[name]
+    end)
+  end
+
+  defp variables?(_), do: false
+
+  @doc """
+  The key a start carries onto its row: the era, the order's number and its fence. The numbers
+  begin again in a new era, so the number alone could name two orders.
+
+      iex> CodingAgentFramework.Sessions.Orders.key(3, %{n: 17, fence: 2})
+      "3:17:2"
+  """
+  @spec key(integer, map) :: String.t()
+  def key(era, %{n: n, fence: fence}), do: "#{era}:#{n}:#{fence}"
+
+  @doc """
+  The fence of the run that a row holds, from its key: nil for a row that no order made.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> {Orders.fence(%{start_order: "3:17:2"}), Orders.fence(%{start_order: nil})}
+      {2, nil}
+  """
+  @spec fence(map | nil) :: integer | nil
+  def fence(%{start_order: key}) when is_binary(key),
+    do: key |> String.split(":") |> List.last() |> String.to_integer()
+
+  def fence(_), do: nil
+
+  @doc """
+  Whether the agent's process is over: no process of its row may live, and its log is read to the
+  end (`Over`). A row whose process never lived has nothing to read.
+  """
+  @spec over?(view) :: boolean
+  def over?(%{row: nil}), do: true
+
+  def over?(%{row: row, fold: fold}),
+    do: row.status in @free and (fold == nil or fold.gone or not fold.live_seen)
+
+  @doc """
+  The next step for one agent. `orders` are its orders in the order of their numbers, `acts` what
+  the node's store says of each by number. Call it again after each step, with the rows read
+  anew, and at each cue; not while an act of the agent runs.
+  """
+  @spec next([order], %{pos_integer => act}, view) :: step
+  def next(orders, acts, view) do
+    open = Enum.reject(orders, &(state(acts, &1) == :settled))
+    line(open, acts, view)
+  end
+
+  defp line([], _acts, _view), do: :wait
+
+  defp line([order | rest], acts, view) do
+    passed = Enum.any?(rest, &now?/1)
+
+    case {step(order, acts[order.n], passed, view), state(acts, order)} do
+      # Its line went in, so the orders behind it go on. An end `after_messages` waits for the
+      # outcome of each message before it.
+      {:wait, :handed} when order.kind == "message" ->
+        line(Enum.take_while(rest, &(&1.kind != "end" or now?(&1))), acts, view)
+
+      {:wait, _} ->
+        :wait
+
+      {{:act, job}, _} ->
+        {:act, order.n, job}
+
+      {{outcome, reason}, _} ->
+        {:settle, order.n, outcome, reason}
+    end
+  end
+
+  defp now?(order), do: order.kind == "end" and order.body["how"] == "now"
+  defp state(acts, order), do: get_in(acts, [order.n, :state])
+
+  defp step(order, act, passed, view) do
+    case read(order) do
+      {:ok, {:start, start}} -> start(start, key(view.era, order), act, view)
+      {:ok, {:message, uuid, _} = job} -> message(job, uuid, order, act, passed, view)
+      {:ok, {:end, _} = job} -> stop(job, view)
+      # Nothing of it was begun: the body is read before each mark.
+      {:refused, reason} -> {:refused, reason}
+    end
+  end
+
+  # A start. Only a row that names it says what became of it (`JudgedStart`). While none does, it
+  # is called, again after a restart too: `Sessions` refuses a key that its row has.
+  defp start(start, key, act, view) do
+    first = start.first.uuid
+
+    case view.row do
+      %{start_order: ^key} = row ->
+        started(row, first, act, view)
+
+      _ when act == nil and start.commit != view.commit ->
+        {:refused, {:commit, view.commit}}
+
+      # No call of it runs now, but a late one may still write its row.
+      _ ->
+        if act != nil and late?(act, view),
+          do: {:unknown, :deadline},
+          else: {:act, {:start, Map.put(start, :order, key)}}
+    end
+  end
+
+  defp started(%{status: "starting"}, _first, _act, _view), do: :wait
+
+  # It runs. Its first message shares its outcome, so it is done once that was replayed.
+  defp started(%{status: status}, first, act, view) when status in ["running", "stopping"] do
+    cond do
+      delivered?(view, first) -> {:done, nil}
+      late?(act, view) -> {:unknown, :no_replay}
+      true -> :wait
+    end
+  end
+
+  defp started(%{status: "refused"} = row, first, act, view) do
+    cond do
+      not over?(view) -> :wait
+      delivered?(view, first) -> {:unknown, row.reason}
+      # The record that a process ran may be what the loss of power took.
+      dark?(act, view) -> {:unknown, :power_lost}
+      act.state == :handed -> {:unknown, row.reason}
+      marked?(view, first) -> {:act, {:take_back, first}}
+      true -> {:refused, why(view)}
+    end
+  end
+
+  defp started(%{status: status} = row, first, _act, view) when status in @free do
+    cond do
+      not over?(view) -> :wait
+      delivered?(view, first) -> {:done, nil}
+      true -> {:unknown, row.reason}
+    end
+  end
+
+  defp started(row, _first, _act, _view), do: {:unknown, row.reason}
+
+  # A message (`Judged`). A run of another fence is not the one it is for.
+  defp message(job, uuid, order, act, passed, view) do
+    cond do
+      delivered?(view, uuid) -> {:done, nil}
+      act == nil and fence(view.row) != order.fence -> {:refused, :no_process}
+      over?(view) -> message_over(uuid, act, view)
+      view.fold == nil -> if passed, do: {:refused, :ended}, else: :wait
+      true -> message_lives(job, act, passed, view)
+    end
+  end
+
+  defp message_over(uuid, act, view) do
+    cond do
+      # Never marked, and a mark is a synced row.
+      act == nil or not marked?(view, uuid) -> {:refused, :no_process}
+      dark?(act, view) -> {:unknown, :power_lost}
+      act.state == :handed -> {:unknown, :no_replay}
+      true -> {:act, {:take_back, uuid}}
+    end
+  end
+
+  # The process lives. An end `now` behind it takes the line back, unless a claim has it. One
+  # that reads undelivered is of an earlier process, and goes in again under its own uuid.
+  defp message_lives({:message, uuid, _} = job, act, passed, view) do
+    writing = Fold.outcome(view.fold, uuid) == :writing
+
+    cond do
+      act != nil and act.state == :handed -> :wait
+      writing and passed -> {:act, {:take_back, uuid}}
+      writing -> :wait
+      passed -> {:refused, :ended}
+      true -> message_goes(Fold.check(view.fold, job), job)
+    end
+  end
+
+  defp message_goes(:ok, job), do: {:act, job}
+  # Only that other message, sent again, would let this one in (F-891-unit-4e4, new-1).
+  defp message_goes({:refused, {:undelivered, _} = reason}, _job), do: {:refused, reason}
+  defp message_goes({:refused, _}, _job), do: :wait
+
+  # An end (`JudgedEnd`). A row that is free has no process and a dead socket.
+  defp stop({:end, how} = job, view) do
+    case view.row do
+      nil ->
+        {:refused, :no_session}
+
+      %{status: status} when status in @free ->
+        {:done, nil}
+
+      %{status: status} = row when status in ["unknown", "orphan"] ->
+        {:unknown, row.reason}
+
+      # An earlier stop met its deadline with the process alive.
+      %{status: "stopping", reason: reason} when reason != nil ->
+        {:unknown, reason}
+
+      %{status: "stopping"} ->
+        :wait
+
+      _ when how == :now ->
+        {:act, job}
+
+      _ ->
+        if idle?(view), do: {:act, job}, else: :wait
+    end
+  end
+
+  defp idle?(%{fold: fold}), do: fold != nil and fold.idle and not fold.gone
+
+  defp delivered?(view, uuid),
+    do: marked?(view, uuid) and Fold.outcome(view.fold, uuid) not in [:writing, :undelivered]
+
+  defp marked?(%{fold: nil}, _uuid), do: false
+  defp marked?(%{fold: fold}, uuid), do: Fold.outcome(fold, uuid) != :none
+
+  defp dark?(act, view), do: act != nil and act.boot != view.boot
+  defp late?(act, view), do: view.now >= act.deadline
+
+  @doc """
+  What the answer of an act settles, with the rows read after it: an outcome, `:handed` for a
+  message whose line a claim took, `:look` when the rows say it now (`next/3`), or `:wait` when
+  only a later cue can: asked again at once, the same act would get the same answer.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> view = %{row: nil, fold: nil, ran: false, boot: "b", now: 0, commit: "c", era: 1}
+      iex> act = %{state: :begun, boot: "b", deadline: nil}
+      iex> Orders.answered({:take_back, "u1"}, {:ok, :back}, act, view)
+      {:refused, :no_process}
+      iex> Orders.answered({:message, "u1", "hi"}, {:ok, %{uuid: "u1"}}, act, view)
+      :handed
+  """
+  @spec answered(job, term, act, view) :: {outcome, term} | :handed | :look | :wait
+  # The row of the start says what became of it. A refusal that wrote no row is its own word.
+  def answered({:start, _}, {:refused, {:order_made, _}}, _act, _view), do: :look
+
+  def answered({:start, %{order: key}}, {:refused, reason}, _act, view) do
+    case view.row do
+      %{start_order: ^key} -> :look
+      _ -> {:refused, reason}
+    end
+  end
+
+  def answered({:start, _}, {:ok, _}, _act, _view), do: :look
+  def answered({:start, _}, {:unknown, _}, _act, _view), do: :wait
+
+  def answered({:message, _, _}, {:ok, _}, _act, _view), do: :handed
+
+  # Nothing was marked, and a later look may find the turn ended or the process gone.
+  def answered({:message, _, _}, {:refused, reason}, _act, _view)
+      when reason in [:turn_running, :message_waiting, :not_live, :gone, :ending, :duplicate_uuid],
+      do: :wait
+
+  def answered({:message, _, _}, {:refused, reason}, _act, _view), do: {:refused, reason}
+  def answered({:message, _, _}, {:unknown, _}, _act, _view), do: :wait
+
+  def answered({:take_back, _}, {:ok, :back}, act, view) do
+    cond do
+      dark?(act, view) -> {:unknown, :power_lost}
+      not over?(view) -> {:refused, :ended}
+      match?(%{status: "refused"}, view.row) -> {:refused, why(view)}
+      true -> {:refused, :no_process}
+    end
+  end
+
+  def answered({:take_back, _}, {:refused, :claimed}, _act, _view), do: :handed
+  def answered({:take_back, _}, _other, _act, _view), do: :wait
+
+  def answered({:end, _}, {:ok, :stopped}, _act, _view), do: {:done, nil}
+  def answered({:end, _}, {:unknown, reason}, _act, _view), do: {:unknown, reason}
+
+  def answered({:end, _}, {:refused, {:not_delegate, _} = reason}, _act, _view),
+    do: {:refused, reason}
+
+  def answered({:end, _}, {:refused, _}, _act, _view), do: :wait
+
+  # Why a start was refused. One whose process ran must say so: it may have changed the worktree.
+  defp why(%{ran: true, row: row}), do: {:ran, row.reason}
+  defp why(%{row: row}), do: row.reason
+end
