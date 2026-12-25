@@ -136,7 +136,8 @@ defmodule CodingAgentFramework.Shell do
   Starts `path` with `args` on `host` and answers at once, for a program that lives beside its
   caller (a job's forward connection, F-330), not one `run/4` waits on. The caller owns the
   port: its output comes to the caller as `{port, {:data, bytes}}` (stderr merged), and its end
-  as `{port, {:exit_status, status}}`. The caller ends it with `finish/3`, never by its pid.
+  as a message that `ended/2` reads. The caller ends it with `finish/3`, never by its pid. A caller
+  that writes to it traps exits. Else a program that ends with input left takes its caller along.
   Options: `:ssh`, words an ssh to the host takes before its destination, after the host's own
   (`-R` forwards, for example; refused `{:not_ssh, name}` on a local host); `:reaper`, as for
   `run/4`, which ends the group if the caller or the VM dies first.
@@ -171,6 +172,30 @@ defmodule CodingAgentFramework.Shell do
   rescue
     e in ErlangError -> {:refused, {:cannot_start, path, e.original}}
   end
+
+  @doc """
+  What `message` says of the end of a program `start/4` started, for the port's owner:
+
+  - `{:exited, status}`: it ended with this status.
+  - `{:exited, :input_left}`: it ended, or closed its input, with some of what was written to it
+    not read. The port says that a write failed, and never the status.
+  - `:no`: the message says nothing of its end.
+
+  The first end is the one that counts. To an owner that traps exits the port's own exit comes
+  after a status too, and reads as `{:exited, :input_left}`.
+
+      iex> started = %{port: port = hd(Port.list()), pgid: nil, host: nil, reaper: nil}
+      iex> CodingAgentFramework.Shell.ended(started, {port, {:exit_status, 3}})
+      {:exited, 3}
+      iex> CodingAgentFramework.Shell.ended(started, {:EXIT, port, :epipe})
+      {:exited, :input_left}
+      iex> CodingAgentFramework.Shell.ended(started, {port, {:data, "up"}})
+      :no
+  """
+  @spec ended(started, term) :: {:exited, non_neg_integer | :input_left} | :no
+  def ended(%{port: port}, {port, {:exit_status, status}}), do: {:exited, status}
+  def ended(%{port: port}, {:EXIT, port, _}), do: {:exited, :input_left}
+  def ended(_, _), do: :no
 
   @doc """
   Ends what `start/4` started. It waits up to `wait` ms for the program's own exit, and

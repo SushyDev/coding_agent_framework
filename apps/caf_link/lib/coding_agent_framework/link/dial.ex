@@ -18,8 +18,8 @@ defmodule CodingAgentFramework.Link.Dial do
   - `{:no_node, text}`: nobody listens on the socket, so the node does not run.
   - `:no_hello`: nothing agreed on a hello in time.
   - `{:ended, status, text}`: it ended after a hello, or in a way not named here. ssh ends with 255
-    when the connection broke, and with 0 when the node closed it. `status` is nil when ssh ended
-    with rows still on their way to it. After a hello `text` is empty, since what came last may be
+    when the connection broke, and with 0 when the node closed it. `status` is `:input_left` when
+    ssh ended with rows still on their way to it (`Shell.ended/2`). After a hello `text` is empty, since what came last may be
     half of a person's message.
   - what `Link` let it go for (`:replaced`, `:bad_line`, …), or `:no_link`.
   """
@@ -107,11 +107,6 @@ defmodule CodingAgentFramework.Link.Dial do
     end
   end
 
-  defp info({port, {:exit_status, status}}, %{ssh: %{port: port}} = s), do: ended(status, s)
-  # With rows still queued for its program, a port says that a write failed, and never the status.
-  # ssh closed its input, so it has ended or is about to.
-  defp info({:EXIT, port, _}, %{ssh: %{port: port}} = s), do: ended(nil, s)
-
   # The instance speaks only once it read a hello.
   defp info({:link_out, _, line}, s) do
     unless s.heard, do: send(s.carrier, {:hello, self()})
@@ -131,7 +126,16 @@ defmodule CodingAgentFramework.Link.Dial do
   defp info(:no_hello, %{heard: false} = s), do: {:stop, {:shutdown, :no_hello}, s}
   defp info(:no_hello, s), do: {:noreply, s}
   defp info({:DOWN, _, _, _, _}, s), do: {:stop, {:shutdown, :no_link}, s}
-  defp info({:EXIT, _, _}, s), do: {:noreply, s}
+  defp info({:EXIT, _, _} = message, s), do: maybe_ended(message, s)
+  defp info({_, {:exit_status, _}} = message, s), do: maybe_ended(message, s)
+
+  # ssh that left input unread has ended or is about to.
+  defp maybe_ended(message, s) do
+    case Shell.ended(s.ssh, message) do
+      {:exited, status} -> ended(status, s)
+      :no -> {:noreply, s}
+    end
+  end
 
   defp ended(status, %{ssh: %{pgid: pgid}} = s) do
     if s.reaper && pgid, do: Reaper.drop(s.reaper, pgid)

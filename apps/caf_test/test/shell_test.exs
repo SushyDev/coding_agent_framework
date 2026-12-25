@@ -72,6 +72,24 @@ defmodule CodingAgentFramework.ShellTest do
     assert {:refused, {:not_ssh, "test"}} = Shell.start(host(), sh, ["-c", "true"], ssh: ["-N"])
   end
 
+  # F-891, new-18: with input still queued, the port never tells the status.
+  test "a started program's end is told, also when it left input unread" do
+    Process.flag(:trap_exit, true)
+    script = ["-c", "read go; exit 3"]
+    {:ok, %{port: port} = started} = Shell.start(host(), program!(:sh), script, [])
+    Port.command(port, "go\n")
+    assert_receive {^port, {:exit_status, _}} = message, 5_000
+    assert {:exited, 3} = Shell.ended(started, message)
+
+    {:ok, %{port: port} = started} = Shell.start(host(), program!(:sh), script, [])
+    # More than a pipe holds, in one write, so the port still has some of it when `sh` ends.
+    Port.command(port, ["go\n", String.duplicate("x", 1_048_576)])
+    assert_receive {:EXIT, ^port, _} = message, 5_000
+    assert {:exited, :input_left} = Shell.ended(started, message)
+    refute_received {^port, {:exit_status, _}}
+    assert :no = Shell.ended(started, {:EXIT, self(), :normal})
+  end
+
   test "on this machine a program runs as given; over ssh every word is quoted, in a UTF-8 locale" do
     assert {:ok, {"/run/x", ["a;b"]}} = Shell.command(host(), "/run/x", ["a;b"])
     box = Host.ssh("box", "/run/bin/ssh", "agent@box", program!(:kill))
