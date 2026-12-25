@@ -112,8 +112,10 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Sessions, Store, Transcripts}
+  alias CodingAgentFramework.{Accounts, Acts, Mover, MoverSetup, Registry, Sessions, Store}
+  alias CodingAgentFramework.Handover.Facts
   alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Transcripts
 
   @new %{release: "2.1.330", model: "m-2"}
 
@@ -148,11 +150,13 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     {:ok, transcript} = Transcripts.path(ctx.dirs["work"], ctx.dir, sid)
     File.write!(transcript, ~s({"type":"user","message":{"content":"go"}}\n))
 
-    # The new process reports what the test sets; the old one, or none, nothing new.
-    MoverSetup.set_facts(ctx, fn row, opts ->
-      if row.pid != pid and is_integer(opts[:since]),
-        do: Agent.get(plans, & &1.facts),
-        else: {:old, %{}}
+    # The new process reports what the test sets, each read a new drawing; the old one nothing.
+    MoverSetup.set_facts(ctx, fn row ->
+      case Agent.get(plans, & &1.facts) do
+        _set when row.pid == pid -> {:not_read, :old_process}
+        {:current, facts} -> {:current, Map.put(facts, :drawn, "#{System.unique_integer()}")}
+        not_read -> not_read
+      end
     end)
 
     {:ok, mover_opts: opts, plans: plans, flags: flags, old: pid, sid: sid, before: row(ctx)}
@@ -619,6 +623,52 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert {:ok, _} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
   end
 
+  # LineDrawn, BaseRead, Report (JudgedOnOwnReport, F-899): the status file outlives the old
+  # process, so the first drawing the new one's row shows is the old one's, a read of the real
+  # `Registry` stamping it as found just now. It is the base, and the next one is the report.
+  test "a new process is judged by its own drawing, never by the old one's", ctx do
+    draw(ctx, "m-1", 90_000)
+    registry_facts(ctx)
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, :base} = based(ctx, act)
+
+    draw(ctx, "m-2", 700)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil))
+    assert pid != ctx.old and asked(ctx) == [@new]
+  end
+
+  # Report: the same drawing read again is no report, and one that differs only in its
+  # `total_duration_ms` is: an idle session's drawings differ in that alone.
+  test "an equal drawing is no report, and one later by its duration alone is", ctx do
+    draw(ctx, "m-2", 700)
+    registry_facts(ctx)
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, :base} = based(ctx, act)
+
+    draw(ctx, "m-2", 700)
+    read_again(ctx)
+    read_again(ctx)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+    assert %{move: "verifying"} = row(ctx)
+
+    draw(ctx, "m-2", 10_700)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+  end
+
+  # VerifyBoundPasses: a process that never draws leaves the old drawing there, which is none.
+  test "a new process that draws nothing goes back by the bound, with its reason", ctx do
+    draw(ctx, "m-1", 90_000)
+    registry_facts(ctx)
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, :base} = based(ctx, act)
+
+    Agent.update(ctx.clock, &(&1 + 120_001))
+    Mover.cue(mover(), %{topic: "registry:test"})
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert JSON.decode!(reason) == ["back", "{:verify, {:not_reported, 120000}}"]
+  end
+
   # RefreshDies: the new process ends by itself while it verifies, a failed start.
   test "a new process that dies while it verifies goes back", ctx do
     set_facts(ctx, {:not_read, :line})
@@ -841,6 +891,63 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   defp refresh(program \\ @new, opts \\ []),
     do: Mover.refresh(mover(), "handover", "main", program, opts)
+
+  # The session's status file as `Accounts.prepare/3`'s command writes it: the input's bytes,
+  # in the 2.1.322 shape (F-356), under the session's id.
+  defp draw(ctx, model, duration) do
+    input = %{
+      session_id: ctx.sid,
+      model: %{id: model, display_name: model},
+      cost: %{total_cost_usd: 0, total_duration_ms: duration}
+    }
+
+    dir = Path.join([ctx.dirs["work"], "framework", "status"])
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, ctx.sid <> ".json"), JSON.encode!(input))
+  end
+
+  # The `Mover`'s `facts:` as the surface makes it, over the real `Registry`'s rows; the
+  # stand-in's session file names no release, so the wanted one is added. Each read is told.
+  defp registry_facts(ctx) do
+    test = self()
+
+    MoverSetup.set_facts(ctx, fn row ->
+      {:ok, %{rows: files}} = Registry.rows(ctx.registry, row.account)
+      file = Sessions.Turn.file(row, files)
+      send(test, :facts_read)
+      Facts.reported(file && Map.put(file, :version, @new.release))
+    end)
+  end
+
+  # The `Registry` read again, and then a whole step of the `Mover` over what it found.
+  defp read_again(ctx) do
+    {:ok, _} = Registry.read(ctx.registry)
+    flush()
+    Mover.cue(mover(), %{topic: "registry:test"})
+    assert_receive :facts_read, scaled(20_000)
+  end
+
+  defp flush do
+    receive do
+      :facts_read -> flush()
+    after
+      0 -> :ok
+    end
+  end
+
+  # The new process's first drawing read, its digest on the row, or how the act ended instead.
+  defp based(ctx, act) do
+    await(
+      fn ->
+        case {Agents.move(row(ctx)), Acts.get(ctx.acts, act)} do
+          {%{program: %{"drawn" => _}}, _} -> {:ok, :base}
+          {_, {:ok, %{status: "settled"} = act}} -> {:ok, {act.outcome, act.reason}}
+          open -> {:open, open}
+        end
+      end,
+      scaled(20_000)
+    )
+  end
 
   defp flag(ctx, account), do: Agent.update(ctx.flags, &[account | &1])
 

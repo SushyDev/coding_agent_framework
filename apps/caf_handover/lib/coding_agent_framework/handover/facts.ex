@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Handover.Facts do
 
   The reading is the agent's `CodingAgentFramework.Registry` row as a plain map: `alive`,
   `version` (the release its session file names) and `line_model` (the model id its newest
-  status line drew), with `line_at` (when a read first found that drawing, in ms). The caller
+  status line drew), with `line_digest`, which tells one drawing from another. The caller
   adds `account`, the account the agent's own row names, and passes `nil` when that row is not
   running or has no Registry row.
 
@@ -15,14 +15,14 @@ defmodule CodingAgentFramework.Handover.Facts do
 
       iex> alias CodingAgentFramework.Handover.Facts
       iex> want = %{release: "2.1.322", model: "m-1"}
-      iex> row = %{alive: :live, version: "2.1.322", line_model: "m-1", line_at: 5, account: "w"}
+      iex> row = %{alive: :live, version: "2.1.322", line_model: "m-1", account: "w"}
       iex> Facts.read(row, want)
       {:current, %{release: "2.1.322", model: "m-1", account: "w"}}
       iex> Facts.read(row, Map.put(want, :account, "v"))
       {:old, %{release: "2.1.322", model: "m-1", account: "w"}}
       iex> Facts.read(%{row | version: "2.1.300"}, want)
       {:old, %{release: "2.1.300", model: "m-1", account: "w"}}
-      iex> Facts.read(%{alive: :live, version: "2.1.322", line_model: nil, line_at: nil}, want)
+      iex> Facts.read(%{alive: :live, version: "2.1.322", line_model: nil}, want)
       {:not_read, :model}
       iex> Facts.read(nil, want)
       :not_running
@@ -44,33 +44,18 @@ defmodule CodingAgentFramework.Handover.Facts do
   @doc """
   Judges a reading against `want`, the release, model and optional account the app declares
   for the agent.
-
-  With `since:` (ms), a status line drawn before that moment is not read: a resumed session
-  keeps its status file, so the drawing of the process before it would read as this one's.
-
-      iex> alias CodingAgentFramework.Handover.Facts
-      iex> row = %{alive: :live, version: "2.1.322", line_model: "m-1", line_at: 5}
-      iex> Facts.read(row, %{release: "2.1.322", model: "m-1"}, since: 9)
-      {:not_read, :model}
   """
-  @spec read(reading, want, keyword) :: t
-  def read(reading, want, opts \\ [])
+  @spec read(reading, want) :: t
+  def read(nil, %{release: _, model: _}), do: :not_running
 
-  def read(nil, %{release: _, model: _}, _opts), do: :not_running
+  def read(%{alive: alive}, %{release: _, model: _}) when alive != :live, do: :not_running
 
-  def read(%{alive: alive}, %{release: _, model: _}, _opts) when alive != :live, do: :not_running
-
-  def read(%{} = row, %{release: release, model: model} = want, opts) do
-    since = Keyword.get(opts, :since)
-
+  def read(%{} = row, %{release: release, model: model} = want) do
     cond do
       not text?(row[:version]) ->
         {:not_read, :release}
 
       not text?(row[:line_model]) ->
-        {:not_read, :model}
-
-      since != nil and not (is_integer(row[:line_at]) and row[:line_at] >= since) ->
         {:not_read, :model}
 
       Map.has_key?(want, :account) and not text?(row[:account]) ->
@@ -84,25 +69,25 @@ defmodule CodingAgentFramework.Handover.Facts do
   end
 
   @doc """
-  What a refresh verifies its new process by: the `Mover`'s `facts:` (F-788). A status line
-  drawn after `since` (ms) is `{:current, facts}`, whatever it names, since the `Mover` compares
-  it to its target itself. One drawn at exactly `since` counts as the process before it, as the
-  `Mover` reads an equal time, so it is not read; one drawn a moment later is.
+  What a refresh verifies its new process by: the `Mover`'s `facts:` (F-788). The release and
+  model are `{:current, facts}` whatever they name, since the `Mover` compares them to its target
+  itself, with `drawn`, the drawing's digest. A resumed session keeps its status file, so the
+  drawing may be the process's before it: only one whose digest differs from the first one read
+  is this process's own (F-899). The digest is of the input's whole bytes, and its
+  `cost.total_duration_ms` moves on with each draw, so no idle session draws the same twice.
 
       iex> alias CodingAgentFramework.Handover.Facts
-      iex> row = %{alive: :live, version: "2.1.330", line_model: "m-2", line_at: 9, account: "w"}
-      iex> Facts.reported(row, 9)
-      {:not_read, :model}
-      iex> Facts.reported(row, 8)
-      {:current, %{release: "2.1.330", model: "m-2", account: "w"}}
-      iex> Facts.reported(nil, 8)
+      iex> row = %{alive: :live, version: "2.1.330", line_model: "m-2", line_digest: "9f"}
+      iex> Facts.reported(row)
+      {:current, %{release: "2.1.330", model: "m-2", account: nil, drawn: "9f"}}
+      iex> Facts.reported(nil)
       :not_running
   """
-  @spec reported(reading, integer) :: :not_running | {:not_read, atom} | {:current, facts}
-  def reported(reading, since) when is_integer(since) do
+  @spec reported(reading) :: :not_running | {:not_read, atom} | {:current, map}
+  def reported(reading) do
     # Judged against no target, every reading read is old: here it is only what was reported.
-    case read(reading, %{release: "", model: ""}, since: since + 1) do
-      {:old, facts} -> {:current, facts}
+    case read(reading, %{release: "", model: ""}) do
+      {:old, facts} -> {:current, Map.put(facts, :drawn, reading[:line_digest])}
       other -> other
     end
   end

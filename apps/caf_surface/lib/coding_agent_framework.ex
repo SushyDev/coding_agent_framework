@@ -2549,7 +2549,7 @@ defmodule CodingAgentFramework do
            account_check: AccountCheck.function(c.account_check, pid),
            launch: &launch(c, w, pid, &1, &2),
            programs: &launchable(c, &1),
-           facts: &refresh_facts(w, pid, &1, &2),
+           facts: &refresh_facts(w, pid, &1),
            groups: drain_groups(w),
            commands: &commands(c.instance, &1),
            watch: pid.(:watch),
@@ -3106,11 +3106,11 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # The `Mover`'s `facts:` (F-788): what a refresh's new process reported after its launch,
+  # The `Mover`'s `facts:` (F-788): what a refresh's new process shows now,
   # read as the queue reads an agent.
-  defp refresh_facts(w, pid, row, since: since) do
+  defp refresh_facts(w, pid, row) do
     case handover_reading(w, pid, row.name) do
-      {:ok, reading} -> Handover.Facts.reported(reading, since)
+      {:ok, reading} -> Handover.Facts.reported(reading)
       {:unknown, why} -> {:not_read, why}
     end
   end
