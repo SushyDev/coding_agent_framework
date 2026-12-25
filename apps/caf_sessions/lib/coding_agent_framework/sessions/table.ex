@@ -578,6 +578,18 @@ defmodule CodingAgentFramework.Sessions.Table do
   end
 
   @doc """
+  The row of `name` on the first of `hosts` that has one, or nil: a name is unique on its host
+  alone. One read by `UNIQUE (host, name)` for each host asked (F-905).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "first.db")
+      iex> {:ok, db} = CodingAgentFramework.Sessions.Table.open(path)
+      iex> CodingAgentFramework.Sessions.Table.first(db, ["laptop", "server"], "alpha")
+      nil
+  """
+  @spec first(db, [String.t()], String.t()) :: row | nil
+  def first(db, hosts, name), do: Enum.find_value(hosts, &get(db, &1, name))
+
+  @doc """
   The host's rows whose status is `status`, or one of the list `status`, by the index on
   `(host, status)` (F-860c).
   """
