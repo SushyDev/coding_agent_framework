@@ -322,6 +322,13 @@ defmodule CodingAgentFramework.Config do
     function in its place, or a module without `merge_check/3`, is refused `{:refused, {:bad,
     :merge_check, {:not_merge_check, value}}}`; its options as `usable`'s are;
 
+  - `wait_kinds`: what an agent may wait for with `hold_wait` beside the framework's own `run`,
+    `job`, `pid`, `line` and `service` (F-888), as data by name, `%{"landing" => {module, opts}}`: the module
+    implements `CodingAgentFramework.Waits.Kind`. None by default. One out of shape is refused
+    `{:refused, {:bad, :wait_kinds, {name, why}}}`, `why` being `:name`, `:taken` (a kind of the
+    framework's), `{:not_wait_kind, value}`, `{:needs, module, names}` (no list of names, or
+    names of other kinds) or `{:raised, module, message}`; its options as `usable`'s are;
+
   - `heavy`: the app's heavy commands (F-171), each `%{match: regex_or_string, class: class}`
     as `CodingAgentFramework.Runs` takes them: an agent's `Bash` call whose command matches
     runs under the wrapper `<home>/bin/caf-run`, which takes a lease of that class (`heavy`,
@@ -691,6 +698,7 @@ defmodule CodingAgentFramework.Config do
     ToolHooks,
     Usable,
     Watch,
+    Waits,
     WidgetRules
   }
 
@@ -711,6 +719,7 @@ defmodule CodingAgentFramework.Config do
     :tool_hooks,
     :extensions,
     :merge_check,
+    :wait_kinds,
     :dialogs,
     :widget_rules,
     :repo_acts,
@@ -800,6 +809,7 @@ defmodule CodingAgentFramework.Config do
     usable: nil,
     account_check: nil,
     merge_check: nil,
+    wait_kinds: %{},
     heavy: [],
     extensions: [],
     dialogs: %{},
@@ -943,6 +953,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_merge_check(Map.get(fields, :merge_check))) != nil ->
         {:refused, {:bad, :merge_check, bad}}
+
+      (bad = bad_wait_kinds(Map.get(fields, :wait_kinds, %{}))) != nil ->
+        {:refused, {:bad, :wait_kinds, bad}}
 
       not permission_modes?(Map.get(fields, :permission_modes, %{})) ->
         {:refused, {:bad, :permission_modes}}
@@ -1582,6 +1595,33 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp bad_merge_check(other), do: {:not_merge_check, other}
+
+  # The first kind of wait out of shape, `{name, why}`, or nil (F-888).
+  defp bad_wait_kinds(%{} = kinds) when not is_struct(kinds) do
+    names = Waits.Kinds.names()
+
+    Enum.find_value(kinds, fn {name, entry} ->
+      why =
+        cond do
+          not (is_binary(name) and name != "") -> :name
+          name in names -> :taken
+          true -> bad_wait_kind(entry, names ++ Map.keys(kinds))
+        end
+
+      if why, do: {name, why}
+    end)
+  end
+
+  defp bad_wait_kinds(other), do: {:not_wait_kinds, other}
+
+  defp bad_wait_kind({module, opts}, names) when is_atom(module) do
+    case not_data(opts) do
+      nil -> Waits.Kind.problem(module, names)
+      bad -> bad_data(module, bad)
+    end
+  end
+
+  defp bad_wait_kind(other, _names), do: {:not_wait_kind, other}
 
   # The first repo out of shape, `{name, why}`, or nil (F-492).
   defp bad_repo_acts(repos) do

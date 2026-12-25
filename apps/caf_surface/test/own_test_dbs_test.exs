@@ -111,6 +111,8 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     hold = &MCP.call(parts.mcp, "app-main", "hold_wait", %{"on" => &1, "timeout" => 3_600_000})
     assert hold.(%{"run" => "run-none"}) == {:refused, {:no_run, "run-none"}}
     assert hold.(%{"job" => "job-none"}) == {:refused, {:no_job, "job-none"}}
+    service = %{"service" => "none", "until" => "exit"}
+    assert hold.(service) == {:refused, {:no_service, "none"}}
 
     # It ends once the port that holds its input closes.
     port = Port.open({:spawn_executable, program!(:sh)}, args: ["-c", "read x"])
@@ -150,7 +152,65 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
     assert CodingAgentFramework.waits("nope") == {:refused, :no_instance}
   end
 
-  test "only an agent that ended for good loses its waits; app kinds are refused by name", ctx do
+  defmodule AppStart do
+    @moduledoc false
+    # The app's start, as a file holds it.
+    @behaviour CodingAgentFramework.Waits.Kind
+
+    @impl true
+    def needs, do: ["since"]
+
+    @impl true
+    def take(%{"app-start" => "app", "since" => since}, opts) do
+      case says(since, opts) do
+        :open -> {:ok, since}
+        ended -> ended
+      end
+    end
+
+    @impl true
+    def read(marks, opts), do: Map.new(marks, fn {since, _} -> {since, says(since, opts)} end)
+
+    defp says(since, opts) do
+      case File.read!(opts[:file]) do
+        ^since -> :open
+        now -> {:ended, "The app runs since #{now}."}
+      end
+    end
+  end
+
+  # F-888: a kind of the app's own, from the config to the wake.
+  test "an agent waits for the app's next start, past the start it names", ctx do
+    file = Path.join(ctx.dir, "started")
+    File.write!(file, "s1")
+    kinds = %{"app-start" => {AppStart, file: file}}
+    {:ok, config} = Config.new(ctx.fields ++ [wait_kinds: kinds])
+    parts = start(config)
+    hold = &MCP.call(parts.mcp, "app-main", "hold_wait", %{"on" => &1, "timeout" => 3_600_000})
+    on = %{"app-start" => "app"}
+
+    assert hold.(%{"x" => 1}) == {:refused, {:no_kind, ~w(app-start job line pid run service)}}
+    assert hold.(%{"line" => "^ready"}) == {:refused, {:needs, ~w(file from)}}
+    # A read alone cannot tell the new start from the one that runs.
+    assert hold.(on) == {:refused, {:needs, ["since"]}}
+
+    assert {:ok, %{ended: %{text: "The app runs since s1."}}} =
+             hold.(Map.put(on, "since", "s0"))
+
+    assert {:ok, %{held: %{id: id}}} = hold.(Map.put(on, "since", "s1"))
+    File.write!(file, "s2")
+
+    told = fn ->
+      send(parts.waits, :look)
+      row = Waits.Table.row(ctx.sessions, config.workstation, id)
+      if row.told, do: {:ok, row}, else: {:not_ready, row}
+    end
+
+    assert {:ok, %{state: "ended", text: text}} = await(told, scaled(20_000))
+    assert text == "ended. The app runs since s2."
+  end
+
+  test "only an agent that ended for good loses its waits", ctx do
     parts = start(ctx.config)
     ended = :sys.get_state(parts.waits).ended
     row = Table.get(ctx.sessions, ctx.config.workstation, "app-main")
@@ -162,7 +222,6 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
 
     Table.update(ctx.sessions, row.id, status: "ended")
     assert ended.(["app-main", "no-row"]) == {:ok, ["app-main"]}
-    assert Config.new(ctx.fields ++ [wait_kinds: %{}]) == {:refused, {:bad, :wait_kinds}}
   end
 
   test "test_db_reset is offered and resets the caller's own databases; another project's " <>

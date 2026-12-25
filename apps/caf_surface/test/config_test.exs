@@ -355,6 +355,42 @@ defmodule CodingAgentFramework.ConfigTest do
       do: if(pr in opts[:approved], do: :ok, else: {:refused, :not_approved})
   end
 
+  defmodule Landing do
+    @behaviour CodingAgentFramework.Waits.Kind
+    @impl true
+    def needs, do: []
+    @impl true
+    def take(%{"landing" => stack}, _opts), do: {:ok, stack}
+    @impl true
+    def read(marks, _opts), do: Map.new(marks, fn {stack, _mark} -> {stack, :open} end)
+  end
+
+  defmodule BadNeeds do
+    def needs, do: ["since", "landing"]
+    def take(_on, _opts), do: {:ok, "x"}
+    def read(_marks, _opts), do: %{}
+  end
+
+  # F-888.
+  test "wait_kinds: modules by name with plain options; none by default; the rest refused" do
+    kinds = %{"landing" => {Landing, db: "/srv/app.db"}}
+    assert {:ok, %Config{wait_kinds: ^kinds}} = new(wait_kinds: kinds)
+    assert {:ok, %Config{wait_kinds: none}} = new([])
+    assert none == %{}
+    fun = fn _ -> :open end
+
+    for {bad, why} <- [
+          {%{landing: {Landing, []}}, {:landing, :name}},
+          {%{"pid" => {Landing, []}}, {"pid", :taken}},
+          {%{"x" => fun}, {"x", {:not_wait_kind, fun}}},
+          {%{"x" => {Enum, []}}, {"x", {:not_wait_kind, Enum}}},
+          {%{"x" => {Landing, db: fun}}, {"x", {:not_data, Landing}}},
+          {Map.put(kinds, "x", {BadNeeds, []}), {"x", {:needs, BadNeeds, ["landing"]}}},
+          {[Landing], {:not_wait_kinds, [Landing]}}
+        ],
+        do: assert(new(wait_kinds: bad) == {:refused, {:bad, :wait_kinds, why}})
+  end
+
   test "merge_check: a module's check with plain options; none by default; the rest refused" do
     assert {:ok, %Config{merge_check: {Reviewed, [approved: [7]]}}} =
              new(merge_check: {Reviewed, approved: [7]})

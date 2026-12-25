@@ -510,6 +510,8 @@ defmodule CodingAgentFramework.Services do
   The service's exit, its socket read dead, ends every wait with `{:ok, :exited}`; the log is
   read once more after that read. At the timeout: `{:unknown, :timeout}`, or `{:unknown,
   :dropped}` when the last read failed. A failed read is no answer: the next round reads again.
+  A pattern that reaches PCRE's match limit on a line ends the wait at once, `{:unknown,
+  {:pattern, reason}}`: whether that line matches is not known.
 
       Services.wait(services, "db", {:line, ~r/ready to accept/}, 30_000)
       #=> {:ok, {:line, "LOG: ready to accept connections", 412}}
@@ -526,6 +528,55 @@ defmodule CodingAgentFramework.Services do
       wait_round(Map.put(ctx, :nc, nc), from_start(until, row), deadline, :timeout)
     end
   end
+
+  @doc """
+  One look at what `wait/4` waits for, with no wait, for a caller that comes back later: a held
+  wait (F-888). `since` is nil at the first look, then what the last look's `{:open, since}`
+  gave. `timeout` (ms) bounds each of its reads.
+
+    * `{:ok, met}`: what `wait/4` answers once met.
+    * `{:ok, :exited}`: the start that `since` names has ended, also when another one runs now. The
+      log is read after that, so a line that is there comes first.
+    * `{:open, since}`: not yet. `since` holds the start's `pid`, `started` and `log_from`, and
+      `from`, the byte of the log that a line's next look begins at.
+    * `{:unknown, {:state, state}}`: at the first look, the service is on its way to a start.
+    * `{:unknown, {:pattern, reason}}`, as `wait/4`.
+
+      Services.look(services, "db", {:line, "ready"}, nil, 2_000)
+      #=> {:open, %{pid: 4242, started: "Sat Nov 14 09:00:00 2026", log_from: 0, from: 412}}
+  """
+  @spec look(GenServer.server(), String.t(), term, map | nil, pos_integer) ::
+          {:ok, term} | {:open, map} | {:refused, term} | {:unknown, term}
+  def look(services, name, until, since, timeout) do
+    with {:ok, until} <- until_ok(until),
+         {:ok, row} <- row_of(services, name),
+         :ok <- if(since == nil, do: started(row), else: :ok),
+         {:ok, ctx} <- context(services, row, timeout),
+         {:ok, nc} <- nc(ctx, until) do
+      now = Map.take(row, [:pid, :started, :log_from])
+      since = since || now
+      from = since[:from] || since.log_from || 0
+      until = with {:line, regex, :start} <- until, do: {:line, regex, from}
+      same? = {since.pid, since.started} == {now.pid, now.started}
+      state = Holder.state(%{ctx.holder | timeout: timeout}, ctx.name)
+
+      case {met(Map.put(ctx, :nc, nc), until, timeout), state} do
+        {{:ok, _} = met, _} -> met
+        {{:unknown, _} = unknown, _} -> unknown
+        {{:no, _}, _} when not same? -> {:ok, :exited}
+        {{:no, _}, {:ok, dead}} when dead in [:absent, :stale] -> {:ok, :exited}
+        {{:no, {:line, _, next}}, {:ok, _}} -> {:open, Map.put(since, :from, next)}
+        {{:no, _}, {:ok, _}} -> {:open, since}
+        _ -> {:unknown, :dropped}
+      end
+    end
+  end
+
+  # Its pid is not known yet, so nothing says which start is meant.
+  defp started(%{state: state}) when state in ~w(asked starting restarting),
+    do: {:unknown, {:state, state}}
+
+  defp started(_row), do: :ok
 
   defp from_start({:line, regex, :start}, row), do: {:line, regex, row.log_from || 0}
   defp from_start(until, _row), do: until
@@ -563,6 +614,10 @@ defmodule CodingAgentFramework.Services do
       {{:ok, _} = answer, _} ->
         answer
 
+      # The same line would stop every later round too.
+      {{:unknown, _} = answer, _} ->
+        answer
+
       {{:no, _}, {:ok, dead}} when dead in [:absent, :stale] ->
         {:ok, :exited}
 
@@ -586,7 +641,7 @@ defmodule CodingAgentFramework.Services do
   end
 
   # `{:ok, answer}`, `{:no, until}` with a line wait's offset moved past the lines read,
-  # `{:cut, until}` for a read its timeout cut, or `{:failed, until}`.
+  # `{:cut, until}` for a read its timeout cut, `{:failed, until}`, or `{:unknown, {:pattern, why}}`.
   defp met(_ctx, :exit, _timeout), do: {:no, :exit}
 
   defp met(ctx, {:port, port} = until, timeout) do
@@ -617,9 +672,12 @@ defmodule CodingAgentFramework.Services do
   defp line(regex, from, [line | rest]) do
     next = from + byte_size(line) + 1
 
-    if Regex.match?(regex, line),
-      do: {:ok, {:line, line, next}},
-      else: line(regex, next, rest)
+    # `Regex.match?/2` raises for a pattern that reaches PCRE's match limit on a line.
+    case :re.run(line, regex.re_pattern, [:report_errors, capture: :none]) do
+      :match -> {:ok, {:line, line, next}}
+      :nomatch -> line(regex, next, rest)
+      {:error, why} -> {:unknown, {:pattern, why}}
+    end
   end
 
   @doc """

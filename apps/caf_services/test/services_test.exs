@@ -504,6 +504,53 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:ok, _} = Services.stop(c.services, "web-a", "repl")
   end
 
+  # F-888: a held wait looks, and comes back.
+  test "Look: each look goes on from the last, and ends with the start it began with", c do
+    look = &Services.look(c.services, "repl", &1, &2, scaled(5_000))
+    assert look.(:exit, nil) == {:refused, {:no_service, "repl"}}
+    assert {:ok, %{pid: pid}} = start(c, "web-a", "repl", "box", script: "echo")
+    # The service has written its first line.
+    assert {:ok, {:line, "up", 3}} = Services.wait(c.services, "repl", {:line, "^up$"}, 5_000)
+    assert {:ok, {:line, "up", 3}} = look.({:line, "^up$"}, nil)
+
+    assert {:open, %{pid: ^pid, log_from: 0, from: 3} = since} = look.({:line, "two"}, nil)
+    assert {:open, exit} = look.(:exit, nil)
+    assert {:open, ^exit} = look.(:exit, exit)
+    assert look.({:line, "("}, nil) == {:refused, {:bad_pattern, "("}}
+
+    File.write!(Path.join(c.dir, "down"), "")
+    assert {:unknown, _} = look.({:line, "two"}, since)
+    File.rm!(Path.join(c.dir, "down"))
+
+    assert {:ok, :sent} = Services.send(c.services, "web-a", "repl", "two\n")
+    met = fn -> with {:open, _} = open <- look.({:line, "two"}, since), do: {:not_yet, open} end
+    assert {:ok, {:line, "got two", _}} = await(met)
+
+    # Another start runs, so the one waited on has ended.
+    assert {:ok, %{state: "running"}} = Services.restart(c.services, "web-a", "repl")
+    assert look.(:exit, exit) == {:ok, :exited}
+    assert look.({:line, "never"}, since) == {:ok, :exited}
+    assert {:open, _} = look.(:exit, nil)
+    assert {:ok, _} = Services.stop(c.services, "web-a", "repl")
+    assert look.(:exit, nil) == {:ok, :exited}
+  end
+
+  test "Wait, Look: a pattern that reaches the match limit has no answer, and does not raise",
+       c do
+    assert {:ok, _} = start(c, "web-a", "repl", "box", script: "echo")
+    long = String.duplicate("a", 200) <> "b"
+    assert {:ok, :sent} = Services.send(c.services, "web-a", "repl", long <> "\n")
+    slow = {:line, "^got (a|aa)+$"}
+    unknown = {:unknown, {:pattern, :match_limit}}
+    assert Services.wait(c.services, "repl", slow, scaled(5_000)) == unknown
+    assert Services.look(c.services, "repl", slow, nil, scaled(5_000)) == unknown
+    # Another pattern still reads that line.
+    assert {:ok, {:line, "got aaa" <> _, _}} =
+             Services.wait(c.services, "repl", {:line, "b$"}, scaled(5_000))
+
+    assert {:ok, _} = Services.stop(c.services, "web-a", "repl")
+  end
+
   test "Wait: a port that listens on the host ends a port wait", c do
     # A port free a moment ago; the service takes it.
     {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})

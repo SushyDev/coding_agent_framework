@@ -2,15 +2,21 @@ defmodule CodingAgentFramework.WaitsKindsTest do
   # The framework's own kinds, with readers the test plays (F-888).
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.Waits.Kinds
+  import CodingAgentFramework.TestHost
 
+  alias CodingAgentFramework.Waits
+  alias CodingAgentFramework.Waits.{Kind, Kinds}
+
+  doctest Kind
   doctest Kinds
 
   @start "Sat Nov 14 09:00:00 2026"
 
   defp kinds(readers) do
     none = fn _ -> {:unknown, :not_played} end
-    Kinds.new(Map.merge(%{run: none, job: none, started: none, running: none}, readers))
+    none = %{run: none, job: none, started: none, running: none, service: fn _, _, _ -> none end}
+    none = Map.put(none, :each, scaled(1_000))
+    Kinds.new(Map.merge(none, readers))
   end
 
   test "a run is open while queued or sent, and each end says its line" do
@@ -87,5 +93,141 @@ defmodule CodingAgentFramework.WaitsKindsTest do
 
     assert_received {:ps, [{7, @start}, {8, @start}, {9, @start}, {10, @start}]}
     refute_received {:ps, _}
+  end
+
+  test "a service is waited on from the start that runs at the ask, each in its own process" do
+    test = self()
+    since = %{pid: 7, started: @start, log_from: 5}
+
+    look = fn name, until, given ->
+      send(test, {:look, name, until, given})
+
+      case {name, until, given} do
+        {"db", {:line, _}, %{from: 90}} -> {:ok, {:line, "ready", 96}}
+        {"db", {:line, _}, _} -> {:open, Map.put(since, :from, 90)}
+        {"db", :exit, _} -> {:open, since}
+        {"web", {:port, port}, _} -> {:ok, {:port, port}}
+        {"old", _, nil} -> {:open, since}
+        {"old", _, _} -> {:ok, :exited}
+        {"slow", _, nil} -> {:open, since}
+        {"slow", _, _} -> receive(do: (:never -> :ok))
+        {name, _, nil} when name != "gone" -> {:refused, {:no_service, name}}
+        {"gone", _, nil} -> {:open, since}
+        {"gone", _, _} -> {:refused, {:no_service, "gone"}}
+      end
+    end
+
+    kind = kinds(%{service: look})["service"]
+    assert {kind.cues, kind.needs} == {["services"], ["until"]}
+    take = &kind.take.(%{"service" => &1, "until" => &2})
+
+    assert take.("web", %{"port" => 80}) == {:ended, "Port 80 listens."}
+    assert take.("none", "exit") == {:refused, {:no_service, "none"}}
+    assert take.(7, "exit") == {:refused, {:bad, "service"}}
+
+    for bad <- ["end", %{"line" => 1}, %{"line" => "a", "port" => 1}, 5],
+        do: assert(take.("db", bad) == {:refused, {:bad, "until"}})
+
+    assert {:ok, line} = take.("db", %{"line" => "ready"})
+    [exit, old, slow, gone] = for n <- ~w(db old slow gone), do: elem(take.(n, "exit"), 1)
+
+    assert kind.read.(Map.new([line, exit, old, slow, gone], &{&1, nil})) == %{
+             line => {:open, "90"},
+             exit => :open,
+             old => {:ended, "The service exited."},
+             slow => {:unknown, :timeout},
+             gone => :gone
+           }
+
+    # The start that ran at the ask is what each later look is given, and a line's place.
+    given = Map.put(since, :from, nil)
+    assert_received {:look, "db", {:line, "ready"}, ^given}
+    assert kind.read.(%{line => "90"}) == %{line => {:ended, "Its line: ready"}}
+  end
+
+  defmodule Landing do
+    @moduledoc false
+    # An app's kind: a stack's file holds its state, and the config's options name its folder.
+    @behaviour Kind
+
+    @impl true
+    def needs, do: []
+
+    @impl true
+    def take(%{"landing" => stack}, opts) do
+      case says(stack, opts) do
+        :open -> {:ok, stack}
+        :gone -> {:refused, {:no_stack, stack}}
+        ended -> ended
+      end
+    end
+
+    @impl true
+    def read(marks, opts), do: Map.new(marks, fn {stack, _} -> {stack, says(stack, opts)} end)
+
+    defp says(stack, opts) do
+      case File.read(Path.join(opts[:dir], stack)) do
+        {:ok, "queued"} -> :open
+        {:ok, sha} -> {:ended, "Landed as #{sha}."}
+        {:error, :enoent} -> :gone
+      end
+    end
+  end
+
+  defmodule Broken do
+    @moduledoc false
+    @behaviour Kind
+    @impl true
+    def needs, do: []
+    @impl true
+    def take(_on, _opts), do: {:ok, "x"}
+    @impl true
+    def read(_marks, how: :hangs), do: receive(do: (:never -> %{}))
+    def read(_marks, how: :raises), do: raise("oops")
+  end
+
+  test "an app's kinds hold waits, and a broken one leaves only its own unanswered" do
+    dir = test_dir()
+    stack = Path.join(dir, "stack-7")
+    File.write!(stack, "queued")
+    test = self()
+
+    kinds =
+      Kind.all(%{
+        "landing" => {Landing, dir: dir},
+        "hangs" => {Broken, how: :hangs},
+        "raises" => {Broken, how: :raises}
+      })
+
+    part =
+      start_supervised!(
+        {Waits,
+         db: Path.join(dir, "caf.db"),
+         host: "test",
+         kinds: kinds,
+         interval: 50,
+         timeout: scaled(1_000),
+         ended: fn _names -> {:ok, []} end,
+         tell: fn agent, text, key ->
+           send(test, {:tell, agent, text, key})
+           {:ok, 1}
+         end}
+      )
+
+    hold = &Waits.ask(part, "app-main", %{on: %{&1 => &2}, timeout: 3_600_000})
+    assert hold.("landing", "stack-1") == {:refused, {:no_stack, "stack-1"}}
+    for kind <- ~w(hangs raises), do: assert({:ok, {:held, _}} = hold.(kind, "x"))
+    assert {:ok, {:held, %{id: id}}} = hold.("landing", "stack-7")
+
+    # Written aside, so no read finds the file empty.
+    File.write!(stack <> ".new", "abc123")
+    File.rename!(stack <> ".new", stack)
+    key = "wait:test:#{id}"
+    assert_receive {:tell, "app-main", text, ^key}, scaled(5_000)
+    assert text =~ "ended. Landed as abc123."
+
+    # Asked again once landed, it is ended at once. The broken kinds' waits are still open.
+    assert {:ok, {:ended, %{text: "Landed as abc123."}}} = hold.("landing", "stack-7")
+    assert {:ok, [%{on: %{"hangs" => "x"}}, %{on: %{"raises" => "x"}}]} = Waits.list(part)
   end
 end
