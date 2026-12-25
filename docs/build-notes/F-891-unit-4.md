@@ -204,6 +204,19 @@ two steps, so the states grow with no host set up again too:
 Its seven older breaks still fail. `OldReplaces` now fails on `NeverOlder`, where it failed on
 `KnownIsThere` before.
 
+**The check of the finished unit.** These three modules are all that the unit adds or changes. Each was
+checked by its name, breaks included, on commit b1d8db7fe:
+
+| Command | Configurations run | Passed | Failed |
+|---|---|---|---|
+| `bin/check-model StartLink` | 13 | 13 | 0 |
+| `bin/check-model StreamLink` | 11 | 11 | 0 |
+| `bin/check-model LentLogin` | 13 | 13 | 0 |
+
+`bin/check-model all` did not finish. It was cut at its deadline of about an hour, on a busy host. Of 1,642
+fast configurations, 1,279 passed, every break among them, and none failed. The other 363 were not judged:
+one was cut and 362 never started.
+
 ## The units
 
 | # | Unit | Lines | Needs |
