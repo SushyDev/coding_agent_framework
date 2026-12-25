@@ -87,14 +87,17 @@ defmodule CodingAgentFramework.AccountsUserSettingsTest do
     assert JSON.decode!(File.read!(spare))["permissions"]["deny"] == ["WebFetch"]
   end
 
-  test "a user settings file that is not a JSON object refuses the prepare by its path", ctx do
+  test "a user settings file that is not a JSON object is left as it is, and named", ctx do
     path = user_path(ctx.accounts, "work")
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, "[1]")
-    assert Accounts.prepare(ctx.accounts, "work", %{}) == {:refused, {:not_settings, path}}
 
-    write!(path, %{"permissions" => %{"allow" => "Read"}})
-    assert Accounts.prepare(ctx.accounts, "work", %{}) == {:refused, {:not_settings, path}}
+    for text <- ["[1]", ~s({"token": "s3cret"), ~s({"permissions":{"allow":"Read"}})] do
+      File.write!(path, text)
+      log = capture_log(fn -> assert {:ok, _} = Accounts.prepare(ctx.accounts, "work", %{}) end)
+      assert log =~ "work: {:not_settings, #{inspect(path)}}"
+      refute log =~ "s3cret"
+      assert File.read!(path) == text
+    end
   end
 
   test "a linked user settings file is never replaced: it is skipped and logged", ctx do

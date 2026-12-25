@@ -27,9 +27,17 @@
 (* judged again. The set-back count belongs to one declaration (`rev`), so *)
 (* declaring again, the same value too, starts it anew.                    *)
 (*                                                                         *)
-(* Models modules not built yet: the part `caf_settings` (F-895's unit 4)  *)
-(* and the file functions of CodingAgentFramework.Accounts (unit 3). It    *)
-(* reads the `ConfigChange` rows CodingAgentFramework.Intake keeps.        *)
+(* An import (`MayImport`) is a third writer, with no session on the       *)
+(* account: the person's own file takes the place of ours. It keeps our    *)
+(* value of the key, and stores the person's value as the row's `before`   *)
+(* first, so a removal gives it back. It may be cut between the two.       *)
+(*                                                                         *)
+(* Models CodingAgentFramework.Accounts.LiveKeys (the row and what a       *)
+(* compare decides), CodingAgentFramework.Accounts.UserFile (the reads and *)
+(* the rename), `Accounts.prepare/3` (the tree start) and the settings of  *)
+(* CodingAgentFramework.Mains.Import. The events, the act and the answers  *)
+(* are the part `caf_settings`, not built yet (F-895's unit 4). It will    *)
+(* read the `ConfigChange` rows CodingAgentFramework.Intake keeps.         *)
 (*                                                                         *)
 (* Left abstract: time (`ver` counts the file's writes, and stands for the *)
 (* write's and the post's times); the hour in which set-backs are counted; *)
@@ -57,6 +65,7 @@ CONSTANTS
     MaxTries,    \* merges of one write before the file is busy
     Links,       \* whether the file may be a link: a subset of BOOLEAN
     Shadows,     \* whether a project's file may set the key: a subset of BOOLEAN
+    MayImport,   \* whether a person's own file may be imported over ours
     Break
 
 Breaks == {
@@ -75,10 +84,12 @@ Breaks == {
     "WaitsAnyway",     \* a launch file with the declared value still waits
     "ByValue",         \* a contested key is compared by value, not by declaration
     "KeepBefore",      \* a removal cut short keeps `before` when declared again
-    "KeepAnswer"       \* applied stays when the key is set back or contested
+    "KeepAnswer",      \* applied stays when the key is set back or contested
+    "ImportKeeps"      \* an import leaves the row's `before` as it was
 }
 
 ASSUME Break \in Breaks
+ASSUME MayImport \in BOOLEAN
 ASSUME Links \subseteq BOOLEAN /\ Links # {}
 ASSUME Shadows \subseteq BOOLEAN /\ Shadows # {}
 ASSUME \A n \in {MaxWrites, MaxCrashes} : n \in Nat
@@ -112,14 +123,16 @@ VARIABLES
     due,     \* an event asks for a compare
     crashes,
     ses,     \* s -> its state, below
-    cw,      \* Claude Code's write under way: [s, k, p, what], or NoWrite
+    cw,      \* another writer's write under way: [s, k, p, what], or NoWrite; Claude
+             \* Code's, or an import's
     writes,
     ans,     \* s -> its answer now to the newest declaration, which its agent's row shows:
              \* "none", "applied", "waits", "overridden"
     lie,     \* ghost: a session was told applied and ran another value
     lost,    \* ghost: a rename lost a write made before the file was ready
     marks    \* ghosts: "robbed", a removal replaced a person's value seen in the file;
-             \* "stale", a new row's `before` is not what the file held; "echo", a session
+             \* "stale", a new row's `before` is not what the file held, or an imported
+             \* file's value of the key is not the row's `before`; "echo", a session
              \* wrote our old value back with no row in force, the second loss above
 
 vars == <<file, link, launch, n, row, fw, up, due, crashes, ses, cw, writes, ans, lie, lost,
@@ -336,7 +349,7 @@ WriteReads(s, what) ==
     /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, ses, ans, lie, lost, marks>>
 
 WriteEnds ==
-    /\ cw # NoWrite
+    /\ cw # NoWrite /\ cw.what # "import"
     /\ LET k == IF cw.what = "key" THEN Other ELSE cw.k
            p == IF cw.what = "key" THEN cw.p ELSE cw.p + 1
            v == file.ver + 1
@@ -355,6 +368,34 @@ TurnEnds(s) ==
     /\ ses' = [ses EXCEPT ![s].wrote = FALSE]
     /\ due' = (due \/ Break # "NoHeal")
     /\ UNCHANGED <<file, link, launch, n, row, fw, up, crashes, cw, writes, ans, lie, lost, marks>>
+
+\* An import begins: no session runs on the account, and the file is ours by the
+\* row. The person's value goes into the row before their file is put there.
+ImportReads ==
+    /\ MayImport /\ cw = NoWrite /\ writes < MaxWrites
+    /\ \A s \in Sessions : ses[s].st = "off"
+    /\ row.st = "written" /\ file.k = row.value
+    /\ writes' = writes + 1
+    /\ cw' = [s |-> "import", k |-> file.k, p |-> file.p, what |-> "import"]
+    /\ row' = IF Break = "ImportKeeps" THEN row ELSE [row EXCEPT !.before = Other]
+    /\ UNCHANGED <<file, link, launch, n, fw, up, due, crashes, ses, ans, lie, lost, marks>>
+
+\* Their file replaces ours, with our value of the key, unless the file changed since.
+ImportEnds ==
+    /\ cw # NoWrite /\ cw.what = "import"
+    /\ cw' = NoWrite
+    /\ IF file.k = cw.k /\ file.p = cw.p
+       THEN /\ file' = [file EXCEPT !.p = @ + 1, !.ver = @ + 1, !.pver = file.ver + 1]
+            /\ Mark("stale", row.st # "none" /\ row.before # Other)
+       ELSE UNCHANGED <<file, marks>>
+    /\ UNCHANGED <<link, launch, n, row, fw, up, due, crashes, ses, writes, ans, lie, lost>>
+
+\* The import dies between the row and the file.
+ImportCut ==
+    /\ cw # NoWrite /\ cw.what = "import"
+    /\ cw' = NoWrite
+    /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, ses, writes, ans, lie, lost,
+                   marks>>
 
 (* The answers --------------------------------------------------------------*)
 
@@ -388,6 +429,7 @@ Judge(s) ==
 Framework == Compare \/ Merge \/ Check \/ Rename \/ Settle \/ TreeStart
 Next ==
     \/ Declare \/ Framework \/ Crash \/ WriteEnds
+    \/ ImportReads \/ ImportEnds \/ ImportCut
     \/ \E s \in Sessions :
          \/ Launch(s) \/ Reads(s) \/ Post(s) \/ Quiet(s) \/ TurnEnds(s) \/ Judge(s)
          \/ WriteReads(s, "key") \/ WriteReads(s, "other")
@@ -396,7 +438,7 @@ Next ==
 \* has to write, declare or start anything.
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(Framework) /\ WF_vars(WriteEnds)
+    /\ WF_vars(Framework) /\ WF_vars(WriteEnds) /\ WF_vars(ImportEnds)
     /\ \A s \in Sessions : WF_vars(Reads(s)) /\ WF_vars(Post(s)) /\ WF_vars(TurnEnds(s))
 
 (* The rules ----------------------------------------------------------------*)
@@ -417,7 +459,8 @@ AnswerIsNow ==
     row.st = "contested" => \A s \in Sessions : ans[s] = "applied" => ses[s].had = Decl
 \* `before` is never a value of ours, but for the second loss.
 BeforeIsTheirs == row.st # "none" => row.before \notin Ours \/ "echo" \in marks
-\* A key declared again after a removal keeps what the file held then.
+\* A key declared again after a removal keeps what the file held then, and an
+\* imported key what the person's file held.
 BeforeIsNewest == "stale" \notin marks
 \* Another key's write is lost only between the second read and the rename.
 NoneLost == ~lost

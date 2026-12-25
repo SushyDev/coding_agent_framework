@@ -9264,7 +9264,7 @@ without it.
   files of its own that each launch names by flag, never a file Claude Code rewrites
   (`settings.json`, `.claude.json`, credentials), with two exceptions: the trust mark of a
   worktree it made ("Startup dialogs", F-255), one key of `.claude.json` written under Claude
-  Code's own lock, and the managed rules it adds to the account's `settings.json` (below). A checkout's trust is the rule's press, never a write there (F-286). An agent's settings are one file: its launch
+  Code's own lock, and the managed rules and live keys it writes into the account's `settings.json` (below). A checkout's trust is the rule's press, never a write there (F-286). An agent's settings are one file: its launch
   options' overlay merged over its account's settings, since `--settings` takes one value
   (F-110).
 - Every settings file the framework writes, a main's and a delegate's, carries
@@ -9313,20 +9313,43 @@ without it.
   the config names and for an account added later when it is first prepared. The managed rules
   are `Accounts.managed_rules/1`: the framework's `allowed_tools/0`, and the `allow`, `deny` and
   `ask` lists of the config's shared `claude_settings`. A rule is only added, never removed, so
-  a rule a person added stays, and every other key stays as it is. A missing file is made with
-  only the rules; a file that is not a JSON object refuses the start by its path. It is written
+  a rule a person added stays, and every other key but a live one (next) keeps its value. A
+  missing file is made with only the framework's entries. A file that is not a JSON object is
+  never rewritten: it is logged by its path, and the start goes on. The file is written
   to a temporary name made 0600 while empty, then renamed, never linked: Claude Code replaces
   the file when it writes it, which would break a link, so the config is the one source and
   each account gets a copy. A `settings.json` that is a link is never replaced: it is skipped
   and logged as `{:symlink, path}`. The tree's other parts do not run yet, but a session that
-  outlived the last tree does: if it writes the file between the framework's read and its
-  rename, that write is lost, and the next start adds the rules again.
+  outlived the last tree does, and may write the file too. So `Accounts.UserFile.update/3`
+  reads it again just before the rename and merges anew when it changed, three times at most;
+  then it is busy, which is logged, and the next start tries again. A write between that second
+  read and the rename is lost, and nobody can see it. A start that changes nothing writes
+  nothing, since each write makes every running session post.
   The account's user settings reach delegates too, so a rule only main sessions may use goes in
   `claude_settings_by_kind.main`, which reaches only the main's launch file. An import
-  (`Mains.Import`) replaces a file that holds only permission rules with the person's own, and
-  keeps those rules.
+  (`Mains.Import`) replaces a file that holds only the framework's rules and live keys with the
+  person's own, and keeps those entries.
+- A live key is a setting that running sessions were recorded to take up from `settings.json`
+  (F-895): `idleCompaction`, `awaySummaryEnabled` and `workflowKeywordTriggerEnabled`
+  (`Accounts.LiveKeys.keys/0`). A tree start writes the ones the shared `claude_settings`
+  declare into each account's `settings.json` and leaves them out of the launch files, which
+  would win over it and which no running session reads again. A key that a kind's settings name
+  stays in the launch files, and so do `autoCompactWindow` and `feedbackSurveyRate`: no
+  recording shows a running session taking them up.
+  - One row per host, account and key (`account_settings` in `caf.db`) holds what the framework
+    wrote and what was there before. It is stored before the file is written, so a crash leaves
+    no key of the framework's unknown (`LiveSettings.tla`).
+  - A key leaves the launch files only once it was seen in `settings.json`. While that file is a
+    link, is busy or is no JSON object, the launch files keep it, and the log names the account
+    and the keys.
+  - The declaration is the one source. Another value found is set back, three times within an
+    hour; then the row is `contested`, and the other value stands until another is declared.
+  - A key no longer declared gets the value from before back, or goes when there was none. If
+    the file then holds another value than ours, that one stays.
+  - An import stores the person's value of such a key in its row first, then writes the file.
 - Every session the framework starts shares one set of Claude Code settings, the config's
-  `claude_settings` (decided, F-433), written into each account's settings files under the
+  `claude_settings` (decided, F-433), written into each account's settings files, the live keys
+  into its `settings.json` (F-895) and the rest under the
   framework's own entries and under an agent's launch options. By default, from Claude Code
   2.1.322's own settings schema: `autoCompactWindow` 300 000 (compact at about 300k tokens of
   context, not the model's own point; the Claude Code version takes at least 100 000 and caps it at

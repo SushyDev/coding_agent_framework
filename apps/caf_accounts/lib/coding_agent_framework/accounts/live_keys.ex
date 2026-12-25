@@ -1,0 +1,305 @@
+defmodule CodingAgentFramework.Accounts.LiveKeys do
+  @moduledoc """
+  The settings a running session takes up from its account's own `settings.json` (F-895,
+  `model/tla/LiveSettings.tla`), and the rows that say which of them the framework wrote.
+
+  Claude Code watches that file and never the file `--settings` names, and the launch file wins
+  over it. So a live key reaches running sessions only from `settings.json`, and only once it is
+  out of the launch files. A key joins `keys/0` by a recording of both pinned releases, never by
+  a reading of the docs.
+
+  **The table** `account_settings`, in the file the caller names, has one row per host, account
+  and key:
+
+    * `value`, what the framework wrote, and `before`, what the file held first, both JSON;
+      `before` is NULL when the file had no such key;
+    * `state`: `fresh` (stored, not yet seen in the file), `writing`, `written`, `contested`
+      (something insists on another value, so the framework writes no more) or `removing`;
+    * `rev`, which goes up with each new declaration of the key, and `written_at` (ms);
+    * `set_backs`, the times (ms, a JSON list) the declared value was put back, those of one
+      hour, and `theirs`, the other value found last, NULL when the key was gone.
+
+  Every column is text or a number, so a home move rewrites an old path in one as it does in any
+  text, and `HomeMove.Encoded` declares none.
+
+  A row is stored before its file is written, so after a crash the framework knows the key is
+  its own. `decide/4` is pure; `Accounts.prepare/3` calls it at a tree start, and
+  `Mains.Import` reads the rows to tell the framework's file from a person's.
+
+      iex> alias CodingAgentFramework.Accounts.LiveKeys
+      iex> {rows, settings} = LiveKeys.decide(%{}, %{"theme" => "dark"}, %{"idleCompaction" => false}, 1)
+      iex> {rows["idleCompaction"].state, settings}
+      {:fresh, %{"idleCompaction" => false, "theme" => "dark"}}
+      iex> LiveKeys.settled(rows, 2)["idleCompaction"].state
+      :written
+  """
+
+  alias CodingAgentFramework.Store
+
+  @keys ~w(awaySummaryEnabled idleCompaction workflowKeywordTriggerEnabled)
+  @table "account_settings"
+  @schema """
+  CREATE TABLE IF NOT EXISTS account_settings (
+    host TEXT NOT NULL,
+    account TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    before TEXT,
+    state TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    theirs TEXT,
+    set_backs TEXT NOT NULL,
+    written_at INTEGER,
+    PRIMARY KEY (host, account, key)
+  );
+  """
+  @columns [:key, :value, :before, :state, :rev, :theirs, :set_backs, :written_at]
+  @states ~w(fresh writing written contested removing)a
+
+  # Something that puts its value back this often within the hour is not a person's one change.
+  @max_set_backs 3
+  @hour 3_600_000
+
+  @typedoc "Where an account's rows are: the table's file, the host and the account."
+  @type at :: %{db: String.t(), host: String.t(), account: String.t()}
+  @typedoc "A key's value in a file, `:error` when the file has no such key."
+  @type held :: {:ok, term} | :error
+  @type row :: %{
+          value: term,
+          before: held,
+          state: :fresh | :writing | :written | :contested | :removing,
+          rev: pos_integer,
+          theirs: held,
+          set_backs: [integer],
+          written_at: integer | nil
+        }
+  @type rows :: %{String.t() => row}
+
+  @doc """
+  The keys a running session was recorded to take up from `settings.json`.
+
+      iex> "idleCompaction" in CodingAgentFramework.Accounts.LiveKeys.keys()
+      true
+      iex> "autoCompactWindow" in CodingAgentFramework.Accounts.LiveKeys.keys()
+      false
+  """
+  @spec keys() :: [String.t()]
+  def keys, do: @keys
+
+  @doc """
+  The live keys the shared settings declare that go to `settings.json`. A key a kind's settings
+  name stays in the launch files, since the account's file reaches every kind. So does one whose
+  value is no boolean, as each live key's is: Claude Code might drop the person's whole file for
+  it.
+
+      iex> alias CodingAgentFramework.Accounts.LiveKeys
+      iex> shared = %{"idleCompaction" => false, "awaySummaryEnabled" => false, "theme" => "dark"}
+      iex> LiveKeys.declared(shared, %{main: %{}, delegate: %{"awaySummaryEnabled" => nil}})
+      %{"idleCompaction" => false}
+  """
+  @spec declared(map, %{atom => map}) :: %{String.t() => boolean}
+  def declared(shared, kinds) do
+    for key <- @keys,
+        is_boolean(shared[key]),
+        not Enum.any?(kinds, fn {_kind, own} -> is_map_key(own, key) end),
+        into: %{},
+        do: {key, shared[key]}
+  end
+
+  @doc """
+  Compares the file's `settings` with `rows` and the `declared` keys at `now` (ms), and answers
+  the rows to store and the settings to write. The rows are stored first.
+
+  - A key with no row starts one, with what the file holds as its `before`.
+  - A written key that holds another value is set back. After three set-backs within an hour it
+    is `contested`: the file is left as it is until another value is declared.
+  - A key no longer declared gets its `before` back when the file still holds our value. When it
+    holds another, that one is the person's and stays, and the row goes.
+  """
+  @spec decide(rows, map, %{String.t() => boolean}, integer) :: {rows, map}
+  def decide(rows, settings, declared, now) do
+    (Map.keys(rows) ++ Map.keys(declared))
+    |> Enum.uniq()
+    |> Enum.reduce({rows, settings}, fn key, {rows, settings} ->
+      held = Map.fetch(settings, key)
+
+      case declared do
+        %{^key => value} ->
+          row = wanted(rows[key], value, held, now)
+
+          settings =
+            if row.state == :contested, do: settings, else: put(settings, key, {:ok, value})
+
+          {Map.put(rows, key, row), settings}
+
+        _ ->
+          row = rows[key]
+
+          if held == {:ok, row.value},
+            do: {Map.put(rows, key, %{row | state: :removing}), put(settings, key, row.before)},
+            else: {Map.delete(rows, key), settings}
+      end
+    end)
+  end
+
+  defp put(settings, key, {:ok, value}), do: Map.put(settings, key, value)
+  defp put(settings, key, :error), do: Map.delete(settings, key)
+
+  defp wanted(nil, value, held, _now), do: fresh(value, held, 1)
+
+  # A removal cut short, and the key declared again: `before` holds only if our value does.
+  defp wanted(%{state: :removing} = row, value, held, _now) do
+    if held == {:ok, row.value},
+      do: anew(row, value),
+      else: fresh(value, held, row.rev + 1)
+  end
+
+  defp wanted(%{value: value} = row, value, held, now) do
+    case row.state do
+      :contested -> row
+      _ when held == {:ok, value} -> row
+      :fresh -> %{row | before: held}
+      :writing -> row
+      :written -> set_back(row, held, now)
+    end
+  end
+
+  # Another value is a new declaration, and its set-backs start anew.
+  defp wanted(%{state: :fresh} = row, value, held, _now) when held != {:ok, row.value},
+    do: fresh(value, held, row.rev + 1)
+
+  defp wanted(row, value, _held, _now), do: anew(row, value)
+
+  defp set_back(row, held, now) do
+    recent = Enum.filter(row.set_backs, &(&1 > now - @hour))
+
+    if length(recent) >= @max_set_backs,
+      do: %{row | state: :contested, theirs: held, set_backs: recent},
+      else: %{row | state: :writing, theirs: held, set_backs: recent ++ [now]}
+  end
+
+  defp fresh(value, before, rev) do
+    %{
+      value: value,
+      before: before,
+      state: :fresh,
+      rev: rev,
+      theirs: :error,
+      set_backs: [],
+      written_at: nil
+    }
+  end
+
+  defp anew(row, value),
+    do: %{row | value: value, state: :writing, rev: row.rev + 1, theirs: :error, set_backs: []}
+
+  @doc "The rows once the file holds what `decide/4` answered, at `now` (ms)."
+  @spec settled(rows, integer) :: rows
+  def settled(rows, now) do
+    for {key, row} <- rows, row.state != :removing, into: %{} do
+      if row.state in [:fresh, :writing],
+        do: {key, %{row | state: :written, written_at: now}},
+        else: {key, row}
+    end
+  end
+
+  @doc "An account's rows, by key."
+  @spec read(at) :: {:ok, rows} | {:refused, {:sqlite, term}}
+  def read(at) do
+    with {:ok, rows} <- Store.read_only(at.db, @table, [], &select(&1, at)),
+         do: {:ok, Map.new(rows)}
+  end
+
+  @doc """
+  Stores what changed from `old` to `new`, all or nothing. Only the changed columns of a row are
+  written, so a `before` an import stores meanwhile stays.
+  """
+  @spec store(at, rows, rows) :: :ok | {:refused, {:sqlite, term}}
+  def store(_at, same, same), do: :ok
+
+  def store(at, old, new) do
+    set = fn db ->
+      for {key, _} <- old, not is_map_key(new, key) do
+        Store.query(db, "DELETE FROM #{@table} WHERE #{own(1)}", ids(at, key))
+      end
+
+      for {key, row} <- new, row != old[key], do: save(db, at, key, old[key], row)
+    end
+
+    # A tree's start needs this write, so it waits for a busy file as an open does.
+    write(at, set, Store.start_bound())
+  end
+
+  @doc """
+  Stores what a person's imported file held of keys the framework has in force, as their
+  `before`: a removal then gives the person's value back.
+  """
+  @spec imported(at, %{String.t() => term}) :: :ok | {:refused, {:sqlite, term}}
+  def imported(_at, theirs) when theirs == %{}, do: :ok
+
+  def imported(at, theirs) do
+    sql = "UPDATE #{@table} SET before = ?4 WHERE #{own(1)} AND state = 'written'"
+
+    set = fn db ->
+      for {key, value} <- theirs, do: Store.query(db, sql, ids(at, key) ++ [encode({:ok, value})])
+    end
+
+    write(at, set, Store.busy_bound())
+  end
+
+  defp write(at, fun, wait) do
+    with {:ok, _} <- Store.write(at.db, @schema, fun, wait: wait), do: :ok
+  end
+
+  defp save(db, at, key, nil, row) do
+    fields = [host: at.host, account: at.account, key: key] ++ dump(row)
+    Store.upsert(db, @table, fields)
+  end
+
+  defp save(db, at, key, old, row) do
+    fields = dump(row) -- dump(old)
+
+    sets =
+      fields |> Enum.with_index(4) |> Enum.map_join(", ", fn {{c, _}, i} -> "#{c} = ?#{i}" end)
+
+    args = ids(at, key) ++ Keyword.values(fields)
+    Store.query(db, "UPDATE #{@table} SET #{sets} WHERE #{own(1)}", args)
+  end
+
+  defp own(from), do: "host = ?#{from} AND account = ?#{from + 1} AND key = ?#{from + 2}"
+  defp ids(at, key), do: [at.host, at.account, key]
+
+  defp select(db, at) do
+    for r <-
+          Store.select(db, @table, @columns, "host = ?1 AND account = ?2", [at.host, at.account]) do
+      {r.key,
+       %{
+         value: JSON.decode!(r.value),
+         before: decode(r.before),
+         state: Enum.find(@states, &(Atom.to_string(&1) == r.state)),
+         rev: r.rev,
+         theirs: decode(r.theirs),
+         set_backs: JSON.decode!(r.set_backs),
+         written_at: r.written_at
+       }}
+    end
+  end
+
+  defp dump(row) do
+    [
+      value: JSON.encode!(row.value),
+      before: encode(row.before),
+      state: Atom.to_string(row.state),
+      rev: row.rev,
+      theirs: encode(row.theirs),
+      set_backs: JSON.encode!(row.set_backs),
+      written_at: row.written_at
+    ]
+  end
+
+  # A JSON null is a value; a key the file does not have is NULL.
+  defp encode({:ok, value}), do: JSON.encode!(value)
+  defp encode(:error), do: nil
+  defp decode(nil), do: :error
+  defp decode(text), do: {:ok, JSON.decode!(text)}
+end

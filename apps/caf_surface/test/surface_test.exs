@@ -233,10 +233,13 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert Map.take(launched, Map.keys(Config.claude_settings())) == %{
              "autoCompactWindow" => 300_000,
-             "workflowKeywordTriggerEnabled" => false,
-             "feedbackSurveyRate" => 0,
-             "awaySummaryEnabled" => false
+             "feedbackSurveyRate" => 0
            }
+
+    # F-895: the live ones are in the account's own settings, which running sessions read again.
+    live = %{"workflowKeywordTriggerEnabled" => false, "awaySummaryEnabled" => false}
+    user = Path.join([ctx.home, "accounts", "work", "claude", "settings.json"])
+    assert Map.take(JSON.decode!(File.read!(user)), Map.keys(live)) == live
 
     # The framework's own keys are there beside them.
     assert %{"autoContinueAtUsageLimit" => true, "remoteControlAtStartup" => false} = launched
@@ -256,13 +259,14 @@ defmodule CodingAgentFramework.SurfaceTest do
 
       assert %{
                "autoCompactWindow" => 450_000,
-               "workflowKeywordTriggerEnabled" => false,
-               "awaySummaryEnabled" => false,
                "autoContinueAtUsageLimit" => true
              } = account
 
       refute Map.has_key?(account, "feedbackSurveyRate")
+      refute Map.has_key?(account, "awaySummaryEnabled")
     end
+
+    assert Map.take(JSON.decode!(File.read!(user)), Map.keys(live)) == live
   end
 
   # F-446: a kind's settings reach that kind's account file alone; a delegate's launch reads
@@ -321,6 +325,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     File.mkdir_p!(Path.dirname(path))
     stale = %{"hooks" => [%{"type" => "command", "command" => "stale"}]}
     old = %{"hooks" => %{"Stop" => [stale]}, "theme" => "old", "autoCompactWindow" => 1}
+    # A live key an earlier build's launch wrote (F-895).
+    old = Map.put(old, "awaySummaryEnabled", false)
     File.write!(path, JSON.encode!(old))
 
     start(ctx.config)
@@ -328,6 +334,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert rebuilt["permissions"]["allow"] == ["Artifact", "mcp__caf__screen"]
     assert rebuilt["theme"] == "old"
+    refute Map.has_key?(rebuilt, "awaySummaryEnabled")
     # A key the launch writes now is the launch's, and the main's kind is a main's.
     assert rebuilt["autoCompactWindow"] == 300_000
     assert rebuilt["remoteControlAtStartup"] == true
