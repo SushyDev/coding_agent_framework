@@ -268,6 +268,25 @@ defmodule CodingAgentFramework.ClaudeCLI do
   def auth_status(_account, _opts), do: {:refused, :no_account_dir}
 
   @doc """
+  The argv and environment of the run that renews `account`'s login when its token nears its end
+  and no session asks for one (F-891): `claude plugin list`, which asks the service for the token
+  and the profile alone, and the model nothing (`cli_renew_login_test.exs`). `claude auth status`
+  leaves such a login as it is. Options as `auth_status/2`'s. Pure.
+
+      iex> account = CodingAgentFramework.Accounts.Account.at("work", "/caf/accounts/work/claude")
+      iex> env = %{home: "/h", path: "/bin", term: "xterm-256color", lang: "C.UTF-8"}
+      iex> {:ok, %{argv: argv}} = CodingAgentFramework.ClaudeCLI.renew(account,
+      ...>   claude: "/run/bin/claude", env: env, tool_timeout: 3_600_000)
+      iex> argv
+      ["/run/bin/claude", "plugin", "list"]
+  """
+  @spec renew(Account.t(), keyword) :: {:ok, launch} | {:refused, term}
+  def renew(%Account{} = account, opts) do
+    with {:ok, %{argv: [claude | _]} = launch} <- auth_status(account, opts),
+         do: {:ok, %{launch | argv: [claude, "plugin", "list"]}}
+  end
+
+  @doc """
   The argv and environment of `claude auth login` on `account`, with the environment
   `auth_status/2` gives, so the login is written where every launch reads it (F-482). Pure.
 

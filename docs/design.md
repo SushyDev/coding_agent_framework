@@ -2162,6 +2162,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `undeclared_cues` | `:route` or `:raise` a cue on a topic no part declares | `:route` |
 | `role` | `:node` starts the app as another host's node, with `Config.node_parts/0` alone and a home of its own (F-891); a key only an instance reads is refused `{:bad, key}` there | `:instance` |
 | `commit` | the app's build, which the two ends of a link compare; a node needs it, and an instance reads it nowhere yet (F-891) | none |
+| `lent` | a node's accounts whose login there is a copy its instance sends (F-891); on an instance, or with a name not in `accounts`, `{:bad, :lent}` | none |
 | `agents` | `false` starts only the parts a lease needs (`Config.agentless/0`), none that runs or reads an agent (F-195), and no tool home, so its config needs only `home`, `instance`, `programs` and `env`'s `path` (F-201), and refuses `usable`, `tool_hooks`, `extensions` and `dialogs`, which no part of it reads, `{:bad, key}` (F-209); a home keeps its kind for its life, the first start records it and `start_link/1` of the other kind is refused `{:home_kind, recorded}` (F-214) | `true` |
 | `restart_wait` | ms a start waits for an instance of its name still exiting, before it is refused `{:instance_running, name}` (F-195) | 5 s |
 | `run_timeout_bound` | ms, the longest run timeout `caf-run --timeout` may name for a run on another host or the pool, past which it is refused `bad_timeout` (F-734) | 1 day |
@@ -5476,6 +5477,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   ended delegate's. An agent's own tree is always refused `{:live, status}`, since its
   session runs in it. Each op is an act in `Acts` with its caller, branch, and old and new
   sha.
+
+- **A lent login** (F-891, `LentLogin.tla`, `Logins.Lender`). A host with a node runs on copies of the
+  workstation's logins, for the accounts its `lend` names. A copy never has the token that renews the
+  login, so only the workstation renews: a session there, or the `Lender` when a token nears its end
+  and none did. A copy goes over ssh as the input of a program, which holds a lock, refuses a number
+  under the highest it saw, writes beside, renames, and answers with a hash. `lent_logins` keeps the
+  number, the hash and the copy's end, and never a token. Taking an account out of `lend` does not
+  remove the copy on the host: it works until its token ends. On the host an account whose copy ended is
+  `waiting` (`Logins`' `lent:`): it is not lost and has no prompt, its held messages stay held, and it
+  goes on once a newer copy is there. When the workstation's own login is lost, nothing is sent until
+  a person logged in there, once.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
