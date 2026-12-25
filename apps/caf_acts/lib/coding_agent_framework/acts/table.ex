@@ -20,7 +20,9 @@ defmodule CodingAgentFramework.Acts.Table do
   prompt or ended its grant, by the prompt's id in their `detail` (`acts_answer`, `acts_grant_end`,
   F-785): each holds only its own act's rows, so no other act pays for it.
   `acts_answer_open` holds only the `answer` rows still open, claimed or acted, so the inbox's
-  reader finds the prompts being answered without reading every answer (F-785).
+  reader finds the prompts being answered without reading every answer (F-785), and
+  `acts_unsettled` holds every open row by its act, for a pass that asks for one act's of every
+  actor (F-900).
 
   Opening also takes the rows of the two tables `Acts` replaces (F-126): the `recoveries` table
   in the same file, and the `claims` table of an older claims file, each converted and then
@@ -36,6 +38,10 @@ defmodule CodingAgentFramework.Acts.Table do
   # that writes the same expression, so both come from here.
   @prompt "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.prompt') END"
 
+  # A row not settled yet, as two partial indexes name it. SQLite uses one only for a query that
+  # writes this condition with these literals.
+  @unsettled "status IN ('claimed', 'acted')"
+
   @schema """
   CREATE TABLE IF NOT EXISTS acts (
     id INTEGER PRIMARY KEY, actor TEXT NOT NULL, target TEXT NOT NULL, state TEXT,
@@ -47,10 +53,11 @@ defmodule CodingAgentFramework.Acts.Table do
   CREATE INDEX IF NOT EXISTS acts_open ON acts (actor, status);
   CREATE INDEX IF NOT EXISTS acts_reason ON acts (actor, reason);
   CREATE INDEX IF NOT EXISTS acts_target ON acts (actor, target, claimed_at);
+  CREATE INDEX IF NOT EXISTS acts_unsettled ON acts (act) WHERE #{@unsettled};
   CREATE INDEX IF NOT EXISTS acts_answer ON acts (#{@prompt}) WHERE act = 'answer';
   CREATE INDEX IF NOT EXISTS acts_grant_end ON acts (#{@prompt}) WHERE act = 'grant_end';
   CREATE INDEX IF NOT EXISTS acts_answer_open ON acts (id)
-    WHERE act = 'answer' AND status IN ('claimed', 'acted');
+    WHERE act = 'answer' AND #{@unsettled};
   """
 
   @type db :: Store.db()
@@ -82,6 +89,53 @@ defmodule CodingAgentFramework.Acts.Table do
   @doc "Opens (and creates) the file at `path` with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Store.open(path, @schema)
+
+  @doc """
+  The `where` of `select/3` and its values for a filter of `Acts.rows/3`: each column equal to its
+  value or one of its list, and `since:`, any of the four times at or after it.
+
+  A filter by act, of open rows alone and of no one actor, target or state, also writes
+  `acts_unsettled`'s condition, or it would walk every act. It leaves out no row, since the
+  filter's own statuses are among it.
+
+      iex> CodingAgentFramework.Acts.Table.where(target: "app-fix", act: "end")
+      {"target IN (?1) AND act IN (?2)", ["app-fix", "end"]}
+      iex> CodingAgentFramework.Acts.Table.where(act: "resume", status: "acted")
+      {"status IN ('claimed', 'acted') AND act IN (?1) AND status IN (?2)", ["resume", "acted"]}
+  """
+  @spec where(keyword) :: {String.t(), [term]}
+  def where(filter) do
+    named = Keyword.keys(filter)
+    statuses = List.wrap(filter[:status])
+    open? = statuses != [] and statuses -- ~w(claimed acted) == []
+    every_actor? = not Enum.any?([:actor, :target, :state, :id], &(&1 in named))
+    first = if open? and :act in named and every_actor?, do: [@unsettled], else: []
+
+    {clauses, args} =
+      Enum.reduce(filter, {first, []}, fn
+        {:since, at}, {clauses, args} ->
+          n = length(args) + 1
+
+          times =
+            Enum.map_join(~w(claimed_at acted_at ended_at cleared_at), " OR ", &"#{&1} >= ?#{n}")
+
+          {clauses ++ ["(#{times})"], args ++ [at]}
+
+        {k, nil}, {clauses, args} ->
+          {clauses ++ ["#{k} IS NULL"], args}
+
+        {k, v}, {clauses, args} ->
+          values = List.wrap(v)
+          marks = Store.marks(length(values), length(args) + 1)
+          {clauses ++ ["#{k} IN (#{marks})"], args ++ values}
+      end)
+
+    {if(clauses == [], do: "1 = 1", else: Enum.join(clauses, " AND ")), args}
+  end
+
+  @doc false
+  # A row not settled yet, as SQL that the partial indexes on such rows serve.
+  def unsettled, do: @unsettled
 
   @doc "The rows where `where` holds, oldest first."
   @spec select(db, String.t(), [term]) :: [map]

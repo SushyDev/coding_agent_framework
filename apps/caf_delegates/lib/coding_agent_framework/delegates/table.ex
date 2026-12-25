@@ -79,6 +79,9 @@ defmodule CodingAgentFramework.Delegates.Table do
   # changes no row: an earlier build that opens the file reads and writes as before, and SQLite
   # keeps the index on its writes too. `rebuild/1` makes it again on the table it makes.
   @index "CREATE INDEX IF NOT EXISTS delegates_name ON delegates (host, name, id)"
+  # F-900: what a feed's wake asks, the host's rows past a version. Made after `@added`, since an
+  # earlier build's table has no `version` before it.
+  @version_index "CREATE INDEX IF NOT EXISTS delegates_version ON delegates (host, version)"
   @schema "CREATE TABLE IF NOT EXISTS delegates #{@create}; #{@index};" <> Clock.schema()
   # Added after a file's table may have been made (`tell`, F-170; `effort`, F-200; the wait at
   # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437; `start_id`, F-593; the
@@ -184,12 +187,12 @@ defmodule CodingAgentFramework.Delegates.Table do
       :ok = Clock.ensure(db)
     end
 
-    Store.open(path, @schema, added: @added, finish: finish)
+    Store.open(path, @schema, added: @added, then: @version_index, finish: finish)
   end
 
   @doc "Opens the file at `path` for a reader of its own (`Delegates.Work`): it converts nothing."
   @spec open_read(String.t()) :: {:ok, db} | {:refused, term}
-  def open_read(path), do: Store.open(path, @schema, added: @added)
+  def open_read(path), do: Store.open(path, @schema, added: @added, then: @version_index)
 
   @doc """
   What an earlier build's table holds that `Sessions` keeps now: per name, from its latest row,
@@ -227,7 +230,7 @@ defmodule CodingAgentFramework.Delegates.Table do
 
         Store.query(db, "DROP TABLE delegates", [])
         Store.query(db, "ALTER TABLE delegates_f129 RENAME TO delegates", [])
-        Store.query(db, @index, [])
+        for index <- [@index, @version_index], do: Store.query(db, index, [])
       end)
     end
 

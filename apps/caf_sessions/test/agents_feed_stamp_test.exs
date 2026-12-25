@@ -17,12 +17,13 @@ defmodule CodingAgentFramework.AgentsFeedStampTest do
   test "an agents file an earlier build made opens with version 0 on its rows" do
     path = path()
 
-    # The file as the build before the feed made it: today's table without `version`, and no
-    # feed tables. An older shape cannot open: `agents_move` is in the schema (F-755d's new-4).
+    # The file as the build before the feed made it: today's table without `version` or its index,
+    # and no feed tables. An older shape cannot open: `agents_move` is in the schema (F-755d's new-4).
     {:ok, old} = Table.open(path)
 
     :ok =
       Exqlite.Sqlite3.execute(old, """
+      DROP INDEX agents_version;
       ALTER TABLE agents DROP COLUMN version;
       DROP TABLE feed_clock; DROP TABLE feed_gone; DROP TABLE feed_floor;
       """)

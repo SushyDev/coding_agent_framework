@@ -898,10 +898,17 @@ defmodule CodingAgentFramework.Prompts do
     if done == :again, do: arm(s, s.clock.() + @sweep_again), else: arm(s)
   end
 
+  @doc false
+  # Public for the test that reads its query plan. A claimed row is an unsettled one, and naming
+  # that too is what lets SQLite read the partial index on them, not every act.
+  def claimed_where do
+    "act = 'answer' AND #{Acts.Table.unsettled()} AND status = 'claimed' AND json_valid(detail)"
+  end
+
   # The ids of answer rows still claimed past their `until`, oldest first, at most `limit`.
   defp overdue(s, now, limit) do
     sql = """
-    SELECT id FROM acts WHERE act = 'answer' AND status = 'claimed' AND json_valid(detail)
+    SELECT id FROM acts WHERE #{claimed_where()}
     AND json_extract(detail, '$.until') <= ?1 ORDER BY id LIMIT ?2
     """
 
@@ -913,8 +920,7 @@ defmodule CodingAgentFramework.Prompts do
 
   defp arm(s) do
     sql = """
-    SELECT min(json_extract(detail, '$.until')) FROM acts
-    WHERE act = 'answer' AND status = 'claimed' AND json_valid(detail)
+    SELECT min(json_extract(detail, '$.until')) FROM acts WHERE #{claimed_where()}
     """
 
     case Store.query(s.adb, sql, []) do
