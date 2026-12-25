@@ -9302,7 +9302,9 @@ without it.
   temporary name in its directory and renamed, so a reader sees the old file or the new one,
   never a part. The tree takes the home's lock and prepares before any part starts, so no
   launch of the tree reads a file while it is written; a running session that reads one reads
-  a whole file. Claude Code
+  a whole file. Then `Sessions.remove_settings/2` removes the own files no session can run on any
+  more (F-895): an ended agent's, one of a name with no row, and a running agent's in an account
+  it moved away from. Claude Code
   2.1.322 does not watch the file `--settings` names: its settings watcher skips that source,
   so a running session takes the new rules at its next start or resume, and `caf_real`'s
   `settings_reread_test.exs` measures whether anything else makes it read the file again.

@@ -295,6 +295,7 @@ defmodule CodingAgentFramework do
          # F-447: every live agent's own file, rebuilt as its launch would build it now.
          waiter = %{port: c.ports.intake, secret_file: c.secret_file},
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
+         {:ok, _} <- Sessions.remove_settings(agents, accounts),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
          :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
          {:ok, test_dbs} <- test_dbs(c, programs, agents) do

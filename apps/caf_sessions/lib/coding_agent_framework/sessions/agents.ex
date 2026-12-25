@@ -71,6 +71,10 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec rows(t) :: [row]
   def rows(%__MODULE__{db: db, host: host}), do: Table.rows(db, host)
 
+  @doc "Every host's rows, each its host, name, kind, status, account and move (`Table.seats/1`)."
+  @spec seats(t) :: [row]
+  def seats(%__MODULE__{db: db}), do: Table.seats(db)
+
   @doc """
   The host's rows whose status is one of `statuses`, oldest first, filtered in the query
   (F-860c): a reader that needs a few statuses reads only them, not every ended agent.

@@ -664,6 +664,16 @@ defmodule CodingAgentFramework.Sessions.Table do
   def rows(db, host), do: select(db, "host = ?1", [host])
 
   @doc """
+  What tells whether an agent's files are still its own (F-895), of every row of every host: a
+  name is free of them only when no host has it. Oldest first, without the rows' long texts.
+  """
+  @spec seats(db) :: [row]
+  def seats(db) do
+    columns = [:host, :name, :kind, :status, :account, :move]
+    Store.select(db, "agents", columns, "1 = 1 ORDER BY id", [])
+  end
+
+  @doc """
   The host's rows that `by` names, oldest first (F-265), filtered in the query:
   `{:session_id, id}`, the row whose current session is `id` (a resume that took a new id
   rewrote the column, so an earlier id finds nothing), or `{:meta, {key, value}}`, the rows
