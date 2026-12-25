@@ -590,14 +590,17 @@ a `permission` prompt, and the `answer` tool answers it.
 
 ### S-75. Compacting
 - **Trigger**: `/compact`, or the next prompt after S-74.
-- **Shows**: a spinner "Compacting conversation" (from the strings; it ended too fast to
-  capture).
-- **Reads**: not measured. **Acts**: `interrupt` if it reads running.
-- **Test**: a summary answer that streams slowly.
+- **Shows**: "✢ Compacting conversation… (0s)" with a tip line under it, over an empty box. The
+  footer says "esc to interrupt". The clock counts from the compaction's start. A failed request
+  puts "✻ API error · retrying in 1s · attempt 1/3" in the spinner's place.
+- **Reads**: running; `Screen.activity/2` gives the verb "Compacting conversation" and the clock,
+  and neither on the retry line. **Acts**: `interrupt`, not measured. *Captured* on 2.1.354.
+- **Test**: a summary answer held back (`ScriptedApi`'s `compact:` with `:hold`).
 
 ### S-76. Compacted
 - **Shows**: "⎿ Compacted (ctrl+o to see full summary)" for `/compact`; then for both, the files
-  read again ("⎿ Read notes.txt (3 lines)") and "Skills restored".
+  read again ("⎿ Read notes.txt (3 lines)") and "Skills restored". On 2.1.354 a line for each
+  compaction hook that ran follows, with the hook's command or URL.
 - **Reads**: idle. **Acts**: as S-13. *Captured.*
 - **Test**: `/compact`, or S-74 then any prompt.
 

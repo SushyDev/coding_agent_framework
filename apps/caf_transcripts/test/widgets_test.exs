@@ -20,13 +20,13 @@ defmodule CodingAgentFramework.TranscriptWidgetsTest do
   defp prompt(uuid, text),
     do: line(%{type: "user", uuid: uuid, message: %{role: "user", content: text}})
 
-  defp boundary(trigger, tokens) do
+  defp boundary(trigger, tokens, more \\ %{}) do
     line(%{
       type: "system",
       uuid: "b1",
       subtype: "compact_boundary",
       content: "Conversation compacted",
-      compactMetadata: %{trigger: trigger, preTokens: tokens}
+      compactMetadata: Map.merge(%{trigger: trigger, preTokens: tokens}, more)
     })
   end
 
@@ -84,6 +84,22 @@ defmodule CodingAgentFramework.TranscriptWidgetsTest do
     File.write!(ctx.path, summary(body(part)))
     {:ok, %{entries: [entry]}} = Transcripts.conversation(ctx.t, ctx.path)
     assert %{trigger: nil, pre_tokens: nil, sections: [_ | _]} = entry.widget.data
+  end
+
+  test "a boundary's size after and its length are kept, nil when absent or no integer", ctx do
+    for {more, kept} <- [
+          {%{postTokens: 2_743, durationMs: 30_039}, {2_743, 30_039}},
+          {%{}, {nil, nil}},
+          {%{postTokens: "2743", durationMs: 1.5}, {nil, nil}}
+        ] do
+      File.write!(ctx.path, boundary("manual", 1_220, more) <> summary(body(@titles)))
+      {:ok, %{entries: [line, entry]}} = Transcripts.conversation(ctx.t, ctx.path)
+
+      for data <- [line.compact, entry.widget.data] do
+        assert {data.post_tokens, data.duration_ms} == kept
+        assert {data.trigger, data.pre_tokens} == {"manual", 1_220}
+      end
+    end
   end
 
   test "a summary with other titles splits; one with a broken numbering is shown whole", ctx do
