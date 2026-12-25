@@ -6948,6 +6948,14 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   the same feature for each one unmarked. A message, a brief or a report the framework hands an
   agent is not typed input. `Break_Records_NoRecord` passes the Stop unmarked and fails
   `RequestKept`; `Break_Records_NoSweep` has no sweep and fails `RequestEventuallyKept`.
+- **Every write leaves a fact** (F-883). The history has one row for a create, a move, a priority
+  or type change, an edit, a link, an unlink, an alias and a delete, with who and when; a call
+  that finds it already so (`{:ok, :already}`, `{:ok, :gone}`) writes nothing and leaves none.
+  `Records.edit/4` changes a title or a body, by the operator or a main session, and its fact
+  `edited` keeps the whole text from before. A link's one fact is of the record it goes from,
+  names the other, keeps both projects as they were, and is in the history of both. A body has no
+  bound, so an edit writes the old one and the new one under the shared file's write lock. A
+  reader of the history passes over a fact whose word it does not know.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or

@@ -9,9 +9,14 @@ defmodule CodingAgentFramework.Records.Table do
     date or files), read back as it was written; a feature's `type` (F-578: one of the
     instance's `types`, or nil, as every row made before it is); `created_by`, `created_at`, `updated_at` (ms)
     and `deleted_at` (ms, a tombstone; nil while live).
-  - `records_facts`: the records' history, one row per create, status move, priority change
-    and delete: `record`, `fact`, `from_status`, `to_status`, `priority`, `mover` (on a status
-    move only, one of `Records.Status.movers/0`), `by` (who asked), `reason` and `at`.
+  - `records_facts`: the records' history, one row per write to a record: `record`, `fact`
+    (`created`, `moved`, `event_not_moved`, `prioritized`, `typed`, `edited`, `linked`,
+    `unlinked`, `aliased`, `deleted`), `from_status`, `to_status`, `priority`, `mover` (on a
+    status move only, one of `Records.Status.movers/0`), `by` (who asked), `reason` and `at`.
+    Since F-883 also `project`, the record's at that write; on `linked` and `unlinked`, whose
+    `record` is the one the link goes from, `other` (the record it goes to), `other_project`
+    and `link_type`; and on `edited` the record's whole `old_title` and `old_body`. A row
+    written before has its record's project, filled in at the first open, and none of the rest.
   - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three.
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
@@ -70,14 +75,32 @@ defmodule CodingAgentFramework.Records.Table do
   @columns ~w(id kind number project title body status blocked_from priority meta type
               created_by created_at updated_at deleted_at)a
 
-  # The columns a later version added: a file made before gains them at its open (F-578).
-  @added ["type TEXT"]
+  # The columns a later version added: a file made before gains them at its open (F-578, F-883).
+  @added [
+    records: ["type TEXT"],
+    records_facts: [
+      "project TEXT",
+      "other INTEGER",
+      "other_project TEXT",
+      "link_type TEXT",
+      "old_title TEXT",
+      "old_body TEXT"
+    ]
+  ]
+
+  # A fact written before F-883 belongs to its record's project, which no act changes.
+  @when_added "UPDATE records_facts SET project = (SELECT r.project FROM records r " <>
+                "WHERE r.id = records_facts.record) WHERE project IS NULL"
+
+  @indexes "CREATE INDEX IF NOT EXISTS records_facts_other ON records_facts (other) " <>
+             "WHERE other IS NOT NULL"
 
   @type db :: Store.db()
 
   @doc "Opens (and creates) the file at `path` with the tables."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema, added: [records: @added])
+  def open(path),
+    do: Store.open(path, @schema, added: @added, when_added: @when_added, then: @indexes)
 
   @doc "The columns of a record's row."
   @spec columns() :: [atom]
@@ -148,11 +171,13 @@ defmodule CodingAgentFramework.Records.Table do
     :ok
   end
 
-  @doc "A record's history, oldest first."
+  @doc "The facts that name record `id`, as their record or as a link's other end, oldest first."
   @spec facts(db, integer) :: [map]
   def facts(db, id) do
-    cols = ~w(id fact from_status to_status priority mover by reason at)a
-    Store.select(db, "records_facts", cols, "record = ?1 ORDER BY id", [id])
+    cols = ~w(id record fact from_status to_status priority mover by reason at project other
+              other_project link_type old_title old_body)a
+
+    Store.select(db, "records_facts", cols, "record = ?1 OR other = ?1 ORDER BY id", [id])
   end
 
   @doc "Every link to or from `id`, as `{from_id, to_id, type}`."
@@ -202,19 +227,22 @@ defmodule CodingAgentFramework.Records.Table do
     if rows == [], do: :gone, else: :removed
   end
 
-  @doc "Adds an alias of record `id`: `:ok`, or `{:taken, id}` when another record has it."
-  @spec add_alias(db, String.t(), integer, integer) :: :ok | {:taken, integer}
+  @doc """
+  Adds an alias of record `id`: `:written`, `:already` when it has it, or `{:taken, id}` when
+  another record has it.
+  """
+  @spec add_alias(db, String.t(), integer, integer) :: :written | :already | {:taken, integer}
   def add_alias(db, name, id, at) do
     case Store.query(db, "SELECT record FROM record_aliases WHERE alias = ?1", [name]) do
       [[^id]] ->
-        :ok
+        :already
 
       [[other]] ->
         {:taken, other}
 
       [] ->
         Store.insert(db, "record_aliases", alias: name, record: id, at: at)
-        :ok
+        :written
     end
   end
 
