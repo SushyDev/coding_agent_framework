@@ -617,6 +617,43 @@ defmodule CodingAgentFramework.Intake.Table do
   end
 
   @doc """
+  What moves `session/4`'s answer, for many sessions in two reads by the indexes (F-877): for
+  each `{account, session_id}` of `sessions` with a row, its newest row's id and the ids of its
+  `PermissionRequest` rows still `held`. A session with no row is left out.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "marks.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.marks(db, "laptop", [{"work", "s1"}])
+      %{}
+  """
+  @spec marks(db, String.t(), [{String.t(), String.t()}]) ::
+          %{{String.t(), String.t()} => {pos_integer, [integer]}}
+  def marks(_db, _host, []), do: %{}
+
+  def marks(db, host, sessions) do
+    accounts = sessions |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    ids = sessions |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+
+    held =
+      db
+      |> Store.query(
+        "SELECT account, session_id, id FROM intake_events WHERE host = ?1 AND hold = 'held' " <>
+          "AND event = 'PermissionRequest' ORDER BY id",
+        [host]
+      )
+      |> Enum.group_by(fn [a, sid, _] -> {a, sid} end, fn [_, _, id] -> id end)
+
+    newest =
+      "SELECT account, session_id, max(id) FROM intake_events WHERE host = ?1 AND account IN " <>
+        "(#{Store.marks(length(accounts), 2)}) AND session_id IN " <>
+        "(#{Store.marks(length(ids), 2 + length(accounts))}) GROUP BY account, session_id"
+
+    for [a, sid, last] <- Store.query(db, newest, [host | accounts] ++ ids),
+        into: %{},
+        do: {{a, sid}, {last, Map.get(held, {a, sid}, [])}}
+  end
+
+  @doc """
   When the newest row of a session was written (ms), or nil for none: whether its hooks spoke
   since a tool call (`HooksSilent`, F-184); `:unread` before a start.
 

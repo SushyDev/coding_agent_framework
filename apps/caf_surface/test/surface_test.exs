@@ -1626,7 +1626,8 @@ defmodule CodingAgentFramework.SurfaceTest do
   @needs %{
     # A row waiting on a busy agent goes once its session file reads idle (F-835).
     # The handover queue judges an agent by its process and its acts (F-788).
-    "registry" => [:sessions, :mover, :mailbox, :handover],
+    # A delegate whose session file moved is walked again (F-877).
+    "registry" => [:sessions, :mover, :mailbox, :handover, :delegates],
     # A headless session's windows and limit are Usage's (F-181); its held request is a
     # permission prompt (F-190).
     "stream" => [
@@ -1685,6 +1686,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     # An allow waits on its session's ConfigChange; an ended agent's rules go (sessions; F-385).
     # A StopFailure or a Stop marks or clears a lost login (F-857).
     # A background call, a stop and a subagent's stop make its command's record (F-888).
+    # A delegate whose session had an event is walked again (F-877).
     "intake" => [
       :prompts,
       :hooks_silent,
@@ -1692,7 +1694,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :interventions,
       :refusals,
       :login_events,
-      :backgrounds
+      :backgrounds,
+      :delegates
     ],
     # An idle turn's waiter is the moment `/mcp reconnect all` can be typed (F-720b).
     "waiters" => [
@@ -1704,7 +1707,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :refusals,
       :reconnects,
       :login_events,
-      :backgrounds
+      :backgrounds,
+      :delegates
     ],
     # A symptom the healer asks about is a remedy prompt (F-182); its answer is the healers'
     # clear (F-183).

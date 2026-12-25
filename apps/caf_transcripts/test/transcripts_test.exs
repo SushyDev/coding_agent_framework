@@ -739,6 +739,20 @@ defmodule CodingAgentFramework.TranscriptsTest do
       {:ok, _} = Transcripts.start_link(opts)
       assert_receive {:cue, %{topic: "transcripts:test:c", ids: []}}
     end
+
+    # F-877: `Delegates` asks at its start, when this reader may be in its first long pass.
+    test "its interval is answered while the reader is held, and none as none", ctx do
+      {:ok, none} = Transcripts.start_link(Keyword.delete(ctx.opts, :interval))
+      assert Transcripts.interval(none) == {:ok, nil}
+      GenServer.stop(none)
+
+      {:ok, held} = Transcripts.start_link(Keyword.put(ctx.opts, :interval, 60_000))
+      :ok = :sys.suspend(held)
+      assert Transcripts.interval(held) == {:ok, 60_000}
+      :ok = :sys.resume(held)
+      GenServer.stop(held)
+      assert Transcripts.interval(held) == {:refused, :no_transcripts}
+    end
   end
 
   # F-325: an idle read wrote its reads row, so it took the file's write lock every interval.
