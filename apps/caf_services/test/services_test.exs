@@ -836,7 +836,13 @@ defmodule CodingAgentFramework.ServicesTest do
       Services.cue(pid, %{topic: :host})
       assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(pid, 30_000)
       assert Process.alive?(pid)
-      assert %{state: "ended"} = row(c, "db")
+      # The settle sends the end again, and its process may outlive that settle on a loaded host.
+      ended = fn ->
+        Services.cue(pid, %{topic: :host})
+        with %{state: "ended"} = row <- row(c, "db"), do: {:ok, row}
+      end
+
+      assert {:ok, _} = await(ended, scaled(10_000))
       assert {:ok, :gone} = gone(service)
     end
   end

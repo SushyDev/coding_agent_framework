@@ -56,7 +56,9 @@ defmodule CodingAgentFramework.SessionsCompactionTest do
     ctx = Map.merge(ctx, %{looks: looks, agents: agents})
 
     sessions = sessions(ctx)
-    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    assert {:ok, %{pid: pid}} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    # A stop is refused while the turn of the start's prompt still runs.
+    SessionsSetup.stored_idle(ctx, pid)
     {:ok, looks: looks, agents: agents, own: sessions}
   end
 

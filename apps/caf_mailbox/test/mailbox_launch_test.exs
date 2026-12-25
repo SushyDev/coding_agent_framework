@@ -388,7 +388,8 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     assert %{kind: "reply", text: "Done."} = Table.answer(ctx.mtable, uuid)
   end
 
-  # A first session's launch, delivered: its session and transcript.
+  # A first session's launch, delivered and its turn over, so a stop is not refused: its session and
+  # transcript.
   defp delivered(ctx, m, text) do
     {:ok, {:queued, id}} = Mailbox.message(m, "d1", "main", text)
     deadline = System.os_time(:millisecond) + 30_000
@@ -398,6 +399,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     {:ok, path} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
     user(path, prompt)
     {:ok, %{status: "delivered"}} = until(ctx, id, &(&1.status == "delivered"))
+    SessionsSetup.stored_idle(ctx, started.pid)
     {sid, path}
   end
 

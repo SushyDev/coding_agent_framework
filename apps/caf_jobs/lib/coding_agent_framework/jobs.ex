@@ -221,6 +221,9 @@ defmodule CodingAgentFramework.Jobs do
   """
   # How long a read of `Jobs`' host work (its start's sweep, a settle) waits on the host.
   @settle_read 2_000
+  # How long the server may take to make, drop or list a job's databases (F-906). Each writes
+  # files, so a host whose disk is loaded takes far longer than for a read. None runs in `Jobs`.
+  @database 30_000
   # How long the compare of a job's copy may take when its end is read late (F-894).
   @late_compare 15_000
   @ended ~w(exited timedout canceled lost refused interrupted)
@@ -1247,7 +1250,7 @@ defmodule CodingAgentFramework.Jobs do
 
     with {:ok, {server, _}} <- server(config, where.host, @call),
          :ok <- put(jobs, id, %{clone: name}),
-         :ok <- Database.clone(ctx, server, name, :empty, @call) do
+         :ok <- Database.clone(ctx, server, name, :empty, @database) do
       {:ok, Database.env(server, name, Database.prefix(config.instance, id))}
     else
       other -> not_cloned(jobs, ctx, id, db, other)
@@ -1269,7 +1272,7 @@ defmodule CodingAgentFramework.Jobs do
     with {:ok, {server, _}} <- server(config, where.host, @call),
          :ok <- Database.template(ctx, server, tpl, step, Keyword.fetch!(opts, :timeout)),
          :ok <- put(jobs, id, %{clone: name}),
-         :ok <- Database.clone(ctx, server, name, tpl, @call) do
+         :ok <- Database.clone(ctx, server, name, tpl, @database) do
       {:ok, Database.env(server, name, Database.prefix(config.instance, id))}
     else
       other -> not_cloned(jobs, ctx, id, db, other)
@@ -2266,8 +2269,8 @@ defmodule CodingAgentFramework.Jobs do
       prefix = Database.prefix(config.instance, row.id)
 
       with {:ok, {server, ctx}} <- server(config, row.host, @settle_read),
-           :ok <- Database.drop_prefix(ctx, server, prefix, @call),
-           :ok <- Database.drop(ctx, server, name, @call),
+           :ok <- Database.drop_prefix(ctx, server, prefix, @database),
+           :ok <- Database.drop(ctx, server, name, @database),
            do: call(jobs, {:dropped, row.id})
     end
   end
@@ -2298,10 +2301,10 @@ defmodule CodingAgentFramework.Jobs do
 
     for {host, %{postgres: _}} <- config.hosts,
         {:ok, {server, ctx}} <- [server(config, host, @settle_read)],
-        {:ok, found} <- [Database.orphans(ctx, server, config.instance, @settle_read)] do
+        {:ok, found} <- [Database.orphans(ctx, server, config.instance, @database)] do
       old = found.legacy
 
-      for build <- found.builds ++ old.builds, do: Database.drop(ctx, server, build, @call)
+      for build <- found.builds ++ old.builds, do: Database.drop(ctx, server, build, @database)
 
       for {prefix, ids} <- [
             {"caf_#{config.instance}_job_", found.clones},
@@ -2309,14 +2312,14 @@ defmodule CodingAgentFramework.Jobs do
           ],
           id <- ids,
           rows[id] not in @open,
-          do: Database.drop(ctx, server, prefix <> id, @call)
+          do: Database.drop(ctx, server, prefix <> id, @database)
 
       for prefix <- found.prefixes,
           not MapSet.member?(open, prefix),
-          do: Database.drop_prefix(ctx, server, prefix, @call)
+          do: Database.drop_prefix(ctx, server, prefix, @database)
 
       for t <- Database.retire(found.templates, config.template_keep, now) ++ old.templates,
-          do: Database.drop_template(ctx, server, t, @call)
+          do: Database.drop_template(ctx, server, t, @database)
     end
   end
 
