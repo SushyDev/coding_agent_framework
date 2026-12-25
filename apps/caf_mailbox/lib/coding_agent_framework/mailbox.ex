@@ -1313,9 +1313,10 @@ defmodule CodingAgentFramework.Mailbox do
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
-         :ok <- Grants.may_use?(s.grants, to),
+         grants = Grants.read(s.grants),
+         :ok <- Grants.may_use?(grants, to),
          # A prompt's notice is its asker's: an agent of the tree, never the framework.
-         :ok <- if(kind == :prompt, do: Grants.may_use?(s.grants, from), else: :ok),
+         :ok <- if(kind == :prompt, do: Grants.may_use?(grants, from), else: :ok),
          from = if(kind == :prompt, do: from, else: @framework),
          # The operator is no agent: nothing would deliver to it.
          true <- to != Grants.operator(s.grants) or {:refused, {:not_an_agent, to}} do
@@ -1343,9 +1344,10 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_binary(from) or {:refused, {:bad, :message}},
          true <- operator != nil or {:refused, :no_operator},
          true <- from != operator or {:refused, {:not_an_agent, from}},
-         :ok <- Grants.may_use?(s.grants, from),
+         grants = Grants.read(s.grants),
+         :ok <- Grants.may_use?(grants, from),
          # Read before the ask is stored, so a tree that cannot name the main stores nothing.
-         {:ok, root} <- if(s.notify_asks, do: Grants.main_of(s.grants, from), else: {:ok, nil}) do
+         {:ok, root} <- if(s.notify_asks, do: Grants.main_of(grants, from), else: {:ok, nil}) do
       row = %{from: from, to: operator, text: JSON.encode!(questions), kind: "ask"}
 
       case put(s, Map.put(row, :uuid, Stream.uuid())) do

@@ -4,10 +4,11 @@ defmodule CodingAgentFramework.Grants do
   `model/tla/Team.tla`: `Edge`, `MayFix`, `MayFixService` and `MayHand`). A pure module: it
   starts no process.
 
-  **The tree** is read from what holds it at each check, never kept: `tree` is a function the
+  **The tree** is read from what holds it at each check, never kept past the request that asked
+  (`read/1`): `tree` is a function the
   embedding app hands `new/1`, of no arguments, that answers one map per agent the framework
   holds, `%{name: String.t(), project: String.t(), parent: String.t() | nil}`: `Sessions`'
-  tree, one function of its agent rows (`Sessions.Agents.read_tree/1`), which the `Tracker`
+  tree, one function of its agent rows (`Sessions.Agents.read_edges/1`), which the `Tracker`
   folds by the same rule. Main sessions are the entries with no parent (`parent: nil`, a
   root): every main session is an agent row of kind `main`. The checks read only `name` and
   `parent`; a name the tree does not hold, a parent with no entry of its own among them, is
@@ -50,9 +51,9 @@ defmodule CodingAgentFramework.Grants do
   """
 
   @enforce_keys [:tree]
-  defstruct [:tree, :operator]
+  defstruct [:tree, :operator, :held]
 
-  @type t :: %__MODULE__{tree: (-> [map]), operator: String.t() | nil}
+  @type t :: %__MODULE__{tree: (-> [map]), operator: String.t() | nil, held: map | nil}
   @type answer :: :ok | {:refused, term}
 
   # `Mailbox`'s sender of a notice; the operator is not the framework.
@@ -82,6 +83,27 @@ defmodule CodingAgentFramework.Grants do
 
     %__MODULE__{tree: tree, operator: operator}
   end
+
+  @doc """
+  `grants` with the tree read now, for a request that makes more than one check: each check of
+  the answer asks that one reading. Keep it no longer than the request, since a later change of
+  the tree is not in it. Reading it again answers it as it is.
+
+      iex> tree = fn ->
+      ...>   send(self(), :read)
+      ...>   [%{name: "app-main", project: "app", parent: nil}]
+      ...> end
+      iex> grants = CodingAgentFramework.Grants.read(CodingAgentFramework.Grants.new(tree))
+      iex> CodingAgentFramework.Grants.main_project(grants, "app-main")
+      {:ok, "app"}
+      iex> CodingAgentFramework.Grants.may_use?(grants, "app-main")
+      :ok
+      iex> Process.info(self(), :message_queue_len)
+      {:message_queue_len, 1}
+  """
+  @spec read(t) :: t
+  def read(%__MODULE__{held: nil} = grants), do: %{grants | held: fold(grants)}
+  def read(%__MODULE__{} = grants), do: grants
 
   @doc "The operator's name, or nil when there is none."
   @spec operator(t) :: String.t() | nil
@@ -337,8 +359,8 @@ defmodule CodingAgentFramework.Grants do
     end)
   end
 
-  # The tree as each delegate's parent, read once per check.
-  defp check(grants, names, rule) do
+  # The tree as each delegate's parent, read now.
+  defp fold(grants) do
     entries = grants.tree.()
     parents = Map.new(entries, &{&1.name, &1.parent})
     two = Enum.find(entries, &(parents[&1.name] != &1.parent))
@@ -346,10 +368,15 @@ defmodule CodingAgentFramework.Grants do
     mains = MapSet.new(for %{name: n, parent: nil} <- entries, do: n)
     projects = Map.new(entries, &{&1.name, &1[:project]})
     tree = %{parents: parents, mains: mains, operator: grants.operator, projects: projects}
+    Map.put(tree, :two, two && two.name)
+  end
+
+  defp check(grants, names, rule) do
+    %{held: %{parents: parents, two: two} = tree} = read(grants)
     op = grants.operator
 
     cond do
-      two -> {:refused, {:two_parents, two.name}}
+      two -> {:refused, {:two_parents, two}}
       op && (Map.has_key?(parents, op) or main?(tree, op)) -> {:refused, {:reserved, op}}
       unknown = Enum.find(names, &(not known?(tree, &1))) -> {:refused, {:unknown_agent, unknown}}
       true -> rule.(tree)

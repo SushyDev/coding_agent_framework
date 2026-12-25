@@ -63,6 +63,41 @@ defmodule CodingAgentFramework.AgentsTest do
     assert length(Agents.rows(agents)) == 2
   end
 
+  # F-900: `Grants` reads three columns of the tree `read_tree/1` answers, by the same rule.
+  test "the edges are the tree's agents: one that ended, and none with no parent or kind" do
+    path = Path.join(CodingAgentFramework.TestHost.test_dir(), "edges.db")
+    {:ok, db} = Table.open(path)
+    {:ok, agents} = Agents.open(path, "h")
+
+    for {name, host, kind, parent, project, status} <- [
+          {"app-main", "h", "main", nil, "app", "declared"},
+          {"no-project", "h", "main", nil, nil, "ended"},
+          {"app-fix", "h", "delegate", "app-main", "app", "running"},
+          {"app-old", "h", "delegate", "app-main", "app", "ended"},
+          {"app-lost", "h", "delegate", nil, "app", "running"},
+          {"app-empty", "h", "delegate", "", "app", "running"},
+          {"app-odd", "h", "other", "app-main", "app", "running"},
+          {"far-main", "other", "main", nil, "app", "running"}
+        ] do
+      Store.insert(db, "agents",
+        name: name,
+        host: host,
+        kind: kind,
+        parent: parent,
+        project: project,
+        status: status,
+        socket: name,
+        started_at: 1,
+        updated_at: 1
+      )
+    end
+
+    edges = Enum.sort_by(Agents.read_edges(agents), & &1.name)
+    tree = Enum.map(Agents.read_tree(agents), &Map.take(&1, [:name, :project, :parent]))
+    assert edges == Enum.sort_by(tree, & &1.name)
+    assert Enum.map(edges, & &1.name) == ~w(app-empty app-fix app-main app-old no-project)
+  end
+
   test "a declared main session is a row of the tree; a delegate names its parent", ctx do
     sessions = start_supervised!(Supervisor.child_spec({Sessions, ctx.opts}, id: :declared))
     {:ok, agents} = Agents.open(ctx.opts[:db], "test")

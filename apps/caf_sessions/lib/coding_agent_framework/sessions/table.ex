@@ -677,6 +677,20 @@ defmodule CodingAgentFramework.Sessions.Table do
   @spec at(db, String.t(), String.t()) :: [row]
   def at(db, host, cwd), do: select(db, "host = ?1 AND cwd = ?2", [host, cwd])
 
+  @doc """
+  Each agent of the host's tree as `%{name, project, parent}`, by `Agents.holds?/1`'s rule, in no
+  order: three columns, so a check of `Grants` never reads or decodes a whole row (F-900).
+  """
+  @spec edges(db, String.t()) :: [map]
+  def edges(db, host) do
+    sql =
+      "SELECT name, project, parent FROM agents WHERE host = ?1 AND " <>
+        "(kind = 'main' OR (kind = 'delegate' AND parent IS NOT NULL))"
+
+    for [name, project, parent] <- Store.query(db, sql, [host]),
+        do: %{name: name, project: project, parent: parent}
+  end
+
   @doc "The host's rows, oldest first."
   @spec rows(db, String.t()) :: [row]
   def rows(db, host), do: select(db, "host = ?1", [host])

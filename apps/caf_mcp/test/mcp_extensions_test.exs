@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     @moduledoc false
     def start_wait(_test), do: 300_000
 
+    def move(_test, "app-main", "app-main", to: nil), do: {:ok, %{moved: true}}
+
     def start_delegate(test, parent, _project, branch, _model, _brief, opts) do
       send(test, {:start, parent, branch, opts[:meta]})
       {:ok, %{id: 9, name: "app-" <> branch, brief_uuid: "b9"}}
@@ -148,6 +150,32 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       post(mcp, token, "tools/call", %{name: name, arguments: args})
 
     JSON.decode!(text)
+  end
+
+  # F-900: a list read every agent's row again for each of the app's tools.
+  test "a list of tools, and a call that checks twice, read the tree once", ctx do
+    test = self()
+
+    tree = fn ->
+      send(test, :tree)
+      ctx.tree.()
+    end
+
+    grants = Grants.new(tree, operator: "op")
+    own = [dir: Path.join(test_dir(), "once"), grants: grants, mover: {StandIn, self()}]
+    opts = Keyword.merge(ctx.opts, own)
+    mcp = start_supervised!(Supervisor.child_spec({MCP, opts}, id: :once))
+
+    for agent <- ~w(app-main app-fix op none) do
+      assert MCP.tools(mcp, agent) == MCP.tools(ctx.mcp, agent)
+      assert_received :tree
+      refute_received :tree
+    end
+
+    # A move asks whether the caller may, then who the target's parent is.
+    assert MCP.call(mcp, "app-main", "move", %{"agent" => "app-main"}) == {:ok, %{moved: true}}
+    assert_received :tree
+    refute_received :tree
   end
 
   test "a tool scoped to one role is listed and callable there, and absent elsewhere",
