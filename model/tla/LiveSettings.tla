@@ -20,7 +20,12 @@
 (*                                                                         *)
 (* A session is told `applied` only by evidence: its post came after our   *)
 (* write, or its launch began after it, the file still holds our value,    *)
-(* and neither its launch file nor its project's file sets the key.        *)
+(* and neither its launch file nor its project's file sets the key. A      *)
+(* session whose own launch file has the declared value is applied by its  *)
+(* start: that file wins. An answer is not for ever: a set-back or a       *)
+(* contested key takes `applied` back in the same step, and the session is *)
+(* judged again. The set-back count belongs to one declaration (`rev`), so *)
+(* declaring again, the same value too, starts it anew.                    *)
 (*                                                                         *)
 (* Models modules not built yet: the part `caf_settings` (F-895's unit 4)  *)
 (* and the file functions of CodingAgentFramework.Accounts (unit 3). It    *)
@@ -51,6 +56,7 @@ CONSTANTS
     MaxBacks,    \* set-backs of the key before it is contested
     MaxTries,    \* merges of one write before the file is busy
     Links,       \* whether the file may be a link: a subset of BOOLEAN
+    Shadows,     \* whether a project's file may set the key: a subset of BOOLEAN
     Break
 
 Breaks == {
@@ -65,24 +71,31 @@ Breaks == {
     "RemoveChanged",   \* a key something else changed is put back too
     "NoHeal",          \* no compare at a post or a turn's end
     "DropFirst",       \* the key leaves the launch files before it is written
-    "NoContest"        \* set-backs have no bound
+    "NoContest",       \* set-backs have no bound
+    "WaitsAnyway",     \* a launch file with the declared value still waits
+    "ByValue",         \* a contested key is compared by value, not by declaration
+    "KeepBefore",      \* a removal cut short keeps `before` when declared again
+    "KeepAnswer"       \* applied stays when the key is set back or contested
 }
 
 ASSUME Break \in Breaks
 ASSUME Links \subseteq BOOLEAN /\ Links # {}
+ASSUME Shadows \subseteq BOOLEAN /\ Shadows # {}
 ASSUME \A n \in {MaxWrites, MaxCrashes} : n \in Nat
 ASSUME MaxBacks \in Nat \ {0} /\ MaxTries \in Nat \ {0}
 
 \* What the configurations name for Decls.
 OneValue == <<1>>
 ChangeThenDrop == <<1, 2, 0>>
+SameTwice == <<1, 1>>
+DropThenDeclare == <<1, 0, 2>>
 
 Other == 9                                   \* a person's value of the key
 Ours == {Decls[i] : i \in 1..Len(Decls)} \ {0}
 ASSUME Other \notin Ours
 
 NoRow == [st |-> "none", value |-> 0, before |-> 0, at |-> 0, backs |-> 0, theirs |-> 0,
-          last |-> 0]
+          last |-> 0, rev |-> 0]
 Idle == [pc |-> "idle", k |-> 0, p |-> 0, new |-> 0, ready |-> 0, tries |-> 0]
 
 VARIABLES
@@ -92,7 +105,8 @@ VARIABLES
     launch,  \* the key's value in the launch files, 0 when it is not there
     n,       \* declarations made so far
     row,     \* the stored row of the key: its state, our value, what was there before, the
-             \* write that put it in force, its set-backs, the other value and the last set-back
+             \* write that put it in force, its set-backs, the other value, the last set-back
+             \* and the declaration (n) it answers
     fw,      \* the framework's write in memory: its step, its copy, its new value
     up,      \* the framework runs
     due,     \* an event asks for a compare
@@ -100,13 +114,16 @@ VARIABLES
     ses,     \* s -> its state, below
     cw,      \* Claude Code's write under way: [s, k, p, what], or NoWrite
     writes,
-    ans,     \* s -> "none", "applied", "waits", "overridden"
+    ans,     \* s -> its answer now to the newest declaration, which its agent's row shows:
+             \* "none", "applied", "waits", "overridden"
     lie,     \* ghost: a session was told applied and ran another value
     lost,    \* ghost: a rename lost a write made before the file was ready
-    robbed   \* ghost: a removal replaced a person's value seen in the file
+    marks    \* ghosts: "robbed", a removal replaced a person's value seen in the file;
+             \* "stale", a new row's `before` is not what the file held; "echo", a session
+             \* wrote our old value back with no row in force, the second loss above
 
 vars == <<file, link, launch, n, row, fw, up, due, crashes, ses, cw, writes, ans, lie, lost,
-          robbed>>
+          marks>>
 
 NoWrite == [s |-> "none", k |-> 0, p |-> 0, what |-> "none"]
 Decl == IF n = 0 THEN 0 ELSE Decls[n]
@@ -124,14 +141,15 @@ Init ==
     /\ up = TRUE
     /\ due = FALSE
     /\ crashes = 0
-    /\ ses \in [Sessions -> [st : {"off"}, had : {0}, shadow : BOOLEAN, runs : {0},
-                             seen : {0}, post : {-1}, begun : {-1}, wrote : {FALSE}]]
+    /\ ses \in [Sessions -> [st : {"off"}, had : {0}, shadow : Shadows, runs : {0},
+                             seen : {0}, sk : {0}, sp : {0}, post : {-1}, begun : {-1},
+                             wrote : {FALSE}]]
     /\ cw = NoWrite
     /\ writes = 0
     /\ ans = [s \in Sessions |-> "none"]
     /\ lie = FALSE
     /\ lost = FALSE
-    /\ robbed = FALSE
+    /\ marks = {}
 
 (* The app and the framework ------------------------------------------------*)
 
@@ -141,13 +159,13 @@ Declare ==
     /\ n' = n + 1
     /\ due' = TRUE
     /\ ans' = [s \in Sessions |-> "none"]
-    /\ UNCHANGED <<file, link, launch, row, fw, up, crashes, ses, cw, writes, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, launch, row, fw, up, crashes, ses, cw, writes, lie, lost, marks>>
 
 \* An event: the file is read and compared with the row and the declaration.
 \* `before` is what the first read found; a resumed first write takes it
 \* again only when the file does not hold our value.
 Row(v) ==
-    IF row.st = "none"
+    IF row.st = "none" \/ (row.st = "removing" /\ file.k # row.value /\ Break # "KeepBefore")
     THEN [NoRow EXCEPT !.st = "fresh", !.value = v, !.before = file.k]
     ELSE IF Break = "BeforeAgain" \/ (row.st = "fresh" /\ file.k # row.value)
     THEN [row EXCEPT !.value = v, !.before = file.k]
@@ -159,45 +177,59 @@ Read(new, tries) ==
            tries |-> tries]
 
 Written == [row EXCEPT !.st = "written", !.at = file.ver]
-SetBack == row.st = "written" /\ row.value = Decl /\ file.k # Decl
+Same == IF Break = "ByValue" THEN row.value = Decl ELSE row.rev = n
+SetBack == row.st = "written" /\ Same /\ row.value = Decl /\ file.k # Decl
+\* The row under a new declaration: its set-backs start anew.
+Anew(r) == [r EXCEPT !.rev = n, !.backs = 0, !.theirs = 0, !.last = 0]
+Mark(name, holds) == marks' = IF holds THEN marks \cup {name} ELSE marks
+\* Applied by the account's file is judged again once that file differs.
+Again ==
+    ans' = [s \in Sessions |-> IF ans[s] = "applied" /\ ses[s].had = 0 /\ Break # "KeepAnswer"
+                               THEN "none" ELSE ans[s]]
 
 Compare ==
     /\ up /\ due /\ fw.pc = "idle"
     /\ due' = FALSE
     /\ \/ /\ link                                    \* never written: the launch files keep it
           /\ launch' = Decl
-          /\ UNCHANGED <<row, fw, robbed>>
+          /\ UNCHANGED <<row, fw, marks, ans>>
        \/ /\ ~link /\ Decl # 0
-          /\ IF row.st = "contested" /\ row.value = Decl
-             THEN UNCHANGED <<row, fw, launch>>
-             ELSE IF row.value = Decl /\ file.k = Decl /\ row.st \in {"written", "writing", "fresh"}
-             THEN /\ row' = IF row.st = "written" THEN row ELSE Written
+          /\ IF row.st = "contested" /\ Same
+             THEN UNCHANGED <<row, fw, launch, marks, ans>>
+             ELSE IF /\ row.value = Decl /\ file.k = Decl
+                     /\ row.st \in {"written", "writing", "fresh", "contested"}
+             THEN /\ row' = LET r == IF row.st = "written" THEN row ELSE Written
+                            IN IF row.rev = n THEN r ELSE Anew(r)
                   /\ launch' = 0
-                  /\ UNCHANGED fw
+                  /\ UNCHANGED <<fw, marks, ans>>
              ELSE IF SetBack /\ row.backs = MaxBacks /\ Break # "NoContest"
              THEN /\ row' = [row EXCEPT !.st = "contested", !.theirs = file.k]
-                  /\ UNCHANGED <<fw, launch>>
+                  /\ Again
+                  /\ UNCHANGED <<fw, launch, marks>>
              ELSE /\ row' = IF Break = "RowAfterFile" /\ row.st = "none" THEN row
-                            ELSE [Row(Decl) EXCEPT !.backs =
-                                    IF SetBack THEN @ + (IF Break = "NoContest" THEN 0 ELSE 1)
-                                    ELSE IF row.value = Decl THEN @ ELSE 0,
-                                  !.theirs = IF SetBack THEN file.k ELSE @,
-                                  !.last = IF SetBack THEN file.ver ELSE @]
+                            ELSE IF SetBack
+                            THEN [Row(Decl) EXCEPT !.theirs = file.k, !.last = file.ver,
+                                    !.backs = @ + (IF Break = "NoContest" THEN 0 ELSE 1)]
+                            ELSE IF row.rev = n THEN Row(Decl) ELSE Anew(Row(Decl))
+                  /\ IF SetBack THEN Again ELSE UNCHANGED ans
+                  /\ Mark("stale", /\ row.st \in {"none", "removing"} /\ row'.st # "none"
+                                   /\ file.k \notin Ours /\ row'.before # file.k)
                   \* The launch files hold the declared value until the file does.
                   /\ launch' = IF Break = "DropFirst" THEN 0
-                               ELSE IF row.st = "none" \/ launch # 0 THEN Decl ELSE launch
+                               ELSE IF row.st \in {"none", "fresh", "removing"} \/ launch # 0
+                               THEN Decl ELSE launch
                   /\ Read(Decl, 1)
-          /\ UNCHANGED robbed
        \/ /\ ~link /\ Decl = 0
           /\ launch' = 0
-          /\ IF row.st = "none" THEN UNCHANGED <<row, fw, robbed>>
+          /\ IF row.st = "none" THEN UNCHANGED <<row, fw, marks>>
              ELSE IF file.k = row.value \/ Break = "RemoveChanged"
              THEN /\ Read(row.before, 1)
                   /\ row' = [row EXCEPT !.st = "removing"]
-                  /\ robbed' = (robbed \/ file.k # row.value)
+                  /\ Mark("robbed", file.k # row.value)
              ELSE /\ row' = NoRow
-                  /\ UNCHANGED <<fw, robbed>>
-    /\ UNCHANGED <<file, link, n, up, crashes, ses, cw, writes, ans, lie, lost>>
+                  /\ UNCHANGED <<fw, marks>>
+          /\ UNCHANGED ans
+    /\ UNCHANGED <<file, link, n, up, crashes, ses, cw, writes, lie, lost>>
 
 \* The new file is ready beside the old one.
 Merge ==
@@ -205,7 +237,7 @@ Merge ==
     /\ fw' = [fw EXCEPT !.pc = IF Break = "BlindRename" THEN "rename" ELSE "check",
                         !.ready = file.ver]
     /\ UNCHANGED <<file, link, launch, n, row, up, due, crashes, ses, cw, writes, ans, lie, lost,
-                   robbed>>
+                   marks>>
 
 \* The second read. A changed file is merged again, at most MaxTries times;
 \* then it is busy, and the launch files carry the value.
@@ -217,6 +249,9 @@ Check ==
        ELSE IF row.st = "removing"
        THEN /\ fw' = Idle /\ due' = TRUE             \* judged again from the file
             /\ UNCHANGED <<row, launch>>
+       ELSE IF file.k = fw.new                       \* another writer put our value there
+       THEN /\ fw' = [fw EXCEPT !.pc = "settle"]
+            /\ UNCHANGED <<row, launch, due>>
        ELSE IF fw.tries < MaxTries
        THEN /\ Read(fw.new, fw.tries + 1)
             /\ row' = IF row.st = "fresh" THEN [row EXCEPT !.before = file.k] ELSE row
@@ -224,7 +259,7 @@ Check ==
        ELSE /\ fw' = Idle
             /\ launch' = fw.new
             /\ UNCHANGED <<row, due>>
-    /\ UNCHANGED <<file, link, n, up, crashes, ses, cw, writes, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, n, up, crashes, ses, cw, writes, ans, lie, lost, marks>>
 
 Rename ==
     /\ up /\ fw.pc = "rename"
@@ -232,7 +267,7 @@ Rename ==
                              !.pver = IF file.p = fw.p THEN @ ELSE file.ver + 1]
     /\ lost' = (lost \/ (file.p # fw.p /\ file.pver <= fw.ready))
     /\ fw' = [fw EXCEPT !.pc = "settle"]
-    /\ UNCHANGED <<link, launch, n, row, up, due, crashes, ses, cw, writes, ans, lie, robbed>>
+    /\ UNCHANGED <<link, launch, n, row, up, due, crashes, ses, cw, writes, ans, lie, marks>>
 
 Settle ==
     /\ up /\ fw.pc = "settle"
@@ -243,7 +278,7 @@ Settle ==
                                   !.before = IF row.st = "none" THEN fw.k ELSE @]
             /\ launch' = 0
     /\ due' = TRUE                                   \* a declaration may have come meanwhile
-    /\ UNCHANGED <<file, link, n, up, crashes, ses, cw, writes, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, n, up, crashes, ses, cw, writes, ans, lie, lost, marks>>
 
 Crash ==
     /\ up /\ crashes < MaxCrashes
@@ -251,14 +286,14 @@ Crash ==
     /\ up' = FALSE
     /\ fw' = Idle
     /\ due' = FALSE
-    /\ UNCHANGED <<file, link, launch, n, row, ses, cw, writes, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, launch, n, row, ses, cw, writes, ans, lie, lost, marks>>
 
 TreeStart ==
     /\ ~up
     /\ up' = TRUE
     /\ due' = TRUE
     /\ UNCHANGED <<file, link, launch, n, row, fw, crashes, ses, cw, writes, ans, lie, lost,
-                   robbed>>
+                   marks>>
 
 (* The sessions -------------------------------------------------------------*)
 
@@ -267,21 +302,30 @@ Launch(s) ==
     /\ up /\ ses[s].st = "off"
     /\ ses' = [ses EXCEPT ![s].st = "starting", ![s].had = launch, ![s].begun = file.ver]
     /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, cw, writes, ans, lie, lost,
-                   robbed>>
+                   marks>>
 
 Reads(s) ==
     /\ ses[s].st = "starting"
-    /\ ses' = [ses EXCEPT ![s].st = "up", ![s].runs = Runs(s, file.k), ![s].seen = file.ver]
+    /\ ses' = [ses EXCEPT ![s].st = "up", ![s].runs = Runs(s, file.k), ![s].seen = file.ver,
+                          ![s].sk = file.k, ![s].sp = file.p]
     /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, cw, writes, ans, lie, lost,
-                   robbed>>
+                   marks>>
 
 \* The watcher sees a change that is not the session's own: it posts, then applies.
 Post(s) ==
     /\ Live(s) /\ ses[s].seen # file.ver
     /\ ses' = [ses EXCEPT ![s].seen = file.ver, ![s].runs = Runs(s, file.k),
+                          ![s].sk = file.k, ![s].sp = file.p,
                           ![s].post = IF up THEN file.ver ELSE @]
     /\ due' = (due \/ (up /\ Break # "NoHeal"))
-    /\ UNCHANGED <<file, link, launch, n, row, fw, up, crashes, cw, writes, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, launch, n, row, fw, up, crashes, cw, writes, ans, lie, lost, marks>>
+
+\* The file was written, and holds again what the session last saw: perhaps no post.
+Quiet(s) ==
+    /\ Live(s) /\ ses[s].seen # file.ver /\ ses[s].sk = file.k /\ ses[s].sp = file.p
+    /\ ses' = [ses EXCEPT ![s].seen = file.ver]
+    /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, cw, writes, ans, lie, lost,
+                   marks>>
 
 \* Claude Code's own write, from session `s`: a person's value of the key (a
 \* `/config` change), or another key.
@@ -289,7 +333,7 @@ WriteReads(s, what) ==
     /\ Live(s) /\ cw = NoWrite /\ writes < MaxWrites
     /\ writes' = writes + 1
     /\ cw' = [s |-> s, k |-> file.k, p |-> file.p, what |-> what]
-    /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, ses, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, ses, ans, lie, lost, marks>>
 
 WriteEnds ==
     /\ cw # NoWrite
@@ -299,16 +343,18 @@ WriteEnds ==
        IN /\ file' = [k |-> k, p |-> p, ver |-> v,
                       pver |-> IF p = file.p THEN file.pver ELSE v]
           /\ ses' = [ses EXCEPT ![cw.s].seen = v, ![cw.s].runs = Runs(cw.s, k),
-                                ![cw.s].wrote = TRUE]
+                                ![cw.s].sk = k, ![cw.s].sp = p, ![cw.s].wrote = TRUE]
+          /\ Mark("echo", /\ k \in Ours /\ file.k # k
+                          /\ row.st \in {"none", "fresh", "removing"})
     /\ cw' = NoWrite
-    /\ UNCHANGED <<link, launch, n, row, fw, up, due, crashes, writes, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<link, launch, n, row, fw, up, due, crashes, writes, ans, lie, lost>>
 
 \* The turn of a session that wrote the file ends: its `Stop` post is the event.
 TurnEnds(s) ==
     /\ up /\ Live(s) /\ ses[s].wrote
     /\ ses' = [ses EXCEPT ![s].wrote = FALSE]
     /\ due' = (due \/ Break # "NoHeal")
-    /\ UNCHANGED <<file, link, launch, n, row, fw, up, crashes, cw, writes, ans, lie, lost, robbed>>
+    /\ UNCHANGED <<file, link, launch, n, row, fw, up, crashes, cw, writes, ans, lie, lost, marks>>
 
 (* The answers --------------------------------------------------------------*)
 
@@ -322,8 +368,12 @@ Evidence(s) ==
 Judge(s) ==
     /\ up /\ Live(s) /\ ans[s] = "none" /\ Decl # 0
     /\ LET blind == Break = "ShadowApplied"
+           own == ses[s].had = Decl /\ Break # "WaitsAnyway"
            inFile == row.st = "written" /\ row.value = Decl /\ file.k = Decl
-       IN \/ /\ ~blind /\ (ses[s].had # 0 \/ link)
+       IN \/ /\ ~blind /\ own
+             /\ ans' = [ans EXCEPT ![s] = "applied"]
+             /\ lie' = (lie \/ ses[s].runs # Decl)
+          \/ /\ ~blind /\ ~own /\ (ses[s].had # 0 \/ link)
              /\ ans' = [ans EXCEPT ![s] = "waits"]
              /\ UNCHANGED lie
           \/ /\ ~blind /\ ses[s].had = 0 /\ ~link /\ (ses[s].shadow \/ row.st = "contested")
@@ -333,13 +383,13 @@ Judge(s) ==
              /\ inFile /\ Evidence(s)
              /\ ans' = [ans EXCEPT ![s] = "applied"]
              /\ lie' = (lie \/ ses[s].runs # Decl)
-    /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, ses, cw, writes, lost, robbed>>
+    /\ UNCHANGED <<file, link, launch, n, row, fw, up, due, crashes, ses, cw, writes, lost, marks>>
 
 Framework == Compare \/ Merge \/ Check \/ Rename \/ Settle \/ TreeStart
 Next ==
     \/ Declare \/ Framework \/ Crash \/ WriteEnds
     \/ \E s \in Sessions :
-         \/ Launch(s) \/ Reads(s) \/ Post(s) \/ TurnEnds(s) \/ Judge(s)
+         \/ Launch(s) \/ Reads(s) \/ Post(s) \/ Quiet(s) \/ TurnEnds(s) \/ Judge(s)
          \/ WriteReads(s, "key") \/ WriteReads(s, "other")
 
 \* The framework's steps, the watcher and a write once begun go on. No person
@@ -360,15 +410,22 @@ TypeOK ==
 
 \* A session told applied ran the declared value then.
 AppliedIsTrue == ~lie
-\* `before` is never a value of ours.
-BeforeIsTheirs == row.st # "none" => row.before \notin Ours
+\* No session waits for a start that would change nothing: its launch file has the value.
+WaitsIsTrue == \A s \in Sessions : ans[s] = "waits" => ses[s].had # Decl
+\* While the key is contested, none reads applied but by its own launch file.
+AnswerIsNow ==
+    row.st = "contested" => \A s \in Sessions : ans[s] = "applied" => ses[s].had = Decl
+\* `before` is never a value of ours, but for the second loss.
+BeforeIsTheirs == row.st # "none" => row.before \notin Ours \/ "echo" \in marks
+\* A key declared again after a removal keeps what the file held then.
+BeforeIsNewest == "stale" \notin marks
 \* Another key's write is lost only between the second read and the rename.
 NoneLost == ~lost
 \* A removal never replaces a value something else set.
-NoneRobbed == ~robbed
-\* Once in force, a declared key is in the launch files, or was seen in the file.
+NoneRobbed == "robbed" \notin marks
+\* Once its declaration was compared, a key is in the launch files, or was seen in the file.
 NeverNowhere ==
-    Decl # 0 /\ row.st # "none" /\ launch = 0 => row.at # 0 \/ row.st = "contested"
+    Decl # 0 /\ row.rev = n /\ row.st # "none" /\ launch = 0 => row.at # 0 \/ row.st = "contested"
 \* Each set-back answers one write of Claude Code, and they are bounded.
 Bounded == file.ver <= writes + Len(Decls) * (1 + MaxBacks) + MaxCrashes
 
@@ -379,10 +436,11 @@ Shown ==
     /\ row.st = "contested" => row.backs = MaxBacks
 
 \* Once everything rests, the file holds the declared value, or the row says
-\* contested, or the launch files carry it; and a removed key is gone from both.
+\* contested under this declaration, or the launch files carry it; and a removed
+\* key is gone from both.
 Rests ==
     IF Decl = 0 THEN launch = 0 /\ row.st = "none"
-    ELSE \/ row.st = "contested"
+    ELSE \/ row.st = "contested" /\ row.rev = n
          \/ launch = Decl
          \/ row.st = "written" /\ row.value = Decl /\ file.k = Decl
 Heals == <>[]Rests
