@@ -25,7 +25,8 @@ defmodule CafRecords.MixProject do
       {:caf_repo_acts, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
       {:caf_store, in_umbrella: true},
-      {:caf_test, in_umbrella: true, only: :test}
+      {:caf_test, in_umbrella: true, only: :test},
+      {:stream_data, "~> 1.4", only: :test}
     ]
   end
 end

@@ -9,6 +9,12 @@ defmodule CodingAgentFramework.Records.Order do
   put, `against/3` a new `blocks` link in every live container that holds both ends. A deleted
   member keeps its place and blocks nothing.
 
+  **A place the operator set holds** (`OperatorOrder`): the link has a `placed_by`, a *pin*. No
+  other caller moves or unlinks that member, nor moves another member across it (`crossed/4`). A
+  member another caller unlinks beside a pin leaves its place in `record_slots` (`leave/3`): linked
+  there again it comes back from that place, so an unlink and a link cross no pin either. The
+  slots go with the container's last pin (`tidy/2`). A deleted member pins nothing.
+
   **Links with no place**, made before the column or by an older version, get one in `seal/1`,
   which each open of the file runs.
 
@@ -83,20 +89,35 @@ defmodule CodingAgentFramework.Records.Order do
     end
   end
 
-  @doc "Puts member `id` of `container` before the member `before`, or at the end for nil."
+  @doc """
+  Puts member `id` of `container` before the member `before`, or at the end for nil. The slots
+  move with the members they stand between, and the member's own is used up.
+  """
   @spec put(Store.db(), integer, integer, integer | nil) :: :ok
-  def put(db, container, id, nil) do
-    Store.query(
-      db,
-      "UPDATE record_links SET place = (SELECT COALESCE(MAX(place), 0) + 1 FROM record_links " <>
-        "WHERE #{@contains}) WHERE #{@contains} AND to_id = ?2",
-      [container, id]
-    )
+  def put(db, container, id, before) do
+    Store.query(db, "DELETE FROM record_slots WHERE container = ?1 AND member = ?2", [
+      container,
+      id
+    ])
 
+    put_at(db, container, id, before)
     :ok
   end
 
-  def put(db, container, id, before) do
+  defp put_at(db, container, id, nil) do
+    last =
+      "SELECT MAX(place) AS place FROM record_links WHERE #{@contains} " <>
+        "UNION ALL SELECT MAX(place) FROM record_slots WHERE container = ?1"
+
+    Store.query(
+      db,
+      "UPDATE record_links SET place = (SELECT COALESCE(MAX(place), 0) + 1 FROM (#{last})) " <>
+        "WHERE #{@contains} AND to_id = ?2",
+      [container, id]
+    )
+  end
+
+  defp put_at(db, container, id, before) do
     [[place]] =
       Store.query(db, "SELECT place FROM record_links WHERE #{@contains} AND to_id = ?2", [
         container,
@@ -110,7 +131,87 @@ defmodule CodingAgentFramework.Records.Order do
       [container, id, place]
     )
 
+    Store.query(
+      db,
+      "UPDATE record_slots SET place = place + 1 WHERE container = ?1 AND place >= ?2",
+      [container, place]
+    )
+  end
+
+  @doc "The members of `container` whose place the operator set, deleted ones too."
+  @spec pins(Store.db(), integer) :: MapSet.t(integer)
+  def pins(db, container) do
+    sql = "SELECT to_id FROM record_links WHERE #{@contains} AND placed_by IS NOT NULL"
+    for [id] <- Store.query(db, sql, [container]), into: MapSet.new(), do: id
+  end
+
+  @doc "Marks member `id`'s place as set by `placed_by`, or by nobody for nil."
+  @spec pin(Store.db(), integer, integer, String.t() | nil) :: :ok
+  def pin(db, container, id, placed_by) do
+    sql = "UPDATE record_links SET placed_by = ?3 WHERE #{@contains} AND to_id = ?2"
+    Store.query(db, sql, [container, id, placed_by])
     :ok
+  end
+
+  @doc """
+  The live pinned members `id` would cross on its way before `before` (nil: the end), in their
+  order: from its place, or from the slot it left. None for a record that has neither.
+  """
+  @spec crossed(Store.db(), integer, integer, integer | nil) :: [integer]
+  def crossed(db, container, id, before) do
+    sql =
+      "WITH was AS (SELECT place FROM record_links WHERE #{@contains} AND to_id = ?2 " <>
+        "UNION ALL SELECT place FROM record_slots WHERE container = ?1 AND member = ?2 LIMIT 1), " <>
+        "goes AS (SELECT place FROM record_links WHERE #{@contains} AND to_id = ?3) " <>
+        "SELECT l.to_id FROM was, record_links l JOIN records r ON r.id = l.to_id " <>
+        "WHERE l.from_id = ?1 AND l.type = 'contains' AND l.placed_by IS NOT NULL AND " <>
+        "r.deleted_at IS NULL AND l.to_id <> ?2 AND " <>
+        "(l.place < was.place) <> (?3 IS NULL OR l.place < (SELECT place FROM goes)) " <>
+        "ORDER BY l.place"
+
+    for [pin] <- Store.query(db, sql, [container, id, before]), do: pin
+  end
+
+  @doc "Keeps the place of member `id`, about to be unlinked, when a live member is pinned there."
+  @spec leave(Store.db(), integer, integer) :: :ok
+  def leave(db, container, id) do
+    if pinned?(db, container) do
+      Store.query(
+        db,
+        "INSERT OR REPLACE INTO record_slots (container, member, place) " <>
+          "SELECT from_id, to_id, place FROM record_links WHERE #{@contains} AND to_id = ?2",
+        [container, id]
+      )
+    end
+
+    :ok
+  end
+
+  @doc "Removes the slots of `container` once no live member is pinned there."
+  @spec tidy(Store.db(), integer) :: :ok
+  def tidy(db, container) do
+    if not pinned?(db, container),
+      do: Store.query(db, "DELETE FROM record_slots WHERE container = ?1", [container])
+
+    :ok
+  end
+
+  @doc "The containers in which `id`'s place is pinned."
+  @spec pinned_in(Store.db(), integer) :: [integer]
+  def pinned_in(db, id) do
+    sql =
+      "SELECT from_id FROM record_links WHERE to_id = ?1 AND type = 'contains' AND " <>
+        "placed_by IS NOT NULL"
+
+    for [container] <- Store.query(db, sql, [id]), do: container
+  end
+
+  defp pinned?(db, container) do
+    sql =
+      "SELECT 1 FROM record_links l JOIN records r ON r.id = l.to_id WHERE l.from_id = ?1 AND " <>
+        "l.type = 'contains' AND l.placed_by IS NOT NULL AND r.deleted_at IS NULL LIMIT 1"
+
+    Store.query(db, sql, [container]) != []
   end
 
   @doc "The first live container in which `blocked` stands before `blocker`, or nil."
@@ -131,7 +232,8 @@ defmodule CodingAgentFramework.Records.Order do
   @doc """
   Gives a place to every member that has none, in one transaction: those with a place first, then
   the others by priority, kind and number, as `list` showed them before there was an order; but a
-  member that blocks another comes before it. With every place there it writes nothing.
+  member that blocks another comes before it. The slots are numbered with them, and one whose
+  member is linked again goes. With every place there it writes nothing.
   """
   @spec seal(Store.db()) :: :ok
   def seal(db) do
@@ -144,10 +246,22 @@ defmodule CodingAgentFramework.Records.Order do
   defp no_place, do: "type = 'contains' AND place IS NULL"
 
   defp number(db) do
+    # An older version links a record again and knows no slot.
+    Store.query(
+      db,
+      "DELETE FROM record_slots WHERE EXISTS (SELECT 1 FROM record_links l WHERE " <>
+        "l.from_id = container AND l.to_id = member AND l.type = 'contains')",
+      []
+    )
+
+    # A slot stands among the members as one that blocks nothing.
     sql =
-      "SELECT l.from_id, l.id, l.to_id, r.deleted_at IS NULL FROM record_links l " <>
-        "JOIN records r ON r.id = l.to_id WHERE l.type = 'contains' AND l.from_id IN " <>
-        "(SELECT from_id FROM record_links WHERE #{no_place()}) ORDER BY l.from_id, " <>
+      "SELECT l.box, l.link, r.id, l.link IS NOT NULL AND r.deleted_at IS NULL FROM " <>
+        "(SELECT from_id AS box, id AS link, to_id AS member, place FROM record_links " <>
+        "WHERE type = 'contains' UNION ALL " <>
+        "SELECT container, NULL, member, place FROM record_slots) l " <>
+        "JOIN records r ON r.id = l.member WHERE l.box IN " <>
+        "(SELECT from_id FROM record_links WHERE #{no_place()}) ORDER BY l.box, " <>
         "l.place IS NULL, l.place, r.priority IS NULL, r.priority, r.kind, r.number"
 
     blocks =
@@ -155,12 +269,20 @@ defmodule CodingAgentFramework.Records.Order do
       |> Store.query("SELECT from_id, to_id FROM record_links WHERE type = 'blocks'", [])
       |> Enum.group_by(&hd/1, &List.last/1)
 
-    for {_container, rows} <- Enum.group_by(Store.query(db, sql, []), &hd/1) do
+    for {container, rows} <- Enum.group_by(Store.query(db, sql, []), &hd/1) do
       link = Map.new(rows, fn [_, link, id, _] -> {id, link} end)
       members = for [_, _, id, live] <- rows, do: {id, live == 1}
 
-      for {id, place} <- members |> sort(blocks) |> Enum.with_index(1),
-          do: Store.update(db, "record_links", link[id], place: place)
+      for {id, place} <- members |> sort(blocks) |> Enum.with_index(1) do
+        if link[id],
+          do: Store.update(db, "record_links", link[id], place: place),
+          else:
+            Store.query(
+              db,
+              "UPDATE record_slots SET place = ?3 WHERE container = ?1 AND member = ?2",
+              [container, id, place]
+            )
+      end
     end
 
     :ok

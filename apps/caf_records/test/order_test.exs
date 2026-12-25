@@ -154,7 +154,7 @@ defmodule CodingAgentFramework.Records.OrderTest do
 
     # Where it stands already: no fact.
     assert {:ok, :already} = Records.place(r, "m", box, c, %{before: a})
-    assert {:ok, :already} = Records.place(r, "op", box, b, %{last: true})
+    assert {:ok, :already} = Records.place(r, "m", box, b, %{last: true})
 
     for project <- ["app", "site", :all] do
       assert {:ok, %{facts: [fact]}} = Records.changes(r, project, since: seen)

@@ -11,15 +11,18 @@ defmodule CodingAgentFramework.Records.Table do
     and `deleted_at` (ms, a tombstone; nil while live).
   - `records_facts`: the records' history, one row per write to a record: `record`, `fact`
     (`created`, `moved`, `event_not_moved`, `prioritized`, `typed`, `edited`, `linked`,
-    `unlinked`, `placed`, `aliased`, `deleted`), `from_status`, `to_status`, `priority`, `mover` (on a
+    `unlinked`, `placed`, `released`, `aliased`, `deleted`), `from_status`, `to_status`, `priority`, `mover` (on a
     status move only, one of `Records.Status.movers/0`), `by` (who asked), `reason` and `at`.
     Since F-883 also `project`, the record's at that write; on `linked` and `unlinked`, whose
     `record` is the one the link goes from, `other` (the record it goes to), `other_project`
-    and `link_type`; on `placed` the member as `record` and its container as `other`; on
+    and `link_type`; on `placed` and `released` the member as `record` and its container as `other`; on
     `linked` and `placed` the member it was put `before`; and on `edited` the record's whole `old_title` and `old_body`. A row
     written before has its record's project, filled in at the first open, and none of the rest.
   - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three, and on a
-    `contains` its member's `place` in the list (F-883, `CodingAgentFramework.Records.Order`).
+    `contains` its member's `place` in the list (F-883, `CodingAgentFramework.Records.Order`)
+    and `placed_by`: `operator` when the operator set that place, else nil.
+  - `record_slots` (F-883): the `place` a `member` left in a `container`, unique on the two, kept
+    while the operator's place of another member stands there.
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
   - `record_marks` (F-430b): each request as it was first read, by its `source`
@@ -59,6 +62,9 @@ defmodule CodingAgentFramework.Records.Table do
     id INTEGER PRIMARY KEY, from_id INTEGER NOT NULL, to_id INTEGER NOT NULL, type TEXT NOT NULL,
     by TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE (from_id, to_id, type));
   CREATE INDEX IF NOT EXISTS record_links_to ON record_links (to_id);
+  CREATE TABLE IF NOT EXISTS record_slots (
+    container INTEGER NOT NULL, member INTEGER NOT NULL, place INTEGER NOT NULL,
+    PRIMARY KEY (container, member));
   CREATE TABLE IF NOT EXISTS record_aliases (
     alias TEXT PRIMARY KEY, record INTEGER NOT NULL, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS record_sequences (kind TEXT PRIMARY KEY, next INTEGER NOT NULL);
@@ -90,7 +96,7 @@ defmodule CodingAgentFramework.Records.Table do
       "old_body TEXT",
       "before INTEGER"
     ],
-    record_links: ["place INTEGER"]
+    record_links: ["place INTEGER", "placed_by TEXT"]
   ]
 
   # A fact written before F-883 belongs to its record's project, which no act changes.

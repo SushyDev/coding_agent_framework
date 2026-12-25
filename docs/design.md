@@ -6985,6 +6985,14 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   is refused `block_order` with the pairs, in every live container that holds both. An older
   file's members get their order at the first open, as they were listed (priority, kind, number),
   but a blocker before what it blocks (`Break_RecordPlans_SealAsListed`). That leaves no fact.
+- **A place the operator set holds** (F-883, `OperatorOrder`). It is one the operator gave with
+  `place/5`, also where the member stood already, or with a link that names a position; `list`
+  shows it as `placed_by: "operator"`. No other caller moves or unlinks that member, or moves
+  another across it: refused `{:operator_placed, keys}`. A member another caller unlinks beside it
+  leaves its place in `record_slots`, which no answer shows, and a link back starts from there
+  (`Break_RecordPlans_UnlinkForgets`). The operator gives a place up with `release: true`, one
+  fact, `released`. The slots go with the container's last such place. A `blocks` link holds
+  against the operator too, and a refused `block_order` names in `placed` whom the operator placed.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
