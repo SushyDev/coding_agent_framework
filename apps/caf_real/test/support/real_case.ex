@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.RealCase do
   require ExUnit.Assertions
 
   alias CodingAgentFramework.Example.{ConfigFile, Run}
-  alias CodingAgentFramework.{Holder, Operator, TestHost, Tmux}
+  alias CodingAgentFramework.{Holder, KeychainStandIn, Operator, TestHost, Tmux}
   alias CodingAgentFramework.Sessions.Agents
 
   @setup "CAF_REAL_SETUP"
@@ -60,6 +60,9 @@ defmodule CodingAgentFramework.RealCase do
   starts on, for a test that needs a field the config file does not name. `given` replaces
   top-level keys of the config file: the CLI tier (`CodingAgentFramework.CliCase`) gives its own
   `home` and `launch`. A home given is the test's own; without one, the home is the setup's.
+
+  A tree whose `launch` names no `claude` runs the real one with this machine's `security`. On
+  macOS it is refused before it starts (`CodingAgentFramework.KeychainStandIn.guard!/3`).
   """
   def start_tree!(name, adjust \\ & &1, given \\ %{}) do
     # The setup's home is the suite's own. A login is kept by its config directory's path
@@ -92,6 +95,12 @@ defmodule CodingAgentFramework.RealCase do
     config = Map.merge(config, given)
     {:ok, c} = ConfigFile.parse(JSON.encode!(config), System.get_env())
     c = adjust.(c)
+    # The CLI tier's own `claude` puts the stand-in on its PATH, and was asked for it.
+    unless given["launch"]["claude"] do
+      release = KeychainStandIn.release(System.fetch_env!("CAF_CLAUDE"))
+      KeychainStandIn.guard!(KeychainStandIn.find(c.env.path), release)
+    end
+
     {:ok, run} = Run.start(c)
     # `on_exit` runs after the test's process has exited: unlinked, the tree outlives it, so the
     # exit hook can end the run's agents through it before stopping it.

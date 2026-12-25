@@ -13,6 +13,13 @@ defmodule CodingAgentFramework.CliCase do
   The CLI's `HOME` is a folder in the test's home too (`cli_home/1`), so no path of the host's
   reaches it; its settings are its account's, caf's `--settings` file and the test's checkout.
 
+  The launch script also puts `CodingAgentFramework.KeychainStandIn` first on the CLI's `PATH`,
+  so a session that runs `security` by name does not reach macOS's keychain. Every session of the
+  tier starts through that script (`start_cli_home!/2`'s `claude`), those a test starts with no
+  tree too. On macOS a home is refused before any session starts when its sessions would find
+  another `security`, or run a release not known to call it by name
+  (`CodingAgentFramework.KeychainStandIn.guard!/3`).
+
   At its end, each test ends every session in its home, whatever state its tree is in
   (`RealCase.end_run/1`): its held programs, and so their dtach masters, and its tmux server. To
   read a failed test's sessions, run it again with `CAF_KEEP_SESSIONS=1`; it prints where they
@@ -27,7 +34,7 @@ defmodule CodingAgentFramework.CliCase do
 
   alias CodingAgentFramework.Example.Run
   alias CodingAgentFramework.Sessions.Limit
-  alias CodingAgentFramework.{RealCase, ScriptedApi, Screen, TestHost, Usage}
+  alias CodingAgentFramework.{KeychainStandIn, RealCase, ScriptedApi, Screen, TestHost, Usage}
 
   # The release `devenv.nix` pins, whose screens the scenarios read (F-506; 2.1.354 since F-749).
   @release "2.1.354"
@@ -71,7 +78,8 @@ defmodule CodingAgentFramework.CliCase do
   Starts the scripted server with `script` and makes a new home for the pinned CLI, with no
   tree: accounts `one` and `two` seeded, and `bin/claude` the launch script. Answers
   `%{home:, api:, claude:}`, `claude` that script's path. `script` may be a function of the
-  home, for a script that names paths in it. Options as `start_cli_tree!/3`'s.
+  home, for a script that names paths in it. Options as `start_cli_tree!/3`'s, and `program:`,
+  what the launch script runs instead of the pinned CLI, which is then no Claude Code.
   """
   def start_cli_home!(script, opts \\ []) do
     home = TestHost.test_dir()
@@ -86,7 +94,12 @@ defmodule CodingAgentFramework.CliCase do
 
     for account <- ~w(one two), do: seed!(Path.join([home, "accounts", account, "claude"]))
     vars = ScriptedApi.env(api) ++ Keyword.get(opts, :env, [])
-    %{home: home, api: api, claude: wrapper!(home, vars)}
+    KeychainStandIn.write!(home)
+    # devenv's pinned CLI, the example config's own default for `launch.claude`.
+    program = opts[:program] || System.fetch_env!("CAF_CLAUDE")
+    release = if opts[:program], do: :none, else: KeychainStandIn.release(program)
+    guard_keychain!(home, vars, release)
+    %{home: home, api: api, claude: wrapper!(home, "claude", vars, program)}
   end
 
   @doc "The CLI's `HOME` in a tree `start_cli_tree!/3` started: a folder in the test's home."
@@ -122,15 +135,23 @@ defmodule CodingAgentFramework.CliCase do
     File.write!(Path.join(dir, ".credentials.json"), JSON.encode!(%{claudeAiOauth: oauth}))
   end
 
-  defp wrapper!(home, vars) do
+  # Asks a launch script like the CLI's own what `security` is, which runs none.
+  defp guard_keychain!(home, vars, release) do
+    ask = Path.join(home, "which-security")
+    File.write!(ask, "#!/bin/sh\ncommand -v security || :\n")
+    File.chmod!(ask, 0o755)
+    {found, 0} = System.cmd(wrapper!(home, "which-security", vars, ask), [])
+    KeychainStandIn.guard!(if(found != "", do: String.trim(found)), release)
+  end
+
+  defp wrapper!(home, name, vars, program) do
     vars = vars ++ [{"DISABLE_TELEMETRY", "1"}, {"DISABLE_ERROR_REPORTING", "1"}]
     words = Enum.map(vars, fn {k, v} -> "'#{k}=#{v}'" end)
-    # devenv's pinned CLI, the example config's own default for `launch.claude`.
-    claude = System.fetch_env!("CAF_CLAUDE")
-    path = Path.join([home, "bin", "claude"])
+    words = [~s("PATH=#{KeychainStandIn.dir(home)}:$PATH") | words]
+    path = Path.join([home, "bin", name])
     File.mkdir_p!(Path.dirname(path))
     env = TestHost.program!(:env)
-    File.write!(path, "#!/bin/sh\nexec #{env} #{Enum.join(words, " ")} '#{claude}' \"$@\"\n")
+    File.write!(path, "#!/bin/sh\nexec #{env} #{Enum.join(words, " ")} '#{program}' \"$@\"\n")
     File.chmod!(path, 0o755)
     path
   end
