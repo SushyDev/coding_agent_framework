@@ -3675,7 +3675,9 @@ run and deadline and what ends it: an app's start for a job `asked`, a cancel or
 for one that may run. A refused move or start is named with what settles it. On a first run,
 git also reads each checkout under the trees (F-907): the repair runs git in each after the copy
 and the rewrite, so a `.git` folder that is no repository would refuse the move hours in. A run
-that goes on from the journal finds the checkouts moved, and its first run read them. Then it moves
+that goes on from the journal finds the checkouts moved, and its first run read them. A caller
+may give the run a `progress` function, which hears each step's begin and end and its walks'
+counts at most once every 10 s, with no path in them (F-907). Then it moves
 each tree (a rename, or across filesystems a copy compared and synced before it is renamed into
 place), renames the folders, and rewrites every old prefix in the new trees' text files, links and
 SQLite values, found by a scan of every text column and never by a list of columns; Claude Code's

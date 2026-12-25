@@ -31,6 +31,9 @@ defmodule Mix.Tasks.Caf.Move do
     * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …);
       a name that is no step is refused, `{:unknown_step, name}`.
 
+  With `--apply`, each step prints a line at its begin and end, and one every 10 s while its
+  walks go on: the step, its counts and the seconds since it began.
+
   `git`, `id`, `ps`, `chown`, `sync` and `cp` are found on `PATH`. The task compiles nothing: compile the project as
   its own user first, so the build stays that user's.
   """
@@ -149,7 +152,13 @@ defmodule Mix.Tasks.Caf.Move do
   end
 
   defp apply_move(move, opts) do
-    case HomeMove.run(move, remove_old: opts[:remove_old] || false, until: opts[:until]) do
+    run_opts = [
+      remove_old: opts[:remove_old] || false,
+      until: opts[:until],
+      progress: &progress/1
+    ]
+
+    case HomeMove.run(move, run_opts) do
       {:ok, steps} ->
         Enum.each(steps, fn {step, what} -> Mix.shell().info("#{step}: #{inspect(what)}") end)
 
@@ -165,6 +174,13 @@ defmodule Mix.Tasks.Caf.Move do
         Enum.each(not_drained(other), &Mix.shell().info(&1))
         Mix.raise("caf.move: #{inspect(other, limit: 1_000)}")
     end
+  end
+
+  # One line per report: the step, its counts and the seconds since it began. No path.
+  @doc false
+  def progress(%{step: step, phase: phase, seconds: seconds} = p) do
+    counts = for key <- [:entries, :files, :bytes], Map.has_key?(p, key), do: "#{key} #{p[key]}"
+    Mix.shell().info(Enum.join(["#{step} #{phase}" | counts], ", ") <> " (#{seconds} s)")
   end
 
   @doc false

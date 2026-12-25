@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
       "-home-me--local-agents"
   """
 
-  alias CodingAgentFramework.HomeMove.Encoded
+  alias CodingAgentFramework.HomeMove.{Encoded, Progress}
   alias Exqlite.Sqlite3
 
   import Bitwise
@@ -137,7 +137,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   entries, in name order, by `File.lstat/1`: a link is an entry, never followed. Answers the
   last `acc`, or `acc` for a `root` that is not there. Options: `skip`, paths not visited;
   `objects: true` walks `.git/objects` too; `on_mount`, `fun.(path, acc)` for an entry on
-  another device than `root`, which is not visited.
+  another device than `root`, which is not visited. `progress`, a `Progress` meter, counts each
+  entry visited as `:entries`.
   """
   @spec walk(String.t(), acc, (String.t(), File.Stat.t(), acc -> acc), keyword) :: acc
         when acc: term
@@ -149,6 +150,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
           skip: Keyword.get(opts, :skip, []),
           objects: Keyword.get(opts, :objects, false),
           on_mount: Keyword.get(opts, :on_mount, fn _path, acc -> acc end),
+          progress: Keyword.get(opts, :progress),
           device: device(stat)
         }
 
@@ -163,6 +165,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   defp entry(path, stat, acc, walker) do
+    Progress.add(walker.progress, :entries, 1)
+
     cond do
       device(stat) != walker.device -> walker.on_mount.(path, acc)
       stat.type == :directory -> directory(path, stat, acc, walker)
@@ -393,7 +397,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
     cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
     # At most this many temporaries, or bytes of them, stand at once under `:filesystem`.
     batch = Keyword.get(opts, :batch, {1_000, 256 * 1_048_576})
-    cx = Map.merge(cx, %{syncs: syncs, sync: opts[:sync], batch: batch})
+
+    cx =
+      Map.merge(cx, %{syncs: syncs, sync: opts[:sync], batch: batch, progress: opts[:progress]})
 
     with {:ok, found} <- batched(roots, cx, fn -> walk_roots(roots, skip, cx) end),
          do: found_in(roots, names, found)
@@ -401,7 +407,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp walk_roots(roots, skip, cx) do
     for root <- roots, reduce: {[], nil} do
-      acc -> walk(root, acc, &entry_in(&1, &2, &3, cx), skip: skip, objects: cx.owners != nil)
+      acc ->
+        walk(root, acc, &entry_in(&1, &2, &3, cx),
+          skip: skip,
+          objects: cx.owners != nil,
+          progress: cx.progress
+        )
     end
   end
 
@@ -590,10 +601,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
         [{:text, path, n} | acc]
 
       {:ok, n} when n > 0 and cx.syncs == :file ->
+        Progress.add(cx.progress, :files, 1)
         File.rename!(written(path, cx.full, stat.mode, true), path)
         [{:text, path, n} | acc]
 
       {:ok, n} when n > 0 ->
+        Progress.add(cx.progress, :files, 1)
         written(path, cx.full, stat.mode, false)
         [{:temp, path, stat.size}, {:text, path, n} | acc]
 
@@ -1182,12 +1195,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   `print` is `fingerprint/1` of `source` as it was copied, for the remove to compare again.
   """
-  @spec move(String.t(), String.t(), String.t(), String.t()) ::
+  @spec move(String.t(), String.t(), String.t(), String.t(), keyword) ::
           {:ok, :renamed | :moved_before}
           | {:ok, {:copied, way} | :copied_before, String.t()}
           | {:refused, term}
           | {:unknown, term}
-  def move(source, target, cp, sync) do
+  def move(source, target, cp, sync, opts \\ []) do
     case {exists?(source), exists?(target)} do
       {true, false} ->
         case File.rename(source, target) do
@@ -1195,7 +1208,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
             {:ok, :renamed}
 
           {:error, :exdev} ->
-            copy(source, target, cp, sync)
+            copy(source, target, cp, sync, opts)
 
           {:error, reason} ->
             raise File.RenameError,
@@ -1209,9 +1222,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
         {:ok, :moved_before}
 
       {true, true} ->
-        digest = digest(source)
+        digest = digest(source, opts)
 
-        if digest == digest(target),
+        if digest == digest(target, opts),
           do: {:ok, :copied_before, print(digest)},
           else: {:refused, {:copy_differs, target}}
 
@@ -1240,17 +1253,18 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Either way keeps each file's and directory's modification time, as a rename does; a link's is
   not kept. Answers `{:ok, {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
-  @spec copy(String.t(), String.t(), String.t(), String.t()) ::
+  @spec copy(String.t(), String.t(), String.t(), String.t(), keyword) ::
           {:ok, {:copied, way}, String.t()} | {:refused, term} | {:unknown, term}
-  def copy(source, target, cp, sync) do
+  def copy(source, target, cp, sync, opts \\ []) do
     partial = target <> @partial
     File.rm_rf!(partial)
     way = clone_probe(source, target, cp)
 
-    with :ok <- copy_entry(source, partial, device(File.lstat!(source)), {way, cp}) do
-      digest = digest(source)
+    with :ok <-
+           copy_entry(source, partial, device(File.lstat!(source)), {way, cp, opts[:progress]}) do
+      digest = digest(source, opts)
 
-      if digest == digest(partial) do
+      if digest == digest(partial, opts) do
         with :ok <- durable(partial, sync, syncs()) do
           File.rename!(partial, target)
           {:ok, {:copied, way}, print(digest)}
@@ -1337,6 +1351,15 @@ defmodule CodingAgentFramework.HomeMove.Files do
               path = Path.join(source, name),
               do: {name, path, File.lstat!(path)}
 
+        # Counted as listed, before their copy: a clone copies a folder's files in one `cp`.
+        Progress.add(elem(how, 2), :entries, length(entries))
+
+        Progress.add(
+          elem(how, 2),
+          :bytes,
+          Enum.sum(for {_, _, s} <- entries, s.type == :regular, do: s.size)
+        )
+
         result =
           with :ok <- copy_files(entries, source, target, device, how),
                do: copy_rest(entries, target, device, how)
@@ -1358,7 +1381,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   # A directory's regular files on the copy's device. By clone, one `cp` takes many of them
   # (F-896): a process per file cost 3.4 ms, the clone itself next to nothing.
-  defp copy_files(entries, source, target, device, {:clone, cp}) do
+  defp copy_files(entries, source, target, device, {:clone, cp, _meter}) do
     files =
       for {_name, path, %File.Stat{type: :regular} = stat} <- entries,
           device(stat) == device,
@@ -1374,12 +1397,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end)
   end
 
-  defp copy_files(_entries, _source, _target, _device, {:bytes, _cp}), do: :ok
+  defp copy_files(_entries, _source, _target, _device, {:bytes, _cp, _meter}), do: :ok
 
   # The rest of a directory: by clone, what `copy_files/5` did not take; by bytes, everything.
   defp copy_rest(entries, target, device, how) do
     Enum.reduce_while(entries, :ok, fn {name, path, stat}, :ok ->
-      if match?({:clone, _}, how) and stat.type == :regular do
+      if match?({:clone, _, _}, how) and stat.type == :regular do
         {:cont, :ok}
       else
         case copy_entry(path, Path.join(target, name), device, how) do
@@ -1445,10 +1468,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp copy_file(source, target, {:bytes, _cp}), do: File.copy!(source, target) && :ok
+  defp copy_file(source, target, {:bytes, _cp, _meter}), do: File.copy!(source, target) && :ok
 
   # A regular file copied alone: a root that is a file, not a directory.
-  defp copy_file(source, target, {:clone, cp}) do
+  defp copy_file(source, target, {:clone, cp, _meter}) do
     case System.cmd(cp, ["--reflink=always", "--preserve=timestamps", "--", source, target],
            stderr_to_stdout: true
          ) do
@@ -1461,10 +1484,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
   A tree's contents, to compare a copy with its source: each directory, file and link by its
   path inside the tree, with its type, its mode (masked with `0o777`, as a copy keeps it), and a
   file's SHA-256 or a link's target. It walks everything on the root's device, `.git/objects`
-  included.
+  included. Option: `progress`, a `Progress` meter, counts the entries.
   """
-  @spec digest(String.t()) :: %{String.t() => tuple}
-  def digest(root) do
+  @spec digest(String.t(), keyword) :: %{String.t() => tuple}
+  def digest(root, opts \\ []) do
     walk(
       root,
       %{},
@@ -1478,13 +1501,14 @@ defmodule CodingAgentFramework.HomeMove.Files do
           _other -> acc
         end
       end,
-      objects: true
+      objects: true,
+      progress: Keyword.get(opts, :progress)
     )
   end
 
   @doc "A short text for a tree's `digest/1`, to keep in the journal and compare later."
-  @spec fingerprint(String.t()) :: String.t()
-  def fingerprint(root), do: print(digest(root))
+  @spec fingerprint(String.t(), keyword) :: String.t()
+  def fingerprint(root, opts \\ []), do: print(digest(root, opts))
 
   defp print(digest) do
     digest
@@ -1542,7 +1566,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
               {n + 1, links, skipped}
           end
         end,
-        objects: true
+        objects: true,
+        progress: Keyword.get(opts, :progress)
       )
 
     with :ok <- chown_links(Keyword.fetch!(opts, :chown), Enum.reverse(links), uid, gid) do

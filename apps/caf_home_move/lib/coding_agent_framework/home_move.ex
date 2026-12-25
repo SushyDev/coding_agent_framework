@@ -80,14 +80,15 @@ defmodule CodingAgentFramework.HomeMove do
       #=> {:ok, [{"move 0", [...]}, …, {"verify", :passed}, {"remove", […]}]}
   """
 
-  alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal}
+  alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal, Progress}
   alias CodingAgentFramework.{Sessions, Store, Stream}
   alias CodingAgentFramework.Store.Places
 
   @programs [:git, :id, :ps, :chown, :sync, :cp]
 
   @enforce_keys [:home, :trees, :renames, :user, :group, :programs]
-  defstruct [:home, :trees, :renames, :user, :group, :programs, chown: true, private: []]
+  # `meter` is the run's own (`Progress`), set by `run/2`: no caller gives it.
+  defstruct [:home, :trees, :renames, :user, :group, :programs, :meter, chown: true, private: []]
 
   @type pair :: {String.t(), String.t()}
   @type t :: %__MODULE__{
@@ -105,7 +106,8 @@ defmodule CodingAgentFramework.HomeMove do
             cp: String.t()
           },
           chown: boolean,
-          private: [String.t()]
+          private: [String.t()],
+          meter: Progress.t() | nil
         }
 
   @doc """
@@ -366,7 +368,9 @@ defmodule CodingAgentFramework.HomeMove do
   Runs the move: the hold and the check, then each step the journal does not hold, in order.
   Options: `remove_old` (`false` unless given) adds the `remove` step; `until` names the last
   step to run, so the operator can go one step at a time (a name that is no step is refused,
-  `{:unknown_step, name}`). Answers `{:ok, [{step, what}]}`, `what` being `:journaled` for a step
+  `{:unknown_step, name}`). `progress`, a function of one map, hears how far each step is
+  (`Progress`): at its begin and end, and from its walks at most once every `progress_every` ms
+  (10,000 unless given). Answers `{:ok, [{step, what}]}`, `what` being `:journaled` for a step
   an earlier run did; the check's refusal, `{:refused, {:git, checkout, status, output}}` for a
   checkout git cannot read on a first run among them; or the first step's `{:refused, {step, reason}}` or
   `{:unknown, {step, reason}}`, its work kept and not journaled.
@@ -374,6 +378,12 @@ defmodule CodingAgentFramework.HomeMove do
   @spec run(t, keyword) :: {:ok, [{String.t(), term}]} | {:refused, term} | {:unknown, term}
   def run(%__MODULE__{} = move, opts \\ []) do
     path = journal(move)
+
+    move = %{
+      move
+      | meter: Progress.new(opts[:progress], Keyword.get(opts, :progress_every, 10_000))
+    }
+
     all = steps(move, Keyword.get(opts, :remove_old, false))
 
     with {:ok, steps} <- until(all, opts[:until]),
@@ -470,7 +480,11 @@ defmodule CodingAgentFramework.HomeMove do
       if MapSet.member?(done, step) do
         {:cont, {:ok, acc ++ [{step, :journaled}]}}
       else
-        case attempt(move, step) do
+        meter = Progress.begin(move.meter, step, counts(step))
+        result = attempt(%{move | meter: meter}, step)
+        Progress.finish(meter)
+
+        case result do
           {:ok, what} ->
             Journal.mark(journal(move), step)
             {:cont, {:ok, acc ++ [{step, what}]}}
@@ -481,6 +495,13 @@ defmodule CodingAgentFramework.HomeMove do
       end
     end)
   end
+
+  # The counts a step's walks keep: a copy counts each pass, the copy and the digests of both
+  # sides. A rename, the repair and the remove's own removals report their begin and end alone.
+  defp counts("move " <> _), do: [:entries, :bytes]
+  defp counts("rewrite"), do: [:entries, :files]
+  defp counts(step) when step in ["chown", "verify", "remove"], do: [:entries]
+  defp counts(_step), do: []
 
   # A file error inside a step is its answer, not a crash: the step is not journaled, and the
   # next run does it again.
@@ -552,7 +573,15 @@ defmodule CodingAgentFramework.HomeMove do
 
     # One walk rewrites and reads the binaries (F-896): the kept logs are read for binaries only.
     syncs = Files.syncs()
-    opts = [kept: kept, binaries: true, sweep: begun, syncs: syncs, sync: move.programs.sync]
+
+    opts = [
+      kept: kept,
+      binaries: true,
+      sweep: begun,
+      syncs: syncs,
+      sync: move.programs.sync,
+      progress: move.meter
+    ]
 
     with {:ok, all} <- Files.rewrite(news(move), mapping(move), skips(move), place(move), opts),
          {binaries, done} = Enum.split_with(all, &match?({:binary, _, _}, &1)),
@@ -605,6 +634,7 @@ defmodule CodingAgentFramework.HomeMove do
     with {:ok, %{uid: uid, gid: gid}} <- ids(move) do
       Enum.reduce_while(news(move), {:ok, []}, fn tree, {:ok, acc} ->
         opts = [chown: move.programs.chown, group_read: tree not in move.private]
+        opts = [progress: move.meter] ++ opts
 
         case Files.own(tree, uid, gid, opts) do
           {:ok, owned} ->
@@ -630,7 +660,7 @@ defmodule CodingAgentFramework.HomeMove do
     with {:ok, []} <- verified(move),
          {:ok, %{entries: entries}} <- Journal.read(journal(move)),
          copies = copies(entries),
-         :ok <- unchanged(copies) do
+         :ok <- unchanged(move, copies) do
       copied = for %{"old" => old} <- copies, Files.exists?(old), do: rm_rf(old)
 
       locks =
@@ -676,7 +706,7 @@ defmodule CodingAgentFramework.HomeMove do
 
   # A move of one entry, with a copy recorded in the journal as soon as it is made.
   defp moved(move, step, old, new) do
-    case Files.move(old, new, move.programs.cp, move.programs.sync) do
+    case Files.move(old, new, move.programs.cp, move.programs.sync, progress: move.meter) do
       {:ok, how, print} ->
         # A copy an earlier run made has its way in that run's record.
         way = if match?({:copied, _}, how), do: elem(how, 1)
@@ -709,13 +739,20 @@ defmodule CodingAgentFramework.HomeMove do
 
   # Each copy's old place is as it was copied, and its new place is there. A copy whose old
   # place is gone was removed by a run that died during the remove.
-  defp unchanged(copies) do
+  defp unchanged(move, copies) do
     Enum.reduce_while(copies, :ok, fn %{"old" => old, "new" => new, "print" => print}, :ok ->
       cond do
-        not Files.exists?(old) -> {:cont, :ok}
-        not Files.exists?(new) -> {:halt, {:refused, {:copy_missing, new}}}
-        Files.fingerprint(old) != print -> {:halt, {:refused, {:changed_since_copy, old}}}
-        true -> {:cont, :ok}
+        not Files.exists?(old) ->
+          {:cont, :ok}
+
+        not Files.exists?(new) ->
+          {:halt, {:refused, {:copy_missing, new}}}
+
+        Files.fingerprint(old, progress: move.meter) != print ->
+          {:halt, {:refused, {:changed_since_copy, old}}}
+
+        true ->
+          {:cont, :ok}
       end
     end)
   end
@@ -785,7 +822,13 @@ defmodule CodingAgentFramework.HomeMove do
     with {:ok, kept} <- kept(move),
          {:ok, ids} <- owner_ids(move),
          {:ok, all} <-
-           Files.scan(roots, mapping(move), skips(move), place(move), [kept: kept] ++ ids),
+           Files.scan(
+             roots,
+             mapping(move),
+             skips(move),
+             place(move),
+             [kept: kept, progress: move.meter] ++ ids
+           ),
          {owners, found} = Enum.split_with(all, &match?({:not_owned, _, _, _}, &1)),
          {:ok, prunable} <- prunable(move, roots),
          {:ok, missing} <- missing_cwds(Path.join(home, Places.caf_db()), roots, move) do

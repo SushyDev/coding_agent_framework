@@ -15,7 +15,7 @@ defmodule CafHomeMove.MixProject do
     ]
   end
 
-  def application, do: [extra_applications: [:crypto]]
+  def application, do: [extra_applications: [:crypto, :logger]]
 
   defp deps do
     [
