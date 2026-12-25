@@ -9508,8 +9508,16 @@ without it.
   - A key leaves the launch files only once it was seen in `settings.json`. While that file is a
     link, is busy or is no JSON object, the launch files keep it, and the log names the account
     and the keys.
-  - The declaration is the one source. Another value found is set back, three times within an
-    hour; then the row is `contested`, and the other value stands until another is declared.
+  - The declaration is the one source (`Accounts.Declared`, one row per host and `rev` in
+    `settings_declared`). A tree start declares the config: the same config keeps the `rev`,
+    another one is a new declaration. An act declares in a running tree. A tree start whose
+    config differs from an act replaces it. If no tree start ever found that act in the config,
+    its row says `not_stored` and the log names it. An act that names `permissions`, `hooks`,
+    `env` or `autoMode` is refused: the config alone declares those, and they are not stored.
+  - A tree start and an act write an account's files by one step (`Accounts.prepare/3`,
+    `Accounts.apply_declared/3`). No part calls the act yet (F-895's unit 4c).
+  - Another value found is set back, three times within an hour. Then the row is `contested`,
+    and the other value stands until a new declaration, of the same value too.
   - A key no longer declared gets the value from before back, or goes when there was none. If
     the file then holds another value than ours, that one stays.
   - An import stores the person's value of such a key in its row first, then writes the file.

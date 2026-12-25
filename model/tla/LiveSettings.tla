@@ -141,7 +141,8 @@ VARIABLES
     launch,  \* the key's value in the launch files, 0 when it is not there
     n,       \* how many of the app's values it has declared or put in its config
     conf,    \* the value in the app's config
-    decl,    \* the stored declaration: [k: its value, rev: its number, in: the config has it]
+    decl,    \* the stored declaration: [k: its value, rev: its number, seen: a tree start
+             \* found it in the config, in: the config had it, a ghost]
     boot,    \* the config's value at this tree's start, kept for the break BootConfig alone
     told,    \* an act replaced by a tree start is said to have never been in the config
     row,     \* the stored row of the key: its state, our value, what was there before, the
@@ -185,7 +186,7 @@ Init ==
     /\ launch = 0
     /\ n = 0
     /\ conf = 0
-    /\ decl = [k |-> 0, rev |-> 0, in |-> TRUE]
+    /\ decl = [k |-> 0, rev |-> 0, seen |-> TRUE, in |-> TRUE]
     /\ boot = 0
     /\ told = FALSE
     /\ row = NoRow
@@ -212,7 +213,8 @@ Declare(stored) ==
     /\ up /\ n < Len(Decls)
     /\ n' = n + 1
     /\ conf' = IF stored THEN Decls[n + 1] ELSE conf
-    /\ decl' = [k |-> Decls[n + 1], rev |-> decl.rev + 1, in |-> conf' = Decls[n + 1]]
+    /\ decl' = [k |-> Decls[n + 1], rev |-> decl.rev + 1, seen |-> FALSE,
+                in |-> conf' = Decls[n + 1]]
     /\ due' = TRUE
     /\ ans' = [s \in Sessions |-> "none"]
     /\ UNCHANGED <<file, link, launch, boot, told, row, fw, up, crashes, ses, cw, writes, lie,
@@ -364,13 +366,15 @@ TreeStart ==
     /\ up' = TRUE
     /\ due' = TRUE
     /\ boot' = IF Break = "BootConfig" THEN conf ELSE boot
-    /\ LET lostAct == conf # Decl /\ ~decl.in
-       IN /\ told' = (told \/ (lostAct /\ Break # "SilentRevert"))
-          /\ Mark("reverted", lostAct)
+    \* The framework cannot see whether the app stored an act. It knows only the acts
+    \* a tree start found in the config, and says every other one it replaces.
+    /\ LET replaced == conf # Decl
+       IN /\ told' = (told \/ (replaced /\ ~decl.seen /\ Break # "SilentRevert"))
+          /\ Mark("reverted", replaced /\ ~decl.in)
           /\ IF conf = Decl
-             THEN /\ decl' = [decl EXCEPT !.in = TRUE]
+             THEN /\ decl' = [decl EXCEPT !.seen = TRUE, !.in = TRUE]
                   /\ UNCHANGED ans
-             ELSE /\ decl' = [k |-> conf, rev |-> decl.rev + 1, in |-> TRUE]
+             ELSE /\ decl' = [k |-> conf, rev |-> decl.rev + 1, seen |-> TRUE, in |-> TRUE]
                   /\ ans' = [s \in Sessions |-> "none"]
     /\ UNCHANGED <<file, link, launch, n, conf, row, fw, crashes, ses, cw, writes, lie, lost>>
 

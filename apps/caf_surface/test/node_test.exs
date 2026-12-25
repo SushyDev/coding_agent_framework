@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.NodeTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
-  alias CodingAgentFramework.{Accounts.LiveKeys, Prompts, Tmux}
+  alias CodingAgentFramework.{Accounts.Declared, Accounts.LiveKeys, Prompts, Tmux}
 
   # The order an instance started its parts in before the tree was split in two lists, with
   # `waits` (F-888), added since.
@@ -109,6 +109,9 @@ defmodule CodingAgentFramework.NodeTest do
     for _ <- 1..2 do
       start(c)
       assert {:ok, %{"idleCompaction" => %{state: :written, rev: 1}}} = LiveKeys.read(at)
+      # The same config again is the same declaration.
+      assert {:ok, %{rev: 1, by: "config", settings: declared}} = Declared.newest(at)
+      assert declared == c.claude_settings
       refute_file(c, "caf.db")
       stop(c)
     end

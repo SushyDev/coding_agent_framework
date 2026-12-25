@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
      accounts: accounts,
      dir: dir,
      user: Path.join(dir, "settings.json"),
-     live: %{db: db, host: "ws"},
+     live: %{db: db, host: "ws", rev: 1},
      at: %{db: db, host: "ws", account: "work"}}
   end
 
@@ -139,8 +139,8 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
       refute Map.has_key?(launch(ctx, :parent), @key)
     end
 
-    # Another declared value does.
-    assert {:ok, _} = prepare(ctx, %{@key => true})
+    # A new declaration does.
+    assert {:ok, _} = prepare(ctx, %{@key => true}, rev(ctx, 2))
     assert %{state: :written, value: true, rev: 2, set_backs: []} = row(ctx)
   end
 
@@ -149,21 +149,21 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     write!(ctx.user, %{@key => true})
 
     # Cut before the file: the row is fresh. What the person sets meanwhile is `before`.
-    {fresh, _} = LiveKeys.decide(%{}, %{@key => true}, declared, 1)
-    :ok = LiveKeys.store(ctx.at, %{}, fresh)
+    {fresh, _} = LiveKeys.decide(%{}, %{@key => true}, %{rev: 1, keys: declared}, 1)
+    :ok = LiveKeys.store(ctx.at, %{}, fresh, wait: 1_000)
     write!(ctx.user, %{"theme" => "dark"})
     assert {:ok, _} = prepare(ctx, declared)
     assert %{state: :written, before: :error, rev: 1} = row(ctx)
 
     # Cut after the file: our own value is never taken as `before`.
     {:ok, written} = LiveKeys.read(ctx.at)
-    :ok = LiveKeys.store(ctx.at, written, fresh)
+    :ok = LiveKeys.store(ctx.at, written, fresh, wait: 1_000)
     assert {:ok, _} = prepare(ctx, declared)
     assert %{state: :written, before: {:ok, true}} = row(ctx)
 
     # A removal cut after its file, then declared again: `before` is what the file holds now.
     {:ok, written} = LiveKeys.read(ctx.at)
-    :ok = LiveKeys.store(ctx.at, written, put_in(written[@key].state, :removing))
+    :ok = LiveKeys.store(ctx.at, written, put_in(written[@key].state, :removing), wait: 1_000)
     write!(ctx.user, %{})
     assert {:ok, _} = prepare(ctx, declared)
     assert %{state: :written, before: :error} = row(ctx)
@@ -188,7 +188,7 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     cut!(ctx, %{@key => true})
     assert %{state: :writing, value: true, was: {:ok, false}} = row(ctx)
 
-    assert {:ok, _} = prepare(ctx, %{@key => false})
+    assert {:ok, _} = prepare(ctx, %{@key => false}, rev(ctx, 3))
     assert read!(ctx.user)[@key] == false
     assert %{state: :written, value: false, was: :error, before: :error, rev: 3} = row(ctx)
 
@@ -198,11 +198,42 @@ defmodule CodingAgentFramework.AccountsLiveKeysTest do
     assert read!(ctx.user)[@key] == true
   end
 
+  test "an act writes a prepared account's files by the start's own step", ctx do
+    act = fn value, rev ->
+      data = %{settings: %{@key => value, "theme" => "x"}, live: %{ctx.live | rev: rev}}
+      Accounts.apply_declared(ctx.accounts, "work", data)
+    end
+
+    assert act.(true, 2) == {:refused, {:not_prepared, "work"}}
+    refute File.exists?(ctx.user)
+
+    assert {:ok, _} = prepare(ctx, %{@key => false})
+    assert act.(true, 2) == {:ok, %{in_settings: [@key], skipped: nil}}
+    assert read!(ctx.user)[@key] == true
+    assert %{state: :written, value: true, rev: 2} = row(ctx)
+    assert %{"theme" => "x"} = parent = launch(ctx, :parent)
+    refute Map.has_key?(parent, @key)
+
+    # A file that is no JSON object is refused before anything is written.
+    File.write!(ctx.user, "[1]")
+    assert act.(false, 3) == {:refused, {:not_settings, ctx.user}}
+    assert {row(ctx).rev, launch(ctx, :parent), File.read!(ctx.user)} == {2, parent, "[1]"}
+
+    # A link is not written, and the launch files carry the key.
+    target = Path.join(ctx.dir, "elsewhere.json")
+    File.rename!(ctx.user, target)
+    File.ln_s!(target, ctx.user)
+    assert act.(false, 3) == {:ok, %{in_settings: [], skipped: {:symlink, ctx.user}}}
+    assert launch(ctx, :parent)[@key] == false
+  end
+
+  defp rev(ctx, rev), do: %{live: %{ctx.live | rev: rev}}
+
   # A tree that died with its rows stored and its file not written.
   defp cut!(ctx, declared) do
     {:ok, rows} = LiveKeys.read(ctx.at)
-    {new, _} = LiveKeys.decide(rows, read!(ctx.user), declared, 1)
-    :ok = LiveKeys.store(ctx.at, rows, new)
+    {new, _} = LiveKeys.decide(rows, read!(ctx.user), %{rev: 2, keys: declared}, 1)
+    :ok = LiveKeys.store(ctx.at, rows, new, wait: 1_000)
   end
 
   test "a linked settings.json leaves the key in the launch files, then takes it", ctx do

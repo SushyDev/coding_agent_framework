@@ -262,7 +262,8 @@ defmodule CodingAgentFramework do
          {:ok, c} <- tools(c, programs),
          {:ok, accounts} <- Accounts.new(c.home, c.accounts),
          {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
-         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets)) do
+         {:ok, declared} <- declare(c),
+         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets), declared.rev) do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock}
       Supervisor.start_link(__MODULE__, Map.put(w, :db, Config.path(c, Places.node_db())))
     end
@@ -307,7 +308,8 @@ defmodule CodingAgentFramework do
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
          {:ok, secrets} <- Intake.secrets(c.secret_file, c.previous_secret),
          secret = Intake.Secrets.current(secrets),
-         :ok <- prepare(c, accounts, programs, secret),
+         {:ok, declared} <- declare(c),
+         :ok <- prepare(c, accounts, programs, secret, declared.rev),
          # F-447: every live agent's own file, rebuilt as its launch would build it now.
          waiter = %{port: c.ports.intake, secret_file: c.secret_file},
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
@@ -3645,7 +3647,14 @@ defmodule CodingAgentFramework do
     ArgumentError -> nil
   end
 
-  defp prepare(c, accounts, programs, secret) do
+  # F-895: a tree start declares the config, and says so when that replaces an act.
+  defp declare(c) do
+    at = %{db: home_db(c), host: c.workstation}
+    now = System.os_time(:millisecond)
+    Accounts.Declared.start(at, c.claude_settings, c.claude_settings_by_kind, now)
+  end
+
+  defp prepare(c, accounts, programs, secret, rev) do
     tools = [:pre_tool_use | Config.hooks(c) -- [:pre_tool_use]]
     intake = %{port: c.ports.intake, secret: secret, secret_file: c.secret_file, tools: tools}
     # F-433: the shared settings go under the framework's own, which `Accounts` puts over them.
@@ -3655,7 +3664,7 @@ defmodule CodingAgentFramework do
       settings: c.claude_settings,
       by_kind: c.claude_settings_by_kind,
       # F-895: the rows of the keys written into each account's own `settings.json`.
-      live: %{db: home_db(c), host: c.workstation}
+      live: %{db: home_db(c), host: c.workstation, rev: rev}
     }
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->

@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
       (something insists on another value, so the framework writes no more) or `removing`;
     * `was`, our older value that `value` replaces, JSON: the file holds it until the change
       reaches the file, and so may still hold it after a crash. NULL once `value` was seen there;
-    * `rev`, which goes up with each new declaration of the key, and `written_at` (ms);
+    * `rev`, the declaration (`Accounts.Declared`) the row answers, and `written_at` (ms);
     * `set_backs`, the times (ms, a JSON list) the declared value was put back, those of one
       hour, and `theirs`, the other value found last, NULL when the key was gone.
 
@@ -25,11 +25,12 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   text, and `HomeMove.Encoded` declares none.
 
   A row is stored before its file is written, so after a crash the framework knows the key is
-  its own. `decide/4` is pure; `Accounts.prepare/3` calls it at a tree start, and
+  its own. `decide/4` is pure; `Accounts` calls it at a tree start and for an act, and
   `Mains.Import` reads the rows to tell the framework's file from a person's.
 
       iex> alias CodingAgentFramework.Accounts.LiveKeys
-      iex> {rows, settings} = LiveKeys.decide(%{}, %{"theme" => "dark"}, %{"idleCompaction" => false}, 1)
+      iex> declared = %{rev: 1, keys: %{"idleCompaction" => false}}
+      iex> {rows, settings} = LiveKeys.decide(%{}, %{"theme" => "dark"}, declared, 1)
       iex> {rows["idleCompaction"].state, settings}
       {:fresh, %{"idleCompaction" => false, "theme" => "dark"}}
       iex> LiveKeys.settled(rows, 2)["idleCompaction"].state
@@ -112,25 +113,28 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
 
   @doc """
   Compares the file's `settings` with `rows` and the `declared` keys at `now` (ms), and answers
-  the rows to store and the settings to write. The rows are stored first.
+  the rows to store and the settings to write. The rows are stored first. `declared` is the
+  declaration's `rev` and its live `keys` (`declared/2`).
 
   - A key with no row starts one, with what the file holds as its `before`.
   - A written key that holds another value is set back. After three set-backs within an hour it
-    is `contested`: the file is left as it is until another value is declared.
+    is `contested`: the file is left as it is until a declaration of another `rev`, of the same
+    value too, which starts the set-backs anew.
   - A key no longer declared gets its `before` back when the file still holds our value, or the
     older one of a change that was cut short. When it holds another, that one is the person's and
     stays, and the row goes.
   """
-  @spec decide(rows, map, %{String.t() => boolean}, integer) :: {rows, map}
-  def decide(rows, settings, declared, now) do
-    (Map.keys(rows) ++ Map.keys(declared))
+  @spec decide(rows, map, %{rev: pos_integer, keys: %{String.t() => boolean}}, integer) ::
+          {rows, map}
+  def decide(rows, settings, %{rev: rev, keys: keys}, now) do
+    (Map.keys(rows) ++ Map.keys(keys))
     |> Enum.uniq()
     |> Enum.reduce({rows, settings}, fn key, {rows, settings} ->
       held = Map.fetch(settings, key)
 
-      case declared do
+      case keys do
         %{^key => value} ->
-          row = wanted(rows[key], value, held, now)
+          row = wanted(rows[key], value, held, rev, now)
 
           settings =
             if row.state == :contested, do: settings, else: put(settings, key, {:ok, value})
@@ -154,16 +158,16 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
   defp put(settings, key, {:ok, value}), do: Map.put(settings, key, value)
   defp put(settings, key, :error), do: Map.delete(settings, key)
 
-  defp wanted(nil, value, held, _now), do: fresh(value, held, 1)
+  defp wanted(nil, value, held, rev, _now), do: fresh(value, held, rev)
 
   # A removal cut short, and the key declared again: `before` holds only if our value does.
-  defp wanted(%{state: :removing} = row, value, held, _now) do
+  defp wanted(%{state: :removing} = row, value, held, rev, _now) do
     if ours?(row, held),
-      do: anew(row, value, held),
-      else: fresh(value, held, row.rev + 1)
+      do: anew(row, value, held, rev),
+      else: fresh(value, held, rev)
   end
 
-  defp wanted(%{value: value} = row, value, held, now) do
+  defp wanted(%{value: value, rev: rev} = row, value, held, rev, now) do
     case row.state do
       :contested -> row
       _ when held == {:ok, value} -> row
@@ -173,11 +177,15 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     end
   end
 
-  # Another value is a new declaration, and its set-backs start anew.
-  defp wanted(%{state: :fresh} = row, value, held, _now) when held != {:ok, row.value},
-    do: fresh(value, held, row.rev + 1)
+  # A new declaration, and its set-backs start anew.
+  defp wanted(%{state: :fresh} = row, value, held, rev, _now) when held != {:ok, row.value},
+    do: fresh(value, held, rev)
 
-  defp wanted(row, value, held, _now), do: anew(row, value, held)
+  # The file already has it: nothing is written, so `written_at` stays the time of our write.
+  defp wanted(%{state: :written, value: value} = row, value, {:ok, value}, rev, _now),
+    do: %{row | rev: rev, theirs: :error, set_backs: []}
+
+  defp wanted(row, value, held, rev, _now), do: anew(row, value, held, rev)
 
   defp set_back(row, held, now) do
     recent = Enum.filter(row.set_backs, &(&1 > now - @hour))
@@ -200,9 +208,9 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
     }
   end
 
-  defp anew(row, value, held) do
+  defp anew(row, value, held, rev) do
     was = if value != row.value and held == {:ok, row.value}, do: held, else: row.was
-    row = %{row | value: value, was: was, state: :writing, rev: row.rev + 1}
+    row = %{row | value: value, was: was, state: :writing, rev: rev}
     %{row | theirs: :error, set_backs: []}
   end
 
@@ -229,12 +237,14 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
 
   @doc """
   Stores what changed from `old` to `new`, all or nothing. Only the changed columns of a row are
-  written, so a `before` an import stores meanwhile stays.
+  written, so a `before` an import stores meanwhile stays. `wait:` is how long, in ms, it waits
+  for a busy file: a tree's start needs this write and waits as an open does
+  (`Store.start_bound/0`), and an act in a running tree does not (`Store.busy_bound/0`).
   """
-  @spec store(at, rows, rows) :: :ok | {:refused, {:sqlite, term}}
-  def store(_at, same, same), do: :ok
+  @spec store(at, rows, rows, wait: pos_integer) :: :ok | {:refused, {:sqlite, term}}
+  def store(_at, same, same, wait: _), do: :ok
 
-  def store(at, old, new) do
+  def store(at, old, new, wait: wait) do
     set = fn db ->
       for {key, _} <- old, not is_map_key(new, key) do
         Store.query(db, "DELETE FROM #{@table} WHERE #{own(1)}", ids(at, key))
@@ -243,8 +253,7 @@ defmodule CodingAgentFramework.Accounts.LiveKeys do
       for {key, row} <- new, row != old[key], do: save(db, at, key, old[key], row)
     end
 
-    # A tree's start needs this write, so it waits for a busy file as an open does.
-    write(at, set, Store.start_bound())
+    write(at, set, wait)
   end
 
   @doc """

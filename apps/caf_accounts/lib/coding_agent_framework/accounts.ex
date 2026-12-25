@@ -149,7 +149,8 @@ defmodule CodingAgentFramework.Accounts do
   logged (F-447). The account's own `settings.json` gets the rules of `managed_rules/1` it lacks;
   a link there, or a file that is no JSON object, is left as it is and logged.
 
-  With `:live` (`%{db: path, host: host}`, the file and the host of `LiveKeys`' rows) that file
+  With `:live` (`%{db: path, host: host, rev: rev}`: the file and the host of `LiveKeys`' rows,
+  and the `rev` of the declaration (`Accounts.Declared`) that `:settings` are) that file
   also gets the live keys of `:settings` (F-895), which running sessions then take up with no
   restart. `:settings` still says the value: another one there is set back, up to
   `LiveKeys.decide/4`'s bound. A live key leaves the launch files only once it was seen in
@@ -166,6 +167,56 @@ defmodule CodingAgentFramework.Accounts do
   """
   @spec prepare(t, String.t(), map) :: {:ok, Account.t()} | {:refused, term} | {:unknown, term}
   def prepare(%__MODULE__{} = accounts, name, data) when is_map(data) do
+    with {:ok, step} <- step(accounts, name, data),
+         :ok <- mkdir(Path.join(step.dir, "framework")),
+         :ok <- Enum.reduce_while(step.line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
+         :ok <- write_all(step.line.files),
+         :ok <- refresh_overlays(step.dir),
+         {:ok, done} <- live_step(step, CodingAgentFramework.Store.start_bound()) do
+      # No file of a person's stops a start: the launch files keep what it lacks.
+      if done.skipped, do: Logger.warning("caf accounts: " <> skipped_text(step.live, done))
+      {:ok, step.account}
+    end
+  end
+
+  @doc """
+  Writes the settings an act declared in a running tree (`Accounts.Declared.act/4`) into a
+  prepared account's files, by the same step a tree start takes (F-895): the launch files, then
+  the live keys into the account's own `settings.json`, then the launch files without them.
+  `data` is `prepare/3`'s, with the declared `:settings` (`Declared.settings/2`) and its `rev`.
+
+  Answers `{:ok, %{in_settings: keys, skipped: reason | nil}}`: the live keys that
+  `settings.json` has in force, and why it was not written, such as `{:symlink, path}`, when the
+  launch files keep them. A `settings.json` that is no JSON object is refused with
+  `{:refused, {:not_settings, path}}` and an account that is not prepared as `ready/2` does,
+  both before anything is written. `{:refused, {:sqlite, reason}}` when the rows' file stays
+  busy: each write to it waits `Store.busy_bound/0` and no longer. The launch files may then have
+  the new values already, and the next call goes on from there.
+
+      Accounts.apply_declared(accounts, "work", data)
+      #=> {:ok, %{in_settings: ["idleCompaction"], skipped: nil}}
+  """
+  @spec apply_declared(t, String.t(), map) ::
+          {:ok, %{in_settings: [String.t()], skipped: term}} | {:refused, term} | {:unknown, term}
+  def apply_declared(%__MODULE__{} = accounts, name, data) when is_map(data) do
+    with {:ok, _} <- ready(accounts, name),
+         {:ok, step} <- step(accounts, name, data),
+         :ok <- readable(step.dir),
+         do: live_step(step, CodingAgentFramework.Store.busy_bound())
+  end
+
+  # The change answers no settings, so `update/3` reads and checks the file and writes nothing.
+  defp readable(dir) do
+    case UserFile.update(Path.join(dir, "settings.json"), fn _settings -> :readable end) do
+      :readable -> :ok
+      {:skip, _} -> :ok
+      failed -> failed
+    end
+  end
+
+  # What a tree start and an act both write an account's settings from. Nothing is written yet,
+  # and data that cannot be encoded is refused here.
+  defp step(accounts, name, data) do
     settings = Map.get(data, :settings, %{})
 
     with {:ok, kinds} <- by_kind(Map.get(data, :by_kind, %{})),
@@ -179,17 +230,22 @@ defmodule CodingAgentFramework.Accounts do
            shared = Map.drop(settings, out)
            encode(account, shared, kinds, own, Map.get(data, :mcp_servers, %{}))
          end,
-         live = live(name, data, settings, kinds),
-         {:ok, out} <- out(account, live),
-         {:ok, texts} <- files.(out),
-         :ok <- mkdir(Path.join(dir, "framework")),
-         :ok <- Enum.reduce_while(line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
-         :ok <- write_all(line.files ++ texts),
-         :ok <- refresh_overlays(dir),
-         {:ok, now_out} <- user_settings(dir, settings, live, out),
-         :ok <- if(now_out == out, do: :ok, else: rewrite(files.(now_out))) do
-      {:ok, account}
+         {:ok, _} <- files.([]) do
+      live = live(name, data, settings, kinds)
+      {:ok, %{account: account, dir: dir, line: line, files: files, shared: settings, live: live}}
     end
+  end
+
+  # The one live step (`LiveSettings.tla`): `wait` is all that a tree start and an act differ in.
+  defp live_step(step, wait) do
+    live = Map.put(step.live, :wait, wait)
+
+    with {:ok, out} <- out(step.account, live),
+         {:ok, texts} <- step.files.(out),
+         :ok <- write_all(texts),
+         {:ok, now_out, skipped} <- user_settings(step.dir, step.shared, live, out),
+         :ok <- if(now_out == out, do: :ok, else: rewrite(step.files.(now_out))),
+         do: {:ok, %{in_settings: now_out, skipped: skipped}}
   end
 
   defp rewrite({:ok, texts}), do: write_all(texts)
@@ -200,13 +256,14 @@ defmodule CodingAgentFramework.Accounts do
   defp live(name, data, settings, kinds) do
     case data[:live] do
       nil ->
-        %{name: name, at: nil, declared: %{}, file: []}
+        %{name: name, at: nil, rev: nil, keys: %{}, file: []}
 
-      %{db: db, host: host} = given ->
+      %{db: db, host: host, rev: rev} = given ->
         %{
           name: name,
           at: %{db: db, host: host, account: name},
-          declared: LiveKeys.declared(settings, kinds),
+          rev: rev,
+          keys: LiveKeys.declared(settings, kinds),
           # `read:` is `UserFile.update/3`'s, which a test gives to change the file in between.
           file: given |> Map.take([:read]) |> Map.to_list()
         }
@@ -231,7 +288,7 @@ defmodule CodingAgentFramework.Accounts do
   end
 
   defp in_force(rows, live, states) do
-    for key <- Map.keys(live.declared), row = rows[key], row.state in states, do: key
+    for key <- Map.keys(live.keys), row = rows[key], row.state in states, do: key
   end
 
   # F-447, F-895: Claude Code watches the account's own `settings.json` (its user settings) and
@@ -239,31 +296,31 @@ defmodule CodingAgentFramework.Accounts do
   # managed rules (`managed_rules/1`) missing from it are added, and none is ever removed, so a
   # rule a person added stays; the live keys are written by their rows. Every other key stays.
   #
-  # Answers the live keys the launch files leave out. A link, a busy file and one that is no JSON
-  # object stop no start and are left as they are: the launch files carry the rules and the keys
-  # this file lacks until the next start, and the log names those keys, never a value.
+  # Answers the live keys the launch files leave out, and why the file was not written, or nil. A
+  # link, a busy file and one that is no JSON object are left as they are: the launch files carry
+  # the rules and the keys this file lacks until the next step.
   defp user_settings(dir, shared, live, out) do
     with {:ok, managed} <- managed_rules(shared) do
       path = Path.join(dir, "settings.json")
 
       case UserFile.update(path, &user_change(&1, path, managed, live), live.file) do
-        {:ok, _} -> settle(live, out)
-        {:skip, reason} -> not_written(reason, live, {:ok, []})
-        {:refused, {:not_settings, _} = reason} -> not_written(reason, live, {:ok, []})
-        {:unknown, :file_busy} -> not_written({:file_busy, path}, live, known(live, out))
+        {:ok, _} -> written(settle(live, out), nil)
+        {:skip, reason} -> {:ok, [], reason}
+        {:refused, {:not_settings, _} = reason} -> {:ok, [], reason}
+        {:unknown, :file_busy} -> written(known(live, out), {:file_busy, path})
         failed -> failed
       end
     end
   end
 
-  defp not_written(reason, live, answer) do
-    with {:ok, out} <- answer do
-      stay = Map.keys(live.declared) -- out
-      keys = if stay == [], do: "no live key", else: Enum.join(stay, ", ")
-      why = "#{live.name}: #{inspect(reason)} skipped"
-      Logger.warning("caf accounts: #{why}, the launch files keep: #{keys}")
-      answer
-    end
+  defp written({:ok, out}, skipped), do: {:ok, out, skipped}
+  defp written(failed, _skipped), do: failed
+
+  # The keys alone, never a value.
+  defp skipped_text(live, done) do
+    stay = Map.keys(live.keys) -- done.in_settings
+    keys = if stay == [], do: "no live key", else: Enum.join(stay, ", ")
+    "#{live.name}: #{inspect(done.skipped)} skipped, the launch files keep: #{keys}"
   end
 
   defp user_change(settings, path, managed, live) do
@@ -288,8 +345,8 @@ defmodule CodingAgentFramework.Accounts do
 
   defp live_change(settings, live) do
     with {:ok, rows} <- LiveKeys.read(live.at),
-         {new, settings} = LiveKeys.decide(rows, settings, live.declared, now()),
-         :ok <- LiveKeys.store(live.at, rows, new),
+         {new, settings} = LiveKeys.decide(rows, settings, Map.take(live, [:rev, :keys]), now()),
+         :ok <- LiveKeys.store(live.at, rows, new, wait: live.wait),
          do: {:ok, settings}
   end
 
@@ -297,7 +354,7 @@ defmodule CodingAgentFramework.Accounts do
 
   defp settle(live, out) do
     with {:ok, rows} <- LiveKeys.read(live.at),
-         :ok <- LiveKeys.store(live.at, rows, LiveKeys.settled(rows, now())),
+         :ok <- LiveKeys.store(live.at, rows, LiveKeys.settled(rows, now()), wait: live.wait),
          do: known(live, out)
   end
 
