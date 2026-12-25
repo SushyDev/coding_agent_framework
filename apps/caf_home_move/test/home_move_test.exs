@@ -316,12 +316,116 @@ defmodule CodingAgentFramework.HomeMoveTest do
     File.chmod!(Path.join(c.old, "notes.txt"), 0o600)
     print = Files.fingerprint(c.old)
     way = Files.clone_probe(c.old, target, c.move.programs.cp)
-    assert Files.copy(c.old, target, c.move.programs.cp) == {:ok, {:copied, way}, print}
+
+    assert Files.copy(c.old, target, c.move.programs.cp, c.move.programs.sync) ==
+             {:ok, {:copied, way}, print}
+
     assert Files.digest(target) == Files.digest(c.old)
-    assert Files.move(c.old, target, c.move.programs.cp) == {:ok, :copied_before, print}
+
+    assert Files.move(c.old, target, c.move.programs.cp, c.move.programs.sync) ==
+             {:ok, :copied_before, print}
 
     File.write!(Path.join(target, "notes.txt"), "changed")
-    assert Files.move(c.old, target, c.move.programs.cp) == {:refused, {:copy_differs, target}}
+
+    assert Files.move(c.old, target, c.move.programs.cp, c.move.programs.sync) ==
+             {:refused, {:copy_differs, target}}
+  end
+
+  # A stand-in `sync`. It notes its words and whether `probe` is there, then fails, or runs the
+  # real `sync`.
+  defp fake_sync(c, name, probe, fail) do
+    path = Path.join(c.root, name)
+    log = path <> ".log"
+    tail = if fail, do: "echo 'sync: failed'; exit 1", else: ~s(exec #{program!(:sync)} "$@")
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    if [ -e '#{probe}' ]; then s=there; else s=absent; fi
+    echo "$* $s" >> '#{log}'
+    #{tail}
+    """)
+
+    File.chmod!(path, 0o755)
+    {path, log}
+  end
+
+  defp lines(log), do: log |> File.read!() |> String.split("\n", trim: true)
+
+  test "a copy is synced before its rename, and a failed sync leaves nothing at the target", c do
+    target = Path.join(c.root, "copy")
+    {fails, log} = fake_sync(c, "failing-sync", target, true)
+
+    assert Files.copy(c.old, target, c.move.programs.cp, fails) ==
+             {:unknown, {:sync, 1, "sync: failed\n"}}
+
+    refute Files.exists?(target)
+    assert [first] = lines(log)
+    assert String.ends_with?(first, " absent")
+
+    {sync, log} = fake_sync(c, "noting-sync", target, false)
+    print = Files.fingerprint(c.old)
+    assert {:ok, {:copied, _}, ^print} = Files.copy(c.old, target, c.move.programs.cp, sync)
+    assert Files.digest(target) == Files.digest(c.old)
+    assert lines(log) != [] and Enum.all?(lines(log), &String.ends_with?(&1, " absent"))
+
+    if Files.syncs() == :filesystem,
+      do: assert(lines(log) == ["-f -- #{c.root} absent"])
+  end
+
+  test "a link copied is synced by its folder, never followed: dangling or pointing elsewhere",
+       c do
+    nowhere = Path.join(c.root, "nowhere")
+    {sync, log} = fake_sync(c, "noting-sync", nowhere, false)
+
+    for {name, to} <- [{"dangling", nowhere}, {"elsewhere", "/"}] do
+      link = Path.join(c.root, name)
+      File.ln_s!(to, link)
+      target = Path.join(c.new, name)
+      File.mkdir_p!(c.new)
+
+      assert {:ok, {:copied, :bytes}, _} = Files.copy(link, target, c.move.programs.cp, sync)
+      assert File.read_link!(target) == to
+    end
+
+    if Files.syncs() == :filesystem,
+      do: assert(lines(log) == ["-f -- #{c.new} absent", "-f -- #{c.new} absent"])
+  end
+
+  test "the rewrite syncs its temporaries before their renames, and a failed sync stops it", c do
+    {:ok, _} = HomeMove.run(c.move, until: "rename checkouts")
+    note = Path.join(c.new, "notes.txt")
+    tmp = note <> ".caf-move-tmp"
+    # No run began the rewrite, so this one looks for no strays.
+    early = Path.join(c.new, "early.caf-move-tmp")
+    File.write!(early, "")
+
+    {fails, _} = fake_sync(c, "failing-sync", tmp, true)
+    failing = %{c.move | programs: %{c.move.programs | sync: fails}}
+
+    assert HomeMove.run(failing) == {:unknown, {"rewrite", {:sync, 1, "sync: failed\n"}}}
+    {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
+    refute "rewrite" in done
+    assert File.exists?(early)
+
+    if Files.syncs() == :filesystem do
+      assert File.read!(note) =~ "the checkout is #{c.repo};"
+      assert File.exists?(tmp)
+    end
+
+    {sync, log} = fake_sync(c, "noting-sync", tmp, false)
+    assert {:ok, _} = HomeMove.run(%{c.move | programs: %{c.move.programs | sync: sync}})
+    refute File.exists?(early) or File.exists?(tmp)
+    refute File.read!(note) =~ "the checkout is #{c.repo};"
+
+    if Files.syncs() == :filesystem do
+      # The sweep's sync, the batch's before its renames and after, the last; then later steps.
+      assert ["-f -- " <> _ = swept, "-f -- " <> _ = before, "-f -- " <> _ = renamed | _] =
+               lines(log)
+
+      assert String.ends_with?(swept, " absent")
+      assert String.ends_with?(before, " there")
+      assert String.ends_with?(renamed, " absent")
+    end
   end
 
   # A stand-in `cp`. It runs `body` with the real `cp` as `$CP`, and finds its words by name, not
@@ -361,7 +465,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     target = Path.join(c.root, "copy")
     assert Files.clone_probe(c.old, target, cp) == :bytes
-    assert {:ok, {:copied, :bytes}, _} = Files.copy(c.old, target, cp)
+    assert {:ok, {:copied, :bytes}, _} = Files.copy(c.old, target, cp, c.move.programs.sync)
     assert Files.digest(target) == Files.digest(c.old)
     refute File.exists?(target <> ".caf-move-probe")
   end
@@ -369,7 +473,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   test "a filesystem that clones copies each file by clone", c do
     cp = fake_cp(c, "clone-cp", ~s(real "$@"))
     target = Path.join(c.root, "copy")
-    assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp)
+    assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp, c.move.programs.sync)
     assert Files.digest(target) == Files.digest(c.old)
   end
 
@@ -382,7 +486,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
       """)
 
     target = Path.join(c.root, "copy")
-    assert {:refused, {:clone_failed, file, output}} = Files.copy(c.old, target, cp)
+
+    assert {:refused, {:clone_failed, file, output}} =
+             Files.copy(c.old, target, cp, c.move.programs.sync)
+
     assert String.starts_with?(file, c.old <> "/")
     assert output =~ file
     refute File.exists?(target)
@@ -400,7 +507,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     for {cp, way} <- [{clone, :clone}, {bytes, :bytes}] do
       target = Path.join(c.root, "copy-#{way}")
-      assert {:ok, {:copied, ^way}, _} = Files.copy(c.old, target, cp)
+      assert {:ok, {:copied, ^way}, _} = Files.copy(c.old, target, cp, c.move.programs.sync)
       assert File.stat!(Path.join(target, "dated/f"), time: :posix).mtime == 1_000_000_000
       assert File.stat!(Path.join(target, "dated"), time: :posix).mtime == 1_100_000_000
     end
@@ -446,7 +553,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
       """)
 
     target = Path.join(c.root, "copy")
-    assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp)
+    assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp, c.move.programs.sync)
     assert Files.digest(target) == Files.digest(c.old)
     for name <- names, do: assert(File.exists?(Path.join([target, "odd", name])))
     # One `cp` per directory that holds files, not one per file.
@@ -469,7 +576,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     target = Path.join(c.root, "copy")
     bad = Path.join(odd, "-bad")
-    assert {:refused, {:clone_failed, ^bad, output}} = Files.copy(c.old, target, cp)
+
+    assert {:refused, {:clone_failed, ^bad, output}} =
+             Files.copy(c.old, target, cp, c.move.programs.sync)
+
     assert output =~ "-bad"
     refute File.exists?(Path.join(target <> ".caf-move-partial", "odd"))
     refute File.exists?(target)
@@ -514,7 +624,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Bitwise.band(File.lstat!(tool).mode, 0o7777) == 0o6755
 
     target = Path.join(c.root, "copy")
-    assert {:ok, {:copied, _}, _} = Files.copy(c.old, target, c.move.programs.cp)
+
+    assert {:ok, {:copied, _}, _} =
+             Files.copy(c.old, target, c.move.programs.cp, c.move.programs.sync)
+
     assert Bitwise.band(File.lstat!(Path.join(target, "tool")).mode, 0o7777) == 0o755
   end
 
@@ -535,7 +648,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {:ok, _} = HomeMove.run(c.move, until: "move 1")
 
     # As a copy across filesystems leaves it: the old place whole beside the new, journaled.
-    {:ok, {:copied, _}, print} = Files.copy(c.new_account, c.account, c.move.programs.cp)
+    {:ok, {:copied, _}, print} =
+      Files.copy(c.new_account, c.account, c.move.programs.cp, c.move.programs.sync)
+
     entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
     Journal.record(Journal.path(c.new), entry)
     {:ok, _} = HomeMove.run(c.move, until: "verify")

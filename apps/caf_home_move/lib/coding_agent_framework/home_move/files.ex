@@ -327,28 +327,53 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Options, so the rewrite reads each file once (F-896):
 
     * `kept:`, paths not rewritten, though they are still read for `binaries:`;
-    * `binaries: true`, what `binaries/3` would answer, after the rest.
+    * `binaries: true`, what `binaries/3` would answer, after the rest;
+    * `sweep: false`, the strays not looked for: the caller knows no run before it began a
+      rewrite there (the default, `true`, removes them, `remove_strays/1`);
+    * `syncs: :filesystem` with `sync:` the `sync` program, the writes made durable in batches
+      (below). The default, `:file`, syncs each file before its rename and leaves the folders'
+      sync to the caller.
+
+  **Batches** (F-896). One sync of a filesystem costs about what one file's own costs, so under
+  `:filesystem` a text file's temporary is not synced alone. The temporaries of up to 1,000
+  files, or 256 MB of them, are written; each filesystem they lie on is synced once
+  (`sync_filesystems/2`); all are renamed over their files; and the filesystems are synced
+  again. A name is never given bytes that are not durable, and at most one batch of
+  temporaries stands at once. After the walk, every filesystem the rewrite wrote to, its
+  databases' included, is synced once more. A sync that fails stops the rewrite before the
+  batch's renames: `{:unknown, {:sync, status, output}}`, its temporaries left for the next
+  run's sweep.
   """
   @spec rewrite([String.t()], mapping, [String.t()], place, keyword) ::
           {:ok, [found]} | {:refused, term} | {:unknown, term}
   def rewrite(roots, mapping, skip \\ [], place \\ &nowhere/1, opts \\ []) do
-    remove_strays(roots)
-
-    as_walk(:rewrite, mapping, opts, fn ->
-      with {:ok, folders} <- rename_folders(roots, mapping),
-           {:ok, done} <- over(roots, mapping, skip, :rewrite, place, opts) do
-        case Enum.filter(done, &match?({:opaque, _}, &1)) do
-          [] -> {:ok, folders ++ done}
-          opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
+    with :ok <- swept(roots, opts) do
+      as_walk(:rewrite, mapping, opts, fn ->
+        with {:ok, folders} <- rename_folders(roots, mapping),
+             {:ok, done} <- over(roots, mapping, skip, :rewrite, place, opts) do
+          case Enum.filter(done, &match?({:opaque, _}, &1)) do
+            [] -> {:ok, folders ++ done}
+            opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
+          end
         end
-      end
-    end)
+      end)
+    end
   end
 
   @typedoc "What a walk knows of a SQLite file: `HomeMove.Encoded.place/1`."
   @type place :: (String.t() -> %{declared: [Encoded.column()], ours: boolean})
 
   defp nowhere(_path), do: %{declared: [], ours: false}
+
+  # The removals made durable before any new temporary: a power loss could otherwise bring a
+  # stray back beside a batch's own.
+  defp swept(roots, opts) do
+    cond do
+      not Keyword.get(opts, :sweep, true) -> :ok
+      Keyword.get(opts, :syncs, :file) == :file -> remove_strays(roots)
+      true -> with :ok <- remove_strays(roots), do: sync_filesystems(opts[:sync], roots)
+    end
+  end
 
   # The walk reads with the mapping and each project folder's pair (`folder_pairs/2`), so a
   # stored transcript path names the renamed folder.
@@ -362,14 +387,34 @@ defmodule CodingAgentFramework.HomeMove.Files do
     kept = MapSet.new(Keyword.get(opts, :kept, []))
     owners = Keyword.get(opts, :owners)
     binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
+    syncs = if mode == :rewrite, do: Keyword.get(opts, :syncs, :file), else: :file
     cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
+    cx = Map.merge(cx, %{syncs: syncs, sync: opts[:sync]})
 
-    found =
-      for root <- roots, reduce: [] do
-        acc ->
-          walk(root, acc, &entry_in(&1, &2, &3, cx), skip: skip, objects: owners != nil)
-      end
+    with {:ok, found} <- batched(roots, cx, fn -> walk_roots(roots, skip, cx) end),
+         do: found_in(roots, names, found)
+  end
 
+  defp walk_roots(roots, skip, cx) do
+    for root <- roots, reduce: {[], nil} do
+      acc -> walk(root, acc, &entry_in(&1, &2, &3, cx), skip: skip, objects: cx.owners != nil)
+    end
+  end
+
+  # A failed sync ends the walk at once (`flushed/2`), before its batch's renames.
+  defp batched(roots, %{syncs: :filesystem} = cx, fun) do
+    {found, batch} = fun.()
+
+    with :ok <- flushed(batch, cx.sync),
+         :ok <- sync_filesystems(cx.sync, roots),
+         do: {:ok, found}
+  catch
+    {:sync_failed, unknown} -> unknown
+  end
+
+  defp batched(_roots, _cx, fun), do: {:ok, elem(fun.(), 0)}
+
+  defp found_in(roots, names, found) do
     {extra, found} =
       Enum.split_with(found, &match?({:binary_file, _}, &1))
 
@@ -393,6 +438,44 @@ defmodule CodingAgentFramework.HomeMove.Files do
     named_walk(walk_name(mode, binaries, Keyword.get(opts, :owners)), fun)
   end
 
+  # At most this many temporaries, or bytes of them, stand at once under `:filesystem`.
+  @batch_files 1_000
+  @batch_temp_bytes 256 * 1_048_576
+
+  defp batch_with(nil, path, bytes, stat),
+    do: batch_with(%{files: [], n: 0, bytes: 0, on: %{}}, path, bytes, stat)
+
+  defp batch_with(batch, path, bytes, stat) do
+    %{
+      files: [path | batch.files],
+      n: batch.n + 1,
+      bytes: batch.bytes + bytes,
+      on: Map.put_new(batch.on, device(stat), Path.dirname(path))
+    }
+  end
+
+  # Each filesystem synced, every temporary renamed over its file, each filesystem synced again.
+  defp flushed(nil, _sync), do: :ok
+
+  defp flushed(batch, sync) do
+    dirs = Map.values(batch.on)
+
+    with :ok <- sync_filesystems(sync, dirs) do
+      for path <- Enum.reverse(batch.files), do: File.rename!(path <> @tmp, path)
+      sync_filesystems(sync, dirs)
+    end
+  end
+
+  defp flush_full(%{n: n, bytes: bytes} = batch, sync)
+       when n >= @batch_files or bytes >= @batch_temp_bytes do
+    case flushed(batch, sync) do
+      :ok -> nil
+      unknown -> throw({:sync_failed, unknown})
+    end
+  end
+
+  defp flush_full(batch, _sync), do: batch
+
   defp walk_name(:rewrite, nil, _), do: "the rewrite walk"
   defp walk_name(:rewrite, _, _), do: "the rewrite walk, binaries read in it"
   defp walk_name(:scan, _, nil), do: "the scan walk"
@@ -406,7 +489,18 @@ defmodule CodingAgentFramework.HomeMove.Files do
       reraise %{error | action: "#{error.action} (#{name})"}, __STACKTRACE__
   end
 
-  defp entry_in(path, stat, acc, cx) do
+  # A text file whose temporary waits for its batch comes back as `{:temp, path, bytes}` first.
+  defp entry_in(path, stat, {found, batch}, cx) do
+    case entry_of(path, stat, found, cx) do
+      [{:temp, file, bytes} | found] ->
+        {found, flush_full(batch_with(batch, file, bytes, stat), cx.sync)}
+
+      found ->
+        {found, batch}
+    end
+  end
+
+  defp entry_of(path, stat, acc, cx) do
     acc = if cx.owners, do: owner_of(path, stat, acc, cx.owners), else: acc
 
     cond do
@@ -482,7 +576,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp visit(path, %File.Stat{type: :regular} = stat, acc, cx) do
     case kind(path) do
       :binary -> binary_held(path, acc, cx.binaries)
-      :text -> text(path, stat, acc, cx.full, cx.mode)
+      :text -> text(path, stat, acc, cx)
       :sqlite when cx.mode == :rewrite and stat.links > 1 -> [{:hardlinked, path} | acc]
       :sqlite -> Enum.reverse(sqlite(path, cx.full, cx.mode, cx.place.(path))) ++ acc
     end
@@ -490,11 +584,18 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp visit(_path, _stat, acc, _cx), do: acc
 
-  defp text(path, stat, acc, mapping, mode) do
-    case fold_text(path, 0, fn piece, n -> n + count(piece, mapping) end) do
-      {:ok, n} when n > 0 ->
-        if mode == :rewrite, do: write_whole(path, mapping, stat.mode)
+  defp text(path, stat, acc, cx) do
+    case fold_text(path, 0, fn piece, n -> n + count(piece, cx.full) end) do
+      {:ok, n} when n > 0 and cx.mode == :scan ->
         [{:text, path, n} | acc]
+
+      {:ok, n} when n > 0 and cx.syncs == :file ->
+        File.rename!(written(path, cx.full, stat.mode, true), path)
+        [{:text, path, n} | acc]
+
+      {:ok, n} when n > 0 ->
+        written(path, cx.full, stat.mode, false)
+        [{:temp, path, stat.size}, {:text, path, n} | acc]
 
       _ ->
         acc
@@ -502,8 +603,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   # A temporary file made new (`:exclusive`), so a link or file already at its name is never
-  # opened, let alone written through.
-  defp write_whole(path, mapping, mode) do
+  # opened, let alone written through. Synced here only when no batch syncs it.
+  defp written(path, mapping, mode, sync?) do
     tmp = path <> @tmp
     out = File.open!(tmp, [:write, :binary, :exclusive])
 
@@ -511,13 +612,13 @@ defmodule CodingAgentFramework.HomeMove.Files do
       {:ok, :ok} =
         fold_text(path, :ok, fn piece, :ok -> IO.binwrite(out, replace(piece, mapping)) end)
 
-      :ok = :file.sync(out)
+      if sync?, do: :ok = :file.sync(out)
     after
       File.close(out)
     end
 
     File.chmod!(tmp, mode &&& 0o777)
-    File.rename!(tmp, path)
+    tmp
   end
 
   defp relink(path, target) do
@@ -1072,7 +1173,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Moves `source` to `target`, idempotent, so a run that died is started again on it:
 
     * `source` there, `target` not: a rename, `{:ok, :renamed}`; across filesystems a copy
-      with the `cp` program at `cp` (`copy/3`), `{:ok, {:copied, way}, print}`;
+      with the `cp` and `sync` programs at `cp` and `sync` (`copy/4`), `{:ok, {:copied, way},
+      print}`;
     * `source` gone, `target` there: an earlier run renamed it, `{:ok, :moved_before}`;
     * both there: an earlier run copied it, `{:ok, :copied_before, print}` when the two compare
       equal (`digest/1`), else `{:refused, {:copy_differs, target}}`;
@@ -1080,11 +1182,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   `print` is `fingerprint/1` of `source` as it was copied, for the remove to compare again.
   """
-  @spec move(String.t(), String.t(), String.t()) ::
+  @spec move(String.t(), String.t(), String.t(), String.t()) ::
           {:ok, :renamed | :moved_before}
           | {:ok, {:copied, way} | :copied_before, String.t()}
           | {:refused, term}
-  def move(source, target, cp) do
+          | {:unknown, term}
+  def move(source, target, cp, sync) do
     case {exists?(source), exists?(target)} do
       {true, false} ->
         case File.rename(source, target) do
@@ -1092,7 +1195,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
             {:ok, :renamed}
 
           {:error, :exdev} ->
-            copy(source, target, cp)
+            copy(source, target, cp, sync)
 
           {:error, reason} ->
             raise File.RenameError,
@@ -1119,8 +1222,12 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   Copies `source` to `target` across filesystems: into `<target>.caf-move-partial` (a partial
-  copy an earlier run left removed first), compared with `source` (`digest/1`), then renamed to
-  `target`. Each directory and file keeps its mode, masked with `0o777`, and each link its
+  copy an earlier run left removed first), compared with `source` (`digest/1`), made durable,
+  then renamed to `target`. A rename can last through a power loss while the bytes do not, so the
+  copy is synced before its rename (F-896), and a tree at its new name is always whole: one
+  `sync -f` of the target's filesystem on Linux, each file and directory synced elsewhere
+  (`syncs/0`). A sync that fails answers `{:unknown, {:sync, status, output}}`, with nothing
+  at `target`. Each directory and file keeps its mode, masked with `0o777`, and each link its
   target. A socket, a pipe, a device or a mount point is not copied: the tree makes its sockets
   anew.
 
@@ -1133,9 +1240,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Either way keeps each file's and directory's modification time, as a rename does; a link's is
   not kept. Answers `{:ok, {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
-  @spec copy(String.t(), String.t(), String.t()) ::
-          {:ok, {:copied, way}, String.t()} | {:refused, term}
-  def copy(source, target, cp) do
+  @spec copy(String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, {:copied, way}, String.t()} | {:refused, term} | {:unknown, term}
+  def copy(source, target, cp, sync) do
     partial = target <> @partial
     File.rm_rf!(partial)
     way = clone_probe(source, target, cp)
@@ -1144,19 +1251,21 @@ defmodule CodingAgentFramework.HomeMove.Files do
       digest = digest(source)
 
       if digest == digest(partial) do
-        File.rename!(partial, target)
-        {:ok, {:copied, way}, print(digest)}
+        with :ok <- durable(partial, sync, syncs()) do
+          File.rename!(partial, target)
+          {:ok, {:copied, way}, print(digest)}
+        end
       else
         {:refused, {:copy_differs, partial}}
       end
     end
   end
 
-  @typedoc "How `copy/3` copies a file: by a clone of its blocks, or by its bytes."
+  @typedoc "How `copy/4` copies a file: by a clone of its blocks, or by its bytes."
   @type way :: :clone | :bytes
 
   @doc """
-  How `copy/3` copies `source` to `target`: `:clone` when the `cp` program at `cp` clones one
+  How `copy/4` copies `source` to `target`: `:clone` when the `cp` program at `cp` clones one
   regular file of `source` beside `target` (as `<target>.caf-move-probe`, removed after) with
   `--reflink=always`, else `:bytes`. A clone works within one btrfs or XFS filesystem, across
   its subvolumes and mounts, so the probe tests the very pair the copy uses. A `source` with no
@@ -1501,6 +1610,71 @@ defmodule CodingAgentFramework.HomeMove.Files do
         {out, status} -> {:halt, {:unknown, {:sync, status, out}}}
       end
     end)
+  end
+
+  @typedoc "How a write is made durable: one sync per filesystem, or one per file."
+  @type syncs :: :filesystem | :file
+
+  @doc """
+  How this host makes a write durable. Linux's `sync -f` (`syncfs`) returns once the
+  filesystem's writes are on the disk, so one call covers every file written there:
+  `:filesystem`. Elsewhere, as on macOS, a whole sync may return before the writes are done,
+  so each file is synced: `:file`.
+  """
+  @spec syncs() :: syncs
+  def syncs, do: if(match?({:unix, :linux}, :os.type()), do: :filesystem, else: :file)
+
+  @doc """
+  Syncs the filesystem of each path in `paths` once, with `sync -f` at `sync`: one call for
+  all, each filesystem named by one path on it. A path not there is passed over. Answers `:ok`
+  or `{:unknown, {:sync, status, output}}`.
+  """
+  @spec sync_filesystems(String.t(), [String.t()]) :: :ok | {:unknown, term}
+  def sync_filesystems(sync, paths) do
+    on =
+      for path <- Enum.uniq(paths), {:ok, stat} = File.lstat(path), reduce: %{} do
+        on -> Map.put_new(on, device(stat), path)
+      end
+
+    case Map.values(on) do
+      [] ->
+        :ok
+
+      reps ->
+        case System.cmd(sync, ["-f", "--" | reps], stderr_to_stdout: true) do
+          {_, 0} -> :ok
+          {out, status} -> {:unknown, {:sync, status, out}}
+        end
+    end
+  end
+
+  # The copy's parent folder names the target's filesystem: the copy itself may be a link,
+  # which `sync` would follow, to nothing or to another filesystem. The walk reads each entry
+  # by `lstat`, so a link inside is never followed either.
+  defp durable(tree, sync, :filesystem), do: sync_filesystems(sync, [Path.dirname(tree)])
+
+  defp durable(tree, sync, :file) do
+    {files, dirs} =
+      walk(tree, {[], []}, fn path, stat, {files, dirs} ->
+        case stat.type do
+          :regular -> {[path | files], dirs}
+          :directory -> {files, [path | dirs]}
+          _ -> {files, dirs}
+        end
+      end)
+
+    Enum.each(files, &file_synced/1)
+    sync_dirs(sync, [Path.dirname(tree) | dirs])
+  end
+
+  defp file_synced(path) do
+    {:ok, io} = :file.open(path, [:read, :raw, :binary])
+
+    try do
+      :ok = :file.sync(io)
+    after
+      :file.close(io)
+    end
   end
 
   @doc """

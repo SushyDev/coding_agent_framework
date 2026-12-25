@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.HomeMove do
 
     1. `move 0`: each entry of the old home but its lock's files renamed into the new home, which the
        run makes with the old one's mode; `move 1` … each other tree renamed to its new place.
-       Across filesystems, a copy, compared, then renamed into place (`Files.move/3`); the
+       Across filesystems, a copy, compared, synced, then renamed into place (`Files.move/4`); the
        journal records each copy with its fingerprint and its way, `clone` or `bytes`.
     2. `rename <folder>`: a folder inside the new home renamed, `checkouts` to `projects`.
     3. `rewrite`: every old prefix in the new trees' text files, links and SQLite values
@@ -519,19 +519,26 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  # The kept logs are journaled before the walk, so a verify after a cut allows them.
+  # The kept logs are journaled before the walk, so a verify after a cut allows them. A run
+  # looks for the strays of an earlier one only when the journal says one began (F-896): the
+  # record is written, synced, before the first temporary, and a first run walks no more.
   defp step(%__MODULE__{home: {_, home}} = move, "rewrite") do
     kept = Stream.logs(home)
+    {:ok, %{entries: entries}} = Journal.read(journal(move))
+    begun = Enum.any?(entries, &match?(%{"step" => "rewrite", "kind" => "begun"}, &1))
 
     for path <- kept,
         do: Journal.record(journal(move), %{step: "rewrite", kind: "kept", path: path})
 
+    unless begun, do: Journal.record(journal(move), %{step: "rewrite", kind: "begun"})
+
     # One walk rewrites and reads the binaries (F-896): the kept logs are read for binaries only.
-    opts = [kept: kept, binaries: true]
+    syncs = Files.syncs()
+    opts = [kept: kept, binaries: true, sweep: begun, syncs: syncs, sync: move.programs.sync]
 
     with {:ok, all} <- Files.rewrite(news(move), mapping(move), skips(move), place(move), opts),
          {binaries, done} = Enum.split_with(all, &match?({:binary, _, _}, &1)),
-         :ok <- synced(move, Enum.flat_map(done, &written_dirs/1)) do
+         :ok <- folders_synced(move, syncs, done) do
       for {:binary, path, n} <- binaries,
           do: Journal.record(journal(move), %{step: "rewrite", kind: "binary", path: path, n: n})
 
@@ -651,7 +658,7 @@ defmodule CodingAgentFramework.HomeMove do
 
   # A move of one entry, with a copy recorded in the journal as soon as it is made.
   defp moved(move, step, old, new) do
-    case Files.move(old, new, move.programs.cp) do
+    case Files.move(old, new, move.programs.cp, move.programs.sync) do
       {:ok, how, print} ->
         # A copy an earlier run made has its way in that run's record.
         way = if match?({:copied, _}, how), do: elem(how, 1)
@@ -718,6 +725,10 @@ defmodule CodingAgentFramework.HomeMove do
   defp written_dirs(_), do: []
 
   defp synced(move, dirs), do: Files.sync_dirs(move.programs.sync, dirs)
+
+  # Under `:filesystem` the rewrite's own syncs covered its folders.
+  defp folders_synced(_move, :filesystem, _done), do: :ok
+  defp folders_synced(move, :file, done), do: synced(move, Enum.flat_map(done, &written_dirs/1))
 
   defp inside?(path, roots),
     do: Enum.any?(roots, &(path == &1 or String.starts_with?(path, &1 <> "/")))

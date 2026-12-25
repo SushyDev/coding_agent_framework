@@ -3481,7 +3481,8 @@ is not there counts as empty only when its directory holds no other database; ot
 move looked in the wrong place, and the check is unknown. A refused job is named with its host,
 run and deadline and what ends it: an app's start for a job `asked`, a cancel or its deadline
 for one that may run. A refused move or start is named with what settles it. Then it moves each
-tree (a rename, or across filesystems a copy compared before it is renamed into place), renames
+tree (a rename, or across filesystems a copy compared and synced before it is renamed into
+place), renames
 the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
 values, found by a scan of every text column and never by a list of columns; Claude Code's
 project folders are renamed when their name is exactly a moved folder's encoded path. Each
@@ -3508,7 +3509,23 @@ fails partway refuses with its file named, never going on by bytes. One `cp` clo
 directory's files at once (F-896), their names after `--`; when it fails, the refusal names the
 first file whose clone is missing or of another size, and that directory's copy is removed
 whole, so nothing of it counts as copied. Both ways keep each file's and folder's modification
-time, as a rename does, but not a link's. A
+time, as a rename does, but not a link's.
+
+What the move writes lasts through a power loss before the journal says so (F-896). A rename
+can be durable while the bytes it names are not, so a copy is synced before its rename into
+place, and a tree at its new name is always whole. The rewrite writes each changed text file to
+a temporary beside it and renames it over the file. One sync of a filesystem costs about what
+one file's own sync costs, so the temporaries go in batches of up to 1,000 files or 256 MB:
+each filesystem they lie on is synced once, all are renamed, and the filesystems are synced
+again. After the walk, and after its databases are closed, every filesystem the rewrite wrote
+to is synced once more, before its end is journaled. A sync that fails stops the step before
+its renames, `{:unknown, {:sync, status, output}}`. On Linux one `sync -f` (`syncfs`) syncs a
+filesystem and waits for the disk; elsewhere, as on macOS, a whole sync may return before the
+writes are done, so each file is synced on its own. The journal records, synced, that a run
+began the rewrite before its first temporary; only a run that finds that record walks the
+trees for the temporaries an earlier run left, so a first run walks no more.
+
+A
 binary file that holds an old path, such as a build's `_build` or `deps`, is never rewritten: the
 dry run and the rewrite list it by its build folder and the journal records it, and the user
 rebuilds it. It runs `git worktree repair` in each checkout, and `git repack -a -d
@@ -8317,8 +8334,10 @@ taken as no server, so a run on a host with one starts without its clone).
 
 `HomeMove.tla` (F-470) models `mix caf.move`'s run over its journal (`HomeMove`,
 `HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place
-or not, moved by a rename or by a copy under a partial name then renamed; the rewrite done in
-part by a run that dies; the repair with its repack of hard-linked git objects, the chown that leaves another
+or not, moved by a rename or by a copy under a partial name, synced, then renamed; the
+rewrite's files written in batches of temporaries, synced, renamed and synced again, and done in
+part by a run that dies; a power loss that loses what was not synced (F-896); the repair
+with its repack of hard-linked git objects, the chown that leaves another
 hard-linked file alone, the verify of every owner, and the removal; runs that die
 anywhere; the run's hold of the homes' locks, and the operator who starts the tree again at any
 time the hold allows and stops it; a write at an old place after its tree moved, which the
@@ -8326,12 +8345,17 @@ operator deals with when the remove refuses it. Invariants `NoLoss` (each tree i
 place or the other), `JournalTrue` (the journal never holds a step not done), `ActsDrained` (no
 step works while the tree runs), `CopyOnlyAcross` and `NoLostWrite` (the remove never deletes
 such a write), `VerifiedOwned` (a verify passed only with every file owned) and
-`ObjectsRepacked` (the chown never meets a hard-linked git object); properties `SecondRunNoOp` and `Finishes` (each tree ends at its new place
+`ObjectsRepacked` (the chown never meets a hard-linked git object), `NoTornFile` (no file's
+name holds bytes a power loss took), `TempsBounded` (at most one batch of temporaries stands)
+and `NoTornCopy` (no tree's new name holds a copy that is not whole); properties `SecondRunNoOp`
+and `Finishes` (each tree ends at its new place
 alone). Breaks: `JournalFirst` (a step's end journaled before its work), `RemoveUnverified` (the
 old place removed before a verify passed), `CheckOnce` (the drain checked only at the first
 start), `NoHold` (the lock checked and let go, not held), `RemoveBlind` (the old place
-deleted whole), `NoRepack` (the repair repacks nothing) and `VerifyBlind` (the verify reads that
-the chown ran, not each owner).
+deleted whole), `NoRepack` (the repair repacks nothing), `VerifyBlind` (the verify reads that
+the chown ran, not each owner), `RenameBeforeSync` (a batch renamed before its sync),
+`StraysKept` (a run keeps an earlier run's temporaries), `CopyUnsynced` (a copy never synced)
+and `CopyRenamedFirst` (a copy renamed before its sync).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its
