@@ -1,7 +1,9 @@
 defmodule CodingAgentFramework.BackgroundsTreeTest do
   @moduledoc """
   Which processes are a command's, from a list of them (F-888). The Linux list has the columns `ps`
-  printed on Linux. The macOS list is written by hand after its manual, not recorded there.
+  printed on Linux. The macOS list is written by hand after its manual, but for one part. The pids,
+  parents, groups and start times of 11696 and 11705 were recorded there, as both had just ended
+  and `ps` gave `(bash)` and `(curl)` for their arguments. Their state was not recorded.
   """
   use ExUnit.Case, async: true
 

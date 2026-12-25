@@ -215,6 +215,105 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
     refute runs?(ctx, c.pid) or runs?(ctx, kid)
   end
 
+  # At TERM the command starts a parent, which starts the kid in a session of its own. Both run on
+  # until the test ends them, so a read finds the kid. The kid outlives its terminal, and then no
+  # number of the command's leads to it: only a read that kept it does.
+  defp late(ctx) do
+    trap = ~S("$1" -N "$2" "$sh" -c "$3" kid & echo "parent $!" >&3)
+    script = "trap '#{trap}' TERM; while :; do #{@wait}; [ $? -eq 1 ] && exit; done"
+    kid = ~S(trap "" HUP; ) <> @kid
+    c = command(ctx, "b1", script, [holder(ctx), Path.join(ctx.dir, "kid.s"), kid])
+    Map.put(c, :start, read(ctx).procs[c.pid].start)
+  end
+
+  defp end_parents(ctx, pids) do
+    %{procs: procs} = read(ctx)
+
+    for pid <- pids do
+      held = Map.take(procs[pid], [:pid, :start])
+      assert {:ok, :sent} = Holder.Process.signal(ctx.procs, held, "KILL")
+      await(fn -> if runs?(ctx, pid), do: {:not_yet, pid}, else: {:ok, pid} end)
+    end
+  end
+
+  test "what a read in the grace found is on the row, and a restart ends it", ctx do
+    c = late(ctx)
+    id = row(ctx, "b1", c.pid)
+    part = part(ctx, stop_grace: scaled(60_000))
+    test = self()
+    spawn(fn -> send(test, {:cut, Backgrounds.stop(part, "app-main", "b1", "operator")}) end)
+    {parent, kid} = {heard(c.port, "parent"), heard(c.port, "kid")}
+
+    await(fn ->
+      {held, _clients} = Stop.stored(stored(ctx, id).stop_found)
+      if Enum.any?(held, &(&1.pid == kid)), do: {:ok, held}, else: {:not_yet, held}
+    end)
+
+    end_parents(ctx, [c.pid, parent])
+    assert runs?(ctx, kid)
+    stop_supervised!(Backgrounds)
+    assert_receive {:cut, {:unknown, {:exit, _}}}, scaled(10_000)
+
+    part(ctx)
+
+    await(fn ->
+      if stored(ctx, id) == nil, do: {:ok, :ended}, else: {:not_yet, stored(ctx, id)}
+    end)
+
+    refute runs?(ctx, kid)
+    neighbor_lives(ctx)
+  end
+
+  # The stop runs in the test's own process, so its asks to the part are where the test acts: the
+  # kid runs before the first read of the grace, and its parents end right after that read.
+  test "what a read in the grace found ends too, when its parents ended after that read", ctx do
+    c = late(ctx)
+
+    store = fn fields ->
+      if fields[:stop] == "termed",
+        do: send(self(), {:up, heard(c.port, "parent"), heard(c.port, "kid")})
+
+      :ok
+    end
+
+    guards = fn ->
+      receive do
+        {:up, parent, kid} ->
+          end_parents(ctx, [c.pid, parent])
+          assert runs?(ctx, kid)
+          send(self(), {:kid, kid})
+      after
+        0 -> :ok
+      end
+
+      {:ok, []}
+    end
+
+    stop = %{
+      procs: ctx.procs,
+      files: %{caf_run: nil, tmux: nil, lsof: nil},
+      command: %{pid: c.pid, start: c.start},
+      boot: Processes.boot(read(ctx)),
+      stored: [],
+      clients: [],
+      spared: [],
+      stop: "asked",
+      round: 0,
+      store: store,
+      guards: guards,
+      runs: fn _callers -> {:ok, []} end,
+      grace: scaled(2_000),
+      pause: 200,
+      poll: 50,
+      rounds: 3
+    }
+
+    assert {:ok, %{stopped: true}} = Stop.run(stop)
+    assert_received {:kid, kid}
+    refute runs?(ctx, kid)
+    neighbor_lives(ctx)
+  end
+
   test "one that ignores TERM gets KILL, and one still left is named and asked again", ctx do
     c = command(ctx, "b1", "trap '' TERM; echo \"deaf $$\" >&3; #{@wait}")
     heard(c.port, "deaf")
@@ -311,6 +410,21 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
       row(ctx, "b1", c.pid)
       spared = %{pid: c.pid, what: :dtach, socket: socket}
       assert stop!(ctx, part(ctx)) == {:refused, {:protected, [spared]}}
+      assert runs?(ctx, c.pid) and runs?(ctx, kid)
+    end
+
+    # TERM was sent, so a refusal would be wrong: it says that nothing was done.
+    test "a command whose own process becomes a server at TERM, and that is no refusal", ctx do
+      trap = ~S(exec "$1" -N "$2" "$sh" -c "$kid" kid)
+      script = "trap '#{trap}' TERM; while :; do #{@wait}; [ $? -eq 1 ] && exit; done"
+      c = command(ctx, "b1", script, [program!(:dtach), Path.join(ctx.dir, "own.s")])
+      id = row(ctx, "b1", c.pid)
+      part = part(ctx, stop_grace: scaled(60_000))
+      pid = c.pid
+      assert {:unknown, {:protected, [%{pid: ^pid, what: :dtach}]}} = stop!(ctx, part)
+      assert %{stop: "unknown", ended_at: nil} = stored(ctx, id)
+      kid = heard(c.port, "kid")
+      assert {:unknown, {:protected, [%{pid: ^pid}]}} = stop!(ctx, part)
       assert runs?(ctx, c.pid) and runs?(ctx, kid)
     end
   end

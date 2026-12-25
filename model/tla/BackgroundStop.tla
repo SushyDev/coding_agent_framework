@@ -14,7 +14,8 @@
 (* the group's alone (`Sessions`).                                         *)
 (*                                                                         *)
 (* The first round sends TERM to all, and the rounds after the grace send  *)
-(* KILL. Only a read that finds nothing says   *)
+(* KILL. Within the grace the host is read too (Poll): such a read stores  *)
+(* what it found and signals nothing. Only a read that finds nothing says  *)
 (* "stopped". After MaxRounds rounds of KILL the answer is "unknown" and   *)
 (* names what is left, and the stop may be asked again: it keeps what is   *)
 (* stored and begins with TERM.                                            *)
@@ -25,8 +26,8 @@
 (* command, an agent's process, caf, a tmux or dtach server. A group with  *)
 (* such a one in it is signaled member by member, without it.              *)
 (*                                                                         *)
-(* Models CodingAgentFramework.Backgrounds.stop, not built yet: the shape  *)
-(* is in docs/build-notes/F-888.md.                                        *)
+(* Models CodingAgentFramework.Backgrounds.Stop, which runs one stop, and  *)
+(* CodingAgentFramework.Backgrounds.Tree, which finds the processes.       *)
 (*                                                                         *)
 (* Left abstract: time, so the grace passes at any moment; the instant     *)
 (* between the check of a pid and its signal; who may stop (Grants); what  *)
@@ -65,6 +66,7 @@ Breaks == {
     "DescentOnly",   \* a process whose parent ended is not looked for
     "LeadersOnly",   \* a found member's own group is not followed
     "LeftUnstored",  \* what an "unknown" names is not stored
+    "PollForgets",   \* a read in the grace does not store what it found
     "NoBound",       \* the rounds of KILL have no end
     "SaidCanceled"   \* a run whose client was signaled is said to be canceled
 }
@@ -290,6 +292,15 @@ Sent ==
                    ELSE stop' = "killed" /\ pc' = "wait" /\ UNCHANGED <<said, seen>>
     /\ UNCHANGED <<host, theRun, left, asks, life, todo, sig, hit>>
 
+\* A read in the grace: it stores what it found, and signals nothing. One that finds
+\* nothing answers at once, which is Grace and then Read.
+Poll ==
+    /\ tree = "up" /\ pc = "wait" /\ Found # {}
+    /\ seen' = seen \cup Whole
+    /\ stored' = IF Break = "PollForgets" THEN stored ELSE stored \cup Targets(Found)
+    /\ said' = IF client \in Found THEN "not_known" ELSE said
+    /\ UNCHANGED <<host, theRun, stop, round, left, asks, life, pc, todo, sig, hit>>
+
 Grace ==
     /\ tree = "up" /\ pc = "wait"
     /\ pc' = "read"
@@ -312,7 +323,7 @@ Recover ==
 Next ==
     \/ \E p, q \in Procs : Start(p, q) \/ \E r \in Procs : Joined(p, q, r)
     \/ \E p \in Procs : Ends(p) \/ Reuse(p) \/ Signal(p)
-    \/ TrapAsks \/ Ask \/ Read \/ Sent \/ Grace \/ Crash \/ Recover
+    \/ TrapAsks \/ Ask \/ Read \/ Sent \/ Poll \/ Grace \/ Crash \/ Recover
 
 \* No fairness on the host, the person or a crash.
 Fairness ==

@@ -143,7 +143,8 @@ defmodule CodingAgentFramework.Backgrounds do
   | `{:refused, :no_task}` | No such command is known to run |
   | `{:refused, {:no_pid, %{unread: why, works: :task_stop, by: agent}}}` | Its process is not known, as a `Monitor`'s never is. `TaskStop` by its agent ends it; `ask: true` sends the agent that ask |
   | `{:ok, %{asked: agent}}` | With `ask: true`, for such a command: the ask is stored and wakes the agent |
-  | `{:refused, {:protected, spared}}` | The command's own process is a protected one |
+  | `{:refused, {:protected, spared}}` | The command's own process is a protected one; nothing was signaled |
+  | `{:unknown, {:protected, spared}}` | It became a protected one after a signal, so it was not ended |
   | `{:unknown, {:left, processes}}` | They still run after the last KILL. `stop/5` may be asked again |
   | `{:unknown, reason}` | The host or the store did not answer, or `timeout:` (#{@stop_timeout} ms) passed. A stop under way goes on, and asking again joins it |
 

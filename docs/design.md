@@ -1214,7 +1214,8 @@ and nothing is ended, or moved, because of it (`Break_BackgroundOwner_GuessFromT
 command, since a runner puts its work in process groups of their own. Each round reads the host
 (`Backgrounds.Processes`), works out what is the command's (`Backgrounds.Tree`), stores the new ones on
 the row by pid and start time, and only then signals them. TERM goes to all first. What still runs
-after 5 s gets KILL, for at most three rounds. Only a read that finds nothing says `stopped`. Past the
+after 5 s gets KILL, for at most three rounds. The reads within the 5 s store what is new too, since its
+parent may end before the next one. Only a read that finds nothing says `stopped`. Past the
 last round the answer is unknown, names what is left, and the stop may be asked again. The stop runs in
 a process of its own (`Backgrounds.Stop`), so the part answers other calls meanwhile. A restart goes on
 from the row.
@@ -1224,6 +1225,8 @@ from the row.
   group may then have it.
 - **Never signaled**: an agent's process, the framework, another recorded command, a tmux or dtach
   server, and what runs below one of them. The answer names each one it met, and a server's socket.
+  A command whose own process is one is refused `protected`. When it became one after a signal, the
+  answer is unknown, since a refusal says that nothing was done.
 - **A run**: a `caf-run` client below the command cancels its run at TERM. The row says before the stop
   that a client is there (`cancels_run`). The answer says `canceled` only when the run's row holds the
   cancel (`Runs.Follow.called/2`), and else `not_known`.
@@ -8241,12 +8244,13 @@ only what the framework declared a wait, stored first as a held one. Breaks: `Le
 
 `BackgroundStop.tla` (F-888, `Backgrounds.Stop` and `Backgrounds.Tree`) models that stop down to the processes, since a command can
 run its work in several groups and sessions. Each round reads the command's processes, stores the new
-ones by pid and start time, and signals them: TERM first, then KILL for a bounded number of rounds. It
+ones by pid and start time, and signals them: TERM first, then KILL for a bounded number of rounds. A
+read in the grace (`Poll`) stores what it found and signals nothing. It
 checks that `stopped` is true of all that a read could see, that only the command's own processes are
 signaled, that each is stored first, that a run is said to be canceled only when it is, and that every
 stop has its answer. Breaks: `FirstGroup`, `ReadOnce`, `SaidEarly`, `StoredLate`, `PidAlone`,
-`NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `LeadersOnly`, `LeftUnstored`, `NoBound` and
-`SaidCanceled`.
+`NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `LeadersOnly`, `LeftUnstored`, `PollForgets`,
+`NoBound` and `SaidCanceled`.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the

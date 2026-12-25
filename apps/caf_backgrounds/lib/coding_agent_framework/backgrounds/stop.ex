@@ -5,7 +5,8 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
 
   Each round reads the host, stores what it found, and only then signals it: TERM to all first,
   then KILL for `rounds:` rounds. Each signal's shell checks the pid and the start time as it
-  sends. Between rounds the host is read each `poll:` ms, and the first read that finds nothing
+  sends. Between rounds the host is read each `poll:` ms. Such a read stores what is new too, as
+  a process it saw may lose its parent before the next one. The first read that finds nothing
   gives the answer. No other read does, and no signal's answer does.
 
   It writes nothing itself: `store:` and `guards:` ask `Backgrounds`, which alone writes its rows.
@@ -53,38 +54,42 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
     with {:ok, read} <- Processes.read(c.procs, [], c.files),
          {:ok, guards} <- c.guards.() do
       tree = Tree.find(read, [c.command | c.stored], c.boot, guards)
-      c = %{c | clients: met(c.clients, tree.clients), spared: met(c.spared, tree.spared)}
+      c = %{c | spared: Enum.uniq_by(c.spared ++ tree.spared, & &1.pid)}
+      # Its process is a protected one, such as a server, or has become one: it is not ended.
+      protected = Enum.any?(tree.spared, &(&1.pid == c.command.pid))
 
-      cond do
-        # Its process has become a protected one, such as a server: it is not ended.
-        Enum.any?(tree.spared, &(&1.pid == c.command.pid)) ->
-          {:refused, {:protected, spared(c)}}
-
-        tree.found == [] ->
-          ended(c)
-
-        now() < until ->
-          wait(c, until)
-
-        true ->
-          round(c, tree.targets)
-      end
+      # A refusal says that nothing was done.
+      if protected and c.stop == "asked" and c.stored == [],
+        do: {:refused, {:protected, spared(c)}},
+        else: with({:ok, c} <- keep(c, tree), do: next(c, tree, protected, until))
     end
   end
 
-  defp met(old, new), do: Enum.uniq_by(old ++ new, & &1.pid)
-
-  # Past the last round, what is left is stored too, for a stop asked again.
-  defp round(c, targets) do
-    held = Enum.map(targets, &elem(&1, 1))
-    c = %{c | stored: Enum.uniq(c.stored ++ held)}
-
-    with :ok <- c.store.(stop_found: found(c)) do
-      if c.stop != "asked" and c.round >= c.rounds,
-        do: {:unknown, {:left, held}},
-        else: signal(c, targets)
+  defp next(c, tree, protected, until) do
+    cond do
+      protected -> {:unknown, {:protected, spared(c)}}
+      tree.found == [] -> ended(c)
+      now() < until -> wait(c, until)
+      c.stop != "asked" and c.round >= c.rounds -> {:unknown, {:left, held(tree)}}
+      true -> signal(c, tree.targets)
     end
   end
+
+  # Spec actions Read and Poll: what a read found is on the row before anything follows from it.
+  # The next read may find it by nothing else.
+  defp keep(c, tree) do
+    stored = Enum.uniq(c.stored ++ held(tree))
+    clients = Enum.uniq(c.clients ++ tree.clients)
+    kept = %{c | stored: stored, clients: clients}
+
+    if kept == c do
+      {:ok, c}
+    else
+      with :ok <- c.store.(stop_found: found(kept)), do: {:ok, kept}
+    end
+  end
+
+  defp held(%{targets: targets}), do: Enum.map(targets, &elem(&1, 1))
 
   defp signal(c, targets) do
     {signal, stop, round} =
@@ -152,10 +157,11 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
 
   def stored(text) do
     %{"stored" => stored, "clients" => clients} = JSON.decode!(text)
-    {held(stored), held(clients)}
+    {decoded(stored), decoded(clients)}
   end
 
-  defp held(list), do: for(%{"pid" => p, "start" => start} <- list, do: %{pid: p, start: start})
+  defp decoded(list),
+    do: for(%{"pid" => p, "start" => start} <- list, do: %{pid: p, start: start})
 
   @doc "The text a row keeps of a stop's stored processes and its `caf-run` clients."
   @spec found(map) :: String.t()
