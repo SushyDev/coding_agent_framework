@@ -669,6 +669,91 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert JSON.decode!(reason) == ["back", "{:verify, {:not_reported, 120000}}"]
   end
 
+  # Restart (F-899): the old drawing names the wanted program too, and it is no proof
+  # (DoneOnOwnReport). The row names its model by a word, the report by its id.
+  test "a restart keeps the program, and only its new process's report ends it", ctx do
+    own = Map.take(ctx.before, [:release, :model])
+    draw(ctx, "claude-opus-5-5", 90_000)
+    registry_facts(ctx, own.release)
+    assert {:ok, %{act: act, from: ^own, to: ^own, restart: true}} = refresh(own, restart: true)
+    assert {:ok, :base} = based(ctx, act)
+    assert %{program: %{"restart" => true}} = Agents.move(row(ctx))
+
+    draw(ctx, "claude-opus-5-5", 90_000)
+    read_again(ctx)
+    read_again(ctx)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+
+    draw(ctx, "claude-opus-5-5", 700)
+    assert {:ok, %{outcome: "verified", detail: detail, answer: answer}} = ended(ctx, act)
+    assert %{"restart" => true} = JSON.decode!(detail)
+    assert JSON.decode!(answer) == %{"release" => own.release, "model" => "claude-opus-5-5"}
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil))
+    assert %{status: "running", account: "work", session_id: sid, move_program: nil} = row
+    assert sid == ctx.sid and row.pid != ctx.old and Map.take(row, [:release, :model]) == own
+    assert asked(ctx) == [own]
+  end
+
+  # RestartKeepsModel: another model than the row's full id is named, and nothing goes back.
+  test "a restart that comes up on another model is done, and names both", ctx do
+    old = %{release: ctx.before.release, model: "claude-opus-5-5"}
+    # A switch confirmed with the full id puts it on the row.
+    assert {:ok, _} = Sessions.switched(ctx.sessions, "main", ctx.old, {:model, old.model})
+    set_facts(ctx, {:current, %{old | model: "claude-sonnet-5-5"}})
+    assert {:ok, %{act: act}} = refresh(old, restart: true)
+    assert {:ok, %{outcome: "verified", answer: answer}} = ended(ctx, act)
+    both = %{"wanted" => "claude-opus-5-5", "reported" => "claude-sonnet-5-5"}
+    assert JSON.decode!(answer) == %{"release" => old.release, "model" => both}
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert pid != ctx.old and asked(ctx) == [old]
+  end
+
+  # Right: another release is wrong for a restart too, and the way back starts the program again.
+  test "a restart that comes up on another release goes back", ctx do
+    own = Map.take(ctx.before, [:release, :model])
+    set_facts(ctx, {:current, %{own | release: "2.1.330"}})
+    assert {:ok, %{act: act}} = refresh(own, restart: true)
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["back", "{:verify, {:wrong, %{" <> _] = JSON.decode!(reason)
+    assert [^own, _old] = asked(ctx)
+  end
+
+  # RefreshRead, a restart's too: a draft in the input box refuses it, and nothing is lost.
+  test "a restart over half-typed text is refused, and the session runs on", ctx do
+    plan(ctx, :stop, [{:answer, {:refused, {:box, {:text, "draft"}}}}])
+    own = Map.take(ctx.before, [:release, :model])
+    assert {:ok, %{act: act}} = refresh(own, restart: true)
+    assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
+    assert ["unbegun", _] = JSON.decode!(reason)
+    assert {:ok, %{pid: pid}} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert pid == ctx.old and alive?(ctx.old)
+  end
+
+  # A restart of the framework while it verifies: the base is on the row, so the act goes on.
+  test "a restart goes on after the framework restarts, from the base on its row", ctx do
+    own = Map.take(ctx.before, [:release, :model])
+    draw(ctx, own.model, 90_000)
+    registry_facts(ctx, own.release)
+    assert {:ok, %{act: act}} = refresh(own, restart: true)
+    assert {:ok, :base} = based(ctx, act)
+
+    Process.exit(mover(), :kill)
+    draw(ctx, own.model, 700)
+    MoverSetup.restart(ctx)
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert asked(ctx) == [own]
+  end
+
+  test "a restart to anything but the row's own program and account is refused", ctx do
+    own = Map.take(ctx.before, [:release, :model, :account])
+    same = Map.take(own, [:release, :model])
+    assert {:refused, {:not_a_restart, ^own}} = refresh(@new, restart: true)
+    assert {:refused, {:not_a_restart, ^own}} = refresh(same, restart: true, account: "spare")
+    assert {:refused, {:bad, :restart}} = refresh(same, restart: "yes")
+    assert {:refused, {:same_program, ^same}} = refresh(same, restart: false)
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "refresh")
+  end
+
   # RefreshDies: the new process ends by itself while it verifies, a failed start.
   test "a new process that dies while it verifies goes back", ctx do
     set_facts(ctx, {:not_read, :line})
@@ -908,14 +993,14 @@ defmodule CodingAgentFramework.MoverRefreshTest do
 
   # The `Mover`'s `facts:` as the surface makes it, over the real `Registry`'s rows; the
   # stand-in's session file names no release, so the wanted one is added. Each read is told.
-  defp registry_facts(ctx) do
+  defp registry_facts(ctx, release \\ @new.release) do
     test = self()
 
     MoverSetup.set_facts(ctx, fn row ->
       {:ok, %{rows: files}} = Registry.rows(ctx.registry, row.account)
       file = Sessions.Turn.file(row, files)
       send(test, :facts_read)
-      Facts.reported(file && Map.put(file, :version, @new.release))
+      Facts.reported(file && Map.put(file, :version, release))
     end)
   end
 

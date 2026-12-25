@@ -281,6 +281,16 @@
 (* BaseRead, Report): no process but the new one draws then. Under         *)
 (* OldReport the first drawing read is the report: a refresh stops a right *)
 (* new process for the old one's program.                                  *)
+(* A restart (Restart, F-899): the refresh whose caller asks for it goes on*)
+(* to the release and model the row already names, so that it reads the    *)
+(* settings only a start reads. Every step is the refresh's. The old       *)
+(* drawing names the wanted program here, so under OldReport a restart is  *)
+(* done though its process never drew. Its model decides nothing: the row  *)
+(* may name it by a word and the report by its full id, and a way back     *)
+(* would start the same program again. So a report of the same release is  *)
+(* right (Right), and the act names the model reported (`model`, a process *)
+(* on the wanted release with another model). Under ModelJudged that one   *)
+(* is wrong, and a right restart goes back.                                *)
 (* A lost begin (LostBegin): the Mover's write of the refresh's move onto*)
 (* Sessions' row answers unknown. Sessions may still take it until the    *)
 (* begin's deadline, and refuses it past that. The Mover's sweep, at     *)
@@ -365,6 +375,7 @@ CONSTANTS
     Endless,       \* a background command may never end by itself; the drain is bounded (F-690)
     Refresh,       \* the Mover's act is a handover's refresh on the same account, not a move (F-788)
     Switch,        \* the refresh goes to the other account: a handover's switch (F-788)
+    Restart,       \* the refresh keeps the release and model: a restart (F-899)
     Retry,         \* the switch is a retry: its target already holds a transcript (F-788)
     LostBegin,     \* the refresh's begin may answer unknown and land in Sessions later (F-788)
     OldGone,       \* the old program is gone at the way back: a new release replaced it (F-788)
@@ -407,6 +418,7 @@ Breaks == {
     "NoBoxRead",         \* a refresh's stop does not read the input box
     "NoVerify",          \* a refresh counts its new process done before it reported what was wanted
     "OldReport",         \* a refresh takes the first drawing it reads as its new process's report
+    "ModelJudged",       \* a restart whose process reports another model is wrong
     "NoVerifyBound",     \* a refresh waits for its new process's report with no deadline
     "KillNoRead",        \* a refresh stops a new process that is wrong with no safe read first
     "NoCopyBack",        \* a switch's way back resumes on the old account with no copy back
@@ -446,6 +458,8 @@ ASSUME Refresh => ~(Limited \/ Headless \/ Resumes \/ Unsure \/ Slow \/ Endless)
 \* A switch reads the app's flag on its target and on the old account (Flags); a refresh on the
 \* same account reads none.
 ASSUME Switch \in BOOLEAN /\ (Switch => Refresh) /\ ((Refresh /\ Flags) => Switch)
+\* A restart stays on its own account; a switch changes something already.
+ASSUME Restart \in BOOLEAN /\ (Restart => Refresh /\ ~Switch)
 ASSUME Retry \in BOOLEAN /\ (Retry => Switch)
 \* A lost begin is a called refresh's: its act is the one the sweep settles.
 ASSUME LostBegin \in BOOLEAN /\ (LostBegin => (Refresh /\ Calls))
@@ -550,6 +564,7 @@ VARIABLES
     settledOn,     \* ghost: the account that settle names
     \* a handover's refresh (Refresh, F-788)
     prog,          \* what the row's process runs: "old", "new" (the wanted), "other" (neither),
+                   \* "model" (a restart's wanted release, another model),
                    \* "installed" (the instance's binary, the old model: the old program gone)
     asked,         \* the refresh was asked (once per behavior; a second act is the queue's)
     refused,       \* its stop's read refused it
@@ -669,6 +684,13 @@ Aim == IF Switch THEN Other ELSE Home
 \* A refresh's begin reads the check yes on its target, its own account too (under
 \* SameAccountUnchecked a refresh on its own account asks nothing).
 RefreshFit == Fit(Aim) \/ (Break = "SameAccountUnchecked" /\ ~Switch)
+
+\* The program a refresh goes to: a restart's is the one the row names already.
+Wanted == IF Restart THEN "old" ELSE "new"
+
+\* The reports that end a refresh as done: a restart's names the release, with any model.
+Right == IF Restart THEN {"old", "model"} ELSE {"new"}
+Judged == IF Break = "ModelJudged" THEN {Wanted} ELSE Right
 
 \* The drawings of a new process that are told apart: the base, and one that differs from it.
 MaxLines == 2
@@ -1666,7 +1688,7 @@ RefreshLaunch ==
     /\ ~Switch \/ copyTo = "done"
     /\ ~\E i \in Ids : row[i].st = "sending"
     /\ \/ /\ target \notin flagged
-          /\ \E pg \in {"new", "other"} : RefreshProc(target, pg, "verifying")
+          /\ \E pg \in Right \cup {"other"} : RefreshProc(target, pg, "verifying")
           /\ UNCHANGED <<wvars, reasons>>
        \/ /\ phase' = "returning" /\ reasons' = reasons \cup {"new"}
           /\ UNCHANGED <<nextPid, procs, record, resumedWith, turned, prog, box, wvars, reported,
@@ -1723,13 +1745,13 @@ VerifyBoundPasses ==
 \* Under NoVerify it is done whatever it reported, or before it reported.
 Verified ==
     /\ Refresh /\ up /\ phase = "verifying" /\ Current # 0
-    /\ reported.said = "new" \/ Break = "NoVerify"
+    /\ reported.said \in Judged \/ Break = "NoVerify"
     /\ phase' = "moved"
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, wvars, svars, hvars>>
 
 \* The new process is wrong: it reported another release or model, or its deadline passed.
-Wrong == (Said /\ reported.said # "new") \/ verifyPast
+Wrong == (Said /\ reported.said \notin Judged) \/ verifyPast
 
 \* A person may be using it, so it is stopped only on the stop's own safe read, which waits on
 \* cues with no force, the act open meanwhile and its row saying why: the turn ended, no
@@ -1995,10 +2017,11 @@ TypeOK ==
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid
     /\ act \in {"none", "open", "settled", "unbegun"}
-    /\ prog \in {"old", "new", "other", "installed"} /\ asked \in BOOLEAN /\ refused \in BOOLEAN
+    /\ prog \in {"old", "new", "other", "model", "installed"}
+    /\ asked \in BOOLEAN /\ refused \in BOOLEAN
     /\ box \in {"empty", "draft", "late"} /\ reasons \subseteq {"new", "old"}
     /\ reported \in [line : 0..MaxLines, base : NoLine..MaxLines,
-                      said : {"none", "old", "new", "other"}]
+                      said : {"none", "old", "new", "other", "model"}]
     /\ verifyPast \in BOOLEAN
     /\ copyTo \in {"none", "done", "failed"} /\ copyBack \in {"none", "done", "failed"}
     /\ begin \in {"none", "lost"} /\ beginPast \in BOOLEAN
@@ -2197,11 +2220,21 @@ RefreshTriedOnce ==
 
 \* A refresh is done only once its new process reported the wanted release and model. A row
 \* left down and resumed later (PlainResume) runs the old one, and its reasons say why.
-RefreshDoneIsWanted == (Refresh /\ phase = "moved" /\ reasons = {}) => prog = "new"
+RefreshDoneIsWanted == (Refresh /\ phase = "moved" /\ reasons = {}) => prog \in Right
+
+\* F-899: a refresh is done only on a report its new process drew itself, a restart too, whose old
+\* drawing names the wanted program. Under OldReport a restart is done on that drawing.
+DoneOnOwnReport ==
+    (Refresh /\ phase = "moved" /\ reasons = {}) => (reported.line > 0 /\ reported.said \in Right)
 
 \* F-899: a new process is judged, right or wrong, only on a drawing of its own. Under OldReport
 \* a refresh reads the old process's program as the new one's, and goes back from a right one.
 JudgedOnOwnReport == Said => reported.line > 0
+
+\* F-899: a restart that came up on its release never goes back for its model. Under ModelJudged
+\* it does.
+RestartKeepsModel ==
+    (Restart /\ reported.said = "model") => phase \notin {"returning", "reverted", "failed"}
 
 \* An act settled as not begun began nothing, and nothing begins under it later. Under
 \* LateBegin, Sessions takes a lost begin after the sweep settled its act.
