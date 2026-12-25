@@ -40,7 +40,11 @@ defmodule CodingAgentFramework.Sessions.Table do
   is the path of the program the start launched, by which a release not read is read again
   after the start's call (F-424), or NULL for a launch that named none. `mcp` is the JSON list
   of the MCP config files the last start or resume named (`ClaudeCLI.mcp_configs/2`), or NULL
-  for a row written before they were kept (F-781c). `title`
+  for a row written before they were kept (F-781c). `expects` is what a headless start's or
+  resume's first init should show, as JSON (F-893): `start_hook`, whether its settings have a
+  `SessionStart` hook that runs at every start, and `servers`, the names in its MCP config
+  files, both as the files were then. It is NULL when they did not read, for an interactive
+  session, and on a row an earlier build wrote: nothing is expected of that start. `title`
   is a main session's display title, which its launch gives `--name` and `--remote-control` in
   the name's place, or NULL for none (the name then); the name stays its address (F-275).
   `session_name` and `name_source` are the `name` and `nameSource` of the session file of the
@@ -126,7 +130,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at move_waits mcp move_program launch_settings)a
+              released_at move_waits mcp move_program launch_settings expects)a
 
   # What a feed of agents sends (F-755), so a write that changes none of it stamps nothing. Left
   # out: `id`, the key; `updated_at`, the last write's time; `proc_start`, which only tells one
@@ -146,7 +150,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     released_at INTEGER, move_waits TEXT, mcp TEXT, move_program TEXT,
-    launch_settings TEXT,
+    launch_settings TEXT, expects TEXT,
     version INTEGER NOT NULL DEFAULT 0, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -170,8 +174,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # confirmed (F-357), and the program a start launched (F-424), and the
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
   # its screen's logged-out line (F-563), and when its main released its worktree (F-640), and
-  # the MCP config files its launch named (F-781c), a refresh's programs (F-788), and the live
-  # settings a start's own file held (F-895), and the feed
+  # the MCP config files its launch named (F-781c), a refresh's programs (F-788), the live settings
+  # a start's own file held (F-895), what a headless start's init should show (F-893), and the feed
   # clock's version (F-755): 0 on a row an earlier build wrote, before any stamped change.
   @added [
     agents: [
@@ -204,6 +208,7 @@ defmodule CodingAgentFramework.Sessions.Table do
       "mcp TEXT",
       "move_program TEXT",
       "launch_settings TEXT",
+      "expects TEXT",
       "version INTEGER NOT NULL DEFAULT 0"
     ]
   ]
@@ -333,7 +338,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :move_waits,
                :mcp,
                :move_program,
-               :launch_settings
+               :launch_settings,
+               :expects
              ])
 
       Store.transaction(db, fn ->
@@ -396,7 +402,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
          branch options model model_id effort effort_source release claude meta title trust mcp
-         launch_settings)a
+         launch_settings expects)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]

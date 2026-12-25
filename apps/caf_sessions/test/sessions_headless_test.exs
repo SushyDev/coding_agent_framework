@@ -41,6 +41,32 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
              await(fn -> if viewer(ctx, "d1") =~ ~s("subtype":"init"), do: {:ok, :shown} end)
   end
 
+  # F-893: read from the files as they are at the start, names only.
+  test "a start keeps on its row the hook and the servers its first init should show", ctx do
+    expects = fn name, hooks, servers ->
+      File.write!(ctx.account.settings.delegate, JSON.encode!(%{hooks: hooks}))
+      File.write!(ctx.account.mcp_config, servers)
+      launch = headless(ctx, :on_message)
+      assert {:ok, _} = Sessions.start(ctx.sessions, name, ctx.account, launch)
+      Table.get(ctx.table, "test", name).expects
+    end
+
+    hook = %{type: "command", command: "true s3cret"}
+    servers = JSON.encode!(%{mcpServers: %{"tools" => %{url: "http://s3cret"}, "docs" => %{}}})
+
+    text = expects.("d1", %{SessionStart: [%{hooks: [hook]}]}, servers)
+    assert JSON.decode!(text) == %{"start_hook" => true, "servers" => ["docs", "tools"]}
+    refute text =~ "s3cret"
+
+    # A group for some sources alone may not run at this start, and an empty one runs nothing.
+    some = [%{matcher: "compact", hooks: [hook]}, %{hooks: []}]
+    text = expects.("d2", %{SessionStart: some}, ~s({"mcpServers":{}}))
+    assert JSON.decode!(text) == %{"start_hook" => false, "servers" => []}
+
+    # A file that does not read leaves nothing to expect, and the start goes on.
+    assert expects.("d3", %{SessionStart: [%{hooks: [hook]}]}, "{not json") == nil
+  end
+
   # F-363: the wrapper moves the program's streams off the pty. With no process on it, dtach's
   # master waited in wait() and accepted no connection, so the 129th check of its socket, and
   # every one after, waited out the holder's shell. The wrapper's keeper holds the pty while the

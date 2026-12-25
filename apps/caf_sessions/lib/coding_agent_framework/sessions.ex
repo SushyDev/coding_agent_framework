@@ -1366,6 +1366,7 @@ defmodule CodingAgentFramework.Sessions do
          # The files the launch names, so its servers can be read later (F-781c).
          {:ok, mcp} <- ClaudeCLI.mcp_configs(account, launch),
          row = Map.put(row, :mcp, JSON.encode!(mcp)),
+         row = Map.put(row, :expects, expects(way, mcp)),
          {:ok, viewer} <- viewer_command(state, row),
          {:ok, act} <- claim(state, name, resume, by),
          {:ok, id} <- written(state, row, act, by) do
@@ -4504,6 +4505,35 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp prompt(_state, _prompt), do: {:refused, {:bad, :prompt}}
+
+  # What a headless start's first init should show (F-893), read from the files its argv names
+  # before anything runs, since a file may change later. Only names are kept, never a value. A
+  # file that does not read leaves nothing to expect; the start itself does not depend on it.
+  defp expects(%{stream: _, cli: %{argv: argv}}, mcp) do
+    [_, settings | _] = Enum.drop_while(argv, &(&1 != "--settings"))
+
+    with {:ok, names} <- server_names(mcp, []),
+         {:ok, text} <- File.read(settings),
+         {:ok, %{} = settings} <- JSON.decode(text) do
+      servers = names |> Enum.uniq() |> Enum.sort()
+      JSON.encode!(%{start_hook: start_hook?(settings), servers: servers})
+    else
+      _ -> nil
+    end
+  end
+
+  defp expects(_way, _mcp), do: nil
+
+  # A group with a matcher runs only for some sources (`compact`, `resume`), so it says nothing
+  # of this start. The framework's own group has none (`Intake.start_hook/4`).
+  defp start_hook?(%{"hooks" => %{"SessionStart" => groups}}) when is_list(groups) do
+    Enum.any?(groups, fn
+      %{"hooks" => [_ | _]} = group -> group["matcher"] in [nil, "", "*"]
+      _ -> false
+    end)
+  end
+
+  defp start_hook?(_settings), do: false
 
   # The start's row before it has an id.
   defp new_row(state, name, account, role, place, resume, way, deadline, launch) do
