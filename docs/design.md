@@ -4628,10 +4628,12 @@ slot were told stalled again and again, and then ended with no report. A run's r
 the agent as its module, and `Scheduler.waits/3` answers that agent's queued asks of runs (holder
 kind `run` or `job`) and the time its latest such ask was answered (its row's `decided_at`; a
 run granted at once starts work, so it is no stall either). While
-an ask is queued, the delegate has no stall state, so nothing is told, and the open bound starts
+an ask is queued, no stall is told, and the open bound starts
 again at each read. After the wait, both bounds count from the wait's answer, if that came after
 their first read. The `Scheduler`'s own `max_wait` bounds the wait, so nothing waits for ever. A
 wait that cannot be read decides nothing. Break: `WaitCounts` (the pass ignores the wait).
+The stall watchdog asks the `Scheduler` only of a row whose stall bound is due, and again 60 s
+later while the row still waits (F-877).
 
 **A parent's stop of a delegate with no report** (F-454, `Delegate.tla`'s `StopUnreported`
 and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
@@ -5986,13 +5988,21 @@ own per step (`tell_reserve:`, 2 s by default), the first that runs out ending t
 that step. The end's claim carries a deadline on the clock Acts reads, so a claim read after
 the step gave up on it is refused and leaves nothing claimed. A call not made or not answered
 moves nothing on, and a timer brings it again: the settle's 1 s one, also outside a step, or
-for an end's claim its own retry. A step past its budget logs each call's time and the rest it
-spent unbounded. The idle pass after the walk, which reads each running row for an
+for an end's claim its own retry. A step past its budget logs the time of each call, each fold
+and its store writes by name, and the rest as `unbounded`. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As
 the walk does, it reads each row again at its step and skips one no longer running, so a stop
 served after an earlier row is never told idle with no report (F-627, `Delegate.tla`'s
-`IdleToldRunning`). A read there that fails or runs out keeps the row's idle state as it was. A restarted `Delegates`
+`IdleToldRunning`). A read there that fails or runs out keeps the row's idle state as it was.
+The pass reads the session files once for all its rows, in a step of its own before them (F-877).
+That first read may decide that nothing is due, and may start a row's time. It never decides a
+notice: a row whose bound is due reads its own turn, session file and lease waits again, and the
+notice stands on that newer answer (`Watchdog.tla`'s `FirstRead`). When the first read is not
+answered, it decides nothing for any row it was for, and the one wake makes the pass again 60 s
+later, with or without a cue. The walk's own reads stay one a row: a reply is read before the
+session file that closes it, so one read for the whole walk could close a turn still running.
+A restarted `Delegates`
 asks `Stream` for no read before its first settle: it reads `Stream`'s rows as last folded,
 `Stream` reads each log on its own interval, and the cue of what it writes settles again.
 A fix's state read asks no fresh read of `Stream`'s logs: a headless
@@ -7926,7 +7936,8 @@ pass; a restart that loses the pass's memory; and a pull. `Watchdog_Design` chec
 `NothingOnOpenTurn`, `StallToldOnce`, `StallOnlyPastBound`, `WaitNotStall`, `ReportSent`, the
 action property `PullIsCurrent` and the liveness `StallTold` (a delegate with no event and no
 lease wait past the bound is told, unless an event or an ask comes first). Breaks: `Relay`,
-`Repeats`, `OnProgress`, `ReportLost`, `Cached` and `WaitCounts`.
+`Repeats`, `OnProgress`, `ReportLost`, `Cached`, `WaitCounts` and `FirstRead` (the notice stands
+on the pass's first read, though an event came since; F-877).
 
 `TurnCost.tla` (F-487) models a turn's cost row:
  a transcript grows by lines, an API message's

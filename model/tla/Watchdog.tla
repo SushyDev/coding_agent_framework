@@ -30,6 +30,13 @@
 (* Scheduler's row of the ask holds (`free`). The open bound counts its    *)
 (* time the same way. The Scheduler's own `max_wait` bounds the wait.      *)
 (*                                                                         *)
+(* The pass reads twice (F-877). Its first read (`Look`) is one read of the*)
+(* session files for all its rows, so an event may come between it and the *)
+(* row's step. It may decide that nothing is due. Only for a row whose     *)
+(* bound is due does the step (`Act`) read that row and the Scheduler again,*)
+(* and the notice stands on this newer answer alone. While the Scheduler   *)
+(* holds a queued ask the entry stays, untold, for a later pass to ask of. *)
+(*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
 (*   Delegates `settle_interactive` (a chain's turn with work open sends   *)
 (*             nothing; its report as before), `idle/2`, `watched`        *)
@@ -58,6 +65,9 @@
 (*                work open now does (ReportSent);                         *)
 (*   Cached       the pull answers the watchdog's entry, which lags the    *)
 (*                delegate (PullIsCurrent);                                *)
+(*   FirstRead    the notice stands on the pass's first read: an event or  *)
+(*                the report since then is told as a stall                 *)
+(*                (StallOnlyPastBound);                                    *)
 (*   WaitCounts   the pass ignores the Scheduler: a lease wait counts as   *)
 (*                a stall, as before F-722 (WaitNotStall).                 *)
 (***************************************************************************)
@@ -70,7 +80,8 @@ CONSTANTS
     MaxAsks,      \* lease asks its commands make
     Break         \* "none", or the guard removed (see the header)
 
-Breaks == {"none", "Relay", "Repeats", "OnProgress", "ReportLost", "Cached", "WaitCounts"}
+Breaks == {"none", "Relay", "Repeats", "OnProgress", "ReportLost", "Cached", "WaitCounts",
+           "FirstRead"}
 
 ASSUME Break \in Breaks /\ Bound \in Nat \ {0} /\ MaxEvents \in Nat
 
@@ -81,6 +92,7 @@ VARIABLES
                \* event's id): each event moves it
     lastTurn,  \* the mark of the last turn's end: the turn whose text a pull reads
     quiet,     \* time since its last event, capped at Bound
+    look,      \* the pass's first read found the entry's stall due; its step is still to come
     entry,     \* in memory: the pass's entry, [key, seen, told], or None
     life,      \* restarts so far (each starts the pass's memory again)
     sent,      \* Mailbox: what went to the parent, in order
@@ -90,7 +102,7 @@ VARIABLES
     free       \* time since its last lease ask or its answer (none: since its start),
                \* capped at Bound: time with no lease wait in it
 
-vars == <<dstate, mark, lastTurn, quiet, entry, life, sent, pulled, asked, asks, free>>
+vars == <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, asked, asks, free>>
 
 None == [none |-> TRUE]
 
@@ -110,6 +122,7 @@ TypeOK ==
     /\ quiet \in 0..Bound
     /\ entry = None \/ (entry.key \in 0..MaxEvents /\ entry.seen \in 0..Bound
                         /\ entry.told \in BOOLEAN)
+    /\ look \in BOOLEAN
     /\ life \in 0..MaxRestarts
     /\ pulled = None \/ pulled.state \in {"turn", "waiting", "reported"}
     /\ asked \in BOOLEAN
@@ -121,6 +134,7 @@ Init ==
     /\ mark = 0
     /\ lastTurn = 0
     /\ quiet = 0
+    /\ look = FALSE
     /\ entry = None
     /\ life = 0
     /\ sent = <<>>
@@ -140,7 +154,7 @@ Event(state) ==
 ToolCall ==
     /\ dstate = "turn"
     /\ Event("turn")
-    /\ UNCHANGED <<lastTurn, entry, life, sent, pulled, asked, asks>>
+    /\ UNCHANGED <<lastTurn, look, entry, life, sent, pulled, asked, asks>>
 
 \* Its turn ends with background work open: progress, not its report. It sends nothing.
 TurnEndsOpen ==
@@ -149,7 +163,7 @@ TurnEndsOpen ==
     /\ lastTurn' = mark + 1
     /\ sent' = IF Break = "Relay" THEN Append(sent, Msg("progress", <<"turn", mark + 1>>))
                ELSE sent
-    /\ UNCHANGED <<entry, life, pulled, asked, asks>>
+    /\ UNCHANGED <<look, entry, life, pulled, asked, asks>>
 
 \* A command it runs asks the Scheduler for a lease, which queues the ask: in the running
 \* turn (a command in the foreground) or after a turn that ended with it open. No event.
@@ -159,7 +173,7 @@ Asks ==
     /\ asked' = TRUE
     /\ asks' = asks + 1
     /\ free' = 0
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, entry, life, sent, pulled>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled>>
 
 \* The Scheduler grants or refuses the ask, by its `max_wait` at the latest, and its row holds
 \* the answer's time. The command runs, or exits refused. No event.
@@ -167,7 +181,7 @@ Answered ==
     /\ asked
     /\ asked' = FALSE
     /\ free' = 0
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, entry, life, sent, pulled, asks>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, asks>>
 
 \* The work ends, and its notification begins the chain's next turn. A queued ask's command
 \* has not run yet, so it ends only after its answer.
@@ -175,7 +189,7 @@ WorkEnds ==
     /\ dstate = "waiting"
     /\ ~asked
     /\ Event("turn")
-    /\ UNCHANGED <<lastTurn, entry, life, sent, pulled, asked, asks>>
+    /\ UNCHANGED <<lastTurn, look, entry, life, sent, pulled, asked, asks>>
 
 \* Its turn ends with no work open: the report, which goes to the parent as before.
 Reports ==
@@ -184,7 +198,7 @@ Reports ==
     /\ lastTurn' = mark + 1
     /\ ~asked
     /\ sent' = IF Break = "ReportLost" THEN sent ELSE Store(Msg("report", <<"report">>))
-    /\ UNCHANGED <<entry, life, pulled, asked, asks>>
+    /\ UNCHANGED <<look, entry, life, pulled, asked, asks>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 
@@ -193,39 +207,51 @@ Tick ==
     /\ quiet' = Min(quiet + 1, Bound)
     /\ entry' = IF entry = None THEN None ELSE [entry EXCEPT !.seen = Min(@ + 1, Bound)]
     /\ free' = IF asked THEN 0 ELSE Min(free + 1, Bound)
-    /\ UNCHANGED <<dstate, mark, lastTurn, life, sent, pulled, asked, asks>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, look, life, sent, pulled, asked, asks>>
 
 StallKey == IF Break = "Repeats" THEN <<"stall", life>> ELSE <<"stall", mark>>
 
-\* The pass reads the running row's mark. A mark it has not seen starts its time again; past
-\* the bound it tells the stall once. It reads the Scheduler too (F-722): while an ask of the
-\* delegate's is queued it keeps no entry and tells nothing, and it counts from the later of
-\* its first read and the last wait's answer.
-Seen == IF entry = None THEN FALSE ELSE entry.key = mark
+\* The pass's first read of the running row. A mark it has not seen starts its time again. It
+\* asks the Scheduler nothing and tells nothing. With the bound due, the row's step follows.
+Seen(m) == IF entry = None THEN FALSE ELSE entry.key = m
+
+New(m) == [key |-> m, told |-> FALSE,
+           seen |-> IF Break = "OnProgress" /\ entry # None THEN entry.seen ELSE 0]
+
+Look ==
+    /\ Running /\ ~look
+    /\ entry' = IF Seen(mark) THEN entry ELSE New(mark)
+    /\ look' = (entry'.seen >= Bound /\ ~entry'.told)
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, sent, pulled, asked, asks, free>>
 
 Waits == asked /\ Break # "WaitCounts"
 
 Counted == IF Break = "WaitCounts" THEN entry.seen ELSE Min(entry.seen, free)
 
-Pass ==
-    /\ Running
-    /\ \/ /\ Waits
-          /\ entry' = None
-          /\ UNCHANGED sent
-       \/ /\ ~Waits /\ ~Seen
-          /\ entry' = [key |-> mark, told |-> FALSE,
-                       seen |-> IF Break = "OnProgress" /\ entry # None THEN entry.seen ELSE 0]
-          /\ UNCHANGED sent
-       \/ /\ ~Waits /\ Seen
-          /\ Counted >= Bound /\ ~entry.told
-          /\ sent' = Store(Msg("stall", StallKey))
-          /\ entry' = [entry EXCEPT !.told = TRUE]
+\* The row's step. Only a due row is read again, with the Scheduler (F-722): a row that ended or
+\* moved since the first read, or that waits for a lease, is told nothing; else the stall is
+\* told once, counted from the later of the entry's start and the last wait's answer.
+Act ==
+    /\ look
+    /\ look' = FALSE
+    /\ IF Break = "FirstRead"
+       THEN /\ sent' = Store(Msg("stall", <<"stall", entry.key>>))
+            /\ entry' = [entry EXCEPT !.told = TRUE]
+       ELSE IF ~Running
+       THEN entry' = None /\ UNCHANGED sent
+       ELSE IF ~Seen(mark)
+       THEN entry' = New(mark) /\ UNCHANGED sent
+       ELSE IF Waits \/ Counted < Bound
+       THEN UNCHANGED <<entry, sent>>
+       ELSE /\ sent' = Store(Msg("stall", StallKey))
+            /\ entry' = [entry EXCEPT !.told = TRUE]
     /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, pulled, asked, asks, free>>
 
 \* A restart of Delegates: the pass's memory is gone, Mailbox's keys stay.
 Restart ==
     /\ life < MaxRestarts
     /\ life' = life + 1
+    /\ look' = FALSE
     /\ entry' = None
     /\ UNCHANGED <<dstate, mark, lastTurn, quiet, sent, pulled, asked, asks, free>>
 
@@ -237,12 +263,12 @@ Pull ==
     /\ pulled' = IF Break = "Cached" /\ entry # None
                  THEN [turn |-> lastTurn, state |-> dstate, quiet |-> entry.seen]
                  ELSE Truth
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, entry, life, sent, asked, asks, free>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, asked, asks, free>>
 
-Next == ToolCall \/ TurnEndsOpen \/ Asks \/ Answered \/ WorkEnds \/ Reports \/ Tick \/ Pass
-        \/ Restart \/ Pull
+Next == ToolCall \/ TurnEndsOpen \/ Asks \/ Answered \/ WorkEnds \/ Reports \/ Tick \/ Look
+        \/ Act \/ Restart \/ Pull
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Pass) /\ WF_vars(Answered)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Look) /\ WF_vars(Act) /\ WF_vars(Answered)
 
 ----------------------------------------------------------------------------
 \* A turn that ends with work open sends the parent nothing.

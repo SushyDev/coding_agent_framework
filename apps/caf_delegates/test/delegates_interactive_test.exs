@@ -149,6 +149,32 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
     do: Task.start(fn -> GenServer.reply(from, GenServer.call(server, request, 120_000)) end)
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.Waits do
+  @moduledoc false
+  # Plays the `Scheduler` for a delegate's lease waits (F-877): it answers `waits` as set, and
+  # tells the test of each ask.
+  use GenServer
+
+  def start_link({test, waits}), do: GenServer.start_link(__MODULE__, {test, waits})
+  def set(standin, waits), do: GenServer.call(standin, {:set, waits})
+
+  @impl true
+  def init({test, waits}), do: {:ok, %{test: test, waits: waits}}
+
+  @impl true
+  def handle_call({:set, waits}, _from, s), do: {:reply, :ok, %{s | waits: waits}}
+
+  def handle_call({:waits, name}, _from, s) do
+    send(s.test, {:asked, name})
+    {:reply, s.waits, s}
+  end
+
+  def handle_call(_request, _from, s), do: {:reply, {:unknown, :stand_in}, s}
+
+  @impl true
+  def handle_cast(_request, s), do: {:noreply, s}
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Held do
   @moduledoc false
   # Plays `Intake` with a waiter held: each text handed to it goes to the test, which writes the
@@ -1956,18 +1982,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     shell!(ctx, sid)
     hook!(ctx, sid)
 
-    {:ok, _} =
-      await(fn ->
-        s = settle(ctx)
-        if Map.has_key?(s.open_work, id) and not Map.has_key?(s.idle, id), do: {:ok, true}
-      end)
+    {:ok, _} = await(fn -> if Map.has_key?(settle(ctx).open_work, id), do: {:ok, true} end)
+    offset = stall_seen(ctx, id, :none)
 
     # Four hours in the queue: no stall told, and the open bound does not settle the row.
     Agent.update(ctx.clock, &(&1 + 14_400_000))
     settle(ctx)
     assert stalls(ctx) == []
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
-    refute Map.has_key?(settle(ctx).idle, id)
+    assert %{key: {:stall, ^offset}, told: false} = settle(ctx).idle[id]
 
     # The slot's holder ends; the queued ask is granted now.
     Agent.update(work, &Map.put(&1, "run:other", :ended))
@@ -1975,12 +1998,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert_receive {:lease, "run:tu-1", {:ok, _}}, 5_000
     assert %{queued: [], answered: granted} = Scheduler.waits(sched, name)
     assert granted == ctx.dopts[:clock].()
-    stall_seen(ctx, id, :none)
+    settle(ctx)
 
     Agent.update(ctx.clock, &(&1 + 59_000))
     settle(ctx)
     assert stalls(ctx) == []
 
+    # The ask is made again a rest after the last one, at the wait's bound here.
     Agent.update(ctx.clock, &(&1 + 1_000))
     settle(ctx)
     assert [%{text: text}] = stalls(ctx)
@@ -1994,6 +2018,176 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 
     assert notice =~ "no turn closed it within 100 s"
+  end
+
+  # F-877, `Watchdog.tla`'s WaitNotStall: the pass asks the Scheduler of a row only once its
+  # stall bound is due, again a rest later while it waits, and tells no stall for a wait.
+  test "the pass asks for a row's lease waits only once its stall bound is due", ctx do
+    # No work open after its turn, so the open bound asks for no waits: only the pass does.
+    {id, sid} = idle_delegate(ctx, "unit/one")
+    %{name: name} = Table.get(ctx.dtable, id)
+    queued = %{queued: [%{id: "run:tu-1", class: :heavy, place: 1}], answered: nil}
+    sched = start_supervised!({__MODULE__.Waits, {self(), queued}})
+    opts = [stall_bound: 60_000, scheduler: sched]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
+    shell!(ctx, sid, "busy")
+    hook!(ctx, sid)
+    stall_seen(ctx, id, :none)
+    Agent.update(ctx.clock, &(&1 + 59_000))
+    settle(ctx)
+    refute_received {:asked, ^name}
+
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    settle(ctx)
+    assert_received {:asked, ^name}
+    settle(ctx)
+    refute_received {:asked, ^name}
+    assert stalls(ctx) == []
+
+    # Granted 30 s on: the next ask, a rest after the last, starts the bound at the grant.
+    granted = Agent.get_and_update(ctx.clock, &{&1 + 30_000, &1 + 60_000})
+    :ok = __MODULE__.Waits.set(sched, %{queued: [], answered: granted})
+    assert %{idle: %{^id => %{since: ^granted}}} = settle(ctx)
+    assert_received {:asked, ^name}
+    assert stalls(ctx) == []
+
+    Agent.update(ctx.clock, &(&1 + 30_000))
+    settle(ctx)
+    assert_received {:asked, ^name}
+    assert [_] = stalls(ctx)
+  end
+
+  # F-877, `Watchdog.tla`'s FirstRead: the pass's first read has the delegate idle at its idle
+  # bound, and a turn of it runs by the row's own read just before the notice.
+  test "a delegate idle in the pass's first read and busy at its second is told nothing", ctx do
+    alias __MODULE__.Hold
+    registry = start_supervised!({Hold, {ctx.registry, self()}})
+    opts = [idle_bound: 60_000, registry: registry]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
+    {id, sid} = idle_delegate(ctx, "unit/one")
+    {:ok, _} = await(fn -> if settle(ctx).idle[id], do: {:ok, 1} end)
+
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    :ok = Hold.arm(registry, &(&1 == :read))
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    assert_receive {:holding, :read}, scaled(10_000)
+    :ok = Hold.arm(registry, &(&1 == :read))
+    :ok = Hold.release(registry)
+    assert_receive {:holding, :read}, scaled(10_000)
+    shell!(ctx, sid, "busy")
+    :ok = Hold.release(registry)
+
+    refute Map.has_key?(:sys.get_state(ctx.delegates).idle, id)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    assert idle_notices(ctx) == []
+  end
+
+  # F-877, `OneWake.tla`'s Need: a pass whose first read is not answered decides nothing for any
+  # of its rows, and the one wake makes it again a rest later. The clock is moved to just before
+  # that rest's end while the read is held; no cue comes after it.
+  test "a pass whose first read is not answered is made again by the wake, with no cue", ctx do
+    alias __MODULE__.Hold
+    projects = %{"app" => %{ctx.dopts[:projects]["app"] | cap: 2}}
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, projects: projects))
+    ids = for branch <- ~w(unit/one unit/two), do: elem(idle_delegate(ctx, branch), 0)
+
+    registry = start_supervised!({Hold, {ctx.registry, self()}})
+    :ok = Hold.arm(registry, &(&1 == :read))
+    held = [projects: projects, idle_bound: 60_000, registry: registry, row_budget: 1_000]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, held))
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    assert_receive {:holding, :read}, scaled(10_000)
+    Agent.update(ctx.clock, &(&1 + 59_500))
+
+    # The read is never answered: the pass ends with no row's state.
+    assert %{idle: idle, again_at: again} = :sys.get_state(ctx.delegates, scaled(10_000))
+    assert idle == %{}
+    assert again == Agent.get(ctx.clock, & &1) + 500
+
+    {:ok, _} =
+      await(fn ->
+        idle = :sys.get_state(ctx.delegates).idle
+        if Enum.all?(ids, &match?(%{key: {:idle, _}}, idle[&1])), do: {:ok, idle}
+      end)
+
+    assert idle_notices(ctx) == []
+  end
+
+  # F-877: one read of the session files for all the pass's rows, and one of each account's.
+  test "a pass over two delegates reads the session files once", ctx do
+    projects = %{"app" => %{ctx.dopts[:projects]["app"] | cap: 2}}
+    opts = [projects: projects, idle_bound: 60_000]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
+    ids = for branch <- ~w(unit/one unit/two), do: elem(idle_delegate(ctx, branch), 0)
+
+    {:ok, _} =
+      await(fn -> if Enum.all?(ids, &settle(ctx).idle[&1]), do: {:ok, 1} end)
+
+    session = :trace.session_create(:one_read, self(), [])
+    1 = :trace.process(session, ctx.delegates, true, [:call, :arity])
+    1 = :trace.function(session, {CodingAgentFramework.Registry, :read, 2}, true, [])
+    1 = :trace.function(session, {CodingAgentFramework.Registry, :rows, 3}, true, [])
+    1 = :trace.function(session, {Delegates, :idle, 2}, true, [:local])
+    settle(ctx)
+    trace_delivered(ctx.delegates)
+    :trace.session_destroy(session)
+    calls = traced([])
+    passes = Enum.count(calls, &(&1 == {Delegates, :idle, 2}))
+    assert passes >= 1
+    assert Enum.count(calls, &(&1 == {CodingAgentFramework.Registry, :read, 2})) == passes
+    assert Enum.count(calls, &(&1 == {CodingAgentFramework.Registry, :rows, 3})) == passes
+  end
+
+  # F-877: the budget's line names the calls, folds and store writes `unbounded` once held.
+  test "a slow report's line names its folds and store writes", ctx do
+    alias __MODULE__.Hold
+    {path, id} = running(ctx, "unit/one", 1)
+    mailbox = start_supervised!({Hold, {ctx.mailbox, self()}})
+    opts = [mailbox: mailbox, row_budget: 1_000, tell_reserve: 1_500]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
+    :ok = Hold.arm(mailbox, &match?({:report, _, _}, &1))
+
+    {_, log} =
+      own_log(fn ->
+        lines(path, [reply("m9", "Done.")])
+        assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+      end)
+
+    line = ~r/row #{id} \(.*\) took \d+ ms of its 1000 ms budget; .*: (mailbox_report .*)/
+    assert [_, spent] = Regex.run(line, own(log, ctx.delegates))
+    assert spent =~ ~r/, fold_\w+ \d+ ms/
+    assert spent =~ ~r/, store_write \d+ ms/
+    assert spent =~ ~r/, unbounded \d+ ms$/m
+  end
+
+  # An interactive delegate whose brief's turn ended with no reply: its id and session.
+  defp idle_delegate(ctx, branch) do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", branch, "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    {:ok, _} = await(fn -> if text in ScreenStandIn.prompts(ctx.dir), do: {:ok, text} end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> delivered_among(ctx, u) end)
+    {id, sid}
+  end
+
+  defp idle_notices(ctx) do
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
+    Enum.filter(rows, &String.starts_with?(&1.reply_to || "", "key:idle:"))
+  end
+
+  defp traced(calls) do
+    receive do
+      {:trace, _, :call, mfa} -> traced([mfa | calls])
+    after
+      0 -> calls
+    end
   end
 
   # F-454, `Delegate.tla`'s StopUnreported: the brief's turn ended with no reply text, so the
@@ -2874,7 +3068,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # Session `sid`'s file, once its first turn reads idle, says `shell` from now on, as 2.1.322's
   # does while a background command of an ended turn runs. Renamed into place, as Claude Code
   # writes it.
-  defp shell!(ctx, sid) do
+  defp shell!(ctx, sid, status \\ "shell") do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     sessions = Path.join(dir, "sessions")
 
@@ -2894,7 +3088,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       end)
 
     tmp = file <> ".shell.tmp"
-    File.write!(tmp, JSON.encode!(%{json | "status" => "shell"}))
+    File.write!(tmp, JSON.encode!(%{json | "status" => status}))
     File.rename!(tmp, file)
   end
 
