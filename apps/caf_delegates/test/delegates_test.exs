@@ -76,6 +76,34 @@ defmodule CodingAgentFramework.DelegatesTest.FrozenStream do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.RetryingStream do
+  @moduledoc false
+  # Plays a `Stream` whose session retries the API all the time (F-893): once armed, each ask
+  # for the rows first writes a retry line with `append` and has the real `Stream` read it. So a
+  # retry comes between any two reads of the rows. `tries/1` answers how many it wrote.
+  use GenServer
+
+  def start_link(stream), do: GenServer.start_link(__MODULE__, stream)
+
+  def arm(standin, append), do: GenServer.call(standin, {:arm, append})
+  def tries(standin), do: GenServer.call(standin, :tries)
+
+  @impl true
+  def init(stream), do: {:ok, %{stream: stream, append: nil, tries: 0}}
+
+  @impl true
+  def handle_call({:arm, append}, _from, s), do: {:reply, :ok, %{s | append: append}}
+  def handle_call(:tries, _from, s), do: {:reply, s.tries, s}
+
+  def handle_call(:rows, _from, %{append: append} = s) when is_function(append) do
+    append.(s.tries + 1)
+    {:ok, _} = CodingAgentFramework.Stream.read(s.stream)
+    {:reply, GenServer.call(s.stream, :rows), %{s | tries: s.tries + 1}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
+end
+
 defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   @moduledoc false
   # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): each transcript
@@ -734,6 +762,75 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert {:ok, %{text: ^text, taken_by: "result"}} =
              row_when(ctx, id, &(&1.status == "finished"))
+  end
+
+  # Watchdog.tla's Retry (F-893): the log grows with each try, but a try is no progress, so the
+  # bound runs on and the stall is told with the retry as its reason. A line of the turn's own
+  # is progress: it ends the retry and starts the time again.
+  test "a delegate that only retries the API is told as stalled, once, with the retry", ctx do
+    restart(ctx, stall_bound: 60_000)
+
+    assert {:ok, %{id: id, name: name}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
+
+    %{session: sid, retry_bytes: bytes} = stream_row(ctx, id, &is_map(&1.retrying))
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    retry = %{type: "system", subtype: "api_retry", max_retries: 10, error: "overloaded"}
+
+    append = fn line -> File.write!(log, JSON.encode!(line) <> "\n", [:append]) end
+    mark = stall_mark(ctx, id)
+
+    tick(ctx, 59_000)
+    append.(Map.put(retry, :attempt, 2))
+    stream_row(ctx, id, &(&1.retrying.attempt == 2 and &1.retry_bytes > bytes))
+    assert stall_mark(ctx, id) == mark
+    assert notices(ctx) == []
+
+    tick(ctx, 1_000)
+    cue(ctx, current(ctx))
+    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
+    assert text =~ "its last API request failed and was tried again (overloaded, attempt 2 of 10)"
+
+    # The next try is the same stall, told once.
+    append.(Map.put(retry, :attempt, 3))
+    stream_row(ctx, id, &(&1.retrying.attempt == 3))
+    cue(ctx, current(ctx))
+    assert [_] = notices(ctx)
+
+    append.(%{type: "assistant", message: %{content: []}})
+    stream_row(ctx, id, &(&1.retrying == nil))
+    assert stall_mark(ctx, id) > mark
+    tick(ctx, 59_000)
+    cue(ctx, current(ctx))
+    assert [_] = notices(ctx)
+  end
+
+  # Watchdog.tla's Look, Retry and Act (F-893, F-877): the pass reads a due row twice. A retry
+  # between the two reads moves the log's offset, and the row is still due.
+  test "a retry between the pass's two reads does not put the stall off", ctx do
+    standin = start_supervised!({__MODULE__.RetryingStream, ctx.stream})
+    restart(ctx, stall_bound: 60_000, stream: standin)
+
+    assert {:ok, %{id: id}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
+
+    %{session: sid} = stream_row(ctx, id, &is_map(&1.retrying))
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    retry = %{type: "system", subtype: "api_retry", max_retries: 10, error: "overloaded"}
+    stall_mark(ctx, id)
+    tick(ctx, 60_000)
+    assert notices(ctx) == []
+
+    append = fn n ->
+      File.write!(log, JSON.encode!(Map.put(retry, :attempt, n)) <> "\n", [:append])
+    end
+
+    :ok = __MODULE__.RetryingStream.arm(standin, append)
+    cue(ctx, current(ctx))
+    assert __MODULE__.RetryingStream.tries(standin) >= 2
+    assert [%{to_agent: "main", text: text}] = notices(ctx)
+    assert text =~ "its last API request failed and was tried again (overloaded, attempt "
   end
 
   # Delegate.tla's TurnEndsBare, BoundPasses and IdleTold: IdleToldOnce and IdleNoticed.
@@ -4091,6 +4188,19 @@ defmodule CodingAgentFramework.DelegatesTest do
       )
 
   defp tick(ctx, ms), do: Agent.update(ctx.clock, &(&1 + ms))
+
+  # The mark of row `id`'s stall as the settle after a cue reads it.
+  defp stall_mark(ctx, id) do
+    {:ok, mark} =
+      await(fn ->
+        case cue(ctx, current(ctx)).idle[id] do
+          %{key: {:stall, mark}} -> {:ok, mark}
+          other -> {:not_yet, other}
+        end
+      end)
+
+    mark
+  end
 
   # Cues until Delegates has read row `id`'s idle state: its bound runs from that read.
   defp idle_seen(ctx, id) do

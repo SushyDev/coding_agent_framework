@@ -41,6 +41,28 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
              Tree.agents(view)
   end
 
+  # F-893: a delegate that tries a failed request again still works, and says so.
+  test "a headless delegate's retry shows from its stream row, and not once it is gone" do
+    m = Map.merge(@main, %{status: "running", session_id: nil})
+    d = Map.merge(@main, %{id: 2, name: "a-x", kind: "delegate", role: "delegate", parent: "m"})
+    d = Map.merge(d, %{status: "running", session_id: "s"})
+    retry = %{since: 5, attempt: 2, max: 10, error: "overloaded", status: 529}
+
+    agents = fn stream ->
+      stream = Map.merge(%{session: "s", idle: false, gone: false, requests: %{}}, stream)
+
+      Tree.agents(%{
+        {"h", "agents"} => %{agents: [%{key: 1, row: m}, %{key: 2, row: d}]},
+        {"h", "stream"} => %{stream: [%{key: 1, row: stream}]}
+      }).agents
+    end
+
+    assert [%{retrying: nil}, %{state: "working", retrying: ^retry}] = agents.(%{retrying: retry})
+    assert [_, %{state: "gone", retrying: nil}] = agents.(%{retrying: retry, gone: true})
+    # A row an earlier build's reader gave has no such field.
+    assert [_, %{state: "working", retrying: nil}] = agents.(%{})
+  end
+
   test "the tree names each session's transcript, nil before it has one, and each subagent's id" do
     m = Map.merge(@main, %{status: "running", session_id: "s0"})
     s = %{id: 2, host: "h", name: "n", kind: "main", parent: nil, project: "b", account: "w"}

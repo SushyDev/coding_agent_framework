@@ -37,7 +37,16 @@
 (* and the notice stands on this newer answer alone. While the Scheduler   *)
 (* holds a queued ask the entry stays, untold, for a later pass to ask of. *)
 (*                                                                         *)
+(* A retry of the API is no event (F-893). A headless delegate whose       *)
+(* request failed writes a line for each new try. Its log grows, but the   *)
+(* delegate does no work, so a retry leaves the mark and the pass's time   *)
+(* as they are: a delegate that only retries past the bound is told as     *)
+(* stalled, with the retry as the reason. The delegate reads `retrying`    *)
+(* until its next event.                                                   *)
+(*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
+(*   Stream    `Fold.event/2`'s `api_retry` (`retrying`) and               *)
+(*             `Fold.progress/1` (the mark, F-893);                        *)
 (*   Delegates `settle_interactive` (a chain's turn with work open sends   *)
 (*             nothing; its report as before), `idle/2`, `watched`        *)
 (*             and `tell` (the watchdog, per instance, its entries         *)
@@ -50,7 +59,8 @@
 (* Left abstract: an idle delegate with no report (Delegate.tla's          *)
 (* IdleNoticed, the idle bound's own notice); the open bound, which ends  *)
 (* a chain whose work never ends (Delegate.tla's OpenBound); a message's   *)
-(* reply (Reply.tla), which goes as before; the delivery of what is sent.  *)
+(* reply (Reply.tla), which goes as before; the delivery of what is sent;  *)
+(* a subagent's own lines, which move the mark and end no retry.           *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Watchdog_<value>.cfg that TLC must fail:                       *)
@@ -69,7 +79,12 @@
 (*                the report since then is told as a stall                 *)
 (*                (StallOnlyPastBound);                                    *)
 (*   WaitCounts   the pass ignores the Scheduler: a lease wait counts as   *)
-(*                a stall, as before F-722 (WaitNotStall).                 *)
+(*                a stall, as before F-722 (WaitNotStall);                 *)
+(*   RetryCounts  a retry starts the pass's time again, as the log's       *)
+(*                offset did before F-893: a delegate that retries for     *)
+(*                ever is never told (StallTold);                          *)
+(*   RetryStays   an event leaves the delegate reading `retrying`          *)
+(*                (RetryEnds).                                             *)
 (***************************************************************************)
 EXTENDS Integers, Sequences
 
@@ -81,7 +96,7 @@ CONSTANTS
     Break         \* "none", or the guard removed (see the header)
 
 Breaks == {"none", "Relay", "Repeats", "OnProgress", "ReportLost", "Cached", "WaitCounts",
-           "FirstRead"}
+           "FirstRead", "RetryCounts", "RetryStays"}
 
 ASSUME Break \in Breaks /\ Bound \in Nat \ {0} /\ MaxEvents \in Nat
 
@@ -99,10 +114,12 @@ VARIABLES
     pulled,    \* the last status a pull answered, or None
     asked,     \* the Scheduler holds a queued lease ask of the delegate's
     asks,      \* lease asks made so far
-    free       \* time since its last lease ask or its answer (none: since its start),
+    free,      \* time since its last lease ask or its answer (none: since its start),
                \* capped at Bound: time with no lease wait in it
+    retrying   \* its last line of its own says it tries a failed request again
 
-vars == <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, asked, asks, free>>
+vars == <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, asked, asks, free,
+          retrying>>
 
 None == [none |-> TRUE]
 
@@ -128,6 +145,7 @@ TypeOK ==
     /\ asked \in BOOLEAN
     /\ asks \in 0..MaxAsks
     /\ free \in 0..Bound
+    /\ retrying \in BOOLEAN
 
 Init ==
     /\ dstate = "turn"
@@ -142,13 +160,24 @@ Init ==
     /\ asked = FALSE
     /\ asks = 0
     /\ free = 0
+    /\ retrying = FALSE
 
 Event(state) ==
     /\ mark < MaxEvents
     /\ mark' = mark + 1
     /\ quiet' = 0
     /\ UNCHANGED free
+    /\ retrying' = (Break = "RetryStays" /\ retrying)
     /\ dstate' = state
+
+\* A request to the API failed and is tried again: a line in the log, but no event. It may
+\* come any number of times.
+Retry ==
+    /\ Running
+    /\ retrying' = TRUE
+    /\ entry' = IF Break = "RetryCounts" THEN None ELSE entry
+    /\ look' = (Break # "RetryCounts" /\ look)
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, sent, pulled, asked, asks, free>>
 
 \* A tool call in the running turn.
 ToolCall ==
@@ -173,7 +202,7 @@ Asks ==
     /\ asked' = TRUE
     /\ asks' = asks + 1
     /\ free' = 0
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, retrying>>
 
 \* The Scheduler grants or refuses the ask, by its `max_wait` at the latest, and its row holds
 \* the answer's time. The command runs, or exits refused. No event.
@@ -181,7 +210,7 @@ Answered ==
     /\ asked
     /\ asked' = FALSE
     /\ free' = 0
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, asks>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, pulled, asks, retrying>>
 
 \* The work ends, and its notification begins the chain's next turn. A queued ask's command
 \* has not run yet, so it ends only after its answer.
@@ -207,7 +236,7 @@ Tick ==
     /\ quiet' = Min(quiet + 1, Bound)
     /\ entry' = IF entry = None THEN None ELSE [entry EXCEPT !.seen = Min(@ + 1, Bound)]
     /\ free' = IF asked THEN 0 ELSE Min(free + 1, Bound)
-    /\ UNCHANGED <<dstate, mark, lastTurn, look, life, sent, pulled, asked, asks>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, look, life, sent, pulled, asked, asks, retrying>>
 
 StallKey == IF Break = "Repeats" THEN <<"stall", life>> ELSE <<"stall", mark>>
 
@@ -222,7 +251,7 @@ Look ==
     /\ Running /\ ~look
     /\ entry' = IF Seen(mark) THEN entry ELSE New(mark)
     /\ look' = (entry'.seen >= Bound /\ ~entry'.told)
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, sent, pulled, asked, asks, free>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, sent, pulled, asked, asks, free, retrying>>
 
 Waits == asked /\ Break # "WaitCounts"
 
@@ -245,7 +274,7 @@ Act ==
        THEN UNCHANGED <<entry, sent>>
        ELSE /\ sent' = Store(Msg("stall", StallKey))
             /\ entry' = [entry EXCEPT !.told = TRUE]
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, pulled, asked, asks, free>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, life, pulled, asked, asks, free, retrying>>
 
 \* A restart of Delegates: the pass's memory is gone, Mailbox's keys stay.
 Restart ==
@@ -253,20 +282,21 @@ Restart ==
     /\ life' = life + 1
     /\ look' = FALSE
     /\ entry' = None
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, sent, pulled, asked, asks, free>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, sent, pulled, asked, asks, free, retrying>>
 
 \* What a pull answers, read at the pull.
-Truth == [turn |-> lastTurn, state |-> dstate, quiet |-> quiet]
+Truth == [turn |-> lastTurn, state |-> dstate, quiet |-> quiet, retrying |-> retrying]
 
 \* The parent pulls the delegate's status.
 Pull ==
     /\ pulled' = IF Break = "Cached" /\ entry # None
-                 THEN [turn |-> lastTurn, state |-> dstate, quiet |-> entry.seen]
+                 THEN [Truth EXCEPT !.quiet = entry.seen]
                  ELSE Truth
-    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, asked, asks, free>>
+    /\ UNCHANGED <<dstate, mark, lastTurn, quiet, look, entry, life, sent, asked, asks, free,
+                   retrying>>
 
-Next == ToolCall \/ TurnEndsOpen \/ Asks \/ Answered \/ WorkEnds \/ Reports \/ Tick \/ Look
-        \/ Act \/ Restart \/ Pull
+Next == ToolCall \/ Retry \/ TurnEndsOpen \/ Asks \/ Answered \/ WorkEnds \/ Reports \/ Tick
+        \/ Look \/ Act \/ Restart \/ Pull
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Look) /\ WF_vars(Act) /\ WF_vars(Answered)
 
@@ -292,8 +322,11 @@ WaitNotStall == \A i \in Stalls : sent[i].free >= Bound
 \* A pull answers the delegate as it is at the pull.
 PullIsCurrent == [][Pull => pulled' = Truth]_vars
 
+\* An event ends a retry: the delegate no longer reads `retrying`.
+RetryEnds == [][mark' # mark => ~retrying']_vars
+
 \* A running delegate with no event and no lease wait for the bound is told, unless an event,
-\* its report or a new lease ask comes first.
+\* its report or a new lease ask comes first. Retries of the API do not put it off (F-893).
 StallTold ==
     \A m \in 0..MaxEvents, k \in 0..MaxAsks :
         (Running /\ mark = m /\ asks = k /\ quiet = Bound /\ free = Bound)
