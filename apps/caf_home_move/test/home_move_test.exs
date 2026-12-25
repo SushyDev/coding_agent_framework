@@ -378,8 +378,13 @@ defmodule CodingAgentFramework.HomeMoveTest do
        c do
     nowhere = Path.join(c.root, "nowhere")
     {sync, log} = fake_sync(c, "noting-sync", nowhere, false)
+    # A folder outside the copy, never `/`: the suite's end looks for processes to end under
+    # the test VM's folder by a wildcard, which follows links, and would walk every disk.
+    elsewhere = Path.join(c.root, "elsewhere-folder")
+    File.mkdir_p!(elsewhere)
+    File.write!(Path.join(elsewhere, "f"), "x")
 
-    for {name, to} <- [{"dangling", nowhere}, {"elsewhere", "/"}] do
+    for {name, to} <- [{"dangling", nowhere}, {"elsewhere", elsewhere}] do
       link = Path.join(c.root, name)
       File.ln_s!(to, link)
       target = Path.join(c.new, name)
