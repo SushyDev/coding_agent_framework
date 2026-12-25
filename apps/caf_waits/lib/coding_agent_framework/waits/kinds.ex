@@ -64,6 +64,15 @@ defmodule CodingAgentFramework.Waits.Kinds do
   @spec topics() :: [String.t()]
   def topics, do: @cues |> Map.values() |> Enum.concat() |> Enum.sort()
 
+  @doc """
+  The names of the framework's kinds, which no kind of an app may take.
+
+      iex> CodingAgentFramework.Waits.Kinds.names()
+      ["job", "pid", "run"]
+  """
+  @spec names() :: [String.t()]
+  def names, do: @cues |> Map.keys() |> Enum.sort()
+
   # A thing with a row of its own, named by its id. A row there at the ask and not later is gone.
   defp row(name, none, fetch, says) do
     look = fn id -> with {:ok, row} <- fetch.(id), do: says.(row) end

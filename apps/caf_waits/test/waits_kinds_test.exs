@@ -2,8 +2,12 @@ defmodule CodingAgentFramework.WaitsKindsTest do
   # The framework's own kinds, with readers the test plays (F-888).
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.Waits.Kinds
+  import CodingAgentFramework.TestHost
 
+  alias CodingAgentFramework.Waits
+  alias CodingAgentFramework.Waits.{Kind, Kinds}
+
+  doctest Kind
   doctest Kinds
 
   @start "Sat Nov 14 09:00:00 2026"
@@ -87,5 +91,91 @@ defmodule CodingAgentFramework.WaitsKindsTest do
 
     assert_received {:ps, [{7, @start}, {8, @start}, {9, @start}, {10, @start}]}
     refute_received {:ps, _}
+  end
+
+  defmodule Landing do
+    @moduledoc false
+    # An app's kind: a stack's file holds its state, and the config's options name its folder.
+    @behaviour Kind
+
+    @impl true
+    def needs, do: []
+
+    @impl true
+    def take(%{"landing" => stack}, opts) do
+      case says(stack, opts) do
+        :open -> {:ok, stack}
+        :gone -> {:refused, {:no_stack, stack}}
+        ended -> ended
+      end
+    end
+
+    @impl true
+    def read(marks, opts), do: Map.new(marks, fn {stack, _} -> {stack, says(stack, opts)} end)
+
+    defp says(stack, opts) do
+      case File.read(Path.join(opts[:dir], stack)) do
+        {:ok, "queued"} -> :open
+        {:ok, sha} -> {:ended, "Landed as #{sha}."}
+        {:error, :enoent} -> :gone
+      end
+    end
+  end
+
+  defmodule Broken do
+    @moduledoc false
+    @behaviour Kind
+    @impl true
+    def needs, do: []
+    @impl true
+    def take(_on, _opts), do: {:ok, "x"}
+    @impl true
+    def read(_marks, how: :hangs), do: receive(do: (:never -> %{}))
+    def read(_marks, how: :raises), do: raise("oops")
+  end
+
+  test "an app's kinds hold waits, and a broken one leaves only its own unanswered" do
+    dir = test_dir()
+    stack = Path.join(dir, "stack-7")
+    File.write!(stack, "queued")
+    test = self()
+
+    kinds =
+      Kind.all(%{
+        "landing" => {Landing, dir: dir},
+        "hangs" => {Broken, how: :hangs},
+        "raises" => {Broken, how: :raises}
+      })
+
+    part =
+      start_supervised!(
+        {Waits,
+         db: Path.join(dir, "caf.db"),
+         host: "test",
+         kinds: kinds,
+         interval: 50,
+         timeout: scaled(1_000),
+         ended: fn _names -> {:ok, []} end,
+         tell: fn agent, text, key ->
+           send(test, {:tell, agent, text, key})
+           {:ok, 1}
+         end}
+      )
+
+    hold = &Waits.ask(part, "app-main", %{on: %{&1 => &2}, timeout: 3_600_000})
+    assert hold.("landing", "stack-1") == {:refused, {:no_stack, "stack-1"}}
+    for kind <- ~w(hangs raises), do: assert({:ok, {:held, _}} = hold.(kind, "x"))
+    assert {:ok, {:held, %{id: id}}} = hold.("landing", "stack-7")
+
+    # Written aside, so no read finds the file empty.
+    File.write!(stack <> ".new", "abc123")
+    File.rename!(stack <> ".new", stack)
+    key = "wait:test:#{id}"
+    assert_receive {:tell, "app-main", text, ^key}, scaled(5_000)
+    assert text =~ "ended. Landed as abc123."
+
+    # Asked again once landed, it is ended at once. The broken kinds' waits are still open.
+    assert {:ok, {:ended, %{text: "Landed as abc123."}}} = hold.("landing", "stack-7")
+    assert {:ok, [%{on: %{"hangs" => "x"}}, %{on: %{"raises" => "x"}}]} = Waits.list(part)
   end
 end

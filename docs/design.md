@@ -1275,6 +1275,10 @@ keys at once what became of each.
 - **The framework's kinds** (`Waits.Kinds`, pure): `run`, a `caf-run` on another host, by its row in
   `Runs.Follow`; `job`, by its row in `Jobs`; and `pid`, any process of this host, by the start time read
   at the ask. A run on this host has no row, so its `pid` is waited on.
+- **An app's kinds** are the config's `wait_kinds`, by name, each a module that implements `Waits.Kind`: a
+  landing by its stack, say, or the app's own next start. A kind may need more values than its own: "the
+  app was restarted" needs `since`, the start to see replaced. An ask without one is refused `needs`. Such
+  a kind has no cue, so its end is seen within 30 s.
 - **Who asks**: a main session, with `hold_wait`. A delegate is refused `not_main`, with what it does
   instead: its report is taken from a turn that ends, so a held wait would end its work.
 - **A person** reads the open waits with `CodingAgentFramework.waits/2`, cued on `waits`, and cancels one
@@ -2174,6 +2178,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `tool_hooks` | the app's `pre_tool_use`, `post_tool_use`, `stop` and `session_start` (F-236) callbacks, as `{module, opts}` (`ToolHooks`, F-195) | none |
 | `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207) | none: the framework's check alone |
 | `merge_check` | whether a main session's `merge` may happen, as `{module, opts}`: `merge_check(args, opts, part)` answers `:ok` or `{:refused, reason}`, given the caller, project, repository, pull request and head read (F-481) | none: every merge refused `:no_merge_check` |
+| `wait_kinds` | what an agent may wait for with `hold_wait` beside `run`, `job` and `pid`, as `%{name => {module, opts}}`; the module implements `Waits.Kind` (F-888) | none |
 | `heavy` | the app's heavy commands, run under a lease | none |
 | `extensions` | the app's bundles, each `{module, opts}`, made by the module's `bundle/2` | none |
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |

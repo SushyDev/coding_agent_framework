@@ -3718,7 +3718,7 @@ defmodule CodingAgentFramework do
       {Waits,
        db: waits_db(c),
        host: c.workstation,
-       kinds: kinds,
+       kinds: Map.merge(Waits.Kind.all(c.wait_kinds), kinds),
        tell: &Mailbox.notify(mailbox, &1, &2, key: &3, mode: :now),
        ended: &waits_ended(w.agents, &1),
        notify: notify,

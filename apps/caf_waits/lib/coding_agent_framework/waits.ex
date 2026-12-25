@@ -18,6 +18,7 @@ defmodule CodingAgentFramework.Waits do
     * `cues:`, the topics after whose cues the kind is read at once (none by default).
 
   `CodingAgentFramework.Waits.Kinds` makes the framework's own: `run`, `job` and `pid`.
+  `CodingAgentFramework.Waits.Kind` is what an embedding app's module implements for one more.
 
   **Reads.** Each kind has one read at a time, in a process of its own with a bound of
   `timeout:`. A kind that hangs or raises has no answer for its own keys, and delays no other
