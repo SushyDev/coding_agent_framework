@@ -2171,6 +2171,40 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert spent =~ ~r/, unbounded \d+ ms$/m
   end
 
+  # F-903: the line of a long settle says where its time went, and nothing of a file or a text.
+  test "a long settle's line says where its time went; an ordinary one logs none", ctx do
+    {path, id} = running(ctx, "unit/one", 1)
+    name = Table.get(ctx.dtable, id).name
+    {_, log} = own_log(fn -> settle(ctx) end)
+    refute own(log, ctx.delegates) =~ "Delegates' settle took"
+
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, long_settle: 0, stall_bound: 86_400_000))
+    settle(ctx)
+    lines(path, [tool_line(2)])
+    {_, log} = own_log(fn -> settle(ctx) end)
+
+    # The settle that walked the row: a cue of its readers may have brought more.
+    row = Enum.find(String.split(own(log, ctx.delegates), "\n"), &(&1 =~ " 1 walked, 1 idle"))
+    assert row, log
+
+    line =
+      ~r/Delegates' settle took (\d+) ms and left \d+ messages queued: 1 rows looked at, 1 walked, 1 idle steps; the look (\d+) ms \((.*)\); asked (.*); left over (\d+) ms; slowest row (\S+) \d+ ms$/
+
+    assert [_, total, look, signs, asked, left, ^name] = Regex.run(line, row)
+    # The reads with no bound of their own are in it too, each under its name.
+    for part <- ~w(transcript_places intake_marks registry_rows),
+        do: assert(signs =~ "#{part} 1x")
+
+    assert asked =~ "rows_moving 1x"
+    assert asked =~ "transcript_read "
+    refute row =~ Path.basename(path, ".jsonl") or row =~ "Look."
+
+    # Nothing is counted twice: the times add up to the whole, but for each one's part of a ms.
+    parts = for [_, ms] <- Regex.scan(~r/x (\d+) ms/, asked), do: String.to_integer(ms)
+    sum = Enum.sum([String.to_integer(look), String.to_integer(left) | parts])
+    assert_in_delta sum, String.to_integer(total), length(parts) + 2
+  end
+
   # An interactive delegate whose brief's turn ended with no reply: its id and session.
   # F-877 (`model/tla/RowMoves.tla`): a settle walks only the rows that moved. Two delegates run
   # idle, and nothing moves until a test moves it.

@@ -208,7 +208,7 @@ defmodule CodingAgentFramework.Delegates do
   alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.ClaudeCLI.Options
-  alias CodingAgentFramework.Delegates.{Table, Turn, Work}
+  alias CodingAgentFramework.Delegates.{SettleTime, Table, Turn, Work}
   alias CodingAgentFramework.Sessions.{Agents, StartCheck}
 
   # Sessions' own timeout for a start or a resume; `Sessions.start_wait/2` adds the rest.
@@ -220,7 +220,8 @@ defmodule CodingAgentFramework.Delegates do
   # F-355: what a settle's row step may take in all, its reads together, by default: half a
   # fix's state read, so a read that waited out one row still has half its bound left.
   @row_budget 7_500
-  # F-860: a settle that runs longer than this (ms) logs its length and the queue it left.
+  # F-860: a settle that runs longer than this (ms), by default, logs its length, the queue it
+  # left and where its time went (F-903).
   @long_settle 10_000
   # F-860b: the least wait (ms) of the one wake a settle arms, for a time already past or soon
   # to come, so a held part makes no busy loop.
@@ -315,6 +316,8 @@ defmodule CodingAgentFramework.Delegates do
   `limit_margin:` (ms, default 120 000), a start that waits at a usage limit picks again that
   long after its reset (F-196). With `again_after:` (ms, default 5 000), a seat pass that a
   busy store skipped, or whose reads did not all answer, runs again that long after (F-860).
+  With `long_settle:` (ms, default 10 000), a settle that ran longer logs where its time went
+  (`CodingAgentFramework.Delegates.SettleTime`, F-903).
   With `row_budget:` (ms, default 7 500), the bound of one row's
   step in a settle, all its reads together (F-355), in the walk of the rows and in the idle
   pass after it alike (F-360): each read takes what is left of it, a read with none left is not
@@ -924,7 +927,8 @@ defmodule CodingAgentFramework.Delegates do
           seat_names: MapSet.new(),
           # F-860: the timer that brings a seat pass that did not finish (`Queued.again/4`).
           seats_again: nil,
-          again_after: Keyword.get(opts, :again_after, 5_000)
+          again_after: Keyword.get(opts, :again_after, 5_000),
+          long_settle: Keyword.get(opts, :long_settle, @long_settle)
         })
 
       # A start waiting for its lease when the Scheduler ends is refused: its queue is gone.
@@ -1083,12 +1087,12 @@ defmodule CodingAgentFramework.Delegates do
   defp merged(s) do
     s = queued_cues(s)
     Queued.take(:deadline)
-    started = System.monotonic_time(:millisecond)
+    SettleTime.start()
     t0 = s.clock.()
     %{skipped: before} = Skip.count(s)
     begun = fn s -> settle(%{s | again_at: nil, walked: MapSet.new(), live: nil}) end
     s = Skip.tick(__MODULE__, s, begun)
-    long(System.monotonic_time(:millisecond) - started)
+    long(SettleTime.finish(), s.long_settle)
     %{skipped: skipped} = Skip.count(s)
     s = if skipped > before, do: arm(s, s.clock.() + @least_wake), else: rewake(s, t0)
     %{s | walked: nil, live: nil}
@@ -1194,12 +1198,17 @@ defmodule CodingAgentFramework.Delegates do
   defp keep_deadline(s, _row), do: s
 
   # Once per settle, so the next live start shows how long one ran and what waited behind it.
-  defp long(ms) when ms > @long_settle do
+  # Others count the lines by their start, so it stays as it is.
+  defp long(%{total: total} = time, bound) when total > bound * 1000 do
     {:message_queue_len, queued} = Process.info(self(), :message_queue_len)
-    Logger.warning("Delegates' settle took #{ms} ms and left #{queued} messages queued")
+
+    Logger.warning(
+      "Delegates' settle took #{div(total, 1000)} ms and left #{queued} messages queued: " <>
+        SettleTime.line(time)
+    )
   end
 
-  defp long(_ms), do: :ok
+  defp long(_time, _bound), do: :ok
 
   # F-860: the queued `:seats` are taken, so a pass a busy store skipped, or one whose reads did
   # not all answer, arms one more after `again_after:`. Only a later `mailbox` cue would bring
@@ -1621,7 +1630,8 @@ defmodule CodingAgentFramework.Delegates do
       holder: {"delegate", key}
     }
 
-    Scheduler.request(s.scheduler, if(first, do: Map.put(request, :first, first), else: request))
+    request = if first, do: Map.put(request, :first, first), else: request
+    named(:scheduler_lease, fn -> Scheduler.request(s.scheduler, request) end)
   end
 
   defp lease_refusal({:refused, why}), do: why
@@ -1976,7 +1986,7 @@ defmodule CodingAgentFramework.Delegates do
            s = %{s | live: MapSet.new(rows ++ waiting, & &1.id)},
            s = forget(s, rows),
            s = %{s | pass: %{left: s.finished_budget, unread: false}, untold: false},
-           {signs, s} = look(s, rows, agents),
+           {signs, s} = SettleTime.look(length(rows), fn -> look(s, rows, agents) end),
            walk = Enum.filter(rows, &owed?(s, :row, &1)),
            {:ok, s} <- steps(s, in_turn(s, walk), &serve_fixes(walk_row(&2, &1, signs))) do
         # The rows read for the own turns are this settle's alone.
@@ -2056,14 +2066,16 @@ defmodule CodingAgentFramework.Delegates do
   defp by_session(_unread), do: :unread
 
   defp places(s) do
-    case Transcripts.all_reached(s.transcripts) do
+    case named(:transcript_places, fn -> Transcripts.all_reached(s.transcripts) end) do
       {:ok, places} -> places
       _unread -> :unread
     end
   end
 
   defp hooks(%{intake: nil}, _sessions), do: %{}
-  defp hooks(s, sessions), do: IntakeTable.marks(s.intake.db, s.host, sessions)
+
+  defp hooks(s, sessions),
+    do: named(:intake_marks, fn -> IntakeTable.marks(s.intake.db, s.host, sessions) end)
 
   defp files(%{registry: nil}, _accounts), do: %{}
 
@@ -2187,14 +2199,14 @@ defmodule CodingAgentFramework.Delegates do
 
     receive do
       {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
-        serve_fixes(serve(request, from, s))
+        serve_fixes(served(fn -> serve(request, from, s) end))
 
       {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
       when stop in @ends ->
-        serve_fixes(serve(request, from, s))
+        serve_fixes(served(fn -> serve(request, from, s) end))
 
       {:"$gen_call", from, {:start, _, _, _, _, _, _, _} = request} ->
-        serve_fixes(serve(request, from, s))
+        serve_fixes(served(fn -> serve(request, from, s) end))
 
       # F-901: a start asks this first, so it is served as the start is.
       {:"$gen_call", from, :start_wait} ->
@@ -2210,7 +2222,7 @@ defmodule CodingAgentFramework.Delegates do
       {:"$gen_cast", :seats} ->
         Queued.take({:"$gen_cast", :seats})
 
-        case Skip.write(__MODULE__, s, fn -> seats(s) end) do
+        case served(fn -> Skip.write(__MODULE__, s, fn -> seats(s) end) end) do
           {:busy, s} -> serve_taken({:busy, seats_again(s, :busy)})
           written -> serve_taken(written)
         end
@@ -2223,8 +2235,11 @@ defmodule CodingAgentFramework.Delegates do
   # next settle for it: `Sessions`' own cue may have come before this settle began (F-877).
   defp serve_answer(message, s) do
     GenServer.cast(self(), :cue)
-    serve_taken(taken(message, s))
+    serve_taken(served(fn -> taken(message, s) end))
   end
+
+  # What a settle served between two rows is no row's time and no part's: it has its own name.
+  defp served(serve), do: serve |> then(&SettleTime.timed(:served, &1)) |> elem(0)
 
   # A busy store stops the serving: what is left is served at the next step, or on its own.
   defp serve_taken({:ok, s}), do: serve_fixes(s)
@@ -2254,9 +2269,13 @@ defmodule CodingAgentFramework.Delegates do
   # at its start. A stop served between two rows writes it `finished`; walked as `running`,
   # with its process gone, it read as killed and was resumed.
   defp walk_row(s, row, signs) do
-    row = Table.get(s.db, row.id)
-    step = &{:walked, settle_row(&1, row, agent(&1, row))}
-    {noted, s} = noting(fn -> elem(budgeted(s, row, "", step), 1) end)
+    {noted, s} =
+      SettleTime.step(:walked, row.name, fn ->
+        row = Table.get(s.db, row.id)
+        step = &{:walked, settle_row(&1, row, agent(&1, row))}
+        noting(fn -> elem(budgeted(s, row, "", step), 1) end)
+      end)
+
     key = {:row, row.id}
     s |> stepped(key, signs, noted) |> walked(key)
   end
@@ -2320,25 +2339,25 @@ defmodule CodingAgentFramework.Delegates do
   # F-877: a call or a fold of a step with no bound of its own, named in the budget's line. It
   # is given no less and no more time than before; only `unbounded` no longer holds it.
   defp named(step, call) do
-    began = now()
-    answer = call.()
-    took(step, now() - began)
+    {answer, ms} = SettleTime.timed(step, call)
+    took(step, ms)
     answer
   end
 
   # A read of another process within the step's bound: what is left of it, or, with none left,
   # no read and `{:unknown, {:timeout, step}}`, which a read that ran out answers too. Outside
   # a bounded step (`ends` nil) the read takes a step's 5 s and answers as it always has.
-  defp bounded(%{ends: nil}, _step, read), do: read.(@step)
+  # The settle's own line counts it all the same (F-903).
+  defp bounded(%{ends: nil}, step, read),
+    do: elem(SettleTime.timed(step, fn -> read.(@step) end), 0)
 
   # F-636: a read that runs out is named in the log with the time it was given, so a row's step
   # that ran to its budget says which read held it: the one given most of the budget.
   defp bounded(%{ends: ends}, step, read) do
     case ends - now() do
       left when left > 0 ->
-        began = now()
-        answer = read.(left)
-        took(step, now() - began)
+        {answer, ms} = SettleTime.timed(step, fn -> read.(left) end)
+        took(step, ms)
 
         case answer do
           {:unknown, {:timeout, ms}} when is_integer(ms) ->
@@ -2371,15 +2390,13 @@ defmodule CodingAgentFramework.Delegates do
   # call not made or not answered as nothing told. Either marks it `untold`, so a timer brings
   # the next settle (`untold/1`). Outside a step (`tell` nil) a call takes a step's 5 s, as
   # before: a seat's notice when the Scheduler's answer comes as a message, for one.
-  defp telling(%{tell: nil} = s, _step, call) do
-    answer = call.(@step)
+  defp telling(%{tell: nil} = s, step, call) do
+    {answer, _ms} = SettleTime.timed(step, fn -> call.(@step) end)
     {answer, untold(s, answer)}
   end
 
   defp telling(%{tell: %{stopped: false, left: left}} = s, step, call) when left > 0 do
-    began = now()
-    answer = call.(left)
-    ms = now() - began
+    {answer, ms} = SettleTime.timed(step, fn -> call.(left) end)
     took(step, ms)
     # F-854: the reads' budget does not run while a call tells. Counted in it, a slow Mailbox
     # made a whole read look cut (`rested/3`), and a finished row with news untold rested 60 s.
@@ -2405,7 +2422,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-842: a call of a step that is no read and tells nothing read, within what the reads left;
   # with none left it is not made (`:not_made`). `untold/2` marks the settle for either.
-  defp made(%{ends: nil}, _step, call), do: call.(@step)
+  defp made(%{ends: nil} = s, step, call), do: bounded(s, step, call)
 
   defp made(s, step, call) do
     if s.ends - now() > 0, do: bounded(s, step, call), else: :not_made
@@ -2539,7 +2556,12 @@ defmodule CodingAgentFramework.Delegates do
 
   defp tell_start(s, row) do
     key = "start:#{s.host}:#{row.id}:#{row.created_at}"
-    Mailbox.notify(s.mailbox, row.tell, start_text(row), key: key, kind: :notice)
+
+    notify = fn ->
+      Mailbox.notify(s.mailbox, row.tell, start_text(row), key: key, kind: :notice)
+    end
+
+    named(:mailbox_start_told, notify)
   end
 
   defp start_text(%{status: "refused"} = row) do
@@ -2585,7 +2607,8 @@ defmodule CodingAgentFramework.Delegates do
   # it is, so the delegate list and the cap show it as before. `Team.tla`'s Walked.
   defp moving(s) do
     agents = Map.new(Agents.live(s.agents), &{&1.name, &1})
-    {not_called(s, Table.moving(s.db, s.host, Map.keys(agents))), agents}
+    rows = named(:rows_moving, fn -> Table.moving(s.db, s.host, Map.keys(agents)) end)
+    {not_called(s, rows), agents}
   end
 
   defp not_called(s, rows) do
@@ -2676,12 +2699,13 @@ defmodule CodingAgentFramework.Delegates do
     step = fn row, s ->
       key = {:idle, row.id}
 
-      {noted, s} =
-        noting(fn ->
-          {entry, s} = idle_step(s, Table.get(s.db, row.id), files, now)
-          s = if unanswered?(entry, now), do: untold(s), else: s
-          if entry, do: put_in(s.idle[row.id], entry), else: drop_idle(s, row.id)
-        end)
+      idled = fn ->
+        {entry, s} = idle_step(s, Table.get(s.db, row.id), files, now)
+        s = if unanswered?(entry, now), do: untold(s), else: s
+        if entry, do: put_in(s.idle[row.id], entry), else: drop_idle(s, row.id)
+      end
+
+      {noted, s} = SettleTime.step(:idle, row.name, fn -> noting(idled) end)
 
       s |> stepped(key, signs, noted) |> walked(key) |> serve_fixes()
     end
@@ -3195,10 +3219,12 @@ defmodule CodingAgentFramework.Delegates do
     # Its stream says whether the process is still there; an agent row may still read running.
     live? = Agents.running?(agent) and not fold.gone
     uuid = Turn.word_uuid("login:#{s.host}:#{row.id}")
+    # Not `mailbox_go_on`: under that name a `mailbox` cue would walk this row again.
+    go_on = fn -> Mailbox.go_on(s.mailbox, row.name, @login_back, uuid) end
 
     with {:ok, _account} <- s.usable.(agent.account),
          true <- live? or Agents.free?(agent) or {:refused, :session_running},
-         {:ok, _} <- Mailbox.go_on(s.mailbox, row.name, @login_back, uuid) do
+         {:ok, _} <- named(:mailbox_login_back, go_on) do
       redo = [status: "running", reason: nil, report: "none", text: nil, taken_by: nil]
       write(s, row, redo ++ [resumes: row.resumes + 1, resume_uuid: uuid])
 
