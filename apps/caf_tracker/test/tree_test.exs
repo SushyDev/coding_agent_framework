@@ -69,6 +69,36 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert gone.start_errors == errors
   end
 
+  # F-884: a headless one's from its stream's row, an interactive one's from its own.
+  test "a compaction shows while it runs or may run, never once its process is gone" do
+    field = JSON.encode!(%{state: "running", since: 5, why: nil, start: 7})
+    m = Map.merge(@main, %{status: "running", session_id: nil, started_at: 7, compacting: field})
+    d = Map.merge(@main, %{id: 2, name: "a-x", kind: "delegate", role: "delegate", parent: "m"})
+    d = Map.merge(d, %{status: "running", session_id: "s"})
+
+    agents = fn main, stream ->
+      stream = Map.merge(%{session: "s", idle: false, gone: false, requests: %{}}, stream)
+
+      Tree.agents(%{
+        {"h", "agents"} => %{agents: [%{key: 1, row: main}, %{key: 2, row: d}]},
+        {"h", "stream"} => %{stream: [%{key: 1, row: stream}]}
+      }).agents
+    end
+
+    unknown = %{state: :unknown, since: 9, why: "unread"}
+
+    assert [
+             %{compacting: %{state: :running, since: 5, trigger: nil, why: nil}},
+             %{compacting: %{state: :unknown, since: 9, trigger: nil, why: "unread"}}
+           ] = agents.(m, %{compacting: unknown})
+
+    # A later start of the row; a stream seen gone; a row an earlier build's reader gave.
+    assert [%{compacting: nil}, %{state: "gone", compacting: nil}] =
+             agents.(%{m | started_at: 8}, %{compacting: unknown, gone: true})
+
+    assert [_, %{compacting: nil}] = agents.(m, %{})
+  end
+
   test "the tree names each session's transcript, nil before it has one, and each subagent's id" do
     m = Map.merge(@main, %{status: "running", session_id: "s0"})
     s = %{id: 2, host: "h", name: "n", kind: "main", parent: nil, project: "b", account: "w"}

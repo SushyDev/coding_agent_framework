@@ -136,6 +136,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.Store.Places
   alias CodingAgentFramework.{Tmux, TmuxSampler, UnitGit}
   alias CodingAgentFramework.{Own, TestDbs, Tracker}
+  alias CodingAgentFramework.Sessions.Compaction
   alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, TurnCosts, Usable, Usage}
   alias CodingAgentFramework.{Config, Endpoint, Ends, Reconnects}
 
@@ -550,7 +551,7 @@ defmodule CodingAgentFramework do
           {:ok, :posted | :already} | {:refused, term} | {:unknown, term}
   def post_widget(instance, agent, widget) when is_binary(agent) do
     with {:ok, c} <- config(instance),
-         {:ok, _row, _queued} <- conversation_rows(c, agent, false),
+         {:ok, _row, _queued, _none} <- conversation_rows(c, agent, false),
          do: AppWidgets.post(Config.path(c, Places.caf_db()), agent, widget)
   end
 
@@ -566,7 +567,8 @@ defmodule CodingAgentFramework do
   the bytes read cross. The agent's row names its host, account, working directory and session.
 
   Answers `{:ok, %{entries: entries, next: cursor, older: cursor, queued: queued, reset:
-  reset, file: file}}`. A read with no cursor answers the newest entries; `next` is an opaque cursor to
+  reset, file: file, compaction: compaction}}`. A read with no cursor answers the newest entries;
+  `next` is an opaque cursor to
   pass as `from:` to read only what came since, and `older` one to pass as `before:` to read
   the entries before these, nil at the transcript's start (`Transcripts.conversation/3` says
   how each reads). `reset` is nil, or why the read began the transcript again from its end
@@ -603,6 +605,12 @@ defmodule CodingAgentFramework do
   read with no cursor cannot know that it was there, and answers `file: false`. While a resume
   waits for its session's id, the conversation is the one it resumes.
 
+  `compaction` is the session's compaction while it runs, else nil (F-884): `%{state: :running,
+  since: ms, trigger: nil, why: nil}`, or `state: :unknown` when one ran and nothing read its end,
+  `why` saying what is missing (`Sessions.Compaction`). An interactive session's is as old as
+  its last look, up to the config's `look`; `watch_pane/3` shows an open chat sooner. The
+  compaction itself becomes an entry once it ended. A `before:` read answers nil.
+
   The agent's row and the queued rows are one read-only read of the store, at one instant. A
   reader of the store's WAL file never waits for the tree's writers, and a statement that meets
   a lock waits at most `Store.busy_bound/0`; then the read answers `{:refused, {:sqlite,
@@ -631,7 +639,8 @@ defmodule CodingAgentFramework do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def conversation(instance, agent, opts \\ []) when is_binary(agent) do
     with {:ok, c} <- config(instance),
-         {:ok, row, queued} <- conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
+         {:ok, row, queued, compaction} <-
+           conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
          {:ok, path} <- conversation_path(c, row),
          {:ok, reader} <- transcript_reader(instance, c, row.host),
          app = &AppWidgets.read(Config.path(c, Places.caf_db()), agent, &1),
@@ -642,7 +651,7 @@ defmodule CodingAgentFramework do
              [app_widgets: app, no_file: :empty] ++ opts ++ widget_opts(c, row, opts)
            ) do
       {queue, read} = Map.pop(read, :queue)
-      {:ok, Map.put(read, :queued, queue && queued ++ queue)}
+      {:ok, Map.merge(read, %{queued: queue && queued ++ queue, compaction: compaction})}
     end
   end
 
@@ -680,7 +689,8 @@ defmodule CodingAgentFramework do
 
   # The agent's row on any host of the config (a name is unique on its host) and the rows
   # queued to it, in one read of the store at one instant (F-267). The row names the transcript,
-  # so every read needs it; a `before:` read answers no queue, so it reads no message (F-453).
+  # so every read needs it; a `before:` read answers no queue, so it reads no message (F-453),
+  # and no compaction. A headless session's compaction is in its `Stream` row (F-884).
   defp conversation_rows(c, agent, queued?) do
     hosts = [c.workstation | Map.keys(c.hosts)]
 
@@ -698,12 +708,17 @@ defmodule CodingAgentFramework do
           do: for(%{to_agent: ^agent} = m <- Mailbox.Table.not_delivered_rows(db), do: m),
           else: []
 
-      {row, queued}
+      stream =
+        if queued? and row != nil and Sessions.Agents.headless?(row) and
+             "stream_delegates" in tables,
+           do: %{compacting: Stream.Table.compacting(db, row.host, row.session_id)}
+
+      {row, queued, if(queued?, do: Compaction.of(row, stream))}
     end
 
     case Store.snapshot(Config.path(c, Places.caf_db()), read) do
-      {:ok, {nil, _queued}} -> {:refused, :unknown_agent}
-      {:ok, {row, queued}} -> {:ok, row, queued(queued)}
+      {:ok, {nil, _queued, _none}} -> {:refused, :unknown_agent}
+      {:ok, {row, queued, compaction}} -> {:ok, row, queued(queued), compaction}
       refused -> refused
     end
   end
