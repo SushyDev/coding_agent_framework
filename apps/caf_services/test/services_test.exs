@@ -535,6 +535,22 @@ defmodule CodingAgentFramework.ServicesTest do
     assert look.(:exit, nil) == {:ok, :exited}
   end
 
+  test "Wait, Look: a pattern that reaches the match limit has no answer, and does not raise",
+       c do
+    assert {:ok, _} = start(c, "web-a", "repl", "box", script: "echo")
+    long = String.duplicate("a", 200) <> "b"
+    assert {:ok, :sent} = Services.send(c.services, "web-a", "repl", long <> "\n")
+    slow = {:line, "^got (a|aa)+$"}
+    unknown = {:unknown, {:pattern, :match_limit}}
+    assert Services.wait(c.services, "repl", slow, scaled(5_000)) == unknown
+    assert Services.look(c.services, "repl", slow, nil, scaled(5_000)) == unknown
+    # Another pattern still reads that line.
+    assert {:ok, {:line, "got aaa" <> _, _}} =
+             Services.wait(c.services, "repl", {:line, "b$"}, scaled(5_000))
+
+    assert {:ok, _} = Services.stop(c.services, "web-a", "repl")
+  end
+
   test "Wait: a port that listens on the host ends a port wait", c do
     # A port free a moment ago; the service takes it.
     {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
