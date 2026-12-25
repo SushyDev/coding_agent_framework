@@ -24,11 +24,12 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
   end
 
   # The tree's launch files carry no window, so only the account's `settings.json` sets one, but
-  # with `window: :launch` they keep the default 300,000.
+  # with `window: :launch` they keep the default 300,000. `drop:` names more keys to leave out.
   def start!(name, opts \\ []) do
     {window, opts} = Keyword.pop(opts, :window)
-    drop = &%{&1 | claude_settings: Map.delete(&1.claude_settings, "autoCompactWindow")}
-    adjust = if window == :launch, do: & &1, else: drop
+    {drop, opts} = Keyword.pop(opts, :drop, [])
+    drop = if window == :launch, do: drop, else: ["autoCompactWindow" | drop]
+    adjust = &%{&1 | claude_settings: Map.drop(&1.claude_settings, drop)}
     ctx = start_cli_tree!(name, script(), [adjust: adjust] ++ opts)
     record(ctx, "release", version())
     ctx
@@ -119,15 +120,16 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
     )
   end
 
-  # `/config`'s screen, searched for the idle compaction row, then `act` on it, then closed.
-  def panel(ctx, act \\ fn -> :ok end) do
+  # `/config`'s screen, searched for the row named `label`, then `act` on it, then closed.
+  def panel(ctx, act \\ fn -> :ok end, label \\ "idle compaction") do
+    row = Regex.compile!(label, "i")
     type!(ctx, ctx.main, "/config")
     opened = settle(ctx, ~r/Config/)
-    keys(ctx, ["-l", "idle"])
-    found = settle(ctx, ~r/idle compaction/i)
+    keys(ctx, ["-l", label |> String.split() |> hd()])
+    found = settle(ctx, row)
     act.()
-    acted = settle(ctx, ~r/idle compaction/i)
-    close(ctx, 4)
+    acted = settle(ctx, row)
+    close(ctx, row, 4)
     "--- opened\n#{opened}\n--- searched\n#{found}\n--- at its close\n#{acted}\n"
   end
 
@@ -149,12 +151,12 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
   end
 
   # Escape, one at a time and only while the panel shows: two on an empty prompt open a menu.
-  defp close(_ctx, 0), do: :ok
+  defp close(_ctx, _row, 0), do: :ok
 
-  defp close(ctx, left) do
+  defp close(ctx, row, left) do
     before = capture(ctx, ctx.main)
 
-    if before =~ ~r/idle compaction|Esc to/i do
+    if before =~ row or before =~ ~r/Esc to/i do
       keys(ctx, ["Escape"])
 
       TestHost.await_or_timeout(
@@ -162,7 +164,7 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
         2_000
       )
 
-      close(ctx, left - 1)
+      close(ctx, row, left - 1)
     end
   end
 
@@ -246,6 +248,31 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
       text = "before: #{before}\nafter the prompt: #{inspect(result)}\nsettings.json: #{file}\n"
       note(ctx, "window-model", posts, text)
       record_screen!(ctx, ctx.main, "window-model", "after the next prompt")
+    end
+  end
+
+  # The other defaults, out of the launch file. `/config` has a row for two of them; the survey
+  # has none, so only its posts are recorded.
+  test "the survey, the recap and the keyword: which posts come, and what /config shows" do
+    recap = {"awaySummaryEnabled", "session recap"}
+    keyword = {"workflowKeywordTriggerEnabled", "ultracode keyword"}
+
+    ctx =
+      start!("other-keys",
+        drop: ["feedbackSurveyRate" | Enum.map([recap, keyword], &elem(&1, 0))]
+      )
+
+    main!(ctx)
+    at = merge!(user_file(ctx), %{"feedbackSurveyRate" => 0})
+    note(ctx, "feedbackSurveyRate", posts(ctx, at), "")
+
+    for {key, label} <- [recap, keyword] do
+      note(ctx, "#{key}-before", [], panel(ctx, fn -> :ok end, label))
+
+      for value <- [false, true] do
+        at = merge!(user_file(ctx), %{key => value})
+        note(ctx, "#{key}-#{value}", posts(ctx, at), panel(ctx, fn -> :ok end, label))
+      end
     end
   end
 
