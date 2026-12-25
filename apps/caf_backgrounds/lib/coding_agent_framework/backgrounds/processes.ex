@@ -20,7 +20,8 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
   `ps` still lists a process for a moment after it ended, with its old group. `ended` marks one: a
   zombie, and on macOS one whose arguments are only its name in parentheses, such as `(bash)`
   (recorded there). So a live process of the reader's own user that names itself in parentheses is
-  taken for ended on macOS.
+  taken for ended on macOS. The mark only takes that one pid out of the live ones: `Tree` still
+  follows its group and its children, so a stop is never done while another member lives.
 
   A server is known by its name too, since one that an earlier release's program started runs
   from another file. `clients` are the shells whose script is the framework's `caf-run` file, by

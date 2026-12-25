@@ -56,6 +56,9 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
   stored, and `boot` when the host had started as they were read (`Processes.boot/1`). `guards`
   are the protected processes; one with a `start` counts only while its pid still has it.
 
+  A process marked `ended` is never in `found`, and hides nothing: its group, its session and what
+  runs below it are still followed. So a stop is done only when no live member is left.
+
   `targets` are what to signal: a group by its leader, or one process alone. `spared` names the
   protected processes that were met, without their `start`.
   """
@@ -75,15 +78,17 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
     same = is_binary(boot) and boot == Processes.boot(read)
 
     s = %{
+      all: read.procs,
       live: live,
       guards: guards,
       numbers: for(k <- known, number?(read.procs[k.pid], k, same), do: k.pid),
       outside: outside(live[root.pid], root)
     }
 
-    first = MapSet.new(for k <- known, proc = live[k.pid], proc.start == k.start, do: k.pid)
+    first = MapSet.new(for k <- known, proc = s.all[k.pid], proc.start == k.start, do: k.pid)
     spared = MapSet.filter(first, &is_map_key(guards, &1))
     {found, spared} = walk(s, MapSet.difference(first, spared), spared)
+    found = MapSet.filter(found, &is_map_key(live, &1))
 
     %{
       found: Enum.sort(found),
@@ -106,7 +111,7 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
     sessions = MapSet.new(s.numbers ++ (proved(s, found, :sid) -- s.outside))
 
     near =
-      for {pid, p} <- s.live,
+      for {pid, p} <- s.all,
           pid not in found and pid not in spared,
           p.ppid in found or p.pgid in groups or p.sid in sessions,
           do: {pid, guard(s, found, pid, @deep)}
@@ -120,11 +125,11 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
       else: walk(s, MapSet.union(found, new), MapSet.union(spared, met))
   end
 
-  # A live member proves its number, unless a process that is not the command's leads it. The
+  # A member proves its number, unless a process that is not the command's leads it. The
   # kernel's own number, 0, and a host that gives none prove nothing.
   defp proved(s, found, key) do
     for pid <- found,
-        number = s.live[pid][key],
+        number = s.all[pid][key],
         number != 0,
         not is_map_key(s.live, number) or number in found,
         uniq: true,
@@ -138,7 +143,7 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
     cond do
       pid in found -> nil
       is_map_key(s.guards, pid) -> pid
-      is_map_key(s.live, pid) -> guard(s, found, s.live[pid].ppid, deep - 1)
+      is_map_key(s.all, pid) -> guard(s, found, s.all[pid].ppid, deep - 1)
       true -> nil
     end
   end

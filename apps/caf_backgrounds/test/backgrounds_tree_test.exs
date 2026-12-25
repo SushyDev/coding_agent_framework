@@ -33,10 +33,12 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
     813   812   812 Z+   Fri Dec  4 09:05:02 2026
     900   812   900 Ss   Fri Dec 25 07:00:00 2026
     901   900   901 S    Fri Dec 25 07:00:01 2026
-    902   900   900 S    Fri Dec 25 07:00:00 2026
+  11696 10724 11696 S    Fri Dec 25 11:06:36 2026
+  11705 11696 11696 S    Fri Dec 25 11:06:36 2026
   --
   tmux 812
-  ended 902
+  ended 11696
+  ended 11705
   out 1 900
   out 1 901
   """
@@ -64,11 +66,6 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
     assert macos.procs[812] |> Map.take([:ppid, :pgid, :sid]) == %{ppid: 1, pgid: 812, sid: nil}
     assert macos.procs[813].ended
 
-    # 902 has just ended: `ps` lists it in its old group, with `(bash)` for its arguments.
-    assert %{ended: true, pgid: 900} = macos.procs[902]
-    refute Processes.runs?(macos, 902, @start)
-    root = %{pid: 900, start: @start}
-    assert Tree.find(macos, [root], Processes.boot(macos), []).found == [900, 901]
     assert Processes.runs?(macos, 812, "Fri Dec 4 09:05:01 2026")
     # 901 made a group of its own and kept the file: its parent is the command.
     assert macos.leaders == %{"/t/b1.output" => {:ok, %{pid: 900, start: @start}}}
@@ -77,6 +74,26 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
     bare = String.replace(@macos, ~r/^out .*\n/m, "") <> "no-lsof\n"
     assert {:ok, %{leaders: leaders}} = Processes.parse(bare, ["/t/b1.output"])
     assert leaders == %{"/t/b1.output" => {:none, "no_lsof"}}
+  end
+
+  # Pids, parents, groups and starts recorded on macOS: `ps` still listed the two in their old
+  # group, with `(bash)` and `(curl)` for their arguments. Their state was not recorded.
+  test "processes that have just ended leave nothing to stop, but hide no live member" do
+    start = "Fri Dec 25 11:06:36 2026"
+    root = %{pid: 11_696, start: start}
+    {:ok, read} = Processes.parse(@macos, [])
+    assert %{ended: true, pgid: 11_696} = read.procs[11_705]
+    refute Processes.runs?(read, 11_696, start)
+    assert %{found: [], targets: []} = Tree.find(read, [root], Processes.boot(read), [])
+
+    # One more in their group, and a child of the ended 11705 in a group of its own.
+    more = "11710 1 11696 S #{start}\n11711 11705 11711 S #{start}\n--\n"
+    {:ok, read} = @macos |> String.replace("--\n", more) |> Processes.parse([])
+    tree = Tree.find(read, [root], Processes.boot(read), [])
+    assert tree.found == [11_710, 11_711]
+
+    assert tree.targets ==
+             [one: %{pid: 11_710, start: start}, group: %{pid: 11_711, start: start}]
   end
 
   test "a list with no process is unreadable" do
