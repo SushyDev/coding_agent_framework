@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.Accounts do
       {:refused, {:unknown_account, "other"}}
   """
 
-  alias CodingAgentFramework.Accounts.{Account, LiveKeys, UserFile}
+  alias CodingAgentFramework.Accounts.{Account, Declared, LiveKeys, UserFile}
   alias CodingAgentFramework.{Intake, Programs}
   require Logger
 
@@ -478,13 +478,20 @@ defmodule CodingAgentFramework.Accounts do
   `skillOverrides` entries merge one by one, with `skill_overrides/0`'s over them; any other
   key replaces it. `defaults` (a map, none by default) sit under the account's file: a key
   the account's file or `settings` gives wins over it, so a default is only what nobody said
-  (a delegate's `includeGitInstructions: false`, F-200). Answers `{:ok, path, live}`,
-  `live` the live keys (`LiveKeys.keys/0`) the written file holds, with their values (F-895),
+  (a delegate's `includeGitInstructions: false`, F-200). Answers `{:ok, path, record}`,
+  `record` what the file holds of the declared settings (`t:launched/0`, F-895),
   `{:refused, {:bad, :name}}`, `{:refused, {:not_prepared, account}}` or
   `{:unknown, {path, reason}}`.
   """
+  @typedoc """
+  What a launch had of the declared settings (F-895), as the agent's row keeps it: `declared`, the
+  keys the declaration gave the file, with their values; `own`, the names alone of those the
+  agent's own launch options set, which win; and `form`, since the first form was a plain map
+  of the live keys. The framework's own keys and `Declared.config_only/0` are in neither.
+  """
+  @type launched :: %{String.t() => 2 | map | [String.t()]}
   @spec overlay(Account.t(), :parent | :delegate, String.t(), map, map) ::
-          {:ok, String.t(), map} | {:refused, term} | {:unknown, term}
+          {:ok, String.t(), launched} | {:refused, term} | {:unknown, term}
   def overlay(account, which, name, settings, defaults \\ %{})
 
   def overlay(%Account{} = account, role, name, settings, defaults)
@@ -493,10 +500,11 @@ defmodule CodingAgentFramework.Accounts do
 
     with true <- (is_binary(name) and name =~ @agent) or {:refused, {:bad, :name}},
          path = Path.join(dir, name <> ".settings.json"),
-         {:ok, merged} <- build(account, role, settings, defaults),
+         {:ok, base} <- account_file(account, role),
+         {:ok, merged} <- build(base, settings, defaults),
          :ok <- mkdir(dir),
          :ok <- write_all([{path, JSON.encode!(merged)}]) do
-      {:ok, path, Map.take(merged, LiveKeys.keys())}
+      {:ok, path, record(base, settings)}
     end
   end
 
@@ -523,7 +531,8 @@ defmodule CodingAgentFramework.Accounts do
     with true <- (is_binary(name) and name =~ @agent) or {:refused, {:bad, :name}},
          path = Path.join([account.config_dir, "framework", "agents", name <> ".settings.json"]),
          {:ok, old} <- read_overlay(path),
-         {:ok, fresh} <- build(account, role, settings, defaults) do
+         {:ok, base} <- account_file(account, role),
+         {:ok, fresh} <- build(base, settings, defaults) do
       # The hooks are the launch's own, whole: an old hook names an old port, secret or path. A
       # live key only the old file has would win over `settings.json` for ever (F-895).
       dropped = ["hooks" | LiveKeys.keys()]
@@ -597,17 +606,31 @@ defmodule CodingAgentFramework.Accounts do
 
   # The account's `role` file with the defaults under it and `settings` over it, then the
   # framework's entries: what a launch writes as the agent's own file.
-  defp build(account, role, settings, defaults) do
+  defp build(base, settings, defaults),
+    do: own_entries(defaults |> Map.merge(base) |> Map.merge(settings, &merge/3))
+
+  defp account_file(account, role) do
     with {:ok, text} <- File.read(account.settings[role]),
-         {:ok, %{} = base} <- JSON.decode(text),
-         base = Map.merge(defaults, base),
-         {:ok, merged} <- own_entries(Map.merge(base, settings, &merge/3)) do
-      {:ok, merged}
+         {:ok, %{} = base} <- JSON.decode(text) do
+      {:ok, base}
     else
       {:error, :enoent} -> {:refused, {:not_prepared, account.name}}
-      {outcome, _} = failed when outcome in [:refused, :unknown] -> failed
       other -> {:unknown, {account.settings[role], other}}
     end
+  end
+
+  # Not from the declaration: the framework's own keys, and those only the config declares.
+  @unrecorded ~w(autoContinueAtUsageLimit disableAllHooks remoteControlAtStartup statusLine) ++
+                Declared.config_only()
+
+  # The agent's own value of a key may be private, so only its name is kept. Its skill
+  # overrides add to the account's, so they are not a key of its own.
+  defp record(base, settings) do
+    own = Map.keys(settings) -- ["skillOverrides" | @unrecorded]
+    skills = Map.drop(base["skillOverrides"] || %{}, Map.keys(@skill_overrides))
+    base = Map.drop(base, ["skillOverrides" | own ++ @unrecorded])
+    declared = if skills == %{}, do: base, else: Map.put(base, "skillOverrides", skills)
+    %{"form" => 2, "declared" => declared, "own" => Enum.sort(own)}
   end
 
   defp read_overlay(path) do

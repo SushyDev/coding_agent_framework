@@ -104,10 +104,10 @@ defmodule CodingAgentFramework.Sessions.Table do
   `CodingAgentFramework.Sessions.Agents.meta/1`; the framework reads two keys alone, a
   delegate's `feature` and `role`, whose start moves a feature record (`Records`, F-431).
 
-  **The live settings of the start** (F-895): `launch_settings` is, as JSON, each live key
-  (`Accounts.LiveKeys.keys/0`) in the settings file the start named and its value there, `{}`
-  for none (`CodingAgentFramework.Sessions.Agents.launch_settings/1`). It holds no other key of
-  that file, whose hooks carry a secret. Every start and resume writes it anew, in the row's
+  **The declared settings of the start** (F-895): `launch_settings` is, as JSON, what the
+  settings file the start named holds of the declaration (`t:Accounts.launched/0`), read by
+  `CodingAgentFramework.Sessions.Agents.launch_settings/1`. It never holds `permissions`,
+  `hooks`, `env` or `autoMode`, nor the value of an agent's own option: those may be private. Every start and resume writes it anew, in the row's
   own write, before the process runs. NULL on a row an earlier build started.
 
   **Indexes.** Nothing is pruned (an ended delegate keeps its row), so each hot read has one:
