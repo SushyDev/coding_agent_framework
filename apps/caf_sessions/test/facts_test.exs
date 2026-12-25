@@ -1,0 +1,170 @@
+defmodule CodingAgentFramework.Sessions.FactsTest do
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.Sessions.Facts
+  alias CodingAgentFramework.Stream.Fold
+
+  doctest Facts
+
+  @row %{
+    name: "app-fix",
+    status: "running",
+    reason: nil,
+    session_id: "s1",
+    account: "work",
+    model: "opus",
+    started_at: 1,
+    ended_at: nil,
+    start_order: "3:1:2"
+  }
+
+  defp now(row, fold \\ nil, more \\ %{}),
+    do: Map.merge(%{row: Map.merge(@row, row), fold: fold, start: :done, open?: false}, more)
+
+  defp message(fold, uuid, at \\ 0) do
+    fold
+    |> Fold.mark({:message, uuid, "hi"}, "", at)
+    |> Fold.event(%{"type" => "user", "isReplay" => true, "uuid" => uuid})
+  end
+
+  defp result(fold, text, uuids, uuid \\ "r0") do
+    event = %{"type" => "result", "subtype" => "success", "is_error" => false, "uuid" => uuid}
+    Fold.event(fold, Map.merge(event, %{"result" => text, "user_message_uuids" => uuids}))
+  end
+
+  # What is due, told, and due again: each is told once.
+  defp due(told, now) do
+    {facts, told} = Facts.due(told, now)
+    assert Facts.due(told, now) == {[], told}
+    # What was told is kept as JSON.
+    {facts, JSON.decode!(JSON.encode!(told))}
+  end
+
+  defp kinds(facts), do: Enum.map(facts, & &1.kind)
+
+  test "the agent's row is told when it changed, under the fence of its run" do
+    {[fact], told} = due(%{}, now(%{status: "starting"}))
+    assert %{agent: "app-fix", kind: "agent", fence: 2, body: %{"status" => "starting"}} = fact
+    refute Map.has_key?(fact, :about)
+
+    {[fact], told} = due(told, now(%{reason: {:late, 5}}))
+    assert %{"status" => "running", "reason" => ~s(["late",5])} = fact.body
+    assert {[], _} = due(told, now(%{reason: {:late, 5}}))
+  end
+
+  test "a row that no order made has nothing to tell" do
+    assert Facts.due(%{}, now(%{start_order: nil})) == {[], %{}}
+    assert Facts.due(%{}, %{row: nil, fold: nil, start: nil, open?: false}) == {[], %{}}
+  end
+
+  describe "a turn" do
+    test "is told once with its report, each one that a read found, in their order" do
+      fold = Fold.new() |> message("u2", 1) |> result("one", ["u2"])
+      {facts, told} = due(%{}, now(%{}, fold))
+      assert kinds(facts) == ["agent", "turn"]
+
+      assert %{"turn" => 1, "report" => "one", "messages" => ["u2"], "id" => "u2"} =
+               List.last(facts).body
+
+      # Two turns ended between two looks, and then one that no message began.
+      fold = fold |> message("u1", 2) |> result("two", ["u1"]) |> message("u0", 3)
+      fold = fold |> result("three", ["u0"]) |> result("four", [], "r4")
+      {facts, told} = due(told, now(%{}, fold))
+
+      assert for(%{body: b} <- facts, do: {b["turn"], b["report"], b["id"]}) ==
+               [{2, "two", "u1"}, {3, "three", "u0"}, {4, "four", "r4"}]
+
+      # A resume keeps the session: nothing is told anew. Another session counts from 1.
+      fold = Fold.again(fold)
+      assert {[], told} = due(told, now(%{}, fold))
+      other = Fold.new() |> message("v1") |> result("new", ["v1"])
+      {facts, _} = due(told, now(%{session_id: "s2"}, other))
+      assert [_, %{kind: "turn", body: %{"turn" => 1, "report" => "new"}}] = facts
+    end
+
+    test "that answered two messages is one turn" do
+      fold = Fold.new() |> message("u1") |> message("u2") |> result("both", ["u1", "u2"])
+      {facts, _} = due(%{}, now(%{}, fold))
+
+      assert [%{"turn" => 1, "messages" => ["u1", "u2"]}] =
+               for(%{kind: "turn"} = f <- facts, do: f.body)
+    end
+
+    test "with a long report has its first part, whole characters only, and the size" do
+      # A control character takes 6 bytes in JSON, the most there is.
+      for {text, first} <- [
+            {String.duplicate("\x01", 2_000_000), 131_072},
+            # The cut falls in the middle of a character of 3 bytes.
+            {String.duplicate("€", 100_000), 131_070}
+          ] do
+        fold = Fold.new() |> message("u1") |> result(text, ["u1"])
+        {facts, _} = due(%{}, now(%{}, fold))
+        body = List.last(facts).body
+        assert %{"cut" => true} = body
+        assert body["size"] == byte_size(text)
+        assert byte_size(body["report"]) == first
+        assert String.valid?(body["report"])
+        # Longest line of the link (`Link.Wire.longest/0`), with room for the row's other fields.
+        assert byte_size(JSON.encode!(body)) < 1_000_000
+      end
+    end
+  end
+
+  describe "gone" do
+    test "comes after the report of the last turn, once for a run" do
+      lived = Fold.new() |> message("u1") |> result("done", ["u1"]) |> message("u2")
+      stopped = %{status: "stopped", reason: "exit 1"}
+
+      # The log is not read to its end yet.
+      {facts, told} = due(%{}, now(stopped, lived))
+      assert kinds(facts) == ["agent", "turn"]
+
+      over = lived |> Fold.mark({:message, "u3", "x"}, "", 0) |> Fold.exit_seen(fn _ -> false end)
+      {[gone], told} = due(told, now(stopped, over))
+      assert gone.kind == "gone"
+
+      assert gone.body == %{"reason" => "exit 1", "exited" => ["u2"], "undelivered" => ["u3"]}
+
+      # The next run of the name has a gone of its own.
+      {facts, _} = due(told, now(Map.put(stopped, :start_order, "3:9:2"), over))
+      assert kinds(facts) == ["gone"]
+
+      # Found together, the report still comes first.
+      {facts, _} = due(%{}, now(stopped, over))
+      assert kinds(facts) == ["agent", "turn", "gone"]
+    end
+
+    test "waits for each order that was begun, and for the outcome of the start" do
+      over = Fold.new() |> message("u1") |> Fold.exit_seen(fn _ -> false end)
+
+      for more <- [%{open?: true}, %{start: nil}] do
+        {facts, _} = due(%{}, now(%{status: "stopped"}, over, more))
+        assert kinds(facts) == ["agent"]
+      end
+    end
+
+    test "is not told of a refused start, and is of one whose outcome is unknown" do
+      refused = %{status: "refused", reason: "no login"}
+      {facts, _} = due(%{}, now(refused, nil, %{start: :refused}))
+      assert kinds(facts) == ["agent"]
+      {facts, _} = due(%{}, now(refused, nil, %{start: :unknown}))
+      assert kinds(facts) == ["agent", "gone"]
+    end
+
+    test "is not told while the process may live" do
+      for status <- ~w(starting running stopping unknown orphan) do
+        {facts, _} = due(%{}, now(%{status: status}))
+        assert kinds(facts) == ["agent"]
+      end
+    end
+  end
+
+  test "an outcome names its order, with a reason that is text" do
+    order = %{n: 7, agent: "app-fix", fence: 2}
+    assert %{about: 7, kind: "done", body: %{"reason" => nil}} = Facts.outcome(order, :done, nil)
+
+    assert Facts.outcome(order, :unknown, {:no_exit, 5}).body == %{"reason" => ~s(["no_exit",5])}
+    long = Facts.outcome(order, :refused, String.duplicate("x", 9_000)).body["reason"]
+    assert byte_size(long) == 4_096
+  end
+end
