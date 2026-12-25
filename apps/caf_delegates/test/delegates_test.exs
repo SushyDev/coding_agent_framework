@@ -3311,6 +3311,43 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
   end
 
+  # F-877: `Stream`'s own read may show the turn's end before `Mailbox` has settled the message, so
+  # a settle between the two reads the row busy. No sign of the row moves after that: only the
+  # cue `Mailbox`'s write brings has it walked again.
+  test "a turn read as ended before its message is settled is read quiet at Mailbox's cue", ctx do
+    {id, name} = delivered(ctx)
+    first = quiet_seen(ctx, id)
+    tick(ctx, 300_000)
+
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    %{session_id: sid} = session_row(ctx, name)
+
+    {:ok, _} =
+      await(
+        fn ->
+          {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
+          %{uuid: mu} = Mailbox.Table.get(ctx.mtable, m)
+          row = Enum.find(rows, &(&1.session == sid))
+
+          if row.idle and match?(%{state: :delivered}, row.messages[mu]),
+            do: {:ok, row},
+            else: row
+        end,
+        10_000
+      )
+
+    # Delegates alone is cued, twice: the second finds nothing moved.
+    assert %{status: "sending"} = Mailbox.Table.get(ctx.mtable, m)
+    for _ <- 1..2, do: Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
+    assert :sys.get_state(current(ctx)).quiet[id] == nil
+
+    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    assert cue(ctx, current(ctx)).quiet[id] == nil
+    mailbox_cued(ctx)
+    assert %{since: since} = :sys.get_state(current(ctx)).quiet[id]
+    assert since > first
+  end
+
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
   test "a message to a quiet finished delegate before its bound goes in, and it is not ended",
        ctx do
@@ -4270,10 +4307,11 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Cues until Delegates has read row `id` quiet (F-437): its bound runs from that read, whose
-  # time it answers.
+  # time it answers. `Mailbox`'s own cue goes too, as its write of the delivered row brings it.
   defp quiet_seen(ctx, id) do
     {:ok, since} =
       await(fn ->
+        mailbox_cued(ctx)
         cue(ctx, current(ctx))
         if entry = :sys.get_state(current(ctx)).quiet[id], do: {:ok, entry.since}
       end)
