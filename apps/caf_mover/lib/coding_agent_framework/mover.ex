@@ -35,7 +35,7 @@ defmodule CodingAgentFramework.Mover do
   **What the drain waits on** (F-690, `Move.tla`'s Escalates). At each step of `draining` and
   `stopping` the row's `move_waits` names its blockers (`Sessions.Agents.move/1`): each
   background command of the session's process by its pid, its command line cut short and its
-  start (`groups:`), the turn or a dialog the stop's idle read found, any other refusal of the
+  start (`groups:`), with its task and its owner (`commands:`, `Mover.Background`), the turn or a dialog the stop's idle read found, any other refusal of the
   stop (`stop`, F-788), a row `sending` and a `run_delegate` call waited on. Past the drain's
   bound (`drain:`), with a blocker still there, the move escalates once: a notice to the agent
   under the key `drain:<agent>:<bound>`, which `Mailbox` lets in during the move, names each
@@ -170,7 +170,7 @@ defmodule CodingAgentFramework.Mover do
   require Logger
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Store, Transcripts, Usage, Watch}
-  alias CodingAgentFramework.Mover.Check
+  alias CodingAgentFramework.Mover.{Background, Check}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
@@ -214,7 +214,9 @@ defmodule CodingAgentFramework.Mover do
   (ms, 30 min by default), `drain:` (ms, 10 min by default: the drain's bound, past which a
   move still held escalates once, F-690), `groups:` (a function of a process record `%{pid,
   start}` answering `StuckBackgrounds.Groups.read/3`'s answer: the session's background
-  commands; without it a background command is named only by the stop's idle read), `watch:`
+  commands; without it a background command is named only by the stop's idle read), `commands:`
+  (a function of an agent's name answering `Backgrounds.running/3`'s answer: the task and the
+  owner of each background command; without it a blocker has neither, F-888), `watch:`
   (a `Watch` the escalation records `drain_blocked` in), `stop:` (ms, each stop's own deadline,
   30 s by default), `press:` (the exit press's `timeout:` each stop passes `Sessions.stop/3`,
   the tree's, F-828b; a stop with none is refused `{:bad, :press}`),
@@ -268,6 +270,15 @@ defmodule CodingAgentFramework.Mover do
   since the Mover refuses the call it takes late. Who may move whom is the caller's check
   (`Grants.may_fix?/3`).
 
+  The answer also has `blockers:`, what holds the drain now, as the row will name it (F-888):
+  each background command with its `task`, its `owner` (the subagent that started it, nil for the
+  session), `only_waits` and `looks_like`. So the caller has the task that
+  `Backgrounds.stop/5` takes, and need not wait for the bound. It is one more read after the act
+  is claimed, #{@step} ms at most; one that takes longer answers `%{"kind" => "background",
+  "unread" => "timeout"}`, and the move goes on. No blocker does not say that the turn has
+  ended: the stop reads that later. With `act:` there is no such read and no `blockers:`, since
+  that caller reads the act.
+
   An agent at a usage limit (its row's `usage_limit`, F-191; `Move.tla`'s LimitMove) moves
   from a running process or from one gone at its limit, whose move skips the drain and the stop.
   `act:` is a claim in `Acts` the caller made already (the limit's healer's, once per limit):
@@ -283,12 +294,26 @@ defmodule CodingAgentFramework.Mover do
   refused `{:claimed, by}`.
 
       Mover.move(mover, "app-main", "app-unit-review", key: state)
-      #=> {:ok, %{act: 14, from: "work", to: nil}}
+      #=> {:ok, %{act: 14, from: "work", to: nil, blockers: [%{"kind" => "background",
+      #     "task" => "b12", "owner" => "a3f", "pid" => 4242, "command" => "mix test",
+      #     "started_at" => 1_795_251_600_000, "only_waits" => false, "looks_like" => nil}]}}
   """
   @spec move(GenServer.server(), String.t(), String.t(), keyword) :: outcome(map)
   def move(mover, actor, name, opts \\ []) do
-    own = {Keyword.get(opts, :act), Keyword.get(opts, :key)}
-    call(mover, {:move, actor, name, Keyword.get(opts, :to), own})
+    act = Keyword.get(opts, :act)
+    own = {act, Keyword.get(opts, :key)}
+
+    with {:ok, begun} when act == nil <-
+           call(mover, {:move, actor, name, Keyword.get(opts, :to), own}),
+         do: {:ok, Map.put(begun, :blockers, blockers(mover, name))}
+  end
+
+  # A call of its own, so the act's answer never waits on a host (`Move.tla`'s CallerKnowsMove).
+  defp blockers(mover, name) do
+    case call(mover, {:blockers, name}, @step) do
+      {:ok, held} -> held
+      not_read -> [%{"kind" => "background", "unread" => code(not_read)}]
+    end
   end
 
   @doc """
@@ -409,13 +434,13 @@ defmodule CodingAgentFramework.Mover do
   defp evidence?(_), do: false
 
   # The request carries the time its caller stops waiting (F-573, `Move.tla`'s CallerKnowsMove):
-  # one the Mover takes later, or with less than a step left, begins nothing.
-  defp call(mover, request) do
-    by = System.monotonic_time(:millisecond) + 2 * @step
-    GenServer.call(mover, {request, by}, 3 * @step)
+  # one the Mover takes later, or with less than a third of it left, begins nothing.
+  defp call(mover, request, wait \\ 3 * @step) do
+    by = System.monotonic_time(:millisecond) + div(2 * wait, 3)
+    GenServer.call(mover, {request, by}, wait)
   catch
     :exit, {:noproc, _} -> {:refused, :no_mover}
-    :exit, {:timeout, _} -> {:unknown, {:timeout, 3 * @step}}
+    :exit, {:timeout, _} -> {:unknown, {:timeout, wait}}
     :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 
@@ -431,6 +456,7 @@ defmodule CodingAgentFramework.Mover do
           timeout: Keyword.get(opts, :timeout, @timeout),
           drain: Keyword.get(opts, :drain, @drain),
           groups: Keyword.get(opts, :groups),
+          commands: Keyword.get(opts, :commands),
           watch: Keyword.get(opts, :watch),
           facts: Keyword.get(opts, :facts),
           programs: Keyword.get(opts, :programs),
@@ -563,6 +589,18 @@ defmodule CodingAgentFramework.Mover do
       {:reply, {:ok, Map.put(detail, :act, act)}, s}
     else
       refused -> {:reply, refused, s}
+    end
+  end
+
+  # What holds the row's drain now, read in a task. A free row's drain is over.
+  defp request({:blockers, name}, from, s) do
+    row = Agents.get(s.agents, name)
+
+    if row != nil and Agents.running?(row) do
+      Task.start(fn -> GenServer.reply(from, {:ok, held(s, row, last_read(row))}) end)
+      {:noreply, s}
+    else
+      {:reply, {:ok, []}, s}
     end
   end
 
@@ -1593,24 +1631,14 @@ defmodule CodingAgentFramework.Mover do
 
   defp background(s, row, refusal) do
     groups = if s.groups, do: s.groups.(%{pid: row.pid, start: row.proc_start})
+    rows = if s.commands, do: s.commands.(row.name)
+    unread = if match?({:ok, _}, groups), do: "not_found", else: code(groups)
     shell? = match?({:not_idle, "shell"}, refusal)
 
-    case groups do
-      {:ok, [_ | _] = groups} ->
-        for g <- groups,
-            do: %{
-              "kind" => "background",
-              "pid" => g.pid,
-              "command" => g.command,
-              "started_at" => g.started_at
-            }
-
-      # The idle read says a background command runs, and no group names it.
-      _ when shell? ->
-        [%{"kind" => "background", "unread" => code(groups)}]
-
-      _ ->
-        []
+    case Background.blockers(groups, rows, unread, shell?) do
+      # The idle read says a background command runs, and nothing names it.
+      [] when shell? -> [%{"kind" => "background", "unread" => unread}]
+      blockers -> blockers
     end
   end
 
@@ -1698,9 +1726,12 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # A blocker as one line a person or an agent reads.
-  defp name(%{"kind" => "background", "pid" => pid} = b, now) do
+  defp name(%{"kind" => "background", "command" => command} = b, now) do
+    task = if b["task"], do: " #{b["task"]}", else: ""
+    pid = if b["pid"], do: " pid #{b["pid"]}", else: ""
     ran = if is_integer(b["started_at"]), do: ", running #{age(now - b["started_at"])}", else: ""
-    "background command pid #{pid} `#{b["command"]}`#{ran}"
+    owner = if b["owner"], do: ", of subagent #{b["owner"]}", else: ""
+    "background command#{task}#{pid} `#{command}`#{ran}#{owner}"
   end
 
   defp name(%{"kind" => "background"}, _now), do: "a background command"

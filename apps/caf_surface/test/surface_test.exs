@@ -1976,6 +1976,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, [%{agent: "app-bg", task: "b1", owner: "a1", only_waits: false}]} =
              CodingAgentFramework.background_commands(ctx.i, "app-bg")
 
+    # The `Mover`, which starts before the part, reads the same rows for a move's blockers.
+    assert {:ok, [%{task: "b1", owner: "a1"}]} =
+             :sys.get_state(parts.mover).commands.("app-bg")
+
     assert {:refused, :no_instance} = CodingAgentFramework.background_commands("nope")
 
     # Its stop reaches the part through the tool; a `Monitor` has no process to end.

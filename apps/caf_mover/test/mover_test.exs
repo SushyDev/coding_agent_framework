@@ -1742,11 +1742,25 @@ defmodule CodingAgentFramework.MoverTest do
         mailbox: gate,
         drain: 10_000,
         watch: watch,
-        groups: fn _session -> Groups.read(procs, record) end
+        groups: fn _session -> Groups.read(procs, record) end,
+        commands: fn "main" -> {:ok, [command(child.pid, started_at: child.started_at)]} end
       )
 
     MoverSetup.restart(%{ctx | mover_opts: opts})
     %{gate: gate, watch: watch, child: child}
+  end
+
+  # A background command's row, as `Backgrounds.running/3` answers it.
+  defp command(pid, more) do
+    row = %{pid: pid, task: "b1", owner: "a1", command: "sleep 600", started_at: 1, unread: nil}
+    row |> Map.merge(%{only_waits: false, looks_like: "wait"}) |> Map.merge(Map.new(more))
+  end
+
+  # The `Mover` again, with these reads of the session's groups and commands.
+  defp reads(ctx, groups, commands) do
+    GenServer.stop(mover())
+    more = [groups: fn _session -> groups end, commands: fn "main" -> commands end]
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.merge(ctx.mover_opts, more)})
   end
 
   defp blockers(row), do: Agents.move(row).waits["blockers"] || []
@@ -1785,7 +1799,12 @@ defmodule CodingAgentFramework.MoverTest do
     main = main(ctx)
     assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
     assert {:ok, _} = file_says(ctx, "work", "shell")
-    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, %{act: act, blockers: [asked]}} = move(ctx, "main")
+
+    # The answer has what a stop of the command takes, and whose it is (F-888).
+    pid = d.child.pid
+    assert %{"task" => "b1", "owner" => "a1", "pid" => ^pid} = asked
+    assert %{"only_waits" => false, "looks_like" => "wait"} = asked
 
     # Named on the row with its pid, its command and its start, before the bound: no word yet.
     assert {:ok, row} =
@@ -1809,7 +1828,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert [{:notify, "main", text, "drain:main:" <> _, :notice, "framework", _, _, _}] =
              MailboxGate.answered(d.gate)
 
-    assert text =~ "pid #{d.child.pid}" and text =~ "sleep"
+    assert text =~ "b1 pid #{d.child.pid}" and text =~ "sleep" and text =~ "of subagent a1"
     assert {:ok, [symptom]} = Watch.read(d.watch, kind: "drain_blocked")
     assert %{target: "main", status: "open"} = symptom
 
@@ -1826,6 +1845,37 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
     assert {:ok, [%{status: "passed"}]} = Watch.read(d.watch, kind: "drain_blocked")
     assert length(MailboxGate.answered(d.gate)) == 1
+  end
+
+  # F-888's new-4: the framework's own waiter hook runs below each idle main session.
+  test "a session with only the framework's waiter running drains, and it is named nowhere",
+       ctx do
+    waiter = %{pid: 9, command: "sh -c", started_at: 1, above: [], waiter: true}
+    reads(ctx, {:ok, [waiter]}, {:ok, []})
+    main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "busy")
+    assert {:ok, _} = file_says(ctx, "work", "busy")
+    assert {:ok, %{act: act, blockers: held}} = move(ctx, "main")
+    refute Enum.any?(held, &(&1["kind"] == "background"))
+    assert {:ok, [%{"kind" => "turn"}]} = await(fn -> held_by(ctx, "main") end)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
+  end
+
+  # As on macOS, which has no `/proc`: the rows alone name what may run.
+  test "with its groups not read, a move's answer names each command's row and says so", ctx do
+    monitor = command(nil, task: "m1", owner: nil, unread: "monitor")
+    reads(ctx, {:unknown, :no_proc}, {:ok, [command(9, []), monitor]})
+    main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{blockers: [one, two]}} = move(ctx, "main")
+    assert %{"task" => "b1", "pid" => 9, "unread" => "no_proc"} = one
+    assert %{"task" => "m1", "owner" => nil, "no_pid" => "monitor", "unread" => "no_proc"} = two
+    assert {:ok, [^one, ^two]} = await(fn -> held_by(ctx, "main") end)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
   end
 
   # Canceled: the operator's cancel ends the move refused, and nothing is killed.
