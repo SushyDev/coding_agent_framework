@@ -53,7 +53,18 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 specs="$root/model/tla"
 out="$root/_build/tlc"
-what="${1:-all}"
+what="${1-all}"
+# One name a run. The rest once went unread, and the summary said "passed" for the first alone.
+most=1
+if [[ "$what" == --list ]]; then most=2; fi
+if [[ -z "$what" ]]; then
+  echo "check-model: the name is empty; for every fast check, give no name or \"all\"" >&2
+  exit 2
+fi
+if (($# > most)); then
+  echo "check-model: one name a run, and these were left over: ${*:most+1}" >&2
+  exit 2
+fi
 
 # Every program comes from devenv's lock: TLC by its path, and the text tools from a PATH that
 # holds only them.
