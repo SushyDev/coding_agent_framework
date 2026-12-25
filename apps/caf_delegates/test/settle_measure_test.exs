@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.SettleMeasureTest.Slow do
 end
 
 defmodule CodingAgentFramework.SettleMeasureTest do
-  # What one settle of `Delegates` costs (F-877) at a live host's counts: 30 running interactive
+  # What one settle of `Delegates` costs (F-877) at a live host's counts: 40 running interactive
   # delegates and 1,250 ended ones. One cue brings each settle. A trace of the `Delegates`
   # process gives its calls of other parts by name, and the time of its own work: the store and
   # the folds of a transcript. A call inside another counts for itself alone.
@@ -68,7 +68,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
   @moduletag :measure
   @moduletag timeout: 3_600_000
 
-  @live 30
+  @live 40
   @ended 1_250
   @tools 2_000
   @rounds 3
@@ -84,7 +84,9 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     {:ok, dir} = Accounts.config_dir(accounts, "work")
 
     transcripts =
-      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+      start_supervised!(
+        {Transcripts, programs: programs(), accounts: ["work"], db: db, interval: 3_600_000}
+      )
 
     intake = start_supervised!({Intake, db: db, host: "test", prune_every: @day})
     {:ok, agents} = Agents.open(db, "test")
@@ -150,7 +152,8 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     _ = :sys.get_state(delegates, 600_000)
     names = %{registry => "Registry", waits => "Scheduler", transcripts => "Transcripts"}
     names = Map.merge(names, %{mailbox => "Mailbox", ctx.stream => "Stream"})
-    run = &settle(delegates, names, &1)
+    cued = fn topic, change -> settle(delegates, names, topic, change) end
+    run = &cued.("transcripts:test:work", &1)
     run.(fn -> :ok end)
     running = for r <- Table.latest(table, "test"), r.status == "running", do: r.id
     assert length(running) == @live
@@ -163,9 +166,15 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     report(
       "one row moved",
       for n <- 1..@rounds do
-        run.(fn -> File.write!(paths[n], line(tool(@tools + 1)), [:append]) end)
+        run.(fn ->
+          File.write!(paths[n], line(tool(@tools + 1)), [:append])
+          {:ok, _} = Transcripts.read(transcripts)
+        end)
       end
     )
+
+    # Its rows whose last step asked `Mailbox` are walked: the cue does not say whose row moved.
+    report("a mailbox cue", for(_ <- 1..@rounds, do: cued.("mailbox", fn -> :ok end)))
 
     for {name, server} <- [{"Scheduler", waits}, {"Registry", registry}] do
       :ok = Slow.slow(server, 1_000)
@@ -177,9 +186,9 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     assert running == for(r <- Table.latest(table, "test"), r.status == "running", do: r.id)
   end
 
-  # Each settle reads every name's latest row twice, ended ones too, and drops nearly all of
-  # them (`Table.latest/2`, and what `done?/2` dropped). Beside it, a read of the rows that can still move:
-  # not settled, or of an agent that has not ended.
+  # Every name's latest row, ended ones too (`Table.latest/2`), as each settle once read it
+  # twice. Beside it, the one read a settle makes now: the rows that can still move, not
+  # settled, or of an agent that has not ended (`Table.moving/3`).
   test "every name's latest row beside the rows that can still move", ctx do
     {:ok, table} = Table.open(Path.join(ctx.dir, "caf.db"))
     text = String.duplicate("A line of the report. ", 200)
@@ -233,8 +242,8 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     end
   end
 
-  # One cue after `change`, and what `Delegates` did until its settle was over.
-  defp settle(delegates, names, change) do
+  # One cue of `topic` after `change`, and what `Delegates` did until its settle was over.
+  defp settle(delegates, names, topic, change) do
     returns = [{:_, [], [{:return_trace}]}]
     folds = for {f, a} <- Fold.__info__(:functions), do: {Fold, f, a}
     store = for {f, a} <- Store.__info__(:functions), do: {Store, f, a}
@@ -243,7 +252,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
     for mfa <- folds ++ store, do: :erlang.trace_pattern(mfa, returns, [])
     change.()
     1 = :erlang.trace(delegates, true, [:call, :monotonic_timestamp])
-    Delegates.cue(delegates, %{topic: "mailbox", ids: [1]})
+    Delegates.cue(delegates, %{topic: topic, ids: [1]})
     _ = :sys.get_state(delegates, 1_800_000)
     :erlang.trace(delegates, false, [:call])
     ref = :erlang.trace_delivered(delegates)
@@ -298,6 +307,13 @@ defmodule CodingAgentFramework.SettleMeasureTest do
 
     # The middle run by its time, its calls the longest first.
     run = runs |> Enum.sort_by(& &1.whole) |> Enum.at(div(length(runs), 2)) |> Map.delete(:whole)
+
+    {own, calls} =
+      run |> Map.delete("settle") |> Enum.split_with(&String.ends_with?(elem(&1, 0), "(own)"))
+
+    count = fn list -> Enum.sum(for {_, {n, _}} <- list, do: n) end
+    store = Enum.filter(own, &String.starts_with?(elem(&1, 0), "Store."))
+    IO.puts("    in all: #{count.(calls)} calls of other parts, #{count.(store)} of the store")
 
     for {name, {calls, time}} <- Enum.sort_by(run, fn {_, {_, time}} -> -time end),
         calls >= @live or ms(time) >= 1,
