@@ -314,7 +314,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   @spec scan([String.t()], mapping, [String.t()], place, keyword) ::
           {:ok, [found]} | {:unknown, {:sqlite, String.t(), term}}
   def scan(roots, mapping, skip \\ [], place \\ &nowhere/1, opts \\ []),
-    do: over(roots, mapping, skip, :scan, place, opts)
+    do: as_walk(:scan, mapping, opts, fn -> over(roots, mapping, skip, :scan, place, opts) end)
 
   @doc """
   Rewrites what `scan/3` finds: each text file and link written whole with every old prefix
@@ -334,13 +334,15 @@ defmodule CodingAgentFramework.HomeMove.Files do
   def rewrite(roots, mapping, skip \\ [], place \\ &nowhere/1, opts \\ []) do
     remove_strays(roots)
 
-    with {:ok, folders} <- rename_folders(roots, mapping),
-         {:ok, done} <- over(roots, mapping, skip, :rewrite, place, opts) do
-      case Enum.filter(done, &match?({:opaque, _}, &1)) do
-        [] -> {:ok, folders ++ done}
-        opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
+    as_walk(:rewrite, mapping, opts, fn ->
+      with {:ok, folders} <- rename_folders(roots, mapping),
+           {:ok, done} <- over(roots, mapping, skip, :rewrite, place, opts) do
+        case Enum.filter(done, &match?({:opaque, _}, &1)) do
+          [] -> {:ok, folders ++ done}
+          opaque -> {:refused, {:opaque, Enum.map(opaque, &elem(&1, 1))}}
+        end
       end
-    end
+    end)
   end
 
   @typedoc "What a walk knows of a SQLite file: `HomeMove.Encoded.place/1`."
@@ -361,14 +363,11 @@ defmodule CodingAgentFramework.HomeMove.Files do
     owners = Keyword.get(opts, :owners)
     binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
     cx = %{full: full, place: place, mode: mode, kept: kept, owners: owners, binaries: binaries}
-    name = walk_name(mode, binaries, owners)
 
     found =
       for root <- roots, reduce: [] do
         acc ->
-          named_walk(name, fn ->
-            walk(root, acc, &entry_in(&1, &2, &3, cx), skip: skip, objects: owners != nil)
-          end)
+          walk(root, acc, &entry_in(&1, &2, &3, cx), skip: skip, objects: owners != nil)
       end
 
     {extra, found} =
@@ -385,6 +384,13 @@ defmodule CodingAgentFramework.HomeMove.Files do
       unknown ->
         unknown
     end
+  end
+
+  # The scan or rewrite named as a whole: the walks for the folders' names and the configs come
+  # before the walk of the files, and an error in any of them is this one's.
+  defp as_walk(mode, mapping, opts, fun) do
+    binaries = if Keyword.get(opts, :binaries, false), do: binary_pattern(mapping)
+    named_walk(walk_name(mode, binaries, Keyword.get(opts, :owners)), fun)
   end
 
   defp walk_name(:rewrite, nil, _), do: "the rewrite walk"
