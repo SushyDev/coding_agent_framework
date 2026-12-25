@@ -2,8 +2,9 @@ defmodule CodingAgentFramework.Cli.CompactionStreamTest do
   # What a headless Claude Code writes on its stream and posts to its hooks around a compaction
   # (F-884): typed with and without instructions, automatic, failed, interrupted, blocked by a
   # hook, and cut by the process's death. It records the timeline, the transcript's lines and what
-  # Claude Code's debug log says of compaction, and checks only that each case came to its end.
-  # Each way to end has a session of its own, so one that goes otherwise spoils no other.
+  # Claude Code's debug log says of compaction, and checks only that each case came to its end,
+  # a failed one as a failure. Each way to end has a session of its own, so one that goes otherwise
+  # spoils no other.
   # Tagged `cli: :record`, so `mix test.cli` leaves it out; run it with
   #
   #     CAF_CLI_RECORDS=<dir> mix test --only cli:record apps/caf_real/test/cli_compaction_stream_test.exs
@@ -62,6 +63,7 @@ defmodule CodingAgentFramework.Cli.CompactionStreamTest do
       turn!(ctx, "go work")
       turn!(ctx, "go full")
       turn!(ctx, "go after")
+      failed!(ctx)
     end)
   end
 
@@ -78,6 +80,7 @@ defmodule CodingAgentFramework.Cli.CompactionStreamTest do
     record!("failed", [{:always, {:error, 400}}], fn ctx ->
       turn!(ctx, "go work")
       turn!(ctx, "/compact")
+      failed!(ctx)
     end)
   end
 
@@ -179,6 +182,13 @@ defmodule CodingAgentFramework.Cli.CompactionStreamTest do
     assert ended, "no result within 120 s; the timeline is printed"
   end
 
+  # The scripted failure ended the last line's compaction. On 2.1.322 a request the stand-in did
+  # not know once turned it into a success.
+  defp failed!(ctx) do
+    results = for %{from: :stdout, data: %{"compact_result" => r}} <- since_said(ctx), do: r
+    assert results == ["failed"]
+  end
+
   # Waits until the model was asked for the summary, and notes the transcript's lines then.
   defp held(ctx) do
     asked = fn -> Enum.count(ScriptedApi.requests(ctx.api), &(&1.scenario == "compact")) end
@@ -215,7 +225,11 @@ defmodule CodingAgentFramework.Cli.CompactionStreamTest do
 
   defp finish(ctx) do
     Timeline.add(ctx.timeline, :note, "the transcript's lines at the end", kinds(ctx))
-    text = Timeline.text(ctx.timeline) <> "\n\nthe debug log on compaction:\n" <> debug(ctx)
+
+    text =
+      Timeline.text(ctx.timeline) <>
+        "\n\n" <> asked(ctx) <> "\n\nthe debug log on compaction:\n" <> debug(ctx)
+
     path = record(ctx, "compaction-" <> ctx.name, text)
     IO.puts("\nF-884 #{ctx.name}: #{path}\n#{text}")
     if keep = System.get_env("CAF_CLI_RECORDS"), do: File.cp_r!(records_dir(ctx), keep)

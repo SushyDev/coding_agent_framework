@@ -43,10 +43,11 @@ defmodule CodingAgentFramework.ScriptedApi do
     `ms` at most, then the rest: a test acts while the answer is under way (F-884). A step that
     streams no events is answered whole once released.
 
-  A request that asks for a compaction (its last user text holds "Your summary should include
-  the following sections:") gets a summary with one section per numbered heading of the
-  prompt's `<summary>` example, in its order, whatever the scenario. Its log entry's scenario
-  is `"compact"` and its `titles` are those headings, so a test sees what the prompt asked for.
+  A request that asks for a compaction (a message after the last answer holds "Your summary
+  should include the following sections:") gets a summary with one section per numbered
+  heading of the prompt's `<summary>` example, in its order, whatever the scenario. Its log
+  entry's scenario is `"compact"` and its `titles` are those headings, so a test sees what the
+  prompt asked for.
   `compact:` scripts those answers instead (F-884): a list of steps, one per compaction request
   in the order they come, where `:summary` is that summary. A request past its end gets it too,
   unless the last step is `{:always, step}`, which answers every request from there on. A
@@ -102,7 +103,9 @@ defmodule CodingAgentFramework.ScriptedApi do
   @doc """
   The requests served so far, oldest first, each `%{method:, host:, path:, scenario:, status:, token:}`
   (`host` is nil for the Messages API, `scenario` nil for an account call). `token` is the
-  request's bearer token, or nil: which login the CLI used.
+  request's bearer token, or nil: which login the CLI used. A Messages API request also has
+  `asked:`, its messages after the last answer, each `%{role:, size:, head:}` with the text's
+  bytes and first characters: what a test shows of a request the script did not know.
   """
   def requests(api), do: GenServer.call(api, :requests)
 
@@ -258,7 +261,14 @@ defmodule CodingAgentFramework.ScriptedApi do
 
     entry =
       Map.merge(
-        %{method: "POST", host: nil, path: "/v1/messages", status: status(answer), token: token},
+        %{
+          method: "POST",
+          host: nil,
+          path: "/v1/messages",
+          status: status(answer),
+          token: token,
+          asked: Enum.map(turn(request), &shape/1)
+        },
         entry
       )
 
@@ -292,16 +302,12 @@ defmodule CodingAgentFramework.ScriptedApi do
   end
 
   # The headings a compaction prompt asks for, from its `<summary>` example; nil when the
-  # request asks for no compaction.
-  defp compaction(%{"messages" => [_ | _] = messages}) do
-    text =
-      case List.last(messages)["content"] do
-        text when is_binary(text) -> text
-        blocks when is_list(blocks) -> Enum.map_join(blocks, "\n", &(&1["text"] || ""))
-        _ -> ""
-      end
+  # request asks for no compaction. The prompt is looked for in every message after the last
+  # answer: a request of 2.1.322's was not known by its last message alone (F-884).
+  defp compaction(request) do
+    prompt = "Your summary should include the following sections:"
 
-    if String.contains?(text, "Your summary should include the following sections:") do
+    if text = request |> turn() |> Enum.map(&said/1) |> Enum.find(&(&1 =~ prompt)) do
       # The instructions name the tag around the example too: the example is the `<summary>`
       # block with the most headings.
       text
@@ -311,7 +317,27 @@ defmodule CodingAgentFramework.ScriptedApi do
     end
   end
 
-  defp compaction(_request), do: nil
+  # The messages after the last answer, whatever their role.
+  defp turn(%{"messages" => messages}) when is_list(messages) do
+    messages
+    |> Enum.reverse()
+    |> Enum.take_while(&(&1["role"] != "assistant"))
+    |> Enum.reverse()
+  end
+
+  defp turn(_request), do: []
+
+  defp said(%{"content" => text}) when is_binary(text), do: text
+
+  defp said(%{"content" => blocks}) when is_list(blocks),
+    do: Enum.map_join(blocks, "\n", &(&1["text"] || ""))
+
+  defp said(_message), do: ""
+
+  defp shape(message) do
+    text = said(message)
+    %{role: message["role"], size: byte_size(text), head: String.slice(text, 0, 80)}
+  end
 
   defp headings(text) do
     for [n, title] <- Regex.scan(~r/^(\d+)\. ([^\n:]+):[ \t]*$/m, text, capture: :all_but_first),
