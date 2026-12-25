@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       keys ++
         ~w(prompts prompts_reader mains absent_mains limits stuck_backgrounds hooks_silent)a ++
         ~w(interventions records mcp mcp_http ends refusals pane_watch feed_agents reconnects)a ++
-        ~w(login_events)a
+        ~w(login_events backgrounds)a
 
     # A part per records repo the config declares (F-492).
     keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
@@ -1684,7 +1684,16 @@ defmodule CodingAgentFramework.SurfaceTest do
     # A StopFailure or a quota_auto_resume_* is the limit's screen to read again (F-186).
     # An allow waits on its session's ConfigChange; an ended agent's rules go (sessions; F-385).
     # A StopFailure or a Stop marks or clears a lost login (F-857).
-    "intake" => [:prompts, :hooks_silent, :limits, :interventions, :refusals, :login_events],
+    # A background call, a stop and a subagent's stop make its command's record (F-888).
+    "intake" => [
+      :prompts,
+      :hooks_silent,
+      :limits,
+      :interventions,
+      :refusals,
+      :login_events,
+      :backgrounds
+    ],
     # An idle turn's waiter is the moment `/mcp reconnect all` can be typed (F-720b).
     "waiters" => [
       :mailbox,
@@ -1694,7 +1703,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :interventions,
       :refusals,
       :reconnects,
-      :login_events
+      :login_events,
+      :backgrounds
     ],
     # A symptom the healer asks about is a remedy prompt (F-182); its answer is the healers'
     # clear (F-183).
@@ -1935,6 +1945,34 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, :answered} = CodingAgentFramework.answer(ctx.i, id, "approve", "sam")
     assert {:ok, %{"end_owed" => %{allowed: true}}} = CodingAgentFramework.remedies(ctx.i, :list)
     assert {:refused, :no_instance} = CodingAgentFramework.symptoms("nope")
+  end
+
+  # F-888: a background call's row, as `Intake` keeps it, is a command the app reads and is cued
+  # of, the part wired by the declarations.
+  test "a background call's row is a command the app reads, cued once", ctx do
+    parts = start(ctx.config)
+    {:ok, _} = CodingAgentFramework.subscribe(ctx.i, ["backgrounds"])
+    db = Path.join(ctx.config.home, "caf.db")
+    {:ok, table} = Table.open(db)
+    row = %{host: "ws", name: "app-bg", socket: "app-bg", account: "work"}
+    row = Map.merge(row, %{cwd: ctx.dir, role: "parent", resume: nil})
+    Table.update(table, Table.starting(table, row), session_id: "s-bg")
+
+    {:ok, intake} = CodingAgentFramework.Intake.Table.open(db)
+    kept = %{"task" => "b1", "kind" => "monitor", "command" => "sleep 9"}
+    data = JSON.encode!(%{"agent_id" => "a1", "background" => kept})
+    event = %{key: "bg", event: "PostToolUse", session_id: "s-bg", data: data}
+    event = Map.merge(event, %{problem: nil, hold: nil})
+    at = System.os_time(:millisecond)
+    {:new, _} = CodingAgentFramework.Intake.Table.insert(intake, row.host, "work", event, at)
+    :ok = CodingAgentFramework.Backgrounds.cue(parts.backgrounds)
+
+    assert_receive {:caf_cue, %{topic: "backgrounds", ids: [_]}}, 20_000
+
+    assert {:ok, [%{agent: "app-bg", task: "b1", owner: "a1", only_waits: false}]} =
+             CodingAgentFramework.background_commands(ctx.i, "app-bg")
+
+    assert {:refused, :no_instance} = CodingAgentFramework.background_commands("nope")
   end
 
   # F-381: a call Claude Code's check refused, in a transcript the tree's `Transcripts` reads,

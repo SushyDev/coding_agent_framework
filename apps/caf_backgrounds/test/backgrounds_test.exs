@@ -1,0 +1,343 @@
+defmodule CodingAgentFramework.BackgroundsTest do
+  @moduledoc """
+  The record of background commands on real `Sessions` and `Intake` files in this test's own
+  directory. `Intake` rows are written as its hooks' posts leave them (recorded on 2.1.354), and
+  each command is a real process that leads its own group and writes to its task's output file,
+  as Claude Code runs one. The clock is the test's, so no test waits a bound out.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Backgrounds, Holder, Intake, Sessions}
+  alias CodingAgentFramework.Backgrounds.{Processes, Table}
+  alias CodingAgentFramework.Intake.Table, as: IntakeTable
+
+  doctest Backgrounds
+  doctest Table
+  doctest Processes
+
+  @t0 1_795_251_600_000
+  @min 60_000
+
+  setup do
+    dir = test_dir()
+    db = Path.join(dir, "caf.db")
+    clock = start_supervised!({Agent, fn -> @t0 end}, id: :clock)
+    answers = start_supervised!({Agent, fn -> {:ok, {:queued, 1}} end}, id: :answers)
+    test = self()
+
+    {:ok, table} = Sessions.Table.open(db)
+    {:ok, agents} = Sessions.Agents.open(db, "test")
+    row = %{host: "test", name: "app-main", socket: "app-main", account: "work", cwd: dir}
+    id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+    Sessions.Table.update(table, id, status: "running", session_id: "s1")
+
+    {:ok, intake} = IntakeTable.open(db)
+    owner = start_supervised!({Intake, db: db, host: "test", prune_every: 3_600_000})
+    hold_dir = Path.join(dir, "d")
+    File.mkdir_p!(hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir)
+
+    opts = [
+      intake: owner,
+      intake_db: db,
+      db: db,
+      agents: agents,
+      host: "test",
+      programs: programs(),
+      holder: holder,
+      interval: 3_600_000,
+      clock: fn -> Agent.get(clock, & &1) end,
+      notify: &send(test, {:cue, &1}),
+      tell: fn agent, text, opts ->
+        send(test, {:told, agent, text, opts[:key], opts[:wake]})
+        Agent.get(answers, & &1)
+      end
+    ]
+
+    ctx = %{dir: dir, table: table, id: id, intake: intake, clock: clock, answers: answers}
+    ctx = Map.merge(ctx, %{opts: opts, part: start_supervised!({Backgrounds, opts})})
+    # The start's own read is behind this one, so only a test's check reads its rows.
+    {:ok, %{read: 0}} = Backgrounds.check(ctx.part)
+    ctx
+  end
+
+  # A process that leads its group, with `file` as its stdout. It ends when its port closes.
+  defp command(file, name \\ "command") do
+    script = ~S(exec 3>&1 >"$1"; echo up >&3; read -r _)
+    args = ["-c", script, name, file]
+    port = Port.open({:spawn_executable, program!(:sh)}, [:binary, args: args])
+    assert_receive {^port, {:data, "up\n"}}, scaled(5_000)
+    {:os_pid, pid} = Port.info(port, :os_pid)
+    {port, pid}
+  end
+
+  defp output(ctx, task), do: Path.join(ctx.dir, task <> ".output")
+  defp now(ctx), do: Agent.get(ctx.clock, & &1)
+  defp pass(ctx, ms), do: Agent.update(ctx.clock, &(&1 + ms))
+
+  defp hook(ctx, event, data, session \\ "s1") do
+    key = "#{event}:#{System.unique_integer([:positive])}"
+    row = %{key: key, event: event, session_id: session, data: JSON.encode!(data)}
+    row = Map.merge(row, %{problem: nil, hold: nil})
+    {:new, _} = IntakeTable.insert(ctx.intake, "test", "work", row, now(ctx))
+  end
+
+  defp started(ctx, task, owner, more \\ %{}) do
+    kept = %{"task" => task, "kind" => "bash", "command" => "mix test"}
+    kept = Map.merge(kept, %{"output" => output(ctx, task), "agent_type" => "general-purpose"})
+    data = %{"tool_name" => "Bash", "tool_use_id" => "tu", "background" => Map.merge(kept, more)}
+    hook(ctx, "PostToolUse", if(owner, do: Map.put(data, "agent_id", owner), else: data))
+  end
+
+  defp parks(ctx, owner, tasks) do
+    listed = for task <- tasks, do: %{"id" => task, "type" => "shell"}
+    hook(ctx, "SubagentStop", %{"agent_id" => owner, "background_tasks" => listed})
+  end
+
+  defp check(ctx), do: {:ok, _} = Backgrounds.check(ctx.part)
+
+  defp running(ctx) do
+    check(ctx)
+    {:ok, rows} = Backgrounds.running(ctx.part, "app-main")
+    rows
+  end
+
+  # A process ends a moment after its port closes.
+  defp none_runs(ctx) do
+    await(fn ->
+      case running(ctx) do
+        [] -> {:ok, []}
+        rows -> {:not_yet, rows}
+      end
+    end)
+  end
+
+  test "a subagent's command is listed with its owner and pid, and left out once it ended", ctx do
+    {port, pid} = command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    assert [row] = running(ctx)
+
+    assert row == %{
+             agent: "app-main",
+             task: "b1",
+             kind: "bash",
+             command: "mix test",
+             owner: "a1",
+             owner_type: "general-purpose",
+             pid: pid,
+             unread: nil,
+             started_at: @t0,
+             parked_at: nil,
+             only_waits: false,
+             looks_like: nil
+           }
+
+    assert_received {:cue, %{topic: "backgrounds", ids: [_]}}
+    assert {:ok, []} = Backgrounds.running(ctx.part, "app-other")
+    assert {:ok, [_]} = Backgrounds.running(ctx.part)
+    refute_received {:told, _, _, _, _}
+
+    Port.close(port)
+    none_runs(ctx)
+  end
+
+  test "a park tells the agent of each command once, and wakes it once past the bound", ctx do
+    {_, pid} = command(output(ctx, "b1"))
+    command(output(ctx, "b2"))
+    started(ctx, "b1", "a1")
+    started(ctx, "b2", "a1")
+    parks(ctx, "a1", ["b1", "b2"])
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+
+    pass(ctx, 10_000)
+    check(ctx)
+    assert_received {:told, "app-main", text, "background:s1:b1", false}
+    assert_received {:told, "app-main", _, "background:s1:b2", false}
+    assert text =~ "Subagent a1 (general-purpose) is parked, waiting on background command b1"
+    assert text =~ "(pid #{pid}, `mix test`)"
+    assert text =~ "`TaskStop b1` ends it."
+
+    # It wakes, works and parks again: the bound starts again, and no notice is repeated.
+    pass(ctx, 9 * @min)
+    hook(ctx, "PostToolUse", %{"tool_name" => "Read", "agent_id" => "a1"})
+    assert [%{parked_at: nil}, %{parked_at: nil}] = running(ctx)
+    parks(ctx, "a1", ["b1", "b2"])
+    pass(ctx, 9 * @min)
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+
+    pass(ctx, @min)
+    check(ctx)
+    assert_received {:told, "app-main", late, "background:s1:b1:late", true}
+    assert_received {:told, "app-main", _, "background:s1:b2:late", true}
+    assert late =~ "still runs 10 min after the subagent ended its turn"
+
+    pass(ctx, 60 * @min)
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+  end
+
+  test "a command that ended before the notice is due is told to no one", ctx do
+    {port, _} = command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    assert [_] = running(ctx)
+    parks(ctx, "a1", ["b1"])
+    Port.close(port)
+    none_runs(ctx)
+    pass(ctx, 20 * @min)
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+  end
+
+  test "an internal fork's stop, and the session's own command, park nothing", ctx do
+    command(output(ctx, "b1"))
+    started(ctx, "b1", nil)
+    parks(ctx, "fork", ["b1"])
+    pass(ctx, 20 * @min)
+    assert [%{owner: nil, parked_at: nil}] = running(ctx)
+    refute_received {:told, _, _, _, _}
+  end
+
+  # The framework's waiter hook runs under the session, leads its own group and has a pipe as its
+  # stdout. A `Stop` that cut it would cut the agent's mail.
+  test "the framework's own waiter is never listed, nor taken for a command's process", ctx do
+    {waiter, _} = command("/dev/null", "caf-waiter")
+    {_, pid} = command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    # A command whose output went elsewhere: the waiter is not taken in its place.
+    File.write!(output(ctx, "b2"), "")
+    started(ctx, "b2", "a1")
+
+    assert [%{task: "b1", pid: ^pid}, %{task: "b2", pid: nil, unread: "not_found"}] = running(ctx)
+    assert Port.info(waiter)
+  end
+
+  test "a Monitor has no pid, is told of, and ends when a later stop does not list it", ctx do
+    started(ctx, "m1", "a1", %{"kind" => "monitor", "output" => nil})
+    parks(ctx, "a1", ["m1"])
+    pass(ctx, 10_000)
+    assert [%{kind: "monitor", pid: nil, unread: "monitor"}] = running(ctx)
+    assert_received {:told, _, text, "background:s1:m1", false}
+    assert text =~ "its process is not known: monitor"
+
+    hook(ctx, "Stop", %{"background_tasks" => [%{"id" => "m1"}]})
+    assert [_] = running(ctx)
+    hook(ctx, "Stop", %{"last_assistant_message" => "no list"})
+    assert [_] = running(ctx)
+    hook(ctx, "Stop", %{"background_tasks" => []}, "s2")
+    assert [_] = running(ctx)
+    hook(ctx, "Stop", %{"background_tasks" => []})
+    assert [] = running(ctx)
+  end
+
+  test "a stop's list does not end a command that runs, nor one just started", ctx do
+    command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    assert [_] = running(ctx)
+    pass(ctx, @min)
+    started(ctx, "m1", "a1", %{"kind" => "monitor", "output" => nil})
+    hook(ctx, "Stop", %{"background_tasks" => []})
+    assert [%{task: "b1"}, %{task: "m1"}] = running(ctx)
+  end
+
+  test "a command that ended before its first look ends at its own agent's stop", ctx do
+    started(ctx, "b1", "a1")
+    started(ctx, "b2", nil)
+    assert [%{pid: nil, unread: "not_found"}, %{pid: nil}] = running(ctx)
+
+    parks(ctx, "a1", [])
+    assert [%{task: "b2"}] = running(ctx)
+    hook(ctx, "Stop", %{"background_tasks" => []})
+    assert [] = running(ctx)
+
+    pass(ctx, 20 * @min)
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+  end
+
+  test "a command with no known process ends with its session's process", ctx do
+    {session, pid} = command("/dev/null", "session")
+    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
+    {:ok, %{starts: %{^pid => start}}} = Processes.read(procs, [])
+    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    started(ctx, "m1", "a1", %{"kind" => "monitor", "output" => nil})
+    assert [_] = running(ctx)
+    Port.close(session)
+    none_runs(ctx)
+  end
+
+  test "a restart keeps the rows, tells nothing twice, and reads what came while it was down",
+       ctx do
+    command(output(ctx, "b1"))
+    command(output(ctx, "b2"))
+    started(ctx, "b1", "a1")
+    parks(ctx, "a1", ["b1"])
+    pass(ctx, 10_000)
+    check(ctx)
+    assert_received {:told, _, _, "background:s1:b1", false}
+
+    :ok = stop_supervised(Backgrounds)
+    assert {:refused, :no_backgrounds} = Backgrounds.running(ctx.part)
+    started(ctx, "b2", "a2")
+    parks(ctx, "a2", ["b1", "b2"])
+    pass(ctx, 10 * @min)
+    ctx = %{ctx | part: start_supervised!({Backgrounds, ctx.opts})}
+    assert [%{task: "b1"}, %{task: "b2"}] = running(ctx)
+    assert_received {:told, _, _, "background:s1:b1:late", true}
+    # Never told of the park: the waking notice says both.
+    assert_received {:told, _, _, "background:s1:b2:late", true}
+    refute_received {:told, _, _, _, _}
+  end
+
+  test "a notice no mailbox took is owed, and a refused one is passed", ctx do
+    command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    parks(ctx, "a1", ["b1"])
+    pass(ctx, 10_000)
+
+    for answer <- [{:refused, :no_mailbox}, {:unknown, {:timeout, 1}}, {:refused, :ended}] do
+      Agent.update(ctx.answers, fn _ -> answer end)
+      ExUnit.CaptureLog.capture_log(fn -> check(ctx) end)
+      assert_received {:told, _, _, "background:s1:b1", false}
+    end
+
+    check(ctx)
+    refute_received {:told, _, _, _, _}
+  end
+
+  test "a cue brings the record, and the notice comes by its own timer", ctx do
+    :ok = stop_supervised(Backgrounds)
+    clock = fn -> System.os_time(:millisecond) end
+    opts = Keyword.merge(ctx.opts, settle: 20, clock: clock)
+    part = start_supervised!({Backgrounds, opts})
+    Agent.update(ctx.clock, fn _ -> clock.() end)
+    command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    parks(ctx, "a1", ["b1"])
+    :ok = Backgrounds.cue(part)
+    assert_receive {:cue, %{topic: "backgrounds"}}, scaled(5_000)
+    assert_receive {:told, "app-main", _, "background:s1:b1", false}, scaled(5_000)
+  end
+
+  test "a session no agent runs has no row", ctx do
+    hook(ctx, "PostToolUse", %{"background" => %{"task" => "b9", "kind" => "bash"}}, "stranger")
+    assert running(ctx) == []
+  end
+
+  test "an ended command's row is pruned after `keep:`", ctx do
+    {port, _} = command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    assert [_] = running(ctx)
+    Port.close(port)
+    none_runs(ctx)
+    {:ok, db} = Table.open(ctx.opts[:db])
+    count = fn -> CodingAgentFramework.Store.query(db, "SELECT count(*) FROM backgrounds", []) end
+    assert count.() == [[1]]
+    pass(ctx, 7 * 24 * 60 * @min + 1)
+    check(ctx)
+    assert count.() == [[0]]
+  end
+end

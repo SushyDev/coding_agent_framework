@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.Intake do
 
   require Logger
 
-  alias CodingAgentFramework.Intake.{Event, RefusedPosts, SecretPosts, Secrets, Table}
+  alias CodingAgentFramework.Intake.{Background, Event, RefusedPosts, SecretPosts, Secrets, Table}
 
   @deadline 570_000
   @tool_deadline 5_000
@@ -1609,13 +1609,17 @@ defmodule CodingAgentFramework.Intake do
   end
 
   # What a tool call's row keeps as `data` before a decision: nothing for a `PreToolUse`, and for
-  # the post events the tool, the id and the call's own `duration_ms` (F-253).
+  # the post events the tool, the id, the call's own `duration_ms` (F-253), the subagent it ran
+  # in, and the background command it started (F-888, `Background.kept/1`).
   defp tool_data(%{event: "PreToolUse"}), do: nil
 
   defp tool_data(row) do
     case JSON.decode(row.data) do
       {:ok, %{} = data} ->
-        JSON.encode!(Map.take(data, ["tool_name", "tool_use_id", "duration_ms"]))
+        data
+        |> Map.take(["tool_name", "tool_use_id", "duration_ms", "agent_id"])
+        |> Map.merge(Background.kept(data))
+        |> JSON.encode!()
 
       _ ->
         nil

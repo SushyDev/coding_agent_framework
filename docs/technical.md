@@ -860,7 +860,8 @@ app's `mix.exs` and leaves out the apps only tests use. Each app belongs to one 
 - `Sessions` holds `caf_sessions`, `caf_mover`, `caf_stream`, `caf_inlet`, `caf_screen`,
   `caf_intake`, `caf_registry`, `caf_transcripts`, `caf_turn_costs` (each turn's token
   cost, written with the transcript's fold, F-487), `caf_sampler`, `caf_cli`, `caf_accounts`,
-  `caf_logins` (each account's login, checked before a start, F-181) and `caf_tmux`;
+  `caf_logins` (each account's login, checked before a start, F-181), `caf_backgrounds` (who
+  started each background command, and what still runs, F-888) and `caf_tmux`;
 - `Mailbox` holds `caf_mailbox`;
 - `Team` holds `caf_delegates`, `caf_mains`, `caf_grants` and `caf_mcp`, and `caf_records`,
   the records an agent reaches through the `records` extension (F-430);
@@ -904,6 +905,7 @@ flowchart BT
   end
   sessions[caf_sessions]
   recoveries[caf_recoveries]
+  backgrounds[caf_backgrounds]
   watch[caf_watch]
   tracker[caf_tracker]
   delegates[caf_delegates]
@@ -934,6 +936,7 @@ flowchart BT
   accounts --> intake & shell
   acts --> store
   app_widgets --> store & widgets
+  backgrounds --> holder & intake & sessions & shell & store
   cli --> accounts
   copies --> shell & host_registry & holder & store
   delegates --> accounts & acts & mailbox & cli & sessions & stream & transcripts & usage & scheduler & registry & store & inlet & intake

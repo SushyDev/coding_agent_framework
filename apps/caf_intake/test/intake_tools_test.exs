@@ -440,6 +440,44 @@ defmodule CodingAgentFramework.IntakeToolsTest do
            }
   end
 
+  # F-888: only this row says who started a background command, so it keeps that.
+  test "a background call's row keeps its subagent, its task and its command",
+       %{db: db, start: start} do
+    intake = start.([])
+
+    ran =
+      body("PostToolUse", %{
+        "tool_use_id" => "t1",
+        "tool_name" => "Bash",
+        "duration_ms" => 4,
+        "agent_id" => "a1",
+        "agent_type" => "general-purpose",
+        "tool_input" => %{"command" => "make it", "run_in_background" => true},
+        "tool_response" => %{
+          "backgroundTaskId" => "b1",
+          "backgroundOutputPath" => "/t/b1.output",
+          "stdout" => "never kept"
+        }
+      })
+
+    assert %{status: 200} = post(intake, ran)
+    assert [%{data: data}] = rows(intake, db)
+
+    assert JSON.decode!(data) == %{
+             "tool_use_id" => "t1",
+             "tool_name" => "Bash",
+             "duration_ms" => 4,
+             "agent_id" => "a1",
+             "background" => %{
+               "task" => "b1",
+               "kind" => "bash",
+               "command" => "make it",
+               "output" => "/t/b1.output",
+               "agent_type" => "general-purpose"
+             }
+           }
+  end
+
   test "a PostToolUseFailure keeps the call's id and duration", %{db: db, start: start} do
     intake = start.([])
 

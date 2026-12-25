@@ -110,7 +110,7 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.{LoginEvents, Logins, PaneWatch}
+  alias CodingAgentFramework.{Backgrounds, LoginEvents, Logins, PaneWatch}
   alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
@@ -1161,6 +1161,7 @@ defmodule CodingAgentFramework do
   | `intake:<host>:<account>:waiters` | `ids`: the session id whose waiter came or went |
   | `prompts` | `ids`: the prompts that opened, moved or closed (`prompts/2`, `Prompts`) |
   | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
+  | `backgrounds` | `ids`: the ids of the background commands' rows that changed (`background_commands/2`, `Backgrounds`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
   | `tracker:loaded` | `part`: a kind of row (`:agents`, `:sessions`, …) whose sources the `Tracker` has all read since its start (`Tracker.view/2`); subscribe before the call it answers |
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`login_start/2`) |
@@ -1361,6 +1362,24 @@ defmodule CodingAgentFramework do
   @spec answered(String.t(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def answered(instance, filter \\ []) do
     with {:ok, prompts} <- part(instance, :prompts_reader), do: Prompts.answered(prompts, filter)
+  end
+
+  @doc """
+  The background commands of `agent`'s session, or of every session, not known to have ended, in
+  the instance the config named `instance` (F-888, `CodingAgentFramework.Backgrounds.running/3`,
+  which says each field), oldest first: each with the subagent that started it and its pid. Each
+  change is cued on `backgrounds` (`subscribe/2`). A command started before the part first ran has
+  no row, so no rows does not mean that none runs. Answers `{:ok, rows}`, `{:refused,
+  :no_instance}`, or `{:unknown, reason}`.
+
+      {:ok, [%{agent: "app-main", task: "b12", command: "mix test", owner: "a3f", pid: 4242}]} =
+        CodingAgentFramework.background_commands("a", "app-main")
+  """
+  @spec background_commands(String.t(), String.t() | nil) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def background_commands(instance, agent \\ nil) do
+    with {:ok, backgrounds} <- part(instance, :backgrounds),
+         do: Backgrounds.running(backgrounds, agent)
   end
 
   @doc """
@@ -1596,6 +1615,7 @@ defmodule CodingAgentFramework do
       hooks_silent: HooksSilent.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
+      backgrounds: Backgrounds.reads(),
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
       ends: Ends.reads(),
@@ -1629,6 +1649,7 @@ defmodule CodingAgentFramework do
       services: Services.writes(),
       prompts: Prompts.writes(),
       refusals: Refusals.writes(),
+      backgrounds: Backgrounds.writes(),
       watch: Watch.writes(),
       tracker: Tracker.writes(),
       logins: Logins.writes(),
@@ -2637,6 +2658,26 @@ defmodule CodingAgentFramework do
            {LoginEvents,
             [intake: pid.(:intake), intake_db: db, logins: pid.(:logins), host: host] ++
               place_every(c)}
+         end},
+        # Who started each background command, and what still runs (F-888). A parked subagent's
+        # commands are told of to its session; none is ended.
+        {:backgrounds,
+         fn pid ->
+           mailbox = pid.(:mailbox)
+
+           {Backgrounds,
+            [
+              intake: pid.(:intake),
+              intake_db: db,
+              db: db,
+              agents: w.agents,
+              host: host,
+              holder: w.holder,
+              programs: w.programs,
+              tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
+              notify: notify,
+              name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
+            ] ++ place_every(c)}
          end},
         {:hosts,
          fn _ -> {Hosts, hosts: c.hosts, dir: Config.path(c, "parts/hosts"), pool: c.pool} end},
