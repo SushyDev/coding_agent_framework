@@ -8212,6 +8212,14 @@ only what the framework declared a wait, stored first as a held one. Breaks: `Le
 `GuessFromText`, `WaitsHold`, `EndBeforeStore` and `PidAlone`. The shape of both parts is in
 `docs/build-notes/F-888.md`.
 
+`BackgroundStop.tla` (F-888; no code yet) models that stop down to the processes, since a command can
+run its work in several groups and sessions. Each round reads the command's processes, stores the new
+ones by pid and start time, and signals them: TERM first, then KILL for a bounded number of rounds. It
+checks that `stopped` is true of all that a read could see, that only the command's own processes are
+signaled, that each is stored first, that a run is said to be canceled only when it is, and that every
+stop has its answer. Breaks: `FirstGroup`, `ReadOnce`, `SaidEarly`, `StoredLate`, `PidAlone`,
+`NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `NoBound` and `SaidCanceled`.
+
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
 wake through a keyed Mailbox. Durable: the rows, their `woke` mark and the Mailbox's keys;
