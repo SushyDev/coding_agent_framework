@@ -406,6 +406,31 @@ defmodule CodingAgentFramework.HomeMoveTest do
     end
   end
 
+  test "a whole move and its chown keep the times of a file, a folder and a file made private",
+       c do
+    dir = Path.join(c.old, "dated")
+    File.mkdir_p!(dir)
+    file = Path.join(dir, "f")
+    open = Path.join(dir, "open")
+    File.write!(file, "x")
+    File.write!(open, "y")
+    File.chmod!(open, 0o666)
+    File.touch!(file, 1_000_000_000)
+    File.touch!(open, 1_050_000_000)
+    File.touch!(dir, 1_100_000_000)
+
+    {:ok, _} = HomeMove.run(c.move)
+    # The run's chown step, which this user may run on its own files: `chown: false` skips it.
+    {uid, gid} = ids()
+    {:ok, _} = Files.own(c.new, uid, gid, chown: program!(:chown))
+
+    at = fn name -> File.stat!(Path.join(c.new, name), time: :posix).mtime end
+    assert at.("dated/f") == 1_000_000_000
+    assert at.("dated/open") == 1_050_000_000
+    assert at.("dated") == 1_100_000_000
+    assert Bitwise.band(File.stat!(Path.join(c.new, "dated/open")).mode, 0o777) == 0o640
+  end
+
   test "one cp clones a directory's files, names with a newline or a leading dash included", c do
     odd = Path.join(c.old, "odd")
     File.mkdir_p!(odd)

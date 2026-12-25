@@ -527,8 +527,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
     strays =
       for root <- roots, reduce: [] do
         acc ->
-          walk(root, acc, fn path, _stat, acc ->
-            if String.ends_with?(path, @tmp), do: [path | acc], else: acc
+          named_walk("the sweep walk", fn ->
+            walk(root, acc, fn path, _stat, acc ->
+              if String.ends_with?(path, @tmp), do: [path | acc], else: acc
+            end)
           end)
       end
 
@@ -1197,8 +1199,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp first_file(_path, _stat, _device), do: nil
 
   # A copy keeps each file's and directory's modification time, as a rename does (F-896): git
-  # and rsync take a file whose size and time changed as one to read again. `cp` keeps the
-  # nanoseconds, Erlang's file API the seconds. A link keeps none: setting it would follow it.
+  # and rsync take a file whose size and time changed as one to read again. Erlang's file API
+  # keeps the seconds. A link keeps none: setting it would follow it. The time is set after the
+  # mode, because Erlang's chmod sets it to now, also after a `cp` that kept it.
   defp kept_as(target, stat) do
     File.chmod!(target, stat.mode &&& 0o777)
     File.touch!(target, stat.mtime)
@@ -1309,7 +1312,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
     case System.cmd(cp, args, stderr_to_stdout: true) do
       {_, 0} ->
         for {path, stat} <- batch,
-            do: File.chmod!(Path.join(target, Path.basename(path)), stat.mode &&& 0o777)
+            do: kept_as(Path.join(target, Path.basename(path)), stat)
 
         :ok
 
@@ -1417,9 +1420,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
               {n, links, [{:changed, path} | skipped]}
 
             true ->
-              File.chown!(path, uid)
-              File.chgrp!(path, gid)
-              File.chmod!(path, role_mode(stat, group_read))
+              # One write, with the entry's own times: Erlang's chown, chgrp and chmod each set
+              # the modification time to now (F-896). The seconds are kept, not the nanoseconds.
+              mode = role_mode(stat, group_read)
+              File.write_stat!(path, %{stat | uid: uid, gid: gid, mode: mode})
               {n + 1, links, skipped}
           end
         end,

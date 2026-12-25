@@ -296,13 +296,14 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
     locked = Path.join(c.old, "w/_build")
     File.chmod!(locked, 0o000)
 
+    # The rewrite sweeps its strays first, in a walk of its own, and stops there.
     try do
       error =
         assert_raise File.Error, fn ->
           Files.rewrite([c.old], c.mapping, [], &nowhere/1, binaries: true)
         end
 
-      assert Exception.message(error) =~ "the rewrite walk, binaries read in it"
+      assert Exception.message(error) =~ "the sweep walk"
       assert Exception.message(error) =~ locked
 
       error =
