@@ -11,13 +11,15 @@ defmodule CodingAgentFramework.Waits do
       `{:unknown, reason}`. A key is a text that names one thing for good, such as a pid with its
       start time.
     * `read:`, a function of all open keys of the kind, `%{key => mark}`. It answers
-      `%{key => says}`, where `says` is `:open`, `{:open, mark}`, `{:ended, text}`, `:gone` (its
-      record is no longer there) or `{:unknown, reason}`. A `mark` is a text kept for the next
-      read of that key, nil before the first.
+      `%{key => says}`, where `says` is `:open`, `{:open, mark}`, `{:open, mark, said}`,
+      `{:ended, text}`, `:gone` (its record is no longer there) or `{:unknown, reason}`. A `mark`
+      is a text kept for the next read of that key, nil before the first. `said` is a text that
+      `list/3` shows as what the read said, and that an end by `until` repeats.
     * `needs:`, the names an `on` of this kind must also carry (none by default).
     * `cues:`, the topics after whose cues the kind is read at once (none by default).
 
-  `CodingAgentFramework.Waits.Kinds` makes the framework's own: `run`, `job` and `pid`.
+  `CodingAgentFramework.Waits.Kinds` makes the framework's own: `run`, `job`, `pid` and
+  `line`.
   `CodingAgentFramework.Waits.Kind` is what an embedding app's module implements for one more.
 
   **Reads.** Each kind has one read at a time, in a process of its own with a bound of
@@ -85,7 +87,7 @@ defmodule CodingAgentFramework.Waits do
   | `{:refused, {:bad, field}}` | `:on`, `:timeout` or `:note` is out of shape |
   | `{:refused, {:too_many, cap}}` | The agent has `cap` open waits |
   | `{:refused, reason}` | The kind's own, such as no such run |
-  | `{:unknown, reason}` | No answer. Ask again: it never makes a second wait |
+  | `{:unknown, reason}` | No answer. Ask again: it makes no second wait for the same key |
 
   An agent has one open wait for a thing. Asked again, it answers the first one's `id` and
   `until`, and takes no new `timeout:` or `note:`.
@@ -483,14 +485,20 @@ defmodule CodingAgentFramework.Waits do
         finish(s, row, "unknown", "has no known end: its record is gone.")
 
       open when open == :open or (is_tuple(open) and elem(open, 0) == :open) ->
+        {mark, said} =
+          case open do
+            {:open, mark, said} when is_binary(said) -> {mark, said}
+            {:open, mark} -> {mark, "open"}
+            _ -> {nil, "open"}
+          end
+
         if row.late do
           text = "is still open, and its time has passed. Nothing was stopped."
-          finish(s, row, "expired", text)
+          more = if said == "open", do: "", else: " Its last read said: #{said}."
+          finish(s, row, "expired", text <> more)
         else
-          with {:open, mark} when is_binary(mark) and mark != row.mark <- open,
-               do: Table.mark(s.db, row.id, mark)
-
-          looked(s, row, "open")
+          if is_binary(mark) and mark != row.mark, do: Table.mark(s.db, row.id, mark)
+          looked(s, row, said)
         end
 
       other ->

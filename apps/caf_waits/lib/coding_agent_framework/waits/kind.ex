@@ -51,7 +51,12 @@ defmodule CodingAgentFramework.Waits.Kind do
 
   @typedoc "What a read says of one key. `Waits` has the meaning of each."
   @type says ::
-          :open | {:open, String.t()} | {:ended, String.t()} | :gone | {:unknown, term}
+          :open
+          | {:open, mark :: String.t() | nil}
+          | {:open, mark :: String.t() | nil, said :: String.t()}
+          | {:ended, String.t()}
+          | :gone
+          | {:unknown, term}
 
   @doc """
   The values an ask's `on` must carry beside the kind's own, by name; `[]` for none. Read when the

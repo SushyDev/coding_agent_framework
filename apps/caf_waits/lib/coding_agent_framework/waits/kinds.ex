@@ -1,33 +1,38 @@
 defmodule CodingAgentFramework.Waits.Kinds do
   @moduledoc """
-  The framework's own kinds of wait, for `Waits`' `kinds:` (F-888). Pure: each kind reads through
-  a function it is given, so this app uses no part that keeps runs, jobs or processes.
+  The framework's own kinds of wait, for `Waits`' `kinds:` (F-888). Each kind but `line` reads
+  through a function it is given, so this app uses no part that keeps runs, jobs or processes.
 
   | `on` | Ends when | Refused at the ask |
   |---|---|---|
   | `%{"run" => id}` | The run's row holds an end | `{:no_run, id}`. A run on this host has no row |
   | `%{"job" => id}` | The job's row holds a reason | `{:no_job, id}` |
   | `%{"pid" => n}` | No process has that pid with the start time read at the ask | `{:no_process, n}` |
+  | `%{"line" => pattern, "file" => path, "from" => "start" \| "now"}` | A whole line of the file matches (`Waits.Lines`) | `{:bad_pattern, pattern}`, or `{reason, path}` of a file that cannot be read |
 
   A wait on a pid signals nothing, so it may be any process of the host. Its exit code is not
   known: only its parent can read that.
   """
 
-  @cues %{"run" => ["runs"], "job" => ["jobs"], "pid" => []}
+  alias CodingAgentFramework.Waits.Lines
+
+  @cues %{"run" => ["runs"], "job" => ["jobs"], "pid" => [], "line" => []}
 
   @type fetch :: (String.t() -> {:ok, map} | {:refused, term} | {:unknown, term})
   @type proc :: {pos_integer, String.t()}
 
   @doc """
   The kinds, by name. `readers` has `run:` (`Runs.Follow.row/2` of an id), `job:` (`Jobs.read/2`
-  of an id), `started:` (`Holder.Process.started/3` of a pid) and `running:`
-  (`Holder.Process.running/3` of a list of `{pid, start}`, so many waits cost one `ps`).
+  of an id), `started:` (`Holder.Process.started/3` of a pid), `running:`
+  (`Holder.Process.running/3` of a list of `{pid, start}`, so many waits cost one `ps`) and
+  `lines:`, the ms one file may take in a read of `line`.
 
       iex> kinds = CodingAgentFramework.Waits.Kinds.new(%{
       ...>   run: fn "run-7" -> {:ok, %{state: "ended", line: "ended exit 0"}} end,
       ...>   job: fn id -> {:refused, {:no_job, id}} end,
       ...>   started: fn 42 -> {:ok, "Sat Nov 14 09:00:00 2026"} end,
-      ...>   running: fn procs -> Map.new(procs, &{&1, :live}) end})
+      ...>   running: fn procs -> Map.new(procs, &{&1, :live}) end,
+      ...>   lines: 4_000})
       iex> kinds["run"].take.(%{"run" => "run-7"})
       {:ended, "Its end: ended exit 0."}
       iex> kinds["job"].take.(%{"job" => "job-1"})
@@ -41,10 +46,12 @@ defmodule CodingAgentFramework.Waits.Kinds do
           run: fetch,
           job: fetch,
           started: (pos_integer -> {:ok, String.t()} | :gone | :unknown),
-          running: ([proc] -> %{proc => :live | :replaced | :gone | :unknown})
+          running: ([proc] -> %{proc => :live | :replaced | :gone | :unknown}),
+          lines: pos_integer
         }) :: map
-  def new(%{run: run, job: job, started: started, running: running}) do
+  def new(%{run: run, job: job, started: started, running: running, lines: lines}) do
     %{
+      "line" => Lines.kind(lines),
       "run" => row("run", :no_run, run, &run/1),
       "job" => row("job", :no_job, job, &job/1),
       "pid" => %{
@@ -68,7 +75,7 @@ defmodule CodingAgentFramework.Waits.Kinds do
   The names of the framework's kinds, which no kind of an app may take.
 
       iex> CodingAgentFramework.Waits.Kinds.names()
-      ["job", "pid", "run"]
+      ["job", "line", "pid", "run"]
   """
   @spec names() :: [String.t()]
   def names, do: @cues |> Map.keys() |> Enum.sort()

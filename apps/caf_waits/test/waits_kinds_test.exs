@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.WaitsKindsTest do
 
   defp kinds(readers) do
     none = fn _ -> {:unknown, :not_played} end
-    Kinds.new(Map.merge(%{run: none, job: none, started: none, running: none}, readers))
+    none = %{run: none, job: none, started: none, running: none, lines: 1_000}
+    Kinds.new(Map.merge(none, readers))
   end
 
   test "a run is open while queued or sent, and each end says its line" do

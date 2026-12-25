@@ -3712,7 +3712,8 @@ defmodule CodingAgentFramework do
           run: &Runs.Follow.row(follow, &1),
           job: &Jobs.read(jobs, &1),
           started: &Holder.Process.started(host, &1, opts),
-          running: &Holder.Process.running(host, &1, [proc: "/proc"] ++ opts)
+          running: &Holder.Process.running(host, &1, [proc: "/proc"] ++ opts),
+          lines: 4_000
         })
 
       {Waits,

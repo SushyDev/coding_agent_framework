@@ -883,7 +883,8 @@ defmodule CodingAgentFramework.MCP do
         "Waits for something with no process of yours: ask, end your turn, and one message wakes " <>
           "you when it ends. Use it in place of a loop, a sleep or a background command that only " <>
           "waits, since those keep your session from a move. `on` is one of {\"run\": id} (a " <>
-          "caf-run on another host), {\"job\": id}, {\"pid\": n} (any process of this host) or a kind your app declares: an " <>
+          "caf-run on another host), {\"job\": id}, {\"pid\": n} (any process of this host), {\"line\": regex, \"file\": path, \"from\": " <>
+          "\"start\" or \"now\"} (a whole line of a file of this host) or a kind your app declares: an " <>
           "unknown kind is refused with the names of all. " <>
           "Answers held (id, until), or ended when it has ended already, and then no message " <>
           "comes. After `timeout` you are woken too, and nothing is stopped. `note` is your own " <>

@@ -380,6 +380,19 @@ defmodule CodingAgentFramework.WaitsTest do
     assert_receive {:read, %{"a" => "at 40"}, _}
   end
 
+  test "what a read says of an open thing is listed, and repeated when its time passes", ctx do
+    id = held(ctx, "a")
+    thing(ctx, "a", {:open, "m1", "open, with 5 bytes not read yet"})
+    pass(ctx, 1_000)
+    read(ctx)
+    assert [%{last_read: %{said: "open, with 5 bytes not read yet"}}] = read_now(ctx)
+    assert row(ctx, id).mark == "m1"
+    pass(ctx, 2 * @hour)
+    read(ctx)
+    assert %{state: "expired", text: text} = row(ctx, id, :told)
+    assert text =~ "Its last read said: open, with 5 bytes not read yet."
+  end
+
   test "a cue names the rows that changed", ctx do
     id = held(ctx, "a")
     assert_receive {:cue, %{topic: "waits", ids: [^id]}}

@@ -323,7 +323,7 @@ defmodule CodingAgentFramework.Config do
     :merge_check, {:not_merge_check, value}}}`; its options as `usable`'s are;
 
   - `wait_kinds`: what an agent may wait for with `hold_wait` beside the framework's own `run`,
-    `job` and `pid` (F-888), as data by name, `%{"landing" => {module, opts}}`: the module
+    `job`, `pid` and `line` (F-888), as data by name, `%{"landing" => {module, opts}}`: the module
     implements `CodingAgentFramework.Waits.Kind`. None by default. One out of shape is refused
     `{:refused, {:bad, :wait_kinds, {name, why}}}`, `why` being `:name`, `:taken` (a kind of the
     framework's), `{:not_wait_kind, value}`, `{:needs, module, names}` (no list of names, or
