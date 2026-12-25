@@ -17,6 +17,8 @@ defmodule CodingAgentFramework.Link.Wire do
       {:refused, :bad_line}
   """
 
+  alias CodingAgentFramework.Store.Hushed
+
   @version 1
   # A message holds what a person or an agent wrote, never a file. The bound keeps one row from
   # holding up every other on the link.
@@ -84,7 +86,7 @@ defmodule CodingAgentFramework.Link.Wire do
   @spec hide(map) :: map
   def hide(status) do
     Map.new(status, fn
-      {:message, message} -> {:message, tag(message)}
+      {:message, message} -> {:message, Hushed.tag(message)}
       {:state, %{} = state} -> {:state, Map.drop(state, [:rest, :text])}
       {:log, _} -> {:log, []}
       other -> other
@@ -100,21 +102,7 @@ defmodule CodingAgentFramework.Link.Wire do
       ** (ErlangError) Erlang error: RuntimeError
   """
   @spec hushed((-> answer)) :: answer when answer: term
-  def hushed(fun) do
-    fun.()
-  catch
-    class, reason ->
-      places =
-        for {m, f, a, at} <- __STACKTRACE__,
-            do: {m, f, if(is_list(a), do: length(a), else: a), Keyword.take(at, [:file, :line])}
-
-      :erlang.raise(class, tag(reason), places)
-  end
-
-  defp tag(%struct{}), do: struct
-  defp tag(atom) when is_atom(atom), do: atom
-  defp tag(tuple) when is_tuple(tuple) and is_atom(elem(tuple, 0)), do: elem(tuple, 0)
-  defp tag(_), do: :hidden
+  defdelegate hushed(fun), to: Hushed, as: :run
 
   @doc "The message in a line. The refusal holds none of the line, which may be a person's text."
   @spec decode(String.t()) :: {:ok, message} | {:refused, :bad_line}
