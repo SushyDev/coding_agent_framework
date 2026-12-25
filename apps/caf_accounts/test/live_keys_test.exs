@@ -10,33 +10,53 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
   @key "idleCompaction"
 
   test "set-backs older than an hour do not count" do
-    {rows, _} = LiveKeys.decide(%{}, %{}, %{@key => false}, 0)
+    {rows, _} = LiveKeys.decide(%{}, %{}, declared(1, false), 0)
     row = %{LiveKeys.settled(rows, 0)[@key] | set_backs: [1, 2, 3]}
     now = 3_600_002
 
     assert {%{@key => %{state: :writing, set_backs: [3, ^now]}}, %{@key => false}} =
-             LiveKeys.decide(%{@key => row}, %{@key => true}, %{@key => false}, now)
+             LiveKeys.decide(%{@key => row}, %{@key => true}, declared(1, false), now)
+  end
+
+  test "a declaration of another rev starts a contested key anew, and writes no value again" do
+    {rows, held} = LiveKeys.decide(%{}, %{}, declared(1, false), 0)
+    row = LiveKeys.settled(rows, 0)[@key]
+    against = %{@key => true}
+
+    contested = %{row | state: :contested, theirs: {:ok, true}, set_backs: [1, 2, 3]}
+    same = LiveKeys.decide(%{@key => contested}, against, declared(1, false), 5)
+    assert same == {%{@key => contested}, against}
+
+    assert {%{@key => %{state: :writing, rev: 2, theirs: :error, set_backs: [], was: :error}},
+            ^held} = LiveKeys.decide(%{@key => contested}, against, declared(2, false), 5)
+
+    # The file has the value: the row answers the new `rev`, written when it was.
+    written = %{row | theirs: {:ok, true}, set_backs: [1]}
+    {rows, ^held} = LiveKeys.decide(%{@key => written}, held, declared(2, false), 5)
+    assert rows[@key] == %{row | rev: 2}
+    assert LiveKeys.settled(rows, 9)[@key].written_at == 0
   end
 
   # The live keys are booleans; three values show which one is kept.
   test "two changes cut before the file keep the value the file still holds" do
-    {rows, held} = LiveKeys.decide(%{}, %{@key => 0}, %{@key => 1}, 1)
-    {rows, _} = rows |> LiveKeys.settled(2) |> LiveKeys.decide(held, %{@key => 2}, 3)
-    {rows, _} = LiveKeys.decide(rows, held, %{@key => 3}, 4)
+    none = %{rev: 4, keys: %{}}
+    {rows, held} = LiveKeys.decide(%{}, %{@key => 0}, declared(1, 1), 1)
+    {rows, _} = rows |> LiveKeys.settled(2) |> LiveKeys.decide(held, declared(2, 2), 3)
+    {rows, _} = LiveKeys.decide(rows, held, declared(3, 3), 4)
     assert %{state: :writing, value: 3, was: {:ok, 1}, before: {:ok, 0}} = rows[@key]
 
     assert {%{@key => %{state: :removing}} = removing, %{@key => 0}} =
-             LiveKeys.decide(rows, held, %{}, 5)
+             LiveKeys.decide(rows, held, none, 5)
 
     # The removal cut too, and the key declared again: 1 is still ours, never a `before`.
     assert {%{@key => %{state: :writing, before: {:ok, 0}, was: {:ok, 1}}}, %{@key => 4}} =
-             LiveKeys.decide(removing, held, %{@key => 4}, 6)
+             LiveKeys.decide(removing, held, declared(5, 4), 6)
 
     # Any other value is the person's, and so is 1 once the file was seen to hold 3.
-    assert LiveKeys.decide(rows, %{@key => 9}, %{}, 5) == {%{}, %{@key => 9}}
+    assert LiveKeys.decide(rows, %{@key => 9}, none, 5) == {%{}, %{@key => 9}}
     seen = LiveKeys.settled(rows, 5)
     assert seen[@key].was == :error
-    assert LiveKeys.decide(seen, held, %{}, 6) == {%{}, held}
+    assert LiveKeys.decide(seen, held, none, 6) == {%{}, held}
   end
 
   test "a store not made yet has no rows, and a read makes no file" do
@@ -54,11 +74,11 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
 
     # A `before` of any JSON value comes back as it was, a null too, and an absent one apart.
     for held <- [%{}, %{@key => nil}, %{@key => %{"a" => [1.5, "x"]}}] do
-      {rows, _} = LiveKeys.decide(%{}, held, %{@key => false}, 1)
-      assert :ok = LiveKeys.store(at, %{}, rows)
+      {rows, _} = LiveKeys.decide(%{}, held, declared(1, false), 1)
+      assert :ok = LiveKeys.store(at, %{}, rows, wait: 1_000)
       assert LiveKeys.read(at) == {:ok, rows}
       assert rows[@key].before == Map.fetch(held, @key)
-      assert :ok = LiveKeys.store(at, rows, %{})
+      assert :ok = LiveKeys.store(at, rows, %{}, wait: 1_000)
       assert LiveKeys.read(at) == {:ok, %{}}
     end
   end
@@ -66,16 +86,25 @@ defmodule CodingAgentFramework.Accounts.LiveKeysTest do
   test "an import's `before` stays when the framework stores the same row" do
     db = Path.join(TestHost.test_dir(), "import-#{System.unique_integer([:positive])}.db")
     at = %{db: db, host: "ws", account: "work"}
-    {rows, _} = LiveKeys.decide(%{}, %{}, %{@key => false}, 1)
+    {rows, _} = LiveKeys.decide(%{}, %{}, declared(1, false), 1)
     seen = LiveKeys.settled(rows, 2)
-    :ok = LiveKeys.store(at, %{}, seen)
+    :ok = LiveKeys.store(at, %{}, seen, wait: 1_000)
 
     assert :ok = LiveKeys.imported(at, %{@key => true})
-    :ok = LiveKeys.store(at, seen, put_in(seen[@key].state, :writing))
+    :ok = LiveKeys.store(at, seen, put_in(seen[@key].state, :writing), wait: 1_000)
     assert {:ok, %{@key => %{state: :writing, before: {:ok, true}}}} = LiveKeys.read(at)
 
     # Rows are one host's and one account's.
     assert LiveKeys.read(%{at | host: "other"}) == {:ok, %{}}
     assert LiveKeys.read(%{at | account: "spare"}) == {:ok, %{}}
+
+    # Another writer holds the file: the caller's own bound ends the wait.
+    {:ok, other} = Store.open(db, "")
+    Store.query(other, "BEGIN IMMEDIATE", [])
+    assert LiveKeys.store(at, %{}, seen, wait: 1) == {:refused, {:sqlite, :busy}}
+    Store.query(other, "ROLLBACK", [])
+    Store.let_go(other)
   end
+
+  defp declared(rev, value), do: %{rev: rev, keys: %{@key => value}}
 end

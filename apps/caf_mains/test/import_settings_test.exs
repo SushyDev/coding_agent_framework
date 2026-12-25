@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.ImportSettingsTest do
     Table.put(tables, "ws", "app", path: Path.join(home, "checkouts/app"))
     {:ok, accounts} = Accounts.new(home, ["work"])
     {:ok, dir} = Accounts.config_dir(accounts, "work")
-    data = %{settings: %{@key => false}, live: %{db: db, host: "ws"}}
+    data = %{settings: %{@key => false}, live: %{db: db, host: "ws", rev: 1}}
 
     run = %{
       home: home,

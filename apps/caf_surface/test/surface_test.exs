@@ -245,6 +245,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert %{"autoContinueAtUsageLimit" => true, "remoteControlAtStartup" => false} = launched
     assert %{"hooks" => %{"Stop" => _}, "includeGitInstructions" => false} = launched
 
+    # F-895: the start declared its config. An act the config never has comes meanwhile.
+    at = %{db: Path.join(ctx.home, "caf.db"), host: "ws"}
+    {:ok, 2} = Accounts.Declared.act(at, %{"theme" => "dark"}, "operator", 1)
+
     # A start with a config of its own: the account's files carry its value, and the defaults it
     # does not name.
     :ok = stop_supervised({CodingAgentFramework, ctx.i})
@@ -267,6 +271,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
 
     assert Map.take(JSON.decode!(File.read!(user)), Map.keys(live)) == live
+    assert {:ok, %{replaced: :not_stored, by: "operator"}} = Accounts.Declared.get(at, 2)
+    assert {:ok, %{rev: 3, settings: declared}} = Accounts.Declared.newest(at)
+    assert declared["autoCompactWindow"] == 450_000
+    refute Map.has_key?(declared, "theme")
   end
 
   # F-446: a kind's settings reach that kind's account file alone; a delegate's launch reads
