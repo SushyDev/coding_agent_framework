@@ -6991,7 +6991,8 @@ verb `records(act:, …)`:
 | `search` | keys and titles whose title or body match |
 | `mark` | the caller's newest open request as filed: to a feature (`key`), or `none` with a reason (F-430b) |
 
-The app reads the same functions through `Records`, and alone deletes and imports.
+The app reads the same functions through `Records`, and alone deletes and imports; a delete is
+the operator's, and any other caller is refused `:operator_only` (F-883).
 
 **Token-light answers.** An agent's context is the scarce thing, so the verb answers no more
 than the call needs: a record as `[[KEY]] title (status)`; a list and a search as such lines, at
