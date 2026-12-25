@@ -8,10 +8,16 @@
 (* command's processes: those that descend from one it knows, and those in *)
 (* a group or a session it knows, whose parent may have ended. What it     *)
 (* finds is on the row, by pid and start time, before any signal, so a     *)
-(* restart goes on from it. The first round sends TERM to all, and the     *)
-(* rounds after the grace send KILL. Only a read that finds nothing says   *)
+(* restart goes on from it. The numbers of a found member's group and      *)
+(* session are followed in the same read, as a live member proves them;    *)
+(* they are never kept for a later one. Linux gives both numbers, macOS    *)
+(* the group's alone (`Sessions`).                                         *)
+(*                                                                         *)
+(* The first round sends TERM to all, and the rounds after the grace send  *)
+(* KILL. Only a read that finds nothing says   *)
 (* "stopped". After MaxRounds rounds of KILL the answer is "unknown" and   *)
-(* names what is left.                                                     *)
+(* names what is left, and the stop may be asked again: it keeps what is   *)
+(* stored and begins with TERM.                                            *)
 (*                                                                         *)
 (* A group is signaled by its number only while its leader has its pid and *)
 (* start time. With its leader gone, each member is signaled by its own.   *)
@@ -38,8 +44,11 @@ CONSTANTS
     Procs,       \* the processes that may be, Root among them
     Root,        \* the command's own process: it leads its group and session
     Clients,     \* which of them may be a `caf-run` client, or "none"
+    Ways,        \* how one may start: see Start
     Stuck,       \* TRUE: a process may outlive KILL
+    Sessions,    \* whether the host gives a process's session
     MaxRounds,   \* the rounds of KILL
+    MaxAsks,     \* how often the stop is asked
     MaxCrashes,  \* the framework's restarts
     Break        \* "none", or the guard removed (see Breaks)
 
@@ -54,6 +63,8 @@ Breaks == {
     "NoGuard",       \* the descent goes on into what is not the command's
     "WholeGroup",    \* a group is signaled with what is not the command's in it
     "DescentOnly",   \* a process whose parent ended is not looked for
+    "LeadersOnly",   \* a found member's own group is not followed
+    "LeftUnstored",  \* what an "unknown" names is not stored
     "NoBound",       \* the rounds of KILL have no end
     "SaidCanceled"   \* a run whose client was signaled is said to be canceled
 }
@@ -77,6 +88,7 @@ VARIABLES
     round,    \* the rounds of KILL sent
     said,     \* of the run: "none", "not_known" or "canceled"
     left,     \* what an "unknown" names
+    asks,
     \* this life of the framework
     tree,     \* "up" or "down"
     pc,       \* "none", "read", "signal" or "wait"
@@ -89,7 +101,7 @@ VARIABLES
 
 host == <<st, up, grp, ses, other, reused, client>>
 theRun == <<trapped, run>>
-theRow == <<stop, stored, round, said, left>>
+theRow == <<stop, stored, round, said, left, asks>>
 life == <<tree, crashes>>
 ghosts == <<seen, sig, hit>>
 vars == <<host, theRun, theRow, life, pc, todo, ghosts>>
@@ -107,6 +119,7 @@ Init ==
     /\ client \in Clients
     /\ trapped = FALSE /\ run = "on"
     /\ stop = "none" /\ stored = {} /\ round = 0 /\ said = "none" /\ left = {}
+    /\ asks = 0
     /\ tree = "up" /\ pc = "none" /\ todo = {} /\ crashes = 0
     /\ seen = {} /\ sig = {} /\ hit = FALSE
 
@@ -117,11 +130,12 @@ Init ==
 \* in a session of its own (`setsid`). One that is not the command's, such as an
 \* agent's process, leads its own session, and what it starts is not either; or it
 \* is "beside" the command, in its group, as a server held in the foreground is.
+\* A shell puts the later commands of a pipeline in the first one's group (`joined`).
 Start(p, q) ==
     /\ st[p] = "none" /\ q \in Live
     /\ st' = [st EXCEPT ![p] = "run"]
     /\ up' = [up EXCEPT ![p] = q]
-    /\ \E way \in {"same", "group", "session", "other", "beside"} :
+    /\ \E way \in Ways :
          /\ way \in {"other", "beside"} => p # client
          /\ q \in other => ses[q] = q /\ way \in {"same", "other"}
          /\ grp' = [grp EXCEPT ![p] = IF way \in {"same", "beside"} THEN grp[q] ELSE p]
@@ -130,6 +144,15 @@ Start(p, q) ==
          /\ other' = IF way \in {"other", "beside"} \/ q \in other
                        THEN other \cup {p} ELSE other
     /\ UNCHANGED <<reused, client, theRun, theRow, life, pc, todo, ghosts>>
+
+Joined(p, q, r) ==
+    /\ st[p] = "none" /\ {q, r} \subseteq Live \ other
+    /\ ses[r] = ses[q] /\ grp[r] # grp[q]
+    /\ st' = [st EXCEPT ![p] = "run"]
+    /\ up' = [up EXCEPT ![p] = q]
+    /\ grp' = [grp EXCEPT ![p] = grp[r]]
+    /\ ses' = [ses EXCEPT ![p] = ses[q]]
+    /\ UNCHANGED <<other, reused, client, theRun, theRow, life, pc, todo, ghosts>>
 
 \* A process ends by itself, at any time or never.
 Ends(p) ==
@@ -157,20 +180,23 @@ TrapAsks ==
 
 \* One step out from the processes `f`: their children, and who is in a group or
 \* a session whose number is known. A number in use is never given again, so it
-\* still means the same group.
-Step(f, guard, orphans) ==
+\* still means the same group. Break "none", or what this read leaves out.
+Step(f, break) ==
     LET known == f \cup stored \cup {Root}
+        wide == break # "LeadersOnly"
+        groups == known \cup (IF wide THEN {grp[q] : q \in f} ELSE {})
+        sessions == known \cup (IF wide THEN {ses[q] : q \in f} ELSE {})
         near(p) ==
             \/ p \in known \/ up[p] \in f
-            \/ orphans /\ (grp[p] \in known \/ ses[p] \in known)
-    IN  f \cup {p \in Live : near(p) /\ (guard => p \notin other)}
+            \/ /\ break # "DescentOnly"
+               /\ grp[p] \in groups \/ (Sessions /\ ses[p] \in sessions)
+    IN  f \cup {p \in Live : near(p) /\ (break = "NoGuard" \/ p \notin other)}
 
-RECURSIVE Closure(_, _, _, _)
-Closure(f, guard, orphans, n) ==
-    IF n = 0 THEN f ELSE Closure(Step(f, guard, orphans), guard, orphans, n - 1)
+RECURSIVE Closure(_, _, _)
+Closure(f, break, n) == IF n = 0 THEN f ELSE Closure(Step(f, break), break, n - 1)
 
-\* What a read of the whole tree sees now.
-Whole == Closure({}, TRUE, TRUE, Cardinality(Procs))
+\* What a read of the whole tree sees now, whatever the break.
+Whole == Closure({}, "none", Cardinality(Procs))
 
 \* What this framework's read finds. A number whose leader has another start time
 \* is another program's group by now: it is left out.
@@ -179,8 +205,7 @@ Found ==
       [] Break = "ReadOnce" /\ stop # "asked" ->
            {p \in Live : p \in stored \/ grp[p] \in stored}
       [] Break = "NumberAlone" -> Whole \cup (reused \cap (stored \cup {Root}))
-      [] OTHER ->
-           Closure({}, Break # "NoGuard", Break # "DescentOnly", Cardinality(Procs))
+      [] OTHER -> Closure({}, Break, Cardinality(Procs))
 
 Mixed(g) == Break # "WholeGroup" /\ \E p \in Live \cap other : grp[p] = g
 
@@ -192,9 +217,10 @@ Targets(f) == {IF grp[p] \in Live /\ ~Mixed(grp[p]) THEN grp[p] ELSE p : p \in f
 (* The framework *)
 
 Ask ==
-    /\ tree = "up" /\ stop = "none"
-    /\ stop' = "asked" /\ pc' = "read"
-    /\ UNCHANGED <<host, theRun, stored, round, said, left, life, todo, ghosts>>
+    /\ tree = "up" /\ stop \in {"none", "unknown"} /\ asks < MaxAsks
+    /\ stop' = "asked" /\ asks' = asks + 1
+    /\ round' = 0 /\ left' = {} /\ pc' = "read"
+    /\ UNCHANGED <<host, theRun, stored, said, life, todo, ghosts>>
 
 \* What it says of the run: only what the run's own record says.
 RunSaid ==
@@ -203,7 +229,7 @@ RunSaid ==
     ELSE "not_known"
 
 \* A read that finds nothing is the answer: "gone" when no read found anything.
-\* Else what it found is stored first.
+\* Else what it found is stored first; also by the last one, for a stop asked again.
 Read ==
     /\ tree = "up" /\ pc = "read"
     /\ seen' = seen \cup Whole
@@ -216,16 +242,17 @@ Read ==
               /\ UNCHANGED <<stored, left, todo>>
            \/ /\ f # {} /\ over
               /\ stop' = "unknown" /\ left' = f
+              /\ stored' = IF Break = "LeftUnstored" THEN stored ELSE stored \cup Targets(f)
               /\ said' = RunSaid
               /\ pc' = "none"
-              /\ UNCHANGED <<stored, todo>>
+              /\ UNCHANGED todo
            \/ /\ f # {} /\ ~over
               /\ todo' = Targets(f)
               /\ stored' = IF Break = "StoredLate" THEN stored ELSE stored \cup Targets(f)
               /\ said' = IF client \in f THEN "not_known" ELSE said
               /\ pc' = "signal"
               /\ UNCHANGED <<stop, left>>
-    /\ UNCHANGED <<host, theRun, round, life, sig, hit>>
+    /\ UNCHANGED <<host, theRun, round, asks, life, sig, hit>>
 
 \* The processes one signal to `t` reaches. A gone one gets none. The group is
 \* looked at again as the signal goes.
@@ -261,7 +288,7 @@ Sent ==
                    THEN /\ stop' = "stopped" /\ said' = RunSaid
                         /\ seen' = seen \cup Whole /\ pc' = "none"
                    ELSE stop' = "killed" /\ pc' = "wait" /\ UNCHANGED <<said, seen>>
-    /\ UNCHANGED <<host, theRun, left, life, todo, sig, hit>>
+    /\ UNCHANGED <<host, theRun, left, asks, life, todo, sig, hit>>
 
 Grace ==
     /\ tree = "up" /\ pc = "wait"
@@ -283,7 +310,7 @@ Recover ==
     /\ UNCHANGED <<host, theRun, theRow, crashes, todo, ghosts>>
 
 Next ==
-    \/ \E p, q \in Procs : Start(p, q)
+    \/ \E p, q \in Procs : Start(p, q) \/ \E r \in Procs : Joined(p, q, r)
     \/ \E p \in Procs : Ends(p) \/ Reuse(p) \/ Signal(p)
     \/ TrapAsks \/ Ask \/ Read \/ Sent \/ Grace \/ Crash \/ Recover
 
@@ -293,6 +320,10 @@ Fairness ==
     /\ WF_vars(\E p \in Procs : Signal(p))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* A constraint for the break with four processes: no pid is used again, and none
+\* starts once the first read is over.
+Small == reused = {} /\ (stop = "asked" /\ pc # "read" => \A p \in Procs : st[p] # "none")
 
 -----------------------------------------------------------------------------
 (* What must hold *)
@@ -307,7 +338,7 @@ TypeOK ==
     /\ stored \subseteq Procs /\ todo \subseteq Procs /\ left \subseteq Procs
     /\ round \in 0..MaxRounds /\ said \in {"none", "not_known", "canceled"}
     /\ tree \in {"up", "down"} /\ pc \in {"none", "read", "signal", "wait"}
-    /\ crashes \in 0..MaxCrashes
+    /\ crashes \in 0..MaxCrashes /\ asks \in 0..MaxAsks
     /\ seen \subseteq Procs /\ sig \subseteq Procs /\ hit \in BOOLEAN
 
 \* "stopped" and "gone" are said, and stay true, of all that a read could see.

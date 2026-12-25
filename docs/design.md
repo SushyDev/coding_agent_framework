@@ -8218,7 +8218,8 @@ ones by pid and start time, and signals them: TERM first, then KILL for a bounde
 checks that `stopped` is true of all that a read could see, that only the command's own processes are
 signaled, that each is stored first, that a run is said to be canceled only when it is, and that every
 stop has its answer. Breaks: `FirstGroup`, `ReadOnce`, `SaidEarly`, `StoredLate`, `PidAlone`,
-`NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `NoBound` and `SaidCanceled`.
+`NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `LeadersOnly`, `LeftUnstored`, `NoBound` and
+`SaidCanceled`.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
