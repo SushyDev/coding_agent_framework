@@ -24,11 +24,11 @@ defmodule CodingAgentFramework.Cli.SharedLoginTest do
 
     assert SharedLogin.run(spare, Path.join(home, "work"), claude) == %{
              both: {:answered, :answered},
-             first_renewed: :answered,
+             first_renewed: {:answered, :renewed},
              new_renewal_token: true,
              second_on_old_token: :answered,
-             second_renewed: :answered,
-             first_after: :answered
+             second_renewed: {:answered, :renewed},
+             first_after: {:answered, :renewed}
            }
 
     refute File.exists?(Path.join(spare, ".credentials.json"))
@@ -36,11 +36,15 @@ defmodule CodingAgentFramework.Cli.SharedLoginTest do
     assert renewals == 3
   end
 
-  test "a refused renewal reads as logged out" do
+  # 2.1.322 answers the turn of a refused renewal, on the token it still holds; 2.1.354 does not.
+  # On both the file is blank after it, and the next turn is logged out.
+  test "a refused renewal leaves a blank login, whatever its own turn answers" do
     {home, claude, _api} = home!({400, %{error: "invalid_grant"}})
     found = SharedLogin.run(spare!(home), Path.join(home, "work"), claude)
-    assert %{both: {:answered, :answered}, first_renewed: :logged_out} = found
-    assert %{second_on_old_token: :answered, second_renewed: :logged_out} = found
+    assert %{both: {:answered, :answered}, second_on_old_token: :answered} = found
+    assert %{first_renewed: {first, :blank}, second_renewed: {second, :blank}} = found
+    assert first in [:answered, :logged_out] and second == first
+    assert %{new_renewal_token: false, first_after: {:logged_out, :blank}} = found
   end
 
   test "a folder that is not marked spare, or was used, is refused" do
