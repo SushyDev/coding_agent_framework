@@ -1,6 +1,6 @@
 # Which settings written into the account's `settings.json` reach a session already running
 # (F-895), on the Claude Code `CAF_CLAUDE` names. It records; it asserts only that each session
-# ran. Tagged `cli: :record`, so `mix test.cli` leaves it out. Run the short tests, then the
+# ran, and that each control compacted. Tagged `cli: :record`, so `mix test.cli` leaves it out. Run the short tests, then the
 # pair that takes about an hour, once per release:
 #
 #     CAF_CLI_RECORDS=<dir> mix test --only live_settings:short apps/caf_real/test/cli_live_settings_test.exs
@@ -18,6 +18,7 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
 
   def script do
     %{
+      "small" => [{:text, "Small answer."}],
       "big" => [{:text, "Big answer.", @context}],
       "next" => [{:text, "Next answer.", @context}]
     }
@@ -35,7 +36,8 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
     ctx
   end
 
-  # One main with a large context, its first turn ended.
+  # One main with a large context, its second turn ended: Claude Code compacts no conversation of
+  # one round, whatever its size.
   def main!(ctx) do
     mains = Run.parts(ctx.run).mains
 
@@ -51,8 +53,11 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
       120_000
     )
 
-    op(ctx, :start_main, [ctx.project, ctx.main, "go big", "sonnet"])
+    op(ctx, :start_main, [ctx.project, ctx.main, "go small", "sonnet"])
     answer_trust(ctx, ctx.main)
+    shown!(ctx, "Small answer.")
+    await_state!(ctx, ctx.main, "idle", 120_000)
+    type!(ctx, ctx.main, "go big")
     shown!(ctx, "Big answer.")
     await_state!(ctx, ctx.main, "idle", 120_000)
   end
@@ -92,13 +97,23 @@ defmodule CodingAgentFramework.Cli.LiveSettings do
   def compactions(ctx),
     do: Enum.count(ScriptedApi.requests(ctx.api), &(&1.scenario == "compact"))
 
-  # Waits up to `ms` for a compaction request: how many came, and whether the wait ran out.
+  # Waits up to `ms` for a compaction request: how many came, and whether the wait ran out. It says
+  # every five minutes that it still waits, as a runner may take a silent run for a stuck one.
   def await_compaction(ctx, ms) do
     check = fn ->
       if (n = compactions(ctx)) > 0, do: {:ok, n}, else: {:not_yet, n}
     end
 
-    TestHost.await_or_timeout(check, ms)
+    part = min(ms, 5 * 60_000)
+
+    case TestHost.await_or_timeout(check, part) do
+      {:timeout, _} when ms > part ->
+        IO.puts("no compaction yet, for at most #{div(ms - part, 60_000)} more minutes")
+        await_compaction(ctx, ms - part)
+
+      result ->
+        result
+    end
   end
 
   # Waits for `text` on the screen. Auto mode's check cannot reach the scripted server, so the
@@ -231,7 +246,10 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
       type!(ctx, ctx.main, "go next")
       result = await_compaction(ctx, 60_000)
       note(ctx, "window", posts, "before: #{before}\nafter the prompt: #{inspect(result)}\n")
-      record_screen!(ctx, ctx.main, "window", "after the next prompt")
+      record_screen!(ctx, ctx.main, "window-screen", "after the next prompt")
+
+      # The control's window is in force from the start: without its compaction this proves nothing.
+      if unquote(first) == :window, do: assert({:ok, _} = result)
     end
   end
 
@@ -254,7 +272,7 @@ defmodule CodingAgentFramework.Cli.LiveSettingsTest do
       result = await_compaction(ctx, 60_000)
       text = "before: #{before}\nafter the prompt: #{inspect(result)}\nsettings.json: #{file}\n"
       note(ctx, "window-model", posts, text)
-      record_screen!(ctx, ctx.main, "window-model", "after the next prompt")
+      record_screen!(ctx, ctx.main, "window-model-screen", "after the next prompt")
     end
   end
 
@@ -336,7 +354,9 @@ for {module, change} <- [{IdleControlTest, nil}, {IdleTurnedOffTest, false}] do
 
       result = await_compaction(ctx, 62 * 60_000)
       record(ctx, "idle", "posts: #{inspect(posts)}\ncompaction: #{inspect(result)}\n")
-      record_screen!(ctx, ctx.main, "idle", "after the idle hour")
+      record_screen!(ctx, ctx.main, "idle-screen", "after the idle hour")
+      # Without the control's compaction the other session's quiet hour proves nothing.
+      if @change == nil, do: assert({:ok, _} = result)
     end
   end
 end
