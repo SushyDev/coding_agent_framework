@@ -3401,7 +3401,19 @@ defmodule CodingAgentFramework.DelegatesTest do
     first = quiet_seen(ctx, id)
     tick(ctx, 300_000)
 
-    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    m = ended_unsettled(ctx, id, name)
+    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    assert cue(ctx, current(ctx)).quiet[id] == nil
+    mailbox_cued(ctx)
+    assert %{since: since} = :sys.get_state(current(ctx)).quiet[id]
+    assert since > first
+  end
+
+  # A message whose turn `Stream` read as ended while `Mailbox` still had it `sending`, and
+  # `Delegates` settled in between. `Mailbox` also settles by itself, once the message is handed
+  # on: on a loaded host that may come as late as the turn's end, and then another is sent.
+  defp ended_unsettled(ctx, id, name, tries \\ 5) do
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more: #{tries}.")
     %{session_id: sid} = session_row(ctx, name)
 
     {:ok, _} =
@@ -3419,15 +3431,17 @@ defmodule CodingAgentFramework.DelegatesTest do
       )
 
     # Delegates alone is cued, twice: the second finds nothing moved.
-    assert %{status: "sending"} = Mailbox.Table.get(ctx.mtable, m)
     for _ <- 1..2, do: Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
-    assert :sys.get_state(current(ctx)).quiet[id] == nil
+    quiet = :sys.get_state(current(ctx)).quiet[id]
 
-    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
-    assert cue(ctx, current(ctx)).quiet[id] == nil
-    mailbox_cued(ctx)
-    assert %{since: since} = :sys.get_state(current(ctx)).quiet[id]
-    assert since > first
+    # Read after the settles, so it was `sending` at both.
+    if Mailbox.Table.get(ctx.mtable, m).status == "sending" do
+      assert quiet == nil
+      m
+    else
+      assert tries > 1, "Mailbox settled each message before Delegates did"
+      ended_unsettled(ctx, id, name, tries - 1)
+    end
   end
 
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
