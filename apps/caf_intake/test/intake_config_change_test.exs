@@ -33,6 +33,20 @@ defmodule CodingAgentFramework.IntakeConfigChangeTest do
              hook
   end
 
+  # F-884, Compaction.tla's Break_Compaction_Hooks and Break_Compaction_HooksEnd: a compaction is
+  # read from the pane or the stream. No session is asked to post one, and a post that comes all
+  # the same is no known event.
+  test "no hook of a compaction is asked for, and a post of one is no event" do
+    hooks = Intake.hooks(4790, "work", "s3", [:pre_tool_use, :post_tool_use, :stop])
+
+    for name <- ["PreCompact", "PostCompact"] do
+      refute Map.has_key?(hooks, name)
+      body = JSON.encode!(%{hook_event_name: name, session_id: "s", trigger: "auto"})
+      assert %{problem: problem} = Intake.Event.parse(body)
+      assert problem != nil
+    end
+  end
+
   test "a session's posts are rows, read since a time, oldest first and bounded",
        %{db: db, start: start} do
     intake = start.([])

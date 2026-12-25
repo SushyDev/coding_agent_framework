@@ -18,13 +18,15 @@
 (* subagent's, or one made ahead in the background). The design takes no   *)
 (* state from them; Break = "Hooks" does, and fails.                       *)
 (*                                                                         *)
-(* Models these modules of CodingAgentFramework (the shape of F-884's      *)
-(* build note; not built yet):                                             *)
-(*   Sessions         the look's read of a running row's pane, the write   *)
-(*                    of its answer, the settle that sees a process gone,  *)
-(*                    its start on a file with rows, a start's row;        *)
-(*   Sessions.Agents  compaction/1, what a reader says of a row (Shown);   *)
-(*   Stream.Fold      a headless session's `compacting`, the read's answer.*)
+(* Models these modules of CodingAgentFramework:                           *)
+(*   Sessions             the look's read of a running row's pane, the     *)
+(*                        write of its answer, the settle that sees a      *)
+(*                        process gone, its start on a file with rows, a   *)
+(*                        start's row;                                     *)
+(*   Sessions.Compaction  of/2, what a reader says of a row (Shown), and   *)
+(*                        seen/4, what a look's answer writes (Apply);     *)
+(*   Stream, Stream.Fold  a headless session's `compacting`: its lines, a  *)
+(*                        read that fails, and a start on a file with rows.*)
 (*                                                                         *)
 (* Left abstract: the clock (a look is a fair step, not every 5 s), the    *)
 (* start time and the trigger the field carries, the row's other fields,   *)
@@ -75,7 +77,7 @@ Idle == [v |-> "idle", start |-> 0]
 Field(v) == [v |-> v, start |-> start]
 Hooks == Break = "Hooks"
 
-\* What a reader of the row says (`Agents.compaction/1`): nothing of a start that is not the
+\* What a reader of the row says (`Compaction.of/2`): nothing of a start that is not the
 \* row's own, and nothing of a row that does not run.
 Shown ==
     IF field.start # start /\ Break \notin {"LateRead", "KeepAtStart"} THEN "none"
