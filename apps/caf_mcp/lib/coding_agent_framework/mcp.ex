@@ -190,6 +190,9 @@ defmodule CodingAgentFramework.MCP do
     `Acts`, its detail the task, written before it and settled by the answer. An agent's own call
     has `left: true`, so it ends only what an earlier process of its session left. Refused
     `:no_backgrounds` without `backgrounds:`.
+  - `keep_background(task, timeout, why)` (F-888): `Backgrounds.keep/5` of the caller's own
+    background command. The operator's names any `agent`; another caller's is refused
+    `:only_own`. Each call is an act `keep_background`, with the three in its detail.
   - `hold_wait(on, timeout, note)` (F-888): a main session's (`Grants.main_project/2`), then
     `Waits.ask/4`. Any other caller is refused with `why` (`not_main`) and `next`, what a delegate
     does instead: its report is taken from a turn that ends, so a held wait would end it.
@@ -880,6 +883,19 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "keep_background",
+      description:
+        "Keeps your background command `task` for `timeout` ms, 24 h at most: until then you get no " <>
+          "notice that it still runs, and nor does your parent. `why` is what needs it. It ends " <>
+          "nothing, and a second call replaces the first. A command that only waits is better a " <>
+          "hold_wait, since the command holds a move of your session.",
+      inputSchema: %{
+        type: "object",
+        properties: %{task: @str, timeout: @timeout, why: @str},
+        required: ["task", "timeout", "why"]
+      }
+    },
+    %{
       name: "hold_wait",
       description:
         "Waits for something with no process of yours: ask, end your turn, and one message wakes " <>
@@ -1262,7 +1278,8 @@ defmodule CodingAgentFramework.MCP do
   Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:own` (optional, F-697) is `{CodingAgentFramework.Own, own}`, which `kill_own`
   calls; without it that tool is refused `:no_own`. `:backgrounds` (optional, F-888) is
-  `{CodingAgentFramework.Backgrounds, backgrounds}`, which `stop_background` calls. `:waits`
+  `{CodingAgentFramework.Backgrounds, backgrounds}`, which `stop_background` and
+  `keep_background` call. `:waits`
   (optional, F-888) is `{CodingAgentFramework.Waits, waits}`, which `hold_wait`, `waits` and
   `cancel_wait` call. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
@@ -1787,6 +1804,23 @@ defmodule CodingAgentFramework.MCP do
       outcome = mod.stop(server, agent, task, caller, [ask: ask] ++ own)
       Acts.answered(ctx.acts, act, outcome)
       outcome
+    end
+  end
+
+  # F-888: `agent` is the operator's alone, whose own calls have no session.
+  defp act(ctx, caller, _id, "keep_background", %{"task" => task} = a) when is_binary(task) do
+    agent = a["agent"] || caller
+    ask = [timeout: a["timeout"], why: a["why"]]
+
+    with true <- ctx.backgrounds != nil or {:refused, :no_backgrounds},
+         :ok <- may_keep(ctx, caller, agent),
+         detail = Map.new([task: task] ++ ask),
+         {:ok, act} <-
+           Acts.claim(ctx.acts, caller, agent, nil, "keep_background", detail: detail) do
+      {mod, server} = ctx.backgrounds
+      outcome = mod.keep(server, agent, task, caller, ask)
+      Acts.answered(ctx.acts, act, outcome)
+      with {:ok, kept} <- outcome, do: {:ok, utc(kept, [:until])}
     end
   end
 
@@ -2337,7 +2371,15 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # Times an agent reads: `Waits` keeps ms.
+  defp may_keep(ctx, agent, agent), do: Grants.may_use?(ctx.grants, agent)
+
+  defp may_keep(ctx, caller, agent) do
+    if caller == Grants.operator(ctx.grants),
+      do: Grants.may_fix?(ctx.grants, caller, agent),
+      else: {:refused, :only_own}
+  end
+
+  # Times an agent reads: `Waits` and `Backgrounds` keep ms.
   defp utc(nil, _keys), do: nil
 
   defp utc(row, keys) do

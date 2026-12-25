@@ -445,6 +445,20 @@ defmodule CodingAgentFramework.Operator do
   end
 
   @doc """
+  Keeps the background command `task` of `agent`'s session for `timeout` ms, 24 h at most, and says
+  `why` (F-888, `Backgrounds.keep/5`): until then no notice says that it still runs.
+
+      Operator.keep_background(mcp, "app-main", "b12", 14_400_000, "the soak test runs all day")
+      #=> {:ok, %{kept: "b12", until: ~U[2026-12-25 18:00:00.000Z]}}
+  """
+  @spec keep_background(GenServer.server(), String.t(), String.t(), pos_integer, String.t()) ::
+          answer
+  def keep_background(mcp, agent, task, timeout, why) do
+    args = %{"agent" => agent, "task" => task, "timeout" => timeout, "why" => why}
+    MCP.operate(mcp, "keep_background", args)
+  end
+
+  @doc """
   Cancels the held wait `id` of any agent (F-888, `Waits.cancel/4`) and wakes that agent, which
   may have ended its turn on it. What it waited on goes on. The rows of
   `CodingAgentFramework.waits/2` name the ids.
