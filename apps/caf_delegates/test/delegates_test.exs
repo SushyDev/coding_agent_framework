@@ -2492,6 +2492,39 @@ defmodule CodingAgentFramework.DelegatesTest do
     refute_received {:lost, _, _}
   end
 
+  test "a lost login is read only once its start is confirmed", ctx do
+    restart(ctx, logged_out: told_lost())
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
+
+    # The stand-in leaves this turn open, so the start is unconfirmed before the turn's end.
+    %{session: sid} = stream_row(ctx, id, &is_map(&1.retrying))
+    agent = session_row(ctx, name).id
+    :ok = Sessions.Table.update(ctx.table, agent, status: "unknown")
+
+    text = "Not logged in · Please run /login"
+    content = [%{type: "text", text: text}]
+    said = %{type: "assistant", error: "authentication_failed", message: %{content: content}}
+    ended = %{type: "result", subtype: "success", is_error: true, result: text, uuid: "r-#{u}"}
+    lines = [said, Map.put(ended, :user_message_uuids, [u])]
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    File.write!(log, Enum.map(lines, &[JSON.encode!(&1), "\n"]), [:append])
+    stream_row(ctx, id, & &1.idle)
+
+    # Both statuses of a start that `Sessions` has not judged.
+    for status <- ~w(unknown starting) do
+      :ok = Sessions.Table.update(ctx.table, agent, status: status)
+      cue(ctx, current(ctx))
+      assert %{status: "running"} = Table.get(ctx.dtable, id)
+      refute_received {:lost, _, _}
+    end
+
+    :ok = Sessions.Table.update(ctx.table, agent, status: "running")
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert_received {:lost, "work", :logged_out}
+  end
+
   test "a resume with its hooks off fails the row by that name and marks no account", ctx do
     restart(ctx, logged_out: told_lost())
     limit = Path.join(ctx.dir, "limit")
