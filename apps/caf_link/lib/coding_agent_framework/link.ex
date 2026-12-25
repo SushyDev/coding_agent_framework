@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.Link do
 
   Options: `host:`, its name; `path:`, the instance's store file; `commit:`, the app's build;
   `notify:`; `ask:` and `answer:`, 10 s and 30 s in ms, the bounds of the question to a node that
-  says nothing (`Link.Side`, "A node that hangs"); and two functions that run inside this process's transaction, on its connection:
+  says nothing (`Link.Side`, "A node that hangs"); and two functions that run inside this process's
+  transaction, on its connection:
 
   - `apply:`, `fun.(db, fact)`, writes what a fact changes. The cursor over the facts moves in the
     same commit (rule 4). `fact` is `%{n, agent, kind, fence, body, order}`, `order` the row of the
