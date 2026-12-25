@@ -19,6 +19,12 @@ defmodule CodingAgentFramework.Home do
   its owner's row: a home whose tables hold no row has no lease an agentless tree would leave
   unasked (F-214's new-3).
 
+  A node's home (F-891, `role: :node`) is a third kind, `node`. Its one database is `node.db`,
+  and that file is its mark: a node writes no `caf.db`, and an instance no `node.db`. A node is
+  refused on a home that holds a `caf.db`, `{:home_kind, recorded}` (`:instance` when no kind is
+  recorded there), and an instance on a home that holds a `node.db`, `{:home_kind, :node}`.
+  Either is refused before it writes anything.
+
   A pure module: it starts no process and keeps no connection. The read and the write of the
   mark are one immediate transaction (`Store.write/4`). A start marks the home only once it
   holds it (`CodingAgentFramework.Home.Lock`, F-215), so no two trees mark one home at once;
@@ -34,7 +40,7 @@ defmodule CodingAgentFramework.Home do
   alias CodingAgentFramework.{Config, Store}
   alias CodingAgentFramework.Store.Places
 
-  @type kind :: :agents | :agentless
+  @type kind :: :agents | :agentless | :node
 
   @schema """
   CREATE TABLE IF NOT EXISTS home (
@@ -49,9 +55,10 @@ defmodule CodingAgentFramework.Home do
 
   @doc """
   The kind of tree `config` starts: `:agents` for a tree that runs agents, `:agentless` for one
-  with `agents: false`.
+  with `agents: false`, `:node` for a node.
   """
   @spec wanted(Config.t()) :: kind
+  def wanted(%Config{role: :node}), do: :node
   def wanted(%Config{agents: false}), do: :agentless
   def wanted(%Config{}), do: :agents
 
@@ -64,9 +71,26 @@ defmodule CodingAgentFramework.Home do
   cannot be opened, `{:busy, path, ms}` its reason when another connection held it for all of
   `Store.start_bound/0`, the bound of every open at a start (F-855); or `{:unknown,
   {:home_mark, text}}` when a statement failed, so that the mark may or may not be written.
+  A node's mark is its `node.db`, which its first part to open a database makes.
   """
   @spec mark(Config.t()) :: :ok | {:refused, term} | {:unknown, term}
+  def mark(%Config{role: :node} = c) do
+    if File.exists?(path(c)) do
+      case instance_kind(c) do
+        {:ok, :new} -> {:refused, {:home_kind, :instance}}
+        {:ok, recorded} -> {:refused, {:home_kind, recorded}}
+        refused -> refused
+      end
+    else
+      :ok
+    end
+  end
+
   def mark(%Config{} = c) do
+    if node?(c), do: {:refused, {:home_kind, :node}}, else: mark_instance(c)
+  end
+
+  defp mark_instance(c) do
     wanted = wanted(c)
     bound = Store.start_bound()
 
@@ -97,12 +121,17 @@ defmodule CodingAgentFramework.Home do
   @doc """
   The kind of the home `config` names, read now, as the next start would find it: `{:ok,
   :agents}` or `{:ok, :agentless}` for a marked home, or for an unmarked one whose database
-  holds agent or delegate rows (`:agents`, which the next start marks); `{:ok, :new}` for a home
+  holds agent or delegate rows (`:agents`, which the next start marks); `{:ok, :node}` for a
+  node's home, which holds a `node.db`; `{:ok, :new}` for a home
   with no database or none of those rows; `{:refused, reason}` when the database cannot be read.
   It opens the database read-only, makes no file, writes nothing and starts no process.
   """
   @spec kind(Config.t()) :: {:ok, kind | :new} | {:refused, term}
-  def kind(%Config{} = c) do
+  def kind(%Config{} = c), do: if(node?(c), do: {:ok, :node}, else: instance_kind(c))
+
+  defp node?(c), do: File.exists?(Config.path(c, Places.node_db()))
+
+  defp instance_kind(c) do
     path = path(c)
 
     if File.regular?(path), do: Store.snapshot(path, &read/2), else: {:ok, :new}

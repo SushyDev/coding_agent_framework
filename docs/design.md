@@ -1400,6 +1400,14 @@ exception, a guard, not text.
 The framework is an OTP application in shape as well as in name: what can fail alone runs alone,
 and a crash is healed by its supervisor, deterministically, from the rows.
 
+- **One build, two roles** (F-891). The config's `role` starts the app as an *instance* or as the
+  *node* of another host. The tree is two lists of children, one after the other: the parts that
+  run beside the agents, then the parts that hold a row or a decision of the whole instance. An
+  instance starts both. A node starts those of the first list it has a use for, then two of its
+  own: its end of the link (`Link.Node`) and `Logins.Facts` (`Config.node_parts/0`). It opens no
+  listener and starts no tmux server yet. Its home is its own, with one database, `node.db`,
+  which is also the mark of its kind: a node is refused on an instance's home and an instance on
+  a node's, `{:home_kind, recorded}`, before either writes anything.
 - **One agent process per agent.** `Sessions` keeps a `DynamicSupervisor` of agent processes,
   each a small `GenServer` found by the agent's name in a `Registry` of the instance's own (named
   from the app's instance name, never a fixed atom). It owns its agent's row and life: the start
@@ -1602,7 +1610,11 @@ a reason it does not know as a generic sentence, never the raw term. The raw kin
 reason and remedy stay on the prompt as `symptom`, for tools to match on. F-181 added the `login` kind: `Logins`' row of an account a
 check found not logged in, id `login:<account>:<the refused check's time>`, as a menu's id names the
 read that found it, so an account refused again after a login is a new prompt with its own id
-(F-205), no agent, answered `check` (`Logins.recheck/3`). F-563 opens it from a session's screen too:
+(F-205), no agent, answered `check` (`Logins.recheck/3`). A login is a host's (F-891): what another
+host's node told of its own is a row of `host_logins`, one per host and account, which only the link's
+transaction writes and which never names the instance's own host. Its prompt is
+`login:<host>:<account>:<refused_at>`, and a `check` of it is refused `{:on_host, host}`: it closes once
+that host tells the account logged in. The workstation's own login keeps the id without a host. F-563 opens it from a session's screen too:
 a look that reads either logged-out line marks the account `lost` (`Logins.lost/4`) once per
 start, the row records it, and nothing is typed into that session while the line shows. F-857
 reads the line past helpers' notices drawn under it (the `Agent` call's "Backgrounded agent"
@@ -2148,6 +2160,8 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `viewer` | every viewer's `{columns, rows}`, handed to `Sessions` and `Recoveries` alike (F-190) | `{200, 50}` |
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |
 | `undeclared_cues` | `:route` or `:raise` a cue on a topic no part declares | `:route` |
+| `role` | `:node` starts the app as another host's node, with `Config.node_parts/0` alone and a home of its own (F-891); a key only an instance reads is refused `{:bad, key}` there | `:instance` |
+| `commit` | the app's build, which the two ends of a link compare; a node needs it, and an instance reads it nowhere yet (F-891) | none |
 | `agents` | `false` starts only the parts a lease needs (`Config.agentless/0`), none that runs or reads an agent (F-195), and no tool home, so its config needs only `home`, `instance`, `programs` and `env`'s `path` (F-201), and refuses `usable`, `tool_hooks`, `extensions` and `dialogs`, which no part of it reads, `{:bad, key}` (F-209); a home keeps its kind for its life, the first start records it and `start_link/1` of the other kind is refused `{:home_kind, recorded}` (F-214) | `true` |
 | `restart_wait` | ms a start waits for an instance of its name still exiting, before it is refused `{:instance_running, name}` (F-195) | 5 s |
 | `run_timeout_bound` | ms, the longest run timeout `caf-run --timeout` may name for a run on another host or the pool, past which it is refused `bad_timeout` (F-734) | 1 day |
@@ -2280,7 +2294,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 |---|---|---|
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit) |
-| `logins:<host>` | `Logins` | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582) |
+| `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
 | `tracker:loaded` (`part`: a row kind, no `ids`) | `Tracker`, once per kind after its start, when the kind's sources are all read (F-866) | none; an app that was answered `:loading` asks again |
@@ -3764,7 +3778,11 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   module refuses an rsync older than the copy needs, so its version is not asked);
   `{:refused, {:no_program, host, names}}`, naming every program missing;
   `{:refused, {:old_rsync, host, line}}`, an rsync older than 3.1.3 (`line` its `--version`'s
-  first); `{:refused, {:no_locale, host, locale, charmap}}`, a host that lacks its locale (the
+  first); for a pool entry with `node: true` (F-891), `{:refused, {:old_git, host, line}}`, a git
+  older than 2.43, or `{:refused, {:other_netcat, host, path}}`, a netcat that is not LibreSSL's,
+  both asked once for each profile the module publishes, and `{:unknown, {:node_check, host}}`
+  when that check gave no whole answer, from which nothing is kept;
+  `{:refused, {:no_locale, host, locale, charmap}}`, a host that lacks its locale (the
   next bullet); or `{:refused, {:host_away, host}}`, no answer within the bound. A
   refused placement writes no job row and marks a service's row `refused`. The next placement
   finds the host again, so it joins without a restart. A placement finds a ready host again

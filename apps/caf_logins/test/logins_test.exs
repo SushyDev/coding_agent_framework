@@ -4,8 +4,9 @@ defmodule CodingAgentFramework.LoginsTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Logins}
-  alias CodingAgentFramework.Logins.{Status, Table}
+  alias CodingAgentFramework.Logins.{Hosts, Status, Table}
 
+  doctest Hosts
   doctest Status
   doctest Table
 

@@ -66,6 +66,9 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, hosts: %{"mac" => %{dir: "/caf"}})
         {:refused, {:bad, :hosts, {:not_a_host, "mac"}}}
 
+    An entry with `node: true`, a pool host's, is a host whose agents a node of its own is to run
+    (F-891). On any other host it is `{:bad, :hosts, {name, :node}}`.
+
     An entry with `pool: true` is a pool host (F-368): one `Hosts.Beat` reads its room, its
     pressure and its flake revision on the `pool`'s interval, into its row of `host_beats`.
     The `Scheduler` grants a `where: :pool` request from those rows (F-370), and a pool host
@@ -574,6 +577,25 @@ defmodule CodingAgentFramework.Config do
         ...>   user: "me", press_see: 0)
         {:refused, {:bad, :press_see}}
 
+  - `role`: `:node` for the one framework process of another host (F-891), `:instance` by
+    default. A node starts `node_parts/0` and nothing that decides for the whole instance. It
+    keeps its one database, `node.db`, in a home of its own: a node on an instance's home, or an
+    instance on a node's, is refused `{:home_kind, recorded}`. It takes the accounts of its host
+    and tells the instance of their logins. Its config needs `home`, `instance`, `programs`,
+    `env`, `user`, `accounts`, `claude`, `ports` with its `intake`, and `commit`; its
+    `workstation` is its own host's name. A key that only an instance reads is refused by name.
+
+        iex> node = [role: :node, home: "/srv/caf-node", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, user: "caf", accounts: ["work"], claude: "/bin/claude",
+        ...>   ports: %{intake: 1}, workstation: "mac"]
+        iex> CodingAgentFramework.Config.new(node)
+        {:refused, {:bad, :commit}}
+        iex> {:ok, _} = CodingAgentFramework.Config.new(node ++ [commit: "abc"])
+        iex> CodingAgentFramework.Config.new(node ++ [commit: "abc", mains: %{}])
+        {:refused, {:bad, :mains}}
+
+  - `commit`: the app's build, as text, which the two ends of a link compare (`Link`). A node
+    needs it. An instance may give it, and reads it nowhere yet.
   - `agents`: `false` for a tree that runs no agent (F-195): it starts only the parts a lease
     needs, `agentless/0`'s, the reaper, the instance's `Registry`, `Cues`, `Acts`, the
     `Scheduler`, the `Tracker`, `Copies` and `Jobs`, and none that runs or reads an agent: no
@@ -693,6 +715,31 @@ defmodule CodingAgentFramework.Config do
     :previous_secret,
     :handover
   ]
+  # F-891: all a node reads. Any other key would be read nowhere there, so it is refused.
+  @node_keys [
+    :role,
+    :commit,
+    :home,
+    :instance,
+    :workstation,
+    :programs,
+    :env,
+    :user,
+    :accounts,
+    :claude,
+    :claude_settings,
+    :claude_settings_by_kind,
+    :ports,
+    :scope,
+    :secret_file,
+    :tool_timeout,
+    :nice,
+    :restarts,
+    :restart_wait,
+    :slow_start,
+    :parts,
+    :undeclared_cues
+  ]
   # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
   # settings schema: compact at 300k tokens of context, not the model's own point; the word
   # `ultracode` in a prompt starts no workflow; no session quality survey, whose digit keys a
@@ -761,6 +808,8 @@ defmodule CodingAgentFramework.Config do
     viewer: {200, 50},
     press_see: 10_000,
     agents: true,
+    role: :instance,
+    commit: nil,
     restart_wait: 5_000,
     sync_bound: %{usual: Runs.sync_timeout(), first: Runs.first_sync_timeout()},
     run_timeout_bound: Runs.max_timeout(),
@@ -773,6 +822,10 @@ defmodule CodingAgentFramework.Config do
   # `Registry` and `Cues`, `Acts` (where a part's crash is recorded), the `Tracker`, the
   # `Scheduler`, and `Hosts`, `Copies` and `Jobs`, whose jobs take its leases.
   @agentless [:reaper, :names, :cues, :acts, :tracker, :scheduler, :hosts, :copies, :jobs]
+
+  # The parts of the tree's first list a node starts, then its own two (F-891). The rest of that
+  # list joins as the units that give a node its agents build it.
+  @node_parts [:reaper, :names, :cues, :acts, :logins, :link, :login_facts]
 
   # macOS cuts a unix socket path at 103 bytes (`Holder`). The tmux server's socket,
   # `<home>/tmux.sock`, is the one whose name is fixed, and tmux would fail on it only at its
@@ -816,10 +869,18 @@ defmodule CodingAgentFramework.Config do
   def new(fields) do
     fields = Map.new(fields)
     agents? = Map.get(fields, :agents, true) != false
+    node? = fields[:role] == :node
     required = if agents?, do: @enforce_keys ++ @agent_keys, else: @enforce_keys
+    required = if node?, do: required ++ [:user, :commit], else: required
     missing = Enum.find(required, &(not Map.has_key?(fields, &1)))
     unknown = Enum.find(Map.keys(fields), &(not Map.has_key?(__MODULE__.__struct__(), &1)))
-    unread = if agents?, do: nil, else: Enum.find(@agent_only, &Map.has_key?(fields, &1))
+
+    unread =
+      cond do
+        node? -> Enum.find(Map.keys(fields), &(&1 not in @node_keys))
+        agents? -> nil
+        true -> Enum.find(@agent_only, &Map.has_key?(fields, &1))
+      end
 
     cond do
       not (is_binary(fields[:home]) and Path.type(fields[:home]) == :absolute) ->
@@ -839,8 +900,13 @@ defmodule CodingAgentFramework.Config do
       unread ->
         {:refused, {:bad, unread}}
 
-      agents? and
-          not match?(%{intake: i, mcp: m} when is_integer(i) and is_integer(m), fields.ports) ->
+      Map.get(fields, :role, :instance) not in [:instance, :node] ->
+        {:refused, {:bad, :role}}
+
+      not commit?(fields, node?) ->
+        {:refused, {:bad, :commit}}
+
+      agents? and not ports?(fields.ports, node?) ->
         {:refused, {:bad, :ports}}
 
       # Every tree runs jobs with the PATH of `env` (F-201), and one that runs agents reads it
@@ -1268,6 +1334,7 @@ defmodule CodingAgentFramework.Config do
       hold_grace: :ms
     ],
     logins: [max_age: :ms],
+    login_facts: [again_after: :ms],
     records: [
       prefixes: :prefixes,
       table: :status_table,
@@ -1555,6 +1622,17 @@ defmodule CodingAgentFramework.Config do
   @spec agentless() :: [atom]
   def agentless, do: @agentless
 
+  @doc """
+  The parts a node starts (`role: :node`, F-891), by their keys, in the tree's order: what its
+  host's logins need, its end of the link to the instance, and what tells the instance of the
+  logins.
+
+      iex> CodingAgentFramework.Config.node_parts()
+      [:reaper, :names, :cues, :acts, :logins, :link, :login_facts]
+  """
+  @spec node_parts() :: [atom]
+  def node_parts, do: @node_parts
+
   # Each other host is reached over ssh under its own name, with an absolute directory.
   defp bad_hosts(hosts, _workstation) when not is_map(hosts), do: :not_a_map
 
@@ -1566,6 +1644,7 @@ defmodule CodingAgentFramework.Config do
       {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _} = decl}
       when not is_map_key(decl, :pool) or is_boolean(decl.pool) ->
         bad_has(name, decl) || bad_runs(name, decl) || bad_awake(name, decl) ||
+          bad_node(name, decl) ||
           bad_copies(name, decl) ||
           outside_caf_home(name, Hosts.declare(decl))
 
@@ -1585,6 +1664,14 @@ defmodule CodingAgentFramework.Config do
   # F-663: an `awake` out of type would read as false, and the host would sleep under its work.
   defp bad_awake(name, decl) do
     if Map.get(decl, :awake, false) not in [true, false], do: {name, :awake}
+  end
+
+  # F-891: a node runs as the pool module's own user, on the programs that module publishes.
+  defp bad_node(_name, decl) when not is_map_key(decl, :node), do: nil
+
+  defp bad_node(name, decl) do
+    module? = Map.get(decl, :pool) == true and Host.caf?(decl.host)
+    if decl.node != false and not (decl.node == true and module?), do: {name, :node}
   end
 
   # F-667: a host's copy bounds, as `Hosts.copies/1` checks them.
@@ -1769,6 +1856,18 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp meets?(needs, {name, has}), do: Place.declared?(needs, %{name: name, has: has})
+
+  # A node has the hooks' port alone: the tools' endpoint is the instance's.
+  defp ports?(%{intake: i}, true), do: is_integer(i)
+  defp ports?(%{intake: i, mcp: m}, false), do: is_integer(i) and is_integer(m)
+  defp ports?(_ports, _node?), do: false
+
+  defp commit?(fields, node?) do
+    case Map.get(fields, :commit) do
+      nil -> not node?
+      commit -> is_binary(commit) and commit != ""
+    end
+  end
 
   # A name with no control character; on macOS a tree that runs agents must have it (see `user`
   # above).

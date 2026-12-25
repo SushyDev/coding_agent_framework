@@ -110,7 +110,7 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.{Backgrounds, LoginEvents, Logins, PaneWatch}
+  alias CodingAgentFramework.{Backgrounds, Link, LoginEvents, Logins, PaneWatch}
   alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
@@ -251,6 +251,21 @@ defmodule CodingAgentFramework do
   # The lock made the home if it was missing: its owner is checked again before the tree writes.
   defp start_made(c, lock) do
     with :ok <- Home.Owner.check_made(c), do: start_tree(c, lock)
+  end
+
+  # A node (F-891) opens no listener, makes no folder of an instance's parts, and keeps all it
+  # stores in its one file.
+  defp start_tree(%Config{role: :node} = c, lock) do
+    # Before anything is written under the home, as below.
+    with :ok <- Home.mark(c),
+         {:ok, programs} <- programs(c),
+         {:ok, c} <- tools(c, programs),
+         {:ok, accounts} <- Accounts.new(c.home, c.accounts),
+         {:ok, secrets} <- Intake.secrets(c.secret_file, nil),
+         :ok <- prepare(c, accounts, programs, Intake.Secrets.current(secrets)) do
+      w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock}
+      Supervisor.start_link(__MODULE__, Map.put(w, :db, Config.path(c, Places.node_db())))
+    end
   end
 
   defp start_tree(c, lock) do
@@ -1026,8 +1041,8 @@ defmodule CodingAgentFramework do
 
   @doc """
   The kind of the home `config` names, read now (F-214): `{:ok, :agents}` or `{:ok,
-  :agentless}` for a home whose first tree recorded it, `{:ok, :new}` for a home no tree
-  started on, and `{:refused, reason}` when its database cannot be read. Only `home` of the
+  :agentless}` for a home whose first tree recorded it, `{:ok, :node}` for a node's home
+  (`role: :node`), `{:ok, :new}` for a home no tree started on, and `{:refused, reason}` when its database cannot be read. Only `home` of the
   config is read. It opens the store read-only and closes it, makes no file, starts no process
   and takes no lock of the home, so an app checks a home's kind before it starts a tree on it,
   whether or not one runs. `agent_rows/1` answers no rows for an agentless home and for a new one alike; this
@@ -1043,7 +1058,7 @@ defmodule CodingAgentFramework do
   and `start_link/1` of a config with `agents: true` there is `{:refused, {:home_kind,
   :agentless}}`.
   """
-  @spec home_kind(Config.t()) :: {:ok, :agents | :agentless | :new} | {:refused, term}
+  @spec home_kind(Config.t()) :: {:ok, :agents | :agentless | :node | :new} | {:refused, term}
   def home_kind(%Config{} = c), do: Home.kind(c)
 
   @doc """
@@ -1638,6 +1653,7 @@ defmodule CodingAgentFramework do
       hooks_silent: HooksSilent.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
+      login_facts: Logins.Facts.reads(),
       backgrounds: Backgrounds.reads(),
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
@@ -1690,6 +1706,7 @@ defmodule CodingAgentFramework do
 
     # A tree that runs no agent starts only what a lease needs (`Config.agentless/0`), with each
     # pool host's beat beside `Hosts`.
+    # `children/2` chose a node's parts itself.
     started = fn key -> w.c.agents or key in Config.agentless() or match?({:beat, _}, key) end
 
     children =
@@ -2101,7 +2118,31 @@ defmodule CodingAgentFramework do
   # a menu's and a limit's press, and a stop's or an end's exit press.
   defp press(c, w), do: Inlet.press_timeout(Inlet.press_bound_at(c.press_see, Tmux.bound(w.tmux)))
 
+  # The tree in two lists (F-891): what runs where the agents are, and what decides for the whole
+  # instance. An instance starts both, in this order. A node starts the parts of the first that it
+  # has a use for yet, then its own.
+  defp children(%{c: %{role: :node}} = w, notify) do
+    kept = Config.node_parts()
+    host = for {key, _} = part <- host_parts(w, wiring(w, notify)), key in kept, do: part
+    host ++ node_parts(w)
+  end
+
   defp children(w, notify) do
+    x = wiring(w, notify)
+    host_parts(w, x) ++ instance_parts(w, x)
+  end
+
+  # What only a node has. The link's store is the node's one file, so a write there and the fact
+  # that tells it are one commit.
+  defp node_parts(%{c: c, db: db}) do
+    [
+      {:link, fn _ -> {Link.Node, path: db, commit: c.commit} end},
+      {:login_facts, fn pid -> {Logins.Facts, write: &Link.Node.write(pid.(:link), &1)} end}
+    ]
+  end
+
+  # What both lists read.
+  defp wiring(w, notify) do
     %{c: c, programs: p, db: db} = w
     grants = Grants.new(fn -> Sessions.Agents.read_tree(w.agents) end, operator: c.operator)
     {host, every} = {c.workstation, c.interval}
@@ -2121,6 +2162,24 @@ defmodule CodingAgentFramework do
     tracker = {:via, Elixir.Registry, {names(c.instance), :tracker}}
     marks = [read_mark: &Tracker.read_mark(tracker, &1)]
     read = [programs: p, db: db] ++ notify_every ++ marks
+
+    %{
+      grants: grants,
+      host: host,
+      every: every,
+      hosts: hosts,
+      notify: notify,
+      notify_every: notify_every,
+      marks: marks,
+      read: read
+    }
+  end
+
+  # The parts that run beside the agents.
+  defp host_parts(w, x) do
+    %{c: c, programs: p, db: db} = w
+    %{host: host, every: every, hosts: hosts, notify: notify, marks: marks, read: read} = x
+    notify_every = x.notify_every
 
     # One Registry and one Transcripts on the host, over every account: a move hides no agent.
     dirs = fn ->
@@ -2198,16 +2257,19 @@ defmodule CodingAgentFramework do
       # A login from the panel runs in a window of the instance's tmux server (F-482).
       {:logins,
        fn _ ->
-         {Logins,
-          accounts: w.accounts,
-          host: host,
-          db: db,
-          run: &auth_status(c, w, &1),
-          notify: notify,
-          tmux: w.tmux,
-          sh: login_sh(w.programs),
-          login: &auth_login(c, w, &1),
-          name: {:via, Elixir.Registry, {names(c.instance), :logins}}}
+         {
+           Logins,
+           # A node has no tmux server yet, so a login's window there is refused `:no_login`.
+           accounts: w.accounts,
+           host: host,
+           db: db,
+           run: &auth_status(c, w, &1),
+           notify: notify,
+           tmux: w[:tmux],
+           sh: login_sh(w.programs),
+           login: &auth_login(c, w, &1),
+           name: {:via, Elixir.Registry, {names(c.instance), :logins}}
+         }
        end},
       {:intake,
        fn pid ->
@@ -2344,454 +2406,464 @@ defmodule CodingAgentFramework do
              size: c.viewer,
              launch_env: w.test_dbs && (&TestDbs.Projects.env(w.test_dbs, &1, &2))
            }
-         end},
-        # Before the healer, which records each symptom in it and reads its allow-list; the app
-        # finds it in the instance's `Registry`.
-        {:watch,
-         fn _ ->
-           {Watch,
+         end}
+      ]
+  end
+
+  # The parts that hold a row or a decision of the whole instance.
+  defp instance_parts(w, x) do
+    %{c: c, programs: p, db: db} = w
+    %{grants: grants, host: host, every: every, hosts: hosts, notify: notify} = x
+    notify_every = x.notify_every
+
+    [
+      # Before the healer, which records each symptom in it and reads its allow-list; the app
+      # finds it in the instance's `Registry`.
+      {:watch,
+       fn _ ->
+         {Watch,
+          db: db,
+          remedies: c.remedies,
+          bound: c.remedy_bound,
+          notify: notify,
+          name: {:via, Elixir.Registry, {names(c.instance), :watch}}}
+       end},
+      {:recoveries,
+       fn pid ->
+         {Recoveries,
+          watch: pid.(:watch),
+          server: w.tmux,
+          holder: w.holder,
+          programs: w.programs,
+          sampler: pid.(:sampler),
+          sessions: pid.(:sessions),
+          acts: pid.(:acts),
+          size: c.viewer}
+       end},
+      # The app finds it in the instance's `Registry`, for `agent_rows/2`'s turn state.
+      {:tracker,
+       fn _ ->
+         {Tracker,
+          Config.options(c, :tracker,
+            sources: sources(w),
+            slow_read: c.slow_start,
+            # An app hears that a kind is loaded; each row's change it hears from its writer.
+            notify: fn cue -> if cue.topic in Tracker.writes(), do: notify.(cue), else: :ok end,
+            name: {:via, Elixir.Registry, {names(c.instance), :tracker}}
+          )}
+       end},
+      # Before `Delegates` and `Jobs`, which ask it for a lease before each start. The owners'
+      # answers and the allowance are read through connections of its own, never by a call.
+      {:scheduler,
+       fn _ ->
+         {Scheduler,
+          [
             db: db,
-            remedies: c.remedies,
-            bound: c.remedy_bound,
-            notify: notify,
-            name: {:via, Elixir.Registry, {names(c.instance), :watch}}}
-         end},
-        {:recoveries,
-         fn pid ->
-           {Recoveries,
-            watch: pid.(:watch),
-            server: w.tmux,
-            holder: w.holder,
-            programs: w.programs,
-            sampler: pid.(:sampler),
-            sessions: pid.(:sessions),
-            acts: pid.(:acts),
-            size: c.viewer}
-         end},
-        # The app finds it in the instance's `Registry`, for `agent_rows/2`'s turn state.
-        {:tracker,
-         fn _ ->
-           {Tracker,
-            Config.options(c, :tracker,
-              sources: sources(w),
-              slow_read: c.slow_start,
-              # An app hears that a kind is loaded; each row's change it hears from its writer.
-              notify: fn cue -> if cue.topic in Tracker.writes(), do: notify.(cue), else: :ok end,
-              name: {:via, Elixir.Registry, {names(c.instance), :tracker}}
-            )}
-         end},
-        # Before `Delegates` and `Jobs`, which ask it for a lease before each start. The owners'
-        # answers and the allowance are read through connections of its own, never by a call.
-        {:scheduler,
-         fn _ ->
-           {Scheduler,
-            [
-              db: db,
-              host: host,
-              resources: resources(c),
-              holders: holders(w),
-              pressure: pressure(c, p),
-              interval: every,
-              notify: notify
-            ] ++ allowance(w) ++ pool(w)}
-         end},
-        # Right after the `Scheduler`, so `rest_for_one` stops it before the `Scheduler` and the
-        # hooks' listener: its stop refuses each queued request `stopping`, and a wrapper queued
-        # on that listener reads it before the listener goes (F-340).
-        {:scheduler_drain,
-         fn pid ->
-           {Scheduler.Drain, scheduler: pid.(:scheduler), timeout: drain_timeout(c)}
-         end},
-        # Before `Delegates`, which stores each brief and report in it.
-        # `marked:` lets rows into a screen that reads logged out once a login cleared the mark.
-        {:mailbox,
-         fn pid ->
-           {Mailbox,
-            db: db,
-            grants: grants,
-            stream: pid.(:stream),
-            sessions_db: db,
             host: host,
-            intake: pid.(:intake),
+            resources: resources(c),
+            holders: holders(w),
+            pressure: pressure(c, p),
+            interval: every,
+            notify: notify
+          ] ++ allowance(w) ++ pool(w)}
+       end},
+      # Right after the `Scheduler`, so `rest_for_one` stops it before the `Scheduler` and the
+      # hooks' listener: its stop refuses each queued request `stopping`, and a wrapper queued
+      # on that listener reads it before the listener goes (F-340).
+      {:scheduler_drain,
+       fn pid ->
+         {Scheduler.Drain, scheduler: pid.(:scheduler), timeout: drain_timeout(c)}
+       end},
+      # Before `Delegates`, which stores each brief and report in it.
+      # `marked:` lets rows into a screen that reads logged out once a login cleared the mark.
+      {:mailbox,
+       fn pid ->
+         {Mailbox,
+          db: db,
+          grants: grants,
+          stream: pid.(:stream),
+          sessions_db: db,
+          host: host,
+          intake: pid.(:intake),
+          transcripts: pid.(:transcripts),
+          accounts: w.accounts,
+          inlet: pid.(:inlet),
+          registry: pid.(:registry),
+          home: c.home,
+          os: Programs.os(p),
+          acts: pid.(:acts),
+          sessions: pid.(:sessions),
+          delegate: &Delegates.Work.delegate(w.seats, &1),
+          marked: &Logins.marked(pid.(:logins), &1, timeout: 5_000),
+          notify: notify}
+       end},
+      {:delegates,
+       fn pid ->
+         {
+           Delegates,
+           # A headless turn that ends on a lost login marks its account (F-570).
+           host: host,
+           name_room: Config.name_room(c).agent,
+           db: db,
+           sessions_db: db,
+           sessions: pid.(:sessions),
+           stream: pid.(:stream),
+           usage: pid.(:usage),
+           accounts: w.accounts,
+           transcripts: pid.(:transcripts),
+           registry: pid.(:registry),
+           inlet: pid.(:inlet),
+           press: press(c, w),
+           intake: pid.(:intake),
+           intake_db: db,
+           mailbox: pid.(:mailbox),
+           launch: [claude: c.claude, env: c.env, tool_timeout: c.tool_timeout],
+           projects: c.projects,
+           mcp: &issue(pid.(:mcp), &1),
+           head: &worktree_head(w, &1, &2),
+           acts: pid.(:acts),
+           start_id: w.start_id,
+           scheduler: pid.(:scheduler),
+           lease: c.lease,
+           usable: usable(c, w, pid),
+           logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
+           notify: notify
+         }
+       end},
+      # After `Delegates`, whose launch a delegate's move resumes with.
+      {:mover,
+       fn pid ->
+         {
+           Mover,
+           # F-690: the drain names the session's background commands and escalates once.
+           # By its name, read at each call: `Backgrounds` starts after the `Mover` (F-888).
+           host: host,
+           sessions: pid.(:sessions),
+           sessions_db: db,
+           mailbox: pid.(:mailbox),
+           accounts: w.accounts,
+           usage: pid.(:usage),
+           acts: pid.(:acts),
+           usable: usable(c, w, pid),
+           account_check: AccountCheck.function(c.account_check, pid),
+           launch: &launch(c, w, pid, &1, &2),
+           programs: &launchable(c, &1),
+           facts: &refresh_facts(w, pid, &1, &2),
+           groups: drain_groups(w),
+           commands: &commands(c.instance, &1),
+           watch: pid.(:watch),
+           press: press(c, w)
+         }
+       end},
+      # After `Sessions`, `Mailbox` and the `Scheduler`, and before `MCP`, whose `start_main`
+      # it serves: it declares the config's main sessions before it answers its start.
+      {:mains,
+       fn pid ->
+         {
+           Mains,
+           # The operator answers a main session's held permission request through it.
+           # A checkout's rename and an import's rows are acts (F-156). A resume reads its
+           # row's account's windows as the Scheduler does, through a connection of its own.
+           # The operator interrupts a main session's turn by Escape through it (F-258).
+           host: host,
+           home: c.home,
+           name_room: Config.name_room(c).agent,
+           db: db,
+           sessions_db: db,
+           acts: pid.(:acts),
+           programs: p,
+           reaper: pid.(:reaper),
+           sessions: pid.(:sessions),
+           mailbox: pid.(:mailbox),
+           usage: pid.(:usage),
+           allowance: &Usage.Allowance.check(w.mains_allowance, &1),
+           usable: usable(c, w, pid),
+           accounts: w.accounts,
+           projects: c.projects,
+           mains: c.mains,
+           launch: [
+             claude: c.claude,
+             env: c.env,
+             tool_timeout: c.tool_timeout,
+             model: c.main_model
+           ],
+           mcp: &issue(pid.(:mcp), &1),
+           scheduler: pid.(:scheduler),
+           lease: c.lease,
+           operator: c.operator,
+           intake: pid.(:intake),
+           intake_db: db,
+           inlet: pid.(:inlet),
+           press: press(c, w),
+           interval: every,
+           notify: notify
+         }
+       end},
+      # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381), and after
+      # `Acts` and `Mailbox`, which the operator's allow claims in and notifies through (F-385).
+      # Before `Prompts`, which decides a held denial through it (F-490d).
+      {:refusals,
+       fn pid ->
+         {Refusals,
+          host: host,
+          db: db,
+          transcripts_db: db,
+          intake_db: db,
+          sessions_db: db,
+          intake: pid.(:intake),
+          acts: pid.(:acts),
+          mailbox: {Mailbox, pid.(:mailbox)},
+          notify: notify,
+          name: {:via, Elixir.Registry, {names(c.instance), :refusals}}}
+       end},
+      # After every owner of a prompt, `Delegates` and `Mains` among them (a start that waits
+      # at a usage limit, F-196); the app finds it in the instance's `Registry`.
+      {:prompts,
+       fn pid ->
+         {
+           Prompts,
+           # A headless delegate's permission request is its fold's (F-189's new-2).
+           # Each answer is a row there (F-194), and a remedy answered `act` is read there.
+           host: host,
+           intake: pid.(:intake),
+           intake_db: db,
+           sessions: pid.(:sessions),
+           sessions_db: db,
+           mailbox: pid.(:mailbox),
+           mailbox_db: db,
+           refusals: pid.(:refusals),
+           refusals_db: db,
+           watch: pid.(:watch),
+           watch_db: db,
+           logins: pid.(:logins),
+           logins_db: db,
+           stream: pid.(:stream),
+           stream_db: db,
+           delegates: pid.(:delegates),
+           delegates_db: db,
+           mains: pid.(:mains),
+           mains_db: db,
+           acts: pid.(:acts),
+           acts_db: db,
+           press: press(c, w),
+           notify: notify,
+           name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
+         }
+       end},
+      # After `Prompts`, whose late closes it asks for: the panel's reads run here, each on
+      # read-only handles of its own, so a slow page holds no answer (F-785).
+      {:prompts_reader,
+       fn pid ->
+         paths = ~w(intake sessions mailbox refusals watch logins stream delegates mains acts)
+         name = {:via, Elixir.Registry, {names(c.instance), :prompts_reader}}
+
+         {Prompts.Reader,
+          [prompts: pid.(:prompts), host: host, intake: pid.(:intake), name: name] ++
+            for(k <- paths, do: {String.to_existing_atom(k <> "_db"), db})}
+       end},
+      # After `Mains`, whose resume it makes: the healer of an absent main (F-183). A restart
+      # of `Mains` restarts it, so the pid it holds is the live one.
+      {:absent_mains,
+       fn pid ->
+         mains = pid.(:mains)
+
+         {AbsentMains,
+          agents: w.agents,
+          acts: pid.(:acts),
+          watch: pid.(:watch),
+          mains_db: db,
+          host: host,
+          resume: &Mains.resume_main(mains, &1)}
+       end},
+      # The healer of a usage limit (F-186): after `Sessions`, which writes its phases and
+      # presses the menu, `Mailbox`, which stores its word, the `Watch`, `Mains`, which
+      # resumes a gone main with the word under its lease, `Delegates`, whose delegate's word
+      # it is (F-187), and the `Mover`, which moves a limit far from its reset (F-191).
+      {:limits,
+       fn pid ->
+         {inlet, mailbox, mains} = {pid.(:inlet), pid.(:mailbox), pid.(:mains)}
+         {delegates, mover} = {pid.(:delegates), pid.(:mover)}
+         usage = pid.(:usage)
+         {transcripts, stream} = {pid.(:transcripts), pid.(:stream)}
+         sessions = pid.(:sessions)
+
+         {Limits,
+          agents: w.agents,
+          sessions: sessions,
+          acts: pid.(:acts),
+          watch: pid.(:watch),
+          host: host,
+          press: &Sessions.press_limit(sessions, &1, &2, press: press(c, w)),
+          transcript: &Transcripts.session(transcripts, &1, &2),
+          folds: fn -> Stream.rows(stream) end,
+          look: &Inlet.look(inlet, &1.name, &1.release),
+          word: &Mailbox.notify(mailbox, &1, &2, key: &3, kind: :notice),
+          resume: &resume_limited(mains, &1),
+          go_on: &Delegates.go_on(delegates, &1, &2, &3, &4),
+          room: &Mover.room(mover, &1.name),
+          move: &Mover.move(mover, &1, &2, to: &3, act: &4),
+          usage: fn -> Usage.readings(usage) end}
+       end},
+      # The healer of a background command that hangs after its delegate's report (F-184):
+      # it reads `Stream`'s folds and ends a group by its record. A hung command writes
+      # nothing, so no cue comes: it reads at the interval too (F-189's new-4).
+      {:stuck_backgrounds,
+       fn pid ->
+         stream = pid.(:stream)
+
+         {StuckBackgrounds,
+          agents: w.agents,
+          folds: fn -> with {:ok, %{rows: rows}} <- Stream.rows(stream), do: {:ok, rows} end,
+          acts: pid.(:acts),
+          watch: pid.(:watch),
+          host: host,
+          holder: w.holder,
+          programs: w.programs,
+          interval: every}
+       end},
+      # The detector of an agent's hooks gone quiet (F-184): shown only, with no remedy. A
+      # silence sends no cue, so it reads at the interval too.
+      {:hooks_silent,
+       fn pid ->
+         {HooksSilent,
+          agents: w.agents,
+          transcripts: pid.(:transcripts),
+          intake_db: db,
+          watch: pid.(:watch),
+          host: host,
+          interval: every}
+       end},
+      # The reader of a person's interventions (F-194): each a row in `Acts`, read from the
+      # hooks' prompts and the transcripts' interrupt lines, for the metrics.
+      {:interventions,
+       fn pid ->
+         {Interventions,
+          [
+            agents: w.agents,
             transcripts: pid.(:transcripts),
-            accounts: w.accounts,
-            inlet: pid.(:inlet),
-            registry: pid.(:registry),
-            home: c.home,
-            os: Programs.os(p),
-            acts: pid.(:acts),
-            sessions: pid.(:sessions),
-            delegate: &Delegates.Work.delegate(w.seats, &1),
-            marked: &Logins.marked(pid.(:logins), &1, timeout: 5_000),
-            notify: notify}
-         end},
-        {:delegates,
-         fn pid ->
-           {
-             Delegates,
-             # A headless turn that ends on a lost login marks its account (F-570).
-             host: host,
-             name_room: Config.name_room(c).agent,
-             db: db,
-             sessions_db: db,
-             sessions: pid.(:sessions),
-             stream: pid.(:stream),
-             usage: pid.(:usage),
-             accounts: w.accounts,
-             transcripts: pid.(:transcripts),
-             registry: pid.(:registry),
-             inlet: pid.(:inlet),
-             press: press(c, w),
-             intake: pid.(:intake),
-             intake_db: db,
-             mailbox: pid.(:mailbox),
-             launch: [claude: c.claude, env: c.env, tool_timeout: c.tool_timeout],
-             projects: c.projects,
-             mcp: &issue(pid.(:mcp), &1),
-             head: &worktree_head(w, &1, &2),
-             acts: pid.(:acts),
-             start_id: w.start_id,
-             scheduler: pid.(:scheduler),
-             lease: c.lease,
-             usable: usable(c, w, pid),
-             logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
-             notify: notify
-           }
-         end},
-        # After `Delegates`, whose launch a delegate's move resumes with.
-        {:mover,
-         fn pid ->
-           {
-             Mover,
-             # F-690: the drain names the session's background commands and escalates once.
-             # By its name, read at each call: `Backgrounds` starts after the `Mover` (F-888).
-             host: host,
-             sessions: pid.(:sessions),
-             sessions_db: db,
-             mailbox: pid.(:mailbox),
-             accounts: w.accounts,
-             usage: pid.(:usage),
-             acts: pid.(:acts),
-             usable: usable(c, w, pid),
-             account_check: AccountCheck.function(c.account_check, pid),
-             launch: &launch(c, w, pid, &1, &2),
-             programs: &launchable(c, &1),
-             facts: &refresh_facts(w, pid, &1, &2),
-             groups: drain_groups(w),
-             commands: &commands(c.instance, &1),
-             watch: pid.(:watch),
-             press: press(c, w)
-           }
-         end},
-        # After `Sessions`, `Mailbox` and the `Scheduler`, and before `MCP`, whose `start_main`
-        # it serves: it declares the config's main sessions before it answers its start.
-        {:mains,
-         fn pid ->
-           {
-             Mains,
-             # The operator answers a main session's held permission request through it.
-             # A checkout's rename and an import's rows are acts (F-156). A resume reads its
-             # row's account's windows as the Scheduler does, through a connection of its own.
-             # The operator interrupts a main session's turn by Escape through it (F-258).
-             host: host,
-             home: c.home,
-             name_room: Config.name_room(c).agent,
-             db: db,
-             sessions_db: db,
-             acts: pid.(:acts),
-             programs: p,
-             reaper: pid.(:reaper),
-             sessions: pid.(:sessions),
-             mailbox: pid.(:mailbox),
-             usage: pid.(:usage),
-             allowance: &Usage.Allowance.check(w.mains_allowance, &1),
-             usable: usable(c, w, pid),
-             accounts: w.accounts,
-             projects: c.projects,
-             mains: c.mains,
-             launch: [
-               claude: c.claude,
-               env: c.env,
-               tool_timeout: c.tool_timeout,
-               model: c.main_model
-             ],
-             mcp: &issue(pid.(:mcp), &1),
-             scheduler: pid.(:scheduler),
-             lease: c.lease,
-             operator: c.operator,
-             intake: pid.(:intake),
-             intake_db: db,
-             inlet: pid.(:inlet),
-             press: press(c, w),
-             interval: every,
-             notify: notify
-           }
-         end},
-        # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381), and after
-        # `Acts` and `Mailbox`, which the operator's allow claims in and notifies through (F-385).
-        # Before `Prompts`, which decides a held denial through it (F-490d).
-        {:refusals,
-         fn pid ->
-           {Refusals,
-            host: host,
-            db: db,
-            transcripts_db: db,
-            intake_db: db,
-            sessions_db: db,
             intake: pid.(:intake),
-            acts: pid.(:acts),
-            mailbox: {Mailbox, pid.(:mailbox)},
-            notify: notify,
-            name: {:via, Elixir.Registry, {names(c.instance), :refusals}}}
-         end},
-        # After every owner of a prompt, `Delegates` and `Mains` among them (a start that waits
-        # at a usage limit, F-196); the app finds it in the instance's `Registry`.
-        {:prompts,
-         fn pid ->
-           {
-             Prompts,
-             # A headless delegate's permission request is its fold's (F-189's new-2).
-             # Each answer is a row there (F-194), and a remedy answered `act` is read there.
-             host: host,
-             intake: pid.(:intake),
-             intake_db: db,
-             sessions: pid.(:sessions),
-             sessions_db: db,
-             mailbox: pid.(:mailbox),
-             mailbox_db: db,
-             refusals: pid.(:refusals),
-             refusals_db: db,
-             watch: pid.(:watch),
-             watch_db: db,
-             logins: pid.(:logins),
-             logins_db: db,
-             stream: pid.(:stream),
-             stream_db: db,
-             delegates: pid.(:delegates),
-             delegates_db: db,
-             mains: pid.(:mains),
-             mains_db: db,
-             acts: pid.(:acts),
-             acts_db: db,
-             press: press(c, w),
-             notify: notify,
-             name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
-           }
-         end},
-        # After `Prompts`, whose late closes it asks for: the panel's reads run here, each on
-        # read-only handles of its own, so a slow page holds no answer (F-785).
-        {:prompts_reader,
-         fn pid ->
-           paths = ~w(intake sessions mailbox refusals watch logins stream delegates mains acts)
-           name = {:via, Elixir.Registry, {names(c.instance), :prompts_reader}}
-
-           {Prompts.Reader,
-            [prompts: pid.(:prompts), host: host, intake: pid.(:intake), name: name] ++
-              for(k <- paths, do: {String.to_existing_atom(k <> "_db"), db})}
-         end},
-        # After `Mains`, whose resume it makes: the healer of an absent main (F-183). A restart
-        # of `Mains` restarts it, so the pid it holds is the live one.
-        {:absent_mains,
-         fn pid ->
-           mains = pid.(:mains)
-
-           {AbsentMains,
-            agents: w.agents,
-            acts: pid.(:acts),
-            watch: pid.(:watch),
-            mains_db: db,
-            host: host,
-            resume: &Mains.resume_main(mains, &1)}
-         end},
-        # The healer of a usage limit (F-186): after `Sessions`, which writes its phases and
-        # presses the menu, `Mailbox`, which stores its word, the `Watch`, `Mains`, which
-        # resumes a gone main with the word under its lease, `Delegates`, whose delegate's word
-        # it is (F-187), and the `Mover`, which moves a limit far from its reset (F-191).
-        {:limits,
-         fn pid ->
-           {inlet, mailbox, mains} = {pid.(:inlet), pid.(:mailbox), pid.(:mains)}
-           {delegates, mover} = {pid.(:delegates), pid.(:mover)}
-           usage = pid.(:usage)
-           {transcripts, stream} = {pid.(:transcripts), pid.(:stream)}
-           sessions = pid.(:sessions)
-
-           {Limits,
-            agents: w.agents,
-            sessions: sessions,
-            acts: pid.(:acts),
-            watch: pid.(:watch),
-            host: host,
-            press: &Sessions.press_limit(sessions, &1, &2, press: press(c, w)),
-            transcript: &Transcripts.session(transcripts, &1, &2),
-            folds: fn -> Stream.rows(stream) end,
-            look: &Inlet.look(inlet, &1.name, &1.release),
-            word: &Mailbox.notify(mailbox, &1, &2, key: &3, kind: :notice),
-            resume: &resume_limited(mains, &1),
-            go_on: &Delegates.go_on(delegates, &1, &2, &3, &4),
-            room: &Mover.room(mover, &1.name),
-            move: &Mover.move(mover, &1, &2, to: &3, act: &4),
-            usage: fn -> Usage.readings(usage) end}
-         end},
-        # The healer of a background command that hangs after its delegate's report (F-184):
-        # it reads `Stream`'s folds and ends a group by its record. A hung command writes
-        # nothing, so no cue comes: it reads at the interval too (F-189's new-4).
-        {:stuck_backgrounds,
-         fn pid ->
-           stream = pid.(:stream)
-
-           {StuckBackgrounds,
-            agents: w.agents,
-            folds: fn -> with {:ok, %{rows: rows}} <- Stream.rows(stream), do: {:ok, rows} end,
-            acts: pid.(:acts),
-            watch: pid.(:watch),
-            host: host,
-            holder: w.holder,
-            programs: w.programs,
-            interval: every}
-         end},
-        # The detector of an agent's hooks gone quiet (F-184): shown only, with no remedy. A
-        # silence sends no cue, so it reads at the interval too.
-        {:hooks_silent,
-         fn pid ->
-           {HooksSilent,
-            agents: w.agents,
-            transcripts: pid.(:transcripts),
-            intake_db: db,
-            watch: pid.(:watch),
-            host: host,
-            interval: every}
-         end},
-        # The reader of a person's interventions (F-194): each a row in `Acts`, read from the
-        # hooks' prompts and the transcripts' interrupt lines, for the metrics.
-        {:interventions,
-         fn pid ->
-           {Interventions,
-            [
-              agents: w.agents,
-              transcripts: pid.(:transcripts),
-              intake: pid.(:intake),
-              intake_db: db,
-              mailbox_db: db,
-              acts: pid.(:acts),
-              host: host
-            ] ++ place_every(c)}
-         end},
-        # The reader of lost logins in the hooks' rows (F-857): a session's `StopFailure` that
-        # names `authentication_failed` marks its account, and its later `Stop` clears it.
-        {:login_events,
-         fn pid ->
-           {LoginEvents,
-            [intake: pid.(:intake), intake_db: db, logins: pid.(:logins), host: host] ++
-              place_every(c)}
-         end},
-        # Who started each background command, and what still runs (F-888). A parked subagent's
-        # commands are told of to its session; none is ended.
-        {:backgrounds,
-         fn pid ->
-           mailbox = pid.(:mailbox)
-
-           {Backgrounds,
-            [
-              intake: pid.(:intake),
-              intake_db: db,
-              db: db,
-              agents: w.agents,
-              host: host,
-              holder: w.holder,
-              programs: w.programs,
-              tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
-              notify: notify,
-              caf_run: Runs.wrapper(w.runs),
-              runs: &Runs.Follow.called(pid.(:runs_follow), &1),
-              name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
-            ] ++ place_every(c)}
-         end},
-        {:hosts,
-         fn _ -> {Hosts, hosts: c.hosts, dir: Config.path(c, "parts/hosts"), pool: c.pool} end},
-        {:copies,
-         fn _ ->
-           {Copies,
-            [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
-              [checkouts: checkouts(c), setups: setups(c), in_use: &copies_in_use(c, &1)] ++
-              git(c)}
-         end},
-        {:jobs,
-         fn pid ->
-           {Jobs,
-            [
-              dir: Config.path(c, Places.part(:jobs)),
-              copies: pid.(:copies),
-              hosts: hosts.(pid),
-              # A late end is stored in its job's row, which `Jobs` marks told: the app's own
-              # caller of the run reads it there, on the `jobs` cue.
-              on_late_end: fn _late -> :ok end,
-              # A job started by key wakes its starter once (F-576).
-              on_end: &wake_starter(fn -> pid.(:mailbox) end, &1),
-              scheduler: pid.(:scheduler),
-              nice: Config.nices(c),
-              acts: pid.(:acts)
-            ] ++ jobs_pool(w) ++ notify_every}
-         end},
-        # Right after `Jobs`, whose rows it reads (F-456): at its start it follows every run on
-        # another host still open, and tells each run's waiter its end through `Mailbox`.
-        {:runs_follow,
-         fn pid ->
-           {
-             Runs.Follow,
-             # Where a stopped wrapper marks its run's cancel (F-879).
-             dir: Config.path(c, Places.part(:runs)),
-             jobs: pid.(:jobs),
-             cancels: Runs.cancels(w.runs),
-             tell: &tell_run(fn -> pid.(:mailbox) end, &1)
-           }
-         end},
-        # Right after `Jobs` and its follow, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
-        # its stop ends each run on another host's stream `ended unknown stopping`, the job left
-        # running as a restart leaves it, before the listener would cut it (F-354).
-        {:runs_drain, fn _ -> {Runs.Drain, timeout: drain_timeout(c)} end},
-        {:services,
-         fn pid ->
-           {Services,
-            [
-              dir: Config.path(c, Places.part(:services)),
-              copies: pid.(:copies),
-              grants: grants,
-              ended: &Sessions.Agents.ended?(Sessions.Agents.get(w.agents, &1)),
-              hosts: hosts.(pid),
-              workstation: host,
-              acts: pid.(:acts),
-              nice: Config.nice(c, nil),
-              # F-710: a follow's fetch runs with the home's tool environment, its git
-              # credentials; its swap or failure is a notice to the owner; and the poll catches
-              # a merge no `merge` call woke, or one that met a follow under way.
-              follow_env: c.env.tools,
-              tell: &tell_service(fn -> pid.(:mailbox) end, &1, &2),
-              follow_poll: @follow_poll
-            ] ++ notify_every}
-         end},
-        # Right after `Services`, so `rest_for_one` ends the follows a merge woke (F-710) with
-        # it; a follow's claim then goes at the next settle.
-        {:follows, fn _ -> {Task.Supervisor, []} end},
-        # Records (F-430): before `MCP`, whose `records` verb, the extension the library ships,
-        # calls it when the app registers that extension. A hand move's mover is who the caller
-        # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
-        # Its request rule (F-430b) reads `Intake`'s prompts and `Mailbox`'s rows, and keeps its
-        # place in the prompts with the host's `Intake`. Its moves by events (F-431) read the
-        # starts of `Delegates`' rows on their cues.
-        {:records,
-         fn pid ->
-           {Records,
-            db: db,
-            notify: notify,
-            role: role(grants),
             intake_db: db,
             mailbox_db: db,
-            delegates_db: db,
+            acts: pid.(:acts),
+            host: host
+          ] ++ place_every(c)}
+       end},
+      # The reader of lost logins in the hooks' rows (F-857): a session's `StopFailure` that
+      # names `authentication_failed` marks its account, and its later `Stop` clears it.
+      {:login_events,
+       fn pid ->
+         {LoginEvents,
+          [intake: pid.(:intake), intake_db: db, logins: pid.(:logins), host: host] ++
+            place_every(c)}
+       end},
+      # Who started each background command, and what still runs (F-888). A parked subagent's
+      # commands are told of to its session; none is ended.
+      {:backgrounds,
+       fn pid ->
+         mailbox = pid.(:mailbox)
+
+         {Backgrounds,
+          [
+            intake: pid.(:intake),
+            intake_db: db,
+            db: db,
+            agents: w.agents,
             host: host,
-            agent: &Sessions.Agents.by_session(w.agents, &1, &2),
-            intake: fn -> pid.(:intake) end}
-         end}
-      ] ++
+            holder: w.holder,
+            programs: w.programs,
+            tell: &Mailbox.notify(mailbox, &1, &2, [kind: :notice] ++ &3),
+            notify: notify,
+             caf_run: Runs.wrapper(w.runs),
+             runs: &Runs.Follow.called(pid.(:runs_follow), &1),
+            name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
+          ] ++ place_every(c)}
+       end},
+      {:hosts,
+       fn _ -> {Hosts, hosts: c.hosts, dir: Config.path(c, "parts/hosts"), pool: c.pool} end},
+      {:copies,
+       fn _ ->
+         {Copies,
+          [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
+            [checkouts: checkouts(c), setups: setups(c), in_use: &copies_in_use(c, &1)] ++
+            git(c)}
+       end},
+      {:jobs,
+       fn pid ->
+         {Jobs,
+          [
+            dir: Config.path(c, Places.part(:jobs)),
+            copies: pid.(:copies),
+            hosts: hosts.(pid),
+            # A late end is stored in its job's row, which `Jobs` marks told: the app's own
+            # caller of the run reads it there, on the `jobs` cue.
+            on_late_end: fn _late -> :ok end,
+            # A job started by key wakes its starter once (F-576).
+            on_end: &wake_starter(fn -> pid.(:mailbox) end, &1),
+            scheduler: pid.(:scheduler),
+            nice: Config.nices(c),
+            acts: pid.(:acts)
+          ] ++ jobs_pool(w) ++ notify_every}
+       end},
+      # Right after `Jobs`, whose rows it reads (F-456): at its start it follows every run on
+      # another host still open, and tells each run's waiter its end through `Mailbox`.
+      {:runs_follow,
+       fn pid ->
+         {
+           Runs.Follow,
+           # Where a stopped wrapper marks its run's cancel (F-879).
+           dir: Config.path(c, Places.part(:runs)),
+           jobs: pid.(:jobs),
+           cancels: Runs.cancels(w.runs),
+           tell: &tell_run(fn -> pid.(:mailbox) end, &1)
+         }
+       end},
+      # Right after `Jobs` and its follow, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
+      # its stop ends each run on another host's stream `ended unknown stopping`, the job left
+      # running as a restart leaves it, before the listener would cut it (F-354).
+      {:runs_drain, fn _ -> {Runs.Drain, timeout: drain_timeout(c)} end},
+      {:services,
+       fn pid ->
+         {Services,
+          [
+            dir: Config.path(c, Places.part(:services)),
+            copies: pid.(:copies),
+            grants: grants,
+            ended: &Sessions.Agents.ended?(Sessions.Agents.get(w.agents, &1)),
+            hosts: hosts.(pid),
+            workstation: host,
+            acts: pid.(:acts),
+            nice: Config.nice(c, nil),
+            # F-710: a follow's fetch runs with the home's tool environment, its git
+            # credentials; its swap or failure is a notice to the owner; and the poll catches
+            # a merge no `merge` call woke, or one that met a follow under way.
+            follow_env: c.env.tools,
+            tell: &tell_service(fn -> pid.(:mailbox) end, &1, &2),
+            follow_poll: @follow_poll
+          ] ++ notify_every}
+       end},
+      # Right after `Services`, so `rest_for_one` ends the follows a merge woke (F-710) with
+      # it; a follow's claim then goes at the next settle.
+      {:follows, fn _ -> {Task.Supervisor, []} end},
+      # Records (F-430): before `MCP`, whose `records` verb, the extension the library ships,
+      # calls it when the app registers that extension. A hand move's mover is who the caller
+      # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
+      # Its request rule (F-430b) reads `Intake`'s prompts and `Mailbox`'s rows, and keeps its
+      # place in the prompts with the host's `Intake`. Its moves by events (F-431) read the
+      # starts of `Delegates`' rows on their cues.
+      {:records,
+       fn pid ->
+         {Records,
+          db: db,
+          notify: notify,
+          role: role(grants),
+          intake_db: db,
+          mailbox_db: db,
+          delegates_db: db,
+          host: host,
+          agent: &Sessions.Agents.by_session(w.agents, &1, &2),
+          intake: fn -> pid.(:intake) end}
+       end}
+    ] ++
       repo_acts(c, w, grants) ++
       [
         # The app's extensions are made here, from the config's modules, each given the live
@@ -3611,8 +3683,8 @@ defmodule CodingAgentFramework do
   # its ssh files, then the variables that point gh, git, ssh and the XDG directories there, in
   # every launch and every project's environment (git and the setup). A tree that runs no agent
   # has no tool home, and needs neither gh nor ssh-keygen (F-201): its jobs get `env`'s PATH.
-  defp tools(%Config{agents: false} = c, _programs),
-    do: {:ok, %{c | env: Map.put(c.env, :tools, [])}}
+  defp tools(%Config{agents: false} = c, _programs), do: no_tools(c)
+  defp tools(%Config{role: :node} = c, _programs), do: no_tools(c)
 
   defp tools(c, programs) do
     projects =
@@ -3656,6 +3728,9 @@ defmodule CodingAgentFramework do
       end
     end)
   end
+
+  # A node runs no agent yet, so its login check needs no git, gh or ssh of its own.
+  defp no_tools(c), do: {:ok, %{c | env: Map.put(c.env, :tools, [])}}
 
   # F-351: a reader gives its place at least each half of `Intake`'s `place_stale`, and at
   # most a day apart, so a place goes stale only once the reader has been gone the bound less

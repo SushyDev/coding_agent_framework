@@ -583,6 +583,54 @@ defmodule CodingAgentFramework.PromptsTest do
     assert p.opened_at == 1_000
   end
 
+  # F-891: one account lost on two other hosts is two prompts beside the workstation's own, whose
+  # id is the one an earlier build gave it, so its open prompt and a stored answer stay its own.
+  test "an account logged out on three hosts is three prompts, each closed by its own host",
+       ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+    {:ok, conn} = Logins.Table.open(db)
+    out = %{state: "logged_out", checked_at: 1_000, refused_at: 1_000}
+    Logins.Table.put(conn, "work", out)
+
+    tell = fn host, n, state, at ->
+      body = %{"account" => "work", "state" => state, "refused_at" => at}
+      fact = %{kind: "login", n: n, body: body}
+      {:ok, [], [cue]} = Logins.Hosts.apply_fact(conn, "test", host, fact)
+      cue
+    end
+
+    run = fn _ -> {:ok, %{status: 0, output: ~s({"loggedIn": true})}} end
+    logins = start_supervised!({Logins, accounts: accounts, host: "test", db: db, run: run})
+    :ok = stop_supervised(Prompts)
+    prompts = start_supervised!({Prompts, ctx.popts ++ [logins: logins, logins_db: db]})
+    ctx = %{ctx | prompts: prompts}
+    assert cued(ctx) == ["login:work:1000"]
+
+    Prompts.cue(prompts, tell.("mac", 1, "logged_out", 2_000))
+    assert cued(ctx) == ["login:mac:work:2000"]
+    Prompts.cue(prompts, tell.("pi", 1, "expired", 3_000))
+    assert cued(ctx) == ["login:pi:work:3000"]
+
+    assert {:ok, [own, mac, pi]} = Prompts.read(prompts, kind: "login")
+    assert own.id == "login:work:1000" and own.text =~ "account work is not logged in ("
+    assert mac.text =~ "account work is not logged in on host mac (logged_out)"
+    assert pi.text =~ "on host pi (expired)"
+
+    # Another host's check is not the instance's to run: the prompt stays open.
+    assert {:refused, {:on_host, "mac"}} = Prompts.answer(prompts, mac.id, "check", "sam")
+    assert {:ok, [_, %{id: "login:mac:work:2000"}, _]} = Prompts.read(prompts, kind: "login")
+    assert {:refused, :no_prompt} = Prompts.answer(prompts, "login:nas:work:1", "check", "sam")
+
+    # Its own host tells it logged in, and the other two stay.
+    Prompts.cue(prompts, tell.("mac", 2, "logged_in", nil))
+    assert cued(ctx) == [mac.id]
+    assert {:refused, :settled} = Prompts.answer(prompts, mac.id, "check", "sam")
+    assert {:ok, [%{id: "login:work:1000"}, _]} = Prompts.read(prompts, kind: "login")
+    assert {:ok, :logged_in} = Prompts.answer(prompts, own.id, "check", "sam")
+    assert {:ok, [%{id: "login:pi:work:3000"}]} = Prompts.read(prompts, kind: "login")
+  end
+
   # Prompt.tla's AnswerNow and WithdrawNow: an ask is answered or withdrawn, once.
   test "an ask is answered once, or withdrawn once", ctx do
     q = %{
