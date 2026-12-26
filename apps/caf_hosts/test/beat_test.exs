@@ -294,6 +294,34 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     assert Hosts.pool_hosts(%{"box" => %{host: c.sshd.host, dir: "/caf"}}) == []
   end
 
+  # F-940: `Hosts` answers nothing, as while it waits for a busy store.
+  test "a beat started while Hosts does not answer stays up, and beats once it does", c do
+    hosts = hosts(c)
+    :ok = :sys.suspend(hosts)
+    log_opts = [format: "$metadata$message\n", metadata: [:pid]]
+
+    {pid, log} =
+      ExUnit.CaptureLog.with_log(log_opts, fn ->
+        pid = beat(c, hosts, again_after: 50)
+        ref = Process.monitor(pid)
+
+        # A second timer comes only after a second question met no answer.
+        :erlang.trace(pid, true, [:receive])
+        for _ <- 1..2, do: assert_receive({:trace, ^pid, :receive, :beat_of}, scaled(20_000))
+        :erlang.trace(pid, false, [:receive])
+        refute_received {:beat, _, _}
+        :ok = :sys.resume(hosts)
+
+        assert_receive {:beat, "box", {:ok, _}}, scaled(20_000)
+        refute_received {:DOWN, ^ref, _, _, _}
+        pid
+      end)
+
+    own = "pid=#{:erlang.pid_to_list(pid)} "
+    said = log |> String.split("\n") |> Enum.filter(&(&1 =~ own))
+    assert [_once] = Enum.filter(said, &(&1 =~ "has not started"))
+  end
+
   test "a pool host without the pool's revision stops the part's start", c do
     entry = %{host: c.sshd.host, dir: "/caf", pool: true}
     opts = [hosts: %{"box" => entry}, dir: Path.join(c.dir, "hosts"), pool: %{}]

@@ -2947,6 +2947,64 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert %{busy: %{streak: 0}} = :sys.get_state(delegates)
       assert Process.alive?(delegates)
     end
+
+    # F-940: what the start writes of its own, met by a held store: an earlier build's table to
+    # rebuild, and the claims of its last life to cut.
+    for owed <- [:table, :claim] do
+      test "a start that owes its #{owed} to a held store stays up, and does it after", ctx do
+        alias CodingAgentFramework.Store
+        %{pid: pid} = acts = acts(ctx)
+        assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
+        GenServer.stop(current(ctx))
+        {:ok, claim} = Acts.claim(pid, "delegates:test", "app-unit-one", 1, :resume)
+
+        if unquote(owed) == :table do
+          for column <- ["parent", "project"],
+              do: Store.query(ctx.dtable, "ALTER TABLE delegates ADD COLUMN #{column} TEXT", [])
+        end
+
+        file = if unquote(owed) == :table, do: "caf.db", else: "acts.db"
+        {:ok, held} = Store.hold(Path.join(ctx.dir, file))
+        wait = [timeout: scaled(20_000)]
+
+        {delegates, log} =
+          own_log(fn ->
+            delegates = restart(ctx, acts: pid, again_after: 50)
+            ref = Process.monitor(delegates)
+            Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
+
+            # Its row is there, and no answer says that it is not.
+            again = ["main", "app", "unit/one", "opus", "Again.", wait]
+
+            assert {:unknown, :store_busy} =
+                     apply(Delegates, :start_delegate, [delegates | again])
+
+            assert {:unknown, :store_busy} =
+                     Delegates.fix_state(delegates, "main", "app-unit-one")
+
+            # A second timer comes only after a second try met the held store.
+            :erlang.trace(delegates, true, [:receive])
+
+            for _ <- 1..2,
+                do: assert_receive({:trace, ^delegates, :receive, :get_ready}, scaled(20_000))
+
+            :erlang.trace(delegates, false, [:receive])
+            :ok = Store.let_go(held)
+
+            state = fn -> Delegates.fix_state(delegates, "main", "app-unit-one") end
+            assert {:ok, _} = await(state, scaled(20_000))
+            refute_received {:DOWN, ^ref, _, _, _}
+            delegates
+          end)
+
+        said = String.split(own(log, delegates), "\n")
+        assert [line] = Enum.filter(said, &(&1 =~ "its start is not done"))
+        assert line =~ ":store_busy"
+        assert Table.old_tree(ctx.dtable) == []
+        assert %{name: "app-unit-one"} = Table.get(ctx.dtable, id)
+        assert %{status: "interrupted"} = Enum.find(own_acts(acts), &(&1.id == claim))
+      end
+    end
   end
 
   test "a kill after the last reply is a finish, read from the transcript", ctx do

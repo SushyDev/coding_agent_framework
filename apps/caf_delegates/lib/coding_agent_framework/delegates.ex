@@ -196,6 +196,7 @@ defmodule CodingAgentFramework.Delegates do
 
   use GenServer
 
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Queued
   alias CodingAgentFramework.Store.Skip
   require Logger
@@ -364,8 +365,9 @@ defmodule CodingAgentFramework.Delegates do
   So it asks the `stream:` for its interval first (`Stream.interval/2`), before any row is
   changed. The ask comes right after the start, before any message is read (F-739, "A start
   waits on nothing"): a `Stream` with none stops the process with `{:bad, :stream_interval}`
-  (F-393), and a `Stream` that does not answer stops it with that call's `{:unknown, reason}`'s
-  reason. Its supervisor restarts it. The same goes for `transcripts:` and for `registry:` when
+  (F-393), and its supervisor restarts it. A `Stream` that does not answer, or a busy store,
+  leaves the start owed (F-940): one warning is logged, it is tried again each `again_after:`,
+  and until it is done every call answers `{:unknown, :store_busy}`. The same goes for `transcripts:` and for `registry:` when
   given (`{:bad, :transcripts_interval}` and `{:bad, :registry_interval}`, F-877): their readers
   tell which transcripts and session files moved.
   """
@@ -950,6 +952,10 @@ defmodule CodingAgentFramework.Delegates do
           # F-860: the timer that brings a seat pass that did not finish (`Queued.again/4`).
           seats_again: nil,
           again_after: Keyword.get(opts, :again_after, 5_000),
+          # F-940 (`StartQueue.tla`'s `ready`): whether the start's own step is done, and the
+          # timer that brings its next try.
+          ready: false,
+          ready_again: nil,
           long_settle: Keyword.get(opts, :long_settle, @long_settle)
         })
 
@@ -985,24 +991,48 @@ defmodule CodingAgentFramework.Delegates do
   defp hand_over(sessions, entries), do: Sessions.adopt_tree(sessions, entries)
 
   # The calls to `Stream` and `Sessions` come after the start (F-739, "A start waits on
-  # nothing"), before any message is read. The interval is asked first, so a refusal changes no
-  # row; any answer but `:ok` stops this process, which its supervisor restarts.
+  # nothing"), before any message is read. A refusal stops this process, which its supervisor
+  # restarts. An unknown, as by a busy store, leaves the whole step owed (F-940, `StartQueue.tla`'s
+  # `UpBusy`): each part of it can run again, and until it is done no call or cue is served.
   @impl true
-  def handle_continue(:settle, s) do
+  def handle_continue(:settle, s), do: get_ready(s)
+
+  defp get_ready(s) do
+    case prepared(s) do
+      :ok ->
+        settle_first(%{s | ready: true})
+
+      {:refused, reason} ->
+        {:stop, reason, s}
+
+      {:unknown, why} = unknown ->
+        if s.ready_again == nil do
+          Logger.warning(
+            "Delegates: its start is not done: #{inspect(why)}; it tries again each " <>
+              "#{s.again_after} ms, and calls answer {:unknown, :store_busy} until then"
+          )
+        end
+
+        again = Queued.again(unknown, s.ready_again, :get_ready, s.again_after)
+        {:noreply, %{s | ready_again: again}}
+    end
+  end
+
+  # The interval is asked first, so a refusal changes no row. A resume this process's last life
+  # claimed and never saw answered ended with its call; no claim of this life is made before.
+  defp prepared(s) do
     with :ok <- reads_alone(Stream.interval(s.stream, timeout: @call), :stream_interval),
          :ok <- reads_alone(Transcripts.interval(s.transcripts), :transcripts_interval),
          :ok <- reads_alone(registry_interval(s.registry), :registry_interval),
          {:ok, _} <- hand_over(s.sessions, Table.old_tree(s.db)),
-         :ok <- Table.rebuild(s.db) do
-      settle_first(s)
-    else
-      {_, reason} -> {:stop, reason, s}
-    end
+         :ok <- Table.rebuild(s.db),
+         {:ok, _} <- if(s.acts, do: Acts.interrupt(s.acts, actor(s)), else: {:ok, []}),
+         do: :ok
+  rescue
+    _ in Store.Busy -> {:unknown, :store_busy}
   end
 
   defp settle_first(s) do
-    # A resume this process's last life claimed and never saw answered ended with its call.
-    if s.acts, do: Acts.interrupt(s.acts, actor(s))
     # F-360 (F-355's new-4): no `Stream.read` first. It made every call to a restarted process,
     # a fix's among them, wait up to 5 s for it. The first settle reads `Stream`'s rows as last
     # folded, as every settle does; `Stream` reads each log on its own interval and cues what
@@ -1074,7 +1104,9 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # The first settle and seat pass read every row, so a cue before them brings nothing (F-940).
   @impl true
+  def handle_cast(_cue, %{ready: false} = s), do: {:noreply, s}
   def handle_cast(:cue, s), do: {:noreply, merged(s)}
   def handle_cast({:cue, topic}, s), do: {:noreply, merged(cued(s, topic))}
 
@@ -1258,7 +1290,11 @@ defmodule CodingAgentFramework.Delegates do
   defp effort_ok(effort),
     do: if(effort in ClaudeCLI.efforts(), do: :ok, else: {:refused, {:effort, effort}})
 
+  # Before its start is done it answers from no row: never "there is none" (F-940).
   @impl true
+  def handle_call(_request, _from, %{ready: false} = s),
+    do: {:reply, {:unknown, :store_busy}, s}
+
   def handle_call(request, from, state) do
     case late(request) do
       nil -> Skip.call(state, fn -> handle_request(request, from, state) end)
@@ -1470,6 +1506,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   def handle_info(:deadline, s), do: {:noreply, merged(s)}
+  def handle_info(:get_ready, s), do: get_ready(s)
 
   def handle_info({:lease, _request, _answer} = message, s) do
     {_ok_or_busy, s} = taken(message, s)

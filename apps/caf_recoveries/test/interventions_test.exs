@@ -107,35 +107,6 @@ defmodule CodingAgentFramework.InterventionsTest do
   # so a place 20 days old (past Intake's default bound of 14) is fresh at the next tick, and
   # the prune never warns of it.
   @tag capture_log: true
-  # F-739 (the design's "A start waits on nothing"): the reader reads its rows after its start,
-  # so a start while `Acts` does not answer returns at once. Each read then waits out its 5 s
-  # bound and stops the part. A part stopped only by its own timeouts restarts at most twice in
-  # any 5 s, so four in a row leave the tree's default budget, three in 5 s, unspent.
-  @tag timeout: 120_000
-  test "a reader started while Acts does not answer restarts within the tree's budget", ctx do
-    :ok = :sys.suspend(ctx.acts)
-    child = Supervisor.child_spec({Interventions, ctx.opts}, id: :late)
-    budget = [strategy: :rest_for_one, max_restarts: 3, max_seconds: 5]
-    tree = %{id: :tree, start: {Supervisor, :start_link, [[child], budget]}, type: :supervisor}
-    tree = start_supervised!(tree)
-    watch = Process.monitor(tree)
-
-    last =
-      Enum.reduce(1..4, nil, fn _, last ->
-        [{:late, pid, _, _}] = Supervisor.which_children(tree)
-        assert is_pid(pid) and pid != last
-        ref = Process.monitor(pid)
-        assert_receive {:DOWN, ^ref, :process, ^pid, {:timeout, 5_000}}, 15_000
-        pid
-      end)
-
-    refute_received {:DOWN, ^watch, _, _, _}
-    :ok = :sys.resume(ctx.acts)
-    [{:late, reader, _, _}] = Supervisor.which_children(tree)
-    assert reader != last
-    assert {:ok, %{recorded: []}} = Interventions.check(reader)
-  end
-
   test "an idle reader writes its place again within place_every and is never warned of", ctx do
     stop_supervised!(Interventions)
     reader = start_supervised!({Interventions, Keyword.put(ctx.opts, :place_every, 50)})
@@ -169,6 +140,39 @@ defmodule CodingAgentFramework.InterventionsTest do
       end)
 
     refute log =~ "interventions"
+  end
+
+  # F-940: the reader reads its own rows after its start (F-739). `Acts` answers nothing, as while
+  # it waits for a busy store, so each read ends at its 5 s bound. The reader stays up, and a
+  # check says that it cannot tell, never that nothing was recorded.
+  test "a reader started while Acts does not answer stays up, and reads once it does", ctx do
+    :ok = :sys.suspend(ctx.acts)
+    child = Supervisor.child_spec({Interventions, [again_after: 50] ++ ctx.opts}, id: :late)
+    log_opts = [format: "$metadata$message\n", metadata: [:pid]]
+
+    {reader, log} =
+      ExUnit.CaptureLog.with_log(log_opts, fn ->
+        reader = start_supervised!(child)
+        ref = Process.monitor(reader)
+        Interventions.cue(reader)
+        assert Interventions.check(reader, timeout: scaled(20_000)) == {:unknown, :store_busy}
+
+        # A second timer comes only after a second read met no answer.
+        :erlang.trace(reader, true, [:receive])
+        for _ <- 1..2, do: assert_receive({:trace, ^reader, :receive, :read}, scaled(20_000))
+        :erlang.trace(reader, false, [:receive])
+        :ok = :sys.resume(ctx.acts)
+
+        read = fn -> Interventions.check(reader, timeout: scaled(20_000)) end
+        assert {:ok, %{recorded: []}} = await(read, scaled(20_000))
+        refute_received {:DOWN, ^ref, _, _, _}
+        reader
+      end)
+
+    own = "pid=#{:erlang.pid_to_list(reader)} "
+    said = log |> String.split("\n") |> Enum.filter(&(&1 =~ own))
+    assert [line] = Enum.filter(said, &(&1 =~ "its start's read is not done"))
+    assert line =~ "{:timeout, 5000}"
   end
 
   defp now(ctx), do: Agent.get(ctx.clock, & &1)
