@@ -192,6 +192,40 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     refute_received {:jobs_cancel, _}
   end
 
+  # F-924, `ScriptCut.tla`'s Mark: from a request to the read that its job started.
+  test "a run whose last request is not sent is not marked, and neither is the one beside it" do
+    # Its own reads of the rows stay out of this test.
+    follow = follow(test_dir(), job("running"), interval: 600_000)
+    for id <- ["run-t1", "run-t2"], do: {:ok, _} = Follow.ask(follow, run(id, "41 x"))
+    spec = spec()
+
+    states = fn ->
+      {:ok, called} = Follow.called(follow, ["41 x"])
+      Map.new(called, &{&1.id, &1.state})
+    end
+
+    for id <- ["run-t1", "run-t2"] do
+      :ok = Follow.job(follow, id, id <> "-1", spec)
+      :ok = Follow.sent(follow, id, id <> "-1", 1)
+    end
+
+    assert states.() == %{"run-t1" => "sent", "run-t2" => "sent"}
+
+    # Its job was lost, and it asks for a host again.
+    :ok = Follow.job(follow, "run-t1", "run-t1-2", spec)
+    assert states.() == %{"run-t1" => "queued", "run-t2" => "sent"}
+    assert Follow.mark_cut(follow, ["41 x"]) == {:refused, {:queued, ["run-t1"]}}
+    for id <- ["run-t1", "run-t2"], do: {:ok, %{cut_at: nil}} = Follow.row(follow, id)
+
+    :ok = Follow.sent(follow, "run-t1", "run-t1-2", 2)
+    assert states.() == %{"run-t1" => "sent", "run-t2" => "sent"}
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+
+    # A request after the mark takes nothing back: the same mark is asked again after a restart.
+    :ok = Follow.job(follow, "run-t1", "run-t1-3", spec)
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+  end
+
   test "a mark that fails between two runs of one command marks neither" do
     dir = test_dir()
     follow = follow(dir, job("running"), [])

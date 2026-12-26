@@ -131,13 +131,14 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
     assert Follow.results(follow, "run-1", {:unwritten, "late"}) == {:refused, :not_owed}
   end
 
-  # A run whose lost job, `run-1`, was asked again as `run-1-2`, which waits in the queue.
+  # A cut run whose job, `run-1`, was lost after the mark and asked again as `run-1-2`, which waits
+  # in the queue. One that waits there first is not marked (F-924).
   defp asked_again(follow) do
     sent(follow)
+    :ok = Follow.mark_cut(follow, [@caller])
     spec = %{where: %{}, worktree: "/w", argv: ["x"], opts: []}
     :ok = Follow.job(follow, "run-1", "run-1-2", spec)
     assert %{state: "sent", job: "run-1-2"} = row(follow)
-    :ok = Follow.mark_cut(follow, [@caller])
   end
 
   # The log of `run-1`: `log/2` has none of another job.

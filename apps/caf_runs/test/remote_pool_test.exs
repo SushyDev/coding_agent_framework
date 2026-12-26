@@ -161,6 +161,12 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       lease_read: 300
     ]
 
+    follow =
+      if tags[:follow],
+        do: start_supervised!({Runs.Follow, dir: Path.join(dir, "follow"), jobs: jobs})
+
+    plug = if follow, do: [follow: fn -> follow end] ++ plug, else: plug
+
     server =
       start_supervised!(
         {Bandit, plug: {Runs.Plug, plug}, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
@@ -178,7 +184,8 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       world: world,
       jobs: jobs,
       runs: runs,
-      scheduler: scheduler
+      scheduler: scheduler,
+      follow: follow
     }
 
     for name <- ["a", "b"], do: beat(c, name)
@@ -461,6 +468,32 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     refute out =~ "started on b"
     assert {:refused, {:no_job, _}} = Jobs.row(c.jobs, "run-toolu_g1-3")
     assert {:ok, %{id: ^job, code: 3, stale: nil}} = Jobs.result(c.jobs, "run-toolu_g1")
+  end
+
+  # F-924, `ScriptCut.tla`'s Mark: the end of the wrapper would end the request's place.
+  @tag pool_units: %{"slot" => 1}, follow: true
+  test "PlaceIsKept: a run that asks the pool again reads queued and is not marked cut", c do
+    {t, job} = lose_on_a(c, "toolu_g9", "exit 3")
+    id = "run-toolu_g9"
+    {:ok, %{caller: caller}} = Runs.Follow.row(c.follow, id)
+    called = fn -> Runs.Follow.called(c.follow, [caller]) end
+    assert {:ok, _} = TestHost.await(called, &match?([%{state: "sent"}], &1), scaled(20_000))
+    expire_all_but(c, "b")
+
+    assert {:ok, _} = queued(c, ["job:#{id}-2"])
+    assert {:ok, [%{id: ^id, state: "queued", said: :open}]} = called.()
+    assert {:ok, %{state: "sent", job: asked}} = Runs.Follow.row(c.follow, id)
+    assert asked == id <> "-2"
+    assert Runs.Follow.mark_cut(c.follow, [caller]) == {:refused, {:queued, [id]}}
+    assert {:ok, %{cut_at: nil}} = Runs.Follow.row(c.follow, id)
+
+    # The lost job is the run's again, so nothing waits in the queue for it.
+    signal(c, "a", "CONT")
+    assert {:ok, _} = TestHost.await(called, &match?([%{state: "sent"}], &1), scaled(20_000))
+    assert {:ok, %{job: ^job}} = Runs.Follow.row(c.follow, id)
+    assert :ok = Runs.Follow.mark_cut(c.follow, [caller])
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{status: 3}} = Task.await(t, 60_000)
   end
 
   test "EndUnread: a lost job that ended while nobody listened gives its whole log and its exit",

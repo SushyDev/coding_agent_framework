@@ -243,7 +243,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   @doc """
   The runs whose caf-run is one of `callers` (`"<pid> <start>"`, a row's `caller`), with the cancels
   their marks ask taken first (`Runs.cancels/1`). Answers `{:ok, [%{id: id, caller: caller, state:
-  state, data: data, said: said}]}`, or `{:unknown, reason}`. `state` and `data` are the row's.
+  state, data: data, said: said}]}`, or `{:unknown, reason}`. `state` and `data` are the row's,
+  but `state` is `queued` too while a run whose job was lost asks for a host again (F-924).
   `said` is `:canceled` when the row holds a cancel, `:ended` when the run ended without one, and
   else `:open`. A run on this host has no row.
 
@@ -274,14 +275,15 @@ defmodule CodingAgentFramework.Runs.Follow do
   of these runs are marked or none is. Answers `:ok` also when no run has such a caller.
 
   `{:refused, {:ended, ids}}` names the runs that had ended with no mark, and then none is marked:
-  their end may be told already, and the command does its work after it. A run marked before its end
-  is not refused, so the same mark may be asked again.
+  their end may be told already, and the command does its work after it. `{:refused, {:queued, ids}}`
+  names those whose last request is not sent, and none is marked either: that request would end with
+  its caf-run (F-924). A run already marked is not refused, so the same mark may be asked again.
 
       Runs.Follow.mark_cut(follow, ["4242 Thu Nov 19 01:00:00 2026"])
       #=> :ok
   """
   @spec mark_cut(GenServer.server(), [String.t()]) ::
-          :ok | {:refused, {:ended, [String.t()]}} | {:unknown, term}
+          :ok | {:refused, {:ended | :queued, [String.t()]}} | {:unknown, term}
   def mark_cut(follow, callers), do: call(follow, {:mark_cut, callers})
 
   @doc """
@@ -465,14 +467,14 @@ defmodule CodingAgentFramework.Runs.Follow do
 
       _ ->
         with_row(s, id, fn row ->
-          %{row | job: job, spec: Table.spec_text(spec)}
+          %{row | job: job, spec: Table.spec_text(spec), unsent: 1}
         end)
     end
   end
 
   def handle_call({:sent, id, job, fence}, _from, s) do
     with_row(s, id, fn row ->
-      row = %{row | state: "sent", job: job, fence: fence, missing_at: nil}
+      row = %{row | state: "sent", job: job, fence: fence, missing_at: nil, unsent: nil}
       %{row | deadline_at: now() + bound(s, row.key)}
     end)
   end
@@ -541,7 +543,7 @@ defmodule CodingAgentFramework.Runs.Follow do
             true -> :open
           end
 
-        %{id: row.id, caller: caller, state: row.state, data: row.data, said: said}
+        %{id: row.id, caller: caller, state: waits(row), data: row.data, said: said}
       end
 
     {:reply, {:ok, runs}, s}
@@ -554,10 +556,13 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   def handle_call({:mark_cut, callers}, _from, s) do
     rows = for %{caller: caller, cut_at: nil} = row <- Table.all(s.db), caller in callers, do: row
+    ended = for %{id: id, state: state} <- rows, state in @final, do: id
+    unsent = for %{id: id, unsent: 1} <- rows, id not in ended, do: id
 
-    case for %{id: id, state: state} <- rows, state in @final, do: id do
-      [] -> {:reply, :ok, put_all(s, Enum.map(rows, &%{&1 | cut_at: now()}))}
-      ended -> {:reply, {:refused, {:ended, ended}}, s}
+    cond do
+      ended != [] -> {:reply, {:refused, {:ended, ended}}, s}
+      unsent != [] -> {:reply, {:refused, {:queued, unsent}}, s}
+      true -> {:reply, :ok, put_all(s, Enum.map(rows, &%{&1 | cut_at: now()}))}
     end
   end
 
@@ -613,6 +618,10 @@ defmodule CodingAgentFramework.Runs.Follow do
       true -> %{results: "written", results_text: text}
     end
   end
+
+  # A run whose job was lost keeps `sent` while it asks again, for the reads of that job.
+  defp waits(%{state: "sent", unsent: 1}), do: "queued"
+  defp waits(%{state: state}), do: state
 
   defp new_row(s, run) do
     first = Map.get(run, :first) || now()
@@ -905,6 +914,8 @@ defmodule CodingAgentFramework.Runs.Follow do
     # F-874: while it was queued its deadline counted its wait; from its start only its bound.
     begun = row.state == "queued"
     row = %{row | state: "sent", job: job.id, fence: job.lease, missing_at: nil, host: host}
+    # A request cut with its stream no longer waits, and its wrapper may still read this row.
+    row = %{row | unsent: nil}
     now = now()
 
     cond do
@@ -981,6 +992,7 @@ defmodule CodingAgentFramework.Runs.Follow do
       end)
 
     row = %{row | job: job, fence: nil, missing_at: nil, reruns: row.reruns + 1, state: "sent"}
+    row = %{row | unsent: nil}
     row = %{row | quiet_at: nil, host: nil}
     row = %{row | deadline_at: now() + wait}
     s = put(s, row)
