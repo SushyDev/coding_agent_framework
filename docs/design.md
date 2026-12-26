@@ -1124,7 +1124,8 @@ Code's own, which opens with a new `system`/`init` and ends with a `result` that
 message: `Stream.Fold` reads that init as a turn running, so nothing is written into it, and
 its result is told to the parent as a turn of its own (F-155), never as a second report or a
 reply (`Remedies.tla`'s `OneReport`, `Break_Remedies_LastResult`). The process meanwhile holds
-its cap and lease, and `Sessions.stop/2` refuses it `turn_running`.
+its cap and lease, and `Sessions.stop/2` refuses it `turn_running`. Only a stop `for: :now` ends a
+delegate whatever it does, by SIGTERM to its pid and start time (F-891, `StreamLink.tla`'s `Kills`).
 
 **When a delegate reads idle after a background command** (F-204, from F-196's new-6). The
 command's end and the init of the turn it begins are two events in the log, and a read can

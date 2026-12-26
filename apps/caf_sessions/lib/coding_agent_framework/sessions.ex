@@ -224,6 +224,8 @@ defmodule CodingAgentFramework.Sessions do
   alias CodingAgentFramework.Sessions.{Compaction, Tree, Turn, Worktree}
 
   @timeout 30_000
+  # The statuses of a row no process of which lives.
+  @free Table.free()
   # Each short git command of a worktree. The add has bounds of its own (`Tree.bound/1`).
   @git 10_000
   # The fetch of the remote trunk before a new branch's add, which reaches over the network.
@@ -506,6 +508,13 @@ defmodule CodingAgentFramework.Sessions do
   refusal: `{:not_idle, status}`, `{:sending, ids}`, `{:box, box}` for a draft, `{:not_idle,
   screen_state}`, `{:unread, reason}` (`{:unread, :no_inlet}` with no `Inlet`), or `{:not_main,
   kind}` for a delegate. `force:` does not apply to it.
+
+  `for: :now` ends a delegate whatever it does (F-891, `StreamLink.tla`'s Kills): SIGTERM to its
+  process by pid and start time, with no read of its turn and no wait for a row to it. It cuts a
+  running turn, whose report is then lost, so only an end that a person or a give-up forces asks
+  for it. Its caller first takes back what has not gone in (`Stream.take_back/4`). A session
+  that is no delegate is refused `{:not_delegate, role}`. One whose row says that no process of
+  it lives answers `{:ok, :stopped}`, so a caller that asks again gets the same answer.
 
   `caller_deadline:` (F-827, `Move.tla`'s LateStopRead) is wall-clock ms on this `Sessions`'
   `clock:`, the last moment the caller takes the stop to be in time. A stop `Sessions` takes
@@ -1944,6 +1953,9 @@ defmodule CodingAgentFramework.Sessions do
       %{kind: kind} when how == :refresh and kind != "main" ->
         {:reply, {:refused, {:not_main, kind}}, state}
 
+      %{role: role} when how == :now and role != "delegate" ->
+        {:reply, {:refused, {:not_delegate, role}}, state}
+
       %{status: "running", pid: pid} = row when is_integer(pid) ->
         # StopAsked, with the stop's own deadline in the row: from here `Mailbox` marks no row
         # to the session, so a row it marked before is the only one the idle read waits for.
@@ -1995,11 +2007,15 @@ defmodule CodingAgentFramework.Sessions do
       # idle from either: its held program's record takes the SIGTERM, and the start is
       # refused once its process is gone.
       %{status: status, role: "delegate"} = row
-      when status in ~w(starting unknown) and how == :end ->
+      when status in ~w(starting unknown) and how in [:end, :now] ->
         stop_unconfirmed(state, name, row, from, deadline)
 
       nil ->
         {:reply, {:refused, :no_session}, state}
+
+      # What it asked for is so. Its caller may ask again after a restart.
+      %{status: status} when how == :now and status in @free ->
+        {:reply, {:ok, :stopped}, state}
 
       row ->
         {:reply, {:refused, {:not_running, row.status}}, state}
@@ -2126,6 +2142,10 @@ defmodule CodingAgentFramework.Sessions do
       refused -> refused
     end
   end
+
+  # An end that waits for nothing (`StreamLink.tla`'s Kills). Its caller settles the rows to it.
+  defp ask_end(state, %{role: "delegate"} = row, :now, _force),
+    do: Holder.Process.signal(state.procs, %{pid: row.pid, start: row.proc_start}, "TERM")
 
   # A handover's refresh (F-788, `Move.tla`'s RefreshRead): one read, in the move's order, then
   # the input box last, since a person may be typing into it. Its SIGTERM follows the box's
