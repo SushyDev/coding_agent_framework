@@ -124,9 +124,20 @@ defmodule CodingAgentFramework.Tracker do
 
   Option `rows:`, a list of `{topic, id}` as a cue names them, builds and copies only the agents
   those rows belong to, each with all its rows of the asked kinds (`Fold.view_of/4`; `Tracker.Join`
-  says what belongs to whom). It answers `{:ok, %{view: view, missing: rows, joined: joined}}`:
+  says what belongs to whom). It answers `{:ok, %{view: view, missing: rows, past_bound: rows,
+  joined: joined}}`:
 
   - `missing`: ids with no row now, deleted or never seen, which the `Tracker` cannot tell apart.
+    For `Intake`'s events it means only that the `Tracker` holds no such row: its whole read
+    takes the rows its views show (F-318), so an event it never showed is missing after a
+    restart while it is still in its table.
+  - `past_bound`: ids with no row in the `Tracker` of a source whose whole read is bounded by
+    a count (F-917b: `Scheduler`'s leases and `Jobs`' jobs, kinds no view of `Tree.kinds/0`
+    reads). Such a row may exist or not: the `Tracker` holds the rows the bound keeps and those
+    its cues brought since. Read it by id from the source's own table (`Scheduler.lease/3`,
+    `Jobs.Table.get/2`). An id of any other source is in `missing` when it has no row. A run
+    that waits between two jobs keeps its last job here only while that job is among the 200
+    newest ended jobs.
   - `joined`: each other named row, with the agent rows it belongs to now: `[]` for a row of no
     agent, such as an earlier session's or a lease.
 
@@ -262,7 +273,8 @@ defmodule CodingAgentFramework.Tracker do
   # A source that cannot open is still shown, with its problem, rather than stopping the boot.
   defp add_source({module, opts}, state) do
     describe = module.describe(opts)
-    fold = Fold.source(state.fold, describe.topic, describe.scope, describe.kind)
+    bounded = Map.get(describe, :bounded, false)
+    fold = Fold.source(state.fold, describe.topic, describe.scope, describe.kind, bounded)
 
     case safe(fn -> module.open(opts) end) do
       {:ok, source} ->

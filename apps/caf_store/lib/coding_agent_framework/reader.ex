@@ -337,19 +337,35 @@ defmodule CodingAgentFramework.Reader do
 
   @doc """
   A `Tracker` source's description from its options (`host:` and the option `meta.name`
-  names): the topic its reader cues on, the scope of its rows, and their kind.
+  names): the topic its reader cues on, the scope of its rows, their kind, and `meta.bounded`:
+  true for a table whose read of every row leaves out rows that are in it by a bound of count
+  (F-917b), so that a row the `Tracker` lacks is not taken as gone. A table whose `meta.all`
+  leaves out only rows no view shows (F-318) is not bounded.
   """
-  @spec describe(meta, keyword) :: %{topic: String.t(), scope: {term, String.t()}, kind: atom}
+  @spec describe(meta, keyword) :: %{
+          topic: String.t(),
+          scope: {term, String.t()},
+          kind: atom,
+          bounded: boolean
+        }
   def describe(%{name: nil} = meta, opts) do
     host = Keyword.fetch!(opts, :host)
     topic = if Map.get(meta, :host_topic, true), do: "#{meta.topic}:#{host}", else: meta.topic
-    %{topic: topic, scope: {host, meta.group}, kind: meta.kind}
+
+    %{
+      topic: topic,
+      scope: {host, meta.group},
+      kind: meta.kind,
+      bounded: Map.get(meta, :bounded, false)
+    }
   end
 
   def describe(meta, opts) do
     {host, name} = {Keyword.fetch!(opts, :host), Keyword.fetch!(opts, meta.name)}
     group = Map.get(meta, :group, "")
-    %{topic: "#{meta.topic}:#{host}:#{name}", scope: {host, group <> name}, kind: meta.kind}
+    scope = {host, group <> name}
+    topic = "#{meta.topic}:#{host}:#{name}"
+    %{topic: topic, scope: scope, kind: meta.kind, bounded: Map.get(meta, :bounded, false)}
   end
 
   @doc """

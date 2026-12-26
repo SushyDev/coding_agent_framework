@@ -44,12 +44,16 @@ defmodule CodingAgentFramework.Tracker.Fold do
   @spec new() :: t
   def new, do: %__MODULE__{}
 
-  @doc "Adds a source, `:unread` until it answers a read."
-  @spec source(t, topic, scope, atom) :: t
-  def source(fold, topic, scope, kind) do
+  @doc """
+  Adds a source, `:unread` until it answers a read. A `bounded` source's whole read answers
+  only some of its rows (F-917b), so a row the fold lacks may still be in its table.
+  """
+  @spec source(t, topic, scope, atom, boolean) :: t
+  def source(fold, topic, scope, kind, bounded \\ false) do
     entry = %{
       scope: scope,
       kind: kind,
+      bounded: bounded,
       status: :unread,
       read_at: nil,
       marked_at: nil,
@@ -358,7 +362,10 @@ defmodule CodingAgentFramework.Tracker.Fold do
   @doc """
   The view (`view/3`) of only the agents the rows `named` belong to, by `Tracker.Join`'s rule:
   those agents' own rows, and every row of the asked kinds that belongs to one of them. `sources`
-  and `age` are every source's still. `missing` lists the named ids with no row in the fold.
+  and `age` are every source's still. `missing` lists the named ids with no row in the fold,
+  of a source that reads every row: the row is gone or never was. `past_bound` lists those of a
+  bounded source (`source/5`), whose whole read answers only some rows (F-917b): such a row may
+  be in its table or not, and only a read of the source by that id tells.
   `joined` gives each other named row the agent rows it belongs to now, `[]` for none.
   Every named topic must be a source's (`needs/3`). The rows are found by the fold's index, so
   the work grows with the rows answered.
@@ -375,18 +382,21 @@ defmodule CodingAgentFramework.Tracker.Fold do
       iex> answer = Fold.view_of(fold, 1, :all, named)
       iex> for %{row: row} <- answer.view[{"h", "agents"}].agents, do: row.name
       ["a2"]
-      iex> {answer.missing, answer.joined}
-      {[{"stream:h", 9}], %{{"stream:h", 7} => [{"sessions:h", 2}], {"stream:h", 8} => []}}
+      iex> {answer.missing, answer.past_bound, answer.joined}
+      {[{"stream:h", 9}], [], %{{"stream:h", 7} => [{"sessions:h", 2}], {"stream:h", 8} => []}}
   """
   @spec view_of(t, integer, :all | [atom], [{topic, term}]) ::
           %{
             view: %{scope => map},
             missing: [{topic, term}],
+            past_bound: [{topic, term}],
             joined: %{{topic, term} => [{topic, term}]}
           }
   def view_of(fold, now, kinds, named) do
-    {held, missing} =
+    {held, absent} =
       named |> Enum.uniq() |> Enum.split_with(fn {t, id} -> is_map_key(fold.rows[t], id) end)
+
+    {past_bound, missing} = Enum.split_with(absent, fn {t, _} -> fold.sources[t].bounded end)
 
     sources = for {topic, %{kind: :agents}} <- fold.sources, do: topic
     joined = Map.new(held, &{&1, owners(fold, sources, &1)})
@@ -399,7 +409,12 @@ defmodule CodingAgentFramework.Tracker.Fold do
       Enum.map(ids, &{&1, fold.rows[topic][&1]})
     end
 
-    %{view: build(fold, now, kinds, rows_of), missing: missing, joined: joined}
+    %{
+      view: build(fold, now, kinds, rows_of),
+      missing: missing,
+      past_bound: past_bound,
+      joined: joined
+    }
   end
 
   # The agent rows a held row belongs to: an agent's row to itself alone.
