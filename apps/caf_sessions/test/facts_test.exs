@@ -43,6 +43,27 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
 
   defp kinds(facts), do: Enum.map(facts, & &1.kind)
 
+  # HostNow.tla, rules 3 and 5.
+  test "a turn that a hook brought a message into is told once the hook's end is known" do
+    turns = fn fold, more ->
+      {facts, _} = due(%{}, now(%{}, fold, more))
+      for %{kind: "turn", body: b} <- facts, do: {b["messages"], b["report"]}
+    end
+
+    {:ok, fold} = Fold.new() |> message("u1") |> Fold.hook(["u2"], 1)
+    fold = result(fold, "one", ["u1"])
+    assert turns.(fold, %{hooked?: true}) == []
+    assert turns.(fold, %{}) == [{["u1", "u2"], "one"}]
+    assert turns.(Fold.unhook(fold, ["u2"]), %{}) == [{["u1"], "one"}]
+
+    # A turn of the agent's own is the message's too, and stays when the message did not go in.
+    own = %{Fold.new() | idle: false, session_id: "s1"}
+    {:ok, fold} = Fold.hook(own, ["u2"], 1)
+    fold = result(fold, "two", [])
+    assert turns.(fold, %{}) == [{["u2"], "two"}]
+    assert turns.(Fold.unhook(fold, ["u2"]), %{}) == [{[], "two"}]
+  end
+
   test "the agent's row is told when it changed, under the fence of its run" do
     {[fact], told} = due(%{}, now(%{status: "starting"}))
     assert %{agent: "app-fix", kind: "agent", fence: 2, body: %{"status" => "starting"}} = fact
