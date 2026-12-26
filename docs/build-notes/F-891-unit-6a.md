@@ -1,0 +1,185 @@
+# F-891 unit 6a: deploying the node
+
+The plan, accepted by framework-main, and the model (6a-1). No code yet. `F-891.md` ("Unit 6a,
+deploying the node", B.5) says what is fixed. This page says who decides each step and how the work
+splits. Nothing here was tried on a host or measured.
+
+## 1. The calls
+
+Both are functions of the instance, for the app's own code and for the operator. No agent gets a tool
+for them. **The host's folder is the truth, and the instance gets no new table.** A build is a row of
+`Jobs` as well, as each job on a host is.
+
+```
+<caf home>/node/releases/<commit>/        a built release; `good` in it after its first hello
+<caf home>/node/current, previous         links to two of them
+<caf home>/node/began                     the keeper's mark: commit, boot id, count, clean or not
+<caf home>/node/failed                    the commit last given up
+<caf home>/node/lock                      an empty file, for the lock on it while it is open
+```
+
+| | `build(host, commit)` | `switch(host, commit)` |
+|---|---|---|
+| The one step that decides | The rename of the finished folder to `releases/<commit>` | The rename of the link `current`, under a lock on the host |
+| Yes | `{:ok, :built}`, also when it is there already | `{:ok, :running}`, once a hello names the commit |
+| No | `{:quiet_hours, until}`, `{:no_commit, commit}`, `{:build_failed, log}`, and what `Jobs` refuses | `{:not_built, commit}`, `{:went_back, to, log}`, `{:replaced_by, commit}` |
+| Not known | `{:unheard, since}`, `{:timeout, ms}` | The same, and `{:no_hello, commit}`: ssh answers, the node is started, no hello came |
+| The same call again meanwhile | Waits for the same job. `Jobs` has one live job for each key, here the host and the commit | Changes no link and waits for the same hello. It ends the node only if that one runs another release: then the first call was cut after its rename |
+| Another commit meanwhile | A job of its own, one after the other, since both use one copy | The later one wins. The first caller gets `replaced_by` |
+
+**A build.** The instance makes a clean worktree of the commit in its own home and `Copies` syncs it. An
+agent's worktree would bring its uncommitted files, and the commit would no longer name the build. One
+copy on each host keeps the compiled files for the next build. The app's config names the project, the
+command and the folder it makes. The job copies that folder beside its place, syncs it, and renames it.
+A build cut anywhere before the rename left nothing that counts, and the next build removes it.
+
+- The command gets the commit as `CAF_BUILD_COMMIT`. A release has no git, and a node needs its `commit:`,
+  so the app writes it into the release. A test of 6a-3: the command sees the commit that was asked for.
+- The kept compiled files are of another commit. A test of 6a-3 shows that no stale module gets into a
+  release: a file that changed between the two commits has a new time in the copy.
+- A build whose time limit reaches into the host's quiet hours is refused.
+- A build is a heavy run like any other there. It asks the pool for its place and waits behind test runs.
+
+**A switch** goes over ssh and not as an order of the link, so a node that hangs can be replaced too. The
+host's script takes the lock, checks that the release is there, sets `previous` to `current` if that one
+is good, renames `current`, and asks the user's own systemd to start the node again. That needs no root.
+
+**A restart of the instance in the middle:**
+
+| In the middle of | What is left | Who takes it up |
+|---|---|---|
+| A build, before its job began | A row that `Jobs` settles as not run | The app's next `build` |
+| A build, its job running | The job goes on: it is held on the host. `Jobs` reads its end later | The next `build` waits for that job, or finds the folder |
+| A switch, before the rename | Nothing changed | The app's next `switch` |
+| A switch, after the rename | The host goes on alone: keeper, new node, and the way back if needed | The next `switch` finds `current` named and waits for the hello |
+
+The app calls `switch` for each host after each of its own starts, so nothing is owed in the instance.
+Nothing is tried again by itself, and a host that comes back is an event the app gets.
+
+**The keeper's script**, at each start, does all of this under the switch's lock, its first read too. So
+it needs no second read, and it cannot undo a switch that came in between:
+
+1. It reads `current` and `began`. The start before counts as failed when `began` names the same commit
+   and the same boot, is not marked clean, and the release is not good. A count for another commit is zero.
+2. At two failed starts it writes `failed`, and then names `previous` again. With no `previous` it keeps
+   trying, with a growing wait of its own, and the host reads `failed`.
+3. It writes `began` for this start, lets go of the lock, and starts the node.
+
+A node that ends because it was asked to marks `began` as clean: a stop by a person or by a switch counts
+nothing. A reboot counts nothing, since the boot is another. A switch sets the count to zero. A node that
+has not opened its store and its hook socket within 60 s ends itself, not clean.
+
+**The lock** is one on an open file, so it ends with its holder, and no lock file blocks anybody. On Linux
+the script uses `flock` of the user's profile. macOS has no such command of its own, and the host module's
+profile brings the same `flock` there. A test of 6a-2 kills the holder, and the next one gets the lock.
+
+## 2. The merges
+
+| # | Merge | Lines | Needs |
+|---|---|---|---|
+| 6a-1 | The model: `NodeRelease.tla` (section 3) | 300 of TLA+ and 400 of configurations | Nothing |
+| 6a-2 | On the host: the folder, the keeper's script, good, the way back, the removal | 450 | 6a-1 |
+| 6a-3 | `build` | 400 | 6a-1 |
+| 6a-4 | `switch`, and the node's fact that says what it runs and what failed | 400 | 6a-2, and 4f for the hello on the instance |
+| 6a-5 | The host module: the node's service, with a map of variables that the app names, and Claude Code in the profile. The measurement's program | 250 | 6a-2 |
+
+systemd stops starting a service that fails too often in a short time, and then the keeper's promise
+ends. So the service of 6a-5 turns that limit off (`StartLimitIntervalSec=0`), and the growing wait is the
+script's. A check of the module's text holds it.
+
+**Unit 7's first start on a Linux host needs all five.** Only the removal of old releases may come later.
+The order is 6a-1, 6a-3, 6a-2, 6a-5, and 6a-4 once 4f is there.
+
+## 3. The model
+
+`NodeSwitch.tla` holds the agent and its hook across one switch. The rest is a spec of its own,
+`NodeRelease.tla`: in one spec each step of a build would multiply the steps of the hook. Its rules are in
+its header.
+
+| Case | Held by | Broken by |
+|---|---|---|
+| A build cut halfway | `OnlyWhole`: what is named or runs is complete | `PublishFirst` |
+| Two switches at once | `BackIsGood`: the way back leads to a good release. `CallerAnswered` | `PreviousAny`, `LockStays` |
+| A switch cut between its steps | `NodeBack`: in the end the release that is named runs | `NamedIsRun` |
+| A switch while the node is unheard | `YesIsTrue`: a yes comes from a hello of that release | `NamedIsYes` |
+| The keeper and a switch at once | `NoSwitchUndone` | `KeeperReadsFirst` |
+| What counts as a failed start | `OnlyBadIsGivenUp`: a release that is fine is never given up | `TriesStay`, `CountsBoot`, `CountsStop` |
+| A release that never comes up, or ends before its hello | `NodeBack` | `NoWayBack` |
+| `previous` missing | `FailShown` | `FailUnsaid` |
+| A removal at any time | `BackIsGood`, `OnlyWhole` | `RemovesPrevious`, `RemovesRunning`, `RemoveUnlocked` |
+
+**What writing it showed.** A switch that is cut after its rename leaves the old node running under a link
+that names the new one. The plan said that the same call again changes nothing, and that would have left it
+so for ever. Now the call looks at what runs, by `began`, and ends a node of another release. For the same
+reason the removal keeps the release that `began` names.
+
+**What it does not hold:** the keeper is one step, so a power loss between its writes is not in it. 6a-2
+writes `failed` before the link, and `began` last, and tests a stop between each two.
+
+**Checked** with `bin/check-model NodeRelease` (19 of 19) and `bin/check-model NodeSwitch` (9 of 9; only a
+comment changed there). Each break fails by the rule it stands beside in the table.
+
+| Configuration | Distinct states | Depth |
+|---|---|---|
+| `Two`: two callers, two releases that are fine | 84,476 | 36 |
+| `Same`: two callers, one release | 24,173 | 21 |
+| `Bad`: one never comes up, the other ends before its hello | 86,012 | 41 |
+| `BadThenGood`: one never comes up, the other is fine | 88,426 | 35 |
+| `FirstDeploy`: nothing to go back to | 104,597 | 33 |
+
+Each has at most two faults and `MaxTries` 2, and takes a few seconds.
+
+`KeeperReadsFirst` was too weak at first: it read the release's name before the lock and counted after it.
+A switch sets the count to zero, so that keeper never went back. It now reads both before the lock.
+
+## 4. What needs a person
+
+- **A rebuild of each host's system** with the new host module, once: the service, Claude Code, and what
+  the build needs on the user's `PATH` (nix and devenv, through the module's `packages`). A new pinned
+  Claude Code is a rebuild again.
+- **The first try and the measurement on a real host**: a person says when, and on which one.
+- **A login lent to a host**, before the first agent starts there.
+
+Nothing in `build` or `switch` needs root. I change nothing on a real host and nothing in a real caf home.
+In the tests a loop plays systemd, so the service itself is first tried by a person.
+
+**On macOS (unit 13):** a launchd job whose program lies in `/nix/store` can fail at boot with 78,
+`spawn failed`: that volume is not mounted yet, and launchd does not try again. Jobs that start through
+`/bin/wait4path /nix/store` did not fail so. The keeper there must start that way. This was read on
+another project's Mac, not by us.
+
+## 5. How releases are kept
+
+- **Three stay**: `current`, `previous`, and the newest that is built and not switched to yet. `current`
+  and `previous` never go, nor does the one that `began` names, which may still run.
+- The removal is the last step of a build, under the switch's lock. So no switch can name a release that
+  is being removed.
+- **nix must keep what a release uses.** Its Erlang and its native libraries point into `/nix/store`, and
+  a cleanup there could take them from a release in use. So each release registers its store paths as
+  roots of the user, before the rename, and they go with it. To be tried in 6a-3: that this needs no root.
+- The hook's program is text in the account's settings and no file of a release. 6a-2 checks with a test
+  that an agent started under a release goes on after that release is removed.
+
+## 6. The measurement
+
+- **Seconds from the node's end to its first answered hook.** On the host, by its own clock: a program
+  asks the hook every 100 ms, as Claude Code would, and the end is the exit of the old node's process.
+  Ten switches with an empty store and ten with a store of a busy day; the median and the longest, against
+  the 10 s of B.5. The time until the hello is noted beside it. First on a test host with the loop, then
+  once on a real one.
+- **The build's CPU time**: user and system time of the build's command and all its children, read at its
+  end. Once with an empty copy, once after a small change, and the elapsed time beside each.
+
+## The questions, and what was decided
+
+1. **May a build still run when quiet hours begin?** No: a build whose time limit reaches into the window is
+   refused `{:quiet_hours, until}`. So no build runs in the window, and the window ends no running work.
+2. **Is a release that runs but is never heard a failed one?** No. It may be the instance that is away, and
+   the hooks work. The caller gets `no_hello`, and may `switch` to the release before.
+3. **Does a build read checkouts beside its own, or private packages?** Both are refused in the first
+   version. The commit does not name the first, and a host has no forge login for the second. The app that
+   uses this needs neither.
+
+## Findings
+
+None yet.
