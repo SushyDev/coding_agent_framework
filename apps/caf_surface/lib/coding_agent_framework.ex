@@ -100,6 +100,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.Copies
   alias CodingAgentFramework.{Delegates, Feeds, Grants, Handover}
+  alias CodingAgentFramework.Deploy
   alias CodingAgentFramework.Deploy.Builder
 
   alias CodingAgentFramework.{
@@ -263,6 +264,14 @@ defmodule CodingAgentFramework do
     with :ok <- Home.Owner.check_made(c), do: start_tree(c, lock)
   end
 
+  # The store and the hooks' listener are open, and the keeper that started this node waits to read so.
+  defp opened(c) do
+    case Deploy.Folder.opened(c.home) do
+      {:refused, {:open, why}} -> Logger.error("caf: the keeper is not told: #{inspect(why)}")
+      _told_or_no_keeper -> :ok
+    end
+  end
+
   # A node (F-891) opens the hooks' listener alone, makes no folder of an instance's parts, and
   # keeps all it stores in its one file.
   defp start_tree(%Config{role: :node} = c, lock) do
@@ -289,7 +298,11 @@ defmodule CodingAgentFramework do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock, db: db}
       w = Map.merge(w, %{tmux: tmux, holder: holder, agents: agents, runs: runs})
       check = Intake.Secrets.checker(secrets)
-      Supervisor.start_link(__MODULE__, Map.put(w, :secret_check, check))
+
+      with {:ok, sup} <- Supervisor.start_link(__MODULE__, Map.put(w, :secret_check, check)) do
+        opened(c)
+        {:ok, sup}
+      end
     end
   end
 

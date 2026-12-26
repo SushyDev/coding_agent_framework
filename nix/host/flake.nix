@@ -28,6 +28,7 @@
         leak-check-runs = import ./leak-check/runs.nix { inherit pkgs; leakCheck = leakCheck pkgs; };
         leak-check-lint = pkgs.runCommand "caf-leak-check-lint" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
           shellcheck -s sh ${./leak-check/caf-leak-check.sh}
+          shellcheck -s sh ${./node/caf-node-keeper.sh}
           touch $out
         '';
       };
