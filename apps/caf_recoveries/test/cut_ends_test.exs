@@ -331,8 +331,15 @@ defmodule CodingAgentFramework.CutEndsTest do
   # The stop meets the busy store at its deadline, and `Sessions` is killed. The new one settles
   # the row.
   defp cut(ctx, stop) do
+    # The stop's first read is a message of its own: a delegate's end is written once the call
+    # waits for the exit (`:stop`), a held main session's call goes on asking (`:ask`).
+    kind = if row(ctx).role == "delegate", do: :stop, else: :ask
+
     waits = fn ->
-      if :sys.get_state(ctx.sessions, scaled(10_000)).pending["main"], do: {:ok, :waits}
+      case :sys.get_state(ctx.sessions, scaled(10_000)).pending["main"] do
+        %{kind: ^kind} -> {:ok, :waits}
+        _ -> nil
+      end
     end
 
     assert {:ok, _} = await(waits, scaled(20_000))
