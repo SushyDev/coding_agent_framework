@@ -96,14 +96,37 @@ defmodule CodingAgentFramework.BackgroundsTest do
     hook(ctx, "SubagentStop", %{"agent_id" => owner, "background_tasks" => listed})
   end
 
-  defp check(ctx), do: {:ok, _} = Backgrounds.check(ctx.part)
+  # On a loaded host a read may pass its own bound. The part then keeps what each row said, and
+  # the next read answers. So a check is made again until no row lacks its read's answer.
+  defp check(ctx) do
+    await(
+      fn ->
+        {:ok, _} = Backgrounds.check(ctx.part)
+        {:ok, rows} = Backgrounds.running(ctx.part)
+        if Enum.any?(rows, &unanswered?(ctx, &1)), do: {:not_yet, rows}, else: {:ok, rows}
+      end,
+      reads()
+    )
+  end
+
+  # The bound of a few reads of the host, each of which may take 5 s.
+  defp reads, do: scaled(20_000)
+
+  # A row's first read had no answer, or the last one did not see its client, though the test's
+  # reader of runs answers.
+  defp unanswered?(ctx, row),
+    do: row.unread == "not_read" or (row.run == "unread" and said(ctx) != :unread)
+
+  defp said(%{said: said}), do: Agent.get(said, & &1)
+  defp said(_ctx), do: nil
 
   # A process that plays the session's, on its row. The clock goes to its start, since the hooks it
   # posts come after it. Answers its port and the time.
   defp session_runs(ctx) do
     {port, pid} = command("/dev/null", "session")
     {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
-    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
+    read = fn -> Processes.read(procs, []) end
+    {:ok, %{procs: %{^pid => %{start: start}}}} = await(read, reads())
     Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
     at = System.os_time(:millisecond)
     pass(ctx, at - now(ctx))
@@ -118,12 +141,15 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   # A process ends a moment after its port closes.
   defp none_runs(ctx) do
-    await(fn ->
-      case running(ctx) do
-        [] -> {:ok, []}
-        rows -> {:not_yet, rows}
-      end
-    end)
+    await(
+      fn ->
+        case running(ctx) do
+          [] -> {:ok, []}
+          rows -> {:not_yet, rows}
+        end
+      end,
+      reads()
+    )
   end
 
   test "a subagent's command is listed with its owner and pid, and left out once it ended", ctx do
@@ -316,6 +342,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
     parks(ctx, "a1", ["b1"])
+    check(ctx)
     pass(ctx, 10_000)
 
     for answer <- [{:refused, :no_mailbox}, {:unknown, {:timeout, 1}}, {:refused, :ended}] do
@@ -456,12 +483,15 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
     Port.close(session)
 
-    await(fn ->
-      case running(ctx) do
-        [%{left_at: ^t0} = row] -> {:ok, row}
-        rows -> {:not_yet, rows}
-      end
-    end)
+    await(
+      fn ->
+        case running(ctx) do
+          [%{left_at: ^t0} = row] -> {:ok, row}
+          rows -> {:not_yet, rows}
+        end
+      end,
+      reads()
+    )
 
     assert [%{owner: nil, owner_type: nil, parked_at: nil}] = running(ctx)
     pass(ctx, 10_000)
@@ -476,7 +506,8 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert [%{task: "b1"}] = running(ctx)
     refute_received {:told, _, _, _, _}
 
-    assert {:ok, %{stopped: true}} = own.()
+    # A stop whose read had no answer may be asked again.
+    assert {:ok, %{stopped: true}} = await(own, reads())
     assert running(ctx) == []
   end
 
@@ -503,8 +534,8 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert_received {:told, "app-main", _text, "background:s1:b1:left", false}
     refute_received {:told, _, _, _, _}
 
-    assert {:ok, %{stopped: true}} =
-             Backgrounds.stop(ctx.part, "app-main", "b1", "app-main", left: true)
+    own = fn -> Backgrounds.stop(ctx.part, "app-main", "b1", "app-main", left: true) end
+    assert {:ok, %{stopped: true}} = await(own, reads())
   end
 
   # Every notice since the last call, as who was told, the key's end, and whether it wakes.
@@ -645,12 +676,15 @@ defmodule CodingAgentFramework.BackgroundsTest do
       started(ctx, task, nil)
 
       # The client starts a moment after its shell said so.
-      await(fn ->
-        case Enum.find(running(ctx), &(&1.task == task)) do
-          %{cancels_run: true} = row -> {:ok, row}
-          row -> {:not_yet, row}
-        end
-      end)
+      await(
+        fn ->
+          case Enum.find(running(ctx), &(&1.task == task)) do
+            %{cancels_run: true} = row -> {:ok, row}
+            row -> {:not_yet, row}
+          end
+        end,
+        reads()
+      )
 
       port
     end
