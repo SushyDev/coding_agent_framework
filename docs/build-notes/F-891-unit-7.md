@@ -231,6 +231,9 @@ should. On 4 workers of a loaded machine of 24 cores:
 `HostSeat_Three` has no `unknown` outcome (`Unsure = FALSE`).
 
 For 7e, `bin/check-model HostGit` again: 19 of 19. `HostGit_Again` has 26,528 distinct states now, depth 35.
+Then it got a third use of the tree (`MaxRuns = 3`). With two, no start is stopped before its order and taken
+up once more, so a late removal of use 2 never meets use 3. It passes: 141,417 states, depth 41, 7 seconds. So
+it stays among the fast ones, with that value. The breaks still have two.
 The other two have as many as before, since they have one run. The new breaks:
 
 - `MarkFirst`, the mark before the row: `AllDone` fails. The host is at use 2 and the instance at 1, so each
