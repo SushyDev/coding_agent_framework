@@ -1088,7 +1088,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
   test "LostRan: a run whose start never landed is refused, also when read past its deadline",
        c do
     first_tree(c)
-    job = %{id: "run-t6", lease: 7, host: "box", project: "app", name: "unit", began: 1}
+    job = %{id: "run-t6", lease: 7, host: "box", project: "p", name: "fix-1", began: 1}
     job = Map.merge(job, %{stale: nil, code: nil})
     never = Map.put(job, :state, "refused")
 
