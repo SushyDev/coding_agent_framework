@@ -82,7 +82,8 @@ Breaks == {
     "UnknownIsBack",    \* the instance gives a message back to the mail after `unknown`
     "WordKept",         \* an order leaves the word of the order before it
     "LateReplaced",     \* a later outcome takes the place of `late`
-    "HandsUnread"       \* the mail hands a message on without a look at its word
+    "HandsUnread",      \* the mail hands a message on without a look at its word
+    "LogOnly"           \* at an exit Stream does not look in the transcript
 }
 
 ASSUME Break \in Breaks
@@ -284,7 +285,7 @@ LosesStore ==
     /\ word' = [m \in Msgs |-> IF Open(m) THEN After(m, "unknown") ELSE word[m]]
     /\ facts' = <<>> /\ ord' = [m \in Msgs |-> "none"] /\ unsure' = {} /\ mem' = {}
     /\ fold' = [m \in Msgs |-> "none"] /\ line' = [m \in Msgs |-> "none"] /\ alive' = FALSE
-    /\ limbo' = limbo \union {m \in Msgs : fold[m] = "writing" /\ line[m] = "claimed"}
+    /\ limbo' = limbo \union {m \in Msgs \ heard : fold[m] = "writing" /\ line[m] = "claimed"}
     /\ UNCHANGED <<mail, hands, lateKnown, twiceTold, up, restarts, resumes, heard, ghosts>>
 
 -----------------------------------------------------------------------------
@@ -313,11 +314,16 @@ TurnsUp(m) ==
     /\ turns' = [turns EXCEPT ![m] = @ + 1] /\ fold' = [fold EXCEPT ![m] = "delivered"]
     /\ UNCHANGED <<instance, facts, node, alive, resumes, line, others, judged, byPerson, blocked>>
 
-\* The process ends, and Stream reads its log to the end. What has no evidence is undelivered.
+\* The process ends, and Stream reads its log to the end, then the transcript. What neither has is
+\* undelivered. The transcript has the text of a message that went in before its node lost its store
+\* and that a person sent again.
 Exits ==
     /\ up /\ alive /\ alive' = FALSE
-    /\ fold' = [m \in Msgs |-> IF fold[m] = "writing" THEN "undelivered" ELSE fold[m]]
-    /\ limbo' = limbo \union {m \in Msgs : fold[m] = "writing" /\ line[m] = "claimed"}
+    /\ LET there == IF Break = "LogOnly" THEN {} ELSE heard
+           writing == {m \in Msgs : fold[m] = "writing"}
+       IN /\ fold' = [m \in Msgs |-> IF m \notin writing THEN fold[m]
+                                      ELSE IF m \in there THEN "delivered" ELSE "undelivered"]
+          /\ limbo' = limbo \union {m \in writing \ there : line[m] = "claimed"}
     /\ UNCHANGED <<instance, facts, node, resumes, line, heard, ghosts>>
 
 \* The instance writes a resume once each order before it has its outcome (Link.tla, rule 10).
