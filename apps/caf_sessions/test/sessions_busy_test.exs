@@ -57,7 +57,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
   test "Repay: a tree's answer that met the busy store is written once it is free", ctx do
     start = tree_start(ctx, "w1")
-    {:ok, held} = Store.hold(ctx.db)
+    {:ok, held} = await(fn -> Store.hold(ctx.db) end)
     go(ctx, "w1")
     assert {:ok, [{_ref, {_how, :ok}}]} = owed(ctx)
 
@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
   test "OwedPast: past the deadline the caller is answered, and the row is decided later", ctx do
     start = tree_start(ctx, "w2")
-    {:ok, held} = Store.hold(ctx.db)
+    {:ok, held} = await(fn -> Store.hold(ctx.db) end)
     go(ctx, "w2")
     assert {:ok, [_]} = owed(ctx)
 
@@ -141,7 +141,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert {:ok, _} = row_when(ctx, "deaf", &(&1.status == "stopping"))
     assert {:ok, _} = await(fn -> stopping(ctx, "deaf") end)
 
-    {:ok, held} = Store.hold(ctx.db)
+    {:ok, held} = await(fn -> Store.hold(ctx.db) end)
     Agent.update(ctx.clock, &(&1 + 60_000))
     assert {:ok, [{:check, "deaf"}]} = owed(ctx)
     send(ctx.sessions, :look)
@@ -170,7 +170,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     ctx = %{ctx | sessions: own_sessions(ctx, acts: acts)}
 
     start = tree_start(ctx, "w4")
-    {:ok, held} = Store.hold(acts_db)
+    {:ok, held} = await(fn -> Store.hold(acts_db) end)
     go(ctx, "w4")
     assert {:ok, %{name: "w4"}} = Task.await(start, 30_000)
     assert {:ok, [{:act_answer, act, {:ok, _}}]} = owed(ctx)

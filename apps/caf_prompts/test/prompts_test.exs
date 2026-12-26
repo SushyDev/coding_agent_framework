@@ -1715,7 +1715,7 @@ defmodule CodingAgentFramework.PromptsTest do
       flush_cues()
       pid = ctx.prompts
 
-      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db")) end)
       Prompts.cue(pid, cue)
       assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, 10_000
       assert %{opened: opened} = :sys.get_state(pid, 10_000)
@@ -1915,7 +1915,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, 5_000
     flush_cues()
 
-    {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+    {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db")) end)
     Prompts.cue(pid, cue)
     assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, 10_000
     assert %{opened: opened} = :sys.get_state(pid, 10_000)

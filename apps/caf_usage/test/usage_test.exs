@@ -903,7 +903,7 @@ defmodule CodingAgentFramework.UsageTest do
       File.mkdir_p!(Path.dirname(file))
       File.write!(file, JSON.encode!(week(5, now + 86_400)))
 
-      {:ok, held} = Store.hold(db)
+      {:ok, held} = TestHost.await(fn -> Store.hold(db) end)
 
       skips =
         TestHost.skips_of(usage, "Usage", fn ->
@@ -947,7 +947,7 @@ defmodule CodingAgentFramework.UsageTest do
 
       Agent.update(rows, fn _ -> [row] end)
 
-      {:ok, held} = Store.hold(db)
+      {:ok, held} = TestHost.await(fn -> Store.hold(db) end)
 
       ExUnit.CaptureLog.capture_log(fn ->
         :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})

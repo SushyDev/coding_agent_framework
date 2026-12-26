@@ -80,7 +80,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
       call(ctx, "tu-1", @t0)
       tick(ctx, @bound)
       pid = ctx.detector
-      {:ok, held} = Store.hold(Path.join(Path.dirname(ctx.path), "w.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(Path.dirname(ctx.path), "w.db")) end)
 
       assert HooksSilent.check(pid) == {:unknown, :store_busy}
       send(pid, :tick)
@@ -204,7 +204,10 @@ defmodule CodingAgentFramework.HooksSilentTest do
     _ = :sys.get_state(pid)
     call(ctx, "tu-1", @t0)
     tick(ctx, @bound)
-    {:ok, held} = CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "w.db"))
+
+    {:ok, held} =
+      await(fn -> CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "w.db")) end)
+
     send(pid, :check)
     _ = :sys.get_state(pid, 10_000)
     :ok = CodingAgentFramework.Store.let_go(held)

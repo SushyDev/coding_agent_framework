@@ -324,7 +324,7 @@ defmodule CodingAgentFramework.LanderTest do
     ended(ctx, s, "p1", p1)
     assert {:ok, {:queued, _}} = Scheduler.attach(s, "b1")
 
-    {:ok, lock} = CodingAgentFramework.Store.hold(ctx.opts[:db])
+    {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.opts[:db]) end)
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->

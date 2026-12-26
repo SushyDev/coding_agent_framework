@@ -187,7 +187,7 @@ defmodule CodingAgentFramework.InterventionsTest do
       alias CodingAgentFramework.Store
       typed = prompt(ctx, "s1", "p1", "also look at the tests")
       reader = ctx.reader
-      {:ok, held} = Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(Path.dirname(ctx.path), "caf.db")) end)
 
       assert Interventions.check(reader) == {:unknown, :store_busy}
       send(reader, :check)
@@ -322,7 +322,12 @@ defmodule CodingAgentFramework.InterventionsTest do
     reader = start_supervised!({Interventions, Keyword.put(ctx.opts, :again_after, 50)})
     {:ok, %{recorded: []}} = Interventions.check(reader)
     typed = prompt(ctx, "s1", "p1", "also look at the tests")
-    {:ok, held} = CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+
+    {:ok, held} =
+      await(fn ->
+        CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+      end)
+
     send(reader, :check)
     assert %{past: 0} = :sys.get_state(reader, 20_000)
     :ok = CodingAgentFramework.Store.let_go(held)
@@ -358,7 +363,12 @@ defmodule CodingAgentFramework.InterventionsTest do
     test "a check whose interrupt was not written looks at its transcript again", ctx do
       looked = :sys.get_state(ctx.reader).looked
       stop_line(ctx, "i-1", 5_000)
-      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+
+      {:ok, held} =
+        await(fn ->
+          CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+        end)
+
       assert Interventions.check(ctx.reader) == {:unknown, :store_busy}
       assert :sys.get_state(ctx.reader).looked == looked
       :ok = CodingAgentFramework.Store.let_go(held)

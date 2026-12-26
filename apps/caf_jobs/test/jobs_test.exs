@@ -1096,7 +1096,7 @@ defmodule CodingAgentFramework.JobsTest do
       :ok = Jobs.Table.put(db, %{Jobs.Table.get(db, "jl") | late: "owed"})
       Exqlite.Sqlite3.close(db)
 
-      {:ok, held} = CodingAgentFramework.Store.hold(path)
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(path) end)
 
       skips =
         skips_of(jobs, "Jobs", fn ->

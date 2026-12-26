@@ -199,7 +199,7 @@ defmodule CodingAgentFramework.RefusalsTest do
 
       # The same cue again, with the write lock held: it ends at once, since it read the three
       # as written and wrote nothing.
-      {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(Path.dirname(c.transcript), "caf.db")) end)
 
       try do
         Refusals.cue(refusals, cue)
@@ -255,7 +255,7 @@ defmodule CodingAgentFramework.RefusalsTest do
 
       assert_receive {:refusals, %{ids: [one]}, pid}
       assert one in all
-      {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(Path.dirname(c.transcript), "caf.db")) end)
 
       ExUnit.CaptureLog.capture_log(fn ->
         send(pid, :go)
@@ -305,7 +305,7 @@ defmodule CodingAgentFramework.RefusalsTest do
       {:ok, %{ids: [_]}} = Transcripts.read(c.transcripts, [{"work", "s1", c.transcript}])
       assert_receive %{topic: "transcripts:" <> _} = cue
 
-      {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(Path.dirname(c.transcript), "caf.db")) end)
 
       skips =
         skips_of(refusals, "Refusals", fn ->

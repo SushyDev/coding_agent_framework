@@ -52,7 +52,7 @@ defmodule CodingAgentFramework.MailboxTest do
       alias CodingAgentFramework.Store
       m = ctx.mailbox
       assert {:ok, {:queued, id}} = Mailbox.message(m, "d1", "main", "report")
-      {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end)
 
       assert Mailbox.message(m, "d1", "main", "again", timeout: 10_000) ==
                {:unknown, :store_busy}
@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.MailboxTest do
       notify = fn %{ids: [id]} ->
         if match?(%{status: "sending", kind: "msg"}, Table.get(ctx.mtable, id)) and
              Agent.get_and_update(arm, &{&1, :done}) == :armed do
-          {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+          {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end)
           send(test, {:held, id, held})
         end
       end
@@ -151,7 +151,7 @@ defmodule CodingAgentFramework.MailboxTest do
       notify = fn %{ids: [id]} ->
         if match?(%{status: "sending", kind: "msg"}, Table.get(ctx.mtable, id)) and
              Agent.get_and_update(arm, &{&1, :done}) == :armed do
-          {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+          {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end)
           send(test, {:held, id, held})
         end
       end

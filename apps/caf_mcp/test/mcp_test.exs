@@ -1050,8 +1050,10 @@ defmodule CodingAgentFramework.MCPTest do
     held = staying(operator, %{"to" => "app-fix", "text" => "hold"}, &{:ok, &1})
     assert_receive {:message, ^held, "app-main", "app-fix", "hold"}, 5_000
 
+    path = Path.join(:sys.get_state(operator).dir, "mcp.db")
+
     {:ok, hold} =
-      CodingAgentFramework.Store.hold(Path.join(:sys.get_state(operator).dir, "mcp.db"))
+      CodingAgentFramework.TestHost.await(fn -> CodingAgentFramework.Store.hold(path) end)
 
     ExUnit.CaptureLog.capture_log(fn ->
       send(held, :go)

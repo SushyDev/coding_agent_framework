@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.ImportSettingsTest do
     running = Task.async(fn -> Import.run(run) end)
 
     assert {"ready\n", 0} = System.cmd(program!(:cat), [at_sh])
-    {:ok, held} = Store.hold(db)
+    {:ok, held} = await(fn -> Store.hold(db) end)
     {_, 0} = System.cmd(program!(:sh), ["-c", "echo go > #{go}"])
     assert Task.await(running, 30_000) == {:refused, {:rows_not_written, db, :busy}}
     Store.let_go(held)

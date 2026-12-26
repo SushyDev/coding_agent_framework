@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.LinkBusyTest do
   # The pair's Link, stopped, and the lock on its file held. The lock is taken first: the last
   # connection of a file takes it as it closes, and `hold/1` tries once.
   defp held(pair) do
-    {:ok, held} = Store.hold(pair.opts.link[:path])
+    {:ok, held} = TestHost.await(fn -> Store.hold(pair.opts.link[:path]) end)
     :ok = stop_supervised!(:link)
     held
   end
@@ -36,7 +36,7 @@ defmodule CodingAgentFramework.LinkBusyTest do
 
   test "a lock taken before the open leaves it closed too, and the first request opens it" do
     path = Path.join(TestHost.test_dir(), "new.db")
-    {:ok, held} = Store.hold(path)
+    {:ok, held} = TestHost.await(fn -> Store.hold(path) end)
     given = [host: "mac", path: path, commit: "c1"]
     none = fn _, _ -> {:ok, [], []} end
     passed = fn _, _ -> {:ok, [], [], %{}} end
@@ -76,7 +76,7 @@ defmodule CodingAgentFramework.LinkBusyTest do
   test "a running Link is cut, not ended, and the fact comes with the next connection" do
     pair = start() |> connect() |> carry_all()
     {:ok, [1]} = Link.Node.write(pair.node, [row("call")])
-    {:ok, held} = Store.hold(pair.opts.link[:path])
+    {:ok, held} = TestHost.await(fn -> Store.hold(pair.opts.link[:path]) end)
     carry(pair)
     # The status comes behind the line, so the take has ended.
     assert state(pair, :link) == :down

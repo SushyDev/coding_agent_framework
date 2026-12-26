@@ -383,12 +383,14 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     hang = fn -> Process.sleep(60_000) end
     long = String.duplicate("x", 1_000)
 
-    for {version, problem} <- [
-          {fn -> raise long end, {:version, {:raised, String.duplicate("x", 256)}}},
-          {hang, {:version, :timeout}}
+    # Only the one that hangs may meet its bound: a raise takes long too on a loaded host.
+    for {version, bound, problem} <- [
+          {fn -> raise long end, 60_000, {:version, {:raised, String.duplicate("x", 256)}}},
+          {hang, 100, {:version, :timeout}}
         ] do
       rules = {Versioned, {&image/2, version}}
-      opts = [widget_rules: rules, widget_context: context, widget_bound: 100]
+      opts = [widget_rules: rules, widget_context: context]
+      opts = opts ++ [widget_bound: bound, widget_budget: 60_000]
       {:ok, %{entries: [entry]}} = read(ctx, opts)
       assert entry.widget_problems == [problem]
       refute Map.has_key?(entry, :widgets)

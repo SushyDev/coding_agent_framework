@@ -896,7 +896,9 @@ defmodule CodingAgentFramework.CopiesTest do
        c do
     held = holder(fn -> Copies.take(c.copies, c.local, "r1") end)
     assert_receive {:held, ^held, {:ok, :taken}}, scaled(15_000)
-    {:ok, hold} = CodingAgentFramework.Store.hold(Path.join([c.dir, "local", "copies.db"]))
+
+    {:ok, hold} =
+      await(fn -> CodingAgentFramework.Store.hold(Path.join([c.dir, "local", "copies.db"])) end)
 
     ExUnit.CaptureLog.capture_log(fn ->
       Process.exit(held, :kill)

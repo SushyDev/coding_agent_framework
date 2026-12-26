@@ -670,7 +670,7 @@ defmodule CodingAgentFramework.RepoActsTest do
       repos = c.start.(%{})
       assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
 
-      {:ok, lock} = Store.hold(Path.join(c.dir, "repo.db"))
+      {:ok, lock} = TestHost.await(fn -> Store.hold(Path.join(c.dir, "repo.db")) end)
       answer = land(c, repos, "m1", "K-8.md")
       :ok = Store.let_go(lock)
 
@@ -702,7 +702,7 @@ defmodule CodingAgentFramework.RepoActsTest do
               if File.exists?(pushed), do: {:ok, pushed}, else: {:not_yet, nil}
             end)
 
-          {:ok, lock} = Store.hold(Path.join(c.dir, "repo.db"))
+          {:ok, lock} = TestHost.await(fn -> Store.hold(Path.join(c.dir, "repo.db")) end)
           File.write!(Path.join(c.dir, "go"), "")
           answer = Task.await(land, TestHost.scaled(30_000))
           :ok = Store.let_go(lock)
