@@ -15,6 +15,16 @@
 (* script is at its results: it goes on (SIGCONT), nothing is marked, and  *)
 (* the move waits for it.                                                  *)
 (*                                                                         *)
+(* The run may end after that look. An ended run is not marked: its        *)
+(* command goes on, and the script writes its results. So the end of a     *)
+(* marked run always comes after the mark, and its results are owed before *)
+(* anybody reads that end. Two ways tell an agent the end of a run: the    *)
+(* wait that the move holds for it, and the follow itself, once the        *)
+(* wrapper's stream dropped. Neither tells a cut run's end before its      *)
+(* results: the wait reads on while they are owed, and the follow leaves   *)
+(* that end to the wait. Of a run that is not cut, either may tell the end *)
+(* while the script still writes, as with no move at all.                  *)
+(*                                                                         *)
 (* A process may take SIGSTOP late, or never read as stopped. So the wait  *)
 (* for it has a bound, and then the command goes on. SIGCONT goes to all   *)
 (* that were sent a SIGSTOP, since it also drops one not taken yet. A      *)
@@ -30,7 +40,8 @@
 (* it again within it: it may run twice. The agent is woken when it        *)
 (* returned, failed or passed its deadline, and the wake says which.       *)
 (*                                                                         *)
-(* Models CodingAgentFramework.Backgrounds.Cut (a stop by a move),         *)
+(* Models CodingAgentFramework.Mover.Cuts (a move's asks at its drain's    *)
+(* bound), CodingAgentFramework.Backgrounds.Cut (a stop by a move),        *)
 (* CodingAgentFramework.Backgrounds.Cuts (what may be cut), the            *)
 (* mark and the owed results in CodingAgentFramework.Runs.Follow, their    *)
 (* callback in CodingAgentFramework.Runs.Results, and the read of a held   *)
@@ -67,6 +78,9 @@ Breaks == {
     "NoLook",         \* the stopped script is cut though its wrapper is gone
     "KillFirst",      \* KILL is sent before the row is marked
     "MarkFirst",      \* the run's row is marked before the command's row says it is cut
+    "MarkEnded",      \* a run that ended is marked, though its wait may have told the end
+    "MarkTold",       \* a run that ended is marked, though the follow told the end
+    "FollowTells",    \* the follow tells the end of a cut run too
     "ParentFirst",    \* KILL is sent to the script before the wrapper below it
     "ContFirst",      \* SIGCONT is sent to the script before the wrapper below it
     "LeftStill",      \* a script found past its run is not let go on
@@ -97,14 +111,16 @@ VARIABLES
     up,
     call,     \* the callback: "none", "runs" or "wrote"
     crashes,
-    wake,     \* what the agent was told: "none", "written" or "unwritten"
+    wake,     \* what the held wait told: "none", "plain" (only the end), "written" or "unwritten"
+    told,     \* the follow told the agent the end
     \* ghosts
     wrote     \* who began to write the results
 
 host == <<script, wrapper, still, due, job>>
 rows == <<ended, cut, stop, owed>>
 life == <<up, crashes>>
-vars == <<host, rows, life, call, wake, wrote>>
+word == <<wake, told>>
+vars == <<host, rows, life, call, word, wrote>>
 
 Both == {"script", "wrapper"}
 ScriptRuns == script \in {"waits", "past", "half"}
@@ -113,7 +129,8 @@ Live == (IF ScriptRuns THEN {"script"} ELSE {}) \cup (IF wrapper = "on" THEN {"w
 Init ==
     /\ script = "waits" /\ wrapper = "on" /\ still = {} /\ due = {} /\ job = "on"
     /\ ended = FALSE /\ cut = FALSE /\ stop = "none" /\ owed = "none"
-    /\ up = TRUE /\ call = "none" /\ crashes = 0 /\ wake = "none"
+    /\ up = TRUE /\ call = "none" /\ crashes = 0
+    /\ wake = "none" /\ told = FALSE
     /\ wrote = {}
 
 -----------------------------------------------------------------------------
@@ -121,13 +138,20 @@ Init ==
 
 JobEnds ==
     /\ job = "on" /\ job' = "ended"
-    /\ UNCHANGED <<script, wrapper, still, due, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<script, wrapper, still, due, rows, life, call, word, wrote>>
 
 \* The wrapper reads the end, copies the rest of the log, and exits.
 WrapperEnds ==
     /\ wrapper = "on" /\ "wrapper" \notin still /\ ended
     /\ wrapper' = "gone"
-    /\ UNCHANGED <<script, still, due, job, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<script, still, due, job, rows, life, call, word, wrote>>
+
+\* Somebody kills the wrapper while the run goes on. The script goes on from its exit code. So a
+\* run that is open does not say that its wrapper is there.
+WrapperDies ==
+    /\ wrapper = "on" /\ "wrapper" \notin still /\ ~ended /\ script # "killed"
+    /\ wrapper' = "gone"
+    /\ UNCHANGED <<script, still, due, job, rows, life, call, word, wrote>>
 
 \* The script goes on once its wrapper ended, however it did. A shell with `set -m` goes on
 \* too when its child is stopped.
@@ -135,27 +159,27 @@ ScriptPasses ==
     /\ script = "waits" /\ "script" \notin still
     /\ wrapper # "on" \/ "wrapper" \in still
     /\ script' = "past"
-    /\ UNCHANGED <<wrapper, still, due, job, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<wrapper, still, due, job, rows, life, call, word, wrote>>
 
 \* It writes its results in more than one step, and ends.
 ScriptWrites ==
     /\ script \in {"past", "half"} /\ "script" \notin still
     /\ script' = IF script = "past" THEN "half" ELSE "done"
     /\ wrote' = wrote \cup {"script"}
-    /\ UNCHANGED <<wrapper, still, due, job, rows, life, call, wake>>
+    /\ UNCHANGED <<wrapper, still, due, job, rows, life, call, word>>
 
 \* A SIGSTOP is taken a moment later, or never while the process hangs in the kernel.
 Takes(p) ==
     /\ p \in due \cap Live
     /\ still' = still \cup {p} /\ due' = due \ {p}
-    /\ UNCHANGED <<script, wrapper, job, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<script, wrapper, job, rows, life, call, word, wrote>>
 
 \* A wrapper that runs after the program above it ended may get SIGHUP from the kernel, or TERM
 \* from that program. A trap on either cancels the run (RunFollow.tla).
 Orphaned ==
     /\ script = "killed" /\ wrapper = "on" /\ "wrapper" \notin still /\ job = "on"
     /\ job' = "canceled"
-    /\ UNCHANGED <<script, wrapper, still, due, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<script, wrapper, still, due, rows, life, call, word, wrote>>
 
 -----------------------------------------------------------------------------
 (* The move's stop *)
@@ -165,7 +189,7 @@ Ask ==
     /\ up /\ stop = "none"
     /\ stop' = IF Break = "NoStill" THEN "cut" ELSE "stilling"
     /\ cut' = (Break = "NoStill")
-    /\ UNCHANGED <<host, ended, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, owed, life, call, word, wrote>>
 
 \* From the top down: one is sent it once what is above it reads as stopped.
 Still(p) ==
@@ -173,7 +197,7 @@ Still(p) ==
     /\ p = "wrapper" => ("script" \in still \/ ~ScriptRuns \/ Break = "WrapperFirst")
     /\ p = "script" => (Break = "WrapperFirst" => ("wrapper" \in still \/ wrapper # "on"))
     /\ due' = due \cup {p}
-    /\ UNCHANGED <<script, wrapper, still, job, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<script, wrapper, still, job, rows, life, call, word, wrote>>
 
 \* A read finds each live process of the command stopped. With the wrapper among them the
 \* command's row says that it is cut; else the script is at its results, or the command ended.
@@ -183,20 +207,32 @@ Look ==
          THEN IF Break = "MarkFirst" /\ ~cut THEN cut' = TRUE /\ UNCHANGED stop
               ELSE stop' = "cut" /\ UNCHANGED cut
          ELSE stop' = "works" /\ UNCHANGED cut
-    /\ UNCHANGED <<host, ended, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, owed, life, call, word, wrote>>
 
 \* The bound of the wait passed, at any moment: the command is let go on.
 GiveUp ==
     /\ up /\ stop = "stilling" /\ Break # "NoStillBound"
     /\ stop' = "works"
-    /\ UNCHANGED <<host, ended, cut, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, owed, life, call, word, wrote>>
 
 \* The run's row is marked, by another part than the one that holds the command's row. After a
-\* restart it is marked again, which changes nothing.
+\* restart it is marked again, which changes nothing. The part that marks also writes the end,
+\* one after the other, so it knows whether the run ended.
+Markable ==
+    \/ ~ended
+    \/ Break = "MarkEnded" /\ ~told
+    \/ Break = "MarkTold" /\ told
+
 Mark ==
-    /\ up /\ stop = "cut" /\ ~cut
+    /\ up /\ stop = "cut" /\ ~cut /\ Markable
     /\ cut' = TRUE
-    /\ UNCHANGED <<host, ended, stop, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, stop, owed, life, call, word, wrote>>
+
+\* The mark of an ended run is refused, so nothing was marked, and the command is let go on.
+NotMarked ==
+    /\ up /\ stop = "cut" /\ ~cut /\ ~Markable
+    /\ stop' = "works"
+    /\ UNCHANGED <<host, ended, cut, owed, life, call, word, wrote>>
 
 \* The rounds of KILL, from the bottom up: a stopped process runs no trap and sees no end. The
 \* end of the script would let a stopped wrapper go on.
@@ -208,12 +244,12 @@ Kill(p) ==
     /\ script' = IF p = "script" THEN "killed" ELSE script
     /\ wrapper' = IF p = "wrapper" THEN "killed" ELSE wrapper
     /\ still' = IF p = "script" THEN {} ELSE still \ {p}
-    /\ UNCHANGED <<due, job, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<due, job, rows, life, call, word, wrote>>
 
 Killed ==
     /\ up /\ stop = "cut" /\ Live = {}
     /\ stop' = "over"
-    /\ UNCHANGED <<host, ended, cut, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, owed, life, call, word, wrote>>
 
 \* The command goes on, from the bottom up. SIGCONT also drops a SIGSTOP that is due.
 Cont(p) ==
@@ -221,7 +257,7 @@ Cont(p) ==
     /\ p \in still \/ (p \in due /\ Break # "ContStopped")
     /\ p = "script" => ("wrapper" \notin still \cup due \/ Break \in {"ContFirst", "ContStopped"})
     /\ still' = still \ {p} /\ due' = due \ {p}
-    /\ UNCHANGED <<script, wrapper, job, rows, life, call, wake, wrote>>
+    /\ UNCHANGED <<script, wrapper, job, rows, life, call, word, wrote>>
 
 \* The stop answers that the command works. Written after the signals, so a restart between
 \* them sends them again.
@@ -229,7 +265,7 @@ GoOn ==
     /\ up /\ stop = "works" /\ Break # "LeftStill"
     /\ still = {} /\ (due = {} \/ Break = "ContStopped")
     /\ stop' = "over"
-    /\ UNCHANGED <<host, ended, cut, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, owed, life, call, word, wrote>>
 
 -----------------------------------------------------------------------------
 (* The run's end and its results *)
@@ -238,7 +274,7 @@ GoOn ==
 Ends ==
     /\ up /\ ~ended /\ job # "on"
     /\ ended' = TRUE
-    /\ UNCHANGED <<host, cut, stop, owed, life, call, wake, wrote>>
+    /\ UNCHANGED <<host, cut, stop, owed, life, call, word, wrote>>
 
 \* The callback is written as owed, with its deadline, before it runs. After a restart one
 \* that is owed runs again.
@@ -247,51 +283,61 @@ Call ==
     /\ cut \/ (Break = "AlwaysCallback" /\ script # "waits")
     /\ owed \in (IF Break = "OwedInMemory" THEN {"none"} ELSE {"none", "owed"})
     /\ owed' = "owed" /\ call' = "runs"
-    /\ UNCHANGED <<host, ended, cut, stop, life, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, stop, life, word, wrote>>
 
 CallWrites ==
     /\ up /\ call = "runs" /\ call' = "wrote"
     /\ wrote' = wrote \cup {"app"}
-    /\ UNCHANGED <<host, rows, life, wake>>
+    /\ UNCHANGED <<host, rows, life, word>>
 
 CallReturns ==
     /\ up /\ call = "wrote" /\ call' = "none"
     /\ owed' = "written"
-    /\ UNCHANGED <<host, ended, cut, stop, life, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, stop, life, word, wrote>>
 
 \* It raised, answered unknown, or its deadline passed: it is ended, and not run again.
 CallFails ==
     /\ up /\ call # "none" /\ Break # "NoDeadline"
     /\ call' = "none"
     /\ owed' = IF Break = "SaidWritten" THEN "written" ELSE "unwritten"
-    /\ UNCHANGED <<host, ended, cut, stop, life, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, stop, life, word, wrote>>
 
-\* The held wait on the run reads its end only once nothing is owed.
+\* The held wait, stored before the stop is asked, reads the run's end. That of a cut run it
+\* reads only once nothing is owed. The move cancels the wait of a command that goes on, a
+\* moment later or, after a restart, not at all: so it may tell the end of that run too.
 Wake ==
-    /\ up /\ wake = "none" /\ ended /\ cut
-    /\ owed \in {"written", "unwritten"} \/ Break = "WakeFirst"
-    /\ wake' = IF owed = "unwritten" THEN "unwritten" ELSE "written"
-    /\ UNCHANGED <<host, rows, life, call, wrote>>
+    /\ up /\ wake = "none" /\ ended /\ stop # "none"
+    /\ cut => (owed \in {"written", "unwritten"} \/ Break = "WakeFirst")
+    /\ wake' = IF ~cut THEN "plain" ELSE IF owed = "unwritten" THEN "unwritten" ELSE "written"
+    /\ UNCHANGED <<host, rows, life, call, told, wrote>>
+
+\* The follow tells the end of a run whose wrapper's stream dropped, which may be at any moment.
+\* The end of a cut run it leaves to the held wait.
+Tells ==
+    /\ up /\ ended /\ ~told
+    /\ ~cut \/ Break = "FollowTells"
+    /\ told' = TRUE
+    /\ UNCHANGED <<host, rows, life, call, wake, wrote>>
 
 -----------------------------------------------------------------------------
 
 Crash ==
     /\ up /\ crashes < MaxCrashes
     /\ up' = FALSE /\ crashes' = crashes + 1 /\ call' = "none"
-    /\ UNCHANGED <<host, rows, wake, wrote>>
+    /\ UNCHANGED <<host, rows, word, wrote>>
 
 \* The first thing a start does: a command it finds in the wait is let go on, and one that is
 \* cut is ended. While the framework is down, nothing does either.
 Recover ==
     /\ ~up /\ up' = TRUE
     /\ stop' = IF stop = "stilling" THEN "works" ELSE stop
-    /\ UNCHANGED <<host, ended, cut, owed, crashes, call, wake, wrote>>
+    /\ UNCHANGED <<host, ended, cut, owed, crashes, call, word, wrote>>
 
 Next ==
-    \/ JobEnds \/ WrapperEnds \/ ScriptPasses \/ ScriptWrites \/ Orphaned
-    \/ Ask \/ Look \/ GiveUp \/ Mark \/ Killed \/ GoOn
+    \/ JobEnds \/ WrapperEnds \/ WrapperDies \/ ScriptPasses \/ ScriptWrites \/ Orphaned
+    \/ Ask \/ Look \/ GiveUp \/ Mark \/ NotMarked \/ Killed \/ GoOn
     \/ \E p \in Both : Still(p) \/ Takes(p) \/ Kill(p) \/ Cont(p)
-    \/ Ends \/ Call \/ CallWrites \/ CallReturns \/ CallFails \/ Wake
+    \/ Ends \/ Call \/ CallWrites \/ CallReturns \/ CallFails \/ Wake \/ Tells
     \/ Crash \/ Recover
 
 \* No fairness on the move, on a crash, on a process that takes its SIGSTOP, or on a callback
@@ -301,7 +347,8 @@ Fairness ==
     /\ WF_vars(JobEnds) /\ WF_vars(WrapperEnds /\ "wrapper" \notin due)
     /\ WF_vars(ScriptPasses /\ "script" \notin due) /\ WF_vars(ScriptWrites /\ "script" \notin due)
     /\ \A p \in Both : WF_vars(Still(p)) /\ WF_vars(Kill(p)) /\ WF_vars(Cont(p))
-    /\ WF_vars(Look) /\ WF_vars(GiveUp) /\ WF_vars(Mark) /\ WF_vars(Killed) /\ WF_vars(GoOn)
+    /\ WF_vars(Look) /\ WF_vars(GiveUp) /\ WF_vars(Mark)
+    /\ WF_vars(NotMarked) /\ WF_vars(Killed) /\ WF_vars(GoOn)
     /\ WF_vars(Ends) /\ WF_vars(Call) /\ WF_vars(CallFails) /\ WF_vars(Wake)
     /\ WF_vars(Recover)
 
@@ -318,7 +365,7 @@ TypeOK ==
     /\ stop \in {"none", "stilling", "cut", "works", "over"}
     /\ owed \in {"none", "owed", "written", "unwritten"}
     /\ call \in {"none", "runs", "wrote"} /\ crashes \in 0..MaxCrashes
-    /\ wake \in {"none", "written", "unwritten"}
+    /\ wake \in {"none", "plain", "written", "unwritten"} /\ told \in BOOLEAN
     /\ wrote \subseteq {"script", "app"}
 
 \* The script and the callback never both write the results.
@@ -339,13 +386,19 @@ RunIsKept == job # "canceled"
 \* The wake says "written" only of a callback that returned.
 WakeIsTrue == wake = "written" => (owed = "written" /\ wrote = {"app"})
 
+\* The held wait of a cut run never tells the bare end, so its agent reads no results early.
+WaitTellsResults == cut => wake # "plain"
+
+\* The follow tells no end of a cut run.
+FollowIsQuiet == cut => ~told
+
 \* What the move stopped is let go on or ended, through a restart too.
 NoneLeftStill == still # {} ~> still = {}
 
 \* The agent of a cut script is woken, whatever the callback does.
-WakeComes == cut ~> wake # "none"
+WakeComes == cut ~> wake \in {"written", "unwritten"}
 
 \* The results are written by one of the two, or the agent is told that they are not.
-ResultsOrWord == <>(script = "done" \/ wake # "none")
+ResultsOrWord == <>(script = "done" \/ wake \in {"written", "unwritten"})
 
 =============================================================================
