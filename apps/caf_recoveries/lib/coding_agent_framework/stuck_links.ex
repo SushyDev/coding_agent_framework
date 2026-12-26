@@ -1,15 +1,26 @@
 defmodule CodingAgentFramework.StuckLinks do
   @moduledoc """
-  The detector of `stuck_link` (F-925): the link to a host is stuck at a fact that this instance
+  The detector of what a person must do for the link to a host: `stuck_link` and `host_down`.
+
+  **`host_down`** (F-958, `model/tla/HostDown.tla`): the host's processes ended for good, and stay down
+  until a person starts them. `CodingAgentFramework.Prompts` shows its open row as a `restarts` prompt.
+  The state is one for each end, `host_down:<host>:<at>`, and `since` is that `at`. The evidence has the
+  name of what ended last and nothing that it held. It passes once the host runs, whoever started it, is
+  at another end, or has no node any more. A host that is starting settles nothing, so its row stays and
+  the check comes again.
+
+  A host that is off or can't be reached is not down in this sense: its processes run, and dial again.
+
+  **`stuck_link`** (F-925): the link to a host is stuck at a fact that this instance
   can't take, so it takes nothing more from that host. A symptom only: it is recorded in the `Watch`
   and shown, and nothing acts on it. A person reads the fact and passes over it
   (`CodingAgentFramework.pass_fact/4`), or a newer build of the instance takes it. A node's lost
   store that can't be taken is no fact: nobody can pass over it, and only a newer build helps.
 
-  **The state** is one for each such fact, `stuck_link:<host>:<node>:<n>`, by the id of the node's
+  Its state is one for each such fact, `stuck_link:<host>:<node>:<n>`, by the id of the node's
   store and the fact's number there. Its target is `host:<host>`, as the acts on a link have it.
 
-  **When it passes.** A link that is stuck is not stuck at every moment: each new connection tries the
+  A link that is stuck is not stuck at every moment: each new connection tries the
   fact again. So a state does not pass because the link reads as down, or up, or can't be read. It
   passes once the link took the fact, went past it, or belongs to another store, or once the config
   names no node on that host. What it compares is in the symptom's evidence, so a restart forgets
@@ -36,21 +47,24 @@ defmodule CodingAgentFramework.StuckLinks do
   alias CodingAgentFramework.Watch
 
   @kind "stuck_link"
+  @down "host_down"
   @source "stuck_links"
   @timeout 30_000
+  # The most characters of a crash's name that a person reads.
+  @name 100
 
   @doc """
   Starts the detector. Options: `read:`, a function that answers `{:ok, rows}`, one for each host with a
-  node, `%{host, link}`, with `link` what `CodingAgentFramework.Link.status/1` answers, or nil while its
-  processes are down; `watch:`; and optionally `clock:` (wall-clock ms) and `again_after:` (ms,
+  node, `%{host, state, link}`, with `state` as `CodingAgentFramework.Link.Hosts.read/1` has it, and `link`
+  what `CodingAgentFramework.Link.status/1` answers, or nil while its processes are down; `watch:`; and optionally `clock:` (wall-clock ms) and `again_after:` (ms,
   5 000 by default).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
-  Reads every link now. Answers `{:ok, %{stuck: states, waiting: states}}`, with in `waiting` the
-  symptoms that stay while their link is not stuck; `{:unknown, {:unread, hosts}}` when it read only
+  Reads every link now. Answers `{:ok, %{down: states, stuck: states, waiting: states}}`, with in
+  `waiting` the symptoms that stay while their link is not stuck, or while their host is starting; `{:unknown, {:unread, hosts}}` when it read only
   the others; or what `read:` or the `Watch` answered.
   """
   @spec check(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
@@ -111,6 +125,7 @@ defmodule CodingAgentFramework.StuckLinks do
 
   defp check_now(s) do
     with {:ok, rows} <- s.read.(),
+         {:ok, down, starting} <- check_down(s, rows),
          read = for(%{host: host, link: {:ok, status}} <- rows, into: %{}, do: {host, status}),
          stuck =
            for({host, %{state: {:stuck, n, why}} = l} <- read, do: symptom(s, host, l, n, why)),
@@ -123,12 +138,44 @@ defmodule CodingAgentFramework.StuckLinks do
       case for(%{host: host, link: {no, _}} when no != :ok <- rows, do: host) do
         [] ->
           states = Enum.map(stuck, & &1.state)
-          {:ok, %{stuck: states, waiting: present.states -- states}}
+          {:ok, %{down: down, stuck: states, waiting: starting ++ (present.states -- states)}}
 
         unread ->
           {:unknown, {:unread, unread}}
       end
     end
+  end
+
+  # HostDown.tla's Records and Passes. First of all, so nothing that fails for a stuck link holds up a
+  # person's prompt.
+  defp check_down(s, rows) do
+    ended = for %{host: host, state: {:ended, last, at}} <- rows, do: down(host, last, at)
+    states = Enum.map(ended, & &1.state)
+    starting = for %{host: host, state: :starting} <- rows, do: "host:#{host}"
+
+    with :ok <- record(s, ended),
+         {:ok, open} <- Watch.read(s.watch, kind: @down, source: @source, status: "open"),
+         waiting = for(row <- open, row.target in starting, do: row.state),
+         present = %{targets: [], states: states ++ waiting},
+         {:ok, _} <- Watch.pass(s.watch, {@source, @down}, present),
+         do: {:ok, states, waiting}
+  end
+
+  defp down(host, last, at) do
+    last =
+      case last do
+        {part, name} -> "#{part}, #{String.slice(inspect(name), 0, @name)}"
+        :not_known -> "not known"
+      end
+
+    %{
+      kind: @down,
+      target: "host:#{host}",
+      state: "#{@down}:#{host}:#{at}",
+      source: @source,
+      since: at,
+      evidence: %{host: host, last: last}
+    }
   end
 
   defp stays?(%{"host" => host, "node" => node, "n" => n}, hosts, read) do
@@ -151,8 +198,8 @@ defmodule CodingAgentFramework.StuckLinks do
     }
   end
 
-  defp record(s, stuck) do
-    Enum.reduce_while(stuck, :ok, fn symptom, :ok ->
+  defp record(s, symptoms) do
+    Enum.reduce_while(symptoms, :ok, fn symptom, :ok ->
       case Watch.record(s.watch, symptom) do
         {:ok, _} -> {:cont, :ok}
         other -> {:halt, other}

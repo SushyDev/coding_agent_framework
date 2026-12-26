@@ -143,16 +143,18 @@ defmodule CodingAgentFramework.HostLinks do
 
   @doc """
   Starts the ended processes of `host`'s link again, for `who`, as
-  `CodingAgentFramework.start_host_link/3` says. The act is claimed first, for this one end: of two
-  who ask at once, one is refused `{:claimed, by}`.
+  `CodingAgentFramework.start_host_link/3` says. `at` is the end it is for: the one a `restarts`
+  prompt names, or `:now` for the one the host is at. When the host is at another end, it is refused
+  with that one, `{:ended, last, at}`, and nothing starts (`model/tla/HostDown.tla`). The act is
+  claimed first, for this one end: of two who ask at once, one is refused `{:claimed, by}`.
   """
-  @spec start(GenServer.server(), GenServer.server(), String.t(), String.t()) ::
+  @spec start(GenServer.server(), GenServer.server(), String.t(), integer | :now, String.t()) ::
           {:ok, :running} | {:refused, term} | {:unknown, term}
-  def start(links, acts, host, who) do
-    with {:ok, at} <- ended(links, host),
+  def start(links, acts, host, at, who) do
+    with {:ok, at} <- ended(links, host, at),
          {:ok, act} <-
            Acts.claim(acts, who, "host:#{host}", %{ended_at: at}, :start_link, over: :settled) do
-      answer = with :ok <- Link.Hosts.start(links, host), do: {:ok, :running}
+      answer = with :ok <- Link.Hosts.start(links, host, at), do: {:ok, :running}
       Acts.answered(acts, act, answer)
       answer
     end
@@ -166,10 +168,10 @@ defmodule CodingAgentFramework.HostLinks do
   def ask(links, host, ask),
     do: with({:ok, link} <- Link.Hosts.part(links, host, :link), do: ask.(link))
 
-  defp ended(links, host) do
+  defp ended(links, host, named) do
     with {:ok, states} <- Link.Hosts.read(links) do
       case states do
-        %{^host => {:ended, _last, at}} -> {:ok, at}
+        %{^host => {:ended, _last, at}} when named in [:now, at] -> {:ok, at}
         %{^host => state} -> {:refused, state}
         _ -> {:refused, :unknown_host}
       end

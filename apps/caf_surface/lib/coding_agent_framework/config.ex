@@ -581,7 +581,10 @@ defmodule CodingAgentFramework.Config do
     (nil for a symptom only shown), and how many of them in one `remedy_bound` (ms, an hour by
     default). By default `Watch.default_remedies/0`, the healer's two acts. The list narrows
     alone (a remedy whose verify failed is dropped) and widens only by the operator, each act a
-    row, so a restart never reads this again over them;
+    row, so a restart never reads this again over them. A list of the app's own replaces the
+    default one. The instance adds one kind that it lacks, `host_down` with no remedy, since the
+    `restarts` prompt of a host that is down is that symptom's row (F-958). A list that names
+    `host_down` keeps its own entry;
   - `tidy`: when the tidy pass over the worktrees runs (F-689, `Sessions.tidy/2`), `%{at: at, cap:
     n}`: `at` `:asked` (by default: only when the operator asks, `CodingAgentFramework.tidy_worktrees/2`)
     or `:ends` (a pass at each sweep `Ends` asks, at an agent's end and a tree's start), and `cap`

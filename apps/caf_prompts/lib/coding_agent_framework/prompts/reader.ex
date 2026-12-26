@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Prompts.Reader do
   read whose caller ended is dropped. A read that fails answers `{:unknown, reason}`. It writes
   nothing: a page's late close goes to `Prompts.close_late/3`.
 
-  Start it after `Prompts`, with the `*_db:` paths, `host:`, `intake:` and `clock:` that
+  Start it after `Prompts`, with the `*_db:` paths, `host:`, `intake:`, `restart:` and `clock:` that
   `Prompts` gets, and `prompts:` and `name:`:
 
       {:ok, reader} = Prompts.Reader.start_link([prompts: inbox, host: "h", intake: intake] ++ paths)
@@ -75,7 +75,7 @@ defmodule CodingAgentFramework.Prompts.Reader do
        |> Map.merge(%{
          host: host,
          agents: %Sessions.Agents{db: dbs.sessions_db, host: host},
-         owners: %{intake: Keyword.fetch!(opts, :intake)},
+         owners: %{intake: Keyword.fetch!(opts, :intake), restart: opts[:restart]},
          clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
          tool_input_bound: Keyword.get(opts, :tool_input_bound, Prompts.tool_input_bound()),
          seen: :ledger

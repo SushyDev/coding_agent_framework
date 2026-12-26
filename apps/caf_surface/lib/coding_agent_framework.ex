@@ -1746,7 +1746,8 @@ defmodule CodingAgentFramework do
   @doc """
   Starts the processes of `host`'s link again, for `who`, a person, after they ended more often than
   the config's `restarts` allow (F-891). They have a new budget, and what waits for the host is in
-  the store. The act is a row of `Acts`, `start_link` on `host:<host>`.
+  the store. The act is a row of `Acts`, `start_link` on `host:<host>`. A `restarts` prompt asks for
+  the same (F-958), and closes once the host runs, whichever of the two started it.
 
   `{:ok, :running}` says that the processes run, and not that the host is heard: `host_links/1` says
   that. It is refused with `:unknown_host`, `:no_node` for a host whose entry names none, `:running`
@@ -1760,7 +1761,7 @@ defmodule CodingAgentFramework do
   def start_host_link(instance, host, who) when is_binary(host) and is_binary(who) do
     with {:ok, links} <- linked(instance, host),
          {:ok, acts} <- tree_part(instance, :acts),
-         do: HostLinks.start(links, acts, host, who)
+         do: HostLinks.start(links, acts, host, :now, who)
   end
 
   @doc """
@@ -2961,12 +2962,15 @@ defmodule CodingAgentFramework do
       # finds it in the instance's `Registry`.
       {:watch,
        fn _ ->
-         {Watch,
-          db: db,
-          remedies: c.remedies,
-          bound: c.remedy_bound,
-          notify: notify,
-          name: {:via, Elixir.Registry, {names(c.instance), :watch}}}
+         {
+           Watch,
+           # F-958: a config's own list must not lose the prompt of a host that is down.
+           db: db,
+           remedies: Map.merge(Map.take(Watch.default_remedies(), ["host_down"]), c.remedies),
+           bound: c.remedy_bound,
+           notify: notify,
+           name: {:via, Elixir.Registry, {names(c.instance), :watch}}
+         }
        end},
       {:recoveries,
        fn pid ->
@@ -3196,6 +3200,7 @@ defmodule CodingAgentFramework do
            acts: pid.(:acts),
            acts_db: db,
            press: press(c, w),
+           restart: restart(c, pid),
            notify: notify,
            name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
          }
@@ -3209,6 +3214,7 @@ defmodule CodingAgentFramework do
 
          {Prompts.Reader,
           [prompts: pid.(:prompts), host: host, intake: pid.(:intake), name: name] ++
+            [restart: restart(c, pid)] ++
             for(k <- paths, do: {String.to_existing_atom(k <> "_db"), db})}
        end},
       # After `Mains`, whose resume it makes: the healer of an absent main (F-183). A restart
@@ -3537,6 +3543,15 @@ defmodule CodingAgentFramework do
     end
 
     if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}, {:stuck_links, stuck}]
+  end
+
+  # F-958: how an answer starts a host that is down, nil when no host has a node, so no prompt of an
+  # older config is left. The links start after `Prompts`, so they are found at each call.
+  defp restart(c, pid) do
+    if HostLinks.hosts(c.hosts) != [],
+      do: fn host, at, who ->
+        HostLinks.start(pid.(:links), pid.(:acts), host, at, who)
+      end
   end
 
   # F-929: how the mail reaches agents on other hosts, nil when no host has a node. Every agent is

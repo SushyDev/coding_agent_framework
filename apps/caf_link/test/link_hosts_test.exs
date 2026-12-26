@@ -38,13 +38,13 @@ defmodule CodingAgentFramework.LinkHostsTest do
   end
 
   # Two restarts in a minute, so the third end spends the budget however slow the host is.
-  defp hosts(hosts) do
+  defp hosts(hosts, seconds \\ 60) do
     me = self()
 
     start_supervised!(
       {Hosts,
        hosts: hosts,
-       restarts: %{max_restarts: 2, max_seconds: 60},
+       restarts: %{max_restarts: 2, max_seconds: seconds},
        clock: fn -> 7 end,
        notify: &send(me, {:hosts, &1})}
     )
@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.LinkHostsTest do
 
         # What a reason holds may be a person's text.
         assert {:ok, {:ended, {:link, :boom}, 7}} = crash(links, "mac", {:boom, "a text"})
-        assert_receive {:hosts, {"mac", :ended}}
+        assert_receive {:hosts, {"mac", :ended}}, TestHost.scaled(5_000)
       end)
 
     [line] = for line <- String.split(log, "\n"), line =~ "link: mac is down", do: line
@@ -106,9 +106,9 @@ defmodule CodingAgentFramework.LinkHostsTest do
     assert Enum.all?(others, &Process.alive?/1)
 
     # Only a request starts it again, and what was written waits for the node.
-    assert Hosts.start(links, "box") == {:refused, :unknown_host}
-    assert Hosts.start(links, "linux") == {:refused, :running}
-    assert Hosts.start(links, "mac") == :ok
+    assert Hosts.start(links, "box", 7) == {:refused, :unknown_host}
+    assert Hosts.start(links, "linux", 7) == {:refused, :running}
+    assert Hosts.start(links, "mac", 7) == :ok
     [_, link, _] = parts(links, "mac")
     assert {:ok, %{waiting: %{rows: 1}}} = Link.status(link)
   end
@@ -135,12 +135,44 @@ defmodule CodingAgentFramework.LinkHostsTest do
     assert is_binary(log)
 
     capture_log(fn ->
-      assert Hosts.start(links, "mac") == {:refused, {:ended, {:link, :sqlite}, 7}}
+      # The clock stands still, and yet this is another end (HostDown.tla).
+      assert Hosts.start(links, "mac", 7) == {:refused, {:ended, {:link, :sqlite}, 8}}
     end)
 
+    # It would start now, but not for one who read the first end.
     File.rm!(file)
-    assert Hosts.start(links, "mac") == :ok
+    assert Hosts.start(links, "mac", 7) == {:refused, {:ended, {:link, :sqlite}, 8}}
+    assert {:ok, %{"mac" => {:ended, _, 8}}} = Hosts.read(links)
+    assert Hosts.start(links, "mac", 8) == :ok
     assert {:ok, %{"mac" => :running}} = Hosts.read(links)
+  end
+
+  # A host that is off is no host that is down (F-958): a dial that fails ends none of the three
+  # processes that the budget counts.
+  test "a host that refuses every connection for longer than the budget's window stays up", c do
+    me = self()
+    again = fn dial, _ms -> send(me, {:again, self(), dial}) end
+    host = host(c, "mac")
+    host = Keyword.update!(host, :carrier, &Keyword.put(&1, :timer, again))
+    links = hosts([host], 1)
+    up("mac")
+    three = parts(links, "mac")
+
+    # Each failed dial asks for the next one, which is let go at once.
+    began = System.monotonic_time(:millisecond)
+
+    dials =
+      Enum.reduce_while(Stream.iterate(1, &(&1 + 1)), 0, fn n, _ ->
+        assert_receive {:again, carrier, dial}, TestHost.scaled(5_000)
+        send(carrier, dial)
+        over = System.monotonic_time(:millisecond) - began > 2_000 and n > 10
+        if over, do: {:halt, n}, else: {:cont, n}
+      end)
+
+    assert dials > 10
+    assert parts(links, "mac") == three
+    assert {:ok, %{"mac" => :running}} = Hosts.read(links)
+    refute_received {:hosts, {"mac", :ended}}
   end
 
   test "its own start waits for no host", c do

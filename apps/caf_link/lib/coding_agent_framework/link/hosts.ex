@@ -10,8 +10,12 @@ defmodule CodingAgentFramework.Link.Hosts do
   A host whose parts end more often than `restarts:` allows stays down, and so does one that could
   not start, such as one whose store does not open. No supervisor counts that end (`:temporary`).
   It is in sight: `read/1` says since when and what ended last, one line is logged, and `notify:`
-  gets `{host, :ended}`. It starts again when `start/2` asks for it, never by itself. What was
+  gets `{host, :ended}`. It starts again when `start/3` asks for it, never by itself. What was
   written for it is in the store.
+
+  **An end is named by its `at`** (`model/tla/HostDown.tla`), the wall clock's ms, or one more than
+  the host's last end when the clock says no later. So two ends of a host never have one name while
+  this process runs, also when they come in the same millisecond or the clock was set back.
 
   The hosts start after `init/1` has returned, one after the other, so the tree never waits for
   one. A start waits at most for a busy store, as long as `Link` says.
@@ -61,12 +65,13 @@ defmodule CodingAgentFramework.Link.Hosts do
   def part(hosts, host, part), do: call(hosts, {:part, host, part})
 
   @doc """
-  Starts a host that ended, with a new budget. It is refused with `:unknown_host`, `:running` or
-  `:starting`, and with `{:ended, last, at}` when it could not start.
+  Starts a host that ended, with a new budget. `at` says which end, as `read/1` has it. It is refused
+  with `:unknown_host`, `:running` or `:starting`, and with `{:ended, last, at}`, the end it is at
+  now, when that is another one or when it could not start.
   """
-  @spec start(GenServer.server(), String.t()) ::
+  @spec start(GenServer.server(), String.t(), integer) ::
           :ok | {:refused, :unknown_host | state} | {:unknown, term}
-  def start(hosts, host), do: call(hosts, {:start, host})
+  def start(hosts, host, at), do: call(hosts, {:start, host, at})
 
   defp call(hosts, request) do
     GenServer.call(hosts, request, @call)
@@ -85,7 +90,10 @@ defmodule CodingAgentFramework.Link.Hosts do
 
     s = %{
       sup: sup,
-      groups: Map.new(groups, fn {host, g} -> {host, Map.merge(g, %{parts: %{}, last: nil})} end),
+      groups:
+        Map.new(groups, fn {host, g} ->
+          {host, Map.merge(g, %{parts: %{}, last: nil, at: 0})}
+        end),
       restarts: Keyword.get(opts, :restarts, %{max_restarts: 3, max_seconds: 5}),
       notify: Keyword.get(opts, :notify, fn _ -> :ok end),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
@@ -118,12 +126,12 @@ defmodule CodingAgentFramework.Link.Hosts do
     {:reply, answer, s}
   end
 
-  def handle_call({:start, host}, _from, s) do
+  def handle_call({:start, host, at}, _from, s) do
     case s.groups[host] do
       nil ->
         {:reply, {:refused, :unknown_host}, s}
 
-      %{state: {:ended, _, _}} ->
+      %{state: {:ended, _, ^at}} ->
         s = start_group(s, host)
         state = s.groups[host].state
         {:reply, if(state == :running, do: :ok, else: {:refused, state}), s}
@@ -242,7 +250,8 @@ defmodule CodingAgentFramework.Link.Hosts do
       "link: #{host} is down: #{what}; last: #{said(last)}. It stays down until it is started."
     )
 
-    s = put_in(s.groups[host].state, {:ended, last, s.clock.()})
+    at = max(s.clock.(), s.groups[host].at + 1)
+    s = update_in(s.groups[host], &%{&1 | state: {:ended, last, at}, at: at})
     s.notify.({host, :ended})
     s
   end

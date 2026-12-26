@@ -81,6 +81,9 @@ defmodule CodingAgentFramework.Watch do
   `stuck_link` (F-925, `StuckLinks`) is shown only: the link to a host is stuck at a fact this
   instance can't take. Passing over it loses what it said, so it is a person's act, never a remedy.
 
+  `host_down` (F-958, `StuckLinks`) has no remedy: a host's processes ended for good, and `Prompts`
+  shows its open row as a `restarts` prompt, whose answer starts them again.
+
   `host_unsure`, `host_no_head`, `host_head_held`, `host_work` and `host_tree_gone` (F-891, `HostSeats.Symptoms`)
   are shown only: a start on another host waits for a person, or lost work.
 
@@ -110,6 +113,7 @@ defmodule CodingAgentFramework.Watch do
       "stuck_limit" => %{remedy: nil, cap: 0},
       "drain_blocked" => %{remedy: nil, cap: 0},
       "stuck_link" => %{remedy: nil, cap: 0},
+      "host_down" => %{remedy: nil, cap: 0},
       "host_unsure" => %{remedy: nil, cap: 0},
       "host_no_head" => %{remedy: nil, cap: 0},
       "host_head_held" => %{remedy: nil, cap: 0},
