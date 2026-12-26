@@ -218,6 +218,29 @@ defmodule CodingAgentFramework.MailboxTest do
     assert one < two
   end
 
+  # F-927: a settle's one read for all its rows says of each what the reads of one row say.
+  test "due answers open_to of each name and answer_to of each key in one call", ctx do
+    m = ctx.mailbox
+    assert {:ok, %{open: open, answers: answers}} = Mailbox.due(m, [], ["none"])
+    assert {open, answers} == {%{}, %{}}
+    assert {:ok, {:queued, _}} = Mailbox.message(m, "main", "d1", "first")
+    assert {:ok, {:queued, _}} = Mailbox.message(m, "main", "d1", "second")
+    # A quiet row still queued holds nothing (F-488), and a row to another name is not told.
+    assert {:ok, {:queued, _}} = Mailbox.message(m, "main", "d2", "quiet", wake: false)
+    assert {:ok, {:queued, _}} = Mailbox.notify(m, "main", "Done.", key: "k")
+
+    assert {:ok, %{open: open, answers: answers}} =
+             Mailbox.due(m, ["d1", "d2"], ["key:k", "none"])
+
+    assert Map.keys(open) == ["d1", "d2"]
+    assert length(open["d1"]) == 2 and open["d2"] == []
+    for name <- ["d1", "d2"], do: assert(Mailbox.open_to(m, name) == {:ok, open[name]})
+    # A tick between the two reads may note why the row did not go out yet.
+    assert {:ok, answer} = Mailbox.answer_to(m, "key:k")
+    assert Map.delete(answers["key:k"], :attempt) == Map.delete(answer, :attempt)
+    assert Map.keys(answers) == ["key:k"]
+  end
+
   # F-305: the key is per sender and recipient. One key from two senders to one recipient is
   # two messages.
   test "the same key from two senders to one recipient stores two rows", ctx do

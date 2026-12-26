@@ -11,21 +11,22 @@ end
 
 defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   @moduledoc false
-  # Plays `Transcripts` for a settle's walk (F-344): every read answers unknown at once, but
-  # while armed the next transcript `read`, the first call of an interactive row's step that
-  # reaches the reader (its offset is read without it, F-405), is held and announced to the
-  # test, which releases it.
+  # Plays `Transcripts` for a settle's walk (F-344): the one read of all rows (F-927) finds
+  # nothing new at once, but while armed the next `text`, which each running row's step asks for
+  # itself, is held and announced to the test, which releases it unanswered. A row's step whose
+  # text was not read asks for it once more (its report, then its later turns): that one is not
+  # held, so each hold is another row's. Every other read answers unknown.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
 
-  # Answers the held read, and holds the next `offset` read when `again`.
+  # Answers the held text, and holds the next one when `again`.
   def release(standin, again), do: GenServer.call(standin, {:release, again})
 
   @impl true
   def init(test) do
     :ok = CodingAgentFramework.DelegatesTest.Interval.stated()
-    {:ok, %{test: test, hold: true, held: nil}}
+    {:ok, %{test: test, hold: true, held: nil, row: nil}}
   end
 
   @impl true
@@ -34,9 +35,13 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
     {:reply, :ok, %{s | hold: again, held: nil}}
   end
 
-  def handle_call({:by, _deadline, {:read, _sessions}}, from, %{hold: true} = s) do
+  def handle_call({:by, _deadline, {:read, _sessions}}, _from, s),
+    do: {:reply, {:ok, %{ids: [], failed: []}}, s}
+
+  def handle_call({:by, _deadline, {:text, row, _, _}}, from, %{hold: true, row: last} = s)
+      when row != last do
     send(s.test, {:holding, self()})
-    {:noreply, %{s | hold: false, held: from}}
+    {:noreply, %{s | hold: false, held: from, row: row}}
   end
 
   def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
@@ -165,11 +170,10 @@ end
 
 defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   @moduledoc false
-  # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): each transcript
-  # `read`, the first call of an interactive row's step that reaches the reader (its offset is
-  # read without it, F-405), is announced with its session; the first is held and never
-  # answered, so its row's step can only end by its budget. Every other read answers unknown
-  # at once.
+  # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): the one read of all
+  # rows (F-927) finds nothing new. Each `text`, which a running row's step asks for itself, is
+  # announced with its session; the first is held and never answered, so its row's step can only
+  # end by its budget. Every other read answers unknown at once.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
@@ -181,7 +185,10 @@ defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   end
 
   @impl true
-  def handle_call({:by, _deadline, {:read, [{_account, session, _path}]}}, _from, s) do
+  def handle_call({:by, _deadline, {:read, _sessions}}, _from, s),
+    do: {:reply, {:ok, %{ids: [], failed: []}}, s}
+
+  def handle_call({:by, _deadline, {:text, {_account, session}, _, _}}, _from, s) do
     send(s.test, {:read, session, self()})
     if s.held, do: {:reply, {:unknown, :stand_in}, s}, else: {:noreply, %{s | held: true}}
   end
@@ -191,33 +198,36 @@ end
 
 defmodule CodingAgentFramework.DelegatesTest.SilentTranscripts do
   @moduledoc false
-  # Plays a `Transcripts` that answers no transcript read (F-839), as a reader behind a long
-  # file does: each `read` is announced with its session and never answered, so every row's
-  # read runs out of what it is given. Every other call answers unknown at once.
+  # Plays a `Transcripts` whose host answers no chunk (F-839), as a loaded one may: the one read
+  # of all rows (F-927) finds nothing new. A finished row's chunk is read in the caller by this
+  # reader's programs, and the `sh` given names the file and never ends, so every row's read
+  # runs out of what it is given.
   use GenServer
 
-  def start_link(test), do: GenServer.start_link(__MODULE__, test)
+  def start_link(programs), do: GenServer.start_link(__MODULE__, programs)
 
   @impl true
-  def init(test) do
-    :ok = CodingAgentFramework.DelegatesTest.Interval.stated()
-    {:ok, test}
+  def init(programs) do
+    {:ok, paths} = CodingAgentFramework.Programs.take(programs, [:sh, :tail, :head, :wc])
+    table = :ets.new(CodingAgentFramework.Transcripts.Offsets, [:set, :protected])
+    reader = %{host: programs.host, programs: paths, timeout: 5_000}
+    true = :ets.insert(table, [{:interval, 3_600_000}, {:reader, reader}])
+    {:ok, nil}
   end
 
   @impl true
-  def handle_call({:by, _deadline, {:read, [{_account, session, _path}]}}, _from, test) do
-    send(test, {:read, session, self()})
-    {:noreply, test}
-  end
+  def handle_call({:by, _deadline, {:read, _sessions}}, _from, s),
+    do: {:reply, {:ok, %{ids: [], failed: []}}, s}
 
-  def handle_call(_read, _from, test), do: {:reply, {:unknown, :stand_in}, test}
+  def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
 end
 
 defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
   @moduledoc false
   # Plays `Mailbox` for a settle's idle pass (F-360; F-355's new-1): while armed, the next
   # `open_to` read is held and announced to the test, which releases it. Of a running row only
-  # the idle pass reads it. Every other call goes to the real `Mailbox`.
+  # the idle pass asks it, for a row whose notice is due (F-927). Every other call goes to the
+  # real `Mailbox`.
   use GenServer
 
   def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
@@ -1968,9 +1978,18 @@ defmodule CodingAgentFramework.DelegatesTest do
   defp mailbox_cued(ctx), do: Delegates.cue(current(ctx), %{topic: "mailbox", ids: []})
 
   # Cues until row `id`'s seat is free, then cues the Scheduler, as the app's wiring would at
-  # that row's write, until it released every lease of the row.
+  # that row's write, until it released every lease of the row. `Mailbox`'s cue goes too: a
+  # settle reads it once, before its rows' steps (F-927), so the answer a step stores there
+  # frees the seat at the settle which that write's cue brings.
   defp freed(ctx, scheduler, id) do
-    {:ok, _} = cue_until(ctx, id, &(&1.seat == "free"))
+    {:ok, _} =
+      await(fn ->
+        mailbox_cued(ctx)
+        cue(ctx, current(ctx))
+        row = Table.get(ctx.dtable, id)
+        if row && row.seat == "free", do: {:ok, row}, else: row
+      end)
+
     key = {"delegate", "test:#{id}"}
 
     await(fn ->
@@ -3654,7 +3673,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # F-344, `Team.tla`'s RowWalked, ReadInBound and Walked: on a live tree a parent's stop of its
   # finished, idle delegate answered unknown on every try, its state read waiting behind a
   # settle of every finished row. Here 150 finished rows are written to the test's own tables:
-  # 140 whose agent ended, and 10 interactive ones still running, whose transcript reads a
+  # 140 whose agent ended, and 10 interactive ones with no report yet, whose transcript's text a
   # stand-in holds one row at a time. The stop's state read and its act are each answered
   # between two rows, while the settle is still held; and a row that can no longer move is not
   # walked, though the delegate list and the cap show it as before. Each hold is announced; its
@@ -3670,10 +3689,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     stream_row(ctx, id, & &1.idle)
 
     ended = for i <- 1..140, do: finished_row(ctx, "app-old-#{i}", "ended")
-    running = for i <- 1..10, do: finished_row(ctx, "app-live-#{i}", "running")
+    running = for i <- 1..10, do: running_row(ctx, "app-live-#{i}")
 
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    delegates = restart(ctx, transcripts: standin)
+    # A budget past every hold, so only the test lets a held row go.
+    delegates = restart(ctx, transcripts: standin, row_budget: 120_000)
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
     assert_receive {:holding, ^standin}, @hold
@@ -3700,12 +3720,14 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {settles, rows} = walked(delegates, {0, 0})
     assert settles >= 1 and rows == settles * length(running)
 
-    # The list and the cap are as before: every row finished with its report taken, and only
-    # the running ones hold their parent's cap.
+    # The list and the cap are as before: every ended row finished with its report taken, and
+    # only the running ones hold their parent's cap.
     latest = Map.new(Table.latest(ctx.dtable, "test"), &{&1.id, &1})
 
-    for row_id <- [id | ended ++ running],
+    for row_id <- [id | ended],
         do: assert(%{status: "finished", report: "taken"} = latest[row_id])
+
+    for row_id <- running, do: assert(%{status: "running", report: "none"} = latest[row_id])
 
     assert Agents.children(ctx.agents, "main") == length(running)
   end
@@ -3717,12 +3739,10 @@ defmodule CodingAgentFramework.DelegatesTest do
   # answer comes while rows are still left to walk.
   test "a start is answered between two rows of a settle", ctx do
     projects = Map.update!(ctx.dopts[:projects], "app", &%{&1 | cap: 10})
-    running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
+    running = for i <- 1..6, do: running_row(ctx, "app-live-#{i}")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    # Budgets past every hold, so only the test lets a held row go: a row's own, and the one that
-    # the finished rows of a settle share (F-839).
-    budgets = [row_budget: 120_000, finished_budget: 120_000]
-    delegates = restart(ctx, [transcripts: standin, projects: projects] ++ budgets)
+    # A budget past every hold, so only the test lets a held row go.
+    delegates = restart(ctx, transcripts: standin, projects: projects, row_budget: 120_000)
     assert_receive {:holding, ^standin}, @hold
 
     task =
@@ -3753,10 +3773,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     ctx = with_seats(ctx, 2)
     one = finished(ctx, "unit/one")
     %{name: name} = Table.get(ctx.dtable, one)
-    running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
+    running = for i <- 1..6, do: running_row(ctx, "app-live-#{i}")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    budgets = [row_budget: 120_000, finished_budget: 120_000]
-    more = [transcripts: standin, scheduler: ctx.scheduler] ++ budgets
+    more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: 120_000]
     delegates = restart(ctx, more)
     assert_receive {:holding, ^standin}, @hold
 
@@ -3949,7 +3968,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # logged once, and the next row is walked.
   test "a row's step past its budget ends, and the next row is walked", ctx do
     names = for i <- 1..2, do: "app-live-#{i}"
-    for name <- names, do: finished_row(ctx, name, "running")
+    for name <- names, do: running_row(ctx, name)
     standin = start_supervised!({__MODULE__.BudgetTranscripts, self()})
 
     {{first, second}, log} =
@@ -3965,7 +3984,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     log = own(log, current(ctx))
     assert [_] = Regex.scan(~r/\(#{held}\) took \d+ ms of its 1000 ms budget/, log)
     # F-636: the read that held it is named, with the time it was given.
-    assert log =~ ~r/its read transcript_read ran out of the \d+ ms it was given/
+    assert log =~ ~r/its read transcript_text ran out of the \d+ ms it was given/
     refute log =~ "(#{next})"
   end
 
@@ -3984,17 +4003,24 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     names = for i <- 1..4, do: "app-live-#{i}"
     for live <- names, do: finished_row(ctx, live, "running")
-    standin = start_supervised!({__MODULE__.SilentTranscripts, self()})
+    # A chunk's `sh`: it names its file, then waits on a pipe nobody writes until it is ended.
+    [sh, read, never] = for f <- ~w(sh read never), do: Path.join(ctx.dir, "silent-" <> f)
+    {_, 0} = System.cmd(program!(:mkfifo), [never])
+    File.write!(read, "")
+    File.write!(sh, "#!/bin/sh\necho \"$4\" >> '#{read}'\nread -r _ < '#{never}'\n")
+    File.chmod!(sh, 0o755)
+    standin = start_supervised!({__MODULE__.SilentTranscripts, programs(host(), %{sh: sh})})
 
     {{reads, stopped}, log} =
       own_log(fn ->
         delegates = restart(ctx, transcripts: standin, row_budget: 2_000, finished_budget: 500)
 
-        reads =
-          for _ <- 1..5 do
-            assert_receive {:read, "sid-" <> live, ^standin}, @hold
-            live
-          end
+        {:ok, reads} =
+          await(fn ->
+            paths = read |> File.read!() |> String.split("\n", trim: true)
+            of = &(&1 |> Path.basename(".jsonl") |> String.replace_prefix("sid-", ""))
+            if length(paths) >= 5, do: {:ok, paths |> Enum.take(5) |> Enum.map(of)}
+          end)
 
         # The end's state read and its act, each answered within one shared read.
         {ms, stopped} =
@@ -4028,6 +4054,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # now steps of the settle as the walk's are. Here three quiet delegates idle with no report,
   # and a `Mailbox` stand-in holds the idle pass's read of the rows open to one of them, then the
   # next. A state read sent at the first hold is answered before the pass reaches the second.
+  # Only a row whose notice is due asks for itself (F-927), so the bound is over at once.
   test "a fix's state read is answered between two rows of the idle pass", ctx do
     projects = ctx.dopts[:projects]
     projects = %{projects | "app" => %{projects["app"] | cap: 3}}
@@ -4051,7 +4078,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     standin = start_supervised!({__MODULE__.HeldMailbox, {mailbox(ctx), self()}})
     # A budget past every hold, so only the test's word ends a held row.
-    opts = [idle_bound: 60_000, projects: projects, mailbox: standin, row_budget: 120_000]
+    opts = [idle_bound: 0, projects: projects, mailbox: standin, row_budget: 120_000]
     delegates = restart(ctx, opts)
     assert_receive {:holding_open, held, ^standin}, @hold
     name = Enum.find(names, &(&1 != held))
@@ -4242,6 +4269,14 @@ defmodule CodingAgentFramework.DelegatesTest do
     row = %{host: "test", name: name, branch: "unit/x", model: "opus", brief_uuid: Stream.uuid()}
     id = Table.starting(ctx.dtable, Map.put(row, :deadline, 0))
     :ok = Table.update(ctx.dtable, id, status: "finished", report: "taken", text: "Done.")
+    id
+  end
+
+  # The same with its brief's turn still under way: no report yet. Its settle's step reads its
+  # transcript's text for itself.
+  defp running_row(ctx, name) do
+    id = finished_row(ctx, name, "running")
+    :ok = Table.update(ctx.dtable, id, status: "running", report: "none", text: nil)
     id
   end
 
