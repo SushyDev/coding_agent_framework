@@ -241,6 +241,30 @@ defmodule CodingAgentFramework.HostSeats do
     )
   end
 
+  @doc "The starts that wait for their order, on every host, the oldest first."
+  @spec waiting(db) :: [row]
+  def waiting(db), do: select(db, "state = 'waiting' ORDER BY id", [])
+
+  @doc """
+  Whether `order/3` would take the start now, with the same `at`: `:ok`, or its refusal. So a caller sends
+  nothing to the host for a start that could not go on.
+  """
+  @spec ready(db, pos_integer, map) :: :ok | {:refused, term}
+  def ready(db, id, %{cap: cap, node: node, commit: commit}) do
+    case get(db, id) do
+      nil -> {:refused, {:no_start, id}}
+      %{state: state} when state != "waiting" -> {:refused, {:state, state}}
+      _row when node != commit -> {:refused, {:waits, {:commit, node}}}
+      %{seat: true} -> :ok
+      row -> seat_free(db, row.host, cap)
+    end
+  end
+
+  defp seat_free(db, host, cap) do
+    seated = for other <- select(db, "host = ?1 AND seat = 1", [host]), do: other.agent
+    if length(seated) < cap, do: :ok, else: {:refused, {:waits, {:cap, cap, seated}}}
+  end
+
   @doc """
   A waiting start gets its seat, and its order goes out (`Grant`). `at` has the host's `cap:`, the
   commit its `node:` runs, nil when it is not heard, and the app's own `commit:`. One that has its
@@ -261,15 +285,9 @@ defmodule CodingAgentFramework.HostSeats do
           required(:commit) => String.t(),
           optional(:first) => map
         }) :: [map]
-  def order(db, id, %{cap: cap, node: node, commit: commit} = at) do
+  def order(db, id, %{commit: commit} = at) do
     row = there!(db, id)
-    if row.state != "waiting", do: throw({:refused, {:state, row.state}})
-    if node != commit, do: throw({:refused, {:waits, {:commit, node}}})
-    seated = for other <- select(db, "host = ?1 AND seat = 1", [row.host]), do: other.agent
-
-    if not row.seat and length(seated) >= cap,
-      do: throw({:refused, {:waits, {:cap, cap, seated}}})
-
+    with {:refused, _} = no <- ready(db, id, at), do: throw(no)
     [[body]] = Store.query(db, "SELECT body FROM host_seats WHERE id = ?1", [id])
     own = Map.merge(%{"commit" => commit, "start_id" => id}, resume(db, row, at[:first]))
     if row.resumed, do: with({:refused, _} = no <- Starts.goes_on(db, id), do: throw(no))

@@ -247,6 +247,27 @@ lost its store. Two tests showed it: the start stayed `ordered` for ever, and it
 
 In the model: `Passes`, `Says`, and a fetch of two steps, which only the configurations with `Words` take.
 
+## 7e, fourth commit. The way up to the order
+
+`HostSeats.Moves` is the process that moves the rows. This part takes a start that waits up to its order. Resumes,
+fetching, release, removal and the symptoms are the next parts.
+
+- *One pass for each host at a time*, in a task with its own connection. A host that is off or slow holds up its
+  own starts alone. No start on this machine calls this process.
+- *The oldest first.* One that can't go on says why in its row, and the next may take the free seat. So one start
+  whose worktree can't be made never blocks its host.
+- *Asked before anything is sent.* `HostSeats.ready/3` is `order/3`'s own check, also called before the git. A
+  start that waits for a seat, the node's commit or the end of quiet hours has nothing on the host.
+- *Asked again right before the order*, since the git may have taken minutes. The node's own check of the commit
+  still stands behind it.
+- *A failed step is tried again* every `every:` ms, or when the process is told to look. Its reason stays on
+  the row, as `[step, "refused" | "unknown", reason]`.
+- *A stop meanwhile* wins: `order/3` reads the row in its own transaction. The tree is then in `owed/1`.
+- *No brief in a crash.* `order/3` reads the start's body in the link's process, so neither this process nor a
+  pass ever holds one.
+
+It adds no step to the models: the git steps are `HostGit.tla`'s, and the order is `Grant` of `HostSeat.tla`.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it

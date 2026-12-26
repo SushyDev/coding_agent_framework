@@ -16,7 +16,9 @@ defmodule CafHostSeats.MixProject do
   defp deps do
     [
       {:caf_host_git, in_umbrella: true},
+      {:caf_link, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
+      {:caf_shell, in_umbrella: true, only: :test},
       {:caf_store, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test}
     ]
