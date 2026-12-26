@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.IntakeTest do
   doctest Intake
   doctest Event
   doctest Table
+  doctest Intake.Once
   doctest Intake.Plug
 
   @secret IntakeSetup.secret()

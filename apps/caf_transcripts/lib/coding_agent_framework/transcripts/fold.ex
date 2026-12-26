@@ -167,6 +167,17 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # A refused call (F-381): the kinds Claude Code's check gives one, and what the fold keeps.
   @refused ~w(permission-rule automode-blocked automode-unavailable automode-parsing-error)
   @kept_refusals 50
+
+  @doc """
+  The `toolDenialKind`s of a call that Claude Code's permission check refused, so it never ran. A
+  line of any other kind does not say that: a person's reject is also written for a tool that ran.
+
+      iex> "user-rejected" in CodingAgentFramework.Transcripts.Fold.refused_kinds()
+      false
+  """
+  @spec refused_kinds() :: [String.t()]
+  def refused_kinds, do: @refused
+
   @kept_inputs 50
   @input_bound 65_536
   @reason_bound 4_000

@@ -887,6 +887,13 @@ a node that is down, hangs or has no row for the agent refuses the call (`Intake
 tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A heavy command, and a call
 that the app says it decides from the instance's state (`reads_instance/2`), are denied there.
 
+A person's allow of one call is a row there (`Intake.Once`), since a node restarts under its agents.
+The call takes it in the transaction that stores its allow. A node cannot know that its allow arrived.
+So the call's line in the transcript settles the grant (`Refusals.OnceEnds`). A refusal by Claude
+Code's own check gives it back, a result says used, and any other end leaves it unknown. An unknown
+grant stays gone, and the fact `allow_unknown` tells the instance in the same commit. A repeat of the
+call waits while another call holds the grant, up to its deadline.
+
 **A merge is the framework's act, not a raw command** (decided, F-481; `Merge.tla`). Claude
 Code's auto mode rightly refuses a raw `gh pr merge`, so a main session lands an approved pull
 request with `merge(pr)`: the number of a pull request in its own project's repository (the
@@ -2360,6 +2367,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min; ends one, with every process of it, when a stop is asked (F-888) | `backgrounds` |
 | `Waits` | what agents wait for (F-888): a row per wait, read by its kind at the start, on cues and at an interval; ends it once and wakes its agent once, through `Mailbox` | `waits` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
+| `Refusals.OnceEnds` | on a node only: how each call ended that took a one-time allow, read from the call's transcript at each `intake` cue, and every 500 ms while one is held (F-891) | `intake_once`'s settled states; a call takes its grant in `Intake`'s transaction |
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function, which reads the name, project and parent of each agent. `read/1` reads the tree once for all checks of one request (F-900) | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
 | `Merge` | a main session's squash merge of a pull request of its own project's repository (F-481, `Merge.tla`): reads it, asks the app's `merge_check`, claims the head read in `Acts`, and asks GitHub through `gh api` with that head as the precondition; a pure module | rows in `acts` |
@@ -2392,7 +2400,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `intake:<host>:<account>:waiters` | `Intake` | `Mailbox`, `Limits` (a turn ended: its screen read again) |
 | `usage:<host>:<account>` | `Usage` | `Scheduler` (a queued request's window ran out) |
 | `jobs` | `Jobs` | `Scheduler` (a job's work ended) |
-| `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194), `LoginEvents` (a `StopFailure` or a `Stop`: a lost login marked or cleared, F-857), `Backgrounds` (a background call, a `Stop` or a `SubagentStop`, F-888) |
+| `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194), `LoginEvents` (a `StopFailure` or a `Stop`: a lost login marked or cleared, F-857), `Backgrounds` (a background call, a `Stop` or a `SubagentStop`, F-888), a node's `Refusals.OnceEnds` (a call that took a one-time allow, F-891) |
 | `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `backgrounds`, `waits` and `runs` (F-888), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
 
 No cue says that a host's job or service changed, so `Jobs` and `Services` settle their rows on

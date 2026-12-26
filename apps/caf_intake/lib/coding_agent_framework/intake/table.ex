@@ -36,6 +36,7 @@ defmodule CodingAgentFramework.Intake.Table do
       :unread
   """
 
+  alias CodingAgentFramework.Intake.Once
   alias CodingAgentFramework.Store
 
   @columns ~w(id host account key event session_id data problem hold decision written_at actor
@@ -222,7 +223,7 @@ defmodule CodingAgentFramework.Intake.Table do
   def open(path) do
     # A problem an earlier build stored as `inspect` text (F-130's new-2).
     finish = &Store.convert(&1, "intake_events", [:problem])
-    Store.open(path, @schema, @open ++ [finish: finish])
+    Store.open(path, @schema <> Once.schema(), @open ++ [finish: finish])
   end
 
   @doc """
