@@ -194,10 +194,14 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @spec held(db, map) :: %{
           (String.t() | {:long | :not_landing | :long_not_landing, String.t()}) => non_neg_integer
         }
-  def held(db, capacity \\ %{}) do
+  def held(db, capacity \\ %{}), do: db |> unreleased() |> units(capacity)
+
+  @doc "The same units as `held/2`, of lease rows already read (F-941)."
+  @spec units([map], map) :: %{term => non_neg_integer}
+  def units(leases, capacity) do
     shares = for {{share, r}, _} <- capacity, do: {share, r}
 
-    for lease <- unreleased(db),
+    for lease <- leases,
         {resource, n} <- lease.units,
         key <- [resource | shares(lease, resource, shares)],
         reduce: %{} do
@@ -573,6 +577,16 @@ defmodule CodingAgentFramework.Scheduler.Table do
       [[^id]] -> :released
       [] -> :already
     end
+  end
+
+  @doc """
+  How many rows this connection has written since it opened, any table's (F-941). A check that
+  finds another number than at its start wrote something itself, and reads again.
+  """
+  @spec writes(db) :: non_neg_integer
+  def writes(db) do
+    [[n]] = Store.query(db, "SELECT total_changes()", [])
+    n
   end
 
   @doc "Every row, granted and refused, oldest first."

@@ -272,6 +272,36 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
     end
   end
 
+  @doc """
+  What of the state `p` decides a grant (F-941): the two levels, and the free memory's place
+  against its thresholds. `veto/3` bars the same requests by it as by `p`, with no reading in its
+  reason. Two samples with equal gates grant alike.
+
+      iex> alias CodingAgentFramework.Scheduler.Pressure
+      iex> p = Pressure.new([]) |> Pressure.free(%{total: 100, available: 90}, 1)
+      iex> Pressure.gates(p) == Pressure.gates(Pressure.free(p, %{total: 100, available: 80}, 2))
+      true
+      iex> low = Pressure.free(p, %{total: 1000, available: 1}, 2)
+      iex> {:memory, _} = Pressure.veto(low, :heavy, aged: false, landing: false)
+      iex> {:memory, _} = Pressure.veto(Pressure.gates(low), :heavy, aged: false, landing: false)
+      iex> Pressure.gates(p) == Pressure.gates(low)
+      false
+  """
+  @spec gates(map) :: map
+  def gates(%{opts: o} = p) do
+    # The share stands for every share between the same thresholds.
+    free =
+      cond do
+        p.free == nil -> nil
+        p.free.share < o[:free_min] -> %{share: 0.0, at: nil}
+        p.free.share < o[:free_landing] -> %{share: o[:free_min], at: nil}
+        true -> nil
+      end
+
+    rest = %{level: p.rest.level, reading: nil}
+    %{level: p.level, reading: nil, rest: rest, free: free, opts: o}
+  end
+
   # A heavy run aged past half its wait is held to the lines other than cpu's.
   defp level_for(p, :heavy, true), do: {p.rest.level, p.rest.reading}
   defp level_for(p, _class, _aged), do: {p.level, p.reading}

@@ -2940,7 +2940,7 @@ any reply does (new-4).
     heavy run that waited half its class's `max_wait` is held only by the lines other than
     cpu's (F-648, `CpuNeverCutsAged`): on a host busy with landings the cpu line stays over its
     share, and it alone held every heavy run until its deadline. Its own level, the `rest`, has
-    the same window as the level; a timer at half its wait serves the queue then. Breaks:
+    the same window as the level; the pass's timer serves the queue at half its wait (F-941). Breaks:
     `CpuCutsAged` (the cpu line holds it however long it waited).
     **Free memory** (F-648, `NoHeavyUnderLowMemory`) holds a heavy run, aged or not, while
     `MemAvailable` is under 20% of `MemTotal` (`/proc/meminfo`, read with each sample, so every
@@ -3056,7 +3056,18 @@ any reply does (new-4).
     (`NoTurnWithoutGrant` covers the turns a row starts). While it runs it monitors each lease it holds
     and asks at each cue of the owner's rows; one check answers every cue queued before it,
     since it asks each owner afresh (F-299); after a restart it asks about every unreleased
-    row, releases it if the work ended and monitors it again if not. **The sweep** (decided,
+    row, releases it if the work ended and monitors it again if not. **A check skips a pass that
+    would decide the same** (F-941, `PassSkip.tla`, `Scheduler.Mark`). A pass of the queue is a
+    function of one value: the facts read, each table once for all the requests that wait, and
+    the process's own facts, named in one place. The value a pass decided by is its mark. A
+    check reads the facts afresh, so a cue that was lost costs only the time to the next check,
+    and passes only when they differ from the mark (`OwnUnnamed`, `MarkIsLater`) or a time in
+    it has come (`EdgeUnnamed`). Such a time is a beat going late, a quiet window's start or
+    end, a request's age or a wait for a faster host, and one timer runs to the first. A check that wrote something itself reads again before its pass (`OldReading`).
+    No mark is kept from a busy store or a read with no answer (`BusyMarks`), nor where the
+    answer drifts with the time: a lease past its estimate, or requests ahead of one held back
+    for a faster host. Every `heal:` (30 s by default) one check passes whatever it read. What
+    that changes is logged, since it names a fact or a time the mark forgot. **The sweep** (decided,
     F-442; `Schedule.tla`'s `HolderGoneReleased`): that check runs at start and on the
     `Scheduler`'s `interval`, over every unreleased row (the rows, not the leases in memory, so
     a lease whose monitor a busy store's rollback dropped is read too: F-706, the Break
@@ -3327,9 +3338,9 @@ any reply does (new-4).
     is passed over by every grant, as a held host is (the `Scheduler`'s `pool: [quiet: ...]`,
     `Pool.Quiet`), and `held_hosts/2` lists it with `why: :quiet`. The grant reads the window
     from the `Scheduler`'s own `clock:`, and keeps no state of it. Work already granted there
-    goes on: the owner asked for no new runs, not for runs to end. Nothing marks a window's
-    end, so a request waiting only on it is granted at the first `interval:` tick after it,
-    and a pool with a quiet window and no `interval:` stops the `Scheduler` at its start
+    goes on: the owner asked for no new runs, not for runs to end. No cue marks a window's
+    end, so a request waiting only on it is granted by the pass's own timer (F-941), or at the
+    first `interval:` tick after it at the latest, and a pool with a quiet window and no `interval:` stops the `Scheduler` at its start
     (`{:bad, :quiet, {name, :no_interval}}`). The library takes no zone data: the zone is
     resolved by the `time_zone_database:` module its caller passes the pool, per instance and
     never as `Calendar`'s global one, and with none only `Etc/UTC` resolves (`{:bad, :quiet,
