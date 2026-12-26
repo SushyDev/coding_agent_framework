@@ -105,6 +105,53 @@ node that is cut between them finds no mark, which is the cut setup again.
 - The refusal has the end of the output, bounded. So a setup must print no secret. Its commands get no login and
   none of the node's own secrets, and a test looks at what a command sees.
 
+### 7g, the setup in the code
+
+`Sessions.Setup` runs the commands and ends their groups. `Sessions.Setups` is the node's table of those groups.
+`Sessions.Node` calls both in the start's own act. `HostGit.setup/3` and `set_up/3` read and write the mark. A node's
+config takes `projects` for this, and checks each at its start. `docs/design.md` has the rules.
+
+- *The program waits for a line.* Its group is stored before that line is sent, so a node that dies in between
+  leaves a program that ran nothing, and that ends at the end of its input.
+- *The row goes before the agent starts.* One that stayed would tell later that a running agent never ran.
+- *The start's process ends with its node process.* Else a node process that starts again would run a second setup
+  beside the first. The new one ends the group it finds, then begins again.
+- *A setup that can't be ended* leaves the start `unknown`. Its group has the same bound as in 7c: three tries, then
+  `left`. A person's end gives three more. The model has all this only as "goes in the end".
+- *`gone` with `ran: false`.* Without it, the instance took the end of a hung setup for an agent's: it waited for a head
+  that never comes, and would have resumed an agent that never ran. The model has `never ran` now, the invariant
+  `ResumesRun` and the break `SetupResumed`. **An instance that is older than this reads it as an agent's end. So the
+  instance must run this release before a node does.** An older node does not say `ran`, and is read as before.
+- *Why no removal meets a setup:* a removal is asked only for a start that is over. A start with a setup is over
+  only by `refused` or `gone`, and both are told once the group is gone (rule 11).
+- *Joined in the model:* the setup's last command and its mark. A node that is cut between them finds no mark, and
+  runs the setup again.
+
+**Each new test was seen to fail** with the line it is for taken out, all six in one run:
+
+| Test | Fails without |
+|---|---|
+| the setup runs once in a new worktree | the mark that skips it: the second start is refused |
+| an end stops a setup | the look that the node hands to the start's process |
+| a node that starts again ends the setup that runs | the end of the stored group: the second setup finds the first beside it |
+| a setup that can't be ended is told left | the start's outcome `unknown`: it stays open, and `left` is not told |
+| `SetupResumed`, on the instance | the reading of `ran: false` |
+| a node runs its project's setup in the worktree | the refusal of a setup that leaves files |
+
+Not tried that way: the tests of `Sessions.Setup` alone, the one of a setup that fails, and the config's.
+
+`Sessions.Setup` first named a module that does not exist, in the line that lets go of an ended group. Its tests gave
+no reaper, so they missed it, and a compile from nothing found it. The test in `caf_surface` has the real reaper.
+
+**Limits:**
+
+- A group is known by its leader's pid and start time. `ps` counts that time from the clock, so a clock that is set
+  while a setup runs can make a living group read as gone.
+- A setup that failed leaves its files, and a removal refuses a tree with files in it. The next commit is for that.
+
+**The model:** `bin/check-model HostSeat`, 27 of 27. `HostSeat_Setup` has 1,109,629 states in 27 s,
+`HostSeat_SetupLost` 6,243 in 1 s.
+
 ## 7b. A start on the node
 
 **The worktree.** The order carries `start_id`, the start's row in `HostGit.Starts`. Before the node starts
