@@ -3340,7 +3340,7 @@ defmodule CodingAgentFramework do
          {Copies,
           [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
             [checkouts: checkouts(c), setups: setups(c), keeps: keeps(c)] ++
-            [in_use: &copies_in_use(c, &1)] ++
+            [numbers: numbers(c), in_use: &copies_in_use(c, &1)] ++
             git(c)}
        end},
       {:jobs,
@@ -4146,6 +4146,11 @@ defmodule CodingAgentFramework do
   # What stays in each project's numbered copies (F-923), as `Config.new/1` checked it.
   defp keeps(c) do
     for {name, %{copy_keep: keep}} when keep != nil <- c.projects, into: %{}, do: {name, keep}
+  end
+
+  # How many numbered copies of each project a host keeps (F-923), as `Config.new/1` checked it.
+  defp numbers(c) do
+    for {name, %{copies: n}} when n != nil <- c.projects, into: %{}, do: {name, n}
   end
 
   # The folders a run no agent asks for may be placed by, each root resolved once (F-307).

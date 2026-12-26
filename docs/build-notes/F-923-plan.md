@@ -85,8 +85,9 @@ run **holds** its copy. `CopyPick.tla` states the rules.
    surface offers it to an app and a person. The next run that takes that number builds it all.
 9. **Services** keep their named copies. So do deploy builds.
 10. **Removal** keeps F-667's moment, limits, batch and refusals. Only the order changes: first
-    copies named by a worktree and copies above the declared number, then the others, each
-    group by the oldest use.
+    the numbered copies above the declared number, then all others, each by the oldest use. The
+    first plan also put copies named by a worktree first. But a name does not tell a deploy build's or
+    a stopped service's copy from a worktree's, and an old worktree copy becomes the oldest by itself.
 
 ## Point 7: what was tried
 

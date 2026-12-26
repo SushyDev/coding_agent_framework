@@ -142,7 +142,12 @@ defmodule CodingAgentFramework.Config do
     that run in a copy's trees after each sync on a job's host, such as `npm ci` in a sibling's
     folder (F-617, its shape in `CodingAgentFramework.Copies.Setup`); one out of shape is
     `{:bad, :copy_setup, {project, why}}`, `why` as `Copies.Setup.check/2` answers it. A project
-    may declare `test_dbs`, its agents' test database server (F-705): `%{psql: path, socket:
+    may declare `copy_keep`, what stays in a numbered copy that changes worktrees
+    (`CodingAgentFramework.Copies.Keep`; without it nothing stays, and each change builds from
+    nothing), and `copies`, how many numbered copies of it a host keeps (F-923). That number is no
+    limit on runs: with all copies taken a run makes one more, and an eviction takes those above
+    the number first. Out of shape they are `{:bad, :copy_keep, {project, why}}` and `{:bad,
+    :copies, {project, value}}`. A project may declare `test_dbs`, its agents' test database server (F-705): `%{psql: path, socket:
     dir, port: "5432", timeout: ms}`, the server's own `psql` and its socket's directory, both
     absolute, the port its socket file is named for, and each `psql` run's bound. The server is
     on the workstation. Every agent of the project then launches with `CAF_DB_PREFIX` and may
@@ -1211,6 +1216,9 @@ defmodule CodingAgentFramework.Config do
             bad = bad_copies(projects, :copy_keep, &Copies.Keep.check/2) ->
               {:refused, {:bad, :copy_keep, bad}}
 
+            bad = bad_copies(projects, :copies, &Copies.Keep.check_number/2) ->
+              {:refused, {:bad, :copies, bad}}
+
             bad = bad_test_dbs(projects) ->
               {:refused, {:bad, :test_dbs, bad}}
 
@@ -1221,7 +1229,7 @@ defmodule CodingAgentFramework.Config do
     end
   end
 
-  # The first project, by name, whose `key` (`copy_setup`, F-617, or `copy_keep`, F-923) is out
+  # The first project, by name, whose `key` (`copy_setup`, F-617, `copy_keep` or `copies`, F-923) is out
   # of shape, against its own tree's name, the checkout folder `Mains.project/3` fills in.
   defp bad_copies(projects, key, check) do
     Enum.find_value(Enum.sort(projects), fn {name, project} ->

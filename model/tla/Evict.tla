@@ -1,6 +1,6 @@
 ------------------------------- MODULE Evict -------------------------------
 (***************************************************************************)
-(* A host's copies evicted, oldest last use first (F-667). A pool host     *)
+(* A host's copies evicted, in any order (F-667). A pool host              *)
 (* keeps each copy a run synced to it; eviction removes copies of the host *)
 (* while it holds more than its declared count, or less free space than    *)
 (* its floor. It runs in a run's own process, after the run took a new     *)

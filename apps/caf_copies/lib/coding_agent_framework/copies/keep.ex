@@ -43,6 +43,36 @@ defmodule CodingAgentFramework.Copies.Keep do
   def numbered?(name), do: name =~ @numbered
 
   @doc """
+  Whether `name` is a numbered copy above `number`, the copies its project declares (`copies`). A run
+  makes one when all the others are taken, and an eviction takes it before any other copy. With no
+  number declared none is above it.
+
+      iex> alias CodingAgentFramework.Copies.Keep
+      iex> Enum.map(["+copy-2", "+copy-10", "fix-9"], &Keep.above?(&1, 2))
+      [false, true, false]
+      iex> Keep.above?("+copy-10", nil)
+      false
+  """
+  @spec above?(String.t(), pos_integer | nil) :: boolean
+  def above?(_name, nil), do: false
+
+  def above?(name, number) do
+    numbered?(name) and name |> String.trim_leading("+copy-") |> String.to_integer() > number
+  end
+
+  @doc """
+  Checks a project's `copies`, the number of its numbered copies each host keeps.
+
+      iex> alias CodingAgentFramework.Copies.Keep
+      iex> Enum.map([nil, 3, 0, "3"], &Keep.check_number(&1, "app_alpha"))
+      [:ok, :ok, {:bad, 0}, {:bad, "3"}]
+  """
+  @spec check_number(term, String.t()) :: :ok | {:bad, term}
+  def check_number(nil, _own), do: :ok
+  def check_number(n, _own) when is_integer(n) and n > 0, do: :ok
+  def check_number(bad, _own), do: {:bad, bad}
+
+  @doc """
   Checks a project's `copy_keep`; `own` is its own tree's name. The first fault is named.
 
       iex> alias CodingAgentFramework.Copies.Keep

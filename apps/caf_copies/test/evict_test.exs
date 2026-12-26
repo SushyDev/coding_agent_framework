@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
       {:ok, for(l <- File.read!(in_use) |> String.split("\n", trim: true), do: split(l))}
     end
 
-    opts = [checkouts: %{"p" => "/src/p"}, in_use: read_in_use]
+    opts = [checkouts: %{"p" => "/src/p"}, numbers: %{"p" => 2}, in_use: read_in_use]
 
     copies =
       start_supervised!({Copies, [dir: Path.join(dir, "local"), programs: programs()] ++ opts})
@@ -290,6 +290,20 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     assert %{state: "cut", holder: "copies:remove", until: ^until} = row(c, a)
     assert {:refused, {:turn_held, "copies:remove", ^until}} = Copies.take(c.copies, b, "r2")
     assert on_host?(a)
+  end
+
+  # F-923: "p" declares two copies, "q" none. A copy of a deploy build has a name, as "caf.node".
+  test "a copy above its project's number goes first, then the oldest last use, named or not",
+       c do
+    old = made(c, "p", "+copy-1")
+    build = made(c, "p", "caf.node")
+    other = made(c, "q", "+copy-9")
+    extra = made(c, "p", "+copy-3")
+    new = copy(c, "p", "+copy-2")
+
+    assert {:ok, %{evicted: gone, stop: :within}} = evict(c, new, %{max: 2, floor: 0})
+    assert gone == [{"p", "+copy-3"}, {"p", "+copy-1"}, {"p", "caf.node"}]
+    assert Enum.map([old, build, other, extra], &on_host?/1) == [false, false, true, false]
   end
 
   test "Held.ready: a new copy's run evicts before its sync, and answers what it evicted", c do
