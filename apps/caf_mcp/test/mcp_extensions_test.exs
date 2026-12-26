@@ -499,8 +499,16 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert log =~ "MCP got an unexpected message"
   end
 
+  # The row is written after the message is sent, so a test that heard the message waits for it.
   defp assert_answered(mcp, id, outcome) do
-    assert %{state: "answered", outcome: o} = Enum.find(MCP.calls(mcp), &(&1.id == id))
+    answered = fn ->
+      case Enum.find(MCP.calls(mcp), &(&1.id == id)) do
+        %{state: "answered", outcome: o} -> {:ok, o}
+        row -> {:not_yet, row}
+      end
+    end
+
+    assert {:ok, o} = await(answered, scaled(5_000))
     assert JSON.decode!(o) == outcome
   end
 end
