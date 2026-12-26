@@ -286,9 +286,11 @@ Next ==
     \/ Crash \/ Recover
 
 \* No fairness on the move, on a crash, on a process that takes its SIGSTOP, or on a callback
-\* that writes and returns.
+\* that writes and returns. A process that a SIGSTOP is due to may end the step it is in, but
+\* nothing says that it does.
 Fairness ==
-    /\ WF_vars(JobEnds) /\ WF_vars(WrapperEnds) /\ WF_vars(ScriptPasses) /\ WF_vars(ScriptWrites)
+    /\ WF_vars(JobEnds) /\ WF_vars(WrapperEnds /\ "wrapper" \notin due)
+    /\ WF_vars(ScriptPasses /\ "script" \notin due) /\ WF_vars(ScriptWrites /\ "script" \notin due)
     /\ \A p \in Both : WF_vars(Still(p)) /\ WF_vars(Kill(p)) /\ WF_vars(Cont(p))
     /\ WF_vars(Look) /\ WF_vars(GiveUp) /\ WF_vars(Mark) /\ WF_vars(Killed) /\ WF_vars(GoOn)
     /\ WF_vars(Ends) /\ WF_vars(Call) /\ WF_vars(CallFails) /\ WF_vars(Wake)
