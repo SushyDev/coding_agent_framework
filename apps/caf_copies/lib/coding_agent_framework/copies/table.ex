@@ -9,7 +9,10 @@ defmodule CodingAgentFramework.Copies.Table do
   holds the turn. `sent` is every path a sync may have written into the copy, NUL-separated, each
   relative to the group's folder: `<tree>/<path>` (F-615). `used` is the copy's last use,
   wall-clock ms: its last sync that completed, or its last start (F-667); none for a copy made
-  before it was kept. Eviction removes the oldest first.
+  before it was kept. Eviction removes the oldest first. `trees` is for a numbered copy (F-923):
+  for each tree in it, as JSON, the `worktree` and the `commit` of its last whole sync, and
+  `cut` when a job that did not end by itself may have left a build half done there. A tree with
+  no `worktree` holds nobody knows what (`trees/1`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Copies.Table.open(path)
@@ -19,15 +22,16 @@ defmodule CodingAgentFramework.Copies.Table do
 
   alias CodingAgentFramework.Store
 
-  @columns ~w(host project name holder state until sent used)a
+  @columns ~w(host project name holder state until sent used trees)a
   @schema """
   CREATE TABLE IF NOT EXISTS copies (
     host TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL, holder TEXT,
     state TEXT NOT NULL, until INTEGER, sent TEXT NOT NULL, used INTEGER,
+    trees TEXT,
     PRIMARY KEY (host, project, name));
   """
-  # A file made before F-667 gains its last use.
-  @added [copies: ["used INTEGER"]]
+  # A file made before F-667 gains its last use, and one made before F-923 its trees.
+  @added [copies: ["used INTEGER", "trees TEXT"]]
 
   @type db :: Store.db()
   @type key :: {String.t(), String.t(), String.t()}
@@ -37,7 +41,7 @@ defmodule CodingAgentFramework.Copies.Table do
   writer's table, read now; topic `copies` (`Copies` cues one topic for every host), scope
   `{host, "copies"}`, rows of kind `:copies`. A copy is keyed by three columns, so each row
   is given the id `<host>/<project>/<name>`, and a cue names no ids: the source reads every
-  row. `sent` is left out, as a view needs only the turn.
+  row. `sent` and `trees` are left out, as a view needs only the turn.
   """
   @spec meta() :: map
   def meta do
@@ -45,7 +49,7 @@ defmodule CodingAgentFramework.Copies.Table do
       schema: @schema,
       table: "copies",
       reads: nil,
-      columns: @columns -- [:sent],
+      columns: @columns -- [:sent, :trees],
       scope: [],
       order: "host, project, name",
       topic: "copies",
@@ -111,7 +115,20 @@ defmodule CodingAgentFramework.Copies.Table do
     Store.select(db, "copies", @columns -- [:sent], where, [n])
   end
 
-  @doc "Writes row `key` with `fields` (`holder`, `state`, `until`, `sent`, `used`)."
+  @doc """
+  What a row says of each tree in its copy, by the tree's name.
+
+      iex> alias CodingAgentFramework.Copies.Table
+      iex> Table.trees(%{trees: ~s({"app":{"worktree":"/w/fix-1","commit":"c1"}})})
+      %{"app" => %{"worktree" => "/w/fix-1", "commit" => "c1"}}
+      iex> Table.trees(nil)
+      %{}
+  """
+  @spec trees(map | nil) :: %{String.t() => map}
+  def trees(%{trees: text}) when is_binary(text), do: JSON.decode!(text)
+  def trees(_row), do: %{}
+
+  @doc "Writes row `key` with `fields` (`holder`, `state`, `until`, `sent`, `used`, `trees`)."
   @spec put(db, key, map) :: :ok
   def put(db, {host, project, name}, fields) do
     Store.upsert(db, "copies",
@@ -122,7 +139,8 @@ defmodule CodingAgentFramework.Copies.Table do
       state: fields.state,
       until: fields[:until],
       sent: fields[:sent] || "",
-      used: fields[:used]
+      used: fields[:used],
+      trees: fields[:trees]
     )
   end
 

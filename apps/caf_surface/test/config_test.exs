@@ -115,6 +115,30 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(with_setup.(bad) == {:refused, {:bad, :copy_setup, {"app", why}}})
   end
 
+  test "what stays in a project's copies is checked, and a bad path is refused by name" do
+    project = %{origin: "git@github.com:me/app_alpha.git", trunk: "main"}
+    fields = [user: "me"] ++ @fields
+    with_keep = &Config.new([projects: %{"app" => Map.put(project, :copy_keep, &1)}] ++ fields)
+
+    keep = %{own: ["_build", ".x/s/hex"], drop: [".x/s"], beside: %{"lib_beta" => ["deps"]}}
+    assert {:ok, %Config{projects: %{"app" => %{copy_keep: ^keep}}}} = with_keep.(keep)
+
+    for {bad, why} <- [
+          {%{own: "_build"}, :shape},
+          {%{own: [1]}, :shape},
+          {%{keep: []}, :shape},
+          {%{own: ["/abs"]}, {:path, "/abs"}},
+          {%{own: ["a/../b"]}, {:path, "a/../b"}},
+          {%{own: ["*.o"]}, {:path, "*.o"}},
+          {%{own: ["!deps"]}, {:path, "!deps"}},
+          {%{own: ["a"], drop: ["a/b/"]}, {:path, "a/b/"}},
+          {%{own: ["a/b"], drop: ["a/b"]}, {:own_and_drop, "a/b"}},
+          {%{beside: %{"app_alpha" => []}}, {:tree, "app_alpha"}},
+          {%{beside: %{"lib_beta" => [".git"]}}, {:path, ".git"}}
+        ],
+        do: assert(with_keep.(bad) == {:refused, {:bad, :copy_keep, {"app", why}}})
+  end
+
   # F-188: every setting the tree reads is a key, checked here, each refusal naming it.
   defmodule Board do
     @behaviour CodingAgentFramework.Extension

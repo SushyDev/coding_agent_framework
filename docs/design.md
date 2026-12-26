@@ -4075,7 +4075,20 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   then loses all that git does not track, and builds from nothing. No caller asks today: a
   service may keep its data in its copy, and the runs of its worktree share that copy. So a build
   after such a link may be stale. Two more cases are not covered: a host's clock that goes back,
-  and a value that a build reads from its environment. An app reads such a value as it runs. The
+  and a value that a build reads from its environment. An app reads such a value as it runs.
+  A **numbered copy**, `+copy-<n>`, changes worktrees (F-923, `CopyPick.tla`). Its row says for
+  each tree which worktree and commit it holds. A sync from another worktree first removes all
+  that git does not track there, but the paths the project declares as `copy_keep`
+  (`Copies.Keep`): `own` for its own tree, `beside` for each sibling, and `drop` for what goes from
+  inside a kept path. The longest path wins. A name without `/` stays at any depth. A shape out
+  of order is refused when the config is checked, `{:bad, :copy_keep, {project, why}}`. The setup
+  steps' markers of the tree go too, so its steps run again. The row forgets the worktree before
+  the removal and names the new one after the check, so the sync after a cut one cleans too. A job
+  that did not end by itself marks the copy (`Copies.mark_cut/2`), and the next sync of each tree
+  keeps nothing. No other copy is ever cleaned: `Copies.sync/5` refuses `clean_on_link` for it,
+  `{:clean, {:not_numbered, name}}`. No name an agent, a main or a service gives a copy has that
+  form, so a release never cleans the copy of a service that an older release started. No run
+  takes a numbered copy yet. The
   workstation runs jobs and services in a copy too, under the framework home, so build outputs
   and a service's files stay apart from the agent's edits on every host, by one path of code.
   Two runs on one copy take turns at the sync, so neither starts on half of the other's files;

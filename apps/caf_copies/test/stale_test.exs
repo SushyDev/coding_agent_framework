@@ -35,8 +35,20 @@ defmodule CodingAgentFramework.Copies.StaleTest do
     File.chmod!(ssh <> ".new", 0o755)
     File.rename!(ssh <> ".new", ssh)
     {:ok, remote} = Programs.new(Host.ssh("box", ssh, "box", program!(:kill)), programs().paths)
-    copies = start_supervised!({Copies, dir: Path.join(dir, "local"), programs: programs()})
-    copy = %{programs: remote, dir: Path.join(dir, "box"), project: "p", name: "w", tree: "p"}
+    # What a build makes stays when the copy changes worktrees, so each second build is on it.
+    keeps = [checkouts: %{"p" => "/src/p"}, keeps: %{"p" => %{own: ["_build", "deps"]}}]
+
+    copies =
+      start_supervised!({Copies, [dir: Path.join(dir, "local"), programs: programs()] ++ keeps})
+
+    copy = %{
+      programs: remote,
+      dir: Path.join(dir, "box"),
+      project: "p",
+      name: "+copy-1",
+      tree: "p"
+    }
+
     {:ok, {path, _}} = Copies.tree(copy)
     %{dir: dir, copies: copies, copy: copy, path: path}
   end

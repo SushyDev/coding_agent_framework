@@ -3267,7 +3267,8 @@ defmodule CodingAgentFramework do
        fn _ ->
          {Copies,
           [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
-            [checkouts: checkouts(c), setups: setups(c), in_use: &copies_in_use(c, &1)] ++
+            [checkouts: checkouts(c), setups: setups(c), keeps: keeps(c)] ++
+            [in_use: &copies_in_use(c, &1)] ++
             git(c)}
        end},
       {:jobs,
@@ -4056,6 +4057,11 @@ defmodule CodingAgentFramework do
   # Each project's setup steps in its copies (F-617), as `Config.new/1` checked them.
   defp setups(c) do
     for {name, %{copy_setup: setup}} when setup != nil <- c.projects, into: %{}, do: {name, setup}
+  end
+
+  # What stays in each project's numbered copies (F-923), as `Config.new/1` checked it.
+  defp keeps(c) do
+    for {name, %{copy_keep: keep}} when keep != nil <- c.projects, into: %{}, do: {name, keep}
   end
 
   # The folders a run no agent asks for may be placed by, each root resolved once (F-307).

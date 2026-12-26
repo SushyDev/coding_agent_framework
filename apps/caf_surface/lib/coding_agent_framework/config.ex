@@ -1168,21 +1168,34 @@ defmodule CodingAgentFramework.Config do
           projects = Map.new(c.projects, fn {n, p} -> {n, Mains.project(c.home, n, p)} end)
 
           # Two projects in one checkout directory (F-156).
-          case {Checkout.same_dir(projects), bad_copy_setup(projects), bad_test_dbs(projects)} do
-            {nil, nil, nil} -> {:ok, %{c | projects: projects}}
-            {{dir, names}, _, _} -> {:refused, {:bad, :projects, {:same_dir, dir, names}}}
-            {nil, bad, _} when bad != nil -> {:refused, {:bad, :copy_setup, bad}}
-            {nil, nil, bad} -> {:refused, {:bad, :test_dbs, bad}}
+          same = Checkout.same_dir(projects)
+
+          cond do
+            same ->
+              {dir, names} = same
+              {:refused, {:bad, :projects, {:same_dir, dir, names}}}
+
+            bad = bad_copies(projects, :copy_setup, &Copies.Setup.check/2) ->
+              {:refused, {:bad, :copy_setup, bad}}
+
+            bad = bad_copies(projects, :copy_keep, &Copies.Keep.check/2) ->
+              {:refused, {:bad, :copy_keep, bad}}
+
+            bad = bad_test_dbs(projects) ->
+              {:refused, {:bad, :test_dbs, bad}}
+
+            true ->
+              {:ok, %{c | projects: projects}}
           end
         end
     end
   end
 
-  # The first project, by name, whose `copy_setup` is out of shape (F-617), against its own
-  # tree's name, the checkout folder `Mains.project/3` fills in.
-  defp bad_copy_setup(projects) do
+  # The first project, by name, whose `key` (`copy_setup`, F-617, or `copy_keep`, F-923) is out
+  # of shape, against its own tree's name, the checkout folder `Mains.project/3` fills in.
+  defp bad_copies(projects, key, check) do
     Enum.find_value(Enum.sort(projects), fn {name, project} ->
-      case Copies.Setup.check(Map.get(project, :copy_setup), project.dir) do
+      case check.(Map.get(project, key), project.dir) do
         :ok -> nil
         {:bad, why} -> {name, why}
       end
