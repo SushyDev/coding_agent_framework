@@ -11,6 +11,8 @@ defmodule CodingAgentFramework.Waits.Table do
   `told` is nil while a wake is owed, then `told`, `quiet` (the agent's own cancel) or `lost`
   (its agent ended for good).
 
+  `holder` is the part that asked for the agent, such as `mover`, and nil for the agent's own ask.
+
   An `id` is never given again, even once its row is removed: `Mailbox` keeps each wake's key.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "waits.db")
@@ -31,17 +33,20 @@ defmodule CodingAgentFramework.Waits.Table do
 
   alias CodingAgentFramework.Store
 
-  @columns ~w(id host agent kind key awaited note mark asked_at until state text ended_at told)a
+  @columns ~w(id host agent kind key awaited note mark asked_at until state text ended_at told
+              holder)a
   @schema """
   CREATE TABLE IF NOT EXISTS waits (
     id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, agent TEXT NOT NULL,
     kind TEXT NOT NULL, key TEXT NOT NULL, awaited TEXT NOT NULL, note TEXT, mark TEXT,
     asked_at INTEGER NOT NULL, until INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'waiting',
-    text TEXT, ended_at INTEGER, told TEXT);
+    text TEXT, ended_at INTEGER, told TEXT, holder TEXT);
   CREATE UNIQUE INDEX IF NOT EXISTS waits_open ON waits (host, agent, kind, key)
     WHERE state = 'waiting';
   CREATE INDEX IF NOT EXISTS waits_ended ON waits (host, ended_at);
   """
+
+  @added [waits: ["holder TEXT"]]
 
   @type db :: Store.db()
 
@@ -86,7 +91,7 @@ defmodule CodingAgentFramework.Waits.Table do
 
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc "Writes a new open row and answers its id."
   @spec add(db, map) :: pos_integer
@@ -128,6 +133,11 @@ defmodule CodingAgentFramework.Waits.Table do
   @doc "Keeps `mark` for the next read of row `id`."
   @spec mark(db, pos_integer, String.t()) :: :ok
   def mark(db, id, mark), do: Store.update(db, "waits", id, mark: mark)
+
+  @doc "Makes the open row `id` the agent's own, with its `note` and `until`."
+  @spec take(db, pos_integer, String.t() | nil, integer) :: :ok
+  def take(db, id, note, until),
+    do: Store.update(db, "waits", id, holder: nil, note: note, until: until)
 
   @doc "Notes on row `id` that its wake is `told`, unless the row says already what became of it."
   @spec told(db, pos_integer, String.t()) :: :ok
