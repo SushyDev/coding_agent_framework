@@ -51,6 +51,10 @@ defmodule CodingAgentFramework.Backgrounds do
   runs in a process of its own (`Backgrounds.Stop`), so its waits hold no other call. Its place is
   on the row, so a restart goes on from it.
 
+  **A cut** (`cut/6`, `model/tla/ScriptCut.tla`) is a move's stop of a command that only waits. All
+  of it is stopped where it stands before any of it ends (`Backgrounds.Cut`), so no script sees its
+  client end and no run is canceled. It stands on the row and goes on after a restart the same way.
+
   It reads at start, at each cue of `intake`, when a notice is due, and each `interval:` while
   a command runs. Its places in `Intake`'s rows are stored, so a restart loses no row and tells
   nothing twice: a notice's key is the command's. A first start begins past the last row.
@@ -65,7 +69,7 @@ defmodule CodingAgentFramework.Backgrounds do
 
   require Logger
 
-  alias CodingAgentFramework.Backgrounds.{Processes, Stop, Table, Tree}
+  alias CodingAgentFramework.Backgrounds.{Cut, Processes, Stop, Table, Tree}
   alias CodingAgentFramework.{Holder, Intake, Programs}
   alias CodingAgentFramework.Intake.Background
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
@@ -94,7 +98,11 @@ defmodule CodingAgentFramework.Backgrounds do
   @stop_poll 500
   @stop_rounds 3
   @stop_timeout 60_000
-  @stopping ~w(asked termed killed)
+  # A cut's times: its wait until all of it stands still, and its look.
+  @stop_still 10_000
+  @stop_look 5_000
+  @cutting ~w(stilling cut)
+  @stopping ~w(asked termed killed) ++ @cutting
   # A stop's list was built before it was posted, so it says nothing of a command that another
   # agent of the session started then. Its own agent's calls all came before it.
   @list_margin 5_000
@@ -122,7 +130,10 @@ defmodule CodingAgentFramework.Backgrounds do
   `stop_rounds:` (#{@stop_rounds}), the rounds of KILL. `caf_run:` is the path of the framework's
   `caf-run` file, without which no client is seen. `runs:` is a function of clients' callers,
   `"<pid> <start>"` each, that answers as `Runs.Follow.called/2`. `open_runs:` is one of the same
-  callers that answers as `Runs.Open.callers/3`; without it no run is seen. `caf:` is the framework's own pid,
+  callers that answers as `Runs.Open.callers/3`; without it no run is seen. For a cut, `mark:` is a
+  function of the same callers that marks their runs as cut and answers `:ok` or
+  `{:unknown, reason}`; without it none is marked. `stop_still:` (#{@stop_still}) and `stop_look:`
+  (#{@stop_look}) are its bounds in ms. `caf:` is the framework's own pid,
   this VM's by default on a local host.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -145,7 +156,7 @@ defmodule CodingAgentFramework.Backgrounds do
 
   `cancels_run` is true when the last look found a `caf-run` client below the command, so a stop
   of it ends that run too; nil when its process is not known. `stop` is where a stop of it is
-  (`asked`, `termed` or `killed`), `"unknown"` when the last one left something running, or nil.
+  (`asked`, `termed` or `killed`), or a cut (`stilling` or `cut`), `"unknown"` when the last one left something running, or nil.
 
   `run` is what the last look read of the runs its clients asked for: `"open"`, `"unread"` (no
   answer), `"over"`, or nil while none was seen. `run_at` is when that last changed.
@@ -218,6 +229,7 @@ defmodule CodingAgentFramework.Backgrounds do
   | `{:ok, %{asked: agent}}` | With `ask: true`, for such a command: the ask is stored and wakes the agent |
   | `{:refused, {:not_left, %{works: :task_stop, by: agent}}}` | With `left: true`, which an agent's own call has: its session still knows the command, so `TaskStop` ends it |
   | `{:refused, {:protected, spared}}` | The command's own process is a protected one; nothing was signaled |
+  | `{:refused, {:stop, "stilling" \| "cut"}}` | A move cuts it now (`cut/6`), which a stop does not join |
   | `{:unknown, {:protected, spared}}` | It became a protected one after a signal, so it was not ended |
   | `{:unknown, {:left, processes}}` | They still run after the last KILL. `stop/5` may be asked again |
   | `{:unknown, reason}` | The host or the store did not answer, or `timeout:` (#{@stop_timeout} ms) passed. A stop under way goes on, and asking again joins it |
@@ -244,6 +256,34 @@ defmodule CodingAgentFramework.Backgrounds do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def stop(backgrounds, agent, task, by, opts \\ []) do
     request = {:stop, agent, task, by, Map.new(Keyword.take(opts, [:ask, :left]))}
+    call(backgrounds, request, Keyword.put_new(opts, :timeout, @stop_timeout))
+  end
+
+  @doc """
+  Ends the background command `task` of `agent`'s session for `by`, a move, where it stands: no
+  process of it runs a trap or sees another one end, and its runs on other hosts go on. Each of its
+  processes gets SIGSTOP. Once all are stopped, `look` is called with them (`Backgrounds.Cut.seen`),
+  in a process of its own, and says whether the command still only waits: `:waits`, `{:works, why}`
+  or `{:unknown, why}`. Then `mark:` marks its runs, and KILL ends it.
+
+  | Answer | When |
+  |---|---|
+  | `{:ok, %{stopped: true, runs: runs, spared: []}}` | It was ended, as `stop/5` says it. A run that goes on is `:not_known` in `runs` |
+  | `{:ok, %{gone: true}}` | Nothing of it ran |
+  | `{:refused, {:works, why}}` | It goes on: every process that was stopped was sent a SIGCONT. `why` is the look's, or `{:not_stopped, processes}`, `{:stopped, processes}` when somebody else had stopped them, `{:protected, spared}`, `{:look, why}`, or why the host or the store did not answer |
+  | `{:refused, {:stop, state}}` | A stop or a cut of it is on its row already |
+  | `{:refused, :no_task}`, `{:refused, {:no_pid, works}}` | As `stop/5` |
+  | `{:unknown, {:still, reason}}` | Some of it may stand still. Its row keeps that, and it is let go or ended at a later check, each `retry:` ms |
+  | `{:unknown, {:left, processes}}` | They still run after the last KILL |
+  | `{:unknown, reason}` | `timeout:` (#{@stop_timeout} ms) passed, or the part ended. The cut goes on |
+
+      Backgrounds.cut(backgrounds, "app-main", "b12", "mover", fn _seen -> :waits end)
+      #=> {:ok, %{stopped: true, runs: [%{id: "run-7", said: :not_known}], spared: []}}
+  """
+  @spec cut(GenServer.server(), String.t(), String.t(), String.t(), Cut.look(), keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def cut(backgrounds, agent, task, by, look, opts \\ []) when is_function(look, 1) do
+    request = {:cut, agent, task, by, look}
     call(backgrounds, request, Keyword.put_new(opts, :timeout, @stop_timeout))
   end
 
@@ -360,7 +400,10 @@ defmodule CodingAgentFramework.Backgrounds do
         grace: Keyword.get(opts, :stop_grace, @stop_grace),
         pause: Keyword.get(opts, :stop_pause, @stop_pause),
         poll: Keyword.get(opts, :stop_poll, @stop_poll),
-        rounds: Keyword.get(opts, :stop_rounds, @stop_rounds)
+        rounds: Keyword.get(opts, :stop_rounds, @stop_rounds),
+        still: Keyword.get(opts, :stop_still, @stop_still),
+        look_bound: Keyword.get(opts, :stop_look, @stop_look),
+        mark: Keyword.get(opts, :mark, fn _callers -> :ok end)
       }
     }
   end
@@ -401,6 +444,9 @@ defmodule CodingAgentFramework.Backgrounds do
         opts[:left] == true and row.left_at == nil ->
           {:reply, {:refused, {:not_left, %{works: :task_stop, by: row.agent}}}, s}
 
+        row.stop in @cutting ->
+          {:reply, {:refused, {:stop, row.stop}}, s}
+
         is_map_key(s.stops, row.id) ->
           {:noreply, update_in(s.stops[row.id].from, &[from | &1])}
 
@@ -408,13 +454,34 @@ defmodule CodingAgentFramework.Backgrounds do
           {:reply, ask_agent(s, row, by), s}
 
         row.pid == nil ->
-          works = %{unread: row.unread, works: :task_stop, by: row.agent}
-          {:reply, {:refused, {:no_pid, works}}, s}
+          {:reply, no_pid(row), s}
 
         true ->
           fields = [stop: "asked", stop_by: by, stop_at: s.clock.(), stop_round: 0]
           s = write(s, row, fields)
           {:noreply, start_stop(s, Map.merge(row, Map.new(fields)), [from])}
+      end
+    end)
+  end
+
+  # `ScriptCut.tla`'s Ask. On the row first: a restart lets go what this one stopped.
+  def handle_call({:cut, agent, task, by, look}, from, s) do
+    Skip.call(s, fn ->
+      case open_row(s, agent, task) do
+        nil ->
+          {:reply, {:refused, :no_task}, s}
+
+        %{stop: stop} when stop != nil ->
+          {:reply, {:refused, {:stop, stop}}, s}
+
+        %{pid: nil} = row ->
+          {:reply, no_pid(row), s}
+
+        row ->
+          fields = [stop: "stilling", stop_by: by, stop_at: s.clock.(), stop_round: 0]
+          fields = [{:stop_found, nil} | fields]
+          s = write(s, row, fields)
+          {:noreply, start_stop(s, Map.merge(row, Map.new(fields)), [from], look)}
       end
     end)
   end
@@ -470,7 +537,10 @@ defmodule CodingAgentFramework.Backgrounds do
     List.last(for %{agent: ^agent, task: ^task} = row <- rows, do: row)
   end
 
-  defp start_stop(s, row, from) do
+  defp no_pid(row),
+    do: {:refused, {:no_pid, %{unread: row.unread, works: :task_stop, by: row.agent}}}
+
+  defp start_stop(s, row, from, look \\ nil) do
     part = self()
     [command | stored] = known(row)
     {_, clients} = Stop.stored(row.stop_found)
@@ -484,6 +554,7 @@ defmodule CodingAgentFramework.Backgrounds do
         stored: stored,
         clients: clients,
         spared: [],
+        look: look,
         stop: row.stop,
         round: row.stop_round,
         store: &call(part, {:stop_store, row.id, &1}, []),
@@ -492,8 +563,9 @@ defmodule CodingAgentFramework.Backgrounds do
         end
       })
 
-    task = Task.async(fn -> Stop.run(c) end)
-    put_in(s.stops[row.id], %{ref: task.ref, from: from})
+    cut = row.stop in @cutting
+    task = Task.async(fn -> if cut, do: Cut.run(c), else: Stop.run(c) end)
+    put_in(s.stops[row.id], %{ref: task.ref, from: from, cut: cut})
   end
 
   # A row that a busy store did not let it write goes on at a later check (`resume/1`), which reads
@@ -503,18 +575,22 @@ defmodule CodingAgentFramework.Backgrounds do
       nil ->
         s
 
-      {id, %{from: from}} ->
+      {id, %{from: from, cut: cut}} ->
         fields =
           case answer do
             {:ok, %{gone: true}} -> [stop: "gone"] ++ ended(s)
             {:ok, _} -> [stop: "stopped"] ++ ended(s)
-            {:refused, _} -> [stop: nil]
+            {:refused, _} -> [stop: nil, stop_found: nil]
+            {:unknown, {:left, _}} -> [stop: "unknown"]
+            # Some of it may stand still, so its row stays and `resume/1` goes on with it.
+            {:unknown, _} when cut -> []
             {:unknown, _} -> [stop: "unknown"]
           end
 
-        s = Skip.tick(__MODULE__, s, &write(&1, %{id: id}, fields))
+        s = if fields == [], do: s, else: Skip.tick(__MODULE__, s, &write(&1, %{id: id}, fields))
         Enum.each(from, &GenServer.reply(&1, answer))
-        %{s | stops: Map.delete(s.stops, id)}
+        s = %{s | stops: Map.delete(s.stops, id)}
+        if fields == [], do: next_look(%{s | look: true}, s.retry), else: s
     end
   end
 

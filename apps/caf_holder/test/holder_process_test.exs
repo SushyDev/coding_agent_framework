@@ -268,6 +268,31 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     assert {:ok, :gone} = await(fn -> if alive?(sleeper), do: :alive, else: {:ok, :gone} end)
   end
 
+  test "a process is stopped and goes on only by its pid and its start time", %{p: p} = ctx do
+    pid = hold!(ctx, "still", echo_tail!(ctx.dir))
+    {:ok, %{"still" => %{record: record}}} = Holder.Process.read(p, ["still"])
+    stale = %{record | start: "Thu Jan 1 00:00:00 1970"}
+    assert {:ok, :gone} = Holder.Process.signal(p, stale, "STOP")
+    refute state(pid) =~ "T"
+
+    assert {:ok, :sent} = Holder.Process.signal(p, record, "STOP")
+    assert {:ok, _} = await(fn -> state_when(pid, &(&1 =~ "T")) end)
+    assert {:ok, :gone} = Holder.Process.signal(p, stale, "CONT")
+    assert state(pid) =~ "T"
+    assert {:ok, :sent} = Holder.Process.signal(p, record, "CONT")
+    assert {:ok, _} = await(fn -> state_when(pid, &(not (&1 =~ "T"))) end)
+  end
+
+  defp state(pid) do
+    {out, _} = System.cmd(program!(:ps), ["-o", "stat=", "-p", "#{pid}"])
+    String.trim(out)
+  end
+
+  defp state_when(pid, right) do
+    state = state(pid)
+    if right.(state), do: {:ok, state}, else: {:waiting, state}
+  end
+
   test "a group whose members are all zombies not yet reaped is never unknown to a group signal",
        %{p: p} = ctx do
     zombie = zombie_leader!(ctx)

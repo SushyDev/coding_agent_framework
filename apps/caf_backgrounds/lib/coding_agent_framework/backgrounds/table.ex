@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.Backgrounds.Table do
   `caf-run` client ran below it at the last look (1 or 0).
 
   `stop` is where its last stop is: `asked`, `termed` (TERM was sent to all), `killed` (KILL was,
-  `stop_round` times), then `stopped`, `gone` or `unknown`. `stop_by` asked it at `stop_at`.
+  `stop_round` times), then `stopped`, `gone` or `unknown`. Of a cut it is `stilling` (each process
+  may be stopped where it stands) and then `cut` (all were, and it is to be ended). `stop_by` asked it at `stop_at`.
   `stop_found` is what it found and stored before it signaled (`Backgrounds.Stop.stored/1`).
 
   `parked_at` is when the owner last ended its turn, nil while it works. `noted` and

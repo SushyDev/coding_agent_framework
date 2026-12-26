@@ -23,6 +23,8 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
   taken for ended on macOS. The mark only takes that one pid out of the live ones: `Tree` still
   follows its group and its children, so a stop is never done while another member lives.
 
+  `stopped` marks one that a SIGSTOP or a terminal's stop holds still (state `T`).
+
   A server is known by its name too, since one that an earlier release's program started runs
   from another file. `clients` are the shells whose script is the framework's `caf-run` file, by
   its path or a link to it. One started by a relative path is not seen as a client. With no `lsof` on
@@ -53,6 +55,7 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
           pgid: non_neg_integer,
           sid: non_neg_integer | nil,
           ended: boolean,
+          stopped: boolean,
           start: String.t()
         }
   @type t :: %{
@@ -184,7 +187,8 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
         [pid, ppid, pgid | sid] <- [Enum.map(numbers, &String.to_integer/1)],
         into: %{} do
       proc = %{pid: pid, ppid: ppid, pgid: pgid, sid: List.first(sid)}
-      {pid, Map.merge(proc, %{ended: stat =~ ~r/^Z/, start: Enum.join(start, " ")})}
+      state = %{ended: stat =~ ~r/^Z/, stopped: stat =~ ~r/^T/, start: Enum.join(start, " ")}
+      {pid, Map.merge(proc, state)}
     end
   end
 

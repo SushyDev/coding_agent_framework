@@ -87,20 +87,23 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
     end
   end
 
-  # In a process of its own: whatever it does, the command does not stand still for it.
+  # In a process of its own: whatever it does, the command does not stand still for it. The timer
+  # ends it at its bound, also when this process ends first, so the receive has an end too.
   defp asked(%{look: look} = c, seen) do
     {pid, ref} = spawn_monitor(fn -> exit({:looked, look.(seen)}) end)
+    {:ok, timer} = :timer.kill_after(c.look_bound, pid)
 
     receive do
-      {:DOWN, ^ref, _, _, {:looked, :waits}} -> :ok
-      {:DOWN, ^ref, _, _, {:looked, {:works, why}}} -> {:works, why}
-      {:DOWN, ^ref, _, _, {:looked, other}} -> {:unknown, {:look, other}}
-      {:DOWN, ^ref, _, _, reason} -> {:unknown, {:look, reason}}
-    after
-      c.look_bound ->
-        Process.exit(pid, :kill)
-        Process.demonitor(ref, [:flush])
-        {:unknown, {:look, :timeout}}
+      {:DOWN, ^ref, _, _, said} ->
+        :timer.cancel(timer)
+
+        case said do
+          {:looked, :waits} -> :ok
+          {:looked, {:works, why}} -> {:works, why}
+          {:looked, other} -> {:unknown, {:look, other}}
+          :killed -> {:unknown, {:look, :timeout}}
+          reason -> {:unknown, {:look, reason}}
+        end
     end
   end
 
@@ -111,7 +114,7 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
         do: mark(c),
         else: let_go(c, :went_on)
     else
-      {:unknown, why} -> {:unknown, {:still, why}}
+      {_, why} -> {:unknown, {:still, why}}
     end
   end
 
@@ -119,7 +122,7 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
   defp mark(c) do
     case c.clients == [] || c.mark.(Stop.callers(c)) do
       ok when ok in [true, :ok] -> kill(c, now())
-      {:unknown, why} -> {:unknown, {:still, {:mark, why}}}
+      {_, why} -> {:unknown, {:still, {:mark, why}}}
     end
   end
 
@@ -144,10 +147,10 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
 
           with :ok <- c.store.(stop: "cut", stop_round: c.round),
                do: kill(c, now() + c.pause),
-               else: ({:unknown, why} -> {:unknown, {:still, why}})
+               else: ({_, why} -> {:unknown, {:still, why}})
       end
     else
-      {:unknown, why} -> {:unknown, {:still, why}}
+      {_, why} -> {:unknown, {:still, why}}
     end
   end
 
