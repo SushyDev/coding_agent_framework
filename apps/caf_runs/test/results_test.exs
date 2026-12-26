@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
   end
 
   # A cut run's row, once `answer` was called for it.
-  defp settle(c, answer, more \\ []) do
+  defp settle(c, answer, more) do
     follow = follow(c, more)
     sent(follow)
     :ok = Follow.mark_cut(follow, [@caller])

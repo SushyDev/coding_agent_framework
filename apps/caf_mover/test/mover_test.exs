@@ -1871,7 +1871,10 @@ defmodule CodingAgentFramework.MoverTest do
         waiting: fn "main", ["b1"], _ms -> {:ok, %{"b1" => {:waits, on}}} end,
         hold: fn "main", %{on: ^on} -> {:ok, {:held, %{id: 7, on: on, until: 1}}} end,
         open: fn "main" -> {:ok, [%{id: 7}]} end,
-        drop: fn 7, "mover" -> send(me, :dropped) && {:ok, {:canceled, 7}} end,
+        drop: fn 7, "mover" ->
+          send(me, :dropped)
+          {:ok, {:canceled, 7}}
+        end,
         cut: fn "main", "b1", "mover:" <> _, look ->
           send(me, {:cut, look.(%{processes: [], clients: []}), self()})
           assert_receive :go_on, scaled(30_000)
