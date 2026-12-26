@@ -3787,7 +3787,8 @@ expected one, or that has none, is vetoed `:revision`, as a host behind. `Hosts`
 latest beat to the host's one row of `host_beats`, with `beat_at`, `late_at` (one interval and
 its bound later) and `expires_at` (`pool.expiry` later). A beat that cannot be read writes
 nothing, so the host goes late and then expires by time alone, as `Pool.tla`'s `age` does, and
-its next beat that is read registers it again. `Hosts.states/2` and the app's panel
+its next beat that is read registers it again. The first failure is logged with its reason and how
+long the beat took, and the next ones are not until a beat is good again (F-913). `Hosts.states/2` and the app's panel
 (`CodingAgentFramework.holds/2`) show each pool host's beat, whether it is late or expired, and
 whether its revision is the expected one. The `Scheduler` grants pool requests from these rows
 ("The pool", under "A lease"; F-370). On Linux the beat also reads the room of each cgroup

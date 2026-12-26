@@ -12,6 +12,10 @@ defmodule CodingAgentFramework.Hosts.Beat do
   nothing, so the row goes late and then expires by time alone. Its first beat is the host's
   registration; a host that expired registers again with its next beat.
 
+  The first beat that fails is logged as a warning, with its reason and how long it took. The
+  failures after it are not, until a beat is good again (F-913). So a host that expired says why
+  once, and one that is off for a night fills no log.
+
   Options: `:hosts`, the `Hosts` part; `:name`, the host's name there; `:reaper`
   (`Shell.Reaper`), optional; `:notify`, optional, called with `{:beat, name, outcome}` after
   each beat, `outcome` `Hosts.beat/3`'s answer or why nothing was read; `:proc` and
@@ -22,6 +26,8 @@ defmodule CodingAgentFramework.Hosts.Beat do
   """
 
   use GenServer
+
+  require Logger
 
   alias CodingAgentFramework.{Hosts, Hosts.Measure, Shell}
 
@@ -40,7 +46,8 @@ defmodule CodingAgentFramework.Hosts.Beat do
       notify: Keyword.get(opts, :notify, fn _ -> :ok end),
       proc: Keyword.get(opts, :proc, "/proc"),
       revision: Keyword.get(opts, :revision, "/etc/caf-host/revision"),
-      cgroup: Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
+      cgroup: Keyword.get(opts, :cgroup, "/sys/fs/cgroup"),
+      failing: false
     }
 
     {:ok, s, {:continue, :beat_of}}
@@ -62,14 +69,29 @@ defmodule CodingAgentFramework.Hosts.Beat do
 
   @impl true
   def handle_info(:beat, s) do
+    from = System.monotonic_time(:millisecond)
+
     outcome =
       with {:ok, measured} <- read(s) do
         Hosts.beat(s.hosts, s.name, measured)
       end
 
+    s = logged(s, outcome, System.monotonic_time(:millisecond) - from)
     s.notify.({:beat, s.name, outcome})
     Process.send_after(self(), :beat, s.interval)
     {:noreply, s}
+  end
+
+  defp logged(s, {:ok, _row}, _took), do: %{s | failing: false}
+  defp logged(%{failing: true} = s, _failed, _took), do: s
+
+  defp logged(s, failed, took) do
+    Logger.warning(
+      "caf: the beat of pool host #{s.name} failed after #{took} ms: #{inspect(failed)}; " <>
+        "its next failures are not logged until a beat is good again"
+    )
+
+    %{s | failing: true}
   end
 
   defp read(s) do

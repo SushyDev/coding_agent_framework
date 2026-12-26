@@ -13,6 +13,8 @@ defmodule CafHosts.MixProject do
     ]
   end
 
+  def application, do: [extra_applications: [:logger]]
+
   defp deps do
     [
       {:caf_shell, in_umbrella: true},
