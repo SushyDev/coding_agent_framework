@@ -392,6 +392,19 @@ in
     let missed = notRefused samples.darwin; in
     holds "darwin-key-paths" (missed == [ ] && darwinKeyless) "accepted ${builtins.toJSON missed}, or the config holds a key";
 
+  # A daemon whose program lies in the store starts through a program of the system that waits for
+  # the store's volume, which may not be mounted yet at boot (F-961).
+  darwin-store-wait =
+    let
+      daemons = (nodeOf samples.darwin { }).config.launchd.daemons;
+      waits = name:
+        let args = daemons.${name}.serviceConfig.ProgramArguments; in
+        lib.take 3 args == [ "/bin/sh" "-c" ''/bin/wait4path /nix/store && exec "$0" "$@"'' ]
+        && lib.length args > 3;
+      missed = lib.filter (name: !(waits name)) [ "caf-node" "caf-postgres" "caf-wireguard" ];
+    in
+    holds "darwin-store-wait" (missed == [ ]) "started without the wait: ${toString missed}";
+
   darwin-postgres = checkPg "darwin-postgres" darwinPg;
   # A Linux machine cannot build darwin's programs file; that it evaluates to a derivation, and
   # the locale file's line, hold here.

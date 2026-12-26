@@ -100,7 +100,8 @@ The options, all under `services.caf-host`:
   exists without `PG_VERSION` is refused, not written over. The server listens on no TCP address
   (`listen_addresses = ''`), only on its socket in `socketDir` with mode `0700`, and its one
   role is the user, by peer authentication. It is not the host's `services.postgresql`, which
-  stays the host's own. It is not restarted when it stops. It writes `/etc/caf-host/postgres`,
+  stays the host's own. It is not restarted when it stops. On darwin it waits at boot until
+  `/nix/store` is mounted, as the module's other daemons do. It writes `/etc/caf-host/postgres`,
   one world-readable line: `socketDir`, the port (the `port` setting, 5432 unless set) and the
   server's own `psql`, separated by tabs. That is how a job's run finds the server (F-372).
 
@@ -255,6 +256,9 @@ home.
 `nixos-node` and `darwin-node` read the node's service: it is there with its option alone, runs the
 keeper with the app's command and variables, has no start limit, and leaves the agents at a stop. They
 also show which homes, commands and variables are refused. They start no service.
+
+`darwin-store-wait` reads that each launchd daemon whose program lies in the store waits for the
+store's volume first.
 
 The leak check has three checks of its own. `leak-check-lint` runs shellcheck on it as POSIX
 sh, and `leak-check-runs` runs it in the build sandbox (on a Mac too): two snapshots of an

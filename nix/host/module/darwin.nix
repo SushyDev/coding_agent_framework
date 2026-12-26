@@ -25,6 +25,11 @@ let
   inherit (lib) escapeShellArg mkIf;
   home = escapeShellArg cfg.home;
   owner = escapeShellArg "${user}:${user}";
+
+  # At boot launchd may start a daemon before the store's volume is mounted. A program that lies
+  # there fails then, and launchd does not try again, so a program of the system waits for the
+  # volume and then becomes the daemon's own (F-961).
+  afterStore = command: [ "/bin/sh" "-c" ''/bin/wait4path /nix/store && exec "$0" "$@"'' ] ++ command;
 in
 {
   imports = [ (import ./common.nix { inherit fpkgs; isDarwin = true; }) ];
@@ -76,11 +81,9 @@ in
     { inherit (node) assertions; }
 
     (mkIf cfg.node.enable {
-      # At boot launchd may start it before the store's volume is mounted. A program that lies there fails
-      # then, and launchd does not try again, so a program of the system waits for the volume.
       launchd.daemons.caf-node.serviceConfig = {
         Label = "org.caf.node";
-        ProgramArguments = [ "/bin/sh" "-c" ''/bin/wait4path /nix/store && exec "$0" "$@"'' ] ++ node.command;
+        ProgramArguments = afterStore node.command;
         EnvironmentVariables = node.environment // {
           HOME = cfg.home;
           USER = user;
@@ -108,7 +111,7 @@ in
       # before launchd loads the daemon.
       launchd.daemons.caf-postgres.serviceConfig = {
         Label = "org.caf.postgres";
-        ProgramArguments = [ "${postgres.start}" ];
+        ProgramArguments = afterStore [ "${postgres.start}" ];
         UserName = user;
         GroupName = user;
         RunAtLoad = true;
@@ -121,7 +124,7 @@ in
       # wg-quick brings the interface up (wireguard-go makes the utun) and exits; it reads the
       # keys from their paths on the host.
       launchd.daemons.caf-wireguard.serviceConfig = {
-        ProgramArguments = [ (lib.getExe' fpkgs.wireguard-tools "wg-quick") "up" "${files.wgConf}/caf0.conf" ];
+        ProgramArguments = afterStore [ (lib.getExe' fpkgs.wireguard-tools "wg-quick") "up" "${files.wgConf}/caf0.conf" ];
         EnvironmentVariables.PATH = lib.concatStringsSep ":" [
           (lib.makeBinPath [ fpkgs.wireguard-go fpkgs.wireguard-tools fpkgs.bash ])
           "/usr/bin:/bin:/usr/sbin:/sbin"
