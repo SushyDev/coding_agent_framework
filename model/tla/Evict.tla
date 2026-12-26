@@ -7,8 +7,9 @@
 (* copy's turn and before its sync, so it needs no process of its own.     *)
 (*                                                                         *)
 (* A copy is never removed while a run holds its turn, a sync writes it, a *)
-(* job or service started in it still runs (they hold no turn), or a seed  *)
-(* reads it. The seed (F-662): a push into a tree whose .git has no pushed *)
+(* job or service started in it still runs (they hold no turn), its run     *)
+(* still holds it for a next job, the compare or the fetch (F-923), or a   *)
+(* seed reads it. The seed (F-662): a push into a tree whose .git has no pushed *)
 (* commit first fetches one from the same tree of a sibling copy on the   *)
 (* host, `copies/<project>/*/<tree>`, under its own copy's lock and not    *)
 (* the sibling's. Any sync of the project may seed, since a group that     *)
@@ -20,8 +21,8 @@
 (*     only after its eviction ends (EvictGuard);                          *)
 (*   - no copy of the project is taken while a removal holds one of its    *)
 (*     copies (TakeGuard): the take is refused `turn_held`, a wait.        *)
-(* Whether a job or service runs in the copy is read once its turn is      *)
-(* taken, since a run starts only under the turn, and its row is written   *)
+(* Whether a job or service runs in the copy, or a run holds it, is read   *)
+(* once its turn is taken, since a run starts only under the turn, and its row is written   *)
 (* before it takes it. The removal is one host step under the copy's own   *)
 (* lock, taken at once or not at all (`flock -n`): it renames the copy out *)
 (* of the seed's reach and removes its lock file; a lock held keeps the    *)
@@ -58,6 +59,8 @@ Breaks == {
     "none",
     "NoSeedGuard",      \* eviction takes a copy while another copy of its project is held
     "NoTakeGuard",      \* a copy is taken, and syncs, while a removal holds a sibling
+    "LostUnread",       \* a lost job is taken as ended, though its processes may still run
+    "HoldUnread",       \* only jobs and services keep a copy, not the hold of its run
     "CheckBeforeTake",  \* whether a job runs in the copy is read before its turn is taken
     "GiveBackAtCut",    \* a cut removal gives the turn back at once
     "SyncAfterCut"      \* the run whose eviction was cut goes on to its sync
@@ -72,8 +75,11 @@ None == "none"
 \* A copy's run: idle; taken (its turn held, before its sync); seen, evtaken, rmsent (its
 \* eviction of one copy: picked, turn taken, host step sent); locked (its sync's host side holds
 \* the lock); seeding (the push's seed reads a sibling); pushed; running (its job was started
-\* and the turn given back; the job holds no turn).
-Pcs == {"idle", "taken", "seen", "evtaken", "rmsent", "locked", "seeding", "pushed", "running"}
+\* and the turn given back; the job holds no turn); held (its job ended, and the run may start
+\* another there or still compares and fetches); lost (its job's host was not heard for so long,
+\* and the job's processes may still run).
+Pcs == {"idle", "taken", "seen", "evtaken", "rmsent", "locked", "seeding", "pushed", "running",
+        "held", "lost"}
 \* A copy's turn: free, held by its run, by a removal, or by a cut removal until its host step
 \* can no longer begin.
 Turns == {"free", "run", "remove", "cut"}
@@ -88,7 +94,7 @@ VARIABLES
     onhost,  \* c -> its folder is on the host, with a pushed commit once synced
     synced,  \* c -> a push into it completed: a seed may read it
     lock,    \* c -> the host lock's holder: None or "sync"
-    live,    \* c -> a job started in it still runs
+    live,    \* c -> a job started in it still runs, a lost one too, or its run holds it
     side,    \* c -> a removal's host step for it, one of Sides
     cuts     \* removal calls cut so far
 
@@ -118,9 +124,9 @@ EvictGuard(d, c) ==
     \/ Break = "NoSeedGuard"
     \/ \A x \in C \ {c, d} : turn[x] # "run"
 
-\* A run takes its copy's turn (Copies.take/3); its job of an earlier run has ended.
+\* A run takes its copy's turn (Copies.take/3), for its first job or a later one.
 Take(d) ==
-    /\ pc[d] = "idle"
+    /\ pc[d] \in {"idle", "held"}
     /\ turn[d] = "free"
     /\ TakeGuard
     /\ turn' = [turn EXCEPT ![d] = "run"]
@@ -152,12 +158,16 @@ EvictTake(d) ==
             /\ turn' = turn
     /\ UNCHANGED <<seed, onhost, synced, lock, live, side, cuts>>
 
-\* Under the turn, it reads whether a job or service runs in the copy: one that does keeps it,
+\* Under the turn, it reads whether a job or service runs in the copy or a run holds it: then
+\* the copy is kept,
 \* and the turn goes back; else the host step is sent.
 EvictCheck(d) ==
     LET c == tgt[d] IN
     /\ pc[d] = "evtaken"
-    /\ IF live[c] /\ Break # "CheckBeforeTake"
+    /\ IF /\ live[c]
+          /\ Break # "CheckBeforeTake"
+          /\ ~(Break = "HoldUnread" /\ pc[c] = "held")
+          /\ ~(Break = "LostUnread" /\ pc[c] = "lost")
        THEN /\ turn' = [turn EXCEPT ![c] = "free"]
             /\ pc' = [pc EXCEPT ![d] = "taken"]
             /\ tgt' = [tgt EXCEPT ![d] = None]
@@ -200,7 +210,8 @@ EvictCut(d) ==
     /\ cuts' = cuts + 1
     /\ turn' = [turn EXCEPT ![c] = IF Break = "GiveBackAtCut" THEN "free" ELSE "cut",
                             ![d] = IF Break = "SyncAfterCut" THEN "run" ELSE "free"]
-    /\ pc' = [pc EXCEPT ![d] = IF Break = "SyncAfterCut" THEN "taken" ELSE "idle"]
+    /\ pc' = [pc EXCEPT ![d] = IF Break = "SyncAfterCut" THEN "taken" ELSE
+                               IF live[d] THEN "held" ELSE "idle"]
     /\ tgt' = [tgt EXCEPT ![d] = None]
     /\ UNCHANGED <<seed, onhost, synced, lock, live, side>>
 
@@ -261,8 +272,21 @@ SyncDone(d) ==
     /\ pc' = [pc EXCEPT ![d] = "running"]
     /\ UNCHANGED <<tgt, seed, onhost, side, cuts>>
 
+\* The job ended; its run holds the copy on.
 JobEnd(d) ==
     /\ pc[d] = "running"
+    /\ pc' = [pc EXCEPT ![d] = "held"]
+    /\ UNCHANGED <<tgt, seed, turn, onhost, synced, lock, live, side, cuts>>
+
+\* The job is lost: nothing says that its processes ended.
+JobLost(d) ==
+    /\ pc[d] = "running"
+    /\ pc' = [pc EXCEPT ![d] = "lost"]
+    /\ UNCHANGED <<tgt, seed, turn, onhost, synced, lock, live, side, cuts>>
+
+\* The run's hold ends (CopyPick.tla says when): for a lost job, once its end is read.
+HoldEnd(d) ==
+    /\ pc[d] \in {"held", "lost"}
     /\ live' = [live EXCEPT ![d] = FALSE]
     /\ pc' = [pc EXCEPT ![d] = "idle"]
     /\ UNCHANGED <<tgt, seed, turn, onhost, synced, lock, side, cuts>>
@@ -271,6 +295,7 @@ Next ==
     \/ \E d \in C :
         \/ Take(d) \/ EvictTake(d) \/ EvictCheck(d) \/ EvictAnswer(d) \/ EvictCut(d)
         \/ SyncLock(d) \/ SeedEnd(d) \/ NoSeed(d) \/ SyncDone(d) \/ JobEnd(d)
+        \/ JobLost(d) \/ HoldEnd(d)
         \/ \E c \in C : EvictSee(d, c) \/ Seed(d, c)
     \/ \E c \in C : HostRemove(c) \/ CutFree(c) \/ SideLapse(c)
 
@@ -295,6 +320,9 @@ SeedReadsWhole == \A d \in C : seed[d] # None => onhost[seed[d]]
 
 \* A job or service runs in a copy that is there.
 RunsOnCopy == \A d \in C : live[d] => onhost[d]
+
+\* A copy stays until its run has fetched from it.
+HeldStays == \A d \in C : pc[d] = "held" => onhost[d]
 
 \* A sync writes a copy that stays there until it completes.
 SyncKeepsCopy == \A d \in C : pc[d] \in {"locked", "seeding", "pushed"} => onhost[d]
