@@ -44,11 +44,18 @@
 (*    then marks it on the host, and orders the start only once the mark   *)
 (*    was answered. A mark with no answer is asked again with the same     *)
 (*    number. The host's mark only rises, and it answers `gone` when the   *)
-(*    tree is not there: then the start is over, at the end it had. Until  *)
-(*    the start is ordered that end counts, and a person may stop it.      *)
+(*    tree is not there: then the start is over, at the end it had. A      *)
+(*    person may stop it until it is ordered. The end that was told is the *)
+(*    end until the instance hears that the new run began: the host may    *)
+(*    refuse the order, and then no other end is ever told.                *)
 (*    A removal names the instance's newest number. The host refuses one   *)
 (*    that is lower than its mark.                                         *)
-(* 11. A give-up moves the agent's fence in the row of the host that it    *)
+(* 11. A fact that would tell the end may never come: a person passed over *)
+(*    it, or the host lost its store. Then a person may say that nothing of*)
+(*    the agent runs there. The end is the commit that a fetch brings which*)
+(*    began after that word. A head that comes before that is the end. One *)
+(*    that comes after it changes nothing.                                 *)
+(* 12. A give-up moves the agent's fence in the row of the host that it    *)
 (*    leaves, too. A message on its way there settles by that row.         *)
 (* Models CodingAgentFramework.HostGit: the pushes, the worktree, the      *)
 (* fetch and the removal on a host; and                                    *)
@@ -61,7 +68,8 @@
 (* cross, and what a cut, a crash or a power loss does to them, is         *)
 (* Link.tla's; here each step may come late, which is what a cut looks     *)
 (* like. A fetch is one step: it writes its ref here at its end or not at  *)
-(* all, and its process here is ended when it is given up. A push is two,  *)
+(* all, and its process here is ended when it is given up. With Words it is*)
+(* two, since a word may come in between. A push is two,                   *)
 (* because its other half runs on the host. A branch that its agent        *)
 (* rewrites is not modeled: the fetch follows it, as the agent wished.     *)
 (* Nor is who asks for a release, or for a removal, which here comes in    *)
@@ -86,6 +94,7 @@ CONSTANTS
     Leaves,     \* TRUE: an agent may leave processes behind, which commit
     Cuts,       \* TRUE: a removal may be given up here and still run there
     Joins,      \* TRUE: two pairs of steps are one step each (see ReadTells and RemovesNow)
+    Words,      \* TRUE: a fact that tells an end may never come, and a person's word does
     Break       \* "none", or the rule removed (see Breaks)
 
 Breaks == {
@@ -105,11 +114,15 @@ Breaks == {
     "AnyUse",         \* a removal names no use of the tree
     "MarkFirst",      \* the host's mark is raised before the instance wrote the number
     "StartUnmarked",  \* the start is ordered before the mark was answered
+    "OutcomeAwaited", \* a start whose order's outcome never comes stays ordered
+    "EarlyFetch",     \* a fetch that began before the word gives the end
+    "EndForgotten",   \* the end that was told counts no more once a new run is ordered
     "OldFenceStays"   \* a give-up does not move the fence in the row of the host it leaves
 }
 
 ASSUME /\ MaxStarts \in Nat \ {0} /\ MaxCommits \in Nat /\ MaxOthers \in Nat
        /\ MaxRuns \in Nat \ {0} /\ Leaves \in BOOLEAN /\ Cuts \in BOOLEAN
+       /\ Words \in BOOLEAN /\ (Words => ~Joins)
        /\ Joins \in BOOLEAN /\ (Joins => MaxRuns = 1 /\ ~Leaves /\ ~Cuts)
        /\ Break \in Breaks
 
@@ -131,6 +144,12 @@ VARIABLES
     base,    \* f -> the commits it was asked to begin at
     given,   \* the starts a person gave up
     run,     \* f -> its run
+    doubt,   \* the starts where a fact that would tell the end was passed over
+    owe,     \* the starts whose end the next fetch gives, by a person's word
+    way,     \* f -> a fetch on its way, as a set of one or none: the commits it brings, and
+             \* whether it began after the word
+    go,      \* f -> "no", or what became of its order to go on: "sent", "ran" or "refused". The
+             \* instance knows that it is not "no", and hears which
     use,     \* f -> the number of its tree's newest use, as the instance wrote it
     told,    \* f -> the commit its last run ended at, as the instance takes it, or {}
     got,     \* f -> the commits of the ref fetched for it
@@ -143,7 +162,8 @@ VARIABLES
     late,    \* h -> pushes of trunk on their way: the values they carry
     has,     \* f -> the base's commits that arrived on its host
     st,      \* f -> "none", "asked", "live", "ended", "void" (given up before it was made),
-             \* "again" (its new use is written here) or "marked" (and the host answered it)
+             \* "again" (its new use is written here), "marked" (and the host answered it) or
+             \* "sent" (and it is ordered)
     tip,     \* f -> the commits of its branch there
     tree,    \* the starts whose worktree is on its host
     rest,    \* f -> the runs that left a process in their group
@@ -156,7 +176,8 @@ VARIABLES
     said,    \* f -> the commit that the node told for its last run
     stray    \* the starts where a process that left its group committed after the head was read
 
-here == <<trunk, others, fence, holder, at, base, given, run, use, told, got, landed, rem, seen,
+byword == <<doubt, owe, way>>
+here == <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told, got, landed, rem, seen,
           said>>
 there == <<copy, mark, late, has, st, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
 vars == <<here, there>>
@@ -167,6 +188,8 @@ Init ==
     /\ base = [f \in Fences |-> {}]
     /\ given = {} /\ landed = {} /\ dirty = {} /\ stray = {}
     /\ run = [f \in Fences |-> 1] /\ use = run /\ mark = run
+    /\ go = [f \in Fences |-> "no"]
+    /\ doubt = {} /\ owe = {} /\ way = [f \in Fences |-> {}]
     /\ rem = [f \in Fences |-> "none"]
     /\ told = [f \in Fences |-> {}] /\ said = told
     /\ got = [f \in Fences |-> {}]
@@ -187,8 +210,8 @@ Init ==
 OtherLands ==
     /\ others < MaxOthers
     /\ others' = others + 1 /\ trunk' = trunk \cup {100 + others + 1}
-    /\ UNCHANGED <<fence, holder, at, base, given, run, use, told, got, landed, rem, seen,
-                   said, there>>
+    /\ UNCHANGED <<fence, holder, at, byword, base, given, run, use, go, told, got, landed, rem,
+                   seen, said, there>>
 
 \* What a push of trunk leaves as it is.
 Still == <<mark, has, st, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
@@ -223,7 +246,7 @@ Ask(h) ==
        /\ \E b \in {trunk} \cup {trunk \cup got[g] : g \in 1..fence} :
              base' = [base EXCEPT ![f] = b]
        /\ st' = [st EXCEPT ![f] = "asked"]
-    /\ UNCHANGED <<trunk, others, given, run, use, told, got, landed, rem, said>>
+    /\ UNCHANGED <<trunk, others, byword, given, run, use, go, told, got, landed, rem, said>>
     /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
 
 PushBase(f) ==
@@ -241,19 +264,23 @@ Make(f) ==
     /\ tree' = tree \cup {f}
     /\ UNCHANGED <<here, copy, mark, late, has, rest, read, heads, dirty, cur, cut, stray>>
 
-\* No process of the start's last run is the agent's any more, and no new one was ordered.
-Idle(f) == st[f] \in {"ended", "again", "marked"}
+\* No process of the start's last run is the agent's any more, and no new one began.
+Idle(f) == st[f] \in {"ended", "again", "marked", "sent"}
+
+\* The start is not to go on, as the instance knows it.
+Over(f) == st[f] = "ended" /\ go[f] = "no"
 
 \* The same start is to go on in its tree: a resume, or the same name again. The branch is taken
 \* again, and the number of the new use is written, in one transaction. The instance does not know
 \* whether the tree is still there.
 Again(f) ==
     /\ Break # "MarkFirst"
-    /\ st[f] = "ended" /\ f \notin given \cup landed /\ use[f] < MaxRuns
+    /\ Over(f) /\ f \notin given \cup landed \cup owe /\ use[f] < MaxRuns
     /\ holder \in {0, f} /\ \A g \in (f + 1)..fence : g \in given
     /\ rem[f] \in {"none", "refused"}
     /\ st' = [st EXCEPT ![f] = "again"] /\ use' = [use EXCEPT ![f] = @ + 1] /\ holder' = f
-    /\ UNCHANGED <<trunk, others, fence, at, base, given, run, told, got, landed, rem, seen, said>>
+    /\ UNCHANGED <<trunk, others, fence, at, byword, base, given, run, go, told, got, landed, rem,
+                   seen, said>>
     /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
 
 \* The host marks the use, or says that the tree is gone, and the instance hears it.
@@ -264,8 +291,8 @@ Marks(f) ==
               /\ st' = [st EXCEPT ![f] = "marked"] /\ UNCHANGED rem
          ELSE /\ rem' = [rem EXCEPT ![f] = "gone"]
               /\ st' = [st EXCEPT ![f] = "ended"] /\ UNCHANGED mark
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, told, got, landed, seen,
-                   said>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told, got,
+                   landed, seen, said>>
     /\ UNCHANGED <<copy, late, has, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
 
 \* The host marks the use and its answer is lost, or the mark arrives after its wait was given up.
@@ -282,14 +309,42 @@ MarksFirst(f) ==
     /\ mark' = [mark EXCEPT ![f] = use[f] + 1]
     /\ UNCHANGED <<here, copy, late, has, st, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
 
-\* The start is ordered, and runs. What an earlier run told counts no more.
+\* The start is ordered. What an earlier run told is still the end.
 GoesOn(f) ==
     /\ st[f] = "marked" \/ (Break = "StartUnmarked" /\ st[f] = "again")
-    /\ st' = [st EXCEPT ![f] = "live"] /\ run' = [run EXCEPT ![f] = @ + 1]
-    /\ told' = [told EXCEPT ![f] = {}] /\ said' = [said EXCEPT ![f] = {}]
-    /\ read' = [read EXCEPT ![f] = FALSE]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, use, got, landed, rem, seen>>
+    /\ st' = [st EXCEPT ![f] = "sent"] /\ go' = [go EXCEPT ![f] = "sent"]
+    /\ IF Break = "EndForgotten"
+         THEN told' = [told EXCEPT ![f] = {}] /\ said' = [said EXCEPT ![f] = {}]
+         ELSE UNCHANGED <<told, said>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, got, landed,
+                   rem, seen>>
+    /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
+
+\* The node starts the run, in a tree that is there. The head of an earlier run is read no more.
+Begins(f) ==
+    /\ st[f] = "sent" /\ f \in tree
+    /\ st' = [st EXCEPT ![f] = "live"] /\ go' = [go EXCEPT ![f] = "ran"]
+    /\ run' = [run EXCEPT ![f] = @ + 1] /\ read' = [read EXCEPT ![f] = FALSE]
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, use, told, got, landed,
+                   rem, seen, said>>
     /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, heads, dirty, cur, cut, stray>>
+
+\* The node refuses the order, and no process ran: another commit of the app, a login, no tree.
+Refuses(f) ==
+    /\ st[f] = "sent"
+    /\ st' = [st EXCEPT ![f] = "ended"] /\ go' = [go EXCEPT ![f] = "refused"]
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, told, got,
+                   landed, rem, seen, said>>
+    /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
+
+\* The instance hears what became of the order. Only a run that began takes the end away.
+Hears(f) ==
+    /\ go[f] \in {"ran", "refused"} /\ go' = [go EXCEPT ![f] = "no"]
+    /\ IF go[f] = "ran"
+         THEN told' = [told EXCEPT ![f] = {}] /\ said' = [said EXCEPT ![f] = {}]
+         ELSE UNCHANGED <<told, said>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, got, landed,
+                   rem, seen, there>>
 
 \* A person stops it before it was ordered. The end that the run before told stays its end.
 Stops(f) ==
@@ -341,14 +396,17 @@ Read(f) ==
     /\ heads' = [heads EXCEPT ![f] = @ \cup {<<run[f], tip[f]>>}]
     /\ UNCHANGED <<here, copy, mark, late, has, st, tip, tree, rest, dirty, cur, cut, stray>>
 
+\* The facts of one agent come in turn: the head of a run comes after the word that it began.
 Tell(f) ==
     \E m \in heads[f] :
+        /\ go[f] = "ran" => m[1] < run[f]
         /\ heads' = [heads EXCEPT ![f] = @ \ {m}]
-        /\ IF m[1] = run[f] \/ Break = "AnyRun"
-             THEN told' = [told EXCEPT ![f] = m[2]] /\ said' = [said EXCEPT ![f] = m[2]]
-             ELSE UNCHANGED <<told, said>>
-        /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, got, landed, rem,
-                   seen>>
+        /\ IF (m[1] = run[f] \/ Break = "AnyRun") /\ told[f] = {}
+             THEN /\ told' = [told EXCEPT ![f] = m[2]] /\ said' = [said EXCEPT ![f] = m[2]]
+                  /\ owe' = owe \ {f}
+             ELSE UNCHANGED <<told, said, owe>>
+        /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, way, base, given, run, use, go, got,
+                   landed, rem, seen>>
         /\ UNCHANGED <<copy, mark, late, has, st, tip, tree, rest, read, dirty, cur, cut, stray>>
 
 \* Read and Tell in one step. Read writes only `read` and `heads`. With one run and nothing left
@@ -357,36 +415,84 @@ Tell(f) ==
 ReadTells(f) ==
     /\ Joins /\ st[f] = "ended" /\ ~read[f] /\ read' = [read EXCEPT ![f] = TRUE]
     /\ told' = [told EXCEPT ![f] = tip[f]] /\ said' = [said EXCEPT ![f] = tip[f]]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, got, landed, rem, seen>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, got, landed,
+                   rem, seen>>
     /\ UNCHANGED <<copy, mark, late, has, st, tip, tree, rest, heads, dirty, cur, cut, stray>>
 
+\* A person passes over what the node told, or its store is lost: the outcome of an order to go on,
+\* or the head of the last run. The run may have begun, so an earlier end counts no more.
+Passes(f) ==
+    /\ Words /\ doubt' = doubt \cup {f}
+    /\ \/ /\ go[f] \in {"ran", "refused"} /\ UNCHANGED heads
+          /\ go' = [go EXCEPT ![f] = IF Break = "OutcomeAwaited" THEN "unheard" ELSE "no"]
+          /\ told' = [told EXCEPT ![f] = {}] /\ said' = [said EXCEPT ![f] = {}]
+       \/ /\ go[f] \in {"no", "unheard"} /\ UNCHANGED <<go, told, said>>
+          /\ \E m \in heads[f] : m[1] = run[f] /\ heads' = [heads EXCEPT ![f] = @ \ {m}]
+    /\ UNCHANGED <<trunk, others, fence, holder, at, owe, way, base, given, run, use, got, landed,
+                   rem, seen>>
+    /\ UNCHANGED <<copy, mark, late, has, st, tip, tree, rest, read, dirty, cur, cut, stray>>
+
+\* A person looked on the host: nothing of the agent runs there.
+Says(f) ==
+    /\ f \in doubt \ owe /\ told[f] = {} /\ go[f] \in {"no", "unheard"}
+    /\ st[f] = "ended" /\ rest[f] = {}
+    /\ owe' = owe \cup {f}
+    /\ way' = [way EXCEPT ![f] = {[c |-> m.c, after |-> FALSE] : m \in @}]
+    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, base, given, run, use, go, told, got,
+                   landed, rem, seen, said, there>>
+
+FetchBegins(f) ==
+    /\ Words /\ f \in tree /\ way[f] = {} /\ (got[f] # tip[f] \/ f \in owe)
+    /\ way' = [way EXCEPT ![f] = {[c |-> tip[f], after |-> f \in owe]}]
+    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, base, given, run, use, go, told,
+                   got, landed, rem, seen, said, there>>
+
+FetchEnds(f) ==
+    \E m \in way[f] :
+        /\ way' = [way EXCEPT ![f] = {}] /\ got' = [got EXCEPT ![f] = m.c]
+        /\ IF f \in owe /\ (m.after \/ Break = "EarlyFetch")
+             THEN /\ told' = [told EXCEPT ![f] = m.c] /\ said' = [said EXCEPT ![f] = m.c]
+                  /\ owe' = owe \ {f}
+             ELSE UNCHANGED <<told, said, owe>>
+        /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, base, given, run, use, go, landed,
+                       rem, seen, there>>
+
+\* It is cut, or the app restarts. The word is written down, so the next one gives the end.
+FetchCut(f) ==
+    /\ way[f] # {} /\ way' = [way EXCEPT ![f] = {}]
+    /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, base, given, run, use, go, told,
+                   got, landed, rem, seen, said, there>>
+
 Fetch(f) ==
-    /\ f \in tree /\ got[f] # tip[f]
+    /\ ~Words /\ f \in tree /\ got[f] # tip[f]
     /\ got' = [g \in Fences |->
                  IF g = f \/ (Break = "OneRef" /\ g \in 1..fence /\ at[g] = at[f]) THEN tip[f]
                  ELSE got[g]]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, told, landed, rem, seen,
-                   said, there>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told,
+                   landed, rem, seen, said, there>>
 
 \* A person takes the fetched commit for the end, since something committed after the head.
 Word(f) ==
-    /\ told[f] # {} /\ got[f] \notin {{}, told[f]}
+    /\ go[f] = "no" /\ told[f] # {} /\ got[f] \notin {{}, told[f]}
     /\ told[f] \subseteq got[f] \/ Break = "WordAny"
     /\ told' = [told EXCEPT ![f] = got[f]]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, got, landed, rem, seen,
-                   said, there>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, got, landed,
+                   rem, seen, said, there>>
 
 \* A person gives the agent up. The branch is free for another; what the old one still does is
 \* fetched and kept. One that was not made yet is not made.
 GiveUp(f) ==
     /\ st[f] = "asked" \/ st[f] = "live" \/ Idle(f)
-    /\ told[f] = {} /\ f \notin given
+    /\ told[f] = {} \/ go[f] # "no"
+    /\ f \notin given
     /\ given' = given \cup {f}
     /\ holder' = IF holder = f THEN 0 ELSE holder
     /\ seen' = IF Break = "OldFenceStays" \/ seen[at[f]] > f THEN seen
                ELSE [seen EXCEPT ![at[f]] = f + 1]
-    /\ st' = [st EXCEPT ![f] = IF @ = "asked" THEN "void" ELSE IF Idle(f) THEN "ended" ELSE @]
-    /\ UNCHANGED <<trunk, others, fence, at, base, run, use, told, got, landed, rem, said>>
+    /\ st' = [st EXCEPT ![f] = IF @ = "asked" THEN "void"
+                                   ELSE IF @ \in {"again", "marked"} THEN "ended" ELSE @]
+    /\ UNCHANGED <<trunk, others, fence, at, byword, base, run, use, go, told, got, landed, rem,
+                   said>>
     /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, read, heads, dirty, cur, cut, stray>>
 
 \* The commit that the instance takes for the end is fetched.
@@ -394,19 +500,20 @@ Fetched(f) == told[f] # {} /\ got[f] = told[f]
 
 \* The branch is let go with no landing. The commits it ended at are here, for the next start.
 Release(f) ==
-    /\ holder = f /\ st[f] = "ended" /\ Fetched(f)
+    /\ holder = f /\ Over(f) /\ Fetched(f)
     /\ holder' = 0
-    /\ UNCHANGED <<trunk, others, fence, at, base, given, run, use, told, got, landed, rem, seen,
-                   said, there>>
+    /\ UNCHANGED <<trunk, others, fence, at, byword, base, given, run, use, go, told, got, landed,
+                   rem, seen, said, there>>
 
 \* The branch lands, and its holder's row goes. One that a later start took over does not.
 Land(f) ==
-    /\ st[f] = "ended" /\ told[f] # {} /\ f \notin given /\ f \notin landed
+    /\ Over(f) /\ told[f] # {} /\ f \notin given /\ f \notin landed
     /\ (\A g \in (f + 1)..fence : g \in given) \/ Break = "LandOlder"
     /\ Fetched(f) \/ Break = "LandFetched"
     /\ trunk' = trunk \cup got[f] /\ landed' = landed \cup {f}
     /\ holder' = IF holder = f THEN 0 ELSE holder
-    /\ UNCHANGED <<others, fence, at, base, given, run, use, told, got, rem, seen, said, there>>
+    /\ UNCHANGED <<others, fence, at, byword, base, given, run, use, go, told, got, rem, seen, said,
+                   there>>
 
 -----------------------------------------------------------------------------
 \* The removal.
@@ -416,12 +523,12 @@ Land(f) ==
 AskRemove(f) ==
     /\ ~Joins
     /\ f \in tree \/ rem[f] = "asked"
-    /\ st[f] = "ended" /\ rem[f] # "gone" /\ cur[f] = {}
+    /\ Over(f) /\ rem[f] # "gone" /\ cur[f] = {}
     /\ Fetched(f) \/ Break = "RemoveAtEnd"
     /\ rem' = [rem EXCEPT ![f] = "asked"]
     /\ cur' = [cur EXCEPT ![f] = {[c |-> got[f], u |-> use[f]]}]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, told, got, landed, seen,
-                   said>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told, got,
+                   landed, seen, said>>
     /\ UNCHANGED <<copy, mark, late, has, st, tip, tree, rest, read, heads, dirty, cut, stray>>
 
 \* The host compares: the branch still ends there, nothing is uncommitted, and no later use of
@@ -436,8 +543,8 @@ Removes(f) ==
         /\ LET goes == f \in tree /\ Fits(f, m) IN
            /\ tree' = IF goes THEN tree \ {f} ELSE tree
            /\ rem' = [rem EXCEPT ![f] = IF goes \/ f \notin tree THEN "gone" ELSE "refused"]
-        /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, told, got, landed,
-                       seen, said>>
+        /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told,
+                       got, landed, seen, said>>
         /\ UNCHANGED <<copy, mark, late, has, st, tip, rest, read, heads, dirty, cut, stray>>
 
 \* AskRemove and Removes in one step. AskRemove writes only `rem` and `cur`. With one run and no
@@ -448,8 +555,8 @@ RemovesNow(f) ==
     /\ Joins /\ f \in tree /\ st[f] = "ended"
     /\ (Fetched(f) /\ got[f] = tip[f]) \/ Break = "RemoveAtEnd"
     /\ tree' = tree \ {f} /\ rem' = [rem EXCEPT ![f] = "gone"]
-    /\ UNCHANGED <<trunk, others, fence, holder, at, base, given, run, use, told, got, landed, seen,
-                   said>>
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told, got,
+                   landed, seen, said>>
     /\ UNCHANGED <<copy, mark, late, has, st, tip, rest, read, heads, dirty, cur, cut, stray>>
 
 \* The instance gives the wait up. The removal may run at any later time, or never.
@@ -472,6 +579,8 @@ Next ==
     \/ \E f \in Fences :
          \/ PushBase(f) \/ Make(f) \/ Commit(f) \/ Files(f) \/ Clean(f) \/ End(f)
          \/ Again(f) \/ Marks(f) \/ MarksUnheard(f) \/ MarksFirst(f) \/ GoesOn(f) \/ Stops(f)
+         \/ Begins(f) \/ Refuses(f) \/ Hears(f)
+         \/ Passes(f) \/ Says(f) \/ FetchBegins(f) \/ FetchEnds(f) \/ FetchCut(f)
          \/ Quiet(f) \/ Read(f) \/ Tell(f) \/ Fetch(f) \/ Word(f) \/ GiveUp(f) \/ Release(f)
          \/ Land(f) \/ AskRemove(f) \/ Removes(f) \/ GivesWaitUp(f) \/ RemovesLate(f)
          \/ ReadTells(f) \/ RemovesNow(f)
@@ -484,7 +593,9 @@ Spec ==
          /\ WF_vars(Fetch(f)) /\ WF_vars(Land(f)) /\ WF_vars(Clean(f)) /\ WF_vars(Quiet(f))
          /\ WF_vars(Read(f)) /\ WF_vars(Word(f)) /\ WF_vars(AskRemove(f)) /\ SF_vars(Removes(f))
          /\ WF_vars(ReadTells(f)) /\ WF_vars(RemovesNow(f))
-         /\ WF_vars(Marks(f)) /\ WF_vars(GoesOn(f))
+         /\ WF_vars(Marks(f)) /\ WF_vars(GoesOn(f)) /\ WF_vars(Begins(f) \/ Refuses(f))
+         /\ WF_vars(Hears(f)) /\ WF_vars(Says(f)) /\ WF_vars(FetchBegins(f))
+         /\ SF_vars(FetchEnds(f))
 
 -----------------------------------------------------------------------------
 
@@ -498,7 +609,10 @@ TypeOK ==
     /\ seen \in [Hosts -> 0..(MaxStarts + 1)]
     /\ copy \in [Hosts -> SUBSET Commits] /\ late \in [Hosts -> SUBSET SUBSET Commits]
     /\ has \in [Fences -> SUBSET Commits] /\ tip \in [Fences -> SUBSET Commits]
-    /\ st \in [Fences -> {"none", "asked", "live", "ended", "void", "again", "marked"}]
+    /\ st \in [Fences -> {"none", "asked", "live", "ended", "void", "again", "marked", "sent"}]
+    /\ go \in [Fences -> {"no", "sent", "ran", "refused", "unheard"}]
+    /\ doubt \subseteq Fences /\ owe \subseteq Fences
+    /\ \A f \in Fences : \A m \in way[f] : m.c \in SUBSET Commits /\ m.after \in BOOLEAN
     /\ tree \subseteq Fences /\ use \in [Fences -> Runs] /\ mark \in [Fences -> Runs]
     /\ \A f \in Fences : run[f] <= use[f]
     /\ rest \in [Fences -> SUBSET Runs] /\ read \in [Fences -> BOOLEAN]
@@ -508,7 +622,8 @@ TypeOK ==
 
 \* One agent at a time works on the branch, those that were given up aside.
 OneHolder ==
-    Cardinality({f \in Fences \ given : st[f] \in {"asked", "live", "again", "marked"}}) <= 1
+    Cardinality({f \in Fences \ given : st[f] = "asked" \/ st[f] = "live"
+                                        \/ (Idle(f) /\ st[f] # "ended")}) <= 1
 
 \* git holds: one worktree of a host's checkout has the branch.
 OneTree == \A f, g \in tree : at[f] = at[g] => f = g
@@ -530,8 +645,9 @@ NoneLost == \A f \in Fences : (Idle(f) /\ f \notin tree) => got[f] = tip[f]
 TreeStays == \A f \in Fences : st[f] = "live" => f \in tree
 
 \* An end that the instance knows is the end: nothing runs, and the branch stands there, unless a
-\* process left its group.
-EndIsEnd == \A f \in Fences : told[f] # {} => Idle(f) /\ (f \in stray \/ told[f] = tip[f])
+\* process left its group, or the word that a new run began is on its way.
+EndIsEnd ==
+    \A f \in Fences : told[f] # {} /\ go[f] # "ran" => Idle(f) /\ (f \in stray \/ told[f] = tip[f])
 
 \* No row of a host shows a given-up start as the agent's.
 GivenIsSeen == \A f \in given : seen[at[f]] > f

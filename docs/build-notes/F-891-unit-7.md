@@ -185,7 +185,9 @@ be cut:
 | `Again` | Instance | Takes the branch again and writes the use's new number, in one transaction |
 | `Marks` | Host | Raises its mark to that number, and answers. Or answers `gone`: the tree is not there |
 | `MarksUnheard` | Host | The same with its answer lost, or late. The instance asks again with the same number |
-| `GoesOn` | Instance | Orders the start, only after the answer. From here on the earlier run's end counts no more |
+| `GoesOn` | Instance | Orders the start, only after the answer |
+| `Begins`, `Refuses` | Host | Starts the run, or refuses the order with no process run |
+| `Hears` | Instance | The new run began: the earlier end counts no more. Or it was refused: that end stays |
 | `Stops` | Instance | A person stops it before the order. The earlier end stays the start's end |
 
 - *The number of the use and the run are two things.* The number rises before anything runs. A head that comes
@@ -207,10 +209,168 @@ after a later one. The rows (`HostGit.Starts`) have a function for each step of 
 | `again/2` | `Again` |
 | `marked/3` | The answer of `Marks`. One for an older number is refused |
 | `goes_on/2` | `GoesOn`, in the transaction of `HostSeats.order/3`, which refuses a resume with no mark |
-| `stays/2` | `Stops`, in the transaction of `HostSeats.stop/3` |
+| `ran/2` | `Hears`, when the run began or may have, in the transaction of the fact |
+| `stays/2` | `Stops` in `HostSeats.stop/3`, and `Hears` when the order was refused with nothing run |
 | `removing/2`, `removed/3` | `AskRemove` and the answer of `Removes` |
 
-`land/2` and `release/2` are refused `:again` while a start waits for its mark or its order.
+`land/2` and `release/2` are refused `:again` from the new number until the host said what became of the
+order.
+
+**The instance keeps the earlier end**, and the node does not tell it again. The first version cleared it with
+the order. A host that then refuses the order, for a login or another commit of the app, tells no other end,
+and the branch would be held for good. The end stays on the row, and only the word that a run began takes it
+away. The other way, a node that tells its last head again at a refusal, needs a second rule for when a fact
+that was told is told once more. The model has the refusal now, with a break: `EndForgotten`.
+
+A start that is ordered to go on can be given up, though its row still has an end. That end may be over.
+
+## 7e, third commit. An end that no host will tell
+
+The outcome of an order to go on, or the `head` of a run, may never come: a person passed over it, or the host
+lost its store. Two tests showed it: the start stayed `ordered` for ever, and its branch was held.
+
+- *The outcome is not awaited.* `HostSeats.passed/3` and `word/2` take the run as one that may have begun
+  (`Starts.ran/2`, `by_word/2`). The earlier end counts no more.
+- *The end by a person's word.* The word says that nothing of the agent runs there. `Starts.by_word/2` writes
+  it on the row, with a number. The next fetch gives the end, if it began after that: its caller hands the row
+  that it read before the fetch to `fetched/4`, and the numbers must be equal. A restart loses nothing.
+- *A head that comes after all* is the end until that fetch gave one. Later it is refused `{:told, commit}`,
+  which 7e's process logs, and the row stays: that commit may be landing.
+- *Who may give the word.* `headless` says that no head comes by itself. `unsure/1` names such a start as
+  `no_head` once it is over. While its head can still come, the word is refused.
+- *A give-up of a start that is over* frees its branch when it has no end. If the host comes back, the word and
+  a fetch still give the end. That commit is kept and never lands, and then the tree can be removed.
+- *A branch that is not there* is the start's loss (`lost`), as before. The word stays on the row.
+- *An earlier start's outcome never comes after a new order.* A node settles an order once, with one outcome. It
+  tells `gone` only when no order is open and the outcome of the run's start was told. A new order needs that
+  `gone`, or a refusal. So `hears/3` does not compare orders.
+
+In the model: `Passes`, `Says`, and a fetch of two steps, which only the configurations with `Words` take.
+
+## 7e, fourth commit. The way up to the order
+
+`HostSeats.Moves` is the process that moves the rows. This part takes a start that waits up to its order. Resumes,
+fetching, release, removal and the symptoms are the next parts.
+
+- *One pass for each host at a time*, in a task with its own connection. A host that is off or slow holds up its
+  own starts alone. No start on this machine calls this process.
+- *The oldest first.* One that can't go on says why in its row, and the next may take the free seat. So one start
+  whose worktree can't be made never blocks its host.
+- *Asked before anything is sent.* `HostSeats.ready/3` is `order/3`'s own check, also called before the git. A
+  start that waits for a seat, the node's commit or the end of quiet hours has nothing on the host.
+- *Asked again right before the order*, since the git may have taken minutes. The node's own check of the commit
+  still stands behind it.
+- *A failed step is tried again* every `every:` ms, or when the process is told to look. Its reason stays on
+  the row, as `[step, "refused" | "unknown", reason]`.
+- *A stop meanwhile* wins: `order/3` reads the row in its own transaction. The tree is then in `owed/1`.
+- *No brief in a crash.* `order/3` reads the start's body in the link's process, so neither this process nor a
+  pass ever holds one.
+
+- *A busy store* ends neither the process nor a pass. The process never opens the store itself. One start that
+  meets a busy store is "not now", with one line in the log, and the next one is tried.
+- *A start that crashes its pass each time* does block the ones behind it on its host. That is a fault to mend, with
+  a crash report at each try, and stopping that start frees the others.
+- *An order whose answer is lost* may be written. The pass asks the link once more, which answers only after it took
+  the order, and then reads the row. When the link doesn't answer that either, an order written later sends no cue.
+  The node's next fact about the agent does.
+- *A link that crashed at the order* leaves `["order", "unknown", "exit"]`. Its exit reason stays out of the row: it
+  may hold the order's text, or a reference, which can't be stored and made each pass crash in a first version.
+- *The words of a failed step* are cut to their last 500 characters. They can differ at each try, by a pid or a
+  port. So the step and the kind alone say whether the reason is a new one: `since` stays, and no cue goes out.
+
+**The resume**, in the same pass. The seat is kept, so it waits for the node's commit and quiet hours alone.
+
+- *The number first, then the mark, then the order* (`Again`, `Marks`, `GoesOn`). A mark with no answer is asked
+  again with the same number. `order/3` refuses a resume with no mark, so no crash in between can order one.
+- *The tree is gone:* the start is over, at the end it had. The two rows are two commits. After a crash between
+  them, `again/2` is refused `{:removal, "gone"}`, and the next pass writes the second.
+- *Its first message* is the caller's, by `first:`. It is the framework's word to go on, so a pass may hold it.
+  7f says which word, and stores it as a message.
+- *Trunk is not pushed again*, so the resumed agent sees the trunk that is there.
+
+**The times that 7f gives it**, not measured yet:
+
+- `every:` 30 s. A pass over a host that is not heard, is quiet or is full only reads rows. So the pace costs
+  little, and a person sees a start go on within half a minute of the cause being gone.
+- `timeout:` 5 minutes for each step, since the first push of a project carries its whole history. A start has four:
+  checkout, trunk, base and worktree. A step that fails ends that start's turn, so a host that hangs costs each
+  start in a pass one bound. One that is merely slow could take four, 20 minutes, while the next waits.
+
+It adds no step to the models: the git steps are `HostGit.tla`'s, and the order is `Grant` of `HostSeat.tla`.
+
+## 7e, fifth commit. The end that a node tells
+
+`HostSeats.apply_fact/4` gives a `head` to `Starts.told/3`, in the link's transaction.
+
+- *By its run.* The row keeps `run_n`, the number of the order that began the last run, or may have. A run's key
+  has that number. So a head of an earlier run counts for nothing, and one of a start that was given up finds its
+  own row, though `host_agents` has a newer start under that name.
+- *A head that is refused* is one line in the log, with both commits.
+- *A head that will never come* (`final`: the branch or the tree is not there) leaves the end to a person's word. One
+  that is `held` still comes.
+- *No agent ever ran* (`run_n` is nil): the end is the base (`Starts.never_ran/2`). That is a first start that was
+  refused with no run, given up or not, and one that was stopped after its tree was prepared. After a run, a
+  later refused start says nothing about the branch, and the head of the last run is the end.
+
+**For the symptoms**, with those named above: `tree_gone`. The agent was not done, and what it had not committed is
+gone with its tree. A person reads the agent, the host and the last commit that is known. In 7f the parent is told
+the same.
+
+## 7e, sixth commit. What comes back, and what goes
+
+After the starts that wait, a pass does the steps of git that others are due (`HostSeats.due/2`): `Fetch`, then
+`Release`, then `AskRemove` and `Removes`. All are steps that `HostGit.tla` has, so no model changed.
+
+- *When a fetch is due.* When something is new since the host last answered one: a turn ended, an end was told, or a
+  person gave their word. The row keeps what the last answered fetch was for (`asked`: the newest turn, the end
+  and the count of words). So a step that got no answer stays owed over a restart, and one that was answered is
+  not asked again by itself.
+- *After a word* the fetch is due also when the commit there was fetched before. Only that fetch gives the end.
+- *The release comes before the removal.* It needs no host, so a host that is off keeps no branch whose commit is
+  here. In the same pass the removal follows, before the next start on that host.
+- *A removal* that was refused with a named reason (work not committed, a moved branch and so on) is not asked
+  again. After any other answer, or none, it stays asked, and the start stays over.
+- *What a person has to see* is `stuck` in the row, with its time: `lost`, `moved` or `kept`. A step that failed is there
+  too, and goes once it works. Each change sends the cue. A new word asks a host again that had lost the
+  branch after an earlier one.
+- *Quiet hours and the node's commit* hold none of this up: no build runs, and no order goes out.
+
+**For the symptoms**, with those above: `stuck` with `lost`, `moved` or `kept`.
+
+**For 7f:** its link calls `Moves.look/2` when a turn, a `head` or an end was told. Without it, the fetch begins after
+`every:` at the latest. From 7f on the tables are in use, so a new column needs its own step for a table that is
+there.
+
+**For 7h:** one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
+nothing asks the host again after those. For a `moved` one the act has to say which commit becomes the end: the
+one that was told, or the one that was fetched. That is not decided.
+
+**Limit.** A host that is off costs each start that is due a step one failed connection in
+each pass.
+
+## 7e, seventh commit. What a person has to see
+
+`HostSeats.Symptoms` reads the rows, and `Moves` writes the symptoms to the `Watch` every `every:` ms. Nothing acts on
+one. Each names the agent, the host, the branch, the parent, why, and the commits that are known.
+
+| Kind | When |
+|---|---|
+| `host_unsure` | Nobody can say whether the process still runs: `store_lost`, `passed` or `left` |
+| `host_no_head` | The start is over, and no host will tell its last commit |
+| `host_head_held` | The last commit is late, with the processes that hold it and since when |
+| `host_work` | The start is over, and its row is `stuck` by `lost`, `moved` or `kept` |
+| `host_tree_gone` | The tree was gone when the agent was to go on |
+
+- *A `lost` while the agent runs* is none: the fetch after its next turn settles it. Nor is one while the end of a start
+  that is over is still to be told, since that end gets its own fetch.
+- *A state is one occurrence*, by the start and when it began (`doubted`, `stuck_since`), since the `Watch` never opens
+  a state twice.
+- *A late head* is kept on the start's own row (`held`), so one of a start that was given up is seen too.
+- *`host_tree_gone`* passes once a later start has the name or the branch. A person who wants neither can't clear it:
+  the `Watch` clears only what it asked a person for. A kind that is shown only is never asked.
+- *A step that keeps failing* is no symptom. Its row says so, with the time it began.
+
+**For 7h too:** a person's act that clears a `host_tree_gone`.
 
 ## What was checked
 
@@ -239,6 +399,13 @@ The other two have as many as before, since they have one run. The new breaks:
 - `MarkFirst`, the mark before the row: `AllDone` fails. The host is at use 2 and the instance at 1, so each
   removal is refused and the tree stays.
 - `StartUnmarked`, the order before the answer: `TreeStays` fails. A late removal took the tree.
+
+Then the refused order and the person's word: 23 of 23. `HostGit_Again` has 168,932 states now, depth 45, 12
+seconds. `HostGit_Word` is new: one start, two uses, 5,109 states, 2 seconds. The new breaks:
+
+- `EndForgotten`, the end cleared with the order: `AllDone` fails.
+- `OutcomeAwaited`, a start that stays ordered: `AllDone` fails.
+- `EarlyFetch`, a fetch from before the word gives the end: `EndIsEnd` fails.
 
 `slow/HostGit_Apart` was not run again. It has one run, so no new step is ever taken there.
 

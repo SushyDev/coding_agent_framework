@@ -2,10 +2,13 @@ defmodule CodingAgentFramework.HostSeatsTest do
   # Each test is named for the HostSeat.tla step or invariant that it checks.
   use ExUnit.Case, async: true
 
+  doctest CodingAgentFramework.HostSeats, only: [same_wait?: 2]
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{HostSeats, Store}
   alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.HostSeats.Symptoms
   alias CodingAgentFramework.Sessions.{Hosts, Orders}
 
   @base String.duplicate("a", 40)
@@ -294,6 +297,312 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert read(db, id) == %{state: "over", seat: false, reason: "gone"}
   end
 
+  test "EndForgotten: a resume that its host refuses leaves the end of the run before", %{db: db} do
+    {id, _start} = ordered(db)
+    runs(db, %{"session" => "s1"})
+    gone(db)
+    commit = String.duplicate("b", 40)
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+    first = Map.put(@at, :first, %{"uuid" => "m2", "text" => "Go on."})
+    marked(db, id)
+    {:ok, [start]} = order(db, id, first)
+
+    # Another commit of the app: it waits again, and takes its tree up again.
+    outcome(db, start, "refused", ~s(["commit","c0"]))
+    assert %{state: "waiting", seat: true} = read(db, id)
+    assert %{ended: ^commit, again: nil} = Starts.get(db, id)
+    assert order(db, id, first) == {:refused, :not_marked}
+    marked(db, id)
+    {:ok, [start]} = order(db, id, first)
+
+    outcome(db, start, "refused", "logged_out")
+    assert %{state: "over", seat: false} = read(db, id)
+    assert %{ended: ^commit, again: nil, holds: true} = Starts.get(db, id)
+    assert [%{id: ^id}] = HostSeats.owed(db)
+  end
+
+  test "a resume that ran has no end until its own is told", %{db: db} do
+    for {name, kind, reason} <- [
+          {"a", "done", nil},
+          {"b", "unknown", "deadline"},
+          {"c", "refused", ~s(["ran","exited"])}
+        ] do
+      id = asked(db, name)
+      {:ok, _} = order(db, id)
+      {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []}, agent: name)
+      commit = String.duplicate("b", 40)
+      {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+      marked(db, id)
+      {:ok, [start]} = order(db, id)
+      outcome(db, start, kind, reason, agent: name)
+      assert %{ended: nil, again: nil} = Starts.get(db, id)
+      {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []}, agent: name)
+      assert %{state: "over"} = read(db, id)
+    end
+  end
+
+  # A resume that was ordered, after a run that told its end.
+  defp resumed(db) do
+    {id, _start} = ordered(db)
+    gone(db)
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, @base) end)
+    marked(db, id)
+    {:ok, [start]} = order(db, id)
+    {id, start}
+  end
+
+  test "OutcomeAwaited: a resume whose outcome was passed over does not wait for it", %{db: db} do
+    {id, start} = resumed(db)
+    passed(db, %{kind: "done", order: Map.put(start, :n, 3)})
+    gone(db)
+    assert %{state: "over"} = read(db, id)
+    # The new run may have begun, so the earlier end counts no more.
+    assert %{ended: nil, again: nil} = Starts.get(db, id)
+  end
+
+  test "OutcomeAwaited: a resume on a host that lost its store does not wait for it", %{db: db} do
+    {id, start} = resumed(db)
+
+    {:ok, _, _} =
+      Store.transaction(db, fn -> HostSeats.lost(db, "mac", [Map.put(start, :n, 3)]) end)
+
+    {:ok, _} = HostSeats.word(db, id)
+    assert %{ended: nil, again: nil} = Starts.get(db, id)
+  end
+
+  test "a start whose head was passed over waits for a person, also when it is over", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "done")
+    runs(db, %{})
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "done")
+    # The head can still come.
+    assert HostSeats.unsure(db) == []
+    assert HostSeats.word(db, id) == {:refused, :not_unsure}
+    passed(db, %{kind: "head", body: %{"run" => "5f:7:1"}})
+    assert HostSeats.unsure(db) == []
+
+    passed(db, %{kind: "head", body: %{"run" => "5f:1:1"}})
+    assert [{%{id: ^id, state: "over"}, "no_head"}] = HostSeats.unsure(db)
+    assert {:ok, %{state: "over"}} = HostSeats.word(db, id)
+    assert HostSeats.unsure(db) == []
+    {:ok, _} = Starts.fetched(db, id, @base, Starts.get(db, id))
+    assert {:ok, _} = Starts.release(db, id)
+    assert HostSeats.word(db, id) == {:refused, {:state, "over"}}
+  end
+
+  test "a store that is lost before a head was told leaves an end for a person to give", %{db: db} do
+    {id, _start} = ordered(db)
+    gone(db)
+    {:ok, _, _} = Store.transaction(db, fn -> HostSeats.lost(db, "mac", []) end)
+    # The start waits for its resume, whose head will come.
+    assert HostSeats.unsure(db) == []
+    assert %{state: "waiting", headless: true, lost: false} = HostSeats.get(db, id)
+    {:ok, []} = stop(db, id)
+    assert [{%{id: ^id}, "no_head"}] = HostSeats.unsure(db)
+    assert {:ok, _} = HostSeats.word(db, id)
+  end
+
+  test "a refusal that was passed over leaves an end for a person to give", %{db: db} do
+    {id, start} = resumed(db)
+    passed(db, %{kind: "refused", order: Map.put(start, :n, 3)})
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "refused", "no_session")
+    assert [{%{id: ^id, state: "over"}, "no_head"}] = HostSeats.unsure(db)
+    assert {:ok, _} = HostSeats.word(db, id)
+  end
+
+  test "a give-up of a start that is over frees its branch when no end was told", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "done")
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "done")
+    assert {:refused, {:held, _}} = ask(db, want("a"))
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+    refute holds?(db, id)
+    assert %{fence: 2} = Hosts.agent(db, "mac", "a")
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+    assert {:ok, %{fence: 3}} = ask(db, want("a"))
+  end
+
+  @b String.duplicate("b", 40)
+  @c String.duplicate("c", 40)
+
+  defp head(db, n, body),
+    do: {:ok, [], _} = fact(db, "head", nil, Map.put(body, "run", "5f:#{n}:1"))
+
+  # The outcome of the start that is order `n`.
+  defp began(db, start, n),
+    do: {:ok, [], _} = fact(db, "done", Map.put(start, :n, n), %{"reason" => nil})
+
+  # Order 4 began a run, which told its session and is gone.
+  defp ran(db) do
+    {id, start} = ordered(db)
+    began(db, start, 4)
+    runs(db, %{"run" => "5f:4:1", "session" => "s1"})
+    gone(db)
+    id
+  end
+
+  defp resume(db, id) do
+    marked(db, id)
+    {:ok, [start]} = order(db, id, Map.put(@at, :first, %{"uuid" => "m-on", "text" => "Go on."}))
+    start
+  end
+
+  test "AnyRun: a head is the end of the run it names, and of no later one", %{db: db} do
+    id = ran(db)
+    head(db, 4, %{"commit" => @b})
+    assert %{ended: @b} = Starts.get(db, id)
+    resume = resume(db, id)
+    began(db, resume, 6)
+    # The node's words of one agent come in turn, but nothing here relies on it.
+    head(db, 4, %{"commit" => @b})
+    assert %{ended: nil} = Starts.get(db, id)
+    head(db, 6, %{"commit" => @c})
+    assert %{ended: @c} = Starts.get(db, id)
+  end
+
+  test "the head of a start that was given up is its end, while a newer one of the name runs",
+       c do
+    {old, start} = ordered(c.db)
+    began(c.db, start, 1)
+    {:ok, [ends]} = write(c.db, &HostSeats.give_up(&1, old))
+    outcome(c.db, ends, "done")
+    {:ok, new} = ask(c.db, put_in(want("a"), [:work, "first", "uuid"], "m-new"))
+    {:ok, [_]} = order(c.db, new.id)
+    head(c.db, 1, %{"commit" => @b})
+    assert %{ended: @b, given: true} = Starts.get(c.db, old)
+    assert %{ended: nil} = Starts.get(c.db, new.id)
+  end
+
+  test "a head with another commit than the end is logged with both, and changes nothing", %{
+    db: db
+  } do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    head(db, 1, %{"commit" => @b})
+    log = ExUnit.CaptureLog.capture_log(fn -> head(db, 1, %{"commit" => @c}) end)
+    assert log =~ @b and log =~ @c
+    assert %{ended: @b} = Starts.get(db, id)
+  end
+
+  test "a head that will never come leaves the end to a person, one that is late does not", %{
+    db: db
+  } do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "done")
+    head(db, 1, %{"held" => [%{"pid" => 7}], "since" => 1})
+    assert HostSeats.unsure(db) == []
+    head(db, 1, %{"reason" => "no_branch", "final" => true})
+    assert [{%{id: ^id}, "no_head"}] = HostSeats.unsure(db)
+  end
+
+  test "a first start that was refused with no run ends at its base, given up or not", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "refused", ~s(["no_login"]))
+    assert %{ended: @base, got: @base} = Starts.get(db, id)
+    assert {:ok, _} = Starts.release(db, id)
+
+    {:ok, two} = ask(db, want("a"))
+    {:ok, [start]} = order(db, two.id)
+    {:ok, [ends]} = write(db, &HostSeats.give_up(&1, two.id))
+    outcome(db, start, "refused", ~s(["ended"]), fence: 2)
+    outcome(db, ends, "done", nil, fence: 2)
+    assert %{ended: @base, given: true} = Starts.get(db, two.id)
+    assert {:ok, %{removal: "asked"}} = Starts.removing(db, two.id)
+  end
+
+  test "a later start that was refused in the same tree leaves the end to the last run", %{db: db} do
+    id = ran(db)
+    outcome(db, resume(db, id), "refused", ~s(["no_login"]))
+    assert %{state: "over"} = read(db, id)
+    assert %{ended: nil} = Starts.get(db, id)
+    head(db, 4, %{"commit" => @b})
+    assert %{ended: @b} = Starts.get(db, id)
+  end
+
+  defp signs(db), do: for(s <- Symptoms.read(db), do: {s.kind, s.target, s.evidence.why})
+
+  test "each start that waits for a person is a symptom, until it is settled", %{db: db} do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    assert signs(db) == []
+    passed(db, %{kind: "gone"})
+    assert signs(db) == [{"host_unsure", "a", ["passed", "gone"]}]
+    [%{state: state}] = Symptoms.read(db)
+    assert [%{state: ^state}] = Symptoms.read(db)
+    {:ok, _} = HostSeats.word(db, id)
+    # The fetch after the word is still to come.
+    assert signs(db) == []
+    {:ok, _} = Starts.fetched(db, id, :lost)
+    {:ok, _} = HostSeats.fetched(db, id, "-", {:lost, {:no_branch, "fix/a"}})
+    assert signs(db) == [{"host_work", "a", ["lost", ["no_branch", "fix/a"]]}]
+    {:ok, _} = HostSeats.stuck(db, id, nil)
+    assert signs(db) == []
+  end
+
+  test "a store that was lost is a symptom of its own, and names the commits that are known", c do
+    {id, start} = ordered(c.db)
+    began(c.db, start, 1)
+    {:ok, _} = Starts.fetched(c.db, id, @b)
+    {:ok, _, _} = Store.transaction(c.db, fn -> HostSeats.lost(c.db, "mac", []) end)
+    assert [%{kind: "host_unsure", evidence: evidence}] = Symptoms.read(c.db)
+    assert %{why: "store_lost", host: "mac", base: @base, told: nil, fetched: @b} = evidence
+  end
+
+  test "a branch that is lost while its agent runs, or a step that failed, is no symptom", %{
+    db: db
+  } do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    {:ok, _} = HostSeats.stuck(db, id, {:lost, {:no_branch, "fix/a"}})
+    assert signs(db) == []
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "done")
+    # Its head is still to come, and its fetch.
+    assert signs(db) == []
+    head(db, 1, %{"commit" => @b})
+    assert [{"host_work", "a", ["lost", _]}] = signs(db)
+    {:ok, _} = HostSeats.stuck(db, id, {:fetch, :unknown, :timeout})
+    assert signs(db) == []
+  end
+
+  test "a head that is late is a symptom until it comes, or never will", %{db: db} do
+    {_id, start} = ordered(db)
+    began(db, start, 1)
+    {:ok, [ends]} = stop(db, 1)
+    outcome(db, ends, "done")
+    head(db, 1, %{"reason" => "timeout", "since" => 7})
+    assert signs(db) == [{"host_head_held", "a", %{"reason" => "timeout", "since" => 7}}]
+    head(db, 1, %{"reason" => "no_branch", "final" => true})
+    assert signs(db) == [{"host_no_head", "a", "no_head"}]
+  end
+
+  test "a tree that is gone is a symptom until a later start has the name or the branch", %{
+    db: db
+  } do
+    id = ran(db)
+    {:ok, _} = HostSeats.tree_gone(db, id)
+    assert signs(db) == [{"host_tree_gone", "a", "tree_gone"}]
+    {:ok, _} = ask(db, want("b"))
+    assert [_] = signs(db)
+    {:ok, _} = ask(db, want("a", branch: "fix/two"))
+    assert signs(db) == []
+  end
+
+  test "a give-up of a start that is over with an end changes nothing", %{db: db} do
+    {id, _start} = ordered(db)
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "done")
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, @base) end)
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+    assert %{given: false, holds: true} = Starts.get(db, id)
+    assert %{fence: 1} = Hosts.agent(db, "mac", "a")
+  end
+
   test "a process that died before it told a session is started, not resumed", %{db: db} do
     {id, start} = ordered(db)
     outcome(db, start, "unknown")
@@ -328,7 +637,9 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert stop(db, id) == {:ok, []}
     assert {:ok, %{state: "over", seat: false, reason: "word"}} = HostSeats.word(db, id)
     assert HostSeats.unsure(db) == []
-    assert HostSeats.word(db, id) == {:refused, {:state, "over"}}
+    # The next fetch gives its end.
+    assert %{awaits: true} = Starts.get(db, id)
+    assert HostSeats.word(db, id) == {:refused, :not_unsure}
   end
 
   test "an end that its node gave up on waits for a person", %{db: db} do
@@ -452,5 +763,19 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert read(db, id) == %{state: "over", seat: false, reason: "given_up"}
     refute holds?(db, id)
     assert Hosts.agent(db, "mac", "a") == nil
+  end
+
+  test "a give-up of a resume that waits leaves its end, and its branch can be released", %{
+    db: db
+  } do
+    {id, _start} = ordered(db)
+    gone(db)
+    commit = String.duplicate("b", 40)
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+    {:ok, _} = Starts.fetched(db, id, commit)
+    marked(db, id)
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+    assert [%{id: ^id, state: "over"}] = HostSeats.owed(db)
+    assert {:ok, _} = Starts.release(db, id)
   end
 end
