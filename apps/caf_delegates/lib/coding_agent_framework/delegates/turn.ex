@@ -140,6 +140,12 @@ defmodule CodingAgentFramework.Delegates.Turn do
   F-181 kept no record of whether that result names it. The limit's healer goes on at the
   reset.
 
+  A result that came with a command of its turn still open is no report yet (F-943,
+  `Delegate.tla`'s OpenNow): `{:open, chain}` (`Stream.Fold.chain/2`) until a turn closes the
+  chain, then `{:finished, result}` with the chain's last reply and `outside`, the reply of the
+  turn another message began that closed it, or nil. `{:cut, chain}` when its process is gone
+  before that. A turn of the chain at a usage limit or with its login lost reads as the brief's.
+
   `{:logged_out, reason}` (F-570, `Login.tla`'s `Read` for a headless delegate): the result
   that names the message reads the account's login lost (`Stream.Fold.logged_out/1`: its
   turn's last assistant line carries `error: "authentication_failed"`, F-857; `reason`
@@ -160,15 +166,21 @@ defmodule CodingAgentFramework.Delegates.Turn do
       {:logged_out, :expired}
   """
   @spec next(map, map) ::
-          {:finished, map} | {:logged_out, :expired | :logged_out} | :limited | :exited | :waiting
+          {:finished, map}
+          | {:open | :cut, map}
+          | {:logged_out, :expired | :logged_out}
+          | :limited
+          | :exited
+          | :waiting
   def next(row, fold) do
     uuid = uuid(row)
 
     case Fold.outcome(fold, uuid) do
       {:result, result} ->
         cond do
-          limited?(fold.messages[uuid][:result]) -> :limited
+          Fold.limited?(fold.messages[uuid][:result]) -> :limited
           why = Fold.logged_out(result) -> {:logged_out, why}
+          chain = Fold.chain(fold, uuid) -> chained(chain, fold)
           true -> {:finished, result}
         end
 
@@ -181,15 +193,24 @@ defmodule CodingAgentFramework.Delegates.Turn do
     end
   end
 
-  defp at_limit?(:none, last), do: limited?(last)
+  defp chained(%{closed: closed} = chain, _fold) when closed != false,
+    do: {:finished, Map.put(chain.reply, :outside, chain.outside && chain.outside.text)}
+
+  defp chained(chain, fold) do
+    cond do
+      Fold.limited?(fold.last_result) -> :limited
+      why = Fold.logged_out(fold.last_result) -> {:logged_out, why}
+      fold.gone -> {:cut, chain}
+      true -> {:open, chain}
+    end
+  end
+
+  defp at_limit?(:none, last), do: Fold.limited?(last)
 
   defp at_limit?(outcome, last) when outcome in [:delivered, :exited],
-    do: limited?(last) and (last[:user_message_uuids] || []) == []
+    do: Fold.limited?(last) and (last[:user_message_uuids] || []) == []
 
   defp at_limit?(_outcome, _last), do: false
-
-  defp limited?(%{api_error: "usage_limit_reached"}), do: true
-  defp limited?(_result), do: false
 
   @doc """
   The uuid of the word to go on after a usage limit, from its key (`limit:<agent>:<until>`),

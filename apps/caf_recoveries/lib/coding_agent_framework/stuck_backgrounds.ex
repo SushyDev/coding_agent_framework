@@ -1,12 +1,13 @@
 defmodule CodingAgentFramework.StuckBackgrounds do
   @moduledoc """
   The healer of `stuck_background` (F-184; `docs/design.md`, "Metrics and healing";
-  `model/tla/Remedies.tla`): a headless delegate whose report was taken while a background
+  `model/tla/Remedies.tla`): a headless delegate whose turn ended while a background
   command of it runs and has used no CPU time for a bound. Its remedy ends that command's
-  process group by its record, once per state. No partial report goes: the report was taken.
+  process group by its record, once per state. The command's end begins the turn that brings the
+  report (F-943), so no partial one goes.
 
   **The symptom.** Claude Code writes the turn's `result` while its background command runs
-  (measured on 2.1.322), and `Delegates` takes the report at that result. So the state read is
+  (measured on 2.1.322), and `Delegates` waits for the command's end. So the state read is
   a running delegate's `Stream` fold whose turn ended with a result (`idle`, `last_result`)
   while Claude Code's own list (`background`, its last `background_tasks_changed`) still names a
   task, and a process group of the delegate's process (`StuckBackgrounds.Groups`) whose CPU
@@ -96,7 +97,7 @@ defmodule CodingAgentFramework.StuckBackgrounds do
   def reads, do: %{topics: ~w(stream watch), cue: &cue/2}
 
   @doc """
-  The delegates whose report was taken while Claude Code still lists a background task of
+  The delegates whose turn ended while Claude Code still lists a background task of
   theirs: running headless agent rows with a record, whose fold's turn ended with a result.
   Pure.
   """

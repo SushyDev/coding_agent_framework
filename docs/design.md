@@ -1137,14 +1137,27 @@ its claim is never freed (`Break_Remedies_FreeRan`).
 When `Acts` itself is too busy to write the claim, nothing was claimed or resumed. The check then
 answers that unknown, and its timer brings the next check after `again_after:` (F-949).
 
-**A background command outlives its report** (measured on Claude Code 2.1.322, F-184): a
-headless turn that starts a background `Bash` command writes its `result` while the command
-runs, so `Delegates` takes the report then, never held up. The command's end
+**A report waits for the work of its brief** (F-943, `Delegate.tla`'s `ReportArrives`,
+`ClosedWithNothingOpen` and `BoundHoldsReply`). A headless turn that starts a background `Bash`
+command writes its `result` while the command runs (measured on Claude Code 2.1.322, F-184).
+F-184 took that result as the report, so that no command could hold it up. That is reversed.
+The result said "the tests run", it woke the parent, and the real end was told quietly, so the
+parent acted on work that was not done. F-184's fear is met by the bound instead: past
+`open_bound:`, or once the process is gone, the parent gets a notice with the last reply in
+full, and it names what is open. So that result is progress, which the parent pulls with
+`look`. The report is the reply of the first turn that ends with no command of the brief's
+open (`Stream.Fold.chain/2`). A delegate with nothing in the background reports at its result,
+as before. One whose report waits still counts for its parent's cap: it works.
+`run_delegate` at its own limit answers `last_reply` and `open`, not a bare timeout. A row
+reported before this rule keeps its report and gets no second one.
+
+The command's end
 (`task_notification`, and `background_tasks_changed` listing none) starts a turn of Claude
 Code's own, which opens with a new `system`/`init` and ends with a `result` that names no
 message: `Stream.Fold` reads that init as a turn running, so nothing is written into it, and
-its result is told to the parent as a turn of its own (F-155), never as a second report or a
-reply (`Remedies.tla`'s `OneReport`, `Break_Remedies_LastResult`). The process meanwhile holds
+its result closes the brief's work, or is told to the parent as a turn of its own once the
+report is taken (F-155), never as a second report or a reply (`Remedies.tla`'s `OneReport`,
+`Break_Remedies_LastResult`). The process meanwhile holds
 its cap and lease, and `Sessions.stop/2` refuses it `turn_running`. Only a stop `for: :now` ends a
 delegate whatever it does, by SIGTERM to its pid and start time (F-891, `StreamLink.tla`'s `Kills`).
 
@@ -1432,8 +1445,8 @@ spawns each shell command detached, its own group, and no event names its pid, s
 any led by a descendant of the delegate's process outside its own group (F-184's new-1). One
 state per group (its leader's pid and start time); the remedy is TERM to the group by that
 record, once per state; its outcome is read from the next `background_tasks_changed`: a task
-gone from it is recovered, all still listed fails the verify. No partial report goes
-(`StuckAfterReport`). And `hooks_silent` (`HooksSilent`): the newest tool call in an agent's
+gone from it is recovered, all still listed fails the verify. The end it brings lets the
+report come, so no partial one goes (`StuckAfterTurn`, F-943). And `hooks_silent` (`HooksSilent`): the newest tool call in an agent's
 transcript older than a bound with no `Intake` row of its session written since, shown only;
 it reads a transcript's last part again only once `Transcripts.offset/4` moved (F-299).
 These two read at the tree's `interval` as well as at their cues (F-190): a hung command writes
@@ -5391,7 +5404,8 @@ what the parent can do:
 - `session`: its process is not running (`session:` its agent row's status); the next cue
   resumes or settles it.
 - `moving`: a move of it is under way.
-- `headless`: a headless delegate's report is its turn's result; wait for that turn to end.
+- `headless`: a headless delegate's report is its turn's result; wait for that turn to end, and
+  for the background work of its brief (F-943).
 
 A state the act could not read is `{:unknown, :state_unread}`, never a refusal. A quiet row
 (`wake: false`) still `queued` is no cause: it holds no stop and ends with the delegate, its
@@ -6093,8 +6107,8 @@ carries goes as a pointer to its file (F-155, "The launch").
   is `finished` with the framework's notice in place of a report (`taken_by` `open_work`), which
   names the open work and holds the last reply (`Delegate.tla`'s `ReportReady`, `OpenBound`,
   `NoReportFromOpenTurn`, `FirstClosedReported`, `Break_Delegate_OpenTaken`). A command an own
-  turn started after the report runs on as a headless one's does ("A background command
-  outlives its report"; `Break_Delegate_BackgroundHolds`). A message due to the delegate
+  turn started after the report runs on as a headless one's does ("A report waits for the work
+  of its brief"; `Break_Delegate_BackgroundHolds`). A message due to the delegate
   still goes by its transports' own rules. Never the transcript's last reply: a person may have
   typed a turn of their own since (`Delegate.tla`'s `ReportAnswersTheBrief`,
   `Break_Delegate_LastReply`). Once its marked line is found, `Delegates` keeps that line's

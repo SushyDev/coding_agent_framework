@@ -48,7 +48,10 @@ defmodule CodingAgentFramework.MCP do
     `:tool_timeout` and `:margin`, so the client never gives up first). Answers `%{delegate:
     name, status: status, report: text}`, `status` `finished` for the delegate's reply and
     `failed` for the framework's notice, or at the timeout `{:unknown, %{delegate: name,
-    reason: :timeout}}`, the report then due for another transport. A start that waits at a
+    reason: :timeout}}`, the report then due for another transport. When the delegate has
+    replied to its brief and work of it is still open, that answer holds `last_reply`,
+    cut at 2,000 characters with `rest`, how to read the whole of it, and `open`, the names of
+    the work (F-943). A start that waits at a
     usage limit answers `%{delegate: name, waiting: until}` at once, as `start_delegate` does,
     since no report comes before the reset; it comes later as a message (F-203). A report it
     took is `sending` by the call in `Mailbox` until the answer is written, then `told/3`
@@ -1721,8 +1724,11 @@ defmodule CodingAgentFramework.MCP do
       case started do
         # A reset hours away outlasts any await (F-203, from F-196's new-3): the start's answer
         # is the tool's, and the report comes later as a message, as for `start_delegate`.
-        %{waiting: until} -> {:ok, %{delegate: name, waiting: until}}
-        %{brief_uuid: key} -> await(mod, server, parent, name, key, deadline - now())
+        %{waiting: until} ->
+          {:ok, %{delegate: name, waiting: until}}
+
+        %{brief_uuid: key} ->
+          mod |> await(server, parent, name, key, deadline - now()) |> so_far(ctx, parent)
       end
     end
   end
@@ -3420,6 +3426,28 @@ defmodule CodingAgentFramework.MCP do
       refused -> refused
     end
   end
+
+  # F-943: a wait that ran out while work of the delegate is open answers its last reply, never a
+  # bare timeout. The read has the tool's margin. One that is not answered says why.
+  defp so_far({:unknown, %{delegate: name, reason: :timeout} = said}, ctx, parent) do
+    {mod, server} = ctx.delegates
+
+    case mod.open_work(server, parent, name) do
+      {:ok, %{open: open, reply: reply}} ->
+        so_far = %{open: cut(open, @look_cut), last_reply: cut(reply, @page_cut)}
+        rest = "transcript with agent: #{name} and raw: true"
+        so_far = if so_far.last_reply == reply, do: so_far, else: Map.put(so_far, :rest, rest)
+        {:unknown, Map.merge(said, so_far)}
+
+      {:ok, nil} ->
+        {:unknown, said}
+
+      {_refused_or_unknown, why} ->
+        {:unknown, Map.put(said, :open, {:unread, why})}
+    end
+  end
+
+  defp so_far(answer, _ctx, _parent), do: answer
 
   # The start's own wait is at most `timeout`. `Delegates` checks the options and the metadata,
   # and calls `claimed` with the row's id and the delegate's name once its row is written.

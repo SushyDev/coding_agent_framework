@@ -847,8 +847,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert turn_notices(ctx) == []
   end
 
-  # F-943, today's code: a run of its that is open does not hold the report.
-  test "F-943 today: an interactive report is taken with a run of its open", ctx do
+  # F-960, today's code: a run of its that is open does not hold the report.
+  test "F-960 today: an interactive report is taken with a run of its open", ctx do
     runs = fn _name, _ms -> {:ok, %{open: ["run-1"], ended: nil}} end
     w = with_waiter(%{ctx | dopts: ctx.dopts ++ [runs: runs]})
     assert %{status: "finished", report: "taken", text: "Done."} = Table.get(ctx.dtable, w.id)
