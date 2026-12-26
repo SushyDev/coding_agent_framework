@@ -169,7 +169,6 @@ defmodule CodingAgentFramework.Sessions.Facts do
     if over and not open? and start in [:done, :unknown] and told["gone"] != row.start_order do
       body = %{
         "reason" => reason(row.reason),
-        "undelivered" => uuids(fold, &(&1.state == :undelivered)),
         "exited" => uuids(fold, &(&1.state == :delivered and &1.exited))
       }
 

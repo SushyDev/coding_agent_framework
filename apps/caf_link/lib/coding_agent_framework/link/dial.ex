@@ -21,7 +21,8 @@ defmodule CodingAgentFramework.Link.Dial do
     when the connection broke, and with 0 when the node closed it. `status` is `:input_left` when
     ssh ended with rows still on their way to it (`Shell.ended/2`). After a hello `text` is empty, since what came last may be
     half of a person's message.
-  - what `Link` let it go for (`:replaced`, `:bad_line`, …), or `:no_link`.
+  - what `Link` let it go for (`:replaced`, `:bad_line`, …), or `:no_link`. `:store_busy` is also
+    the answer of a `Link` that is closed (`Link.Side`).
   """
 
   use GenServer, restart: :temporary
@@ -66,6 +67,7 @@ defmodule CodingAgentFramework.Link.Dial do
       {:noreply, Map.put(s, :writer, spawn_link(fn -> write(port) end))}
     else
       {:link, nil} -> {:stop, {:shutdown, :no_link}, s}
+      {:connect, s, {:refused, {:sqlite, :busy}}} -> {:stop, {:shutdown, :store_busy}, s}
       {:connect, s, _} -> {:stop, {:shutdown, :no_link}, s}
       {:refused, reason} -> {:stop, {:shutdown, reason}, s}
     end

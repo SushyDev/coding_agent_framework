@@ -5682,6 +5682,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   the facts it makes due and what was told are one commit. A message that did not go in is passed
   over once its outcome is stored (`PassedOver.tla`), so a resume goes on without it. If it turns up
   after all, the node tells the instance with a `late` fact.
+- **What an instance runs for another host** (F-891, `Link.Host`). Whether the host is heard
+  (`Link.Heard`), the instance's side of the link (`Link`) and the ssh that carries it
+  (`Link.Carrier`), under one supervisor for each host. The three start again together, since each
+  would miss what another knew. A busy store ends none of them. While `Link` runs, it cuts the link,
+  and the carrier dials again. When `Link` starts, it is *closed* and opens the store at a later
+  request (`Link.Side`). So no loaded minute spends a restart. No instance starts one yet.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The

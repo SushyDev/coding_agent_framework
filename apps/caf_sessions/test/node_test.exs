@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     order(ctx, 3, "end", %{"how" => "after_messages"})
     facts = facts_until(ctx, node, &told?(&1, "gone", 1))
     assert %{outcome: {3, "done"}} = fact(facts, 3)
-    assert %{kind: "gone", body: %{"undelivered" => []}} = List.last(facts)
+    assert %{kind: "gone", body: %{"exited" => []}} = List.last(facts)
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}", "message #{second}", "end"]
 
     # A look with nothing new, and one of a node that starts again, tell nothing.
