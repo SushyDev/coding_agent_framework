@@ -58,30 +58,35 @@ defmodule CodingAgentFramework.HomeMove.Listing do
   The list of the tree at `root`, as `<count>:<sum>` (see the module doc), by GNU `find` at
   `find`: every entry on the root's filesystem (`-xdev`), the root included, a link counted as
   itself. Each entry is its inode, its ctime to the nanosecond, its size, its type and its path
-  inside the root. A `find` that fails answers `{:unknown, {:find, status}}`, one silent for
-  `quiet_ms` `{:unknown, {:find, :silent, quiet_ms}}`.
+  inside the root. Answers `{:ok, list, apart}`, where `apart` is each entry on another device
+  than the root (a mount point, a btrfs subvolume), by its path, which `find` lists but does not
+  enter and a copy does not copy. A `find` that fails answers `{:unknown, {:find, status}}`, one
+  silent for `quiet_ms` `{:unknown, {:find, :silent, quiet_ms}}`.
   """
-  @spec take(String.t(), String.t(), pos_integer) :: {:ok, String.t()} | {:unknown, term}
+  @spec take(String.t(), String.t(), pos_integer) ::
+          {:ok, String.t(), [String.t()]} | {:unknown, term}
   def take(root, find, quiet_ms \\ 60_000) do
     port =
       Port.open({:spawn_executable, find}, [
         :binary,
         :exit_status,
-        args: [root, "-xdev", "-printf", "%i %C@ %s %y %P\\0"]
+        args: [root, "-xdev", "-printf", "%D %i %C@ %s %y %P\\0"]
       ])
 
-    read(port, "", {0, 0}, quiet_ms)
+    read(port, "", {0, 0, nil, []}, root, quiet_ms)
   end
 
-  defp read(port, rest, acc, quiet_ms) do
+  defp read(port, rest, acc, root, quiet_ms) do
     receive do
       {^port, {:data, data}} ->
         [rest | entries] = data |> then(&(rest <> &1)) |> String.split(<<0>>) |> Enum.reverse()
-        read(port, rest, Enum.reduce(entries, acc, &add/2), quiet_ms)
+        # Back in `find`'s order: the root comes first, and its device is the one compared.
+        acc = entries |> Enum.reverse() |> Enum.reduce(acc, &add(&1, &2, root))
+        read(port, rest, acc, root, quiet_ms)
 
       {^port, {:exit_status, 0}} when rest == "" ->
-        {count, sum} = acc
-        {:ok, "#{count}:#{Base.encode16(<<sum::256>>, case: :lower)}"}
+        {count, sum, _device, apart} = acc
+        {:ok, "#{count}:#{Base.encode16(<<sum::256>>, case: :lower)}", Enum.sort(apart)}
 
       {^port, {:exit_status, status}} ->
         {:unknown, {:find, status}}
@@ -92,9 +97,15 @@ defmodule CodingAgentFramework.HomeMove.Listing do
     end
   end
 
-  defp add(entry, {count, sum}) do
-    hash = :binary.decode_unsigned(:crypto.hash(:sha256, entry))
-    {count + 1, rem(sum + hash, @modulus)}
+  # The device is not in the sum, so a list keeps its text. `find` prints the root first, and its
+  # device is the one every other entry is compared with.
+  defp add(entry, {count, sum, device, apart}, root) do
+    [on, rest] = String.split(entry, " ", parts: 2)
+    hash = :binary.decode_unsigned(:crypto.hash(:sha256, rest))
+    device = device || on
+    [_inode, _ctime, _size, _type, path] = String.split(rest, " ", parts: 5)
+    apart = if on == device, do: apart, else: [Path.join(root, path) | apart]
+    {count + 1, rem(sum + hash, @modulus), device, apart}
   end
 
   @doc """
@@ -110,7 +121,7 @@ defmodule CodingAgentFramework.HomeMove.Listing do
   def before_clone(old, programs, filesystems) do
     with {:ok, type} <- filesystem(old, programs.stat) do
       if type in filesystems do
-        with {:ok, list} <- take(old, programs.find),
+        with {:ok, list, _apart} <- take(old, programs.find),
              :ok <- Files.sync_filesystems(programs.sync, [old]),
              do: {:ok, list}
       else

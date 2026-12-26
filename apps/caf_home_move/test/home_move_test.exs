@@ -851,7 +851,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
       File.chmod!(Enum.find(names, &File.regular?/1), 0o000)
     end
 
-    {:ok, list} = Listing.take(c.account, c.move.programs.find)
+    {:ok, list, []} = Listing.take(c.account, c.move.programs.find)
     entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
     Journal.record(Journal.path(c.new), Map.put(entry, :list, list))
     {:ok, _} = HomeMove.run(c.move, until: "verify")
@@ -877,6 +877,85 @@ defmodule CodingAgentFramework.HomeMoveTest do
     File.rm!(later)
     assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
     assert c.account in elem(List.keyfind(steps, "remove", 0), 1)
+  end
+
+  # A `find` that sees `apart` on another device, as GNU `find -xdev` sees a mount point or a
+  # btrfs subvolume: it lists the entry with a device of its own and does not enter it, and its
+  # delete leaves it whole. A test host cannot mount without root, so this stands in for the
+  # device read. `late: true`: the entry is on another device only from the delete on, as a
+  # mount made after the remove's look.
+  defp find_apart(apart, late \\ false) do
+    dir = test_dir()
+    find = Path.join(dir, "find")
+    mounted = Path.join(dir, "mounted")
+    if not late, do: File.write!(mounted, "")
+
+    File.write!(find, """
+    #!#{program!(:sh)}
+    root=$1
+    case "$*" in
+      *-delete*)
+        : > #{mounted}
+        exec #{program!(:find)} "$root" -xdev ! -path '#{apart}' ! -path '#{apart}/*' -delete;;
+    esac
+    fmt=$4
+    [ -e #{mounted} ] || exec #{program!(:find)} "$root" -xdev -printf "$fmt"
+    exec #{program!(:find)} "$root" -xdev -path '#{apart}' -printf "4294967295 ${fmt#* }" \\
+      -prune -o -printf "$fmt"
+    """)
+
+    File.chmod!(find, 0o755)
+    find
+  end
+
+  # A copied old place with `mnt/inner.txt` in it, journaled with a list or without one.
+  defp copied_with_mount(c, list?) do
+    inner = Path.join([c.account, "mnt", "inner.txt"])
+    File.mkdir_p!(Path.dirname(inner))
+    File.write!(inner, "on another device\n")
+    if list?, do: copied_with_list(c, false), else: copied(c)
+    Path.join(c.account, "mnt")
+  end
+
+  defp copied(c) do
+    {:ok, _} = HomeMove.run(c.move, until: "move 1")
+
+    {:ok, {:copied, _}, print} =
+      Files.copy(c.new_account, c.account, c.move.programs.cp, c.move.programs.sync)
+
+    entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
+    Journal.record(Journal.path(c.new), entry)
+    {:ok, _} = HomeMove.run(c.move, until: "verify")
+  end
+
+  for list? <- [true, false] do
+    test "F-910: an entry on another device refuses the remove by name (list: #{list?})", c do
+      mnt = copied_with_mount(c, unquote(list?))
+      move = %{c.move | programs: %{c.move.programs | find: find_apart(mnt)}}
+
+      assert HomeMove.run(move, remove_old: true) ==
+               {:refused, {"remove", {:not_copied, [mnt]}}}
+
+      # Nothing was deleted, and the remove is not marked done.
+      assert File.read!(Path.join(mnt, "inner.txt")) == "on another device\n"
+      assert File.ls!(c.account) == File.ls!(c.new_account)
+      {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
+      refute "remove" in done
+    end
+  end
+
+  test "F-910: the remove never enters an entry mounted after its look, and names it", c do
+    mnt = copied_with_mount(c, false)
+    move = %{c.move | programs: %{c.move.programs | find: find_apart(mnt, true)}}
+
+    assert HomeMove.run(move, remove_old: true) ==
+             {:refused, {"remove", {:not_copied, [mnt]}}}
+
+    # The rest of the old place is deleted; the mount's entry and the folders above it are not.
+    assert File.read!(Path.join(mnt, "inner.txt")) == "on another device\n"
+    assert File.ls!(c.account) == ["mnt"]
+    {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
+    refute "remove" in done
   end
 
   test "a run holds both homes' locks from its check to its end", c do

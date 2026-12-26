@@ -680,9 +680,8 @@ defmodule CodingAgentFramework.HomeMove do
   defp step(move, "remove") do
     with {:ok, %{entries: entries}} <- Journal.read(journal(move)),
          copies = copies(entries),
-         :ok <- unchanged(move, copies) do
-      copied = for %{"old" => old} <- copies, Files.exists?(old), do: rm_rf(old)
-
+         :ok <- unchanged(move, copies),
+         {:ok, copied} <- remove_copies(move, copies) do
       locks =
         for %{"kind" => "lock", "old" => lock} <- entries,
             match?({:ok, %File.Stat{type: :regular}}, File.lstat(lock)),
@@ -771,9 +770,10 @@ defmodule CodingAgentFramework.HomeMove do
   end
 
   # Each copy's old place is as it was copied, and its new place is there. A copy whose old
-  # place is gone was removed by a run that died during the remove. A copy with a list taken
-  # before its clone is compared by that list, which reads no file's bytes; any other by its
-  # digest.
+  # place is gone was removed by a run that died during the remove. An old place with an entry
+  # on another device is refused by name first: the copy skipped it, so it was never copied. A
+  # copy with a list taken before its clone is compared by that list, which reads no file's
+  # bytes; any other by its digest.
   defp unchanged(move, copies) do
     Enum.reduce_while(copies, :ok, fn %{"old" => old, "new" => new} = copy, :ok ->
       cond do
@@ -787,28 +787,47 @@ defmodule CodingAgentFramework.HomeMove do
           case as_copied(move, copy) do
             true -> {:cont, :ok}
             false -> {:halt, {:refused, {:changed_since_copy, old}}}
-            unknown -> {:halt, unknown}
+            refused_or_unknown -> {:halt, refused_or_unknown}
           end
       end
     end)
   end
 
-  # A list that differs never gets its ctimes back: the digest decides, so a tree the operator
-  # has dealt with is removed at the next run, and a write the list saw is refused by its bytes.
-  defp as_copied(move, %{"old" => old, "list" => list} = copy) when is_binary(list) do
+  # One `find` pass lists the old place and names its entries on another device, on the
+  # digest's way too. A list that differs never gets its ctimes back: the digest decides, so a
+  # tree the operator has dealt with is removed at the next run, and a write the list saw is
+  # refused by its bytes.
+  defp as_copied(move, %{"old" => old, "print" => print} = copy) do
+    listed = copy["list"]
+
     case Listing.take(old, move.programs.find) do
-      {:ok, ^list} -> true
-      {:ok, _other} -> as_copied(move, Map.delete(copy, "list"))
+      {:ok, _list, [_ | _] = apart} -> {:refused, {:not_copied, apart}}
+      {:ok, ^listed, []} -> true
+      {:ok, _list, []} -> Files.fingerprint(old, progress: move.meter) == print
       unknown -> unknown
     end
   end
 
-  defp as_copied(move, %{"old" => old, "print" => print}),
-    do: Files.fingerprint(old, progress: move.meter) == print
+  # Each copied old place, by `find -xdev`, which never enters another device: an entry mounted
+  # there after the look above is left and named, never deleted.
+  defp remove_copies(move, copies) do
+    Enum.reduce_while(copies, {:ok, []}, fn %{"old" => old}, {:ok, done} ->
+      if Files.exists?(old) do
+        case Files.remove(old, move.programs.find) do
+          :ok -> {:cont, {:ok, done ++ [old]}}
+          unknown -> {:halt, left_apart(move, old, unknown)}
+        end
+      else
+        {:cont, {:ok, done}}
+      end
+    end)
+  end
 
-  defp rm_rf(path) do
-    File.rm_rf!(path)
-    path
+  defp left_apart(move, old, unknown) do
+    case Listing.take(old, move.programs.find) do
+      {:ok, _list, [_ | _] = apart} -> {:refused, {:not_copied, apart}}
+      _other -> unknown
+    end
   end
 
   defp rm(path) do

@@ -98,6 +98,13 @@
 (* verify the journal holds and does not scan the trees again. The list    *)
 (* and its compare are CodingAgentFramework.HomeMove.Listing.              *)
 (*                                                                         *)
+(* Entries on another device (F-910): the copy skips an entry on another   *)
+(* device than its tree (a mount, a btrfs subvolume), and so do the digest *)
+(* and the list. Such an entry (`apart`) refuses the remove by name before *)
+(* anything is deleted, until the operator deals with it (Clear), and the  *)
+(* delete never enters another device (RemoveApart: it is deleted with the *)
+(* rest, though it was never copied).                                      *)
+(*                                                                         *)
 (* Encoded values (F-815): a stored value may hold a path inside an        *)
 (* encoding a text search cannot read (an Erlang term, its base64). Each   *)
 (* such column is declared, with how to decode it. A value that cannot be  *)
@@ -151,7 +158,8 @@ Breaks == {
     "CopyRenamedFirst", \* a copy is renamed into place before the sync of its bytes
     "CheckGitLate",     \* the check leaves the checkouts to the repair, after the copy
     "ListUnsynced",     \* the old place is listed and cloned with no sync between
-    "CtimeAnyFs"        \* the removal takes the ctime proof on a filesystem not in the allowed list
+    "CtimeAnyFs",       \* the removal takes the ctime proof on a filesystem not in the allowed list
+    "RemoveApart"       \* the remove deletes an old place with an entry the copy never copied
 }
 
 ASSUME Break \in Breaks
@@ -208,13 +216,16 @@ VARIABLES
     stealth,  \* t -> a program keeps a shared writable mapping of a file at t's old place, its
               \* page dirty: a write through it does not move ctime
     hidden,   \* t -> the write at t's old place went through such a mapping: its ctime did not move
-    proof     \* t -> what the removal proves t's old place unchanged by: "ctime" or "digest"
+    proof,    \* t -> what the removal proves t's old place unchanged by: "ctime" or "digest"
+    apart,    \* t -> t's old place holds an entry on another device (a mount, a btrfs
+              \* subvolume), which the copy does not copy
+    lostApart \* the remove deleted such an entry: it was never copied
 
 enc == <<opaque, listed, shifted, trusted, bare>>
 
 files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
 
-proofs == <<fstype, listing, stealth, hidden, proof>>
+proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart>>
 
 vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
           wakes, writes, enc, files, proofs>>
@@ -315,6 +326,9 @@ Init ==
     /\ hidden = [t \in Trees |-> FALSE]
     /\ proof = [t \in Trees |-> IF fstype[t] = "btrfs" \/ Break = "CtimeAnyFs"
                                 THEN "ctime" ELSE "digest"]
+    /\ apart \in [Trees -> BOOLEAN]
+    /\ \A t \in Trees : fs[t] = "same" => ~apart[t]
+    /\ lostApart = FALSE
 
 \* The operator runs `mix caf.move --apply`.
 Start ==
@@ -383,7 +397,8 @@ Move(t) ==
           /\ synced[t] \/ Break \in {"CopyUnsynced", "CopyRenamedFirst"}
           /\ loc' = [loc EXCEPT ![t] = "both"]
           /\ UNCHANGED <<synced, listing, stealth>>
-    /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun, fstype, hidden, proof>>
+    /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun, fstype, hidden, proof, apart,
+                   lostApart>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -533,22 +548,27 @@ Chown ==
 \* place of a tree copied across filesystems is deleted while it is as it was copied; a write
 \* made there since refuses the remove, and the run ends with the journal as it was
 \* (RemoveBlind: deleted with the rest). The ctime proof sees a write whose ctime moved, the
-\* digest any write. A rename left no old place, but a write may make one again.
+\* digest any write. A rename left no old place, but a write may make one again. An entry on
+\* another device, which the copy skipped, refuses the remove by name too (RemoveApart: it is
+\* deleted with the rest, never copied); the delete itself never enters another device.
 \* RemoveUnverified: at any step.
 Remove(t) ==
     /\ IF Break = "RemoveUnverified" THEN pc \notin {"idle", "check"}
                                      ELSE pc = "remove"
     /\ loc[t] \in {"partial", "both"} \/ extra[t]
-    /\ IF extra[t] /\ Break # "RemoveBlind" /\ (proof[t] = "digest" \/ ~hidden[t])
+    /\ IF \/ extra[t] /\ Break # "RemoveBlind" /\ (proof[t] = "digest" \/ ~hidden[t])
+          \/ apart[t] /\ Break # "RemoveApart"
        THEN /\ End
             /\ UNCHANGED files
-            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden>>
+            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart>>
        ELSE /\ loc' = [loc EXCEPT ![t] = CASE loc[t] = "both" -> "new"
                                            [] loc[t] = "partial" -> "lost"
                                            [] OTHER -> loc[t]]
             /\ extra' = [extra EXCEPT ![t] = FALSE]
             /\ hidden' = [hidden EXCEPT ![t] = FALSE]
             /\ lostWrite' = (lostWrite \/ extra[t])
+            /\ apart' = [apart EXCEPT ![t] = FALSE]
+            /\ lostApart' = (lostApart \/ apart[t])
             /\ UNCHANGED files
             /\ UNCHANGED <<enc, pc, held>>
     /\ UNCHANGED files
@@ -652,20 +672,22 @@ WriteOld(t) ==
     /\ hidden' = [hidden EXCEPT ![t] = stealth[t] /\ loc[t] = "both"]
     /\ writes' = writes + 1
     /\ UNCHANGED files
-    /\ UNCHANGED <<fstype, listing, stealth, proof>>
+    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes>>
 
-\* The operator deals with what the remove refused: moves it away, by hand. An entry that
-\* changed never gets its listed ctime back, so the next run proves this tree by its digest.
+\* The operator deals with what the remove refused, by hand: moves a write away, or unmounts an
+\* entry on another device or copies it to the new place. An entry that changed never gets its
+\* listed ctime back, so the next run proves this tree by its digest.
 Clear(t) ==
-    /\ extra[t]
+    /\ extra[t] \/ apart[t]
     /\ pc = "idle"
     /\ extra' = [extra EXCEPT ![t] = FALSE]
     /\ hidden' = [hidden EXCEPT ![t] = FALSE]
     /\ proof' = [proof EXCEPT ![t] = "digest"]
     /\ UNCHANGED files
-    /\ UNCHANGED <<fstype, listing, stealth>>
+    /\ apart' = [apart EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<fstype, listing, stealth, lostApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes, writes>>
 
@@ -758,6 +780,8 @@ TypeOK ==
     /\ stealth \in [Trees -> BOOLEAN]
     /\ hidden \in [Trees -> BOOLEAN]
     /\ proof \in [Trees -> {"ctime", "digest"}]
+    /\ apart \in [Trees -> BOOLEAN]
+    /\ lostApart \in BOOLEAN
 
 \* A copy across filesystems begins only after the old place was listed and then synced.
 CopiedAfterList ==
@@ -789,6 +813,9 @@ CopyOnlyAcross == \A t \in Trees : loc[t] \in {"partial", "both"} => fs[t] = "cr
 
 \* The remove never deletes what was written at an old place after the move.
 NoLostWrite == ~lostWrite
+
+\* The remove never deletes an entry the copy did not copy: one on another device.
+NoUncopiedRemoved == ~lostApart
 
 \* A verify that passed found every file given to caf, a hard-linked one included.
 VerifiedOwned == "verify" \in journal => owned = "yes"

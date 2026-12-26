@@ -9093,8 +9093,11 @@ deleted whole), `NoRepack` (the repair repacks nothing), `VerifyBlind` (the veri
 the chown ran, not each owner), `RenameBeforeSync` (a batch renamed before its sync),
 `StraysKept` (a run keeps an earlier run's temporaries), `CopyUnsynced` (a copy never synced),
 `CopyRenamedFirst` (a copy renamed before its sync), `CheckGitLate` (the checkouts left to
-the repair), `ListUnsynced` (the clone with no sync after the list) and `CtimeAnyFs` (the list
-trusted on any filesystem).
+the repair), `ListUnsynced` (the clone with no sync after the list), `CtimeAnyFs` (the list
+trusted on any filesystem) and `RemoveApart` (an entry on another device, which the copy
+skipped, deleted with the rest). The design never removes such an entry: the removal refuses
+the old place by its name first, and its delete (`find -xdev -delete`) never enters another
+device.
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

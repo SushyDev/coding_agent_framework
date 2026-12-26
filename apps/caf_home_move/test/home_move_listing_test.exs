@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.HomeMoveListingTest do
   end
 
   defp take(root) do
-    {:ok, list} = Listing.take(root, program!(:find))
+    {:ok, list, []} = Listing.take(root, program!(:find))
     list
   end
 
