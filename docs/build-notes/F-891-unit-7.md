@@ -78,6 +78,33 @@ names used on this side. The node runs them after `tree` and before the agent, o
 with the runner of `Sessions.Worktree`. A mark says that they are done. A run that was cut begins again. A
 failure refuses the start, with the command and the end of its output. The start's deadline counts their time.
 
+### 7g, first commit. The setup in the model
+
+`HostSeat.tla` has the setup now, as rules 10 to 12. `HostGit.tla` gets no step: a removal is asked only once the
+start is over, and no setup lives then.
+
+- A start in a tree with no mark runs the setup first, and its order stays open. After the setup the node looks
+  again for an end and at the commit, and only then starts the agent.
+- An end that is stored during the setup ends it. The start is `given_up`, and the end is settled after it. The
+  start's own task does both, so nobody else reads that agent's orders meanwhile.
+- A failed setup is refused once its processes are gone. If they can't be ended, the start is unknown and keeps
+  its seat, until the node tells `gone`.
+- A setup outlives a restart of the node. The node ends it first, then begins the start again. A deadline that is
+  over by then is a setup that fails. One that can't be ended leaves the start unknown, as above.
+
+Five breaks: an agent beside its setup, no second look for an end, `refused` while the setup lives, a second setup
+beside the first after a restart, and a cut setup that counts as done. The mark and the setup's end are one step: a
+node that is cut between them finds no mark, which is the cut setup again.
+
+**For the code, decided:**
+
+- The mark is a ref named by the start's id, beside `made` and `use`.
+- A process group is stored with the boot and its leader's start time. "Could not read" is not "gone".
+- Files that the setup leaves uncommitted, tracked ones too, refuse the start. The first 20 names and the count are
+  told. The look comes before the mark, so a repaired setup runs again.
+- The refusal has the end of the output, bounded. So a setup must print no secret. Its commands get no login and
+  none of the node's own secrets, and a test looks at what a command sees.
+
 ## 7b. A start on the node
 
 **The worktree.** The order carries `start_id`, the start's row in `HostGit.Starts`. Before the node starts
