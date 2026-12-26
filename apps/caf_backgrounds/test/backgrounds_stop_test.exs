@@ -682,7 +682,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
       """)
 
       File.chmod!(kill, 0o755)
-      part = part(ctx, programs: programs(host(), %{kill: kill}), stop_still: 300)
+      part = part(ctx, programs: programs(host(), %{kill: kill}), stop_still: scaled(2_000))
       look = fn _ -> raise "not all of it is stopped" end
       assert {:refused, {:works, {:not_stopped, [kid]}}} = cut(ctx, part, look)
       assert kid == List.last(c.held)
