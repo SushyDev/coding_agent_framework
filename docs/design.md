@@ -3941,8 +3941,10 @@ revision in `/etc/caf-host/revision`. Free cores come from the load, not the run
 queue read once swings too far within seconds to stand for a period. Pressure only vetoes: on
 Linux each `some avg60` of `/proc/pressure/cpu` and `memory` over its bound vetoes, on macOS a
 memory pressure level at or above its bound (critical by default) does, and a pressure that
-cannot be read vetoes too, never taken for none. A host whose revision is not the pool's
-expected one, or that has none, is vetoed `:revision`, as a host behind. `Hosts` writes the
+cannot be read vetoes too, never taken for none. The pool's `revision` is one, or a list of
+those the app takes, so hosts can be rebuilt one after the other (F-956). A host that runs none
+of them, or tells none, is vetoed `:revision`, as a host behind, and the veto names what is
+expected. `Hosts` writes the
 latest beat to the host's one row of `host_beats`, with `beat_at`, `late_at` (one interval and
 its bound later) and `expires_at` (`pool.expiry` later). A beat that cannot be read writes
 nothing, so the host goes late and then expires by time alone, as `Pool.tla`'s `age` does, and

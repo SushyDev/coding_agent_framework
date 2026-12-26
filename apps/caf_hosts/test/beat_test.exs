@@ -322,6 +322,14 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     assert [_once] = Enum.filter(said, &(&1 =~ "has not started"))
   end
 
+  test "a list of revisions has at least one, each a string that is not empty" do
+    for good <- [["r1"], ["r1", "r2"]],
+        do: assert({:ok, %{revision: ^good}} = Hosts.pool(%{revision: good}))
+
+    for bad <- [[], ["r1", ""], ["r1", nil], [:r1], [["r1"]], %{"r1" => true}, nil, ""],
+        do: assert(Hosts.pool(%{revision: bad}) == {:refused, {:pool, :revision}})
+  end
+
   test "a pool host without the pool's revision stops the part's start", c do
     entry = %{host: c.sshd.host, dir: "/caf", pool: true}
     opts = [hosts: %{"box" => entry}, dir: Path.join(c.dir, "hosts"), pool: %{}]

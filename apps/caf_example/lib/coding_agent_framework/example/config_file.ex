@@ -115,7 +115,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     (`Hosts`). A `pool` or `awake` that is not a boolean is `{key, :not_a_boolean}`, and a `postgres`
     that is not absolute `{key, :not_absolute}`.
   - `pool`: the pool hosts' beat (F-368), `Hosts.pool/1`'s keys: `revision`, the flake
-    revision every pool host should run (required once a host is a pool host), and the bounds
+    revision every pool host should run, or a list of those it may run while hosts are rebuilt
+    one after the other (required once a host is a pool host), and the bounds
     `interval`, `timeout`, `expiry` and `lost` (ms), `cpu` and `memory` (percent) and `level`
     (2 or 4), each with a default. Here `pi` takes the pool's runs:
 
@@ -123,7 +124,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
                          "postgres": "/etc/caf-host/postgres"}},
         "pool": {"revision": "0a1b2c3d", "interval": 15000}
 
-    A key out of type is `{"pool.<key>", why}`: `:not_a_string` for `revision`,
+    A key out of type is `{"pool.<key>", why}`: `:not_a_string` for `revision`
+    (a list that is empty or holds one that is no string, too),
     `:not_positive` for a bound in ms, `:not_a_number` for `cpu` or `memory`, `:not_an_integer`
     for `level`. `Config.new/1` checks the rest and refuses `{:bad, :pool, key}`: no
     `revision` with a pool host, a `level` other than 2 or 4, a negative `cpu` or `memory`, an
@@ -459,6 +461,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       end)
     end
   end
+
+  defp beat_value("revision", [_ | _] = all),
+    do: if(Enum.all?(all, &text?/1), do: :ok, else: :not_a_string)
 
   defp beat_value("revision", v), do: if(text?(v), do: :ok, else: :not_a_string)
 

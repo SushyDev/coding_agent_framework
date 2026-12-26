@@ -121,7 +121,8 @@ defmodule CodingAgentFramework.Config do
         {:refused, {:bad, :workstation_pool, :no_pool_host}}
 
   - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
-    pool host should run (required once a host has `pool: true`; a host behind it is vetoed),
+    pool host should run, or a list of those it may run while hosts are rebuilt one after the
+    other (required once a host has `pool: true`; a host that runs none of them is vetoed),
     and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory`, `level` and `lost`, each
     with a default. Refused `{:bad, :pool, key}` naming the first key out of shape;
 
