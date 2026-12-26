@@ -33,6 +33,19 @@
 (* its host answers (`Kill`). An end it reached first is its own row's     *)
 (* (`stale`), never the run's.                                             *)
 (*                                                                         *)
+(* A job may leave no end (F-920): its host restarted, say. Its host then  *)
+(* answers that nothing of it runs and that it wrote no exit (`ReadGone`). *)
+(* While a newer job is asked for, that is not the run's end: the row      *)
+(* reads `lost`, it is handed to no one, and the newer job goes on. The    *)
+(* send of the newer one makes it stale. With no newer job asked for, or   *)
+(* once the last request is dropped, it is the run's end (`GiveLost`).     *)
+(*                                                                         *)
+(* A job's wrapper may die alone, and leave its command running            *)
+(* (`Orphan`). Such a job is not gone: its row stays open, and a stop      *)
+(* reaches its command. Its timer died with the wrapper, so nothing on the *)
+(* host ends it at its timeout (F-921). Jobs does (`TimeOut`), and writes  *)
+(* that end, so its lease is not held for ever.                            *)
+(*                                                                         *)
 (* A run that waits says each time why (`Say`). When only its own lost     *)
 (* lease holds the unit it waits for, the line names that lease.           *)
 (*                                                                         *)
@@ -53,7 +66,9 @@
 (* its host. A placement is one step with its send. The canceled run, the  *)
 (* rerun and the run's bound are KeptCancel.tla's and RunFollow.tla's. A   *)
 (* job writes one line at most, and the fetch of its files goes with the   *)
-(* read of its last line: both need the host.                              *)
+(* read of its last line: both need the host. How a host proves that       *)
+(* nothing of a job runs is Holder.Process's. A command that left its      *)
+(* wrapper's process group is not seen by any read or stop.                *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_LostJob_<value>.cfg that TLC must fail.                     *)
@@ -80,7 +95,14 @@ Breaks == {
     "FromStart",      \* a job followed again has its log read from its first line
     "FreesTwice",     \* a lease's release does not read whether it was released
     "DropFreesOld",   \* the drop also releases the old job's lease
-    "SilentOwn"       \* the line does not say that the run's own lost lease holds the unit
+    "SilentOwn",      \* the line does not say that the run's own lost lease holds the unit
+    "LostEndsRun",    \* a job read gone is the run's end though a newer one is asked for
+    "LostToldEarly",  \* a lost job's end is handed on while a newer one is asked for
+    "LostStaysEnd",   \* the send of a newer job leaves the lost row to be the run's end
+    "LostForgotten",  \* a restart forgets that a lost row's end is still to be given
+    "DeadByWrapper",  \* a job is read gone by its wrapper alone, its command not looked for
+    "StopByWrapper",  \* a stop, the timeout's too, finds a job by its wrapper alone
+    "NoTimeOut"       \* nothing ends a job whose wrapper died alone at its timeout
 }
 
 ASSUME Break \in Breaks
@@ -94,24 +116,30 @@ HostStates == {"up", "quiet", "expired"}
 
 \* A job's row: none; asked (queued); granted (its lease written, nothing sent); open (sent,
 \* its end not read); dropped (refused or interrupted, nothing sent); ended (its end is the
-\* run's); stale (its end is its own row's); stopped (read stopped).
-Rows == {"none", "asked", "granted", "open", "dropped", "ended", "stale", "stopped"}
-SentRows == {"open", "ended", "stale", "stopped"}
+\* run's); stale (its end is its own row's); stopped (read stopped); lost (read gone with no end,
+\* a newer job asked for); gone (read gone with no end, which is the run's end).
+Rows == {"none", "asked", "granted", "open", "dropped", "ended", "stale", "stopped", "lost", "gone"}
+UnsentRows == {"asked", "granted"}
+SentRows == Rows \ (UnsentRows \cup {"none", "dropped"})
+
+\* A job on its host: none; its wrapper and command run; its command runs with no wrapper; it
+\* wrote its end; it was stopped; or nothing of it runs, and it wrote no end.
+Jobs == {"no", "running", "orphan", "ended", "killed", "gone"}
 
 \* The run: it follows job `cur`; waits for job `req`, its lost job `cur`; goes back to `cur`,
 \* the request dropped; the framework is down; the follow has it; or its caller was answered.
 Runs == {"follow", "waits", "back", "down", "adopted", "done"}
 
 \* What the caller was told: the job's code with its whole log and its files; its code alone,
-\* the host away; the end the follow read; no end known at the deadline; or that no host has
-\* any record of its job.
-Outs == {"none", "code", "unread", "late", "unknown", "lost"}
+\* the host away; the end the follow read; no end known at the deadline; that no host has any
+\* record of its job; or that its job is gone with no end.
+Outs == {"none", "code", "unread", "late", "unknown", "lost", "gone"}
 
 VARIABLES
     host,    \* h -> one of HostStates
     row,     \* j -> one of Rows
     on,      \* j -> the host of its grant ("a" before one)
-    job,     \* j -> on its host: "no", "running", "ended" or "killed"
+    job,     \* j -> one of Jobs
     lease,   \* j -> "no", "held" or "free"
     freed,   \* j -> how often its units were given back
     mark,    \* j -> its lease is marked lost
@@ -147,6 +175,12 @@ Last == Max({j \in Ids : row[j] \in SentRows})
 Granted == Max({j \in Ids : lease[j] # "no"})
 
 Held(j) == lease[j] = "held"
+
+\* Something of job j runs.
+Alive(j) == job[j] \in {"running", "orphan"}
+
+\* The run asked for a job newer than j, which is not sent.
+NewerAsked(j) == \E i \in Ids : i > j /\ row[i] \in UnsentRows
 
 \* The leases of the run that hold the unit it waits for.
 OwnUnit == {j \in Ids : unit /\ Held(j)}
@@ -218,6 +252,27 @@ End(j) ==
     /\ job' = [job EXCEPT ![j] = "ended"]
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
 
+\* A job's wrapper is killed alone, and its command runs on.
+Orphan(j) ==
+    /\ job[j] = "running"
+    /\ job' = [job EXCEPT ![j] = "orphan"]
+    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
+
+\* The timeout of a job whose wrapper died alone has passed. Its host answers, and Jobs ends its
+\* command there and writes that end. When the timeout comes is left open.
+TimeOut(j) ==
+    /\ Works /\ Break \notin {"NoTimeOut", "StopByWrapper"}
+    /\ row[j] = "open" /\ job[j] = "orphan" /\ host[on[j]] = "up"
+    /\ job' = [job EXCEPT ![j] = "ended"]
+    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
+
+\* Nothing of a job runs any longer, and it wrote no end: its host restarted, all of it was
+\* killed, or its command ended with no wrapper to write it.
+Vanish(j) ==
+    /\ Alive(j)
+    /\ job' = [job EXCEPT ![j] = "gone"]
+    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
+
 -----------------------------------------------------------------------------
 \* The Scheduler.
 
@@ -263,7 +318,7 @@ Release(j) ==
 ReleaseLost(j) ==
     /\ Works
     /\ Held(j) /\ mark[j]
-    /\ host[on[j]] = "expired" /\ job[j] # "running"
+    /\ host[on[j]] = "expired" /\ ~Alive(j)
     /\ Give(j)
     /\ UNCHANGED <<hvars, row, on, job, mark, spell, stop, wrote, rvars>>
 
@@ -278,13 +333,15 @@ Other ==
 \* Jobs: each step reads and writes the rows in its one process.
 
 \* The granted job is sent, in the step that reads that its row was not dropped and that the run
-\* holds no end. The same step asks the run's older jobs to stop.
+\* holds no end. The same step asks the run's older jobs to stop, and makes a lost one stale.
 Send(j) ==
     /\ Works
     /\ row[j] = "granted" \/ (Break = "SendBlind" /\ row[j] = "dropped" /\ Held(j))
     /\ host[on[j]] = "up"
     /\ ends = {} \/ Break = "SendAfterEnd"
-    /\ row' = [row EXCEPT ![j] = "open"]
+    /\ row' = [i \in Ids |-> IF i = j THEN "open"
+                              ELSE IF i < j /\ row[i] = "lost" /\ Break # "LostStaysEnd" THEN "stale"
+                              ELSE row[i]]
     /\ job' = [job EXCEPT ![j] = "running"]
     /\ stop' = IF Break = "OldRunsOn" THEN stop
                ELSE [i \in Ids |-> stop[i] \/ (i < j /\ row[i] = "open")]
@@ -297,10 +354,11 @@ Refuse(j) ==
     /\ row' = [row EXCEPT ![j] = "dropped"]
     /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote, rvars>>
 
-\* A job asked to stop is stopped once its host answers.
+\* A job asked to stop is stopped once its host answers, whether or not its wrapper runs.
 Kill(j) ==
     /\ Works
-    /\ stop[j] /\ job[j] = "running" /\ host[on[j]] = "up"
+    /\ stop[j] /\ host[on[j]] = "up"
+    /\ IF Break = "StopByWrapper" THEN job[j] = "running" ELSE Alive(j)
     /\ job' = [job EXCEPT ![j] = "killed"]
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
 
@@ -316,6 +374,32 @@ ReadEnd(j) ==
           /\ ends' = IF runs THEN ends \cup {j} ELSE ends
     /\ Give(j)
     /\ UNCHANGED <<hvars, on, job, mark, spell, stop, wrote,
+                   off, shown, run, cur, req, out, line, unit, other, downs>>
+
+\* Its host answers that nothing of an open job runs and that it wrote no end. Its lease is
+\* released. The row is stale when a newer job was sent, lost while one is asked for, and else
+\* the run's end.
+ReadGone(j) ==
+    /\ Works
+    /\ row[j] = "open" /\ host[on[j]] = "up"
+    /\ job[j] = "gone" \/ (Break = "DeadByWrapper" /\ job[j] = "orphan")
+    /\ LET waits == NewerAsked(j) /\ Break # "LostEndsRun"
+       IN /\ row' = [row EXCEPT ![j] = IF j # Last THEN "stale"
+                                       ELSE IF waits THEN "lost" ELSE "gone"]
+          /\ ends' = IF j = Last /\ ~waits THEN ends \cup {j} ELSE ends
+    /\ Give(j)
+    /\ UNCHANGED <<hvars, on, job, mark, spell, stop, wrote,
+                   off, shown, run, cur, req, out, line, unit, other, downs>>
+
+\* The newer job was dropped with nothing sent: the lost job's end is the run's, and is handed on.
+GiveLost(j) ==
+    /\ Works
+    /\ row[j] = "lost"
+    /\ ~NewerAsked(j) \/ Break = "LostToldEarly"
+    /\ Break = "LostForgotten" => downs = 0
+    /\ row' = [row EXCEPT ![j] = "gone"]
+    /\ ends' = ends \cup {j}
+    /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
                    off, shown, run, cur, req, out, line, unit, other, downs>>
 
 -----------------------------------------------------------------------------
@@ -362,12 +446,13 @@ Sent ==
     /\ run' = "follow" /\ cur' = req /\ line' = "none"
     /\ UNCHANGED <<hvars, jvars, off, shown, req, ends, out, unit, other, downs>>
 
-\* The lost job's host answers, or its end was read meanwhile, and the new job is not sent: the
-\* request is dropped, in Jobs' one step, and the run goes back.
+\* The lost job's host answers that it runs or holds its end, or its end was read meanwhile, and
+\* the new job is not sent: the request is dropped, in Jobs' one step, and the run goes back. It
+\* never goes back to a job that is gone.
 Back ==
     /\ run = "waits" /\ Break # "NeverBack"
     /\ row[req] \notin SentRows \/ Break = "DropBlind"
-    /\ row[cur] = "ended" \/ (row[cur] = "open" /\ host[on[cur]] = "up")
+    /\ row[cur] = "ended" \/ (row[cur] = "open" /\ host[on[cur]] = "up" /\ job[cur] # "gone")
     /\ row' = [row EXCEPT ![req] = IF @ \in SentRows THEN @ ELSE "dropped"]
     /\ run' = "back" /\ line' = "none"
     /\ off' = IF Break = "FromStart" THEN [off EXCEPT ![cur] = 0] ELSE off
@@ -393,6 +478,12 @@ Finish ==
     /\ row' = [row EXCEPT ![req] = IF @ \in {"asked", "granted"} THEN "dropped" ELSE @]
     /\ UNCHANGED <<hvars, on, job, lease, freed, mark, spell, stop, wrote,
                    off, shown, cur, req, ends, unit, other, downs>>
+
+\* The run's job is gone with no end, and no newer one is asked for.
+FinishGone ==
+    /\ run \in {"follow", "waits"} /\ row[cur] = "gone" /\ ~NewerAsked(cur)
+    /\ run' = "done" /\ out' = "gone" /\ line' = "none"
+    /\ UNCHANGED <<hvars, jvars, off, shown, cur, req, ends, unit, other, downs>>
 
 \* The caller's deadline comes while the run waits: its lost job may still run.
 Deadline ==
@@ -425,8 +516,8 @@ Adopt ==
 
 \* The follow gives the end its job's row holds.
 Late ==
-    /\ run = "adopted" /\ row[cur] = "ended"
-    /\ run' = "done" /\ out' = "late"
+    /\ run = "adopted" /\ row[cur] \in {"ended", "gone"}
+    /\ run' = "done" /\ out' = IF row[cur] = "ended" THEN "late" ELSE "gone"
     /\ UNCHANGED <<hvars, jvars, off, shown, cur, req, ends, line, unit, other, downs>>
 
 -----------------------------------------------------------------------------
@@ -435,17 +526,21 @@ Next ==
     \/ \E h \in Hosts : Quiet(h) \/ Expire(h) \/ Answer(h)
     \/ \E j \in Ids : Write(j) \/ End(j) \/ Lose(j) \/ Clear(j) \/ Release(j) \/ ReleaseLost(j)
     \/ \E j \in Ids, h \in Hosts : Grant(j, h)
-    \/ \E j \in Ids : Send(j) \/ Refuse(j) \/ Kill(j) \/ ReadEnd(j)
+    \/ \E j \in Ids : Orphan(j) \/ TimeOut(j) \/ Vanish(j)
+    \/ \E j \in Ids : Send(j) \/ Refuse(j) \/ Kill(j) \/ ReadEnd(j) \/ ReadGone(j) \/ GiveLost(j)
     \/ Other
-    \/ Show \/ AskAgain \/ AskOnceMore \/ Say \/ Sent \/ Back \/ Found \/ Finish \/ Deadline
+    \/ Show \/ AskAgain \/ AskOnceMore \/ Say \/ Sent \/ Back \/ Found \/ Finish
+    \/ FinishGone \/ Deadline
     \/ Down \/ Adopt \/ Late
 
-\* The run looks at its lost job, and at its new one, and Jobs stops a job asked to stop. No
-\* host, job, grant, deadline or restart is promised.
+\* The run looks at its lost job, and at its new one, and gives an end its row holds. Jobs stops a
+\* job asked to stop, ends one with no wrapper at its timeout, and gives a lost job's end. The
+\* follow comes after a restart. No host, job, grant, deadline or restart is promised.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Back \/ Sent)
-    /\ \A j \in Ids : WF_vars(Kill(j))
+    /\ WF_vars(Found) /\ WF_vars(FinishGone) /\ WF_vars(Adopt) /\ WF_vars(Late)
+    /\ \A j \in Ids : WF_vars(Kill(j)) /\ WF_vars(TimeOut(j)) /\ WF_vars(GiveLost(j))
 
 -----------------------------------------------------------------------------
 
@@ -453,7 +548,7 @@ TypeOK ==
     /\ host \in [Hosts -> HostStates]
     /\ row \in [Ids -> Rows]
     /\ on \in [Ids -> Hosts]
-    /\ job \in [Ids -> {"no", "running", "ended", "killed"}]
+    /\ job \in [Ids -> Jobs]
     /\ lease \in [Ids -> {"no", "held", "free"}]
     /\ freed \in [Ids -> 0..2]
     /\ mark \in [Ids -> BOOLEAN]
@@ -472,10 +567,25 @@ TypeOK ==
     /\ other \in BOOLEAN
     /\ downs \in 0..1
 
-\* A run whose lost job's host answers does not wait on: it follows that job, or its new one.
+\* A run whose lost job's host answers does not wait on: it follows that job, or its new one. It
+\* waits on when nothing of that job runs.
 LostIsFollowed ==
     (run = "waits" /\ row[cur] = "open" /\ host[on[cur]] = "up")
-        ~> (run # "waits" \/ host[on[cur]] # "up")
+        ~> (run # "waits" \/ host[on[cur]] # "up" \/ job[cur] = "gone")
+
+\* A job that is gone is no end of its run while the run's newer job is asked for: that one is
+\* sent as if the older had not been read, and no one is told an end.
+LostWaits == \A j \in Ids : row[j] = "gone" => ~NewerAsked(j)
+
+\* Nothing runs of a job read lost, so the job sent after it is no second run of the command.
+LostIsDead == \A j \in Ids : row[j] \in {"lost", "gone"} => ~Alive(j)
+
+\* A lost job is the run's end once no newer job is asked for, also after a restart.
+LostIsGiven ==
+    \A j \in Ids : (row[j] = "lost" /\ ~NewerAsked(j)) ~> (row[j] # "lost" \/ NewerAsked(j))
+
+\* A run whose end is that its job is gone is told so, by its stream or by the follow.
+GoneIsTold == \A j \in Ids : (row[j] = "gone") ~> (run = "done")
 
 \* The job a run follows is the last one sent.
 FollowsLast == run \in {"back", "follow", "adopted"} => cur = Last
@@ -489,18 +599,24 @@ StaleIsOld == \A j \in Ids : row[j] = "stale" => j # Last
 \* Once a newer job is sent, the older one stops as soon as its host answers.
 OldStops ==
     \A j \in Ids :
-        (Works /\ job[j] = "running" /\ j < Last /\ host[on[j]] = "up")
-            ~> (~Works \/ job[j] # "running" \/ host[on[j]] # "up")
+        (Works /\ Alive(j) /\ j < Last /\ host[on[j]] = "up")
+            ~> (~Works \/ ~Alive(j) \/ host[on[j]] # "up")
+
+\* A job whose wrapper died alone does not run for ever, and so gives its lease back.
+OrphanEnds ==
+    \A j \in Ids :
+        (Works /\ job[j] = "orphan" /\ host[on[j]] = "up")
+            ~> (~Works \/ job[j] # "orphan" \/ host[on[j]] # "up")
 
 \* The run's job is never stopped for a newer one that was not sent.
-LastIsKept == [][\A j \in Ids : job[j] = "running" /\ job'[j] = "killed" => j # Last]_vars
+LastIsKept == [][\A j \in Ids : Alive(j) /\ job'[j] = "killed" => j # Last]_vars
 
 \* A run asks the pool again only for an expiry of its host with no good beat after it.
 LostIsExpired ==
     [][run = "follow" /\ run' = "waits" => spell[cur]]_vars
 
 \* A caller is told that its job is lost only when none of the run runs.
-LostIsGone == out = "lost" => \A j \in Ids : job[j] # "running"
+LostIsGone == out = "lost" => \A j \in Ids : ~Alive(j)
 
 \* A streamed run whose job's host answers is given its code with its whole log.
 UpGivesCode == [][out' = "unread" /\ out = "none" => host[on[cur]] # "up"]_vars
@@ -513,7 +629,7 @@ LineOnce == \A j \in Ids : shown[j] <= wrote[j]
 FreedOnce == \A j \in Ids : freed[j] <= 1
 
 \* A job that may run holds its lease, and so its host's room and the unit.
-RunningHoldsRoom == \A j \in Ids : job[j] = "running" => Held(j)
+RunningHoldsRoom == \A j \in Ids : Alive(j) => Held(j)
 
 \* A line of a run that waits for its own lost lease alone says so, and no other line does.
 LineSaysOwn ==

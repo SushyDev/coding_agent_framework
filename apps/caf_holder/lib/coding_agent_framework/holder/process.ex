@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.Holder.Process do
   has a record: dtach itself reports no pid. A hold first removes the record an earlier hold of
   the name left, only while that socket is not live. A start time compares with its runs of
   spaces made one (`normal/1`), since `ps` pads a day of one digit and a shell's word splitting
-  does not keep that.
+  does not keep that. The record's second line names the host's boot (`group_sh/0`): the kernel's
+  boot id on Linux, the start time of pid 1 elsewhere.
 
   **A reading** (`read/3`) of several names runs in one shell on the host: each socket's state
   (`:live`, `:stale`, `:absent`), then its record and whether that pid still runs with that
@@ -18,6 +19,12 @@ defmodule CodingAgentFramework.Holder.Process do
   absent or stale; a read that failed is neither. `await_dead/3` waits for that on the host, in
   one shell, and `push/5` writes input to the program's terminal only while the record's process
   is the held one.
+
+  **Its group.** A program killed alone can leave processes of its group running, such as a
+  job's command that ignores the terminal's hang-up. A reading with `group: true` says so, and
+  its program is dead only once nothing of its group runs (F-921, `model/tla/LostJob.tla`'s
+  `Orphan`). It is for a caller whose program is its whole group, as a job is. A session's
+  children may outlive it, so `Sessions` reads the program alone.
 
   **An end** (`end_held/4`) sends TERM, waits until the program is dead, and sends KILL at its
   deadline. Each signal reaches only the process that still has the record's pid and start
@@ -50,28 +57,78 @@ defmodule CodingAgentFramework.Holder.Process do
         }
   @type held :: %{pid: pos_integer, start: String.t()}
   @type process :: :live | :replaced | :gone | :none | :unknown
+  @typedoc """
+  What runs of a gone program's group: `:unread` when it was not asked for, or not read since the
+  process or the socket already decides; `:unrecorded` when the record names no boot, as an older
+  hold's.
+  """
+  @type group :: :live | :gone | :unrecorded | :unread | :unknown
   @type reading :: %{
           name: String.t(),
           socket: Holder.state() | :unknown,
           record: held | nil,
-          process: process
+          process: process,
+          group: group
         }
+
+  # `caf_boot_id <ps>` prints what tells this boot of the host from another. Linux's `ps` adds a
+  # start to a boot time that a clock step moves, so its boot id is read there; macOS keeps the
+  # start of pid 1 as it was written.
+  @boot_sh ~S"""
+  caf_boot_id() {
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+      read -r caf_i < /proc/sys/kernel/random/boot_id && echo "$caf_i"
+    else
+      caf_i=$(LC_ALL=C TZ=UTC "$1" -o lstart= -p 1 2>/dev/null) && echo $caf_i
+    fi
+  }
+  """
+  # `caf_group <ps> <kill> <pid> <record>` is asked once `ps` no longer lists the pid. The kernel
+  # gives no new process a number that a group still has, so a group with that number and no
+  # leader is the record's own in the same boot. `kill -0` asks the kernel for the whole group at
+  # once, and `ps`, which reads one process after another, only which members are zombies. A
+  # group that `kill` finds and `ps` does not is a failed read, not an empty group.
+  @group_sh @boot_sh <>
+              ~S"""
+              caf_group() {
+                caf_r= caf_b= caf_k=
+                { read -r caf_r; read -r caf_b; } 2>/dev/null < "$4"
+                [ -n "$caf_r" ] || { echo failed; return; }
+                [ -n "$caf_b" ] || { echo old; return; }
+                caf_n=$(caf_boot_id "$1")
+                [ -n "$caf_n" ] || { echo failed; return; }
+                [ "$caf_n" = "$caf_b" ] || { echo gone; return; }
+                ! "$2" -0 -- "-$3" 2>/dev/null || caf_k=found
+                caf_m=$(LC_ALL=C "$1" -A -o pgid=,stat= 2>/dev/null) || { echo failed; return; }
+                caf_s=$(printf '%s\n' "$caf_m" | while read -r caf_g caf_z; do
+                  [ "$caf_g" = "$3" ] || continue
+                  case $caf_z in (Z*) echo zombie ;; (*) echo live; break ;; esac
+                done)
+                case $caf_s$caf_k in
+                  *live*) echo live ;;
+                  found) echo failed ;;
+                  *) echo gone ;;
+                esac
+              }
+              """
 
   # The wrapper: $1 the record's file, $2 ps, $3 the niceness the program runs at (or empty),
   # $4 nice; then the program. The start time is read with the wrapper's own pid, which exec
   # keeps (nice execs too); the assignments reach ps alone, not the program. `nice -n` adds to
   # the wrapper's own niceness, so it is given the difference (F-312); a wrapper already at or
   # past the value keeps its own, since raising a priority needs a privilege.
-  @wrapper ~S"""
-  f=$1 p=$2 n=$3 c=$4; shift 4
-  t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p $$) || exit 1
-  echo $$ $t > "$f"
-  [ -n "$n" ] || exec "$@"
-  o=$("$p" -o nice= -p $$) || exit 1
-  o=$((n - o))
-  [ "$o" -gt 0 ] || exec "$@"
-  exec "$c" -n "$o" "$@"
-  """
+  @wrapper @boot_sh <>
+             ~S"""
+             f=$1 p=$2 n=$3 c=$4; shift 4
+             t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p $$) || exit 1
+             b=$(caf_boot_id "$p")
+             { echo $$ $t; echo "$b"; } > "$f"
+             [ -n "$n" ] || exec "$@"
+             o=$("$p" -o nice= -p $$) || exit 1
+             o=$((n - o))
+             [ "$o" -gt 0 ] || exec "$@"
+             exec "$c" -n "$o" "$@"
+             """
   # $0 dtach; $1 the socket, $2 the record, $3 rm. An earlier hold's record goes only while its
   # socket does not answer.
   @clear ~S"""
@@ -79,53 +136,57 @@ defmodule CodingAgentFramework.Holder.Process do
   "$3" -f -- "$2" && echo cleared
   """
   # $0 dtach; $1 ps, $2 sleep, $3 the wait in seconds, $4 what a name waits for: `record` (its
-  # record, while its socket lives, as just after a hold), `dead`, or `none`; then pairs of a
-  # socket and its record. One line per pair: the socket's state, the record (or -), and what ps
-  # prints for its pid (gone, failed, or the start time). The socket is read first.
+  # record, while its socket lives, as just after a hold), `dead`, or `none`; $5 kill, $6 `group`
+  # to read a gone program's group; then pairs of a socket and its record. One line per pair: the
+  # socket's state, the record (or -), what ps prints for its pid (gone, failed, or the start
+  # time), and what `caf_group` prints (or -). The socket is read first.
   #
   # The wait is bounded by the clock, not by a count of reads (F-217): one sleep of the whole
   # wait runs beside the reads, and a name is read again, 0.1 s apart, only while that sleep
   # lives. A count of short sleeps overshoots, since each wakes late under load. Every name's
   # wait ends at that one deadline. The timer is this shell's own child, so its pid is no other
   # program's until this shell reaps it, and it is ended only while `kill -0` finds it.
-  @read ~S"""
-  p=$1 z=$2 w=$3 m=$4; shift 4
-  d=
-  [ "$m" = none ] || { "$z" "$w" </dev/null >/dev/null 2>&1 & d=$!; }
-  timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
-  look() {
-    if [ ! -e "$1" ]; then st=absent
-    elif out=$("$0" -p "$1" </dev/null 2>&1); then st=live
-    else case $out in *"Connection refused"*) st=stale ;; *) st=unknown ;; esac
-    fi
-    r=- t=-
-    if [ -s "$2" ] && read -r r < "$2"; then
-      q=${r%% *}
-      case $q in
-        ''|*[!0-9]*) t=failed ;;
-        *) if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then t=$(echo $t)
-           elif [ -z "$t" ]; then t=gone; else t=failed; fi ;;
-      esac
-    fi
-  }
-  waiting() {
-    case $m in
-      record) [ "$r" = - ] && [ "$st" = live ] ;;
-      dead)
-        case $st in absent|stale) ;; *) return 0 ;; esac
-        [ "$r" != - ] && [ "$t" != gone ] && { [ "$t" = failed ] || [ "$t" = "${r#* }" ]; } ;;
-      *) return 1 ;;
-    esac
-  }
-  while [ "$#" -ge 2 ]; do
-    s=$1 f=$2; shift 2
-    look "$s" "$f"
-    while waiting && timer; do "$z" 0.1; look "$s" "$f"; done
-    printf '%s\t%s\t%s\n' "$st" "$r" "$t"
-  done
-  ! timer || kill "$d" 2>/dev/null
-  exit 0
-  """
+  @read @group_sh <>
+          ~S"""
+          p=$1 z=$2 w=$3 m=$4 k=$5 n=$6; shift 6
+          d=
+          [ "$m" = none ] || { "$z" "$w" </dev/null >/dev/null 2>&1 & d=$!; }
+          timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
+          look() {
+            if [ ! -e "$1" ]; then st=absent
+            elif out=$("$0" -p "$1" </dev/null 2>&1); then st=live
+            else case $out in *"Connection refused"*) st=stale ;; *) st=unknown ;; esac
+            fi
+            r=- t=- x=-
+            if [ -s "$2" ] && read -r r < "$2"; then
+              q=${r%% *}
+              case $q in
+                ''|*[!0-9]*) t=failed ;;
+                *) if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then t=$(echo $t)
+                   elif [ -z "$t" ]; then t=gone; else t=failed; fi ;;
+              esac
+            fi
+            case $n$t$st in groupgoneabsent|groupgonestale) x=$(caf_group "$p" "$k" "$q" "$2") ;; esac
+          }
+          waiting() {
+            case $m in
+              record) [ "$r" = - ] && [ "$st" = live ] ;;
+              dead)
+                case $st in absent|stale) ;; *) return 0 ;; esac
+                case $x in live|failed) return 0 ;; esac
+                [ "$r" != - ] && [ "$t" != gone ] && { [ "$t" = failed ] || [ "$t" = "${r#* }" ]; } ;;
+              *) return 1 ;;
+            esac
+          }
+          while [ "$#" -ge 2 ]; do
+            s=$1 f=$2; shift 2
+            look "$s" "$f"
+            while waiting && timer; do "$z" 0.1; look "$s" "$f"; done
+            printf '%s\t%s\t%s\t%s\n' "$st" "$r" "$t" "$x"
+          done
+          ! timer || kill "$d" 2>/dev/null
+          exit 0
+          """
   # $1 ps, $2 the pid, $3 its start time, $4 dtach, $5 the socket, $6 the input. The same check
   # as a signal's, in the process that pushes, so input never reaches a program put in its place.
   @push ~S"""
@@ -458,7 +519,8 @@ defmodule CodingAgentFramework.Holder.Process do
   after a hold, when the wrapper may not have run yet. The wait is one deadline for all the
   names, by the host's clock: a name is read again 0.1 s apart until it is met or the wait has
   passed, so the answer comes within one read of the wait. Option `:timeout` (ms) bounds the
-  shell, by default the holder's plus the wait.
+  shell, by default the holder's plus the wait. Option `group: true` also reads whether anything
+  of a gone program's group runs, which costs one more `ps` for such a program.
   """
   @spec read(t, [String.t()], keyword) :: {:ok, %{String.t() => reading}} | {:unknown, term}
   def read(%__MODULE__{} = p, names, opts \\ []) do
@@ -469,12 +531,15 @@ defmodule CodingAgentFramework.Holder.Process do
   @doc """
   Waits on the host, in one shell, until `name`'s program reads dead or `wait` ms pass by the
   host's clock (as `read/3`'s wait), and answers the last reading: `{:ok, reading}`, dead or not
-  (`dead?/1` says which), or `{:unknown, reason}`. A job's end is waited for this way, so a host reached over ssh is asked once, not
-  every few hundred ms.
+  (`dead?/1` says which), or `{:unknown, reason}`. A job's end is waited for this way, so a host
+  reached over ssh is asked once, not every few hundred ms. Option `group: true` as `read/3`'s:
+  the wait is then for the program's whole group.
   """
-  @spec await_dead(t, String.t(), non_neg_integer) :: {:ok, reading} | {:unknown, term}
-  def await_dead(%__MODULE__{} = p, name, wait) do
-    with {:ok, %{^name => reading}} <- run_read(p, [name], "dead", wait, []), do: {:ok, reading}
+  @spec await_dead(t, String.t(), non_neg_integer, keyword) ::
+          {:ok, reading} | {:unknown, term}
+  def await_dead(%__MODULE__{} = p, name, wait, opts \\ []) do
+    with {:ok, %{^name => reading}} <- run_read(p, [name], "dead", wait, opts),
+         do: {:ok, reading}
   end
 
   defp run_read(%{holder: h} = p, names, mode, wait, opts) do
@@ -482,7 +547,8 @@ defmodule CodingAgentFramework.Holder.Process do
     pairs = Enum.flat_map(names, &[Path.join(h.dir, &1 <> ".sock"), record_path(p, &1)])
     mode = if wait > 0, do: mode, else: "none"
     secs = :erlang.float_to_binary(max(wait, 0) / 1000, decimals: 3)
-    args = ["-c", @read, h.dtach, p.ps, p.sleep, secs, mode | pairs]
+    group = if Keyword.get(opts, :group, false), do: "group", else: ""
+    args = ["-c", @read, h.dtach, p.ps, p.sleep, secs, mode, p.kill, group | pairs]
 
     case Shell.run(h.host, h.sh, args, timeout: timeout) do
       {:ok, %{status: 0, output: out}} -> readings(names, String.split(out, "\n", trim: true))
@@ -512,23 +578,31 @@ defmodule CodingAgentFramework.Holder.Process do
     {:ok,
      names
      |> Enum.zip(lines)
-     |> Map.new(fn {name, line} -> {name, reading(name, String.split(line, "\t", parts: 3))} end)}
+     |> Map.new(fn {name, line} -> {name, reading(name, String.split(line, "\t", parts: 4))} end)}
   end
 
   defp readings(_names, lines), do: {:unknown, {:read, lines}}
 
-  defp reading(name, [socket, recorded, ps]) do
+  defp reading(name, [socket, recorded, ps, group]) do
     record = parse(recorded)
 
     %{
       name: name,
       socket: socket_state(socket),
       record: record,
-      process: process(record, recorded, ps)
+      process: process(record, recorded, ps),
+      group: group(group)
     }
   end
 
-  defp reading(name, _), do: %{name: name, socket: :unknown, record: nil, process: :unknown}
+  defp reading(name, _),
+    do: %{name: name, socket: :unknown, record: nil, process: :unknown, group: :unknown}
+
+  defp group("-"), do: :unread
+  defp group("live"), do: :live
+  defp group("gone"), do: :gone
+  defp group("old"), do: :unrecorded
+  defp group(_), do: :unknown
 
   defp socket_state("live"), do: :live
   defp socket_state("stale"), do: :stale
@@ -555,11 +629,30 @@ defmodule CodingAgentFramework.Holder.Process do
 
   @doc """
   Whether a reading says the program is dead: its process not live (gone, replaced, or no
-  record) and its socket absent or stale. A part of the reading that failed is not dead.
+  record) and its socket absent or stale. A part of the reading that failed is not dead. When the
+  reading was made with `group: true`, nothing of the program's group runs either. A pid that
+  another process has now says that by itself: the kernel gives no pid that a group still has. A
+  record that names no boot (`:unrecorded`) is read by its process and socket alone.
+
+      iex> gone = %{socket: :absent, process: :gone}
+      iex> dead? = &CodingAgentFramework.Holder.Process.dead?(Map.put(gone, :group, &1))
+      iex> {dead?.(:gone), dead?.(:unrecorded), dead?.(:live), dead?.(:unknown)}
+      {true, true, false, false}
   """
   @spec dead?(map) :: boolean
-  def dead?(%{socket: socket, process: process}),
-    do: socket in [:absent, :stale] and process in [:gone, :replaced, :none]
+  def dead?(%{socket: socket, process: process} = reading) do
+    socket in [:absent, :stale] and process in [:gone, :replaced, :none] and
+      Map.get(reading, :group, :unread) not in [:live, :unknown]
+  end
+
+  @doc """
+  Two sh functions for a script that reads a gone program's group: `caf_boot_id <ps>` prints
+  what names the host's boot, and `caf_group <ps> <kill> <pid> <record's file>` prints `live`,
+  `gone`, `old` (the record names no boot) or `failed`. Ask `caf_group` only for a pid that `ps`
+  does not list: one that another process has says that the group is gone.
+  """
+  @spec group_sh() :: String.t()
+  def group_sh, do: @group_sh
 
   @doc """
   Sends `signal` (`"TERM"` or `"KILL"`) to the process with `record`'s pid and start time, or,

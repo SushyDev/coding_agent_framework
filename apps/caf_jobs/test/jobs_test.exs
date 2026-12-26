@@ -36,6 +36,7 @@ defmodule CodingAgentFramework.JobsTest do
       write) shift; while [ $# -gt 1 ]; do
           case $1 in */*) #{program!(:mkdir)} -p "${1%/*}" ;; esac; echo "$2" > "$1"; shift 2; done; exit 0 ;;
       writewait) echo "$3" > "$2"; set -- wait ;;
+      deaf) trap '' HUP TERM; set -- wait ;;
       chatty) i=0; while [ $i -lt 5000 ]; do echo "line $i of a long log, padded to forty"; i=$((i+1)); done; exit 0 ;;
       big) echo 1 > big.bin; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21; do
           #{program!(:cat)} big.bin big.bin > big.new; #{program!(:mv)} big.new big.bin; done; exit 0 ;;
@@ -847,6 +848,73 @@ defmodule CodingAgentFramework.JobsTest do
     assert %{state: "exited", lease: id} = row(c, "jl")
     assert id == lease.id
     assert {:ok, %{released_by: "monitor"}} = released(c, "jl")
+  end
+
+  # F-921, LostJob.tla's `Orphan`: the wrapper of a job is killed alone, and its command ignores
+  # the terminal's hang-up. Answers once the wrapper's socket is gone, with the command's pid.
+  defp orphaned(c, id) do
+    {:ok, [pid]} = pid(c, 1)
+    base = Path.join(c.dir, "ws/jobs/#{id}")
+    [wrapper | _] = (base <> ".pid") |> File.read!() |> String.split()
+    kill(wrapper, "-KILL")
+    {:ok, _} = await(fn -> if not File.exists?(base <> ".sock"), do: {:ok, :gone} end)
+    pid
+  end
+
+  test "RunningHoldsRoom: a job whose wrapper died alone holds its lease while its command runs",
+       c do
+    c = leased(c, %{"slot" => 1})
+    job = Task.async(fn -> run(c, "jo", "test", ["deaf"], heavy()) end)
+    pid = orphaned(c, "jo")
+
+    assert {:ok, %{state: "running"}} = Jobs.settle(c.jobs, "jo")
+    assert lease_of(c, "jo").released_at == nil
+    assert alive?(pid)
+
+    File.write!(Path.join(c.dir, "fifo"), "0\n")
+    assert {:unknown, :no_exit} = Task.await(job, 15_000)
+    assert %{state: "lost"} = row(c, "jo")
+    assert {:ok, _} = released(c, "jo")
+  end
+
+  test "OldStops: a cancel ends the command of a job whose wrapper died alone", c do
+    c = leased(c, %{"slot" => 1})
+    job = Task.async(fn -> run(c, "jk", "test", ["deaf"], heavy()) end)
+    pid = orphaned(c, "jk")
+
+    # The command ignores TERM too, so the KILL after it is what ends it.
+    assert {:ok, :asked} = Jobs.cancel(c.jobs, "jk")
+    assert {:unknown, _canceled} = Task.await(job, 15_000)
+    assert {:ok, :gone} = gone(pid)
+    assert %{state: "canceled"} = row(c, "jk")
+    assert {:ok, _} = released(c, "jk")
+  end
+
+  test "OrphanEnds: a job whose wrapper died alone is ended at its timeout, not before", c do
+    c = leased(c, %{"slot" => 1})
+    job = Task.async(fn -> run(c, "jt", "test", ["deaf"], heavy()) end)
+    pid = orphaned(c, "jt")
+    # The call ends, as with a restart, so the row is owed and the settle reads it.
+    Task.shutdown(job, :brutal_kill)
+    {:ok, _} = await(fn -> if row(c, "jt").late == "owed", do: {:ok, :owed} end)
+
+    settle = fn ->
+      Jobs.cue(c.jobs, %{topic: :host})
+      idle = &match?({:ok, %{work: nil, queued: []}}, &1)
+      await(fn -> if idle.(Jobs.host_work(c.jobs)), do: {:ok, :done} end)
+    end
+
+    assert {:ok, :done} = settle.()
+    assert %{state: "running", cancel: nil} = row(c, "jt")
+    assert alive?(pid)
+
+    # Its deadline has passed, by more than the grace.
+    {:ok, db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
+    :ok = Jobs.Table.put(db, %{Jobs.Table.get(db, "jt") | deadline: 0})
+    assert {:ok, %{job: "jt", end: {:unknown, :timeout}}} = late(c.jobs)
+    assert {:ok, :gone} = gone(pid)
+    assert %{state: "timedout", cancel: nil} = row(c, "jt")
+    assert {:ok, _} = released(c, "jt")
   end
 
   test "RefusedIsNotFailed: a refused lease is a row that says why and when, and nothing runs",

@@ -748,7 +748,8 @@ framework's hooks deciding:
     write fails and it ends the run's process, then cancels the job (`Jobs.cancel/2`, F-308).
     A job not started never starts; one started is ended on its host: `Jobs` takes its exit
     file's turn as the timeout's timer does, writes `canceled` and kills its group, the
-    wrapper's pid and start time checked in the same shell. Its row reads `canceled` once the
+    wrapper's pid and start time checked in the same shell (or, for a wrapper that died alone,
+    the group it left; F-921). Its row reads `canceled` once the
     job reads dead, and only then is its slot freed (`NoRunUnleased`). The run's call and
     `Jobs` may both read the end, the call's write still on its way when its process ended; a
     row that holds an end keeps it, so the end is the row's once (`EndOnce`). A restart of the
@@ -2338,7 +2339,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Tmux` | sessions, panes, tags, keys and viewers on one server, and the one-command check of every write to a pane; a contract with a CLI (its fake is a test aid) | — |
 | `TmuxSampler` | samples each server's panes and each host's held sockets, reports a held agent with no viewer, and cues when a held socket goes away; a `Reader` | `tmux_samples` |
 | `Holder` | dtach: hold a process in a clean environment, open a viewer, list sockets and whether each lives | — |
-| `Holder.Process` | a held program's record: pid, start time (always as `LC_ALL=C TZ=UTC ps -o lstart=` prints it, its runs of spaces made one) and socket, read in one batch; "dead" as the pid gone and the socket absent or stale; an end by TERM, then KILL, only by the record's pid and start time. Every part that holds a program keeps this record on its own row | no table |
+| `Holder.Process` | a held program's record: pid, start time (always as `LC_ALL=C TZ=UTC ps -o lstart=` prints it, its runs of spaces made one) and socket, read in one batch; "dead" as the pid gone and the socket absent or stale, and, for a reader that asks for the program's group as `Jobs` does, nothing of that group running (F-921); an end by TERM, then KILL, only by the record's pid and start time. Every part that holds a program keeps this record on its own row | no table |
 | `ClaudeCLI` | the command line and environment of a session, per role and account, and the paths of a headless session's stream directory | — |
 | `Registry` | one per host, over every account the framework holds: reads Claude Code's `<config>/sessions/*.json`, and so each held agent's pid and its session file's `status`, each file live by its pid and its `procStart`, written as `ps -o lstart=` in UTC (macOS) or as a bare integer, the start in clock ticks (Linux, F-246); a start in ticks is turned into the `ps` form as it is read, the `ps` text taken between two reads of `/proc/<pid>/stat` that both hold those ticks, else the file is `replaced` and its row has no start (F-252), so every row's start is in the one form every check and signal compares; that form is kept between reads under the host's boot time, so a read in which nothing moved starts one shell and no `ps` on Linux, while each read still compares every pid's stat file with its ticks exactly; a pair with no form, or a clock step, costs one more shell and one `ps` for all pairs (F-898, `model/tla/RegistryStart.tla`); on macOS each read is one shell and one `ps`; a `Reader` | `registry_sessions` |
 | `Transcripts` | one per host, over every account: a session's transcript tail, its chats, its subagents and its tool calls (a sidechain's under its agent id, F-235; on 2.1.322 read from each subagent's own file in `<session id>/subagents/`, found by listing it on each read; a file never read whose meta says the subagent finished is not read, and a running one's first read takes at most its last 1 MB, F-237; a subagent ends at the first end its reads find, its call's result, its end notice, a `TaskStop` or its meta's `finished`, and a later one never moves that end or its `ended_at`, F-594; a main transcript with no stored fold is read the first time from its last 1 MB too, its fold `partial`, F-244), and whether a transcript holds a delivery's line; a `Reader`. Each session's offset is also in a table of the instance's own (ETS, no name, ending with its process), which `Transcripts.offset/4` reads in the caller's process, so it never waits behind the reader's file reads (F-405). A read first sizes every file it names, one wc run per 200 sessions, and reads only a session whose sizes differ from what its fold read to; one that cannot be sized is in `failed` as `unsized`, and so is each session of a run whose wc did not start or did not end, with its status (F-898), so an ended session is never read again (F-743, `model/tla/TranscriptPass.tla`). Each call carries its caller's deadline, and one the reader takes past it answers `{:unknown, :late}` unread (F-758). `reached/4` answers a session's offset and the rewrites its fold found, with no file read: a caller keeps a read of the transcript while both stand (F-758, `model/tla/TurnKept.tla`) | `transcripts_sessions` |
@@ -3300,6 +3301,13 @@ any reply does (new-4).
     new-4). While the lost job's lease holds a unit the new request waits for, each wait line
     ends with `; the run's own lost job <job> on <host> holds <unit>`. After a restart
     `Runs.Follow` reads the last job sent, whatever request its row names.
+    **A job whose wrapper died alone** (F-921, `LostJob.tla`'s `Orphan`). A command that ignores
+    the terminal's hang-up runs on when only its wrapper is killed. Such a job reads `running`
+    and holds its lease while any process of its group runs. The group is the job's own while it
+    has no leader and the host has not booted since the job was held; the record names that boot.
+    A cancel ends the group with TERM, then KILL. Its timer died with the wrapper, so past the
+    row's deadline and 5 s the settle ends the group the same way, and the row reads `timedout`.
+    A record with no boot, written before F-921, is read by its process and socket alone.
   - **The workstation as a pool member** (F-619, `Pool.tla`'s shape "ws", `GrantWs`,
     `WsRoomHolds`, `LandingNotPassed`). The config's workstation entry may say `pool: true`, with
     `has:` labels (`Config`'s `workstation_pool`), beside at least one pool host. The grant then
@@ -8527,8 +8535,10 @@ each remove one rule. `LostJob.tla` (F-913) models a pool run whose host was los
 its older job, its new request, the lost mark, the one unit both may need, and one restart.
 `FollowsLast` (the run follows the last job sent), `OneEnd`, `StaleIsOld` (an end is stale only
 once a newer job was sent), `LastIsKept` (no job is stopped for one not sent), `FreedOnce` and
-`RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. Its fifteen
-Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
+`RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. A job may
+also leave no end, or lose its wrapper alone (F-920, F-921): `LostIsDead` (nothing runs of a job
+read lost), `LostWaits`, `LostIsGiven`, `GoneIsTold` and `OrphanEnds` (a job with no wrapper ends
+at its timeout). Its twenty-two Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
 the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
 ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
 copy's name, the typed name, or the pid with no start time.
