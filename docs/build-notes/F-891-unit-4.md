@@ -10,10 +10,14 @@ environment or login is in an order. The node takes those from its own config.
 
 | Kind | Body | Done when | Refused: it surely did not happen | Unknown |
 |---|---|---|---|---|
-| `start` | the commit, account, project, branch, model, effort, parent, meta, `first: {uuid, text}`, and `resume`, a session's id, or none | the agent's row runs and its first line was replayed | what `Sessions.start` or `resume` refuses; `no_conversation` (new-17) | its deadline passed, or power was lost after it began |
+| `start` | the commit, account, project, branch, model, effort, parent, meta, `first: {uuid, text}`, `resume`, a session's id, or none, `permission_mode`, `viewer`, the terminal's columns and rows, and `variables` | the agent's row runs and its first line was replayed | what `Sessions.start` or `resume` refuses; `no_conversation` (new-17) | its deadline passed, or power was lost after it began |
 | `message` | uuid, text | its uuid was replayed, or is in the transcript | no process, or its line was never claimed | it was claimed, the process is gone, and neither the log nor the transcript has it; or power was lost |
 | `end` | `how`: `after_messages` or `now` | the process is gone and its socket is dead | the agent has no row | the stop's deadline passed with the process alive |
 
+- The permission mode, the viewer's size and the launch variables are what the instance decided for that
+  agent. The node keeps no copy of the instance's config. `Sessions.Orders` has the short list of the
+  variables' names, and refuses any other. Today it is the test databases' prefix alone. So no secret and
+  no path gets into an order that way.
 - The kind of the fact that settles an order is one of `done`, `refused` and `unknown`. The reason is in
   its body.
 - The first message has no order of its own. It shares the outcome of its start.
