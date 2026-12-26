@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   @gb 1_000_000_000
 
-  setup do
+  setup tags do
     dir = test_dir()
     secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
@@ -142,9 +142,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     plug = [
       scheduler: fn -> scheduler end,
-      # The tree's units: a heavy run's slot, and none for a pool run (F-623).
+      # The tree's units: a heavy run's slot, and none for a pool run (F-623) but a test's own.
       units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
-      pool_units: fn :heavy, _agent, _place -> {:ok, %{}} end,
+      pool_units: fn :heavy, _agent, _place -> {:ok, Map.get(tags, :pool_units, %{})} end,
+      say: Map.get(tags, :say, 60_000),
       secret: secret,
       host: "ws",
       policy: runs,
@@ -405,6 +406,160 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     signal(c, "a", "CONT")
     assert {:ok, %{state: "canceled", stale: ^newer}} = await_row(c, "run-toolu_l1-1", & &1.stale)
     assert {:ok, %{id: "run-toolu_l1-2"}} = Jobs.result(c.jobs, "run-toolu_l1")
+  end
+
+  # F-913, `LostJob.tla`: a run on host a, which goes quiet and expires, so the run asks again as
+  # its job 2. `finish` ends its command on a, once the test wrote `go`.
+  defp lose_on_a(c, id, finish, env \\ "") do
+    beat(c, "a", free_cores: 8)
+    on_exit(fn -> signal(c, "a", "CONT") end)
+    command = waits_on_a(c, "suite; echo first") <> "; " <> finish
+    t = Task.async(fn -> wrapped(c, id, command, env) end)
+    job = "run-#{id}-1"
+
+    assert {:ok, %{host: "a"}} = await_row(c, job, &(&1.state == "running"))
+    log = fn -> Jobs.log(c.jobs, job, 0) end
+    assert {:ok, _} = TestHost.await(log, &(&1.text == "first\n"), scaled(20_000))
+    signal(c, "a", "STOP")
+    {t, job}
+  end
+
+  defp times(out, text), do: length(String.split(out, text)) - 1
+
+  @tag pool_units: %{"slot" => 1}, say: 200
+  test "Back: a run whose lost job holds the unit its request waits for says so, and follows that job again",
+       c do
+    # The wrapper writes to a file, so the test sees the line as soon as it is said.
+    said = Path.join(c.dir, "said")
+    {t, job} = lose_on_a(c, "toolu_g1", "exit 3", "exec >'#{said}' 2>&1;")
+    expire_all_but(c, "b")
+
+    # Host b is free, but the one slot is the lost job's own.
+    assert {:ok, _} = await_row(c, "run-toolu_g1-2", &(&1.state == "asked"))
+    assert {:ok, _} = queued(c, ["job:run-toolu_g1-2"])
+
+    waits =
+      ~r/caf-run: run-toolu_g1-2 waited \d+ s: the queue read its request at position 1; the run's own lost job #{job} on a holds slot\n/
+
+    assert {:ok, _} = TestHost.await(fn -> File.read(said) end, &(&1 =~ waits), scaled(20_000))
+
+    # The host answers its reads and still sends no beat: its lease keeps the lost mark.
+    signal(c, "a", "CONT")
+    assert {:ok, _} = await_row(c, "run-toolu_g1-2", &(&1.reason == "withdrawn"))
+    assert {:ok, %{state: "running"}} = await_row(c, job, &(&1.late == nil))
+    assert %{lost_at: at, released_at: nil} = lease(c, "job:" <> job)
+    assert is_integer(at)
+    File.write!(Path.join(c.dir, "go"), "")
+
+    assert {:ok, %{status: 3}} = Task.await(t, 60_000)
+    out = File.read!(said)
+    assert times(out, "caf-run: #{job} lost on a; asking the pool again\n") == 1
+    assert times(out, "caf-run: following #{job} on a again\n") == 1
+
+    # Its log goes on from where it stopped, and nothing ran on b.
+    assert {times(out, "first\n"), times(out, "on #{c.dir}/a/")} == {1, 1}
+    refute out =~ "started on b"
+    assert {:refused, {:no_job, _}} = Jobs.row(c.jobs, "run-toolu_g1-3")
+    assert {:ok, %{id: ^job, code: 3, stale: nil}} = Jobs.result(c.jobs, "run-toolu_g1")
+  end
+
+  test "EndUnread: a lost job that ended while nobody listened gives its whole log and its exit",
+       c do
+    no_beat(c, "b")
+    {t, job} = lose_on_a(c, "toolu_g2", "echo x > '#{c.dir}/ended'; exit 3")
+    expire_all_but(c, "b")
+    no_beat(c, "b")
+    assert {:ok, _} = await_row(c, "run-toolu_g2-2", &(&1.state == "asked"))
+
+    File.write!(Path.join(c.dir, "go"), "")
+    ended = fn -> {:ok, File.exists?(Path.join(c.dir, "ended"))} end
+    assert {:ok, true} = TestHost.await(ended, & &1, scaled(20_000))
+    signal(c, "a", "CONT")
+
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert out =~ "caf-run: following #{job} on a again\n"
+    assert {times(out, "first\n"), times(out, "on #{c.dir}/a/")} == {1, 1}
+    refute out =~ "unread"
+    assert %{state: "refused"} = row(c, "run-toolu_g2-2")
+  end
+
+  test "a run whose read of its lost job is killed reads it again, and follows that job", c do
+    no_beat(c, "b")
+    {t, job} = lose_on_a(c, "toolu_g5", "exit 3")
+    expire_all_but(c, "b")
+    no_beat(c, "b")
+    assert {:ok, _} = await_row(c, "run-toolu_g5-2", &(&1.state == "asked"))
+
+    # Host a answers nothing, so a read of it is under way for its whole bound.
+    assert {:ok, reader} = TestHost.await(&lost_reader/0, &is_pid/1, scaled(20_000))
+    ref = Process.monitor(reader)
+    Process.exit(reader, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, :killed}, scaled(5_000)
+
+    signal(c, "a", "CONT")
+    assert {:ok, _} = await_row(c, "run-toolu_g5-2", &(&1.reason == "withdrawn"))
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert times(out, "caf-run: following #{job} on a again\n") == 1
+  end
+
+  # The process that reads a lost job for its run, by the function it runs: it has no name.
+  defp lost_reader do
+    reader? = fn pid ->
+      case Process.info(pid, :backtrace) do
+        {:backtrace, text} -> text =~ "-read_lost/1-fun-"
+        nil -> false
+      end
+    end
+
+    {:ok, Enum.find(Process.list() -- [self()], reader?)}
+  end
+
+  test "a run that went back and lost its host once more asks the pool again", c do
+    no_beat(c, "b")
+    {t, job} = lose_on_a(c, "toolu_g3", "exit 3")
+    expire_all_but(c, "b")
+    no_beat(c, "b")
+    assert {:ok, _} = await_row(c, "run-toolu_g3-2", &(&1.state == "asked"))
+    signal(c, "a", "CONT")
+    assert {:ok, _} = await_row(c, "run-toolu_g3-2", &(&1.reason == "withdrawn"))
+    assert {:ok, _} = await_row(c, job, &(&1.late == nil))
+
+    # Its lease still has the mark, so the first read that fails loses it.
+    signal(c, "a", "STOP")
+    assert {:ok, _} = await_row(c, "run-toolu_g3-3", &(&1.state == "asked"))
+    beat(c, "b")
+
+    assert {:ok, %{status: 3, output: out}} = Task.await(t, 60_000)
+    assert times(out, "caf-run: #{job} lost on a; asking the pool again\n") == 2
+    assert times(out, "caf-run: following #{job} on a again\n") == 1
+    assert out =~ "caf-run: started on b (job run-toolu_g3-3)\n"
+
+    # Its newest job was sent, so the older one is stopped once its host is back.
+    signal(c, "a", "CONT")
+    assert {:ok, %{state: "canceled"}} = await_row(c, job, & &1.stale)
+    assert {:ok, %{id: "run-toolu_g3-3"}} = Jobs.result(c.jobs, "run-toolu_g3")
+  end
+
+  # F-913's new-4: a row read `lost` is an end of its run to `Jobs`, so the new job is refused.
+  test "a lost job its host has no record of is not gone back to: the run ends lost", c do
+    no_beat(c, "b")
+    kill = ~s(case "$PWD" in '#{c.dir}/a/'*\) kill -KILL 0 ;; esac; exit 3)
+    {t, job} = lose_on_a(c, "toolu_g4", kill)
+    expire_all_but(c, "b")
+    no_beat(c, "b")
+    assert {:ok, _} = await_row(c, "run-toolu_g4-2", &(&1.state == "asked"))
+    File.write!(Path.join(c.dir, "go"), "")
+    signal(c, "a", "CONT")
+
+    assert {:ok, _} = await_row(c, job, &(&1.state == "lost"))
+    assert %{state: "asked"} = row(c, "run-toolu_g4-2")
+    beat(c, "b")
+    assert {:ok, %{status: 69, output: out}} = Task.await(t, 60_000)
+    refute out =~ "caf-run: following"
+    refute out =~ "started on b"
+    assert out =~ "caf-run: the run on pool has no end (lost)"
+    assert %{state: "refused", reason: "run_ended"} = row(c, "run-toolu_g4-2")
   end
 
   test "a pool run is not ended at the away bound: it waits for its job's answer", c do

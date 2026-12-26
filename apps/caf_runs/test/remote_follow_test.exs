@@ -971,6 +971,28 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     assert asked - first >= 300
   end
 
+  # F-913, `LostJob.tla`'s `Adopt`: the row names a request that was withdrawn, or cut with its
+  # stream, before the row was written again.
+  test "AdoptRequest: the follow reads the last job sent, not the request its row names", c do
+    job = %{lease: 7, host: "box", stale: nil, code: nil}
+    sent = Map.merge(job, %{id: "run-t4-1", state: "running", began: 1})
+    asked = Map.merge(job, %{id: "run-t4-2", state: "refused", began: nil})
+
+    answer = fn
+      {:of_run, _}, at -> {:reply, [sent, asked], at}
+      {:result, id}, at -> {:reply, {:refused, {:no_result, id}}, at}
+      _get, at -> {:reply, {:unknown, :stand_in}, at}
+    end
+
+    follow = quiet_follow(c, "run-t4", answer)
+    spec = %{where: %{host: "box"}, worktree: c.wt, argv: ["mix", "test"], opts: []}
+    :ok = Runs.Follow.job(follow, "run-t4", "run-t4-2", spec)
+    assert {:ok, %{job: "run-t4-2"}} = Runs.Follow.row(follow, "run-t4")
+
+    assert_receive {:asked, {:get, "run-t4-1"}, _}, 10_000
+    refute_received {:asked, {:get, "run-t4-2"}, _}
+  end
+
   test "a job whose cancel is never answered ends unknown, naming its job, host and lease", c do
     answer = fn _, at -> {:reply, {:unknown, {:jobs, :timeout}}, at} end
     follow = quiet_follow(c, "run-t3", answer)
