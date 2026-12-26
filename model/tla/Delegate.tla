@@ -2114,9 +2114,9 @@ MessageReplyNotReport ==
 
 \* ... and then it always does, when it leaves no work open itself.
 AbsorbedReports ==
-    [][\A d \in Delegates : /\ d \in absorbed /\ proc[d] = "person" /\ proc'[d] = "idle"
-                            /\ Closes(d, shell')
-                               => reportTurn'[d] = "person"]_vars
+    [][\A d \in Delegates :
+          (d \in absorbed /\ proc[d] = "person" /\ proc'[d] = "idle" /\ Closes(d, shell'))
+             => reportTurn'[d] = "person"]_vars
 
 \* F-943: no turn closes the chain with a command, a subagent or a run open, or with a run's
 \* end untold ...
