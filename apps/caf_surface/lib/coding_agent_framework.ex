@@ -1649,7 +1649,8 @@ defmodule CodingAgentFramework do
   - `dial`: the ssh, and as `last` why the last one ended (`Link.Carrier.status/1`).
 
   So show `state` with `heard`: processes that run say nothing of the host. A link whose state is
-  `{:stuck, n, reason}` is heard and takes no fact from the host. Answers `{:refused,
+  `{:stuck, n, reason}` is heard and takes no fact from the host, until a newer build of the
+  instance takes that one or a person passes over it (`pass_fact/4`). Answers `{:refused,
   :no_instance}` when none runs.
 
       {:ok, [%{host: "mac", state: :running, heard: {:ok, %{state: :unheard, since: _}},
@@ -1680,11 +1681,72 @@ defmodule CodingAgentFramework do
   @spec start_host_link(String.t(), String.t(), String.t()) ::
           {:ok, :running} | {:refused, term} | {:unknown, term}
   def start_host_link(instance, host, who) when is_binary(host) and is_binary(who) do
-    with {:ok, c} <- config(instance),
-         :ok <- noded(c.hosts, host),
-         {:ok, links} <- tree_part(instance, :links),
+    with {:ok, links} <- linked(instance, host),
          {:ok, acts} <- tree_part(instance, :acts),
          do: HostLinks.start(links, acts, host, who)
+  end
+
+  @doc """
+  The fact that the link to `host` is stuck at, or nil (F-925): `%{node, n, row, reason, at}`. `row` is
+  the whole fact as the node sent it, so it may hold an agent's report. `reason` is why the instance
+  refused it. Read it before `pass_fact/4`.
+
+      {:ok, %{n: 7, reason: {:not_ordered, "app-unit", 1}, row: %{"kind" => "gone"}} = fact} =
+        CodingAgentFramework.refused_fact("a", "mac")
+  """
+  @spec refused_fact(String.t(), String.t()) ::
+          {:ok, map | nil} | {:refused, term} | {:unknown, term}
+  def refused_fact(instance, host) when is_binary(host),
+    do: with({:ok, links} <- linked(instance, host), do: HostLinks.ask(links, host, &Link.held/1))
+
+  @doc """
+  Passes over `fact`, the one that the link to `host` is stuck at, for `who`, a person (F-925). `fact`
+  is what `refused_fact/2` answered, and its `node` and `n` say which one it is: a node that lost
+  its store numbers from 1 again.
+
+  The fact is never applied. It is kept whole (`passed_facts/3`), and the ones behind it come after
+  the next connection. What it said is not known here, and the instance says so:
+
+  - an order it was about has the outcome `unknown`;
+  - any other fact of an agent makes that agent read as `lost`, with its last state beside it, until
+    the node tells its next state;
+  - a fact of a login makes that login read as `unknown`.
+
+  Nothing is started, ended or sent again for it, and none of it holds up a later order. The act is
+  what `passed_facts/3` reads, written in the same transaction, and no row of `Acts`: that table has
+  one writer, which is another process. Asked again for the same fact, it answers the same and writes
+  no second act. Refused with `:not_stuck`, with `{:stuck_at, %{node, n}}` when it is another fact
+  now, or as `start_host_link/3` refuses a host.
+
+      {:ok, 7} = CodingAgentFramework.pass_fact("a", "mac", fact, "sam")
+  """
+  @spec pass_fact(String.t(), String.t(), map, String.t()) ::
+          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
+  def pass_fact(instance, host, %{node: _, n: _} = fact, who)
+      when is_binary(host) and is_binary(who) do
+    with {:ok, links} <- linked(instance, host),
+         do: HostLinks.ask(links, host, &Link.pass(&1, fact, who))
+  end
+
+  @doc """
+  The newest `limit` facts of `host` that a person passed over, newest first (F-925), each with `who`,
+  `at`, the `reason` it was refused for, the whole `fact`, and `reads`, what the instance's rows said
+  right after (`CodingAgentFramework.Link.passed/2`).
+  A report among them reached no agent.
+
+      {:ok, [%{n: 7, who: "sam", kind: "gone"}]} = CodingAgentFramework.passed_facts("a", "mac", 20)
+  """
+  @spec passed_facts(String.t(), String.t(), pos_integer) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def passed_facts(instance, host, limit) when is_binary(host) and is_integer(limit) do
+    with {:ok, links} <- linked(instance, host),
+         do: HostLinks.ask(links, host, &Link.passed(&1, limit))
+  end
+
+  defp linked(instance, host) do
+    with {:ok, c} <- config(instance),
+         :ok <- noded(c.hosts, host),
+         do: tree_part(instance, :links)
   end
 
   defp noded(hosts, host) do

@@ -197,6 +197,46 @@ defmodule CodingAgentFramework.LoginFactsTest do
              Hosts.rows(c.instance)
   end
 
+  test "a login whose fact was passed over is unknown until the next one", c do
+    for {host, account} <- [{"mac", "work"}, {"mac", "home"}, {"pi", "work"}] do
+      body = login("logged_out", %{"account" => account, "refused_at" => 500})
+      {:ok, [], [_]} = Hosts.apply_fact(c.instance, "ws", host, fact(1, body))
+    end
+
+    states = fn -> Map.new(Hosts.rows(c.instance), fn {at, row} -> {at, row.state} end) end
+    cue = %{topic: "logins:mac"}
+
+    now = %{"work" => "unknown", "home" => "logged_out"}
+
+    assert Hosts.passed(c.instance, "mac", fact(2, login("asleep"))) ==
+             {:ok, [], [cue], %{logins: now}}
+
+    assert states.() == %{
+             {"mac", "work"} => "unknown",
+             {"mac", "home"} => "logged_out",
+             {"pi", "work"} => "logged_out"
+           }
+
+    # Its prompt stays, and a person who logs in there makes the node tell it again.
+    assert {"mac", "work"} in for(r <- Hosts.refused(c.instance), do: {r.host, r.account})
+    {:ok, [], [_]} = Hosts.apply_fact(c.instance, "ws", "mac", fact(3, login("logged_in")))
+    assert %{{"mac", "work"} => "logged_in"} = states.()
+
+    # It names no account, so it may have been of any login of its host.
+    assert {:ok, [], [^cue], _} = Hosts.passed(c.instance, "mac", fact(4, %{"account" => 7}))
+
+    assert %{{"mac", "work"} => "unknown", {"mac", "home"} => "unknown"} = states.()
+    assert %{{"pi", "work"} => "logged_out"} = states.()
+
+    new = login("asleep", %{"account" => "new"})
+    assert {:ok, [], [], _} = Hosts.passed(c.instance, "mac", fact(5, new))
+
+    # The names of the accounts say nothing of a login's state.
+    names = %{kind: "accounts", n: 6, body: %{"accounts" => "work"}}
+    assert {:ok, [], [], _} = Hosts.passed(c.instance, "pi", names)
+    assert %{{"pi", "work"} => "logged_out"} = states.()
+  end
+
   test "a fact that names the instance's own host, or is out of shape, is refused", c do
     refused = &Hosts.apply_fact(c.instance, "ws", &1, &2)
     assert refused.("ws", fact(1, login("logged_in"))) == {:refused, {:own_host, "ws"}}

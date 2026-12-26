@@ -17,8 +17,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     (`CodingAgentFramework.Sessions.Orders.key/2`). `run_n` is 0 once the node's store was lost,
     since the numbers begin again;
   - `gone`: that run was told gone. `exited` has the messages whose turn it left with no result;
-  - `lost`: the node lost its store while a run of the agent may have lived. The next `agent` fact
-    ends it;
+  - `lost`: the node lost its store while a run of the agent may have lived, or a person passed over
+    a fact of the agent (`passed/3`). The next `agent` fact ends it;
   - `start_outcome`, `start_reason`: how the last start under this fence went. It changes no state:
     a start is refused while an earlier run lives, too. `began_n` is the number of the last one that
     was not refused;
@@ -333,6 +333,56 @@ defmodule CodingAgentFramework.Sessions.Hosts do
           do: %{agent: row.agent, kind: "end", fence: row.fence, body: %{"how" => "now"}}
 
     {:ok, ends, cues(host, for(row <- rows, do: row.agent))}
+  end
+
+  @doc """
+  A person passed over a fact of `host` that `apply_fact/4` refused, so what it said is not known
+  (`HostAgents.tla`, rule 8). Answers as the link's `passed:` does, which runs it. The last value is
+  what the agent's row says from then on, nil when it has none, and the message's word if it
+  changed one.
+
+  - The outcome of an order is `unknown`, with the reason `passed`: that of a start or an end on the
+    agent's row, and that of a message as its word.
+  - `late` is still the word on the message that the fact names, or the mail would give it to the
+    agent once more.
+  - After any other fact under the agent's fence, a `gone` too, the row keeps what it last said and
+    reads as `lost`. It never reads as over because of a pass. A report that was passed over is with
+    the link's passed facts alone.
+  - An agent, or a fence, that no order was written for has no row to change.
+
+  None of these holds up a person. An end goes out for such an agent, also after an end that is
+  `unknown`, and so do a start and a message whose word is `unknown`. The node's next `agent` fact
+  ends `lost`. A `gone`, or a start that is done, clears an end that is `unknown`.
+  """
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [], [map], map}
+  def passed(db, host, %{order: %{} = order}) do
+    if agent(db, host, order.agent),
+      do: settle(db, host, order, "unknown", %{"reason" => "passed"}),
+      else: word(db, host, order.agent, message(order), "unknown", "passed")
+
+    {:ok, [], cues(host, [order.agent]), reads(db, host, order.agent, message(order))}
+  end
+
+  def passed(db, host, %{kind: kind, agent: agent}) when kind in @outcomes,
+    do: {:ok, [], [], reads(db, host, agent, nil)}
+
+  def passed(db, host, %{kind: "late", agent: agent, body: %{"message" => message}})
+      when is_binary(message) do
+    word(db, host, agent, message, "late", nil)
+    {:ok, [], cues(host, [agent]), reads(db, host, agent, message)}
+  end
+
+  def passed(db, host, %{agent: agent, fence: fence}) do
+    sql = "UPDATE host_agents SET lost = 1 WHERE #{@here} AND fence = ?3 RETURNING agent"
+    changed = List.flatten(Store.query(db, sql, [host, agent, fence]))
+    {:ok, [], cues(host, changed), reads(db, host, agent, nil)}
+  end
+
+  defp reads(db, host, agent, message) do
+    said = ~w(fence status gone lost start_outcome end_outcome)a
+    row = agent(db, host, agent)
+    words = for w <- words(db, message), w.host == host, do: %{id: message, word: w.word}
+    Map.merge(%{agent: row && Map.take(row, said)}, Map.new(words, &{:message, &1}))
   end
 
   defp left(fence), do: [end_reason: @left, end_fence: fence]

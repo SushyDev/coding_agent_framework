@@ -23,7 +23,13 @@ defmodule CodingAgentFramework.LinkHostsTest do
     Keyword.merge(
       [
         host: name,
-        link: [path: Path.join(c.dir, "#{name}.db"), commit: "c1", apply: none, lost: none],
+        link: [
+          path: Path.join(c.dir, "#{name}.db"),
+          commit: "c1",
+          apply: none,
+          lost: none,
+          passed: none
+        ],
         # It dials once: a wait ends only when the test says so.
         carrier: [host: c.ssh, nc: "/nc", socket: "/s", reaper: nil, timer: fn _, _ -> :ok end]
       ],

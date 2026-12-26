@@ -27,6 +27,12 @@
 (*    start that is done ends `left`: a start is refused while a process   *)
 (*    answers under the agent's name, known to the node or not. A refused  *)
 (*    end takes away no `unknown` either.                                  *)
+(* 8. When a person passes over a fact (Link.tla, rule 11), an outcome     *)
+(*    counts as unknown: an end so passed over leaves its process in sight.*)
+(*    After any other fact of the agent's fence, a `gone` too, the row     *)
+(*    keeps what it last said and the agent reads as lost. The next        *)
+(*    `agent` fact says what is true again, and ends it. A turn that was   *)
+(*    passed over stays with the facts that were, and is no row here.      *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Sessions.Hosts, in the callbacks `apply:`   *)
 (* and `lost:` of CodingAgentFramework.Link.                               *)
@@ -51,6 +57,7 @@ CONSTANTS
     MaxTurns,  \* turns of one run
     MaxWipes,  \* times the node loses its store
     GivesUp,   \* TRUE: a person may give the agent up, once
+    MaxPasses, \* facts that a person passes over
     Break      \* "none", or the rule removed (see Breaks)
 
 Breaks == {
@@ -67,11 +74,13 @@ Breaks == {
     "LostStays",      \* an agent that runs again still reads as lost
     "LeftUnsaid",     \* a lost store leaves the last end as it was
     "RefusedHides",   \* an end that was refused takes the place of `left`
-    "EndHides"        \* an end that is done, or a `gone`, takes the place of `left`
+    "EndHides",       \* an end that is done, or a `gone`, takes the place of `left`
+    "PassedOpen",     \* an order whose outcome was passed over stays open
+    "PassedSilent"    \* an agent of which a fact was passed over does not read as lost
 }
 
 ASSUME Break \in Breaks /\ GivesUp \in BOOLEAN
-ASSUME {MaxStarts, MaxTurns, MaxWipes} \subseteq Nat
+ASSUME {MaxStarts, MaxTurns, MaxWipes, MaxPasses} \subseteq Nat
 
 VARIABLES
     \* the instance's rows
@@ -100,12 +109,15 @@ VARIABLES
     wipes,
     behind, \* a process of a lost store lives, and the node does not know of it
     told,   \* the turns written as facts, less those a lost store took
-    goneOf  \* the runs whose `gone` was applied
+    goneOf, \* the runs whose `gone` was applied
+    passes,
+    over    \* the turns that were passed over
 
 inst == <<ords, out, fence, given, row, lost, ended, base, kept, mine>>
 node == <<taken, nrow, owed, turns, tstate, tturns, tgone>>
 ghosts == <<wipes, behind, told, goneOf>>
-vars == <<inst, facts, node, ghosts>>
+pass == <<passes, over>>
+vars == <<inst, facts, node, ghosts, pass>>
 
 MaxOrd == 2 * MaxStarts + MaxWipes
 Ords == 1..MaxOrd
@@ -123,6 +135,7 @@ Init ==
     /\ taken = 0 /\ nrow = NoRun /\ owed = <<>> /\ turns = 0
     /\ tstate = <<"none", 0>> /\ tturns = 0 /\ tgone = 0
     /\ wipes = 0 /\ behind = FALSE /\ told = {} /\ goneOf = {}
+    /\ passes = 0 /\ over = {}
 
 -----------------------------------------------------------------------------
 (* The instance *)
@@ -186,6 +199,18 @@ Applies ==
                              THEN mine \cup {<<x.o, x.v>>} ELSE mine
           /\ goneOf' = IF x.k = "gone" THEN goneOf \cup {x.o} ELSE goneOf
     /\ UNCHANGED <<ords, fence, given, base, node, wipes, behind, told>>
+
+\* A person passes over the next fact.
+Passes ==
+    /\ passes < MaxPasses /\ passes' = passes + 1
+    /\ facts # <<>> /\ facts' = Tail(facts)
+    /\ LET x == Head(facts)
+           about == x.k = "outcome"
+       IN /\ out' = IF about /\ Break # "PassedOpen" THEN [out EXCEPT ![x.o] = "unknown"] ELSE out
+          /\ ended' = IF about THEN EndAfter([x EXCEPT !.v = "unknown"]) ELSE ended
+          /\ lost' = (lost \/ (~about /\ x.f = fence /\ Break # "PassedSilent"))
+          /\ over' = IF x.k = "turn" THEN over \cup {<<x.o, x.v>>} ELSE over
+    /\ UNCHANGED <<ords, fence, given, row, base, kept, mine, node, ghosts>>
 
 -----------------------------------------------------------------------------
 (* The node *)
@@ -294,13 +319,16 @@ Wipe ==
 
 -----------------------------------------------------------------------------
 
-Next ==
+Steps ==
     \/ OrdersStart \/ OrdersEnd \/ GiveUp \/ Applies \/ Writes \/ Begins \/ StartSettles
     \/ RunsLate \/ TurnEnds \/ Exits \/ ExitsBehind \/ Ends \/ Wipe
 
+Beside == UNCHANGED pass
+Next == (Steps /\ Beside) \/ Passes
+
 Fairness ==
-    /\ WF_vars(Applies) /\ WF_vars(Writes) /\ WF_vars(Begins) /\ WF_vars(StartSettles)
-    /\ WF_vars(Ends)
+    /\ WF_vars(Applies /\ Beside) /\ WF_vars(Writes /\ Beside) /\ WF_vars(Begins /\ Beside)
+    /\ WF_vars(StartSettles /\ Beside) /\ WF_vars(Ends /\ Beside)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -322,8 +350,9 @@ ShownIsTrue ==
 LivesIsShown ==
     nrow.st \in Living \/ behind => Open # {} \/ NotOver \/ ended.v \in {"unknown", "left"}
 
-\* `gone` on the row is of the run the row shows.
-GoneIsOfRun == row.gone => row.run \in goneOf
+\* `gone` on the row is of the run the row shows, unless the agent reads as lost: the state that
+\* began its run may have been passed over.
+GoneIsOfRun == row.gone /\ ~lost => row.run \in goneOf
 
 \* Only a turn under the agent's fence becomes the agent's.
 OnlyMine == [][\A x \in mine' \ mine : ords[x[1]].f = fence]_vars
@@ -335,13 +364,14 @@ LeftIsShown ==
 \* Each order gets its outcome.
 EverySettles == \A o \in Ords : (o \in Open) ~> (out[o] # "none")
 
-\* No turn that the node told is dropped.
-TurnsKept == <>[](told \subseteq kept)
+\* No turn that the node told is dropped. One that was passed over is with the facts that were.
+TurnsKept == <>[](told \subseteq kept \cup over)
 
 \* The row says in the end what the agent's run is, or that it is lost.
 InstanceLearns ==
     <>[](IF nrow.run # 0 /\ ords[nrow.run].f = fence
-           THEN row.st = nrow.st /\ row.run = nrow.run /\ ~lost
+           THEN \/ row.st = nrow.st /\ row.run = nrow.run /\ ~lost
+                \/ passes > 0 /\ lost
            ELSE lost \/ row.st \in {"none", "refused"} \/ row.gone)
 
 =============================================================================

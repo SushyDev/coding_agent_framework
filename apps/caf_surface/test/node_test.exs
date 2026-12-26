@@ -812,6 +812,33 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, [2]} = Link.write(link, [start_order("d2")])
     stuck = &match?(%{link: {:ok, %{state: {:stuck, _, {:not_ordered, "d2", 1}}}}}, &1)
     assert %{state: :running, heard: {:ok, %{state: :heard}}} = row_when(c, "mac", stuck)
+
+    # A person reads it and passes over it. The link comes up again and takes what is behind it.
+    {:ok, fact} = CodingAgentFramework.refused_fact(c.instance, "mac")
+    assert %{reason: {:not_ordered, "d2", 1}, row: %{"agent" => "d2", "about" => 2}} = fact
+    pass = &CodingAgentFramework.pass_fact(c.instance, "mac", &1, "sam")
+    at = Map.take(fact, [:node, :n])
+    assert pass.(%{at | n: fact.n + 1}) == {:refused, {:stuck_at, at}}
+    assert pass.(at) == {:ok, fact.n}
+    row_when(c, "mac", &up?/1)
+    assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+    assert pass.(%{at | n: fact.n + 1}) == {:refused, :not_stuck}
+    # Asked again, it is the same act.
+    assert pass.(at) == {:ok, fact.n}
+
+    assert {:ok, [%{who: "sam", n: n, fact: row, reads: reads}]} =
+             CodingAgentFramework.passed_facts(c.instance, "mac", 10)
+
+    assert {n, row} == {fact.n, fact.row}
+    assert %{"agent" => nil, "order" => %{"n" => 2, "outcome" => "unknown"}} = reads
+
+    assert {:ok, [_]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d3")]))
+    assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d3"]}}, scaled(10_000)
+
+    no = {:refused, :unknown_host}
+    assert CodingAgentFramework.refused_fact(c.instance, "box") == no
+    assert CodingAgentFramework.passed_facts(c.instance, "box", 1) == no
+    assert CodingAgentFramework.pass_fact(c.instance, "box", at, "sam") == no
   end
 
   test "a fact goes to the tables of its kind, and one of no kind is refused", ctx do
@@ -839,6 +866,13 @@ defmodule CodingAgentFramework.NodeTest do
     assert tell.(login) == {:ok, [], []}
     assert {:ok, [%{agent: "d1", kind: "end", fence: 1}], [^cue]} = HostLinks.lost(db, "mac", [])
     assert tell.(login) == {:ok, [], [%{topic: "logins:mac"}]}
+
+    # One that a person passed over goes the same way.
+    assert {:ok, [], [%{topic: "logins:mac"}], %{logins: %{"work" => "unknown"}}} =
+             HostLinks.passed(db, "mac", login)
+
+    assert {:ok, [], [^cue], %{agent: %{lost: true}}} = HostLinks.passed(db, "mac", running)
+    assert %{lost: true} = Sessions.Hosts.agent(db, "mac", "d1")
   end
 
   # No cue comes for it: nothing on the node changed when the order arrived.
@@ -902,6 +936,7 @@ defmodule CodingAgentFramework.NodeTest do
       host: host,
       apply: applies || (&Logins.Hosts.apply_fact(&1, ws.workstation, host, &2)),
       lost: fn db, _orders -> Logins.Hosts.lost(db, host) end,
+      passed: fn _db, _fact -> {:ok, [], [], %{}} end,
       notify: &send(me, {:link, &1})
     ]
 

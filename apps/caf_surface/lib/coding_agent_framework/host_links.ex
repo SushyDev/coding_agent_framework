@@ -3,9 +3,10 @@ defmodule CodingAgentFramework.HostLinks do
   What an instance hands `CodingAgentFramework.Link.Hosts`, its last part, and what a person reads
   and does there (F-891). A pure module: the part is the tree's.
 
-  **The callbacks.** `apply_fact/4` and `lost/3` run in the process of one host's `Link`, inside the
-  transaction that moves its cursor. They write to the store and call no other process: the parts
-  hear of a change by its cue, after the commit. A fact goes by its kind. `login` and `accounts` are
+  **The callbacks.** `apply_fact/4`, `lost/3` and `passed/3` run in the process of one host's
+  `Link`, inside the transaction that moves its cursor. They write to the store and call no other
+  process: the parts hear of a change by its cue, after the commit. A fact goes by its kind. `login`
+  and `accounts` are
   `CodingAgentFramework.Logins.Hosts`', and every other is `CodingAgentFramework.Sessions.Hosts`',
   which refuses a kind that it does not know.
 
@@ -15,6 +16,8 @@ defmodule CodingAgentFramework.HostLinks do
   """
 
   alias CodingAgentFramework.{Acts, Host, Hosts, Link, Logins, Sessions, Store}
+
+  @logins ~w(login accounts)
 
   @type answer :: {:ok, map} | {:refused, term} | {:unknown, term}
   @type row :: %{
@@ -52,7 +55,8 @@ defmodule CodingAgentFramework.HostLinks do
           path: path,
           commit: c.commit,
           apply: &apply_fact(&1, c.workstation, name, &2),
-          lost: &lost(&1, name, &2)
+          lost: &lost(&1, name, &2),
+          passed: &passed(&1, name, &2)
         ],
         carrier: [
           host: decl.host,
@@ -67,7 +71,7 @@ defmodule CodingAgentFramework.HostLinks do
   @doc "Writes what a node's fact changes, by its kind: the link's `apply:`. `own` is the workstation."
   @spec apply_fact(Store.db(), String.t(), String.t(), map) ::
           {:ok, [map], [map]} | {:refused, term}
-  def apply_fact(db, own, host, %{kind: kind} = fact) when kind in ~w(login accounts),
+  def apply_fact(db, own, host, %{kind: kind} = fact) when kind in @logins,
     do: Logins.Hosts.apply_fact(db, own, host, fact)
 
   def apply_fact(db, own, host, fact), do: Sessions.Hosts.apply_fact(db, own, host, fact)
@@ -79,6 +83,13 @@ defmodule CodingAgentFramework.HostLinks do
          {:ok, then, more} <- Sessions.Hosts.lost(db, host, orders),
          do: {:ok, first ++ then, cues ++ more}
   end
+
+  @doc "What is not known any more once a person passed over a fact: the link's `passed:`."
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [map], [map], map}
+  def passed(db, host, %{kind: kind} = fact) when kind in @logins,
+    do: Logins.Hosts.passed(db, host, fact)
+
+  def passed(db, host, fact), do: Sessions.Hosts.passed(db, host, fact)
 
   @doc "The topics of the cues that the links send."
   @spec writes() :: [String.t()]
@@ -146,6 +157,14 @@ defmodule CodingAgentFramework.HostLinks do
       answer
     end
   end
+
+  @doc """
+  Asks the `Link` of `host`, with `ask`: `CodingAgentFramework.Link.held/1`, `pass/3` or `passed/2`.
+  """
+  @spec ask(GenServer.server(), String.t(), (pid -> said)) :: said
+        when said: {:ok, term} | {:refused, term} | {:unknown, term}
+  def ask(links, host, ask),
+    do: with({:ok, link} <- Link.Hosts.part(links, host, :link), do: ask.(link))
 
   defp ended(links, host) do
     with {:ok, states} <- Link.Hosts.read(links) do

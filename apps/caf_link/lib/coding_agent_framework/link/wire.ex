@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.Link.Wire do
   def hide(status) do
     Map.new(status, fn
       {:message, message} -> {:message, Hushed.tag(message)}
-      {:state, %{} = state} -> {:state, Map.drop(state, [:rest, :text])}
+      {:state, %{} = state} -> {:state, Map.drop(state, [:rest, :text, :held])}
       {:log, _} -> {:log, []}
       other -> other
     end)

@@ -126,6 +126,31 @@ defmodule CodingAgentFramework.Logins.Hosts do
   end
 
   @doc """
+  A person passed over a `login` or `accounts` fact of `host` that `apply_fact/4` refused. Answers as
+  the link's `passed:` does, which runs it. The last value is the state of each login of the host
+  from then on.
+
+  The state of the login that a `login` fact names is `unknown`, or that of each login of the host
+  when it names none. It is so until the node tells that login again, which it does once the login
+  changed there. A refusal that was known keeps its time, and so its prompt: a person who logs in on
+  that host makes such a change. An `accounts` fact said nothing of a login's state, so no row
+  changes: that of an account which went stays until the names change once more.
+  """
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [], [map], map}
+  def passed(db, host, %{kind: "login", body: body}) do
+    account = if is_binary(body["account"]), do: body["account"]
+    where = "host = ?1 AND (?2 IS NULL OR account = ?2) RETURNING n"
+    sql = "UPDATE host_logins SET state = 'unknown', problem = NULL WHERE #{where}"
+    changed = Store.query(db, sql, [host, account])
+    {:ok, [], cues(host, changed), %{logins: states(db, host)}}
+  end
+
+  def passed(db, host, _fact), do: {:ok, [], [], %{logins: states(db, host)}}
+
+  defp states(db, host),
+    do: for({{^host, account}, row} <- rows(db), into: %{}, do: {account, row.state})
+
+  @doc """
   Removes the rows of each host that is not in `hosts`, the ones whose node the config names. An
   instance calls it at its start, before any part reads the rows: no node will tell those again.
   """
