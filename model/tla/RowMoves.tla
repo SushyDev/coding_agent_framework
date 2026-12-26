@@ -84,11 +84,11 @@
 (* (a skipped settle drops the mail cue it took), "RestartTrusts"          *)
 (* (a restart takes the facts as it finds them) and "UnreadSame"           *)
 (* (a sign not answered arms no timer). Of NoOlderEnd: "FileFromLook"      *)
-(* (the pass takes the files as the look read them). Of NoInterim:         *)
-(* "TrustReply", and of NoLostWords: "TrustGone" (the act does not read    *)
-(* the transcript again). Of EndFresh: "EndFromPass". Of RowAtStep:        *)
-(* "RowFromLook". Of Drains: "NoTime" (a time that is due does not make    *)
-(* its row move).                                                          *)
+(* (the pass takes the files as the look read them) and "ReplyNow"         *)
+(* (a step reads the reply after the files). Of NoInterim: "TrustReply",   *)
+(* and of NoLostWords: "TrustGone" (the act does not read the transcript   *)
+(* again). Of EndFresh: "EndFromPass". Of RowAtStep: "RowFromLook". Of     *)
+(* Drains: "NoTime" (a time that is due does not make its row move).       *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -287,7 +287,9 @@ PassCut ==
     /\ NoRead
     /\ UNCHANGED <<ver, acted, due, queue, mail, sign, step, writes, times, restarts>>
 
-\* The step reads the row and its agent's, and the hooks. The rest it has from the pass.
+\* The step reads the row and its agent's, and the hooks. The rest it has from the pass. It reads
+\* the text of a transcript that moved, but only to the place the pass read. "ReplyNow" reads it
+\* to its end, so its reply is from after the read of the files.
 StepRead(r) ==
     /\ phase = "walk"
     /\ r \in pick
@@ -295,9 +297,12 @@ StepRead(r) ==
     /\ cur' = r
     /\ got' = [pass[r] EXCEPT
                  !["row"] = IF Break = "RowFromLook" THEN sign[r]["row"] ELSE ver[r]["row"],
-                 !["hook"] = ver[r]["hook"]]
+                 !["hook"] = ver[r]["hook"],
+                 !["place"] = IF Break = "ReplyNow" THEN ver[r]["place"] ELSE @]
+    /\ base' = IF Break = "ReplyNow" THEN [base EXCEPT ![r] = ver[r]["file"]] ELSE base
     /\ at' = ver[r]
-    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, read, act, counts>>
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, pass, then, act,
+                   counts>>
 
 \* The transcript read again shows the reply the pass read.
 Confirmed == ver[cur]["place"] = got["place"]
