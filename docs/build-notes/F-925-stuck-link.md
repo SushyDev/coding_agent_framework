@@ -30,6 +30,10 @@ the fact is taken after that. So a check that leaves such a symptom comes again 
 
 What it compares is in the symptom's evidence, so a restart of the detector forgets nothing.
 
+**A lost store that can't be taken** has `lost` in its state where a fact has its number. It is no fact, so
+`refused_fact/2` answers `{:ok, nil}` and nobody can pass over it. Only a newer build of the instance helps there.
+The sentence of the symptom names both ways out, since it is made from the target alone.
+
 There is no model for this part. It changes nothing in the link, and it reads two values of one status.
 
 ## What was run

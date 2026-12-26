@@ -3372,7 +3372,8 @@ defmodule CodingAgentFramework do
 
   # F-891: the links to the hosts with a node, and no part when none has one. Last of all but its
   # detector (F-925), so its own end restarts no other part. Any other part's restart starts it
-  # again, and its rows are in the store. Each host has the config's `restarts` for itself, and its end is counted nowhere.
+  # again, and its rows are in the store. Each host has the config's `restarts` for itself, and
+  # its end is counted nowhere.
   defp links(c, w, notify) do
     told = fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
 
