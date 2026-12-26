@@ -2265,6 +2265,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         do: assert(signs =~ "#{part} 1x")
 
     assert asked =~ "rows_moving 1x"
+    assert asked =~ "store_read "
     assert asked =~ "transcript_read "
     refute row =~ Path.basename(path, ".jsonl") or row =~ "Look."
 

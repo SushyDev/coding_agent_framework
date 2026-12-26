@@ -8,7 +8,8 @@ defmodule CodingAgentFramework.Delegates.SettleTime do
 
       total = the look + the parts asked after it + what is left over
 
-  What is left over is the process's own work, its store reads and its waits for a scheduler.
+  What is left over is the process's own work and its waits for a scheduler. `Delegates` names its
+  reads of the store `store_read`, and its writes `store_write`.
 
       iex> alias CodingAgentFramework.Delegates.SettleTime
       iex> SettleTime.start()

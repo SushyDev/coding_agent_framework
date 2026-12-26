@@ -1043,7 +1043,7 @@ defmodule CodingAgentFramework.Delegates do
       fields = [called_at: now, deadline: deadline(s, p), start_id: s.start_id]
       write(s, row, fields ++ [tell: request.parent])
       start = Map.merge(request, %{p: p, account: account, first: row.created_at})
-      {:noreply, s} = began(leased(s, Table.get(s.db, row.id), start, nil, false), nil)
+      {:noreply, s} = began(leased(s, row_now(s, row.id), start, nil, false), nil)
       s
     else
       {:ok, _earlier_build} ->
@@ -1053,7 +1053,7 @@ defmodule CodingAgentFramework.Delegates do
         with {:ok, %{parent: parent}} when is_binary(parent) <- Table.request(row),
              do: write(s, row, tell: parent)
 
-        elem(answered(s, Table.get(s.db, row.id), {:refused, why}), 1)
+        elem(answered(s, row_now(s, row.id), {:refused, why}), 1)
     end
   end
 
@@ -1312,7 +1312,7 @@ defmodule CodingAgentFramework.Delegates do
           superseded(s, old)
           # F-708 (`Later.tla`'s Claim): the row claims the name, so no refusal comes early now.
           claimed.(id, name)
-          leased(s, Table.get(s.db, id), Map.put(start, :account, account), from, wait)
+          leased(s, row_now(s, id), Map.put(start, :account, account), from, wait)
 
         # Limit.tla's StartRefusedAtLimit (F-196): every usable account is limited, so the row
         # waits for the soonest reset, its parent owed the outcome, and the caller is answered.
@@ -1322,7 +1322,7 @@ defmodule CodingAgentFramework.Delegates do
           id = Table.waiting(s.db, Map.merge(row, fields))
           announce(s, id)
           superseded(s, old)
-          row = Table.get(s.db, id)
+          row = row_now(s, id)
           s = keep_deadline(s, row)
           answer = %{started(row, nil) | account: nil}
           {:reply, {:ok, Map.put(answer, :waiting, until)}, s}
@@ -1335,7 +1335,7 @@ defmodule CodingAgentFramework.Delegates do
 
   defp handle_request({:answer_wait, id, choice, who}, _from, s) do
     reply =
-      case Table.get(s.db, id) do
+      case row_now(s, id) do
         %{host: host, status: "waiting"} = row when host == s.host ->
           wait_answer(s, row, choice, who)
 
@@ -1499,7 +1499,7 @@ defmodule CodingAgentFramework.Delegates do
       {%{id: id, from: from} = call, pending} ->
         s = %{s | pending: pending}
         if call[:act], do: Acts.answered(s.acts, call.act, answer)
-        {reply, s} = answered(s, Table.get(s.db, id), answer)
+        {reply, s} = answered(s, row_now(s, id), answer)
         if from, do: GenServer.reply(from, reply)
         answered_again(tell_now(s), id)
     end
@@ -1511,11 +1511,11 @@ defmodule CodingAgentFramework.Delegates do
       # A finished delegate's ask for its next turn's seat (F-301).
       {%{seat: _, id: id}, pending} ->
         s = %{s | pending: pending}
-        answered_again(seated(s, Table.get(s.db, id), answer), id)
+        answered_again(seated(s, row_now(s, id), answer), id)
 
       {%{start: start, from: from, id: id}, pending} ->
         s = %{s | pending: pending}
-        row = Table.get(s.db, id)
+        row = row_now(s, id)
 
         answered_again(lease_answered(s, row, start, from, answer), id)
 
@@ -1541,7 +1541,7 @@ defmodule CodingAgentFramework.Delegates do
 
         # The call of Sessions starts now: its agent row is told from an earlier one by it.
         write(s, row, called_at: s.clock.(), deadline: deadline(s, start.p))
-        {:noreply, s} = began(begin(s, Table.get(s.db, row.id), start, from), from)
+        {:noreply, s} = began(begin(s, row_now(s, row.id), start, from), from)
         tell_now(s)
 
       {:refused, why} ->
@@ -1956,7 +1956,7 @@ defmodule CodingAgentFramework.Delegates do
   defp answered(s, %{status: "starting"} = row, {:refused, why} = refused) do
     write(s, row, status: "refused", reason: why)
     named(:mailbox_ended, fn -> Mailbox.ended(s.mailbox, row.name) end)
-    {refused, settle_row(s, Table.get(s.db, row.id), agent(s, row))}
+    {refused, settle_row(s, row_now(s, row.id), agent(s, row))}
   end
 
   # The word's resume after a usage limit, refused: no report, and the row runs on, still at
@@ -2281,7 +2281,7 @@ defmodule CodingAgentFramework.Delegates do
   defp walk_row(s, row, signs) do
     {noted, s} =
       SettleTime.step(:walked, row.name, fn ->
-        row = Table.get(s.db, row.id)
+        row = row_now(s, row.id)
         step = &{:walked, settle_row(&1, row, agent(&1, row))}
         noting(fn -> elem(budgeted(s, row, "", step), 1) end)
       end)
@@ -2463,7 +2463,8 @@ defmodule CodingAgentFramework.Delegates do
   # F-860b: the waiting and calling rows' deadlines, read at each settle: times the rows hold,
   # which the one wake counts. Answers the waiting rows too.
   defp deadlines(s) do
-    rows = Table.with_status(s.db, s.host, ["waiting" | Table.calling()])
+    statuses = ["waiting" | Table.calling()]
+    rows = store_read(fn -> Table.with_status(s.db, s.host, statuses) end)
     kept = for %{deadline: at} = row <- rows, is_integer(at), into: %{}, do: {row.id, at}
     {%{s | deadlines: kept}, Enum.filter(rows, &(&1.status == "waiting"))}
   end
@@ -2491,12 +2492,12 @@ defmodule CodingAgentFramework.Delegates do
       )
 
       start = Map.merge(start, %{p: p, account: account})
-      {:noreply, s} = began(leased(s, Table.get(s.db, row.id), start, nil, false), nil)
+      {:noreply, s} = began(leased(s, row_now(s, row.id), start, nil, false), nil)
       s
     else
       {:refused, {:allowance, until}} ->
         write(s, row, until: until, deadline: until + s.margin, waited: nil)
-        keep_deadline(s, Table.get(s.db, row.id))
+        keep_deadline(s, row_now(s, row.id))
 
       {:refused, {:usage, :unread}} ->
         s
@@ -2555,7 +2556,7 @@ defmodule CodingAgentFramework.Delegates do
   defp tell_starts(s) do
     busy = MapSet.new(Map.values(s.pending), & &1.id)
 
-    for row <- Table.owed(s.db, s.host),
+    for row <- store_read(fn -> Table.owed(s.db, s.host) end),
         row.status not in ["waiting" | Table.calling()],
         not MapSet.member?(busy, row.id),
         match?({:ok, _}, tell_start(s, row)),
@@ -2616,7 +2617,7 @@ defmodule CodingAgentFramework.Delegates do
   # runs again, and its report, if it has one, is taken; or it was refused. Its status stays as
   # it is, so the delegate list and the cap show it as before. `Team.tla`'s Walked.
   defp moving(s) do
-    agents = Map.new(Agents.live(s.agents), &{&1.name, &1})
+    agents = Map.new(store_read(fn -> Agents.live(s.agents) end), &{&1.name, &1})
     rows = named(:rows_moving, fn -> Table.moving(s.db, s.host, Map.keys(agents)) end)
     {not_called(s, rows), agents}
   end
@@ -2710,7 +2711,7 @@ defmodule CodingAgentFramework.Delegates do
       key = {:idle, row.id}
 
       idled = fn ->
-        {entry, s} = idle_step(s, Table.get(s.db, row.id), files, now)
+        {entry, s} = idle_step(s, row_now(s, row.id), files, now)
         s = if unanswered?(entry, now), do: untold(s), else: s
         if entry, do: put_in(s.idle[row.id], entry), else: drop_idle(s, row.id)
       end
@@ -3008,7 +3009,7 @@ defmodule CodingAgentFramework.Delegates do
       Agents.ended?(agent) or Agents.moving?(agent) -> s
       # Its seat is asked for at rest, and unread, too: a message to it waits for that.
       not read? -> seat(s, row, agent)
-      not Agents.free?(agent) -> s |> seat(row, agent) |> own_end(Table.get(s.db, row.id), agent)
+      not Agents.free?(agent) -> s |> seat(row, agent) |> own_end(row_now(s, row.id), agent)
       # F-454: a row stopped unreported has no report to wait for; its agent ends once free.
       status == "failed" or row.report == "unreported" or delivered?(s, row) -> ended(s, row)
       true -> s
@@ -3239,7 +3240,7 @@ defmodule CodingAgentFramework.Delegates do
 
       if live?,
         do: {:reply, {:ok, :resuming}, s},
-        else: went_on(s, Table.get(s.db, row.id), agent, from)
+        else: went_on(s, row_now(s, row.id), agent, from)
     else
       other -> {:reply, other, s}
     end
@@ -3291,7 +3292,7 @@ defmodule CodingAgentFramework.Delegates do
   # names the agent row's status and reason, is the report. The row is read again first, so a
   # settle that read it before a stop settled it writes nothing twice.
   defp orphaned(s, row, agent) do
-    case Table.get(s.db, row.id) do
+    case row_now(s, row.id) do
       %{status: "running"} = row ->
         {status, why} = if agent, do: {agent.status, decoded(agent.reason)}, else: {"gone", nil}
 
@@ -3307,7 +3308,7 @@ defmodule CodingAgentFramework.Delegates do
                 "it is settled failed, and its seat is released"
             )
 
-        hand(s, Table.get(s.db, row.id), {:notice, text})
+        hand(s, row_now(s, row.id), {:notice, text})
 
       _settled ->
         s
@@ -4040,7 +4041,7 @@ defmodule CodingAgentFramework.Delegates do
   defp seat_step(s, %{report: "taken"} = row, agent, nil) do
     if quiet?(s, row, agent) do
       write(s, row, seat: "closing")
-      seat_step(s, Table.get(s.db, row.id), agent, "closing")
+      seat_step(s, row_now(s, row.id), agent, "closing")
     else
       s
     end
@@ -4071,7 +4072,7 @@ defmodule CodingAgentFramework.Delegates do
          true <- newest > (row.asked_for || 0) do
       n = (row.seats || 0) + 1
       write(s, row, seat: "asking", seats: n, asked_for: newest)
-      seat_ask(s, Table.get(s.db, row.id), agent)
+      seat_ask(s, row_now(s, row.id), agent)
     else
       _ -> s
     end
@@ -4445,7 +4446,7 @@ defmodule CodingAgentFramework.Delegates do
       fields = [status: "resuming", resumes: 1, called_at: at, deadline: deadline]
       write(s, row, fields ++ [resume_uuid: uuid])
       start = {:resume, agent.session_id, copy(s, agent, account.name, moved)}
-      s = call_sessions(s, Table.get(s.db, row.id), p, account, start, nil, launched)
+      s = call_sessions(s, row_now(s, row.id), p, account, start, nil, launched)
       if act, do: put_in(s.pending, Map.new(s.pending, &with_act(&1, row.id, act))), else: s
     else
       {:refused, _} = refused -> elem(answered(s, row, refused), 1)
@@ -4517,7 +4518,7 @@ defmodule CodingAgentFramework.Delegates do
     case Mailbox.go_on(s.mailbox, row.name, text, uuid) do
       {:ok, _} ->
         if row.resume_uuid != uuid, do: write(s, row, resume_uuid: uuid)
-        row = Table.get(s.db, row.id)
+        row = row_now(s, row.id)
 
         cond do
           # Before a move (F-191): the word is held, and the move's resume carries it.
@@ -4561,7 +4562,7 @@ defmodule CodingAgentFramework.Delegates do
       at = System.os_time(:millisecond)
       write(s, row, status: "going_on", called_at: at, deadline: deadline)
       start = {:resume, agent.session_id, copy(s, agent, account.name, moved)}
-      {:noreply, call_sessions(s, Table.get(s.db, row.id), p, account, start, from, launched)}
+      {:noreply, call_sessions(s, row_now(s, row.id), p, account, start, from, launched)}
     else
       {:refused, _} = refused -> {:reply, refused, s}
       {:unknown, _} = unknown -> {:reply, unknown, s}
@@ -4665,7 +4666,7 @@ defmodule CodingAgentFramework.Delegates do
   # names none: a notice of it still queued then goes in with it, ahead of it, as before.
   defp finish(s, row, status, answer, taken_by \\ nil, drops \\ []) do
     write(s, row, status: status, report: "held", text: elem(answer, 1), taken_by: taken_by)
-    hand(s, Table.get(s.db, row.id), answer, drops)
+    hand(s, row_now(s, row.id), answer, drops)
   end
 
   # KillSeen as a fact (F-202, from F-199's new-6): the kill is one row in `Acts`, act `killed`,
@@ -5108,7 +5109,7 @@ defmodule CodingAgentFramework.Delegates do
       {s, row, nil}
     else
       s = settle_interactive(s, row, agent)
-      now = Table.get(s.db, row.id)
+      now = row_now(s, row.id)
       {s, now, if(now.report == "taken", do: :report_taken)}
     end
   end
@@ -5314,13 +5315,19 @@ defmodule CodingAgentFramework.Delegates do
 
   # The transcript's last reply makes it a finish, not a resume.
   defp resumed(s, id) do
-    case Table.get(s.db, id) do
+    case row_now(s, id) do
       %{status: "resuming"} -> {:reply, {:ok, :resuming}, s}
       %{status: status} -> {:reply, {:refused, {:status, status}}, s}
     end
   end
 
-  defp agent(s, row), do: Agents.get(s.agents, row.name)
+  # The settle's own reads of the store, under one name in its lines (F-927): they were part of
+  # what a long settle's line called left over.
+  defp store_read(read), do: named(:store_read, read)
+
+  defp row_now(s, id), do: store_read(fn -> Table.get(s.db, id) end)
+
+  defp agent(s, row), do: store_read(fn -> Agents.get(s.agents, row.name) end)
 
   # What a fix reads of a delegate: Stream's row of a headless one's process; for an
   # interactive one, what Intake holds of its session: the newest hook event's id (any event
@@ -5333,7 +5340,7 @@ defmodule CodingAgentFramework.Delegates do
   defp hooked(%{intake: nil}, _agent), do: {:unknown, :no_intake}
 
   defp hooked(s, %{session_id: sid} = agent) when is_binary(sid) do
-    case IntakeTable.session(s.intake.db, s.host, agent.account, sid) do
+    case store_read(fn -> IntakeTable.session(s.intake.db, s.host, agent.account, sid) end) do
       {:ok, %{last: last, held: held}} ->
         requests = Map.new(held, &{Integer.to_string(&1), %{state: :held}})
         gone = not Agents.running?(agent)
