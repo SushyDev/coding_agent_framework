@@ -86,7 +86,7 @@ defmodule CodingAgentFramework.PassSkipTest do
   end
 
   # The `Scheduler` with its calls traced, by this test's own session.
-  defp start(ctx, more \\ []) do
+  defp start(ctx, more) do
     s = start_supervised!({Scheduler, Keyword.merge(ctx.opts, more)})
     # A module not loaded yet has no function to trace.
     Enum.each([Queue, Store], &Code.ensure_loaded!/1)
