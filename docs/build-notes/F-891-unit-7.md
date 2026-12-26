@@ -266,6 +266,26 @@ fetching, release, removal and the symptoms are the next parts.
 - *No brief in a crash.* `order/3` reads the start's body in the link's process, so neither this process nor a
   pass ever holds one.
 
+- *A busy store* ends neither the process nor a pass. The process never opens the store itself. One start that
+  meets a busy store is "not now", with one line in the log, and the next one is tried.
+- *A start that crashes its pass each time* does block the ones behind it on its host. That is a fault to mend, with
+  a crash report at each try, and stopping that start frees the others.
+- *An order whose answer is lost* may be written. The pass asks the link once more, which answers only after it took
+  the order, and then reads the row. When the link doesn't answer that either, an order written later sends no cue.
+  The node's next fact about the agent does.
+- *A link that crashed at the order* leaves `["order", "unknown", "exit"]`. Its exit reason stays out of the row: it
+  may hold the order's text, or a reference, which can't be stored and made each pass crash in a first version.
+- *The words of a failed step* are cut to their last 500 characters. They can differ at each try, by a pid or a
+  port. So the step and the kind alone say whether the reason is a new one: `since` stays, and no cue goes out.
+
+**The times that 7f gives it**, not measured yet:
+
+- `every:` 30 s. A pass over a host that is not heard, is quiet or is full only reads rows. So the pace costs
+  little, and a person sees a start go on within half a minute of the cause being gone.
+- `timeout:` 5 minutes for each step, since the first push of a project carries its whole history. A start has four:
+  checkout, trunk, base and worktree. A step that fails ends that start's turn, so a host that hangs costs each
+  start in a pass one bound. One that is merely slow could take four, 20 minutes, while the next waits.
+
 It adds no step to the models: the git steps are `HostGit.tla`'s, and the order is `Grant` of `HostSeat.tla`.
 
 ## What was checked

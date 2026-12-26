@@ -209,15 +209,36 @@ defmodule CodingAgentFramework.HostSeats do
 
   @doc """
   Says what a waiting start waits for: a commit that is not on the host yet, quiet hours, or what
-  `order/3` was refused with. `since` stays while the reason does.
+  `order/3` was refused with. `since` stays while the reason does (`same_wait?/2`).
   """
   @spec waits(db, pos_integer, term) :: {:ok, row} | {:refused, term}
   def waits(db, id, reason) do
     text = Store.text(reason)
 
     while_waiting(db, id, fn row ->
-      if row.reason == text, do: row, else: set(db, id, reason: text, since: now())
+      since = if same_wait?(row.reason, text), do: row.since, else: now()
+      if row.reason == text, do: row, else: set(db, id, reason: text, since: since)
     end)
+  end
+
+  @doc """
+  Whether two reasons of a row are the same one. A step that failed is `[step, "refused" | "unknown", words]`,
+  and its words may differ at each try, by a pid or a time. So the step and the kind count alone.
+
+      iex> CodingAgentFramework.HostSeats.same_wait?(~s(["make","unknown","pid 1"]), ~s(["make","unknown","pid 2"]))
+      true
+      iex> CodingAgentFramework.HostSeats.same_wait?(~s(["cap",1,["a"]]), ~s(["cap",1,["b"]]))
+      false
+  """
+  @spec same_wait?(String.t() | nil, String.t() | nil) :: boolean
+  def same_wait?(one, other),
+    do: one == other or (failed(one) != nil and failed(one) == failed(other))
+
+  defp failed(reason) do
+    case JSON.decode(reason || "") do
+      {:ok, [step, kind | _]} when kind in ["refused", "unknown"] -> {step, kind}
+      _ -> nil
+    end
   end
 
   @doc """

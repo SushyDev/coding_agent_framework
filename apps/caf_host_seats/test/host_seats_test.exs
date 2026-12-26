@@ -2,6 +2,8 @@ defmodule CodingAgentFramework.HostSeatsTest do
   # Each test is named for the HostSeat.tla step or invariant that it checks.
   use ExUnit.Case, async: true
 
+  doctest CodingAgentFramework.HostSeats, only: [same_wait?: 2]
+
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{HostSeats, Store}

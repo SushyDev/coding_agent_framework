@@ -15,6 +15,11 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   A pass begins when the process starts, at `look/2`, and every `every:` ms for each host with a start that
   waits. That is also how a step that failed is tried again. Each step does nothing when it was done before.
 
+  A store that is busy, or can't be opened, ends neither this process nor a pass. One line is logged. The step
+  stays owed, and is tried again after `every:`. This process itself never opens the store, so its start
+  waits for nothing. Any other raise is a fault and ends the pass with its report. The starts behind that
+  one get their turn in no pass until it is fixed, or until that start is stopped.
+
   Options:
 
     * `path:`, the instance's store file, and `commit:`, the app's build;
@@ -32,8 +37,11 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   require Logger
 
-  alias CodingAgentFramework.{HostGit, HostSeats, Link}
+  alias CodingAgentFramework.{HostGit, HostSeats, Link, Store}
   alias CodingAgentFramework.HostGit.Starts
+
+  # The characters kept of each text in a reason.
+  @words 500
 
   @typedoc """
   A host as it is now: its `cap`, the commit its `node` runs or nil when it is not heard, whether it has
@@ -62,13 +70,11 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     [path, commit, every, host, notify, timeout] =
       for key <- [:path, :commit, :every, :host, :notify, :timeout], do: Keyword.fetch!(opts, key)
 
-    with {:ok, db} <- HostSeats.open(path),
-         {:ok, tasks} <- Task.Supervisor.start_link() do
-      given = %{path: path, commit: commit, host: host, notify: notify, timeout: timeout}
-      {:ok, %{given: given, db: db, tasks: tasks, every: every, busy: %{}}, {:continue, :all}}
-    else
-      {_, why} -> {:stop, why}
-    end
+    {:ok, tasks} = Task.Supervisor.start_link()
+    given = %{path: path, commit: commit, host: host, notify: notify, timeout: timeout}
+    # `list` is the task that reads which hosts have a start that waits.
+    s = %{given: given, tasks: tasks, every: every, list: nil, busy: %{}}
+    {:ok, s, {:continue, :all}}
   end
 
   @impl true
@@ -85,6 +91,16 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     {:noreply, ended(s, ref)}
   end
 
+  def handle_info({ref, {:hosts, hosts}}, %{list: ref} = s) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, Enum.reduce(hosts, %{s | list: nil}, &pass(&2, &1))}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{list: ref} = s) do
+    Logger.error("host seats: the starts that wait were not read")
+    {:noreply, %{s | list: nil}}
+  end
+
   # The reason is in the task's own crash report.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
     for {host, %{ref: ^ref}} <- s.busy,
@@ -95,8 +111,38 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   defp all(s) do
     Process.send_after(self(), :all, s.every)
-    hosts = for row <- HostSeats.waiting(s.db), uniq: true, do: row.host
-    Enum.reduce(hosts, s, &pass(&2, &1))
+    if s.list, do: s, else: %{s | list: list(s)}
+  end
+
+  defp list(%{tasks: tasks, given: %{path: path}}) do
+    task =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        read = fn db -> for row <- HostSeats.waiting(db), uniq: true, do: row.host end
+        {:hosts, stored(path, "the starts that wait", read) || []}
+      end)
+
+    task.ref
+  end
+
+  # Runs `fun` on a connection of the task's own, which is closed with the task.
+  defp stored(path, what, fun) do
+    not_now(what, fn ->
+      case HostSeats.open(path) do
+        {:ok, db} -> fun.(db)
+        {_, why} -> later(what, inspect(why))
+      end
+    end)
+  end
+
+  defp not_now(what, fun) do
+    fun.()
+  rescue
+    busy in Store.Busy -> later(what, Exception.message(busy))
+  end
+
+  defp later(what, why) do
+    Logger.warning("host seats: #{what}: not now, and tried again: #{why}")
+    nil
   end
 
   # `again`: something changed while the pass ran, perhaps behind the rows it had read.
@@ -116,12 +162,16 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     end
   end
 
-  # In the task. Its connection is closed with it.
+  # In the task.
   defp starts(given, host) do
-    {:ok, db} = HostSeats.open(given.path)
-    s = Map.put(given, :db, db)
-    # A resume needs the mark of its tree's new use first.
-    for %{host: ^host, resumed: false} = row <- HostSeats.waiting(db), do: start(s, row)
+    stored(given.path, "the starts for #{host}", fn db ->
+      s = Map.put(given, :db, db)
+
+      # A resume needs the mark of its tree's new use first.
+      for %{host: ^host, resumed: false} = row <- HostSeats.waiting(db),
+          do: not_now("the start of #{row.agent} on #{host}", fn -> start(s, row) end)
+    end)
+
     :passed
   end
 
@@ -135,8 +185,12 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   end
 
   defp waits(s, row, why) do
-    with {:ok, now} <- HostSeats.waits(s.db, row.id, why),
-         do: if(now.reason != row.reason, do: cue(s, row))
+    case HostSeats.waits(s.db, row.id, why) do
+      {:ok, now} -> unless HostSeats.same_wait?(row.reason, now.reason), do: cue(s, row)
+      # The link's answer was lost, and the order is written all the same.
+      {:refused, {:state, "ordered"}} -> cue(s, row)
+      {:refused, _} -> :ok
+    end
   end
 
   defp cue(s, row), do: s.notify.(%{topic: "host_agents:#{row.host}", ids: [row.agent]})
@@ -150,7 +204,11 @@ defmodule CodingAgentFramework.HostSeats.Moves do
          # The git may have taken minutes.
          {:ok, host} <- host(s, row) do
       at = at(s, host)
-      step(:order, Link.write(host.link, &HostSeats.order(&1, id, at)))
+      written = Link.write(host.link, &HostSeats.order(&1, id, at))
+
+      # A link takes its calls in turn. Once it answers this one, the write was done or never will be.
+      if match?({:unknown, _}, written), do: Link.status(host.link)
+      step(:order, written)
     end
   end
 
@@ -185,5 +243,19 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   defp step(_name, {:ok, _} = ok), do: ok
   defp step(_name, {:refused, {:waits, _}} = waits), do: waits
   defp step(:order, {:refused, {:state, _}} = over), do: over
-  defp step(name, {kind, reason}), do: {:refused, {:waits, {name, kind, reason}}}
+  defp step(name, {kind, reason}), do: {:refused, {:waits, {name, kind, short(reason)}}}
+
+  # What a process ended with may hold its last call's arguments, an order's body too. Its own report says it.
+  defp short({:exit, _reason}), do: :exit
+
+  # What a program printed, for a row that a person reads: its end, where the error is.
+  defp short(reason) when is_tuple(reason),
+    do: reason |> Tuple.to_list() |> Enum.map(&short/1) |> List.to_tuple()
+
+  defp short(text) when is_binary(text) do
+    text = String.replace_invalid(text)
+    if String.length(text) > @words, do: String.slice(text, -@words, @words), else: text
+  end
+
+  defp short(other), do: other
 end

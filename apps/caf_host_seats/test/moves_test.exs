@@ -12,6 +12,30 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
   @brief "The brief that no log may hold."
 
+  # A link that dies between the commit of a write and its answer, or before the commit.
+  defmodule Dies do
+    use GenServer
+
+    @impl true
+    def init({path, when_}) do
+      {:ok, db} = HostSeats.open(path)
+      {:ok, {db, when_}}
+    end
+
+    @impl true
+    def handle_call({_asked, {:write, fun}}, _from, {db, :after_commit} = s) do
+      Store.transaction(db, fn -> fun.(db) end)
+      {:stop, :shutdown, s}
+    end
+
+    # The reason holds what a crash's reason may: a reference, and the order.
+    def handle_call({_asked, {:write, fun}}, _from, {db, :before_commit} = s) do
+      Store.transaction(db, fn -> throw({:order, fun.(db)}) end)
+    catch
+      {:order, order} -> {:stop, {:shutdown, {make_ref(), order}}, s}
+    end
+  end
+
   setup do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
@@ -34,7 +58,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     pids = Path.join(dir, "pids")
     File.mkdir_p!(pids)
 
-    # With a file `off` the host is not reached.
+    # With a file `off` the host is not reached, and each try says so in other words.
     ssh = Path.join(dir, "ssh")
 
     File.write!(ssh <> ".new", """
@@ -42,7 +66,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     : 2>/dev/null > "#{pids}/$$" || exit 0
     while :; do case $1 in -o) shift 2 ;; --) shift; break ;; *) break ;; esac; done
     shift
-    [ -e "#{dir}/off" ] && exit 255
+    if [ -e "#{dir}/off" ]; then printf '%0600d\\377 pid %s' 0 "$$"; exit 255; fi
     exec #{program!(:sh)} -c "$*"
     """)
 
@@ -171,6 +195,101 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     Moves.look(moves, "mac")
     changed("mac", "a")
     assert orders(c, "mac") == [["a", "start"]]
+  end
+
+  defp idle(moves) do
+    {:ok, _} =
+      await(fn ->
+        if :sys.get_state(moves).busy == %{}, do: {:ok, :idle}, else: {:not_yet, :busy}
+      end)
+  end
+
+  test "a step that fails in other words each time is one reason, and has a bound", c do
+    File.write!(Path.join(c.dir, "mac/off"), "")
+    id = asked(c, "a")
+    moves = moves(c)
+    changed("mac", "a")
+    idle(moves)
+    first = HostSeats.get(c.db, id)
+    assert ["checkout", "unknown", ["no_answer", 255, words]] = JSON.decode!(first.reason)
+    assert String.length(words) == 500
+    assert words =~ ~r/pid \d+\z/
+
+    Moves.look(moves, "mac")
+    idle(moves)
+    again = HostSeats.get(c.db, id)
+    assert again.reason != first.reason
+    assert again.since == first.since
+    refute_received {:cue, _}
+  end
+
+  test "a store that is held delays a start, and ends nothing", c do
+    id = asked(c, "a")
+    test = self()
+
+    host = fn name ->
+      send(test, :asked)
+      Agent.get(c.known, &{:ok, Map.fetch!(&1, name)})
+    end
+
+    {:ok, held} = Store.hold(c.path)
+
+    log =
+      capture_log(fn ->
+        moves = moves(c, host: host, every: 100)
+        # The second try begins once the first met the held store.
+        for _ <- 1..2, do: assert_receive(:asked, scaled(20_000))
+        assert Process.alive?(moves)
+        :ok = Store.let_go(held)
+        changed("mac", "a")
+      end)
+
+    assert log =~ "the start of a on mac: not now"
+    refute log =~ "ended early"
+    assert %{state: "ordered"} = HostSeats.get(c.db, id)
+  end
+
+  test "a store that can't be opened yet leaves the process alive, and its starts owed", c do
+    path = Path.join(c.dir, "later/store.db")
+    now(c, "mac", %{quiet: true})
+
+    log =
+      capture_log(fn ->
+        moves = moves(c, path: path, every: 50)
+        :erlang.trace(moves, true, [:receive])
+
+        for _ <- 1..2,
+            do: assert_receive({:trace, ^moves, :receive, {_, {:hosts, []}}}, scaled(20_000))
+
+        :erlang.trace(moves, false, [:receive])
+        File.mkdir_p!(Path.dirname(path))
+        {:ok, db} = HostSeats.open(path)
+        asked(%{c | db: db}, "a")
+        changed("mac", "a")
+        assert Process.alive?(moves)
+      end)
+
+    assert log =~ "the starts that wait: not now"
+  end
+
+  test "an order whose answer is lost still sends its cue", c do
+    id = asked(c, "a")
+    {:ok, link} = GenServer.start(__MODULE__.Dies, {c.path, :after_commit})
+    now(c, "mac", %{link: link})
+    moves(c)
+    changed("mac", "a")
+    assert %{state: "ordered", reason: nil} = HostSeats.get(c.db, id)
+  end
+
+  test "a link that crashes at the order leaves the start waiting, and none of the order in its row",
+       c do
+    id = asked(c, "a")
+    {:ok, link} = GenServer.start(__MODULE__.Dies, {c.path, :before_commit})
+    now(c, "mac", %{link: link})
+    moves(c)
+    changed("mac", "a")
+    assert %{state: "waiting", reason: reason} = HostSeats.get(c.db, id)
+    assert reason == ~s(["order","unknown","exit"])
   end
 
   test "a start that is stopped while its worktree is made gets no order", c do
