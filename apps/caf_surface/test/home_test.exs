@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.HomeTest do
 
     holder =
       spawn_link(fn ->
-        {:ok, held} = Store.hold(path)
+        {:ok, held} = await(fn -> Store.hold(path) end)
         send(me, :held)
         quiet(ms)
         Store.let_go(held)

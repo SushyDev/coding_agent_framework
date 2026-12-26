@@ -1090,7 +1090,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       assert {:queued, %{position: 1, barred: {:pressure, :severe, _}}} =
                Scheduler.request(s, req)
 
-      {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.opts[:db]) end)
 
       # Each event below is skipped and counted. A check's skipped serve also arms the `:serve`
       # timer (F-810), which meets the held lock again while it lasts, so a count is a floor: at
@@ -1148,7 +1148,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       notify = fn cue ->
         # Called in the Scheduler as the first grant is announced, after its write.
         if match?(%{ids: [_ | _]}, cue) and Agent.get_and_update(arm, &{&1, :done}) == :armed do
-          {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
+          {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.opts[:db]) end)
           send(test, {:held, held})
         end
 

@@ -357,7 +357,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       r = ctx.records
       a = feature(r, "Researched")
       delegate(ctx, "app-research", tie(a, "research"))
-      {:ok, held} = Store.hold(ctx.db)
+      {:ok, held} = await(fn -> Store.hold(ctx.db) end)
 
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
@@ -387,7 +387,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       r = ctx.records
       a = feature(r, "Researched")
       delegate(ctx, "app-research", tie(a, "research"))
-      {:ok, held} = Store.hold(ctx.db)
+      {:ok, held} = await(fn -> Store.hold(ctx.db) end)
 
       ExUnit.CaptureLog.capture_log(fn ->
         Records.cue(r, %{topic: "delegates:#{@host}"})

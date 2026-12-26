@@ -241,7 +241,7 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     mover = mover()
     plan(ctx, :begin, [{:tell, self()}])
     plan(ctx, :settle, [{:busy, self()}])
-    {:ok, held} = Store.hold(ctx.mover_opts[:sessions_db])
+    {:ok, held} = await(fn -> Store.hold(ctx.mover_opts[:sessions_db]) end)
     assert {:ok, %{act: act}} = refresh()
     assert_receive {:begin_answer, {:unknown, _}}, scaled(20_000)
     assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)

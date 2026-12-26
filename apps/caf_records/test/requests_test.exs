@@ -294,7 +294,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     test "a sweep is skipped, a call answers store_busy, and the next tick files", ctx do
       prompt(ctx, "s1", "Fix the login page.")
       event(ctx, "s1", "SessionEnd", %{"reason" => "other"})
-      {:ok, held} = CodingAgentFramework.Store.hold(ctx.db)
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.db) end)
 
       log =
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
@@ -348,7 +348,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   # Records started while another connection holds the write lock, which is let go after both
   # reads of its start were skipped.
   defp start_held(ctx) do
-    {:ok, held} = CodingAgentFramework.Store.hold(ctx.db)
+    {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.db) end)
 
     {records, log} =
       ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->

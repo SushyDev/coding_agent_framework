@@ -852,7 +852,7 @@ defmodule CodingAgentFramework.ServicesTest do
       File.rm!(Path.join(c.dir, "down"))
 
       {:ok, held} =
-        CodingAgentFramework.Store.hold(Path.join(c.opts[:dir], "services.db"))
+        await(fn -> CodingAgentFramework.Store.hold(Path.join(c.opts[:dir], "services.db")) end)
 
       skips =
         skips_of(pid, "Services", fn ->

@@ -529,7 +529,7 @@ defmodule CodingAgentFramework.RegistryTest do
       assert_receive {:cue, %{topic: "registry:test:a", ids: []}}, 10_000
       put(dir, "1.json", JSON.encode!(%{pid: 1, sessionId: "s1"}))
 
-      {:ok, held} = Store.hold(db)
+      {:ok, held} = TestHost.await(fn -> Store.hold(db) end)
 
       # A tick's read ends in its own time (F-847), so each tick is sent once the last was counted.
       skipped = fn n ->

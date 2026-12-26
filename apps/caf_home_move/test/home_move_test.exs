@@ -303,7 +303,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   test "a home a tree holds is refused", c do
     lock = Path.join(c.old, "home.lock")
     File.write!(lock, "")
-    {:ok, held} = Store.hold(lock)
+    {:ok, held} = CodingAgentFramework.TestHost.await(fn -> Store.hold(lock) end)
     assert HomeMove.run(c.move) == {:refused, {:not_drained, [{:home_held, lock}]}}
     Sqlite3.close(held)
   end
@@ -986,7 +986,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     assert {:ok, steps} = Task.await(task, test_timeout())
     assert {"verify", :passed} in steps
-    {:ok, held} = Store.hold(Path.join(c.new, "home.lock"))
+
+    {:ok, held} =
+      CodingAgentFramework.TestHost.await(fn -> Store.hold(Path.join(c.new, "home.lock")) end)
+
     Store.let_go(held)
   end
 

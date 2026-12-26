@@ -2927,7 +2927,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       # The start's settle and its seat pass end first (F-739: they run after the start), so
       # only the cues below meet the held lock.
       _ = :sys.get_state(delegates, 10_000)
-      {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+      {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end)
 
       skips =
         skips_of(delegates, "Delegates", fn ->
@@ -2964,7 +2964,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         end
 
         file = if unquote(owed) == :table, do: "caf.db", else: "acts.db"
-        {:ok, held} = Store.hold(Path.join(ctx.dir, file))
+        {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, file)) end)
         wait = [timeout: scaled(20_000)]
 
         {delegates, log} =

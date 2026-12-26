@@ -58,7 +58,7 @@ defmodule CodingAgentFramework.WatchTest do
 
     holder =
       spawn_link(fn ->
-        {:ok, held} = Store.hold(db)
+        {:ok, held} = await(fn -> Store.hold(db) end)
         send(me, :held)
         receive(do: (:let_go -> Store.let_go(held)))
         send(me, :let_go)
@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.WatchTest do
     assert_receive :let_go, scaled(5_000)
     assert {:ok, %{status: "open"}} = Watch.record(watch, symptom("k1"))
 
-    {:ok, held} = Store.hold(db)
+    {:ok, held} = await(fn -> Store.hold(db) end)
     began = System.monotonic_time(:millisecond)
     assert Watch.record(watch, symptom("k2"), timeout: scaled(10_000)) == {:unknown, :store_busy}
     ms = System.monotonic_time(:millisecond) - began
