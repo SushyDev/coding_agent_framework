@@ -19,11 +19,14 @@
 (*                                                                         *)
 (* While the new job is not sent and the lost job's host answers, the run  *)
 (* goes back (`Back`), whether that job is read alive or ended. The        *)
-(* request's row is dropped, its lease, if it had one, is given back, the  *)
-(* old lease's lost mark is cleared (`Found`), and the log goes on from    *)
-(* the line where it stopped. The old lease is neither released nor taken  *)
-(* again: it was held all along. A host that expired again before `Found`  *)
-(* keeps its mark, and the run asks the pool again.                        *)
+(* request's row is dropped, its lease, if it had one, is given back, and  *)
+(* the log goes on from the line where it stopped (`Found`). The old lease *)
+(* is neither released nor taken again: it was held all along.             *)
+(*                                                                         *)
+(* The Scheduler clears the lost mark at a good beat of the host           *)
+(* (`Clear`), whatever the run does. A host may answer the run's reads     *)
+(* before its next good beat: the run then follows its job under a marked  *)
+(* lease, and asks the pool again only if the host stops answering first.  *)
 (*                                                                         *)
 (* Once the new job is sent, the older one is asked to stop, in the step   *)
 (* that writes the send, so a restart loses no stop. It is stopped once    *)
@@ -71,7 +74,7 @@ Breaks == {
     "FenceAtGrant",   \* an older job's end is stale once a newer job is granted, not sent
     "OldRunsOn",      \* the older job is not stopped once the newer one is sent
     "StopAtGrant",    \* the older job is stopped at the newer grant, before its send
-    "MarkStays",      \* the lost mark stays on the lease of a job followed again
+    "MarkStays",      \* the lost mark stays on a lease through its host's good beats
     "AdoptRequest",   \* after a restart the follow takes the job its row names
     "EndUnread",      \* an end read while the run waited is given with no log and no files
     "FromStart",      \* a job followed again has its log read from its first line
@@ -112,7 +115,7 @@ VARIABLES
     lease,   \* j -> "no", "held" or "free"
     freed,   \* j -> how often its units were given back
     mark,    \* j -> its lease is marked lost
-    spell,   \* j -> its host expired since the run last went back to it (a record)
+    spell,   \* j -> its host expired since the Scheduler last read a good beat (a record)
     stop,    \* j -> its row asks its stop
     wrote,   \* j -> the lines its job wrote
     off,     \* j -> the lines of it read
@@ -225,6 +228,14 @@ Lose(j) ==
     /\ host[on[j]] = "expired"
     /\ mark' = [mark EXCEPT ![j] = TRUE]
     /\ UNCHANGED <<hvars, row, on, job, lease, freed, spell, stop, wrote, rvars>>
+
+\* The mark of a lease is cleared at its host's next good beat.
+Clear(j) ==
+    /\ Works
+    /\ Held(j) /\ host[on[j]] = "up" /\ (mark[j] \/ spell[j])
+    /\ mark' = [mark EXCEPT ![j] = @ /\ Break = "MarkStays"]
+    /\ spell' = [spell EXCEPT ![j] = FALSE]
+    /\ UNCHANGED <<hvars, row, on, job, lease, freed, stop, wrote, rvars>>
 
 \* The queue grants the request a host that answers and where no lease of the run is, once the
 \* unit it needs is free.
@@ -363,14 +374,11 @@ Back ==
     /\ IF Break = "DropFreesOld" THEN Give(cur) ELSE UNCHANGED <<lease, freed>>
     /\ UNCHANGED <<hvars, on, job, mark, spell, stop, wrote, shown, cur, req, ends, out, unit, other, downs>>
 
-\* The old lease's lost mark is cleared, unless its host expired again, and the job is followed.
+\* The old job is followed again.
 Found ==
     /\ run = "back"
-    /\ mark' = [mark EXCEPT ![cur] = @ /\ (host[on[cur]] = "expired" \/ Break = "MarkStays")]
-    /\ spell' = [spell EXCEPT ![cur] = (host[on[cur]] = "expired")]
     /\ run' = "follow"
-    /\ UNCHANGED <<hvars, row, on, job, lease, freed, stop, wrote,
-                   off, shown, cur, req, ends, out, line, unit, other, downs>>
+    /\ UNCHANGED <<hvars, jvars, off, shown, cur, req, ends, out, line, unit, other, downs>>
 
 \* The end the row holds is given: with the whole log and the files while the host answers, and
 \* as a code unread when it does not. Under EndUnread a run that waits is given it unread.
@@ -425,7 +433,7 @@ Late ==
 
 Next ==
     \/ \E h \in Hosts : Quiet(h) \/ Expire(h) \/ Answer(h)
-    \/ \E j \in Ids : Write(j) \/ End(j) \/ Lose(j) \/ Release(j) \/ ReleaseLost(j)
+    \/ \E j \in Ids : Write(j) \/ End(j) \/ Lose(j) \/ Clear(j) \/ Release(j) \/ ReleaseLost(j)
     \/ \E j \in Ids, h \in Hosts : Grant(j, h)
     \/ \E j \in Ids : Send(j) \/ Refuse(j) \/ Kill(j) \/ ReadEnd(j)
     \/ Other
@@ -487,7 +495,7 @@ OldStops ==
 \* The run's job is never stopped for a newer one that was not sent.
 LastIsKept == [][\A j \in Ids : job[j] = "running" /\ job'[j] = "killed" => j # Last]_vars
 
-\* A run asks the pool again only for an expiry of its host since it last went back to the job.
+\* A run asks the pool again only for an expiry of its host with no good beat after it.
 LostIsExpired ==
     [][run = "follow" /\ run' = "waits" => spell[cur]]_vars
 

@@ -119,7 +119,7 @@ defmodule CodingAgentFramework.Scheduler do
   which still gates the requests on this host. A pool host takes only pool requests: one
   named by `where: %{host: name}` is refused `{:pool_host, name}`, so no host is counted by
   both. At each check a lease on a pool host whose beat expired is marked `lost_at` and keeps
-  its room; its holder's end releases it as any lease, or, once its host has been expired for
+  its room, and the mark is cleared at the host's next good beat (F-913); its holder's end releases it as any lease, or, once its host has been expired for
   the pool's `lost` ms, it is released `host_lost`. A host a placement found away
   (`away/3`, F-394) is passed over, as a late beat is, until a beat of it written after the
   mark. A pool request may name its `run:` (F-399) and its `copy:` (F-400, the key of the copy
@@ -2063,6 +2063,8 @@ defmodule CodingAgentFramework.Scheduler do
   # Pool.tla's Expire and ReleaseLost: a lease on a pool host whose beat expired is marked lost
   # and keeps its room; once the host has been expired for the pool's `lost` bound it is
   # released `host_lost`. Its holder's end, read as for any lease, releases it before that.
+  # LostJob.tla's Clear (F-913): a good beat of the host clears the mark, so a job that ran on
+  # through a short outage is not lost again at its next failed read.
   defp lose(%{pool: nil} = s), do: {:ok, s}
 
   defp lose(s) do
@@ -2073,14 +2075,20 @@ defmodule CodingAgentFramework.Scheduler do
         {:ok, s}
 
       pool ->
-        {lose, release} = Pool.lost(beats(s), pool, t, s.pool.lost)
+        {lose, clear, release} = Pool.lost(beats(s), pool, t, s.pool.lost)
 
         lost = fn l, s ->
           if Table.lose(s.db, l.id, t) == :lost, do: announce(s, l.id)
           s
         end
 
-        with {:ok, s} <- steps(s, lose, lost) do
+        cleared = fn l, s ->
+          if Table.clear_lost(s.db, l.id) == :cleared, do: announce(s, l.id)
+          s
+        end
+
+        with {:ok, s} <- steps(s, lose, lost),
+             {:ok, s} <- steps(s, clear, cleared) do
           steps(s, release, fn l, s ->
             released(s, Table.release(s.db, l.id, "host_lost", t), l.id)
             forget(s, l.id)

@@ -19,7 +19,8 @@ defmodule CodingAgentFramework.Jobs.Table do
   and `began` when its start was sent, wall-clock ms. `clone` is the name of the run's own
   database on its host (F-372, `CodingAgentFramework.Jobs.Database`) while it may be there, and
   empty once it was dropped. `run` is the run the job is a grant of, when its caller named one
-  (F-371; else the job is its own run), and `stale` the run's current fence when the job's end
+  (F-371; else the job is its own run), and `stale` the run's current fence, the greatest
+  lease of its jobs sent, when the job's end
   was read under an older one: the end is the row's own, never the run's. `late` is then
   `stale`: the end is not handed on.
   `record` is what the sync recorded of the paths the run fetches (F-456): the fetch of an end

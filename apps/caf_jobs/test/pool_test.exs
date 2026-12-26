@@ -651,6 +651,136 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
   end
 
+  # F-913, `LostJob.tla`: a run's lost job whose host is back while the newer job is not sent.
+  describe "a lost job that comes back" do
+    # Its job on b waits in the template's migration for the test's `go-migrate`: granted, its
+    # host written on its row, and nothing sent.
+    defp gated(c) do
+      gate = Path.join(c.dir, "go-migrate")
+
+      migrate =
+        ~s|: > "#{c.dir}/migrating"; i=0; while [ ! -e "#{gate}" ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done; | <>
+          "for f in migrations/*.sql; do #{program!(:psql)} -X -q -f \"$f\" || exit 1; done"
+
+      %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
+    end
+
+    defp granted_on_b(c) do
+      cb = fn more ->
+        pool([where: %{project: "p", name: "cb"}, alone: true, run: "cb"] ++ more)
+      end
+
+      lost_on_a(c, cb)
+      beat(c, "b", free_cores: 1)
+      me = self()
+      spawn_link(fn -> send(me, {:new, run(c, "cb-2", cb.(db: gated(c)))}) end)
+      migrating = Path.join(c.dir, "migrating")
+      {:ok, _} = await(fn -> if File.exists?(migrating), do: {:ok, :granted} end, scaled(10_000))
+      assert %{state: "asked", host: "b", lease: lease} = row(c, "cb-2")
+      assert is_integer(lease)
+    end
+
+    defp settled(c, id) do
+      ended = fn ->
+        Jobs.cue(c.jobs, %{topic: "jobs"})
+        with %{state: state} = row when state != "running" <- row(c, id), do: {:ok, row}
+      end
+
+      {:ok, row} = await(ended, scaled(5_000))
+      row
+    end
+
+    test "Back, Found: the newer job is withdrawn, and the older one's end is waited for", c do
+      granted_on_b(c)
+      assert {:ok, :withdrawn} = Jobs.withdraw(c.jobs, "cb-2")
+      assert {:ok, :withdrawn} = Jobs.withdraw(c.jobs, "cb-2")
+      assert %{state: "refused", reason: "withdrawn", late: nil} = row(c, "cb-2")
+      assert {:ok, %{host: "b"}} = released(c, "cb-2")
+      assert {:refused, {:not_sent, "cb-2"}} = Jobs.await(c.jobs, "cb-2", [])
+
+      # Its send comes too late: refused by the row, and nothing runs on b.
+      File.write!(Path.join(c.dir, "go-migrate"), "")
+      assert_receive {:new, {:refused, _}}, 20_000
+
+      # The older one was held all along, its mark cleared by its host's good beat.
+      cleared = fn -> if lease_of(c, "wait-cb-1").lost_at == nil, do: {:ok, :cleared} end
+      assert {:ok, _} = await(cleared, scaled(5_000))
+      assert lease_of(c, "wait-cb-1").released_at == nil
+
+      me = self()
+      spawn_link(fn -> send(me, {:old, Jobs.await(c.jobs, "wait-cb-1", lease_read: 300)}) end)
+      waited = fn -> if row(c, "wait-cb-1").late == nil, do: {:ok, :waited} end
+      {:ok, _} = await(waited, scaled(5_000))
+      assert {:refused, {:awaited, "wait-cb-1"}} = Jobs.await(c.jobs, "wait-cb-1", [])
+      File.write!(Path.join(c.dir, "go"), "")
+      assert_receive {:old, {:ok, %{exit: 0, log: log}}}, 20_000
+      assert String.starts_with?(log, Path.join(c.dir, "a") <> "/")
+
+      assert %{state: "exited", late: nil, stale: nil} = row(c, "wait-cb-1")
+      assert {:ok, %{id: "wait-cb-1"}} = Jobs.result(c.jobs, "cb")
+      assert {:ok, %{released_by: by}} = released(c, "wait-cb-1")
+      assert by != "host_lost"
+      refute ran?(c, "cb-2")
+
+      # A row that holds its end answers from it.
+      assert {:ok, %{exit: 0, log: ^log}} = Jobs.await(c.jobs, "wait-cb-1", [])
+    end
+
+    test "FenceAtGrant, SendAfterEnd: the older job's end is the run's while the newer is not sent, and the send is refused",
+         c do
+      granted_on_b(c)
+      File.write!(Path.join(c.dir, "go"), "")
+      assert %{state: "exited", stale: nil} = settled(c, "wait-cb-1")
+
+      File.write!(Path.join(c.dir, "go-migrate"), "")
+      assert_receive {:new, {:refused, {:run_ended, "wait-cb-1"}}}, 20_000
+      assert %{state: "refused", reason: "run_ended", began: nil} = row(c, "cb-2")
+      assert {:ok, _} = released(c, "cb-2")
+      refute ran?(c, "cb-2")
+      assert {:ok, %{id: "wait-cb-1"}} = Jobs.result(c.jobs, "cb")
+    end
+
+    test "OldStops: once the newer job is sent, it is not withdrawn, and the older one is stopped",
+         c do
+      granted_on_b(c)
+      assert %{state: "running", cancel: nil} = row(c, "wait-cb-1")
+
+      File.write!(Path.join(c.dir, "go-migrate"), "")
+      assert_receive {:new, {:ok, %{exit: 0}}}, 20_000
+      %{lease: newer} = row(c, "cb-2")
+      assert {:refused, {:sent, "exited"}} = Jobs.withdraw(c.jobs, "cb-2")
+
+      assert %{state: "canceled", stale: ^newer} = settled(c, "wait-cb-1")
+      assert {:ok, _} = released(c, "wait-cb-1")
+      refute ran?(c, "wait-cb-1")
+      assert {:ok, %{id: "cb-2"}} = Jobs.result(c.jobs, "cb")
+      assert {:refused, {:no_job, "cb-3"}} = Jobs.withdraw(c.jobs, "cb-3")
+    end
+
+    # A host that answers reads while its beats fail: the lease is marked, and the run stays.
+    test "a job whose host answers is not lost by its lease's mark, which a good beat clears",
+         c do
+      me = self()
+      Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+      spawn_link(fn -> send(me, {:answer, run(c, "wait-m1", pool(lease_read: 200))}) end)
+      {:ok, _} = running(c, "wait-m1")
+
+      Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
+      marked = fn -> if lease_of(c, "wait-m1").lost_at, do: {:ok, :marked} end
+      assert {:ok, _} = await(marked, scaled(5_000))
+      # Several slices read the job live under the marked lease.
+      refute_receive {:answer, _}, 1_000
+      assert lease_of(c, "wait-m1").lost_at
+      assert %{state: "running", late: nil} = row(c, "wait-m1")
+
+      beat(c, "a")
+      cleared = fn -> if lease_of(c, "wait-m1").lost_at == nil, do: {:ok, :cleared} end
+      assert {:ok, _} = await(cleared, scaled(5_000))
+      File.write!(Path.join(c.dir, "go"), "")
+      assert_receive {:answer, {:ok, %{exit: 0}}}, 10_000
+    end
+  end
+
   test "too long for the pool: refused before any row", c do
     assert {:refused, :too_long_for_pool} = run(c, "t1", pool(timeout: 600_000))
     assert {:refused, {:no_job, "t1"}} = Jobs.row(c.jobs, "t1")

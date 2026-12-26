@@ -3142,6 +3142,8 @@ any reply does (new-4).
     stays expired for the pool's `lost` bound (one hour by default, a placeholder that must
     pass every job's own timeout, since a job's wrapper ends it on its host) has its leases
     released `host_lost` (`Pool.tla`'s `Gone` and `ReleaseLost`, rule `RunningKeepsLease`).
+    The mark is cleared at the host's next good beat (F-913, `LostJob.tla`'s `Clear`). A job
+    whose host answers its reads stays followed under a marked lease.
     **A pool job asks its own lease** (F-387, `RemotePlace.tla`'s `PoolSpec`): `Jobs.run/6`'s
     `lease: %{where: :pool, needs:, key:, class:, module:, units:}`. Its row is written `asked`
     with no host, and the grant's host is written on it with the lease, in the one step that
@@ -3249,13 +3251,21 @@ any reply does (new-4).
     **A result is fenced** (F-371, `Pool.tla`'s `Read` and `ResultIsNewest`, `RemoteRun.tla`'s
     `RemoteRun_Regrant`): a run granted again is a new job of the same run (`Jobs.run/6`'s
     `run:`) under a newer lease, and each job's row keeps its lease id. A job's end, and the
-    fetch after it, are the run's only while its fence is the greatest its run's rows hold;
+    fetch after it, are the run's only while its fence is the greatest of its run's jobs sent (a
+    grant with nothing sent does not count, F-913; one on the workstation does);
     under an older one the end is the row's own, `stale`, its lease still released, its call
     answered `{:unknown, {:stale, fence}}` with nothing fetched, and an owed one is not handed
-    on. A grant is written on its row only while the run holds no end, else refused
-    `run_ended`. Both compares are one step in `Jobs`' process, so no grant follows the run's
+    on. A grant is written on its row, and its job sent, only while the run holds no end, else
+    refused `run_ended`. Each compare is one step in `Jobs`' process, so no job follows the run's
     end, and a late end under the current fence (its caller gone, the run queued again, or its
     new request refused at its deadline) is the run's, handed to `on_late_end` as any late end.
+    **A lost job that comes back** (F-913, `LostJob.tla`). A lost job may run on, and holds its
+    lease, so the run's new request may wait for a unit that only this job holds. While the new
+    job is not sent, its caller may take it back (`Jobs.withdraw/2`) and wait for the older
+    one again (`Jobs.await/3`): its end is the run's, with its fetch. The withdrawal and the
+    send are each one step in `Jobs`' process, so the first wins. The step that writes the send
+    asks each older job of the run to stop, in one transaction; it is stopped once its host
+    answers. `Runs.Remote` does not go back yet: that is F-913's next unit.
   - **The workstation as a pool member** (F-619, `Pool.tla`'s shape "ws", `GrantWs`,
     `WsRoomHolds`, `LandingNotPassed`). The config's workstation entry may say `pool: true`, with
     `has:` labels (`Config`'s `workstation_pool`), beside at least one pool host. The grant then
@@ -8438,7 +8448,12 @@ starts at the read) and `FollowUnsent` (a run with nothing sent is followed, not
 with crashes, a KILL at any step and a second wrapper under the same run id. `CancelTaken`: once
 the trap's first step ran, the run's job is over for good. `OnlyAsked`: no other run is canceled.
 `NoStartOnceKept`: a canceled row starts nothing. `MarksGo`: no mark stays for ever. Seven Breaks
-each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
+each remove one rule. `LostJob.tla` (F-913) models a pool run whose host was lost and came back:
+its older job, its new request, the lost mark, the one unit both may need, and one restart.
+`FollowsLast` (the run follows the last job sent), `OneEnd`, `StaleIsOld` (an end is stale only
+once a newer job was sent), `LastIsKept` (no job is stopped for one not sent), `FreedOnce` and
+`RunningHoldsRoom` hold in each state. `LostIsFollowed` and `OldStops` hold in time. Its fifteen
+Breaks each remove one rule. `RunOwner.tla` (F-879) models the two reads that prove a run's owner while
 the wrapper may end and its pid be used again: `EndedByOwner` (only the true owner's `kill_own`
 ends the run) and `OwnerKnown` (a wrapper there at both reads has its owner). Its Breaks take the
 copy's name, the typed name, or the pid with no start time.

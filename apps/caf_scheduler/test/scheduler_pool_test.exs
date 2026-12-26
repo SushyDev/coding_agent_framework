@@ -287,14 +287,23 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert %{lost_at: lost, released_at: nil} = row(s, id)
     assert lost == now(ctx)
 
-    # The host answers again with its cores free: the lost lease still holds them.
+    # The host answers again with its cores free: the lease still holds them, and a good beat
+    # clears its mark (F-913, `LostJob.tla`'s Clear), announced once.
     beat(ctx, "a", cores: 2, free_cores: 2)
     assert {:queued, %{id: "r2"}} = Scheduler.request(s, pool("r2", %{cores: 2}))
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert %{lost_at: nil, released_at: nil} = row(s, id)
+    assert_receive {:cue, %{ids: [^id]}}
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert %{lost_at: nil} = row(s, id)
+    refute_received {:cue, %{ids: [^id]}}
 
-    # It expires again, and past the bound its lost lease is released `host_lost`.
+    # It expires again: marked again, and past the bound its lease is released `host_lost`.
     at(ctx, now(ctx) + 2_000)
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    refute row(s, id).released_at
+    assert %{lost_at: again, released_at: nil} = row(s, id)
+    assert again == now(ctx)
+    assert_receive {:cue, %{ids: [^id]}}
     at(ctx, now(ctx) + 10_000)
     Scheduler.cue(s, %{topic: "jobs:ws"})
     assert_receive {:cue, %{ids: [^id]}}

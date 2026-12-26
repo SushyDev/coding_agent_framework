@@ -382,7 +382,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert Enum.all?(rows -- [row(c, last)], &(&1.host == "b" and &1.reason == "host_away"))
   end
 
-  test "Regrant: a run whose host goes quiet and expires is asked again under its next job id, and the older end is stale",
+  test "Regrant: a run whose host goes quiet and expires is asked again under its next job id, and the older job is stopped",
        c do
     beat(c, "a", free_cores: 8)
     on_exit(fn -> signal(c, "a", "CONT") end)
@@ -400,10 +400,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     %{lease: newer} = row(c, "run-toolu_l1-2")
     assert {:ok, %{id: "run-toolu_l1-2"}} = Jobs.result(c.jobs, "run-toolu_l1")
 
-    # The host comes back and the older job ends there: its end is its row's, stale.
-    File.write!(Path.join(c.dir, "go"), "")
+    # The host comes back with the older job still running there: it is stopped, since the newer
+    # was sent (F-913), and its end is its row's, stale.
     signal(c, "a", "CONT")
-    assert {:ok, %{state: "exited", stale: ^newer}} = await_row(c, "run-toolu_l1-1", & &1.stale)
+    assert {:ok, %{state: "canceled", stale: ^newer}} = await_row(c, "run-toolu_l1-1", & &1.stale)
     assert {:ok, %{id: "run-toolu_l1-2"}} = Jobs.result(c.jobs, "run-toolu_l1")
   end
 
