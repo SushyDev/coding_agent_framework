@@ -22,11 +22,14 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
       {:ok, streams} = Stream.Table.open(path)
       fold = fold(turns)
       for n <- 1..@agents, do: agent(db, streams, n, fold)
-      node = start(path, turns)
+      {node, link} = start(path, turns)
 
-      # The first look tells every turn.
+      # The first look tells every turn, and those after it find nothing to tell.
       {first, _} = :timer.tc(fn -> look(node) end)
+      {:ok, %{written: told}} = Link.Node.status(link)
+      assert told >= @agents * turns
       times = for _ <- 1..@rounds, do: elem(:timer.tc(fn -> look(node) end), 0)
+      assert {:ok, %{written: ^told}} = Link.Node.status(link)
       times = Enum.sort(times)
       kb = div(byte_size(:erlang.term_to_binary(fold)), 1024)
 
@@ -65,7 +68,7 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
       launch: fn _ -> {:refused, :no_checkout} end
     ]
 
-    start_supervised!(%{id: {:node, turns}, start: {Sessions.Node, :start_link, [opts]}})
+    {start_supervised!(%{id: {:node, turns}, start: {Sessions.Node, :start_link, [opts]}}), link}
   end
 
   defp agent(db, streams, n, fold) do
@@ -78,13 +81,14 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
       role: "delegate",
       kind: "delegate",
       account: "work",
+      socket: "d#{n}",
       session_id: "s#{n}",
       start_order: "a:#{n}:1",
       started_at: now,
       updated_at: now
     )
 
-    delegate = %{socket: "d#{n}", transcript: nil, fold: fold}
+    delegate = %{socket: "d#{n}", transcript: "/t/s#{n}.jsonl", fold: fold}
     Stream.Table.write(streams, "h", [{"s#{n}", delegate}], nil)
   end
 
