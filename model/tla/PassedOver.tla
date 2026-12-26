@@ -24,11 +24,15 @@
 (* 6. At a late fact the instance takes the message out of the mail, as    *)
 (*    delivered. If another agent has it by then, it can't be taken back:  *)
 (*    the sender is told that it went in twice.                            *)
+(* 7. The link and the mail are two writers. The link stores the last word *)
+(*    on each message, in the commit that applies the fact. The mail reads *)
+(*    it in a step of its own. An order for the message clears the word in *)
+(*    its own commit, and the mail hands no message on whose word is late. *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Stream and Stream.Fold (the state of a      *)
 (* message), Sessions.Orders and Sessions.Node (the outcome and the word)  *)
-(* and Sessions.Facts (the late fact). Sessions.Hosts, on the instance's   *)
-(* side, does not exist yet.                                               *)
+(* and Sessions.Facts (the late fact), and Sessions.Hosts (the word, on    *)
+(* the instance's side). That Mailbox reads the word does not exist yet.   *)
 (*                                                                         *)
 (* What it abstracts. One session on the node, and one other agent that    *)
 (* takes a message at once. How a line is spooled, claimed and judged is   *)
@@ -72,7 +76,9 @@ Breaks == {
     "LateLost",         \* which messages may turn up is in memory only, and a restart loses it
     "LateStaysInMail",  \* at a late fact the message stays in the mail
     "TwiceSilent",      \* a late fact on a message that another agent has is dropped
-    "UnknownIsBack"     \* the instance gives a message back to the mail after `unknown`
+    "UnknownIsBack",    \* the instance gives a message back to the mail after `unknown`
+    "WordKept",         \* an order leaves the word of the order before it
+    "HandsUnread"       \* the mail hands a message on without a look at its word
 }
 
 ASSUME Break \in Breaks
@@ -85,7 +91,8 @@ VARIABLES
     mail,      \* m -> "due" (in the mail), "sent" (an order), "other" (another agent has it),
                \*      "done", or "unknown" (the sender is told so)
     hands,     \* m -> the orders written for it
-    lateKnown, \* the messages whose late fact is applied
+    word,      \* the link's table: m -> the last word on it: "none", its order's outcome, or "late"
+    lateKnown, \* ghost: the messages whose late fact is applied
     twiceTold, \* the messages whose sender knows that they went in twice
     \* the link: the facts on their way, oldest first
     facts,
@@ -108,7 +115,7 @@ VARIABLES
     byPerson,  \* the messages that a person sent again
     blocked    \* the messages refused because an old one was in the way
 
-instance == <<mail, hands, lateKnown, twiceTold>>
+instance == <<mail, hands, word, lateKnown, twiceTold>>
 node == <<up, restarts, ord, unsure, mem>>
 session == <<alive, resumes, line, limbo, heard>>
 ghosts == <<turns, others, judged, byPerson, blocked>>
@@ -116,6 +123,7 @@ vars == <<instance, facts, node, fold, session, ghosts>>
 
 Init ==
     /\ mail = [m \in Msgs |-> "due"] /\ hands = [m \in Msgs |-> 0]
+    /\ word = [m \in Msgs |-> "none"]
     /\ lateKnown = {} /\ twiceTold = {} /\ facts = <<>>
     /\ up = TRUE /\ restarts = 0 /\ ord = [m \in Msgs |-> "none"] /\ unsure = {} /\ mem = {}
     /\ fold = [m \in Msgs |-> "none"]
@@ -126,41 +134,56 @@ Init ==
 -----------------------------------------------------------------------------
 (* The instance *)
 
+\* The mail's look at the word, in the step that hands the message on.
+MayGo(m) == word[m] # "late" \/ Break = "HandsUnread"
+
 \* An order for this session. One message has one order at a time.
 Sends(m) ==
-    /\ mail[m] = "due" /\ hands[m] < MaxHands /\ ord[m] \in {"none", "settled"}
+    /\ mail[m] = "due" /\ hands[m] < MaxHands /\ ord[m] \in {"none", "settled"} /\ MayGo(m)
     /\ mail' = [mail EXCEPT ![m] = "sent"] /\ hands' = [hands EXCEPT ![m] = @ + 1]
+    /\ word' = IF Break = "WordKept" THEN word ELSE [word EXCEPT ![m] = "none"]
     /\ ord' = [ord EXCEPT ![m] = "stored"]
     /\ UNCHANGED <<lateKnown, twiceTold, facts, up, restarts, unsure, mem, fold, session, ghosts>>
 
 \* A message that came back goes to another agent, which takes it.
 SendsElsewhere(m) ==
-    /\ mail[m] = "due" /\ hands[m] > 0
+    /\ mail[m] = "due" /\ hands[m] > 0 /\ MayGo(m)
     /\ mail' = [mail EXCEPT ![m] = "other"] /\ others' = [others EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<hands, lateKnown, twiceTold, facts, node, fold, session, turns, judged, byPerson,
-                   blocked>>
+    /\ UNCHANGED <<hands, word, lateKnown, twiceTold, facts, node, fold, session, turns, judged,
+                   byPerson, blocked>>
 
 \* A person reads that the outcome is unknown, and sends the message again.
 PersonSends(m) ==
     /\ mail[m] = "unknown"
     /\ mail' = [mail EXCEPT ![m] = "due"] /\ byPerson' = byPerson \union {m}
-    /\ UNCHANGED <<hands, lateKnown, twiceTold, facts, node, fold, session, turns, others, judged,
-                   blocked>>
+    /\ UNCHANGED <<hands, word, lateKnown, twiceTold, facts, node, fold, session, turns, others,
+                   judged, blocked>>
 
+\* The link applies a fact: the word on its message.
 Applies ==
     /\ facts # <<>> /\ facts' = Tail(facts)
     /\ LET k == Head(facts)[1]
            m == Head(facts)[2]
-       IN /\ mail' = [mail EXCEPT ![m] =
-                CASE k = "done" -> "done"
-                  [] k = "refused" -> "due"
-                  [] k = "unknown" -> IF Break = "UnknownIsBack" THEN "due" ELSE "unknown"
-                  [] k = "late" -> IF @ \in {"due", "unknown"} /\ Break # "LateStaysInMail"
-                                     THEN "done" ELSE @]
+       IN /\ word' = [word EXCEPT ![m] = k]
           /\ lateKnown' = IF k = "late" THEN lateKnown \union {m} ELSE lateKnown
-          /\ twiceTold' = IF k = "late" /\ mail[m] = "other" /\ Break # "TwiceSilent"
-                            THEN twiceTold \union {m} ELSE twiceTold
-    /\ UNCHANGED <<hands, node, fold, session, ghosts>>
+    /\ UNCHANGED <<mail, hands, twiceTold, node, fold, session, ghosts>>
+
+\* The mail takes the word. A word it took already changes nothing.
+MailReads(m) ==
+    LET k == word[m]
+        late == k = "late" /\ Break # "LateStaysInMail"
+    IN /\ k # "none"
+       /\ mail' = [mail EXCEPT ![m] =
+             CASE @ = "sent" /\ k \in {"done", "late"} -> "done"
+               [] @ = "sent" /\ k = "refused" -> "due"
+               [] @ = "sent" /\ k = "unknown" ->
+                    IF Break = "UnknownIsBack" THEN "due" ELSE "unknown"
+               [] @ \in {"due", "unknown"} /\ late -> "done"
+               [] OTHER -> @]
+       /\ twiceTold' = IF k = "late" /\ mail[m] = "other" /\ Break # "TwiceSilent"
+                         THEN twiceTold \union {m} ELSE twiceTold
+       /\ <<mail', twiceTold'>> # <<mail, twiceTold>>
+       /\ UNCHANGED <<hands, word, lateKnown, facts, node, fold, session, ghosts>>
 
 -----------------------------------------------------------------------------
 (* The node *)
@@ -285,13 +308,13 @@ Resumes ==
 Next ==
     \/ Applies \/ NodeDies \/ NodeStarts \/ Exits \/ Resumes
     \/ \E m \in Msgs :
-         \/ Sends(m) \/ SendsElsewhere(m) \/ PersonSends(m) \/ Begins(m) \/ Handed(m) \/ Settles(m)
+         \/ Sends(m) \/ SendsElsewhere(m) \/ PersonSends(m) \/ MailReads(m) \/ Begins(m) \/ Handed(m) \/ Settles(m)
          \/ SettlesEarly(m) \/ Word(m) \/ TellsLate(m) \/ Claims(m) \/ Takes(m) \/ TurnsUp(m)
 
 Fairness ==
     /\ WF_vars(Applies) /\ WF_vars(NodeStarts)
     /\ \A m \in Msgs : /\ WF_vars(Begins(m)) /\ WF_vars(Handed(m)) /\ WF_vars(Settles(m))
-                       /\ WF_vars(Word(m)) /\ WF_vars(TellsLate(m))
+                       /\ WF_vars(Word(m)) /\ WF_vars(TellsLate(m)) /\ WF_vars(MailReads(m))
                        /\ WF_vars(Claims(m)) /\ WF_vars(Takes(m))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -302,6 +325,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ mail \in [Msgs -> {"due", "sent", "other", "done", "unknown"}]
     /\ hands \in [Msgs -> 0..MaxHands]
+    /\ word \in [Msgs -> {"none", "done", "refused", "unknown", "late"}]
     /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts
     /\ ord \in [Msgs -> {"none", "stored", "begun", "handed", "settled"}]
     /\ fold \in [Msgs -> {"none", "writing", "undelivered", "delivered", "passed"}]
