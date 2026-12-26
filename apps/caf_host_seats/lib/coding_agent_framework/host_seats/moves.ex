@@ -2,7 +2,8 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   @moduledoc """
   The process of an instance that moves the rows of `CodingAgentFramework.HostSeats` (F-891, unit 7e;
   `model/tla/HostSeat.tla` and `model/tla/HostGit.tla`). It takes a start that waits up to its order: it
-  sends trunk and the start's base to the host, makes the worktree there, and writes the order.
+  sends trunk and the start's base to the host, makes the worktree there, and writes the order. It fetches
+  what the agent committed, and after its end releases the branch and removes the worktree.
 
   Each host has a pass of its own, in a task with its own connection to the store, and at most one at a
   time. So a host that is off or slow holds up its own starts alone, and never one on this machine. A pass
@@ -17,8 +18,13 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   Before anything goes to the host, the pass asks whether the start could be ordered now. So one that
   waits for a seat, for the node's commit or for the end of quiet hours has nothing there.
 
+  After the starts that wait, the pass does the steps of git that others are due (`HostSeats.due/2`): the fetch
+  after a turn, after an end and after a person's word, then the release and the removal. They go on in quiet
+  hours, and whatever commit the node runs. What holds one up is `stuck` in its row. A host that has lost the
+  commit, or refuses a removal, is not asked again by itself: that waits for a person.
+
   A pass begins when the process starts, at `look/2`, and every `every:` ms for each host with a start that
-  waits. That is also how a step that failed is tried again. Each step does nothing when it was done before.
+  waits or is due a step. That is also how a step that failed is tried again. Each step does nothing when it was done before.
 
   A store that is busy, or can't be opened, ends neither this process nor a pass. One line is logged. The step
   stays owed, and is tried again after `every:`. This process itself never opens the store, so its start
@@ -66,7 +72,8 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
-  Something about `host` changed: a start was asked, its node was heard, a seat is free. A pass begins, or
+  Something about `host` changed: a start was asked, its node was heard, a seat is free, a turn ended, an end was
+  told, a person gave their word. A pass begins, or
   one more after the one that runs.
   """
   @spec look(GenServer.server(), String.t()) :: :ok
@@ -78,7 +85,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     keys = [:path, :commit, :host, :first, :notify, :timeout]
     given = for key <- keys, into: %{}, do: {key, Keyword.fetch!(opts, key)}
     {:ok, tasks} = Task.Supervisor.start_link()
-    # `list` is the task that reads which hosts have a start that waits.
+    # `list` is the task that reads which hosts have a start that waits or is due a step.
     s = %{given: given, tasks: tasks, every: every, list: nil, busy: %{}}
     {:ok, s, {:continue, :all}}
   end
@@ -123,7 +130,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   defp list(%{tasks: tasks, given: %{path: path}}) do
     task =
       Task.Supervisor.async_nolink(tasks, fn ->
-        read = fn db -> for row <- HostSeats.waiting(db), uniq: true, do: row.host end
+        read = fn db ->
+          for row <- HostSeats.waiting(db) ++ HostSeats.due(db), uniq: true, do: row.host
+        end
+
         {:hosts, stored(path, "the starts that wait", read) || []}
       end)
 
@@ -175,9 +185,95 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
       for %{host: ^host} = row <- HostSeats.waiting(db),
           do: not_now("the start of #{row.agent} on #{host}", fn -> start(s, row) end)
+
+      for %{host: ^host} = row <- HostSeats.due(db),
+          do: not_now("the work of #{row.agent} on #{host}", fn -> work(s, row) end)
     end)
 
     :passed
+  end
+
+  # One step after the other, each by the row as it is then.
+  defp work(s, row) do
+    case HostSeats.due(s.db, row.id) do
+      nil ->
+        :ok
+
+      {:release, start} ->
+        # Refused when its landing began meanwhile, which frees the branch itself.
+        with {:ok, _} <- Starts.release(s.db, start.id), do: went(s, row)
+
+      due ->
+        with {:ok, host} <- step(:host, s.host.(row.host)),
+             {:ok, place} <- place(host, row),
+             :ok <- git(s, place, due) do
+          went(s, row)
+        else
+          {:refused, {:waits, why}} -> stuck(s, row, why)
+        end
+    end
+  end
+
+  defp went(s, row) do
+    cue(s, row)
+    work(s, row)
+  end
+
+  defp stuck(s, row, why) do
+    {:ok, now} = HostSeats.stuck(s.db, row.id, why)
+    unless HostSeats.same_wait?(row.stuck, now.stuck), do: cue(s, row)
+  end
+
+  # `start` was read before the fetch began, so a word that came after it gets a fetch of its own.
+  defp git(s, place, {:fetch, start, asked}) do
+    case HostGit.fetch(place, start, timeout: s.timeout) do
+      {:ok, commit} ->
+        {:ok, now} = Starts.fetched(s.db, start.id, commit, start)
+        fetched(s, start, asked, moved(now))
+
+      {:refused, why} when why in [:gone, :not_made] or elem(why, 0) in [:lost, :no_branch] ->
+        {:ok, _} = Starts.fetched(s.db, start.id, :lost)
+        fetched(s, start, asked, {:lost, why})
+
+      other ->
+        step(:fetch, other)
+    end
+  end
+
+  defp git(s, place, {:remove, start}) do
+    case Starts.removing(s.db, start.id) do
+      {:ok, start} -> removed(s, start, HostGit.remove(place, start, timeout: s.timeout))
+      # It is to go on, or has no end any more.
+      refused -> step(:remove, refused)
+    end
+  end
+
+  defp fetched(s, start, asked, stuck) do
+    {:ok, _} = HostSeats.fetched(s.db, start.id, asked, stuck)
+    :ok
+  end
+
+  defp moved(start) do
+    case Starts.here(start) do
+      {:refused, {:moved, %{told: told, fetched: got}}} -> {:moved, told, got}
+      _here_or_no_end -> nil
+    end
+  end
+
+  defp removed(s, start, {:ok, _ignored}), do: removed(s, start, :gone, nil)
+
+  # The host looked and left all as it is. After any other answer the removal stays asked.
+  defp removed(s, start, {:refused, why})
+       when why in [:detached, :live] or
+              elem(why, 0) in [:dirty, :moved, :on, :used, :no_branch, :path],
+       do: removed(s, start, :refused, {:kept, why})
+
+  defp removed(_s, _start, other), do: step(:remove, other)
+
+  defp removed(s, start, answer, stuck) do
+    {:ok, _} = Starts.removed(s.db, start.id, answer)
+    {:ok, _} = HostSeats.stuck(s.db, start.id, stuck)
+    :ok
   end
 
   defp start(s, row) do

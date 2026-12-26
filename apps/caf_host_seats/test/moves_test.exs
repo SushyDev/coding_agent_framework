@@ -354,7 +354,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     # The same number is asked again.
     File.rm!(Path.join(c.dir, "mac/off"))
     Moves.look(moves, "mac")
-    changed("mac", "a")
+    idle(moves)
     assert %{state: "ordered"} = HostSeats.get(c.db, id)
     assert %{use: 2} = Starts.get(c.db, id)
   end
@@ -412,7 +412,180 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     changed("mac", "b")
     assert orders(c, "mac") == [["b", "start"]]
     assert %{state: "over", prepared: true} = HostSeats.get(c.db, id)
-    assert [%{id: ^id}] = HostSeats.owed(c.db)
+    # No agent ran there, so its end is known, and what was made for it goes.
+    idle(moves)
+    assert %{holds: false, removal: "gone"} = Starts.get(c.db, id)
+    refute File.exists?(tree(c, "mac", "a"))
+  end
+
+  # A run that began, by its order's outcome.
+  defp runs(c) do
+    id = asked(c, "a")
+    moves = moves(c)
+    changed("mac", "a")
+    idle(moves)
+    fact(c, "done", %{"reason" => nil}, %{n: 1, agent: "a", kind: "start", fence: 1})
+    {id, moves}
+  end
+
+  defp commit(c, words) do
+    author = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    git(tree(c, "mac", "a"), author ++ ["commit", "-q", "--allow-empty", "-m", words])
+    git(tree(c, "mac", "a"), ["rev-parse", "HEAD"])
+  end
+
+  defp turn(c, n), do: fact(c, "turn", %{"id" => "t#{n}", "turn" => n, "messages" => []})
+  defp head(c, commit), do: fact(c, "head", %{"run" => "5f:1:1", "commit" => commit})
+
+  defp ends(c) do
+    fact(c, "done", %{"reason" => nil}, %{n: 2, agent: "a", kind: "end", fence: 1})
+  end
+
+  # One whole pass.
+  defp pass(moves) do
+    Moves.look(moves, "mac")
+    idle(moves)
+  end
+
+  defp stuck(c, id), do: JSON.decode!(HostSeats.get(c.db, id).stuck || "null")
+
+  test "what an agent committed is fetched once its turn ended, and nothing else is done", c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+    pass(moves)
+    assert %{got: nil} = Starts.get(c.db, id)
+    turn(c, 1)
+    # No quiet hour and no other build of the node holds it up.
+    now(c, "mac", %{quiet: true, node: "c0"})
+    pass(moves)
+    assert %{got: ^tip, ended: nil, holds: true, removal: nil} = Starts.get(c.db, id)
+    assert git(c.repo, ["cat-file", "-t", tip]) == "commit"
+    assert HostSeats.due(c.db) == []
+    assert %{state: "ordered"} = HostSeats.get(c.db, id)
+  end
+
+  test "Fetch, Release, Removes: an end is fetched, its branch is free and its tree goes", c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+    head(c, tip)
+    pass(moves)
+    # Its end is here, and it is not over.
+    assert %{got: ^tip, holds: true, removal: nil} = Starts.get(c.db, id)
+    ends(c)
+    pass(moves)
+    assert %{ended: ^tip, holds: false, removal: "gone"} = Starts.get(c.db, id)
+    refute File.exists?(tree(c, "mac", "a"))
+    assert HostSeats.due(c.db) == []
+    assert stuck(c, id) == nil
+  end
+
+  test "a host that is off keeps the end owed, and it is fetched once the host is back", c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+    head(c, tip)
+    ends(c)
+    off = Path.join(c.dir, "mac/off")
+    File.write!(off, "")
+    pass(moves)
+    assert ["fetch", "unknown", _] = stuck(c, id)
+    assert %{got: nil, holds: true, removal: nil} = Starts.get(c.db, id)
+    File.rm!(off)
+    pass(moves)
+    assert %{got: ^tip, holds: false, removal: "gone"} = Starts.get(c.db, id)
+    assert stuck(c, id) == nil
+  end
+
+  test "a removal that got no answer is asked again", c do
+    {id, moves} = runs(c)
+    head(c, commit(c, "two"))
+    pass(moves)
+    ends(c)
+    off = Path.join(c.dir, "mac/off")
+    File.write!(off, "")
+    pass(moves)
+    # The branch needs no host to be free.
+    assert %{holds: false, removal: "asked"} = Starts.get(c.db, id)
+    assert ["remove", "unknown", _] = stuck(c, id)
+    File.rm!(off)
+    pass(moves)
+    assert %{removal: "gone"} = Starts.get(c.db, id)
+  end
+
+  test "a tree with work that is not committed stays, for a person", c do
+    {id, moves} = runs(c)
+    head(c, commit(c, "two"))
+    work = Path.join(tree(c, "mac", "a"), "work.txt")
+    File.write!(work, "not committed")
+    ends(c)
+    pass(moves)
+    assert %{holds: false, removal: "refused"} = Starts.get(c.db, id)
+    assert ["kept", ["dirty", %{"count" => 1}]] = stuck(c, id)
+    assert File.read!(work) == "not committed"
+    assert HostSeats.due(c.db) == []
+  end
+
+  test "a branch that is not at the commit its end told stays as it is, and is not asked again",
+       c do
+    {id, moves} = runs(c)
+    told = commit(c, "two")
+    tip = commit(c, "three")
+    head(c, told)
+    ends(c)
+    pass(moves)
+    assert %{ended: ^told, got: ^tip, holds: true, removal: nil} = Starts.get(c.db, id)
+    assert stuck(c, id) == ["moved", told, tip]
+    assert HostSeats.due(c.db) == []
+  end
+
+  # A person says that nothing of the agent runs on the host.
+  defp word(c, id) do
+    {:ok, _} = HostSeats.word(c.db, id)
+    assert %{ended: nil, awaits: true} = Starts.get(c.db, id)
+  end
+
+  test "Says: a word gets its fetch, also when what it finds was fetched before", c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+    turn(c, 1)
+    pass(moves)
+    assert %{got: ^tip, ended: nil} = Starts.get(c.db, id)
+    {:ok, _, _} = Store.transaction(c.db, fn -> HostSeats.lost(c.db, "mac", []) end)
+    word(c, id)
+    pass(moves)
+    assert %{ended: ^tip, awaits: false, holds: false, removal: "gone"} = Starts.get(c.db, id)
+  end
+
+  test "a branch that is lost after a word is a line for a person, and a new word asks again",
+       c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+    {:ok, _, _} = Store.transaction(c.db, fn -> HostSeats.lost(c.db, "mac", []) end)
+    tree = tree(c, "mac", "a")
+    git(tree, ["checkout", "-q", "--detach"])
+    git(tree, ["branch", "-q", "-D", "fix/a"])
+    word(c, id)
+    pass(moves)
+    assert ["lost", ["no_branch", "fix/a"]] = stuck(c, id)
+    assert %{ended: nil, awaits: true, lost: true, holds: true} = Starts.get(c.db, id)
+    assert HostSeats.due(c.db) == []
+
+    git(tree, ["checkout", "-q", "-b", "fix/a"])
+    word(c, id)
+    pass(moves)
+    assert %{ended: ^tip, lost: false, removal: "gone"} = Starts.get(c.db, id)
+  end
+
+  test "the tree of a start that was given up goes too, once its end is here", c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+    {:ok, _} = Store.transaction(c.db, fn -> {:ok, HostSeats.give_up(c.db, id)} end)
+    ends(c)
+    pass(moves)
+    assert %{given: true, removal: nil} = Starts.get(c.db, id)
+    assert File.exists?(tree(c, "mac", "a"))
+    head(c, tip)
+    pass(moves)
+    assert %{got: ^tip, holds: false, removal: "gone"} = Starts.get(c.db, id)
   end
 
   test "a pass that crashes prints no brief, and the next one goes on", c do

@@ -31,6 +31,11 @@ defmodule CodingAgentFramework.HostSeats do
     nil no agent ever ran for the start.
   - `headless`: no `head` of the start's last run comes by itself any more, since a person passed over it,
     the host lost its store, or its node said that no commit will come. So its end is a person's word (`word/2`).
+  - `asked`: what the last fetch that the host answered was for (`due/2`).
+  - `stuck`: what the start's end waits for, and `stuck_since` when; or nil. `["lost", why]`: the host does not have
+    the commit or the branch. `["moved", told, fetched]`: the branch is not at the commit that its end told.
+    `["kept", why]`: the host refused to remove the worktree. None of these is asked again by itself. Any other is a
+    step that failed, as in `reason`, and is tried again.
 
   An agent's name is unique among the starts of all hosts that wait or are ordered. `ask/3` checks the
   names and the parent's cap of this host too, through two functions of the caller, in the transaction
@@ -60,7 +65,8 @@ defmodule CodingAgentFramework.HostSeats do
   alias CodingAgentFramework.Store
 
   @flags ~w(seat prepared resumed lost headless)a
-  @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n at)a ++
+  @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
+              asked stuck stuck_since at)a ++
              @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
@@ -68,7 +74,9 @@ defmodule CodingAgentFramework.HostSeats do
     state TEXT NOT NULL, reason TEXT, since INTEGER, seat INTEGER NOT NULL DEFAULT 0,
     fence INTEGER NOT NULL, ending TEXT, doubt TEXT, prepared INTEGER NOT NULL DEFAULT 0,
     resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0,
-    headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER, body TEXT NOT NULL, at INTEGER NOT NULL);
+    headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER,
+    asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
+    body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
   CREATE INDEX IF NOT EXISTS host_seats_agent ON host_seats (agent, fence);
@@ -102,8 +110,16 @@ defmodule CodingAgentFramework.HostSeats do
           resumed: boolean,
           lost: boolean,
           headless: boolean,
+          run_n: pos_integer | nil,
+          asked: String.t(),
+          stuck: String.t() | nil,
+          stuck_since: integer | nil,
           at: integer
         }
+  @typedoc """
+  A step of git that a start is due, with its row in `Starts` as it was read. A fetch has what it is for too.
+  """
+  @type due :: {:fetch, Starts.row(), String.t()} | {:release | :remove, Starts.row()}
   @type holder :: {String.t(), atom}
 
   @doc "Opens the instance's store with this table and the two that it is written with."
@@ -122,13 +138,84 @@ defmodule CodingAgentFramework.HostSeats do
 
   @doc """
   The starts that are over and still hold their branch, the oldest first. Something of each may be on
-  its host. The reader fetches it, removes it and releases the branch (`HostGit`): until then, the next
-  start on that branch is refused.
+  its host. `HostSeats.Moves` fetches it and releases the branch: until then, the next start on that branch
+  is refused.
   """
   @spec owed(db) :: [row]
   def owed(db) do
     holds = "id IN (SELECT id FROM host_starts WHERE holds = 1)"
     select(db, "state = 'over' AND #{holds} ORDER BY id", [])
+  end
+
+  @doc "The starts on every host that are due a step of git (`due/2`), the oldest first."
+  @spec due(db) :: [row]
+  def due(db) do
+    there = "id IN (SELECT id FROM host_starts WHERE holds = 1 OR removal IS NOT 'gone')"
+    rows = select(db, "prepared = 1 AND #{there} ORDER BY id", [])
+    Enum.filter(rows, &(step(db, &1) != nil))
+  end
+
+  @doc """
+  The next step of git that start `id` is due, or nil:
+
+  - `:fetch`, when something is new since the host last answered one: a turn ended, an end was told, or a person gave
+    their word. Each is asked until the host answers, and then not again by itself, also when the answer is that
+    the commit is lost. An end that is here needs none, but a word always does: the end is what that fetch finds;
+  - `:release`, once the start is over and the commit of its end is here;
+  - `:remove` after it, also for a start that was given up. One that the host refused is not asked again.
+  """
+  @spec due(db, pos_integer) :: due | nil
+  def due(db, id), do: with(%{prepared: true} = row <- get(db, id), do: step(db, row)) || nil
+
+  defp step(db, row) do
+    start = Starts.get(db, row.id)
+    asked = asked(db, row, start)
+
+    cond do
+      Starts.here(start) == :ok -> if row.state == "over", do: last(start)
+      asked != row.asked -> {:fetch, start, asked}
+      true -> nil
+    end
+  end
+
+  defp last(%{again: again}) when again != nil, do: nil
+  defp last(%{holds: true, landing: false} = start), do: {:release, start}
+  defp last(%{removal: removal} = start) when removal in [nil, "asked"], do: {:remove, start}
+  defp last(_start), do: nil
+
+  # The newest turn, the end and the count of words. A row of which nothing is known has the column's default.
+  defp asked(db, %{host: host, agent: agent, fence: fence}, start) do
+    sql = "SELECT max(id) FROM host_turns WHERE host = ?1 AND agent = ?2 AND fence = ?3"
+    [[turn]] = Store.query(db, sql, [host, agent, fence])
+    "#{turn || 0}:#{start.ended || "-"}:#{start.words}"
+  end
+
+  @doc """
+  The host answered the fetch that was for `asked`: with a commit, or with why there is none. The caller wrote
+  that to `Starts.fetched/4` before. `stuck` is as in the row, or nil.
+  """
+  @spec fetched(db, pos_integer, String.t(), term) :: {:ok, row} | {:refused, term}
+  def fetched(db, id, asked, stuck), do: stuck(db, id, stuck, asked: asked)
+
+  @doc """
+  Says what the end of a start waits for, or with nil that it goes on. `stuck_since` is kept as `waits/3`
+  keeps `since`.
+  """
+  @spec stuck(db, pos_integer, term) :: {:ok, row} | {:refused, term}
+  def stuck(db, id, why, more \\ []) do
+    text = if why != nil, do: Store.text(why)
+
+    Store.transaction(db, fn ->
+      case get(db, id) do
+        nil ->
+          {:refused, {:no_start, id}}
+
+        row ->
+          same? = row.stuck != nil and same_wait?(row.stuck, text)
+          since = if same?, do: row.stuck_since, else: text && now()
+          {:ok, set(db, id, [stuck: text, stuck_since: since] ++ more)}
+      end
+    end)
   end
 
   @doc "The agents of `parent` on all hosts that count against its cap, each with why."
@@ -628,9 +715,13 @@ defmodule CodingAgentFramework.HostSeats do
           end
 
         %{state: "over"} = row ->
+          start = Starts.get(db, id)
+
           cond do
-            Starts.get(db, id).ended != nil -> {:refused, {:state, "over"}}
+            start.ended != nil -> {:refused, {:state, "over"}}
             row.headless or row.doubt == @no_outcome -> says(db, row)
+            # The host had lost the branch when an earlier word was fetched. A new one asks it once more.
+            start.awaits and start.lost -> says(db, row)
             true -> {:refused, :not_unsure}
           end
 

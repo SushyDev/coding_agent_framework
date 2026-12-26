@@ -316,6 +316,35 @@ It adds no step to the models: the git steps are `HostGit.tla`'s, and the order 
 gone with its tree. A person reads the agent, the host and the last commit that is known. In 7f the parent is told
 the same.
 
+## 7e, sixth commit. What comes back, and what goes
+
+After the starts that wait, a pass does the steps of git that others are due (`HostSeats.due/2`): `Fetch`, then
+`Release`, then `AskRemove` and `Removes`. All are steps that `HostGit.tla` has, so no model changed.
+
+- *When a fetch is due.* When something is new since the host last answered one: a turn ended, an end was told, or a
+  person gave their word. The row keeps what the last answered fetch was for (`asked`: the newest turn, the end
+  and the count of words). So a step that got no answer stays owed over a restart, and one that was answered is
+  not asked again by itself.
+- *After a word* the fetch is due also when the commit there was fetched before. Only that fetch gives the end.
+- *The release comes before the removal.* It needs no host, so a host that is off keeps no branch whose commit is
+  here. In the same pass the removal follows, before the next start on that host.
+- *A removal* that was refused with a named reason (work not committed, a moved branch and so on) is not asked
+  again. After any other answer, or none, it stays asked, and the start stays over.
+- *What a person has to see* is `stuck` in the row, with its time: `lost`, `moved` or `kept`. A step that failed is there
+  too, and goes once it works. Each change sends the cue. A new word asks a host again that had lost the
+  branch after an earlier one.
+- *Quiet hours and the node's commit* hold none of this up: no build runs, and no order goes out.
+
+**For the symptoms**, with those above: `stuck` with `lost`, `moved` or `kept`.
+
+**For 7f:** its link calls `Moves.look/2` when a turn, a `head` or an end was told. Without it, the fetch begins after
+`every:` at the latest. From 7f on the tables are in use, so a new column needs its own step for a table that is
+there.
+
+**Limits.** Nothing asks a host again after `kept`, `moved`, or a `lost` with a known end. A person who cleans the tree
+has no act that says so yet. And a host that is off costs each start that is due a step one failed connection in
+each pass.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it
