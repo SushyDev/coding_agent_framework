@@ -1126,6 +1126,14 @@ it. An absence is a main's agent row `stopped` with reason `exited`, one state p
 that went (its `started_at`); its resume is `Mains.resume_main/3`, which takes the
 `Scheduler`'s lease; an ok is verified from the row at once.
 
+**A resume a busy store refused** (F-945, `Remedies.tla`'s `ActBusy` and `FreeBusy`). `Mains`
+answers `{:unknown, :store_busy}` only when the resume made nothing. So `AbsentMains` keeps the
+claim open for 5 s (`again_after:`), then frees it (`Acts.settle/5`'s `free: true`), and its next
+check claims the absence again. A freed claim counts neither for the cap nor as a resume within
+the bound. After three in one absence the next one is an unknown like any other: it keeps its
+claim, and a person is asked (`Break_Remedies_BusyForever`). Any other unknown may have run, so
+its claim is never freed (`Break_Remedies_FreeRan`).
+
 **A background command outlives its report** (measured on Claude Code 2.1.322, F-184): a
 headless turn that starts a background `Bash` command writes its `result` while the command
 runs, so `Delegates` takes the report then, never held up. The command's end
@@ -4485,6 +4493,16 @@ kind}}`, and its row runs once the agent row does. A row a restart left `startin
 `ended` (`Mailbox.settle_row/3`, by its uuid), so it never goes in with a later start, while
 other rows to the name stay queued (F-141's new-4). The app names a main session's model (its
 launch's `model:`), and `start_main` takes an optional `model` that overrides it (new-8).
+
+**An answer at a busy store** (F-945, `MainAnswers.tla`). A start waits for up to two answers:
+its lease's, then its call's. Each comes once, and `Mains` writes the start's row as it takes
+one. A write that meets a busy store did nothing, so `Mains` keeps the start's wait and puts the
+answer back in its mailbox, behind the later ones. The caller is answered after the write, once.
+Two answers can cross: the `Scheduler` grants a lease and then ends. The one read first takes
+the start, and the other is dropped. A start that `Mains` refuses itself (no lease, no brief)
+gets that refusal as an answer to itself, so its write waits for the store in the same way. When
+`Sessions` answers `store_busy`, it made nothing. `Mains` then refuses the row, which frees the
+lease, and answers `{:unknown, :store_busy}`: the caller may ask again at once.
 
 A stale `index.lock` in the checkout (a git command a restart cut) or a fetch that failed is a
 state a view shows (`locked`, `failed`, with its reason); the framework never removes a file in

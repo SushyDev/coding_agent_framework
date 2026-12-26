@@ -33,6 +33,12 @@ defmodule CodingAgentFramework.AbsentMains do
   (F-206, `Heal.tla`'s SettledLeft): its state is asked and cleared at once, `Watch.clear/3` as
   that person (the row's `waited`), so no `remedy` prompt asks them again.
 
+  **A resume a busy store refused** (F-945, `Remedies.tla`'s ActBusy and FreeBusy):
+  `{:unknown, :store_busy}` means that the resume made nothing. The claim stays open for
+  `again_after:`, then settles `failed` with `free: true`, and the next check claims the absence
+  again. Such a row counts neither for the cap nor as a resume within the bound. After three in
+  one absence the next is an unknown like any other: it keeps its claim, and a person is asked.
+
   The embedding app's tree starts one per instance, after `Mains`, given the host's
   `Sessions.Agents` reader, the instance's `Acts` and `Watch`, and `resume:`, the function that
   resumes a main by name (`&Mains.resume_main(mains, &1)`). It checks at start and at each cue
@@ -56,13 +62,15 @@ defmodule CodingAgentFramework.AbsentMains do
   @timeout 330_000
   # A check that could not read brings the next one this much later (F-860).
   @again_after 5_000
+  # The resumes of one absence that a busy store may refuse, each tried again (F-945).
+  @tries 3
 
   @doc """
   Starts the healer. Options: `agents:` (a `Sessions.Agents` reader), `acts:`, `watch:`,
   `mains_db:` (`Mains`' file, whose start rows a waited resume is read from), `resume:` (name
   -> `{:ok, _} | {:refused, _} | {:unknown, _}`), `host:` (for its actor,
   `absent_mains:<host>`) and optionally `clock:` (ms) and `again_after:` (ms after a check that
-  could not read before the next one, default 5 s). Fails to start with `Acts`' answer when
+  could not read, or a resume a busy store refused, before the next one, default 5 s). Fails to start with `Acts`' answer when
   it cannot close the rows a restart cut, or the file's refusal.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -150,6 +158,22 @@ defmodule CodingAgentFramework.AbsentMains do
     {:noreply, %{s | again: Queued.again(outcome, s.again, :check, s.again_after)}}
   end
 
+  # Remedies.tla's FreeBusy. `Acts` may meet the busy store too: the claim then stays open, so
+  # nothing resumes the main meanwhile, and is freed one bound later. Any other answer means the
+  # row is closed, and the check reads what it says.
+  def handle_info({:free, id}, s) do
+    case Acts.settle(s.acts, id, :failed, reason: :store_busy, free: true) do
+      {:unknown, _} ->
+        free_later(s, id)
+        {:noreply, s}
+
+      _closed ->
+        handle_info(:check, s)
+    end
+  end
+
+  defp free_later(s, id), do: Process.send_after(self(), {:free, id}, s.again_after)
+
   # A claim this actor wrote, or a person's it took (F-192), and did not act on: never acted on;
   # its state is a person's. No check acts before it is taken.
   defp take_cut(s), do: Cut.take(s, &ask(s, &1, :interrupted))
@@ -207,7 +231,8 @@ defmodule CodingAgentFramework.AbsentMains do
   end
 
   # The list's entry and its cap, and the main's own bound: a resume of it within the bound
-  # already makes this absence a second one, a person's. Both are folds of this healer's rows.
+  # already makes this absence a second one, a person's. Both are folds of this healer's rows,
+  # but for a freed one, whose resume made nothing.
   defp may_act(s, entry, name) do
     case entry do
       %{remedy: @remedy, allowed: true, cap: cap, bound: bound} ->
@@ -215,7 +240,7 @@ defmodule CodingAgentFramework.AbsentMains do
 
         case Acts.rows(s.acts, actor: s.actor, act: @remedy, since: from) do
           {:ok, rows} ->
-            rows = Enum.filter(rows, &(&1.claimed_at >= from))
+            rows = Enum.filter(rows, &(&1.claimed_at >= from and &1.state != nil))
 
             cond do
               length(rows) >= cap -> {:ask, {:cap, cap, bound}}
@@ -259,6 +284,12 @@ defmodule CodingAgentFramework.AbsentMains do
         {:refused, why} ->
           settle(s, id, sym, :failed, {:refused, why}, acted: false)
 
+        # The resume made nothing (`Mains`, MainAnswers.tla's BusyMeansNothing).
+        {:unknown, :store_busy} ->
+          if tried(s, sym) < @tries,
+            do: free_later(s, id),
+            else: settle(s, id, sym, :unknown, {:unknown, :store_busy}, acted: false)
+
         {:unknown, why} ->
           settle(s, id, sym, :unknown, {:unknown, why}, acted: true)
       end
@@ -266,6 +297,18 @@ defmodule CodingAgentFramework.AbsentMains do
       id
     else
       _claimed_elsewhere -> nil
+    end
+  end
+
+  # The claims of this absence freed before, whoever's: a freed row's state is in its detail.
+  # Not read, it is as many as may be, so a person is asked.
+  defp tried(s, sym) do
+    case Acts.rows(s.acts, target: sym.target, act: @remedy) do
+      {:ok, rows} ->
+        Enum.count(rows, &(&1.state == nil and decode(&1.detail)["state"] == sym.state))
+
+      _unread ->
+        @tries
     end
   end
 

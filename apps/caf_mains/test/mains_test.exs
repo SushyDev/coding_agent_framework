@@ -14,8 +14,8 @@ end
 
 defmodule CodingAgentFramework.MainsTest.Answers do
   @moduledoc false
-  # Plays `Sessions` at a start of `Mains`: tells the test each request, and gives the next of
-  # its answers.
+  # Plays `Sessions` or `Scheduler` to `Mains`: tells the test each request, and gives the next
+  # of its answers; `:wait` is the one the test then sends it, as `{:answer, answer}`.
   use GenServer
 
   def start_link({test, answers}), do: GenServer.start_link(__MODULE__, {test, answers})
@@ -26,7 +26,15 @@ defmodule CodingAgentFramework.MainsTest.Answers do
   @impl true
   def handle_call(request, _from, {test, [answer | rest]}) do
     send(test, {:asked, elem(request, 0), elem(request, 1)})
-    {:reply, answer, {test, rest}}
+    {:reply, if(answer == :wait, do: told(), else: answer), {test, rest}}
+  end
+
+  defp told do
+    receive do
+      {:answer, answer} -> answer
+    after
+      60_000 -> {:unknown, :test_waited}
+    end
   end
 end
 
@@ -1751,6 +1759,115 @@ defmodule CodingAgentFramework.MainsTest do
 
       refute_received {:asked, _, _}
     end
+
+    # F-945 (`MainAnswers.tla`'s Busy and Answered): the answer waits for the store, and the
+    # caller for the answer. `store_busy` leaves nothing of the start, its lease neither.
+    test "a call's answer that meets a held store is written after it, then given", ctx do
+      answers = List.flatten([{:ok, %{}} | List.duplicate([{:ok, %{}}, :wait], 2)])
+      {mains, sessions} = played(ctx, answers, ctx.scheduler)
+      ref = Process.monitor(mains)
+
+      for {name, given, status} <- [
+            {"app-one", {:unknown, :store_busy}, "refused"},
+            {"app-two", {:ok, %{session_id: "s-two"}}, "running"}
+          ] do
+        caller = Task.async(fn -> Mains.start_main(mains, "app", name, nil) end)
+        assert_receive {:asked, {:start, ^name, _, _, _, _}, _}, scaled(20_000)
+
+        under_hold(ctx, mains, fn ->
+          send(sessions, {:answer, given})
+          skipped(mains)
+          assert Task.yield(caller, 0) == nil
+          assert [%{name: ^name}] = Starts.starting_rows(ctx.starts, "test")
+        end)
+
+        answer = Task.await(caller, scaled(20_000))
+        assert elem(answer, 0) == elem(given, 0)
+        assert [%{name: ^name} = row] = Starts.with_status(ctx.starts, "test", status)
+
+        if status == "refused" do
+          assert row.reason == "store_busy"
+          assert {:ok, :none} = await(fn -> held(ctx) end)
+        end
+      end
+
+      refute_received {:DOWN, ^ref, _, _, _}
+    end
+
+    # `MainAnswers.tla`'s Grant after a Busy, and Refusal and Drop: the Scheduler's end, read
+    # while a grant waits for the store, takes the start, and the grant put back starts nothing.
+    test "a grant that meets a held store starts after it, but not once the Scheduler ended",
+         ctx do
+      queued = for id <- ~w(q1 q2), do: {:queued, %{id: id}}
+      scheduler = start_supervised!({CodingAgentFramework.MainsTest.Answers, {self(), queued}})
+      ran = {:ok, %{session_id: "s-one"}}
+      {mains, _} = played(ctx, [{:ok, %{}}, {:ok, %{}}, ran, {:ok, %{}}], scheduler)
+
+      first = Task.async(fn -> Mains.start_main(mains, "app", "app-one", nil) end)
+      assert_receive {:asked, :request, _}, scaled(20_000)
+
+      under_hold(ctx, mains, fn ->
+        send(mains, {:lease, "q1", {:ok, %{}}})
+        skipped(mains)
+        refute_received {:asked, {:start, _, _, _, _, _}, _}
+      end)
+
+      assert {:ok, %{session_id: "s-one"}} = Task.await(first, scaled(20_000))
+      assert_received {:asked, {:start, "app-one", _, _, _, _}, _}
+
+      second = Task.async(fn -> Mains.start_main(mains, "app", "app-two", nil) end)
+      assert_receive {:asked, :request, _}, scaled(20_000)
+
+      under_hold(ctx, mains, fn ->
+        send(mains, {:lease, "q2", {:ok, %{}}})
+        skipped(mains)
+        GenServer.stop(scheduler)
+
+        assert {:ok, _} =
+                 await(fn ->
+                   case :sys.get_state(mains, scaled(10_000)) do
+                     %{waiting: none} when none == %{} -> {:ok, :taken}
+                     s -> s.waiting
+                   end
+                 end)
+      end)
+
+      assert {:refused, {:lease, :scheduler_ended}} = Task.await(second, scaled(20_000))
+      assert [%{name: "app-two"}] = Starts.with_status(ctx.starts, "test", "refused")
+      refute_received {:asked, {:start, _, _, _, _, _}, _}
+    end
+  end
+
+  # Mains with its checkout made, `Sessions` played by `answers` and no read by its interval.
+  defp played(ctx, answers, scheduler) do
+    played = {CodingAgentFramework.MainsTest.Answers, {self(), answers}}
+    sessions = start_supervised!(Supervisor.child_spec(played, id: :played))
+    opts = [sessions: sessions, scheduler: scheduler, interval: 600_000, again_after: 50]
+    mains = mains(%{ctx | mains_opts: Keyword.merge(ctx.mains_opts, opts)})
+    assert {:ok, _} = level(ctx, mains)
+    {mains, sessions}
+  end
+
+  # Once Mains owes no write, the store is held for `work`.
+  defp under_hold(ctx, mains, work) do
+    _ = :sys.get_state(mains)
+    assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
+    ExUnit.CaptureLog.capture_log(work)
+    :ok = CodingAgentFramework.Store.let_go(held)
+  end
+
+  # A write of Mains met the held store.
+  defp skipped(mains) do
+    assert {:ok, _} =
+             await(
+               fn ->
+                 case :sys.get_state(mains, scaled(10_000)) do
+                   %{busy: %{streak: streak}} when streak >= 1 -> {:ok, streak}
+                   other -> Map.get(other, :busy)
+                 end
+               end,
+               scaled(20_000)
+             )
   end
 
   defp pid_text(pid), do: pid |> :erlang.pid_to_list() |> to_string()
