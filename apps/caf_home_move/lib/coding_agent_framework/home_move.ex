@@ -16,11 +16,11 @@ defmodule CodingAgentFramework.HomeMove do
   `prove` scans them (F-911). `mountinfo` is where the check reads the mount table
   (`mount_table/0` when not given).
 
-  **The hold.** A run takes both homes' `home.lock` (`HomeMove.Drain.hold/1`) before its check
-  and keeps them to its end, so no app starts under the move; the new home's is taken as soon as
-  the run makes it. The old home's lock stays in the old home, which the seal renames with it,
-  and the remove deletes it. No
-  walk opens a held lock: the operating system gives a process's lock back when the process
+  **The hold.** A first call takes both homes' `home.lock` (`HomeMove.Drain.hold/1`) before its
+  check and keeps them to its end, the `seal`, so no app starts under the move; the new home's
+  is taken as soon as the run makes it. The old home's lock stays in the old home, which the
+  seal renames with it, and the remove deletes it. No walk opens a held lock: the operating
+  system gives a process's lock back when the process
   closes any descriptor of that file.
 
   **The steps**, in order, each idempotent, each one's end written to the journal
@@ -60,11 +60,16 @@ defmodule CodingAgentFramework.HomeMove do
        an old path then fails at once, and cannot read or write there unseen. An old place made
        again after the rename refuses the step as `{:remade_at_old, old}`: something still
        writes the old path, such as an app started with the old home.
-    8. `verify`: no old prefix under the new trees (`Files.scan/3`), no prunable worktree in any
-       checkout, every entry the user's and the group's (unless `chown: false`), and the `cwd`
-       of every agent row that may run or resume is there (`problems/1`). A verify that fails
-       is refused, and not journaled; one that cannot read `caf.db` or run git is `{:unknown,
-       …}`, never a pass.
+    8. `verify`, in the second call (`after: true`), while agents run: no old prefix under the
+       new trees (`Files.scan/3`, `live: true`, so an entry removed during the walk is passed
+       over), no value the move cannot read, and every entry the user's and the group's
+       (unless `chown: false`). The rows and the worktrees the `prove` read under the hold.
+       Each finding's file is dated by its ctime to the nanosecond against the seal's stamp
+       (`seal_stamp/1`): one written after it is an agent's, listed as `{:written_after_start,
+       finding}` and passed (`{:passed, list}`); one at the same time or before counts as the
+       move's and refuses the step. An opaque value always refuses. A verify that fails is
+       refused, and not journaled; one that cannot read a file or the stamp is `{:unknown, …}`,
+       never a pass.
     9. `remove`: only with `remove_old: true`, once the journal holds a passed verify, which it
        does not run again (F-910). It looks for the old places first: one made again refuses
        it as `{:remade_at_old, old}`. It deletes only what the journal records, at the renamed
@@ -73,11 +78,14 @@ defmodule CodingAgentFramework.HomeMove do
        renamed place, which must be empty, is removed with `rmdir`; anything left there refuses
        the remove by name and stays.
 
-  Today the verify and the remove run under the hold, so no app starts until the run ends. A
-  later change runs them after the hold ends, while agents run (F-911): what an app reads at its
-  start is proven by the `prove`, and the `seal` makes any old path fail at once. An app's own
-  configuration names the new home before it is started; one started with the old home makes
-  the old place again.
+  **Two calls** (F-911). The first call runs the steps through the `seal` under the hold, and
+  lets go: the app may start at the new home. What it reads at its start the `prove` passed,
+  and the `seal` makes any old path fail at once. The second call, `after: true`, runs the
+  `verify` and, with `remove_old: true`, the `remove`, while agents run: it is refused as
+  `{:not_sealed, journal}` until the journal holds the `seal`, and it takes no hold and drains
+  nothing. Once the journal holds the `seal`, the first call takes no hold either: each of its
+  steps is journaled. An app's own configuration names the new home before it is started; one
+  started with the old home makes the old place again.
 
   **Going back.** Before the `seal`, nothing at the old places was renamed aside. After the
   `rewrite`, a tree moved by a rename holds files and databases rewritten in place, so it goes
@@ -113,8 +121,10 @@ defmodule CodingAgentFramework.HomeMove do
             chown: "…/chown", sync: "…/sync", cp: "…/cp", find: "…/find", stat: "…/stat"})
       HomeMove.plan(move)
       #=> {:ok, %{check: :ok, actions: [{:move, "/home/me/agents", …}, …]}}
-      HomeMove.run(move, remove_old: true)
-      #=> {:ok, [{"move 0", [...]}, …, {"verify", :passed}, {"remove", […]}]}
+      HomeMove.run(move)
+      #=> {:ok, [{"move 0", [...]}, …, {"prove", :passed}, {"seal", […]}]}
+      HomeMove.run(move, after: true, remove_old: true)
+      #=> {:ok, [{"verify", :passed}, {"remove", […]}]}
   """
 
   alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal, Listing, Progress}
@@ -303,7 +313,14 @@ defmodule CodingAgentFramework.HomeMove do
 
   # What no walk reads: the journal, and the locks a run holds.
   defp skips(%__MODULE__{home: {old, new}} = move),
-    do: [journal(move) | Drain.lock_files(old) ++ Drain.lock_files(new)]
+    do: [journal(move), seal_stamp(move) | Drain.lock_files(old) ++ Drain.lock_files(new)]
+
+  @doc """
+  The file the `seal` writes last, in the new home (F-911): its ctime is the time the hold ended
+  at the earliest, so an entry changed after it was written by an agent, not by the move.
+  """
+  @spec seal_stamp(t) :: String.t()
+  def seal_stamp(%__MODULE__{home: {_, new}}), do: Path.join(new, "caf-move.sealed")
 
   # The move as the journal's first line records it.
   defp plan_line(%__MODULE__{} = move) do
@@ -447,8 +464,11 @@ defmodule CodingAgentFramework.HomeMove do
   end
 
   @doc """
-  Runs the move: the hold and the check, then each step the journal does not hold, in order.
-  Options: `remove_old` (`false` unless given) adds the `remove` step; `until` names the last
+  Runs the move: the hold and the check, then each step through the `seal` the journal does
+  not hold, in order. With `after: true`, the second call: the `verify`, refused as
+  `{:refused, {:not_sealed, journal}}` until the journal holds the `seal`, with no hold and no
+  drain. Options: `remove_old` (`false` unless given) adds the `remove` step to the second call,
+  and is refused in the first (`{:refused, :remove_old_needs_after}`); `until` names the last
   step to run, so the operator can go one step at a time (a name that is no step is refused,
   `{:unknown_step, name}`). `progress`, a function of one map, hears how far each step is
   (`Progress`): at its begin and end, and from its walks at most once every `progress_every` ms
@@ -466,14 +486,30 @@ defmodule CodingAgentFramework.HomeMove do
       | meter: Progress.new(opts[:progress], Keyword.get(opts, :progress_every, 10_000))
     }
 
-    all = steps(move, Keyword.get(opts, :remove_old, false))
+    second = Keyword.get(opts, :after, false)
+    remove_old = Keyword.get(opts, :remove_old, false)
+    {held, live} = Enum.split_while(steps(move, remove_old), &(&1 != "verify"))
 
-    with {:ok, steps} <- until(all, opts[:until]),
+    with :ok <- if(remove_old and not second, do: {:refused, :remove_old_needs_after}, else: :ok),
+         {:ok, steps} <- until(if(second, do: live, else: held), opts[:until]),
          {:ok, journal} <- Journal.read(path),
          :ok <- root(move),
          {:ok, _ids} <- ids(move),
-         :ok <- places(move, journal),
-         :ok <- firsts(move, journal),
+         :ok <- places(move, journal) do
+      cond do
+        # Agents may run once the seal is journaled: no hold, and no drain (`HomeMove.tla`'s
+        # Check).
+        journal != nil and "seal" in journal.done -> each(steps, move, journal.done)
+        second -> {:refused, {:not_sealed, path}}
+        true -> held_run(move, journal, steps)
+      end
+    end
+  end
+
+  defp held_run(move, journal, steps) do
+    path = journal(move)
+
+    with :ok <- firsts(move, journal),
          :ok <- not_mounted(move) do
       holding(move, journal, fn ->
         with :ok <- running(move),
@@ -766,20 +802,33 @@ defmodule CodingAgentFramework.HomeMove do
       end)
 
     # Every place's parent, not only this run's renames: a run cut between a rename and its
-    # sync finds the place renamed, and a power loss would bring its old name back.
+    # sync finds the place renamed, and a power loss would bring its old name back. The stamp is
+    # made anew after every rename, each run again, so its ctime is this run's: a later time only
+    # counts more as the move's.
     with {:ok, renamed} <- result,
-         :ok <- synced(move, Enum.map(sealable(move, entries), &Path.dirname/1)),
+         :ok <- stamp(seal_stamp(move)),
+         parents = Enum.map(sealable(move, entries), &Path.dirname/1),
+         :ok <- synced(move, [Path.dirname(seal_stamp(move)) | parents]),
          do: {:ok, renamed}
   end
 
+  # Agents run (F-911): what the app reads at its start the prove passed under the hold. A
+  # finding in an entry changed after the seal's stamp is an agent's, listed and passed; one at
+  # the very same time counts as the move's, so the doubt blocks.
   defp step(move, "verify") do
-    with {:ok, problems} <- problems(move) do
-      if problems == [], do: {:ok, :passed}, else: {:refused, {:verify_failed, problems}}
+    with {:ok, since} <- seal_time(move),
+         {:ok, found} <- scanned(move),
+         {:ok, later, blocking} <- after_seal(move, found, since) do
+      cond do
+        blocking != [] -> {:refused, {:verify_failed, grouped(blocking)}}
+        later == [] -> {:ok, :passed}
+        true -> {:ok, {:passed, Enum.map(later, &{:written_after_start, &1})}}
+      end
     end
   end
 
   # The verify the journal holds is trusted: the remove runs only once it is marked, and each
-  # start drains both homes first, so no agent wrote the new trees since (F-910).
+  # call reads only the sealed places, where no agent writes (F-910, F-911).
   # Each old place is read where the seal renamed it, and one made again since refuses the remove
   # by name (F-911).
   defp step(move, "remove") do
@@ -1040,6 +1089,100 @@ defmodule CodingAgentFramework.HomeMove do
       prefix = if found == [], do: [], else: [{:old_prefix, found}]
       opaque = if opaque == [], do: [], else: [{:opaque, Enum.map(opaque, &elem(&1, 1))}]
       {:ok, prefix ++ opaque ++ prunable ++ owners ++ missing}
+    end
+  end
+
+  # The second call's verify reads the trees while agents run: old prefixes, values it cannot
+  # read and owners, each finding with its file. No row or worktree: the prove read them.
+  defp scanned(move) do
+    with {:ok, kept} <- kept(move),
+         {:ok, ids} <- owner_ids(move),
+         {:ok, all} <-
+           Files.scan(
+             news(move),
+             mapping(move),
+             skips(move),
+             place(move),
+             [kept: kept, progress: move.meter, live: true] ++ ids
+           ) do
+      {:ok, Enum.reject(all, &match?({:foreign, _, _, _, _}, &1))}
+    end
+  end
+
+  # As `problems/1` answers them: old prefixes and opaque values together, then the owners.
+  defp grouped(found) do
+    {owners, found} = Enum.split_with(found, &match?({:not_owned, _, _, _}, &1))
+    {opaque, found} = Enum.split_with(found, &match?({:opaque, _}, &1))
+    prefix = if found == [], do: [], else: [{:old_prefix, found}]
+    opaque = if opaque == [], do: [], else: [{:opaque, Enum.map(opaque, &elem(&1, 1))}]
+    prefix ++ opaque ++ owners
+  end
+
+  defp stamp(path) do
+    case File.rm(path) do
+      ok when ok in [:ok, {:error, :enoent}] -> File.write(path, "")
+      error -> error
+    end
+  end
+
+  defp seal_time(move) do
+    stamp = seal_stamp(move)
+
+    case ctimes(move, [stamp]) do
+      {:ok, %{^stamp => time}} -> {:ok, time}
+      {:ok, _} -> {:unknown, {:no_seal_stamp, stamp}}
+      unknown -> unknown
+    end
+  end
+
+  # An opaque value always blocks: the move cannot tell what it holds. A finding whose file is
+  # gone since the walk is no finding.
+  defp after_seal(move, found, since) do
+    {opaque, dated} = Enum.split_with(found, &match?({:opaque, _}, &1))
+
+    with {:ok, times} <- ctimes(move, Enum.uniq(Enum.map(dated, &elem(&1, 1)))) do
+      dated = Enum.filter(dated, &Map.has_key?(times, elem(&1, 1)))
+      {later, move_s} = Enum.split_with(dated, &(times[elem(&1, 1)] > since))
+      {:ok, later, opaque ++ move_s}
+    end
+  end
+
+  # Each path's ctime to the nanosecond, as `{seconds, fraction}`, by GNU `find`: `File.stat/1`
+  # gives whole seconds, too coarse beside a seal a moment before. A path not there is left out.
+  defp ctimes(_move, []), do: {:ok, %{}}
+
+  defp ctimes(move, paths) do
+    paths
+    |> Enum.chunk_every(500)
+    |> Enum.reduce_while({:ok, %{}}, fn batch, {:ok, acc} ->
+      args = batch ++ ["-maxdepth", "0", "-printf", "%C@ %p\\0"]
+      {out, status} = System.cmd(move.programs.find, args)
+      entries = Enum.map(String.split(out, <<0>>, trim: true), &ctime/1)
+
+      # `find` names an error on stderr and goes on: a path it did not print must be gone.
+      cond do
+        bad = Enum.find(entries, &match?({:unknown, _}, &1)) ->
+          {:halt, bad}
+
+        status == 0 or
+            Enum.all?(batch, &(List.keymember?(entries, &1, 0) or not Files.exists?(&1))) ->
+          {:cont, {:ok, Map.merge(acc, Map.new(entries))}}
+
+        true ->
+          {:halt, {:unknown, {:find, status}}}
+      end
+    end)
+  end
+
+  defp ctime(entry) do
+    with [time, path] <- String.split(entry, " ", parts: 2),
+         [seconds | fraction] <- String.split(time, "."),
+         {seconds, ""} <- Integer.parse(seconds),
+         [fraction] <- if(fraction == [], do: ["0"], else: fraction),
+         {fraction, ""} <- Integer.parse(String.pad_trailing(fraction, 10, "0")) do
+      {path, {seconds, fraction}}
+    else
+      _ -> {:unknown, {:find_output, entry}}
     end
   end
 

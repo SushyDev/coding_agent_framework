@@ -12,7 +12,7 @@ defmodule Mix.Tasks.Caf.Move do
         --tree /home/me/.claude-a=/var/lib/caf/accounts/a --rename checkouts=projects \\
         --user caf --group caf
       mix caf.move --config move.json --apply
-      mix caf.move --config move.json --apply --remove-old
+      mix caf.move --config move.json --apply --after --remove-old
 
   Options:
 
@@ -32,8 +32,12 @@ defmodule Mix.Tasks.Caf.Move do
       "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
       "group": "caf", "left_out": ["/data/a/mnt"], "first": ["/var/lib/caf/accounts/a/settings.json"]}`;
       a flag given too is refused;
-    * `--apply`: run the steps; refused unless run as root;
-    * `--remove-old`: with `--apply`, remove what is left at the old places once a verify has
+    * `--apply`: run the steps through `seal` under the hold; refused unless run as root. Then
+      the app may start at the new home;
+    * `--after`: with `--apply`, the second call, while agents run: the `verify`, refused unless
+      the journal holds the `seal` (F-911). An old path in a file written after the seal is
+      listed, and passes;
+    * `--remove-old`: with `--after`, remove what is left at the old places once a verify has
       passed;
     * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …);
       a name that is no step is refused, `{:unknown_step, name}`.
@@ -62,6 +66,7 @@ defmodule Mix.Tasks.Caf.Move do
     config: :string,
     apply: :boolean,
     remove_old: :boolean,
+    after: :boolean,
     until: :string
   ]
 
@@ -72,7 +77,8 @@ defmodule Mix.Tasks.Caf.Move do
     if rest != [] or invalid != [],
       do: Mix.raise("caf.move: unknown arguments #{inspect(rest ++ invalid)}")
 
-    if opts[:remove_old] && !opts[:apply], do: Mix.raise("caf.move: --remove-old needs --apply")
+    if opts[:after] && !opts[:apply], do: Mix.raise("caf.move: --after needs --apply")
+    if opts[:remove_old] && !opts[:after], do: Mix.raise("caf.move: --remove-old needs --after")
 
     with {:ok, fields} <- fields(opts),
          {:ok, programs} <- programs(),
@@ -84,7 +90,7 @@ defmodule Mix.Tasks.Caf.Move do
   end
 
   defp fields(opts) do
-    flags = Keyword.drop(opts, [:config, :apply, :remove_old, :until])
+    flags = Keyword.drop(opts, [:config, :apply, :after, :remove_old, :until])
 
     case opts[:config] do
       nil -> {:ok, from_flags(opts)}
@@ -167,6 +173,7 @@ defmodule Mix.Tasks.Caf.Move do
   defp apply_move(move, opts) do
     run_opts = [
       remove_old: opts[:remove_old] || false,
+      after: opts[:after] || false,
       until: opts[:until],
       progress: &progress/1
     ]
@@ -182,6 +189,8 @@ defmodule Mix.Tasks.Caf.Move do
         for {"rewrite", %{kept: kept, foreign: foreign}} <- steps,
             item <- Enum.map(kept, &{:kept, &1}) ++ foreign,
             do: Mix.shell().info(line(item))
+
+        for {"verify", {:passed, later}} <- steps, item <- later, do: Mix.shell().info(line(item))
 
       other ->
         Enum.each(not_drained(other), &Mix.shell().info(&1))
@@ -244,6 +253,14 @@ defmodule Mix.Tasks.Caf.Move do
     do: "reset #{path} #{table}.#{column} (#{n} rows): the owner's function, offsets read again"
 
   def line({:opaque, what}), do: "refuse: #{opaque(what)}"
+
+  # The text claims no cause: an agent may have written the old path, or appended to a file the
+  # rewrite missed (F-911).
+  def line({:written_after_start, {:not_owned, path, uid, gid}}),
+    do: "#{path} is owned by #{uid}:#{gid}, not the user, and was written after the start"
+
+  def line({:written_after_start, item}),
+    do: "#{elem(item, 1)} holds an old path, and was written after the start"
 
   @doc """
   What to do before the move goes on, one line each: from a `{:not_drained, running}` or an

@@ -108,6 +108,28 @@ defmodule CodingAgentFramework.HomeMoveWalkTest do
 
   defp new(c), do: elem(hd(c.mapping), 1)
 
+  test "a live walk passes over an entry removed while it runs; a drained one raises" do
+    root = Path.join(test_dir(), "live")
+    File.mkdir_p!(Path.join(root, "b"))
+    File.write!(Path.join(root, "a"), "")
+    File.write!(Path.join(root, "b/c"), "")
+    File.write!(Path.join(root, "d"), "")
+
+    # At `a`, an agent removes `b` and `d`, which the walk listed already.
+    gone = fn
+      path, _stat, acc ->
+        if Path.basename(path) == "a", do: File.rm_rf!(Path.join(root, "b"))
+        if Path.basename(path) == "a", do: File.rm!(Path.join(root, "d"))
+        [Path.relative_to(path, root) | acc]
+    end
+
+    assert Files.walk(root, [], gone, live: true) |> Enum.reverse() == [".", "a"]
+
+    File.mkdir_p!(Path.join(root, "b"))
+    File.write!(Path.join(root, "d"), "")
+    assert_raise File.Error, fn -> Files.walk(root, [], gone) end
+  end
+
   test "the text pass rewrites rows a page at a time, each by its rowid", c do
     path = Path.join(c.old, "app.db")
     values = for i <- 1..1203, do: "('#{c.old}/f#{i}', 'k#{rem(i, 3)}')"
