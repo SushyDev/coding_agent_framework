@@ -121,7 +121,8 @@ defmodule CodingAgentFramework.Logins do
   {:login, :lost}}` meanwhile and runs no status check, which may read logged in what the
   server refuses. Option `session:` (the session's id) records that session as failed under
   the mark, at the time of the mark (F-857). Answers `:ok`, or `{:refused, {:unknown_account,
-  name}}`. Option `:timeout` (ms).
+  name}}`. A lent login is marked by a failed turn alone (`failed/4`), so a screen's word on one
+  is `{:refused, {:lent, name}}` (F-891). Option `:timeout` (ms).
 
       Logins.lost(logins, "home", :expired, session: "s-1")
       #=> :ok
@@ -361,12 +362,18 @@ defmodule CodingAgentFramework.Logins do
 
   # A look's failure has no `Intake` row, so it is kept by the look's time.
   defp handle_request({:lost, account, reason, session}, _from, s) do
-    if account in s.accounts.names do
-      now = s.clock.()
-      mark(s, account, reason, session, %{"at" => now}, now)
-      {:reply, :ok, ticking(s)}
-    else
-      {:reply, {:refused, {:unknown_account, account}}, s}
+    cond do
+      account not in s.accounts.names ->
+        {:reply, {:refused, {:unknown_account, account}}, s}
+
+      # A screen cannot say which copy failed, and the next copy is the instance's to send.
+      account in s.lent ->
+        {:reply, {:refused, {:lent, account}}, s}
+
+      true ->
+        now = s.clock.()
+        mark(s, account, reason, session, %{"at" => now}, now)
+        {:reply, :ok, ticking(s)}
     end
   end
 

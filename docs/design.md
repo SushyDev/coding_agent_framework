@@ -883,7 +883,8 @@ hold regardless is a deny rule in the launch settings, never a hook alone, and a
 on unanswered is a fact the `Watch` counts (F-162's new-9). This holds for an agent on the
 instance's own host. On another host the node answers `PreToolUse`, with `onFailure` at "block":
 a node that is down, hangs or has no row for the agent refuses the call (`Intake.tla`'s closed
-tool hook, F-891 unit 5).
+tool hook, F-891 unit 5). The app's rules run there (`NodeRules`). A heavy command, and a call
+that the app says it decides from the instance's state (`reads_instance/2`), are denied there.
 
 **A merge is the framework's act, not a raw command** (decided, F-481; `Merge.tla`). Claude
 Code's auto mode rightly refuses a raw `gh pr merge`, so a main session lands an approved pull
@@ -5617,7 +5618,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   number, the hash and the copy's end, and never a token. Taking an account out of `lend` does not
   remove the copy on the host: it works until its token ends. On the host an account whose copy ended is
   `waiting` (`Logins`' `lent:`): it is not lost and has no prompt, its held messages stay held, and it
-  goes on once a newer copy is there. When the workstation's own login is lost, nothing is sent until
+  goes on once a newer copy is there. Only a failed turn marks it there (`LoginEvents`), never a
+  screen. When the workstation's own login is lost, nothing is sent until
   a person logged in there, once. A node tells each wait as a fact, which clears the hash. So a host
   that was set up again gets the same copy once more, and the answer of a send from before is not kept.
 - **The logins of the other hosts** (F-891, `Logins.Hosts`, `Logins.Facts`). A node tells the names of

@@ -493,6 +493,14 @@ defmodule CodingAgentFramework.LentTest do
       assert Logins.failed(pid, "work", late) == {:ok, :marked}
     end
 
+    test "is not marked by a screen", c do
+      pid = logins(c, ["work"])
+      assert lend(c, 1, copy()) == :ok
+      assert Logins.check(pid, "work") == :ok
+      assert Logins.lost(pid, "work", :expired, session: "s-1") == {:refused, {:lent, "work"}}
+      assert Logins.marked(pid, "work") == {:ok, false}
+    end
+
     test "is told from a host's own login, which is lost with a prompt", c do
       pid = logins(c, [])
       assert Logins.check(pid, "work") == {:refused, {:login, :logged_out}}

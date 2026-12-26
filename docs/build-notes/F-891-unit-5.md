@@ -2,12 +2,12 @@
 
 On another host an agent's `PreToolUse` hook is answered by that host's node. It fails closed: only the
 rules' word lets a call run. The workstation's hooks keep their behavior. This note has the model's
-change, the shape and what is built: 5a and 5b.
+change, the shape and what is built: 5a, 5b and 5c.
 
 ## Built: 5a
 
 - `Intake` takes `closed: true`, and the table under "`Intake` on a node" holds. `Intake.Plug` answers
-  503 where a closed hook gets no word. Nothing starts it with this option yet: 5c does.
+  503 where a closed hook gets no word. 5c starts it with this option.
 - A second post of a call's id joins the one being decided, and both get the answer. The rules are
   asked once. A post that breaks off leaves its rules running, and their word is stored for the next.
 - The deny without a row says that the row may still come, to repeat once, and to stop and report it if
@@ -24,8 +24,8 @@ were run.
 ## Built: 5b
 
 - `Intake.closed_hook/4` is the program under "The hook program". `Accounts` writes it as the one
-  `PreToolUse` hook when `intake:` has `closed: true`, for an app without `:pre_tool_use` too. Nothing
-  passes that yet: 5c does.
+  `PreToolUse` hook when `intake:` has `closed: true`, for an app without `:pre_tool_use` too. 5c
+  passes it.
 - Its clock is the shell's own age by `ps`. No change of the host's clock moves it, and an age that cannot
   be read refuses the call. `ps` counts whole seconds, so the bound falls up to a second late.
 - A word must also be a JSON object. Claude Code reads other text on stdout with exit 0 as no decision, so
@@ -38,6 +38,27 @@ only, with devenv's sh (bash) and curl. No other app's tests were run, and no re
 hook. One run failed 5a's busy-store test: the plug's own bound gave the 503 while `Intake` still tried
 the store, which then took the rules' word, and the next post read it. That is right, so the test now
 holds the store until `Intake` has dropped the call. It passed 6 times since.
+
+## Built: 5c
+
+- A node starts `Intake` with `closed: true`, the hooks' listener, the drain and `LoginEvents`. The
+  listener serves the hooks alone: `/runs` is a path it does not know. The accounts there get 5b's hook.
+- `NodeRules` is the table under "The rules on the node". It does not use the instance's wrappers, since
+  they take a rule that raises as a pass. On a node a raise must reach `Intake`, which refuses the call.
+- A heavy command is judged on what the call would run with, so a rule that corrects a call to a heavy
+  one is denied too. An `ask` is denied as well: a person's yes would run it without a lease.
+- An app says which calls it decides from the instance's state by `reads_instance/2`, a callback beside
+  `pre_tool_use/3`. It is asked per call, because an app has one `pre_tool_use/3` for all its rules. A
+  yes for the whole module would deny every call. The framework cannot see an app that says nothing.
+- A node's config takes `tool_hooks` and `heavy`. The hosts that a heavy entry names are not checked
+  there, so an app can give the instance's own list.
+- `Logins.lost/4` refuses a lent account with `{:lent, name}`.
+- A node has no mail context and no previous secret.
+
+Checked: the tests of `caf_intake`, `caf_accounts` and `caf_logins`, those of `LoginEvents`, and four
+test files of `caf_surface` pass, 535 in all, on the new base. In `node_test.exs` the hook that the
+account's settings name runs in a real `sh` against a real node. No other app's tests were run, and no
+real Claude Code took the hook.
 
 ## What the models lacked
 
