@@ -3749,7 +3749,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
 
     {:ok, _} = await(fn -> queued(delegates) end)
-    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, standin, 1)
+    assert {:ok, %{id: id, name: name}, rows} = answered_between(delegates, task, standin, 1)
     # Its call at one boundary, the answer of its call of `Sessions` at a later one.
     assert rows <= 3 and rows < length(running)
     assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
@@ -4255,6 +4255,16 @@ defmodule CodingAgentFramework.DelegatesTest do
     if Enum.any?(messages, &match?({:"$gen_call", _, _}, &1)), do: {:ok, :queued}
   end
 
+  # The answer of a task or of a lease waits in the queue of `delegates`.
+  defp answer_queued?(delegates) do
+    {:messages, messages} = Process.info(delegates, :messages)
+
+    Enum.any?(
+      messages,
+      &(match?({ref, _} when is_reference(ref), &1) or match?({:lease, _, _}, &1))
+    )
+  end
+
   # A finished interactive delegate of `main` with its report taken, written to the test's own
   # tables as a finished delegate leaves them, its agent row `status`. Answers its row's id.
   defp finished_row(ctx, name, status) do
@@ -4327,16 +4337,24 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Lets the held row go, one at a time, until the task's call is answered: the answer and how
   # many rows were let go first. A call that waited behind the whole settle is not answered
-  # while a row is held, so it would run out of the six rows.
-  defp answered_between(task, standin, rows) do
+  # while a row is held, so it would run out of the six rows. A held row goes only once the call
+  # is answered or the answer it needs next is in the queue of `delegates`: the start's call of
+  # `Sessions` takes as long as the host makes it.
+  defp answered_between(delegates, task, standin, rows) do
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
 
     receive do
       {:holding, ^standin} ->
-        case Task.yield(task, 5_000) do
+        moved = fn ->
+          if not Process.alive?(task.pid) or answer_queued?(delegates), do: {:ok, 1}
+        end
+
+        {:ok, 1} = await(moved, &(&1 == 1), scaled(@hold))
+
+        case Task.yield(task, 0) do
           {:ok, {:ok, answer}} -> {:ok, answer, rows}
           {:ok, other} -> {:not_started, other}
-          nil when rows < 6 -> answered_between(task, standin, rows + 1)
+          nil when rows < 6 -> answered_between(delegates, task, standin, rows + 1)
           nil -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
         end
     after

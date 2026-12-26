@@ -6726,7 +6726,8 @@ the reply may show the end of an earlier turn. Each read answers row by row. A t
 account that was not read leaves only its own rows owed. A part that does not answer at all leaves
 owed the rows that need it, and one line of the log says so at the second time in a row. Each of the
 three has one bound for its whole list (`read_bound:`, 10 s by default), and a fix's call is served
-after each. A settle keeps none of it for the next one.
+after each. A start waits for the first row's step, since a start right after a stop is refused until
+a settle has ended the stopped session. A settle keeps none of it for the next one.
 
 These reads are older than the step that uses them. A step may decide by them that nothing is due. What
 it does for good, it reads again first (`StepAct`):
