@@ -52,6 +52,12 @@
 (* (Forget). Then a settle takes up a starting row that keeps its request  *)
 (* and has no wait, as a start of Delegates does (Reask).                  *)
 (*                                                                         *)
+(* Delegates' start is a step of its own (F-940): what it asks of other    *)
+(* parts and writes before its first settle. A busy store leaves the whole *)
+(* step owed (UpBusy): Delegates stays up, not ready, and tries it again.  *)
+(* Until it is done no start is accepted, no row is settled and no parent  *)
+(* is told: a call is answered that the store is busy, and writes nothing. *)
+(*                                                                         *)
 (* Left abstract: the account and the project checks, Mailbox's brief,     *)
 (* the deadline (Settled may fire once nothing of the row's call waits),   *)
 (* a caller's own timeout (Delegate.tla's and StartAnswer.tla's), and the  *)
@@ -62,8 +68,9 @@
 (* store is lost), OneLive (at most one live row per name) and KeepsPlace  *)
 (* (the Scheduler never grants a request                                   *)
 (* while one first asked earlier waits), NoRefusedRuns (no process of a    *)
-(* refused start runs). Property: Told (every accepted start leaves        *)
-(* starting, and its parent is told).                                      *)
+(* refused start runs), StaysUp (a busy store never ends Delegates).       *)
+(* Property: Told (every accepted start leaves starting, and its parent is *)
+(* told).                                                                  *)
 (*                                                                         *)
 (* Breaks: RestartForgets takes up nothing, at the start or later (as      *)
 (* before F-646): NotLost. SecondStart writes a second row for a start of  *)
@@ -71,7 +78,10 @@
 (* ask's time: KeepsPlace. BusyUnknown leaves a call that met a busy store *)
 (* to its deadline, and NoReask refuses a kept row with no wait there      *)
 (* (both the behavior before F-757): NotLost. LateAsBusy (above):          *)
-(* NoRefusedRuns.                                                          *)
+(* NoRefusedRuns. EndOnBusy ends Delegates when its start meets a busy     *)
+(* store, as before F-940: StaysUp. CallBeforeReady answers a start before *)
+(* Delegates' own is done, as if no row were there: OneLive. DropStart     *)
+(* never tries the owed step again: Told.                                  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -84,7 +94,8 @@ CONSTANTS
     MaxFaults,    \* times a busy store loses a call or a wait
     Break         \* "none", or one of Breaks
 
-Breaks == {"RestartForgets", "SecondStart", "NewPlace", "BusyUnknown", "NoReask", "LateAsBusy"}
+Breaks == {"RestartForgets", "SecondStart", "NewPlace", "BusyUnknown", "NoReask", "LateAsBusy",
+           "EndOnBusy", "CallBeforeReady", "DropStart"}
 
 ASSUME Break \in Breaks \cup {"none"}
 ASSUME MaxStarts \in Nat /\ MaxRows \in Nat /\ Seats \in Nat /\ MaxRestarts \in Nat /\ MaxFaults \in Nat
@@ -95,6 +106,8 @@ Reason == {"none", "lease", "sessions", "interrupted"}
 
 VARIABLES
     up,        \* Delegates runs
+    ready,     \* its start is done: it serves calls and settles
+    fell,      \* ghost: a busy store ended it
     gen,       \* Delegates' life: a requester the Scheduler holds is this one or a dead one
     restarts,
     faults,    \* busy stores met
@@ -110,8 +123,9 @@ VARIABLES
     smail,     \* Sessions' mailbox: rows whose call it has not taken
     jumped     \* ghost: a grant passed a request first asked earlier
 
-vars == <<up, gen, restarts, faults, clock, starts, nrows, row, mem, msgs, calls, queue, lease, smail,
-          jumped>>
+life == <<up, ready, fell>>
+vars == <<life, gen, restarts, faults, clock, starts, nrows, row, mem, msgs, calls, queue, lease,
+          smail, jumped>>
 
 \* A row: its name and status, the reason it was refused, whether it keeps
 \* its request (queued, its call not handed on), its parent's mark, its
@@ -130,7 +144,7 @@ Holding == {r \in lease : row[r].st \in Live}
 Free == Cardinality(Holding) < Seats
 
 Init ==
-    /\ up = TRUE /\ gen = 0 /\ restarts = 0 /\ faults = 0 /\ clock = 0
+    /\ up = TRUE /\ ready = TRUE /\ fell = FALSE /\ gen = 0 /\ restarts = 0 /\ faults = 0 /\ clock = 0
     /\ starts = [n \in Names |-> 0]
     /\ nrows = 0
     /\ row = [r \in Rows |-> None]
@@ -145,11 +159,13 @@ Init ==
 \* parent owed the outcome, and its lease asked: granted at once while a
 \* seat is free and nothing waits, the call goes to a task; else queued, the
 \* row keeps the request and Delegates waits. SecondStart writes a new row
-\* over a starting one.
+\* over a starting one. Before Delegates is ready it accepts none;
+\* CallBeforeReady accepts it and reads no row.
 Start(n) ==
-    /\ up /\ starts[n] < MaxStarts
+    /\ ready \/ (up /\ Break = "CallBeforeReady")
+    /\ starts[n] < MaxStarts
     /\ starts' = [starts EXCEPT ![n] = @ + 1]
-    /\ LET live == {r \in Rows : row[r].name = n /\ row[r].st \in Live}
+    /\ LET live == {r \in Rows : ready /\ row[r].name = n /\ row[r].st \in Live}
            again == \E r \in live : Break # "SecondStart" \/ row[r].st = "running"
        IN IF live # {} /\ again
             THEN UNCHANGED <<clock, nrows, row, mem, calls, queue, lease>>
@@ -168,7 +184,7 @@ Start(n) ==
                                  /\ queue' = queue \cup {[r |-> i, by |-> gen, at |-> now]}
                                  /\ mem' = mem \cup {i}
                                  /\ UNCHANGED <<lease, calls>>
-    /\ UNCHANGED <<up, gen, restarts, faults, msgs, smail, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, faults, msgs, smail, jumped>>
 
 \* The queued lease's one more answer. Granted: the request is cleared from
 \* the row and the call goes to a task, in one step. Refused: the row is
@@ -183,7 +199,7 @@ LeaseAnswered(r, a) ==
          ELSE /\ row' = [row EXCEPT ![r].kept = FALSE, ![r].st = "refused",
                                     ![r].reason = "lease"]
               /\ UNCHANGED calls
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, queue, lease, smail, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, queue, lease, smail, jumped>>
 
 \* The task sends its call to Sessions' mailbox. LateAsBusy sends it again
 \* after a late answer too.
@@ -194,7 +210,7 @@ Send(r) ==
        \/ row[r].out = "late" /\ Break = "LateAsBusy"
     /\ row' = [row EXCEPT ![r].sent = TRUE, ![r].out = "none"]
     /\ smail' = smail \cup {r}
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, jumped>>
 
 \* Sessions' answer reaches the task: the row runs or is refused. A busy one
 \* made nothing, and the task sends the call again (Send). BusyUnknown gives
@@ -210,7 +226,7 @@ Answered(r) ==
                 [] row[r].out = "refused" ->
                      [row EXCEPT ![r].st = "refused", ![r].reason = "sessions"]
                 [] OTHER -> row
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, mem, msgs, queue, lease, smail, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, mem, msgs, queue, lease, smail, jumped>>
 
 \* Sessions' row of r's call reads running: it answered so, or it settled a
 \* late call's row running.
@@ -220,7 +236,7 @@ Ran(x) == x.reached /\ (x.out = "running" \/ x.srow = "running")
 \* in Sessions' mailbox: settled by Sessions' row of its call once that row
 \* is settled, or, with none by its deadline, refused `interrupted`.
 Settled(r) ==
-    /\ up /\ row[r].st = "starting"
+    /\ ready /\ row[r].st = "starting"
     /\ r \notin mem \cup calls \cup smail
     /\ row[r].srow # "starting"
     /\ row[r].kept => Break \in {"NoReask", "RestartForgets"}
@@ -230,13 +246,13 @@ Settled(r) ==
                                  [] row[r].reached -> "sessions"
                                  [] OTHER -> "interrupted",
                  ![r].kept = FALSE]
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, smail,
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, smail,
                    jumped>>
 
 \* A settle finds a starting row that keeps its request and has no wait: it
 \* asks the lease again as Up does.
 Reask(r) ==
-    /\ up /\ row[r].st = "starting" /\ row[r].kept /\ r \notin mem \cup calls
+    /\ ready /\ row[r].st = "starting" /\ row[r].kept /\ r \notin mem \cup calls
     /\ Break \notin {"NoReask", "RestartForgets"}
     /\ IF r \in lease
          THEN /\ row' = [row EXCEPT ![r].kept = FALSE, ![r].called = TRUE]
@@ -246,54 +262,56 @@ Reask(r) ==
               /\ queue' = IF \E e \in queue : e.r = r THEN queue
                           ELSE queue \cup {[r |-> r, by |-> gen, at |-> row[r].first]}
               /\ UNCHANGED <<row, calls>>
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, msgs, lease, smail, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, msgs, lease, smail, jumped>>
 
 \* A busy store puts Delegates' memory back to before the step that queued r.
 Forget(r) ==
     /\ up /\ r \in mem /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ mem' = mem \ {r}
-    /\ UNCHANGED <<up, gen, restarts, clock, starts, nrows, row, msgs, calls, queue, lease, smail,
+    /\ UNCHANGED <<life, gen, restarts, clock, starts, nrows, row, msgs, calls, queue, lease, smail,
                    jumped>>
 
 \* A lease's answer with no wait for it is dropped.
 Drop(r, a) ==
     /\ up /\ <<r, a>> \in msgs /\ r \notin mem
     /\ msgs' = msgs \ {<<r, a>>}
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, row, mem, calls, queue, lease,
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, row, mem, calls, queue, lease,
                    smail, jumped>>
 
 \* Once the row has left starting with nothing under way, its parent is told.
 Tell(r) ==
-    /\ up /\ row[r].owed /\ row[r].st \in {"running", "refused", "ended"}
+    /\ ready /\ row[r].owed /\ row[r].st \in {"running", "refused", "ended"}
     /\ r \notin mem \cup calls
     /\ row' = [row EXCEPT ![r].owed = FALSE, ![r].told = @ + 1]
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, smail,
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, smail,
                    jumped>>
 
 \* A running delegate ends, and its seat frees.
 End(r) ==
     /\ row[r].st = "running"
     /\ row' = [row EXCEPT ![r].st = "ended", ![r].runs = FALSE]
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, smail,
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease, smail,
                    jumped>>
 
 \* Delegates dies: its memory, its mailbox and its tasks go. A call a task
 \* already sent waits in Sessions' mailbox, which is another process's.
 Restart ==
     /\ up /\ restarts < MaxRestarts
-    /\ up' = FALSE /\ gen' = gen + 1 /\ restarts' = restarts + 1
+    /\ up' = FALSE /\ ready' = FALSE /\ gen' = gen + 1 /\ restarts' = restarts + 1
     /\ mem' = {} /\ msgs' = {}
     /\ calls' = {}
     /\ row' = [r \in Rows |-> IF r \in calls THEN [row[r] EXCEPT !.cut = TRUE] ELSE row[r]]
-    /\ UNCHANGED <<faults, clock, starts, nrows, queue, lease, smail, jumped>>
+    /\ UNCHANGED <<fell, faults, clock, starts, nrows, queue, lease, smail, jumped>>
 
 \* Delegates starts. Before its first settle it takes up every starting row
-\* that keeps its request (RestartForgets: none).
+\* that keeps its request (RestartForgets: none). It is one step, at the
+\* start or at a later try of one that met a busy store.
 Kept == {r \in Rows : row[r].st = "starting" /\ row[r].kept}
 
 Up ==
-    /\ ~up /\ up' = TRUE
+    /\ ~ready /\ (~up \/ Break # "DropStart")
+    /\ up' = TRUE /\ ready' = TRUE
     /\ LET k == IF Break = "RestartForgets" THEN {} ELSE Kept
            granted == k \cap lease
            waiting == k \ lease
@@ -307,7 +325,17 @@ Up ==
                              at |-> IF Break = "NewPlace" THEN clock + r ELSE row[r].first] :
                             r \in {w \in waiting : \A e \in queue : e.r # w}}
           /\ clock' = IF Break = "NewPlace" THEN clock + MaxRows ELSE clock
-    /\ UNCHANGED <<gen, restarts, faults, starts, nrows, msgs, lease, smail, jumped>>
+    /\ UNCHANGED <<fell, gen, restarts, faults, starts, nrows, msgs, lease, smail, jumped>>
+
+\* The start's step, or a later try of it, meets a busy store: nothing of it
+\* is done, and Delegates stays up and owes it. EndOnBusy ends Delegates.
+UpBusy ==
+    /\ ~ready /\ faults < MaxFaults
+    /\ faults' = faults + 1
+    /\ up' = (Break # "EndOnBusy")
+    /\ fell' = (Break = "EndOnBusy")
+    /\ UNCHANGED <<ready, gen, restarts, clock, starts, nrows, row, mem, msgs, calls, queue, lease,
+                   smail, jumped>>
 
 -----------------------------------------------------------------------------
 (* The Scheduler and Sessions *)
@@ -323,21 +351,21 @@ Grant(e) ==
     /\ queue' = queue \ {e}
     /\ lease' = lease \cup {e.r}
     /\ msgs' = msgs \cup {<<e.r, "ok">>}
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, row, mem, calls, smail>>
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, row, mem, calls, smail>>
 
 \* A queued request waited its class's longest wait.
 Refuse(e) ==
     /\ up /\ e \in queue /\ e.by = gen
     /\ queue' = queue \ {e}
     /\ msgs' = msgs \cup {<<e.r, "refused">>}
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, row, mem, calls, lease, smail, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, row, mem, calls, lease, smail, jumped>>
 
 \* The requester of a queued entry died: it is refused `caller_gone`, which
 \* no one reads.
 Down(e) ==
     /\ e \in queue /\ e.by # gen
     /\ queue' = queue \ {e}
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, row, mem, msgs, calls, lease, smail,
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, row, mem, msgs, calls, lease, smail,
                    jumped>>
 
 \* Sessions takes a call: its agent row is written, and the session starts
@@ -361,7 +389,7 @@ Take(r) ==
               \/ /\ faults < MaxFaults /\ faults' = faults + 1
                  /\ row' = [row EXCEPT ![r].reached = TRUE, ![r].out = "late",
                                        ![r].srow = "starting", ![r].runs = TRUE]
-    /\ UNCHANGED <<up, gen, restarts, clock, starts, nrows, mem, msgs, calls, queue, lease, jumped>>
+    /\ UNCHANGED <<life, gen, restarts, clock, starts, nrows, mem, msgs, calls, queue, lease, jumped>>
 
 \* Sessions' `:deadline` settle of a late call's row, once the store is
 \* free: its held process lives, and the row is running; or it is gone, and
@@ -370,7 +398,7 @@ SSettle(r) ==
     /\ row[r].srow = "starting"
     /\ \E s \in {"running", "refused"} :
          row' = [row EXCEPT ![r].srow = s, ![r].runs = (s = "running")]
-    /\ UNCHANGED <<up, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease,
+    /\ UNCHANGED <<life, gen, restarts, faults, clock, starts, nrows, mem, msgs, calls, queue, lease,
                    smail, jumped>>
 
 Next ==
@@ -380,10 +408,10 @@ Next ==
     \/ \E r \in Rows : Send(r) \/ Answered(r) \/ Settled(r) \/ Tell(r) \/ End(r) \/ Take(r)
     \/ \E r \in Rows : SSettle(r)
     \/ \E e \in queue : Grant(e) \/ Refuse(e) \/ Down(e)
-    \/ Restart \/ Up
+    \/ Restart \/ Up \/ UpBusy
 
-\* Every step but a start, a restart and a refusal at a class's wait is
-\* fair.
+\* Every step but a start, a restart, a busy store and a refusal at a class's
+\* wait is fair.
 Fair ==
     /\ \A r \in Rows, a \in {"ok", "refused"} : WF_vars(LeaseAnswered(r, a))
     /\ \A r \in Rows : WF_vars(Reask(r)) /\ WF_vars(Send(r)) /\ WF_vars(Answered(r)) /\ WF_vars(Settled(r))
@@ -418,6 +446,9 @@ OneLive == \A n \in Names : Cardinality({r \in Rows : row[r].name = n /\ row[r].
 \* No process of a refused start runs: a start whose call Sessions answered
 \* late is settled by the agent row it wrote, never refused over it.
 NoRefusedRuns == \A r \in Rows : row[r].st = "refused" => ~row[r].runs
+
+\* A busy store never ends Delegates, and it is ready only while it runs.
+StaysUp == ~fell /\ (ready => up)
 
 \* A restart keeps a request's place: no grant passes one first asked earlier.
 KeepsPlace == ~jumped

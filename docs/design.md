@@ -1643,15 +1643,22 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   its sweep, once stopped the app from starting at all. Each call a start needs goes in the
   part's `handle_continue`, which runs before any message is read, under the same bound as
   before. What its answer decides:
-  - A part the tree depends on (`Sessions`, `Delegates`, `Mains`, `Interventions`, a host's
-    beat) stops on an answer other than `{:ok, _}`, with that answer's reason. That is a crash
-    after the start, so its supervisor restarts it, and the later parts with it. A drain's
-    reopen logs its outcome and runs on, as F-721 decided ("A stop drains the queue first").
-  - `Mains` stops only on a refusal (F-936, `Checkout.tla`'s `Busy`). A declare answered
-    `{:unknown, _}`, as by a busy store, stays owed with the ones after it. `Mains` logs one
-    warning and tries again each `again_after:`. Until every row is written, each call answers
-    `{:unknown, :store_busy}`, and no checkout is cloned or pulled. A restart gains nothing
-    there: the store is as busy for the next life, and the later parts would go down with it.
+  - A part the tree depends on (`Delegates`, `Mains`, `Interventions`, a host's beat) stops on
+    a refusal, with its reason. That is a crash after the start, so its supervisor restarts it,
+    and the later parts with it. A drain's reopen logs its outcome and runs on, as F-721
+    decided ("A stop drains the queue first").
+  - **An unknown is owed** (F-936, F-940). Such a part does not stop on `{:unknown, _}`, as from
+    a busy store. It keeps the step, logs one warning, and tries again each `again_after:`. A
+    restart gains nothing there: the store is as busy for the next life, and the later parts
+    would go down with it. Until the step is done, no answer says "there is none":
+    - `Mains` keeps the rows it has not declared (`Checkout.tla`'s `Busy`). Each call answers
+      `{:unknown, :store_busy}`, and no checkout is cloned or pulled.
+    - `Delegates` runs its whole step again: the questions to its readers, an earlier build's
+      table, and the claims of its last life (`StartQueue.tla`'s `UpBusy`). Each call answers
+      `{:unknown, :store_busy}`. A cue is dropped, since the first settle reads every row.
+    - `Interventions` reads its recorded facts again. A check answers `{:unknown, :store_busy}`.
+    - A host's beat asks `Hosts` for its times again. It serves no call. The host has no new
+      beat meanwhile, as when it does not answer.
   - A healer (`Recoveries`, `AbsentMains`, `Limits`, `StuckBackgrounds`) logs the answer and
     runs on (`Recoveries.Cut`). It acts on nothing until its restart cut is taken, and each of
     its checks asks for the cut again; its checks come at its interval or its cues, so the next
@@ -1670,6 +1677,7 @@ and a crash is healed by its supervisor, deterministically, from the rows.
     must not ask the tree for its parts.
   - **The budget and the bounds.** A call that times out costs its whole bound, 5 s or more, so
     a part that stops only on its own timeouts stops at most once in each 5 s after a restart.
+    Since F-940 none of the parts above does so at its start.
     OTP counts restarts in whole seconds, so at most two fall in any 5 s: the default budget,
     three in 5 s, is never spent by one such part. Two cases can spend it: an answer that comes
     at once, such as a `Stream` with no interval, and several parts that time out on their own
@@ -1677,8 +1685,8 @@ and a crash is healed by its supervisor, deterministically, from the rows.
     app's supervisor decides, as above. In `s` seconds one such part restarts at most
     `div(s, 5) + 1` times, so a config whose `restarts` allows fewer, such as one in 10 s, can
     be spent by one part alone.
-  - No spec changes: the start order is the same, and every spec already models a part's
-    restart, its memory lost and its rows kept.
+  - The start order changes no spec: every spec already models a part's restart, its memory lost
+    and its rows kept. `Checkout.tla` and `StartQueue.tla` model a start that is owed.
 
 **How the specs meet OTP.** Every spec already has a restart of the framework: all memory lost,
 the rows kept, every row re-read. A crash of one agent process is the same step for one agent:
@@ -2987,7 +2995,7 @@ any reply does (new-4).
     start goes on. Before F-646 such a row was refused `interrupted` at its deadline, its work
     lost (`NotLost`, `Break_StartQueue_RestartForgets`). A restart between the clear and the
     call of `Sessions` still loses the start, which settles `interrupted` and is told.
-  - **A start survives a busy store** (F-757, `StartQueue.tla`). Three places lost one before:
+  - **A start survives a busy store** (F-757, `StartQueue.tla`). Four places lost one before:
     - `Sessions`' first write of a start met the store's write lock. It made nothing and
       answered `store_busy`, which `Delegates` read as unknown: the row waited for its deadline
       and was refused `interrupted`, with no line in the log. The task that made the call now
@@ -3001,6 +3009,9 @@ any reply does (new-4).
       pass, is a step of its own.
     - A lease's or a call's answer that met a busy store outside a settle ended `Delegates`, and
       with it every call of `Sessions` under way. The answer is now put back in its mailbox.
+    - The own start of `Delegates` met one and ended it (F-940, `StaysUp`,
+      `Break_StartQueue_EndOnBusy`). That step is now owed ("A start waits on nothing"). A start
+      asked meanwhile writes no second row (`Break_StartQueue_CallBeforeReady`).
 
     A refusal at the deadline keeps what the call last answered ("interrupted; its call last
     answered …"), and one log line says when a waiting start got its lease.

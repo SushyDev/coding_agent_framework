@@ -65,6 +65,8 @@ defmodule CodingAgentFramework.Interventions do
 
   use GenServer
 
+  require Logger
+
   alias CodingAgentFramework.Store.{Queued, Skip}
   alias CodingAgentFramework.{Acts, Intake, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Injected
@@ -90,14 +92,16 @@ defmodule CodingAgentFramework.Interventions do
   `host:`, and optionally `person:` (the actor of its rows, default `"person"`), `settle:` and
   `slack:` (ms), `clock:` (wall-clock ms), `place_every:` (ms between gives of its place
   when it has not moved: at most half `Intake`'s `place_stale:`, a day by default) and
-  `again_after:` (ms after a check that did not record until it checks again, default 5 000).
+  `again_after:` (ms after a check that did not record, or a start's read that did not answer,
+  until it is tried again, default 5 000).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
   Reads now. Answers `{:ok, %{recorded: states}}` (the states it wrote rows for), or `Acts`'
-  answer when a write did not go.
+  answer when a write did not go. Before the start has read its own rows from `Acts` it answers
+  `{:unknown, :store_busy}`: it cannot tell yet which facts are recorded (F-940).
   """
   @spec check(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def check(reader, opts \\ []) do
@@ -161,8 +165,9 @@ defmodule CodingAgentFramework.Interventions do
         settle: Keyword.get(opts, :settle, @settle),
         slack: Keyword.get(opts, :slack, @slack),
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
-        # The states already recorded, and the `Intake` row read up to: a restart reads from
-        # the stored place, and the states keep each fact to one row.
+        # The states already recorded (nil until the start has read them), and the `Intake` row
+        # read up to: a restart reads from the stored place, and the states keep each fact to
+        # one row.
         seen: nil,
         past: past,
         # F-905: who has which session, as `who/1` last read it.
@@ -173,7 +178,8 @@ defmodule CodingAgentFramework.Interventions do
         # The place `Intake` last stored, or nil before it took one.
         stored: nil,
         place_every: Keyword.get(opts, :place_every, @place_every),
-        # F-860: the timer that brings a check that did not record (`Queued.again/4`).
+        # F-860: the timer that brings a check that did not record (`Queued.again/4`), or before
+        # that the start's own read (F-940).
         again: nil,
         again_after: Keyword.get(opts, :again_after, 5_000)
       }
@@ -185,25 +191,39 @@ defmodule CodingAgentFramework.Interventions do
   end
 
   # The calls to `Acts` and `Intake` come after the start (F-739, "A start waits on nothing"),
-  # before any message is read. An answer other than the rows stops this process, which its
-  # supervisor restarts.
+  # before any message is read. A refusal stops this process, which its supervisor restarts. An
+  # unknown, as by a busy `Acts`, leaves the read owed (F-940).
   @impl true
-  def handle_continue(:read, s) do
+  def handle_continue(:read, s), do: read_seen(s)
+
+  defp read_seen(s) do
     case Acts.rows(s.acts, act: @acts) do
       {:ok, rows} ->
         # The place is given at once, so a prune before the first read keeps every prompt past
         # it.
-        s = store(%{s | seen: MapSet.new(rows, & &1.state)})
+        s = store(%{s | seen: MapSet.new(rows, & &1.state), again: nil})
         send(self(), :check)
         Process.send_after(self(), :place, s.place_every)
         {:noreply, s}
 
-      {_, reason} ->
+      {:refused, reason} ->
         {:stop, reason, s}
+
+      {:unknown, why} = unknown ->
+        if s.again == nil do
+          Logger.warning(
+            "Interventions: its start's read is not done: #{inspect(why)}; it tries again each " <>
+              "#{s.again_after} ms, and a check answers {:unknown, :store_busy} until then"
+          )
+        end
+
+        {:noreply, %{s | again: Queued.again(unknown, s.again, :read, s.again_after)}}
     end
   end
 
   @impl true
+  def handle_call(_request, _from, %{seen: nil} = s), do: {:reply, {:unknown, :store_busy}, s}
+
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
@@ -212,7 +232,11 @@ defmodule CodingAgentFramework.Interventions do
     {:reply, reply, s}
   end
 
+  # The start's read ends with a check, so a cue before it brings nothing.
   @impl true
+  def handle_info(:read, s), do: read_seen(s)
+  def handle_info(:check, %{seen: nil} = s), do: {:noreply, s}
+
   def handle_info(:check, s) do
     Queued.take(:check)
     s = Skip.tick(__MODULE__, s, &checked/1)

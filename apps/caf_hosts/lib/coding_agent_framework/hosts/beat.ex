@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Hosts.Beat do
 
   Options: `:hosts`, the `Hosts` part; `:name`, the host's name there; `:reaper`
   (`Shell.Reaper`), optional; `:notify`, optional, called with `{:beat, name, outcome}` after
-  each beat, `outcome` `Hosts.beat/3`'s answer or why nothing was read; `:proc` and
+  each beat, `outcome` `Hosts.beat/3`'s answer or why nothing was read; `:again_after`, the ms
+  after which a start that `Hosts` did not answer asks again (default 5 000); `:proc` and
   `:revision` and `:cgroup`, the paths read on the host (`/proc`, `/etc/caf-host/revision` and
   `/sys/fs/cgroup`), which a test points at files of its own.
 
@@ -29,7 +30,7 @@ defmodule CodingAgentFramework.Hosts.Beat do
 
   require Logger
 
-  alias CodingAgentFramework.{Hosts, Hosts.Measure, Shell}
+  alias CodingAgentFramework.{Hosts, Hosts.Measure, Shell, Store.Queued}
 
   @sh "/bin/sh"
 
@@ -47,6 +48,9 @@ defmodule CodingAgentFramework.Hosts.Beat do
       proc: Keyword.get(opts, :proc, "/proc"),
       revision: Keyword.get(opts, :revision, "/etc/caf-host/revision"),
       cgroup: Keyword.get(opts, :cgroup, "/sys/fs/cgroup"),
+      again_after: Keyword.get(opts, :again_after, 5_000),
+      # The timer that asks `Hosts` again at a start it did not answer (`Queued.again/4`).
+      again: nil,
       failing: false
     }
 
@@ -54,20 +58,36 @@ defmodule CodingAgentFramework.Hosts.Beat do
   end
 
   # The design's "A start waits on nothing" (F-739): the call to `Hosts` comes after the start,
-  # and an answer other than the host's beat stops this process, which its supervisor restarts.
+  # and a refusal stops this process, which its supervisor restarts. An unknown, as by a `Hosts`
+  # that waits for a busy store, leaves the question owed (F-940). It serves no call; the host has
+  # no new beat meanwhile, as with a host that does not answer (`Pool.tla`'s `Late`).
   @impl true
-  def handle_continue(:beat_of, s) do
+  def handle_continue(:beat_of, s), do: beat_of(s)
+
+  defp beat_of(s) do
     case Hosts.beat_of(s.hosts, s.name) do
       {:ok, beat} ->
         send(self(), :beat)
         {:noreply, Map.merge(beat, s)}
 
-      other ->
-        {:stop, other, s}
+      {:refused, _} = refused ->
+        {:stop, refused, s}
+
+      {:unknown, why} = unknown ->
+        if s.again == nil do
+          Logger.warning(
+            "caf: the beat of pool host #{s.name} has not started: #{inspect(why)}; it asks " <>
+              "again each #{s.again_after} ms"
+          )
+        end
+
+        {:noreply, %{s | again: Queued.again(unknown, s.again, :beat_of, s.again_after)}}
     end
   end
 
   @impl true
+  def handle_info(:beat_of, s), do: beat_of(s)
+
   def handle_info(:beat, s) do
     from = System.monotonic_time(:millisecond)
 
