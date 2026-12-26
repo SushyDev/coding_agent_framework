@@ -1,8 +1,9 @@
 defmodule CodingAgentFramework.SideBySide do
   @moduledoc """
-  Runs an umbrella's apps' tests side by side (F-916): one compile, then each app's tests in a VM
-  of its own, at most `apps` at a time, the longest first. `mix caf.test` and the root's `test`
-  alias call it; it uses nothing but Elixir's own library, so a bare `elixir -pa` VM may run it.
+  Runs an umbrella's apps' tests side by side (F-916), after the root's alias compiled them
+  once: each app's tests in a VM of its own, at most `apps` at a time, the longest first. `mix
+  caf.test` and the root's `test` alias call it; it uses nothing but Elixir's own library, so a
+  bare `elixir -pa` VM may run it.
 
   **Each app's VM** starts from the root as `mix do --app <app> test --no-compile
   --no-deps-check`, so it reads the root compile's consolidated protocols, which an app run alone
@@ -27,7 +28,8 @@ defmodule CodingAgentFramework.SideBySide do
           optional(:only) => [String.t()],
           optional(:tick_ms) => pos_integer,
           optional(:stop_ms) => pos_integer,
-          optional(:out) => (iodata -> any)
+          optional(:out) => (iodata -> any),
+          optional(:started_ms) => integer
         }
 
   @doc """
@@ -225,7 +227,7 @@ defmodule CodingAgentFramework.SideBySide do
     case options(args, System.get_env()) do
       {:ok, opts} ->
         __MODULE__.Signal.forward(self())
-        System.halt(run(opts, File.cwd!()))
+        System.halt(run(Map.put(opts, :started_ms, vm_started_ms()), File.cwd!()))
 
       {:refused, reason} ->
         IO.puts("caf.test: refused: #{inspect(reason)}")
@@ -234,9 +236,18 @@ defmodule CodingAgentFramework.SideBySide do
   end
 
   @doc """
-  Compiles the umbrella at `root` once and runs each app's tests, as `opts` say, printing through
-  `opts.out` (stdout by default). Answers the exit: 0 when every app is green, 2 when one is not,
-  and the compile's own exit when it fails.
+  This VM's start, as `System.monotonic_time(:millisecond)` reads it: the command's start when the
+  command is the VM, as `mix test` through the root's alias and `main/1` are.
+  """
+  @spec vm_started_ms() :: integer
+  def vm_started_ms,
+    do: System.convert_time_unit(:erlang.system_info(:start_time), :native, :millisecond)
+
+  @doc """
+  Runs the tests of each app of the umbrella at `root`, compiled before, as `opts` say, printing
+  through `opts.out` (stdout by default). The bound `opts.timeout_ms` counts from
+  `opts.started_ms`, the command's start in `System.monotonic_time(:millisecond)` (by default
+  now), so it holds for the compile before too. Answers 0 when every app is green, else 2.
   """
   @spec run(opts, String.t()) :: non_neg_integer
   def run(opts, root) do
@@ -244,25 +255,20 @@ defmodule CodingAgentFramework.SideBySide do
 
     with {:ok, sh} <- program("sh"),
          {:ok, elixir} <- program("elixir"),
-         {:ok, kill} <- program("kill"),
-         {:ok, mix} <- program("mix"),
-         0 <- compile(mix, opts, root, out) do
+         {:ok, kill} <- program("kill") do
       apps = order(Map.get(opts, :only) || apps(root), Map.get(opts, :times, %{}))
       formatters = formatters(opts, out)
-      started = System.monotonic_time(:millisecond)
+      started = Map.get(opts, :started_ms, now())
       tools = %{sh: sh, elixir: elixir, kill: kill, root: root, formatters: formatters}
 
-      kinds = loop(init(opts, apps, tools, out))
-      seconds = (System.monotonic_time(:millisecond) - started) / 1_000
+      kinds = loop(init(opts, apps, tools, out, started))
+      seconds = (now() - started) / 1_000
       out.([last_line(kinds, opts.apps, seconds), "\n"])
       if Enum.all?(kinds, fn {_app, k} -> k == :green end), do: 0, else: 2
     else
       {:refused, reason} ->
         out.(["caf.test: refused: ", inspect(reason), "\n"])
         1
-
-      exit when is_integer(exit) ->
-        exit
     end
   end
 
@@ -277,43 +283,6 @@ defmodule CodingAgentFramework.SideBySide do
     for dir <- File.ls!(Path.join(root, "apps")) |> Enum.sort(),
         File.regular?(Path.join([root, "apps", dir, "mix.exs"])),
         do: dir
-  end
-
-  # The compile, once, with `--force` when asked; its output goes straight through.
-  defp compile(mix, opts, root, out) do
-    args =
-      ["compile"] ++
-        if(opts[:force], do: ["--force"], else: []) ++
-        if(opts[:warnings_as_errors], do: ["--warnings-as-errors"], else: [])
-
-    port =
-      Port.open({:spawn_executable, mix}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        :hide,
-        cd: root,
-        args: args,
-        env: vm_env(%{})
-      ])
-
-    compile_output(port, out, opts.timeout_ms)
-  end
-
-  defp compile_output(port, out, timeout) do
-    receive do
-      {^port, {:data, data}} ->
-        out.(data)
-        compile_output(port, out, timeout)
-
-      {^port, {:exit_status, status}} ->
-        status
-    after
-      timeout ->
-        Port.close(port)
-        out.("caf.test: the compile passed its bound\n")
-        1
-    end
   end
 
   # A formatter named by `--formatter` that is neither compiled on the code path nor defined by
@@ -346,7 +315,7 @@ defmodule CodingAgentFramework.SideBySide do
     [{~c"MIX_ENV", ~c"test"} | removed ++ added]
   end
 
-  defp init(opts, apps, tools, out) do
+  defp init(opts, apps, tools, out, started) do
     tick = Map.get(opts, :tick_ms, 60_000)
     Process.send_after(self(), :tick, tick)
 
@@ -363,7 +332,7 @@ defmodule CodingAgentFramework.SideBySide do
       # :running until the bound or a stop; {:term, at} once TERM went out, KILL due at `at`;
       # {:kill, at} once KILL went out, the VMs' ends due by `at`.
       phase: :running,
-      next: now() + opts.timeout_ms,
+      next: started + opts.timeout_ms,
       stop_ms: Map.get(opts, :stop_ms, 30_000)
     }
   end
@@ -400,13 +369,23 @@ defmodule CodingAgentFramework.SideBySide do
     end
   end
 
-  # At the bound, or when the command is told to stop: no app starts any more, and each running
-  # VM is cut: its group gets TERM, then KILL after `stop_ms`. A VM still there `stop_ms` after
-  # the KILL is given up: its port is closed and it is named as cut.
+  # At the bound, or when the command is told to stop: no app starts any more, and each one still
+  # queued is named as cut. Each running VM is cut too: its group gets TERM, then KILL after
+  # `stop_ms`. A VM still there `stop_ms` after the KILL is given up: its port is closed and it is
+  # named as cut.
   defp next_phase(%{phase: :running} = s) do
     signal_all(s, "-TERM")
     running = Map.new(s.running, fn {port, vm} -> {port, %{vm | cut: true}} end)
-    %{s | phase: :term, queue: [], running: running, next: now() + s.stop_ms}
+    never = for app <- Enum.reverse(s.queue), do: {app, :cut}
+
+    %{
+      s
+      | phase: :term,
+        queue: [],
+        running: running,
+        done: never ++ s.done,
+        next: now() + s.stop_ms
+    }
   end
 
   defp next_phase(%{phase: :term} = s) do
@@ -428,7 +407,7 @@ defmodule CodingAgentFramework.SideBySide do
   defp start_more(%{phase: phase} = s) when phase != :running, do: s
 
   defp start_more(s) do
-    if map_size(s.running) < s.opts.apps and s.queue != [] do
+    if map_size(s.running) < s.opts.apps and s.queue != [] and now() < s.next do
       [app | queue] = s.queue
       port = start(app, s)
       start_more(%{s | queue: queue, running: Map.put(s.running, port, vm(app))})

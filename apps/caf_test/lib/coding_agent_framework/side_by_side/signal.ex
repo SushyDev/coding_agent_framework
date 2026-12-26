@@ -11,6 +11,10 @@ defmodule CodingAgentFramework.SideBySide.Signal do
   def forward(pid) do
     :ok =
       :gen_event.swap_handler(:erl_signal_server, {:erl_signal_handler, []}, {__MODULE__, pid})
+
+    # The root's alias leaves TERM to the OS's default during its compile. Swapped first, a TERM
+    # between the two still ends the VM, and never stops it with exit 0.
+    :ok = :os.set_signal(:sigterm, :handle)
   end
 
   @impl :gen_event
