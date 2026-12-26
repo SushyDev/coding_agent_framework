@@ -1,0 +1,378 @@
+defmodule CodingAgentFramework.SessionsNodeTest do
+  @moduledoc """
+  F-891 (`StartLink.tla`, `StreamLink.tla`): a node carries out the instance's orders on real
+  `Sessions` and `Stream`, and tells what became of them. The orders are rows of the link's own store,
+  and the facts are read there; no carrier takes them.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.SessionsSetup
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{HeadlessStandIn, Link, Sessions, SessionsSetup, Store, Stream, Tmux}
+  alias CodingAgentFramework.Sessions.{Orders, Table}
+
+  setup {SessionsSetup, :sessions}
+
+  setup ctx do
+    opts = [path: db(ctx), commit: "c1", notify: fn _ -> :ok end]
+    link = start_supervised!(%{id: :link, start: {Link.Node, :start_link, [opts]}})
+    {:ok, %{node: store}} = Link.Node.status(link)
+    {:ok, db} = Store.open(db(ctx), "")
+    %{link: link, store: store, db: db, claude: HeadlessStandIn.write!(ctx.dir)}
+  end
+
+  test "a start, a message and an end are each carried out once and told once", ctx do
+    node = start_node(ctx)
+    [first, second] = [Stream.uuid(), Stream.uuid()]
+    order(ctx, 1, "start", start(first))
+    order(ctx, 2, "message", %{"uuid" => second, "text" => "go on"})
+    facts = facts_until(ctx, node, &told?(&1, "turn", 2))
+
+    assert %{outcome: {1, "done"}} = fact(facts, 1)
+    assert %{outcome: {2, "done"}} = fact(facts, 2)
+    assert for(%{kind: "turn", body: b} <- facts, do: b["messages"]) == [[first], [second]]
+
+    assert for(%{kind: "turn", body: b} <- facts, do: b["report"]) == [
+             "done #{first}",
+             "done #{second}"
+           ]
+
+    # The row says what the order decided, and which order made it.
+    assert %{start_order: key, parent: "main", model: "opus", status: "running"} = row(ctx)
+    assert key == Orders.key(ctx.store, %{n: 1, fence: 1})
+    assert Enum.join(HeadlessStandIn.argv(ctx.dir, row(ctx).session_id), " ") =~ "plan"
+
+    order(ctx, 3, "end", %{"how" => "after_messages"})
+    facts = facts_until(ctx, node, &told?(&1, "gone", 1))
+    assert %{outcome: {3, "done"}} = fact(facts, 3)
+    assert %{kind: "gone", body: %{"undelivered" => []}} = List.last(facts)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}", "message #{second}", "end"]
+
+    # A look with nothing new, and one of a node that starts again, tell nothing.
+    stop_supervised!(Sessions.Node)
+    settled(start_node(ctx))
+    assert facts(ctx) == facts
+  end
+
+  test "a run is told gone before the next one starts", ctx do
+    node = start_node(ctx)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    order(ctx, 2, "end", %{"how" => "after_messages"})
+    order(ctx, 3, "start", start(Stream.uuid()), "d1", 2)
+    facts = facts_until(ctx, node, &(told?(&1, "turn", 2) && fact(&1, 3)))
+    assert [%{n: gone, fence: 1}] = Enum.filter(facts, &(&1.kind == "gone"))
+    # The second run's facts all come after it.
+    assert Enum.all?(facts, &(&1.n <= gone == (&1.fence == 1)))
+  end
+
+  test "an agent with no order left is still told of, and its marks go", ctx do
+    node = start_node(ctx)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &(told?(&1, "turn", 1) && fact(&1, 1)))
+    assert marks(ctx) == [[1, "settled"]]
+
+    # What `Link.Node` does once the instance applied the outcome.
+    Store.query(ctx.db, "DELETE FROM node_orders WHERE n = 1", [])
+    {:ok, :stopped} = Sessions.stop(ctx.sessions, "d1", press: ctx.press, for: :now)
+    facts_until(ctx, node, &told?(&1, "gone", 1))
+    assert marks(ctx) == []
+  end
+
+  test "an act is made only once its mark is stored", ctx do
+    me = self()
+
+    refuse = fn _fun ->
+      send(me, :refused)
+      {:refused, {:sqlite, :busy}}
+    end
+
+    node = start_node(ctx, sessions: me, write: refuse, again_after: 60_000)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    assert_receive :refused, scaled(5_000)
+    settled(node)
+    refute_received {:"$gen_call", _, _}
+  end
+
+  # The test is the node's `Sessions`, so it says when each call is answered.
+  test "an act runs alone, and one that must wait is made again only later", ctx do
+    node = start_node(ctx, sessions: self(), again_after: 60_000, timeout: 10_000)
+    order(ctx, 1, "start", start(Stream.uuid()))
+
+    assert_receive {:"$gen_call", from, {{:start, "d1", _, launch, nil, by}, 10_000}},
+                   scaled(5_000)
+
+    assert launch[:order] == Orders.key(ctx.store, %{n: 1, fence: 1})
+    # The last call that is taken still answers by the deadline an end waits for.
+    [[deadline]] = Store.query(ctx.db, "SELECT deadline FROM node_acts", [])
+    assert by + Sessions.start_wait(10_000, nil) == deadline
+
+    settled(node)
+    refute_received {:"$gen_call", _, _}
+
+    GenServer.reply(from, {:unknown, :store_busy})
+    read? = fn -> match?(%{jobs: jobs, due: false} when jobs == %{}, :sys.get_state(node)) end
+    {:ok, _} = await(fn -> if read?.(), do: {:ok, :read} end, scaled(5_000))
+    refute_received {:"$gen_call", _, _}
+    send(node, :again)
+    assert_receive {:"$gen_call", _, {{:start, _, _, _, _, ^by}, _}}, scaled(5_000)
+  end
+
+  test "an open order is read again with no cue", ctx do
+    start_node(ctx, sessions: self(), again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+
+    for _ <- 1..2 do
+      assert_receive {:"$gen_call", from, {{:start, _, _, _, _, _}, _}}, scaled(5_000)
+      GenServer.reply(from, {:unknown, :store_busy})
+    end
+  end
+
+  test "a node that starts again makes no second process and loses no order", ctx do
+    {claude, gate} = gated(ctx, ctx.claude)
+    node = start_node(ctx, launch: launches(ctx, claude))
+    first = Stream.uuid()
+    order(ctx, 1, "start", start(first))
+    # The process is held, and its start is not confirmed yet.
+    cues_until(ctx, node, fn -> match?(%{viewer: v} when v != nil, row(ctx)) end)
+    %{started_at: at} = row(ctx)
+    stop_supervised!(Sessions.Node)
+    assert marks(ctx) == [[1, "begun"]]
+
+    node = start_node(ctx, launch: launches(ctx, claude))
+    File.write!(gate, "")
+    # The log may be read before the row runs, so the turn may be told before the outcome.
+    facts = facts_until(ctx, node, &(told?(&1, "turn", 1) && fact(&1, 1)))
+    assert %{outcome: {1, "done"}} = fact(facts, 1)
+    assert %{started_at: ^at} = row(ctx)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}"]
+  end
+
+  test "a write whose answer was lost tells nothing twice, also when it commits late", ctx do
+    me = self()
+
+    # Each write commits only just before the next one, and its caller never hears of it.
+    late = fn fun ->
+      if before = Process.put(:late, fun), do: {:ok, _} = Link.Node.write(ctx.link, before)
+      send(me, :wrote)
+      {:unknown, :timeout}
+    end
+
+    node = start_node(ctx, write: late, again_after: 20)
+    first = Stream.uuid()
+    order(ctx, 1, "start", start(first))
+    order(ctx, 2, "end", %{"how" => "after_messages"})
+    facts = facts_until(ctx, node, &told?(&1, "gone", 1))
+    assert for(%{about: n} when n != nil <- facts, do: n) == [1, 2]
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}", "end"]
+  end
+
+  test "a start this host can't make is refused, and one that dies unheard is unknown", ctx do
+    dies = Path.join(ctx.dir, "dies")
+    File.write!(dies, "#!#{program!(:sh)}\nexit 3\n")
+    File.chmod!(dies, 0o755)
+
+    launch = fn
+      %{account: "none"} -> {:refused, :no_account}
+      start -> launches(ctx, dies).(start)
+    end
+
+    node = start_node(ctx, launch: launch)
+    order(ctx, 1, "start", %{start(Stream.uuid()) | "account" => "none"})
+    order(ctx, 2, "start", start(Stream.uuid()))
+    cues_until(ctx, node, fn -> match?(%{viewer: v} when v != nil, row(ctx)) end)
+    # `Sessions`' clock stands still in a test: the start's deadline passes.
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    facts = facts_until(ctx, node, &fact(&1, 2))
+    assert %{outcome: {1, "refused"}, body: none} = fact(facts, 1)
+    assert none == %{"reason" => "no_account"}
+    assert %{outcome: {2, "unknown"}, body: %{"reason" => "no_first_event"}} = fact(facts, 2)
+  end
+
+  # The rows are as `Sessions` leaves them when it lost a start whose program died (`interrupted`):
+  # which of its two halves the program reached can't be timed from here.
+  test "a refused start says that a process ran only when one did", ctx do
+    node = start_node(ctx, again_after: 60_000)
+
+    for {n, name} <- [{1, "d1"}, {2, "d2"}] do
+      launch = headless(ctx, :on_message) ++ [order: Orders.key(ctx.store, %{n: n, fence: 1})]
+      {:ok, _} = Sessions.start(ctx.sessions, name, ctx.account, launch)
+      %{id: id} = Table.get(ctx.table, "test", name)
+      Table.update(ctx.table, id, status: "refused", reason: "interrupted", session_id: nil)
+      Store.insert(ctx.db, "node_acts", n: n, state: "begun", boot: "b1", deadline: 0)
+    end
+
+    File.rm!(Path.join(ctx.dir, "d/d2.pid"))
+
+    for {n, name} <- [{1, "d1"}, {2, "d2"}],
+        do: order(ctx, n, "start", start(Stream.uuid()), name)
+
+    facts = facts_until(ctx, node, &(fact(&1, 1) && fact(&1, 2)))
+
+    assert %{outcome: {1, "refused"}, body: body} = fact(facts, 1)
+    assert body == %{"reason" => "interrupted", "ran" => true}
+    assert %{outcome: {2, "refused"}, body: body} = fact(facts, 2)
+    assert body == %{"reason" => "interrupted"}
+    # Its outcome said all.
+    refute told?(facts, "gone", 1)
+  end
+
+  test "an end now passes a message that waits for a turn, and that one is refused", ctx do
+    node = start_node(ctx)
+    [first, asks, waits] = for _ <- 1..3, do: Stream.uuid()
+    order(ctx, 1, "start", start(first))
+    facts_until(ctx, node, &told?(&1, "turn", 1))
+    order(ctx, 2, "message", %{"uuid" => asks, "text" => "ask first"})
+    cues_until(ctx, node, fn -> "message #{asks}" in HeadlessStandIn.taken(ctx.dir) end)
+    order(ctx, 3, "message", %{"uuid" => waits, "text" => "then this"})
+    order(ctx, 4, "end", %{"how" => "now"})
+    facts = facts_until(ctx, node, &told?(&1, "gone", 1))
+
+    assert %{outcome: {3, "refused"}} = fact(facts, 3)
+    assert %{outcome: {4, "done"}} = fact(facts, 4)
+    assert fact(facts, 2)
+    refute "message #{waits}" in HeadlessStandIn.taken(ctx.dir)
+    assert row(ctx).status == "stopped"
+  end
+
+  test "an agent's start that hangs holds up no other agent", ctx do
+    {claude, gate} = gated(ctx, ctx.claude)
+
+    launch = fn start ->
+      launches(ctx, if(start.model == "slow", do: claude, else: ctx.claude)).(start)
+    end
+
+    node = start_node(ctx, launch: launch)
+    order(ctx, 1, "start", %{start(Stream.uuid()) | "model" => "slow"})
+    order(ctx, 2, "start", start(Stream.uuid()), "d2")
+    facts = facts_until(ctx, node, &fact(&1, 2))
+    assert %{outcome: {2, "done"}, agent: "d2"} = fact(facts, 2)
+    refute fact(facts, 1)
+    File.write!(gate, "")
+    facts_until(ctx, node, &fact(&1, 1))
+  end
+
+  test "a start takes the viewer's size its order names", ctx do
+    launch = headless(ctx, :on_message)
+
+    for bad <- [{0, 5}, {80, 1}, "80x24"] do
+      assert Sessions.start(ctx.sessions, "d1", ctx.account, launch ++ [size: bad]) ==
+               {:refused, {:bad, :size}}
+    end
+
+    assert Sessions.ran(ctx.sessions, "d1") == {:refused, :no_session}
+    {:ok, _} = Sessions.start(ctx.sessions, "d1", ctx.account, launch ++ [size: {91, 33}])
+    assert Sessions.ran(ctx.sessions, "d1") == {:ok, true}
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    %{pane: pane} = Enum.find(panes, &(&1.tag == "d1"))
+    assert {:ok, %{width: 91}} = Tmux.capture(ctx.server, pane, "d1")
+  end
+
+  test "a boot has one id, and a host that gives none is refused", ctx do
+    path = Path.join(ctx.dir, "boot_id")
+    assert Sessions.Node.boot(path) == {:refused, {:boot, :enoent}}
+    File.write!(path, "5f0c\n")
+    assert Sessions.Node.boot(path) == {:ok, "5f0c"}
+  end
+
+  defp db(ctx), do: Path.join(ctx.dir, "caf.db")
+  defp row(ctx), do: Table.get(ctx.table, "test", "d1")
+
+  defp start_node(ctx, more \\ []) do
+    me = self()
+
+    write = fn fun ->
+      answer = Link.Node.write(ctx.link, fun)
+      send(me, :wrote)
+      answer
+    end
+
+    opts = [
+      db: db(ctx),
+      host: "test",
+      store: ctx.store,
+      commit: "c1",
+      boot: "b1",
+      orders: fn -> Link.Node.orders(ctx.link, 0) end,
+      write: write,
+      sessions: ctx.sessions,
+      stream: ctx.stream,
+      press: ctx.press,
+      launch: launches(ctx, ctx.claude),
+      again_after: 200
+    ]
+
+    node = start_supervised!({Sessions.Node, Keyword.merge(opts, more)})
+    Process.put(:node, node)
+    node
+  end
+
+  defp launches(ctx, claude) do
+    own = Keyword.take(headless(ctx, :on_message), [:cwd, :env, :tool_timeout])
+    fn _start -> {:ok, ctx.account, [claude: claude] ++ own} end
+  end
+
+  defp start(uuid) do
+    %{
+      "commit" => "c1",
+      "account" => "work",
+      "project" => "app",
+      "branch" => "unit/a",
+      "model" => "opus",
+      "effort" => nil,
+      "parent" => "main",
+      "meta" => nil,
+      "resume" => nil,
+      "permission_mode" => "plan",
+      "viewer" => [120, 40],
+      "variables" => %{},
+      "first" => %{"uuid" => uuid, "text" => "begin"}
+    }
+  end
+
+  defp order(ctx, n, kind, body, agent \\ "d1", fence \\ 1) do
+    row = [n: n, agent: agent, kind: kind, fence: fence, body: JSON.encode!(body), at: 0]
+    Store.insert(ctx.db, "node_orders", row)
+    Sessions.Node.look(Process.get(:node))
+  end
+
+  defp marks(ctx), do: Store.query(ctx.db, "SELECT n, state FROM node_acts ORDER BY n", [])
+
+  defp facts(ctx) do
+    columns = [:n, :agent, :kind, :fence, :about, :body]
+
+    for f <- Store.select(ctx.db, "node_facts", columns, "1 ORDER BY n", []),
+        do: Map.merge(f, %{body: JSON.decode!(f.body), outcome: {f.about, f.kind}})
+  end
+
+  defp fact(facts, n), do: Enum.find(facts, &(&1.about == n))
+  defp told?(facts, kind, n), do: Enum.count(facts, &(&1.kind == kind)) >= n
+
+  defp facts_until(ctx, node, ok?) do
+    cues_until(ctx, node, fn -> ok?.(facts(ctx)) end)
+    facts(ctx)
+  end
+
+  # Hands the node each cue, as `Cues` does, until one makes it true.
+  defp cues_until(ctx, node, ok?, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + scaled(20_000)
+
+    unless ok?.() do
+      receive do
+        {:cue, cue} -> Sessions.Node.cue(node, cue)
+        :wrote -> :ok
+      after
+        max(deadline - System.monotonic_time(:millisecond), 0) ->
+          flunk("no cue made it so: #{inspect({facts(ctx), marks(ctx), row(ctx)})}")
+      end
+
+      cues_until(ctx, node, ok?, deadline)
+    end
+  end
+
+  # It read once with nothing left to do: a look asked for before this was made.
+  defp settled(node) do
+    :ok = Sessions.Node.look(node)
+    for _ <- 1..2, do: :sys.get_state(node)
+  end
+end

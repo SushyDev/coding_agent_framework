@@ -95,6 +95,15 @@ defmodule CodingAgentFramework.Stream.Table do
     |> Enum.map(&to_row/1)
   end
 
+  @doc "The row of `host`'s `session`, as `rows/2` gives it, or nil. One read by the unique key."
+  @spec get(db, String.t(), String.t()) :: map | nil
+  def get(db, host, session) do
+    case select(db, "host = ?1 AND session = ?2", [host, session]) do
+      [row] -> to_row(row)
+      [] -> nil
+    end
+  end
+
   @doc "The time of `host`'s last read that wrote, as `rows/2` gives it, or `:unread`."
   @spec last_read(db, String.t()) :: :unread | {:ok, integer}
   def last_read(db, host) do

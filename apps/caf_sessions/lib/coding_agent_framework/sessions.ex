@@ -396,6 +396,9 @@ defmodule CodingAgentFramework.Sessions do
   the answer may call again with the same key, and at most one process is made. Any other value
   is refused `{:bad, :order}`. A start that names none leaves the row with none.
 
+  `size:` is the viewer's `{columns, rows}` for this start alone, in place of this `Sessions`' own
+  (F-891: the order of a start on a node carries it). Any other value is refused `{:bad, :size}`.
+
   Options:
   `:timeout`, to which a worktree's start adds its setup's deadline and its git commands'
   bounds (`start_wait/2` is the whole); and `:caller_deadline`, wall-clock ms on this
@@ -855,6 +858,20 @@ defmodule CodingAgentFramework.Sessions do
   @spec put_meta(GenServer.server(), String.t(), map, keyword) :: outcome(map)
   def put_meta(sessions, name, meta, opts \\ []),
     do: call(sessions, {:put_meta, name, meta}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
+  Whether a process of agent `name`'s row ran (F-891, `StartLink.tla`'s RanUnsaid): the record that
+  a held program writes first is as new as the row. A start that was refused after its process ran
+  may have changed the worktree, so its refusal says so. For sessions of this machine only.
+  Answers `{:ok, boolean}`, `{:refused, :no_session}`, or `{:unknown, reason}` when the record can't
+  be read. Option: `:timeout` (ms, default 5 000).
+
+      Sessions.ran(sessions, "app-fix")
+      #=> {:ok, true}
+  """
+  @spec ran(GenServer.server(), String.t(), keyword) :: outcome(boolean)
+  def ran(sessions, name, opts \\ []),
+    do: call(sessions, {:ran, name}, Keyword.get(opts, :timeout, @read))
 
   @doc """
   Writes an operator's switch of running agent `name`'s model or effort on its row, once
@@ -1393,6 +1410,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, agent} <- agent(state, name, role, launch, place, resume),
          {:ok, trust} <- trust(state, name, launch, place, agent),
          {:ok, launch} <- launch_env(state, name, agent.project, launch),
+         {:ok, size} <- size(Keyword.get(launch, :size, state.size)),
          {:ok, way} <- way(state, role, account, name, place.cwd, resume, launch),
          :ok <- memory(state, account, place.cwd),
          :ok <- side_panel(way, account, name),
@@ -1423,6 +1441,7 @@ defmodule CodingAgentFramework.Sessions do
         deadline: deadline,
         way: way,
         viewer: viewer,
+        size: size,
         act: act,
         # The release's read (F-410): read again at each check while it is unknown.
         release: release,
@@ -1620,6 +1639,20 @@ defmodule CodingAgentFramework.Sessions do
         Table.update(state.db, row.id, meta: text)
         announce(state, row)
         {:ok, Table.get(state.db, state.host.name, name)}
+      end
+
+    {:reply, reply, state}
+  end
+
+  defp handle_request({:ran, name}, _from, state) do
+    reply =
+      with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session} do
+        case File.stat(Holder.Process.record_path(state.procs, row.socket), time: :posix) do
+          # A file's time is in whole seconds, so one of the row's own second counts.
+          {:ok, %{mtime: at}} -> {:ok, (at + 1) * 1000 > row.started_at}
+          {:error, :enoent} -> {:ok, false}
+          {:error, reason} -> {:unknown, {:record, reason}}
+        end
       end
 
     {:reply, reply, state}
@@ -2596,7 +2629,7 @@ defmodule CodingAgentFramework.Sessions do
 
       :held ->
         written = write_first(state, pending.way)
-        viewer = open_viewer(state, name, pending.viewer)
+        viewer = open_viewer(state, name, pending.viewer, pending.size)
 
         # The process runs now: a busy store skips only the viewer's write, and the start
         # goes on to its check, so the held process is never left without its pending start.
@@ -5595,12 +5628,17 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  defp open_viewer(state, name, argv) do
-    case viewer(state.tmux, name, argv, state.size) do
+  defp open_viewer(state, name, argv, size) do
+    case viewer(state.tmux, name, argv, size) do
       {:ok, _pane} -> "open"
       failed -> failed
     end
   end
+
+  defp size({c, r} = size) when is_integer(c) and is_integer(r) and c > 0 and r > 1,
+    do: {:ok, size}
+
+  defp size(_size), do: {:refused, {:bad, :size}}
 
   @doc """
   Opens a viewer of held session `name` on tmux server `tmux`: a tmux session of that name running

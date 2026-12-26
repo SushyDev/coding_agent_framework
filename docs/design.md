@@ -5625,6 +5625,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   account, and at its start the rows of a host that its config names no node on. When its link is first
   up after its start, a node checks each account's login once.
 
+- **The orders on a node** (F-891, `StartLink.tla`, `StreamLink.tla`, `Sessions.Node`). Built, and not
+  started by a node yet. It carries out the instance's starts, messages and ends, one at a time for
+  each agent. It stores a mark before each act, and each order gets one outcome: `done`, `refused` or
+  `unknown`. An `unknown` is never tried again: after one of an end, the process may still run on that
+  host. The outcome, the facts it makes due and what was told are one commit.
+
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
   workstation pushes the commit a start begins at over ssh, and fetches what the agent committed

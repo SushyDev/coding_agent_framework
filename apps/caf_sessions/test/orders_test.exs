@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     "first" => %{"uuid" => "u0", "text" => "Fix it."}
   }
 
-  @view %{row: nil, fold: nil, ran: false, boot: "boot1", now: 0, commit: "c0ffee", era: 3}
+  @view %{row: nil, fold: nil, ran: false, boot: "boot1", now: 0, commit: "c0ffee", store: "3"}
   @begun %{state: :begun, boot: "boot1", deadline: 100}
   @handed %{@begun | state: :handed}
 
@@ -93,6 +93,12 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     test "for another build is refused before it begins" do
       assert Orders.next([start(%{"commit" => "dead"})], %{}, @view) ==
                {:settle, 1, :refused, {:commit, "c0ffee"}}
+    end
+
+    test "waits until the log of the run before it is read to the end" do
+      ended = %{row("stopped") | start_order: "2:1:1"}
+      assert judged(start(), nil, view(ended, fold("u9"))) == :wait
+      assert {:act, {:start, _}} = judged(start(), nil, view(ended, lost("u9")))
     end
 
     test "is judged by its own row" do
@@ -237,6 +243,7 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
           {{:take_back, "u1"}, {:unknown, :deadline}, @view, :wait},
           {{:take_back, "u1"}, {:ok, :back}, %{@view | boot: "boot2"}, {:unknown, :power_lost}},
           {{:end, :now}, {:ok, :stopped}, @view, {:done, nil}},
+          {{:end, :now}, {:unknown, :store_busy}, @view, :wait},
           {{:end, :now}, {:unknown, {:no_exit, []}}, @view, {:unknown, {:no_exit, []}}},
           {{:end, :now}, {:refused, {:not_delegate, "parent"}}, @view,
            {:refused, {:not_delegate, "parent"}}},
