@@ -619,7 +619,7 @@ D == INSTANCE Delivery WITH
        call <- dcall,
        restarts <- 0, lives <- 0, ends <- 0, prompts <- 0, stops <- 0, readAt <- 0,
        forced <- {}, fcall <- {},
-       Shells <- {}, NowIds <- {}, Quiets <- FALSE,
+       Shells <- {}, NowIds <- {}, Quiets <- FALSE, HookFolds <- FALSE,
        shell <- [a \in {Parent} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 

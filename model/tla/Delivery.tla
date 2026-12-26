@@ -282,6 +282,24 @@
 (* row due again once its turn ended, its marker unread: one whose answer  *)
 (* went in goes twice.                                                     *)
 (*                                                                         *)
+(* The answer to a now row (F-950). An interactive session's transcript    *)
+(* has the row, so its turn is found there. A headless one's result names  *)
+(* only what went in as a line. So the hook puts its waking rows into the  *)
+(* fold before its answer goes out (ToolContextFold), and the turn's       *)
+(* result is theirs too. A row that is due again goes in later as a line   *)
+(* under the same name, so it is out of the fold first: a hold that was    *)
+(* released takes it out and then puts it back (ToolContextRelease,        *)
+(* ToolContextOut), and so does a read that found no marker (MarkerOut).   *)
+(* The turn may end between the release and the two. HookNotFolded puts    *)
+(* nothing in: the answer never comes. BackInFold leaves the row in: the   *)
+(* next line reads delivered before it went in. QuietFolded puts in quiet  *)
+(* rows too, and one that asked for no answer gets one. The hook may be of *)
+(* the brief's own turn: its result is the report and the answer, each     *)
+(* under its own key (BriefReported). HookTakesReport gives it to the      *)
+(* hook's rows alone, and the report is lost. HookFolds turns all this on; *)
+(* off, the older configurations have the states they had. That the log is *)
+(* read to its end first is HostNow.tla's (FoldLags).                      *)
+(*                                                                         *)
 (* Quiet rows (F-488). A row its sender stored with `wake: false` (a       *)
 (* status line no one needs to answer, a delegate's turn of its own after  *)
 (* its report) never starts a turn by itself: Mailbox never marks it on    *)
@@ -344,6 +362,7 @@ CONSTANTS
     NowIds,        \* alone: rows stored with mode now (F-458)
     Blinds,        \* alone: interactive sessions whose pane the Inlet cannot read (F-540)
     Quiets,        \* alone: a sender may store a message quiet, `wake: false` (F-488)
+    HookFolds,     \* a hook's rows to a headless session go through its fold (F-950)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -391,6 +410,10 @@ Breaks == {
     "ToolContextStuck",      \* a now row no hold settles is never bounded, and an Intake restart strands it sending (F-458)
     "SettleFirst",           \* a now row is marked delivered at its take, before its answer is written (F-458)
     "UnknownUnread",         \* an unknown now row is due again once its turn ended, its marker unread (F-458)
+    "HookNotFolded",         \* a headless turn's fold never has the now rows its hook brought (F-950)
+    "BackInFold",            \* a now row is due again while the fold still has it (F-950)
+    "HookTakesReport",       \* a hook's rows take the result from the brief whose turn it is (F-950)
+    "QuietFolded",           \* a quiet now row is put into the fold, and is answered (F-950)
     "ScreenAgain",           \* a typed write the screen refused is typed again, with no bound (F-540)
     "QuietWakes",            \* a quiet row is marked by itself, and starts a turn (F-488)
     "QuietDropped",          \* a quiet row is settled at its carrier's mark, its text left out (F-488)
@@ -407,7 +430,7 @@ ASSUME Shells \subseteq Addrs \ Headless
 ASSUME NowIds \subseteq Ids
 ASSUME Blinds \subseteq Addrs \ Headless
 ASSUME ClientLeaves \in BOOLEAN /\ SelfTurns \in BOOLEAN /\ Continues \in BOOLEAN
-ASSUME Quiets \in BOOLEAN
+ASSUME Quiets \in BOOLEAN /\ HookFolds \in BOOLEAN
 
 Framework == "framework"
 Nobody == "nobody"
@@ -960,9 +983,23 @@ ToolContextTake(a) ==
                                      ELSE row[i]]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
+\* The sessions whose hooks' rows go through the fold.
+Folding == IF HookFolds THEN Headless ELSE {}
+
+\* Headless: before the answer goes out, the waking rows go into the fold of
+\* the turn that the hook holds, so its result is theirs (F-950).
+ToolContextFold(a) ==
+    LET S == Hooked(a, "held") IN
+    /\ up /\ a \in Folding /\ S # {} /\ ~idle[a] /\ \A i \in S : row[i].at = pr[a]
+    /\ row' = [i \in Ids |-> IF i \in S THEN [row[i] EXCEPT !.hook = "folded"] ELSE row[i]]
+    /\ fold' = [i \in Ids |-> IF /\ i \in S /\ Break # "HookNotFolded"
+                                 /\ ~row[i].quiet \/ Break = "QuietFolded"
+                                THEN "turn" ELSE fold[i]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, rmem, last, unsure, lost, wrong>>
+
 \* Intake hands the answer that carries them to the hold's plug.
 ToolContextHand(a) ==
-    LET S == Hooked(a, "held") IN
+    LET S == Hooked(a, IF a \in Folding THEN "folded" ELSE "held") IN
     /\ up /\ S # {} /\ ~idle[a] /\ \A i \in S : row[i].at = pr[a]
     /\ row' = [i \in Ids |-> IF i \in S THEN [row[i] EXCEPT !.hook = "handed"] ELSE row[i]]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
@@ -980,8 +1017,8 @@ ToolContextWrite(a, went) ==
 
 \* The settle: the plug said it wrote the answer (`written`), so the rows
 \* are delivered, whether they were still sending or Mailbox's bound had
-\* made them unknown. The turn goes on: no turn starts, and no reply names
-\* them. Under ToolContextTwice the mark is lost after the write went in,
+\* made them unknown. The turn goes on: no turn starts, and the end of this
+\* one answers them. Under ToolContextTwice the mark is lost after the write went in,
 \* and the rows are due again.
 ToolContextSettle(a) ==
     LET S == Hooked(a, "wrote") IN
@@ -994,14 +1031,33 @@ ToolContextSettle(a) ==
                                ELSE row[i]]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
+\* Headless: the hold is released with no answer of ours, and its turn goes
+\* on, or ends, while the rows are still in the fold.
+ToolContextRelease(a) ==
+    LET S == Hooked(a, "held") \cup Hooked(a, "folded") IN
+    /\ up /\ a \in Folding /\ S # {}
+    /\ row' = [i \in Ids |-> IF i \in S THEN [row[i] EXCEPT !.hook = "released"] ELSE row[i]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+Unfolded(S) == [i \in Ids |-> IF i \in S /\ Break # "BackInFold" THEN "none" ELSE fold[i]]
+
+\* Then they come out of the fold, with the result it may have given them.
+ToolContextOut(a) ==
+    LET S == Hooked(a, "released") IN
+    /\ up /\ S # {}
+    /\ row' = [i \in Ids |-> IF i \in S THEN [row[i] EXCEPT !.hook = "out"] ELSE row[i]]
+    /\ fold' = Unfolded(S)
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, rmem, last, unsure, lost, wrong>>
+
 \* The put back: Intake knows nothing of the answer was handed to the plug
 \* (the hold released, its deadline passed, a drain, an answer that came
 \* with no hold), so the rows are due again, as they were, and the next
 \* ended turn's transport takes them as any row. A row no longer open
 \* (under SettleFirst, delivered at the take) is left as it is. Under
-\* ToolContextStuck nothing puts them back.
+\* ToolContextStuck nothing puts them back. A headless one's are out of the
+\* fold first (F-950).
 ToolContextPutBack(a) ==
-    LET S == Hooked(a, "held") IN
+    LET S == Hooked(a, IF a \in Folding THEN "out" ELSE "held") IN
     /\ up /\ S # {} /\ Break # "ToolContextStuck"
     /\ row' = [i \in Ids |-> IF i \notin S THEN row[i]
                              ELSE IF row[i].st \in {"sending", "unknown"} THEN Due(i)
@@ -1021,8 +1077,9 @@ ToolContextPlugGone(a) ==
 
 \* A hold's steps after its take: each hold ends, whatever its turn does.
 ToolContextHold(a) ==
-    \/ ToolContextHand(a) \/ (\E went \in BOOLEAN : ToolContextWrite(a, went))
-    \/ ToolContextSettle(a)
+    \/ ToolContextFold(a) \/ ToolContextHand(a)
+    \/ (\E went \in BOOLEAN : ToolContextWrite(a, went))
+    \/ ToolContextSettle(a) \/ ToolContextRelease(a) \/ ToolContextOut(a)
     \/ ToolContextPutBack(a) \/ ToolContextPlugGone(a)
 
 \* Mailbox's bound: a now row still sending that no hold settles. The
@@ -1032,7 +1089,8 @@ ToolContextHold(a) ==
 \* and a restart of Intake, of Mailbox or of both. Under ToolContextStuck
 \* nothing bounds the row.
 ToolContextTimeout(i) ==
-    /\ up /\ row[i].st = "sending" /\ row[i].via = "tool_context" /\ row[i].hook # "held"
+    /\ up /\ row[i].st = "sending" /\ row[i].via = "tool_context"
+    /\ row[i].hook \notin {"held", "folded", "released", "out"}
     /\ Break # "ToolContextStuck"
     /\ row' = [row EXCEPT ![i].st = "unknown"]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
@@ -1044,13 +1102,23 @@ ToolContextTimeout(i) ==
 \* (`hook` none: its plug is gone, or Intake restarted), so a turn that
 \* works for ever still gets it (F-458). The code reads the second only
 \* past the hook's own timeout and a line's latency. Under UnknownUnread the
-\* row is due again once its turn ended, its transcript unread.
+\* row is due again once its turn ended, its transcript unread. A headless
+\* one's is out of the fold first (MarkerOut, F-950).
+NoWriteComes(i) ==
+    LET a == row[i].to IN idle[a] \/ pr[a] # row[i].at \/ row[i].hook = "none"
+
+MarkerOut(i) ==
+    /\ up /\ ToolContextUnknown(i) /\ row[i].to \in Folding
+    /\ ~InTx(i) /\ NoWriteComes(i) /\ fold[i] # "none" /\ Break # "BackInFold"
+    /\ fold' = Unfolded({i})
+    /\ UNCHANGED <<row, hand, claimed, wire, waiter, call, tx, rmem, last, unsure, lost, wrong>>
+
 MarkerSettle(i) ==
-    LET a == row[i].to IN
     /\ up /\ ToolContextUnknown(i)
     /\ IF InTx(i) /\ Break # "UnknownUnread"
          THEN row' = [row EXCEPT ![i].st = "delivered"]
-         ELSE /\ idle[a] \/ pr[a] # row[i].at \/ row[i].hook = "none"
+         ELSE /\ NoWriteComes(i)
+              /\ row[i].to \in Folding => fold[i] = "none" \/ Break = "BackInFold"
               /\ row' = [row EXCEPT ![i] = DueAgain(i)]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
@@ -1182,7 +1250,10 @@ WaiterEnds(a) ==
 
 \* a's turn ends with a result, which names the rows whose turn it was.
 Result(a) ==
-    /\ fold' = [i \in Ids |-> IF i \in InTurn(a) THEN "result" ELSE fold[i]]
+    /\ fold' = [i \in Ids |-> IF i \notin InTurn(a) THEN fold[i]
+                              ELSE IF /\ Break = "HookTakesReport" /\ row[i].via # "tool_context"
+                                      /\ \E j \in InTurn(a) : row[j].via = "tool_context"
+                                THEN "none" ELSE "result"]
     /\ last' = IF Break = "SelfReply"
                  THEN [last EXCEPT ![a] = IF InTurn(a) = {} THEN OwnTurn
                                                             ELSE CHOOSE i \in InTurn(a) : TRUE]
@@ -1291,14 +1362,17 @@ NoEv == [read |-> FALSE, r |-> NoRow, has |-> FALSE, gone |-> FALSE, quiet |-> F
 \* it is on its way to a turn (the take bound passed), and whether its
 \* addressee's end was forced and is over (Acts, Sessions). Under
 \* ReadInMailbox the read is Mailbox's own step, so a call waiting then
-\* waits through it. A launch row's window may miss its line (`stale`,
+\* waits through it. A stream row's evidence is the fold while its process
+\* runs: whatever the fold has of it reads as in (F-950). A launch row's window may miss its line (`stale`,
 \* F-440); its turn, read apart from the window, does not (`took`).
 Read(i) ==
     LET a == row[i].to IN
     /\ up /\ row[i].st = "sending" /\ row[i].via \in {"stream", "waiter", "typed", "launch"}
     /\ i \notin hand /\ ~ev[i].read
     /\ \E stale \in IF Reported(i) THEN BOOLEAN ELSE {FALSE} :
-          ev' = [ev EXCEPT ![i] = [read |-> TRUE, r |-> row[i], has |-> InTx(i) /\ ~stale,
+          ev' = [ev EXCEPT ![i] = [read |-> TRUE, r |-> row[i],
+                                   has |-> IF HookFolds /\ row[i].via = "stream" /\ pr[a] = row[i].at
+                                             THEN fold[i] # "none" ELSE InTx(i) /\ ~stale,
                                    gone |-> pr[a] # row[i].at, quiet |-> wire[i] = 0,
                                    ended |-> a \in forced /\ over[a],
                                    took |-> fold[i] \in {"result", "exited"}
@@ -1472,7 +1546,8 @@ SelfStarts(a) ==
 \* started still running (`bg`): its session file then says `shell`. A
 \* held PostToolUse hook holds its turn until its answer is written.
 TurnEnds(a) ==
-    /\ pr[a] # 0 /\ ~idle[a] /\ Hooked(a, "held") \cup Hooked(a, "handed") = {}
+    /\ pr[a] # 0 /\ ~idle[a]
+    /\ Hooked(a, "held") \cup Hooked(a, "folded") \cup Hooked(a, "handed") = {}
     /\ idle' = [idle EXCEPT ![a] = TRUE] /\ turned' = [turned EXCEPT ![a] = TRUE] /\ Result(a)
     /\ \E bg \in IF a \in Shells THEN BOOLEAN ELSE {FALSE} :
           shell' = [shell EXCEPT ![a] = @ \/ bg]
@@ -1599,6 +1674,7 @@ Steps ==
                         \/ AgentRestart(a)
                         \/ Mailbox(ToolContextTake(a) \/ ToolContextHand(a) \/ ToolContextSettle(a) \/ ToolContextPutBack(a)
                                    \/ ToolContextPlugGone(a))
+                        \/ Mailbox(ToolContextFold(a) \/ ToolContextRelease(a) \/ ToolContextOut(a))
                         \/ \E went \in BOOLEAN : Mailbox(ToolContextWrite(a, went))
     \/ \E i \in Ids : \/ \E s \in Senders, a \in Addrs : Sends(i, s, a)
                       \/ \E t \in Transports : Mailbox(Mark(i, t))
@@ -1613,7 +1689,7 @@ Steps ==
                       \/ Mailbox(EndedFirst(i)) \/ Mailbox(ForceSettled(i))
                       \/ Mailbox(ReplyStored(i) \/ NoticeStored(i) \/ GoOn(i))
                       \/ Mailbox(WaitBound(i)) \/ \E took \in BOOLEAN : Woken(i, took)
-                      \/ Mailbox(ToolContextTimeout(i) \/ MarkerSettle(i))
+                      \/ Mailbox(ToolContextTimeout(i) \/ MarkerSettle(i) \/ MarkerOut(i))
                       \/ Mailbox(RideSettles(i))
     \/ IntakeRestart
 
@@ -1634,7 +1710,7 @@ RowSteps(i) ==
     \/ Kept(Mailbox(\/ Refused(i) \/ Reclaim(i) \/ Deadline(i) \/ Written(i) \/ Told(i)
                     \/ CallerSeen(i) \/ SettleCut(i) \/ EndedFirst(i) \/ ReplyStored(i)
                     \/ NoticeStored(i) \/ GoOn(i) \/ ForceSettled(i) \/ WaitBound(i)
-                    \/ ToolContextTimeout(i) \/ MarkerSettle(i)
+                    \/ ToolContextTimeout(i) \/ MarkerSettle(i) \/ MarkerOut(i)
                     \/ RideSettles(i)))
 
 Fairness ==
@@ -1692,7 +1768,8 @@ TypeOK ==
                                        "unknown", "undelivered"}
                       /\ row[i].wakes \in 0..2
                       /\ row[i].redrawn \in BOOLEAN
-                      /\ row[i].hook \in {"none", "held", "handed", "wrote"}
+                      /\ row[i].hook \in {"none", "held", "folded", "released", "out", "handed",
+                                          "wrote"}
                       /\ row[i].via \in Transports \cup {"none", "tool_context", "ride"}
                       /\ row[i].quiet \in BOOLEAN
                       /\ row[i].kind \in {"none", "msg", "brief", "resume", "reply", "notice",
@@ -1937,5 +2014,26 @@ AnswerComes ==
     \A i \in Ids : (row[i].st = "delivered" /\ row[i].kind \in {"msg", "brief", "resume"}
                     /\ row[i].to \in Headless /\ fold[i] \in {"result", "exited"})
                        ~> (Answered(row[i].re) # {} \/ (row[i].to \in Addrs /\ over[row[i].to]))
+
+\* A waking now row that a hook brought into a headless turn is answered at
+\* that turn's end, unless the session ended for good (F-950). One whose
+\* hook's answer was lost after its write is not promised an answer: the
+\* agent never saw it. HookNotFolded breaks it.
+HookAnswered ==
+    \A i \in NowIds : (/\ row[i].st = "delivered" /\ row[i].via = "tool_context"
+                       /\ row[i].kind = "msg" /\ row[i].to \in Headless /\ ~row[i].quiet
+                       /\ <<i, "hook">> \notin lost)
+                         ~> (Answered(row[i].re) # {} \/ (row[i].to \in Addrs /\ over[row[i].to]))
+
+\* A brief is answered, its report or the notice, unless the session ended
+\* for good, also when its turn's result answers a hook's row too (F-950).
+\* HookTakesReport breaks it.
+BriefReported ==
+    \A i \in Ids : (row[i].st = "delivered" /\ row[i].kind = "brief")
+                     ~> (Answered(row[i].re) # {} \/ (row[i].to \in Addrs /\ over[row[i].to]))
+
+\* A quiet row asks for no answer and gets none, whichever way it went in.
+\* QuietFolded breaks it.
+QuietUnanswered == \A i \in Ids : row[i].quiet => Answered(row[i].re) = {}
 
 =============================================================================
