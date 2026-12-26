@@ -1909,7 +1909,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert Mover.cancel(mover(), "operator", "main") == {:refused, {:step, :cutting}}
     send(cut, :go_on)
     assert {:ok, row} = row_when(ctx, "main", &(Agents.move(&1).waits["cuts"] != nil))
-    assert %{"cuts" => %{"b1" => "ended"}, "blockers" => []} = Agents.move(row).waits
+    assert %{"cuts" => %{"b1" => ["ended"]}, "blockers" => []} = Agents.move(row).waits
     assert Agents.move(row).waits["escalated"] == nil
 
     assert [{:notify, "main", text, key, :notice, "framework", _, _, _}] =
@@ -1938,7 +1938,7 @@ defmodule CodingAgentFramework.MoverTest do
     send(cut, :go_on)
     assert {:ok, row} = row_when(ctx, "main", &is_integer(Agents.move(&1).waits["escalated"]))
     assert_received :dropped
-    assert Agents.move(row).waits["cuts"] == %{"b1" => "works: not_stopped"}
+    assert Agents.move(row).waits["cuts"] == %{"b1" => ["works: not_stopped"]}
     assert [%{"task" => "b1", "cut" => "works: not_stopped"}] = blockers(row)
     assert {:ok, [_symptom]} = Watch.read(d.watch, kind: "drain_blocked")
     assert length(MailboxGate.answered(d.gate)) == 2
@@ -1949,6 +1949,39 @@ defmodule CodingAgentFramework.MoverTest do
     assert [%{"cut" => "works: not_stopped"}] = blockers(row(ctx, "main"))
     refute_received {:cut, _, _}
     assert alive?(d.child.pid)
+  end
+
+  # Neither answer escalates at once, and none does so for ever: a cut of an earlier life may be
+  # under way, and a look with no answer is tried once more.
+  for {name, answer, tries} <- [
+        {"that is being cut already", {:refused, {:stop, "cut"}}, ["stopping: cut"]},
+        {"whose look had no answer", {:refused, {:works, {:look, {:unknown, :timeout}}}},
+         ["unknown: look timeout", "unknown: look timeout"]}
+      ] do
+    @tag :linux_proc
+    test "a command #{name} is named to a person after #{length(tries)} tries", ctx do
+      {answer, tries} = {unquote(Macro.escape(answer)), unquote(tries)}
+      d = drain_mover(ctx, cuts(fn _child -> answer end))
+      main(ctx)
+      assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+      assert {:ok, _} = file_says(ctx, "work", "shell")
+      assert {:ok, _} = move(ctx, "main")
+      assert {:ok, _} = row_when(ctx, "main", &names_child?(&1, d.child))
+      tick(ctx, 11_000)
+
+      for _try <- tries do
+        assert_receive {:cut, :waits, cut}, scaled(20_000)
+        assert Agents.move(row(ctx, "main")).waits["escalated"] == nil
+        send(cut, :go_on)
+      end
+
+      assert {:ok, row} = row_when(ctx, "main", &is_integer(Agents.move(&1).waits["escalated"]))
+      assert Agents.move(row).waits["cuts"] == %{"b1" => tries}
+      assert [%{"cut" => word}] = blockers(row)
+      assert word == List.last(tries)
+      assert {:ok, [_symptom]} = Watch.read(d.watch, kind: "drain_blocked")
+      refute_received {:cut, _, _}
+    end
   end
 
   # Its report is taken from a turn that ends, so no wait is held for it. No function of `cuts` is

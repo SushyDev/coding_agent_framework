@@ -4639,7 +4639,7 @@ bound, when only background commands hold a main session's move, each step does 
    for and the held wait still open.
 
 A refused cut lets its command go on, and cancels its wait without a wake. A command is tried once in a move,
-since each try stops it for a moment. Then it counts as work. After a cut with no known end the wait stays, so
+since each try stops it for a moment, and once more when its look got no answer. Then it counts as work. After a cut with no known end the wait stays, so
 the agent may hear a run's end twice, and never not at all. When the agent asks for the same wait itself, that
 wait becomes its own, and no move cancels it.
 

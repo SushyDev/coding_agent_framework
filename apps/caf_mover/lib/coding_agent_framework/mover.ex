@@ -48,8 +48,9 @@ defmodule CodingAgentFramework.Mover do
   **A command that only waits is ended** (F-888, `Mover.Cuts`, `cuts:`). Past the bound, when only
   background commands of a main session hold its move, each step asks whether all of them only
   wait. If so, the framework holds their waits, tells the agent and ends them, before it would
-  escalate. Each blocker says in `cut` what became of that, and the row's `cuts` keeps the answer
-  of each command tried: one try for a command in a move, since a try stops it for a moment. A
+  escalate. Each blocker says in `cut` what became of that, and the row's `cuts` keeps the answers
+  for each command tried: one try for a command in a move, since a try stops it for a moment, and a
+  second one only when the look got no answer. A
   delegate's command is never ended, and its blocker says `not_main`: a held wait would end the
   delegate's turn, and with it its work. The step runs up to 70 s for it, in its own task, so other
   moves go on. Meanwhile each blocker says `cutting`, and `cancel/3` answers `{:step, :cutting}`.
@@ -1674,7 +1675,8 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # F-888: past the bound, the commands that only wait are ended. `:goes_on` when none is left, or
-  # when one that is left is being ended by an earlier life of this step.
+  # when one that is left is being ended by an earlier life of this step, or may be tried again. Both
+  # last one step: the next one finds the command tried, and escalates.
   # The row says `cutting` only once a cut follows for sure. A step that ends no command would
   # else write the row each time, and its own cue would bring the next step at once.
   defp cuts(s, row, held) do
@@ -1683,7 +1685,7 @@ defmodule CodingAgentFramework.Mover do
 
     if s.cuts != nil and row.kind == "main" and held != [] and s.clock.() >= bound(row) and
          Enum.all?(held, &(&1["kind"] == "background")) and nil not in tasks and
-         not Enum.any?(tasks, &is_map_key(tried, &1)) do
+         not Enum.any?(tasks, &Cuts.tried?(Map.get(tried, &1, []))) do
       key = "drain:#{row.name}:#{bound(row)}:cut:#{Enum.join(Enum.sort(tasks), ",")}"
 
       tell = fn text ->
@@ -1698,11 +1700,13 @@ defmodule CodingAgentFramework.Mover do
       words = Map.new(says, fn {task, answer} -> {task, Cuts.word(answer)} end)
       going? = Enum.any?(says, &match?({_, {:refused, {:stop, _}}}, &1))
       left = Enum.reject(held, &(words[&1["task"]] == "ended"))
+      now = if done == :cut, do: Map.new(words, fn {task, word} -> {task, [word]} end), else: %{}
+      tried = Map.merge(tried, now, fn _task, before, word -> before ++ word end)
+      again? = Enum.any?(left, &(now != %{} and not Cuts.tried?(tried[&1["task"]])))
 
-      {if(left == [] or going?, do: :goes_on, else: :held), said(left, words),
-       if(done == :cut, do: Map.merge(tried, words), else: tried)}
+      {if(left == [] or going? or again?, do: :goes_on, else: :held), said(left, words), tried}
     else
-      {:held, said(held, tried), tried}
+      {:held, said(held, Map.new(tried, fn {task, words} -> {task, List.last(words)} end)), tried}
     end
   end
 

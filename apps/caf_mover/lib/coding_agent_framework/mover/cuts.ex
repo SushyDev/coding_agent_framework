@@ -196,6 +196,21 @@ defmodule CodingAgentFramework.Mover.Cuts do
   end
 
   @doc """
+  Whether a command with the answers `words` of its cuts, in order, is not cut again in this move.
+  A look with no answer, as on a busy host, says nothing of the command, so it gets a second try.
+
+      iex> alias CodingAgentFramework.Mover.Cuts
+      iex> unsure = Cuts.word({:refused, {:works, {:look, {:unknown, :timeout}}}})
+      "unknown: look timeout"
+      iex> Enum.map([[], [unsure], [unsure, unsure], ["works: run"]], &Cuts.tried?/1)
+      [false, false, true, true]
+  """
+  @spec tried?([String.t()]) :: boolean
+  def tried?([]), do: false
+  def tried?(["unknown: look" <> _]), do: false
+  def tried?(_words), do: true
+
+  @doc """
   An answer of `run/5` in a word or two, for the move's row and its reader.
 
       iex> alias CodingAgentFramework.Mover.Cuts
@@ -209,6 +224,7 @@ defmodule CodingAgentFramework.Mover.Cuts do
   @spec word(said | {:waits, map}) :: String.t()
   def word({:ok, _}), do: "ended"
   def word({:waits, _on}), do: "waits"
+  def word({:refused, {:works, {:look, _} = why}}), do: "unknown: " <> code(why)
   def word({:refused, {:works, why}}), do: "works: " <> code(why)
   def word({:refused, {:stop, state}}), do: "stopping: " <> code(state)
   def word({says, why}), do: "#{says}: " <> code(why)
