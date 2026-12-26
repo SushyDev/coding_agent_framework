@@ -958,6 +958,61 @@ defmodule CodingAgentFramework.HomeMoveTest do
     refute "remove" in done
   end
 
+  # A stand-in `stat` that gives the new accounts' folder a device of its own, so the account
+  # tree reads as one to copy across filesystems: a test host makes no second filesystem
+  # without root (F-939).
+  defp stat_across(c) do
+    stat = Path.join(test_dir(), "stat")
+    across = Path.join(c.root, "new/accounts")
+
+    File.write!(stat, """
+    #!#{program!(:sh)}
+    [ "$*" = "-c %d -- #{across}" ] && { echo 4294967295; exit 0; }
+    exec #{program!(:stat)} "$@"
+    """)
+
+    File.chmod!(stat, 0o755)
+    stat
+  end
+
+  # The account tree with `mnt` in it, `mnt` on a device of its own, the tree to copy.
+  defp apart_move(c, more \\ []) do
+    mnt = Path.join(c.account, "mnt")
+    File.mkdir_p!(mnt)
+    File.write!(Path.join(mnt, "inner.txt"), "on another device\n")
+    programs = %{c.move.programs | find: find_apart(mnt), stat: stat_across(c)}
+    {struct!(c.move, [programs: programs] ++ more), mnt}
+  end
+
+  test "F-939: the check refuses a tree to copy with an entry on another device, by name", c do
+    {move, mnt} = apart_move(c)
+
+    assert {:ok, %{check: {:refused, {:on_another_device, [^mnt]}}}} = HomeMove.plan(move)
+    assert HomeMove.run(move) == {:refused, {:on_another_device, [mnt]}}
+
+    # Refused before the first step: no new home, no journal, the old tree as it was.
+    refute File.exists?(c.new)
+    assert File.read!(Path.join(mnt, "inner.txt")) == "on another device\n"
+  end
+
+  test "F-939: an entry on another device the plan leaves out lets the check through", c do
+    {move, mnt} = apart_move(c, left_out: [Path.join(c.account, "mnt")])
+
+    assert {:ok, %{check: :ok}} = HomeMove.plan(move)
+    assert File.dir?(mnt)
+    fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
+    left_out = [home: {"/a", "/b"}, left_out: ["mnt"]]
+    assert HomeMove.new(left_out ++ fields) == {:refused, {:not_absolute, "mnt"}}
+  end
+
+  test "F-939: a tree moved by a rename keeps its entry on another device and is not walked",
+       c do
+    {move, _mnt} = apart_move(c)
+    move = %{move | programs: %{move.programs | stat: c.move.programs.stat}}
+
+    assert {:ok, %{check: :ok}} = HomeMove.plan(move)
+  end
+
   test "a run holds both homes' locks from its check to its end", c do
     dir = test_dir()
     {ready, go} = {Path.join(dir, "ready"), Path.join(dir, "go")}

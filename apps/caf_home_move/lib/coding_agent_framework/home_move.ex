@@ -63,7 +63,10 @@ defmodule CodingAgentFramework.HomeMove do
   does not decode, two map keys the rewrite would make one, an old path the walk cannot reach,
   or an undeclared column or compressed term holding one is `{:refused, {:opaque, list}}`. With no
   journal: every old place is there, no new tree is, and the new home is absent or empty; with
-  one: it was written for this same move.
+  one: it was written for this same move. With no journal, too, no tree to copy across
+  filesystems holds an entry on another device (a mount, a btrfs subvolume), which the copy
+  would leave behind, unless `left_out` names it (F-939): one `find` pass of the tree
+  (`Listing.take/3`), refused as `{:on_another_device, paths}`.
 
   **The dry run** (`plan/1`) runs the check and lists every move, rename, rewrite (a text file
   git tracks marked so), binary file left, repair, repack, chown, file the chown leaves alone,
@@ -99,6 +102,7 @@ defmodule CodingAgentFramework.HomeMove do
     :meter,
     chown: true,
     private: [],
+    left_out: [],
     ctime_filesystems: Listing.filesystems()
   ]
 
@@ -122,6 +126,7 @@ defmodule CodingAgentFramework.HomeMove do
           chown: boolean,
           ctime_filesystems: [String.t()],
           private: [String.t()],
+          left_out: [String.t()],
           meter: Progress.t() | nil
         }
 
@@ -132,7 +137,9 @@ defmodule CodingAgentFramework.HomeMove do
   sync:, cp:, find:, stat:}`, absolute paths; `cp` is GNU `cp`, for a clone, and `find` and `stat`
   are GNU's, for the removal's list, `Listing`), `ctime_filesystems` (the filesystem types the
   removal proves an old place by its list on; `Listing.filesystems/0` unless given) and `chown` (`true` unless given;
-  `false` leaves the owners and modes alone and lets a run go on as another user, for a test). Answers `{:ok, move}` or `{:refused,
+  `false` leaves the owners and modes alone and lets a run go on as another user, for a test),
+  and `left_out` (`[]` unless given: the absolute paths of entries on another device the move
+  leaves at their old place, which the check then lets through). Answers `{:ok, move}` or `{:refused,
   reason}`: `{:not_absolute, path}` for a path that is not absolute and plain (no `..`, no
   trailing `/`), `{:nested, a, b}` when `b` is `a` or inside it, `{:bad_rename, name}`,
   `{:missing, field}`.
@@ -146,7 +153,7 @@ defmodule CodingAgentFramework.HomeMove do
   @spec new(keyword) :: {:ok, t} | {:refused, term}
   def new(fields) do
     with {:ok, move} <- build(fields),
-         :ok <- absolute(paths(move) ++ Map.values(move.programs)),
+         :ok <- absolute(paths(move) ++ move.left_out ++ Map.values(move.programs)),
          :ok <- not_nested(paths(move)),
          :ok <- renames(move.renames),
          do: {:ok, move}
@@ -252,14 +259,18 @@ defmodule CodingAgentFramework.HomeMove do
 
   # The move as the journal's first line records it.
   defp plan_line(%__MODULE__{} = move) do
-    JSON.encode!(%{
-      home: Tuple.to_list(move.home),
-      trees: Enum.map(move.trees, &Tuple.to_list/1),
-      private: move.private,
-      renames: Enum.map(move.renames, &Tuple.to_list/1),
-      user: move.user,
-      group: move.group
-    })
+    JSON.encode!(
+      %{
+        home: Tuple.to_list(move.home),
+        trees: Enum.map(move.trees, &Tuple.to_list/1),
+        private: move.private,
+        renames: Enum.map(move.renames, &Tuple.to_list/1),
+        user: move.user,
+        group: move.group
+      }
+      # A journal written before F-939 has no `left_out`, so an empty one is left out of the line.
+      |> Map.merge(if move.left_out == [], do: %{}, else: %{left_out: move.left_out})
+    )
   end
 
   @doc """
@@ -287,7 +298,7 @@ defmodule CodingAgentFramework.HomeMove do
 
     moves =
       for {old, new} <- pairs(move) do
-        {:move, old, new, how(old, new)}
+        {:move, old, new, how(move, old, new)}
       end
 
     renames =
@@ -348,17 +359,21 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  defp how(old, new) do
-    cond do
-      not Files.exists?(old) -> :done
-      device(old) == device(existing(Path.dirname(new))) -> :rename
-      true -> :copy
+  defp how(move, old, new) do
+    with true <- Files.exists?(old) || :done,
+         {:ok, from} <- device(old, move.programs.stat),
+         {:ok, to} <- device(existing(Path.dirname(new)), move.programs.stat) do
+      if from == to, do: :rename, else: :copy
     end
   end
 
-  defp device(path) do
-    {:ok, stat} = File.stat(path)
-    {stat.major_device, stat.minor_device}
+  # The device by GNU `stat`, a program of the move, as `Listing` reads filesystems: so a test
+  # with no second filesystem stands in for it (F-939).
+  defp device(path, stat) do
+    case System.cmd(stat, ["-c", "%d", "--", path], stderr_to_stdout: true) do
+      {out, 0} -> {:ok, String.trim(out)}
+      {out, status} -> {:unknown, {:stat, status, out}}
+    end
   end
 
   defp existing(path), do: if(File.exists?(path), do: path, else: existing(Path.dirname(path)))
@@ -414,6 +429,7 @@ defmodule CodingAgentFramework.HomeMove do
         with :ok <- running(move),
              :ok <- readable(move),
              :ok <- repositories(move, journal),
+             :ok <- apart(move, journal),
              {:ok, more} <- begin(move, journal) do
           try do
             {:ok, %{done: done}} = Journal.read(path)
@@ -1011,7 +1027,7 @@ defmodule CodingAgentFramework.HomeMove do
   home's lock taken and given back at once. Answers `:ok` or the first refusal:
   `{:not_root, uid}`, `{:no_user, user}`, `{:not_primary_group, facts}`, `{:journal_differs,
   path}`, `{:missing, old}`, `{:target_exists, new}`, `{:no_parent, new}`, `{:not_drained,
-  running}`.
+  running}`, `{:opaque, list}`, `{:on_another_device, paths}`.
   """
   @spec check(t, nil | map) :: :ok | {:refused, term} | {:unknown, term}
   def check(%__MODULE__{} = move, journal) do
@@ -1019,7 +1035,36 @@ defmodule CodingAgentFramework.HomeMove do
          {:ok, _ids} <- ids(move),
          :ok <- places(move, journal),
          :ok <- drained(move),
-         do: readable(move)
+         :ok <- readable(move),
+         do: apart(move, journal)
+  end
+
+  # Before a first run, as `repositories/2`, each tree to copy across filesystems is walked once
+  # (`Listing.take/3`) for entries on another device: the copy skips them (F-939, `HomeMove.tla`'s
+  # MoveApart). A tree moved by a rename keeps them. A run that goes on from the journal may
+  # have copied its trees, and the remove refuses such an entry by name.
+  defp apart(move, journal) do
+    if journal != nil and MapSet.size(journal.done) > 0, do: :ok, else: unnamed_apart(move)
+  end
+
+  defp unnamed_apart(move) do
+    found =
+      Enum.reduce_while(pairs(move), {:ok, []}, fn {old, new}, {:ok, acc} ->
+        with :copy <- how(move, old, new),
+             {:ok, _list, apart} <- Listing.take(old, move.programs.find) do
+          {:cont, {:ok, acc ++ apart}}
+        else
+          {:unknown, _} = unknown -> {:halt, unknown}
+          _rename_or_done -> {:cont, {:ok, acc}}
+        end
+      end)
+
+    with {:ok, apart} <- found do
+      case apart -- move.left_out do
+        [] -> :ok
+        unnamed -> {:refused, {:on_another_device, unnamed}}
+      end
+    end
   end
 
   defp root(%__MODULE__{chown: false}), do: :ok

@@ -21,10 +21,13 @@ defmodule Mix.Tasks.Caf.Move do
     * `--private-tree OLD=NEW`: another tree the group may not read, such as the agents'
       database's data directory, which keeps the owner's bits alone (`0700`) (repeat it);
     * `--rename FROM=TO`: a folder inside the home renamed on the way (repeat it);
+    * `--leave-out PATH`: an entry on another device (a mount, a btrfs subvolume) inside a tree
+      the move leaves at its old place; the check refuses such an entry it does not name
+      (repeat it);
     * `--user`, `--group`: who the trees go to;
     * `--config FILE`: the same as JSON, `{"home": {"old": …, "new": …}, "trees": [{"old": …,
       "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
-      "group": "caf"}`; a flag given too is refused;
+      "group": "caf", "left_out": ["/data/a/mnt"]}`; a flag given too is refused;
     * `--apply`: run the steps; refused unless run as root;
     * `--remove-old`: with `--apply`, remove what is left at the old places once a verify has
       passed;
@@ -48,6 +51,7 @@ defmodule Mix.Tasks.Caf.Move do
     tree: :keep,
     private_tree: :keep,
     rename: :keep,
+    leave_out: :keep,
     user: :string,
     group: :string,
     config: :string,
@@ -92,7 +96,8 @@ defmodule Mix.Tasks.Caf.Move do
           for(t <- Keyword.get_values(opts, :private_tree), do: private(pair(t))),
       renames: for(r <- Keyword.get_values(opts, :rename), do: pair(r)),
       user: opts[:user],
-      group: opts[:group]
+      group: opts[:group],
+      left_out: Keyword.get_values(opts, :leave_out)
     ]
   end
 
@@ -114,7 +119,8 @@ defmodule Mix.Tasks.Caf.Move do
          trees: for(%{"old" => o, "new" => n} = t <- json["trees"] || [], do: tree(o, n, t)),
          renames: for(%{"from" => f, "to" => t} <- json["renames"] || [], do: {f, t}),
          user: json["user"],
-         group: json["group"]
+         group: json["group"],
+         left_out: json["left_out"] || []
        ]}
     else
       other -> {:refused, {:config, file, other}}

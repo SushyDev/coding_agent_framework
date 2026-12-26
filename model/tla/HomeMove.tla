@@ -103,7 +103,9 @@
 (* and the list. Such an entry (`apart`) refuses the remove by name before *)
 (* anything is deleted, until the operator deals with it (Clear), and the  *)
 (* delete never enters another device (RemoveApart: it is deleted with the *)
-(* rest, though it was never copied).                                      *)
+(* rest, though it was never copied). The check before a first run refuses *)
+(* a tree that holds such an entry, unless the plan names it as left out   *)
+(* (F-939, `LeftOut`; MoveApart: the move leaves it behind unnamed).       *)
 (*                                                                         *)
 (* Encoded values (F-815): a stored value may hold a path inside an        *)
 (* encoding a text search cannot read (an Erlang term, its base64). Each   *)
@@ -138,7 +140,8 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    Break   \* "none", or the guard removed (see Breaks)
+    Break,  \* "none", or the guard removed (see Breaks)
+    LeftOut \* the trees whose entry on another device the plan leaves out (F-939)
 
 Breaks == {
     "none",
@@ -159,12 +162,15 @@ Breaks == {
     "CheckGitLate",     \* the check leaves the checkouts to the repair, after the copy
     "ListUnsynced",     \* the old place is listed and cloned with no sync between
     "CtimeAnyFs",       \* the removal takes the ctime proof on a filesystem not in the allowed list
-    "RemoveApart"       \* the remove deletes an old place with an entry the copy never copied
+    "RemoveApart",      \* the remove deletes an old place with an entry the copy never copied
+    "MoveApart"         \* the check lets a tree through whose entry on another device the plan
+                        \* does not name, so the move leaves it behind
 }
 
 ASSUME Break \in Breaks
 
 Trees == {"t1", "t2"}
+ASSUME LeftOut \subseteq Trees
 MaxCrash == 2
 MaxWake == 1
 MaxWrite == 1
@@ -219,13 +225,14 @@ VARIABLES
     proof,    \* t -> what the removal proves t's old place unchanged by: "ctime" or "digest"
     apart,    \* t -> t's old place holds an entry on another device (a mount, a btrfs
               \* subvolume), which the copy does not copy
-    lostApart \* the remove deleted such an entry: it was never copied
+    lostApart, \* the remove deleted such an entry: it was never copied
+    movedApart \* a tree was moved with an entry on another device the plan does not name
 
 enc == <<opaque, listed, shifted, trusted, bare>>
 
 files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
 
-proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart>>
+proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart, movedApart>>
 
 vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
           wakes, writes, enc, files, proofs>>
@@ -329,6 +336,8 @@ Init ==
     /\ apart \in [Trees -> BOOLEAN]
     /\ \A t \in Trees : fs[t] = "same" => ~apart[t]
     /\ lostApart = FALSE
+    /\ \A t \in LeftOut : apart[t]
+    /\ movedApart = FALSE
 
 \* The operator runs `mix caf.move --apply`.
 Start ==
@@ -343,12 +352,15 @@ Start ==
 \* every stored value is readable. On a first run, git reads every checkout too. Refused
 \* otherwise, having changed nothing. Under CheckOnce, a journal that holds "check" skips it;
 \* under NoHold, the locks are given back at once; under CheckOpaque, a value it cannot read goes
-\* through; under CheckGitLate, a checkout git cannot read goes through.
+\* through; under CheckGitLate, a checkout git cannot read goes through. On a first run, a tree
+\* with an entry on another device the plan does not name refuses it too (MoveApart: through).
 Check ==
     /\ pc = "check"
     /\ IF \/ live /\ ~(Break = "CheckOnce" /\ "check" \in journal)
           \/ opaque /\ Break # "CheckOpaque"
           \/ bare /\ journal \cap Steps = {} /\ Break # "CheckGitLate"
+          \/ /\ \E t \in Trees : apart[t] /\ t \notin LeftOut
+             /\ journal \cap Steps = {} /\ Break # "MoveApart"
        THEN /\ End
             /\ UNCHANGED journal
        ELSE /\ journal' = IF Break = "CheckOnce" THEN journal \cup {"check"} ELSE journal
@@ -397,6 +409,7 @@ Move(t) ==
           /\ synced[t] \/ Break \in {"CopyUnsynced", "CopyRenamedFirst"}
           /\ loc' = [loc EXCEPT ![t] = "both"]
           /\ UNCHANGED <<synced, listing, stealth>>
+    /\ movedApart' = (movedApart \/ (apart[t] /\ t \notin LeftOut))
     /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun, fstype, hidden, proof, apart,
                    lostApart>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
@@ -560,7 +573,8 @@ Remove(t) ==
           \/ apart[t] /\ Break # "RemoveApart"
        THEN /\ End
             /\ UNCHANGED files
-            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart>>
+            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart,
+                           movedApart>>
        ELSE /\ loc' = [loc EXCEPT ![t] = CASE loc[t] = "both" -> "new"
                                            [] loc[t] = "partial" -> "lost"
                                            [] OTHER -> loc[t]]
@@ -569,6 +583,7 @@ Remove(t) ==
             /\ lostWrite' = (lostWrite \/ extra[t])
             /\ apart' = [apart EXCEPT ![t] = FALSE]
             /\ lostApart' = (lostApart \/ apart[t])
+            /\ UNCHANGED movedApart
             /\ UNCHANGED files
             /\ UNCHANGED <<enc, pc, held>>
     /\ UNCHANGED files
@@ -672,7 +687,7 @@ WriteOld(t) ==
     /\ hidden' = [hidden EXCEPT ![t] = stealth[t] /\ loc[t] = "both"]
     /\ writes' = writes + 1
     /\ UNCHANGED files
-    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart>>
+    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart, movedApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes>>
 
@@ -687,7 +702,7 @@ Clear(t) ==
     /\ proof' = [proof EXCEPT ![t] = "digest"]
     /\ UNCHANGED files
     /\ apart' = [apart EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<fstype, listing, stealth, lostApart>>
+    /\ UNCHANGED <<fstype, listing, stealth, lostApart, movedApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes, writes>>
 
@@ -782,6 +797,7 @@ TypeOK ==
     /\ proof \in [Trees -> {"ctime", "digest"}]
     /\ apart \in [Trees -> BOOLEAN]
     /\ lostApart \in BOOLEAN
+    /\ movedApart \in BOOLEAN
 
 \* A copy across filesystems begins only after the old place was listed and then synced.
 CopiedAfterList ==
@@ -816,6 +832,9 @@ NoLostWrite == ~lostWrite
 
 \* The remove never deletes an entry the copy did not copy: one on another device.
 NoUncopiedRemoved == ~lostApart
+
+\* No tree is moved leaving an entry on another device behind that the plan does not name.
+NoUnnamedApartLeft == ~movedApart
 
 \* A verify that passed found every file given to caf, a hard-linked one included.
 VerifiedOwned == "verify" \in journal => owned = "yes"
