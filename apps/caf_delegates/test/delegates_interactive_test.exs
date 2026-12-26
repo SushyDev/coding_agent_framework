@@ -3641,7 +3641,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text), reply("m1", "Done.")])
     w = %{id: id, name: name, sid: sid, path: path, mailbox: mailbox, delegates: delegates}
-    w = Map.merge(w, %{transcripts: ctx.dopts[:transcripts], dopts: opts})
+    w = Map.merge(w, %{transcripts: ctx.dopts[:transcripts], dopts: opts, brief: u})
 
     assert {:ok, %{report: "taken"}} =
              cue_until(
@@ -3663,6 +3663,228 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     Registry.read(ctx.registry)
     lines(w.path, [reply("m2", "It runs; I'll tell you."), turn_end()])
     assert {:ok, %{kind: "reply", text: "It runs; I'll tell you."}} = answered(w, m)
+  end
+
+  # F-938 (`Owed.tla`), in the order it was found in: the parent's message is answered with a
+  # command still open; a person's turn begins, the command ends inside it, and that turn ends
+  # the work. The parent is told its reply, once, also when `Delegates` restarts between.
+  for restart? <- [false, true] do
+    test "a parent hears once of the end that a person's turn gave, restart: #{restart?}", ctx do
+      w = with_waiter(ctx)
+      m = message(w, "Run the suite and land it.", :idle)
+      session!(ctx, w.sid, "shell")
+      lines(w.path, [reply("m2", "It runs; I'll land it."), turn_end()])
+      assert {:ok, %{kind: "reply", text: "It runs; I'll land it."}} = answered(w, m)
+      walk(ctx, w)
+      assert framework(ctx) == []
+
+      w = if unquote(restart?), do: Map.merge(w, restart_with(w, w.dopts)), else: w
+      session!(ctx, w.sid, "busy")
+      going = put_in(reply("m3", "Landing."), ["message", "stop_reason"], "tool_use")
+      lines(w.path, [user("Is it done?"), going])
+      walk(ctx, w)
+      assert framework(ctx) == []
+
+      lines(w.path, [reply("m4", "Landed."), turn_end()])
+      session!(ctx, w.sid, "idle")
+      assert [%{wake: 1, to_agent: "main", text: text}] = heard(ctx, w)
+
+      assert text ==
+               "Delegate #{w.name} has ended the work your message #{m} asked for:\n\nLanded."
+
+      # The person's chat goes on, and nothing is owed: it wakes nobody.
+      lines(w.path, [user("Thanks."), reply("m5", "Any time."), turn_end()])
+      w = if unquote(restart?), do: Map.merge(w, restart_with(w, w.dopts)), else: w
+      walk(ctx, w)
+      assert [%{text: ^text}] = framework(ctx)
+    end
+  end
+
+  # `Break_Owed_LastQuiet`: the turn its command's end began is told by the word alone.
+  test "a word holds the reply of a turn of its own, which is not told quietly too", ctx do
+    w = with_waiter(ctx)
+    m = message(w, "Run the suite.", :idle)
+    session!(ctx, w.sid, "shell")
+    lines(w.path, [reply("m2", "It runs."), turn_end()])
+    assert {:ok, %{kind: "reply"}} = answered(w, m)
+    # The turn ended, and work of its is open again: told neither way yet.
+    lines(w.path, [user(@wake), Map.put(reply("m3", "Green."), "uuid", "r-own"), turn_end()])
+    walk(ctx, w)
+    assert framework(ctx) == []
+    session!(ctx, w.sid, "idle")
+    assert [%{wake: 1, reply_to: "key:turn:test:r-own", text: text}] = heard(ctx, w)
+    assert text =~ "asked for:\n\nGreen."
+    walk(ctx, w)
+    assert [_one] = framework(ctx)
+  end
+
+  test "a message whose turn ended the work brings no word, and later turns stay quiet", ctx do
+    w = with_waiter(ctx)
+    m = message(w, "Is it green?", :idle)
+    lines(w.path, [reply("m2", "Yes."), turn_end()])
+    assert {:ok, %{kind: "reply"}} = answered(w, m)
+    {:ok, _} = await(fn -> settled_word(ctx, w, m) end)
+    lines(w.path, [user(@wake), Map.put(reply("m3", "Cleaned up."), "uuid", "r-own"), turn_end()])
+    assert [%{wake: 0, reply_to: "key:turn:test:r-own"}] = heard(ctx, w)
+  end
+
+  # `Break_Owed_OverRun` and `Break_Owed_OverUntold`: either brings it another turn.
+  test "a word waits for an open run, and for the end it is still to be told", ctx do
+    none = {:ok, %{open: [], ended: nil}}
+    runs = start_supervised!({__MODULE__.Waits, {self(), {:ok, %{open: ["run-1"], ended: nil}}}})
+    ends = start_supervised!({Agent, fn -> ["run-1"] end}, id: :run_ends)
+    opts = [runs: &__MODULE__.Waits.agent(runs, &1, &2)]
+    opts = opts ++ [run_ends: fn _name, _ms -> {:ok, Agent.get(ends, & &1)} end]
+    w = with_waiter(%{ctx | dopts: ctx.dopts ++ opts})
+    went_on(ctx, w)
+    assert framework(ctx) == []
+
+    __MODULE__.Waits.set(runs, none)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    walk(ctx, w)
+    assert framework(ctx) == []
+
+    Agent.update(ends, fn _ -> [] end)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    assert [%{wake: 1, text: text}] = heard(ctx, w)
+    assert text =~ "asked for:\n\nLanded."
+  end
+
+  # `Break_Owed_NoBound`.
+  test "with work open past its bound, a notice stands in the word's place", ctx do
+    w = with_waiter(ctx)
+    m = message(w, "Run the suite.", :idle)
+    session!(ctx, w.sid, "shell")
+    lines(w.path, [reply("m2", "It runs."), turn_end()])
+    assert {:ok, %{kind: "reply"}} = answered(w, m)
+
+    {:ok, _} =
+      await(fn -> after_walk(ctx, w, fn -> nonempty(Map.keys(state(w).open_work)) end) end)
+
+    assert framework(ctx) == []
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+    assert [%{wake: 1, text: text}] = heard(ctx, w)
+    assert text =~ "has not ended the work your message #{m} asked for: background work of its"
+    assert text =~ "Its last reply:\n\nIt runs."
+  end
+
+  # `Break_Owed_ExitSilent` and `Break_Owed_EndWakes`.
+  test "a process gone before its end is told by a notice, with its last reply", ctx do
+    w = with_waiter(ctx)
+    m = went_on(ctx, w, "busy")
+    report_delivered(ctx, w)
+    session!(ctx, w.sid, "idle")
+    assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], w.name, press: @press)
+    assert [%{wake: 1, text: text}] = heard(ctx, w)
+    assert text =~ "has not ended the work your message #{m} asked for: its process is gone."
+    assert text =~ "Its last reply:\n\nLanded."
+    {:ok, _} = await(fn -> after_walk(ctx, w, fn -> ended(ctx, w) end) end)
+  end
+
+  test "a parent that ends its delegate is told nothing of what it owed", ctx do
+    w = with_waiter(ctx)
+    went_on(ctx, w, "busy")
+    session!(ctx, w.sid, "idle")
+    report_delivered(ctx, w)
+    {:ok, state} = Delegates.fix_state(w.delegates, "main", w.name)
+    assert {:ok, _} = Delegates.fix(w.delegates, "main", w.name, :end, state)
+    {:ok, _} = await(fn -> after_walk(ctx, w, fn -> ended(ctx, w) end) end)
+    assert framework(ctx) == []
+  end
+
+  # `Break_Owed_SendBoth`: the turn's begin is read from the transcript's own times.
+  test "a word the delegate sent itself in its last turn is not sent again", ctx do
+    w = with_waiter(ctx)
+    m = message(w, "Land it.", :idle)
+    session!(ctx, w.sid, "busy")
+    lines(w.path, [reply("m2", "On it."), turn_end()])
+    began = DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), -1, :second))
+    lines(w.path, [Map.put(user("Go on."), "timestamp", began)])
+    assert {:ok, %{kind: "reply"}} = answered(w, m)
+    {:ok, {:queued, sent}} = Mailbox.message(w.mailbox, w.name, "main", "Landed.")
+    lines(w.path, [reply("m3", "Landed."), turn_end()])
+    session!(ctx, w.sid, "idle")
+    assert [%{status: "carried", replaced_by: ^sent}] = heard(ctx, w)
+  end
+
+  # A message answered, then a person's turn whose session file reads `status`.
+  defp went_on(ctx, w, status \\ "idle") do
+    m = message(w, "Land it.", :idle)
+    session!(ctx, w.sid, "busy")
+    lines(w.path, [reply("m2", "On it."), turn_end()])
+    lines(w.path, [user("Go on."), reply("m3", "Landed."), turn_end()])
+    assert {:ok, %{kind: "reply", text: "On it."}} = answered(w, m)
+    session!(ctx, w.sid, status)
+    walk(ctx, w)
+    m
+  end
+
+  # Two settles, each after `Mailbox`'s cue: the first may store what the second acts on.
+  defp walk(ctx, w) do
+    for _ <- 1..2 do
+      cue_read(ctx, w.delegates)
+      Delegates.cue(w.delegates, %{topic: "mailbox:test"})
+      state(w)
+    end
+  end
+
+  defp after_walk(ctx, w, read) do
+    walk(ctx, w)
+    read.()
+  end
+
+  defp state(w), do: :sys.get_state(w.delegates, 30_000)
+
+  # What the framework told the parent of its delegate.
+  defp framework(ctx) do
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    rows = for id <- 1..20, row = Mailbox.Table.get(mtable, id), do: row
+    Enum.filter(rows, &(&1.kind == "notice" and &1.to_agent == "main"))
+  end
+
+  defp heard(ctx, w) do
+    {:ok, rows} =
+      await(fn -> after_walk(ctx, w, fn -> nonempty(framework(ctx)) end) end, scaled(10_000))
+
+    rows
+  end
+
+  defp settled_word(ctx, w, m) do
+    walk(ctx, w)
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    if Mailbox.Table.get(mtable, m).word_due == 0, do: {:ok, m}
+  end
+
+  # The parent has no transport here. Once its report is delivered, a free delegate ends.
+  defp report_delivered(ctx, w) do
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+
+    :ok =
+      Mailbox.Table.update(mtable, Mailbox.Table.answer(mtable, w.brief).id, status: "delivered")
+  end
+
+  defp ended(ctx, w) do
+    agent = Agents.get(ctx.agents, w.name)
+    if Agents.ended?(agent), do: {:ok, agent}
+  end
+
+  # The session file reads `status`, whatever it read.
+  defp session!(ctx, sid, status) do
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+
+    {:ok, {file, json}} =
+      await(fn ->
+        Enum.find_value(Path.wildcard(Path.join([dir, "sessions", "*.json"])), fn file ->
+          with {:ok, bytes} <- File.read(file),
+               {:ok, %{"sessionId" => ^sid} = json} <- JSON.decode(bytes),
+               do: {:ok, {file, json}},
+               else: (_ -> nil)
+        end)
+      end)
+
+    File.write!(file <> ".tmp", JSON.encode!(%{json | "status" => status}))
+    File.rename!(file <> ".tmp", file)
+    Registry.read(ctx.registry)
   end
 
   # The parent's message, handed to the waiter, and Claude Code's take of it in `shape`.

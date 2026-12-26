@@ -73,7 +73,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
               delivered_at woke_at ref quiet answered_by mode wake head replaced_by host fence run
-              hand owed)a
+              hand owed word_due)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -95,7 +95,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-458, F-468, F-488, F-642, F-929, F-931), so each is added if missing.
+  # F-458, F-468, F-488, F-642, F-929, F-931, F-938), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -120,7 +120,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "fence INTEGER",
     "run TEXT",
     "hand INTEGER NOT NULL DEFAULT 0",
-    "owed INTEGER"
+    "owed INTEGER",
+    "word_due INTEGER NOT NULL DEFAULT 0"
   ]
   # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
   # Without these, each such read scans every row the store keeps. F-900: nor does a read of the
@@ -138,6 +139,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   CREATE INDEX IF NOT EXISTS messages_ask ON messages (kind) WHERE kind = 'ask';
   CREATE INDEX IF NOT EXISTS messages_brief ON messages (to_agent) WHERE kind = 'brief';
   CREATE INDEX IF NOT EXISTS messages_pair ON messages (from_agent, to_agent, created_at);
+  CREATE INDEX IF NOT EXISTS messages_word ON messages (to_agent) WHERE word_due = 1;
   """
 
   @type db :: Store.db()
@@ -221,7 +223,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
   `quiet`, `mode`, `wake`, `status`, `reply_to`, `again`, `answer`, `answered_by`, `head`,
-  `replaced_by` and a result's `subtype` and `is_error`.
+  `replaced_by`, `word_due` (`words/2`) and a result's `subtype` and `is_error`.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
@@ -247,6 +249,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       wake: if(row[:wake] == false, do: 0, else: 1),
       head: row[:head],
       replaced_by: row[:replaced_by],
+      word_due: if(row[:word_due], do: 1, else: 0),
       created_at: now,
       updated_at: now
     ]
@@ -483,6 +486,51 @@ defmodule CodingAgentFramework.Mailbox.Table do
     Enum.find_value(select(db, where, [from, to, since]), fn m ->
       if String.trim(m.text) == text, do: m.id
     end)
+  end
+
+  @doc """
+  For each delegate of `names` that may still owe its parent a word (F-938, `Owed.tla`'s `owed`),
+  the newest message that asks for it: its `id`, `uuid` and sender `from`, the `answer`'s kind
+  (`reply`, `notice`, or nil while it has none), and the `marks` its turn may carry: its own uuid
+  and that of the row it rode in on. A message is in it from its delivery on.
+  """
+  @spec words(db, [String.t()]) :: %{String.t() => map}
+  def words(_db, []), do: %{}
+
+  def words(db, names) do
+    where =
+      "word_due = 1 AND status = 'delivered' AND to_agent IN (#{Store.marks(length(names), 1)}) " <>
+        "ORDER BY id"
+
+    newest = Map.new(select(db, where, names), &{&1.to_agent, &1})
+
+    Map.new(newest, fn {name, m} ->
+      carrier = if m.via == "ride", do: get(db, m.at)
+      marks = for %{uuid: uuid} <- [m, carrier], do: uuid
+      kind = with %{kind: kind} <- answer(db, m.uuid), do: kind
+      {name, %{id: m.id, uuid: m.uuid, from: m.from_agent, answer: kind, marks: marks}}
+    end)
+  end
+
+  @doc "The word delegate `name` owes for its messages up to `id` is paid."
+  @spec word_paid(db, String.t(), integer) :: :ok
+  def word_paid(db, name, id) do
+    sql = "UPDATE messages SET word_due = 0 WHERE word_due = 1 AND to_agent = ?1 AND id <= ?2"
+    Store.query(db, sql, [name, id])
+    :ok
+  end
+
+  @doc """
+  The messages of `from` to `to` stored after `since` (wall-clock ms) that woke it or still may:
+  none sent with `wake: false` (F-938).
+  """
+  @spec woke(db, String.t(), String.t(), integer) :: [map]
+  def woke(db, from, to, since) do
+    where =
+      "from_agent = ?1 AND to_agent = ?2 AND created_at > ?3 AND wake = 1 AND " <>
+        "IFNULL(kind, 'msg') = 'msg' AND status IN ('queued', 'sending', 'delivered') ORDER BY id"
+
+    select(db, where, [from, to, since])
   end
 
   @doc """

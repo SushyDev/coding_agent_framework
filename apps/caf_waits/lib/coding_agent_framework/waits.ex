@@ -116,6 +116,17 @@ defmodule CodingAgentFramework.Waits do
   def list(waits, agent \\ nil, opts \\ []), do: call(waits, {:list, agent}, opts)
 
   @doc """
+  The ids of the waits whose end `agent` is still to be told, oldest first (F-938): the open ones,
+  and each that ended with its wake not known to be stored.
+
+      Waits.due(waits, "app-fix")
+      #=> {:ok, [7]}
+  """
+  @spec due(GenServer.server(), String.t(), keyword) ::
+          {:ok, [integer]} | {:refused, term} | {:unknown, term}
+  def due(waits, agent, opts \\ []), do: call(waits, {:due, agent}, opts)
+
+  @doc """
   Cancels wait `id`, and stops nothing it waited on. `by` is `{:agent, name}`, the wait's own
   agent, and then no wake follows. Nor does one for `{:holder, name}`, the part that asked for the
   agent; a wait the agent made its own is `:not_yours` to it. Or it is `{:operator, name}`: that
@@ -224,6 +235,13 @@ defmodule CodingAgentFramework.Waits do
     Skip.call(s, fn ->
       rows = Table.open_rows(s.db, s.host)
       {:reply, {:ok, for(row <- rows, agent in [nil, row.agent], do: shown(s, row))}, s}
+    end)
+  end
+
+  def handle_call({:due, agent}, _from, s) do
+    Skip.call(s, fn ->
+      rows = Table.open_rows(s.db, s.host) ++ Table.owed(s.db, s.host)
+      {:reply, {:ok, Enum.sort(for(%{agent: ^agent, id: id} <- rows, do: id))}, s}
     end)
   end
 

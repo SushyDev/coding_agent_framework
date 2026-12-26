@@ -1000,6 +1000,49 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [_] = turn_notices(ctx)
   end
 
+  # F-938 (`Owed.tla`): the message's reply comes with its command still open. The command's end
+  # begins a turn of its own, whose reply is the word its parent is owed: one waking row, and no
+  # quiet one of the same turn, also when `Delegates` restarts between the reply and the word.
+  for restart? <- [false, true] do
+    test "a headless delegate's parent hears once that the work ended, restart: #{restart?}",
+         ctx do
+      fifo = Path.join(ctx.dir, "bg.fifo")
+      {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+      assert {:ok, %{id: id, name: name}} =
+               Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
+
+      assert {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "bg land it")
+      {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+      reply = fn -> Enum.find(rows(ctx), &(&1.reply_to == mu)) end
+      {:ok, _} = await(fn -> cue(ctx, current(ctx)) && if(reply.(), do: {:ok, 1}) end)
+      cue(ctx, current(ctx))
+      assert %{word_due: 1} = Mailbox.Table.get(ctx.mtable, m)
+      assert turn_notices(ctx) == []
+
+      if unquote(restart?), do: restart(ctx)
+      for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+
+      {:ok, [word]} =
+        await(fn ->
+          cue(ctx, current(ctx))
+          with [_ | _] = told <- turn_notices(ctx), do: {:ok, told}, else: (_ -> nil)
+        end)
+
+      assert %{id: told, to_agent: "main", from_agent: "framework", wake: 1, text: text} = word
+
+      assert text ==
+               "Delegate #{name} has ended the work your message #{m} asked for:\n\n" <>
+                 "the command ended"
+
+      cue(ctx, current(ctx))
+      cue(ctx, restart(ctx))
+      assert [%{id: ^told, text: ^text}] = turn_notices(ctx)
+      assert %{word_due: 0} = Mailbox.Table.get(ctx.mtable, m)
+    end
+  end
+
   # Remedies.tla's BriefResult, TaskEnds, OwnInit and OwnResult (F-184, F-204): OneReport and
   # NoMessageIntoOwnTurn. The stand-in's `bg` plays the order measured on Claude Code 2.1.322:
   # the brief's result while its background command runs, then, each at the test's word, the

@@ -428,7 +428,7 @@ defmodule CodingAgentFramework.FoldDeliveredTest do
     assert %{marks: ["b1", "m2"]} = Fold.open_turn(place)
 
     old = :erlang.term_to_binary({3, place})
-    assert Fold.place_version() == 4
+    assert Fold.place_version() == 5
     assert {:refused, :other_version} = Fold.place_from_binary(old)
   end
 end

@@ -197,7 +197,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # (F-914): a compact summary begins no turn, so a place folded past one counted a turn too
   # many, and may have closed the turn it was in with no reply. So it is raised with any change
   # of which lines begin a turn as well.
-  @place_version 4
+  @place_version 5
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -689,11 +689,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   @doc """
-  The turn open at the place, as `fold_place/4` answers a closed one, or nil before the mark.
+  The turn open at the place, as `fold_place/4` answers a closed one, or nil before the mark. It
+  has `began` too, the timestamp of its first line in wall-clock ms, or nil for none.
   """
   @spec open_turn(map) :: map | nil
   def open_turn(%{turn: nil}), do: nil
-  def open_turn(%{turn: turn}), do: closed_turn(turn)
+  def open_turn(%{turn: turn}), do: turn |> closed_turn() |> Map.put(:began, turn.began)
 
   @doc """
   The text of the reply in `bytes`, the whole lines a turn's `reply` names: `{:ok, text}` when
@@ -802,13 +803,18 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     notice = Enum.any?(line_texts(l), &notification/1)
 
     turn_line(
-      %{i: i, notice: notice, marks: [], carried: false, fold: new(), from: nil, reply: nil},
+      %{i: i, notice: notice, marks: [], carried: false, fold: new(), from: nil, reply: nil}
+      |> Map.put(:began, began(l)),
       l,
       at,
       marks,
       seen
     )
   end
+
+  # Wall-clock ms, or nil for a line with no timestamp.
+  defp began(l),
+    do: with({:ok, %{} = e} <- JSON.decode(l), do: ms(e["timestamp"]), else: (_ -> nil))
 
   # A reply's text joins its API message's lines (`read/4`), so its bytes start at the line
   # that began that message.

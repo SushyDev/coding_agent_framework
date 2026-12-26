@@ -224,8 +224,11 @@ defmodule CodingAgentFramework.WaitsTest do
 
       assert log =~ "wake of wait #{id}"
       assert %{state: "ended", told: nil} = row(ctx, id)
+      # F-938: gone from the open ones, and its agent is still to be told.
+      assert {Waits.list(ctx.part), Waits.due(ctx.part, "app-main")} == {{:ok, []}, {:ok, [id]}}
       put(ctx, :tell, {:ok, :stored_before})
       assert row(ctx, id, :told).told == "told"
+      assert Waits.due(ctx.part, "app-main") == {:ok, []}
     end
   end
 

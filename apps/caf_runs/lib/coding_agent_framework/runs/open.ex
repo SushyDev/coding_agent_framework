@@ -25,12 +25,13 @@ defmodule CodingAgentFramework.Runs.Open do
 
   @typedoc """
   The two processes, and for `agent/3` `commands:`, a function of the agent's name and a time in ms
-  that answers its open background commands as `Backgrounds.running/3`.
+  that answers its open background commands as `Backgrounds.running/3`. For `ends/3`, `waits:`.
   """
   @type parts :: %{
           required(:scheduler) => GenServer.server() | nil,
           required(:follow) => GenServer.server() | nil,
-          optional(:commands) => (String.t(), pos_integer -> {:ok, [map]} | {atom, term})
+          optional(:commands) => (String.t(), pos_integer -> {:ok, [map]} | {atom, term}),
+          optional(:waits) => (String.t(), pos_integer -> {:ok, [integer]} | {atom, term})
         }
 
   @doc """
@@ -93,13 +94,38 @@ defmodule CodingAgentFramework.Runs.Open do
     end
   end
 
-  # An owner that was proven stands before the name on the wrapper's line.
-  defp own({:ok, %{open: runs}}, name) do
-    own? = &(&1.owner == name or (&1.owner in [nil, "-", "?"] and &1.agent == name))
-    {:ok, %{open: Enum.filter(runs, own?), ended: nil}}
+  @doc """
+  What agent `name` is still to be told the end of (F-938, `Owed.tla`'s RunTold): each run of its on
+  another host that has ended with its notice not stored yet, and each wait the framework holds for
+  it. `{:ok, ids}`, or `{:unknown, reason}` when a part did not answer. Read after `agent/3`: a run
+  open there is not here, and one that ends between the two reads is in one of them. `waits:` in
+  `parts` is a function of the name and a time in ms that answers as `Waits.due/3`; without it no
+  wait is seen.
+
+      Runs.Open.ends(parts, "fix-1", timeout: 2_000)
+      #=> {:ok, ["run-7", "wait:12"]}
+  """
+  @spec ends(parts, String.t(), keyword) :: {:ok, [String.t()]} | {:unknown, term}
+  def ends(parts, name, opts \\ []) do
+    ends = now() + Keyword.get(opts, :timeout, @timeout)
+    waits = parts[:waits] || fn _name, _timeout -> {:ok, []} end
+
+    with {:ok, runs} <- Runs.Follow.untold_runs(parts.follow, timeout: left(ends)),
+         {:ok, held} <- waits.(name, left(ends)) do
+      {:ok, for(r <- runs, own?(r, name), do: r.id) ++ Enum.map(held, &"wait:#{&1}")}
+    else
+      unread -> {:unknown, reason(unread)}
+    end
   end
 
+  defp own({:ok, %{open: runs}}, name),
+    do: {:ok, %{open: Enum.filter(runs, &own?(&1, name)), ended: nil}}
+
   defp own(unread, _name), do: unread
+
+  # An owner that was proven stands before the name on the wrapper's line.
+  defp own?(%{owner: owner, agent: agent}, name),
+    do: owner == name or (owner in [nil, "-", "?"] and agent == name)
 
   defp commands(nil, _name, _timeout), do: {:ok, %{open: [], ended: nil}}
 

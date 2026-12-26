@@ -89,6 +89,7 @@ defmodule CodingAgentFramework.Stream.Fold do
           tasks: %{String.t() => map},
           background: %{tasks: [String.t()], changes: non_neg_integer},
           waking: %{at: integer | nil} | nil,
+          began: integer | :unstamped | nil,
           unwoken: non_neg_integer,
           retrying: map | nil,
           retry_bytes: non_neg_integer,
@@ -121,6 +122,7 @@ defmodule CodingAgentFramework.Stream.Fold do
       tasks: %{},
       background: %{tasks: [], changes: 0},
       waking: nil,
+      began: nil,
       unwoken: 0,
       retrying: nil,
       retry_bytes: 0,
@@ -176,6 +178,7 @@ defmodule CodingAgentFramework.Stream.Fold do
   def event(fold, %{"type" => "system", "subtype" => "init", "session_id" => id} = e)
       when is_binary(id) do
     fold = %{fold | retrying: nil, compacting: nil, start_errors: start_errors(e)}
+    fold = Map.put(fold, :began, :unstamped)
     # Only the process's first init settles it; `again/1` cleared the session's id.
     fold =
       if fold.session_id,
@@ -268,6 +271,9 @@ defmodule CodingAgentFramework.Stream.Fold do
     text = if is_binary(e["result"]), do: e["result"]
     result = %{subtype: e["subtype"], is_error: e["is_error"], user_message_uuids: uuids}
     result = Map.merge(result, %{text: text, api_error: e["api_error"], error: fold.error})
+    # F-938: known only once a read stamped it before the read of this result.
+    result = Map.put(result, :began, if(is_integer(fold[:began]), do: fold.began))
+    fold = Map.put(fold, :began, nil)
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
     fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
     fold = %{fold | retrying: nil, compacting: nil}
@@ -744,6 +750,7 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:tasks, %{})
     |> Map.put_new(:background, %{tasks: [], changes: 0})
     |> Map.put_new(:waking, nil)
+    |> Map.put_new(:began, nil)
     |> Map.put_new(:unwoken, 0)
     |> Map.put_new(:retrying, nil)
     |> Map.put_new(:retry_bytes, 0)
@@ -760,7 +767,8 @@ defmodule CodingAgentFramework.Stream.Fold do
   folded it: when `Prompts` shows it opened (F-189's new-2). Each background command with no
   `at` is stamped the same way: when the tree shows it running since (F-259). A request or
   command stamped before keeps its time, and so does a `waking` fold: the read that saw the
-  command's end, and a `retrying` fold's `since`: the read that saw the first try. A
+  command's end, a `retrying` fold's `since`: the read that saw the first try, and `began`: the
+  read that saw the running turn's init, which that turn's result keeps (F-938). A
   `compacting` one's is stamped when its line had no time. Pure.
 
       iex> alias CodingAgentFramework.Stream.Fold
@@ -769,6 +777,12 @@ defmodule CodingAgentFramework.Stream.Fold do
       iex> fold = Fold.stamp(Fold.stamp(fold, 5), 9)
       iex> {fold.requests, fold.tasks}
       {%{"r1" => %{state: :held, held_at: 5}}, %{"b1" => %{state: :running, at: 5}}}
+      iex> init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
+      iex> fold = Fold.new() |> Fold.event(init) |> Fold.stamp(5) |> Fold.stamp(9)
+      iex> result = %{"type" => "result", "uuid" => "r1", "result" => "ok"}
+      iex> [one, two] = fold |> Fold.event(result) |> Fold.event(result) |> Map.get(:own)
+      iex> {one.began, two.began}
+      {5, nil}
   """
   @spec stamp(t, integer) :: t
   def stamp(fold, at) do
@@ -781,6 +795,8 @@ defmodule CodingAgentFramework.Stream.Fold do
         %{waking: %{at: nil}} -> %{fold | waking: %{at: at}}
         _ -> fold
       end
+
+    fold = if fold[:began] == :unstamped, do: %{fold | began: at}, else: fold
 
     fold =
       case fold do

@@ -269,6 +269,18 @@ defmodule CodingAgentFramework.Runs.Follow do
     do: call(follow, :open_runs, Keyword.get(opts, :timeout, @call))
 
   @doc """
+  The runs on another host that have ended and whose agent was not told yet (F-938): `{:ok, rows}`,
+  each with the fields of `open_runs/2`'s, or `{:unknown, reason}` as there.
+
+      Runs.Follow.untold_runs(follow)
+      #=> {:ok, [%{id: "run-7", caller: "4242 Thu Nov 19 01:00:00 2026", owner: "fix-1",
+      #=>   agent: "run-app"}]}
+  """
+  @spec untold_runs(GenServer.server(), keyword) :: {:ok, [map]} | {:unknown, term}
+  def untold_runs(follow, opts \\ []),
+    do: call(follow, :untold_runs, Keyword.get(opts, :timeout, @call))
+
+  @doc """
   Marks each run whose caf-run is one of `callers` as cut (F-888, `ScriptCut.tla`'s `Mark`): a move
   ends the command that waited for it, so nothing of that command reads its end. The run goes on.
   The first mark's time stays (`cut_at`). All marks are one write, so after `{:unknown, reason}` all
@@ -552,6 +564,11 @@ defmodule CodingAgentFramework.Runs.Follow do
   def handle_call(:open_runs, _from, s) do
     open = for row <- Table.open_rows(s.db), do: Map.take(row, [:id, :caller, :owner, :agent])
     {:reply, {:ok, %{open: open}}, s}
+  end
+
+  def handle_call(:untold_runs, _from, s) do
+    rows = for row <- Table.untold(s.db), do: Map.take(row, [:id, :caller, :owner, :agent])
+    {:reply, {:ok, rows}, s}
   end
 
   def handle_call({:mark_cut, callers}, _from, s) do
