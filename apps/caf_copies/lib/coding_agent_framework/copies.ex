@@ -69,9 +69,10 @@ defmodule CodingAgentFramework.Copies do
 
   **Nothing stale is built** (F-923): a build takes a file as changed by its time. So the rsync
   compares contents, not times, and a file it writes has the time of the sync, whatever its time
-  in the worktree. A file with the same content is left as it is. The rsync starts in a later
-  second than the sync did, so what it writes is newer than all an earlier run made, also in whole
-  seconds. A link that is new or points elsewhere removes everything git does not track from the
+  in the worktree. A file with the same content is left as it is. A first pass finds what
+  differs and writes nothing. The send starts in a later second than the sync did, so what it
+  writes is newer than all an earlier run made, also in whole seconds. It waits for the rest of
+  that second, under 1 s; a sync with nothing to send does not wait. A link that is new or points elsewhere removes everything git does not track from the
   tree, with its setup steps' markers: the files behind the link keep their times, so only a
   build from nothing is sure to read them. Two cases are not covered: a host's clock that goes
   back, and a value a build reads from its environment, which is no file.
@@ -549,10 +550,9 @@ defmodule CodingAgentFramework.Copies do
         with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
              :ok <- reset(copy.programs, head, index, at, step.()),
              :ok <- put_git_config(copy, git_config, step.()),
-             :ok <- links(local, copy.programs, worktree, current, dir, at, step) do
-          answer = rsync(local, copy.programs, worktree, {dir, current ++ gone}, at, step.())
-
-          with {:ok, _} <- answer,
+             list = {dir, current, gone},
+             {:ok, paths} <- differing(local, copy.programs, worktree, list, at, step) do
+          with {:ok, _} <- send_paths(local, copy.programs, worktree, {dir, paths}, at, step),
                do: check(local, copy.programs, worktree, {dir, index.tree}, at, step.())
         end
 
@@ -697,22 +697,39 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  # A link that is new or points elsewhere now makes what a build read through it other files,
-  # whose own times did not change (F-923). So the tree then builds from nothing. The links are
-  # compared before the rsync writes them, so a cut leaves the difference for the next sync.
-  defp links(local, programs, worktree, current, dir, at, step) do
-    case Enum.filter(current, &link?(Path.join(worktree, &1))) do
-      [] ->
-        :ok
+  # The paths that differ, by a first pass that writes nothing (F-923). The send then names only
+  # those, and a sync with none sends nothing and waits for no second. A link that is new or
+  # points elsewhere now makes what a build read through it other files, whose own times did not
+  # change, so the tree then builds from nothing. The removal comes before the link is written,
+  # so a cut between the two leaves the difference for the next sync.
+  defp differing(local, programs, worktree, {dir, current, gone}, at, step) do
+    all = current ++ gone
 
-      links ->
-        with {:ok, out} <- rsync(local, programs, worktree, {dir, links}, at, step.(), :compare) do
-          if out =~ ~r/^cL/m, do: clean(programs, at, step.()), else: :ok
-        end
+    with {:ok, out} <- rsync(local, programs, worktree, {dir, all}, at, step.(), :compare) do
+      lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, " ", parts: 2)
+
+      if Enum.any?(lines, &match?(["cL" <> _, _], &1)) do
+        with :ok <- clean(programs, at, step.()), do: {:ok, all}
+      else
+        {:ok, named(lines, current, gone)}
+      end
     end
   end
 
-  defp link?(path), do: match?({:ok, %{type: :symlink}}, File.lstat(path))
+  # rsync writes a name with a byte it cannot print in another form, so a line that names no
+  # path of the list sends the whole list. A folder that is no path of the list needs none.
+  defp named(lines, current, gone) do
+    known = MapSet.new(current)
+
+    names =
+      for [flags, name] <- lines,
+          flags != "*deleting",
+          path = String.trim_trailing(name, "/"),
+          path == name or path in known,
+          do: path
+
+    if Enum.all?(names, &(&1 in known)), do: names ++ gone, else: current ++ gone
+  end
 
   defp clean(programs, at, opts) do
     markers = Path.join([Path.dirname(at.path), ".caf-setup", Path.basename(at.path)])
@@ -722,8 +739,13 @@ defmodule CodingAgentFramework.Copies do
          do: :ok
   end
 
+  defp send_paths(_local, _programs, _worktree, {_dir, []}, _at, _step), do: {:ok, ""}
+
+  defp send_paths(local, programs, worktree, list, at, step),
+    do: rsync(local, programs, worktree, list, at, step.(), :send)
+
   # `mode` is `:send`, or `:compare`, which writes nothing and answers a line per difference.
-  defp rsync(local, programs, worktree, {dir, paths}, at, opts, mode \\ :send) do
+  defp rsync(local, programs, worktree, {dir, paths}, at, opts, mode) do
     {rsh, dest} = at.reach
 
     side =
@@ -741,7 +763,7 @@ defmodule CodingAgentFramework.Copies do
     # removes a named folder that holds files, as a folder gone from the worktree or replaced
     # there by a file or a link; without it rsync keeps the folder and answers 0 or 23 (F-657).
     args =
-      if(mode == :compare, do: ["-ni"], else: []) ++
+      if(mode == :compare, do: ["-n", "--out-format=%i %n"], else: []) ++
         ["-lpc", "--files-from=" <> files, "--from0"] ++
         ["--delete-missing-args", "--force", "-e", rsh] ++
         ["--rsync-path=" <> side, worktree <> "/", dest <> ":" <> at.path <> "/"]

@@ -4065,8 +4065,9 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   ignore, edits not yet committed included; it compares a file by its content, and build outputs
   stay in the copy between runs. A file it writes has the time of the sync, not the worktree's
   (F-923): a build takes a file as changed by its time, and a changed `mix.exs` with an older time
-  was built as the text before it. The rsync starts in a later second than the sync's first step, since
-  a build may compare whole seconds. A link that is new or points to another file changes no
+  was built as the text before it. A first pass finds what
+  differs and writes nothing; the send starts in a later second than the sync's first step, since
+  a build may compare whole seconds, and a sync with nothing to send does not wait. A link that is new or points to another file changes no
   time of the file behind it, so the tree then loses all that git does not track, and builds from nothing.
   Two cases are not covered: a host's clock that goes back, and a value that a build reads from
   its environment. An app reads such a value as it runs. The

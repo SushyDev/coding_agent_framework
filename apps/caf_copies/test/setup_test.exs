@@ -151,6 +151,21 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     assert File.read!(marker(c, "app_alpha")) == before
   end
 
+  test "MarkerTrue: a step runs again once a link changed, as its output went (F-923)", c do
+    link = Path.join(c.wt, "link")
+    File.ln_s!("a.txt", link)
+    {ctx, {:ok, _}} = ready(c, "p", "r1", [c.sibling])
+    assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "r1")
+    assert runs(c) == ["beta", "own"]
+
+    # Only the tree with the link builds from nothing: the sibling keeps its output.
+    File.rm!(link)
+    File.ln_s!("web/package-lock.json", link)
+    assert {ctx, {:ok, _}} = ready(c, "p", "r2", [c.sibling])
+    assert runs(c) == ["beta", "own", "own"]
+    assert File.read!(Path.join([ctx.path, "web", "installed"])) == "ok\n"
+  end
+
   test "MarkerTrue: a failing step refuses the run, leaves no marker, and runs again next time",
        c do
     {_ctx, answer} = ready(c, "q", "f1")

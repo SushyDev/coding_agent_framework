@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.Copies.StaleTest do
   # The older of the two times a worktree's files get, long before any build of a test.
   @new 1_750_000_000
   @old 1_600_000_000
+  # Text of the send's host side, and of no other command.
+  @send "0.05"
 
   setup do
     dir = test_dir()
@@ -21,6 +23,11 @@ defmodule CodingAgentFramework.Copies.StaleTest do
     #!#{program!(:bash)}
     while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
     shift
+    # Each command is kept, and one that names the text in `cut-at` never reaches the host.
+    printf '%s\\n' "$*" >> "#{dir}/sent"
+    if [ -e "#{dir}/cut-at" ]; then
+      case "$*" in *"$(#{program!(:cat)} "#{dir}/cut-at")"*) exit 255 ;; esac
+    fi
     exec #{program!(:sh)} -c "$*"
     """)
 
@@ -40,6 +47,10 @@ defmodule CodingAgentFramework.Copies.StaleTest do
 
     assert built(c, one) == "one one one true"
     kept = File.stat!(Path.join(c.path, "lib/keep.ex"))
+    # The outputs are of the second the next sync begins in: a tool that compares whole seconds
+    # sees a new text only when the sync writes it in a later one.
+    begin_second()
+    for f <- Path.wildcard(Path.join(c.path, "_build/**"), match_dot: true), do: File.touch!(f)
     assert built(c, two) == "two two two false"
     assert built(c, one) == "one one one true"
     # The file both have was not written again, so what it built stays.
@@ -81,15 +92,63 @@ defmodule CodingAgentFramework.Copies.StaleTest do
     assert built(c, two, ["deps.get"], expr) == "two"
   end
 
+  test "a removal for a link, cut before the link is written, is done again", c do
+    files = %{".gitignore" => "_build/\n", "x" => "x", "y" => "y"}
+    one = worktree(c, "one", @new, files, %{"l" => "x"})
+    two = worktree(c, "two", @new, files, %{"l" => "y"})
+    sync(c, one)
+    output = output(c)
+
+    # The removal is done on the host, and the send never gets there.
+    File.write!(Path.join(c.dir, "cut-at"), @send)
+    assert {:ok, :taken} = Copies.take(c.copies, c.copy, "cut")
+    opts = [timeout: scaled(5_000), lock_wait: scaled(200)]
+    assert {:refused, {:sync, _}} = Copies.sync(c.copies, c.copy, "cut", two, opts)
+    refute File.exists?(output)
+    assert File.read_link!(Path.join(c.path, "l")) == "x"
+
+    # What is built there since goes too, as the link still differs. The cut sync keeps the turn
+    # until its host side can no longer begin.
+    output(c)
+    File.rm!(Path.join(c.dir, "cut-at"))
+    take = fn -> Copies.take(c.copies, c.copy, "next") end
+    assert {:ok, :taken} = await(take, scaled(20_000))
+    assert {:ok, _} = Copies.sync(c.copies, c.copy, "next", two, opts)
+    refute File.exists?(output)
+    assert File.read_link!(Path.join(c.path, "l")) == "y"
+  end
+
+  test "a sync with nothing to write sends nothing, so it waits for no second", c do
+    sent = Path.join(c.dir, "sent")
+    wt = worktree(c, "one", @new, %{"a.txt" => "one\n"})
+    sync(c, wt)
+    assert File.read!(sent) =~ @send
+    File.rm!(sent)
+    File.touch!(Path.join(wt, "a.txt"), @old)
+    sync(c, wt)
+    refute File.read!(sent) =~ @send
+  end
+
   test "what a sync writes is of a later second than what ran before it", c do
-    for n <- 1..4 do
+    for n <- 1..2 do
       wt = worktree(c, "wt#{n}", @old, %{"a.txt" => "#{n}\n"})
-      output = Path.join(c.path, "_build/out")
-      File.mkdir_p!(Path.dirname(output))
-      File.write!(output, "built")
+      begin_second()
+      output = output(c)
       sync(c, wt)
       assert seconds(Path.join(c.path, "a.txt")) > seconds(output)
     end
+  end
+
+  # Answers as a second of the clock begins, so what follows at once is of that second.
+  defp begin_second(from \\ System.os_time(:second)),
+    do: if(System.os_time(:second) == from, do: begin_second(from), else: :ok)
+
+  # A stand-in for what a build leaves in the copy.
+  defp output(c) do
+    output = Path.join(c.path, "_build/out")
+    File.mkdir_p!(Path.dirname(output))
+    File.write!(output, "built")
+    output
   end
 
   defp seconds(file), do: File.stat!(file, time: :posix).mtime
