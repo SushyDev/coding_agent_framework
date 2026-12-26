@@ -631,18 +631,23 @@ defmodule CodingAgentFramework.MoverRefreshTest do
   # again by the Mover's own timer, the row naming the refusal meanwhile.
   test "a wrong new process whose stop is refused unread is asked again with no cue", ctx do
     set_facts(ctx, {:current, %{release: "2.1.322", model: "claude-m-2"}})
-    plan(ctx, :stop, [:move, {:answer, {:refused, {:unread, :no_inlet}}}])
+    unread = {:answer, {:refused, {:unread, :no_inlet}}}
+    plan(ctx, :stop, [:move | List.duplicate(unread, 100)])
     assert {:ok, %{act: act}} = refresh()
 
+    # Every stop is refused until the test has read the process, since the timer, or a cue of the
+    # real `Registry`, may ask again at any moment (F-919).
     assert {:ok, held} = row_when(ctx, &(&1.move == "verifying" and blockers(&1) != []))
     assert [%{"kind" => "stop", "refused" => "{:unread, :no_inlet}"}] = blockers(held)
-    # The Mover's timer runs meanwhile and may have ended the process by now, so whether it lives
-    # is not asked here: the test above does, whose every stop is refused until its cue.
+    assert alive?(held.pid)
+    asked = Agent.get_and_update(ctx.plans, &{&1.stops, %{&1 | stop: []}})
 
     assert {:ok, %{outcome: "failed", reason: reason}} = ended(ctx, act)
     assert ["back", "{:verify, {:wrong, %{" <> _] = JSON.decode!(reason)
     refute alive?(held.pid)
-    assert Agent.get(ctx.plans, & &1.stops) == 3
+
+    # One stop ended it: the next one asked, or one already counted whose answer was not yet taken.
+    assert Agent.get(ctx.plans, & &1.stops) in [asked, asked + 1]
   end
 
   # VerifyBoundPasses: no report by the bound is wrong too.
