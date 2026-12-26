@@ -770,6 +770,40 @@ defmodule CodingAgentFramework.RunsTest do
       assert File.read!(asked) == "asked\n"
     end
 
+    # F-957: ps fails for its whole list over one such pid, on macOS from 100 000 on.
+    test "a pid no host gives hides no other holder, and the largest one is asked", ctx do
+      opts = [env: ctx.runs.env, ps: ctx.runs.ps, timeout: 5_000]
+      pid = String.to_integer(System.pid())
+      {:ok, start} = CodingAgentFramework.Holder.Process.started(host(), pid, opts)
+      largest = CodingAgentFramework.Holder.Process.largest_pid(:os.type())
+      other = "Thu Jan  1 00:00:00 1970"
+      [over, huge] = never = for n <- [largest + 1, 4_294_967_296], do: "#{n} #{other}"
+      by_ps = %{ctx.runs | proc: nil}
+
+      assert Runs.states(by_ps, ["#{pid} #{start}", "#{largest} #{other}" | never]) == %{
+               "#{pid} #{start}" => :live,
+               "#{largest} #{other}" => :ended,
+               over => {:unknown, :ps},
+               huge => {:unknown, :ps}
+             }
+
+      # Where /proc is, it tells that the pid is not there.
+      told = if File.dir?("/proc/self"), do: :ended, else: {:unknown, :ps}
+      assert Runs.states(%{ctx.runs | proc: "/proc"}, never) == %{over => told, huge => told}
+    end
+
+    test "a request whose pid no host of its kind gives is refused by name" do
+      fields = %{"class" => "heavy", "id" => "t", "agent" => "fix-1", "start" => "x"}
+
+      for {kind, largest} <- [{{:unix, :darwin}, 99_999}, {{:unix, :linux}, 4_194_304}] do
+        assert {:ok, _} = Runs.ask(Map.put(fields, "pid", "#{largest}"), kind)
+        over = Map.put(fields, "pid", "#{largest + 1}")
+        assert Runs.ask(over, kind) == {:refused, {:bad, :pid}}
+      end
+
+      assert Runs.ask(Map.put(fields, "pid", "4194305")) == {:refused, {:bad, :pid}}
+    end
+
     # F-442: on this machine /proc is read before ps, so a ps that fails, as under load, turns
     # neither a live run whose start /proc gives nor a gone pid into unknown.
     test "a failing ps hides neither a live run nor a gone one on this machine", ctx do

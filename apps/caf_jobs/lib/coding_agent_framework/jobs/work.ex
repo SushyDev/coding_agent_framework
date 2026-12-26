@@ -39,7 +39,9 @@ defmodule CodingAgentFramework.Jobs.Work do
 
   @doc """
   Whether the work of each job in `ids` is `:live` or has `:ended`, by its id, in one read;
-  `{:unknown, reason}` for all of them when it failed.
+  `{:unknown, reason}` for all of them when it failed. A busy store raises `Store.Busy`, as every
+  owner's does: it says nothing about the work, so the `Scheduler` skips the kind and counts
+  nothing (F-957).
   """
   @spec states(t, [String.t()]) :: %{String.t() => :live | :ended} | {:unknown, term}
   def states(%__MODULE__{db: db}, ids) do
@@ -47,6 +49,7 @@ defmodule CodingAgentFramework.Jobs.Work do
     live = for %{id: id, state: state} <- rows, state in @live, into: MapSet.new(), do: id
     Map.new(ids, &{&1, if(&1 in live, do: :live, else: :ended)})
   rescue
+    busy in Store.Busy -> reraise busy, __STACKTRACE__
     e -> {:unknown, {:read, Exception.message(e)}}
   end
 
