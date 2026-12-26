@@ -111,7 +111,8 @@ defmodule CodingAgentFramework.Jobs do
   when it took it and the id is its own. A start whose reply was cut is settled as never run
   only once `Jobs` took the fence itself; when the wrapper has it, the job ran. So a start
   that lands late, after its lease was released, runs nothing (`Schedule.tla`'s
-  `NoRunUnleased`).
+  `NoRunUnleased`). `Jobs` takes it as a file, not a directory. So when the answer to that read
+  is cut, the next read knows the fence as its own (F-922, `RemotePlace.tla`'s `StartedRan`).
 
   **A run's fence** (F-371, `model/tla/RemoteRun.tla`'s `ResultIsNewest`, as `Pool.tla`'s). A
   run granted again (its host lost, F-370) is a new job of the same run (`run:`), under a newer
@@ -262,9 +263,12 @@ defmodule CodingAgentFramework.Jobs do
   @fence ~S"""
   echo "$2" > "$1"
   """
-  # $1 mkdir, $2 the fence: `Jobs` takes it, or finds the wrapper took it first.
+  # $1 the fence: `Jobs` takes it, or finds the wrapper took it first. The wrapper makes a
+  # directory and `Jobs` a file, each only where nothing is, so the fence itself says whose it
+  # is. A read whose answer was cut is asked again, and must find its own mark (F-922).
   @revoke ~S"""
-  if "$1" "$2" 2>/dev/null; then echo revoked; elif [ -d "$2" ]; then echo taken; fi
+  (set -C; : > "$1") 2>/dev/null
+  if [ -f "$1" ]; then echo revoked; elif [ -d "$1" ]; then echo taken; fi
   """
   @lease_wait 300_000
   # How long past its wait a queued lease is waited for (F-653): the `Scheduler` ends the request
@@ -1450,10 +1454,9 @@ defmodule CodingAgentFramework.Jobs do
   defp cut_read(ctx, nil, timeout), do: read(ctx, :once, timeout)
 
   defp cut_read(ctx, _lease, timeout) do
-    %{sh: sh, mkdir: mkdir} = ctx.programs.paths
-    args = ["-c", @revoke, "caf-revoke", mkdir, ctx.exit <> ".fence"]
+    args = ["-c", @revoke, "caf-revoke", ctx.exit <> ".fence"]
 
-    case Shell.run(ctx.programs.host, sh, args, timeout: timeout) do
+    case Shell.run(ctx.programs.host, ctx.programs.paths.sh, args, timeout: timeout) do
       {:ok, %{status: 0, output: "revoked\n"}} ->
         {:refused, {:start, :not_held}}
 
@@ -1669,11 +1672,15 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # A read that fails is tried again until the deadline; under a pool lease, only while the
-  # lease is not lost.
+  # lease is not lost. `{:start, :not_held}` is an answer: `Jobs` holds the job's fence, so the job
+  # never ran and never will (F-922, `RemotePlace.tla`'s `Fence`).
   defp retry(deadline, interval, read, lost \\ nil) do
     case read.() do
       {:ok, _} = ok ->
         ok
+
+      {:refused, {:start, :not_held}} = never_ran ->
+        never_ran
 
       _ ->
         # A host that does not answer cannot end the job, so a hold's mark waits for it.

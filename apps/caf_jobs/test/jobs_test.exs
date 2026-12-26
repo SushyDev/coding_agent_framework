@@ -64,6 +64,15 @@ defmodule CodingAgentFramework.JobsTest do
         #{program!(:sleep)} 0.02
       done & } ;;
     esac
+    # Under `cut-start`, a job's start never reaches the host. Under `cut-revoke`, the read that
+    # takes a cut start's fence runs there once, and its answer is cut (F-922). `revokes` has a
+    # line for each such read that was answered.
+    case $cmd in
+      *caf-job*) [ ! -e "#{dir}/cut-start" ] || exit 255 ;;
+      *caf-revoke*) [ ! -e "#{dir}/cut-revoke" ] || {
+        #{program!(:mv)} "#{dir}/cut-revoke" "#{dir}/revoke-cut"
+        #{program!(:sh)} -c "$cmd" >/dev/null; exit 255; } ;;
+    esac
     # While `hold` exists, the read of a job's exit file waits, as on a slow host: `held` says
     # it waits, and `cut` that the read's own bound ended it first (F-728).
     case $cmd in *caf-exit*) [ -e "#{dir}/hold" ] && {
@@ -85,7 +94,9 @@ defmodule CodingAgentFramework.JobsTest do
       [ -e "#{dir}/down" ] && { end_tree $p; exit 255; }
       #{program!(:sleep)} 0.05
     done
-    wait $p
+    wait $p; status=$?
+    case $cmd in *caf-revoke*) echo $status >> "#{dir}/revokes" ;; esac
+    exit $status
     """)
 
     File.chmod!(Path.join(dir, "ssh"), 0o755)
@@ -884,8 +895,9 @@ defmodule CodingAgentFramework.JobsTest do
 
   test "NoRunUnleased: a wrapper that finds its fence taken runs nothing", c do
     c = leased(c, %{"slot" => 1})
-    # A late start's stand-in: the fence was taken before the wrapper came to it.
-    File.mkdir_p!(Path.join(c.dir, "ws/jobs/jf.exit.fence"))
+    # A late start's stand-in: `Jobs` took the fence before the wrapper came to it.
+    File.mkdir_p!(Path.join(c.dir, "ws/jobs"))
+    File.touch!(Path.join(c.dir, "ws/jobs/jf.exit.fence"))
     assert {:unknown, :no_exit} = run(c, "jf", "test", ~w(exit 0), heavy())
     assert File.ls!(Path.join(c.dir, "pids")) == []
     assert %{state: "lost"} = row(c, "jf")
@@ -905,8 +917,42 @@ defmodule CodingAgentFramework.JobsTest do
 
     jobs = start_supervised!({Jobs, c.opts})
     assert {:ok, %{state: "refused"}} = Jobs.settle(jobs, "jn")
-    assert File.dir?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
+    assert File.regular?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
     assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
+  end
+
+  # F-922, RemotePlace.tla's `Fence`: the first read that takes a cut start's fence ends the run.
+  # Read once more, the fence would say that the job started, or be read until the run's bound.
+  test "a cut start is refused by the first read that takes its fence", c do
+    c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
+    File.touch!(Path.join(c.dir, "cut-start"))
+    opts = Keyword.put(heavy(), :timeout, scaled(10_000))
+
+    assert {:refused, {:start, :not_held}} = run(c, "jq", "box", ~w(exit 0), opts)
+    assert File.read!(Path.join(c.dir, "revokes")) == "0\n"
+    assert %{state: "refused"} = row(c, "jq")
+    assert File.ls!(Path.join(c.dir, "pids")) == []
+    assert {:ok, _} = released(c, "jq")
+  end
+
+  # F-922, RemotePlace.tla's `FenceCut`: on a loaded host the answer of the read that took the
+  # fence may be cut. The next read finds a fence, and it is `Jobs`' own.
+  test "StartedRan: a cut start whose fence was taken unheard is read as never run", c do
+    c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
+    File.touch!(Path.join(c.dir, "cut-start"))
+    File.touch!(Path.join(c.dir, "cut-revoke"))
+
+    opts = Keyword.put(heavy(), :timeout, scaled(10_000))
+    assert {:refused, {:start, :not_held}} = run(c, "jo", "box", ~w(exit 0), opts)
+    assert File.exists?(Path.join(c.dir, "revoke-cut"))
+    assert File.read!(Path.join(c.dir, "revokes")) == "0\n"
+    assert %{state: "refused"} = row(c, "jo")
+    assert File.ls!(Path.join(c.dir, "pids")) == []
+    assert {:ok, _} = released(c, "jo")
+
+    # The start lands after all: its wrapper is kept out by the fence, as by its own kind.
+    fence = Path.join(c.dir, "box/jobs/jo.exit.fence")
+    assert {_, 1} = System.cmd(program!(:mkdir), [fence], stderr_to_stdout: true)
   end
 
   # F-728, Job.tla's ReadsAnswered: the settle reads an owed row's job on its host in a work of

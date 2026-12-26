@@ -2982,7 +2982,11 @@ any reply does (new-4).
     host before it sends the start; the job's wrapper takes that fence (`mkdir`) before it
     runs anything and runs only with its own id, and a start whose reply was cut is settled as
     never run only once `Jobs` took the fence itself. So a start that lands after its lease was
-    released runs nothing, which `Copy.tla` had assumed never happens.
+    released runs nothing, which `Copy.tla` had assumed never happens. The wrapper takes the
+    fence as a directory and `Jobs` as a file, each only where nothing is, so the fence says
+    whose it is. The first read that takes the fence ends the job as refused,
+    `{:start, :not_held}`. Its answer may be cut on a loaded host; asked again, it finds its
+    own file and refuses the same, so the job is never `lost` (F-922).
   - **Jobs and landings** (F-139). A job asks in the class its caller names: a landing's
     gates, a delegate's suite, or a heavy run (the default); its row, written `asked` first, is
     the holder. A landing's job asks for every resource the landing needs in one request, the
@@ -8654,7 +8658,10 @@ at a time), `NeverTwice` (the command starts at most once), `OneSlot` and `Never
 sent stays its host's); liveness `RunEnds` and `SlotFreed`. Breaks: `AskNextEarly` (the next
 host asked while a slow find runs on), `LeaseFirst` (the slot asked before the placement and
 kept on the fallback), `CutAsAway` (a cut start taken as not sent) and `MoveOnAway` (a job
-whose host went away started again on the next). Its pool shape (F-373, `PoolSpec`,
+whose host went away started again on the next). The read that takes a cut start's fence may lose
+its answer too (`FenceCut`, F-922). Invariant `StartedRan` holds that a run reads as started only
+when its command ran. Break `OwnFenceTaken` takes that fence, read again, for the wrapper's. Its
+pool shape (F-373, `PoolSpec`,
 `RemotePlace_Pool`) is placement after the grant, as `Pool.tla` has it, for the code F-373
 builds: the run is asked for, the grant names a pool host whose beat is fresh and where the run
 holds no lease (the `Scheduler` reads it from F-399, and its copy's from F-400), and the placement
