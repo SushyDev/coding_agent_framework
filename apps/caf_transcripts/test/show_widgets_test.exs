@@ -230,9 +230,10 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
       end
     end
 
-    # The second call starts only while the budget lasts, so what is left of it after the first
-    # call's bound grows with the host's load.
-    bounds = [widget_bound: scaled(100), widget_budget: scaled(200)]
+    # The second call starts only while the budget lasts, and it may take what is left of it. So
+    # a budget just under two bounds leaves the first call's end room on a loaded host, and the
+    # second one still uses it up (F-962).
+    bounds = [widget_bound: scaled(500), widget_budget: scaled(950)]
     opts = [widget_rules: {Fun, slow}] ++ bounds
     {:ok, %{entries: entries}} = read(ctx, opts)
 
