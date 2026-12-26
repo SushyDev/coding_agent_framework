@@ -42,6 +42,12 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   its own hand only. `carrier` is the message whose order had this one in its text. It has the same
   word, from the same commits.
 
+  A turn that names a message says that it went in, so it gives it the word `late` when no word says
+  so (`model/tla/HostReply.tla`). `run_over` is why no answer is waited for any more, written once on
+  each message that went in, in the commit of what ended its run: `exited` (its process ended in the
+  middle of its turn), `gone`, `given_up`, `store_lost`, `passed` (a turn or a `gone` was passed
+  over) or `lost`. After any but `exited` its turn may still be told.
+
   **`host_heads`**, one row for each host and agent: the `head` fact of its newest run (`Heads`), the
   commit its branch was left at or why none came yet. `head/3` answers it only while that run is still
   the agent's.
@@ -72,13 +78,18 @@ defmodule CodingAgentFramework.Sessions.Hosts do
            ~w(end_outcome end_reason end_fence)a
   @turn_body ~w(turn report cut size subtype is_error error)a
   @turn ~w(id host agent turn_id fence mine messages)a ++ @turn_body ++ ~w(log_offset at)a
-  @message ~w(message host agent word reason at hand carrier)a
+  @message ~w(message host agent word reason at hand carrier run_over)a
 
   @outcomes ~w(done refused unknown)
+  # The words that say that a message went in.
+  @went_in ~w(done late)
   @here "host = ?1 AND agent = ?2"
   # The reason of an `unknown` that only a start that is done clears.
   @left "store_lost"
 
+  # `Mailbox` keeps the last id of `host_turns` that it read (F-931). The table has no AUTOINCREMENT,
+  # so an id is used twice once the newest row is removed. Nothing removes a row. A sweep that comes
+  # later must leave the newest one.
   @schema """
   CREATE TABLE IF NOT EXISTS host_agents (host TEXT NOT NULL, agent TEXT NOT NULL,
     fence INTEGER NOT NULL, status TEXT, reason TEXT, session TEXT, account TEXT, model TEXT,
@@ -98,8 +109,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   CREATE TABLE IF NOT EXISTS host_heads (host TEXT NOT NULL, agent TEXT NOT NULL, run TEXT NOT NULL,
     body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (host, agent));
   """
-  # F-929, for a store that has the table already.
-  @added [host_messages: ["hand INTEGER", "carrier TEXT"]]
+  # F-929 and F-931, for a store that has the table already.
+  @added [host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT"]]
   @indexes """
   CREATE INDEX IF NOT EXISTS host_messages_carried ON host_messages (host, carrier)
     WHERE carrier IS NOT NULL;
@@ -126,6 +137,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
       # What is known of the last end is of the run before, and stays.
       row ->
+        run_over(db, host, agent, "given_up")
         ended = Map.take(row || %{}, [:end_outcome, :end_reason, :end_fence])
 
         Store.upsert(
@@ -173,7 +185,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp not_in(db, messages) do
     Enum.find_value(messages, :ok, fn message ->
-      with %{host: host} <- Enum.find(words(db, message), &(&1.word in ["late", "done"])),
+      with %{host: host} <- Enum.find(words(db, message), &(&1.word in @went_in)),
            do: {:refused, {:went_in, message, host}}
     end)
   end
@@ -278,6 +290,10 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp write(db, host, %{kind: "gone", agent: agent, fence: fence, body: body}, now?) do
     if now?, do: set(db, host, agent, gone: 1, exited: Store.text(body["exited"]))
+
+    # A run is told gone before the next one starts, so each message that went in is of this run or
+    # of one before it, under any fence.
+    run_over(db, host, agent, "gone", exited: body["exited"])
     unknown = "end_outcome = 'unknown' AND end_fence = ?3 AND end_reason IS NOT ?4"
 
     Store.query(db, "UPDATE host_agents SET #{no_end()} WHERE #{@here} AND #{unknown}", [
@@ -293,10 +309,14 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     told = for c <- @turn_body, do: {c, flat(body[Atom.to_string(c)])}
     more = [messages: Store.text(body["messages"]), log_offset: body["offset"], at: now()]
     Store.insert(db, "host_turns", key ++ told ++ more, "ON CONFLICT DO NOTHING")
+
+    for m when is_binary(m) <- body["messages"],
+        %{host: ^host, agent: ^agent, word: word} when word not in @went_in <- words(db, m),
+        do: word(db, host, agent, m, "late", nil)
   end
 
-  defp write(db, host, %{kind: "late", agent: agent, body: %{"message" => message}}, _now?),
-    do: word(db, host, agent, message, "late", nil)
+  defp write(db, host, %{kind: "late", body: %{"message" => message}} = fact, _now?),
+    do: late(db, host, fact, message)
 
   defp write(db, host, %{kind: "head", agent: agent, body: body}, true) do
     row = [host: host, agent: agent, run: body["run"], body: Store.text(body), at: now()]
@@ -327,8 +347,46 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     if not stays?, do: set(db, host, order.agent, ended)
   end
 
-  defp settle(db, host, %{kind: "message"} = order, outcome, body),
-    do: word(db, host, order.agent, message(order), outcome, body["reason"])
+  defp settle(db, host, %{kind: "message"} = order, outcome, body) do
+    word(db, host, order.agent, message(order), outcome, body["reason"])
+    # The give-up came first, so it did not find this message in.
+    if outcome == "done" and given_up?(agent(db, host, order.agent), order),
+      do: run_over(db, host, order.agent, "given_up", message: message(order))
+  end
+
+  # `HostReply.tla`, rule 4. With no run shown, nothing that comes later ends this message's run.
+  defp late(db, host, %{agent: agent} = fact, message) do
+    word(db, host, agent, message, "late", nil)
+    row = agent(db, host, agent)
+
+    why =
+      cond do
+        row == nil -> "lost"
+        given_up?(row, fact) -> "given_up"
+        row.gone -> "gone"
+        row.lost -> "lost"
+        true -> nil
+      end
+
+    if why, do: run_over(db, host, agent, why, message: message)
+  end
+
+  defp given_up?(row, %{fence: fence}), do: row != nil and row.fence > fence
+
+  # Each message that went in and has no `run_over` yet, or `message:` alone, with those that its text
+  # carried. `exited:` are those whose process ended in the middle of their turn. A node names the
+  # message of an order, never one in its text.
+  defp run_over(db, host, agent, why, opts \\ []) do
+    exited = "(SELECT value FROM json_each(?4))"
+
+    sql =
+      "UPDATE host_messages SET run_over = " <>
+        "CASE WHEN message IN #{exited} OR carrier IN #{exited} THEN 'exited' ELSE ?3 END " <>
+        "WHERE #{@here} AND run_over IS NULL AND word IN ('done', 'late') " <>
+        "AND (?5 IS NULL OR message = ?5 OR carrier = ?5) RETURNING message"
+
+    Store.query(db, sql, [host, agent, why, Store.text(opts[:exited] || []), opts[:message]])
+  end
 
   defp no_end, do: "end_outcome = NULL, end_reason = NULL, end_fence = NULL"
 
@@ -376,6 +434,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   def lost(db, host, orders) do
     for order <- orders, do: settle(db, host, order, "unknown", %{"reason" => @left})
     rows = agents(db, host)
+    for row <- rows, do: run_over(db, host, row.agent, @left)
     lost = Enum.filter(rows, &may_live?/1)
 
     for row <- lost,
@@ -406,7 +465,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     agent once more.
   - After any other fact under the agent's fence, a `gone` too, the row keeps what it last said and
     reads as `lost`. It never reads as over because of a pass. A report that was passed over is with
-    the link's passed facts alone.
+    the link's passed facts alone. After a turn or a `gone`, no answer is waited for any more to a
+    message that went in (`run_over`).
   - An agent, or a fence, that no order was written for has no row to change.
 
   None of these holds up a person. An end goes out for such an agent, also after an end that is
@@ -425,16 +485,18 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   def passed(db, host, %{kind: kind, agent: agent}) when kind in @outcomes,
     do: {:ok, [], [], reads(db, host, agent, nil)}
 
-  def passed(db, host, %{kind: "late", agent: agent, body: %{"message" => message}})
+  def passed(db, host, %{kind: "late", agent: agent, body: %{"message" => message}} = fact)
       when is_binary(message) do
-    word(db, host, agent, message, "late", nil)
+    late(db, host, fact, message)
     {:ok, [], cues(host, [agent]), reads(db, host, agent, message)}
   end
 
-  def passed(db, host, %{agent: agent, fence: fence}) do
+  def passed(db, host, %{kind: kind, agent: agent, fence: fence}) do
     sql = "UPDATE host_agents SET lost = 1 WHERE #{@here} AND fence = ?3 RETURNING agent"
-    changed = List.flatten(Store.query(db, sql, [host, agent, fence]))
-    {:ok, [], cues(host, changed), reads(db, host, agent, nil)}
+    changed = Store.query(db, sql, [host, agent, fence])
+    over = if kind in ["turn", "gone"], do: run_over(db, host, agent, "passed"), else: []
+    agents = if changed ++ over == [], do: [], else: [agent]
+    {:ok, [], cues(host, agents), reads(db, host, agent, nil)}
   end
 
   defp reads(db, host, agent, message) do
@@ -497,10 +559,18 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   is that in which they came, so a reader that keeps the last id it read misses none.
   """
   @spec turns(Store.db(), String.t(), String.t(), integer, pos_integer) :: [map]
-  def turns(db, host, agent, id, limit) do
-    where = "#{@here} AND id > ?3 ORDER BY id LIMIT ?4"
+  def turns(db, host, agent, id, limit),
+    do: turns(db, "#{@here} AND id > ?3 ORDER BY id LIMIT ?4", [host, agent, id, limit])
 
-    for t <- Store.select(db, "host_turns", @turn, where, [host, agent, id, limit]) do
+  @doc """
+  The oldest `limit` turns of every agent on every host that came after the row `id`, as `turns/5`
+  has them. One writer at a time gives each row its id, so none comes later with a lower one.
+  """
+  @spec turns_after(Store.db(), integer, pos_integer) :: [map]
+  def turns_after(db, id, limit), do: turns(db, "id > ?1 ORDER BY id LIMIT ?2", [id, limit])
+
+  defp turns(db, where, args) do
+    for t <- Store.select(db, "host_turns", @turn, where, args) do
       flags = Map.new([:mine, :cut, :is_error], &{&1, t[&1] == 1})
       t |> Map.merge(flags) |> Map.put(:messages, JSON.decode!(t.messages))
     end

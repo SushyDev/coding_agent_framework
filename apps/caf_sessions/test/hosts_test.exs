@@ -50,11 +50,15 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     do: told(db, "agent", %{"status" => status, "run" => run}, more)
 
   defp turn(db, n, more \\ []) do
-    body = %{"turn" => n, "id" => "t#{n}", "messages" => ["m1"], "report" => "r#{n}"}
+    {messages, more} = Keyword.pop(more, :body, ["m1"])
+    body = %{"turn" => n, "id" => "t#{n}", "messages" => messages, "report" => "r#{n}"}
     told(db, "turn", Map.merge(body, %{"is_error" => false, "offset" => 7}), more)
   end
 
-  defp gone(db, more \\ []), do: told(db, "gone", %{"exited" => ["m9"]}, more)
+  defp gone(db, more \\ []) do
+    {exited, more} = Keyword.pop(more, :body, ["m9"])
+    told(db, "gone", %{"exited" => exited}, more)
+  end
 
   defp agent(db), do: Hosts.agent(db, "mac", "a")
   defp word(db, message), do: for(w <- Hosts.words(db, message), do: {w.host, w.word})
@@ -234,6 +238,118 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       went_in = {:refused, {:went_in, "r2", "mac"}}
       assert catch_throw(Hosts.orders(db, "mac", [asked])) == went_in
       assert word(db, "m3") == []
+    end
+  end
+
+  # `HostReply.tla`.
+  describe "a turn that names a message" do
+    test "says that it went in, and what its text carried, when no word does", %{db: db} do
+      ordered(db, order("start", 1))
+      order = order("message", 2)
+      Hosts.orders(db, "mac", [Map.merge(order, %{hand: 1, rides: [{"r1", 1}]})])
+      settled(db, order, "unknown")
+      settled(db, ordered(db, order("message", 3)), "done")
+      turn(db, 1, body: ["m2", "m3", "never sent"])
+
+      assert for(m <- ["m2", "r1", "m3", "never sent"], do: word(db, m)) ==
+               [[{"mac", "late"}], [{"mac", "late"}], [{"mac", "done"}], []]
+    end
+
+    test "is read with those of every host, in the order they came", %{db: db} do
+      for host <- ["mac", "pc"], do: Hosts.orders(db, host, [order("start", 1)])
+      turn(db, 1)
+      body = %{"turn" => 1, "id" => "t1", "messages" => [], "is_error" => false, "offset" => 7}
+      fact = %{n: 1, agent: "a", kind: "turn", fence: 1, body: body, order: nil}
+      {:ok, [], _} = Hosts.apply_fact(db, "ws", "pc", fact)
+      turn(db, 2)
+
+      assert [%{host: "mac", messages: ["m1"]} = first, %{host: "pc"}] =
+               Hosts.turns_after(db, 0, 2)
+
+      assert for(t <- Hosts.turns_after(db, first.id, 9), do: {t.host, t.turn}) ==
+               [{"pc", 1}, {"mac", 2}]
+    end
+  end
+
+  describe "no answer is waited for any more" do
+    # m1 went in with the start, m2 with r1 in its text, and m3 did not go in.
+    setup %{db: db} do
+      settled(db, ordered(db, order("start", 1)), "done")
+      state(db, "running", "s:1:1")
+      order = order("message", 2)
+      Hosts.orders(db, "mac", [Map.merge(order, %{hand: 1, rides: [{"r1", 1}]})])
+      settled(db, order, "done")
+      settled(db, ordered(db, order("message", 3)), "unknown")
+      :ok
+    end
+
+    defp over(db),
+      do: for(m <- ~w(m1 m2 r1 m3), do: Enum.find_value(Hosts.words(db, m), & &1.run_over))
+
+    test "once their run is gone, and certainly so for those it left in a turn", %{db: db} do
+      assert over(db) == [nil, nil, nil, nil]
+      gone(db, body: ["m2"])
+      assert over(db) == ["gone", "exited", "exited", nil]
+
+      # The next run's message is not of the one that is gone, and the first reason stays.
+      settled(db, ordered(db, order("start", 4)), "done")
+      state(db, "running", "s:2:4")
+      Hosts.fence(db, "mac", "a", 2)
+      assert over(db) == ["gone", "exited", "exited", nil]
+      assert [%{run_over: "given_up"}] = Hosts.words(db, "m4")
+    end
+
+    test "once their run was given up, though its host tells of its end later", %{db: db} do
+      Hosts.fence(db, "mac", "a", 2)
+      assert over(db) == ["given_up", "given_up", "given_up", nil]
+      gone(db, body: ["m2"])
+      assert over(db) == ["given_up", "given_up", "given_up", nil]
+    end
+
+    test "once their host lost its store", %{db: db} do
+      Hosts.lost(db, "mac", [])
+      assert over(db) == ["store_lost", "store_lost", "store_lost", nil]
+    end
+
+    for kind <- ["turn", "gone"] do
+      test "once a person passed over a #{kind}, of an older fence too", %{db: db} do
+        fact = %{n: 9, agent: "a", kind: unquote(kind), fence: 0, body: %{}, order: nil}
+        cue = %{topic: "host_agents:mac", ids: ["a"]}
+        assert {:ok, [], [^cue], _} = Hosts.passed(db, "mac", fact)
+        assert over(db) == ["passed", "passed", "passed", nil]
+        assert {:ok, [], [], _} = Hosts.passed(db, "mac", fact)
+      end
+    end
+
+    test "but a passed state or news says nothing of a turn", %{db: db} do
+      for kind <- ["agent", "news"] do
+        fact = %{n: 9, agent: "a", kind: kind, fence: 1, body: %{}, order: nil}
+        assert {:ok, [], [_], _} = Hosts.passed(db, "mac", fact)
+      end
+
+      assert over(db) == [nil, nil, nil, nil]
+    end
+
+    test "when one is told late of a run that is over already", %{db: db} do
+      gone(db)
+      told(db, "late", %{"message" => "m3"})
+      assert over(db) == ["gone", "gone", "gone", "gone"]
+    end
+
+    test "when one is told late, or done, of a run that was given up", %{db: db} do
+      open = ordered(db, order("message", 4))
+      Hosts.fence(db, "mac", "a", 2)
+      told(db, "late", %{"message" => "m3"})
+      settled(db, open, "done")
+      assert List.last(over(db)) == "given_up"
+      assert [%{run_over: "given_up"}] = Hosts.words(db, "m4")
+    end
+
+    test "when one is told late, passed over or not, of a run that is not in sight", %{db: db} do
+      Hosts.lost(db, "mac", [])
+      fact = %{n: 9, agent: "a", kind: "late", fence: 1, body: %{"message" => "m3"}, order: nil}
+      assert {:ok, [], [_], _} = Hosts.passed(db, "mac", fact)
+      assert List.last(over(db)) == "lost"
     end
   end
 

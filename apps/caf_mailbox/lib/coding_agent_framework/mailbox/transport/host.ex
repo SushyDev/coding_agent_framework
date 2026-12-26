@@ -57,6 +57,50 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
   defp refused?(own), do: match?(%{word: "refused"}, own)
 
   @doc """
+  The answer in a `turn` of `Sessions.Hosts.turns_after/3`, as a result of `Stream.Fold` has it
+  (F-931, `model/tla/HostReply.tla`). One of a run that was given up says so in its first line, and
+  one that its node cut says how long the whole is and where.
+
+      iex> turn = %{agent: "app-fix", host: "box", report: "Green.", cut: false, size: nil,
+      ...>   subtype: "success", is_error: false}
+      iex> alias CodingAgentFramework.Mailbox.Transport.Host
+      iex> Host.reply(turn, false)
+      %{text: "Green.", subtype: "success", is_error: false}
+      iex> Host.reply(%{turn | cut: true, size: 200_000}, true).text
+      "[From a run of app-fix that was given up on host box.]\\n\\nGreen.\\n\\n" <>
+        "[Cut here. The whole report has 200000 bytes, and is on host box.]"
+  """
+  @spec reply(map, boolean) :: %{text: String.t(), subtype: String.t() | nil, is_error: boolean}
+  def reply(turn, given_up?) do
+    first = "[From a run of #{turn.agent} that was given up on host #{turn.host}.]"
+    last = "[Cut here. The whole report has #{turn.size} bytes, and is on host #{turn.host}.]"
+    parts = [given_up? && first, turn.report || turn[:error] || "", turn.cut && last]
+    text = parts |> Enum.filter(& &1) |> Enum.join("\n\n")
+    %{text: text, subtype: turn.subtype, is_error: turn.is_error}
+  end
+
+  @doc """
+  What the sender of `row` is told when no answer came and one may still come, by the `run_over` of
+  its message.
+
+      iex> row = %{id: 7, to_agent: "app-fix", host: "box"}
+      iex> CodingAgentFramework.Mailbox.Transport.Host.no_reply(row, "given_up")
+      "no reply came to message 7: app-fix read it, and was given up on host box before it " <>
+        "answered. A reply that still comes is given to you."
+  """
+  @spec no_reply(map, String.t()) :: String.t()
+  def no_reply(row, why) do
+    "no reply came to message #{row.id}: #{row.to_agent} read it, and #{over(why, row.host)}. " <>
+      "A reply that still comes is given to you."
+  end
+
+  defp over("given_up", host), do: "was given up on host #{host} before it answered"
+  defp over("gone", host), do: "its run on host #{host} is over with no answer told"
+  defp over("store_lost", host), do: "host #{host} lost what it knew of that run"
+  defp over("passed", host), do: "a person passed over what host #{host} told of that run"
+  defp over(_why, host), do: "what became of its run on host #{host} is not known"
+
+  @doc """
   The `sent_at` of a row on its way to a host: a time that never comes, and none that is shown. A
   build from before this transport settles a `via` it does not know as a stream's row, and makes it
   due again unless its `sent_at` is still ahead. So after a step back such a build leaves the row

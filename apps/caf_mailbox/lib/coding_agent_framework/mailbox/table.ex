@@ -45,7 +45,12 @@ defmodule CodingAgentFramework.Mailbox.Table do
   A row to an agent on another host (F-929, `Transport.Host`) is `sending` with `via` `host`, and so
   is each row that goes in its text, `at` that row's id. It keeps the mark it had last: `host`, the
   agent's `fence` there and the `run` of the agent then, and `hand`, the number of the mark, 0 with
-  none. Its `sent_at` is no time: `Transport.Host.held/0` says what it is for.
+  none. Its `sent_at` is no time: `Transport.Host.held/0` says what it is for. Once delivered, it
+  has `owed` 1 while its sender waits for an answer (F-931).
+
+  `messages_cursor` has, by name, the last id that `Mailbox` read of a table another part writes:
+  `host_turns`, the turns told by other hosts. A turn it passed was looked at, not told to anyone:
+  one that answers no message here is left for its own reader.
 
   `messages_version` holds the table's version in one row; a file an earlier build made has
   none. `open/1` brings the file to this build's version before it reads or writes a row
@@ -68,7 +73,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
               delivered_at woke_at ref quiet answered_by mode wake head replaced_by host fence run
-              hand)a
+              hand owed)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -76,6 +81,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     text TEXT NOT NULL, uuid TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT,
     attempt TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS messages_version (version INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS messages_cursor (name TEXT PRIMARY KEY, id INTEGER NOT NULL);
   """
 
   # Decisions: F-547. The file's `PRAGMA user_version` is not used: every part's table shares
@@ -89,7 +95,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-458, F-468, F-488, F-642, F-929), so each is added if missing.
+  # F-458, F-468, F-488, F-642, F-929, F-931), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -113,7 +119,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "host TEXT",
     "fence INTEGER",
     "run TEXT",
-    "hand INTEGER NOT NULL DEFAULT 0"
+    "hand INTEGER NOT NULL DEFAULT 0",
+    "owed INTEGER"
   ]
   # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
   # Without these, each such read scans every row the store keeps. F-900: nor does a read of the
@@ -124,6 +131,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   CREATE INDEX IF NOT EXISTS messages_open ON messages (status)
     WHERE status IN ('queued', 'sending', 'unknown');
   CREATE INDEX IF NOT EXISTS messages_ride ON messages (at) WHERE via = 'ride';
+  CREATE INDEX IF NOT EXISTS messages_host_ride ON messages (at) WHERE via = 'host';
+  CREATE INDEX IF NOT EXISTS messages_owed ON messages (owed) WHERE owed = 1;
   CREATE INDEX IF NOT EXISTS messages_undelivered ON messages (status)
     WHERE status = 'undelivered';
   CREATE INDEX IF NOT EXISTS messages_ask ON messages (kind) WHERE kind = 'ask';
@@ -304,6 +313,27 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
     select(db, where, [])
   end
+
+  @doc "The rows whose sender waits for an answer from another host (F-931), oldest first."
+  @spec owed_rows(db) :: [map]
+  def owed_rows(db), do: select(db, "owed = 1 ORDER BY id", [])
+
+  @doc "The rows that went to another host in the text of row `id` (F-929), oldest first."
+  @spec host_riders(db, integer) :: [map]
+  def host_riders(db, id), do: select(db, "via = 'host' AND at = ?1 ORDER BY id", [id])
+
+  @doc "The last id that was read of the table `name`, 0 before the first (F-931)."
+  @spec cursor(db, String.t()) :: non_neg_integer
+  def cursor(db, name) do
+    case Store.query(db, "SELECT id FROM messages_cursor WHERE name = ?1", [name]) do
+      [[id]] -> id
+      [] -> 0
+    end
+  end
+
+  @doc "Stores `id` as the last one that was read of the table `name`."
+  @spec cursor(db, String.t(), non_neg_integer) :: :ok
+  def cursor(db, name, id), do: Store.upsert(db, "messages_cursor", name: name, id: id)
 
   @doc """
   The rows not delivered, whatever holds them, oldest first: `queued`, `sending`, `unknown`,

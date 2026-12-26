@@ -177,7 +177,15 @@ defmodule CodingAgentFramework.Mailbox do
   another run only. While the run that refused it lives, the row and those after it wait, and the
   deliver bound counts. `unknown` is told to the sender, and the row is never sent again; a word
   that comes later still settles it, and is told too. Each row `sending` for `held_bound:` with no
-  word tells its sender once that it is on its way. A reply does not come back yet.
+  word tells its sender once that it is on its way.
+
+  Its answer is the report of the turn that names it (F-931, `HostReply.tla`), stored as any reply
+  is, for each message that went in that text. A pass reads the turns that its cursor has not passed,
+  in the order they came. It passes a turn that answers no message, as one of the agent's own, and
+  stores nothing: `Delegates` reads those for itself. When the message's run is over with no answer,
+  its sender is told. `exited` is certain, so that notice takes the reply's place. Any other end is
+  not, and a reply that comes later still reaches the sender. A run that was given up is such a one:
+  its reply says so, names no head, and so puts aside no other row (F-642).
 
   **Ended.** Once a delegate's session ended for good (its `end_session` went in and its
   process is gone, or its agent row says it ended), or its start was refused (`ended/3`), its
@@ -216,6 +224,10 @@ defmodule CodingAgentFramework.Mailbox do
   # The most a mark for a host carries in one text (F-929): a quarter of the link's longest line,
   # which `Mailbox` does not read. A row longer than that goes alone.
   @host_room 262_144
+  # The turns of other hosts that one pass takes (F-931), each a report of 128 KiB at most. A host that
+  # was away for a night has many, and a call waits for no more than these.
+  @turns 20
+  @host_turns "host_turns"
   # A pass's reads (F-835): each row's evidence and each addressee's look is its own task, at
   # most `@readers` at once. Each call in it has its own `@step`, and a look or a `now` row's
   # evidence makes at most two calls in sequence, so a read is killed only once it ran past
@@ -2635,12 +2647,80 @@ defmodule CodingAgentFramework.Mailbox do
     handing = handing(s)
     rows = Enum.reject(Table.host_rows(s.db), &MapSet.member?(handing, &1.id))
 
-    steps(s, rows, fn m, s ->
-      # The fence first: see `Transport.Host.settle/3`.
-      agent = Hosts.agent(s.hosts.db, m.host, m.to_agent)
-      host_settled(s, m, Transport.Host.settle(m, words(s, m), agent && agent.fence))
-    end)
+    settled =
+      steps(s, rows, fn m, s ->
+        # The fence first: see `Transport.Host.settle/3`.
+        agent = Hosts.agent(s.hosts.db, m.host, m.to_agent)
+        host_settled(s, m, Transport.Host.settle(m, words(s, m), agent && agent.fence))
+      end)
+
+    with {:ok, s} <- settled, do: host_answers(s)
   end
+
+  # `HostReply.tla`. First which runs are over, and only then the turns: a run's turns are told before
+  # its end, so one that is not there by then was not told. The other way round, a turn and the end
+  # that come between the two reads tell a sender that no reply came, and it is there (TurnsFirst).
+  defp host_answers(s) do
+    over =
+      for m <- Table.owed_rows(s.db),
+          why = Enum.find_value(words(s, m), & &1.run_over),
+          do: {m, why}
+
+    turns = Hosts.turns_after(s.hosts.db, Table.cursor(s.db, @host_turns), @turns)
+
+    with {:ok, s} <- steps(s, turns, &host_reply(&2, &1)) do
+      # More may be left, and one of them may answer a row in `over`: the next pass, at once.
+      if length(turns) == @turns,
+        do: {:ok, %{s | again: more(s.again, false)}},
+        else: steps(s, over, &host_no_reply(&2, &1))
+    end
+  end
+
+  # The replies of one turn and the cursor are one commit. A turn that answers nothing here moves the
+  # cursor too, or it would hold up every reply after it: one of the agent's own, one to a quiet row,
+  # to a brief (`Delegates`'), to a message that is not here, or to one with no sender.
+  defp host_reply(s, turn) do
+    agent = Hosts.agent(s.hosts.db, turn.host, turn.agent)
+    reply = Transport.Host.reply(turn, agent != nil and agent.fence > turn.fence)
+
+    ids =
+      Store.transaction(s.db, fn ->
+        ids =
+          for %{to_agent: to} = carrier when to == turn.agent <-
+                Table.by_uuids(s.db, Enum.filter(turn.messages, &is_binary/1)),
+              m <- [carrier | Table.host_riders(s.db, carrier.id)],
+              answers?(m),
+              to = sender(s, m) do
+            id = put(s, answer_row(m, to, {:result, reply}))
+            if m.owed, do: Table.update(s.db, m.id, owed: nil)
+            id
+          end
+
+        Table.cursor(s.db, @host_turns, turn.id)
+        ids
+      end)
+
+    for id <- ids, id != nil, do: announce(s, id)
+    s
+  end
+
+  # First the notice, then the row, as in `host_settled/3`. A turn of this pass may have answered it.
+  defp host_no_reply(s, {m, why}) do
+    if Table.get(s.db, m.id).owed do
+      case {why, sender(s, m)} do
+        {_why, nil} -> :ok
+        {"exited", to} -> reply_row(s, m, to, :exited)
+        {why, _to} -> host_told(s, m, "none", Transport.Host.no_reply(m, why))
+      end
+
+      write(s, m, owed: nil)
+    end
+
+    s
+  end
+
+  # Whether a turn's end is the answer to `m`: not to a quiet row, a brief, a reply or a notice.
+  defp answers?(m), do: m.kind in [nil, "msg"] and not quiet?(m)
 
   defp words(s, m), do: Hosts.words(s.hosts.db, m.uuid)
 
@@ -2660,7 +2740,10 @@ defmodule CodingAgentFramework.Mailbox do
       host_told(s, m, "in", read <> " If you sent it again, it was read twice.")
     end
 
-    settled(s, m, :delivered)
+    # The turn that answers it may have been read before.
+    owed? = answers?(m) and sender(s, m) != nil and Table.answer(s.db, m.uuid) == nil
+    owed = if owed?, do: 1
+    write(s, m, status: "delivered", attempt: nil, delivered_at: now(), owed: owed)
     s
   end
 
