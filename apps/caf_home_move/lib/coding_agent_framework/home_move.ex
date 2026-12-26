@@ -69,7 +69,8 @@ defmodule CodingAgentFramework.HomeMove do
        finding}` and passed (`{:passed, list}`); one at the same time or before counts as the
        move's and refuses the step. An opaque value always refuses. A verify that fails is
        refused, and not journaled; one that cannot read a file or the stamp is `{:unknown, …}`,
-       never a pass.
+       never a pass. A passed list is journaled (`written_after_start/1`), so every second call
+       shows it, one the remove refuses too.
     9. `remove`: only with `remove_old: true`, once the journal holds a passed verify, which it
        does not run again (F-910). It looks for the old places first: one made again refuses
        it as `{:remade_at_old, old}`. It deletes only what the journal records, at the renamed
@@ -814,15 +815,24 @@ defmodule CodingAgentFramework.HomeMove do
 
   # Agents run (F-911): what the app reads at its start the prove passed under the hold. A
   # finding in an entry changed after the seal's stamp is an agent's, listed and passed; one at
-  # the very same time counts as the move's, so the doubt blocks.
+  # the very same time counts as the move's, so the doubt blocks. A passed list is journaled
+  # before the mark, the empty one too, so a later call shows it, and a run again after a cut
+  # writes the list that counts last.
   defp step(move, "verify") do
     with {:ok, since} <- seal_time(move),
          {:ok, found} <- scanned(move),
          {:ok, later, blocking} <- after_seal(move, found, since) do
-      cond do
-        blocking != [] -> {:refused, {:verify_failed, grouped(blocking)}}
-        later == [] -> {:ok, :passed}
-        true -> {:ok, {:passed, Enum.map(later, &{:written_after_start, &1})}}
+      later = Enum.map(later, &{:written_after_start, &1})
+
+      if blocking != [] do
+        {:refused, {:verify_failed, grouped(blocking)}}
+      else
+        # A term, not JSON: a path may be any bytes.
+        items = Base.encode64(:erlang.term_to_binary(later))
+
+        Journal.record(journal(move), %{step: "verify", kind: "written_after_start", items: items})
+
+        {:ok, if(later == [], do: :passed, else: {:passed, later})}
       end
     end
   end
@@ -1184,6 +1194,34 @@ defmodule CodingAgentFramework.HomeMove do
     else
       _ -> {:unknown, {:find_output, entry}}
     end
+  end
+
+  @doc """
+  The findings the last passed verify listed as written after the start (F-911), from the
+  journal: `{:ok, [{:written_after_start, finding}]}`, `[]` before a verify passed. The task
+  prints them on every second call, a refused one too, as the verify itself is not run again.
+  An unreadable journal is `{:unknown, reason}`.
+  """
+  @spec written_after_start(t) :: {:ok, list} | {:unknown, term}
+  def written_after_start(%__MODULE__{} = move) do
+    case Journal.read(journal(move)) do
+      {:ok, nil} ->
+        {:ok, []}
+
+      {:ok, %{entries: entries}} ->
+        lists = for %{"kind" => "written_after_start", "items" => i} <- entries, do: i
+        {:ok, if(lists == [], do: [], else: decoded(List.last(lists)))}
+
+      {:refused, reason} ->
+        {:unknown, reason}
+    end
+  end
+
+  # `[:safe]` makes no atom, and a VM loads a module only at its first call: the modules whose
+  # findings the list holds are loaded first, so their atoms exist.
+  defp decoded(items) do
+    Enum.each([Files, Encoded], &Code.ensure_loaded!/1)
+    :erlang.binary_to_term(Base.decode64!(items), [:safe])
   end
 
   @doc """

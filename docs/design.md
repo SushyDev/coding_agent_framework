@@ -3957,7 +3957,8 @@ cannot read, and every entry the user's and the group's. Its walk passes over an
 while it runs. Each finding is dated by its file's ctime, to the nanosecond, against the stamp's:
 a file changed after the stamp was written after the start, by an agent, and is listed, "holds an
 old path, and was written after the start", with no cause claimed, and passes; a file of the
-same time or earlier counts as the move's and refuses the verify. A file the chown left alone,
+same time or earlier counts as the move's and refuses the verify. The list stays in the journal,
+and every second call prints it again, a refused one too. A file the chown left alone,
 as a name outside the trees links to it, refuses the verify by name until the operator gives it
 to the user by hand. A verify that cannot read a file or the stamp is unknown, never a pass.
 Only with `--remove-old` does it remove the old places: it trusts the passed verify its journal

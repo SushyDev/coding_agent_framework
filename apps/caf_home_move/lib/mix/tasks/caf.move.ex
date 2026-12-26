@@ -178,7 +178,17 @@ defmodule Mix.Tasks.Caf.Move do
       progress: &progress/1
     ]
 
-    case HomeMove.run(move, run_opts) do
+    result = HomeMove.run(move, run_opts)
+
+    # The list stays in the journal: a later call, a refused one too, prints it again.
+    if opts[:after] do
+      case HomeMove.written_after_start(move) do
+        {:ok, later} -> Enum.each(later, &Mix.shell().info(line(&1)))
+        other -> Mix.shell().info("written after the start: #{inspect(other)}")
+      end
+    end
+
+    case result do
       {:ok, steps} ->
         Enum.each(steps, fn {step, what} -> Mix.shell().info("#{step}: #{inspect(what)}") end)
 
@@ -189,8 +199,6 @@ defmodule Mix.Tasks.Caf.Move do
         for {"rewrite", %{kept: kept, foreign: foreign}} <- steps,
             item <- Enum.map(kept, &{:kept, &1}) ++ foreign,
             do: Mix.shell().info(line(item))
-
-        for {"verify", {:passed, later}} <- steps, item <- later, do: Mix.shell().info(line(item))
 
       other ->
         Enum.each(not_drained(other), &Mix.shell().info(&1))

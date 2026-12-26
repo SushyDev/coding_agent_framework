@@ -413,7 +413,10 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
     moved = Path.join(c.new, "tools/other.db")
     {"rewrite", %{foreign: [{:foreign, ^moved, "t", "v", 1}]}} = List.keyfind(steps, "rewrite", 0)
     {:ok, %{entries: entries}} = Journal.read(Journal.path(c.new))
-    assert %{"kind" => "foreign", "path" => ^moved, "table" => "t", "n" => 1} = List.last(entries)
+
+    assert %{"kind" => "foreign", "path" => ^moved, "table" => "t", "n" => 1} =
+             List.last(for %{"kind" => "foreign"} = e <- entries, do: e)
+
     assert Mix.Tasks.Caf.Move.line({:foreign, moved, "t", "v", 1}) =~ "not the framework's"
   end
 

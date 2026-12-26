@@ -413,6 +413,35 @@ defmodule CodingAgentFramework.HomeMoveTest do
              "#{later} holds an old path, and was written after the start"
   end
 
+  test "F-911: the list of a passed verify stays readable when the remove refuses", c do
+    {:ok, _} = HomeMove.run(c.move)
+    assert HomeMove.written_after_start(c.move) == {:ok, []}
+
+    # A list a call cut before its mark wrote: the verify run again writes the list that counts.
+    cut = [{:written_after_start, {:text, Path.join(c.new, "gone.txt"), 1}}]
+    items = Base.encode64(:erlang.term_to_binary(cut))
+
+    Journal.record(Journal.path(c.new), %{
+      step: "verify",
+      kind: "written_after_start",
+      items: items
+    })
+
+    assert HomeMove.written_after_start(c.move) == {:ok, cut}
+
+    later = Path.join(c.new, "projects/repo/agent.txt")
+    File.write!(later, "cd #{c.w1}\n")
+    File.write!(Path.join(HomeMove.sealed(c.old), "left.txt"), "")
+    listed = [{:written_after_start, {:text, later, 1}}]
+
+    assert {:refused, {"remove", _}} = HomeMove.run(c.move, after: true, remove_old: true)
+    assert HomeMove.written_after_start(c.move) == {:ok, listed}
+
+    # The next call trusts the journaled verify and still reads the same list.
+    assert {:refused, {"remove", _}} = HomeMove.run(c.move, after: true, remove_old: true)
+    assert HomeMove.written_after_start(c.move) == {:ok, listed}
+  end
+
   test "F-911: the second call with no seal stamp is unknown, never a pass", c do
     {:ok, _} = HomeMove.run(c.move)
     File.rm!(HomeMove.seal_stamp(c.move))
@@ -1505,7 +1534,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert File.read!(Path.join(new_build, "dev/lib/app/ebin/app.beam")) == content
 
     {:ok, %{entries: entries}} = Journal.read(Journal.path(c.new))
-    assert %{"kind" => "binary", "path" => ^new_build, "n" => 1} = List.last(entries)
+
+    assert %{"kind" => "binary", "path" => ^new_build, "n" => 1} =
+             List.last(for %{"kind" => "binary"} = e <- entries, do: e)
 
     assert Mix.Tasks.Caf.Move.line({:binary, new_build, 1}) =~ "mix compile --force"
   end
