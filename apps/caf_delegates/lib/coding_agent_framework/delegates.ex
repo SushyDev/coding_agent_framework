@@ -4239,7 +4239,7 @@ defmodule CodingAgentFramework.Delegates do
         else: {brief, s}
 
     with {:ok, brief} <- brief, {:ok, turn} <- turn do
-      reply = with {:ok, %{reply: text}} when is_binary(text) <- turn, do: text, else: (_ -> nil)
+      reply = with {:ok, %{} = turn} <- turn, do: chain_reply(turn), else: (_ -> nil)
       open = with {:ok, %{open: [_ | _] = open}} <- turn, do: open, else: (_ -> [])
       drops = progress_keys(s, turn)
       report = &finish(&1, row, "finished", {:reply, reply, %{}}, "turn_end", drops)
@@ -4265,6 +4265,19 @@ defmodule CodingAgentFramework.Delegates do
     else
       _unread -> s
     end
+  end
+
+  # The report's text. A turn another's message began may have closed the chain (F-943), and its
+  # reply may speak to that sender alone, so the chain's own last reply stands before it.
+  defp chain_reply(%{outside: nil, reply: reply}), do: reply
+
+  defp chain_reply(%{outside: outside, reply: reply}) do
+    own =
+      if reply, do: "Its last reply to its brief:\n\n" <> reply, else: "No reply to its brief."
+
+    own <>
+      "\n\nIts work then ended in a turn that another message began. That turn's reply:\n\n" <>
+      outside
   end
 
   # What an interactive delegate whose process is gone left.
@@ -5931,12 +5944,10 @@ defmodule CodingAgentFramework.Delegates do
 
   # The turn is over in the transcript itself, not by the session file alone (which may still
   # read idle from before the prompt): a later turn closed it, with no reply. An unreadable
-  # screen's turn needs only no reply. A chain whose work ended in a turn outside it holds
-  # progress only, and no turn of it will end to give a report (F-622). A turn whose line the
+  # screen's turn needs only no reply. A turn whose line the
   # transcript lacks, or a transcript not read, is `{:unread, reason}`.
   defp no_reply(s, row, agent, uuid, closed) do
     case turn_of(s, row, agent, uuid) do
-      {{:ok, {:ok, %{ended_outside: true}}}, _s} -> true
       {{:ok, {:ok, %{reply: nil, closed: true}}}, _s} -> true
       {{:ok, {:ok, %{reply: nil}}}, _s} -> not closed
       {{:ok, {:ok, %{}}}, _s} -> false

@@ -735,6 +735,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 
     assert text =~ "its process is gone while background work it started was still open"
+    assert text =~ "The suite is still running; I'll continue when it ends."
   end
 
   # F-641, `Delegate.tla`'s StopTakes and EndTakesReport. The brief's turn ended with its reply
@@ -777,41 +778,73 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "finished", report: "taken", resumes: 0} = Table.get(ctx.dtable, id)
   end
 
-  # F-943, today's code. The brief's turn leaves work open, a person writes, and the work ends
-  # inside the person's turn.
+  # F-943, `Delegate.tla`'s AbsorbedReports. The brief's turn leaves work open, a person writes,
+  # and the work ends inside the person's turn. That turn's end closes the chain: the report has
+  # the chain's last reply and that turn's, and a later chat is no part of it.
   for kind <- [:command, :subagent] do
-    test "F-943 today: a #{kind} that ends in a person's turn leaves the report to the bound",
-         ctx do
+    test "a #{kind} that ends in a person's turn brings the report at that turn's end", ctx do
       {id, name, u, path} = open_turn(ctx, unquote(kind))
       open_seen(ctx, id)
+
+      # A person's turn that ends with the work still open closes nothing.
+      lines(path, [user("How far?"), reply("m2", "Half way."), turn_end()])
+      for _ <- 1..3, do: cue_read(ctx)
+      :sys.get_state(ctx.delegates)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
       queued = %{"type" => "queued_command", "prompt" => task_done("b-1", "tu-1")}
 
       lines(path, [
         user("Is it green?"),
         %{"type" => "attachment", "attachment" => queued},
-        reply("m2", "Green: all 12 tests pass."),
+        reply("m3", "Green: all 12 tests pass."),
+        turn_end(),
+        user("Thanks."),
+        reply("m4", "You are welcome."),
         turn_end()
       ])
 
-      assert {:ok, %{ended_outside: true}} =
-               Fold.reply_to(File.read!(path), "[delivery #{u}]")
-
-      for _ <- 1..3, do: cue_read(ctx)
-      :sys.get_state(ctx.delegates)
-      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
-      Agent.update(ctx.clock, &(&1 + 14_399_000))
-      for _ <- 1..3, do: cue_read(ctx)
-      :sys.get_state(ctx.delegates)
-      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
-      Agent.update(ctx.clock, &(&1 + 1_000))
-
-      assert {:ok, %{taken_by: "open_work", text: text}} =
+      assert {:ok, %{taken_by: "turn_end", text: text}} =
                cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 
-      assert text =~ "Delegate #{name} has no report: its turn ended with background work still"
-      assert text =~ "which is not a report:\n\nThe suite is still running"
-      refute text =~ "Green"
+      assert text ==
+               "Its last reply to its brief:\n\n" <>
+                 "The suite is still running; I'll continue when it ends.\n\n" <>
+                 "Its work then ended in a turn that another message began. That turn's reply:" <>
+                 "\n\nGreen: all 12 tests pass."
+
+      assert {:ok, %{kind: "reply", from: ^name, to: "main"}} =
+               Mailbox.answer_to(ctx.mailbox, u)
+
+      assert turn_notices(ctx) == []
     end
+  end
+
+  # F-943: a row an earlier build settled at the bound, its transcript as above. It stays as it
+  # is: no second report, and the turn that would now close its chain is told nowhere.
+  test "a row settled before the closing turn counted gets no second report", ctx do
+    {id, _name, u, path} = open_turn(ctx)
+    open_seen(ctx, id)
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+
+    assert {:ok, %{taken_by: "open_work", text: text} = row} =
+             cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
+
+    {:ok, %{id: report}} = Mailbox.answer_to(ctx.mailbox, u)
+    queued = %{"type" => "queued_command", "prompt" => task_done("b-1", "tu-1")}
+
+    lines(path, [
+      user("Is it green?"),
+      %{"type" => "attachment", "attachment" => queued},
+      reply("m2", "Green: all 12 tests pass."),
+      turn_end()
+    ])
+
+    for _ <- 1..3, do: cue_read(ctx)
+    :sys.get_state(ctx.delegates)
+    assert %{text: ^text, taken_by: "open_work"} = Table.get(ctx.dtable, row.id)
+    assert {:ok, %{id: ^report}} = Mailbox.answer_to(ctx.mailbox, u)
+    assert turn_notices(ctx) == []
   end
 
   # F-943, today's code: a run of its that is open does not hold the report.
@@ -821,12 +854,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "finished", report: "taken", text: "Done."} = Table.get(ctx.dtable, w.id)
   end
 
-  # F-622, `Delegate.tla`'s `absorbed` and EndHasWayOut. The brief's turn ended with its work
-  # open, then the work ended while a turn outside the chain ran (a typed message's or a
-  # person's prompt, which start no chain turn). Its notice joined that turn, so no turn of the
-  # chain will end to give a report: the chain holds progress only. The parent's stop was
-  # refused `{:report, "none"}` until the bound; now it ends the delegate unreported.
-  test "a parent's stop ends a delegate whose work ended in a message's turn", ctx do
+  # F-622, F-943: the brief's turn ended with its work open, then the work ended while a turn
+  # outside the chain ran (a typed message's or a person's prompt). That turn's end closed the
+  # chain, so the parent's stop takes the report from it (`Delegate.tla`'s StopTakes), and
+  # never ends the delegate unreported.
+  test "a parent's stop takes the report of a chain a message's turn closed", ctx do
     {id, name, u, path} = open_turn(ctx)
 
     {:ok, _} =
@@ -853,23 +885,16 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       turn_end()
     ])
 
-    # The fold reads the work's end in the message's turn, outside the chain.
-    assert {:ok, %{reply: "The suite is still running; I'll continue when it ends."} = turn} =
-             Fold.reply_to(File.read!(path), "[delivery #{u}]")
-
-    assert %{open: ["mix test"], closed: true, ended_outside: true} = turn
-
-    cue_read(ctx)
-    :sys.get_state(ctx.delegates)
-    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    # No cue is sent, so the stop comes before any walk reads that turn.
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    assert {:ok, {:stopped, :unreported}} =
+    assert {:ok, {:stopped, :report_taken}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
 
-    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
-    assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, u)
-    assert_already_stopped(ctx, id, name)
+    assert %{status: "finished", report: "taken", text: text} = Table.get(ctx.dtable, id)
+    assert text =~ "The suite is still running"
+    assert text =~ "Green: all 12 tests pass."
+    assert {:ok, %{kind: "reply", from: ^name}} = Mailbox.answer_to(ctx.mailbox, u)
   end
 
   # F-688, `StopClaim.tla`'s UnreportedChecks and UnreportedStops. The brief's turn ended with
@@ -1066,7 +1091,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, _} = await(fn -> delivered(ctx, u) end)
     lines(path, [user("Is it green?"), reply("m2", "Green: all 12 tests pass."), turn_end()])
     assert {:ok, turn} = Fold.reply_to(File.read!(path), "[delivery #{u}]")
-    assert %{open: ["mix test"], closed: true, ended_outside: false} = turn
+    assert %{open: ["mix test"], closed: true, outside: nil} = turn
     cue_read(ctx)
     :sys.get_state(ctx.delegates)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)

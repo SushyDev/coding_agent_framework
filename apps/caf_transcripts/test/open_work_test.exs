@@ -282,13 +282,13 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
           turn_end() <>
           notice("b1", "tu-1") <> said("m3", "All pass.", "r-3") <> turn_end()
 
-      assert {:ok, %{reply: "All pass.", at: 2, open: [], ended_outside: false}} =
+      assert {:ok, %{reply: "All pass.", at: 2, open: [], outside: nil}} =
                Fold.reply_to(bytes, "[delivery b-1]")
     end
 
     # F-622: the command ended while a person's turn ran, so its notification joined that turn.
-    # No turn of the chain wakes for it: the chain's work ended outside it, with no report.
-    test "work whose end a turn outside the chain read leaves the chain with no report" do
+    # No turn of the chain wakes for it, so that turn's end closes the chain (F-943).
+    test "a turn outside the chain that its work ended in closes it, with both replies" do
       person = line(%{"type" => "user", "message" => %{"content" => "How is it going?"}})
 
       bytes =
@@ -297,20 +297,39 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
           queued_notice("b1", "tu-1", "completed") <> said("m2", "All pass.", "r-p") <> turn_end()
 
       assert {:ok, turn} = Fold.reply_to(bytes, "[delivery b-1]")
-      assert %{reply: "Still running.", at: nil, open: ["mix test"], closed: true} = turn
-      assert %{ended_outside: true, progress: [%{uuid: "r-1"}]} = turn
+      assert %{reply: "Still running.", outside: "All pass.", at: 1, open: []} = turn
+      assert %{ended: true, closed: false, progress: [%{uuid: "r-1"}]} = turn
 
-      # Its end not read yet, a turn of the chain will still wake for it.
-      assert {:ok, %{ended_outside: false}} =
+      # A later chat changes nothing: the first turn that closed the chain is the report's.
+      later = bytes <> person <> said("m3", "You are welcome.", "r-l") <> turn_end()
+      assert {:ok, now} = Fold.reply_to(later, "[delivery b-1]")
+      assert now == %{turn | closed: true}
+
+      # While that turn runs, nothing is open and the chain is not closed.
+      runs = waited() <> person <> queued_notice("b1", "tu-1", "completed")
+
+      assert {:ok, %{reply: "Still running.", outside: nil, open: [], ended: false, at: nil}} =
+               Fold.reply_to(runs, "[delivery b-1]")
+
+      # A turn that ends with the work still open closes nothing: a turn of the chain will wake.
+      assert {:ok, %{outside: nil, open: ["mix test"], at: nil}} =
                Fold.reply_to(
                  waited() <> person <> said("m2", "Soon.", "r-p") <> turn_end(),
                  "[delivery b-1]"
                )
     end
 
+    test "a turn of the chain that closes it with no text has the chain's last reply" do
+      bytes = waited() <> notice("b1", "tu-1") <> turn_end()
+
+      assert {:ok, %{reply: "Still running.", outside: nil, ended: true, open: [], at: 1}} =
+               Fold.reply_to(bytes, "[delivery b-1]")
+    end
+
     # F-627 (F-622's new-2): the waiter's text begins a turn with a `<task-notification>`, as a
     # command's end does, but its mark makes the turn that row's, and its reply answers the row.
-    test "a row's turn the waiter began is not the chain's, so its reply is never the report" do
+    # Its work ended in that turn, which closes the chain, its reply apart from the chain's.
+    test "a row's turn the waiter began is not the chain's, so its reply stands apart" do
       waiter =
         "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n" <>
           "<system-reminder>\nIs it green?\n\n[delivery m-1]\n</system-reminder>"
@@ -322,7 +341,7 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
           row <>
           queued_notice("b1", "tu-1", "completed") <> said("m2", "Green.", "r-m") <> turn_end()
 
-      assert {:ok, %{reply: "Still running.", at: nil, ended_outside: true}} =
+      assert {:ok, %{reply: "Still running.", at: 1, outside: "Green."}} =
                Fold.reply_to(bytes, "[delivery b-1]")
     end
 
@@ -334,7 +353,7 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
         waited() <> notice("b1", "tu-1") <> into <> said("m2", "Green.", "r-m") <> turn_end()
 
       assert {:ok, turn} = Fold.reply_to(bytes, "[delivery b-1]")
-      assert %{reply: "Green.", ended: true, open: [], at: 1, ended_outside: false} = turn
+      assert %{reply: "Green.", ended: true, open: [], at: 1, outside: nil} = turn
     end
   end
 end

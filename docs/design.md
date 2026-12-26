@@ -5327,15 +5327,14 @@ rules above and below, and a stop that writes `unreported` answers `{:ok, {:stop
 does not read idle, is refused as before. A report the stop read but `Mailbox` did not store
 stays `held`, is handed again at the next cue, and refuses the stop until then.
 
-**A chain whose work ended outside it** (F-622, `Delegate.tla`'s `absorbed` and
-`EndHasWayOut`). A brief's turn may end with background work open and a progress reply. When
-that work ends while a turn outside the chain runs (a typed row's, or a person's), Claude Code
-queues its notification into that turn, so no turn of the chain wakes for it. The chain then
-holds progress only, and no turn of it will end to give a report
-(`Transcripts.Fold.reply_to/2`'s `ended_outside`). Only `open_bound:` would settle it, and each
-turn of the chain starts that bound again. So a parent's
-stop treats such a chain as one with no reply: while the delegate is idle, its stop ends it,
-`finished` with report `unreported`, as above. A chain whose work is still open, or whose work
+**A chain whose work ended outside it** (F-622, F-943, `Delegate.tla`'s `absorbed`,
+`AbsorbedReports` and `StopTakes`). A brief's turn may end with background work open and a
+progress reply. When that work ends while a turn outside the chain runs (a typed row's, or a
+person's), Claude Code queues its notification into that turn, so no turn of the chain wakes for
+it. That turn's end closes the chain, and the report holds both texts, each named: the chain's
+last reply, then that turn's (`Transcripts.Fold.reply_to/2`'s `outside`), which may speak only to
+the one who wrote. A parent's stop takes that report as it takes any other not yet read.
+A chain whose work is still open, or whose work
 ended with no line of it read yet (its own turn is about to wake), is refused as before. A stop
 that cannot read the turn answers `{:unknown, {:turn_unread, reason}}`, never a refusal that
 lasts: `:no_line` when the transcript holds no line with the brief's mark, or the read's own
@@ -6077,9 +6076,10 @@ carries goes as a pointer to its file (F-155, "The launch").
   agent's answer: Claude Code wakes it with that work's `<task-notification>`, and it goes on in
   a new turn (F-543). The report is the reply of the first turn of its chain that ended with no
   such work open; the chain is the brief's turn, then each turn a task's notification began. A
-  person's or a message's turn is not in the chain, and the chain goes on after it. A turn the
+  person's or a message's turn is not in the chain, and the chain goes on after it, unless the
+  chain's work ended in that turn: its end then closes the chain (F-943, `AbsorbedReports`). A turn the
   waiter's text begins is that row's, though that text begins with a `<task-notification>` too:
-  its first line holds the row's delivery mark, and its reply answers the row, never the report
+  its first line holds the row's delivery mark, and its reply answers the row, not the brief
   (F-627, `Delegate.tla`'s `MessageReplyNotReport`). A row queued into a turn of the chain, the
   brief's or one its own work began, leaves that turn in the chain, so a delegate that takes a
   message in the turn that ends its work still reports (`OwnTurnReports`). A compaction ends no

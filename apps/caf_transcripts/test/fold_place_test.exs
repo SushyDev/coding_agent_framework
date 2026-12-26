@@ -242,9 +242,10 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     whole = IO.iodata_to_binary(lines)
 
     # The brief's turn ended with the command open: progress. The first notice's turn is the
-    # report's, with no reply. The second's is a turn of its own after it.
+    # report's: it has no text, so the chain's last reply stands (F-943). The second's is a turn
+    # of its own after it.
     {:ok, chain} = Fold.reply_to(whole, @mark)
-    assert %{at: 1, reply: nil, progress: [%{uuid: "r2"}]} = chain
+    assert %{at: 1, reply: "Done.", outside: nil, progress: [%{uuid: "r2"}]} = chain
     turns = Fold.turns(whole, &marks/1)
     assert not_progress(turns, chain) == []
 
@@ -255,6 +256,35 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
 
       assert told ==
                for({w, i} <- Enum.with_index(Enum.drop(turns, -1)), do: told_whole(w, i, chain))
+    end
+  end
+
+  # F-943 (`Delegate.tla`'s AbsorbedReports): a person's turn goes by while the brief's command
+  # runs, and the command ends inside the next one, which closes the chain. For every cut.
+  test "a turn outside the chain that the work ended in is the report's, in chunks too" do
+    bg = [call("tu1", "Bash", %{command: "x", run_in_background: true})]
+
+    lines = [
+      brief(),
+      assistant("m1", "r1", nil, bg),
+      result("tu1", %{backgroundTaskId: "T1"}),
+      assistant("m2", "r2", "end_turn", [text("The tests run.")]),
+      user("Hello?"),
+      assistant("m3", "r3", "end_turn", [text("Still here.")]),
+      user("And now?"),
+      line(%{
+        type: "attachment",
+        attachment: %{type: "queued_command", prompt: notice("T1", "tu1")}
+      }),
+      assistant("m4", "r4", "end_turn", [text("They passed.")]),
+      user("Thanks.")
+    ]
+
+    assert {:ok, %{at: 2, reply: "The tests run.", outside: "They passed."}} =
+             Fold.reply_to(IO.iodata_to_binary(lines), @mark)
+
+    for cut <- 0..(length(lines) - 1), stored? <- [false, true] do
+      assert {%{at: 2, chain: nil}, [_, _, _]} = fold(chunks(lines, [cut]), stored?)
     end
   end
 
@@ -408,7 +438,7 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     assert %{fold: %{message: %{}}, reply: %{}} = place.turn
 
     # Raise the version with the hash: a place of the old shape is then read again from its mark.
-    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {5, 93_704_484}
+    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {6, 93_704_484}
   end
 
   defp shape(%{} = map) do
