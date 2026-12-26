@@ -139,7 +139,8 @@ defmodule CodingAgentFramework.SessionsTidyTest do
 
   # The next pass's ask, answered with `answer`; answers the pass's worker.
   defp heavy!(answer) do
-    assert_receive {:heavy_asked, worker}, scaled(5_000)
+    # Before a removal's ask the pass reads the tree with some ten programs, one after the other.
+    assert_receive {:heavy_asked, worker}, scaled(20_000)
     send(worker, {:heavy, answer})
     worker
   end

@@ -1299,6 +1299,8 @@ defmodule CodingAgentFramework.PromptsTest do
     # A second hold expires while the inbox is down: no read saw it close.
     holder = held(ctx, "PermissionRequest", sid, fields.("t2"))
     [late] = cued(ctx)
+    # The cue goes out before the prompt's `opened` fact is written, in the same step.
+    _ = :sys.get_state(prompts, scaled(5_000))
     :ok = stop_supervised(Prompts)
     assert :released = Task.await(holder, 10_000)
     prompts = start_supervised!({Prompts, popts})
