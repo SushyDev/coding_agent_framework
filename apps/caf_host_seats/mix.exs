@@ -20,7 +20,8 @@ defmodule CafHostSeats.MixProject do
       {:caf_sessions, in_umbrella: true},
       {:caf_shell, in_umbrella: true, only: :test},
       {:caf_store, in_umbrella: true},
-      {:caf_test, in_umbrella: true, only: :test}
+      {:caf_test, in_umbrella: true, only: :test},
+      {:caf_watch, in_umbrella: true}
     ]
   end
 end

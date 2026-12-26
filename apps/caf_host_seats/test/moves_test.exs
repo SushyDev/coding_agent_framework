@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
   import CodingAgentFramework.TestHost
   import ExUnit.CaptureLog
 
-  alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store}
+  alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store, Watch}
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Moves
 
@@ -51,7 +51,8 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     c = %{dir: dir, repo: repo, base: base, path: path, db: db}
     hosts = for name <- ~w(mac box), into: %{}, do: {name, host(c, name)}
     {:ok, known} = Agent.start_link(fn -> hosts end)
-    Map.put(c, :known, known)
+    watch = start_supervised!({Watch, db: path <> ".watch", remedies: Watch.default_remedies()})
+    Map.merge(c, %{known: known, watch: watch})
   end
 
   defp host(c, name) do
@@ -113,6 +114,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
       path: c.path,
       commit: "c1",
       every: 3_600_000,
+      watch: c.watch,
       timeout: scaled(20_000),
       first: fn row -> %{"uuid" => "go-on-" <> row.agent, "text" => "Go on."} end,
       host: fn name -> Agent.get(c.known, &{:ok, Map.fetch!(&1, name)}) end,
@@ -535,6 +537,55 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     assert %{ended: ^told, got: ^tip, holds: true, removal: nil} = Starts.get(c.db, id)
     assert stuck(c, id) == ["moved", told, tip]
     assert HostSeats.due(c.db) == []
+  end
+
+  test "what waits for a person is in the Watch, and passes once it is settled", c do
+    {id, moves} = runs(c)
+    tip = commit(c, "two")
+
+    fact(c, "head", %{
+      "run" => "5f:1:1",
+      "held" => [%{"pid" => 7, "name" => "beam"}],
+      "since" => 5
+    })
+
+    signs(moves)
+    assert {:ok, [row]} = Watch.read(c.watch, status: "open")
+    assert %{kind: "host_head_held", target: "a", since: 5} = row
+    assert %{"start" => ^id, "host" => "mac", "why" => why} = JSON.decode!(row.evidence)
+    assert why == %{"held" => [%{"pid" => 7, "name" => "beam"}], "since" => 5}
+    head(c, tip)
+    signs(moves)
+    assert {:ok, [%{kind: "host_head_held", status: "passed"}]} = Watch.read(c.watch)
+  end
+
+  # Writes the symptoms once, as each `every:` does.
+  defp signs(moves) do
+    signed(moves)
+    send(moves, :all)
+    signed(moves)
+  end
+
+  defp signed(moves) do
+    {:ok, _} =
+      await(fn ->
+        if :sys.get_state(moves).signs, do: {:not_yet, :busy}, else: {:ok, :signed}
+      end)
+  end
+
+  test "a Watch that is not there is one line, and holds no start up", c do
+    :ok = stop_supervised(Watch)
+    asked(c, "a")
+
+    log =
+      capture_log(fn ->
+        moves = moves(c)
+        changed("mac", "a")
+        signed(moves)
+      end)
+
+    assert log =~ "the symptoms: not now, and tried again: :no_watch"
+    assert [["a", "start"]] = orders(c, "mac")
   end
 
   # A person says that nothing of the agent runs on the host.

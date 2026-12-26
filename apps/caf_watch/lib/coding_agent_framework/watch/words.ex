@@ -92,6 +92,16 @@ defmodule CodingAgentFramework.Watch.Words do
       "d1's move waits past its bound on what it started; the symptom names it."
       iex> Words.symptom("stuck_link", "host:mac")
       "The link to host mac is stuck at what this instance can't take: pass over the fact, or, for a lost store, update the instance."
+      iex> Words.symptom("host_unsure", "d1")
+      "Nobody can say whether d1 still runs on its host: look there, then say that it does not."
+      iex> Words.symptom("host_no_head", "d1")
+      "d1 is over, and its host will not tell its last commit: look there, then say that nothing of it runs."
+      iex> Words.symptom("host_head_held", "d1")
+      "d1's last commit on its host is late; the symptom names what holds it."
+      iex> Words.symptom("host_work", "d1")
+      "d1 is over, and its work on its host was not all fetched or cleared away; the symptom says why."
+      iex> Words.symptom("host_tree_gone", "d1")
+      "d1's worktree is gone from its host, with what was not committed, before d1 was done."
       iex> Words.symptom("mcp_dropped", "d1")
       "d1 shows a symptom of kind mcp_dropped."
   """
@@ -132,6 +142,27 @@ defmodule CodingAgentFramework.Watch.Words do
     "The link to #{host} is stuck at what this instance can't take: " <>
       "pass over the fact, or, for a lost store, update the instance."
   end
+
+  def symptom("host_unsure", target),
+    do:
+      "Nobody can say whether #{target} still runs on its host: look there, then say that it does not."
+
+  def symptom("host_no_head", target),
+    do:
+      "#{target} is over, and its host will not tell its last commit: " <>
+        "look there, then say that nothing of it runs."
+
+  def symptom("host_head_held", target),
+    do: "#{target}'s last commit on its host is late; the symptom names what holds it."
+
+  def symptom("host_work", target),
+    do:
+      "#{target} is over, and its work on its host was not all fetched or cleared away; " <>
+        "the symptom says why."
+
+  def symptom("host_tree_gone", target),
+    do:
+      "#{target}'s worktree is gone from its host, with what was not committed, before #{target} was done."
 
   def symptom(kind, target), do: "#{target} shows a symptom of kind #{kind}."
 

@@ -24,7 +24,11 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   commit, or refuses a removal, is not asked again by itself: that waits for a person.
 
   A pass begins when the process starts, at `look/2`, and every `every:` ms for each host with a start that
-  waits or is due a step. That is also how a step that failed is tried again. Each step does nothing when it was done before.
+  waits or is due a step. That is also how a step that failed is tried again. Each step does nothing when it was
+  done before.
+
+  Every `every:` ms it also writes what a person has to see to the `Watch` (`HostSeats.Symptoms`), in a task of
+  its own.
 
   A store that is busy, or can't be opened, ends neither this process nor a pass. One line is logged. The step
   stays owed, and is tried again after `every:`. This process itself never opens the store, so its start
@@ -35,6 +39,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
     * `path:`, the instance's store file, and `commit:`, the app's build;
     * `every:`, in ms;
+    * `watch:`, the instance's `Watch`;
     * `host:`, `fun.(name)`, what is known of a host now. It runs in the pass, twice for each start: first,
       and again right before the order. It answers `{:ok, t:host/0}`, or a refusal or an unknown, which the
       start then waits for;
@@ -52,6 +57,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   alias CodingAgentFramework.{HostGit, HostSeats, Link, Store}
   alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.HostSeats.Symptoms
 
   # The characters kept of each text in a reason.
   @words 500
@@ -82,11 +88,12 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   @impl true
   def init(opts) do
     every = Keyword.fetch!(opts, :every)
-    keys = [:path, :commit, :host, :first, :notify, :timeout]
+    keys = [:path, :commit, :host, :first, :notify, :timeout, :watch]
     given = for key <- keys, into: %{}, do: {key, Keyword.fetch!(opts, key)}
     {:ok, tasks} = Task.Supervisor.start_link()
     # `list` is the task that reads which hosts have a start that waits or is due a step.
-    s = %{given: given, tasks: tasks, every: every, list: nil, busy: %{}}
+    # `signs` is the one that writes the symptoms.
+    s = %{given: given, tasks: tasks, every: every, list: nil, signs: nil, busy: %{}}
     {:ok, s, {:continue, :all}}
   end
 
@@ -114,6 +121,16 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     {:noreply, %{s | list: nil}}
   end
 
+  def handle_info({ref, :signs}, %{signs: ref} = s) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, %{s | signs: nil}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{signs: ref} = s) do
+    Logger.error("host seats: the symptoms were not written")
+    {:noreply, %{s | signs: nil}}
+  end
+
   # The reason is in the task's own crash report.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
     for {host, %{ref: ^ref}} <- s.busy,
@@ -124,7 +141,21 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   defp all(s) do
     Process.send_after(self(), :all, s.every)
-    if s.list, do: s, else: %{s | list: list(s)}
+    s = if s.list, do: s, else: %{s | list: list(s)}
+    if s.signs, do: s, else: %{s | signs: signs(s)}
+  end
+
+  defp signs(%{tasks: tasks, given: %{path: path, watch: watch}}) do
+    task =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        stored(path, "the symptoms", fn db ->
+          with {_, why} <- Symptoms.write(db, watch), do: later("the symptoms", inspect(why))
+        end)
+
+        :signs
+      end)
+
+    task.ref
   end
 
   defp list(%{tasks: tasks, given: %{path: path}}) do

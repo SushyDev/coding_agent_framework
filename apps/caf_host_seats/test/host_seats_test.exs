@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.HostSeatsTest do
 
   alias CodingAgentFramework.{HostSeats, Store}
   alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.HostSeats.Symptoms
   alias CodingAgentFramework.Sessions.{Hosts, Orders}
 
   @base String.duplicate("a", 40)
@@ -521,6 +522,75 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert %{ended: nil} = Starts.get(db, id)
     head(db, 4, %{"commit" => @b})
     assert %{ended: @b} = Starts.get(db, id)
+  end
+
+  defp signs(db), do: for(s <- Symptoms.read(db), do: {s.kind, s.target, s.evidence.why})
+
+  test "each start that waits for a person is a symptom, until it is settled", %{db: db} do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    assert signs(db) == []
+    passed(db, %{kind: "gone"})
+    assert signs(db) == [{"host_unsure", "a", ["passed", "gone"]}]
+    [%{state: state}] = Symptoms.read(db)
+    assert [%{state: ^state}] = Symptoms.read(db)
+    {:ok, _} = HostSeats.word(db, id)
+    # The fetch after the word is still to come.
+    assert signs(db) == []
+    {:ok, _} = Starts.fetched(db, id, :lost)
+    {:ok, _} = HostSeats.fetched(db, id, "-", {:lost, {:no_branch, "fix/a"}})
+    assert signs(db) == [{"host_work", "a", ["lost", ["no_branch", "fix/a"]]}]
+    {:ok, _} = HostSeats.stuck(db, id, nil)
+    assert signs(db) == []
+  end
+
+  test "a store that was lost is a symptom of its own, and names the commits that are known", c do
+    {id, start} = ordered(c.db)
+    began(c.db, start, 1)
+    {:ok, _} = Starts.fetched(c.db, id, @b)
+    {:ok, _, _} = Store.transaction(c.db, fn -> HostSeats.lost(c.db, "mac", []) end)
+    assert [%{kind: "host_unsure", evidence: evidence}] = Symptoms.read(c.db)
+    assert %{why: "store_lost", host: "mac", base: @base, told: nil, fetched: @b} = evidence
+  end
+
+  test "a branch that is lost while its agent runs, or a step that failed, is no symptom", %{
+    db: db
+  } do
+    {id, start} = ordered(db)
+    began(db, start, 1)
+    {:ok, _} = HostSeats.stuck(db, id, {:lost, {:no_branch, "fix/a"}})
+    assert signs(db) == []
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "done")
+    # Its head is still to come, and its fetch.
+    assert signs(db) == []
+    head(db, 1, %{"commit" => @b})
+    assert [{"host_work", "a", ["lost", _]}] = signs(db)
+    {:ok, _} = HostSeats.stuck(db, id, {:fetch, :unknown, :timeout})
+    assert signs(db) == []
+  end
+
+  test "a head that is late is a symptom until it comes, or never will", %{db: db} do
+    {_id, start} = ordered(db)
+    began(db, start, 1)
+    {:ok, [ends]} = stop(db, 1)
+    outcome(db, ends, "done")
+    head(db, 1, %{"reason" => "timeout", "since" => 7})
+    assert signs(db) == [{"host_head_held", "a", %{"reason" => "timeout", "since" => 7}}]
+    head(db, 1, %{"reason" => "no_branch", "final" => true})
+    assert signs(db) == [{"host_no_head", "a", "no_head"}]
+  end
+
+  test "a tree that is gone is a symptom until a later start has the name or the branch", %{
+    db: db
+  } do
+    id = ran(db)
+    {:ok, _} = HostSeats.tree_gone(db, id)
+    assert signs(db) == [{"host_tree_gone", "a", "tree_gone"}]
+    {:ok, _} = ask(db, want("b"))
+    assert [_] = signs(db)
+    {:ok, _} = ask(db, want("a", branch: "fix/two"))
+    assert signs(db) == []
   end
 
   test "a give-up of a start that is over with an end changes nothing", %{db: db} do

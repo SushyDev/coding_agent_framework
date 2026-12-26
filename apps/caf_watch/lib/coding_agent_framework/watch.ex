@@ -81,6 +81,9 @@ defmodule CodingAgentFramework.Watch do
   `stuck_link` (F-925, `StuckLinks`) is shown only: the link to a host is stuck at a fact this
   instance can't take. Passing over it loses what it said, so it is a person's act, never a remedy.
 
+  `host_unsure`, `host_no_head`, `host_head_held`, `host_work` and `host_tree_gone` (F-891, `HostSeats.Symptoms`)
+  are shown only: a start on another host waits for a person, or lost work.
+
   The usage limit's three phases (F-186, `Limits`), one kind each, so each acts once per limit:
   `limit_menu` (the menu shown, the account unable to spend) by `press_stop`, and `limit_reset`
   (the reset passed, no own wait went on) by `go_on`, each 20 per bound, since one limit holds
@@ -106,7 +109,12 @@ defmodule CodingAgentFramework.Watch do
       "share_move" => %{remedy: "move", cap: 20},
       "stuck_limit" => %{remedy: nil, cap: 0},
       "drain_blocked" => %{remedy: nil, cap: 0},
-      "stuck_link" => %{remedy: nil, cap: 0}
+      "stuck_link" => %{remedy: nil, cap: 0},
+      "host_unsure" => %{remedy: nil, cap: 0},
+      "host_no_head" => %{remedy: nil, cap: 0},
+      "host_head_held" => %{remedy: nil, cap: 0},
+      "host_work" => %{remedy: nil, cap: 0},
+      "host_tree_gone" => %{remedy: nil, cap: 0}
     }
   end
 

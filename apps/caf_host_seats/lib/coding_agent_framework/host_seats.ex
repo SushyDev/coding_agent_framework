@@ -25,6 +25,9 @@ defmodule CodingAgentFramework.HostSeats do
     overwrites what an older one left. It is `["end", reason]` after an end that was `unknown`,
     `["left", tries, reason]` once the node gave up on ending the process, and `["passed", what]` after
     a person passed over a fact.
+  - `doubted`: when the newest of `lost`, `doubt` and `headless` was written.
+  - `held`: what the node said while the `head` of the last run is late: `held`, the processes left, or `reason`,
+    and `since`. Or nil.
 
   - `run_n`: the number of the order that began the start's last run, or may have. A `head` names its run by it,
     so one of an earlier run counts for nothing, and one of a start that was given up still finds its row. With
@@ -66,7 +69,7 @@ defmodule CodingAgentFramework.HostSeats do
 
   @flags ~w(seat prepared resumed lost headless)a
   @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n
-              asked stuck stuck_since at)a ++
+              doubted held asked stuck stuck_since at)a ++
              @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
@@ -76,6 +79,7 @@ defmodule CodingAgentFramework.HostSeats do
     resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0,
     headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER,
     asked TEXT NOT NULL DEFAULT '0:-:0', stuck TEXT, stuck_since INTEGER,
+    doubted INTEGER, held TEXT,
     body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
@@ -114,6 +118,8 @@ defmodule CodingAgentFramework.HostSeats do
           asked: String.t(),
           stuck: String.t() | nil,
           stuck_since: integer | nil,
+          doubted: integer | nil,
+          held: String.t() | nil,
           at: integer
         }
   @typedoc """
@@ -562,7 +568,7 @@ defmodule CodingAgentFramework.HostSeats do
   # The branch or its worktree is not there.
   defp head(db, row, %{"final" => true}), do: set(db, row.id, headless: 1)
   # Processes are left, or the host does not say. The commit still comes.
-  defp head(_db, _row, _body), do: :ok
+  defp head(db, row, late), do: set(db, row.id, held: Map.take(late, ~w(held reason since)))
 
   # A resume that was refused with no process run leaves the end of the run before.
   defp hears(db, row, %{kind: kind, order: %{kind: "start"}} = fact) do
@@ -577,7 +583,7 @@ defmodule CodingAgentFramework.HostSeats do
 
   # The new run tells a head of its own.
   defp ran(db, row, %{n: n}) do
-    set(db, row.id, headless: 0, run_n: n)
+    set(db, row.id, headless: 0, run_n: n, held: nil)
     Starts.ran(db, row.id)
   end
 
@@ -633,11 +639,17 @@ defmodule CodingAgentFramework.HostSeats do
   """
   @spec lost(db, String.t(), [map]) :: {:ok, [map], [map]}
   def lost(db, host, orders) do
-    Store.query(db, "UPDATE host_seats SET lost = 1 WHERE host = ?1 AND #{@there}", [host])
+    now = now()
+
+    lost =
+      "UPDATE host_seats SET lost = 1, doubted = ?2 WHERE host = ?1 AND lost = 0 AND #{@there}"
+
+    Store.query(db, lost, [host, now])
     # A run that is over, and whose head was not told. The new store knows nothing of it.
     ran = "((state = 'over' AND prepared = 1) OR (state = 'waiting' AND resumed = 1))"
-    sql = "UPDATE host_seats SET headless = 1 WHERE host = ?1 AND #{ran} AND #{@endless}"
-    Store.query(db, sql, [host])
+    headless = "headless = 0 AND #{ran} AND #{@endless}"
+    sql = "UPDATE host_seats SET headless = 1, doubted = ?2 WHERE host = ?1 AND #{headless}"
+    Store.query(db, sql, [host, now])
     Hosts.lost(db, host, orders)
   end
 
@@ -683,6 +695,36 @@ defmodule CodingAgentFramework.HostSeats do
     for row <- select(db, "#{@there} OR (#{over}) ORDER BY id", []),
         why = why(row),
         do: {row, why}
+  end
+
+  @doc "The starts whose last commit is late, each with what holds it in `held`. A person need do nothing yet."
+  @spec held(db) :: [row]
+  def held(db),
+    do:
+      select(db, "held IS NOT NULL AND headless = 0 AND lost = 0 AND #{@endless} ORDER BY id", [])
+
+  @doc """
+  The starts that are over and wait for a person by their `stuck`: `lost`, `moved` or `kept`. One whose end is not
+  told yet is not here: its fetch is still to come.
+  """
+  @spec stuck(db) :: [row]
+  def stuck(db) do
+    rows = select(db, "state = 'over' AND stuck IS NOT NULL AND NOT #{@endless} ORDER BY id", [])
+    Enum.filter(rows, &(hd(JSON.decode!(&1.stuck)) in ~w(lost moved kept)))
+  end
+
+  @doc "The starts whose worktree was gone when they were to go on, until a later one has the name or the branch."
+  @spec trees_gone(db) :: [row]
+  def trees_gone(db) do
+    later =
+      "SELECT 1 FROM host_seats l WHERE l.id > host_seats.id AND (l.agent = host_seats.agent " <>
+        "OR (l.project = host_seats.project AND l.branch = host_seats.branch))"
+
+    select(
+      db,
+      "state = 'over' AND reason = 'tree_gone' AND NOT EXISTS (#{later}) ORDER BY id",
+      []
+    )
   end
 
   defp why(%{state: "over"}), do: "no_head"
@@ -763,7 +805,9 @@ defmodule CodingAgentFramework.HostSeats do
   defp over(db, id, reason), do: set(db, id, state: "over", seat: 0, reason: reason, since: nil)
 
   defp set(db, id, fields) do
-    Store.update(db, "host_seats", id, fields ++ [at: now()])
+    now = now()
+    doubted = if fields[:doubt] || fields[:headless] == 1, do: [doubted: now], else: []
+    Store.update(db, "host_seats", id, fields ++ doubted ++ [at: now])
     get(db, id)
   end
 

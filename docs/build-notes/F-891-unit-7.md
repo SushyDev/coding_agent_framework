@@ -341,9 +341,36 @@ After the starts that wait, a pass does the steps of git that others are due (`H
 `every:` at the latest. From 7f on the tables are in use, so a new column needs its own step for a table that is
 there.
 
-**Limits.** Nothing asks a host again after `kept`, `moved`, or a `lost` with a known end. A person who cleans the tree
-has no act that says so yet. And a host that is off costs each start that is due a step one failed connection in
+**For 7h:** one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
+nothing asks the host again after those. For a `moved` one the act has to say which commit becomes the end: the
+one that was told, or the one that was fetched. That is not decided.
+
+**Limit.** A host that is off costs each start that is due a step one failed connection in
 each pass.
+
+## 7e, seventh commit. What a person has to see
+
+`HostSeats.Symptoms` reads the rows, and `Moves` writes the symptoms to the `Watch` every `every:` ms. Nothing acts on
+one. Each names the agent, the host, the branch, the parent, why, and the commits that are known.
+
+| Kind | When |
+|---|---|
+| `host_unsure` | Nobody can say whether the process still runs: `store_lost`, `passed` or `left` |
+| `host_no_head` | The start is over, and no host will tell its last commit |
+| `host_head_held` | The last commit is late, with the processes that hold it and since when |
+| `host_work` | The start is over, and its row is `stuck` by `lost`, `moved` or `kept` |
+| `host_tree_gone` | The tree was gone when the agent was to go on |
+
+- *A `lost` while the agent runs* is none: the fetch after its next turn settles it. Nor is one while the end of a start
+  that is over is still to be told, since that end gets its own fetch.
+- *A state is one occurrence*, by the start and when it began (`doubted`, `stuck_since`), since the `Watch` never opens
+  a state twice.
+- *A late head* is kept on the start's own row (`held`), so one of a start that was given up is seen too.
+- *`host_tree_gone`* passes once a later start has the name or the branch. A person who wants neither can't clear it:
+  the `Watch` clears only what it asked a person for. A kind that is shown only is never asked.
+- *A step that keeps failing* is no symptom. Its row says so, with the time it began.
+
+**For 7h too:** a person's act that clears a `host_tree_gone`.
 
 ## What was checked
 
