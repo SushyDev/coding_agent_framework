@@ -241,6 +241,45 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     assert state.(row.expires_at) == {:expired, true, true}
   end
 
+  # F-913: the handler gets each log event of this test's own beat process.
+  def log(%{meta: %{pid: pid}, msg: msg, level: level}, %{config: %{beat: pid, test: test}}),
+    do: send(test, {:logged, level, msg})
+
+  def log(_event, _config), do: :ok
+
+  test "a beat that fails is logged once with its reason and its time, until one is good", c do
+    hosts = hosts(c)
+    pid = beat(c, hosts)
+    handler = String.to_atom("beat-#{System.unique_integer([:positive])}")
+    config = %{config: %{beat: pid, test: self()}}
+    :ok = :logger.add_handler(handler, __MODULE__, config)
+    on_exit(fn -> :logger.remove_handler(handler) end)
+    assert_receive {:beat, "box", {:ok, _}}, 15_000
+
+    # Two spells of failures: the host's `cat` fails, so nothing of it can be read.
+    for _spell <- 1..2 do
+      File.rename!(Path.join(c.bin, "cat"), Path.join(c.bin, "no-cat"))
+      assert_receive {:beat, "box", {:unknown, _}}, 15_000
+      assert_received {:logged, :warning, {:string, text}}
+
+      assert IO.chardata_to_string(text) =~
+               ~r/\Acaf: the beat of pool host box failed after \d+ ms: \{:unknown, .+\}; its next/
+
+      assert_receive {:beat, "box", {:unknown, _}}, 15_000
+      assert_receive {:beat, "box", {:unknown, _}}, 15_000
+      refute_received {:logged, _, _}
+      File.rename!(Path.join(c.bin, "no-cat"), Path.join(c.bin, "cat"))
+      good_again()
+      refute_received {:logged, _, _}
+    end
+  end
+
+  # The beats already announced are passed over up to the first good one after a failure.
+  defp good_again do
+    assert_receive {:beat, "box", outcome}, 15_000
+    if match?({:ok, _}, outcome), do: :ok, else: good_again()
+  end
+
   test "a host entry without pool: true has no beat and no row", c do
     hosts = hosts(c, %{})
 

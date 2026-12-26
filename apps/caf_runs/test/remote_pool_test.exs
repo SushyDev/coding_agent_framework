@@ -543,23 +543,53 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   # F-913's new-4: a row read `lost` is an end of its run to `Jobs`, so the new job is refused.
   test "a lost job its host has no record of is not gone back to: the run ends lost", c do
-    no_beat(c, "b")
-    kill = ~s(case "$PWD" in '#{c.dir}/a/'*\) kill -KILL 0 ;; esac; exit 3)
-    {t, job} = lose_on_a(c, "toolu_g4", kill)
-    expire_all_but(c, "b")
-    no_beat(c, "b")
-    assert {:ok, _} = await_row(c, "run-toolu_g4-2", &(&1.state == "asked"))
-    File.write!(Path.join(c.dir, "go"), "")
+    {t, job} = die_on_a(c, "toolu_g4")
+    signal(c, "a", "CONT")
+    assert {:ok, _} = await_row(c, job, &(&1.state == "lost"))
+    ends_lost(c, t, "toolu_g4")
+  end
+
+  test "a lost job read `lost` before its run hears so is not gone back to either", c do
+    {t, job} = die_on_a(c, "toolu_g6")
+
+    # The run's own read is held, so the refusal of its new job is what tells it of the end.
+    assert {:ok, reader} = TestHost.await(&lost_reader/0, &is_pid/1, scaled(20_000))
+    :erlang.suspend_process(reader)
     signal(c, "a", "CONT")
 
+    # `Jobs` may have read the job by itself already, and then refuses this read as ended.
+    Jobs.settle(c.jobs, job)
     assert {:ok, _} = await_row(c, job, &(&1.state == "lost"))
-    assert %{state: "asked"} = row(c, "run-toolu_g4-2")
+    ends_lost(c, t, "toolu_g6")
+  end
+
+  # A run whose job on the quiet host a died with no exit, while the run waits for its job 2.
+  defp die_on_a(c, id) do
+    no_beat(c, "b")
+    kill = ~s(case "$PWD" in '#{c.dir}/a/'*\) kill -KILL 0 ;; esac; exit 3)
+    {t, job} = lose_on_a(c, id, kill)
+    socket = Path.join([c.dir, "a", "jobs", job <> ".sock"])
+    assert File.exists?(socket)
+    expire_all_but(c, "b")
+    no_beat(c, "b")
+    assert {:ok, _} = await_row(c, "run-#{id}-2", &(&1.state == "asked"))
+    File.write!(Path.join(c.dir, "go"), "")
+
+    # Host a may answer only once the job reads dead: its holder removes the socket a moment after
+    # the job's processes died, and a job still read alive is gone back to, rightly.
+    gone = fn -> if File.exists?(socket), do: :held, else: {:ok, :gone} end
+    assert {:ok, :gone} = TestHost.await(gone, scaled(20_000))
+    {t, job}
+  end
+
+  defp ends_lost(c, t, id) do
+    assert %{state: "asked"} = row(c, "run-#{id}-2")
     beat(c, "b")
     assert {:ok, %{status: 69, output: out}} = Task.await(t, 60_000)
     refute out =~ "caf-run: following"
     refute out =~ "started on b"
     assert out =~ "caf-run: the run on pool has no end (lost)"
-    assert %{state: "refused", reason: "run_ended"} = row(c, "run-toolu_g4-2")
+    assert %{state: "refused", reason: "run_ended"} = row(c, "run-#{id}-2")
   end
 
   test "a pool run is not ended at the away bound: it waits for its job's answer", c do
