@@ -42,7 +42,9 @@
 (*                                                                         *)
 (* A job's wrapper may die alone, and leave its command running            *)
 (* (`Orphan`). Such a job is not gone: its row stays open, and a stop      *)
-(* reaches its command.                                                    *)
+(* reaches its command. Its timer died with the wrapper, so nothing on the *)
+(* host ends it at its timeout (F-921). Jobs does (`TimeOut`), and writes  *)
+(* that end, so its lease is not held for ever.                            *)
 (*                                                                         *)
 (* A run that waits says each time why (`Say`). When only its own lost     *)
 (* lease holds the unit it waits for, the line names that lease.           *)
@@ -99,7 +101,8 @@ Breaks == {
     "LostStaysEnd",   \* the send of a newer job leaves the lost row to be the run's end
     "LostForgotten",  \* a restart forgets that a lost row's end is still to be given
     "DeadByWrapper",  \* a job is read gone by its wrapper alone, its command not looked for
-    "StopByWrapper"   \* a stop finds a job by its wrapper alone
+    "StopByWrapper",  \* a stop finds a job by its wrapper alone
+    "NoTimeOut"       \* nothing ends a job whose wrapper died alone at its timeout
 }
 
 ASSUME Break \in Breaks
@@ -253,6 +256,14 @@ End(j) ==
 Orphan(j) ==
     /\ job[j] = "running"
     /\ job' = [job EXCEPT ![j] = "orphan"]
+    /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
+
+\* The timeout of a job whose wrapper died alone has passed. Its host answers, and Jobs ends its
+\* command there and writes that end. When the timeout comes is left open.
+TimeOut(j) ==
+    /\ Works /\ Break # "NoTimeOut"
+    /\ row[j] = "open" /\ job[j] = "orphan" /\ host[on[j]] = "up"
+    /\ job' = [job EXCEPT ![j] = "ended"]
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
 
 \* Nothing of a job runs any longer, and it wrote no end: its host restarted, all of it was
@@ -515,7 +526,7 @@ Next ==
     \/ \E h \in Hosts : Quiet(h) \/ Expire(h) \/ Answer(h)
     \/ \E j \in Ids : Write(j) \/ End(j) \/ Lose(j) \/ Clear(j) \/ Release(j) \/ ReleaseLost(j)
     \/ \E j \in Ids, h \in Hosts : Grant(j, h)
-    \/ \E j \in Ids : Orphan(j) \/ Vanish(j)
+    \/ \E j \in Ids : Orphan(j) \/ TimeOut(j) \/ Vanish(j)
     \/ \E j \in Ids : Send(j) \/ Refuse(j) \/ Kill(j) \/ ReadEnd(j) \/ ReadGone(j) \/ GiveLost(j)
     \/ Other
     \/ Show \/ AskAgain \/ AskOnceMore \/ Say \/ Sent \/ Back \/ Found \/ Finish
@@ -523,13 +534,13 @@ Next ==
     \/ Down \/ Adopt \/ Late
 
 \* The run looks at its lost job, and at its new one, and gives an end its row holds. Jobs stops a
-\* job asked to stop, and gives a lost job's end. The follow comes after a restart. No host, job,
-\* grant, deadline or restart is promised.
+\* job asked to stop, ends one with no wrapper at its timeout, and gives a lost job's end. The
+\* follow comes after a restart. No host, job, grant, deadline or restart is promised.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Back \/ Sent)
     /\ WF_vars(Found) /\ WF_vars(FinishGone) /\ WF_vars(Adopt) /\ WF_vars(Late)
-    /\ \A j \in Ids : WF_vars(Kill(j)) /\ WF_vars(GiveLost(j))
+    /\ \A j \in Ids : WF_vars(Kill(j)) /\ WF_vars(TimeOut(j)) /\ WF_vars(GiveLost(j))
 
 -----------------------------------------------------------------------------
 
@@ -590,6 +601,12 @@ OldStops ==
     \A j \in Ids :
         (Works /\ Alive(j) /\ j < Last /\ host[on[j]] = "up")
             ~> (~Works \/ ~Alive(j) \/ host[on[j]] # "up")
+
+\* A job whose wrapper died alone does not run for ever, and so gives its lease back.
+OrphanEnds ==
+    \A j \in Ids :
+        (Works /\ job[j] = "orphan" /\ host[on[j]] = "up")
+            ~> (~Works \/ job[j] # "orphan" \/ host[on[j]] # "up")
 
 \* The run's job is never stopped for a newer one that was not sent.
 LastIsKept == [][\A j \in Ids : Alive(j) /\ job'[j] = "killed" => j # Last]_vars
