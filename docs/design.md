@@ -1302,6 +1302,22 @@ The framework checks both. A wait for a run needs that run to be `sent`, and its
 commands, in one time for all. The answer is old at once, so nothing is ended by it: a cut looks again
 once the command stands still (`Break_ScriptCut_NoLook`).
 
+**The results of a cut run** (F-888, `Runs.Results`, `ScriptCut.tla`). A script often writes what its run
+gave, once its `caf-run` ended. A cut script writes nothing, so the app does it. The script gives what the
+app needs for that as it starts the run: `caf-run --data <text>`, one line of 2 000 bytes at most, which is
+kept on the run's row.
+
+- **Owed.** The write that first has both the run's end and `cut_at` also says `results = owed`, with a
+  deadline 5 min later. It does so only for a run with data, and when the app's `cuts` has `results/2`.
+- **Written.** `Runs.Results` copies the job's whole log to a file, and calls `results/2` with the run's exit,
+  data, fetched paths and that file. A log that cannot be read is said to the app, which is still called.
+  `{:ok, text}` gives the agent a line of 500 bytes at most.
+- **Not written.** A raise, another answer, or none by the deadline ends the debt, with why. It is not called
+  again. A restart calls it again until the same deadline, so the app must allow a second call.
+- **The wake.** A held wait on the run stays open while results are owed, and its wake says what became of
+  them. A cut run that owes nothing wakes at its end, and the wake names its job and host. `Runs.Follow`
+  does not itself tell the agent the end of a cut run: the held wait does.
+
 **A stop of a background command** (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`; the tool
 `stop_background`) is asked by a person, or by a parent for its delegate. It ends every process of the
 command, since a runner puts its work in process groups of their own. Each round reads the host
@@ -2273,7 +2289,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207) | none: the framework's check alone |
 | `merge_check` | whether a main session's `merge` may happen, as `{module, opts}`: `merge_check(args, opts, part)` answers `:ok` or `{:refused, reason}`, given the caller, project, repository, pull request and head read (F-481) | none: every merge refused `:no_merge_check` |
 | `wait_kinds` | what an agent may wait for with `hold_wait` beside `run`, `job`, `pid`, `line` and `service`, as `%{name => {module, opts}}`; the module implements `Waits.Kind` (F-888) | none |
-| `cuts` | which of the app's background commands only wait, so a move may end them, as `{module, opts}`; the module implements `Backgrounds.Cuts` (F-888) | none: only a heavy command that the framework wrapped whole |
+| `cuts` | which of the app's background commands only wait, so a move may end them, as `{module, opts}`; the module implements `Backgrounds.Cuts`, and its `results/2` writes what a cut script would have (F-888) | none: only a heavy command that the framework wrapped whole |
 | `heavy` | the app's heavy commands, run under a lease | none |
 | `extensions` | the app's bundles, each `{module, opts}`, made by the module's `bundle/2` | none |
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |

@@ -32,7 +32,7 @@ defmodule CodingAgentFramework do
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
   `reconnects`, `feed_agents`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`,
-  `services`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
+  `services`, `runs_results`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
   `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
@@ -156,6 +156,11 @@ defmodule CodingAgentFramework do
   @drain_timeout 2_000
   # How often a following service is woken by the poll, by default (F-710): one git fetch each.
   @follow_poll 120_000
+
+  # F-888: how long the app has to write a cut run's results, and how its job's log is copied for it.
+  @results 300_000
+  @log_piece 1_048_576
+  @log_read 60_000
   @names "Elixir.CodingAgentFramework.Instance."
 
   @doc """
@@ -1752,6 +1757,7 @@ defmodule CodingAgentFramework do
       login_facts: Logins.Facts.reads(),
       orders: Sessions.Node.reads(),
       backgrounds: Backgrounds.reads(),
+      runs_results: Runs.Results.reads(),
       waits: %{topics: Waits.Kinds.topics(), cue: &Waits.cue/2},
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
@@ -3021,6 +3027,7 @@ defmodule CodingAgentFramework do
            dir: Config.path(c, Places.part(:runs)),
            jobs: pid.(:jobs),
            cancels: Runs.cancels(w.runs),
+           owes: if(Backgrounds.Cuts.results(c.cuts), do: @results),
            tell: &tell_run(fn -> pid.(:mailbox) end, &1),
            notify: notify
          }
@@ -3029,6 +3036,19 @@ defmodule CodingAgentFramework do
       # its stop ends each run on another host's stream `ended unknown stopping`, the job left
       # running as a restart leaves it, before the listener would cut it (F-354).
       {:runs_drain, fn _ -> {Runs.Drain, timeout: drain_timeout(c)} end},
+      # The app's results of the runs whose script a move cut, owed on the follow's rows (F-888).
+      {:runs_results,
+       fn pid ->
+         jobs = pid.(:jobs)
+
+         {
+           Runs.Results,
+           follow: pid.(:runs_follow),
+           dir: Path.join(Config.path(c, Places.part(:runs)), "results"),
+           log: &Jobs.log(jobs, &1, &2, max: @log_piece, timeout: @log_read),
+           results: Backgrounds.Cuts.results(c.cuts)
+         }
+       end},
       {:services,
        fn pid ->
          {Services,

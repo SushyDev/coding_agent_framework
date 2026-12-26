@@ -21,7 +21,15 @@ defmodule CodingAgentFramework.Backgrounds.Cuts do
           end
 
           def cut(_command, _opts), do: :works
+
+          @impl true
+          def results(%{data: suite, exit: exit, log: log}, _opts),
+            do: App.Suites.write(suite, exit, log)
         end
+
+  **The results.** A script often writes what its run gave, once its `caf-run` ended. A cut script
+  writes nothing, so the app does it in its place: `results/2`, for a run whose `caf-run` had
+  `--data`. The agent's wake waits for it, and says whether they were written.
 
   **What the framework checks itself**, whatever the app says (`check/3`): a wait for a run needs
   that run to be sent, and its `caf-run` client to be the only one of the command. A client with no
@@ -40,7 +48,20 @@ defmodule CodingAgentFramework.Backgrounds.Cuts do
           processes: [
             %{pid: pos_integer, ppid: non_neg_integer, start: String.t(), args: String.t()}
           ],
-          runs: [%{id: String.t(), state: String.t()}]
+          runs: [%{id: String.t(), state: String.t(), data: String.t() | nil}]
+        }
+  @typedoc """
+  A cut run that ended, as the app is given it. `exit` is the command's exit code, `:timeout`, or
+  `{:unknown, why}` in the words of the run's end. `fetched` are the `--fetch` paths, when they came.
+  `data` is its `--data` text. `log` is a file with the job's whole log, or why it could not be read:
+  the file goes once `results/2` answers.
+  """
+  @type run :: %{
+          id: String.t(),
+          exit: non_neg_integer | :timeout | {:unknown, String.t()},
+          fetched: [String.t()],
+          data: String.t(),
+          log: {:ok, String.t()} | {:unknown, term}
         }
   @typedoc "What it waits for, as `hold_wait` takes it, or why it works."
   @type says :: {:waits, on :: map} | {:works, term} | {:unknown, term}
@@ -57,6 +78,17 @@ defmodule CodingAgentFramework.Backgrounds.Cuts do
   @callback cut(command, opts :: term) :: {:waits, on :: map} | :works | {:unknown, term}
 
   @doc """
+  Writes the results of a run whose script a move cut, as that script would have. It has 5 minutes
+  from the run's end. `text` is one line of 500 bytes at most, which the agent reads as it wakes.
+
+  The script wrote no result before its `caf-run` client exited: the app promises that. What it wrote
+  earlier, such as a part of the log, `results/2` puts right. A restart of the framework may run it a
+  second time for one run. An app that has no such results leaves it out.
+  """
+  @callback results(run, opts :: term) :: :ok | {:ok, text :: String.t()} | {:unknown, term}
+  @optional_callbacks results: 2
+
+  @doc """
   Why `module` cannot say which commands wait, or nil.
 
       iex> CodingAgentFramework.Backgrounds.Cuts.problem(Enum)
@@ -66,6 +98,21 @@ defmodule CodingAgentFramework.Backgrounds.Cuts do
   def problem(module) when is_atom(module) do
     if not (Code.ensure_loaded?(module) and function_exported?(module, :cut, 2)),
       do: {:not_cuts, module}
+  end
+
+  @doc """
+  The config's `cuts` as the function of a cut run that writes its results, or nil when its module
+  has no `results/2`.
+
+      iex> CodingAgentFramework.Backgrounds.Cuts.results(nil)
+      nil
+  """
+  @spec results({module, term} | nil) :: (run -> term) | nil
+  def results(nil), do: nil
+
+  def results({module, opts}) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :results, 2),
+      do: &module.results(&1, opts)
   end
 
   @doc """
@@ -171,7 +218,7 @@ defmodule CodingAgentFramework.Backgrounds.Cuts do
   end
 
   defp ask({module, opts}, fact) do
-    runs = for run <- fact.runs, do: Map.take(run, [:id, :state])
+    runs = for run <- fact.runs, do: Map.take(run, [:id, :state, :data])
     module.cut(%{task: fact.task, processes: fact.processes, runs: runs}, opts)
   end
 
