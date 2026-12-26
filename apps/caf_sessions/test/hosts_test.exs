@@ -196,6 +196,47 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     end
   end
 
+  describe "a message with a hand" do
+    test "is ordered once for it, and the order keeps no hand and no rides", %{db: db} do
+      ordered(db, order("start", 1))
+      order = order("message", 2)
+      asked = Map.merge(order, %{hand: 2, rides: [{"r1", 1}]})
+      assert Hosts.orders(db, "mac", [asked]) == [order]
+      settled(db, order, "refused")
+
+      for hand <- [1, 2] do
+        assert catch_throw(Hosts.orders(db, "mac", [%{asked | hand: hand}])) ==
+                 {:refused, {:hand_taken, "m2", hand}}
+      end
+
+      assert [%{hand: 2, carrier: nil, word: "refused"}] = Hosts.words(db, "m2")
+      assert [%{hand: 1, carrier: "m2", word: "refused"}] = Hosts.words(db, "r1")
+      assert Hosts.orders(db, "mac", [%{asked | hand: 3}]) == [order]
+      assert [%{hand: 3, word: nil}] = Hosts.words(db, "m2")
+    end
+
+    test "gives its word to the messages in its text, until it goes without them", %{db: db} do
+      ordered(db, order("start", 1))
+      order = order("message", 2)
+      asked = Map.merge(order, %{hand: 1, rides: [{"r1", 1}, {"r2", 1}]})
+      Hosts.orders(db, "mac", [asked])
+      settled(db, order, "unknown", "deadline")
+      for m <- ~w(m2 r1 r2), do: assert(word(db, m) == [{"mac", "unknown"}])
+
+      settled(db, order, "refused")
+      Hosts.orders(db, "mac", [%{asked | hand: 2, rides: [{"r2", 2}]}])
+      told(db, "late", %{"message" => "m2"})
+      for m <- ~w(m2 r2), do: assert(word(db, m) == [{"mac", "late"}])
+      assert word(db, "r1") == [{"mac", "refused"}]
+
+      # What went in goes in no other text.
+      asked = Map.merge(order("message", 3), %{hand: 1, rides: [{"r1", 2}, {"r2", 3}]})
+      went_in = {:refused, {:went_in, "r2", "mac"}}
+      assert catch_throw(Hosts.orders(db, "mac", [asked])) == went_in
+      assert word(db, "m3") == []
+    end
+  end
+
   test "an end that is unknown says so until its run is gone or another one runs", %{db: db} do
     start = ordered(db, order("start", 1))
     ended = ordered(db, order("end", 2))
@@ -412,7 +453,8 @@ defmodule CodingAgentFramework.SessionsHostsTest do
           "SELECT * FROM host_agents WHERE host = 'mac' AND agent = 'a'",
           "SELECT * FROM host_turns WHERE host = 'mac' AND agent = 'a' AND id > 3 ORDER BY id",
           "SELECT * FROM host_messages WHERE host = 'mac' AND agent = 'a'",
-          "SELECT * FROM host_messages WHERE message = 'm1'"
+          "SELECT * FROM host_messages WHERE message = 'm1'",
+          "SELECT * FROM host_messages WHERE host = 'mac' AND carrier = 'm1'"
         ] do
       plan = for [_, _, _, step] <- Store.query(db, "EXPLAIN QUERY PLAN " <> sql, []), do: step
       assert [step] = plan

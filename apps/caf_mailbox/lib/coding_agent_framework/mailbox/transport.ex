@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.Mailbox.Transport do
   "Delivery"; `model/tla/Delivery.tla`): each names its evidence and what a restart does to a
   row it left `sending`. The mark, the refusal that undoes it and the unknown that keeps it are
   `Mailbox`'s, once. `waiter`, `typed` and `launch` are settled by the transcript
-  (`Transport.Waiter`, `Transport.Typed`, `Transport.Launch`).
+  (`Transport.Waiter`, `Transport.Typed`, `Transport.Launch`), and `host` by the link's word
+  (`Transport.Host`, which `Mailbox` asks itself).
 
   `settle/2` answers `:keep` (the evidence has not decided), `:delivered`, or `:again` (due
   again, first, under its same uuid). A row an earlier build marked has no `via`: it went by

@@ -1,0 +1,394 @@
+defmodule CodingAgentFramework.MailboxHostsTest do
+  @moduledoc """
+  A message to an agent on another host (F-929, `HostMail.tla`): the mark, the order that carries
+  it, and what the row and the sender get for each word of the link. The orders and the facts are
+  written by `Sessions.Hosts` in the instance's own store, as a link does. The test plays the host.
+  """
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store}
+  alias CodingAgentFramework.Mailbox.{Table, Transport}
+  alias CodingAgentFramework.Sessions.Hosts
+
+  doctest Transport.Host
+
+  @wait 10_000
+
+  setup {SessionsSetup, :sessions}
+
+  setup ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    {:ok, hosts} = Hosts.open(db)
+    {:ok, table} = Table.open(db)
+    {:ok, world} = Agent.start_link(fn -> %{home: {:host, "box", 1}, link: :up} end)
+    ctx = Map.merge(ctx, %{db: db, hosts: hosts, table: table, world: world})
+    runs(ctx, "s:1:1")
+    Map.put(ctx, :mailbox, start(ctx))
+  end
+
+  defp start(ctx, more \\ []) do
+    test = self()
+
+    tree = [
+      %{name: "main", project: "app", parent: nil},
+      %{name: "d1", project: "app", parent: "main"},
+      %{name: "d2", project: "app", parent: "main"}
+    ]
+
+    opts = [
+      db: ctx.db,
+      sessions_db: ctx.db,
+      grants: Grants.new(fn -> tree end),
+      stream: ctx.stream,
+      host: "test",
+      notify: &send(test, {:cue, &1}),
+      hosts: %{home: &home(ctx, &1), order: &order(ctx, test, &1, &2)}
+    ]
+
+    opts = Keyword.merge(opts, more)
+    start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :mailbox, restart: :temporary))
+  end
+
+  # `d1` runs on the other host, `main` and `d2` here.
+  defp home(ctx, "d1"), do: world(ctx).home
+  defp home(_ctx, _name), do: :here
+
+  defp world(ctx), do: Agent.get(ctx.world, & &1)
+  defp set(ctx, more), do: Agent.update(ctx.world, &Map.merge(&1, more))
+
+  # The link: up; `:down`, which writes nothing; or `:mute`, which writes and gives no answer.
+  defp order(ctx, test, host, order) do
+    link = world(ctx).link
+    answer = if link == :down, do: {:unknown, :timeout}, else: written(ctx, host, order)
+    send(test, {:asked, order, answer})
+    if link == :mute, do: {:unknown, :timeout}, else: answer
+  end
+
+  defp written(ctx, host, order) do
+    {:ok, db} = Hosts.open(ctx.db)
+    Store.transaction(db, fn -> {:ok, Hosts.orders(db, host, [order])} end)
+  catch
+    :throw, refused -> refused
+  end
+
+  # The next call that the link wrote, as the order it stores.
+  defp ordered(state \\ :ok) do
+    assert_receive {:asked, asked, {^state, stored}}, @wait
+    if state == :ok, do: Map.merge(asked, %{stored: hd(stored)}), else: asked
+  end
+
+  defp uuids(order), do: [order.body["uuid"] | Enum.map(order.rides, &elem(&1, 0))]
+
+  defp fact(ctx, kind, body, more \\ []) do
+    fact = %{n: 1, agent: "d1", kind: kind, fence: 1, body: body, order: nil}
+    {:ok, [], [cue]} = Hosts.apply_fact(ctx.hosts, "test", "box", Map.merge(fact, Map.new(more)))
+    if ctx[:mailbox], do: Mailbox.cue(ctx.mailbox, cue)
+  end
+
+  defp said(ctx, order, word, reason \\ nil),
+    do: fact(ctx, word, %{"reason" => reason}, order: Map.put(order.stored, :n, 1))
+
+  # A run of the agent under `fence`, as its start and its node's fact leave it.
+  defp runs(ctx, run, fence \\ 1) do
+    start = %{agent: "d1", kind: "start", fence: fence, body: %{}}
+    Store.transaction(ctx.hosts, fn -> Hosts.orders(ctx.hosts, "box", [start]) end)
+    fact(ctx, "agent", %{"status" => "running", "run" => run}, fence: fence)
+  end
+
+  defp send_to(ctx, text, opts \\ []) do
+    {:ok, queued} = Mailbox.message(ctx.mailbox, "main", "d1", text, opts)
+    Table.get(ctx.table, elem(queued, 1))
+  end
+
+  # The row once `is?` holds of it. Each write of the mail is announced.
+  defp until(ctx, id, is?) do
+    row = Table.get(ctx.table, id)
+
+    if is?.(row) do
+      row
+    else
+      assert_receive {:cue, %{topic: "mailbox"}}, @wait, "still #{inspect(row)}"
+      until(ctx, id, is?)
+    end
+  end
+
+  defp becomes(ctx, m, status), do: until(ctx, m.id, &(&1.status == status))
+
+  # Returns once a whole pass ran after this call. A pass takes the agents in turn, so it had read
+  # `d1`'s rows when it wrote that nothing reaches `d2`.
+  defp passed(ctx) do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d2", "a pass")
+    until(ctx, id, &(&1.attempt == "no_delivery"))
+  end
+
+  defp notices(ctx) do
+    for %{from_agent: "framework", to_agent: "main"} = m <- Table.rows(ctx.table), do: m.text
+  end
+
+  defp noticed(ctx, count) do
+    case notices(ctx) do
+      texts when length(texts) >= count ->
+        texts
+
+      texts ->
+        assert_receive {:cue, %{topic: "mailbox"}}, @wait, "only #{inspect(texts)}"
+        noticed(ctx, count)
+    end
+  end
+
+  test "a message goes as an order and is delivered once its host says so", ctx do
+    assert {:ok, {:queued, id, :next_turn}} =
+             Mailbox.message(ctx.mailbox, "main", "d1", "Rebase.", key: "k")
+
+    assert {:ok, {:queued, ^id, :next_turn}} =
+             Mailbox.message(ctx.mailbox, "main", "d1", "Rebase.", key: "k")
+
+    assert %{hand: 1, fence: 1, body: %{"uuid" => uuid, "text" => text}} = order = ordered()
+    assert text == "From main (message): Rebase."
+    refute Map.has_key?(order.stored, :hand) or Map.has_key?(order.stored, :rides)
+
+    assert %{status: "sending", via: "host", host: "box", fence: 1, hand: 1, mode: "next_turn"} =
+             row = Table.get(ctx.table, id)
+
+    assert row.uuid == uuid
+    assert {:ok, [%{via: "host", sent_at: nil}]} = Mailbox.pending(ctx.mailbox, "d1")
+
+    said(ctx, order, "done")
+    assert %{via: "host", delivered_at: at} = until(ctx, id, &(&1.status == "delivered"))
+    assert is_integer(at)
+    assert notices(ctx) == []
+    refute_received {:asked, _, _}
+  end
+
+  test "refused messages go again in their order, only to another run, and none overtakes", ctx do
+    set(ctx, %{home: {:unknown, :store_busy}})
+    first = send_to(ctx, "one")
+    middle = send_to(ctx, "two")
+    # Too long to go with another one.
+    last = send_to(ctx, String.duplicate("3", 270_000))
+    set(ctx, %{home: {:host, "box", 1}})
+    fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+
+    order = ordered()
+    assert uuids(order) == [first.uuid, middle.uuid]
+
+    assert order.body["text"] ==
+             "From main (message): one\n\nFrom main (message): two\n\n[delivery #{middle.uuid}]"
+
+    said(ctx, order, "refused", "no_process")
+    becomes(ctx, first, "queued")
+    assert %{again: 1, attempt: ~s(["refused","no_process"])} = becomes(ctx, middle, "queued")
+    later = send_to(ctx, "four")
+
+    # The same run takes none of them.
+    passed(ctx)
+    rows = for m <- [first, middle, last, later], do: Table.get(ctx.table, m.id)
+
+    assert Enum.map(rows, &{&1.status, &1.hand}) ==
+             for(hand <- [1, 1, 0, 0], do: {"queued", hand})
+
+    assert {:ok, %{"d1" => %{why: "its last try was refused: " <> _}}} = Mailbox.held(ctx.mailbox)
+    refute_received {:asked, _, _}
+
+    # Until the new order is written, the table has the word of the hand before.
+    set(ctx, %{link: :down})
+    runs(ctx, "s:2:1")
+    assert %{hand: 2} = ordered(:unknown)
+    set(ctx, %{link: :up})
+    fact(ctx, "agent", %{"status" => "running", "run" => "s:2:1"})
+    again = ordered()
+    assert %{hand: 2, rides: [{_, 2}]} = again
+    assert uuids(again) == uuids(order)
+    said(ctx, again, "done")
+
+    third = ordered()
+    assert uuids(third) == [last.uuid]
+    said(ctx, third, "done")
+    assert uuids(ordered()) == [later.uuid]
+    assert notices(ctx) == []
+  end
+
+  test "a refused message whose agent ended is told as not delivered", ctx do
+    m = send_to(ctx, "hi")
+    said(ctx, ordered(), "refused", "ended")
+    becomes(ctx, m, "queued")
+    fact(ctx, "agent", %{"status" => "ended", "run" => "s:1:1", "reason" => "exit 0"})
+    becomes(ctx, m, "ended")
+    assert [text] = notices(ctx)
+    assert text =~ "not delivered: message #{m.id} to d1: its session ended (exit 0)"
+  end
+
+  test "a refusal of a run that lives on has the deliver bound", ctx do
+    stop_supervised!(:mailbox)
+    ctx = %{ctx | mailbox: start(ctx, deliver_bound: 500)}
+    quiet = send_to(ctx, "by the way", wake: false)
+    m = send_to(ctx, "hi")
+    order = ordered()
+    assert uuids(order) == [m.uuid, quiet.uuid]
+    said(ctx, order, "refused", "a_reason_of_a_later_node")
+    becomes(ctx, m, "undelivered")
+    assert ["undelivered after 0 s: message " <> _] = noticed(ctx, 1)
+
+    # The quiet one has no bound. It goes to no run that refused it, in no other text either.
+    next = send_to(ctx, "next")
+    assert uuids(ordered()) == [next.uuid]
+    assert %{status: "queued", hand: 1} = Table.get(ctx.table, quiet.id)
+    refute_received {:asked, _, _}
+  end
+
+  test "an outcome that is not known is told and never sent again, and what follows too", ctx do
+    m = send_to(ctx, "one")
+    quiet = send_to(ctx, "a ride", wake: false)
+    first = ordered()
+    said(ctx, first, "unknown", "power_lost")
+    assert %{attempt: "power_lost"} = becomes(ctx, m, "unknown")
+    assert [text] = notices(ctx)
+
+    assert text =~
+             "not known whether message #{m.id} to d1 was read: host box could not tell (pow"
+
+    fact(ctx, "late", %{"message" => m.uuid})
+    becomes(ctx, m, "delivered")
+    assert [_, "message " <> late] = notices(ctx)
+    assert late =~ "was read after all. If you sent it again, it was read twice."
+
+    # The refusal after `unknown` is the other end of it.
+    other = send_to(ctx, "two")
+    second = ordered()
+    assert uuids(second) == [other.uuid, quiet.uuid]
+    said(ctx, second, "unknown", "no_replay")
+    becomes(ctx, other, "unknown")
+    becomes(ctx, quiet, "unknown")
+    said(ctx, second, "refused", "no_process")
+    becomes(ctx, other, "undelivered")
+    becomes(ctx, quiet, "undelivered")
+    out = Enum.filter(notices(ctx), &(&1 =~ "was not read. Send it again"))
+    assert length(out) == 2
+    passed(ctx)
+    refute_received {:asked, _, _}
+  end
+
+  test "a give-up makes a written order unknown, and one never written due again", ctx do
+    m = send_to(ctx, "one")
+    ordered()
+    Hosts.fence(ctx.hosts, "box", "d1", 2)
+    set(ctx, %{home: {:host, "box", 2}, link: :down})
+    runs(ctx, "s:2:2", 2)
+    assert %{attempt: "given_up"} = becomes(ctx, m, "unknown")
+    assert [text] = notices(ctx)
+    assert text =~ "d1 was given up on box before it answered"
+
+    other = send_to(ctx, "two")
+    assert %{hand: 1, fence: 2} = ordered(:unknown)
+    Hosts.fence(ctx.hosts, "box", "d1", 3)
+    set(ctx, %{home: {:host, "box", 3}, link: :up})
+    runs(ctx, "s:3:3", 3)
+    assert %{hand: 2, fence: 3} = order = ordered()
+    assert uuids(order) == [other.uuid]
+    assert length(notices(ctx)) == 1
+  end
+
+  test "a call that got no answer is made again for the same hand, and written once", ctx do
+    set(ctx, %{link: :down})
+    m = send_to(ctx, "one")
+    assert %{hand: 1} = ordered(:unknown)
+
+    # An answer asks for no pass at once, or a link that is down would be called without end. A pass
+    # that was asked for before it may still call.
+    calls = for _ <- 1..5, do: receive(do: ({:asked, _, _} -> :called), after: (500 -> :quiet))
+    assert :quiet in calls
+
+    # A restart keeps nothing but the row.
+    stop_supervised!(:mailbox)
+    set(ctx, %{link: :mute})
+    ctx = %{ctx | mailbox: start(ctx)}
+    assert %{hand: 1} = order = ordered()
+    assert uuids(order) == [m.uuid]
+    assert %{hand: 1, status: "sending"} = until(ctx, m.id, &(&1.attempt == "timeout"))
+
+    # The hand is in the table, so no pass asks again. If one did, the link would not write it.
+    passed(ctx)
+    asked = Map.drop(order, [:stored])
+    assert {:refused, {:hand_taken, _, 1}} = written(ctx, "box", asked)
+    said(ctx, order, "done")
+    becomes(ctx, m, "delivered")
+    refute_received {:asked, _, _}
+  end
+
+  test "with its host not known, a row stays due with no mark", ctx do
+    set(ctx, %{home: {:unknown, :store_busy}})
+    m = send_to(ctx, "one")
+    passed(ctx)
+
+    assert {:ok, %{"d1" => %{why: "its host is not known: store_busy"}}} =
+             Mailbox.held(ctx.mailbox)
+
+    set(ctx, %{home: {:unknown, :starting}})
+    assert {:ok, %{"d1" => %{why: why}}} = Mailbox.held(ctx.mailbox)
+    assert why == "it has not started on its host yet"
+    assert %{status: "queued", hand: 0, host: nil, attempt: nil} = Table.get(ctx.table, m.id)
+    refute_received {:asked, _, _}
+  end
+
+  test "a host that does not answer is told once, and never as not sent", ctx do
+    stop_supervised!(:mailbox)
+    ctx = %{ctx | mailbox: start(ctx, held_bound: 300)}
+    m = send_to(ctx, "one")
+    ordered()
+    assert [text] = noticed(ctx, 1)
+    assert text =~ "message #{m.id} to d1 is on its way to host box, which has not answered for"
+    assert text =~ "It may still be read, or be read already. If you send it again, it can arrive"
+    assert {:ok, %{"d1" => %{why: "message " <> why}}} = Mailbox.held(ctx.mailbox)
+    assert why =~ "is on its way to host box"
+
+    # The one behind it waits for it, and its sender hears that.
+    behind = send_to(ctx, "two")
+    assert [_, held] = noticed(ctx, 2)
+    assert held =~ "held: message #{behind.id} to d1 has waited"
+    assert held =~ "message #{m.id} is on its way to host box"
+    assert %{status: "sending"} = Table.get(ctx.table, m.id)
+  end
+
+  test "a message too long for the link is told, and what went with it goes alone", ctx do
+    set(ctx, %{home: {:unknown, :store_busy}})
+    long = send_to(ctx, "long")
+    short = send_to(ctx, "short")
+    stop_supervised!(:mailbox)
+    set(ctx, %{home: {:host, "box", 1}})
+    test = self()
+
+    refuses = fn host, order ->
+      if order.body["uuid"] == long.uuid,
+        do: {:refused, {:too_large, 9, 8}},
+        else: order(ctx, test, host, order)
+    end
+
+    hosts = %{home: &home(ctx, &1), order: refuses}
+    ctx = %{ctx | mailbox: start(ctx, hosts: hosts)}
+    becomes(ctx, long, "undelivered")
+    assert [text] = notices(ctx)
+    assert text =~ "message #{long.id} to d1 takes 9 bytes on the link to host box, which takes 8"
+    # The pass timer's, or this cue's.
+    fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+    assert uuids(ordered()) == [short.uuid]
+  end
+
+  test "nothing goes past a brief, which goes with its start's order", ctx do
+    brief = %{from: "main", to: "d1", text: "Build it.", uuid: "b1", kind: "brief"}
+    brief = Table.store(ctx.table, brief)
+    m = send_to(ctx, "one")
+    passed(ctx)
+    for id <- [brief, m.id], do: assert(%{status: "queued", hand: 0} = Table.get(ctx.table, id))
+    refute_received {:asked, _, _}
+  end
+
+  # What a build does that has no `host` transport, after a step back: `settle/2`'s last clause.
+  test "a build that does not know `host` leaves the row as it is", ctx do
+    m = send_to(ctx, "one")
+    ordered()
+    row = Table.get(ctx.table, m.id)
+    now = %{fold: nil, now: System.os_time(:millisecond)}
+    assert Transport.settle(row, now) == :keep
+    assert Transport.settle(%{row | sent_at: nil}, now) == :again
+  end
+end

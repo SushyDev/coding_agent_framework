@@ -42,6 +42,11 @@ defmodule CodingAgentFramework.Mailbox.Table do
   text, and `superseded` once a later one naming another head is stored before it went. Both
   are never delivered, and `replaced_by` names the row that holds the word in their place.
 
+  A row to an agent on another host (F-929, `Transport.Host`) is `sending` with `via` `host`, and so
+  is each row that goes in its text, `at` that row's id. It keeps the mark it had last: `host`, the
+  agent's `fence` there and the `run` of the agent then, and `hand`, the number of the mark, 0 with
+  none. Its `sent_at` is no time: `Transport.Host.held/0` says what it is for.
+
   `messages_version` holds the table's version in one row; a file an earlier build made has
   none. `open/1` brings the file to this build's version before it reads or writes a row
   (`rename_reset/1`). Version 1 is a one-time reset of the values an earlier build stored under
@@ -62,7 +67,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
-              delivered_at woke_at ref quiet answered_by mode wake head replaced_by)a
+              delivered_at woke_at ref quiet answered_by mode wake head replaced_by host fence run
+              hand)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -83,7 +89,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-458, F-468, F-488, F-642), so each is added if missing.
+  # F-458, F-468, F-488, F-642, F-929), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -103,7 +109,11 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "mode TEXT NOT NULL DEFAULT 'next_turn'",
     "wake INTEGER NOT NULL DEFAULT 1",
     "head TEXT",
-    "replaced_by INTEGER"
+    "replaced_by INTEGER",
+    "host TEXT",
+    "fence INTEGER",
+    "run TEXT",
+    "hand INTEGER NOT NULL DEFAULT 0"
   ]
   # F-767: a settle pass reads the open rows about ten times, and the rides once per fold.
   # Without these, each such read scans every row the store keeps. F-900: nor does a read of the
@@ -278,6 +288,22 @@ defmodule CodingAgentFramework.Mailbox.Table do
           "(status != 'unknown' OR via = 'tool_context') ORDER BY again DESC, id",
         []
       )
+
+  @doc """
+  The rows that a word from another host may still change (F-929, `HostMail.tla`), in the order of
+  `open_rows/1`: each `sending` or `unknown` by `via` `host`, and each `queued` or `undelivered` that
+  was on its way to a host before.
+  """
+  @spec host_rows(db) :: [map]
+  # Each side of the OR is one partial index's condition, word for word, as in `open_rows/1`.
+  def host_rows(db) do
+    where =
+      "(status IN ('queued', 'sending', 'unknown') OR status = 'undelivered') AND " <>
+        "host IS NOT NULL AND (via = 'host' OR status IN ('queued', 'undelivered')) " <>
+        "ORDER BY again DESC, id"
+
+    select(db, where, [])
+  end
 
   @doc """
   The rows not delivered, whatever holds them, oldest first: `queued`, `sending`, `unknown`,

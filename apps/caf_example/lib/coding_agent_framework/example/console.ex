@@ -221,8 +221,14 @@ defmodule CodingAgentFramework.Example.Console do
   @spec message(pid, String.t(), String.t()) :: :ok
   def message(caf, to, text) do
     case Operator.message(mcp(caf), to, text) do
-      {:ok, {:queued, id}} -> say("queued as message #{id}; status(caf, #{id}) follows it")
-      other -> show(other)
+      {:ok, {:queued, id}} ->
+        say("queued as message #{id}; status(caf, #{id}) follows it")
+
+      {:ok, {:queued, id, :next_turn}} ->
+        say("queued as message #{id} for the next turn; status(caf, #{id}) follows it")
+
+      other ->
+        show(other)
     end
   end
 

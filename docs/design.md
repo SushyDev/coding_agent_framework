@@ -5862,7 +5862,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   there reads as `lost`, and an end goes out for it. Its last end is `unknown`, `store_lost`, also
   after a give-up, until a start there is done: the node knows nothing of that process, and refuses a
   start while it answers under the agent's name. No order goes out for a message that is known to
-  have gone in, nor for one under an older fence. The links call these functions, but no order goes out yet.
+  have gone in, nor for one under an older fence. The links call these functions, but no order goes
+  out yet: the mail can send one (F-929, "A message to an agent on another host"), and every agent is
+  still here.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
@@ -6303,6 +6305,25 @@ stored the report under its uuid: its turn ended, whatever the window shows (`De
 known (F-440's build note). Read only through such a window, the brief would be due again and
 sent twice (`Break_Delivery_WindowOnly`). A message's or a resume's launch row is still read
 only through its window.
+
+**A message to an agent on another host** (F-929, `HostMail.tla`, `Transport.Host`). `Mailbox`
+alone writes the row, and the host's link alone writes the order and its word. The app says where an
+agent runs (`hosts:`); every agent is here until a start can go to a host.
+
+- The mark comes first: `sending`, `via` `host`, with the agent's host, fence and run there, and a
+  number, the hand. Rows due behind it go in the same text, `at` its id. The order carries the hand,
+  and the link takes a hand once. So the mail asks again until it reads the hand in the table, after
+  a restart too.
+- `done` and `late` deliver the row. `refused` makes it due again, first and in the old order, for
+  another run only. While that run lives nothing goes past it, and the deliver bound counts from when
+  it was stored, whatever the reason was. If the agent ends, the sender hears that it was not
+  delivered. An order never written before a give-up makes its row due again.
+- `unknown`, and a give-up of an order that was written, are told to the sender, and the row is never
+  sent again. What becomes known later still settles the row, and the sender hears that too.
+- No bound ends a row that waits for a host nobody hears. After `held_bound:` its sender is told once
+  that it is on its way, and that sending it again can make it arrive twice.
+- A `now` message waits for the turn's end, and its answer says `next_turn`. No reply comes back yet.
+- A build from before this leaves such a row `sending`: its `sent_at` is a time that never comes.
 
 **A held mailbox is never silent** (F-503b, `Stall.tla`'s `ShowHeld`, `HeldShown`,
 `NoSilentExpiry`). `Mailbox.held/2` names, for each agent whose rows wait with none `sending`,
