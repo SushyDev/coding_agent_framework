@@ -478,6 +478,36 @@ defmodule CodingAgentFramework.MainsTest do
     assert Agents.get(ctx.agents, "app-epic") == nil
   end
 
+  # F-932: with no cue from outside, the row's own wakes do it: at its deadline it is picked
+  # again and cannot tell, and at its bound it is given up. The clock moves with real time from
+  # the test's offset, as the wakes' timers do.
+  test "a main's waiting start whose checks cannot tell is given up at its bound with no cue",
+       ctx do
+    t0 = System.monotonic_time(:millisecond)
+    moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
+    ctx = %{ctx | mains_opts: ctx.mains_opts ++ [clock: moving, check_wait: 500]}
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id}} = Mains.start_main(mains, "app", "app-epic", "Plan it.")
+
+    Process.exit(mains, :kill)
+    to_deadline = until + 120_000 - moving.()
+    Agent.update(ctx.clock, &(&1 + to_deadline))
+    busy = fn _ -> {:unknown, :store_busy} end
+    _mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usable, busy)})
+
+    refused = fn ->
+      case Starts.get(ctx.starts, id) do
+        %{status: "refused"} = row -> {:ok, row}
+        row -> {:waiting, row.status}
+      end
+    end
+
+    assert {:ok, %{reason: reason}} = await(refused, scaled(10_000))
+    assert reason == CodingAgentFramework.Store.text({:unchecked, until + 120_000 + 500})
+  end
+
   # Limit.tla's StartRefusedAtLimit, AnswerWait, a restart that keeps the row, and StartAtReset
   # (F-196): a main's start at a limit is its own row, waiting, and its sender is told once.
   test "a main's start refused at a usage limit waits as its row, and starts at its reset", ctx do

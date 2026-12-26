@@ -2158,6 +2158,31 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert session_row(ctx, "app-unit-one") == nil
   end
 
+  # F-932: with no cue from outside, the one wake does it: a waiting row past its deadline wakes
+  # at its bound and is given up. The clock moves with real time from the test's offset, as the
+  # wake's timer does.
+  test "a waiting start whose checks cannot tell is given up at its bound with no cue", ctx do
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+
+    t0 = System.monotonic_time(:millisecond)
+    moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
+    to_deadline = until + 120_000 - moving.()
+    Agent.update(ctx.clock, &(&1 + to_deadline))
+    busy = fn _ -> {:unknown, :store_busy} end
+    restart(ctx, clock: moving, usable: busy, check_wait: 500)
+
+    refused = fn ->
+      case get(ctx, id) do
+        %{status: "refused"} = row -> {:ok, row}
+        row -> {:waiting, row.status}
+      end
+    end
+
+    assert {:ok, %{reason: reason}} = await(refused, scaled(10_000))
+    assert reason == CodingAgentFramework.Store.text({:unchecked, until + 120_000 + 500})
+  end
+
   # F-503b, fact 8 (`Stall.tla`'s Stop): a start answered `wait` has no prompt left to leave,
   # and its parent's stop is its way out. A waiting start holds its place under its parent's
   # cap (`holding/3`), so the stop frees that seat; the branch then starts again as a new row.

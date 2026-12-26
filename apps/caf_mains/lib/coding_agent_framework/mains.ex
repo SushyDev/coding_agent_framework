@@ -86,7 +86,7 @@ defmodule CodingAgentFramework.Mains do
   a start, resume or end of the name is refused `{:waiting, name}`.
   A start picked again whose account checks cannot tell (an unknown, or Usage not yet read)
   asks again at each later pass, until its row's deadline plus `check_wait:` (default 300 000
-  ms); past it the row is refused `{:unchecked, bound}` (F-932, PickUnsure).
+  ms); past it the row is refused `{:unchecked, bound}` (F-932, PickUnsure); it wakes once at its bound, so no cue is needed.
 
   After each write `notify` gets `%{topic: "mains:<host>", ids: [id]}`.
   """
@@ -504,6 +504,8 @@ defmodule CodingAgentFramework.Mains do
           allowance: Keyword.get(opts, :allowance, fn _account -> :room end),
           margin: Keyword.get(opts, :limit_margin, @margin),
           check_wait: Keyword.get(opts, :check_wait, @check_wait),
+          # F-932: the rows whose wake at their bound is armed, by id.
+          bounds: MapSet.new(),
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           # Per project: the task under way, whether a pull is owed, and the last reason a
           # rename of its old checkout was held back for (recorded once in `Acts`).
@@ -1008,11 +1010,23 @@ defmodule CodingAgentFramework.Mains do
 
   # `Limit.tla`'s PickUnsure (F-932): a pick whose checks could not tell decides nothing, so the
   # row asks again at the next pass, until its bound. The bound is read from the row, which a
-  # restart keeps.
+  # restart keeps. The row wakes once at its bound, so a quiet instance with no cue still gives
+  # it up there.
   defp again_or_refused(s, row) do
     bound = row.deadline + s.check_wait
-    if s.clock.() >= bound, do: refuse(s, row, {:unchecked, bound})
-    s
+
+    cond do
+      s.clock.() >= bound ->
+        refuse(s, row, {:unchecked, bound})
+        s
+
+      MapSet.member?(s.bounds, row.id) ->
+        s
+
+      true ->
+        wake(s, %{row | deadline: bound})
+        %{s | bounds: MapSet.put(s.bounds, row.id)}
+    end
   end
 
   # The row's kept request, or the row refused for it (F-390): a request that does not read is

@@ -322,7 +322,7 @@ defmodule CodingAgentFramework.Delegates do
   long after its reset (F-196). With `check_wait:` (ms, default 300 000), such a start whose
   account checks cannot tell (an unknown, or Usage not yet read) asks again at each later pass,
   until its row's deadline plus `check_wait:`; past it the row is refused `{:unchecked, bound}`
-  (F-932, `Limit.tla`'s PickUnsure). With `again_after:` (ms, default 5 000), a seat pass that a
+  (F-932, `Limit.tla`'s PickUnsure); it wakes once at its bound, so no cue is needed. With `again_after:` (ms, default 5 000), a seat pass that a
   busy store skipped, or whose reads did not all answer, runs again that long after (F-860).
   With `long_settle:` (ms, default 10 000), a settle that ran longer logs where its time went
   (`CodingAgentFramework.Delegates.SettleTime`, F-903).
@@ -2626,9 +2626,21 @@ defmodule CodingAgentFramework.Delegates do
   defp deadlines(s) do
     statuses = ["waiting" | Table.calling()]
     rows = store_read(fn -> Table.with_status(s.db, s.host, statuses) end)
-    kept = for %{deadline: at} = row <- rows, is_integer(at), into: %{}, do: {row.id, at}
+    now = s.clock.()
+
+    kept =
+      for %{deadline: at} = row <- rows,
+          is_integer(at),
+          into: %{},
+          do: {row.id, wake_at(s, row, now)}
+
     {%{s | deadlines: kept}, Enum.filter(rows, &(&1.status == "waiting"))}
   end
+
+  # F-932: a waiting row past its deadline was picked again and could not tell, so it wakes once
+  # more at its bound, where a quiet instance with no cue still gives it up.
+  defp wake_at(s, %{status: "waiting", deadline: at}, now) when at <= now, do: at + s.check_wait
+  defp wake_at(_s, %{deadline: at}, _now), do: at
 
   defp waits(s, waiting) do
     now = s.clock.()

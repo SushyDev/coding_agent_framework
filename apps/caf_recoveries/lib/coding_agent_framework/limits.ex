@@ -740,7 +740,8 @@ defmodule CodingAgentFramework.Limits do
         nil
 
       {:ok, %{status: status} = act} when status in ["settled", "interrupted"] ->
-        ask(s, row, l, "its move did not go: #{act.outcome || status} #{act.reason || ""}")
+        why = unchecked(row, act) || "its move did not go: #{act.outcome || status} #{act.reason}"
+        ask(s, row, l, why)
 
       _open_or_unread ->
         nil
@@ -758,6 +759,20 @@ defmodule CodingAgentFramework.Limits do
       _claimed -> ask(s, row, l, "its move could not be claimed")
     end
   end
+
+  # F-932: a move whose target account could not be checked moved nothing, and its claim is
+  # free, so the prompt says so and that it may be asked again, not an outcome to guess at.
+  defp unchecked(row, %{outcome: "failed", reason: reason}) when is_binary(reason) do
+    case JSON.decode(reason) do
+      {:ok, ["unknown", [why, _]]} when why in ["usable", "none_usable"] ->
+        "#{row.name} was not moved: its account could not be checked. Try again."
+
+      _other ->
+        nil
+    end
+  end
+
+  defp unchecked(_row, _act), do: nil
 
   # The claim on the row first, then the word to go on stored, so the move's resume carries it
   # as its first row (F-191, `Move.tla`'s WordStored), then the `Mover`. A refusal or an unknown
