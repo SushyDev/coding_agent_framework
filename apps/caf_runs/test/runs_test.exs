@@ -754,8 +754,9 @@ defmodule CodingAgentFramework.RunsTest do
       pid = String.to_integer(System.pid())
       {:ok, start} = CodingAgentFramework.Holder.Process.started(host(), pid, opts)
       other = "Thu Jan  1 00:00:00 1970"
-      # Past any pid that Linux or macOS gives.
-      none = for n <- 1..20, do: "#{99_000_000 + n} #{start}"
+      {:ok, %{output: gone}} = Shell.run(host(), program!(:sh), ["-c", "echo $$"], timeout: 5_000)
+      # Another program's pid or nobody's: ended either way.
+      none = ["#{String.trim(gone)} #{other}" | for(n <- 1..20, do: "#{n} #{other}")]
       keys = ["#{pid} #{start}", "#{pid} #{other}", "no key" | none]
 
       assert Runs.states(%{ctx.runs | proc: nil, ps: ps}, keys) ==

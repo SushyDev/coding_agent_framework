@@ -423,7 +423,7 @@ defmodule CodingAgentFramework.StoreTest do
     [[id]] = Store.insert(db, "t", [host: "h"], "RETURNING id")
     read = &Store.rows_by_id(db, "t", [:id, :host], &1)
     ids = Enum.to_list(id..(id + 40_000))
-    assert_raise RuntimeError, ~r/too many SQL variables/, fn -> read.(ids) end
+    assert_raise MatchError, ~r/32766/, fn -> read.(ids) end
     assert Store.in_parts(ids, read) == [%{id: id, host: "h"}]
     assert Store.in_parts([], fn _ -> flunk("nothing to read") end) == []
   end
