@@ -437,8 +437,8 @@ defmodule CodingAgentFramework.Config do
 
   - `node_build`: how a release of the node is built on a host (F-891), `%{project:, command:, out:,
     timeout:, sync:, lease_wait:, cores:}`, as `CodingAgentFramework.Deploy.Build.config/1` checks it;
-    `project` is one of `projects`. `CodingAgentFramework.build_node/3` builds it, on a host declared
-    `node: true`. One out of shape is refused `{:refused, {:bad, :node_build, why}}`. None by default.
+    `project` is one of `projects`. `CodingAgentFramework.build_node/3` builds it, on a host whose
+    entry has a `node:`. One out of shape is refused `{:refused, {:bad, :node_build, why}}`. None by default.
     Agents only;
 
   - `dialogs`: how a startup dialog is answered (F-140, `Sessions`' `dialog:`), its kind

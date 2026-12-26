@@ -3337,7 +3337,7 @@ defmodule CodingAgentFramework do
 
   # The hosts a node is to run on, each to the node's home there: the one place that reads it.
   defp node_homes(c),
-    do: for({name, %{node: true, dir: dir}} <- c.hosts, into: %{}, do: {name, dir})
+    do: for({name, %{node: %{home: home}}} <- c.hosts, into: %{}, do: {name, home})
 
   @doc """
   The handover queue's `safe:` (F-788), a pre-check of a safe moment from an agent's `Registry`

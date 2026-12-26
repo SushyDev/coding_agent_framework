@@ -13,6 +13,7 @@ yet: the wiring is the next part.
 - **The home is absolute, and not longer than a node itself takes**: 69 bytes, since the sockets of its agents
   are under it too. A longer one is `{:bad, :hosts, {name, {:node, {:longer_than, 69}}}}` at the config. With such
   a home the link's socket has at most 84 bytes. macOS takes 103.
+- **A build of the node goes to that home too.** `build_node/3` read the host's `dir` before.
 - **`Link.Listener.path/1`** answers `<home>/link/node.sock`. The node and the instance both ask it.
 - **`Link.Listener` is the node's last part.** The instance is let in once every other part has started.
 
