@@ -1803,6 +1803,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :once_ends,
       :delegates
     ],
+    # A link that is stuck is a symptom (F-925).
+    "links" => [:stuck_links],
     # An idle turn's waiter is the moment `/mcp reconnect all` can be typed (F-720b).
     "waiters" => [
       # Its pattern takes them in, and it reads no row for them (F-895).
