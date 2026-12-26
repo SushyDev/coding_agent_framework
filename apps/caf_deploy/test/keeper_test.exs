@@ -220,6 +220,12 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
       port = start(c)
       said(port, "up #{@b}")
       agent = c.dir |> Path.join("agent") |> File.read!() |> String.trim() |> String.to_integer()
+
+      {files, _} =
+        System.cmd(program!(:lsof), ["-n", "-P", "-p", "#{agent}"], stderr_to_stdout: true)
+
+      assert files =~ "quiet"
+      for own <- ["node/running", "node/.pipe", "node/lock"], do: refute(files =~ own)
       kill(os_pid(port), "-KILL")
 
       # The stand-in is refused its home while another one runs, as a node is.

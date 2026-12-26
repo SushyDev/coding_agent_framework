@@ -24,7 +24,9 @@
 # has one writer at a time, and each is renamed into its place.
 #
 # It exits 3 when no release is named, and 4 when it could not take the lock or write.
-# It needs coreutils and flock on its PATH.
+# It needs coreutils and flock on its PATH. The service runs it with bash from the nix store, as the tests
+# do, and never with macOS's own `/bin/sh`: that one is an old bash, whose `exec` may leave the new
+# program a copy of a file it was told to close.
 set -u
 
 home=$1 command=$2
@@ -206,8 +208,7 @@ fi
 watch
 # Its own path and not the link's: a switch must not change what a running node reads.
 #
-# This shell itself closes the three and becomes the node. macOS's `/bin/sh` leaves a copy of what an
-# `exec` closes, which an agent of the node would hold on to. That one only says whose child it is.
+# This shell itself closes the three and becomes the node. `/bin/sh` only says whose child it is.
 (
   # shellcheck disable=SC2016 # It is for the inner shell.
   /bin/sh -c 'echo $PPID' >&6 3<&- 8>&-
