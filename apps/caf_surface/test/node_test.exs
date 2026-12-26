@@ -5,9 +5,39 @@ defmodule CodingAgentFramework.NodeTest do
 
   import CodingAgentFramework.TestHost
 
+  doctest CodingAgentFramework.NodeRules
+  doctest CodingAgentFramework.ToolHooks
+
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Accounts.LiveKeys, Prompts}
-  alias CodingAgentFramework.{Sessions, Stream, Tmux}
+  alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Stream, Tmux}
+
+  # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
+  defmodule Rules do
+    @behaviour CodingAgentFramework.ToolHooks
+
+    @impl true
+    def reads_instance(event, _opts), do: event.tool_input["command"] == "land it"
+
+    @impl true
+    def pre_tool_use(%{tool_input: %{"command" => command}} = event, opts, _part) do
+      case command do
+        "no" -> {:deny, "not here, #{event.agent}"}
+        "crash" -> raise "a text"
+        "fix" -> {:allow, updated_input: %{"command" => "make it"}}
+        "hold" -> hold(opts[:tell])
+        _ -> :pass
+      end
+    end
+
+    defp hold(test) do
+      send(test, {:asked, self()})
+
+      receive do
+        {:answer, answer} -> answer
+      end
+    end
+  end
 
   # The order an instance started its parts in before the tree was split in two lists, with
   # `waits` (F-888), added since.
@@ -53,10 +83,10 @@ defmodule CodingAgentFramework.NodeTest do
     ]
   end
 
-  defp node_config(dir, host, home \\ nil) do
+  defp node_config(dir, host, home \\ nil, more \\ []) do
     own = [role: :node, instance: name(host), commit: "c1", workstation: host]
     own = own ++ [claude: claude(dir, host), ports: %{intake: free_port()}]
-    {:ok, c} = Config.new(fields(dir, home || Path.join(dir, "home-#{host}")) ++ own)
+    {:ok, c} = Config.new(fields(dir, home || Path.join(dir, "home-#{host}")) ++ own ++ more)
     # A delegate's viewer starts the server of this home; with none it is not there to end.
     {:ok, server} = CodingAgentFramework.server(c)
     on_exit(fn -> Tmux.kill_server(server) end)
@@ -93,8 +123,8 @@ defmodule CodingAgentFramework.NodeTest do
     for none <- ["caf.db", "tmux.sock", "ws", "parts"], do: refute_file(c, none)
     assert CodingAgentFramework.home_kind(c) == {:ok, :node}
 
-    # The hooks' port answers no one: no listener runs on a node yet.
-    assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", c.ports.intake, [], 1_000)
+    # Before any agent has a row there, each tool call is denied.
+    assert {"deny", "caf has no row for this session's agent" <> _} = ask(c, "s-0", "ls")
     # What an agent waits for is held by the instance, whose jobs and mailbox it needs (F-888).
     assert CodingAgentFramework.waits(c.instance) == {:unknown, {:no_part, :waits}}
     # A person logs in from a panel, and a node has none.
@@ -135,8 +165,122 @@ defmodule CodingAgentFramework.NodeTest do
     for c <- [mac.c, pi.c], do: refute_file(c, "caf.db")
   end
 
-  defp delegate(dir, host) do
-    c = node_config(dir, host)
+  # F-891, unit 5: the hook the account's settings name, run as Claude Code runs it.
+  test "a node answers its agents' tool calls by the app's rules, and fails closed", ctx do
+    rules = [tool_hooks: {Rules, []}, heavy: [%{match: "^make", class: :heavy, pool: true}]]
+    %{c: c, sid: sid, parts: parts} = delegate(ctx.dir, "mac", rules)
+
+    # A pass: Claude Code's own rules decide.
+    assert ask(c, sid, "ls") == %{}
+    assert ask(c, sid, "no") == {"deny", "not here, d1"}
+    assert {"deny", "caf has no row" <> _} = ask(c, "another", "ls")
+    # Each of these would run on the workstation, or be let go on.
+    assert {"deny", "caf gave no answer in time" <> _} = ask(c, sid, "crash")
+    assert {"deny", "A heavy command" <> _} = ask(c, sid, "make it")
+    assert {"deny", "A heavy command" <> _} = ask(c, sid, "fix")
+    assert {"deny", "This rule reads" <> _} = ask(c, sid, "land it")
+
+    assert {"deny", "Send exactly this command: exec </dev/null; ls" <> _} =
+             ask(c, sid, "ls", %{"run_in_background" => true})
+
+    # A turn's end still goes on as on the workstation.
+    stop = JSON.encode!(%{hook_event_name: "Stop", session_id: sid})
+    assert {:ok, :stored} = Intake.post(parts.intake, "work", stop)
+  end
+
+  test "a call held while its node stops runs only by the next node's word", ctx do
+    tell = :"node-hooks-#{System.unique_integer([:positive])}"
+    Process.register(self(), tell)
+    %{c: c, sid: sid} = delegate(ctx.dir, "mac", tool_hooks: {Rules, tell: tell})
+    call = Task.async(fn -> ask(c, sid, "hold") end)
+    assert_receive {:asked, _first}, scaled(10_000)
+    stop(c)
+    start(c)
+
+    # On a slow host the start takes longer than the hook holds a call. Then the call is refused,
+    # and is made again, as its text says.
+    {asked, call} =
+      receive do
+        {:asked, pid} ->
+          {pid, call}
+
+        {ref, answer} when ref == call.ref ->
+          Process.demonitor(ref, [:flush])
+          assert {:refused, "caf gave no answer in time" <> _} = answer
+          again = Task.async(fn -> ask(c, sid, "hold") end)
+          assert_receive {:asked, pid}, scaled(10_000)
+          {pid, again}
+      end
+
+    send(asked, {:answer, :allow})
+    assert Task.await(call, scaled(20_000)) == {"allow", nil}
+  end
+
+  test "on a node a failed turn alone marks a lent account, with no prompt", ctx do
+    c = node_config(ctx.dir, "mac", nil, lent: ["work"])
+    File.write!(login(ctx.dir, "mac"), ~s({"loggedIn": true, "authMethod": "claude.ai"}))
+    parts = CodingAgentFramework.parts(start(c))
+    assert Logins.recheck(parts.logins, "work") == :ok
+
+    assert Logins.lost(parts.logins, "work", :expired) == {:refused, {:lent, "work"}}
+    assert Logins.check(parts.logins, "work") == :ok
+
+    # A failure in the same millisecond as the check above is stale, so it may take another.
+    marked = fn ->
+      failed = %{
+        hook_event_name: "StopFailure",
+        session_id: "s-1",
+        error: "authentication_failed"
+      }
+
+      {:ok, :stored} = Intake.post(parts.intake, "work", JSON.encode!(failed))
+      {:ok, %{owed: false}} = LoginEvents.check(parts.login_events)
+      if Logins.marked(parts.logins, "work") == {:ok, true}, do: {:ok, :marked}
+    end
+
+    assert {:ok, :marked} = await(marked, scaled(10_000))
+    assert Logins.check(parts.logins, "work") == {:refused, {:login, :waiting}}
+  end
+
+  # What the PreToolUse hook of the account's settings answers a Bash call: the decision and its
+  # reason, `%{}` for no objection, or the program's own refusal.
+  defp ask(c, session, command, more \\ %{}) do
+    {:ok, accounts} = Accounts.new(c.home, c.accounts)
+    {:ok, account} = Accounts.ready(accounts, "work")
+    hooks = JSON.decode!(File.read!(account.settings[:delegate]))["hooks"]
+
+    assert [%{"hooks" => [%{"type" => "command", "onFailure" => "block"} = hook]}] =
+             hooks["PreToolUse"]
+
+    n = System.unique_integer([:positive])
+    [input, err] = for kind <- ~w(input err), do: Path.join(c.home, "#{kind}-#{n}")
+
+    File.write!(
+      input,
+      JSON.encode!(%{
+        hook_event_name: "PreToolUse",
+        session_id: session,
+        tool_name: "Bash",
+        tool_use_id: "toolu_#{n}",
+        tool_input: Map.put(more, "command", command)
+      })
+    )
+
+    args = ["-c", ~s(eval "$1" < "$2" 2> "$3"), "sh", hook["command"], input, err]
+
+    case System.cmd(program!(:sh), args) do
+      {out, 0} -> decision(JSON.decode!(out))
+      {"", 2} -> {:refused, File.read!(err)}
+    end
+  end
+
+  defp decision(%{"hookSpecificOutput" => out}),
+    do: {out["permissionDecision"], out["permissionDecisionReason"]}
+
+  defp decision(none), do: none
+
+  defp delegate(dir, host, more \\ []) do
+    c = node_config(dir, host, nil, more)
     own = Path.join(dir, "agent-#{host}")
     claude = HeadlessStandIn.write!(own)
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
@@ -403,6 +547,19 @@ defmodule CodingAgentFramework.NodeTest do
       assert Config.new(%{ctx.fields | commit: ""}) == {:refused, {:bad, :commit}}
       assert Config.new(%{ctx.fields | role: :host}) == {:refused, {:bad, :role}}
       assert Config.new(%{ctx.fields | ports: %{mcp: 1}}) == {:refused, {:bad, :ports}}
+    end
+
+    test "takes the instance's own rules and heavy list, whose hosts it does not check", ctx do
+      heavy = [
+        %{match: "^make", class: :heavy, host: "pi"},
+        %{match: "^t", class: :heavy, pool: true}
+      ]
+
+      given = Map.merge(ctx.fields, %{heavy: heavy, tool_hooks: {Rules, []}})
+      assert {:ok, %{heavy: ^heavy}} = Config.new(given)
+
+      assert {:refused, {:bad, :heavy, {:regex, 0}}} =
+               Config.new(%{given | heavy: [%{match: "(", class: :heavy}]})
     end
 
     test "refuses by name a key only an instance reads", ctx do

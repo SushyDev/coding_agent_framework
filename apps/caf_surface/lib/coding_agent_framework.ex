@@ -123,6 +123,7 @@ defmodule CodingAgentFramework do
     MCP,
     Merge,
     Mover,
+    NodeRules,
     Programs,
     Prompts,
     Recoveries,
@@ -254,13 +255,14 @@ defmodule CodingAgentFramework do
     with :ok <- Home.Owner.check_made(c), do: start_tree(c, lock)
   end
 
-  # A node (F-891) opens no listener, makes no folder of an instance's parts, and keeps all it
-  # stores in its one file.
+  # A node (F-891) opens the hooks' listener alone, makes no folder of an instance's parts, and
+  # keeps all it stores in its one file.
   defp start_tree(%Config{role: :node} = c, lock) do
     db = Config.path(c, Places.node_db())
 
     # Before anything is written under the home, as below.
-    with :ok <- Home.mark(c),
+    with :ok <- listener_fds(c),
+         :ok <- Home.mark(c),
          {:ok, programs} <- programs(c),
          {:ok, c} <- tools(c, programs),
          {:ok, tmux} <- server(c),
@@ -273,13 +275,13 @@ defmodule CodingAgentFramework do
          {:ok, agents} <- Sessions.Agents.open(db, c.workstation),
          # No waiter: a node's agents are delegates, and only an interactive session has one.
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, nil),
-         {:ok, _} <- Sessions.remove_settings(agents, accounts) do
+         {:ok, _} <- Sessions.remove_settings(agents, accounts),
+         # Read for its list alone: a node writes no wrapper, and denies what the list matches.
+         {:ok, runs} <- Runs.new(c.home, programs, c.heavy) do
       w = %{c: c, programs: programs, accounts: accounts, start_id: token(), lock: lock, db: db}
-
-      Supervisor.start_link(
-        __MODULE__,
-        Map.merge(w, %{tmux: tmux, holder: holder, agents: agents})
-      )
+      w = Map.merge(w, %{tmux: tmux, holder: holder, agents: agents, runs: runs})
+      check = Intake.Secrets.checker(secrets)
+      Supervisor.start_link(__MODULE__, Map.put(w, :secret_check, check))
     end
   end
 
@@ -1950,7 +1952,9 @@ defmodule CodingAgentFramework do
   defp listener_fds(%Config{agents: false}), do: :ok
 
   defp listener_fds(c) do
-    Enum.find_value(@listeners, :ok, fn key ->
+    keys = if c.role == :node, do: [:intake_http], else: @listeners
+
+    Enum.find_value(keys, :ok, fn key ->
       case listener_fd(c, key) do
         {:ok, _} -> nil
         refused -> refused
@@ -2247,8 +2251,55 @@ defmodule CodingAgentFramework do
            check: &Logins.check(pid.(:logins), &1, timeout: 35_000),
            up?: fn -> match?({:ok, %{state: :up}}, Link.Node.status(pid.(:link))) end
          }
-       end}
+       end},
+      # On a node only a failed turn marks a login: no screen is read there.
+      {:login_events, &login_events(c, db, &1)}
     ]
+  end
+
+  defp login_events(c, db, pid) do
+    opts = [intake: pid.(:intake), intake_db: db, logins: pid.(:logins), host: c.workstation]
+    {LoginEvents, opts ++ place_every(c)}
+  end
+
+  # What the hooks' listener serves: on a node the hooks alone, as no heavy command runs there yet.
+  defp hooks_plug(%{c: %{role: :node}} = w, pid),
+    do: {Intake.Plug, intake: pid.(:intake), secret: w.secret_check}
+
+  defp hooks_plug(%{c: c} = w, pid) do
+    # Its wrappers run on the workstation, so their slot is its (F-292); a command the
+    # app's list places on another host runs there as a job, in the agent's copy (F-296).
+    units = fn class, agent, place -> run_units(:job, c, w, class, agent, place) end
+    known = run_known(c)
+    # Whose a run is, by the scope of the wrapper that asks for it (F-879).
+    {:ok, own} = Own.new(w.holder)
+
+    runs =
+      [
+        scheduler: fn -> pid.(:scheduler) end,
+        units: units,
+        # A pool run's grant takes its host's room itself (F-623).
+        pool_units: fn class, agent, place -> run_units(:pool, c, w, class, agent, place) end,
+        host: c.workstation,
+        policy: w.runs,
+        jobs: fn -> pid.(:jobs) end,
+        where: &run_place(w, known, &1, &2),
+        held: &Hosts.held(pid.(:hosts), &1),
+        # Started after it, so looked up at each run (F-354).
+        drain: fn -> pid.(:runs_drain) end,
+        # Each run on another host is a row it follows through restarts (F-456).
+        follow: fn -> pid.(:runs_follow) end,
+        owner: &Own.owner(own, &1),
+        # The instance's sync bounds, a first sync's apart (F-711).
+        sync_timeout: c.sync_bound.usual,
+        first_sync_timeout: c.sync_bound.first,
+        # The longest `caf-run --timeout` a run may name (F-734).
+        max_timeout: c.run_timeout_bound
+      ] ++ runs_pool(w)
+
+    refused = w.previous && w.previous.refused
+    opts = [intake: pid.(:intake), secret: w.secret_check, refused: refused, runs: runs]
+    {Endpoint, opts}
   end
 
   # What both lists read.
@@ -2390,8 +2441,14 @@ defmodule CodingAgentFramework do
          # closed is denied before either answer goes out. The app's hooks get the live lookup of the parts, as an
          # extension's tools do (F-195).
          hooks = ToolHooks.callbacks(c.tool_hooks, pid)
-         heavy = Runs.pre_tool_use(w.runs, hooks[:pre_tool_use])
-         pre = Mover.pre_tool_use(w.agents, Intake.Background.pre_tool_use(heavy))
+
+         pre =
+           if c.role == :node do
+             NodeRules.pre_tool_use(c.tool_hooks, pid, w.runs)
+           else
+             heavy = Runs.pre_tool_use(w.runs, hooks[:pre_tool_use])
+             Mover.pre_tool_use(w.agents, Intake.Background.pre_tool_use(heavy))
+           end
 
          others = Map.take(hooks, [:post_tool_use, :stop, :session_start])
          tools = [pre_tool_use: pre] ++ Map.to_list(others)
@@ -2411,46 +2468,19 @@ defmodule CodingAgentFramework do
          }
 
          opts = [db: db, host: host, notify: notify, agent: agent, project: project]
-         opts = opts ++ [previous: w.previous]
-         {Intake, opts ++ [tool_context: tool_context] ++ tools}
+         # On a node a tool call with no word is refused, and no `Mailbox` holds a message.
+         own =
+           if c.role == :node,
+             do: [closed: true],
+             else: [previous: w.previous, tool_context: tool_context]
+
+         {Intake, opts ++ own ++ tools}
        end},
       # The hooks, and the heavy commands' wrapper, which asks the `Scheduler` started later:
       # it is looked up at each request.
       {:intake_http,
        fn pid ->
-         # Its wrappers run on the workstation, so their slot is its (F-292); a command the
-         # app's list places on another host runs there as a job, in the agent's copy (F-296).
-         units = fn class, agent, place -> run_units(:job, c, w, class, agent, place) end
-         known = run_known(c)
-         # Whose a run is, by the scope of the wrapper that asks for it (F-879).
-         {:ok, own} = Own.new(w.holder)
-
-         runs =
-           [
-             scheduler: fn -> pid.(:scheduler) end,
-             units: units,
-             # A pool run's grant takes its host's room itself (F-623).
-             pool_units: fn class, agent, place -> run_units(:pool, c, w, class, agent, place) end,
-             host: host,
-             policy: w.runs,
-             jobs: fn -> pid.(:jobs) end,
-             where: &run_place(w, known, &1, &2),
-             held: &Hosts.held(pid.(:hosts), &1),
-             # Started after it, so looked up at each run (F-354).
-             drain: fn -> pid.(:runs_drain) end,
-             # Each run on another host is a row it follows through restarts (F-456).
-             follow: fn -> pid.(:runs_follow) end,
-             owner: &Own.owner(own, &1),
-             # The instance's sync bounds, a first sync's apart (F-711).
-             sync_timeout: c.sync_bound.usual,
-             first_sync_timeout: c.sync_bound.first,
-             # The longest `caf-run --timeout` a run may name (F-734).
-             max_timeout: c.run_timeout_bound
-           ] ++ runs_pool(w)
-
-         refused = w.previous && w.previous.refused
-         opts = [intake: pid.(:intake), secret: w.secret_check, refused: refused, runs: runs]
-         listener(c, :intake_http, plug: {Endpoint, opts}, port: c.ports.intake)
+         listener(c, :intake_http, plug: hooks_plug(w, pid), port: c.ports.intake)
        end},
       # Right after the hooks' listener, so `rest_for_one` stops it first: its stop drains the
       # holds, each answered with a pass and its row `passed`, before the listener goes (F-335).
@@ -2872,12 +2902,7 @@ defmodule CodingAgentFramework do
        end},
       # The reader of lost logins in the hooks' rows (F-857): a session's `StopFailure` that
       # names `authentication_failed` marks its account, and its later `Stop` clears it.
-      {:login_events,
-       fn pid ->
-         {LoginEvents,
-          [intake: pid.(:intake), intake_db: db, logins: pid.(:logins), host: host] ++
-            place_every(c)}
-       end},
+      {:login_events, &login_events(c, db, &1)},
       # Who started each background command, and what still runs (F-888). A parked subagent's
       # commands are told of to its session; none is ended.
       {:backgrounds,
@@ -3772,6 +3797,8 @@ defmodule CodingAgentFramework do
   defp account_data(c, programs, secret, declared) do
     tools = [:pre_tool_use | Config.hooks(c) -- [:pre_tool_use]]
     intake = %{port: c.ports.intake, secret: secret, secret_file: c.secret_file, tools: tools}
+    # On a node the tool hook refuses a call that gets no word (F-891).
+    intake = Map.put(intake, :closed, c.role == :node)
     # F-433: the shared settings go under the framework's own, which `Accounts` puts over them.
     %{
       programs: programs,

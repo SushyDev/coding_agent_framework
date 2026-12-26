@@ -596,6 +596,9 @@ defmodule CodingAgentFramework.Config do
     and tells the instance of their logins. Its config needs `home`, `instance`, `programs`,
     `env`, `user`, `accounts`, `claude`, `ports` with its `intake`, and `commit`; its
     `workstation` is its own host's name. A key that only an instance reads is refused by name.
+    Its `tool_hooks` decide its agents' tool calls there, and a call with no word is refused. A
+    command of its `heavy` list is denied (`CodingAgentFramework.NodeRules`), so the hosts its
+    entries name are not checked, and the app may give the instance's own list;
 
         iex> node = [role: :node, home: "/srv/caf-node", instance: "a", programs: %{},
         ...>   env: %{path: "/bin"}, user: "caf", accounts: ["work"], claude: "/bin/claude",
@@ -747,6 +750,8 @@ defmodule CodingAgentFramework.Config do
     :claude,
     :claude_settings,
     :claude_settings_by_kind,
+    :tool_hooks,
+    :heavy,
     :ports,
     :scope,
     :secret_file,
@@ -843,10 +848,11 @@ defmodule CodingAgentFramework.Config do
   # `Scheduler`, and `Hosts`, `Copies` and `Jobs`, whose jobs take its leases.
   @agentless [:reaper, :names, :cues, :acts, :tracker, :scheduler, :hosts, :copies, :jobs]
 
-  # The parts of the tree's first list a node starts, then its own two (F-891). The rest of that
-  # list joins as the units that give a node its agents build it.
-  @node_parts [:reaper, :names, :cues, :acts, :stream, :logins, :registry, :transcripts] ++
-                [:sessions, :link, :login_facts]
+  # The parts of the tree's first list a node starts, then its own (F-891). The rest of that list
+  # joins as the units that give a node its agents build it.
+  @node_parts [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http] ++
+                [:intake_drain, :registry, :transcripts, :sessions, :link, :login_facts] ++
+                [:login_events]
 
   # macOS cuts a unix socket path at 103 bytes (`Holder`). The tmux server's socket,
   # `<home>/tmux.sock`, is the one whose name is fixed, and tmux would fail on it only at its
@@ -895,6 +901,9 @@ defmodule CodingAgentFramework.Config do
     required = if node?, do: required ++ [:user, :commit], else: required
     missing = Enum.find(required, &(not Map.has_key?(fields, &1)))
     unknown = Enum.find(Map.keys(fields), &(not Map.has_key?(__MODULE__.__struct__(), &1)))
+
+    # A node runs no heavy command, so its list needs none of the hosts that its entries name.
+    placed = if node?, do: Map.delete(fields, :heavy), else: fields
 
     unread =
       cond do
@@ -1023,12 +1032,12 @@ defmodule CodingAgentFramework.Config do
         {:refused, {:bad, :quiet, bad}}
 
       # A heavy command placed on a host runs only on one the config declares (F-296).
-      (bad = heavy_host(fields)) != nil ->
+      (bad = heavy_host(placed)) != nil ->
         {:refused, {:bad, :heavy, {:no_host, bad}}}
 
       # A pool host takes only pool requests (F-370), so a host order or a host's resource
       # naming one would be refused `pool_host` at every lease (F-623's new-1, F-624).
-      (bad = heavy_pool_host(fields)) != nil ->
+      (bad = heavy_pool_host(placed)) != nil ->
         {name, i} = bad
         {:refused, {:bad, :heavy, {:pool_host, name, i}}}
 
@@ -1037,14 +1046,14 @@ defmodule CodingAgentFramework.Config do
 
       # A pool entry with no pool host to grant it would be refused at every run (F-396's
       # new-1), so the config is refused at start.
-      (i = no_pool_host(fields)) != nil ->
+      (i = no_pool_host(placed)) != nil ->
         {:refused, {:bad, :heavy, {:no_pool_host, i}}}
 
-      (unmet = unmet(fields)) != nil ->
+      (unmet = unmet(placed)) != nil ->
         {label, i} = unmet
         {:refused, {:bad, :heavy, {:unmet, label, i}}}
 
-      (no_fit = no_fit(fields)) != nil ->
+      (no_fit = no_fit(placed)) != nil ->
         {needs, i} = no_fit
         {:refused, {:bad, :heavy, {:no_fit, needs, i}}}
 
@@ -1681,12 +1690,12 @@ defmodule CodingAgentFramework.Config do
 
   @doc """
   The parts a node starts (`role: :node`, F-891), by their keys, in the tree's order: what its
-  host's logins and its delegates need, its end of the link to the instance, and what tells the
-  instance of the logins.
+  host's logins and its delegates need, the hooks with their listener and drain, its end of the
+  link to the instance, what tells the instance of the logins, and the reader of failed logins.
 
       iex> CodingAgentFramework.Config.node_parts()
-      [:reaper, :names, :cues, :acts, :stream, :logins, :registry, :transcripts, :sessions,
-       :link, :login_facts]
+      [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http, :intake_drain,
+       :registry, :transcripts, :sessions, :link, :login_facts, :login_events]
   """
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts

@@ -44,7 +44,8 @@ defmodule CodingAgentFramework.ToolHooks do
     not when the start waited on the trust dialog: that session starts without it.
 
   The framework's own `PreToolUse` callback (a move's drain) decides first, and a heavy
-  command's wrapper and a background command's closed stdin apply to what this one answers.
+  command's wrapper and a background command's closed stdin apply to what this one answers. On
+  another host's node `CodingAgentFramework.NodeRules` says what applies instead.
 
       defmodule App.Hooks do
         @behaviour CodingAgentFramework.ToolHooks
@@ -74,7 +75,15 @@ defmodule CodingAgentFramework.ToolHooks do
   @callback session_start(event :: Intake.start_event(), opts :: term, part) ::
               :pass | {:context, String.t()}
 
+  @doc """
+  Whether the app's `pre_tool_use/3` decides this call from the instance's state: its queue, its
+  records, its other agents. On another host's node (F-891) such a call is denied, and the rule is
+  not asked. An instance does not read this. A module without it says that no rule of its own does.
+  """
+  @callback reads_instance(event :: Intake.tool_event(), opts :: term) :: boolean
+
   @optional_callbacks pre_tool_use: 3, post_tool_use: 3, stop: 3, session_start: 3
+  @optional_callbacks reads_instance: 2
 
   @hooks [:pre_tool_use, :post_tool_use, :stop, :session_start]
 
@@ -103,5 +112,19 @@ defmodule CodingAgentFramework.ToolHooks do
     Map.new(implemented(module), fn hook ->
       {hook, fn event -> apply(module, hook, [event, opts, part]) end}
     end)
+  end
+
+  @doc """
+  Whether the module says that it decides `event` from the instance's state (`reads_instance/2`).
+
+      iex> CodingAgentFramework.ToolHooks.reads_instance?(nil, %{tool_name: "Bash"})
+      false
+  """
+  @spec reads_instance?({module, term} | nil, map) :: boolean
+  def reads_instance?(nil, _event), do: false
+
+  def reads_instance?({module, opts}, event) do
+    Code.ensure_loaded?(module) and function_exported?(module, :reads_instance, 2) and
+      module.reads_instance(event, opts)
   end
 end
