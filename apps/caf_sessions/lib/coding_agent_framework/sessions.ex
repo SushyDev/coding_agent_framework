@@ -386,7 +386,15 @@ defmodule CodingAgentFramework.Sessions do
   the app configured for it (F-286, the module doc's "A startup dialog"), kept on the row as
   `trust`, which a start or resume in the same folder that names none keeps; any other value,
   or one on a delegate or a worktree's start, is refused `{:bad, :trusted}` before any row. A
-  start in a worktree is trusted by that rule with no word from its caller. Options:
+  start in a worktree is trusted by that rule with no word from its caller.
+
+  `order:` is a key, a string of the caller's, unique for each start it asks for (F-891,
+  `StartLink.tla`'s rule 2). It is written on the row with the start, and a start whose key the
+  row has is refused `{:order_made, key}`, whatever became of that start. So a caller that lost
+  the answer may call again with the same key, and at most one process is made. Any other value
+  is refused `{:bad, :order}`. A start that names none leaves the row with none.
+
+  Options:
   `:timeout`, to which a worktree's start adds its setup's deadline and its git commands'
   bounds (`start_wait/2` is the whole); and `:caller_deadline`, wall-clock ms on this
   `Sessions`' `clock:`, the last moment the caller takes the start to be in time. A start `Sessions` takes from its mailbox at or
@@ -1364,7 +1372,8 @@ defmodule CodingAgentFramework.Sessions do
   # again by the claim and inside the row's own write, so a start whose steps outlast its caller
   # writes no row.
   defp handle_request({{:start, name, account, launch, resume, by}, timeout}, from, state) do
-    with :ok <- free(state, name),
+    with :ok <- not_made(state, name, launch[:order]),
+         :ok <- free(state, name),
          :ok <- in_time(state, name, by),
          launch = model(state, name, resume, launch),
          launch = title(state, name, launch),
@@ -4039,6 +4048,19 @@ defmodule CodingAgentFramework.Sessions do
 
   defp in_time(_state, _name, _by), do: {:refused, {:bad, :caller_deadline}}
 
+  # F-891 (`StartLink.tla`, rule 2). Read before `free/2`, so the answer names the order while its
+  # start still runs too. The row's write comes in the same call, so no second start is between.
+  defp not_made(_state, _name, nil), do: :ok
+
+  defp not_made(state, name, order) when is_binary(order) and order != "" do
+    case Table.get(state.db, state.host.name, name) do
+      %{start_order: ^order} -> {:refused, {:order_made, order}}
+      _ -> :ok
+    end
+  end
+
+  defp not_made(_state, _name, _order), do: {:refused, {:bad, :order}}
+
   defp free(state, name) do
     case Table.get(state.db, state.host.name, name) do
       nil ->
@@ -4637,6 +4659,7 @@ defmodule CodingAgentFramework.Sessions do
       effort: launch[:effort],
       effort_source: if(launch[:effort], do: "launch"),
       title: launch[:title],
+      start_order: launch[:order],
       repo: place.tree && place.tree.project.repo,
       branch: place.tree && place.tree.branch
     }
