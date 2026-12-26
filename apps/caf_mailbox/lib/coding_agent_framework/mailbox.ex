@@ -850,6 +850,22 @@ defmodule CodingAgentFramework.Mailbox do
     do: call(mailbox, {:open_to, to, Keyword.get(opts, :status, :open)}, opts)
 
   @doc """
+  `open_to/3` of each of `names` and `answer_to/3` of each of `keys`, in one call (F-927):
+  `{:ok, %{open: ids by name, answers: rows by key}}`. A name with no open row has `[]`. A key
+  with no answer yet is left out. `Delegates`' settle asks this once for all its rows, and asks
+  `open_to/3` again of a row it is about to act on.
+
+      Mailbox.due(mailbox, ["app-fix", "app-idle"], [brief_uuid])
+      #=> {:ok, %{open: %{"app-fix" => [42], "app-idle" => []},
+      #=>   answers: %{brief_uuid => %{id: 40, status: "delivered", …}}}}
+  """
+  @spec due(GenServer.server(), [String.t()], [String.t()], keyword) ::
+          {:ok, %{open: %{String.t() => [integer]}, answers: %{String.t() => map}}}
+          | {:refused, term}
+          | {:unknown, term}
+  def due(mailbox, names, keys, opts \\ []), do: call(mailbox, {:due, names, keys}, opts)
+
+  @doc """
   What was stored since row `above` (F-654): `{:ok, %{last: id, to: names}}`, `last` the newest
   row's id (0 with none) and `to` the addressees of the rows above `above`, each once. With
   `above` nil, `to` is `:all`: a reader with no mark reads every name itself. `Delegates`' seat
@@ -1213,6 +1229,7 @@ defmodule CodingAgentFramework.Mailbox do
     :asked,
     :reply,
     :open_to,
+    :due,
     :stored_after,
     :held,
     :pending,
@@ -1720,7 +1737,7 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp handle_request({:answer_to, key}, _from, s),
-    do: {:reply, shown(holder(s, Table.answer(s.db, key), 16) || {:refused, :no_answer}), s}
+    do: {:reply, answer_shown(s, key), s}
 
   # The checks of a reload or a reconnect read here, its write in a task that answers the caller
   # itself: the turn read again in the Inlet's step, as a typed row's is (`type_line/4`).
@@ -1825,11 +1842,17 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:open_to, to, which}, _from, s) do
     ids =
       for %{to_agent: ^to} = m <- Table.open_rows(s.db),
-          (which == :open and not (m.status == "queued" and quiet?(m))) or
-            m.status == "sending",
+          (which == :open and holds?(m)) or m.status == "sending",
           do: m.id
 
     {:reply, {:ok, ids}, s}
+  end
+
+  defp handle_request({:due, names, keys}, _from, s) do
+    held = for m <- Table.open_rows(s.db), holds?(m), do: m
+    ids = Enum.group_by(held, & &1.to_agent, & &1.id)
+    answers = for key <- keys, {:ok, row} <- [answer_shown(s, key)], into: %{}, do: {key, row}
+    {:reply, {:ok, %{open: Map.new(names, &{&1, Map.get(ids, &1, [])}), answers: answers}}, s}
   end
 
   defp handle_request({:held, at}, _from, s), do: {:reply, {:ok, held_now(s, at)}, s}
@@ -2093,6 +2116,9 @@ defmodule CodingAgentFramework.Mailbox do
     stored_quietly(s, put(s, Map.put(row, :reply_to, "key:notify:#{id}")))
     {:reply, {:ok, {:asked, id}}, s, {:continue, :settle}}
   end
+
+  defp answer_shown(s, key),
+    do: shown(holder(s, Table.answer(s.db, key), 16) || {:refused, :no_answer})
 
   defp shown({:refused, _} = refused), do: refused
 
@@ -3646,6 +3672,9 @@ defmodule CodingAgentFramework.Mailbox do
   defp carrier(rows), do: Enum.find(rows, &(&1.status == "queued" and not quiet?(&1)))
 
   defp quiet?(m), do: m.wake == 0
+
+  # Whether an open row holds its addressee's stop, end and seat (`open_to/3`).
+  defp holds?(m), do: not (m.status == "queued" and quiet?(m))
 
   # The rows a mark of `m` carries (`Delivery.tla`'s `Rides`, F-488, F-638): every other row due
   # to its addressee, each framed with its own delivery mark, so N rows due cost the agent one
