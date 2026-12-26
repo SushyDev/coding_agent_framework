@@ -1596,6 +1596,25 @@ defmodule CodingAgentFramework.SurfaceTest do
              tree.agents
   end
 
+  test "build_node asks the tree's builder, which knows only the hosts a node is to run on",
+       ctx do
+    commit = String.duplicate("a", 40)
+    times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
+    build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
+    {:ok, config} = Config.new([node_build: build] ++ ctx.fields)
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
+    assert is_pid(parts.node_build)
+
+    assert CodingAgentFramework.build_node(ctx.i, "box", commit) ==
+             {:refused, {:not_a_node, "box"}}
+  end
+
+  test "build_node in a tree with no node_build is refused", ctx do
+    start(ctx.config)
+    commit = String.duplicate("a", 40)
+    assert CodingAgentFramework.build_node(ctx.i, "box", commit) == {:refused, :no_node_build}
+  end
+
   test "Mains holds the project's checkout and serves start_main", ctx do
     parts = start(ctx.config)
     checkout = ctx.config.projects["app"].repo
@@ -1752,8 +1771,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # An account's record marks and moves its delegates (F-416b), and starts a delegate's start
     # waiting at a usage limit once it reads room (F-503b).
     "usage" => [:scheduler, :limits, :delegates],
-    # A run's or a job's end is a held wait's (F-888).
-    "jobs" => [:scheduler, :waits],
+    # A run's or a job's end is a held wait's (F-888), and a node's build waits for its job (F-891).
+    "jobs" => [:scheduler, :waits, :node_build],
     "runs" => [:runs_results, :waits],
     # An allow once message's delivery starts its grant's window (F-691).
     "mailbox" => [:delegates, :mover, :prompts, :refusals],

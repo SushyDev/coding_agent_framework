@@ -188,6 +188,20 @@ defmodule CodingAgentFramework.ConfigTest do
              {:refused, {:bad, :repo_acts, {"kb", {"land", :argv}}}}
   end
 
+  test "node_build is checked whole by the build's own check, and names a declared project" do
+    assert {:ok, %Config{node_build: nil}} = new([])
+    times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
+    build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
+    app = %{origin: "/src/app", trunk: "main", setup: [], setup_timeout: 1_000, env: %{}}
+
+    assert {:ok, %Config{node_build: ^build}} = new(node_build: build, projects: %{"app" => app})
+
+    assert new(node_build: %{build | out: "/rel"}, projects: %{"app" => app}) ==
+             {:refused, {:bad, :node_build, {:bad, :out}}}
+
+    assert new(node_build: build) == {:refused, {:bad, :node_build, {:unknown_project, "app"}}}
+  end
+
   test "handover is checked whole by the queue's own check, and there is none by default" do
     assert {:ok, %Config{handover: nil}} = new([])
     handover = %{release: "2.1.322", agents: %{"app-main" => %{model: "m-1"}}}
