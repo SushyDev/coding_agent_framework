@@ -187,7 +187,8 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
       # The start of `s0` failed, and the one that was asked to stop did not.
       release(c, @b, :dies)
       assert %{began: [_, _, "2", _]} = read(c)
-      keep(c, env: [{"CAF_KEEPER_WAIT", "0"}])
+      # It starts at once: the agent that the node left holds no lock of the keeper's.
+      assert %{code: 1} = keep(c, env: [{"CAF_KEEPER_WAIT", "0"}])
       assert %{began: [_, _, "2", _]} = read(c)
       File.rm!(node(c, "failed"))
     end

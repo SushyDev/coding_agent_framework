@@ -205,8 +205,14 @@ fi
 
 watch
 # Its own path and not the link's: a switch must not change what a running node reads.
-# shellcheck disable=SC2016 # The shell that becomes the node reads these.
-/bin/sh -c 'echo $$ >&6; exec "$@" 3<&- 6>&- 8>&-' caf-node "$node/releases/$current/$command" "$@" &
+#
+# This shell itself closes the three and becomes the node. macOS's `/bin/sh` leaves a copy of what an
+# `exec` closes, which an agent of the node would hold on to. That one only says whose child it is.
+(
+  # shellcheck disable=SC2016 # It is for the inner shell.
+  /bin/sh -c 'echo $PPID' >&6 3<&- 8>&-
+  exec "$node/releases/$current/$command" "$@" 3<&- 6>&- 8>&-
+) &
 child=$!
 kill_after "$opens" open
 ended
