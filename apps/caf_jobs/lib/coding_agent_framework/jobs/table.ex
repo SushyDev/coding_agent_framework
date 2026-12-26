@@ -40,6 +40,9 @@ defmodule CodingAgentFramework.Jobs.Table do
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
       iex> CodingAgentFramework.Jobs.Table.get(db, "j1")
       nil
+
+  `copy` names the copy the job runs in on its host (F-923). A row without one runs in the copy
+  its `name` names, as every row did before: `copy/1` reads either.
   """
 
   alias CodingAgentFramework.Jobs.History
@@ -47,9 +50,10 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
               retry_at argv cancel history began clone run stale record key starter log fetched
-              woke caller owner changed)a
+              woke caller owner changed copy)a
   # A file made before a column gains it; a newer file already has it.
   @added [
+    "copy TEXT",
     "worktree TEXT",
     "lease INTEGER",
     "reason TEXT",
@@ -95,7 +99,8 @@ defmodule CodingAgentFramework.Jobs.Table do
     WHERE woke IS NULL AND key IS NOT NULL
       AND state IN ('exited', 'timedout', 'canceled', 'lost', 'refused', 'interrupted');
   CREATE INDEX IF NOT EXISTS jobs_cloned ON jobs(clone) WHERE clone IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS jobs_open_copy ON jobs(host, project, name)
+  DROP INDEX IF EXISTS jobs_open_copy;
+  CREATE INDEX IF NOT EXISTS jobs_open_in_copy ON jobs(host, project, COALESCE(copy, name))
     WHERE state IN ('asked', 'starting', 'running');
   """
   # A run's jobs (F-905), by the text `of_run/2` compares, so SQLite finds a job with no `run` too.
@@ -233,6 +238,19 @@ defmodule CodingAgentFramework.Jobs.Table do
   end
 
   @doc """
+  The name of the copy a job's row, or its place, names: its `copy`, else its `name` (F-923).
+
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {Table.copy(%{name: "w", copy: "+copy-1"}), Table.copy(%{name: "w", copy: nil})}
+      {"+copy-1", "w"}
+      iex> Table.copy(%{name: "w"})
+      "w"
+  """
+  @spec copy(map) :: String.t()
+  def copy(%{copy: copy}) when is_binary(copy), do: copy
+  def copy(%{name: name}), do: name
+
+  @doc """
   The id of another row of `row`'s copy that may still start, runs, or ran with its end not yet
   read (`asked`, `starting` or `running`), or nil (F-869). Of several, it is the one whose last
   write is the oldest. A run `alone` is refused while there is one.
@@ -248,10 +266,10 @@ defmodule CodingAgentFramework.Jobs.Table do
   @spec open_beside(db, map) :: String.t() | nil
   def open_beside(db, row) do
     where =
-      "host = ?1 AND project = ?2 AND name = ?3 AND id <> ?4 " <>
+      "host = ?1 AND project = ?2 AND COALESCE(copy, name) = ?3 AND id <> ?4 " <>
         "AND state IN ('asked', 'starting', 'running') ORDER BY rowid LIMIT 1"
 
-    case Store.select(db, "jobs", [:id], where, [row.host, row.project, row.name, row.id]) do
+    case Store.select(db, "jobs", [:id], where, [row.host, row.project, copy(row), row.id]) do
       [%{id: id}] -> id
       [] -> nil
     end
@@ -308,13 +326,15 @@ defmodule CodingAgentFramework.Jobs.Table do
       iex> row = %{id: "j1", host: "h", project: "p", name: "w", worktree: "/w", state: "asked"}
       iex> Table.put(db, row)
       iex> Table.put(db, %{row | id: "j2", name: "v", state: "exited"})
-      iex> Table.live_copies(db, "h")
-      [{"p", "w"}]
+      iex> Table.put(db, Map.merge(row, %{id: "j3", copy: "+copy-1"}))
+      iex> db |> Table.live_copies("h") |> Enum.sort()
+      [{"p", "+copy-1"}, {"p", "w"}]
   """
   @spec live_copies(db, String.t()) :: [{String.t(), String.t()}]
   def live_copies(db, host) do
     where = "host = ?1 AND state IN ('asked', 'starting', 'running')"
-    for r <- Store.select(db, "jobs", [:project, :name], where, [host]), do: {r.project, r.name}
+    rows = Store.select(db, "jobs", [:project, :name, :copy], where, [host])
+    for r <- rows, do: {r.project, copy(r)}
   end
 
   @doc """

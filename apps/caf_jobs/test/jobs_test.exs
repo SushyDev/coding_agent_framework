@@ -134,7 +134,8 @@ defmodule CodingAgentFramework.JobsTest do
   end
 
   defp run(c, id, host, args, opts \\ []) do
-    where = %{host: host, project: "p", name: "w"}
+    {copy, opts} = Keyword.pop(opts, :copy)
+    where = %{host: host, project: "p", name: "w", copy: copy}
     opts = Keyword.merge([timeout: 10_000, start_timeout: 2_000, interval: 50], opts)
     Jobs.run(c.jobs, id, where, c.wt, [c.bash, Path.join(c.dir, "job") | args], opts)
   end
@@ -280,6 +281,34 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, %{job: "jl", end: {:exit, 4}}} = late(jobs)
     assert {:ok, %{state: "exited"} = row} = Jobs.settle(jobs, "jl")
     assert Jobs.changed(row) == {:ok, %{count: 1, paths: ["a.txt"]}}
+  end
+
+  test "a job runs in the copy its row names, and its late end is compared and fetched there",
+       c do
+    opts = [alone: true, copy: "+copy-1", fetch: ["n.txt"]]
+    copy = Path.join(c.dir, "box/copies/p/+copy-1/app_alpha")
+    task = Task.async(fn -> run(c, "jc", "box", ~w(writewait a.txt job), opts) end)
+    {:ok, _} = pid(c, 1)
+    {:ok, _} = await(fn -> if row(c, "jc").state == "running", do: {:ok, 1} end, scaled(5_000))
+    assert %{name: "w", copy: "+copy-1"} = row(c, "jc")
+    # Another job of the worktree, alone, does not find the first one in its own copy.
+    assert {:refused, {:copy_busy, "jc"}} = run(c, "jd", "box", ~w(exit 0), opts)
+    assert {:ok, %{exit: 0}} = run(c, "je", "box", ~w(exit 0), alone: true)
+
+    stop_supervised!(Jobs)
+    Task.shutdown(task, :brutal_kill)
+    # What the job is to fetch; the compare leaves it out.
+    File.write!(Path.join(copy, "n.txt"), "job\n")
+    File.write!(Path.join(c.dir, "fifo"), "0\n")
+    {:ok, _} = read_when(Path.join(c.dir, "box/jobs/jc.exit"), "0\n", scaled(5_000))
+    jobs = start_supervised!({Jobs, c.opts})
+
+    assert {:ok, %{job: "jc", end: {:exit, 0}}} = late(jobs)
+    assert {:ok, %{state: "exited"} = row} = Jobs.settle(jobs, "jc")
+    assert Jobs.changed(row) == {:ok, %{count: 1, paths: ["a.txt"]}}
+    assert {:ok, :done} = Jobs.fetch(jobs, "jc", sync_timeout: scaled(5_000))
+    assert File.read!(Path.join(c.wt, "n.txt")) == "job\n"
+    refute File.exists?(Path.join(c.dir, "box/copies/p/w/app_alpha/n.txt"))
   end
 
   test "NoEditLost: an edit made in the worktree during the job is kept, as a conflict", c do

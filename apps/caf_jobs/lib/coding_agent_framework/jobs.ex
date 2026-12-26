@@ -319,7 +319,13 @@ defmodule CodingAgentFramework.Jobs do
   # A day, in ms (F-576): `start/6`'s longest timeout.
   @max_timeout 24 * 3_600_000
 
-  @type where :: %{host: String.t(), project: String.t(), name: String.t()}
+  @typedoc "A job's place. `copy` names its copy; without it, `name` does (F-923)."
+  @type where :: %{
+          required(:host) => String.t(),
+          required(:project) => String.t(),
+          required(:name) => String.t(),
+          optional(:copy) => String.t() | nil
+        }
 
   @doc """
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table);
@@ -951,7 +957,8 @@ defmodule CodingAgentFramework.Jobs do
   def await_turn(jobs, id, ms) do
     with {:ok, config} <- call(jobs, {:config, :run}),
          {:ok, %{host: host} = row} when host not in [nil, ""] <- row_of(jobs, id) do
-      Copies.await_free(config.copies, %{host: host, project: row.project, name: row.name}, ms)
+      copy = %{host: host, project: row.project, name: Table.copy(row)}
+      Copies.await_free(config.copies, copy, ms)
     else
       {:ok, %{}} -> {:refused, {:no_host, id}}
       other -> other
@@ -1043,7 +1050,7 @@ defmodule CodingAgentFramework.Jobs do
 
   # A run places new work on the host (`:place`); every later read reaches the work placed.
   defp context_of(config, id, where, start, mode) do
-    where = %{host: where.host, project: where.project, copy: where.name}
+    where = %{host: where.host, project: where.project, copy: Table.copy(where)}
 
     with {:ok, %{base: b} = ctx} <-
            Held.context(config, Map.merge(where, %{kind: "jobs", name: id, run: id}), start, mode),
@@ -1146,7 +1153,7 @@ defmodule CodingAgentFramework.Jobs do
 
   # The copy a pool job holds, alone or not, as the grant compares it (F-400, F-402):
   # `busy/2`'s project and name, the host being the grant's.
-  defp copy_key(where), do: JSON.encode!([where.project, where.name])
+  defp copy_key(where), do: JSON.encode!([where.project, Table.copy(where)])
 
   # F-874: a call to `Jobs` that gave up may still be read by it later, so the row may come to
   # read `starting` for a job this process will not send. This write follows that call from the
@@ -1857,6 +1864,7 @@ defmodule CodingAgentFramework.Jobs do
       host: if(ctx, do: where.host, else: ""),
       project: where.project,
       name: where.name,
+      copy: where[:copy],
       state: "asked",
       worktree: worktree
     }
