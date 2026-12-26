@@ -11,6 +11,22 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
 
   @caller "41 x"
 
+  defmodule EndedJobs do
+    # `Jobs` for one run with these jobs, the first of them ended.
+    @moduledoc false
+    use GenServer
+
+    def start_link(jobs), do: GenServer.start_link(__MODULE__, jobs)
+
+    @impl true
+    def init(jobs), do: {:ok, jobs}
+
+    @impl true
+    def handle_call({:of_run, _}, _from, jobs), do: {:reply, jobs, jobs}
+    def handle_call({:result, _}, _from, jobs), do: {:reply, {:ok, hd(jobs)}, jobs}
+    def handle_call(_other, _from, jobs), do: {:reply, {:unknown, :stand_in}, jobs}
+  end
+
   setup do
     dir = test_dir()
     me = self()
@@ -71,7 +87,7 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
   end
 
   # A cut run's row, once `answer` was called for it.
-  defp settle(c, answer, more \\ []) do
+  defp settle(c, answer, more) do
     follow = follow(c, more)
     sent(follow)
     :ok = Follow.mark_cut(follow, [@caller])
@@ -115,14 +131,61 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
     assert Follow.results(follow, "run-1", {:unwritten, "late"}) == {:refused, :not_owed}
   end
 
-  test "a run that ended before the mark owes its results too", c do
+  # A run whose lost job, `run-1`, was asked again as `run-1-2`, which waits in the queue.
+  defp asked_again(follow) do
+    sent(follow)
+    spec = %{where: %{}, worktree: "/w", argv: ["x"], opts: []}
+    :ok = Follow.job(follow, "run-1", "run-1-2", spec)
+    assert %{state: "sent", job: "run-1-2"} = row(follow)
+    :ok = Follow.mark_cut(follow, [@caller])
+  end
+
+  # The log of `run-1`: `log/2` has none of another job.
+  defp its_log(run) do
+    {:ok, path} = run.log
+    {:ok, File.read!(path) |> String.replace("\n", " ")}
+  end
+
+  test "a cut run that goes back to its lost job gives the app that job's log", c do
+    follow = follow(c)
+    asked_again(follow)
+    :ok = Follow.sent(follow, "run-1", "run-1", 1)
+    :ok = ended(follow)
+    results(c, follow, &its_log/1)
+    assert %{job: "run-1", results_text: "one two ", results_why: nil} = settled(follow)
+  end
+
+  test "so does one whose stream was cut first: the follow finds the lost job's end", c do
+    row = %{lease: 1, host: "box", stale: nil, code: nil}
+    lost = Map.merge(row, %{id: "run-1", state: "exited", code: 2, began: 1})
+    asked = Map.merge(row, %{id: "run-1-2", state: "interrupted", began: nil})
+    jobs = start_supervised!({EndedJobs, [lost, asked]})
+    follow = follow(c, jobs: jobs)
+    asked_again(follow)
+    Follow.check(follow)
+    assert %{job: "run-1", line: "ended exit 2" <> _} = at_end(follow)
+
+    # Started once the results are owed, as it reads them then and gets no cue here.
+    results(c, follow, &its_log/1)
+    assert %{results_text: "one two ", results_why: nil} = settled(follow)
+  end
+
+  # The row once the follow read the run's end, read again at each cue of the follow.
+  defp at_end(follow) do
+    with %{state: "sent"} <- row(follow) do
+      assert_receive {:cue, %{topic: "runs"}}, scaled(10_000)
+      at_end(follow)
+    end
+  end
+
+  test "a run that ended before the mark is not marked, and owes nothing", c do
     follow = follow(c)
     sent(follow)
     :ok = ended(follow)
     assert_received {:told, %{what: :ended}}
-    assert %{results: nil} = row(follow)
-    :ok = Follow.mark_cut(follow, [@caller])
-    assert %{results: "owed"} = row(follow)
+    assert Follow.mark_cut(follow, [@caller]) == {:refused, {:ended, ["run-1"]}}
+    assert %{results: nil, cut_at: nil} = row(follow)
+    assert Follow.owed(follow) == {:ok, []}
   end
 
   test "nothing is owed without data, without a cut, or for an app that writes none", c do

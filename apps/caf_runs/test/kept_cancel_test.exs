@@ -7,8 +7,9 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Runs, Shell}
-  alias CodingAgentFramework.Runs.Follow
+  alias CodingAgentFramework.{Runs, Shell, Store}
+  alias CodingAgentFramework.Runs.{Follow, Table}
+  alias CodingAgentFramework.Store.Places
 
   defmodule StandIn do
     # Starts a followed run and holds its stream. It tells the test of each cancel ask, and
@@ -160,7 +161,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
   end
 
   # F-888, `ScriptCut.tla`'s Mark: by the caller alone, once, and no cancel.
-  test "a cut marks the runs of its callers, ended ones too, and cancels nothing" do
+  test "a cut marks the runs of its callers, all or none, and cancels nothing" do
     dir = test_dir()
     follow = follow(dir, job("running"), [])
 
@@ -168,20 +169,58 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
         do: {:ok, %{cut_at: nil}} = Follow.ask(follow, run(id, caller))
 
     assert :ok = Follow.ended(follow, "run-t2", "ended", "ended exit 0")
-    assert :ok = Follow.mark_cut(follow, ["41 x", "42 x", "9 none"])
+
+    # One that ended first may have told its end, so its command goes on, with no run marked.
+    ended = {:refused, {:ended, ["run-t2"]}}
+    assert Follow.mark_cut(follow, ["41 x", "42 x"]) == ended
+    for id <- ["run-t1", "run-t2"], do: {:ok, %{cut_at: nil}} = Follow.row(follow, id)
+
+    assert :ok = Follow.mark_cut(follow, ["41 x", "9 none"])
 
     assert {:ok, %{cut_at: at, cancel: nil, state: "queued"} = first} =
              Follow.row(follow, "run-t1")
 
     assert is_integer(at)
-    assert {:ok, %{cut_at: ended_at, state: "ended"}} = Follow.row(follow, "run-t2")
-    assert is_integer(ended_at)
     assert {:ok, %{cut_at: nil}} = Follow.row(follow, "run-t3")
 
-    # Asked again, as after a mark with no answer: the first one stays.
+    # Asked again, as after a mark with no answer: the first one stays, also past the run's end.
     assert :ok = Follow.mark_cut(follow, ["41 x"])
     assert Follow.row(follow, "run-t1") == {:ok, first}
+    assert :ok = Follow.ended(follow, "run-t1", "ended", "ended exit 0")
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+    assert {:ok, %{cut_at: ^at, state: "ended"}} = Follow.row(follow, "run-t1")
     refute_received {:jobs_cancel, _}
+  end
+
+  test "a mark that fails between two runs of one command marks neither" do
+    dir = test_dir()
+    follow = follow(dir, job("running"), [])
+    for id <- ["run-t1", "run-t2"], do: {:ok, _} = Follow.ask(follow, run(id, "41 x"))
+    {:ok, db} = Table.open(Path.join([dir, "follow", Places.file(:runs)]))
+    marks = fn -> for row <- Table.all(db), do: row.cut_at end
+
+    # The second mark fails, whichever run it is of.
+    Store.query(
+      db,
+      "CREATE TRIGGER second BEFORE INSERT ON runs WHEN NEW.cut_at IS NOT NULL AND " <>
+        "EXISTS (SELECT 1 FROM runs WHERE cut_at IS NOT NULL) " <>
+        "BEGIN SELECT RAISE(ABORT, 'no second mark'); END",
+      []
+    )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:unknown, {:exit, _}} = Follow.mark_cut(follow, ["41 x"])
+      stop_supervised!(:follow)
+    end)
+
+    assert marks.() == [nil, nil]
+
+    Store.query(db, "DROP TRIGGER second", [])
+    follow = follow(dir, job("running"), [], :again)
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+    assert [at, other] = marks.()
+    assert is_integer(at) and is_integer(other)
+    Exqlite.Sqlite3.close(db)
   end
 
   test "a cancel that gets no answer is asked once, says so, and its mark stays" do

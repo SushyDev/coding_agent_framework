@@ -8,18 +8,21 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
      sent it once its parent reads as stopped. The host is read until all are stopped, for
      `still:` ms at most.
   2. **Look.** With nothing moving, `look:` says whether the command still only waits.
-  3. **Mark.** The command's row says `cut`, and then `mark:` marks the runs of its clients.
+  3. **Mark.** The command's row says `cut`, and then `mark:` marks the runs of its clients. It is
+     refused when one of them had ended: the command then does its work after that run.
   4. **KILL**, one by one from the bottom up, for `rounds:` rounds.
 
-  When 1 or 2 says no, fails or passes its bound, every process that was sent a SIGSTOP gets
-  SIGCONT, from the bottom up, and the answer says that the command works.
+  When 1 or 2 says no, fails or passes its bound, or the mark is refused, every process that was
+  sent a SIGSTOP gets SIGCONT, from the bottom up, and the answer says that the command works. A mark
+  with no answer may have been made, so the command stands still until it is asked again.
 
   **Why from the bottom up.** When a process ends and leaves a process group below it orphaned with
   a stopped member, the kernel sends that group SIGHUP and SIGCONT, and a trap would run. And a
   shell with `set -m` that runs while its child is stopped goes on without it.
 
   What it sends is on the row first, so a restart goes on from it: `stilling` lets the command go
-  on (`let_go/2`), and `cut` ends it. Each signal checks the pid and the start time as it is sent.
+  on (`let_go/2`), and `cut` asks the mark again, which decides. Each signal checks the pid and the
+  start time as it is sent.
   """
 
   alias CodingAgentFramework.Backgrounds.{Bounded, Processes, Stop, Tree}
@@ -36,7 +39,7 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
   @spec run(map) :: {:ok, map} | {:refused, {:works, term}} | {:unknown, term}
   def run(%{stop: "stilling", look: nil} = c), do: let_go(c, :restarted)
   def run(%{stop: "stilling"} = c), do: still(c, [], now() + c.still)
-  def run(%{stop: "cut", round: 0} = c), do: again(c)
+  def run(%{stop: "cut", round: 0} = c), do: mark(c)
   def run(%{stop: "cut"} = c), do: kill(c, now())
 
   # Spec actions Still, Look and GiveUp.
@@ -96,22 +99,13 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
     end
   end
 
-  # After a restart all of it is still stopped, unless somebody else let it go on.
-  defp again(c) do
-    with {:ok, read, tree} <- Stop.host(c) do
-      if Enum.all?(tree.down, &stopped?(read, &1)),
-        do: mark(c),
-        else: let_go(c, :went_on)
-    else
-      {_, why} -> {:unknown, {:still, why}}
-    end
-  end
-
-  # Spec action Mark. Until it is done, nothing is ended.
+  # Spec action Mark. Until it is done, nothing is ended. Refused, nothing was marked, so the command
+  # is the one that goes on from its run's end.
   defp mark(c) do
     case c.clients == [] || c.mark.(Stop.callers(c)) do
       ok when ok in [true, :ok] -> kill(c, now())
-      {_, why} -> {:unknown, {:still, {:mark, why}}}
+      {:refused, why} -> let_go(c, why)
+      {:unknown, why} -> {:unknown, {:still, {:mark, why}}}
     end
   end
 

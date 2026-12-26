@@ -870,15 +870,41 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
       neighbor_lives(ctx)
     end
 
-    test "that a restart finds after its look, but that runs, goes on with no mark", ctx do
+    test "whose run had ended before the mark goes on", ctx do
+      c = script(ctx)
+      frozen(ctx, c, "cut", [List.last(c.held)])
+      test = self()
+
+      part(ctx,
+        mark: fn _callers ->
+          send(test, {:mark, for(%{pid: pid} <- c.held, do: read(ctx).procs[pid].stopped)})
+          {:refused, {:ended, ["run-1"]}}
+        end
+      )
+
+      settled(ctx, c.id, &(&1.stop == nil))
+      assert_received {:mark, [true, true]}
+      goes_on(ctx, c)
+    end
+
+    # Somebody else let it go on. Its run may be marked already, so the mark decides, not the read.
+    test "that a restart finds after its look, but that runs, is ended once it is marked", ctx do
       c = script(ctx)
       found = Stop.found(%{stored: c.held, clients: [List.last(c.held)]})
       Table.update(ctx.rows, c.id, stop: "cut", stop_round: 0, stop_found: found)
       test = self()
-      part(ctx, mark: &send(test, {:mark, &1}))
-      settled(ctx, c.id, &(&1.stop == nil))
-      refute_received {:mark, _}
-      goes_on(ctx, c)
+
+      part(ctx,
+        mark: fn callers ->
+          send(test, {:mark, callers})
+          :ok
+        end
+      )
+
+      settled(ctx, c.id, &(&1 == nil))
+      assert_received {:mark, [_kid]}
+      refute runs?(ctx, c.pid) or runs?(ctx, c.kid)
+      neighbor_lives(ctx)
     end
   end
 end

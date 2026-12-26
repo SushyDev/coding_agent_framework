@@ -165,7 +165,11 @@ defmodule CodingAgentFramework.MoverCutsTest do
         end
       end
 
-      cut = fn _task, look -> send(me, {:look, look.()}) && @ended end
+      cut = fn _task, look ->
+        send(me, {:look, look.()})
+        @ended
+      end
+
       run(%{parts(cut: cut, open: open) | waiting: waiting}, ["b1"])
       assert_received {:look, says}
       says

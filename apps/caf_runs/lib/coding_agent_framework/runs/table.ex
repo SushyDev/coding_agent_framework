@@ -103,6 +103,10 @@ defmodule CodingAgentFramework.Runs.Table do
   @spec put(db, map) :: :ok
   def put(db, row), do: Store.upsert(db, "runs", Enum.map(@columns, &{&1, Map.get(row, &1)}))
 
+  @doc "Writes the rows in one transaction, so all of them are written or none."
+  @spec put_all(db, [map]) :: :ok
+  def put_all(db, rows), do: Store.transaction(db, fn -> Enum.each(rows, &put(db, &1)) end)
+
   @doc """
   A run's spec as the row's `spec` keeps it: the term in base64, which a home move declares and
   decodes (`HomeMove.Encoded`). `spec/1` reads it back.

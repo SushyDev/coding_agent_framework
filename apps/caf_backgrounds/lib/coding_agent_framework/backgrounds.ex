@@ -135,8 +135,8 @@ defmodule CodingAgentFramework.Backgrounds do
   `caf-run` file, without which no client is seen. `runs:` is a function of clients' callers,
   `"<pid> <start>"` each, that answers as `Runs.Follow.called/2`. `open_runs:` is one of the same
   callers that answers as `Runs.Open.callers/3`; without it no run is seen. For a cut, `mark:` is a
-  function of the same callers that marks their runs as cut and answers `:ok` or
-  `{:unknown, reason}`; without it none is marked. `stop_still:` (#{@stop_still}) and `stop_look:`
+  function of the same callers that marks their runs as cut and answers as
+  `Runs.Follow.mark_cut/2`; without it none is marked. `stop_still:` (#{@stop_still}) and `stop_look:`
   (#{@stop_look}) are its bounds in ms. `caf:` is the framework's own pid, this VM's by default on a
   local host. `cuts:` is the app's `{module, opts}` that says which commands only wait
   (`Backgrounds.Cuts`), nil by default.
@@ -275,7 +275,7 @@ defmodule CodingAgentFramework.Backgrounds do
   |---|---|
   | `{:ok, %{stopped: true, runs: runs, spared: []}}` | It was ended, as `stop/5` says it. A run that goes on is `:not_known` in `runs` |
   | `{:ok, %{gone: true}}` | Nothing of it ran |
-  | `{:refused, {:works, why}}` | It goes on: every process that was stopped was sent a SIGCONT. `why` is the look's, or `{:not_stopped, processes}`, `{:stopped, processes}` when somebody else had stopped them, `{:protected, spared}`, `{:look, why}`, or why the host or the store did not answer |
+  | `{:refused, {:works, why}}` | It goes on: every process that was stopped was sent a SIGCONT. `why` is the look's, or `{:not_stopped, processes}`, `{:stopped, processes}` when somebody else had stopped them, `{:protected, spared}`, `{:look, why}`, `{:ended, ids}` when a run it waited for had ended before the mark, or why the host or the store did not answer |
   | `{:refused, {:stop, state}}` | A stop or a cut of it is on its row already |
   | `{:refused, :no_task}`, `{:refused, {:no_pid, works}}` | As `stop/5` |
   | `{:unknown, {:still, reason}}` | Some of it may stand still. Its row keeps that, and it is let go or ended at a later check, each `retry:` ms |
