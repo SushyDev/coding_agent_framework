@@ -8627,8 +8627,8 @@ looks whether the wrapper is still there, marks the run's row, and only then sen
 owed on that row, with one deadline, and may run twice. It checks that only one of the two writes
 (`OneWriter`), that no script goes on from a wrapper the move ended (`SeesNoCut`) or is cut at its results
 (`WorkIsNotCut`), that the run is kept, that nothing stays stopped, and that the agent is woken with a true
-word. Breaks: `NoStill`, `WrapperFirst`, `NoLook`, `KillFirst`, `LeftStill`, `AlwaysCallback`, `WakeFirst`,
-`NoDeadline`, `OwedInMemory` and `SaidWritten`.
+word. Breaks: `NoStill`, `WrapperFirst`, `NoLook`, `KillFirst`, `MarkFirst`, `ParentFirst`, `ContFirst`,
+`LeftStill`, `NoStillBound`, `ContStopped`, `AlwaysCallback`, `WakeFirst`, `NoDeadline`, `OwedInMemory` and `SaidWritten`.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
