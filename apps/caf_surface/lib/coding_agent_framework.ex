@@ -3293,13 +3293,11 @@ defmodule CodingAgentFramework do
   # own end restarts no other part. Any other part's restart starts it again, and its rows are in
   # the store. Each host has the config's `restarts` for itself, and its end is counted nowhere.
   defp links(c, w, notify) do
+    told = fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
+
     links = fn pid ->
-      {
-        Link.Hosts,
-        hosts: HostLinks.options(c, w.db, pid.(:reaper)),
-        restarts: c.restarts,
-        notify: fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
-      }
+      {Link.Hosts,
+       hosts: HostLinks.options(c, w.db, pid.(:reaper), told), restarts: c.restarts, notify: told}
     end
 
     if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}]

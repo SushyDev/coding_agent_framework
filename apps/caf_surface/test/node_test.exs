@@ -563,8 +563,11 @@ defmodule CodingAgentFramework.NodeTest do
     if ready.(row) do
       row
     else
-      assert_receive {:caf_cue, %{topic: "links"}}, scaled(10_000)
-      row_when(c, host, ready)
+      receive do
+        {:caf_cue, %{topic: "links"}} -> row_when(c, host, ready)
+      after
+        scaled(10_000) -> flunk("no more cue of the links, and the row is #{inspect(row)}")
+      end
     end
   end
 
@@ -603,7 +606,7 @@ defmodule CodingAgentFramework.NodeTest do
     hosts = Map.new([away.("linux", node), away.("mac", node), away.("old", %{})])
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
     sup = start(c)
-    {:ok, _} = CodingAgentFramework.subscribe(c.instance, "links")
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links"])
     # Its ssh ended, and the row says so.
     dialed = &match?(%{state: :running, dial: {:ok, %{last: why}}} when why != nil, &1)
     for host <- ["linux", "mac"], do: row_when(c, host, dialed)
