@@ -19,10 +19,10 @@ defmodule CodingAgentFramework.SamplerSetup do
   def sampler(_context) do
     dir = test_dir()
     socket = Path.join(dir, "tmux.sock")
-    {:ok, server} = CLI.new(programs(), {:socket, socket})
+    {:ok, server} = CLI.new(programs(), {:socket, socket}, timeout: scaled(5_000))
     on_exit(fn -> Tmux.kill_server(server) end)
     File.mkdir_p!(Path.join(dir, "d"))
-    {:ok, holder} = Holder.new(programs(), Path.join(dir, "d"))
+    {:ok, holder} = Holder.new(programs(), Path.join(dir, "d"), timeout: scaled(5_000))
     me = self()
 
     {:ok, sampler} =

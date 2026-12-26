@@ -56,7 +56,10 @@ defmodule CodingAgentFramework.PaneWatchTest do
 
   setup do
     dir = test_dir()
-    {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
+
+    {:ok, server} =
+      CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")}, timeout: scaled(5_000))
+
     on_exit(fn -> Tmux.kill_server(server) end)
     on_exit(fn -> end_recorded(dir) end)
     probe = %Probe{inner: server, test: self()}

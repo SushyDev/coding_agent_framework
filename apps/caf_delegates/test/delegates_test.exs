@@ -210,7 +210,13 @@ defmodule CodingAgentFramework.DelegatesTest.SilentTranscripts do
   def init(programs) do
     {:ok, paths} = CodingAgentFramework.Programs.take(programs, [:sh, :tail, :head, :wc])
     table = :ets.new(CodingAgentFramework.Transcripts.Offsets, [:set, :protected])
-    reader = %{host: programs.host, programs: paths, timeout: 5_000}
+
+    reader = %{
+      host: programs.host,
+      programs: paths,
+      timeout: CodingAgentFramework.TestHost.scaled(5_000)
+    }
+
     true = :ets.insert(table, [{:interval, 3_600_000}, {:reader, reader}])
     {:ok, nil}
   end
@@ -4371,7 +4377,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
     # A budget past every hold, so only the test lets a held row go.
-    delegates = restart(ctx, transcripts: standin, row_budget: 120_000)
+    delegates = restart(ctx, transcripts: standin, row_budget: scaled(120_000))
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
     assert_receive {:holding, ^standin}, @hold
@@ -4420,7 +4426,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     running = for i <- 1..6, do: running_row(ctx, "app-live-#{i}")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
     # A budget past every hold, so only the test lets a held row go.
-    delegates = restart(ctx, transcripts: standin, projects: projects, row_budget: 120_000)
+    delegates =
+      restart(ctx, transcripts: standin, projects: projects, row_budget: scaled(120_000))
+
     assert_receive {:holding, ^standin}, @hold
 
     task =
@@ -4453,7 +4461,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     %{name: name} = Table.get(ctx.dtable, one)
     running = for i <- 1..6, do: running_row(ctx, "app-live-#{i}")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: 120_000]
+    more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: scaled(120_000)]
     delegates = restart(ctx, more)
     assert_receive {:holding, ^standin}, @hold
 
@@ -4756,7 +4764,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     standin = start_supervised!({__MODULE__.HeldMailbox, {mailbox(ctx), self()}})
     # A budget past every hold, so only the test's word ends a held row.
-    opts = [idle_bound: 0, projects: projects, mailbox: standin, row_budget: 120_000]
+    opts = [idle_bound: 0, projects: projects, mailbox: standin, row_budget: scaled(120_000)]
     delegates = restart(ctx, opts)
     assert_receive {:holding_open, held, ^standin}, @hold
     name = Enum.find(names, &(&1 != held))
@@ -5020,7 +5028,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           nil -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
         end
     after
-      @hold -> {:settle_done, Task.await(task, 70_000)}
+      scaled(@hold) -> {:settle_done, Task.await(task, 70_000)}
     end
   end
 
@@ -5038,7 +5046,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           row -> {:not_asked_while_held, row}
         end
     after
-      @hold -> {:settle_done, Table.get(ctx.dtable, id)}
+      scaled(@hold) -> {:settle_done, Table.get(ctx.dtable, id)}
     end
   end
 

@@ -27,6 +27,6 @@ systemd = CodingAgentFramework.SystemdUser.excludes()
 
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
-  assert_receive_timeout: 5_000,
+  assert_receive_timeout: CodingAgentFramework.TestHost.scaled(5_000),
   exclude: [:measure | systemd] ++ CodingAgentFramework.TestHost.linux_proc_excludes()
 )

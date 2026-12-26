@@ -213,7 +213,8 @@ defmodule CodingAgentFramework.LinkCarrierTest do
 
   test "an ssh that says nothing is ended, and a connection alone sets no wait back", c do
     mode(c, :hang)
-    carrier = carry_with(c, hello: 200)
+    # Room for the stand-in to write its pid before the dial ends it.
+    carrier = carry_with(c, hello: TestHost.scaled(1_000))
     assert_receive {:carrier, {:cut, 1, :no_hello, 500}}
     refute TestHost.alive?(pid(c))
     again(carrier)

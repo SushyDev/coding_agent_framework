@@ -13,8 +13,6 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   doctest Transport.Host
 
-  @wait 10_000
-
   setup {SessionsSetup, :sessions}
 
   setup ctx do
@@ -74,7 +72,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   # The next call that the link wrote, as the order it stores.
   defp ordered(state \\ :ok) do
-    assert_receive {:asked, asked, {^state, stored}}, @wait
+    assert_receive {:asked, asked, {^state, stored}}, 10_000
     if state == :ok, do: Map.merge(asked, %{stored: hd(stored)}), else: asked
   end
 
@@ -108,7 +106,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     if is?.(row) do
       row
     else
-      assert_receive {:cue, %{topic: "mailbox"}}, @wait, "still #{inspect(row)}"
+      assert_receive {:cue, %{topic: "mailbox"}}, 10_000, "still #{inspect(row)}"
       until(ctx, id, is?)
     end
   end
@@ -134,7 +132,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
         rows
 
       rows ->
-        assert_receive {:cue, %{topic: "mailbox"}}, @wait, "only #{inspect(rows)}"
+        assert_receive {:cue, %{topic: "mailbox"}}, 10_000, "only #{inspect(rows)}"
         counted(ctx, count, read)
     end
   end
@@ -611,7 +609,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       :ok = :logger.add_handler(ctx.test, __MODULE__, %{config: config})
       on_exit(fn -> :logger.remove_handler(ctx.test) end)
       turn(ctx, 1, [m.uuid])
-      assert_receive :skipped, @wait
+      assert_receive :skipped, 10_000
       assert {replies(ctx), cursor(ctx)} == {[], 0}
       assert [%{owed: 1}] = Table.owed_rows(ctx.table)
 

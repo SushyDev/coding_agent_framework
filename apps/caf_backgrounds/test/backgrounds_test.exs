@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     owner = start_supervised!({Intake, db: db, host: "test", prune_every: 3_600_000})
     hold_dir = Path.join(dir, "d")
     File.mkdir_p!(hold_dir)
-    {:ok, holder} = Holder.new(programs(), hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir, timeout: scaled(5_000))
 
     opts = [
       intake: owner,

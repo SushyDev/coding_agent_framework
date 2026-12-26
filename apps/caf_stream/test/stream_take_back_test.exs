@@ -66,7 +66,7 @@ defmodule CodingAgentFramework.StreamTakeBackTest do
 
   describe "Stream.take_back/4" do
     setup ctx do
-      {:ok, holder} = Holder.new(programs(), ctx.dir)
+      {:ok, holder} = Holder.new(programs(), ctx.dir, timeout: scaled(5_000))
       {:ok, Map.merge(ctx, %{holder: holder, db: Path.join(ctx.dir, "s.db")})}
     end
 

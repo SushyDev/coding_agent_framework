@@ -58,7 +58,7 @@ defmodule CodingAgentFramework.MoverSetup do
 
     dtach = Path.join(dir, "d")
     File.mkdir_p!(dtach)
-    {:ok, holder} = Holder.new(programs(), dtach)
+    {:ok, holder} = Holder.new(programs(), dtach, timeout: scaled(5_000))
     stream = start_supervised!({Stream, [holder: holder, home: dir, interval: 100] ++ read})
     reaper = start_supervised!({Shell.Reaper, programs: programs()})
     clock = start_supervised!({Agent, fn -> System.os_time(:millisecond) end})

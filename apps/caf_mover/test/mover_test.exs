@@ -1744,14 +1744,16 @@ defmodule CodingAgentFramework.MoverTest do
   defp drain_mover(ctx, more \\ fn _child -> [] end) do
     hold_dir = Path.join(ctx.dir, "bg")
     File.mkdir_p!(hold_dir)
-    {:ok, holder} = Holder.new(programs(), hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir, timeout: scaled(5_000))
     {:ok, procs} = Holder.Process.new(programs(), holder)
     sleep = program!(:sleep)
 
     {:ok, _} =
       Holder.Process.hold(procs, "server", [program!(:sh), "-c", "set -m; #{sleep} 600 & wait"])
 
-    {:ok, %{"server" => %{record: record}}} = Holder.Process.read(procs, ["server"], wait: 5_000)
+    {:ok, %{"server" => %{record: record}}} =
+      Holder.Process.read(procs, ["server"], wait: scaled(5_000))
+
     on_exit(fn -> Holder.Process.signal(procs, record, "KILL", group: true) end)
 
     # `{:ok, []}` is a shell that has not forked yet, and any `{:ok, _}` would end the wait.

@@ -140,7 +140,7 @@ defmodule CodingAgentFramework.JobsTest do
   defp run(c, id, host, args, opts \\ []) do
     {copy, opts} = Keyword.pop(opts, :copy)
     where = %{host: host, project: "p", name: "w", copy: copy}
-    opts = Keyword.merge([timeout: 10_000, start_timeout: 2_000, interval: 50], opts)
+    opts = Keyword.merge([timeout: 10_000, start_timeout: scaled(2_000), interval: 50], opts)
     Jobs.run(c.jobs, id, where, c.wt, [c.bash, Path.join(c.dir, "job") | args], opts)
   end
 
@@ -804,7 +804,7 @@ defmodule CodingAgentFramework.JobsTest do
   defp start(c, key, args, opts \\ []) do
     # Each key has a copy of its own: two syncs of one copy take turns, and a held turn refuses.
     where = %{host: Keyword.get(opts, :host, "box"), project: "p", name: "w" <> key}
-    opts = Keyword.merge([timeout: 10_000, start_timeout: 2_000, interval: 50], opts)
+    opts = Keyword.merge([timeout: 10_000, start_timeout: scaled(2_000), interval: 50], opts)
     Jobs.start(c.jobs, key, where, c.wt, [c.bash, Path.join(c.dir, "job") | args], opts)
   end
 
@@ -1249,12 +1249,15 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
   end
 
+  # A cut start is read only once its `start_timeout:` has passed, so these tests wait all of it.
+  @subject_start 2_000
+
   # F-922, RemotePlace.tla's `Fence`: the first read that takes a cut start's fence ends the run.
   # Read once more, the fence would say that the job started, or be read until the run's bound.
   test "a cut start is refused by the first read that takes its fence", c do
     c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
     File.touch!(Path.join(c.dir, "cut-start"))
-    opts = Keyword.put(heavy(), :timeout, scaled(10_000))
+    opts = Keyword.merge(heavy(), timeout: scaled(10_000), start_timeout: @subject_start)
 
     assert {:refused, {:start, :not_held}} = run(c, "jq", "box", ~w(exit 0), opts)
     assert File.read!(Path.join(c.dir, "revokes")) == "0\n"
@@ -1270,7 +1273,7 @@ defmodule CodingAgentFramework.JobsTest do
     File.touch!(Path.join(c.dir, "cut-start"))
     File.touch!(Path.join(c.dir, "cut-revoke"))
 
-    opts = Keyword.put(heavy(), :timeout, scaled(10_000))
+    opts = Keyword.merge(heavy(), timeout: scaled(10_000), start_timeout: @subject_start)
     assert {:refused, {:start, :not_held}} = run(c, "jo", "box", ~w(exit 0), opts)
     assert File.exists?(Path.join(c.dir, "revoke-cut"))
     assert File.read!(Path.join(c.dir, "revokes")) == "0\n"

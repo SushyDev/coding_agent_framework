@@ -493,6 +493,16 @@ defmodule CodingAgentFramework.TestHost do
   end
 
   @doc """
+  The state of the part `server`, read within `scaled(5_000)` ms. `:sys.get_state/1` gives a part
+  5 s on every host, and a part busy on a loaded one answers later (F-955). A part reads its
+  messages in order, so the answer also says it has handled what this process sent before. A test
+  about another bound calls `:sys.get_state/2` with it.
+
+      %{queue: []} = state_of(inlet)
+  """
+  def state_of(server), do: :sys.get_state(server, scaled(5_000))
+
+  @doc """
   The per-test timeout a `test_helper.exs` passes to `ExUnit.start/1` (`timeout:`): ExUnit's own
   60 s, times the factor `read_load!/0` read, so a test whose waits grow with the load is not
   killed while each wait is still within its bound (F-326 new-5). `ExUnit.start/1` takes one
@@ -571,7 +581,7 @@ defmodule CodingAgentFramework.TestHost do
 
   @doc "Ends a process this test started, by its pid; one already gone is fine."
   def kill(pid, signal \\ "-TERM") do
-    Shell.run(host(), program!(:kill), [signal, to_string(pid)], timeout: 5_000)
+    Shell.run(host(), program!(:kill), [signal, to_string(pid)], timeout: scaled(5_000))
   end
 
   @doc """
@@ -761,7 +771,7 @@ defmodule CodingAgentFramework.TestHost do
 
   defp names?(pid, dir) do
     case Shell.run(host(), program!(:ps), ["-ww", "-o", "command=", "-p", "#{pid}"],
-           timeout: 5_000
+           timeout: scaled(5_000)
          ) do
       {:ok, %{status: 0, output: command}} -> String.contains?(command, dir <> "/")
       _ -> false

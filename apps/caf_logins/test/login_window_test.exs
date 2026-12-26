@@ -36,7 +36,10 @@ defmodule CodingAgentFramework.LoginWindowTest do
 
   setup do
     dir = test_dir()
-    {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
+
+    {:ok, server} =
+      CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")}, timeout: scaled(5_000))
+
     on_exit(fn -> Tmux.kill_server(server) end)
     script = Path.join(dir, "claude-login.sh")
     File.write!(script, @stand_in)

@@ -16,5 +16,5 @@ IO.puts(
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
   exclude: [:real, :cli, :known_gap],
-  assert_receive_timeout: 5_000
+  assert_receive_timeout: CodingAgentFramework.TestHost.scaled(5_000)
 )

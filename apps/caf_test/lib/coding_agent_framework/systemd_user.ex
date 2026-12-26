@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.SystemdUser do
   def run(%__MODULE__{runtime: runtime}, program, args),
     do:
       Shell.run(host(), program!(:env), ["XDG_RUNTIME_DIR=" <> runtime, program | args],
-        timeout: 10_000
+        timeout: scaled(10_000)
       )
 
   @doc """
@@ -75,7 +75,7 @@ defmodule CodingAgentFramework.SystemdUser do
         {:ok, dir}
 
       _ ->
-        case Shell.run(host(), program!(:id), ["-u"], timeout: 5_000) do
+        case Shell.run(host(), program!(:id), ["-u"], timeout: scaled(5_000)) do
           {:ok, %{status: 0, output: uid}} -> {:ok, "/run/user/" <> String.trim(uid)}
           other -> {:refused, {:uid, other}}
         end

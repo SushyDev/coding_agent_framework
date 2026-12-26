@@ -93,7 +93,7 @@ defmodule CodingAgentFramework.ShellTest do
         {^port, {:exit_status, _}} = message -> message
         {:EXIT, ^port, _} = message -> message
       after
-        5_000 -> flunk("the port never told the end of sh")
+        scaled(5_000) -> flunk("the port never told the end of sh")
       end
 
     assert Shell.ended(started, first) in [{:exited, 3}, {:exited, :input_left}]

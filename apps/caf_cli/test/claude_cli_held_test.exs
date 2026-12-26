@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.ClaudeCLIHeldTest do
         tool_timeout: 600_000
       )
 
-    {:ok, holder} = Holder.new(programs(), Path.join(ctx.dir, "sockets"))
+    {:ok, holder} = Holder.new(programs(), Path.join(ctx.dir, "sockets"), timeout: scaled(5_000))
     File.mkdir_p!(holder.dir)
     on_exit(fn -> end_recorded(ctx.dir) end)
     assert {:ok, _} = Holder.hold(holder, "d1", argv, env: vars)

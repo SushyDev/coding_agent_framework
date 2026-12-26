@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.HolderTest do
 
   setup do
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, dir: dir, holder: holder}
   end
 
@@ -149,7 +149,7 @@ defmodule CodingAgentFramework.HolderEnvTest do
     end)
 
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, dir: dir, holder: holder}
   end
 

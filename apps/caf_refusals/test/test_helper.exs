@@ -14,6 +14,6 @@ IO.puts(
 # The `:measure` tests time large tables and are run by hand, never by the gates.
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
-  assert_receive_timeout: 5_000,
+  assert_receive_timeout: CodingAgentFramework.TestHost.scaled(5_000),
   exclude: [:measure]
 )

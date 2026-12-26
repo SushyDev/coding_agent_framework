@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.HostLocaleTest do
   end
 
   test "a held program on the host runs in its locale, though env -i starts it empty", c do
-    {:ok, holder} = Holder.new(c.programs, Path.join(c.dir, "held"))
+    {:ok, holder} = Holder.new(c.programs, Path.join(c.dir, "held"), timeout: scaled(5_000))
     File.mkdir_p!(holder.dir)
     out = Path.join(c.dir, "out")
     probe = "{ " <> @probe <> ~S(; } > "$1")
@@ -54,7 +54,7 @@ defmodule CodingAgentFramework.HostLocaleTest do
   test "a tmux server on the host runs in its locale, and a pane shows a name whole", c do
     File.write!(Path.join(c.dir, "ünï.txt"), "")
     socket = Path.join(c.dir, "tmux.sock")
-    {:ok, server} = CLI.new(c.programs, {:socket, socket})
+    {:ok, server} = CLI.new(c.programs, {:socket, socket}, timeout: scaled(5_000))
     on_exit(fn -> Tmux.kill_server(server) end)
 
     # In `C`, `ls` writes each byte past ASCII to a terminal as an octal escape; the pane stays.

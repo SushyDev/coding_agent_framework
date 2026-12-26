@@ -124,7 +124,7 @@ defmodule CodingAgentFramework.PromptsTest do
       {:prompts, %{topic: "prompts", ids: ids}} ->
         ids
     after
-      5_000 -> flunk("no prompts cue")
+      scaled(5_000) -> flunk("no prompts cue")
     end
   end
 

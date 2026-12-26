@@ -114,7 +114,7 @@ defmodule CodingAgentFramework.ServicesTest do
   end
 
   defp start(c, owner, name, host, opts \\ []) do
-    where = [host: host, project: "web", copy: "w", worktree: c.wt, start_timeout: 2_000]
+    where = [host: host, project: "web", copy: "w", worktree: c.wt, start_timeout: scaled(2_000)]
     {script, opts} = Keyword.pop(opts, :script, "svc")
     {args, opts} = Keyword.pop(opts, :args, [])
     argv = [c.bash, Path.join(c.dir, script) | args]
@@ -736,7 +736,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
     on_fits = services_in(c, :fits, fits)
     on_too_long = services_in(c, :too_long, too_long)
-    where = [host: "test", project: "web", start_timeout: 2_000, worktree: c.wt]
+    where = [host: "test", project: "web", start_timeout: scaled(2_000), worktree: c.wt]
     argv = [c.bash, Path.join(c.dir, "svc")]
 
     assert {:ok, %{state: "running", name: ^name}} =

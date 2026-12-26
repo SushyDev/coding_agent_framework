@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
     owner = start_supervised!({Intake, db: db, host: "test", prune_every: 3_600_000})
     hold_dir = Path.join(dir, "d")
     File.mkdir_p!(hold_dir)
-    {:ok, holder} = Holder.new(programs(), hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir, timeout: scaled(5_000))
     {:ok, procs} = Holder.Process.new(programs(), holder)
     {:ok, rows} = Table.open(db)
 
@@ -57,6 +57,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
         {:ok, {:queued, 1}}
       end,
       stop_grace: 400,
+      stop_look: scaled(5_000),
       stop_pause: 200,
       stop_poll: 50
     ]
@@ -149,7 +150,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
   end
 
   defp stop!(ctx, part, task \\ "b1") do
-    answer = Backgrounds.stop(part, "app-main", task, "operator")
+    answer = Backgrounds.stop(part, "app-main", task, "operator", timeout: scaled(60_000))
     neighbor_lives(ctx)
     answer
   end

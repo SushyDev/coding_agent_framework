@@ -240,7 +240,7 @@ defmodule CodingAgentFramework.RegistryTest do
       File.chmod!(slow, 0o755)
       programs = TestHost.programs(TestHost.host(), %{ps: slow})
 
-      reg = start(dir, programs: programs, interval: 60_000, follow: 200)
+      reg = start(dir, programs: programs, interval: 3_600_000, follow: 200)
       assert_receive {:cue, %{topic: "registry:test:a", ids: [id]}}
       assert %{status: "busy", alive: :live} = by_file(reg)["1.json"]
 
@@ -250,7 +250,7 @@ defmodule CodingAgentFramework.RegistryTest do
       File.rename!(tmp, Path.join(dir, "sessions/1.json"))
 
       # Within `follow` and two slow reads (one may have begun just before the change), with
-      # room for a loaded host; the interval alone would take a minute.
+      # room for a loaded host; the interval alone would take an hour.
       assert_receive {:cue, %{topic: "registry:test:a", ids: [^id]}}, 10_000
       assert %{status: "idle", alive: :live} = by_file(reg)["1.json"]
     end

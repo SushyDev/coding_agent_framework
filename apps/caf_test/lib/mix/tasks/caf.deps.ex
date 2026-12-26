@@ -8,6 +8,9 @@ defmodule Mix.Tasks.Caf.Deps do
   when a test file defines a module in a namespace that code builds names in, since one VM loads
   every app's tests. `CodingAgentFramework.DepsGate` decides; this task gathers and prints.
 
+  As it reads every test file, it also fails when a test waits with a bound that does not grow
+  with the host's load, by file and line. `CodingAgentFramework.BoundsGate` decides that.
+
   Run it from the umbrella root, in the test env, so that `caf_test` and its own code compile:
 
       MIX_ENV=test mix caf.deps
@@ -22,7 +25,7 @@ defmodule Mix.Tasks.Caf.Deps do
   use Mix.Task
 
   require Mix.Compilers.Elixir, as: Manifest
-  alias CodingAgentFramework.DepsGate
+  alias CodingAgentFramework.{BoundsGate, DepsGate}
 
   @impl Mix.Task
   def run(_args) do
@@ -31,9 +34,12 @@ defmodule Mix.Tasks.Caf.Deps do
 
     apps = for {app, path} <- Enum.sort(Mix.Project.apps_paths()), do: gather(app, path)
 
-    case DepsGate.check(apps) do
+    case DepsGate.check(apps) ++ Enum.flat_map(apps, & &1.bounds) do
       [] ->
-        Mix.shell().info("caf.deps: each of #{length(apps)} apps declares the apps it uses")
+        Mix.shell().info(
+          "caf.deps: each of #{length(apps)} apps declares the apps it uses, " <>
+            "and its tests' waits grow with the load"
+        )
 
       problems ->
         Enum.each(problems, &Mix.shell().error(describe(&1)))
@@ -85,7 +91,10 @@ defmodule Mix.Tasks.Caf.Deps do
         code: code,
         tests: tests,
         defined: defined,
-        resolved: resolved
+        resolved: resolved,
+        bounds:
+          for({file, quoted} <- test_files, do: {Path.join(path, file), quoted})
+          |> BoundsGate.check()
       }
     end)
   end
@@ -128,4 +137,14 @@ defmodule Mix.Tasks.Caf.Deps do
     do:
       "#{file} defines #{inspect(module)} in #{inspect(namespace)}, whose names code builds " <>
         "at run time; define it in test/support of the app that owns #{inspect(namespace)}"
+
+  defp describe({:fixed_bound, file, line, :get_state}),
+    do:
+      "#{file}:#{line}: :sys.get_state with a fixed bound; use TestHost.state_of/1 or scaled/1" <>
+        subject()
+
+  defp describe({:fixed_bound, file, line, call}),
+    do: "#{file}:#{line}: #{call} with a fixed bound; give it TestHost.scaled/1" <> subject()
+
+  defp subject, do: ", or name a bound the test is about @subject_..."
 end

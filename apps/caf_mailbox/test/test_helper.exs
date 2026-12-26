@@ -14,6 +14,6 @@ IO.puts(
 # A measure (`:measure`) runs only when asked, with `--only measure`.
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
-  assert_receive_timeout: 5_000,
+  assert_receive_timeout: CodingAgentFramework.TestHost.scaled(5_000),
   exclude: [:measure]
 )

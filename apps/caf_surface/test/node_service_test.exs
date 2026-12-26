@@ -53,7 +53,7 @@ defmodule CodingAgentFramework.NodeServiceTest do
   defp run(%{dir: dir, systemd: systemd} = c, scope) do
     host = Host.local("test", program!(:kill), scope: scope)
     own = if scope == :none, do: %{}, else: %{systemd_run: systemd.run, systemctl: systemd.ctl}
-    {:ok, holder} = Holder.new(programs(host, own), dir)
+    {:ok, holder} = Holder.new(programs(host, own), dir, timeout: scaled(5_000))
     [node, agent] = for name <- ["node.pid", "agent.pid"], do: Path.join(dir, name)
     script = ~s(echo "$$" > "$0.tmp" && #{program!(:mv)} "$0.tmp" "$0"; #{echo_tail!(dir)})
     {:ok, argv} = Holder.hold_argv(holder, "alpha", [program!(:sh), "-c", script, agent], [])

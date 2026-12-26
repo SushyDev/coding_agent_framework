@@ -70,6 +70,14 @@ defmodule CodingAgentFramework.TestHostTest do
     assert {:ok, :first} = await(check, 5_000)
   end
 
+  # F-955: a part busy past `:sys.get_state/1`'s own bound is not seen here, only that the state
+  # is read after what this process sent before.
+  test "state_of answers the part's state after the messages sent before it" do
+    {:ok, server} = Agent.start_link(fn -> 0 end)
+    Agent.cast(server, &(&1 + 1))
+    assert state_of(server) == 1
+  end
+
   test "a cued wait ends on the wanted state only, read after each cue was handled" do
     {:ok, server} = Agent.start_link(fn -> 0 end)
     cue = fn -> Agent.cast(server, &(&1 + 1)) end

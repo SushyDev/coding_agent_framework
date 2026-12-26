@@ -126,7 +126,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
       project: "web",
       copy: "wt",
       worktree: c.wt,
-      start_timeout: 2_000,
+      start_timeout: scaled(2_000),
       follow: "main",
       prepare: [c.bash, Path.join(c.dir, "prep")]
     )

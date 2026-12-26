@@ -42,7 +42,9 @@ recommendation.
 - **Gates** before a unit is done: `mix format --check-formatted`, `mix compile
   --warnings-as-errors` (and the same with `MIX_ENV=test`), `mix test --warnings-as-errors`,
   `MIX_ENV=test mix caf.deps` (each app declares, directly,
-  every umbrella app it uses, and uses every one it declares), and `bin/check-model` for the
+  every umbrella app it uses, and uses every one it declares; and no test waits with a fixed
+  bound, but with `TestHost.scaled/1` or `TestHost.state_of/1`; a bound the test is about is an
+  attribute named `@subject_…`), and `bin/check-model` for the
   fast configurations. A unit that changes a model module also runs `bin/check-model <Spec>`,
   which runs the fast configurations of every spec that uses it (`--list <Spec>` names them).
 - **After merging or rebasing `main`**, run `mix compile --force` and `MIX_ENV=test mix compile
