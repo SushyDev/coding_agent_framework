@@ -1488,9 +1488,9 @@ and a crash is healed by its supervisor, deterministically, from the rows.
 - **One build, two roles** (F-891). The config's `role` starts the app as an *instance* or as the
   *node* of another host. The tree is two lists of children, one after the other: the parts that
   run beside the agents, then the parts that hold a row or a decision of the whole instance. An
-  instance starts both. A node starts those of the first list it has a use for, then three of its
-  own: its end of the link (`Link.Node`), `Sessions.Node`, which carries out the instance's orders,
-  and `Logins.Facts` (`Config.node_parts/0`). `Registry`,
+  instance starts both. A node starts those of the first list it has a use for, then its own:
+  its end of the link (`Link.Node`), `Sessions.Node`, which carries out the instance's orders,
+  `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
   `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
   So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
@@ -5687,7 +5687,13 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   (`Link.Carrier`), under one supervisor for each host. The three start again together, since each
   would miss what another knew. A busy store ends none of them. While `Link` runs, it cuts the link,
   and the carrier dials again. When `Link` starts, it is *closed* and opens the store at a later
-  request (`Link.Side`). So no loaded minute spends a restart. No instance starts one yet.
+  request (`Link.Side`). So no loaded minute spends a restart.
+- **One host's failures stay its own** (F-891, `Link.Hosts`). It runs a `Link.Host` for each host,
+  each with the config's `restarts` as its budget. A host that spends it stays down, and so does one
+  that could not start. No supervisor counts that end (`:temporary`), so neither another host nor the
+  tree sees it. It is shown with what ended last, and starts again only when `Link.Hosts.start/2`
+  asks. The `restarts` prompt ("The restart budget is the healing budget") is not built yet. No
+  instance starts `Link.Hosts` yet.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The

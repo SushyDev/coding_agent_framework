@@ -8,10 +8,11 @@ defmodule CodingAgentFramework.LinkBusyTest do
 
   @busy {:refused, {:sqlite, :busy}}
 
-  # The pair's Link, stopped, and the lock on its file held.
+  # The pair's Link, stopped, and the lock on its file held. The lock is taken first: the last
+  # connection of a file takes it as it closes, and `hold/1` tries once.
   defp held(pair) do
-    :ok = stop_supervised!(:link)
     {:ok, held} = Store.hold(pair.opts.link[:path])
+    :ok = stop_supervised!(:link)
     held
   end
 
@@ -38,7 +39,7 @@ defmodule CodingAgentFramework.LinkBusyTest do
     {:ok, held} = Store.hold(path)
     given = [host: "mac", path: path, commit: "c1"]
     given = given ++ [apply: fn _, _ -> {:ok, [], []} end, lost: fn _, _ -> {:ok, [], []} end]
-    link = start_supervised!({Link, given})
+    link = start_supervised!(%{id: :link, start: {Link, :start_link, [given]}})
     assert %{side: nil} = :sys.get_state(link)
     :ok = Store.let_go(held)
     assert {:ok, %{state: :down, written: 0}} = Link.status(link)

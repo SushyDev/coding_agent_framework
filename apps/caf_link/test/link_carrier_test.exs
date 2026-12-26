@@ -258,8 +258,8 @@ defmodule CodingAgentFramework.LinkCarrierTest do
   test "a closed Link is a dial that failed, and says why", c do
     mode(c, :join)
     listen(c)
-    :ok = stop_supervised!(:link)
     {:ok, held} = Store.hold(c.pair.opts.link[:path])
+    :ok = stop_supervised!(:link)
     pair = run(c.pair, :link)
     carrier = carry_with(c, link: pair.link)
     assert_receive {:carrier, {:cut, 1, :store_busy, 500}}, TestHost.scaled(10_000)
@@ -277,42 +277,47 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     # The group has a Link of its own, on the store of the pair's.
     :ok = stop_supervised!(:link)
 
-    group =
-      start_supervised!(
-        {Link.Host,
-         host: "mac",
-         notify: &send(me, {:host, &1}),
-         link: Keyword.drop(c.pair.opts.link, [:host, :notify]),
-         carrier: [
-           host: c.host,
-           nc: TestHost.program!(:nc),
-           socket: c.socket,
-           reaper: nil,
-           hello: TestHost.scaled(10_000)
-         ]}
-      )
+    start_supervised!(
+      {Link.Host,
+       host: "mac",
+       notify: &send(me, {:host, &1}),
+       started: &send(me, {:started, &1, &2}),
+       link: Keyword.drop(c.pair.opts.link, [:host, :notify]),
+       carrier: [
+         host: c.host,
+         nc: TestHost.program!(:nc),
+         socket: c.socket,
+         reaper: nil,
+         hello: TestHost.scaled(10_000)
+       ]}
+    )
 
-    parts = fn -> for p <- [:heard, :link, :carrier], do: Link.Host.part(group, p) end
-    heard = fn -> Heard.read(Link.Host.part(group, :heard)) end
+    up = fn ->
+      assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
 
-    assert_receive {:host, {:carrier, {:hello, 1}}}, TestHost.scaled(5_000)
-    assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
-    assert {:ok, %{host: "mac", state: :heard}} = heard.()
+      parts =
+        for part <- [:heard, :link, :carrier], into: %{} do
+          assert_receive {:started, ^part, pid}
+          {part, pid}
+        end
+
+      assert {:ok, %{host: "mac", state: :heard}} = Heard.read(parts.heard)
+      parts
+    end
 
     # Either one that ends takes the two others with it, and the ssh of the one that dials.
-    for {part, n} <- [heard: 1, link: 2] do
-      {before, ssh} = {parts.(), pid(c)}
-      Process.exit(Link.Host.part(group, part), :kill)
-      assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
-      now = parts.()
-      assert Enum.all?(now, &is_pid/1)
-      assert now -- before == now
+    Enum.reduce([heard: 1, link: 2], up.(), fn {part, n}, before ->
+      ssh = pid(c)
+      Process.exit(before[part], :kill)
+      now = up.()
+      assert Map.values(now) -- Map.values(before) == Map.values(now)
+      refute Enum.any?(Map.values(before), &Process.alive?/1)
       refute TestHost.alive?(ssh)
-      assert {:ok, %{state: :heard}} = heard.()
 
-      {:ok, [^n]} = Link.write(Link.Host.part(group, :link), [row("msg")])
+      {:ok, [^n]} = Link.write(now.link, [row("msg")])
       assert_receive {:node, {:took, ^n}}, TestHost.scaled(5_000)
-    end
+      now
+    end)
   end
 
   test "HungIsShown: a node that hangs behind a live ssh is cut, and its orders come once", c do

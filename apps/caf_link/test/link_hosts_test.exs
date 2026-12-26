@@ -1,0 +1,177 @@
+defmodule CodingAgentFramework.LinkHostsTest do
+  # One host's failures and the others. No host is dialed: ssh is a script that ends at once.
+  use ExUnit.Case, async: true
+
+  import ExUnit.CaptureLog
+
+  import CodingAgentFramework.LinkPair, only: [row: 1]
+
+  alias CodingAgentFramework.{Host, Link, TestHost}
+  alias CodingAgentFramework.Link.Hosts
+
+  setup do
+    dir = TestHost.test_dir()
+    ssh = Path.join(dir, "ssh")
+    File.write!(ssh, "#!#{TestHost.program!(:sh)}\nexit 255\n")
+    File.chmod!(ssh, 0o755)
+    %{dir: dir, ssh: Host.ssh("box", ssh, "box", TestHost.program!(:kill), options: [])}
+  end
+
+  defp host(c, name, more \\ []) do
+    none = fn _, _ -> {:ok, [], []} end
+
+    Keyword.merge(
+      [
+        host: name,
+        link: [path: Path.join(c.dir, "#{name}.db"), commit: "c1", apply: none, lost: none],
+        # It dials once: a wait ends only when the test says so.
+        carrier: [host: c.ssh, nc: "/nc", socket: "/s", reaper: nil, timer: fn _, _ -> :ok end]
+      ],
+      more
+    )
+  end
+
+  # Two restarts in a minute, so the third end spends the budget however slow the host is.
+  defp hosts(hosts) do
+    me = self()
+
+    start_supervised!(
+      {Hosts,
+       hosts: hosts,
+       restarts: %{max_restarts: 2, max_seconds: 60},
+       clock: fn -> 7 end,
+       notify: &send(me, {:hosts, &1})}
+    )
+  end
+
+  defp parts(hosts, host) do
+    for part <- [:heard, :link, :carrier] do
+      {:ok, pid} = TestHost.await(fn -> Hosts.part(hosts, host, part) end)
+      pid
+    end
+  end
+
+  defp up(name), do: assert_receive({:hosts, {^name, :running}}, TestHost.scaled(5_000))
+
+  # Ends a host's Link and waits until the next one is there, or the host is down.
+  defp crash(hosts, host, reason) do
+    [_, link, _] = parts(hosts, host)
+    Process.exit(link, reason)
+
+    TestHost.await(fn ->
+      case Hosts.part(hosts, host, :link) do
+        {:ok, ^link} -> :not_yet
+        {:ok, next} -> {:ok, next}
+        {:refused, {:ended, _, _} = ended} -> {:ok, ended}
+        refused -> refused
+      end
+    end)
+  end
+
+  test "a host that spends its budget stays down, and no other sees it", c do
+    links = hosts([host(c, "mac"), host(c, "linux")])
+    up("linux")
+    up("mac")
+    others = parts(links, "linux")
+    {:ok, link} = Hosts.part(links, "mac", :link)
+    {:ok, [1]} = Link.write(link, [row("start")])
+
+    log =
+      capture_log(fn ->
+        for _ <- 1..2 do
+          assert {:ok, pid} = crash(links, "mac", :kill)
+          assert is_pid(pid)
+        end
+
+        # What a reason holds may be a person's text.
+        assert {:ok, {:ended, {:link, :boom}, 7}} = crash(links, "mac", {:boom, "a text"})
+        assert_receive {:hosts, {"mac", :ended}}
+      end)
+
+    [line] = for line <- String.split(log, "\n"), line =~ "link: mac is down", do: line
+    assert line =~ "its parts ended more than 2 times in 60 s; last: link, :boom."
+    refute line =~ "a text"
+
+    assert {:ok, %{"mac" => {:ended, {:link, :boom}, 7}, "linux" => :running}} = Hosts.read(links)
+    assert Process.alive?(links)
+    # Only the other host's group runs: no supervisor started this one again.
+    assert %{active: 1} = DynamicSupervisor.count_children(:sys.get_state(links).sup)
+    assert parts(links, "linux") == others
+    assert Enum.all?(others, &Process.alive?/1)
+
+    # Only a request starts it again, and what was written waits for the node.
+    assert Hosts.start(links, "box") == {:refused, :unknown_host}
+    assert Hosts.start(links, "linux") == {:refused, :running}
+    assert Hosts.start(links, "mac") == :ok
+    [_, link, _] = parts(links, "mac")
+    assert {:ok, %{waiting: %{rows: 1}}} = Link.status(link)
+  end
+
+  test "a host whose store does not open is down from the start, and comes up once it does", c do
+    file = Path.join(c.dir, "mac.db")
+    File.write!(file, String.duplicate("no database ", 100))
+
+    log =
+      capture_log(fn ->
+        links = hosts([host(c, "mac"), host(c, "linux")])
+        up("linux")
+        send(self(), {:links, links})
+      end)
+
+    assert_received {:links, links}
+    # "linux" is started first, by its name; the read comes behind the start of "mac".
+    assert_receive {:hosts, {"mac", :ended}}, TestHost.scaled(5_000)
+
+    assert {:ok, %{"mac" => {:ended, {:link, :sqlite}, 7}, "linux" => :running}} =
+             Hosts.read(links)
+
+    assert Hosts.part(links, "mac", :link) == {:refused, {:ended, {:link, :sqlite}, 7}}
+    assert is_binary(log)
+
+    capture_log(fn ->
+      assert Hosts.start(links, "mac") == {:refused, {:ended, {:link, :sqlite}, 7}}
+    end)
+
+    File.rm!(file)
+    assert Hosts.start(links, "mac") == :ok
+    assert {:ok, %{"mac" => :running}} = Hosts.read(links)
+  end
+
+  test "its own start waits for no host", c do
+    me = self()
+
+    # `Heard` asks for its first timer as it starts, and this one holds that start up.
+    held = fn _, _ ->
+      send(me, {:starting, self()})
+      receive do: (:go -> :ok)
+    end
+
+    links = hosts([host(c, "mac", heard: [timer: held])])
+    assert_receive {:starting, heard}, TestHost.scaled(5_000)
+    refute_received {:hosts, {"mac", :running}}
+    send(heard, :go)
+    up("mac")
+    assert {:ok, %{"mac" => :running}} = Hosts.read(links)
+  end
+
+  test "a group that was gone before it was watched is down, with its reason not known", c do
+    links = hosts([host(c, "mac")])
+    up("mac")
+    parts(links, "mac")
+    [mon] = for {mon, {"mac", :group}} <- :sys.get_state(links).mons, do: mon
+    # What a monitor on a process that is gone gives.
+    capture_log(fn ->
+      send(links, {:DOWN, mon, :process, self(), :noproc})
+      assert {:ok, %{"mac" => {:ended, :not_known, 7}}} = Hosts.read(links)
+    end)
+  end
+
+  test "a stop ends every part before it returns", c do
+    links = hosts([host(c, "mac"), host(c, "linux")])
+    up("linux")
+    up("mac")
+    pids = parts(links, "mac") ++ parts(links, "linux")
+    :ok = stop_supervised!(Hosts)
+    refute Enum.any?(pids, &Process.alive?/1)
+  end
+end

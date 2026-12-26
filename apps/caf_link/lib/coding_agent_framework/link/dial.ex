@@ -19,8 +19,8 @@ defmodule CodingAgentFramework.Link.Dial do
   - `:no_hello`: nothing agreed on a hello in time.
   - `{:ended, status, text}`: it ended after a hello, or in a way not named here. ssh ends with 255
     when the connection broke, and with 0 when the node closed it. `status` is `:input_left` when
-    ssh ended with rows still on their way to it (`Shell.ended/2`). After a hello `text` is empty, since what came last may be
-    half of a person's message.
+    ssh ended with rows still on their way to it (`Shell.ended/2`). After a hello `text` is empty,
+    since what came last may be half of a person's message.
   - what `Link` let it go for (`:replaced`, `:bad_line`, …), or `:no_link`. `:store_busy` is also
     the answer of a `Link` that is closed (`Link.Side`).
   """
