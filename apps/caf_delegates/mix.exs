@@ -32,6 +32,7 @@ defmodule CafDelegates.MixProject do
       {:caf_holder, in_umbrella: true, only: :test},
       {:caf_logins, in_umbrella: true, only: :test},
       {:caf_mover, in_umbrella: true, only: :test},
+      {:caf_shell, in_umbrella: true, only: :test},
       {:caf_tmux, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
