@@ -1597,11 +1597,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # The next `tail` of `slow_reader/1` waits on a pipe. Answers the pipe's path once it does: a
-  # line written there lets it go on.
+  # line written there lets it go on. On a loaded host a read's budget may end before its `tail`
+  # began: the pipe it did not take then holds the next one.
   defp hold_tail(ctx) do
     held = Path.join(ctx.dir, "held")
     File.rm(held <> ".taken")
-    {_, 0} = System.cmd(program!(:mkfifo), [held])
+    unless File.exists?(held), do: {_, 0} = System.cmd(program!(:mkfifo), [held])
     held <> ".taken"
   end
 
