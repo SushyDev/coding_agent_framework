@@ -170,6 +170,15 @@ defmodule CodingAgentFramework.Mailbox do
   withdraws it (`withdraw/4`, F-172): a row under the same key that tells the agent why, so an
   answer and a withdrawal race to one settle (`Prompt.tla`'s `AnswerNow`, `WithdrawNow`).
 
+  **An agent on another host** (F-929, `HostMail.tla`; `hosts:`). A row to it goes as an order on
+  its host's link, `via` `host`, with the rows due behind it in one text (`Transport.Host`). It
+  goes while a run of the agent lives there. That host holds the order until the turn has ended.
+  The link's word settles the row: `done` delivers it. `refused` makes it due again, first, for
+  another run only. While the run that refused it lives, the row and those after it wait, and the
+  deliver bound counts. `unknown` is told to the sender, and the row is never sent again; a word
+  that comes later still settles it, and is told too. Each row `sending` for `held_bound:` with no
+  word tells its sender once that it is on its way. A reply does not come back yet.
+
   **Ended.** Once a delegate's session ended for good (its `end_session` went in and its
   process is gone, or its agent row says it ended), or its start was refused (`ended/3`), its
   `queued` rows are settled `ended`.
@@ -3437,6 +3446,8 @@ defmodule CodingAgentFramework.Mailbox do
     case framed(s, m) do
       {:ok, text} ->
         {_text, rides} = with_rides(s, m, text, @host_room)
+        # A quiet row has no deliver bound, so it may outlive the row whose refusal it shared.
+        rides = Enum.reject(rides, &refused_there?(&1, agent))
         mark = [status: "sending", via: "host", session_id: nil, attempt: nil]
         mark = mark ++ [host: host, fence: agent.fence, run: run(agent)]
         mark = mark ++ [sent_at: Transport.Host.held()]

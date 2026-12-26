@@ -6,8 +6,6 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   """
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost
-
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.Hosts
@@ -43,12 +41,16 @@ defmodule CodingAgentFramework.MailboxHostsTest do
       stream: ctx.stream,
       host: "test",
       notify: &send(test, {:cue, &1}),
-      hosts: %{home: fn "d1" -> world(ctx).home end, order: &order(ctx, test, &1, &2)}
+      hosts: %{home: &home(ctx, &1), order: &order(ctx, test, &1, &2)}
     ]
 
     opts = Keyword.merge(opts, more)
     start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :mailbox, restart: :temporary))
   end
+
+  # `main` runs here, `d1` on the other host.
+  defp home(_ctx, "main"), do: :here
+  defp home(ctx, "d1"), do: world(ctx).home
 
   defp world(ctx), do: Agent.get(ctx.world, & &1)
   defp set(ctx, more), do: Agent.update(ctx.world, &Map.merge(&1, more))
@@ -201,11 +203,18 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   test "a refusal of a run that lives on has the deliver bound", ctx do
     stop_supervised!(:mailbox)
     ctx = %{ctx | mailbox: start(ctx, deliver_bound: 500)}
+    quiet = send_to(ctx, "by the way", wake: false)
     m = send_to(ctx, "hi")
     order = ordered()
+    assert uuids(order) == [m.uuid, quiet.uuid]
     said(ctx, order, "refused", "a_reason_of_a_later_node")
     becomes(ctx, m, "undelivered")
     assert ["undelivered after 0 s: message " <> _] = noticed(ctx, 1)
+
+    # The quiet one has no bound. It goes to no run that refused it, in no other text either.
+    next = send_to(ctx, "next")
+    assert uuids(ordered()) == [next.uuid]
+    assert %{status: "queued", hand: 1} = Table.get(ctx.table, quiet.id)
     refute_received {:asked, _, _}
   end
 
@@ -327,7 +336,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
         else: order(ctx, test, host, order)
     end
 
-    hosts = %{home: fn "d1" -> world(ctx).home end, order: refuses}
+    hosts = %{home: &home(ctx, &1), order: refuses}
     ctx = %{ctx | mailbox: start(ctx, hosts: hosts)}
     becomes(ctx, long, "undelivered")
     assert [text] = notices(ctx)

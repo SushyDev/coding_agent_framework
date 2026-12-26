@@ -157,7 +157,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
       with :ok <- not_in(db, [message | Enum.map(rides, &elem(&1, 0))]),
            :ok <- not_taken(db, host, message, order[:hand]),
            :ok <- under(db, host, order) do
-        if message, do: open(db, host, order.agent, {message, order[:hand]}, rides)
+        if message, do: opened(db, host, order.agent, {message, order[:hand]}, rides)
         Map.drop(order, [:hand, :rides])
       else
         refused -> throw(refused)
@@ -180,7 +180,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   end
 
   # What this message carried under an earlier hand follows it no more.
-  defp open(db, host, agent, {message, hand}, rides) do
+  defp opened(db, host, agent, {message, hand}, rides) do
     sql = "UPDATE host_messages SET carrier = NULL WHERE host = ?1 AND carrier = ?2"
     Store.query(db, sql, [host, message])
 
