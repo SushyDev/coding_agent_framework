@@ -29,7 +29,13 @@
 (* It cleans the copy unless the name was its own worktree's, and writes   *)
 (* its own name last. A job that did not end by itself may leave a build   *)
 (* cut in the middle, so its copy is marked, and the next sync removes the *)
-(* build too. The sync takes the mark off only once it is done.            *)
+(* build too. The sync takes the mark off only once it is done. A setup    *)
+(* step marks the copy before it starts, and takes that mark off once it   *)
+(* ended by itself, so a step cut in the middle leaves it.                 *)
+(*                                                                         *)
+(* A run's sibling trees lie beside its own tree. The trees that a run     *)
+(* does not name go before it syncs: a build that looks beside it would    *)
+(* else find another worktree's.                                           *)
 (*                                                                         *)
 (* No service starts in a numbered copy: it may keep data there that git   *)
 (* does not track, and the next clean would remove it.                     *)
@@ -37,6 +43,7 @@
 (* Models these modules of CodingAgentFramework:                           *)
 (*   Jobs    the pick, the holds, and the jobs of a run;                   *)
 (*   Copies  sync/5: the clean, the files, the name written last;          *)
+(*           only_trees/5: the siblings; setup/5: the step's mark;         *)
 (*   Runs.Remote, Runs.Follow  the run's client: it asks each job, fetches *)
 (*           and says that the run ended. A new client may adopt a run.    *)
 (*                                                                         *)
@@ -72,6 +79,8 @@ Breaks == {
     "NoClean",        \* a copy that changes worktrees keeps what git does not track
     "NameFirst",      \* the sync writes its worktree's name before it cleans
     "NoMark",         \* a killed job's copy is not marked
+    "NoStepMark",     \* a setup step does not mark the copy before it starts
+    "KeepsTrees",     \* a sibling's tree that the run does not name stays beside it
     "ServiceInCopy",  \* a service may start in a numbered copy, and keeps its data there
     "MarkOffFirst"    \* the sync takes the mark off before it removes the build
 }
@@ -81,6 +90,8 @@ ASSUME Break \in Breaks /\ MaxJobs \in Nat /\ MaxCuts \in Nat
 \* r1 and r2 are two runs of one worktree and commit; r3 is of another worktree.
 Runs == {"r1", "r2", "r3"}
 Tree == [r \in Runs |-> IF r = "r3" THEN "w2" ELSE "w1"]
+\* r2 names a sibling checkout (`--beside`), whose tree is put beside its own.
+Own(r) == {Tree[r]} \cup (IF r = "r2" THEN {"sib"} ELSE {})
 Copies == 1..3
 Declared == 1..2
 None == "none"
@@ -105,7 +116,8 @@ VARIABLES
     name,    \* c -> the worktree its row names, or None (durable)
     mark,    \* c -> its row says that a killed job may have left a cut build (durable)
     plan,    \* r -> what its sync removes, read from the row as it began
-    left,    \* c -> whose untracked files are in it: a worktree's, or "svc", a service's
+    left,    \* c -> what is in it: a worktree's untracked files, "svc", a service's, or "sib",
+             \* a sibling's tree
     broken,  \* c -> a cut build is in it
     files,   \* c -> the run whose job or sync wrote it last, or None
     cuts,    \* cuts so far
@@ -183,12 +195,19 @@ SyncBegin(r) ==
     /\ bad' = IF jobs[r] > 0 /\ files[c] # r THEN bad \cup {"lostbuild"} ELSE bad
     /\ UNCHANGED <<procs, copy, hold, ended, client, jobs, left, broken, files, cuts>>
 
+\* What a whole sync of the run leaves: a clean spares the sibling's tree, which is not its own,
+\* and a sibling's tree that the run does not name was removed before the sync.
+Synced(r) ==
+    LET was == left[copy[r]]
+        kept == IF plan[r].clean THEN was \cap {"sib"} ELSE was
+    IN  Own(r) \cup (IF Break = "KeepsTrees" THEN kept ELSE kept \ {"sib"})
+
 \* The host's side of the sync did all of its work, and the row says so in one write.
 SyncEnd(r) ==
     LET c == copy[r] IN
     /\ pc[r] = "syncing"
     /\ client[r]
-    /\ left' = [left EXCEPT ![c] = IF plan[r].clean THEN {Tree[r]} ELSE @ \cup {Tree[r]}]
+    /\ left' = [left EXCEPT ![c] = Synced(r)]
     /\ broken' = [broken EXCEPT ![c] = @ /\ ~plan[r].build]
     /\ mark' = [mark EXCEPT ![c] = FALSE]
     /\ name' = [name EXCEPT ![c] = Tree[r]]
@@ -205,10 +224,26 @@ SyncCut(r) ==
     /\ pc[r] = "syncing"
     /\ cuts < MaxCuts
     /\ cuts' = cuts + 1
-    /\ left' = [left EXCEPT ![c] = @ \cup {Tree[r]}]
+    /\ left' = [left EXCEPT ![c] = @ \cup Own(r)]
     /\ files' = [files EXCEPT ![c] = r]
     /\ pc' = [pc EXCEPT ![r] = "picked"]
     /\ UNCHANGED <<procs, copy, hold, ended, client, jobs, name, mark, plan, broken, bad>>
+
+\* The sync is whole, and a setup step after it is cut, with its client or by its timeout: its
+\* build may be cut in the middle. The step's mark was written before it started. What is left of
+\* it on the host holds the copy's lock (Copy.tla), so no sync writes under it.
+StepCut(r) ==
+    LET c == copy[r] IN
+    /\ pc[r] = "syncing"
+    /\ cuts < MaxCuts
+    /\ cuts' = cuts + 1
+    /\ left' = [left EXCEPT ![c] = Synced(r)]
+    /\ files' = [files EXCEPT ![c] = r]
+    /\ name' = [name EXCEPT ![c] = Tree[r]]
+    /\ broken' = [broken EXCEPT ![c] = TRUE]
+    /\ mark' = [mark EXCEPT ![c] = Break # "NoStepMark"]
+    /\ pc' = [pc EXCEPT ![r] = "picked"]
+    /\ UNCHANGED <<procs, copy, hold, ended, client, jobs, plan, bad>>
 
 Freed(r) == IF Break = "FreeAtJobEnd" THEN [hold EXCEPT ![copy[r]] = None] ELSE hold
 
@@ -357,7 +392,7 @@ Next ==
     \/ \E c \in Copies : ServiceStarts(c)
     \/ \E r \in Runs :
         \/ Ask(r) \/ Pick(r) \/ PickRead(r) \/ PickWrite(r)
-        \/ SyncBegin(r) \/ SyncEnd(r) \/ SyncCut(r)
+        \/ SyncBegin(r) \/ SyncEnd(r) \/ SyncCut(r) \/ StepCut(r)
         \/ JobEnds(r) \/ JobKilled(r)
         \/ JobLost(r) \/ ProcsEnd(r) \/ Heard(r) \/ LostLeft(r) \/ LostRead(r)
         \/ Claim(r) \/ Fetched(r, TRUE) \/ Fetched(r, FALSE) \/ GivesUp(r)
@@ -389,7 +424,7 @@ TypeOK ==
     /\ name \in [Copies -> {"w1", "w2", None}]
     /\ mark \in [Copies -> BOOLEAN]
     /\ plan \in [Runs -> [clean : BOOLEAN, build : BOOLEAN]]
-    /\ left \in [Copies -> SUBSET {"w1", "w2", "svc"}]
+    /\ left \in [Copies -> SUBSET {"w1", "w2", "svc", "sib"}]
     /\ broken \in [Copies -> BOOLEAN]
     /\ files \in [Copies -> Runs \cup {None}]
     /\ cuts \in 0..MaxCuts
@@ -408,10 +443,11 @@ FetchesItsOwn == "fetch" \notin bad
 \* A run's next job finds what its last one built.
 KeepsItsBuild == "lostbuild" \notin bad
 
-\* A job runs in a copy with no untracked file of another worktree, and with no cut build.
+\* A job runs in a copy with no untracked file of another worktree, with no sibling's tree that
+\* it does not name, and with no cut build.
 StartsClean ==
     \A r \in Runs :
-        pc[r] = "running" => left[copy[r]] = {Tree[r]} /\ ~broken[copy[r]]
+        pc[r] = "running" => left[copy[r]] = Own(r) /\ ~broken[copy[r]]
 
 \* No clean removes a service's data.
 ServiceDataStays == "data" \notin bad

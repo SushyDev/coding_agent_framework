@@ -4133,9 +4133,13 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   steps' markers of the tree go too, so its steps run again. The row forgets the worktree before
   the removal and names the new one after the check, so the sync after a cut one cleans too. A job
   that did not end by itself marks the copy (`Copies.mark_cut/2`), and the next sync of each tree
-  keeps nothing. No other copy is ever cleaned: `Copies.sync/5` refuses `clean_on_link` for it,
+  keeps nothing. A setup step marks the copy before it starts, and takes the mark off once it ended
+  by itself, so a step cut with its caller leaves it. Before a run's first sync, each sibling tree
+  that the run does not name goes whole (`Copies.only_trees/5`): a build that looks beside its tree
+  would else find another worktree's. No other copy is ever cleaned: `Copies.sync/5` refuses `clean_on_link` for it,
   `{:clean, {:not_numbered, name}}`. No name an agent, a main or a service gives a copy has that
-  form, so a release never cleans the copy of a service that an older release started. A job's row
+  form, so a release never cleans the copy of a service that an older release started. A
+  service's start in a numbered copy is refused `{:numbered_copy, name}`. A job's row
   names its copy (`copy` in `jobs`); a row without one runs in the copy its `name` names
   (`Jobs.Table.copy/1`). A run holds one numbered copy of a host over all its jobs there,
   their compares and their fetches (`Jobs.hold/4`, `Jobs.Holds`): the copy is free once the run ended
@@ -8670,10 +8674,12 @@ copies, of which two are declared. A run has up to two jobs. Its client may die 
 adopt the run, a sync may be cut, and a job may be killed, or lost while its processes run on.
 Invariants: `OneRunPerCopy` (it counts processes, also those of a lost job),
 `FetchesItsOwn` (a run's fetch reads what its own jobs left), `KeepsItsBuild` (its next job finds
-what its last one built), `StartsClean` (no untracked file of another worktree and no cut build),
+what its last one built), `StartsClean` (no untracked file of another worktree, no sibling's tree
+that the run does not name, and no cut build),
 `ServiceDataStays`, `NeverWaits` (a run always has a copy to pick) and `EndsByName`; property
 `HoldsEnd`. Its breaks: `PickInTwo`, `FreeAtJobEnd`, `PickPerJob`, `FetchUnclaimed`,
-`EndsUnderFetch`, `LostIsEnded`, `NoBound`, `OnlyDeclared`, `NoClean`, `NameFirst`, `NoMark`, `MarkOffFirst` and
+`EndsUnderFetch`, `LostIsEnded`, `NoBound`, `OnlyDeclared`, `NoClean`, `NameFirst`, `NoMark`,
+`NoStepMark` (a setup step is not marked before it starts), `MarkOffFirst`, `KeepsTrees` and
 `ServiceInCopy` (a service starts in a numbered copy, and a clean removes its data).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session

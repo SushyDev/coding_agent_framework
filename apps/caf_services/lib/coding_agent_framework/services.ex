@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.Services do
 
   alias CodingAgentFramework.Store.{Places, Skip}
   alias CodingAgentFramework.{Acts, Copies, Grants, Holder, Host, Programs, Reader, Shell}
-  alias CodingAgentFramework.Copies.Held
+  alias CodingAgentFramework.Copies.{Held, Keep}
   alias CodingAgentFramework.Services.Table
 
   @call 5_000
@@ -242,6 +242,9 @@ defmodule CodingAgentFramework.Services do
   before each start at a new commit, bounded by `:prepare_timeout` (ms, 10 minutes by default,
   at most an hour). A first prepare that fails refuses the start `{:prepare, commit, reason}`.
   See `follow/3`.
+
+  A numbered copy (F-923) is the test runs' own: a start in one is `{:refused, {:numbered_copy,
+  copy}}`.
   """
   @spec start(GenServer.server(), String.t(), String.t(), [String.t()], keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -251,6 +254,7 @@ defmodule CodingAgentFramework.Services do
     opts = opts |> Keyword.delete(:timeout) |> Keyword.put(:deadline, deadline)
 
     with :ok <- check_name(name),
+         :ok <- check_copy(Keyword.get(opts, :copy)),
          {:ok, row} <- new_row(services, owner, name, argv, opts),
          {:ok, row} <- follow_row(services, row),
          {:ok, grants} <- grants(services),
@@ -265,6 +269,14 @@ defmodule CodingAgentFramework.Services do
     if is_binary(name) and name =~ ~r/\A[A-Za-z0-9_-]{1,64}\z/,
       do: :ok,
       else: {:refused, {:name, name}}
+  end
+
+  # A numbered copy changes worktrees, and the change removes what git does not track, such as a
+  # service's data (F-923, CopyPick.tla's `ServiceStarts`).
+  defp check_copy(copy) do
+    if is_binary(copy) and Keep.numbered?(copy),
+      do: {:refused, {:numbered_copy, copy}},
+      else: :ok
   end
 
   # A step's timeout, cut to what is left of the start's deadline (none: as it is).
