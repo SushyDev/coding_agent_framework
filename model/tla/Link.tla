@@ -66,6 +66,19 @@
 (*     mail and are written after the resume, which keeps the messages in  *)
 (*     their order too. Several may wait for the agent's word at once:     *)
 (*     each replay names its own message.                                  *)
+(* 11. A fact that the instance can't take changes nothing, and it takes   *)
+(*     none after it: the link is stuck. Its orders still go out. Only a   *)
+(*     person passes over that fact, by the id of the node's store and the *)
+(*     fact's number as they read them. The number alone may be another    *)
+(*     fact's by then, since a lost store numbers from 1 again. The fact   *)
+(*     is kept whole with that act, and the cursor moves past it in the    *)
+(*     same transaction. What it said is not known here. So an order it    *)
+(*     was about is unknown, and its sender is told so. After any other    *)
+(*     fact of the agent's own fence the agent is shown as lost: its state,*)
+(*     its report or its end may be what was passed over. No resume and no *)
+(*     end is written for that. The pass lets the connection go, since     *)
+(*     what came behind the fact was dropped and is sent again only after  *)
+(*     a hello.                                                            *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Link (the instance's side: the orders'      *)
 (* rows, the facts' cursor, the hello), CodingAgentFramework.Link.Node (the *)
@@ -104,8 +117,9 @@
 (*                                                                         *)
 (* Fairness: every step that is not a fault or a person's choice happens   *)
 (* once it can. Cuts, restarts, a power loss, a lost disk, a give-up, the  *)
-(* parent's message and a call's bound get none, and the faults are        *)
-(* bounded. Under HangSpec the agent may hang: what it takes, calls and    *)
+(* parent's message, a call's bound and a fact that can't be taken get     *)
+(* none, and the faults are bounded. A person who is shown a stuck link    *)
+(* does act in the end: with nobody there, it stays stuck. Under HangSpec the agent may hang: what it takes, calls and    *)
 (* reports gets none either.                                               *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
@@ -119,7 +133,8 @@ CONSTANTS
     MaxOffs,     \* power losses of the host: the process ends, both stores stay
     MaxWipes,    \* times the host comes back with its store lost
     Talks,       \* what else goes on: "message" (the parent sends one), "next" (and a second
-                 \*   one after it), "call" (a tool call)
+                 \*   one after it), "call" (a tool call), "stuck" (the instance can't take a
+                 \*   fact, up to twice)
     GivesUp,     \* TRUE: a person may give the agent up while the link is down
     Break        \* "none", or the rule changed (see Breaks)
 
@@ -150,12 +165,15 @@ Breaks == {
     "HandedIsIn",    \* a message that was handed counts as taken
     "GoneIsBack",    \* what has no outcome is written again on the word that the process is gone
     "ResumesAtOnce", \* the resume is written before the orders before it have their outcome
-    "SameNode"       \* the instance does not read the node's id at the hello
+    "SameNode",      \* the instance does not read the node's id at the hello
+    "PassedOpen",    \* an order whose outcome was passed over stays open
+    "PassedSilent",  \* a pass over what a fact said of the agent leaves the agent as it is shown
+    "NumberOnly"     \* a person passes over a fact by its number alone
 }
 
 ASSUME
     /\ {MaxCuts, MaxRestarts, MaxOffs, MaxWipes} \subseteq Nat
-    /\ Talks \subseteq {"message", "next", "call"} /\ GivesUp \in BOOLEAN
+    /\ Talks \subseteq {"message", "next", "call", "stuck"} /\ GivesUp \in BOOLEAN
     /\ Break \in Breaks
 
 \* The most orders one node is sent: start, msg, reply, start (the resume), end, and the message
@@ -183,7 +201,7 @@ VARIABLES
     told,    \* what the sender of an order knows, <<its kind, the outcome>>: "in", "unknown", or
              \*   "back" (it surely did not go in, and the mail has it again)
     stale,   \* ghost: a call under an older fence acted
-    lost,    \* the agent's node lost its store: the agent is shown as lost
+    lost,    \* the agent is shown as lost: its node lost its store, or a fact of it was passed over
     due,     \* the refused orders to write again if the agent is resumed, in order
     owes,    \* the process is gone, and its resume waits for the outcome of each order before it
     \* The node's rows.
@@ -210,7 +228,13 @@ VARIABLES
     hand,    \* the order its worker has in hand, or 0
     \* On the wire, 0 when nothing is.
     down, up, dack, uack,
+    \* The fact that the instance can't take.
+    stuck,   \* the instance holds such a fact, and takes no other on this connection
+    seen,    \* what a person read of it: <<the node id, the number>>
+    skipped, \* the orders whose outcome was passed over
     \* Bounds and ghosts.
+    refusals,
+    amiss,   \* ghost: a person passed over another fact than the one they read of
     cuts, restarts, offs, wipes,
     ran,     \* ghost: o -> how many times order o acted on the world, or was taken by the agent
     counted, \* ghost: n -> how many times fact n changed the instance
@@ -225,7 +249,8 @@ world == <<proc, runs, wrote, made, dark, line>>
 wire == <<down, up, dack, uack>>
 faults == <<cuts, restarts, offs, wipes>>
 ghosts == <<ran, counted, twice, sent, went>>
-vars == <<conn, inst, node, world, hand, wire, faults, ghosts>>
+pass == <<stuck, seen, skipped, refusals, amiss>>
+vars == <<conn, inst, node, world, hand, wire, pass, faults, ghosts>>
 
 -----------------------------------------------------------------------------
 
@@ -260,6 +285,7 @@ Init ==
     /\ line = <<>>
     /\ hand = 0
     /\ down = 0 /\ up = 0 /\ dack = 0 /\ uack = 0
+    /\ stuck = FALSE /\ seen = <<0, 0>> /\ skipped = {} /\ refusals = 0 /\ amiss = FALSE
     /\ cuts = 0 /\ restarts = 0 /\ offs = 0 /\ wipes = 0
     /\ ran = [o \in Ords |-> 0] /\ counted = [n \in 1..MaxFacts |-> 0]
     /\ twice = FALSE /\ sent = {} /\ went = {}
@@ -373,7 +399,7 @@ Effect(fact) ==
 \* The instance applies the next fact, its effect and the cursor in one transaction, and says so.
 \* One it applied already is only said again.
 ApplyFact ==
-    /\ conn /\ up # 0
+    /\ conn /\ up # 0 /\ ~stuck
     /\ up' = 0 /\ uack' = up
     /\ IF up = applied + 1
          THEN /\ applied' = up
@@ -398,6 +424,41 @@ AckFact ==
     /\ uack' = 0 /\ pruned' = IF uack > pruned THEN uack ELSE pruned
     /\ UNCHANGED <<conn, inst, nid, inbox, did, facts, call, read, noted, world, hand, down, up,
                    dack, faults, ghosts>>
+
+\* The instance can't take the next fact, and holds it until the connection ends. The same fact may
+\* be taken after the next hello, by a new release of the instance.
+Refuse ==
+    /\ "stuck" \in Talks /\ refusals < 2
+    /\ conn /\ up = applied + 1 /\ ~stuck
+    /\ stuck' = TRUE /\ refusals' = refusals + 1
+    /\ UNCHANGED <<conn, inst, node, world, hand, wire, seen, skipped, amiss, faults, ghosts>>
+
+\* A person reads which fact it is.
+Look ==
+    /\ stuck /\ seen # <<knows, up>>
+    /\ seen' = <<knows, up>>
+    /\ UNCHANGED <<conn, inst, node, world, hand, wire, stuck, skipped, refusals, amiss, faults,
+                   ghosts>>
+
+\* And passes over it, some time after. Its effect is that of an outcome that is not known, or none.
+Pass ==
+    /\ stuck /\ seen[2] = up /\ (seen[1] = knows \/ Break = "NumberOnly")
+    /\ LET fact == facts[up]
+           about == fact.o # 0 /\ Break # "PassedOpen"
+       IN /\ Effect(IF about THEN [fact EXCEPT !.k = "unknown"]
+                             ELSE [fact EXCEPT !.k = "passed", !.o = 0])
+          /\ lost' = (lost \/ (fact.o = 0 /\ fact.f = fence /\ Break # "PassedSilent"))
+          /\ skipped' = IF about THEN skipped \cup {fact.o} ELSE skipped
+    /\ applied' = up /\ counted' = [counted EXCEPT ![up] = @ + 1]
+    /\ amiss' = (amiss \/ seen[1] # knows)
+    /\ conn' = FALSE /\ NoWire /\ stuck' = FALSE /\ seen' = <<0, 0>>
+    /\ UNCHANGED <<acked, knows, fence, given, other, node, world, hand, refusals, faults, ran,
+                   twice, went>>
+
+\* Every other step. The fact is held by its connection, and a lost store's orders are gone.
+Beside ==
+    /\ stuck' = (stuck /\ conn') /\ skipped' = IF knows' = knows THEN skipped ELSE {}
+    /\ UNCHANGED <<seen, refusals, amiss>>
 
 -----------------------------------------------------------------------------
 \* The instance's own acts.
@@ -649,23 +710,27 @@ Wipe ==
 -----------------------------------------------------------------------------
 
 \* The steps that go on by themselves: the framework's, and the agent's.
-Framework ==
+Links ==
     \/ Connect \/ SendOrder \/ TakeOrder \/ AckOrder \/ SendFact \/ ApplyFact \/ AckFact
     \/ OtherReports
     \/ \E o \in Ords : o <= inbox /\ (Begin(o) \/ Act(o) \/ Settle(o) \/ Hears(o) \/ Again(o))
     \/ ReadReport \/ NoteGone
-Agent == Take \/ Call \/ Finish
-
-Next ==
-    \/ Framework \/ Agent
+Framework == Links /\ Beside
+Agent == (Take \/ Call \/ Finish) /\ Beside
+Others ==
     \/ Cut \/ NodeRestart \/ PowerOff \/ Wipe
     \/ Message \/ NextMessage \/ GiveUp \/ CallBound \/ Commit
     \/ AckUnstored \/ ApplyUncounted \/ ReadUnsaved \/ NodeResume
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Framework \/ Agent)
+Next ==
+    \/ Framework \/ Agent \/ (Others /\ Beside)
+    \/ Refuse \/ Look \/ Pass
+
+\* The person has a fairness of their own: the framework may always have something to do.
+Spec == Init /\ [][Next]_vars /\ WF_vars(Framework \/ Agent) /\ WF_vars(Look \/ Pass)
 
 \* An agent that hangs takes nothing and says nothing more.
-HangSpec == Init /\ [][Next]_vars /\ WF_vars(Framework)
+HangSpec == Init /\ [][Next]_vars /\ WF_vars(Framework) /\ WF_vars(Look \/ Pass)
 
 -----------------------------------------------------------------------------
 
@@ -688,6 +753,8 @@ TypeOK ==
     /\ proc \in {"none", "live", "gone", "ended"} /\ runs \in 0..2
     /\ hand \in 0..MaxOrd /\ down \in 0..MaxOrd /\ dack \in 0..MaxOrd
     /\ up \in 0..MaxFacts /\ uack \in 0..MaxFacts
+    /\ stuck \in BOOLEAN /\ (stuck => conn /\ up = applied + 1)
+    /\ skipped \subseteq closed /\ refusals \in 0..2
 
 \* No order acts twice, no process starts over a live one, and no fact changes the instance
 \* twice.
@@ -730,6 +797,9 @@ OneResult ==
 AnswerHeard ==
     \A o \in 1..Len(ord) : ord[o].k = "reply" /\ ran[o] > 0 => call = "heard"
 
+\* A person passes over the fact they read of, and no other.
+PassedIsSeen == ~amiss
+
 \* The agent runs in two places only by a person's word, never by silence.
 NoSilentSecond == other /\ proc = "live" => given
 
@@ -762,15 +832,16 @@ EndCarriedOut ==
       (\E o \in 1..inbox : ord[o].k = "end" /\ did[o] = "done")
 
 \* What a gone process did not take goes in after the resume. A given-up agent's mail goes to the
-\* one started elsewhere, which is the mail's own rule.
+\* one started elsewhere, which is the mail's own rule. A refusal that was passed over is not known.
 RefusedGoesIn ==
     <>[](given \/ \A o \in 1..Len(ord), p \in Starts :
-           did[o] = "refused" /\ p > o => \E q \in 1..Len(ord) : q > p /\ ord[q].k = ord[o].k)
+           did[o] = "refused" /\ o \notin skipped /\ p > o => \E q \in 1..Len(ord) : q > p /\ ord[q].k = ord[o].k)
 
 \* A commit made on the host is kept, a given-up or lost agent's too, unless the disk is lost.
 WorkKept == <>[](made => kept)
 
-\* A process whose agent was given up or lost ends once its host answers again.
-LeftoverEnds == [](given \/ lost => <>[](proc # "live"))
+\* A process whose agent was given up, or whose node lost its store, ends once its host answers
+\* again. One that is lost by a pass alone may run on: a person ends it, or it goes on.
+LeftoverEnds == [](given \/ (lost /\ knows # 1) => <>[](proc # "live"))
 
 =============================================================================
