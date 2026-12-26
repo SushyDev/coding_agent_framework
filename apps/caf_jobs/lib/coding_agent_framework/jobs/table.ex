@@ -115,6 +115,10 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @type db :: Store.db()
 
+  # How many other ended jobs the `Tracker`'s whole read keeps (F-917b), until the app says what
+  # its panel shows.
+  @ended 200
+
   @doc """
   The table's metadata for `CodingAgentFramework.Reader`'s `Tracker` source (F-171): a
   writer's table, read now; topic `jobs` (`Jobs` cues one topic for every host), scope
@@ -133,8 +137,42 @@ defmodule CodingAgentFramework.Jobs.Table do
       host_topic: false,
       group: "jobs",
       kind: :jobs,
-      name: nil
+      name: nil,
+      all: fn db, _filter -> shown(db, @ended) end,
+      bounded: true
     }
+  end
+
+  @doc """
+  The jobs the `Tracker`'s views take, by id (F-917b): every job `asked`, `starting` or
+  `running`; every ended job of a run that has one of those (`COALESCE(run, id)`); every job
+  whose end is still owed to its caller (`late` is `owed`); and the `ended` newest of the
+  others. The table keeps every job of every host, so a read of every row grew without end.
+  A run that waits between two jobs has no live job, so its last job is kept only while it is
+  among the `ended` newest: the runs are in a file of their own (`Runs`), which this read does
+  not join.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "shown.db")
+      iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
+      iex> CodingAgentFramework.Jobs.Table.shown(db, 200)
+      []
+  """
+  @spec shown(db, pos_integer) :: [map]
+  def shown(db, ended) do
+    live = "state IN ('asked', 'starting', 'running')"
+
+    # Each by an index: `jobs_run` for every job of a run with a live job, the live ones among
+    # them, and `jobs_owed`. One statement with `OR` would scan the table.
+    runs = "COALESCE(run, id) IN (SELECT COALESCE(run, id) FROM jobs WHERE #{live})"
+
+    # By the table's own order, newest first: the read stops at the `ended`-th row that matches.
+    newest = "NOT (#{live}) ORDER BY rowid DESC LIMIT ?1"
+
+    (Store.select(db, "jobs", @columns, runs, []) ++
+       Store.select(db, "jobs", @columns, "late = 'owed'", []) ++
+       Store.select(db, "jobs", @columns, newest, [ended]))
+    |> Enum.uniq_by(& &1.id)
+    |> Enum.sort_by(& &1.id)
   end
 
   @doc "Opens (and creates) the file at `path`, with the table and `run_history` (F-369)."

@@ -15,8 +15,16 @@ defmodule CodingAgentFramework.Tracker.Source do
   @doc "Opens the source's own connection to its reader's table."
   @callback open(keyword) :: {:ok, state} | {:refused, term}
 
-  @doc "From its options: the topic its reader cues on, the `{host, account}` of its rows, their kind."
-  @callback describe(keyword) :: %{topic: String.t(), scope: {String.t(), String.t()}, kind: atom}
+  @doc """
+  From its options: the topic its reader cues on, the `{host, account}` of its rows, their kind,
+  and, optionally, `bounded: true` when its read of `:all` answers only some rows (F-917b).
+  """
+  @callback describe(keyword) :: %{
+              required(:topic) => String.t(),
+              required(:scope) => {String.t(), String.t()},
+              required(:kind) => atom,
+              optional(:bounded) => boolean
+            }
 
   @doc """
   Reads the rows with these ids, or every row with `:all`, and when the reader last read.

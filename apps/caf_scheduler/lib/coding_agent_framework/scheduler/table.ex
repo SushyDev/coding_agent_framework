@@ -113,9 +113,14 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @type db :: Store.db()
 
+  # How many ended leases the `Tracker`'s whole read keeps (F-917b): `holds/2`'s largest
+  # `ended:` and `Scheduler.view/2`'s largest `limit`, until the app says what its panel shows.
+  @ended 200
+
   @doc """
   The table's metadata for `CodingAgentFramework.Reader`'s `Tracker` source: a writer's table,
-  read now; topic `scheduler:<host>`, scope `{host, "leases"}`, rows of kind `:leases`.
+  read now; topic `scheduler:<host>`, scope `{host, "leases"}`, rows of kind `:leases`. A read
+  of every row answers `shown/2`'s rows (F-917b); a read by id answers any row.
   """
   @spec meta() :: map
   def meta do
@@ -130,8 +135,32 @@ defmodule CodingAgentFramework.Scheduler.Table do
       kind: :leases,
       name: nil,
       open: [added: [leases: @added], then: @then],
-      load: &load/1
+      load: &load/1,
+      all: fn db, _filter -> shown(db, @ended) end,
+      bounded: true
     }
+  end
+
+  @doc """
+  The leases the `Tracker`'s views take, oldest first (F-917b): every granted lease not yet
+  released, whatever its age, and the `ended` newest of the others, released or refused. A
+  lease nothing holds any more is named by no open row: a job's lease is released only once
+  the job has ended (`Jobs.Work.state/2`). The table keeps every lease, so a read of every row
+  grew without end.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "shown.db")
+      iex> {:ok, db} = CodingAgentFramework.Scheduler.Table.open(path)
+      iex> CodingAgentFramework.Scheduler.Table.shown(db, 200)
+      []
+  """
+  @spec shown(db, pos_integer) :: [map]
+  def shown(db, ended) do
+    held = Store.select(db, "leases", @columns, "outcome = 'granted' AND released_at IS NULL", [])
+
+    # By the primary key, newest first: the read stops at the `ended`-th row that matches.
+    where = "NOT (outcome = 'granted' AND released_at IS NULL) ORDER BY id DESC LIMIT ?1"
+    newest = Store.select(db, "leases", @columns, where, [ended])
+    Enum.sort_by(held ++ newest, & &1.id)
   end
 
   @doc "Opens (and creates) the file at `path`, with the table."

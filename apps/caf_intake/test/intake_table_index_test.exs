@@ -56,14 +56,14 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
   CREATE TABLE intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
   """
 
-  @indexes ~w(intake_events_durations intake_events_event intake_events_hold
+  @indexes ~w(intake_events_calls intake_events_event intake_events_hold
                intake_events_host_session intake_events_newest intake_events_session
                intake_events_stops intake_events_written)
 
   # The index each statement of the narrow read reads its marks by (F-321).
   @by %{
     stops: "INDEX intake_events_stops",
-    durations: "COVERING INDEX intake_events_durations"
+    durations: "COVERING INDEX intake_events_calls"
   }
 
   test "each statement on intake_events searches by an index, and none scans it" do

@@ -95,10 +95,14 @@ defmodule CodingAgentFramework.Intake.Table do
 
   # The marks' indexes and trigger come after the columns are added: a file made before has no
   # such columns when the schema runs. The trigger marks a row as it is written, whatever
-  # statement writes it, so a row is never written without its marks.
+  # statement writes it, so a row is never written without its marks. `intake_events_calls`
+  # holds only the rows that report a call's time, each session's by id, with what the read
+  # takes (F-917b); it replaces `intake_events_durations`, which held them by account alone.
   @then """
-  CREATE INDEX IF NOT EXISTS intake_events_durations
-    ON intake_events (host, account, event, tool_use_id, duration_ms);
+  DROP INDEX IF EXISTS intake_events_durations;
+  CREATE INDEX IF NOT EXISTS intake_events_calls
+    ON intake_events (host, account, session_id, id, event, tool_use_id, duration_ms)
+    WHERE duration_ms IS NOT NULL;
   CREATE INDEX IF NOT EXISTS intake_events_stops
     ON intake_events (host, account, event, session_id, written_at, shells);
   CREATE TRIGGER IF NOT EXISTS intake_events_marks AFTER INSERT ON intake_events
@@ -157,8 +161,12 @@ defmodule CodingAgentFramework.Intake.Table do
 
   @list Enum.map_join(@columns, ", ", &"s.#{&1}")
 
-  # A post-tool row as the tree reads it: what the durations index holds.
+  # A post-tool row as the tree reads it: what the calls index holds.
   @cut ~w(id host account event tool_use_id duration_ms)a
+
+  # How many of a session's newest calls the read keeps (F-917b): the transcript fold keeps 200
+  # calls an agent, and a view shows fewer. Per session, so a busy one never crowds out another.
+  @calls 200
 
   # Each reads the marks by their index, with no JSON function (F-321). `stops` is each
   # session's newest `Stop`, by the stops index, and every `Stop` marked as listing a shell.
@@ -176,10 +184,16 @@ defmodule CodingAgentFramework.Intake.Table do
         "AND s.event = 'Stop' UNION ALL SELECT #{@list} FROM intake_events s " <>
         "WHERE s.host = ?1 AND s.account = ?2 AND s.event = 'Stop' AND s.shells = 1 " <>
         "AND s.session_id IS NOT NULL",
+    # `duration_ms IS NOT NULL` is the calls index's own condition: SQLite takes a partial
+    # index only for a statement whose WHERE says it. A row is kept when fewer than `@calls`
+    # of its session's rows come after it: the window counts forward in the index's own order,
+    # where a count of newest first would sort every row again.
     durations:
-      "SELECT #{Enum.join(@cut, ", ")} FROM intake_events " <>
-        "WHERE host = ?1 AND account = ?2 AND event IN ('PostToolUse', 'PostToolUseFailure') " <>
-        "AND duration_ms IS NOT NULL"
+      "SELECT #{Enum.join(@cut, ", ")} FROM (SELECT #{Enum.join(@cut, ", ")}, " <>
+        "count(*) OVER (PARTITION BY session_id ORDER BY id ROWS BETWEEN 1 FOLLOWING " <>
+        "AND UNBOUNDED FOLLOWING) AS later FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND duration_ms IS NOT NULL " <>
+        "AND event IN ('PostToolUse', 'PostToolUseFailure')) WHERE later < #{@calls}"
   ]
 
   @doc """
@@ -188,8 +202,9 @@ defmodule CodingAgentFramework.Intake.Table do
   newest time (`last_event_at`), its `Stop` rows (`background`: the newest, and each that lists
   a shell task, since the oldest of those that lists one the newest lists is `since`), and each
   call's own time from its post-tool row (`tool_calls`' `duration_ms`). So the answer is each
-  session's newest row, those `Stop` rows, and the post-tool rows that report a time, with
-  their `data` cut to `tool_use_id` and `duration_ms`; a row in two of these is read whole.
+  session's newest row, those `Stop` rows, and each session's 200 newest post-tool rows that
+  report a time (F-917b), with their `data` cut to `tool_use_id` and `duration_ms`; a row in
+  two of these is read whole. An older call shows no time, as a call with no such row does.
   Nothing a view shows counts every row. Each statement reads by an index.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "shown.db")

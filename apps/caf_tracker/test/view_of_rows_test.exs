@@ -128,6 +128,7 @@ defmodule CodingAgentFramework.ViewOfRowsTest do
     %{
       view: view,
       missing: for({key, nil} <- owners, do: key),
+      past_bound: [],
       joined:
         for({key, es} when es != nil <- owners, into: %{}, do: {key, Enum.map(es, & &1.key)})
     }
