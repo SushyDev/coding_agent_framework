@@ -331,7 +331,8 @@ defmodule CodingAgentFramework.Scheduler do
   require Logger
 
   alias CodingAgentFramework.Pool.{Faster, Place, Quiet}
-  alias CodingAgentFramework.Scheduler.{Landers, Pool, Pressure, Queue, Reserve, Short, Table}
+  alias CodingAgentFramework.Scheduler.{Landers, Mark, Pool, Pressure, Queue, Reserve, Short}
+  alias CodingAgentFramework.Scheduler.Table
 
   @call 5_000
   # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
@@ -351,6 +352,15 @@ defmodule CodingAgentFramework.Scheduler do
   @hold_grace 120_000
   # How soon a serve a busy store skipped runs again (F-810).
   @serve_again 1_000
+  @heal 30_000
+  # The longest an edge's timer runs: an early pass only arms the next one.
+  @edge_max 86_400_000
+
+  # F-941: the process's own facts a pass decides by, all of them (`own_facts/1`), and what it takes
+  # from the options (`seat/2`). A pass reads nothing else of the state, so a fact it needs is
+  # in its mark, or it stops with a missing key.
+  @own ~w(entries rot away draining landings landers pressure)a
+  @declared ~w(host capacity short landing_reserve age max_wait landing_run)a
   @hold_ms 5_400_000
   @hold_max 10_800_000
 
@@ -761,6 +771,7 @@ defmodule CodingAgentFramework.Scheduler do
          {:ok, place_keeps} <- place_keeps(Keyword.get(opts, :place_keeps, @place_keeps)),
          {:ok, hold_grace} <- positive(opts, :hold_grace, @hold_grace),
          {:ok, landing_run} <- positive(opts, :landing_run, 2),
+         {:ok, heal} <- heal(Keyword.get(opts, :heal, @heal)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
@@ -807,8 +818,12 @@ defmodule CodingAgentFramework.Scheduler do
         draining: false,
         # F-810: the `:serve` timer, armed once after a serve skipped by a busy store.
         serve_timer: nil,
-        # F-904: the timer that decides again on the requests held back for a faster host.
-        faster_timer: nil,
+        # F-941: what the last pass decided by (`Scheduler.Mark`), nil when a check must pass;
+        # the timer of its edge; the ms a check may skip; an owner's read failed in this check.
+        mark: nil,
+        edge_timer: nil,
+        heal: heal,
+        silent: false,
         # F-860: the timer that brings a check a busy store skipped (`Queued.again/4`).
         again: nil,
         again_after: Keyword.get(opts, :again_after, 5_000),
@@ -1038,26 +1053,29 @@ defmodule CodingAgentFramework.Scheduler do
     {:reply, waiting, s}
   end
 
-  # F-729: the view reads what one pass of the queue reads (`pass/1`) and asks `Queue.why_not/6`
+  # F-729: the view weighs the queue as one pass does (`weigh/1`) and asks `Queue.why_not/6`
   # with the grant's own gates, so its reasons are the ones the grant decides by.
   defp handle_request({:view, {f, limit}}, _from, s) do
-    %{held: held, t: t} = p = pass(s)
-    rows = Table.unreleased(s.db)
+    beats = beats(s) |> listed()
     holds = holds(s)
+    r = reading(s, %{beats: beats, holds: holds})
+    w = shown(s, r)
+    %{held: held, t: t} = p = weigh(w)
+    rows = r.leases
     quiet = quiet_now(s, t)
 
     leases = for row <- rows, line = lease_line(s, row, t), shown?(line, f), do: line
 
     queue =
       for e <- Enum.sort_by(s.entries, &{Queue.rank(&1.req.class), &1.asked_at, &1.seq}),
-          line = wait_line(s, e, t, held_by(s, e, p)),
+          line = wait_line(s, e, t, held_by(w, e, p)),
           shown?(line, f),
           do: line
 
     hosts =
       for line <-
             local_lines(s, held, holds, quiet, p.landing) ++
-              pool_lines(s, rows, holds, quiet, t),
+              pool_lines(s, beats, rows, {holds, quiet}, t),
           f[:host] in [nil, line.host],
           do: line
 
@@ -1108,7 +1126,7 @@ defmodule CodingAgentFramework.Scheduler do
   def handle_info(:pressure, s) do
     Process.send_after(self(), :pressure, s.every)
     before = s.pressure.level
-    gates = gates(s.pressure)
+    gates = Pressure.gates(s.pressure)
 
     s =
       case sample(s) do
@@ -1127,14 +1145,7 @@ defmodule CodingAgentFramework.Scheduler do
     if s.pressure.level != before, do: cue_level(s)
 
     # A heavy run's own level or free memory may change while the level stays (F-648).
-    if gates(s.pressure) != gates,
-      do: {:noreply, Skip.tick(__MODULE__, s, &serve/1)},
-      else: {:noreply, s}
-  end
-
-  # F-648: the time a heavy run waited half its class's wait, when the cpu line stops holding it.
-  def handle_info({:aged, seq}, s) do
-    if Enum.any?(s.entries, &(&1.seq == seq)),
+    if Pressure.gates(s.pressure) != gates,
       do: {:noreply, Skip.tick(__MODULE__, s, &serve/1)},
       else: {:noreply, s}
   end
@@ -1163,8 +1174,8 @@ defmodule CodingAgentFramework.Scheduler do
   # F-668: a lander row's hold or grace may have run out (`due/1`).
   def handle_info(:serve, s), do: {:noreply, served(%{s | serve_timer: nil})}
 
-  # F-904: a wait for a faster host may no longer be worth it.
-  def handle_info(:faster, s), do: {:noreply, served(%{s | faster_timer: nil})}
+  # F-941, `PassSkip.tla`'s Edge: a time at which an answer changes though no fact does.
+  def handle_info(:edge, s), do: {:noreply, served(%{s | edge_timer: nil})}
 
   def handle_info(:landers, s), do: {:noreply, Skip.tick(__MODULE__, s, &due_served/1)}
 
@@ -1226,7 +1237,7 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, {:refused, {why, at}}, s}
 
       # F-635, `Pool.tla`'s Ask: before a kept place is taken, so a refusal takes none.
-      reasons = no_member(s, req, now(s) + elem(wait(s, req), 0), pool_read(s, req)) ->
+      reasons = unplaced(s, req) ->
         refused(s, req, {:no_member, reasons}, nil)
         {:reply, {:refused, {:no_member, reasons}}, s}
 
@@ -1236,7 +1247,6 @@ defmodule CodingAgentFramework.Scheduler do
         seq = s.seq + 1
         {wait, why} = wait(s, req)
         Process.send_after(self(), {:deadline, seq}, wait)
-        age_timer(s, req, seq)
         # No requester yet: a grant in this step is this reply, not a message as well.
         e = %{seq: seq, req: req, asked_at: req.asked_at, due: mono() + wait, why: why}
         e = Map.put(e, :since, since(s, req, asked))
@@ -1248,8 +1258,8 @@ defmodule CodingAgentFramework.Scheduler do
           nil when req.now ->
             s = drop(s, e)
 
-            reasons =
-              for {name, why} <- whys(s, req, pool_read(s, req)), do: {name, why || :others_first}
+            whys = whys(shown(s, reading(s, %{}, [req])), req)
+            reasons = for {name, why} <- whys, do: {name, why || :others_first}
 
             refused(s, req, {:no_member, reasons}, nil)
             {:reply, {:refused, {:no_member, reasons}}, s}
@@ -1424,9 +1434,9 @@ defmodule CodingAgentFramework.Scheduler do
   #
   # Each row is a step (F-810): its one transaction, then its tells and its memory. A busy store
   # stops the pass there, and the rows before it stay as they were written and told.
-  defp due(s) do
+  defp due(s, landers) do
     t = now(s)
-    granted = for %{state: "granted"} = row <- Landers.live(s.db), do: row
+    granted = for %{state: "granted"} = row <- landers, do: row
 
     steps(s, granted, fn row, s ->
       gone = s.landers[row.id].gone
@@ -1498,15 +1508,15 @@ defmodule CodingAgentFramework.Scheduler do
   # A queued answer says why it waits when pressure bars its class, and a pool request why each
   # member does not take it (F-635), so a caller can show it.
   defp queued(s, e) do
-    barred = veto(s, e, landing?(s))
+    w = shown(s, reading(s))
+    barred = veto(w, e, landing?(w, w.read.leases))
     taken = if Map.get(e.req, :kept, 0) > 0, do: %{at: e.asked_at, kept: e.req.kept}
-    members = if e.req.host == :pool, do: pool_whys(s, e)
+    members = if e.req.host == :pool, do: pool_whys(w, e)
     %{id: e.req.id, position: position(s, e), barred: barred, taken: taken, members: members}
   end
 
-  defp pool_whys(s, e) do
-    {beats, leases, holds, held} = pool_read(s, e.req)
-    {whys, _wait} = weighed(s, e, {beats, leases, holds, held, histories(s, leases)}, now(s))
+  defp pool_whys(w, e) do
+    {whys, _wait} = weighed(w, e, read(w), now(w))
     whys
   end
 
@@ -1651,9 +1661,14 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp expire(s, e) do
     cond do
-      veto = veto(s, e, landing?(s)) -> refuse_queued(s, e, veto, now(s) + window(s))
-      keeps?(s, e) -> keep_place(s, e, :deadline)
-      true -> refuse_queued(s, e, :deadline, now(s))
+      veto = veto(s, e, landing?(s, Table.unreleased(s.db))) ->
+        refuse_queued(s, e, veto, now(s) + window(s))
+
+      keeps?(s, e) ->
+        keep_place(s, e, :deadline)
+
+      true ->
+        refuse_queued(s, e, :deadline, now(s))
     end
   end
 
@@ -1664,22 +1679,27 @@ defmodule CodingAgentFramework.Scheduler do
   # monitor has not been read yet: none of them is ever granted.
   # Each grant and refusal is a step whose write comes before its tell (F-469): a busy store
   # stops the serve there and keeps every step before it, so a told entry is never queued again.
-  defp serve(s) do
-    with {:ok, s} <- steps(s, s.entries, &expire_spent/2),
+  defp serve(s), do: pass(s, reading(s))
+
+  # One pass, by one reading `r` for every request (F-941): a refusal changes only the entries,
+  # and a grant reads again. No mark stands until the pass has decided (`settle/3`).
+  defp pass(s, r) do
+    with {:ok, s} <- steps(%{s | mark: nil}, s.entries, &expire_spent(&1, &2, r.rooms)),
          {:ok, s} <- steps(s, s.entries, &expire_gone/2),
-         {:ok, s} <- no_members(s) do
-      serve_next(reestimate(s))
+         {:ok, s} <- no_members(s, r) do
+      serve_next(reestimate(s, r), r)
     else
       {:busy, s} -> s
     end
   end
 
-  defp serve_next(s) do
-    %{held: held, t: t, turn: turn, waiting: waiting, why: why} = p = pass(s)
+  defp serve_next(s, r) do
+    w = seat(s, r)
+    %{held: held, t: t, turn: turn, waiting: waiting, why: why} = p = weigh(w)
 
-    case Queue.next(waiting, s.rot, held, s.capacity, why, t, s.age, turn) do
+    case Queue.next(waiting, w.rot, held, w.capacity, why, t, w.age, turn) do
       :none ->
-        hold_back(s, p)
+        settle(s, w, p)
 
       {:grant, e, reserved} ->
         # `Schedule.tla`'s Insert reads InReserve before the grant: with the leases held now. The
@@ -1690,36 +1710,82 @@ defmodule CodingAgentFramework.Scheduler do
             do: %{e | req: Map.put(e.req, :in_reserve, true)},
             else: e
 
-        case Skip.write(__MODULE__, s, fn -> grant(s, e, reserved, p.read, t) end) do
+        case Skip.write(__MODULE__, s, fn -> grant(s, w, e, reserved, t) end) do
           {:ok, {:ok, lease}} -> serve(granted(s, e, lease))
-          {:ok, {:full, _}} -> hold_back(s, p)
+          # The transaction read something else than this pass: no mark.
+          {:ok, {:full, _}} -> %{settle(s, w, p) | mark: nil}
           {:busy, s} -> s
         end
     end
   end
 
-  # What one pass of the queue reads, once for every request it weighs: the grant's and the
-  # view's (F-729), so the two never read the queue apart. The grant's transaction reads the
-  # leases again.
-  defp pass(s) do
-    held = Table.held(s.db, s.capacity)
+  # Every fact of others and every row a pass decides by, each read once for all the requests
+  # that wait (F-941), beside those being `asked` now. `known` holds what the caller read
+  # already. `whole` is false when no mark may be kept from it: a read got no answer, or a lease
+  # outlasts its estimate, whose time so far is an estimate that grows (`Short.estimate/3`).
+  defp reading(s, known \\ %{}, asked \\ []) do
     t = now(s)
-    pool? = pool?(s)
-    beats = if pool?, do: beats(s), else: []
-    leases = if pool?, do: Table.unreleased(s.db), else: []
-    holds = if pool?, do: holds(s), else: %{}
-    landing = landing?(s)
-    turn = turn(s)
-    history = if pool?, do: histories(s, leases), else: %{}
-    read = {beats, leases, holds, held, history}
-    why = &why(s, &1, read, t, {landing, turn})
-    waiting = Enum.filter(s.entries, &waits?(s, &1))
+    reqs = asked ++ Enum.map(s.entries, & &1.req)
+    pool? = Enum.any?(reqs, &(&1.host == :pool))
+    leases = known[:leases] || Table.unreleased(s.db)
+    beats = if pool?, do: known[:beats] || beats(s), else: []
+    holds = if pool?, do: known[:holds] || holds(s), else: %{}
+    histories = if pool?, do: histories(s, reqs, leases), else: %{}
+    accounts = for %{account: account} when account != nil <- reqs, uniq: true, do: account
+    rooms = Map.new(accounts, &{&1, room(s, &1)})
+    times = Map.new(estimated_keys(s, reqs), &{&1, Table.times(s.db, &1, Short.keep())})
 
-    %{held: held, t: t, beats: beats, turn: turn, waiting: waiting, why: why, landing: landing}
-    |> Map.put(:read, read)
+    silent = beats == :unread or :unread in Map.values(histories) or :unread in Map.values(rooms)
+    grows = for {_, rows} <- times, at <- outlasts(rows), at <= t, do: at
+
+    %{
+      t: t,
+      whole: not silent and grows == [],
+      leases: leases,
+      beats: listed(beats),
+      holds: holds,
+      histories: Map.new(histories, fn {key, rows} -> {key, listed(rows)} end),
+      rooms: rooms,
+      times: times
+    }
   end
 
-  defp pool?(s), do: Enum.any?(s.entries, &(&1.req.host == :pool))
+  # What a pass decides by, whole: the facts read and the process's own. It is the mark's value.
+  defp facts(s, r), do: r |> Map.drop([:t, :whole]) |> Map.put(:own, own_facts(s))
+
+  # The pressure counts by its gates: a sample that moves none of them decides nothing else.
+  defp own_facts(s), do: s |> Map.take(@own) |> Map.update!(:pressure, &Pressure.gates/1)
+
+  # The state a pass decides on: the options, the process's own facts, the reading `r` and its
+  # time. It has no store and no function that reads, so a pass cannot decide by what its mark
+  # does not hold (`PassSkip.tla`'s OwnUnnamed). One fact stays outside: whether a caller or a
+  # lander's holder lives (`gone?/1`), whose end has its own message, `:DOWN`.
+  defp seat(s, r) do
+    pool = s.pool && Map.drop(s.pool, [:beats, :history])
+
+    s
+    |> Map.take(@declared)
+    |> Map.merge(own_facts(s))
+    |> Map.merge(%{pool: pool, clock: fn -> r.t end, read: r})
+  end
+
+  # The same with the pressure's reading, which the reason a caller is shown names.
+  defp shown(s, r), do: %{seat(s, r) | pressure: s.pressure}
+
+  defp read(%{read: r} = w),
+    do: {r.beats, r.leases, r.holds, Table.units(r.leases, w.capacity), r.histories}
+
+  # The queue weighed on the seat `w`: the grant's and the view's (F-729), so the two never
+  # judge it apart. The grant's transaction reads the leases again.
+  defp weigh(w) do
+    {_beats, leases, _holds, held, _histories} = read = read(w)
+    t = now(w)
+    landing = landing?(w, leases)
+    turn = turn(w)
+    why = &why(w, &1, read, t, {landing, turn})
+    waiting = Enum.filter(w.entries, &waits?(w, &1))
+    %{held: held, t: t, turn: turn, waiting: waiting, why: why, landing: landing, read: read}
+  end
 
   # The gates' reason that holds queued entry `e`, nil when none does (F-729). A pool request is
   # vetoed by its host's own beat, inside `members/6`, and by this host's pressure only for this
@@ -1833,17 +1899,18 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # F-904, at a serve that grants nothing more: a request held back for the first time keeps when,
-  # as its bound runs from then and never again, and one timer brings the next decision. A
-  # request its units hold is not held back. The timer also names the times known ahead at which
-  # the faster host leaves: its beat goes late, or its quiet window starts.
-  defp hold_back(s, p) do
-    if s.faster_timer, do: Process.cancel_timer(s.faster_timer)
+  # The end of a pass that grants nothing more. A request held back for the first time keeps
+  # when (F-904), as its bound runs from then and never again; one its units hold is not held
+  # back. The mark is the value this pass decided by (F-941), and one timer brings the next
+  # decision at its edge.
+  defp settle(s, w, p) do
+    if s.edge_timer, do: Process.cancel_timer(s.edge_timer)
+    said = Map.new(w.entries, &{&1.req.id, held_by(w, &1, p)})
 
     held =
       for %{req: %{host: :pool}} = e <- p.waiting,
-          {_whys, %{} = wait} <- [weighed(s, e, p.read, p.t, p.turn)],
-          match?({:members, _}, held_by(s, e, p)),
+          {_whys, %{} = wait} <- [weighed(w, e, p.read, p.t, p.turn)],
+          match?({:members, _}, said[e.req.id]),
           into: %{},
           do: {e.seq, wait}
 
@@ -1851,39 +1918,64 @@ defmodule CodingAgentFramework.Scheduler do
       for e <- s.entries,
           do: if(is_map_key(held, e.seq), do: Map.put_new(e, :held_since, p.t), else: e)
 
-    late = Map.new(p.beats, &{&1.host, &1.late_at})
-
-    times =
-      for {_seq, %{host: host, again: again}} <- held,
-          at <- [again, late[host], quiet_from(s, host, p.t)],
-          at != nil,
-          do: at
+    s = %{s | entries: entries}
+    edge = Mark.edge(Enum.map(Map.values(held), & &1.again) ++ edges(w, p.t), p.t)
 
     timer =
-      if times != [], do: Process.send_after(self(), :faster, max(Enum.min(times) - p.t, 1))
+      if edge, do: Process.send_after(self(), :edge, min(max(edge - p.t, 1), @edge_max))
 
-    %{s | entries: entries, faster_timer: timer}
+    mark =
+      if w.read.whole and not s.silent,
+        do: Mark.keep(facts(s, w.read), said, edge, s.heal && mono() + s.heal)
+
+    %{s | edge_timer: timer, mark: mark}
   end
 
-  defp quiet_from(%{pool: %{quiet: quiet, time_zone_database: db}}, host, t),
-    do: Quiet.starts(Map.get(quiet, host, []), t, db)
+  # The times known ahead at which an answer changes though no fact does (F-941): a beat goes
+  # late or expires, a quiet window starts or ends, a request goes first in its class by its
+  # age, a heavy run waited half its class's wait and the cpu line stops holding it (F-648), and
+  # a lease outlasts its estimate. A deadline has a timer of its own, as a lander's hold does.
+  defp edges(w, t) do
+    beats = for b <- w.read.beats, at <- [b.late_at, b.expires_at], do: at
 
-  defp quiet_from(_s, _host, _t), do: nil
+    ages =
+      for %{req: %{class: class}, asked_at: at} <- w.entries,
+          wait <- [w.age, if(class == :heavy, do: aged_after(w))],
+          wait != nil,
+          do: at + wait
+
+    estimates = for {_key, rows} <- w.read.times, at <- outlasts(rows), do: at
+    beats ++ ages ++ estimates ++ quiet_edges(w, t)
+  end
+
+  defp quiet_edges(%{pool: %{quiet: quiet, time_zone_database: db}} = w, t) do
+    ends = Map.values(quiet_now(w, t))
+    ends ++ for({_host, windows} <- quiet, do: Quiet.starts(windows, t, db))
+  end
+
+  defp quiet_edges(_w, _t), do: []
+
+  # When each lease still held outlasts its estimate, from which its time so far counts.
+  defp outlasts(rows) do
+    for %{released_at: nil, estimate: e, decided_at: at} when is_integer(e) <- rows,
+        do: at + e + 1
+  end
 
   # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
-  # the leases and the units they hold, ranks the members by the pass's history (F-904) and writes the lease on the first,
-  # with its host; its id is the fence.
-  defp grant(s, %{req: %{host: :pool} = req} = e, reserved, {beats, _, _, _, history}, t),
+  # the leases and the units they hold, ranks the members by the pass's history (F-904) and
+  # writes the lease on the first, with its host; its id is the fence.
+  defp grant(s, w, %{req: %{host: :pool} = req} = e, reserved, t),
     do:
       Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases, held ->
-        place(s, e, beats, {leases, holds(s), history}, t, {held, reserved})
+        read = {leases, holds(s), w.read.histories}
+        place(w, e, w.read.beats, read, t, {held, reserved})
       end)
 
   # A lander row's grant is written in the lease's own transaction (`Lander.tla`'s Grant).
-  defp grant(s, %{lander: id, req: req}, reserved, _read, t),
+  defp grant(s, _w, %{lander: id, req: req}, reserved, t),
     do: Table.grant(s.db, req, s.capacity, reserved, t, &Landers.grant(s.db, id, &1.id, t))
 
-  defp grant(s, %{req: req}, reserved, _read, t),
+  defp grant(s, _w, %{req: req}, reserved, t),
     do: Table.grant(s.db, req, s.capacity, reserved, t)
 
   # The first member `Pool.Place.rank/3` gives among `members/6`, or nil, as when the request
@@ -1970,18 +2062,19 @@ defmodule CodingAgentFramework.Scheduler do
   # F-635, `Pool.tla`'s NoMember: at each pass a waiting pool request that no member can take
   # before its deadline is refused, its row written before its requester is told. One being
   # received has no requester yet: its ask was read just before (`receive_request/3`).
-  defp no_members(s) do
+  defp no_members(s, r) do
     case for(e <- s.entries, e.req.host == :pool and e.pid != nil, do: e) do
       [] ->
         {:ok, s}
 
       waiting ->
         steps(s, waiting, fn e, s ->
-          case no_member(s, e.req, e.deadline, pool_read(s, e.req)) do
+          case no_member(seat(s, r), e.req, e.deadline) do
             nil ->
               s
 
-            reasons ->
+            _by_the_gates ->
+              reasons = no_member(shown(s, r), e.req, e.deadline)
               refused(s, e.req, {:no_member, reasons}, nil)
               tell(e, {:refused, {:no_member, reasons}})
               drop(s, e)
@@ -1992,36 +2085,37 @@ defmodule CodingAgentFramework.Scheduler do
 
   # Each member's reason, or nil when one takes the request or may before `deadline`; for a
   # request answered at once (F-894), nil only when one takes it.
-  defp no_member(s, %{host: :pool} = req, deadline, read) do
-    whys = whys(s, req, read)
+  defp no_member(w, req, deadline) do
+    whys = whys(w, req)
     out? = &(&1 != nil and (req.now or Place.final?(&1, deadline)))
     if Enum.all?(whys, fn {_, why} -> out?.(why) end), do: whys
   end
 
-  defp no_member(_s, _req, _deadline, _read), do: nil
-
-  # Each member's name and `Pool.Place.why_not/2`'s reason, nil for one that takes it.
-  defp whys(s, req, {beats, leases, holds, held}) do
-    reserved = Queue.reserved(s.entries, req.class, held, s.capacity)
-    member_whys(s, req, beats, {leases, holds}, now(s), {held, reserved})
+  # The same for a pool request being received, which is no entry yet.
+  defp unplaced(s, %{host: :pool} = req) do
+    deadline = now(s) + elem(wait(s, req), 0)
+    no_member(shown(s, reading(s, %{}, [req])), req, deadline)
   end
 
-  defp member_whys(s, req, beats, read, t, room),
-    do: for(m <- members(s, req, beats, read, t, room), do: {m.name, Place.why_not(req.needs, m)})
+  defp unplaced(_s, _req), do: nil
 
-  # What the members are read from; nothing for a request off the pool.
-  defp pool_read(s, %{host: :pool}),
-    do: {beats(s), Table.unreleased(s.db), holds(s), Table.held(s.db, s.capacity)}
+  # Each member's name and `Pool.Place.why_not/2`'s reason, nil for one that takes it.
+  defp whys(w, req) do
+    {beats, leases, holds, held, _histories} = read(w)
+    reserved = Queue.reserved(w.entries, req.class, held, w.capacity)
 
-  defp pool_read(_s, _req), do: nil
+    for m <- members(w, req, beats, {leases, holds}, now(w), {held, reserved}),
+        do: {m.name, Place.why_not(req.needs, m)}
+  end
 
   # A grant on this host takes its member's units over the request's own, under the holder the
   # wrapper runs it by. F-747: it is estimated as a local run is (`short_estimated/2`), so its
   # `check` names the long runs' share only when it is long, and its row keeps the estimate.
-  defp on_member(s, req) do
+  defp on_member(%{read: %{times: times}} = s, req) do
     # The ask's own `check`, made before a member was known, does not name the member's units.
     units = Map.merge(req.units, s.pool.workstation.units)
-    placed = short_estimated(%{Map.delete(req, :check) | units: units}, s)
+    rows = Map.get(times, req[:key], [])
+    placed = short_estimated(%{Map.delete(req, :check) | units: units}, s, rows)
 
     %{host: s.host, units: placed.units, holder: req.local}
     |> Map.merge(Map.take(placed, [:estimate, :short]))
@@ -2042,13 +2136,21 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp quiet_now(_s, _t), do: %{}
 
-  # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate.
-  defp beats(s), do: with(rows when is_list(rows) <- s.pool.beats.(), do: rows, else: (_ -> []))
+  # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate. A
+  # pass by it keeps no mark (F-941), so the next check reads again.
+  defp beats(%{pool: nil}), do: []
+  defp beats(s), do: answered(s.pool.beats.())
+
+  defp answered(rows) when is_list(rows), do: rows
+  defp answered(_no_answer), do: :unread
+
+  defp listed(:unread), do: []
+  defp listed(rows), do: rows
 
   # The history of each key a pool pass may read, a waiting request's and a pool lease's, each
   # read once (F-904): the `Scheduler` answers nobody while it reads.
-  defp histories(s, leases) do
-    asked = for %{req: %{host: :pool, key: key}} <- s.entries, do: key
+  defp histories(s, reqs, leases) do
+    asked = for %{host: :pool, key: key} <- reqs, do: key
     held = for %{host: host, key: key} <- leases, host in s.pool.hosts, do: key
 
     for key <- Enum.uniq(asked ++ held), key != nil, into: %{}, do: {key, history(s, key)}
@@ -2056,8 +2158,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   # The workstation's rows are its own leases', never the app's (`Table.own_times/4`).
   defp history(s, key) do
-    rows = with(rows when is_list(rows) <- s.pool.history.(key), do: rows, else: (_ -> []))
-    Enum.reject(rows, &(&1.host == s.host)) ++ own_history(s, key)
+    with rows when is_list(rows) <- answered(s.pool.history.(key)),
+         do: Enum.reject(rows, &(&1.host == s.host)) ++ own_history(s, key)
   end
 
   defp own_history(%{pool: %{workstation: nil}}, _key), do: []
@@ -2074,17 +2176,18 @@ defmodule CodingAgentFramework.Scheduler do
   # released `host_lost`. Its holder's end, read as for any lease, releases it before that.
   # LostJob.tla's Clear (F-913): a good beat of the host clears the mark, so a job that ran on
   # through a short outage is not lost again at its next failed read.
-  defp lose(%{pool: nil} = s), do: {:ok, s}
+  # The rows are the check's own (F-941): each write asks again whether the lease still stands.
+  defp lose(%{pool: nil} = s, _leases, _beats), do: {:ok, s}
 
-  defp lose(s) do
+  defp lose(s, leases, beats) do
     t = now(s)
 
-    case Enum.filter(Table.unreleased(s.db), & &1.host) do
+    case Enum.filter(leases, & &1.host) do
       [] ->
         {:ok, s}
 
       pool ->
-        {lose, clear, release} = Pool.lost(beats(s), pool, t, s.pool.lost)
+        {lose, clear, release} = Pool.lost(listed(beats), pool, t, s.pool.lost)
 
         lost = fn l, s ->
           if Table.lose(s.db, l.id, t) == :lost, do: announce(s, l.id)
@@ -2107,12 +2210,12 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # A lander row has no deadline and no account's refusal: it ends only by its own steps.
-  defp expire_spent(%{lander: _}, s), do: s
+  defp expire_spent(%{lander: _}, s, _rooms), do: s
 
-  defp expire_spent(e, s) do
-    case spent(s, e.req) do
-      nil -> s
-      retry_at -> refuse_queued(s, e, :allowance, retry_at)
+  defp expire_spent(e, s, rooms) do
+    case rooms[e.req.account] do
+      {:spent, retry_at} -> refuse_queued(s, e, :allowance, retry_at)
+      _room_or_unread -> s
     end
   end
 
@@ -2221,8 +2324,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   # A landing holds a lease on this host: the pool placed it on no other host (F-661,
   # `Schedule.tla`'s `LandingHere`), and its units name no other host's.
-  defp landing?(s) do
-    Enum.any?(Table.unreleased(s.db), fn row ->
+  defp landing?(s, leases) do
+    Enum.any?(leases, fn row ->
       to_string(row.class) == "landing" and here?(s, row) and
         Enum.all?(Map.keys(row.units || %{}), &(not String.contains?(&1, "@")))
     end)
@@ -2232,16 +2335,10 @@ defmodule CodingAgentFramework.Scheduler do
   defp here?(s, lease), do: lease.host in [nil, s.host]
 
   # F-648: a heavy run that waited half its class's wait is held to the level the lines other
-  # than cpu's set. Its timer serves the queue then, as nothing else may.
-  defp aged?(s, e),
-    do: e.req.class == :heavy and now(s) - e.asked_at >= div(by_class(s.max_wait, :heavy), 2)
+  # than cpu's set. It is an edge of the pass (`edges/2`), as nothing else may serve then.
+  defp aged?(s, e), do: e.req.class == :heavy and now(s) - e.asked_at >= aged_after(s)
 
-  defp age_timer(s, %{class: :heavy} = req, seq) do
-    at = req.asked_at + div(by_class(s.max_wait, :heavy), 2)
-    Process.send_after(self(), {:aged, seq}, max(at - now(s), 0))
-  end
-
-  defp age_timer(_s, _req, _seq), do: :ok
+  defp aged_after(s), do: div(by_class(s.max_wait, :heavy), 2)
 
   # F-860: the cues are taken, so a check a busy store skipped arms one more after
   # `again_after:`. Without `interval:` only a later cue would bring it, and a lease whose
@@ -2254,24 +2351,63 @@ defmodule CodingAgentFramework.Scheduler do
 
   # The monitor and the reclaimer: each lease's owner is asked whether its work ended. A
   # reclaimed row that is live is monitored from then on; an unknown answer decides nothing.
-  # The unreleased rows are read once for the whole check, not once per lease (F-299).
+  # The unreleased rows are read once for the whole check, not once per lease (F-299), and once
+  # for the pass after it (F-941) unless the check itself wrote something.
   defp check(s) do
-    rows = Map.new(Table.unreleased(s.db), &{&1.id, &1})
-    s = %{s | reclaim: unmonitored(s, rows)}
+    writes = Table.writes(s.db)
+    leases = Table.unreleased(s.db)
+    landers = Landers.live(s.db)
+    rows = Map.new(leases, &{&1.id, &1})
+    s = %{s | reclaim: unmonitored(s, rows, landers), silent: false}
+    beats = if Enum.any?(leases, & &1.host), do: beats(s)
 
     # Each lease is a step: a busy store stops the check and keeps the leases asked before it.
     with {:ok, s} <- steps(s, s.reclaim, &ask_owner(&2, &1, rows[&1], "reclaim")),
          {:ok, s} <- steps(s, s.monitored, &ask_owner(&2, &1, rows[&1], "monitor")),
-         {:ok, s} <- lose(s),
-         {:ok, s} <- due(s) do
-      served(s)
+         {:ok, s} <- lose(s, leases, beats),
+         {:ok, s} <- due(s, landers) do
+      known = if Table.writes(s.db) == writes, do: %{leases: leases, beats: beats}, else: %{}
+      looked(s, known)
     else
-      {:busy, s} -> s
+      {:busy, s} -> %{s | mark: nil}
     end
   end
 
+  # `PassSkip.tla`'s Decide (F-941): the queue is served only when what a pass would decide by
+  # is not what the last one did, when its edge has come, or at the heal's bound.
+  defp looked(%{entries: []} = s, _known), do: s
+
+  defp looked(s, known) do
+    r = reading(s, known)
+
+    case Mark.verdict(s.mark, facts(s, r), r.t, mono()) do
+      :skip when r.whole and not s.silent -> s
+      :heal when r.whole and not s.silent -> healed(s, r)
+      _passes -> served_by(s, &pass(&1, r))
+    end
+  end
+
+  # A full pass that nothing asked for. What it changes, a check missed: a fact or a time that
+  # the mark does not name, so it is said once, at the change.
+  defp healed(%{mark: before} = s, r) do
+    lapsed = for e <- s.entries, lapsed?(e), do: e.req.id
+    s = served_by(s, &pass(&1, r))
+    left = Map.take(before.said, Enum.map(s.entries, & &1.req.id))
+    said = if s.mark, do: s.mark.said, else: left
+
+    case Mark.missed(before.said, said, lapsed) do
+      [] -> :ok
+      missed -> Logger.warning("caf: the scheduler's checks missed: #{Enum.join(missed, "; ")}")
+    end
+
+    s
+  end
+
+  defp lapsed?(%{pid: nil}), do: false
+  defp lapsed?(e), do: mono() >= e.due or gone?(e.pid)
+
   defp due_served(s) do
-    case due(s) do
+    case due(s, Landers.live(s.db)) do
       {:ok, s} -> served(s)
       {:busy, s} -> s
     end
@@ -2283,9 +2419,11 @@ defmodule CodingAgentFramework.Scheduler do
   # F-810: a serve after a committed write is a guard of its own, so a grant that meets the busy
   # store gives back only the serve: the write's answer and state stand. A skipped serve arms the
   # `:serve` timer, once, so a queued request waits for no unrelated event.
-  defp served(s) do
+  defp served(s), do: served_by(s, &serve/1)
+
+  defp served_by(s, work) do
     skipped = Skip.count(s).skipped
-    s = Skip.tick(__MODULE__, s, &serve/1)
+    s = Skip.tick(__MODULE__, %{s | mark: nil}, work)
 
     if Skip.count(s).skipped > skipped and s.serve_timer == nil,
       do: %{s | serve_timer: Process.send_after(self(), :serve, @serve_again)},
@@ -2304,8 +2442,8 @@ defmodule CodingAgentFramework.Scheduler do
   # written and handed to its holder on an ask again with no monitor in memory. Read from
   # memory alone, it stayed until the next restart. A lander's lease ends by its row's steps
   # alone, so it is left out, as at the start (`reload/2`).
-  defp unmonitored(s, rows) do
-    landers = for %{state: "granted", lease: id} <- Landers.live(s.db), into: MapSet.new(), do: id
+  defp unmonitored(s, rows, landers) do
+    landers = for %{state: "granted", lease: id} <- landers, into: MapSet.new(), do: id
 
     for id <- Map.keys(rows),
         not MapSet.member?(s.monitored, id) and not MapSet.member?(landers, id),
@@ -2330,7 +2468,7 @@ defmodule CodingAgentFramework.Scheduler do
 
         {:unknown, reason} ->
           if failed_read?(reason),
-            do: unknown(s, id, row.unknown_since),
+            do: unknown(%{s | silent: true}, id, row.unknown_since),
             else: fixed(s, id, reason)
       end
     else
@@ -2477,8 +2615,10 @@ defmodule CodingAgentFramework.Scheduler do
   # one is checked by the long runs' share too (`Short.check/2`).
   # A request of any class but landing is checked by the other classes' share of a resource kept
   # for landings too (F-672, `Reserve.check/3`).
-  defp estimated(req, s) do
-    req = short_estimated(req, s)
+  defp estimated(req, s), do: estimated(req, s, Table.times(s.db, req[:key], Short.keep()))
+
+  defp estimated(req, s, rows) do
+    req = short_estimated(req, s, rows)
 
     case s.landing_reserve do
       nil ->
@@ -2489,27 +2629,43 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  defp short_estimated(%{units: units} = req, %{short: %{resource: r} = short} = s)
+  defp short_estimated(%{units: units} = req, %{short: %{resource: r} = short} = s, rows)
        when is_map_key(units, r) do
-    rows = Table.times(s.db, req[:key], Short.keep())
     estimate = Short.estimate(req[:bound], rows, now(s))
     req = Map.merge(req, %{estimate: estimate, short: Short.short?(short, estimate)})
     Map.put(req, :check, Short.check(req, short))
   end
 
-  defp short_estimated(req, _s), do: req
+  defp short_estimated(req, _s, _rows), do: req
+
+  # The keys whose leases' times a pass estimates by: a request waiting as short (`reestimate/2`),
+  # and a pool request that this host as a member would take a kept unit for (`on_member/2`).
+  defp estimated_keys(%{short: nil}, _reqs), do: []
+
+  defp estimated_keys(%{short: %{resource: r}, pool: pool}, reqs) do
+    member? = pool != nil and pool.workstation != nil and is_map_key(pool.workstation.units, r)
+
+    for req <- reqs,
+        req[:key] != nil,
+        req[:short] == true or (member? and req.host == :pool),
+        uniq: true,
+        do: req.key
+  end
 
   # ShortSlot.tla's Overrun reads the queue too: before each grant a queued request taken as
   # short is estimated again, so once a lease of its key passed its estimate it waits as long,
   # and several asks of a key that queued together are not each a wrong guess. Only short
   # ones: a long request never turns short while it waits.
-  defp reestimate(%{short: nil} = s), do: s
+  defp reestimate(%{short: nil} = s, _r), do: s
 
-  defp reestimate(s) do
+  defp reestimate(s, r) do
     entries =
       Enum.map(s.entries, fn
-        %{req: %{short: true}} = e -> %{e | req: estimated(e.req, s)}
-        e -> e
+        %{req: %{short: true} = req} = e ->
+          %{e | req: estimated(req, s, Map.get(r.times, req[:key], []))}
+
+        e ->
+          e
       end)
 
     %{s | entries: entries}
@@ -2518,6 +2674,10 @@ defmodule CodingAgentFramework.Scheduler do
   defp unknown_bound(nil), do: {:ok, nil}
   defp unknown_bound(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
   defp unknown_bound(_bad), do: {:stop, {:bad, :unknown_bound}}
+
+  defp heal(nil), do: {:ok, nil}
+  defp heal(ms) when is_integer(ms) and ms >= 0, do: {:ok, ms}
+  defp heal(_bad), do: {:stop, {:bad, :heal}}
 
   # A grace of 0 would keep a place nobody can take; `place_keeps: 0` turns keeping off.
   defp place_grace(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
@@ -2752,10 +2912,9 @@ defmodule CodingAgentFramework.Scheduler do
     do: %{level: s.pressure.level, reading: s.pressure.reading, free: s.pressure.free}
 
   # Each pool host as the grant reads its beat (`Scheduler.Pool.members/6`).
-  defp pool_lines(%{pool: nil}, _rows, _holds, _quiet, _t), do: []
+  defp pool_lines(%{pool: nil}, _beats, _rows, _out, _t), do: []
 
-  defp pool_lines(s, rows, holds, quiet, t) do
-    beats = beats(s)
+  defp pool_lines(s, beats, rows, {holds, quiet}, t) do
     by_host = Map.new(beats, &{&1.host, &1})
 
     for m <- Pool.members(beats, rows, s.pool.hosts, t, s.away) do
@@ -2804,13 +2963,6 @@ defmodule CodingAgentFramework.Scheduler do
     do: Pressure.veto(s.pressure, class, aged: aged?(s, e), landing: landing)
 
   defp veto(_s, _e, _landing), do: nil
-
-  # What may change a grant while the level stays: a heavy run's own level and the free
-  # memory's place against its thresholds.
-  defp gates(p) do
-    free = if p.free, do: {p.free.share < p.opts[:free_min], p.free.share < p.opts[:free_landing]}
-    {p.level, p.rest.level, free}
-  end
 
   defp cue_level(s),
     do: s.notify.(%{topic: "scheduler:#{s.host}", pressure: s.pressure.level, ids: []})
@@ -2965,9 +3117,14 @@ defmodule CodingAgentFramework.Scheduler do
   defp spent(_s, %{account: nil}), do: nil
 
   defp spent(s, %{account: account}) do
+    with {:spent, retry_at} <- room(s, account), do: retry_at, else: (_room_or_unread -> nil)
+  end
+
+  defp room(s, account) do
     case s.allowance.(account) do
-      {:spent, retry_at} -> retry_at
-      _room_or_unread -> nil
+      {:spent, retry_at} -> {:spent, retry_at}
+      :room -> :room
+      _no_answer -> :unread
     end
   end
 
