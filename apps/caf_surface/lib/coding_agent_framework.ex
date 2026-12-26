@@ -31,7 +31,7 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `reconnects`, `feed_agents`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`,
+  `reconnects`, `feed_agents`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`,
   `services`, `runs_results`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
   `intake_drain`, `intake_http`.
 
@@ -99,6 +99,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.Copies
   alias CodingAgentFramework.{Delegates, Feeds, Grants, Handover}
+  alias CodingAgentFramework.Deploy.Builder
 
   alias CodingAgentFramework.{
     Holder,
@@ -922,6 +923,25 @@ defmodule CodingAgentFramework do
   @spec tidy_worktrees(String.t(), keyword) :: {:ok, [map]} | {:refused, term} | {:unknown, term}
   def tidy_worktrees(instance, opts \\ []) do
     with {:ok, sessions} <- tree_part(instance, :sessions), do: Sessions.tidy(sessions, opts)
+  end
+
+  @doc """
+  Builds the release of `commit` on `host`, for the node there (F-891), as the config's `node_build`
+  says, and answers when it is built. `CodingAgentFramework.Deploy.Builder.build/3` names every answer;
+  with no `node_build` it is `{:refused, :no_node_build}`. It changes nothing that runs on the host. The
+  same call again finds the release, or waits for the build under way.
+
+      CodingAgentFramework.build_node("a", "box", "5f0c3a9e12b4d7c65f0c3a9e12b4d7c65f0c3a9e")
+      #=> {:ok, :built}
+  """
+  @spec build_node(String.t(), String.t(), String.t()) ::
+          {:ok, :built} | {:refused, term} | {:unknown, term}
+  def build_node(instance, host, commit) do
+    case tree_part(instance, :node_build) do
+      {:ok, builder} -> Builder.build(builder, host, commit)
+      {:unknown, {:no_part, _}} -> {:refused, :no_node_build}
+      other -> other
+    end
   end
 
   defp tree_part(instance, key) do
@@ -1778,6 +1798,7 @@ defmodule CodingAgentFramework do
       ends: Ends.reads(),
       records: Records.reads(),
       handover: Handover.reads(),
+      node_build: Builder.reads(),
       settings: Settings.reads(),
       reconnects: Reconnects.reads()
     ]
@@ -3180,6 +3201,7 @@ defmodule CodingAgentFramework do
          end}
       ] ++
       handover(c, w, notify) ++
+      node_build(c, w) ++
       lender(c, w) ++
       [
         # F-895: the one writer of the accounts' settings while the tree runs. Nothing after it
@@ -3283,6 +3305,35 @@ defmodule CodingAgentFramework do
        end}
     ]
   end
+
+  # F-891: the builds of a host's node, after `Jobs`, which runs them. It knows only the hosts a node
+  # is to run on, so a build for any other is refused `not_a_node`.
+  defp node_build(%Config{node_build: nil}, _w), do: []
+
+  defp node_build(c, w) do
+    homes = node_homes(c)
+
+    [
+      {:node_build,
+       fn pid ->
+         {Builder,
+          dir: Config.path(c, "parts/node-builds"),
+          config: c.node_build,
+          repo: checkouts(c)[c.node_build.project],
+          programs: w.programs,
+          jobs: pid.(:jobs),
+          hosts: Map.new(homes, fn {name, _} -> {name, %{hosts: pid.(:hosts)}} end),
+          homes: homes,
+          quiet: quiet(c),
+          time_zone_database: Config.time_zone_database(),
+          reaper: pid.(:reaper)}
+       end}
+    ]
+  end
+
+  # The hosts a node is to run on, each to the node's home there: the one place that reads it.
+  defp node_homes(c),
+    do: for({name, %{node: true, dir: dir}} <- c.hosts, into: %{}, do: {name, dir})
 
   @doc """
   The handover queue's `safe:` (F-788), a pre-check of a safe moment from an agent's `Registry`

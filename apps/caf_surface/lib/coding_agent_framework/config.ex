@@ -434,6 +434,12 @@ defmodule CodingAgentFramework.Config do
     `CodingAgentFramework.Handover` with it, last. A declaration out of shape is refused
     `{:refused, {:bad, :handover, why}}`. With none, there is no queue at all. Agents only;
 
+  - `node_build`: how a release of the node is built on a host (F-891), `%{project:, command:, out:,
+    timeout:, sync:, lease_wait:, cores:}`, as `CodingAgentFramework.Deploy.Build.config/1` checks it;
+    `project` is one of `projects`. `CodingAgentFramework.build_node/3` builds it, on a host declared
+    `node: true`. One out of shape is refused `{:refused, {:bad, :node_build, why}}`. None by default.
+    Agents only;
+
   - `dialogs`: how a startup dialog is answered (F-140, `Sessions`' `dialog:`), its kind
     (`:trust`, `:imports`) to the label of the option to press; a kind not named, or a label
     the dialog does not show, waits on a person (the `dialog` prompt). None by default: every
@@ -722,6 +728,7 @@ defmodule CodingAgentFramework.Config do
     WidgetRules
   }
 
+  alias CodingAgentFramework.Deploy.Build
   alias CodingAgentFramework.Mains.Checkout
   alias CodingAgentFramework.Pool.{Place, Quiet}
   alias CodingAgentFramework.Scheduler.{Queue, Reserve, Short}
@@ -751,7 +758,8 @@ defmodule CodingAgentFramework.Config do
     :sync_bound,
     :run_timeout_bound,
     :previous_secret,
-    :handover
+    :handover,
+    :node_build
   ]
   # F-891: all a node reads. Any other key would be read nowhere there, so it is refused.
   @node_keys [
@@ -843,6 +851,7 @@ defmodule CodingAgentFramework.Config do
     widget_rules: nil,
     repo_acts: %{},
     handover: nil,
+    node_build: nil,
     secret_file: nil,
     previous_secret: nil,
     restarts: %{max_restarts: 3, max_seconds: 5},
@@ -1126,6 +1135,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_handover(Map.get(fields, :handover))) != nil ->
         {:refused, {:bad, :handover, bad}}
+
+      (bad = bad_node_build(Map.get(fields, :node_build), Map.get(fields, :projects, %{}))) != nil ->
+        {:refused, {:bad, :node_build, bad}}
 
       not secret_file?(Map.get(fields, :secret_file)) ->
         {:refused, {:bad, :secret_file}}
@@ -1712,6 +1724,17 @@ defmodule CodingAgentFramework.Config do
   defp bad_handover(declared) do
     case Handover.Config.new(declared) do
       {:ok, _config} -> nil
+      {:refused, why} -> why
+    end
+  end
+
+  # The first problem of the node's build, or nil (F-891).
+  defp bad_node_build(nil, _projects), do: nil
+
+  defp bad_node_build(declared, projects) do
+    case Build.config(declared) do
+      {:ok, %{project: name}} when is_map_key(projects, name) -> nil
+      {:ok, %{project: name}} -> {:unknown_project, name}
       {:refused, why} -> why
     end
   end

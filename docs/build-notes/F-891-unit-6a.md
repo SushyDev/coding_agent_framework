@@ -1,6 +1,6 @@
 # F-891 unit 6a: deploying the node
 
-The plan, accepted by framework-main, and the model (6a-1). No code yet. `F-891.md` ("Unit 6a,
+The plan and the model (6a-1), both accepted by framework-main, and `build` (6a-3). `F-891.md` ("Unit 6a,
 deploying the node", B.5) says what is fixed. This page says who decides each step and how the work
 splits. Nothing here was tried on a host or measured.
 
@@ -34,11 +34,18 @@ command and the folder it makes. The job copies that folder beside its place, sy
 A build cut anywhere before the rename left nothing that counts, and the next build removes it.
 
 - The command gets the commit as `CAF_BUILD_COMMIT`. A release has no git, and a node needs its `commit:`,
-  so the app writes it into the release. A test of 6a-3: the command sees the commit that was asked for.
-- The kept compiled files are of another commit. A test of 6a-3 shows that no stale module gets into a
-  release: a file that changed between the two commits has a new time in the copy.
-- A build whose time limit reaches into the host's quiet hours is refused.
+  so the app writes it into the release, in the step that assembles it. In a module's body it would be
+  wrong: a module that did not change is not compiled again, and keeps the commit of an earlier build.
+- The kept compiled files are of another commit. A new worktree gives each file a new time, but by the
+  instance's clock. With that clock behind the host's, a changed file looks older than what was made of
+  the one before, and the old module stays. So the host gives every tracked file a new time before the
+  command, and removes the release folder of the build before. The test makes every file one of 2001.
+- A build whose time limit reaches into the host's quiet hours is refused. The limit is all it may take:
+  the wait for the pool, two syncs' time and the command's.
 - A build is a heavy run like any other there. It asks the pool for its place and waits behind test runs.
+  How long it waits at most is the app's `lease_wait`. How long it waits in practice is not measured.
+- The builder is one process, `Deploy.Builder`, for the callers of one job and for the worktrees here. It
+  keeps no table, and finds a build under way by its key in `Jobs`.
 
 **A switch** goes over ssh and not as an order of the link, so a node that hangs can be replaced too. The
 host's script takes the lock, checks that the release is there, sets `previous` to `current` if that one
@@ -72,6 +79,16 @@ has not opened its store and its hook socket within 60 s ends itself, not clean.
 **The lock** is one on an open file, so it ends with its holder, and no lock file blocks anybody. On Linux
 the script uses `flock` of the user's profile. macOS has no such command of its own, and the host module's
 profile brings the same `flock` there. A test of 6a-2 kills the holder, and the next one gets the lock.
+
+Two points of framework-main for 6a-2, neither in the model:
+
+1. **The lock's descriptor must not reach the node**, nor anything the switch's script starts. Such a lock
+   ends when the last copy of its descriptor is closed, so a node that has one would hold the lock as long
+   as it runs. The keeper closes it by number before the start. Test: a keeper starts a stand-in node that
+   goes on running, and a switch gets the lock.
+2. **A cut between the link and `began`** must read right. `current` is `previous` again then, and `began`
+   still names the failed commit with its full count. The next keeper sees another commit and counts zero.
+   The test of a stop between each two writes begins with this case, and the one with no `previous` is next.
 
 ## 2. The merges
 
@@ -155,8 +172,12 @@ another project's Mac, not by us.
 - The removal is the last step of a build, under the switch's lock. So no switch can name a release that
   is being removed.
 - **nix must keep what a release uses.** Its Erlang and its native libraries point into `/nix/store`, and
-  a cleanup there could take them from a release in use. So each release registers its store paths as
-  roots of the user, before the rename, and they go with it. To be tried in 6a-3: that this needs no root.
+  a cleanup there could take them from a release in use. So a build registers the store paths it finds in
+  the release as roots of the user, before the rename. They lie in `<caf home>/node/roots/<commit>/` and
+  not in the release: nix knows a root by the path it was made at, and the rename would break it. The
+  removal of a release removes its roots after it. The tests play `nix-store` with a stand-in, so that the
+  real one needs no root here is still to be tried on a host. A path that stands only in a compressed
+  module is not found.
 - The hook's program is text in the account's settings and no file of a release. 6a-2 checks with a test
   that an agent started under a release goes on after that release is removed.
 
@@ -182,4 +203,10 @@ another project's Mac, not by us.
 
 ## Findings
 
-None yet.
+### new-1. A build that waits long for the pool cannot start in the evening
+
+A build is refused when all it may take reaches into the quiet hours, and `lease_wait` is part of that. With
+a wait of two hours, no build is taken in the last hours before the window, also when the pool is free.
+What I did: nothing more, as it is the rule that was decided. What the design could change: the build's own
+time limit is bound enough, counted from the moment the pool grants the place and checked again at the
+grant. The wait before the grant runs nothing on the host.
