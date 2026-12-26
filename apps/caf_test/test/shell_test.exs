@@ -84,9 +84,25 @@ defmodule CodingAgentFramework.ShellTest do
     {:ok, %{port: port} = started} = Shell.start(host(), program!(:sh), script, [])
     # More than a pipe holds, in one write, so the port still has some of it when `sh` ends.
     Port.command(port, ["go\n", String.duplicate("x", 1_048_576)])
-    assert_receive {:EXIT, ^port, _} = message, 5_000
-    assert {:exited, :input_left} = Shell.ended(started, message)
+
+    # The first end counts. Most often the write fails first, and the status never comes. Under
+    # load, the port can read the status and `sh`'s closed output before it retries the write:
+    # then the status comes first and the failed write's exit after it (F-930).
+    first =
+      receive do
+        {^port, {:exit_status, _}} = message -> message
+        {:EXIT, ^port, _} = message -> message
+      after
+        5_000 -> flunk("the port never told the end of sh")
+      end
+
+    assert Shell.ended(started, first) in [{:exited, 3}, {:exited, :input_left}]
+
+    # The port's own exit is the last message it sends, and it follows a status. Past it, a
+    # second end of either kind would be told twice.
+    if match?({_, {:exit_status, _}}, first), do: assert_receive({:EXIT, ^port, _}, 5_000)
     refute_received {^port, {:exit_status, _}}
+    refute_received {:EXIT, ^port, _}
     assert :no = Shell.ended(started, {:EXIT, self(), :normal})
   end
 
