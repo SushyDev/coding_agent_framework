@@ -98,6 +98,18 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   defp check(ctx), do: {:ok, _} = Backgrounds.check(ctx.part)
 
+  # A process that plays the session's, on its row. The clock goes to its start, since the hooks it
+  # posts come after it. Answers its port and the time.
+  defp session_runs(ctx) do
+    {port, pid} = command("/dev/null", "session")
+    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
+    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
+    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    at = System.os_time(:millisecond)
+    pass(ctx, at - now(ctx))
+    {port, at}
+  end
+
   defp running(ctx) do
     check(ctx)
     {:ok, rows} = Backgrounds.running(ctx.part, "app-main")
@@ -270,10 +282,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
   end
 
   test "a command with no known process ends with its session's process", ctx do
-    {session, pid} = command("/dev/null", "session")
-    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
-    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
-    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    {session, _at} = session_runs(ctx)
     started(ctx, "m1", "a1", %{"kind" => "monitor", "output" => nil})
     assert [_] = running(ctx)
     Port.close(session)
@@ -437,13 +446,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   test "a command left by its session's process is the agent's own, which it alone may stop",
        ctx do
-    {session, pid} = command("/dev/null", "session")
-    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
-    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
-    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
-    # Its hooks come after the start of the process that posts them.
-    t0 = System.os_time(:millisecond)
-    pass(ctx, t0 - now(ctx))
+    {session, t0} = session_runs(ctx)
     command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
     parks(ctx, "a1", ["b1"])
@@ -482,11 +485,9 @@ defmodule CodingAgentFramework.BackgroundsTest do
     {_, pid} = command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
     started(ctx, "ended", nil)
-    # The new process starts 1 min after those calls, and does not know their commands.
-    start = "Sat Nov 21 09:01:00 2026"
-    assert Processes.started_ms(start) == @t0 + @min
-    Sessions.Table.update(ctx.table, ctx.id, pid: 1, proc_start: start)
-    pass(ctx, 2 * @min)
+    # The new process starts long after those calls, and does not know their commands.
+    {_session, at} = session_runs(ctx)
+    assert at > @t0 + @min
     hook(ctx, "Stop", %{"background_tasks" => []})
     started(ctx, "b2", "a2")
     command(output(ctx, "b2"))
@@ -494,7 +495,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert [%{task: "b1", pid: ^pid, owner: nil, left_at: left, started_at: @t0} | _] =
              running(ctx)
 
-    assert left == @t0 + 2 * @min
+    assert left == at
     pass(ctx, 10_000)
     check(ctx)
     assert_received {:told, "app-main", _text, "background:s1:b1:left", false}
