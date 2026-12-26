@@ -482,20 +482,22 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   test "a hook read only after its session's process was replaced leaves its command to the agent",
        ctx do
+    # The new process starts 1 min after these calls, and does not know their commands. It has the
+    # host's real time, so the calls do too: from `@t0` on, the 1 h bound would have passed.
+    t0 = System.os_time(:millisecond) - @min
+    pass(ctx, t0 - now(ctx))
     {_, pid} = command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
     started(ctx, "ended", nil)
-    # The new process starts long after those calls, and does not know their commands.
     {_session, at} = session_runs(ctx)
-    assert at > @t0 + @min
+    assert at >= t0 + @min
     hook(ctx, "Stop", %{"background_tasks" => []})
     started(ctx, "b2", "a2")
     command(output(ctx, "b2"))
 
-    assert [%{task: "b1", pid: ^pid, owner: nil, left_at: left, started_at: @t0} | _] =
+    assert [%{task: "b1", pid: ^pid, owner: nil, left_at: ^at, started_at: ^t0} | _] =
              running(ctx)
 
-    assert left == at
     pass(ctx, 10_000)
     check(ctx)
     assert_received {:told, "app-main", _text, "background:s1:b1:left", false}
