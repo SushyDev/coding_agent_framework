@@ -108,6 +108,8 @@ defmodule CodingAgentFramework.Backgrounds do
   # A stop's list was built before it was posted, so it says nothing of a command that another
   # agent of the session started then. Its own agent's calls all came before it.
   @list_margin 5_000
+  # `ps` gives a start in whole seconds, and may be one off. No call of a new process comes so soon.
+  @start_margin 2_000
   # As long as `Intake` keeps a call's.
   @kept_command 500
   # A session lists its tools as it starts, so one from before a tool was added lacks it (F-918).
@@ -727,7 +729,7 @@ defmodule CodingAgentFramework.Backgrounds do
   end
 
   # What a stop does not list has ended. What it lists may have ended too, so a known process
-  # is judged by its pid alone (`look/1`).
+  # is judged by its pid alone (`look/1`). A left command is in no list of the new process.
   defp take(s, event, data) do
     s =
       case data["background_tasks"] do
@@ -737,7 +739,9 @@ defmodule CodingAgentFramework.Backgrounds do
           stopped = if event.event == "SubagentStop", do: data["agent_id"] || :unsaid
 
           s =
-            for %{pid: nil} = row <- rows(s, event), row.task not in listed, reduce: s do
+            for %{pid: nil, left_at: nil} = row <- rows(s, event),
+                row.task not in listed,
+                reduce: s do
               s when row.owner == stopped -> write(s, row, ended(s))
               s when row.started_at + @list_margin < event.written_at -> write(s, row, ended(s))
               s -> s
@@ -831,11 +835,28 @@ defmodule CodingAgentFramework.Backgrounds do
           started_at: event.written_at
         }
 
-        id = Table.add(s.db, Map.merge(row, fields))
+        fields = Map.merge(row, fields)
+        fields = if earlier?(event, agent), do: Map.merge(fields, left_now(s)), else: fields
+        id = Table.add(s.db, fields)
         if id, do: s.notify.(%{topic: "backgrounds", ids: [id]})
         %{s | look: true}
     end
   end
+
+  # Whether an earlier process of the session posted the hook, which was read only after the
+  # agent's process was replaced.
+  defp earlier?(event, %{proc_start: start}) when is_binary(start) do
+    case Processes.started_ms(start) do
+      nil -> false
+      at -> event.written_at + @start_margin < at
+    end
+  end
+
+  defp earlier?(_event, _agent), do: false
+
+  # The command is the session's own now: its subagent went with that process.
+  defp left_now(s),
+    do: %{left_at: s.clock.(), owner: nil, owner_type: nil, parked_at: nil, own_told: nil}
 
   defp unread("monitor", _output), do: "monitor"
   defp unread("bash", nil), do: "no_output"
@@ -944,10 +965,11 @@ defmodule CodingAgentFramework.Backgrounds do
 
   # Spec action Adopt, for a command that runs on with its session's process gone.
   defp left(s, row, read) do
-    if row.left_at == nil and gone?(row, read),
-      do: [left_at: s.clock.(), owner: nil, owner_type: nil, parked_at: nil, own_told: nil],
-      else: []
+    if row.left_at == nil and gone?(row, read), do: Map.to_list(left_now(s)), else: []
   end
+
+  # The process of a row with `left_at` was gone then, whichever one the row names.
+  defp gone?(%{left_at: at}, _read) when is_integer(at), do: true
 
   defp gone?(%{session_pid: pid, session_start: start}, read),
     do: is_integer(pid) and is_binary(start) and not Processes.runs?(read, pid, start)
@@ -1001,8 +1023,8 @@ defmodule CodingAgentFramework.Backgrounds do
   defp tell(s, _row), do: s
 
   # Since when a command counts as the session's own with no call that says so, or nil. With no
-  # known process, a listed one may have ended, so no one is told of it.
-  defp own_since(%{left_at: at}) when is_integer(at), do: at
+  # known process, it may have ended, so no one is told of it.
+  defp own_since(%{left_at: at, pid: pid}) when is_integer(at) and is_integer(pid), do: at
   defp own_since(%{found: "listed", pid: pid} = row) when is_integer(pid), do: row.started_at
   defp own_since(_row), do: nil
 

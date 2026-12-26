@@ -137,6 +137,8 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
     end
   end
 
+  @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
+
   # `ps` exits 1 when none of the pids runs.
   @args ~S"""
   LC_ALL=C TZ=UTC "$1" -ww -o pid=,lstart=,args= -p "$2"; [ $? -le 1 ]
@@ -173,6 +175,28 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
         pid == Integer.to_string(number) and start == Enum.join([d, m, day, time, year], " "),
         into: %{},
         do: {number, args}
+  end
+
+  @doc """
+  When a process started, in ms, from its start time as `ps` prints it in UTC, or nil for no such
+  text.
+
+      iex> CodingAgentFramework.Backgrounds.Processes.started_ms("Sat Nov 21 09:01:00 2026")
+      1_795_251_660_000
+      iex> CodingAgentFramework.Backgrounds.Processes.started_ms("none")
+      nil
+  """
+  @spec started_ms(String.t()) :: integer | nil
+  def started_ms(start) do
+    with [_weekday, month, day, time, year] <- String.split(start),
+         month when is_integer(month) <- Enum.find_index(@months, &(&1 == month)),
+         day = String.pad_leading(day, 2, "0"),
+         month = String.pad_leading("#{month + 1}", 2, "0"),
+         {:ok, at, 0} <- DateTime.from_iso8601("#{year}-#{month}-#{day}T#{time}Z") do
+      DateTime.to_unix(at, :millisecond)
+    else
+      _ -> nil
+    end
   end
 
   @doc "Parses what `read/3`'s shell printed for `outputs`. Pure."

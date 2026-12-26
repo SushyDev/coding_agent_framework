@@ -1256,7 +1256,8 @@ command counts as its own. A `Monitor` is never found so, since it has no output
 
 **A command whose session's process is gone** may run on. The row then has `left_at`, the command is
 the session's own, and its park ends. The agent is told once, 10 s later and in the same way. Such a
-command holds no move, and `TaskStop` does not know it. So the agent itself may end it with
+command holds no move, and `TaskStop` does not know it. A hook that is older than the start of its
+agent's process was an earlier process's, so its command has `left_at` from the start. So the agent itself may end it with
 `stop_background`, which refuses an agent its own command in every other case (`not_left`).
 
 **A command that runs on is named again and again** (`Pass`): 1 h after its start (`bound:`), then

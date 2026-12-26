@@ -23,7 +23,8 @@ defmodule CodingAgentFramework.Backgrounds.Table do
 
   `found` is `call` for a row its call's hook made (nil in rows from before the column), or
   `listed` for one a `Stop` listed first, whose `started_at` is when it was listed. `left_at` is
-  when its session's process was first read gone while it ran. `own_told` is when the agent was
+  when its session's process was first read gone while it ran, or when the row was made, if an
+  earlier process of the session posted its hook. `own_told` is when the agent was
   told that such a command counts as the session's own.
 
   `named` is how often it was named, last at `named_at`, nil before the first. `kept_until` is when
