@@ -1,27 +1,35 @@
 defmodule CodingAgentFramework.Pool.Faster do
   @moduledoc """
-  Whether a pool run leaves a free host for a faster one that is full now (F-904,
-  `model/tla/Pool.tla`'s shape "faster"). A pure module over what the `Scheduler` read.
+  Whether a pool run leaves a free host for a faster one that is full or busy now (F-904, F-908,
+  `model/tla/Pool.tla`'s shapes "faster" and "busy"). A pure module over what the `Scheduler`
+  read.
 
-  **A request** is `%{needs: needs, times: times, hosts: names}`: `times` its key's own time on
-  each host it has history on (`Pool.Place.times/1`), and `hosts` the ones it may go to but for
-  their room. **A host's leases** are maps with `ends`, when each is expected to end, and
-  `next`, when that expectation next changes, both from `expect/3`. `takes?` says whether a host
-  with only the leases given has room for some needs: `Pool.Place.takes?/2`, so room is counted
-  by the grant's one filter.
+  **A request** is `%{needs: needs, times: times, hosts: names}`, and may name its `copy` and
+  whether it is `alone`: `times` its key's own time on each host it has history on
+  (`Pool.Place.times/1`), and `hosts` the ones it may go to but for their room or a lease of its
+  copy. **A host's leases** are maps with `ends`, when each is expected to end, and `next`, when
+  that expectation next changes, both from `expect/3`, and the `copy` each holds. `takes?` says
+  whether a host with only the leases given has room for some needs: `Pool.Place.takes?/2`, so
+  room is counted by the grant's one filter.
 
-  **The wait.** Leases leave a host in the order of their expected ends. The requests ahead take
-  the first places, each where it is expected to end first, and hold them for their own times.
-  The request waits for the host where it then ends first, while that is sooner than on the free
-  host, and until the bound: the difference of the two times, from when it was first held back.
+  **The wait.** Leases leave a host in the order of their expected ends. A host takes a request
+  once it has room and, for a request alone, no lease left holds its copy: the later of the two.
+  The requests ahead take the first places, each where it is expected to end first, and hold them,
+  and their copy, for their own times. So the parts of one copy queued for one host come one after
+  another. The request waits for the host where it then ends first, while that is sooner than on
+  the free host, and until the bound: the difference of the two times, from when it was first
+  held back. A lease with no expected end, a lost one included, holds its room and its copy for
+  good, so no wait counts on it.
   """
 
   alias CodingAgentFramework.Pool.Place
 
   @type request :: %{
-          needs: Place.needs(),
-          times: %{String.t() => non_neg_integer},
-          hosts: [String.t()]
+          required(:needs) => Place.needs(),
+          required(:times) => %{String.t() => non_neg_integer},
+          required(:hosts) => [String.t()],
+          optional(:copy) => String.t() | nil,
+          optional(:alone) => boolean
         }
   @type lease :: %{required(:ends) => integer | nil, optional(atom) => term}
 
@@ -68,6 +76,17 @@ defmodule CodingAgentFramework.Pool.Faster do
       nil
       iex> Faster.wait(run, 30, [], leases, one, 100, 100)
       nil
+
+  A host with room, busy with a lease of the request's copy, takes it once that lease ends:
+
+      iex> alias CodingAgentFramework.Pool.{Faster, Place}
+      iex> {:ok, needs} = Place.needs(nil)
+      iex> part = %{needs: needs, times: %{"host_a" => 20, "host_b" => 240}, hosts: ["host_a"],
+      ...>   copy: "p/w", alone: true}
+      iex> busy = %{"host_a" => [%{ends: 115, next: 110, copy: "p/w"}]}
+      iex> room = fn _needs, _host, _leases -> true end
+      iex> Faster.wait(part, 240, [], busy, room, 100, 100)
+      %{host: "host_a", until: 115, again: 110}
   """
   @spec wait(request, non_neg_integer, [request], %{String.t() => [lease]}, fun, integer, integer) ::
           %{host: String.t(), until: integer, again: integer} | nil
@@ -111,18 +130,31 @@ defmodule CodingAgentFramework.Pool.Faster do
         leases
 
       {unknown, ends, host, at} ->
-        lease = %{needs: request.needs, decided_at: at, ends: if(!unknown, do: ends)}
+        lease = %{
+          needs: request.needs,
+          decided_at: at,
+          ends: if(!unknown, do: ends),
+          copy: request[:copy]
+        }
+
         Map.update!(leases, host, &[lease | &1])
     end
   end
 
-  # The first time `host` has room for the request, as its leases end when expected, or nil.
+  # The first time `host` takes the request, as its leases end when expected, or nil: it has room
+  # and, for a request alone, no lease left holds the request's copy.
   defp room(request, host, leases, takes?, now) do
     on = Map.fetch!(leases, host)
     times = for %{ends: ends} when ends != nil and ends > now <- on, uniq: true, do: ends
 
     Enum.find([now | Enum.sort(times)], fn t ->
-      takes?.(request.needs, host, Enum.reject(on, &(&1.ends != nil and &1.ends <= t)))
+      left = Enum.reject(on, &(&1.ends != nil and &1.ends <= t))
+      takes?.(request.needs, host, left) and not holds_copy?(request, left)
     end)
   end
+
+  defp holds_copy?(%{alone: true, copy: copy}, leases) when copy != nil,
+    do: Enum.any?(leases, &(&1[:copy] == copy))
+
+  defp holds_copy?(_request, _leases), do: false
 end
