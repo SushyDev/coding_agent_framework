@@ -2056,7 +2056,10 @@ defmodule CodingAgentFramework.Sessions do
         ending = if how == :end_main, do: [end_asked: state.clock.()], else: []
         write(state, row, [status: "stopping", reason: nil, deadline: deadline] ++ ending)
         pending = %{kind: :ask, from: from, row: row, deadline: deadline, how: how}
-        {:noreply, ask(state, name, Map.put(pending, :force, force))}
+        # The first read has a message of its own, so a busy store that it meets is owed, not
+        # answered `store_busy` with the row written `stopping` (F-953).
+        send(self(), {:check, name})
+        {:noreply, put_in(state.pending[name], Map.put(pending, :force, force))}
 
       # Dialog.tla's AskEnd and EndPress (F-231): a row on a dialog has no session file to read
       # idle from. Its dialog's exit option is pressed, as a person's answer, checked; a dialog
