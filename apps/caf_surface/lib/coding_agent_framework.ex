@@ -1091,7 +1091,7 @@ defmodule CodingAgentFramework do
       |> Map.take(fields)
       |> Map.merge(%{
         argv: argv,
-        dir: copy_path(c, row),
+        dir: copy_path(c, %{row | name: Jobs.Table.copy(row)}),
         log:
           with(
             d when is_binary(d) <- host_dir(c, row.host),

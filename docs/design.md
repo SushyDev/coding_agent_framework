@@ -4104,8 +4104,9 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   that did not end by itself marks the copy (`Copies.mark_cut/2`), and the next sync of each tree
   keeps nothing. No other copy is ever cleaned: `Copies.sync/5` refuses `clean_on_link` for it,
   `{:clean, {:not_numbered, name}}`. No name an agent, a main or a service gives a copy has that
-  form, so a release never cleans the copy of a service that an older release started. No run
-  takes a numbered copy yet. The
+  form, so a release never cleans the copy of a service that an older release started. A job's row
+  names its copy (`copy` in `jobs`); a row without one runs in the copy its `name` names
+  (`Jobs.Table.copy/1`). No run takes a numbered copy yet. The
   workstation runs jobs and services in a copy too, under the framework home, so build outputs
   and a service's files stay apart from the agent's edits on every host, by one path of code.
   Two runs on one copy take turns at the sync, so neither starts on half of the other's files;

@@ -190,13 +190,24 @@ defmodule CodingAgentFramework.Jobs.TableReadsTest do
         do: assert(Table.open_beside(c.db, Map.put(hd(all), field, value)) == nil)
   end
 
+  test "a row that names its copy is beside the rows of that copy alone", c do
+    named = &Map.merge(row(&1, "running", nil, "/w"), %{copy: &2})
+    rows = [named.("j1", nil), named.("j2", "+copy-1"), named.("j3", "+copy-2")]
+    for r <- rows, do: Table.put(c.db, r)
+    assert Enum.map(rows, &Table.open_beside(c.db, &1)) == [nil, nil, nil]
+
+    # The same copy, whatever the worktree's name; and a copy named as an older row's worktree.
+    assert Table.open_beside(c.db, %{named.("j4", "+copy-1") | name: "v"}) == "j2"
+    assert Table.open_beside(c.db, %{named.("j4", "w") | name: "v"}) == "j1"
+  end
+
   test "each read of a settle reads by its own index, and none sorts or scans the table", c do
     row = row("j1", "asked", nil, "/w")
 
     for {index, read} <- [
           jobs_owed: &Table.owed/1,
           jobs_unwoken: &Table.unwoken/1,
-          jobs_open_copy: &Table.open_beside(&1, row)
+          jobs_open_in_copy: &Table.open_beside(&1, row)
         ] do
       assert [step] = plan(c.db, read)
       assert step =~ ~r/^SEARCH jobs USING (COVERING )?INDEX #{index} /
