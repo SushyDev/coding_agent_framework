@@ -94,6 +94,8 @@ defmodule CodingAgentFramework.LinkHostsTest do
 
     assert {:ok, %{"mac" => {:ended, {:link, :boom}, 7}, "linux" => :running}} = Hosts.read(links)
     assert Process.alive?(links)
+    # Only the other host's group runs: no supervisor started this one again.
+    assert %{active: 1} = DynamicSupervisor.count_children(:sys.get_state(links).sup)
     assert parts(links, "linux") == others
     assert Enum.all?(others, &Process.alive?/1)
 
