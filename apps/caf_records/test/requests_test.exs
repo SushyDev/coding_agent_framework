@@ -108,6 +108,29 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     rows
   end
 
+  # F-917: each reader of one session's events searches an index of `intake_events` and never
+  # scans the table. With no account, no index that starts `(host, account, …)` serves, so the
+  # host's own session index does.
+  test "each session read of intake_events searches by an index, none scans it", ctx do
+    for {name, account, sql} <- Requests.statements() do
+      marks = Regex.scan(~r/\?(\d+)/, sql) |> Enum.map(fn [_, n] -> String.to_integer(n) end)
+      args = List.duplicate(1, Enum.max(marks))
+      plan = Enum.map(Store.query(ctx.intake, "EXPLAIN QUERY PLAN " <> sql, args), &List.last/1)
+      on_table = Enum.filter(plan, &(&1 =~ "intake_events"))
+      what = "#{name}, account #{inspect(account)}: #{inspect(plan)}"
+
+      assert on_table != [], what
+
+      for step <- on_table do
+        refute step =~ ~r/^SCAN( TABLE)? intake_events/, what
+        assert step =~ ~r/^SEARCH .* USING (COVERING )?INDEX intake_events_/, what
+      end
+
+      if account == nil,
+        do: assert(Enum.any?(on_table, &(&1 =~ "INDEX intake_events_host_session ")), what)
+    end
+  end
+
   test "an unmarked prompt is held once, then filed as a triage feature from its text", ctx do
     prompt(ctx, "s1", "Add dark mode.\nWith a toggle in the header.")
 
