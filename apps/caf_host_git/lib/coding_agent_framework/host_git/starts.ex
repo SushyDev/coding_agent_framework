@@ -10,8 +10,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   holder is the row with `holds = 1`. An index lets a branch have one such row, whatever host it
   names, so two starts can never both hold it.
 
-  Each function that writes is one transaction on the caller's `db`, except `told/3` and
-  `ask_within/2`: they write in the caller's transaction, so an end is kept in one commit with what
+  Each function that writes is one transaction on the caller's `db`, except `told/3`,
+  `ask_within/2` and `give_up_within/2`: they write in the caller's transaction, so an end is kept in one commit with what
   told it, and a start with the row that says what it waits for. None starts a
   process. A row holds no path: `HostGit.path/2` makes it from the host's folder, the project and
   the agent.
@@ -181,8 +181,12 @@ defmodule CodingAgentFramework.HostGit.Starts do
   kept, and never lands. Refused `:told` once its end is known: then `release/2` frees it.
   """
   @spec give_up(db, pos_integer) :: {:ok, row} | {:refused, term}
-  def give_up(db, id) do
-    change(db, id, fn
+  def give_up(db, id), do: Store.transaction(db, fn -> give_up_within(db, id) end)
+
+  @doc "`give_up/2` in a transaction that the caller holds."
+  @spec give_up_within(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def give_up_within(db, id) do
+    change_within(db, id, fn
       %{given: true} -> {:ok, []}
       %{ended: nil} -> {:ok, given: 1, holds: 0}
       _row -> {:refused, :told}

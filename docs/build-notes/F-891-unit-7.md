@@ -136,8 +136,40 @@ in the instance's store. It is functions on a table. The process that calls them
   before the row is stored.
 - *Who is next* among the waiting is the caller's too. A start whose push fails must hold up no other.
 
-The second part moves the rows by what the node tells: the end, one resume, a refusal, a lost store, a
-give-up, a person's word, and the symptom of an end that is `left`.
+## 7d, second part. What the node tells, and what a person says
+
+The same module moves the rows on. `apply_fact/4` and `lost/3` go into the link in place of those of
+`Sessions.Hosts`, and call them first. So the seat moves in the commit that keeps the fact.
+
+| What comes | The start |
+|---|---|
+| Its end is done, or the node never had the agent (`no_session`) | Over, and its seat is free |
+| `gone`, the first time, with no end ordered | Waits for its one resume, and keeps its seat |
+| `gone` else | Over |
+| Refused: the node runs another commit | Waits again, and keeps its seat |
+| Refused for another reason | Over |
+| Any outcome that is `unknown` | As before: the process may run |
+| The node lost its store | `lost`. Only a person's word frees the seat |
+| A person's word (`word/2`) | Over. Refused while the node still answers for the agent |
+| A give-up (`give_up/2`) | `given_up`: the seat stays until the end is told. The name and the branch are free |
+
+- *A branch never stays held unseen.* `prepare/2` says that something may be on the host. A start that is
+  stopped before that frees its branch in the same step. Each other start that is over and still holds its
+  branch is in `owed/1`, which 7e's process works off.
+- *A give-up moves the fence twice.* The row of the host that is left gets the next number, and the new start
+  the one after it. So the mail settles what was on its way there before the new start is asked for.
+- *A resume* needs a first message from the caller, and goes on in the session that the node told. A process
+  that died before it told one gets the first order again.
+
+**For 7e:**
+
+- *A symptom for a person.* `unsure/1` names each start whose host can't say whether its process runs, with
+  why: `store_lost`, `passed`, or `left` with the tries. A symptom needs a process that writes it to the
+  `Watch`, so 7e's process does. It must be there before 7f. The same goes for a `head` that is `held`.
+- *`Starts.told/3`* is called for a `head`, once `Again` is split: only then does the row say which run counts.
+- *A host that a person removed* (`HostSeat.tla`, rule 9) is not in the record yet. Its rows keep their seats
+  until a word on each, so no seat is given twice. What is missing is the one act that closes them all.
+- A test that a crash prints no order's body: 7e has the first process that holds one.
 
 ## What was checked
 
