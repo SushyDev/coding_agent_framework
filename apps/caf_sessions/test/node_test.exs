@@ -392,6 +392,27 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert_receive {{:left, _}, act}, scaled(5_000)
     assert %{"held" => [%{"pid" => 9, "name" => "make"}], "since" => _} = head(facts(ctx))
 
+    # From then on it is asked for once a minute, whatever else makes the node look.
+    idle = fn ->
+      settled(node)
+      if :sys.get_state(node).jobs == %{}, do: {:ok, :idle}
+    end
+
+    send(act, {:is, held})
+    assert {:ok, :idle} = await(idle, scaled(5_000))
+    Sessions.Node.cue(node, %{topic: "stream:ws", ids: ["another"]})
+    :counters.add(late, 1, 30_000)
+    assert {:ok, :idle} = idle.()
+    refute_received {{:left, _}, _}
+    :counters.add(late, 1, 31_000)
+    assert_receive {{:left, _}, act}, scaled(5_000)
+    send(act, {:is, held})
+    assert {:ok, :idle} = await(idle, scaled(5_000))
+    refute_received {{:left, _}, _}
+    # A cue that names the agent's row asks at once.
+    Sessions.Node.cue(node, %{topic: "sessions:ws", ids: [row(ctx).id]})
+    assert_receive {{:left, _}, act}, scaled(5_000)
+
     send(act, {:is, {:ok, []}})
     assert_receive {{:head, "d1", 7, "unit/a"}, act}, scaled(5_000)
     send(act, {:is, {:ok, %{commit: "c0ffee", branches: [{"x", "beef"}], more: 0}}})

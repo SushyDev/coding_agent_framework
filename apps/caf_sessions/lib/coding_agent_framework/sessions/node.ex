@@ -89,9 +89,12 @@ defmodule CodingAgentFramework.Sessions.Node do
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads, do: %{topics: ~w(sessions:* stream:*), cue: &cue/2}
 
-  @doc "Hands it a cue: the rows are read again. Answers `:ok` at once."
+  @doc """
+  Hands it a cue: the rows are read again. A branch that waits to be read is asked for at once when the
+  cue names its agent's row or session. Answers `:ok` at once.
+  """
   @spec cue(GenServer.server(), map) :: :ok
-  def cue(node, _cue), do: look(node)
+  def cue(node, %{ids: ids}), do: GenServer.cast(node, {:cue, ids})
 
   @doc "Tells it that an order came. Answers `:ok` at once."
   @spec look(GenServer.server()) :: :ok
@@ -154,6 +157,8 @@ defmodule CodingAgentFramework.Sessions.Node do
         answers: %{},
         # Whether a process of a refused start ran, by the start's key.
         ran: %{},
+        # When a run's branch was last asked for, by agent.
+        heads: %{},
         timer: nil,
         due: false
       }
@@ -166,6 +171,11 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   @impl true
   def handle_cast(:look, s), do: {:noreply, soon(s)}
+
+  def handle_cast({:cue, ids}, s) do
+    heads = Map.reject(s.heads, fn {_agent, last} -> Enum.any?(last.ids, &(&1 in ids)) end)
+    {:noreply, soon(%{s | heads: heads})}
+  end
 
   @impl true
   def handle_info(:look, s), do: {:noreply, look_all(%{s | due: false})}
@@ -211,7 +221,9 @@ defmodule CodingAgentFramework.Sessions.Node do
         keys = for %{kind: "start"} = order <- orders, do: Orders.key(s.store, order)
         s = %{s | ran: Map.take(s.ran, keys)}
         busy = for {_, {agent, _, _}} <- s.jobs, do: agent
-        agents = Enum.uniq(Map.keys(by_agent) ++ telling(s)) -- busy
+        telling = telling(s)
+        s = %{s | heads: Map.take(s.heads, telling)}
+        agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- busy
         numbers = Enum.map(orders, & &1.n)
 
         Enum.reduce(agents, s, fn agent, s ->
@@ -290,13 +302,14 @@ defmodule CodingAgentFramework.Sessions.Node do
     # A run is told gone before the next start's mark: that start makes the row its own.
     {facts, told_now} = Facts.due(p.told, now)
     told_now = Heads.ended(told_now, now)
-    p = head(p, told_now, now, s.boot)
+    p = head(p, told_now, now, s, s.heads[at.agent])
 
     Map.merge(p, %{
       told: told_now,
       facts: p.facts ++ facts,
       acts: Map.merge(p.acts, p.mark || %{}),
       session: row && row.session_id,
+      ids: if(row, do: [row.id, row.session_id], else: []),
       changed: Map.reject(Map.merge(p.acts, p.mark || %{}), fn {n, act} -> acts[n] == act end),
       told?: told_now != told,
       writes?: p.mark != nil or p.acts != acts or told_now != told,
@@ -314,12 +327,21 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp read(p, _answer, _agent, _view), do: p
 
   # The branch waits for every other act: a start may take the worktree up again before it is read. An
-  # act that ends makes a new look, so one that is held would be made again at once.
-  defp head(p, told, now, boot) do
-    case Heads.due(told, now) do
-      nil -> p
-      _run when p.job != nil or p.mark != nil or p.hold or p.asked -> %{p | owed?: true}
-      run -> %{p | owed?: true, job: {nil, {:head, run, Heads.groups(told, boot)}, nil}}
+  # act that ends makes a new look, so one that is held would be made again at once. The end of another
+  # agent's act makes one too, so the time of the last ask counts, and not only the look.
+  defp head(p, told, now, s, last) do
+    run = Heads.due(told, now)
+    busy? = p.job != nil or p.mark != nil or p.hold or p.asked
+
+    cond do
+      run == nil ->
+        p
+
+      busy? or Heads.early?(told, last, s.clock.(), s.again) ->
+        %{p | owed?: true}
+
+      true ->
+        %{p | owed?: true, job: {nil, {:head, run, Heads.groups(told, s.boot)}, nil}}
     end
   end
 
@@ -478,10 +500,15 @@ defmodule CodingAgentFramework.Sessions.Node do
     plan.facts
   end
 
-  defp run(s, agent, %{job: {n, job, act}, session: session}) do
+  defp run(s, agent, %{job: {n, job, act}, session: session} = plan) do
     {_pid, ref} = spawn_monitor(fn -> exit({:answer, make(s, agent, session, job, act)}) end)
-    put_in(s.jobs[ref], {agent, n, job})
+    s |> asks(agent, job, plan.ids) |> put_in([:jobs, ref], {agent, n, job})
   end
+
+  defp asks(s, agent, {:head, run, _groups}, ids),
+    do: put_in(s.heads[agent], %{key: run["key"], at: s.clock.(), ids: ids})
+
+  defp asks(s, _agent, _job, _ids), do: s
 
   defp make(s, agent, _session, {:start, start}, act) do
     with {:ok, account, launch} <- s.launch.(start),

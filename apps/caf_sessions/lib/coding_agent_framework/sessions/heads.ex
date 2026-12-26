@@ -15,7 +15,8 @@ defmodule CodingAgentFramework.Sessions.Heads do
     of them are not listed;
   - `reason`, with `final: true`: the branch or its worktree is not there, so no commit will come;
   - `held`, the processes that are left, or `reason`, and `since`, wall-clock ms: the commit did not
-    come for a minute. It is told once. The node goes on asking, and tells the commit after all.
+    come for a minute. It is told once. The node goes on asking, once a minute from then on, and tells
+    the commit after all.
 
   It keeps in `told`: `run`, the last run whose process may have worked in the worktree; `groups`, the
   process groups of the runs there; `late`, since when the commit is awaited; and `head`, the run whose
@@ -87,6 +88,29 @@ defmodule CodingAgentFramework.Sessions.Heads do
   @doc "The run whose commit can be read now: nothing of the agent runs, and no order was begun."
   @spec due(Facts.told(), map) :: run | nil
   def due(told, now), do: if(not now.open? and Facts.over?(now), do: owed(told))
+
+  @doc """
+  Whether it is too early to ask again for a run whose `last` ask was at `at`: before `again` ms, and
+  before a minute once it was told what holds the commit up. A build's daemon may stay in the group for
+  good, and each ask lists every process of the host. A new run has a key of its own, so it is asked for
+  at once.
+
+      iex> alias CodingAgentFramework.Sessions.Heads
+      iex> told = %{"run" => %{"key" => "5f:1:1"}, "late" => 0}
+      iex> last = %{key: "5f:1:1", at: 70_000}
+      iex> for told <- [told, %{told | "late" => [0]}], do: Heads.early?(told, last, 75_000, 5_000)
+      [false, true]
+      iex> Heads.early?(%{told | "late" => [0]}, last, 130_000, 5_000)
+      false
+  """
+  @spec early?(Facts.told(), map | nil, integer, pos_integer) :: boolean
+  def early?(%{"run" => %{"key" => key}} = told, %{key: key, at: at}, now, again) do
+    wait = if is_list(told["late"]), do: @late, else: again
+    # A clock that was set back makes nobody wait longer.
+    now >= at and now - at < wait
+  end
+
+  def early?(_told, _last, _now, _again), do: false
 
   @doc "The groups to look for under this boot, each its leader's pid and start time."
   @spec groups(Facts.told(), String.t()) :: [{pos_integer, String.t()}]

@@ -12,6 +12,7 @@ is accepted.
 | 7c | `Recoveries` on a node, for its ends alone | `HostSeat.tla`, rule 7 |
 | 7d | The instance's record of a start: its reason to wait, seat, fence, order, resume and give-up. The answer to "where is this agent" | `HostSeat.tla` |
 | 7e | The process that moves those rows: push, worktree, order, fetch, one resume, release, removal | both |
+| 7g | Between 7e and 7f: the node runs the project's `setup:` in a new worktree (below) | decided there |
 | 7f | `start_delegate` with `host:`, its end, and its report to the parent | – |
 
 Until 7c, the text of an `unknown` end says that the process may still run on that host.
@@ -67,6 +68,15 @@ is not there. The order to start is written only once the mark was answered. A m
 again with the same number. A removal names the instance's newest number. The model gets the split, with a
 break for each of the two cases.
 
+**For 7e: the end of a start that was refused with no process run.** The start's base is its end only when it
+is the first start in that worktree, `given_up` too. A later start refused in the same worktree says nothing
+about the branch: the `head` of the last run stays the end. Each case gets a test.
+
+**For 7g: `setup:` on a host.** The node's config names the commands, as `setup:` and `setup_timeout:`, the
+names used on this side. The node runs them after `tree` and before the agent, once for each worktree made,
+with the runner of `Sessions.Worktree`. A mark says that they are done. A run that was cut begins again. A
+failure refuses the start, with the command and the end of its output. The start's deadline counts their time.
+
 ## 7b. A start on the node
 
 **The worktree.** The order carries `start_id`, the start's row in `HostGit.Starts`. Before the node starts
@@ -92,6 +102,10 @@ that agent begins while it runs. `Sessions.Heads` says when it is due and what i
 - The node keeps each run's group in the agent's row of `agents_told`, since the next start writes over the
   record of the last. A group of an earlier boot is gone. One whose leader is another program now is not
   ours: the kernel gives no new process the number of a group that still has members.
+- Once it was told what holds the commit up, the node asks once a minute for that run. A build's daemon may
+  stay in the group for good, and each ask lists every process. A new run, a restart of the node, and a cue
+  that names the agent's row or session ask at once. A cue of another agent does not: an agent at work gives
+  many each second.
 - A process is told by the name of its program. Its arguments may hold anything.
 - A resume does not wait for the head. The group of the first run stays in the list.
 - The instance keeps the newest one in `host_heads`. It counts only while its run is the agent's.
@@ -167,14 +181,16 @@ What happened: `HostSeat.tla`, rule 5, says that a start is refused when an end 
 behind it. Taken by the letter, this also refuses a start with an end `after_messages` behind it. Why: the
 model has one kind of end. That second kind waits for the agent's messages, and the start's first message is
 one of them. A node that was away for a while gets both at once, and the work is still wanted. What I did: only
-an end `now` refuses the start. What the design should change: the rule's text says "an end `now`".
+an end `now` refuses the start. What the design should change: the rule's text says "an end `now`". Accepted,
+and the text is changed.
 
 ### new-5. The project's `setup:` does not run in a worktree on a host
 
 What happened: a worktree made here runs the project's `setup:` commands before its agent starts, for example
 to fetch packages. `HostGit.make/3` runs none, and the order names none. Why: the step was not in the plan.
 What I did: nothing. An agent on a host begins in a bare worktree. What the design should change: decide before
-7f whether the order carries those commands, or whether the node's config names its own.
+7f whether the order carries those commands, or whether the node's config names its own. Decided: the config,
+in 7g.
 
 ### new-6. The worktree of a start that was refused can't be removed
 
@@ -184,4 +200,4 @@ start that was given up is refused `live` once its worktree is made. So that wor
 the branch. Why: the mark `made` says that an agent may have worked there, and only the outcome says that none
 did. What I did: nothing on the instance's side. A refusal after a process ran does get a head. What the design
 should change: for a refusal without `ran`, 7e takes the start's base as its end. The removal compares that
-commit with the branch, so a wrong guess removes nothing.
+commit with the branch, so a wrong guess removes nothing. Accepted for the first start in a worktree alone.
