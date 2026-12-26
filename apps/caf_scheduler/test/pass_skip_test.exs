@@ -333,11 +333,11 @@ defmodule CodingAgentFramework.PassSkipTest do
   end
 
   describe "no mark is kept" do
-    for {what, key, id, no_answer} <- [
-          {"the beats", :beats, nil, {:unknown, :busy}},
-          {"a history", :history, "suite", {:unknown, :busy}},
-          {"an account", :rooms, "one", {:unknown, :unread}},
-          {"an owner", :work, "s1", {:unknown, :timeout}}
+    for {what, key, no_answer} <- [
+          {"the beats", :beats, {:unknown, :busy}},
+          {"a history", :history, %{"suite" => {:unknown, :busy}}},
+          {"an account", :rooms, %{"one" => {:unknown, :unread}}},
+          {"an owner", :work, %{"s1" => {:unknown, :timeout}}}
         ] do
       test "from #{what} that gave no answer", ctx do
         {{s, _} = traced, _} = waiting(ctx)
@@ -345,10 +345,8 @@ defmodule CodingAgentFramework.PassSkipTest do
         assert {:queued, _} = Scheduler.request(s, seat("s2", account: "one"))
         settled(traced)
         answers = Agent.get(ctx.world, &Map.fetch!(&1, unquote(key)))
-        no_answer = unquote(Macro.escape(no_answer))
-        id = unquote(id)
 
-        set(ctx, unquote(key), if(id, do: %{id => no_answer}, else: no_answer))
+        set(ctx, unquote(key), unquote(Macro.escape(no_answer)))
         assert [check(traced), check(traced)] == [:passed, :passed]
         assert :sys.get_state(s).mark == nil
         set(ctx, unquote(key), answers)
