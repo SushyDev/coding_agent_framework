@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
   end
 
   defp told(db, kind, body, more \\ []) do
-    assert {:ok, [], [%{topic: "sessions:mac", agents: ["a"]}]} = apply_fact(db, kind, body, more)
+    assert {:ok, [], [%{topic: "host_agents:mac", ids: ["a"]}]} = apply_fact(db, kind, body, more)
     agent(db)
   end
 
@@ -192,7 +192,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
         end
 
         ends = if unquote(lost?), do: [Map.delete(order("end", 1), :n)], else: []
-        assert {:ok, ^ends, [%{agents: ["a"]}]} = Hosts.lost(db, "mac", [])
+        assert {:ok, ^ends, [%{ids: ["a"]}]} = Hosts.lost(db, "mac", [])
         assert agent(db).lost == unquote(lost?)
       end
     end

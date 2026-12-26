@@ -34,8 +34,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   `word` on it: `done`, `refused`, `unknown`, `late` (it went in after all), or nil while an order for
   it is open.
 
-  Each change answers the cue `sessions:<host>`, with the agents' names in `agents`: the integer ids
-  of a node never cross.
+  Each change answers the cue `host_agents:<host>`, its `ids` the agents' names: the integer ids of a
+  node never cross.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "hosts.db")
       iex> alias CodingAgentFramework.Sessions.Hosts
@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
       iex> body = %{"status" => "running", "run" => "5f:1:1"}
       iex> fact = %{n: 1, agent: "app-fix", kind: "agent", fence: 1, body: body, order: nil}
       iex> Hosts.apply_fact(db, "ws", "mac", fact)
-      {:ok, [], [%{topic: "sessions:mac", agents: ["app-fix"]}]}
+      {:ok, [], [%{topic: "host_agents:mac", ids: ["app-fix"]}]}
       iex> %{status: "running", gone: false, lost: false} = Hosts.agent(db, "mac", "app-fix")
       iex> Hosts.apply_fact(db, "ws", "mac", %{fact | fence: 2})
       {:refused, {:not_ordered, "app-fix", 2}}
@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   end
 
   defp cues(_host, []), do: []
-  defp cues(host, agents), do: [%{topic: "sessions:#{host}", agents: agents}]
+  defp cues(host, agents), do: [%{topic: "host_agents:#{host}", ids: agents}]
 
   defp shape(%{kind: kind, order: nil}) when kind in @outcomes, do: {:refused, :no_order}
   defp shape(%{kind: kind}) when kind in @outcomes, do: :ok
