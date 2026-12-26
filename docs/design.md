@@ -4674,7 +4674,10 @@ running session is stopped by SIGTERM once idle, as any stop; a row with no proc
 once. The row keeps the end asked (`end_asked`, F-144, `Team.tla`'s `EndSettled`): a stop that
 answered unknown, its process outliving the stop's deadline, leaves the row `stopping` with the
 mark, and the settle ends it once the process is gone, with no second call; a stop refused, or
-cut by a restart, takes the mark away with it, and no resume takes a row with it. Its agent row is then `ended` (`Sessions.Agents.ended?/1` holds for it), so the app's end
+cut by a restart before its deadline, takes the mark away with it. One whose deadline passed is
+kept as a cut end (reason `end_cut`, F-951, `Start.tla`'s OwedEnd) when its session reads idle:
+`Recoveries` ends it, a turn a person begins first takes it back to `running`, and the person may
+ask for the end again. No resume takes a row with it. Its agent row is then `ended` (`Sessions.Agents.ended?/1` holds for it), so the app's end
 of an owner's services ends every service it owns, kept ones too: a kept service goes to its
 owner's parent, a main session has none, and the operator owns nothing. Rows to it are settled
 ended, as to any agent that ended. Its name never starts again.
@@ -5710,7 +5713,8 @@ unknown answer's reason, so a refused row tells a hold that failed (dtach findin
 program that exited at once. A stop is done, and a row still stopping after a restart is settled
 stopped, only when its process is gone by pid and start time and its socket is read as dead, so
 a resume right after the stop's answer never meets a live socket; after a restart, one whose
-process lives is running again. A stop whose deadline passes with its process alive leaves the
+process lives is running again, unless it is a cut end, or a delegate whose `end_session` was
+written, which is late at its deadline (F-951). A stop whose deadline passes with its process alive leaves the
 row stopping, with its deadline, and a restart does not set it back to running. One whose
 deadline passes with its process gone and its socket still live answers
 `unknown{socket_live}` and leaves the row stopping for the next settle. `Recoveries` ends an

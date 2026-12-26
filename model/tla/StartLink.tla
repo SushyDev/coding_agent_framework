@@ -189,7 +189,7 @@ StoresOwed ==
 
 \* The whole node restarts. One agent's process of Sessions may too (RestartAgent), under F(Next).
 NodeDies ==
-    /\ Z(FrameworkDies) /\ owed' = Nothing
+    /\ R(FrameworkDies) /\ owed' = Nothing
     /\ UNCHANGED <<orderVars, rowVars, told, fact, shown>>
 
 \* The host loses its power. The rows are synced. The files of the wrapper and of Claude Code may
@@ -205,7 +205,7 @@ PowerOff ==
     /\ dark' = dark \cup {o \in Orders : InHand(o)}
     /\ UNCHANGED <<restarts, row, rowProc, starts, resume, past, clock, late, onTime, ends,
                    wrongKills, trees, treeGhosts, hardKills, cutTurns, names, clears, sweepVars,
-                   storeVars, bareVars, did, out, said, rowVars, told, fact, shown>>
+                   storeVars, bareVars, asked, did, out, said, rowVars, told, fact, shown>>
 
 -----------------------------------------------------------------------------
 (* The instance *)
@@ -230,7 +230,7 @@ LFairness ==
     /\ WF_lvars(F(Z(FrameworkStarts))) /\ WF_lvars(F(K(Tick(a)))) /\ WF_lvars(F(K(DtachExits(a))))
     /\ WF_lvars(F(B(Held(a)))) /\ WF_lvars(F(K(ViewerOpened(a)))) /\ WF_lvars(F(B(StartDecided(a))))
     /\ WF_lvars(F(B(Adopt(a)))) /\ WF_lvars(F(B(ReRead(a))))
-    /\ WF_lvars(F(K(StopAsked(a)))) /\ WF_lvars(F(K(StopSettled(a))))
+    /\ WF_lvars(F(K(StopAsked(a)))) /\ WF_lvars(F(T(StopSettled(a))))
     /\ WF_lvars(F(K(StopTimedOut(a)))) /\ WF_lvars(F(B(RunningSettled(a))))
     /\ WF_lvars(F(K(CueIdle(a)))) /\ WF_lvars(F(K(EndClaimed(a))))
     /\ WF_lvars(F(K(\E c \in claims : EndSettled(c))))

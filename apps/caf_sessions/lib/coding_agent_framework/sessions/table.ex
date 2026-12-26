@@ -17,7 +17,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   with no session file past the start's deadline, or a dead socket whose file names a live
   process, `unheld`, for `Recoveries`) and `ended` (a delegate done for good: its report went in
   and no process of it runs again). `reason` says why a row is refused, unknown or orphan, or
-  why a stop is late (`no_exit`) or not done at its deadline though its process is gone
+  why a stop is late (`no_exit`), is a person's end that a restart cut past its deadline
+  (`end_cut`, F-951), or is not done at its deadline though its process is gone
   (`socket_live`). `deadline` is the current start's or stop's deadline in wall-clock
   milliseconds, so a restart does not move it. A start in a worktree keeps its project's `repo`
   and its `branch`, with `cwd` the worktree's path, and `worktree` says what the start did with

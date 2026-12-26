@@ -213,8 +213,33 @@
 (* the trust press, is not in this spec: that the hold waits for it is    *)
 (* the code's, and its test's. Repay takes one owed call at a time in the *)
 (* code; one name here, so the order is not modeled. StartCallEnds leaves *)
-(* out a stop's call: its answer at its deadline with a busy store, and   *)
-(* its late write kept for the row, are the code's and its tests'.       *)
+(* out a stop's call, which LateWrites has (StopCallEnds).                 *)
+(*                                                                         *)
+(* A stop whose late write a restart loses (F-951, `LateWrites`): with the *)
+(* store busy past the stop's deadline, its caller is told unknown         *)
+(* (StopTold) before the row says that the stop was late (LateWritten),    *)
+(* and a restart between the two loses that write. The row keeps the       *)
+(* stop's deadline and whether a person asked for the end (`end_asked`),   *)
+(* so the settle reads them (OwedEnd): a person's end past its deadline is *)
+(* a cut end (`end_cut`), and Recoveries ends the process. The row does    *)
+(* not say whether the SIGTERM went, which only the call knew. So the      *)
+(* settle reads what the stop read before it: the session is idle, and no  *)
+(* row to it is sending. A person may type into it after that, so          *)
+(* Recoveries has both read again right before its claim (CutOwed), and a  *)
+(* settle that reads a turn puts the row back to running. Any other cut    *)
+(* stop goes back to running, and its caller asks again: a move's may have *)
+(* been cut before its SIGTERM. But a headless session's stop writes an    *)
+(* `end_session` line, which Stream marks in the store first (`written`):  *)
+(* it takes no new turn, and a second line is refused. Such a stop stays   *)
+(* stopping until its deadline and is late then, whoever asked, so its     *)
+(* deadline cues. A mark that could not be read decides nothing; the next  *)
+(* settle reads it, which is not modeled.                                  *)
+(* Without LateWrites a stop asks, sends its                               *)
+(* SIGTERM and is marked late in one step each, as before, which keeps the *)
+(* other configurations as small as they were. Not modeled: the claim's    *)
+(* writes and the one command between Recoveries' read and its signal,     *)
+(* where a person may still type; the stop's own read and signal have such *)
+(* a gap too; and how long an end owed waits for Recoveries' next cue.     *)
 (*                                                                         *)
 (* A start with its hooks off (F-893, `Bares`): a held process may run     *)
 (* without the hooks its launch configured, or with none of its servers    *)
@@ -295,6 +320,7 @@ CONSTANTS
     Yields,       \* a session file may name the session other than its launch did (F-427b)
     Bares,        \* a held process may run with its hooks off (F-893)
     MaxBusy,      \* F-790: times another connection holds the store's write lock past its bound
+    LateWrites,   \* a stop's SIGTERM, its answer and its late write are steps of their own (F-951)
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -352,17 +378,25 @@ Breaks == {
     "BareAdopted",        \* the adoption after a restart confirms a bare process
     "BareReRead",         \* an unknown row read again confirms a bare process
     "OffBeforeInit",      \* a start with no init yet is taken as one with its hooks off
-    "OffForgotten"        \* the orphan's settle drops why the start failed
+    "OffForgotten",       \* the orphan's settle drops why the start failed
+    \* F-951: a stop whose late write a restart lost
+    "LateLost",           \* the settle does not read that a person's end is past its deadline
+    "MoveEnded",          \* the settle takes any stop past its deadline for a person's end
+    "LateUnread",         \* the settle does not read whether the session is idle
+    "CutUnread",          \* Recoveries' end of a cut end does not read it again
+    "WrittenRuns"         \* the settle takes a stop whose end_session was written back to running
 }
 
 ASSUME Break \in Breaks
 ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \in Nat
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
 ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN /\ Yields \in BOOLEAN
-ASSUME MaxBusy \in Nat /\ Bares \in BOOLEAN
+ASSUME MaxBusy \in Nat /\ Bares \in BOOLEAN /\ LateWrites \in BOOLEAN
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
+NotAsked == [person |-> FALSE, sending |-> FALSE, over |-> FALSE, owed |-> FALSE, cut |-> FALSE,
+             written |-> FALSE, termed |-> FALSE]
 NoProc == [pid |-> 0, start |-> 0]
 \* Each session's worktree path, named by a session; Shared puts all on one.
 PathOf(s) == IF Shared THEN CHOOSE t \in S : TRUE ELSE s
@@ -439,7 +473,14 @@ VARIABLES
     busies,      \* the times it has so far
     \* F-893: a start with its hooks off
     bare,        \* s -> the process of s's last hold runs with its hooks off
-    off          \* table: s -> the current start failed because its hooks are off
+    off,         \* table: s -> the current start failed because its hooks are off
+    \* F-951: a stop in steps
+    asked        \* s -> of the stop under way or cut: `person`, table: a person asked for the end;
+                 \*   `sending`, table (Mailbox): a row marked before the stop may still go in;
+                 \*   `over`, table: its deadline has passed; `owed`, in memory: its late write;
+                 \*   `cut`, table: a settle found it past its deadline, its late write lost
+                 \*   (reason `end_cut`); `written`, table (Stream): its end_session was
+                 \*   written, till the process is gone; `termed`, ghost: its SIGTERM went
 
 trunk == <<remote, fetched, staleBase>>
 trees == <<wt, dirty, ready, branch, setupRuns, outside, trunk>>
@@ -455,7 +496,7 @@ storeVars == <<storeBusy, busies>>
 bareVars == <<bare, off>>
 before790 == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
                late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars,
-               sweepVars, bareVars>>
+               sweepVars, bareVars, asked>>
 vars == <<before790, storeVars>>
 
 \* F-790: a start's call that keeps an outcome its write could not store:
@@ -507,11 +548,18 @@ RC == INSTANCE Claim WITH
         Break <- IF Break = "EndAgain" THEN "TwoClaims" ELSE "none"
 EndState(s) == <<rowProc[s], clears[s]>>
 
+\* F-951: a cut end that Recoveries may end: the session reads idle and no row
+\* to it is sending, read again right before the claim.
+CutOwed(s) ==
+    /\ row[s] = "stopping" /\ asked[s].cut
+    /\ (~busy[s] /\ ~asked[s].sending) \/ Break = "CutUnread"
+
 \* A row Recoveries ends: a stop past its deadline, or an orphan, whose
 \* record names a live process (by pid alone under KillByPid). Under
 \* NoTryAfterClear a row a person cleared is not ended again.
 EndOwed(s) ==
     /\ \/ row[s] = "stopping" /\ late[s]
+       \/ CutOwed(s)
        \/ row[s] = "orphan" /\ Break # "OrphanKept"
     /\ \E q \in LiveProcs : q.pid = rowProc[s].pid /\ (q = rowProc[s] \/ Break = "KillByPid")
     /\ clears[s] = 0 \/ Break # "NoTryAfterClear"
@@ -520,7 +568,7 @@ EndOwed(s) ==
 \* (`unknown`), or a restart cut its claim (interrupted). No second end runs
 \* on that state; the row waits for a person's clear.
 WaitsForPerson(s) ==
-    /\ (row[s] = "stopping" /\ late[s]) \/ row[s] = "orphan"
+    /\ (row[s] = "stopping" /\ (late[s] \/ asked[s].cut)) \/ row[s] = "orphan"
     /\ Alive(rowProc[s])
     /\ \E c \in RC!On(s, EndState(s)) : c \in done
 
@@ -554,6 +602,7 @@ Init ==
     /\ remote = 0 /\ fetched = [s \in S |-> 0] /\ staleBase = FALSE
     /\ storeBusy = FALSE /\ busies = 0
     /\ bare = [s \in S |-> FALSE] /\ off = [s \in S |-> FALSE]
+    /\ asked = [s \in S |-> NotAsked]
 
 \* Writes row s's status; entering an ended status counts as its end. No
 \* write lands while the store is busy (F-790).
@@ -630,6 +679,7 @@ FrameworkDies ==
     /\ call' = [s \in S |-> "none"]
     /\ setupRuns' = IF Break = "SetupOutlives" THEN setupRuns ELSE [p \in Paths |-> FALSE]
     /\ cued' = [s \in S |-> FALSE]
+    /\ asked' = [s \in S |-> [asked[s] EXCEPT !.owed = FALSE]]
     /\ RC!Restart
     /\ sweepCue' = {} /\ sweeping' = {} /\ copying' = {}
     \* F-324: Acts' next start closes an open removal interrupted.
@@ -665,6 +715,7 @@ RestartAgent(s) ==
     /\ setupRuns' = IF call[s] = "setting" /\ Break # "SetupOutlives"
                       THEN [setupRuns EXCEPT ![PathOf(s)] = FALSE] ELSE setupRuns
     /\ cued' = [cued EXCEPT ![s] = row[s] \in {"running", "stopping", "orphan"}]
+    /\ asked' = [asked EXCEPT ![s].owed = FALSE]
     \* Its sweep's cue and a sweep under way go too, until the tree's next start.
     /\ sweepCue' = sweepCue \ {s} /\ sweeping' = sweeping \ {s} /\ copying' = copying \ {s}
     \* F-324: its init closes the removal it held (`healer:`), interrupted.
@@ -1063,7 +1114,7 @@ TakenByName(s) ==
 \* that process by its pid and start time; it exits when it will. A process
 \* already gone is sent nothing, and the row settles.
 StopAsked(s) ==
-    /\ up /\ call[s] = "none" /\ row[s] = "running"
+    /\ ~LateWrites /\ up /\ call[s] = "none" /\ row[s] = "running"
     /\ file[s] = rowProc[s] /\ (~busy[s] \/ Break = "StopWhileBusy") /\ ~storeBusy
     /\ Signal(s, rowProc[s], "TermByPid", FALSE)
     /\ row' = [row EXCEPT ![s] = "stopping"]
@@ -1076,36 +1127,168 @@ StopAsked(s) ==
 \* socket is dead.
 StopGone(s) == ~IF Break = "SettleByPid" THEN AliveByPid(rowProc[s]) ELSE Alive(rowProc[s])
 StopDead(s) == ~sock[s] \/ Break = "StopByLiveness"
+\* F-951: a headless session's stop whose end_session was written.
+Written(s) == asked[s].written /\ Break # "WrittenRuns"
+
 \* What a cue's settle decides of a stopping row with no stop under way.
 StopDecides(s) ==
     /\ call[s] = "none" /\ row[s] = "stopping"
-    /\ (StopGone(s) /\ StopDead(s)) \/ (~StopGone(s) /\ ~late[s])
+    /\ (StopGone(s) /\ StopDead(s)) \/ (~StopGone(s) /\ ~late[s]
+                          /\ (~asked[s].cut \/ busy[s]) /\ (Written(s) => asked[s].over))
+
+\* F-951: a person's end whose deadline passed and whose late write was lost.
+\* Marked once: a cut end is not judged again, but a turn read in it ends it.
+\* The session reads idle and no row to it is sending, so no turn is cut
+\* though the SIGTERM may never have gone.
+OwedEnd(s) ==
+    /\ LateWrites /\ asked[s].over /\ ~asked[s].cut /\ ~asked[s].written /\ Break # "LateLost"
+    /\ asked[s].person \/ Break = "MoveEnded"
+    /\ (~busy[s] /\ ~asked[s].sending) \/ Break = "LateUnread"
 
 \* Stopped when its process is gone and its socket is dead; with no stop
 \* under way (after a restart or the stop's deadline), at a cue, and running
 \* when its process is alive, unless the stop was late: that row stays
-\* stopping for Recoveries. Within the stop, its own reads until its deadline.
+\* stopping for Recoveries, and so does an owed end, marked cut now, until a
+\* settle reads a turn in it (F-951).
+\* Within the stop, its own reads until its deadline.
 StopSettled(s) ==
     /\ up /\ row[s] = "stopping"
     /\ call[s] = "stop" \/ (call[s] = "none" /\ cued[s])
-    /\ \/ StopGone(s) /\ StopDead(s) /\ SetRow(s, "stopped")
-       \/ ~StopGone(s) /\ call[s] = "none" /\ ~late[s] /\ SetRow(s, "running")
+    /\ \/ /\ \/ StopGone(s) /\ StopDead(s) /\ SetRow(s, "stopped")
+             \/ /\ ~StopGone(s) /\ call[s] = "none" /\ ~late[s] /\ ~OwedEnd(s)
+                /\ ~asked[s].cut \/ busy[s]
+                /\ ~Written(s)
+                /\ SetRow(s, "running")
+          \* The mark is Stream's, and stays with the process.
+          /\ asked' = [asked EXCEPT ![s] = [NotAsked EXCEPT
+                         !.written = asked[s].written /\ ~StopGone(s)]]
+          /\ UNCHANGED late
+       \/ /\ ~StopGone(s) /\ call[s] = "none" /\ ~late[s] /\ OwedEnd(s) /\ ~storeBusy
+          /\ asked' = [asked EXCEPT ![s].cut = TRUE] /\ UNCHANGED <<row, ends, late>>
+       \/ /\ ~StopGone(s) /\ call[s] = "none" /\ ~late[s] /\ Written(s) /\ asked[s].over
+          /\ ~storeBusy
+          /\ late' = [late EXCEPT ![s] = TRUE] /\ UNCHANGED <<row, ends, asked>>
     /\ call' = [call EXCEPT ![s] = "none"]
     /\ IF call[s] = "none" THEN Handled(s) ELSE UNCHANGED cued
     /\ IF row'[s] = "stopped" THEN RC!Passes({s}) ELSE UNCHANGED claimVars
-    /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
+    /\ UNCHANGED <<up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, wrongKills, trees, treeGhosts, sock, hardKills, records, clears>>
 
 \* The stop's deadline passed with the process alive, or gone while its
 \* socket is still live: the row stays stopping, with no call under way, and
 \* is marked late (for Recoveries) only when its process is alive.
 StopTimedOut(s) ==
-    /\ up /\ row[s] = "stopping" /\ call[s] = "stop" /\ (Alive(rowProc[s]) \/ sock[s])
+    /\ ~LateWrites /\ up /\ row[s] = "stopping" /\ call[s] = "stop"
+    /\ Alive(rowProc[s]) \/ sock[s]
     /\ late' = [late EXCEPT ![s] = Alive(rowProc[s])]
     /\ call' = [call EXCEPT ![s] = "none"]
     /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
+-----------------------------------------------------------------------------
+(* F-951: a stop in steps, and its late write (LateWrites)                 *)
+
+StopRest == <<up, restarts, rowProc, starts, resume, past, file, clock, onTime, trees, treeGhosts,
+              sock, hardKills, pidFile, names, endVars>>
+StopOutside == <<proc, foreign, wrongKills, cutTurns>>
+
+\* The stop writes its row first, with its deadline and whether a person asks
+\* for the end. A row Mailbox marked before may still be sending. A person may
+\* ask for a cut end again, which begins it anew; no other stop takes one.
+StopBegins(s) ==
+    /\ LateWrites /\ up /\ call[s] = "none"
+    /\ row[s] = "running" \/ (row[s] = "stopping" /\ asked[s].cut)
+    /\ file[s] = rowProc[s] /\ ~busy[s] /\ ~storeBusy
+    \* Stream refuses a second end_session.
+    /\ ~asked[s].written
+    /\ row' = [row EXCEPT ![s] = "stopping"] /\ call' = [call EXCEPT ![s] = "stop"]
+    /\ late' = [late EXCEPT ![s] = FALSE]
+    /\ \E person, sending \in BOOLEAN :
+         /\ asked[s].cut => person /\ (sending => asked[s].sending)
+         /\ asked' = [asked EXCEPT ![s] = [NotAsked EXCEPT !.person = person, !.sending = sending]]
+    /\ UNCHANGED <<StopRest, StopOutside, ends, busy, cued>>
+
+\* The row that was sending goes in and starts a turn, or is found undelivered.
+SendingEnds(s) ==
+    /\ asked[s].sending /\ asked' = [asked EXCEPT ![s].sending = FALSE]
+    /\ \/ Named(s) /\ busy' = [busy EXCEPT ![s] = TRUE]
+       \/ UNCHANGED busy
+    /\ UNCHANGED <<StopRest, StopOutside, row, call, late, ends, cued>>
+
+\* A person types into a cut end's session, whose process got no SIGTERM: a
+\* turn begins, and its session file cues. One that got it takes no new turn.
+PersonTypes(s) ==
+    /\ row[s] = "stopping" /\ asked[s].cut /\ ~asked[s].termed /\ call[s] = "none"
+    /\ Named(s) /\ ~busy[s] /\ busy' = [busy EXCEPT ![s] = TRUE]
+    /\ Cue(s, TRUE)
+    /\ UNCHANGED <<StopRest, StopOutside, row, call, late, asked, ends>>
+
+\* The SIGTERM, once the session reads idle and no row to it is sending. It
+\* needs no store.
+StopTerms(s) ==
+    /\ up /\ call[s] = "stop" /\ ~asked[s].termed /\ ~asked[s].over
+    /\ LateWrites /\ ~busy[s] /\ ~asked[s].sending
+    /\ Signal(s, rowProc[s], "TermByPid", FALSE)
+    /\ asked' = [asked EXCEPT ![s].termed = TRUE]
+    /\ UNCHANGED <<StopRest, row, call, late, ends, cued>>
+
+\* A headless session's end: the end_session line in place of a SIGTERM,
+\* marked in Stream's store, and it signals nothing.
+StopWrites(s) ==
+    /\ LateWrites /\ up /\ call[s] = "stop" /\ ~asked[s].termed /\ ~asked[s].over /\ ~storeBusy
+    /\ ~asked[s].person /\ ~busy[s] /\ ~asked[s].sending
+    /\ asked' = [asked EXCEPT ![s].termed = TRUE, ![s].written = TRUE]
+    /\ UNCHANGED <<StopRest, StopOutside, row, call, late, ends, busy, cued>>
+
+\* The stop's deadline, on the row: it passes whether or not Sessions runs. A
+\* settle then reads the row, by the one wake at its deadline.
+StopOver(s) ==
+    /\ LateWrites /\ row[s] = "stopping" /\ ~asked[s].over
+    /\ asked' = [asked EXCEPT ![s].over = TRUE]
+    /\ Cue(s, TRUE)
+    /\ UNCHANGED <<StopRest, StopOutside, row, call, late, ends, busy>>
+
+\* A turn runs, or the deadline came before the SIGTERM: refused, and the row
+\* runs again. A process read as gone is not refused: its exit is waited for.
+StopRefused(s) ==
+    /\ LateWrites /\ up /\ call[s] = "stop" /\ row[s] = "stopping"
+    /\ ~asked[s].termed /\ Alive(rowProc[s]) /\ (busy[s] \/ asked[s].over)
+    /\ SetRow(s, "running") /\ call' = [call EXCEPT ![s] = "none"]
+    /\ asked' = [asked EXCEPT ![s] = NotAsked]
+    /\ UNCHANGED <<StopRest, StopOutside, late, busy, cued>>
+
+\* The deadline passed after the SIGTERM, or with the process gone. With the store free the row says so
+\* before the caller is told (as StopTimedOut).
+StopLate(s) ==
+    /\ LateWrites /\ up /\ call[s] = "stop" /\ row[s] = "stopping" /\ ~storeBusy
+    /\ asked[s].over
+    /\ (asked[s].termed /\ Alive(rowProc[s])) \/ (~Alive(rowProc[s]) /\ sock[s])
+    /\ late' = [late EXCEPT ![s] = Alive(rowProc[s])]
+    /\ call' = [call EXCEPT ![s] = "none"]
+    /\ UNCHANGED <<StopRest, StopOutside, row, asked, ends, busy, cued>>
+
+\* With the store busy the caller is told unknown at the deadline, nothing is
+\* written, and the late write is owed when the SIGTERM went or the process is
+\* gone.
+StopTold(s) ==
+    /\ LateWrites /\ up /\ call[s] = "stop" /\ storeBusy /\ asked[s].over
+    /\ call' = [call EXCEPT ![s] = "none"]
+    /\ asked' = [asked EXCEPT ![s].owed = asked[s].termed \/ ~Alive(rowProc[s])]
+    /\ UNCHANGED <<StopRest, StopOutside, row, late, ends, busy, cued>>
+
+\* The owed late write, once the store is free: dropped when the row moved on.
+LateWritten(s) ==
+    /\ up /\ asked[s].owed /\ call[s] = "none" /\ row[s] = "stopping" /\ ~storeBusy
+    /\ late' = [late EXCEPT ![s] = Alive(rowProc[s])]
+    /\ asked' = [asked EXCEPT ![s].owed = FALSE, ![s].cut = FALSE]
+    /\ UNCHANGED <<StopRest, StopOutside, row, call, ends, busy, cued>>
+
+SetsAsked ==
+    \E s \in S : \/ StopSettled(s) \/ StopBegins(s) \/ SendingEnds(s) \/ StopTerms(s) \/ StopWrites(s)
+                 \/ PersonTypes(s)
+                 \/ StopOver(s) \/ StopRefused(s) \/ StopLate(s) \/ StopTold(s) \/ LateWritten(s)
+
+-----------------------------------------------------------------------------
 \* Recoveries' end of s's process, by the row's record (Holder.Process):
 \* TERM, then KILL at its own deadline; one step here. The KILL ends it, and
 \* the Registry or the sampler cues, as at an exit; or the process outlives
@@ -1372,22 +1555,25 @@ Before311 ==
          \/ Checked(s) \/ Added(s) \/ SetupStarts(s) \/ SetupEnds(s)
          \/ ViewerOpened(s)
          \/ CheckBusy(s) \/ Repay(s) \/ OwedPast(s)
-         \/ StopAsked(s) \/ StopSettled(s) \/ StopTimedOut(s)
+         \/ StopAsked(s) \/ StopTimedOut(s)
          \/ EndClaimed(s) \/ PersonClears(s)
          \/ CueIdle(s)
     \/ \E c \in acting : Kill(c)
     \/ \E c \in claims : EndSettled(c)
 
 \* A step of SetsBare, with the sweep's state as it is, and the store's.
-B(A) == A /\ UNCHANGED <<sweepVars, storeVars>>
+B(A) == A /\ UNCHANGED <<sweepVars, storeVars, asked>>
 \* Another step of before F-311: what F-893 adds stays as it is too.
-K(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars>>
+K(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars, asked>>
 \* A step with the store's state (F-790) and what F-893 adds as they are.
-Z(A) == A /\ UNCHANGED <<storeVars, bareVars>>
+Z(A) == A /\ UNCHANGED <<storeVars, bareVars, asked>>
+\* A restart, and a step of a stop, which set what F-951 adds.
+R(A) == A /\ UNCHANGED <<storeVars, bareVars>>
+T(A) == A /\ UNCHANGED <<sweepVars, storeVars, bareVars>>
 
 Next ==
-    \/ Z(FrameworkDies) \/ Z(FrameworkStarts) \/ \E s \in S : Z(RestartAgent(s))
-    \/ K(Before311) \/ B(SetsBare)
+    \/ R(FrameworkDies) \/ Z(FrameworkStarts) \/ \E s \in S : R(RestartAgent(s))
+    \/ K(Before311) \/ B(SetsBare) \/ T(SetsAsked)
     \/ Z(Sweeps)
     \/ StoreBusy \/ StoreFree
 
@@ -1399,8 +1585,11 @@ Fairness ==
          /\ WF_vars(K(SetupStarts(s))) /\ WF_vars(K(SetupEnds(s)))
          /\ WF_vars(B(Held(s))) /\ WF_vars(K(ViewerOpened(s)))
          /\ WF_vars(B(StartDecided(s))) /\ WF_vars(B(Adopt(s))) /\ WF_vars(B(ReRead(s)))
-         /\ WF_vars(K(StopSettled(s))) /\ WF_vars(B(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
+         /\ WF_vars(T(StopSettled(s))) /\ WF_vars(B(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
          /\ WF_vars(K(EndClaimed(s)))
+         \* F-951: a stop's deadline passes, its caller is told, and its late write lands.
+         /\ WF_vars(T(StopOver(s))) /\ WF_vars(T(StopRefused(s))) /\ WF_vars(T(StopLate(s)))
+         /\ WF_vars(T(StopTold(s))) /\ WF_vars(T(LateWritten(s)))
          \* F-790: an owed call is repaid once the store is free, or ended at its deadline.
          /\ WF_vars(K(Repay(s))) /\ WF_vars(K(OwedPast(s))) /\ WF_vars(K(CheckBusy(s)))
     /\ WF_vars(K(\E c \in acting : Kill(c)))
@@ -1431,6 +1620,9 @@ TypeOK ==
     /\ storeBusy \in BOOLEAN /\ busies \in 0..MaxBusy
     /\ bare \in [S -> BOOLEAN] /\ off \in [S -> BOOLEAN]
     /\ late \in [S -> BOOLEAN] /\ resume \in [S -> BOOLEAN]
+    /\ asked \in [S -> [person : BOOLEAN, sending : BOOLEAN, over : BOOLEAN, owed : BOOLEAN,
+                        cut : BOOLEAN, written : BOOLEAN, termed : BOOLEAN]]
+    /\ LateWrites \/ asked = [s \in S |-> NotAsked]
     /\ wt \in [Paths -> {"none", "tree", "other"}]
     /\ dirty \in [Paths -> BOOLEAN] /\ ready \in [Paths -> BOOLEAN]
     /\ branch \in [Paths -> BOOLEAN] /\ setupRuns \in [Paths -> BOOLEAN]
@@ -1487,6 +1679,28 @@ NoEndOnCutOffClaim == RC!NoActOnCutOffClaim
 
 \* A stop's SIGTERM never reaches a process whose turn runs (F-118).
 TermsOnlyIdle == ~cutTurns
+
+\* F-951: Recoveries ends the process of a stop only when a person asked for
+\* the end or the stop's SIGTERM went: a session nobody asked to end, as a
+\* move's stop cut before its SIGTERM, runs on.
+LateIsAsked ==
+    LateWrites => \A s \in S : row[s] = "stopping" /\ (late[s] \/ asked[s].cut)
+                                 => asked[s].person \/ asked[s].termed
+
+\* F-951: a session in a turn, or with a row to it still sending, is never
+\* taken for a cut end.
+CutWasIdle ==
+    [][\A s \in S : ~asked[s].cut /\ asked'[s].cut => ~busy[s] /\ ~asked[s].sending]_vars
+
+\* F-951: a cut end that stays idle is ended, once the store is free.
+CutEnds ==
+    \A s \in S : asked[s].cut ~> ~asked[s].cut \/ WaitsForPerson(s) \/ busy[s] \/ storeBusy
+
+\* F-951: a person's end whose SIGTERM went and whose deadline passed never
+\* goes back to running, whatever a restart lost.
+PersonsEndStays ==
+    [][\A s \in S : row[s] = "stopping" /\ row'[s] = "running" =>
+                      ~(asked[s].person /\ asked[s].termed /\ asked[s].over)]_vars
 
 \* A start whose live, held process wrote its file before the deadline is
 \* never given up as orphan or refused: the adoption waited for the deadline.
@@ -1583,6 +1797,14 @@ StartsInReadyTree ==
 \* busy for good: by its own steps, by an owed write once the store is
 \* free, or at the start's deadline.
 StartCallEnds == \A s \in S : call[s] \notin {"none", "stop"} ~> call[s] = "none"
+
+\* F-951: a session whose end_session was written comes to its end, once the
+\* store is free: it takes no turn and no second end.
+WrittenEnds ==
+    \A s \in S : asked[s].written ~> ~Live(s) \/ WaitsForPerson(s) \/ storeBusy
+
+\* F-951: every stop's call ends, its caller told, though the store stays busy.
+StopCallEnds == \A s \in S : call[s] = "stop" ~> call[s] # "stop"
 
 \* Every starting row settles.
 StartingSettles == \A s \in S : row[s] = "starting" ~> row[s] # "starting"

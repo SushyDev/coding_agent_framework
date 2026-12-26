@@ -63,7 +63,9 @@ defmodule CodingAgentFramework.Recoveries do
 
   **The second recovery is an end owed** (F-118, `model/tla/Start.tla`'s `Kill`; act `end`): the
   process of an `orphan` row of `Sessions`, or of a stop whose deadline passed with it alive,
-  which `Sessions.ends_owed/2` names with its pid and start time. Its state is keyed by the
+  which `Sessions.ends_owed/2` names with its pid and start time. It is asked again right before
+  each end (F-951): a session whose person began a turn since is no longer named, and a failed
+  read ends nothing, so neither leaves a claim. Its state is keyed by the
   name, the pid, the start time and the last clear of the agent's ends; its row is claimed
   first, then the process is ended by that record alone (`Holder.Process.end_held/5`: TERM, then
   KILL at `end_grace`, default 5 s), and the row settles `recovered` once the program reads
@@ -328,6 +330,7 @@ defmodule CodingAgentFramework.Recoveries do
               {:ok, rows} <- [
                 Acts.rows(state.acts, actor: state.actor, act: "end", target: o.socket)
               ],
+              still_owed?(state, o),
               key = end_key(state, o, rows) do
             evidence = %{name: o.name, pid: o.record.pid, start: o.record.start}
             sym = %{kind: "end_owed", target: o.socket, state: key, evidence: evidence}
@@ -340,6 +343,14 @@ defmodule CodingAgentFramework.Recoveries do
 
       _unread ->
         []
+    end
+  end
+
+  # `Start.tla`'s CutOwed, read again: the ends before this one may each take seconds.
+  defp still_owed?(state, o) do
+    case Sessions.ends_owed(state.sessions) do
+      {:ok, owed} -> o in owed
+      _unread -> false
     end
   end
 
