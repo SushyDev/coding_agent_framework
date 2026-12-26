@@ -278,6 +278,26 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     assert asked(ctx) == []
   end
 
+  # F-949: nothing but the healer's own timer asks for the second check.
+  test "a claim Acts was too busy for brings the next check, which resumes", ctx do
+    healer = healer!(ctx, {:ok, %{}}, again_after: 20)
+    assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
+    exit!(ctx, 1)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert AbsentMains.check(healer, timeout: scaled(20_000)) == {:unknown, :store_busy}
+      AbsentMains.cue(healer)
+      _ = :sys.get_state(healer, scaled(20_000))
+    end)
+
+    refute_received {:resumed, _}
+    :ok = Store.let_go(held)
+    assert_receive {:resumed, "app-epic"}, scaled(20_000)
+    _ = :sys.get_state(healer, scaled(20_000))
+    assert {:ok, [%{outcome: "recovered"}]} = Acts.rows(ctx.acts, act: "resume")
+  end
+
   test "a store that stays busy ends at a person's prompt, after three more resumes", ctx do
     healer = healer!(ctx, {:unknown, :store_busy}, again_after: 20)
     exit!(ctx, 1)

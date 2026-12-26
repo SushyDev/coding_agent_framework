@@ -149,6 +149,25 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     refute File.exists?(Path.join(ctx.dir, "trusted"))
   end
 
+  # The same when `Acts` is too busy to claim the exit answer; a person's answer then reads the
+  # busy store, with nothing pressed.
+  test "a stop whose exit answer Acts is too busy to claim ends the process by SIGTERM", ctx do
+    sessions = on_trust(ctx)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.acts_db) end, scaled(10_000))
+
+    try do
+      assert {:unknown, :store_busy} =
+               Sessions.answer_dialog(sessions, "alpha", :trust, @trust, press: @press)
+
+      assert {:ok, :stopped} = Sessions.stop(sessions, "alpha", press: @press)
+    after
+      Store.let_go(held)
+    end
+
+    assert %{status: "stopped"} = Agents.get(ctx.agents, "alpha")
+    assert ScreenStandIn.dialog_keys(ctx.dir) == []
+  end
+
   defp sessions(ctx) do
     spec =
       Supervisor.child_spec({Sessions, ctx.opts}, id: make_ref(), restart: :temporary)

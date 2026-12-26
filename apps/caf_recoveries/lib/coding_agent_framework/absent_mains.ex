@@ -183,10 +183,13 @@ defmodule CodingAgentFramework.AbsentMains do
          {:ok, list} <- Watch.remedies(s.watch, :list) do
       # F-860c: only stopped rows can be absences, read by the index.
       absent = absences(Sessions.Agents.with_status(s.agents, ["stopped"]))
-      resumed = for a <- absent, id = heal(s, list, a), is_integer(id), do: id
+      healed = Enum.map(absent, &heal(s, list, &1))
       present = %{targets: Enum.map(absent, & &1.name), states: Enum.map(absent, & &1.key)}
       Watch.pass(s.watch, {s.actor, @kind}, present)
-      {:ok, %{resumed: resumed}}
+
+      # An absence whose claim `Acts` did not answer is decided by the next check (F-949).
+      Enum.find(healed, &match?({:unknown, _}, &1)) ||
+        {:ok, %{resumed: Enum.filter(healed, &is_integer/1)}}
     end
   end
 
@@ -296,6 +299,7 @@ defmodule CodingAgentFramework.AbsentMains do
 
       id
     else
+      {:unknown, _} = unclaimed -> unclaimed
       _claimed_elsewhere -> nil
     end
   end

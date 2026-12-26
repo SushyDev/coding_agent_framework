@@ -212,6 +212,23 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert {:ok, _} = await(fn -> settled(acts, live) end, scaled(10_000))
   end
 
+  # F-949: a claim `Acts` was too busy for made nothing, as a busy row does (`StartQueue.tla`'s
+  # Send), so the caller reads the same word and may start again.
+  test "a start whose claim meets Acts' busy store answers store_busy, with no row", ctx do
+    acts_db = Path.join(ctx.dir, "acts.db")
+    acts = start_supervised!({Acts, db: acts_db, start_id: "t", host: "test", instance: "a"})
+    Process.exit(ctx.sessions, :kill)
+    sessions = own_sessions(ctx, acts: acts)
+    _ = :sys.get_state(sessions, scaled(10_000))
+
+    {:ok, held} = Store.hold(acts_db)
+    start = fn -> Sessions.start(sessions, "w6", ctx.account, launch(ctx, :at_start)) end
+    assert start.() == {:unknown, :store_busy}
+    assert row(ctx, "w6") == nil
+    :ok = Store.let_go(held)
+    assert {:ok, %{name: "w6"}} = start.()
+  end
+
   # F-795's `cued` and this unit's `owed` meet in one streak: a cue whose settle met the busy
   # store keeps its scope in `cued`, a tree's answer is kept in `owed`, and each is settled its
   # own way once the store is free, the owed one by the look and the cued one by the next cue.
