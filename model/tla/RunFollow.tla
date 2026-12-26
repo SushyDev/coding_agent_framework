@@ -74,6 +74,13 @@
 (* wrapper of a queued run is not ended: its run may have no job yet, and  *)
 (* only the wrapper asks for one.                                          *)
 (*                                                                         *)
+(* F-933: a run its stream follows is read past its deadline too            *)
+(* (`Runs.Follow`'s `peek`), and that read takes no fence. It may find the *)
+(* start sent and not landed ("pending", the job row's `starting`). That   *)
+(* is not a job read started: the row stays queued. So a start that never  *)
+(* lands ends its run refused, and its caller may ask again. A run ends    *)
+(* lost only when a job of it ran (LostRan).                               *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_RunFollow_<value>.cfg that TLC must fail.                       *)
 (***************************************************************************)
@@ -107,7 +114,8 @@ Breaks == {
     "MoveTerms",      \* F-888: a move ends a wrapper by TERM, so its trap asks the cancel
     "EndBeforeHold",  \* F-888: a move ends a wrapper before its held wait is stored
     "EndQueued",      \* F-888: a move ends the wrapper of a run not read started
-    "HoldInMemory"    \* F-888: the held wait is lost with the framework
+    "HoldInMemory",   \* F-888: the held wait is lost with the framework
+    "StartingIsSent"  \* F-933: a start not landed, read past the deadline, makes its row sent
 }
 
 ASSUME Break \in Breaks /\ Safe \subseteq Runs /\ Cancelers \subseteq Runs /\ Silent \subseteq Runs
@@ -460,6 +468,22 @@ Sweep(r) ==
     /\ UNCHANGED <<fence, reruns, told, host, answers, asked, move, pushed, miss, stream, up, now, down,
                    crashes>>
 
+\* F-933: the read of a run its stream still follows, past its deadline: its job's row only, no
+\* fence taken (`peek`). A start not landed writes nothing, so the design has no step here. Under
+\* StartingIsSent it is taken for a live job, as the code did: the row is sent, its deadline on.
+Peek(r) ==
+    /\ Break = "StartingIsSent"
+    /\ up
+    /\ stream[r]
+    /\ row[r] = "queued"
+    /\ now >= dl[r]
+    /\ fence[r] > 0
+    /\ host[r][fence[r]] = "pending"
+    /\ row' = [row EXCEPT ![r] = "sent"]
+    /\ dl' = [dl EXCEPT ![r] = Min(now + Ext, MaxTime)]
+    /\ UNCHANGED <<fence, reruns, told, host, answers, asked, phase, move, volatile, now, down,
+                   crashes>>
+
 \* F-715: the follow's cancel reaches the host: Jobs ends the job there, or takes the fence of
 \* a start not landed. Only while the run is in its kill and the host answers.
 Stop(r) ==
@@ -541,7 +565,7 @@ Next ==
     \/ \E r \in Runs :
         \/ Ask(r) \/ Reask(r) \/ Send(r) \/ Launch(r) \/ Probe(r) \/ Sweep(r) \/ Tell(r)
         \/ Cut(r) \/ GiveUp(r) \/ Cancel(r) \/ Away(r) \/ Back(r) \/ Stop(r)
-        \/ Hold(r) \/ EndClient(r) \/ Wake(r)
+        \/ Hold(r) \/ EndClient(r) \/ Wake(r) \/ Peek(r)
         \/ \E f \in Fences : Land(r, f) \/ Exit(r, f) \/ Vanish(r, f)
     \/ Crash \/ Recover \/ Tick \/ Done
 
@@ -591,6 +615,10 @@ RerunSafe == \A r \in Runs : reruns[r] > 0 => r \in Safe
 
 \* A run is lost only once no job of it lives or may still start.
 LostIsGone == \A r \in Runs : row[r] = "lost" => Proof(r)
+
+\* F-933: a run is lost only when a job of it ran and its host lost it. One whose start never
+\* landed ran nothing: it is refused, and its caller may ask again.
+LostRan == \A r \in Runs : row[r] = "lost" => \E f \in Fences : host[r][f] = "gone"
 
 \* The end a row holds is its current job's, read from the host.
 EndIsHosts == \A r \in Runs : row[r] = "ended" => host[r][fence[r]] = "ended"
