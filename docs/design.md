@@ -5959,6 +5959,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   being run twice, since a setup that was cut begins again from its first command. It must print no
   secret, since the end of its output is in the refusal of the start. A setup that leaves files that
   git does not ignore, or moves the branch, refuses the start too, and gets no mark.
+  Before the first command, a second ref on the host says that a setup runs in that worktree and at
+  which commit (`HostGit.tla`, rule 13). The mark takes its place in one step. While it stands no
+  agent starts there, a resume neither. A removal deletes uncommitted files only where it stands and
+  the branch is still at that commit. That the mark is missing proves nothing: an agent may have
+  worked there.
   The node stores each command's process group before the command runs. An end `now` stops the setup,
   and so does a restart of the node, which then begins it again. A start is refused only once nothing
   of its setup runs. When that can't be reached, the start is `unknown` and the node carries out no

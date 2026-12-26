@@ -668,6 +668,79 @@ defmodule CodingAgentFramework.HostGitTest do
     assert {:ok, :owed} = HostGit.setup(c.box, row, opts())
   end
 
+  test "rule 13: a removal clears what a setup that is not done left", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    assert :ok = HostGit.begin_setup(c.box, row, opts())
+    assert {:setting, ^path} = HostGit.tree(c.box, row, opts())
+    assert {:ok, :owed} = HostGit.setup(c.box, row, opts())
+    File.write!(Path.join(path, "a.txt"), "changed\n")
+    File.write!(Path.join(path, "new.txt"), "")
+    git(path, ["add", "new.txt"])
+    # A setup that was cut begins again among its own files.
+    assert :ok = HostGit.begin_setup(c.box, row, opts())
+    assert {:refused, {:dirty, %{count: 2}}} = HostGit.set_up(c.box, row, opts())
+
+    row = ended(c, c.box, row)
+    assert {:ok, %{ignored: %{count: 2}}} = HostGit.remove(c.box, row, opts())
+    refute File.exists?(path)
+    assert host_refs(c.box) == "refs/caf/starts/#{row.id}/gone"
+  end
+
+  test "rule 13: the end of a setup takes its word away, and an agent's files are kept", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    assert :ok = HostGit.begin_setup(c.box, row, opts())
+    assert :ok = HostGit.set_up(c.box, row, opts())
+    refute host_refs(c.box) =~ "/setting"
+    assert {:ok, ^path} = HostGit.tree(c.box, row, opts())
+    # Asked again, it writes nothing.
+    assert :ok = HostGit.begin_setup(c.box, row, opts())
+    refute host_refs(c.box) =~ "/setting"
+
+    File.write!(Path.join(path, "work.txt"), "work")
+    row = ended(c, c.box, row)
+    assert {:refused, {:dirty, %{count: 1}}} = HostGit.remove(c.box, row, opts())
+    assert File.exists?(Path.join(path, "work.txt"))
+  end
+
+  test "rule 13: with no word of a setup, files are an agent's, and no setup begins there", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    File.write!(Path.join(path, "work.txt"), "work")
+    assert {:refused, {:dirty, %{count: 1}}} = HostGit.begin_setup(c.box, row, opts())
+    assert {:refused, {:dirty, _}} = HostGit.remove(c.box, ended(c, c.box, row), opts())
+    commit(path, "work.txt", "work")
+    assert {:refused, :moved} = HostGit.begin_setup(c.box, row, opts())
+    refute host_refs(c.box) =~ "/setting"
+    assert File.exists?(Path.join(path, "work.txt"))
+  end
+
+  test "rule 13: files are kept where a setup is done, whatever else is said there", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    assert :ok = HostGit.begin_setup(c.box, row, opts())
+    assert :ok = HostGit.set_up(c.box, row, opts())
+    # No step leaves both refs.
+    ref = "refs/caf/starts/#{row.id}/setting"
+    git(checkout_dir(c.box), ["update-ref", ref, "refs/heads/" <> row.branch])
+    File.write!(Path.join(path, "work.txt"), "work")
+    row = ended(c, c.box, row)
+    assert {:refused, {:dirty, %{count: 1}}} = HostGit.remove(c.box, row, opts())
+    assert File.exists?(Path.join(path, "work.txt"))
+  end
+
+  test "rule 13: a setup that made a commit keeps its files", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    assert :ok = HostGit.begin_setup(c.box, row, opts())
+    commit(path, "b.txt", "by the setup\n")
+    File.write!(Path.join(path, "new.txt"), "")
+    row = ended(c, c.box, row)
+    assert {:refused, {:dirty, %{count: 1}}} = HostGit.remove(c.box, row, opts())
+    assert File.exists?(Path.join(path, "new.txt"))
+  end
+
   test "a tree whose folder is gone is not taken up again", c do
     row = ask(c, "box")
     path = made(c.box, row)

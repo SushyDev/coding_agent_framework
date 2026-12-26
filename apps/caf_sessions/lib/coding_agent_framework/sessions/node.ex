@@ -89,7 +89,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `head:`, a function of an agent's name and its run (`Heads`) that answers what the start's branch
     holds, as `CodingAgentFramework.HostGit.head/3` does. Both are called in the act's own process;
   - `setup:`, nil only for a node that never ran a setup, or a map: `project`, a function of a project's
-    name that answers `%{setup: commands, setup_timeout: ms, env: env}` or nil; `read` and `mark`, functions
+    name that answers `%{setup: commands, setup_timeout: ms, env: env}` or nil; `read`, `begin` and `mark`, functions
     of an agent's name and its start that answer as `HostGit.setup/3` and `HostGit.set_up/3` do; `programs`,
     the host's; `reaper`; and optionally `grace` (`Setup.run/4`) and `every`, the ms between two tries to
     end what an unknown start left (60 000 by default);
@@ -662,8 +662,8 @@ defmodule CodingAgentFramework.Sessions.Node do
     # What a cut setup left comes first: nothing is refused while it lives.
     with :ok <- swept(s, agent, act.setup),
          {:ok, account, launch} <- s.launch.(start),
-         {:ok, cwd} <- s.tree.(agent, start),
-         :ok <- set_up(s, agent, start, cwd, by - s.timeout) do
+         {said, cwd} when said in [:ok, :setting] <- s.tree.(agent, start),
+         :ok <- set_up(s, agent, start, {said, cwd}, by - s.timeout) do
       opts = [timeout: s.timeout, caller_deadline: by]
       launch = order(start) ++ [cwd: cwd] ++ launch
 
@@ -733,11 +733,12 @@ defmodule CodingAgentFramework.Sessions.Node do
   end
 
   # The setup of a tree that owes one. `by` is its last moment, on the clock of the deadline.
-  defp set_up(s, agent, start, cwd, by) do
+  defp set_up(s, agent, start, {said, cwd}, by) do
     stop? = fn -> given_up?(s, agent, Orders.number(start.order)) end
 
     with %{} = project <- project(s, start),
          {:ok, :owed} <- s.setup.read.(agent, start),
+         :ok <- marked(s.setup.begin.(agent, start)),
          opts = [
            until:
              System.monotonic_time(:millisecond) + min(project.setup_timeout, by - s.clock.()),
@@ -752,6 +753,8 @@ defmodule CodingAgentFramework.Sessions.Node do
       # It took a while, so the end is looked for again (`LooksOnce`).
       if stop?.(), do: {:refused, :given_up}, else: :ok
     else
+      # A resume, or a project that has no setup any more, where a setup began and is not done.
+      nil when said == :setting -> {:refused, {:setup, :not_done}}
       nil -> :ok
       {:ok, :done} -> :ok
       no -> no

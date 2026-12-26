@@ -627,6 +627,26 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert {row(ctx), Setups.all(ctx.db)} == {nil, []}
   end
 
+  test "HostGit rule 13: no agent starts where a setup is not done, a resume neither", ctx do
+    cwd = headless(ctx, :on_message)[:cwd]
+    setup = setup_of(ctx, "exit 0")
+    node = start_node(ctx, setup: setup, tree: fn _agent, _start -> {:setting, cwd} end)
+    order(ctx, 1, "start", %{start(Stream.uuid()) | "project" => "plain"})
+    order(ctx, 2, "start", %{start(Stream.uuid()) | "resume" => Stream.uuid()}, "d2")
+    facts = facts_until(ctx, node, &(fact(&1, 1) && fact(&1, 2)))
+
+    for n <- [1, 2] do
+      assert %{outcome: {^n, "refused"}, body: %{"reason" => reason}} = fact(facts, n)
+      assert reason =~ "not_done"
+    end
+
+    assert row(ctx) == nil
+    # Its own setup may begin again there, and then its agent starts.
+    order(ctx, 3, "start", start(Stream.uuid()), "d3")
+    facts = facts_until(ctx, node, &fact(&1, 3))
+    assert %{outcome: {3, "done"}} = fact(facts, 3)
+  end
+
   test "HostSeat rule 10: an end stops a setup, and another agent never waits for one", ctx do
     up = Path.join(ctx.dir, "up")
     node = start_node(ctx, setup: setup_of(ctx, ": > #{up}; sleep 180"))
@@ -709,6 +729,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     %{
       project: &if(&1 == "app", do: app),
       read: fn _agent, _start -> {:ok, if(File.exists?(mark), do: :done, else: :owed)} end,
+      begin: fn _agent, _start -> :ok end,
       mark: fn _agent, _start -> File.write(mark, "") end,
       programs: programs(),
       reaper: nil,
