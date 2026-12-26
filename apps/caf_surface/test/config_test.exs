@@ -1025,6 +1025,14 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(run_timeout_bound: bad) == {:refused, {:bad, :run_timeout_bound}})
   end
 
+  test "hold_bound: how long a run nobody works for keeps its copy (F-923)" do
+    assert {:ok, %Config{hold_bound: 1_800_000}} = new([])
+    assert {:ok, %Config{hold_bound: 5_000}} = new(hold_bound: 5_000)
+
+    for bad <- [0, -1, 1.5, "60000", :infinity, nil],
+        do: assert(new(hold_bound: bad) == {:refused, {:bad, :hold_bound}})
+  end
+
   test "sync_bound: a run's sync bounds, a first sync's longer, each bounded (F-711)" do
     assert {:ok, %Config{sync_bound: %{usual: 60_000, first: 240_000}}} = new([])
     bound = %{usual: 30_000, first: 120_000}

@@ -207,9 +207,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   way while none of the run's jobs was sent, and ends `ended unknown no_caller` (69) once one
   was, so another run's end is never handed on.
 
-  **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
-  copy while a job there is not yet read ended (an earlier run, or one being canceled) is
-  refused `refused copy_busy -` at once, and nothing ran: never run beside it in one `_build`.
+  **One run per copy** (F-308, F-923): the run asks `Jobs` with `numbered: true`, so on its host
+  it takes a numbered copy that no other run has, and keeps it until it ends. Two runs of one
+  worktree go side by side in two copies. A job of the same run that finds an older one of it
+  not yet read ended is refused `refused copy_busy -`: never run beside it in one `_build`.
   """
 
   import Plug.Conn
@@ -258,7 +259,14 @@ defmodule CodingAgentFramework.Runs.Remote do
       where = %{host: ask.host, project: place.project, name: place.name}
       argv = ["/bin/sh", "-c", @in_dir, "caf-run", dir, ask.command]
       lease = %{class: Runs.Plug.queue_class(ask.class), module: ask.agent, units: units}
-      run_opts = [fetch: Map.get(ask, :fetch) || [], alone: true, first: ask[:first]]
+
+      run_opts = [
+        fetch: Map.get(ask, :fetch) || [],
+        alone: true,
+        numbered: true,
+        first: ask[:first]
+      ]
+
       run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, []), history: ask[:history]]
       run_opts = run_opts ++ [beside: Map.get(ask, :beside) || [], caller: ask.holder]
       job = %{where: where, worktree: place.worktree, argv: argv, lease: lease, opts: run_opts}

@@ -346,7 +346,8 @@ defmodule CodingAgentFramework.Jobs do
   what its host's launcher runs at. A host whose programs name no `nice` runs the job so too,
   and with `:acts`, the instance's `Acts`, that start is a row, actor `jobs`, target
   `job:<id>`, act `unlowered`, outcome `not_verified`, reason `{:no_program, :nice}`. And
-  `:history_keep`, how many `run_history` rows each key and host keeps (20 by default, F-369);
+  `:history_keep`, how many `run_history` rows each key and host keeps (20 by default, F-369),
+  and how many ended holds of numbered copies each project and host keeps (F-923);
   one that is not a positive integer stops the start with `{:bad, :history_keep}`. And
   `:template_keep`, the ms a database template no clone was made from for is kept past, unless
   it is the newest of its migrations (a week by default, F-386); one that is not a positive
@@ -523,16 +524,24 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- pool_bound(config, ask, start + timeout),
          {:ok, ctx} <- before_row(config, id, where, start, ask),
          alone = Keyword.get(opts, :alone, false),
+         numbered = Keyword.get(opts, :numbered, false),
+         # A numbered copy is the run's own, so no other run's job makes it busy (F-923).
+         shared = alone and not numbered,
          caller = Keyword.get(opts, :caller),
          row = row(id, where, worktree, argv, ctx),
          row = Map.merge(row, %{history: history, run: run, caller: caller}),
          row = Map.put(row, :owner, Keyword.get(opts, :owner)),
          row = if(alone, do: Map.put(row, :changed, "owed"), else: row),
          # A pool job's copy is known only once the grant names its host: checked there.
-         :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
-         {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
+         :ok <- call(jobs, {:ask, row, self(), shared and ctx != nil}),
+         {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, shared),
          :ok <- not_local(jobs, id, ask, lease),
-         {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease) do
+         {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
+         {:ok, where, ctx} <-
+           if(numbered,
+             do: picked(jobs, config, {id, run || id, worktree, start}, where),
+             else: {:ok, where, ctx}
+           ) do
       # F-629: the row keeps why, with the end of what the stage printed.
       refused = fn {_, why} = answer ->
         put(jobs, id, refused_row(why))
@@ -997,7 +1006,8 @@ defmodule CodingAgentFramework.Jobs do
 
   @doc """
   Gives run `run` its numbered copy on a host (F-923, `CopyPick.tla`'s `Pick`): `place` is the
-  `%{host: host, project: project}`, and `order` the host's numbered copies, the best first. The
+  `%{host: host, project: project}`, with the names of the copies whose turn is not free as `busy`
+  when there are any, and `order` the host's free numbered copies, the best first. The
   read of the holds and the write of this one are one step. Answers as
   `CodingAgentFramework.Jobs.Holds.take/3`, or `{:unknown, reason}`. A run asks again for each job
   and gets the same copy.
@@ -1085,7 +1095,8 @@ defmodule CodingAgentFramework.Jobs do
   `{:conflict, paths}` or `{:unknown, reason}`), `{:refused, {:no_end, id}}` for a row with no
   such end, `{:refused, {:no_record, id}}` for one whose sync kept no record, `{:refused,
   {:no_job, id}}`, or `{:unknown, reason}`. One of a numbered copy its run holds no more is
-  `{:refused, {:hold_ended, state}}` (`hold/4`): another run may have synced there since.
+  `{:refused, {:hold_ended, state}}` (`hold/4`): another run may have synced there since. Once
+  the sweep of `:history_keep` took that hold, it is `{:refused, :no_hold}`.
 
       Jobs.fetch(jobs, "run-toolu_7", sync_timeout: 60_000)
       #=> {:ok, :done}
@@ -1174,6 +1185,8 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   defp lease_fields(_config, id, where, opts) do
+    numbered = Keyword.get(opts, :numbered, false)
+
     case Keyword.get(opts, :lease) do
       # A pool request (F-387) names no host: the grant does (Pool.tla).
       %{where: :pool, needs: needs, key: key, class: class, module: module, units: units} = lease
@@ -1192,8 +1205,9 @@ defmodule CodingAgentFramework.Jobs do
            # F-399: no grant where an older job of the run still holds the copy.
            run: Keyword.get(opts, :run),
            # F-400: nor, alone, where another job holds this one's copy, alone or not (F-402).
-           copy: copy_key(where),
-           alone: Keyword.get(opts, :alone, false) == true,
+           # A run that picks a numbered copy waits for none (F-923).
+           copy: if(numbered, do: nil, else: copy_key(where)),
+           alone: Keyword.get(opts, :alone, false) == true and not numbered,
            # F-619: the holder a grant on the workstation is written with, its caller's own.
            local: Keyword.get(opts, :local),
            # F-653: its run's place key: a wait that ends keeps its place under it, which the
@@ -1320,16 +1334,45 @@ defmodule CodingAgentFramework.Jobs do
         {:ok, where, ctx}
 
       other ->
-        why =
-          case other do
-            {:refused, {:host_away, _}} -> :host_away
-            {:refused, why} -> why
-            {:unknown, why} -> {:unknown, why}
-          end
-
+        {:refused, {:placement, why}} = answer = unplaced(jobs, id, other)
         if why == :host_away, do: mark_away(config.scheduler, lease)
-        put(jobs, id, %{state: "refused", reason: reason_text(why), retry_at: nil})
-        {:refused, {:placement, why}}
+        answer
+    end
+  end
+
+  # Nothing was sent, so what is not known here is a refusal: a pool run may ask again.
+  defp unplaced(jobs, id, other) do
+    why =
+      case other do
+        {:refused, {:host_away, _}} -> :host_away
+        {:refused, why} -> why
+        {:unknown, why} -> {:unknown, why}
+      end
+
+    put(jobs, id, refused_row(why))
+    {:refused, {:placement, why}}
+  end
+
+  # CopyPick.tla's `Pick`: the run's host is known, so its numbered copy there is picked and held,
+  # and written on the job's row before anything is sent (F-923). Every later read of the job
+  # finds its copy there.
+  defp picked(jobs, config, {id, run, worktree, start}, %{host: host, project: project} = where) do
+    with {:ok, %{order: order, busy: busy}} <-
+           Copies.nearest(config.copies, host, project, worktree, timeout: @call),
+         place = %{host: host, project: project, busy: busy},
+         {:ok, copy} <- hold(jobs, run, place, order),
+         where = Map.put(where, :copy, copy),
+         :ok <- put(jobs, id, %{copy: copy}),
+         {:ok, ctx} <- context_of(config, id, where, start, :place) do
+      {:ok, where, ctx}
+    else
+      # Never free again for this run, so it is no placement to ask for again.
+      {:refused, {:hold_ended, _state} = why} ->
+        put(jobs, id, refused_row(why))
+        {:refused, why}
+
+      other ->
+        unplaced(jobs, id, other)
     end
   end
 
@@ -2523,6 +2566,7 @@ defmodule CodingAgentFramework.Jobs do
       fields = %{key: key, host: row.host, job: row.id, duration: max(at - began, 0)}
       fields = Map.merge(fields, %{ended: row.state, code: row.code, at: at})
       History.record(s.db, fields, s.config.history_keep)
+      Holds.sweep(s.db, row, s.config.history_keep)
     end
   end
 

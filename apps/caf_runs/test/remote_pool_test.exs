@@ -663,10 +663,30 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     File.write!(Path.join(c.dir, "go"), "")
   end
 
+  # F-923: the runs' asks name no copy, so the grant looks at the host's room alone.
+  test "two pool runs of one worktree and commit run on one host at once, in two copies", c do
+    no_beat(c, "b")
+    beat(c, "a", free_cores: 8)
+
+    runs =
+      for id <- ~w(toolu_w1 toolu_w2),
+          do: Task.async(fn -> wrapped(c, id, waits_on_a(c, "suite")) end)
+
+    for id <- ~w(run-toolu_w1-1 run-toolu_w2-1),
+        do: assert({:ok, _} = await_row(c, id, &(&1.state == "running")))
+
+    assert ["+copy-1", "+copy-2"] =
+             for(id <- ~w(run-toolu_w1-1 run-toolu_w2-1), do: row(c, id).copy) |> Enum.sort()
+
+    File.write!(Path.join(c.dir, "go"), "")
+    for run <- runs, do: assert({:ok, %{status: 0}} = Task.await(run, 60_000))
+  end
+
   # F-653, `Schedule.tla`'s shape "Pool" and `PooledKeepsPlace`: a pool run under a place key
   # whose wait ends keeps its place, as a local run does, and one with no key says it kept none.
   # No member beats, so each request waits for its lease; the clock moves between the asks, so
   # the later run first asked after the kept one.
+  @tag pool_units: %{"slot" => 1}
   test "PooledKeepsPlace: a pool run's ended wait keeps its place, and its ask again goes first",
        c do
     no_beat(c, "a")
@@ -708,7 +728,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     assert {:ok, _} = queued(c, ["job:run-toolu_k2-1", "job:run-toolu_k3-1"])
 
-    # One member beats again. The copy is one job's at a time, so the first grant tells the
+    # One member beats again. The one slot is one run's at a time, so the first grant tells the
     # order: the run asked again under the key, ordered by the first ask's time.
     beat(c, "a", free_cores: 8)
     assert {:ok, _} = await_row(c, "run-toolu_k3-1", &(&1.state == "running"))
@@ -818,9 +838,9 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   # F-647: the host side ends 255, as when ssh loses its connection, after a line of output and
   # with no verdict. The end line and the note carry the number, and the tail carries the line.
-  # The cut keeps the copy's turn for the step's window, so a rerun waits for it within its own
-  # wait (F-746), and once that runs out is refused `turn_held` with the run that holds it and
-  # the time it is free by.
+  # The cut keeps the copy's turn for the step's window. A run that has that copy waits for it
+  # within its own wait (F-746), and once that runs out is refused `turn_held` with the run that
+  # holds it and the time it is free by. A run that has no copy yet takes another one (F-923).
   test "StatedEnd: a setup side that ends 255 says its status and tail; a rerun names its until",
        c do
     File.write!(Path.join(c.wt, "fail-cut"), "")
@@ -829,6 +849,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     File.rm!(Path.join(c.wt, "fail-cut"))
     job = "run-toolu_f_ssh2-1"
+    assert {:ok, "+copy-1"} = has_copy(c, "run-toolu_f_ssh2", "+copy-1")
     asked = System.os_time(:millisecond)
 
     assert {:ok, %{status: 75, output: out}} =
@@ -845,6 +866,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     {:ok, at, 0} = DateTime.from_iso8601(until)
     assert DateTime.to_unix(at, :millisecond) > asked + 20_000
     refute out =~ "started on"
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f_ssh3", ": suite")
+    refute out =~ "turn_held"
+    assert %{state: "exited", copy: "+copy-2"} = row(c, "run-toolu_f_ssh3-1")
   end
 
   # F-651, `CopySetup.tla`'s `LoseStatus`: the side's outer shell is killed on the host, and the
@@ -866,11 +891,24 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     refute out =~ "turn_held"
   end
 
-  # F-746: a turn another run holds is waited on within the run's wait, on `Copies`' answer
-  # when it frees, and the run asks the pool again and runs.
+  # Run `run` picked `copy` on host b before its first job, once the run before it gave it back.
+  defp has_copy(c, run, copy) do
+    given = fn -> if Enum.all?(holds(c), &(&1.state in ~w(done ended))), do: {:ok, :given} end
+    assert {:ok, :given} = TestHost.await(given, scaled(20_000))
+    Jobs.hold(c.jobs, run, %{host: "b", project: "p"}, [copy])
+  end
+
+  defp holds(c) do
+    db = :sys.get_state(c.jobs).db
+    for r <- Jobs.rows(c.jobs), h = Jobs.Holds.get(db, r.run, r.host), do: h
+  end
+
+  # F-746: the turn of a run's own copy that another holds is waited on within the run's wait, on
+  # `Copies`' answer when it frees, and the run asks the pool again and runs.
   test "a pool run whose copy's turn is held waits for its release, then runs", c do
     no_beat(c, "a")
-    where = %{host: "b", project: "p", copy: "fix-1", kind: "jobs", name: "hold", run: "hold"}
+    assert {:ok, "+copy-1"} = has_copy(c, "run-toolu_f_turn", "+copy-1")
+    where = %{host: "b", project: "p", copy: "+copy-1", kind: "jobs", name: "hold", run: "hold"}
     {:ok, ctx} = Copies.Held.context(%{hosts: c.on, copies: c.copies}, where, 5_000)
     assert {:ok, :taken} = Copies.take(c.copies, ctx.copy, "hold")
     t = Task.async(fn -> wrapped(c, "toolu_f_turn", ": suite") end)
@@ -886,7 +924,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do
     # The own tree's folder is a file on b, so the reset there cannot make it.
-    group = Path.join([c.dir, "b", "copies", "p", "fix-1"])
+    group = Path.join([c.dir, "b", "copies", "p", "+copy-1"])
     File.mkdir_p!(group)
     File.write!(Path.join(group, "app_alpha"), "")
     stated(c, "toolu_f_sync", "sync", "sync:git_reset", "app_alpha")

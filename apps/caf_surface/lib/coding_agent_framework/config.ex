@@ -691,6 +691,16 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, user: "me", sync_bound: %{usual: 60_000, first: :infinity})
         {:refused, {:bad, :sync_bound}}
 
+  - `hold_bound`: ms a run's numbered copy on another host stays its own once nobody works for the
+    run and no job of it is open (F-923, `Jobs.hold/4`), 30 minutes by default. For that long the
+    files of a run whose caller died can still be fetched. A positive integer; `:infinity` is
+    refused.
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me", hold_bound: :infinity)
+        {:refused, {:bad, :hold_bound}}
+
   - `run_timeout_bound`: ms, the longest run timeout a heavy run on another host or the pool
     may name with `caf-run --timeout` (F-734, `Runs.Plug`'s `max_timeout:`); a longer one is
     refused `bad_timeout` and nothing runs. `Runs.max_timeout/0`, a day, by default; a
@@ -764,6 +774,7 @@ defmodule CodingAgentFramework.Config do
     :claude_settings,
     :claude_settings_by_kind,
     :sync_bound,
+    :hold_bound,
     :run_timeout_bound,
     :previous_secret,
     :handover,
@@ -877,6 +888,7 @@ defmodule CodingAgentFramework.Config do
     restart_wait: 5_000,
     sync_bound: %{usual: Runs.sync_timeout(), first: Runs.first_sync_timeout()},
     run_timeout_bound: Runs.max_timeout(),
+    hold_bound: 30 * 60_000,
     undeclared_cues: :route
   ]
 
@@ -1033,6 +1045,9 @@ defmodule CodingAgentFramework.Config do
 
       not match?(n when is_integer(n) and n > 0, Map.get(fields, :run_timeout_bound, 1)) ->
         {:refused, {:bad, :run_timeout_bound}}
+
+      not match?(n when is_integer(n) and n > 0, Map.get(fields, :hold_bound, 1)) ->
+        {:refused, {:bad, :hold_bound}}
 
       not sync_bound?(Map.get(fields, :sync_bound, %{usual: 1, first: 1})) ->
         {:refused, {:bad, :sync_bound}}

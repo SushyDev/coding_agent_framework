@@ -1078,7 +1078,8 @@ defmodule CodingAgentFramework.Runs.Follow do
     row = owe(s, %{row | state: state, line: line})
     s = put(s, row)
     # Its fetch is done or never comes: its copies are free once its jobs are (F-923).
-    if s.jobs, do: Jobs.release(s.jobs, row.id)
+    # A rerun is a run of its own there, by its job's id.
+    if s.jobs, do: for(run <- Enum.uniq([row.id, row.job]), run, do: Jobs.release(s.jobs, run))
     s = if tell(s, row, Map.fetch!(@what, state), line) == :ok, do: told(s, row), else: s
     waiters = Map.get(s.waiters, row.id, [])
 
