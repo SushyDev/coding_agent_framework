@@ -396,13 +396,15 @@ defmodule CodingAgentFramework.NodeTest do
     assert order(start(instance_config(ctx.dir, Path.join(ctx.dir, "ws")))) == @before_split
   end
 
-  defp lending(lend, node \\ true) do
+  @node %{home: "/var/lib/caf/node"}
+
+  defp lending(lend, node \\ @node) do
     host = Host.ssh("mac", "/nonexistent/ssh", "caf@mac", program!(:kill))
     %{"mac" => %{host: host, dir: "/var/lib/caf/fw", pool: true, node: node, lend: lend}}
   end
 
   test "an instance that lends a login has one part more, and is refused a loan of none", ctx do
-    lend = %{home: "/var/lib/caf/node", accounts: ["work"]}
+    lend = ["work"]
     pool = %{revision: "abc"}
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), hosts: lending(lend), pool: pool)
     # A node's host is a pool host, which has a beat.
@@ -410,16 +412,52 @@ defmodule CodingAgentFramework.NodeTest do
 
     fields = Map.from_struct(c)
 
-    for bad <- [
-          lending(%{lend | accounts: ["other"]}),
-          lending(%{lend | accounts: []}),
-          lending(%{lend | home: "node"}),
-          lending(lend, false)
-        ] do
+    no_node = update_in(lending(lend)["mac"], &Map.delete(&1, :node))
+    # A loan that names a home of its own is of an older build.
+    old = lending(%{home: "/var/lib/caf/node", accounts: lend})
+
+    for bad <- [lending(["other"]), lending([]), old, no_node] do
       assert Config.new(%{fields | hosts: bad}) == {:refused, {:bad, :hosts, {"mac", :lend}}}
     end
 
     assert Config.new(%{fields | lent: ["work"]}) == {:refused, {:bad, :lent}}
+  end
+
+  test "a host's entry names its node's home, in one form", ctx do
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), pool: %{revision: "abc"})
+    with_hosts = &Config.new(%{Map.from_struct(c) | hosts: &1})
+    longest = "/" <> String.duplicate("n", 68)
+    assert {:ok, _} = with_hosts.(lending(["work"], %{home: longest}))
+
+    for bad <- [true, false, nil, %{}, %{home: "node"}, Map.put(@node, :port, 1)] do
+      assert {bad, with_hosts.(lending(["work"], bad))} ==
+               {bad, {:refused, {:bad, :hosts, {"mac", :node}}}}
+    end
+
+    assert with_hosts.(lending(["work"], %{home: longest <> "n"})) ==
+             {:refused, {:bad, :hosts, {"mac", {:node, {:longer_than, 69}}}}}
+
+    # A host that is not the module's has no node.
+    other = put_in(lending(["work"])["mac"].host, Host.ssh("mac", "/ssh", "me@mac", "/kill"))
+    assert with_hosts.(other) == {:refused, {:bad, :hosts, {"mac", :node}}}
+  end
+
+  test "a node opens its socket last, for its own user, and takes it away", ctx do
+    c = node_config(ctx.dir, "mac")
+    path = Link.Listener.path(c.home)
+    assert List.last(order(start(c))) == :listener
+
+    {:ok, socket} = :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :line])
+    {:ok, line} = :gen_tcp.recv(socket, 0, scaled(5_000))
+    assert {:ok, {:hello, %{"commit" => "c1"}}} = Link.Wire.decode(line)
+    assert {:ok, %{mode: mode}} = File.stat(Path.dirname(path))
+    assert Bitwise.band(mode, 0o777) == 0o700
+
+    stop(c)
+    refute File.exists?(path)
+    File.chmod!(Path.dirname(path), 0o755)
+    assert {:error, reason} = start_supervised({CodingAgentFramework, c})
+    assert inspect(reason) =~ ~s({:folder_open, "#{Path.dirname(path)}", "755"})
   end
 
   test "a node whose login is lent waits for it, and tells so with no prompt", ctx do

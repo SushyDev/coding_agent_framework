@@ -326,7 +326,7 @@ defmodule CodingAgentFramework do
          # Mailbox's own, read in its process: a finished delegate's seat (F-301).
          {:ok, seats} <- Delegates.Work.open(db, db, c.workstation),
          {:ok, logins} <- Logins.Table.open(db),
-         :ok <- Logins.Hosts.keep(logins, for({host, %{node: true}} <- c.hosts, do: host)),
+         :ok <- Logins.Hosts.keep(logins, for({host, %{node: _}} <- c.hosts, do: host)),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -2335,7 +2335,10 @@ defmodule CodingAgentFramework do
           transcripts: pid.(:transcripts),
           write: &Link.Node.write(pid.(:link), &1),
           settled: fn -> Intake.once_settled(pid.(:intake)) end}
-       end}
+       end},
+      # Last, so the instance is let in once every part it may reach has started.
+      {:listener,
+       fn pid -> {Link.Listener, path: Link.Listener.path(c.home), node: pid.(:link)} end}
     ]
   end
 
@@ -3219,8 +3222,9 @@ defmodule CodingAgentFramework do
 
   # F-891: the logins lent to the hosts with a node, and no part when none is.
   defp lender(c, w) do
-    homes = for {host, %{lend: lend}} <- c.hosts, into: %{}, do: {host, lend}
-    loans = for {host, lend} <- homes, a <- lend.accounts, do: %{host: host, account: a}
+    lent = for {host, %{lend: names, node: node}} <- c.hosts, do: {host, node.home, names}
+    homes = for {host, home, names} <- lent, into: %{}, do: {host, %{home: home, accounts: names}}
+    loans = for {host, _, names} <- lent, a <- names, do: %{host: host, account: a}
 
     lender = fn pid ->
       {

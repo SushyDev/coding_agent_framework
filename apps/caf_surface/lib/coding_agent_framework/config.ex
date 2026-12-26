@@ -66,12 +66,13 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, hosts: %{"mac" => %{dir: "/caf"}})
         {:refused, {:bad, :hosts, {:not_a_host, "mac"}}}
 
-    An entry with `node: true`, a pool host's, is a host whose agents a node of its own is to run
-    (F-891). On any other host it is `{:bad, :hosts, {name, :node}}`. `lend: %{home: dir,
-    accounts: names}` on such an entry sends the node whose `home` is `dir` there a copy of each
-    named account's login, without the token that renews it (`Logins.Lender`). A `lend` out of
-    shape, on another host, or with an account not in `accounts` is `{:bad, :hosts, {name,
-    :lend}}`.
+    An entry with `node: %{home: dir}`, a pool host's, is a host whose agents a node of its own is
+    to run (F-891). `dir` is that node's `home`, an absolute path there: its socket for the link is
+    in it (`Link.Listener.path/1`). On any other host, or in another form, it is `{:bad, :hosts,
+    {name, :node}}`. A home longer than the node itself would take is `{:bad, :hosts, {name, {:node,
+    {:longer_than, 69}}}}`. `lend: names` on such an entry sends the node a copy of each named
+    account's login, without the token that renews it (`Logins.Lender`). A `lend` out of shape, on
+    another host, or with an account not in `accounts` is `{:bad, :hosts, {name, :lend}}`.
 
     An entry with `pool: true` is a pool host (F-368): one `Hosts.Beat` reads its room, its
     pressure and its flake revision on the `pool`'s interval, into its row of `host_beats`.
@@ -882,7 +883,7 @@ defmodule CodingAgentFramework.Config do
   # joins as the units that give a node its agents build it.
   @node_parts [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http] ++
                 [:intake_drain, :registry, :transcripts, :sessions, :link, :orders] ++
-                [:login_facts, :login_events, :once_ends]
+                [:login_facts, :login_events, :once_ends, :listener]
 
   # macOS cuts a unix socket path at 103 bytes (`Holder`). The tmux server's socket,
   # `<home>/tmux.sock`, is the one whose name is fixed, and tmux would fail on it only at its
@@ -1785,7 +1786,7 @@ defmodule CodingAgentFramework.Config do
       iex> CodingAgentFramework.Config.node_parts()
       [:reaper, :names, :cues, :acts, :stream, :logins, :intake, :intake_http, :intake_drain,
        :registry, :transcripts, :sessions, :link, :orders, :login_facts, :login_events,
-       :once_ends]
+       :once_ends, :listener]
   """
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts
@@ -1828,7 +1829,16 @@ defmodule CodingAgentFramework.Config do
 
   defp bad_node(name, decl) do
     module? = Map.get(decl, :pool) == true and Host.caf?(decl.host)
-    if decl.node != false and not (decl.node == true and module?), do: {name, :node}
+
+    case decl.node do
+      %{home: "/" <> _ = home} = node when map_size(node) == 1 and module? ->
+        # The node's own config refuses a longer one. Its sockets fit under it, the link's too.
+        most = max_home(true)
+        if byte_size(home) > most, do: {name, {:node, {:longer_than, most}}}
+
+      _ ->
+        {name, :node}
+    end
   end
 
   # F-891: only a node reads whose login is lent to it.
@@ -1837,12 +1847,12 @@ defmodule CodingAgentFramework.Config do
 
   defp names?(some, all), do: is_list(some) and is_list(all) and some -- all == []
 
-  # F-891: a login is lent to a host with a node, whose home says where the copy goes.
+  # F-891: a login is lent to a host with a node, whose home is where the copy goes.
   defp bad_lend(fields) do
     accounts = Map.get(fields, :accounts, [])
 
     Enum.find_value(Map.get(fields, :hosts, %{}), fn
-      {name, %{lend: %{home: "/" <> _, accounts: [_ | _] = lent}, node: true}} ->
+      {name, %{lend: [_ | _] = lent, node: _}} ->
         if not names?(lent, accounts), do: name
 
       {name, decl} ->

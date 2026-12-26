@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.Hosts do
     * a published locale that is not its entry's: `{:refused, {:other_locale, host, locale,
       published}}`.
 
-  **A host for a node** (F-891): a pool host reached as `caf` whose entry says `node: true`. A
+  **A host for a node** (F-891): a pool host reached as `caf` whose entry names a `node`. A
   node needs a git of 2.43 or later and the netcat of the module's profile (LibreSSL's), so such
   a host also answers:
 
@@ -185,7 +185,7 @@ defmodule CodingAgentFramework.Hosts do
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
   `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`),
-  `node: true` for a pool host a node is to run on (F-891; see the module doc),
+  `node: %{home: dir}` for a pool host a node is to run on (F-891; see the module doc),
   `awake: true` for a host kept awake while work runs there (F-663; a boolean, `false` when
   left out, and any other value stops the start with `{:refused, {:awake, name}}`), and
   `copies_max` and `copies_floor`, the bounds eviction keeps its copies within (`copies/1`);
@@ -467,7 +467,7 @@ defmodule CodingAgentFramework.Hosts do
   # F-375: a caf pool host's programs and locale, from the files its module publishes, in one
   # ssh. The module's own check refuses an old rsync, so its version is not asked.
   defp read_facts(hosts, name, %{decl: decl, facts: facts} = got, timeout) do
-    node? = Map.get(decl, :node) == true
+    node? = is_map_key(decl, :node)
     files = ["programs", Path.join(facts, "programs"), "locale", Path.join(facts, "locale")]
     files = if node?, do: files ++ [Host.caf_path()], else: files
 
