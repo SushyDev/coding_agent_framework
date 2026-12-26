@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{AbsentMains, Acts, Mains, Sessions, Watch}
+  alias CodingAgentFramework.{AbsentMains, Acts, Mains, Sessions, Store, Watch}
 
   doctest AbsentMains
 
@@ -53,29 +53,31 @@ defmodule CodingAgentFramework.AbsentMainsTest do
   # A healer whose resume answers `answer` and, when it is ok, leaves the row running; or, for
   # `{:waiting, starts, row}`, writes a start's row waiting at a limit, as `Mains` does, and
   # answers so.
-  defp healer!(ctx, answer) do
+  # A function is asked for each answer. `more` are options of the healer.
+  defp healer!(ctx, answer, more \\ []) do
     me = self()
+    next = if is_function(answer, 0), do: answer, else: fn -> answer end
 
     resume = fn name ->
-      case answer do
+      case next.() do
         {:waiting, starts, row} ->
           %{id: id} = Mains.Starts.waiting(starts, row)
           send(me, {:resumed, name, id})
           {:ok, %{id: id, name: name, account: nil, session_id: nil, waiting: row.until}}
 
-        {:ok, _} ->
+        {:ok, _} = ok ->
           send(me, {:resumed, name})
           Sessions.Table.update(ctx.table, ctx.id, status: "running")
-          answer
+          ok
 
-        _ ->
+        other ->
           send(me, {:resumed, name})
-          answer
+          other
       end
     end
 
     opts = [agents: ctx.agents, acts: ctx.acts, watch: ctx.watch, resume: resume, host: "test"]
-    opts = [mains_db: ctx.db, clock: ctx.clock] ++ opts
+    opts = more ++ [mains_db: ctx.db, clock: ctx.clock] ++ opts
     {:ok, healer} = AbsentMains.start_link(opts)
     # Its first check, at start, found nothing: no main has gone yet.
     assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
@@ -241,6 +243,53 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
     assert_received {:resumed, "app-epic"}
     refute_received {:resumed, _}
+  end
+
+  # Remedies.tla's ActBusy and FreeBusy (F-945). The bound is the test's own `{:free, id}`.
+  test "a resume a busy store refused keeps its claim for a bound, then is made again", ctx do
+    {:ok, answers} = Agent.start_link(fn -> [{:unknown, :store_busy}, {:ok, %{}}] end)
+    next = fn -> Agent.get_and_update(answers, &{hd(&1), tl(&1)}) end
+    healer = healer!(ctx, next, again_after: 600_000)
+    exit!(ctx, 1)
+    assert {:ok, %{resumed: [id]}} = AbsentMains.check(healer)
+    assert_received {:resumed, "app-epic"}
+
+    # No beat brings a second resume, and `Acts` at a held store frees nothing.
+    assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(healer, {:free, id})
+      _ = :sys.get_state(healer, scaled(20_000))
+    end)
+
+    :ok = Store.let_go(held)
+    assert {:ok, %{status: "claimed"}} = Acts.get(ctx.acts, id)
+    refute_received {:resumed, _}
+
+    # Freed, the absence is resumed: the first row is no resume within the bound.
+    send(healer, {:free, id})
+    assert_receive {:resumed, "app-epic"}, scaled(20_000)
+    _ = :sys.get_state(healer, scaled(20_000))
+    assert {:ok, %{outcome: "failed", reason: "store_busy", state: nil}} = Acts.get(ctx.acts, id)
+
+    assert {:ok, [_, _] = rows} = Acts.rows(ctx.acts, target: "app-epic", act: "resume")
+    assert Enum.any?(rows, &(&1.outcome == "recovered" and &1.state == "absent_main:app-epic:1"))
+    assert asked(ctx) == []
+  end
+
+  test "a store that stays busy ends at a person's prompt, after three more resumes", ctx do
+    healer = healer!(ctx, {:unknown, :store_busy}, again_after: 20)
+    exit!(ctx, 1)
+    assert {:ok, %{resumed: [_]}} = AbsentMains.check(healer)
+    for _ <- 1..4, do: assert_receive({:resumed, "app-epic"}, scaled(20_000))
+    _ = :sys.get_state(healer, scaled(20_000))
+    assert [%{reason: ~s(["unknown","store_busy"])}] = asked(ctx)
+
+    assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
+    refute_received {:resumed, _}
+    assert {:ok, rows} = Acts.rows(ctx.acts, target: "app-epic", act: "resume")
+    assert Enum.frequencies_by(rows, & &1.outcome) == %{"failed" => 3, "unknown" => 1}
   end
 
   test "a kind off the list is asked; the operator's approve puts the resume back", ctx do

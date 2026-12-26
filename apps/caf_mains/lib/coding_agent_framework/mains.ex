@@ -1001,7 +1001,7 @@ defmodule CodingAgentFramework.Mains do
   defp wait_answer(s, row, "leave", who) do
     write(s, row, status: "refused", reason: "left", waited: who)
     drop_brief(s, row)
-    tell_starts(s)
+    tell_later()
     {:ok, :left}
   end
 
@@ -1028,10 +1028,8 @@ defmodule CodingAgentFramework.Mains do
       write(s, row, fields ++ [deadline: deadline(s), waited: nil])
       start = Map.merge(start, %{account: account, copy: copy})
 
-      case leased(s, Starts.get(s.starts, row.id), start, nil) do
-        {:noreply, s} -> s
-        {:reply, _reply, s} -> s
-      end
+      {:noreply, s} = leased(s, Starts.get(s.starts, row.id), start, nil)
+      s
     else
       {:refused, {:allowance, until}} ->
         write(s, row, until: until, deadline: until + s.margin, waited: nil)
@@ -1141,9 +1139,29 @@ defmodule CodingAgentFramework.Mains do
         {:noreply, put_in(s.waiting[request], %{id: row.id, from: from, start: start})}
 
       not_granted ->
-        {:reply, refuse(s, row, {:lease, lease_refusal(not_granted)}), s}
+        {:noreply, refusing(s, row.id, {:lease, lease_refusal(not_granted)}, from)}
     end
   end
+
+  # MainAnswers.tla's Refusal (F-945): a refusal of Mains' own is an answer to itself, as a call's
+  # task gives one. Its write is then never behind an act outside, and a busy store keeps it.
+  defp refusing(s, id, why, from) do
+    ref = make_ref()
+    send(self(), {ref, {:refused, why}})
+    put_in(s.calls[ref], %{id: id, from: from})
+  end
+
+  # MainAnswers.tla's Busy (F-945): the write of an answer met a busy store and did nothing. The
+  # start keeps its entry in `waiting` or `calls`, and the answer goes behind those that came
+  # meanwhile. Each try waits the store's own bound, so this is no busy loop. The Scheduler's end
+  # read first takes the wait, and the grant put back is then dropped.
+  defp put_back(s, message) do
+    send(self(), message)
+    s
+  end
+
+  # The settle tells what is owed: one that meets a busy store is tried again by its timer.
+  defp tell_later, do: GenServer.cast(self(), :settle)
 
   @impl true
   def handle_info(:read, s) do
@@ -1161,27 +1179,25 @@ defmodule CodingAgentFramework.Mains do
   def handle_info(:deadline, s), do: {:noreply, settle(s)}
 
   # The one more answer to a queued lease: the start goes on, or is refused.
-  def handle_info({:lease, request, answer}, s) do
-    case Map.pop(s.waiting, request) do
-      {%{id: id, from: from, start: start}, waiting} ->
-        s = %{s | waiting: waiting}
+  def handle_info({:lease, request, answer} = message, s) do
+    case {Map.pop(s.waiting, request), answer} do
+      {{nil, _}, _} ->
+        {:noreply, s}
 
-        case answer do
-          {:ok, _lease} ->
-            # The call of Sessions starts now: its agent row is told from an earlier one by it.
-            Starts.update(s.starts, id, called_at: s.clock.(), deadline: deadline(s))
+      {{%{id: id, from: from}, waiting}, {:refused, why}} ->
+        {:noreply, refusing(%{s | waiting: waiting}, id, {:lease, why}, from)}
 
-            case begin(s, Starts.get(s.starts, id), start, from) do
-              {:noreply, s} -> {:noreply, s}
-              {:reply, reply, s} -> {:noreply, reply_to(from, reply, s)}
-            end
-
-          {:refused, why} ->
-            {:noreply, reply_to(from, refuse(s, Starts.get(s.starts, id), {:lease, why}), s)}
+      {{%{id: id, from: from, start: start}, waiting}, {:ok, _lease}} ->
+        # The call of Sessions starts now: its agent row is told from an earlier one by it.
+        called = fn ->
+          Starts.update(s.starts, id, called_at: s.clock.(), deadline: deadline(s))
+          Starts.get(s.starts, id)
         end
 
-      {nil, _} ->
-        {:noreply, s}
+        case Skip.write(__MODULE__, s, called) do
+          {:ok, row} -> begin(%{s | waiting: waiting}, row, start, from)
+          {:busy, s} -> {:noreply, put_back(s, message)}
+        end
     end
   end
 
@@ -1195,15 +1211,22 @@ defmodule CodingAgentFramework.Mains do
     {:noreply, s}
   end
 
-  def handle_info({ref, answer}, s) when is_reference(ref) do
+  def handle_info({ref, answer} = message, s) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
 
     cond do
       Map.has_key?(s.calls, ref) ->
         {%{id: id, from: from}, calls} = Map.pop(s.calls, ref)
-        s = %{s | calls: calls}
-        s = reply_to(from, answered(s, Starts.get(s.starts, id), answer), s)
-        {:noreply, tell_starts(s)}
+
+        # The write first, then the reply: a busy store leaves both to the next try.
+        case Skip.write(__MODULE__, s, fn -> answered(s, Starts.get(s.starts, id), answer) end) do
+          {:ok, reply} ->
+            tell_later()
+            {:noreply, reply_to(from, reply, %{s | calls: calls})}
+
+          {:busy, s} ->
+            {:noreply, put_back(s, message)}
+        end
 
       Map.has_key?(s.ends, ref) ->
         {from, ends} = Map.pop(s.ends, ref)
@@ -1757,7 +1780,7 @@ defmodule CodingAgentFramework.Mains do
 
       {:noreply, put_in(s.calls[task.ref], %{id: row.id, from: from})}
     else
-      not_started -> {:reply, refuse(s, row, not_started), s}
+      not_started -> {:noreply, refusing(s, row.id, not_started, from)}
     end
   end
 
@@ -1867,6 +1890,13 @@ defmodule CodingAgentFramework.Mains do
   end
 
   defp answered(s, row, {:refused, why}), do: refuse(s, row, why)
+
+  # MainAnswers.tla's BusyMeansNothing (F-945): `Sessions` made nothing, so nothing of the start
+  # stays either. Its row is refused and its lease goes with it, and the caller may ask again.
+  defp answered(s, row, {:unknown, :store_busy} = busy) do
+    refuse(s, row, :store_busy)
+    busy
+  end
 
   defp answered(s, row, {:unknown, why} = unknown) do
     write(s, row, reason: why)
