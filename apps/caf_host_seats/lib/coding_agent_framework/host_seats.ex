@@ -243,8 +243,8 @@ defmodule CodingAgentFramework.HostSeats do
   again. Either needs the mark of the worktree's new use first (`Starts.again/2`).
 
   Throws `{:refused, {:waits, reason}}`, the reason for `waits/3`: `{:commit, node}` while the node
-  runs another commit, or `{:cap, cap, agents}`. Else `{:refused, {:state, state}}` `:no_first`, or `:not_marked`
-  for a resume whose host has not answered.
+  runs another commit, or `{:cap, cap, agents}`. Else `{:refused, {:state, state}}`, `:no_first`,
+  or `:not_marked` for a resume whose host has not answered.
   """
   @spec order(db, pos_integer, %{
           required(:cap) => pos_integer,
@@ -337,9 +337,12 @@ defmodule CodingAgentFramework.HostSeats do
         Starts.give_up_within(db, id)
         orders = if state == "ordered", do: ending(db, row, :now), else: []
 
-        if state == "ordered",
-          do: set(db, id, state: "given_up"),
-          else: over(db, id, "given_up")
+        if state == "ordered" do
+          set(db, id, state: "given_up")
+        else
+          {:ok, _} = Starts.stays(db, id)
+          over(db, id, "given_up")
+        end
 
         if Hosts.agent(db, row.host, row.agent),
           do: :ok = Hosts.fence(db, row.host, row.agent, row.fence + 1)
@@ -368,10 +371,25 @@ defmodule CodingAgentFramework.HostSeats do
   @spec apply_fact(db, String.t(), String.t(), map) :: {:ok, [], [map]} | {:refused, term}
   def apply_fact(db, own, host, fact) do
     with {:ok, _, _} = answer <- Hosts.apply_fact(db, own, host, fact) do
-      for %{lost: false} = row <- there(db, host, fact), do: told(db, row, fact)
+      for %{lost: false} = row <- there(db, host, fact) do
+        {:ok, _} = hears(db, row, fact)
+        told(db, row, fact)
+      end
+
       answer
     end
   end
+
+  # A resume that was refused with no process run leaves the end of the run before.
+  defp hears(db, row, %{kind: kind, order: %{kind: "start"}} = fact) do
+    case {kind, JSON.decode(fact.body["reason"] || "")} do
+      {"refused", {:ok, ["ran" | _]}} -> Starts.ran(db, row.id)
+      {"refused", _} -> Starts.stays(db, row.id)
+      _done_or_unknown -> Starts.ran(db, row.id)
+    end
+  end
+
+  defp hears(_db, row, _fact), do: {:ok, row}
 
   defp there(db, host, %{agent: agent, fence: fence}),
     do: select(db, "host = ?1 AND agent = ?2 AND fence = ?3 AND #{@there}", [host, agent, fence])

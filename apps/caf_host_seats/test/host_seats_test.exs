@@ -294,6 +294,50 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert read(db, id) == %{state: "over", seat: false, reason: "gone"}
   end
 
+  test "EndForgotten: a resume that its host refuses leaves the end of the run before", %{db: db} do
+    {id, _start} = ordered(db)
+    runs(db, %{"session" => "s1"})
+    gone(db)
+    commit = String.duplicate("b", 40)
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+    first = Map.put(@at, :first, %{"uuid" => "m2", "text" => "Go on."})
+    marked(db, id)
+    {:ok, [start]} = order(db, id, first)
+
+    # Another commit of the app: it waits again, and takes its tree up again.
+    outcome(db, start, "refused", ~s(["commit","c0"]))
+    assert %{state: "waiting", seat: true} = read(db, id)
+    assert %{ended: ^commit, again: nil} = Starts.get(db, id)
+    assert order(db, id, first) == {:refused, :not_marked}
+    marked(db, id)
+    {:ok, [start]} = order(db, id, first)
+
+    outcome(db, start, "refused", "logged_out")
+    assert %{state: "over", seat: false} = read(db, id)
+    assert %{ended: ^commit, again: nil, holds: true} = Starts.get(db, id)
+    assert [%{id: ^id}] = HostSeats.owed(db)
+  end
+
+  test "a resume that ran has no end until its own is told", %{db: db} do
+    for {name, kind, reason} <- [
+          {"a", "done", nil},
+          {"b", "unknown", "deadline"},
+          {"c", "refused", ~s(["ran","exited"])}
+        ] do
+      id = asked(db, name)
+      {:ok, _} = order(db, id)
+      {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []}, agent: name)
+      commit = String.duplicate("b", 40)
+      {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+      marked(db, id)
+      {:ok, [start]} = order(db, id)
+      outcome(db, start, kind, reason, agent: name)
+      assert %{ended: nil, again: nil} = Starts.get(db, id)
+      {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []}, agent: name)
+      assert %{state: "over"} = read(db, id)
+    end
+  end
+
   test "a process that died before it told a session is started, not resumed", %{db: db} do
     {id, start} = ordered(db)
     outcome(db, start, "unknown")
@@ -452,5 +496,19 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert read(db, id) == %{state: "over", seat: false, reason: "given_up"}
     refute holds?(db, id)
     assert Hosts.agent(db, "mac", "a") == nil
+  end
+
+  test "a give-up of a resume that waits leaves its end, and its branch can be released", %{
+    db: db
+  } do
+    {id, _start} = ordered(db)
+    gone(db)
+    commit = String.duplicate("b", 40)
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+    {:ok, _} = Starts.fetched(db, id, commit)
+    marked(db, id)
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+    assert [%{id: ^id, state: "over"}] = HostSeats.owed(db)
+    assert {:ok, _} = Starts.release(db, id)
   end
 end

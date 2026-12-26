@@ -185,7 +185,9 @@ be cut:
 | `Again` | Instance | Takes the branch again and writes the use's new number, in one transaction |
 | `Marks` | Host | Raises its mark to that number, and answers. Or answers `gone`: the tree is not there |
 | `MarksUnheard` | Host | The same with its answer lost, or late. The instance asks again with the same number |
-| `GoesOn` | Instance | Orders the start, only after the answer. From here on the earlier run's end counts no more |
+| `GoesOn` | Instance | Orders the start, only after the answer |
+| `Begins`, `Refuses` | Host | Starts the run, or refuses the order with no process run |
+| `Hears` | Instance | The new run began: the earlier end counts no more. Or it was refused: that end stays |
 | `Stops` | Instance | A person stops it before the order. The earlier end stays the start's end |
 
 - *The number of the use and the run are two things.* The number rises before anything runs. A head that comes
@@ -207,10 +209,20 @@ after a later one. The rows (`HostGit.Starts`) have a function for each step of 
 | `again/2` | `Again` |
 | `marked/3` | The answer of `Marks`. One for an older number is refused |
 | `goes_on/2` | `GoesOn`, in the transaction of `HostSeats.order/3`, which refuses a resume with no mark |
-| `stays/2` | `Stops`, in the transaction of `HostSeats.stop/3` |
+| `ran/2` | `Hears`, when the run began or may have, in the transaction of the fact |
+| `stays/2` | `Stops` in `HostSeats.stop/3`, and `Hears` when the order was refused with nothing run |
 | `removing/2`, `removed/3` | `AskRemove` and the answer of `Removes` |
 
-`land/2` and `release/2` are refused `:again` while a start waits for its mark or its order.
+`land/2` and `release/2` are refused `:again` from the new number until the host said what became of the
+order.
+
+**The instance keeps the earlier end**, and the node does not tell it again. The first version cleared it with
+the order. A host that then refuses the order, for a login or another commit of the app, tells no other end,
+and the branch would be held for good. The end stays on the row, and only the word that a run began takes it
+away. The other way, a node that tells its last head again at a refusal, needs a second rule for when a fact
+that was told is told once more. The model has the refusal now, with a break: `EndForgotten`.
+
+A start that is ordered to go on can be given up, though its row still has an end. That end may be over.
 
 ## What was checked
 

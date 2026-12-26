@@ -194,6 +194,8 @@ defmodule CodingAgentFramework.HostGit.StartsTest do
 
   defp goes_on(db, id), do: Store.transaction(db, fn -> Starts.goes_on(db, id) end)
 
+  defp ran(db, id), do: Store.transaction(db, fn -> Starts.ran(db, id) end)
+
   defp told_start(c) do
     {:ok, %{id: id}} = ask(c.db)
     ended(c.db, id, commit("b"))
@@ -213,7 +215,11 @@ defmodule CodingAgentFramework.HostGit.StartsTest do
     assert {:refused, :not_marked} = goes_on(c.db, id)
     assert {:refused, :not_again} = Starts.marked(c.db, id, {1, :marked})
     assert {:ok, %{ended: ^end_of_one}} = Starts.marked(c.db, id, {2, :marked})
-    assert {:ok, %{ended: nil, again: nil, got: ^end_of_one}} = goes_on(c.db, id)
+    assert {:ok, %{ended: ^end_of_one, again: "ordered"}} = goes_on(c.db, id)
+    assert {:refused, :again} = Starts.land(c.db, id)
+    assert {:refused, :ordered} = Starts.again(c.db, id)
+    assert {:ok, %{ended: nil, again: nil, got: ^end_of_one}} = ran(c.db, id)
+    assert {:ok, %{use: 2}} = ran(c.db, id)
     # The head of the new run.
     assert {:ok, _} = tell(c.db, id, commit("c"))
   end
@@ -227,6 +233,15 @@ defmodule CodingAgentFramework.HostGit.StartsTest do
     assert {:refused, :not_again} = Starts.marked(c.db, id, {2, :marked})
     assert Starts.here(Starts.get(c.db, id)) == :ok
     assert {:ok, %{use: 3}} = Starts.again(c.db, id)
+  end
+
+  test "a start that is ordered to go on can be given up, though an earlier run told an end", c do
+    id = told_start(c)
+    {:ok, _} = Starts.again(c.db, id)
+    {:ok, _} = Starts.marked(c.db, id, {2, :marked})
+    {:ok, _} = goes_on(c.db, id)
+    assert {:ok, %{given: true, holds: false}} = Starts.give_up(c.db, id)
+    assert {:ok, %{ended: nil}} = ran(c.db, id)
   end
 
   test "rule 9: a start whose removal was asked goes on only after it was refused", c do

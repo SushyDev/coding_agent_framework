@@ -18,8 +18,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
 
   A start may go on in its worktree, as a resume does. A removal that was given up may still run there,
   so the use gets a number first: `again/2` writes it, `HostGit.use_again/3` marks it on the host,
-  `marked/3` keeps the answer, and `goes_on/2` is written with the order. Until then the end that was told
-  counts, `stays/2` takes the start back to it, and the branch neither lands nor is released.
+  `marked/3` keeps the answer, and `goes_on/2` is written with the order. `ran/2` says that the new run
+  began. Until then the end that was told stays, since the host may refuse the order with nothing run, and
+  `stays/2` takes the start back to it. All that time the branch neither lands nor is released.
 
   A removal is `removing/2`, then `HostGit.remove/3`, then `removed/3`.
 
@@ -70,7 +71,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   A start. `base` is the commit it was asked to begin at, `ended` the commit its end named, `got`
   the commit fetched last. `lost` says that its host answered and does not have the commit. `use` is
   the number of its worktree's newest use. `again` is `asked` while the host has not marked that use, then
-  `marked` until the start is ordered, else nil. `removal` is `asked`, `refused` or `gone`, or nil.
+  `marked`, then `ordered` until the host said what became of the order, else nil. `removal` is `asked`, `refused` or `gone`, or nil.
   """
   @type row :: %{
           id: pos_integer,
@@ -190,7 +191,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `GiveUp`: a person's word that the start is given up, though its host does not answer. The
   branch is free for another start. What the old one still does is fetched under its own ref and
-  kept, and never lands. Refused `:told` once its end is known: then `release/2` frees it.
+  kept, and never lands. Refused `:told` once its end is known: then `release/2` frees it. A
+  start that is ordered to go on may have no end again, so it is not refused.
   """
   @spec give_up(db, pos_integer) :: {:ok, row} | {:refused, term}
   def give_up(db, id), do: Store.transaction(db, fn -> give_up_within(db, id) end)
@@ -200,6 +202,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   def give_up_within(db, id) do
     change_within(db, id, fn
       %{given: true} -> {:ok, []}
+      # Its new run may have begun. What the host answers to the order settles its end.
+      %{again: "ordered"} -> {:ok, given: 1, holds: 0}
       %{ended: nil} -> {:ok, given: 1, holds: 0, again: nil}
       _row -> {:refused, :told}
     end)
@@ -275,7 +279,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `Again`: the start is to go on in its worktree. It takes its branch again, and the use gets its number.
   The caller knows that no process of the last run is left to be ordered. The same word again changes
-  nothing. Refused `:given_up`; `:landed`; `{:landing, id}`; `{:removal, state}` after a removal that was
+  nothing. Refused `:given_up`; `:landed`; `:ordered`, until the host answered the last order; `{:landing, id}`; `{:removal, state}` after a removal that was
   asked and not refused, since the start is over then; `{:held, row}` while another start holds the
   branch; and `{:later, ids}` when later starts on it were not given up.
   """
@@ -286,6 +290,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
       %{landed: true} -> {:refused, :landed}
       %{landing: true} -> {:refused, {:landing, id}}
       %{removal: state} when state in ["asked", "gone"] -> {:refused, {:removal, state}}
+      %{again: "ordered"} -> {:refused, :ordered}
       %{again: again} when again != nil -> {:ok, []}
       row -> with :ok <- mine(db, row), do: {:ok, use: row.use + 1, again: "asked", holds: 1}
     end)
@@ -301,12 +306,12 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `Marks`: what `HostGit.use_again/3` answered for use number `use`: `:marked`, or `:gone` when the
   worktree was removed. Then the start is over, at the end it had. An answer for another use than the
-  row's, or for a start that was stopped meanwhile, is refused `:not_again` and changes nothing.
+  row's, or a second one, or one for a start that was stopped, is refused `:not_again` and changes nothing.
   """
   @spec marked(db, pos_integer, {pos_integer, :marked | :gone}) :: {:ok, row} | {:refused, term}
   def marked(db, id, {use, answer}) do
     change(db, id, fn
-      %{again: again, use: ^use} when again != nil ->
+      %{again: "asked", use: ^use} ->
         {:ok, if(answer == :gone, do: [again: nil, removal: "gone"], else: [again: "marked"])}
 
       _row ->
@@ -315,18 +320,34 @@ defmodule CodingAgentFramework.HostGit.Starts do
   end
 
   @doc """
-  `GoesOn`: the start is ordered. What an earlier run told counts no more. In the caller's transaction,
+  `GoesOn`: the start is ordered. The end that was told stays on the row. In the caller's transaction,
   with the order. Refused `:not_marked` until the host answered.
   """
   @spec goes_on(db, pos_integer) :: {:ok, row} | {:refused, term}
   def goes_on(db, id) do
     change_within(db, id, fn
-      %{again: "marked"} -> {:ok, again: nil, ended: nil}
+      %{again: "marked"} -> {:ok, again: "ordered"}
       _row -> {:refused, :not_marked}
     end)
   end
 
-  @doc "`Stops`: the start does not go on after all, and its end stays. In the caller's transaction."
+  @doc """
+  `Hears`: the new run began, or may have. So the end that an earlier run told is not the end any more,
+  and the new run's head will be. In the caller's transaction, with the fact. A start that was not
+  ordered to go on stays as it is.
+  """
+  @spec ran(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def ran(db, id) do
+    change_within(db, id, fn
+      %{again: "ordered"} -> {:ok, again: nil, ended: nil}
+      _row -> {:ok, []}
+    end)
+  end
+
+  @doc """
+  `Stops`, or `Hears` of a refused order with no process run: the start does not go on after all, and
+  the end that was told stays its end. In the caller's transaction.
+  """
   @spec stays(db, pos_integer) :: {:ok, row} | {:refused, term}
   def stays(db, id), do: change_within(db, id, fn _row -> {:ok, again: nil} end)
 
