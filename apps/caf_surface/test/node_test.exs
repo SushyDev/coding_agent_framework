@@ -168,7 +168,13 @@ defmodule CodingAgentFramework.NodeTest do
   # F-891, unit 5: the hook the account's settings name, run as Claude Code runs it.
   test "a node answers its agents' tool calls by the app's rules, and fails closed", ctx do
     rules = [tool_hooks: {Rules, []}, heavy: [%{match: "^make", class: :heavy, pool: true}]]
+    rules = rules ++ [refused_models: ["fable"]]
     %{c: c, sid: sid, parts: parts} = delegate(ctx.dir, "mac", rules)
+
+    # F-915: a subagent's model is judged on the node as on the instance.
+    agent = %{"tool" => "Agent", "model" => "fable"}
+    assert {"deny", "The model fable" <> _} = ask(c, sid, "ls", agent)
+    assert ask(c, sid, "ls", %{agent | "model" => "opus"}) == %{}
 
     # A pass: Claude Code's own rules decide.
     assert ask(c, sid, "ls") == %{}
@@ -277,9 +283,10 @@ defmodule CodingAgentFramework.NodeTest do
     assert Logins.check(parts.logins, "work") == {:refused, {:login, :waiting}}
   end
 
-  # What the PreToolUse hook of the account's settings answers a Bash call: the decision and its
-  # reason, `%{}` for no objection, or the program's own refusal.
+  # What the PreToolUse hook of the account's settings answers a Bash call, or one of `more`'s
+  # `tool`: the decision and its reason, `%{}` for no objection, or the program's own refusal.
   defp ask(c, session, command, more \\ %{}) do
+    {tool, more} = Map.pop(more, "tool", "Bash")
     {:ok, accounts} = Accounts.new(c.home, c.accounts)
     {:ok, account} = Accounts.ready(accounts, "work")
     hooks = JSON.decode!(File.read!(account.settings[:delegate]))["hooks"]
@@ -295,7 +302,7 @@ defmodule CodingAgentFramework.NodeTest do
       JSON.encode!(%{
         hook_event_name: "PreToolUse",
         session_id: session,
-        tool_name: "Bash",
+        tool_name: tool,
         tool_use_id: "toolu_#{n}",
         tool_input: Map.put(more, "command", command)
       })

@@ -63,6 +63,14 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, :ended}
     end
 
+    # A stopped main session whose own model is refused (F-915): it resumes only on another.
+    def fix_state(_test, "app-main"), do: {:ok, %{status: "stopped", session_id: "s1"}}
+
+    def resume_main(test, name, opts) do
+      send(test, {:resume_main, name, opts[:model]})
+      if opts[:model], do: {:ok, %{name: name}}, else: {:refused, {:model_refused, "m-old-1"}}
+    end
+
     # A `Mailbox` that stores every outcome's message (F-709).
     def notify(test, to, text, opts) do
       send(test, {:notify, to, text, opts[:key]})
@@ -1280,6 +1288,29 @@ defmodule CodingAgentFramework.MCPTest do
       assert row.reason =~ "timeout" and row.reason =~ "15000"
       assert row.detail == ~s({"step":"state"})
     end
+  end
+
+  # F-915: the refusal frees the state its claim took, so the resume that names a model is taken.
+  test "a main session resumes on a model given; a delegate takes none", ctx do
+    operator = operating(ctx)
+    acts = Process.get(:acts)
+    refused = {:refused, {:model_refused, "m-old-1"}}
+    assert Operator.resume(operator, "app-main") == refused
+    assert Operator.resume(operator, "app-main") == refused
+    assert {:ok, _} = Operator.resume(operator, "app-main", model: "sonnet")
+    for model <- [nil, nil, "sonnet"], do: assert_received({:resume_main, "app-main", ^model})
+
+    main = token(elem(MCP.issue(operator, "app-main"), 1))
+    args = %{"agent" => "app-fix", "model" => "sonnet"}
+
+    assert tool(operator, main, "resume", args) ==
+             %{"refused" => ["model_of_a_delegate", "app-fix"]}
+
+    assert tool(operator, main, "resume", %{args | "model" => 5}) == %{
+             "refused" => ["bad", "args"]
+           }
+
+    assert {:ok, []} = Acts.rows(acts, target: "app-fix")
   end
 
   # F-688: a parent's `end` with `unreported: true` reaches `Delegates` as `{:end, :unreported}`,

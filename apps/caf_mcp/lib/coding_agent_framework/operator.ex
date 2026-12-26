@@ -366,9 +366,14 @@ defmodule CodingAgentFramework.Operator do
          do: MCP.operate(mcp, "tidy_worktrees", args)
   end
 
-  @doc "Resumes `agent` whose process died, once per state, under a claim."
-  @spec resume(GenServer.server(), String.t()) :: answer
-  def resume(mcp, agent), do: fix(mcp, "resume", agent)
+  @doc """
+  Resumes `agent` whose process died, once per state, under a claim. `model:` is for a main session
+  only, the model it runs on from then: its way on when its own is refused, `{:model_refused,
+  name}` (F-915). A delegate's is refused `{:model_of_a_delegate, agent}`.
+  """
+  @spec resume(GenServer.server(), String.t(), keyword) :: answer
+  def resume(mcp, agent, opts \\ []),
+    do: MCP.operate(mcp, "resume", %{"agent" => agent, "model" => opts[:model]})
 
   defp forced(args, opts),
     do: if(Keyword.get(opts, :force) == true, do: Map.put(args, "force", true), else: args)
