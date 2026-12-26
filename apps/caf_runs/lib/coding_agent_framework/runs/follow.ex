@@ -1060,6 +1060,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp finish(s, row, state, line) do
     row = owe(s, %{row | state: state, line: line})
     s = put(s, row)
+    # Its fetch is done or never comes: its copies are free once its jobs are (F-923).
+    if s.jobs, do: Jobs.release(s.jobs, row.id)
     s = if tell(s, row, Map.fetch!(@what, state), line) == :ok, do: told(s, row), else: s
     waiters = Map.get(s.waiters, row.id, [])
 

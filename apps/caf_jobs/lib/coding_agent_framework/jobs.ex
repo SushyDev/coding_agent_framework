@@ -202,8 +202,8 @@ defmodule CodingAgentFramework.Jobs do
 
   alias CodingAgentFramework.Store.{Places, Skip}
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
-  alias CodingAgentFramework.Copies.Held
-  alias CodingAgentFramework.Jobs.{Database, Forwards, History, Table}
+  alias CodingAgentFramework.Copies.{Held, Keep}
+  alias CodingAgentFramework.Jobs.{Database, Forwards, History, Holds, Table}
 
   @call 5_000
   @log_max 16_384
@@ -239,6 +239,8 @@ defmodule CodingAgentFramework.Jobs do
   @database 30_000
   # How long the compare of a job's copy may take when its end is read late (F-894).
   @late_compare 15_000
+  # How long a run keeps its numbered copy with nobody at work for it (F-923).
+  @hold_bound 30 * 60_000
   @ended ~w(exited timedout canceled lost refused interrupted)
   # The ends read from the host: the job ran.
   @host_ends ~w(exited timedout canceled lost)
@@ -348,7 +350,9 @@ defmodule CodingAgentFramework.Jobs do
   one that is not a positive integer stops the start with `{:bad, :history_keep}`. And
   `:template_keep`, the ms a database template no clone was made from for is kept past, unless
   it is the newest of its migrations (a week by default, F-386); one that is not a positive
-  integer stops the start with `{:bad, :template_keep}`. And `:pool_lost`, the pool's `lost`
+  integer stops the start with `{:bad, :template_keep}`. And `:hold_bound`, how long a run keeps
+  its numbered copy with no process at work for it and no open job, in ms (30 minutes by default,
+  F-923); one that is not a positive integer stops the start with `{:bad, :hold_bound}`. And `:pool_lost`, the pool's `lost`
   (ms, `CodingAgentFramework.Hosts.pool/1`'s, as the `Scheduler` has it), without which no pool
   job runs (F-387); one that is not a positive integer stops the start with `{:bad,
   :pool_lost}`. The instance's name, which every
@@ -528,59 +532,73 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
          :ok <- not_local(jobs, id, ask, lease),
-         {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
-         # F-629: the row keeps why, with the end of what the stage printed.
-         refused = fn {:refused, why} -> put(jobs, id, refused_row(why)) end,
-         ready = Keyword.put(opts, :beside, beside),
-         {:ok, %{record: record}} <- Held.ready(ctx, worktree, ready, refused),
-         :ok <- keep_record(jobs, id, record),
-         {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
-         :ok <- fence(jobs, ctx, id, lease),
-         {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
-      now = now()
-      deadline = now + start + timeout
-      # The call's own reads wait on the monotonic clock; the row keeps `deadline` on OS time,
-      # which outlives a restart (F-218).
-      bound = mono() + start + timeout
-      secs = :erlang.float_to_binary(timeout / 1000, decimals: 3)
-      %{kill: k, sleep: s, mkdir: m, mv: v} = ctx.programs.paths
-      args = ["caf-job", ctx.path, ctx.log, ctx.exit, secs, k, s, m, v, lease_id(lease)]
-      put = &put(jobs, id, &1)
-      interval = Keyword.get(opts, :interval, 200)
-
-      check = lease_check(config.scheduler, lease)
-
-      # dtach's held reply: the job is live. Its reply cut: the host is read until the deadline.
-      read = fn
-        :reply -> {:ok, :live}
-        :cut -> retry(bound, interval, fn -> cut_read(ctx, lease, @call) end, check)
+         {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease) do
+      # F-629: the row keeps why, with the end of what the stage printed.
+      refused = fn {_, why} = answer ->
+        put(jobs, id, refused_row(why))
+        answer
       end
 
-      # The row leaves `asked` only while it is still `asked`: a restart, or the end of this
-      # process, that made it `interrupted` ended its lease, so nothing is sent.
-      starting = %{state: "starting", start_until: now + start, deadline: deadline, began: now}
-      starting = Map.put(starting, :log, ctx.log)
+      claimed(jobs, run || id, where, id, refused, fn ->
+        with ready = Keyword.put(opts, :beside, beside),
+             {:ok, %{record: record}} <- Held.ready(ctx, worktree, ready, refused),
+             :ok <- keep_record(jobs, id, record),
+             {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
+             :ok <- fence(jobs, ctx, id, lease),
+             {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
+          now = now()
+          deadline = now + start + timeout
+          # The call's own reads wait on the monotonic clock; the row keeps `deadline` on OS time,
+          # which outlives a restart (F-218).
+          bound = mono() + start + timeout
+          secs = :erlang.float_to_binary(timeout / 1000, decimals: 3)
+          %{kill: k, sleep: s, mkdir: m, mv: v} = ctx.programs.paths
+          args = ["caf-job", ctx.path, ctx.log, ctx.exit, secs, k, s, m, v, lease_id(lease)]
+          put = &put(jobs, id, &1)
+          interval = Keyword.get(opts, :interval, 200)
 
-      nice = lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
+          check = lease_check(config.scheduler, lease)
 
-      env = Keyword.get(opts, :env, []) ++ fwd.env ++ db_env
+          # dtach's held reply: the job is live. Its reply cut: the host is read until the deadline.
+          read = fn
+            :reply -> {:ok, :live}
+            :cut -> retry(bound, interval, fn -> cut_read(ctx, lease, @call) end, check)
+          end
 
-      answer =
-        with :ok <- still_up(jobs, ctx, id, fwd),
-             :ok <- not_held(jobs, ctx, id, check),
-             :ok <- unsent(put, advance(jobs, ctx, id, starting)),
-             :ok <- unsent(put, Held.starting(ctx, &started(put, &1))),
-             _told = tell.(:sending),
-             held = Held.hold(ctx, @wrapper, args, argv, env, nice),
-             {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
-             job = %{alone: alone, record: record, worktree: worktree} do
-          to_end(ctx, job, {bound, interval, check}, put, opts)
+          # The row leaves `asked` only while it is still `asked`: a restart, or the end of this
+          # process, that made it `interrupted` ended its lease, so nothing is sent.
+          starting = %{
+            state: "starting",
+            start_until: now + start,
+            deadline: deadline,
+            began: now
+          }
+
+          starting = Map.put(starting, :log, ctx.log)
+
+          nice =
+            lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
+
+          env = Keyword.get(opts, :env, []) ++ fwd.env ++ db_env
+
+          answer =
+            with :ok <- still_up(jobs, ctx, id, fwd),
+                 :ok <- not_held(jobs, ctx, id, check),
+                 :ok <- unsent(put, advance(jobs, ctx, id, starting)),
+                 :ok <- unsent(put, Held.starting(ctx, &started(put, &1))),
+                 _told = tell.(:sending),
+                 held = Held.hold(ctx, @wrapper, args, argv, env, nice),
+                 {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
+                 job = %{alone: alone, record: record, worktree: worktree} do
+              to_end(ctx, job, {bound, interval, check}, put, opts)
+            end
+
+          # The call's hold of the forward ends before it answers (F-330): a job whose end it read
+          # has its forward ended now; one that may still run keeps it, ended on the host with it.
+          Forwards.close(fwd.conn, ctx, settled?(answer))
+          owe(answer, jobs, id)
         end
-
-      # The call's hold of the forward ends before it answers (F-330): a job whose end it read
-      # has its forward ended now; one that may still run keeps it, ended on the host with it.
-      Forwards.close(fwd.conn, ctx, settled?(answer))
-      owe(answer, jobs, id)
+      end)
     end
   end
 
@@ -592,7 +610,7 @@ defmodule CodingAgentFramework.Jobs do
     with {:ok, value} <- wait_end(ctx, bound, interval, check && {check, slice}),
          except = Map.keys(job.record),
          changed = changed(ctx, job.alone and value, except, Held.copy_opts(opts)),
-         :ok <- put_end(put, value, changed),
+         :ok <- put_end(ctx, put, value, changed),
          do: ctx |> given(ended(value), job, opts) |> with_changed(changed)
   end
 
@@ -641,16 +659,16 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- if(sent?(row), do: :ok, else: {:refused, {:not_sent, id}}),
          {:ok, ctx} <- context_of(config, id, row, @call, :reach),
          {:ok, row} <- call(jobs, {:await, id, self()}) do
-      answer = await_row(jobs, config, ctx, row, opts)
+      claimed(jobs, row.run || id, row, nil, & &1, fn ->
+        case await_row(jobs, config, ctx, row, opts) do
+          # `Jobs` read the end first: the row holds it.
+          {:unknown, {:settled, _state}} ->
+            with {:ok, row} <- row_of(jobs, id), do: held(ctx, row, opts)
 
-      case answer do
-        # `Jobs` read the end first: the row holds it.
-        {:unknown, {:settled, _state}} ->
-          with {:ok, row} <- row_of(jobs, id), do: held(ctx, row, opts)
-
-        answer ->
-          owe(answer, jobs, id)
-      end
+          answer ->
+            owe(answer, jobs, id)
+        end
+      end)
     end
   end
 
@@ -978,6 +996,63 @@ defmodule CodingAgentFramework.Jobs do
   def result(jobs, run), do: call(jobs, {:result, run})
 
   @doc """
+  Gives run `run` its numbered copy on a host (F-923, `CopyPick.tla`'s `Pick`): `place` is the
+  `%{host: host, project: project}`, and `order` the host's numbered copies, the best first. The
+  read of the holds and the write of this one are one step. Answers as
+  `CodingAgentFramework.Jobs.Holds.take/3`, or `{:unknown, reason}`. A run asks again for each job
+  and gets the same copy.
+
+  The calling process then works for the run until it ends or says `release/2`. With no such
+  process and no open job, the hold ends by `:hold_bound`, as `unfetched`. So the end of a job
+  whose caller died can still be fetched for that long, and is refused by name after it.
+
+      Jobs.hold(jobs, "run-toolu_7", %{host: "box", project: "web"}, ["+copy-2", "+copy-1"])
+      #=> {:ok, "+copy-2"}
+  """
+  @spec hold(GenServer.server(), String.t(), map, [String.t()]) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def hold(jobs, run, %{host: _, project: _} = place, order) when is_binary(run) do
+    case Enum.reject(order, &Keep.numbered?/1) do
+      [] -> call(jobs, {:hold, Map.put(place, :run, run), order, self()})
+      [name | _] -> {:refused, {:not_numbered, name}}
+    end
+  end
+
+  @doc """
+  Says that run `run` ended: its copies are free once no job of it is open, and no other process
+  still works for it. It answers before that is done. One lost on the way ends by the bound.
+
+      Jobs.release(jobs, "run-toolu_7")
+      #=> :ok
+  """
+  @spec release(GenServer.server(), String.t()) :: :ok
+  def release(jobs, run), do: GenServer.cast(jobs, {:release, self(), run})
+
+  # Works for the run in its numbered copy as long as `fun` does (CopyPick.tla's `Claim`): a hold
+  # that ended refuses it by name. `id` is the job about to sync there, or nil for a call that
+  # only reads: the copy may still have an older job of the run, and nothing syncs over that one.
+  # A copy named by a worktree is held by nobody.
+  defp claimed(jobs, run, where, id, refused, fun) do
+    copy = Table.copy(where)
+
+    if Keep.numbered?(copy) do
+      case call(jobs, {:claim, run, where, id, self()}) do
+        {:ok, claim} ->
+          try do
+            fun.()
+          after
+            GenServer.cast(jobs, {:unclaim, claim})
+          end
+
+        other ->
+          refused.(other)
+      end
+    else
+      fun.()
+    end
+  end
+
+  @doc """
   What the compare of a job's copy said, from its row (F-894): `{:ok, %{count: n, paths: paths}}`,
   the files its run changed there that no fetch named, at most 50 of them; `{:unknown, why}` when
   the compare did not answer; `:not_compared` for a job with no end, one canceled or lost, or one
@@ -1009,7 +1084,8 @@ defmodule CodingAgentFramework.Jobs do
   record holds. Options: `:sync_timeout` and `:lock_wait` (ms). Answers `{:ok, fetch}`, `fetch` as `run/6`'s (`:done`, `:none`,
   `{:conflict, paths}` or `{:unknown, reason}`), `{:refused, {:no_end, id}}` for a row with no
   such end, `{:refused, {:no_record, id}}` for one whose sync kept no record, `{:refused,
-  {:no_job, id}}`, or `{:unknown, reason}`.
+  {:no_job, id}}`, or `{:unknown, reason}`. One of a numbered copy its run holds no more is
+  `{:refused, {:hold_ended, state}}` (`hold/4`): another run may have synced there since.
 
       Jobs.fetch(jobs, "run-toolu_7", sync_timeout: 60_000)
       #=> {:ok, :done}
@@ -1022,7 +1098,9 @@ defmodule CodingAgentFramework.Jobs do
            (row.state in ~w(exited timedout) and is_nil(row.stale)) or {:refused, {:no_end, id}},
          {:ok, record} <- record(row),
          {:ok, ctx} <- context(jobs, id, row, @call) do
-      {:ok, fetch(ctx, row.worktree, record, opts)}
+      claimed(jobs, row.run || id, row, nil, & &1, fn ->
+        {:ok, fetch(ctx, row.worktree, record, opts)}
+      end)
     end
   end
 
@@ -1594,7 +1672,28 @@ defmodule CodingAgentFramework.Jobs do
   defp with_changed(answer, _changed), do: answer
 
   # The end this call read is the row's only while the row holds none (`EndOnce`).
-  defp put_end(put, value, changed) do
+  defp put_end(ctx, put, value, changed) do
+    with :ok <- cut_build(ctx, value), do: put_read_end(put, value, changed)
+  end
+
+  # A job that did not end by itself may leave a build cut in the middle (F-923, CopyPick.tla's
+  # `JobKilled`). Its copy is marked before its end is written: a crash between the two marks a
+  # copy for nothing, and never misses one. A mark not known leaves the row open, so it is owed.
+  defp cut_build(ctx, value) when value in ~w(timeout canceled none) do
+    if Keep.numbered?(ctx.copy.name) do
+      case Copies.mark_cut(ctx.copies, ctx.copy) do
+        {:ok, :marked} -> :ok
+        {:refused, :never_synced} -> :ok
+        {:unknown, why} -> {:unknown, {:mark, why}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp cut_build(_ctx, _code), do: :ok
+
+  defp put_read_end(put, value, changed) do
     case put.(Map.put(ended(value), :changed, kept_changed(changed))) do
       {:refused, {:ended, state}} -> {:unknown, {:settled, state}}
       other -> other
@@ -1605,6 +1704,7 @@ defmodule CodingAgentFramework.Jobs do
   # So does one that ended on its lease lost (F-387): the job may still run on its host.
   defp owe({:unknown, :dropped} = dropped, jobs, id), do: owed(dropped, jobs, id)
   defp owe({:unknown, {:lost, _}} = lost, jobs, id), do: owed(lost, jobs, id)
+  defp owe({:unknown, {:mark, _}} = unmarked, jobs, id), do: owed(unmarked, jobs, id)
 
   # F-465: a hold that asked `end` marked its lease, so the job is ended on its host as a
   # cancel ends it; the row is owed its end, read once the job is dead.
@@ -1636,7 +1736,9 @@ defmodule CodingAgentFramework.Jobs do
           {:ok, {:end, value}} ->
             opts = [timeout: @late_compare, lock_wait: @call]
             changed = changed(ctx, row.changed == "owed" and value, recorded(row), opts)
-            put.(Map.put(ended(value), :changed, kept_changed(changed)))
+
+            with :ok <- cut_build(ctx, value),
+                 do: put.(Map.put(ended(value), :changed, kept_changed(changed)))
 
           {:ok, :live} ->
             :ok
@@ -1893,6 +1995,7 @@ defmodule CodingAgentFramework.Jobs do
     with :ok <- keep(Keyword.get(opts, :history_keep, @history_keep), :history_keep),
          :ok <- keep(Keyword.get(opts, :template_keep, @template_keep), :template_keep),
          :ok <- keep(Keyword.get(opts, :pool_lost, 1), :pool_lost),
+         :ok <- keep(Keyword.get(opts, :hold_bound, @hold_bound), :hold_bound),
          :ok <- File.mkdir_p(dir),
          {:ok, instance} <- Database.instance(dir),
          {:ok, db} <- Table.open(Path.join(dir, Places.file(:jobs))) do
@@ -1905,6 +2008,7 @@ defmodule CodingAgentFramework.Jobs do
         history_keep: Keyword.get(opts, :history_keep, @history_keep),
         template_keep: Keyword.get(opts, :template_keep, @template_keep),
         pool_lost: Keyword.get(opts, :pool_lost),
+        hold_bound: Keyword.get(opts, :hold_bound, @hold_bound),
         instance: instance
       }
 
@@ -1927,7 +2031,15 @@ defmodule CodingAgentFramework.Jobs do
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
       s = Map.put(s, :marks, marks)
-      s = Map.merge(s, %{on_end: Keyword.get(opts, :on_end), runners: %{}})
+
+      s =
+        Map.merge(s, %{
+          on_end: Keyword.get(opts, :on_end),
+          runners: %{},
+          claims: %{},
+          released: []
+        })
+
       # Only a host with a server is swept: with none, runs go on at once.
       swept = not Enum.any?(config.hosts, fn {_, host} -> is_map_key(host, :postgres) end)
       s = Map.merge(s, %{work: nil, queued: [], swept: swept})
@@ -1943,16 +2055,30 @@ defmodule CodingAgentFramework.Jobs do
   # again. The sweep starts first, outside the skip, so a skip never forgets its process.
   @impl true
   def handle_continue(:start, %{swept: true} = s),
-    do: {:noreply, s |> settled() |> kept() |> started()}
+    do: {:noreply, s |> bounds() |> settled() |> kept() |> started()}
 
   def handle_continue(:start, s),
-    do: {:noreply, s |> host_work(:sweep) |> settled() |> kept() |> started()}
+    do: {:noreply, s |> host_work(:sweep) |> bounds() |> settled() |> kept() |> started()}
 
   def handle_continue(:settle, s), do: {:noreply, settled(s)}
   def handle_continue({:drop, id}, s), do: {:noreply, drop(s, id)}
 
   @impl true
   def handle_cast(:cue, s), do: {:noreply, settled(s)}
+
+  # One claim of the call that is over. The settle then moves the run's holds.
+  def handle_cast({:unclaim, ref}, s) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, held_on(%{s | claims: Map.delete(s.claims, ref)})}
+  end
+
+  # The run's own process says so, so its claims of the run are over too.
+  def handle_cast({:release, pid, run}, s) do
+    {gone, claims} = Map.split_with(s.claims, fn {_ref, claim} -> claim == {pid, run} end)
+    for {ref, _claim} <- gone, do: Process.demonitor(ref, [:flush])
+    s = %{s | claims: claims, released: [run | s.released]}
+    {:noreply, held_on(s)}
+  end
 
   # An owed `DOWN` goes again, unless this tick met the busy store (F-810).
   @impl true
@@ -1970,6 +2096,10 @@ defmodule CodingAgentFramework.Jobs do
   def handle_info({:DOWN, ref, :process, _, _}, %{work: %{ref: ref, item: item}} = s) do
     {:noreply, next_work(%{s | work: nil, swept: s.swept or item == :sweep})}
   end
+
+  # A process at work for a run ended (F-923, CopyPick.tla's `ClientDies`).
+  def handle_info({:DOWN, ref, :process, _, _}, s) when is_map_key(s.claims, ref),
+    do: {:noreply, held_on(%{s | claims: Map.delete(s.claims, ref)})}
 
   # The caller's process ended with its run under way: a row still `asked` sent nothing and is
   # interrupted, as after a restart; one starting or running is owed its end. Either way its
@@ -2223,6 +2353,32 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
+  defp handle_request({:hold, place, order, caller}, _from, s) do
+    with {:ok, _copy} = held <- Holds.take(s.db, place, order) do
+      # Asked again for each job, by one process: one claim of it is enough.
+      if {caller, place.run} in Map.values(s.claims),
+        do: {:reply, held, s},
+        else: {:reply, held, put_in(s.claims[Process.monitor(caller)], {caller, place.run})}
+    else
+      refused -> {:reply, refused, s}
+    end
+  end
+
+  # The same run comes back to a host where an older job of it is open: that job is read or taken
+  # back first, and only then may another sync into the copy (F-923).
+  defp handle_request({:claim, run, where, id, caller}, _from, s) do
+    beside = id && Table.open_beside(s.db, Map.put(where, :id, id))
+
+    with :ok <- Holds.check(s.db, run, where.host, Table.copy(where)),
+         nil <- beside do
+      ref = Process.monitor(caller)
+      {:reply, {:ok, ref}, put_in(s.claims[ref], {caller, run})}
+    else
+      {:refused, _why} = refused -> {:reply, refused, s}
+      older -> {:reply, {:refused, {:copy_busy, older}}, s}
+    end
+  end
+
   # F-371: the grant is written on a row still `asked` only while its run holds no end; else
   # the row is refused, so its lease is released and nothing is sent.
   # F-387: a pool grant's host is written with it, and with `alone` its copy is checked there
@@ -2418,11 +2574,26 @@ defmodule CodingAgentFramework.Jobs do
   # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
   # starter (F-576). Then the host work reads each owed row's job on its host.
   defp settle_owed(s) do
+    s = settle_holds(s)
+
     for %{state: state} = row <- Table.owed(s.db), state in @ended, do: write(s, row)
     for id <- Table.unwoken(s.db), do: wake(s, id)
 
     host_work(s, :settle)
   end
+
+  # The holds as far as they can go now (F-923): a busy store leaves them to the next tick. A
+  # release is kept in memory until its row says so; one a restart loses ends by the bound.
+  defp held_on(s), do: Skip.tick(__MODULE__, s, &settle_holds/1)
+
+  defp settle_holds(s) do
+    for run <- s.released, do: Holds.over(s.db, run)
+    claimed = MapSet.new(s.claims, fn {_ref, {_pid, run}} -> run end)
+    Holds.settle(s.db, claimed, now(), s.config.hold_bound)
+    %{s | released: []}
+  end
+
+  defp bounds(s), do: Skip.tick(__MODULE__, s, &tap(&1, fn s -> Holds.restart(s.db) end))
 
   # A row that holds its end and names a clone has the clone dropped by the host work.
   defp drop(s, id) do
@@ -2557,6 +2728,7 @@ defmodule CodingAgentFramework.Jobs do
   defp end_canceled(ctx, %{state: "running", cancel: "asked"}, put) do
     with {:ok, _sent_gone_or_ended} <- stop_on_host(ctx, "canceled", @settle_read),
          {:ok, {:end, value}} <- read(ctx, :wait, @settle_read),
+         :ok <- cut_build(ctx, value),
          do: put.(ended(value))
   end
 
@@ -2568,6 +2740,7 @@ defmodule CodingAgentFramework.Jobs do
     with true <- now() > deadline + @grace,
          {:ok, :sent} <- stop_on_host(ctx, "timeout", @settle_read),
          {:ok, {:end, value}} <- read(ctx, :wait, @settle_read),
+         :ok <- cut_build(ctx, value),
          do: put.(ended(value))
   end
 
