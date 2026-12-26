@@ -155,10 +155,11 @@ defmodule CodingAgentFramework.Store.Reads do
 
   defp ms(us), do: :erlang.float_to_binary(us / 1000, decimals: 1)
 
-  # The connection's file, asked of SQLite once. The key is a hash of its reference, which cannot
-  # keep the connection open as the reference itself would.
+  # The connection's file, asked of SQLite once. The key is its reference as text, which cannot keep
+  # the connection open as the reference itself would. A hash of the reference is no key: `phash2`
+  # takes a part of it only, so connections opened at once often hash alike (F-942).
   defp file(files, db) do
-    id = :erlang.phash2(db, 4_294_967_296)
+    id = :erlang.ref_to_list(db)
 
     case files do
       %{^id => file} -> {file, files}
