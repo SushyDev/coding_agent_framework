@@ -43,6 +43,12 @@ defmodule CodingAgentFramework.Mains do
   before any call to it is read (F-739), so the tree holds them and each can start its first
   delegate. `start_main/5` starts one.
 
+  **A busy store at the start** (F-936; `Checkout.tla`'s Busy) does not end `Mains`. A row that
+  `Sessions` answered `{:unknown, _}` for is owed, with the rows after it: `Mains` logs one
+  warning, and tries again each `again_after:` ms. Until all are written, every call answers
+  `{:unknown, :store_busy}` and did nothing, and no checkout is cloned or pulled. A row that
+  `Sessions` refuses ends `Mains` with the refusal's reason.
+
   **A start** (`start_main/5`; the design's `start_main(project, name, brief)`) checks the
   project and its checkout, and that the name is free: no agent row, or a declared main session
   of that project; any other name, and the reserved names `framework` and the operator's, is
@@ -137,8 +143,8 @@ defmodule CodingAgentFramework.Mains do
   `mcp:` (a function of a main session's name answering `{:ok, path}`, its MCP config, as
   `Delegates` takes it), `scheduler:` and `lease:` (the units a start asks for, default
   `%{"seat" => 1}`), `operator:` (a name no main session may take), `interval:` (ms between the
-  checkouts' reads, default 5 000), `again_after:` (ms after a cue's settle a busy store
-  skipped until it settles again, default 5 000), `clone_timeout:` (ms, default 600 000), `intake:` (the
+  checkouts' reads, default 5 000), `again_after:` (ms after a cue's settle, or
+  a start's declare, that a busy store skipped until it is tried again, default 5 000), `clone_timeout:` (ms, default 600 000), `intake:` (the
   host's `Intake`) and `intake_db:` (its file), through which the operator answers a main
   session's held permission request (`answer/5`), `inlet:` (the host's `Inlet`), through which
   the operator interrupts a main session's turn (`interrupt/3`), `press:` (the exit press's
@@ -527,8 +533,11 @@ defmodule CodingAgentFramework.Mains do
       mains = Keyword.get(opts, :mains, %{})
 
       case Enum.find_value(mains, &bad_main(s, &1)) do
-        nil -> {:ok, Map.put(s, :mains, mains), {:continue, :declare}}
-        {:refused, reason} -> {:stop, reason}
+        nil ->
+          {:ok, Map.put(s, :unwritten, Enum.map(mains, &{:declare, &1})), {:continue, :declare}}
+
+        {:refused, reason} ->
+          {:stop, reason}
       end
     else
       {_, reason} -> {:stop, reason}
@@ -574,35 +583,59 @@ defmodule CodingAgentFramework.Mains do
       do: {:refused, {:checkout_taken, p.repo, other}}
   end
 
-  defp declare(s, mains) do
-    Enum.reduce_while(mains, :ok, fn {name, project}, :ok ->
-      declared(Sessions.declare(s.sessions, name, project))
-    end)
+  # Checkout.tla's Declare and Busy (F-936): the rows in order, each answered one dropped, so a
+  # later try repeats none. At the first with no answer the rest stay owed, and one timer brings
+  # the next try; `again` is nil only before the first, so a streak logs one line.
+  defp declare(%{unwritten: []} = s), do: {:noreply, s, {:continue, :start}}
+
+  defp declare(%{unwritten: [row | rest]} = s) do
+    case write_row(s, row) do
+      {:ok, _} ->
+        declare(%{s | unwritten: rest})
+
+      {:unknown, reason} ->
+        if s.again == nil,
+          do:
+            Logger.warning(
+              "mains: #{length(s.unwritten)} main sessions' rows are not written " <>
+                "(#{inspect(reason)}): calls answer store_busy, tried again each #{s.again_after} ms"
+            )
+
+        {:noreply, %{s | again: Queued.again(:busy, s.again, :declare, s.again_after)}}
+
+      {:refused, reason} ->
+        {:stop, reason, s}
+    end
   end
 
-  defp declared({:ok, _}), do: {:cont, :ok}
-  defp declared(other), do: {:halt, other}
+  defp write_row(s, {:declare, {name, project}}), do: Sessions.declare(s.sessions, name, project)
 
   # Each conversation `bin/caf-import` copied with a name becomes a main session's row,
   # stopped, with its session to resume, written by `Sessions` (F-156). Every start reads the
   # manifests again: a row written before answers `:already`, and a refusal (a name another
   # agent holds, a project the config lost) is an act in `Acts` for a person, each start.
-  defp imported(s) do
-    for %{name: name} = entry <- Import.manifest(s.home), is_binary(name) do
-      answer =
-        case Map.fetch(s.projects, entry.project) do
-          {:ok, p} -> Sessions.import_main(s.sessions, name, %{entry | cwd: p.repo})
-          :error -> {:refused, {:unknown_project, entry.project}}
-        end
-
-      case answer do
-        {:ok, :already} -> :ok
-        {:ok, _} -> record(s, "agent:" <> name, :import, :verified, detail: entry.session_id)
-        other -> record(s, "agent:" <> name, :import, :failed, reason: other)
+  defp write_row(s, {:import, %{name: name} = entry}) do
+    answer =
+      case Map.fetch(s.projects, entry.project) do
+        {:ok, p} -> Sessions.import_main(s.sessions, name, %{entry | cwd: p.repo})
+        :error -> {:refused, {:unknown_project, entry.project}}
       end
-    end
 
-    :ok
+    case answer do
+      {:ok, :already} ->
+        answer
+
+      {:ok, _} ->
+        record(s, "agent:" <> name, :import, :verified, detail: entry.session_id)
+        answer
+
+      {:refused, _} ->
+        record(s, "agent:" <> name, :import, :failed, reason: answer)
+        {:ok, :refused}
+
+      {:unknown, _} ->
+        answer
+    end
   end
 
   defp record(%{acts: nil}, _target, _act, _outcome, _fields), do: :ok
@@ -611,19 +644,18 @@ defmodule CodingAgentFramework.Mains do
     do: Acts.record(s.acts, "mains:#{s.host}", target, act, outcome, fields)
 
   # The declared main sessions are rows before any call to this process is read: a tool call
-  # the app sends right after its start may name one, and waits for this. `Grants` reads the
-  # tree from the rows, so a tool call another part reads may find a new main's row missing
-  # until this step ends. An imported conversation's row first (F-156), so a declared name it
-  # takes is stopped, with its session to resume, not declared. A declare that does not answer
-  # `{:ok, _}` stops this process, which its supervisor restarts.
+  # the app sends right after its start may name one, and waits for this first try. While a row
+  # is owed, each call is answered `{:unknown, :store_busy}` (`handle_call/3`): a wait would
+  # have no bound, and an answer from the rows would say that a declared main does not exist.
+  # `Grants` reads the tree from the rows, so a tool call another part reads may find a new
+  # main's row missing until then. An imported conversation's row first (F-156), so a declared
+  # name it takes is stopped, with its session to resume, not declared.
   @impl true
   def handle_continue(:declare, s) do
-    imported(s)
+    imports =
+      for %{name: n} = entry <- Import.manifest(s.home), is_binary(n), do: {:import, entry}
 
-    case declare(s, s.mains) do
-      :ok -> {:noreply, s, {:continue, :start}}
-      {_, reason} -> {:stop, reason, s}
-    end
+    declare(%{s | unwritten: imports ++ s.unwritten})
   end
 
   def handle_continue(:start, s) do
@@ -631,17 +663,22 @@ defmodule CodingAgentFramework.Mains do
     s =
       Enum.reduce(Map.keys(s.projects), s, fn name, s ->
         File.rm_rf(Checkout.clone_path(s.home, s.projects[name].dir))
-        s = put_in(s.checkouts[name].owed, true)
-        step(s, name)
+        put_in(s.checkouts[name].owed, true)
       end)
+
+    # Each project is a step (F-469): one a busy store stops stays owed, for the next `:read`.
+    {_, s} = Skip.steps(__MODULE__, s, Map.keys(s.projects), &step(&2, &1))
 
     for row <- Starts.starting_rows(s.starts, s.host), do: wake(s, row)
     for row <- Starts.with_status(s.starts, s.host, "waiting"), do: wake(s, row)
     Process.send_after(self(), :read, s.interval)
-    {:noreply, settle(s)}
+    {:noreply, __MODULE__ |> Skip.tick(s, &settle/1) |> merged(:settle)}
   end
 
   @impl true
+  # The start settles once the declared rows are written, so a cue before that brings nothing.
+  def handle_cast(:settle, %{unwritten: [_ | _]} = s), do: {:noreply, s}
+
   # F-860 (`CueMerge.tla`): the settle reads the rows afresh, so it answers every cue queued
   # before it.
   def handle_cast(:settle, s) do
@@ -656,7 +693,11 @@ defmodule CodingAgentFramework.Mains do
 
   defp merged(s, _cue), do: s
 
+  # Checkout.tla's Ask (F-936). A landing told now is not lost: the start owes each checkout a pull.
   @impl true
+  def handle_call(_request, _from, %{unwritten: [_ | _]} = s),
+    do: {:reply, {:unknown, :store_busy}, s}
+
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
@@ -1116,6 +1157,7 @@ defmodule CodingAgentFramework.Mains do
      end)}
   end
 
+  def handle_info(:declare, s), do: declare(s)
   def handle_info(:deadline, s), do: {:noreply, settle(s)}
 
   # The one more answer to a queued lease: the start goes on, or is refused.

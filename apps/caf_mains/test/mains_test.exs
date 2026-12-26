@@ -12,6 +12,24 @@ defmodule CodingAgentFramework.MainsTest.NoWaiter do
   def handle_call({:waiter?, _account, _session}, _from, s), do: {:reply, {:ok, false}, s}
 end
 
+defmodule CodingAgentFramework.MainsTest.Answers do
+  @moduledoc false
+  # Plays `Sessions` at a start of `Mains`: tells the test each request, and gives the next of
+  # its answers.
+  use GenServer
+
+  def start_link({test, answers}), do: GenServer.start_link(__MODULE__, {test, answers})
+
+  @impl true
+  def init(s), do: {:ok, s}
+
+  @impl true
+  def handle_call(request, _from, {test, [answer | rest]}) do
+    send(test, {:asked, elem(request, 0), elem(request, 1)})
+    {:reply, answer, {test, rest}}
+  end
+end
+
 defmodule CodingAgentFramework.MainsTest do
   @moduledoc """
   `Mains` over a real `Sessions`, `Inlet`, `Registry`, `Mailbox` and `Scheduler`, real dtach,
@@ -1658,7 +1676,84 @@ defmodule CodingAgentFramework.MainsTest do
 
       assert %{busy: %{streak: 0}} = :sys.get_state(mains)
     end
+
+    # F-936 (`Checkout.tla`'s Busy, Ask and Declare): the hold covers the declare of the start.
+    # Mains stays up, answers each call unknown, and declares once the store is free.
+    test "a start whose declare meets a held store stays up, and declares after it", ctx do
+      # Its table is made first, so the open in Mains' init takes no write lock (F-810).
+      {:ok, table} = Mains.Table.open(ctx.mailbox_db)
+      opts = Keyword.merge(ctx.mains_opts, interval: 600_000, again_after: 50)
+      assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
+
+      {mains, log} =
+        ExUnit.CaptureLog.with_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          mains = mains(%{ctx | mains_opts: opts})
+          ref = Process.monitor(mains)
+          wait = [timeout: scaled(20_000)]
+
+          # The declared main has no row yet: unknown, never `:no_session`.
+          assert {:unknown, :store_busy} = Mains.fix_state(mains, "app-main", wait)
+          assert {:unknown, :store_busy} = Mains.start_main(mains, "app", "app-main", "Go.", wait)
+          assert Agents.get(ctx.agents, "app-main") == nil
+
+          # A second timer comes only after a second try met the held store.
+          :erlang.trace(mains, true, [:receive])
+          for _ <- 1..2, do: assert_receive({:trace, ^mains, :receive, :declare}, scaled(20_000))
+          :erlang.trace(mains, false, [:receive])
+
+          :ok = CodingAgentFramework.Store.let_go(held)
+
+          assert {:ok, %{status: "declared"}} =
+                   await(fn -> Mains.fix_state(mains, "app-main", wait) end, scaled(20_000))
+
+          refute_received {:DOWN, ^ref, _, _, _}
+          mains
+        end)
+
+      # What the start owes after the declare is done too, with no `:read`: its clone.
+      assert {:ok, _} = level(ctx, mains)
+      said = log |> String.split("\n") |> Enum.filter(&(&1 =~ "pid=#{pid_text(mains)} "))
+      assert [line] = Enum.filter(said, &(&1 =~ "rows are not written"))
+      assert line =~ ":store_busy"
+      assert Mains.Table.get(table, "test", "app")
+    end
+
+    # A later try asks only for what is owed, an import before the declare; a refusal then ends
+    # the start by its name.
+    test "an owed import is tried again alone, and a refused declare ends the start", ctx do
+      file = Path.join(ctx.dir, "imports/work/s-epic.json")
+      entry = %{session_id: "s-epic", account: "work", project: "app", name: "app-epic"}
+      write!(file, JSON.encode!(entry))
+
+      answers = [
+        {:unknown, :store_busy},
+        {:ok, %{}},
+        {:unknown, {:timeout, 5_000}},
+        {:refused, {:not_main, "delegate"}}
+      ]
+
+      sessions = start_supervised!({CodingAgentFramework.MainsTest.Answers, {self(), answers}})
+      opts = Keyword.merge(ctx.mains_opts, sessions: sessions, again_after: 50)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        ref = Process.monitor(mains(%{ctx | mains_opts: opts}))
+        assert_receive {:DOWN, ^ref, _, _, {:not_main, "delegate"}}, scaled(10_000)
+      end)
+
+      asked = for _ <- 1..4, do: assert_received({:asked, _, _})
+
+      assert asked ==
+               for(
+                 {kind, name} <- [import_main: "app-epic", declare: "app-main"],
+                 _ <- 1..2,
+                 do: {:asked, kind, name}
+               )
+
+      refute_received {:asked, _, _}
+    end
   end
+
+  defp pid_text(pid), do: pid |> :erlang.pid_to_list() |> to_string()
 
   # The cues the app's `Cues` would hand on: `Mains` settles its starts by the agent rows.
   defp settled(ctx, mains) do

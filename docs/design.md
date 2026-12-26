@@ -1646,6 +1646,11 @@ and a crash is healed by its supervisor, deterministically, from the rows.
     beat) stops on an answer other than `{:ok, _}`, with that answer's reason. That is a crash
     after the start, so its supervisor restarts it, and the later parts with it. A drain's
     reopen logs its outcome and runs on, as F-721 decided ("A stop drains the queue first").
+  - `Mains` stops only on a refusal (F-936, `Checkout.tla`'s `Busy`). A declare answered
+    `{:unknown, _}`, as by a busy store, stays owed with the ones after it. `Mains` logs one
+    warning and tries again each `again_after:`. Until every row is written, each call answers
+    `{:unknown, :store_busy}`, and no checkout is cloned or pulled. A restart gains nothing
+    there: the store is as busy for the next life, and the later parts would go down with it.
   - A healer (`Recoveries`, `AbsentMains`, `Limits`, `StuckBackgrounds`) logs the answer and
     runs on (`Recoveries.Cut`). It acts on nothing until its restart cut is taken, and each of
     its checks asks for the cut again; its checks come at its interval or its cues, so the next
@@ -8630,7 +8635,10 @@ middle of a clone or a pull. Invariants: `NoLostEdit` (a pull discards nothing a
 `WholeCheckout` (nothing uses a cut clone), `Forward` (trunk only fast-forwards); liveness
 `Made` and `CaughtUp` (once landings stop and the checkout stays clean, it holds the remote's
 trunk). Each has a `Break_Checkout_*` configuration: `CloneInPlace`, `ResetHard`, `ClearAfter`
-(a landing during a pull lost), `NoPullAtStart`, `ClearOnDirty`.
+(a landing during a pull lost), `NoPullAtStart`, `ClearOnDirty`. `Checkout_Held` (F-936) has
+another connection hold the store while `Mains` declares its main sessions: `StaysUp`,
+`NamedMains` (no call is told that a declared main does not exist) and the liveness `Declared`,
+with `EndOnBusy`, `CallBeforeRows` and `DropDeclare`.
 
 `Schedule.tla` (F-134, F-135) models the `Scheduler` ("A lease"): durable lease rows, an
 in-memory queue, rotation, deadlines (tick-down timers) and owed answers, monitors lost at a
