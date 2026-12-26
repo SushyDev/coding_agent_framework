@@ -6540,7 +6540,8 @@ agent runs (`hosts:`); every agent is here until a start can go to a host.
 - A build from before this leaves such a row `sending`: its `sent_at` is a time that never comes.
 
 **A `now` order on a node** (F-937, `HostNow.tla`). It is a message that goes in with the answer to the
-agent's next tool call, or as a line at the turn's end when no call comes. The mail sends none yet.
+agent's next tool call, or as a line at the turn's end when no call comes. The mail sends one for each
+`now` message to an agent on another host.
 
 - `Intake` asks `Sessions.Node` in the hook's own process. `Sessions.Node` marks the order `hooked` in
   its store, `Stream` reads the log to its end and puts the message into the turn that runs, and only
