@@ -353,6 +353,11 @@ TwiceOnlyByPerson == \A m \in Msgs : turns[m] + others[m] > 1 => m \in byPerson
 NoSendAfterLate ==
     [][\A m \in lateKnown : hands'[m] = hands[m] /\ others'[m] = others[m]]_vars
 
+\* Such a message also leaves the mail: it does not stay there, due or unknown, with nobody to send
+\* it. One that another agent has can't be taken back (TwiceIsTold).
+LateLeavesMail ==
+    \A m \in Msgs : (m \in lateKnown /\ mail[m] # "other") ~> mail[m] = "done"
+
 \* The sender of each message learns what became of it.
 SenderKnows == \A m \in Msgs : mail[m] = "sent" ~> mail[m] # "sent"
 
