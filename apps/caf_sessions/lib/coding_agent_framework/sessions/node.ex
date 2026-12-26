@@ -24,7 +24,9 @@ defmodule CodingAgentFramework.Sessions.Node do
   the branch. The groups come first, so no commit of theirs comes after the read. No start of the agent
   begins while that act runs.
 
-  An end that is `unknown` says that the agent's process may still run on this host.
+  An end that is `unknown` says that the agent's process may still run on this host. Its run and the
+  order's number are stored with that outcome, so a restart of `Sessions` loses neither, and
+  `ends_owed/2` names the run until its process is gone.
 
   **A start that nobody wants any more is refused**, `given_up` (`model/tla/HostSeat.tla`, rule 5):
   an end `now` of the same agent is stored behind it. The look is in the transaction that begins the
@@ -129,6 +131,32 @@ defmodule CodingAgentFramework.Sessions.Node do
       id -> {:ok, id}
     end
   end
+
+  @doc """
+  The runs on `host` that are owed an end which no order makes any more: one whose last end was told
+  `unknown`, and an orphan, until the row says that no process of it runs. It is read from the
+  node's store `db` alone. `end` is the number of that end, 0 for an orphan with none. `record` is
+  nil when the row names no process.
+
+      Sessions.Node.ends_owed(db, "linux-1")
+      #=> [%{name: "app-fix", socket: "app-fix", run: "5f:17:2", end: 18,
+      #=>    record: %{pid: 4243, start: "Tue Nov 17 09:00:00 2026"}}]
+  """
+  @spec ends_owed(Store.db(), String.t()) :: [map]
+  def ends_owed(db, host) do
+    # A start that is not decided yet has a deadline of its own.
+    for {%{start_order: run} = row, told} <- runs(db, host),
+        row.status not in ["starting" | Table.free()],
+        ended = ended(told["end"], run),
+        ended > 0 or row.status == "orphan" do
+      named? = is_integer(row.pid) and is_binary(row.proc_start)
+      record = if named?, do: %{pid: row.pid, start: row.proc_start}
+      %{name: row.name, socket: row.socket, run: run, end: ended, record: record}
+    end
+  end
+
+  defp ended([run, n], run), do: n
+  defp ended(_none_or_earlier, _run), do: 0
 
   @impl true
   def init(opts) do
@@ -240,12 +268,17 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   # The agents that may have more to tell, though no order of theirs is left.
   defp telling(s) do
-    told = Map.new(Store.query(s.db, "SELECT agent, body FROM agents_told", []), &List.to_tuple/1)
-
-    for %{start_order: key} = row when key != nil <- Table.rows(s.db, s.host),
-        body = JSON.decode!(told[row.name] || "{}"),
-        not (row.status in Table.free() and body["gone"] == key) or Heads.owed(body) != nil,
+    for {%{start_order: key} = row, told} <- runs(s.db, s.host),
+        not (row.status in Table.free() and told["gone"] == key) or Heads.owed(told) != nil,
         do: row.name
+  end
+
+  # Each row that an order made, with what was told of its agent.
+  defp runs(db, host) do
+    told = Map.new(Store.query(db, "SELECT agent, body FROM agents_told", []), &List.to_tuple/1)
+
+    for %{start_order: key} = row when key != nil <- Table.rows(db, host),
+        do: {row, JSON.decode!(told[row.name] || "{}")}
   end
 
   # Steps that need no act are stored one commit at a time until none is left. Then the act that
@@ -442,6 +475,13 @@ defmodule CodingAgentFramework.Sessions.Node do
     ran? = order.kind == "start" and (outcome != :refused or match?({:ran, _}, reason))
     begun = Orders.key(view.store, order)
     told = if ran?, do: Heads.began(told, order, begun, act.boot), else: told
+
+    # `ends_owed/2` reads it.
+    told =
+      if order.kind == "end" and outcome == :unknown and key != nil,
+        do: Map.put(told, "end", [key, order.n]),
+        else: told
+
     told = unsure(told, Orders.uuid(order), outcome)
 
     %{

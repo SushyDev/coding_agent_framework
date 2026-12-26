@@ -379,6 +379,29 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     assert %{end_outcome: "refused", end_reason: "no"} = settled(db, ended, "refused", "no")
   end
 
+  test "a node that could not end a run says why, until the run is gone or ended", %{db: db} do
+    ordered(db, order("start", 1))
+    state(db, "running", "s:1:1")
+    ended = ordered(db, order("end", 2))
+    settled(db, ended, "unknown", "deadline")
+    body = %{"run" => "s:1:1", "tries" => 3, "reason" => "not_dead"}
+    # The give-up came before it.
+    Hosts.fence(db, "mac", "a", 2)
+    reason = ~s(["left",3,"not_dead"])
+
+    assert %{end_outcome: "unknown", end_reason: ^reason, end_fence: 1, gone: false} =
+             told(db, "left", body)
+
+    assert %{end_outcome: nil, end_reason: nil} = gone(db)
+    told(db, "left", body)
+    assert %{end_outcome: "done"} = settled(db, ended, "done")
+    assert apply_fact(db, "left", %{"tries" => 3}, []) == {:refused, {:bad_fact, "left"}}
+
+    # A lost store stays the reason: no `gone` clears it.
+    Hosts.lost(db, "mac", [ended])
+    assert %{end_reason: "store_lost"} = told(db, "left", body)
+  end
+
   # `HostAgents.tla`, rule 8.
   describe "a fact that a person passed over" do
     defp passed(db, kind, more \\ []) do

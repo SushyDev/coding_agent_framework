@@ -16,7 +16,7 @@ is accepted.
 | 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each | `HostSeat.tla`, rule 9 |
 | 7f | `start_delegate` with `host:`, its end, and its report to the parent | – |
 
-Until 7c, the text of an `unknown` end says that the process may still run on that host.
+Since 7c, the node ends by itself the process that an `unknown` end left (`F-891-unit-7c.md`).
 
 ## 7a. The two specs
 

@@ -481,6 +481,79 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     facts_until(ctx, node, &fact(&1, 1))
   end
 
+  # The stop answers at its deadline, and `Sessions` is killed before it wrote that the stop was
+  # late. The next `Sessions` reads a stop that a restart cut, and the row runs again.
+  test "an end that is unknown stays owed when a restart lost the late stop", ctx do
+    Process.exit(ctx.sessions, :kill)
+    ctx = %{ctx | sessions: own_sessions(ctx)}
+    node = start_node(ctx)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &(told?(&1, "turn", 1) && fact(&1, 1)))
+    %{pid: pid, proc_start: start, start_order: run} = row(ctx)
+    assert Sessions.Node.ends_owed(ctx.db, "test") == []
+    assert {:ok, %{status: 0}} = kill(pid, "-STOP")
+    order(ctx, 2, "end", %{"how" => "now"})
+    in_state(ctx.sessions, &match?(%{pending: %{"d1" => %{kind: :stop}}}, &1))
+
+    {:ok, held} = Store.hold(db(ctx))
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    in_state(ctx.sessions, &({:check, "d1"} in &1.owed))
+    send(ctx.sessions, :look)
+    in_state(node, &match?(%{answers: %{"d1" => {2, _, {:unknown, :deadline}}}}, &1))
+    ref = Process.monitor(ctx.sessions)
+    Process.exit(ctx.sessions, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    :ok = Store.let_go(held)
+    assert %{outcome: {2, "unknown"}} = fact(facts_until(ctx, node, &fact(&1, 2)), 2)
+    stop_supervised!(Sessions.Node)
+
+    ctx = %{ctx | sessions: own_sessions(ctx)}
+    {:ok, _} = await(fn -> if row(ctx).status == "running", do: {:ok, :runs} end, 20_000)
+    assert alive?(pid)
+    # The rows alone say nothing of it any more. The stored outcome does.
+    assert Sessions.ends_owed(ctx.sessions) == {:ok, []}
+    record = %{pid: pid, start: start}
+    owed = [%{name: "d1", socket: row(ctx).socket, run: run, end: 2, record: record}]
+    assert Sessions.Node.ends_owed(ctx.db, "test") == owed
+
+    # Its process is gone.
+    kill(pid, "-KILL")
+
+    {:ok, _} =
+      await(
+        fn ->
+          Sessions.cue(ctx.sessions, %{topic: "stream:test"})
+          if row(ctx).status == "stopped", do: {:ok, :stopped}
+        end,
+        scaled(10_000)
+      )
+
+    assert Sessions.Node.ends_owed(ctx.db, "test") == []
+  end
+
+  test "an orphan is owed an end with no order, and a start that is not decided is not", ctx do
+    row = %{host: "test", role: "delegate", account: "work", cwd: ctx.dir, start_order: "5f:1:1"}
+    named = [pid: 7, proc_start: "Sat Nov 7 09:00:00 2026"]
+
+    for {name, status, more} <- [
+          {"left", "orphan", named},
+          {"no-pid", "orphan", []},
+          {"begins", "starting", named},
+          {"runs", "running", named},
+          {"over", "stopped", named}
+        ] do
+      id = Table.starting(ctx.table, Map.merge(row, %{name: name, socket: name}))
+      Table.update(ctx.table, id, [status: status] ++ more)
+    end
+
+    # It would read that none of them runs. The rows need the node's own table beside them.
+    Process.exit(ctx.sessions, :kill)
+    start_node(ctx)
+    owed = for o <- Sessions.Node.ends_owed(ctx.db, "test"), do: {o.name, o.end, o.record}
+    record = %{pid: 7, start: "Sat Nov 7 09:00:00 2026"}
+    assert Enum.sort(owed) == [{"left", 0, record}, {"no-pid", 0, nil}]
+  end
+
   test "a start takes the viewer's size its order names", ctx do
     launch = headless(ctx, :on_message)
 
@@ -523,6 +596,17 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     # The host that runs this test has one.
     assert {:ok, id} = Sessions.Node.boot(programs())
     assert Sessions.Node.boot(programs()) == {:ok, id}
+  end
+
+  # It looks only when the test says so.
+  defp own_sessions(ctx) do
+    child = {Sessions, Keyword.put(ctx.opts, :look, 600_000)}
+    start_supervised!(Supervisor.child_spec(child, id: make_ref(), restart: :temporary))
+  end
+
+  defp in_state(pid, ok?) do
+    read = fn -> if ok?.(:sys.get_state(pid, 20_000)), do: {:ok, :so} end
+    assert {:ok, _} = await(read, scaled(20_000))
   end
 
   defp db(ctx), do: Path.join(ctx.dir, "caf.db")
