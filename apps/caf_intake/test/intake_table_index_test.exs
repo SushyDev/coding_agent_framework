@@ -25,9 +25,7 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     last_read:
       "SELECT max(started_at, coalesce((SELECT max(written_at) FROM intake_events " <>
         "WHERE host = ?1 AND account = ?2), 0)) FROM intake_starts WHERE host = ?1",
-    session:
-      "SELECT #{@columns} FROM intake_events " <>
-        "WHERE host = ?1 AND account = ?2 AND session_id = ?3 ORDER BY id",
+    session: Table.session_statement(),
     newest:
       "SELECT max(written_at) FROM intake_events " <>
         "WHERE host = ?1 AND account = ?2 AND session_id = ?3",
@@ -83,6 +81,43 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
         assert step =~ "USING", "#{name}: #{inspect(plan)}"
       end
     end
+  end
+
+  # F-963: the live panel read some three million rows a minute here, to find one id each time.
+  test "a session's newest event and held requests are read with no walk of its rows" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "session.db"))
+    sql = "EXPLAIN QUERY PLAN " <> Table.session_statement()
+    plan = Enum.map(Store.query(db, sql, ["h", "work", "s1"]), &List.last/1)
+
+    # The newest id comes from the index alone, so no row's body is read for it. The held ones
+    # come by the hold index, which has few rows, and not by one of all the session's requests.
+    assert ["SEARCH intake_events USING COVERING INDEX intake_events_session " <> _] =
+             Enum.filter(plan, &(&1 =~ "intake_events_session"))
+
+    assert ["SEARCH intake_events USING INDEX intake_events_hold (host=? AND hold=?)"] =
+             Enum.filter(plan, &(&1 =~ "intake_events_hold"))
+
+    assert Table.session(db, "h", "work", "s1") == :unread
+    assert Table.start(db, "h", 1, 0) == []
+    assert Table.session(db, "h", "work", "s1") == {:ok, %{last: 0, held: []}}
+
+    put = fn key, event, sid, hold ->
+      row = %{key: key, event: event, session_id: sid, data: "{}", problem: nil, hold: hold}
+      assert {:new, id} = Table.insert(db, "h", "work", row, 2)
+      id
+    end
+
+    first = put.("k1", "PermissionRequest", "s1", "held")
+    _other_event = put.("k2", "PermissionDenied", "s1", "held")
+    decided = put.("k3", "PermissionRequest", "s1", "held")
+    assert Table.move(db, decided, "held", "answered", "allow", 3)
+    second = put.("k4", "PermissionRequest", "s1", "held")
+    last = put.("k5", "PostToolUse", "s1", nil)
+    other = put.("k6", "PermissionRequest", "s2", "held")
+
+    assert Table.session(db, "h", "work", "s1") == {:ok, %{last: last, held: [first, second]}}
+    assert Table.session(db, "h", "work", "s2") == {:ok, %{last: other, held: [other]}}
+    assert Table.session(db, "h", "home", "s1") == {:ok, %{last: 0, held: []}}
   end
 
   # The `Tracker`'s read of every row reads `shown/3`'s statements (F-318). Each searches an
