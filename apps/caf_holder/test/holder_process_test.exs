@@ -381,7 +381,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     {:ok, _} = await(fn -> if File.exists?(Path.join(dir, "pids/#{child}")), do: {:ok, :up} end)
 
     kill(leader, "-KILL")
-    {:ok, :absent} = await(fn -> Holder.state(p.holder, name) end, &(&1 == {:ok, :absent}))
+    {:ok, :absent} = await(fn -> Holder.state(p.holder, name) end, &(&1 == :absent))
     {leader, child}
   end
 
