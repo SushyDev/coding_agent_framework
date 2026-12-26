@@ -42,8 +42,8 @@ environment or login is in an order. The node takes those from its own config.
 |---|---|---|---|
 | `done`, `refused`, `unknown` | the order | the reason | the act's row, with `agents` and `stream_delegates` |
 | `agent` | no | status, reason, session id, account, model, times | `agents` |
-| `turn` | no | the turn's number, its report, error, cost, and the log's offset | the stream's fold |
-| `gone` | no | the reason, and the uuids that were never claimed | `agents` and the fold, once the log is read to its end |
+| `turn` | no | the turn's number and id, its messages, report and error, and the log's offset. No cost (F-891-unit-4e5, new-1) | the stream's fold |
+| `gone` | no | the reason, the uuids that read undelivered, and those whose turn had no result. Which were never claimed is in their orders' outcomes | `agents` and the fold, once the log is read to its end |
 | `accounts` | no | the names of the node's accounts | the node's config |
 | `login` | no | as today | `logins` |
 
