@@ -541,12 +541,14 @@ defmodule CodingAgentFramework.RegistryTest do
         end)
       end
 
-      skips =
-        TestHost.skips_of(reg, "Registry", fn ->
-          send(reg, :tick)
-          {:ok, 1} = skipped.(1)
-          send(reg, :tick)
-          {:ok, 2} = skipped.(2)
+      {skips, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          TestHost.skips_of(reg, "Registry", fn ->
+            send(reg, :tick)
+            {:ok, 1} = skipped.(1)
+            send(reg, :tick)
+            {:ok, 2} = skipped.(2)
+          end)
         end)
 
       assert skips == 1
