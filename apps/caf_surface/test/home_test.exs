@@ -118,6 +118,14 @@ defmodule CodingAgentFramework.HomeTest do
     {counts, Enum.reject(files, &String.ends_with?(&1, ["-wal", "-shm"]))}
   end
 
+  # `Settings` makes its table in a pass of its own process, which can end its write after the
+  # tree has stopped. No pass runs once the first is done, so nothing is written after a stop.
+  defp settings_passed(sup) do
+    settings = CodingAgentFramework.parts(sup).settings
+    pass = fn -> if state_of(settings).pass, do: {:not_yet, :pass}, else: {:ok, :passed} end
+    assert {:ok, :passed} = await(pass, scaled(20_000))
+  end
+
   # The mark as the database holds it, none before a tree has started.
   defp mark(c) do
     {:ok, rows} =
@@ -178,7 +186,9 @@ defmodule CodingAgentFramework.HomeTest do
       {full, less} = {agentful(ctx.dir, home), agentless(home)}
       {own, other} = if unquote(kind) == :agents, do: {full, less}, else: {less, full}
 
-      start(own)
+      sup = start(own)
+      # Only a tree with agents has the part.
+      if unquote(kind) == :agents, do: settings_passed(sup)
       stop(own)
       before = state(own)
 

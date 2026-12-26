@@ -75,10 +75,11 @@ defmodule CodingAgentFramework.RecordsEventsTest do
 
   defp settle(ctx, id, status), do: Store.update(ctx.delegates, "delegates", id, status: status)
 
-  # A cue of `Delegates`, and a call that answers once its read is done.
+  # A cue of `Delegates`, and a read of the part's state, which answers once the cue's read is
+  # done. A call of `Records` would give up after its own 5 s, which a loaded host can pass.
   defp cue(r) do
     Records.cue(r, %{topic: "delegates:#{@host}"})
-    {:ok, _} = Records.list(r, %{})
+    _ = state_of(r)
     :ok
   end
 

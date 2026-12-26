@@ -100,8 +100,8 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
     :ok = Store.let_go(held)
     second = sessions(ctx)
 
-    assert {:ok, %{answers: %{trust: %{mark: "cut"}}}} = await(fn -> marked(ctx, "cut") end)
-    _ = :sys.get_state(second, scaled(10_000))
+    # The cut is read from `Acts`: the row's dialog, with its mark, is gone once the start goes on.
+    assert {:ok, :adopted} = await(fn -> adopted(second) end, scaled(20_000))
     assert {:ok, [cut]} = Acts.rows(ctx.acts, act: "answer_startup")
     assert %{status: "settled", outcome: "unknown", reason: "cut"} = cut
 
@@ -216,6 +216,17 @@ defmodule CodingAgentFramework.SessionsDialogBusyTest do
       end,
       scaled(20_000)
     )
+  end
+
+  # A loaded host's store may be busy as `Sessions` adopts. The adopt is then owed until the next
+  # look, which these tests put off, so it is sent again here.
+  defp adopted(sessions) do
+    if :adopt in state_of(sessions).owed do
+      send(sessions, :adopt)
+      {:not_yet, :owed}
+    else
+      {:ok, :adopted}
+    end
   end
 
   defp marked(ctx, mark) do
