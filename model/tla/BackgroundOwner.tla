@@ -10,9 +10,22 @@
 (* command, with no wake. It wakes the session only for a command still    *)
 (* running a short bound after the park.                                   *)
 (*                                                                         *)
-(* A command that runs on is named again at every bound (1 h, 2 h, 4 h),   *)
-(* from the second on also to whom the agent answers to: its parent, or    *)
-(* the operator. An agent or the operator may say to keep it, for a time.  *)
+(* A command that runs on is named after an hour, then again 1 h, 2 h and  *)
+(* 4 h after the last notice, so never twice within an hour. From the      *)
+(* second notice on it is also named to whom the agent answers to: its     *)
+(* parent, or the operator. An agent or the operator may say to keep it,   *)
+(* for a time.                                                             *)
+(*                                                                         *)
+(* A command whose run waits in the queue, or whose job is not over, is    *)
+(* not named (F-918). Its hour counts from the pass that first reads its   *)
+(* run over. The row keeps what was last read (`row`) and since when       *)
+(* (`base`), so a restart starts that hour late, never early. A read with  *)
+(* no answer is not a wait: the first one starts the hour again, once, and *)
+(* a notice after that hour says that it is not known. The first answer    *)
+(* after it that says "over" gives the full hour too, since the run may    *)
+(* have just ended. A run that was read over stays so through a read with  *)
+(* no answer, so reads that fail now and then never put a notice off for   *)
+(* ever.                                                                   *)
 (*                                                                         *)
 (* The framework ends no work on its own. A person's stop ends any         *)
 (* command: TERM, then KILL, each by pid and start time, since a pid alone *)
@@ -28,15 +41,19 @@
 (* list a command before that command's own hook is heard. Its hook then   *)
 (* still says who owns it.                                                 *)
 (*                                                                         *)
-(* Models CodingAgentFramework.Backgrounds and its table, and the blockers *)
-(* of CodingAgentFramework.Mover's drain: the shape is in                  *)
-(* docs/build-notes/F-888.md.                                              *)
+(* Models CodingAgentFramework.Backgrounds and its table, the open runs    *)
+(* that CodingAgentFramework.Runs.Open reads, and the blockers of          *)
+(* CodingAgentFramework.Mover's drain: the shape is in                     *)
+(* docs/build-notes/F-888.md and F-918.md.                                 *)
 (*                                                                         *)
 (* Left abstract: the move's own phases (Move.tla): here it is asked, and  *)
 (* done once nothing runs. A tell's two writes (HeldWait.tla's Tell), and  *)
 (* the way of a stored notice to its session (Delivery.tla). Who may stop  *)
 (* or keep (Grants). A host whose processes cannot be read. A child that   *)
-(* left its command's group. A process that KILL does not end.             *)
+(* left its command's group. A process that KILL does not end. How a run is *)
+(* tied to its command (its wrapper's pid and start time). A run that      *)
+(* starts between a pass's read and its notice: a pass is one step. A run  *)
+(* that starts and ends between two passes, which no pass reads.           *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_BackgroundOwner_<value>.cfg that TLC must fail.             *)
@@ -47,13 +64,13 @@ CONSTANTS
     Commands,     \* the background commands, each started once at most
     Subagents,
     With,         \* the parts this configuration runs (see Parts)
-    MaxAge,       \* how many of a command's bounds may pass
+    MaxAge,       \* how many notices that it runs on a command may have
     MaxCrashes,   \* the framework's restarts
     MaxMoves,
     MaxReplaced,  \* how often the session's process dies with commands open
     Break         \* "none", or the guard removed (see Breaks)
 
-Parts == {"age", "keep", "stop", "declare"}
+Parts == {"age", "keep", "stop", "declare", "runs"}
 
 Breaks == {
     "none",
@@ -61,8 +78,15 @@ Breaks == {
     "WakeAtPark",        \* every park wakes the session
     "NotedPerSubagent",  \* a park is told once per subagent, not per command
     "NeverWakes",        \* a command left past the short bound wakes no one
-    "NamedOnce",         \* only the first bound is named
-    "NamedToAgentOnly",  \* the later bounds are not told to its parent
+    "NamedOnce",         \* a command is named once and never again
+    "NamedToAgentOnly",  \* the later notices are not told to its parent
+    "BoundsFromStart",   \* the bounds count from the start, not the last notice
+    "WaitNamed",         \* a command whose run is open is named all the same
+    "OverNeverNamed",    \* a run once read open is never read over
+    "SilentWaits",       \* a read with no answer counts as an open run
+    "SilentTells",       \* a read with no answer starts no hour
+    "SilentThenOver",    \* the first answer after silence starts no hour
+    "RestartForgets",    \* what was read of the run is only in memory
     "KeepIgnored",       \* a kept command is named all the same
     "KeepForever",       \* a keep has no end
     "TermOnly",          \* a stop sends no KILL
@@ -79,6 +103,8 @@ Breaks == {
 
 ASSUME Break \in Breaks
 ASSUME With \subseteq Parts
+
+Bound == 2  \* an hour, in ticks: a notice can come late within one
 
 Session == "session"
 Owners == Subagents \cup {Session}
@@ -98,8 +124,16 @@ VARIABLES
     noted,     \* the commands whose park the session was told, with no wake
     late,      \* the commands past the short bound of the present park
     woke,      \* the commands the session was woken for
-    age,       \* c -> how many of its bounds passed
-    named,     \* c -> the last bound it was named at
+    run,       \* c -> its run: "none", "open" (queued, or its job goes) or "over"
+    mute,      \* the runs cannot be read now
+    heard,     \* ghost: the commands whose open run a pass has read
+    row,       \* c -> its run as last read: "none", "open", "unread" or "over"
+    base,      \* c -> ticks since its hour began, no more than Bound
+    last,      \* c -> ticks since its last notice, no more than Longest
+    read,      \* ghost, c -> ticks since a pass last read its run open
+    over,      \* ghost, c -> ticks since a run that was read open ended
+    age,       \* c -> ticks since its start, which only BoundsFromStart reads
+    named,     \* c -> how often it was named
     up,        \* the commands named to the agent's parent too
     kept,      \* the commands someone said to keep, until a time
     stop,      \* c -> a person's stop: "none", "asked", "termed" or its answer
@@ -120,7 +154,9 @@ agents == <<sub, known>>
 text == <<starter, declared, looks>>
 record == <<owner, hook, told>>
 parks == <<noted, woke>>
-bounds == <<age, named, up, kept>>
+runs == <<run, mute, heard>>
+clocks == <<base, last, read, over, age>>
+bounds == <<runs, row, clocks, named, up, kept>>
 stops == <<stop, asked>>
 waits == <<held, aim>>
 signals == <<hit, cut>>
@@ -129,6 +165,13 @@ framework == <<tree, crashes>>
 
 vars == <<agents, proc, text, left, record, parks, late, bounds, stops, waits,
           reused, signals, moving, replaced, framework>>
+
+\* The time from notice `n` to the next one doubles: 1 h, 2 h, 4 h.
+Gap(n) == IF n = 0 THEN 0 ELSE Bound * 2 ^ (n - 1)
+Longest == Bound * 2
+ASSUME \A n \in 0..(MaxAge - 1) : Gap(n) <= Longest
+
+Min(a, b) == IF a < b THEN a ELSE b
 
 Running == {c \in Commands : proc[c] = "running"}
 Parked(c) == starter[c] \in Subagents /\ sub[starter[c]] = "parked"
@@ -147,7 +190,11 @@ Init ==
     /\ hook = {}
     /\ told = [c \in Commands |-> "no"]
     /\ noted = {} /\ late = {} /\ woke = {}
-    /\ age = [c \in Commands |-> 0] /\ named = age
+    /\ run = [c \in Commands |-> "none"] /\ row = run
+    /\ mute = FALSE /\ heard = {}
+    /\ age = [c \in Commands |-> 0] /\ named = age /\ base = age
+    /\ last = [c \in Commands |-> Longest]
+    /\ read = [c \in Commands |-> Bound] /\ over = read
     /\ up = {} /\ kept = {}
     /\ stop = [c \in Commands |-> "none"] /\ asked = {}
     /\ held = {} /\ aim = {} /\ reused = {}
@@ -281,35 +328,114 @@ Adopt(c) ==
 -----------------------------------------------------------------------------
 (* The framework: bounds and a keep *)
 
-BoundPasses(c) ==
-    /\ "age" \in With
-    /\ proc[c] = "running" /\ age[c] < MaxAge
-    /\ age' = [age EXCEPT ![c] = @ + 1]
-    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, named, up, kept,
-                   stops, waits, reused, signals, moving, replaced, framework>>
+\* A tick passes, also while the framework is down.
+TimePasses(c) ==
+    /\ "age" \in With /\ proc[c] = "running"
+    /\ base' = [base EXCEPT ![c] = IF row[c] = "open" THEN 0 ELSE Min(@ + 1, Bound)]
+    /\ last' = [last EXCEPT ![c] = Min(@ + 1, Longest)]
+    /\ read' = [read EXCEPT ![c] = Min(@ + 1, Bound)]
+    /\ over' = [over EXCEPT ![c] = IF c \in heard THEN 0 ELSE Min(@ + 1, Bound)]
+    /\ age' = IF Break = "BoundsFromStart"
+                THEN [age EXCEPT ![c] = Min(@ + 1, Longest)] ELSE age
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, runs, row, named,
+                   up, kept, stops, waits, reused, signals, moving, replaced,
+                   framework>>
 
-\* Bounds that passed while it was kept, or the framework down, are one name.
-Name(c) ==
-    /\ tree = "up" /\ proc[c] = "running" /\ named[c] < age[c]
+\* The command asks for a run. It may ask again once that one is over.
+RunOpens(c) ==
+    /\ "runs" \in With /\ proc[c] = "running" /\ run[c] # "open"
+    /\ run' = [run EXCEPT ![c] = "open"]
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, mute, heard, row,
+                   clocks, named, up, kept, stops, waits, reused, signals, moving,
+                   replaced, framework>>
+
+RunEnds(c) ==
+    /\ proc[c] = "running" /\ run[c] = "open"
+    /\ run' = [run EXCEPT ![c] = "over"]
+    /\ over' = IF c \in heard THEN [over EXCEPT ![c] = 0] ELSE over
+    /\ heard' = heard \ {c}
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, mute, row, base,
+                   last, read, age, named, up, kept, stops, waits, reused, signals,
+                   moving, replaced, framework>>
+
+\* The Scheduler or the follow stops answering, or answers again.
+MuteTurns ==
+    /\ "runs" \in With /\ mute' = ~mute
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, run, heard, row,
+                   clocks, named, up, kept, stops, waits, reused, signals, moving,
+                   replaced, framework>>
+
+\* What a pass reads of its run. A command with no wrapper needs no read.
+Answer(c) ==
+    CASE run[c] = "none"                         -> "clear"
+      [] run[c] # "none" /\ mute                 -> "silent"
+      [] run[c] = "open" /\ ~mute                -> "open"
+      [] run[c] = "over" /\ ~mute                -> "clear"
+
+\* The row after an answer.
+RowAfter(c, answer) ==
+    CASE answer = "open" ->
+           IF Break = "WaitNamed" THEN row[c] ELSE "open"
+      [] answer = "silent" ->
+           IF Break = "SilentWaits" THEN "open"
+           ELSE IF row[c] = "over" THEN "over" ELSE "unread"
+      [] answer = "clear" ->
+           IF row[c] = "none" THEN "none"
+           ELSE IF Break = "OverNeverNamed" /\ row[c] = "open" THEN "open"
+           ELSE "over"
+
+\* Its hour begins again as the row changes, and stays at its start while open.
+BaseAfter(c, new) ==
+    IF new = "open" THEN 0
+    ELSE IF new = row[c] THEN base[c]
+    ELSE IF Break = "SilentTells" /\ new = "unread" THEN Bound
+    ELSE IF Break = "SilentThenOver" /\ row[c] = "unread" THEN base[c]
+    ELSE 0
+
+\* A command is named once its hour has passed, and the gap since its last
+\* notice. One held back while it was kept, or the framework down, is one.
+Due(c, new) ==
+    /\ named[c] < MaxAge
+    /\ new # "open"
+    /\ IF Break = "BoundsFromStart"
+         THEN age[c] >= Bound * 2 ^ named[c]
+         ELSE BaseAfter(c, new) >= Bound /\ last[c] >= Gap(named[c])
     /\ c \notin kept \/ Break = "KeepIgnored"
     /\ Break = "NamedOnce" => named[c] = 0
-    /\ named' = [named EXCEPT ![c] = age[c]]
-    /\ up' = IF age[c] > 1 /\ Break # "NamedToAgentOnly" THEN up \cup {c} ELSE up
-    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, age, kept, stops,
-                   waits, reused, signals, moving, replaced, framework>>
+
+\* One pass over a command: its run is read, its row written, and it is named.
+Pass(c) ==
+    /\ "age" \in With /\ tree = "up" /\ proc[c] = "running"
+    /\ LET answer == Answer(c)
+           new == RowAfter(c, answer)
+       IN  /\ row' = [row EXCEPT ![c] = new]
+           /\ base' = [base EXCEPT ![c] = BaseAfter(c, new)]
+           /\ heard' = IF answer = "open" THEN heard \cup {c} ELSE heard
+           /\ read' = IF answer = "open" THEN [read EXCEPT ![c] = 0] ELSE read
+           /\ IF Due(c, new)
+                THEN /\ named' = [named EXCEPT ![c] = @ + 1]
+                     /\ last' = [last EXCEPT ![c] = 0]
+                     /\ up' = IF named[c] > 0 /\ Break # "NamedToAgentOnly"
+                                THEN up \cup {c} ELSE up
+                ELSE UNCHANGED <<named, last, up>>
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, run, mute, over,
+                   age, kept, stops, waits, reused, signals, moving, replaced,
+                   framework>>
 
 Keep(c) ==
     /\ "keep" \in With
     /\ tree = "up" /\ proc[c] = "running" /\ c \notin kept
     /\ kept' = kept \cup {c}
-    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, age, named, up,
-                   stops, waits, reused, signals, moving, replaced, framework>>
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, runs, row, clocks,
+                   named, up, stops, waits, reused, signals, moving, replaced,
+                   framework>>
 
 KeepEnds(c) ==
     /\ Break # "KeepForever"
     /\ c \in kept /\ kept' = kept \ {c}
-    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, age, named, up,
-                   stops, waits, reused, signals, moving, replaced, framework>>
+    /\ UNCHANGED <<agents, proc, text, left, record, parks, late, runs, row, clocks,
+                   named, up, stops, waits, reused, signals, moving, replaced,
+                   framework>>
 
 -----------------------------------------------------------------------------
 (* A person's stop *)
@@ -421,8 +547,13 @@ Crash ==
                  ELSE stop
     \* A hook not heard by now is lost.
     /\ hook' = {}
-    /\ UNCHANGED <<agents, proc, text, left, owner, told, parks, late, bounds, asked,
-                   held, reused, signals, moving, replaced>>
+    /\ IF Break = "RestartForgets"
+         THEN /\ row' = [c \in Commands |-> "none"]
+              /\ base' = [c \in Commands |-> Bound]
+         ELSE UNCHANGED <<row, base>>
+    /\ UNCHANGED <<agents, proc, text, left, owner, told, parks, late, runs, last,
+                   read, over, age, named, up, kept, asked, held, reused, signals,
+                   moving, replaced>>
 
 Recover ==
     /\ tree = "down" /\ tree' = "up"
@@ -436,22 +567,24 @@ Next ==
          \/ \E a \in Owners : Start(c, a)
          \/ Ends(c) \/ PidTaken(c)
          \/ Record(c) \/ NotePark(c) \/ ShortBoundPasses(c) \/ WakeFor(c) \/ Adopt(c)
-         \/ BoundPasses(c) \/ Name(c) \/ Keep(c) \/ KeepEnds(c)
+         \/ TimePasses(c) \/ RunOpens(c) \/ RunEnds(c) \/ Pass(c)
+         \/ Keep(c) \/ KeepEnds(c)
          \/ StopAsk(c) \/ StopTerm(c) \/ StopKill(c)
          \/ Store(c) \/ Aim(c) \/ Signal(c)
     \/ \E a \in Subagents : TurnEnds(a) \/ Learn(a)
     \/ \E S \in SUBSET Commands : Replaced(S)
-    \/ MoveAsked \/ MoveDone \/ MoveGivenUp \/ Crash \/ Recover
+    \/ MuteTurns \/ MoveAsked \/ MoveDone \/ MoveGivenUp \/ Crash \/ Recover
 
-\* No fairness on what the session or a person does, on a command's end, on a
-\* bound, or on a move's ask or give-up. The framework's own steps go on.
+\* No fairness on what the session or a person does, on a command's or a run's
+\* end, on a read that answers again, or on a move's ask or give-up. Time and
+\* the framework's own steps go on.
 Fairness ==
     /\ WF_vars(Recover) /\ WF_vars(MoveDone)
     /\ \A a \in Subagents : WF_vars(Learn(a))
     /\ \A c \in Commands :
          /\ WF_vars(Record(c)) /\ WF_vars(Adopt(c))
          /\ WF_vars(NotePark(c)) /\ WF_vars(WakeFor(c))
-         /\ WF_vars(Name(c)) /\ WF_vars(KeepEnds(c))
+         /\ WF_vars(TimePasses(c)) /\ WF_vars(Pass(c)) /\ WF_vars(KeepEnds(c))
          /\ WF_vars(StopTerm(c)) /\ WF_vars(StopKill(c))
          /\ WF_vars(Store(c)) /\ WF_vars(Aim(c)) /\ WF_vars(Signal(c))
 
@@ -468,8 +601,12 @@ TypeOK ==
     /\ owner \in [Commands -> Owners \cup {"none"}]
     /\ told \in [Commands -> {"no", "own", "left"}]
     /\ UNION {declared, looks, left, hook, noted, late, woke, up, kept, asked, held,
-              aim, reused, cut, missed} \subseteq Commands
-    /\ age \in [Commands -> 0..MaxAge] /\ named \in [Commands -> 0..MaxAge]
+              aim, reused, cut, missed, heard} \subseteq Commands
+    /\ run \in [Commands -> {"none", "open", "over"}] /\ mute \in BOOLEAN
+    /\ row \in [Commands -> {"none", "open", "unread", "over"}]
+    /\ {base, read, over} \subseteq [Commands -> 0..Bound]
+    /\ {last, age} \subseteq [Commands -> 0..Longest]
+    /\ named \in [Commands -> 0..MaxAge]
     /\ stop \in [Commands -> {"none", "forgotten"} \cup StopWay \cup StopAnswers]
     /\ hit \in BOOLEAN
     /\ move \in {"none", "asked"} /\ moves \in 0..MaxMoves
@@ -491,7 +628,7 @@ EndedIsHeld == aim \subseteq held
 \* A stop answers only once its command is gone.
 StopIsTrue == \A c \in Commands : stop[c] \in StopAnswers => proc[c] = "gone"
 
-\* From the second bound on, the agent's parent is told too.
+\* From the second notice on, the agent's parent is told too.
 ParentIsTold == \A c \in Commands : named[c] > 1 => c \in up
 
 \* A recorded owner is who started it, or the session once it was told.
@@ -538,10 +675,28 @@ NoneOrphaned ==
                 /\ told[c] # "no" \/ starter[c] = Session
                 /\ c \in left => told[c] = "left"
 
-\* Every bound that passes is named, not only the first.
+\* A command whose run is read open is not named.
+WaitIsQuiet ==
+    [][\A c \in Commands : run[c] = "open" /\ ~mute => named'[c] = named[c]]_vars
+
+\* Each notice comes a full gap after the last one, so never two in an hour.
+GapsGrow ==
+    [][\A c \in Commands : named'[c] # named[c] => last[c] >= Gap(named[c])]_vars
+
+\* A command whose run ended has a full hour before it is named, through a
+\* restart too. With no answer, it has a full hour since the run was read open.
+FullHour ==
+    [][\A c \in Commands :
+         named'[c] # named[c] =>
+           IF mute THEN read[c] >= Bound ELSE over[c] >= Bound]_vars
+
+\* A command that runs on is named again and again, not only once. Only a keep
+\* or a run that is read open holds a notice back; a read with no answer does
+\* not for ever.
 EveryBoundNamed ==
     \A c \in Commands : \A n \in 1..MaxAge :
-        age[c] >= n ~> (named[c] >= n \/ Quiet(c))
+        (proc[c] = "running" /\ named[c] = n - 1)
+          ~> (named[c] >= n \/ Quiet(c) \/ (run[c] = "open" /\ ~mute))
 
 KeepHasEnd == \A c \in Commands : c \in kept ~> c \notin kept
 
