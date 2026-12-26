@@ -214,6 +214,18 @@ defmodule CodingAgentFramework.HostGit.Starts do
   defp after_word?(_row, _began), do: false
 
   @doc """
+  No agent ever ran for the start, so its branch is where it was asked to begin, and that commit is here. A
+  start that has an end keeps it. In the caller's transaction.
+  """
+  @spec never_ran(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def never_ran(db, id) do
+    change_within(db, id, fn
+      %{ended: nil, base: base} -> {:ok, ended: base, got: base, awaits: 0}
+      _row -> {:ok, []}
+    end)
+  end
+
+  @doc """
   `Says`: a person looked on the host, and nothing of the agent runs there. A start with no end gets it from
   the next fetch that begins now. It is on the row, so a restart loses nothing. One that was ordered to go on
   may have run, so an earlier end does not count. Another start with an end keeps it. In the caller's

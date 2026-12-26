@@ -298,6 +298,24 @@ fetching, release, removal and the symptoms are the next parts.
 
 It adds no step to the models: the git steps are `HostGit.tla`'s, and the order is `Grant` of `HostSeat.tla`.
 
+## 7e, fifth commit. The end that a node tells
+
+`HostSeats.apply_fact/4` gives a `head` to `Starts.told/3`, in the link's transaction.
+
+- *By its run.* The row keeps `run_n`, the number of the order that began the last run, or may have. A run's key
+  has that number. So a head of an earlier run counts for nothing, and one of a start that was given up finds its
+  own row, though `host_agents` has a newer start under that name.
+- *A head that is refused* is one line in the log, with both commits.
+- *A head that will never come* (`final`: the branch or the tree is not there) leaves the end to a person's word. One
+  that is `held` still comes.
+- *No agent ever ran* (`run_n` is nil): the end is the base (`Starts.never_ran/2`). That is a first start that was
+  refused with no run, given up or not, and one that was stopped after its tree was prepared. After a run, a
+  later refused start says nothing about the branch, and the head of the last run is the end.
+
+**For the symptoms**, with those named above: `tree_gone`. The agent was not done, and what it had not committed is
+gone with its tree. A person reads the agent, the host and the last commit that is known. In 7f the parent is told
+the same.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it

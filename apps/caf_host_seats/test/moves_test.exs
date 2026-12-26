@@ -368,6 +368,16 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     assert %{use: 1, again: nil} = Starts.get(c.db, id)
   end
 
+  test "a crash after the host said that the tree is gone is made up for by the next pass", c do
+    {id, moves} = gone(c)
+    {:ok, %{use: use}} = Starts.again(c.db, id)
+    {:ok, _} = Starts.marked(c.db, id, {use, :gone})
+    assert %{state: "waiting"} = HostSeats.get(c.db, id)
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    assert %{state: "over", reason: "tree_gone"} = HostSeats.get(c.db, id)
+  end
+
   test "a resume whose tree is gone is over, and keeps the end it had", c do
     {id, moves} = gone(c)
     checkout = Path.join(c.dir, "mac/caf/checkouts/app.git")

@@ -26,8 +26,11 @@ defmodule CodingAgentFramework.HostSeats do
     `["left", tries, reason]` once the node gave up on ending the process, and `["passed", what]` after
     a person passed over a fact.
 
-  - `headless`: no `head` of the start's last run comes by itself any more, since a person passed over it or
-    the host lost its store. So its end is a person's word (`word/2`).
+  - `run_n`: the number of the order that began the start's last run, or may have. A `head` names its run by it,
+    so one of an earlier run counts for nothing, and one of a start that was given up still finds its row. With
+    nil no agent ever ran for the start.
+  - `headless`: no `head` of the start's last run comes by itself any more, since a person passed over it,
+    the host lost its store, or its node said that no commit will come. So its end is a person's word (`word/2`).
 
   An agent's name is unique among the starts of all hosts that wait or are ordered. `ask/3` checks the
   names and the parent's cap of this host too, through two functions of the caller, in the transaction
@@ -50,12 +53,14 @@ defmodule CodingAgentFramework.HostSeats do
       #=> {:ok, [12]} | {:refused, {:waits, {:cap, 4, ["app-fix", …]}}}
   """
 
+  require Logger
+
   alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.Sessions.{Hosts, Orders}
   alias CodingAgentFramework.Store
 
   @flags ~w(seat prepared resumed lost headless)a
-  @columns ~w(id host agent project branch parent state reason since fence ending doubt at)a ++
+  @columns ~w(id host agent project branch parent state reason since fence ending doubt run_n at)a ++
              @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
@@ -63,7 +68,7 @@ defmodule CodingAgentFramework.HostSeats do
     state TEXT NOT NULL, reason TEXT, since INTEGER, seat INTEGER NOT NULL DEFAULT 0,
     fence INTEGER NOT NULL, ending TEXT, doubt TEXT, prepared INTEGER NOT NULL DEFAULT 0,
     resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0,
-    headless INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, at INTEGER NOT NULL);
+    headless INTEGER NOT NULL DEFAULT 0, run_n INTEGER, body TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
     WHERE state IN ('waiting', 'ordered');
   CREATE INDEX IF NOT EXISTS host_seats_agent ON host_seats (agent, fence);
@@ -351,9 +356,9 @@ defmodule CodingAgentFramework.HostSeats do
   @spec stop(db, pos_integer, :after_messages | :now) :: [map]
   def stop(db, id, how) when how in [:after_messages, :now] do
     case there!(db, id) do
-      %{state: "waiting", prepared: prepared?} ->
+      %{state: "waiting", prepared: prepared?} = row ->
         {:ok, _} = if prepared?, do: Starts.stays(db, id), else: Starts.give_up_within(db, id)
-        over(db, id, "stopped")
+        ended(db, row, "stopped")
         []
 
       %{state: "ordered"} = row ->
@@ -441,42 +446,66 @@ defmodule CodingAgentFramework.HostSeats do
     with {:ok, _, _} = answer <- Hosts.apply_fact(db, own, host, fact) do
       for %{lost: false} = row <- there(db, host, fact) do
         {:ok, _} = hears(db, row, fact)
-        told(db, row, fact)
+        told(db, get(db, row.id), fact)
       end
 
+      for row <- of_run(db, host, fact), do: head(db, row, fact.body)
       answer
     end
   end
 
+  # The start whose last run a `head` names, over or not. A store that was lost numbers from 1 again.
+  defp of_run(db, host, %{kind: "head", agent: agent, fence: fence, body: %{"run" => run}}) do
+    where = "host = ?1 AND agent = ?2 AND fence = ?3 AND run_n = ?4 AND lost = 0"
+    select(db, where, [host, agent, fence, Orders.number(run)])
+  end
+
+  defp of_run(_db, _host, _fact), do: []
+
+  defp head(db, row, %{"commit" => commit}) do
+    # An end that is known is never changed in silence: its commit may be landing.
+    with {:refused, why} <- Starts.told(db, row.id, commit) do
+      Logger.warning(
+        "host seats: #{row.host} told #{inspect(commit)} as the end of start #{row.id}, " <>
+          "#{row.agent}; refused: #{inspect(why)}"
+      )
+    end
+  end
+
+  # The branch or its worktree is not there.
+  defp head(db, row, %{"final" => true}), do: set(db, row.id, headless: 1)
+  # Processes are left, or the host does not say. The commit still comes.
+  defp head(_db, _row, _body), do: :ok
+
   # A resume that was refused with no process run leaves the end of the run before.
   defp hears(db, row, %{kind: kind, order: %{kind: "start"}} = fact) do
     case {kind, JSON.decode(fact.body["reason"] || "")} do
-      {"refused", {:ok, ["ran" | _]}} -> ran(db, row)
+      {"refused", {:ok, ["ran" | _]}} -> ran(db, row, fact.order)
       {"refused", _} -> Starts.stays(db, row.id)
-      _done_or_unknown -> ran(db, row)
+      _done_or_unknown -> ran(db, row, fact.order)
     end
   end
 
   defp hears(_db, row, _fact), do: {:ok, row}
 
   # The new run tells a head of its own.
-  defp ran(db, row) do
-    set(db, row.id, headless: 0)
+  defp ran(db, row, %{n: n}) do
+    set(db, row.id, headless: 0, run_n: n)
     Starts.ran(db, row.id)
   end
 
   defp there(db, host, %{agent: agent, fence: fence}),
     do: select(db, "host = ?1 AND agent = ?2 AND fence = ?3 AND #{@there}", [host, agent, fence])
 
-  defp told(db, row, %{kind: "done", order: %{kind: "end"}}), do: over(db, row.id, "ended")
+  defp told(db, row, %{kind: "done", order: %{kind: "end"}}), do: ended(db, row, "ended")
 
   defp told(db, row, %{kind: "refused", order: %{kind: "end"}, body: %{"reason" => "no_session"}}),
-       do: over(db, row.id, "ended")
+       do: ended(db, row, "ended")
 
   defp told(db, %{ending: nil} = row, %{kind: "refused", order: %{kind: "start"}, body: body}) do
     case JSON.decode(body["reason"] || "") do
       {:ok, ["commit", _]} -> again(db, row, body["reason"], [])
-      _ -> over(db, row.id, body["reason"])
+      _ -> ended(db, row, body["reason"])
     end
   end
 
@@ -500,6 +529,13 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   defp told(_db, _row, _fact), do: :ok
+
+  # The base is the end only when no agent ever ran in the tree. After one did, the head of its run is.
+  defp ended(db, row, reason) do
+    # One that was told gone did run, whatever became of its order.
+    if row.run_n == nil and not row.resumed, do: {:ok, _} = Starts.never_ran(db, row.id)
+    over(db, row.id, reason)
+  end
 
   defp again(db, row, reason, more),
     do: set(db, row.id, [state: "waiting", reason: reason, since: now(), doubt: nil] ++ more)
@@ -529,23 +565,14 @@ defmodule CodingAgentFramework.HostSeats do
   def passed(db, host, fact) do
     if what = what(fact) do
       for row <- there(db, host, fact[:order] || fact) do
-        if what == "start", do: {:ok, _} = ran(db, row)
+        if what == "start", do: {:ok, _} = ran(db, row, fact.order)
         set(db, row.id, doubt: ["passed", what])
       end
     end
 
-    if fact.kind == "head", do: headless(db, host, fact)
+    # The head of an earlier run says nothing: that of the last one is still to come.
+    for row <- of_run(db, host, fact), do: set(db, row.id, headless: 1)
     Hosts.passed(db, host, fact)
-  end
-
-  # The head of an earlier run says nothing: that of the last one is still to come.
-  defp headless(db, host, %{agent: agent, fence: fence, body: body}) do
-    last = Hosts.agent(db, host, agent)
-
-    if last == nil or last.fence != fence or last.run in [nil, body["run"]] do
-      where = "host = ?1 AND agent = ?2 AND fence = ?3"
-      for row <- select(db, where, [host, agent, fence]), do: set(db, row.id, headless: 1)
-    end
   end
 
   defp what(%{order: %{kind: "message"}}), do: nil
