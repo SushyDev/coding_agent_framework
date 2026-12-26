@@ -1251,14 +1251,26 @@ the session's own, and its park ends. The agent is told once, 10 s later and in 
 command holds no move, and `TaskStop` does not know it. So the agent itself may end it with
 `stop_background`, which refuses an agent its own command in every other case (`not_left`).
 
-**A command that runs on is named again and again** (`Name`): 1 h after its start (`bound:`), then at
-2 h, 4 h and so on. Its agent is told with `wake: false`. From the second bound on, a delegate's
+**A command that runs on is named again and again** (`Pass`): 1 h after its start (`bound:`), then
+1 h, 2 h, 4 h and so on after the notice before, so never twice within an hour. Its agent is told
+with `wake: false`. From the second notice on, a delegate's
 parent is told too, and woken, with the command's text cut to one short line. A main session has no
-parent, and `Mailbox` takes no message to the operator. So the row says it: `named` (how many bounds)
-and `named_at`, with the cue `backgrounds`. Bounds that passed while the framework was down are named
-once. A command whose process was looked for and not found is not named, as it may have ended.
+parent, and `Mailbox` takes no message to the operator. So the row says it: `named` (how often)
+and `named_at`, with the cue `backgrounds`. What came due while the framework was down is named
+once. A command whose process was looked for and not found is not named, as it may have ended. Each
+text that names a tool says to call `reload_tools` once when the session does not have it.
 
-`keep_background(task, timeout, why)` (`Backgrounds.keep/5`, `Keep`) quiets the bounds and the 10 min
+**A command whose run waits or goes on is not named** (F-918, `WaitIsQuiet` and `FullHour`). A
+`caf-run` client below the command is known by its pid and start time, which its run was asked
+under. Each look asks `Runs.Open` once for all clients it found. It reads the `Scheduler`'s queued
+requests and held leases (`open_runs/2`), and the follow's rows not ended (`Runs.Follow.open_runs/2`).
+The command's row keeps the answer: `run` is `open`, `over` or `unread`, and `run_at` when that
+changed. The hour counts from the first look that reads the run over, also after a restart. With no
+answer the row reads `unread` and the hour starts again, once. The notice after it says that it is
+not known whether the run waits. A run once read over stays so through a look with no answer. Such a
+command is still open work: a move and an agent's end see it as before.
+
+`keep_background(task, timeout, why)` (`Backgrounds.keep/5`, `Keep`) quiets these notices and the 10 min
 wake until a time, 24 h at most. A session's agent keeps its own command, and the operator any. When it
 ends, what passed meanwhile is named once. A second keep replaces the first. Nothing is ended by it.
 
@@ -5007,19 +5019,23 @@ since, with its answer still on the way, and no line says so. Breaks: `RetryCoun
 starts the time again, as before) and `RetryStays` (an event leaves the delegate reading
 `retrying`).
 
-**A lease wait is not a stall** (F-722, `Watchdog.tla`'s `WaitNotStall`). A heavy command a
+**An open run is not a stall** (F-722, F-918, `Watchdog.tla`'s `WaitNotStall`). A heavy command a
 delegate runs asks the `Scheduler` for its lease, and that ask may wait in the queue for hours.
 The stall notice and the open bound counted that wait, so delegates that only waited for a heavy
-slot were told stalled again and again, and then ended with no report. A run's request names
-the agent as its module, and `Scheduler.waits/3` answers that agent's queued asks of runs (holder
-kind `run` or `job`) and the time its latest such ask was answered (its row's `decided_at`; a
-run granted at once starts work, so it is no stall either). While
-an ask is queued, no stall is told, and the open bound starts
-again at each read. After the wait, both bounds count from the wait's answer, if that came after
-their first read. The `Scheduler`'s own `max_wait` bounds the wait, so nothing waits for ever. A
-wait that cannot be read decides nothing. Break: `WaitCounts` (the pass ignores the wait).
-The stall watchdog asks the `Scheduler` only of a row whose stall bound is due, and again 60 s
-later while the row still waits (F-877).
+slot were told stalled again and again, and then ended with no report. A job then goes on for as
+long with no event of the delegate. So `Delegates` asks `Runs.Open.agent/3` (its `runs:`), the
+reader that the notices of a background command use too. A run is the delegate's by its proven
+owner (`Own.owner/2`), by a background command of its own whose run was read open, or last by the
+name it was asked under. Two agents that ask under one name are mixed up in that last match.
+While a run is open, no stall is told, and the open bound starts
+again at each read. After it, both bounds count from the run's end, if that came after
+their first read: its lease's `released_at`, a refusal's `decided_at`, or the command's `run_at`.
+The `Scheduler`'s own `max_wait` bounds the wait, and the job's timeout the job, so nothing waits
+for ever. A lease marked lost is not an open run. A
+read with no answer decides nothing. Breaks: `WaitCounts` (the pass ignores the runs) and
+`QueueOnly` (a job that goes on counts, as before F-918).
+The stall watchdog asks only of a row whose stall bound is due, and again 60 s
+later while its run is still open (F-877).
 
 **A parent's stop of a delegate with no report** (F-454, `Delegate.tla`'s `StopUnreported`
 and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
