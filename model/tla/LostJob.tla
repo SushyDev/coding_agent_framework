@@ -101,7 +101,7 @@ Breaks == {
     "LostStaysEnd",   \* the send of a newer job leaves the lost row to be the run's end
     "LostForgotten",  \* a restart forgets that a lost row's end is still to be given
     "DeadByWrapper",  \* a job is read gone by its wrapper alone, its command not looked for
-    "StopByWrapper",  \* a stop finds a job by its wrapper alone
+    "StopByWrapper",  \* a stop, the timeout's too, finds a job by its wrapper alone
     "NoTimeOut"       \* nothing ends a job whose wrapper died alone at its timeout
 }
 
@@ -261,7 +261,7 @@ Orphan(j) ==
 \* The timeout of a job whose wrapper died alone has passed. Its host answers, and Jobs ends its
 \* command there and writes that end. When the timeout comes is left open.
 TimeOut(j) ==
-    /\ Works /\ Break # "NoTimeOut"
+    /\ Works /\ Break \notin {"NoTimeOut", "StopByWrapper"}
     /\ row[j] = "open" /\ job[j] = "orphan" /\ host[on[j]] = "up"
     /\ job' = [job EXCEPT ![j] = "ended"]
     /\ UNCHANGED <<hvars, row, on, lease, freed, mark, spell, stop, wrote, rvars>>
