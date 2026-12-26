@@ -90,6 +90,51 @@ defmodule CodingAgentFramework.DelegatesTest.FrozenStream do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.LateReplays do
+  @moduledoc false
+  # Plays, for `Mailbox` alone, a `Stream` that has not read the last replays yet (F-919): between
+  # `hold` and `let_go`, a message whose replay the real `Stream` read since `hold` still reads as
+  # `:writing`. So `Mailbox` keeps it `sending`, however many passes it makes.
+  use GenServer
+
+  def start_link(stream), do: GenServer.start_link(__MODULE__, stream)
+
+  def hold(standin), do: GenServer.call(standin, :hold)
+  def let_go(standin), do: GenServer.call(standin, :let_go)
+
+  @impl true
+  def init(stream), do: {:ok, %{stream: stream, read: nil}}
+
+  @impl true
+  def handle_call(:hold, _from, s) do
+    {:ok, %{rows: rows}} = GenServer.call(s.stream, :rows)
+    read = for row <- rows, {uuid, %{state: :delivered}} <- row.messages, do: uuid
+    {:reply, :ok, %{s | read: read}}
+  end
+
+  def handle_call(:let_go, _from, s), do: {:reply, :ok, %{s | read: nil}}
+
+  def handle_call(:rows, _from, %{read: read} = s) when is_list(read) do
+    {:ok, %{rows: rows} = answer} = GenServer.call(s.stream, :rows)
+    {:reply, {:ok, %{answer | rows: Enum.map(rows, &late(&1, read))}}, s}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
+
+  defp late(row, read) do
+    messages =
+      Map.new(row.messages, fn
+        {uuid, %{state: :delivered} = m} ->
+          {uuid, if(uuid in read, do: m, else: %{m | state: :writing, result: nil})}
+
+        other ->
+          other
+      end)
+
+    %{row | messages: messages}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.RetryingStream do
   @moduledoc false
   # Plays a `Stream` whose session retries the API all the time (F-893): once armed, each ask
@@ -576,10 +621,15 @@ defmodule CodingAgentFramework.DelegatesTest do
     # The Mailbox reads each delegate's latest row, as the embedding app wires it (F-639).
     {:ok, work} = Work.open(db, db, "test")
 
+    mail_stream =
+      if ctx[:late_replays],
+        do: start_supervised!({__MODULE__.LateReplays, ctx.stream}),
+        else: ctx.stream
+
     mopts = [
       db: db,
       grants: Grants.new(tree),
-      stream: ctx.stream,
+      stream: mail_stream,
       sessions_db: db,
       host: "test",
       delegate: &Work.delegate(work, &1)
@@ -3421,53 +3471,30 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-877: `Stream`'s own read may show the turn's end before `Mailbox` has settled the message, so
   # a settle between the two reads the row busy. No sign of the row moves after that: only the
-  # cue `Mailbox`'s write brings has it walked again.
+  # cue `Mailbox`'s write brings has it walked again. `Mailbox` reads the replay only once the
+  # test lets it, so `Delegates` always settles first (F-919).
+  @tag :late_replays
   test "a turn read as ended before its message is settled is read quiet at Mailbox's cue", ctx do
     {id, name} = delivered(ctx)
     first = quiet_seen(ctx, id)
     tick(ctx, 300_000)
 
-    m = ended_unsettled(ctx, id, name)
+    :ok = __MODULE__.LateReplays.hold(ctx.mopts[:stream])
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    %{uuid: mu} = Mailbox.Table.get(ctx.mtable, m)
+    stream_row(ctx, id, &(&1.idle and match?(%{state: :delivered}, &1.messages[mu])))
+
+    # Delegates alone is cued, twice: the second finds nothing moved.
+    for _ <- 1..2, do: Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
+    assert :sys.get_state(current(ctx)).quiet[id] == nil
+    assert Mailbox.Table.get(ctx.mtable, m).status == "sending"
+
+    :ok = __MODULE__.LateReplays.let_go(ctx.mopts[:stream])
     {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
     assert cue(ctx, current(ctx)).quiet[id] == nil
     mailbox_cued(ctx)
     assert %{since: since} = :sys.get_state(current(ctx)).quiet[id]
     assert since > first
-  end
-
-  # A message whose turn `Stream` read as ended while `Mailbox` still had it `sending`, and
-  # `Delegates` settled in between. `Mailbox` also settles by itself, once the message is handed
-  # on: on a loaded host that may come as late as the turn's end, and then another is sent.
-  defp ended_unsettled(ctx, id, name, tries \\ 5) do
-    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more: #{tries}.")
-    %{session_id: sid} = session_row(ctx, name)
-
-    {:ok, _} =
-      await(
-        fn ->
-          {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
-          %{uuid: mu} = Mailbox.Table.get(ctx.mtable, m)
-          row = Enum.find(rows, &(&1.session == sid))
-
-          if row.idle and match?(%{state: :delivered}, row.messages[mu]),
-            do: {:ok, row},
-            else: row
-        end,
-        10_000
-      )
-
-    # Delegates alone is cued, twice: the second finds nothing moved.
-    for _ <- 1..2, do: Delegates.cue(current(ctx), %{topic: "stream:test", ids: []})
-    quiet = :sys.get_state(current(ctx)).quiet[id]
-
-    # Read after the settles, so it was `sending` at both.
-    if Mailbox.Table.get(ctx.mtable, m).status == "sending" do
-      assert quiet == nil
-      m
-    else
-      assert tries > 1, "Mailbox settled each message before Delegates did"
-      ended_unsettled(ctx, id, name, tries - 1)
-    end
   end
 
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
@@ -3692,8 +3719,10 @@ defmodule CodingAgentFramework.DelegatesTest do
     projects = Map.update!(ctx.dopts[:projects], "app", &%{&1 | cap: 10})
     running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    # A budget past every hold, so only the test lets a held row go.
-    delegates = restart(ctx, transcripts: standin, projects: projects, row_budget: 120_000)
+    # Budgets past every hold, so only the test lets a held row go: a row's own, and the one that
+    # the finished rows of a settle share (F-839).
+    budgets = [row_budget: 120_000, finished_budget: 120_000]
+    delegates = restart(ctx, [transcripts: standin, projects: projects] ++ budgets)
     assert_receive {:holding, ^standin}, @hold
 
     task =
@@ -3726,7 +3755,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     %{name: name} = Table.get(ctx.dtable, one)
     running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: 120_000]
+    budgets = [row_budget: 120_000, finished_budget: 120_000]
+    more = [transcripts: standin, scheduler: ctx.scheduler] ++ budgets
     delegates = restart(ctx, more)
     assert_receive {:holding, ^standin}, @hold
 
