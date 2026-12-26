@@ -161,6 +161,29 @@ defmodule CodingAgentFramework.HostGitTest do
     refute File.exists?(Path.join(dir, "hooks"))
   end
 
+  test "a worktree is told only for the start it was made for", c do
+    {:ok, _} = HostGit.checkout(c.box, opts())
+    row = ask(c, "box")
+    assert HostGit.tree(c.box, row, opts()) == {:refused, :not_made}
+    path = made(c.box, row)
+    # What a node knows is enough.
+    at = %{host: c.box.host, dir: c.box.dir, project: %{name: "p"}}
+    known = Map.take(row, [:id, :agent, :branch])
+    assert HostGit.tree(at, known, opts()) == {:ok, path}
+    # Another start of the same agent has the same folder.
+    assert HostGit.tree(at, %{known | id: row.id + 1}, opts()) == {:refused, :not_made}
+
+    File.rm!(Path.join(path, ".git"))
+    assert HostGit.tree(at, known, opts()) == {:refused, {:path, path}}
+  end
+
+  test "a worktree that was removed is told as gone", c do
+    row = ask(c, "box")
+    made(c.box, row)
+    {:ok, _} = HostGit.remove(c.box, ended(c, c.box, row), opts())
+    assert HostGit.tree(c.box, row, opts()) == {:refused, :gone}
+  end
+
   test "a host without flock is refused by name, and nothing is written there", c do
     lacks = update_in(c.box, [:host, Access.key!(:paths)], &Map.delete(&1, :flock))
     row = ask(c, "box")

@@ -61,11 +61,13 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
       commit: "c1",
       boot: "b1",
       orders: fn -> Link.Node.orders(link, 0) end,
+      behind: &Link.Node.behind/2,
       write: &Link.Node.write(link, &1),
       sessions: self(),
       stream: self(),
       press: 1_000,
-      launch: fn _ -> {:refused, :no_checkout} end
+      launch: fn _ -> {:refused, :no_account} end,
+      tree: fn _, _ -> {:refused, :not_made} end
     ]
 
     {start_supervised!(%{id: {:node, turns}, start: {Sessions.Node, :start_link, [opts]}}), link}

@@ -61,6 +61,14 @@ defmodule CodingAgentFramework.Link.Node do
           {:ok, [map]} | {:refused, term} | {:unknown, term}
   def orders(node, n), do: Side.call(node, {:read, &stored(&1.db, n)})
 
+  @doc """
+  The orders of `order`'s agent that are stored behind it, oldest first. It reads `db`, so a function
+  that `write/2` runs can look in its own transaction, where a call to the node would wait for itself.
+  """
+  @spec behind(Store.db(), %{:n => pos_integer, :agent => String.t(), optional(any) => any}) ::
+          [map]
+  def behind(db, %{n: n, agent: agent}), do: db |> stored(n) |> Enum.filter(&(&1.agent == agent))
+
   @doc "Its state, its store's id, the instance's commit and the cursors."
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def status(node), do: Side.call(node, :status)

@@ -14,6 +14,7 @@ defmodule CodingAgentFramework.NodeTest do
     Config,
     HeadlessStandIn,
     Host,
+    HostGit,
     HostLinks,
     Hosts,
     Link,
@@ -976,8 +977,11 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # No cue comes for it: nothing on the node changed when the order arrived.
-  test "a node carries out an order of its instance, and refuses a start with no checkout", ctx do
+  test "a node starts an agent only in the worktree its instance made for that start", ctx do
     me = self()
+    own = Path.join(ctx.dir, "agent")
+    c = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own))
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
     ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
     start(ws)
     # The instance's side of these facts is not built yet: the test hears them.
@@ -986,15 +990,42 @@ defmodule CodingAgentFramework.NodeTest do
       {:ok, [], []}
     end
 
-    pair = pair(ctx.dir, "mac", ws, nil, hears)
+    pair = pair(ctx.dir, "mac", ws, c, hears)
     LinkPair.carry_all(pair)
-    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1")])
-    assert %{kind: "refused", body: %{"reason" => "no_checkout"}} = outcome(pair, 1)
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, 1)
+
+    path = made(ctx.dir, c, 7)
+    # The tree of start 7 is not the tree of start 8.
+    assert {:ok, [2, 3]} = Link.write(pair.link, for(id <- [8, 7], do: start_order("d1", id)))
+    assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, 2)
+    assert %{kind: "done"} = outcome(pair, 3)
+    assert %{cwd: ^path, project: "app", account: "work", status: "running"} = row(c)
   end
 
-  defp start_order(agent) do
+  # What the instance does on a host before it orders a start there, with this machine as the host.
+  defp made(dir, c, id) do
+    repo = Path.join(dir, "repo")
+    File.mkdir_p!(repo)
+    git = &System.cmd(program!(:git), ["-C", repo | &1], stderr_to_stdout: true)
+    {_, 0} = git.(["init", "-q", "-b", "main"])
+    who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    {_, 0} = git.(who ++ ["commit", "-q", "--allow-empty", "-m", "one"])
+    {base, 0} = git.(["rev-parse", "HEAD"])
+    project = %{name: "app", repo: repo, trunk: "main", remote: nil}
+    at = %{local: programs(), host: programs(), dir: c.home, project: project}
+    row = %{id: id, agent: "d1", branch: "app/fix", base: String.trim(base), given: false}
+    opts = [timeout: scaled(20_000)]
+    {:ok, _} = HostGit.checkout(at, opts)
+    {:ok, _} = HostGit.push_base(at, row, opts)
+    {:ok, path} = HostGit.make(at, row, opts)
+    path
+  end
+
+  defp start_order(agent, id) do
     body = %{
       "commit" => "c1",
+      "start_id" => id,
       "account" => "work",
       "project" => "app",
       "branch" => "app/fix",

@@ -316,6 +316,65 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert row(ctx).status == "stopped"
   end
 
+  # HostSeat.tla's NoDoomedStart.
+  test "a start is not made when its agent was given up behind it", ctx do
+    # The node reads the orders with no end in them; the end is stored before the start's mark.
+    blind = fn ->
+      {:ok, orders} = Link.Node.orders(ctx.link, 0)
+      {:ok, if(fact(facts(ctx), 1), do: orders, else: Enum.filter(orders, &(&1.kind == "start")))}
+    end
+
+    row = [agent: "d1", kind: "start", fence: 1, at: 0]
+    start = [n: 1, body: JSON.encode!(start(Stream.uuid()))]
+    Store.insert(ctx.db, "node_orders", start ++ row)
+    ends = [n: 2, body: JSON.encode!(%{"how" => "now"}), kind: "end"]
+    Store.insert(ctx.db, "node_orders", Keyword.merge(row, ends))
+
+    node = start_node(ctx, orders: blind)
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => "given_up"}} = fact(facts, 1)
+    Sessions.Node.look(node)
+    facts = facts_until(ctx, node, &fact(&1, 2))
+    assert %{outcome: {2, "refused"}, body: %{"reason" => "no_session"}} = fact(facts, 2)
+    assert row(ctx) == nil
+  end
+
+  test "a start waits for the answer about its worktree, and is refused without one", ctx do
+    me = self()
+
+    tree = fn agent, start ->
+      send(me, {:tree, self(), agent, start.start_id})
+      receive do: ({:tree, answer} -> answer)
+    end
+
+    node = start_node(ctx, tree: tree, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    assert_receive {:tree, act, "d1", 7}, scaled(5_000)
+    send(act, {:tree, {:unknown, :timeout}})
+    assert_receive {:tree, act, "d1", 7}, scaled(5_000)
+    assert facts(ctx) == []
+    send(act, {:tree, {:refused, :not_made}})
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => "not_made"}} = fact(facts, 1)
+    assert row(ctx) == nil
+  end
+
+  test "another agent's end behind a start does not refuse it", ctx do
+    ends = [
+      n: 2,
+      agent: "d2",
+      kind: "end",
+      fence: 1,
+      body: JSON.encode!(%{"how" => "now"}),
+      at: 0
+    ]
+
+    Store.insert(ctx.db, "node_orders", ends)
+    node = start_node(ctx)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    assert %{outcome: {1, "done"}} = ctx |> facts_until(node, &fact(&1, 1)) |> fact(1)
+  end
+
   test "an agent's start that hangs holds up no other agent", ctx do
     {claude, gate} = gated(ctx, ctx.claude)
 
@@ -403,11 +462,13 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       commit: "c1",
       boot: "b1",
       orders: fn -> Link.Node.orders(ctx.link, 0) end,
+      behind: &Link.Node.behind/2,
       write: write,
       sessions: ctx.sessions,
       stream: ctx.stream,
       press: ctx.press,
       launch: launches(ctx, ctx.claude),
+      tree: fn _agent, _start -> {:ok, headless(ctx, :on_message)[:cwd]} end,
       again_after: 200
     ]
 
@@ -417,13 +478,14 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   defp launches(ctx, claude) do
-    own = Keyword.take(headless(ctx, :on_message), [:cwd, :env, :tool_timeout])
+    own = Keyword.take(headless(ctx, :on_message), [:env, :tool_timeout])
     fn _start -> {:ok, ctx.account, [claude: claude] ++ own} end
   end
 
   defp start(uuid) do
     %{
       "commit" => "c1",
+      "start_id" => 7,
       "account" => "work",
       "project" => "app",
       "branch" => "unit/a",

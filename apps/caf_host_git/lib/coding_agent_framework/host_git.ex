@@ -121,6 +121,12 @@ defmodule CodingAgentFramework.HostGit do
   G update-ref "$m/made" "$c" >&2 || say "failed made"
   say made
   """
+  @tree ~S"""
+  has "$m/gone" && say gone
+  has "$m/made" || say not_made
+  [ -e "$p/.git" ] || say path
+  say tree
+  """
   # The branch's mark is read before its tip and after it: the mark lives exactly as long as the
   # branch is this start's, so the tip is this start's too, with no lock taken.
   @tip ~S"""
@@ -248,6 +254,24 @@ defmodule CodingAgentFramework.HostGit do
       {:ok, "no_base", _} -> {:refused, :no_base}
       {:ok, "branch_held", _} -> {:refused, :branch_held}
       {:ok, "gone", _} -> {:refused, :gone}
+      other -> other
+    end
+  end
+
+  @doc """
+  The folder of the worktree that was made for `row`'s start, read on the host. A node asks before it
+  starts an agent: an older start of the same name had the same folder. It reads `row`'s `id`,
+  `agent` and `branch`, and of `at` the `host`, the `dir` and the project's `name`. Refused: `:gone`
+  once the start was removed there, `:not_made` when its worktree is not whole, and `{:path, path}`
+  when the folder is no worktree any more.
+  """
+  @spec tree(at | map, Starts.row() | map, keyword) :: {:ok, String.t()} | refused | unknown
+  def tree(at, row, opts) do
+    case run_host(at, [], @tree, row, "", clock(opts)) do
+      {:ok, "tree", _} -> {:ok, path(at, row)}
+      {:ok, "gone", _} -> {:refused, :gone}
+      {:ok, "not_made", _} -> {:refused, :not_made}
+      {:ok, "path", _} -> {:refused, {:path, path(at, row)}}
       other -> other
     end
   end

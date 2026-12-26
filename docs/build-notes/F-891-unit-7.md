@@ -1,7 +1,7 @@
 # F-891 unit 7: `start_delegate` with a host
 
 An agent can be started on another host. This note holds the plan, and what each piece brought. The plan
-is accepted by framework-main.
+is accepted.
 
 ## The pieces
 
