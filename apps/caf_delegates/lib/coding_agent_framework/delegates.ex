@@ -934,9 +934,12 @@ defmodule CodingAgentFramework.Delegates do
           # their uuids. Mailbox holds the keys, as for `turns`.
           answered: %{},
           # F-938 (`settle_word/5`): row id to the message whose word is settled, which only
-          # spares `Mailbox` a repeat; and the rows whose parent has asked for their end.
+          # spares `Mailbox` a repeat; the rows whose parent has asked for their end, `:asked`,
+          # or `:unknown` once that stop could not tell; and since when a last reply that a
+          # notice is to hold could not be read.
           worded: %{},
           parent_ends: %{},
+          word_cuts: %{},
           # F-608: the rows an earlier build left running behind a newer start are not yet
           # stopped (`repair/1`).
           repair: true,
@@ -1139,10 +1142,17 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # F-938: it goes on, so what it owes is told as before. The cue that follows walks its row.
-  def handle_cast({:parent_end_failed, id}, s) do
-    s = %{s | parent_ends: Map.delete(s.parent_ends, id)}
-    {:noreply, %{s | owed: MapSet.put(s.owed, {:row, id})}}
+  # F-938: refused, it goes on, so what it owes is told as before. Unknown, its process may still
+  # end by that stop, so the end stays the parent's until the row runs again (`settle_word/5`).
+  # The cue that follows walks its row.
+  def handle_cast({:parent_end, id, reply}, s) do
+    ends =
+      case reply do
+        {:unknown, _} -> Map.put(s.parent_ends, id, :unknown)
+        _refused -> Map.delete(s.parent_ends, id)
+      end
+
+    {:noreply, %{s | parent_ends: ends, owed: MapSet.put(s.owed, {:row, id})}}
   end
 
   # F-261: on a busy host cues come faster than a settle ends, and each queued cue would run a
@@ -2881,9 +2891,13 @@ defmodule CodingAgentFramework.Delegates do
     ids = MapSet.to_list(called(s)) ++ Enum.map(rows, & &1.id)
 
     s =
-      Enum.reduce(~w(own turns answered worded parent_ends quiet rests reads)a, s, fn key, s ->
-        Map.update!(s, key, &Map.take(&1, ids))
-      end)
+      Enum.reduce(
+        ~w(own turns answered worded parent_ends word_cuts quiet rests reads)a,
+        s,
+        fn key, s ->
+          Map.update!(s, key, &Map.take(&1, ids))
+        end
+      )
 
     # A row that no longer runs has no idle state.
     running = for row <- rows, runs?(row), do: row.id
@@ -3822,26 +3836,34 @@ defmodule CodingAgentFramework.Delegates do
   # `text`, and `act`, which acts only while nothing of the delegate moved since.
   defp settle_word(s, row, agent, %{answer: answer} = word, last) when answer != nil do
     gone? = Agents.free?(agent)
+    # A stop that could not tell left it running: that end did not come.
+    ending? = is_map_key(s.parent_ends, row.id)
+    ending? = ending? and not (s.parent_ends[row.id] == :unknown and Agents.running?(agent))
     done? = last != nil and (last.report or Enum.any?(word.marks, &(&1 in last.marks)))
 
     cond do
       s.worded[row.id] == word.uuid -> no_word(s, row)
       # That notice says all there is to say.
       answer == "notice" -> pay_word(s, row, word, :none, [])
-      is_map_key(s.parent_ends, row.id) and not gone? -> no_word(s, row)
-      is_map_key(s.parent_ends, row.id) -> pay_word(s, row, word, :none, [])
+      ending? and not gone? -> no_word(s, row)
+      ending? -> pay_word(s, row, word, :none, [])
       gone? -> word_gone(s, row, word, last, done?)
       last == nil or last.state == :busy -> no_word(s, row)
       true -> word_at_rest(s, row, word, last, done?)
     end
   end
 
+  # `Mailbox` was not read, which decides nothing: the bound under way stands.
+  defp settle_word(s, _row, _agent, :unread, _last), do: s
   defp settle_word(s, row, _agent, _none, _last), do: no_word(s, row)
 
   # The report's bound is a running row's, so this entry is the word's.
-  defp no_word(s, row), do: %{s | open_work: Map.delete(s.open_work, row.id)}
+  defp no_word(s, row) do
+    cuts = Map.delete(s.word_cuts, row.id)
+    %{s | open_work: Map.delete(s.open_work, row.id), word_cuts: cuts}
+  end
 
-  # A process that is gone with its transcript not read, now or ever: no row waits for it.
+  # A process that is gone with its transcript not read, now or ever: `word_notice/5` bounds it.
   defp word_unread(s, row, agent) do
     if Agents.free?(agent), do: settle_word(s, row, agent, owed_word(s, row), nil), else: s
   end
@@ -3888,7 +3910,19 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # A last reply that one read could not have may be there for the next: it may even close the
+  # debt with nothing to tell. So the notice goes without it only once it was unread for a `@rest`.
   defp word_notice(s, row, word, last, why) do
+    now = s.clock.()
+    since = Map.get(s.word_cuts, row.id, now)
+
+    case if(last, do: last.text.(s), else: :not_read) do
+      :not_read when now - since < @rest -> untold(put_in(s.word_cuts[row.id], since))
+      text -> word_notice(s, row, word, last, why, text)
+    end
+  end
+
+  defp word_notice(s, row, word, last, why, text) do
     lead =
       case why do
         :gone -> "its process is gone"
@@ -3896,7 +3930,7 @@ defmodule CodingAgentFramework.Delegates do
       end
 
     said =
-      case if(last, do: last.text.(s), else: :not_read) do
+      case text do
         :not_read -> "Its last reply could not be read."
         nil -> "Its last turn has no reply."
         text -> "Its last reply:\n\n" <> text
@@ -5564,11 +5598,11 @@ defmodule CodingAgentFramework.Delegates do
       if said == :unreported, do: write(s, row, status: "finished", report: "unreported")
       me = self()
       # F-938 (`Owed.tla`'s EndIsQuiet): the parent that ends it is not told of its end.
-      s = if force, do: s, else: put_in(s.parent_ends[row.id], true)
+      s = if force, do: s, else: put_in(s.parent_ends[row.id], :asked)
 
       Task.start(fn ->
         reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s))
-        unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end_failed, row.id})
+        unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end, row.id, reply})
         GenServer.reply(from, stopped(reply, said))
         # The process is gone once Sessions answers: the row is read again for its end.
         GenServer.cast(me, :cue)

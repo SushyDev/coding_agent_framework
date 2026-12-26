@@ -110,19 +110,25 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
   # Plays a server (`Mailbox`, `Sessions`) for the idle pass (F-627): every call goes to the real
   # one in a task of its own, so a slow call holds no other, and every cast goes as it is. Armed
   # with a test of a request, it holds the first call that passes it and tells the test, which
-  # releases it to the real server.
+  # releases it to the real server. Told to lose a request's answer, it answers `{:unknown, :lost}`
+  # to each that passes the test, `:sent` to the real server first or `:unsent`.
   use GenServer
 
   def start_link({server, test}), do: GenServer.start_link(__MODULE__, {server, test})
 
+  def lose(standin, wanted, how), do: GenServer.call(standin, {:hold_lose, {wanted, how}})
   def arm(standin, wanted), do: GenServer.call(standin, {:hold_arm, wanted})
   def release(standin), do: GenServer.call(standin, :hold_release)
 
   @impl true
-  def init({server, test}), do: {:ok, %{server: server, test: test, wanted: nil, held: nil}}
+  def init({server, test}),
+    do:
+      {:ok, %{server: server, test: test, wanted: nil, held: nil, lost: {fn _ -> false end, nil}}}
 
   @impl true
   def handle_call({:hold_arm, wanted}, _from, s), do: {:reply, :ok, %{s | wanted: wanted}}
+
+  def handle_call({:hold_lose, lost}, _from, s), do: {:reply, :ok, %{s | lost: lost}}
 
   def handle_call(:hold_release, _from, %{held: {request, from}} = s) do
     pass(s.server, request, from)
@@ -130,12 +136,23 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
   end
 
   def handle_call(request, from, s) do
-    if s.wanted && s.wanted.(request) do
-      send(s.test, {:holding, request})
-      {:noreply, %{s | wanted: nil, held: {request, from}}}
-    else
-      pass(s.server, request, from)
-      {:noreply, s}
+    {lost, how} = s.lost
+
+    cond do
+      s.wanted && s.wanted.(request) ->
+        send(s.test, {:holding, request})
+        {:noreply, %{s | wanted: nil, held: {request, from}}}
+
+      lost.(request) and how == :unsent ->
+        {:reply, {:unknown, :lost}, s}
+
+      lost.(request) ->
+        lose_answer(s.server, request, from)
+        {:noreply, s}
+
+      true ->
+        pass(s.server, request, from)
+        {:noreply, s}
     end
   end
 
@@ -147,6 +164,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
 
   defp pass(server, request, from),
     do: Task.start(fn -> GenServer.reply(from, GenServer.call(server, request, 120_000)) end)
+
+  defp lose_answer(server, request, from) do
+    Task.start(fn ->
+      GenServer.call(server, request, 120_000)
+      GenServer.reply(from, {:unknown, :lost})
+    end)
+  end
 end
 
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Waits do
@@ -3790,6 +3814,76 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, _} = Delegates.fix(w.delegates, "main", w.name, :end, state)
     {:ok, _} = await(fn -> after_walk(ctx, w, fn -> ended(ctx, w) end) end)
     assert framework(ctx) == []
+  end
+
+  # A stop whose answer is lost: its process ended by it all the same, or it runs on.
+  test "an end the parent asked for stays its own when the stop could not tell", ctx do
+    {w, sessions} = ending_unknown(ctx, :sent)
+    refute Agents.running?(Agents.get(ctx.agents, w.name))
+    {:ok, _} = await(fn -> after_walk(ctx, w, fn -> ended(ctx, w) end) end)
+    assert framework(ctx) == []
+    assert Process.alive?(sessions)
+  end
+
+  test "a delegate that runs on after a stop that could not tell is told of as before", ctx do
+    {w, _sessions} = ending_unknown(ctx, :unsent)
+    assert Agents.running?(Agents.get(ctx.agents, w.name))
+    assert [%{wake: 1, text: text}] = heard(ctx, w)
+    assert text =~ "has ended the work"
+  end
+
+  # Its transcript cannot be read for a while, with the debt one that closes with nothing told.
+  test "a cut read of a gone delegate's last turn is read again before a notice", ctx do
+    {w, m, away} = gone_unread(ctx)
+    walk(ctx, w)
+    assert framework(ctx) == []
+    File.rename!(away, w.path)
+    {:ok, _} = await(fn -> settled_word(ctx, w, m) end)
+    assert framework(ctx) == []
+  end
+
+  test "a gone delegate's last turn that stays unread is told of at a bound", ctx do
+    {w, m, _away} = gone_unread(ctx)
+    walk(ctx, w)
+    Agent.update(ctx.clock, &(&1 + 59_000))
+    walk(ctx, w)
+    assert framework(ctx) == []
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    assert [%{wake: 1, text: text}] = heard(ctx, w)
+    assert text =~ "your message #{m} asked for: its process is gone. Its last reply could not be"
+  end
+
+  # The parent asks for its end, and the stop answers unknown, `:sent` or `:unsent`.
+  defp ending_unknown(ctx, how) do
+    alias __MODULE__.Hold
+    sessions = start_supervised!({Hold, {ctx.dopts[:sessions], self()}})
+    w = with_waiter(%{ctx | dopts: Keyword.put(ctx.dopts, :sessions, sessions)})
+    went_on(ctx, w, "busy")
+    session!(ctx, w.sid, "idle")
+    report_delivered(ctx, w)
+    stop? = &match?({request, _steps} when elem(request, 0) == :stop, &1)
+    :ok = Hold.lose(sessions, stop?, how)
+    {:ok, state} = Delegates.fix_state(w.delegates, "main", w.name)
+    assert {:unknown, _} = Delegates.fix(w.delegates, "main", w.name, :end, state)
+    {w, sessions}
+  end
+
+  # A message answered in its last turn; while `Delegates` is down its process ends and its
+  # transcript goes `away`.
+  defp gone_unread(ctx) do
+    w = with_waiter(ctx)
+    m = message(w, "Run the suite.", :idle)
+    session!(ctx, w.sid, "shell")
+    lines(w.path, [reply("m2", "Green."), turn_end()])
+    assert {:ok, %{kind: "reply"}} = answered(w, m)
+    ref = Process.monitor(w.delegates)
+    Process.exit(w.delegates, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
+    session!(ctx, w.sid, "idle")
+    assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], w.name, press: @press)
+    away = w.path <> ".away"
+    File.rename!(w.path, away)
+    {Map.merge(w, restart_with(w, w.dopts)), m, away}
   end
 
   # `Break_Owed_SendBoth`: the turn's begin is read from the transcript's own times.
