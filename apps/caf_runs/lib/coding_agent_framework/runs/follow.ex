@@ -269,19 +269,24 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   @doc """
   Marks each run whose caf-run is one of `callers` as cut (F-888, `ScriptCut.tla`'s `Mark`): a move
-  ends the command that waited for it, so nothing of that command reads its end. The run goes on,
-  and one that ended just then is marked too. The first mark's time stays (`cut_at`). Answers
-  `:ok`, also when no run has such a caller, or `{:unknown, reason}`.
+  ends the command that waited for it, so nothing of that command reads its end. The run goes on.
+  The first mark's time stays (`cut_at`). Answers `:ok`, also when no run has such a caller, or
+  `{:unknown, reason}`.
+
+  `{:refused, {:ended, ids}}` names the runs that had ended with no mark, and then none is marked:
+  their end may be told already, and the command does its work after it. A run marked before its end
+  is not refused, so the same mark may be asked again.
 
       Runs.Follow.mark_cut(follow, ["4242 Thu Nov 19 01:00:00 2026"])
       #=> :ok
   """
-  @spec mark_cut(GenServer.server(), [String.t()]) :: :ok | {:unknown, term}
+  @spec mark_cut(GenServer.server(), [String.t()]) ::
+          :ok | {:refused, {:ended, [String.t()]}} | {:unknown, term}
   def mark_cut(follow, callers), do: call(follow, {:mark_cut, callers})
 
   @doc """
   The rows whose results are owed (`Runs.Results`): `{:ok, rows}`, or `{:unknown, reason}`. A row is
-  owed in the write that first has both its run's end and its cut, for a run that gave data.
+  owed in the write of its run's end, for a run that was cut and gave data.
   """
   @spec owed(GenServer.server()) :: {:ok, [map]} | {:unknown, term}
   def owed(follow), do: call(follow, :owed)
@@ -549,7 +554,11 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   def handle_call({:mark_cut, callers}, _from, s) do
     rows = for %{caller: caller, cut_at: nil} = row <- Table.all(s.db), caller in callers, do: row
-    {:reply, :ok, Enum.reduce(rows, s, &put(&2, owe(&2, %{&1 | cut_at: now()})))}
+
+    case for %{id: id, state: state} <- rows, state in @final, do: id do
+      [] -> {:reply, :ok, Enum.reduce(rows, s, &put(&2, %{&1 | cut_at: now()}))}
+      ended -> {:reply, {:refused, {:ended, ended}}, s}
+    end
   end
 
   def handle_call(:owed, _from, s), do: {:reply, {:ok, Table.owed(s.db)}, s}
@@ -583,9 +592,9 @@ defmodule CodingAgentFramework.Runs.Follow do
     end
   end
 
-  # `ScriptCut.tla`'s owed results: written in the write that first has both the end and the cut, so
-  # a held wait on the run never reads its end with nothing owed yet. A run with no data has no
-  # script that would have written results.
+  # `ScriptCut.tla`'s owed results: written with the end of a run that was cut before, so a held wait
+  # on the run never reads its end with nothing owed yet. A run with no data has no script that would
+  # have written results.
   defp owe(%{owes: ms}, %{state: state, cut_at: at, data: data, results: nil} = row)
        when is_integer(ms) and state in @final and is_integer(at) and is_binary(data),
        do: %{row | results: "owed", results_by: now() + ms}

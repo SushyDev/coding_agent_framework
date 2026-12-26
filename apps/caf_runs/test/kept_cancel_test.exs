@@ -160,7 +160,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
   end
 
   # F-888, `ScriptCut.tla`'s Mark: by the caller alone, once, and no cancel.
-  test "a cut marks the runs of its callers, ended ones too, and cancels nothing" do
+  test "a cut marks the runs of its callers, all or none, and cancels nothing" do
     dir = test_dir()
     follow = follow(dir, job("running"), [])
 
@@ -168,19 +168,26 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
         do: {:ok, %{cut_at: nil}} = Follow.ask(follow, run(id, caller))
 
     assert :ok = Follow.ended(follow, "run-t2", "ended", "ended exit 0")
-    assert :ok = Follow.mark_cut(follow, ["41 x", "42 x", "9 none"])
+
+    # One that ended first may have told its end, so its command goes on, with no run marked.
+    ended = {:refused, {:ended, ["run-t2"]}}
+    assert Follow.mark_cut(follow, ["41 x", "42 x"]) == ended
+    for id <- ["run-t1", "run-t2"], do: {:ok, %{cut_at: nil}} = Follow.row(follow, id)
+
+    assert :ok = Follow.mark_cut(follow, ["41 x", "9 none"])
 
     assert {:ok, %{cut_at: at, cancel: nil, state: "queued"} = first} =
              Follow.row(follow, "run-t1")
 
     assert is_integer(at)
-    assert {:ok, %{cut_at: ended_at, state: "ended"}} = Follow.row(follow, "run-t2")
-    assert is_integer(ended_at)
     assert {:ok, %{cut_at: nil}} = Follow.row(follow, "run-t3")
 
-    # Asked again, as after a mark with no answer: the first one stays.
+    # Asked again, as after a mark with no answer: the first one stays, also past the run's end.
     assert :ok = Follow.mark_cut(follow, ["41 x"])
     assert Follow.row(follow, "run-t1") == {:ok, first}
+    assert :ok = Follow.ended(follow, "run-t1", "ended", "ended exit 0")
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+    assert {:ok, %{cut_at: ^at, state: "ended"}} = Follow.row(follow, "run-t1")
     refute_received {:jobs_cancel, _}
   end
 

@@ -115,14 +115,14 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
     assert Follow.results(follow, "run-1", {:unwritten, "late"}) == {:refused, :not_owed}
   end
 
-  test "a run that ended before the mark owes its results too", c do
+  test "a run that ended before the mark is not marked, and owes nothing", c do
     follow = follow(c)
     sent(follow)
     :ok = ended(follow)
     assert_received {:told, %{what: :ended}}
-    assert %{results: nil} = row(follow)
-    :ok = Follow.mark_cut(follow, [@caller])
-    assert %{results: "owed"} = row(follow)
+    assert Follow.mark_cut(follow, [@caller]) == {:refused, {:ended, ["run-1"]}}
+    assert %{results: nil, cut_at: nil} = row(follow)
+    assert Follow.owed(follow) == {:ok, []}
   end
 
   test "nothing is owed without data, without a cut, or for an app that writes none", c do
