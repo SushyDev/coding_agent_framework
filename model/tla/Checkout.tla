@@ -35,17 +35,25 @@
 (* takes it: another origin is a failed checkout a person decides about,  *)
 (* never cloned over, pulled or used.                                      *)
 (*                                                                         *)
-(* Models Mains' clone, its pull (`Mains.landed/2`, its read loop), the   *)
-(* old checkout's rename (`Mains.Rename`) and the readiness Sessions and  *)
-(* Delegates rely on before they make a worktree or start a main session  *)
-(* in the checkout.                                                        *)
+(* A start of Mains first has Sessions write a row for each main session   *)
+(* the app declares (F-936, with Held). Another connection may hold the    *)
+(* store then. Mains stays up, keeps what was not written, and tries it    *)
+(* again. Until the rows are there it answers each call unknown, and       *)
+(* clones and pulls nothing. With Held FALSE the rows are there at once.   *)
+(*                                                                         *)
+(* Models Mains' declare, its clone, its pull (`Mains.landed/2`, its read  *)
+(* loop), the old checkout's rename (`Mains.Rename`) and the readiness     *)
+(* Sessions and Delegates rely on before they make a worktree or start a   *)
+(* main session in the checkout.                                           *)
 (*                                                                         *)
 (* Left abstract: the commits themselves (trunk is a count, linear on the  *)
 (* remote, since stacks land into it); which files an edit touches (a      *)
 (* merge with an edit is refused or carries it); git's own atomicity of a  *)
 (* ref update; a merge a restart cut, which may leave git's lock file for  *)
-(* a person (F-141's findings); time. A person edits, commits on trunk     *)
-(* and cleans up at any step.                                              *)
+(* a person (F-141's findings); a declare Sessions refuses, which ends the *)
+(* start by its name; a later write that meets the held store, which the   *)
+(* next read makes; time. A person edits, commits on trunk and cleans up   *)
+(* at any step.                                                            *)
 (*                                                                         *)
 (* Fairness: Mains' steps happen while possible; landings, a person's      *)
 (* acts and restarts happen or not.                                        *)
@@ -58,7 +66,9 @@
 (* up (NoLostEdit, WholeCheckout, Forward, Made, CaughtUp); and, from      *)
 (* F-156, one checkout of a project, and no session's files moved under   *)
 (* it (OneCheckout, NoSessionMoved); from F-229, only its own checkout    *)
-(* (OwnCheckout). Boxes.tla                                                *)
+(* (OwnCheckout); from F-936, a busy store ends no start, and no call is   *)
+(* told a declared main is unknown (StaysUp, NamedMains, Declared).        *)
+(* Boxes.tla                                                               *)
 (* leaves the checkout inside a start; no interaction it checks needs      *)
 (* more. No gap.                                                           *)
 (***************************************************************************)
@@ -69,6 +79,7 @@ CONSTANTS
     MaxRestarts,  \* restarts of Mains
     Old,          \* an earlier build left a checkout under the project's name (F-156)
     Taken,        \* an earlier config on the home may hold the project's path (F-229)
+    Held,         \* another connection may hold the store while Mains declares (F-936)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -82,11 +93,15 @@ Breaks == {
     "CloneBesideOld", \* a clone is made while the old checkout is still there
     "NoRepair",       \* the worktrees are used after the rename with no repair
     "NoOwner",        \* a path another project's row holds is taken (F-229)
-    "NoOriginCheck"   \* a directory at the path is taken without reading its origin (F-229)
+    "NoOriginCheck",  \* a directory at the path is taken without reading its origin (F-229)
+    "EndOnBusy",      \* a busy store at the declare ends Mains (F-936)
+    "CallBeforeRows", \* a call is answered from the rows while the declare is owed (F-936)
+    "DropDeclare"     \* a declare that met a busy store is not tried again (F-936)
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxLandings \in Nat /\ MaxRestarts \in Nat /\ Old \in BOOLEAN /\ Taken \in BOOLEAN
+ASSUME Held \in BOOLEAN
 
 VARIABLES
     remote,    \* the remote's trunk: how many commits
@@ -110,20 +125,33 @@ VARIABLES
     two,       \* ghost: the project had two checkouts at once
     owner,     \* the checkouts table: "other" when another project's row holds the path
     origin,    \* the origin of what is at the path: "own" or "other" (another project's)
-    foreign    \* ghost: the project used or pulled a checkout not its own
+    foreign,   \* ghost: the project used or pulled a checkout not its own
+    held,      \* another connection holds the store's write lock (F-936)
+    rows,      \* the declared main sessions' rows: "owed", "written" or "dropped"
+    ended,     \* ghost: a busy store ended Mains
+    unnamed    \* ghost: a call was told that a declared main session does not exist
 
 oldVars == <<old, inOld, links, moved, two>>
 
-homeVars == <<owner, origin, foreign>>
+declVars == <<held, rows, ended, unnamed>>
+
+homeVars == <<owner, origin, foreign, declVars>>
 
 vars == <<remote, final, tmp, local, tracking, dirty, ahead, owed, pull, up, restarts, lost,
-          half, back, old, inOld, links, moved, two, owner, origin, foreign>>
+          half, back, old, inOld, links, moved, two, owner, origin, foreign,
+          held, rows, ended, unnamed>>
 
 \* F-229: no other project's row holds the checkout's path (NoOwner: whatever holds it).
 Owned == owner = "none" \/ Break = "NoOwner"
 
 \* F-229: what is at the path is a clone of the project's origin (NoOriginCheck: unread).
 OriginOK == origin = "own" \/ Break = "NoOriginCheck"
+
+\* Mains works on its checkouts and answers its calls once no declare is owed (F-936).
+Serving == up /\ rows # "owed"
+
+\* What a start of Mains owes: it declares each main session again, whatever rows there are.
+Unwritten == IF Held THEN "owed" ELSE "written"
 
 \* What Mains takes for a checkout it may use: one at its path (CloneInPlace cannot tell a
 \* whole one from a cut one; the design's is whole, since only the rename puts one there),
@@ -180,7 +208,7 @@ Uncommit ==
 \* No checkout at its path: the clone starts under its temporary name (CloneInPlace: at the
 \* path itself).
 CloneStart ==
-    /\ up /\ ~Ready /\ final \in {"absent"} /\ tmp = "none" /\ Owned
+    /\ Serving /\ ~Ready /\ final \in {"absent"} /\ tmp = "none" /\ Owned
     /\ (old = "none" \/ Break = "CloneBesideOld")
     /\ IF Break = "CloneInPlace"
        THEN final' = "partial" /\ tmp' = tmp
@@ -211,11 +239,11 @@ Rename ==
 \* A worktree made from the checkout, or a main session started in it: only once it is ready,
 \* and its worktrees' links name it (NoRepair: whatever they name).
 Use ==
-    /\ up /\ Ready /\ (links = "ok" \/ Break = "NoRepair")
+    /\ Serving /\ Ready /\ (links = "ok" \/ Break = "NoRepair")
     /\ half' = (half \/ final # "made" \/ links # "ok")
     /\ foreign' = (foreign \/ owner # "none" \/ origin # "own")
     /\ UNCHANGED <<remote, final, tmp, local, tracking, dirty, ahead, owed, pull, up, restarts,
-                   lost, back, owner, origin,
+                   lost, back, owner, origin, declVars,
                    oldVars>>
 
 -----------------------------------------------------------------------------
@@ -234,7 +262,7 @@ OldEnds ==
 \* steps before the checkout's own rename are redone after a restart, so they are one step
 \* here; the read after it pulls, and its worktrees' links are stale.
 RenameOld ==
-    /\ up /\ old = "made" /\ final = "absent" /\ tmp = "none" /\ Owned
+    /\ Serving /\ old = "made" /\ final = "absent" /\ tmp = "none" /\ Owned
     /\ (~inOld \/ Break = "RenameWhileRunning")
     /\ old' = "none" /\ final' = "made" /\ links' = "stale"
     /\ moved' = (moved \/ inOld)
@@ -245,7 +273,7 @@ RenameOld ==
 \* `git worktree repair`, at each read while a worktree's link is stale, so a restart between
 \* the rename and the repair repairs too (NoRepair: never).
 Repair ==
-    /\ up /\ final = "made" /\ links = "stale" /\ Break # "NoRepair" /\ Owned /\ OriginOK
+    /\ Serving /\ final = "made" /\ links = "stale" /\ Break # "NoRepair" /\ Owned /\ OriginOK
     /\ links' = "ok"
     /\ UNCHANGED <<remote, final, tmp, local, tracking, dirty, ahead, owed, pull, up, restarts,
                    lost, half, back, old, inOld, moved, two, homeVars>>
@@ -255,13 +283,13 @@ Repair ==
 
 \* The fetch, with the owed pull cleared first, so a landing from here owes the next one.
 Fetch ==
-    /\ up /\ Ready /\ owed /\ pull = "idle"
+    /\ Serving /\ Ready /\ owed /\ pull = "idle"
     /\ owed' = (Break = "ClearAfter")
     /\ tracking' = remote
     /\ pull' = "fetched"
     /\ foreign' = (foreign \/ owner # "none" \/ origin # "own")
     /\ UNCHANGED <<remote, final, tmp, local, dirty, ahead, up, restarts, lost, half, back,
-                   owner, origin, oldVars>>
+                   owner, origin, declVars, oldVars>>
 
 \* Only while clean: no edit, and trunk not ahead of the remote; else a state a view shows,
 \* and the pull stays owed for the read after a person cleans it.
@@ -314,9 +342,46 @@ Recover ==
     /\ up' = TRUE
     /\ tmp' = "none"
     /\ owed' = (Break # "NoPullAtStart")
+    /\ rows' = Unwritten
     /\ UNCHANGED <<remote, final, local, tracking, dirty, ahead, pull, restarts, lost, half,
-                   back,
-                   oldVars, homeVars>>
+                   back, owner, origin, foreign, held, ended, unnamed,
+                   oldVars>>
+
+-----------------------------------------------------------------------------
+(* Mains: the declare, before anything else (F-936) *)
+
+\* What no step of the declare changes.
+notDeclare == <<remote, final, tmp, local, tracking, dirty, ahead, pull, restarts, lost, half,
+                back, owner, origin, foreign, oldVars>>
+
+\* Another connection takes the store's write lock, or gives it back.
+Hold ==
+    /\ Held /\ held' = ~held
+    /\ UNCHANGED <<notDeclare, owed, up, rows, ended, unnamed>>
+
+\* The rows are written, and every checkout is owed a pull: a landing until now was answered
+\* unknown.
+Declare ==
+    /\ up /\ rows = "owed" /\ ~held
+    /\ rows' = "written" /\ owed' = TRUE
+    /\ UNCHANGED <<notDeclare, up, held, ended, unnamed>>
+
+\* The store is held past the write's bound. The design keeps the declare for a later try, so
+\* nothing changes. EndOnBusy: Mains ends, and its supervisor starts it again. DropDeclare: it
+\* goes on with no row.
+Busy ==
+    /\ up /\ rows = "owed" /\ held
+    /\ up' = (Break # "EndOnBusy")
+    /\ ended' = (Break = "EndOnBusy")
+    /\ rows' = (IF Break = "DropDeclare" THEN "dropped" ELSE rows)
+    /\ UNCHANGED <<notDeclare, owed, held, unnamed>>
+
+\* A call names a declared main session while its row is owed: it is answered unknown
+\* (CallBeforeRows: from the rows, so that no such session exists).
+Ask ==
+    /\ up /\ rows = "owed"
+    /\ unnamed' = (unnamed \/ Break = "CallBeforeRows")
+    /\ UNCHANGED <<notDeclare, owed, up, held, rows, ended>>
 
 -----------------------------------------------------------------------------
 
@@ -334,6 +399,7 @@ Init ==
     /\ owner \in (IF Taken THEN {"none", "other"} ELSE {"none"})
     /\ origin \in (IF Taken /\ final = "made" THEN {"own", "other"} ELSE {"own"})
     /\ foreign = FALSE
+    /\ held = FALSE /\ rows = Unwritten /\ ended = FALSE /\ unnamed = FALSE
 
 Next ==
     \/ Land \/ Edit \/ Clean \/ Commit \/ Uncommit
@@ -341,11 +407,12 @@ Next ==
     \/ Fetch \/ Check \/ Merge
     \/ OldEnds \/ RenameOld \/ Repair
     \/ Restart \/ Recover
+    \/ Hold \/ Declare \/ Busy \/ Ask
 
 Fairness ==
     /\ WF_vars(CloneStart) /\ WF_vars(CloneDone) /\ WF_vars(Rename)
     /\ WF_vars(Fetch) /\ WF_vars(Check) /\ WF_vars(Merge) /\ WF_vars(Recover)
-    /\ WF_vars(RenameOld) /\ WF_vars(Repair)
+    /\ WF_vars(RenameOld) /\ WF_vars(Repair) /\ WF_vars(Declare)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -361,6 +428,8 @@ TypeOK ==
     /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts
     /\ old \in {"none", "made"} /\ inOld \in BOOLEAN /\ links \in {"ok", "stale"}
     /\ owner \in {"none", "other"} /\ origin \in {"own", "other"} /\ foreign \in BOOLEAN
+    /\ held \in BOOLEAN /\ rows \in {"owed", "written", "dropped"}
+    /\ ended \in BOOLEAN /\ unnamed \in BOOLEAN
 
 \* Nothing a person left in the checkout, an edit or a commit, is discarded by a pull.
 NoLostEdit == ~lost
@@ -379,7 +448,7 @@ Mine == owner = "none" /\ origin = "own"
 
 \* The checkout is made once, and stays: a whole clone, or the old checkout once no session
 \* runs in it, reaches its path. A path not its own is refused, and so is never made.
-Made == (<>[]Mine /\ <>[](~inOld)) => (<>[](final = "made"))
+Made == (<>[]Mine /\ <>[](~inOld /\ ~held)) => (<>[](final = "made"))
 
 \* A project never has two checkouts: no clone is made beside the old one (F-156).
 OneCheckout == ~two
@@ -392,8 +461,17 @@ NoSessionMoved == ~moved
 \* (F-229). A person decides; the framework never clones over it or changes it.
 OwnCheckout == ~foreign
 
+\* A busy store never ends Mains, nor so the parts after it (F-936).
+StaysUp == ~ended
+
+\* No call is told that a declared main session does not exist (F-936).
+NamedMains == ~unnamed
+
+\* Once the store is free, every declared main session has its row (F-936).
+Declared == <>[](~held) => <>[](rows = "written")
+
 \* Once the remote stops moving and the checkout stays clean, it holds the remote's trunk; an
 \* old checkout a session holds is neither renamed nor pulled until it ends (F-156).
-CaughtUp == (<>[]Mine /\ <>[](~dirty /\ ~ahead /\ ~inOld)) => <>[](local = remote)
+CaughtUp == (<>[]Mine /\ <>[](~dirty /\ ~ahead /\ ~inOld /\ ~held)) => <>[](local = remote)
 
 =============================================================================
