@@ -150,6 +150,50 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       settled(db, message, "refused")
       assert Enum.sort(word(db, "m2")) == [{"mac", "refused"}, {"pc", nil}]
     end
+
+    test "that went in is ordered to no host again", %{db: db} do
+      for host <- ["mac", "pc"], do: Hosts.orders(db, host, [order("start", 1)])
+      late = ordered(db, order("message", 2))
+      settled(db, late, "unknown")
+      told(db, "late", %{"message" => "m2"})
+      settled(db, ordered(db, order("message", 3)), "done")
+
+      # The mail read the word before the fact came.
+      for host <- ["mac", "pc"], n <- [2, 3], kind <- ["message", "start"] do
+        order = order(kind, 4, body: again(kind, "m#{n}"))
+        went_in = {:refused, {:went_in, "m#{n}", "mac"}}
+        assert {host, kind, catch_throw(Hosts.orders(db, host, [order]))} == {host, kind, went_in}
+      end
+
+      assert {word(db, "m2"), word(db, "m3")} == {[{"mac", "late"}], [{"mac", "done"}]}
+    end
+
+    defp again("start", uuid), do: %{"first" => %{"uuid" => uuid, "text" => "hi"}}
+    defp again("message", uuid), do: %{"uuid" => uuid, "text" => "hi"}
+
+    test "that is late stays so when a later order has another outcome than done", %{db: db} do
+      ordered(db, order("start", 1))
+      settled(db, ordered(db, order("message", 2)), "unknown")
+      # A person sent it again, and then the first one turned up.
+      again = ordered(db, order("message", 3, body: again("message", "m2")))
+      told(db, "late", %{"message" => "m2"})
+      Hosts.lost(db, "mac", [again])
+      assert word(db, "m2") == [{"mac", "late"}]
+      settled(db, again, "refused")
+      assert word(db, "m2") == [{"mac", "late"}]
+      settled(db, again, "done")
+      assert word(db, "m2") == [{"mac", "done"}]
+    end
+
+    test "under an older fence is refused, and an end under it goes out", %{db: db} do
+      ordered(db, order("start", 1))
+      Hosts.fence(db, "mac", "a", 2)
+      old = {:refused, {:old_fence, 2}}
+      assert catch_throw(Hosts.orders(db, "mac", [order("message", 2)])) == old
+      assert catch_throw(Hosts.orders(db, "mac", [order("start", 2)])) == old
+      assert word(db, "m2") == []
+      ordered(db, order("end", 2))
+    end
   end
 
   test "an end that is unknown says so until its run is gone or another one runs", %{db: db} do
@@ -167,6 +211,15 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     assert %{end_outcome: nil} = settled(db, %{start | n: 3, fence: 2}, "done")
     assert %{end_outcome: "done"} = settled(db, ended, "done")
     assert %{end_outcome: "done"} = gone(db)
+  end
+
+  test "an end that is refused leaves one that is unknown", %{db: db} do
+    ordered(db, order("start", 1))
+    ended = ordered(db, order("end", 2))
+    settled(db, ended, "unknown", "deadline")
+    assert %{end_outcome: "unknown", end_reason: "deadline"} = settled(db, ended, "refused", "no")
+    assert %{end_outcome: "done"} = settled(db, ended, "done")
+    assert %{end_outcome: "refused", end_reason: "no"} = settled(db, ended, "refused", "no")
   end
 
   describe "a node with a new store" do
@@ -210,6 +263,41 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       assert {:ok, [_], _} = Hosts.lost(db, "mac", [])
       assert {:ok, [_], _} = Hosts.lost(db, "mac", [])
       assert %{lost: false} = state(db, "running", "new:1:1")
+    end
+
+    test "leaves a process that is in sight until a start there is done", %{db: db} do
+      ordered(db, order("start", 1))
+      state(db, "running", "s:1:1")
+      assert {:ok, [%{fence: 1}], _} = Hosts.lost(db, "mac", [])
+      left = %{end_outcome: "unknown", end_reason: "store_lost", end_fence: 1}
+      shown = &Map.take(&1, Map.keys(left))
+      assert shown.(agent(db)) == left
+
+      # The new node has no row of the agent, so it refuses the end. Then a person gives it up.
+      settled(db, order("end", 1), "refused", "no_session")
+      Hosts.fence(db, "mac", "a", 2)
+      assert %{lost: false} = agent(db)
+      assert shown.(agent(db)) == left
+
+      # The process that was left refuses a start under its name. What is told of that start says
+      # nothing of the process.
+      start = ordered(db, order("start", 2, fence: 2))
+      settled(db, start, "refused", "live")
+      state(db, "refused", "n:2:2", fence: 2)
+      settled(db, order("end", 3, fence: 2), "done")
+      for fence <- [1, 2], do: gone(db, fence: fence)
+      assert shown.(agent(db)) == left
+
+      start = ordered(db, order("start", 4, fence: 2))
+      assert %{end_outcome: nil, end_reason: nil} = settled(db, start, "done")
+    end
+
+    test "leaves an older run in sight whose end was unknown", %{db: db} do
+      ordered(db, order("start", 1))
+      settled(db, ordered(db, order("end", 2)), "unknown", "deadline")
+      Hosts.fence(db, "mac", "a", 2)
+      assert {:ok, [], _} = Hosts.lost(db, "mac", [])
+      assert %{end_outcome: "unknown", end_reason: "store_lost", end_fence: 1} = agent(db)
     end
 
     test "numbers from 1 again, and a start there counts as later than the row", %{db: db} do

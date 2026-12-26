@@ -24,7 +24,12 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     was not refused;
   - `end_outcome`, `end_reason`, `end_fence`: how the last end went, under any fence. After an
     `unknown` the process may still run on that host. A start that is done, or the run's `gone`,
-    clears it.
+    clears it. A later end that is refused does not.
+
+  A lost store makes the last end of such an agent `unknown`, with the reason `store_lost`: its
+  process may live there, and the node knows nothing of it. Neither an end nor a `gone` of that node
+  says anything of it, so they leave it. A start that is done clears it, since a node refuses a start
+  while a process answers under the agent's name.
 
   **`host_turns`**, one row for each turn that ended, with its report. A turn is kept whenever it
   comes. `mine` is false for one of an older fence: it is not the agent's any more. A node with a new
@@ -32,7 +37,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   **`host_messages`**, one row for each message and host it was ordered to, with the link's last
   `word` on it: `done`, `refused`, `unknown`, `late` (it went in after all), or nil while an order for
-  it is open.
+  it is open. Of the outcomes, only `done` replaces `late`.
 
   Each change answers the cue `host_agents:<host>`, its `ids` the agents' names: the integer ids of a
   node never cross.
@@ -64,6 +69,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   @outcomes ~w(done refused unknown)
   @here "host = ?1 AND agent = ?2"
+  # The reason of an `unknown` that only a start that is done clears.
+  @left "store_lost"
 
   @schema """
   CREATE TABLE IF NOT EXISTS host_agents (host TEXT NOT NULL, agent TEXT NOT NULL,
@@ -120,21 +127,45 @@ defmodule CodingAgentFramework.Sessions.Hosts do
       Link.write(link, &Hosts.orders(&1, "mac", [order]))
 
   A `start` brings the agent's fence. A message, also the first one of a start, has no word from
-  then on (`PassedOver.tla`, rule 7). It throws `{:refused, {:old_fence, now}}` for a start under an
-  older fence, and `{:refused, {:not_ordered, agent, fence}}` for another order to an agent that no
-  start was ordered for. `Link.write/2` answers that and stores nothing.
+  then on (`PassedOver.tla`, rule 7). It throws a refusal, which `Link.write/2` answers, and nothing
+  is stored:
+
+  - `{:went_in, message, host}`: the word on that message is `late` or `done`, on this host or
+    another. The caller's look at the word may be older than the fact that said so.
+  - `{:old_fence, now}`: a start or a message under an older fence. The node may still run the agent
+    that was given up, and would take it. An end under one goes out.
+  - `{:not_ordered, agent, fence}`: no start was ordered for that agent and fence.
   """
   @spec orders(Store.db(), String.t(), [map]) :: [map]
   def orders(db, host, orders) do
     for order <- orders do
-      ready =
-        if order.kind == "start",
-          do: fence(db, host, order.agent, order.fence),
-          else: with({:ok, _} <- known(db, host, order), do: :ok)
+      message = message(order)
 
-      with {:refused, _} = refused <- ready, do: throw(refused)
-      word(db, host, order.agent, message(order), nil, nil)
-      order
+      with :ok <- not_in(db, message), :ok <- under(db, host, order) do
+        word(db, host, order.agent, message, nil, nil)
+        order
+      else
+        refused -> throw(refused)
+      end
+    end
+  end
+
+  defp not_in(_db, nil), do: :ok
+
+  defp not_in(db, message) do
+    case Enum.find(words(db, message), &(&1.word in ["late", "done"])) do
+      nil -> :ok
+      %{host: host} -> {:refused, {:went_in, message, host}}
+    end
+  end
+
+  defp under(db, host, %{kind: "start"} = order), do: fence(db, host, order.agent, order.fence)
+
+  defp under(db, host, %{kind: kind, fence: fence} = order) do
+    case known(db, host, order) do
+      {:ok, %{fence: now}} when kind == "message" and now > fence -> {:refused, {:old_fence, now}}
+      {:ok, _} -> :ok
+      refused -> refused
     end
   end
 
@@ -204,12 +235,13 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp write(db, host, %{kind: "gone", agent: agent, fence: fence, body: body}, now?) do
     if now?, do: set(db, host, agent, gone: 1, exited: Store.text(body["exited"]))
-    unknown = "end_outcome = 'unknown' AND end_fence = ?3"
+    unknown = "end_outcome = 'unknown' AND end_fence = ?3 AND end_reason IS NOT ?4"
 
     Store.query(db, "UPDATE host_agents SET #{no_end()} WHERE #{@here} AND #{unknown}", [
       host,
       agent,
-      fence
+      fence,
+      @left
     ])
   end
 
@@ -240,8 +272,11 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   end
 
   defp settle(db, host, %{kind: "end"} = order, outcome, body) do
+    row = agent(db, host, order.agent)
+    # `HostAgents.tla`, rule 7: such an end says nothing of the process that may live.
+    stays? = row.end_outcome == "unknown" and (outcome == "refused" or row.end_reason == @left)
     ended = [end_outcome: outcome, end_reason: body["reason"], end_fence: order.fence]
-    set(db, host, order.agent, ended)
+    if not stays?, do: set(db, host, order.agent, ended)
   end
 
   defp settle(db, host, %{kind: "message"} = order, outcome, body),
@@ -257,7 +292,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp word(db, host, agent, message, word, reason) do
     row = [message: message, host: host, agent: agent, word: word, reason: reason, at: now()]
-    Store.upsert(db, "host_messages", row)
+    # `PassedOver.tla`, rule 8.
+    late? = Enum.any?(words(db, message), &(&1.host == host and &1.word == "late"))
+    if not (late? and word in ~w(refused unknown)), do: Store.upsert(db, "host_messages", row)
   end
 
   defp set(db, host, agent, sets) do
@@ -273,13 +310,22 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   `unknown` now. An agent that may still have a process there reads as `lost`, and an end `now` goes
   out for it under its fence: the first orders of the new numbering. Answers as the link's `lost:`
   does, which runs it.
+
+  The last end of such an agent is `unknown` from then on, and so is one that was unknown before.
   """
   @spec lost(Store.db(), String.t(), [map]) :: {:ok, [map], [map]}
   def lost(db, host, orders) do
-    for order <- orders, do: settle(db, host, order, "unknown", %{"reason" => "store_lost"})
+    for order <- orders, do: settle(db, host, order, "unknown", %{"reason" => @left})
     rows = agents(db, host)
     lost = Enum.filter(rows, &may_live?/1)
-    for row <- lost, do: set(db, host, row.agent, lost: 1)
+
+    for row <- lost,
+        do: set(db, host, row.agent, [lost: 1, end_outcome: "unknown"] ++ left(row.fence))
+
+    # The run of an older fence, whose end was unknown, is left there too.
+    for %{end_outcome: "unknown"} = row <- rows -- lost,
+        do: set(db, host, row.agent, left(row.end_fence))
+
     Store.query(db, "UPDATE host_agents SET run_n = 0, began_n = NULL WHERE host = ?1", [host])
 
     ends =
@@ -288,6 +334,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
     {:ok, ends, cues(host, for(row <- rows, do: row.agent))}
   end
+
+  defp left(fence), do: [end_reason: @left, end_fence: fence]
 
   # `HostAgents.tla`, `NotOver`: the row's run may live, or a start after it began one that was
   # never told. Numbers of one store compare. An agent that reads as lost stays so.
