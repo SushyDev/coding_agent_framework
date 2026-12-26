@@ -26,7 +26,7 @@ defmodule CodingAgentFramework.Runs.Table do
   `results` is `owed`, `written` or `unwritten` for a cut run that gave data, else nil. `results_by`
   is until when they are owed (wall-clock ms), `results_text` the app's line for the agent, and
   `results_why` says why they are unwritten, or why that line was left out (`line_too_long`,
-  `line_break`).
+  `line_break`, `not_text`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "runs.db")
       iex> {:ok, db} = CodingAgentFramework.Runs.Table.open(path)

@@ -23,12 +23,13 @@ defmodule CodingAgentFramework.Runs.Results do
   alias CodingAgentFramework.Runs.{Follow, Table}
 
   @interval 30_000
+  @log_max 256 * 1024 * 1024
 
   @typedoc """
   A run, as the app's function is given it. `exit` is the command's exit code, `:timeout`, or
   `{:unknown, why}` in the words of the run's end. `fetched` are the `--fetch` paths, when they
-  came. `data` is the `--data` text. `log` is a file with the job's whole log, or why it could not
-  be read.
+  came. `data` is the `--data` text. `log` is a file with the job's whole log, or why there is none:
+  `:too_large` past `:log_max`, or why it could not be read.
   """
   @type run :: %{
           id: String.t(),
@@ -42,7 +43,8 @@ defmodule CodingAgentFramework.Runs.Results do
   Starts the part. Options: `:follow`, the instance's `Runs.Follow`; `:dir`, a directory of its own
   for the logs, emptied at the start; `:log`, a function of a job's id and an offset that answers as
   `Jobs.log/4`; `:results`, the app's function of a `t:run/0`, or nil for an app with none, which
-  leaves each owed result unwritten; and `:interval` (ms between its reads, #{@interval}).
+  leaves each owed result unwritten; `:interval` (ms between its reads, #{@interval}); and
+  `:log_max` (bytes of a log it copies at most, 256 MiB), so a log without end does not fill the disk.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -97,6 +99,7 @@ defmodule CodingAgentFramework.Runs.Results do
         log: Keyword.fetch!(opts, :log),
         results: Keyword.get(opts, :results),
         interval: Keyword.get(opts, :interval, @interval),
+        log_max: Keyword.get(opts, :log_max, @log_max),
         # By run id: the call's `{ref, timer}`, or `{:said, says}` until the row has it.
         going: %{}
       }
@@ -155,10 +158,10 @@ defmodule CodingAgentFramework.Runs.Results do
   defp call(row, s) do
     case row.results_by - System.os_time(:millisecond) do
       left when left > 0 ->
-        {log, results, file} = {s.log, s.results, file(s, row.id)}
+        {log, results, file, max} = {s.log, s.results, file(s, row.id), s.log_max}
 
         work = fn ->
-          exit({:said, results.(Map.put(run(row), :log, copy(log, row.job, file)))})
+          exit({:said, results.(Map.put(run(row), :log, copy(log, row.job, file, max)))})
         end
 
         {pid, ref} = :erlang.spawn_opt(work, [:link, :monitor])
@@ -184,31 +187,42 @@ defmodule CodingAgentFramework.Runs.Results do
   defp says(:killed), do: {:unwritten, "timeout"}
   defp says(_raised), do: {:unwritten, "raised"}
 
-  defp word(why) when is_binary(why),
-    do: why |> String.split() |> Enum.join(" ") |> String.slice(0, 200)
+  # The agent's wake says it, so it is text.
+  defp word(why) when is_binary(why) do
+    if String.valid?(why),
+      do: why |> String.split() |> Enum.join(" ") |> String.slice(0, 200),
+      else: "not_text"
+  end
 
   defp word(why), do: CodingAgentFramework.Runs.Plug.word(why)
 
   # A run's id is a file's name: `Runs.ask/1` takes no other.
   defp file(s, id), do: Path.join(s.dir, id <> ".log")
 
-  defp copy(_log, nil, _file), do: {:unknown, :no_job}
+  defp copy(_log, nil, _file, _max), do: {:unknown, :no_job}
 
-  defp copy(log, job, file) do
-    case File.open(file, [:write, :raw, :binary], &pull(&1, log, job, 0)) do
-      {:ok, :ok} -> {:ok, file}
-      {:ok, {:unknown, why}} -> {:unknown, why}
-      {:error, why} -> {:unknown, why}
+  # A part of a log is no log, so its file goes before the app is called.
+  defp copy(log, job, file, max) do
+    case File.open(file, [:write, :raw, :binary], &pull(&1, log, job, 0, max)) do
+      {:ok, :ok} ->
+        {:ok, file}
+
+      {_opened, why} ->
+        _ = File.rm(file)
+        with why when not is_tuple(why) <- why, do: {:unknown, why}
     end
   end
 
-  defp pull(io, log, job, offset) do
+  defp pull(io, log, job, offset, left) do
     case log.(job, offset) do
       {:ok, %{text: ""}} ->
         :ok
 
+      {:ok, %{text: text}} when byte_size(text) > left ->
+        {:unknown, :too_large}
+
       {:ok, %{text: text, next: next}} ->
-        with(:ok <- write(io, text), do: pull(io, log, job, next))
+        with(:ok <- write(io, text), do: pull(io, log, job, next, left - byte_size(text)))
 
       {_refused_or_unknown, why} ->
         {:unknown, why}

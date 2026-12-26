@@ -614,7 +614,7 @@ defmodule CodingAgentFramework.RunsTest do
     end
 
     # F-888: the caller's own text, which goes on the run's row.
-    test "a run's data is one line of 2 000 bytes at most, on another host only" do
+    test "a run's data is one line of text, 2 000 bytes at most, on another host only" do
       fields = %{
         "class" => "heavy",
         "id" => "t",
@@ -629,7 +629,7 @@ defmodule CodingAgentFramework.RunsTest do
       for {data, kept} <- [{"suite 7", "suite 7"}, {most, most}, {"", nil}],
           do: assert({:ok, %{data: ^kept}} = Runs.ask(Map.put(there, "data", data)))
 
-      for bad <- [most <> "a", "a\nb", "a\rb"],
+      for bad <- [most <> "a", "a\nb", "a\rb", <<"a", 255>>],
           do: assert(Runs.ask(Map.put(there, "data", bad)) == {:refused, {:bad, :data}})
 
       assert {:ok, %{data: nil}} = Runs.ask(Map.put(fields, "data", "suite 7"))

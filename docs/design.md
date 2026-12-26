@@ -1304,13 +1304,14 @@ once the command stands still (`Break_ScriptCut_NoLook`).
 
 **The results of a cut run** (F-888, `Runs.Results`, `ScriptCut.tla`). A script often writes what its run
 gave, once its `caf-run` ended. A cut script writes nothing, so the app does it. The script gives what the
-app needs for that as it starts the run: `caf-run --data <text>`, one line of 2 000 bytes at most, which is
-kept on the run's row.
+app needs for that as it starts the run: `caf-run --data <text>`, one line of UTF-8, 2 000 bytes at most,
+which is kept on the run's row.
 
 - **Owed.** The write that first has both the run's end and `cut_at` also says `results = owed`, with a
   deadline 5 min later. It does so only for a run with data, and when the app's `cuts` has `results/2`.
 - **Written.** `Runs.Results` copies the job's whole log to a file, and calls `results/2` with the run's exit,
-  data, fetched paths and that file. A log that cannot be read is said to the app, which is still called.
+  data, fetched paths and that file. A log that cannot be read, or one over 256 MiB (`:too_large`), is said to
+  the app, which is still called.
   `{:ok, text}` gives the agent a line of 500 bytes at most.
 - **Not written.** A raise, another answer, or none by the deadline ends the debt, with why. It is not called
   again. A restart calls it again until the same deadline, so the app must allow a second call.

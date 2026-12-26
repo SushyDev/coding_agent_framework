@@ -288,8 +288,8 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   @doc """
   What became of run `id`'s owed results: `{:written, text}`, with the app's line for the agent or
-  nil, or `{:unwritten, why}`. A line over 500 bytes, or with a line break, is left out, and the row
-  says so (`results_why`). `{:refused, :not_owed}` for a run that owes none.
+  nil, or `{:unwritten, why}`. A line over 500 bytes, with a line break, or that is no
+  valid UTF-8, is left out, and the row says so (`results_why`). `{:refused, :not_owed}` for a run that owes none.
 
       Runs.Follow.results(follow, "run-7", {:written, "2 of 40 tests failed"})
       #=> :ok
@@ -598,6 +598,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp said({:written, text}) do
     cond do
       byte_size(text) > @text_max -> %{results: "written", results_why: "line_too_long"}
+      # It goes into a message and into JSON later.
+      not String.valid?(text) -> %{results: "written", results_why: "not_text"}
       text =~ ~r/[\r\n]/ -> %{results: "written", results_why: "line_break"}
       true -> %{results: "written", results_text: text}
     end

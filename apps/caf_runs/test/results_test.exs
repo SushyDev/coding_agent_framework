@@ -144,6 +144,8 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
            nil},
           {fn _ -> {:ok, String.duplicate("a", 501)} end, "written", nil, "line_too_long"},
           {fn _ -> {:ok, "a\nb"} end, "written", nil, "line_break"},
+          {fn _ -> {:ok, <<"a", 255>>} end, "written", nil, "not_text"},
+          {fn _ -> {:unknown, <<"a", 255>>} end, "unwritten", nil, "not_text"},
           {fn _ -> {:unknown, "disk\nfull"} end, "unwritten", nil, "disk full"},
           {fn _ -> {:unknown, {:enoent, "/x"}} end, "unwritten", nil, "enoent"},
           {fn _ -> :done end, "unwritten", nil, "bad_answer"},
@@ -167,6 +169,26 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
     assert %{results: "written"} = settled(follow)
   end
 
+  test "a log over its bound is not kept, and the app is still called", c do
+    me = self()
+    follow = follow(c)
+    sent(follow)
+    :ok = Follow.mark_cut(follow, [@caller])
+    :ok = ended(follow)
+    dir = Path.join(c.dir, "results")
+
+    answer = fn run ->
+      send(me, {:run, run.log, File.ls!(dir)})
+      :ok
+    end
+
+    # Its first piece has 4 bytes, and the second goes over.
+    results(c, follow, answer, log_max: 7)
+    assert_receive {:run, {:unknown, :too_large}, []}, scaled(10_000)
+    assert %{results: "written"} = settled(follow)
+  end
+
+  # The deadline runs from the run's end, so it must leave the time to start the part.
   test "an answer that does not come by the deadline is ended", c do
     me = self()
 
@@ -175,7 +197,7 @@ defmodule CodingAgentFramework.Runs.ResultsTest do
       Process.sleep(:infinity)
     end
 
-    row = settle(c, hang, owes: scaled(300))
+    row = settle(c, hang, owes: scaled(2_000))
     assert %{results: "unwritten", results_why: "timeout"} = row
     assert_received {:hangs, pid}
     refute Process.alive?(pid)

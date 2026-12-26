@@ -157,8 +157,8 @@ defmodule CodingAgentFramework.Runs do
   wrapper then prints `caf-run: fetch done`, `none`, or `not_fetched <why>`. A run on the
   workstation ignores them.
 
-  **Data** (F-888). `caf-run --data <text>` keeps one line of the caller's own, 2 000 bytes at most,
-  on the run's row. The framework does not read it. When a move cuts the script that waited for
+  **Data** (F-888). `caf-run --data <text>` keeps one line of the caller's own, 2 000 bytes of UTF-8 at
+  most, on the run's row. The framework does not read it. When a move cuts the script that waited for
   the run, the app's `Backgrounds.Cuts` gets it, and so writes that run's results in the script's
   place. One out of shape is refused `bad_data`. A run on the workstation ignores it.
 
@@ -1499,7 +1499,7 @@ defmodule CodingAgentFramework.Runs do
   given `--pool` (F-388), which sends the same fields with no host; both is `{:bad, :pool}`.
   `beside` is the checkouts its `--beside` names, one a line (F-611), which `Jobs.run/6`
   checks and syncs beside the run's copy. `data` is its `--data` text (F-888), or nil: more than
-  one line, or than 2 000 bytes, is `{:bad, :data}`. A run on the plug's own host fetches nothing and
+  one line, or than 2 000 bytes, or no valid UTF-8, is `{:bad, :data}`. A run on the plug's own host fetches nothing and
   syncs no sibling, since its files are already there (`fetch`, `beside` and `data` nil); it sends its
   command and its directory only for class `landing` (F-315) or `light`, and each is nil when not
   sent. `as` is the light entry its `--as` names (F-894), nil for every other class: a light run
@@ -1617,7 +1617,7 @@ defmodule CodingAgentFramework.Runs do
   defp data(field) when field in [nil, ""], do: nil
 
   defp data(field) when is_binary(field) and byte_size(field) <= @data_max,
-    do: if(field =~ ~r/[\r\n]/, do: :bad, else: field)
+    do: if(String.valid?(field) and not (field =~ ~r/[\r\n]/), do: field, else: :bad)
 
   defp data(_field), do: :bad
 
