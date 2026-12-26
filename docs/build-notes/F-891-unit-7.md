@@ -224,6 +224,29 @@ that was told is told once more. The model has the refusal now, with a break: `E
 
 A start that is ordered to go on can be given up, though its row still has an end. That end may be over.
 
+## 7e, third commit. An end that no host will tell
+
+The outcome of an order to go on, or the `head` of a run, may never come: a person passed over it, or the host
+lost its store. Two tests showed it: the start stayed `ordered` for ever, and its branch was held.
+
+- *The outcome is not awaited.* `HostSeats.passed/3` and `word/2` take the run as one that may have begun
+  (`Starts.ran/2`, `by_word/2`). The earlier end counts no more.
+- *The end by a person's word.* The word says that nothing of the agent runs there. `Starts.by_word/2` writes
+  it on the row, with a number. The next fetch gives the end, if it began after that: its caller hands the row
+  that it read before the fetch to `fetched/4`, and the numbers must be equal. A restart loses nothing.
+- *A head that comes after all* is the end until that fetch gave one. Later it is refused `{:told, commit}`,
+  which 7e's process logs, and the row stays: that commit may be landing.
+- *Who may give the word.* `headless` says that no head comes by itself. `unsure/1` names such a start as
+  `no_head` once it is over. While its head can still come, the word is refused.
+- *A give-up of a start that is over* frees its branch when it has no end. If the host comes back, the word and
+  a fetch still give the end. That commit is kept and never lands, and then the tree can be removed.
+- *A branch that is not there* is the start's loss (`lost`), as before. The word stays on the row.
+- *An earlier start's outcome never comes after a new order.* A node settles an order once, with one outcome. It
+  tells `gone` only when no order is open and the outcome of the run's start was told. A new order needs that
+  `gone`, or a refusal. So `hears/3` does not compare orders.
+
+In the model: `Passes`, `Says`, and a fetch of two steps, which only the configurations with `Words` take.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it
@@ -251,6 +274,13 @@ The other two have as many as before, since they have one run. The new breaks:
 - `MarkFirst`, the mark before the row: `AllDone` fails. The host is at use 2 and the instance at 1, so each
   removal is refused and the tree stays.
 - `StartUnmarked`, the order before the answer: `TreeStays` fails. A late removal took the tree.
+
+Then the refused order and the person's word: 23 of 23. `HostGit_Again` has 168,932 states now, depth 45, 12
+seconds. `HostGit_Word` is new: one start, two uses, 5,109 states, 2 seconds. The new breaks:
+
+- `EndForgotten`, the end cleared with the order: `AllDone` fails.
+- `OutcomeAwaited`, a start that stays ordered: `AllDone` fails.
+- `EarlyFetch`, a fetch from before the word gives the end: `EndIsEnd` fails.
 
 `slow/HostGit_Apart` was not run again. It has one run, so no new step is ever taken there.
 
