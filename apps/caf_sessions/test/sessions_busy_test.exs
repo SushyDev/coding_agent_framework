@@ -253,7 +253,8 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     log =
       capture_log(fn ->
-        assert {:ok, _} = await(fn -> cued(ctx, "main", &(&1.status == "running")) end, 20_000)
+        assert {:ok, _} =
+                 await(fn -> cued(ctx, "main", &(&1.status == "running")) end, scaled(20_000))
       end)
 
     assert log =~ "the end of main did not happen"
@@ -290,7 +291,9 @@ defmodule CodingAgentFramework.SessionsBusyTest do
       String.replace(File.read!(file), ~s("status": "idle"), ~s("status": "busy"))
     )
 
-    assert {:ok, _} = await(fn -> cued(ctx, "main", &(&1.status == "running")) end, 20_000)
+    assert {:ok, _} =
+             await(fn -> cued(ctx, "main", &(&1.status == "running")) end, scaled(20_000))
+
     assert %{reason: nil, end_asked: nil} = row(ctx, "main")
     assert alive?(pid)
   end
@@ -458,14 +461,17 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   # The caller of a stop is told `deadline` with the store busy, and its write stays owed.
   defp told_deadline(ctx, name, stop) do
     # Its call waits: a store busy inside the call itself is answered `store_busy`.
-    waits = fn -> if :sys.get_state(ctx.sessions, 10_000).pending[name], do: {:ok, :waits} end
-    assert {:ok, _} = await(waits, 20_000)
+    waits = fn ->
+      if :sys.get_state(ctx.sessions, scaled(10_000)).pending[name], do: {:ok, :waits}
+    end
+
+    assert {:ok, _} = await(waits, scaled(20_000))
     assert %{status: "stopping"} = row(ctx, name)
-    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, scaled(10_000))
     Agent.update(ctx.clock, &(&1 + 60_000))
     assert {:ok, [{:check, ^name}]} = owed(ctx)
     send(ctx.sessions, :look)
-    assert {:unknown, :deadline} = Task.await(stop, 30_000)
+    assert {:unknown, :deadline} = Task.await(stop, scaled(30_000))
     held
   end
 
@@ -473,10 +479,10 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   defp delegate_cut(ctx, name, opts) do
     launch = headless(ctx, :on_message)
     {:ok, %{pid: pid, session_id: sid}} = Sessions.start(ctx.sessions, name, ctx.account, launch)
-    turn_ended(ctx, sid, 20_000)
+    turn_ended(ctx, sid, scaled(20_000))
     assert {:ok, %{status: 0}} = kill(pid, "-STOP")
     stop = Task.async(fn -> Sessions.stop(ctx.sessions, name, [press: @press] ++ opts) end)
-    assert {:ok, _} = await(fn -> stopping(ctx, name) end, 20_000)
+    assert {:ok, _} = await(fn -> stopping(ctx, name) end, scaled(20_000))
     {ctx, pid, told_deadline(ctx, name, stop)}
   end
 
@@ -484,7 +490,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   defp restarted(ctx, held) do
     ref = Process.monitor(ctx.sessions)
     Process.exit(ctx.sessions, :kill)
-    assert_receive {:DOWN, ^ref, _, _, _}
+    assert_receive {:DOWN, ^ref, _, _, _}, scaled(5_000)
     :ok = Store.let_go(held)
     ctx = %{ctx | sessions: own_sessions(ctx)}
     look(ctx)

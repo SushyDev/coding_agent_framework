@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.CutEndsTest do
 
     def handle_call(message, _from, {sessions, answer, asked}) do
       asked = if message == :ends_owed, do: asked + 1, else: asked
-      {:reply, GenServer.call(sessions, message, 20_000), {sessions, answer, asked}}
+      {:reply, GenServer.call(sessions, message, scaled(20_000)), {sessions, answer, asked}}
     end
   end
 
@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.CutEndsTest do
       {:ok, between} = GenServer.start_link(Between, {ctx.sessions, answer})
       healer = healer!(ctx, between)
       assert {:ok, %{ends: []}} = Recoveries.check(healer)
-      assert {_, _, 2} = :sys.get_state(between)
+      assert {_, _, 2} = :sys.get_state(between, scaled(10_000))
       assert ends(ctx) == []
       assert alive?(ctx.pid)
       assert %{status: "stopping", reason: "end_cut"} = row(ctx)
@@ -147,7 +147,7 @@ defmodule CodingAgentFramework.CutEndsTest do
     ctx = %{ctx | sessions: own_sessions(ctx)}
     launch = Keyword.put(headless(ctx, :on_message), :parent, "lead")
     {:ok, %{pid: pid} = row} = Sessions.start(ctx.sessions, "main", ctx.account, launch)
-    turn_ended(ctx, row.session_id, 20_000)
+    turn_ended(ctx, row.session_id, scaled(20_000))
     assert {:ok, %{status: 0}} = kill(pid, "-STOP")
     stop = Task.async(fn -> Sessions.stop(ctx.sessions, "main", press: @press) end)
     {cut(ctx, stop), pid}
@@ -156,19 +156,22 @@ defmodule CodingAgentFramework.CutEndsTest do
   # The stop meets the busy store at its deadline, and `Sessions` is killed. The new one settles
   # the row.
   defp cut(ctx, stop) do
-    waits = fn -> if :sys.get_state(ctx.sessions, 10_000).pending["main"], do: {:ok, :waits} end
-    assert {:ok, _} = await(waits, 20_000)
+    waits = fn ->
+      if :sys.get_state(ctx.sessions, scaled(10_000)).pending["main"], do: {:ok, :waits}
+    end
+
+    assert {:ok, _} = await(waits, scaled(20_000))
     assert %{status: "stopping"} = row(ctx)
-    assert {:ok, held} = await(fn -> Store.hold(ctx.opts[:db]) end, 10_000)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.opts[:db]) end, scaled(10_000))
     Agent.update(ctx.clock, &(&1 + 60_000))
-    owed = fn -> if :sys.get_state(ctx.sessions, 10_000).owed != [], do: {:ok, :owed} end
-    assert {:ok, _} = await(owed, 20_000)
+    owed = fn -> if :sys.get_state(ctx.sessions, scaled(10_000)).owed != [], do: {:ok, :owed} end
+    assert {:ok, _} = await(owed, scaled(20_000))
     send(ctx.sessions, :look)
-    assert {:unknown, :deadline} = Task.await(stop, 30_000)
+    assert {:unknown, :deadline} = Task.await(stop, scaled(30_000))
 
     ref = Process.monitor(ctx.sessions)
     Process.exit(ctx.sessions, :kill)
-    assert_receive {:DOWN, ^ref, _, _, _}
+    assert_receive {:DOWN, ^ref, _, _, _}, scaled(5_000)
     :ok = Store.let_go(held)
     Agent.update(ctx.open, fn _ -> %{} end)
     ctx = %{ctx | sessions: own_sessions(ctx)}
