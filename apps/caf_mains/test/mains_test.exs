@@ -527,7 +527,8 @@ defmodule CodingAgentFramework.MainsTest do
     to_deadline = deadline - moving.()
     Agent.update(ctx.clock, &(&1 + to_deadline))
     # The newer limit, read at the first bound's wake: its reset comes after that wake.
-    resets = div(deadline + 2_000, 1000) + 1
+    # A loaded host takes that wake late.
+    resets = div(deadline + 1_000 + scaled(2_000), 1000) + 1
     limit = %{"status" => "rejected", "resetsAt" => resets, "rateLimitType" => "five_hour"}
     fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
     {:ok, _} = Usage.take(ctx.mains_opts[:usage], "work", fact)
