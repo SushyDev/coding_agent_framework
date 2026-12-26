@@ -409,11 +409,17 @@ defmodule CodingAgentFramework.StreamTest do
     hung = Path.join(ctx.dir, "dtach-hung")
     File.write!(hung, "#!#{program!(:sh)}\nexec #{program!(:tail)} -f /dev/null\n")
     File.chmod!(hung, 0o755)
-    s = start!(%{ctx | holder: %{ctx.holder | dtach: hung}})
 
-    began = System.monotonic_time(:millisecond)
-    refute Stream.hook(s, "h2", ["n1"], timeout: 3_000) == {:ok, :in}
-    assert System.monotonic_time(:millisecond) - began < 3_500
+    # The program never ends, and the bounds of `Stream` and of its holder are far off, so the answer
+    # names the bound that ended the read: one inside the caller's. No clock is read here.
+    bound = scaled(3_000)
+    holder = %{ctx.holder | dtach: hung, timeout: 100 * bound}
+    s = start!(%{ctx | holder: holder}, timeout: 100 * bound)
+
+    ends = System.monotonic_time(:millisecond) + bound
+    answer = GenServer.call(s, {:hook, "h2", ["n1"], ends}, 10 * bound)
+    assert {:unknown, {:timeout, run}} = answer
+    assert run < bound
     # A request that waited past its bound in the mailbox does nothing either.
     past = System.monotonic_time(:millisecond) - 1
     assert GenServer.call(s, {:hook, "h2", ["n1"], past}) == {:refused, :late}
