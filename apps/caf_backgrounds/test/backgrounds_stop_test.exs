@@ -651,42 +651,45 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
     assert runs?(ctx, c.pid)
   end
 
-  # A script that waits for its kid, as one waits for a `caf-run`. With `set -m` the kid leads a
-  # group of its own, and the script would go on if it saw the kid stop. What either does after a
-  # signal or an end is in the file `log`, whole once both have ended.
-  test "many commands are asked of the app in one time for all, and one not answered is unknown",
-       ctx do
+  test "many commands are asked of the app side by side, and one not answered is unknown", ctx do
     line = %{"line" => "done", "file" => "/tmp/log"}
     for task <- ~w(b1 b2 b3), do: row(ctx, task, command(ctx, task, @wait).pid)
     row(ctx, "b4", ctx.neighbor.pid, %{pid: nil, proc_start: nil, unread: "not_found"})
+    test = self()
 
-    says = fn
-      %{task: "b3", runs: []} ->
-        {:waits, line}
+    # Each says that it was asked. It answers once told to, which no one tells b3.
+    says = fn %{task: task, runs: []} ->
+      send(test, {:asked, task, self()})
 
-      _ ->
-        receive do
-          :never -> :works
-        end
+      receive do
+        :go -> if task == "b1", do: {:waits, line}, else: :works
+      end
     end
 
-    # Both hang for the app's whole 5 s. One after the other they would take 10 s.
     part = part(ctx, cuts: {__MODULE__.Says, says})
-    {us, answer} = :timer.tc(fn -> waiting(part, ~w(b1 b2 b3 b4 b5)) end)
+    answer = Task.async(fn -> waiting(part, ~w(b1 b2 b3 b4 b5)) end)
 
-    assert answer ==
+    # Asked one after the other, the second would be asked only once the first gave no answer.
+    assert_receive {:asked, "b1", b1}, scaled(20_000)
+    assert_receive {:asked, "b2", b2}, scaled(20_000)
+    for pid <- [b1, b2], do: send(pid, :go)
+
+    assert Task.await(answer, scaled(30_000)) ==
              {:ok,
               %{
-                "b1" => {:unknown, {:cut, :timeout}},
-                "b2" => {:unknown, {:cut, :timeout}},
-                "b3" => {:waits, line},
+                "b1" => {:waits, line},
+                "b2" => {:works, :declared},
+                "b3" => {:unknown, {:cut, :timeout}},
                 "b4" => {:unknown, {:no_pid, "not_found"}},
                 "b5" => {:unknown, :no_task}
               }}
 
-    assert us < scaled(20_000) * 1_000
     assert waiting(part, []) == {:ok, %{}}
   end
+
+  # A script that waits for its kid, as one waits for a `caf-run`. With `set -m` the kid leads a
+  # group of its own, and the script would go on if it saw the kid stop. What either does after a
+  # signal or an end is in the file `log`, whole once both have ended.
 
   describe "a cut" do
     @trapping ~S(trap 'echo "$0 trap" >>"$1"' HUP TERM INT; echo "$0 $$" >&3; ) <>
