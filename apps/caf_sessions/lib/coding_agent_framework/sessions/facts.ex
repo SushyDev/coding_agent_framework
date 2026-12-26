@@ -15,6 +15,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
     and its log is read to the end, and each order that was begun has its outcome. A run whose start
     was `refused` has none: that outcome said all, and the instance resumes nothing for it.
 
+  `agent` and `gone` name the `run` they are of, by the key of the order that began it.
+
   A body has string keys, so its JSON is the same in every VM and a restart tells nothing anew. A
   text that would not fit in a row of the link is cut, and the body says so: `cut` and the whole
   `size` in bytes. Without that the node could store no fact after it.
@@ -91,6 +93,7 @@ defmodule CodingAgentFramework.Sessions.Facts do
 
   defp agent(told, %{row: row}) do
     body = %{
+      "run" => row.start_order,
       "status" => row.status,
       "reason" => reason(row.reason),
       "session" => row.session_id,
@@ -168,6 +171,7 @@ defmodule CodingAgentFramework.Sessions.Facts do
 
     if over and not open? and start in [:done, :unknown] and told["gone"] != row.start_order do
       body = %{
+        "run" => row.start_order,
         "reason" => reason(row.reason),
         "exited" => uuids(fold, &(&1.state == :delivered and &1.exited))
       }

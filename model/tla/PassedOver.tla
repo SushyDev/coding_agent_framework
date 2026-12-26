@@ -24,11 +24,17 @@
 (* 6. At a late fact the instance takes the message out of the mail, as    *)
 (*    delivered. If another agent has it by then, it can't be taken back:  *)
 (*    the sender is told that it went in twice.                            *)
+(* 7. The link and the mail are two writers. The link stores the last word *)
+(*    on each message, in the commit that applies the fact. The mail reads *)
+(*    it in a step of its own. An order for the message clears the word in *)
+(*    its own commit, and the mail hands no message on whose word is late. *)
+(* 8. `late` stays. An order still open may end as refused or unknown      *)
+(*    after it, when the node lost its store: that takes no text out again. *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Stream and Stream.Fold (the state of a      *)
 (* message), Sessions.Orders and Sessions.Node (the outcome and the word)  *)
-(* and Sessions.Facts (the late fact). Sessions.Hosts, on the instance's   *)
-(* side, does not exist yet.                                               *)
+(* and Sessions.Facts (the late fact), and Sessions.Hosts (the word, on    *)
+(* the instance's side). That Mailbox reads the word does not exist yet.   *)
 (*                                                                         *)
 (* What it abstracts. One session on the node, and one other agent that    *)
 (* takes a message at once. How a line is spooled, claimed and judged is   *)
@@ -59,6 +65,7 @@ CONSTANTS
     MaxHands,    \* orders for one message to this session
     MaxResumes,  \* resumes of the session
     MaxRestarts, \* restarts of the node
+    MaxLosses,   \* times the node loses its store
     Break        \* "none", or the rule changed (see Breaks)
 
 Breaks == {
@@ -72,11 +79,15 @@ Breaks == {
     "LateLost",         \* which messages may turn up is in memory only, and a restart loses it
     "LateStaysInMail",  \* at a late fact the message stays in the mail
     "TwiceSilent",      \* a late fact on a message that another agent has is dropped
-    "UnknownIsBack"     \* the instance gives a message back to the mail after `unknown`
+    "UnknownIsBack",    \* the instance gives a message back to the mail after `unknown`
+    "WordKept",         \* an order leaves the word of the order before it
+    "LateReplaced",     \* a later outcome takes the place of `late`
+    "HandsUnread",      \* the mail hands a message on without a look at its word
+    "LogOnly"           \* at an exit Stream does not look in the transcript
 }
 
 ASSUME Break \in Breaks
-ASSUME \A c \in {MaxMsgs, MaxHands, MaxResumes, MaxRestarts} : c \in Nat
+ASSUME \A c \in {MaxMsgs, MaxHands, MaxResumes, MaxRestarts, MaxLosses} : c \in Nat
 
 Msgs == 1..MaxMsgs
 
@@ -85,12 +96,14 @@ VARIABLES
     mail,      \* m -> "due" (in the mail), "sent" (an order), "other" (another agent has it),
                \*      "done", or "unknown" (the sender is told so)
     hands,     \* m -> the orders written for it
-    lateKnown, \* the messages whose late fact is applied
+    word,      \* the link's table: m -> the last word on it: "none", its order's outcome, or "late"
+    lateKnown, \* ghost: the messages whose late fact is applied
     twiceTold, \* the messages whose sender knows that they went in twice
     \* the link: the facts on their way, oldest first
     facts,
     \* the node
     up, restarts,
+    losses,    \* the stores it lost
     ord,       \* table: m -> its order: "none", "stored", "begun", "handed", "settled"
     unsure,    \* table: the messages settled as other than `done`, and not told as late
     mem,       \* memory: the messages settled in this run of the node (for WordLost)
@@ -108,16 +121,18 @@ VARIABLES
     byPerson,  \* the messages that a person sent again
     blocked    \* the messages refused because an old one was in the way
 
-instance == <<mail, hands, lateKnown, twiceTold>>
+instance == <<mail, hands, word, lateKnown, twiceTold>>
 node == <<up, restarts, ord, unsure, mem>>
 session == <<alive, resumes, line, limbo, heard>>
 ghosts == <<turns, others, judged, byPerson, blocked>>
-vars == <<instance, facts, node, fold, session, ghosts>>
+vars == <<instance, facts, node, losses, fold, session, ghosts>>
 
 Init ==
     /\ mail = [m \in Msgs |-> "due"] /\ hands = [m \in Msgs |-> 0]
+    /\ word = [m \in Msgs |-> "none"]
     /\ lateKnown = {} /\ twiceTold = {} /\ facts = <<>>
-    /\ up = TRUE /\ restarts = 0 /\ ord = [m \in Msgs |-> "none"] /\ unsure = {} /\ mem = {}
+    /\ up = TRUE /\ restarts = 0 /\ losses = 0
+    /\ ord = [m \in Msgs |-> "none"] /\ unsure = {} /\ mem = {}
     /\ fold = [m \in Msgs |-> "none"]
     /\ alive = TRUE /\ resumes = 0 /\ line = [m \in Msgs |-> "none"] /\ limbo = {} /\ heard = {}
     /\ turns = [m \in Msgs |-> 0] /\ others = [m \in Msgs |-> 0]
@@ -126,41 +141,61 @@ Init ==
 -----------------------------------------------------------------------------
 (* The instance *)
 
+\* The mail's look at the word, in the step that hands the message on.
+MayGo(m) == word[m] \notin {"late", "done"} \/ Break = "HandsUnread"
+
 \* An order for this session. One message has one order at a time.
 Sends(m) ==
-    /\ mail[m] = "due" /\ hands[m] < MaxHands /\ ord[m] \in {"none", "settled"}
+    /\ mail[m] = "due" /\ hands[m] < MaxHands /\ ord[m] \in {"none", "settled"} /\ MayGo(m)
     /\ mail' = [mail EXCEPT ![m] = "sent"] /\ hands' = [hands EXCEPT ![m] = @ + 1]
+    /\ word' = IF Break = "WordKept" THEN word ELSE [word EXCEPT ![m] = "none"]
     /\ ord' = [ord EXCEPT ![m] = "stored"]
     /\ UNCHANGED <<lateKnown, twiceTold, facts, up, restarts, unsure, mem, fold, session, ghosts>>
 
 \* A message that came back goes to another agent, which takes it.
 SendsElsewhere(m) ==
-    /\ mail[m] = "due" /\ hands[m] > 0
+    /\ mail[m] = "due" /\ hands[m] > 0 /\ MayGo(m)
     /\ mail' = [mail EXCEPT ![m] = "other"] /\ others' = [others EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<hands, lateKnown, twiceTold, facts, node, fold, session, turns, judged, byPerson,
-                   blocked>>
+    /\ UNCHANGED <<hands, word, lateKnown, twiceTold, facts, node, fold, session, turns, judged,
+                   byPerson, blocked>>
 
 \* A person reads that the outcome is unknown, and sends the message again.
 PersonSends(m) ==
     /\ mail[m] = "unknown"
     /\ mail' = [mail EXCEPT ![m] = "due"] /\ byPerson' = byPerson \union {m}
-    /\ UNCHANGED <<hands, lateKnown, twiceTold, facts, node, fold, session, turns, others, judged,
-                   blocked>>
+    /\ UNCHANGED <<hands, word, lateKnown, twiceTold, facts, node, fold, session, turns, others,
+                   judged, blocked>>
 
+\* The word after the word `k` came. Of the outcomes, only `done` says more than `late`.
+After(m, k) ==
+    IF word[m] = "late" /\ k \in {"refused", "unknown"} /\ Break # "LateReplaced"
+      THEN "late" ELSE k
+
+\* The link applies a fact: the word on its message.
 Applies ==
     /\ facts # <<>> /\ facts' = Tail(facts)
     /\ LET k == Head(facts)[1]
            m == Head(facts)[2]
-       IN /\ mail' = [mail EXCEPT ![m] =
-                CASE k = "done" -> "done"
-                  [] k = "refused" -> "due"
-                  [] k = "unknown" -> IF Break = "UnknownIsBack" THEN "due" ELSE "unknown"
-                  [] k = "late" -> IF @ \in {"due", "unknown"} /\ Break # "LateStaysInMail"
-                                     THEN "done" ELSE @]
+       IN /\ word' = [word EXCEPT ![m] = After(m, k)]
           /\ lateKnown' = IF k = "late" THEN lateKnown \union {m} ELSE lateKnown
-          /\ twiceTold' = IF k = "late" /\ mail[m] = "other" /\ Break # "TwiceSilent"
-                            THEN twiceTold \union {m} ELSE twiceTold
-    /\ UNCHANGED <<hands, node, fold, session, ghosts>>
+    /\ UNCHANGED <<mail, hands, twiceTold, node, fold, session, ghosts>>
+
+\* The mail takes the word. A word it took already changes nothing.
+MailReads(m) ==
+    LET k == word[m]
+        late == k = "late" /\ Break # "LateStaysInMail"
+    IN /\ k # "none"
+       /\ mail' = [mail EXCEPT ![m] =
+             CASE @ = "sent" /\ k \in {"done", "late"} -> "done"
+               [] @ = "sent" /\ k = "refused" -> "due"
+               [] @ = "sent" /\ k = "unknown" ->
+                    IF Break = "UnknownIsBack" THEN "due" ELSE "unknown"
+               [] @ \in {"due", "unknown"} /\ late -> "done"
+               [] OTHER -> @]
+       /\ twiceTold' = IF k = "late" /\ mail[m] = "other" /\ Break # "TwiceSilent"
+                         THEN twiceTold \union {m} ELSE twiceTold
+       /\ <<mail', twiceTold'>> # <<mail, twiceTold>>
+       /\ UNCHANGED <<hands, word, lateKnown, facts, node, fold, session, ghosts>>
 
 -----------------------------------------------------------------------------
 (* The node *)
@@ -239,6 +274,20 @@ NodeStarts ==
     /\ ~up /\ up' = TRUE
     /\ UNCHANGED <<instance, facts, restarts, ord, unsure, mem, fold, session, ghosts>>
 
+\* The node comes back with a new store. What was on its way is lost with the old one, and each
+\* order with no outcome at the instance is unknown. The agent is lost, so its session is over here.
+Open(m) ==
+    \/ ord[m] \in {"stored", "begun", "handed"}
+    \/ \E i \in 1..Len(facts) : facts[i][2] = m /\ facts[i][1] # "late"
+
+LosesStore ==
+    /\ up /\ losses < MaxLosses /\ losses' = losses + 1
+    /\ word' = [m \in Msgs |-> IF Open(m) THEN After(m, "unknown") ELSE word[m]]
+    /\ facts' = <<>> /\ ord' = [m \in Msgs |-> "none"] /\ unsure' = {} /\ mem' = {}
+    /\ fold' = [m \in Msgs |-> "none"] /\ line' = [m \in Msgs |-> "none"] /\ alive' = FALSE
+    /\ limbo' = limbo \union {m \in Msgs \ heard : fold[m] = "writing" /\ line[m] = "claimed"}
+    /\ UNCHANGED <<mail, hands, lateKnown, twiceTold, up, restarts, resumes, heard, ghosts>>
+
 -----------------------------------------------------------------------------
 (* The session *)
 
@@ -265,11 +314,16 @@ TurnsUp(m) ==
     /\ turns' = [turns EXCEPT ![m] = @ + 1] /\ fold' = [fold EXCEPT ![m] = "delivered"]
     /\ UNCHANGED <<instance, facts, node, alive, resumes, line, others, judged, byPerson, blocked>>
 
-\* The process ends, and Stream reads its log to the end. What has no evidence is undelivered.
+\* The process ends, and Stream reads its log to the end, then the transcript. What neither has is
+\* undelivered. The transcript has the text of a message that went in before its node lost its store
+\* and that a person sent again.
 Exits ==
     /\ up /\ alive /\ alive' = FALSE
-    /\ fold' = [m \in Msgs |-> IF fold[m] = "writing" THEN "undelivered" ELSE fold[m]]
-    /\ limbo' = limbo \union {m \in Msgs : fold[m] = "writing" /\ line[m] = "claimed"}
+    /\ LET there == IF Break = "LogOnly" THEN {} ELSE heard
+           writing == {m \in Msgs : fold[m] = "writing"}
+       IN /\ fold' = [m \in Msgs |-> IF m \notin writing THEN fold[m]
+                                      ELSE IF m \in there THEN "delivered" ELSE "undelivered"]
+          /\ limbo' = limbo \union {m \in writing \ there : line[m] = "claimed"}
     /\ UNCHANGED <<instance, facts, node, resumes, line, heard, ghosts>>
 
 \* The instance writes a resume once each order before it has its outcome (Link.tla, rule 10).
@@ -282,17 +336,22 @@ Resumes ==
 
 -----------------------------------------------------------------------------
 
-Next ==
+Keeps ==
     \/ Applies \/ NodeDies \/ NodeStarts \/ Exits \/ Resumes
     \/ \E m \in Msgs :
-         \/ Sends(m) \/ SendsElsewhere(m) \/ PersonSends(m) \/ Begins(m) \/ Handed(m) \/ Settles(m)
+         \/ Sends(m) \/ SendsElsewhere(m) \/ PersonSends(m) \/ MailReads(m) \/ Begins(m) \/ Handed(m) \/ Settles(m)
          \/ SettlesEarly(m) \/ Word(m) \/ TellsLate(m) \/ Claims(m) \/ Takes(m) \/ TurnsUp(m)
 
+Same == UNCHANGED losses
+Next == (Keeps /\ Same) \/ LosesStore
+
 Fairness ==
-    /\ WF_vars(Applies) /\ WF_vars(NodeStarts)
-    /\ \A m \in Msgs : /\ WF_vars(Begins(m)) /\ WF_vars(Handed(m)) /\ WF_vars(Settles(m))
-                       /\ WF_vars(Word(m)) /\ WF_vars(TellsLate(m))
-                       /\ WF_vars(Claims(m)) /\ WF_vars(Takes(m))
+    /\ WF_vars(Applies /\ Same) /\ WF_vars(NodeStarts /\ Same)
+    /\ \A m \in Msgs :
+         /\ WF_vars(Begins(m) /\ Same) /\ WF_vars(Handed(m) /\ Same) /\ WF_vars(Settles(m) /\ Same)
+         /\ WF_vars(Word(m) /\ Same) /\ WF_vars(TellsLate(m) /\ Same)
+         /\ WF_vars(MailReads(m) /\ Same)
+         /\ WF_vars(Claims(m) /\ Same) /\ WF_vars(Takes(m) /\ Same)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -302,7 +361,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ mail \in [Msgs -> {"due", "sent", "other", "done", "unknown"}]
     /\ hands \in [Msgs -> 0..MaxHands]
-    /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts
+    /\ word \in [Msgs -> {"none", "done", "refused", "unknown", "late"}]
+    /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts /\ losses \in 0..MaxLosses
     /\ ord \in [Msgs -> {"none", "stored", "begun", "handed", "settled"}]
     /\ fold \in [Msgs -> {"none", "writing", "undelivered", "delivered", "passed"}]
     /\ alive \in BOOLEAN /\ resumes \in 0..MaxResumes
@@ -329,10 +389,16 @@ TwiceOnlyByPerson == \A m \in Msgs : turns[m] + others[m] > 1 => m \in byPerson
 NoSendAfterLate ==
     [][\A m \in lateKnown : hands'[m] = hands[m] /\ others'[m] = others[m]]_vars
 
+\* Such a message also leaves the mail: it does not stay there, due or unknown, with nobody to send
+\* it. One that another agent has can't be taken back (TwiceIsTold).
+LateLeavesMail ==
+    \A m \in Msgs : (m \in lateKnown /\ mail[m] # "other") ~> mail[m] = "done"
+
 \* The sender of each message learns what became of it.
 SenderKnows == \A m \in Msgs : mail[m] = "sent" ~> mail[m] # "sent"
 
-\* A sender who was told `unknown` is told when the message turns up after all.
+\* A sender who was told `unknown` is told when the message turns up after all. This and
+\* `TwiceIsTold` hold while the node keeps its store: a new one knows of no message before it.
 LateIsTold == \A m \in Msgs : (mail[m] = "unknown" /\ turns[m] > 0) ~> mail[m] # "unknown"
 
 \* A message that went in twice is told to its sender.

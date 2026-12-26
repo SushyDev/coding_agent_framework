@@ -95,8 +95,9 @@ that one must still read the store.
 | `Sessions.Hosts` (functions) | The table `host_agents`, for `apply:` and `lost:`, like `Logins.Hosts` |
 | `CodingAgentFramework` | One `apply:` that gives each fact to its owner by kind. An unknown kind is refused, and the link is stuck in sight |
 
-- `host_agents` has the key `{host, name}`, the fence, and the fact's number. A fact of an older fence
-  changes no row. The integer ids of `node.db` never cross.
+- `host_agents` has the key `{host, name}` and the fence. It has no number of a fact: the row and the
+  link's cursor are one commit (unit 4f3). A fact of an older fence changes no row. The integer ids
+  of `node.db` never cross.
 - It is a table of its own, and not rows of `agents`. The home move reads each pid in `agents` without
   its host (`home_move/drain.ex:189`), so it would take a pid of another host for one of its own.
 - `link_orders` keeps its rows. The key there is the host, the era and the number.
