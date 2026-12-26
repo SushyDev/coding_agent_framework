@@ -93,7 +93,9 @@ defmodule CodingAgentFramework.Usage do
   `Room.room/3`'s.
 
   Answers `{:ok, account}`; `{:refused, {:none_usable, reasons}}`, each account's answer, when
-  none is usable; `{:refused, {:allowance, retry_at}}` when every usable one is spent,
+  none is usable; `{:unknown, {:none_usable, reasons}}` when none is usable and at least one
+  check could not tell (F-932): a check that could not tell decides nothing, so the caller may
+  ask again; `{:refused, {:allowance, retry_at}}` when every usable one is spent,
   `retry_at` (ms) the earliest one has room again; `{:refused, :no_account}` for an empty
   `among`. Pure but for `usable`, and total over `readings`, a map of account to reading as
   `readings/2` gives it.
@@ -113,9 +115,15 @@ defmodule CodingAgentFramework.Usage do
       {:ok, "a"}
       iex> CodingAgentFramework.Usage.pick(readings, ["c"], 100, usable: fn _ -> {:refused, :x} end)
       {:refused, {:none_usable, %{"c" => {:refused, :x}}}}
+      iex> CodingAgentFramework.Usage.pick(readings, ["a", "c"], 100, usable: &if(&1 == "c", do: {:unknown, :store_busy}, else: {:refused, :x}))
+      {:unknown, {:none_usable, %{"a" => {:refused, :x}, "c" => {:unknown, :store_busy}}}}
+      iex> CodingAgentFramework.Usage.pick(readings, ["a", "c"], 100, usable: &if(&1 == "c", do: {:unknown, :store_busy}, else: :ok))
+      {:ok, "a"}
   """
   @spec pick(map, [term], integer, keyword) ::
-          {:ok, term} | {:refused, {:allowance, integer} | {:none_usable, map} | :no_account}
+          {:ok, term}
+          | {:refused, {:allowance, integer} | {:none_usable, map} | :no_account}
+          | {:unknown, {:none_usable, map}}
   def pick(readings, among, now \\ System.os_time(:second), opts \\ [])
 
   def pick(readings, among, now, opts) when is_map(readings) and is_list(among) do
@@ -131,10 +139,20 @@ defmodule CodingAgentFramework.Usage do
     spent = for {_, _, {:spent, at}} <- rooms, do: at
 
     cond do
-      open != [] -> {:ok, open |> Enum.min() |> elem(2)}
-      spent != [] -> {:refused, {:allowance, Enum.min(spent)}}
-      checked != [] -> {:refused, {:none_usable, Map.new(checked)}}
-      true -> {:refused, :no_account}
+      open != [] ->
+        {:ok, open |> Enum.min() |> elem(2)}
+
+      spent != [] ->
+        {:refused, {:allowance, Enum.min(spent)}}
+
+      Enum.any?(checked, &match?({_, {:unknown, _}}, &1)) ->
+        {:unknown, {:none_usable, Map.new(checked)}}
+
+      checked != [] ->
+        {:refused, {:none_usable, Map.new(checked)}}
+
+      true ->
+        {:refused, :no_account}
     end
   end
 

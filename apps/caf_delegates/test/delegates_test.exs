@@ -2388,6 +2388,28 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{"from" => "work", "to" => "side", "session_id" => ^sid} = JSON.decode!(detail)
   end
 
+  # F-932: a check that could not tell decides nothing. The start is unknown and writes no row,
+  # and the same start (parent, project, branch) sent again starts one delegate.
+  test "a start whose account could not be checked is unknown, and sent again starts one", ctx do
+    answer = start_supervised!({Agent, fn -> {:unknown, :store_busy} end}, id: make_ref())
+    accounts = ctx.dopts[:accounts]
+
+    usable = fn name ->
+      with :ok <- Agent.get(answer, & &1), do: Accounts.ready(accounts, name)
+    end
+
+    restart(ctx, usable: usable)
+
+    assert start(ctx, "app", "unit/one") ==
+             {:unknown, {:none_usable, %{"work" => {:unknown, :store_busy}}}}
+
+    assert Table.rows(ctx.dtable, "test") == []
+
+    Agent.update(answer, fn _ -> :ok end)
+    assert {:ok, %{name: name, account: "work"}} = start(ctx, "app", "unit/one")
+    assert [%{name: ^name}] = Table.rows(ctx.dtable, "test")
+  end
+
   # F-209: with every account refused, the resume is refused with its own account's reason, the
   # app's: the delegate is not resumed, its row failed, and the refusal is its parent's report.
   test "a resume with no account usable is refused with the app's reason, and nothing resumes",

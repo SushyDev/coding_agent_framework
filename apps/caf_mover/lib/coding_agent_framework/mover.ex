@@ -302,7 +302,10 @@ defmodule CodingAgentFramework.Mover do
   act it claimed, `{:ok, %{act, from, to}}` (`to` nil until the pick), the rest following on
   the act and the row (F-573). The pick runs after the answer: a refusal there settles the act
   `failed` with its reason, `{:account, to, reason}` for a named account `usable:` refuses
-  (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. The target account
+  (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. A target that could
+  not be checked fails it with reason `{:unknown, {:usable, why}}` (named) or `{:unknown,
+  {:none_usable, reasons}}` (picked): nothing moved, and the move may be claimed again (F-932).
+  The target account
   must have trusted the agent's folder (its row's `cwd`, `Accounts.trusted/2`, F-831); if not,
   or if that cannot be read, the act fails `{:trust, to, why}` before the stop, and the old
   process is never touched. The app's account check, when one is declared, is asked
@@ -445,7 +448,8 @@ defmodule CodingAgentFramework.Mover do
   The account a move of agent `name` would go to now, by the same pick as `move/4`'s with no
   `to:`, and with nothing begun, read in a task so the Mover answers other calls meanwhile:
   `{:ok, account}` or the refusal `move/4`'s pick would settle
-  (`{:none_usable, reasons}`, `{:allowance, retry_at}`, `{:usage, :unread}`, `:no_session`).
+  (`{:none_usable, reasons}`, `{:allowance, retry_at}`, `{:usage, :unread}`, `:no_session`), or
+  `{:unknown, {:none_usable, reasons}}` when an account could not be checked (F-932).
   The limit's healer asks it before it claims a move, so a limit with no other account that has
   room waits for its reset.
   """
@@ -809,6 +813,13 @@ defmodule CodingAgentFramework.Mover do
           :ok
       end
     else
+      # A target that could not be checked moved nothing. Settled as an act that ran nothing, its
+      # state is free (`Claim.tla`'s Free), so the move may be claimed again (F-932); settled
+      # `unknown` it would keep the state claimed.
+      {:unknown, {why, _}} = unknown when why in [:none_usable, :usable] ->
+        Acts.answered(s.acts, act, {:refused, unknown})
+        :ok
+
       refused ->
         Acts.answered(s.acts, act, refused)
         :ok
@@ -833,12 +844,9 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # F-189's new-3: a named account is read by `usable:` before the move begins, as the pick
-  # reads each.
+  # reads each. A check that could not tell refuses nothing (F-932).
   defp target(s, _row, to) do
-    case s.usable.(to) do
-      {:ok, _} -> {:ok, to}
-      {_, reason} -> {:refused, {:account, to, reason}}
-    end
+    with {:ok, _} <- usable_now(s, to), do: {:ok, to}
   end
 
   # A running agent, or one at a usage limit whose process is gone (F-191).

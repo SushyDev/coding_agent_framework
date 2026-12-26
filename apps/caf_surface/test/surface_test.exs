@@ -1060,7 +1060,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "a delegate asks a person; the app answers once, and the delegate takes it", ctx do
     parts = start(ctx.config)
 
-    "app-unit-one" = started!(start_past_busy(parts.mcp, args("unit/one")))
+    "app-unit-one" = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
 
     {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
     {:ok, _} = row(ddb, &(&1.status == "finished"))
@@ -2258,30 +2258,6 @@ defmodule CodingAgentFramework.SurfaceTest do
   # A start that holds the call for its outcome (F-708): the lines after it read its row.
   defp args(branch) do
     %{"project" => "app", "branch" => branch, "model" => "opus", "brief" => "Go.", "wait" => true}
-  end
-
-  # F-930: under load the logins store can be busy, so the account check could not tell, and the
-  # pick refuses with every reason `{:unknown, :store_busy}`. The start is asked again on exactly
-  # that refusal, within one bound; any other answer ends the wait as it is. F-932 makes the
-  # pick answer `{:unknown, _}` there, and takes this out.
-  defp start_past_busy(mcp, args) do
-    busy? = fn reasons -> Enum.all?(Map.values(reasons), &(&1 == {:unknown, :store_busy})) end
-
-    {:ok, {:answer, answer}} =
-      await(
-        fn ->
-          case MCP.call(mcp, "app-main", "start_delegate", args) do
-            {:refused, {:none_usable, reasons}} = busy when reasons != %{} ->
-              if busy?.(reasons), do: {:not_yet, busy}, else: {:ok, {:answer, busy}}
-
-            answer ->
-              {:ok, {:answer, answer}}
-          end
-        end,
-        scaled(20_000)
-      )
-
-    answer
   end
 
   # The delegate's name from a start the next lines rely on (F-331). A start whose lease queued,

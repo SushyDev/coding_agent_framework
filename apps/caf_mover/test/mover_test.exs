@@ -1255,6 +1255,34 @@ defmodule CodingAgentFramework.MoverTest do
              Mover.move(mover(), "operator", "main", to: "nine")
   end
 
+  # F-932: a named account whose check could not tell moves nothing and refuses nothing. Its act
+  # ran nothing, so its state is free and the same move can be claimed again.
+  test "a move to a named account usable: cannot check begins nothing, and can be asked again",
+       ctx do
+    main(ctx)
+    answer = start_supervised!({Agent, fn -> {:unknown, :store_busy} end}, id: make_ref())
+    usable = fn a -> if a == "spare", do: Agent.get(answer, & &1), else: {:ok, a} end
+    ctx = %{ctx | mover_opts: Keyword.put(ctx.mover_opts, :usable, usable)}
+    MoverSetup.restart(ctx)
+
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
+
+    assert {:ok, %{status: "settled", outcome: "failed", reason: reason}} =
+             await(fn ->
+               case Acts.get(ctx.acts, act) do
+                 {:ok, %{status: "settled"}} = settled -> settled
+                 open -> {:open, open}
+               end
+             end)
+
+    assert reason =~ "unknown" and reason =~ "store_busy"
+    assert %{account: "work", move: nil, status: "running"} = row(ctx, "main")
+
+    Agent.update(answer, fn _ -> {:refused, {:not_logged_in, "spare"}} end)
+    assert {:ok, %{act: again}} = Mover.move(mover(), "operator", "main", to: "spare")
+    assert again != act
+  end
+
   # F-831, Move.tla's PickRefused: a target account that has not trusted the agent's folder
   # fails the move before its stop, and the old process is never touched.
   test "a move to an account that has not trusted the folder begins nothing", ctx do
