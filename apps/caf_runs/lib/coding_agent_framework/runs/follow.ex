@@ -257,6 +257,18 @@ defmodule CodingAgentFramework.Runs.Follow do
   def open_runs(follow, opts \\ []),
     do: call(follow, :open_runs, Keyword.get(opts, :timeout, @call))
 
+  @doc """
+  Marks each run whose caf-run is one of `callers` as cut (F-888, `ScriptCut.tla`'s `Mark`): a move
+  ends the command that waited for it, so nothing of that command reads its end. The run goes on,
+  and one that ended just then is marked too. The first mark's time stays (`cut_at`). Answers
+  `:ok`, also when no run has such a caller, or `{:unknown, reason}`.
+
+      Runs.Follow.mark_cut(follow, ["4242 Thu Nov 19 01:00:00 2026"])
+      #=> :ok
+  """
+  @spec mark_cut(GenServer.server(), [String.t()]) :: :ok | {:unknown, term}
+  def mark_cut(follow, callers), do: call(follow, {:mark_cut, callers})
+
   @doc "Reads every open row nobody attached to now, as each tick does. Answers `:ok` at once."
   @spec check(GenServer.server()) :: :ok
   def check(follow), do: GenServer.cast(follow, :check)
@@ -499,6 +511,11 @@ defmodule CodingAgentFramework.Runs.Follow do
   def handle_call(:open_runs, _from, s) do
     open = for row <- Table.open_rows(s.db), do: Map.take(row, [:id, :caller, :owner, :agent])
     {:reply, {:ok, %{open: open}}, s}
+  end
+
+  def handle_call({:mark_cut, callers}, _from, s) do
+    rows = for %{caller: caller, cut_at: nil} = row <- Table.all(s.db), caller in callers, do: row
+    {:reply, :ok, Enum.reduce(rows, s, &put(&2, %{&1 | cut_at: now()}))}
   end
 
   def handle_call({:row, id}, _from, s) do

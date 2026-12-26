@@ -2415,6 +2415,9 @@ defmodule CodingAgentFramework do
          {Elixir.Registry,
           keys: :unique, name: names(c.instance), meta: [tree: self(), config: c]}
        end},
+      # Before anything slower: a command that a cut had stopped stands still until then (F-888).
+      {:let_go,
+       fn _ -> {Backgrounds.LetGo, db: db, host: host, programs: p, holder: w.holder} end},
       {:cues,
        fn _ ->
          {Cues,
@@ -2977,6 +2980,7 @@ defmodule CodingAgentFramework do
             caf_run: Runs.wrapper(w.runs),
             runs: &Runs.Follow.called(pid.(:runs_follow), &1),
             open_runs: &Runs.Open.callers(open_runs(c, pid), &1),
+            mark: &Runs.Follow.mark_cut(pid.(:runs_follow), &1),
             name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
           ] ++ place_every(c)}
        end},

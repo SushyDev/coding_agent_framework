@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Backgrounds, Holder, Intake, Sessions, Shell}
-  alias CodingAgentFramework.Backgrounds.{Processes, Stop, Table}
+  alias CodingAgentFramework.Backgrounds.{LetGo, Processes, Stop, Table}
 
   doctest Stop
 
@@ -595,6 +595,11 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
       kid = heard(c.port, "kid")
       procs = read(ctx).procs
       held = for pid <- [c.pid, kid], do: %{pid: pid, start: procs[pid].start}
+      # A stopped process does not see its pipe close, so none is left stopped.
+      on_exit(fn ->
+        for one <- Enum.reverse(held), do: Holder.Process.signal(ctx.procs, one, "CONT")
+      end)
+
       Map.merge(c, %{kid: kid, log: log, held: held, id: row(ctx, "b1", c.pid, more)})
     end
 
@@ -708,6 +713,28 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
       part(ctx)
       settled(ctx, c.id, &(&1.stop == nil))
       goes_on(ctx, c)
+    end
+
+    # Before `Backgrounds` starts, and without it: `LetGo` writes nothing.
+    test "that a restart finds before its look is let go on first by `LetGo`", ctx do
+      c = script(ctx)
+      frozen(ctx, c, "stilling", [])
+      stored = stored(ctx, c.id)
+      start_supervised!({LetGo, Keyword.take(ctx.opts, [:db, :host, :programs, :holder])})
+      procs = read(ctx).procs
+      assert [false, false] = for(%{pid: pid} <- c.held, do: procs[pid].stopped)
+      assert stored(ctx, c.id) == stored
+      part(ctx)
+      settled(ctx, c.id, &(&1.stop == nil))
+      goes_on(ctx, c)
+    end
+
+    test "whose look said yes stays stopped through `LetGo`", ctx do
+      c = script(ctx)
+      frozen(ctx, c, "cut", [])
+      start_supervised!({LetGo, Keyword.take(ctx.opts, [:db, :host, :programs, :holder])})
+      procs = read(ctx).procs
+      assert [true, true] = for(%{pid: pid} <- c.held, do: procs[pid].stopped)
     end
 
     test "that a restart finds after its look is marked and ended", ctx do
