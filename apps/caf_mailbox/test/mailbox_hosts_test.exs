@@ -31,7 +31,8 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
     tree = [
       %{name: "main", project: "app", parent: nil},
-      %{name: "d1", project: "app", parent: "main"}
+      %{name: "d1", project: "app", parent: "main"},
+      %{name: "d2", project: "app", parent: "main"}
     ]
 
     opts = [
@@ -48,9 +49,9 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :mailbox, restart: :temporary))
   end
 
-  # `main` runs here, `d1` on the other host.
-  defp home(_ctx, "main"), do: :here
+  # `d1` runs on the other host, `main` and `d2` here.
   defp home(ctx, "d1"), do: world(ctx).home
+  defp home(_ctx, _name), do: :here
 
   defp world(ctx), do: Agent.get(ctx.world, & &1)
   defp set(ctx, more), do: Agent.update(ctx.world, &Map.merge(&1, more))
@@ -113,7 +114,13 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   defp becomes(ctx, m, status), do: until(ctx, m.id, &(&1.status == status))
 
-  # A call the mail answers after the pass that a cue asked for.
+  # Returns once a whole pass ran after this call. A pass takes the agents in turn, so it had read
+  # `d1`'s rows when it wrote that nothing reaches `d2`.
+  defp passed(ctx) do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d2", "a pass")
+    until(ctx, id, &(&1.attempt == "no_delivery"))
+  end
+
   defp notices(ctx) do
     for %{from_agent: "framework", to_agent: "main"} = m <- Table.rows(ctx.table), do: m.text
   end
@@ -173,11 +180,22 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert %{again: 1, attempt: ~s(["refused","no_process"])} = becomes(ctx, middle, "queued")
     later = send_to(ctx, "four")
 
-    # The same run takes none of them. The answer to a call comes after the pass before it.
+    # The same run takes none of them.
+    passed(ctx)
+    rows = for m <- [first, middle, last, later], do: Table.get(ctx.table, m.id)
+
+    assert Enum.map(rows, &{&1.status, &1.hand}) ==
+             for(hand <- [1, 1, 0, 0], do: {"queued", hand})
+
     assert {:ok, %{"d1" => %{why: "its last try was refused: " <> _}}} = Mailbox.held(ctx.mailbox)
     refute_received {:asked, _, _}
 
+    # Until the new order is written, the table has the word of the hand before.
+    set(ctx, %{link: :down})
     runs(ctx, "s:2:1")
+    assert %{hand: 2} = ordered(:unknown)
+    set(ctx, %{link: :up})
+    fact(ctx, "agent", %{"status" => "running", "run" => "s:2:1"})
     again = ordered()
     assert %{hand: 2, rides: [{_, 2}]} = again
     assert uuids(again) == uuids(order)
@@ -246,6 +264,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     becomes(ctx, quiet, "undelivered")
     out = Enum.filter(notices(ctx), &(&1 =~ "was not read. Send it again"))
     assert length(out) == 2
+    passed(ctx)
     refute_received {:asked, _, _}
   end
 
@@ -274,6 +293,11 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     m = send_to(ctx, "one")
     assert %{hand: 1} = ordered(:unknown)
 
+    # An answer asks for no pass at once, or a link that is down would be called without end. A pass
+    # that was asked for before it may still call.
+    calls = for _ <- 1..5, do: receive(do: ({:asked, _, _} -> :called), after: (500 -> :quiet))
+    assert :quiet in calls
+
     # A restart keeps nothing but the row.
     stop_supervised!(:mailbox)
     set(ctx, %{link: :mute})
@@ -283,8 +307,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert %{hand: 1, status: "sending"} = until(ctx, m.id, &(&1.attempt == "timeout"))
 
     # The hand is in the table, so no pass asks again. If one did, the link would not write it.
-    fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
-    assert {:ok, _} = Mailbox.held(ctx.mailbox)
+    passed(ctx)
     asked = Map.drop(order, [:stored])
     assert {:refused, {:hand_taken, _, 1}} = written(ctx, "box", asked)
     said(ctx, order, "done")
@@ -295,10 +318,14 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   test "with its host not known, a row stays due with no mark", ctx do
     set(ctx, %{home: {:unknown, :store_busy}})
     m = send_to(ctx, "one")
+    passed(ctx)
 
     assert {:ok, %{"d1" => %{why: "its host is not known: store_busy"}}} =
              Mailbox.held(ctx.mailbox)
 
+    set(ctx, %{home: {:unknown, :starting}})
+    assert {:ok, %{"d1" => %{why: why}}} = Mailbox.held(ctx.mailbox)
+    assert why == "it has not started on its host yet"
     assert %{status: "queued", hand: 0, host: nil, attempt: nil} = Table.get(ctx.table, m.id)
     refute_received {:asked, _, _}
   end
@@ -348,12 +375,10 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   test "nothing goes past a brief, which goes with its start's order", ctx do
     brief = %{from: "main", to: "d1", text: "Build it.", uuid: "b1", kind: "brief"}
-    Table.store(ctx.table, brief)
+    brief = Table.store(ctx.table, brief)
     m = send_to(ctx, "one")
-    assert {:ok, _} = Mailbox.held(ctx.mailbox)
-    fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
-    assert {:ok, _} = Mailbox.held(ctx.mailbox)
-    assert %{status: "queued", hand: 0} = Table.get(ctx.table, m.id)
+    passed(ctx)
+    for id <- [brief, m.id], do: assert(%{status: "queued", hand: 0} = Table.get(ctx.table, id))
     refute_received {:asked, _, _}
   end
 

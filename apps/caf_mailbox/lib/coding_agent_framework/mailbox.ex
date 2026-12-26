@@ -304,7 +304,8 @@ defmodule CodingAgentFramework.Mailbox do
   asker's main session push it to the operator's phone (`ask/4`, F-483), which `parts` may set
   too; and `hosts:`, for agents on other hosts (F-929; without it every agent is here), a map of two
   functions. `home:` takes an agent's name and answers `:here`, `{:host, host, fence}`, or `{:unknown,
-  reason}`, which leaves its rows `queued`. It is asked often, so it must be one short read.
+  reason}`, which leaves its rows `queued` with no bound. The reason `:starting` is for a start that
+  still waits. It is asked often, so it must be one short read.
   `order:` takes a host and an order for `Sessions.Hosts.orders/3`, and answers as `Link.write/2`
   does. It runs in a task, never in this process.
   """
@@ -394,6 +395,8 @@ defmodule CodingAgentFramework.Mailbox do
   `additionalContext` (`tool_context/6`); with no tool call before the turn ends, or to an idle
   session, it goes as a queued row does. To an agent on another host a `now` row goes as a
   `next_turn` row (F-929), and the answer says so: `{:ok, {:queued, id, :next_turn}}`.
+  While it is not known where the agent runs, as before a start on another host is done, the answer
+  is `{:ok, {:queued, id}}`. The row waits, and goes in at a turn's end there too.
 
   Option `:wake`: a boolean, true by default, else `{:refused, {:bad, :wake}}`. A message sent
   with `wake: false` is quiet (F-488): it never starts a turn by itself. It rides the next row
@@ -3210,6 +3213,7 @@ defmodule CodingAgentFramework.Mailbox do
     case home(s, to) do
       :here -> cause_here(s, to, oldest, at)
       {:host, host, fence} -> cause_there(s, host, fence, oldest)
+      {:unknown, :starting} -> "it has not started on its host yet"
       {:unknown, why} -> "its host is not known: #{Store.text(why)}"
     end
   end
