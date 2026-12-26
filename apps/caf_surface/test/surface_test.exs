@@ -1572,25 +1572,6 @@ defmodule CodingAgentFramework.SurfaceTest do
 
   # The checkout is the framework's own clone, and `start_main` goes through `MCP` to `Mains`:
   # a reserved name is refused for a main session and for the operator alike.
-  test "build_node asks the tree's builder, which knows only the hosts a node is to run on",
-       ctx do
-    commit = String.duplicate("a", 40)
-    times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
-    build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
-    {:ok, config} = Config.new([node_build: build] ++ ctx.fields)
-    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
-    assert is_pid(parts.node_build)
-
-    assert CodingAgentFramework.build_node(ctx.i, "box", commit) ==
-             {:refused, {:not_a_node, "box"}}
-  end
-
-  test "build_node in a tree with no node_build is refused", ctx do
-    start(ctx.config)
-    commit = String.duplicate("a", 40)
-    assert CodingAgentFramework.build_node(ctx.i, "box", commit) == {:refused, :no_node_build}
-  end
-
   test "the whole tree runs under a home whose path has a space (F-175)", ctx do
     assert ctx.home =~ "Application Support/app/framework"
     parts = start(ctx.config)
@@ -1613,6 +1594,25 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert [%{name: "app-main", kind: "main"}, %{name: "app-unit-one", parent: "app-main"}] =
              tree.agents
+  end
+
+  test "build_node asks the tree's builder, which knows only the hosts a node is to run on",
+       ctx do
+    commit = String.duplicate("a", 40)
+    times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
+    build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
+    {:ok, config} = Config.new([node_build: build] ++ ctx.fields)
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
+    assert is_pid(parts.node_build)
+
+    assert CodingAgentFramework.build_node(ctx.i, "box", commit) ==
+             {:refused, {:not_a_node, "box"}}
+  end
+
+  test "build_node in a tree with no node_build is refused", ctx do
+    start(ctx.config)
+    commit = String.duplicate("a", 40)
+    assert CodingAgentFramework.build_node(ctx.i, "box", commit) == {:refused, :no_node_build}
   end
 
   test "Mains holds the project's checkout and serves start_main", ctx do

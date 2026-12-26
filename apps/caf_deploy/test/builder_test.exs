@@ -32,6 +32,7 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
       if [ ! -e "$m" ] || [ "$f" -nt "$m" ]; then cat "$f" > "$m"; fi
       cp "$m" out/
     done
+    [ ! -e src/link ] || { ln -s "$(cat src/link)" out/into; rm out/link; }
     echo "$CAF_BUILD_COMMIT" > out/commit
     """)
 
@@ -294,14 +295,65 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
   end
 
   test "what a release uses in the nix store is kept for it before it is in its place", c do
-    # A path that is there: devenv's programs come from nix on each machine the tests run on.
-    ["/", "nix", "store", name | _] = :sh |> program!() |> physical!() |> Path.split()
-    used = Path.join("/nix/store", name)
+    # Paths that are there: devenv's programs come from nix on each machine the tests run on.
+    [used, linked] =
+      for program <- [:sh, :git] do
+        ["/", "nix", "store", name | _] = program |> program!() |> physical!() |> Path.split()
+        Path.join("/nix/store", name)
+      end
+
     gone = "/nix/store/#{String.duplicate("0", 32)}-not-there"
     commit = commit(c, a: "#!#{used}/bin/sh\n", b: gone <> "\n")
-
     assert {:ok, :built} = build(c, commit)
-    root = on_node(c, "roots/#{commit}/#{name}")
-    assert File.read!(Path.join(c.dir, "nix")) == "#{used} #{root} absent\n"
+    assert rooted(c) == ["#{used} #{root(c, commit, used)} absent"]
+
+    # No text of this release names the path, so only the link leads there.
+    File.rm!(Path.join(c.dir, "nix"))
+    commit = commit(c, link: linked <> "/bin/git")
+    assert {:ok, :built} = build(c, commit)
+    assert File.read_link!(Path.join(release(c, commit), "into")) == linked <> "/bin/git"
+    assert rooted(c) == ["#{linked} #{root(c, commit, linked)} absent"]
+  end
+
+  defp root(c, commit, path), do: on_node(c, "roots/#{commit}/#{Path.basename(path)}")
+  defp rooted(c), do: c.dir |> Path.join("nix") |> File.read!() |> String.split("\n", trim: true)
+
+  # `Jobs` as the builder sees it, whose first five reads of an ended job get no answer. From the first of
+  # them on no cue comes either.
+  defmodule Busy do
+    use GenServer
+
+    def start_link({jobs, quiet}), do: GenServer.start_link(__MODULE__, {jobs, quiet, 5})
+
+    @impl true
+    def init(s), do: {:ok, s}
+
+    @impl true
+    def handle_call(request, _from, {jobs, quiet, left}) do
+      answer = GenServer.call(jobs, request, 60_000)
+
+      with {:get, _id} <- request,
+           %{} = row <- answer,
+           true <- left > 0 and CodingAgentFramework.Deploy.Build.answer(row) != nil do
+        quiet.()
+        {:reply, {:unknown, :store_busy}, {jobs, quiet, left - 1}}
+      else
+        _ -> {:reply, answer, {jobs, quiet, left}}
+      end
+    end
+  end
+
+  test "an end that `Jobs` did not answer is read again, though no cue comes", c do
+    quiet = fn -> Agent.update(c.world, &%{&1 | builder: nil}) end
+    busy = start_supervised!({Busy, {c.jobs, quiet}})
+    c = again(c, jobs: busy, again: 50)
+    commit = commit(c, wait: "w")
+    asked = Task.async(fn -> build(c, commit) end)
+    callers(c, 1)
+    go(c)
+    assert {:ok, :built} = Task.await(asked, scaled(30_000))
+    assert {_, _, 0} = :sys.get_state(busy)
+    assert %{waits: waits, timer: nil} = :sys.get_state(c.builder)
+    assert waits == %{}
   end
 end

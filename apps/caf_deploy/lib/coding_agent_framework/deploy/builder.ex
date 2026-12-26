@@ -22,7 +22,8 @@ defmodule CodingAgentFramework.Deploy.Builder do
   `Build.config/1`; `:repo`, the project's checkout; `:programs`, this machine's `Programs` with `git`
   and `env`; `:jobs`; `:hosts`, as `Jobs` takes it; `:homes`, each node's host to the node's
   home there; and optionally `:quiet`, each host's quiet windows,
-  with `:time_zone_database`; `:clock`, the wall-clock ms; and `:reaper`. It must get the cues of
+  with `:time_zone_database`; `:clock`, the wall-clock ms; `:again`, 5 s in ms, after which
+  a job's end that `Jobs` did not answer is read again; and `:reaper`. It must get the cues of
   `reads/0`.
   """
 
@@ -35,6 +36,8 @@ defmodule CodingAgentFramework.Deploy.Builder do
   # A read of the host, and one git command here. A checkout of a large project is the longest.
   @read 15_000
   @git 120_000
+  # Until a job's end is read again when `Jobs` did not answer.
+  @again 5_000
 
   @doc "Starts the part. A description of a build that is out of shape stops the start."
   @spec start_link(keyword) :: GenServer.on_start()
@@ -119,8 +122,13 @@ defmodule CodingAgentFramework.Deploy.Builder do
            zones: opts[:time_zone_database],
            reaper: opts[:reaper],
            clock: clock,
-           # Each job waited for: its id to `%{worktree: path, callers: [from]}`.
-           waits: %{}
+           again: Keyword.get(opts, :again, @again),
+           # Each job waited for: its id to `%{worktree: path, callers: [from], until: ms}`, `until` the
+           # monotonic time when the last caller has given up.
+           waits: %{},
+           # Those whose last read `Jobs` did not answer, and the timer that reads them again.
+           unread: MapSet.new(),
+           timer: nil
          })}
 
       {:refused, reason} ->
@@ -137,7 +145,8 @@ defmodule CodingAgentFramework.Deploy.Builder do
       {:ok, id, worktree} ->
         wait = Map.get(s.waits, id, %{worktree: worktree, callers: []})
         # Read at once too: a job found under way may have ended before this call was read.
-        s = put_in(s.waits[id], %{wait | callers: [from | wait.callers]})
+        until = now() + Build.longest(s.config)
+        s = put_in(s.waits[id], Map.put(%{wait | callers: [from | wait.callers]}, :until, until))
         {:noreply, settle(s, [id])}
 
       other ->
@@ -149,21 +158,47 @@ defmodule CodingAgentFramework.Deploy.Builder do
   def handle_cast({:cue, %{ids: ids}}, s), do: {:noreply, settle(s, ids)}
   def handle_cast({:cue, _every}, s), do: {:noreply, settle(s, Map.keys(s.waits))}
 
+  @impl true
+  def handle_info(:again, s), do: {:noreply, settle(%{s | timer: nil}, [])}
+
+  # A job's end is one cue. So a read of it that got no answer is asked again at each later cue, and by a
+  # timer, since a quiet instance may send none.
   defp settle(s, ids) do
-    Enum.reduce(ids, s, fn id, s ->
-      with %{} = wait <- s.waits[id],
-           {:ok, row} <- Jobs.row(s.jobs, id),
-           answer when answer != nil <- Build.answer(row) do
-        # Removed before the answer, so a caller never finds what its own build left.
-        drop(s, wait.worktree)
-        Enum.each(wait.callers, &GenServer.reply(&1, answer))
-        %{s | waits: Map.delete(s.waits, id)}
-      else
-        # Not one of ours, still open, or `Jobs` did not answer: its next cue asks again.
-        _ -> s
-      end
-    end)
+    ids = Enum.uniq(ids ++ MapSet.to_list(s.unread))
+    s = Enum.reduce(ids, %{s | unread: MapSet.new()}, &read/2)
+
+    if MapSet.size(s.unread) > 0 and s.timer == nil,
+      do: %{s | timer: Process.send_after(self(), :again, s.again)},
+      else: s
   end
+
+  defp read(id, s) when not is_map_key(s.waits, id), do: s
+
+  defp read(id, s) do
+    case Jobs.row(s.jobs, id) do
+      {:ok, row} -> if answer = Build.answer(row), do: answer(s, id, answer), else: s
+      # Its row is gone, so no cue of it comes any more.
+      {:refused, why} -> answer(s, id, {:unknown, why})
+      {:unknown, _} -> unread(s, id)
+    end
+  end
+
+  defp answer(s, id, answer) do
+    {wait, waits} = Map.pop!(s.waits, id)
+    # Removed before the answer, so a caller never finds what its own build left.
+    drop(s, wait.worktree)
+    Enum.each(wait.callers, &GenServer.reply(&1, answer))
+    %{s | waits: waits}
+  end
+
+  # Once no caller waits any more it is let go, and the next build here removes its worktree.
+  defp unread(s, id) do
+    if now() > s.waits[id].until,
+      do: %{s | waits: Map.delete(s.waits, id)},
+      else: %{s | unread: MapSet.put(s.unread, id)}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
 
   # A job under way is found first. A new worktree at its path would change what it syncs.
   defp start(s, host, on, commit) do

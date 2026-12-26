@@ -21,7 +21,8 @@ defmodule CodingAgentFramework.Deploy.Build do
   build's end, and a compiler that compares times would then keep the old module. And `out` is removed,
   since a release is written over the one before it and would keep that one's files.
 
-  **The roots** come before the rename, so nothing takes away what a release in its place needs. They
+  **The roots** are of each store path that a file of the release holds or a link in it leads to. They
+  come before the rename, so nothing takes away what a release in its place needs. They
   are links outside the release, as nix finds a root by the path it was made at, and the rename moves
   the release. nix makes them for a user who is not root.
   """
@@ -55,7 +56,8 @@ defmodule CodingAgentFramework.Deploy.Build do
   [ -d "$out" ] || { echo "the command made no folder $out"; exit 1; }
   cp -RPp "$out" "$new"
   uses=$(grep -rhaoE '/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+' "$new") || [ $? = 1 ]
-  for path in $(printf '%s\n' "$uses" | sort -u); do
+  links=$(find "$new" -type l -exec readlink {} + | grep -oE '/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+') || [ $? = 1 ]
+  for path in $(printf '%s\n' "$uses" "$links" | sort -u); do
     [ ! -e "$path" ] || nix-store -r "$path" --add-root "$roots/${path##*/}" --indirect >/dev/null
   done
   sync
