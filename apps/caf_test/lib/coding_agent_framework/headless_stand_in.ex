@@ -203,9 +203,10 @@ defmodule CodingAgentFramework.HeadlessStandIn do
       [ -e "DIR/init_fields" ] && more=$(<"DIR/init_fields")
       ev '{"type":"system","subtype":"init","session_id":"'"$sid"'","uuid":"init"'"$more"'}'
     }
-    # The test's next line on bg.fifo. An open while the last write still holds the FIFO reads
-    # end-of-file at once, so one write could pass two waits: wait for a whole line (F-204).
-    word() { until read -r _ < "DIR/bg.fifo"; do :; done; }
+    # The test's next line on bg.fifo, which the background command holds open for reading and
+    # writing. Opened again for each line, a line written before the last open was closed went
+    # with that open and was lost (F-943). Held, it never reads end-of-file either (F-204).
+    word() { read -r _ <&4; }
     mode=MODE
     [ $mode = at_start ] && init
     pending='' asker='' half=''
@@ -254,6 +255,7 @@ defmodule CodingAgentFramework.HeadlessStandIn do
               turn_end "$u"
               (
                 : > "DIR/pids/$BASHPID"
+                exec 4<> "DIR/bg.fifo"
                 word
                 ev '{"type":"system","subtype":"task_updated","task_id":"t-'"$u"'","patch":{"status":"completed"}}'
                 ev '{"type":"system","subtype":"task_notification","task_id":"t-'"$u"'","status":"completed"}'
