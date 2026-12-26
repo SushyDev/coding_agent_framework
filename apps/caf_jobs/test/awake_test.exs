@@ -128,10 +128,10 @@ defmodule CodingAgentFramework.Jobs.AwakeTest do
              "ok\n"
 
     # Every caffeinate was given `-i -s -w <pid>`: the push's receive-pack, the reset, the git
-    # config's write, the setup step, the rsync's server, the sync's check, the held run and the
-    # fetch.
+    # config's write, the setup step, the server of the rsync that compares and of the one that
+    # sends, the sync's check, the held run and the fetch.
     started = for l <- lines(c), [_, "-i", "-s", "-w", p] <- [String.split(l, " ")], do: p
-    assert length(started) == 8 and length(Enum.uniq(started)) == 8
+    assert length(started) == 9 and length(Enum.uniq(started)) == 9
 
     # Each one but the held run's ends once its pid ends; the job's end kills the held run's
     # group, caffeinate included, so nothing of it is left either.

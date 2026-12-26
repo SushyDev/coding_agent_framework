@@ -384,27 +384,19 @@ defmodule CodingAgentFramework.CopiesTest do
     paths
   end
 
-  test "StartsOnItsTree: a file whose content rsync's quick check skips refuses the sync", c do
+  test "StartsOnSyncedCopy: a file of the same size and time with another content is sent", c do
     for copy <- [c.local, c.remote] do
       synced(c, copy, "r1")
       {:ok, {path, _}} = Copies.tree(copy)
-      # The same size and, from the worktree's file, the same time to the nanosecond: rsync
-      # takes the file as sent, and only its content tells it apart. It is a new file renamed
-      # over the old: the check, as `git status`, takes a file whose stat data is unchanged as
-      # unchanged, and git compares the change time only to the second (F-740, new-6).
-      # Without the window, rsync leaves a time in the same second as it is, and the sync's own
-      # rsync then sends the file (new-8).
+      # The same size and, from the worktree's file, the same time to the nanosecond: only its
+      # content tells it apart (F-923).
       new = Path.join(path, "a.txt.new")
       File.write!(new, "two\n")
       same_time = ["-t", "--size-only", "--modify-window=-1", Path.join(c.wt, "a.txt"), new]
       {_, 0} = System.cmd(program!(:rsync), same_time)
       File.rename!(new, Path.join(path, "a.txt"))
 
-      assert refused_differs(c, copy, "r2") == ["a.txt"]
-      # It stays refused while the worktree's file is unchanged, and its next edit repairs it.
-      assert refused_differs(c, copy, "r3") == ["a.txt"]
-      File.write!(Path.join(c.wt, "a.txt"), "one\n")
-      synced(c, copy, "r4")
+      synced(c, copy, "r2")
       assert File.read!(Path.join(path, "a.txt")) == "one\n"
     end
   end
