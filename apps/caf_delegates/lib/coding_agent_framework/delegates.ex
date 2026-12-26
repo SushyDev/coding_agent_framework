@@ -5022,8 +5022,9 @@ defmodule CodingAgentFramework.Delegates do
   # log to read), and `Sessions.stop/3` only when none is; the agent row `ended` at the cue
   # after, as for a stop. True once the stop is handed on. A stop not made, or one that did not
   # answer ok, is told back (`{:own_end_failed, id, key}`), and the end is tried again while
-  # the state lasts: a stop not asked frees its claim for that try, and one that answered
-  # unknown keeps it, as any fix's does.
+  # the state lasts: a stop not asked frees its claim for that try, and the claim of one that
+  # answered unknown is taken over by the next, as a parent's end takes it (F-952,
+  # `StopClaim.tla`'s Over).
   defp end_quiet(s, row, agent, entry, fold) do
     with :ok <- still(s, agent, fold),
          {:ok, act} <- claim_end(s, row, agent) do
@@ -5097,7 +5098,8 @@ defmodule CodingAgentFramework.Delegates do
       :not_made
     else
       bounded(s, :acts_claim, fn ms ->
-        opts = [timeout: ms, caller_deadline: s.clock.() + ms - @claim_slack]
+        deadline = s.clock.() + ms - @claim_slack
+        opts = [timeout: ms, caller_deadline: deadline, over: :unverified]
         Acts.claim(s.acts, actor(s), row.name, state, :end, opts)
       end)
     end

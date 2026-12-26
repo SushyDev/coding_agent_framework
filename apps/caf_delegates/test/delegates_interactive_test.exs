@@ -258,8 +258,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Delegates, Grants, Inlet, Intake, Mailbox, Scheduler}
-  alias CodingAgentFramework.ScreenStandIn
+  alias CodingAgentFramework.{Accounts, Acts, Delegates, Grants, Holder, Inlet, Intake, Mailbox}
+  alias CodingAgentFramework.{Scheduler, ScreenStandIn}
   alias CodingAgentFramework.{Registry, Sessions, SessionsSetup, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.Delegates.{Table, Turn}
@@ -427,8 +427,6 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # whose Escape reached a screen that went on running moves no hook event, yet once its claim
   # settled the next one is a new state. The claims are taken and settled as `MCP`'s fix does.
   test "an interactive delegate's second interrupt is claimed once the first settled", ctx do
-    alias CodingAgentFramework.Acts
-
     Process.exit(ctx.delegates, :kill)
     claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle())
     wrapper = Path.join(ctx.dir, "claude-stubborn")
@@ -1512,6 +1510,54 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ctx = restart_with(ctx, ctx.dopts)
     assert {:ok, notices} = told_after_read(ctx, path, 2)
     assert Enum.any?(notices, &(&1.text =~ "All pass."))
+  end
+
+  # F-952: a late stop's agent row set back to `running`, as `Sessions` leaves one whose process
+  # runs on. The test writes the row by hand, so it holds whatever `Sessions` does with a late
+  # stop. The own end is claimed again on the state its first claim kept.
+  test "an own end whose stop was late is claimed again once its row runs", ctx do
+    clock = ctx.dopts[:clock]
+    db = Path.join(ctx.dir, "acts.db")
+
+    acts =
+      start_supervised!({Acts, db: db, start_id: "s1", host: "test", instance: "t", clock: clock})
+
+    {_path, id} = finished_taken(ctx)
+    %{name: name, brief_uuid: u} = Table.get(ctx.dtable, id)
+    parent_takes(ctx, u)
+    %{id: agent, pid: pid, proc_start: start} = Agents.get(ctx.agents, name)
+    procs = :sys.get_state(ctx.sessions).procs
+    signal = &Holder.Process.signal(procs, %{pid: pid, start: start}, &1)
+    on_exit(fn -> signal.("CONT") end)
+    # The process lives on through each SIGTERM.
+    {:ok, :sent} = signal.("STOP")
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, acts: acts, end_bound: 1_000))
+
+    claimed = fn n ->
+      Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+      Agent.update(ctx.clock, &(&1 + 1_000))
+      settle(ctx)
+      {:ok, rows} = Acts.rows(acts, target: name, act: "end")
+      if length(rows) == n, do: {:ok, rows}, else: rows
+    end
+
+    {:ok, [%{state: state}]} = await(fn -> claimed.(1) end, scaled(20_000))
+
+    late = fn ->
+      Agent.update(ctx.clock, &(&1 + 60_000))
+      send(ctx.sessions, {:check, name})
+      {:ok, rows} = Acts.rows(acts, target: name, act: "end")
+      if match?([%{outcome: "unknown"}], rows), do: {:ok, rows}, else: rows
+    end
+
+    {:ok, [%{reason: why}]} = await(late, scaled(20_000))
+    assert why =~ "no_exit"
+    {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+    Sessions.Table.update(table, agent, status: "running", reason: nil)
+
+    assert {:ok, [first, second]} = await(fn -> claimed.(2) end, scaled(20_000))
+    assert %{outcome: "unknown", state: nil} = first
+    assert second.state == state
   end
 
   # A finished interactive delegate whose report was taken, its transcript read to its end and

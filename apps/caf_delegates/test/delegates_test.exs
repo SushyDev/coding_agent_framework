@@ -387,6 +387,55 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStop do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.PassedStop do
+  @moduledoc false
+  # Plays `Sessions` for an own end's stop (F-952): the first stop is held and announced to the
+  # test, which passes it on to the real `Sessions` when it says so. The answer is the real one's,
+  # or, when that process dies under the call, what `Sessions.stop/3` answers then. Every other
+  # call goes to the real `Sessions`, which `to/2` replaces after a restart.
+  use GenServer
+
+  def start_link({sessions, test}), do: GenServer.start_link(__MODULE__, {sessions, test})
+
+  def pass(standin), do: GenServer.call(standin, :pass)
+  def to(standin, sessions), do: GenServer.call(standin, {:to, sessions})
+
+  @impl true
+  def init({sessions, test}), do: {:ok, %{sessions: sessions, test: test, held: nil, armed: true}}
+
+  @impl true
+  def handle_call({:to, sessions}, _from, s), do: {:reply, :ok, %{s | sessions: sessions}}
+
+  def handle_call(:pass, _from, %{held: {from, request}, sessions: sessions} = s) do
+    Task.start(fn -> GenServer.reply(from, call(sessions, request)) end)
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  def handle_call({{:stop, name, _, _, _, _}, _steps} = request, from, %{armed: true} = s) do
+    send(s.test, {:stop_held, name})
+    {:noreply, %{s | held: {from, request}, armed: false}}
+  end
+
+  # A later stop may wait long on its process, so no call waits behind another here.
+  def handle_call(request, from, %{sessions: sessions} = s) do
+    Task.start(fn -> GenServer.reply(from, call(sessions, request)) end)
+    {:noreply, s}
+  end
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.sessions, request)
+    {:noreply, s}
+  end
+
+  defp call(sessions, request) do
+    GenServer.call(sessions, request, 120_000)
+  catch
+    :exit, {:noproc, _} -> {:refused, :no_sessions}
+    :exit, {reason, _} -> {:unknown, {:exit, reason}}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.HeldStart do
   @moduledoc false
   # Plays `Sessions` for a start under way (F-511): every call goes to the real `Sessions`, but
@@ -552,6 +601,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # start ends another way (`until_running/3`), so it hides no refused start.
   @started 30_000
   alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Sessions.Turn, as: SessionsTurn
 
   setup {SessionsSetup, :sessions}
@@ -1908,7 +1958,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
 
     test "a lease answer that meets a busy store is served again, and nothing dies", ctx do
-      alias CodingAgentFramework.Store
       ctx = with_seats(ctx, 1)
       hold(ctx)
       {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
@@ -3172,7 +3221,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     # Another connection holds the file's write lock past `Store.busy_bound/0`: a cue's settle is
     # skipped and counted, the part lives on, and the next cue settles the row.
     test "a cue is skipped, a start answers store_busy, and the next cue settles", ctx do
-      alias CodingAgentFramework.Store
       delegates = ctx.delegates
       # Its start's settle and the seat pass the start casts run after init answers. A hold
       # then would count a skip of the start's settle, and the pass, which meets no write,
@@ -3219,7 +3267,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     # rebuild, and the claims of its last life to cut.
     for owed <- [:table, :claim] do
       test "a start that owes its #{owed} to a held store stays up, and does it after", ctx do
-        alias CodingAgentFramework.Store
         %{pid: pid} = acts = acts(ctx)
         assert {:ok, %{id: id}} = start(ctx, "app", "unit/one")
         GenServer.stop(current(ctx))
@@ -3997,8 +4044,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-569 (`DelegateClaim.tla`'s OneInFlight): the own end claims the state a parent's fix
   # claims (`fix_state/3`'s). While its stop is held, the parent's `end` through `Acts.fix/6`,
-  # as MCP's tool takes it, is refused as claimed and reaches no stop. A stop that answered
-  # unknown keeps the state, as any fix's does.
+  # as MCP's tool takes it, is refused as claimed and reaches no stop.
   test "an own end and a parent's end claim one state: the second is refused while one runs",
        ctx do
     standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
@@ -4023,9 +4069,90 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{status: "claimed", state: claimed}] = ends(acts)
     assert claimed == CodingAgentFramework.Store.text(state)
 
+    # F-952: the failed stop's own cue brings the next try, whose claim takes the first's over.
     :ok = __MODULE__.HeldStop.unknown(standin)
-    {:ok, _} = await(fn -> match?([%{status: "settled"}], ends(acts)) and {:ok, 1} end)
-    assert {:refused, {:already_claimed, _}} = Acts.fix(acts.pid, "main", name, "end", by)
+    ended(ctx, name)
+    {:ok, _} = await(fn -> settled_ends(acts, 2) end)
+    assert [%{outcome: "unknown", state: nil}, %{outcome: "verified"}] = ends(acts)
+    assert ends_taken(ctx) == 1
+  end
+
+  # F-952: an own end whose stop answered unknown, with `Acts`, for each way it can. A delegate
+  # whose process runs on is ended by a later try, which claims the same state again.
+  describe "an own end whose stop answers unknown, with Acts" do
+    test "is claimed again after Sessions met a busy store", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      {:ok, held} = await(fn -> Store.hold(Path.join(ctx.dir, "caf.db")) end, scaled(10_000))
+
+      try do
+        :ok = __MODULE__.PassedStop.pass(standin)
+        first_unknown(acts, "store_busy")
+        assert %{status: "running"} = session_row(ctx, name)
+      after
+        Store.let_go(held)
+      end
+
+      ended_again(ctx, acts, name)
+    end
+
+    test "is claimed again after Sessions went before it took the stop", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      :ok = :sys.suspend(ctx.sessions)
+      :ok = __MODULE__.PassedStop.pass(standin)
+      {:ok, _} = await(fn -> queued(ctx.sessions) end, scaled(10_000))
+      sessions_again(ctx, standin, acts)
+      ended_again(ctx, acts, name)
+    end
+
+    # `end_session` was written, so `Stream` reads the delegate ending: no try is due, and the
+    # process ends once it reads the line.
+    test "ends its delegate though Sessions went after end_session was written", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      thaw = frozen(ctx, name)
+      :ok = __MODULE__.PassedStop.pass(standin)
+      {:ok, _} = await(fn -> ending(ctx, name) end, scaled(10_000))
+      sessions = sessions_again(ctx, standin, acts)
+      tick(ctx, 60_000)
+
+      # The restarted `Sessions` keeps such a row `stopping`, late at its deadline (F-951).
+      late = fn ->
+        Sessions.cue(sessions, %{topic: "stream:test", ids: []})
+        row = session_row(ctx, name)
+        if row.reason == "no_exit", do: {:ok, row}, else: Map.take(row, [:status, :reason])
+      end
+
+      assert {:ok, %{status: "stopping"}} = await(late, scaled(10_000))
+      cue(ctx, current(ctx))
+      thaw.()
+
+      cued = fn ->
+        cue(ctx, current(ctx))
+        Sessions.cue(sessions, %{topic: "stream:test", ids: []})
+        session_status(ctx, name, "ended")
+      end
+
+      {:ok, _} = await(cued, scaled(20_000))
+      assert [%{outcome: "unknown"}] = ends(acts)
+      assert ends_taken(ctx) == 1
+    end
+
+    # The late stop's row says so itself: `Sessions` names the end it owes (`ends_owed/2`), and
+    # `Delegates` claims none beside it.
+    test "is left to Sessions after its deadline, once end_session was written", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      frozen(ctx, name)
+      :ok = __MODULE__.PassedStop.pass(standin)
+      {:ok, _} = await(fn -> ending(ctx, name) end, scaled(10_000))
+      tick(ctx, 60_000)
+      send(ctx.sessions, {:check, name})
+      first_unknown(acts, "no_exit")
+
+      tick(ctx, 60_000)
+      cue(ctx, current(ctx))
+      cue(ctx, current(ctx))
+      assert [%{outcome: "unknown"}] = ends(acts)
+      assert {:ok, [%{name: ^name}]} = Sessions.ends_owed(ctx.sessions)
+    end
   end
 
   # F-556, `Delegate.tla`'s MessageRefused: once its own end has ended a delegate, a parent's
@@ -4940,6 +5067,77 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   defp ends(acts), do: Enum.filter(own_acts(acts), &(&1.act == "end"))
 
+  # A delegate past its quiet bound, its own end claimed in `Acts` and its stop held (F-952).
+  defp own_end_held(ctx) do
+    standin = start_supervised!({__MODULE__.PassedStop, {ctx.sessions, self()}})
+    acts = acts(ctx)
+    restart(ctx, sessions: standin, acts: acts.pid)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert_receive {:stop_held, ^name}, scaled(10_000)
+    assert [%{status: "claimed"}] = ends(acts)
+    {standin, acts, name}
+  end
+
+  # The first end is settled unknown. Its cue may have brought more tries by then.
+  defp first_unknown(acts, why) do
+    {:ok, _} = await(fn -> settled_ends(acts, 1) end, scaled(30_000))
+    assert [%{outcome: "unknown", reason: reason} | _] = ends(acts)
+    assert reason =~ why
+  end
+
+  defp settled_ends(acts, n) do
+    rows = ends(acts)
+    if Enum.count(rows, &(&1.status == "settled")) >= n, do: {:ok, rows}, else: rows
+  end
+
+  # A later try ends the delegate: no try before it did, and its process took one end.
+  defp ended_again(ctx, acts, name) do
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+    verified = fn -> if match?(%{outcome: "verified"}, List.last(ends(acts))), do: {:ok, 1} end
+    {:ok, _} = await(verified)
+    assert [%{outcome: "unknown", state: nil} | _] = rows = ends(acts)
+    assert Enum.count(rows, &(&1.outcome == "verified")) == 1
+    assert ends_taken(ctx) == 1
+  end
+
+  defp ends_taken(ctx), do: Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "end"))
+
+  # The delegate's process, which this test started, does not run until the function answered
+  # is called or the test ends: it reads no `end_session`, and lives.
+  defp frozen(ctx, name) do
+    %{pid: pid, proc_start: start} = session_row(ctx, name)
+    procs = :sys.get_state(ctx.sessions).procs
+    thaw = fn -> Holder.Process.signal(procs, %{pid: pid, start: start}, "CONT") end
+    on_exit(thaw)
+    {:ok, :sent} = Holder.Process.signal(procs, %{pid: pid, start: start}, "STOP")
+    thaw
+  end
+
+  defp ending(ctx, name) do
+    if match?({:ok, %{ending: true}}, Delegates.fix_state(current(ctx), "main", name)),
+      do: {:ok, 1}
+  end
+
+  # `Sessions` dies under the stop, whose answer is then unknown, and starts again.
+  defp sessions_again(ctx, standin, acts) do
+    Process.exit(ctx.sessions, :kill)
+    first_unknown(acts, "killed")
+    child = Supervisor.child_spec({Sessions, ctx.opts}, id: make_ref(), restart: :temporary)
+    sessions = start_supervised!(child)
+    :ok = __MODULE__.PassedStop.to(standin, sessions)
+    sessions
+  end
+
+  defp session_status(ctx, name, status) do
+    row = session_row(ctx, name)
+    if row.status == status, do: {:ok, row}, else: Map.take(row, [:status, :reason])
+  end
+
   # An `Acts` in this test's directory, given to a Delegates started again with it.
   defp with_acts(ctx) do
     acts = acts(ctx)
@@ -5021,7 +5219,6 @@ defmodule CodingAgentFramework.DelegatesTest do
   # the let-go. So `Sessions` is suspended from before the let-go until `Stream` read the init,
   # and `order` decides whether Delegates' settle reads the agent row still starting.
   defp late_start(ctx, order) do
-    alias CodingAgentFramework.Store
     Process.exit(ctx.sessions, :kill)
     opts = Keyword.put(ctx.opts, :look, 600_000)
     child = Supervisor.child_spec({Sessions, opts}, id: make_ref(), restart: :temporary)
@@ -5286,7 +5483,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     :sys.get_state(delegates)
     :sys.get_state(delegates)
     {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
-    {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.dopts[:db]) end, scaled(10_000))
+    {:ok, held} = await(fn -> Store.hold(ctx.dopts[:db]) end, scaled(10_000))
 
     ExUnit.CaptureLog.capture_log(fn ->
       GenServer.cast(delegates, :seats)
