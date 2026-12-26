@@ -87,7 +87,8 @@ defmodule CodingAgentFramework.Jobs do
   `Jobs` to end it on its host. The row is owed, and `Jobs` itself, once it reads the job live
   there, takes the exit file's turn as the timeout's timer does (`mkdir <exit>.won`), writes
   `canceled` to it and kills the job's group, the wrapper's own pid and start time checked in
-  the same shell. The row reads `canceled` only once the job reads dead, so its lease is
+  the same shell. When the wrapper died alone, the group it left is read as the job's own in
+  that shell, sent TERM, read again, and sent KILL after a second. The row reads `canceled` only once the job reads dead, so its lease is
   released only then (`NoRunUnleased`). A job that ended by itself first keeps its own end. An
   end is written to a row only while the row holds none: a call's write still on its way when
   `Jobs` has settled the row is refused, so the end is the row's once (`EndOnce`).
@@ -181,9 +182,12 @@ defmodule CodingAgentFramework.Jobs do
   kill never reaches a reused id. Whichever comes first wins the exit file, by `mkdir`; the
   other leaves it to the winner. dtach removes the socket once the wrapper is gone, so a job is
   read dead first, then its exit file, and nothing of its group is left by then. "Dead" is
-  `Holder.Process`'s: the wrapper's pid, recorded with its start time as it was held, gone, and
-  the socket absent or stale. A run's wait for the end runs on the host
-  (`Holder.Process.await_dead/3`), one shell for the whole wait.
+  `Holder.Process`'s: the wrapper's pid, recorded with its start time as it was held, gone,
+  the socket absent or stale, and nothing of the group running (F-921): a command that ignores
+  the hang-up outlives a wrapper killed alone, and its job is live. The timer does not outlive
+  it, so past the row's deadline the settle ends that group itself, with the end `timeout`. A
+  run's wait for the end runs on the host (`Holder.Process.await_dead/4`), one shell for the
+  whole wait.
 
       {:ok, jobs} = Jobs.start_link(dir: dir, copies: copies, on_late_end: &route/1,
         hosts: %{"box" => %{programs: p, dir: "/srv/caf"}})
@@ -239,7 +243,9 @@ defmodule CodingAgentFramework.Jobs do
   # A row in one of these may still start, or runs, or ran with its end not yet read.
   @open ~w(asked starting running)
   # $1 ps, $2 kill, $3 mkdir, $4 the exit file, $5 the wrapper's pid, $6 its start time, $7 its
-  # record's file, $8 sleep, $9 the wait between TERM and KILL in seconds.
+  # record's file, $8 sleep, $9 the wait between TERM and KILL in seconds, $10 the end it writes:
+  # `canceled`, or `timeout` for a job whose own timer died with its wrapper (F-921). A wrapper
+  # that runs has its timer, so the second does nothing to it (`live`).
   #
   # While the wrapper runs: it takes the exit file's turn and writes `canceled`, as the
   # timeout's timer writes `timeout`, then kills the group the wrapper leads. A turn the job's
@@ -250,11 +256,12 @@ defmodule CodingAgentFramework.Jobs do
   # whoever took the turn. The wait is bounded by the clock, as `Holder.Process`'s read is.
   @cancel Holder.Process.group_sh() <>
             ~S"""
-            p=$1 k=$2 e=$4 q=$5 f=$7 z=$8
+            p=$1 k=$2 e=$4 q=$5 f=$7 z=$8 w=${10}
             if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then t=$(echo $t)
             elif [ -z "$t" ]; then t=gone
             else printf '%s\n' "$t"; exit 1; fi
             if [ "$t" = "$6" ]; then
+              [ "$w" = canceled ] || { echo live; exit 0; }
               if "$3" "$e.won" 2>/dev/null; then
                 echo canceled > "$e" || exit 1
               else
@@ -271,7 +278,7 @@ defmodule CodingAgentFramework.Jobs do
               gone|old) echo gone; exit 0 ;;
               *) echo 'group not read'; exit 1 ;;
             esac
-            ! "$3" "$e.won" 2>/dev/null || echo canceled > "$e" || exit 1
+            ! "$3" "$e.won" 2>/dev/null || echo "$w" > "$e" || exit 1
             "$k" -TERM -- "-$q" 2>/dev/null
             "$z" "$9" </dev/null >/dev/null 2>&1 & d=$!
             while [ "$(group)" = live ] && kill -0 "$d" 2>/dev/null; do "$z" 0.1; done
@@ -2536,7 +2543,18 @@ defmodule CodingAgentFramework.Jobs do
   # its end is the row's once it reads dead. A cancel that could not reach the host, or a job not
   # dead within the wait, is tried again at the next settle.
   defp end_canceled(ctx, %{state: "running", cancel: "asked"}, put) do
-    with {:ok, _sent_gone_or_ended} <- cancel_on_host(ctx, @settle_read),
+    with {:ok, _sent_gone_or_ended} <- stop_on_host(ctx, "canceled", @settle_read),
+         {:ok, {:end, value}} <- read(ctx, :wait, @settle_read),
+         do: put.(ended(value))
+  end
+
+  # LostJob.tla's `TimeOut` (F-921): a job past its deadline whose wrapper died alone, and its
+  # timer with it, is ended here, and its end is `timeout`. A row with no deadline waits for a
+  # cancel.
+  defp end_canceled(ctx, %{state: "running", deadline: deadline}, put)
+       when is_integer(deadline) do
+    with true <- now() > deadline + @grace,
+         {:ok, :sent} <- stop_on_host(ctx, "timeout", @settle_read),
          {:ok, {:end, value}} <- read(ctx, :wait, @settle_read),
          do: put.(ended(value))
   end
@@ -2560,8 +2578,9 @@ defmodule CodingAgentFramework.Jobs do
 
   defp held_end(_config, row, _put), do: row
 
-  # One read for the wrapper's record, then the cancel, checked against it in one shell.
-  defp cancel_on_host(ctx, timeout) do
+  # One read for the wrapper's record, then the stop, checked against it in one shell. `word` is
+  # the end the stop writes.
+  defp stop_on_host(ctx, word, timeout) do
     name = ctx.name
     %{sh: sh, ps: ps, kill: kill, mkdir: mkdir, sleep: sleep} = ctx.programs.paths
 
@@ -2570,12 +2589,13 @@ defmodule CodingAgentFramework.Jobs do
       record = Holder.Process.record_path(ctx.procs, name)
       wait = :erlang.float_to_binary(@term_wait / 1000, decimals: 3)
       args = ["-c", @cancel, "caf-cancel", ps, kill, mkdir, ctx.exit, "#{pid}", start]
-      args = args ++ [record, sleep, wait]
+      args = args ++ [record, sleep, wait, word]
 
       case Shell.run(ctx.programs.host, sh, args, timeout: timeout + @term_wait) do
         {:ok, %{status: 0, output: "sent\n"}} -> {:ok, :sent}
         {:ok, %{status: 0, output: "gone\n"}} -> {:ok, :gone}
         {:ok, %{status: 0, output: "ended\n"}} -> {:ok, :ended}
+        {:ok, %{status: 0, output: "live\n"}} -> {:ok, :live}
         other -> {:unknown, {:cancel, other}}
       end
     else

@@ -890,6 +890,33 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, _} = released(c, "jk")
   end
 
+  test "OrphanEnds: a job whose wrapper died alone is ended at its timeout, not before", c do
+    c = leased(c, %{"slot" => 1})
+    job = Task.async(fn -> run(c, "jt", "test", ["deaf"], heavy()) end)
+    pid = orphaned(c, "jt")
+    # The call ends, as with a restart, so the row is owed and the settle reads it.
+    Task.shutdown(job, :brutal_kill)
+    {:ok, _} = await(fn -> if row(c, "jt").late == "owed", do: {:ok, :owed} end)
+
+    settle = fn ->
+      Jobs.cue(c.jobs, %{topic: :host})
+      idle = &match?({:ok, %{work: nil, queued: []}}, &1)
+      await(fn -> if idle.(Jobs.host_work(c.jobs)), do: {:ok, :done} end)
+    end
+
+    assert {:ok, :done} = settle.()
+    assert %{state: "running", cancel: nil} = row(c, "jt")
+    assert alive?(pid)
+
+    # Its deadline has passed, by more than the grace.
+    {:ok, db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
+    :ok = Jobs.Table.put(db, %{Jobs.Table.get(db, "jt") | deadline: 0})
+    assert {:ok, %{job: "jt", end: {:unknown, :timeout}}} = late(c.jobs)
+    assert {:ok, :gone} = gone(pid)
+    assert %{state: "timedout", cancel: nil} = row(c, "jt")
+    assert {:ok, _} = released(c, "jt")
+  end
+
   test "RefusedIsNotFailed: a refused lease is a row that says why and when, and nothing runs",
        c do
     c = leased(c, %{"slot" => 1}, queue_bound: 0)
