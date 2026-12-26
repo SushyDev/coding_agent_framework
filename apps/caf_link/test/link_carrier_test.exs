@@ -258,8 +258,8 @@ defmodule CodingAgentFramework.LinkCarrierTest do
   test "a closed Link is a dial that failed, and says why", c do
     mode(c, :join)
     listen(c)
-    :ok = stop_supervised!(:link)
     {:ok, held} = Store.hold(c.pair.opts.link[:path])
+    :ok = stop_supervised!(:link)
     pair = run(c.pair, :link)
     carrier = carry_with(c, link: pair.link)
     assert_receive {:carrier, {:cut, 1, :store_busy, 500}}, TestHost.scaled(10_000)

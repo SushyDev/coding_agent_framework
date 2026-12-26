@@ -78,7 +78,10 @@ defmodule CodingAgentFramework.LinkHostsTest do
 
     log =
       capture_log(fn ->
-        for _ <- 1..2, do: assert({:ok, pid} = crash(links, "mac", :kill)) && assert(is_pid(pid))
+        for _ <- 1..2 do
+          assert {:ok, pid} = crash(links, "mac", :kill)
+          assert is_pid(pid)
+        end
 
         # What a reason holds may be a person's text.
         assert {:ok, {:ended, {:link, :boom}, 7}} = crash(links, "mac", {:boom, "a text"})
