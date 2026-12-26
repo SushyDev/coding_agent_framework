@@ -47,7 +47,8 @@
 (*    and after a setup the node looks for one again (rule 5).             *)
 (* 11. A setup that failed is refused only once its processes are gone.    *)
 (*    Else the start is unknown and keeps its seat (rule 6). The node goes *)
-(*    on ending those processes, and tells `gone`.                         *)
+(*    on ending those processes, and then tells that no agent ran. So the  *)
+(*    start is over, and nothing resumes it.                               *)
 (* 12. A setup outlives a restart of the node. The node then ends it, and  *)
 (*    begins the start again: it looks for an end and at the commit, and   *)
 (*    runs the setup from its first command. If it can't be ended, the     *)
@@ -123,7 +124,8 @@ Breaks == {
     "LooksOnce",     \* the node looks for an end before the setup, and not after it
     "RefusedLive",   \* a start is refused while its setup's processes live
     "BesideOld",     \* a restarted node begins a setup beside the one that still runs
-    "CutIsDone"      \* a setup that a restart cut counts as done
+    "CutIsDone",     \* a setup that a restart cut counts as done
+    "SetupResumed"   \* the end of a setup is taken for the end of an agent's process
 }
 
 ASSUME /\ Cap \in Nat \ {0} /\ MaxDeploys \in Nat /\ MaxLosses \in Nat /\ MaxRemoves \in Nat
@@ -224,8 +226,9 @@ Over(a) == want' = [want EXCEPT ![a] = "over"] /\ seat' = seat \ {a} /\ UNCHANGE
 \* nothing, but for `gone`: that run is over, and nobody wants another.
 Apply(a) ==
     /\ facts[a] # <<>> /\ facts' = [facts EXCEPT ![a] = Tail(@)]
-    /\ LET f == Head(facts[a]) IN
-       CASE f = "ended" \/ (f = "gone" /\ HasEnd(a)) -> Over(a)
+    /\ LET told == Head(facts[a])
+           f == IF told = "never ran" /\ Break = "SetupResumed" THEN "gone" ELSE told IN
+       CASE f \in {"ended", "never ran"} \/ (f = "gone" /\ HasEnd(a)) -> Over(a)
          [] f = "gone" /\ ~HasEnd(a) /\ a \notin resumed ->
               /\ want' = [want EXCEPT ![a] = "waiting"] /\ resumed' = resumed \cup {a}
               /\ seat' = IF Break = "GoneFrees" THEN seat \ {a} ELSE seat
@@ -246,7 +249,7 @@ Apply(a) ==
          [] OTHER -> UNCHANGED <<want, seat, resumed>>
     /\ LET f == Head(facts[a]) IN
        shown' = IF f = "left" THEN shown \cup {a}
-                ELSE IF f \in {"gone", "ended"} THEN shown \ {a} ELSE shown
+                ELSE IF f \in {"gone", "ended", "never ran"} THEN shown \ {a} ELSE shown
     /\ UNCHANGED <<app, ord, lost, gone, old, commit, stored, did, proc, owed, ghosts>>
 
 Deploy ==
@@ -396,7 +399,7 @@ Sweep(a) ==
 \* that lost its store does not know of it.
 SetupGoes(a) ==
     /\ act[a] = "none" /\ crew[a] > 0 /\ a \notin lost \cup old
-    /\ crew' = [crew EXCEPT ![a] = 0] /\ owed' = owed \ {a} /\ Say(a, "gone")
+    /\ crew' = [crew EXCEPT ![a] = 0] /\ owed' = owed \ {a} /\ Say(a, "never ran")
     /\ UNCHANGED <<inst, commit, stored, did, proc, counts, act, mark, whole, restarts>>
 
 \* A process dies by itself, or with its host. The node says so, of one that it knows.
@@ -475,6 +478,9 @@ Alone == \A a \in Agents : crew[a] <= 1 /\ (proc[a] = "live" => crew[a] = 0)
 
 \* An agent starts only in a tree whose setup ran to its end.
 SetUp == Setup => \A a \in Agents : proc[a] = "live" => a \in whole
+
+\* Only an agent that ran is resumed.
+ResumesRun == \A a \in resumed : proc[a] # "none"
 
 \* A start that waits for its first process holds no seat, unless a node refused it for its commit.
 WaitsWithout == \A a \in Agents : want[a] = "waiting" /\ ord[a] = <<>> => a \notin seat
