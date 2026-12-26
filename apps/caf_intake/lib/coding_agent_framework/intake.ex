@@ -145,7 +145,8 @@ defmodule CodingAgentFramework.Intake do
 
   @before_compile Hushed
 
-  alias CodingAgentFramework.Intake.{Background, Event, RefusedPosts, SecretPosts, Secrets, Table}
+  alias CodingAgentFramework.Intake.{Background, Event, Once, RefusedPosts, SecretPosts, Secrets}
+  alias CodingAgentFramework.Intake.Table
 
   @deadline 570_000
   @tool_deadline 5_000
@@ -179,6 +180,15 @@ defmodule CodingAgentFramework.Intake do
                 "permissionDecisionReason" => "The operator allowed this call once."
               }
             })
+  # The same on another host's node (F-891), whose agents are headless: such a session takes a
+  # hook's ask as a deny.
+  @once JSON.encode!(%{
+          "hookSpecificOutput" => %{
+            "hookEventName" => "PreToolUse",
+            "permissionDecision" => "allow",
+            "permissionDecisionReason" => "The operator allowed this call once."
+          }
+        })
   # The closed hook's refusals (F-891, `Intake.tla`'s closed tool hook): no word of the rules in
   # time, and no row of the session's agent in the node's store. The row may come with the agent's
   # start, so its text says to repeat once, and what to do when it never comes.
@@ -360,6 +370,11 @@ defmodule CodingAgentFramework.Intake do
   hook asks again. A second post of a call's id gets the row's decision, or waits for the one
   being made: the callback is not asked twice. A post that breaks off leaves its rules running,
   and their word is stored.
+
+  There a person's allow of one call is a row (`give_once/3`, `Intake.Once`). When the callback
+  passes, allows or asks, the call takes it in the transaction that stores its allow (actor
+  `once`). While another call holds it, this one waits up to its deadline. `Refusals.OnceEnds`
+  reads how the call that took it ended.
 
   The prune (F-341, `model/tla/Prune.tla`) runs on a timer of this process, each
   `prune_every:` ms. It walks the table by id (F-811): a plain read of the next `prune_scan:`
@@ -1048,6 +1063,28 @@ defmodule CodingAgentFramework.Intake do
     do: call(intake, {:grant, hold, action}, opts)
 
   @doc """
+  Stores a person's allow of one call until `until` (wall-clock ms), for an `Intake` with
+  `closed: true` (F-891): `call` is `t:CodingAgentFramework.Intake.Once.call/0`. Answers its id, or
+  `{:refused, :not_closed}`. Any other `Intake` takes one through `answer/4`. Option `:timeout` (ms).
+
+      call = %{account: "work", session: "s-1", subagent: nil, tool: "Bash",
+        input: %{"command" => "make it"}}
+      Intake.give_once(intake, call, System.os_time(:millisecond) + 120_000)
+      #=> {:ok, 1}
+  """
+  @spec give_once(GenServer.server(), Once.call(), integer, keyword) ::
+          {:ok, integer} | {:refused, term} | {:unknown, term}
+  def give_once(intake, call, until, opts \\ []),
+    do: call(intake, {:give_once, call, until}, opts)
+
+  @doc """
+  Says that a grant of `intake_once` was settled: each call that waits for one is decided again.
+  Answers `:ok` at once.
+  """
+  @spec once_settled(GenServer.server()) :: :ok
+  def once_settled(intake), do: GenServer.cast(intake, :once_settled)
+
+  @doc """
   Pauses an agent's or a project's turn ends: `scope` is `{:agent, name}` or `{:project,
   name}`, and `how` is `:hold` (each `Stop` held until the pause is lifted, or until its
   deadline) or the pause's own word for each, `:pass` or `{:block, reason}`, counted as the
@@ -1398,6 +1435,16 @@ defmodule CodingAgentFramework.Intake do
 
       {grant, _read_or_spent} ->
         {:reply, {:ok, Map.take(grant, [:spent, :deadline])}, state}
+    end
+  end
+
+  defp handle_request({:give_once, _call, _until}, _from, %{closed: false} = state),
+    do: {:reply, {:refused, :not_closed}, state}
+
+  defp handle_request({:give_once, call, until}, _from, state) do
+    case try_now(state, [], fn -> Once.give(state.db, call, until, now()) end) do
+      {:ok, id} -> {:reply, {:ok, id}, state}
+      {:busy, state} -> {:reply, {:unknown, :store_busy}, state}
     end
   end
 
@@ -2011,6 +2058,7 @@ defmodule CodingAgentFramework.Intake do
         case try_now(state, keys, fn -> asked(state, id, hold, body, opts, blocks) end) do
           {:ok, true} -> {:ok, decided_now(state, id, hold, body)}
           {:ok, {:instead, body}} -> {:ok, decided_now(state, id, hold, body)}
+          {:ok, :waits} -> {:ok, wait_once(state, id, hold, step(body, actor, problem))}
           {:ok, false} -> :not_held
           {:busy, state} -> {:busy, state}
         end
@@ -2026,7 +2074,18 @@ defmodule CodingAgentFramework.Intake do
       instead = if deny?(body), do: body, else: allowed(state, hold, body)
       opts = if instead == body, do: opts, else: Keyword.put(opts, :actor, "caf")
 
-      Table.move(state.db, id, "held", "deciding", instead, now(), opts) and {:instead, instead}
+      case take_once(state, id, hold, instead) do
+        :held ->
+          :waits
+
+        {:ok, _grant} ->
+          opts = Keyword.put(opts, :actor, "once")
+          Table.move(state.db, id, "held", "deciding", @once, now(), opts) and {:instead, @once}
+
+        :none ->
+          Table.move(state.db, id, "held", "deciding", instead, now(), opts) and
+            {:instead, instead}
+      end
     end)
   end
 
@@ -2040,6 +2099,31 @@ defmodule CodingAgentFramework.Intake do
       if moved, do: Table.put_blocks(state.db, state.host, hold.account, hold.session, blocks, at)
       moved
     end)
+  end
+
+  # What an allow takes (`Intake.tla`'s rule 4). Only a plain answer of the rules takes a grant: a
+  # deny or a correction is their own. The row is read first, so a row that will not move takes none.
+  defp take_once(state, id, hold, body) do
+    with true <- plain?(body),
+         [%{hold: "held", held_at: at}] <- Table.rows_by_id(state.db, [id]),
+         {:ok, %{"tool_use_id" => call, "tool_name" => tool, "tool_input" => %{} = input} = event}
+         when is_binary(call) and is_binary(tool) <- JSON.decode(hold[:data] || "") do
+      named = %{account: hold.account, session: hold.session, subagent: event["agent_id"]}
+      named = Map.merge(named, %{tool: tool, input: input})
+      Once.take(state.db, named, call, at || now(), now())
+    else
+      _ -> :none
+    end
+  end
+
+  defp plain?(@no_objection), do: true
+  defp plain?(body), do: {:decision, body} in [tool_response(:allow), tool_response(:ask)]
+
+  # Rule 8: another call holds the grant, and nobody knows yet whether it ran. This one keeps its
+  # row held until that is settled (`once_settled/1`), or its deadline refuses it.
+  defp wait_once(state, id, hold, step) do
+    hold = hold |> Map.drop([:deciding, :owed]) |> Map.put(:waits, step)
+    put_in(state.holds[id], unwatch(hold))
   end
 
   defp allowed(state, hold, body) do
@@ -2116,16 +2200,21 @@ defmodule CodingAgentFramework.Intake do
       %{deciding: :owed, owed: step} = hold ->
         opts = [actor: step.actor, data: hold[:data], problem: step.problem]
 
-        if moved = asked(state, id, hold, step.body, opts, step.blocks) do
-          body = with true <- moved, do: step.body, else: ({:instead, body} -> body)
-          state = decided_now(state, id, hold, body)
+        case asked(state, id, hold, step.body, opts, step.blocks) do
+          false ->
+            not_held(state, id, hold)
 
-          state =
-            if step.ids == [], do: state, else: put_in(state.holds[id][:tool_context], step.ids)
+          :waits ->
+            %{wait_once(state, id, hold, step) | busy_until: nil}
 
-          %{state | busy_until: nil}
-        else
-          not_held(state, id, hold)
+          moved ->
+            body = with true <- moved, do: step.body, else: ({:instead, body} -> body)
+            state = decided_now(state, id, hold, body)
+
+            state =
+              if step.ids == [], do: state, else: put_in(state.holds[id][:tool_context], step.ids)
+
+            %{state | busy_until: nil}
         end
 
       _ ->
@@ -2356,6 +2445,21 @@ defmodule CodingAgentFramework.Intake do
       _ ->
         {:noreply, state}
     end
+  end
+
+  def handle_cast(:once_settled, state) do
+    waiting = for {id, %{waits: step}} <- Enum.sort(state.holds), do: {id, step}
+
+    {:noreply,
+     Enum.reduce(waiting, state, fn {id, step}, state ->
+       state = update_in(state.holds[id], &Map.delete(&1, :waits))
+
+       case decide(state, id, step.body, step.actor, step.problem) do
+         {:ok, state} -> state
+         :not_held -> state
+         {:busy, state} -> owe_decision(state, id, step)
+       end
+     end)}
   end
 
   def handle_cast({:closed, key, ref}, state) do

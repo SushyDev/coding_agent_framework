@@ -10,6 +10,7 @@ defmodule CodingAgentFramework.IntakeClosedTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Intake, Store}
+  alias CodingAgentFramework.Intake.{Once, Table}
 
   @moduletag :capture_log
   @again "caf gave no answer in time. Repeat the call."
@@ -313,5 +314,102 @@ defmodule CodingAgentFramework.IntakeClosedTest do
   defp supervisor do
     {:ok, pid} = ExUnit.fetch_test_supervisor()
     pid
+  end
+
+  # A grant of the one call `tool/2` makes with this input.
+  defp give(intake, input \\ %{"command" => "make it"}, for_ms \\ 600_000) do
+    call = %{account: "work", session: "s1", subagent: nil, tool: "Bash", input: input}
+    Intake.give_once(intake, call, System.os_time(:millisecond) + for_ms)
+  end
+
+  defp made(id), do: tool(id, %{"command" => "make it"})
+
+  defp settle(db, outcome) do
+    {:ok, table} = Table.open(db)
+    [held] = Once.held(table)
+    true = Once.settle(table, held, outcome, System.os_time(:millisecond))
+    held.call
+  end
+
+  # Returns once the call with this id waits for a grant that another holds.
+  defp waits(intake) do
+    waits = fn ->
+      if Enum.any?(Map.values(:sys.get_state(intake).holds), & &1[:waits]), do: :ok
+    end
+
+    assert await(fn -> if waits.(), do: {:ok, :waits} end, scaled(10_000)) == {:ok, :waits}
+  end
+
+  test "a one-time allow is taken by one call, whatever the rules let go on",
+       %{db: db, start: start} do
+    for {answer, n} <- Enum.with_index([:pass, :allow, :ask]) do
+      intake = start.(pre_tool_use: fn _ -> answer end)
+      {:ok, _id} = give(intake)
+      assert word(post(intake, made("t#{n}"))) == "allow"
+      assert %{actor: "once"} = List.last(rows(intake, db))
+      # A second post of the same call gets the same word, and takes nothing.
+      assert word(post(intake, made("t#{n}"))) == "allow"
+      assert settle(db, :used) == "t#{n}"
+      stop_supervised!(Intake)
+    end
+  end
+
+  test "a deny, a correction, another input and a late call leave the allow",
+       %{db: db, start: start} do
+    rules = fn
+      %{tool_use_id: "deny"} -> {:deny, "not here"}
+      %{tool_use_id: "fix"} -> {:allow, updated_input: %{"command" => "make"}}
+      _ -> :pass
+    end
+
+    intake = start.(pre_tool_use: rules)
+    {:ok, _late} = give(intake, %{"command" => "make it"}, -1)
+    assert post(intake, made("late")).resp_body == "{}"
+    {:ok, _id} = give(intake)
+    assert reason(post(intake, made("deny"))) == "not here"
+    assert word(post(intake, made("fix"))) == "allow"
+    assert post(intake, tool("other", %{"command" => "make"})).resp_body == "{}"
+    {:ok, table} = Table.open(db)
+    assert Once.held(table) == []
+    assert word(post(intake, made("t1"))) == "allow"
+    assert [%{call: "t1"}] = Once.held(table)
+  end
+
+  test "a repeat waits for the call that holds the allow, and takes it when that never ran",
+       %{db: db, start: start} do
+    intake = start.(pre_tool_use: fn _ -> :pass end, tool_deadline: scaled(8_000))
+    {:ok, _id} = give(intake)
+    assert word(post(intake, made("t1"))) == "allow"
+
+    second = Task.async(fn -> post(intake, made("t2")) end)
+    waits(intake)
+    assert settle(db, :free) == "t1"
+    Intake.once_settled(intake)
+    assert word(got(second)) == "allow"
+
+    # The second call ran, so the third goes by Claude Code's own rules.
+    third = Task.async(fn -> post(intake, made("t3")) end)
+    waits(intake)
+    assert settle(db, :used) == "t2"
+    Intake.once_settled(intake)
+    assert got(third).resp_body == "{}"
+  end
+
+  test "a repeat that waits past its deadline is refused, and a restart keeps the allow held",
+       %{db: db, start: start} do
+    intake = start.(pre_tool_use: fn _ -> :pass end, tool_deadline: 200)
+    {:ok, _id} = give(intake)
+    assert word(post(intake, made("t1"))) == "allow"
+    assert reason(post(intake, made("t2"))) == @again
+
+    stop_supervised!(Intake)
+    intake = start.(pre_tool_use: fn _ -> :pass end, tool_deadline: 200)
+    assert reason(post(intake, made("t3"))) == @again
+    assert settle(db, :free) == "t1"
+    assert word(post(intake, made("t4"))) == "allow"
+  end
+
+  test "an Intake that is not closed takes no such allow", %{start: start} do
+    assert give(start.(closed: false)) == {:refused, :not_closed}
   end
 end

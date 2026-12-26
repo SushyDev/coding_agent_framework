@@ -60,6 +60,56 @@ test files of `caf_surface` pass, 535 in all, on the new base. In `node_test.exs
 account's settings name runs in a real `sh` against a real node. No other app's tests were run, and no
 real Claude Code took the hook.
 
+## Built: 5d
+
+- `Intake.Once` is the grant's row, in the table `intake_once` of the node's store: `free`, `held` by a
+  call's id, `used` or `unknown`. The shape's `back` is `free` again, with the window it had.
+- `Intake.give_once/3` stores one, for a closed `Intake` only. A call that the rules pass, allow or ask
+  about takes it in the transaction that stores its `allow`. A deny and a correction leave it.
+- A repeat waits while another call holds the grant. It is decided again once the grant is settled, or
+  refused at its deadline.
+- `Refusals.OnceEnds` is the reader, a part of a node only (`once_ends`). It reads the held calls' own
+  transcripts, a subagent's in its own file, by the table in its module doc. It reads the agent's row
+  before the file, so a line written at the process's end is not missed.
+- A line that a later process of the session wrote is no evidence, since a resume writes one for a call
+  that was cut.
+- `unknown` and the fact `allow_unknown` are one commit. The fact names the grant, the account, the
+  session, the call's id and the tool, and never the call's input.
+- The grants of the workstation stay in `Intake`'s memory, as they were.
+- No model changed. The reader looks only at calls that hold a grant, which is a part of the model's
+  `EndRead`. The model's `LateRowBack` is not needed: a late take is settled by its line like any other.
+
+Not built: how a person's allow reaches a node (unit 9), and what the instance does with the fact
+(new-5).
+
+Checked on the final code, on macOS: the tests of `caf_intake` (236) and `caf_refusals` (59), and
+`node_test`, `config_test` and `surface_test` of `caf_surface` (149). All 444 passed. The run still
+ended red under `--warnings-as-errors`: the compiler warns of a `send(…) && …` in `node_test`, a
+line of the step before this one, which this step leaves alone. Format, both forced compiles and
+`caf.deps` pass. No model file changed. Not run: the other apps' tests, and the real Claude Code.
+
+## What an app declares for a node
+
+| The app gives | What it is for | Without it, or until then |
+|---|---|---|
+| `tool_hooks` | Its rules, the same module as on the instance. They run on the node | No rule of the app runs there. Claude Code's own rules decide |
+| `reads_instance/2` in that module | True for each call whose rule reads what only the instance has: its jobs, its queue, its records, its other agents | The framework cannot see it, and the rule runs on the node. There it finds no such part. If it raises or gives no answer in 5 s, the call is refused. If it takes the missing part as a yes, the call runs |
+| `heavy` | Its heavy commands, the instance's own list | A heavy command runs on the node with no lease |
+| `role: :node`, `commit`, `accounts`, `lent` | Unit 3's and 4's keys | The start is refused, or the account is not lent |
+
+What a node denies today, whatever the app says:
+
+| The call | Until |
+|---|---|
+| One that `reads_instance/2` answers true for | Unit 8 |
+| One that matches `heavy`, also when the rule asks, or corrects a call to a heavy one | Unit 10 |
+| One whose rule raises, answers out of shape, or takes more than 5 s | Stays |
+| One of a session with no agent's row on the node | Stays |
+| A background command whose stdin is open | Stays, as on the workstation |
+
+A node also has no drain of a move (unit 15) and adds no mail context. So the app's side is one task: go
+through each rule of `pre_tool_use/3`, and name in `reads_instance/2` those that read the instance.
+
 ## What the models lacked
 
 | Spec | It lacked | Now |
@@ -203,3 +253,19 @@ What happened: the process that asks the app's `pre_tool_use` crashes with its o
 report can hold the call's input. Why: only a node's ask catches the crash. What I did: nothing on the
 workstation, since its hooks keep their behavior. What the design should change: decide whether the
 report there also names the exception alone. It costs the stack that an app's author reads.
+
+### new-4. What a hook's allow does before the classifier is not measured
+
+What happened: the grant is stored as an `allow`, since a headless session takes a hook's `ask` as a
+deny (F-660). Why: a node's agents are headless, and nobody there can answer. Whether the classifier
+still refuses a call that the hook allowed is not measured. What I did: the reader takes such a refusal
+as a call that never ran, so the grant is free again. What the design should change: unit 9 measures it
+before a person's allow reaches a node. If the classifier refuses it each time, the allow has no effect.
+
+### new-5. The instance must know `allow_unknown` before any node gives a grant
+
+What happened: a node writes the new fact, and nothing on the instance applies it. Why: the instance's
+end of the link is wired by a later unit, and a fact it cannot apply holds back all later facts of that
+host. What I did: nothing gives a grant on a node outside the tests, so no node writes the fact. What the
+design should change: the unit that wires the instance's end applies it and shows it to the person. It
+lands before unit 9's order.

@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Accounts.LiveKeys, Prompts}
-  alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Stream, Tmux}
+  alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
 
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
   defmodule Rules do
@@ -186,6 +186,41 @@ defmodule CodingAgentFramework.NodeTest do
     # A turn's end still goes on as on the workstation.
     stop = JSON.encode!(%{hook_event_name: "Stop", session_id: sid})
     assert {:ok, :stored} = Intake.post(parts.intake, "work", stop)
+  end
+
+  test "a one-time allow on a node is settled by the call's line, and told when none comes",
+       ctx do
+    %{c: c, sid: sid, parts: parts, dir: cwd} = agent = delegate(ctx.dir, "mac")
+    {:ok, accounts} = Accounts.new(c.home, c.accounts)
+    {:ok, config} = Accounts.config_dir(accounts, "work")
+    {:ok, file} = Transcripts.path(config, cwd, sid)
+    File.mkdir_p!(Path.dirname(file))
+    {:ok, db} = Intake.Table.open(Path.join(c.home, "node.db"))
+    call = %{account: "work", session: sid, subagent: nil, tool: "Bash"}
+    until = System.os_time(:millisecond) + 3_600_000
+    {:ok, id} = Intake.give_once(parts.intake, Map.put(call, :input, %{"command" => "ls"}), until)
+
+    # Claude Code's own rule refused the first call after the hook let it go.
+    assert {"allow", "The operator allowed" <> _} = ask(c, sid, "ls")
+    assert [%{id: ^id, call: first}] = Intake.Once.held(db)
+    block = %{type: "tool_result", tool_use_id: first, is_error: true, content: "no"}
+    line = %{type: "user", toolDenialKind: "permission-rule", message: %{content: [block]}}
+    File.write!(file, JSON.encode!(line) <> "\n")
+    assert {:ok, []} = await(fn -> if Intake.Once.held(db) == [], do: {:ok, []} end)
+    told = "SELECT agent, body FROM node_facts WHERE kind = 'allow_unknown'"
+    assert Store.query(db, told, []) == []
+
+    # The next call takes it, and its process ends with no line.
+    idle(agent, parts)
+    assert {"allow", _} = ask(c, sid, "ls")
+    assert [%{id: ^id, call: second}] = Intake.Once.held(db)
+    assert {:ok, _} = Sessions.stop(parts.sessions, "d1", press: 60_000)
+
+    assert {:ok, [["d1", body]]} =
+             await(fn -> with [_] = rows <- Store.query(db, told, []), do: {:ok, rows} end)
+
+    assert %{"grant" => ^id, "call" => ^second, "tool" => "Bash"} = JSON.decode!(body)
+    refute body =~ "command"
   end
 
   test "a call held while its node stops runs only by the next node's word", ctx do

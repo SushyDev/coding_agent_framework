@@ -1749,6 +1749,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       :refusals,
       :login_events,
       :backgrounds,
+      :once_ends,
       :delegates
     ],
     # An idle turn's waiter is the moment `/mcp reconnect all` can be typed (F-720b).
@@ -1764,6 +1765,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       :reconnects,
       :login_events,
       :backgrounds,
+      :once_ends,
       :delegates
     ],
     # A symptom the healer asks about is a remedy prompt (F-182); its answer is the healers'

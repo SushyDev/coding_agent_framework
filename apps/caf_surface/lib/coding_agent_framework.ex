@@ -1754,6 +1754,7 @@ defmodule CodingAgentFramework do
       waits: %{topics: Waits.Kinds.topics(), cue: &Waits.cue/2},
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
+      once_ends: Refusals.OnceEnds.reads(),
       ends: Ends.reads(),
       records: Records.reads(),
       handover: Handover.reads(),
@@ -2282,7 +2283,18 @@ defmodule CodingAgentFramework do
          }
        end},
       # On a node only a failed turn marks a login: no screen is read there.
-      {:login_events, &login_events(c, db, &1)}
+      {:login_events, &login_events(c, db, &1)},
+      # How each call ended that took a person's one-time allow.
+      {:once_ends,
+       fn pid ->
+         {Refusals.OnceEnds,
+          db: db,
+          agents: w.agents,
+          config_dir: &Accounts.config_dir(w.accounts, &1),
+          transcripts: pid.(:transcripts),
+          write: &Link.Node.write(pid.(:link), &1),
+          settled: fn -> Intake.once_settled(pid.(:intake)) end}
+       end}
     ]
   end
 
