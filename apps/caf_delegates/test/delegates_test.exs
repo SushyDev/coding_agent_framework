@@ -3719,8 +3719,10 @@ defmodule CodingAgentFramework.DelegatesTest do
     projects = Map.update!(ctx.dopts[:projects], "app", &%{&1 | cap: 10})
     running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    # A budget past every hold, so only the test lets a held row go.
-    delegates = restart(ctx, transcripts: standin, projects: projects, row_budget: 120_000)
+    # Budgets past every hold, so only the test lets a held row go: a row's own, and the one that
+    # the finished rows of a settle share (F-839).
+    budgets = [row_budget: 120_000, finished_budget: 120_000]
+    delegates = restart(ctx, [transcripts: standin, projects: projects] ++ budgets)
     assert_receive {:holding, ^standin}, @hold
 
     task =
@@ -3753,7 +3755,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     %{name: name} = Table.get(ctx.dtable, one)
     running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: 120_000]
+    budgets = [row_budget: 120_000, finished_budget: 120_000]
+    more = [transcripts: standin, scheduler: ctx.scheduler] ++ budgets
     delegates = restart(ctx, more)
     assert_receive {:holding, ^standin}, @hold
 
