@@ -1190,7 +1190,9 @@ a `local_bash` task is not finished after the turn, and `idle` once none is, and
 `statusUpdatedAt` at each write. No hook fires when a command ends between turns. So a file
 whose status was written after the newest `Stop` row says the count now (`session_file`):
 `idle` is 0, `shell` at least 1. Otherwise the newest `Stop` says it (`stop`). With no `Stop`
-row and no such file, it is `{:unknown, :no_stop}`. A `busy` file says nothing of commands
+row and no such file, it is `{:unknown, :no_stop}`. A `Stop` body is decoded once, when its row
+enters the `Tracker`'s view: the view keeps the ids of its shells and not the rest of the body,
+which `Intake`'s table still has (F-935). A `busy` file says nothing of commands
 from before its turn, and an older file never empties a newer `Stop`
 (`Break_Background_StaleFile`). An agent with no process has none (`process`). `groups` is a
 host's read of the process's groups (`StuckBackgrounds.Groups`), asked with `agents/2`'s

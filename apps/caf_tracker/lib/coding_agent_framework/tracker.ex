@@ -114,6 +114,10 @@ defmodule CodingAgentFramework.Tracker do
   topics}}`: never a view without its rows (F-866). `agents/2` and `tool_calls/3` answer the same
   for the kinds of `Tree.kinds/0`.
 
+  A `Stop` row of `:events` has its `data` cut to `{"background_tasks": [{"id", "type"}]}`, its
+  shell tasks alone, and their ids under `shells` (F-935). `Intake`'s table keeps the whole
+  input: read it there by the row's id (`Intake.Table.rows_by_id/2`).
+
       Tracker.view(tracker, parts: [:agents])
       #=> {:ok, %{{"laptop", "agents"} => %{agents: [...], sources: %{...}, age: 120}, ...}}
 
