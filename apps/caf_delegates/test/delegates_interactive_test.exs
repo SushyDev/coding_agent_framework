@@ -1596,7 +1596,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     File.chmod!(tail, 0o755)
     opts = [accounts: ["work"], db: Path.join(ctx.dir, "caf.db"), interval: 3_600_000]
-    opts = [programs: programs(host(), %{tail: tail})] ++ opts
+
+    # The reader ends each program at this bound, 10 s by default. A test holds a `tail` for a time
+    # that grows with the host's load, so the bound grows too.
+    opts = [programs: programs(host(), %{tail: tail}), timeout: scaled(10_000)] ++ opts
     start_supervised!(Supervisor.child_spec({Transcripts, opts}, id: :slow_reader))
   end
 
