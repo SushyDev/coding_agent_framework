@@ -110,4 +110,107 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, plain)
     assert %{status: "queued"} = Table.get(ctx.mtable, said)
   end
+
+  # F-938, `Owed.tla`: the word a delegate owes its parent after the first reply to a message.
+  describe "a word" do
+    setup ctx do
+      # The brief went in long ago.
+      [brief] = Table.open_rows(ctx.mtable)
+      :ok = Table.update(ctx.mtable, brief.id, status: "delivered")
+    end
+
+    test "is owed for the parent's newest answered message, and is told once", ctx do
+      m = ctx.mailbox
+      {old, _} = asked(ctx, "Green?", "It runs.")
+      {id, uuid} = asked(ctx, "And the model?", "It runs too.")
+      assert %{id: ^id, uuid: ^uuid, from: "main", answer: "reply"} = owed(ctx)
+
+      word = &Mailbox.word(m, "d1", uuid, {:reply, "Both green."}, key: "word:1", rest: &1)
+      # `Break_Owed_OverMail`: a message still to go in brings another turn.
+      {:ok, {:queued, next}} = Mailbox.message(m, "main", "d1", "Now rebase.")
+      assert {:refused, {:open, [^next]}} = word.(true)
+      :ok = Table.update(ctx.mtable, next, status: "dropped")
+
+      assert {:ok, {:queued, told}} = word.(true)
+
+      assert %{kind: "notice", from_agent: "framework", to_agent: "main", wake: 1} =
+               row = Table.get(ctx.mtable, told)
+
+      assert row.text ==
+               "Delegate d1 has ended the work your message #{id} asked for:\n\nBoth green."
+
+      # `Break_Owed_KeepOlder`, `Break_Owed_ClearLater`: nothing is left, of the older one either.
+      assert owed(ctx) == nil
+      assert %{word_due: 0} = Table.get(ctx.mtable, old)
+      assert {:refused, :not_due} = word.(true)
+    end
+
+    test "is owed for no quiet message, for none of the operator's, and before no answer", ctx do
+      m = ctx.mailbox
+      {:ok, {:queued, quiet}} = Mailbox.message(m, "main", "d1", "By the way.", wake: false)
+      {:ok, {:queued, up}} = Mailbox.message(m, "d1", "main", "Started.")
+      for id <- [quiet, up], do: assert(%{word_due: 0} = Table.get(ctx.mtable, id))
+
+      {:ok, {:queued, id}} = Mailbox.message(m, "main", "d1", "Green?")
+      assert owed(ctx) == nil
+      :ok = Table.update(ctx.mtable, id, status: "delivered")
+      assert %{answer: nil, uuid: uuid} = owed(ctx)
+      assert {:refused, :not_answered} = Mailbox.word(m, "d1", uuid, :none)
+    end
+
+    test "closed with nothing to tell stores no row", ctx do
+      {_id, uuid} = asked(ctx, "Green?", "Green.")
+      assert {:ok, :closed} = Mailbox.word(ctx.mailbox, "d1", uuid, :none, rest: true)
+      assert {owed(ctx), notices(ctx)} == {nil, []}
+    end
+
+    # `Break_Owed_SendBoth` and `Break_Owed_WakeTwice`.
+    test "does not wake a parent that the last turn's own message woke", ctx do
+      m = ctx.mailbox
+      {:ok, {:queued, _}} = Mailbox.message(m, "d1", "main", "Before the last turn.")
+      since = Enum.max(for id <- 1..9, r = Table.get(ctx.mtable, id), do: r.created_at)
+      last = fn text -> [key: "word:#{text}", since: since] end
+
+      {_id, uuid} = asked(ctx, "Green?", "It runs.")
+      # Nothing sent in that turn: the older message does not count.
+      {:ok, {:queued, id}} = Mailbox.word(m, "d1", uuid, {:reply, "All green."}, last.("a"))
+      assert %{status: "queued", wake: 1} = Table.get(ctx.mtable, id)
+
+      said = later(ctx, since, "All is green now.")
+      {_id, uuid} = asked(ctx, "And now?", "It runs again.")
+      {:ok, {:queued, id}} = Mailbox.word(m, "d1", uuid, {:reply, "All green."}, last.("b"))
+      assert %{status: "queued", wake: 0} = Table.get(ctx.mtable, id)
+
+      {_id, uuid} = asked(ctx, "And now?", "It still runs.")
+
+      {:ok, {:queued, id}} =
+        Mailbox.word(m, "d1", uuid, {:reply, "All is green now."}, last.("c"))
+
+      assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
+    end
+  end
+
+  defp owed(ctx) do
+    {:ok, %{words: words}} = Mailbox.due(ctx.mailbox, ["d1"], [])
+    words["d1"]
+  end
+
+  defp notices(ctx),
+    do: for(id <- 1..20, r = Table.get(ctx.mtable, id), r.kind == "notice", do: r)
+
+  # A message of the parent's that a turn took and answered.
+  defp asked(ctx, text, reply) do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", text)
+    :ok = Table.update(ctx.mtable, id, status: "delivered")
+    uuid = Table.get(ctx.mtable, id).uuid
+    {:ok, {:queued, _}} = Mailbox.answered(ctx.mailbox, "d1", uuid, {:reply, reply})
+    {id, uuid}
+  end
+
+  # The delegate's own message, stored after `since` whatever the clock's tick.
+  defp later(ctx, since, text) do
+    {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "d1", "main", text)
+    :ok = Table.update(ctx.mtable, id, created_at: since + 1)
+    id
+  end
 end

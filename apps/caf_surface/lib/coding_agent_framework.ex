@@ -545,7 +545,9 @@ defmodule CodingAgentFramework do
   # The parts that `Runs.Open` reads, for the notices of a command and of a stalled delegate.
   defp open_runs(c, pid) do
     commands = &commands(c.instance, &1, &2)
-    %{scheduler: pid.(:scheduler), follow: pid.(:runs_follow), commands: commands}
+    waits = &Waits.due(named(c.instance, :waits), &1, timeout: &2)
+    parts = %{scheduler: pid.(:scheduler), follow: pid.(:runs_follow), commands: commands}
+    Map.put(parts, :waits, waits)
   end
 
   # Both start after the `Mover`, so each call reads its name.
@@ -3048,6 +3050,7 @@ defmodule CodingAgentFramework do
            start_id: w.start_id,
            scheduler: pid.(:scheduler),
            runs: &Runs.Open.agent(open_runs(c, pid), &1, timeout: &2),
+           run_ends: &Runs.Open.ends(open_runs(c, pid), &1, timeout: &2),
            lease: c.lease,
            usable: usable(c, w, pid),
            logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),

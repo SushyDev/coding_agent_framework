@@ -78,6 +78,27 @@ defmodule CodingAgentFramework.RunsOpenTest do
     {:ok, _row} = Follow.ask(ctx.parts.follow, Map.merge(run, %{caller: caller, owner: owner}))
   end
 
+  # F-938, `Break_Owed_OverUntold`: an ended run is in no list of open runs, and its notice is
+  # stored a moment later. Until then it is named here, and so is a wait held for the agent.
+  test "an agent's run whose end is not told yet is named, and its held waits", ctx do
+    jobs = start_supervised!(Running, id: :untold_jobs)
+    opts = [dir: Path.join(test_dir(), "untold"), jobs: jobs, interval: 3_600_000]
+    opts = opts ++ [tell: fn _ -> {:unknown, :stand_in} end]
+    follow = start_supervised!({Follow, opts}, id: :untold)
+    held = fn "fix-1", ms when ms > 0 -> {:ok, [7]} end
+    parts = Map.merge(ctx.parts, %{follow: follow, waits: held})
+    away(%{parts: parts}, "run-1", "run-app", "51 x", "fix-1")
+    assert Open.ends(parts, "fix-1") == {:ok, ["wait:7"]}
+
+    Follow.ended(follow, "run-1", "ended", "ended exit 0")
+    assert Open.agent(parts, "fix-1") == {:ok, %{open: [], ended: nil}}
+    assert Open.ends(parts, "fix-1") == {:ok, ["run-1", "wait:7"]}
+    assert Open.ends(Map.delete(parts, :waits), "fix-2") == {:ok, []}
+
+    assert {:unknown, :slow} =
+             Open.ends(%{parts | waits: fn _, _ -> {:unknown, :slow} end}, "fix-1")
+  end
+
   # Holds `part` still while `read` runs, so its read has no answer.
   defp silent(part, read) do
     :ok = :sys.suspend(part)

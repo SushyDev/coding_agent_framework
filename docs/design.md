@@ -6779,7 +6779,46 @@ a turn ran, in the `queued_command` attachment that joined that turn. A compacti
 leaves it one turn, its summary's line a part of it (F-914). `Mailbox.answered/5`
 stores the turn's last reply as the reply, or with the process gone in that turn and no reply,
 the notice, under the message's uuid, so one goes in per message as for a headless delegate. A
-turn a later one closed with no reply answers nothing.
+turn a later one closed with no reply answers nothing. A turn that ended with background work
+still open, for which the session file reads `shell`, answers its messages at once, as a headless
+delegate's `result` does (F-938, `Owed.tla`'s AnswerNow).
+
+**A parent hears once that the work it asked for has ended** (F-938, `model/tla/Owed.tla`). The first
+reply to a parent's message may not be the end of the work: a background command was open, or a
+later turn ran, whoever began it. So the parent is owed one more word, told when the delegate is at
+rest. At rest means that:
+
+- its last turn has ended, with no background work open;
+- no run of its is open, and no ended run or held wait is still to be told to it
+  (`Runs.Open.agent/3` and `Runs.Open.ends/3`);
+- no row to it that wakes is open in `Mailbox`.
+
+| At rest, or not | What the parent gets |
+|---|---|
+| the reply came in the last turn | nothing more: the debt is closed |
+| the delegate went on after the reply | a waking notice, `Delegate <name> has ended the work your message <id> asked for:`, then its last reply |
+| its own message woke the parent in the last turn, with the same text | nothing more: the row is `carried` |
+| its own message woke the parent in the last turn, in other words | the same notice, with `wake: false` |
+| its process is gone and it had gone on, or work was open | a waking notice that says so, with its last reply |
+| background work stays open past `open_bound:` | the same, with the bound |
+| the parent ended it | nothing: the debt is closed, also when the stop answered `unknown` and the process then ended |
+| the operator ended it by force | the notice that its process is gone, as the end is not the parent's |
+| its last reply cannot be read, for a notice that would hold it | nothing for 60 s of reads, then the notice, which says so |
+
+`Mailbox` keeps the debt in a column of its own, `word_due`, on the parent's message. It is set as
+the message is stored, when the message wakes and its sender is the one that sent the brief. The
+operator's messages, and those to a delegate on another host, set none. `Mailbox.due/4` answers the
+newest such message that went in, with the kind of its answer: the word is owed once it is answered,
+and a newer message replaces an older one. `Mailbox.word/5` stores the word and ends the debt in one
+write, so a restart neither loses the word nor tells it twice. The word for a turn of the
+delegate's own has that turn's key, so the turn is told once, by the word or quietly.
+
+`Delegates` reads the last turn from the place in the transcript for an interactive delegate, and
+from `Stream`'s fold for a headless one. When that turn began decides which messages of the
+delegate's were sent in it: the transcript has the time of the turn's first line, and the fold keeps
+the time of the read that saw the turn's `init` (`began`). With no such time the parent is woken. The
+runs are asked at most once in 60 s for one ended turn, so a word that waited for a run may come up to
+60 s after it.
 
 That turn of its own (a background command of the delegate's own woke it, and it answers no
 message) is told to its parent once its report is taken (F-155, `Delegate.tla`'s TurnToldOnce,
@@ -6790,7 +6829,8 @@ headless delegate's `Stream` fold keeps each such result in `own`, and an intera
 the turn its transcript shows begun by a `<task-notification>` with no delivery mark in it,
 keyed by its reply line's uuid. A turn a message was queued into is that message's, never its
 own (`Reply.tla`'s NotToldAsOwn). The notice is quiet (`wake: false`, F-488): it never wakes
-the parent and goes in with the parent's next waking row. A later turn a delivery from the parent
+the parent and goes in with the parent's next waking row. While a word is owed, the last turn waits
+for it. A later turn a delivery from the parent
 began answers that row as its reply, which wakes the parent, as any reply does. A person's turn in an interactive delegate is not told. A
 turn with no reply text tells nothing. An interactive delegate's turns, its own and those that
 answer messages, are read again only once its transcript's reader (`Transcripts.offset/4`) has

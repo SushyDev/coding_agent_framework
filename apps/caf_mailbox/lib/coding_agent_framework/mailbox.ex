@@ -885,17 +885,55 @@ defmodule CodingAgentFramework.Mailbox do
   `open_to/3` of each of `names` and `answer_to/3` of each of `keys`, in one call (F-927):
   `{:ok, %{open: ids by name, answers: rows by key}}`. A name with no open row has `[]`. A key
   with no answer yet is left out. `Delegates`' settle asks this once for all its rows, and asks
-  `open_to/3` again of a row it is about to act on.
+  `open_to/3` again of a row it is about to act on. `words` has, by name, the message for which a
+  delegate may still owe its parent a word (`word/5`), as `Table.words/2` gives it.
 
       Mailbox.due(mailbox, ["app-fix", "app-idle"], [brief_uuid])
-      #=> {:ok, %{open: %{"app-fix" => [42], "app-idle" => []},
+      #=> {:ok, %{open: %{"app-fix" => [42], "app-idle" => []}, words: %{},
       #=>   answers: %{brief_uuid => %{id: 40, status: "delivered", …}}}}
   """
   @spec due(GenServer.server(), [String.t()], [String.t()], keyword) ::
-          {:ok, %{open: %{String.t() => [integer]}, answers: %{String.t() => map}}}
+          {:ok,
+           %{
+             open: %{String.t() => [integer]},
+             answers: %{String.t() => map},
+             words: %{String.t() => map}
+           }}
           | {:refused, term}
           | {:unknown, term}
   def due(mailbox, names, keys, opts \\ []), do: call(mailbox, {:due, names, keys}, opts)
+
+  @doc """
+  Settles the word delegate `name` owes its parent for the message stored under `uuid` (F-938,
+  `model/tla/Owed.tla`). A waking message from the parent asks for work, and its first reply may not
+  be the end of it. So the row notes `word_due`, and once the delegate is at rest `Delegates` calls
+  this, once, with `what`:
+
+    * `{:reply, text}`: the delegate went on after that reply, and `text` is its last one, or nil
+      for a last turn without one. The parent is woken with it. When a message of the delegate's own
+      woke the parent in that last turn, it is not woken again: the row is `carried` by a message
+      with the same text, and one in other words makes it a quiet row.
+    * `{:notice, text}`: the framework's word in its place, as for a process that is gone.
+    * `:none`: nothing came after the reply, or its parent ended it, so nothing is told.
+
+  The row and the end of the debt are one write, and the end covers each older message. Options:
+  `key:`, the notice's key; `rest: true` to refuse while a row to the delegate is open; and
+  `since:`, when its last turn began, in wall-clock ms; nil, when it is not known, wakes the parent.
+
+  Answers `{:ok, {:queued, id}}`, `{:ok, :closed}`, `{:ok, :stored_before}` for a `key` taken, or
+  `{:refused, reason}`: `:not_due`, `:not_answered`, or `{:open, ids}`.
+
+      Mailbox.word(mailbox, "app-fix", uuid, {:reply, "Landed."}, key: "word:" <> uuid, rest: true)
+      #=> {:ok, {:queued, 51}}
+  """
+  @spec word(GenServer.server(), String.t(), String.t(), term, keyword) ::
+          {:ok, {:queued, integer} | :closed | :stored_before}
+          | {:refused, term}
+          | {:unknown, term}
+  def word(mailbox, name, uuid, what, opts \\ []) do
+    {bound, opts} = Keyword.split(opts, [:timeout])
+    call(mailbox, {:word, name, uuid, what, Map.new(opts)}, bound)
+  end
 
   @doc """
   What was stored since row `above` (F-654): `{:ok, %{last: id, to: names}}`, `last` the newest
@@ -1302,6 +1340,7 @@ defmodule CodingAgentFramework.Mailbox do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
       row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(goes), wake: wake})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
+      row = Map.put(row, :word_due, word_due?(s, from, to, wake))
       answer = &if(waits?, do: {:ok, {:queued, &1, :next_turn}}, else: {:ok, {:queued, &1}})
 
       case put(s, row) do
@@ -1898,7 +1937,33 @@ defmodule CodingAgentFramework.Mailbox do
     held = for m <- Table.open_rows(s.db), holds?(m), do: m
     ids = Enum.group_by(held, & &1.to_agent, & &1.id)
     answers = for key <- keys, {:ok, row} <- [answer_shown(s, key)], into: %{}, do: {key, row}
-    {:reply, {:ok, %{open: Map.new(names, &{&1, Map.get(ids, &1, [])}), answers: answers}}, s}
+    open = Map.new(names, &{&1, Map.get(ids, &1, [])})
+    {:reply, {:ok, %{open: open, answers: answers, words: Table.words(s.db, names)}}, s}
+  end
+
+  # `Owed.tla`'s Close, Word, Gone and Overdue.
+  defp handle_request({:word, name, uuid, what, opts}, _from, s) do
+    open = for %{to_agent: ^name} = m <- Table.open_rows(s.db), holds?(m), do: m.id
+
+    case Table.words(s.db, [name]) do
+      %{^name => %{uuid: ^uuid, answer: nil}} ->
+        {:reply, {:refused, :not_answered}, s}
+
+      %{^name => %{uuid: ^uuid}} when open != [] and is_map_key(opts, :rest) ->
+        {:reply, {:refused, {:open, open}}, s}
+
+      %{^name => %{uuid: ^uuid} = m} ->
+        id =
+          Store.transaction(s.db, fn ->
+            :ok = Table.word_paid(s.db, name, m.id)
+            if what != :none, do: put(s, word_row(s, name, m, what, opts))
+          end)
+
+        if what == :none, do: {:reply, {:ok, :closed}, s}, else: stored(s, id)
+
+      _none ->
+        {:reply, {:refused, :not_due}, s}
+    end
   end
 
   defp handle_request({:held, at}, _from, s), do: {:reply, {:ok, held_now(s, at)}, s}
@@ -2083,6 +2148,42 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp walk_put(s, row, _since), do: put(s, row)
+
+  defp word_row(s, name, m, what, opts) do
+    row = %{from: @framework, to: m.from, uuid: Stream.uuid(), kind: "notice"}
+    row = Map.put(row, :reply_to, "key:" <> opts.key)
+
+    case what do
+      {:notice, text} ->
+        Map.put(row, :text, text)
+
+      {:reply, reply} ->
+        lead = "Delegate #{name} has ended the work your message #{m.id} asked for"
+        text = if reply, do: ":\n\n" <> reply, else: ", with no reply in its last turn."
+        row |> Map.put(:text, lead <> text) |> Map.merge(said(s, name, m, reply, opts[:since]))
+    end
+  end
+
+  # `Owed.tla`'s OneCopy and OneWake: what the delegate told its parent itself in its last turn.
+  defp said(_s, _name, _m, _reply, nil), do: %{}
+
+  defp said(s, name, m, reply, since) do
+    said = Table.woke(s.db, name, m.from, since)
+    same = reply && Enum.find(said, &(String.trim(&1.text) == String.trim(reply)))
+
+    cond do
+      same -> %{status: "carried", replaced_by: same.id}
+      said != [] -> %{wake: false}
+      true -> %{}
+    end
+  end
+
+  # A waking message from a delegate's parent asks for work (`word/5`). One to a delegate on another
+  # host is not settled here.
+  defp word_due?(s, from, to, wake) do
+    wake and from != Grants.operator(s.grants) and home(s, to) == :here and
+      match?(%{from_agent: ^from}, Table.brief(s.db, to))
+  end
 
   # The row that holds answer `m`'s word: `m`, or for one carried or superseded the row its
   # `replaced_by` names, followed at most `hops` times.
