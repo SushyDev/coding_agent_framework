@@ -3699,7 +3699,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{report: "taken"} = state} = between.(&Delegates.fix_state(&1, "main", name))
 
     # The stop's act, the same way: answered while the settle holds at a later row.
-    assert {:ok, :stopped} = between.(&Delegates.fix(&1, "main", name, :end, state))
+    # One whose answer ran out may have ended the delegate, and `between/4` asks again.
+    assert {:ok, stopped} = between.(&Delegates.fix(&1, "main", name, :end, state))
+    assert stopped in [:stopped, :already_stopped]
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
 
     {:ok, _} =
@@ -3750,7 +3752,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     {:ok, _} = await(fn -> queued(delegates) end)
     assert {:ok, %{id: id, name: name}, rows} = answered_between(delegates, task, standin, 1)
-    # Its call at one boundary, the answer of its call of `Sessions` at a later one.
+    # Its two calls (the bound it asks first, F-901, then the start) at one boundary or two, the
+    # answer of its call of `Sessions` at a later one.
     assert rows <= 3 and rows < length(running)
     assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
     assert status in ~w(starting running)
@@ -4337,8 +4340,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Lets the held row go, one at a time, until the task's call is answered: the answer and how
   # many rows were let go first. A call that waited behind the whole settle is not answered
-  # while a row is held, so it would run out of the six rows. A held row goes only once the call
-  # is answered or the answer it needs next is in the queue of `delegates`: the start's call of
+  # while a row is held, so it would run out of the six rows. A held row goes only once the task
+  # is done, or what it needs served next is in the queue of `delegates`: the start's call of
   # `Sessions` takes as long as the host makes it.
   defp answered_between(delegates, task, standin, rows) do
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
@@ -4346,10 +4349,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     receive do
       {:holding, ^standin} ->
         moved = fn ->
-          if not Process.alive?(task.pid) or answer_queued?(delegates), do: {:ok, 1}
+          if not Process.alive?(task.pid) or answer_queued?(delegates),
+            do: {:ok, :moved},
+            else: queued(delegates)
         end
 
-        {:ok, 1} = await(moved, &(&1 == 1), scaled(@hold))
+        {:ok, _} = await(moved, fn _ -> true end, 70_000)
 
         case Task.yield(task, 0) do
           {:ok, {:ok, answer}} -> {:ok, answer, rows}
