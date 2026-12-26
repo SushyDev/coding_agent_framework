@@ -32,39 +32,70 @@
 (* stands as it was kept, so it moves no row, and the timer brings another *)
 (* look: the cue that told of the move is already taken.                   *)
 (*                                                                         *)
-(* A step reads the reply first (`StepRead`) and the session file after    *)
-(* (`StepFile`), and `Mailbox` last. The look has read the file too, but   *)
-(* before the reply: an end it saw may be of the turn before, and would    *)
-(* close a reply of a turn that still runs. So the sign only picks the row,*)
-(* and the step reads the file again (NoOlderEnd).                         *)
+(* A settle asks each part once for all the rows it walks (F-927). It      *)
+(* asked them row by row, so its length was the rows times the wait        *)
+(* in each part's queue. The pass reads every picked row's reply           *)
+(* (`PassReplies`), then the session files (`PassFiles`), then `Mailbox`   *)
+(* (`PassMail`). The order is a rule. The look has read the files too,     *)
+(* but before the reply: an end it saw may be of the turn before, and      *)
+(* would close a reply of a turn that still runs. So the sign only picks   *)
+(* the row, and the pass reads the files again (NoOlderEnd). A part        *)
+(* that does not answer the pass (`PassCut`) leaves every picked row owed. *)
 (*                                                                         *)
-(* Models CodingAgentFramework.Delegates: merged/1 (Take), settle/1's     *)
-(* reads (Look, LookCut), walk_row/2 and the idle pass (StepRead,         *)
-(* StepFile, StepEnd, StepCut), `Skip.steps` (Halt), `Skip.tick` (Skipped) and init/1        *)
-(* (Restart); and any writer of Sessions, Transcripts, Stream, Intake,    *)
-(* Registry or Mailbox (Write).                                            *)
+(* A pass is older than the step that uses it. A step may decide by it     *)
+(* that nothing is to be done: a later write has its own cue. An act       *)
+(* reads again what it stands on (`StepAct`):                              *)
+(*   "report" a reply whose turn the session file reads ended. The         *)
+(*            turn may have gone on between the pass's two reads. The      *)
+(*            transcript is read once more, and one that moved means       *)
+(*            no act (NoInterim).                                          *)
+(*   "gone"   a report, a failure or a resume of a process that ended. The *)
+(*            agent's row is read at the step, after the pass, so the      *)
+(*            process may have written its last words between them. The    *)
+(*            same read, after the agent's row, finds them (NoLostWords).  *)
+(*   "end"    the delegate's own end. Its file and `Mailbox` are read      *)
+(*            again, so a turn begun or a row stored since the pass        *)
+(*            holds the end (EndFresh).                                    *)
+(*   "owed"   a report still to be handed over. It stands on the row       *)
+(*            alone, which each step reads itself, never as the look read  *)
+(*            it: an answer served between two rows may have moved it      *)
+(*            (RowAtStep).                                                 *)
+(* Two more acts have their rule elsewhere: a stall or idle notice in      *)
+(* `Watchdog.tla` (Break "FirstRead"), and a seat, read again after        *)
+(* its gate closed, in `Delegate.tla` (Break "NoClosing").                 *)
 (*                                                                         *)
-(* Left abstract: what a step decides; which part answered late; rows     *)
-(* with a call of `Sessions` under way, which every settle still walks;   *)
-(* the timer's length; the merge of cues (`CueMerge.tla`).                 *)
+(* Models CodingAgentFramework.Delegates: merged/1 (Take), settle/1's      *)
+(* reads of the signs (Look, LookCut) and of the rows it walks             *)
+(* (PassReplies, PassFiles, PassMail, PassCut), walk_row/2 and the         *)
+(* idle pass (StepRead, StepAct, StepEnd, StepCut), `Skip.steps` (Halt),   *)
+(* `Skip.tick` (Skipped) and init/1 (Restart); and any writer of Sessions, *)
+(* Transcripts, Stream, Intake, Registry or Mailbox (Write).               *)
 (*                                                                         *)
-(* Breaks of Covered: "NoRow", "NoPlace", "NoHook", "NoFile", "NoMail"    *)
-(* (that sign left out), "NoTopic" (the session file's topic is not read, *)
-(* as before F-877), "SignAfter" (the sign is read after the step),       *)
-(* "CutForgets" (a cut step counts as whole), "LookAll" (every row's sign *)
-(* is kept at the look, so one behind a halt is lost), "SkipForgets" (a   *)
-(* skipped settle drops the mail cue it took) and "RestartTrusts" (a      *)
-(* restart takes the facts as it finds them) and "UnreadSame" (a sign not *)
-(* answered arms no timer). Break of NoOlderEnd: "FileFromLook" (the step *)
-(* takes the file as the look read it). Break of Drains:                  *)
-(* "NoTime" (a time that is due does not make its row move).              *)
+(* Left abstract: which act a step decides on; which part answered late;   *)
+(* rows with a call of `Sessions` under way, which every settle still      *)
+(* walks; the timer's length; the merge of cues (`CueMerge.tla`).          *)
+(*                                                                         *)
+(* Breaks of Covered: "NoRow", "NoPlace", "NoHook", "NoFile", "NoMail"     *)
+(* (that sign left out), "NoTopic" (the session file's topic is not        *)
+(* read, as before F-877), "SignAfter" (the sign is read after the         *)
+(* step), "CutForgets" (a cut step counts as whole), "PassForgets"         *)
+(* (so do the rows of a pass not answered), "LookAll" (every row's sign    *)
+(* is kept at the look, so one behind a halt is lost), "SkipForgets"       *)
+(* (a skipped settle drops the mail cue it took), "RestartTrusts"          *)
+(* (a restart takes the facts as it finds them) and "UnreadSame"           *)
+(* (a sign not answered arms no timer). Of NoOlderEnd: "FileFromLook"      *)
+(* (the pass takes the files as the look read them). Of NoInterim:         *)
+(* "TrustReply", and of NoLostWords: "TrustGone" (the act does not read    *)
+(* the transcript again). Of EndFresh: "EndFromPass". Of RowAtStep:        *)
+(* "RowFromLook". Of Drains: "NoTime" (a time that is due does not make    *)
+(* its row move).                                                          *)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS
     Rows,
     MaxWrites,   \* the writes in all
-    MaxFails,    \* the cuts, halts and skipped settles in all
+    MaxFails,    \* the cuts, halts, unanswered reads and skipped settles in all
     MaxTimes,    \* the times that pass in all
     MaxRestarts,
     Break        \* "none", or the bug checked
@@ -90,23 +121,34 @@ VARIABLES
     due,      \* each row's time: "none", "kept", or "passed"
     queue,    \* the topics with a cue queued
     timer,    \* a bounded timer is armed: it brings one settle
-    phase,    \* "idle", "taken", "walk", "step" (the reply is read) or "file" (all is)
+    phase,    \* "idle", "taken", "replies", "files" or "mailbox" (what the pass reads
+              \* next), "walk", "step" (the agent's row is read) or "acted"
     mail,     \* the settle took a cue of "mail"
     sign,     \* the signs the settle read before its first step
     pick,     \* the rows it has still to walk
+    pass,     \* what the pass read of each picked row
     cur,      \* the row whose step runs
     got,      \* the facts that step read
-    base,     \* ghost: the session file's version when that step read the reply
+    act,      \* what that step did: "none" or one of Acts
+    base,     \* ghost: each row's session file's version when the pass read its reply
+    then,     \* ghost: each row's transcript's version when the pass read its file
+    at,       \* ghost: the facts as they were when that step read the agent's row
     writes, fails, times, restarts
 
-vars == <<ver, acted, looked, owed, due, queue, timer, phase, mail, sign, pick, cur, got, base,
-          writes, fails, times, restarts>>
-walk == <<phase, mail, sign, pick, cur, got, base>>
+read == <<pass, base, then>>
+step == <<cur, got, act, at>>
+walk == <<phase, mail, sign, pick, read, step>>
+vars == <<ver, acted, looked, owed, due, queue, timer, walk, writes, fails, times, restarts>>
 counts == <<writes, fails, times, restarts>>
 
 Zero == [f \in Facts |-> 0]
 NoSigns == [r \in Rows |-> Zero]
 NoCur == CHOOSE r \in Rows : TRUE   \* `cur` while no step runs
+None == [r \in Rows |-> 0]
+Acts == {"report", "gone", "end", "owed"}
+
+NoRead == pass' = NoSigns /\ base' = None /\ then' = None
+NoStep == cur' = NoCur /\ got' = Zero /\ act' = "none" /\ at' = Zero
 
 -----------------------------------------------------------------------------
 
@@ -126,9 +168,13 @@ Init ==
     /\ mail = FALSE
     /\ sign = NoSigns
     /\ pick = {}
+    /\ pass = NoSigns
+    /\ base = None
+    /\ then = None
     /\ cur = NoCur
     /\ got = Zero
-    /\ base = 0
+    /\ act = "none"
+    /\ at = Zero
     /\ writes = 0
     /\ fails = 0
     /\ times = 0
@@ -158,7 +204,7 @@ Take ==
     /\ mail' = ("mail" \in queue /\ Break # "NoMail")
     /\ queue' = {}
     /\ timer' = FALSE
-    /\ UNCHANGED <<ver, acted, looked, owed, due, sign, pick, cur, got, base, counts>>
+    /\ UNCHANGED <<ver, acted, looked, owed, due, sign, pick, read, step, counts>>
 
 Mailed == IF mail THEN AskedMail ELSE {}
 
@@ -166,7 +212,6 @@ Mailed == IF mail THEN AskedMail ELSE {}
 \* its step is whole.
 Looks(signs) ==
     /\ phase = "taken"
-    /\ phase' = "walk"
     /\ sign' = signs
     /\ owed' = owed \cup Mailed
     /\ pick' = {r \in Rows :
@@ -174,8 +219,9 @@ Looks(signs) ==
                   \/ due[r] = "passed" /\ Break # "NoTime"
                   \/ \E f \in Signs : signs[r][f] # looked[r][f]}
     /\ looked' = IF Break = "LookAll" THEN signs ELSE looked
+    /\ phase' = IF pick' = {} THEN "walk" ELSE "replies"
     /\ mail' = FALSE
-    /\ UNCHANGED <<ver, acted, due, queue, cur, got, base, writes, times, restarts>>
+    /\ UNCHANGED <<ver, acted, due, queue, read, step, writes, times, restarts>>
 
 Look == Looks(ver) /\ UNCHANGED <<timer, fails>>
 
@@ -195,46 +241,95 @@ Skipped ==
     /\ timer' = TRUE
     /\ owed' = IF Break = "SkipForgets" THEN owed ELSE owed \cup Mailed
     /\ mail' = FALSE
-    /\ UNCHANGED <<ver, acted, looked, due, queue, sign, pick, cur, got, base, writes, times,
+    /\ UNCHANGED <<ver, acted, looked, due, queue, sign, pick, read, step, writes, times,
                    restarts>>
 
-\* The step reads the reply, and all else but the session file and `Mailbox`.
+\* One call of each part for every picked row. `from` is where its facts are read.
+Reads(f, from) ==
+    pass' = [r \in Rows |-> IF r \in pick THEN [pass[r] EXCEPT ![f] = from[r][f]] ELSE pass[r]]
+
+PassReplies ==
+    /\ phase = "replies"
+    /\ phase' = "files"
+    /\ Reads("place", ver)
+    /\ base' = [r \in Rows |-> IF r \in pick THEN ver[r]["file"] ELSE 0]
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, then, step,
+                   counts>>
+
+PassFiles ==
+    /\ phase = "files"
+    /\ phase' = "mailbox"
+    /\ Reads("file", IF Break = "FileFromLook" THEN sign ELSE ver)
+    /\ then' = [r \in Rows |-> IF r \in pick THEN ver[r]["place"] ELSE 0]
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, base, step,
+                   counts>>
+
+PassMail ==
+    /\ phase = "mailbox"
+    /\ phase' = "walk"
+    /\ Reads("mail", ver)
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, base, then, step,
+                   counts>>
+
+\* A part does not answer the pass: no picked row is decided on, and each stays owed.
+PassCut ==
+    /\ phase \in {"replies", "files", "mailbox"}
+    /\ fails < MaxFails
+    /\ fails' = fails + 1
+    /\ phase' = "walk"
+    /\ pick' = {}
+    /\ timer' = TRUE
+    /\ IF Break = "PassForgets"
+         THEN /\ owed' = owed \ pick
+              /\ looked' = [r \in Rows |-> IF r \in pick THEN sign[r] ELSE looked[r]]
+         ELSE /\ owed' = owed \cup pick
+              /\ UNCHANGED looked
+    /\ NoRead
+    /\ UNCHANGED <<ver, acted, due, queue, mail, sign, step, writes, times, restarts>>
+
+\* The step reads the row and its agent's, and the hooks. The rest it has from the pass.
 StepRead(r) ==
     /\ phase = "walk"
     /\ r \in pick
     /\ phase' = "step"
     /\ cur' = r
-    /\ got' = [ver[r] EXCEPT !["file"] = 0, !["mail"] = 0]
-    /\ base' = ver[r]["file"]
-    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, counts>>
+    /\ got' = [pass[r] EXCEPT
+                 !["row"] = IF Break = "RowFromLook" THEN sign[r]["row"] ELSE ver[r]["row"],
+                 !["hook"] = ver[r]["hook"]]
+    /\ at' = ver[r]
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, read, act, counts>>
 
-\* Then the session file, and `Mailbox` after it.
-StepFile ==
+\* The transcript read again shows the reply the pass read.
+Confirmed == ver[cur]["place"] = got["place"]
+
+\* What the step may do: nothing, or an act on what it read, with what that act reads again.
+StepAct(a) ==
     /\ phase = "step"
-    /\ phase' = "file"
-    /\ got' = [got EXCEPT
-                 !["file"] = IF Break = "FileFromLook" THEN sign[cur]["file"] ELSE ver[cur]["file"],
-                 !["mail"] = ver[cur]["mail"]]
-    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, cur, base,
+    /\ phase' = "acted"
+    /\ a = "report" => Asks(got) /\ (Confirmed \/ Break = "TrustReply")
+    /\ a = "gone" => Confirmed \/ Break = "TrustGone"
+    /\ act' = a
+    /\ got' = IF a = "end" /\ Break # "EndFromPass"
+                THEN [got EXCEPT !["file"] = ver[cur]["file"], !["mail"] = ver[cur]["mail"]]
+                ELSE got
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, sign, pick, read, cur, at,
                    counts>>
 
 \* The step is whole. It may keep a time.
 StepEnd ==
-    /\ phase = "file"
+    /\ phase = "acted"
     /\ phase' = "walk"
     /\ pick' = pick \ {cur}
     /\ acted' = [acted EXCEPT ![cur] = got]
     /\ looked' = [looked EXCEPT ![cur] = IF Break = "SignAfter" THEN ver[cur] ELSE sign[cur]]
     /\ owed' = owed \ {cur}
     /\ \E d \in {"none", "kept"} : due' = [due EXCEPT ![cur] = d]
-    /\ cur' = NoCur
-    /\ got' = Zero
-    /\ base' = 0
-    /\ UNCHANGED <<ver, queue, timer, mail, sign, counts>>
+    /\ NoStep
+    /\ UNCHANGED <<ver, queue, timer, mail, sign, read, counts>>
 
 \* A read ran out, or a call was not answered: nothing is kept, and the row stays owed.
 StepCut ==
-    /\ phase \in {"step", "file"}
+    /\ phase \in {"step", "acted"}
     /\ fails < MaxFails
     /\ fails' = fails + 1
     /\ phase' = "walk"
@@ -245,10 +340,8 @@ StepCut ==
               /\ looked' = [looked EXCEPT ![cur] = sign[cur]]
          ELSE /\ owed' = owed \cup {cur}
               /\ UNCHANGED looked
-    /\ cur' = NoCur
-    /\ got' = Zero
-    /\ base' = 0
-    /\ UNCHANGED <<ver, acted, due, queue, mail, sign, writes, times, restarts>>
+    /\ NoStep
+    /\ UNCHANGED <<ver, acted, due, queue, mail, sign, read, writes, times, restarts>>
 
 \* A busy store halts the walk: the rows behind it are not walked, and the timer is armed.
 Halt ==
@@ -260,16 +353,16 @@ Halt ==
     /\ pick' = {}
     /\ sign' = NoSigns
     /\ timer' = TRUE
-    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, mail, cur, got, base, writes, times,
-                   restarts>>
+    /\ NoRead
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, mail, step, writes, times, restarts>>
 
 End ==
     /\ phase = "walk"
     /\ pick = {}
     /\ phase' = "idle"
     /\ sign' = NoSigns
-    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, pick, cur, got, base,
-                   counts>>
+    /\ NoRead
+    /\ UNCHANGED <<ver, acted, looked, owed, due, queue, timer, mail, pick, step, counts>>
 
 \* A restart loses the process's memory and its mailbox. Every row is walked once.
 Restart ==
@@ -284,18 +377,22 @@ Restart ==
     /\ owed' = IF Break = "RestartTrusts" THEN {} ELSE Rows
     /\ looked' = IF Break = "RestartTrusts" THEN ver ELSE [r \in Rows |-> Zero]
     /\ sign' = NoSigns
-    /\ cur' = NoCur
-    /\ got' = Zero
-    /\ base' = 0
+    /\ NoRead
+    /\ NoStep
     /\ UNCHANGED <<ver, acted, writes, fails, times>>
 
 Next ==
     \/ \E r \in Rows : (\E f \in Facts : Write(r, f)) \/ Pass(r) \/ StepRead(r)
     \/ (\E f \in {"place", "file"} : LookCut(f))
-    \/ Take \/ Look \/ Skipped \/ StepFile \/ StepEnd \/ StepCut \/ Halt \/ End \/ Restart
+    \/ (\E a \in Acts \cup {"none"} : StepAct(a))
+    \/ Take \/ Look \/ Skipped \/ PassReplies \/ PassFiles \/ PassMail \/ PassCut
+    \/ StepEnd \/ StepCut \/ Halt \/ End \/ Restart
 
 \* The settle goes on; writes, failures, times and restarts are the environment's.
-Settle == Take \/ Look \/ (\E r \in Rows : StepRead(r)) \/ StepFile \/ StepEnd \/ End
+Settle ==
+    \/ Take \/ Look \/ PassReplies \/ PassFiles \/ PassMail
+    \/ (\E r \in Rows : StepRead(r)) \/ (\E a \in Acts \cup {"none"} : StepAct(a))
+    \/ StepEnd \/ End
 Spec == Init /\ [][Next]_vars /\ WF_vars(Settle)
 
 -----------------------------------------------------------------------------
@@ -305,11 +402,13 @@ TypeOK ==
          /\ ver[r][f] \in 0..MaxWrites
          /\ acted[r][f] <= ver[r][f]
          /\ looked[r][f] <= ver[r][f]
-    /\ base \in 0..MaxWrites
+         /\ pass[r][f] <= ver[r][f]
+         /\ got[f] <= ver[cur][f]
+    /\ act \in Acts \cup {"none"}
     /\ owed \subseteq Rows /\ pick \subseteq Rows /\ cur \in Rows
     /\ queue \subseteq Topics
     /\ timer \in BOOLEAN /\ mail \in BOOLEAN
-    /\ phase \in {"idle", "taken", "walk", "step", "file"}
+    /\ phase \in {"idle", "taken", "replies", "files", "mailbox", "walk", "step", "acted"}
     /\ \A r \in Rows : due[r] \in {"none", "kept", "passed"}
 
 \* A fact its last whole step did not read. `Mailbox`'s is one only of a row that asked.
@@ -318,7 +417,20 @@ Unseen(r) ==
     \/ Asks(acted[r]) /\ acted[r]["mail"] # ver[r]["mail"]
 
 \* A step decides on a session file no older than the reply it read.
-NoOlderEnd == phase = "file" => got["file"] >= base
+NoOlderEnd == phase \in {"step", "acted"} => got["file"] >= base[cur]
+
+\* A reported reply is the last one written before the read that found its turn ended.
+NoInterim == phase = "acted" /\ act = "report" => got["place"] >= then[cur]
+
+\* An act on a process that ended has read all it wrote.
+NoLostWords == phase = "acted" /\ act = "gone" => got["place"] >= at["place"]
+
+\* A delegate is ended on its session file and `Mailbox` as they are at the step.
+EndFresh ==
+    phase = "acted" /\ act = "end" => got["file"] >= at["file"] /\ got["mail"] >= at["mail"]
+
+\* A step decides on the rows as they are at the step.
+RowAtStep == phase \in {"step", "acted"} => got["row"] >= at["row"]
 
 \* Between settles, a row with an unseen fact has something that brings a settle.
 Covered == phase = "idle" => \A r \in Rows : Unseen(r) => (queue # {} \/ timer)
