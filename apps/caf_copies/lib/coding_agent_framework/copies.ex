@@ -83,6 +83,14 @@ defmodule CodingAgentFramework.Copies do
   Two more cases are not covered: a host's clock that goes back, and a value a build reads from
   its environment, which is no file.
 
+  **A numbered copy changes worktrees** (F-923, `model/tla/CopyPick.tla`). Its row says which
+  worktree each of its trees holds. A sync from another worktree first removes all that git does
+  not track there but the project's declared paths (`CodingAgentFramework.Copies.Keep`). The row
+  forgets the worktree as a sync begins and names the new one once the check passed, so a cut sync
+  leaves a tree the next one cleans. A job that did not end by itself may leave a build half done:
+  `mark_cut/2` says so, and the next sync of each tree then keeps nothing. No other copy is ever
+  cleaned: one named by a worktree may hold a service's data.
+
   A path an earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a
   file the copy has that no sync sent, such as a build output, stays. When that path's folder is gone from
   the worktree too, the rsync names the topmost folder that is gone, never the path, and
@@ -128,7 +136,7 @@ defmodule CodingAgentFramework.Copies do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, Programs, Shell}
-  alias CodingAgentFramework.Copies.{GitConfig, Setup, Table}
+  alias CodingAgentFramework.Copies.{GitConfig, Keep, Setup, Table}
 
   @call 5_000
   # How soon the rows a restart ended are written after a busy store (F-810).
@@ -157,10 +165,11 @@ defmodule CodingAgentFramework.Copies do
           @second <>
           "read -r k < \"$d/.git/caf-second\" || exit 1; " <>
           "while n || exit 1; [ \"$j\" = \"$k\" ]; do \"$p\" 0.05 || exit 1; done; exec \"$r\" \"$@\""
-  # Everything git does not track goes from the tree, builds included, and its setup steps'
-  # markers first, so a cut leaves no marker of a step whose output is gone (F-923). $3: rm, $4:
-  # the markers' folder.
-  @clean "g=$1 d=$2; \"$3\" -rf -- \"$4\" && exec \"$g\" -C \"$d\" clean -ffdxq"
+  # What git does not track goes from the tree, but what the last arguments except, and its setup
+  # steps' markers first, so a cut leaves no marker of a step whose output is gone (F-923). $3:
+  # rm, $4: the markers' folder; then the arguments of `git clean`.
+  @clean "g=$1 d=$2 r=$3 k=$4; shift 4; \"$r\" -rf -- \"$k\" && " <>
+           "exec \"$g\" -C \"$d\" clean -ffdxq \"$@\""
   # A git step of the sync under the same lock (F-329). $1..$8: mkdir, flock, sh, git, the
   # copy, its lock, the wait, the step's own script; then the step's arguments. The step's
   # script gets git, the copy and those arguments. `git init` on a copy that is one already
@@ -290,10 +299,11 @@ defmodule CodingAgentFramework.Copies do
   the directories of this machine a copied value may not name (`Copies.GitConfig`);
   `:checkouts`, each project's checkout path, whose last folder names the project's own tree in
   each of its groups (`own_tree/2`; without it, no project has one); `:setups`, each
-  project's setup steps (F-617, `Copies.Setup`'s shape, already checked; `setup_of/2`); and
-  `:in_use`, a function of a host's name answering `{:ok, [{project, copy}]}`, the copies a
-  job or service may still run in, or `{:unknown, reason}` (F-667, `evict/4`; without it, no
-  copy is evicted).
+  project's setup steps (F-617, `Copies.Setup`'s shape, already checked; `setup_of/2`);
+  `:keeps`, what stays in each project's numbered copies (F-923, `Copies.Keep`'s shape, already
+  checked; without it, nothing stays); and `:in_use`, a function of a host's name answering
+  `{:ok, [{project, copy}]}`, the copies a job or service may still run in, or `{:unknown,
+  reason}` (F-667, `evict/4`; without it, no copy is evicted).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -517,7 +527,8 @@ defmodule CodingAgentFramework.Copies do
   (ms) of the whole sync (push, reset and rsync share it), `:lock_wait` (ms) each host side
   waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`,
   `:clean_on_link` (false by default) whether a changed link removes all that git does not track
-  from the tree. Answers
+  from the tree; asked for a copy with no number it is refused `{:clean, {:not_numbered, name}}`
+  before anything is sent. Answers
   `{:ok, %{record: %{path => %{size, mtime, hash} | :absent}, files: n}}`, or `{:refused,
   {:sync, reason}}` when the sync was cut: `{:lock, ms}` when a host side did not get the lock
   in time; `{:git, :push | :reset | :clean, status, output}` when the host's git failed a step, as a
@@ -540,6 +551,7 @@ defmodule CodingAgentFramework.Copies do
     deadline = System.monotonic_time(:millisecond) + timeout
 
     with {:ok, {path, lock}} <- tree(copy),
+         :ok <- may_clean(copy, Keyword.get(opts, :clean_on_link, false)),
          {:ok, _} <- Programs.take(copy.programs, host_needs(copy.programs.host)),
          {:ok, %{local: local, dir: dir, shim: shim} = config} <- call(copies, :config),
          {:ok, git_config} <- git_config(copy, config),
@@ -547,7 +559,8 @@ defmodule CodingAgentFramework.Copies do
          {:ok, index} <- index(local, worktree, head, dir),
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
-         {:ok, previous} <- call(copies, {:begin, key(copy), run, until, copy.tree, current}) do
+         ask = {:begin, key(copy), run, until, copy.tree, {current, worktree}},
+         {:ok, {previous, cleans}} <- call(copies, ask) do
       gone = gone(worktree, previous -- current)
       reach = reach(copy.programs.host, shim)
       at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
@@ -558,14 +571,37 @@ defmodule CodingAgentFramework.Copies do
         with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
              :ok <- reset(copy.programs, head, index, at, step.()),
              :ok <- put_git_config(copy, git_config, step.()),
+             :ok <- clean(copy.programs, at, step, cleans),
              list = {dir, current, gone},
              {:ok, paths} <- differing(local, copy.programs, worktree, list, at, step, clean?) do
           with {:ok, _} <- send_paths(local, copy.programs, worktree, {dir, paths}, at, step),
                do: check(local, copy.programs, worktree, {dir, index.tree}, at, step.())
         end
 
-      finish(copies, copy, run, current, record, outcome)
+      finish(copies, copy, run, {current, worktree, head}, record, outcome)
     end
+  end
+
+  defp may_clean(%{name: name}, true),
+    do: if(Keep.numbered?(name), do: :ok, else: {:refused, {:clean, {:not_numbered, name}}})
+
+  defp may_clean(_copy, false), do: :ok
+
+  @doc """
+  Says that a job which did not end by itself (stopped, timed out or lost) ran in the numbered
+  `copy`: its build may be half done, so the next sync of each of its trees keeps nothing. A copy
+  with no number is refused, as it is never cleaned, and so is one no sync ever filled.
+
+      iex> copy = %{host: "laptop", project: "p", name: "fix-1"}
+      iex> CodingAgentFramework.Copies.mark_cut(self(), copy)
+      {:refused, {:not_numbered, "fix-1"}}
+  """
+  @spec mark_cut(GenServer.server(), copy | map) ::
+          {:ok, :marked} | {:refused, term} | {:unknown, term}
+  def mark_cut(copies, %{name: name} = copy) do
+    if Keep.numbered?(name),
+      do: call(copies, {:mark_cut, key(copy)}),
+      else: {:refused, {:not_numbered, name}}
   end
 
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
@@ -716,7 +752,7 @@ defmodule CodingAgentFramework.Copies do
       lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, " ", parts: 2)
 
       if clean? and Enum.any?(lines, &match?(["cL" <> _, _], &1)) do
-        with :ok <- clean(programs, at, step.()), do: {:ok, all}
+        with :ok <- clean(programs, at, step, [[]]), do: {:ok, all}
       else
         {:ok, named(lines, current, gone)}
       end
@@ -738,12 +774,21 @@ defmodule CodingAgentFramework.Copies do
     if Enum.all?(names, &(&1 in known)), do: names ++ gone, else: current ++ gone
   end
 
-  defp clean(programs, at, opts) do
-    markers = Path.join([Path.dirname(at.path), ".caf-setup", Path.basename(at.path)])
-    [env | args] = git_side_words(programs, at, @clean, [programs.paths.rm, markers])
+  # Each `git clean` of `Keep.cleans/2` in turn. The setup steps' markers go first: nothing says
+  # whether what a step installed is among the kept paths.
+  defp clean(_programs, _at, _step, nil), do: :ok
 
-    with {:ok, _} <- programs.host |> Shell.run(env, args, opts) |> step(:clean, at.wait),
-         do: :ok
+  defp clean(programs, at, step, cleans) do
+    markers = Path.join([Path.dirname(at.path), ".caf-setup", Path.basename(at.path)])
+
+    Enum.reduce_while(cleans, :ok, fn args, :ok ->
+      [env | args] = git_side_words(programs, at, @clean, [programs.paths.rm, markers | args])
+
+      case programs.host |> Shell.run(env, args, step.()) |> step(:clean, at.wait) do
+        {:ok, _} -> {:cont, :ok}
+        cut -> {:halt, cut}
+      end
+    end)
   end
 
   defp send_paths(_local, _programs, _worktree, {_dir, []}, _at, _step), do: {:ok, ""}
@@ -1256,14 +1301,14 @@ defmodule CodingAgentFramework.Copies do
 
   # A cut sync's turn waits for its host side; a free one (nothing of it is left on the host,
   # such as a host side that said it never took the lock) goes back at once.
-  defp finish(copies, copy, run, current, record, outcome) do
+  defp finish(copies, copy, run, {current, _worktree, _head} = synced, record, outcome) do
     {how, answer} =
       case outcome do
         :synced -> {:synced, {:ok, %{record: record, files: length(current)}}}
         {how, reason} -> {how, {:refused, {:sync, reason}}}
       end
 
-    with :ok <- call(copies, {:finish, key(copy), run, how, copy.tree, current}), do: answer
+    with :ok <- call(copies, {:finish, key(copy), run, how, copy.tree, synced}), do: answer
   end
 
   # The worktree's head commit, or `:none` for a head with no commit yet.
@@ -1482,6 +1527,7 @@ defmodule CodingAgentFramework.Copies do
       checkouts = Keyword.get(opts, :checkouts, %{})
       state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
       state = Map.merge(state, %{setups: Keyword.get(opts, :setups, %{}), in_use: opts[:in_use]})
+      state = Map.put(state, :keeps, Keyword.get(opts, :keeps, %{}))
       # `watched`: each held turn's key to the monitor of its holder's process and its run;
       # `ended`: a holder's end whose write met a busy store, settled at the copy's next take.
       state = Map.merge(state, %{watched: %{}, ended: %{}})
@@ -1572,7 +1618,7 @@ defmodule CodingAgentFramework.Copies do
     case blocker(s, key) do
       nil ->
         row = Table.get(s.db, key)
-        put(s, key, %{holder: run, state: "taken", sent: row && row.sent, used: row && row.used})
+        put(s, key, Map.merge(kept(row), %{holder: run, state: "taken"}))
         {:reply, {:ok, :taken}, watch(s, key, run, pid)}
 
       row ->
@@ -1614,12 +1660,7 @@ defmodule CodingAgentFramework.Copies do
         {:reply, {:refused, {:project_busy, busy.name}}, s}
 
       true ->
-        put(s, key, %{
-          holder: @removal,
-          state: "taken",
-          sent: row && row.sent,
-          used: row && row.used
-        })
+        put(s, key, Map.merge(kept(row), %{holder: @removal, state: "taken"}))
 
         {:reply, {:ok, :taken}, watch(s, key, @removal, pid)}
     end
@@ -1672,13 +1713,14 @@ defmodule CodingAgentFramework.Copies do
     |> watch_on_ok(key, run, pid)
   end
 
-  defp handle_request({:begin, key, run, until, tree, current}, {pid, _}, s) do
+  defp handle_request({:begin, key, run, until, tree, {current, worktree}}, {pid, _}, s) do
     s
     |> with_turn(key, run, ["taken", "synced"], fn row ->
       {previous, others} = sent(row.sent, tree)
       sent = Enum.join(others ++ in_tree(tree, Enum.uniq(previous ++ current)), <<0>>)
-      put(s, key, %{row | state: "syncing", until: until, sent: sent})
-      {:ok, previous}
+      {cleans, trees} = begun(s, row, tree, worktree)
+      put(s, key, %{row | state: "syncing", until: until, sent: sent, trees: trees})
+      {:ok, {previous, cleans}}
     end)
     |> watch_on_ok(key, run, pid)
   end
@@ -1692,9 +1734,12 @@ defmodule CodingAgentFramework.Copies do
           put(s, key, %{row | state: "synced", used: now()})
 
         :synced ->
+          {current, worktree, head} = current
           {_previous, others} = sent(row.sent, tree)
           sent = Enum.join(others ++ in_tree(tree, current), <<0>>)
-          put(s, key, %{row | state: "synced", sent: sent, used: now()})
+          entry = %{worktree: worktree, commit: if(head != :none, do: head)}
+          trees = if row.trees, do: row |> Table.trees() |> Map.put(tree, entry) |> JSON.encode!()
+          put(s, key, %{row | state: "synced", sent: sent, used: now(), trees: trees})
 
         :cut ->
           put(s, key, %{row | state: "cut"})
@@ -1710,6 +1755,18 @@ defmodule CodingAgentFramework.Copies do
   # watch from the take or the last step stays, and finds the row `starting`.
   defp handle_request({:starting, key, run}, _from, s),
     do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting", used: now()}))
+
+  defp handle_request({:mark_cut, key}, _from, s) do
+    row = Table.get(s.db, key)
+    trees = Map.new(Table.trees(row), fn {tree, entry} -> {tree, Map.put(entry, "cut", true)} end)
+
+    if trees == %{} do
+      {:reply, {:refused, :never_synced}, s}
+    else
+      put(s, key, %{row | trees: JSON.encode!(trees)})
+      {:reply, {:ok, :marked}, s}
+    end
+  end
 
   defp handle_request({:give_back, key, run}, _from, s) do
     s
@@ -1863,6 +1920,33 @@ defmodule CodingAgentFramework.Copies do
 
       {nil, _} ->
         s
+    end
+  end
+
+  # What a take keeps of a copy's row.
+  defp kept(nil), do: %{}
+  defp kept(row), do: Map.take(row, [:sent, :used, :trees])
+
+  # What a sync from `worktree` removes first, and the row's trees while it runs (F-923,
+  # CopyPick.tla's SyncBegin). A tree that holds another worktree's files, or nobody knows what,
+  # is cleaned. Its name goes from the row now, so a cut sync leaves none. A tree with a build
+  # that may be half done keeps nothing, and says so until the sync is whole.
+  defp begun(s, %{project: project, name: name} = row, tree, worktree) do
+    trees = Table.trees(row)
+    entry = Map.get(trees, tree, %{})
+    own = if path = s.checkouts[project], do: Path.basename(path)
+    {kept, drop} = Keep.of(s.keeps[project], tree, own)
+
+    cond do
+      not Keep.numbered?(name) ->
+        {nil, nil}
+
+      entry["cut"] ->
+        {[[]], JSON.encode!(Map.put(trees, tree, %{cut: true}))}
+
+      true ->
+        cleans = if entry["worktree"] != worktree, do: Keep.cleans(kept, drop)
+        {cleans, JSON.encode!(Map.put(trees, tree, %{}))}
     end
   end
 

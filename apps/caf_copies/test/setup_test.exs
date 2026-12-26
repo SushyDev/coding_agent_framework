@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     do: [program!(:sh), "-c", "echo #{name} >> \"$0\" && echo ok > installed", count]
 
   defp ready(c, project, name, beside \\ []) do
-    where = %{host: "box", project: project, copy: "w", kind: "held", name: name, run: name}
+    where = %{host: "box", project: project, copy: "+copy-1", kind: "held", name: name, run: name}
     {:ok, ctx} = Held.context(c.config, where, 2_000)
     {:ok, beside} = Copies.beside(beside, ctx.copy.tree)
     test = self()
@@ -102,9 +102,9 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     end
   end
 
-  defp group(c), do: Path.join([c.dir, "box", "copies", "p", "w"])
+  defp group(c), do: Path.join([c.dir, "box", "copies", "p", "+copy-1"])
   defp marker(c, tree), do: Path.join([group(c), ".caf-setup", tree, "0"])
-  defp turn(c), do: Enum.find(Copies.turns(c.copies), &(&1.name == "w"))
+  defp turn(c), do: Enum.find(Copies.turns(c.copies), &(&1.name == "+copy-1"))
 
   test "StartsSetUp: each step runs once in its tree, then is skipped while its key is unchanged",
        c do
@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     assert {:refused, {:setup, "app_alpha", {:exit, 7, out}}} = answer
     assert out =~ "broken"
     assert_received {:refused, ^answer}
-    q = Path.join([c.dir, "box", "copies", "q", "w"])
+    q = Path.join([c.dir, "box", "copies", "q", "+copy-1"])
     refute File.exists?(Path.join([q, ".caf-setup", "app_alpha", "0"]))
     # The step's side has exited, so the group's turn went back at once.
     assert %{state: "free", holder: nil} = Enum.find(Copies.turns(c.copies), &(&1.project == "q"))
