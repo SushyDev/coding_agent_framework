@@ -27,6 +27,36 @@ defmodule CodingAgentFramework.Store.ReadsTest do
     %{db: db, path: path}
   end
 
+  # Two connections, each to a file of its own, that `phash2` does not tell apart. Many processes that
+  # open at once give such pairs.
+  defp alike(0), do: flunk("no two of the connections hash alike")
+
+  defp alike(tries) do
+    dir = TestHost.test_dir()
+
+    opened =
+      1..128
+      |> Task.async_stream(
+        fn n ->
+          path = Path.join(dir, "#{tries}-#{n}.db")
+          {:ok, db} = Sqlite3.open(path)
+          {path, db}
+        end,
+        max_concurrency: 64,
+        timeout: TestHost.scaled(20_000)
+      )
+      |> Enum.map(fn {:ok, one} -> one end)
+
+    pair =
+      opened
+      |> Enum.group_by(fn {_path, db} -> :erlang.phash2(db, 4_294_967_296) end)
+      |> Enum.find_value(fn {_hash, same} -> match?([_, _ | _], same) && Enum.take(same, 2) end)
+
+    for {_path, db} = one <- opened, one not in (pair || []), do: Sqlite3.close(db)
+    for {_path, db} <- pair || [], do: on_exit(fn -> Sqlite3.close(db) end)
+    pair || alike(tries - 1)
+  end
+
   # Runs one read that takes `ms` by the test's clock.
   defp read(db, ms, opts \\ []) do
     {sql, opts} = Keyword.pop(opts, :sql, @select)
@@ -177,6 +207,17 @@ defmodule CodingAgentFramework.Store.ReadsTest do
              end)
 
     assert line =~ "13 in" and line =~ Path.basename(path)
+  end
+
+  # F-942: one hash for two connections counted the reads of one file under the other.
+  test "two connections whose references hash alike stay apart" do
+    [{path, a}, {other, b}] = alike(20)
+    sql = "SELECT 1 WHERE 1 = ?1"
+
+    for {file, db} <- [{path, a}, {other, b}] do
+      assert [line] = lines(fn -> read(db, 120, sql: sql) end)
+      assert line =~ ", 1 in 120.0 ms" and line =~ Path.basename(file)
+    end
   end
 
   test "two processes stay apart", %{db: db} do
