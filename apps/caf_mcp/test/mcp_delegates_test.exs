@@ -372,10 +372,11 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert {:ok, %{status: "queued", from: "app-unit-one"}} = Mailbox.answer_to(ctx.mailbox, u)
   end
 
-  # F-943: with a command of the delegate open, the answer holds the last reply and names it.
+  # F-943: with a command of the delegate open, the answer holds the last reply and names it. The
+  # wait has to hold the start and the brief's result, so it grows with the host's load.
   test "run_delegate at its timeout answers the last reply and the work still open", ctx do
     {_, 0} = System.cmd(program!(:mkfifo), [Path.join(ctx.dir, "bg.fifo")])
-    args = Map.merge(start_args("unit/one"), %{"brief" => "bg go", "timeout" => 10_000})
+    args = Map.merge(start_args("unit/one"), %{"brief" => "bg go", "timeout" => scaled(10_000)})
     answer = tool(ctx, "main", "run_delegate", args)
     [%{brief_uuid: u, report: "none"}] = Table.with_status(ctx.dtable, "test", ["running"])
 

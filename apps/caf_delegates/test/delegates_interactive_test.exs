@@ -1475,6 +1475,45 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, [_]} = told_after_read(ctx, path, 1)
   end
 
+  # F-943: an earlier build took a turn of its own as the report, though the work had ended in a
+  # person's turn before it. Its place names that turn, so nothing old is told after the upgrade.
+  # Read again from the mark, as a raised version makes it, the report is told as a later turn.
+  test "a place an earlier build stored keeps its report's turn, so it is not told again", ctx do
+    {id, _name, _u, path} = open_turn(ctx)
+    queued = %{"type" => "queued_command", "prompt" => task_done("b-0", "tu-0")}
+
+    lines(path, [
+      user("Is it green?"),
+      %{"type" => "attachment", "attachment" => queued},
+      reply("m2", "Not yet."),
+      user(task_done("b-1", "tu-1")),
+      Map.put(reply("m3", "All pass."), "uuid", "o1"),
+      user("Thanks.")
+    ])
+
+    done? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, %{text: "All pass."}} = cue_until(ctx, id, done?)
+    {:ok, _} = await(fn -> with({:ok, %{at: 2}} <- stored_place(ctx, id), do: {:ok, 2}) end)
+
+    # The transcript as that build read it: the command's end is in the person's turn. Each id
+    # keeps its length, so the place is where it was.
+    :ok = :sys.suspend(ctx.delegates)
+    text = path |> File.read!() |> String.replace("b-0", "b-1") |> String.replace("tu-0", "tu-1")
+    File.write!(path, text)
+    ctx = restart_with(ctx, ctx.dopts)
+
+    # One turn after it is told, and nothing before that one.
+    lines(path, own_turns(2..2) ++ [user("Bye.")])
+    assert {:ok, [%{text: told}]} = told_after_read(ctx, path, 1)
+    assert told =~ "Pass 2."
+
+    :ok = :sys.suspend(ctx.delegates)
+    :ok = Table.update(ctx.dtable, id, place: "no place")
+    ctx = restart_with(ctx, ctx.dopts)
+    assert {:ok, notices} = told_after_read(ctx, path, 2)
+    assert Enum.any?(notices, &(&1.text =~ "All pass."))
+  end
+
   # A finished interactive delegate whose report was taken, its transcript read to its end and
   # its place stored there.
   defp finished_taken(ctx) do

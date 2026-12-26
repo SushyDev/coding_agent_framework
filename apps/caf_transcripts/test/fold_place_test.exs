@@ -438,7 +438,7 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     assert %{fold: %{message: %{}}, reply: %{}} = place.turn
 
     # Raise the version with the hash: a place of the old shape is then read again from its mark.
-    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {6, 93_704_484}
+    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {5, 93_704_484}
   end
 
   defp shape(%{} = map) do

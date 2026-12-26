@@ -196,9 +196,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # keeps the closed turns' marks (`seen`), so a later turn that quotes one gets none. 4
   # (F-914): a compact summary begins no turn, so a place folded past one counted a turn too
   # many, and may have closed the turn it was in with no reply. So it is raised with any change
-  # of which lines begin a turn as well. 6 (F-943): a turn outside the chain may be the report's,
-  # so a place folded past one may name a later turn.
-  @place_version 6
+  # of which lines begin a turn as well. Not raised for
+  # F-943, which moved where a chain may close: an old place names the turn that build took as the
+  # report, and read again it would name an earlier one, and the report be told as a later turn.
+  @place_version 5
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
