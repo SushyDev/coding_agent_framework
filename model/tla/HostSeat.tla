@@ -30,7 +30,10 @@
 (*    its seat. A start or an end that is unknown keeps the seat: the      *)
 (*    process may run. It goes at the run's `gone`, or at a later end.     *)
 (* 7. After an end that is unknown, the node's own healer ends what is     *)
-(*    left. Its `gone` tells the instance.                                 *)
+(*    left. Its `gone` tells the instance. When its last try failed, it    *)
+(*    says so once, `left`, and tries no more. The seat stays, and the     *)
+(*    instance shows the agent to a person. They end the process on the    *)
+(*    host, or order one more end, which gives the healer new tries.       *)
 (* 8. When the node lost its store, each agent with an open order or a run *)
 (*    keeps its seat. That node knows nothing of the process, so neither   *)
 (*    an end nor a `gone` of it frees the seat. A person's word does.      *)
@@ -43,7 +46,7 @@
 (* order can be one transaction; and the process that moves those rows.    *)
 (* CodingAgentFramework.Scheduler knows nothing of these seats. The node's *)
 (* side is CodingAgentFramework.Sessions.Node, and the healer is           *)
-(* CodingAgentFramework.Recoveries on a node.                              *)
+(* CodingAgentFramework.Recoveries.Ends.                                   *)
 (*                                                                         *)
 (* What it abstracts. One host. How orders and facts cross, and what a     *)
 (* cut, a crash, a power loss or a lost store does to them, is Link.tla's: *)
@@ -53,14 +56,17 @@
 (* Who is next among the waiting is StartQueue.tla's. Where a given-up     *)
 (* agent goes on is not modeled, nor are quiet hours, which are one more   *)
 (* reason to wait, and a node that goes back to an older release, which is *)
-(* NodeSwitch.tla's. A person's word on a lost agent is one step: they     *)
-(* looked on the host, and ended what ran. A lost store and the hello      *)
-(* after it are one step too, as in HostAgents.tla. The cap of a project,  *)
-(* over all hosts, is not here.                                            *)
+(* NodeSwitch.tla's. The healer's tries for one end are one step, which    *)
+(* ends the process or gives up. How many they are is not here. A person   *)
+(* orders one more end once for an agent, so the orders stay few. Their    *)
+(* word on a lost agent is one step: they looked on the host, and ended    *)
+(* what ran. A lost store and the hello after it are one step too, as in   *)
+(* HostAgents.tla. The cap of a project, over all hosts, is not here.      *)
 (*                                                                         *)
 (* Fairness: all that the instance and the node do, the node's switch to   *)
 (* the app's commit, an end of each agent that was started, by its parent  *)
-(* or a person, and a person's word on a lost agent. A start asked, a      *)
+(* or a person, a person's act on an agent that is shown, and their word   *)
+(* on a lost one. That the healer gives up gets none. A start asked, a     *)
 (* process's death, a deploy of the app, a lost store, and the removal and *)
 (* return of a host get none.                                              *)
 (*                                                                         *)
@@ -90,6 +96,9 @@ Breaks == {
     "StartFrees",    \* a start that is unknown frees the seat
     "EndFrees",      \* an end that is unknown frees the seat
     "NoHealer",      \* nobody ends what an unknown end left
+    "LeftSilent",    \* the healer gives up and does not say so
+    "LeftFrees",     \* the seat goes when the healer gives up
+    "AgainIgnored",  \* one more end gives the healer no new tries
     "LostFrees",     \* a lost store frees the seats
     "BackAtOnce"     \* a host that comes back gets new seats at once
 }
@@ -105,6 +114,7 @@ VARIABLES
     ord,     \* a -> its orders, each [k: "start" or "end", c: the commit it was written under]
     resumed, \* the agents that had their one resume
     lost,    \* the agents that a lost store left without a word
+    shown,   \* the agents whose process the node could not end, for a person to see
     gone,    \* TRUE: a person removed the host
     old,     \* the agents that held a seat when the host was removed, not told ended since
     \* The host.
@@ -113,13 +123,13 @@ VARIABLES
     did,     \* a -> how many of them it has settled
     facts,   \* a -> the facts on their way to the instance, oldest first
     proc,    \* a -> its process: "none", "live", "gone" (it died) or "ended" (by an order)
-    owed,    \* the agents whose end was unknown, and whose process lives
+    owed,    \* the agents whose end was unknown, whose process lives, and that the healer tries
     \* Ghosts and counts.
     doomed,  \* a process was started though its end was stored
     other,   \* a process was started under another commit than its order names
     losses, removes
 
-inst == <<app, want, seat, ord, resumed, lost, gone, old>>
+inst == <<app, want, seat, ord, resumed, lost, shown, gone, old>>
 host == <<commit, stored, did, facts, proc, owed>>
 ghosts == <<doomed, other, losses, removes>>
 vars == <<inst, host, ghosts>>
@@ -127,7 +137,7 @@ vars == <<inst, host, ghosts>>
 Init ==
     /\ app = 1 /\ commit = 1
     /\ want = [a \in Agents |-> "none"] /\ seat = {} /\ resumed = {}
-    /\ lost = {} /\ gone = FALSE /\ old = {} /\ owed = {}
+    /\ lost = {} /\ shown = {} /\ gone = FALSE /\ old = {} /\ owed = {}
     /\ ord = [a \in Agents |-> <<>>] /\ facts = [a \in Agents |-> <<>>]
     /\ stored = [a \in Agents |-> 0] /\ did = [a \in Agents |-> 0]
     /\ proc = [a \in Agents |-> "none"]
@@ -140,7 +150,7 @@ HasEnd(a) == \E i \in 1..Len(ord[a]) : ord[a][i].k = "end"
 
 Ask(a) ==
     /\ ~gone /\ want[a] = "none" /\ want' = [want EXCEPT ![a] = "waiting"]
-    /\ UNCHANGED <<app, seat, ord, resumed, lost, gone, old, host, ghosts>>
+    /\ UNCHANGED <<app, seat, ord, resumed, lost, shown, gone, old, host, ghosts>>
 
 \* The seat and the order, in one transaction. A resume has its seat already.
 Grant(a) ==
@@ -150,7 +160,7 @@ Grant(a) ==
        \/ Break = "GoneFrees" /\ a \in resumed
     /\ want' = [want EXCEPT ![a] = "ordered"] /\ seat' = seat \cup {a}
     /\ ord' = [ord EXCEPT ![a] = Append(@, [k |-> "start", c |-> app])]
-    /\ UNCHANGED <<app, resumed, lost, gone, old, host, ghosts>>
+    /\ UNCHANGED <<app, resumed, lost, shown, gone, old, host, ghosts>>
 
 \* The agent is not wanted any more: its parent ends it, or a person gives it up, whether its host
 \* answers or not. A start that still waits has no process, so its row just closes.
@@ -161,12 +171,19 @@ Stop(a) ==
           /\ ord' = [ord EXCEPT ![a] = Append(@, [k |-> "end", c |-> app])]
           /\ seat' = IF Break = "GiveUpFrees" THEN seat \ {a} ELSE seat
           /\ UNCHANGED want
-    /\ UNCHANGED <<app, resumed, lost, gone, old, host, ghosts>>
+    /\ UNCHANGED <<app, resumed, lost, shown, gone, old, host, ghosts>>
+
+\* A person orders one more end of an agent that is shown, and waits for what becomes of it.
+Again(a) ==
+    /\ a \in shown /\ want[a] = "ordered"
+    /\ Cardinality({i \in 1..Len(ord[a]) : ord[a][i].k = "end"}) = 1
+    /\ ord' = [ord EXCEPT ![a] = Append(@, [k |-> "end", c |-> app])] /\ shown' = shown \ {a}
+    /\ UNCHANGED <<app, want, seat, resumed, lost, gone, old, host, ghosts>>
 
 \* SilenceFrees: no answer for long, and the seat is given away.
 Silence(a) ==
     /\ Break = "SilenceFrees" /\ a \in seat /\ seat' = seat \ {a}
-    /\ UNCHANGED <<app, want, ord, resumed, lost, gone, old, host, ghosts>>
+    /\ UNCHANGED <<app, want, ord, resumed, lost, shown, gone, old, host, ghosts>>
 
 Over(a) == want' = [want EXCEPT ![a] = "over"] /\ seat' = seat \ {a} /\ UNCHANGED resumed
 
@@ -190,14 +207,18 @@ Apply(a) ==
               /\ want' = [want EXCEPT ![a] = "over"] /\ UNCHANGED resumed
               /\ seat' = IF Break = "RefusedKeeps" THEN seat ELSE seat \ {a}
          [] \/ f = "start unknown" /\ Break = "StartFrees"
-            \/ f = "end unknown" /\ Break = "EndFrees" ->
+            \/ f = "end unknown" /\ Break = "EndFrees"
+            \/ f = "left" /\ Break = "LeftFrees" ->
               seat' = seat \ {a} /\ UNCHANGED <<want, resumed>>
          [] OTHER -> UNCHANGED <<want, seat, resumed>>
+    /\ LET f == Head(facts[a]) IN
+       shown' = IF f = "left" THEN shown \cup {a}
+                ELSE IF f \in {"gone", "ended"} THEN shown \ {a} ELSE shown
     /\ UNCHANGED <<app, ord, lost, gone, old, commit, stored, did, proc, owed, ghosts>>
 
 Deploy ==
     /\ app <= MaxDeploys /\ app' = app + 1
-    /\ UNCHANGED <<want, seat, ord, resumed, lost, gone, old, host, ghosts>>
+    /\ UNCHANGED <<want, seat, ord, resumed, lost, shown, gone, old, host, ghosts>>
 
 -----------------------------------------------------------------------------
 \* A lost store, and a host that is removed.
@@ -205,7 +226,7 @@ Deploy ==
 \* Nothing is on its way any more, in either direction.
 Drop ==
     /\ stored' = [a \in Agents |-> Len(ord[a])] /\ did' = stored'
-    /\ facts' = [a \in Agents |-> <<>>] /\ owed' = {}
+    /\ facts' = [a \in Agents |-> <<>>] /\ owed' = {} /\ shown' = {}
 
 \* The node comes back with an empty store. What it had not told is never told.
 Lose ==
@@ -219,7 +240,7 @@ Word(a) ==
     /\ a \in lost /\ lost' = lost \ {a}
     /\ proc' = [proc EXCEPT ![a] = IF @ = "live" THEN "ended" ELSE @]
     /\ want' = [want EXCEPT ![a] = "over"] /\ seat' = seat \ {a}
-    /\ UNCHANGED <<app, ord, resumed, gone, old, commit, stored, did, facts, owed, ghosts>>
+    /\ UNCHANGED <<app, ord, resumed, shown, gone, old, commit, stored, did, facts, owed, ghosts>>
 
 Remove ==
     /\ ~gone /\ removes < MaxRemoves /\ removes' = removes + 1 /\ gone' = TRUE /\ Drop
@@ -229,14 +250,14 @@ Remove ==
 
 Return ==
     /\ gone /\ gone' = FALSE
-    /\ UNCHANGED <<app, want, seat, ord, resumed, lost, old, host, ghosts>>
+    /\ UNCHANGED <<app, want, seat, ord, resumed, lost, shown, old, host, ghosts>>
 
 \* What still ran there when the host was removed is ended, and that is told.
 Clear(a) ==
     /\ ~gone /\ a \in old /\ old' = old \ {a}
     /\ proc' = [proc EXCEPT ![a] = IF @ = "live" THEN "ended" ELSE @]
-    /\ UNCHANGED <<app, want, seat, ord, resumed, lost, gone, commit, stored, did, facts, owed,
-                   ghosts>>
+    /\ UNCHANGED <<app, want, seat, ord, resumed, lost, shown, gone, commit, stored, did, facts,
+                   owed, ghosts>>
 
 -----------------------------------------------------------------------------
 \* The host.
@@ -262,7 +283,9 @@ Take(a) ==
        IN IF o.k = "end"
             THEN \/ /\ proc' = [proc EXCEPT ![a] = "ended"] /\ Say(a, "ended")
                     /\ UNCHANGED <<owed, doomed, other>>
-                 \/ /\ Unsure /\ proc[a] = "live" /\ owed' = owed \cup {a}
+                 \/ /\ Unsure /\ proc[a] = "live"
+                    /\ LET first == \A i \in 1..did[a] : ord[a][i].k # "end"
+                       IN owed' = IF Break = "AgainIgnored" /\ ~first THEN owed ELSE owed \cup {a}
                     /\ Say(a, "end unknown") /\ UNCHANGED <<proc, doomed, other>>
           ELSE IF ends /\ Break # "StartsDoomed"
             THEN Say(a, "refused") /\ same
@@ -286,13 +309,27 @@ Heal(a) ==
     /\ proc' = [proc EXCEPT ![a] = "ended"] /\ Say(a, "gone")
     /\ UNCHANGED <<inst, commit, stored, did, ghosts>>
 
+\* The healer had its last try, and the process lives. It sends nothing more.
+Fail(a) ==
+    /\ a \in owed /\ Break # "NoHealer" /\ owed' = owed \ {a}
+    /\ IF Break = "LeftSilent" THEN UNCHANGED facts ELSE Say(a, "left")
+    /\ UNCHANGED <<inst, commit, stored, did, proc, ghosts>>
+
+\* A person ends, on the host, the process of an agent that is shown. The node says so, as of any
+\* process that ends.
+Look(a) ==
+    /\ a \in shown /\ proc[a] = "live"
+    /\ proc' = [proc EXCEPT ![a] = "gone"] /\ Say(a, "gone")
+    /\ UNCHANGED <<inst, commit, stored, did, owed, ghosts>>
+
 -----------------------------------------------------------------------------
 
 Next ==
     \/ Deploy \/ Switch \/ Lose \/ Remove \/ Return
     \/ \E a \in Agents :
          \/ Ask(a) \/ Grant(a) \/ Stop(a) \/ Silence(a) \/ Apply(a) \/ Word(a) \/ Clear(a)
-         \/ Store(a) \/ Take(a) \/ Die(a) \/ Heal(a)
+         \/ Store(a) \/ Take(a) \/ Die(a) \/ Heal(a) \/ Fail(a)
+         \/ Again(a) \/ Look(a)
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -301,7 +338,8 @@ Spec ==
          /\ WF_vars(Grant(a))
          /\ WF_vars(want[a] = "ordered" /\ Stop(a))
          /\ WF_vars(Apply(a)) /\ WF_vars(Store(a)) /\ WF_vars(Take(a))
-         /\ WF_vars(Heal(a)) /\ WF_vars(Word(a)) /\ WF_vars(Clear(a))
+         /\ WF_vars(Heal(a)) /\ WF_vars(Again(a) \/ Look(a))
+         /\ WF_vars(Word(a)) /\ WF_vars(Clear(a))
 
 -----------------------------------------------------------------------------
 
@@ -309,7 +347,7 @@ TypeOK ==
     /\ app \in 1..(MaxDeploys + 1) /\ commit \in 1..app
     /\ want \in [Agents -> {"none", "waiting", "ordered", "over"}]
     /\ seat \subseteq Agents /\ resumed \subseteq Agents /\ lost \subseteq Agents
-    /\ old \subseteq Agents /\ gone \in BOOLEAN
+    /\ shown \subseteq Agents /\ old \subseteq Agents /\ gone \in BOOLEAN
     /\ \A a \in Agents :
          /\ \A i \in 1..Len(ord[a]) : ord[a][i].k \in {"start", "end"} /\ ord[a][i].c \in 1..app
          /\ did[a] <= stored[a] /\ stored[a] <= Len(ord[a])
