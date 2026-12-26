@@ -1713,7 +1713,7 @@ defmodule CodingAgentFramework.MoverTest do
   # stands for the session's background command: a shell held as the session's process would be,
   # with a `sleep` in a process group of its own, read by the host's own `Groups.read/3`. The
   # Mover's `Mailbox` is gated, so the drain's word is read and does not wake the stand-in.
-  defp drain_mover(ctx) do
+  defp drain_mover(ctx, more \\ fn _child -> [] end) do
     hold_dir = Path.join(ctx.dir, "bg")
     File.mkdir_p!(hold_dir)
     {:ok, holder} = Holder.new(programs(), hold_dir)
@@ -1758,6 +1758,7 @@ defmodule CodingAgentFramework.MoverTest do
         groups: fn _session -> Groups.read(procs, record) end,
         commands: fn "main" -> {:ok, [command(child.pid, started_at: child.started_at)]} end
       )
+      |> Keyword.merge(more.(child))
 
     MoverSetup.restart(%{ctx | mover_opts: opts})
     %{gate: gate, watch: watch, child: child}
@@ -1858,6 +1859,128 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
     assert {:ok, [%{status: "passed"}]} = Watch.read(d.watch, kind: "drain_blocked")
     assert length(MailboxGate.answered(d.gate)) == 1
+  end
+
+  # The functions `Mover.Cuts` takes. `answer` is the cut's, of the command's process.
+  defp cuts(answer) do
+    me = self()
+    on = %{"run" => "run-7"}
+
+    fn child ->
+      parts = %{
+        waiting: fn "main", ["b1"], _ms -> {:ok, %{"b1" => {:waits, on}}} end,
+        hold: fn "main", %{on: ^on} -> {:ok, {:held, %{id: 7, on: on, until: 1}}} end,
+        open: fn "main" -> {:ok, [%{id: 7}]} end,
+        drop: fn 7, "mover" -> send(me, :dropped) && {:ok, {:canceled, 7}} end,
+        cut: fn "main", "b1", "mover:" <> _, look ->
+          send(me, {:cut, look.(%{processes: [], clients: []}), self()})
+          assert_receive :go_on, scaled(30_000)
+          answer.(child)
+        end
+      }
+
+      [cuts: parts]
+    end
+  end
+
+  # `ScriptCut.tla`: past the bound a command that only waits is ended, and the move goes on.
+  @tag :linux_proc
+  test "a command that only waits is ended past the bound, and nobody is asked to", ctx do
+    answer = fn child ->
+      {:ok, %{status: 0}} = kill(child.pid, "-KILL")
+      {:ok, %{stopped: true, runs: [], spared: []}}
+    end
+
+    d = drain_mover(ctx, cuts(answer))
+    main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+
+    assert {:ok, _} =
+             row_when(ctx, "main", &(&1.move == "stopping" and names_child?(&1, d.child)))
+
+    refute_received {:cut, _, _}
+
+    # While it is cut, the row and a cancel's answer say so.
+    tick(ctx, 11_000)
+    assert_receive {:cut, :waits, cut}, scaled(10_000)
+    assert [%{"cut" => "cutting"}] = blockers(row(ctx, "main"))
+    assert Mover.cancel(mover(), "operator", "main") == {:refused, {:step, :cutting}}
+    send(cut, :go_on)
+    assert {:ok, row} = row_when(ctx, "main", &(Agents.move(&1).waits["cuts"] != nil))
+    assert %{"cuts" => %{"b1" => "ended"}, "blockers" => []} = Agents.move(row).waits
+    assert Agents.move(row).waits["escalated"] == nil
+
+    assert [{:notify, "main", text, key, :notice, "framework", _, _, _}] =
+             MailboxGate.answered(d.gate)
+
+    assert text =~ "b1 (waits for run run-7)" and key =~ ~r/^drain:main:\d+:cut:b1$/
+    assert {:ok, []} = Watch.read(d.watch, kind: "drain_blocked")
+
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
+    refute_received :dropped
+  end
+
+  @tag :linux_proc
+  test "a command whose cut is refused holds the move, is named, and is not tried again", ctx do
+    d = drain_mover(ctx, cuts(fn _child -> {:refused, {:works, {:not_stopped, []}}} end))
+    main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, _} = move(ctx, "main")
+    assert {:ok, _} = row_when(ctx, "main", &names_child?(&1, d.child))
+
+    tick(ctx, 11_000)
+    assert_receive {:cut, :waits, cut}, scaled(10_000)
+    send(cut, :go_on)
+    assert {:ok, row} = row_when(ctx, "main", &is_integer(Agents.move(&1).waits["escalated"]))
+    assert_received :dropped
+    assert Agents.move(row).waits["cuts"] == %{"b1" => "works: not_stopped"}
+    assert [%{"task" => "b1", "cut" => "works: not_stopped"}] = blockers(row)
+    assert {:ok, [_symptom]} = Watch.read(d.watch, kind: "drain_blocked")
+    assert length(MailboxGate.answered(d.gate)) == 2
+
+    # The later steps keep what became of it, and ask for no second cut.
+    tick(ctx, 1_000)
+    step_taken("main")
+    assert [%{"cut" => "works: not_stopped"}] = blockers(row(ctx, "main"))
+    refute_received {:cut, _, _}
+    assert alive?(d.child.pid)
+  end
+
+  # Its report is taken from a turn that ends, so no wait is held for it. No function of `cuts` is
+  # there to call.
+  test "a delegate's command is never cut, and the move's answer says so", ctx do
+    group = %{pid: 9, command: "sh -c", started_at: 1, above: [], waiter: false}
+
+    more = [
+      groups: fn _session -> {:ok, [group]} end,
+      commands: fn "d1" -> {:ok, [command(9, [])]} end,
+      drain: 0,
+      cuts: %{}
+    ]
+
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.merge(ctx.mover_opts, more)})
+
+    {:ok, account} = Accounts.ready(ctx.accounts, "work")
+    assert {:ok, %{session_id: sid}} = headless(ctx, "d1", account)
+    write_transcript(ctx, "work", sid)
+
+    # A turn that waits for a permission's answer holds the stop.
+    assert {:ok, _} = stream_when(ctx, sid, & &1.idle)
+    {:ok, %{uuid: u}} = Stream.write(ctx.stream, sid, {:message, "ask first"})
+    assert {:ok, _} = stream_when(ctx, sid, &(&1.requests["req-" <> u][:state] == :held))
+
+    assert {:ok, %{act: act, blockers: held}} = move(ctx, "d1")
+    assert %{"task" => "b1", "cut" => "not_main"} = Enum.find(held, & &1["task"])
+
+    assert {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> u, :allow})
+    assert {:ok, _} = row_when(ctx, "d1", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = Acts.get(ctx.acts, act)
   end
 
   # F-888's new-4: the framework's own waiter hook runs below each idle main session.

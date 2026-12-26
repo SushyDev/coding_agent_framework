@@ -505,16 +505,29 @@ defmodule CodingAgentFramework do
     end
   end
 
-  defp commands(instance, agent, timeout \\ 5_000) do
-    backgrounds = {:via, Elixir.Registry, {names(instance), :backgrounds}}
-    Backgrounds.running(backgrounds, agent, timeout: timeout)
-  end
+  defp commands(instance, agent, timeout \\ 5_000),
+    do: Backgrounds.running(named(instance, :backgrounds), agent, timeout: timeout)
 
   # The parts that `Runs.Open` reads, for the notices of a command and of a stalled delegate.
   defp open_runs(c, pid) do
     commands = &commands(c.instance, &1, &2)
     %{scheduler: pid.(:scheduler), follow: pid.(:runs_follow), commands: commands}
   end
+
+  # Both start after the `Mover`, so each call reads its name.
+  defp mover_cuts(instance) do
+    {backgrounds, waits} = {named(instance, :backgrounds), named(instance, :waits)}
+
+    %{
+      waiting: &Backgrounds.waiting(backgrounds, &1, &2, timeout: &3),
+      hold: &Waits.ask(waits, &1, &2, timeout: 10_000),
+      open: &Waits.list(waits, &1, timeout: 1_000),
+      drop: &Waits.cancel(waits, &1, {:holder, &2}, timeout: 5_000),
+      cut: &Backgrounds.cut(backgrounds, &1, &2, &3, &4)
+    }
+  end
+
+  defp named(instance, part), do: {:via, Elixir.Registry, {names(instance), part}}
 
   @doc """
   The holder of processes the tree makes from `config` (`Holder.Process` over `<home>/d`): what
@@ -2765,6 +2778,7 @@ defmodule CodingAgentFramework do
            facts: &refresh_facts(w, pid, &1),
            groups: drain_groups(w),
            commands: &commands(c.instance, &1),
+           cuts: mover_cuts(c.instance),
            watch: pid.(:watch),
            press: press(c, w)
          }
