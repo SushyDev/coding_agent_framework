@@ -476,17 +476,42 @@ defmodule CodingAgentFramework.Tracker.Tree do
 
   defp take(_, _, _), do: []
 
-  # Each call's own time by `tool_use_id`, from the `PostToolUse` and `PostToolUseFailure` rows
-  # `Intake` keeps. A row whose `data` is not that shape gives none.
-  defp durations(rows) do
-    for %{event: event, data: data} <- rows,
-        event in ["PostToolUse", "PostToolUseFailure"],
-        is_binary(data),
-        {:ok, %{"tool_use_id" => id, "duration_ms" => ms}} <- [JSON.decode(data)],
-        is_binary(id) and is_integer(ms) and ms >= 0,
-        into: %{},
-        do: {id, ms}
+  # Each call's own time by its id. A row the view did not keep (`timed/1`) is decoded here.
+  defp durations(rows),
+    do: for(r <- rows, %{duration: {id, ms}} <- [had(r)], into: %{}, do: {id, ms})
+
+  defp had(%{duration: _} = row), do: row
+  defp had(row), do: timed(row)
+
+  @doc """
+  A row of `Intake` as the view keeps it (`Tracker.Fold.read/4`, F-935): a `PostToolUse` or
+  `PostToolUseFailure` row gains `duration`, its call's `{tool_use_id, duration_ms}`, or nil for a
+  body of another shape. So its body is decoded once. Any other row is kept as it is.
+
+      iex> alias CodingAgentFramework.Tracker.Tree
+      iex> Tree.timed(%{event: "PostToolUse", data: ~s({"tool_use_id":"tu1","duration_ms":40})}).duration
+      {"tu1", 40}
+      iex> Tree.timed(%{event: "PostToolUse", data: "not json"}).duration
+      nil
+  """
+  @spec timed(term) :: term
+  def timed(%{event: event} = row) when event in ["PostToolUse", "PostToolUseFailure"],
+    do: Map.put(row, :duration, duration(row[:data]))
+
+  def timed(row), do: row
+
+  defp duration(data) when is_binary(data) do
+    case JSON.decode(data) do
+      {:ok, %{"tool_use_id" => id, "duration_ms" => ms}}
+      when is_binary(id) and is_integer(ms) and ms >= 0 ->
+        {:binary.copy(id), ms}
+
+      _ ->
+        nil
+    end
   end
+
+  defp duration(_), do: nil
 
   defp state(row, ev) do
     cond do

@@ -1192,7 +1192,8 @@ whose status was written after the newest `Stop` row says the count now (`sessio
 `idle` is 0, `shell` at least 1. Otherwise the newest `Stop` says it (`stop`). With no `Stop`
 row and no such file, it is `{:unknown, :no_stop}`. A `Stop` body is decoded once, when its row
 enters the `Tracker`'s view: the view keeps the ids of its shells and not the rest of the body,
-which `Intake`'s table still has (F-935). A `busy` file says nothing of commands
+which `Intake`'s table still has (F-935). A post-tool row's time is read once too. A `busy` file
+says nothing of commands
 from before its turn, and an older file never empties a newer `Stop`
 (`Break_Background_StaleFile`). An agent with no process has none (`process`). `groups` is a
 host's read of the process's groups (`StuckBackgrounds.Groups`), asked with `agents/2`'s
