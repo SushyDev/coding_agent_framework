@@ -1060,7 +1060,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
       # Nothing was deleted, and the remove is not marked done.
       assert File.read!(Path.join(mnt, "inner.txt")) == "on another device\n"
-      assert File.ls!(HomeMove.sealed(c.account)) == File.ls!(c.new_account)
+      # A folder lists its names in no order.
+      names = &Enum.sort(File.ls!(&1))
+      assert names.(HomeMove.sealed(c.account)) == names.(c.new_account)
       {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
       refute "remove" in done
     end
