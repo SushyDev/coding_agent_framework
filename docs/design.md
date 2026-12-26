@@ -5713,7 +5713,8 @@ unknown answer's reason, so a refused row tells a hold that failed (dtach findin
 program that exited at once. A stop is done, and a row still stopping after a restart is settled
 stopped, only when its process is gone by pid and start time and its socket is read as dead, so
 a resume right after the stop's answer never meets a live socket; after a restart, one whose
-process lives is running again, unless it is a cut end (F-951). A stop whose deadline passes with its process alive leaves the
+process lives is running again, unless it is a cut end, or a delegate whose `end_session` was
+written, which is late at its deadline (F-951). A stop whose deadline passes with its process alive leaves the
 row stopping, with its deadline, and a restart does not set it back to running. One whose
 deadline passes with its process gone and its socket still live answers
 `unknown{socket_live}` and leaves the row stopping for the next settle. `Recoveries` ends an

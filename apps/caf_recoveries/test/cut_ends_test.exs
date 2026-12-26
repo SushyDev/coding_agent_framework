@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.CutEndsTest do
     watch = start_supervised!({Watch, db: ctx.opts[:db], remedies: Watch.default_remedies()})
     sampler = {TmuxSampler, server: ctx.server, holder: ctx.holder, db: ctx.opts[:db]}
     ctx = Map.merge(ctx, %{acts: acts, watch: watch, sampler: start_supervised!(sampler)})
-    {ctx, pid} = cut_end(ctx)
+    {ctx, pid} = if ctx[:delegate], do: late_delegate(ctx), else: cut_end(ctx)
     {:ok, acts: acts, watch: watch, sampler: ctx.sampler, sessions: ctx.sessions, pid: pid}
   end
 
@@ -93,6 +93,25 @@ defmodule CodingAgentFramework.CutEndsTest do
     refute alive?(ctx.pid)
   end
 
+  # Nobody but its own part asked: its `end_session` was written, so it takes no turn.
+  @tag :delegate
+  test "a delegate stopped after its end was written is ended, once, with no person's ask", ctx do
+    assert %{status: "stopping", reason: "no_exit", end_asked: nil} = row(ctx)
+    healer = healer!(ctx, ctx.sessions)
+    assert {:ok, %{ends: [id]}} = Recoveries.check(healer)
+    refute alive?(ctx.pid)
+    assert [%{id: ^id, outcome: "recovered"}] = ends(ctx)
+
+    assert {:ok, _} =
+             await(fn ->
+               settle(ctx)
+               row = row(ctx)
+               if row.status == "stopped", do: {:ok, row}, else: row
+             end)
+
+    assert {:ok, %{ends: []}} = Recoveries.check(healer)
+  end
+
   defp healer!(ctx, sessions) do
     opts = [
       sampler: ctx.sampler,
@@ -102,21 +121,41 @@ defmodule CodingAgentFramework.CutEndsTest do
       sessions: sessions,
       server: ctx.server,
       acts: ctx.acts,
-      size: {80, 24}
+      size: {80, 24},
+      end_grace: 300
     ]
 
     assert {:ok, _} = TmuxSampler.sample(ctx.sampler)
     start_supervised!(Supervisor.child_spec({Recoveries, opts}, id: make_ref()))
   end
 
-  # The end waits for a row still sending until its deadline, meets the busy store there, and
-  # `Sessions` is killed. The new one settles the row.
+  # The end waits for a row still sending until its deadline, when the restart cuts it.
   defp cut_end(ctx) do
     Process.exit(ctx.sessions, :kill)
     ctx = %{ctx | sessions: own_sessions(ctx)}
     {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, "main", ctx.account, launch(ctx, :at_start))
     Agent.update(ctx.open, &Map.put(&1, {"main", :sending}, [7]))
     stop = Task.async(fn -> Sessions.end_main(ctx.sessions, "main", press: @press) end)
+    ctx = cut(ctx, stop)
+    assert %{status: "stopping", reason: "end_cut"} = row(ctx)
+    {ctx, pid}
+  end
+
+  # A quiet end of a delegate whose process does not exit, cut the same way.
+  defp late_delegate(ctx) do
+    Process.exit(ctx.sessions, :kill)
+    ctx = %{ctx | sessions: own_sessions(ctx)}
+    launch = Keyword.put(headless(ctx, :on_message), :parent, "lead")
+    {:ok, %{pid: pid} = row} = Sessions.start(ctx.sessions, "main", ctx.account, launch)
+    turn_ended(ctx, row.session_id, 20_000)
+    assert {:ok, %{status: 0}} = kill(pid, "-STOP")
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, "main", press: @press) end)
+    {cut(ctx, stop), pid}
+  end
+
+  # The stop meets the busy store at its deadline, and `Sessions` is killed. The new one settles
+  # the row.
+  defp cut(ctx, stop) do
     waits = fn -> if :sys.get_state(ctx.sessions, 10_000).pending["main"], do: {:ok, :waits} end
     assert {:ok, _} = await(waits, 20_000)
     assert %{status: "stopping"} = row(ctx)
@@ -134,8 +173,7 @@ defmodule CodingAgentFramework.CutEndsTest do
     Agent.update(ctx.open, fn _ -> %{} end)
     ctx = %{ctx | sessions: own_sessions(ctx)}
     settle(ctx)
-    assert %{status: "stopping", reason: "end_cut"} = row(ctx)
-    {ctx, pid}
+    ctx
   end
 
   # Its look runs only when a test sends it.

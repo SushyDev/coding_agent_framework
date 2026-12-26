@@ -158,7 +158,8 @@ defmodule CodingAgentFramework.Sessions do
   `stopping` with reason `no_exit`: `Recoveries` ends that process by its pid and start time
   (`ends_owed/2`). A person's end whose caller was told `{:unknown, :deadline}`, and whose late
   write a restart lost, gets reason `end_cut` at the next settle, for `Recoveries` too, when its
-  session reads idle (F-951). One whose process is gone while its socket is still live answers
+  session reads idle (F-951). A delegate's whose `end_session` was written gets `no_exit` then.
+  One whose process is gone while its socket is still live answers
   `{:unknown, {:socket_live, sent}}`, and the row, reason `socket_live`, waits for the next
   settle. `sent` is what the end's TERM or `end_session` answered.
   `Sessions` itself never kills: its one signal is the stop's TERM. The row keeps the start's or stop's deadline in wall-clock time
@@ -504,8 +505,9 @@ defmodule CodingAgentFramework.Sessions do
   nothing written. One whose deadline comes while a write is owed answers `{:unknown,
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
   row is decided once the store is free, by a settle or the stop's late write (F-818). A
-  restart in between loses that write. The settle then takes the row back to `running`, or, for
-  `end_main/3`, leaves it `stopping` with reason `end_cut` (F-951).
+  restart in between loses that write. The settle then takes the row back to `running`. It
+  leaves it `stopping` for `end_main/3`, with reason `end_cut`, and for a delegate whose
+  `end_session` was written, with reason `no_exit` (F-951).
 
   `for: :refresh` is a handover's stop of a main session (F-788, `Move.tla`'s RefreshRead). It
   reads once and never waits: a person may be at the session, so a stop that is not safe now is
@@ -1380,8 +1382,10 @@ defmodule CodingAgentFramework.Sessions do
 
     settle(state, :all, true)
 
-    # One wake at each starting row's deadline, when Adopt may decide; not a poll.
-    for row <- Table.with_status(state.db, state.host.name, "starting") do
+    # One wake at each starting row's deadline, when Adopt may decide, and at each stopping
+    # row's, when a stop whose `end_session` was written is late (F-951); not a poll.
+    for status <- ~w(starting stopping),
+        row <- Table.with_status(state.db, state.host.name, status) do
       Process.send_after(self(), :deadline, max((row.deadline || 0) - state.clock.(), 0))
     end
 
@@ -3778,6 +3782,8 @@ defmodule CodingAgentFramework.Sessions do
   # end past its deadline stays theirs (OwedEnd, F-951): when its session reads idle, the row is
   # a cut end (end_cut) for `Recoveries`. A turn read in it since takes it back to running; a
   # file missing or not read does not, since the process may be ending.
+  # A headless session whose `end_session` was written takes no turn and no second end, so its
+  # stop is late at its deadline, whoever asked; `Stream` not read decides nothing (Written).
   defp settle_row(state, %{status: "stopping"} = row, _read?) do
     case liveness(state, row) do
       gone when gone in [:gone, :replaced] ->
@@ -3794,9 +3800,14 @@ defmodule CodingAgentFramework.Sessions do
         end
 
       :live when row.reason != "no_exit" ->
-        if row.end_asked && state.clock.() >= row.deadline && idle?(state, row),
-          do: write(state, row, reason: "end_cut"),
-          else: run_again(state, row, :cut)
+        past? = state.clock.() >= (row.deadline || 0)
+
+        case end_written(state, row) do
+          {:ok, true} when past? -> write(state, row, reason: "no_exit")
+          {:ok, false} when past? -> cut_stop(state, row)
+          {:ok, false} -> run_again(state, row, :cut)
+          _not_yet_or_unread -> :ok
+        end
 
       _late_or_unknown ->
         :ok
@@ -3822,6 +3833,25 @@ defmodule CodingAgentFramework.Sessions do
         :ok
     end
   end
+
+  # A stop past its deadline whose late write a restart lost, no `end_session` of it written.
+  defp cut_stop(state, row) do
+    if row.end_asked && idle?(state, row),
+      do: write(state, row, reason: "end_cut"),
+      else: run_again(state, row, :cut)
+  end
+
+  # Whether `Stream` marked an `end_session` of the running process: in the store, before the
+  # line is written, so no restart loses it.
+  defp end_written(%{stream: stream} = state, %{role: "delegate"} = row) when stream != nil do
+    case followed(state, row, false) do
+      {:ok, fold} -> {:ok, fold[:ending] == true}
+      {:unknown, :not_followed} -> {:ok, false}
+      other -> other
+    end
+  end
+
+  defp end_written(_state, _row), do: {:ok, false}
 
   # The log is what tells a person that a main session they asked to end still runs (F-951).
   defp run_again(state, row, why) do

@@ -21,7 +21,8 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     Registry,
     Sessions,
     SessionsSetup,
-    Store
+    Store,
+    Stream
   }
 
   alias CodingAgentFramework.{Inlet, ScreenStandIn, Tmux}
@@ -195,6 +196,50 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     ctx = restarted(ctx, held)
     assert %{status: "running", reason: nil} = row(ctx, "moved")
+    assert alive?(pid)
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+  end
+
+  # `Stream` marked the `end_session` before it wrote it, and refuses a second one. The mark is
+  # read from the store: neither the old `Sessions` nor the old `Stream` lives to tell it.
+  test "a delegate whose end was written is late after a restart, whoever asked", ctx do
+    {ctx, pid, held} = delegate_cut(ctx, "quiet", [])
+    :ok = stop_supervised(Stream)
+    ctx = restarted(ctx, held)
+    # Not read is not a no: the row stays as it is.
+    assert %{status: "stopping", reason: nil} = row(ctx, "quiet")
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+
+    Process.exit(ctx.sessions, :kill)
+
+    opts =
+      Keyword.take(ctx.opts, [:programs, :home, :db]) ++
+        [holder: ctx.holder, interval: 100, notify: fn _ -> :ok end]
+
+    stream = start_supervised!(Supervisor.child_spec({Stream, opts}, id: :stream_again))
+    ctx = %{ctx | sessions: own_sessions(ctx, stream: stream)}
+    look(ctx)
+    assert %{status: "stopping", reason: "no_exit"} = row(ctx, "quiet")
+    assert alive?(pid)
+    assert {:ok, [%{name: "quiet", record: %{pid: ^pid}}]} = Sessions.ends_owed(ctx.sessions)
+  end
+
+  test "a delegate's written end is not late before its deadline, and one wake reads it", ctx do
+    {ctx, _pid, held} = delegate_cut(ctx, "quiet", [])
+    %{deadline: deadline} = row(ctx, "quiet")
+    Agent.update(ctx.clock, fn _ -> deadline - scaled(2_000) end)
+    ctx = restarted(ctx, held)
+    assert %{status: "stopping", reason: nil} = row(ctx, "quiet")
+
+    # No cue and no look: the wake `Sessions` set at its start.
+    Agent.update(ctx.clock, fn _ -> deadline end)
+    assert {:ok, _} = row_when(ctx, "quiet", &(&1.reason == "no_exit"))
+  end
+
+  test "a move's late stop of a delegate, which wrote no end, is running again", ctx do
+    {ctx, pid, held} = delegate_cut(ctx, "quiet", for: :move)
+    ctx = restarted(ctx, held)
+    assert %{status: "running", reason: nil, end_asked: nil} = row(ctx, "quiet")
     assert alive?(pid)
     assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
   end
@@ -422,6 +467,17 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     send(ctx.sessions, :look)
     assert {:unknown, :deadline} = Task.await(stop, 30_000)
     held
+  end
+
+  # A delegate that does not exit after its stop, its caller told `deadline`.
+  defp delegate_cut(ctx, name, opts) do
+    launch = headless(ctx, :on_message)
+    {:ok, %{pid: pid, session_id: sid}} = Sessions.start(ctx.sessions, name, ctx.account, launch)
+    turn_ended(ctx, sid, 20_000)
+    assert {:ok, %{status: 0}} = kill(pid, "-STOP")
+    stop = Task.async(fn -> Sessions.stop(ctx.sessions, name, [press: @press] ++ opts) end)
+    assert {:ok, _} = await(fn -> stopping(ctx, name) end, 20_000)
+    {ctx, pid, told_deadline(ctx, name, stop)}
   end
 
   # `Sessions` is killed, the store let go, and a new one looks once.
