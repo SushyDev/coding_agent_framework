@@ -191,6 +191,31 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.Held do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.PlaceLost do
+  @moduledoc false
+  # Plays a `Transcripts` that has no place of any session, and whose places are gone once it
+  # answered a session's row: the last read a step makes before its second look at the place.
+  use GenServer
+
+  def start_link(reader), do: GenServer.start_link(__MODULE__, reader)
+
+  @impl true
+  def init(reader) do
+    table = :ets.new(CodingAgentFramework.Transcripts.Offsets, [:set, :protected])
+    {:ok, %{reader: reader, table: table}}
+  end
+
+  @impl true
+  def handle_call({:by, _deadline, request} = call, _from, s) do
+    answer = GenServer.call(s.reader, call)
+    lost? = s.table != nil and is_tuple(request) and elem(request, 0) == :session
+    if lost?, do: :ets.delete(s.table)
+    {:reply, answer, if(lost?, do: %{s | table: nil}, else: s)}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.reader, request), s}
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest do
   @moduledoc """
   An interactive delegate (`interactive: true`, F-137) over a real `Sessions`, `Inlet`,
@@ -2597,6 +2622,28 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       assert MapSet.member?(owed, {:row, id})
       assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
       assert {:ok, %{text: "Built."}} = cue_until(ctx, id, &(&1.status == "finished"))
+    end
+
+    # TrustGone: the shared read found no place of the transcript, and the second look has no
+    # answer. Both were nil once, so the process gone was settled on a reply no look confirmed.
+    test "do not settle a process gone when the second look has no answer", ctx do
+      {path, id} = running(ctx, "unit/one", 1)
+      %{name: name} = Table.get(ctx.dtable, id)
+      settled!(ctx, name)
+      :ok = :sys.suspend(ctx.delegates)
+      lines(path, [reply("m9", "Done.")])
+      assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
+
+      lost = start_supervised!({__MODULE__.PlaceLost, ctx.dopts[:transcripts]})
+      ctx = restart_with(ctx, Keyword.put(ctx.dopts, :transcripts, lost))
+      assert %{owed: owed} = :sys.get_state(ctx.delegates, scaled(20_000))
+      assert %{table: nil} = :sys.get_state(lost)
+      assert MapSet.member?(owed, {:row, id})
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+      # A look that answers settles it.
+      ctx = restart_with(ctx, ctx.dopts)
+      assert {:ok, %{text: "Done."}} = cue_until(ctx, id, &(&1.status == "finished"))
     end
 
     # EndFromPass: a message stored after the shared read of `Mailbox` keeps its delegate.
