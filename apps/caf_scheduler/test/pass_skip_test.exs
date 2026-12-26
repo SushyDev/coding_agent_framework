@@ -152,7 +152,6 @@ defmodule CodingAgentFramework.PassSkipTest do
 
       one = sql.(@t0 + 1)
       for n <- 2..6, do: assert({:queued, _} = Scheduler.request(s, pool("r#{n}")))
-      assert map_size(Scheduler.waiting(s)) == 1 or length(:sys.get_state(s).entries) == 6
       assert length(:sys.get_state(s).entries) == 6
       assert sql.(@t0 + 2) == one
 
@@ -239,7 +238,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       assert {:queued, _} = Scheduler.request(s, pool("late", wait: 1))
       calls(traced)
       assert_receive {:lease, "late", {:refused, _}}, scaled(5_000)
-      :sys.get_state(s)
+      assert calls(traced)[:pass]
       assert check(traced) == :skipped
       assert [%{req: %{id: "r1"}}] = :sys.get_state(s).entries
     end
@@ -411,12 +410,7 @@ defmodule CodingAgentFramework.PassSkipTest do
 
     test "a heal out of shape stops the start", ctx do
       Process.flag(:trap_exit, true)
-      assert {:error, {:bad, :heal}} = Scheduler.start_link(ctx.opts ++ []) |> bad(ctx)
+      assert {:error, {:bad, :heal}} = Scheduler.start_link(Keyword.put(ctx.opts, :heal, -1))
     end
-  end
-
-  defp bad({:ok, s}, ctx) do
-    GenServer.stop(s)
-    Scheduler.start_link(Keyword.put(ctx.opts, :heal, -1))
   end
 end
