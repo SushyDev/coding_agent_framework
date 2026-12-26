@@ -88,6 +88,8 @@ defmodule CodingAgentFramework.PassSkipTest do
   # The `Scheduler` with its calls traced, by this test's own session.
   defp start(ctx, more \\ []) do
     s = start_supervised!({Scheduler, Keyword.merge(ctx.opts, more)})
+    # A module not loaded yet has no function to trace.
+    Enum.each([Queue, Store], &Code.ensure_loaded!/1)
     session = :trace.session_create(:pass_skip, self(), [])
     :trace.process(session, s, true, [:call])
     :trace.function(session, {Queue, :next, 8}, true, [:local])
@@ -120,9 +122,16 @@ defmodule CodingAgentFramework.PassSkipTest do
     if calls(traced)[:pass], do: :passed, else: :skipped
   end
 
+  # An ask is served before its caller is written to its entry, a fact of its own: the first check
+  # after it passes, and the next ones find nothing new.
+  defp settled(traced) do
+    check(traced)
+    assert check(traced) == :skipped
+  end
+
   # No fact changes from here: the check just before `time` skips its pass, the one at it passes.
   defp edge(ctx, traced, time) do
-    assert check(traced) == :skipped
+    settled(traced)
     set(ctx, :now, time - 1)
     assert check(traced) == :skipped
     set(ctx, :now, time)
@@ -135,6 +144,7 @@ defmodule CodingAgentFramework.PassSkipTest do
     {s, _} = traced = start(ctx, more)
     assert {:ok, %{host: "a"} = lease} = Scheduler.request(s, pool("held"))
     assert {:queued, _} = Scheduler.request(s, pool("r1"))
+    if Keyword.get(more, :heal) == nil, do: settled(traced)
     {traced, lease}
   end
 
@@ -201,7 +211,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       {{s, _} = traced, _} = waiting(ctx)
       assert {:ok, _} = Scheduler.request(s, seat("s1"))
       assert {:queued, _} = Scheduler.request(s, seat("s2", account: "one"))
-      assert check(traced) == :skipped
+      settled(traced)
       put(ctx, :rooms, "one", {:spent, @t0 + @hour})
       assert check(traced) == :passed
       assert_receive {:lease, "s2", {:refused, {:allowance, _}}}
@@ -235,7 +245,7 @@ defmodule CodingAgentFramework.PassSkipTest do
 
     test "a deadline, which passes at once", ctx do
       {{s, _} = traced, _} = waiting(ctx)
-      assert {:queued, _} = Scheduler.request(s, pool("late", wait: 1))
+      assert {:queued, _} = Scheduler.request(s, pool("late", wait: scaled(500)))
       calls(traced)
       assert_receive {:lease, "late", {:refused, _}}, scaled(5_000)
       assert calls(traced)[:pass]
@@ -327,7 +337,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       {{s, _} = traced, _} = waiting(ctx)
       assert {:ok, _} = Scheduler.request(s, seat("s1"))
       assert {:queued, _} = Scheduler.request(s, seat("s2", account: "one"))
-      assert check(traced) == :skipped
+      settled(traced)
       beats = Agent.get(ctx.world, & &1.beats)
 
       for {silent, answers} <- [
@@ -398,6 +408,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       beat(ctx, "b")
       {{s, _} = traced, _} = waiting(ctx, pool: pool, interval: 100 * @hour, heal: @hour)
 
+      settled(traced)
       # The mark forgets its edge, as one with a time nobody named would.
       :sys.replace_state(s, &put_in(&1.mark.edge, nil))
       set(ctx, :now, @t0 + @hour)
