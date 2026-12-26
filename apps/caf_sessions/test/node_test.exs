@@ -629,7 +629,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   test "HostSeat rule 10: an end stops a setup, and another agent never waits for one", ctx do
     up = Path.join(ctx.dir, "up")
-    node = start_node(ctx, setup: setup_of(ctx, ": > #{up}; while :; do sleep 1; done"))
+    node = start_node(ctx, setup: setup_of(ctx, ": > #{up}; sleep 180"))
     order(ctx, 1, "start", start(Stream.uuid()))
     exists(up)
     order(ctx, 2, "start", %{start(Stream.uuid()) | "project" => "plain"}, "d2")
@@ -655,7 +655,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       exit 0
     fi
     trap '' TERM; echo $$ > #{first}.new; mv #{first}.new #{first}
-    while :; do sleep 1; done
+    sleep 180
     """
 
     start_node(ctx, setup: setup_of(ctx, script))
@@ -675,7 +675,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   test "HostSeat rule 11: a setup that can't be ended is told left, and gone in the end", ctx do
     # This host's `kill` reaches nothing, as for a process that can't die.
     deaf = put_in(programs().host.kill, program!(true))
-    setup = setup_of(ctx, "while :; do sleep 1; done >/dev/null 2>&1 &")
+    setup = setup_of(ctx, "sleep 180 >/dev/null 2>&1 &")
     node = start_node(ctx, setup: %{setup | programs: deaf})
     order(ctx, 1, "start", start(Stream.uuid()))
     facts = facts_until(ctx, node, &told?(&1, "left", 1))

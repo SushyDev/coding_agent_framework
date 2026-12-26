@@ -5932,6 +5932,21 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   commit. A message that did not go in is passed over once its outcome is stored
   (`PassedOver.tla`), so a resume goes on without it. If it turns up after all, the node tells the
   instance with a `late` fact.
+- **A project's setup on a node** (F-891, `HostSeat.tla`, rules 10 to 12, `Sessions.Setup`,
+  `Sessions.Setups`). A node's config names its `projects`, each with `setup`, `setup_timeout` and
+  `env`. The order carries none of them. A start goes in this order: the worktree is found, the
+  setup's commands run in it, a ref on the host marks them as done, the agent starts. With the mark
+  they do not run again. A resume runs none. A command sees the project's `env` alone. It must bear
+  being run twice, since a setup that was cut begins again from its first command. It must print no
+  secret, since the end of its output is in the refusal of the start. A setup that leaves files that
+  git does not ignore, or moves the branch, refuses the start too, and gets no mark.
+  The node stores each command's process group before the command runs. An end `now` stops the setup,
+  and so does a restart of the node, which then begins it again. A start is refused only once nothing
+  of its setup runs. When that can't be reached, the start is `unknown` and the node carries out no
+  other order of that agent. Only an end is answered, `unknown`, after one more try. The node tries
+  three times, 60 s apart, then tells `left` as below, and looks on. Once the group is gone it tells
+  `gone` with `ran: false`: no agent ever ran. The instance then frees the seat, waits for no head
+  and resumes nothing.
 - **What an unknown end left on a node** (F-891, `HostSeat.tla`, `Recoveries.Ends`). After an end
   that is `unknown`, the process may still run. The node ends it by itself, also while the link is
   down and after a restart, and so it does with an orphan. It ends it by its record alone, the pid

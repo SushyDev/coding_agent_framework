@@ -194,7 +194,8 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {id, start} = ordered(db)
     outcome(db, start, "unknown", "setup_left")
     {:ok, [], _} = fact(db, "left", nil, %{"tries" => 3, "reason" => "not_dead"})
-    assert %{doubt: ["left", 3, "not_dead"], seat: true} = HostSeats.get(db, id)
+    assert %{doubt: doubt, seat: true} = HostSeats.get(db, id)
+    assert JSON.decode!(doubt) == ["left", 3, "not_dead"]
     {:ok, [], _} = fact(db, "gone", nil, %{"exited" => [], "ran" => false})
     assert read(db, id) == %{state: "over", seat: false, reason: "never_ran"}
     # Its end is its base, so no head is waited for.

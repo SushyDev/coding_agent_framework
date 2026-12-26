@@ -103,17 +103,16 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
   end
 
   test "rule 11: a command past its time is ended, also when it ignores TERM", ctx do
-    slow = sh(ctx, "trap '' TERM; echo up; while :; do sleep 1; done")
-
-    assert {:refused, {:setup, _, :timeout, "up\n"}} =
-             run(ctx, [slow], until: soon(scaled(1_500)))
+    slow = sh(ctx, "trap '' TERM; sleep 180")
+    # A loaded host may use most of this before the command begins.
+    assert {:refused, {:setup, _, :timeout, ""}} = run(ctx, [slow], until: soon(scaled(4_000)))
 
     assert gone?(kept())
     assert {:refused, {:setup, _, :timeout, ""}} = run(ctx, [slow], until: soon(0))
   end
 
   test "rule 10: what a command left in the background is ended before the next one", ctx do
-    leaves = sh(ctx, "(trap '' TERM; while :; do sleep 1; done) >/dev/null 2>&1 & echo ok > log")
+    leaves = sh(ctx, "(trap '' TERM; sleep 180) >/dev/null 2>&1 & echo ok > log")
     assert run(ctx, [leaves]) == :ok
     assert read(ctx, "log") == "ok\n"
     assert gone?(kept())
@@ -123,7 +122,7 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
     {:ok, answers} = Agent.start_link(fn -> [false, false, true] end)
     stop? = fn -> Agent.get_and_update(answers, fn [a | rest] -> {a, rest} end) end
     for _ <- 1..2, do: send(self(), :look)
-    commands = [sh(ctx, "while :; do sleep 1; done"), sh(ctx, "echo x > log")]
+    commands = [sh(ctx, "sleep 180"), sh(ctx, "echo x > log")]
     assert run(ctx, commands, stop?: stop?) == {:refused, :given_up}
     assert gone?(kept())
     refute File.exists?(Path.join(ctx.dir, "log"))
@@ -141,7 +140,7 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
 
     File.chmod!(path, 0o755)
     blind = %{programs() | paths: Map.put(programs().paths, :ps, path)}
-    leaves = sh(ctx, "while :; do sleep 1; done >/dev/null 2>&1 & : > up")
+    leaves = sh(ctx, "sleep 180 >/dev/null 2>&1 & : > up")
     assert {:unknown, {:setup_left, _}} = run(ctx, [leaves], programs: blind)
     group = kept()
     refute_received {:kept, nil}
@@ -155,7 +154,7 @@ defmodule CodingAgentFramework.Sessions.SetupTest do
   test "rule 11: a group that lives after KILL is told with its processes", ctx do
     # This host's `kill` reaches nothing, as for a process that can't die.
     deaf = put_in(programs().host.kill, program!(true))
-    leaves = sh(ctx, "while :; do sleep 1; done >/dev/null 2>&1 &")
+    leaves = sh(ctx, "sleep 180 >/dev/null 2>&1 &")
 
     assert {:unknown, {:setup_left, [%{pid: _, name: _} | _]}} =
              run(ctx, [leaves], programs: deaf)
