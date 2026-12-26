@@ -1095,9 +1095,12 @@ defmodule CodingAgentFramework.NodeTest do
     start(ws)
     me = self()
 
-    pair =
-      pair(ctx.dir, "mac", ws, c, fn _db, fact -> send(me, {:fact, fact}) && {:ok, [], []} end)
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
 
+    pair = pair(ctx.dir, "mac", ws, c, hears)
     LinkPair.carry_all(pair)
     made(ctx.dir, c, 7)
     line = &%{agent: "d1", kind: &1, fence: 1, body: %{"uuid" => Stream.uuid(), "text" => &2}}
