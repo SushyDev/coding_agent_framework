@@ -405,9 +405,21 @@ defmodule CodingAgentFramework.Jobs.Table do
     Store.select(db, "jobs INDEXED BY jobs_cloned", @columns, where, [])
   end
 
-  @doc "Writes the row (a map with every column)."
+  # Not `Store.upsert/3`: its `OR REPLACE` would remove another job's row that is in the way of
+  # `jobs_live_key`, where the store must refuse the write. The new `rowid` puts the row last, as
+  # the reads "in the order they were last written" need.
+  @put "ON CONFLICT (id) DO UPDATE SET rowid = (SELECT max(rowid) + 1 FROM jobs), " <>
+         Enum.map_join(@columns -- [:id], ", ", &"#{&1} = excluded.#{&1}")
+
+  @doc """
+  Writes the row (a map with every column) in place of the one with its id. A second row of a
+  live key raises, and changes nothing.
+  """
   @spec put(db, map) :: :ok
-  def put(db, row), do: Store.upsert(db, "jobs", Enum.map(@columns, &{&1, Map.get(row, &1)}))
+  def put(db, row) do
+    Store.insert(db, "jobs", Enum.map(@columns, &{&1, Map.get(row, &1)}), @put)
+    :ok
+  end
 
   @doc """
   A sync's record as the row's `record` keeps it (F-456): the term in base64, which a home
