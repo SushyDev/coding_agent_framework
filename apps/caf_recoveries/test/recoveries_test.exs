@@ -96,9 +96,10 @@ defmodule CodingAgentFramework.RecoveriesTest do
     assert reason == ~s(["sample_too_old",#{age}])
     assert held(ctx, "alpha").status == :unviewed
 
-    # A fresh sample agrees with the last one checked, and its claim takes the row over.
+    # A fresh sample agrees with the last one checked: its claim sets that row aside.
     assert {:ok, %{claimed: [_]}} = Recoveries.check(ctx.recoveries)
-    assert [%{status: "acted", reason: nil, answer: "ok"}] = rows(ctx)
+    assert [skipped, %{status: "acted", reason: nil, answer: "ok"}] = rows(ctx)
+    assert %{status: "skipped", state: nil, reason: ^reason} = skipped
   end
 
   test "a killed server comes back with the viewer", ctx do

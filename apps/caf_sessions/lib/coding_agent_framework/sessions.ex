@@ -589,7 +589,8 @@ defmodule CodingAgentFramework.Sessions do
   label}`, `{:answered, mark}` (an answer to that
   dialog was already marked: never pressed twice, but for a cut one a person cleared,
   `clear_dialog/4`), `:no_inlet`, `{:acts, answer}`, or the `Inlet`'s refusal. Unknown: the
-  `Inlet`'s, once a key may have gone; that answer is never pressed again. Options: `by:`,
+  `Inlet`'s, once a key may have gone; that answer is never pressed again. `{:unknown,
+  :store_busy}` pressed nothing, and the person may answer again. Options: `by:`,
   `at:` (a start's menu's read; nil for the one shown), and the press's call options (F-828):
   `press:` (required: the press bound the tree gives each caller, as `Sessions`' `Inlet`
   answers it, else `{:refused, {:bad, :press}}`), `caller_deadline:` (wall-clock ms on this
@@ -634,7 +635,8 @@ defmodule CodingAgentFramework.Sessions do
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another
   one), `{:answered, mark}`, `{:no_option, choice}`, `:no_inlet`, `{:acts, answer}`, for an
   answer again `{:shown, screen}`, `{:moved, label}` or `{:unread, answer}`, or the `Inlet`'s
-  refusal. Unknown: the `Inlet`'s, once a key may have gone. Options: `by:`, and the press's
+  refusal. Unknown: the `Inlet`'s, once a key may have gone, or `:store_busy`, with nothing
+  pressed. Options: `by:`, and the press's
   call options as `answer_dialog/5` takes them (`press:`, required; `caller_deadline:`;
   `timeout:`; F-828, `Menu.tla`'s Take).
 
@@ -1312,16 +1314,36 @@ defmodule CodingAgentFramework.Sessions do
   def handle_continue(:adopt, state), do: adopt(state)
 
   defp adopt(state) do
-    # A start this process's last life claimed and never answered: its call ended with it. Asked
-    # once: asked again later, it would also cut the claims made since (F-790's new-2).
-    if state.acts do
-      case Acts.interrupt(state.acts, actor(state)) do
-        {:ok, _} -> :ok
-        other -> Logger.warning("sessions: the last life's claims stay open: #{inspect(other)}")
+    # `ActsCut.tla`'s Read (F-949): the newest id, before this life's first claim. A read waits
+    # for no write lock. With no answer there is no bound, so no cut is safe here, and the claims
+    # stay open until the framework's next start.
+    state =
+      case if(state.acts, do: Acts.newest(state.acts), else: {:ok, 0}) do
+        {:ok, upto} ->
+          owing(state, {:cut, upto}, &cut(&1, upto))
+
+        other ->
+          uncut(state, other)
       end
-    end
 
     {:noreply, state |> owing(:adopt, &adopted/1) |> owing(:unmarked, &unmarked/1)}
+  end
+
+  # A start this process's last life claimed and never answered: its call ended with it. An
+  # unknown owes the cut: taken late, or twice, it takes no claim of this life.
+  defp cut(%{acts: nil} = state, _upto), do: state
+
+  defp cut(state, upto) do
+    case Acts.interrupt(state.acts, actor(state), upto: upto) do
+      {:ok, _} -> state
+      {:unknown, _} -> busy!({:unknown, :store_busy})
+      refused -> uncut(state, refused)
+    end
+  end
+
+  defp uncut(state, answer) do
+    Logger.warning("sessions: the last life's claims stay open: #{inspect(answer)}")
+    state
   end
 
   defp adopted(state) do
@@ -2024,9 +2046,12 @@ defmodule CodingAgentFramework.Sessions do
 
           {:noreply, put_in(state.pending[name], %{pending | kind: :end_press, row: row})}
         else
-          # An exit answer already claimed (`{:acts, _}`: its free is owed, F-792) is one a
-          # press cannot take now, as a marked one: SIGTERM, never a refused end (EndEnds).
-          {:refused, {why, _}} when why in [:no_exit, :answered, :acts] ->
+          # An exit answer already claimed (`{:acts, _}`: its free is owed, F-792), or one `Acts`
+          # is too busy to claim, is one a press cannot take now, as a marked one: SIGTERM, never
+          # a refused end (EndEnds).
+          {got, why}
+          when {got, why} == {:unknown, :store_busy} or
+                 (got == :refused and elem(why, 0) in [:no_exit, :answered, :acts]) ->
             case term_dialog(state, name, pending) do
               {:ok, state} -> {:noreply, state}
               unread -> {:reply, {:refused, unread}, state}
@@ -2286,11 +2311,16 @@ defmodule CodingAgentFramework.Sessions do
     act = if(resume, do: :resume, else: :start)
 
     case Acts.claim(state.acts, actor(state), name, nil, act, caller_deadline: by) do
-      {:ok, id} -> {:ok, id}
       {:refused, :caller_gone} = gone -> gone
-      other -> {:refused, {:acts, other}}
+      answer -> claim_answer(answer)
     end
   end
+
+  # What `Acts` answers a claim (F-949): one that met its busy store made nothing, so the call
+  # answers that word, and its caller may ask again.
+  defp claim_answer({:ok, id}), do: {:ok, id}
+  defp claim_answer({:unknown, :store_busy} = busy), do: busy
+  defp claim_answer(other), do: {:refused, {:acts, other}}
 
   defp actor(state), do: "sessions:" <> state.host.name
 
@@ -2398,6 +2428,9 @@ defmodule CodingAgentFramework.Sessions do
 
     {:noreply, owing(state, message, told)}
   end
+
+  def handle_info({:cut, upto} = message, state),
+    do: {:noreply, owing(state, message, &cut(&1, upto))}
 
   def handle_info(:adopt = message, state), do: {:noreply, owing(state, message, &adopted/1)}
   def handle_info(:unmarked = message, state), do: {:noreply, owing(state, message, &unmarked/1)}
@@ -3195,10 +3228,7 @@ defmodule CodingAgentFramework.Sessions do
     taken = %{start: row.started_at, menu: at}
     taken = if prior, do: Map.put(taken, :after, prior["act"]), else: taken
 
-    case Acts.claim(state.acts, by, row.name, taken, :answer_menu) do
-      {:ok, id} -> {:ok, id}
-      other -> {:refused, {:acts, other}}
-    end
+    claim_answer(Acts.claim(state.acts, by, row.name, taken, :answer_menu))
   end
 
   defp answer_act(%{acts: nil}, _by, _name, _taken, _detail), do: {:ok, nil}
@@ -3206,10 +3236,7 @@ defmodule CodingAgentFramework.Sessions do
   defp answer_act(state, by, name, taken, detail) do
     opts = if detail, do: [detail: detail], else: []
 
-    case Acts.claim(state.acts, by, name, taken, :answer_startup, opts) do
-      {:ok, id} -> {:ok, id}
-      other -> {:refused, {:acts, other}}
-    end
+    claim_answer(Acts.claim(state.acts, by, name, taken, :answer_startup, opts))
   end
 
   # The press's answer is a fact once its task ends, so its caller is told first (F-792). The

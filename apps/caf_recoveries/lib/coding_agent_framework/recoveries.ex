@@ -376,7 +376,7 @@ defmodule CodingAgentFramework.Recoveries do
   defp heal_open(state, sym, remedy, act) do
     with {:ok, rows} <-
            Acts.rows(state.acts, actor: state.actor, target: sym.target, state: sym.state) do
-      # A skipped row (a sample too old) is no claim: one taken now takes it over.
+      # A skipped row (a sample too old) is no claim: one taken now sets it aside.
       case Enum.reject(rows, &(&1.status == "skipped")) do
         [] ->
           case may_act(state, remedy) do

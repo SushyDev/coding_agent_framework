@@ -1134,6 +1134,9 @@ the bound. After three in one absence the next one is an unknown like any other:
 claim, and a person is asked (`Break_Remedies_BusyForever`). Any other unknown may have run, so
 its claim is never freed (`Break_Remedies_FreeRan`).
 
+When `Acts` itself is too busy to write the claim, nothing was claimed or resumed. The check then
+answers that unknown, and its timer brings the next check after `again_after:` (F-949).
+
 **A background command outlives its report** (measured on Claude Code 2.1.322, F-184): a
 headless turn that starts a background `Bash` command writes its `result` while the command
 runs, so `Delegates` takes the report then, never held up. The command's end
@@ -1667,6 +1670,15 @@ and a crash is healed by its supervisor, deterministically, from the rows.
     - `Interventions` reads its recorded facts again. A check answers `{:unknown, :store_busy}`.
     - A host's beat asks `Hosts` for its times again. It serves no call. The host has no new
       beat meanwhile, as when it does not answer.
+  - **The cut of a last life's claims has a bound** (F-949, `ActsCut.tla`). A part that restarts
+    closes the claims its last life left open in `Acts`. It reads the newest id in `Acts` first
+    (`Acts.newest/2`, a read, which waits for no write lock), and the cut takes only ids up to
+    it (`Acts.interrupt/3`'s `upto:`). So a cut that met a busy store is tried again later, and
+    leaves the claims of the new life. This needs every claim to have a greater id than the
+    rows before it, so a claim never takes over a `skipped` row: it sets that row aside, as a
+    record with no state, and writes its own. A time would be no bound, since a clock can be
+    set back. `Sessions` serves calls while its cut is owed. `Delegates` claims nothing before
+    its start's step is done, and uses the same bound.
   - A healer (`Recoveries`, `AbsentMains`, `Limits`, `StuckBackgrounds`) logs the answer and
     runs on (`Recoveries.Cut`). It acts on nothing until its restart cut is taken, and each of
     its checks asks for the cut again; its checks come at its interval or its cues, so the next
