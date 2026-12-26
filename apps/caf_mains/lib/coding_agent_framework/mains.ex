@@ -504,8 +504,9 @@ defmodule CodingAgentFramework.Mains do
           allowance: Keyword.get(opts, :allowance, fn _account -> :room end),
           margin: Keyword.get(opts, :limit_margin, @margin),
           check_wait: Keyword.get(opts, :check_wait, @check_wait),
-          # F-932: the rows whose wake at their bound is armed, by id.
-          bounds: MapSet.new(),
+          # F-932: each row's bound whose wake is armed, by id. A newer deadline is a new bound,
+          # so it arms its own wake.
+          bounds: %{},
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           # Per project: the task under way, whether a pull is owed, and the last reason a
           # rename of its old checkout was held back for (recorded once in `Acts`).
@@ -1020,12 +1021,12 @@ defmodule CodingAgentFramework.Mains do
         refuse(s, row, {:unchecked, bound})
         s
 
-      MapSet.member?(s.bounds, row.id) ->
+      Map.get(s.bounds, row.id) == bound ->
         s
 
       true ->
         wake(s, %{row | deadline: bound})
-        %{s | bounds: MapSet.put(s.bounds, row.id)}
+        %{s | bounds: Map.put(s.bounds, row.id, bound)}
     end
   end
 

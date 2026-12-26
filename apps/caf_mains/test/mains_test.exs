@@ -508,6 +508,64 @@ defmodule CodingAgentFramework.MainsTest do
     assert reason == CodingAgentFramework.Store.text({:unchecked, until + 120_000 + 500})
   end
 
+  # F-932: a row's second bound has its own wake. The row cannot tell at its deadline, and its
+  # bound's wake is armed. At that wake a newer limit gives it a new deadline. At that one it
+  # cannot tell again, and with no cue it is still given up at its new bound.
+  test "a main's waiting start that cannot tell at a second deadline is given up at its bound",
+       ctx do
+    t0 = System.monotonic_time(:millisecond)
+    moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
+    more = [clock: moving, check_wait: 1_000, limit_margin: 1_000]
+    ctx = %{ctx | mains_opts: ctx.mains_opts ++ more}
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id}} = Mains.start_main(mains, "app", "app-epic", "Plan it.")
+
+    Process.exit(mains, :kill)
+    deadline = until + 1_000
+    to_deadline = deadline - moving.()
+    Agent.update(ctx.clock, &(&1 + to_deadline))
+    # The newer limit, read at the first bound's wake: its reset comes after that wake.
+    resets = div(deadline + 2_000, 1000) + 1
+    limit = %{"status" => "rejected", "resetsAt" => resets, "rateLimitType" => "five_hour"}
+    fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
+    {:ok, _} = Usage.take(ctx.mains_opts[:usage], "work", fact)
+    second = resets * 1000 + 1_000
+
+    # The first check cannot tell; later ones can, up to the second deadline.
+    {:ok, asked} = Agent.start_link(fn -> 0 end)
+
+    usable = fn _ ->
+      case Agent.get_and_update(asked, &{&1, &1 + 1}) do
+        0 -> {:unknown, :store_busy}
+        _ -> if moving.() >= second, do: {:unknown, :store_busy}, else: :ok
+      end
+    end
+
+    _mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usable, usable)})
+
+    row = fn ->
+      case Starts.get(ctx.starts, id) do
+        %{status: "waiting", deadline: ^second} = row -> {:ok, row}
+        %{status: "refused"} = row -> {:ok, row}
+        row -> {:other, row.status, row.deadline}
+      end
+    end
+
+    assert {:ok, %{status: "waiting"}} = await(row, scaled(10_000))
+
+    refused = fn ->
+      case row.() do
+        {:ok, %{status: "refused"}} = ok -> ok
+        other -> {:waiting, other}
+      end
+    end
+
+    assert {:ok, %{reason: reason}} = await(refused, scaled(10_000))
+    assert reason == CodingAgentFramework.Store.text({:unchecked, second + 1_000})
+  end
+
   # Limit.tla's StartRefusedAtLimit, AnswerWait, a restart that keeps the row, and StartAtReset
   # (F-196): a main's start at a limit is its own row, waiting, and its sender is told once.
   test "a main's start refused at a usage limit waits as its row, and starts at its reset", ctx do
