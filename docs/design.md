@@ -6535,6 +6535,24 @@ agent runs (`hosts:`); every agent is here until a start can go to a host.
   it puts aside no report of a newer run.
 - A build from before this leaves such a row `sending`: its `sent_at` is a time that never comes.
 
+**A `now` order on a node** (F-937, `HostNow.tla`). It is a message that goes in with the answer to the
+agent's next tool call, or as a line at the turn's end when no call comes. The mail sends none yet.
+
+- `Intake` asks `Sessions.Node` in the hook's own process. `Sessions.Node` marks the order `hooked` in
+  its store, `Stream` reads the log to its end and puts the message into the turn that runs, and only
+  then does the text go to the hook. If a step fails, is late or finds the store busy, no text goes, and
+  the call goes on as if there were none.
+- The word of the hook's end settles the order: `done` with `way` `tool_call`, open again when the text
+  surely did not leave, or `unknown`. A mark with no word is `unknown` 12 s after it. By then no text can
+  leave any more. An order that went in as a line is `done` with `way` `line`.
+- Claude Code names no hook's message in its `result`, so the next result of the session is its. No turn
+  is told while a hook has an order. A message that did not go in, or may not have, is in no turn.
+- An `:atomics` number says how many such orders wait on the node. `Intake` holds a `PostToolUse` only
+  while it is above 0. It is set from the store at the start and after each look, never counted. Too
+  low, an order waits for the turn's end. Too high, a call is held for nothing.
+- A subagent's call takes none: its hook's context goes to the subagent. `Intake` knows one by the
+  `agent_id` in the hook's body.
+
 **A held mailbox is never silent** (F-503b, `Stall.tla`'s `ShowHeld`, `HeldShown`,
 `NoSilentExpiry`). `Mailbox.held/2` names, for each agent whose rows wait with none `sending`,
 what holds them and since when: no agent row yet, a move under way, a usage limit and whose (the
@@ -7748,7 +7766,9 @@ section.
   line after its own; a pass becomes a context, the output unchanged. A subagent's call and an
   answer out of shape carry none. The hold keeps the ids it took: `written` settles them
   `:delivered`, a plug that ends after it was handed the answer `:unknown`, and every end
-  before that `:put_back`. A take that raises or does not answer `{:ok, _}` is the row's
+  before that `:put_back`. An `Intake` that comes to the answer past the hold's deadline puts
+  back too. With `waits?` in the map (F-937, a node), a call is held only while it answers true.
+  A take that raises or does not answer `{:ok, _}` is the row's
   `problem`, `["tool_context", …]`, and the answer goes without rows.
 - **A held `SessionStart`** (F-236). With the app's `session_start` callback, each account's
   settings have a `command` `SessionStart` hook (`Intake.start_hook/4`), the waiter's shape:

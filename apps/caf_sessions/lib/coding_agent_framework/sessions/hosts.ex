@@ -81,7 +81,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
            ~w(end_outcome end_reason end_fence)a
   @turn_body ~w(turn report cut size subtype is_error error)a
   @turn ~w(id host agent turn_id fence mine messages)a ++ @turn_body ++ ~w(log_offset at)a
-  @message ~w(message host agent word reason at hand carrier run_over)a
+  @message ~w(message host agent word reason at hand carrier run_over way)a
+  # The orders that carry a message.
+  @messages ~w(message now)
 
   @outcomes ~w(done refused unknown)
   # The words that say that a message went in.
@@ -112,8 +114,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   CREATE TABLE IF NOT EXISTS host_heads (host TEXT NOT NULL, agent TEXT NOT NULL, run TEXT NOT NULL,
     body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (host, agent));
   """
-  # F-929 and F-931, for a store that has the table already.
-  @added [host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT"]]
+  # F-929, F-931 and F-937, for a store that has the table already.
+  @added [host_messages: ["hand INTEGER", "carrier TEXT", "run_over TEXT", "way TEXT"]]
   @indexes """
   CREATE INDEX IF NOT EXISTS host_messages_carried ON host_messages (host, carrier)
     WHERE carrier IS NOT NULL;
@@ -215,7 +217,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp under(db, host, %{kind: kind, fence: fence} = order) do
     case known(db, host, order) do
-      {:ok, %{fence: now}} when kind == "message" and now > fence -> {:refused, {:old_fence, now}}
+      {:ok, %{fence: now}} when kind in @messages and now > fence -> {:refused, {:old_fence, now}}
       {:ok, _} -> :ok
       refused -> refused
     end
@@ -360,8 +362,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     if not stays?, do: set(db, host, order.agent, ended)
   end
 
-  defp settle(db, host, %{kind: "message"} = order, outcome, body) do
-    word(db, host, order.agent, message(order), outcome, body["reason"])
+  # `way` says how a `now` message went in: `tool_call` or `line`.
+  defp settle(db, host, %{kind: kind} = order, outcome, body) when kind in @messages do
+    word(db, host, order.agent, message(order), outcome, body["reason"], body["way"])
     # The give-up came first, so it did not find this message in.
     if outcome == "done" and given_up?(agent(db, host, order.agent), order),
       do: run_over(db, host, order.agent, "given_up", message: message(order))
@@ -404,25 +407,27 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp no_end, do: "end_outcome = NULL, end_reason = NULL, end_fence = NULL"
 
   defp message(%{kind: "start", body: %{"first" => %{"uuid" => uuid}}}), do: uuid
-  defp message(%{kind: "message", body: %{"uuid" => uuid}}), do: uuid
+  defp message(%{kind: kind, body: %{"uuid" => uuid}}) when kind in @messages, do: uuid
   defp message(_order), do: nil
 
-  defp word(_db, _host, _agent, nil, _word, _reason), do: :ok
+  defp word(db, host, agent, message, word, reason, way \\ nil)
+  defp word(_db, _host, _agent, nil, _word, _reason, _way), do: :ok
 
-  defp word(db, host, agent, message, word, reason) do
+  defp word(db, host, agent, message, word, reason, way) do
     carried = "SELECT message FROM host_messages WHERE host = ?1 AND carrier = ?2"
     # `PassedOver.tla`, rule 8.
     stays = if word in ~w(refused unknown), do: " WHERE word IS NOT 'late'", else: ""
 
     for m <- [message | List.flatten(Store.query(db, carried, [host, message]))] do
-      row = [message: m, host: host, agent: agent, word: word, reason: reason, at: now()]
+      said = [word: word, reason: reason, way: way]
+      row = [message: m, host: host, agent: agent, at: now()] ++ said
 
       Store.insert(
         db,
         "host_messages",
         row,
         "ON CONFLICT (message, host) DO UPDATE SET agent = excluded.agent, word = excluded.word, " <>
-          "reason = excluded.reason, at = excluded.at" <> stays
+          "reason = excluded.reason, way = excluded.way, at = excluded.at" <> stays
       )
     end
   end

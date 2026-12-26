@@ -323,7 +323,9 @@ defmodule CodingAgentFramework.Intake do
   characters, before `until` (ms, `System.os_time/1`), asked within `timeout` ms, such as
   `CodingAgentFramework.Mailbox.tool_context/6`; `settle` settles them, such as
   `CodingAgentFramework.Mailbox.settle_tool_context/4`, run in a
-  process of its own; it makes each `PreToolUse` a hold, with or without `pre_tool_use:`),
+  process of its own; it makes each `PostToolUse` a hold, with or without `post_tool_use:`. With
+  `waits?: fun() -> boolean` too, F-937, only while that answers true: it is called in this process
+  at each call, so it reads no more than a number in memory),
   `tool_deadline:` (ms each of the three is waited for, under 8.5 s), `grant_deadline:` (ms an
   allow once's grant waits to be spent once armed, #{@grant_deadline} by default, `grant/4`),
   `waiter_deadline:` (ms a waiter is held, under the waiter hook's
@@ -1387,12 +1389,7 @@ defmodule CodingAgentFramework.Intake do
 
         # With no callback and no `tool_context:` the row is kept, not held: it carries the call's
         # `duration_ms`.
-        store(
-          %{row | hold: state.post_tool_use != nil or state.tool_context != nil},
-          account,
-          from,
-          state
-        )
+        store(%{row | hold: state.post_tool_use != nil or waits?(state)}, account, from, state)
 
       # A session starts again at each resume, clear and compact, with the same session and
       # often the same source: each start is a hold of its own, as a Stop is.
@@ -1778,7 +1775,8 @@ defmodule CodingAgentFramework.Intake do
           ref: ref,
           mon: Process.monitor(pid),
           data: hold_data(kind, row),
-          closed: state.closed and kind == :tool
+          closed: state.closed and kind == :tool,
+          ends: at + state.deadlines[kind]
         }
 
         left = max(at + state.deadlines[kind] - now(), 0)
@@ -1941,15 +1939,18 @@ defmodule CodingAgentFramework.Intake do
   defp post_decider(state, row, stored) do
     callback = state.post_tool_use || fn _event -> :pass end
 
-    case state.tool_context do
-      %{take: take} ->
-        until = stored.deadline - @tool_context_margin
-        fn event -> carried(take, callback.(event), event, until, row) end
-
-      nil ->
-        callback
+    if waits?(state) do
+      until = stored.deadline - @tool_context_margin
+      fn event -> carried(state.tool_context.take, callback.(event), event, until, row) end
+    else
+      callback
     end
   end
+
+  # Whether a tool call may find a `now` row (F-937). With no `waits?:` each one asks.
+  defp waits?(%{tool_context: nil}), do: false
+  defp waits?(%{tool_context: %{waits?: waits?}}), do: waits?.()
+  defp waits?(_state), do: true
 
   defp carried(take, answer, event, until, row) do
     left = until - now()
@@ -2197,28 +2198,38 @@ defmodule CodingAgentFramework.Intake do
           not_held(state, id, hold)
         end
 
-      %{deciding: :owed, owed: step} = hold ->
-        opts = [actor: step.actor, data: hold[:data], problem: step.problem]
-
-        case asked(state, id, hold, step.body, opts, step.blocks) do
-          false ->
-            not_held(state, id, hold)
-
-          :waits ->
-            %{wait_once(state, id, hold, step) | busy_until: nil}
-
-          moved ->
-            body = with true <- moved, do: step.body, else: ({:instead, body} -> body)
-            state = decided_now(state, id, hold, body)
-
-            state =
-              if step.ids == [], do: state, else: put_in(state.holds[id][:tool_context], step.ids)
-
-            %{state | busy_until: nil}
-        end
+      %{deciding: :owed, owed: %{ids: ids} = step} = hold ->
+        if past?(hold, ids),
+          do: owed_end(state, id, hold),
+          else: decided_late(state, id, hold, step)
 
       _ ->
         state
+    end
+  end
+
+  # Whether the text of `now` rows would leave past the hold's deadline. Whoever gave them counts on
+  # it that none does, and calls them unknown some time after (`Sessions.Node`).
+  defp past?(hold, ids), do: ids != [] and now() >= hold.ends
+
+  defp decided_late(state, id, hold, step) do
+    opts = [actor: step.actor, data: hold[:data], problem: step.problem]
+
+    case asked(state, id, hold, step.body, opts, step.blocks) do
+      false ->
+        not_held(state, id, hold)
+
+      :waits ->
+        %{wait_once(state, id, hold, step) | busy_until: nil}
+
+      moved ->
+        body = with true <- moved, do: step.body, else: ({:instead, body} -> body)
+        state = decided_now(state, id, hold, body)
+
+        state =
+          if step.ids == [], do: state, else: put_in(state.holds[id][:tool_context], step.ids)
+
+        %{state | busy_until: nil}
     end
   end
 
@@ -2773,6 +2784,8 @@ defmodule CodingAgentFramework.Intake do
         answer -> {answer, [], nil}
       end
 
+    late? = hold != nil and past?(hold, ids)
+
     case {hold, hold && tool_answer(hold.kind, answer)} do
       # A decision after the deadline, or for a request gone: dropped, never sent (LateDropped).
       {nil, _} ->
@@ -2782,6 +2795,11 @@ defmodule CodingAgentFramework.Intake do
       {%{deciding: _}, _} ->
         settle_tool_context(state, ids, :put_back)
         {:noreply, state}
+
+      # `HostNow.tla`, rule 4: this process came to the answer late, before the deadline's own message.
+      {hold, _} when late? ->
+        settle_tool_context(state, ids, :put_back)
+        {:noreply, release(state, id, hold, "expired")}
 
       {hold, :pass} ->
         settle_tool_context(state, ids, :put_back)

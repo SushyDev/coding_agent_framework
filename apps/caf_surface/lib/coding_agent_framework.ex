@@ -2496,8 +2496,9 @@ defmodule CodingAgentFramework do
   # has a use for yet, then its own.
   defp children(%{c: %{role: :node}} = w, notify) do
     kept = Config.node_parts()
-    host = for {key, _} = part <- host_parts(w, wiring(w, notify)), key in kept, do: part
-    host ++ node_parts(w)
+    x = wiring(w, notify)
+    host = for {key, _} = part <- host_parts(w, x), key in kept, do: part
+    host ++ node_parts(w, x)
   end
 
   defp children(w, notify) do
@@ -2507,7 +2508,7 @@ defmodule CodingAgentFramework do
 
   # What only a node has. The link's store is the node's one file, so a write there and the fact
   # that tells it are one commit.
-  defp node_parts(%{c: c, db: db} = w) do
+  defp node_parts(%{c: c, db: db} = w, %{waiting: waiting}) do
     [
       # The other two start after it: each is looked up at its event, and reads at its own start.
       {:link,
@@ -2548,6 +2549,7 @@ defmodule CodingAgentFramework do
            sessions: pid.(:sessions),
            stream: pid.(:stream),
            press: press(c, w),
+           waiting: waiting,
            launch: &node_launch(c, w, &1),
            tree: &node_git(c, w, pid.(:reaper), :tree, &1, &2),
            left: &Holder.Process.left(w.programs, &1, timeout: 10_000),
@@ -2700,7 +2702,9 @@ defmodule CodingAgentFramework do
       notify: notify,
       notify_every: notify_every,
       marks: marks,
-      read: read
+      read: read,
+      # How many `now` orders wait on a node, over a restart of the part that sets it.
+      waiting: :atomics.new(1, [])
     }
   end
 
@@ -2843,11 +2847,18 @@ defmodule CodingAgentFramework do
            end
          }
 
+         # On a node the orders hold it, and a call is held only while one waits (F-937).
+         node_context = %{
+           waits?: fn -> :atomics.get(x.waiting, 1) > 0 end,
+           take: &Sessions.Node.tool_context(pid.(:orders), &1),
+           settle: &Sessions.Node.settle_tool_context(pid.(:orders), &1, &2)
+         }
+
          opts = [db: db, host: host, notify: notify, agent: agent, project: project]
-         # On a node a tool call with no word is refused, and no `Mailbox` holds a message.
+         # On a node a tool call with no word is refused.
          own =
            if c.role == :node,
-             do: [closed: true],
+             do: [closed: true, tool_context: node_context],
              else: [previous: w.previous, tool_context: tool_context]
 
          {Intake, opts ++ own ++ tools}

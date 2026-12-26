@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     body =
       case kind do
         "start" -> %{"first" => %{"uuid" => "m#{n}", "text" => "hi"}}
-        "message" -> %{"uuid" => "m#{n}", "text" => "hi"}
+        kind when kind in ["message", "now"] -> %{"uuid" => "m#{n}", "text" => "hi"}
         "end" -> %{"how" => "now"}
       end
 
@@ -187,6 +187,27 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       assert word(db, "m2") == [{"mac", "late"}]
       settled(db, again, "done")
       assert word(db, "m2") == [{"mac", "done"}]
+    end
+
+    test "that is a now order has a word that says which way it went in", %{db: db} do
+      ordered(db, order("start", 1))
+      way = fn m -> for(w <- Hosts.words(db, m), do: {w.word, w.way}) end
+
+      for {n, way} <- [{2, "tool_call"}, {3, "line"}] do
+        order = ordered(db, order("now", n))
+        told(db, "done", %{"reason" => nil, "way" => way}, order: order)
+      end
+
+      settled(db, ordered(db, order("now", 4)), "unknown", "tool_call")
+      settled(db, ordered(db, order("message", 5)), "done")
+
+      assert Enum.map(~w(m2 m3 m4 m5), way) ==
+               [[{"done", "tool_call"}], [{"done", "line"}], [{"unknown", nil}], [{"done", nil}]]
+
+      Hosts.fence(db, "mac", "a", 2)
+
+      assert catch_throw(Hosts.orders(db, "mac", [order("now", 6)])) ==
+               {:refused, {:old_fence, 2}}
     end
 
     test "under an older fence is refused, and an end under it goes out", %{db: db} do
