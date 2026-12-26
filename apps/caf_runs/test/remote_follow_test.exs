@@ -792,7 +792,8 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
   end
 
   test "a rerun is never sent while a start of the run may still land: the run is lost", c do
-    # A second host that never answers holds a start of the run, written as `Jobs` would.
+    # A second host that never answers holds an older start of the run, written as `Jobs` would.
+    # The follow reads the last job sent (F-913), so a newer start would be waited for instead.
     far = TestSshd.start(Path.join(c.dir, "far"))
     {:ok, far_programs} = Programs.new(far.host, programs().paths)
     TestSshd.stop(far)
@@ -810,14 +811,14 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     job = Jobs.Table.get(db, "run-toolu_f6")
     later = System.os_time(:millisecond) + 600_000
     other = Path.join(c.dir, "other")
-    pending = %{job | id: "run-toolu_f6-9", host: "far", state: "starting", run: "run-toolu_f6"}
+    pending = %{job | id: "run-toolu_f6-0", host: "far", state: "starting", run: "run-toolu_f6"}
     :ok = Jobs.Table.put(db, %{pending | worktree: other, start_until: later, deadline: later})
     File.write!(gate, "go\n")
 
     assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
     assert_receive {:told, %{run: "run-toolu_f6", what: :lost, line: "ended unknown lost"}}
     refute_received {:told, %{what: :rerun}}
-    assert {:refused, {:no_job, _}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f6-10")
+    assert {:refused, {:no_job, _}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f6-2")
 
     assert {:ok, %{reruns: 0, state: "lost"}} =
              Runs.Follow.row(part(c.tab, :follow), "run-toolu_f6")

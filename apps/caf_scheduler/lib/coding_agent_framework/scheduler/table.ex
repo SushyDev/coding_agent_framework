@@ -341,6 +341,22 @@ defmodule CodingAgentFramework.Scheduler.Table do
   end
 
   @doc """
+  Clears the lost mark of pool lease `id` (F-913: its host has a good beat again): `:cleared`, or
+  `:already` for one not marked, released, or not there.
+  """
+  @spec clear_lost(db, integer) :: :cleared | :already
+  def clear_lost(db, id) do
+    sql =
+      "UPDATE leases SET lost_at = NULL WHERE id = ?1 AND released_at IS NULL " <>
+        "AND lost_at IS NOT NULL RETURNING id"
+
+    case Store.query(db, sql, [id]) do
+      [[^id]] -> :cleared
+      [] -> :already
+    end
+  end
+
+  @doc """
   Sets unreleased lease `id`'s `unknown_since` to `since` (ms, or nil to end the line of
   unknown answers, F-442): `:ok`, or `:already` when it is released or there is no such lease.
   """

@@ -194,25 +194,31 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   end
 
   @doc """
-  The leases on an expired pool host at `now`, `{lose, release}`: `lose` the unreleased ones not
-  yet marked lost, `release` those whose host has been expired for `bound` ms (`host_lost`). A
-  lease on a host with no beat row is in neither.
+  What the beats at `now` say of the pool leases, `{lose, clear, release}`: `lose` the unreleased
+  ones on an expired host not yet marked lost, `clear` those marked lost whose host has a good
+  beat again (F-913), `release` those whose host has been expired for `bound` ms (`host_lost`).
+  A lease on a host with no beat row is in none.
 
       iex> beat = %{host: "a", expires_at: 300}
       iex> l = %{id: 1, host: "a", lost_at: nil}
       iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [l], 299, 1_000)
-      {[], []}
+      {[], [], []}
       iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [l], 300, 1_000)
-      {[l], []}
+      {[l], [], []}
       iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [l], 1_300, 1_000)
-      {[l], [l]}
+      {[l], [], [l]}
+      iex> marked = %{l | lost_at: 200}
+      iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [marked], 299, 1_000)
+      {[], [marked], []}
   """
-  @spec lost([map], [map], integer, pos_integer) :: {[map], [map]}
+  @spec lost([map], [map], integer, pos_integer) :: {[map], [map], [map]}
   def lost(beats, leases, now, bound) do
     expires = Map.new(beats, &{&1.host, &1.expires_at})
-    expired = for l <- leases, at = expires[l[:host]], now >= at, do: {l, at}
+    known = for l <- leases, at = expires[l[:host]], do: {l, at}
+    {expired, good} = Enum.split_with(known, fn {_l, at} -> now >= at end)
 
     {for({l, _} <- expired, l.lost_at == nil, do: l),
+     for({l, _} <- good, l.lost_at != nil, do: l),
      for({l, at} <- expired, now >= at + bound, do: l)}
   end
 
