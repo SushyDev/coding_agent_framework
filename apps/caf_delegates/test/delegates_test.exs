@@ -13,8 +13,9 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   @moduledoc false
   # Plays `Transcripts` for a settle's walk (F-344): the one read of all rows (F-927) finds
   # nothing new at once, but while armed the next `text`, which each running row's step asks for
-  # itself, is held and announced to the test, which releases it unanswered. Every other read
-  # answers unknown.
+  # itself, is held and announced to the test, which releases it unanswered. A row's step whose
+  # text was not read asks for it once more (its report, then its later turns): that one is not
+  # held, so each hold is another row's. Every other read answers unknown.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
@@ -25,7 +26,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   @impl true
   def init(test) do
     :ok = CodingAgentFramework.DelegatesTest.Interval.stated()
-    {:ok, %{test: test, hold: true, held: nil}}
+    {:ok, %{test: test, hold: true, held: nil, row: nil}}
   end
 
   @impl true
@@ -37,9 +38,10 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   def handle_call({:by, _deadline, {:read, _sessions}}, _from, s),
     do: {:reply, {:ok, %{ids: [], failed: []}}, s}
 
-  def handle_call({:by, _deadline, {:text, _, _, _}}, from, %{hold: true} = s) do
+  def handle_call({:by, _deadline, {:text, row, _, _}}, from, %{hold: true, row: last} = s)
+      when row != last do
     send(s.test, {:holding, self()})
-    {:noreply, %{s | hold: false, held: from}}
+    {:noreply, %{s | hold: false, held: from, row: row}}
   end
 
   def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
@@ -3699,9 +3701,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{report: "taken"} = state} = between.(&Delegates.fix_state(&1, "main", name))
 
     # The stop's act, the same way: answered while the settle holds at a later row.
-    # One whose answer ran out may have ended the delegate, and `between/4` asks again.
-    assert {:ok, stopped} = between.(&Delegates.fix(&1, "main", name, :end, state))
-    assert stopped in [:stopped, :already_stopped]
+    assert {:ok, :stopped} = between.(&Delegates.fix(&1, "main", name, :end, state))
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
 
     {:ok, _} =
@@ -3751,9 +3751,8 @@ defmodule CodingAgentFramework.DelegatesTest do
       end)
 
     {:ok, _} = await(fn -> queued(delegates) end)
-    assert {:ok, %{id: id, name: name}, rows} = answered_between(delegates, task, standin, 1)
-    # Its two calls (the bound it asks first, F-901, then the start) at one boundary or two, the
-    # answer of its call of `Sessions` at a later one.
+    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, standin, 1)
+    # Its call at one boundary, the answer of its call of `Sessions` at a later one.
     assert rows <= 3 and rows < length(running)
     assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
     assert status in ~w(starting running)
@@ -4258,16 +4257,6 @@ defmodule CodingAgentFramework.DelegatesTest do
     if Enum.any?(messages, &match?({:"$gen_call", _, _}, &1)), do: {:ok, :queued}
   end
 
-  # The answer of a task or of a lease waits in the queue of `delegates`.
-  defp answer_queued?(delegates) do
-    {:messages, messages} = Process.info(delegates, :messages)
-
-    Enum.any?(
-      messages,
-      &(match?({ref, _} when is_reference(ref), &1) or match?({:lease, _, _}, &1))
-    )
-  end
-
   # A finished interactive delegate of `main` with its report taken, written to the test's own
   # tables as a finished delegate leaves them, its agent row `status`. Answers its row's id.
   defp finished_row(ctx, name, status) do
@@ -4340,26 +4329,16 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Lets the held row go, one at a time, until the task's call is answered: the answer and how
   # many rows were let go first. A call that waited behind the whole settle is not answered
-  # while a row is held, so it would run out of the six rows. A held row goes only once the task
-  # is done, or what it needs served next is in the queue of `delegates`: the start's call of
-  # `Sessions` takes as long as the host makes it.
-  defp answered_between(delegates, task, standin, rows) do
+  # while a row is held, so it would run out of the six rows.
+  defp answered_between(task, standin, rows) do
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
 
     receive do
       {:holding, ^standin} ->
-        moved = fn ->
-          if not Process.alive?(task.pid) or answer_queued?(delegates),
-            do: {:ok, :moved},
-            else: queued(delegates)
-        end
-
-        {:ok, _} = await(moved, fn _ -> true end, 70_000)
-
-        case Task.yield(task, 0) do
+        case Task.yield(task, 5_000) do
           {:ok, {:ok, answer}} -> {:ok, answer, rows}
           {:ok, other} -> {:not_started, other}
-          nil when rows < 6 -> answered_between(delegates, task, standin, rows + 1)
+          nil when rows < 6 -> answered_between(task, standin, rows + 1)
           nil -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
         end
     after
