@@ -77,7 +77,8 @@ kill_after() {
   (
     nap=''
     trap '[ -z "$nap" ] || kill "$nap" 2>/dev/null; exit 0' TERM
-    sleep "$1" &
+    # A timer that is ended as it starts can leave its sleep behind, so that has no output to hold open.
+    sleep "$1" >/dev/null 2>&1 &
     nap=$!
     wait "$nap"
     [ "${2:-}" = open ] && [ -e "$node/open" ] && exit 0

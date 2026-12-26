@@ -161,20 +161,31 @@ this, so it holds for any program the app names, and for a node that hangs. The 
 start, as a crash of the node does. A watcher and a keeper that are both killed at once are not covered:
 then the node stays. On Linux systemd kills what is left of the service.
 
+**Two faults that the tests on macOS showed.**
+
+- The node's agent held the lock on `running`, so the next keeper waited 60 s and gave up. The node was
+  started by `/bin/sh -c 'exec "$@" 3<&- 6>&- 8>&-'`. On macOS that shell is bash 3.2.57. `lsof` on a program
+  started so showed copies of all three files, as descriptors 10, 11 and 12. With a closing `exec` of its own
+  before it there was none, and with bash 5.3.20 there was none either. Now the keeper's own shell closes them
+  and becomes the node. That shell must be a new bash, which the script's header says.
+- A timer that was ended as it started could leave its `sleep` behind, with the keeper's output open. The
+  keeper itself ended in time, but who reads its output waited up to 60 s for the end: 6 of 150 stops by
+  hand on Linux. Now that `sleep` has no output: 0 of 600. One that is left holds no lock and ends by itself.
+
 **What it does not hold:** the keeper is one step, so a power loss between its writes is not in it. 6a-2
 writes `failed` before the link, and `began` last, and tests a stop between each two.
 
-**Checked** with `bin/check-model NodeRelease` (21 of 21) and `bin/check-model NodeSwitch` (9 of 9; only a
+**Checked** with `bin/check-model NodeRelease` (22 of 22) and `bin/check-model NodeSwitch` (9 of 9; only a
 comment changed there). Each break fails by the rule it stands beside in the table.
 
 | Configuration | Distinct states | Depth |
 |---|---|---|
-| `Two`: two callers, two releases that are fine | 83,630 | 36 |
-| `Same`: two callers, one release | 23,993 | 21 |
-| `Bad`: one never comes up, the other ends before its hello | 86,012 | 41 |
-| `BadThenGood`: one never comes up, the other is fine | 88,087 | 35 |
-| `FirstDeploy`: nothing to go back to | 104,039 | 33 |
-| `Flaky`: a first release that fails and is good later, with three faults | 116,136 | 26 |
+| `Two`: two callers, two releases that are fine | 90,570 | 36 |
+| `Same`: two callers, one release | 26,133 | 20 |
+| `Bad`: one never comes up, the other ends before its hello | 94,092 | 41 |
+| `BadThenGood`: one never comes up, the other is fine | 96,103 | 35 |
+| `FirstDeploy`: nothing to go back to | 118,808 | 32 |
+| `Flaky`: a first release that fails and is good later, with three faults | 124,792 | 26 |
 
 Each other one has at most two faults, and all have `MaxTries` 2. Each takes a few seconds.
 
