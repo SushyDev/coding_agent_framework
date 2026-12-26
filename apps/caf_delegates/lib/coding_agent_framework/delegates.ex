@@ -221,6 +221,9 @@ defmodule CodingAgentFramework.Delegates do
   # F-355: what a settle's row step may take in all, its reads together, by default: half a
   # fix's state read, so a read that waited out one row still has half its bound left.
   @row_budget 7_500
+  # F-927: what each of a settle's three shared reads may take, by default: for all its rows at
+  # once, so longer than a row's, and still less than the 15 s a fix's call waits.
+  @read_bound 10_000
   # F-860: a settle that runs longer than this (ms), by default, logs its length, the queue it
   # left and where its time went (F-903).
   @long_settle 10_000
@@ -859,6 +862,12 @@ defmodule CodingAgentFramework.Delegates do
           stall_bound: Keyword.get(opts, :stall_bound),
           name_room: Keyword.get(opts, :name_room),
           row_budget: Keyword.get(opts, :row_budget, @row_budget),
+          # F-927 (`share/4`): what the steps of the settle under way share, by `:places`, `:files`
+          # and `:mail`, each `:unread` when its part did not answer, nil outside a walk; and how
+          # many settles in a row each part has not answered.
+          read_bound: Keyword.get(opts, :read_bound, @read_bound),
+          shared: nil,
+          silent: %{},
           # The end of the bound the step under way reads within (`bounded/3`): a row's in a
           # settle, or a fix's call's; nil between them, when each read takes a step's 5 s.
           ends: nil,
@@ -1998,6 +2007,7 @@ defmodule CodingAgentFramework.Delegates do
            s = %{s | pass: %{left: s.finished_budget, unread: false}, untold: false},
            {signs, s} = SettleTime.look(length(rows), fn -> look(s, rows, agents) end),
            walk = Enum.filter(rows, &owed?(s, :row, &1)),
+           s = share(s, walk, idle_rows(s, rows), agents),
            {:ok, s} <- steps(s, in_turn(s, walk), &serve_fixes(walk_row(&2, &1, signs))) do
         # The rows read for the own turns are this settle's alone.
         s = Map.delete(s, :rows)
@@ -2005,9 +2015,142 @@ defmodule CodingAgentFramework.Delegates do
         Skip.write(__MODULE__, s, fn -> tell_starts(s) end)
       end
 
-    # The rows read for the own turns are this settle's alone, a stopped one's too.
+    # The rows read for the own turns are this settle's alone, a stopped one's too, and so is
+    # what its rows shared: a row it did not reach reads anew at the next (F-927).
     {_ok_or_busy, s} = settled
-    s |> Map.delete(:rows) |> unread_again()
+    %{s | shared: nil} |> Map.delete(:rows) |> unread_again()
+  end
+
+  # F-927 (`RowMoves.tla`'s PassReplies, PassFiles, PassMail): what the picked rows' steps read
+  # of another process is read once for all of them, before the first step. On a host with 30
+  # live delegates each step asked the same three processes for itself, and waited behind their
+  # other callers each time.
+  #
+  # The order is each step's own: how far each transcript is read, then the session files, then
+  # `Mailbox`. A step decides on these that nothing is due, or that something may be. What it
+  # then does for good it reads again first (`acted/4`, `unmoved?/2`, `own_end_step/4`, a seat's
+  # `closing`, a due notice): these reads are older than the step (TrustReply, TrustGone,
+  # EndFromPass). A row, its agent and its hook events are always read at the step.
+  #
+  # Each read answers row by row, so a transcript or an account not read leaves its own rows
+  # owed. A part that does not answer at all leaves every row that asks it owed, and brings the
+  # next settle `@rest` after. Each has `read_bound:`, and a call queued meanwhile is served
+  # after each.
+  defp share(s, walk, idle, agents) do
+    idle = if s.idle_bound || s.stall_bound, do: idle, else: []
+    live = fn rows -> for row <- rows, agent = agents[row.name], do: {row, agent} end
+    {walk, idle} = {live.(walk), live.(idle)}
+
+    turns = for {row, agent} <- walk, reads_turns?(s, row, agent), do: agent
+    s = shared(%{s | shared: %{}}, :places, turns, &read_places/2)
+
+    asked = for {_row, agent} <- walk ++ idle, how(agent) == :interactive, do: agent.account
+    accounts = if s.registry, do: Enum.uniq(asked), else: []
+    s = shared(s, :files, accounts, &read_files/2)
+
+    finished = for {%{status: "finished"} = row, _agent} <- walk, do: row
+    quiet = for {row, agent} <- idle, may_idle?(s, agent), do: row
+    shared(s, :mail, finished ++ quiet, &read_mail/2)
+  end
+
+  defp shared(s, _part, [], _read), do: s
+
+  defp shared(s, part, of, read) do
+    at = s.clock.()
+    found = read.(%{s | ends: now() + s.read_bound}, of)
+    s = put_in(s.shared[part], found)
+
+    s = if found == :unread, do: part_unread(rest_again(s, at), part), else: part_read(s, part)
+    serve_fixes(s)
+  end
+
+  defp part_read(s, part), do: %{s | silent: Map.delete(s.silent, part)}
+
+  # Twice in a row is no slow moment: every row that asks it is still owed. Said once, until it
+  # answers again.
+  defp part_unread(s, part) do
+    silent = Map.update(s.silent, part, 1, &(&1 + 1))
+
+    if silent[part] == 2 do
+      Logger.warning(
+        "Delegates: a settle's one read of #{part_name(part)} was not answered twice in a row; " <>
+          "every row that needs it waits for the next"
+      )
+    end
+
+    %{s | silent: silent}
+  end
+
+  defp part_name(:places), do: "the transcripts"
+  defp part_name(:files), do: "the session files"
+  defp part_name(:mail), do: "Mailbox"
+
+  # The rows whose step reads a transcript: a running one's report, a settled one's later turns.
+  defp reads_turns?(s, row, agent) do
+    how(agent) == :interactive and is_binary(agent.session_id) and
+      not Agents.ended?(agent) and not Agents.moving?(agent) and
+      (row.status == "running" or
+         (row.status in ~w(finished failed) and not rests?(s, row, rest_key(s, row, agent))))
+  end
+
+  # The idle step asks `Mailbox` only of a delegate whose turn has ended.
+  defp may_idle?(s, agent),
+    do: Agents.headless?(agent) or match?({:ok, true}, interactive_turn(s, agent))
+
+  # How far each of these agents' transcripts is read, by account and session: `{:ok, place}`,
+  # `place` nil when the reader has none of it, or `:unread` for one it could not read.
+  defp read_places(s, agents) do
+    paths = Map.new(agents, &{place_key(&1), transcript_path(s, &1)})
+    sessions = for {{account, sid}, {:ok, path}} <- paths, do: {account, sid, path}
+    read = &Transcripts.read(s.transcripts, sessions, timeout: &1)
+
+    with {:ok, %{failed: failed}} <- bounded(s, :transcript_read, read),
+         reached when is_map(reached) <- places(s) do
+      cut = for {account, sid, _why} <- failed, into: MapSet.new(), do: {account, sid}
+
+      Map.new(paths, fn {key, path} ->
+        read? = match?({:ok, _}, path) and key not in cut
+        {key, if(read?, do: {:ok, reached[key]}, else: :unread)}
+      end)
+    else
+      _unread -> :unread
+    end
+  end
+
+  defp place_key(agent), do: {agent.account, agent.session_id}
+
+  # The session files of these accounts, each `:unread` when its rows were not.
+  defp read_files(s, accounts) do
+    case registry_read(s) do
+      {:ok, _} -> Map.new(accounts, &{&1, account_files(s, &1)})
+      _unread -> :unread
+    end
+  end
+
+  # The rows open to each of these rows' delegates, and the answer to each one's brief.
+  defp read_mail(s, rows) do
+    names = Enum.uniq(for row <- rows, do: row.name)
+    keys = for %{brief_uuid: key} when is_binary(key) <- rows, uniq: true, do: key
+
+    case bounded(s, :mailbox, &Mailbox.due(s.mailbox, names, keys, timeout: &1)) do
+      {:ok, mail} -> mail
+      _unread -> :unread
+    end
+  end
+
+  # A row's transcript as the settle's one read left it; `:none` when that read was not for it.
+  defp place(%{shared: %{places: %{} = places}}, agent),
+    do: Map.get(places, place_key(agent), :none)
+
+  defp place(%{shared: %{places: :unread}}, _agent), do: :unread
+  defp place(_s, _agent), do: :none
+
+  # The state in which a row's transcript is read once, for a step outside the walk or a row
+  # whose session the walk's one read did not know. Its other reads are then its own.
+  defp pin(s, agent) do
+    if is_binary(agent.session_id) and place(s, agent) == :none,
+      do: %{s | shared: %{places: read_places(s, [agent])}},
+      else: s
   end
 
   # F-877 (`RowMoves.tla`'s Look): every row's signs, read once before the first step, and the
@@ -2204,6 +2347,11 @@ defmodule CodingAgentFramework.Delegates do
   # ask writes only that row's seat fields, which its step reads again. A resume, a cue and any
   # other message still wait for the settle's end. `Team.tla`'s RowWalked, ReadInBound,
   # StartQueues and SeatQueues.
+  #
+  # F-927: nothing served here reads what the walk's rows share: it acts, and that is older.
+  defp serve_fixes(%{shared: %{} = shared} = s),
+    do: %{serve_fixes(%{s | shared: nil}) | shared: shared}
+
   defp serve_fixes(s) do
     pending = s.pending
 
@@ -2701,9 +2849,6 @@ defmodule CodingAgentFramework.Delegates do
 
   defp idle(s, rows, signs) do
     now = s.clock.()
-    {files, s} = pass_files(s, rows)
-    unread? = Enum.any?(files, &match?({_account, :unread}, &1))
-    s = serve_fixes(if(unread?, do: rest_again(s, now), else: s))
 
     # F-757: each row is a step, so a busy store keeps what was served after the rows before it.
     # A pass it stops keeps the entries of the rows it did not reach.
@@ -2711,7 +2856,7 @@ defmodule CodingAgentFramework.Delegates do
       key = {:idle, row.id}
 
       idled = fn ->
-        {entry, s} = idle_step(s, row_now(s, row.id), files, now)
+        {entry, s} = idle_step(s, row_now(s, row.id), now)
         s = if unanswered?(entry, now), do: untold(s), else: s
         if entry, do: put_in(s.idle[row.id], entry), else: drop_idle(s, row.id)
       end
@@ -2733,40 +2878,21 @@ defmodule CodingAgentFramework.Delegates do
   defp unanswered?(%{told: false, at: at}, now) when is_integer(at), do: at <= now
   defp unanswered?(_entry, _now), do: false
 
-  # The session files of the pass's interactive rows, by account, each `:unread` when its read
-  # did not answer. A pass of headless rows reads none.
-  defp pass_files(s, rows) do
-    accounts =
-      for row <- rows, agent = agent(s, row), not Agents.headless?(agent), do: agent.account
-
-    case Enum.uniq(accounts) do
-      [] -> {%{}, s}
-      accounts -> budgeted(s, nil, "the idle pass's first read", &{read_files(&1, accounts), &1})
-    end
-  end
-
-  defp read_files(s, accounts) do
-    case registry_read(s) do
-      {:ok, _} -> Map.new(accounts, &{&1, account_files(s, &1)})
-      _unread -> Map.new(accounts, &{&1, :unread})
-    end
-  end
-
   # Kept as `again_at`, which any settle that ends answers. A sooner one stays. Not the least
   # wait: a read that keeps failing would bring a whole settle each second (F-860b).
   defp rest_again(s, now), do: %{s | again_at: min(s.again_at || now + @rest, now + @rest)}
 
-  defp idle_step(s, %{status: "running"} = row, files, now),
-    do: budgeted(s, row, " in the idle pass", &{idle_row(&1, row, files, now), &1})
+  defp idle_step(s, %{status: "running"} = row, now),
+    do: budgeted(s, row, " in the idle pass", &{idle_row(&1, row, now), &1})
 
-  defp idle_step(s, _ended, _files, _now), do: {nil, s}
+  defp idle_step(s, _ended, _now), do: {nil, s}
 
-  defp idle_row(s, row, files, now) do
+  defp idle_row(s, row, now) do
     agent = agent(s, row)
-    first = idle_state(s, row, agent, files)
+    first = idle_state(s, row, agent, :first)
 
     case notice_due(s, row, first, now) do
-      true -> idle_entry(s, row, agent, idle_state(s, row, agent, :now), now)
+      true -> idle_entry(s, row, agent, idle_state(%{s | shared: nil}, row, agent, :now), now)
       false -> idle_entry(s, row, agent, first, now)
       :rests -> s.idle[row.id]
     end
@@ -2859,21 +2985,22 @@ defmodule CodingAgentFramework.Delegates do
 
   # `{:idle, offset, nil}`; `{:stall, offset, why}` for a row that is not idle, `why` what the
   # stall notice names; `:busy` while a move is under way; or `:unread` when a read failed or ran
-  # out of the row's budget. `files`: the pass's first read, by which a stall names no lease
-  # wait; or `:now`, which reads this row's files and its lease waits again, before a notice.
-  defp idle_state(s, row, agent, files) do
+  # out of the row's budget. `read`: `:first`, on what the settle's rows share, by which a stall
+  # names no lease wait; or `:now`, with nothing shared, which reads this row's files, its rows
+  # in `Mailbox` and its lease waits again, before a notice.
+  defp idle_state(s, row, agent, read) do
     with false <- Agents.moving?(agent) and :busy,
          {:ok, fold} <- followed(s, agent),
-         {:ok, turn} <- turn_state(s, agent, fold, files),
+         {:ok, turn} <- turn_state(s, agent, fold),
          held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
          {:ok, open} <- if(turn == :ended, do: open_to(s, row), else: {:ok, []}) do
       mark = Stream.Fold.progress(fold)
       why = %{turn: turn, held: held, open: length(open), retrying: fold[:retrying]}
 
       cond do
-        turn != :ended -> waited(s, row, mark, why, files)
+        turn != :ended -> waited(s, row, mark, why, read)
         open == [] -> {:idle, mark, nil}
-        true -> waited(s, row, mark, why, files)
+        true -> waited(s, row, mark, why, read)
       end
     else
       :busy ->
@@ -2888,7 +3015,7 @@ defmodule CodingAgentFramework.Delegates do
   # F-722, F-918 (`Watchdog.tla`'s WaitNotStall): a delegate whose run waits in the queue, or
   # whose job goes on, is not stalled, so it has no stall state (`{:wait, offset, open}`, never
   # told). Otherwise its stall counts from its last run's end (`after`), if that came later.
-  defp waited(_s, _row, offset, why, files) when is_map(files), do: {:stall, offset, why}
+  defp waited(_s, _row, offset, why, :first), do: {:stall, offset, why}
 
   defp waited(s, row, offset, why, :now) do
     case open_runs(s, row) do
@@ -2909,10 +3036,10 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # The turn's state by `Sessions.Turn`'s rule for its kind, `:ended` once it has ended.
-  defp turn_state(s, agent, fold, files) do
+  defp turn_state(s, agent, fold) do
     if Agents.headless?(agent),
       do: {:ok, SessionsTurn.headless(agent, fold)},
-      else: with({:ok, turn} <- interactive_state(s, agent, files), do: {:ok, ended_state(turn)})
+      else: with({:ok, turn} <- interactive_state(s, agent), do: {:ok, ended_state(turn)})
   end
 
   defp ended_state(turn) when turn in [:idle, :ended], do: :ended
@@ -2922,7 +3049,7 @@ defmodule CodingAgentFramework.Delegates do
   # `Stream` fold, an interactive one's session file (`interactive_turn/2`). A session file not
   # read is `:unread`, not a turn that runs, so it keeps the idle state's time.
   defp ended_turn(s, agent, fold),
-    do: with({:ok, turn} <- turn_state(s, agent, fold, :now), do: {:ok, turn == :ended})
+    do: with({:ok, turn} <- turn_state(s, agent, fold), do: {:ok, turn == :ended})
 
   defp tell(s, row, agent, :idle, offset, nil, ms) do
     text =
@@ -3089,9 +3216,15 @@ defmodule CodingAgentFramework.Delegates do
   # end with nothing new is finished, not cut: neither rests. Every other row's read is as
   # before, and has no rest key.
   defp later_read(s, row, agent) do
-    if placed?(row, agent),
-      do: placed_turns(s, row, agent),
-      else: {:read, later_turns(s, row, agent)}
+    reads? = how(agent) == :interactive and not Agents.ended?(agent)
+    pinned = if reads?, do: pin(s, agent), else: s
+
+    {read, after_read} =
+      if placed?(row, agent),
+        do: placed_turns(pinned, row, agent),
+        else: {:read, later_turns(pinned, row, agent)}
+
+    {read, %{after_read | shared: s.shared}}
   end
 
   defp evented?(_s, _row, nil), do: false
@@ -3159,10 +3292,15 @@ defmodule CodingAgentFramework.Delegates do
         :waiting -> s
       end
     else
-      :interactive -> s |> settle_interactive(row, agent) |> later_turns(row, agent)
+      :interactive -> interactive_row(s, row, agent)
       {:not_taken, why} -> not_taken(s, row, why)
       _unread -> s
     end
+  end
+
+  defp interactive_row(s, row, agent) do
+    settled = s |> pin(agent) |> settle_interactive(row, agent) |> later_turns(row, agent)
+    %{settled | shared: s.shared}
   end
 
   # F-893: `Sessions` checks a headless start before its turn is read here. A process with its
@@ -3443,7 +3581,7 @@ defmodule CodingAgentFramework.Delegates do
 
       case kept(s, row, :place, stamp) do
         {:ok, at} when at == place.read.offset ->
-          {:read, tell_placed(s, row, agent, {path, nil}, place, [])}
+          {:read, tell_placed(s, row, agent, {path, nil}, place, [], true)}
 
         _none ->
           read_place(s, row, agent, {path, stamp}, place, mark)
@@ -3488,7 +3626,8 @@ defmodule CodingAgentFramework.Delegates do
 
     case placed_texts(s, row, read, place, closed) do
       {:ok, closed} ->
-        s = tell_placed(s, row, agent, read, place, closed)
+        {_path, chunk} = read
+        s = tell_placed(s, row, agent, read, place, closed, chunk.at_end)
         {Enum.all?(closed, &(not due?(s, row, place, &1))), s}
 
       :not_read ->
@@ -3496,10 +3635,12 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp tell_placed(s, row, agent, read, place, closed) do
+  # The turn open at the place is the session's last only at the file's end: short of it, the
+  # lines still to read may go on with it, and its session's state is not that turn's.
+  defp tell_placed(s, row, agent, read, place, closed, at_end?) do
     open =
-      case Fold.open_turn(place) do
-        nil -> []
+      case at_end? && Fold.open_turn(place) do
+        none when none in [nil, false] -> []
         t -> ended_turns(s, row, agent, [Map.put(t, :closed, false)])
       end
 
@@ -3617,12 +3758,13 @@ defmodule CodingAgentFramework.Delegates do
 
   # Only the last turn can be open: a later turn closes each before it. It has ended once its
   # session reads idle or its process is gone. The session is read only while that turn still
-  # holds a message to answer or a turn of its own to tell.
+  # holds a message to answer or a turn of its own to tell. F-927: that turn's last reply is
+  # handed on only when the transcript has not moved since it was read (`unmoved?/2`).
   defp ended_turns(s, row, agent, turns) do
     {closed, open} = Enum.split_with(turns, & &1.closed)
 
     if open != [] and Enum.any?(open, &pending?(s, row, &1)) and
-         (Agents.free?(agent) or turn_ended?(s, agent)),
+         (Agents.free?(agent) or turn_ended?(s, agent)) and unmoved?(s, agent),
        do: turns,
        else: closed
   end
@@ -3679,13 +3821,19 @@ defmodule CodingAgentFramework.Delegates do
   # The transcript from the report's turn's marked line, which `turn_of/3` found.
   defp report_turn(s, agent, uuid) do
     with at when is_integer(at) <- Map.get(s.marks, {agent.session_id, uuid}),
-         {:ok, %{bytes: bytes} = text} <-
-           bounded(
-             s,
-             :transcript_text,
-             &Transcripts.text(s.transcripts, agent.account, agent.session_id, at, timeout: &1)
-           ),
+         {:ok, %{bytes: bytes} = text} <- text_from(s, agent, at),
          do: {:ok, bytes, text[:folded] == true}
+  end
+
+  # A transcript's text from byte `from`, up to where the step's one read of it came
+  # (`RowMoves.tla`'s ReplyNow): the session files were read after that, so a reply written
+  # since would be newer than the turn end they show. `:past` when `from` is not before it.
+  defp text_from(s, agent, from) do
+    max = with {:ok, %{offset: at}} <- place(s, agent), do: at - from, else: (_ -> nil)
+    {t, sid} = {s.transcripts, agent.session_id}
+    text = &Transcripts.text(t, agent.account, sid, from, max: max, timeout: &1)
+
+    if max != nil and max <= 0, do: :past, else: bounded(s, :transcript_text, text)
   end
 
   # `s` is the read's own state, which a transcript read may have changed (its marks, F-222).
@@ -3733,40 +3881,26 @@ defmodule CodingAgentFramework.Delegates do
         do: turn_of(s, row, agent, row.resume_uuid),
         else: {brief, s}
 
-    with {:ok, brief} <- brief,
-         {:ok, turn} <- turn,
-         # A turn that ended at a usage limit (F-187's new-2): neither a finish nor a kill. Its
-         # reply is the limit's line, and its process may be gone at the limit; the healer's
-         # word goes on with the turn (`go_on/5`), whose reply is the report.
-         false <- acts?(agent, turn) and interactive_limit(s, agent) != :none do
+    with {:ok, brief} <- brief, {:ok, turn} <- turn do
       reply = with {:ok, %{reply: text}} when is_binary(text) <- turn, do: text, else: (_ -> nil)
       open = with {:ok, %{open: [_ | _] = open}} <- turn, do: open, else: (_ -> [])
       drops = progress_keys(s, turn)
+      report = &finish(&1, row, "finished", {:reply, reply, %{}}, "turn_end", drops)
 
       cond do
-        # F-543: its process gone with background work open, no turn will close the chain.
-        open != [] and Agents.free?(agent) ->
-          notice = {:notice, open_notice(row, reply, open, :gone)}
-          finish(s, row, "finished", notice, "open_work", drops)
-
-        reply && Agents.free?(agent) ->
-          finish(s, row, "finished", {:reply, reply, %{}}, "transcript", drops)
-
-        Agents.free?(agent) and kill_seen(s, row) != :ok ->
-          unheard(s)
-
-        Agents.free?(agent) and row.resumes > 0 ->
-          finish(s, row, "failed", {:notice, @twice}, nil, drops)
-
         Agents.free?(agent) ->
-          resume(s, row, agent, brief != :absent)
+          acted(s, agent, :unmoved, &gone(&1, row, agent, brief, reply, open, drops))
 
-        reply && open == [] && (turn_closed?(turn) or turn_ended?(s, agent)) ->
-          finish(s, row, "finished", {:reply, reply, %{}}, "turn_end", drops)
+        # A turn a later one closed, or whose end line is there, stays so: only its limit is read.
+        reply && open == [] && turn_closed?(turn) ->
+          acted(s, agent, :closed, report)
+
+        reply && open == [] && turn_ended?(s, agent) ->
+          acted(s, agent, :unmoved, report)
 
         # F-673 (`Watchdog.tla`'s NothingOnOpenTurn): progress is pulled, not told.
         open != [] ->
-          open_bound(s, row, reply, open, turn)
+          open_bound(s, row, agent, reply, open, turn)
 
         true ->
           s
@@ -3775,6 +3909,55 @@ defmodule CodingAgentFramework.Delegates do
       _unread -> s
     end
   end
+
+  # What an interactive delegate whose process is gone left.
+  defp gone(s, row, agent, brief, reply, open, drops) do
+    cond do
+      # F-543: background work open, and no turn will close the chain.
+      open != [] ->
+        notice = {:notice, open_notice(row, reply, open, :gone)}
+        finish(s, row, "finished", notice, "open_work", drops)
+
+      reply ->
+        finish(s, row, "finished", {:reply, reply, %{}}, "transcript", drops)
+
+      kill_seen(s, row) != :ok ->
+        unheard(s)
+
+      row.resumes > 0 ->
+        finish(s, row, "failed", {:notice, @twice}, nil, drops)
+
+      true ->
+        resume(s, row, agent, brief != :absent)
+    end
+  end
+
+  # F-927 (`RowMoves.tla`'s StepAct): `act` on a turn as the step read it, once its transcript
+  # is read again. What the step decided on may be a settle old, so:
+  #
+  #   * a turn that ended at a usage limit (F-187's new-2) is neither a finish nor a kill. Its
+  #     reply is the limit's line, and its process may be gone at the limit; the healer's word
+  #     goes on with the turn (`go_on/5`), whose reply is the report;
+  #   * with `:unmoved`, a transcript that moved since is not acted on. The session read idle, or
+  #     the process gone, after that reply was read, so a line since may be a later reply of the
+  #     same turn (TrustReply, TrustGone). The next settle reads it whole.
+  defp acted(s, agent, how, act) do
+    case interactive_limit(s, agent) do
+      :none -> if how == :closed or still_there?(s, agent), do: act.(s), else: owe(s)
+      _limited_or_unread -> s
+    end
+  end
+
+  # Its transcript read again, and still where the step's one read of it came.
+  defp unmoved?(s, agent) do
+    cond do
+      not match?({:ok, _}, read_file(s, agent)) -> false
+      still_there?(s, agent) -> true
+      true -> note(:owed) && false
+    end
+  end
+
+  defp still_there?(s, agent), do: reached(s, agent) == stamp(s, agent)
 
   # The keys a chain's progress was told under before F-673, read from the transcript. The report
   # still names them, so a notice an earlier build left queued never goes in after it.
@@ -3792,25 +3975,28 @@ defmodule CodingAgentFramework.Delegates do
   # F-722, F-918 (`Watchdog.tla`'s WaitNotStall): the time its run waited or went on does not
   # count. While a run of its is open the bound starts again at each read, and then it counts
   # from the run's end. A read with no answer decides nothing.
-  defp open_bound(s, row, reply, open, {:ok, turn}) do
+  defp open_bound(s, row, agent, reply, open, {:ok, turn}) do
     now = s.clock.()
 
     case open_runs(s, row) do
       # Asked again after `@rest`: the run's end starts the bound again.
       {:ok, %{open: [_ | _]}} -> elem(open_since(s, row, reply, turn, {:waits, now}), 0)
-      {:ok, %{ended: at}} -> open_settle(s, row, reply, open, turn, min(at || 0, now))
+      {:ok, %{ended: at}} -> open_settle(s, row, agent, reply, open, turn, min(at || 0, now))
       :unread -> s
     end
   end
 
-  defp open_settle(s, row, reply, open, turn, ended) do
+  defp open_settle(s, row, agent, reply, open, turn, ended) do
     {s, since} = open_since(s, row, reply, turn, ended)
 
     if s.clock.() - since >= s.open_bound do
       notice = open_notice(row, reply, open, {:bound, s.open_bound})
       drops = progress_keys(s, {:ok, turn})
-      s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
-      %{s | open_work: Map.delete(s.open_work, row.id)}
+
+      acted(s, agent, :unmoved, fn s ->
+        s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
+        %{s | open_work: Map.delete(s.open_work, row.id)}
+      end)
     else
       s
     end
@@ -3866,10 +4052,6 @@ defmodule CodingAgentFramework.Delegates do
   defp turn_closed?({:ok, %{ended: true}}), do: true
   defp turn_closed?(_turn), do: false
 
-  # Whether settle_interactive would act on the turn now: its process gone, or a reply.
-  defp acts?(agent, turn),
-    do: Agents.free?(agent) or match?({:ok, %{reply: text}} when is_binary(text), turn)
-
   # What the transcript holds of the turn the row `uuid` began (`Transcripts.Fold.reply_to/2`),
   # read from its marked line once that is found (F-137's new-4): the transcript is read from
   # byte 0 only until then. A mark no longer at its offset (a file rewritten) is looked for again.
@@ -3892,10 +4074,30 @@ defmodule CodingAgentFramework.Delegates do
 
   defp turn_of(s, _row, _agent, _uuid), do: {{:unread, :no_session}, s}
 
-  # The agent's transcript's path, once its reader has read the file (F-758).
-  defp transcript(s, %{session_id: sid} = agent) do
+  defp transcript_path(s, agent) do
     with {:ok, dir} <- Accounts.config_dir(s.accounts, agent.account),
-         {:ok, path} <- Transcripts.path(dir, agent.cwd, sid),
+         do: Transcripts.path(dir, agent.cwd, agent.session_id)
+  end
+
+  # The agent's transcript's path, once its reader has read the file (F-758): by the settle's
+  # one read when it was in it (F-927).
+  defp transcript(s, agent) do
+    case place(s, agent) do
+      {:ok, _place} ->
+        transcript_path(s, agent)
+
+      :unread ->
+        note(:cut)
+        {:unknown, :transcript_unread}
+
+      :none ->
+        read_file(s, agent)
+    end
+  end
+
+  # Its path, once its reader has read the file now.
+  defp read_file(s, %{session_id: sid} = agent) do
+    with {:ok, path} <- transcript_path(s, agent),
          {:ok, %{failed: []}} <-
            bounded(
              s,
@@ -3928,10 +4130,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp turn_from(s, agent, uuid, from) do
-    sid = agent.session_id
-    text = &Transcripts.text(s.transcripts, agent.account, sid, from, timeout: &1)
-
-    case bounded(s, :transcript_text, text) do
+    case text_from(s, agent, from) do
       {:ok, %{bytes: bytes, from: start} = text} ->
         mark = Waiter.mark(uuid)
 
@@ -3945,7 +4144,7 @@ defmodule CodingAgentFramework.Delegates do
             {:ok, turn, start + at, text[:folded] == true}
         end
 
-      {:refused, :no_file} ->
+      none when none in [:past, {:refused, :no_file}] ->
         {:ok, :absent}
 
       other ->
@@ -3957,7 +4156,17 @@ defmodule CodingAgentFramework.Delegates do
   # What a kept read stands on (`TurnKept.tla`): the agent's account, and its transcript
   # reader's offset and the rewrites it found, read with no file read; nil when not read, which
   # keeps nothing. A move changes the account; a file the reader folded anew moves the count.
+  # In a step that shares the settle's one read, its place then (F-927).
   defp stamp(s, agent) do
+    case place(s, agent) do
+      {:ok, %{} = at} -> {agent.account, at}
+      :none -> reached(s, agent)
+      _unread_or_no_place -> nil
+    end
+  end
+
+  # The same, of the reader now.
+  defp reached(s, agent) do
     reached = &Transcripts.reached(s.transcripts, agent.account, agent.session_id, timeout: &1)
 
     case bounded(s, :transcript_offset, reached) do
@@ -3992,18 +4201,21 @@ defmodule CodingAgentFramework.Delegates do
   defp turn_ended?(s, agent), do: interactive_turn(s, agent) == {:ok, true}
 
   defp interactive_turn(s, agent),
-    do: with({:ok, turn} <- interactive_state(s, agent, :now), do: {:ok, turn in [:idle, :ended]})
+    do: with({:ok, turn} <- interactive_state(s, agent), do: {:ok, turn in [:idle, :ended]})
 
-  # By `files`, the idle pass's one read, or by a read of its own (`:now`), as any act needs.
-  defp interactive_state(s, agent, files) do
-    with {:ok, rows} <- files_of(s, agent.account, files),
+  defp interactive_state(s, agent) do
+    with {:ok, rows} <- files_of(s, agent.account),
          do: {:ok, SessionsTurn.interactive(agent, rows, false)}
   end
 
-  defp files_of(s, account, :now),
-    do: if(match?({:ok, _}, registry_read(s)), do: account_files(s, account), else: :unread)
-
-  defp files_of(_s, account, files), do: Map.get(files, account, :unread)
+  # By the settle's one read when the account is in it (F-927), else read now.
+  defp files_of(s, account) do
+    case s.shared[:files] do
+      %{^account => files} -> heard(files)
+      :unread -> heard(:unread)
+      _none -> if match?({:ok, _}, registry_read(s)), do: account_files(s, account), else: :unread
+    end
+  end
 
   defp registry_read(s), do: bounded(s, :registry_read, &Registry.read(s.registry, timeout: &1))
 
@@ -4047,8 +4259,9 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # F-927: read again, so by nothing the settle's rows share.
   defp seat_step(s, row, agent, "closing") do
-    write(s, row, seat: if(quiet?(s, row, agent), do: "free", else: nil))
+    write(s, row, seat: if(quiet?(%{s | shared: nil}, row, agent), do: "free", else: nil))
     s
   end
 
@@ -4253,6 +4466,11 @@ defmodule CodingAgentFramework.Delegates do
           entry.stopped ->
             s
 
+          # F-927: due by what the settle's rows share, which is older than this step: read again
+          # by this row alone, and it ends only when still quiet (EndFromPass).
+          left <= 0 and s.shared != nil ->
+            %{own_end_step(%{s | shared: nil}, row, agent, now) | shared: s.shared}
+
           left <= 0 ->
             stopped = end_quiet(s, row, agent, entry, fold)
             # Not handed on (its log moved, or its claim was not taken): a wake to try again.
@@ -4370,15 +4588,41 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp open_to(s, row),
-    do: bounded(s, :mailbox, &Mailbox.open_to(s.mailbox, row.name, timeout: &1))
+  # By the settle's one read when the row is in it (F-927), else asked now. Either way the step
+  # stands on `Mailbox`, so its next cue walks the row again.
+  defp open_to(s, %{name: name}) do
+    case s.shared[:mail] do
+      %{open: %{^name => ids}} ->
+        note(:mail)
+        {:ok, ids}
 
-  defp delivered?(s, row),
-    do:
-      match?(
-        {:ok, %{status: "delivered"}},
-        bounded(s, :mailbox, &Mailbox.answer_to(s.mailbox, row.brief_uuid, timeout: &1))
-      )
+      :unread ->
+        note(:mail)
+        heard(:unread)
+
+      _none ->
+        bounded(s, :mailbox, &Mailbox.open_to(s.mailbox, name, timeout: &1))
+    end
+  end
+
+  # A report once delivered stays so, so an older read of it is as good.
+  defp delivered?(s, %{name: name, brief_uuid: key}) do
+    answer =
+      case s.shared[:mail] do
+        %{open: %{^name => _ids}, answers: answers} ->
+          note(:mail)
+          {:ok, answers[key]}
+
+        :unread ->
+          note(:mail)
+          heard(:unread)
+
+        _none ->
+          bounded(s, :mailbox, &Mailbox.answer_to(s.mailbox, key, timeout: &1))
+      end
+
+    match?({:ok, %{status: "delivered"}}, answer)
+  end
 
   # Its process is gone with no result of its turn. TranscriptRead: a last reply is a finish.
   # KillSeen: a second kill is the report; a first is resumed once the agent row is free, which
@@ -5108,7 +5352,7 @@ defmodule CodingAgentFramework.Delegates do
          not match?({:idle, _offset, nil}, idle_state(s, row, agent, :now)) do
       {s, row, nil}
     else
-      s = settle_interactive(s, row, agent)
+      s = %{(s |> pin(agent) |> settle_interactive(row, agent)) | shared: s.shared}
       now = row_now(s, row.id)
       {s, now, if(now.report == "taken", do: :report_taken)}
     end
