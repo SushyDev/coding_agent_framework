@@ -5535,8 +5535,10 @@ and a move may begin from that row in the meantime (F-461's new-3).
   answers it to its sender as not delivered, below) and
   `Sessions.stop/3` only when none is, and its agent row `ended` at the next cue. A stop not
   made, or one that did not answer ok, is tried again while the state lasts (the model takes
-  the end as one step); meanwhile a parent's stop answers `{:ok, :ending}`. The bound is in
-  memory, so a
+  the end as one step). One that was asked is tried again 60 s later, whatever cue comes before,
+  since each try is a row in `Acts` (F-952). One that was not asked, as when a message came to
+  the delegate, is tried at the next settle. A parent's end does not wait for that time;
+  while a stop is under way it answers `{:ok, :ending}`. The bound is in memory, so a
   restart starts it again; any event of the delegate, or a row stored to it, starts it again
   too, so a message sent before the end goes in and its turn runs as before
   (`EndsWithNothingDue`: the stop's own guard, no turn running and no row written in, holds for

@@ -4030,6 +4030,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # F-437: an own end's stop that does not answer ok is tried again while the delegate stays
   # quiet; a parent's stop meanwhile answers that the end is under way, and stops nothing twice.
+  # F-952: the next try comes at its retry time. Its own cue brought it at once before, and a
+  # stop that is refused at once was then asked again without end.
   test "an own end whose stop answers unknown is tried again, and a parent's stop waits on it",
        ctx do
     standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
@@ -4038,13 +4040,18 @@ defmodule CodingAgentFramework.DelegatesTest do
     quiet_seen(ctx, id)
     tick(ctx, 600_000)
     cue(ctx, current(ctx))
-    assert_receive {:stop_held, ^name}, 10_000
+    assert_receive {:stop_held, ^name}, scaled(10_000)
 
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert {:ok, :ending} = Delegates.fix(current(ctx), "main", name, :end, state)
 
-    # The stop answers unknown: the end's task tells it back, and its cue tries the end again.
     :ok = __MODULE__.HeldStop.unknown(standin)
+    retry = noted(ctx, id)
+    tick(ctx, 60_000 - 1)
+    cue(ctx, current(ctx))
+    assert %{tries: 1, retry: ^retry} = retried(ctx, id)
+    tick(ctx, 1)
+    cue(ctx, current(ctx))
     ended(ctx, name)
     assert %{tries: 2} = retried(ctx, id)
   end
@@ -4061,7 +4068,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     quiet_seen(ctx, id)
     tick(ctx, 600_000)
     cue(ctx, current(ctx))
-    assert_receive {:stop_held, ^name}, 10_000
+    assert_receive {:stop_held, ^name}, scaled(10_000)
 
     delegates = current(ctx)
     {:ok, state} = Delegates.fix_state(delegates, "main", name)
@@ -4076,8 +4083,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{status: "claimed", state: claimed}] = ends(acts)
     assert claimed == CodingAgentFramework.Store.text(state)
 
-    # F-952: the failed stop's own cue brings the next try, whose claim takes the first's over.
+    # F-952: the next try comes at its retry time, and its claim takes the first's over.
     :ok = __MODULE__.HeldStop.unknown(standin)
+    noted(ctx, id)
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
     ended(ctx, name)
     {:ok, _} = await(fn -> settled_ends(acts, 2) end)
     assert [%{outcome: "unknown", state: nil}, %{outcome: "verified"}] = ends(acts)
@@ -4109,6 +4119,87 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, _} = await(fn -> queued(ctx.sessions) end, scaled(10_000))
       sessions_again(ctx, standin, acts)
       ended_again(ctx, acts, name)
+    end
+
+    # Each try refused at once would bring the next by its own cue, a row each time.
+    test "is asked once until its retry time while Sessions is down", ctx do
+      acts = acts(ctx)
+      restart(ctx, acts: acts.pid)
+      {id, name} = delivered(ctx)
+      quiet_seen(ctx, id)
+      Process.exit(ctx.sessions, :kill)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      retry = noted(ctx, id)
+
+      for _ <- 1..10 do
+        cue(ctx, current(ctx))
+        assert noted(ctx, id) == retry
+      end
+
+      assert [%{outcome: "failed", reason: reason}] = ends(acts)
+      assert reason =~ "no_sessions"
+      tick(ctx, 60_000)
+      cue(ctx, current(ctx))
+      noted(ctx, id)
+      assert [_first, _second] = ends(acts)
+      assert %{status: "running"} = session_row(ctx, name)
+    end
+
+    # The clock stands 1 s short of the retry time once `Delegates` kept it, so its timer has 1 s
+    # to wait. Nothing sends a cue after the answer, but the end's own task.
+    test "is tried again at its retry time by the timer alone", ctx do
+      standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+      acts = acts(ctx)
+      jump = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: :jump))
+
+      clock = fn ->
+        now = Agent.get(ctx.clock, & &1)
+        ms = Agent.get_and_update(jump, &{&1, 0})
+        if ms > 0, do: tick(ctx, ms)
+        now
+      end
+
+      restart(ctx, sessions: standin, acts: acts.pid, clock: clock)
+      {id, name} = delivered(ctx)
+      quiet_seen(ctx, id)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      assert_receive {:stop_held, ^name}, scaled(10_000)
+
+      answered = Agent.get(ctx.clock, & &1)
+      Agent.update(jump, fn _ -> 59_000 end)
+      :ok = __MODULE__.HeldStop.unknown(standin)
+      assert noted(ctx, id) == answered + 60_000
+      assert %{tries: 1} = retried(ctx, id)
+      assert Agent.get(ctx.clock, & &1) == answered + 59_000
+
+      tick(ctx, 1_000)
+      ended(ctx, name)
+      {:ok, _} = await(fn -> settled_ends(acts, 2) end)
+      assert [%{outcome: "unknown"}, %{outcome: "verified"}] = ends(acts)
+    end
+
+    for fix <- [:end, {:end, :force}] do
+      test "does not hold #{inspect(fix)} until its retry time", ctx do
+        standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+        restart(ctx, sessions: standin)
+        {id, name} = delivered(ctx)
+        quiet_seen(ctx, id)
+        tick(ctx, 600_000)
+        cue(ctx, current(ctx))
+        assert_receive {:stop_held, ^name}, scaled(10_000)
+        :ok = __MODULE__.HeldStop.unknown(standin)
+        noted(ctx, id)
+
+        {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+        assert {:ok, _} =
+                 Delegates.fix(current(ctx), "main", name, unquote(Macro.escape(fix)), state)
+
+        ended(ctx, name)
+        assert %{tries: 1} = retried(ctx, id)
+      end
     end
 
     # `end_session` was written, so `Stream` reads the delegate ending: no try is due, and the
@@ -4246,7 +4337,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = __MODULE__.OpenOnce.arm(standin, current(ctx))
     tick(ctx, 600_000)
     cue(ctx, current(ctx))
-    assert_receive {:open_told, ^name}, 10_000
+    assert_receive {:open_told, ^name}, scaled(10_000)
     ended(ctx, name)
 
     # The first try's stop was not made: its claim failed with the row it found open, and the
@@ -5148,7 +5239,26 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{status: "interrupted"}] = ends(acts)
   end
 
-  # The first end is settled unknown. Its cue may have brought more tries by then.
+  # The failed end is told back to `Delegates`, which keeps when it tries again, and its own cue
+  # was served: the settle after it left the entry as it is. Answers that time.
+  defp noted(ctx, id) do
+    {:ok, retry} =
+      await(
+        fn ->
+          case retried(ctx, id) do
+            %{stopped: false, retry: at} when is_integer(at) -> {:ok, at}
+            entry -> {:not_yet, entry}
+          end
+        end,
+        scaled(10_000)
+      )
+
+    # The own cue follows in the same task: `cue/2` waits for the settle that serves both.
+    :sys.get_state(current(ctx))
+    retry
+  end
+
+  # The first end is settled unknown.
   defp first_unknown(acts, why) do
     {:ok, _} = await(fn -> settled_ends(acts, 1) end, scaled(30_000))
     assert [%{outcome: "unknown", reason: reason} | _] = ends(acts)
@@ -5162,6 +5272,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # A later try ends the delegate: no try before it did, and its process took one end.
   defp ended_again(ctx, acts, name) do
+    noted(ctx, Table.latest_of(ctx.dtable, "test", name).id)
     tick(ctx, 60_000)
     cue(ctx, current(ctx))
     ended(ctx, name)

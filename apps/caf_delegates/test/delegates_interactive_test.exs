@@ -1533,15 +1533,16 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, :sent} = signal.("STOP")
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, acts: acts, end_bound: 1_000))
 
-    claimed = fn n ->
+    # The first end is due past `end_bound:`, the second at its retry time, 60 s after the first.
+    claimed = fn n, ms ->
       Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
-      Agent.update(ctx.clock, &(&1 + 1_000))
+      Agent.update(ctx.clock, &(&1 + ms))
       settle(ctx)
       {:ok, rows} = Acts.rows(acts, target: name, act: "end")
       if length(rows) == n, do: {:ok, rows}, else: rows
     end
 
-    {:ok, [%{state: state}]} = await(fn -> claimed.(1) end, scaled(20_000))
+    {:ok, [%{state: state}]} = await(fn -> claimed.(1, 1_000) end, scaled(20_000))
 
     late = fn ->
       Agent.update(ctx.clock, &(&1 + 60_000))
@@ -1555,7 +1556,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
     Sessions.Table.update(table, agent, status: "running", reason: nil)
 
-    assert {:ok, [first, second]} = await(fn -> claimed.(2) end, scaled(20_000))
+    assert {:ok, [first, second]} = await(fn -> claimed.(2, 60_000) end, scaled(20_000))
     assert %{outcome: "unknown", state: nil} = first
     assert second.state == state
   end

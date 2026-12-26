@@ -1152,13 +1152,14 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # F-437: an own end whose stop was not made, or did not answer ok: while the delegate is still
-  # in the state it was read in, the end is tried again, at once at the next settle and at the
-  # latest at a wake `@end_retry` from now.
-  def handle_cast({:own_end_failed, id, key}, s) do
+  # in the state it was read in, the end is tried again. One whose stop was not asked is tried at
+  # the next settle, and at the latest at a wake `@end_retry` from now. One whose stop was asked
+  # waits for that wake (F-952): each try is a row in `Acts`, and its own cue would bring the next.
+  def handle_cast({:own_end_failed, id, key, asked}, s) do
     case s.quiet[id] do
       %{key: ^key, stopped: true} = entry ->
         retry = retry_at(s, entry)
-        s = put_in(s.quiet[id], %{entry | stopped: false, retry: retry})
+        s = put_in(s.quiet[id], %{entry | stopped: false, retry: retry, waits: asked})
         {:noreply, sooner(%{s | owed: MapSet.put(s.owed, {:row, id})}, retry)}
 
       _ ->
@@ -4981,13 +4982,17 @@ defmodule CodingAgentFramework.Delegates do
         entry =
           case s.quiet[row.id] do
             %{key: ^key} = entry -> entry
-            _ -> %{key: key, since: now, stopped: false, tries: 0, retry: nil}
+            _ -> %{key: key, since: now, stopped: false, tries: 0, retry: nil, waits: false}
           end
 
         left = s.end_bound - (now - entry.since)
 
         cond do
           entry.stopped ->
+            s
+
+          # F-952: `retry` alone is a wake; it holds a try only after a stop that was asked.
+          entry.waits and now < entry.retry ->
             s
 
           # F-927: due by what the settle's rows share, which is older than this step: read again
@@ -4999,7 +5004,15 @@ defmodule CodingAgentFramework.Delegates do
             stopped = end_quiet(s, row, agent, entry, fold)
             # Not handed on (its log moved, or its claim was not taken): a wake to try again.
             retry = if stopped, do: entry.retry, else: retry_at(s, entry)
-            entry = %{entry | stopped: stopped, tries: entry.tries + 1, retry: retry}
+
+            entry = %{
+              entry
+              | stopped: stopped,
+                tries: entry.tries + 1,
+                retry: retry,
+                waits: false
+            }
+
             put_in(s.quiet[row.id], entry)
 
           true ->
@@ -5021,7 +5034,7 @@ defmodule CodingAgentFramework.Delegates do
   # sending (`Sessions.stop/3` refuses only a sending one, and an interactive delegate has no
   # log to read), and `Sessions.stop/3` only when none is; the agent row `ended` at the cue
   # after, as for a stop. True once the stop is handed on. A stop not made, or one that did not
-  # answer ok, is told back (`{:own_end_failed, id, key}`), and the end is tried again while
+  # answer ok, is told back (`{:own_end_failed, id, key, asked}`), and the end is tried again while
   # the state lasts: a stop not asked frees its claim for that try, and the claim of one that
   # answered unknown, or was cut by a restart, is taken over by the next, as a parent's end takes
   # it (F-952, `StopClaim.tla`'s Over).
@@ -5041,7 +5054,10 @@ defmodule CodingAgentFramework.Delegates do
           end
 
         if act, do: settle_end(s.acts, act, answer, asked)
-        unless match?({:ok, _}, answer), do: GenServer.cast(me, {:own_end_failed, row.id, key})
+
+        unless match?({:ok, _}, answer),
+          do: GenServer.cast(me, {:own_end_failed, row.id, key, asked})
+
         GenServer.cast(me, :cue)
       end)
 
