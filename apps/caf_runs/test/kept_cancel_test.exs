@@ -149,7 +149,8 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     assert {:ok, %{cancel: "wrapper"}} = Follow.ask(follow, run("run-t1", c.caller))
 
     assert Follow.called(follow, [c.caller, "1 none"]) ==
-             {:ok, [%{id: "run-t1", caller: c.caller, state: "queued", said: :canceled}]}
+             {:ok,
+              [%{id: "run-t1", caller: c.caller, state: "queued", data: nil, said: :canceled}]}
 
     assert_receive {:told, %{run: "run-t1", line: "ended unknown canceled"}}, scaled(10_000)
     assert_received {:jobs_cancel, "run-t1"}

@@ -1284,7 +1284,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     owner = owner(opts, ask.holder)
     run = %{id: st.run, agent: ask.agent, key: ask[:history], class: ask.class}
     run = Map.merge(run, %{command: ask.command, first: ask[:first], wait: ask[:total]})
-    run = Map.merge(run, %{caller: ask.holder, owner: owner})
+    run = Map.merge(run, %{caller: ask.holder, owner: owner, data: ask[:data]})
 
     with {:ok, row} <- Follow.ask(st.follow, run),
          :ok <- Follow.attach(st.follow, st.run, self()) do

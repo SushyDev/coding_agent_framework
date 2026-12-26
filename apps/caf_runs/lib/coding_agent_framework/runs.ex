@@ -157,6 +157,11 @@ defmodule CodingAgentFramework.Runs do
   wrapper then prints `caf-run: fetch done`, `none`, or `not_fetched <why>`. A run on the
   workstation ignores them.
 
+  **Data** (F-888). `caf-run --data <text>` keeps one line of the caller's own, 2 000 bytes at most,
+  on the run's row. The framework does not read it. When a move cuts the script that waited for
+  the run, the app's `Backgrounds.Cuts` gets it, and so writes that run's results in the script's
+  place. One out of shape is refused `bad_data`. A run on the workstation ignores it.
+
   **Siblings beside** (F-611, F-615, `model/tla/Beside.tla`). `caf-run --beside <checkout>`,
   repeated, names absolute paths of checkouts on this machine that the command's build reads
   beside its own top level. The run's copy on the host is a group: the command runs in its own
@@ -269,6 +274,8 @@ defmodule CodingAgentFramework.Runs do
 
   @classes [:heavy, :delegate, :landing, :light]
   @id ~r/\A[A-Za-z0-9_-]{1,128}\z/
+  # The most bytes of a run's `--data`.
+  @data_max 2_000
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
   # A place key (F-451): the run's own name for its place, at most 64 bytes.
   @place ~r/\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\z/
@@ -316,7 +323,7 @@ defmodule CodingAgentFramework.Runs do
   # the pid), so it is by the clock. With none from `ps`, only the end's line is printed.
   @wrapper ~S"""
   exec 3>&1
-  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= as= fetch= beside= unleased=${CAF_RUN_UNLEASED-}
+  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= as= fetch= beside= data= unleased=${CAF_RUN_UNLEASED-}
   t=${CAF_RUN_TIMEOUT-}
   while [ "$#" -ge 2 ]; do
     case $1 in
@@ -328,13 +335,14 @@ defmodule CodingAgentFramework.Runs do
       --as) as=$2; shift 2 ;;
       --fetch) fetch="$fetch$2
   "; shift 2 ;;
+      --data) data=$2; shift 2 ;;
       --beside) beside="$beside$2
   "; shift 2 ;;
       *) break ;;
     esac
   done
   [ "$#" -eq 5 ] && [ "$4" = -- ] || {
-    echo 'caf-run: usage: caf-run [--wait <seconds>] [--timeout <seconds>] [--place <key>] [--as <name>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... <class> <id> <agent> -- <command>' >&2
+    echo 'caf-run: usage: caf-run [--wait <seconds>] [--timeout <seconds>] [--place <key>] [--as <name>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... [--data <text>] <class> <id> <agent> -- <command>' >&2
     exit 64; }
   case $w in
     '') ;;
@@ -368,7 +376,8 @@ defmodule CodingAgentFramework.Runs do
   if [ -n "$host" ] || [ -n "$pool" ]; then
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
-      --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch" --data-urlencode "beside=$beside"
+      --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch" --data-urlencode "beside=$beside" \
+      --data-urlencode "data=$data"
   elif [ "$class" = landing ] || [ "$class" = light ]; then
     # F-315: the app's list grants a landing by its command, and a run with no agent takes its
     # project from its folder. F-894: it grants a light run by its name and its command.
@@ -1472,7 +1481,7 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  timeout, first, place_key, as, host, pool, command, cwd, fetch, beside}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  timeout, first, place_key, as, host, pool, command, cwd, fetch, beside, data}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `timeout` is its
   run timeout in ms (`--timeout`, F-734), of the same shape, or nil; the plug bounds it and
@@ -1489,8 +1498,9 @@ defmodule CodingAgentFramework.Runs do
   worktree: an absolute one or one with `..` is `{:bad, :fetch}`. `pool` is true for a wrapper
   given `--pool` (F-388), which sends the same fields with no host; both is `{:bad, :pool}`.
   `beside` is the checkouts its `--beside` names, one a line (F-611), which `Jobs.run/6`
-  checks and syncs beside the run's copy. A run on the plug's own host fetches nothing and
-  syncs no sibling, since its files are already there (`fetch` and `beside` nil); it sends its
+  checks and syncs beside the run's copy. `data` is its `--data` text (F-888), or nil: more than
+  one line, or than 2 000 bytes, is `{:bad, :data}`. A run on the plug's own host fetches nothing and
+  syncs no sibling, since its files are already there (`fetch`, `beside` and `data` nil); it sends its
   command and its directory only for class `landing` (F-315) or `light`, and each is nil when not
   sent. `as` is the light entry its `--as` names (F-894), nil for every other class: a light run
   without one, or another class with one, is `{:bad, :as}`. A light run names no host (`{:bad,
@@ -1502,7 +1512,8 @@ defmodule CodingAgentFramework.Runs do
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
         holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, timeout: nil, first: nil,
         place_key: nil,
-        taken: nil, as: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil}}
+        taken: nil, as: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil,
+        data: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
   def ask(fields) do
@@ -1569,11 +1580,15 @@ defmodule CodingAgentFramework.Runs do
       fetch(fields["fetch"]) == :bad ->
         {:refused, {:bad, :fetch}}
 
+      data(fields["data"]) == :bad ->
+        {:refused, {:bad, :data}}
+
       true ->
         host = if fields["host"] != "", do: fields["host"]
         remote = %{host: host, pool: fields["pool"] == "1", command: fields["cmd"]}
         remote = Map.put(remote, :cwd, fields["cwd"])
         remote = Map.put(remote, :fetch, fetch(fields["fetch"]))
+        remote = Map.put(remote, :data, data(fields["data"]))
         # F-611: checked by `Jobs.run/6`, which knows the run's own copy, before any row.
         beside = String.split(fields["beside"] || "", "\n", trim: true)
         {:ok, Map.merge(asked(fields, start), Map.put(remote, :beside, beside))}
@@ -1594,9 +1609,17 @@ defmodule CodingAgentFramework.Runs do
 
       true ->
         local = %{host: nil, pool: false, command: cmd, cwd: cwd, fetch: nil, beside: nil}
-        {:ok, Map.merge(asked(fields, start), local)}
+        {:ok, Map.merge(asked(fields, start), Map.put(local, :data, nil))}
     end
   end
+
+  # The caller's own text (F-888), which the framework never reads.
+  defp data(field) when field in [nil, ""], do: nil
+
+  defp data(field) when is_binary(field) and byte_size(field) <= @data_max,
+    do: if(field =~ ~r/[\r\n]/, do: :bad, else: field)
+
+  defp data(_field), do: :bad
 
   # The paths `--fetch` names, one a line, relative to the worktree (F-304): none absolute, none
   # that leaves it, so a bad one refuses the run before anything runs.
