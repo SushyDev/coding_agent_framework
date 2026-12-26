@@ -550,6 +550,18 @@ defmodule CodingAgentFramework.Store do
 
   defp in_transaction(db, fun, deadline, opts) do
     :ok = busy!(until_free(fn -> Sqlite3.execute(db, "BEGIN IMMEDIATE") end, deadline), deadline)
+    begun(db, fun, opts)
+  end
+
+  # One try of the lock, with no wait: `:busy` while another connection holds it (F-917).
+  defp try_transaction(db, fun) do
+    case until_free(fn -> Sqlite3.execute(db, "BEGIN IMMEDIATE") end, now()) do
+      :busy -> :busy
+      :ok -> begun(db, fun, [])
+    end
+  end
+
+  defp begun(db, fun, opts) do
     at = now()
     Held.begin(db)
 
@@ -698,10 +710,15 @@ defmodule CodingAgentFramework.Store do
       ~s({"a":true})
       iex> CodingAgentFramework.Store.from_inspect("ok")
       "ok"
+      iex> CodingAgentFramework.Store.from_inspect(<<?", 0x80, ?">>)
+      <<?", 0x80, ?">>
   """
   @spec from_inspect(term) :: term
   def from_inspect(text) when is_binary(text) do
     with true <- String.starts_with?(text, [":", "{", "[", "%", "\""]),
+         # Bytes that are no UTF-8 are no text an earlier build wrote by `inspect`, and the
+         # parser raises on them (F-917).
+         true <- String.valid?(text),
          {:error, _} <- JSON.decode(text),
          # An atom comes back as its name, which `text/1` stores the same way, and no atom is
          # made from what a file holds.
@@ -742,41 +759,173 @@ defmodule CodingAgentFramework.Store do
 
   @doc """
   Converts what an earlier build stored as `inspect` text in `columns` of `table` to `text/1`'s
-  rule (`from_inspect/1`), in one transaction, and answers how many values changed. A writer
-  runs it when it opens its file; a second run changes nothing (F-117's new-2). Rows are found
-  by `rowid`, so a table keyed by other columns (a reader's reads table) converts too. It reads
-  first, outside a transaction, whether any value needs converting, and takes the write lock
-  only when one does (F-319): on an up-to-date file it writes nothing and never waits for a
-  lock another connection holds.
+  rule (`from_inspect/1`), and answers how many values changed. A writer runs it when it opens
+  its file; a second run changes nothing (F-117's new-2). Rows are found by `rowid`, so a table
+  keyed by other columns (a reader's reads table) converts too.
+
+  A file remembers that a table is converted (F-917, `model/tla/ConvertMark.tla`), so an open
+  reads no row of it again. The mark is a row of the table `converted`. Two triggers on `table`,
+  for insert and update, delete that row when a value that looks like `inspect` text is written:
+  one that begins with `:`, `{`, `[`, `%` or `"` and is no JSON. An earlier build that writes
+  such text so takes the mark away, and the next open converts again.
+
+  1. **Check**, with no lock: the mark is there and the triggers' stored SQL is what this build
+     makes for `columns`. Then it is done: it reads no row of `table` and takes no write lock.
+  2. **First scan**, with no lock: whether any value needs converting. So an up-to-date file's
+     open takes no write lock it must wait for (F-319).
+  3. **Claim**, one short transaction: it checks again and stops if another open marked it
+     meanwhile. Otherwise it makes the triggers and writes this open's own token in the row.
+     When the first scan found a value to convert, the claim waits for the lock as any write
+     does. When it found none, the claim is tried once: if another connection holds the lock,
+     the open answers 0, leaves the table unmarked, logs a line that names the table, and the
+     next open scans again.
+  4. **Convert**, a second scan with no lock held: each value is rewritten only while it still
+     holds the text that was read (`rewrite/6`), so a newer write is never undone.
+  5. **Finish**: the token becomes the mark only if the row still holds this open's token. A
+     stale write since the claim deleted it, so the next open converts again.
+
+  An open that ends between the claim and the finish leaves its token, which no open takes as
+  the mark: the next one claims again.
   """
   @spec convert(db, String.t(), [atom]) :: non_neg_integer
   def convert(db, table, columns) do
-    # A read first, with no write lock (F-319): an up-to-date file's open, a reader's included,
-    # is not held up by another connection's write and takes no lock of its own.
-    if Enum.any?(columns, &(stale(db, table, &1) != [])) do
-      transaction(db, fn ->
-        for column <- columns, reduce: 0 do
-          n ->
-            changed =
-              for {id, new} <- stale(db, table, column) do
-                query(db, "UPDATE #{table} SET #{column} = ?2 WHERE rowid = ?1", [id, new])
-              end
+    cond do
+      marked?(db, table, triggers(table, columns)) ->
+        0
 
-            n + length(changed)
+      Enum.any?(columns, &(stale(db, table, &1) != [])) ->
+        claimed(db, table, columns, claim(db, table, columns))
+
+      true ->
+        case claim(db, table, columns, try: true) do
+          :busy ->
+            Logger.warning(
+              "store: table #{table} stays unmarked as converted: another connection held " <>
+                "the write lock, so the next open scans it again"
+            )
+
+            0
+
+          answer ->
+            claimed(db, table, columns, answer)
         end
-      end)
-    else
-      0
     end
   end
 
-  # Each row whose value in `column` `from_inspect/1` changes, with its new value.
+  defp claimed(_db, _table, _columns, :marked), do: 0
+
+  defp claimed(db, table, columns, {:claimed, token}) do
+    changed = Enum.sum_by(columns, &convert_column(db, table, &1))
+    sql = "UPDATE converted SET state = 'mark' WHERE tbl = ?1 AND state = ?2"
+    query(db, sql, [table, token])
+    changed
+  end
+
+  @doc """
+  The claim of `convert/3`'s second step, in one transaction: `:marked` when the table is marked
+  with this build's triggers already, or else `{:claimed, token}` once the triggers are made and
+  the mark's row holds this open's `token`. With `try: true` it tries the write lock once, with
+  no wait, and answers `:busy` while another connection holds it.
+  """
+  @spec claim(db, String.t(), [atom], try: boolean) ::
+          :marked | {:claimed, String.t()} | :busy
+  def claim(db, table, columns, opts \\ []) do
+    triggers = triggers(table, columns)
+    run = if opts[:try], do: &try_transaction(db, &1), else: &transaction(db, &1)
+
+    run.(fn ->
+      query(db, "CREATE TABLE IF NOT EXISTS converted (tbl TEXT PRIMARY KEY, state TEXT)", [])
+
+      if marked?(db, table, triggers) do
+        :marked
+      else
+        for {name, sql} <- triggers do
+          query(db, "DROP TRIGGER IF EXISTS #{name}", [])
+          query(db, sql, [])
+        end
+
+        token = "open " <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+
+        query(db, "INSERT OR REPLACE INTO converted (tbl, state) VALUES (?1, ?2)", [
+          table,
+          token
+        ])
+
+        {:claimed, token}
+      end
+    end)
+  end
+
+  @doc """
+  Writes `new` in `column` of the row `id` of `table` only while it still holds `old`, the text
+  `convert/3` read with no lock, and answers 1 when it did, 0 when a newer write came between.
+  """
+  @spec rewrite(db, String.t(), atom, integer, String.t(), String.t()) :: 0 | 1
+  def rewrite(db, table, column, id, old, new) do
+    sql = "UPDATE #{table} SET #{column} = ?3 WHERE rowid = ?1 AND #{column} = ?2 RETURNING 1"
+    length(query(db, sql, [id, old, new]))
+  end
+
+  defp convert_column(db, table, column) do
+    for {id, old, new} <- stale(db, table, column),
+        reduce: 0,
+        do: (n -> n + rewrite(db, table, column, id, old, new))
+  end
+
+  # Each row whose value in `column` `from_inspect/1` changes, with its old and new value.
   defp stale(db, table, column) do
     sql =
       "SELECT rowid, #{column} FROM #{table} WHERE substr(#{column}, 1, 1) IN " <>
         ~s{(':', '{', '[', '%', '"')}
 
-    for [id, old] <- query(db, sql, []), (new = from_inspect(old)) != old, do: {id, new}
+    for [id, old] <- query(db, sql, []), (new = from_inspect(old)) != old, do: {id, old, new}
+  end
+
+  # The mark is there, and each trigger's stored SQL is the text this build makes.
+  defp marked?(db, table, triggers) do
+    names = Enum.map(triggers, &elem(&1, 0))
+
+    stored =
+      query(
+        db,
+        "SELECT type, name, sql FROM sqlite_master WHERE (type = 'trigger' AND name IN " <>
+          "(#{marks(length(names))})) OR (type = 'table' AND name = 'converted')",
+        names
+      )
+
+    has_table = Enum.any?(stored, &match?(["table", _, _], &1))
+    found = for ["trigger", name, sql] <- stored, into: %{}, do: {name, sql}
+
+    has_table and found == Map.new(triggers) and
+      query(db, "SELECT state FROM converted WHERE tbl = ?1", [table]) == [["mark"]]
+  end
+
+  @doc """
+  The triggers `convert/3` makes on `table` for `columns`, as `{name, sql}`: the SQL is the text
+  SQLite stores, which an open compares.
+
+      iex> [{insert, _}, {update, sql}] = CodingAgentFramework.Store.triggers("t", [:a])
+      iex> {insert, update}
+      {"converted_t_insert", "converted_t_update"}
+      iex> sql =~ "AFTER UPDATE OF a ON t"
+      true
+  """
+  @spec triggers(String.t(), [atom]) :: [{String.t(), String.t()}]
+  def triggers(table, columns) do
+    looks_inspect =
+      Enum.map_join(columns, " OR ", fn c ->
+        "(substr(NEW.#{c}, 1, 1) IN (':', '{', '[', '%', '\"') AND NOT json_valid(NEW.#{c}))"
+      end)
+
+    body = "WHEN #{looks_inspect} BEGIN DELETE FROM converted WHERE tbl = '#{table}'; END"
+    on = Enum.join(columns, ", ")
+
+    [
+      {"converted_#{table}_insert",
+       "CREATE TRIGGER converted_#{table}_insert AFTER INSERT ON #{table} #{body}"},
+      {"converted_#{table}_update",
+       "CREATE TRIGGER converted_#{table}_update AFTER UPDATE OF #{on} ON #{table} #{body}"}
+    ]
   end
 
   @doc """

@@ -17,7 +17,8 @@ defmodule CafStore.MixProject do
   defp deps do
     [
       {:exqlite, "~> 0.43.0"},
-      {:caf_test, in_umbrella: true, only: :test}
+      {:caf_test, in_umbrella: true, only: :test},
+      {:stream_data, "~> 1.4", only: :test}
     ]
   end
 end
