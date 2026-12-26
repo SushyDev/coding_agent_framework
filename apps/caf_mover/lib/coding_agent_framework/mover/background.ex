@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Mover.Background do
 
   The groups say what still runs. The rows say what each one is: its `task`, which
   `stop_background` and `TaskStop` take, and its `owner`, the subagent that started it (nil for
-  the session). `only_waits` and `looks_like` are the row's too.
+  the session). `looks_like` is the row's too.
   """
 
   # As long as a group's command line (`StuckBackgrounds.Groups`).
@@ -31,10 +31,10 @@ defmodule CodingAgentFramework.Mover.Background do
       iex> alias CodingAgentFramework.Mover.Background
       iex> group = %{pid: 9, command: "bash -c mix", started_at: 5, above: [], waiter: false}
       iex> row = %{pid: 9, task: "b1", owner: "a3f", command: "mix test", started_at: 5,
-      ...>   only_waits: false, looks_like: nil, unread: nil}
+      ...>   looks_like: nil, unread: nil}
       iex> Background.blockers({:ok, [group, %{group | pid: 12, above: [9]}]}, {:ok, [row]}, "", false)
       [%{"kind" => "background", "pid" => 9, "command" => "mix test", "started_at" => 5,
-        "task" => "b1", "owner" => "a3f", "only_waits" => false, "looks_like" => nil}]
+        "task" => "b1", "owner" => "a3f", "looks_like" => nil}]
   """
   @spec blockers(term, term, String.t(), boolean) :: [map]
   def blockers(groups, rows, unread, shell?) do
@@ -69,7 +69,6 @@ defmodule CodingAgentFramework.Mover.Background do
       "started_at" => row.started_at,
       "task" => row.task,
       "owner" => row.owner,
-      "only_waits" => row.only_waits,
       "looks_like" => row.looks_like
     }
 

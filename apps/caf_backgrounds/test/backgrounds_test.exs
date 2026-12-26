@@ -98,6 +98,18 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   defp check(ctx), do: {:ok, _} = Backgrounds.check(ctx.part)
 
+  # A process that plays the session's, on its row. The clock goes to its start, since the hooks it
+  # posts come after it. Answers its port and the time.
+  defp session_runs(ctx) do
+    {port, pid} = command("/dev/null", "session")
+    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
+    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
+    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    at = System.os_time(:millisecond)
+    pass(ctx, at - now(ctx))
+    {port, at}
+  end
+
   defp running(ctx) do
     check(ctx)
     {:ok, rows} = Backgrounds.running(ctx.part, "app-main")
@@ -130,7 +142,6 @@ defmodule CodingAgentFramework.BackgroundsTest do
              unread: nil,
              started_at: @t0,
              parked_at: nil,
-             only_waits: false,
              looks_like: nil,
              cancels_run: false,
              stop: nil,
@@ -271,10 +282,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
   end
 
   test "a command with no known process ends with its session's process", ctx do
-    {session, pid} = command("/dev/null", "session")
-    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
-    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
-    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    {session, _at} = session_runs(ctx)
     started(ctx, "m1", "a1", %{"kind" => "monitor", "output" => nil})
     assert [_] = running(ctx)
     Port.close(session)
@@ -438,14 +446,11 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
   test "a command left by its session's process is the agent's own, which it alone may stop",
        ctx do
-    {session, pid} = command("/dev/null", "session")
-    {:ok, procs} = Holder.Process.new(programs(), ctx.opts[:holder])
-    {:ok, %{procs: %{^pid => %{start: start}}}} = Processes.read(procs, [])
-    Sessions.Table.update(ctx.table, ctx.id, pid: pid, proc_start: start)
+    {session, t0} = session_runs(ctx)
     command(output(ctx, "b1"))
     started(ctx, "b1", "a1")
     parks(ctx, "a1", ["b1"])
-    assert [%{owner: "a1", left_at: nil, parked_at: @t0}] = running(ctx)
+    assert [%{owner: "a1", left_at: nil, parked_at: ^t0}] = running(ctx)
     own = fn -> Backgrounds.stop(ctx.part, "app-main", "b1", "app-main", left: true) end
     assert own.() == {:refused, {:not_left, %{works: :task_stop, by: "app-main"}}}
 
@@ -453,7 +458,7 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
     await(fn ->
       case running(ctx) do
-        [%{left_at: @t0} = row] -> {:ok, row}
+        [%{left_at: ^t0} = row] -> {:ok, row}
         rows -> {:not_yet, rows}
       end
     end)
@@ -473,6 +478,33 @@ defmodule CodingAgentFramework.BackgroundsTest do
 
     assert {:ok, %{stopped: true}} = own.()
     assert running(ctx) == []
+  end
+
+  test "a hook read only after its session's process was replaced leaves its command to the agent",
+       ctx do
+    # The new process starts 1 min after these calls, and does not know their commands. It has the
+    # host's real time, so the calls do too: from `@t0` on, the 1 h bound would have passed.
+    t0 = System.os_time(:millisecond) - @min
+    pass(ctx, t0 - now(ctx))
+    {_, pid} = command(output(ctx, "b1"))
+    started(ctx, "b1", "a1")
+    started(ctx, "ended", nil)
+    {_session, at} = session_runs(ctx)
+    assert at >= t0 + @min
+    hook(ctx, "Stop", %{"background_tasks" => []})
+    started(ctx, "b2", "a2")
+    command(output(ctx, "b2"))
+
+    assert [%{task: "b1", pid: ^pid, owner: nil, left_at: ^at, started_at: ^t0} | _] =
+             running(ctx)
+
+    pass(ctx, 10_000)
+    check(ctx)
+    assert_received {:told, "app-main", _text, "background:s1:b1:left", false}
+    refute_received {:told, _, _, _, _}
+
+    assert {:ok, %{stopped: true}} =
+             Backgrounds.stop(ctx.part, "app-main", "b1", "app-main", left: true)
   end
 
   # Every notice since the last call, as who was told, the key's end, and whether it wakes.

@@ -63,6 +63,9 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
   `targets` are what to signal: a group by its leader, or one process alone. `down` is each of
   `found` by itself, from the top down: a parent before its children. `spared` names the
   protected processes that were met, without their `start`.
+
+  `clients` are the `caf-run` clients of `found`. A client waits in a `$(…)`, whose shells are copies
+  of it with the same arguments, so one whose parent is a client is not another client.
   """
   @spec find(Processes.t() | map, [held, ...], String.t() | nil, [guard]) :: t
   def find(read, [root | _] = known, boot, guards) do
@@ -96,7 +99,12 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
       found: Enum.sort(found),
       down: found |> Enum.sort_by(&{depth(live, &1, 0), &1}) |> Enum.map(&held(live[&1])),
       targets: targets(live, found),
-      clients: for(pid <- read.clients, pid in found, do: held(live[pid])),
+      clients:
+        for(
+          pid <- read.clients,
+          pid in found and live[pid].ppid not in read.clients,
+          do: held(live[pid])
+        ),
       spared: spared |> Enum.sort() |> Enum.map(&guards[&1])
     }
   end

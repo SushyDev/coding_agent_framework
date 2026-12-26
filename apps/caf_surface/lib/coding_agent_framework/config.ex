@@ -337,6 +337,12 @@ defmodule CodingAgentFramework.Config do
     framework's), `{:not_wait_kind, value}`, `{:needs, module, names}` (no list of names, or
     names of other kinds) or `{:raised, module, message}`; its options as `usable`'s are;
 
+  - `cuts`: which background commands of the app only wait, so a move may end them (F-888), as data,
+    `{module, opts}`: the module implements `CodingAgentFramework.Backgrounds.Cuts`. None by
+    default: only a heavy command that the framework wrapped whole may be known to wait. A module
+    without `cut/2`, or anything else in its place, is refused `{:refused, {:bad, :cuts, {:not_cuts,
+    value}}}`; its options as `usable`'s are;
+
   - `heavy`: the app's heavy commands (F-171), each `%{match: regex_or_string, class: class}`
     as `CodingAgentFramework.Runs` takes them: an agent's `Bash` call whose command matches
     runs under the wrapper `<home>/bin/caf-run`, which takes a lease of that class (`heavy`,
@@ -696,6 +702,7 @@ defmodule CodingAgentFramework.Config do
 
   alias CodingAgentFramework.{
     AccountCheck,
+    Backgrounds,
     ClaudeCLI,
     Copies,
     Handover,
@@ -732,6 +739,7 @@ defmodule CodingAgentFramework.Config do
     :extensions,
     :merge_check,
     :wait_kinds,
+    :cuts,
     :dialogs,
     :widget_rules,
     :repo_acts,
@@ -827,6 +835,7 @@ defmodule CodingAgentFramework.Config do
     account_check: nil,
     merge_check: nil,
     wait_kinds: %{},
+    cuts: nil,
     heavy: [],
     extensions: [],
     dialogs: %{},
@@ -984,6 +993,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_model(fields)) != nil ->
         {:refused, bad}
+
+      (bad = bad_cuts(Map.get(fields, :cuts))) != nil ->
+        {:refused, {:bad, :cuts, bad}}
 
       not permission_modes?(Map.get(fields, :permission_modes, %{})) ->
         {:refused, {:bad, :permission_modes}}
@@ -1651,6 +1663,18 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp bad_wait_kind(other, _names), do: {:not_wait_kind, other}
+
+  # Why the app's say on which commands only wait is out of shape, or nil (F-888).
+  defp bad_cuts(nil), do: nil
+
+  defp bad_cuts({module, opts}) when is_atom(module) do
+    case not_data(opts) do
+      nil -> Backgrounds.Cuts.problem(module)
+      bad -> bad_data(module, bad)
+    end
+  end
+
+  defp bad_cuts(other), do: {:not_cuts, other}
 
   # The first repo out of shape, `{name, why}`, or nil (F-492).
   defp bad_repo_acts(repos) do

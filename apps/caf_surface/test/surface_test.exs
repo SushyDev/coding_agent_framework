@@ -2053,7 +2053,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert_receive {:caf_cue, %{topic: "backgrounds", ids: [_]}}, 20_000
 
-    assert {:ok, [%{agent: "app-bg", task: "b1", owner: "a1", only_waits: false}]} =
+    assert {:ok, [%{agent: "app-bg", task: "b1", owner: "a1"}]} =
              CodingAgentFramework.background_commands(ctx.i, "app-bg")
 
     # The `Mover`, which starts before the part, reads the same rows for a move's blockers.

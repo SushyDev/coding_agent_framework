@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
   on (`let_go/2`), and `cut` ends it. Each signal checks the pid and the start time as it is sent.
   """
 
-  alias CodingAgentFramework.Backgrounds.{Processes, Stop, Tree}
+  alias CodingAgentFramework.Backgrounds.{Bounded, Processes, Stop, Tree}
   alias CodingAgentFramework.Holder
 
   @type seen :: %{processes: [Tree.held()], clients: [Tree.held()]}
@@ -87,23 +87,12 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
     end
   end
 
-  # In a process of its own: whatever it does, the command does not stand still for it. The timer
-  # ends it at its bound, also when this process ends first, so the receive has an end too.
+  # Bounded: whatever it does, the command does not stand still for it.
   defp asked(%{look: look} = c, seen) do
-    {pid, ref} = spawn_monitor(fn -> exit({:looked, look.(seen)}) end)
-    {:ok, timer} = :timer.kill_after(c.look_bound, pid)
-
-    receive do
-      {:DOWN, ^ref, _, _, said} ->
-        :timer.cancel(timer)
-
-        case said do
-          {:looked, :waits} -> :ok
-          {:looked, {:works, why}} -> {:works, why}
-          {:looked, other} -> {:unknown, {:look, other}}
-          :killed -> {:unknown, {:look, :timeout}}
-          reason -> {:unknown, {:look, reason}}
-        end
+    case Bounded.run(fn -> look.(seen) end, c.look_bound) do
+      {:ok, :waits} -> :ok
+      {:ok, {:works, why}} -> {:works, why}
+      {_, other} -> {:unknown, {:look, other}}
     end
   end
 

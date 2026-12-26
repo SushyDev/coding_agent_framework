@@ -2981,6 +2981,7 @@ defmodule CodingAgentFramework do
             runs: &Runs.Follow.called(pid.(:runs_follow), &1),
             open_runs: &Runs.Open.callers(open_runs(c, pid), &1),
             mark: &Runs.Follow.mark_cut(pid.(:runs_follow), &1),
+            cuts: c.cuts,
             name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
           ] ++ place_every(c)}
        end},

@@ -13,8 +13,10 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Backgrounds, Holder, Intake, Sessions, Shell}
-  alias CodingAgentFramework.Backgrounds.{LetGo, Processes, Stop, Table}
+  alias CodingAgentFramework.Backgrounds.{Bounded, Cuts, LetGo, Processes, Stop, Table}
 
+  doctest Bounded
+  doctest Cuts
   doctest Stop
 
   @t0 1_795_251_600_000
@@ -501,15 +503,86 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
   end
 
   describe "a caf-run client below the command" do
-    defp client(ctx) do
+    # It waits in a `$(…)`, as the real one does, so a copy of it with its arguments runs too.
+    defp client(ctx, more \\ %{}) do
       file = Path.join(ctx.dir, "caf-run")
-      File.write!(file, "#!#{program!(:sh)}\necho \"client $$\" >&3\nread -r _ <&4\n")
+      wait = ~S|x=$(echo "client $$" >&3; read -r _ <&4; echo "$?")|
+      File.write!(file, "#!#{program!(:sh)}\n#{wait}\nexit \"$x\"\n")
       File.chmod!(file, 0o755)
       c = command(ctx, "b1", ~s("$1" --host box & #{@wait}), [file])
       client = heard(c.port, "client")
-      row(ctx, "b1", c.pid)
+      row(ctx, "b1", c.pid, more)
       caller = "#{client} #{read(ctx).procs[client].start}"
-      Map.merge(c, %{file: file, caller: caller})
+      Map.merge(c, %{file: file, client: client, caller: caller})
+    end
+
+    # What the app says is a function of the test's, given as its options.
+    defmodule Says do
+      @behaviour Cuts
+      @impl true
+      def cut(command, says), do: says.(command)
+    end
+
+    defp runs(state, said \\ :open),
+      do: fn [caller] -> {:ok, [%{id: "run-t1", caller: caller, state: state, said: said}]} end
+
+    defp waiting(part, tasks \\ ["b1"]),
+      do: Backgrounds.waiting(part, "app-main", tasks, timeout: scaled(20_000))
+
+    test "only waits when the framework wrote its whole command and its run is sent", ctx do
+      c = client(ctx, %{tool_use_id: "t1"})
+
+      for {runs, says} <- [
+            {runs("sent"), {:waits, %{"run" => "run-t1"}}},
+            {runs("queued"), {:works, {:run, "queued"}}},
+            {runs("sent", :canceled), {:works, {:run, "canceled"}}},
+            {fn _ -> {:ok, []} end, {:works, :undeclared}}
+          ] do
+        part = part(ctx, caf_run: c.file, runs: runs)
+        assert waiting(part) == {:ok, %{"b1" => says}}
+        :ok = stop_supervised(Backgrounds)
+      end
+
+      part = part(ctx, caf_run: c.file, runs: fn _ -> {:unknown, :busy} end)
+      assert waiting(part) == {:unknown, {:runs, :busy}}
+      assert runs?(ctx, c.pid) and runs?(ctx, c.client)
+    end
+
+    test "only waits when the app says so of its script, and the run is the client's", ctx do
+      c = client(ctx, %{tool_use_id: "other"})
+      test = self()
+
+      says = fn command ->
+        send(test, {:asked, command})
+        {:waits, %{"run" => "run-t1"}}
+      end
+
+      part = part(ctx, caf_run: c.file, runs: runs("sent"), cuts: {Says, says})
+      assert waiting(part) == {:ok, %{"b1" => {:waits, %{"run" => "run-t1"}}}}
+      assert_received {:asked, %{task: "b1", runs: [%{id: "run-t1", state: "sent"}]} = command}
+      assert [%{pid: top}, %{ppid: top, args: args} = client | _copy] = command.processes
+      assert {top, client.pid} == {c.pid, c.client}
+      assert "#{client.pid} #{client.start}" == c.caller
+      assert args =~ "#{c.file} --host box"
+    end
+
+    test "is work when the app names another run or wait, or gives no answer", ctx do
+      c = client(ctx)
+      line = %{"line" => "done", "file" => "/tmp/log"}
+
+      for {says, answer} <- [
+            {fn _ -> :works end, {:works, :declared}},
+            {fn _ -> {:waits, %{"run" => "run-t2"}} end, {:works, {:not_its_run, "run-t2"}}},
+            {fn _ -> {:waits, line} end, {:works, :clients}},
+            {fn _ -> {:waits, "run-t1"} end, {:unknown, {:cut, {:bad, "run-t1"}}}},
+            {fn _ -> {:unknown, :busy} end, {:unknown, {:cut, :busy}}},
+            {fn _ -> true end, {:unknown, {:cut, {:bad, true}}}},
+            {fn _ -> exit(:boom) end, {:unknown, {:cut, :boom}}}
+          ] do
+        part = part(ctx, caf_run: c.file, runs: runs("sent"), cuts: {Says, says})
+        assert waiting(part) == {:ok, %{"b1" => answer}}
+        :ok = stop_supervised(Backgrounds)
+      end
     end
 
     test "is said before the stop, and the stop says whether its run is canceled", ctx do
@@ -578,9 +651,46 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
     assert runs?(ctx, c.pid)
   end
 
+  test "many commands are asked of the app side by side, and one not answered is unknown", ctx do
+    line = %{"line" => "done", "file" => "/tmp/log"}
+    for task <- ~w(b1 b2 b3), do: row(ctx, task, command(ctx, task, @wait).pid)
+    row(ctx, "b4", ctx.neighbor.pid, %{pid: nil, proc_start: nil, unread: "not_found"})
+    test = self()
+
+    # Each says that it was asked. It answers once told to, which no one tells b3.
+    says = fn %{task: task, runs: []} ->
+      send(test, {:asked, task, self()})
+
+      receive do
+        :go -> if task == "b1", do: {:waits, line}, else: :works
+      end
+    end
+
+    part = part(ctx, cuts: {__MODULE__.Says, says})
+    answer = Task.async(fn -> waiting(part, ~w(b1 b2 b3 b4 b5)) end)
+
+    # Asked one after the other, the second would be asked only once the first gave no answer.
+    assert_receive {:asked, "b1", b1}, scaled(20_000)
+    assert_receive {:asked, "b2", b2}, scaled(20_000)
+    for pid <- [b1, b2], do: send(pid, :go)
+
+    assert Task.await(answer, scaled(30_000)) ==
+             {:ok,
+              %{
+                "b1" => {:waits, line},
+                "b2" => {:works, :declared},
+                "b3" => {:unknown, {:cut, :timeout}},
+                "b4" => {:unknown, {:no_pid, "not_found"}},
+                "b5" => {:unknown, :no_task}
+              }}
+
+    assert waiting(part, []) == {:ok, %{}}
+  end
+
   # A script that waits for its kid, as one waits for a `caf-run`. With `set -m` the kid leads a
   # group of its own, and the script would go on if it saw the kid stop. What either does after a
   # signal or an end is in the file `log`, whole once both have ended.
+
   describe "a cut" do
     @trapping ~S(trap 'echo "$0 trap" >>"$1"' HUP TERM INT; echo "$0 $$" >&3; ) <>
                 ~S[while :; do read -r _ <&4; case $? in 0) exit 3 ;; 1) exit ;; esac; done]

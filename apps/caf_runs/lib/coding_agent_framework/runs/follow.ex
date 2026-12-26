@@ -234,12 +234,13 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   @doc """
   The runs whose caf-run is one of `callers` (`"<pid> <start>"`, a row's `caller`), with the cancels
-  their marks ask taken first (`Runs.cancels/1`). Answers `{:ok, [%{id: id, caller: caller, said:
-  said}]}`, or `{:unknown, reason}`. `said` is `:canceled` when the row holds a cancel, `:ended`
+  their marks ask taken first (`Runs.cancels/1`). Answers `{:ok, [%{id: id, caller: caller, state:
+  state, said: said}]}`, or `{:unknown, reason}`. `state` is the row's, and `said` is `:canceled` when the row holds a cancel, `:ended`
   when the run ended without one, and else `:open`. A run on this host has no row.
 
       Runs.Follow.called(follow, ["4242 Thu Nov 19 01:00:00 2026"])
-      #=> {:ok, [%{id: "run-7", caller: "4242 Thu Nov 19 01:00:00 2026", said: :canceled}]}
+      #=> {:ok, [%{id: "run-7", caller: "4242 Thu Nov 19 01:00:00 2026", state: "sent",
+      #     said: :canceled}]}
   """
   @spec called(GenServer.server(), [String.t()]) :: {:ok, [map]} | {:unknown, term}
   def called(follow, callers), do: call(follow, {:called, callers})
@@ -502,7 +503,7 @@ defmodule CodingAgentFramework.Runs.Follow do
             true -> :open
           end
 
-        %{id: row.id, caller: caller, said: said}
+        %{id: row.id, caller: caller, state: row.state, said: said}
       end
 
     {:reply, {:ok, runs}, s}

@@ -1256,7 +1256,8 @@ command counts as its own. A `Monitor` is never found so, since it has no output
 
 **A command whose session's process is gone** may run on. The row then has `left_at`, the command is
 the session's own, and its park ends. The agent is told once, 10 s later and in the same way. Such a
-command holds no move, and `TaskStop` does not know it. So the agent itself may end it with
+command holds no move, and `TaskStop` does not know it. A hook that is older than the start of its
+agent's process was an earlier process's, so its command has `left_at` from the start. So the agent itself may end it with
 `stop_background`, which refuses an agent its own command in every other case (`not_left`).
 
 **A command that runs on is named again and again** (`Pass`): 1 h after its start (`bound:`), then
@@ -1285,9 +1286,21 @@ ends, what passed meanwhile is named once. A second keep replaces the first. Not
 `background_commands/2` (`Backgrounds.running/3`) lists the open commands, cued on `backgrounds`.
 A command whose hook did not reach the framework has no row until a stop lists it, so an empty list
 never means that none runs.
-Each row says `only_waits: false`, since the framework wrote none of these commands, so each is
-work. `looks_like` is `"wait"` when the text reads as a sleep or a waiting loop: for display only,
+`looks_like` is `"wait"` when the text reads as a sleep or a waiting loop: for display only,
 and nothing is ended, or moved, because of it (`Break_BackgroundOwner_GuessFromText`).
+
+**Which commands only wait** (F-888, `Backgrounds.waiting/4`, `Backgrounds.Cuts`) is read when asked, and
+no row keeps it. A command is work until one of two rules says that it waits:
+
+- **The framework wrote the whole command**: its rewrite gives the run the call's own `tool_use_id` as id.
+- **The app says so**, by the config's `cuts`. Its `cut/2` is given the command's processes with their
+  arguments, and its runs, and answers what the command waits for as `hold_wait` takes it. It has 5 s
+  in a process of its own. No answer, or any other, is `unknown`, which holds a move as work does.
+
+The framework checks both. A wait for a run needs that run to be `sent`, and its client to be the only
+`caf-run` client of the command. Any other wait needs a command with no client. One ask takes many
+commands, in one time for all. The answer is old at once, so nothing is ended by it: a cut looks again
+once the command stands still (`Break_ScriptCut_NoLook`).
 
 **A stop of a background command** (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`; the tool
 `stop_background`) is asked by a person, or by a parent for its delegate. It ends every process of the
@@ -2260,6 +2273,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207) | none: the framework's check alone |
 | `merge_check` | whether a main session's `merge` may happen, as `{module, opts}`: `merge_check(args, opts, part)` answers `:ok` or `{:refused, reason}`, given the caller, project, repository, pull request and head read (F-481) | none: every merge refused `:no_merge_check` |
 | `wait_kinds` | what an agent may wait for with `hold_wait` beside `run`, `job`, `pid`, `line` and `service`, as `%{name => {module, opts}}`; the module implements `Waits.Kind` (F-888) | none |
+| `cuts` | which of the app's background commands only wait, so a move may end them, as `{module, opts}`; the module implements `Backgrounds.Cuts` (F-888) | none: only a heavy command that the framework wrapped whole |
 | `heavy` | the app's heavy commands, run under a lease | none |
 | `extensions` | the app's bundles, each `{module, opts}`, made by the module's `bundle/2` | none |
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
@@ -4580,7 +4594,7 @@ row's `move_waits` names each blocker: a row being delivered, a `run_delegate` c
 an open dialog, or a background command with its pid, its command line cut to 120 characters
 and when it started (`StuckBackgrounds.Groups`, from `/proc`). `look` and `agents` show them
 with their ages. A background command that has a row in `Backgrounds` also has its `task`, which
-`stop_background` takes, its `owner`, `only_waits` and `looks_like` (`Mover.Background`, F-888).
+`stop_background` takes, its `owner` and `looks_like` (`Mover.Background`, F-888).
 The framework's own waiter hook is left out, and so is a group below a named command. Where the
 groups cannot be read (macOS), each row is named with `unread`, the reason. A move's answer
 has the same list, `blockers`, from one read of 5 s at most, so the caller need not wait for
