@@ -3653,6 +3653,18 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     w
   end
 
+  # F-938, `Owed.tla`'s AnswerNow (`Break_Owed_AnswerWaits`): the session file reads `shell`
+  # while a command of the ended turn runs, and the reply to a message waited for that command.
+  test "a message is answered at its turn's end, with background work still open", ctx do
+    w = with_waiter(ctx)
+    m = message(w, "Run the suite.", :idle)
+    # Before the reply, so no settle reads the reply with the file still idle.
+    shell!(ctx, w.sid)
+    Registry.read(ctx.registry)
+    lines(w.path, [reply("m2", "It runs; I'll tell you."), turn_end()])
+    assert {:ok, %{kind: "reply", text: "It runs; I'll tell you."}} = answered(w, m)
+  end
+
   # The parent's message, handed to the waiter, and Claude Code's take of it in `shape`.
   defp message(w, text, shape) do
     {:ok, {:queued, id}} = Mailbox.message(w.mailbox, "main", w.name, text)

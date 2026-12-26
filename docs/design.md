@@ -6779,7 +6779,9 @@ a turn ran, in the `queued_command` attachment that joined that turn. A compacti
 leaves it one turn, its summary's line a part of it (F-914). `Mailbox.answered/5`
 stores the turn's last reply as the reply, or with the process gone in that turn and no reply,
 the notice, under the message's uuid, so one goes in per message as for a headless delegate. A
-turn a later one closed with no reply answers nothing.
+turn a later one closed with no reply answers nothing. A turn that ended with background work
+still open, for which the session file reads `shell`, answers its messages at once, as a headless
+delegate's `result` does (F-938, `Owed.tla`'s AnswerNow).
 
 That turn of its own (a background command of the delegate's own woke it, and it answers no
 message) is told to its parent once its report is taken (F-155, `Delegate.tla`'s TurnToldOnce,

@@ -3836,9 +3836,19 @@ defmodule CodingAgentFramework.Delegates do
     {closed, open} = Enum.split_with(turns, & &1.closed)
 
     if open != [] and Enum.any?(open, &pending?(s, row, &1)) and
-         (Agents.free?(agent) or turn_ended?(s, agent)) and unmoved?(s, agent),
+         (Agents.free?(agent) or answers?(s, agent, open)) and unmoved?(s, agent),
        do: turns,
        else: closed
+  end
+
+  # F-938 (`Owed.tla`'s AnswerNow): a turn that ended with background work open answers the
+  # messages in it at once, as a headless delegate's result does.
+  defp answers?(s, agent, [turn | _]) do
+    case interactive_state(s, agent) do
+      {:ok, :background} -> turn.marks != []
+      {:ok, state} -> state in [:idle, :ended]
+      _unread -> false
+    end
   end
 
   defp pending?(s, row, turn) do
