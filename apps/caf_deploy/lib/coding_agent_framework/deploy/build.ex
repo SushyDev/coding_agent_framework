@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.Deploy.Build do
   |---|---|
   | `node/releases/<commit>/` | A built release. It is there only when it is whole |
   | `node/releases/.new-<commit>/` | One being copied. The next build removes it |
+  | `node/releases/.old-<commit>/` | One being removed. The next build removes what is left of it |
   | `node/roots/<commit>/` | Links that keep what the release uses in `/nix/store` |
 
   **The command** is the app's own: it makes a release in the folder `out` of the copy. It runs with
@@ -25,6 +26,11 @@ defmodule CodingAgentFramework.Deploy.Build do
   come before the rename, so nothing takes away what a release in its place needs. They
   are links outside the release, as nix finds a root by the path it was made at, and the rename moves
   the release. nix makes them for a user who is not root.
+
+  **The last step removes old releases** (the model's `Remove`). What `current`, `previous` and `began` name
+  stays, and the one just built. It reads them under the lock of the switch and the keeper (`flock`, which
+  the host has on its PATH), so nothing names a release that goes. The release is built by then, so a
+  removal that fails is a line in the log and no failed build.
   """
 
   alias CodingAgentFramework.Pool.Quiet
@@ -50,7 +56,7 @@ defmodule CodingAgentFramework.Deploy.Build do
   [ -d "$place" ] && exit 0
   [ "$(git rev-parse HEAD)" = "$commit" ] || { echo "the copy is not at $commit"; exit 1; }
   mkdir -p "$node/releases" "$roots"
-  rm -rf "$node/releases"/.new-* "$out"
+  rm -rf "$node/releases"/.new-* "$node/releases"/.old-* "$out"
   git ls-files -z | xargs -0 touch -h
   "$@"
   [ -d "$out" ] || { echo "the command made no folder $out"; exit 1; }
@@ -62,6 +68,29 @@ defmodule CodingAgentFramework.Deploy.Build do
   done
   sync
   mv "$new" "$place"
+
+  tidy() {
+    exec 9>"$node/lock"
+    flock -w 30 9 || return
+    began=''
+    [ ! -e "$node/began" ] || read -r began _ <"$node/began" || return
+    keep=" $commit $began "
+    for link in current previous; do
+      if to=$(readlink "$node/$link"); then keep="$keep${to##*/} "; fi
+    done
+    for path in "$node"/releases/*; do
+      case $keep in
+        *" ${path##*/} "*) ;;
+        *) mv "$path" "$node/releases/.old-${path##*/}" || return ;;
+      esac
+    done
+    exec 9>&-
+    rm -rf "$node/releases"/.old-* || return
+    for path in "$node"/roots/*; do
+      [ -e "$node/releases/${path##*/}" ] || rm -rf "$path" || return
+    done
+  }
+  tidy || echo "old releases were not removed; the next build tries again"
   """
 
   @doc """

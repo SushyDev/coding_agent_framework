@@ -1,6 +1,6 @@
 # F-891 unit 6a: deploying the node
 
-The plan and the model (6a-1), both accepted by framework-main, and `build` (6a-3). `F-891.md` ("Unit 6a,
+The plan and the model (6a-1), both accepted by framework-main, `build` (6a-3), and the keeper (6a-2). `F-891.md` ("Unit 6a,
 deploying the node", B.5) says what is fixed. This page says who decides each step and how the work
 splits. Nothing here was tried on a host or measured.
 
@@ -13,7 +13,9 @@ for them. **The host's folder is the truth, and the instance gets no new table.*
 ```
 <caf home>/node/releases/<commit>/        a built release; `good` in it after its first hello
 <caf home>/node/current, previous         links to two of them
-<caf home>/node/began                     the keeper's mark: commit, boot id, count, clean or not
+<caf home>/node/began                     the keeper's mark: commit, boot id, failed starts, id of the start
+<caf home>/node/clean                     the id of the start that was asked to stop
+<caf home>/node/open                      the node's word that its store and its hook socket are open
 <caf home>/node/failed                    the commit last given up
 <caf home>/node/lock                      an empty file, for the lock on it while it is open
 ```
@@ -46,6 +48,9 @@ A build cut anywhere before the rename left nothing that counts, and the next bu
   How long it waits at most is the app's `lease_wait`. How long it waits in practice is not measured.
 - The builder is one process, `Deploy.Builder`, for the callers of one job and for the worktrees here. It
   keeps no table, and finds a build under way by its key in `Jobs`.
+- A job's end is one cue, so an end that `Jobs` did not answer is read again, by a timer too. Two cases of
+  that have no test: a job whose row is gone answers its callers at once, and a build that no caller waits
+  for any more is let go.
 
 **A switch** goes over ssh and not as an order of the link, so a node that hangs can be replaced too. The
 host's script takes the lock, checks that the release is there, sets `previous` to `current` if that one
@@ -72,9 +77,21 @@ it needs no second read, and it cannot undo a switch that came in between:
    trying, with a growing wait of its own, and the host reads `failed`.
 3. It writes `began` for this start, lets go of the lock, and starts the node.
 
-A node that ends because it was asked to marks `began` as clean: a stop by a person or by a switch counts
-nothing. A reboot counts nothing, since the boot is another. A switch sets the count to zero. A node that
-has not opened its store and its hook socket within 60 s ends itself, not clean.
+**The keeper is the node's parent** (`nix/host/node/caf-node-keeper.sh`). A stop asked of the service comes
+to it first. It marks that start clean, passes the stop on, and kills a node that has not ended 30 s later.
+So a stop by a person or by a switch counts nothing, whatever state the node is in. The mark is a file of its
+own, `clean`, since a switch may write `began` at the same moment. A reboot counts nothing, since the boot is
+another. A switch sets the count to zero, and a good release has none.
+
+A node writes `open` once its tree has started. The keeper kills one that has not within 60 s, and that start
+failed. The plan was that the node ends itself, but one that hangs in its start cannot be relied on for that.
+
+With no `previous`, the wait begins at 5 s and doubles up to 300 s. It holds no lock, and a stop ends it.
+
+**Not called yet:** `Deploy.Folder.heard/2` makes a release good. The node's side of the link must call it at
+the first answered hello, and the branch that starts that side is not under this one. Until then no release
+becomes good, so a second end in one boot would make the keeper go back. **6a-4 must bring that call before
+any host runs the keeper.**
 
 **The lock** is one on an open file, so it ends with its holder, and no lock file blocks anybody. On Linux
 the script uses `flock` of the user's profile. macOS has no such command of its own, and the host module's
@@ -130,21 +147,26 @@ that names the new one. The plan said that the same call again changes nothing, 
 so for ever. Now the call looks at what runs, by `began`, and ends a node of another release. For the same
 reason the removal keeps the release that `began` names.
 
+**Added with 6a-2:** a release whose first starts fail and which is good later (`Flaky`). It kept its count of
+two, so one end more gave it up although it was good. Now a good release has no count (`GoodStays`, broken by
+`GoodCounts`).
+
 **What it does not hold:** the keeper is one step, so a power loss between its writes is not in it. 6a-2
 writes `failed` before the link, and `began` last, and tests a stop between each two.
 
-**Checked** with `bin/check-model NodeRelease` (19 of 19) and `bin/check-model NodeSwitch` (9 of 9; only a
+**Checked** with `bin/check-model NodeRelease` (21 of 21) and `bin/check-model NodeSwitch` (9 of 9; only a
 comment changed there). Each break fails by the rule it stands beside in the table.
 
 | Configuration | Distinct states | Depth |
 |---|---|---|
-| `Two`: two callers, two releases that are fine | 84,476 | 36 |
-| `Same`: two callers, one release | 24,173 | 21 |
+| `Two`: two callers, two releases that are fine | 83,630 | 36 |
+| `Same`: two callers, one release | 23,993 | 21 |
 | `Bad`: one never comes up, the other ends before its hello | 86,012 | 41 |
-| `BadThenGood`: one never comes up, the other is fine | 88,426 | 35 |
-| `FirstDeploy`: nothing to go back to | 104,597 | 33 |
+| `BadThenGood`: one never comes up, the other is fine | 88,087 | 35 |
+| `FirstDeploy`: nothing to go back to | 104,039 | 33 |
+| `Flaky`: a first release that fails and is good later, with three faults | 116,136 | 26 |
 
-Each has at most two faults and `MaxTries` 2, and takes a few seconds.
+Each other one has at most two faults, and all have `MaxTries` 2. Each takes a few seconds.
 
 `KeeperReadsFirst` was too weak at first: it read the release's name before the lock and counted after it.
 A switch sets the count to zero, so that keeper never went back. It now reads both before the lock.
@@ -178,8 +200,9 @@ another project's Mac, not by us.
   removal of a release removes its roots after it. The tests play `nix-store` with a stand-in, so that the
   real one needs no root here is still to be tried on a host. A path that stands only in a compressed
   module is not found.
-- The hook's program is text in the account's settings and no file of a release. 6a-2 checks with a test
-  that an agent started under a release goes on after that release is removed.
+- The hook's program is text in the account's settings and no file of a release. A test of 6a-2 reads the
+  command lines of a running agent and its account's settings, and finds no path of the node's own code. It
+  removes no release under a running agent: the tests' node is no release.
 
 ## 6. The measurement
 

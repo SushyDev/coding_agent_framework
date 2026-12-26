@@ -134,6 +134,31 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:refused, :no_login} = Logins.login_start(parts.logins, "work")
   end
 
+  test "a node tells the keeper that started it that it is open", ctx do
+    c = node_config(ctx.dir, "mac")
+    File.mkdir_p!(Path.join(c.home, "node"))
+    File.write!(Path.join(c.home, "node/began"), "c1 boot-1 0 s0\n")
+    start(c)
+    assert File.exists?(Path.join(c.home, "node/open"))
+  end
+
+  # A release is removed while agents started under it go on (F-891, unit 6a). So nothing an agent was
+  # given may lie in one: here the folder of the framework's own compiled code.
+  test "an agent and its hook name no file of the node's own code", ctx do
+    mac = delegate(ctx.dir, "mac")
+    code = Path.dirname(Path.dirname(Path.dirname(to_string(:code.which(CodingAgentFramework)))))
+    assert File.dir?(Path.join(code, "caf_surface"))
+
+    {commands, 0} = System.cmd(program!(:ps), ["-A", "-ww", "-o", "args="])
+    own = commands |> String.split("\n") |> Enum.filter(&(&1 =~ mac.sid))
+    assert own != []
+
+    files = Path.wildcard(Path.join(mac.c.home, "accounts/**/*.json"), match_dot: true)
+    settings = Enum.filter(files, &(File.read!(&1) =~ "PreToolUse"))
+    assert settings != []
+    for text <- own ++ Enum.map(settings, &File.read!/1), do: refute(text =~ code)
+  end
+
   # Two hosts, each with an agent of the same name, whose row has the same id in each `node.db`.
   test "a node runs a delegate on its own file, and keeps it when its tree starts again", ctx do
     [mac, pi] = for host <- ["mac", "pi"], do: delegate(ctx.dir, host)

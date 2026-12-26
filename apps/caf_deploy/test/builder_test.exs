@@ -220,11 +220,30 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     second = commit(c, a: "two", same: "s")
 
     assert {:ok, :built} = build(c, first)
+    assert File.read!(Path.join(release(c, first), "a")) == "one"
     assert {:ok, :built} = build(c, second)
 
     assert Enum.sort(File.ls!(release(c, second))) == ["a", "commit", "same"]
     assert File.read!(Path.join(release(c, second), "a")) == "two"
-    assert File.read!(Path.join(release(c, first), "a")) == "one"
+  end
+
+  test "a build removes every release but its own and those that are named or run", c do
+    names = for name <- ~w(current previous began old), do: {name, String.duplicate(name, 2)}
+
+    for {name, release} <- names do
+      for path <- ["releases/#{release}", "roots/#{release}"], do: File.mkdir_p!(on_node(c, path))
+      link = on_node(c, name)
+      if name in ~w(current previous), do: File.ln_s!("releases/#{release}", link)
+      if name == "began", do: File.write!(link, "#{release} boot-1 0 s0\n")
+    end
+
+    # What a removal cut before its end left.
+    File.mkdir_p!(on_node(c, "releases/.old-x/bin"))
+    commit = commit(c, a: "one")
+    assert {:ok, :built} = build(c, commit)
+    kept = Enum.sort([commit, "currentcurrent", "previousprevious", "beganbegan"])
+    assert Enum.sort(File.ls!(on_node(c, "releases"))) == kept
+    assert Enum.sort(File.ls!(on_node(c, "roots"))) == kept
   end
 
   test "a build that fails leaves no release, and the next one removes what a cut one left", c do
