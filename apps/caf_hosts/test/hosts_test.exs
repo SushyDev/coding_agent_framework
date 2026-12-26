@@ -324,7 +324,11 @@ defmodule CodingAgentFramework.HostsTest do
       mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
       # The profile is a link, as on a real host: a new one is another directory behind it.
       profile(c, "one")
-      %{node: pool(c, %{"mac" => %{host: mac, dir: "/caf", pool: true, node: true}}, :node)}
+
+      %{
+        node:
+          pool(c, %{"mac" => %{host: mac, dir: "/caf", pool: true, node: %{home: "/n"}}}, :node)
+      }
     end
 
     # Publishes the programs' directory `name`, with `changed` in place of the ones there.

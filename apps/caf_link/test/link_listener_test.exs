@@ -6,6 +6,8 @@ defmodule CodingAgentFramework.LinkListenerTest do
 
   alias CodingAgentFramework.{Link.Listener, Link.Wire, TestHost}
 
+  doctest Listener
+
   setup do
     Process.flag(:trap_exit, true)
     pair = start()

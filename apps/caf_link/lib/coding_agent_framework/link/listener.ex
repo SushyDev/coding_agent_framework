@@ -32,6 +32,16 @@ defmodule CodingAgentFramework.Link.Listener do
   # The acceptor waits in turns, since no wait here is without a bound.
   @accept 60_000
 
+  @doc """
+  Where a node with this home listens. Both sides ask here, so the instance dials what the node
+  opened.
+
+      iex> CodingAgentFramework.Link.Listener.path("/var/lib/caf/node")
+      "/var/lib/caf/node/link/node.sock"
+  """
+  @spec path(String.t()) :: String.t()
+  def path(home), do: Path.join(home, "link/node.sock")
+
   @doc "Starts it. Options: `path:`, the socket, and `node:`, the `Link.Node`."
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)

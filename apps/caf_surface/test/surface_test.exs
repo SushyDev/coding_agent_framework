@@ -1601,12 +1601,21 @@ defmodule CodingAgentFramework.SurfaceTest do
     commit = String.duplicate("a", 40)
     times = %{timeout: 60_000, sync: 60_000, lease_wait: 60_000}
     build = Map.merge(times, %{project: "app", command: ["make"], out: "rel", cores: 2})
-    {:ok, config} = Config.new([node_build: build] ++ ctx.fields)
+    mac = CodingAgentFramework.Host.ssh("mac", "/nonexistent/ssh", "caf@mac", program!(:kill))
+    home = "/var/lib/caf/node"
+    hosts = %{"mac" => %{host: mac, dir: "/var/lib/caf/fw", pool: true, node: %{home: home}}}
+    more = [node_build: build, hosts: hosts, pool: %{revision: "abc"}, commit: commit]
+    {:ok, config} = Config.new(Keyword.merge(ctx.fields, more))
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
-    assert is_pid(parts.node_build)
 
     assert CodingAgentFramework.build_node(ctx.i, "box", commit) ==
              {:refused, {:not_a_node, "box"}}
+
+    # A host with a node is known, and its release goes to the node's home, not to the pool's folder.
+    # No ssh is there, so the build gets no further than the reach of the host.
+    assert {:ok, %{homes: %{"mac" => ^home}}} = GenServer.call(parts.node_build, :setup)
+    assert {no, why} = CodingAgentFramework.build_node(ctx.i, "mac", commit)
+    assert no in [:refused, :unknown] and not match?({:not_a_node, _}, why)
   end
 
   test "build_node in a tree with no node_build is refused", ctx do

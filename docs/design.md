@@ -1549,9 +1549,11 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
   So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
-  of the node's own home. It opens no listener yet. Its home is its own, with one database, `node.db`,
-  which is also the mark of its kind: a node is refused on an instance's home and an instance on
-  a node's, `{:home_kind, recorded}`, before either writes anything.
+  of the node's own home. `Link.Listener`, its last part, opens the socket that the instance's ssh
+  comes to, `<home>/link/node.sock`, in a folder that only its user may enter. The instance knows
+  that home from the host's entry, `node: %{home: dir}`. The node's home is its own, with one
+  database, `node.db`, which is also the mark of its kind: a node is refused on an instance's home
+  and an instance on a node's, `{:home_kind, recorded}`, before either writes anything.
 - **One agent process per agent.** `Sessions` keeps a `DynamicSupervisor` of agent processes,
   each a small `GenServer` found by the agent's name in a `Registry` of the instance's own (named
   from the app's instance name, never a fixed atom). It owns its agent's row and life: the start
@@ -3982,7 +3984,7 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   module refuses an rsync older than the copy needs, so its version is not asked);
   `{:refused, {:no_program, host, names}}`, naming every program missing;
   `{:refused, {:old_rsync, host, line}}`, an rsync older than 3.1.3 (`line` its `--version`'s
-  first); for a pool entry with `node: true` (F-891), `{:refused, {:old_git, host, line}}`, a git
+  first); for a pool entry with a `node` (F-891), `{:refused, {:old_git, host, line}}`, a git
   older than 2.43, or `{:refused, {:other_netcat, host, path}}`, a netcat that is not LibreSSL's,
   both asked once for each profile the module publishes, and `{:unknown, {:node_check, host}}`
   when that check gave no whole answer, from which nothing is kept;
