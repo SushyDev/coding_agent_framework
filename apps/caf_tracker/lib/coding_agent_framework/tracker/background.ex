@@ -64,12 +64,38 @@ defmodule CodingAgentFramework.Tracker.Background do
   end
 
   @doc """
+  A row of `Intake` as the view keeps it (`Tracker.Fold.read/4`, F-935). A `Stop` row gains
+  `shells`, the ids of the shell tasks its input lists, and its `data` is cut to a `Stop` input
+  that lists those tasks alone. So a body is decoded once, when its row enters the view, and its
+  message is not held. A body of another shape lists none, and any other row is kept as it is.
+
+      iex> alias CodingAgentFramework.Tracker.Background
+      iex> body = ~s({"cwd":"/w","background_tasks":[{"id":"b1","type":"shell","status":"running"}]})
+      iex> row = Background.kept(%{event: "Stop", written_at: 10, data: body})
+      iex> {row.shells, JSON.decode!(row.data)}
+      {["b1"], %{"background_tasks" => [%{"id" => "b1", "type" => "shell"}]}}
+      iex> Background.kept(%{event: "SessionStart", data: "{}"})
+      %{event: "SessionStart", data: "{}"}
+  """
+  @spec kept(term) :: term
+  def kept(%{event: "Stop", data: data} = row) when is_binary(data) do
+    # A decoded id may be a part of the body, which would hold all of it.
+    ids = Enum.map(shells(data), &:binary.copy/1)
+    tasks = for id <- ids, do: %{"id" => id, "type" => "shell"}
+    Map.merge(row, %{shells: ids, data: JSON.encode!(%{"background_tasks" => tasks})})
+  end
+
+  def kept(%{event: "Stop"} = row), do: Map.put(row, :shells, [])
+  def kept(row), do: row
+
+  @doc """
   An interactive session's, from its session file (`Sessions.Turn.file/2`'s, or nil) and its
-  `Stop` rows as `Intake` keeps them (`written_at`, `data`), in any order.
+  `Stop` rows, in any order: as the view keeps them (`kept/1`), or as `Intake`'s table has them
+  (`written_at`, `data`), whose bodies are decoded here.
   """
   @spec interactive(map | nil, [map]) :: t
   def interactive(file, stops) do
-    stops = for %{written_at: at} = row <- stops, is_integer(at), do: {at, shells(row[:data])}
+    stops = for %{written_at: at} = row <- stops, is_integer(at), do: {at, listed(row)}
     newest = Enum.max_by(stops, &elem(&1, 0), fn -> nil end)
     file = if is_map(file), do: file, else: %{}
 
@@ -121,6 +147,9 @@ defmodule CodingAgentFramework.Tracker.Background do
     |> Enum.map(&elem(&1, 0))
     |> Enum.min(fn -> nil end)
   end
+
+  defp listed(%{shells: ids}), do: ids
+  defp listed(row), do: shells(row[:data])
 
   # The ids of the shell tasks a Stop input lists. A body of another shape lists none.
   defp shells(data) when is_binary(data) do

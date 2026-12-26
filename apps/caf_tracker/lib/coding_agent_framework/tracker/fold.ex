@@ -19,7 +19,7 @@ defmodule CodingAgentFramework.Tracker.Fold do
       {7, :live, [:not_a_map]}
   """
 
-  alias CodingAgentFramework.Tracker.Join
+  alias CodingAgentFramework.Tracker.{Background, Join}
 
   # `index` holds, per topic, the ids of its rows by `Join`'s keys. Only `read/4` writes rows, and
   # it writes the index in the same step.
@@ -171,7 +171,8 @@ defmodule CodingAgentFramework.Tracker.Fold do
   the ids to the next read (`owed/2`, F-766): a cue is the only word that a row changed, so its
   ids are never dropped unread. An answer clears the ids it read. Returns the fold and the
   `{topic, id}` keys whose rows changed, with `{topic, :source}` when the source's status or
-  problem changed. A topic the fold does not know changes nothing.
+  problem changed. A topic the fold does not know changes nothing. A `Stop` row of `:events` is
+  kept with the shells it lists and without the rest of its body (`Background.kept/1`, F-935).
   """
   @spec read(t, topic, :all | [term], outcome) :: {t, [{topic, term}]}
   def read(fold, topic, ids, outcome) do
@@ -204,6 +205,8 @@ defmodule CodingAgentFramework.Tracker.Fold do
           {%{source | status: status, problem: problem(other), owed: owed}, nil}
       end
 
+    # Both ways in pass here: a read of every row, and a read of some by id.
+    rows = if rows && source.kind == :events, do: Enum.map(rows, &Background.kept/1), else: rows
     old = fold.rows[topic]
     new = if rows, do: merge(old, ids, rows), else: old
 
