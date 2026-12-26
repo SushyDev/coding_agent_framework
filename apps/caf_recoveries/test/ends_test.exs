@@ -36,6 +36,7 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
 
     order(ctx, 1, "start", %{
       "commit" => "c1",
+      "start_id" => 7,
       "account" => "work",
       "project" => "app",
       "branch" => "unit/a",
@@ -231,11 +232,15 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
       commit: "c1",
       boot: "b1",
       orders: fn -> Link.Node.orders(ctx.link, 0) end,
+      behind: &Link.Node.behind/2,
       write: write(ctx),
       sessions: self(),
       stream: ctx.stream,
       press: ctx.press,
-      launch: fn _ -> {:refused, :none} end
+      launch: fn _ -> {:refused, :none} end,
+      tree: fn _agent, _start -> {:refused, :none} end,
+      left: fn _groups -> {:ok, []} end,
+      head: fn _agent, _run -> {:unknown, :no_checkout} end
     ]
 
     Process.put(:node, start_supervised!({Sessions.Node, opts}))
