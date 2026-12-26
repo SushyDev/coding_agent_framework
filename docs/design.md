@@ -8814,7 +8814,10 @@ unanswered read ends the run), `KillUnstopped` (the cancel's ask ends it killed)
 of the agent's session, for the runs in `Movers`: `Hold` stores a held wait on a sent run, `EndClient`
 ends its wrapper by KILL, and `Wake` tells the agent the run's end. `LeftIsHeld`, `LeftWasSent` and
 `LeftIsTold` say that no such agent is left without its answer. Breaks: `MoveTerms` (the wrapper's trap
-cancels the run), `EndBeforeHold`, `EndQueued` and `HoldInMemory`.
+cancels the run), `EndBeforeHold`, `EndQueued` and `HoldInMemory`. A run its stream follows is
+read past its deadline too, and its job may read `starting` then. That does not make the run sent
+(F-933): a start may never land. `LostRan` says that a run ends lost only when a job of it ran, so
+one that ran nothing is refused and its caller may ask again. Its Break is `StartingIsSent`.
 
 `HeldWait.tla` (F-888, step 2 of durable waits; `Waits`) models a wait the framework holds for
 an agent, so no shell of its session waits. The wait is a row, its end is read and not only cued,

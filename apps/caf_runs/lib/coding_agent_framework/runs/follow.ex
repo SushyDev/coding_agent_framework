@@ -780,12 +780,14 @@ defmodule CodingAgentFramework.Runs.Follow do
     end)
   end
 
-  # A run its stream follows, past its deadline: its job's row only, no settle and no fetch.
+  # A run its stream follows, past its deadline: its job's row only, no settle and no fetch. So a
+  # job may read `starting`, which says nothing yet: its start may never land (F-933,
+  # `RunFollow.tla`'s `LostRan`).
   defp peek(_jobs, %{job: nil}), do: {:unknown, :no_job}
 
   defp peek(jobs, row) do
     case Jobs.row(jobs, row.job) do
-      {:ok, %{state: state} = job} when state in ~w(starting running) -> {:live, job}
+      {:ok, %{state: "running"} = job} -> {:live, job}
       other -> {:unknown, other}
     end
   end
@@ -829,8 +831,7 @@ defmodule CodingAgentFramework.Runs.Follow do
     end
   end
 
-  defp read(_jobs, _row, _rows, {:ok, %{state: state} = job}) when state in ~w(starting running),
-    do: {:live, job}
+  defp read(_jobs, _row, _rows, {:ok, %{state: "running"} = job}), do: {:live, job}
 
   defp read(jobs, row, rows, {:ok, %{state: state}}) when state in @no_record or state == "asked",
     do: none(jobs, row, rows)

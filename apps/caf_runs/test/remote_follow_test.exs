@@ -1084,6 +1084,44 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     refute_received {:told, _}
   end
 
+  # F-933, `RunFollow.tla`'s StartingIsSent: read as sent, such a run ended lost.
+  test "LostRan: a run whose start never landed is refused, also when read past its deadline",
+       c do
+    first_tree(c)
+    job = %{id: "run-t6", lease: 7, host: "box", project: "p", name: "fix-1", began: 1}
+    job = Map.merge(job, %{stale: nil, code: nil})
+    never = Map.put(job, :state, "refused")
+
+    # `starting` while the stream follows the run, and the host's proof once it is cut.
+    answer = fn
+      {:get, _}, :start -> {:reply, Map.put(job, :state, "starting"), :start}
+      {:get, _}, :cut -> {:reply, never, :cut}
+      {:of_run, _}, _ -> {:reply, [never], :cut}
+      {:result, id}, at -> {:reply, {:refused, {:no_result, id}}, at}
+      _config, at -> {:forward, at}
+    end
+
+    {:ok, jobs} = StandIn.start(part(c.tab, :jobs), answer, self())
+    # Its own table: the tree's follow reads every open row of its own, and would end this run.
+    opts = [dir: Path.join(c.dir, "follow-t6"), jobs: jobs, floor: 300, quiet: 300] ++ c.follow
+    follow = start_supervised!({Runs.Follow, opts})
+    run = %{id: "run-t6", agent: "fix-1", key: nil, class: :heavy, command: "mix test", first: 0}
+    {:ok, _} = Runs.Follow.ask(follow, run)
+    :ok = Runs.Follow.attach(follow, "run-t6", self())
+    spec = %{where: %{host: "box"}, worktree: c.wt, argv: ["mix", "test"], opts: []}
+    :ok = Runs.Follow.job(follow, "run-t6", "run-t6", spec)
+
+    # Only a run past its deadline is read while its stream follows it. The second read says
+    # that the first one was taken.
+    assert_receive {:asked, {:get, "run-t6"}, _}, 10_000
+    assert_receive {:asked, {:get, "run-t6"}, _}, 10_000
+    assert {:ok, %{state: "queued"}} = Runs.Follow.row(follow, "run-t6")
+
+    :ok = Runs.Follow.detach(follow, "run-t6")
+    assert_receive {:told, %{run: "run-t6", what: what, line: line}}, 10_000
+    assert {what, line} == {:refused, "refused deadline -"}
+  end
+
   test "a job whose cancel is never answered ends unknown, naming its job, host and lease", c do
     answer = fn _, at -> {:reply, {:unknown, {:jobs, :timeout}}, at} end
     follow = quiet_follow(c, "run-t3", answer)
