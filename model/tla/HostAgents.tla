@@ -204,10 +204,10 @@ Writes ==
                       [k |-> "outcome", f |-> ords[owed[i][1]].f, o |-> owed[i][1], v |-> owed[i][2]]]
            state == IF tstate = <<nrow.st, nrow.run>> THEN <<>>
                     ELSE <<[k |-> "agent", f |-> f, o |-> nrow.run, v |-> nrow.st]>>
-           ended == [i \in 1..(turns - tturns) |->
-                      [k |-> "turn", f |-> f, o |-> nrow.run, v |-> tturns + i]]
+           reports == [i \in 1..(turns - tturns) |->
+                        [k |-> "turn", f |-> f, o |-> nrow.run, v |-> tturns + i]]
            gone == IF GoneDue THEN <<[k |-> "gone", f |-> f, o |-> nrow.run, v |-> 0]>> ELSE <<>>
-       IN facts' = facts \o outs \o state \o ended \o gone
+       IN facts' = facts \o outs \o state \o reports \o gone
     /\ owed' = <<>> /\ tstate' = <<nrow.st, nrow.run>> /\ tturns' = turns
     /\ tgone' = IF GoneDue THEN nrow.run ELSE tgone
     /\ told' = told \cup {<<nrow.run, i>> : i \in (tturns + 1)..turns}
