@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store}
+  alias CodingAgentFramework.HostGit.Starts
   alias CodingAgentFramework.HostSeats.Moves
 
   @brief "The brief that no log may hold."
@@ -113,6 +114,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
       commit: "c1",
       every: 3_600_000,
       timeout: scaled(20_000),
+      first: fn row -> %{"uuid" => "go-on-" <> row.agent, "text" => "Go on."} end,
       host: fn name -> Agent.get(c.known, &{:ok, Map.fetch!(&1, name)}) end,
       notify: &send(test, {:cue, &1})
     ]
@@ -290,6 +292,92 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     changed("mac", "a")
     assert %{state: "waiting", reason: reason} = HostSeats.get(c.db, id)
     assert reason == ~s(["order","unknown","exit"])
+  end
+
+  # What the node of `mac` tells of the first start of "a".
+  defp fact(c, kind, body, order \\ nil) do
+    fact = %{n: 1, agent: "a", kind: kind, fence: 1, body: body, order: order}
+
+    {:ok, [], _} =
+      Store.transaction(c.db, fn -> HostSeats.apply_fact(c.db, "ws", "mac", fact) end)
+  end
+
+  # A run that was ordered, told its session and its head, and is gone.
+  defp gone(c) do
+    id = asked(c, "a")
+    moves = moves(c)
+    changed("mac", "a")
+    idle(moves)
+    fact(c, "agent", %{"status" => "running", "run" => "5f:1:1", "session" => "s1"})
+    fact(c, "gone", %{"exited" => []})
+    {:ok, _} = Store.transaction(c.db, fn -> Starts.told(c.db, id, c.base) end)
+    assert %{state: "waiting", resumed: true, seat: true} = HostSeats.get(c.db, id)
+    {id, moves}
+  end
+
+  defp bodies(c) do
+    rows = Store.query(c.db, "SELECT body FROM link_orders WHERE host = 'mac' ORDER BY n", [])
+    for [body] <- rows, do: JSON.decode!(body)
+  end
+
+  test "Again: a run that is gone goes on in its tree, once the host marked the new use", c do
+    {id, moves} = gone(c)
+    File.write!(Path.join(tree(c, "mac", "a"), "work.txt"), "not committed")
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    assert %{state: "ordered", seat: true} = HostSeats.get(c.db, id)
+    assert %{use: 2, again: "ordered", ended: ended} = Starts.get(c.db, id)
+    assert ended == c.base
+    assert [_first, %{"resume" => "s1", "first" => first}] = bodies(c)
+    assert first == %{"uuid" => "go-on-a", "text" => "Go on."}
+    assert File.read!(Path.join(tree(c, "mac", "a"), "work.txt")) == "not committed"
+
+    mark =
+      git(Path.join(c.dir, "mac/caf/checkouts/app.git"), [
+        "cat-file",
+        "-p",
+        "refs/caf/starts/#{id}/use"
+      ])
+
+    assert mark == "2"
+  end
+
+  test "StartUnmarked: a resume is not ordered while the host does not answer its mark", c do
+    {id, moves} = gone(c)
+    File.write!(Path.join(c.dir, "mac/off"), "")
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    idle(moves)
+    assert %{state: "waiting", reason: ~s(["mark","unknown") <> _} = HostSeats.get(c.db, id)
+    assert length(bodies(c)) == 1
+
+    # The same number is asked again.
+    File.rm!(Path.join(c.dir, "mac/off"))
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    assert %{state: "ordered"} = HostSeats.get(c.db, id)
+    assert %{use: 2} = Starts.get(c.db, id)
+  end
+
+  test "a resume waits for the node's commit, and gets no number meanwhile", c do
+    {id, moves} = gone(c)
+    now(c, "mac", %{node: "c0"})
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    assert %{state: "waiting", seat: true, reason: ~s(["commit","c0"])} = HostSeats.get(c.db, id)
+    assert %{use: 1, again: nil} = Starts.get(c.db, id)
+  end
+
+  test "a resume whose tree is gone is over, and keeps the end it had", c do
+    {id, moves} = gone(c)
+    checkout = Path.join(c.dir, "mac/caf/checkouts/app.git")
+    git(checkout, ["update-ref", "refs/caf/starts/#{id}/gone", c.base])
+    Moves.look(moves, "mac")
+    changed("mac", "a")
+    assert %{state: "over", seat: false, reason: "tree_gone"} = HostSeats.get(c.db, id)
+    assert %{ended: ended, again: nil, removal: "gone"} = Starts.get(c.db, id)
+    assert ended == c.base
+    assert length(bodies(c)) == 1
   end
 
   test "a start that is stopped while its worktree is made gets no order", c do

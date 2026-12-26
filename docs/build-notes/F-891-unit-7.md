@@ -278,6 +278,16 @@ fetching, release, removal and the symptoms are the next parts.
 - *The words of a failed step* are cut to their last 500 characters. They can differ at each try, by a pid or a
   port. So the step and the kind alone say whether the reason is a new one: `since` stays, and no cue goes out.
 
+**The resume**, in the same pass. The seat is kept, so it waits for the node's commit and quiet hours alone.
+
+- *The number first, then the mark, then the order* (`Again`, `Marks`, `GoesOn`). A mark with no answer is asked
+  again with the same number. `order/3` refuses a resume with no mark, so no crash in between can order one.
+- *The tree is gone:* the start is over, at the end it had. The two rows are two commits. After a crash between
+  them, `again/2` is refused `{:removal, "gone"}`, and the next pass writes the second.
+- *Its first message* is the caller's, by `first:`. It is the framework's word to go on, so a pass may hold it.
+  7f says which word, and stores it as a message.
+- *Trunk is not pushed again*, so the resumed agent sees the trunk that is there.
+
 **The times that 7f gives it**, not measured yet:
 
 - `every:` 30 s. A pass over a host that is not heard, is quiet or is full only reads rows. So the pace costs

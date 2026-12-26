@@ -248,6 +248,13 @@ defmodule CodingAgentFramework.HostSeats do
   @spec prepare(db, pos_integer) :: {:ok, row} | {:refused, term}
   def prepare(db, id), do: while_waiting(db, id, fn _row -> set(db, id, prepared: 1) end)
 
+  @doc """
+  The host answered that the worktree of a resume that waits is gone. So there is nothing to go on in, and the
+  start is over.
+  """
+  @spec tree_gone(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def tree_gone(db, id), do: while_waiting(db, id, fn _row -> over(db, id, "tree_gone") end)
+
   defp while_waiting(db, id, fun) do
     Store.transaction(
       db,

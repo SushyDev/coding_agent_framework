@@ -9,6 +9,11 @@ defmodule CodingAgentFramework.HostSeats.Moves do
   takes the starts of its host one by one, the oldest first. One that can't go on says why in its row
   (`HostSeats.waits/3`), and the pass goes on with the next, which may then take the free seat.
 
+  A start whose process is gone waits for its one resume, in the seat it has. It goes on in the worktree that is
+  there. So in place of the push and the worktree, the tree's new use gets its number here
+  (`Starts.again/2`), and the host marks it (`HostGit.use_again/3`). When the host answers that the tree is
+  gone, nothing is left to go on in, and the start is over (`HostSeats.tree_gone/2`).
+
   Before anything goes to the host, the pass asks whether the start could be ordered now. So one that
   waits for a seat, for the node's commit or for the end of quiet hours has nothing there.
 
@@ -27,10 +32,12 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     * `host:`, `fun.(name)`, what is known of a host now. It runs in the pass, twice for each start: first,
       and again right before the order. It answers `{:ok, t:host/0}`, or a refusal or an unknown, which the
       start then waits for;
+    * `first:`, `fun.(row)`, the message a resume begins with, as `%{"uuid" => …, "text" => …}`. It runs in the
+      pass, and is the framework's own word to go on. It should hold nothing that a log may not;
     * `notify:`, `fun.(cue)`, gets `host_agents:<host>` for each start whose row changed;
     * `timeout:`, in ms, the bound of each step of git.
 
-  What a start's agent is told stays in the store: the order is built in the link's process. So neither
+  The brief of a start stays in the store: the order is built in the link's process. So neither
   this process nor a pass holds it, and a crash of either can't print it.
   """
   use GenServer
@@ -67,11 +74,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   @impl true
   def init(opts) do
-    [path, commit, every, host, notify, timeout] =
-      for key <- [:path, :commit, :every, :host, :notify, :timeout], do: Keyword.fetch!(opts, key)
-
+    every = Keyword.fetch!(opts, :every)
+    keys = [:path, :commit, :host, :first, :notify, :timeout]
+    given = for key <- keys, into: %{}, do: {key, Keyword.fetch!(opts, key)}
     {:ok, tasks} = Task.Supervisor.start_link()
-    given = %{path: path, commit: commit, host: host, notify: notify, timeout: timeout}
     # `list` is the task that reads which hosts have a start that waits.
     s = %{given: given, tasks: tasks, every: every, list: nil, busy: %{}}
     {:ok, s, {:continue, :all}}
@@ -167,8 +173,7 @@ defmodule CodingAgentFramework.HostSeats.Moves do
     stored(given.path, "the starts for #{host}", fn db ->
       s = Map.put(given, :db, db)
 
-      # A resume needs the mark of its tree's new use first.
-      for %{host: ^host, resumed: false} = row <- HostSeats.waiting(db),
+      for %{host: ^host} = row <- HostSeats.waiting(db),
           do: not_now("the start of #{row.agent} on #{host}", fn -> start(s, row) end)
     end)
 
@@ -177,10 +182,18 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   defp start(s, row) do
     case up(s, row) do
-      {:ok, _numbers} -> cue(s, row)
-      {:refused, {:waits, why}} -> waits(s, row, why)
+      {:ok, _numbers} ->
+        cue(s, row)
+
+      {:refused, {:waits, why}} ->
+        waits(s, row, why)
+
+      {:refused, :tree_gone} ->
+        with {:ok, _} <- HostSeats.tree_gone(s.db, row.id), do: cue(s, row)
+
       # It was stopped or given up meanwhile.
-      {:refused, {:state, _}} -> :ok
+      {:refused, {:state, _}} ->
+        :ok
     end
   end
 
@@ -200,10 +213,10 @@ defmodule CodingAgentFramework.HostSeats.Moves do
          :ok <- HostSeats.ready(s.db, id, at(s, host)),
          {:ok, place} <- place(host, row),
          {:ok, _} <- HostSeats.prepare(s.db, id),
-         :ok <- made(s, place, Starts.get(s.db, id)),
+         :ok <- tree(s, place, row),
          # The git may have taken minutes.
          {:ok, host} <- host(s, row) do
-      at = at(s, host)
+      at = if row.resumed, do: Map.put(at(s, host), :first, s.first.(row)), else: at(s, host)
       written = Link.write(host.link, &HostSeats.order(&1, id, at))
 
       # A link takes its calls in turn. Once it answers this one, the write was done or never will be.
@@ -223,6 +236,35 @@ defmodule CodingAgentFramework.HostSeats.Moves do
 
   defp place(%{projects: projects}, %{project: name}) do
     with :error <- Map.fetch(projects, name), do: {:refused, {:waits, {:no_project, name}}}
+  end
+
+  defp tree(s, place, %{id: id, resumed: false}), do: made(s, place, Starts.get(s.db, id))
+
+  defp tree(s, place, %{id: id}) do
+    case Starts.again(s.db, id) do
+      {:ok, %{again: "marked"}} -> :ok
+      {:ok, start} -> marked(s, place, start)
+      # The host said so before, and the store was busy when the start was to be over.
+      {:refused, {:removal, "gone"}} -> {:refused, :tree_gone}
+      {:refused, {:held, other}} -> step(:again, {:refused, {:held, other.id}})
+      refused -> step(:again, refused)
+    end
+  end
+
+  defp marked(s, place, start) do
+    case HostGit.use_again(place, start, timeout: s.timeout) do
+      :ok -> answered(s, start, :marked)
+      {:refused, :gone} -> with :ok <- answered(s, start, :gone), do: {:refused, :tree_gone}
+      other -> step(:mark, other)
+    end
+  end
+
+  defp answered(s, start, answer) do
+    case Starts.marked(s.db, start.id, {start.use, answer}) do
+      {:ok, _} -> :ok
+      # It was stopped while the host answered.
+      {:refused, :not_again} -> {:refused, {:state, "over"}}
+    end
   end
 
   defp made(s, place, start) do
