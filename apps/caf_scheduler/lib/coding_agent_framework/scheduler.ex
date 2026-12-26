@@ -1750,11 +1750,11 @@ defmodule CodingAgentFramework.Scheduler do
     times = Map.new(estimated_keys(s, reqs), &{&1, Table.times(s.db, &1, Short.keep())})
 
     silent = beats == :unread or :unread in Map.values(histories) or :unread in Map.values(rooms)
-    grows = for {_, rows} <- times, at <- outlasts(rows), at <= t, do: at
+    grows = Enum.any?(times, fn {_key, rows} -> Enum.any?(rows, &outlasts?(&1, t)) end)
 
     %{
       t: t,
-      whole: not silent and grows == [],
+      whole: not silent and not grows,
       leases: leases,
       beats: listed(beats),
       holds: holds,
@@ -1951,9 +1951,10 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # The times known ahead at which an answer changes though no fact does (F-941): a beat goes
-  # late, a quiet window starts or ends, a request goes first in its class by its age, a heavy
-  # run waited half its class's wait and the cpu line stops holding it (F-648), and a lease
-  # outlasts its estimate. A deadline has a timer of its own, as a lander's hold does.
+  # late, a quiet window starts or ends, a request goes first in its class by its age, and a
+  # heavy run waited half its class's wait and the cpu line stops holding it (F-648). A lease
+  # that outlasts its estimate needs none: a reading then is not `whole`. A deadline has a timer
+  # of its own, as a lander's hold does.
   defp edges(w, t) do
     late = Enum.map(w.read.beats, & &1.late_at)
 
@@ -1963,8 +1964,7 @@ defmodule CodingAgentFramework.Scheduler do
           wait != nil,
           do: at + wait
 
-    estimates = for {_key, rows} <- w.read.times, at <- outlasts(rows), do: at
-    late ++ ages ++ estimates ++ quiet_edges(w, t)
+    late ++ ages ++ quiet_edges(w, t)
   end
 
   defp quiet_edges(%{pool: %{quiet: quiet, time_zone_database: db}} = w, t) do
@@ -1974,11 +1974,11 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp quiet_edges(_w, _t), do: []
 
-  # When each lease still held outlasts its estimate, from which its time so far counts.
-  defp outlasts(rows) do
-    for %{released_at: nil, estimate: e, decided_at: at} when is_integer(e) <- rows,
-        do: at + e + 1
-  end
+  # A lease still held past its estimate, whose time so far counts (`Short.estimate/3`).
+  defp outlasts?(%{released_at: nil, estimate: e, decided_at: at}, t) when is_integer(e),
+    do: t - at > e
+
+  defp outlasts?(_row, _t), do: false
 
   # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
   # the leases and the units they hold, ranks the members by the pass's history (F-904) and

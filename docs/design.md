@@ -3063,8 +3063,7 @@ any reply does (new-4).
     check reads the facts afresh, so a cue that was lost costs only the time to the next check,
     and passes only when they differ from the mark (`OwnUnnamed`, `MarkIsLater`) or a time in
     it has come (`EdgeUnnamed`). Such a time is a beat going late, a quiet window's start or
-    end, a request's age, a wait for a faster host or a lease's estimate, and one timer runs to
-    the first. A check that wrote something itself reads again before its pass (`OldReading`).
+    end, a request's age or a wait for a faster host, and one timer runs to the first. A check that wrote something itself reads again before its pass (`OldReading`).
     No mark is kept from a busy store or a read with no answer (`BusyMarks`), nor where the
     answer drifts with the time: a lease past its estimate, or requests ahead of one held back
     for a faster host. Every `heal:` (30 s by default) one check passes whatever it read. What
