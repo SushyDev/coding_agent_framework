@@ -58,7 +58,8 @@ defmodule CodingAgentFramework.HomeMove.Listing do
   The list of the tree at `root`, as `<count>:<sum>` (see the module doc), by GNU `find` at
   `find`: every entry on the root's filesystem (`-xdev`), the root included, a link counted as
   itself. Each entry is its inode, its ctime to the nanosecond, its size, its type and its path
-  inside the root. Answers `{:ok, list, apart}`, where `apart` is each entry on another device
+  inside the root; the root's own entry has no ctime, so a rename of the root keeps the list
+  (F-911). Answers `{:ok, list, apart}`, where `apart` is each entry on another device
   than the root (a mount point, a btrfs subvolume), by its path, which `find` lists but does not
   enter and a copy does not copy. A `find` that fails answers `{:unknown, {:find, status}}`, one
   silent for `quiet_ms` `{:unknown, {:find, :silent, quiet_ms}}`.
@@ -99,11 +100,16 @@ defmodule CodingAgentFramework.HomeMove.Listing do
 
   # The device is not in the sum, so a list keeps its text. `find` prints the root first, and its
   # device is the one every other entry is compared with.
+  #
+  # The root's own line is summed without its ctime (F-911): the seal renames the root, which
+  # moves that ctime alone. Its inode and type still compare, and a name made or removed in it
+  # still changes the line of that name.
   defp add(entry, {count, sum, device, apart}, root) do
     [on, rest] = String.split(entry, " ", parts: 2)
-    hash = :binary.decode_unsigned(:crypto.hash(:sha256, rest))
+    [inode, _ctime, size, type, path] = String.split(rest, " ", parts: 5)
+    line = if path == "", do: Enum.join([inode, size, type, path], " "), else: rest
+    hash = :binary.decode_unsigned(:crypto.hash(:sha256, line))
     device = device || on
-    [_inode, _ctime, _size, _type, path] = String.split(rest, " ", parts: 5)
     apart = if on == device, do: apart, else: [Path.join(root, path) | apart]
     {count + 1, rem(sum + hash, @modulus), device, apart}
   end

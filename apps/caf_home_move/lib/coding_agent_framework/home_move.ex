@@ -11,11 +11,15 @@ defmodule CodingAgentFramework.HomeMove do
   inside the home renamed on the way (`{"checkouts", "projects"}`), and the user and group the
   trees go to. No two of its paths may be one or hold the other: a tree inside the old home
   moves with it. The mapping from old prefixes to new (`mapping/1`) holds each pair and each
-  renamed folder, the longest old first.
+  renamed folder, the longest old first. `first` names files in the new trees that an agent
+  reads the moment it starts, such as an account's settings with a hook's program in them: the
+  `prove` scans them (F-911). `mountinfo` is where the check reads the mount table
+  (`mount_table/0` when not given).
 
   **The hold.** A run takes both homes' `home.lock` (`HomeMove.Drain.hold/1`) before its check
   and keeps them to its end, so no app starts under the move; the new home's is taken as soon as
-  the run makes it. The old home's lock stays at the old place, and the remove deletes it. No
+  the run makes it. The old home's lock stays in the old home, which the seal renames with it,
+  and the remove deletes it. No
   walk opens a held lock: the operating system gives a process's lock back when the process
   closes any descriptor of that file.
 
@@ -45,16 +49,40 @@ defmodule CodingAgentFramework.HomeMove do
     5. `chown`: each tree given to the user and group, with the group's read unless the tree
        says not (`Files.own/4`); each file it leaves alone is recorded in the journal. It comes
        after the rewrite and the repair, which write as root.
-    6. `verify`: no old prefix under the new trees (`Files.scan/3`), no prunable worktree in any
+    6. `prove` (F-911): what an app reads the moment it starts. Every value of the framework's
+       own databases in the new home holds no old prefix and reads, each file `first` names
+       holds no old prefix, no worktree is prunable, and the `cwd` of every agent row that may
+       run or resume is there (`first_problems/1`). A prove that fails is refused as
+       `{:prove_failed, problems}`, and not journaled.
+    7. `seal` (F-911): the old home and each copy's old place renamed to `<old>.caf-moved`
+       (`sealed/1`), on its own filesystem, with its parent synced. Anything that still uses
+       an old path then fails at once, and cannot read or write there unseen. An old place made
+       again after the rename refuses the step as `{:remade_at_old, old}`: something still
+       writes the old path, such as an app started with the old home.
+    8. `verify`: no old prefix under the new trees (`Files.scan/3`), no prunable worktree in any
        checkout, every entry the user's and the group's (unless `chown: false`), and the `cwd`
        of every agent row that may run or resume is there (`problems/1`). A verify that fails
        is refused, and not journaled; one that cannot read `caf.db` or run git is `{:unknown,
        …}`, never a pass.
-    7. `remove`: only with `remove_old: true`, once the journal holds a passed verify, which it
-       does not run again (F-910). It deletes only what the journal records: each copy's old
-       place, while it is as it was copied (by its list taken before the clone, `Listing`, else
-       by its fingerprint), and the old home's lock files. Then each old place, which must be
-       empty, is removed with `rmdir`; anything left there refuses the remove by name and stays.
+    9. `remove`: only with `remove_old: true`, once the journal holds a passed verify, which it
+       does not run again (F-910). It looks for the old places first: one made again refuses
+       it as `{:remade_at_old, old}`. It deletes only what the journal records, at the renamed
+       places: each copy's old place, while it is as it was copied (by its list taken before
+       the clone, `Listing`, else by its fingerprint), and the old home's lock files. Then each
+       renamed place, which must be empty, is removed with `rmdir`; anything left there refuses
+       the remove by name and stays.
+
+  The verify and the remove still run under the hold. They are the steps a later change runs
+  after the hold ends, while agents run (F-911): what an app reads at its start is proven by
+  the `prove`, and the `seal` makes any old path fail at once. An app's own configuration names
+  the new home before it is started; one started with the old home makes the old place again.
+
+  **Going back.** Before the `seal`, nothing at the old places was renamed aside. After the
+  `rewrite`, a tree moved by a rename holds files and databases rewritten in place, so it goes
+  back only by a move with the pairs swapped. A copied tree still has its old place, as it was
+  copied: it goes back by a rename of `<old>.caf-moved` to `<old>`, and the new place is
+  removed. Once an app started at the new home, agents have written there, and going back would
+  lose their writes: that start is the point after which there is no way back.
 
   **The check** runs at each start, a resume included, before any step: the running user is
   root (unless `chown: false`), the user exists with the group as its primary group, the places
@@ -66,7 +94,9 @@ defmodule CodingAgentFramework.HomeMove do
   one: it was written for this same move. With no journal, too, no tree to copy across
   filesystems holds an entry on another device (a mount, a btrfs subvolume), which the copy
   would leave behind, unless `left_out` names it (F-939): one `find` pass of the tree
-  (`Listing.take/3`), refused as `{:on_another_device, paths}`.
+  (`Listing.take/3`), refused as `{:on_another_device, paths}`. At each start, too, each file
+  `first` names is there, or before the move at its old path (`{:first_missing, path}`), and no
+  old place is a mount point, which no rename moves (`{:mount_point, old}`, F-911).
 
   **The dry run** (`plan/1`) runs the check and lists every move, rename, rewrite (a text file
   git tracks marked so), binary file left, repair, repack, chown, file the chown leaves alone,
@@ -100,9 +130,11 @@ defmodule CodingAgentFramework.HomeMove do
     :group,
     :programs,
     :meter,
+    :mountinfo,
     chown: true,
     private: [],
     left_out: [],
+    first: [],
     ctime_filesystems: Listing.filesystems()
   ]
 
@@ -127,6 +159,8 @@ defmodule CodingAgentFramework.HomeMove do
           ctime_filesystems: [String.t()],
           private: [String.t()],
           left_out: [String.t()],
+          first: [String.t()],
+          mountinfo: String.t() | nil,
           meter: Progress.t() | nil
         }
 
@@ -152,11 +186,21 @@ defmodule CodingAgentFramework.HomeMove do
   """
   @spec new(keyword) :: {:ok, t} | {:refused, term}
   def new(fields) do
+    fields = Keyword.put_new_lazy(fields, :mountinfo, &mount_table/0)
+
     with {:ok, move} <- build(fields),
-         :ok <- absolute(paths(move) ++ move.left_out ++ Map.values(move.programs)),
+         :ok <- absolute(paths(move) ++ move.left_out ++ move.first ++ Map.values(move.programs)),
          :ok <- not_nested(paths(move)),
          :ok <- renames(move.renames),
+         :ok <- first_inside(move),
          do: {:ok, move}
+  end
+
+  defp first_inside(move) do
+    case Enum.find(move.first, &(not inside?(&1, news(move)))) do
+      nil -> :ok
+      path -> {:refused, {:first_outside, path}}
+    end
   end
 
   defp build(fields) do
@@ -245,7 +289,8 @@ defmodule CodingAgentFramework.HomeMove do
     renames = for {from, _} <- move.renames, do: "rename #{from}"
 
     moves ++
-      renames ++ ~w(rewrite repair chown verify) ++ if(remove_old, do: ["remove"], else: [])
+      renames ++
+      ~w(rewrite repair chown prove seal verify) ++ if(remove_old, do: ["remove"], else: [])
   end
 
   # Each tree's pair, the home first.
@@ -424,7 +469,9 @@ defmodule CodingAgentFramework.HomeMove do
          {:ok, journal} <- Journal.read(path),
          :ok <- root(move),
          {:ok, _ids} <- ids(move),
-         :ok <- places(move, journal) do
+         :ok <- places(move, journal),
+         :ok <- firsts(move),
+         :ok <- not_mounted(move) do
       holding(move, journal, fn ->
         with :ok <- running(move),
              :ok <- readable(move),
@@ -685,6 +732,41 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
+  defp step(move, "prove") do
+    with {:ok, problems} <- first_problems(move) do
+      if problems == [], do: {:ok, :passed}, else: {:refused, {:prove_failed, problems}}
+    end
+  end
+
+  # Each old place renamed aside, on its own filesystem, so that whatever still holds an old
+  # path fails at once, or makes the place again where the remove sees it (F-911,
+  # `HomeMove.tla`'s Seal). A place there under both names was made again after its rename.
+  defp step(move, "seal") do
+    {:ok, %{entries: entries}} = Journal.read(journal(move))
+
+    result =
+      Enum.reduce_while(sealable(move, entries), {:ok, []}, fn old, {:ok, acc} ->
+        case {Files.exists?(old), Files.exists?(sealed(old))} do
+          {true, false} ->
+            File.rename!(old, sealed(old))
+            {:cont, {:ok, acc ++ [old]}}
+
+          {false, true} ->
+            {:cont, {:ok, acc}}
+
+          {true, true} ->
+            {:halt, {:refused, {:remade_at_old, old}}}
+
+          {false, false} ->
+            {:halt, {:refused, {:missing, old}}}
+        end
+      end)
+
+    with {:ok, renamed} <- result,
+         :ok <- synced(move, Enum.map(renamed, &Path.dirname/1)),
+         do: {:ok, renamed}
+  end
+
   defp step(move, "verify") do
     with {:ok, problems} <- problems(move) do
       if problems == [], do: {:ok, :passed}, else: {:refused, {:verify_failed, problems}}
@@ -693,18 +775,24 @@ defmodule CodingAgentFramework.HomeMove do
 
   # The verify the journal holds is trusted: the remove runs only once it is marked, and each
   # start drains both homes first, so no agent wrote the new trees since (F-910).
+  # Each old place is read where the seal renamed it, and one made again since refuses the remove
+  # by name (F-911).
   defp step(move, "remove") do
     with {:ok, %{entries: entries}} <- Journal.read(journal(move)),
-         copies = copies(entries),
+         places = sealable(move, entries),
+         :ok <- not_remade(places),
+         at = &at_sealed(&1, places),
+         copies = for(copy <- copies(entries), do: Map.update!(copy, "old", at)),
          :ok <- unchanged(move, copies),
          {:ok, copied} <- remove_copies(move, copies) do
       locks =
         for %{"kind" => "lock", "old" => lock} <- entries,
+            lock <- [at.(lock)],
             match?({:ok, %File.Stat{type: :regular}}, File.lstat(lock)),
             do: rm(lock)
 
       {removed, left} =
-        for {old, _} <- pairs(move), Files.exists?(old), reduce: {[], []} do
+        for {old, _} <- pairs(move), old <- [at.(old)], Files.exists?(old), reduce: {[], []} do
           {removed, left} ->
             case File.rmdir(old) do
               :ok -> {removed ++ [old], left}
@@ -719,6 +807,32 @@ defmodule CodingAgentFramework.HomeMove do
           do: {:ok, copied ++ locks ++ removed},
           else: {:refused, {:left_at_old, left}}
       end
+    end
+  end
+
+  # The places the seal renames: the old home, which keeps its lock's files, and each copy's old
+  # place outside it. A tree moved by a rename left none.
+  defp sealable(%__MODULE__{home: {old_home, _}}, entries) do
+    copied = for copy <- copies(entries), not inside?(copy["old"], [old_home]), do: copy["old"]
+    Enum.uniq([old_home | copied])
+  end
+
+  @doc "The name the seal gives an old place (F-911)."
+  @spec sealed(String.t()) :: String.t()
+  def sealed(old), do: old <> ".caf-moved"
+
+  # Where `path` is now: under its renamed place once the seal renamed it.
+  defp at_sealed(path, places) do
+    case Enum.find(places, &(inside?(path, [&1]) and Files.exists?(sealed(&1)))) do
+      nil -> path
+      place -> sealed(place) <> String.replace_prefix(path, place, "")
+    end
+  end
+
+  defp not_remade(places) do
+    case Enum.find(places, &(Files.exists?(&1) and Files.exists?(sealed(&1)))) do
+      nil -> :ok
+      old -> {:refused, {:remade_at_old, old}}
     end
   end
 
@@ -924,6 +1038,34 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
+  @doc """
+  What the app reads the moment it starts (F-911, the step `prove`): every value of the
+  framework's own databases in the new home and each file `first` names, with no old prefix
+  and each value read (`{:old_prefix, found}`, an `{:opaque, …}` among them); no prunable
+  worktree in any checkout; and the `cwd` of every agent row that may run or resume there.
+  Answers `{:ok, problems}`, `[]` when all hold, or `{:unknown, reason}`.
+  """
+  @spec first_problems(t) :: {:ok, list} | {:unknown, term}
+  def first_problems(%__MODULE__{home: {_, home}} = move) do
+    roots = news(move)
+    place = place(move)
+    full = Files.full_mapping(roots, mapping(move))
+
+    values =
+      for path <- Encoded.files(home, &Files.kind/1),
+          item <- Files.database(path, full, place.(path)),
+          not match?({:foreign, _, _, _, _}, item),
+          do: item
+
+    with nil <- Enum.find(values, &match?({:unknown, _}, &1)),
+         {:ok, first} <- Files.scan(move.first, mapping(move), skips(move), place),
+         {:ok, prunable} <- prunable(move, roots),
+         {:ok, missing} <- missing_cwds(Path.join(home, Places.caf_db()), roots, move) do
+      found = values ++ first
+      {:ok, if(found == [], do: [], else: [{:old_prefix, found}]) ++ prunable ++ missing}
+    end
+  end
+
   # The logs the journal records as kept: the only files the verify allows an old prefix in
   # (`HomeMove.tla`'s `KeptJournaled`). A log the journal does not name is read like any file.
   defp kept(move) do
@@ -1034,6 +1176,8 @@ defmodule CodingAgentFramework.HomeMove do
     with :ok <- root(move),
          {:ok, _ids} <- ids(move),
          :ok <- places(move, journal),
+         :ok <- firsts(move),
+         :ok <- not_mounted(move),
          :ok <- drained(move),
          :ok <- readable(move),
          do: apart(move, journal)
@@ -1065,6 +1209,78 @@ defmodule CodingAgentFramework.HomeMove do
         unnamed -> {:refused, {:on_another_device, unnamed}}
       end
     end
+  end
+
+  # Each file `first` names is there, at its new path or, before the move, at its old one.
+  defp firsts(move) do
+    back = for {old, new} <- mapping(move), do: {new, old}
+    back = Enum.sort_by(back, &(-byte_size(elem(&1, 0))))
+
+    case Enum.find(
+           move.first,
+           &(not Files.exists?(&1) and not Files.exists?(Files.replace(&1, back)))
+         ) do
+      nil -> :ok
+      path -> {:refused, {:first_missing, path}}
+    end
+  end
+
+  @doc """
+  Where the check reads the mount table when `new/1` is given no `mountinfo`: the kernel's
+  `/proc/self/mountinfo` on Linux, and `nil` on any other system, which has no such file. With
+  `nil`, an old place is a mount point when its device differs from its parent folder's.
+
+      iex> CodingAgentFramework.HomeMove.mount_table() in ["/proc/self/mountinfo", nil]
+      true
+  """
+  @spec mount_table() :: String.t() | nil
+  def mount_table do
+    if :os.type() == {:unix, :linux}, do: "/proc/self/mountinfo", else: nil
+  end
+
+  # An old place that is a mount point cannot be renamed, by the move or by the seal (F-911).
+  # Linux's mount table names it whatever the device: a bind mount of the same filesystem among
+  # them. A btrfs subvolume has a device of its own and is no mount point, and a rename moves it,
+  # so the device is compared only where there is no mount table.
+  defp not_mounted(move) do
+    with {:ok, mounted?} <- mount_points(move.mountinfo) do
+      case Enum.find(pairs(move), fn {old, _} -> mounted?.(old) end) do
+        nil -> :ok
+        {old, _} -> {:refused, {:mount_point, old}}
+      end
+    end
+  end
+
+  defp mount_points(nil), do: {:ok, &other_device?/1}
+
+  defp mount_points(path) do
+    case File.read(path) do
+      {:ok, text} ->
+        points =
+          for line <- String.split(text, "\n", trim: true),
+              into: MapSet.new(),
+              do: unescape(Enum.at(String.split(line, " "), 4))
+
+        {:ok, &MapSet.member?(points, &1)}
+
+      {:error, reason} ->
+        {:unknown, {:mountinfo, path, reason}}
+    end
+  end
+
+  # An old place already moved is not there, and no mount point.
+  defp other_device?(old) do
+    with {:ok, %{major_device: here}} <- File.stat(old),
+         {:ok, %{major_device: parent}} <- File.stat(Path.dirname(old)) do
+      here != parent
+    else
+      {:error, _} -> false
+    end
+  end
+
+  # The mount table writes a space, a tab, a newline and a backslash in octal, a space as `\040`.
+  defp unescape(path) do
+    Regex.replace(~r/\\([0-7]{3})/, path, fn _, octal -> <<String.to_integer(octal, 8)>> end)
   end
 
   defp root(%__MODULE__{chown: false}), do: :ok

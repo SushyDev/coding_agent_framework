@@ -24,10 +24,14 @@ defmodule Mix.Tasks.Caf.Move do
     * `--leave-out PATH`: an entry on another device (a mount, a btrfs subvolume) inside a tree
       the move leaves at its old place; the check refuses such an entry it does not name
       (repeat it);
+    * `--first PATH`: a file in a new tree that an agent reads the moment it starts, such as an
+      account's settings with its hooks; the step `prove` refuses an old path in it, and the
+      check refuses it missing (repeat it);
     * `--user`, `--group`: who the trees go to;
     * `--config FILE`: the same as JSON, `{"home": {"old": …, "new": …}, "trees": [{"old": …,
       "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
-      "group": "caf", "left_out": ["/data/a/mnt"]}`; a flag given too is refused;
+      "group": "caf", "left_out": ["/data/a/mnt"], "first": ["/var/lib/caf/accounts/a/settings.json"]}`;
+      a flag given too is refused;
     * `--apply`: run the steps; refused unless run as root;
     * `--remove-old`: with `--apply`, remove what is left at the old places once a verify has
       passed;
@@ -52,6 +56,7 @@ defmodule Mix.Tasks.Caf.Move do
     private_tree: :keep,
     rename: :keep,
     leave_out: :keep,
+    first: :keep,
     user: :string,
     group: :string,
     config: :string,
@@ -97,7 +102,8 @@ defmodule Mix.Tasks.Caf.Move do
       renames: for(r <- Keyword.get_values(opts, :rename), do: pair(r)),
       user: opts[:user],
       group: opts[:group],
-      left_out: Keyword.get_values(opts, :leave_out)
+      left_out: Keyword.get_values(opts, :leave_out),
+      first: Keyword.get_values(opts, :first)
     ]
   end
 
@@ -120,7 +126,8 @@ defmodule Mix.Tasks.Caf.Move do
          renames: for(%{"from" => f, "to" => t} <- json["renames"] || [], do: {f, t}),
          user: json["user"],
          group: json["group"],
-         left_out: json["left_out"] || []
+         left_out: json["left_out"] || [],
+         first: json["first"] || []
        ]}
     else
       other -> {:refused, {:config, file, other}}
@@ -239,15 +246,31 @@ defmodule Mix.Tasks.Caf.Move do
   def line({:opaque, what}), do: "refuse: #{opaque(what)}"
 
   @doc """
-  What to end before the move, one line each, from a `{:not_drained, running}` refusal, a run's
-  or the dry run's check; nothing for any other answer.
+  What to do before the move goes on, one line each: from a `{:not_drained, running}` or an
+  `{:opaque, list}` refusal of a run's or the dry run's check, and from the seal's or the
+  remove's `{:remade_at_old, old}` (`remade_at_old/1`); nothing for any other answer.
   """
   def not_drained({:refused, {:not_drained, running}}), do: Enum.map(running, &ending/1)
 
   def not_drained({:refused, {:opaque, opaque}}),
     do: Enum.map(opaque, &"#{opaque(&1)}: declare it in HomeMove.Encoded, or end what holds it")
 
+  def not_drained({:refused, {step, {:remade_at_old, old}}}) when step in ["seal", "remove"],
+    do: [remade_at_old(old)]
+
   def not_drained(_other), do: []
+
+  @doc """
+  What the operator reads when the seal or the remove finds an old place made again (F-911):
+  what it means, and what to do.
+  """
+  @spec remade_at_old(String.t()) :: String.t()
+  def remade_at_old(old),
+    do:
+      "#{old} was made again after the move renamed it to #{HomeMove.sealed(old)}: " <>
+        "something still uses the old path, such as an app started with the old home. " <>
+        "Stop it, make its configuration name the new home, move #{old} away, and run the " <>
+        "move again"
 
   defp ending({:job, id, state, %{ends: :app_start} = job}),
     do:
