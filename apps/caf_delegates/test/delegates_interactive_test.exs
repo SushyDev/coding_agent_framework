@@ -2539,7 +2539,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     test "leave all their rows owed when a part does not answer, and say so once", ctx do
       ctx = restart_with(ctx, ctx.dopts ++ [read_bound: 200, end_bound: 86_400_000])
       made = made_rows(ctx, 3)
-      still!(ctx)
+      rested!(ctx)
       reader = GenServer.whereis(ctx.dopts[:transcripts])
       :ok = :sys.suspend(reader)
       on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
@@ -2738,14 +2738,37 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # The settles go on until one walks no row; its state.
   defp still!(ctx) do
     {:ok, s} =
-      await(fn ->
-        case steps(ctx, "transcripts:test:work") do
-          {[], s} -> {:ok, s}
-          {ids, _} -> {:not_yet, ids}
-        end
-      end)
+      await(
+        fn ->
+          case steps(ctx, "transcripts:test:work") do
+            {[], s} -> {:ok, s}
+            {ids, _} -> {:not_yet, ids}
+          end
+        end,
+        scaled(60_000)
+      )
 
     s
+  end
+
+  # As `still!/1`, with no read that ran out on the way left behind: such a one lets its row
+  # rest, and a resting row's next step asks no transcript.
+  defp rested!(ctx) do
+    {:ok, _} =
+      await(
+        fn ->
+          Agent.update(ctx.clock, &(&1 + 300_000))
+
+          case steps(ctx, "transcripts:test:work") do
+            {[], %{rests: rests, silent: silent}} when rests == %{} and silent == %{} ->
+              {:ok, :rested}
+
+            {ids, s} ->
+              {:not_yet, ids, s.rests, s.silent}
+          end
+        end,
+        scaled(60_000)
+      )
   end
 
   defp walked(ctx), do: elem(steps(ctx, "transcripts:test:work"), 0)
