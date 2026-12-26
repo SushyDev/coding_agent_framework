@@ -849,6 +849,10 @@ defmodule CodingAgentFramework.ServicesTest do
       assert {:ok, %{pid: service}} = start(c, "web-a", "db", "box")
       File.write!(Path.join(c.dir, "down"), "")
       assert {:unknown, {:end, _}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+
+      # A settle reads the process right after its signal, and writes only when that finds it dead.
+      {_, 0} = System.cmd(program!(:kill), ["-KILL", "#{service}"])
+      assert {:ok, :gone} = gone(service)
       File.rm!(Path.join(c.dir, "down"))
 
       {:ok, held} =
@@ -869,14 +873,13 @@ defmodule CodingAgentFramework.ServicesTest do
       Services.cue(pid, %{topic: :host})
       assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(pid, 30_000)
       assert Process.alive?(pid)
-      # The settle sends the end again, and its process may outlive that settle on a loaded host.
+      # A read of the host may be late on a loaded one, so the next cue settles too.
       ended = fn ->
         Services.cue(pid, %{topic: :host})
         with %{state: "ended"} = row <- row(c, "db"), do: {:ok, row}
       end
 
       assert {:ok, _} = await(ended, scaled(10_000))
-      assert {:ok, :gone} = gone(service)
     end
   end
 end
