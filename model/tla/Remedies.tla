@@ -59,6 +59,15 @@
 (*                     of the healer's one process, the ask and the clear; *)
 (*                     a person who answers the prompt between them        *)
 (*                     answers it once, as here, and the clear is refused. *)
+(*                     A resume answered `store_busy` made nothing         *)
+(*                     (MainAnswers.tla's BusyMeansNothing, F-945): its    *)
+(*                     claim stays open for a bound, then comes free       *)
+(*                     (ActBusy, FreeBusy), out of every count, and the    *)
+(*                     absence is claimed again. After MaxTries of them in *)
+(*                     one absence the next busy answer is an unknown,     *)
+(*                     which keeps its claim and is asked. A restart       *)
+(*                     before the claim came free leaves it interrupted,   *)
+(*                     and asked.                                          *)
 (*                                                                         *)
 (* Every property of Heal.tla is checked through H. Left abstract: how the *)
 (* CPU time is read, the Scheduler's lease of the resume, and Mailbox's    *)
@@ -76,6 +85,7 @@ CONSTANTS
     MaxState, MaxRestarts, MaxBounds,
     MayWait,      \* a resume may find every account limited and wait (a configuration's)
     Messages,     \* the parent sends d a message, and Mailbox hands it on (a configuration's)
+    MaxTries,     \* resumes of one absence a busy store may refuse, each tried again
     Break
 
 Breaks == {
@@ -85,12 +95,16 @@ Breaks == {
     "SettleAtWait", \* a resume that waits is settled verified at once, whatever its row's end
     "AskLeft",      \* a wait a person left settles refused alone, so its state is asked again
     "IdleAtEnd",    \* the fold reads the turn ended at a command's end, before its init
-    "NoBound"       \* no bound: a command's end with no init reads busy for ever
+    "NoBound",      \* no bound: a command's end with no init reads busy for ever
+    "FreeRan",      \* a resume that ran is answered as one that made nothing, and its claim freed
+    "BusyForever",  \* a resume a busy store refuses is tried again without end
+    "NoFree"        \* the claim of one never comes free
 }
 
 WaitEnds == {"resumed", "left", "refused"}
 
 ASSUME Break \in Breaks /\ Delegates \cap Mains = {} /\ MayWait \in BOOLEAN /\ Messages \in BOOLEAN
+ASSUME MaxTries \in Nat
 
 Kind(s) == IF s \in Delegates THEN "stuck_background" ELSE "absent_main"
 
@@ -107,12 +121,17 @@ VARIABLES
     joined,    \* d -> the message went in between a command's end and its own turn's end
     reports,   \* d -> the reports taken as the brief's reply
     resumes,   \* m -> the resumes of m claimed in the bound: a fold of the rows (durable)
-    waits      \* the resumes that wait at a limit, [k (the claim's state), end] (Mains' rows)
+    waits,     \* the resumes that wait at a limit, [k (the claim's state), end] (Mains' rows)
+    tries,     \* <<m, n>> -> the resumes of that absence a busy store refused (freed rows)
+    busy,      \* the healer's memory: the claims of such resumes, to come free after a bound
+    again,     \* a person's claims freed so: their answer still holds, and is claimed again
+    counted    \* the mains' claims the bound's counts hold
 
 healVars == <<facts, claims, acting, cdone, acted, twice, cut, res, count, mem, allow,
               dropped, asked, forBound, closed, wrong>>
 dvars == <<turn, bg, reports, fidle, msg, joined>>
-mine == <<turn, bg, reports, resumes, waits, fidle, msg, joined>>
+bvars == <<tries, busy, again, counted>>
+mine == <<turn, bg, reports, resumes, waits, fidle, msg, joined, bvars>>
 vars == <<on, st, healVars, restarts, bounds, mine>>
 
 H == INSTANCE Heal WITH Symptoms <- Delegates \cup Mains,
@@ -140,7 +159,11 @@ Claim(s) ==
     /\ H!Claim(s)
     /\ s \in Mains => resumes[s] < 1 \/ Break = "ResumeTwice"
     /\ resumes' = IF s \in Mains THEN [resumes EXCEPT ![s] = @ + 1] ELSE resumes
-    /\ UNCHANGED <<dvars, waits>>
+    /\ counted' = IF s \in Mains THEN counted \cup (claims' \ claims) ELSE counted
+    /\ UNCHANGED <<dvars, waits, tries, busy, again>>
+
+\* A state whose claim is to come free is no person's yet: its row is still open.
+Ask(s) == (\A c \in busy : <<c.t, c.s>> # H!Key(s)) /\ H!Ask(s)
 
 \* A second absence of a main within the bound, with no claim on it: a person's, asked for its
 \* bound.
@@ -159,7 +182,46 @@ Act(c, out) ==
     /\ IF c.t \in Delegates /\ on[c.t] /\ ~on'[c.t]
        THEN CommandEnds(c.t)
        ELSE UNCHANGED <<bg, turn, fidle>>
-    /\ UNCHANGED <<reports, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<reports, resumes, waits, msg, joined, bvars>>
+
+\* A main's resume is answered `store_busy`: it made nothing, so no act is counted, and the
+\* claim is let go once a bound passes (FreeBusy). Past MaxTries of one absence the answer is
+\* Act's unknown. Under FreeRan the resume did run.
+ActBusy(c) ==
+    LET k == <<c.t, c.s>>
+        less == IF c \in counted THEN 1 ELSE 0
+        kd == Kind(c.t)
+    IN  /\ c.t \in Mains /\ H!C!Current(c)
+        /\ tries[k] < MaxTries \/ (Break = "BusyForever" /\ MaxTries > 0)
+        /\ IF Break = "FreeRan" THEN H!C!Act(c) ELSE H!C!LetGo(c)
+        /\ tries' = IF Break = "BusyForever" THEN tries ELSE [tries EXCEPT ![k] = @ + 1]
+        /\ busy' = busy \cup {c}
+        /\ counted' = counted \ {c}
+        /\ count' = [count EXCEPT ![kd] = @ - less] /\ mem' = [mem EXCEPT ![kd] = @ - less]
+        /\ resumes' = [resumes EXCEPT ![c.t] = @ - less]
+        /\ UNCHANGED <<on, st, facts, res, allow, dropped, asked, forBound, closed, wrong, again,
+                       waits, dvars>>
+
+\* The bound passed: the claim settles failed, with no act's time, and frees its state
+\* (Claim.tla's Free). A settle that meets the busy store itself is tried again, so this step
+\* is fair.
+FreeBusy(c) ==
+    /\ c \in busy /\ Break # "NoFree"
+    /\ IF Break = "FreeRan"
+       THEN claims' = claims \ {c} /\ cdone' = cdone \ {c} /\ UNCHANGED <<acting, acted, twice, cut>>
+       ELSE H!C!Free(c)
+    /\ busy' = busy \ {c}
+    /\ again' = IF c.by = "person" THEN again \cup {c} ELSE again
+    /\ UNCHANGED <<on, st, facts, res, count, mem, allow, dropped, asked, forBound, closed, wrong,
+                   tries, counted, resumes, waits, dvars>>
+
+\* A person's answer "act" whose claim came free is claimed again under their name.
+ClaimAgain(c) ==
+    /\ c \in again /\ on[c.t] /\ H!Key(c.t) = <<c.t, c.s>>
+    /\ H!C!Take("person", c.t, "remedy")
+    /\ again' = again \ {c}
+    /\ UNCHANGED <<on, st, facts, res, count, mem, allow, dropped, asked, forBound, closed, wrong,
+                   tries, busy, counted, resumes, waits, dvars>>
 
 \* A main's resume finds every usable account limited: its row waits for the reset, and the
 \* claim stays acted, its outcome later. Under SettleAtWait it is verified at once.
@@ -167,7 +229,7 @@ ActWaits(c) ==
     /\ MayWait /\ c.t \in Mains
     /\ H!Act(c, IF Break = "SettleAtWait" THEN "verified" ELSE "later")
     /\ waits' = waits \cup {[k |-> <<c.t, c.s>>, end |-> "waiting"]}
-    /\ UNCHANGED <<on, st, dvars, resumes>>
+    /\ UNCHANGED <<on, st, dvars, resumes, bvars>>
 
 \* The healer reads a waited resume's end and settles its claim from it; a person's leave is
 \* their answer to the state as well (F-206). Under AskLeft it is refused alone.
@@ -182,11 +244,13 @@ SettleWait(w) ==
 
 Healer ==
     \/ \E s \in Delegates \cup Mains :
-          \/ (H!Detect(s) \/ H!Ask(s)) /\ UNCHANGED <<on, st, mine>>
+          \/ (H!Detect(s) \/ Ask(s)) /\ UNCHANGED <<on, st, mine>>
           \/ Claim(s) /\ UNCHANGED <<on, st>>
           \/ AskAgain(s)
     \/ \E c \in acting, out \in H!Outcomes : Act(c, out)
-    \/ \E c \in acting : ActWaits(c)
+    \/ \E c \in acting : ActWaits(c) \/ ActBusy(c)
+    \/ \E c \in busy : FreeBusy(c)
+    \/ \E c \in again : ClaimAgain(c)
     \/ \E w \in waits : SettleWait(w)
     \/ \E c \in acting : H!LetGo(c) /\ UNCHANGED <<on, st, mine>>
     \/ \E c \in claims : H!SettleCut(c) /\ UNCHANGED <<on, st, mine>>
@@ -199,14 +263,14 @@ Healer ==
 Background(d) ==
     /\ turn[d] = "brief" /\ ~bg[d]
     /\ bg' = [bg EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, turn, reports, resumes, waits, fidle, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, turn, reports, resumes, waits, fidle, msg, joined>>
 
 \* The brief's turn ends with its result, whether a command runs or not: the report, taken.
 BriefResult(d) ==
     /\ turn[d] = "brief"
     /\ turn' = [turn EXCEPT ![d] = "idle"] /\ reports' = [reports EXCEPT ![d] = @ + 1]
     /\ fidle' = [fidle EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, resumes, waits, msg, joined>>
 
 \* The command ends by itself. Its end starts a turn of Claude Code's own when none runs; a
 \* stuck symptom of it goes with it.
@@ -214,14 +278,14 @@ TaskEnds(d) ==
     /\ bg[d] /\ turn[d] # "ended"
     /\ IF on[d] THEN H!Goes(d) ELSE UNCHANGED <<on, st, healVars>>
     /\ CommandEnds(d)
-    /\ UNCHANGED <<restarts, bounds, reports, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<restarts, bounds, reports, resumes, waits, msg, joined, bvars>>
 
 \* The turn of its own writes its system/init; the fold reads it running (an init while the
 \* turn reads ended clears `idle`, F-184).
 OwnInit(d) ==
     /\ turn[d] = "waking"
     /\ turn' = [turn EXCEPT ![d] = "own"] /\ fidle' = [fidle EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
 
 \* The turn of its own ends with a result that names no brief: never the report. Under
 \* LastResult the report is read from the latest result, so it is taken again.
@@ -229,19 +293,19 @@ OwnResult(d) ==
     /\ turn[d] = "own"
     /\ turn' = [turn EXCEPT ![d] = "idle"] /\ fidle' = [fidle EXCEPT ![d] = TRUE]
     /\ reports' = IF Break = "LastResult" THEN [reports EXCEPT ![d] = @ + 1] ELSE reports
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, resumes, waits, msg, joined>>
 
 \* Stream's `wake:` bound passes with no init read: the fold reads d idle again, and says why.
 Unwake(d) ==
     /\ turn[d] = "silent" /\ Break # "NoBound"
     /\ turn' = [turn EXCEPT ![d] = "idle"] /\ fidle' = [fidle EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
 
 \* The parent sends d a message; Mailbox holds it due.
 Send(d) ==
     /\ Messages /\ msg[d] = "none" /\ turn[d] # "ended"
     /\ msg' = [msg EXCEPT ![d] = "due"]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, turn, bg, reports, resumes, waits, fidle, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, turn, bg, reports, resumes, waits, fidle, joined>>
 
 \* Mailbox hands it on only when the fold reads the turn ended and no command runs
 \* (Sessions.Turn's `:ended`); the mark clears `idle`. Into a turn that is still coming or
@@ -251,19 +315,19 @@ Deliver(d) ==
     /\ msg' = [msg EXCEPT ![d] = "sent"] /\ fidle' = [fidle EXCEPT ![d] = FALSE]
     /\ joined' = [joined EXCEPT ![d] = turn[d] \in {"waking", "own"}]
     /\ turn' = [turn EXCEPT ![d] = IF @ \in {"idle", "silent"} THEN "reply" ELSE @]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, reports, resumes, waits>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits>>
 
 \* The turn the message began ends with its result, the reply.
 ReplyResult(d) ==
     /\ turn[d] = "reply"
     /\ turn' = [turn EXCEPT ![d] = "idle"] /\ fidle' = [fidle EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits, msg, joined>>
 
 \* Its stop: only with its report taken and no turn or command running.
 End(d) ==
     /\ turn[d] = "idle" /\ ~bg[d] /\ reports[d] >= 1
     /\ turn' = [turn EXCEPT ![d] = "ended"]
-    /\ UNCHANGED <<on, st, healVars, restarts, bounds, bg, reports, resumes, waits, fidle, msg, joined>>
+    /\ UNCHANGED <<on, st, healVars, bvars, restarts, bounds, bg, reports, resumes, waits, fidle, msg, joined>>
 
 -----------------------------------------------------------------------------
 (* The world *)
@@ -288,12 +352,20 @@ WaitEnd(w, e) ==
     /\ IF e = "resumed" /\ on[m]
        THEN on' = [on EXCEPT ![m] = FALSE] /\ st' = [st EXCEPT ![m] = @ + 1]
        ELSE UNCHANGED <<on, st>>
-    /\ UNCHANGED <<healVars, restarts, bounds, dvars, resumes>>
+    /\ UNCHANGED <<healVars, restarts, bounds, dvars, resumes, bvars>>
 
 Bound ==
     /\ H!Bound
     /\ resumes' = [m \in Mains |-> 0]
-    /\ UNCHANGED <<dvars, waits>>
+    /\ counted' = {}
+    /\ UNCHANGED <<dvars, waits, tries, busy, again>>
+
+\* The healer's restart: a claim to come free keeps its state, ended with no outcome, so it is
+\* asked. A person's answer is in the Watch, and stays.
+Restart ==
+    /\ H!Restart
+    /\ busy' = {}
+    /\ UNCHANGED <<on, st, bounds, dvars, resumes, waits, tries, again, counted>>
 
 Init ==
     /\ H!Init
@@ -301,6 +373,8 @@ Init ==
     /\ reports = [d \in Delegates |-> 0]
     /\ resumes = [m \in Mains |-> 0]
     /\ waits = {}
+    /\ tries = [k \in Mains \X (0..MaxState) |-> 0]
+    /\ busy = {} /\ again = {} /\ counted = {}
     /\ fidle = [d \in Delegates |-> FALSE]
     /\ msg = [d \in Delegates |-> "none"] /\ joined = [d \in Delegates |-> FALSE]
 
@@ -311,8 +385,7 @@ Next ==
     \/ \E d \in Delegates :
           \/ Background(d) \/ BriefResult(d) \/ TaskEnds(d) \/ OwnInit(d) \/ OwnResult(d)
           \/ Unwake(d) \/ Send(d) \/ Deliver(d) \/ ReplyResult(d) \/ End(d)
-    \/ restarts < MaxRestarts /\ H!Restart /\ restarts' = restarts + 1
-       /\ UNCHANGED <<on, st, bounds, mine>>
+    \/ restarts < MaxRestarts /\ Restart /\ restarts' = restarts + 1
     \/ Bound
     \/ \E k \in asked, widen \in BOOLEAN :
           H!Answer(k, widen) /\ UNCHANGED <<on, st, restarts, bounds, mine>>
@@ -323,9 +396,11 @@ Fairness ==
     /\ \A s \in Delegates \cup Mains :
           /\ WF_vars(H!Detect(s) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
           /\ WF_vars((Claim(s) /\ UNCHANGED <<on, st, restarts, bounds>>)
-                     \/ (H!Ask(s) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
+                     \/ (Ask(s) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
                      \/ (AskAgain(s) /\ UNCHANGED <<restarts, bounds>>))
     /\ WF_vars(\E c \in acting, out \in H!Outcomes : Act(c, out) /\ UNCHANGED <<restarts, bounds>>)
+    /\ WF_vars(\E c \in busy : FreeBusy(c) /\ UNCHANGED <<restarts, bounds>>)
+    /\ WF_vars(\E c \in again : ClaimAgain(c) /\ UNCHANGED <<restarts, bounds>>)
     /\ WF_vars(\E c \in acting : H!LetGo(c) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
     /\ WF_vars(\E c \in claims : H!SettleCut(c) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
     /\ WF_vars(\E r \in res : H!Verify(r) /\ UNCHANGED <<on, st, restarts, bounds, mine>>)
@@ -350,6 +425,8 @@ TypeOK ==
     /\ joined \in [Delegates -> BOOLEAN]
     /\ reports \in [Delegates -> 0..2]
     /\ resumes \in [Mains -> Nat]
+    /\ tries \in [Mains \X (0..MaxState) -> 0..MaxTries]
+    /\ busy \subseteq cdone /\ counted \subseteq claims /\ \A c \in again : c.by = "person"
     /\ waits \subseteq [k : Mains \X (0..MaxState), end : {"waiting"} \cup WaitEnds]
 
 \* A waited resume's end reaches the fault ledger: one left or refused is never verified.
