@@ -3067,7 +3067,15 @@ any reply does (new-4).
     No mark is kept from a busy store or a read with no answer (`BusyMarks`), nor where the
     answer drifts with the time: a lease past its estimate, or requests ahead of one held back
     for a faster host. Every `heal:` (30 s by default) one check passes whatever it read. What
-    that changes is logged, since it names a fact or a time the mark forgot. **The sweep** (decided,
+    that changes is logged, since it names a fact or a time the mark forgot. **Each kind of owner
+    is asked once a check** (F-944, `OwnersAsked.tla`): for all the keys of its leases, in at most
+    three reads however many they are. A kind that holds no lease is not asked. A key the answer
+    leaves out is unknown, never ended (`LeftOutIsEnded`). An owner whose file is busy leaves all
+    its leases as they are, and the other kinds are asked all the same (`BusyStopsAll`). When the
+    `Scheduler`'s own store turns busy at an act, the answers left are dropped, since a key may
+    hold another lease by the next check (`KeepsAnswers`). In each of these cases the check keeps
+    no mark (`SilentMarks`). A kind that is slow holds up the next ones by its own bound once,
+    not once for each lease. **The sweep** (decided,
     F-442; `Schedule.tla`'s `HolderGoneReleased`): that check runs at start and on the
     `Scheduler`'s `interval`, over every unreleased row (the rows, not the leases in memory, so
     a lease whose monitor a busy store's rollback dropped is read too: F-706, the Break

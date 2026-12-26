@@ -20,9 +20,10 @@ defmodule CodingAgentFramework.DelegatesWorkTest do
   end
 
   defp row(db, name, status, seat \\ "held") do
-    more = %{branch: "b", model: "opus", brief_uuid: "u", deadline: 0}
-    id = Table.starting(db, Map.merge(%{host: "h", name: name}, more))
-    Table.update(db, id, status: status, seat: seat)
+    first = [host: "h", name: name, status: status, seat: seat, report: "none", resumes: 0]
+    start = [branch: "b", model: "opus", brief_uuid: "u", deadline: 0]
+    times = [called_at: 0, created_at: 0, updated_at: 0]
+    [[id]] = Store.insert(db, "delegates", first ++ start ++ times, "RETURNING id")
     "h:#{id}"
   end
 
@@ -32,17 +33,16 @@ defmodule CodingAgentFramework.DelegatesWorkTest do
   end
 
   test "each key is answered by its row, its name's latest row and its agent", ctx do
-    for {name, status} <- [{"held", "running"}, {"gone", "ended"}, {"again", "running"}],
-        do: agent(ctx.agents, name, status)
-
-    older = row(ctx.db, "again", "finished")
+    for name <- ["held", "free", "again"], do: agent(ctx.agents, name, "running")
+    agent(ctx.agents, "gone", "ended")
 
     expected = %{
-      older => :ended,
+      # A newer start owns the name.
+      row(ctx.db, "again", "finished") => :ended,
       row(ctx.db, "again", "running") => :live,
       row(ctx.db, "start", "starting") => :live,
       row(ctx.db, "held", "finished") => :live,
-      row(ctx.db, "held", "finished", "free") => :ended,
+      row(ctx.db, "free", "finished", "free") => :ended,
       row(ctx.db, "gone", "failed") => :ended,
       row(ctx.db, "none", "refused") => :ended,
       "h:99999" => :ended,
@@ -50,22 +50,23 @@ defmodule CodingAgentFramework.DelegatesWorkTest do
       "odd" => {:unknown, {:not_mine, "odd"}}
     }
 
-    # The first of the two `held` rows is not its name's latest, so it has ended.
-    first = "h:" <> Integer.to_string(String.to_integer(String.trim_leading(older, "h:")) + 3)
-    assert Work.states(ctx.work, Map.keys(expected)) == %{expected | first => :ended}
+    assert Work.states(ctx.work, Map.keys(expected)) == expected
     assert Work.states(ctx.work, []) == %{}
   end
 
   test "30 leases take the statements of one, each by an index", ctx do
-    held =
+    Store.transaction(ctx.agents, fn ->
+      for n <- 1..1_500,
+          do: agent(ctx.agents, "d-#{n}", if(n > 1_400, do: "running", else: "ended"))
+    end)
+
+    # The first 300 names have a second row.
+    rows =
       Store.transaction(ctx.db, fn ->
-        for n <- 1..1_800 do
-          name = "d-#{rem(n, 1_500)}"
-          if n <= 1_500, do: agent(ctx.db, name, if(n > 1_400, do: "running", else: "ended"))
-          row(ctx.db, name, "finished")
-        end
+        for n <- 1..1_800, do: row(ctx.db, "d-#{rem(n - 1, 1_500) + 1}", "finished")
       end)
-      |> Enum.slice(1_400, 30)
+
+    held = Enum.slice(rows, 1_400, 30)
 
     {one, by_one} = calls_of({Store, :query, 4}, fn -> Work.states(ctx.work, [hd(held)]) end)
     {all, by_all} = calls_of({Store, :query, 4}, fn -> Work.states(ctx.work, held) end)
