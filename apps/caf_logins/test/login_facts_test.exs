@@ -197,6 +197,37 @@ defmodule CodingAgentFramework.LoginFactsTest do
              Hosts.rows(c.instance)
   end
 
+  test "a login whose fact was passed over is unknown until the next one", c do
+    for {host, account} <- [{"mac", "work"}, {"mac", "home"}, {"pi", "work"}] do
+      body = login("logged_out", %{"account" => account, "refused_at" => 500})
+      {:ok, [], [_]} = Hosts.apply_fact(c.instance, "ws", host, fact(1, body))
+    end
+
+    states = fn -> Map.new(Hosts.rows(c.instance), fn {at, row} -> {at, row.state} end) end
+    cue = %{topic: "logins:mac"}
+
+    assert Hosts.passed(c.instance, "mac", fact(2, login("asleep"))) == {:ok, [], [cue]}
+
+    assert states.() == %{
+             {"mac", "work"} => "unknown",
+             {"mac", "home"} => "logged_out",
+             {"pi", "work"} => "logged_out"
+           }
+
+    refute {"mac", "work"} in for(r <- Hosts.refused(c.instance), do: {r.host, r.account})
+    {:ok, [], [_]} = Hosts.apply_fact(c.instance, "ws", "mac", fact(3, login("logged_in")))
+    assert %{{"mac", "work"} => "logged_in"} = states.()
+
+    # It names no account, so it may have been of any login of its host.
+    assert Hosts.passed(c.instance, "mac", fact(4, %{"account" => 7})) == {:ok, [], [cue]}
+
+    assert %{{"mac", "work"} => "unknown", {"mac", "home"} => "unknown"} = states.()
+    assert %{{"pi", "work"} => "logged_out"} = states.()
+
+    assert Hosts.passed(c.instance, "mac", fact(5, login("asleep", %{"account" => "new"}))) ==
+             {:ok, [], []}
+  end
+
   test "a fact that names the instance's own host, or is out of shape, is refused", c do
     refused = &Hosts.apply_fact(c.instance, "ws", &1, &2)
     assert refused.("ws", fact(1, login("logged_in"))) == {:refused, {:own_host, "ws"}}

@@ -3,9 +3,10 @@ defmodule CodingAgentFramework.HostLinks do
   What an instance hands `CodingAgentFramework.Link.Hosts`, its last part, and what a person reads
   and does there (F-891). A pure module: the part is the tree's.
 
-  **The callbacks.** `apply_fact/4` and `lost/3` run in the process of one host's `Link`, inside the
-  transaction that moves its cursor. They write to the store and call no other process: the parts
-  hear of a change by its cue, after the commit. A fact goes by its kind. `login` and `accounts` are
+  **The callbacks.** `apply_fact/4`, `lost/3` and `passed/3` run in the process of one host's
+  `Link`, inside the transaction that moves its cursor. They write to the store and call no other
+  process: the parts hear of a change by its cue, after the commit. A fact goes by its kind. `login`
+  and `accounts` are
   `CodingAgentFramework.Logins.Hosts`', and every other is `CodingAgentFramework.Sessions.Hosts`',
   which refuses a kind that it does not know.
 
@@ -15,6 +16,8 @@ defmodule CodingAgentFramework.HostLinks do
   """
 
   alias CodingAgentFramework.{Acts, Host, Hosts, Link, Logins, Sessions, Store}
+
+  @logins ~w(login accounts)
 
   @type answer :: {:ok, map} | {:refused, term} | {:unknown, term}
   @type row :: %{
@@ -52,7 +55,8 @@ defmodule CodingAgentFramework.HostLinks do
           path: path,
           commit: c.commit,
           apply: &apply_fact(&1, c.workstation, name, &2),
-          lost: &lost(&1, name, &2)
+          lost: &lost(&1, name, &2),
+          passed: &passed(&1, name, &2)
         ],
         carrier: [
           host: decl.host,
@@ -67,7 +71,7 @@ defmodule CodingAgentFramework.HostLinks do
   @doc "Writes what a node's fact changes, by its kind: the link's `apply:`. `own` is the workstation."
   @spec apply_fact(Store.db(), String.t(), String.t(), map) ::
           {:ok, [map], [map]} | {:refused, term}
-  def apply_fact(db, own, host, %{kind: kind} = fact) when kind in ~w(login accounts),
+  def apply_fact(db, own, host, %{kind: kind} = fact) when kind in @logins,
     do: Logins.Hosts.apply_fact(db, own, host, fact)
 
   def apply_fact(db, own, host, fact), do: Sessions.Hosts.apply_fact(db, own, host, fact)
@@ -79,6 +83,13 @@ defmodule CodingAgentFramework.HostLinks do
          {:ok, then, more} <- Sessions.Hosts.lost(db, host, orders),
          do: {:ok, first ++ then, cues ++ more}
   end
+
+  @doc "What is not known any more once a person passed over a fact: the link's `passed:`."
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [map], [map]} | {:refused, term}
+  def passed(db, host, %{kind: kind} = fact) when kind in @logins,
+    do: Logins.Hosts.passed(db, host, fact)
+
+  def passed(db, host, fact), do: Sessions.Hosts.passed(db, host, fact)
 
   @doc "The topics of the cues that the links send."
   @spec writes() :: [String.t()]
@@ -144,6 +155,35 @@ defmodule CodingAgentFramework.HostLinks do
       answer = with :ok <- Link.Hosts.start(links, host), do: {:ok, :running}
       Acts.answered(acts, act, answer)
       answer
+    end
+  end
+
+  @doc """
+  Asks the `Link` of `host`, with `read`: `CodingAgentFramework.Link.held/1` or `passed/2`.
+  """
+  @spec ask(GenServer.server(), String.t(), (pid -> answer)) :: answer
+  def ask(links, host, read),
+    do: with({:ok, link} <- Link.Hosts.part(links, host, :link), do: read.(link))
+
+  @doc """
+  Passes over `fact`, the one that `host`'s link is stuck at, for `who`, as
+  `CodingAgentFramework.pass_fact/4` says. The act is claimed first, for this one refusal of the
+  fact. An act that a restart cut holds up no later one: the fact is refused again, at another time.
+  """
+  @spec pass(GenServer.server(), GenServer.server(), String.t(), map, String.t()) ::
+          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
+  def pass(links, acts, host, %{node: node, n: n} = fact, who) do
+    with {:ok, link} <- Link.Hosts.part(links, host, :link),
+         {:ok, held} <- Link.held(link),
+         %{node: ^node, n: ^n, at: at} <- held || {:refused, :not_stuck},
+         state = %{node: node, n: n, at: at},
+         {:ok, act} <- Acts.claim(acts, who, "host:#{host}", state, :pass_fact, over: :settled) do
+      answer = Link.pass(link, Map.take(fact, [:node, :n]), who)
+      Acts.answered(acts, act, answer)
+      answer
+    else
+      %{node: node, n: n} -> {:refused, {:stuck_at, %{node: node, n: n}}}
+      no -> no
     end
   end
 

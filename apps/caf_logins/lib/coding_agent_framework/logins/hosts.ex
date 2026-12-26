@@ -126,6 +126,21 @@ defmodule CodingAgentFramework.Logins.Hosts do
   end
 
   @doc """
+  A person passed over a `login` or `accounts` fact of `host` that `apply_fact/4` refused. The state
+  of the login it names is `unknown` until the node tells the next one, or that of each login of the
+  host when it names none. A login that waited for its copy is not sent one. Answers as the
+  link's `passed:` does, which runs it.
+  """
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [], [map]}
+  def passed(db, host, %{body: body}) do
+    account = if is_binary(body["account"]), do: body["account"]
+    unknown = "state = 'unknown', problem = NULL, refused_at = NULL"
+    where = "host = ?1 AND (?2 IS NULL OR account = ?2) RETURNING n"
+    sql = "UPDATE host_logins SET #{unknown} WHERE #{where}"
+    {:ok, [], cues(host, Store.query(db, sql, [host, account]))}
+  end
+
+  @doc """
   Removes the rows of each host that is not in `hosts`, the ones whose node the config names. An
   instance calls it at its start, before any part reads the rows: no node will tell those again.
   """

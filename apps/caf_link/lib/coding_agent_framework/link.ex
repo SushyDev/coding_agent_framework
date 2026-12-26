@@ -16,8 +16,11 @@ defmodule CodingAgentFramework.Link do
   - `lost:`, `fun.(db, orders)`, is called when the node comes back with another store (rule 8).
     `orders` are those with no outcome. Each is `unknown` now: the lost store may have carried it
     out.
+  - `passed:`, `fun.(db, fact)`, is called when a person passes over a fact that `apply:` refused
+    (rule 11). It writes what is not known any more. The order it was about is `unknown` now. It is
+    not called for a fact with no agent, kind or fence.
 
-  Both answer `{:ok, orders, cues}`: the orders that follow, for `lost:` the first ones of the new
+  Each answers `{:ok, orders, cues}`: the orders that follow, for `lost:` the first ones of the new
   numbering, and what to announce once all of it is saved. `{:refused, reason}` (a kind of fact
   this build does not know, for one), a raise or any other answer undoes it all, and the link is
   stuck there (`Link.Side`, "States").
@@ -31,7 +34,7 @@ defmodule CodingAgentFramework.Link do
   again on the cue. A callback calls no other process, no file and no host.
 
       {:ok, link} = Link.start_link(host: "mac", path: path, commit: c,
-        apply: apply, lost: lost)
+        apply: apply, lost: lost, passed: passed)
       {:ok, [1]} = Link.write(link, [%{agent: "a", kind: "start", fence: 1, body: %{}}])
       :ok = Link.connect(link, carrier)
 
@@ -51,9 +54,14 @@ defmodule CodingAgentFramework.Link do
     era INTEGER NOT NULL, n INTEGER NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL,
     fence INTEGER NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, outcome TEXT, detail TEXT,
     UNIQUE (host, era, n));
+  CREATE TABLE IF NOT EXISTS link_passed (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    era INTEGER NOT NULL, n INTEGER NOT NULL, node TEXT NOT NULL, agent TEXT, kind TEXT,
+    fact TEXT NOT NULL, reason TEXT NOT NULL, who TEXT NOT NULL, at INTEGER NOT NULL,
+    UNIQUE (host, era, n));
   """
   @node [:node, :era, :written, :acked, :applied]
   @order [:n, :agent, :kind, :fence, :body, :at, :outcome]
+  @passed [:id, :node, :n, :agent, :kind, :fact, :reason, :who, :at]
 
   # `answer` is longer than the node may take over two lines: each may wait 2 s for its store.
   @quiet [ask: 10_000, answer: 30_000]
@@ -79,6 +87,49 @@ defmodule CodingAgentFramework.Link do
   def write(link, orders) when is_list(orders), do: write(link, fn _ -> orders end)
   def write(link, fun) when is_function(fun, 1), do: Side.call(link, {:write, fun})
 
+  @doc """
+  The fact the link is stuck at, or nil: `%{node, n, row, reason, at}`. `row` is the whole fact as the
+  node sent it, `reason` why it was refused, and `at` when, in ms.
+  """
+  @spec held(GenServer.server()) :: {:ok, map | nil} | {:refused, term} | {:unknown, term}
+  def held(link), do: Side.call(link, :held)
+
+  @doc """
+  Passes over the fact the link is stuck at, for `who`, a person (rule 11). `fact` is `%{node, n}` of
+  what `held/1` answered: a lost store numbers from 1 again, so the number alone may be another
+  fact's by then. In one commit the fact is kept whole in `link_passed`, its order is `unknown`,
+  `passed:` is called and the cursor moves past it. Then the link lets its carrier go, and the facts
+  behind it come after the next hello.
+
+  Answers `{:ok, n}`; `{:refused, {:not_held, state}}` when the link is not stuck at that fact now;
+  or what `passed:` refused, and then nothing changed.
+
+      {:ok, %{node: node, n: n}} = Link.held(link)
+      {:ok, ^n} = Link.pass(link, %{node: node, n: n}, "sam")
+  """
+  @spec pass(GenServer.server(), %{node: String.t(), n: pos_integer}, String.t()) ::
+          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
+  def pass(link, %{node: node, n: n}, who) when is_binary(who),
+    do: Side.call(link, {:pass, node, n, who})
+
+  @doc """
+  The newest `limit` facts that were passed over, newest first, each `%{id, node, n, agent, kind,
+  fact, reason, who, at}`. `fact` is the whole of it, as the node sent it.
+  """
+  @spec passed(GenServer.server(), pos_integer) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def passed(link, limit) do
+    Side.call(
+      link,
+      {:read,
+       fn s ->
+         where = "host = ?1 ORDER BY id DESC LIMIT ?2"
+         rows = Store.select(s.db, "link_passed", @passed, where, [s.host, limit])
+         for row <- rows, do: %{row | fact: JSON.decode!(row.fact)}
+       end}
+    )
+  end
+
   @doc "Its state, the node's id and commit, and the cursors."
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def status(link), do: Side.call(link, :status)
@@ -89,7 +140,7 @@ defmodule CodingAgentFramework.Link do
 
     with {:ok, db} <- Store.open(path, @schema, wait: Keyword.fetch!(opts, :open)),
          {:ok, node} <- joined(db, path, host) do
-      given = Map.new([:commit, :apply, :lost], &{&1, Keyword.fetch!(opts, &1)})
+      given = Map.new([:commit, :apply, :lost, :passed], &{&1, Keyword.fetch!(opts, &1)})
       {:ok, node |> Map.merge(given) |> Map.merge(%{db: db, host: host})}
     end
   end
@@ -202,25 +253,60 @@ defmodule CodingAgentFramework.Link do
   end
 
   @impl true
-  def take(s, n, %{
-        "agent" => a,
-        "kind" => k,
-        "fence" => f,
-        "about" => about,
-        "body" => %{} = body
-      })
-      when is_binary(a) and is_binary(k) and is_integer(f) and
-             (is_nil(about) or is_integer(about)) do
+  def take(s, n, row) do
+    with {:ok, fact, about} <- shaped(n, row) do
+      Side.atomic(s.db, fn ->
+        order = if about, do: settle(s, about, fact.kind, fact.body)
+        applied(s, s.apply, Map.put(fact, :order, order))
+      end)
+    end
+  end
+
+  defp shaped(n, %{
+         "agent" => a,
+         "kind" => k,
+         "fence" => f,
+         "about" => about,
+         "body" => %{} = body
+       })
+       when is_binary(a) and is_binary(k) and is_integer(f) and
+              (is_nil(about) or is_integer(about)),
+       do: {:ok, %{n: n, agent: a, kind: k, fence: f, body: body}, about}
+
+  defp shaped(_, _), do: {:refused, :bad_row}
+
+  defp applied(s, fun, fact) do
+    {orders, cues} = answer!(fun.(s.db, fact))
+    {_, s} = append(s, orders)
+    {keep(s, applied: fact.n), cues}
+  end
+
+  # Link.tla's Pass. What the fact said is not known here, whatever its kind claims.
+  @impl true
+  def pass_over(s, %{n: n, row: row} = held, who) do
     Side.atomic(s.db, fn ->
-      order = if about, do: settle(s, about, k, body)
-      fact = %{n: n, agent: a, kind: k, fence: f, body: body, order: order}
-      {orders, cues} = answer!(s.apply.(s.db, fact))
-      {_, s} = append(s, orders)
-      {keep(s, applied: n), cues}
+      Store.insert(s.db, "link_passed", kept(s, held, who))
+
+      case shaped(n, row) do
+        {:ok, fact, about} ->
+          order = if about, do: settle(s, about, "unknown", %{"reason" => "passed"})
+          applied(s, s.passed, Map.put(fact, :order, order))
+
+        {:refused, :bad_row} ->
+          {keep(s, applied: n), []}
+      end
     end)
   end
 
-  def take(_, _, _), do: {:refused, :bad_row}
+  defp kept(s, held, who) do
+    named = for c <- [:agent, :kind], do: {c, text(held.row, Atom.to_string(c))}
+    fact = [fact: Store.text(held.row), reason: inspect(held.reason)]
+    at = System.system_time(:millisecond)
+    [host: s.host, era: s.era, n: held.n, node: s.node, who: who, at: at] ++ named ++ fact
+  end
+
+  defp text(%{} = row, key), do: if(is_binary(row[key]), do: row[key])
+  defp text(_, _), do: nil
 
   defp settle(s, n, outcome, body) do
     order = s |> orders("n = ?3", [n]) |> List.first()

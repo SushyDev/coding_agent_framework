@@ -5826,6 +5826,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   cue goes out after the commit. A fact that is refused makes the link of its host `stuck`: no later
   fact is taken, and the agents there run on. `host_links/1` shows for each host whether its
   processes run and, beside that, whether the host is heard. The first says nothing of the second.
+- **A person passes over a fact that can't be taken** (F-925, `Link.tla`, rule 11). A stuck link
+  holds up its whole host. `refused_fact/2` answers the fact, whole, and why it was refused.
+  `pass_fact/4` moves past it: an act in `Acts` that only a person asks for. It names the fact by its
+  number and the id of the node's store, since a lost store numbers from 1 again. The fact is kept
+  whole in `link_passed` (`passed_facts/3`) and never applied. What it said is not known, and the rows
+  say so (`HostAgents.tla`, rule 8). An order it was about is `unknown`. After any other fact the
+  agent keeps its last state and reads as `lost`, until its node tells the next one. A `gone` that was
+  passed over never makes an agent read as over. A login reads as `unknown`. The pass ends the
+  connection: the facts behind that one were dropped, and the node sends them again after a hello.
 - **What an instance keeps of an agent on another host** (F-891, `HostAgents.tla`,
   `PassedOver.tla`, `Sessions.Hosts`). Three tables that only the link's transaction writes.
   `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its

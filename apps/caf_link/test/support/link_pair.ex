@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.LinkPair do
   @doc "Starts both sides, each on a store of its own. The test process gets their events."
   def start(opts \\ []) do
     dir = TestHost.test_dir()
-    given = [host: "mac", apply: &apply_fact/2, lost: fn _, _ -> {:ok, [], []} end]
+    none = fn _, _ -> {:ok, [], []} end
+    given = [host: "mac", apply: &apply_fact/2, lost: none, passed: none]
 
     %{
       opts: %{

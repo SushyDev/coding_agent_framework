@@ -38,7 +38,8 @@ defmodule CodingAgentFramework.LinkBusyTest do
     path = Path.join(TestHost.test_dir(), "new.db")
     {:ok, held} = Store.hold(path)
     given = [host: "mac", path: path, commit: "c1"]
-    given = given ++ [apply: fn _, _ -> {:ok, [], []} end, lost: fn _, _ -> {:ok, [], []} end]
+    none = fn _, _ -> {:ok, [], []} end
+    given = given ++ [apply: none, lost: none, passed: none]
     link = start_supervised!(%{id: :link, start: {Link, :start_link, [given]}})
     assert %{side: nil} = :sys.get_state(link)
     :ok = Store.let_go(held)
@@ -66,7 +67,7 @@ defmodule CodingAgentFramework.LinkBusyTest do
     path = Path.join(TestHost.test_dir(), "text.db")
     File.write!(path, String.duplicate("no database ", 100))
     Process.flag(:trap_exit, true)
-    given = [host: "mac", path: path, commit: "c1", apply: nil, lost: nil]
+    given = [host: "mac", path: path, commit: "c1", apply: nil, lost: nil, passed: nil]
     assert {:error, {:sqlite, reason}} = Link.start_link(given)
     assert is_binary(reason)
   end

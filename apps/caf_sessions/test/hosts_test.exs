@@ -222,6 +222,63 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     assert %{end_outcome: "refused", end_reason: "no"} = settled(db, ended, "refused", "no")
   end
 
+  # `HostAgents.tla`, rule 8.
+  describe "a fact that a person passed over" do
+    defp passed(db, kind, more \\ []) do
+      fact = %{n: 9, agent: "a", kind: kind, fence: 1, body: %{}, order: nil}
+      Hosts.passed(db, "mac", Map.merge(fact, Map.new(more)))
+    end
+
+    @changed {:ok, [], [%{topic: "host_agents:mac", ids: ["a"]}]}
+
+    for kind <- ~w(agent turn gone news) do
+      test "leaves the last state, as lost, until the next one: #{kind}", %{db: db} do
+        ordered(db, order("start", 1))
+        state(db, "running", "s:1:1")
+        assert passed(db, unquote(kind)) == @changed
+        assert %{status: "running", lost: true, gone: false} = agent(db)
+        assert Hosts.turns(db, "mac", "a", 0, 10) == []
+        assert %{status: "stopped", lost: false} = state(db, "stopped", "s:1:1")
+      end
+    end
+
+    test "makes the outcome of its order unknown, whatever it said", %{db: db} do
+      start = ordered(db, order("start", 1))
+      ended = ordered(db, order("end", 2))
+      message = ordered(db, order("message", 3))
+
+      for order <- [start, ended, message],
+          do: assert(passed(db, "done", order: order) == @changed)
+
+      assert %{start_outcome: "unknown", start_reason: "passed", lost: false} = agent(db)
+      assert %{end_outcome: "unknown", end_reason: "passed", end_fence: 1} = agent(db)
+      assert {word(db, "m1"), word(db, "m3")} == {[{"mac", "unknown"}], [{"mac", "unknown"}]}
+      # With no order there is nothing that it was the outcome of.
+      assert passed(db, "done") == {:ok, [], []}
+    end
+
+    test "still says of a message that it went in late", %{db: db} do
+      ordered(db, order("start", 1))
+      settled(db, ordered(db, order("message", 2)), "refused")
+      assert passed(db, "late", body: %{"message" => "m2"}) == @changed
+      assert word(db, "m2") == [{"mac", "late"}]
+      assert %{lost: false} = agent(db)
+    end
+
+    test "changes no row of an older fence, and writes none for an unknown agent", %{db: db} do
+      ordered(db, order("start", 1))
+      Hosts.fence(db, "mac", "a", 2)
+      assert passed(db, "gone") == {:ok, [], []}
+      assert %{lost: false} = agent(db)
+
+      assert passed(db, "gone", agent: "b") == {:ok, [], []}
+      start = order("start", 4, agent: "b")
+      assert {:ok, [], [%{ids: ["b"]}]} = passed(db, "done", agent: "b", order: start)
+      assert Hosts.agent(db, "mac", "b") == nil
+      assert word(db, "m4") == [{"mac", "unknown"}]
+    end
+  end
+
   describe "a node with a new store" do
     # What was told of the agent, and whether a process of it may live.
     for {name, facts, lost?} <- [

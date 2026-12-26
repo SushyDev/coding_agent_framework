@@ -21,7 +21,9 @@ defmodule CodingAgentFramework.Link.Side do
   - `{:stuck, n, reason}`: the other side's row `n` could not be taken. What the callback wrote is
     undone, the cursor stays, and no later row is taken. This side's own rows still go out, so an
     end reaches its host. The next `connect` tries row `n` again. `n` is `:lost` when it was the
-    `lost:` callback, and then nothing goes out either.
+    `lost:` callback, and then nothing goes out either. A person can pass over row `n`
+    (`CodingAgentFramework.Link.pass/3`). That lets the carrier go: the rows behind `n` were
+    dropped, and the other side sends them again only after a hello.
 
   **Events**, by `notify:`, each after its commit: `{:state, state}`, `{:took, n}` (the other
   side's row `n` is stored or applied here), `{:cue, cue}` (one that a callback answered),
@@ -91,6 +93,10 @@ defmodule CodingAgentFramework.Link.Side do
   @callback since(side :: map, non_neg_integer) :: integer | nil
   @doc "How far each numbering is."
   @callback cursors(side :: map) :: cursors
+  @doc "Moves past the row it holds, `%{n, row, reason, at}`, for `who`. Only the instance's side does."
+  @callback pass_over(side :: map, held :: map, who :: String.t()) ::
+              {:ok, {map, cues :: list}} | {:refused, term}
+  @optional_callbacks pass_over: 3
 
   @doc false
   def start_link(role, opts), do: GenServer.start_link(__MODULE__, {role, opts})
@@ -156,7 +162,10 @@ defmodule CodingAgentFramework.Link.Side do
     end
   end
 
-  defp down(s), do: Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
+  # `held` is the row it is stuck at, as long as the carrier that brought it is there.
+  defp down(s) do
+    Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil, held: nil})
+  end
 
   @impl true
   def handle_call({sent, request}, _from, s),
@@ -207,6 +216,27 @@ defmodule CodingAgentFramework.Link.Side do
   rescue
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
+
+  defp answer(:held, s) do
+    held = if s.held, do: Map.put(s.held, :node, s.side.node)
+    {:reply, {:ok, held}, s}
+  end
+
+  # Link.tla's Pass. A number says which row only together with the store that numbered it.
+  defp answer({:pass, node, n, who}, %{held: %{n: n}, side: %{node: node}} = s) do
+    case s.role.pass_over(s.side, s.held, who) do
+      {:ok, {side, cues}} ->
+        cue(s, cues)
+        {:reply, {:ok, n}, cut(%{s | side: side}, {:passed, n})}
+
+      refused ->
+        {:reply, refused, s}
+    end
+  rescue
+    Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
+  end
+
+  defp answer({:pass, _node, _n, _who}, s), do: {:reply, {:refused, {:not_held, word_of(s)}}, s}
 
   defp answer({:read, fun}, s) do
     {:reply, {:ok, fun.(s.side)}, s}
@@ -279,7 +309,7 @@ defmodule CodingAgentFramework.Link.Side do
   defp read(%{state: :up} = s, {:row, n, row}) do
     case s.role.cursors(s.side).taken do
       # Link.tla's TakeOrder and ApplyFact: the next number only, and one held is said again.
-      taken when n == taken + 1 -> took(s, n, s.role.take(s.side, n, row))
+      taken when n == taken + 1 -> took(s, n, row, s.role.take(s.side, n, row))
       taken when n <= taken -> say(s, {:got, taken})
       _ -> s
     end
@@ -298,19 +328,22 @@ defmodule CodingAgentFramework.Link.Side do
   # Without two hellos that agree the link carries nothing, and a stuck side takes nothing.
   defp read(s, _), do: s
 
-  defp took(s, n, {:refused, reason}) do
-    s = %{s | state: {:stuck, n, reason}}
+  defp took(s, n, row, {:refused, reason}) do
+    held = %{n: n, row: row, reason: reason, at: System.os_time(:millisecond)}
+    s = %{s | state: {:stuck, n, reason}, held: held}
     s.notify.({:state, s.state})
     s
   end
 
   # The word goes out after the commit (rule 2): `take` has written before it answers.
-  defp took(s, n, {:ok, {side, cues}}) do
+  defp took(s, n, _row, {:ok, {side, cues}}) do
     s = say(%{s | side: side}, {:got, n})
     s.notify.({:took, n})
     cue(s, cues)
     s
   end
+
+  defp word_of(%{state: state}), do: if(is_tuple(state), do: elem(state, 0), else: state)
 
   defp cue(s, cues), do: Enum.each(cues, &s.notify.({:cue, &1}))
 
