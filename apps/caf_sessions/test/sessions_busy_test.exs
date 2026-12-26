@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   @press 60_000
 
   import CodingAgentFramework.SessionsSetup
+  import ExUnit.CaptureLog, only: [capture_log: 1]
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{
@@ -163,6 +164,101 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert %{status: "stopped", reason: nil} = row(ctx, "deaf")
   end
 
+  # F-951 (`Start.tla`'s OwedEnd): the caller was told `deadline`, and `Sessions` is killed before
+  # the owed late write ran.
+  test "a person's end told deadline stays an end owed when a restart lost its late write", ctx do
+    {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, "deaf", ctx.account, launch(ctx, :at_start))
+    assert {:ok, %{status: 0}} = kill(pid, "-STOP")
+    stop = Task.async(fn -> Sessions.end_main(ctx.sessions, "deaf", press: @press) end)
+    assert {:ok, _} = await(fn -> stopping(ctx, "deaf") end)
+    held = told_deadline(ctx, "deaf", stop)
+
+    ctx = restarted(ctx, held)
+    assert %{status: "stopping", reason: "end_cut"} = row(ctx, "deaf")
+    assert alive?(pid)
+
+    assert {:ok, [%{name: "deaf", status: "stopping", record: %{pid: ^pid}}]} =
+             Sessions.ends_owed(ctx.sessions)
+  end
+
+  test "a move's stop cut the same way is running again, and no signal went", ctx do
+    {:ok, %{pid: pid}} =
+      Sessions.start(ctx.sessions, "moved", ctx.account, launch(ctx, :at_start))
+
+    sending(ctx, "moved", [7])
+
+    stop =
+      Task.async(fn -> Sessions.stop(ctx.sessions, "moved", for: :move, press: @press) end)
+
+    held = told_deadline(ctx, "moved", stop)
+    sending(ctx, "moved", [])
+
+    ctx = restarted(ctx, held)
+    assert %{status: "running", reason: nil} = row(ctx, "moved")
+    assert alive?(pid)
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+  end
+
+  test "a person's end that never sent its signal is running again while a row is sending", ctx do
+    {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, "main", ctx.account, launch(ctx, :at_start))
+    sending(ctx, "main", [7])
+    stop = Task.async(fn -> Sessions.end_main(ctx.sessions, "main", press: @press) end)
+    held = told_deadline(ctx, "main", stop)
+    :ok = Store.let_go(held)
+
+    log =
+      capture_log(fn ->
+        assert {:ok, _} = await(fn -> cued(ctx, "main", &(&1.status == "running")) end, 20_000)
+      end)
+
+    assert log =~ "the end of main did not happen"
+    assert %{reason: nil, end_asked: nil} = row(ctx, "main")
+    assert alive?(pid)
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+  end
+
+  test "a cut end asked again ends the session as a running one's", ctx do
+    {ctx, pid} = cut_end(ctx, "main")
+    stop = Sessions.stop(ctx.sessions, "main", press: @press)
+    assert {:refused, {:not_running, "stopping"}} = stop
+    assert {:ok, :ended} = Sessions.end_main(ctx.sessions, "main", press: @press)
+    refute alive?(pid)
+    assert %{status: "ended", reason: nil} = row(ctx, "main")
+  end
+
+  test "a cut end is running again once a turn is read, not when its file is not", ctx do
+    {ctx, pid} = cut_end(ctx, "main")
+    file = Path.join([ctx.account.config_dir, "sessions", "#{pid}.json"])
+    aside = Path.join(ctx.dir, "aside.json")
+    File.rename!(file, aside)
+    look(ctx)
+    assert %{status: "stopping", reason: "end_cut"} = row(ctx, "main")
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+
+    File.rename!(aside, file)
+    assert {:ok, [%{name: "main"}]} = Sessions.ends_owed(ctx.sessions)
+    sending(ctx, "main", [8])
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+
+    File.write!(
+      file,
+      String.replace(File.read!(file), ~s("status": "idle"), ~s("status": "busy"))
+    )
+
+    assert {:ok, _} = await(fn -> cued(ctx, "main", &(&1.status == "running")) end, 20_000)
+    assert %{reason: nil, end_asked: nil} = row(ctx, "main")
+    assert alive?(pid)
+  end
+
+  test "a cut end whose Registry does not answer stays one, and is not named", ctx do
+    {ctx, pid} = cut_end(ctx, "main")
+    :ok = stop_supervised(Registry)
+    look(ctx)
+    assert %{status: "stopping", reason: "end_cut"} = row(ctx, "main")
+    assert {:ok, []} = Sessions.ends_owed(ctx.sessions)
+    assert alive?(pid)
+  end
+
   test "Acts busy at the answer: the start is answered, and its act is settled later", ctx do
     acts_db = Path.join(ctx.dir, "acts.db")
     acts = start_supervised!({Acts, db: acts_db, start_id: "t", host: "test", instance: "a"})
@@ -313,6 +409,51 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     refute Map.has_key?(menus, "alpha")
     assert Process.alive?(sessions)
   end
+
+  # The caller of a stop is told `deadline` with the store busy, and its write stays owed.
+  defp told_deadline(ctx, name, stop) do
+    # Its call waits: a store busy inside the call itself is answered `store_busy`.
+    waits = fn -> if :sys.get_state(ctx.sessions, 10_000).pending[name], do: {:ok, :waits} end
+    assert {:ok, _} = await(waits, 20_000)
+    assert %{status: "stopping"} = row(ctx, name)
+    assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    assert {:ok, [{:check, ^name}]} = owed(ctx)
+    send(ctx.sessions, :look)
+    assert {:unknown, :deadline} = Task.await(stop, 30_000)
+    held
+  end
+
+  # `Sessions` is killed, the store let go, and a new one looks once.
+  defp restarted(ctx, held) do
+    ref = Process.monitor(ctx.sessions)
+    Process.exit(ctx.sessions, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    :ok = Store.let_go(held)
+    ctx = %{ctx | sessions: own_sessions(ctx)}
+    look(ctx)
+    ctx
+  end
+
+  defp look(ctx) do
+    send(ctx.sessions, :look)
+    send(ctx.sessions, :deadline)
+    :sys.get_state(ctx.sessions, scaled(20_000))
+  end
+
+  # A person's end cut before its signal, its session idle after the restart.
+  defp cut_end(ctx, name) do
+    {:ok, %{pid: pid}} = Sessions.start(ctx.sessions, name, ctx.account, launch(ctx, :at_start))
+    sending(ctx, name, [7])
+    stop = Task.async(fn -> Sessions.end_main(ctx.sessions, name, press: @press) end)
+    held = told_deadline(ctx, name, stop)
+    sending(ctx, name, [])
+    ctx = restarted(ctx, held)
+    assert %{status: "stopping", reason: "end_cut"} = row(ctx, name)
+    {ctx, pid}
+  end
+
+  defp sending(ctx, name, ids), do: Agent.update(ctx.open, &Map.put(&1, {name, :sending}, ids))
 
   defp drawn(ctx, name, text) do
     {:ok, panes} = Tmux.list_panes(ctx.server)

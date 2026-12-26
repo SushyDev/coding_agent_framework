@@ -156,7 +156,9 @@ defmodule CodingAgentFramework.Sessions do
   `{:unknown, :no_first_event}`), and its row says `unknown` with that reason. A hold that answers unknown still waits for the file. A stop whose
   process is alive at its deadline answers `{:unknown, {:no_exit, sent}}` and leaves the row
   `stopping` with reason `no_exit`: `Recoveries` ends that process by its pid and start time
-  (`ends_owed/2`). One whose process is gone while its socket is still live answers
+  (`ends_owed/2`). A person's end whose caller was told `{:unknown, :deadline}`, and whose late
+  write a restart lost, gets reason `end_cut` at the next settle, for `Recoveries` too, when its
+  session reads idle (F-951). One whose process is gone while its socket is still live answers
   `{:unknown, {:socket_live, sent}}`, and the row, reason `socket_live`, waits for the next
   settle. `sent` is what the end's TERM or `end_session` answered.
   `Sessions` itself never kills: its one signal is the stop's TERM. The row keeps the start's or stop's deadline in wall-clock time
@@ -184,8 +186,8 @@ defmodule CodingAgentFramework.Sessions do
     `{:hooks_off, release}` or `{:servers_missing, names}`, which stays once it is `stopped`, and
     its start or resume is refused with that reason;
   - `stopping`: `stopped` when its process is gone by pid and start time and its socket is
-    dead; when it lives, `running` after a restart, but a late stop (`no_exit`) stays for
-    `Recoveries`;
+    dead; when it lives, `running` after a restart, but a late stop (`no_exit`) and a cut end
+    (`end_cut`) stay for `Recoveries`, and a cut end is `running` again once a turn is read;
   - `running` (its process exited by itself, a crash or a kill): `stopped` with reason
     `exited` once its process is gone by pid and start time and its socket is dead, so its
     name can be resumed. A pid another program took counts as gone;
@@ -501,7 +503,9 @@ defmodule CodingAgentFramework.Sessions do
   A stop that meets a busy store at its first write answers `{:unknown, :store_busy}`, with
   nothing written. One whose deadline comes while a write is owed answers `{:unknown,
   :deadline}`: its row was written `stopping`, or a key was pressed or a signal sent, and the
-  row is decided once the store is free, by a settle or the stop's late write (F-818).
+  row is decided once the store is free, by a settle or the stop's late write (F-818). A
+  restart in between loses that write. The settle then takes the row back to `running`, or, for
+  `end_main/3`, leaves it `stopping` with reason `end_cut` (F-951).
 
   `for: :refresh` is a handover's stop of a main session (F-788, `Move.tla`'s RefreshRead). It
   reads once and never waits: a person may be at the session, so a stop that is not safe now is
@@ -1602,8 +1606,9 @@ defmodule CodingAgentFramework.Sessions do
     rows =
       Table.with_status(state.db, state.host.name, "orphan") ++
         for(
-          %{reason: "no_exit"} = row <- Table.with_status(state.db, state.host.name, "stopping"),
+          row <- Table.with_status(state.db, state.host.name, "stopping"),
           not Map.has_key?(state.pending, row.name),
+          row.reason == "no_exit" or (row.reason == "end_cut" and idle?(state, row)),
           do: row
         )
 
@@ -2014,7 +2019,10 @@ defmodule CodingAgentFramework.Sessions do
       %{role: role} when how == :now and role != "delegate" ->
         {:reply, {:refused, {:not_delegate, role}}, state}
 
-      %{status: "running", pid: pid} = row when is_integer(pid) ->
+      %{status: status, pid: pid} = row
+      when is_integer(pid) and
+             (status == "running" or
+                (how == :end_main and status == "stopping" and row.reason == "end_cut")) ->
         # StopAsked, with the stop's own deadline in the row: from here `Mailbox` marks no row
         # to the session, so a row it marked before is the only one the idle read waits for.
         # A main session's end is kept on the row (F-143's new-4), so the settle ends it after
@@ -2138,6 +2146,8 @@ defmodule CodingAgentFramework.Sessions do
       Map.has_key?(state.pending, row.name) -> {:refused, {:not_free, "calling"}}
       Agents.free?(row) -> :free
       row.status == "running" and is_integer(row.pid) -> :running
+      # A cut end asked again begins anew (F-951, `Start.tla`'s StopBegins).
+      row.status == "stopping" and row.reason == "end_cut" -> :running
       # A start that waits on its dialog is ended as a stop of it ends it (F-231).
       row.status == "dialog" -> :running
       true -> {:refused, {:not_free, row.status}}
@@ -2345,6 +2355,11 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # What a stop reads before its SIGTERM, for an end whose own stop is over (F-951).
+  defp idle?(state, row) do
+    match?({:idle, _}, end_reading(state, row)) and open(state, row.name, :sending) == :ok
+  end
+
   defp end_reading(state, row) do
     record = %{pid: row.pid, start: row.proc_start}
 
@@ -2373,8 +2388,9 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   The processes this host's rows owe an end that `Sessions` does not send: an `orphan` row's,
-  and a stop's whose deadline passed with its process alive (`stopping` with reason `no_exit`),
-  each with a pid and start time. `Recoveries` ends each by that record (`Start.tla`'s
+  a stop's whose deadline passed with its process alive (`stopping` with reason `no_exit`), and
+  a cut end's (reason `end_cut`, F-951) while its session reads idle and no row to it is
+  `sending`, both read in this call. Each has a pid and start time. `Recoveries` ends each by that record (`Start.tla`'s
   `Kill`). Answers `{:ok, [%{name: name, socket: socket, status: status, record: %{pid: pid,
   start: start}}]}`. A read; nothing is sent. Option: `:timeout` (ms, default 5 000).
 
@@ -3758,7 +3774,10 @@ defmodule CodingAgentFramework.Sessions do
   # StopSettled with no stop under way: stopped once its process is gone by pid and start time
   # and its socket is dead, or ended when it was a main session's end (Team.tla's EndSettled);
   # running while it lives, unless the stop was late (no_exit). A stop a restart cut goes back
-  # to running, and with it the end asked: whether its SIGTERM went is not known.
+  # to running, and with it the end asked: whether its SIGTERM went is not known. But a person's
+  # end past its deadline stays theirs (OwedEnd, F-951): when its session reads idle, the row is
+  # a cut end (end_cut) for `Recoveries`. A turn read in it since takes it back to running; a
+  # file missing or not read does not, since the process may be ending.
   defp settle_row(state, %{status: "stopping"} = row, _read?) do
     case liveness(state, row) do
       gone when gone in [:gone, :replaced] ->
@@ -3768,8 +3787,16 @@ defmodule CodingAgentFramework.Sessions do
           true -> write(state, row, status: "stopped")
         end
 
+      :live when row.reason == "end_cut" ->
+        case end_reading(state, row) do
+          {:not_idle, turn} when is_binary(turn) -> run_again(state, row, turn)
+          _idle_or_unread -> :ok
+        end
+
       :live when row.reason != "no_exit" ->
-        write(state, row, status: "running", end_asked: nil)
+        if row.end_asked && state.clock.() >= row.deadline && idle?(state, row),
+          do: write(state, row, reason: "end_cut"),
+          else: run_again(state, row, :cut)
 
       _late_or_unknown ->
         :ok
@@ -3794,6 +3821,14 @@ defmodule CodingAgentFramework.Sessions do
       _ ->
         :ok
     end
+  end
+
+  # The log is what tells a person that a main session they asked to end still runs (F-951).
+  defp run_again(state, row, why) do
+    if row.end_asked,
+      do: Logger.warning("the end of #{row.name} did not happen (#{why}): it runs on")
+
+    write(state, row, status: "running", reason: nil, end_asked: nil)
   end
 
   defp ended_reason(row), do: StartCheck.failure(row.reason) || "ended"
