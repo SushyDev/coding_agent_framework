@@ -5767,7 +5767,10 @@ reading for delegates:
   claim: once it is gone, the line goes in whole, by a process that does not end with the
   framework (it runs with no reaper); while it is there, nothing of it went in, and after a
   restart the writer starts it again. So a line is never written twice and never cut, whatever
-  its length. A claim names one process's FIFO, so a line waiting at that process's exit never
+  its length. `Stream.take_back/4` takes a message back that no claim took, by a rename of its
+  file to `out/<uuid>.json.back` (F-891, `StreamLink.tla`). Only one of the rename and a claim's
+  remove finds the file, so a message taken back never goes in, and one that was claimed is
+  refused as `:claimed` and left to its evidence. A claim names one process's FIFO, so a line waiting at that process's exit never
   reaches the next process beside its resend (F-51's build note, new-1). One message line is in
   flight per delegate at a time, and every other line is kept
   within the pipe's atomic size (512 bytes on macOS; a deny's message is cut to fit), so lines

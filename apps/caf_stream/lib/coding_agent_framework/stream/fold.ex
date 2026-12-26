@@ -502,6 +502,21 @@ defmodule CodingAgentFramework.Stream.Fold do
     do: %{fold | lines: Map.update!(fold.lines, id, &%{&1 | phase: :spooled})}
 
   @doc """
+  Message `uuid` was taken out of the spool before any claim (`StreamLink.tla`, TakesBack): its
+  line is dropped and it reads undelivered. The turn still reads as running: only an end that
+  waits for nothing takes a message back, and it ends the process.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0) |> Fold.taken_back("u1")
+      iex> {fold.lines, Fold.outcome(fold, "u1"), fold.idle}
+      {%{}, :undelivered, false}
+  """
+  @spec taken_back(t, String.t()) :: t
+  def taken_back(fold, uuid) do
+    settle(%{fold | lines: Map.delete(fold.lines, uuid)}, :messages, uuid, :writing, :undelivered)
+  end
+
+  @doc """
   `ExitSeen`: the delegate is gone and its log read to its end. Each message still writing is
   delivered when the transcript holds its uuid (`taken?`) and undelivered otherwise. A delivered
   message no result named is marked `exited`: its turn began and the process ended first
