@@ -333,26 +333,25 @@ defmodule CodingAgentFramework.PassSkipTest do
   end
 
   describe "no mark is kept" do
-    test "from beats, a history, an account or an owner that gave no answer", ctx do
-      {{s, _} = traced, _} = waiting(ctx)
-      assert {:ok, _} = Scheduler.request(s, seat("s1"))
-      assert {:queued, _} = Scheduler.request(s, seat("s2", account: "one"))
-      settled(traced)
-      beats = Agent.get(ctx.world, & &1.beats)
+    for {what, key, id, no_answer} <- [
+          {"the beats", :beats, nil, {:unknown, :busy}},
+          {"a history", :history, "suite", {:unknown, :busy}},
+          {"an account", :rooms, "one", {:unknown, :unread}},
+          {"an owner", :work, "s1", {:unknown, :timeout}}
+        ] do
+      test "from #{what} that gave no answer", ctx do
+        {{s, _} = traced, _} = waiting(ctx)
+        assert {:ok, _} = Scheduler.request(s, seat("s1"))
+        assert {:queued, _} = Scheduler.request(s, seat("s2", account: "one"))
+        settled(traced)
+        answers = Agent.get(ctx.world, &Map.fetch!(&1, unquote(key)))
+        no_answer = unquote(Macro.escape(no_answer))
+        id = unquote(id)
 
-      for {silent, answers} <- [
-            {fn -> set(ctx, :beats, {:unknown, :busy}) end, fn -> set(ctx, :beats, beats) end},
-            {fn -> put(ctx, :history, "suite", {:unknown, :busy}) end,
-             fn -> put(ctx, :history, "suite", []) end},
-            {fn -> put(ctx, :rooms, "one", {:unknown, :unread}) end,
-             fn -> put(ctx, :rooms, "one", :room) end},
-            {fn -> put(ctx, :work, "s1", {:unknown, :timeout}) end,
-             fn -> put(ctx, :work, "s1", :live) end}
-          ] do
-        silent.()
+        set(ctx, unquote(key), if(id, do: %{id => no_answer}, else: no_answer))
         assert [check(traced), check(traced)] == [:passed, :passed]
         assert :sys.get_state(s).mark == nil
-        answers.()
+        set(ctx, unquote(key), answers)
         assert [check(traced), check(traced)] == [:passed, :skipped]
       end
     end

@@ -368,9 +368,9 @@ defmodule CodingAgentFramework.Scheduler do
   # The longest an edge's timer runs: an early pass only arms the next one.
   @edge_max 86_400_000
 
-  # F-941: the process's own facts a pass decides by, all of them (`own_facts/1`), and what it takes
-  # from the options (`seat/2`). A pass reads nothing else of the state, so a fact it needs is
-  # in its mark, or it stops with a missing key.
+  # F-941: the process's own facts a pass decides by, all of them (`own_facts/1`), and what it
+  # takes from the options (`seat/2`). A pass reads nothing else of the state, so a fact it needs
+  # is in its mark, or it stops with a missing key.
   @own ~w(entries rot away draining landings landers pressure)a
   @declared ~w(host capacity short landing_reserve age max_wait landing_run)a
   @hold_ms 5_400_000
@@ -1951,9 +1951,9 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # The times known ahead at which an answer changes though no fact does (F-941): a beat goes
-  # late, a quiet window starts or ends, a request goes first in its class by its
-  # age, a heavy run waited half its class's wait and the cpu line stops holding it (F-648), and
-  # a lease outlasts its estimate. A deadline has a timer of its own, as a lander's hold does.
+  # late, a quiet window starts or ends, a request goes first in its class by its age, a heavy
+  # run waited half its class's wait and the cpu line stops holding it (F-648), and a lease
+  # outlasts its estimate. A deadline has a timer of its own, as a lander's hold does.
   defp edges(w, t) do
     late = Enum.map(w.read.beats, & &1.late_at)
 
