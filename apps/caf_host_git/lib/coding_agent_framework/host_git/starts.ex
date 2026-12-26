@@ -22,6 +22,10 @@ defmodule CodingAgentFramework.HostGit.Starts do
   began. Until then the end that was told stays, since the host may refuse the order with nothing run, and
   `stays/2` takes the start back to it. All that time the branch neither lands nor is released.
 
+  An end may never be told: a person passed over it, or the host lost its store. Then a person's word that
+  nothing of the agent runs there is `by_word/2`, and the commit of the next fetch is the end
+  (`fetched/4`). A head that comes before that fetch is the end.
+
   A removal is `removing/2`, then `HostGit.remove/3`, then `removed/3`.
 
   A landing takes time, so it is two calls. `land/2` checks that the start may land, marks it
@@ -46,15 +50,16 @@ defmodule CodingAgentFramework.HostGit.Starts do
   alias CodingAgentFramework.Store
 
   @columns ~w(id project agent branch host base ended got holds given landing landed
-              lost use again removal)a
-  @flags ~w(holds given landing landed lost)a
+              lost use again removal awaits words)a
+  @flags ~w(holds given landing landed lost awaits)a
   @schema """
   CREATE TABLE IF NOT EXISTS host_starts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, agent TEXT NOT NULL,
     branch TEXT NOT NULL, host TEXT NOT NULL, base TEXT NOT NULL, ended TEXT, got TEXT,
     holds INTEGER NOT NULL DEFAULT 1, given INTEGER NOT NULL DEFAULT 0,
     landing INTEGER NOT NULL DEFAULT 0, landed INTEGER NOT NULL DEFAULT 0,
-    lost INTEGER NOT NULL DEFAULT 0, use INTEGER NOT NULL DEFAULT 1, again TEXT, removal TEXT);
+    lost INTEGER NOT NULL DEFAULT 0, use INTEGER NOT NULL DEFAULT 1, again TEXT, removal TEXT,
+    awaits INTEGER NOT NULL DEFAULT 0, words INTEGER NOT NULL DEFAULT 0);
   CREATE UNIQUE INDEX IF NOT EXISTS host_starts_holder
     ON host_starts (project, branch) WHERE holds = 1;
   CREATE INDEX IF NOT EXISTS host_starts_branch ON host_starts (project, branch);
@@ -71,7 +76,10 @@ defmodule CodingAgentFramework.HostGit.Starts do
   A start. `base` is the commit it was asked to begin at, `ended` the commit its end named, `got`
   the commit fetched last. `lost` says that its host answered and does not have the commit. `use` is
   the number of its worktree's newest use. `again` is `asked` while the host has not marked that use, then
-  `marked`, then `ordered` until the host said what became of the order, else nil. `removal` is `asked`, `refused` or `gone`, or nil.
+  `marked`, then `ordered` until the host said what became of the order, else nil.
+  `removal` is `asked`, `refused` or `gone`, or nil.
+  `awaits` says that the next fetch gives the end, by a person's word, and `words` counts those words, so
+  that a fetch is known to have begun after the last one.
   """
   @type row :: %{
           id: pos_integer,
@@ -89,7 +97,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
           lost: boolean,
           use: pos_integer,
           again: String.t() | nil,
-          removal: String.t() | nil
+          removal: String.t() | nil,
+          awaits: boolean,
+          words: non_neg_integer
         }
   @typedoc "Why the commit a start ended at is not here."
   @type not_here ::
@@ -155,7 +165,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
 
   @doc """
   `Tell`: the start's process ended, with its branch at `commit`. The same word again changes
-  nothing; another commit is refused `{:told, commit}`, naming the first.
+  nothing; another commit is refused `{:told, commit}`, naming the first, also when a person's word and a
+  fetch gave that one. The caller logs it.
 
   It opens no transaction. Call it inside a `Store.transaction/3` on `db`, with the write that
   must be kept or lost with it. That transaction holds the write lock from its start, so the row
@@ -169,22 +180,50 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @spec told(db, pos_integer, String.t()) :: {:ok, row} | {:refused, term}
   def told(db, id, commit) do
     change_within(db, id, fn
-      row when row.ended == commit -> {:ok, []}
-      %{ended: nil} -> if good?(:base, commit), do: {:ok, ended: commit}, else: bad(:commit)
-      row -> {:refused, {:told, row.ended}}
+      row when row.ended == commit ->
+        {:ok, []}
+
+      %{ended: nil} ->
+        if good?(:base, commit), do: {:ok, ended: commit, awaits: 0}, else: bad(:commit)
+
+      row ->
+        {:refused, {:told, row.ended}}
     end)
   end
 
   @doc """
   What `HostGit.fetch/3` answered: the commit the start's ref here holds now, or `:lost` when its
-  host answered that it does not have it. A later fetch that brings it takes the loss back.
-  """
-  @spec fetched(db, pos_integer, String.t() | :lost) :: {:ok, row} | {:refused, term}
-  def fetched(db, id, :lost), do: change(db, id, fn _row -> {:ok, lost: 1} end)
+  host answered that it does not have it, or not the branch. A later fetch that brings it takes the loss
+  back.
 
-  def fetched(db, id, commit) do
-    change(db, id, fn _row ->
-      if good?(:base, commit), do: {:ok, got: commit, lost: 0}, else: bad(:commit)
+  `began` is the start's row as it was read before the fetch began. When a person's word was on it already,
+  and no later one came, the commit is the start's end too. Without `began` it never is.
+  """
+  @spec fetched(db, pos_integer, String.t() | :lost, row | nil) :: {:ok, row} | {:refused, term}
+  def fetched(db, id, commit, began \\ nil)
+  def fetched(db, id, :lost, _began), do: change(db, id, fn _row -> {:ok, lost: 1} end)
+
+  def fetched(db, id, commit, began) do
+    change(db, id, fn row ->
+      ends = if after_word?(row, began), do: [ended: commit, awaits: 0], else: []
+      if good?(:base, commit), do: {:ok, [got: commit, lost: 0] ++ ends}, else: bad(:commit)
+    end)
+  end
+
+  defp after_word?(%{awaits: true, words: n}, %{awaits: true, words: n}), do: true
+  defp after_word?(_row, _began), do: false
+
+  @doc """
+  `Says`: a person looked on the host, and nothing of the agent runs there. A start with no end gets it from
+  the next fetch that begins now. It is on the row, so a restart loses nothing. One that was ordered to go on
+  may have run, so an earlier end does not count. Another start with an end keeps it. In the caller's
+  transaction.
+  """
+  @spec by_word(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def by_word(db, id) do
+    change_within(db, id, fn
+      %{again: again, ended: ended} when again != "ordered" and ended != nil -> {:ok, []}
+      row -> {:ok, again: nil, ended: nil, awaits: 1, words: row.words + 1}
     end)
   end
 
@@ -229,8 +268,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `Land`'s check: whether the start may land its `ended` commit. It is `landing` from now on, and
   holds the branch until `landed/2` or `not_landed/2`. Refused `:given_up`; `:landed`, already;
-  `{:landing, id}` while its merge goes on; `:again` while it is to go on; `{:later, ids}` when later starts on the branch were
-  not given up, held or released; or with `t:not_here/0`.
+  `{:landing, id}` while its merge goes on; `:again` while it is to go on; `{:later, ids}` when
+  later starts on the branch were not given up, held or released; or with `t:not_here/0`.
   """
   @spec land(db, pos_integer) :: {:ok, row} | {:refused, term}
   def land(db, id) do
@@ -279,9 +318,14 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `Again`: the start is to go on in its worktree. It takes its branch again, and the use gets its number.
   The caller knows that no process of the last run is left to be ordered. The same word again changes
-  nothing. Refused `:given_up`; `:landed`; `:ordered`, until the host answered the last order; `{:landing, id}`; `{:removal, state}` after a removal that was
-  asked and not refused, since the start is over then; `{:held, row}` while another start holds the
-  branch; and `{:later, ids}` when later starts on it were not given up.
+  nothing. Refused:
+
+    * `:given_up`; `:landed`; and `{:landing, id}`;
+    * `:ordered`, until the host answered the last order;
+    * `:awaits`, while the next fetch is to give its end;
+    * `{:removal, state}` after a removal that was asked and not refused: the start is over then;
+    * `{:held, row}` while another start holds the branch;
+    * `{:later, ids}` when later starts on it were not given up.
   """
   @spec again(db, pos_integer) :: {:ok, row} | {:refused, term}
   def again(db, id) do
@@ -291,6 +335,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
       %{landing: true} -> {:refused, {:landing, id}}
       %{removal: state} when state in ["asked", "gone"] -> {:refused, {:removal, state}}
       %{again: "ordered"} -> {:refused, :ordered}
+      %{awaits: true} -> {:refused, :awaits}
       %{again: again} when again != nil -> {:ok, []}
       row -> with :ok <- mine(db, row), do: {:ok, use: row.use + 1, again: "asked", holds: 1}
     end)

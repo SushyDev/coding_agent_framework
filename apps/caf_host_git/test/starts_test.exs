@@ -244,6 +244,56 @@ defmodule CodingAgentFramework.HostGit.StartsTest do
     assert {:ok, %{ended: nil}} = ran(c.db, id)
   end
 
+  defp by_word(db, id), do: Store.transaction(db, fn -> Starts.by_word(db, id) end)
+
+  test "EarlyFetch: only a fetch that began after a person's word gives the end", c do
+    {:ok, %{id: id} = early} = ask(c.db)
+    assert {:ok, %{awaits: true}} = by_word(c.db, id)
+    assert {:ok, %{ended: nil, awaits: true}} = Starts.fetched(c.db, id, commit("b"), early)
+    assert {:ok, %{ended: nil}} = Starts.fetched(c.db, id, commit("b"))
+    assert {:refused, :awaits} = Starts.again(c.db, id)
+
+    # A second word, and the fetch that began after the first one.
+    first = Starts.get(c.db, id)
+    {:ok, _} = by_word(c.db, id)
+    assert {:ok, %{ended: nil}} = Starts.fetched(c.db, id, commit("b"), first)
+
+    # A restart, with the word on the row.
+    {:ok, db} = Starts.open(c.path)
+    began = Starts.get(db, id)
+    # The branch is not there. That is the start's loss, and the word stays.
+    assert {:ok, %{lost: true, ended: nil, awaits: true}} = Starts.fetched(db, id, :lost, began)
+    end_of_it = commit("c")
+    assert {:ok, %{ended: ^end_of_it, awaits: false}} = Starts.fetched(db, id, end_of_it, began)
+    assert Starts.here(Starts.get(db, id)) == :ok
+  end
+
+  test "a head after a person's word is the end until the fetch gave one", c do
+    {:ok, %{id: id}} = ask(c.db)
+    {:ok, began} = by_word(c.db, id)
+    head = commit("b")
+    assert {:ok, %{ended: ^head, awaits: false}} = tell(c.db, id, head)
+    assert {:ok, %{ended: ^head}} = Starts.fetched(c.db, id, commit("c"), began)
+    # A word on a start that has an end changes nothing.
+    assert {:ok, %{ended: ^head, awaits: false}} = by_word(c.db, id)
+
+    {:ok, %{id: id}} = ask(c.db, %{branch: "fix/2"})
+    {:ok, began} = by_word(c.db, id)
+    {:ok, _} = Starts.fetched(c.db, id, head, began)
+    assert {:refused, {:told, ^head}} = tell(c.db, id, commit("c"))
+    assert %{ended: ^head} = Starts.get(c.db, id)
+  end
+
+  test "a start that was given up gets its end by a word too, and never lands", c do
+    {:ok, %{id: id}} = ask(c.db)
+    {:ok, _} = Starts.give_up(c.db, id)
+    {:ok, began} = by_word(c.db, id)
+    {:ok, %{ended: ended, got: ended}} = Starts.fetched(c.db, id, commit("b"), began)
+    assert ended == commit("b")
+    assert {:refused, :given_up} = Starts.land(c.db, id)
+    assert {:ok, %{removal: "asked"}} = Starts.removing(c.db, id)
+  end
+
   test "rule 9: a start whose removal was asked goes on only after it was refused", c do
     id = told_start(c)
     assert {:refused, :not_asked} = Starts.removed(c.db, id, :gone)
