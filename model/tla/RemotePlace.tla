@@ -101,6 +101,7 @@ Breaks == {
     "LeaseFirst",    \* the slot is asked before the placement, and kept when it falls back
     "CutAsAway",     \* a start whose reply the host's going away cut is taken as not sent
     "MoveOnAway",    \* a job whose host went away mid-run is started on the next host
+    "OwnFenceTaken", \* a fence read again after a cut answer is taken as the wrapper's (F-922)
     \* The pool shape:
     "PlaceKeepsLease",  \* a placement refused after the grant keeps its lease
     "RegrantUnsent",    \* a lost lease is granted again without reading whether its job was sent
@@ -322,15 +323,25 @@ Reach(h) == IF h = Local THEN TRUE ELSE up[h]
 Started(h) ==
     /\ step = "starting"
     /\ at = h
-    /\ job[h] \in {"live", "ended"}
+    /\ job[h] \in {"live", "ended"} \/ (Break = "OwnFenceTaken" /\ job[h] = "fenced")
     /\ Reach(h)
     /\ step' = "running"
     /\ UNCHANGED <<up, kept, at, finding, falls, lease, job, ran, out>>
 
+\* F-922: the read took the fence and its answer was cut, so nothing is known yet. It is asked
+\* again, and `Fence` then finds its own mark. The order shape has it; the pool's read is the same.
+FenceCut(r) ==
+    /\ step = "starting"
+    /\ at = r
+    /\ job[r] = "sent"
+    /\ Reach(r)
+    /\ job' = [job EXCEPT ![r] = "fenced"]
+    /\ UNCHANGED <<up, kept, step, at, finding, falls, lease, ran, out>>
+
 Fence(h) ==
     /\ step = "starting"
     /\ at = h
-    /\ job[h] = "sent"
+    /\ job[h] = "sent" \/ (job[h] = "fenced" /\ Break # "OwnFenceTaken")
     /\ Reach(h)
     /\ job' = [job EXCEPT ![h] = "fenced"]
     /\ step' = "done"
@@ -376,10 +387,11 @@ GiveUp(r) ==
               /\ UNCHANGED <<at, finding, falls>>
     /\ UNCHANGED <<up, kept, lease, job, ran>>
 
-\* The slot is freed once the job's end is read there, or it never ran.
+\* The slot is freed once the job's end is read there, or it is read that it never ran.
 Release(h) ==
     /\ lease[h]
     /\ job[h] \in {"ended", "fenced"}
+    /\ job[h] = "fenced" => step # "starting"
     /\ Reach(h)
     /\ lease' = [lease EXCEPT ![h] = FALSE]
     /\ UNCHANGED <<up, kept, step, at, finding, falls, job, ran, out>>
@@ -423,7 +435,7 @@ Next ==
     \/ /\ \/ Choose \/ Expire
           \/ \E r \in Remote :
               \/ Found(r) \/ FoundLate(r) \/ GiveUpFind(r) \/ CutAsAway(r) \/ GiveUp(r)
-              \/ Find(r) \/ Due(r) \/ Go(r) \/ Back(r)
+              \/ Find(r) \/ Due(r) \/ Go(r) \/ Back(r) \/ FenceCut(r)
           \/ \E h \in Hosts :
               \/ Grant(h) \/ Send(h) \/ Land(h) \/ Started(h) \/ Fence(h) \/ Exit(h) \/ Finish(h)
               \/ Release(h)
@@ -712,6 +724,9 @@ OneSlot == Cardinality({h \in Hosts : lease[h]}) <= 1
 
 \* A job that was sent stays its host's: the run never moves on from it.
 NeverMoved == \A h \in Hosts : job[h] \in {"sent", "live", "ended"} => at = h
+
+\* F-922: a run reads as started only when its command ran. One whose start was fenced is refused.
+StartedRan == step = "running" => job[at] \in {"live", "ended"}
 
 \* Every run ends: the job's code, unknown, or refused with nothing run.
 RunEnds == step # "idle" ~> step = "done"
