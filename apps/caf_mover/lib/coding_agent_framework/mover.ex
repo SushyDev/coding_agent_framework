@@ -40,10 +40,20 @@ defmodule CodingAgentFramework.Mover do
   bound (`drain:`), with a blocker still there, the move escalates once: a notice to the agent
   under the key `drain:<agent>:<bound>`, which `Mailbox` lets in during the move, names each
   blocker and asks it to end or detach it, and a `drain_blocked` symptom in the `Watch`
-  (`watch:`) names them for the operator. The Mover ends no process: a command it did not
-  start is the agent's or the operator's to end. A blocker's end lets the move go on; the
+  (`watch:`) names them for the operator. The Mover ends no command that works: that is the
+  agent's or the operator's to end. A blocker's end lets the move go on; the
   operator's `cancel/3` ends it refused. A move held by a background command is not given up
   at its deadline once it escalated: it waits on a person, and says so.
+
+  **A command that only waits is ended** (F-888, `Mover.Cuts`, `cuts:`). Past the bound, when only
+  background commands of a main session hold its move, each step asks whether all of them only
+  wait. If so, the framework holds their waits, tells the agent and ends them, before it would
+  escalate. Each blocker says in `cut` what became of that, and the row's `cuts` keeps the answers
+  for each command tried: one try for a command in a move, since a try stops it for a moment, and a
+  second one only when the look got no answer. A
+  delegate's command is never ended, and its blocker says `not_main`: a held wait would end the
+  delegate's turn, and with it its work. The step runs up to 70 s for it, in its own task, so other
+  moves go on. Meanwhile each blocker says `cutting`, and `cancel/3` answers `{:step, :cutting}`.
   3. `copying`: once the row is free (its process gone, by pid and start time, and its socket
      dead), the transcript `<config>/projects/<cwd>/<session id>.jsonl`, the directory beside
      it of that name and `<config>/session-env/<session id>` are copied into the other
@@ -187,7 +197,7 @@ defmodule CodingAgentFramework.Mover do
 
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI, Mailbox, Sessions, Store}
   alias CodingAgentFramework.{Transcripts, Usage, Watch}
-  alias CodingAgentFramework.Mover.{Background, Check}
+  alias CodingAgentFramework.Mover.{Background, Check, Cuts}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
@@ -236,7 +246,8 @@ defmodule CodingAgentFramework.Mover do
   start}` answering `StuckBackgrounds.Groups.read/3`'s answer: the session's background
   commands; without it a background command is named only by the stop's idle read), `commands:`
   (a function of an agent's name answering `Backgrounds.running/3`'s answer: the task and the
-  owner of each background command; without it a blocker has neither, F-888), `watch:`
+  owner of each background command; without it a blocker has neither, F-888), `cuts:` (the
+  functions `Mover.Cuts` takes; without it no command is ended, F-888), `watch:`
   (a `Watch` the escalation records `drain_blocked` in), `stop:` (ms, each stop's own deadline,
   30 s by default), `press:` (the exit press's `timeout:` each stop passes `Sessions.stop/3`,
   the tree's, F-828b; a stop with none is refused `{:bad, :press}`),
@@ -405,7 +416,9 @@ defmodule CodingAgentFramework.Mover do
   passes, and the session runs on on its own account (F-690, `Move.tla`'s Canceled). It ends no
   process. Refused, with nothing changed: `:no_session`, `{:not_draining, phase}` (no move, or
   one past its drain), `:refresh` (a refresh, which has no drain to cancel), or
-  `{:step, :running}` while a step of that move runs (ask again).
+  `{:step, :running}` while a step of that move runs (ask again), or `{:step, :cutting}` while that
+  step ends the background commands that only wait. A cut answers within a minute, and is not
+  taken back: ask again then.
 
       Mover.cancel(mover, "operator", "app-main")
       #=> {:ok, :canceled}
@@ -498,6 +511,7 @@ defmodule CodingAgentFramework.Mover do
           drain: Keyword.get(opts, :drain, @drain),
           groups: Keyword.get(opts, :groups),
           commands: Keyword.get(opts, :commands),
+          cuts: Keyword.get(opts, :cuts),
           watch: Keyword.get(opts, :watch),
           facts: Keyword.get(opts, :facts),
           programs: Keyword.get(opts, :programs),
@@ -600,7 +614,8 @@ defmodule CodingAgentFramework.Mover do
         {:reply, {:refused, {:not_draining, row.move}}, s}
 
       Map.has_key?(s.calls, name) ->
-        {:reply, {:refused, {:step, :running}}, s}
+        cutting? = Enum.any?(List.wrap(waits_of(row)["blockers"]), &(&1["cut"] == "cutting"))
+        {:reply, {:refused, {:step, if(cutting?, do: :cutting, else: :running)}}, s}
 
       # Settled before the row is cleared, so the sweep never reads a canceled move as one
       # that did not begin; a settle that answers unknown leaves the move as it is.
@@ -1648,8 +1663,55 @@ defmodule CodingAgentFramework.Mover do
   # it. No blocker, a stop's refusal or unknown, an unread blocker, and a row sending or a call
   # (whose end is a mailbox cue, not evidence) keep the timer.
   defp timed(s, row, held) do
-    :ok = waits(s, row, held)
-    if Enum.any?(held, &reading?/1), do: :ok, else: :retry
+    case cuts(s, row, held) do
+      {:goes_on, held, tried} ->
+        :ok = waits(s, row, held, tried, false)
+        :retry
+
+      {:held, held, tried} ->
+        :ok = waits(s, row, held, tried)
+        if Enum.any?(held, &reading?/1), do: :ok, else: :retry
+    end
+  end
+
+  # F-888: past the bound, the commands that only wait are ended. `:goes_on` when none is left, or
+  # when one that is left is being ended by an earlier life of this step, or may be tried again. Both
+  # last one step: the next one finds the command tried, and escalates.
+  # The row says `cutting` only once a cut follows for sure. A step that ends no command would
+  # else write the row each time, and its own cue would bring the next step at once.
+  defp cuts(s, row, held) do
+    tried = waits_of(row)["cuts"] || %{}
+    tasks = Enum.map(held, & &1["task"])
+
+    if s.cuts != nil and row.kind == "main" and held != [] and s.clock.() >= bound(row) and
+         Enum.all?(held, &(&1["kind"] == "background")) and nil not in tasks and
+         not Enum.any?(tasks, &Cuts.tried?(Map.get(tried, &1, []))) do
+      key = "drain:#{row.name}:#{bound(row)}:cut:#{Enum.join(Enum.sort(tasks), ",")}"
+
+      tell = fn text ->
+        with {:ok, _} = stored <-
+               Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice) do
+          :ok = waits(s, row, Enum.map(held, &Map.put(&1, "cut", "cutting")), %{}, false)
+          stored
+        end
+      end
+
+      {done, says} = Cuts.run(s.cuts, row.name, tasks, actor(s), tell)
+      words = Map.new(says, fn {task, answer} -> {task, Cuts.word(answer)} end)
+      going? = Enum.any?(says, &match?({_, {:refused, {:stop, _}}}, &1))
+      left = Enum.reject(held, &(words[&1["task"]] == "ended"))
+      now = if done == :cut, do: Map.new(words, fn {task, word} -> {task, [word]} end), else: %{}
+      tried = Map.merge(tried, now, fn _task, before, word -> before ++ word end)
+      again? = Enum.any?(left, &(now != %{} and not Cuts.tried?(tried[&1["task"]])))
+
+      {if(left == [] or going? or again?, do: :goes_on, else: :held), said(left, words), tried}
+    else
+      {:held, said(held, Map.new(tried, fn {task, words} -> {task, List.last(words)} end)), tried}
+    end
+  end
+
+  defp said(held, words) do
+    for b <- held, do: if(word = words[b["task"]], do: Map.put(b, "cut", word), else: b)
   end
 
   defp reading?(%{"kind" => kind} = blocker) when kind in ~w(turn dialog background),
@@ -1743,7 +1805,10 @@ defmodule CodingAgentFramework.Mover do
     unread = if match?({:ok, _}, groups), do: "not_found", else: code(groups)
     shell? = match?({:not_idle, "shell"}, refusal)
 
-    case Background.blockers(groups, rows, unread, shell?) do
+    # A delegate's report is taken from a turn that ends, so no wait is held for it.
+    never = if s.cuts && row.kind != "main", do: %{"cut" => "not_main"}, else: %{}
+
+    case Enum.map(Background.blockers(groups, rows, unread, shell?), &Map.merge(&1, never)) do
       # The idle read says a background command runs, and nothing names it.
       [] when shell? -> [%{"kind" => "background", "unread" => unread}]
       blockers -> blockers
@@ -1781,11 +1846,12 @@ defmodule CodingAgentFramework.Mover do
   defp timeout(phase, held), do: {:timeout, phase, held}
 
   # The blockers written on the row when they changed, and past the bound the one escalation.
-  defp waits(s, row, held) do
+  defp waits(s, row, held, tried \\ %{}, told? \\ true) do
     waits = waits_of(row)
     now = s.clock.()
-    escalate? = held != [] and now >= waits["bound"] and waits["escalated"] == nil
+    escalate? = told? and held != [] and now >= waits["bound"] and waits["escalated"] == nil
     new = Map.put(waits, "blockers", held)
+    new = if tried != %{}, do: Map.put(new, "cuts", tried), else: new
     new = if escalate?, do: Map.merge(new, escalate(s, row, held, now)), else: new
 
     if new != waits,
@@ -1795,14 +1861,15 @@ defmodule CodingAgentFramework.Mover do
   end
 
   # F-690 (`Move.tla`'s Escalates): once per move, the agent told what holds its move and asked
-  # to end or detach it, and the operator's `drain_blocked` naming the same. Nothing is ended.
+  # to end or detach it, and the operator's `drain_blocked` naming the same. It ends nothing.
   defp escalate(s, row, held, now) do
     names = Enum.map_join(held, "; ", &name(&1, now))
 
     text =
       "This session is moving to another Claude account, and the move has waited past its " <>
-        "bound for: #{names}. The framework ends none of them. End or detach each background " <>
-        "command (run a server outside this session), or ask the operator to cancel the move."
+        "bound for: #{names}. The framework ends no command that works. End or detach each " <>
+        "background command (run a server outside this session), or ask the operator to cancel " <>
+        "the move."
 
     key = "drain:#{row.name}:#{bound(row)}"
 

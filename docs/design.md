@@ -1348,7 +1348,7 @@ from the row.
   no session numbers, so there it is one in a process group of its own.
 
 **A cut of a background command** (F-888, `Backgrounds.cut/6`, `ScriptCut.tla`) is a move's stop of a
-command that only waits, such as a script that waits for its `caf-run`. No move asks it yet. A stop's TERM
+command that only waits, such as a script that waits for its `caf-run` (`Mover.Cuts`). A stop's TERM
 would run the client's trap, which cancels the run. So `Backgrounds.Cut` sends no TERM:
 
 1. **Stop where it stands.** Each process gets SIGSTOP by itself, a parent before its children, until a read
@@ -1400,6 +1400,8 @@ keys at once what became of each.
   is stored marks the row told. Until then it is told again every 30 s, and `Mailbox` stores it once.
 - **A cancel** by the agent is quiet. The operator's wakes the agent, which may have ended its turn on
   that wait. An agent that ended for good has its waits closed.
+- **`holder`** names the part that asked for the agent, as a move does. That part's cancel is quiet too.
+  Once the agent asks for the same thing, `holder` is nil and only the agent or the operator cancels it.
 
 Built in F-184: `stuck_background` (`StuckBackgrounds`, in `caf_recoveries`, one per host):
 a running headless delegate whose fold's turn ended with a result while Claude Code still
@@ -4618,12 +4620,35 @@ has the same list, `blockers`, from one read of 5 s at most, so the caller need 
 the bound. The `Mover`'s `drain:` option (10 minutes by default) is the bound. Past it,
 with a blocker left, the move escalates once: a framework word to the agent names the blocker
 and asks it to end or detach it (`Mailbox` delivers that word, and only it, to a moving
-session), and a `drain_blocked` symptom in `Watch` names it to the operator. caf never kills
-the blocker. The move's deadline is set from the drain's start. Past the deadline the move is
+session), and a `drain_blocked` symptom in `Watch` names it to the operator. caf ends no blocker
+that works; one that only waits is cut first (below). The move's deadline is set from the drain's start. Past the deadline the move is
 given up, and its act names what still held it, unless it escalated and only the agent's own
 background commands hold it: then it waits for them to end and goes on, or for the operator's
 cancel (`move` with `cancel: true`), which ends it refused `{:canceled, by}`. A long run is
 named from the start, and only the bound makes it stale.
+
+**A move ends the commands that only wait** (F-888, `Mover.Cuts`, `ScriptCut.tla`, `HeldWait.tla`). Past the
+bound, when only background commands hold a main session's move, each step does this before it escalates:
+
+1. **Ask** `Backgrounds.waiting/4` which of them only wait, all in 10 s. One that works or is not known holds
+   the move anyway, so then none is ended and the move escalates as above.
+2. **Hold** a wait of 24 h in the agent's name for what each waits for. The wait's row says `holder: mover`.
+3. **Tell** the agent, with a message that wakes it. A command may be reported as "failed 137". The agent must
+   not start it again, since the wait is held and wakes it.
+4. **Cut** them side by side (`Backgrounds.cut/6`). The look asks once more, and needs the same thing to wait
+   for and the held wait still open.
+
+A refused cut lets its command go on, and cancels its wait without a wake. A command is tried once in a move,
+since each try stops it for a moment, and once more when its look got no answer. Then it counts as work. After a cut with no known end the wait stays, so
+the agent may hear a run's end twice, and never not at all. When the agent asks for the same wait itself, that
+wait becomes its own, and no move cancels it.
+
+The step does all of it in a task of its own, for 70 s or a little more, so no other move waits. Each blocker
+says in `cut` what became of it, and `cutting` meanwhile. A cancel is then refused `{:step, :cutting}`. When the
+`Mover` ends, `Backgrounds` finishes the cut, and the next `Mover` reads the blockers again.
+
+**A delegate's commands are never cut.** Its report is taken from a turn that ends, so a wait held for it would
+end its work. Its blockers say `cut: not_main` from the move's first answer on. That is no fault.
 
 **How `Mover` does it** (F-133, `Move.tla`). A move is an act in `Acts` (act `move`, by the
 operator, a delegate's parent, the agent itself or any main session, a heal, `Grants.may_fix?`
@@ -8648,7 +8673,8 @@ and its wake is one `Mailbox` row under the wait's key. It checks one wake per w
 that every wait ends and wakes, through restarts and moves. A read begins, looks and lands apart, so a
 bound or a cancel may come between. An agent has one open wait for a thing, and an operator's cancel wakes it.
 Breaks: `CueOnly`, `TellInMemory`, `NoKey`, `ToldUnsaid`, `PushToProcess`, `GoneIsEnded`, `NoBound`,
-`WriteBlind`, `EarlyRead`, `SilentCancel`, `IdAgain` and `AskTwice`. A delegate is left out: its turn's end is its report.
+`WriteBlind`, `EarlyRead`, `SilentCancel`, `IdAgain`, `AskTwice`, `CancelsAny` and `NotTaken`. The last two
+are of a wait that a move holds for the agent. A delegate is left out: its turn's end is its report.
 
 `BackgroundOwner.tla` (F-888) models who owns a background command. A subagent ends its turn with a
 command running and is parked; it wakes when one ends and may start more. The session is told of

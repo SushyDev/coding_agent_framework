@@ -690,7 +690,6 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
   # A script that waits for its kid, as one waits for a `caf-run`. With `set -m` the kid leads a
   # group of its own, and the script would go on if it saw the kid stop. What either does after a
   # signal or an end is in the file `log`, whole once both have ended.
-
   describe "a cut" do
     @trapping ~S(trap 'echo "$0 trap" >>"$1"' HUP TERM INT; echo "$0 $$" >&3; ) <>
                 ~S[while :; do read -r _ <&4; case $? in 0) exit 3 ;; 1) exit ;; esac; done]

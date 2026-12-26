@@ -478,9 +478,11 @@ defmodule CodingAgentFramework.Sessions.Agents do
   the drain's bound (wall-clock ms); `blockers`, each a map with `kind` (`background`, `turn`,
   `dialog`, `sending`, `call`, `draft`, a draft in the input box, or `stop`, the stop's other
   refusal) and what names it (a
-  background command's `pid`, `command` and `started_at`; the `rows` going in, each its `id`,
+  background command's `pid`, `command` and `started_at`, and `cut`, what became of ending one that
+  only waits, F-888; the `rows` going in, each its `id`,
   `from`, `kind`, `via` and `sent_at`; the waiting calls' `keys`; the stop's `refused`; or
-  `unread`, one word, for what could not be read); `read_at`; `escalated`, when the move told
+  `unread`, one word, for what could not be read); `read_at`; `cuts`, the words for each
+  command tried, one for each try, by its task; `escalated`, when the move told
   the agent and the operator; and, on a refresh's way back, `unknown`, its last attempt's
   answer.
 
