@@ -14,6 +14,11 @@
 #      `previous`. With no `previous` it goes on with this one, and waits longer each time.
 #   3. It writes `began`, lets go of the lock, and starts the node.
 #
+# A keeper that is killed alone would leave a node that holds the home, and each start beside it would
+# fail. So a watcher kills the node when the keeper is gone, and the next keeper waits for that. The
+# watcher reads a pipe that only the keeper holds open, and has a copy of the lock on `running`. A
+# command that is a script must `exec` the node, since only the process started here is ended.
+#
 # In <home>/node: `began` is "<commit> <boot> <failed starts> <start>"; `clean` is the start that
 # was asked to stop; `open` is the node's word that its store and its hook socket are open. A file
 # has one writer at a time, and each is renamed into its place.
@@ -74,8 +79,25 @@ kill_after() {
     nap=$!
     wait "$nap"
     [ "${2:-}" = open ] && [ -e "$node/open" ] && exit 0
+    # With the keeper gone the child is the watcher's, and its number may be another's by now.
+    kill -0 $$ 2>/dev/null || exit 0
     say "the node did not ${2:-stop} in $1 s and is killed"
     kill -KILL "$child" 2>/dev/null
+  ) 3<&- 6>&- 8>&- &
+  timers="$timers $!"
+}
+
+# Kills the node once the keeper is gone, and holds `running` until the node is gone too. It starts
+# before the node, which writes its number to the pipe before it is a node: so no node goes unwatched.
+watch() {
+  (
+    exec 6>&-
+    pid=''
+    while read -r line <&3; do pid=$line; done
+    [ -n "$pid" ] || exit 0
+    kill -KILL "$pid" 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    say "the keeper ended alone, and its node was killed"
   ) &
   timers="$timers $!"
 }
@@ -108,8 +130,25 @@ trap '[ -z "$timers" ] || kill $timers 2>/dev/null' EXIT
 
 [ -d "$node/releases" ] || die 3 "no release is built"
 
-exec 9>"$node/lock" || die 4 "the lock cannot be opened"
-flock -w 60 9 &
+# An `exec` that cannot open its file ends some shells at once, so each file is tried first.
+(: >>"$node/running" && : >>"$node/lock") || die 4 "the locks cannot be opened"
+exec 8>"$node/running"
+flock -w 60 8 &
+child=$!
+ended
+[ -z "$asked" ] || exit 0
+[ "$code" = 0 ] || die 4 "the node of the keeper before did not end in 60 s"
+
+# The pipe has no name once both its ends are open. What runs on when the keeper is gone may hold
+# neither its writing end (6) nor `running` (8).
+rm -f "$node/.pipe"
+mkfifo "$node/.pipe" || die 4 "the pipe cannot be made"
+# shellcheck disable=SC2094 # It is a pipe.
+exec 7<>"$node/.pipe" 3<"$node/.pipe" 6>"$node/.pipe" 7>&-
+rm -f "$node/.pipe"
+
+exec 9>"$node/lock"
+flock -w 60 9 3<&- 6>&- 8>&- &
 child=$!
 ended
 [ -z "$asked" ] || exit 0
@@ -158,14 +197,16 @@ put began "$current $this $count $start" || die 4 "began cannot be written"
 exec 9>&-
 
 if [ "$pause" -gt 0 ]; then
-  sleep "$pause" &
+  sleep "$pause" 3<&- 6>&- 8>&- &
   child=$!
   ended
 fi
 [ -z "$asked" ] || exit 0
 
+watch
 # Its own path and not the link's: a switch must not change what a running node reads.
-"$node/releases/$current/$command" "$@" &
+# shellcheck disable=SC2016 # The shell that becomes the node reads these.
+/bin/sh -c 'echo $$ >&6; exec "$@" 3<&- 6>&- 8>&-' caf-node "$node/releases/$current/$command" "$@" &
 child=$!
 kill_after "$opens" open
 ended

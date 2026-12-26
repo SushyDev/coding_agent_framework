@@ -28,8 +28,23 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
 
     script(Path.join(bin, "flock"), """
     #!#{program!(:sh)}
-    echo locking
+    echo "locking $*"
     exec "#{program!(:flock)}" "$@"
+    """)
+
+    # It ends by its record when its keeper was killed. `sleep opened` lasts until the node is open, and
+    # says whose sleep it was.
+    script(Path.join(bin, "sleep"), """
+    #!#{program!(:bash)}
+    : 2>/dev/null > "#{dir}/pids/$$" || exit 0
+    echo "$1" > "#{dir}/sleeps"
+    [ "$1" = opened ] || { read -r -t "$1" _ <> "#{dir}/quiet"; exit 0; }
+    for _ in {1..600}; do
+      [ ! -e "#{dir}/node/open" ] || break
+      read -r -t 0.1 _ <> "#{dir}/quiet"
+    done
+    echo $PPID > "#{dir}/timer.new"
+    "#{program!(:mv)}" "#{dir}/timer.new" "#{dir}/timer"
     """)
 
     %{dir: dir, home: dir, bin: bin}
@@ -152,7 +167,7 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
     link(c, "current", @a)
     holder = holder(c)
     port = start(c)
-    out = said(port, "locking")
+    out = said(port, "locking -w 60 9")
     link(c, "current", @b)
     kill(os_pid(holder), "-KILL")
     assert %{code: 0, out: out} = ended(port, out)
@@ -161,11 +176,11 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
   end
 
   test "a stop is passed on and counts nothing, also when the node must be killed", c do
-    for {kind, code} <- [runs: 143, hangs: 137] do
+    for {kind, code, env} <- [{:runs, 143, []}, {:hangs, 137, [{"CAF_KEEPER_STOPS", "1"}]}] do
       release(c, @b, kind)
       link(c, "current", @b)
       File.write!(node(c, "began"), "#{@b} boot-1 1 s0\n")
-      port = start(c, env: [{"CAF_KEEPER_STOPS", "1"}])
+      port = start(c, env: env)
       said(port, "up #{@b}")
       kill(os_pid(port))
       assert %{code: ^code} = ended(port)
@@ -189,9 +204,47 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
   end
 
   test "a node that opened is not killed after that time", c do
-    release(c, @b, :two_seconds)
+    release(c, @b, :past_its_time)
     link(c, "current", @b)
-    assert %{code: 7} = keep(c, env: [{"CAF_KEEPER_OPENS", "1"}])
+    assert %{code: 7} = keep(c, env: [{"CAF_KEEPER_OPENS", "opened"}])
+  end
+
+  describe "a keeper that is killed alone" do
+    test "takes its node with it, and leaves the agent; the next one starts the same release",
+         c do
+      release(c, @a, :once, good: true)
+      release(c, @b, :runs)
+      link(c, "previous", @a)
+      link(c, "current", @b)
+      port = start(c)
+      said(port, "up #{@b}")
+      agent = c.dir |> Path.join("agent") |> File.read!() |> String.trim() |> String.to_integer()
+      kill(os_pid(port), "-KILL")
+
+      # The stand-in is refused its home while another one runs, as a node is.
+      port = start(c)
+      out = said(port, "up #{@b}")
+      refute out =~ "refused"
+      assert %{current: @b, failed: nil, began: [@b, _, "1", _]} = read(c)
+      assert {_, 0} = System.cmd(program!(:kill), ["-0", "#{agent}"])
+      kill(os_pid(port))
+      assert %{code: 143} = ended(port)
+    end
+
+    test "in its wait holds up no other: what it waited with has no lock", c do
+      release(c, @b, :dies)
+      link(c, "current", @b)
+      File.write!(node(c, "began"), "#{@b} boot-1 1 s0\n")
+
+      for next <- ["2", "3"] do
+        port = start(c, env: [{"CAF_KEEPER_WAIT", "600"}, {"CAF_KEEPER_LONGEST", "600"}])
+        await(fn -> with %{began: [_, _, ^next, _]} <- read(c), do: {:ok, next} end)
+        sleeps = Path.join(c.dir, "sleeps")
+        await(fn -> if File.read(sleeps) == {:ok, "600\n"}, do: {:ok, :sleeps} end)
+        kill(os_pid(port), "-KILL")
+        File.rm!(sleeps)
+      end
+    end
   end
 
   test "with no release named it ends with 3 and starts nothing", c do
@@ -222,16 +275,38 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
     File.mkdir_p!(Path.join(path, "bin"))
     if opts[:good], do: File.write!(Path.join(path, "good"), "")
     open = ~s(: > "#{node(c, "open")}")
+
+    # A node holds its home alone, and what it starts holds nothing of it but may run on.
+    home = ~s(exec 7>"#{c.dir}/held"; "#{program!(:flock)}" -n 7 || { echo refused; exit 1; })
+    agent = Path.join(c.dir, "agent.sh")
+
+    script(agent, """
+    #!#{program!(:bash)}
+    : 2>/dev/null > "#{c.dir}/pids/$$" || exit 0
+    read -r -t 120 _ <> "#{c.dir}/quiet"
+    """)
+
+    agent = ~s("#{agent}" 7>&- > /dev/null 2>&1 & echo $! > "#{c.dir}/agent")
     wait = fn seconds -> ~s(read -r -t #{seconds} _ <> "#{c.dir}/quiet") end
+
+    # Until the one that would kill it has decided, and is gone.
+    past = fn ->
+      """
+      for _ in {1..600}; do
+        if [ -e "#{c.dir}/timer" ]; then kill -0 "$(< "#{c.dir}/timer")" 2>/dev/null || break; fi
+        read -r -t 0.1 _ <> "#{c.dir}/quiet"
+      done
+      """
+    end
 
     does =
       case kind do
         :dies -> "exit 1"
         :once -> "#{open}; exit 0"
-        :runs -> "#{open}; echo up #{commit}; #{wait.(120)}"
+        :runs -> "#{home}; #{agent}; #{open}; echo up #{commit}; #{wait.(120)}"
         :hangs -> "#{open}; trap '' TERM; echo up #{commit}; #{wait.(120)}"
         :silent -> wait.(120)
-        :two_seconds -> "#{open}; #{wait.(2)}; exit 7"
+        :past_its_time -> "#{open}; #{past.()}\nexit 7"
       end
 
     up = if kind == :once, do: "echo up #{commit}", else: ":"

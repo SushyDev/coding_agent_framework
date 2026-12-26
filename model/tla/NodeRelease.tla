@@ -29,6 +29,9 @@
 (*    it. A release is good after its first hello.                         *)
 (* 7. The removal keeps `current`, `previous` and the release in `began`,   *)
 (*    which a node may still run.                                          *)
+(* 8. A keeper that ends alone takes its node with it, and the next keeper  *)
+(*    starts nothing while that node still runs: it holds the home, so each *)
+(*    start beside it would fail, and a release that is fine be given up.   *)
 (*                                                                         *)
 (* Models modules that do not exist yet: the keeper's script and its folder *)
 (* (6a-2), the build (6a-3) and the switch (6a-4).                          *)
@@ -41,8 +44,9 @@
 (* An answer `no_hello` may come at any time, since its bound has no length *)
 (* here. `heard` is the link alone: a switch goes over an ssh of its own.   *)
 (*                                                                         *)
-(* Faults: at most MaxFaults of a crash (one at most, fewer than MaxTries,  *)
-(* so a release that is fine never fails MaxTries times), a stop asked by a *)
+(* Faults: at most MaxFaults of a crash of the node or of its keeper alone  *)
+(* (one of the two at most, fewer than MaxTries, so a release that is fine  *)
+(* never fails MaxTries times), a stop asked by a                           *)
 (* person, a reboot, a switch whose script is killed, a cut build and a cut *)
 (* link.                                                                    *)
 (*                                                                         *)
@@ -81,6 +85,7 @@ Breaks == {
     "GoodCounts",     \* a release keeps its count when it is good
     "CountsBoot",     \* a start after a reboot counts as failed
     "CountsStop",     \* a start after a stop that was asked counts as failed
+    "OldNodeStays",   \* a keeper that ends alone leaves its node, and the next one does not wait
     "NoWayBack",      \* the keeper never goes back
     "FailUnsaid"      \* with no previous, nothing says that the release failed
 }
@@ -107,6 +112,7 @@ VARIABLES
     kseen,   \* the release and the count the keeper read before it had the lock (only in the break)
     node,    \* "down", "starting" or "up"
     run,     \* the release it is, or none
+    left,    \* the release of a node whose keeper ended and that still runs, or none
     lock,    \* the caller whose switch holds the lock, or 0
     st,      \* each caller: "idle", the switch's next step ("prev", "name", "end"), "named" (it waits),
              \*   "cut", or its answer
@@ -114,7 +120,7 @@ VARIABLES
     boot, crashed, faults
 
 files == <<built, whole, half, cur, prev, good, failed, began>>
-proc == <<kseen, node, run>>
+proc == <<kseen, left, node, run>>
 world == <<heard, boot, crashed, faults>>
 vars == <<files, proc, lock, st, world>>
 
@@ -126,7 +132,7 @@ Init ==
     /\ built = {Old} \ {None} /\ whole = built /\ half = None
     /\ cur = Old /\ prev = None /\ good = built /\ failed = None
     /\ began = [rel |-> Old, boot |-> 0, n |-> 0, clean |-> FALSE]
-    /\ kseen = Unread /\ node = (IF Old = None THEN "down" ELSE "up") /\ run = Old
+    /\ kseen = Unread /\ left = None /\ node = (IF Old = None THEN "down" ELSE "up") /\ run = Old
     /\ lock = 0 /\ st = [i \in Callers |-> "idle"]
     /\ heard \in BOOLEAN /\ boot = 0 /\ crashed = FALSE /\ faults = 0
 
@@ -187,7 +193,7 @@ EndNode(i) ==
     /\ IF node # "down" /\ run # cur
          THEN node' = "down" /\ run' = None /\ began' = [began EXCEPT !.clean = TRUE]
          ELSE UNCHANGED <<node, run, began>>
-    /\ UNCHANGED <<built, whole, half, cur, prev, good, failed, kseen, world>>
+    /\ UNCHANGED <<built, whole, half, cur, prev, good, failed, kseen, left, world>>
 
 Killed(i) ==
     /\ st[i] \in Steps \cup {"named"} /\ Fault /\ st' = [st EXCEPT ![i] = "cut"]
@@ -220,7 +226,7 @@ Tries(c) ==
 KeeperReads ==
     /\ Break = "KeeperReadsFirst" /\ node = "down" /\ kseen = Unread /\ cur # None
     /\ kseen' = [rel |-> cur, n |-> Tries(cur)]
-    /\ UNCHANGED <<files, node, run, lock, st, world>>
+    /\ UNCHANGED <<files, left, node, run, lock, st, world>>
 
 Keeper ==
     LET early == Break = "KeeperReadsFirst"
@@ -231,27 +237,28 @@ Keeper ==
         next == IF back THEN prev ELSE cur
     IN
     /\ node = "down" /\ lock = 0 /\ c # None
+    /\ left = None \/ Break = "OldNodeStays"
     /\ cur' = next
     /\ failed' = IF back \/ (over /\ prev = None /\ Break # "FailUnsaid") THEN c ELSE failed
     /\ began' = [rel |-> next, boot |-> boot, clean |-> FALSE,
                  n |-> IF back THEN 0 ELSE IF over THEN MaxTries ELSE n]
     /\ node' = "starting" /\ run' = next /\ kseen' = Unread
-    /\ UNCHANGED <<built, whole, half, prev, good, lock, st, world>>
+    /\ UNCHANGED <<built, whole, half, prev, good, left, lock, st, world>>
 
 Down == node' = "down" /\ run' = None
 
 Open ==
     /\ node = "starting"
-    /\ IF run \in NoStart THEN Down ELSE node' = "up" /\ run' = run
-    /\ UNCHANGED <<files, kseen, lock, st, world>>
+    /\ IF run \in NoStart \/ left # None THEN Down ELSE node' = "up" /\ run' = run
+    /\ UNCHANGED <<files, kseen, left, lock, st, world>>
 
 OpenFails ==
     /\ node = "starting" /\ run \in Flaky \ good /\ Fault /\ Down
-    /\ UNCHANGED <<files, kseen, lock, st, heard, boot, crashed>>
+    /\ UNCHANGED <<files, kseen, left, lock, st, heard, boot, crashed>>
 
 EndsEarly ==
     /\ node = "up" /\ run \in Ends /\ Down
-    /\ UNCHANGED <<files, kseen, lock, st, world>>
+    /\ UNCHANGED <<files, kseen, left, lock, st, world>>
 
 Hello ==
     /\ node = "up" /\ heard /\ run \notin Ends /\ run \notin good
@@ -263,16 +270,26 @@ Hello ==
 
 Crash ==
     /\ node = "up" /\ ~crashed /\ Fault /\ crashed' = TRUE /\ Down
+    /\ UNCHANGED <<files, kseen, left, lock, st, heard, boot>>
+
+\* The keeper alone ends, killed or out of memory. The service starts another one.
+KeeperEnds ==
+    /\ node \in {"starting", "up"} /\ left = None /\ ~crashed /\ Fault /\ crashed' = TRUE
+    /\ left' = run /\ Down
     /\ UNCHANGED <<files, kseen, lock, st, heard, boot>>
+
+LeftEnds ==
+    /\ left # None /\ Break # "OldNodeStays" /\ left' = None
+    /\ UNCHANGED <<files, kseen, node, run, lock, st, world>>
 
 StopAsked ==
     /\ node = "up" /\ Fault /\ Down
     /\ began' = [began EXCEPT !.clean = TRUE]
-    /\ UNCHANGED <<built, whole, half, cur, prev, good, failed, kseen, lock, st>>
+    /\ UNCHANGED <<built, whole, half, cur, prev, good, failed, kseen, left, lock, st>>
     /\ UNCHANGED <<heard, boot, crashed>>
 
 Reboot ==
-    /\ Fault /\ boot' = boot + 1 /\ Down /\ kseen' = Unread /\ half' = None
+    /\ Fault /\ boot' = boot + 1 /\ Down /\ left' = None /\ kseen' = Unread /\ half' = None
     /\ st' = [i \in Callers |-> IF st[i] \in Steps THEN "cut" ELSE st[i]] /\ lock' = 0
     /\ UNCHANGED <<built, whole, cur, prev, good, failed, began, heard, crashed>>
 
@@ -291,11 +308,11 @@ Next ==
     \/ BuildCut \/ Publish
     \/ \E i \in Callers : Take(i) \/ SetPrev(i) \/ SetCur(i) \/ EndNode(i) \/ Killed(i) \/ Answer(i)
     \/ KeeperReads \/ Keeper \/ Open \/ OpenFails \/ EndsEarly \/ Hello
-    \/ Crash \/ StopAsked \/ Reboot \/ LinkCut \/ LinkBack
+    \/ Crash \/ KeeperEnds \/ LeftEnds \/ StopAsked \/ Reboot \/ LinkCut \/ LinkBack
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(KeeperReads) /\ WF_vars(Keeper) /\ WF_vars(Open) /\ WF_vars(EndsEarly) /\ WF_vars(Hello)
+    /\ WF_vars(KeeperReads) /\ WF_vars(Keeper) /\ WF_vars(Open) /\ WF_vars(EndsEarly) /\ WF_vars(Hello) /\ WF_vars(LeftEnds)
     /\ \A i \in Callers :
          /\ WF_vars(SetPrev(i)) /\ WF_vars(SetCur(i)) /\ WF_vars(EndNode(i)) /\ WF_vars(Answer(i))
          /\ WF_vars(st[i] = "cut" /\ Take(i))
@@ -307,12 +324,12 @@ TypeOK ==
     /\ cur \in Rels \cup {None} /\ prev \in Rels \cup {None} /\ good \subseteq Rels
     /\ failed \in Rels \cup {None} /\ kseen \in [rel : Rels \cup {None}, n : 0..(MaxTries + 1)]
     /\ began \in [rel : Rels \cup {None}, boot : 0..MaxFaults, n : 0..MaxTries, clean : BOOLEAN]
-    /\ node \in {"down", "starting", "up"} /\ run \in Rels \cup {None}
+    /\ node \in {"down", "starting", "up"} /\ run \in Rels \cup {None} /\ left \in Rels \cup {None}
     /\ lock \in {0} \cup Callers /\ st \in [Callers -> {"idle", "named", "cut"} \cup Steps \cup Answers]
     /\ heard \in BOOLEAN /\ boot \in 0..MaxFaults /\ crashed \in BOOLEAN /\ faults \in 0..MaxFaults
 
 \* What is named or runs is a complete release: no half build, and none that was removed.
-OnlyWhole == {cur, run} \subseteq whole \cup {None}
+OnlyWhole == {cur, run, left} \subseteq whole \cup {None}
 
 \* The way back leads to a good release that is there.
 BackIsGood == prev # None => prev \in whole /\ prev \in good

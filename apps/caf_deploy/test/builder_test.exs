@@ -244,6 +244,13 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     kept = Enum.sort([commit, "currentcurrent", "previousprevious", "beganbegan"])
     assert Enum.sort(File.ls!(on_node(c, "releases"))) == kept
     assert Enum.sort(File.ls!(on_node(c, "roots"))) == kept
+
+    # A lock that cannot be opened keeps the old ones, and the build is done all the same.
+    File.rm!(on_node(c, "lock"))
+    File.mkdir!(on_node(c, "lock"))
+    commit = commit(c, a: "two")
+    assert {:ok, :built} = build(c, commit)
+    assert Enum.sort(File.ls!(on_node(c, "releases"))) == Enum.sort([commit | kept])
   end
 
   test "a build that fails leaves no release, and the next one removes what a cut one left", c do

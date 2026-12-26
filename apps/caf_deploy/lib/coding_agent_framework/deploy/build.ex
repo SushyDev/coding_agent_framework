@@ -69,8 +69,8 @@ defmodule CodingAgentFramework.Deploy.Build do
   sync
   mv "$new" "$place"
 
+  # Its lock is a redirection of a subshell: one of `exec` would end `sh` when the file cannot be opened.
   tidy() {
-    exec 9>"$node/lock"
     flock -w 30 9 || return
     began=''
     [ ! -e "$node/began" ] || read -r began _ <"$node/began" || return
@@ -84,13 +84,14 @@ defmodule CodingAgentFramework.Deploy.Build do
         *) mv "$path" "$node/releases/.old-${path##*/}" || return ;;
       esac
     done
-    exec 9>&-
+  }
+  clear() {
     rm -rf "$node/releases"/.old-* || return
     for path in "$node"/roots/*; do
       [ -e "$node/releases/${path##*/}" ] || rm -rf "$path" || return
     done
   }
-  tidy || echo "old releases were not removed; the next build tries again"
+  { (tidy) 9>"$node/lock" && clear; } || echo "old releases were not removed; the next build tries again"
   """
 
   @doc """

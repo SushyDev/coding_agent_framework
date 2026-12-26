@@ -18,6 +18,7 @@ for them. **The host's folder is the truth, and the instance gets no new table.*
 <caf home>/node/open                      the node's word that its store and its hook socket are open
 <caf home>/node/failed                    the commit last given up
 <caf home>/node/lock                      an empty file, for the lock on it while it is open
+<caf home>/node/running                   the same, for the keeper's lock: held while it or its node is there
 ```
 
 | | `build(host, commit)` | `switch(host, commit)` |
@@ -139,6 +140,7 @@ its header.
 | The keeper and a switch at once | `NoSwitchUndone` | `KeeperReadsFirst` |
 | What counts as a failed start | `OnlyBadIsGivenUp`: a release that is fine is never given up | `TriesStay`, `CountsBoot`, `CountsStop` |
 | A release that never comes up, or ends before its hello | `NodeBack` | `NoWayBack` |
+| The keeper alone ends, killed or out of memory | `OnlyBadIsGivenUp` | `OldNodeStays` |
 | `previous` missing | `FailShown` | `FailUnsaid` |
 | A removal at any time | `BackIsGood`, `OnlyWhole` | `RemovesPrevious`, `RemovesRunning`, `RemoveUnlocked` |
 
@@ -150,6 +152,14 @@ reason the removal keeps the release that `began` names.
 **Added with 6a-2:** a release whose first starts fail and which is good later (`Flaky`). It kept its count of
 two, so one end more gave it up although it was good. Now a good release has no count (`GoodStays`, broken by
 `GoodCounts`).
+
+**A keeper that ends alone** (found in the review of 6a-2). Its node would run on and hold the home. The next
+two starts would be refused it, and a release that runs would be given up. Now a watcher beside the node
+reads a pipe that only the keeper holds open. At the pipe's end it kills the node, and until the node is
+gone it holds the lock on `running`, which the next keeper takes first. The node itself needs no code for
+this, so it holds for any program the app names, and for a node that hangs. The end counts as one failed
+start, as a crash of the node does. A watcher and a keeper that are both killed at once are not covered:
+then the node stays. On Linux systemd kills what is left of the service.
 
 **What it does not hold:** the keeper is one step, so a power loss between its writes is not in it. 6a-2
 writes `failed` before the link, and `began` last, and tests a stop between each two.
