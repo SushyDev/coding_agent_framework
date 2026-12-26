@@ -2260,22 +2260,16 @@ defmodule CodingAgentFramework.SurfaceTest do
     %{"project" => "app", "branch" => branch, "model" => "opus", "brief" => "Go.", "wait" => true}
   end
 
-  # F-930: under load the logins store can be busy, so the account check could not tell, and the
-  # pick refuses with every reason `{:unknown, :store_busy}`. The start is asked again on exactly
-  # that refusal, within one bound; any other answer ends the wait as it is. F-932 makes the
-  # pick answer `{:unknown, _}` there, and takes this out.
+  # F-930, F-932: under load the logins store can be busy, so no account could be checked, and
+  # the start answers `{:unknown, {:none_usable, _}}`. Its text tells an agent to ask again, so
+  # the test does, on exactly that answer and within one bound; any other answer ends the wait.
   defp start_past_busy(mcp, args) do
-    busy? = fn reasons -> Enum.all?(Map.values(reasons), &(&1 == {:unknown, :store_busy})) end
-
     {:ok, {:answer, answer}} =
       await(
         fn ->
           case MCP.call(mcp, "app-main", "start_delegate", args) do
-            {:refused, {:none_usable, reasons}} = busy when reasons != %{} ->
-              if busy?.(reasons), do: {:not_yet, busy}, else: {:ok, {:answer, busy}}
-
-            answer ->
-              {:ok, {:answer, answer}}
+            {:unknown, {:none_usable, _}} = unknown -> {:not_yet, unknown}
+            answer -> {:ok, {:answer, answer}}
           end
         end,
         scaled(20_000)

@@ -520,8 +520,10 @@ defmodule CodingAgentFramework.Config do
     F-430), `table` (an app's status table, `Records.Status.new/1`), `guards` (`{module,
     opts}`, F-558), and the feature kind's `types`, `type_required`, `key_word` and `aliases`
     (`Records.Keys.new/1`, F-578); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
-    its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout`;
-    `delegates`
+    its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout` and
+    `check_wait` (300 000 by default: how long a waiting start asks again while its account
+    checks cannot tell, F-932);
+    `delegates` `check_wait`, as for `mains`,
     `idle_bound` (none by default: an idle delegate is not told to its parent), `stall_bound`
     (none by default: a delegate with no tool call and no turn end for that long is not told
     to its parent, F-673) and `end_bound`
@@ -1436,8 +1438,8 @@ defmodule CodingAgentFramework.Config do
     ],
     prompts: [tool_input_bound: :count],
     refusals: [tool_input_bound: :count],
-    mains: [clone_timeout: :ms],
-    delegates: [idle_bound: :ms, stall_bound: :ms, end_bound: :ms],
+    mains: [clone_timeout: :ms, check_wait: :ms],
+    delegates: [idle_bound: :ms, stall_bound: :ms, end_bound: :ms, check_wait: :ms],
     mover: [timeout: :ms, stop: :ms, resume_wait: :ms],
     limits: [
       margin: :ms,

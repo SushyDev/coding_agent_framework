@@ -84,6 +84,9 @@ defmodule CodingAgentFramework.Mains do
   its own row (StartAtReset); a newer limit makes it wait for that reset. A start's sender is
   told its outcome once by a notice; a resume's has its prompt and its act. While it waits,
   a start, resume or end of the name is refused `{:waiting, name}`.
+  A start picked again whose account checks cannot tell (an unknown, or Usage not yet read)
+  asks again at each later pass, until its row's deadline plus `check_wait:` (default 300 000
+  ms); past it the row is refused `{:unchecked, bound}` (F-932, PickUnsure); it wakes once at its bound, so no cue is needed.
 
   After each write `notify` gets `%{topic: "mains:<host>", ids: [id]}`.
   """
@@ -120,6 +123,7 @@ defmodule CodingAgentFramework.Mains do
   @framework "framework"
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
   @margin 120_000
+  @check_wait 300_000
 
   @type outcome(ok) :: {:ok, ok} | {:refused, term} | {:unknown, term}
 
@@ -499,6 +503,10 @@ defmodule CodingAgentFramework.Mains do
           acts: Keyword.get(opts, :acts),
           allowance: Keyword.get(opts, :allowance, fn _account -> :room end),
           margin: Keyword.get(opts, :limit_margin, @margin),
+          check_wait: Keyword.get(opts, :check_wait, @check_wait),
+          # F-932: each row's bound whose wake is armed, by id. A newer deadline is a new bound,
+          # so it arms its own wake.
+          bounds: %{},
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           # Per project: the task under way, whether a pull is owed, and the last reason a
           # rename of its old checkout was held back for (recorded once in `Acts`).
@@ -990,15 +998,35 @@ defmodule CodingAgentFramework.Mains do
         s
 
       {:refused, {:usage, :unread}} ->
-        s
+        again_or_refused(s, row)
 
       {:refused, why} ->
-        write(s, row, status: "refused", reason: why)
-        drop_brief(s, row)
+        refuse(s, row, why)
         s
 
       {:unknown, _} ->
+        again_or_refused(s, row)
+    end
+  end
+
+  # `Limit.tla`'s PickUnsure (F-932): a pick whose checks could not tell decides nothing, so the
+  # row asks again at the next pass, until its bound. The bound is read from the row, which a
+  # restart keeps. The row wakes once at its bound, so a quiet instance with no cue still gives
+  # it up there.
+  defp again_or_refused(s, row) do
+    bound = row.deadline + s.check_wait
+
+    cond do
+      s.clock.() >= bound ->
+        refuse(s, row, {:unchecked, bound})
         s
+
+      Map.get(s.bounds, row.id) == bound ->
+        s
+
+      true ->
+        wake(s, %{row | deadline: bound})
+        %{s | bounds: Map.put(s.bounds, row.id, bound)}
     end
   end
 

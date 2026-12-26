@@ -2130,6 +2130,59 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert notice.text =~ "has started"
   end
 
+  # F-932 (`Limit.tla`'s PickUnsure and StartBound): at its deadline a waiting start whose account
+  # checks cannot tell asks again at each later pass. Usage not yet read, after a restart, takes
+  # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` (5 minutes by
+  # default) the row is refused, its accounts unchecked, and nothing starts.
+  test "a waiting start whose checks cannot tell asks again until its bound", ctx do
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+    bound = until + 120_000 + 300_000
+
+    restart(ctx, usable: fn _ -> {:unknown, :store_busy} end)
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting"} = get(ctx, id)
+
+    db = Path.join(ctx.dir, "unread.db")
+    usage = {Usage, accounts: ctx.dopts[:accounts], host: "test", db: db}
+    restart(ctx, usage: start_supervised!(usage, id: make_ref()))
+    Agent.update(ctx.clock, fn _ -> bound - 1 end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting"} = get(ctx, id)
+
+    Agent.update(ctx.clock, fn _ -> bound end)
+    cue(ctx, current(ctx))
+    assert %{status: "refused", reason: reason} = get(ctx, id)
+    assert reason == CodingAgentFramework.Store.text({:unchecked, bound})
+    assert session_row(ctx, "app-unit-one") == nil
+  end
+
+  # F-932: with no cue from outside, the one wake does it: a waiting row past its deadline wakes
+  # at its bound and is given up. The clock moves with real time from the test's offset, as the
+  # wake's timer does.
+  test "a waiting start whose checks cannot tell is given up at its bound with no cue", ctx do
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+
+    t0 = System.monotonic_time(:millisecond)
+    moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
+    to_deadline = until + 120_000 - moving.()
+    Agent.update(ctx.clock, &(&1 + to_deadline))
+    busy = fn _ -> {:unknown, :store_busy} end
+    restart(ctx, clock: moving, usable: busy, check_wait: 500)
+
+    refused = fn ->
+      case get(ctx, id) do
+        %{status: "refused"} = row -> {:ok, row}
+        row -> {:waiting, row.status}
+      end
+    end
+
+    assert {:ok, %{reason: reason}} = await(refused, scaled(10_000))
+    assert reason == CodingAgentFramework.Store.text({:unchecked, until + 120_000 + 500})
+  end
+
   # F-503b, fact 8 (`Stall.tla`'s Stop): a start answered `wait` has no prompt left to leave,
   # and its parent's stop is its way out. A waiting start holds its place under its parent's
   # cap (`holding/3`), so the stop frees that seat; the branch then starts again as a new row.
@@ -2386,6 +2439,28 @@ defmodule CodingAgentFramework.DelegatesTest do
            ] = Enum.sort_by(own_acts(acts), & &1.id)
 
     assert %{"from" => "work", "to" => "side", "session_id" => ^sid} = JSON.decode!(detail)
+  end
+
+  # F-932: a check that could not tell decides nothing. The start is unknown and writes no row,
+  # and the same start (parent, project, branch) sent again starts one delegate.
+  test "a start whose account could not be checked is unknown, and sent again starts one", ctx do
+    answer = start_supervised!({Agent, fn -> {:unknown, :store_busy} end}, id: make_ref())
+    accounts = ctx.dopts[:accounts]
+
+    usable = fn name ->
+      with :ok <- Agent.get(answer, & &1), do: Accounts.ready(accounts, name)
+    end
+
+    restart(ctx, usable: usable)
+
+    assert start(ctx, "app", "unit/one") ==
+             {:unknown, {:none_usable, %{"work" => {:unknown, :store_busy}}}}
+
+    assert Table.rows(ctx.dtable, "test") == []
+
+    Agent.update(answer, fn _ -> :ok end)
+    assert {:ok, %{name: name, account: "work"}} = start(ctx, "app", "unit/one")
+    assert [%{name: ^name}] = Table.rows(ctx.dtable, "test")
   end
 
   # F-209: with every account refused, the resume is refused with its own account's reason, the

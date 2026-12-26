@@ -440,6 +440,133 @@ defmodule CodingAgentFramework.MainsTest do
     assert decision =~ "allow"
   end
 
+  # F-932 (`Limit.tla`'s PickUnsure and StartBound): at its deadline a waiting start whose account
+  # checks cannot tell asks again at each later pass. Usage not yet read, after a restart, takes
+  # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` the row is
+  # refused, its accounts unchecked, and nothing starts.
+  test "a main's waiting start whose checks cannot tell asks again until its bound", ctx do
+    more = [clock: fn -> Agent.get(ctx.clock, & &1) end, check_wait: 60_000]
+    ctx = %{ctx | mains_opts: ctx.mains_opts ++ more}
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    until = limit(ctx, 3_600)
+
+    assert {:ok, %{id: id, waiting: ^until}} =
+             Mains.start_main(mains, "app", "app-epic", "Plan it.", from: "app-main")
+
+    bound = until + 120_000 + 60_000
+    Process.exit(mains, :kill)
+    busy = fn _ -> {:unknown, :store_busy} end
+    mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usable, busy)})
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    passed(mains)
+    assert %{status: "waiting"} = Starts.get(ctx.starts, id)
+
+    Process.exit(mains, :kill)
+    db = Path.join(ctx.dir, "unread.db")
+    usage = {Usage, accounts: ctx.mains_opts[:accounts], host: "test", db: db}
+    unread = start_supervised!(usage, id: make_ref())
+    mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usage, unread)})
+    Agent.update(ctx.clock, fn _ -> bound - 1 end)
+    passed(mains)
+    assert %{status: "waiting"} = Starts.get(ctx.starts, id)
+
+    Agent.update(ctx.clock, fn _ -> bound end)
+    passed(mains)
+    assert %{status: "refused", reason: reason} = Starts.get(ctx.starts, id)
+    assert reason == CodingAgentFramework.Store.text({:unchecked, bound})
+    assert Agents.get(ctx.agents, "app-epic") == nil
+  end
+
+  # F-932: with no cue from outside, the row's own wakes do it: at its deadline it is picked
+  # again and cannot tell, and at its bound it is given up. The clock moves with real time from
+  # the test's offset, as the wakes' timers do.
+  test "a main's waiting start whose checks cannot tell is given up at its bound with no cue",
+       ctx do
+    t0 = System.monotonic_time(:millisecond)
+    moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
+    ctx = %{ctx | mains_opts: ctx.mains_opts ++ [clock: moving, check_wait: 500]}
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id}} = Mains.start_main(mains, "app", "app-epic", "Plan it.")
+
+    Process.exit(mains, :kill)
+    to_deadline = until + 120_000 - moving.()
+    Agent.update(ctx.clock, &(&1 + to_deadline))
+    busy = fn _ -> {:unknown, :store_busy} end
+    _mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usable, busy)})
+
+    refused = fn ->
+      case Starts.get(ctx.starts, id) do
+        %{status: "refused"} = row -> {:ok, row}
+        row -> {:waiting, row.status}
+      end
+    end
+
+    assert {:ok, %{reason: reason}} = await(refused, scaled(10_000))
+    assert reason == CodingAgentFramework.Store.text({:unchecked, until + 120_000 + 500})
+  end
+
+  # F-932: a row's second bound has its own wake. The row cannot tell at its deadline, and its
+  # bound's wake is armed. At that wake a newer limit gives it a new deadline. At that one it
+  # cannot tell again, and with no cue it is still given up at its new bound.
+  test "a main's waiting start that cannot tell at a second deadline is given up at its bound",
+       ctx do
+    t0 = System.monotonic_time(:millisecond)
+    moving = fn -> Agent.get(ctx.clock, & &1) + System.monotonic_time(:millisecond) - t0 end
+    more = [clock: moving, check_wait: 1_000, limit_margin: 1_000]
+    ctx = %{ctx | mains_opts: ctx.mains_opts ++ more}
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id}} = Mains.start_main(mains, "app", "app-epic", "Plan it.")
+
+    Process.exit(mains, :kill)
+    deadline = until + 1_000
+    to_deadline = deadline - moving.()
+    Agent.update(ctx.clock, &(&1 + to_deadline))
+    # The newer limit, read at the first bound's wake: its reset comes after that wake.
+    # A loaded host takes that wake late.
+    resets = div(deadline + 1_000 + scaled(2_000), 1000) + 1
+    limit = %{"status" => "rejected", "resetsAt" => resets, "rateLimitType" => "five_hour"}
+    fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
+    {:ok, _} = Usage.take(ctx.mains_opts[:usage], "work", fact)
+    second = resets * 1000 + 1_000
+
+    # The first check cannot tell; later ones can, up to the second deadline.
+    {:ok, asked} = Agent.start_link(fn -> 0 end)
+
+    usable = fn _ ->
+      case Agent.get_and_update(asked, &{&1, &1 + 1}) do
+        0 -> {:unknown, :store_busy}
+        _ -> if moving.() >= second, do: {:unknown, :store_busy}, else: :ok
+      end
+    end
+
+    _mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usable, usable)})
+
+    row = fn ->
+      case Starts.get(ctx.starts, id) do
+        %{status: "waiting", deadline: ^second} = row -> {:ok, row}
+        %{status: "refused"} = row -> {:ok, row}
+        row -> {:other, row.status, row.deadline}
+      end
+    end
+
+    assert {:ok, %{status: "waiting"}} = await(row, scaled(10_000))
+
+    refused = fn ->
+      case row.() do
+        {:ok, %{status: "refused"}} = ok -> ok
+        other -> {:waiting, other}
+      end
+    end
+
+    assert {:ok, %{reason: reason}} = await(refused, scaled(10_000))
+    assert reason == CodingAgentFramework.Store.text({:unchecked, second + 1_000})
+  end
+
   # Limit.tla's StartRefusedAtLimit, AnswerWait, a restart that keeps the row, and StartAtReset
   # (F-196): a main's start at a limit is its own row, waiting, and its sender is told once.
   test "a main's start refused at a usage limit waits as its row, and starts at its reset", ctx do
@@ -1592,6 +1719,12 @@ defmodule CodingAgentFramework.MainsTest do
     else
       other -> {:not_yet, other}
     end
+  end
+
+  # A pass of Mains' waiting rows, as a cue runs one; the call after the cast answers once it ran.
+  defp passed(mains) do
+    Mains.cue(mains, %{topic: "sessions:test", ids: []})
+    :sys.get_state(mains)
   end
 
   # The account's record of a usage limit `s` seconds from the test's clock, read by `Usage`:

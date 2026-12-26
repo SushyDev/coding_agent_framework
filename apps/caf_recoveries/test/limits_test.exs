@@ -748,6 +748,30 @@ defmodule CodingAgentFramework.LimitsTest do
     assert {:ok, nil} = Limits.next_check(healer)
   end
 
+  # F-932: a move whose target account could not be checked moved nothing. The Mover settles
+  # its act failed with that unknown, and the prompt says so, not an outcome to guess at.
+  test "a move whose account could not be checked asks a person to try again", ctx do
+    far = 1_000_000 + 3 * 3600
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1", until: far)
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "move", "sam")
+    assert settle(healer, ctx, "app-epic") == "move"
+    assert_received {:move, "sam", "app-epic", "spare", act}
+
+    unchecked = {:refused, {:unknown, {:usable, :store_busy}}}
+    assert {:ok, :failed} = Acts.answered(ctx.acts, act, unchecked)
+    assert {:ok, _} = Limits.check(healer)
+    assert step(ctx, "app-epic") == "prompt"
+
+    assert limit(ctx, "app-epic")["why"] ==
+             "app-epic was not moved: its account could not be checked. Try again."
+  end
+
   # NeverMovesMain and AccountMoveOnce (F-416c, Limit.tla's Away and AnswerAccount): two mains
   # far from their reset, another account with room, are asked in their account's one prompt
   # (`pool`), and nothing moves until it is answered. The answer moves the one ticked, once; the

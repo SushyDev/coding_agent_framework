@@ -154,6 +154,15 @@
 (* of them. The parent's notice is Delegate.tla's (F-170), as a queued     *)
 (* start's.                                                                *)
 (*                                                                         *)
+(* A pick whose account checks could not tell (F-932: the logins store     *)
+(* busy, say) decides nothing. A new start answers its caller unknown and  *)
+(* writes no row; its caller may send it again. A row picked again at its  *)
+(* reset stays `again` and is asked again at the owner's next pass; it     *)
+(* wakes once more at its bound, so no cue is needed. The bound is the     *)
+(* reset plus the margin plus `check_wait:`, read from the row, so a       *)
+(* restart keeps it. Past the bound the row is given up, `unchecked`:      *)
+(* its accounts could not be checked.                                      *)
+(*                                                                         *)
 (* Left abstract: time but the reset's order (a reset is one step, and the *)
 (* framework's clock reads it as the record's `resetsAt` passed); the      *)
 (* windows' kinds (five-hour, weekly: one window here, which may close    *)
@@ -248,7 +257,9 @@ Breaks == {
     "KeepForeign",     \* a limit stays the row's whatever conversation or account it runs as now
     "CopiedMarks",     \* a moved agent's copied record marks the account it was copied to
     "ModelHoldsAll",   \* a model's window holds every agent and start on the account
-    "StalePrompt"      \* a word refused as no turn is at the limit opens a prompt (F-566)
+    "StalePrompt",     \* a word refused as no turn is at the limit opens a prompt (F-566)
+    "AskUnbounded",    \* a start picked again asks while its checks cannot tell, with no bound
+    "GiveUpFirst"      \* a start picked again is given up at its first check that cannot tell
 }
 
 ASSUME Break \in Breaks
@@ -292,7 +303,8 @@ Steps == {"none", "look", "own", "credits", "press", "unknown", "idle", "send", 
 \*   there     it started on another account, which had room
 \*   left      a person answered its prompt "leave": the row is refused
 \*   cut       a restart cut it before its row was written; its caller is answered unknown
-StartRows == {"none", "new", "waiting", "again", "granted", "there", "left", "cut"}
+\*   unchecked picked again, its accounts could not be checked until its bound: given up
+StartRows == {"none", "new", "waiting", "again", "granted", "there", "left", "cut", "unchecked"}
 
 VARIABLES
     \* the account's window, the environment
@@ -346,6 +358,8 @@ VARIABLES
     sr,         \* Delegates or Mains: the start's row (StartRows)
     sAt,        \* ... the limit whose reset its row waits for (0: none)
     sp,         \* Prompts: the start's limit prompt is open
+    sb,         \* ... the row's bound for asking again passed (the reset + margin + resume_wait)
+    st,         \* ... the ticks it was asked again at, mod 2 (a ghost)
     \* the framework, in memory
     pend,       \* a -> the limit of a word stored whose agent row does not yet say so (0: none)
     restarts,
@@ -363,7 +377,7 @@ rowVars == <<seen, lim, step, label, byPerson, cp, pp, goes, noted>>
 moveVars == <<far, room, where, mv, mvBy, held>>
 ghosts == <<stored, ownGone, pressedOn, streak, grants, moves, wrong>>
 poolVars == <<listed, asked, amoves, due_dl, dlMove>>
-startVars == <<sr, sAt, sp>>
+startVars == <<sr, sAt, sp, sb, st>>
 sessVars == <<conv, limConv, limWhere>>
 vars == <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
           moveVars, reported, startVars, blind, acct,
@@ -1185,7 +1199,7 @@ StartAsked ==
     /\ Starts /\ sr = "none"
     /\ sr' = "new"
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars, reported, sAt, sp, blind, acct, poolVars, sessVars>>
+                   ghosts, moveVars, reported, sAt, sp, sb, st, blind, acct, poolVars, sessVars>>
 
 \* Its owner picks its account on Usage's record (Usage.pick): another usable account with
 \* room takes it; this one only while its record says it is not limited. Refused at a limit
@@ -1194,15 +1208,35 @@ StartAsked ==
 Pick ==
     /\ sr \in {"new", "again"}
     /\ CASE Others /\ room ->
-              sr' = "there" /\ UNCHANGED <<sAt, sp, grants>>
+              sr' = "there" /\ UNCHANGED <<sAt, sp, sb, grants>>
          [] LimitsStart ->
-              /\ sr' = "waiting" /\ sAt' = rec /\ sp' = TRUE
+              /\ sr' = "waiting" /\ sAt' = rec /\ sp' = TRUE /\ sb' = FALSE
               /\ UNCHANGED grants
          [] OTHER ->
-              sr' = "granted" /\ grants' = grants + 1 /\ UNCHANGED <<sAt, sp>>
-    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+              sr' = "granted" /\ grants' = grants + 1 /\ UNCHANGED <<sAt, sp, sb>>
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, st,
                    stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, blind,
                    acct, poolVars, sessVars>>
+
+\* The pick's account checks could not tell (F-932). A new start's caller is answered unknown,
+\* and no row is written. A row picked again is asked again at the next tick, until its bound;
+\* past it the row is given up. Under AskUnbounded it is never given up; under GiveUpFirst it is
+\* given up at once.
+PickUnsure ==
+    /\ sr \in {"new", "again"}
+    /\ CASE sr = "new" -> sr' = "none" /\ UNCHANGED st
+         [] (sb /\ Break # "AskUnbounded") \/ Break = "GiveUpFirst" ->
+              sr' = "unchecked" /\ UNCHANGED st
+         [] OTHER -> st' = ~st /\ UNCHANGED sr
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+                   ghosts, moveVars, reported, sAt, sp, sb, blind, acct, poolVars, sessVars>>
+
+\* Time passes the bound of a row picked again: its reset plus the margin plus `resume_wait`.
+StartBound ==
+    /\ sr = "again" /\ ~sb
+    /\ sb' = TRUE
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+                   ghosts, moveVars, reported, sr, sAt, sp, st, blind, acct, poolVars, sessVars>>
 
 \* A person answers the start's limit prompt "wait": the row waits for its reset as it would.
 AnswerWait ==
@@ -1210,7 +1244,7 @@ AnswerWait ==
     /\ sr = "waiting" /\ sp
     /\ sp' = FALSE
     /\ UNCHANGED <<n, win, wm, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-                   moveVars, reported, sr, sAt, blind, acct, poolVars, sessVars>>
+                   moveVars, reported, sr, sAt, sb, st, blind, acct, poolVars, sessVars>>
 
 \* ... or "leave": the row is refused, `left`, and nothing starts.
 AnswerLeave ==
@@ -1218,14 +1252,14 @@ AnswerLeave ==
     /\ sr = "waiting" /\ sp
     /\ sr' = "left" /\ sp' = FALSE
     /\ UNCHANGED <<n, win, wm, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-                   moveVars, reported, sAt, blind, acct, poolVars, sessVars>>
+                   moveVars, reported, sAt, sb, st, blind, acct, poolVars, sessVars>>
 
 \* Its deadline, the reset plus the margin, takes the default, the wait, as the framework's.
 WaitDefault ==
     /\ sr = "waiting" /\ sp /\ Passed(sAt)
     /\ sp' = FALSE
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars, reported, sr, sAt, blind, acct, poolVars, sessVars>>
+                   ghosts, moveVars, reported, sr, sAt, sb, st, blind, acct, poolVars, sessVars>>
 
 \* At the reset plus the margin, its prompt answered or its default taken, the owner picks again
 \* under the row's own request id (Pick). Under NoRepick it starts on the pick it was refused by.
@@ -1236,7 +1270,7 @@ StartAtReset ==
        ELSE sr' = "again" /\ UNCHANGED grants
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, sAt, sp,
-                   blind, acct, poolVars, sessVars>>
+                   sb, st, blind, acct, poolVars, sessVars>>
 
 \* The Scheduler answers the other request at once: granted only where the gate admits.
 Answer ==
@@ -1260,7 +1294,7 @@ Restart ==
     \* at its reset waits to be picked again. A start whose row was not yet written is cut.
     /\ sr' = CASE sr = "new" -> "cut" [] sr = "again" -> "waiting" [] OTHER -> sr
     /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
-                   due, wkey, req, ghosts, moveVars, reported, sAt, sp, blind, acct, poolVars, sessVars>>
+                   due, wkey, req, ghosts, moveVars, reported, sAt, sp, sb, st, blind, acct, poolVars, sessVars>>
 
 -----------------------------------------------------------------------------
 
@@ -1305,7 +1339,7 @@ Init ==
     /\ req = "none"
     /\ pend = [a \in Agents |-> 0]
     /\ restarts = 0
-    /\ sr = "none" /\ sAt = 0 /\ sp = FALSE
+    /\ sr = "none" /\ sAt = 0 /\ sp = FALSE /\ sb = FALSE /\ st = FALSE
     /\ stored = [a \in Agents |-> [k \in Limits |-> 0]]
     /\ ownGone = [a \in Agents |-> {}]
     /\ pressedOn = [a \in Agents |-> 0]
@@ -1330,7 +1364,7 @@ Person(a) ==
     \/ \E l \in {"stop", "wait", "spend"} : Choose(a, l)
     \/ \E l \in Labels : AnswerCredits(a, l)
 
-Start == StartAsked \/ Pick \/ AnswerWait \/ AnswerLeave \/ WaitDefault \/ StartAtReset
+Start == StartAsked \/ Pick \/ PickUnsure \/ StartBound \/ AnswerWait \/ AnswerLeave \/ WaitDefault \/ StartAtReset
 
 Next ==
     \/ Kept(Close \/ Reset \/ Ask \/ Answer \/ Rooms \/ Nears \/ Elsewhere)
@@ -1347,7 +1381,8 @@ Next ==
 
 Fairness ==
     /\ WF_vars(Kept(Reset)) /\ WF_vars(Kept(Answer)) /\ WF_vars(Kept(Nears))
-    /\ WF_vars(Pick) /\ WF_vars(WaitDefault) /\ WF_vars(StartAtReset)
+    /\ WF_vars(Pick \/ PickUnsure) /\ WF_vars(StartBound) /\ WF_vars(WaitDefault)
+    /\ WF_vars(StartAtReset)
     /\ \A a \in Agents :
           /\ WF_vars(Kept(Hit(a))) /\ WF_vars(Kept(AutoGo(a)))
           /\ WF_vars(KeptRow(Read(a))) /\ WF_vars(Kept(Look(a))) /\ WF_vars(Kept(CreditsDefault(a)))
@@ -1399,7 +1434,7 @@ TypeOK ==
     /\ listed \subseteq Pooled /\ asked \in [Agents -> BOOLEAN]
     /\ due_dl \in [Agents -> BOOLEAN] /\ dlMove \in [Agents -> BOOLEAN]
     /\ reported \in [Agents -> BOOLEAN]
-    /\ sr \in StartRows /\ sAt \in Limits /\ sp \in BOOLEAN
+    /\ sr \in StartRows /\ sAt \in Limits /\ sp \in BOOLEAN /\ sb \in BOOLEAN /\ st \in BOOLEAN
 
 \* The start's limit prompt is its waiting row's: open only while the row waits, and a row
 \* waits only for a limit Usage read.
@@ -1514,7 +1549,10 @@ ForeignCleared == \A a \in Agents : (lim[a] > 0 /\ ~Own(a)) ~> (lim[a] = 0 \/ Ow
 RecordRead == \A a \in Agents : hits[a] > seen[a] ~> hits[a] = seen[a]
 
 \* Liveness: a start refused at a limit is, after its reset, granted here or on another account,
-\* or left by a person.
-StartWaitEnds == sr = "waiting" ~> sr \in {"granted", "there", "left"}
+\* or left by a person, or given up past its bound when its accounts could not be checked.
+StartWaitEnds == sr = "waiting" ~> sr \in {"granted", "there", "left", "unchecked"}
+
+\* A start picked again is given up for checks that could not tell only past its bound (F-932).
+GiveUpAtBound == sr = "unchecked" => sb
 
 =============================================================================
