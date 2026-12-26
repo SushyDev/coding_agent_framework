@@ -225,6 +225,26 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     assert on_host?(a)
   end
 
+  test "a refused removal leaves a killed job's mark, so the next sync builds from nothing", c do
+    a = made(c, "p", "+copy-1")
+    {:ok, {path, _lock}} = Copies.tree(a)
+    File.mkdir_p!(Path.join(path, "_build"))
+    File.write!(Path.join(path, "_build/half"), "x")
+    assert {:ok, :marked} = Copies.mark_cut(c.copies, a)
+    holder = hold_lock(c, a)
+
+    assert {:ok, %{evicted: [], kept: [%{name: "+copy-1", why: :locked}]}} =
+             evict(c, copy(c, "q", "n"), %{max: 1, floor: 0})
+
+    assert {:ok, [%{name: "+copy-1", free: true, worktree: nil}]} =
+             Copies.numbered(c.copies, "box", "p")
+
+    end_recorded(holder)
+    assert {:ok, :taken} = Copies.take(c.copies, a, "next")
+    assert {:ok, _} = sync(c, a, "next")
+    refute File.exists?(Path.join(path, "_build/half"))
+  end
+
   test "TakeGuard: while a removal runs, no copy of its project is taken; once it ends, one is",
        c do
     a = made(c, "p", "a")

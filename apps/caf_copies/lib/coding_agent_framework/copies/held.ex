@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Copies.Held do
   """
 
   alias CodingAgentFramework.{Copies, Holder, Hosts, Shell}
-  alias CodingAgentFramework.Copies.Setup
+  alias CodingAgentFramework.Copies.{Keep, Setup}
 
   require Logger
 
@@ -239,6 +239,9 @@ defmodule CodingAgentFramework.Copies.Held do
   limits); a pass that removed nothing never refuses the run. A cut removal of a copy of the
   run's project refuses it `{:turn_held, "copies:remove", until}`, handed to `refused` first,
   and the turn goes back.
+
+  A numbered copy (F-923) first loses each sibling tree that `:beside` does not name
+  (`Copies.only_trees/5`), and a changed link cleans it (`Copies.sync/5`'s `:clean_on_link`).
   """
   @spec ready(ctx, String.t(), keyword, (term -> term)) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -249,12 +252,32 @@ defmodule CodingAgentFramework.Copies.Held do
          {:ok, bound} <- bound(ctx, opts),
          {:ok, evicted} <- evict(ctx, Keyword.get(opts, :sync_timeout, 60_000), refused),
          tree_opts = copy_opts(Keyword.put(opts, :sync_timeout, bound)),
+         tree_opts = [clean_on_link: Keep.numbered?(ctx.copy.name)] ++ tree_opts,
+         :ok <- only_trees(ctx, beside, tree_opts, refused),
          :ok <- siblings(ctx, beside, tree_opts, refused),
          sync_opts = tree_opts ++ [fetch: Keyword.get(opts, :fetch, [])],
          {:ok, synced} <- refuse(refused, sync(ctx, ctx.copy, worktree, sync_opts)),
          :ok <- setups(ctx, Enum.map(beside, & &1.name), opts, refused),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
          do: {:ok, Map.put(synced, :evict, evicted)}
+  end
+
+  # The trees this run does not name. A refusal of the removal itself has settled the turn, and
+  # any other came before it began.
+  defp only_trees(ctx, beside, opts, refused) do
+    names = [ctx.copy.tree | Enum.map(beside, & &1.name)]
+
+    case Copies.only_trees(ctx.copies, ctx.copy, ctx.run, names, opts) do
+      {:ok, _gone} ->
+        :ok
+
+      {:refused, {:sync, _}} = cut ->
+        refuse(refused, cut)
+
+      other ->
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        refuse(refused, other)
+    end
   end
 
   @doc """

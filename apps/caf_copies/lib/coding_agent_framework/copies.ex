@@ -255,6 +255,8 @@ defmodule CodingAgentFramework.Copies do
   # comes on stdin, goes whole under a temporary name, and is renamed into place.
   @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
                 "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
+  # $1 and $2 are the host side's git and tree; then rm and the folders to remove.
+  @trees "shift 2; r=$1; shift; exec \"$r\" -rf -- \"$@\""
   @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env, :rm, :sleep]
   # A removal's host step (F-667, Evict.tla). $1..$3: sh, flock, the step under the lock; then
   # mv, rm, the copy, its lock, the name it goes to. With nothing there it is done. The lock is
@@ -586,6 +588,53 @@ defmodule CodingAgentFramework.Copies do
     do: if(Keep.numbered?(name), do: :ok, else: {:refused, {:clean, {:not_numbered, name}}})
 
   defp may_clean(_copy, false), do: :ok
+
+  @doc """
+  Removes from the numbered `copy`, whose turn `run` took, each sibling tree that is not in
+  `names`, whole and before the run's first sync (F-923): a build that looks for `../<sibling>`
+  would else find another worktree's. Options: `sync/5`'s `:timeout`, `:lock_wait` and `:reaper`.
+  Answers `{:ok, removed}`, the turn as it was, or `{:refused, {:sync, reason}}`, the turn
+  settled as after a cut sync. A tree whose removal was cut is marked, so a later run that names
+  it builds it from nothing, and one that does not removes it again. A copy with no number is
+  left alone.
+
+      {:ok, ["lib_beta"]} = Copies.only_trees(copies, copy, "job-7", ["app_alpha"],
+        timeout: 60_000, lock_wait: 30_000)
+  """
+  @spec only_trees(GenServer.server(), copy, run, [String.t()], keyword) ::
+          {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
+  def only_trees(copies, copy, run, names, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+    wait = Keyword.fetch!(opts, :lock_wait)
+    until = System.os_time(:millisecond) + timeout + wait
+
+    with true <- Keep.numbered?(copy.name) or {:ok, []},
+         {:ok, {path, lock}} <- tree(copy),
+         {:ok, %{rm: rm}} <- Programs.take(copy.programs, host_needs(copy.programs.host)),
+         {:ok, [_ | _] = gone} <- call(copies, {:begin_trees, key(copy), run, until, names}) do
+      group = Path.dirname(path)
+      paths = Enum.flat_map(gone, &[Path.join(group, &1), Path.join([group, ".caf-setup", &1])])
+      at = %{path: path, lock: lock, wait: wait, git: []}
+      [env | words] = git_side_words(copy.programs, at, @trees, [rm | paths])
+      run_opts = [timeout: timeout] ++ Keyword.take(opts, [:reaper])
+
+      {how, answer} =
+        case copy.programs.host |> Shell.run(env, words, run_opts) |> step(:trees, wait) do
+          {:ok, _} -> {:synced, {:ok, gone}}
+          {how, reason} -> {how, {:refused, {:sync, reason}}}
+        end
+
+      with :ok <- call(copies, {:finish, key(copy), run, how, nil, {:gone, gone}}), do: answer
+    end
+  end
+
+  @doc """
+  The numbered copies of `project` on `host`, each with its `name`, the `worktree` and the
+  `commit` its own tree holds, nil when not known, and whether its turn is `free` (F-923).
+  `Copies.Pick.order/4` orders them.
+  """
+  @spec numbered(GenServer.server(), String.t(), String.t()) :: {:ok, [map]} | {:unknown, term}
+  def numbered(copies, host, project), do: call(copies, {:numbered, host, project})
 
   @doc """
   Says that a job which did not end by itself (stopped, timed out or lost) ran in the numbered
@@ -1244,7 +1293,8 @@ defmodule CodingAgentFramework.Copies do
 
         {kind, why} ->
           how = if kind == :refused, do: :free, else: :cut
-          call(copies, {:finish, key(copy), @removal, how, nil, :keep})
+          # Not `:keep`, a setup step's: a refused removal takes no mark off (F-923).
+          call(copies, {:finish, key(copy), @removal, how, nil, :removal})
           {kind, why, until}
       end
     end
@@ -1707,10 +1757,45 @@ defmodule CodingAgentFramework.Copies do
   defp handle_request({:begin, key, run, until, _tree, :keep}, {pid, _}, s) do
     s
     |> with_turn(key, run, ["synced"], fn row ->
-      put(s, key, %{row | state: "syncing", until: until})
+      # A step cut in the middle may leave a build half done, and its caller may be gone by then
+      # (F-923, CopyPick.tla's `SyncCut`), so the mark is there before it starts.
+      put(s, key, %{row | state: "syncing", until: until, trees: cut_trees(row, true)})
       {:ok, []}
     end)
     |> watch_on_ok(key, run, pid)
+  end
+
+  # The trees go from the row once they are gone from the host. Till then each reads cut.
+  defp handle_request({:begin_trees, key, run, until, names}, {pid, _}, s) do
+    s
+    |> with_turn(key, run, ["taken"], fn row ->
+      trees = Table.trees(row)
+
+      case Map.keys(trees) -- names do
+        [] ->
+          {:ok, []}
+
+        gone ->
+          trees = JSON.encode!(Map.merge(trees, Map.new(gone, &{&1, %{cut: true}})))
+          put(s, key, %{row | state: "syncing", until: until, trees: trees})
+          {:ok, gone}
+      end
+    end)
+    |> watch_on_ok(key, run, pid)
+  end
+
+  defp handle_request({:numbered, host, project}, _from, s) do
+    own = if path = s.checkouts[project], do: Path.basename(path)
+
+    rows =
+      for %{project: ^project} = row <- Table.of_host(s.db, host), Keep.numbered?(row.name) do
+        entry = Map.get(Table.trees(row), own, %{})
+        # What a cut left is built from nothing, so it is near no worktree.
+        whole = if entry["cut"], do: %{}, else: entry
+        %{name: row.name, worktree: whole["worktree"], commit: whole["commit"], free: free?(row)}
+      end
+
+    {:reply, {:ok, rows}, s}
   end
 
   defp handle_request({:begin, key, run, until, tree, {current, worktree}}, {pid, _}, s) do
@@ -1730,8 +1815,24 @@ defmodule CodingAgentFramework.Copies do
     s
     |> with_turn(key, run, ["syncing"], fn row ->
       case how do
+        # Every tree is synced before the first step (`Held.ready/4`), so the only marks here are
+        # the steps' own, and all of them go. A step before a tree's sync would take off the mark
+        # of a killed job.
         :synced when current == :keep ->
-          put(s, key, %{row | state: "synced", used: now()})
+          put(s, key, %{row | state: "synced", used: now(), trees: cut_trees(row, false)})
+
+        # Nothing is synced yet: the turn is as the run took it.
+        :synced when elem(current, 0) == :gone ->
+          {:gone, gone} = current
+          trees = row |> Table.trees() |> Map.drop(gone) |> JSON.encode!()
+
+          sent =
+            Enum.reduce(gone, row.sent, fn tree, sent ->
+              {_gone, others} = sent(sent, tree)
+              Enum.join(others, <<0>>)
+            end)
+
+          put(s, key, %{row | state: "taken", until: nil, sent: sent, trees: trees})
 
         :synced ->
           {current, worktree, head} = current
@@ -1743,6 +1844,11 @@ defmodule CodingAgentFramework.Copies do
 
         :cut ->
           put(s, key, %{row | state: "cut"})
+
+        # A step that ended by itself left no build cut, whatever its status.
+        :free when current == :keep ->
+          trees = cut_trees(row, false)
+          put(s, key, %{row | state: "free", holder: nil, until: nil, trees: trees})
 
         :free ->
           put(s, key, %{row | state: "free", holder: nil, until: nil})
@@ -1758,12 +1864,11 @@ defmodule CodingAgentFramework.Copies do
 
   defp handle_request({:mark_cut, key}, _from, s) do
     row = Table.get(s.db, key)
-    trees = Map.new(Table.trees(row), fn {tree, entry} -> {tree, Map.put(entry, "cut", true)} end)
 
-    if trees == %{} do
+    if Table.trees(row) == %{} do
       {:reply, {:refused, :never_synced}, s}
     else
-      put(s, key, %{row | trees: JSON.encode!(trees)})
+      put(s, key, %{row | trees: cut_trees(row, true)})
       {:reply, {:ok, :marked}, s}
     end
   end
@@ -1948,6 +2053,15 @@ defmodule CodingAgentFramework.Copies do
         cleans = if entry["worktree"] != worktree, do: Keep.cleans(kept, drop)
         {cleans, JSON.encode!(Map.put(trees, tree, %{}))}
     end
+  end
+
+  # The row's trees, each marked as one whose build may be half done, or none of them. A copy
+  # with no number has none.
+  defp cut_trees(%{trees: nil}, _cut), do: nil
+
+  defp cut_trees(row, cut) do
+    mark = if cut, do: &Map.put(&1, "cut", true), else: &Map.delete(&1, "cut")
+    row |> Table.trees() |> Map.new(fn {tree, e} -> {tree, mark.(e)} end) |> JSON.encode!()
   end
 
   # `sent` names each path relative to the group, `<tree>/<path>`, so each tree's sync reads and

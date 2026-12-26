@@ -693,6 +693,12 @@ defmodule CodingAgentFramework.ServicesTest do
     :gen_tcp.close(other)
   end
 
+  test "a service never starts in a numbered copy (F-923)", c do
+    opts = [host: "box", project: "p", copy: "+copy-1", worktree: "/nowhere"]
+    answer = Services.start(c.services, "web-a", "db", ["/bin/true"], opts)
+    assert answer == {:refused, {:numbered_copy, "+copy-1"}}
+  end
+
   test "a name is a file name on the host: 1 to 64 letters, digits, - or _, checked before anything starts",
        c do
     for name <- ["", "../db", "a b", "db.x", String.duplicate("a", 65), 5] do
