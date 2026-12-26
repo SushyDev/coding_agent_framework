@@ -22,7 +22,8 @@
 (*    and the count. A node that was asked to stop marks it clean. The      *)
 (*    start before counts as failed when its mark is there for the same     *)
 (*    release and the same boot, and is not clean, and the release is not   *)
-(*    good. A count is of one release, and a switch starts it at zero.      *)
+(*    good. A count is of one release, and a switch starts it at zero. A    *)
+(*    release that is good has none: it may have failed before its hello.   *)
 (* 6. At MaxTries the keeper writes which release failed, and names         *)
 (*    `previous`. With no previous it goes on trying, and that name shows   *)
 (*    it. A release is good after its first hello.                         *)
@@ -60,6 +61,7 @@ CONSTANTS
     Second,    \* what the second caller asks for
     NoStart,   \* the releases that never come up
     Ends,      \* the releases that come up and end before their hello
+    Flaky,     \* the releases whose start may fail until they are good, each time a fault
     MaxTries,  \* failed starts before the keeper goes back
     MaxFaults,
     Break
@@ -76,6 +78,7 @@ Breaks == {
     "NamedIsRun",     \* the same switch again looks at the link alone
     "NamedIsYes",     \* the caller hears yes once the link names its release
     "TriesStay",      \* the count goes on from one release to the next
+    "GoodCounts",     \* a release keeps its count when it is good
     "CountsBoot",     \* a start after a reboot counts as failed
     "CountsStop",     \* a start after a stop that was asked counts as failed
     "NoWayBack",      \* the keeper never goes back
@@ -89,7 +92,7 @@ To(i) == IF i = 1 THEN First ELSE Second
 
 ASSUME
     /\ Old \in Rels \cup {None} /\ First \in Rels /\ Second \in Rels
-    /\ NoStart \subseteq Rels \ {Old} /\ Ends \subseteq Rels \ {Old}
+    /\ NoStart \subseteq Rels \ {Old} /\ Ends \subseteq Rels \ {Old} /\ Flaky \subseteq Rels \ {Old}
     /\ MaxTries \in Nat /\ MaxTries > 1 /\ MaxFaults \in Nat /\ Break \in Breaks
 
 VARIABLES
@@ -210,7 +213,8 @@ StartFailed(c) ==
     /\ ~began.clean \/ Break = "CountsStop"
 
 Tries(c) ==
-    LET kept == IF began.rel = c \/ Break = "TriesStay" THEN began.n ELSE 0
+    LET kept == IF c \in good /\ Break # "GoodCounts" THEN 0
+                ELSE IF began.rel = c \/ Break = "TriesStay" THEN began.n ELSE 0
     IN IF StartFailed(c) THEN kept + 1 ELSE kept
 
 KeeperReads ==
@@ -240,6 +244,10 @@ Open ==
     /\ node = "starting"
     /\ IF run \in NoStart THEN Down ELSE node' = "up" /\ run' = run
     /\ UNCHANGED <<files, kseen, lock, st, world>>
+
+OpenFails ==
+    /\ node = "starting" /\ run \in Flaky \ good /\ Fault /\ Down
+    /\ UNCHANGED <<files, kseen, lock, st, heard, boot, crashed>>
 
 EndsEarly ==
     /\ node = "up" /\ run \in Ends /\ Down
@@ -282,7 +290,7 @@ Next ==
     \/ \E r \in Rels : Build(r) \/ Remove(r)
     \/ BuildCut \/ Publish
     \/ \E i \in Callers : Take(i) \/ SetPrev(i) \/ SetCur(i) \/ EndNode(i) \/ Killed(i) \/ Answer(i)
-    \/ KeeperReads \/ Keeper \/ Open \/ EndsEarly \/ Hello
+    \/ KeeperReads \/ Keeper \/ Open \/ OpenFails \/ EndsEarly \/ Hello
     \/ Crash \/ StopAsked \/ Reboot \/ LinkCut \/ LinkBack
 
 Spec ==
@@ -311,6 +319,9 @@ BackIsGood == prev # None => prev \in whole /\ prev \in good
 
 \* A release that is fine is never given up.
 OnlyBadIsGivenUp == failed \in NoStart \cup Ends \cup {None}
+
+\* A good release is never given up, also one that failed before it was good.
+GoodStays == [][failed' # failed /\ failed' # None => failed' \notin good]_vars
 
 \* The keeper gives up the release that is named at that moment, so it never undoes a switch.
 NoSwitchUndone == [][failed' # failed /\ failed' # None => failed' = cur]_vars
