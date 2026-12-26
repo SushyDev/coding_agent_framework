@@ -218,6 +218,8 @@ defmodule CodingAgentFramework.TestHost do
     :rm,
     :mv,
     :cp,
+    :find,
+    :stat,
     :env,
     :kill,
     :ps,

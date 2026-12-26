@@ -3860,8 +3860,9 @@ never resumed, and its worktree may have been removed on purpose; the dry run na
 to a folder already gone, so the operator ends that agent first. A file the chown left alone, as a
 name outside the trees links to it, refuses the verify by name until the operator gives it to the
 user by hand. A verify that cannot read `caf.db` or run git is unknown, never a pass. Only with
-`--remove-old` does it remove the old places: it verifies again, deletes only what its journal
-records (a copy's old place while it is as it was copied, and the old home's lock files), then
+`--remove-old` does it remove the old places: it trusts the passed verify its journal holds,
+deletes only what its journal records (a copy's old place while it is as it was copied, and the
+old home's lock files), then
 removes each old place with `rmdir`; anything else there refuses the remove by name and stays. It
 refuses a move whose paths nest, and touches nothing outside its trees: a walk never follows a link
 nor leaves its root's device, the chown leaves a file another name links to alone, and no mode it
@@ -9070,7 +9071,13 @@ with its repack of hard-linked git objects, the chown that leaves another
 hard-linked file alone, the verify of every owner, and the removal; runs that die
 anywhere; the run's hold of the homes' locks, and the operator who starts the tree again at any
 time the hold allows and stops it; a write at an old place after its tree moved, which the
-operator deals with when the remove refuses it. Invariants `NoLoss` (each tree is whole at one
+operator deals with when the remove refuses it. Before a tree's first copy across filesystems,
+on a filesystem type allowed by name (btrfs), the run lists the old place (each entry's path,
+inode, ctime to the nanosecond, size and type), syncs that filesystem, and only then clones;
+the remove deletes the old place when its list is equal, with no file read, and compares
+digests otherwise (F-910, `HomeMove.Listing`). The kernel moves a ctime at a write through a
+shared mapping only when the page was clean, and the sync cleans it; tmpfs has no writeback, so
+it keeps the digest. Invariants `NoLoss` (each tree is whole at one
 place or the other), `JournalTrue` (the journal never holds a step not done), `ActsDrained` (no
 step works while the tree runs), `CopyOnlyAcross` and `NoLostWrite` (the remove never deletes
 such a write), `VerifiedOwned` (a verify passed only with every file owned) and
@@ -9085,8 +9092,12 @@ start), `NoHold` (the lock checked and let go, not held), `RemoveBlind` (the old
 deleted whole), `NoRepack` (the repair repacks nothing), `VerifyBlind` (the verify reads that
 the chown ran, not each owner), `RenameBeforeSync` (a batch renamed before its sync),
 `StraysKept` (a run keeps an earlier run's temporaries), `CopyUnsynced` (a copy never synced),
-`CopyRenamedFirst` (a copy renamed before its sync) and `CheckGitLate` (the checkouts left to
-the repair).
+`CopyRenamedFirst` (a copy renamed before its sync), `CheckGitLate` (the checkouts left to
+the repair), `ListUnsynced` (the clone with no sync after the list), `CtimeAnyFs` (the list
+trusted on any filesystem) and `RemoveApart` (an entry on another device, which the copy
+skipped, deleted with the rest). The design never removes such an entry: the removal refuses
+the old place by its name first, and its delete (`find -xdev -delete`) never enters another
+device.
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

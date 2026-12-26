@@ -1572,6 +1572,21 @@ defmodule CodingAgentFramework.HomeMove.Files do
     )
   end
 
+  @doc """
+  Deletes the tree at `root` by GNU `find` at `find`, with `-xdev -delete`: it never enters an
+  entry on another device than `root` (a mount point, a btrfs subvolume), so it never deletes
+  what a copy did not copy, even one mounted after a look before. Such an entry, and the
+  directories above it, are left; `find` then fails, and answers `{:unknown, {:find, status,
+  output}}`, as any other failure does. Answers `:ok` once all of it is deleted.
+  """
+  @spec remove(String.t(), String.t()) :: :ok | {:unknown, {:find, pos_integer, String.t()}}
+  def remove(root, find) do
+    case System.cmd(find, [root, "-xdev", "-delete"], stderr_to_stdout: true) do
+      {_, 0} -> :ok
+      {output, status} -> {:unknown, {:find, status, output}}
+    end
+  end
+
   @doc "A short text for a tree's `digest/1`, to keep in the journal and compare later."
   @spec fingerprint(String.t(), keyword) :: String.t()
   def fingerprint(root, opts \\ []), do: print(digest(root, opts))

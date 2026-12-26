@@ -50,7 +50,7 @@ defmodule CodingAgentFramework.HomeMoveEncodedTest do
   end
 
   defp programs do
-    Map.new(~w(git id ps chown sync cp)a, &{&1, program!(&1)})
+    Map.new(~w(git id ps chown sync cp find stat)a, &{&1, program!(&1)})
   end
 
   # Each declared column, written by its owner into `home`, a path under the old home in it.

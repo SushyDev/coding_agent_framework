@@ -78,6 +78,33 @@
 (* while it is as it was copied; anything else at the old place refuses   *)
 (* the remove, by name, until the operator deals with it (Clear).          *)
 (*                                                                         *)
+(* The removal's proof (F-910): before a tree's first clone, the move      *)
+(* lists its old place (each entry's path, inode, ctime, size and type),   *)
+(* syncs the old filesystem, and only then clones. The removal walks       *)
+(* the old place again and refuses it if any entry is new, gone or         *)
+(* differs. The kernel moves a file's ctime when a write makes a clean     *)
+(* page writable, not on every write: a program that keeps a shared        *)
+(* writable mapping of a file (`stealth`) writes to a page already         *)
+(* dirty without moving it, and that write is `hidden`. A sync writes      *)
+(* the page back and protects it, so its next write moves ctime again:     *)
+(* the sync between the list and the clone (ListUnsynced: none) leaves     *)
+(* no hidden write after the copy. That was measured on btrfs only,        *)
+(* so the ctime proof is taken only on a filesystem in an allowed list     *)
+(* (btrfs), and any other keeps the digest of the old place against        *)
+(* the copy's print (CtimeAnyFs: the ctime proof on any filesystem;        *)
+(* tmpfs has no writeback). A changed entry never gets its listed ctime    *)
+(* back, so once the operator has dealt with what the removal refused,     *)
+(* the next run proves that tree by its digest. The removal trusts the     *)
+(* verify the journal holds and does not scan the trees again. The list    *)
+(* and its compare are CodingAgentFramework.HomeMove.Listing.              *)
+(*                                                                         *)
+(* Entries on another device (F-910): the copy skips an entry on another   *)
+(* device than its tree (a mount, a btrfs subvolume), and so do the digest *)
+(* and the list. Such an entry (`apart`) refuses the remove by name before *)
+(* anything is deleted, until the operator deals with it (Clear), and the  *)
+(* delete never enters another device (RemoveApart: it is deleted with the *)
+(* rest, though it was never copied).                                      *)
+(*                                                                         *)
 (* Encoded values (F-815): a stored value may hold a path inside an        *)
 (* encoding a text search cannot read (an Erlang term, its base64). Each   *)
 (* such column is declared, with how to decode it. A value that cannot be  *)
@@ -129,7 +156,10 @@ Breaks == {
     "StraysKept",       \* a run does not remove the temporaries a run before it left
     "CopyUnsynced",     \* a copy across filesystems is journaled without a sync of its bytes
     "CopyRenamedFirst", \* a copy is renamed into place before the sync of its bytes
-    "CheckGitLate"      \* the check leaves the checkouts to the repair, after the copy
+    "CheckGitLate",     \* the check leaves the checkouts to the repair, after the copy
+    "ListUnsynced",     \* the old place is listed and cloned with no sync between
+    "CtimeAnyFs",       \* the removal takes the ctime proof on a filesystem not in the allowed list
+    "RemoveApart"       \* the remove deletes an old place with an entry the copy never copied
 }
 
 ASSUME Break \in Breaks
@@ -180,14 +210,25 @@ VARIABLES
     phase,    \* the batch's phase: "idle", "write" or "rename"
     swept,    \* this run removed the temporaries a run before it left
     begun,    \* the journal's durable record that a run began the rewrite
-    synced    \* t -> t's copy's bytes are durable (a tree not under copy: TRUE)
+    synced,   \* t -> t's copy's bytes are durable (a tree not under copy: TRUE)
+    fstype,   \* t -> the type of t's old filesystem: "btrfs", or "other" (not in the allowed list)
+    listing,  \* t -> the list of t's old place: "none", "listed", or "synced" (the sync after it)
+    stealth,  \* t -> a program keeps a shared writable mapping of a file at t's old place, its
+              \* page dirty: a write through it does not move ctime
+    hidden,   \* t -> the write at t's old place went through such a mapping: its ctime did not move
+    proof,    \* t -> what the removal proves t's old place unchanged by: "ctime" or "digest"
+    apart,    \* t -> t's old place holds an entry on another device (a mount, a btrfs
+              \* subvolume), which the copy does not copy
+    lostApart \* the remove deleted such an entry: it was never copied
 
 enc == <<opaque, listed, shifted, trusted, bare>>
 
 files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
 
+proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart>>
+
 vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
-          wakes, writes, enc, files>>
+          wakes, writes, enc, files, proofs>>
 
 Moved(t) == loc[t] \in {"both", "new"}
 
@@ -277,6 +318,17 @@ Init ==
     /\ swept = FALSE
     /\ begun = FALSE
     /\ synced = [t \in Trees |-> TRUE]
+    \* The filesystem's type and a mapping matter only where the old place stays: across.
+    /\ fstype \in [Trees -> {"btrfs", "other"}]
+    /\ stealth \in [Trees -> BOOLEAN]
+    /\ \A t \in Trees : fs[t] = "same" => fstype[t] = "btrfs" /\ ~stealth[t]
+    /\ listing = [t \in Trees |-> "none"]
+    /\ hidden = [t \in Trees |-> FALSE]
+    /\ proof = [t \in Trees |-> IF fstype[t] = "btrfs" \/ Break = "CtimeAnyFs"
+                                THEN "ctime" ELSE "digest"]
+    /\ apart \in [Trees -> BOOLEAN]
+    /\ \A t \in Trees : fs[t] = "same" => ~apart[t]
+    /\ lostApart = FALSE
 
 \* The operator runs `mix caf.move --apply`.
 Start ==
@@ -285,6 +337,7 @@ Start ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* The check: the run takes both homes' locks, which a live tree holds, the tree is drained, and
 \* every stored value is readable. On a first run, git reads every checkout too. Refused
@@ -306,28 +359,46 @@ Check ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
                    writes>>
+    /\ UNCHANGED proofs
 
 \* A move's work: a rename within one filesystem, else a copy under a partial name, then (once
 \* compared with the old and synced on the target filesystem) renamed into place, which the
 \* step syncs in the parent folder. CopyUnsynced: no sync of the bytes; CopyRenamedFirst: the
 \* sync after the rename. A torn tree enables no move: the move refuses it.
+\*
+\* Before the first clone, the old place is listed, then its filesystem synced (ListUnsynced:
+\* no sync). The sync writes back every dirty page and protects it where writeback does that
+\* (btrfs, measured), so no mapping writes without moving ctime after it; tmpfs has no writeback.
+\* The list is durable before the clone begins, and a run that copies again keeps it: its
+\* sync still came before every clone.
 Move(t) ==
     /\ pc = MoveOf[t]
     /\ \/ /\ loc[t] = "old" /\ fs[t] = "same"
           /\ loc' = [loc EXCEPT ![t] = "new"]
-          /\ UNCHANGED synced
+          /\ UNCHANGED <<synced, listing, stealth>>
+       \/ /\ loc[t] = "old" /\ fs[t] = "cross" /\ listing[t] = "none"
+          /\ listing' = [listing EXCEPT ![t] = "listed"]
+          /\ UNCHANGED <<loc, synced, stealth>>
+       \/ /\ loc[t] = "old" /\ fs[t] = "cross" /\ listing[t] = "listed"
+          /\ Break # "ListUnsynced"
+          /\ listing' = [listing EXCEPT ![t] = "synced"]
+          /\ stealth' = IF fstype[t] = "btrfs" THEN [stealth EXCEPT ![t] = FALSE] ELSE stealth
+          /\ UNCHANGED <<loc, synced>>
        \/ /\ loc[t] = "old" /\ fs[t] = "cross"
+          /\ listing[t] = IF Break = "ListUnsynced" THEN "listed" ELSE "synced"
           /\ loc' = [loc EXCEPT ![t] = "partial"]
           /\ synced' = [synced EXCEPT ![t] = FALSE]
+          /\ UNCHANGED <<listing, stealth>>
        \/ /\ loc[t] = IF Break = "CopyRenamedFirst" THEN "both" ELSE "partial"
           /\ ~synced[t] /\ Break # "CopyUnsynced"
           /\ synced' = [synced EXCEPT ![t] = TRUE]
-          /\ UNCHANGED loc
+          /\ UNCHANGED <<loc, listing, stealth>>
        \/ /\ loc[t] = "partial"
           /\ synced[t] \/ Break \in {"CopyUnsynced", "CopyRenamedFirst"}
           /\ loc' = [loc EXCEPT ![t] = "both"]
-          /\ UNCHANGED synced
-    /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun>>
+          /\ UNCHANGED <<synced, listing, stealth>>
+    /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun, fstype, hidden, proof, apart,
+                   lostApart>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -350,6 +421,7 @@ Sweep ==
     /\ UNCHANGED synced
     /\ UNCHANGED <<batch, phase, opaque, shifted, trusted, bare, fs, loc, rw, fixed, linked, owned,
                    journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* A batch: some files still old, at most MaxBatch.
 Begin(b) ==
@@ -365,6 +437,7 @@ Begin(b) ==
     /\ UNCHANGED <<begun, synced>>
     /\ UNCHANGED <<at, tmp, firm, swept, enc, fs, loc, fixed, linked, owned, journal, pc, held,
                    live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* A temporary is made new: a file whose temporary is there is not written.
 Write(f) ==
@@ -376,6 +449,7 @@ Write(f) ==
     /\ UNCHANGED <<begun, synced>>
     /\ UNCHANGED <<at, firm, batch, phase, swept, enc, fs, loc, rw, fixed, linked, owned, journal,
                    pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* One sync once every temporary of the batch is written (RenameBeforeSync: no sync).
 SyncTemps ==
@@ -388,6 +462,7 @@ SyncTemps ==
     /\ UNCHANGED <<begun, synced>>
     /\ UNCHANGED <<at, firm, batch, swept, enc, fs, loc, rw, fixed, linked, owned, journal, pc,
                    held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* A temporary renamed over its file: the file's bytes moved, and the rename is not yet durable.
 Rename(f) ==
@@ -402,6 +477,7 @@ Rename(f) ==
     /\ UNCHANGED <<begun, synced>>
     /\ UNCHANGED <<batch, phase, swept, opaque, listed, trusted, bare, fs, loc, rw, fixed, linked,
                    owned, journal, pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* One sync once every file of the batch is renamed: the renames, and any bytes, are durable.
 SyncRenames ==
@@ -415,6 +491,7 @@ SyncRenames ==
     /\ UNCHANGED <<begun, synced>>
     /\ UNCHANGED <<tmp, swept, enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live,
                    extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* The rewrite ends once no file is old and no batch is under way, with one more sync: a run
 \* that died after a batch's renames left them for this one, which renames nothing of them. It
@@ -433,6 +510,7 @@ RewriteEnd ==
     /\ UNCHANGED <<at, tmp, batch, phase, swept, opaque, listed, shifted, bare, fs, loc, fixed,
                    linked, owned, journal, pc, held, live, extra, lostWrite, crashes, wakes,
                    writes>>
+    /\ UNCHANGED proofs
 
 Rewrite ==
     \/ Sweep \/ SyncTemps \/ SyncRenames \/ RewriteEnd
@@ -454,6 +532,7 @@ Repair ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, owned, journal, live, extra, lostWrite, crashes, wakes,
                    writes>>
+    /\ UNCHANGED proofs
 
 \* The chown leaves a file another name links to alone.
 Chown ==
@@ -463,27 +542,37 @@ Chown ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
-\* The remove, after the verify again in the same run. The old place of a tree copied across
-\* filesystems is deleted while it is as it was copied; a write made there since refuses the
-\* remove, and the run ends with the journal as it was (RemoveBlind: deleted with the rest). A
-\* rename left no old place, but a write may make one again. RemoveUnverified: at any step.
+\* The remove, once the journal holds a passed verify: it does not scan the trees again. The old
+\* place of a tree copied across filesystems is deleted while it is as it was copied; a write
+\* made there since refuses the remove, and the run ends with the journal as it was
+\* (RemoveBlind: deleted with the rest). The ctime proof sees a write whose ctime moved, the
+\* digest any write. A rename left no old place, but a write may make one again. An entry on
+\* another device, which the copy skipped, refuses the remove by name too (RemoveApart: it is
+\* deleted with the rest, never copied); the delete itself never enters another device.
+\* RemoveUnverified: at any step.
 Remove(t) ==
     /\ IF Break = "RemoveUnverified" THEN pc \notin {"idle", "check"}
-                                     ELSE pc = "remove" /\ Verified
+                                     ELSE pc = "remove"
     /\ loc[t] \in {"partial", "both"} \/ extra[t]
-    /\ IF extra[t] /\ Break # "RemoveBlind"
+    /\ IF \/ extra[t] /\ Break # "RemoveBlind" /\ (proof[t] = "digest" \/ ~hidden[t])
+          \/ apart[t] /\ Break # "RemoveApart"
        THEN /\ End
             /\ UNCHANGED files
-            /\ UNCHANGED <<enc, loc, extra, lostWrite>>
+            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart>>
        ELSE /\ loc' = [loc EXCEPT ![t] = CASE loc[t] = "both" -> "new"
                                            [] loc[t] = "partial" -> "lost"
                                            [] OTHER -> loc[t]]
             /\ extra' = [extra EXCEPT ![t] = FALSE]
+            /\ hidden' = [hidden EXCEPT ![t] = FALSE]
             /\ lostWrite' = (lostWrite \/ extra[t])
+            /\ apart' = [apart EXCEPT ![t] = FALSE]
+            /\ lostApart' = (lostApart \/ apart[t])
             /\ UNCHANGED files
             /\ UNCHANGED <<enc, pc, held>>
     /\ UNCHANGED files
+    /\ UNCHANGED <<fstype, listing, stealth, proof>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, live, crashes, wakes, writes>>
 
 \* A step whose work is done writes its end to the journal, and the run goes on to the next
@@ -503,6 +592,7 @@ Mark ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
                    writes>>
+    /\ UNCHANGED proofs
 
 \* The run dies anywhere: what it wrote stays, a partial copy and a rewrite half done included,
 \* in the page cache if not yet synced.
@@ -517,6 +607,7 @@ Crash ==
     /\ UNCHANGED <<begun, synced>>
     /\ UNCHANGED <<at, tmp, firm, enc, fs, loc, rw, fixed, linked, owned, journal, live, extra,
                    lostWrite, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* The host loses power, in a run or after one: what was not synced is lost. A temporary's bytes
 \* become garbage, a stray for the next run; a torn file's bytes are lost; and each rename not
@@ -547,6 +638,7 @@ PowerLoss ==
     /\ UNCHANGED begun
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, live, extra, lostWrite, wakes,
                    writes>>
+    /\ UNCHANGED proofs
 
 \* The operator starts the tree again, at any time: the app takes the lock a run holds, and is
 \* refused while it does. At any time, the operator stops it.
@@ -560,6 +652,7 @@ Wake ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, extra, lostWrite,
                    crashes, writes>>
+    /\ UNCHANGED proofs
 
 Drain ==
     /\ live
@@ -567,24 +660,34 @@ Drain ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, extra, lostWrite,
                    crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
-\* Something is written at a tree's old place after the tree moved.
+\* Something is written at a tree's old place after the tree moved. Through a mapping whose page
+\* is dirty, into a file the copy left at the old place, the write does not move ctime.
 WriteOld(t) ==
     /\ Moved(t)
     /\ ~Finished
     /\ writes < MaxWrite
     /\ extra' = [extra EXCEPT ![t] = TRUE]
+    /\ hidden' = [hidden EXCEPT ![t] = stealth[t] /\ loc[t] = "both"]
     /\ writes' = writes + 1
     /\ UNCHANGED files
+    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes>>
 
-\* The operator deals with what the remove refused: moves it away, by hand.
+\* The operator deals with what the remove refused, by hand: moves a write away, or unmounts an
+\* entry on another device or copies it to the new place. An entry that changed never gets its
+\* listed ctime back, so the next run proves this tree by its digest.
 Clear(t) ==
-    /\ extra[t]
+    /\ extra[t] \/ apart[t]
     /\ pc = "idle"
     /\ extra' = [extra EXCEPT ![t] = FALSE]
+    /\ hidden' = [hidden EXCEPT ![t] = FALSE]
+    /\ proof' = [proof EXCEPT ![t] = "digest"]
     /\ UNCHANGED files
+    /\ apart' = [apart EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<fstype, listing, stealth, lostApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes, writes>>
 
@@ -597,6 +700,7 @@ OwnByHand ==
     /\ UNCHANGED files
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, journal, pc, held, live, extra, lostWrite, crashes,
                    wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* The operator declares the column, or its decoding, that the check refused.
 Declare ==
@@ -606,6 +710,7 @@ Declare ==
     /\ UNCHANGED files
     /\ UNCHANGED <<listed, shifted, trusted, bare, fs, loc, rw, fixed, linked, owned, journal, pc,
                    held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 \* The operator makes the checkout the check refused a repository again, or moves it away.
 Mend ==
@@ -615,6 +720,7 @@ Mend ==
     /\ UNCHANGED files
     /\ UNCHANGED <<opaque, listed, shifted, trusted, fs, loc, rw, fixed, linked, owned, journal,
                    pc, held, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED proofs
 
 Done ==
     /\ Finished
@@ -669,6 +775,20 @@ TypeOK ==
     /\ swept \in BOOLEAN
     /\ begun \in BOOLEAN
     /\ synced \in [Trees -> BOOLEAN]
+    /\ fstype \in [Trees -> {"btrfs", "other"}]
+    /\ listing \in [Trees -> {"none", "listed", "synced"}]
+    /\ stealth \in [Trees -> BOOLEAN]
+    /\ hidden \in [Trees -> BOOLEAN]
+    /\ proof \in [Trees -> {"ctime", "digest"}]
+    /\ apart \in [Trees -> BOOLEAN]
+    /\ lostApart \in BOOLEAN
+
+\* A copy across filesystems begins only after the old place was listed and then synced.
+CopiedAfterList ==
+    \A t \in Trees : fs[t] = "cross" /\ loc[t] # "old" => listing[t] = "synced"
+
+\* The ctime proof is taken only on a filesystem in the allowed list.
+CtimeOnBtrfs == \A t \in Trees : proof[t] = "ctime" => fstype[t] = "btrfs"
 
 \* No file's name ever holds bytes a power loss took: each rename comes after its sync.
 NoTornFile == \A f \in Files : at[f] # "lost"
@@ -693,6 +813,9 @@ CopyOnlyAcross == \A t \in Trees : loc[t] \in {"partial", "both"} => fs[t] = "cr
 
 \* The remove never deletes what was written at an old place after the move.
 NoLostWrite == ~lostWrite
+
+\* The remove never deletes an entry the copy did not copy: one on another device.
+NoUncopiedRemoved == ~lostApart
 
 \* A verify that passed found every file given to caf, a hard-linked one included.
 VerifiedOwned == "verify" \in journal => owned = "yes"
