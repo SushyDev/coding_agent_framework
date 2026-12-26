@@ -5907,7 +5907,7 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its
   last start and its last end stand beside that. `host_turns` has each turn with its report, also
   one of an older fence, which is not the agent's any more. `host_messages` has the link's last word
-  on each message. When a node comes back with a new store, an agent that may still have a process
+  on each message, and why no answer to it is waited for any more (F-931, `HostReply.tla`). When a node comes back with a new store, an agent that may still have a process
   there reads as `lost`, and an end goes out for it. Its last end is `unknown`, `store_lost`, also
   after a give-up, until a start there is done: the node knows nothing of that process, and refuses a
   start while it answers under the agent's name. No order goes out for a message that is known to
@@ -6371,7 +6371,16 @@ agent runs (`hosts:`); every agent is here until a start can go to a host.
   sent again. What becomes known later still settles the row, and the sender hears that too.
 - No bound ends a row that waits for a host nobody hears. After `held_bound:` its sender is told once
   that it is on its way, and that sending it again can make it arrive twice.
-- A `now` message waits for the turn's end, and its answer says `next_turn`. No reply comes back yet.
+- A `now` message waits for the turn's end, and its answer says `next_turn`.
+- The answer is the turn that names the message (F-931, `HostReply.tla`). `Mailbox` reads the turns of
+  every host past a cursor, in the order they came. It stores the replies of one turn and the cursor in
+  one commit. A turn that answers no message here moves the cursor and is told to nobody by it:
+  `Delegates` reads the turns of an agent's own for itself.
+- When the message's run is over with no answer, its sender is told once. If the process ended in the
+  middle of the turn, that is certain and takes the reply's place. If the run is gone, was given up,
+  or its host lost its store, or a fact was passed over, a reply may still come, and it lands.
+- A reply of a run that was given up says so in its first line. No reply from a host names a head, so
+  it puts aside no report of a newer run.
 - A build from before this leaves such a row `sending`: its `sent_at` is a time that never comes.
 
 **A held mailbox is never silent** (F-503b, `Stall.tla`'s `ShowHeld`, `HeldShown`,

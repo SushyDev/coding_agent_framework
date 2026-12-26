@@ -34,7 +34,7 @@
 (* Models CodingAgentFramework.Stream and Stream.Fold (the state of a      *)
 (* message), Sessions.Orders and Sessions.Node (the outcome and the word)  *)
 (* and Sessions.Facts (the late fact), and Sessions.Hosts (the word, on    *)
-(* the instance's side). That Mailbox reads the word does not exist yet.   *)
+(* the instance's side). Mailbox reads the word: HostMail.tla.             *)
 (*                                                                         *)
 (* What it abstracts. One session on the node, and one other agent that    *)
 (* takes a message at once. How a line is spooled, claimed and judged is   *)

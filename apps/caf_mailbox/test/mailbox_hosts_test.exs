@@ -1,7 +1,8 @@
 defmodule CodingAgentFramework.MailboxHostsTest do
   @moduledoc """
   A message to an agent on another host (F-929, `HostMail.tla`): the mark, the order that carries
-  it, and what the row and the sender get for each word of the link. The orders and the facts are
+  it, and what the row and the sender get for each word of the link. Then its answer (F-931,
+  `HostReply.tla`): the turn that names it, or what the sender is told when none came. The orders and the facts are
   written by `Sessions.Hosts` in the instance's own store, as a link does. The test plays the host.
   """
   use ExUnit.Case, async: true
@@ -125,16 +126,55 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     for %{from_agent: "framework", to_agent: "main"} = m <- Table.rows(ctx.table), do: m.text
   end
 
-  defp noticed(ctx, count) do
-    case notices(ctx) do
-      texts when length(texts) >= count ->
-        texts
+  defp noticed(ctx, count), do: counted(ctx, count, &notices/1)
 
-      texts ->
-        assert_receive {:cue, %{topic: "mailbox"}}, @wait, "only #{inspect(texts)}"
-        noticed(ctx, count)
+  defp counted(ctx, count, read) do
+    case read.(ctx) do
+      rows when length(rows) >= count ->
+        rows
+
+      rows ->
+        assert_receive {:cue, %{topic: "mailbox"}}, @wait, "only #{inspect(rows)}"
+        counted(ctx, count, read)
     end
   end
+
+  # A turn of the agent's that ended, with the messages its node names.
+  defp turn(ctx, n, messages, more \\ []) do
+    {body, more} = Keyword.pop(more, :body, %{})
+    told = %{"turn" => n, "id" => "t#{n}", "messages" => messages, "report" => "r#{n}"}
+    told = Map.merge(told, %{"is_error" => false, "offset" => n})
+    fact(ctx, "turn", Map.merge(told, body), more)
+  end
+
+  defp replies(ctx) do
+    for %{kind: "reply", from_agent: "d1", to_agent: "main"} = m <- Table.rows(ctx.table),
+        do: {m.reply_to, m.text}
+  end
+
+  defp replied(ctx, count), do: counted(ctx, count, &replies/1)
+
+  # A message that its host said went in.
+  defp went_in(ctx, text, opts \\ []) do
+    m = send_to(ctx, text, opts)
+    said(ctx, ordered(), "done")
+    becomes(ctx, m, "delivered")
+  end
+
+  defp give_up(ctx) do
+    Hosts.fence(ctx.hosts, "box", "d1", 2)
+    Mailbox.cue(ctx.mailbox, %{topic: "host_agents:box", ids: ["d1"]})
+  end
+
+  @doc false
+  # The handler of `:logger` for the test of a busy store.
+  def log(%{level: :warning, meta: %{pid: pid}}, %{config: %{mailbox: pid, test: test}}),
+    do: send(test, :skipped)
+
+  def log(_event, _config), do: :ok
+
+  defp cursor(ctx), do: Table.cursor(ctx.table, "host_turns")
+  defp last_turn(ctx), do: List.last(Hosts.turns_after(ctx.hosts, 0, 1_000)).id
 
   test "a message goes as an order and is delivered once its host says so", ctx do
     assert {:ok, {:queued, id, :next_turn}} =
@@ -380,6 +420,186 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     passed(ctx)
     for id <- [brief, m.id], do: assert(%{status: "queued", hand: 0} = Table.get(ctx.table, id))
     refute_received {:asked, _, _}
+  end
+
+  describe "the answer" do
+    test "is the turn that names the message, for each one in its text but a quiet one", ctx do
+      set(ctx, %{home: {:unknown, :store_busy}})
+      one = send_to(ctx, "one")
+      quiet = send_to(ctx, "by the way", wake: false)
+      two = send_to(ctx, "two")
+      set(ctx, %{home: {:host, "box", 1}})
+      fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+      order = ordered()
+      assert Enum.sort(uuids(order)) == Enum.sort([one.uuid, quiet.uuid, two.uuid])
+      said(ctx, order, "done")
+      rows = for m <- [one, quiet, two], do: becomes(ctx, m, "delivered")
+      assert for(m <- rows, do: m.owed) == [1, nil, 1]
+
+      turn(ctx, 1, [order.body["uuid"]], body: %{"subtype" => "success"})
+      assert Enum.sort(replied(ctx, 2)) == Enum.sort([{one.uuid, "r1"}, {two.uuid, "r1"}])
+      assert %{subtype: "success", head: nil} = Table.answer(ctx.table, one.uuid)
+      assert Table.owed_rows(ctx.table) == []
+
+      # Its run's end says nothing more of it.
+      fact(ctx, "gone", %{"exited" => []})
+      assert length(replies(ctx)) == 2
+      passed(ctx)
+      assert notices(ctx) == []
+    end
+
+    test "is not held up by a turn that answers nothing here", ctx do
+      quiet = send_to(ctx, "by the way", wake: false)
+
+      # From the framework, and with no brief there is nobody who it answers. The quiet one rides.
+      row = %{from: "framework", to: "d1", text: "Go on.", uuid: "f1", kind: "msg"}
+      Table.store(ctx.table, row)
+      fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+      order = ordered()
+      assert uuids(order) == ["f1", quiet.uuid]
+      said(ctx, order, "done")
+      becomes(ctx, quiet, "delivered")
+      m = went_in(ctx, "one")
+
+      for {messages, n} <- Enum.with_index([[], ["no such"], [quiet.uuid], ["f1"], [m.uuid]], 1),
+          do: turn(ctx, n, messages)
+
+      assert replied(ctx, 1) == [{m.uuid, "r5"}]
+      assert cursor(ctx) == last_turn(ctx)
+      assert notices(ctx) == []
+    end
+
+    test "delivers a message whose word was unknown", ctx do
+      m = send_to(ctx, "one")
+      said(ctx, ordered(), "unknown", "power_lost")
+      becomes(ctx, m, "unknown")
+      turn(ctx, 1, [m.uuid])
+      assert replied(ctx, 1) == [{m.uuid, "r1"}]
+      assert %{owed: nil} = becomes(ctx, m, "delivered")
+      assert [_unknown, late] = noticed(ctx, 2)
+      assert late =~ "was read after all"
+    end
+
+    test "of a run that was given up says so, and puts aside no report of the next one", ctx do
+      m = went_in(ctx, "one")
+      give_up(ctx)
+      assert [text] = noticed(ctx, 1)
+      assert text =~ "no reply came to message #{m.id}: d1 read it, and was given up on host box"
+
+      set(ctx, %{home: {:host, "box", 2}})
+      runs(ctx, "s:2:2", 2)
+      report = {:reply, "Green.", %{}}
+      {:ok, _} = Mailbox.report(ctx.mailbox, "d1", "main", "new-run", report, head: "9f3c2a1b")
+      turn(ctx, 1, [m.uuid])
+
+      assert [{"new-run", "Green."}, {uuid, old}] = replied(ctx, 2)
+      assert uuid == m.uuid
+      assert old == "[From a run of d1 that was given up on host box.]\n\nr1"
+      assert %{status: "queued", replaced_by: nil} = Table.answer(ctx.table, "new-run")
+      assert %{status: "queued", head: nil} = Table.answer(ctx.table, m.uuid)
+    end
+
+    test "that its node cut says how long the whole is", ctx do
+      m = went_in(ctx, "one")
+      turn(ctx, 1, [m.uuid], body: %{"cut" => true, "size" => 200_000})
+      assert [{_, text}] = replied(ctx, 1)
+      assert text == "r1\n\n[Cut here. The whole report has 200000 bytes, and is on host box.]"
+    end
+
+    test "and the cursor are one commit, which a busy store puts off", ctx do
+      m = went_in(ctx, "one")
+
+      Store.query(
+        ctx.table,
+        "CREATE TRIGGER cut BEFORE INSERT ON messages_cursor " <>
+          "BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        []
+      )
+
+      # The mail logs each streak of skipped ticks, in its own process.
+      config = %{test: self(), mailbox: ctx.mailbox}
+      :ok = :logger.add_handler(ctx.test, __MODULE__, %{config: config})
+      on_exit(fn -> :logger.remove_handler(ctx.test) end)
+      turn(ctx, 1, [m.uuid])
+      assert_receive :skipped, @wait
+      assert {replies(ctx), cursor(ctx)} == {[], 0}
+      assert [%{owed: 1}] = Table.owed_rows(ctx.table)
+
+      stop_supervised!(:mailbox)
+      Store.query(ctx.table, "DROP TRIGGER cut", [])
+      ctx = %{ctx | mailbox: start(ctx)}
+      assert replied(ctx, 1) == [{m.uuid, "r1"}]
+      assert cursor(ctx) == last_turn(ctx)
+    end
+
+    test "is stored once, though its turn is read again after a restart", ctx do
+      m = went_in(ctx, "one")
+      turn(ctx, 1, [m.uuid])
+      replied(ctx, 1)
+      stop_supervised!(:mailbox)
+      Table.cursor(ctx.table, "host_turns", 0)
+      ctx = %{ctx | mailbox: start(ctx)}
+      next = went_in(ctx, "two")
+      turn(ctx, 2, [next.uuid])
+      assert replied(ctx, 2) == [{m.uuid, "r1"}, {next.uuid, "r2"}]
+    end
+
+    test "comes behind more turns than a pass takes, and no notice goes before it", ctx do
+      m = went_in(ctx, "one")
+      stop_supervised!(:mailbox)
+      away = %{ctx | mailbox: nil}
+      for n <- 1..45, do: turn(away, n, [])
+      turn(away, 46, [m.uuid])
+      fact(away, "gone", %{"exited" => []})
+      ctx = %{ctx | mailbox: start(ctx)}
+      assert replied(ctx, 1) == [{m.uuid, "r46"}]
+      passed(ctx)
+      assert notices(ctx) == []
+    end
+  end
+
+  describe "with no answer the sender is told" do
+    test "that none will come, when the process ended in the middle of the turn", ctx do
+      m = went_in(ctx, "one")
+      # An owed row is read again at a start.
+      stop_supervised!(:mailbox)
+      fact(%{ctx | mailbox: nil}, "gone", %{"exited" => [m.uuid]})
+      ctx = %{ctx | mailbox: start(ctx)}
+      assert [text] = noticed(ctx, 1)
+      assert text =~ "its process ended before it answered: no reply will come"
+      assert %{kind: "notice"} = Table.answer(ctx.table, m.uuid)
+      assert until(ctx, m.id, &(&1.owed == nil))
+    end
+
+    # What ends the wait, and what the sender reads.
+    for {name, text} <- [
+          gone: "its run on host box is over with no answer told",
+          store_lost: "host box lost what it knew of that run",
+          passed: "a person passed over what host box told of that run"
+        ] do
+      test "once, and a reply that comes later still lands: #{name}", ctx do
+        m = went_in(ctx, "one")
+        ends(ctx, unquote(name))
+        Mailbox.cue(ctx.mailbox, %{topic: "host_agents:box", ids: ["d1"]})
+        assert [text] = noticed(ctx, 1)
+        assert text =~ "no reply came to message #{m.id}: d1 read it, and #{unquote(text)}. "
+        assert text =~ "A reply that still comes is given to you."
+        until(ctx, m.id, &(&1.owed == nil))
+
+        turn(ctx, 1, [m.uuid])
+        assert replied(ctx, 1) == [{m.uuid, "r1"}]
+        passed(ctx)
+        assert length(notices(ctx)) == 1
+      end
+    end
+
+    defp ends(ctx, :gone), do: fact(ctx, "gone", %{"exited" => []})
+    defp ends(ctx, :store_lost), do: Hosts.lost(ctx.hosts, "box", [])
+
+    defp ends(ctx, :passed) do
+      fact = %{n: 9, agent: "d1", kind: "turn", fence: 1, body: %{}, order: nil}
+      {:ok, [], [_], _} = Hosts.passed(ctx.hosts, "box", fact)
+    end
   end
 
   # What a build does that has no `host` transport, after a step back: `settle/2`'s last clause.
