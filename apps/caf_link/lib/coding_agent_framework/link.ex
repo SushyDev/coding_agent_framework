@@ -136,7 +136,10 @@ defmodule CodingAgentFramework.Link do
     )
   end
 
-  @doc "Its state, the node's id and commit, and the cursors."
+  @doc """
+  Its state, the node's id and commit, and the cursors. `hello` is a reference of the hello that the state
+  comes from, another for each, and nil with none. So a caller can tell a new hello from the one before.
+  """
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def status(link), do: Side.call(link, :status)
 

@@ -277,6 +277,17 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # The instance answered this node's hello, so its release is good. A node that no keeper started has none.
+  defp heard(c) do
+    case Deploy.Folder.heard(c.home, c.commit) do
+      {:refused, {file, why}} when file in [:good, :failed] ->
+        Logger.error("caf: the release is not marked good: #{file}: #{inspect(why)}")
+
+      _marked_or_no_release ->
+        :ok
+    end
+  end
+
   # A node (F-891) opens the hooks' listener alone, makes no folder of an instance's parts, and
   # keeps all it stores in its one file.
   defp start_tree(%Config{role: :node} = c, lock) do
@@ -962,6 +973,69 @@ defmodule CodingAgentFramework do
       {:ok, builder} -> Builder.build(builder, host, commit)
       {:unknown, {:no_part, _}} -> {:refused, :no_node_build}
       other -> other
+    end
+  end
+
+  @doc """
+  Makes the node on `host` run the release `commit` (F-891), which `build_node/3` built there, and answers
+  once the node said hello with it. `CodingAgentFramework.Deploy.Switch.run/1` names every answer; a host
+  with no node is `{:refused, {:not_a_node, host}}`. It ends no agent, and the hooks wait meanwhile.
+
+  It takes up to some minutes, and the caller's process waits. A caller that ends takes nothing back: the
+  host goes on alone, and the same call again waits for the same hello. **It does not look at quiet hours**,
+  nor at the other hosts: when, which host first, and one at a time are the caller's to decide.
+
+      CodingAgentFramework.switch_node("a", "box", "5f0c3a9e12b4d7c65f0c3a9e12b4d7c65f0c3a9e")
+      #=> {:ok, :running}
+  """
+  @spec switch_node(String.t(), String.t(), String.t()) ::
+          {:ok, :running} | {:refused, term} | {:unknown, term}
+  def switch_node(instance, host, commit) do
+    with {:ok, c} <- config(instance),
+         {:ok, home} <- node_home(c, host),
+         {:ok, links} <- tree_part(instance, :links),
+         {:ok, hosts} <- tree_part(instance, :hosts),
+         {:ok, %{programs: programs}} <- Hosts.reach(hosts, host, :reach, 15_000) do
+      link = fn ->
+        with {:ok, pid} <- Link.Hosts.part(links, host, :link), do: Link.status(pid)
+      end
+
+      opts = [programs: programs, home: home, commit: commit, link: link]
+
+      # In a process of its own, since the caller may have subscribed to the same cues.
+      task = Task.async(fn -> switched(instance, host, opts) end)
+
+      case Task.yield(task, Deploy.Switch.longest()) || Task.shutdown(task, :brutal_kill) do
+        {:ok, answer} -> answer
+        nil -> {:unknown, {:timeout, Deploy.Switch.longest()}}
+      end
+    end
+  end
+
+  defp node_home(c, host) do
+    with :error <- Map.fetch(node_homes(c), host), do: {:refused, {:not_a_node, host}}
+  end
+
+  defp switched(instance, host, opts) do
+    with {:ok, %{tree: tree}} <- subscribe(instance, ["links"]) do
+      mon = Process.monitor(tree)
+      Deploy.Switch.run([wait: &link_cue(mon, host, &1)] ++ opts)
+    end
+  end
+
+  # A cue without `ids` is of every host.
+  defp link_cue(mon, host, ms) do
+    receive do
+      {:caf_cue, %{ids: ids}} when is_list(ids) ->
+        if host in ids, do: :ok, else: link_cue(mon, host, 0)
+
+      {:caf_cue, _every} ->
+        :ok
+
+      {:DOWN, ^mon, :process, _tree, _why} ->
+        {:unknown, :no_instance}
+    after
+      ms -> :ok
     end
   end
 
@@ -2435,9 +2509,15 @@ defmodule CodingAgentFramework do
       {:link,
        fn pid ->
          told = fn
-           {:state, :up} -> if facts = pid.(:login_facts), do: Logins.Facts.up(facts), else: :ok
-           {:took, _n} -> if orders = pid.(:orders), do: Sessions.Node.look(orders), else: :ok
-           _event -> :ok
+           {:state, :up} ->
+             heard(c)
+             if facts = pid.(:login_facts), do: Logins.Facts.up(facts), else: :ok
+
+           {:took, _n} ->
+             if orders = pid.(:orders), do: Sessions.Node.look(orders), else: :ok
+
+           _event ->
+             :ok
          end
 
          {Link.Node, path: db, commit: c.commit, notify: told}

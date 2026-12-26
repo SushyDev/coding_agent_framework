@@ -137,6 +137,10 @@ services.caf-host.node = {
 - A stop of the service stops the node and leaves its agents. On NixOS that needs
   `scope: :systemd_user` in the node's config, which gives each agent a scope of its own. A node
   without it is refused its start there.
+- Turning the option off removes the service. On NixOS a node that runs then goes on until it is stopped
+  (`systemctl --user stop caf-node.service`, as `caf`) or the host starts again. The releases stay.
+- `CodingAgentFramework.switch_node/3` names a release and starts the service. Why a release failed is in
+  the service's log: `journalctl --user -u caf-node.service` on NixOS, `<home>/caf-node.log` on macOS.
 - The user's profile gains `claude` and what a build of a release runs. nix, and what the app's build
   uses, come with `packages`.
 - `caf-hook-gap` measures how long the hooks have no answer while a node is switched. The head of

@@ -90,6 +90,12 @@ in
       environment.etc."caf-host/locale".text = files.localeFile;
     }
 
+    # A link that stays would start the node at the next boot. A node that runs goes on until it is stopped.
+    (mkIf (!cfg.node.enable) {
+      systemd.tmpfiles.rules =
+        map (dir: "r ${cfg.home}/.config/systemd/user/${dir}caf-node.service - - - - -") [ "" "default.target.wants/" ];
+    })
+
     (mkIf cfg.node.enable {
       # In the user's own folder and not `systemd.user.services`, which gives every user the unit. The
       # link in `default.target.wants` starts it at boot, as the user lingers.

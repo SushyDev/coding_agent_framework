@@ -100,6 +100,7 @@ watch() {
     [ -n "$pid" ] || exit 0
     kill -KILL "$pid" 2>/dev/null
     while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    rm -f "$node/open"
     say "the keeper ended alone, and its node was killed"
   ) &
   timers="$timers $!"
@@ -218,4 +219,9 @@ watch
 child=$!
 kill_after "$opens" open
 ended
+# A switch reads `open` to learn whether a node is up. The timers go first, since one reads it too.
+# shellcheck disable=SC2086 # They are several numbers.
+kill $timers 2>/dev/null
+timers=''
+rm -f "$node/open"
 exit "$code"

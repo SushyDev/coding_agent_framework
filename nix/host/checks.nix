@@ -327,6 +327,7 @@ let
       node = nodeText on false;
       lines = lib.splitString "\n" node.unitText;
       links = sys: lib.filter (lib.hasInfix "caf-node.service") sys.config.systemd.tmpfiles.rules;
+      pathOf = rule: lib.elemAt (lib.splitString " " rule) 1;
       missing = lib.filter (l: !(lib.elem l lines)) [
         "StartLimitIntervalSec=0"
         "Restart=always"
@@ -341,8 +342,11 @@ let
       accepted = nodeAccepted samples.nixos;
     in
     lib.filter (p: p != null) [
-      (if lib.length (links on) == 2 && links nixosOn == [ ] && lib.all (lib.hasSuffix node.unit) (links on)
-       then null else "the unit is not linked exactly when its option is on")
+      (if lib.length (links on) == 2 && lib.all (lib.hasPrefix "L+ ") (links on) && lib.all (lib.hasSuffix node.unit) (links on)
+       then null else "the unit is not linked with its option on")
+      # The same two paths, or an old link would start the node at boot.
+      (if lib.all (lib.hasPrefix "r ") (links nixosOn) && map pathOf (links nixosOn) == map pathOf (links on)
+       then null else "the unit's links are not removed with its option off")
       (if missing == [ ] then null else "the unit lacks ${builtins.toJSON missing}")
       # Before `[Service]`, where systemd reads it.
       (if lib.hasInfix "StartLimitIntervalSec=0" (lib.head (lib.splitString "[Service]" node.unitText))

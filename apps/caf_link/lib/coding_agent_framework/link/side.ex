@@ -166,7 +166,8 @@ defmodule CodingAgentFramework.Link.Side do
 
   # `held` is the row it is stuck at, as long as the carrier that brought it is there.
   defp down(s) do
-    Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil, held: nil})
+    s = Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
+    Map.merge(s, %{hello: nil, held: nil})
   end
 
   @impl true
@@ -213,7 +214,10 @@ defmodule CodingAgentFramework.Link.Side do
     cursors = s.role.cursors(s.side)
     rows = cursors.written - cursors.said
     waiting = %{rows: rows, since: if(rows > 0, do: s.role.since(s.side, cursors.said))}
-    status = %{state: s.state, commit: s.commit, node: s.side.node, waiting: waiting}
+
+    status =
+      Map.merge(Map.take(s, [:state, :commit, :hello]), %{node: s.side.node, waiting: waiting})
+
     {:reply, {:ok, Map.merge(cursors, status)}, s}
   rescue
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
@@ -310,7 +314,8 @@ defmodule CodingAgentFramework.Link.Side do
         cut(s, reason)
 
       {state, side, cues} ->
-        s = %{s | state: state, side: side, commit: commit, sent: s.role.cursors(side).said}
+        s = %{s | state: state, side: side, commit: commit, hello: make_ref()}
+        s = %{s | sent: s.role.cursors(side).said}
         unless s.role.first?(), do: say(s, {:hello, s.role.hello(side, state)})
         s.notify.({:state, state})
         cue(s, cues)
