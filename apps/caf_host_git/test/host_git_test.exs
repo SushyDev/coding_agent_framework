@@ -162,8 +162,11 @@ defmodule CodingAgentFramework.HostGitTest do
   end
 
   test "a worktree is told only for the start it was made for", c do
-    {:ok, _} = HostGit.checkout(c.box, opts())
     row = ask(c, "box")
+    # Before the first start there, the host has no checkout.
+    assert HostGit.tree(c.box, row, opts()) == {:refused, :not_made}
+    assert HostGit.head(c.box, row, opts()) == {:refused, :not_made}
+    {:ok, _} = HostGit.checkout(c.box, opts())
     assert HostGit.tree(c.box, row, opts()) == {:refused, :not_made}
     path = made(c.box, row)
     # What a node knows is enough.
@@ -177,11 +180,30 @@ defmodule CodingAgentFramework.HostGitTest do
     assert HostGit.tree(at, known, opts()) == {:refused, {:path, path}}
   end
 
+  test "the head is the branch's own, with the branches beside it", c do
+    {:ok, _} = HostGit.checkout(c.box, opts())
+    row = ask(c, "box")
+    assert HostGit.head(c.box, row, opts()) == {:refused, :not_made}
+    path = made(c.box, row)
+    first = c.first
+    assert {:ok, %{commit: ^first, branches: [], more: 0}} = HostGit.head(c.box, row, opts())
+
+    second = commit(path, "b.txt", "two\n")
+    for n <- 10..61, do: git(path, ["branch", "aside/#{n}"])
+    assert {:ok, read} = HostGit.head(c.box, row, opts())
+    assert %{commit: ^second, branches: [{"aside/10", ^second} | _], more: 2} = read
+    assert length(read.branches) == 50
+
+    git(path, ["branch", "-m", "other"])
+    assert HostGit.head(c.box, row, opts()) == {:refused, {:no_branch, "fix/1"}}
+  end
+
   test "a worktree that was removed is told as gone", c do
     row = ask(c, "box")
     made(c.box, row)
     {:ok, _} = HostGit.remove(c.box, ended(c, c.box, row), opts())
     assert HostGit.tree(c.box, row, opts()) == {:refused, :gone}
+    assert HostGit.head(c.box, row, opts()) == {:refused, :gone}
   end
 
   test "a host without flock is refused by name, and nothing is written there", c do

@@ -359,6 +359,74 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert row(ctx) == nil
   end
 
+  # HostGit.tla, rule 8.
+  test "the branch is read once nothing of its runs is left, and told once", ctx do
+    me = self()
+
+    ask = fn what ->
+      send(me, {what, self()})
+      receive do: ({:is, answer} -> answer)
+    end
+
+    # The node's clock is moved past the bound by hand.
+    late = :counters.new(1, [])
+    clock = fn -> System.os_time(:millisecond) + :counters.get(late, 1) end
+    left = fn groups -> ask.({:left, groups}) end
+    head = fn agent, run -> ask.({:head, agent, run["start_id"], run["branch"]}) end
+    node = start_node(ctx, left: left, head: head, clock: clock, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &fact(&1, 1))
+    %{pid: pid, proc_start: began, start_order: run} = row(ctx)
+    order(ctx, 2, "end", %{"how" => "after_messages"})
+    facts = facts_until(ctx, node, &told?(&1, "gone", 1))
+    refute told?(facts, "head", 1)
+
+    # A process that is left holds the branch's commit up, and is told after a minute, once.
+    held = {:ok, [%{pid: 9, name: "make"}]}
+    assert_receive {{:left, [{^pid, ^began}]}, act}, scaled(5_000)
+    send(act, {:is, held})
+    assert_receive {{:left, _}, act}, scaled(5_000)
+    refute told?(facts(ctx), "head", 1)
+    :counters.add(late, 1, 61_000)
+    send(act, {:is, held})
+    assert_receive {{:left, _}, act}, scaled(5_000)
+    assert %{"held" => [%{"pid" => 9, "name" => "make"}], "since" => _} = head(facts(ctx))
+
+    send(act, {:is, {:ok, []}})
+    assert_receive {{:head, "d1", 7, "unit/a"}, act}, scaled(5_000)
+    send(act, {:is, {:ok, %{commit: "c0ffee", branches: [{"x", "beef"}], more: 0}}})
+    facts = facts_until(ctx, node, &told?(&1, "head", 2))
+    body = %{"run" => run, "commit" => "c0ffee", "branches" => [["x", "beef"]], "more" => 0}
+    assert head(facts) == body
+    stop_supervised!(Sessions.Node)
+    settled(start_node(ctx, left: left, head: head))
+    refute_received {{_, _}, _}
+    assert facts(ctx) == facts
+  end
+
+  test "a branch that waits to be read holds up no start, and the first run's group stays", ctx do
+    me = self()
+
+    left = fn groups ->
+      send(me, {:left, groups})
+      {:ok, [%{pid: 9, name: "make"}]}
+    end
+
+    node = start_node(ctx, left: left, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &fact(&1, 1))
+    first = {row(ctx).pid, row(ctx).proc_start}
+    order(ctx, 2, "end", %{"how" => "after_messages"})
+    facts_until(ctx, node, &told?(&1, "gone", 1))
+    assert_receive {:left, [^first]}, scaled(5_000)
+    order(ctx, 3, "start", start(Stream.uuid()), "d1", 2)
+    facts_until(ctx, node, &fact(&1, 3))
+    second = {row(ctx).pid, row(ctx).proc_start}
+    order(ctx, 4, "end", %{"how" => "after_messages"}, "d1", 2)
+    facts_until(ctx, node, &told?(&1, "gone", 2))
+    assert_receive {:left, [^first, ^second]}, scaled(5_000)
+  end
+
   test "another agent's end behind a start does not refuse it", ctx do
     ends = [
       n: 2,
@@ -469,6 +537,8 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       press: ctx.press,
       launch: launches(ctx, ctx.claude),
       tree: fn _agent, _start -> {:ok, headless(ctx, :on_message)[:cwd]} end,
+      left: fn _groups -> {:ok, []} end,
+      head: fn _agent, _run -> {:unknown, :no_checkout} end,
       again_after: 200
     ]
 
@@ -517,6 +587,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   defp fact(facts, n), do: Enum.find(facts, &(&1.about == n))
+  defp head(facts), do: Enum.find(Enum.reverse(facts), &(&1.kind == "head")).body
   defp told?(facts, kind, n), do: Enum.count(facts, &(&1.kind == kind)) >= n
 
   defp facts_until(ctx, node, ok?) do

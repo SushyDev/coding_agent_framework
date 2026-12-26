@@ -2541,7 +2541,12 @@ defmodule CodingAgentFramework do
            stream: pid.(:stream),
            press: press(c, w),
            launch: &node_launch(c, w, &1),
-           tree: &node_tree(c, w, pid.(:reaper), &1, &2)
+           tree: &node_git(c, w, pid.(:reaper), :tree, &1, &2),
+           left: &Holder.Process.left(w.programs, &1, timeout: 10_000),
+           head: fn agent, run ->
+             start = %{start_id: run["start_id"], project: run["project"], branch: run["branch"]}
+             node_git(c, w, pid.(:reaper), :head, agent, start)
+           end
          }
        end},
       {:login_facts,
@@ -2584,11 +2589,13 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # The instance makes the trees of a node under the node's home (`HostGit`'s `dir`).
-  defp node_tree(c, w, reaper, agent, start) do
+  # What a node reads of a start's worktree or branch. The instance makes the worktrees of a node under
+  # the node's home (`HostGit`'s `dir`).
+  defp node_git(c, w, reaper, what, agent, start) do
     at = %{host: w.programs, dir: c.home, project: %{name: start.project}}
     row = %{id: start.start_id, agent: agent, branch: start.branch}
-    HostGit.tree(at, row, timeout: 10_000, reaper: reaper)
+    opts = [timeout: 10_000, reaper: reaper]
+    if what == :tree, do: HostGit.tree(at, row, opts), else: HostGit.head(at, row, opts)
   end
 
   defp login_events(c, db, pid) do

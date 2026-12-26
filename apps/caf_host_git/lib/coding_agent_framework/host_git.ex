@@ -122,6 +122,7 @@ defmodule CodingAgentFramework.HostGit do
   say made
   """
   @tree ~S"""
+  [ -e "$d" ] || say not_made
   has "$m/gone" && say gone
   has "$m/made" || say not_made
   [ -e "$p/.git" ] || say path
@@ -137,6 +138,17 @@ defmodule CodingAgentFramework.HostGit do
   [ -z "$c" ] || at "$c" >/dev/null || say lost
   has "$m/branch" || say gone
   say "tip $t"
+  """
+  @head ~S"""
+  [ -e "$d" ] || say not_made
+  has "$m/gone" && say gone
+  has "$m/branch" || say not_made
+  has "refs/heads/$b" || say no_branch
+  t=$(at "refs/heads/$b") || say lost
+  o=$(G for-each-ref --format='%(objectname) %(refname)' refs/heads) || say "failed list"
+  has "$m/branch" || say gone
+  say "head $t
+  $o"
   """
   # $u is set for a start that was given up and whose end nobody told: it goes only if no agent
   # can have worked there.
@@ -273,6 +285,45 @@ defmodule CodingAgentFramework.HostGit do
       {:ok, "not_made", _} -> {:refused, :not_made}
       {:ok, "path", _} -> {:refused, {:path, path(at, row)}}
       other -> other
+    end
+  end
+
+  @doc """
+  `Read`: the commit that the branch of `row`'s start is at, read on the host. A node asks once the
+  agent's processes are gone. `branches` has the checkout's other branches with their commits, 50 at
+  most, and `more` says how many are not listed. Some are other starts'; an agent may have made the
+  rest, and only the instance knows which. It needs of `at` and `row` what `tree/3` does, and refuses
+  as `fetch/3` does.
+  """
+  @spec head(at | map, Starts.row() | map, keyword) ::
+          {:ok, %{commit: String.t(), branches: [{String.t(), String.t()}], more: integer}}
+          | refused
+          | unknown
+  def head(at, row, opts) do
+    case run_host(at, [], @head, row, "", clock(opts)) do
+      {:ok, "head", text} ->
+        [commit | lines] = String.split(text, "\n", trim: true)
+
+        others =
+          for line <- lines,
+              [at, "refs/heads/" <> name] = String.split(line, " ", parts: 2),
+              name != row.branch,
+              do: {name, at}
+
+        {first, rest} = Enum.split(others, 50)
+        {:ok, %{commit: commit, branches: first, more: length(rest)}}
+
+      {:ok, "lost", _} ->
+        {:refused, {:lost, row.branch}}
+
+      {:ok, "no_branch", _} ->
+        {:refused, {:no_branch, row.branch}}
+
+      {:ok, why, _} when why in ["gone", "not_made"] ->
+        {:refused, String.to_existing_atom(why)}
+
+      other ->
+        other
     end
   end
 

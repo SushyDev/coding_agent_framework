@@ -15,6 +15,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
     and its log is read to the end, and each order that was begun has its outcome. A run whose start
     was `refused` has none: that outcome said all, and the instance resumes nothing for it.
 
+  `CodingAgentFramework.Sessions.Heads` makes one more, `head`, which needs an answer of the host.
+
   `agent` and `gone` name the `run` they are of, by the key of the order that began it.
 
   A body has string keys, so its JSON is the same in every VM and a restart tells nothing anew. A
@@ -166,10 +168,15 @@ defmodule CodingAgentFramework.Sessions.Facts do
     })
   end
 
-  defp gone(told, %{row: row, fold: fold, start: start, open?: open?} = now) do
-    over = row.status in ["stopped", "ended", "refused"] and Orders.over?(now)
+  @doc "Whether the run of an agent's row is over, and its log read to the end."
+  @spec over?(map) :: boolean
+  def over?(%{row: nil}), do: false
 
-    if over and not open? and start in [:done, :unknown] and told["gone"] != row.start_order do
+  def over?(%{row: row} = now),
+    do: row.status in ["stopped", "ended", "refused"] and Orders.over?(now)
+
+  defp gone(told, %{row: row, fold: fold, start: start, open?: open?} = now) do
+    if over?(now) and not open? and start in [:done, :unknown] and told["gone"] != row.start_order do
       body = %{
         "run" => row.start_order,
         "reason" => reason(row.reason),

@@ -19,6 +19,11 @@ defmodule CodingAgentFramework.Sessions.Node do
   process never waits for one. An `end` behind a start waits at most until the start's deadline, and
   one `now` also for each message it takes back, `Stream.take_back/4`'s bound each.
 
+  **The branch is read after the end** (`Sessions.Heads`, `model/tla/HostGit.tla`): once a run is over
+  and nothing waits to be done, one act looks whether a process of its group is left, and then reads
+  the branch. The groups come first, so no commit of theirs comes after the read. No start of the agent
+  begins while that act runs.
+
   An end that is `unknown` says that the agent's process may still run on this host.
 
   **A start that nobody wants any more is refused**, `given_up` (`model/tla/HostSeat.tla`, rule 5):
@@ -37,7 +42,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   require Logger
 
   alias CodingAgentFramework.{Programs, Sessions, Shell, Store, Stream}
-  alias CodingAgentFramework.Sessions.{Facts, Orders, Table}
+  alias CodingAgentFramework.Sessions.{Facts, Heads, Orders, Table}
 
   @again 5_000
   @timeout 30_000
@@ -68,6 +73,10 @@ defmodule CodingAgentFramework.Sessions.Node do
     made for that start, or why not. It may run git: it is called in the act's own process, and must
     answer well before `timeout:`. After `{:unknown, reason}` it is asked again until the start's
     deadline;
+  - `left:`, a function of groups, `{pid, start}` of each leader, that answers `{:ok, processes}`, the
+    ones that still run in them (`CodingAgentFramework.Holder.Process.left/3`), or why not;
+  - `head:`, a function of an agent's name and its run (`Heads`) that answers what the start's branch
+    holds, as `CodingAgentFramework.HostGit.head/3` does. Both are called in the act's own process;
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
     default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
     `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
@@ -128,7 +137,8 @@ defmodule CodingAgentFramework.Sessions.Node do
          {:ok, db} <- Store.open(path, @schema) do
       given =
         for key <-
-              ~w(host store commit orders write sessions stream launch press)a ++ ~w(behind tree)a,
+              ~w(host store commit orders write sessions stream launch press)a ++
+                ~w(behind tree left head)a,
             do: key
 
       s = Map.new(given, &{&1, Keyword.fetch!(opts, &1)})
@@ -205,7 +215,8 @@ defmodule CodingAgentFramework.Sessions.Node do
         numbers = Enum.map(orders, & &1.n)
 
         Enum.reduce(agents, s, fn agent, s ->
-          one(s, %{agent: agent, orders: by_agent[agent] || [], numbers: numbers, hold: false})
+          at = %{agent: agent, orders: by_agent[agent] || [], numbers: numbers}
+          one(s, Map.merge(at, %{hold: false, asked: false}))
         end)
 
       no ->
@@ -221,7 +232,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
     for %{start_order: key} = row when key != nil <- Table.rows(s.db, s.host),
         body = JSON.decode!(told[row.name] || "{}"),
-        not (row.status in Table.free() and body["gone"] == key),
+        not (row.status in Table.free() and body["gone"] == key) or Heads.owed(body) != nil,
         do: row.name
   end
 
@@ -232,7 +243,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
     if plan.writes? do
       case s.write.(&store(&1, plan(&1, s, at), at)) do
-        {:ok, _numbers} -> one(answered(s, at), %{at | hold: at.hold or plan.hold})
+        {:ok, _numbers} -> one(answered(s, at), %{at | hold: plan.hold, asked: plan.asked})
         no -> not_yet(s, no)
       end
     else
@@ -271,12 +282,15 @@ defmodule CodingAgentFramework.Sessions.Node do
       store: s.store
     }
 
-    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, hold: at.hold, owed?: false}
+    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, owed?: false}
+    p = p |> Map.merge(Map.take(at, [:hold, :asked])) |> read(s.answers[at.agent], at.agent, view)
     p = p |> answer(s.answers[at.agent], at.orders, view) |> next(db, s, at.orders, view, key)
     open? = Enum.any?(p.acts, fn {_, act} -> act.state != :settled end)
     now = %{row: row, fold: fold, start: started(p.told, key), open?: open?}
     # A run is told gone before the next start's mark: that start makes the row its own.
     {facts, told_now} = Facts.due(p.told, now)
+    told_now = Heads.ended(told_now, now)
+    p = head(p, told_now, now, s.boot)
 
     Map.merge(p, %{
       told: told_now,
@@ -290,7 +304,27 @@ defmodule CodingAgentFramework.Sessions.Node do
     })
   end
 
+  # What the host answered about the branch.
+  defp read(p, {nil, {:head, _run, _groups}, reply}, agent, view) do
+    {facts, told} = Heads.answered(p.told, agent, reply, view.now)
+    # Asked again at once, the host would answer the same. No other act waits for that.
+    %{p | facts: facts, told: told, asked: true}
+  end
+
+  defp read(p, _answer, _agent, _view), do: p
+
+  # The branch waits for every other act: a start may take the worktree up again before it is read. An
+  # act that ends makes a new look, so one that is held would be made again at once.
+  defp head(p, told, now, boot) do
+    case Heads.due(told, now) do
+      nil -> p
+      _run when p.job != nil or p.mark != nil or p.hold or p.asked -> %{p | owed?: true}
+      run -> %{p | owed?: true, job: {nil, {:head, run, Heads.groups(told, boot)}, nil}}
+    end
+  end
+
   defp answer(p, nil, _orders, _view), do: p
+  defp answer(p, {nil, {:head, _run, _groups}, _reply}, _orders, _view), do: p
   defp answer(p, :later, _orders, _view), do: %{p | hold: true}
 
   defp answer(p, {n, job, reply}, orders, view) do
@@ -383,6 +417,9 @@ defmodule CodingAgentFramework.Sessions.Node do
         do: Map.put(p.told, "start", [key, Atom.to_string(outcome)]),
         else: p.told
 
+    ran? = order.kind == "start" and (outcome != :refused or match?({:ran, _}, reason))
+    begun = Orders.key(view.store, order)
+    told = if ran?, do: Heads.began(told, order, begun, act.boot), else: told
     told = unsure(told, Orders.uuid(order), outcome)
 
     %{
@@ -475,6 +512,9 @@ defmodule CodingAgentFramework.Sessions.Node do
   end
 
   defp make(s, agent, _session, {:ran, _key}, _act), do: Sessions.ran(s.sessions, agent)
+
+  defp make(s, agent, _session, {:head, run, groups}, _act),
+    do: with({:ok, []} <- s.left.(groups), do: s.head.(agent, run))
 
   # What the instance decided of the start. Everything else of a launch is this host's.
   defp order(start) do

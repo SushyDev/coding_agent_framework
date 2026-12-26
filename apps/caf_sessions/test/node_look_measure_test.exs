@@ -67,7 +67,9 @@ defmodule CodingAgentFramework.NodeLookMeasureTest do
       stream: self(),
       press: 1_000,
       launch: fn _ -> {:refused, :no_account} end,
-      tree: fn _, _ -> {:refused, :not_made} end
+      tree: fn _, _ -> {:refused, :not_made} end,
+      left: fn _ -> {:ok, []} end,
+      head: fn _, _ -> {:refused, :not_made} end
     ]
 
     {start_supervised!(%{id: {:node, turns}, start: {Sessions.Node, :start_link, [opts]}}), link}

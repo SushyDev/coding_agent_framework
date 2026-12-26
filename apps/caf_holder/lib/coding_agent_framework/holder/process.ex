@@ -212,6 +212,12 @@ defmodule CodingAgentFramework.Holder.Process do
   [ -z "$live" ] && { echo gone; exit 0; }
   printf '%s\n' "$out"; exit 1
   """
+  # $1 ps, $2 kill; then the groups. The groups that the kernel finds, and then every process.
+  @left ~S"""
+  p=$1 k=$2; shift 2
+  for g; do if "$k" -0 -- "-$g" 2>/dev/null; then echo "found $g"; fi; done
+  LC_ALL=C TZ=UTC exec "$p" -A -o pgid=,pid=,stat=,lstart=,comm=
+  """
   # The wait between reads while an end waits for the program to be dead.
   @round 100
   # How long, after KILL, an end waits for the socket to read dead. Like the grace, it is a
@@ -733,6 +739,85 @@ defmodule CodingAgentFramework.Holder.Process do
       pause(min(@round, deadline - now()))
       dead_by(p, name, deadline)
     end
+  end
+
+  @doc """
+  The processes that programs left in their groups, with one `ps` on the host of `programs`. `groups`
+  has each program's pid and start time, of this boot and dead by now: a caller that kept them asks
+  here, since the next hold of a name writes over its record. A zombie is not one, and neither is a
+  process of a group whose leader is another program: the kernel gives no new process the number of a
+  group that still has members. Answers `{:ok, [%{pid, name}]}`, its name being the program's file
+  alone, since its arguments may hold anything; or `{:unknown, reason}`, also when `kill` finds a
+  group that `ps` does not list. Option: `timeout:` (ms, required).
+  """
+  @spec left(Programs.t(), [{pos_integer, String.t()}], keyword) ::
+          {:ok, [%{pid: pos_integer, name: String.t()}]} | {:refused, term} | {:unknown, term}
+  def left(_programs, [], _opts), do: {:ok, []}
+
+  def left(programs, groups, opts) do
+    with {:ok, paths} <- Programs.take(programs, [:sh, :ps, :kill]) do
+      pids = for {pid, _start} <- groups, do: Integer.to_string(pid)
+      args = ["-c", @left, "caf-left", paths.ps, paths.kill | pids]
+
+      case Shell.run(programs.host, paths.sh, args, timeout: Keyword.fetch!(opts, :timeout)) do
+        {:ok, %{status: 0, output: out}} -> judge_left(out, groups)
+        other -> {:unknown, {:left, other}}
+      end
+    end
+  end
+
+  @doc """
+  What `left/3` makes of the shell's lines.
+
+      iex> alias CodingAgentFramework.Holder.Process
+      iex> old = {7, "Sat Nov 7 09:00:00 2026"}
+      iex> Process.judge_left("found 7\\n 7  9 S Sat Nov  7 09:00:01 2026 /bin/make\\n", [old])
+      {:ok, [%{pid: 9, name: "make"}]}
+      iex> Process.judge_left(" 7  9 Z Sat Nov  7 09:00:01 2026 make\\n", [old])
+      {:ok, []}
+      iex> Process.judge_left("found 7\\n 7  7 S Sat Nov  7 10:00:00 2026 vi\\n", [old])
+      {:ok, []}
+      iex> Process.judge_left("found 7\\n 1  1 S Sat Nov  7 08:00:00 2026 init\\n", [old])
+      {:unknown, {:group, 7}}
+  """
+  @spec judge_left(String.t(), [{pos_integer, String.t()}]) ::
+          {:ok, [%{pid: pos_integer, name: String.t()}]} | {:unknown, {:group, pos_integer}}
+  def judge_left(out, groups) do
+    lines = String.split(out, "\n", trim: true)
+    found = for "found " <> pid <- lines, do: String.to_integer(pid)
+
+    procs =
+      for line <- lines,
+          [group, pid, stat, d, m, day, time, year, name] <- [
+            String.split(line, ~r/\s+/, parts: 9, trim: true)
+          ] do
+        start = Enum.join([d, m, day, time, year], " ")
+        name = name |> String.trim() |> Path.basename()
+
+        %{
+          group: String.to_integer(group),
+          pid: String.to_integer(pid),
+          stat: stat,
+          start: start,
+          name: name
+        }
+      end
+
+    Enum.reduce_while(groups, {:ok, []}, fn {leader, start}, {:ok, left} ->
+      all = Enum.filter(procs, &(&1.group == leader))
+      other? = Enum.any?(all, &(&1.pid == leader and &1.start != start))
+
+      live =
+        for %{stat: stat} = p <- all,
+            not String.starts_with?(stat, "Z"),
+            do: Map.take(p, [:pid, :name])
+
+      cond do
+        other? -> {:cont, {:ok, left}}
+        all == [] and leader in found -> {:halt, {:unknown, {:group, leader}}}
+        true -> {:cont, {:ok, left ++ live}}
+      end
+    end)
   end
 
   @doc """

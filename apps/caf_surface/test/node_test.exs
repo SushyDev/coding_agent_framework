@@ -1001,6 +1001,17 @@ defmodule CodingAgentFramework.NodeTest do
     assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, 2)
     assert %{kind: "done"} = outcome(pair, 3)
     assert %{cwd: ^path, project: "app", account: "work", status: "running"} = row(c)
+
+    # Its end tells the commit that its branch is at, and the branch that it made beside.
+    {out, 0} = System.cmd(program!(:git), ["-C", path, "rev-parse", "HEAD"])
+    commit = String.trim(out)
+    {_, 0} = System.cmd(program!(:git), ["-C", path, "branch", "aside"])
+    ends = %{agent: "d1", kind: "end", fence: 1, body: %{"how" => "now"}}
+    assert {:ok, [4]} = Link.write(pair.link, [ends])
+    assert %{kind: "done"} = outcome(pair, 4)
+    head = heard(pair, &(&1.kind == "head"))
+    assert %{"commit" => ^commit, "branches" => [["aside", ^commit]], "more" => 0} = head.body
+    assert head.body["run"] == row(c).start_order
   end
 
   # What the instance does on a host before it orders a start there, with this machine as the host.
@@ -1022,7 +1033,7 @@ defmodule CodingAgentFramework.NodeTest do
     path
   end
 
-  defp start_order(agent, id) do
+  defp start_order(agent, id \\ 7) do
     body = %{
       "commit" => "c1",
       "start_id" => id,
@@ -1041,18 +1052,21 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # Brings lines over until the instance took the outcome of order `n`.
-  defp outcome(%{link: link, node: node} = pair, n) do
+  defp outcome(pair, n), do: heard(pair, &match?(%{order: %{n: ^n}}, &1))
+
+  # Brings lines over until the instance took a fact that is `wanted?`.
+  defp heard(%{link: link, node: node} = pair, wanted?) do
     LinkPair.carry_all(pair)
 
     receive do
-      {:fact, %{order: %{n: ^n}} = fact} ->
-        fact
+      {:fact, fact} ->
+        if wanted?.(fact), do: fact, else: heard(pair, wanted?)
 
       {:link_out, from, line} when from in [link, node] ->
         send(self(), {:link_out, from, line})
-        outcome(pair, n)
+        heard(pair, wanted?)
     after
-      scaled(5_000) -> flunk("the node told no outcome")
+      scaled(15_000) -> flunk("the node told no such fact")
     end
   end
 
