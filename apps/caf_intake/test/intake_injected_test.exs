@@ -5,6 +5,8 @@ defmodule CodingAgentFramework.IntakeInjectedTest do
   """
   use ExUnit.Case, async: true
 
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
+
   alias CodingAgentFramework.InjectedTurns
   alias CodingAgentFramework.Intake.Injected
   alias CodingAgentFramework.Intake.Injected.Release
@@ -78,21 +80,37 @@ defmodule CodingAgentFramework.IntakeInjectedTest do
   end
 
   test "the read is linear: many unclosed openings, and a prompt past the limit kept whole" do
-    many = String.duplicate("<system-reminder>\n<task-notification>\n", 6_000)
-    assert byte_size(many) < Injected.limit()
+    open = &String.duplicate("<system-reminder>\n<task-notification>\n", &1)
+    assert byte_size(open.(6_000)) < Injected.limit()
+    assert Injected.typed(open.(6_000)) == String.trim(open.(6_000))
+    assert_linear(open, 6_000)
 
-    {micros, kept} = :timer.tc(fn -> Injected.typed(many) end)
-    assert kept == String.trim(many)
-    assert micros < 500_000, "#{micros} µs"
+    closed = &String.duplicate("<system-reminder>x</system-reminder>", &1)
+    assert Injected.typed(closed.(7_000)) == ""
+    assert_linear(closed, 7_000)
 
-    closed = String.duplicate("<system-reminder>x</system-reminder>", 7_000)
-    {micros, kept} = :timer.tc(fn -> Injected.typed(closed) end)
-    assert kept == ""
-    assert micros < 500_000, "#{micros} µs"
-
-    huge = String.duplicate("<system-reminder>x</system-reminder>", 8_000)
+    huge = closed.(8_000)
     assert byte_size(huge) > Injected.limit()
     assert Injected.typed(huge) == huge
+  end
+
+  # Four times the text costs about four times the work, where a scan of the rest at each opening
+  # costs sixteen. The work is counted in reductions, since a time says how busy the machine is.
+  defp assert_linear(text, n) do
+    [part, whole] = for n <- [div(n, 4), n], do: work(text.(n))
+    assert whole < 8 * part, "#{part} reductions for a quarter, #{whole} for the whole"
+  end
+
+  defp work(text) do
+    task =
+      Task.async(fn ->
+        {:reductions, before} = Process.info(self(), :reductions)
+        Injected.typed(text)
+        {:reductions, now} = Process.info(self(), :reductions)
+        now - before
+      end)
+
+    Task.await(task, scaled(20_000))
   end
 
   describe "split/1 (F-449)" do
