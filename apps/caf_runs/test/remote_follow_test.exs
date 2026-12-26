@@ -1102,7 +1102,8 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     end
 
     {:ok, jobs} = StandIn.start(part(c.tab, :jobs), answer, self())
-    opts = [dir: Path.join(c.dir, "follow"), jobs: jobs, floor: 300, quiet: 300] ++ c.follow
+    # Its own table: the tree's follow reads every open row of its own, and would end this run.
+    opts = [dir: Path.join(c.dir, "follow-t6"), jobs: jobs, floor: 300, quiet: 300] ++ c.follow
     follow = start_supervised!({Runs.Follow, opts})
     run = %{id: "run-t6", agent: "fix-1", key: nil, class: :heavy, command: "mix test", first: 0}
     {:ok, _} = Runs.Follow.ask(follow, run)
