@@ -2050,6 +2050,160 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
   end
 
+  # An escalated move of `main` past its deadline, held by a command only: the session file says
+  # `shell`. Each turn after it has 20 s. Answers `ctx` with the `Mover`'s options, the act and
+  # the process.
+  defp past_escalation(ctx, more \\ []) do
+    answer = fn
+      {:notify, _, _, "drain:" <> _, _, _, _, _, _} -> {:answer, {:ok, {:queued, 0}}}
+      _ -> :pass
+    end
+
+    gate = start_supervised!({MailboxGate, mailbox: ctx.mailbox, answer: answer})
+    own = [mailbox: gate, drain: 10_000, late_turn: 20_000, transcripts: ctx.transcripts]
+    ctx = %{ctx | mover_opts: ctx.mover_opts |> Keyword.merge(own) |> Keyword.merge(more)}
+    again(ctx)
+
+    main = main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping" and blockers(&1) != []))
+    tick(ctx, 11_000)
+    assert {:ok, _} = row_when(ctx, "main", &is_integer(Agents.move(&1).waits["escalated"]))
+    tick(ctx, 60_000)
+    assert late(row(ctx, "main")) == nil
+    Map.merge(ctx, %{act: act, main: main})
+  end
+
+  defp again(ctx) do
+    GenServer.stop(mover())
+    MoverSetup.restart(ctx)
+  end
+
+  defp late(row), do: Agents.move(row).waits["late"]
+
+  # The command's end begins a turn: the row once it names the bound that turn has.
+  defp turn_begins(ctx) do
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "busy")
+    assert {:ok, _} = file_says(ctx, "work", "busy")
+    tick(ctx, 1_000)
+    assert {:ok, row} = row_when(ctx, "main", &(late(&1) != nil))
+    row
+  end
+
+  # The line of a turn's last reply, which ends it.
+  defp replied(ctx, uuid) do
+    message = %{
+      id: "m-" <> uuid,
+      role: "assistant",
+      stop_reason: "end_turn",
+      content: [%{type: "text", text: "Done."}],
+      usage: %{input_tokens: 1, output_tokens: 1}
+    }
+
+    line = %{type: "assistant", uuid: uuid, timestamp: "2026-12-26T10:00:00.000Z"}
+    line = JSON.encode!(Map.put(line, :message, message))
+    File.write!(ctx.main.transcript, line <> "\n", [:append])
+  end
+
+  defp given_up(ctx) do
+    assert {:ok, row} = row_when(ctx, "main", &(&1.move == nil))
+    assert %{status: "running", account: "work"} = row
+    assert alive?(ctx.main.pid)
+    assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, ctx.act)
+    assert ["timeout", "stopping", held] = JSON.decode!(why)
+    held
+  end
+
+  # F-926, Move.tla's TurnBound and DrainGivesUp: a command's end begins a turn past the deadline
+  # of an escalated move. The move is not given up at once: the turn has a bound of its own on
+  # the row, which a restart reads, and at that the act names the turn and how long it held.
+  test "a turn past an escalated move's deadline has a bound of its own, kept over a restart",
+       ctx do
+    ctx = past_escalation(ctx)
+    row = turn_begins(ctx)
+    assert %{"turn" => "first", "since" => since, "until" => until} = late(row)
+    assert until == since + 20_000
+    # The row says what holds the move, and since when.
+    assert [%{"kind" => "turn", "status" => "busy", "started_at" => ^since}] = blockers(row)
+
+    again(ctx)
+    tick(ctx, 10_000)
+    :sys.get_state(mover())
+    assert %{"since" => ^since, "until" => ^until} = late(row(ctx, "main"))
+
+    tick(ctx, 10_000)
+    assert [%{"kind" => "turn", "status" => "busy", "held_ms" => ms}] = given_up(ctx)
+    assert ms >= 20_000
+  end
+
+  # Move.tla's TurnBoundUnnamed and TurnBoundOnce: the first command's turn ends and the second
+  # one's begins with no step between them. The second has a bound of its own, not what the
+  # first one left. Then only a command holds the move, with no bound, and it goes on at the end.
+  test "each turn after an escalated move's deadline has its own bound, and the act counts them",
+       ctx do
+    ctx = past_escalation(ctx)
+    %{"until" => first} = late(turn_begins(ctx))
+    Agent.update(ctx.clock, &(&1 + 15_000))
+    replied(ctx, "r1")
+    tick(ctx, 6_000)
+    assert {:ok, row} = row_when(ctx, "main", &(&1.move == nil or late(&1)["turn"] == "r1"))
+    assert %{"until" => second} = late(row)
+    assert Agent.get(ctx.clock, & &1) > first and second > first
+    assert %{"count" => 1} = Agents.move(row).waits["late_turns"]
+
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    tick(ctx, 1_000)
+    assert {:ok, row} = row_when(ctx, "main", &(late(&1) == nil))
+    assert [%{"kind" => "background"}] = blockers(row)
+    tick(ctx, 60_000)
+
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = file_says(ctx, "work", "idle")
+    tick(ctx, 1_000)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified", detail: detail}} = Acts.get(ctx.acts, ctx.act)
+    assert %{"late_turns" => %{"count" => 2, "longest_ms" => longest}} = JSON.decode!(detail)
+    assert longest >= 15_000
+  end
+
+  # A dialog that opens in such a turn waits on a person, and has no more than the turn's bound.
+  test "a dialog in a turn past an escalated move's deadline ends at that turn's bound", ctx do
+    plans = start_supervised!(Supervisor.child_spec({Agent, fn -> [] end}, id: :stops))
+    sessions = {__MODULE__.StopSessions, {ctx.sessions, plans, ctx.clock, self()}}
+    ctx = past_escalation(ctx, sessions: start_supervised!(sessions))
+    %{"since" => since, "until" => until} = late(turn_begins(ctx))
+
+    dialog = {:answer, {:refused, {:not_idle, "waiting"}}}
+    Agent.update(plans, fn _ -> List.duplicate(dialog, 100) end)
+    tick(ctx, 1_000)
+    assert {:ok, row} = row_when(ctx, "main", &match?([%{"kind" => "dialog"}], blockers(&1)))
+    assert %{"since" => ^since, "until" => ^until} = late(row)
+
+    tick(ctx, 20_000)
+    assert [%{"kind" => "dialog", "held_ms" => ms}] = given_up(ctx)
+    assert ms >= 20_000
+  end
+
+  # Nobody was told of this move, so its deadline ends it as before, with no bound for the turn.
+  test "a turn ends a move that did not escalate at its deadline", ctx do
+    ctx = %{ctx | mover_opts: Keyword.merge(ctx.mover_opts, drain: 600_000, late_turn: 20_000)}
+    again(ctx)
+    main = main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "busy")
+    assert {:ok, _} = file_says(ctx, "work", "busy")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, row} = row_when(ctx, "main", &match?([%{"kind" => "turn"}], blockers(&1)))
+    assert late(row) == nil
+    tick(ctx, 61_000)
+
+    held = given_up(Map.merge(ctx, %{act: act, main: main}))
+    assert [%{"kind" => "turn", "status" => "busy"} = turn] = held
+    refute Map.has_key?(turn, "held_ms")
+  end
+
   # Canceled: the operator's cancel ends the move refused, and nothing is killed.
   # The background command is read from `/proc` (`Groups.read/3`), which a macOS host has not.
   @tag :linux_proc
