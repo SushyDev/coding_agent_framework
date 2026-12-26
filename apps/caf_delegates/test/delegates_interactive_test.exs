@@ -202,6 +202,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.PlaceLost do
   @impl true
   def init(reader) do
     table = :ets.new(CodingAgentFramework.Transcripts.Offsets, [:set, :protected])
+    # What `Transcripts.interval/1` answers, which a `Delegates` reads at its start.
+    true = :ets.insert(table, {:interval, 3_600_000})
     {:ok, %{reader: reader, table: table}}
   end
 
