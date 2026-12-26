@@ -284,6 +284,50 @@ defmodule CodingAgentFramework.NodeTest do
     assert Task.await(call, scaled(20_000)) == {"allow", nil}
   end
 
+  @gap Path.expand("../../../nix/host/node/caf-hook-gap.sh", __DIR__)
+
+  test "the measurement's program tells how long the hooks had no answer", ctx do
+    c = node_config(ctx.dir, "mac")
+    start(c)
+    input = Path.join(ctx.dir, "input")
+
+    File.write!(
+      input,
+      JSON.encode!(%{
+        hook_event_name: "PreToolUse",
+        session_id: "nobody",
+        tool_name: "Bash",
+        tool_use_id: "toolu_gap",
+        tool_input: %{command: "true"}
+      })
+    )
+
+    # It plays the node's process, since the node of this test is a part of the test's own.
+    node = Port.open({:spawn_executable, program!(:cat)}, [:binary])
+    {:os_pid, pid} = Port.info(node, :os_pid)
+    url = "http://127.0.0.1:#{c.ports.intake}/hooks/work"
+    args = [@gap, "#{pid}", url, c.secret_file, input]
+    opts = [:binary, :exit_status, :stderr_to_stdout, line: 1000, args: args]
+    gap = Port.open({:spawn_executable, program!(:sh)}, opts)
+
+    assert_receive {^gap, {:data, {:eol, said}}}, scaled(10_000)
+    assert said == "caf-hook-gap: the hook answers; switch the node now"
+
+    stop(c)
+    ended = System.monotonic_time(:millisecond)
+    Port.close(node)
+    start(c)
+    assert_receive {^gap, {:data, {:eol, ms}}}, scaled(20_000)
+    assert_receive {^gap, {:exit_status, 0}}, scaled(10_000)
+    assert String.to_integer(ms) in 0..(System.monotonic_time(:millisecond) - ended)
+
+    # A secret it cannot use is not shown.
+    File.write!(Path.join(ctx.dir, "bad"), "not a secret\n")
+    bad = [@gap, "#{pid}", url, Path.join(ctx.dir, "bad"), input]
+    {out, 2} = System.cmd(program!(:sh), bad, stderr_to_stdout: true)
+    assert out == "caf-hook-gap: the secret's file cannot be used\n"
+  end
+
   test "on a node a failed turn alone marks a lent account, with no prompt", ctx do
     c = node_config(ctx.dir, "mac", nil, lent: ["work"])
     File.write!(login(ctx.dir, "mac"), ~s({"loggedIn": true, "authMethod": "claude.ai"}))

@@ -29,6 +29,7 @@
         leak-check-lint = pkgs.runCommand "caf-leak-check-lint" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
           shellcheck -s sh ${./leak-check/caf-leak-check.sh}
           shellcheck -s sh ${./node/caf-node-keeper.sh}
+          shellcheck -s sh ${./node/caf-hook-gap.sh}
           touch $out
         '';
       };

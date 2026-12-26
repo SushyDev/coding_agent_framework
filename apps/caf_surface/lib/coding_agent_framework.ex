@@ -240,10 +240,15 @@ defmodule CodingAgentFramework do
   A home that is a symbolic link, or a missing one under a parent others can write, is refused
   too. Once the lock has made the home, the start checks its owner again and gives the home
   back on a refusal.
+
+  A node with `scope: :none` that is started in its host's service is refused `{:bad, :scope,
+  {:in_service, unit}}` (`CodingAgentFramework.Deploy.Service`), since its agents would end with it.
   """
   @spec start_link(Config.t()) :: Supervisor.on_start() | {:refused, term} | {:unknown, term}
   def start_link(%Config{} = c) do
     with :ok <- unique(c),
+         # Its agents would end with the node's service (F-891).
+         :ok <- if(c.role == :node, do: Deploy.Service.agents_leave(c.scope), else: :ok),
          # Before the home is made or written, so a start as another user leaves nothing (F-467).
          :ok <- Home.Owner.check(c),
          # Before anything is opened or written under the home (F-215).

@@ -286,8 +286,98 @@ let
         && lib.hasPrefix "${home}/" d.StandardOutPath && lib.hasPrefix "${home}/" d.StandardErrorPath))
         "the daemon is not the user's org.caf.postgres, or logs outside the home"
     );
+
+  # The node's service (F-891, unit 6a): there with its option alone, run by the keeper, never given up
+  # on, and with a stop that leaves the agents. Each entry is a reason it fails, or null.
+  nodeHome = system: "${(system { }).config.services.caf-host.home}/node-home";
+  nodeOf = system: change: system {
+    imports = [ change ];
+    services.caf-host.node = {
+      enable = true;
+      home = lib.mkDefault (nodeHome system);
+      command = lib.mkDefault "bin/app";
+      environment = { APP_ROLE = "node"; APP_NOTE = ''50% of "a\b"''; };
+    };
+  };
+  nodeChanges = {
+    homeOutside.services.caf-host.node.home = "/srv/node";
+    homeDotDot = { config, ... }: { services.caf-host.node.home = "${config.services.caf-host.home}/../node"; };
+    commandOutside.services.caf-host.node.command = "/bin/sh";
+    twoWords.services.caf-host.node.arguments = [ "start now" ];
+    otherPath.services.caf-host.node.environment.PATH = "/run/current-system/sw/bin";
+    otherHome.services.caf-host.node.environment.HOME = "/root";
+    noName.services.caf-host.node.environment."A B" = "x";
+    twoLines.services.caf-host.node.environment.A = "x\nExecStartPre=/bin/false";
+  };
+  nodeText =
+    sys: isDarwin:
+    let
+      cfg = sys.config.services.caf-host;
+      fpkgs = nixpkgs.legacyPackages.${sys.config.nixpkgs.hostPlatform.system};
+      files = import ./module/files.nix { inherit fpkgs lib cfg isDarwin; systemPrograms = { }; };
+    in
+    import ./module/node.nix { inherit fpkgs lib cfg; inherit (files) path utf8Locale; };
+  nodeAccepted =
+    system: lib.attrNames (lib.filterAttrs (_: change: !refused (nodeOf system) change) nodeChanges);
+  hasClaude = lib.any (p: lib.getName p == "claude-code");
+
+  nixosNode =
+    let
+      on = nodeOf samples.nixos { };
+      node = nodeText on false;
+      lines = lib.splitString "\n" node.unitText;
+      links = sys: lib.filter (lib.hasInfix "caf-node.service") sys.config.systemd.tmpfiles.rules;
+      missing = lib.filter (l: !(lib.elem l lines)) [
+        "StartLimitIntervalSec=0"
+        "Restart=always"
+        "RestartSec=2"
+        "RestartPreventExitStatus=3"
+        "KillMode=mixed"
+        "TimeoutStopSec=60"
+        "Environment=\"PATH=/etc/profiles/per-user/caf/bin\""
+        "Environment=\"APP_ROLE=node\""
+        ''Environment="APP_NOTE=50%% of \"a\\b\""''
+      ];
+      accepted = nodeAccepted samples.nixos;
+    in
+    lib.filter (p: p != null) [
+      (if lib.length (links on) == 2 && links nixosOn == [ ] && lib.all (lib.hasSuffix node.unit) (links on)
+       then null else "the unit is not linked exactly when its option is on")
+      (if missing == [ ] then null else "the unit lacks ${builtins.toJSON missing}")
+      # Before `[Service]`, where systemd reads it.
+      (if lib.hasInfix "StartLimitIntervalSec=0" (lib.head (lib.splitString "[Service]" node.unitText))
+       then null else "the start limit is not off in [Unit]")
+      (if lib.hasInfix "-caf-node-keeper ${nodeHome samples.nixos} bin/app start\n" node.unitText
+       then null else "the keeper does not run the app's command")
+      (if hasClaude on.config.users.users.caf.packages && !(hasClaude nixosOn.config.users.users.caf.packages)
+       then null else "Claude Code is not in the profile exactly when the option is on")
+      (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
+      (if refused samples.workstation { services.caf-host.node = { enable = true; home = "/var/lib/caf/n"; command = "bin/app"; }; }
+       then null else "the workstation role accepted a node")
+    ];
+  darwinNode =
+    let
+      on = nodeOf samples.darwin { };
+      d = on.config.launchd.daemons.caf-node.serviceConfig;
+      args = d.ProgramArguments;
+      accepted = nodeAccepted samples.darwin;
+    in
+    lib.filter (p: p != null) [
+      (if !(darwinOn.config.launchd.daemons ? caf-node) then null else "the daemon is there without its option")
+      (if d.UserName == "caf" && d.KeepAlive == true && d.AbandonProcessGroup && d.ExitTimeOut == 60
+       then null else "the daemon is not caf's, is given up on, or ends the agents with it")
+      (if lib.head args == "/bin/sh" && lib.hasPrefix "/bin/wait4path /nix/store && " (lib.elemAt args 2)
+          && lib.drop 3 args == (nodeText on true).command
+       then null else "the keeper does not wait for the store's volume")
+      (if d.EnvironmentVariables.APP_ROLE == "node" && d.EnvironmentVariables.PATH == "/etc/profiles/per-user/caf/bin"
+       then null else "the daemon's environment")
+      (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
+    ];
 in
 {
+  nixos-node = checkPg "nixos-node" nixosNode;
+  darwin-node = checkPg "darwin-node" darwinNode;
+
   darwin-system-packages = holds "darwin-system-packages" (sameSystemPackages darwinOn darwinOff)
     "the module added to environment.systemPackages";
   darwin-gains-only-its-own =

@@ -1,6 +1,7 @@
 # F-891 unit 6a: deploying the node
 
-The plan and the model (6a-1), both accepted by framework-main, `build` (6a-3), and the keeper (6a-2). `F-891.md` ("Unit 6a,
+The plan and the model (6a-1), both accepted by framework-main, `build` (6a-3), the keeper (6a-2), and the
+host's service (6a-5). `F-891.md` ("Unit 6a,
 deploying the node", B.5) says what is fixed. This page says who decides each step and how the work
 splits. Nothing here was tried on a host or measured.
 
@@ -234,6 +235,47 @@ another project's Mac, not by us.
   once on a real one.
 - **The build's CPU time**: user and system time of the build's command and all its children, read at its
   end. Once with an empty copy, once after a small change, and the elapsed time beside each.
+
+**The programs for it.** `caf-hook-gap` (`nix/host/node/caf-hook-gap.sh`) takes the first number, one switch
+at a time, and is in the user's profile on a node's host. Its head says how to call it. A test runs it
+around a node that stops and starts. The build's time needs no program. For the measured builds the app's
+command is `["bash", "-c", "TIMEFORMAT='user %U system %S elapsed %R'; time <the command>"]`, and the
+build's log ends with the three numbers. The two were not run on a host.
+
+## 7. The host's service (6a-5)
+
+`nix/host/README.md` ("The node") says what a person sets. Why it is as it is:
+
+- **A unit of the user, in the user's own folder.** So `switch` can start it with no root. NixOS'
+  `systemd.user.services` would give the unit to every user of the host. The module links it, and the user
+  lingers, so it starts at boot. After a rebuild a running node keeps its old service until it stops.
+- **`Restart=always` but for exit 3.** That is a host with no release yet, which waits for its first switch.
+  So 6a-4 must start the service when it is not running. launchd has no such rule: it tries every 10 s.
+- **A pause of 2 s between two starts**, since a good release has no count and the keeper then waits for
+  nothing. `switch` does not pay it: a start that somebody asks for has no pause. launchd's own is 10 s.
+- **`KillMode=mixed` and not `process`.** The agents are in scopes of their own, so systemd may kill all
+  that is left of the service. When the keeper alone is killed, that is its node too. On macOS only the
+  keeper's watcher does it.
+- **Where an agent leaves the service.** `Holder.hold/4` starts each agent's holder, and the agent's own
+  commands are its children. With `scope: :systemd_user` that start is a `systemd-run --user --scope`. One
+  that fails refuses the start by name, `{:scope, output}` or `{:scope_loaded, unit}`, and never holds the
+  agent without a scope. With `scope: :none` the agent would be in the service, so `Deploy.Service`
+  refuses a node with that config when it runs in `caf-node.service`. A job that the instance sends to the
+  host comes over ssh and is in no unit of the node.
+- **The keeper's shell** is bash from the nix store on both systems, 5.3p20, and so is the tests' bash.
+- **A test on a real user systemd** (`node_service_test.exs`) runs the keeper as a unit with the module's
+  stop settings, and a stand-in node that holds an agent as `Holder` does. A stop of the unit, and a KILL
+  of the keeper alone, each end the node and leave the agent. An agent with no scope ends with the unit.
+- **launchd**, by its manual and not tried: when a job's process ends, it kills what is left in the job's
+  process group, unless `AbandonProcessGroup` is set. It is set. The holder makes a session of its own,
+  which is another process group, so an agent is outside in either case. What the key saves is the
+  keeper's watcher, which must outlive a keeper that was killed. The first real Mac must show both.
+- **One pin of Claude Code**, `nix/host/claude-code.nix`, which `devenv.nix` reads too. The host gets the
+  release that the tests ran with. It is the one unfree package, and only it is allowed.
+
+What holds it: `nixos-node` and `darwin-node` read the two services and show that eight wrong settings are
+refused. shellcheck reads the scripts. `systemd-analyze --user verify` read the unit by hand and named no
+fault in it, while it named both faults put in a copy. No service was started, on Linux or on macOS.
 
 ## The questions, and what was decided
 

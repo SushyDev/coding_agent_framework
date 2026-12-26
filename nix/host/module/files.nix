@@ -30,7 +30,15 @@ let
     systemLinks
   ]
   ++ lib.optional (cfg.postgres.enable && cfg.postgres.package != null) cfg.postgres.package
-  ++ lib.optional cfg.wireguard.enable fpkgs.wireguard-tools;
+  ++ lib.optional cfg.wireguard.enable fpkgs.wireguard-tools
+  # An agent's own program, and what the build of a release runs beside coreutils and git (`Deploy.Build`).
+  # nix and the app's toolchain come with `packages`.
+  ++ lib.optionals cfg.node.enable [ cfg.node.claudeCode fpkgs.gnugrep fpkgs.findutils hookGap ];
+
+  # What a person measures a switch with.
+  hookGap = fpkgs.writeScriptBin "caf-hook-gap" (
+    "#!${fpkgs.bash}/bin/bash\n" + builtins.readFile ../node/caf-hook-gap.sh
+  );
 
   # `locale` alone: glibc's on Linux, macOS's from its adv_cmds, as in devenv.nix. The whole
   # package would also bring ldd, iconv and the rest.
