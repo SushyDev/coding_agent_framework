@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   alias CodingAgentFramework.{HeadlessStandIn, Link, Sessions, SessionsSetup, Store, Stream, Tmux}
   alias CodingAgentFramework.Sessions.{Orders, Table}
+  alias CodingAgentFramework.Stream.Fold
 
   setup {SessionsSetup, :sessions}
 
@@ -189,6 +190,86 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert %{outcome: {2, "unknown"}, body: %{"reason" => "no_first_event"}} = fact(facts, 2)
   end
 
+  # PassedOver.tla. The test plays `Stream` for two of the nodes, so a word they give is lost.
+  test "a resume goes on past a message that was lost, also when a restart lost the word", ctx do
+    dies = Path.join(ctx.dir, "dies")
+    File.write!(dies, "#!#{program!(:sh)}\nexit 3\n")
+    File.chmod!(dies, 0o755)
+    [lost, next] = [Stream.uuid(), Stream.uuid()]
+    {claude, gate} = gated(ctx, dies)
+    node = start_node(ctx, launch: launches(ctx, claude))
+    order(ctx, 1, "start", start(lost))
+    # It dies only once its message is marked, else there is none to pass over.
+    cues_until(ctx, node, fn -> outcome(ctx, lost) == :writing end)
+    stop_supervised!(Sessions.Node)
+    File.write!(gate, "")
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    # `Cues` hands `Sessions` the stream's cue in an app; it finds the program gone.
+    cue = fn -> Sessions.cue(ctx.sessions, %{topic: "stream:test"}) end
+    read = fn -> {:ok, {row(ctx).status, outcome(ctx, lost)}} end
+    {:ok, _} = await_cued(ctx.sessions, cue, read, &(&1 == {"stopped", :undelivered}))
+    session = row(ctx).session_id
+
+    # No word goes while the outcome can't be stored.
+    me = self()
+
+    refuse = fn _fun ->
+      send(me, :refused)
+      {:refused, {:sqlite, :busy}}
+    end
+
+    node = start_node(ctx, stream: me, write: refuse, again_after: 60_000)
+    assert_receive :refused, scaled(5_000)
+    settled(node)
+    assert :sys.get_state(node).jobs == %{}
+    refute_received {:"$gen_call", _, _}
+    stop_supervised!(Sessions.Node)
+
+    node = start_node(ctx, stream: me, again_after: 60_000)
+    assert_receive {:"$gen_call", from, {:pass_over, ^session, ^lost}}, scaled(5_000)
+    assert marks(ctx) == [[1, "settled"]]
+    assert %{outcome: {1, "unknown"}} = fact(facts(ctx), 1)
+
+    # One that is not taken is given again, but only later.
+    GenServer.reply(from, {:unknown, :store_busy})
+    read? = fn -> match?(%{jobs: jobs, due: false} when jobs == %{}, :sys.get_state(node)) end
+    {:ok, _} = await(fn -> if read?.(), do: {:ok, :read} end, scaled(5_000))
+    refute_received {:"$gen_call", _, _}
+    send(node, :again)
+    assert_receive {:"$gen_call", _, {:pass_over, ^session, ^lost}}, scaled(5_000)
+    stop_supervised!(Sessions.Node)
+    refute Fold.passed?(fold(ctx, session), lost)
+
+    # On a host both read one clock, and this one was moved.
+    node = start_node(ctx, clock: fn -> Agent.get(ctx.clock, & &1) end)
+    order(ctx, 2, "start", %{start(next) | "resume" => session}, "d1", 2)
+    facts = facts_until(ctx, node, &(told?(&1, "turn", 1) && fact(&1, 2)))
+    assert %{outcome: {2, "done"}} = fact(facts, 2)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{next}"]
+    assert Fold.passed?(fold(ctx, session), lost)
+    refute told?(facts, "late", 1)
+  end
+
+  test "a first message that goes in after its start's deadline is told late", ctx do
+    {claude, gate} = gated(ctx, ctx.claude)
+    node = start_node(ctx, launch: launches(ctx, claude))
+    first = Stream.uuid()
+    order(ctx, 1, "start", start(first))
+    cues_until(ctx, node, fn -> match?(%{viewer: v} when v != nil, row(ctx)) end)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "unknown"}} = fact(facts, 1)
+    refute told?(facts, "late", 1)
+
+    File.write!(gate, "")
+    facts = facts_until(ctx, node, &told?(&1, "turn", 1))
+
+    assert [%{kind: "late", body: %{"message" => ^first}}] =
+             Enum.filter(facts, &(&1.kind == "late"))
+
+    assert length(for %{about: 1} <- facts, do: 1) == 1
+  end
+
   # The rows are as `Sessions` leaves them when it lost a start whose program died (`interrupted`):
   # which of its two halves the program reached can't be timed from here.
   test "a refused start says that a process ran only when one did", ctx do
@@ -277,6 +358,13 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
   defp db(ctx), do: Path.join(ctx.dir, "caf.db")
   defp row(ctx), do: Table.get(ctx.table, "test", "d1")
+  defp fold(ctx, session), do: Stream.Table.get(ctx.db, "test", session)
+
+  defp outcome(ctx, uuid) do
+    with %{session_id: session} when session != nil <- row(ctx),
+         %{} = fold <- fold(ctx, session),
+         do: Fold.outcome(fold, uuid)
+  end
 
   defp start_node(ctx, more \\ []) do
     me = self()

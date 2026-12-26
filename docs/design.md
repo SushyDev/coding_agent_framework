@@ -5629,7 +5629,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   started by a node yet. It carries out the instance's starts, messages and ends, one at a time for
   each agent. It stores a mark before each act, and each order gets one outcome: `done`, `refused` or
   `unknown`. An `unknown` is never tried again: after one of an end, the process may still run on that
-  host. The outcome, the facts it makes due and what was told are one commit.
+  host. The outcome, the facts it makes due and what was told are one commit. A message that did not
+  go in is passed over once its outcome is stored (`PassedOver.tla`), so a resume goes on without it.
+  If it turns up after all, the node tells the instance with a `late` fact.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The

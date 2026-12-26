@@ -518,6 +518,31 @@ defmodule CodingAgentFramework.StreamFoldTest do
     assert :ok = Fold.check(Fold.again(%{ended | gone: true}), {:message, "m2", ""})
   end
 
+  # PassedOver.tla: Word, TurnsUp.
+  test "a message passed over keeps nothing out, and is delivered if it turns up" do
+    lost =
+      Fold.mark(Fold.new(), {:message, "m1", "hi"}, "", 0) |> Fold.exit_seen(fn _ -> false end)
+
+    passed = lost |> Fold.again() |> Fold.pass_over("m1")
+    assert Fold.check(passed, {:message, "m2", "x"}) == :ok
+    assert Fold.check(passed, {:message, "m1", "hi"}) == :ok
+    assert Fold.check(passed, {:end_session, "e1"}) == :ok
+    # A second resume keeps it.
+    assert Fold.outcome(passed, "m1") == :undelivered
+    again = Fold.exit_seen(passed, fn _ -> true end) |> Fold.again()
+    assert Fold.passed?(again, "m1")
+
+    replay = %{"type" => "user", "isReplay" => true, "uuid" => "m1"}
+    assert Fold.outcome(Fold.event(passed, replay), "m1") == :delivered
+    result = %{"type" => "result", "result" => "ok", "user_message_uuids" => ["m1"]}
+    assert {:result, %{text: "ok"}} = Fold.outcome(Fold.event(passed, result), "m1")
+
+    # Only an undelivered one is passed over. The workstation's stays in the way until it goes again.
+    writing = Fold.mark(Fold.new(), {:message, "m1", "hi"}, "", 0)
+    assert Fold.pass_over(writing, "m1") == writing
+    assert Fold.outcome(Fold.event(Fold.again(lost), replay), "m1") == :undelivered
+  end
+
   test "an end waits for a message under way or found undelivered; a used uuid is refused" do
     writing = Fold.mark(Fold.new(), {:message, "m1", ""}, "x\n", 0) |> Map.put(:idle, true)
     assert {:refused, :message_waiting} = Fold.check(writing, {:end_session, "e1"})

@@ -110,6 +110,22 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
     end
   end
 
+  # PassedOver.tla, `TellsLate`.
+  test "a message that turns up after its outcome is told late, once, before its turn" do
+    lost =
+      Fold.mark(Fold.new(), {:message, "u1", "x"}, "", 0) |> Fold.exit_seen(fn _ -> false end)
+
+    passed = lost |> Fold.again() |> Fold.pass_over("u1")
+    {facts, told} = due(%{"unsure" => ["u0", "u1"]}, now(%{}, passed))
+    assert kinds(facts) == ["agent"]
+
+    {[late, turn], told} = due(told, now(%{}, result(passed, "done", ["u1"])))
+    assert %{kind: "late", fence: 2, body: %{"message" => "u1"}} = late
+    refute is_map_key(late, :about)
+    assert turn.body["messages"] == ["u1"]
+    assert told["unsure"] == ["u0"]
+  end
+
   describe "gone" do
     test "comes after the report of the last turn, once for a run" do
       lived = Fold.new() |> message("u1") |> result("done", ["u1"]) |> message("u2")

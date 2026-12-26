@@ -8,6 +8,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
   in the order they are stored:
 
   - `agent`: the agent's row, when what it says changed;
+  - `late`: a message whose order was `refused` or `unknown` reads as delivered after all
+    (`model/tla/PassedOver.tla`);
   - `turn`: one for each turn of the session that ended, with its report;
   - `gone`: once for each run, after the report of its last turn. It is due when the process is over
     and its log is read to the end, and each order that was begun has its outcome. A run whose start
@@ -39,7 +41,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
         }
   @typedoc """
   What was told of an agent: the last `agent` body, the session whose turns were told with their
-  ids, and the run (`start_order`) that was told gone. JSON, as its row in the node's store.
+  ids, the run (`start_order`) that was told gone, and `unsure`, the messages with another outcome
+  than `done`, which `Sessions.Node` stores with that outcome. JSON, as its row in the node's store.
   """
   @type told :: %{optional(String.t()) => term}
 
@@ -76,7 +79,7 @@ defmodule CodingAgentFramework.Sessions.Facts do
 
       fence ->
         {bodies, told} =
-          Enum.flat_map_reduce([&agent/2, &turns/2, &gone/2], told, fn due, told ->
+          Enum.flat_map_reduce([&agent/2, &late/2, &turns/2, &gone/2], told, fn due, told ->
             due.(told, now)
           end)
 
@@ -100,6 +103,16 @@ defmodule CodingAgentFramework.Sessions.Facts do
     if told["agent"] == body,
       do: {[], told},
       else: {[{"agent", body}], Map.put(told, "agent", body)}
+  end
+
+  defp late(told, now) do
+    case Enum.split_with(told["unsure"] || [], &Orders.delivered?(now, &1)) do
+      {[], _} ->
+        {[], told}
+
+      {late, unsure} ->
+        {for(uuid <- late, do: {"late", %{"message" => uuid}}), Map.put(told, "unsure", unsure)}
+    end
   end
 
   defp turns(told, %{fold: nil}), do: {[], told}

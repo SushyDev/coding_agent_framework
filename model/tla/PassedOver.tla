@@ -1,0 +1,341 @@
+----------------------------- MODULE PassedOver -----------------------------
+(***************************************************************************)
+(* A message that did not go in, and the session that goes on without it,  *)
+(* on another host (F-891, unit 4). A resume keeps a session's messages.   *)
+(* On the workstation Mailbox sends an undelivered one again, and Stream   *)
+(* lets no other message in before it. A node never sends one again, so    *)
+(* there the old message is passed over. The rules:                        *)
+(*                                                                         *)
+(* 1. Stream passes over a message only at the node's word. The node gives *)
+(*    it once the message's outcome is stored: not because time passed,    *)
+(*    and not because a resume came.                                       *)
+(* 2. A word is owed while Stream's row says undelivered and the message's *)
+(*    order has its outcome. Both are stored, so a node that starts again  *)
+(*    reads which words it owes. Stream answers a word given twice as it   *)
+(*    did the first. No start and no message of the agent goes on while a  *)
+(*    word is owed.                                                        *)
+(* 3. A message passed over is not delivered, and Stream does not send it  *)
+(*    again. The instance may, by a new order.                             *)
+(* 4. The node stores which messages had another outcome than `done`, in   *)
+(*    the commit of that outcome. If one of them reads as delivered later, *)
+(*    the node tells it once, as a late fact.                              *)
+(* 5. The instance gives a message back to the mail by itself only when it *)
+(*    was refused. After `unknown` only a person sends it again.           *)
+(* 6. At a late fact the instance takes the message out of the mail, as    *)
+(*    delivered. If another agent has it by then, it can't be taken back:  *)
+(*    the sender is told that it went in twice.                            *)
+(*                                                                         *)
+(* Models CodingAgentFramework.Stream and Stream.Fold (the state of a      *)
+(* message), Sessions.Orders and Sessions.Node (the outcome and the word)  *)
+(* and Sessions.Facts (the late fact). Sessions.Hosts, on the instance's   *)
+(* side, does not exist yet.                                               *)
+(*                                                                         *)
+(* What it abstracts. One session on the node, and one other agent that    *)
+(* takes a message at once. How a line is spooled, claimed and judged is   *)
+(* StreamLink.tla's: here a line that was claimed, with no evidence when   *)
+(* its process ends, is `unknown`, and any other is `refused`. That orders *)
+(* and facts cross once and in turn is Link.tla's. The order of two        *)
+(* messages is Link.tla's too. The first message of a run, which its start *)
+(* carries, is a message like any other here. Its order may be `unknown`   *)
+(* while the process lives, at the start's deadline (SettlesEarly).        *)
+(*                                                                         *)
+(* A text turns up late in two ways. The process of a start that is        *)
+(* `unknown` takes it after all. Or a later run brings up a line that was  *)
+(* claimed and left no evidence (TurnsUp): that is not known to happen,    *)
+(* and a step here lets it. The session's transcript has the text then, so *)
+(* Claude Code drops a line of the same uuid (Stream.tla, DropMsg).        *)
+(*                                                                         *)
+(* Fairness: the steps of the node, of Stream and of the instance. None    *)
+(* for an exit, a resume, a restart, a deadline, a person, or a text that  *)
+(* turns up.                                                               *)
+(*                                                                         *)
+(* Break: "none" is the design. Every other value changes one rule and has *)
+(* a Break_PassedOver_<value>.cfg that TLC must fail.                      *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS
+    MaxMsgs,     \* messages, 1..MaxMsgs
+    MaxHands,    \* orders for one message to this session
+    MaxResumes,  \* resumes of the session
+    MaxRestarts, \* restarts of the node
+    Break        \* "none", or the rule changed (see Breaks)
+
+Breaks == {
+    "none",
+    "NoWord",           \* the node gives no word, and an old message stays in the way
+    "WordFirst",        \* the word is given before the outcome is stored
+    "WordLost",         \* that a word is owed is in memory only, and a restart loses it
+    "StartFirst",       \* a start does not wait for the word that is owed
+    "PassedIsDone",     \* a message passed over reads as delivered
+    "LateSilent",       \* a text that turned up late is told to nobody
+    "LateLost",         \* which messages may turn up is in memory only, and a restart loses it
+    "LateStaysInMail",  \* at a late fact the message stays in the mail
+    "TwiceSilent",      \* a late fact on a message that another agent has is dropped
+    "UnknownIsBack"     \* the instance gives a message back to the mail after `unknown`
+}
+
+ASSUME Break \in Breaks
+ASSUME \A c \in {MaxMsgs, MaxHands, MaxResumes, MaxRestarts} : c \in Nat
+
+Msgs == 1..MaxMsgs
+
+VARIABLES
+    \* the instance's tables
+    mail,      \* m -> "due" (in the mail), "sent" (an order), "other" (another agent has it),
+               \*      "done", or "unknown" (the sender is told so)
+    hands,     \* m -> the orders written for it
+    lateKnown, \* the messages whose late fact is applied
+    twiceTold, \* the messages whose sender knows that they went in twice
+    \* the link: the facts on their way, oldest first
+    facts,
+    \* the node
+    up, restarts,
+    ord,       \* table: m -> its order: "none", "stored", "begun", "handed", "settled"
+    unsure,    \* table: the messages settled as other than `done`, and not told as late
+    mem,       \* memory: the messages settled in this run of the node (for WordLost)
+    \* Stream's table: m -> "none", "writing", "undelivered", "delivered", "passed"
+    fold,
+    \* the session
+    alive, resumes,
+    line,      \* m -> its line: "none", "spooled", "claimed"
+    limbo,     \* the messages whose claimed line left no evidence: their text may turn up
+    heard,     \* the messages the transcript holds
+    \* ghosts
+    turns,     \* m -> how often this session took it
+    others,    \* m -> how often another agent took it
+    judged,    \* the messages that had an outcome other than `done`
+    byPerson,  \* the messages that a person sent again
+    blocked    \* the messages refused because an old one was in the way
+
+instance == <<mail, hands, lateKnown, twiceTold>>
+node == <<up, restarts, ord, unsure, mem>>
+session == <<alive, resumes, line, limbo, heard>>
+ghosts == <<turns, others, judged, byPerson, blocked>>
+vars == <<instance, facts, node, fold, session, ghosts>>
+
+Init ==
+    /\ mail = [m \in Msgs |-> "due"] /\ hands = [m \in Msgs |-> 0]
+    /\ lateKnown = {} /\ twiceTold = {} /\ facts = <<>>
+    /\ up = TRUE /\ restarts = 0 /\ ord = [m \in Msgs |-> "none"] /\ unsure = {} /\ mem = {}
+    /\ fold = [m \in Msgs |-> "none"]
+    /\ alive = TRUE /\ resumes = 0 /\ line = [m \in Msgs |-> "none"] /\ limbo = {} /\ heard = {}
+    /\ turns = [m \in Msgs |-> 0] /\ others = [m \in Msgs |-> 0]
+    /\ judged = {} /\ byPerson = {} /\ blocked = {}
+
+-----------------------------------------------------------------------------
+(* The instance *)
+
+\* An order for this session. One message has one order at a time.
+Sends(m) ==
+    /\ mail[m] = "due" /\ hands[m] < MaxHands /\ ord[m] \in {"none", "settled"}
+    /\ mail' = [mail EXCEPT ![m] = "sent"] /\ hands' = [hands EXCEPT ![m] = @ + 1]
+    /\ ord' = [ord EXCEPT ![m] = "stored"]
+    /\ UNCHANGED <<lateKnown, twiceTold, facts, up, restarts, unsure, mem, fold, session, ghosts>>
+
+\* A message that came back goes to another agent, which takes it.
+SendsElsewhere(m) ==
+    /\ mail[m] = "due" /\ hands[m] > 0
+    /\ mail' = [mail EXCEPT ![m] = "other"] /\ others' = [others EXCEPT ![m] = @ + 1]
+    /\ UNCHANGED <<hands, lateKnown, twiceTold, facts, node, fold, session, turns, judged, byPerson,
+                   blocked>>
+
+\* A person reads that the outcome is unknown, and sends the message again.
+PersonSends(m) ==
+    /\ mail[m] = "unknown"
+    /\ mail' = [mail EXCEPT ![m] = "due"] /\ byPerson' = byPerson \union {m}
+    /\ UNCHANGED <<hands, lateKnown, twiceTold, facts, node, fold, session, turns, others, judged,
+                   blocked>>
+
+Applies ==
+    /\ facts # <<>> /\ facts' = Tail(facts)
+    /\ LET k == Head(facts)[1]
+           m == Head(facts)[2]
+       IN /\ mail' = [mail EXCEPT ![m] =
+                CASE k = "done" -> "done"
+                  [] k = "refused" -> "due"
+                  [] k = "unknown" -> IF Break = "UnknownIsBack" THEN "due" ELSE "unknown"
+                  [] k = "late" -> IF @ \in {"due", "unknown"} /\ Break # "LateStaysInMail"
+                                     THEN "done" ELSE @]
+          /\ lateKnown' = IF k = "late" THEN lateKnown \union {m} ELSE lateKnown
+          /\ twiceTold' = IF k = "late" /\ mail[m] = "other" /\ Break # "TwiceSilent"
+                            THEN twiceTold \union {m} ELSE twiceTold
+    /\ UNCHANGED <<hands, node, fold, session, ghosts>>
+
+-----------------------------------------------------------------------------
+(* The node *)
+
+\* The words that the node owes Stream, read from the two tables.
+Owed == {m \in Msgs : /\ fold[m] = "undelivered" /\ ord[m] = "settled"
+                      /\ Break # "NoWord" /\ (Break = "WordLost" => m \in mem)}
+
+InTheWay(m) == \E o \in Msgs \ {m} : fold[o] = "undelivered"
+
+\* Stream lets a message in once no other one is under way or in the way.
+Begins(m) ==
+    /\ up /\ alive /\ ord[m] = "stored" /\ Owed = {}
+    /\ fold[m] \in {"none", "passed"}
+    /\ \A o \in Msgs \ {m} : fold[o] \notin {"writing", "undelivered"}
+    /\ ~(Break = "PassedIsDone" /\ fold[m] = "passed")
+    /\ ord' = [ord EXCEPT ![m] = "begun"]
+    /\ fold' = [fold EXCEPT ![m] = "writing"] /\ line' = [line EXCEPT ![m] = "spooled"]
+    /\ UNCHANGED <<instance, facts, up, restarts, unsure, mem, alive, resumes, limbo, heard,
+                   ghosts>>
+
+Handed(m) ==
+    /\ up /\ ord[m] = "begun" /\ line[m] = "claimed"
+    /\ ord' = [ord EXCEPT ![m] = "handed"]
+    /\ UNCHANGED <<instance, facts, up, restarts, unsure, mem, fold, session, ghosts>>
+
+Delivered(m) == fold[m] = "delivered" \/ (Break = "PassedIsDone" /\ fold[m] = "passed")
+
+\* The outcome that the rows say, or "none" while they do not say it.
+Judged(m) ==
+    IF Delivered(m) THEN "done"
+    ELSE IF alive THEN IF ord[m] = "stored" /\ InTheWay(m) THEN "refused" ELSE "none"
+    ELSE IF ord[m] = "stored" \/ fold[m] \in {"none", "passed"} THEN "refused"
+    ELSE IF line[m] = "claimed" THEN "unknown" ELSE "refused"
+
+\* One commit: the outcome, its fact, and whether the message may still turn up.
+Settle(m, outcome) ==
+    /\ ord' = [ord EXCEPT ![m] = "settled"] /\ mem' = mem \union {m}
+    /\ facts' = Append(facts, <<outcome, m>>)
+    /\ unsure' = IF outcome = "done" THEN unsure \ {m} ELSE unsure \union {m}
+    /\ judged' = IF outcome = "done" THEN judged ELSE judged \union {m}
+    /\ blocked' = IF alive /\ outcome = "refused" THEN blocked \union {m} ELSE blocked
+    /\ UNCHANGED <<instance, up, restarts, fold, session, turns, others, byPerson>>
+
+Settles(m) ==
+    /\ up /\ ord[m] \in {"stored", "begun", "handed"} /\ Judged(m) # "none"
+    /\ Settle(m, Judged(m))
+
+\* The deadline of a start passes, and its first message has no replay. The process lives on.
+SettlesEarly(m) ==
+    /\ up /\ alive /\ ord[m] \in {"begun", "handed"} /\ fold[m] = "writing"
+    /\ Settle(m, "unknown")
+
+\* Stream takes the word, one commit of its own. It changes only a message found undelivered, so
+\* a word given twice says the same.
+Word(m) ==
+    /\ up
+    /\ \/ m \in Owed
+       \/ Break = "WordFirst" /\ ~alive /\ fold[m] = "undelivered"
+    /\ fold' = [fold EXCEPT ![m] = "passed"]
+    /\ UNCHANGED <<instance, facts, node, session, ghosts>>
+
+\* One commit: the late fact, and that it is told.
+TellsLate(m) ==
+    /\ up /\ m \in unsure /\ Delivered(m) /\ Break # "LateSilent"
+    /\ facts' = Append(facts, <<"late", m>>) /\ unsure' = unsure \ {m}
+    /\ UNCHANGED <<instance, up, restarts, ord, mem, fold, session, ghosts>>
+
+NodeDies ==
+    /\ up /\ restarts < MaxRestarts
+    /\ up' = FALSE /\ restarts' = restarts + 1 /\ mem' = {}
+    /\ unsure' = IF Break = "LateLost" THEN {} ELSE unsure
+    /\ UNCHANGED <<instance, facts, ord, fold, session, ghosts>>
+
+NodeStarts ==
+    /\ ~up /\ up' = TRUE
+    /\ UNCHANGED <<instance, facts, restarts, ord, unsure, mem, fold, session, ghosts>>
+
+-----------------------------------------------------------------------------
+(* The session *)
+
+\* A claim command took the line. It needs no node.
+Claims(m) ==
+    /\ alive /\ fold[m] = "writing" /\ line[m] = "spooled"
+    /\ line' = [line EXCEPT ![m] = "claimed"]
+    /\ UNCHANGED <<instance, facts, node, fold, alive, resumes, limbo, heard, ghosts>>
+
+\* The process takes the line, and Stream reads its replay. A text that the transcript has is
+\* dropped, with a replay and no turn.
+Takes(m) ==
+    /\ up /\ alive /\ fold[m] = "writing" /\ line[m] = "claimed"
+    /\ fold' = [fold EXCEPT ![m] = "delivered"]
+    /\ turns' = IF m \in heard THEN turns ELSE [turns EXCEPT ![m] = @ + 1]
+    /\ heard' = heard \union {m} /\ limbo' = limbo \ {m}
+    /\ UNCHANGED <<instance, facts, node, alive, resumes, line, others, judged, byPerson, blocked>>
+
+\* The text of an old line turns up in a later run, and Stream reads it. A new order for the same
+\* message may be under way then: its uuid is the same, so it is delivered.
+TurnsUp(m) ==
+    /\ up /\ alive /\ m \in limbo
+    /\ limbo' = limbo \ {m} /\ heard' = heard \union {m}
+    /\ turns' = [turns EXCEPT ![m] = @ + 1] /\ fold' = [fold EXCEPT ![m] = "delivered"]
+    /\ UNCHANGED <<instance, facts, node, alive, resumes, line, others, judged, byPerson, blocked>>
+
+\* The process ends, and Stream reads its log to the end. What has no evidence is undelivered.
+Exits ==
+    /\ up /\ alive /\ alive' = FALSE
+    /\ fold' = [m \in Msgs |-> IF fold[m] = "writing" THEN "undelivered" ELSE fold[m]]
+    /\ limbo' = limbo \union {m \in Msgs : fold[m] = "writing" /\ line[m] = "claimed"}
+    /\ UNCHANGED <<instance, facts, node, resumes, line, heard, ghosts>>
+
+\* The instance writes a resume once each order before it has its outcome (Link.tla, rule 10).
+Resumes ==
+    /\ up /\ ~alive /\ resumes < MaxResumes
+    /\ \A m \in Msgs : mail[m] # "sent"
+    /\ Owed = {} \/ Break = "StartFirst"
+    /\ alive' = TRUE /\ resumes' = resumes + 1
+    /\ UNCHANGED <<instance, facts, node, fold, line, limbo, heard, ghosts>>
+
+-----------------------------------------------------------------------------
+
+Next ==
+    \/ Applies \/ NodeDies \/ NodeStarts \/ Exits \/ Resumes
+    \/ \E m \in Msgs :
+         \/ Sends(m) \/ SendsElsewhere(m) \/ PersonSends(m) \/ Begins(m) \/ Handed(m) \/ Settles(m)
+         \/ SettlesEarly(m) \/ Word(m) \/ TellsLate(m) \/ Claims(m) \/ Takes(m) \/ TurnsUp(m)
+
+Fairness ==
+    /\ WF_vars(Applies) /\ WF_vars(NodeStarts)
+    /\ \A m \in Msgs : /\ WF_vars(Begins(m)) /\ WF_vars(Handed(m)) /\ WF_vars(Settles(m))
+                       /\ WF_vars(Word(m)) /\ WF_vars(TellsLate(m))
+                       /\ WF_vars(Claims(m)) /\ WF_vars(Takes(m))
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+-----------------------------------------------------------------------------
+(* What must hold *)
+
+TypeOK ==
+    /\ mail \in [Msgs -> {"due", "sent", "other", "done", "unknown"}]
+    /\ hands \in [Msgs -> 0..MaxHands]
+    /\ up \in BOOLEAN /\ restarts \in 0..MaxRestarts
+    /\ ord \in [Msgs -> {"none", "stored", "begun", "handed", "settled"}]
+    /\ fold \in [Msgs -> {"none", "writing", "undelivered", "delivered", "passed"}]
+    /\ alive \in BOOLEAN /\ resumes \in 0..MaxResumes
+    /\ line \in [Msgs -> {"none", "spooled", "claimed"}]
+    /\ \A s \in {unsure, mem, lateKnown, twiceTold, limbo, heard, judged, byPerson, blocked} :
+         s \subseteq Msgs
+
+\* No message is kept out by an old one.
+NoneBlocked == blocked = {}
+
+\* A message is passed over only once its outcome is stored.
+PassedHasOutcome == \A m \in Msgs : fold[m] = "passed" => m \in judged
+
+\* What reads as delivered was taken, here or by the other agent.
+DoneIsTrue == \A m \in Msgs : mail[m] = "done" => turns[m] + others[m] > 0
+
+\* This session takes no message twice.
+OnceHere == \A m \in Msgs : turns[m] <= 1
+
+\* A message goes in twice only when a person sent one again whose outcome was unknown.
+TwiceOnlyByPerson == \A m \in Msgs : turns[m] + others[m] > 1 => m \in byPerson
+
+\* Once the instance knows that a text turned up, it sends that message no more.
+NoSendAfterLate ==
+    [][\A m \in lateKnown : hands'[m] = hands[m] /\ others'[m] = others[m]]_vars
+
+\* The sender of each message learns what became of it.
+SenderKnows == \A m \in Msgs : mail[m] = "sent" ~> mail[m] # "sent"
+
+\* A sender who was told `unknown` is told when the message turns up after all.
+LateIsTold == \A m \in Msgs : (mail[m] = "unknown" /\ turns[m] > 0) ~> mail[m] # "unknown"
+
+\* A message that went in twice is told to its sender.
+TwiceIsTold == \A m \in Msgs : turns[m] + others[m] > 1 ~> m \in twiceTold
+
+=============================================================================

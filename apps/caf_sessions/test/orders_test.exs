@@ -98,7 +98,8 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
     test "waits until the log of the run before it is read to the end" do
       ended = %{row("stopped") | start_order: "2:1:1"}
       assert judged(start(), nil, view(ended, fold("u9"))) == :wait
-      assert {:act, {:start, _}} = judged(start(), nil, view(ended, lost("u9")))
+      over = Fold.pass_over(lost("u9"), "u9")
+      assert {:act, {:start, _}} = judged(start(), nil, view(ended, over))
     end
 
     test "is judged by its own row" do
@@ -164,11 +165,31 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
       end
     end
 
-    test "goes again after a resume under its own uuid, and another is refused behind it" do
-      resumed = Fold.again(lost("u1"))
-      view = view(row("running"), resumed)
+    test "goes again after a resume under its own uuid" do
+      view = view(row("running"), Fold.again(lost("u1")))
       assert judged(message(1, "u1"), nil, view) == {:act, {:message, "u1", "hi"}}
-      assert judged(message(1, "u2"), nil, view) == {:refused, {:undelivered, "u1"}}
+      passed = %{view | fold: Fold.pass_over(view.fold, "u1")}
+      assert judged(message(1, "u1"), nil, passed) == {:act, {:message, "u1", "hi"}}
+      # Begun again and never marked again: the old mark says nothing of this order.
+      over = view(row("stopped"), Fold.pass_over(lost("u1"), "u1"))
+      assert judged(message(1, "u1"), @begun, over) == {:refused, :no_process}
+    end
+
+    # PassedOver.tla, `Owed`.
+    test "that is lost is passed over once its order has its outcome, before all else" do
+      view = view(row("stopped"), lost("u1"))
+      orders = [message(1), %{start() | n: 2}]
+      assert {:settle, 1, :unknown, _} = Orders.next(orders, %{1 => @handed}, view)
+      settled = %{1 => %{@handed | state: :settled}}
+      assert Orders.next(orders, settled, view) == {:word, "u1"}
+      # The instance applied the outcome, so the order is gone.
+      assert Orders.next([%{start() | n: 2}], %{}, view) == {:word, "u1"}
+      assert Orders.next([], %{}, view) == {:word, "u1"}
+
+      passed = %{view | fold: Fold.pass_over(view.fold, "u1")}
+      assert {:act, 2, {:start, _}} = Orders.next(orders, settled, passed)
+      lives = view(row("running"), Fold.again(passed.fold))
+      assert Orders.next([message(3, "u2")], %{}, lives) == {:act, 3, {:message, "u2", "hi"}}
     end
 
     test "once handed lets the next order look, which waits for its turn" do
