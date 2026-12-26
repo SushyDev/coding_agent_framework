@@ -4,12 +4,14 @@ defmodule CodingAgentFramework.NodeTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
+  import ExUnit.CaptureLog
 
+  doctest CodingAgentFramework.HostLinks
   doctest CodingAgentFramework.NodeRules
   doctest CodingAgentFramework.ToolHooks
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Host, Link, LinkPair, Logins}
-  alias CodingAgentFramework.{Accounts, Accounts.Declared, Accounts.LiveKeys, Prompts}
+  alias CodingAgentFramework.{Config, HeadlessStandIn, Host, HostLinks, Link, LinkPair, Logins}
+  alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
 
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
@@ -403,12 +405,17 @@ defmodule CodingAgentFramework.NodeTest do
     %{"mac" => %{host: host, dir: "/var/lib/caf/fw", pool: true, node: node, lend: lend}}
   end
 
-  test "an instance that lends a login has one part more, and is refused a loan of none", ctx do
+  # What an instance needs beside its hosts, once one of them has a node.
+  defp noded(hosts), do: [hosts: hosts, pool: %{revision: "abc"}, commit: "c1"]
+
+  test "an instance that lends a login has two parts more, and is refused a loan of none", ctx do
     lend = ["work"]
-    pool = %{revision: "abc"}
-    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), hosts: lending(lend), pool: pool)
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(lending(lend)))
+    parts = order(start(c))
     # A node's host is a pool host, which has a beat.
-    assert Enum.sort(order(start(c)) -- @before_split) == [:lender, {:beat, "mac"}]
+    assert Enum.sort(parts -- @before_split) == [:lender, :links, {:beat, "mac"}]
+    # Last, so its end restarts no other part.
+    assert List.last(parts) == :links
 
     fields = Map.from_struct(c)
 
@@ -424,7 +431,7 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   test "a host's entry names its node's home, in one form", ctx do
-    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), pool: %{revision: "abc"})
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(%{}))
     with_hosts = &Config.new(%{Map.from_struct(c) | hosts: &1})
     longest = "/" <> String.duplicate("n", 68)
     assert {:ok, _} = with_hosts.(lending(["work"], %{home: longest}))
@@ -436,6 +443,10 @@ defmodule CodingAgentFramework.NodeTest do
 
     assert with_hosts.(lending(["work"], %{home: longest <> "n"})) ==
              {:refused, {:bad, :hosts, {"mac", {:node, {:longer_than, 69}}}}}
+
+    # The two ends of a link compare their builds.
+    none = %{Map.from_struct(c) | hosts: lending(["work"]), commit: nil}
+    assert Config.new(none) == {:refused, {:bad, :commit}}
 
     # A host that is not the module's has no node.
     other = put_in(lending(["work"])["mac"].host, Host.ssh("mac", "/ssh", "me@mac", "/kill"))
@@ -520,6 +531,247 @@ defmodule CodingAgentFramework.NodeTest do
     assert Logins.Hosts.rows(db) == %{}
   end
 
+  # An ssh that runs `line`, a line of the shell, for the link's netcat, and answers every other
+  # command as a host that is away.
+  defp ssh(dir, host, line) do
+    path = Path.join(dir, "ssh-#{host}")
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    for word; do last=$word; done
+    case $last in *#{Host.caf_path()}/nc*) #{line} ;; esac
+    exit 255
+    """)
+
+    File.chmod!(path, 0o755)
+    Host.ssh(host, path, "caf@#{host}", program!(:kill))
+  end
+
+  # The three processes of one host.
+  defp three(links, host) do
+    for part <- [:heard, :link, :carrier] do
+      {:ok, pid} = Link.Hosts.part(links, host, part)
+      pid
+    end
+  end
+
+  # The row of `host`, once it is as `ready` says. Each change of it is cued.
+  defp row_when(c, host, ready) do
+    {:ok, rows} = CodingAgentFramework.host_links(c.instance)
+    row = Enum.find(rows, &(&1.host == host))
+
+    if ready.(row), do: row, else: cued(c, host, ready, row)
+  end
+
+  # The same, but a cue comes first.
+  defp cued(c, host, ready, row \\ nil) do
+    receive do
+      {:caf_cue, %{topic: "links"}} -> row_when(c, host, ready)
+    after
+      scaled(10_000) -> flunk("no more cue of the links, and the row was #{inspect(row)}")
+    end
+  end
+
+  # Ends the host's `Link` again and again, until its processes stay down.
+  defp spend(links, host) do
+    case Link.Hosts.part(links, host, :link) do
+      {:ok, pid} ->
+        ref = Process.monitor(pid)
+        Process.exit(pid, :kill)
+        assert_receive {:DOWN, ^ref, _, _, _}, scaled(5_000)
+
+        await(fn ->
+          case Link.Hosts.part(links, host, :link) do
+            {:ok, ^pid} -> :not_yet
+            {:refused, :starting} -> :not_yet
+            {:ok, next} -> {:ok, next}
+            {:refused, {:ended, _, _}} -> {:ok, :ended}
+          end
+        end)
+
+        spend(links, host)
+
+      {:refused, {:ended, _, _}} ->
+        :ok
+    end
+  end
+
+  test "a host whose link ends for good leaves every other process, until a person starts it",
+       ctx do
+    away = fn name, more ->
+      host = ssh(ctx.dir, name, "exit 255")
+      {name, Map.merge(%{host: host, dir: "/var/lib/caf/fw"}, more)}
+    end
+
+    node = %{pool: true, node: @node}
+    hosts = Map.new([away.("linux", node), away.("mac", node), away.("old", %{})])
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
+    sup = start(c)
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links"])
+    # Its ssh ended, and the row says so.
+    dialed = &match?(%{state: :running, dial: {:ok, %{last: why}}} when why != nil, &1)
+    for host <- ["linux", "mac"], do: row_when(c, host, dialed)
+
+    parts = CodingAgentFramework.parts(sup)
+    linux = three(parts.links, "linux")
+    log = capture_log(fn -> spend(parts.links, "mac") end)
+    assert log =~ "link: mac is down"
+
+    ended = &match?(%{state: {:ended, _last, _at}, heard: nil, link: nil, dial: nil}, &1)
+    row_when(c, "mac", ended)
+    assert CodingAgentFramework.parts(sup) == parts
+    assert three(parts.links, "linux") == linux
+
+    start = &CodingAgentFramework.start_host_link(c.instance, &1, "sam")
+    assert start.("mac") == {:ok, :running}
+    assert %{link: {:ok, %{state: _}}} = row_when(c, "mac", dialed)
+    assert CodingAgentFramework.parts(sup) == parts
+
+    assert {:ok, [%{actor: "sam", act: "start_link", outcome: "verified"}]} =
+             Acts.rows(parts.acts, target: "host:mac")
+
+    # Each of these is refused, and starts nothing.
+    assert start.("mac") == {:refused, :running}
+    assert start.("old") == {:refused, :no_node}
+    assert start.("box") == {:refused, :unknown_host}
+    assert {:ok, [_]} = Acts.rows(parts.acts, target: "host:mac")
+  end
+
+  test "an instance whose hosts have no node has no links", ctx do
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(c)
+    assert CodingAgentFramework.host_links(c.instance) == {:ok, []}
+
+    assert CodingAgentFramework.start_host_link(c.instance, "mac", "sam") ==
+             {:refused, :unknown_host}
+  end
+
+  # Both homes are here, and only the ssh between them is a stand-in: it runs the real netcat on
+  # the socket that the node opened.
+  defp linked(ctx) do
+    node = node_config(ctx.dir, "mac")
+    start(node)
+    socket = Link.Listener.path(node.home)
+    # The command that ssh was given names the same socket.
+    line = "case $last in *#{socket}*) exec #{program!(:nc)} -N -U #{socket} ;; esac"
+    entry = %{host: ssh(ctx.dir, "mac", line), dir: "/var/lib/caf/fw", pool: true}
+    hosts = %{"mac" => Map.put(entry, :node, %{home: node.home})}
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
+    parts = CodingAgentFramework.parts(start(c))
+    {:ok, %{ref: ref}} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
+    row_when(c, "mac", &up?/1)
+    %{node: node, c: c, parts: parts, ref: ref}
+  end
+
+  defp up?(row),
+    do: match?(%{heard: {:ok, %{state: :heard}}, link: {:ok, %{state: :up}}}, row)
+
+  test "the end of a connection is cued, and so are a dial that fails and the next hello", ctx do
+    %{node: node, c: c, ref: ref} = linked(ctx)
+    # From here on only what is new is heard: `Cues` has sent every cue of the first hello by the
+    # time it answers this.
+    :ok = CodingAgentFramework.unsubscribe(c.instance, ref)
+    old_cues()
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links"])
+
+    # That the host is unheard is cued as well, 15 s after the cut. So each row here must still say
+    # that it is heard, or that cue could stand in for the one that is missing.
+    stop(node)
+    cut = &match?(%{heard: {:ok, %{state: :heard}}, dial: {:ok, %{cuts: 1}}}, &1)
+    cued(c, "mac", cut)
+    failed = &(cut.(&1) and match?(%{dial: {:ok, %{last: {:no_node, _}}}}, &1))
+    row_when(c, "mac", failed)
+    start(node)
+    cued(c, "mac", &up?/1)
+  end
+
+  defp old_cues do
+    receive do
+      {:caf_cue, _} -> old_cues()
+    after
+      0 -> :ok
+    end
+  end
+
+  test "what a person reads of a link is cued, and a row on its way is not" do
+    changed = %{topic: "links", ids: ["mac"]}
+    own = %{topic: "logins:mac"}
+
+    for event <- [
+          :running,
+          :ended,
+          {:heard, {:unheard, 5}},
+          {:heard, {:heard, 5}},
+          {:link, {:state, :up}},
+          {:link, {:state, {:stuck, 3, :bad_login}}},
+          {:carrier, {:cut, 1, {:no_node, ""}, 500}}
+        ],
+        do: assert({event, HostLinks.cue({"mac", event})} == {event, changed})
+
+    assert HostLinks.cue({"mac", {:link, {:cue, own}}}) == own
+
+    # The end of a connection reaches the carrier too, which says why.
+    for event <- [
+          {:link, {:took, 3}},
+          {:link, {:said, 3}},
+          {:link, {:cut, :no_answer}},
+          {:carrier, {:hello, 1}}
+        ],
+        do: assert({event, HostLinks.cue({"mac", event})} == {event, nil})
+  end
+
+  test "a node's facts reach the instance's tables over its ssh, and one it refuses is in sight",
+       ctx do
+    %{c: c, parts: parts} = linked(ctx)
+
+    # The node checks its login once the link is up, and the inbox asks for it.
+    await(fn ->
+      case Prompts.read(parts.prompts, kind: "login") do
+        {:ok, [%{id: "login:mac:work:" <> _}]} = asked -> asked
+        other -> {:not_yet, other}
+      end
+    end)
+
+    {:ok, link} = Link.Hosts.part(parts.links, "mac", :link)
+    order = start_order("d1")
+    assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [order]))
+    assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d1"]}}, scaled(10_000)
+    {:ok, db} = Sessions.Hosts.open(Path.join(c.home, "caf.db"))
+    assert %{start_outcome: "refused"} = Sessions.Hosts.agent(db, "mac", "d1")
+
+    # An order that went past `Sessions.Hosts`, so its outcome is of an agent nobody knows.
+    assert {:ok, [2]} = Link.write(link, [start_order("d2")])
+    stuck = &match?(%{link: {:ok, %{state: {:stuck, _, {:not_ordered, "d2", 1}}}}}, &1)
+    assert %{state: :running, heard: {:ok, %{state: :heard}}} = row_when(c, "mac", stuck)
+  end
+
+  test "a fact goes to the tables of its kind, and one of no kind is refused", ctx do
+    path = Path.join(ctx.dir, "ws.db")
+    {:ok, _} = Logins.Table.open(path)
+    {:ok, db} = Sessions.Hosts.open(path)
+    fact = &%{kind: &1, n: 1, agent: "d1", fence: 1, body: &2, order: nil}
+    tell = &HostLinks.apply_fact(db, "ws", "mac", &1)
+
+    login = fact.("login", %{"account" => "work", "state" => "logged_in"})
+    assert tell.(login) == {:ok, [], [%{topic: "logins:mac"}]}
+    assert tell.(fact.("accounts", %{"accounts" => ["work"]})) == {:ok, [], []}
+    running = fact.("agent", %{"status" => "running"})
+    assert tell.(running) == {:refused, {:not_ordered, "d1", 1}}
+    assert tell.(fact.("news", %{})) == {:refused, {:unknown_kind, "news"}}
+    # Facts of the workstation itself, of either kind.
+    for own <- [login, running],
+        do: assert(HostLinks.apply_fact(db, "mac", "mac", own) == {:refused, {:own_host, "mac"}})
+
+    # A node's new store numbers from 1 again: the login takes the next word of it, and an end goes
+    # out for the agent.
+    [_] = Sessions.Hosts.orders(db, "mac", [start_order("d1")])
+    cue = %{topic: "host_agents:mac", ids: ["d1"]}
+    assert tell.(running) == {:ok, [], [cue]}
+    assert tell.(login) == {:ok, [], []}
+    assert {:ok, [%{agent: "d1", kind: "end", fence: 1}], [^cue]} = HostLinks.lost(db, "mac", [])
+    assert tell.(login) == {:ok, [], [%{topic: "logins:mac"}]}
+  end
+
   # No cue comes for it: nothing on the node changed when the order arrived.
   test "a node carries out an order of its instance, and refuses a start with no checkout", ctx do
     me = self()
@@ -533,8 +785,11 @@ defmodule CodingAgentFramework.NodeTest do
 
     pair = pair(ctx.dir, "mac", ws, nil, hears)
     LinkPair.carry_all(pair)
-    first = %{"uuid" => Stream.uuid(), "text" => "Fix it."}
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1")])
+    assert %{kind: "refused", body: %{"reason" => "no_checkout"}} = outcome(pair, 1)
+  end
 
+  defp start_order(agent) do
     body = %{
       "commit" => "c1",
       "account" => "work",
@@ -545,12 +800,10 @@ defmodule CodingAgentFramework.NodeTest do
       "permission_mode" => "auto",
       "viewer" => [200, 50],
       "variables" => %{},
-      "first" => first
+      "first" => %{"uuid" => Stream.uuid(), "text" => "Fix it."}
     }
 
-    order = %{agent: "d1", kind: "start", fence: 1, body: body}
-    assert {:ok, [1]} = Link.write(pair.link, [order])
-    assert %{kind: "refused", body: %{"reason" => "no_checkout"}} = outcome(pair, 1)
+    %{agent: agent, kind: "start", fence: 1, body: body}
   end
 
   # Brings lines over until the instance took the outcome of order `n`.
