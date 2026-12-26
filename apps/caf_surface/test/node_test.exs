@@ -440,8 +440,57 @@ defmodule CodingAgentFramework.NodeTest do
     assert Logins.Hosts.rows(db) == %{}
   end
 
+  # No cue comes for it: nothing on the node changed when the order arrived.
+  test "a node carries out an order of its instance, and refuses a start with no checkout", ctx do
+    me = self()
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    # The instance's side of these facts is not built yet: the test hears them.
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, nil, hears)
+    LinkPair.carry_all(pair)
+    first = %{"uuid" => Stream.uuid(), "text" => "Fix it."}
+
+    body = %{
+      "commit" => "c1",
+      "account" => "work",
+      "project" => "app",
+      "branch" => "app/fix",
+      "model" => "opus",
+      "parent" => "main",
+      "permission_mode" => "auto",
+      "viewer" => [200, 50],
+      "variables" => %{},
+      "first" => first
+    }
+
+    order = %{agent: "d1", kind: "start", fence: 1, body: body}
+    assert {:ok, [1]} = Link.write(pair.link, [order])
+    assert %{kind: "refused", body: %{"reason" => "no_checkout"}} = outcome(pair, 1)
+  end
+
+  # Brings lines over until the instance took the outcome of order `n`.
+  defp outcome(%{link: link, node: node} = pair, n) do
+    LinkPair.carry_all(pair)
+
+    receive do
+      {:fact, %{order: %{n: ^n}} = fact} ->
+        fact
+
+      {:link_out, from, line} when from in [link, node] ->
+        send(self(), {:link_out, from, line})
+        outcome(pair, n)
+    after
+      scaled(5_000) -> flunk("the node told no outcome")
+    end
+  end
+
   # A node, and the instance's end of its link on the instance's own file.
-  defp pair(dir, host, ws, c \\ nil) do
+  defp pair(dir, host, ws, c \\ nil, applies \\ nil) do
     me = self()
     parts = CodingAgentFramework.parts(start(c || node_config(dir, host)))
 
@@ -449,7 +498,7 @@ defmodule CodingAgentFramework.NodeTest do
       path: Path.join(ws.home, "caf.db"),
       commit: "c1",
       host: host,
-      apply: &Logins.Hosts.apply_fact(&1, ws.workstation, host, &2),
+      apply: applies || (&Logins.Hosts.apply_fact(&1, ws.workstation, host, &2)),
       lost: fn db, _orders -> Logins.Hosts.lost(db, host) end,
       notify: &send(me, {:link, &1})
     ]

@@ -1676,6 +1676,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # permission prompt (F-190).
     "stream" => [
       :sessions,
+      # A node carries out the instance's orders by what its rows say (F-891).
+      :orders,
       :delegates,
       :mailbox,
       :mover,
@@ -1686,6 +1688,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     ],
     "tmux" => [:sessions, :recoveries],
     "sessions" => [
+      :orders,
       :delegates,
       :mailbox,
       :ends,
