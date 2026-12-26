@@ -25,6 +25,10 @@ defmodule CodingAgentFramework.Runs.Follow do
       `interrupted`, or no row) decides only once it lasted `:grace` ms (`RunFollow.tla`'s
       `miss`).
 
+  The job it reads is the last one of the run that was sent (F-913, `LostJob.tla`'s `Adopt`), not
+  always the one the row names: a run that lost its job asks for a new one, and that request may
+  be withdrawn, or cut with its stream, with nothing sent. A rerun's job is the row's.
+
   The job rows `lost`, `refused` and `interrupted` are trusted as no record: `Jobs` writes them
   only once it took the job's fence, so that job never starts after.
 
@@ -689,15 +693,19 @@ defmodule CodingAgentFramework.Runs.Follow do
     look(jobs, row)
   end
 
+  # F-913, `LostJob.tla`'s `Adopt`: the run's job is the last one sent. The row may name a request
+  # that was withdrawn, or cut with its stream, while an older job runs on. A rerun's job is not
+  # under the run's id in `Jobs`, so only the row names it.
   defp current(jobs, row, rows) do
-    sent = Enum.reject(rows, &(&1.state in ~w(asked interrupted refused)))
+    sent = Enum.filter(rows, &sent?/1)
 
     case {row.state, newest(row.id, sent), newest(row.id, rows)} do
       {"queued", nil, _} ->
         :queued
 
       {_, job, newest} ->
-        id = row.job || (job && job.id) || (newest && newest.id)
+        last = if row.reruns == 0 and job, do: job.id
+        id = last || row.job || (newest && newest.id)
         settled = if id, do: Jobs.settle(jobs, id), else: {:refused, {:no_job, row.id}}
         read(jobs, row, rows, settled)
     end
@@ -735,6 +743,10 @@ defmodule CodingAgentFramework.Runs.Follow do
     next = rows |> Enum.map(&nth(row.id, &1.id)) |> Enum.max(fn -> 0 end)
     {:none, proof, "#{row.id}-#{next + 1}"}
   end
+
+  # `began` says that the start was sent, whatever came of it.
+  defp sent?(%{began: at}) when is_integer(at), do: true
+  defp sent?(job), do: job.state not in ~w(asked interrupted refused)
 
   defp newest(_run, []), do: nil
   defp newest(run, rows), do: Enum.max_by(rows, &nth(run, &1.id))

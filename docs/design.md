@@ -591,7 +591,8 @@ framework's hooks deciding:
     is waited on first, within the same wait, until `Copies` answers that it is free
     (`Copies.await_free/3`, F-746), and then asked again; once the wait runs out, the run is
     refused with the holder and its time named. The run's end is `Jobs.result/2`'s, a
-    lost job's late end stale under the newer fence. A pool run is never ended `host_away` at
+    lost job's late end stale under the newer fence. A lost job whose host answers again before
+    the next one is sent is the run's again (F-913, below). A pool run is never ended `host_away` at
     the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
     (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run. A job refused
     before its command ran on its granted host says why first (F-629, `StatedEnd`): `caf-run:
@@ -3265,7 +3266,14 @@ any reply does (new-4).
     one again (`Jobs.await/3`): its end is the run's, with its fetch. The withdrawal and the
     send are each one step in `Jobs`' process, so the first wins. The step that writes the send
     asks each older job of the run to stop, in one transaction; it is stopped once its host
-    answers. `Runs.Remote` does not go back yet: that is F-913's next unit.
+    answers. `Runs.Remote` reads the lost job on its host at each tick while the new one is not
+    sent (`Jobs.settle/2`). Read running or ended, it is followed again: `caf-run: following
+    <job> on <host> again`, its log from where it stopped, then its files and its exit. A job
+    with no record left on its host is not gone back to: its row reads `lost`, which is the
+    run's end, so the new job is refused `run_ended` and the run ends `lost`, exit 69 (F-913's
+    new-4). While the lost job's lease holds a unit the new request waits for, each wait line
+    ends with `; the run's own lost job <job> on <host> holds <unit>`. After a restart
+    `Runs.Follow` reads the last job sent, whatever request its row names.
   - **The workstation as a pool member** (F-619, `Pool.tla`'s shape "ws", `GrantWs`,
     `WsRoomHolds`, `LandingNotPassed`). The config's workstation entry may say `pool: true`, with
     `has:` labels (`Config`'s `workstation_pool`), beside at least one pool host. The grant then

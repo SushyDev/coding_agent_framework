@@ -67,6 +67,14 @@ defmodule CodingAgentFramework.Runs.Remote do
       the copy's turn is free, in a process of its own so the beats, a stop and a cancel go on.
       The note says `turn free`. A stop meanwhile tells the wrapper to ask again.
 
+  **A lost job that comes back** (F-913, `model/tla/LostJob.tla`). The lost job may run on, and it
+  keeps its lease. So while the new job is not sent, the lost one is read on its host at each
+  tick, one read at a time. Read running or ended, it is the run's again: `Jobs.withdraw/2` takes
+  the new request back, the stream says `note following <job> on <host> again`, the log goes on
+  from where it stopped, and `Jobs.await/3` waits for its end and brings its files. With no
+  record of it left on its host, the run keeps its new request. Once the new job is sent, the
+  lost one is asked to stop, and the run never goes back to it.
+
   The job asks with `local:`, the wrapper's own holder (F-619): when the pool grants the
   workstation, a member too, `Jobs.run/6` answers `{:ok, %{local: lease}}` with nothing sent,
   and the stream ends `granted <lease id>`, as for a local run: the wrapper runs the command
@@ -93,8 +101,10 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   `{:unknown, {:held, fence}}` (an operator's hold of the host asked its work to end, F-465)
   ends the run `ended unknown lost held` (69), and it is not asked again.
-  `{:refused, {:run_ended, job}}`, or a run that has its end before it asks again, ends with
-  the run's end as `Jobs.result/2` reads it, `ended unread <code> fetch not_fetched late` (69). Past the
+  `{:refused, {:run_ended, job}}`, or a run that has its end before it asks again: the job that
+  reached it is followed again, as above, so its log and files come too. When its host does not
+  answer, the run ends as `Jobs.result/2` reads it, `ended unread <code> fetch not_fetched late`
+  (69). Past the
   caller's wait it ends `refused pool_deadline -` (75) when nothing of the run may run, and
   `ended unknown lost` (69) once a job of it was lost, as does any refusal after that. Its log
   reads that fail never end it at `away:` (F-387's new-1): it waits for `Jobs.run/6`'s answer,
@@ -171,7 +181,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   **A wait says so** (F-874). Each `say:` ms (60 000) that the job has not started, the stream
   has one `note` line: the time waited from the run's first ask, and why: the queue has not read
   the request, the place it was read at, its grant's copy not ready, the copy's turn, or `Jobs`
-  not answering. The wrapper prints it. It is no sign of a start and moves no bound.
+  not answering. The wrapper prints it. It is no sign of a start and moves no bound. When a lease
+  of the run's own lost job holds a unit the request waits for (`Scheduler.view/2`), the line ends
+  with `; the run's own lost job <job> on <host> holds <unit>` (F-913).
 
   **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
   (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
@@ -256,6 +268,8 @@ defmodule CodingAgentFramework.Runs.Remote do
       st = Map.merge(st, %{follow: follower(opts), timeout: run_timeout(ask, opts)})
       # F-874: the job's row as last read while it waits, and when the next line says why.
       st = Map.merge(st, %{row: nil, say: now() + Map.get(opts, :say, @say)})
+      # F-913: where a read of the lost job's host answers, and the process of the last one.
+      st = Map.merge(st, %{lost_reads: Process.alias(), reading: nil})
 
       conn =
         case next(st) do
@@ -291,7 +305,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp begin(st, ask, n, opts) do
     case ask[:pool] do
       %{} = pool ->
-        send_job(%{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil})}, opts)
+        send_job(%{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil, back: nil})}, opts)
 
       _ when n == 1 ->
         send_job(st, opts)
@@ -445,6 +459,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   # dropped, since the drain takes the leave as that answer.
   defp leave(st) do
     if st.follow, do: Follow.detach(st.follow, st.run)
+    # A read of the lost job's host still under way answers nobody from here.
+    Process.unalias(st.lost_reads)
     untold()
     unfollow(st)
   end
@@ -454,6 +470,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp untold do
     receive do
       {:caf_runs_job, _id, _what} -> untold()
+      {:caf_runs_lost, _id, _read} -> untold()
+      # The answer of a request withdrawn just before it answered.
+      {:remote, _id, _answer} -> untold()
       # Sent before the detach, to a stream that had ended by itself.
       {:caf_runs_cancel, _from, _ref} -> untold()
     after
@@ -481,6 +500,9 @@ defmodule CodingAgentFramework.Runs.Remote do
       # Told before the answer by the same process, so read before it.
       {:caf_runs_job, id, what} ->
         loop(if(id == st.id, do: job_told(st, what), else: st), opts)
+
+      {:caf_runs_lost, id, read} ->
+        lost_read(st, opts, id, read)
 
       # A stop (F-354): the run's process ends with no cancel, so the job runs on, its row owed
       # and its slot held, as a restart leaves them; the wrapper reads its end unknown, or that
@@ -515,7 +537,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   defp tick(st, opts) do
     with {:ok, st} <- start(st),
-         {:ok, st} <- away(read(st, opts)),
+         {:ok, st} <- away(read(read_lost(st), opts)),
          {:ok, st} <- say(st, opts),
          do: beat(st, opts)
   end
@@ -530,7 +552,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     if now() >= st.say do
       st = %{st | say: now() + Map.get(opts, :say, @say)}
       waited = div(st.ask.total - (st.deadline - now()), 1000)
-      send_text(st, "note #{st.id} waited #{waited} s: #{waits(st)}\n")
+      send_text(st, "note #{st.id} waited #{waited} s: #{waits(st)}#{own_lease(st, opts)}\n")
     else
       {:ok, st}
     end
@@ -546,6 +568,28 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   defp waits(%{queued: %{position: n} = queued}),
     do: "the queue read its request at position #{n}#{Runs.Plug.why_queued(queued[:barred])}"
+
+  # F-913, `LostJob.tla`'s `Say`: the run's own lost job holds a unit its request waits for, which
+  # nobody else will give back, so the line names it. A read with no answer says nothing.
+  defp own_lease(%{pool: %{back: %{id: lost, host: host}}} = st, opts) do
+    with scheduler when scheduler != nil <- opts.scheduler.(),
+         {:ok, view} <- Scheduler.view(scheduler, owner: st.ask.agent, limit: 200),
+         %{why: {:full, keys}} <- Enum.find(view.waiting, &(&1.id == "job:" <> st.id)),
+         %{units: units} <- Enum.find(view.leases, &(&1.request == "job:" <> lost)),
+         [_ | _] = own <- Enum.filter(resources(keys), &is_map_key(units, &1)) do
+      "; the run's own lost job #{lost} on #{host} holds " <> Enum.join(own, ", ")
+    else
+      _ -> ""
+    end
+  end
+
+  defp own_lease(_st, _opts), do: ""
+
+  # The resource of a share, such as `{:long, r}`, is `r`.
+  defp resources(keys), do: keys |> Enum.map(&resource/1) |> Enum.uniq()
+
+  defp resource({_share, r}), do: r
+  defp resource(r), do: r
 
   # A pool run's host away does not end it (F-387's new-1, `RemotePlace.tla`'s `Regrant`): its
   # reads go on, and `Jobs.run/6` answers once the host answers or its lease is lost.
@@ -647,14 +691,20 @@ defmodule CodingAgentFramework.Runs.Remote do
         again(st, opts, "placement #{Runs.Plug.word(why)}")
 
       {:unknown, {:lost, _}} when pool != nil ->
-        again(st, opts, {:lost, st.host})
+        again(st, opts, :lost)
+
+      # F-913: the host answered a read, and was gone again before the job was waited for.
+      :unreached ->
+        if match?({:ok, %{}}, Jobs.result(st.jobs, pool.run)),
+          do: result(st),
+          else: again(st, opts, :lost)
 
       # F-465: an operator's hold ended the job on its host; the run is not asked again.
       {:unknown, {:held, _}} ->
         last(st.conn, "ended unknown lost held")
 
       {:refused, {:run_ended, _}} when pool != nil ->
-        result(st)
+        run_ended(st, opts)
 
       # Once a job of the run may still run, nothing refused now says that nothing ran.
       {:refused, _} when pool != nil and pool.lost != nil ->
@@ -915,22 +965,32 @@ defmodule CodingAgentFramework.Runs.Remote do
   # The run asks the pool again, as its next job (F-366's new-5, F-371's new-3): never once the
   # run has its end, which is then the wrapper's, and never past the caller's deadline. A job
   # lost may still run, so past the deadline its end is unknown, not refused.
+  #
+  # F-913: what the run needs to go back to a job it lost is kept with it (`back`): the job, its
+  # host, and how far its log was read.
   defp again(st, opts, why) do
-    {lost, why} =
+    {pool, why} =
       case why do
-        {:lost, host} -> {st.id, "lost on #{host}"}
-        why -> {st.pool.lost, why}
+        :lost ->
+          host = if st.started, do: st.host, else: host(st)
+          back = %{id: st.id, host: host, started: st.started, offset: st.offset, rest: st.rest}
+          {%{st.pool | lost: st.id, back: back}, "lost on #{host}"}
+
+        why ->
+          {st.pool, why}
       end
 
+    st = %{st | pool: pool}
+
     cond do
-      match?({:ok, %{}}, Jobs.result(st.jobs, st.pool.run)) ->
-        result(st)
+      match?({:ok, %{}}, Jobs.result(st.jobs, pool.run)) ->
+        run_ended(st, opts)
 
       now() >= st.deadline ->
-        done(st, if(lost, do: "ended unknown lost", else: "refused pool_deadline -"))
+        done(st, if(pool.lost, do: "ended unknown lost", else: "refused pool_deadline -"))
 
       true ->
-        pool = %{st.pool | n: st.pool.n + 1, lost: lost}
+        pool = %{pool | n: pool.n + 1}
 
         case send_text(st, "note #{st.id} #{why}; asking the pool again\n") do
           {:ok, st} -> loop(send_job(%{st | pool: pool}, opts), opts)
@@ -938,6 +998,101 @@ defmodule CodingAgentFramework.Runs.Remote do
         end
     end
   end
+
+  # F-913, `LostJob.tla`'s `Back`: while the new job is not sent, the lost job is read on its host,
+  # one read at a time, in a process of its own, since a read of a host that is away takes its
+  # whole bound. `Jobs.settle/2` tells a job alive or ended from one with no record left, which
+  # is not gone back to. Its row then reads `lost`, an end of the run to `Jobs`, so the new job is
+  # refused `run_ended` and the run ends `lost` (F-913's new-4).
+  #
+  # Whether one is under way is asked of its process at each tick, so one that ended with no answer
+  # is read again. A monitor's `DOWN` could reach this process after the run, at the listener's
+  # next request.
+  defp read_lost(%{started: false, sending: false, pool: %{back: %{}}} = st) do
+    if st.reading != nil and Process.alive?(st.reading) do
+      st
+    else
+      {to, jobs, id} = {st.lost_reads, st.jobs, st.pool.back.id}
+      %{st | reading: spawn(fn -> send(to, {:caf_runs_lost, id, Jobs.settle(jobs, id)}) end)}
+    end
+  end
+
+  defp read_lost(st), do: st
+
+  defp lost_read(
+         %{started: false, sending: false, pool: %{back: %{id: id}}} = st,
+         opts,
+         id,
+         {:ok, %{state: state}}
+       ) do
+    if state in ~w(running exited timedout) do
+      # The withdrawal and the send are one step each in `Jobs`, so the first of them wins.
+      case Jobs.withdraw(st.jobs, st.id) do
+        {:ok, :withdrawn} ->
+          abandon(st)
+          go_back(st, opts)
+
+        # It was sent in this moment, or its row is not written yet: the next tick reads again.
+        _sent_or_unread ->
+          loop(st, opts)
+      end
+    else
+      loop(%{st | pool: %{st.pool | back: nil}}, opts)
+    end
+  end
+
+  defp lost_read(st, opts, _id, _unread), do: loop(st, opts)
+
+  # The run holds its end. One its lost job reached while the run waited is given as if it had
+  # been followed all along, its log and its files with it (`LostJob.tla`'s `EndUnread`). A row
+  # that reads `lost` is no end to go back to. This may be read here before `lost_read/4` hears it.
+  defp run_ended(st, opts) do
+    case {st.pool.back, Jobs.result(st.jobs, st.pool.run)} do
+      {%{id: id}, {:ok, %{id: id, state: state}}} when state != "lost" -> go_back(st, opts)
+      _ -> result(st)
+    end
+  end
+
+  # The lost job is the run's again: its log goes on from where it stopped, and its end is waited
+  # for as the call that sent it did. The follow's row names it first, so a stop from here on
+  # follows the right job.
+  defp go_back(%{pool: %{back: back}} = st, opts) do
+    st = %{Map.delete(st, :turn_wait) | pool: %{st.pool | lost: nil, back: nil}}
+    st = Map.merge(st, Map.take(back, [:id, :host, :started, :offset, :rest]))
+    st = Map.merge(st, %{sending: true, queued: nil, row: nil, failing: nil})
+
+    if st.follow, do: Follow.sent(st.follow, st.run, st.id, fence(st))
+
+    {me, jobs, id} = {self(), st.jobs, st.id}
+    read = Map.get(opts, :lease_read)
+    wait = if read, do: [lease_read: read] ++ opts.sync, else: opts.sync
+    pid = spawn_link(fn -> send(me, {:remote, id, awaited(Jobs.await(jobs, id, wait))}) end)
+    st = %{st | pid: pid}
+
+    case send_text(st, "note following #{id} on #{st.host} again\n") do
+      {:ok, st} ->
+        loop(st, opts)
+
+      {:gone, st} ->
+        cut(st)
+        st.conn
+    end
+  end
+
+  defp fence(st) do
+    case Jobs.row(st.jobs, st.id) do
+      {:ok, %{lease: lease}} -> lease
+      _ -> nil
+    end
+  end
+
+  # A refusal of `Jobs.await/3` is no end of the job: one the job's row gives leaves the run to
+  # its row, and any other says that its host was not reached.
+  defp awaited({:refused, {why, _id}}) when why in ~w(cancel_asked awaited not_sent no_job)a,
+    do: {:unknown, why}
+
+  defp awaited({:refused, _host}), do: :unreached
+  defp awaited(answer), do: answer
 
   # The run's end, its job's row as `Jobs.result/2` reads it: the newest grant's end, read late,
   # so nothing is fetched. The fetch word says why (F-745): `late`, as `Jobs.read/2` names an end
