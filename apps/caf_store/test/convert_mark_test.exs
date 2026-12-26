@@ -110,6 +110,7 @@ defmodule CodingAgentFramework.ConvertMarkTest do
       end
 
     assert log =~ "store: table t stays unmarked as converted: another connection held"
+    assert log =~ ~r"so the next open scans it again, which cost \d+ ms now"
     no_table = "SELECT name FROM sqlite_master WHERE name = 'converted'"
     assert Store.query(db, no_table, []) == []
 

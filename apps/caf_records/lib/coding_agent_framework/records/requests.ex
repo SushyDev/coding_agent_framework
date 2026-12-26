@@ -114,13 +114,7 @@ defmodule CodingAgentFramework.Records.Requests do
   def ended?(src, %{session_id: sid, at: at} = r) when is_binary(sid) and is_integer(at) do
     {where, args} = session(src, r[:account], sid, [at])
 
-    sql =
-      "SELECT 1 FROM intake_events WHERE #{where} AND written_at > ?3 " <>
-        "AND (event IN ('UserPromptSubmit', 'SessionEnd') OR (event = 'Stop' AND " <>
-        "(hold IS NULL OR (hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') AND " <>
-        "instr(coalesce(decision, ''), '\"decision\":\"block\"') = 0)))) LIMIT 1"
-
-    Store.query(src.intake, sql, args) != []
+    Store.query(src.intake, statement(:ended, where), args) != []
   end
 
   def ended?(_src, _r), do: false
@@ -133,12 +127,7 @@ defmodule CodingAgentFramework.Records.Requests do
   def blocked?(src, account, sid, at, text) do
     {where, args} = session(src, account, sid, [at, text])
 
-    sql =
-      "SELECT 1 FROM intake_events WHERE #{where} AND event = 'Stop' " <>
-        "AND coalesce(held_at, written_at) >= ?3 AND hold IN ('deciding', 'answered') " <>
-        "AND instr(coalesce(decision, ''), ?4) > 0 LIMIT 1"
-
-    Store.query(src.intake, sql, args) != []
+    Store.query(src.intake, statement(:blocked, where), args) != []
   end
 
   @doc "When the session's newest prompt was written: its turn's start, or nil."
@@ -146,12 +135,38 @@ defmodule CodingAgentFramework.Records.Requests do
   def turn_start(src, account, sid) do
     {where, args} = session(src, account, sid, [])
 
-    sql =
-      "SELECT MAX(written_at) FROM intake_events WHERE #{where} " <>
-        "AND event = 'UserPromptSubmit'"
-
-    [[at]] = Store.query(src.intake, sql, args)
+    [[at]] = Store.query(src.intake, statement(:turn_start, where), args)
     at
+  end
+
+  @doc """
+  The statements `ended?/2`, `blocked?/5` and `turn_start/3` run on `intake_events`, by name and
+  account (`nil`, or one named): what a test reads the plans of.
+  """
+  @spec statements() :: [{atom, String.t() | nil, String.t()}]
+  def statements do
+    for {name, more} <- [ended: [1], blocked: [1, "t"], turn_start: []],
+        account <- [nil, "work"] do
+      {where, _args} = session(%{host: "h"}, account, "s", more)
+      {name, account, statement(name, where)}
+    end
+  end
+
+  defp statement(:ended, where) do
+    "SELECT 1 FROM intake_events WHERE #{where} AND written_at > ?3 " <>
+      "AND (event IN ('UserPromptSubmit', 'SessionEnd') OR (event = 'Stop' AND " <>
+      "(hold IS NULL OR (hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') AND " <>
+      "instr(coalesce(decision, ''), '\"decision\":\"block\"') = 0)))) LIMIT 1"
+  end
+
+  defp statement(:blocked, where) do
+    "SELECT 1 FROM intake_events WHERE #{where} AND event = 'Stop' " <>
+      "AND coalesce(held_at, written_at) >= ?3 AND hold IN ('deciding', 'answered') " <>
+      "AND instr(coalesce(decision, ''), ?4) > 0 LIMIT 1"
+  end
+
+  defp statement(:turn_start, where) do
+    "SELECT MAX(written_at) FROM intake_events WHERE #{where} AND event = 'UserPromptSubmit'"
   end
 
   defp prompts(src, past, now) do

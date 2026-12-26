@@ -777,8 +777,9 @@ defmodule CodingAgentFramework.Store do
      meanwhile. Otherwise it makes the triggers and writes this open's own token in the row.
      When the first scan found a value to convert, the claim waits for the lock as any write
      does. When it found none, the claim is tried once: if another connection holds the lock,
-     the open answers 0, leaves the table unmarked, logs a line that names the table, and the
-     next open scans again.
+     the open answers 0, leaves the table unmarked, logs a line that names the table and what
+     its scan cost, and the next open scans again. Nothing tries the mark again sooner: at a
+     table of 1,810 rows with texts of a few KB, a scan costs about 8 ms (F-917b).
   4. **Convert**, a second scan with no lock held: each value is rewritten only while it still
      holds the text that was read (`rewrite/6`), so a newer write is never undone.
   5. **Finish**: the token becomes the mark only if the row still holds this open's token. A
@@ -789,26 +790,33 @@ defmodule CodingAgentFramework.Store do
   """
   @spec convert(db, String.t(), [atom]) :: non_neg_integer
   def convert(db, table, columns) do
-    cond do
-      marked?(db, table, triggers(table, columns)) ->
+    if marked?(db, table, triggers(table, columns)) do
+      0
+    else
+      began = System.monotonic_time(:microsecond)
+      found = Enum.any?(columns, &(stale(db, table, &1) != []))
+      scan_ms = div(System.monotonic_time(:microsecond) - began, 1000)
+
+      if found,
+        do: claimed(db, table, columns, claim(db, table, columns)),
+        else: try_claim(db, table, columns, scan_ms)
+    end
+  end
+
+  # No mark is tried again later (F-917b): at today's sizes the next open's scan costs a few ms,
+  # which the line states, so a mark lost at a busy start costs no more than that.
+  defp try_claim(db, table, columns, scan_ms) do
+    case claim(db, table, columns, try: true) do
+      :busy ->
+        Logger.warning(
+          "store: table #{table} stays unmarked as converted: another connection held " <>
+            "the write lock, so the next open scans it again, which cost #{scan_ms} ms now"
+        )
+
         0
 
-      Enum.any?(columns, &(stale(db, table, &1) != [])) ->
-        claimed(db, table, columns, claim(db, table, columns))
-
-      true ->
-        case claim(db, table, columns, try: true) do
-          :busy ->
-            Logger.warning(
-              "store: table #{table} stays unmarked as converted: another connection held " <>
-                "the write lock, so the next open scans it again"
-            )
-
-            0
-
-          answer ->
-            claimed(db, table, columns, answer)
-        end
+      answer ->
+        claimed(db, table, columns, answer)
     end
   end
 

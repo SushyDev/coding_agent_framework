@@ -22,8 +22,9 @@ defmodule CodingAgentFramework.Intake.Table do
   Every read is by an index (F-314): by hold for `waiting/2`, `holds/2` and `start/3`; by
   session for `session/4`, `newest/4` and `config_changes/6`; by event for `events/4`; by
   `written_at` for `last_read/3`'s newest time; by session and time for `shown/3`'s newest
-  rows (F-318); by key or id for the rest. A file made before gains the indexes at its next
-  open, since the schema makes them `IF NOT EXISTS`.
+  rows (F-318); by host, session and time for a reader that names no account, such as
+  `Records.Requests`' session reads (F-917b); by key or id for the rest. A file made before
+  gains the indexes at its next open, since the schema makes them `IF NOT EXISTS`.
 
   A row carries marks that `shown/3` reads in place of its body (F-321): a post-tool row that
   reports a call's own time has its `tool_use_id` and `duration_ms` as columns, and a `Stop`
@@ -54,6 +55,8 @@ defmodule CodingAgentFramework.Intake.Table do
   CREATE INDEX IF NOT EXISTS intake_events_written ON intake_events (host, account, written_at);
   CREATE INDEX IF NOT EXISTS intake_events_newest
     ON intake_events (host, account, session_id, written_at);
+  CREATE INDEX IF NOT EXISTS intake_events_host_session
+    ON intake_events (host, session_id, written_at);
   CREATE TABLE IF NOT EXISTS intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS intake_stops (
     host TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT NOT NULL,
