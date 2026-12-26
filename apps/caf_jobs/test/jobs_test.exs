@@ -892,8 +892,9 @@ defmodule CodingAgentFramework.JobsTest do
 
   test "NoRunUnleased: a wrapper that finds its fence taken runs nothing", c do
     c = leased(c, %{"slot" => 1})
-    # A late start's stand-in: the fence was taken before the wrapper came to it.
-    File.mkdir_p!(Path.join(c.dir, "ws/jobs/jf.exit.fence"))
+    # A late start's stand-in: `Jobs` took the fence before the wrapper came to it.
+    File.mkdir_p!(Path.join(c.dir, "ws/jobs"))
+    File.touch!(Path.join(c.dir, "ws/jobs/jf.exit.fence"))
     assert {:unknown, :no_exit} = run(c, "jf", "test", ~w(exit 0), heavy())
     assert File.ls!(Path.join(c.dir, "pids")) == []
     assert %{state: "lost"} = row(c, "jf")
@@ -913,7 +914,7 @@ defmodule CodingAgentFramework.JobsTest do
 
     jobs = start_supervised!({Jobs, c.opts})
     assert {:ok, %{state: "refused"}} = Jobs.settle(jobs, "jn")
-    assert File.dir?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
+    assert File.regular?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
     assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
   end
 
