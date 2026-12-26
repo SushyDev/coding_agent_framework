@@ -85,7 +85,7 @@ defmodule CodingAgentFramework.HostLinks do
   end
 
   @doc "What is not known any more once a person passed over a fact: the link's `passed:`."
-  @spec passed(Store.db(), String.t(), map) :: {:ok, [map], [map]} | {:refused, term}
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [map], [map], map}
   def passed(db, host, %{kind: kind} = fact) when kind in @logins,
     do: Logins.Hosts.passed(db, host, fact)
 
@@ -159,33 +159,12 @@ defmodule CodingAgentFramework.HostLinks do
   end
 
   @doc """
-  Asks the `Link` of `host`, with `read`: `CodingAgentFramework.Link.held/1` or `passed/2`.
+  Asks the `Link` of `host`, with `ask`: `CodingAgentFramework.Link.held/1`, `pass/3` or `passed/2`.
   """
-  @spec ask(GenServer.server(), String.t(), (pid -> answer)) :: answer
-  def ask(links, host, read),
-    do: with({:ok, link} <- Link.Hosts.part(links, host, :link), do: read.(link))
-
-  @doc """
-  Passes over `fact`, the one that `host`'s link is stuck at, for `who`, as
-  `CodingAgentFramework.pass_fact/4` says. The act is claimed first, for this one refusal of the
-  fact. An act that a restart cut holds up no later one: the fact is refused again, at another time.
-  """
-  @spec pass(GenServer.server(), GenServer.server(), String.t(), map, String.t()) ::
-          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
-  def pass(links, acts, host, %{node: node, n: n} = fact, who) do
-    with {:ok, link} <- Link.Hosts.part(links, host, :link),
-         {:ok, held} <- Link.held(link),
-         %{node: ^node, n: ^n, at: at} <- held || {:refused, :not_stuck},
-         state = %{node: node, n: n, at: at},
-         {:ok, act} <- Acts.claim(acts, who, "host:#{host}", state, :pass_fact, over: :settled) do
-      answer = Link.pass(link, Map.take(fact, [:node, :n]), who)
-      Acts.answered(acts, act, answer)
-      answer
-    else
-      %{node: node, n: n} -> {:refused, {:stuck_at, %{node: node, n: n}}}
-      no -> no
-    end
-  end
+  @spec ask(GenServer.server(), String.t(), (pid -> said)) :: said
+        when said: {:ok, term} | {:refused, term} | {:unknown, term}
+  def ask(links, host, ask),
+    do: with({:ok, link} <- Link.Hosts.part(links, host, :link), do: ask.(link))
 
   defp ended(links, host) do
     with {:ok, states} <- Link.Hosts.read(links) do

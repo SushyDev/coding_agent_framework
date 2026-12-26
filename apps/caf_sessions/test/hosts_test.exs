@@ -229,13 +229,15 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       Hosts.passed(db, "mac", Map.merge(fact, Map.new(more)))
     end
 
-    @changed {:ok, [], [%{topic: "host_agents:mac", ids: ["a"]}]}
+    @cues [%{topic: "host_agents:mac", ids: ["a"]}]
 
     for kind <- ~w(agent turn gone news) do
       test "leaves the last state, as lost, until the next one: #{kind}", %{db: db} do
         ordered(db, order("start", 1))
         state(db, "running", "s:1:1")
-        assert passed(db, unquote(kind)) == @changed
+        now = %{fence: 1, status: "running", lost: true, gone: false}
+        now = Map.merge(now, %{start_outcome: nil, end_outcome: nil})
+        assert passed(db, unquote(kind)) == {:ok, [], @cues, %{agent: now}}
         assert %{status: "running", lost: true, gone: false} = agent(db)
         assert Hosts.turns(db, "mac", "a", 0, 10) == []
         assert %{status: "stopped", lost: false} = state(db, "stopped", "s:1:1")
@@ -247,20 +249,26 @@ defmodule CodingAgentFramework.SessionsHostsTest do
       ended = ordered(db, order("end", 2))
       message = ordered(db, order("message", 3))
 
-      for order <- [start, ended, message],
-          do: assert(passed(db, "done", order: order) == @changed)
+      for order <- [start, ended],
+          do: assert({:ok, [], @cues, _} = passed(db, "done", order: order))
 
+      assert {:ok, [], @cues, %{agent: %{end_outcome: "unknown"}, message: said}} =
+               passed(db, "done", order: message)
+
+      assert said == %{id: "m3", word: "unknown"}
       assert %{start_outcome: "unknown", start_reason: "passed", lost: false} = agent(db)
       assert %{end_outcome: "unknown", end_reason: "passed", end_fence: 1} = agent(db)
       assert {word(db, "m1"), word(db, "m3")} == {[{"mac", "unknown"}], [{"mac", "unknown"}]}
       # With no order there is nothing that it was the outcome of.
-      assert passed(db, "done") == {:ok, [], []}
+      assert {:ok, [], [], _} = passed(db, "done")
+      # A person goes on: each may be ordered again.
+      for order <- [ended, message, %{start | n: 4}], do: ordered(db, order)
     end
 
     test "still says of a message that it went in late", %{db: db} do
       ordered(db, order("start", 1))
       settled(db, ordered(db, order("message", 2)), "refused")
-      assert passed(db, "late", body: %{"message" => "m2"}) == @changed
+      assert {:ok, [], @cues, _} = passed(db, "late", body: %{"message" => "m2"})
       assert word(db, "m2") == [{"mac", "late"}]
       assert %{lost: false} = agent(db)
     end
@@ -268,12 +276,13 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     test "changes no row of an older fence, and writes none for an unknown agent", %{db: db} do
       ordered(db, order("start", 1))
       Hosts.fence(db, "mac", "a", 2)
-      assert passed(db, "gone") == {:ok, [], []}
+      assert {:ok, [], [], %{agent: %{fence: 2}}} = passed(db, "gone")
       assert %{lost: false} = agent(db)
 
-      assert passed(db, "gone", agent: "b") == {:ok, [], []}
+      assert passed(db, "gone", agent: "b") == {:ok, [], [], %{agent: nil}}
       start = order("start", 4, agent: "b")
-      assert {:ok, [], [%{ids: ["b"]}]} = passed(db, "done", agent: "b", order: start)
+      assert {:ok, [], [%{ids: ["b"]}], reads} = passed(db, "done", agent: "b", order: start)
+      assert reads == %{agent: nil, message: %{id: "m4", word: "unknown"}}
       assert Hosts.agent(db, "mac", "b") == nil
       assert word(db, "m4") == [{"mac", "unknown"}]
     end

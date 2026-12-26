@@ -15,7 +15,8 @@ defmodule CodingAgentFramework.LinkPair do
   def start(opts \\ []) do
     dir = TestHost.test_dir()
     none = fn _, _ -> {:ok, [], []} end
-    given = [host: "mac", apply: &apply_fact/2, lost: none, passed: none]
+    passed = fn _, _ -> {:ok, [], [], %{}} end
+    given = [host: "mac", apply: &apply_fact/2, lost: none, passed: passed]
 
     %{
       opts: %{

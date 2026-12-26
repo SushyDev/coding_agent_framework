@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Link do
     out.
   - `passed:`, `fun.(db, fact)`, is called when a person passes over a fact that `apply:` refused
     (rule 11). It writes what is not known any more. The order it was about is `unknown` now. It is
-    not called for a fact with no agent, kind or fence.
+    not called for a fact with no agent, kind or fence. It answers one more value, `{:ok, orders,
+    cues, reads}`: `reads`, a map, is what its rows say from then on, which is kept with the fact.
 
   Each answers `{:ok, orders, cues}`: the orders that follow, for `lost:` the first ones of the new
   numbering, and what to announce once all of it is saved. `{:refused, reason}` (a kind of fact
@@ -56,12 +57,13 @@ defmodule CodingAgentFramework.Link do
     UNIQUE (host, era, n));
   CREATE TABLE IF NOT EXISTS link_passed (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
     era INTEGER NOT NULL, n INTEGER NOT NULL, node TEXT NOT NULL, agent TEXT, kind TEXT,
-    fact TEXT NOT NULL, reason TEXT NOT NULL, who TEXT NOT NULL, at INTEGER NOT NULL,
+    fact TEXT NOT NULL, reason TEXT NOT NULL, reads TEXT NOT NULL, who TEXT NOT NULL,
+    at INTEGER NOT NULL,
     UNIQUE (host, era, n));
   """
   @node [:node, :era, :written, :acked, :applied]
   @order [:n, :agent, :kind, :fence, :body, :at, :outcome]
-  @passed [:id, :node, :n, :agent, :kind, :fact, :reason, :who, :at]
+  @passed [:id, :node, :n, :agent, :kind, :fact, :reason, :reads, :who, :at]
 
   # `answer` is longer than the node may take over two lines: each may wait 2 s for its store.
   @quiet [ask: 10_000, answer: 30_000]
@@ -97,24 +99,28 @@ defmodule CodingAgentFramework.Link do
   @doc """
   Passes over the fact the link is stuck at, for `who`, a person (rule 11). `fact` is `%{node, n}` of
   what `held/1` answered: a lost store numbers from 1 again, so the number alone may be another
-  fact's by then. In one commit the fact is kept whole in `link_passed`, its order is `unknown`,
-  `passed:` is called and the cursor moves past it. Then the link lets its carrier go, and the facts
-  behind it come after the next hello.
+  fact's by then. In one commit the act is kept, a row of `link_passed` with the whole fact and
+  `who`, the fact's order is `unknown`, `passed:` is called and the cursor moves past the fact. Then
+  the link lets its carrier go, and the facts behind that one come after the next hello.
 
-  Answers `{:ok, n}`; `{:refused, {:not_held, state}}` when the link is not stuck at that fact now;
-  or what `passed:` refused, and then nothing changed.
+  Answers `{:ok, n}`, and the same with no second act for a fact that was passed over before, so ask
+  again after an `unknown`. `{:refused, :not_stuck}`, or `{:refused, {:stuck_at, %{node, n}}}` for
+  another fact than the one it is stuck at now; or what `passed:` refused, and then nothing changed.
 
       {:ok, %{node: node, n: n}} = Link.held(link)
       {:ok, ^n} = Link.pass(link, %{node: node, n: n}, "sam")
   """
   @spec pass(GenServer.server(), %{node: String.t(), n: pos_integer}, String.t()) ::
           {:ok, pos_integer} | {:refused, term} | {:unknown, term}
-  def pass(link, %{node: node, n: n}, who) when is_binary(who),
-    do: Side.call(link, {:pass, node, n, who})
+  def pass(link, %{node: node, n: n}, who)
+      when is_binary(node) and is_integer(n) and is_binary(who),
+      do: Side.call(link, {:pass, node, n, who})
 
   @doc """
   The newest `limit` facts that were passed over, newest first, each `%{id, node, n, agent, kind,
-  fact, reason, who, at}`. `fact` is the whole of it, as the node sent it.
+  fact, reason, reads, who, at}`. `fact` is the whole of it, as the node sent it. `reads` is what the
+  instance's rows said right after: `order`, the number and the outcome of the order it was about,
+  and what `passed:` answered.
   """
   @spec passed(GenServer.server(), pos_integer) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -125,7 +131,7 @@ defmodule CodingAgentFramework.Link do
        fn s ->
          where = "host = ?1 ORDER BY id DESC LIMIT ?2"
          rows = Store.select(s.db, "link_passed", @passed, where, [s.host, limit])
-         for row <- rows, do: %{row | fact: JSON.decode!(row.fact)}
+         for r <- rows, do: %{r | fact: JSON.decode!(r.fact), reads: JSON.decode!(r.reads)}
        end}
     )
   end
@@ -285,22 +291,46 @@ defmodule CodingAgentFramework.Link do
   @impl true
   def pass_over(s, %{n: n, row: row} = held, who) do
     Side.atomic(s.db, fn ->
-      Store.insert(s.db, "link_passed", kept(s, held, who))
+      {orders, cues, reads} =
+        case shaped(n, row) do
+          {:ok, fact, about} -> unknown(s, fact, about)
+          {:refused, :bad_row} -> {[], [], %{}}
+        end
 
-      case shaped(n, row) do
-        {:ok, fact, about} ->
-          order = if about, do: settle(s, about, "unknown", %{"reason" => "passed"})
-          applied(s, s.passed, Map.put(fact, :order, order))
-
-        {:refused, :bad_row} ->
-          {keep(s, applied: n), []}
-      end
+      Store.insert(s.db, "link_passed", kept(s, held, reads, who))
+      {_, s} = append(s, orders)
+      {keep(s, applied: n), cues}
     end)
   end
 
-  defp kept(s, held, who) do
+  @impl true
+  def passed_over?(s, node, n) do
+    sql = "SELECT 1 FROM link_passed WHERE host = ?1 AND node = ?2 AND n = ?3"
+    Store.query(s.db, sql, [s.host, node, n]) != []
+  end
+
+  defp unknown(s, fact, about) do
+    order = if about, do: settle(s, about, "unknown", %{"reason" => "passed"})
+
+    case s.passed.(s.db, Map.put(fact, :order, order)) do
+      {:ok, orders, cues, %{} = reads} when is_list(orders) and is_list(cues) ->
+        # An order that had its outcome before keeps it.
+        now =
+          if order, do: %{order: %{n: order.n, outcome: order.outcome || "unknown"}}, else: %{}
+
+        {orders, cues, Map.merge(reads, now)}
+
+      {:refused, reason} ->
+        throw({:refused, reason})
+
+      _ ->
+        throw({:refused, :bad_answer})
+    end
+  end
+
+  defp kept(s, held, reads, who) do
     named = for c <- [:agent, :kind], do: {c, text(held.row, Atom.to_string(c))}
-    fact = [fact: Store.text(held.row), reason: inspect(held.reason)]
+    fact = [fact: Store.text(held.row), reason: inspect(held.reason), reads: Store.text(reads)]
     at = System.system_time(:millisecond)
     [host: s.host, era: s.era, n: held.n, node: s.node, who: who, at: at] ++ named ++ fact
   end

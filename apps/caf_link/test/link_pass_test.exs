@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.LinkPassTest do
 
     fn _db, fact ->
       send(me, {:passed, fact})
-      {:ok, [], [:changed]}
+      {:ok, [row("reply")], [:changed], %{agent: "lost"}}
     end
   end
 
@@ -42,7 +42,8 @@ defmodule CodingAgentFramework.LinkPassTest do
     assert %{state: :down, taken: 2} = status(pair, :link)
     assert Link.held(pair.link) == {:ok, nil}
 
-    assert [[1, "unknown", detail], [2, nil, nil]] =
+    # Order 3 is one that the owner wrote with the pass.
+    assert [[1, "unknown", detail], [2, nil, nil], [3, nil, nil]] =
              read(pair, :link, "SELECT n, outcome, detail FROM link_orders")
 
     assert detail =~ "passed"
@@ -51,6 +52,7 @@ defmodule CodingAgentFramework.LinkPassTest do
              Link.passed(pair.link, 10)
 
     assert kept.fact == held.row and kept.node == held.node
+    assert kept.reads == %{"agent" => "lost", "order" => %{"n" => 1, "outcome" => "unknown"}}
 
     # The rows behind it were sent while the link was stuck. They come again after the hello.
     pair |> connect() |> carry_all()
@@ -63,15 +65,24 @@ defmodule CodingAgentFramework.LinkPassTest do
     {pair, held} = stuck()
 
     for other <- [%{held | n: 1}, %{held | n: 3}, %{held | node: "another store"}] do
-      assert Link.pass(pair.link, other, "sam") == {:refused, {:not_held, :stuck}}
+      at = Map.take(held, [:node, :n])
+      assert Link.pass(pair.link, other, "sam") == {:refused, {:stuck_at, at}}
     end
 
     assert %{state: {:stuck, 2, _}, taken: 1} = status(pair, :link)
     connect(pair)
-    assert Link.pass(pair.link, held, "sam") == {:refused, {:not_held, :greeting}}
-    carry_all(pair)
+    assert Link.pass(pair.link, held, "sam") == {:refused, :not_stuck}
+    assert Link.passed(pair.link, 10) == {:ok, []}
+  end
+
+  test "a pass that is asked for again answers the same, and is one act" do
+    {pair, held} = stuck()
     assert Link.pass(pair.link, held, "sam") == {:ok, 2}
-    assert Link.pass(pair.link, held, "sam") == {:refused, {:not_held, :down}}
+    assert Link.pass(pair.link, held, "kim") == {:ok, 2}
+    pair = pair |> restart(:link) |> connect() |> carry_all()
+    assert Link.pass(pair.link, held, "kim") == {:ok, 2}
+    assert {:ok, [%{n: 2, who: "sam"}]} = Link.passed(pair.link, 10)
+    assert %{state: :up, taken: 3} = status(pair, :link)
   end
 
   test "a pass that its owner refuses changes nothing" do

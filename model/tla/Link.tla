@@ -73,12 +73,13 @@
 (*     fact's by then, since a lost store numbers from 1 again. The fact   *)
 (*     is kept whole with that act, and the cursor moves past it in the    *)
 (*     same transaction. What it said is not known here. So an order it    *)
-(*     was about is unknown, and its sender is told so. After any other    *)
-(*     fact of the agent's own fence the agent is shown as lost: its state,*)
-(*     its report or its end may be what was passed over. No resume and no *)
-(*     end is written for that. The pass lets the connection go, since     *)
-(*     what came behind the fact was dropped and is sent again only after  *)
-(*     a hello.                                                            *)
+(*     was about is unknown, and its sender is told so. A call is answered *)
+(*     that its outcome is not known, or the agent would wait for good.    *)
+(*     After any other fact of the agent's own fence the agent is shown as *)
+(*     lost: its state, its report or its end may be what was passed over. *)
+(*     No resume and no end is written for that. The pass lets the         *)
+(*     connection go, since what came behind the fact was dropped and is   *)
+(*     sent again only after a hello.                                      *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Link (the instance's side: the orders'      *)
 (* rows, the facts' cursor, the hello), CodingAgentFramework.Link.Node (the *)
@@ -119,8 +120,8 @@
 (* once it can. Cuts, restarts, a power loss, a lost disk, a give-up, the  *)
 (* parent's message, a call's bound and a fact that can't be taken get     *)
 (* none, and the faults are bounded. A person who is shown a stuck link    *)
-(* does act in the end: with nobody there, it stays stuck. Under HangSpec the agent may hang: what it takes, calls and    *)
-(* reports gets none either.                                               *)
+(* does act in the end: with nobody there, it stays stuck. Under HangSpec  *)
+(* the agent may hang: what it takes, calls and reports gets none either.  *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_Link_<value>.cfg that TLC must fail.                            *)
@@ -134,7 +135,7 @@ CONSTANTS
     MaxWipes,    \* times the host comes back with its store lost
     Talks,       \* what else goes on: "message" (the parent sends one), "next" (and a second
                  \*   one after it), "call" (a tool call), "stuck" (the instance can't take a
-                 \*   fact, up to twice)
+                 \*   fact), "again" (nor one after that, which may be the same one)
     GivesUp,     \* TRUE: a person may give the agent up while the link is down
     Break        \* "none", or the rule changed (see Breaks)
 
@@ -166,6 +167,7 @@ Breaks == {
     "GoneIsBack",    \* what has no outcome is written again on the word that the process is gone
     "ResumesAtOnce", \* the resume is written before the orders before it have their outcome
     "SameNode",      \* the instance does not read the node's id at the hello
+    "CallUnanswered", \* a call that was passed over gets no answer
     "PassedOpen",    \* an order whose outcome was passed over stays open
     "PassedSilent",  \* a pass over what a fact said of the agent leaves the agent as it is shown
     "NumberOnly"     \* a person passes over a fact by its number alone
@@ -173,7 +175,7 @@ Breaks == {
 
 ASSUME
     /\ {MaxCuts, MaxRestarts, MaxOffs, MaxWipes} \subseteq Nat
-    /\ Talks \subseteq {"message", "next", "call", "stuck"} /\ GivesUp \in BOOLEAN
+    /\ Talks \subseteq {"message", "next", "call", "stuck", "again"} /\ GivesUp \in BOOLEAN
     /\ Break \in Breaks
 
 \* The most orders one node is sent: start, msg, reply, start (the resume), end, and the message
@@ -428,7 +430,7 @@ AckFact ==
 \* The instance can't take the next fact, and holds it until the connection ends. The same fact may
 \* be taken after the next hello, by a new release of the instance.
 Refuse ==
-    /\ "stuck" \in Talks /\ refusals < 2
+    /\ "stuck" \in Talks /\ refusals < (IF "again" \in Talks THEN 2 ELSE 1)
     /\ conn /\ up = applied + 1 /\ ~stuck
     /\ stuck' = TRUE /\ refusals' = refusals + 1
     /\ UNCHANGED <<conn, inst, node, world, hand, wire, seen, skipped, amiss, faults, ghosts>>
@@ -441,13 +443,16 @@ Look ==
                    ghosts>>
 
 \* And passes over it, some time after. Its effect is that of an outcome that is not known, or none.
+\* A call has its answer: here one that says the outcome is not known.
 Pass ==
     /\ stuck /\ seen[2] = up /\ (seen[1] = knows \/ Break = "NumberOnly")
     /\ LET fact == facts[up]
            about == fact.o # 0 /\ Break # "PassedOpen"
-       IN /\ Effect(IF about THEN [fact EXCEPT !.k = "unknown"]
-                             ELSE [fact EXCEPT !.k = "passed", !.o = 0])
-          /\ lost' = (lost \/ (fact.o = 0 /\ fact.f = fence /\ Break # "PassedSilent"))
+           asks == fact.k = "call"
+       IN /\ Effect(CASE about -> [fact EXCEPT !.k = "unknown"]
+                      [] asks /\ Break # "CallUnanswered" -> fact
+                      [] OTHER -> [fact EXCEPT !.k = "passed", !.o = 0])
+          /\ lost' = (lost \/ (fact.o = 0 /\ ~asks /\ fact.f = fence /\ Break # "PassedSilent"))
           /\ skipped' = IF about THEN skipped \cup {fact.o} ELSE skipped
     /\ applied' = up /\ counted' = [counted EXCEPT ![up] = @ + 1]
     /\ amiss' = (amiss \/ seen[1] # knows)

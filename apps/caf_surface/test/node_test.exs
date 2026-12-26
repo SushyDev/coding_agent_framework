@@ -822,15 +822,15 @@ defmodule CodingAgentFramework.NodeTest do
     assert pass.(at) == {:ok, fact.n}
     row_when(c, "mac", &up?/1)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
-    assert pass.(at) == {:refused, :not_stuck}
+    assert pass.(%{at | n: fact.n + 1}) == {:refused, :not_stuck}
+    # Asked again, it is the same act.
+    assert pass.(at) == {:ok, fact.n}
 
-    assert {:ok, [%{who: "sam", n: n, fact: row}]} =
+    assert {:ok, [%{who: "sam", n: n, fact: row, reads: reads}]} =
              CodingAgentFramework.passed_facts(c.instance, "mac", 10)
 
     assert {n, row} == {fact.n, fact.row}
-
-    assert {:ok, [%{actor: "sam", act: "pass_fact", outcome: "verified"}]} =
-             Acts.rows(parts.acts, target: "host:mac")
+    assert %{"agent" => nil, "order" => %{"n" => 2, "outcome" => "unknown"}} = reads
 
     assert {:ok, [_]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [start_order("d3")]))
     assert_receive {:caf_cue, %{topic: "host_agents:mac", ids: ["d3"]}}, scaled(10_000)
@@ -868,8 +868,10 @@ defmodule CodingAgentFramework.NodeTest do
     assert tell.(login) == {:ok, [], [%{topic: "logins:mac"}]}
 
     # One that a person passed over goes the same way.
-    assert HostLinks.passed(db, "mac", login) == {:ok, [], [%{topic: "logins:mac"}]}
-    assert HostLinks.passed(db, "mac", running) == {:ok, [], [cue]}
+    assert {:ok, [], [%{topic: "logins:mac"}], %{logins: %{"work" => "unknown"}}} =
+             HostLinks.passed(db, "mac", login)
+
+    assert {:ok, [], [^cue], %{agent: %{lost: true}}} = HostLinks.passed(db, "mac", running)
     assert %{lost: true} = Sessions.Hosts.agent(db, "mac", "d1")
   end
 
@@ -934,7 +936,7 @@ defmodule CodingAgentFramework.NodeTest do
       host: host,
       apply: applies || (&Logins.Hosts.apply_fact(&1, ws.workstation, host, &2)),
       lost: fn db, _orders -> Logins.Hosts.lost(db, host) end,
-      passed: fn _db, _fact -> {:ok, [], []} end,
+      passed: fn _db, _fact -> {:ok, [], [], %{}} end,
       notify: &send(me, {:link, &1})
     ]
 

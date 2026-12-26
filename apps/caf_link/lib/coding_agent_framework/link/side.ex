@@ -96,7 +96,9 @@ defmodule CodingAgentFramework.Link.Side do
   @doc "Moves past the row it holds, `%{n, row, reason, at}`, for `who`. Only the instance's side does."
   @callback pass_over(side :: map, held :: map, who :: String.t()) ::
               {:ok, {map, cues :: list}} | {:refused, term}
-  @optional_callbacks pass_over: 3
+  @doc "If fact `n` of the store `node` was passed over before."
+  @callback passed_over?(side :: map, node :: String.t(), n :: pos_integer) :: boolean
+  @optional_callbacks pass_over: 3, passed_over?: 3
 
   @doc false
   def start_link(role, opts), do: GenServer.start_link(__MODULE__, {role, opts})
@@ -236,7 +238,17 @@ defmodule CodingAgentFramework.Link.Side do
     Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
   end
 
-  defp answer({:pass, _node, _n, _who}, s), do: {:reply, {:refused, {:not_held, word_of(s)}}, s}
+  # Asked again, after an answer that was lost, say: it is one act.
+  defp answer({:pass, node, n, _who}, s) do
+    answer =
+      cond do
+        s.role.passed_over?(s.side, node, n) -> {:ok, n}
+        s.held -> {:refused, {:stuck_at, %{node: s.side.node, n: s.held.n}}}
+        true -> {:refused, :not_stuck}
+      end
+
+    {:reply, answer, s}
+  end
 
   defp answer({:read, fun}, s) do
     {:reply, {:ok, fun.(s.side)}, s}
@@ -342,8 +354,6 @@ defmodule CodingAgentFramework.Link.Side do
     cue(s, cues)
     s
   end
-
-  defp word_of(%{state: state}), do: if(is_tuple(state), do: elem(state, 0), else: state)
 
   defp cue(s, cues), do: Enum.each(cues, &s.notify.({:cue, &1}))
 

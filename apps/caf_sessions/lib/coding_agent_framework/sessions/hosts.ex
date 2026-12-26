@@ -337,7 +337,9 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   @doc """
   A person passed over a fact of `host` that `apply_fact/4` refused, so what it said is not known
-  (`HostAgents.tla`, rule 8). Answers as the link's `passed:` does, which runs it.
+  (`HostAgents.tla`, rule 8). Answers as the link's `passed:` does, which runs it. The last value is
+  what the agent's row says from then on, nil when it has none, and the message's word if it
+  changed one.
 
   - The outcome of an order is `unknown`, with the reason `passed`: that of a start or an end on the
     agent's row, and that of a message as its word.
@@ -347,27 +349,40 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     reads as `lost`. It never reads as over because of a pass. A report that was passed over is with
     the link's passed facts alone.
   - An agent, or a fence, that no order was written for has no row to change.
+
+  None of these holds up a person. An end goes out for such an agent, also after an end that is
+  `unknown`, and so do a start and a message whose word is `unknown`. The node's next `agent` fact
+  ends `lost`. A `gone`, or a start that is done, clears an end that is `unknown`.
   """
-  @spec passed(Store.db(), String.t(), map) :: {:ok, [], [map]}
+  @spec passed(Store.db(), String.t(), map) :: {:ok, [], [map], map}
   def passed(db, host, %{order: %{} = order}) do
     if agent(db, host, order.agent),
       do: settle(db, host, order, "unknown", %{"reason" => "passed"}),
       else: word(db, host, order.agent, message(order), "unknown", "passed")
 
-    {:ok, [], cues(host, [order.agent])}
+    {:ok, [], cues(host, [order.agent]), reads(db, host, order.agent, message(order))}
   end
 
-  def passed(_db, _host, %{kind: kind}) when kind in @outcomes, do: {:ok, [], []}
+  def passed(db, host, %{kind: kind, agent: agent}) when kind in @outcomes,
+    do: {:ok, [], [], reads(db, host, agent, nil)}
 
   def passed(db, host, %{kind: "late", agent: agent, body: %{"message" => message}})
       when is_binary(message) do
     word(db, host, agent, message, "late", nil)
-    {:ok, [], cues(host, [agent])}
+    {:ok, [], cues(host, [agent]), reads(db, host, agent, message)}
   end
 
   def passed(db, host, %{agent: agent, fence: fence}) do
     sql = "UPDATE host_agents SET lost = 1 WHERE #{@here} AND fence = ?3 RETURNING agent"
-    {:ok, [], cues(host, List.flatten(Store.query(db, sql, [host, agent, fence])))}
+    changed = List.flatten(Store.query(db, sql, [host, agent, fence]))
+    {:ok, [], cues(host, changed), reads(db, host, agent, nil)}
+  end
+
+  defp reads(db, host, agent, message) do
+    said = ~w(fence status gone lost start_outcome end_outcome)a
+    row = agent(db, host, agent)
+    words = for w <- words(db, message), w.host == host, do: %{id: message, word: w.word}
+    Map.merge(%{agent: row && Map.take(row, said)}, Map.new(words, &{:message, &1}))
   end
 
   defp left(fence), do: [end_reason: @left, end_fence: fence]

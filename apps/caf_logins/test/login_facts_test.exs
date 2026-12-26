@@ -206,7 +206,10 @@ defmodule CodingAgentFramework.LoginFactsTest do
     states = fn -> Map.new(Hosts.rows(c.instance), fn {at, row} -> {at, row.state} end) end
     cue = %{topic: "logins:mac"}
 
-    assert Hosts.passed(c.instance, "mac", fact(2, login("asleep"))) == {:ok, [], [cue]}
+    now = %{"work" => "unknown", "home" => "logged_out"}
+
+    assert Hosts.passed(c.instance, "mac", fact(2, login("asleep"))) ==
+             {:ok, [], [cue], %{logins: now}}
 
     assert states.() == %{
              {"mac", "work"} => "unknown",
@@ -214,18 +217,24 @@ defmodule CodingAgentFramework.LoginFactsTest do
              {"pi", "work"} => "logged_out"
            }
 
-    refute {"mac", "work"} in for(r <- Hosts.refused(c.instance), do: {r.host, r.account})
+    # Its prompt stays, and a person who logs in there makes the node tell it again.
+    assert {"mac", "work"} in for(r <- Hosts.refused(c.instance), do: {r.host, r.account})
     {:ok, [], [_]} = Hosts.apply_fact(c.instance, "ws", "mac", fact(3, login("logged_in")))
     assert %{{"mac", "work"} => "logged_in"} = states.()
 
     # It names no account, so it may have been of any login of its host.
-    assert Hosts.passed(c.instance, "mac", fact(4, %{"account" => 7})) == {:ok, [], [cue]}
+    assert {:ok, [], [^cue], _} = Hosts.passed(c.instance, "mac", fact(4, %{"account" => 7}))
 
     assert %{{"mac", "work"} => "unknown", {"mac", "home"} => "unknown"} = states.()
     assert %{{"pi", "work"} => "logged_out"} = states.()
 
-    assert Hosts.passed(c.instance, "mac", fact(5, login("asleep", %{"account" => "new"}))) ==
-             {:ok, [], []}
+    new = login("asleep", %{"account" => "new"})
+    assert {:ok, [], [], _} = Hosts.passed(c.instance, "mac", fact(5, new))
+
+    # The names of the accounts say nothing of a login's state.
+    names = %{kind: "accounts", n: 6, body: %{"accounts" => "work"}}
+    assert {:ok, [], [], _} = Hosts.passed(c.instance, "pi", names)
+    assert %{{"pi", "work"} => "logged_out"} = states.()
   end
 
   test "a fact that names the instance's own host, or is out of shape, is refused", c do

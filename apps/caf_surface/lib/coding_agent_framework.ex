@@ -1712,10 +1712,11 @@ defmodule CodingAgentFramework do
     the node tells its next state;
   - a fact of a login makes that login read as `unknown`.
 
-  Nothing is started, ended or sent again for it. The act is a row of `Acts`, `pass_fact` on
-  `host:<host>`. Refused with `:not_stuck`, `{:stuck_at, %{node, n}}` when it is another fact now,
-  `{:not_held, state}` when the connection ended meanwhile, `{:claimed, by}`, or as
-  `start_host_link/3` refuses a host. After an `{:unknown, reason}` read `passed_facts/3`.
+  Nothing is started, ended or sent again for it, and none of it holds up a later order. The act is
+  what `passed_facts/3` reads, written in the same transaction, and no row of `Acts`: that table has
+  one writer, which is another process. Asked again for the same fact, it answers the same and writes
+  no second act. Refused with `:not_stuck`, with `{:stuck_at, %{node, n}}` when it is another fact
+  now, or as `start_host_link/3` refuses a host.
 
       {:ok, 7} = CodingAgentFramework.pass_fact("a", "mac", fact, "sam")
   """
@@ -1724,13 +1725,13 @@ defmodule CodingAgentFramework do
   def pass_fact(instance, host, %{node: _, n: _} = fact, who)
       when is_binary(host) and is_binary(who) do
     with {:ok, links} <- linked(instance, host),
-         {:ok, acts} <- tree_part(instance, :acts),
-         do: HostLinks.pass(links, acts, host, fact, who)
+         do: HostLinks.ask(links, host, &Link.pass(&1, fact, who))
   end
 
   @doc """
   The newest `limit` facts of `host` that a person passed over, newest first (F-925), each with `who`,
-  `at`, the `reason` it was refused for, and the whole `fact` (`CodingAgentFramework.Link.passed/2`).
+  `at`, the `reason` it was refused for, the whole `fact`, and `reads`, what the instance's rows said
+  right after (`CodingAgentFramework.Link.passed/2`).
   A report among them reached no agent.
 
       {:ok, [%{n: 7, who: "sam", kind: "gone"}]} = CodingAgentFramework.passed_facts("a", "mac", 20)

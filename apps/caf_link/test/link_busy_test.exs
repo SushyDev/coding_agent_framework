@@ -39,7 +39,8 @@ defmodule CodingAgentFramework.LinkBusyTest do
     {:ok, held} = Store.hold(path)
     given = [host: "mac", path: path, commit: "c1"]
     none = fn _, _ -> {:ok, [], []} end
-    given = given ++ [apply: none, lost: none, passed: none]
+    passed = fn _, _ -> {:ok, [], [], %{}} end
+    given = given ++ [apply: none, lost: none, passed: passed]
     link = start_supervised!(%{id: :link, start: {Link, :start_link, [given]}})
     assert %{side: nil} = :sys.get_state(link)
     :ok = Store.let_go(held)
