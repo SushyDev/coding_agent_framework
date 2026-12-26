@@ -229,6 +229,12 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     assert second != first
     assert %{status: "running", resume: ^id} = Table.get(ctx.table, "test", "d4")
 
+    # F-952, `StopClaim.tla`'s EndsItsOwn: a stop of the first run leaves the second as it is.
+    %{started_at: now} = resumed = Table.get(ctx.table, "test", "d4")
+    late = Sessions.stop(ctx.sessions, "d4", press: @press, run: now - 1)
+    assert late == {:refused, {:other_run, now}}
+    assert Table.get(ctx.table, "test", "d4") == resumed
+
     stream_row(ctx, id, & &1.idle)
     {:ok, %{uuid: u2}} = Stream.write(ctx.stream, id, {:message, "after"})
     resumed = stream_row(ctx, id, &(&1.messages[u2].state == :delivered and &1.idle))

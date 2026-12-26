@@ -373,7 +373,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStop do
     {:reply, :ok, %{s | held: nil}}
   end
 
-  def handle_call({{:stop, name, _, _, _, _}, _steps}, from, %{armed: true} = s) do
+  def handle_call({{:stop, name, _, _, _, _, _}, _steps}, from, %{armed: true} = s) do
     send(s.test, {:stop_held, name})
     {:noreply, %{s | held: from, armed: false}}
   end
@@ -407,11 +407,18 @@ defmodule CodingAgentFramework.DelegatesTest.PassedStop do
   def handle_call({:to, sessions}, _from, s), do: {:reply, :ok, %{s | sessions: sessions}}
 
   def handle_call(:pass, _from, %{held: {from, request}, sessions: sessions} = s) do
-    Task.start(fn -> GenServer.reply(from, call(sessions, request)) end)
+    test = s.test
+
+    Task.start(fn ->
+      answer = call(sessions, request)
+      send(test, {:passed, answer})
+      GenServer.reply(from, answer)
+    end)
+
     {:reply, :ok, %{s | held: nil}}
   end
 
-  def handle_call({{:stop, name, _, _, _, _}, _steps} = request, from, %{armed: true} = s) do
+  def handle_call({{:stop, name, _, _, _, _, _}, _steps} = request, from, %{armed: true} = s) do
     send(s.test, {:stop_held, name})
     {:noreply, %{s | held: {from, request}, armed: false}}
   end
@@ -4153,6 +4160,59 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert [%{outcome: "unknown"}] = ends(acts)
       assert {:ok, [%{name: ^name}]} = Sessions.ends_owed(ctx.sessions)
     end
+
+    # A restart of `Delegates` cuts the claim, and its stop, which `Sessions` may take at any
+    # later time, stays under way beside the next (`StopClaim.tla`'s Cut and OldAct).
+    test "is claimed again after a restart cut it, beside the old stop", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      restarted(ctx, standin, acts, name)
+      thaw = frozen(ctx, name)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      {:ok, _} = await(fn -> session_status(ctx, name, "stopping") end, scaled(10_000))
+      :ok = __MODULE__.PassedStop.pass(standin)
+      assert_receive {:passed, {:refused, {:not_running, "stopping"}}}, scaled(10_000)
+      thaw.()
+      ended(ctx, name)
+      {:ok, _} = await(fn -> settled_ends(acts, 1) end)
+      assert [%{status: "interrupted", state: nil}, %{outcome: "verified"}] = ends(acts)
+      assert ends_taken(ctx) == 1
+    end
+
+    # EndsItsOwn: the cut stop reaches `Sessions` once the agent runs again as a new process.
+    test "cut by a restart, never ends the process its agent was started as since", ctx do
+      {standin, acts, name} = own_end_held(ctx)
+      restarted(ctx, standin, acts, name)
+      %{started_at: old} = session_row(ctx, name)
+      tick(ctx, 600_000)
+      cue(ctx, current(ctx))
+      ended(ctx, name)
+
+      assert {_id, ^name} = delivered(ctx)
+      assert %{status: "running", started_at: new, pid: pid} = session_row(ctx, name)
+      assert new != old
+      :ok = __MODULE__.PassedStop.pass(standin)
+      assert_receive {:passed, {:refused, {:other_run, ^new}}}, scaled(10_000)
+      assert %{status: "running", pid: ^pid} = session_row(ctx, name)
+      assert ends_taken(ctx) == 1
+    end
+
+    # The ways out F-631 gave a person: a parent's end, and the operator's forced one.
+    for {over, fix} <- [unverified: :end, settled: {:end, :force}] do
+      test "cut by a restart, leaves #{inspect(fix)} its way", ctx do
+        {standin, acts, name} = own_end_held(ctx)
+        restarted(ctx, standin, acts, name)
+        {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+        assert {:ok, _} =
+                 Acts.claim(acts.pid, "main", name, state, :end, over: unquote(over))
+
+        assert {:ok, _} = Delegates.fix(current(ctx), "main", name, unquote(fix), state)
+        :ok = __MODULE__.PassedStop.pass(standin)
+        assert_receive {:passed, {:refused, {:not_running, _}}}, scaled(10_000)
+        assert ends_taken(ctx) == 1
+      end
+    end
   end
 
   # F-556, `Delegate.tla`'s MessageRefused: once its own end has ended a delegate, a parent's
@@ -5079,6 +5139,13 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert_receive {:stop_held, ^name}, scaled(10_000)
     assert [%{status: "claimed"}] = ends(acts)
     {standin, acts, name}
+  end
+
+  # `Delegates` starts again under its own end's stop, whose claim it closes as cut.
+  defp restarted(ctx, standin, acts, name) do
+    restart(ctx, sessions: standin, acts: acts.pid)
+    quiet_seen(ctx, Table.latest_of(ctx.dtable, "test", name).id)
+    assert [%{status: "interrupted"}] = ends(acts)
   end
 
   # The first end is settled unknown. Its cue may have brought more tries by then.

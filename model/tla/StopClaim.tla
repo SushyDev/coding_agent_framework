@@ -63,11 +63,12 @@
 (*              (`unreported/4`), `stop_starting/3`,                       *)
 (*              and `end_quiet/5`, its own end of a delegate quiet past its *)
 (*              bound, which claims as a parent's stop does (F-952);       *)
-(*   Sessions   an interactive stop's idle read of the session file;      *)
+(*   Sessions   an interactive stop's idle read of the session file, and   *)
+(*              `stop/3`'s `run:`, the process a stop is for;              *)
 (*   Stream     its fold of a headless log, and `end_session`'s check;    *)
 (*   Mailbox    the rows open to the delegate, the report's delivery;     *)
 (*   MCP        the tool `end` of a delegate, asked again after a refusal; *)
-(*   Acts       `claim/6`'s `over:`, which takes over a settled row.       *)
+(*   Acts       `claim/6`'s `over:`, which takes over a settled or cut row. *)
 (*                                                                         *)
 (* A stop's act may answer unknown while the process stays up (LostAct,  *)
 (* at most once): its claim settles not_verified with an act's time, and  *)
@@ -76,12 +77,23 @@
 (* over (`Acts.claim/6`'s `over: :unverified`), and the operator's forced *)
 (* stop takes over any settled row of its state (`over: :settled`), a     *)
 (* settled claim of another fix too (`spent` "other" at the start). An    *)
-(* open claim still refuses both, so two stops never act at once, and a   *)
+(* open claim still refuses both, so two claimed stops never act at once   *)
+(* while the part that claimed them lives, and a                           *)
 (* stop of a delegate already stopped acts on nothing (F-461). WayOut:    *)
 (* while the process runs, a stop can always claim its state.             *)
 (*                                                                         *)
+(* A restart of the part that claimed (Cut, at most once; F-952) closes    *)
+(* the claim as cut. Claim.tla never retries a cut claim, since its act    *)
+(* may run twice. An end is the one exception: its act ends one process,   *)
+(* and that process ended twice is ended once. So a later end takes a cut  *)
+(* row over too. The cut stop may be under way still, as `Sessions` may    *)
+(* have it, and act beside the next one (OldAct): whichever comes second   *)
+(* finds the process ended, which is a good answer (FindsEnded). This is   *)
+(* safe only as each stop names the process it was claimed for, never the  *)
+(* agent's name alone. The agent may run again as a new process (Resume)   *)
+(* before a cut or late stop acts, and that stop is refused (EndsItsOwn).  *)
 (* Left abstract: the claim's row in `Acts` (Claim.tla, Team.tla); how a  *)
-(* report is read from a transcript (Delegate.tla); restarts. The act is  *)
+(* report is read from a transcript (Delegate.tla). The act is             *)
 (* one step, as `Sessions` checks idle and the rows sending in one step;  *)
 (* the row's `unreported` write comes just before it in the code, so a cue*)
 (* after the process ends does not resume it (F-454).                      *)
@@ -116,7 +128,9 @@ Breaks == {
     "KeepsUnverified",    \* a settled not_verified stop keeps its state from the next (F-631)
     "ForceKeepsSettled",  \* the forced stop is refused by any settled claim of its state
     "UnreportedInFlight", \* an unreported stop ends one whose report is held, on its way
-    "QuietBlocks"         \* a quiet row queued to the delegate refuses its stop (F-738)
+    "QuietBlocks",        \* a quiet row queued to the delegate refuses its stop (F-738)
+    "KeepsCut",           \* a cut stop keeps its state from the next (F-952)
+    "EndsByName"          \* a stop acts on whatever process runs under the agent's name
 }
 
 AllReports == {"none", "readable", "held", "delivered", "stuck", "unreported"}
@@ -139,12 +153,20 @@ VARIABLES
     starting,  \* the row is still starting: its start not confirmed
     early,     \* the stop claimed the row while it was starting
     atStop,    \* ghost: <<report, open>> when the stop acted, or <<>>
-    spent,     \* the settled claim that holds the state's key: "none", "end" or "other"
+    spent,     \* the claim that holds the state's key: "none", "end", "other" or "cut"
     lost,      \* a stop's act answered unknown with the process still up
-    quiet      \* the parent's quiet row (`wake: false`) is queued to the delegate (F-738)
+    quiet,     \* the parent's quiet row (`wake: false`) is queued to the delegate (F-738)
+    proc,      \* the agent's process: 0, or 1 once it was resumed
+    of,        \* the process the stop claimed
+    old,       \* the stop a restart cut: "under" way, or "done"; its process and its compare
+    wrong      \* ghost: a stop ended a process it was not claimed for
 
 vars == <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting, early,
-          atStop, spent, lost, quiet>>
+          atStop, spent, lost, quiet, proc, of, old, wrong>>
+
+\* What a line of the log leaves; and what every step but a stop's and a resume leaves.
+runs == <<proc, of, wrong>>
+stops == <<proc, of, wrong, old>>
 
 \* Whether the stop's compare holds the offset.
 OffsetCompared ==
@@ -178,7 +200,9 @@ TypeOK ==
     /\ moved \in BOOLEAN /\ ended \in BOOLEAN /\ cut \in BOOLEAN
     /\ report \in AllReports /\ starting \in BOOLEAN /\ early \in BOOLEAN
     /\ atStop \in {<<>>} \cup (AllReports \X BOOLEAN)
-    /\ spent \in {"none", "end", "other"} /\ lost \in BOOLEAN /\ quiet \in BOOLEAN
+    /\ spent \in {"none", "end", "other", "cut"} /\ lost \in BOOLEAN /\ quiet \in BOOLEAN
+    /\ proc \in 0..1 /\ of \in 0..1 /\ wrong \in BOOLEAN
+    /\ old \in [st: {"none", "under", "done"}, of: 0..1, moved: BOOLEAN, early: BOOLEAN]
 
 Init ==
     /\ turn = "idle" /\ open = FALSE /\ msgs = 0
@@ -188,12 +212,16 @@ Init ==
     \* A starting row has no report yet.
     /\ report \in IF starting THEN {"none"} ELSE Reports
     /\ early = FALSE /\ atStop = <<>> /\ lost = FALSE /\ quiet = FALSE
+    /\ proc = 0 /\ of = 0 /\ wrong = FALSE
+    /\ old = [st |-> "none", of |-> 0, moved |-> FALSE, early |-> FALSE]
     \* Another fix's settled claim may hold the state the forced stop reads.
     /\ spent \in IF Force THEN {"none", "other"} ELSE {"none"}
 
 \* A line is written to the log: the offset moves past the fold and the claim, and the
 \* state's key is a new one, which no claim holds.
-Line == behind' = TRUE /\ moved' = TRUE /\ spent' = "none"
+Line ==
+    /\ behind' = TRUE /\ moved' = TRUE /\ spent' = "none"
+    /\ old' = [old EXCEPT !.moved = (old.st = "under")] /\ UNCHANGED runs
 
 Kept == UNCHANGED <<report, starting, early, atStop, lost, quiet>>
 
@@ -205,7 +233,7 @@ Write ==
 Send ==
     /\ ~ended /\ msgs < MaxMsgs /\ ~open
     /\ open' = TRUE /\ msgs' = msgs + 1
-    /\ UNCHANGED <<turn, behind, foldTurn, pc, moved, ended, cut, spent>> /\ Kept
+    /\ UNCHANGED <<turn, behind, foldTurn, pc, moved, ended, cut, spent, stops>> /\ Kept
 
 \* F-738: the parent's own message with `wake: false`. It starts no turn, and waits queued for
 \* the next waking row to carry it (F-488). Not fair: a parent may send one or none.
@@ -213,7 +241,7 @@ SendQuiet ==
     /\ ~ended /\ ~quiet
     /\ quiet' = TRUE
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting,
-                   early, atStop, spent, lost>>
+                   early, atStop, spent, lost, stops>>
 
 \* The row goes into the idle delegate and starts a turn; a quiet row rides it.
 Deliver ==
@@ -226,7 +254,7 @@ QuietEnded ==
     /\ ended /\ quiet
     /\ quiet' = FALSE
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting,
-                   early, atStop, spent, lost>>
+                   early, atStop, spent, lost, stops>>
 
 TurnEnds ==
     /\ ~ended /\ turn = "running"
@@ -236,28 +264,28 @@ TurnEnds ==
 Fold ==
     /\ behind
     /\ behind' = FALSE /\ foldTurn' = turn
-    /\ UNCHANGED <<turn, open, msgs, pc, moved, ended, cut, spent>> /\ Kept
+    /\ UNCHANGED <<turn, open, msgs, pc, moved, ended, cut, spent, stops>> /\ Kept
 
 \* The start is confirmed. Not fair: a start whose init never comes stays.
 Confirm ==
     /\ starting /\ ~ended
     /\ starting' = FALSE
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   report, early, atStop, spent, lost, quiet>>
+                   report, early, atStop, spent, lost, quiet, stops>>
 
 \* `Delegates` takes a readable report from the delegate; it needs no process.
 Take ==
     /\ report = "readable" /\ TakeComes
     /\ report' = "held"
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   starting, early, atStop, spent, lost, quiet>>
+                   starting, early, atStop, spent, lost, quiet, stops>>
 
 \* `Mailbox` delivers a held report to the parent; it needs no process.
 Hand ==
     /\ report = "held"
     /\ report' = "delivered"
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   starting, early, atStop, spent, lost, quiet>>
+                   starting, early, atStop, spent, lost, quiet, stops>>
 
 \* The stop reads the state and claims it. A headless state is Stream's fold,
 \* which is behind when a line came since; an interactive one is read from
@@ -267,76 +295,133 @@ Over ==
     \/ spent = "none"
     \/ spent = "end" /\ Break \notin {"KeepsUnverified", "ForceKeepsSettled"}
     \/ spent = "other" /\ Force /\ Break # "ForceKeepsSettled"
+    \/ spent = "cut" /\ Break # "KeepsCut"
 
 Claim ==
     /\ pc = "none" /\ ~ended /\ Over
     /\ pc' = "claimed"
     /\ moved' = (~starting /\ Kind = "headless" /\ behind)
-    /\ early' = starting
+    /\ early' = starting /\ of' = proc
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, ended, cut, report, starting, atStop,
-                   spent, lost, quiet>>
+                   spent, lost, quiet, proc, old, wrong>>
+
+\* The stop names the process it was claimed for, and `Sessions` refuses it once another runs.
+Names(p) == p = proc \/ Break = "EndsByName"
 
 \* The act of a starting row (`stop_starting/3`): its held program ends, and the
 \* start settles refused. Refused report none under StartingRefused.
 StopStarting ==
-    /\ pc = "claimed" /\ starting
+    /\ pc = "claimed" /\ starting /\ ~ended
     /\ IF Break = "StartingRefused" /\ ~Force
          THEN pc' = "none" /\ UNCHANGED <<ended, atStop>>
          ELSE pc' = "stopped" /\ ended' = TRUE /\ atStop' = <<report, open>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, cut, report, starting, early,
-                   spent, lost, quiet>>
+                   spent, lost, quiet, stops>>
 
 \* The act: refused moved when the compare sees a change (a start confirmed
 \* since a claim of the starting row too), refused by the
 \* report or an open row unless they are skipped, and refused while the
 \* delegate reads busy; else its process ends, a report none or readable
 \* written unreported. A refusal lets the claim go, and the stop is asked again.
-Refused ==
-    \/ early
-    \/ OffsetCompared /\ moved
+RefusedAs(p, mv, erl) ==
+    \/ ~Names(p)
+    \/ erl
+    \/ OffsetCompared /\ mv
     \/ ~Skips /\ (~ReportLets \/ open)
     \* F-738: the field's wrong guess, a quiet row counted as open to the delegate.
     \/ ~Skips /\ quiet /\ Break = "QuietBlocks"
     \/ ~ReadIdle
 
+Refused == RefusedAs(of, moved, early)
+
 Act ==
-    /\ pc = "claimed" /\ ~starting
+    /\ pc = "claimed" /\ ~starting /\ ~ended
     /\ IF Refused
          THEN /\ pc' = "none"
-              /\ UNCHANGED <<ended, cut, report, atStop>>
+              /\ UNCHANGED <<ended, cut, report, atStop, wrong>>
          ELSE /\ pc' = "stopped" /\ ended' = TRUE
-              /\ cut' = (turn = "running")
+              /\ cut' = (cut \/ turn = "running")
+              /\ wrong' = (wrong \/ of # proc)
               /\ report' = Written
               /\ atStop' = <<report, open>>
-    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost, quiet>>
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost, quiet,
+                   proc, of, old>>
 
 \* F-631's field case: the act ran, the row written as it is before the stop is handed
 \* on, and the stop answered unknown with the process still up. The claim settles
 \* not_verified with an act's time, and its row holds the state's key.
 LostAct ==
-    /\ pc = "claimed" /\ ~starting /\ ~lost /\ ~Refused
+    /\ pc = "claimed" /\ ~starting /\ ~ended /\ ~lost /\ ~Refused
     /\ pc' = "none" /\ lost' = TRUE /\ spent' = "end"
     /\ report' = Written
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, starting, early,
-                   atStop, quiet>>
+                   atStop, quiet, stops>>
+
+\* The stop comes to a process another stop ended: `stopping` or `ended`, and it writes nothing.
+FindsEnded ==
+    /\ pc = "claimed" /\ ended
+    /\ pc' = "stopped"
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, report, starting,
+                   early, atStop, spent, lost, quiet, stops>>
+
+\* F-952: the part that claimed the stop restarts, and its row is closed as cut. Its act, handed
+\* on before, may still run, at any later time or never.
+Cut ==
+    /\ pc = "claimed" /\ old.st = "none"
+    /\ pc' = "none" /\ spent' = "cut"
+    /\ old' = [st |-> "under", of |-> of, moved |-> moved, early |-> early]
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, report, starting,
+                   early, atStop, lost, quiet, runs>>
+
+\* The cut stop's act, by the checks of Act or, on a row still starting, of StopStarting. A stop
+\* asked again after it ended the process answers that it is already stopped (F-461).
+OldAct ==
+    /\ old.st = "under"
+    /\ old' = [old EXCEPT !.st = "done"]
+    /\ IF ended \/ (~starting /\ RefusedAs(old.of, old.moved, old.early))
+         THEN UNCHANGED <<ended, cut, report, atStop, pc, wrong>>
+         ELSE /\ ended' = TRUE
+              /\ pc' = IF pc = "none" THEN "stopped" ELSE pc
+              /\ cut' = (cut \/ turn = "running")
+              /\ wrong' = (wrong \/ old.of # proc)
+              /\ report' = IF starting THEN report ELSE Written
+              /\ atStop' = <<report, open>>
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost,
+                   quiet, proc, of>>
+
+\* The ended agent runs again as a new process while a stop of the old one is still to act.
+Resume ==
+    /\ ended /\ proc = 0 /\ ~starting /\ ~quiet
+    /\ old.st = "under" \/ pc = "claimed"
+    /\ ended' = FALSE /\ proc' = 1 /\ turn' = "idle"
+    /\ behind' = TRUE /\ moved' = TRUE /\ spent' = "none"
+    /\ pc' = IF pc = "stopped" THEN "none" ELSE pc
+    /\ old' = [old EXCEPT !.moved = (old.st = "under")]
+    /\ UNCHANGED <<open, msgs, foldTurn, cut, report, starting, early, atStop, lost, quiet,
+                   of, wrong>>
 
 Next ==
     \/ Write \/ Send \/ Deliver \/ TurnEnds \/ Fold \/ Confirm \/ Take \/ Hand
     \/ Claim \/ StopStarting \/ Act \/ LostAct \/ SendQuiet \/ QuietEnded
+    \/ FindsEnded \/ Cut \/ OldAct \/ Resume
 
 Fairness ==
     /\ WF_vars(Deliver) /\ WF_vars(TurnEnds) /\ WF_vars(Fold)
     /\ WF_vars(Take) /\ WF_vars(Hand) /\ WF_vars(QuietEnded)
     /\ WF_vars(Claim) /\ WF_vars(Act) /\ WF_vars(StopStarting)
+    /\ WF_vars(FindsEnded)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* While the delegate's process runs and no stop holds a claim, a stop can claim its
-\* state: no settled claim shuts every end out (F-631).
+\* state: no settled claim shuts every end out (F-631), nor one a restart cut (F-952).
 WayOut == (~ended /\ pc = "none") => ENABLED Claim
 
 \* A stop never ends a turn that runs, forced or not.
 NoCutTurn == ~cut
+
+\* A stop, late or cut, ends only the process it was claimed for (F-952).
+EndsItsOwn == ~wrong
 
 \* A stop that is not forced keeps every check it had: it ends a delegate only
 \* with its report delivered or unreported, or an interactive one's none, and

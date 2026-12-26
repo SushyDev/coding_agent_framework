@@ -78,7 +78,7 @@ defmodule CodingAgentFramework.MoverTest.StopSessions do
     do: {:ok, %{sessions: sessions, plans: plans, clock: clock, test: test, asked: 0}}
 
   @impl true
-  def handle_call({{:stop, _, :move, _, _, _}, _} = request, from, s) do
+  def handle_call({{:stop, _, :move, _, _, _, _}, _} = request, from, s) do
     s = %{s | asked: s.asked + 1}
     send(s.test, {:stop_asked, s.asked})
 

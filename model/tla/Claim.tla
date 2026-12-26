@@ -15,7 +15,10 @@
 (* is taken. A row whose act ran, or that a restart cut, keeps its state   *)
 (* for good; so does a refusal that waits on a person. One act is left    *)
 (* out of that: an end, which acts on nothing a second time, takes over a *)
-(* settled row of its state (StopClaim.tla's Over, F-631).                 *)
+(* settled row of its state (StopClaim.tla's Over, F-631), or one a        *)
+(* restart cut (F-952): it names the one process it ends, so the cut end  *)
+(* and the next do together what one does. NoActOnCutOffClaim holds for   *)
+(* every other act, and this spec models no end's take-over.               *)
 (*                                                                         *)
 (* Models the rule of Acts (R10): Grants' claims and Recoveries' rows, one *)
 (* row per state under one unique index. Agent.tla (Recoveries' reopen of  *)
@@ -226,7 +229,8 @@ OneClaimPerState == \A c, d \in rows \cup acting \cup done : c.t = d.t /\ c.s = 
 \* At most one act runs on a state: a refused act, its state freed, repeats no effect.
 OneActPerState == ~twice
 
-\* A claim a restart cut off is never acted on: no act runs on its state.
+\* A claim a restart cut off is never acted on: no act runs on its state. Ends are the
+\* exception (F-952): StopClaim.tla's Cut and Over.
 NoActOnCutOffClaim == cut \cap acted = {}
 
 \* Every claim ends: its act ran, it was let go, or its row settled.

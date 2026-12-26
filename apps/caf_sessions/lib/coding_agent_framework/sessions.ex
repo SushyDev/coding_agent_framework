@@ -532,6 +532,11 @@ defmodule CodingAgentFramework.Sessions do
   wait by it too, whatever `:timeout` and `within:` allow. The `Mover` passes it, since it
   gives up a move whose stop answered unknown while the row still runs.
 
+  `run:` (F-952, `StopClaim.tla`'s EndsItsOwn) names the one process the stop is for, by its
+  row's `started_at`, which each start and resume writes anew. A stop taken when the row is
+  another run's answers `{:refused, {:other_run, started_at}}` and writes nothing, so a stop that
+  comes late, or beside another one, never ends the process the agent was resumed as.
+
   `press:` (required, F-828b) is the exit press's `timeout:`, the tree's, as `answer_dialog/5`
   takes it: the call waits `stop_bound/2` of the stop's steps and its `press_wait/1`, and asks
   this process nothing first, so a busy `Sessions` never makes a first call time out. A stop
@@ -546,7 +551,8 @@ defmodule CodingAgentFramework.Sessions do
     do:
       stop_request(
         sessions,
-        {:stop, name, Keyword.get(opts, :for, :end), force(opts), opts[:caller_deadline]},
+        {:stop, name, Keyword.get(opts, :for, :end), force(opts), opts[:caller_deadline],
+         opts[:run]},
         opts
       )
 
@@ -1994,7 +2000,7 @@ defmodule CodingAgentFramework.Sessions do
         {:reply, {:ok, :ended}, state}
 
       :running ->
-        handle_call({{:stop, name, :end_main, force, nil, within}, timeout}, from, state)
+        handle_call({{:stop, name, :end_main, force, nil, nil, within}, timeout}, from, state)
 
       refused ->
         {:reply, refused, state}
@@ -2003,10 +2009,22 @@ defmodule CodingAgentFramework.Sessions do
 
   # F-827 (`Move.tla`'s LateStopRead): a stop read past its caller's deadline writes nothing,
   # and one read before it waits no longer than it, so no SIGTERM goes after the caller gave up.
-  defp handle_request({{:stop, name, how, force, by, within}, timeout}, from, state) do
-    case in_time(state, name, by) do
-      :ok -> take_stop({{:stop, name, how, force, within}, timeout}, by, from, state)
+  # F-952: nor does one write anything whose run is not the row's.
+  defp handle_request({{:stop, name, how, force, by, run, within}, timeout}, from, state) do
+    with :ok <- in_time(state, name, by),
+         :ok <- same_run(state, name, run) do
+      take_stop({{:stop, name, how, force, within}, timeout}, by, from, state)
+    else
       refused -> {:reply, refused, state}
+    end
+  end
+
+  defp same_run(_state, _name, nil), do: :ok
+
+  defp same_run(state, name, run) do
+    case Table.get(state.db, state.host.name, name) do
+      %{started_at: other} when other != run -> {:refused, {:other_run, other}}
+      _ -> :ok
     end
   end
 

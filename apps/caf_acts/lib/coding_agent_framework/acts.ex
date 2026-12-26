@@ -17,6 +17,7 @@ defmodule CodingAgentFramework.Acts do
   `unknown`, `verified` or `not_verified`) and `interrupted` (a restart cut it before its act;
   never acted on). A settled or interrupted row is never reopened, and its state stays claimed:
   a second claim is refused `{:already_claimed, by}`, a claim of an open one `{:claimed, by}`.
+  Only a claim with `over:` takes such a row over (`claim/6`).
   But a caller whose act was refused before it acted may settle its row with `free: true`
   (F-231, `Claim.tla`'s Free): settled `failed` or `not_verified` with no act's time, it has
   nothing to repeat or guard, so a later claim of its state is taken, and the old row stays as
@@ -96,12 +97,14 @@ defmodule CodingAgentFramework.Acts do
   `healer`, beside a map `detail:`, so that process's restart closes the claim it cut
   (`interrupt/2`).
 
-  Option `over:` takes a settled row of the state over, so an end always has a way out (F-631,
+  Option `over:` takes an ended row of the state over, so an end always has a way out (F-631,
   `StopClaim.tla`'s Over): `:unverified`, a row of the same act settled `not_verified` or
-  `unknown` (an end that acted but could not confirm its stop); `:settled`, any settled row
-  (the operator's forced end). That row stays as a record, its state moved into its detail as
-  `state`, and the claim is taken. An open row still refuses `{:claimed, by}`, so two acts never
-  run at once, and an `interrupted` row still refuses `{:already_claimed, by}`.
+  `unknown` (an end that acted but could not confirm its stop) or `interrupted`; `:settled`, any
+  settled or interrupted row (the operator's forced end). That row stays as a record, its state
+  moved into its detail as `state`, and the claim is taken. An open row still refuses
+  `{:claimed, by}`. The act of an `interrupted` row may still run beside the claim that took it
+  over (F-952). So `over:` is for an act that does nothing a second time, as an end that names
+  the process it ends (`Sessions.stop/3`'s `run:`).
 
   Option `caller_deadline:` (wall-clock ms on this process's `clock:`, F-828, `Menu.tla`'s
   ActsClaim): a claim this process reads at or past it answers `{:refused, :caller_gone}` and
@@ -719,19 +722,21 @@ defmodule CodingAgentFramework.Acts do
     )
   end
 
-  # `claim/6`'s `over:` (F-631, `StopClaim.tla`'s Over): the settled row of the state that a
-  # later end takes over. Answers the ids set aside.
+  # `claim/6`'s `over:` (F-631, `StopClaim.tla`'s Over): the settled or cut row of the state
+  # that a later end takes over (F-952). Answers the ids set aside.
   defp over(s, row, :unverified) do
     aside(
       s,
-      "target = ?1 AND state = ?2 AND status = 'settled' AND act = ?3 " <>
-        "AND outcome IN ('not_verified', 'unknown')",
+      "target = ?1 AND state = ?2 AND act = ?3 AND (status = 'interrupted' " <>
+        "OR (status = 'settled' AND outcome IN ('not_verified', 'unknown')))",
       [row.target, row.state, row.act]
     )
   end
 
-  defp over(s, row, :settled),
-    do: aside(s, "target = ?1 AND state = ?2 AND status = 'settled'", [row.target, row.state])
+  defp over(s, row, :settled) do
+    where = "target = ?1 AND state = ?2 AND status IN ('settled', 'interrupted')"
+    aside(s, where, [row.target, row.state])
+  end
 
   # A row's state moved into its detail: the row stays as a record, and its state is free.
   defp aside(s, where, args) do

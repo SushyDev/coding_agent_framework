@@ -5023,8 +5023,8 @@ defmodule CodingAgentFramework.Delegates do
   # after, as for a stop. True once the stop is handed on. A stop not made, or one that did not
   # answer ok, is told back (`{:own_end_failed, id, key}`), and the end is tried again while
   # the state lasts: a stop not asked frees its claim for that try, and the claim of one that
-  # answered unknown is taken over by the next, as a parent's end takes it (F-952,
-  # `StopClaim.tla`'s Over).
+  # answered unknown, or was cut by a restart, is taken over by the next, as a parent's end takes
+  # it (F-952, `StopClaim.tla`'s Over).
   defp end_quiet(s, row, agent, entry, fold) do
     with :ok <- still(s, agent, fold),
          {:ok, act} <- claim_end(s, row, agent) do
@@ -5035,7 +5035,7 @@ defmodule CodingAgentFramework.Delegates do
       Task.start(fn ->
         {answer, asked} =
           case Mailbox.open_to(s.mailbox, row.name, timeout: @step) do
-            {:ok, []} -> {Sessions.stop(s.sessions, row.name, stop_opts(s)), true}
+            {:ok, []} -> {Sessions.stop(s.sessions, row.name, stop_opts(s, agent)), true}
             {:ok, ids} -> {{:refused, {:open, ids}}, false}
             other -> {other, false}
           end
@@ -5733,7 +5733,7 @@ defmodule CodingAgentFramework.Delegates do
       s = if force, do: s, else: put_in(s.parent_ends[row.id], :asked)
 
       Task.start(fn ->
-        reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s))
+        reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s, agent))
         unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end, row.id, reply})
         GenServer.reply(from, stopped(reply, said))
         # The process is gone once Sessions answers: the row is read again for its end.
@@ -5837,15 +5837,17 @@ defmodule CodingAgentFramework.Delegates do
   # held program ends by SIGTERM to its record, through `Sessions.stop/3`, and the start's own
   # answer, or the settle of its agent row, makes the row refused. This process does not wait.
   defp stop_starting(s, row, from) do
-    Task.start(fn ->
-      GenServer.reply(from, Sessions.stop(s.sessions, row.name, stop_opts(s)))
-    end)
+    # A free agent row is an earlier run's: this start's own is not written yet.
+    agent = Agents.get(s.agents, row.name)
+    opts = stop_opts(s, if(not Agents.free?(agent), do: agent))
+    Task.start(fn -> GenServer.reply(from, Sessions.stop(s.sessions, row.name, opts)) end)
 
     {:noreply, s}
   end
 
   # F-828b: a stop's bound is its steps and the exit press's, the tree's `press:`.
-  defp stop_opts(s), do: [timeout: @call, press: s.press]
+  # F-952: it names the process whose state was claimed (`run:`), never the agent alone.
+  defp stop_opts(s, agent), do: [timeout: @call, press: s.press, run: agent && agent.started_at]
 
   defp row_session(s, row), do: agent(s, row).session_id
 

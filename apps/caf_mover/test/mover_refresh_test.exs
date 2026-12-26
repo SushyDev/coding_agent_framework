@@ -18,7 +18,7 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
 
   @impl true
   def handle_call(
-        {{:stop, name, :refresh, force, by, within}, steps},
+        {{:stop, name, :refresh, force, by, run, within}, steps},
         _from,
         {sessions, plans} = s
       ) do
@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.MoverRefreshTest.RefreshSessions do
     reply =
       case CodingAgentFramework.MoverRefreshTest.next(plans, :stop, :move) do
         :move ->
-          GenServer.call(sessions, {{:stop, name, :move, force, by, within}, steps}, 60_000)
+          GenServer.call(sessions, {{:stop, name, :move, force, by, run, within}, steps}, 60_000)
 
         {:answer, answer} ->
           answer
