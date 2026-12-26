@@ -138,9 +138,10 @@ defmodule CodingAgentFramework.Scheduler do
   **A quiet window** (F-621, `model/tla/HostQuiet.tla`). A member, a pool host or this host as a
   member, may have windows of local time (`Pool.Quiet`) in which every grant passes it over, as
   if it were held. The grant reads them with the `clock:` it reads everything else by. Work
-  already granted there goes on. Nothing marks a window's end, so the `interval:` tick serves the
-  queue then: a request waiting only on a window is granted at the first tick after it ends, and
-  a pool with a quiet window and no `interval:` stops the `Scheduler` at its start.
+  already granted there goes on. No cue marks a window's end, so the `interval:` tick serves the
+  queue then, or the pass's own timer when a request waits (F-941): a request waiting only on a
+  window is granted at the first tick after it ends at the latest, and a pool with a quiet window
+  and no `interval:` stops the `Scheduler` at its start.
 
   **No member in time** (F-635, `Pool.tla`'s shape "member"). A pool request that no member can
   take before its deadline (its caller's `wait` or its class's `max_wait`, whichever ends first)
@@ -164,6 +165,17 @@ defmodule CodingAgentFramework.Scheduler do
   passed over so too, and never waited for. `history:` has no rows for it, as no job runs there:
   its times are this `Scheduler`'s own leases of the key there (`Table.own_times/4`), which the
   ranking reads as well. Each pass reads each key's history once.
+
+  **A check that skips its pass** (F-941, `model/tla/PassSkip.tla`, `Scheduler.Mark`). A pass reads
+  each table once, for all the requests that wait, and decides by that one value and the
+  process's own facts. It keeps the value as its mark. A check, at a cue or a tick, reads the
+  same facts, and passes only when they are not the mark's, or when a time has come at which an
+  answer changes though no fact does: a beat late, a window's start or end, a request's age, a
+  wait for a faster host. One timer runs to the first such time. A write of the check itself is
+  read again before the pass. No mark is kept while the store was busy, an owner, a history, the
+  beats or an account gave no answer, a lease outlasts its estimate, or a request held back for
+  a faster host has others ahead of it: then each check passes. Every `heal:` ms the next check
+  passes whatever it read, and logs what that changed, as a fact or a time was missed.
 
   **A request answered at once** (F-894, `RemotePlace.tla`'s `Here`). A pool request with `now:
   true` never waits in the queue: it is granted in the step that reads it, or refused `{:no_member,
@@ -404,7 +416,9 @@ defmodule CodingAgentFramework.Scheduler do
   F-607), which stops it `{:bad, :place_keeps}` when it is not a non-negative integer; 0 keeps
   no place. And `hold_grace:` (F-668, ms a granted lander row waits for a dead holder, 120 000
   by default) and `landing_run:` (F-668, the landing grants that pass a waiting heavy run
-  before its turn, 2 by default), each a positive integer, else it stops `{:bad, key}`.
+  before its turn, 2 by default), each a positive integer, else it stops `{:bad, key}`. And
+  `heal:` (F-941, "A check that skips its pass" above: ms, 30 000 by default, or nil for none),
+  which stops it `{:bad, :heal}` when it is not a non-negative integer or nil.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -1841,7 +1855,8 @@ defmodule CodingAgentFramework.Scheduler do
       ahead = ahead(s, e, beats, {leases, holds, histories}, t)
       leases = expected(s, leases, histories, t)
       takes? = &Place.takes?(&1, declared(s, Pool.host(beats[&2], &3)))
-      Faster.wait(request, free, ahead, leases, takes?, t, e[:held_since] || t)
+      wait = Faster.wait(request, free, ahead, leases, takes?, t, e[:held_since] || t)
+      wait && Map.put(wait, :ahead, ahead != [])
     else
       _nothing_to_wait_for -> nil
     end
@@ -1924,19 +1939,23 @@ defmodule CodingAgentFramework.Scheduler do
     timer =
       if edge, do: Process.send_after(self(), :edge, min(max(edge - p.t, 1), @edge_max))
 
+    # A request ahead of one held back is placed from the time of the pass on, so `again` names
+    # not every time at which the wait may end: no mark, and the next check decides again.
+    drifts = Enum.any?(Map.values(held), & &1.ahead)
+
     mark =
-      if w.read.whole and not s.silent,
+      if w.read.whole and not s.silent and not drifts,
         do: Mark.keep(facts(s, w.read), said, edge, s.heal && mono() + s.heal)
 
     %{s | edge_timer: timer, mark: mark}
   end
 
   # The times known ahead at which an answer changes though no fact does (F-941): a beat goes
-  # late or expires, a quiet window starts or ends, a request goes first in its class by its
+  # late, a quiet window starts or ends, a request goes first in its class by its
   # age, a heavy run waited half its class's wait and the cpu line stops holding it (F-648), and
   # a lease outlasts its estimate. A deadline has a timer of its own, as a lander's hold does.
   defp edges(w, t) do
-    beats = for b <- w.read.beats, at <- [b.late_at, b.expires_at], do: at
+    late = Enum.map(w.read.beats, & &1.late_at)
 
     ages =
       for %{req: %{class: class}, asked_at: at} <- w.entries,
@@ -1945,7 +1964,7 @@ defmodule CodingAgentFramework.Scheduler do
           do: at + wait
 
     estimates = for {_key, rows} <- w.read.times, at <- outlasts(rows), do: at
-    beats ++ ages ++ estimates ++ quiet_edges(w, t)
+    late ++ ages ++ estimates ++ quiet_edges(w, t)
   end
 
   defp quiet_edges(%{pool: %{quiet: quiet, time_zone_database: db}} = w, t) do
@@ -3043,7 +3062,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp pool(_opts), do: {:stop, {:bad, :pool}}
 
   # F-621: each member's windows, by the zone database given, and an `interval:`: nothing cues a
-  # window's end, so the tick is what grants a request that waited only on it
+  # window's end, so the tick grants a request that waited only on it, should the edge's timer not
   # (`HostQuiet.tla`'s `WakeAfterWindow`, `Break_HostQuiet_NoTick`).
   defp quiet(nil, _host, _interval), do: :ok
 
