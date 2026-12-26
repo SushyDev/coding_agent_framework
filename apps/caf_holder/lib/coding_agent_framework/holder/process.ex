@@ -825,7 +825,8 @@ defmodule CodingAgentFramework.Holder.Process do
   `:live`, `:replaced` (`ps` lists the pid with another start time: it was reused), `:gone` (a
   `ps` that ran cleanly does not list it), or `:unknown` (`ps` failed or answered something
   unreadable, or no start time is known). A failed `ps` under load never counts a live process
-  as gone. Every start is in this module's one form, as `ps -o lstart=` prints it: a session
+  as gone. A pid over `largest_pid/1` is `:unknown` and not asked for, since `ps` can fail for its
+  whole list over one such pid (F-957). Every start is in this module's one form, as `ps -o lstart=` prints it: a session
   file's start in clock ticks is turned into it when it is read (`from_ticks/3`). Options, all
   required: `:env` and `:ps` (the host's programs; `ps` runs under `env LC_ALL=C TZ=UTC`) and
   `:timeout` (ms).
@@ -835,8 +836,32 @@ defmodule CodingAgentFramework.Holder.Process do
         }
   def liveness(_host, [], _opts), do: %{}
 
-  def liveness(%Host{} = host, procs, opts),
-    do: host |> starts(Enum.map(procs, &elem(&1, 0)), opts) |> judge(procs)
+  def liveness(%Host{} = host, procs, opts) do
+    largest = largest_pid(if host.reach == :local, do: :os.type())
+    {never, asked} = Enum.split_with(procs, &(elem(&1, 0) > largest))
+
+    read =
+      if asked == [],
+        do: %{},
+        else: host |> starts(Enum.map(asked, &elem(&1, 0)), opts) |> judge(asked)
+
+    Map.merge(read, Map.new(never, &{&1, :unknown}))
+  end
+
+  @doc """
+  The largest pid the kernel of a host of this `:os.type/0` ever gives. For a kind that is not
+  known it is Linux's, the larger one.
+
+      iex> CodingAgentFramework.Holder.Process.largest_pid({:unix, :darwin})
+      99_999
+      iex> CodingAgentFramework.Holder.Process.largest_pid({:unix, :linux})
+      4_194_304
+  """
+  @spec largest_pid({atom, atom} | nil) :: pos_integer
+  def largest_pid({:unix, :darwin}), do: 99_999
+  # The kernel's own bound: `/proc/sys/kernel/pid_max` may be lower, and set lower at any time
+  # while a process with a larger pid runs.
+  def largest_pid(_type), do: 4_194_304
 
   defp starts(host, pids, opts) do
     pids = pids |> Enum.uniq() |> Enum.join(",")

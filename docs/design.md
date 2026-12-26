@@ -3071,7 +3071,9 @@ any reply does (new-4).
     is asked once a check** (F-944, `OwnersAsked.tla`): for all the keys of its leases, in at most
     three reads however many they are. A kind that holds no lease is not asked. A key the answer
     leaves out is unknown, never ended (`LeftOutIsEnded`). An owner whose file is busy leaves all
-    its leases as they are, and the other kinds are asked all the same (`BusyStopsAll`). When the
+    its leases as they are, and the other kinds are asked all the same (`BusyStopsAll`). This holds
+    for every kind: a busy file is no failed read, so it never counts toward `unknown_bound`
+    (F-957). When the
     `Scheduler`'s own store turns busy at an act, the answers left are dropped, since a key may
     hold another lease by the next check (`KeepsAnswers`). In each of these cases the check keeps
     no mark (`SilentMarks`). A kind that is slow holds up the next ones by its own bound once,
@@ -3094,7 +3096,9 @@ any reply does (new-4).
     live work (the model's `Outage`; its Break `LongOutage` shows a live run's lease released
     when it is not). On its own host a run's owner reads `/proc` before `ps`, with no program
     run: a pid not there is ended, and a start there that is the recorded one is live; any
-    other start is left to `ps`. So load turns neither a gone local run nor a live one into
+    other start is left to `ps`. A run's request with a pid that no host of its kind gives is
+    refused (over 99,999 on macOS, 4,194,304 on Linux), and a stored one is never asked of `ps`,
+    which can fail for all its pids over one such (F-957). So load turns neither a gone local run nor a live one into
     unknown, and for local runs `Outage` is the time a `/proc` read fails, not `ps`'s; the
     assumption then bears on a reused pid that `ps` cannot read, on another host's runs and on
     jobs, whose ends are read there. Both

@@ -1448,7 +1448,8 @@ defmodule CodingAgentFramework.Runs do
   a live one whose start it reads, into unknown. A pid not there is `:ended`, a start that is
   the recorded one `:live`; anything else is left to `ps`, so a start `/proc` does not give as
   `ps` does costs one `ps`, never a live run taken for ended. One `ps` answers for every pid
-  left to it, within one bound (F-944).
+  left to it, within one bound (F-944). A pid no host of this kind gives is not asked of `ps`: it
+  is unknown for itself alone, unless `/proc` told that it is gone (F-957).
   """
   @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
   def states(%__MODULE__{} = runs, keys) do
@@ -1486,7 +1487,9 @@ defmodule CodingAgentFramework.Runs do
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
   timeout, first, place_key, as, host, pool, command, cwd, fetch, beside, data}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
-  time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
+  time>"`, the start time with its runs of spaces made one. A pid over the largest that a host of
+  `kind` gives (`Holder.Process.largest_pid/1`) is `{:bad, :pid}` (F-957). `kind` is this
+  machine's by default, as the plug takes requests of its own machine only. `wait` is the wrapper's own wait in
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `timeout` is its
   run timeout in ms (`--timeout`, F-734), of the same shape, or nil; the plug bounds it and
   fills in its default. `first` is the
@@ -1519,9 +1522,10 @@ defmodule CodingAgentFramework.Runs do
         taken: nil, as: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil,
         data: nil}}
   """
-  @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
-  def ask(fields) do
+  @spec ask(map, {atom, atom}) :: {:ok, map} | {:refused, {:bad, atom}}
+  def ask(fields, kind \\ :os.type()) do
     start = Holder.Process.normal(fields["start"] || "")
+    largest = Holder.Process.largest_pid(kind)
 
     cond do
       fields["class"] not in Enum.map(@classes, &Atom.to_string/1) ->
@@ -1533,7 +1537,7 @@ defmodule CodingAgentFramework.Runs do
       not (is_binary(fields["agent"]) and fields["agent"] =~ @agent) ->
         {:refused, {:bad, :agent}}
 
-      not match?({n, ""} when n > 0, Integer.parse(fields["pid"] || "")) ->
+      not match?({n, ""} when n in 1..largest//1, Integer.parse(fields["pid"] || "")) ->
         {:refused, {:bad, :pid}}
 
       start == "" ->
