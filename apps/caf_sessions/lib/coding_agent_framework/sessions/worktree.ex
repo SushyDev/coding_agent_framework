@@ -51,6 +51,28 @@ defmodule CodingAgentFramework.Sessions.Worktree do
       not absolute?(p.repo) -> {:refused, {:bad, :repo}}
       branch(p.trunk) != :ok -> {:refused, {:bad, :trunk}}
       not (is_nil(p.remote) or branch(p.remote) == :ok) -> {:refused, {:bad, :remote}}
+      true -> with {:ok, _} <- setup(p), do: {:ok, p}
+    end
+  end
+
+  def project(_), do: {:refused, {:bad, :project}}
+
+  @doc """
+  Checks and picks what a project's setup needs, all that a node's config says of a project.
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.setup(%{setup: [["/usr/bin/make", "deps"]], setup_timeout: 60_000, env: %{}, cap: 3})
+      {:ok, %{setup: [["/usr/bin/make", "deps"]], setup_timeout: 60_000, env: %{}}}
+      iex> Worktree.setup(%{setup: [], env: %{}})
+      {:refused, {:missing, :project, [:setup_timeout]}}
+  """
+  @spec setup(term) :: {:ok, map} | {:refused, term}
+  def setup(%{} = data) do
+    keys = [:setup, :setup_timeout, :env]
+    p = Map.take(data, keys)
+
+    cond do
+      map_size(p) != length(keys) -> {:refused, {:missing, :project, keys -- Map.keys(p)}}
       not (is_list(p.setup) and Enum.all?(p.setup, &command?/1)) -> {:refused, {:bad, :setup}}
       not (is_integer(p.setup_timeout) and p.setup_timeout > 0) -> {:refused, {:bad, :setup}}
       not env?(p.env) -> {:refused, {:bad, :env}}
@@ -58,7 +80,7 @@ defmodule CodingAgentFramework.Sessions.Worktree do
     end
   end
 
-  def project(_), do: {:refused, {:bad, :project}}
+  def setup(_), do: {:refused, {:bad, :project}}
 
   @doc """
   Checks a branch name: a plain ref name, stricter than `git check-ref-format --branch`, so it

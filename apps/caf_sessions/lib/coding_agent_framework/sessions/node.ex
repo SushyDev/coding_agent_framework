@@ -24,6 +24,13 @@ defmodule CodingAgentFramework.Sessions.Node do
   the branch. The groups come first, so no commit of theirs comes after the read. No start of the agent
   begins while that act runs.
 
+  **A project's setup runs before the first agent of a worktree** (`Sessions.Setup`, rules 10 to 12 of
+  `model/tla/HostSeat.tla`), in the start's own act, so only that agent's orders wait for it. A resume runs
+  none. An end `now` that comes meanwhile stops it, and the start is refused, `given_up`. After a restart of
+  the node a setup that still runs is ended first. One that can't be ended leaves the start `unknown`. Then
+  no order of the agent is carried out until it is gone (`Sessions.Setups`). An end is still answered:
+  `unknown`, after one more try.
+
   An end that is `unknown` says that the agent's process may still run on this host. Its run and the
   order's number are stored with that outcome, so a restart of `Sessions` loses neither, and
   `ends_owed/2` names the run until its process is gone.
@@ -44,10 +51,12 @@ defmodule CodingAgentFramework.Sessions.Node do
   require Logger
 
   alias CodingAgentFramework.{Programs, Sessions, Shell, Store, Stream}
-  alias CodingAgentFramework.Sessions.{Facts, Heads, Orders, Table}
+  alias CodingAgentFramework.Sessions.{Facts, Heads, Orders, Setup, Setups, Table}
 
   @again 5_000
   @timeout 30_000
+  # Beside a setup's own time: to end its last group, and git's two steps.
+  @around_setup 40_000
   @boot "/proc/sys/kernel/random/boot_id"
   @schema """
   CREATE TABLE IF NOT EXISTS node_acts (n INTEGER PRIMARY KEY, state TEXT NOT NULL,
@@ -79,6 +88,11 @@ defmodule CodingAgentFramework.Sessions.Node do
     ones that still run in them (`CodingAgentFramework.Holder.Process.left/3`), or why not;
   - `head:`, a function of an agent's name and its run (`Heads`) that answers what the start's branch
     holds, as `CodingAgentFramework.HostGit.head/3` does. Both are called in the act's own process;
+  - `setup:`, nil only for a node that never ran a setup, or a map: `project`, a function of a project's
+    name that answers `%{setup: commands, setup_timeout: ms, env: env}` or nil; `read` and `mark`, functions
+    of an agent's name and its start that answer as `HostGit.setup/3` and `HostGit.set_up/3` do; `programs`,
+    the host's; `reaper`; and optionally `grace` (`Setup.run/4`) and `every`, the ms between two tries to
+    end what an unknown start left (60 000 by default);
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
     default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
     `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
@@ -165,11 +179,11 @@ defmodule CodingAgentFramework.Sessions.Node do
     with {:ok, boot} <- if(id = opts[:boot], do: {:ok, id}, else: boot(opts[:programs])),
          {:ok, _} <- Table.open(path),
          {:ok, _} <- Stream.Table.open(path),
-         {:ok, db} <- Store.open(path, @schema) do
+         {:ok, db} <- Store.open(path, @schema <> Setups.schema()) do
       given =
         for key <-
               ~w(host store commit orders write sessions stream launch press)a ++
-                ~w(behind tree left head)a,
+                ~w(behind tree left head setup)a,
             do: key
 
       s = Map.new(given, &{&1, Keyword.fetch!(opts, &1)})
@@ -198,7 +212,11 @@ defmodule CodingAgentFramework.Sessions.Node do
   end
 
   @impl true
-  def handle_cast(:look, s), do: {:noreply, soon(s)}
+  def handle_cast(:look, s) do
+    # An order came. A start whose setup runs looks whether it is its end.
+    for {_ref, {_agent, _n, {:start, _}, pid}} <- s.jobs, do: send(pid, :look)
+    {:noreply, soon(s)}
+  end
 
   def handle_cast({:cue, ids}, s) do
     heads = Map.reject(s.heads, fn {_agent, last} -> Enum.any?(last.ids, &(&1 in ids)) end)
@@ -210,7 +228,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   def handle_info(:again, s), do: {:noreply, look_all(%{s | timer: nil})}
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, s) do
-    {{agent, n, job}, jobs} = Map.pop!(s.jobs, ref)
+    {{agent, n, job, _pid}, jobs} = Map.pop!(s.jobs, ref)
 
     reply =
       case reason do
@@ -248,10 +266,11 @@ defmodule CodingAgentFramework.Sessions.Node do
         by_agent = Enum.group_by(orders, & &1.agent)
         keys = for %{kind: "start"} = order <- orders, do: Orders.key(s.store, order)
         s = %{s | ran: Map.take(s.ran, keys)}
-        busy = for {_, {agent, _, _}} <- s.jobs, do: agent
+        busy = for {_, {agent, _, _, _}} <- s.jobs, do: agent
+        {s, left} = setups(s, by_agent, busy)
         telling = telling(s)
         s = %{s | heads: Map.take(s.heads, telling)}
-        agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- busy
+        agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- (busy ++ left)
         numbers = Enum.map(orders, & &1.n)
 
         Enum.reduce(agents, s, fn agent, s ->
@@ -265,6 +284,77 @@ defmodule CodingAgentFramework.Sessions.Node do
   rescue
     e in Store.Busy -> not_yet(s, e)
   end
+
+  # Ends what the setup of a settled start left. Answers the agents whose orders wait for that.
+  defp setups(s, by_agent, busy) do
+    for row <- Setups.all(s.db), row.agent not in busy, reduce: {s, []} do
+      {s, left} ->
+        open = open(s.db, by_agent[row.agent] || [])
+        s = again(s)
+
+        # An open start ends its own.
+        if Enum.any?(open, &(&1.kind == "start" and Orders.key(s.store, &1) == row.run)),
+          do: {s, left},
+          else: setup_left(s, left, row, Enum.filter(open, &(&1.kind == "end")))
+    end
+  end
+
+  defp open(db, orders) do
+    acts = acts(db, orders)
+    Enum.reject(orders, &(get_in(acts, [&1.n, :state]) == :settled))
+  end
+
+  defp setup_left(s, left, %{agent: agent} = row, ends) do
+    case s.answers[agent] do
+      {nil, {:setup, asked}, reply} ->
+        s = %{s | answers: Map.delete(s.answers, agent)}
+        setup_answered(s, left, row, reply, Enum.filter(ends, &(&1.n <= asked)))
+
+      _ ->
+        case Setups.next(row, Enum.map(ends, & &1.n), s.boot, s.clock.(), every(s)) do
+          :over -> setup_answered(s, left, row, :ok, [])
+          :wait -> {s, [agent | left]}
+          :look -> {setup_job(s, row, &Setup.look/2), [agent | left]}
+          {:end, row} -> {try_end(s, row), [agent | left]}
+        end
+    end
+  end
+
+  defp setup_answered(s, left, row, reply, ends) do
+    write = fn db ->
+      for %{n: n} <- ends,
+          do: Store.upsert(db, "node_acts", n: n, state: "settled", boot: s.boot, deadline: nil)
+
+      Setups.answered(db, row, reply, ends, s.clock.())
+    end
+
+    case s.write.(write) do
+      {:ok, _} when reply == :ok -> {s, left}
+      {:ok, _} -> {s, [row.agent | left]}
+      no -> {not_yet(s, no), [row.agent | left]}
+    end
+  end
+
+  defp try_end(s, row) do
+    mark = fn db ->
+      Setups.mark(db, row)
+      []
+    end
+
+    case s.write.(mark) do
+      {:ok, _} -> setup_job(s, row, &Setup.end_group(&1, &2, grace(s)))
+      no -> not_yet(s, no)
+    end
+  end
+
+  defp setup_job(s, row, act) do
+    programs = s.setup.programs
+    {pid, ref} = spawn_monitor(fn -> exit({:answer, act.(programs, {row.pid, row.start})}) end)
+    put_in(s.jobs[ref], {row.agent, nil, {:setup, row.asked}, pid})
+  end
+
+  defp every(s), do: Map.get(s.setup || %{}, :every, 60_000)
+  defp grace(s), do: s.setup |> Map.take([:grace]) |> Map.to_list()
 
   # The agents that may have more to tell, though no order of theirs is left.
   defp telling(s) do
@@ -457,10 +547,21 @@ defmodule CodingAgentFramework.Sessions.Node do
   # deadline. So an end behind it waits no longer than this.
   defp deadline(s, {:start, start}, now) do
     with {:ok, _account, _launch} <- s.launch.(start),
-         do: {:ok, now + s.timeout + Sessions.start_wait(s.timeout, nil)}
+         do: {:ok, now + setup_time(s, start) + s.timeout + Sessions.start_wait(s.timeout, nil)}
   end
 
   defp deadline(_s, _job, _now), do: {:ok, nil}
+
+  defp setup_time(s, start) do
+    if project = project(s, start), do: project.setup_timeout + @around_setup, else: 0
+  end
+
+  # The project of a start that may owe a setup. A resume is of a tree that an agent worked in.
+  defp project(%{setup: %{project: read}}, %{resume: nil, project: name}) do
+    with %{setup: []} <- read.(name), do: nil
+  end
+
+  defp project(_s, _start), do: nil
 
   defp settle(p, order, outcome, reason, view) do
     act = Map.merge(%{boot: view.boot, deadline: nil}, p.acts[order.n] || %{})
@@ -541,8 +642,10 @@ defmodule CodingAgentFramework.Sessions.Node do
   end
 
   defp run(s, agent, %{job: {n, job, act}, session: session} = plan) do
-    {_pid, ref} = spawn_monitor(fn -> exit({:answer, make(s, agent, session, job, act)}) end)
-    s |> asks(agent, job, plan.ids) |> put_in([:jobs, ref], {agent, n, job})
+    more = %{setup: Setups.get(s.db, agent), node: self()}
+    act = if match?({:start, _}, job), do: Map.merge(act, more), else: act
+    {pid, ref} = spawn_monitor(fn -> exit({:answer, make(s, agent, session, job, act)}) end)
+    s |> asks(agent, job, plan.ids) |> put_in([:jobs, ref], {agent, n, job, pid})
   end
 
   defp asks(s, agent, {:head, run, _groups}, ids),
@@ -551,10 +654,16 @@ defmodule CodingAgentFramework.Sessions.Node do
   defp asks(s, _agent, _job, _ids), do: s
 
   defp make(s, agent, _session, {:start, start}, act) do
-    with {:ok, account, launch} <- s.launch.(start),
-         {:ok, cwd} <- s.tree.(agent, start) do
-      # The last call that is taken still answers by the deadline.
-      by = act.deadline - Sessions.start_wait(s.timeout, nil)
+    # The last call that is taken still answers by the deadline.
+    by = act.deadline - Sessions.start_wait(s.timeout, nil)
+
+    dies_with(act.node)
+
+    # What a cut setup left comes first: nothing is refused while it lives.
+    with :ok <- swept(s, agent, act.setup),
+         {:ok, account, launch} <- s.launch.(start),
+         {:ok, cwd} <- s.tree.(agent, start),
+         :ok <- set_up(s, agent, start, cwd, by - s.timeout) do
       opts = [timeout: s.timeout, caller_deadline: by]
       launch = order(start) ++ [cwd: cwd] ++ launch
 
@@ -582,6 +691,84 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp make(s, agent, _session, {:head, run, groups}, _act),
     do: with({:ok, []} <- s.left.(groups), do: s.head.(agent, run))
+
+  # A node that starts again makes the start again, so the setup of the one before must not go on beside it.
+  defp dies_with(node) do
+    act = self()
+
+    spawn(fn ->
+      over = Process.monitor(node)
+      done = Process.monitor(act)
+
+      receive do
+        {:DOWN, ^over, _, _, _} -> Process.exit(act, :kill)
+        {:DOWN, ^done, _, _, _} -> :ok
+      end
+    end)
+  end
+
+  defp swept(_s, _agent, nil), do: :ok
+
+  defp swept(s, agent, row) do
+    group = {row.pid, row.start}
+
+    with :ok <-
+           if(row.boot == s.boot,
+             do: Setup.end_group(s.setup.programs, group, grace(s)),
+             else: :ok
+           ),
+         do: keep(s, agent, row.run, nil)
+  end
+
+  defp keep(s, agent, run, group) do
+    write = fn db ->
+      Setups.keep(db, agent, run, s.boot, group)
+      []
+    end
+
+    case s.write.(write) do
+      {:ok, _} -> :ok
+      no -> {:unknown, {:store, no}}
+    end
+  end
+
+  # The setup of a tree that owes one. `by` is its last moment, on the clock of the deadline.
+  defp set_up(s, agent, start, cwd, by) do
+    stop? = fn -> given_up?(s, agent, Orders.number(start.order)) end
+
+    with %{} = project <- project(s, start),
+         {:ok, :owed} <- s.setup.read.(agent, start),
+         opts = [
+           until:
+             System.monotonic_time(:millisecond) + min(project.setup_timeout, by - s.clock.()),
+           keep: &keep(s, agent, start.order, &1),
+           stop?: stop?,
+           reaper: s.setup.reaper
+         ],
+         :ok <- Setup.run(s.setup.programs, project, cwd, opts ++ grace(s)),
+         # A row that stays would tell of the agent, later, that it never ran.
+         :ok <- keep(s, agent, start.order, nil),
+         :ok <- marked(s.setup.mark.(agent, start)) do
+      # It took a while, so the end is looked for again (`LooksOnce`).
+      if stop?.(), do: {:refused, :given_up}, else: :ok
+    else
+      nil -> :ok
+      {:ok, :done} -> :ok
+      no -> no
+    end
+  end
+
+  # The setup changed files that git tracks, or the branch.
+  defp marked({:refused, why}), do: {:refused, {:setup, why}}
+  defp marked(answer), do: answer
+
+  # A link that does not answer says nothing: the end is then found after the start.
+  defp given_up?(s, agent, n) do
+    case s.orders.() do
+      {:ok, orders} -> Enum.any?(orders, &(&1.agent == agent and &1.n > n and Orders.now?(&1)))
+      _ -> false
+    end
+  end
 
   # What the instance decided of the start. Everything else of a launch is this host's.
   defp order(start) do

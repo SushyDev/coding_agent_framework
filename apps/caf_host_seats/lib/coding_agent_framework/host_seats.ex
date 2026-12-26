@@ -602,6 +602,13 @@ defmodule CodingAgentFramework.HostSeats do
     end
   end
 
+  # What hung was the setup of the start. No agent ever ran, so nothing resumes it and no head comes. A node
+  # of an older release does not say `ran`.
+  defp told(db, row, %{kind: "gone", body: %{"ran" => false}}) do
+    {:ok, _} = Starts.never_ran(db, row.id)
+    over(db, row.id, "never_ran")
+  end
+
   defp told(db, %{ending: nil, resumed: false} = row, %{kind: "gone"}),
     do: again(db, row, "gone", resumed: 1)
 

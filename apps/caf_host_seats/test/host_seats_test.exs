@@ -189,6 +189,19 @@ defmodule CodingAgentFramework.HostSeatsTest do
 
   defp gone(db), do: {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []})
 
+  test "SetupResumed: a setup that hung and is gone frees the seat, and nothing is resumed",
+       %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "unknown", "setup_left")
+    {:ok, [], _} = fact(db, "left", nil, %{"tries" => 3, "reason" => "not_dead"})
+    assert %{doubt: ["left", 3, "not_dead"], seat: true} = HostSeats.get(db, id)
+    {:ok, [], _} = fact(db, "gone", nil, %{"exited" => [], "ran" => false})
+    assert read(db, id) == %{state: "over", seat: false, reason: "never_ran"}
+    # Its end is its base, so no head is waited for.
+    assert %{ended: base, base: base} = Starts.get(db, id)
+    assert base != nil
+  end
+
   defp runs(db, more) do
     body = Map.merge(%{"status" => "running", "run" => "5f:1:1"}, Map.new(more))
     {:ok, [], _} = fact(db, "agent", nil, body)

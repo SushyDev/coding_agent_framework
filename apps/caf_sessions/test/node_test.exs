@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{HeadlessStandIn, Link, Sessions, SessionsSetup, Store, Stream, Tmux}
-  alias CodingAgentFramework.Sessions.{Orders, Table}
+  alias CodingAgentFramework.Sessions.{Orders, Setups, Table}
   alias CodingAgentFramework.Stream.Fold
 
   setup {SessionsSetup, :sessions}
@@ -598,6 +598,130 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert Sessions.Node.boot(programs()) == {:ok, id}
   end
 
+  test "HostSeat rule 10: the setup runs once in a new worktree, before the agent", ctx do
+    log = Path.join(ctx.dir, "log")
+    node = start_node(ctx, setup: setup_of(ctx, "echo setup >> #{log}"))
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts = facts_until(ctx, node, &told?(&1, "turn", 1))
+    assert %{outcome: {1, "done"}} = fact(facts, 1)
+    assert File.read!(log) == "setup\n"
+    assert File.exists?(Path.join(ctx.dir, "mark"))
+    assert Setups.all(ctx.db) == []
+
+    order(ctx, 2, "end", %{"how" => "now"})
+    facts_until(ctx, node, &told?(&1, "gone", 1))
+    order(ctx, 3, "start", start(Stream.uuid()), "d1", 2)
+    facts = facts_until(ctx, node, &fact(&1, 3))
+    assert %{outcome: {3, "done"}} = fact(facts, 3)
+    assert File.read!(log) == "setup\n"
+  end
+
+  test "HostSeat rule 11: a setup that fails refuses the start, and no agent runs", ctx do
+    node = start_node(ctx, setup: setup_of(ctx, "echo no such target; exit 2"))
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => reason}} = fact(facts, 1)
+    assert reason =~ "no such target"
+    refute Map.has_key?(fact(facts, 1).body, "ran")
+    refute File.exists?(Path.join(ctx.dir, "mark"))
+    assert {row(ctx), Setups.all(ctx.db)} == {nil, []}
+  end
+
+  test "HostSeat rule 10: an end stops a setup, and another agent never waits for one", ctx do
+    up = Path.join(ctx.dir, "up")
+    node = start_node(ctx, setup: setup_of(ctx, ": > #{up}; while :; do sleep 1; done"))
+    order(ctx, 1, "start", start(Stream.uuid()))
+    exists(up)
+    order(ctx, 2, "start", %{start(Stream.uuid()) | "project" => "plain"}, "d2")
+    facts = facts_until(ctx, node, &fact(&1, 2))
+    assert %{outcome: {2, "done"}} = fact(facts, 2)
+    assert fact(facts, 1) == nil
+
+    order(ctx, 3, "end", %{"how" => "now"})
+    facts = facts_until(ctx, node, &fact(&1, 3))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => "given_up"}} = fact(facts, 1)
+    assert %{outcome: {3, "refused"}, body: %{"reason" => "no_session"}} = fact(facts, 3)
+    assert {row(ctx), Setups.all(ctx.db)} == {nil, []}
+  end
+
+  test "HostSeat rule 12: a node that starts again ends the setup that runs, then begins again",
+       ctx do
+    [log, first, go] = for name <- ~w(log first go), do: Path.join(ctx.dir, name)
+
+    script = """
+    echo run >> #{log}
+    if [ -e #{go} ]; then
+      read p < #{first}; kill -0 $p 2>/dev/null && echo beside >> #{log}
+      exit 0
+    fi
+    trap '' TERM; echo $$ > #{first}.new; mv #{first}.new #{first}
+    while :; do sleep 1; done
+    """
+
+    start_node(ctx, setup: setup_of(ctx, script))
+    order(ctx, 1, "start", start(Stream.uuid()))
+    exists(first)
+    stop_supervised!(Sessions.Node)
+    assert [%{agent: "d1"}] = Setups.all(ctx.db)
+    File.write!(go, "")
+    node = start_node(ctx, setup: setup_of(ctx, script))
+    Sessions.Node.look(node)
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "done"}} = fact(facts, 1)
+    assert File.read!(log) == "run\nrun\n"
+    assert Setups.all(ctx.db) == []
+  end
+
+  test "HostSeat rule 11: a setup that can't be ended is told left, and gone in the end", ctx do
+    # This host's `kill` reaches nothing, as for a process that can't die.
+    deaf = put_in(programs().host.kill, program!(true))
+    setup = setup_of(ctx, "while :; do sleep 1; done >/dev/null 2>&1 &")
+    node = start_node(ctx, setup: %{setup | programs: deaf})
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts = facts_until(ctx, node, &told?(&1, "left", 1))
+    assert %{outcome: {1, "unknown"}} = fact(facts, 1)
+    left = Enum.find(facts, &(&1.kind == "left"))
+    assert %{"tries" => 3, "reason" => "not_dead", "pid" => _} = left.body
+    assert left.body["run"] == Orders.key(ctx.store, %{n: 1, fence: 1})
+
+    # An end is answered, and nothing else of the agent is carried out.
+    order(ctx, 2, "end", %{"how" => "now"})
+    order(ctx, 3, "start", start(Stream.uuid()), "d1", 2)
+    facts = facts_until(ctx, node, &told?(&1, "left", 2))
+    assert %{outcome: {2, "unknown"}} = fact(facts, 2)
+    assert {fact(facts, 3), row(ctx)} == {nil, nil}
+
+    File.write!(Path.join(ctx.dir, "mark"), "")
+    :sys.replace_state(node, &put_in(&1.setup.programs, programs()))
+    order(ctx, 4, "end", %{"how" => "now"}, "d1", 1)
+    facts = facts_until(ctx, node, &fact(&1, 3))
+    gone = Enum.find(facts, &(&1.kind == "gone"))
+    assert %{fence: 1, body: %{"ran" => false, "exited" => []}} = gone
+    assert Setups.all(ctx.db) == []
+  end
+
+  # The setup of project `app`, one command of `sh`. A file is the mark of its worktree.
+  defp setup_of(ctx, script) do
+    mark = Path.join(ctx.dir, "mark")
+    env = %{"PATH" => Path.dirname(program!(:sleep))}
+    app = %{setup: [[program!(:sh), "-c", script]], setup_timeout: 60_000, env: env}
+
+    %{
+      project: &if(&1 == "app", do: app),
+      read: fn _agent, _start -> {:ok, if(File.exists?(mark), do: :done, else: :owed)} end,
+      mark: fn _agent, _start -> File.write(mark, "") end,
+      programs: programs(),
+      reaper: nil,
+      grace: 300,
+      every: 50
+    }
+  end
+
+  defp exists(path) do
+    read = fn -> if File.exists?(path), do: {:ok, :there}, else: {:not_yet, path} end
+    assert {:ok, _} = await(read, scaled(20_000))
+  end
+
   # It looks only when the test says so.
   defp own_sessions(ctx) do
     child = {Sessions, Keyword.put(ctx.opts, :look, 600_000)}
@@ -644,6 +768,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       tree: fn _agent, _start -> {:ok, headless(ctx, :on_message)[:cwd]} end,
       left: fn _groups -> {:ok, []} end,
       head: fn _agent, _run -> {:unknown, :no_checkout} end,
+      setup: nil,
       again_after: 200
     ]
 

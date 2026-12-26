@@ -1038,6 +1038,54 @@ defmodule CodingAgentFramework.NodeTest do
     assert head.body["run"] == row(c).start_order
   end
 
+  test "a node runs its project's setup in the worktree, and one that changes files is refused",
+       ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    [go, seen] = for name <- ~w(go seen), do: Path.join(ctx.dir, name)
+    # The first time it leaves a file that git does not ignore.
+    script = "export -p > #{seen}; pwd >> #{seen}; if [ -e #{go} ]; then rm new; else : > new; fi"
+    env = %{"PATH" => Path.dirname(program!(:rm))}
+    app = %{setup: [[program!(:sh), "-c", script]], setup_timeout: scaled(20_000), env: env}
+    more = [claude: HeadlessStandIn.write!(own), projects: %{"app" => app}]
+    c = node_config(ctx.dir, "mac", nil, more)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    path = made(ctx.dir, c, 7)
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, 1)
+    assert reason =~ "dirty" and reason =~ "new"
+    # It saw the project's variables, and none of the node's own.
+    text = File.read!(seen)
+    names = for [_, name] <- Regex.scan(~r/^(?:export|declare -x) (\w+)/m, text), do: name
+    assert names -- ~w(PWD OLDPWD SHLVL _) == ["PATH"]
+    assert text =~ path
+
+    # With no mark it runs again at the next start.
+    File.write!(go, "")
+    assert {:ok, [2]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "done"} = outcome(pair, 2)
+    assert %{cwd: ^path, status: "running"} = row(c)
+  end
+
+  test "a node's project with half a setup is refused", ctx do
+    own = [role: :node, instance: name("mac"), commit: "c1", workstation: "mac"]
+    own = own ++ [claude: claude(ctx.dir, "mac"), ports: %{intake: free_port()}]
+    fields = fields(ctx.dir, Path.join(ctx.dir, "home-mac")) ++ own
+
+    assert Config.new(fields ++ [projects: %{"app" => %{setup: [], env: %{}}}]) ==
+             {:refused, {:bad, :projects, {"app", {:missing, :project, [:setup_timeout]}}}}
+  end
+
   # What the instance does on a host before it orders a start there, with this machine as the host.
   defp made(dir, c, id) do
     repo = Path.join(dir, "repo")

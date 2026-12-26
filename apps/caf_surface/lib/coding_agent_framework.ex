@@ -2554,7 +2554,14 @@ defmodule CodingAgentFramework do
            head: fn agent, run ->
              start = %{start_id: run["start_id"], project: run["project"], branch: run["branch"]}
              node_git(c, w, pid.(:reaper), :head, agent, start)
-           end
+           end,
+           setup: %{
+             project: &c.projects[&1],
+             read: &node_git(c, w, pid.(:reaper), :setup, &1, &2),
+             mark: &node_git(c, w, pid.(:reaper), :set_up, &1, &2),
+             programs: w.programs,
+             reaper: pid.(:reaper)
+           }
          }
        end},
       {:node_ends,
@@ -2614,7 +2621,7 @@ defmodule CodingAgentFramework do
     at = %{host: w.programs, dir: c.home, project: %{name: start.project}}
     row = %{id: start.start_id, agent: agent, branch: start.branch}
     opts = [timeout: 10_000, reaper: reaper]
-    if what == :tree, do: HostGit.tree(at, row, opts), else: HostGit.head(at, row, opts)
+    apply(HostGit, what, [at, row, opts])
   end
 
   defp login_events(c, db, pid) do
