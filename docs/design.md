@@ -6710,13 +6710,39 @@ same budget, with a fix's call served after each, so it too holds a call one row
 the walk does, it reads each row again at its step and skips one no longer running, so a stop
 served after an earlier row is never told idle with no report (F-627, `Delegate.tla`'s
 `IdleToldRunning`). A read there that fails or runs out keeps the row's idle state as it was.
-The pass reads the session files once for all its rows, in a step of its own before them (F-877).
+What it reads of the session files and of `Mailbox` is the settle's one read, below (F-877, F-927).
 That first read may decide that nothing is due, and may start a row's time. It never decides a
 notice: a row whose bound is due reads its own turn, session file and lease waits again, and the
 notice stands on that newer answer (`Watchdog.tla`'s `FirstRead`). When the first read is not
 answered, it decides nothing for any row it was for, and the one wake makes the pass again 60 s
-later, with or without a cue. The walk's own reads stay one a row: a reply is read before the
-session file that closes it, so one read for the whole walk could close a turn still running.
+later, with or without a cue.
+
+**A settle asks each part once for all its rows** (F-927, `RowMoves.tla`'s `PassReplies`,
+`PassFiles`, `PassMail`). Each step asked `Transcripts`, `Registry` and `Mailbox` for itself, and
+waited behind their other callers each time, so a settle took the number of rows times that wait.
+Now three reads come before the first step, in the order a step needs: how far each transcript is
+read, then the session files, then `Mailbox`. The order is a rule, since a session file read before
+the reply may show the end of an earlier turn. Each read answers row by row. A transcript or an
+account that was not read leaves only its own rows owed. A part that does not answer at all leaves
+owed the rows that need it, and one line of the log says so at the second time in a row. Each of the
+three has one bound for its whole list (`read_bound:`, 10 s by default), and a fix's call is served
+after each. A settle keeps none of it for the next one.
+
+These reads are older than the step that uses them. A step may decide by them that nothing is due. What
+it does for good, it reads again first (`StepAct`):
+
+| What it does | What it reads again |
+| --- | --- |
+| takes a report, or tells the last own turn | the transcript: one that moved since is not acted on |
+| settles or resumes a delegate whose process is gone | the same |
+| settles a row at `open_bound:` | the same, and the row's open runs |
+| frees a seat | the session file and `Mailbox`, once its gate is closed |
+| ends a quiet delegate | the session file and `Mailbox` |
+| tells an idle or stalled delegate | the turn, the session file, `Mailbox` and the open runs |
+
+A row, its agent's row and its hook events are read at the row's own step, as before. A row's open
+runs are asked for at its step too, at most once in 60 s, so its `open_bound:` may act up to 60 s late.
+
 A restarted `Delegates`
 asks `Stream` for no read before its first settle: it reads `Stream`'s rows as last folded,
 `Stream` reads each log on its own interval, and the cue of what it writes settles again.

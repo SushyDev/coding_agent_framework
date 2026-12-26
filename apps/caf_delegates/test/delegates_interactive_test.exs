@@ -2208,15 +2208,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     1 = :trace.function(session, {CodingAgentFramework.Registry, :read, 2}, true, [])
     1 = :trace.function(session, {CodingAgentFramework.Registry, :rows, 3}, true, [])
     1 = :trace.function(session, {Delegates, :settle, 1}, true, [:local])
-    1 = :trace.function(session, {Delegates, :read_files, 2}, true, [:local])
     settle(ctx)
     trace_delivered(ctx.delegates)
     :trace.session_destroy(session)
     calls = traced([])
     settles = Enum.count(calls, &(&1 == {Delegates, :settle, 1}))
-    passes = Enum.count(calls, &(&1 == {Delegates, :read_files, 2}))
-    assert passes >= 1
-    assert Enum.count(calls, &(&1 == {CodingAgentFramework.Registry, :read, 2})) == passes
+    # F-927: that one read is the walk's too, so a settle that picks the rows makes one in all.
+    passes = Enum.count(calls, &(&1 == {CodingAgentFramework.Registry, :read, 2}))
+    assert passes in 1..settles
     # The settle's look at every row's signs reads the account's files once too.
     rows = Enum.count(calls, &(&1 == {CodingAgentFramework.Registry, :rows, 3}))
     assert rows == settles + passes
@@ -2444,6 +2443,262 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       :ok = __MODULE__.Hold.release(ctx.held)
       assert is_integer(s.again_at)
       assert walked(ctx) == [one]
+    end
+  end
+
+  # F-927 (`model/tla/RowMoves.tla`'s PassReplies, PassFiles, PassMail and StepAct): a settle
+  # asks each part once for all the rows it walks, and again only for a row it acts on. Counted
+  # by the calls `Delegates` makes, not by time.
+  describe "the reads a settle's rows share (F-927)" do
+    test "are one a part, for 30 rows that decide nothing", ctx do
+      ctx = restart_with(ctx, ctx.dopts ++ [end_bound: 86_400_000])
+      made = made_rows(ctx, 30)
+      still!(ctx)
+      {asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)
+      assert length(walked) == 30
+
+      assert asked[{:transcripts, :read}] == 1
+      assert asked[{:registry, :read}] == 1
+      assert asked[{:mailbox, :due}] == 1
+      refute asked[{:mailbox, :open_to}]
+      refute asked[{:mailbox, :answer_to}]
+    end
+
+    test "are one a part, and one transcript more for the one of 31 that reports", ctx do
+      {id, sid} = idle_delegate(ctx, "unit/one")
+      ctx = restart_with(ctx, ctx.dopts ++ [end_bound: 86_400_000])
+      made = made_rows(ctx, 30)
+      still!(ctx)
+
+      {asked, walked} =
+        one_settle(ctx, fn ->
+          move_rows(ctx, made)
+          lines(transcript_path(ctx, sid), [reply("m1", "Built.")])
+        end)
+
+      assert length(walked) == 31
+      assert %{status: "finished", text: "Built."} = Table.get(ctx.dtable, id)
+      assert asked[{:transcripts, :read}] == 2
+      assert asked[{:registry, :read}] == 1
+      assert asked[{:mailbox, :due}] == 1
+      refute asked[{:mailbox, :open_to}]
+    end
+
+    # PassCut for one row: the read answers, and says which transcript it could not read.
+    test "leave owed only the row whose transcript was not read", ctx do
+      ctx = restart_with(ctx, ctx.dopts ++ [end_bound: 86_400_000])
+      [bad | _] = made = made_rows(ctx, 3)
+      still!(ctx)
+      File.chmod!(bad.path, 0)
+      on_exit(fn -> File.chmod(bad.path, 0o644) end)
+      {_asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)
+      assert length(walked) == 3
+      %{owed: owed, shared: nil} = :sys.get_state(ctx.delegates)
+      assert for(m <- made, MapSet.member?(owed, {:row, m.id}), do: m.id) == [bad.id]
+
+      # Its rest over, the next settle reads it anew.
+      File.chmod!(bad.path, 0o644)
+      Agent.update(ctx.clock, &(&1 + 60_000))
+      {asked, walked} = one_settle(ctx, fn -> :ok end)
+      assert walked == [bad.id]
+      assert asked[{:transcripts, :read}] == 1
+      refute MapSet.member?(:sys.get_state(ctx.delegates).owed, {:row, bad.id})
+    end
+
+    # PassCut for the part: no answer at all, once, twice and a third time.
+    test "leave all their rows owed when a part does not answer, and say so once", ctx do
+      ctx = restart_with(ctx, ctx.dopts ++ [read_bound: 200, end_bound: 86_400_000])
+      made = made_rows(ctx, 3)
+      still!(ctx)
+      reader = GenServer.whereis(ctx.dopts[:transcripts])
+      :ok = :sys.suspend(reader)
+      on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+
+      logs =
+        for _ <- 1..3 do
+          {s, log} =
+            own_log(fn ->
+              move_rows(ctx, made)
+              settle_only(ctx)
+            end)
+
+          for m <- made, do: assert(MapSet.member?(s.owed, {:row, m.id}))
+          assert is_integer(s.again_at)
+          # Past any rest a cut read began.
+          Agent.update(ctx.clock, &(&1 + 300_000))
+          own(log, ctx.delegates) =~ "the transcripts was not answered twice in a row"
+        end
+
+      assert logs == [false, true, false]
+    end
+
+    # A row the settle's budget did not reach keeps nothing of what that settle shared.
+    test "are made anew for a row the last settle did not reach", ctx do
+      ctx = restart_with(ctx, ctx.dopts ++ [finished_budget: 0, end_bound: 86_400_000])
+      made = made_rows(ctx, 3)
+
+      for _ <- 1..2 do
+        {asked, walked} = one_settle(ctx, fn -> move_rows(ctx, made) end)
+        assert length(walked) == 3
+        assert asked[{:transcripts, :read}] == 1
+        s = :sys.get_state(ctx.delegates)
+        assert s.shared == nil
+        for m <- made, do: assert(MapSet.member?(s.owed, {:row, m.id}))
+      end
+    end
+
+    # TrustReply: the turn goes on after its reply was read, and the session file says idle.
+    test "do not report a turn that went on after them", ctx do
+      alias __MODULE__.Hold
+      registry = start_supervised!({Hold, {ctx.registry, self()}})
+      ctx = restart_with(ctx, Keyword.put(ctx.dopts, :registry, registry))
+      {id, sid} = idle_delegate(ctx, "unit/one")
+      still!(ctx)
+      path = transcript_path(ctx, sid)
+      lines(path, [reply("m1", "I look first.")])
+      {:ok, %{failed: []}} = Transcripts.read(ctx.dopts[:transcripts])
+      :ok = Hold.arm(registry, &(&1 == :read))
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+      assert_receive {:holding, :read}, scaled(10_000)
+      lines(path, [tool_line(2), reply("m3", "Built.")])
+      :ok = Hold.release(registry)
+
+      assert %{owed: owed} = :sys.get_state(ctx.delegates)
+      assert MapSet.member?(owed, {:row, id})
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+      assert {:ok, %{text: "Built."}} = cue_until(ctx, id, &(&1.status == "finished"))
+    end
+
+    # EndFromPass: a message stored after the shared read of `Mailbox` keeps its delegate.
+    test "do not end a delegate a message came to after them", ctx do
+      alias __MODULE__.Hold
+      {_path, id} = finished_taken(ctx)
+      %{name: name} = Table.get(ctx.dtable, id)
+      registry = start_supervised!({Hold, {ctx.registry, self()}})
+      opts = [registry: registry, end_bound: 60_000]
+      ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
+      {:ok, _} = await(fn -> if settle(ctx).quiet[id], do: {:ok, :quiet} end)
+
+      Agent.update(ctx.clock, &(&1 + 60_000))
+      :ok = Hold.arm(registry, &(&1 == :read))
+      Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+      assert_receive {:holding, :read}, scaled(10_000)
+      # The next read of the session files is the end's own, after the settle's of `Mailbox`.
+      :ok = Hold.arm(registry, &(&1 == :read))
+      :ok = Hold.release(registry)
+      assert_receive {:holding, :read}, scaled(10_000)
+      assert {:ok, _} = Mailbox.message(ctx.mailbox, "main", name, "One thing more.")
+      :ok = Hold.release(registry)
+
+      refute Map.has_key?(:sys.get_state(ctx.delegates).quiet, id)
+      assert Agents.get(ctx.agents, name).status == "running"
+    end
+
+    test "ask for a waiting row's open runs at most once a rest", ctx do
+      {id, name, _u, path} = open_turn(ctx)
+      sid = Path.basename(path, ".jsonl")
+      runs = start_supervised!({__MODULE__.Waits, {self(), {:ok, %{open: [], ended: nil}}}})
+      asks = &__MODULE__.Waits.agent(runs, &1, &2)
+      ctx = restart_with(ctx, ctx.dopts ++ [runs: asks])
+
+      # A new process asks at its first step of the row, and then not at each.
+      {:ok, _} = await(fn -> if settle(ctx).open_work[id], do: {:ok, true} end)
+      assert_received {:asked, ^name}
+
+      for ms <- [0, 30_000, 29_999] do
+        Agent.update(ctx.clock, &(&1 + ms))
+        hook!(ctx, sid)
+        settle(ctx)
+      end
+
+      refute_received {:asked, ^name}
+
+      Agent.update(ctx.clock, &(&1 + 1))
+      hook!(ctx, sid)
+      settle(ctx)
+      assert_received {:asked, ^name}
+      refute_received {:asked, ^name}
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    end
+  end
+
+  # `n` finished interactive delegates whose reports were taken and whose processes read as
+  # running, each with a transcript of its brief's turn, written as such ones leave them.
+  defp made_rows(ctx, n) do
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    base = %{host: "test", kind: "delegate", parent: "main", project: "app", role: "parent"}
+    base = Map.merge(base, %{account: "work", cwd: ctx.dir, deadline: 0})
+
+    for i <- 1..n do
+      name = "app-made-#{i}"
+      sid = "00000000-0000-4000-9000-#{String.pad_leading("#{i}", 12, "0")}"
+      agent = Map.merge(base, %{name: name, session_id: sid, socket: name})
+      agent_id = Sessions.Table.starting(ctx.table, agent)
+      :ok = Sessions.Table.update(ctx.table, agent_id, status: "running")
+
+      uuid = CodingAgentFramework.Stream.uuid()
+      row = %{host: "test", name: name, branch: "unit/x", model: "opus", brief_uuid: uuid}
+      id = Table.starting(ctx.dtable, Map.put(row, :deadline, 0))
+      :ok = Table.update(ctx.dtable, id, status: "finished", report: "taken", text: "Done.")
+
+      {:ok, path} = Transcripts.path(dir, ctx.dir, sid)
+      lines(path, [user("Look.\n\n[delivery #{uuid}]"), reply("m1", "Done.")])
+      %{id: id, path: path}
+    end
+  end
+
+  # Another writer changed each of these rows, so the next settle walks them.
+  defp move_rows(ctx, made) do
+    moved = "moved #{System.unique_integer([:positive])}"
+    for m <- made, do: :ok = Table.update(ctx.dtable, m.id, reason: moved)
+  end
+
+  # The first settle after `change`: what it asked of the readers and `Mailbox`, counted by the
+  # part and the request, and the rows it walked. A trace session of its own, as other files'
+  # tests trace too.
+  defp one_settle(ctx, change) do
+    pid = ctx.delegates
+    :ok = :sys.suspend(pid)
+    change.()
+    Transcripts.read(ctx.dopts[:transcripts])
+    Registry.read(ctx.registry)
+    returns = [{:_, [], [{:return_trace}]}]
+    session = :trace.session_create(:one_settle, self(), [])
+    1 = :trace.process(session, pid, true, [:call])
+    1 = :trace.function(session, {GenServer, :call, 3}, true, [:local])
+    1 = :trace.function(session, {Delegates, :settle, 1}, returns, [:local])
+    1 = :trace.function(session, {Delegates, :settle_row, 3}, true, [:local])
+    Delegates.cue(pid, %{topic: "transcripts:test:work"})
+    :ok = :sys.resume(pid)
+    :sys.get_state(pid, scaled(20_000))
+    ref = :trace.delivered(session, pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+    :trace.session_destroy(session)
+
+    parts = %{ctx.dopts[:transcripts] => :transcripts, ctx.registry => :registry}
+    parts = Map.put(parts, ctx.mailbox, :mailbox)
+    calls = first_settle([])
+
+    asked =
+      for {GenServer, :call, [server, request, _]} <- calls,
+          part = parts[server],
+          do: {part, request_name(request)}
+
+    rows = for {Delegates, :settle_row, [_s, row, _agent]} <- calls, do: row.id
+    {Enum.frequencies(asked), Enum.uniq(rows)}
+  end
+
+  defp request_name({:by, _deadline, request}), do: request_name(request)
+  defp request_name(request) when is_tuple(request), do: elem(request, 0)
+  defp request_name(request), do: request
+
+  # The calls up to the first settle's end; those after it are taken from the mailbox too.
+  defp first_settle(calls) do
+    receive do
+      {:trace, _, :call, mfa} -> first_settle([mfa | calls])
+      {:trace, _, :return_from, {Delegates, :settle, 1}, _} -> traced([]) && calls
+    after
+      0 -> flunk("no settle ended")
     end
   end
 

@@ -326,7 +326,10 @@ defmodule CodingAgentFramework.Delegates do
   step in a settle, all its reads together (F-355), in the walk of the rows and in the idle
   pass after it alike (F-360): each read takes what is left of it, a read with none left is not
   made, and the step ends as a read that failed ends it, deciding nothing more. It is logged
-  once, and the settle goes on to the next row. With `finished_budget:` (ms, default 2 500),
+  once, and the settle goes on to the next row. With `read_bound:` (ms, default 10 000), the bound
+  of each of the three reads a settle makes once for all its rows, before their steps: of the
+  transcripts, the session files and `Mailbox` (F-927). Neither budget counts them, and a row
+  whose part did not answer is walked again. With `finished_budget:` (ms, default 2 500),
   what the later-turn reads of all finished delegates share in one settle (F-839): the rows
   left once it is spent are not read in that settle, their seats still asked for, and the
   next settle comes 1 s later, the longest unread first. A delegate whose session had an
