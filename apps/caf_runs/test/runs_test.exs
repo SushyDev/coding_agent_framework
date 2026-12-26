@@ -742,6 +742,33 @@ defmodule CodingAgentFramework.RunsTest do
       Task.await(run, 20_000)
     end
 
+    # F-944: one ps for all the pids that /proc does not tell, however many.
+    test "many holders are told by one ps, each by its pid and its start time", ctx do
+      asked = Path.join(ctx.dir, "asked")
+      ps = Path.join(ctx.dir, "counted-ps")
+      ran = "echo asked >> '#{asked}'\nexec '#{program!(:ps)}' \"$@\"\n"
+      File.write!(ps, "#!#{program!(:sh)}\n" <> ran)
+      File.chmod!(ps, 0o755)
+
+      opts = [env: ctx.runs.env, ps: ctx.runs.ps, timeout: 5_000]
+      pid = String.to_integer(System.pid())
+      {:ok, start} = CodingAgentFramework.Holder.Process.started(host(), pid, opts)
+      other = "Thu Jan  1 00:00:00 1970"
+      # Past any pid that Linux or macOS gives.
+      none = for n <- 1..20, do: "#{99_000_000 + n} #{start}"
+      keys = ["#{pid} #{start}", "#{pid} #{other}", "no key" | none]
+
+      assert Runs.states(%{ctx.runs | proc: nil, ps: ps}, keys) ==
+               Map.new(none, &{&1, :ended})
+               |> Map.merge(%{
+                 "#{pid} #{start}" => :live,
+                 "#{pid} #{other}" => :ended,
+                 "no key" => {:unknown, {:bad_key, "no key"}}
+               })
+
+      assert File.read!(asked) == "asked\n"
+    end
+
     # F-442: on this machine /proc is read before ps, so a ps that fails, as under load, turns
     # neither a live run whose start /proc gives nor a gone pid into unknown.
     test "a failing ps hides neither a live run nor a gone one on this machine", ctx do

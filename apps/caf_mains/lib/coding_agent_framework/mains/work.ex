@@ -18,6 +18,7 @@ defmodule CodingAgentFramework.Mains.Work do
 
   alias CodingAgentFramework.Mains.Starts
   alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Store
 
   @enforce_keys [:db, :agents, :host]
   defstruct [:db, :agents, :host]
@@ -36,32 +37,45 @@ defmodule CodingAgentFramework.Mains.Work do
   @spec key(String.t(), integer) :: String.t()
   def key(host, id), do: "#{host}:#{id}"
 
-  @doc "Whether the work of the row each of `keys` names is `:live` or has `:ended`, by key."
+  @doc """
+  Whether the work of the row each of `keys` names is `:live` or has `:ended`, by key. However
+  many keys, it reads at most three times, as `Delegates.Work.states/2` does (F-944).
+  """
   @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
-  def states(%__MODULE__{} = work, keys), do: Map.new(keys, &{&1, state(work, &1)})
+  def states(%__MODULE__{} = work, keys) do
+    ids = for key <- keys, {:ok, id} <- [parse(work, key)], into: %{}, do: {key, id}
+    rows = ids |> Map.values() |> Store.in_parts(&Starts.standings(work.db, &1))
+    names = for row <- rows, by_row(row) == nil, do: row.name
+    latest = names |> Store.in_parts(&Starts.latest_ids(work.db, work.host, &1)) |> Map.new()
+    agents = names |> Store.in_parts(&Agents.named(work.agents, &1)) |> Map.new(&{&1.name, &1})
+    rows = Map.new(rows, &{&1.id, &1})
 
-  defp state(work, key) do
-    # The id follows the last colon: a host's name may hold one.
-    with [_, host, n] <- Regex.run(~r/\A(.*):(\d+)\z/, key),
-         true <- host == work.host do
-      case Starts.get(work.db, String.to_integer(n)) do
-        nil -> :ended
-        row -> of(work, row)
+    Map.new(keys, fn key ->
+      case ids do
+        %{^key => id} -> {key, by_row(rows[id]) || by_agent(rows[id], latest, agents)}
+        _ -> {key, {:unknown, {:not_mine, key}}}
       end
-    else
-      _ -> {:unknown, {:not_mine, key}}
-    end
+    end)
   end
 
-  defp of(_work, %{status: "starting"}), do: :live
-  defp of(_work, %{status: "refused"}), do: :ended
+  defp parse(work, key) do
+    # The id follows the last colon: a host's name may hold one.
+    with [_, host, n] <- Regex.run(~r/\A(.*):(\d+)\z/, key),
+         true <- host == work.host,
+         do: {:ok, String.to_integer(n)}
+  end
 
-  defp of(work, row) do
-    latest = Starts.latest(work.db, work.host, row.name)
-    agent = Agents.get(work.agents, row.name)
+  # What the row alone says, or nil.
+  defp by_row(nil), do: :ended
+  defp by_row(%{status: "starting"}), do: :live
+  defp by_row(%{status: "refused"}), do: :ended
+  defp by_row(_row), do: nil
+
+  defp by_agent(row, latest, agents) do
+    agent = agents[row.name]
 
     cond do
-      latest.id != row.id -> :ended
+      latest[row.name] != row.id -> :ended
       Agents.moving?(agent) -> :live
       Agents.free?(agent) -> :ended
       true -> :live

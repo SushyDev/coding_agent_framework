@@ -19,6 +19,7 @@ defmodule CodingAgentFramework.Jobs.Work do
   """
 
   alias CodingAgentFramework.Jobs.{History, Table}
+  alias CodingAgentFramework.Store
   alias CodingAgentFramework.Store.Places
 
   @enforce_keys [:db]
@@ -36,15 +37,15 @@ defmodule CodingAgentFramework.Jobs.Work do
          do: {:ok, %__MODULE__{db: db}}
   end
 
-  @doc "Whether the work of each job in `ids` is `:live` or has `:ended`, by its id."
-  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
-  def states(%__MODULE__{} = work, ids), do: Map.new(ids, &{&1, state(work, &1)})
-
-  defp state(%{db: db}, id) do
-    case Table.get(db, id) do
-      %{state: state} when state in @live -> :live
-      _ended_or_none -> :ended
-    end
+  @doc """
+  Whether the work of each job in `ids` is `:live` or has `:ended`, by its id, in one read;
+  `{:unknown, reason}` for all of them when it failed.
+  """
+  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended} | {:unknown, term}
+  def states(%__MODULE__{db: db}, ids) do
+    rows = Store.in_parts(ids, &Store.rows_by_id(db, "jobs", [:id, :state], &1))
+    live = for %{id: id, state: state} <- rows, state in @live, into: MapSet.new(), do: id
+    Map.new(ids, &{&1, if(&1 in live, do: :live, else: :ended)})
   rescue
     e -> {:unknown, {:read, Exception.message(e)}}
   end

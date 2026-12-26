@@ -381,7 +381,7 @@ defmodule CodingAgentFramework.Scheduler do
   `resources:` (each resource's name, or `{name, host}` for another host's, to its capacity;
   a key out of shape, or a name with `@`, stops it `{:bad, :resources}`), and optionally `holders:` (each holder kind to a function
   of a list of its keys, answering a map of each key to `:live`, `:ended` or `{:unknown,
-  reason}`), `allowance:` (a function of
+  reason}`, or one `{:unknown, reason}` for all), `allowance:` (a function of
   an account answering `:room` or `{:spent, retry_at}`; without it every account has room),
   `pressure:` (`source: :psi | {:level, read} | :none`, `dir:` for `:psi`, `meminfo:` (the
   free memory's file, `/proc/meminfo` for `:psi` and none otherwise, F-648), `name:` for a
@@ -839,6 +839,7 @@ defmodule CodingAgentFramework.Scheduler do
         edge_timer: nil,
         heal: heal,
         silent: false,
+        unasked: false,
         # F-860: the timer that brings a check a busy store skipped (`Queued.again/4`).
         again: nil,
         again_after: Keyword.get(opts, :again_after, 5_000),
@@ -2364,7 +2365,7 @@ defmodule CodingAgentFramework.Scheduler do
   # `again_after:`. Without `interval:` only a later cue would bring it, and a lease whose
   # holder is gone would stay held until then.
   defp checked(s) do
-    if Skip.count(s).streak > 0,
+    if s.unasked or Skip.count(s).streak > 0,
       do: %{s | again: Queued.again(:busy, s.again, {:"$gen_cast", :check}, s.again_after)},
       else: s
   end
@@ -2378,12 +2379,10 @@ defmodule CodingAgentFramework.Scheduler do
     leases = Table.unreleased(s.db)
     landers = Landers.live(s.db)
     rows = Map.new(leases, &{&1.id, &1})
-    s = %{s | reclaim: unmonitored(s, rows, landers), silent: false}
+    s = %{s | reclaim: unmonitored(s, rows, landers), silent: false, unasked: false}
     beats = if Enum.any?(leases, & &1.host), do: beats(s)
 
-    # Each lease is a step: a busy store stops the check and keeps the leases asked before it.
-    with {:ok, s} <- steps(s, s.reclaim, &ask_owner(&2, &1, rows[&1], "reclaim")),
-         {:ok, s} <- steps(s, s.monitored, &ask_owner(&2, &1, rows[&1], "monitor")),
+    with {:ok, s} <- asked(s, rows),
          {:ok, s} <- lose(s, leases, beats),
          {:ok, s} <- due(s, landers) do
       known = if Table.writes(s.db) == writes, do: %{leases: leases, beats: beats}, else: %{}
@@ -2471,32 +2470,64 @@ defmodule CodingAgentFramework.Scheduler do
         do: id
   end
 
-  # A row not among the unreleased ones was released: it is forgotten.
-  defp ask_owner(s, id, nil, _by), do: forget(s, id)
+  # `OwnersAsked.tla`'s check (F-944): each kind that holds a lease is asked once, for all its
+  # keys, and its leases are then acted on, before the next kind is asked. A kind with no lease
+  # and a kind with no owner are not asked. A row not among the unreleased ones was released:
+  # it is forgotten.
+  defp asked(s, rows) do
+    ids = MapSet.union(s.reclaim, s.monitored)
+    s = Enum.reduce(ids, s, &if(rows[&1], do: &2, else: forget(&2, &1)))
 
-  defp ask_owner(s, id, %{holder: {kind, key}} = row, by) do
-    with {:ok, owner} <- Map.fetch(s.holders, kind) |> known(kind) do
-      case Map.fetch!(owner.([key]), key) do
-        :ended ->
-          released(s, Table.release(s.db, id, by, now(s)), id)
-          forget(s, id)
+    kinds =
+      for id <- Enum.sort(ids),
+          %{holder: {kind, _}} = row <- [rows[id]],
+          is_map_key(s.holders, kind),
+          do: {kind, row}
 
-        :live ->
-          # `Schedule.tla`'s ReadLive: a known answer ends the line of unknown ones.
-          if row.unknown_since, do: unknown_since(s, id, nil)
-          %{forget(s, id) | monitored: MapSet.put(s.monitored, id)}
-
-        {:unknown, reason} ->
-          if failed_read?(reason),
-            do: unknown(%{s | silent: true}, id, row.unknown_since),
-            else: fixed(s, id, reason)
+    kinds
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.reduce_while({:ok, s}, fn {kind, rows}, {:ok, s} ->
+      case ask_kind(s, s.holders[kind], rows) do
+        {:ok, s} -> {:cont, {:ok, s}}
+        {:busy, s} -> {:halt, {:busy, s}}
       end
-    else
-      _no_owner -> s
+    end)
+  end
+
+  # The owner's own file may be busy, for all its keys: its leases stay as they are, and the
+  # other kinds are asked all the same. Each lease acted on is a step: when the `Scheduler`'s
+  # store turns busy the check stops, the leases acted on before stay so, and the answers left
+  # are dropped, since a key may hold another lease by the next check.
+  defp ask_kind(s, owner, rows) do
+    keys = rows |> Enum.map(&elem(&1.holder, 1)) |> Enum.uniq()
+
+    case Skip.write(__MODULE__, s, fn -> owner.(keys) end) do
+      {:ok, answers} -> steps(s, rows, &answered(&2, &1, answer(answers, elem(&1.holder, 1))))
+      {:busy, s} -> {:ok, %{s | silent: true, unasked: true}}
     end
   end
 
-  defp ask_owner(s, _id, _no_holder, _by), do: s
+  # A key the owner left out was not read: its work never counts as ended.
+  defp answer(%{} = answers, key), do: Map.get(answers, key, {:unknown, {:read, :left_out}})
+  defp answer({:unknown, _} = none, _key), do: none
+
+  defp answered(s, %{id: id}, :ended) do
+    by = if MapSet.member?(s.reclaim, id), do: "reclaim", else: "monitor"
+    released(s, Table.release(s.db, id, by, now(s)), id)
+    forget(s, id)
+  end
+
+  # `Schedule.tla`'s ReadLive: a known answer ends the line of unknown ones.
+  defp answered(s, %{id: id} = row, :live) do
+    if row.unknown_since, do: unknown_since(s, id, nil)
+    %{forget(s, id) | monitored: MapSet.put(s.monitored, id)}
+  end
+
+  defp answered(s, %{id: id} = row, {:unknown, reason}) do
+    if failed_read?(reason),
+      do: unknown(%{s | silent: true}, id, row.unknown_since),
+      else: fixed(s, id, reason)
+  end
 
   # `Schedule.tla`'s AskUnknown and GoneByBound (F-442): an unknown answer decides nothing until
   # the line of them about this lease has lasted the bound; then its holder counts as gone. The
@@ -2516,9 +2547,6 @@ defmodule CodingAgentFramework.Scheduler do
       s
     end
   end
-
-  defp known(:error, kind), do: {:unknown, {:no_owner, kind}}
-  defp known(ok, _kind), do: ok
 
   # Only an owner's read that failed, which may succeed next time, counts toward the bound
   # (F-442). A fixed answer, as a key of another host after its name changed in the config, or

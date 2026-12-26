@@ -149,10 +149,19 @@ defmodule CodingAgentFramework.Mains.Starts do
   @spec starting_rows(db, String.t()) :: [map]
   def starting_rows(db, host), do: select(db, "host = ?1 AND status = 'starting'", [host])
 
-  @doc "The latest row of `name` on the host, or nil."
-  @spec latest(db, String.t(), String.t()) :: map | nil
-  def latest(db, host, name),
-    do: List.last(select(db, "host = ?1 AND name = ?2", [host, name]))
+  @doc "What `Work` answers by, of each row with one of `ids`: its id, name and status."
+  @spec standings(db, [integer]) :: [map]
+  def standings(db, ids), do: Store.rows_by_id(db, "main_starts", [:id, :name, :status], ids)
+
+  @doc "Each of `names` that has a row on the host, with its latest row's id, by `main_starts_name`."
+  @spec latest_ids(db, String.t(), [String.t()]) :: [{String.t(), integer}]
+  def latest_ids(db, host, names) do
+    sql =
+      "SELECT name, max(id) FROM main_starts WHERE host = ?1 AND " <>
+        "name IN (#{Store.marks(length(names), 2)}) GROUP BY name"
+
+    for [name, id] <- Store.query(db, sql, [host | names]), do: {name, id}
+  end
 
   @doc "The host's rows, oldest first."
   @spec rows(db, String.t()) :: [map]

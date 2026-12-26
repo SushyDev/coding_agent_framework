@@ -1447,39 +1447,41 @@ defmodule CodingAgentFramework.Runs do
   `Holder.Process.proc_liveness/3`), which runs no program, so load cannot turn a gone pid, or
   a live one whose start it reads, into unknown. A pid not there is `:ended`, a start that is
   the recorded one `:live`; anything else is left to `ps`, so a start `/proc` does not give as
-  `ps` does costs one `ps`, never a live run taken for ended.
+  `ps` does costs one `ps`, never a live run taken for ended. One `ps` answers for every pid
+  left to it, within one bound (F-944).
   """
   @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
-  def states(%__MODULE__{} = runs, keys), do: Map.new(keys, &{&1, state(runs, &1)})
+  def states(%__MODULE__{} = runs, keys) do
+    procs = for key <- keys, {:ok, proc} <- [process(key)], into: %{}, do: {key, proc}
+    read = living(runs, procs |> Map.values() |> Enum.uniq())
 
-  defp state(runs, key) do
+    Map.new(keys, fn key ->
+      case procs do
+        %{^key => proc} -> {key, said(read[proc])}
+        _ -> {key, {:unknown, {:bad_key, key}}}
+      end
+    end)
+  end
+
+  defp process(key) do
     with [pid, start] <- String.split(key, " ", parts: 2),
          {pid, ""} when pid > 0 <- Integer.parse(pid),
-         start when start != "" <- Holder.Process.normal(start) do
-      case proc(runs, pid, start) do
-        :live -> :live
-        :gone -> :ended
-        :unknown -> by_ps(runs, pid, start)
-      end
-    else
-      _ -> {:unknown, {:bad_key, key}}
-    end
+         start when start != "" <- Holder.Process.normal(start),
+         do: {:ok, {pid, start}},
+         else: (_ -> :bad)
   end
 
-  defp proc(%{host: %{reach: :local}, proc: proc}, pid, start) when is_binary(proc),
-    do: Holder.Process.proc_liveness(proc, pid, start)
-
-  defp proc(_runs, _pid, _start), do: :unknown
-
-  defp by_ps(runs, pid, start) do
+  defp living(runs, procs) do
     opts = [env: runs.env, ps: runs.ps, timeout: @ps_timeout]
 
-    case Holder.Process.liveness(runs.host, [{pid, start}], opts) do
-      %{{^pid, ^start} => :live} -> :live
-      %{{^pid, ^start} => gone} when gone in [:gone, :replaced] -> :ended
-      _ -> {:unknown, :ps}
-    end
+    if is_binary(runs.proc),
+      do: Holder.Process.running(runs.host, procs, [proc: runs.proc] ++ opts),
+      else: Holder.Process.liveness(runs.host, procs, opts)
   end
+
+  defp said(:live), do: :live
+  defp said(gone) when gone in [:gone, :replaced], do: :ended
+  defp said(:unknown), do: {:unknown, :ps}
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,

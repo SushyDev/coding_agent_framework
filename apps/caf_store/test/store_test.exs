@@ -417,6 +417,17 @@ defmodule CodingAgentFramework.StoreTest do
     close(dbs)
   end
 
+  # F-944: more ids than SQLite binds in one statement.
+  test "in_parts reads more ids than one statement can bind" do
+    {:ok, db} = Store.open(path(), @schema)
+    [[id]] = Store.insert(db, "t", [host: "h"], "RETURNING id")
+    read = &Store.rows_by_id(db, "t", [:id, :host], &1)
+    ids = Enum.to_list(id..(id + 40_000))
+    assert_raise RuntimeError, ~r/too many SQL variables/, fn -> read.(ids) end
+    assert Store.in_parts(ids, read) == [%{id: id, host: "h"}]
+    assert Store.in_parts([], fn _ -> flunk("nothing to read") end) == []
+  end
+
   test "load fills a newer field and names a field it does not know; bad bytes load fresh" do
     fresh = %{a: 0, b: []}
     assert Store.load(:erlang.term_to_binary(%{a: 1}), fresh) == {%{a: 1, b: []}, []}
