@@ -126,7 +126,7 @@ defmodule Mix.Tasks.Caf.Move do
 
   defp programs do
     found =
-      for name <- [:git, :id, :ps, :chown, :sync, :cp],
+      for name <- [:git, :id, :ps, :chown, :sync, :cp, :find, :stat],
           into: %{},
           do: {name, System.find_executable(to_string(name))}
 

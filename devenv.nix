@@ -32,6 +32,8 @@ let
   #   - cp: GNU cp, whose --reflink=always is mix caf.move's clone of a file (F-694).
   #   - nice: what starts each held program and heavy run at its class's CPU niceness (F-312).
   #   - locale: whether a host has the UTF-8 locale its commands run in (`locale charmap`, F-332).
+  #   - find, stat: GNU's, for the home move's list of an old place, each ctime to its fraction,
+  #     and the type of its filesystem (F-910).
   #   - df: the free space of a host's directory, which a copy eviction reads (F-667).
   #   - postgres, initdb, psql: the server a test runs as a pool host's own, in its own
   #     directory, which a run's database is cloned in (F-372). Tests only.
@@ -70,6 +72,8 @@ let
     SYNC = lib.getExe' pkgs.coreutils "sync";
     MKFIFO = lib.getExe' pkgs.coreutils "mkfifo";
     DF = lib.getExe' pkgs.coreutils "df";
+    FIND = lib.getExe' pkgs.findutils "find";
+    STAT = lib.getExe' pkgs.coreutils "stat";
     STTY = lib.getExe' pkgs.coreutils "stty";
     ECHO = lib.getExe' pkgs.coreutils "echo";
     SLEEP = lib.getExe' pkgs.coreutils "sleep";

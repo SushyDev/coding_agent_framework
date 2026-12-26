@@ -50,10 +50,11 @@ defmodule CodingAgentFramework.HomeMove do
        of every agent row that may run or resume is there (`problems/1`). A verify that fails
        is refused, and not journaled; one that cannot read `caf.db` or run git is `{:unknown,
        …}`, never a pass.
-    7. `remove`: only with `remove_old: true`. The verify runs again first. It deletes only
-       what the journal records: each copy's old place, while its fingerprint is still the one
-       recorded, and the old home's lock files. Then each old place, which must be empty, is removed
-       with `rmdir`; anything left there refuses the remove by name and stays.
+    7. `remove`: only with `remove_old: true`, once the journal holds a passed verify, which it
+       does not run again (F-910). It deletes only what the journal records: each copy's old
+       place, while it is as it was copied (by its list taken before the clone, `Listing`, else
+       by its fingerprint), and the old home's lock files. Then each old place, which must be
+       empty, is removed with `rmdir`; anything left there refuses the remove by name and stays.
 
   **The check** runs at each start, a resume included, before any step: the running user is
   root (unless `chown: false`), the user exists with the group as its primary group, the places
@@ -73,22 +74,33 @@ defmodule CodingAgentFramework.HomeMove do
           trees: [{"/home/me/.claude-a", "/var/lib/caf/accounts/a"}],
           renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
           programs: %{git: "/run/current-system/sw/bin/git", id: "…/id", ps: "…/ps",
-            chown: "…/chown", sync: "…/sync", cp: "…/cp"})
+            chown: "…/chown", sync: "…/sync", cp: "…/cp", find: "…/find", stat: "…/stat"})
       HomeMove.plan(move)
       #=> {:ok, %{check: :ok, actions: [{:move, "/home/me/agents", …}, …]}}
       HomeMove.run(move, remove_old: true)
       #=> {:ok, [{"move 0", [...]}, …, {"verify", :passed}, {"remove", […]}]}
   """
 
-  alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal, Progress}
+  alias CodingAgentFramework.HomeMove.{Drain, Encoded, Files, Journal, Listing, Progress}
   alias CodingAgentFramework.{Sessions, Store, Stream}
   alias CodingAgentFramework.Store.Places
 
-  @programs [:git, :id, :ps, :chown, :sync, :cp]
+  @programs [:git, :id, :ps, :chown, :sync, :cp, :find, :stat]
 
   @enforce_keys [:home, :trees, :renames, :user, :group, :programs]
   # `meter` is the run's own (`Progress`), set by `run/2`: no caller gives it.
-  defstruct [:home, :trees, :renames, :user, :group, :programs, :meter, chown: true, private: []]
+  defstruct [
+    :home,
+    :trees,
+    :renames,
+    :user,
+    :group,
+    :programs,
+    :meter,
+    chown: true,
+    private: [],
+    ctime_filesystems: Listing.filesystems()
+  ]
 
   @type pair :: {String.t(), String.t()}
   @type t :: %__MODULE__{
@@ -103,9 +115,12 @@ defmodule CodingAgentFramework.HomeMove do
             ps: String.t(),
             chown: String.t(),
             sync: String.t(),
-            cp: String.t()
+            cp: String.t(),
+            find: String.t(),
+            stat: String.t()
           },
           chown: boolean,
+          ctime_filesystems: [String.t()],
           private: [String.t()],
           meter: Progress.t() | nil
         }
@@ -114,7 +129,9 @@ defmodule CodingAgentFramework.HomeMove do
   A move from `fields`: `home` (`{old, new}`), `trees` (`[{old, new}]`, or `{old, new,
   group_read: false}` for a tree that keeps the owner's bits alone), `renames` (`[{from, to}]`,
   single folder names inside the home), `user`, `group`, `programs` (`%{git:, id:, ps:, chown:,
-  sync:, cp:}`, absolute paths; `cp` is GNU `cp`, for a clone) and `chown` (`true` unless given;
+  sync:, cp:, find:, stat:}`, absolute paths; `cp` is GNU `cp`, for a clone, and `find` and `stat`
+  are GNU's, for the removal's list, `Listing`), `ctime_filesystems` (the filesystem types the
+  removal proves an old place by its list on; `Listing.filesystems/0` unless given) and `chown` (`true` unless given;
   `false` leaves the owners and modes alone and lets a run go on as another user, for a test). Answers `{:ok, move}` or `{:refused,
   reason}`: `{:not_absolute, path}` for a path that is not absolute and plain (no `..`, no
   trailing `/`), `{:nested, a, b}` when `b` is `a` or inside it, `{:bad_rename, name}`,
@@ -122,7 +139,8 @@ defmodule CodingAgentFramework.HomeMove do
 
       iex> CodingAgentFramework.HomeMove.new(home: {"/a", "/a/b"}, trees: [], renames: [],
       ...>   user: "caf", group: "caf",
-      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp"})
+      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp",
+      ...>     find: "/f", stat: "/st"})
       {:refused, {:nested, "/a", "/a/b"}}
   """
   @spec new(keyword) :: {:ok, t} | {:refused, term}
@@ -202,7 +220,8 @@ defmodule CodingAgentFramework.HomeMove do
 
       iex> {:ok, move} = CodingAgentFramework.HomeMove.new(home: {"/o", "/n"}, trees: [{"/c", "/d"}],
       ...>   renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
-      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp"})
+      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp",
+      ...>     find: "/f", stat: "/st"})
       iex> CodingAgentFramework.HomeMove.mapping(move)
       [{"/o/checkouts", "/n/projects"}, {"/c", "/d"}, {"/o", "/n"}]
   """
@@ -656,9 +675,10 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
+  # The verify the journal holds is trusted: the remove runs only once it is marked, and each
+  # start drains both homes first, so no agent wrote the new trees since (F-910).
   defp step(move, "remove") do
-    with {:ok, []} <- verified(move),
-         {:ok, %{entries: entries}} <- Journal.read(journal(move)),
+    with {:ok, %{entries: entries}} <- Journal.read(journal(move)),
          copies = copies(entries),
          :ok <- unchanged(move, copies) do
       copied = for %{"old" => old} <- copies, Files.exists?(old), do: rm_rf(old)
@@ -704,26 +724,39 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  # A move of one entry, with a copy recorded in the journal as soon as it is made.
+  # A move of one entry, with a copy recorded in the journal as soon as it is made. Before a
+  # copy across filesystems, the old place is listed and its filesystem synced, and only then
+  # cloned (F-910): the removal compares that list. A copy an earlier run made has no list taken
+  # before its clone, so its removal compares digests.
   defp moved(move, step, old, new) do
-    case Files.move(old, new, move.programs.cp, move.programs.sync, progress: move.meter) do
-      {:ok, how, print} ->
-        # A copy an earlier run made has its way in that run's record.
-        way = if match?({:copied, _}, how), do: elem(how, 1)
-        entry = %{step: step, kind: "copied", old: old, new: new, print: print, way: way}
-        Journal.record(journal(move), entry)
-        {:ok, how}
+    with {:ok, list} <- list_first(move, old, new) do
+      case Files.move(old, new, move.programs.cp, move.programs.sync, progress: move.meter) do
+        {:ok, how, print} ->
+          # A copy an earlier run made has its way in that run's record.
+          way = if match?({:copied, _}, how), do: elem(how, 1)
+          entry = %{step: step, kind: "copied", old: old, new: new, print: print, way: way}
+          entry = if list && way, do: Map.put(entry, :list, list), else: entry
+          Journal.record(journal(move), entry)
+          {:ok, how}
 
-      other ->
-        other
+        other ->
+          other
+      end
     end
   end
 
-  defp verified(move) do
-    case problems(move) do
-      {:ok, []} -> {:ok, []}
-      {:ok, problems} -> {:refused, {:verify_failed, problems}}
-      unknown -> unknown
+  defp list_first(move, old, new) do
+    if Files.exists?(old) and not Files.exists?(new) and across?(old, new),
+      do: Listing.before_clone(old, move.programs, move.ctime_filesystems),
+      else: {:ok, nil}
+  end
+
+  # A parent that cannot be read is taken as across: a list there is only read again.
+  defp across?(old, new) do
+    with {:ok, a} <- File.lstat(old), {:ok, b} <- File.lstat(Path.dirname(new)) do
+      {a.major_device, a.minor_device} != {b.major_device, b.minor_device}
+    else
+      _ -> true
     end
   end
 
@@ -738,9 +771,11 @@ defmodule CodingAgentFramework.HomeMove do
   end
 
   # Each copy's old place is as it was copied, and its new place is there. A copy whose old
-  # place is gone was removed by a run that died during the remove.
+  # place is gone was removed by a run that died during the remove. A copy with a list taken
+  # before its clone is compared by that list, which reads no file's bytes; any other by its
+  # digest.
   defp unchanged(move, copies) do
-    Enum.reduce_while(copies, :ok, fn %{"old" => old, "new" => new, "print" => print}, :ok ->
+    Enum.reduce_while(copies, :ok, fn %{"old" => old, "new" => new} = copy, :ok ->
       cond do
         not Files.exists?(old) ->
           {:cont, :ok}
@@ -748,14 +783,28 @@ defmodule CodingAgentFramework.HomeMove do
         not Files.exists?(new) ->
           {:halt, {:refused, {:copy_missing, new}}}
 
-        Files.fingerprint(old, progress: move.meter) != print ->
-          {:halt, {:refused, {:changed_since_copy, old}}}
-
         true ->
-          {:cont, :ok}
+          case as_copied(move, copy) do
+            true -> {:cont, :ok}
+            false -> {:halt, {:refused, {:changed_since_copy, old}}}
+            unknown -> {:halt, unknown}
+          end
       end
     end)
   end
+
+  # A list that differs never gets its ctimes back: the digest decides, so a tree the operator
+  # has dealt with is removed at the next run, and a write the list saw is refused by its bytes.
+  defp as_copied(move, %{"old" => old, "list" => list} = copy) when is_binary(list) do
+    case Listing.take(old, move.programs.find) do
+      {:ok, ^list} -> true
+      {:ok, _other} -> as_copied(move, Map.delete(copy, "list"))
+      unknown -> unknown
+    end
+  end
+
+  defp as_copied(move, %{"old" => old, "print" => print}),
+    do: Files.fingerprint(old, progress: move.meter) == print
 
   defp rm_rf(path) do
     File.rm_rf!(path)

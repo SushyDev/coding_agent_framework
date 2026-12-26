@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
   use ExUnit.Case, async: true
 
   alias CodingAgentFramework.{HomeMove, Store}
-  alias CodingAgentFramework.HomeMove.{Files, Journal}
+  alias CodingAgentFramework.HomeMove.{Files, Journal, Listing}
   alias CodingAgentFramework.Store.Places
   alias Exqlite.Sqlite3
 
@@ -113,7 +113,9 @@ defmodule CodingAgentFramework.HomeMoveTest do
       ps: program!(:ps),
       chown: program!(:chown),
       sync: program!(:sync),
-      cp: program!(:cp)
+      cp: program!(:cp),
+      find: program!(:find),
+      stat: program!(:stat)
     }
   end
 
@@ -834,6 +836,47 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {"remove", removed} = List.keyfind(steps, "remove", 0)
     assert c.account in removed
     refute File.exists?(c.account)
+  end
+
+  # As a copy across filesystems leaves it, with the list `moved/4` takes before the clone.
+  defp copied_with_list(c, unreadable) do
+    {:ok, _} = HomeMove.run(c.move, until: "move 1")
+
+    {:ok, {:copied, _}, print} =
+      Files.copy(c.new_account, c.account, c.move.programs.cp, c.move.programs.sync)
+
+    # A file no one may read: a removal that read the old place's bytes would fail on it.
+    if unreadable do
+      names = c.account |> File.ls!() |> Enum.sort() |> Enum.map(&Path.join(c.account, &1))
+      File.chmod!(Enum.find(names, &File.regular?/1), 0o000)
+    end
+
+    {:ok, list} = Listing.take(c.account, c.move.programs.find)
+    entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
+    Journal.record(Journal.path(c.new), Map.put(entry, :list, list))
+    {:ok, _} = HomeMove.run(c.move, until: "verify")
+  end
+
+  test "F-910: an old place whose list is as it was taken is removed with no file read", c do
+    copied_with_list(c, true)
+    assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    {"remove", removed} = List.keyfind(steps, "remove", 0)
+    assert c.account in removed
+    refute File.exists?(c.account)
+  end
+
+  test "F-910: a list that differs leaves it to the digest, which refuses a write", c do
+    copied_with_list(c, false)
+    later = Path.join(c.account, "later.txt")
+    File.write!(later, "written after the copy\n")
+
+    assert HomeMove.run(c.move, remove_old: true) ==
+             {:refused, {"remove", {:changed_since_copy, c.account}}}
+
+    # Dealt with: the list still differs, as the folder's ctime moved, and the digest is equal.
+    File.rm!(later)
+    assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    assert c.account in elem(List.keyfind(steps, "remove", 0), 1)
   end
 
   test "a run holds both homes' locks from its check to its end", c do
