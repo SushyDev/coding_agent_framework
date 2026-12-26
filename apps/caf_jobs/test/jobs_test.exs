@@ -65,7 +65,8 @@ defmodule CodingAgentFramework.JobsTest do
       done & } ;;
     esac
     # Under `cut-start`, a job's start never reaches the host. Under `cut-revoke`, the read that
-    # takes a cut start's fence runs there once, and its answer is cut (F-922).
+    # takes a cut start's fence runs there once, and its answer is cut (F-922). `revokes` has a
+    # line for each such read that was answered.
     case $cmd in
       *caf-job*) [ ! -e "#{dir}/cut-start" ] || exit 255 ;;
       *caf-revoke*) [ ! -e "#{dir}/cut-revoke" ] || {
@@ -93,7 +94,9 @@ defmodule CodingAgentFramework.JobsTest do
       [ -e "#{dir}/down" ] && { end_tree $p; exit 255; }
       #{program!(:sleep)} 0.05
     done
-    wait $p
+    wait $p; status=$?
+    case $cmd in *caf-revoke*) echo $status >> "#{dir}/revokes" ;; esac
+    exit $status
     """)
 
     File.chmod!(Path.join(dir, "ssh"), 0o755)
@@ -918,6 +921,20 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
   end
 
+  # F-922, RemotePlace.tla's `Fence`: the first read that takes a cut start's fence ends the run.
+  # Read once more, the fence would say that the job started, or be read until the run's bound.
+  test "a cut start is refused by the first read that takes its fence", c do
+    c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
+    File.touch!(Path.join(c.dir, "cut-start"))
+    opts = Keyword.put(heavy(), :timeout, scaled(10_000))
+
+    assert {:refused, {:start, :not_held}} = run(c, "jq", "box", ~w(exit 0), opts)
+    assert File.read!(Path.join(c.dir, "revokes")) == "0\n"
+    assert %{state: "refused"} = row(c, "jq")
+    assert File.ls!(Path.join(c.dir, "pids")) == []
+    assert {:ok, _} = released(c, "jq")
+  end
+
   # F-922, RemotePlace.tla's `FenceCut`: on a loaded host the answer of the read that took the
   # fence may be cut. The next read finds a fence, and it is `Jobs`' own.
   test "StartedRan: a cut start whose fence was taken unheard is read as never run", c do
@@ -925,8 +942,10 @@ defmodule CodingAgentFramework.JobsTest do
     File.touch!(Path.join(c.dir, "cut-start"))
     File.touch!(Path.join(c.dir, "cut-revoke"))
 
-    assert {:refused, {:start, :not_held}} = run(c, "jo", "box", ~w(exit 0), heavy())
+    opts = Keyword.put(heavy(), :timeout, scaled(10_000))
+    assert {:refused, {:start, :not_held}} = run(c, "jo", "box", ~w(exit 0), opts)
     assert File.exists?(Path.join(c.dir, "revoke-cut"))
+    assert File.read!(Path.join(c.dir, "revokes")) == "0\n"
     assert %{state: "refused"} = row(c, "jo")
     assert File.ls!(Path.join(c.dir, "pids")) == []
     assert {:ok, _} = released(c, "jo")

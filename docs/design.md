@@ -2984,8 +2984,9 @@ any reply does (new-4).
     never run only once `Jobs` took the fence itself. So a start that lands after its lease was
     released runs nothing, which `Copy.tla` had assumed never happens. The wrapper takes the
     fence as a directory and `Jobs` as a file, each only where nothing is, so the fence says
-    whose it is. The answer to `Jobs`' read may be cut on a loaded host; asked again, it finds
-    its own file, and the job is refused `{:start, :not_held}`, never `lost` (F-922).
+    whose it is. The first read that takes the fence ends the job as refused,
+    `{:start, :not_held}`. Its answer may be cut on a loaded host; asked again, it finds its
+    own file and refuses the same, so the job is never `lost` (F-922).
   - **Jobs and landings** (F-139). A job asks in the class its caller names: a landing's
     gates, a delegate's suite, or a heavy run (the default); its row, written `asked` first, is
     the holder. A landing's job asks for every resource the landing needs in one request, the

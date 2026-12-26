@@ -1672,11 +1672,15 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # A read that fails is tried again until the deadline; under a pool lease, only while the
-  # lease is not lost.
+  # lease is not lost. `{:start, :not_held}` is an answer: `Jobs` holds the job's fence, so the job
+  # never ran and never will (F-922, `RemotePlace.tla`'s `Fence`).
   defp retry(deadline, interval, read, lost \\ nil) do
     case read.() do
       {:ok, _} = ok ->
         ok
+
+      {:refused, {:start, :not_held}} = never_ran ->
+        never_ran
 
       _ ->
         # A host that does not answer cannot end the job, so a hold's mark waits for it.
