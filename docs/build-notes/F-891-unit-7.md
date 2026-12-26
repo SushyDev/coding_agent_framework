@@ -112,6 +112,33 @@ that agent begins while it runs. `Sessions.Heads` says when it is due and what i
 - The other branches are all told, since only the instance knows which of them a start holds. 7f shows the
   rest.
 
+## 7d, first part. The record of a start, up to its seat
+
+`CodingAgentFramework.HostSeats` (a new app, `caf_host_seats`) keeps one row for each start on another host,
+in the instance's store. It is functions on a table. The process that calls them comes with 7e.
+
+| Function | The spec's step | What it does |
+|---|---|---|
+| `ask/3` | `Ask` | Writes the row, `waiting`, and the row in `HostGit.Starts` that holds the branch, in one transaction |
+| `waits/3` | – | Says what the start waits for, and since when |
+| `order/3` | `Grant` | Gives the seat and answers the order, in the transaction of `Link.write/2` |
+| `stop/3` | `Stop` | Closes a start that waits, or answers its end |
+| `home/2` | – | Says where an agent is, for its mail |
+
+- *Where the cap of a parent is added up:* in `ask/3`. It counts its own rows, and those that the caller's
+  `holding:` reads of this host, in the transaction that writes the row. `Delegates` counts `holding/2` in the
+  transaction that writes its own row: 7f does that, with the start that chooses between the two.
+  `Store.transaction/3` does not nest. `Delegates` counts outside of one today, so it has to open one there.
+- *The order's body* is made at `ask/3` and checked there as the node will check it. So a start that no node
+  could read is refused at once. It has the brief, so only `order/3` reads it. It names an account, and has no
+  login.
+- *The cue* `host_agents:<host>` is the caller's, after `Link.write/2` answered: a cue from inside would come
+  before the row is stored.
+- *Who is next* among the waiting is the caller's too. A start whose push fails must hold up no other.
+
+The second part moves the rows by what the node tells: the end, one resume, a refusal, a lost store, a
+give-up, a person's word, and the symptom of an end that is `left`.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it
@@ -201,3 +228,12 @@ the branch. Why: the mark `made` says that an agent may have worked there, and o
 did. What I did: nothing on the instance's side. A refusal after a process ran does get a head. What the design
 should change: for a refusal without `ran`, 7e takes the start's base as its end. The removal compares that
 commit with the branch, so a wrong guess removes nothing. Accepted for the first start in a worktree alone.
+
+### new-7. A name that ended on a host and starts here again
+
+What happened: the mail asks `HostSeats.home/2` where an agent is, by its name alone. An agent that ended for
+good on a host is still answered with that host, so that its node can say what became of a message. When the
+same name is then started on this host, its mail would still go to the old one. Why: the record knows nothing
+of the agents here. What I did: nothing, since nothing starts an agent on a host yet. What the design should
+change: in 7f, a start here of a name that has a row says so in the transaction that writes its own, and
+`home/2` then answers `:here`.
