@@ -541,15 +541,17 @@ defmodule CodingAgentFramework.RegistryTest do
         end)
       end
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          send(reg, :tick)
-          {:ok, 1} = skipped.(1)
-          send(reg, :tick)
-          {:ok, 2} = skipped.(2)
+      {skips, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          TestHost.skips_of(reg, "Registry", fn ->
+            send(reg, :tick)
+            {:ok, 1} = skipped.(1)
+            send(reg, :tick)
+            {:ok, 2} = skipped.(2)
+          end)
         end)
 
-      assert length(String.split(log, "Registry skipped a tick")) == 2
+      assert skips == 1
       assert log =~ "its write lock was held for"
       assert Registry.read(reg) == {:unknown, :store_busy}
       refute_received {:cue, _}

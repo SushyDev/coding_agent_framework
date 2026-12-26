@@ -173,7 +173,7 @@ defmodule CodingAgentFramework.Store.ReadsTest do
     assert [line] =
              lines(fn ->
                for _ <- 1..12,
-                   do: Store.read_only(path, "t", [], &read(&1, 40, opts))
+                   do: assert({:ok, []} = Store.read_only(path, "t", [], &read(&1, 40, opts)))
              end)
 
     assert line =~ "13 in" and line =~ Path.basename(path)

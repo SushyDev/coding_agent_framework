@@ -905,14 +905,14 @@ defmodule CodingAgentFramework.UsageTest do
 
       {:ok, held} = Store.hold(db)
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      skips =
+        TestHost.skips_of(usage, "Usage", fn ->
           send(usage, :tick)
           send(usage, :tick)
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(usage, 10_000)
         end)
 
-      assert length(String.split(log, "Usage skipped a tick")) == 2
+      assert skips == 1
       assert Usage.read(usage) == {:unknown, :store_busy}
       refute_received %{topic: "usage:h:a"}
 
