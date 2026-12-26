@@ -224,8 +224,10 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
       {files, _} =
         System.cmd(program!(:lsof), ["-n", "-P", "-p", "#{agent}"], stderr_to_stdout: true)
 
-      assert files =~ "quiet"
+      # The agent may not have opened its own `quiet` yet. The keeper's pipe has no name by now.
+      assert files =~ ~r/ #{agent} .*bash/
       for own <- ["node/running", "node/.pipe", "node/lock"], do: refute(files =~ own)
+      for line <- String.split(files, "\n"), line =~ "FIFO", do: assert(line =~ "quiet")
       kill(os_pid(port), "-KILL")
 
       # The stand-in is refused its home while another one runs, as a node is.
