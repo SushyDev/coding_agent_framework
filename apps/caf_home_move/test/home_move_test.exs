@@ -306,6 +306,43 @@ defmodule CodingAgentFramework.HomeMoveTest do
              {:refused, {:first_outside, first}}
   end
 
+  test "F-911: a run cut before a folder's rename goes on; the prove refuses a missing first",
+       c do
+    # Named at the renamed folder: after `move 0` it is at neither its old nor its new path.
+    readme = Path.join(c.new, "projects/repo/README")
+    move = %{c.move | first: [readme]}
+    {:ok, _} = HomeMove.run(move, until: "move 0")
+    refute File.exists?(readme)
+    assert {:ok, _} = HomeMove.run(move, until: "chown")
+
+    File.rm!(readme)
+
+    assert HomeMove.run(move) ==
+             {:refused, {"prove", {:prove_failed, [{:first_missing, readme}]}}}
+  end
+
+  test "F-911: a sealed name there before the move refuses its first run, by its path", c do
+    for old <- [c.old, c.account] do
+      File.mkdir!(HomeMove.sealed(old))
+      assert HomeMove.run(c.move) == {:refused, {:sealed_exists, HomeMove.sealed(old)}}
+      assert File.dir?(old)
+      File.rmdir!(HomeMove.sealed(old))
+    end
+
+    refute File.exists?(c.new)
+  end
+
+  test "F-911: a seal cut between its rename and the sync syncs the parent when it goes on", c do
+    {:ok, _} = HomeMove.run(c.move, until: "prove")
+    File.rename!(c.old, HomeMove.sealed(c.old))
+
+    {sync, log} = fake_sync(c, "noting-sync", c.old, false)
+    move = %{c.move | programs: %{c.move.programs | sync: sync}}
+    assert {:ok, steps} = HomeMove.run(move, until: "seal")
+    assert {"seal", []} in steps
+    assert "-- #{Path.dirname(c.old)} absent" in lines(log)
+  end
+
   test "F-911: an old place that is a mount point is refused at the check, by name", c do
     # A line as the kernel writes it; a space in a mount point is written `\040`.
     mountinfo = Path.join(c.root, "mountinfo")

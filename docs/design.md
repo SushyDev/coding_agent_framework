@@ -3925,8 +3925,11 @@ writing there unseen. An old place made again since then refuses the seal and th
 name, as something still writes the old path: an app started with the old home, for example. The
 operator stops it, makes its configuration name the new home, moves the made place away and runs
 the move again; an app's configuration names the new home before it is started. The check
-refuses an old place that is a mount point, which no rename moves, and a `--first` file that is
-missing. Then it verifies: no old prefix left, no prunable worktree, every entry
+refuses an old place that is a mount point, which no rename moves: on Linux by the kernel's mount
+table, since a btrfs subvolume has its own device and a bind mount does not, and elsewhere by a
+device other than its parent's. A first run's check refuses a `--first` file missing at its old
+path, and a `<old>.caf-moved` already there, by its path. Then it verifies: no old prefix left, no
+prunable worktree, every entry
 the user's and the group's, and the `cwd` of every agent row that may run or resume there when it
 lies inside the trees. A row `ended`, `refused` or `declared`, or `stopped` with no session, is
 never resumed, and its worktree may have been removed on purpose; the dry run names a row that holds
@@ -3937,8 +3940,9 @@ user by hand. A verify that cannot read `caf.db` or run git is unknown, never a 
 deletes only what its journal records at the sealed places (a copy's old place while it is as it
 was copied, and the old home's lock files), then
 removes each sealed place with `rmdir`; anything else there refuses the remove by name and stays.
-The verify and the remove still run under the hold; they are the part a later run does while
-agents run. Before the seal, the old places stand. After the rewrite, a tree moved by a rename
+Today the verify and the remove run under the hold, so no app starts before the run ends, after
+the seal included. Before the seal, the old places stand. After the rewrite, a tree moved by a
+rename
 goes back only by a move with the pairs swapped, while a copied tree goes back by renaming its
 sealed place back. Once an app started at the new home, there is no way back: agents wrote. It
 refuses a move whose paths nest, and touches nothing outside its trees: a walk never follows a link
