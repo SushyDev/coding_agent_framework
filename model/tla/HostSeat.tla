@@ -40,6 +40,19 @@
 (* 9. When a person removes the host, its starts are over and its seats    *)
 (*    are noted. If the host comes back, it gets no new seat until each    *)
 (*    agent noted was ended there and told.                                *)
+(* 10. A project's setup commands run in a new worktree before its first   *)
+(*    agent. A mark in the tree says that they are done, and with it they  *)
+(*    never run again. No agent starts beside a setup that lives, and no   *)
+(*    second setup does. An end that is stored meanwhile ends the setup,   *)
+(*    and after a setup the node looks for one again (rule 5).             *)
+(* 11. A setup that failed is refused only once its processes are gone.    *)
+(*    Else the start is unknown and keeps its seat (rule 6). The node goes *)
+(*    on ending those processes, and then tells that no agent ran. So the  *)
+(*    start is over, and nothing resumes it.                               *)
+(* 12. A setup outlives a restart of the node. The node then ends it, and  *)
+(*    begins the start again: it looks for an end and at the commit, and   *)
+(*    runs the setup from its first command. If it can't be ended, the     *)
+(*    start is unknown, as in rule 11.                                     *)
 (*                                                                         *)
 (* Models modules that do not exist yet: the instance's record of a start  *)
 (* on another host, whose row holds the seat, so that the seat and the     *)
@@ -52,7 +65,11 @@
 (* cut, a crash, a power loss or a lost store does to them, is Link.tla's: *)
 (* here each comes once, in turn for one agent, and may come late, which   *)
 (* is what a cut looks like. The orders of two agents have no order        *)
-(* between them, so one slow end holds up nobody else. A start is one act. *)
+(* between them, so one slow end holds up nobody else. A start is one act  *)
+(* where no setup runs. What a setup leaves uncommitted is a failure of    *)
+(* it, and its time limit is too. The mark is written with the setup's     *)
+(* end: a node cut between them finds no mark, as after a cut setup. A     *)
+(* worktree is made for one agent here, and is not removed.                *)
 (* Who is next among the waiting is StartQueue.tla's. Where a given-up     *)
 (* agent goes on is not modeled, nor are quiet hours, which are one more   *)
 (* reason to wait, and a node that goes back to an older release, which is *)
@@ -82,6 +99,8 @@ CONSTANTS
     MaxLosses,  \* times the node loses its store
     MaxRemoves, \* times a person removes the host
     Unsure,     \* TRUE: a start and an end may be unknown
+    Setup,      \* TRUE: the project has setup commands
+    MaxRestarts, \* restarts of the node while a setup runs, beside those of its switch
     Break       \* "none", or the rule changed (see Breaks)
 
 Breaks == {
@@ -100,11 +119,17 @@ Breaks == {
     "LeftFrees",     \* the seat goes when the healer gives up
     "AgainIgnored",  \* one more end gives the healer no new tries
     "LostFrees",     \* a lost store frees the seats
-    "BackAtOnce"     \* a host that comes back gets new seats at once
+    "BackAtOnce",    \* a host that comes back gets new seats at once
+    "AgentBeside",   \* the agent starts while its setup still runs
+    "LooksOnce",     \* the node looks for an end before the setup, and not after it
+    "RefusedLive",   \* a start is refused while its setup's processes live
+    "BesideOld",     \* a restarted node begins a setup beside the one that still runs
+    "CutIsDone",     \* a setup that a restart cut counts as done
+    "SetupResumed"   \* the end of a setup is taken for the end of an agent's process
 }
 
 ASSUME /\ Cap \in Nat \ {0} /\ MaxDeploys \in Nat /\ MaxLosses \in Nat /\ MaxRemoves \in Nat
-       /\ Unsure \in BOOLEAN /\ Break \in Breaks
+       /\ Unsure \in BOOLEAN /\ Setup \in BOOLEAN /\ MaxRestarts \in Nat /\ Break \in Breaks
 
 VARIABLES
     \* The instance's rows.
@@ -127,11 +152,19 @@ VARIABLES
     \* Ghosts and counts.
     doomed,  \* a process was started though its end was stored
     other,   \* a process was started under another commit than its order names
-    losses, removes
+    losses, removes,
+    \* The setup.
+    act,     \* a -> "none", "runs" (the node waits for its setup) or "left" (by a restart)
+    crew,    \* a -> how many setups of it live
+    mark,    \* the agents whose worktree says that its setup is done
+    whole,   \* a ghost: the agents whose setup ran to its end
+    restarts
 
 inst == <<app, want, seat, ord, resumed, lost, shown, gone, old>>
 host == <<commit, stored, did, facts, proc, owed>>
-ghosts == <<doomed, other, losses, removes>>
+counts == <<doomed, other, losses, removes>>
+prep == <<act, crew, mark, whole, restarts>>
+ghosts == <<counts, prep>>
 vars == <<inst, host, ghosts>>
 
 Init ==
@@ -142,6 +175,8 @@ Init ==
     /\ stored = [a \in Agents |-> 0] /\ did = [a \in Agents |-> 0]
     /\ proc = [a \in Agents |-> "none"]
     /\ doomed = FALSE /\ other = FALSE /\ losses = 0 /\ removes = 0
+    /\ act = [a \in Agents |-> "none"] /\ crew = [a \in Agents |-> 0]
+    /\ mark = {} /\ whole = {} /\ restarts = 0
 
 -----------------------------------------------------------------------------
 \* The instance.
@@ -191,8 +226,9 @@ Over(a) == want' = [want EXCEPT ![a] = "over"] /\ seat' = seat \ {a} /\ UNCHANGE
 \* nothing, but for `gone`: that run is over, and nobody wants another.
 Apply(a) ==
     /\ facts[a] # <<>> /\ facts' = [facts EXCEPT ![a] = Tail(@)]
-    /\ LET f == Head(facts[a]) IN
-       CASE f = "ended" \/ (f = "gone" /\ HasEnd(a)) -> Over(a)
+    /\ LET told == Head(facts[a])
+           f == IF told = "never ran" /\ Break = "SetupResumed" THEN "gone" ELSE told IN
+       CASE f \in {"ended", "never ran"} \/ (f = "gone" /\ HasEnd(a)) -> Over(a)
          [] f = "gone" /\ ~HasEnd(a) /\ a \notin resumed ->
               /\ want' = [want EXCEPT ![a] = "waiting"] /\ resumed' = resumed \cup {a}
               /\ seat' = IF Break = "GoneFrees" THEN seat \ {a} ELSE seat
@@ -213,7 +249,7 @@ Apply(a) ==
          [] OTHER -> UNCHANGED <<want, seat, resumed>>
     /\ LET f == Head(facts[a]) IN
        shown' = IF f = "left" THEN shown \cup {a}
-                ELSE IF f \in {"gone", "ended"} THEN shown \ {a} ELSE shown
+                ELSE IF f \in {"gone", "ended", "never ran"} THEN shown \ {a} ELSE shown
     /\ UNCHANGED <<app, ord, lost, gone, old, commit, stored, did, proc, owed, ghosts>>
 
 Deploy ==
@@ -227,6 +263,7 @@ Deploy ==
 Drop ==
     /\ stored' = [a \in Agents |-> Len(ord[a])] /\ did' = stored'
     /\ facts' = [a \in Agents |-> <<>>] /\ owed' = {} /\ shown' = {}
+    /\ act' = [a \in Agents |-> "none"] /\ UNCHANGED <<crew, mark, whole, restarts>>
 
 \* The node comes back with an empty store. What it had not told is never told.
 Lose ==
@@ -240,7 +277,9 @@ Word(a) ==
     /\ a \in lost /\ lost' = lost \ {a}
     /\ proc' = [proc EXCEPT ![a] = IF @ = "live" THEN "ended" ELSE @]
     /\ want' = [want EXCEPT ![a] = "over"] /\ seat' = seat \ {a}
-    /\ UNCHANGED <<app, ord, resumed, shown, gone, old, commit, stored, did, facts, owed, ghosts>>
+    /\ crew' = [crew EXCEPT ![a] = 0]
+    /\ UNCHANGED <<app, ord, resumed, shown, gone, old, commit, stored, did, facts, owed, counts,
+                   act, mark, whole, restarts>>
 
 Remove ==
     /\ ~gone /\ removes < MaxRemoves /\ removes' = removes + 1 /\ gone' = TRUE /\ Drop
@@ -256,16 +295,28 @@ Return ==
 Clear(a) ==
     /\ ~gone /\ a \in old /\ old' = old \ {a}
     /\ proc' = [proc EXCEPT ![a] = IF @ = "live" THEN "ended" ELSE @]
+    /\ crew' = [crew EXCEPT ![a] = 0]
     /\ UNCHANGED <<app, want, seat, ord, resumed, lost, shown, gone, commit, stored, did, facts,
-                   owed, ghosts>>
+                   owed, counts, act, mark, whole, restarts>>
 
 -----------------------------------------------------------------------------
 \* The host.
 
+\* The node starts anew. A setup that ran lives on, and nobody waits for it.
+Anew ==
+    /\ act' = [a \in Agents |-> IF act[a] = "runs" THEN "left" ELSE act[a]]
+    /\ mark' = IF Break = "CutIsDone" THEN mark \cup {a \in Agents : act[a] = "runs"} ELSE mark
+    /\ UNCHANGED <<crew, whole>>
+
 \* The node follows the app. Its agents live on.
 Switch ==
-    /\ commit # app /\ commit' = app
-    /\ UNCHANGED <<inst, stored, did, facts, proc, owed, ghosts>>
+    /\ commit # app /\ commit' = app /\ Anew
+    /\ UNCHANGED <<inst, stored, did, facts, proc, owed, counts, restarts>>
+
+Restart ==
+    /\ restarts < MaxRestarts /\ \E a \in Agents : act[a] = "runs"
+    /\ restarts' = restarts + 1 /\ Anew
+    /\ UNCHANGED <<inst, host, counts>>
 
 Store(a) ==
     /\ stored[a] < Len(ord[a]) /\ stored' = [stored EXCEPT ![a] = @ + 1]
@@ -273,30 +324,83 @@ Store(a) ==
 
 Say(a, f) == facts' = [facts EXCEPT ![a] = Append(@, f)]
 
-\* The next order of an agent is carried out and settled.
+\* The order that is next, and whether an end is stored behind it.
+Turn(a) == ord[a][did[a] + 1]
+Ends(a) == \E i \in (did[a] + 2)..stored[a] : ord[a][i].k = "end"
+
+\* The next order of an agent is carried out and settled. An end takes what is left of a setup too.
 Take(a) ==
     /\ did[a] < stored[a]
     /\ did' = [did EXCEPT ![a] = @ + 1]
-    /\ LET o == ord[a][did[a] + 1]
-           ends == \E i \in (did[a] + 2)..stored[a] : ord[a][i].k = "end"
-           same == UNCHANGED <<proc, owed, doomed, other>>
+    /\ act[a] = "none" \/ (Break = "AgentBeside" /\ act[a] = "runs")
+    /\ LET o == Turn(a)
+           ends == Ends(a)
+           same == UNCHANGED <<proc, owed, doomed, other, crew>>
        IN IF o.k = "end"
             THEN \/ /\ proc' = [proc EXCEPT ![a] = "ended"] /\ Say(a, "ended")
-                    /\ UNCHANGED <<owed, doomed, other>>
-                 \/ /\ Unsure /\ proc[a] = "live"
+                    /\ crew' = [crew EXCEPT ![a] = 0] /\ UNCHANGED <<owed, doomed, other>>
+                 \/ /\ Unsure /\ (proc[a] = "live" \/ crew[a] > 0)
                     /\ LET first == \A i \in 1..did[a] : ord[a][i].k # "end"
                        IN owed' = IF Break = "AgainIgnored" /\ ~first THEN owed ELSE owed \cup {a}
-                    /\ Say(a, "end unknown") /\ UNCHANGED <<proc, doomed, other>>
-          ELSE IF ends /\ Break # "StartsDoomed"
+                    /\ Say(a, "end unknown") /\ UNCHANGED <<proc, doomed, other, crew>>
+          ELSE IF ends /\ Break # "StartsDoomed" /\ ~(Break = "LooksOnce" /\ a \in mark)
             THEN Say(a, "refused") /\ same
           ELSE IF o.c # commit /\ Break # "AnyCommit"
             THEN Say(a, "other") /\ same
-          ELSE \/ Say(a, "no") /\ same
-               \/ Unsure /\ Say(a, "start unknown") /\ same
-               \/ /\ proc' = [proc EXCEPT ![a] = "live"] /\ UNCHANGED owed
-                  /\ Say(a, "settled") \/ (Unsure /\ Say(a, "start unknown"))
-                  /\ doomed' = (doomed \/ ends) /\ other' = (other \/ o.c # commit)
-    /\ UNCHANGED <<inst, commit, stored, losses, removes>>
+          ELSE /\ ~Setup \/ a \in mark \/ (Break = "AgentBeside" /\ act[a] = "runs")
+               /\ \/ Say(a, "no") /\ same
+                  \/ Unsure /\ Say(a, "start unknown") /\ same
+                  \/ /\ proc' = [proc EXCEPT ![a] = "live"] /\ UNCHANGED <<owed, crew>>
+                     /\ Say(a, "settled") \/ (Unsure /\ Say(a, "start unknown"))
+                     /\ doomed' = (doomed \/ ends) /\ other' = (other \/ o.c # commit)
+    /\ UNCHANGED <<inst, commit, stored, losses, removes, act, mark, whole, restarts>>
+
+\* The setup of a start that is wanted, in a tree with no mark. Its order stays open.
+SetupBegins(a) ==
+    /\ Setup /\ a \notin mark /\ act[a] = "none" /\ did[a] < stored[a]
+    /\ Turn(a).k = "start" /\ Turn(a).c = commit /\ ~Ends(a)
+    /\ crew[a] = 0 \/ Break = "BesideOld"
+    /\ act' = [act EXCEPT ![a] = "runs"] /\ crew' = [crew EXCEPT ![a] = @ + 1]
+    /\ UNCHANGED <<inst, host, counts, mark, whole, restarts>>
+
+\* Take(a) is next, and looks again.
+SetupDone(a) ==
+    /\ act[a] = "runs" /\ act' = [act EXCEPT ![a] = "none"] /\ crew' = [crew EXCEPT ![a] = 0]
+    /\ mark' = mark \cup {a} /\ whole' = whole \cup {a}
+    /\ UNCHANGED <<inst, host, counts, restarts>>
+
+\* The start is settled with no process of the agent.
+Settles(a, f) ==
+    /\ act' = [act EXCEPT ![a] = "none"]
+    /\ did' = [did EXCEPT ![a] = @ + 1] /\ Say(a, f)
+    /\ UNCHANGED <<inst, commit, stored, proc, owed, counts, mark, whole, restarts>>
+
+\* A command failed, or the time is over. The last disjunct: what is left of it can't be ended.
+SetupFails(a) ==
+    /\ act[a] = "runs"
+    /\ \/ /\ Settles(a, "no")
+          /\ crew' = IF Break = "RefusedLive" THEN crew ELSE [crew EXCEPT ![a] = 0]
+       \/ Unsure /\ Settles(a, "start unknown") /\ UNCHANGED crew
+
+\* An end came meanwhile.
+SetupStops(a) ==
+    /\ act[a] = "runs" /\ Ends(a) /\ Settles(a, "refused") /\ crew' = [crew EXCEPT ![a] = 0]
+
+\* After a restart: the setup that still runs is ended, and the start begins again. The last
+\* disjunct: it can't be ended, or nobody can say whether it was.
+Sweep(a) ==
+    /\ act[a] = "left"
+    /\ \/ /\ act' = [act EXCEPT ![a] = "none"]
+          /\ crew' = IF Break = "BesideOld" THEN crew ELSE [crew EXCEPT ![a] = 0]
+          /\ UNCHANGED <<inst, host, counts, mark, whole, restarts>>
+       \/ Unsure /\ Settles(a, "start unknown") /\ UNCHANGED crew
+
+\* What an unknown start or end left of a setup goes in the end, by the node or by itself. A node
+\* that lost its store does not know of it.
+SetupGoes(a) ==
+    /\ act[a] = "none" /\ crew[a] > 0 /\ a \notin lost \cup old
+    /\ crew' = [crew EXCEPT ![a] = 0] /\ owed' = owed \ {a} /\ Say(a, "never ran")
+    /\ UNCHANGED <<inst, commit, stored, did, proc, counts, act, mark, whole, restarts>>
 
 \* A process dies by itself, or with its host. The node says so, of one that it knows.
 Die(a) ==
@@ -305,7 +409,7 @@ Die(a) ==
     /\ UNCHANGED <<inst, commit, stored, did, ghosts>>
 
 Heal(a) ==
-    /\ a \in owed /\ Break # "NoHealer" /\ owed' = owed \ {a}
+    /\ a \in owed /\ proc[a] = "live" /\ Break # "NoHealer" /\ owed' = owed \ {a}
     /\ proc' = [proc EXCEPT ![a] = "ended"] /\ Say(a, "gone")
     /\ UNCHANGED <<inst, commit, stored, did, ghosts>>
 
@@ -325,11 +429,13 @@ Look(a) ==
 -----------------------------------------------------------------------------
 
 Next ==
-    \/ Deploy \/ Switch \/ Lose \/ Remove \/ Return
+    \/ Deploy \/ Switch \/ Restart \/ Lose \/ Remove \/ Return
     \/ \E a \in Agents :
          \/ Ask(a) \/ Grant(a) \/ Stop(a) \/ Silence(a) \/ Apply(a) \/ Word(a) \/ Clear(a)
          \/ Store(a) \/ Take(a) \/ Die(a) \/ Heal(a) \/ Fail(a)
          \/ Again(a) \/ Look(a)
+         \/ SetupBegins(a) \/ SetupDone(a) \/ SetupFails(a) \/ SetupStops(a) \/ Sweep(a)
+         \/ SetupGoes(a)
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -340,6 +446,8 @@ Spec ==
          /\ WF_vars(Apply(a)) /\ WF_vars(Store(a)) /\ WF_vars(Take(a))
          /\ WF_vars(Heal(a)) /\ WF_vars(Again(a) \/ Look(a))
          /\ WF_vars(Word(a)) /\ WF_vars(Clear(a))
+         /\ WF_vars(SetupBegins(a)) /\ WF_vars(SetupDone(a) \/ SetupFails(a) \/ SetupStops(a))
+         /\ WF_vars(Sweep(a)) /\ WF_vars(SetupGoes(a))
 
 -----------------------------------------------------------------------------
 
@@ -352,16 +460,27 @@ TypeOK ==
          /\ \A i \in 1..Len(ord[a]) : ord[a][i].k \in {"start", "end"} /\ ord[a][i].c \in 1..app
          /\ did[a] <= stored[a] /\ stored[a] <= Len(ord[a])
          /\ proc[a] \in {"none", "live", "gone", "ended"}
-         /\ a \in owed => proc[a] = "live"
+         /\ a \in owed => proc[a] = "live" \/ crew[a] > 0
+         /\ act[a] \in {"none", "runs", "left"} /\ crew[a] \in 0..2
+    /\ mark \subseteq Agents /\ whole \subseteq Agents /\ restarts \in 0..MaxRestarts
     /\ doomed \in BOOLEAN /\ other \in BOOLEAN
     /\ losses \in 0..MaxLosses /\ removes \in 0..MaxRemoves
 
 \* The host never runs more agents than its cap, given-up ones included.
 CapHolds == Cardinality({a \in Agents : proc[a] = "live"}) <= Cap
 
-\* A live process has its seat, whatever the instance has heard of it. One on a host that was
-\* removed is noted instead.
-SeatCovers == \A a \in Agents : proc[a] = "live" => a \in seat \cup old
+\* A live process, a setup's too, has its seat, whatever the instance has heard of it. One on a host
+\* that was removed is noted instead.
+SeatCovers == \A a \in Agents : proc[a] = "live" \/ crew[a] > 0 => a \in seat \cup old
+
+\* No setup runs beside its agent, or beside another setup of the same tree.
+Alone == \A a \in Agents : crew[a] <= 1 /\ (proc[a] = "live" => crew[a] = 0)
+
+\* An agent starts only in a tree whose setup ran to its end.
+SetUp == Setup => \A a \in Agents : proc[a] = "live" => a \in whole
+
+\* Only an agent that ran is resumed.
+ResumesRun == \A a \in resumed : proc[a] # "none"
 
 \* A start that waits for its first process holds no seat, unless a node refused it for its commit.
 WaitsWithout == \A a \in Agents : want[a] = "waiting" /\ ord[a] = <<>> => a \notin seat
@@ -377,6 +496,7 @@ RightCommit == ~other
 WaitsEnd == \A a \in Agents : want[a] = "waiting" ~> want[a] # "waiting"
 AllOver ==
     <>[](/\ seat = {}
-         /\ \A a \in Agents : want[a] \in {"none", "over"} /\ (proc[a] = "live" => gone /\ a \in old))
+         /\ \A a \in Agents : /\ want[a] \in {"none", "over"}
+                              /\ proc[a] = "live" \/ crew[a] > 0 => gone /\ a \in old)
 
 =============================================================================

@@ -78,6 +78,80 @@ names used on this side. The node runs them after `tree` and before the agent, o
 with the runner of `Sessions.Worktree`. A mark says that they are done. A run that was cut begins again. A
 failure refuses the start, with the command and the end of its output. The start's deadline counts their time.
 
+### 7g, first commit. The setup in the model
+
+`HostSeat.tla` has the setup now, as rules 10 to 12. `HostGit.tla` gets no step: a removal is asked only once the
+start is over, and no setup lives then.
+
+- A start in a tree with no mark runs the setup first, and its order stays open. After the setup the node looks
+  again for an end and at the commit, and only then starts the agent.
+- An end that is stored during the setup ends it. The start is `given_up`, and the end is settled after it. The
+  start's own task does both, so nobody else reads that agent's orders meanwhile.
+- A failed setup is refused once its processes are gone. If they can't be ended, the start is unknown and keeps
+  its seat, until the node tells `gone`.
+- A setup outlives a restart of the node. The node ends it first, then begins the start again. A deadline that is
+  over by then is a setup that fails. One that can't be ended leaves the start unknown, as above.
+
+Five breaks: an agent beside its setup, no second look for an end, `refused` while the setup lives, a second setup
+beside the first after a restart, and a cut setup that counts as done. The mark and the setup's end are one step: a
+node that is cut between them finds no mark, which is the cut setup again.
+
+**For the code, decided:**
+
+- The mark is a ref named by the start's id, beside `made` and `use`.
+- A process group is stored with the boot and its leader's start time. "Could not read" is not "gone".
+- Files that the setup leaves uncommitted, tracked ones too, refuse the start. The first 20 names and the count are
+  told. The look comes before the mark, so a repaired setup runs again.
+- The refusal has the end of the output, bounded. So a setup must print no secret. Its commands get no login and
+  none of the node's own secrets, and a test looks at what a command sees.
+
+### 7g, the setup in the code
+
+`Sessions.Setup` runs the commands and ends their groups. `Sessions.Setups` is the node's table of those groups.
+`Sessions.Node` calls both in the start's own act. `HostGit.setup/3` and `set_up/3` read and write the mark. A node's
+config takes `projects` for this, and checks each at its start. `docs/design.md` has the rules.
+
+- *The program waits for a line.* Its group is stored before that line is sent, so a node that dies in between
+  leaves a program that ran nothing, and that ends at the end of its input.
+- *The row goes before the agent starts.* One that stayed would tell later that a running agent never ran.
+- *The start's process ends with its node process.* Else a node process that starts again would run a second setup
+  beside the first. The new one ends the group it finds, then begins again.
+- *A setup that can't be ended* leaves the start `unknown`. Its group has the same bound as in 7c: three tries, then
+  `left`. A person's end gives three more. The model has all this only as "goes in the end".
+- *`gone` with `ran: false`.* Without it, the instance took the end of a hung setup for an agent's: it waited for a head
+  that never comes, and would have resumed an agent that never ran. The model has `never ran` now, the invariant
+  `ResumesRun` and the break `SetupResumed`. **An instance that is older than this reads it as an agent's end. So the
+  instance must run this release before a node does.** An older node does not say `ran`, and is read as before.
+- *Why no removal meets a setup:* a removal is asked only for a start that is over. A start with a setup is over
+  only by `refused` or `gone`, and both are told once the group is gone (rule 11).
+- *Joined in the model:* the setup's last command and its mark. A node that is cut between them finds no mark, and
+  runs the setup again.
+
+**Each new test was seen to fail** with the line it is for taken out, all six in one run:
+
+| Test | Fails without |
+|---|---|
+| the setup runs once in a new worktree | the mark that skips it: the second start is refused |
+| an end stops a setup | the look that the node hands to the start's process |
+| a node that starts again ends the setup that runs | the end of the stored group: the second setup finds the first beside it |
+| a setup that can't be ended is told left | the start's outcome `unknown`: it stays open, and `left` is not told |
+| `SetupResumed`, on the instance | the reading of `ran: false` |
+| a node runs its project's setup in the worktree | the refusal of a setup that leaves files |
+
+Not tried that way: the tests of `Sessions.Setup` alone, the one of a setup that fails, and the config's.
+
+`Sessions.Setup` first named a module that does not exist, in the line that lets go of an ended group. Its tests gave
+no reaper, so they missed it, and a compile from nothing found it. The test in `caf_surface` has the real reaper.
+
+**Limits:**
+
+- A group is known by its leader's pid and start time. `ps` counts that time from the clock, so a clock that is set
+  while a setup runs can make a living group read as gone.
+- A setup that failed leaves its files, and a removal refuses a tree with files in it. The next commit is for that.
+
+**The model:** `bin/check-model HostSeat`, 27 of 27. `HostSeat_Setup` has 1,109,629 states in 27 s,
+`HostSeat_SetupLost` 6,243 in 1 s.
+
 ## 7b. A start on the node
 
 **The worktree.** The order carries `start_id`, the start's row in `HostGit.Starts`. Before the node starts
@@ -342,8 +416,10 @@ After the starts that wait, a pass does the steps of git that others are due (`H
 there.
 
 **For 7h:** one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
-nothing asks the host again after those. For a `moved` one the act has to say which commit becomes the end: the
-one that was told, or the one that was fetched. That is not decided.
+nothing asks the host again after those. For a `moved` one the act names the commit that becomes the end. It must be one of the
+two on the row, the one told or the one fetched. There is no default, and any other is refused by name. The panel
+shows both. The act never deletes the one not chosen: its branch or ref stays until a person removes it. If the told
+one lacks commits that only the fetched one has, the answer says how many.
 
 **Limit.** A host that is off costs each start that is due a step one failed connection in
 each pass.
@@ -370,7 +446,11 @@ one. Each names the agent, the host, the branch, the parent, why, and the commit
   the `Watch` clears only what it asked a person for. A kind that is shown only is never asked.
 - *A step that keeps failing* is no symptom. Its row says so, with the time it began.
 
-**For 7h too:** a person's act that clears a `host_tree_gone`.
+**For 7h too:** a person's act that clears a `host_tree_gone`, and the cue `host_agents:<host>` for the host that was
+left when a person gives a start up.
+
+*No order's body is printed.* The link's process builds it. Two tests: the store refuses the order after its body was
+built, and the link crashes after it wrote one. Neither the log nor the row has the brief.
 
 ## What was checked
 

@@ -622,6 +622,52 @@ defmodule CodingAgentFramework.HostGitTest do
     refute File.exists?(path)
   end
 
+  test "a setup is owed once for each worktree, and its mark goes with the start", c do
+    row = ask(c, "box")
+    assert {:refused, :not_made} = HostGit.setup(c.box, row, opts())
+    path = made(c.box, row)
+    assert {:ok, :owed} = HostGit.setup(c.box, row, opts())
+
+    # What git ignores is no harm.
+    File.mkdir_p!(Path.join(path, "_build"))
+    File.write!(Path.join(path, "_build/x"), "built")
+    assert :ok = HostGit.set_up(c.box, row, opts())
+    assert {:ok, :done} = HostGit.setup(c.box, row, opts())
+
+    # The mark stands, whatever the agent did since.
+    File.write!(Path.join(path, "new.txt"), "work")
+    assert :ok = HostGit.set_up(c.box, row, opts())
+    File.rm!(Path.join(path, "new.txt"))
+
+    row = ended(c, c.box, row)
+    assert {:ok, _} = HostGit.remove(c.box, row, opts())
+    assert {:refused, :gone} = HostGit.setup(c.box, row, opts())
+    assert {:refused, :gone} = HostGit.set_up(c.box, row, opts())
+    assert host_refs(c.box) == "refs/caf/starts/#{row.id}/gone"
+    {:ok, _} = Starts.release(c.db, row.id)
+
+    # A tree made again at the same place finds no old mark.
+    new = ask(c, "box")
+    assert made(c.box, new) == path
+    assert {:ok, :owed} = HostGit.setup(c.box, new, opts())
+  end
+
+  test "a setup that leaves changed files or a commit gets no mark", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    File.write!(Path.join(path, "a.txt"), "changed\n")
+    for n <- 10..34, do: File.write!(Path.join(path, "n#{n}"), "")
+    assert {:refused, {:dirty, %{count: 26, first: first}}} = HostGit.set_up(c.box, row, opts())
+    assert first == ["a.txt" | for(n <- 10..28, do: "n#{n}")]
+    assert {:ok, :owed} = HostGit.setup(c.box, row, opts())
+
+    commit(path, "b.txt", "by the setup\n")
+    assert {:refused, :moved} = HostGit.set_up(c.box, row, opts())
+    git(path, ["checkout", "-q", "--detach", c.first])
+    assert {:refused, :moved} = HostGit.set_up(c.box, row, opts())
+    assert {:ok, :owed} = HostGit.setup(c.box, row, opts())
+  end
+
   test "a tree whose folder is gone is not taken up again", c do
     row = ask(c, "box")
     path = made(c.box, row)

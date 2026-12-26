@@ -623,7 +623,11 @@ defmodule CodingAgentFramework.Config do
     `workstation` is its own host's name. A key that only an instance reads is refused by name.
     Its `tool_hooks` decide its agents' tool calls there, and a call with no word is refused. A
     command of its `heavy` list is denied (`CodingAgentFramework.NodeRules`), so the hosts its
-    entries name are not checked, and the app may give the instance's own list;
+    entries name are not checked, and the app may give the instance's own list. Of its `projects` it reads
+    `setup`, `setup_timeout` and `env`, and each must have all three: the commands that run in a new worktree
+    there before its first agent. A command sees the project's `env` alone. It must bear being run twice, and
+    print no secret, as the end of its output is in the refusal of a start. One out of shape is `{:bad,
+    :projects, {project, why}}`;
 
         iex> node = [role: :node, home: "/srv/caf-node", instance: "a", programs: %{},
         ...>   env: %{path: "/bin"}, user: "caf", accounts: ["work"], claude: "/bin/claude",
@@ -736,7 +740,7 @@ defmodule CodingAgentFramework.Config do
   alias CodingAgentFramework.Mains.Checkout
   alias CodingAgentFramework.Pool.{Place, Quiet}
   alias CodingAgentFramework.Scheduler.{Queue, Reserve, Short}
-  alias CodingAgentFramework.Sessions.Dialog
+  alias CodingAgentFramework.Sessions.{Dialog, Worktree}
 
   @enforce_keys [:home, :instance, :programs, :env]
   # What only a tree that runs agents reads, so a config with `agents: false` may leave it out
@@ -767,6 +771,7 @@ defmodule CodingAgentFramework.Config do
   ]
   # F-891: all a node reads. Any other key would be read nowhere there, so it is refused.
   @node_keys [
+    :projects,
     :role,
     :commit,
     :lent,
@@ -1166,12 +1171,17 @@ defmodule CodingAgentFramework.Config do
         c = %{c | secret_file: c.secret_file || path(c, "intake.secret")}
 
         with {:ok, _} <- extensions(c, fn _key -> nil end) do
-          projects = Map.new(c.projects, fn {n, p} -> {n, Mains.project(c.home, n, p)} end)
+          # A node keeps no checkout that a project names.
+          filled = if node?, do: %{}, else: c.projects
+          projects = Map.new(filled, fn {n, p} -> {n, Mains.project(c.home, n, p)} end)
 
           # Two projects in one checkout directory (F-156).
           same = Checkout.same_dir(projects)
 
           cond do
+            node? ->
+              node_projects(c)
+
             same ->
               {dir, names} = same
               {:refused, {:bad, :projects, {:same_dir, dir, names}}}
@@ -1806,6 +1816,16 @@ defmodule CodingAgentFramework.Config do
   """
   @spec node_parts() :: [atom]
   def node_parts, do: @node_parts
+
+  # What a node reads of a project is its setup.
+  defp node_projects(c) do
+    Enum.reduce_while(c.projects, {:ok, c}, fn {name, data}, {:ok, c} ->
+      case Worktree.setup(data) do
+        {:ok, setup} -> {:cont, {:ok, put_in(c.projects[name], setup)}}
+        {:refused, why} -> {:halt, {:refused, {:bad, :projects, {name, why}}}}
+      end
+    end)
+  end
 
   # Each other host is reached over ssh under its own name, with an absolute directory.
   defp bad_hosts(hosts, _workstation) when not is_map(hosts), do: :not_a_map

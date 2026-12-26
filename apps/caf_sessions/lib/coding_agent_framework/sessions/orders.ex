@@ -465,6 +465,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
   end
 
   def answered({:start, _}, {:ok, _}, _act, _view), do: :look
+  # The start is over, and what its setup left is ended apart from it (`Setups`).
+  def answered({:start, _}, {:unknown, {:setup_left, _} = why}, _act, _view), do: {:unknown, why}
   def answered({:start, _}, {:unknown, _}, _act, _view), do: :wait
 
   def answered({:message, _, _}, {:ok, _}, _act, _view), do: :handed

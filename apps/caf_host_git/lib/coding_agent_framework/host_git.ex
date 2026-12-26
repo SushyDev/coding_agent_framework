@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.HostGit do
   | `refs/caf/starts/<start>/base` | The commit the start begins at, pushed under a name of its own |
   | `refs/caf/starts/<start>/branch` | The branch is this start's. Made and deleted in one step of git with the branch |
   | `refs/caf/starts/<start>/made` | Its worktree is whole, so an agent may have worked in it |
+  | `refs/caf/starts/<start>/setup` | The project's setup is done in that worktree, so it never runs there again |
   | `refs/caf/starts/<start>/use` | The number of the tree's newest use, once it was taken up again |
   | `refs/caf/starts/<start>/gone` | The start is over there: nothing of it is made again |
 
@@ -93,11 +94,11 @@ defmodule CodingAgentFramework.HostGit do
     "$r" -f -- "$i"
     T reset -q --hard >&2 || say "failed reset"
   }
-  # The lines of $1, each without git's two letters: how many, and the first ten.
+  # The lines of $1, each without git's two letters: how many, and the first $2, or ten.
   list() {
     n=0 o=
     [ -z "$1" ] || while IFS= read -r y; do
-      n=$((n + 1)); [ "$n" -gt 10 ] || o="$o
+      n=$((n + 1)); [ "$n" -gt "${2:-10}" ] || o="$o
   ${y#???}"
     done <<END
   $1
@@ -133,6 +134,23 @@ defmodule CodingAgentFramework.HostGit do
   has "$m/made" || say not_made
   [ -e "$p/.git" ] || say path
   say tree
+  """
+  # $u is `look` or `mark`. No agent has worked in a tree without the mark, so all that is changed
+  # there is the setup's.
+  @setup ~S"""
+  [ -e "$d" ] || say not_made
+  has "$m/gone" && say gone
+  has "$m/made" || say not_made
+  [ -e "$p/.git" ] || say path
+  has "$m/setup" && say done
+  [ "$u" = mark ] || say owed
+  c=$(at "$m/made") || say "failed made"
+  [ "$(T symbolic-ref -q HEAD)" = "refs/heads/$b" ] || say moved
+  [ "$(at "refs/heads/$b")" = "$c" ] || say moved
+  x=$(T --no-optional-locks status --porcelain --untracked-files=all) || say "failed status"
+  list "$x" 20; [ "$n" = 0 ] || say "dirty $n$o"
+  G update-ref "$m/setup" "$c" >&2 || say "failed setup"
+  say done
   """
   # The branch's mark is read before its tip and after it: the mark lives exactly as long as the
   # branch is this start's, so the tip is this start's too, with no lock taken.
@@ -175,7 +193,7 @@ defmodule CodingAgentFramework.HostGit do
   over() {
     e=$(G hash-object -w --stdin </dev/null) || say "failed gone"
     { [ -z "$1" ] || printf 'delete %s %s\n' "refs/heads/$b" "$1"
-      for k in base branch made use; do has "$m/$k" && printf 'delete %s\n' "$m/$k"; done
+      for k in base branch made setup use; do has "$m/$k" && printf 'delete %s\n' "$m/$k"; done
       printf 'create %s %s\n' "$m/gone" "$e"; } | G update-ref --stdin >&2 || say "failed branch"
   }
   has "$m/gone" && say "removed 0"
@@ -308,6 +326,42 @@ defmodule CodingAgentFramework.HostGit do
       other -> other
     end
   end
+
+  @doc """
+  Whether the project's setup is `:done` in the worktree of `row`'s start, or `:owed`. It reads what
+  `tree/3` reads, and refuses as it does.
+  """
+  @spec setup(at | map, Starts.row() | map, keyword) :: {:ok, :done | :owed} | refused | unknown
+  def setup(at, row, opts) do
+    case run_host(at, [], @setup, row, "", clock(opts), "look") do
+      {:ok, "done", _} -> {:ok, :done}
+      {:ok, "owed", _} -> {:ok, :owed}
+      other -> no_setup(at, row, other)
+    end
+  end
+
+  @doc """
+  Marks the setup as done, once its last command ended well and nothing of it runs. Asked again, it
+  answers `:ok` and looks at nothing. It looks first at what the setup left, and refuses without a mark:
+
+    * `{:dirty, %{count: count, first: names}}`: files that git tracks were changed, or new ones are
+      not ignored. A removal would find them, and take them for an agent's work. `first` has 20 at most;
+    * `:moved`: the branch has another commit than the start began at, or the worktree left it.
+  """
+  @spec set_up(at | map, Starts.row() | map, keyword) :: :ok | refused | unknown
+  def set_up(at, row, opts) do
+    case step(at, @setup, row, "", opts, "mark") do
+      {:ok, "done", _} -> :ok
+      {:ok, "dirty", rest} -> {:refused, {:dirty, some(rest)}}
+      {:ok, "moved", _} -> {:refused, :moved}
+      other -> no_setup(at, row, other)
+    end
+  end
+
+  defp no_setup(_at, _row, {:ok, "gone", _}), do: {:refused, :gone}
+  defp no_setup(_at, _row, {:ok, "not_made", _}), do: {:refused, :not_made}
+  defp no_setup(at, row, {:ok, "path", _}), do: {:refused, {:path, path(at, row)}}
+  defp no_setup(_at, _row, other), do: other
 
   @doc """
   `Marks`: the start goes on in its worktree, as use `row.use` of it (`Starts.again/2` wrote the number).

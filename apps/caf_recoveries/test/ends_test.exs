@@ -240,7 +240,8 @@ defmodule CodingAgentFramework.RecoveriesEndsTest do
       launch: fn _ -> {:refused, :none} end,
       tree: fn _agent, _start -> {:refused, :none} end,
       left: fn _groups -> {:ok, []} end,
-      head: fn _agent, _run -> {:unknown, :no_checkout} end
+      head: fn _agent, _run -> {:unknown, :no_checkout} end,
+      setup: nil
     ]
 
     Process.put(:node, start_supervised!({Sessions.Node, opts}))
