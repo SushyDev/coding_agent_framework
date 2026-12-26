@@ -2505,6 +2505,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | none yet |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
+| `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
 | `tracker:loaded` (`part`: a row kind, no `ids`) | `Tracker`, once per kind after its start, when the kind's sources are all read (F-866) | none; an app that was answered `:loading` asks again |
 | `sessions:<host>` | `Sessions` | `Delegates`, `Mailbox`, `Mover`, `Scheduler`, `Mains` (a start that runs or is refused), `Prompts`, `AbsentMains`, `Limits` (a limit's phase moved, or a person's answer), a node's `Sessions.Node` (F-891), the app's end of an owner's services |
@@ -5761,7 +5762,14 @@ row stopping, with its deadline, and a restart does not set it back to running. 
 deadline passes with its process gone and its socket still live answers
 `unknown{socket_live}` and leaves the row stopping for the next settle. `Recoveries` ends an
 orphan's process, or one that did not exit after its end within its stop's deadline, and only by
-the row's pid and start time; `Sessions` itself never kills. A running row with no call under
+the row's pid and start time; `Sessions` itself never kills. A row that comes to owe such an end
+is cued on `owed:<host>` (F-953, `Start.tla`'s OwedEnds). A cue may be lost and the look it
+brings may fail, so `Sessions` sends it again 30 s later, then after twice the gap before, up to
+10 minutes, for as long as a row owes an end. So an end is looked at again within 30 s after the
+first lost or failed look. The gap is one for the host. It starts anew with each row that comes
+to owe an end, with a cut end that turned idle again, and at a start of `Sessions`. With nothing
+owed no timer runs. A repeated look sends no second signal: the claim is one per state. A
+person's clear is looked at by the `Watch`'s own cue, at once. A running row with no call under
 way whose process exited by itself (a crash, or a kill) is settled stopped, with reason
 `exited`, once its process is gone by pid and start time and its socket is read as dead, so a
 delegate killed before its last reply can be resumed; a pid another program took does not keep

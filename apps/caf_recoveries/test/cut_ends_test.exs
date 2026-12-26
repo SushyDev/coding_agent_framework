@@ -10,7 +10,8 @@ defmodule CodingAgentFramework.CutEndsTest do
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Recoveries, Registry, Sessions, SessionsSetup, Store}
+  alias CodingAgentFramework.{Acts, Holder, Recoveries, RecoveriesSetup, Registry, Sessions}
+  alias CodingAgentFramework.{SessionsSetup, Store}
   alias CodingAgentFramework.{TmuxSampler, Watch}
   alias CodingAgentFramework.Sessions.Table
 
@@ -19,20 +20,21 @@ defmodule CodingAgentFramework.CutEndsTest do
 
   defmodule Between do
     @moduledoc false
-    # `Sessions`, but its second answer to `ends_owed` is the test's.
+    # `Sessions`, but the test gives some answers to `ends_owed`, each by its number from 0.
+    # It counts them.
     use GenServer
 
     @impl true
-    def init({sessions, answer}), do: {:ok, {sessions, answer, 0}}
+    def init({sessions, answers}), do: {:ok, {sessions, answers, 0}}
 
     @impl true
-    def handle_call(:ends_owed, _from, {sessions, answer, 1}),
-      do: {:reply, answer, {sessions, answer, 2}}
-
-    def handle_call(message, _from, {sessions, answer, asked}) do
-      asked = if message == :ends_owed, do: asked + 1, else: asked
-      {:reply, GenServer.call(sessions, message, scaled(20_000)), {sessions, answer, asked}}
+    def handle_call(:ends_owed, _from, {sessions, answers, asked}) do
+      answer = answers[asked] || GenServer.call(sessions, :ends_owed, scaled(20_000))
+      {:reply, answer, {sessions, answers, asked + 1}}
     end
+
+    def handle_call(message, _from, {sessions, _, _} = state),
+      do: {:reply, GenServer.call(sessions, message, scaled(20_000)), state}
   end
 
   setup {SessionsSetup, :sessions}
@@ -40,11 +42,16 @@ defmodule CodingAgentFramework.CutEndsTest do
   setup ctx do
     opts = [db: ctx.opts[:db], start_id: "s1", host: "test", instance: "a"]
     acts = start_supervised!({Acts, opts})
-    watch = start_supervised!({Watch, db: ctx.opts[:db], remedies: Watch.default_remedies()})
+    # Which part's cues reach which `Recoveries`; a cue of any other part is lost.
+    wires = start_supervised!(Supervisor.child_spec({Agent, fn -> %{} end}, id: :wires))
+    ctx = Map.put(ctx, :wires, wires)
+    watch = [db: ctx.opts[:db], remedies: Watch.default_remedies(), notify: notify(ctx, :watch)]
+    watch = start_supervised!({Watch, watch})
     sampler = {TmuxSampler, server: ctx.server, holder: ctx.holder, db: ctx.opts[:db]}
     ctx = Map.merge(ctx, %{acts: acts, watch: watch, sampler: start_supervised!(sampler)})
     {ctx, pid} = if ctx[:delegate], do: late_delegate(ctx), else: cut_end(ctx)
-    {:ok, acts: acts, watch: watch, sampler: ctx.sampler, sessions: ctx.sessions, pid: pid}
+    parts = [acts: acts, watch: watch, sampler: ctx.sampler, wires: wires]
+    {:ok, parts ++ [sessions: ctx.sessions, pid: pid]}
   end
 
   test "a cut end whose session stays idle is ended, once", ctx do
@@ -79,7 +86,7 @@ defmodule CodingAgentFramework.CutEndsTest do
 
   test "a second read that fails, or names it no longer, ends nothing and leaves no claim", ctx do
     for answer <- [{:unknown, {:timeout, 5_000}}, {:ok, []}] do
-      {:ok, between} = GenServer.start_link(Between, {ctx.sessions, answer})
+      {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{1 => answer}})
       healer = healer!(ctx, between)
       assert {:ok, %{ends: []}} = Recoveries.check(healer)
       assert {_, _, 2} = :sys.get_state(between, scaled(10_000))
@@ -91,6 +98,99 @@ defmodule CodingAgentFramework.CutEndsTest do
     # The next check reads both, and ends it.
     assert {:ok, %{ends: [_]}} = Recoveries.check(healer!(ctx, ctx.sessions))
     refute alive?(ctx.pid)
+  end
+
+  # F-953 (`Start.tla`'s LookMissed, then CueRepeats). Only the cue of the end owed is sent on.
+  test "a cue that is lost is sent again, with no other change on the host", ctx do
+    ctx = cued_sessions(ctx, {200, 800})
+    assert_receive {:cued, %{topic: "owed:test", ids: [_]}}, scaled(5_000)
+    healer = healer!(ctx, ctx.sessions)
+    _ = cues()
+    wire(ctx, :sessions, healer)
+    gone(ctx)
+    assert {:ok, [_]} = await(fn -> settled(ctx) end)
+
+    # The row is not settled yet, so the cue comes on, and finds the claim.
+    before = cues()
+    for _ <- 1..2, do: assert_receive({:cued, %{topic: "owed:test"}}, scaled(5_000))
+    :sys.get_state(healer, scaled(10_000))
+    assert before |> Enum.map(& &1.topic) |> Enum.uniq() |> Enum.all?(&(&1 == "owed:test"))
+    assert [%{outcome: "recovered"}] = ends(ctx)
+
+    # With nothing owed no timer runs.
+    assert {:ok, _} = await(fn -> settle(ctx) && row(ctx).status == "ended" && {:ok, :ended} end)
+    assert {:ok, _} = await(fn -> if end_cue(ctx).timer == nil, do: {:ok, :none} end)
+    assert %{gap: nil, ref: nil} = end_cue(ctx)
+  end
+
+  test "a look that fails is made again at the next cue", ctx do
+    ctx = cued_sessions(ctx, {200, 800})
+    failed = {:unknown, {:timeout, 5_000}}
+    # The first look fails at its first read, the next one right before its claim.
+    {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{0 => failed, 2 => failed}})
+    wire(ctx, :sessions, healer!(ctx, between))
+    gone(ctx)
+    assert {:ok, [%{outcome: "recovered"}]} = await(fn -> settled(ctx) end)
+    assert {_, _, asked} = :sys.get_state(between, scaled(10_000))
+    assert asked >= 5
+  end
+
+  test "the gap doubles to its bound, and starts anew when the session turns idle", ctx do
+    assert %{first: 30_000, most: 600_000} = end_cue(ctx)
+    Agent.update(ctx.open, &Map.put(&1, {"main", :sending}, [7]))
+    ctx = cued_sessions(ctx, {600_000, 2_400_000})
+    {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{}})
+    healer = healer!(ctx, between)
+    wire(ctx, :sessions, healer)
+    assert {:ok, _} = await(fn -> if end_cue(ctx).ref, do: {:ok, :cued} end)
+
+    gaps =
+      for _ <- 1..3 do
+        send(ctx.sessions, {:end_owed, end_cue(ctx).ref})
+        end_cue(ctx).gap
+      end
+
+    assert gaps == [1_200_000, 2_400_000, 2_400_000]
+    assert {:ok, %{ends: []}} = Recoveries.check(healer)
+    settle(ctx)
+    assert end_cue(ctx).gap == 2_400_000
+    assert alive?(ctx.pid)
+
+    # No row changes with it: the next settle reads it.
+    Agent.update(ctx.open, fn _ -> %{} end)
+    settle(ctx)
+    assert end_cue(ctx).gap == 600_000
+    gone(ctx)
+  end
+
+  test "an end that waits for a person costs one read a cue, and a clear looks at once", ctx do
+    ctx = cued_sessions(ctx, {600_000, 600_000})
+    actor = RecoveriesSetup.actor(ctx)
+    row = row(ctx)
+    start = Holder.Process.normal(row.proc_start)
+    state = "test:#{RecoveriesSetup.key(ctx)}:end:main:#{ctx.pid}:#{start}"
+    {:ok, id} = Acts.claim(ctx.acts, actor, row.socket, state, :end)
+    {:ok, :unknown} = Acts.settle(ctx.acts, id, :unknown, reason: :alive, acted: true)
+    {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{}})
+    healer = healer!(ctx, between)
+
+    for asked <- 1..3 do
+      assert {:ok, %{ends: []}} = Recoveries.check(healer)
+      assert {_, _, ^asked} = :sys.get_state(between, scaled(10_000))
+    end
+
+    assert alive?(ctx.pid)
+    assert [%{id: ^id}] = ends(ctx)
+    assert {:ok, [%{id: sym}]} = Watch.read(ctx.watch, status: "asked", state: state)
+    end_cue(ctx)
+    _ = cues()
+
+    # The `Watch`'s cue alone reaches it; the next one of the end owed is 10 minutes away.
+    wire(ctx, :watch, healer)
+    assert {:ok, :answered} = Watch.clear(ctx.watch, sym, "sam")
+    gone(ctx)
+    assert {:ok, [_, %{outcome: "recovered"}]} = await(fn -> settled(ctx) end)
+    assert cues() == []
   end
 
   # Nobody but its own part asked: its `end_session` was written, so it takes no turn.
@@ -110,6 +210,51 @@ defmodule CodingAgentFramework.CutEndsTest do
              end)
 
     assert {:ok, %{ends: []}} = Recoveries.check(healer)
+  end
+
+  # A cue goes to the test, and to the `Recoveries` wired to its part, as `Cues` routes it.
+  defp notify(%{wires: wires}, part) do
+    me = self()
+    %{topics: topics, cue: cue} = Recoveries.reads()
+
+    fn %{topic: topic} = sent ->
+      if part == :sessions, do: send(me, {:cued, sent})
+      healer = Agent.get(wires, & &1[part])
+      if healer && hd(String.split(topic, ":")) in topics, do: cue.(healer, sent)
+      :ok
+    end
+  end
+
+  defp wire(ctx, part, healer), do: Agent.update(ctx.wires, &Map.put(&1, part, healer))
+
+  # `Sessions` started again, its cues sent to the test, and the end owed cued by these gaps.
+  defp cued_sessions(ctx, gaps) do
+    ref = Process.monitor(ctx.sessions)
+    Process.exit(ctx.sessions, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}, scaled(5_000)
+    opts = Keyword.merge(ctx.opts, notify: notify(ctx, :sessions), end_cue: gaps)
+    ctx = %{ctx | opts: opts}
+    %{ctx | sessions: own_sessions(ctx)}
+  end
+
+  defp end_cue(ctx), do: :sys.get_state(ctx.sessions, scaled(10_000)).end_cue
+
+  defp cues do
+    receive do
+      {:cued, cue} -> [cue | cues()]
+    after
+      0 -> []
+    end
+  end
+
+  defp gone(ctx) do
+    gone = fn -> if not alive?(ctx.pid), do: {:ok, :gone} end
+    assert {:ok, :gone} = await(gone, scaled(10_000))
+  end
+
+  defp settled(ctx) do
+    ends = ends(ctx)
+    if ends != [] and Enum.all?(ends, &(&1.status == "settled")), do: {:ok, ends}
   end
 
   defp healer!(ctx, sessions) do
