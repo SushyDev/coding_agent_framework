@@ -306,6 +306,75 @@ defmodule CodingAgentFramework.HomeMoveTest do
     Sqlite3.close(held)
   end
 
+  test "a first run refuses a checkout git cannot read before its first step", c do
+    # A `.git` folder that holds objects alone is no repository: the repair's git refuses it.
+    bare = Path.join(c.old, "other/bare")
+    File.mkdir_p!(Path.join(bare, ".git/objects"))
+    before = Files.digest(c.root)
+
+    assert {:refused, {:git, ^bare, 128, out}} = HomeMove.run(c.move)
+    assert out =~ "not a git repository"
+
+    assert Map.drop(Files.digest(c.root), ["old/agents/home.lock", "old/agents/home.lock-journal"]) ==
+             before
+  end
+
+  test "a run that goes on from the journal leaves its checkouts to the repair", c do
+    {:ok, _} = HomeMove.run(c.move, until: "move 0")
+    bare = Path.join(c.new, "other/bare")
+    File.mkdir_p!(Path.join(bare, ".git/objects"))
+
+    assert {:ok, _} = HomeMove.run(c.move, until: "rewrite")
+    assert {:refused, {"repair", {:git, ^bare, 128, _}}} = HomeMove.run(c.move)
+  end
+
+  # F-907: a move of hours says how far each step is. `progress_every: 0` reports at each entry,
+  # so no test waits on the clock.
+  test "progress hears each step's begin and end in order, and its walks' counts", c do
+    me = self()
+    progress = fn p -> send(me, {:progress, p}) end
+    opts = [remove_old: true, progress: progress, progress_every: 0]
+
+    assert {:ok, steps} = HomeMove.run(c.move, opts)
+    heard = heard([])
+
+    assert for(%{phase: phase} = p <- heard, phase != :during, do: {p.step, phase}) ==
+             Enum.flat_map(steps, fn {step, _} -> [{step, :begin}, {step, :end}] end)
+
+    assert [%{entries: entries, files: files}] =
+             for(%{step: "rewrite", phase: :end} = p <- heard, do: p)
+
+    assert entries > 0 and files > 0
+    assert Enum.any?(heard, &match?(%{step: "verify", phase: :during, entries: _}, &1))
+    # Counts alone: no path, so a report may go to any log.
+    assert Enum.all?(
+             heard,
+             &(Map.keys(&1) -- [:step, :phase, :seconds, :entries, :files, :bytes] == [])
+           )
+  end
+
+  test "a progress function that raises leaves the move's result, and is named once", c do
+    raising = fn _ -> raise "a broken progress function" end
+    opts = [remove_old: true, progress: raising, progress_every: 0]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn -> send(self(), {:result, HomeMove.run(c.move, opts)}) end)
+
+    assert_received {:result, {:ok, steps}}
+    assert Enum.map(steps, &elem(&1, 0)) == HomeMove.steps(c.move, true)
+    assert {"verify", :passed} in steps
+    assert [_] = Regex.scan(~r/called no more/, log)
+    assert log =~ "a broken progress function"
+  end
+
+  defp heard(acc) do
+    receive do
+      {:progress, p} -> heard([p | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
   test "a move whose homes nest, either way, is refused", c do
     fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
     assert HomeMove.new([home: {"/a/b", "/a"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}

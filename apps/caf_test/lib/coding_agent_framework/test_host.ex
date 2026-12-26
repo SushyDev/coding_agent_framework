@@ -617,22 +617,23 @@ defmodule CodingAgentFramework.TestHost do
 
   @doc """
   Ends every process a stand-in recorded under `dir`, at any depth, by its pid alone. A stand-in
-  records `pids/<pid>` beside its script. Each `pids` directory is first renamed, so a stand-in
-  that starts after this cannot record and exits at once, and one that recorded is ended here.
-  A pid is signaled only while its command line names `dir`, so a pid another program reused is
-  never touched. Each gets CONT, since a stopped one acts on nothing else, then TERM; one alive
-  after `wait` ms (by default `scaled(5_000)`) gets KILL. Answers the pids that were alive.
+  records `pids/<pid>` beside its script. A link is never followed. Each `pids` directory is first
+  renamed, so a stand-in that starts after this cannot record and exits at once, and one that
+  recorded is ended here. A pid is signaled only while its command line names `dir`, so a pid
+  another program reused is never touched. Each gets CONT, since a stopped one acts on nothing else,
+  then TERM; one alive after `wait` ms (by default `scaled(5_000)`) gets KILL. Answers the pids that
+  were alive.
 
       iex> CodingAgentFramework.TestHost.end_recorded(CodingAgentFramework.TestHost.test_dir())
       []
   """
   def end_recorded(dir, wait \\ scaled(5_000)) do
-    for pids <- Path.wildcard(Path.join(dir, "**/pids")), File.dir?(pids) do
+    for pids <- folders(dir, &(&1 == "pids")) do
       File.rename(pids, "#{pids}.ended-#{System.unique_integer([:positive])}")
     end
 
     live =
-      for ended <- Path.wildcard(Path.join(dir, "**/pids.ended-*")),
+      for ended <- folders(dir, &String.starts_with?(&1, "pids.ended-")),
           {:ok, names} <- [File.ls(ended)],
           name <- names,
           {pid, ""} <- [Integer.parse(name)],
@@ -648,6 +649,23 @@ defmodule CodingAgentFramework.TestHost do
     end
 
     live
+  end
+
+  # The folders under `dir`, at any depth, whose name `name?` takes. Each entry is read by
+  # `lstat`, so a link to a folder is never followed: a wildcard followed a test's link to `/`
+  # and walked every disk after the suite's result.
+  defp folders(dir, name?) do
+    case File.ls(dir) do
+      {:ok, names} ->
+        for name <- names,
+            path = Path.join(dir, name),
+            match?({:ok, %File.Stat{type: :directory}}, File.lstat(path)),
+            found <- if(name?.(name), do: [path], else: []) ++ folders(path, name?),
+            do: found
+
+      {:error, _} ->
+        []
+    end
   end
 
   @doc """
