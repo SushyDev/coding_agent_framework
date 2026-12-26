@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.PoolShortTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"slot" => 3},
-      holders: %{"work" => state, "run" => state},
+      holders: %{"work" => each_key(state), "run" => each_key(state)},
       clock: fn -> Agent.get(clock, & &1) end,
       notify: &send(test, {:cue, &1}),
       queue_bound: 8,

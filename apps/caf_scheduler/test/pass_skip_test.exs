@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.PassSkipTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"seat" => 1},
-      holders: %{"work" => &get.(:work, &1, :live)},
+      holders: %{"work" => each_key(&get.(:work, &1, :live))},
       allowance: &get.(:rooms, &1, :room),
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: [

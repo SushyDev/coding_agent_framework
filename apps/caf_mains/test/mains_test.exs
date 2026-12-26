@@ -115,7 +115,7 @@ defmodule CodingAgentFramework.MainsTest do
          db: db,
          host: "test",
          resources: %{"seat" => 2},
-         holders: %{"main" => &Work.state(work, &1)}}
+         holders: %{"main" => &Work.states(work, &1)}}
       )
 
     claude =

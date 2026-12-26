@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     if port == 0, do: :ok = Runs.prepare(ctx.runs, programs(), bound, ctx.secret)
 
     opts = [db: Path.join(ctx.dir, "leases.db"), host: "ws", resources: %{"slot" => 1}]
-    opts = opts ++ [holders: %{"run" => &Runs.state(ctx.runs, &1)}, interval: 50]
+    opts = opts ++ [holders: %{"run" => &Runs.states(ctx.runs, &1)}, interval: 50]
     s = start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: {:scheduler, n}))
     :ok = Agent.update(ctx.current, fn _ -> s end)
     {s, bound}
@@ -204,7 +204,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     db = Path.join(ctx.dir, "leases.db")
     work = start_supervised!(Supervisor.child_spec({Agent, fn -> :live end}, id: :work))
     opts = [db: db, host: "ws", resources: %{"slot" => 1}, interval: 50]
-    opts = opts ++ [holders: %{"run" => fn _ -> Agent.get(work, & &1) end}]
+    opts = opts ++ [holders: %{"run" => each_key(fn _ -> Agent.get(work, & &1) end)}]
 
     plug =
       Runs.Plug.init(

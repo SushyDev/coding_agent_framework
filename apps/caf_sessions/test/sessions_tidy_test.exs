@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
          db: Path.join(ctx.dir, "leases.db"),
          host: "test",
          resources: %{"slot" => 1},
-         holders: %{"work" => fn _ -> :live end},
+         holders: %{"work" => each_key(fn _ -> :live end)},
          queue_bound: 4,
          max_wait: 60_000}
       )

@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
          db: Path.join(dir, "leases.db"),
          host: "test",
          resources: %{"slot" => 1},
-         holders: %{"job" => &Jobs.Work.state(work, &1)},
+         holders: %{"job" => &Jobs.Work.states(work, &1)},
          clock: fn -> Agent.get(world, & &1.now) end,
          interval: 100,
          pool: [

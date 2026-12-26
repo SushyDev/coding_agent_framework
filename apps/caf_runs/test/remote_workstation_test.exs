@@ -32,7 +32,7 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
         db: Path.join(dir, "leases.db"),
         host: "ws",
         resources: %{"slot" => 1},
-        holders: %{"job" => &Jobs.Work.state(work, &1), "run" => &Runs.state(runs, &1)},
+        holders: %{"job" => &Jobs.Work.states(work, &1), "run" => &Runs.states(runs, &1)},
         interval: 100,
         max_wait: 500,
         pool: [hosts: ["host_b"], beats: fn -> [] end, workstation: workstation]

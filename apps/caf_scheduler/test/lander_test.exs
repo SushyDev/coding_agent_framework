@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.LanderTest do
       db: Path.join(dir, "leases.db"),
       host: "ws",
       resources: %{"slot" => 1},
-      holders: %{"work" => fn key -> Agent.get(work, &Map.get(&1, key, :live)) end},
+      holders: %{"work" => each_key(fn key -> Agent.get(work, &Map.get(&1, key, :live)) end)},
       notify: &send(test, {:cue, &1}),
       max_wait: 60_000
     ]

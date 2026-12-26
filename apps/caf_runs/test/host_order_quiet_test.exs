@@ -33,7 +33,7 @@ defmodule CodingAgentFramework.Runs.HostOrderQuietTest do
         db: Path.join(dir, "leases.db"),
         host: "ws",
         resources: %{"slot" => 1, {"slot", "host_a"} => 1},
-        holders: %{"run" => &Runs.state(runs, &1)},
+        holders: %{"run" => &Runs.states(runs, &1)},
         clock: fn -> Agent.get(clock, & &1) end,
         interval: 3_600_000,
         pool: [

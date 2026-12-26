@@ -3877,14 +3877,14 @@ defmodule CodingAgentFramework do
   # runs no agent has only jobs. A home an agentful tree used is never given to it (`Home`,
   # F-214), so no delegate's, main's or run's lease is left that nobody asks about.
   defp holders(%{c: %Config{agents: false}} = w),
-    do: %{"job" => &Jobs.Work.state(w.jobs_work, &1)}
+    do: %{"job" => &Jobs.Work.states(w.jobs_work, &1)}
 
   defp holders(w) do
     %{
-      "delegate" => &Delegates.Work.state(w.work, &1),
-      "job" => &Jobs.Work.state(w.jobs_work, &1),
-      "main" => &Mains.Work.state(w.mains_work, &1),
-      "run" => &Runs.state(w.runs, &1)
+      "delegate" => &Delegates.Work.states(w.work, &1),
+      "job" => &Jobs.Work.states(w.jobs_work, &1),
+      "main" => &Mains.Work.states(w.mains_work, &1),
+      "run" => &Runs.states(w.runs, &1)
     }
   end
 

@@ -606,6 +606,44 @@ defmodule CodingAgentFramework.TestHost do
     log |> String.split("\n") |> Enum.count(&(&1 =~ from and &1 =~ said))
   end
 
+  @doc """
+  A `holders:` function for the `Scheduler`, from `state`, which answers for one key: it is asked
+  with all the keys of its kind at once, as the owners are (F-944).
+
+      iex> CodingAgentFramework.TestHost.each_key(fn _key -> :live end).(["a", "b"])
+      %{"a" => :live, "b" => :live}
+  """
+  def each_key(state), do: fn keys -> Map.new(keys, &{&1, state.(&1)}) end
+
+  @doc """
+  Runs `fun` in a process of its own, and answers its result with the arguments of each call of
+  `mfa` that it made, in order (F-944): a test that counts statements names `Store.query/4`.
+
+      iex> {3, [[[1, 2]]]} =
+      ...>   CodingAgentFramework.TestHost.calls_of({Enum, :sum, 1}, fn -> Enum.sum([1, 2]) end)
+  """
+  def calls_of({module, _, _} = mfa, fun) do
+    Code.ensure_loaded!(module)
+    {:ok, pid} = Agent.start_link(fn -> nil end)
+    session = :trace.session_create(:calls_of, self(), [])
+    :trace.process(session, pid, true, [:call])
+    :trace.function(session, mfa, true, [:local])
+    result = Agent.get(pid, fn _ -> fun.() end, scaled(30_000))
+    ref = :trace.delivered(session, pid)
+    receive do: ({:trace_delivered, ^pid, ^ref} -> :ok)
+    :trace.session_destroy(session)
+    Agent.stop(pid)
+    {result, traced(pid)}
+  end
+
+  defp traced(pid) do
+    receive do
+      {:trace, ^pid, :call, {_, _, args}} -> [args | traced(pid)]
+    after
+      0 -> []
+    end
+  end
+
   @doc "Whether a process lives, by its pid (`kill -0`)."
   def alive?(pid) do
     match?({:ok, %{status: 0}}, kill(pid, "-0"))

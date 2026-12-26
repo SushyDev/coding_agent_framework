@@ -604,6 +604,21 @@ defmodule CodingAgentFramework.Store do
     select(db, table, columns, where, Keyword.values(scope) ++ ids)
   end
 
+  # SQLite binds at most 32 766 values in one statement.
+  @part 1_000
+
+  @doc """
+  Runs `read` once for each part of `values`, each value once, and joins what it answers. A part
+  has at most 1 000, so a statement that binds one for each stays far under SQLite's limit of
+  32 766. No values, no read.
+
+      iex> CodingAgentFramework.Store.in_parts([3, 1, 3], &[Enum.sum(&1)])
+      [4]
+  """
+  @spec in_parts([value], ([value] -> [answer])) :: [answer] when value: term, answer: term
+  def in_parts(values, read),
+    do: values |> Enum.uniq() |> Enum.chunk_every(@part) |> Enum.flat_map(read)
+
   @doc """
   Inserts a row of `fields` into `table`, with `tail` after its values (an `ON CONFLICT` clause,
   a `RETURNING`), and answers the rows it returns.

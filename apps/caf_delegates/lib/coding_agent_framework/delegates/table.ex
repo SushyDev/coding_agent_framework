@@ -392,6 +392,21 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec get(db, integer) :: map | nil
   def get(db, id), do: List.first(select(db, "id = ?1", [id]))
 
+  @doc "What `Work` answers by, of each row with one of `ids`: its id, name, status and seat."
+  @spec standings(db, [integer]) :: [map]
+  def standings(db, ids),
+    do: Store.rows_by_id(db, "delegates", [:id, :name, :status, :seat], ids)
+
+  @doc "Each of `names` that has a row on the host, with its latest row's id, by `delegates_name`."
+  @spec latest_ids(db, String.t(), [String.t()]) :: [{String.t(), integer}]
+  def latest_ids(db, host, names) do
+    sql =
+      "SELECT name, max(id) FROM delegates WHERE host = ?1 AND " <>
+        "name IN (#{Store.marks(length(names), 2)}) GROUP BY name"
+
+    for [name, id] <- Store.query(db, sql, [host | names]), do: {name, id}
+  end
+
   @doc "The host's rows, every status, oldest first."
   @spec rows(db, String.t()) :: [map]
   def rows(db, host), do: select(db, "host = ?1", [host])

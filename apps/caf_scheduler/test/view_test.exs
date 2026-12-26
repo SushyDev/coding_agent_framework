@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.SchedulerViewTest do
     opts = [
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
-      holders: %{"run" => live, "work" => live},
+      holders: %{"run" => each_key(live), "work" => each_key(live)},
       clock: fn -> Agent.get(clock, & &1) end,
       interval: 3_600_000,
       max_wait: 3_600_000

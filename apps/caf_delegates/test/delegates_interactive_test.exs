@@ -2103,7 +2103,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         db: Path.join(ctx.dir, "leases.db"),
         host: "test",
         resources: %{"slot" => 1},
-        holders: %{"run" => &Agent.get(work, fn m -> Map.get(m, &1, :live) end)},
+        holders: %{"run" => each_key(&Agent.get(work, fn m -> Map.get(m, &1, :live) end))},
         max_wait: max_wait,
         clock: ctx.dopts[:clock]
       })

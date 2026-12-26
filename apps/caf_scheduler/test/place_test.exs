@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"slot" => 1},
-      holders: %{"work" => fn key -> Agent.get(work, &Map.get(&1, key, :live)) end},
+      holders: %{"work" => each_key(fn key -> Agent.get(work, &Map.get(&1, key, :live)) end)},
       clock: fn -> Agent.get(clock, & &1) end,
       queue_bound: 4,
       max_wait: 60_000,

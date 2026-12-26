@@ -22,12 +22,13 @@ defmodule CodingAgentFramework.Delegates.Work do
   is `asking`, and after.
 
       {:ok, work} = Delegates.Work.open(path, path, "ws")
-      Delegates.Work.state(work, "ws:12")
-      #=> :live
+      Delegates.Work.states(work, ["ws:12"])
+      #=> %{"ws:12" => :live}
   """
 
   alias CodingAgentFramework.Delegates.Table
   alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Store
 
   @enforce_keys [:db, :agents, :host]
   defstruct [:db, :agents, :host]
@@ -49,15 +50,26 @@ defmodule CodingAgentFramework.Delegates.Work do
   @spec key(String.t(), integer) :: String.t()
   def key(host, id), do: "#{host}:#{id}"
 
-  @doc "Whether the work of the row `key` names is `:live` or has `:ended`."
-  @spec state(t, String.t()) :: :live | :ended | {:unknown, term}
-  def state(%__MODULE__{} = work, key) do
-    with {:ok, id} <- parse(work, key) do
-      case Table.get(work.db, id) do
-        nil -> :ended
-        row -> of(work, row)
+  @doc """
+  Whether the work of the row each of `keys` names is `:live` or has `:ended`, by key. However
+  many keys, it reads at most three times: the rows, then, for those whose own row does not say
+  it, the latest row of each name and the agent rows (F-944).
+  """
+  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
+  def states(%__MODULE__{} = work, keys) do
+    ids = for key <- keys, {:ok, id} <- [parse(work, key)], into: %{}, do: {key, id}
+    rows = ids |> Map.values() |> Store.in_parts(&Table.standings(work.db, &1))
+    names = for row <- rows, by_row(row) == nil, do: row.name
+    latest = names |> Store.in_parts(&Table.latest_ids(work.db, work.host, &1)) |> Map.new()
+    agents = names |> Store.in_parts(&Agents.named(work.agents, &1)) |> Map.new(&{&1.name, &1})
+    rows = Map.new(rows, &{&1.id, &1})
+
+    Map.new(keys, fn key ->
+      case ids do
+        %{^key => id} -> {key, by_row(rows[id]) || by_agent(rows[id], latest, agents)}
+        _ -> {key, {:unknown, {:not_mine, key}}}
       end
-    end
+    end)
   end
 
   @doc """
@@ -81,17 +93,15 @@ defmodule CodingAgentFramework.Delegates.Work do
   defp seated?(%{status: "finished", seat: seat}) when seat in @unseated, do: false
   defp seated?(_row), do: true
 
-  defp of(_work, %{status: status}) when status in ~w(starting resuming going_on running),
-    do: :live
-
-  defp of(_work, %{status: "finished", seat: "free"}), do: :ended
+  # What the row alone says, or nil.
+  defp by_row(nil), do: :ended
+  defp by_row(%{status: s}) when s in ~w(starting resuming going_on running), do: :live
+  defp by_row(%{status: "finished", seat: "free"}), do: :ended
+  defp by_row(_row), do: nil
 
   # Refused, finished, failed or ended: no process of it may live once its agent row is free.
-  defp of(work, row) do
-    latest = Table.latest_of(work.db, work.host, row.name)
-    agent = Agents.get(work.agents, row.name)
-
-    if latest.id != row.id or Agents.free?(agent), do: :ended, else: :live
+  defp by_agent(row, latest, agents) do
+    if latest[row.name] != row.id or Agents.free?(agents[row.name]), do: :ended, else: :live
   end
 
   defp parse(work, key) do

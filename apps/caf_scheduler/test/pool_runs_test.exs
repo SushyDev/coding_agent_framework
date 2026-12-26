@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.PoolRunsTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"slot" => 1},
-      holders: %{"work" => state},
+      holders: %{"work" => each_key(state)},
       notify: &send(test, {:cue, &1}),
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: [
