@@ -854,15 +854,15 @@ defmodule CodingAgentFramework.ServicesTest do
       {:ok, held} =
         CodingAgentFramework.Store.hold(Path.join(c.opts[:dir], "services.db"))
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      skips =
+        skips_of(pid, "Services", fn ->
           Services.cue(pid, %{topic: :host})
           assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(pid, 30_000)
           send(pid, :tick)
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(pid, 30_000)
         end)
 
-      assert length(String.split(log, "Services skipped a tick")) == 2
+      assert skips == 1
       assert {:unknown, :store_busy} = start(c, "web-a", "cache", "test")
 
       :ok = CodingAgentFramework.Store.let_go(held)

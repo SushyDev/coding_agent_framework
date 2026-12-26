@@ -2854,15 +2854,15 @@ defmodule CodingAgentFramework.DelegatesTest do
       _ = :sys.get_state(delegates, 10_000)
       {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      skips =
+        skips_of(delegates, "Delegates", fn ->
           Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
           Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
           assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(delegates, 10_000)
           assert n >= 1
         end)
 
-      assert length(String.split(log, "Delegates skipped a tick")) == 2
+      assert skips == 1
       assert %{status: "starting"} = Table.get(ctx.dtable, lost)
       assert start(ctx, "app", "unit/one") == {:unknown, :store_busy}
 

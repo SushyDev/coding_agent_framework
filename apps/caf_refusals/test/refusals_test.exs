@@ -307,14 +307,14 @@ defmodule CodingAgentFramework.RefusalsTest do
 
       {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      skips =
+        skips_of(refusals, "Refusals", fn ->
           Refusals.cue(refusals, cue)
           Refusals.cue(refusals, cue)
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(refusals, 10_000)
         end)
 
-      assert length(String.split(log, "Refusals skipped a tick")) == 2
+      assert skips == 1
       assert {:ok, []} = Refusals.read(refusals)
       refute_received {:refusals, _}
 

@@ -1098,15 +1098,15 @@ defmodule CodingAgentFramework.JobsTest do
 
       {:ok, held} = CodingAgentFramework.Store.hold(path)
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      skips =
+        skips_of(jobs, "Jobs", fn ->
           Jobs.cue(jobs, %{topic: :host})
           assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(jobs, 30_000)
           send(jobs, :tick)
           assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, 30_000)
         end)
 
-      assert length(String.split(log, "Jobs skipped a tick")) == 2
+      assert skips == 1
       assert {:unknown, :store_busy} = run(%{c | jobs: jobs}, "jx", "test", ~w(exit 0))
 
       :ok = CodingAgentFramework.Store.let_go(held)
