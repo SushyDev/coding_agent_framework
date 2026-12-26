@@ -182,6 +182,32 @@ defmodule CodingAgentFramework.Stream do
   """
   def pass_over(stream, session, uuid), do: call(stream, {:pass_over, session, uuid}, [])
 
+  @doc """
+  Puts the messages `uuids` into the fold of `session`'s turn that runs, before the answer to a tool
+  call's hook takes their text there (`HostNow.tla`, Folds). The log is read to its end first, so the
+  next result is that turn's, and `Fold` gives it to them. The caller holds the hook meanwhile.
+
+  The read and the wait for `Stream` end within `timeout:` (ms, required). `{:ok, :in}`, or
+  `{:refused, reason}` when nothing was put in: `:late`, `:no_turn`, `:gone`, `:not_followed`, or
+  `:duplicate_uuid`. After `{:unknown, reason}` they may be in: the caller calls `unhook/3`.
+
+      Stream.hook(stream, "6f1c…", ["0b7e…"], timeout: 3_000)
+      #=> {:ok, :in}
+  """
+  def hook(stream, session, uuids, opts) do
+    ends = System.monotonic_time(:millisecond) + Keyword.fetch!(opts, :timeout)
+    call(stream, {:hook, session, uuids, ends}, opts)
+  end
+
+  @doc """
+  Takes the messages out of the fold that `hook/4` put in. Answers `{:ok, :out}`, also when none was
+  there, or `{:unknown, reason}`: ask again.
+
+      Stream.unhook(stream, "6f1c…", ["0b7e…"])
+      #=> {:ok, :out}
+  """
+  def unhook(stream, session, uuids), do: call(stream, {:unhook, session, uuids}, [])
+
   @doc "Interrupts the delegate's turn: `write(stream, session, :interrupt, opts)`."
   def interrupt(stream, session, opts \\ []), do: write(stream, session, :interrupt, opts)
 
@@ -392,6 +418,28 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
+  defp handle_request({:hook, session, uuids, ends}, _from, s) do
+    now = System.os_time(:millisecond)
+
+    # A request that waited past its bound does nothing: its caller has gone on.
+    with :ok <- within?(ends),
+         {:ok, d} <- fetch(s, session),
+         {:ok, d} <- read_one(s, session, d, ends),
+         :ok <- within?(ends),
+         {:ok, fold} <- Fold.hook(d.fold, uuids, now) do
+      {:reply, {:ok, :in}, save(s, session, %{d | fold: fold})}
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  defp handle_request({:unhook, session, uuids}, _from, s) do
+    d = s.delegates[session]
+    fold = d && Fold.unhook(d.fold, uuids)
+    changed? = d != nil and fold != d.fold
+    {:reply, {:ok, :out}, if(changed?, do: save(s, session, %{d | fold: fold}), else: s)}
+  end
+
   defp handle_request(:read, _from, s) do
     {reply, s} = read_now(s)
     {:reply, reply, s}
@@ -595,6 +643,9 @@ defmodule CodingAgentFramework.Stream do
   end
 
   defp left(ends), do: max(ends - System.monotonic_time(:millisecond), 1)
+
+  defp within?(ends),
+    do: if(System.monotonic_time(:millisecond) < ends, do: :ok, else: {:refused, :late})
 
   # The state for one shell run within `ends`: what is left, less what `Shell` may take past a
   # run's timeout (`Shell.bound/1`), at most the run's own timeout. Only the run's timeouts

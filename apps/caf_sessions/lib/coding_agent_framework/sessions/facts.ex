@@ -10,10 +10,15 @@ defmodule CodingAgentFramework.Sessions.Facts do
   - `agent`: the agent's row, when what it says changed;
   - `late`: a message whose order was `refused` or `unknown` reads as delivered after all
     (`model/tla/PassedOver.tla`);
-  - `turn`: one for each turn of the session that ended, with its report;
+  - `turn`: one for each turn of the session that ended, with its report. None is told while a tool
+    call's hook has a message (`hooked?`): it is not known yet which turn that one went into
+    (`model/tla/HostNow.tla`, rule 5);
   - `gone`: once for each run, after the report of its last turn. It is due when the process is over
     and its log is read to the end, and each order that was begun has its outcome. A run whose start
     was `refused` has none: that outcome said all, and the instance resumes nothing for it.
+
+  The outcome `done` of a `now` order says the `way` its text went in: `tool_call`, by the answer to
+  a tool call's hook, or `line`, at a turn's end.
 
   `CodingAgentFramework.Sessions.Heads` makes one more, `head`, which needs an answer of the host.
 
@@ -53,10 +58,12 @@ defmodule CodingAgentFramework.Sessions.Facts do
   @doc "The fact that settles `order`. A reason that is no text is written as `Store.text/1` does."
   @spec outcome(map, :done | :refused | :unknown, term) :: fact
   def outcome(order, outcome, reason) do
-    {ran, reason} =
-      case reason do
-        {:ran, reason} -> {%{"ran" => true}, reason}
-        reason -> {%{}, reason}
+    {more, reason} =
+      case {order, outcome, reason} do
+        {%{kind: "now"}, :done, :tool_call} -> {%{"way" => "tool_call"}, nil}
+        {%{kind: "now"}, :done, reason} -> {%{"way" => "line"}, reason}
+        {_, _, {:ran, reason}} -> {%{"ran" => true}, reason}
+        {_, _, reason} -> {%{}, reason}
       end
 
     %{
@@ -64,18 +71,24 @@ defmodule CodingAgentFramework.Sessions.Facts do
       about: order.n,
       kind: Atom.to_string(outcome),
       fence: order.fence,
-      body: Map.put(ran, "reason", reason(reason))
+      body: Map.put(more, "reason", reason(reason))
     }
   end
 
   @doc """
   The facts of an agent that are due, and what is told once they are stored. `now` is what the
   agent's rows say: its `row`, the `fold` of its session or nil, `start`, the outcome of the order
-  that made the row or nil while it has none, and `open?`, whether an order that was begun has no
-  outcome yet. An agent with no row that an order made has nothing to tell.
+  that made the row or nil while it has none, `open?`, whether an order that was begun has no
+  outcome yet, and optionally `hooked?`, whether a tool call's hook has one. An agent with no row that
+  an order made has nothing to tell.
   """
-  @spec due(told, %{row: map | nil, fold: map | nil, start: atom, open?: boolean}) ::
-          {[fact], told}
+  @spec due(told, %{
+          :row => map | nil,
+          :fold => map | nil,
+          :start => atom,
+          :open? => boolean,
+          optional(:hooked?) => boolean
+        }) :: {[fact], told}
   def due(told, now) do
     case Orders.fence(now.row) do
       nil ->
@@ -110,6 +123,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
       else: {[{"agent", body}], Map.put(told, "agent", body)}
   end
 
+  defp late(told, %{hooked?: true}), do: {[], told}
+
   defp late(told, now) do
     case Enum.split_with(told["unsure"] || [], &Orders.delivered?(now, &1)) do
       {[], _} ->
@@ -121,6 +136,7 @@ defmodule CodingAgentFramework.Sessions.Facts do
   end
 
   defp turns(told, %{fold: nil}), do: {[], told}
+  defp turns(told, %{hooked?: true}), do: {[], told}
 
   # A resume keeps the session, so its turns count on. A new session has turns of its own.
   defp turns(told, %{row: row, fold: fold}) do
@@ -153,7 +169,9 @@ defmodule CodingAgentFramework.Sessions.Facts do
       |> Enum.sort()
       |> Enum.map(&elem(&1, 1))
 
-    of_messages ++ for(result <- fold.own, do: {result.uuid, [], result})
+    # A turn of the agent's own that a hook brought a message into is that message's.
+    taken = MapSet.new(answered, &elem(&1, 2))
+    of_messages ++ for(r <- fold.own, r not in taken, do: {r.uuid, [], r})
   end
 
   defp turn(n, id, uuids, result, fold) do

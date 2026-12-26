@@ -277,7 +277,14 @@ defmodule CodingAgentFramework.Stream.Fold do
     messages = Enum.reduce(uuids, fold.messages, &keep(&2, &1, result))
     fold = %{fold | idle: true, waking: nil, last_result: result, error: nil, messages: messages}
     fold = %{fold | retrying: nil, compacting: nil}
-    if Enum.any?(uuids, &Map.has_key?(messages, &1)), do: fold, else: own(fold, e["uuid"], result)
+
+    if Enum.any?(uuids, &Map.has_key?(messages, &1)) do
+      hooked(fold, result)
+    else
+      # The turn stays in `own` too: a message that is taken out again leaves it there.
+      uuid = if is_binary(e["uuid"]), do: %{uuid: e["uuid"]}, else: %{}
+      fold |> own(e["uuid"], result) |> hooked(Map.merge(result, uuid))
+    end
   end
 
   def event(fold, %{"type" => "control_request", "request_id" => id, "request" => r})
@@ -389,6 +396,18 @@ defmodule CodingAgentFramework.Stream.Fold do
     do: if(text =~ ~r/\A[A-Za-z0-9_.@:\[\] -]{1,128}\z/, do: text, else: "unknown")
 
   defp name(_), do: "unknown"
+
+  # `HostNow.tla`'s Given: Claude Code does not name a message that a hook brought, so the next
+  # result is its.
+  defp hooked(fold, result) do
+    messages =
+      Map.new(fold.messages, fn
+        {uuid, %{hook: true, result: nil} = m} -> {uuid, %{m | result: result}}
+        other -> other
+      end)
+
+    %{fold | messages: messages}
+  end
 
   # `Delegate.tla`'s OwnTurnEnds: the turn of its own, by its result's uuid.
   defp own(fold, uuid, result) when is_binary(uuid),
@@ -513,6 +532,43 @@ defmodule CodingAgentFramework.Stream.Fold do
   end
 
   defp message(at), do: %{state: :writing, at: at, result: nil, exited: false}
+
+  @doc """
+  The messages `uuids` go into the turn that runs, by the answer to a tool call's hook
+  (`HostNow.tla`, Folds). Each reads delivered, and the next `result` is its. The caller holds that
+  hook, and `fold` was read to the log's end, so no result of an earlier turn is still to come.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> fold = Fold.mark(Fold.new(), {:message, "u1", "hi"}, "", 0)
+      iex> {:ok, fold} = Fold.hook(fold, ["u2"], 5)
+      iex> fold = Fold.event(fold, %{"type" => "result", "result" => "ok", "user_message_uuids" => ["u1"]})
+      iex> {:result, %{text: "ok"}} = Fold.outcome(fold, "u2")
+      iex> {Fold.hook(fold, ["u3"], 6), Fold.outcome(Fold.unhook(fold, ["u2"]), "u2")}
+      {{:refused, :no_turn}, :none}
+  """
+  @spec hook(t, [String.t()], integer) ::
+          {:ok, t} | {:refused, :gone | :no_turn | :duplicate_uuid}
+  def hook(%{gone: true}, _uuids, _at), do: {:refused, :gone}
+  def hook(%{idle: true}, _uuids, _at), do: {:refused, :no_turn}
+
+  def hook(fold, uuids, at) do
+    if Enum.any?(uuids, &Map.has_key?(fold.messages, &1)) do
+      {:refused, :duplicate_uuid}
+    else
+      new = Map.new(uuids, &{&1, Map.merge(message(at), %{state: :delivered, hook: true})})
+      {:ok, %{fold | messages: Map.merge(fold.messages, new)}}
+    end
+  end
+
+  @doc """
+  Takes the messages `uuids` out again that `hook/3` put in: they did not go in, or nobody can say
+  that they did (`HostNow.tla`, Forgets). A message that went in as a line stays.
+  """
+  @spec unhook(t, [String.t()]) :: t
+  def unhook(fold, uuids) do
+    kept = Map.reject(fold.messages, fn {uuid, m} -> uuid in uuids and m[:hook] == true end)
+    %{fold | messages: kept}
+  end
 
   @doc "A line moves to `:spooled`, or is dropped from `lines` once `:claimed`."
   @spec phase(t, String.t(), :spooled | :claimed) :: t

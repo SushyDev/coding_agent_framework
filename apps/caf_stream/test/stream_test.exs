@@ -379,6 +379,54 @@ defmodule CodingAgentFramework.StreamTest do
     assert {:ok, %{rows: [%{session: "o1"}]}} = Stream.rows(s, timeout: 1_000)
   end
 
+  # HostNow.tla's FoldLags: a result that is written and not read yet is of the turn before.
+  test "a hook's message goes into the turn that runs, once the log is read to its end", ctx do
+    s = hold!(ctx, "h1")
+    log = Path.join([ctx.dir, "streams", "h1", "events.jsonl"])
+    result = &(JSON.encode!(%{type: "result", result: &1, user_message_uuids: [&2]}) <> "\n")
+    {:ok, %{uuid: u}} = Stream.write(s, "h1", {:message, "retry"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered))
+
+    assert Stream.hook(s, "h1", ["n1"], timeout: scaled(5_000)) == {:ok, :in}
+    assert Stream.unhook(s, "h1", ["n1"]) == {:ok, :out}
+    assert Stream.unhook(s, "nobody", ["n1"]) == {:ok, :out}
+    assert Stream.hook(s, "h1", ["n2"], timeout: scaled(5_000)) == {:ok, :in}
+    File.write!(log, result.("one", u), [:append])
+    assert Stream.hook(s, "h1", ["n3"], timeout: scaled(5_000)) == {:refused, :no_turn}
+    assert Stream.hook(s, "nobody", ["n3"], timeout: 1_000) == {:refused, :not_followed}
+
+    {:ok, _} = Stream.read(s)
+    {:ok, %{rows: [row]}} = Stream.rows(s)
+    assert %{result: %{text: "one"}} = row.messages["n2"]
+    refute is_map_key(row.messages, "n1") or is_map_key(row.messages, "n3")
+  end
+
+  test "a hook's message waits for the log no longer than its caller's bound", ctx do
+    s = hold!(ctx, "h2")
+    {:ok, %{uuid: u}} = Stream.write(s, "h2", {:message, "retry"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered))
+    GenServer.stop(s)
+    hung = Path.join(ctx.dir, "dtach-hung")
+    File.write!(hung, "#!#{program!(:sh)}\nexec #{program!(:tail)} -f /dev/null\n")
+    File.chmod!(hung, 0o755)
+
+    # The program never ends, and the bounds of `Stream` and of its holder are far off, so the answer
+    # names the bound that ended the read: one inside the caller's. No clock is read here.
+    bound = scaled(3_000)
+    holder = %{ctx.holder | dtach: hung, timeout: 100 * bound}
+    s = start!(%{ctx | holder: holder}, timeout: 100 * bound)
+
+    ends = System.monotonic_time(:millisecond) + bound
+    answer = GenServer.call(s, {:hook, "h2", ["n1"], ends}, 10 * bound)
+    assert {:unknown, {:timeout, run}} = answer
+    assert run < bound
+    # A request that waited past its bound in the mailbox does nothing either.
+    past = System.monotonic_time(:millisecond) - 1
+    assert GenServer.call(s, {:hook, "h2", ["n1"], past}) == {:refused, :late}
+    {:ok, %{rows: [row]}} = Stream.rows(s, timeout: 1_000)
+    refute is_map_key(row.messages, "n1")
+  end
+
   defp start!(ctx, opts \\ []) do
     {:ok, s} =
       Stream.start_link(
