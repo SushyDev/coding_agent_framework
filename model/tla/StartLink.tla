@@ -205,7 +205,7 @@ PowerOff ==
     /\ dark' = dark \cup {o \in Orders : InHand(o)}
     /\ UNCHANGED <<restarts, row, rowProc, starts, resume, past, clock, late, onTime, ends,
                    wrongKills, trees, treeGhosts, hardKills, cutTurns, names, clears, sweepVars,
-                   storeVars, bareVars, asked, did, out, said, rowVars, told, fact, shown>>
+                   storeVars, bareVars, asked, looks, did, out, said, rowVars, told, fact, shown>>
 
 -----------------------------------------------------------------------------
 (* The instance *)
@@ -232,7 +232,7 @@ LFairness ==
     /\ WF_lvars(F(B(Adopt(a)))) /\ WF_lvars(F(B(ReRead(a))))
     /\ WF_lvars(F(K(StopAsked(a)))) /\ WF_lvars(F(T(StopSettled(a))))
     /\ WF_lvars(F(K(StopTimedOut(a)))) /\ WF_lvars(F(B(RunningSettled(a))))
-    /\ WF_lvars(F(K(CueIdle(a)))) /\ WF_lvars(F(K(EndClaimed(a))))
+    /\ WF_lvars(F(K(CueIdle(a)))) /\ WF_lvars(F(E(EndClaimed(a))))
     /\ WF_lvars(F(K(\E c \in claims : EndSettled(c))))
     /\ WF_lvars(SettlesEnd) /\ WF_lvars(Tells) /\ WF_lvars(StoresOwed)
     /\ WF_lvars(Hears) /\ \A o \in Orders : WF_lvars(Begins(o))
