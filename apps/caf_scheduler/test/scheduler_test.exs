@@ -80,9 +80,9 @@ defmodule CodingAgentFramework.SchedulerTest do
              Enum.filter(Scheduler.leases(s), &(&1.outcome == "granted"))
   end
 
-  # F-722: an agent's lease waits are its runs' queued requests, by module, and the time its
-  # latest wait was answered. Work of another holder kind, or another module, is not its wait.
-  test "an agent's waits name its queued runs and its last wait's answer", ctx do
+  # F-722, F-918: a run is open while its request is queued or its lease held. Work of another
+  # holder kind is no run, and another module's is not the agent's.
+  test "the open runs are the queued ones and the held ones, and the last one's end", ctx do
     holders = %{"work" => &owner(ctx.work, &1), "run" => &owner(ctx.work, &1)}
     s = start(ctx.opts, queue_bound: 4, holders: holders)
 
@@ -95,27 +95,26 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert {:queued, _} = Scheduler.request(s, run.("run:a", "fix-1"))
     assert {:queued, _} = Scheduler.request(s, run.("run:b", "fix-2"))
 
-    assert %{queued: [%{id: "run:a", class: :heavy, place: place}], answered: nil} =
-             Scheduler.waits(s, "fix-1")
-
-    # The place is the queue's own position, which rotates between modules; it is read, not fixed.
-    assert is_integer(place) and place > 0
+    a = %{id: "run:a", module: "fix-1", state: :queued, caller: "run:a"}
+    assert Scheduler.open_runs(s, module: "fix-1") == {:ok, %{open: [a], ended: nil}}
+    assert {:ok, %{open: [_, _], ended: nil}} = Scheduler.open_runs(s)
 
     ended(ctx, s, "w")
     assert_receive {:lease, "x", {:ok, _}}
     ended(ctx, s, "x")
     # The queue rotates between modules, so either run may be granted first.
-    assert_receive {:lease, first, {:ok, %{decided_at: first_at}}}
-                   when first in ["run:a", "run:b"]
-
+    assert_receive {:lease, first, {:ok, _}} when first in ["run:a", "run:b"]
     [second] = ["run:a", "run:b"] -- [first]
     module = %{"run:a" => "fix-1", "run:b" => "fix-2"}
-    assert %{queued: [], answered: ^first_at} = Scheduler.waits(s, module[first])
-    assert %{queued: [%{id: ^second}], answered: nil} = Scheduler.waits(s, module[second])
+    open = &Scheduler.open_runs(s, module: module[&1])
+    assert {:ok, %{open: [%{id: ^first, state: :held}], ended: nil}} = open.(first)
+    assert {:ok, %{open: [%{id: ^second, state: :queued}], ended: nil}} = open.(second)
 
     ended(ctx, s, first)
-    assert_receive {:lease, ^second, {:ok, %{decided_at: second_at}}}
-    assert %{queued: [], answered: ^second_at} = Scheduler.waits(s, module[second])
+    assert_receive {:lease, ^second, {:ok, _}}
+    assert %{released_at: at} = Enum.find(Scheduler.leases(s), &(&1.request_id == first))
+    assert open.(first) == {:ok, %{open: [], ended: at}}
+    assert {:ok, %{open: [%{id: ^second, state: :held}]}} = open.(second)
   end
 
   test "after a restart the reclaimer releases only ended work; starting work is live", ctx do

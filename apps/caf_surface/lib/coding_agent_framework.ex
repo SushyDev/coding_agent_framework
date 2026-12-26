@@ -499,9 +499,15 @@ defmodule CodingAgentFramework do
     end
   end
 
-  defp commands(instance, agent) do
+  defp commands(instance, agent, timeout \\ 5_000) do
     backgrounds = {:via, Elixir.Registry, {names(instance), :backgrounds}}
-    Backgrounds.running(backgrounds, agent, timeout: 5_000)
+    Backgrounds.running(backgrounds, agent, timeout: timeout)
+  end
+
+  # The parts that `Runs.Open` reads, for the notices of a command and of a stalled delegate.
+  defp open_runs(c, pid) do
+    commands = &commands(c.instance, &1, &2)
+    %{scheduler: pid.(:scheduler), follow: pid.(:runs_follow), commands: commands}
   end
 
   @doc """
@@ -1476,7 +1482,8 @@ defmodule CodingAgentFramework do
   until a `Stop` lists it, so no rows does not mean that none runs. `Operator.stop_background/4` ends one:
   `cancels_run` says before it whether a `caf-run` run ends too, and `stop` where a stop is.
   `Operator.keep_background/5` keeps one until a time. A main session's row with `named` at 2 or more
-  has run past its second bound: no message tells the operator so, only this row and its cue.
+  was named twice: no message tells the operator so, only this row and its cue. One with `run`
+  `"open"` waits for a run or its job, and is not named meanwhile (F-918).
   Answers `{:ok, rows}`, `{:refused, :no_instance}`, or `{:unknown, reason}`.
 
       {:ok, [%{agent: "app-main", task: "b12", command: "mix test", owner: "a3f", pid: 4242}]} =
@@ -2654,6 +2661,7 @@ defmodule CodingAgentFramework do
          {
            Delegates,
            # A headless turn that ends on a lost login marks its account (F-570).
+           # `runs:` finds its parts at each call: they start after this one (F-918).
            host: host,
            name_room: Config.name_room(c).agent,
            db: db,
@@ -2676,6 +2684,7 @@ defmodule CodingAgentFramework do
            acts: pid.(:acts),
            start_id: w.start_id,
            scheduler: pid.(:scheduler),
+           runs: &Runs.Open.agent(open_runs(c, pid), &1, timeout: &2),
            lease: c.lease,
            usable: usable(c, w, pid),
            logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
@@ -2922,6 +2931,7 @@ defmodule CodingAgentFramework do
             notify: notify,
             caf_run: Runs.wrapper(w.runs),
             runs: &Runs.Follow.called(pid.(:runs_follow), &1),
+            open_runs: &Runs.Open.callers(open_runs(c, pid), &1),
             name: {:via, Elixir.Registry, {names(c.instance), :backgrounds}}
           ] ++ place_every(c)}
        end},

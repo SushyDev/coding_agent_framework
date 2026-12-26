@@ -25,8 +25,12 @@ defmodule CodingAgentFramework.Backgrounds.Table do
   when its session's process was first read gone while it ran. `own_told` is when the agent was
   told that such a command counts as the session's own.
 
-  `named` is the number of the last bound it was named at, at `named_at` (1 is the first), nil
-  before that. `kept_until` is when its last keep ends, asked by `kept_by` for `kept_why`.
+  `named` is how often it was named, last at `named_at`, nil before the first. `kept_until` is when
+  its last keep ends, asked by `kept_by` for `kept_why`.
+
+  `run` is what the last look read of the runs its `caf-run` clients asked for: `open`, `unread`
+  (no answer), `over`, or nil while none was ever read open or unread. `run_at` is when that last
+  changed, from which its bound counts (`BackgroundOwner.tla`'s `row` and `base`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "backgrounds.db")
       iex> {:ok, db} = CodingAgentFramework.Backgrounds.Table.open(path)
@@ -46,7 +50,7 @@ defmodule CodingAgentFramework.Backgrounds.Table do
   @columns ~w(id host agent session task owner owner_type tool_use_id kind command output pid
               proc_start unread session_pid session_start started_at parked_at noted woke
               ended_at boot cancels_run stop stop_by stop_at stop_round stop_found found left_at
-              own_told named named_at kept_until kept_by kept_why)a
+              own_told named named_at kept_until kept_by kept_why run run_at)a
   @added [
     backgrounds: [
       "boot TEXT",
@@ -63,7 +67,9 @@ defmodule CodingAgentFramework.Backgrounds.Table do
       "named_at INTEGER",
       "kept_until INTEGER",
       "kept_by TEXT",
-      "kept_why TEXT"
+      "kept_why TEXT",
+      "run TEXT",
+      "run_at INTEGER"
     ]
   ]
   @schema """

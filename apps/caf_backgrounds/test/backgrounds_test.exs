@@ -140,7 +140,9 @@ defmodule CodingAgentFramework.BackgroundsTest do
              named_at: nil,
              kept_until: nil,
              kept_by: nil,
-             kept_why: nil
+             kept_why: nil,
+             run: nil,
+             run_at: nil
            }
 
     assert_received {:cue, %{topic: "backgrounds", ids: [_]}}
@@ -508,10 +510,15 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert at == @t0 + 120 * @min
     assert notices() == [{"app-main", "b1:bound:2", false}]
 
-    # The bounds of 4 h and 8 h passed while the part was down: one notice.
+    # Seven hours passed while the part was down: one notice, and the next 4 h after it.
     :ok = stop_supervised(Backgrounds)
     pass(ctx, 7 * 60 * @min)
     ctx = %{ctx | part: start_supervised!({Backgrounds, ctx.opts})}
+    assert [%{named: 3}] = running(ctx)
+    assert notices() == [{"app-main", "b1:bound:3", false}]
+    pass(ctx, 4 * 60 * @min - 1)
+    assert [%{named: 3}] = running(ctx)
+    pass(ctx, 1)
     assert [%{named: 4}] = running(ctx)
     assert notices() == [{"app-main", "b1:bound:4", false}]
   end
@@ -563,9 +570,9 @@ defmodule CodingAgentFramework.BackgroundsTest do
     assert notices() == []
 
     pass(ctx, 1)
-    assert [%{named: 3}] = running(ctx)
+    assert [%{named: 1}] = running(ctx)
 
-    assert notices() == [{"app-main", "b1:late", true}, {"app-main", "b1:bound:3", false}]
+    assert notices() == [{"app-main", "b1:late", true}, {"app-main", "b1:bound:1", false}]
   end
 
   test "a Monitor is named, and a command whose process was not found is not", ctx do
@@ -574,5 +581,126 @@ defmodule CodingAgentFramework.BackgroundsTest do
     pass(ctx, 60 * @min)
     assert [%{task: "m1", named: 1}, %{task: "b1", named: 0, unread: "not_found"}] = running(ctx)
     assert notices() == [{"app-main", "m1:bound:1", false}]
+  end
+
+  # F-918, `BackgroundOwner.tla`'s part `runs`: a command whose `caf-run` client waits for a run.
+  describe "a command with a run" do
+    # The command is a shell that runs the test's own `caf-run` file, which waits as a client does.
+    # `said` is what the runs' reader answers of any caller, and each ask is told to the test.
+    setup ctx do
+      test = self()
+      file = Path.join(ctx.dir, "caf-run")
+      File.write!(file, "#!#{program!(:sh)}\nread -r _\n")
+      File.chmod!(file, 0o755)
+      said = start_supervised!({Agent, fn -> :open end}, id: :said)
+
+      read = fn callers ->
+        send(test, {:asked, callers})
+        Map.new(callers, &{&1, Agent.get(said, fn answer -> answer end)})
+      end
+
+      :ok = stop_supervised(Backgrounds)
+      opts = Keyword.merge(ctx.opts, caf_run: file, open_runs: read)
+      ctx = Map.merge(ctx, %{opts: opts, said: said, client: file})
+      Map.put(ctx, :part, start_supervised!({Backgrounds, opts}))
+    end
+
+    defp runs_client(ctx, task) do
+      script = ~S(exec 3>&1 >"$1"; echo up >&3; "$2"; read -r _)
+      args = ["-c", script, "command", output(ctx, task), ctx.client]
+      port = Port.open({:spawn_executable, program!(:sh)}, [:binary, args: args])
+      assert_receive {^port, {:data, "up\n"}}, scaled(5_000)
+      started(ctx, task, nil)
+
+      # The client starts a moment after its shell said so.
+      await(fn ->
+        case Enum.find(running(ctx), &(&1.task == task)) do
+          %{cancels_run: true} = row -> {:ok, row}
+          row -> {:not_yet, row}
+        end
+      end)
+
+      port
+    end
+
+    defp say(ctx, answer), do: Agent.update(ctx.said, fn _ -> answer end)
+
+    defp restarts(ctx) do
+      :ok = stop_supervised(Backgrounds)
+      %{ctx | part: start_supervised!({Backgrounds, ctx.opts})}
+    end
+
+    defp asks do
+      receive do
+        {:asked, callers} -> [callers | asks()]
+      after
+        0 -> []
+      end
+    end
+
+    test "WaitNamed, RestartForgets: it is not named while its run is open, then after 1 h",
+         ctx do
+      runs_client(ctx, "b1")
+      assert [%{run: "open", run_at: @t0}] = running(ctx)
+      pass(ctx, 180 * @min)
+      assert [%{run: "open", named: 0}] = running(ctx)
+      assert notices() == []
+
+      # Its run ends while the part is down: the hour counts from the first look after that.
+      say(ctx, :over)
+      ctx = restarts(ctx)
+      at = now(ctx)
+      assert [%{run: "over", run_at: ^at, named: 0}] = running(ctx)
+      pass(ctx, 60 * @min - 1)
+      assert [%{named: 0}] = running(ctx)
+      assert notices() == []
+      pass(ctx, 1)
+      assert [%{named: 1}] = running(ctx)
+      assert_received {:told, "app-main", text, "background:s1:b1:bound:1", false}
+      assert text =~ "has run for 240 min"
+      assert text =~ "Its run was read over at "
+      assert text =~ "If you do not have a tool named here, call `reload_tools` once."
+    end
+
+    test "SilentWaits, SilentTells: with no answer the hour starts again once, and it says so",
+         ctx do
+      runs_client(ctx, "b1")
+      assert [%{run: "open"}] = running(ctx)
+      pass(ctx, 180 * @min)
+      say(ctx, :unread)
+      at = now(ctx)
+      assert [%{run: "unread", run_at: ^at, named: 0}] = running(ctx)
+      pass(ctx, 60 * @min - 1)
+      assert [%{run: "unread", run_at: ^at, named: 0}] = running(ctx)
+      pass(ctx, 1)
+      assert [%{named: 1}] = running(ctx)
+      assert_received {:told, "app-main", text, "background:s1:b1:bound:1", false}
+      assert text =~ "Whether that waits or goes on is not known"
+
+      # SilentThenOver: the first answer after it gives a full hour. Then no answer changes nothing.
+      pass(ctx, 59 * @min)
+      say(ctx, :over)
+      at = now(ctx)
+      assert [%{run: "over", run_at: ^at}] = running(ctx)
+      pass(ctx, 30 * @min)
+      say(ctx, :unread)
+      assert [%{run: "over", run_at: ^at, named: 1}] = running(ctx)
+      pass(ctx, 30 * @min)
+      assert [%{named: 2}] = running(ctx)
+      assert notices() == [{"app-main", "b1:bound:2", false}]
+    end
+
+    test "one look asks once for all clients, and a command with none asks nothing", ctx do
+      starts(ctx, "b0", nil)
+      check(ctx)
+      assert asks() == []
+      runs_client(ctx, "b1")
+      runs_client(ctx, "b2")
+      asks()
+      assert [%{run: nil}, %{run: "open"}, %{run: "open"}] = running(ctx)
+      assert [[one, two]] = asks()
+      assert one != two
+      assert one =~ ~r/\A\d+ \S/
+    end
   end
 end

@@ -102,9 +102,9 @@ defmodule CodingAgentFramework.Delegates do
   `stall_bound:`, is told to its parent once per stall, under `stall:<host>:<row id>:<offset>`.
   The notice names what the read saw: a turn running, background work still open, a
   permission request held, or rows to it waiting. A delegate that makes progress is never told.
-  A delegate whose run waits in the `Scheduler`'s queue waits, it is not stalled (F-722,
-  `Watchdog.tla`'s WaitNotStall): while `Scheduler.waits/3` holds a queued ask of its name it
-  has no stall state, and the stall and open bounds count from that wait's answer.
+  A delegate whose run waits in the queue, or whose job goes on, is not stalled (F-722, F-918,
+  `Watchdog.tla`'s WaitNotStall): while `runs:` names an open run of it, it has no stall state,
+  and the stall and open bounds count from that run's end.
 
   **A turn of its own after its report** (F-155, `Delegate.tla`'s TurnToldOnce, TurnNotReport
   and TurnNoticed): a background command of the delegate's own wakes it, and the turn answers
@@ -337,6 +337,8 @@ defmodule CodingAgentFramework.Delegates do
   `end_bound:` (ms, default 600 000), how long a finished delegate stays quiet before it ends
   by itself (F-437). With `open_bound:` (ms, default 14 400 000), how long an interactive delegate's report chain may stay open with
   background work before its row is settled with a notice in place of a report (F-543). With
+  `runs:`, a function of a delegate's name and a time in ms that answers as `Runs.Open.agent/3`,
+  the time an open run of it takes counts for neither bound (F-918); with none, no run is seen. With
   `logged_out:`, `fn account, :expired | :logged_out -> :ok | refusal end` (the app's
   `Logins.lost/4`), a headless turn that ends on a lost login marks its account (F-570): a
   `{:unknown, _}` answer leaves the row running, to mark again at the next cue; with none, the
@@ -834,6 +836,7 @@ defmodule CodingAgentFramework.Delegates do
           acts: Keyword.get(opts, :acts),
           start_id: Keyword.get(opts, :start_id),
           scheduler: Keyword.get(opts, :scheduler),
+          runs: Keyword.get(opts, :runs),
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
           margin: Keyword.get(opts, :limit_margin, @margin),
           default_effort: Keyword.get(opts, :default_effort, @default_effort),
@@ -2785,8 +2788,8 @@ defmodule CodingAgentFramework.Delegates do
   defp idle_bound(s, :idle), do: s.idle_bound
   defp idle_bound(s, :stall), do: s.stall_bound
 
-  # A due row that waits for a lease keeps its time and is told nothing.
-  defp idle_entry(s, row, _agent, {:wait, offset, _queued}, now) do
+  # A due row with an open run keeps its time and is told nothing.
+  defp idle_entry(s, row, _agent, {:wait, offset, _open}, now) do
     key = {:stall, offset}
     {since, _told} = seen(s, row, key)
     %{key: key, since: since || now, told: false, waits: true, at: now + @rest}
@@ -2813,7 +2816,7 @@ defmodule CodingAgentFramework.Delegates do
 
     {since, told} = seen(s, row, key)
 
-    # F-722: a wait answered after the first read moves the start to its answer.
+    # F-722: a run that ended after the first read moves the start to its end.
     start = Enum.max([since || now, min(after_wait(why), now)])
 
     # The bound's end is kept for the one wake (F-860b). A notice `Mailbox` refused, as for a
@@ -2879,26 +2882,25 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # F-722 (`Watchdog.tla`'s WaitNotStall): a delegate whose run waits in the `Scheduler`'s queue
-  # waits, it is not stalled, so it has no stall state (`{:wait, offset, queued}`, never told).
-  # Otherwise its stall counts from its last wait's answer (`after`), if that came later.
+  # F-722, F-918 (`Watchdog.tla`'s WaitNotStall): a delegate whose run waits in the queue, or
+  # whose job goes on, is not stalled, so it has no stall state (`{:wait, offset, open}`, never
+  # told). Otherwise its stall counts from its last run's end (`after`), if that came later.
   defp waited(_s, _row, offset, why, files) when is_map(files), do: {:stall, offset, why}
 
   defp waited(s, row, offset, why, :now) do
-    case lease_wait(s, row) do
-      {:ok, %{queued: [_ | _] = queued}} -> {:wait, offset, queued}
-      {:ok, %{answered: at}} -> {:stall, offset, Map.put(why, :after, at)}
+    case open_runs(s, row) do
+      {:ok, %{open: [_ | _] = open}} -> {:wait, offset, open}
+      {:ok, %{ended: at}} -> {:stall, offset, Map.put(why, :after, at)}
       :unread -> :unread
     end
   end
 
-  # What the `Scheduler` holds of the delegate's lease waits: a run's request names the agent as
-  # its module (`Scheduler.waits/3`). With no `scheduler:` no run waits on it.
-  defp lease_wait(%{scheduler: nil}, _row), do: {:ok, %{queued: [], answered: nil}}
+  # The delegate's open runs, by the one reader that `Backgrounds` uses too (`Runs.Open`).
+  defp open_runs(%{runs: nil}, _row), do: {:ok, %{open: [], ended: nil}}
 
-  defp lease_wait(s, row) do
-    case bounded(s, :scheduler_waits, &Scheduler.waits(s.scheduler, row.name, timeout: &1)) do
-      %{queued: _, answered: _} = waits -> {:ok, waits}
+  defp open_runs(s, row) do
+    case bounded(s, :open_runs, &s.runs.(row.name, &1)) do
+      {:ok, runs} -> {:ok, runs}
       _unread -> heard(:unread)
     end
   end
@@ -3784,22 +3786,22 @@ defmodule CodingAgentFramework.Delegates do
   # with the framework's notice, which names the work and holds the last reply, never as the
   # report. A later turn of the chain starts the bound again. One wake at the bound; not a poll.
   #
-  # F-722 (`Watchdog.tla`'s WaitNotStall): the time its run waited in the `Scheduler`'s queue
-  # does not count. While a run of its waits there the bound starts again at each read, and
-  # after the wait it runs from the wait's answer. A wait not read decides nothing.
+  # F-722, F-918 (`Watchdog.tla`'s WaitNotStall): the time its run waited or went on does not
+  # count. While a run of its is open the bound starts again at each read, and then it counts
+  # from the run's end. A read with no answer decides nothing.
   defp open_bound(s, row, reply, open, {:ok, turn}) do
     now = s.clock.()
 
-    case lease_wait(s, row) do
-      # Asked again after `@rest`: the wait's answer starts the bound again.
-      {:ok, %{queued: [_ | _]}} -> elem(open_since(s, row, reply, turn, {:waits, now}), 0)
-      {:ok, %{answered: at}} -> open_settle(s, row, reply, open, turn, min(at || 0, now))
+    case open_runs(s, row) do
+      # Asked again after `@rest`: the run's end starts the bound again.
+      {:ok, %{open: [_ | _]}} -> elem(open_since(s, row, reply, turn, {:waits, now}), 0)
+      {:ok, %{ended: at}} -> open_settle(s, row, reply, open, turn, min(at || 0, now))
       :unread -> s
     end
   end
 
-  defp open_settle(s, row, reply, open, turn, answered) do
-    {s, since} = open_since(s, row, reply, turn, answered)
+  defp open_settle(s, row, reply, open, turn, ended) do
+    {s, since} = open_since(s, row, reply, turn, ended)
 
     if s.clock.() - since >= s.open_bound do
       notice = open_notice(row, reply, open, {:bound, s.open_bound})
@@ -3812,8 +3814,8 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # The bound's start for the chain's latest open turn: this process's first read of it, or
-  # `from` when that is later (a wait's answer, or now while a run waits). The bound's end is
-  # kept for the one wake; while a run waits, `@rest` from now.
+  # `from` when that is later (a run's end, or now while one is open). The bound's end is kept
+  # for the one wake; while a run is open, `@rest` from now.
   defp open_since(s, row, reply, turn, from) do
     key = List.last(turn.progress)[:uuid] || {:open, reply}
     now = s.clock.()
@@ -3830,7 +3832,7 @@ defmodule CodingAgentFramework.Delegates do
         at -> {max(since || now, at), true}
       end
 
-    # F-877: no part tells of the wait's end, so the row's time while it waits is the next ask.
+    # F-877: no part tells of the run's end, so the row's time while it is open is the next ask.
     at = if wake, do: start + s.open_bound, else: start + @rest
     {put_in(s.open_work[row.id], %{key: key, since: start, at: at}), start}
   end

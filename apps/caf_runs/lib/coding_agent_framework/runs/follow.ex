@@ -244,6 +244,19 @@ defmodule CodingAgentFramework.Runs.Follow do
   @spec called(GenServer.server(), [String.t()]) :: {:ok, [map]} | {:unknown, term}
   def called(follow, callers), do: call(follow, {:called, callers})
 
+  @doc """
+  The runs on another host that have not ended (F-918): `{:ok, %{open: [%{id, caller, owner,
+  agent}]}}`, from their rows, or `{:unknown, reason}` past `timeout:` (#{@call} ms). `Runs.Open`
+  asks it. A run whose cancel was asked is in it until its job is over.
+
+      Runs.Follow.open_runs(follow)
+      #=> {:ok, %{open: [%{id: "run-7", caller: "4242 Thu Nov 19 01:00:00 2026", owner: "fix-1",
+      #=>   agent: "run-app"}]}}
+  """
+  @spec open_runs(GenServer.server(), keyword) :: {:ok, %{open: [map]}} | {:unknown, term}
+  def open_runs(follow, opts \\ []),
+    do: call(follow, :open_runs, Keyword.get(opts, :timeout, @call))
+
   @doc "Reads every open row nobody attached to now, as each tick does. Answers `:ok` at once."
   @spec check(GenServer.server()) :: :ok
   def check(follow), do: GenServer.cast(follow, :check)
@@ -481,6 +494,11 @@ defmodule CodingAgentFramework.Runs.Follow do
       end
 
     {:reply, {:ok, runs}, s}
+  end
+
+  def handle_call(:open_runs, _from, s) do
+    open = for row <- Table.open_rows(s.db), do: Map.take(row, [:id, :caller, :owner, :agent])
+    {:reply, {:ok, %{open: open}}, s}
   end
 
   def handle_call({:row, id}, _from, s) do
