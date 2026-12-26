@@ -275,7 +275,7 @@ defmodule CodingAgentFramework.Backgrounds do
   |---|---|
   | `{:ok, %{stopped: true, runs: runs, spared: []}}` | It was ended, as `stop/5` says it. A run that goes on is `:not_known` in `runs` |
   | `{:ok, %{gone: true}}` | Nothing of it ran |
-  | `{:refused, {:works, why}}` | It goes on: every process that was stopped was sent a SIGCONT. `why` is the look's, or `{:not_stopped, processes}`, `{:stopped, processes}` when somebody else had stopped them, `{:protected, spared}`, `{:look, why}`, `{:ended, ids}` when a run it waited for had ended before the mark, or why the host or the store did not answer |
+  | `{:refused, {:works, why}}` | It goes on: every process that was stopped was sent a SIGCONT. `why` is the look's, or `{:not_stopped, processes}`, `{:stopped, processes}` when somebody else had stopped them, `{:protected, spared}`, `{:look, why}`, `{:ended, ids}` when a run it waited for had ended before the mark, `{:queued, ids}` when one waited for a host again, or why the host or the store did not answer |
   | `{:refused, {:stop, state}}` | A stop or a cut of it is on its row already |
   | `{:refused, :no_task}`, `{:refused, {:no_pid, works}}` | As `stop/5` |
   | `{:unknown, {:still, reason}}` | Some of it may stand still. Its row keeps that, and it is let go or ended at a later check, each `retry:` ms |

@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.Backgrounds.Cut do
      `still:` ms at most.
   2. **Look.** With nothing moving, `look:` says whether the command still only waits.
   3. **Mark.** The command's row says `cut`, and then `mark:` marks the runs of its clients. It is
-     refused when one of them had ended: the command then does its work after that run.
+     refused when one of them had ended: the command then does its work after that run. It is refused
+     too when one lost its job and waits for a host again, since that place ends with its client.
   4. **KILL**, one by one from the bottom up, for `rounds:` rounds.
 
   When 1 or 2 says no, fails or passes its bound, or the mark is refused, every process that was

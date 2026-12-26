@@ -33,8 +33,9 @@ defmodule CodingAgentFramework.Backgrounds.Cuts do
 
   **What the framework checks itself**, whatever the app says (`check/3`): a wait for a run needs
   that run to be sent, and its `caf-run` client to be the only one of the command. A client with no
-  sent run has checks to do, waits for a place, or runs its command on this host. Any other wait
-  needs a command with no client at all.
+  sent run has checks to do, waits for a place, or runs its command on this host. A run whose job was
+  lost reads `queued` again while it waits for its next host. Any other wait needs a command with no
+  client at all.
   """
 
   alias CodingAgentFramework.Backgrounds.{Bounded, Processes, Stop, Tree}

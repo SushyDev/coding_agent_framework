@@ -26,7 +26,8 @@ defmodule CodingAgentFramework.Runs.Table do
   `results` is `owed`, `written` or `unwritten` for a cut run that gave data, else nil. `results_by`
   is until when they are owed (wall-clock ms), `results_text` the app's line for the agent, and
   `results_why` says why they are unwritten, or why that line was left out (`line_too_long`,
-  `line_break`, `not_text`).
+  `line_break`, `not_text`). `unsent` is 1 from a request for a job until that job, or the one before
+  it, is read running, else nil. A run whose job was lost asks again and stays `sent` meanwhile.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "runs.db")
       iex> {:ok, db} = CodingAgentFramework.Runs.Table.open(path)
@@ -38,7 +39,7 @@ defmodule CodingAgentFramework.Runs.Table do
 
   @columns ~w(id agent first_at deadline_at state line job fence key safe spec reruns missing_at
               told cut quiet_at kill_at host caller cancel owner cut_at data results results_by
-              results_text results_why)a
+              results_text results_why unsent)a
   @schema """
   CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, agent TEXT, first_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL,
@@ -46,9 +47,9 @@ defmodule CodingAgentFramework.Runs.Table do
     spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL, cut TEXT,
     quiet_at INTEGER, kill_at INTEGER, host TEXT, caller TEXT, cancel TEXT, owner TEXT,
     cut_at INTEGER, data TEXT, results TEXT, results_by INTEGER, results_text TEXT,
-    results_why TEXT);
+    results_why TEXT, unsent INTEGER);
   """
-  # F-562, F-715, F-879, F-888: a file made before them gains the columns.
+  # F-562, F-715, F-879, F-888, F-924: a file made before them gains the columns.
   @added [
     runs: [
       "cut TEXT",
@@ -63,7 +64,8 @@ defmodule CodingAgentFramework.Runs.Table do
       "results TEXT",
       "results_by INTEGER",
       "results_text TEXT",
-      "results_why TEXT"
+      "results_why TEXT",
+      "unsent INTEGER"
     ]
   ]
 

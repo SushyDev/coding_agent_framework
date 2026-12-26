@@ -1060,7 +1060,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     follow = quiet_follow(c, "run-t4", answer)
     spec = %{where: %{host: "box"}, worktree: c.wt, argv: ["mix", "test"], opts: []}
     :ok = Runs.Follow.job(follow, "run-t4", "run-t4-2", spec)
-    assert {:ok, %{job: "run-t4-2"}} = Runs.Follow.row(follow, "run-t4")
+    assert {:ok, %{job: "run-t4-2", unsent: 1}} = Runs.Follow.row(follow, "run-t4")
 
     assert_receive {:asked, {:get, "run-t4-1"}, _}, 10_000
     refute_received {:asked, {:get, "run-t4-2"}, _}

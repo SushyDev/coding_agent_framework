@@ -1298,7 +1298,9 @@ no row keeps it. A command is work until one of two rules says that it waits:
   in a process of its own. No answer, or any other, is `unknown`, which holds a move as work does.
 
 The framework checks both. A wait for a run needs that run to be `sent`, and its client to be the only
-`caf-run` client of the command. Any other wait needs a command with no client. One ask takes many
+`caf-run` client of the command. A run whose job was lost waits for a host again, and its place in that queue
+ends with its client. `Runs.Follow.called/2` says `queued` of it until its next job is read running, or it
+follows the lost one again, so its command holds the move (F-924). Any other wait needs a command with no client. One ask takes many
 commands, in one time for all. The answer is old at once, so nothing is ended by it: a cut looks again
 once the command stands still (`Break_ScriptCut_NoLook`).
 
@@ -1355,8 +1357,9 @@ would run the client's trap, which cancels the run. So `Backgrounds.Cut` sends n
    finds all of them stopped. After 10 s the command goes on, and the answer names those that did not stop.
 2. **Look.** With nothing moving, the caller's `look` says whether the command still only waits. It has 5 s.
 3. **Mark.** The command's row says `cut`, and then `Runs.Follow.mark_cut/2` marks its runs (`cut_at`).
-   It refuses, and marks none, when one of them had ended: its end may be told already. All marks are one
-   write, so a crash leaves all of these runs marked or none.
+   It refuses, and marks none, when one of them had ended: its end may be told already. It refuses too when
+   one waits for a host again, which the look may have missed (F-924). All marks are one write, so a crash
+   leaves all of these runs marked or none.
 4. **KILL**, one by one from the bottom up, for at most three rounds.
 
 When 1, 2 or 3 says no, each process gets SIGCONT, from the bottom up, and the answer is a refusal that says
@@ -8716,13 +8719,14 @@ runs and its run goes on (`MoveKeepsRun`, Break `MoveTermsToo`).
 `ScriptCut.tla` (F-888, `Backgrounds.Cut`) models a move that cuts an app's script which waits for its run,
 and the results that the app then writes in its place (`Runs.Results`). The cut stops the command's processes where they stand,
 looks whether the wrapper is still there, marks the run's row, and only then sends KILL. A run that ended
-first is not marked, and the script goes on. The callback is
+first is not marked, and the script goes on. Nor is a run that lost its job and waits for a host again, so
+the move never ends that place (`PlaceIsKept`, F-924). The callback is
 owed on that row, with one deadline, and may run twice. It checks that only one of the two writes
 (`OneWriter`), that no script goes on from a wrapper the move ended (`SeesNoCut`) or is cut at its results
 (`WorkIsNotCut`), that the run is kept, that nothing stays stopped, and that the agent is woken with a true
 word. Breaks: `NoStill`, `WrapperFirst`, `NoLook`, `KillFirst`, `MarkFirst`, `ParentFirst`, `ContFirst`,
 `LeftStill`, `NoStillBound`, `ContStopped`, `AlwaysCallback`, `WakeFirst`, `NoDeadline`,
-`OwedInMemory`, `SaidWritten`, `MarkEnded`, `MarkTold` and `FollowTells`.
+`OwedInMemory`, `SaidWritten`, `MarkEnded`, `MarkTold`, `MarkAsks` and `FollowTells`.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
