@@ -1307,7 +1307,8 @@ gave, once its `caf-run` ended. A cut script writes nothing, so the app does it.
 app needs for that as it starts the run: `caf-run --data <text>`, one line of UTF-8, 2 000 bytes at most,
 which is kept on the run's row.
 
-- **Owed.** The write of a cut run's end also says `results = owed`, with a deadline 5 min later. It does so only for a run with data, and when the app's `cuts` has `results/2`.
+- **Owed.** The write of a cut run's end also says `results = owed`, with a deadline 5 min later. It does so
+  only for a run with data, and when the app's `cuts` has `results/2`.
 - **Written.** `Runs.Results` copies the job's whole log to a file, and calls `results/2` with the run's exit,
   data, fetched paths and that file. A log that cannot be read, or one over 256 MiB (`:too_large`), is said to
   the app, which is still called.
@@ -1354,7 +1355,8 @@ would run the client's trap, which cancels the run. So `Backgrounds.Cut` sends n
    finds all of them stopped. After 10 s the command goes on, and the answer names those that did not stop.
 2. **Look.** With nothing moving, the caller's `look` says whether the command still only waits. It has 5 s.
 3. **Mark.** The command's row says `cut`, and then `Runs.Follow.mark_cut/2` marks its runs (`cut_at`).
-   It refuses, and marks none, when one of them had ended: its end may be told already.
+   It refuses, and marks none, when one of them had ended: its end may be told already. All marks are one
+   write, so a crash leaves all of these runs marked or none.
 4. **KILL**, one by one from the bottom up, for at most three rounds.
 
 When 1, 2 or 3 says no, each process gets SIGCONT, from the bottom up, and the answer is a refusal that says
@@ -1363,9 +1365,9 @@ asked again each 30 s. Each signal checks the pid and the start time. A stop and
 refused while the other is on the row.
 
 A restart goes on from the row. Before the look (`stilling`) the command is let go on. After it (`cut`) the
-mark is asked again, and its answer decides: the KILL follows, or the command goes on. While the framework is down, a command in step 1 or 2
-stands still. So `Backgrounds.LetGo` starts right after the instance's `Registry`, before every slower part,
-and sends the SIGCONT before the start goes on.
+mark is asked again, and its answer decides: the KILL follows, or the command goes on. While the framework
+is down, a command in step 1 or 2 stands still. So `Backgrounds.LetGo` starts right after the
+instance's `Registry`, before every slower part, and sends the SIGCONT before the start goes on.
 
 **A held wait** (F-888, `HeldWait.tla`). An agent that waits in a shell of its own session keeps that
 session from a move. `Waits` (`caf_waits`, one per host) holds the wait instead: one row in the table

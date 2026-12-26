@@ -270,8 +270,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   @doc """
   Marks each run whose caf-run is one of `callers` as cut (F-888, `ScriptCut.tla`'s `Mark`): a move
   ends the command that waited for it, so nothing of that command reads its end. The run goes on.
-  The first mark's time stays (`cut_at`). Answers `:ok`, also when no run has such a caller, or
-  `{:unknown, reason}`.
+  The first mark's time stays (`cut_at`). All marks are one write, so after `{:unknown, reason}` all
+  of these runs are marked or none is. Answers `:ok` also when no run has such a caller.
 
   `{:refused, {:ended, ids}}` names the runs that had ended with no mark, and then none is marked:
   their end may be told already, and the command does its work after it. A run marked before its end
@@ -556,7 +556,7 @@ defmodule CodingAgentFramework.Runs.Follow do
     rows = for %{caller: caller, cut_at: nil} = row <- Table.all(s.db), caller in callers, do: row
 
     case for %{id: id, state: state} <- rows, state in @final, do: id do
-      [] -> {:reply, :ok, Enum.reduce(rows, s, &put(&2, %{&1 | cut_at: now()}))}
+      [] -> {:reply, :ok, put_all(s, Enum.map(rows, &%{&1 | cut_at: now()}))}
       ended -> {:reply, {:refused, {:ended, ended}}, s}
     end
   end
@@ -1118,6 +1118,15 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp put(s, row) do
     :ok = Table.put(s.db, row)
     if s.notify, do: s.notify.(%{topic: "runs", ids: [row.id]})
+    s
+  end
+
+  # The cue goes out after the commit, so who reads at the cue finds what was written.
+  defp put_all(s, []), do: s
+
+  defp put_all(s, rows) do
+    :ok = Table.put_all(s.db, rows)
+    if s.notify, do: s.notify.(%{topic: "runs", ids: Enum.map(rows, & &1.id)})
     s
   end
 

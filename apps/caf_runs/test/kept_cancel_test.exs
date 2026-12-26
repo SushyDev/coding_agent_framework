@@ -7,8 +7,9 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Runs, Shell}
-  alias CodingAgentFramework.Runs.Follow
+  alias CodingAgentFramework.{Runs, Shell, Store}
+  alias CodingAgentFramework.Runs.{Follow, Table}
+  alias CodingAgentFramework.Store.Places
 
   defmodule StandIn do
     # Starts a followed run and holds its stream. It tells the test of each cancel ask, and
@@ -189,6 +190,37 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     assert :ok = Follow.mark_cut(follow, ["41 x"])
     assert {:ok, %{cut_at: ^at, state: "ended"}} = Follow.row(follow, "run-t1")
     refute_received {:jobs_cancel, _}
+  end
+
+  test "a mark that fails between two runs of one command marks neither" do
+    dir = test_dir()
+    follow = follow(dir, job("running"), [])
+    for id <- ["run-t1", "run-t2"], do: {:ok, _} = Follow.ask(follow, run(id, "41 x"))
+    {:ok, db} = Table.open(Path.join([dir, "follow", Places.file(:runs)]))
+    marks = fn -> for row <- Table.all(db), do: row.cut_at end
+
+    # The second mark fails, whichever run it is of.
+    Store.query(
+      db,
+      "CREATE TRIGGER second BEFORE INSERT ON runs WHEN NEW.cut_at IS NOT NULL AND " <>
+        "EXISTS (SELECT 1 FROM runs WHERE cut_at IS NOT NULL) " <>
+        "BEGIN SELECT RAISE(ABORT, 'no second mark'); END",
+      []
+    )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:unknown, {:exit, _}} = Follow.mark_cut(follow, ["41 x"])
+      stop_supervised!(:follow)
+    end)
+
+    assert marks.() == [nil, nil]
+
+    Store.query(db, "DROP TRIGGER second", [])
+    follow = follow(dir, job("running"), [], :again)
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+    assert [at, other] = marks.()
+    assert is_integer(at) and is_integer(other)
+    Exqlite.Sqlite3.close(db)
   end
 
   test "a cancel that gets no answer is asked once, says so, and its mark stays" do
