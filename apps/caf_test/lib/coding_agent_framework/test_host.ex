@@ -677,13 +677,20 @@ defmodule CodingAgentFramework.TestHost do
   Ends what this VM's tests left (`end_recorded/2`) and removes its directory. Each
   `test_helper.exs` calls it when the suite ends. A pid it had to end is printed: a per-test
   cleanup missed it. Last, it erases the factor `read_load!/0` read, so the next app's suite in
-  the same VM reads its own (F-930).
+  the same VM reads its own (F-930). A VM that runs several apps' suites in turn calls every
+  earlier suite's `end_vm` again at each suite's end. With the factor already erased, this
+  suite was already ended, and the call does nothing.
 
   With `CAF_KEEP_SESSIONS` set, the directory stays and its path is printed: the real and CLI
   tiers then keep their sessions for a person to read (`RealCase.end_run/1`), and their sockets
   are in it.
   """
   def end_vm do
+    if :persistent_term.get({__MODULE__, :scale}, nil) != nil, do: end_suite()
+    :ok
+  end
+
+  defp end_suite do
     case end_recorded(vm_dir()) do
       [] -> :ok
       left -> IO.puts(:stderr, "test VM ended what its tests left: #{Enum.join(left, " ")}")
@@ -694,7 +701,6 @@ defmodule CodingAgentFramework.TestHost do
       else: IO.puts(:stderr, "CAF_KEEP_SESSIONS: kept #{vm_dir()}")
 
     :persistent_term.erase({__MODULE__, :scale})
-    :ok
   end
 
   defp names?(pid, dir) do
