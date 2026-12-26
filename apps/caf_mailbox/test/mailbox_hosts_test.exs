@@ -278,8 +278,10 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   test "an outcome that is not known is told and never sent again, and what follows too", ctx do
     m = send_to(ctx, "one")
-    quiet = send_to(ctx, "a ride", wake: false)
     first = ordered()
+    # Sent once the first order is written, so it rides with the next one.
+    quiet = send_to(ctx, "a ride", wake: false)
+    assert uuids(first) == [m.uuid]
     said(ctx, first, "unknown", "power_lost")
     assert %{attempt: "power_lost"} = becomes(ctx, m, "unknown")
     assert [text] = notices(ctx)
