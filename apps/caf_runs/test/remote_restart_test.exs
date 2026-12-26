@@ -673,8 +673,10 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     :ok = :sys.resume(scheduler)
 
     # No host beats yet, so a request that was read and stands is in the queue.
-    ids = for %{id: id} <- Scheduler.waits(scheduler, "fix-1").queued, do: id
-    assert ids == ["job:run-toolu_l1-1"], "queued: #{inspect(ids)}; said: #{File.read!(err)}"
+    {:ok, %{open: open}} = Scheduler.open_runs(scheduler, module: "fix-1")
+    queued = for run <- open, do: {run.id, run.state}
+    said = "queued: #{inspect(queued)}; said: #{File.read!(err)}"
+    assert queued == [{"job:run-toolu_l1-1", :queued}], said
     read = ~r/caf-run: run-toolu_l1-1 waited \d+ s: the queue read its request at position 1\n/
     assert {:ok, _} = await(fn -> File.read(err) end, &(&1 =~ read), scaled(30_000))
 
@@ -708,7 +710,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     refute File.exists?(marker)
     assert {:ok, %{state: "refused", reason: "caller_gone"}} = row(c, "run-toolu_l2-1")
     # Read after it all, it holds nothing.
-    assert Scheduler.waits(scheduler, "fix-1").queued == []
+    assert {:ok, %{open: []}} = Scheduler.open_runs(scheduler, module: "fix-1")
     assert granted(c, "job:run-toolu_l2-1") == []
   end
 

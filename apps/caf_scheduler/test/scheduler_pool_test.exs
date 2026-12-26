@@ -275,10 +275,12 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
   test "a lease on an expired host is lost, keeps its room, and is released past the bound",
        ctx do
     beat(ctx, "a", cores: 2, free_cores: 2)
-    s = start(ctx)
-    assert {:ok, %{id: id, host: "a"}} = Scheduler.request(s, pool("r1", %{cores: 2}))
+    s = start(ctx, holders: Map.put(ctx.opts[:holders], "job", fn _ -> :live end))
+    job = pool("r1", %{cores: 2}, holder: {"job", "r1"})
+    assert {:ok, %{id: id, host: "a"}} = Scheduler.request(s, job)
     # The grant's own cue.
     assert_received {:cue, %{ids: [^id]}}
+    assert {:ok, %{open: [%{id: "r1", state: :held, caller: nil}]}} = Scheduler.open_runs(s)
 
     # Expired: the lease is marked lost, and announced.
     at(ctx, now(ctx) + 2_000)
@@ -286,6 +288,8 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert_receive {:cue, %{ids: [^id]}}
     assert %{lost_at: lost, released_at: nil} = row(s, id)
     assert lost == now(ctx)
+    # F-918: its run asks again or has its end, so a lost lease is no open run.
+    assert {:ok, %{open: []}} = Scheduler.open_runs(s)
 
     # The host answers again with its cores free: the lease still holds them, and a good beat
     # clears its mark (F-913, `LostJob.tla`'s Clear), announced once.

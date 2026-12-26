@@ -51,7 +51,7 @@
 (*   Delegates `settle_interactive` (a chain's turn with work open sends   *)
 (*             nothing; its report as before), `idle/2`, `watched`        *)
 (*             and `tell` (the watchdog, per instance, its entries         *)
-(*             in the process's state), `lease_wait` (F-722);              *)
+(*             in the process's state), `open_runs` (F-722);               *)
 (*   Runs      `Open` (whether a run of the delegate's is open, and when   *)
 (*             its last one ended: the one answer that Backgrounds uses    *)
 (*             too, F-918);                                                *)

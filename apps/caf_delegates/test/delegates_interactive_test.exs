@@ -151,12 +151,13 @@ end
 
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Waits do
   @moduledoc false
-  # Plays the `Scheduler` for a delegate's lease waits (F-877): it answers `waits` as set, and
+  # Plays `Runs.Open.agent/3` for a delegate's runs (F-877, F-918): it answers `waits` as set, and
   # tells the test of each ask.
   use GenServer
 
   def start_link({test, waits}), do: GenServer.start_link(__MODULE__, {test, waits})
   def set(standin, waits), do: GenServer.call(standin, {:set, waits})
+  def agent(standin, name, ms), do: GenServer.call(standin, {:agent, name}, ms)
 
   @impl true
   def init({test, waits}), do: {:ok, %{test: test, waits: waits}}
@@ -164,15 +165,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.Waits do
   @impl true
   def handle_call({:set, waits}, _from, s), do: {:reply, :ok, %{s | waits: waits}}
 
-  def handle_call({:waits, name}, _from, s) do
+  def handle_call({:agent, name}, _from, s) do
     send(s.test, {:asked, name})
     {:reply, s.waits, s}
   end
-
-  def handle_call(_request, _from, s), do: {:reply, {:unknown, :stand_in}, s}
-
-  @impl true
-  def handle_cast(_request, s), do: {:noreply, s}
 end
 
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Held do
@@ -2007,16 +2003,17 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ctx
   end
 
-  # F-722, `Watchdog.tla`'s WaitNotStall: the delegate's turn ended with a heavy run open whose
-  # lease ask the `Scheduler` holds queued, the one slot held by other work. It waits; it is not
-  # stalled. Past both bounds while queued, its parent is told nothing and its row stays
-  # running. Once the ask is granted, the stall and open bounds count from the grant.
-  test "a delegate whose run waits for a lease is not stalled, and its bounds count after",
+  # F-722, F-918, `Watchdog.tla`'s WaitNotStall (Breaks WaitCounts and QueueOnly): the delegate's
+  # turn ended with a heavy run open whose lease ask the `Scheduler` holds queued, the one slot
+  # held by other work. It waits; it is not stalled. Past both bounds while queued, and again
+  # while its job goes on, its parent is told nothing and its row stays running. Once the lease
+  # is released, the stall and open bounds count from there.
+  test "a delegate whose run waits or goes on is not stalled, and its bounds count after",
        ctx do
     {id, name, _u, _path} = open_turn(ctx)
     %{session_id: sid} = Agents.get(ctx.agents, name)
     {:ok, work} = Agent.start_link(fn -> %{} end)
-    # A day: longer than the four hours the test waits in the queue.
+    # A day: longer than the eight hours of the test's run.
     max_wait = 86_400_000
 
     sched =
@@ -2037,9 +2034,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert {:ok, _} = Scheduler.request(sched, run.("run:other", "other"))
     assert {:queued, %{position: 1}} = Scheduler.request(sched, run.("run:tu-1", name))
-    assert %{queued: [%{id: "run:tu-1", class: :heavy, place: 1}]} = Scheduler.waits(sched, name)
+    runs = &Scheduler.open_runs(sched, module: &1, timeout: &2)
+    assert {:ok, %{open: [%{id: "run:tu-1", state: :queued}]}} = runs.(name, 5_000)
 
-    opts = ctx.dopts ++ [stall_bound: 60_000, open_bound: 100_000, scheduler: sched]
+    opts = [stall_bound: 60_000, open_bound: 100_000, scheduler: sched, runs: runs]
+    opts = ctx.dopts ++ opts
     ctx = restart_with(ctx, opts)
     shell!(ctx, sid)
     hook!(ctx, sid)
@@ -2058,22 +2057,34 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     Agent.update(work, &Map.put(&1, "run:other", :ended))
     Scheduler.cue(sched, %{topic: "jobs"})
     assert_receive {:lease, "run:tu-1", {:ok, _}}, 5_000
-    assert %{queued: [], answered: granted} = Scheduler.waits(sched, name)
-    assert granted == ctx.dopts[:clock].()
+    assert {:ok, %{open: [%{id: "run:tu-1", state: :held}]}} = runs.(name, 5_000)
+
+    # Four hours of its job: the same.
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+    settle(ctx)
+    assert stalls(ctx) == []
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    # Its job ends, and its lease is released now.
+    Agent.update(work, &Map.put(&1, "run:tu-1", :ended))
+    Scheduler.cue(sched, %{topic: "jobs"})
+    now = ctx.dopts[:clock].()
+    over = {:ok, %{open: [], ended: now}}
+    assert {:ok, _} = await(fn -> if runs.(name, 5_000) == over, do: {:ok, over} end)
     settle(ctx)
 
     Agent.update(ctx.clock, &(&1 + 59_000))
     settle(ctx)
     assert stalls(ctx) == []
 
-    # The ask is made again a rest after the last one, at the wait's bound here.
+    # The ask is made again a rest after the last one, at the stall's bound here.
     Agent.update(ctx.clock, &(&1 + 1_000))
     settle(ctx)
     assert [%{text: text}] = stalls(ctx)
     assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
-    # 100 s from the grant, not from the turn's first read four hours ago, the open bound ends it.
+    # 100 s from the run's end, not from the turn's first read hours ago, the open bound ends it.
     Agent.update(ctx.clock, &(&1 + 40_000))
 
     assert {:ok, %{taken_by: "open_work", text: notice}} =
@@ -2082,15 +2093,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert notice =~ "no turn closed it within 100 s"
   end
 
-  # F-877, `Watchdog.tla`'s WaitNotStall: the pass asks the Scheduler of a row only once its
-  # stall bound is due, again a rest later while it waits, and tells no stall for a wait.
-  test "the pass asks for a row's lease waits only once its stall bound is due", ctx do
-    # No work open after its turn, so the open bound asks for no waits: only the pass does.
+  # F-877, `Watchdog.tla`'s WaitNotStall: the pass asks for a row's runs only once its stall
+  # bound is due, again a rest later while one is open, and tells no stall for it.
+  test "the pass asks for a row's open runs only once its stall bound is due", ctx do
+    # No work open after its turn, so the open bound asks for no runs: only the pass does.
     {id, sid} = idle_delegate(ctx, "unit/one")
     %{name: name} = Table.get(ctx.dtable, id)
-    queued = %{queued: [%{id: "run:tu-1", class: :heavy, place: 1}], answered: nil}
-    sched = start_supervised!({__MODULE__.Waits, {self(), queued}})
-    opts = [stall_bound: 60_000, scheduler: sched]
+    open = {:ok, %{open: ["run:tu-1"], ended: nil}}
+    runs = start_supervised!({__MODULE__.Waits, {self(), open}})
+    opts = [stall_bound: 60_000, runs: &__MODULE__.Waits.agent(runs, &1, &2)]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
     shell!(ctx, sid, "busy")
     hook!(ctx, sid)
@@ -2106,10 +2117,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     refute_received {:asked, ^name}
     assert stalls(ctx) == []
 
-    # Granted 30 s on: the next ask, a rest after the last, starts the bound at the grant.
-    granted = Agent.get_and_update(ctx.clock, &{&1 + 30_000, &1 + 60_000})
-    :ok = __MODULE__.Waits.set(sched, %{queued: [], answered: granted})
-    assert %{idle: %{^id => %{since: ^granted}}} = settle(ctx)
+    # Over 30 s on: the next ask, a rest after the last, starts the bound at the run's end.
+    ended = Agent.get_and_update(ctx.clock, &{&1 + 30_000, &1 + 60_000})
+    :ok = __MODULE__.Waits.set(runs, {:ok, %{open: [], ended: ended}})
+    assert %{idle: %{^id => %{since: ^ended}}} = settle(ctx)
     assert_received {:asked, ^name}
     assert stalls(ctx) == []
 

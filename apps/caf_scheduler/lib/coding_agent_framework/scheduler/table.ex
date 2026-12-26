@@ -407,15 +407,15 @@ defmodule CodingAgentFramework.Scheduler.Table do
   end
 
   @doc """
-  When the latest request of `module` whose holder is a run (`"run"` or `"job"`) was granted or
-  refused (F-722): the greatest `decided_at` of such a row, or nil. A wait that ended is such a
-  row, and so is a run granted at once, whose start is no stall either.
-  A delegate's stall and open bounds count only the time after it, so a wait is never a stall.
+  When the latest run of `module` (holder kind `"run"` or `"job"`) was over (F-722, F-918): the
+  greatest time a lease of one was released or a request of one refused, or nil. A delegate's
+  stall and open bounds count only the time after it, so a run is never a stall.
   """
-  @spec waited(db, String.t()) :: integer | nil
-  def waited(db, module) do
+  @spec run_ended(db, String.t()) :: integer | nil
+  def run_ended(db, module) do
     sql =
-      "SELECT MAX(decided_at) FROM leases WHERE module = ?1 " <>
+      "SELECT MAX(COALESCE(released_at, decided_at)) FROM leases WHERE module = ?1 " <>
+        "AND (outcome = 'refused' OR released_at IS NOT NULL) " <>
         "AND (holder LIKE '[\"run\",%' OR holder LIKE '[\"job\",%')"
 
     case Store.query(db, sql, [module]) do

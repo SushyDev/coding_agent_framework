@@ -705,20 +705,22 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   @doc """
-  An agent's lease waits (F-722): `module` is the agent's name, which a run's request names
-  (`Runs.Plug`, `Runs.Remote`). Answers `%{queued: queued, answered: at}`: `queued` each
-  request of a run (holder kind `"run"` or `"job"`) of that module the queue holds now, in
-  order, `%{id, class, place}`; `answered` the wall-clock ms on the `clock:` at which the
-  latest such request was granted or refused (`Scheduler.Table.waited/2`), or nil.
-  A delegate that waits here is not stalled, and its bounds count from `answered`.
+  The runs that wait or go on here (F-722, F-918), those of `module:` or all: `{:ok, %{open:
+  open, ended: at}}`. `open` has each request of a run (holder kind `"run"` or `"job"`) that the
+  queue holds, `state: :queued`, and each lease of one granted and not released, `state: :held`.
+  A lease marked lost is left out. Each has its `id`, `module` and `caller`, the asking wrapper's
+  `"<pid> <start>"`, nil for a job's. `ended` is the wall-clock ms on the `clock:` at which
+  `module:`'s latest such request was refused or its lease released, nil without a `module:`.
+  `Runs.Open` asks it: a delegate whose run is open is not stalled.
 
-      Scheduler.waits(s, "fix-1")
-      #=> %{queued: [%{id: "run:toolu_1", class: :heavy, place: 3}], answered: nil}
+      Scheduler.open_runs(s, module: "fix-1")
+      #=> {:ok, %{open: [%{id: "run:toolu_1", module: "fix-1", state: :queued,
+      #=>   caller: "4242 Thu Nov 19 01:00:00 2026"}], ended: nil}}
   """
-  @spec waits(GenServer.server(), String.t(), keyword) ::
-          %{queued: [map], answered: integer | nil} | {:refused, term} | {:unknown, term}
-  def waits(scheduler, module, opts \\ []) when is_binary(module),
-    do: call(scheduler, {:waits, module}, opts)
+  @spec open_runs(GenServer.server(), keyword) ::
+          {:ok, %{open: [map], ended: integer | nil}} | {:refused, term} | {:unknown, term}
+  def open_runs(scheduler, opts \\ []),
+    do: call(scheduler, {:open_runs, opts[:module]}, opts)
 
   @doc """
   Hands it a cue: each lease it monitors is asked about again, and the queue served. Answers
@@ -858,7 +860,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp read?(request) when request in [:leases, :held_hosts, :pressure, :waiting], do: true
   defp read?({:lease, _id}), do: true
   defp read?({:view, _filter}), do: true
-  defp read?({:waits, _module}), do: true
+  defp read?({:open_runs, _module}), do: true
   defp read?(_request), do: false
 
   defp handle_request({:request, req, pid, {asked, by}}, _from, s) do
@@ -1070,13 +1072,20 @@ defmodule CodingAgentFramework.Scheduler do
       }}, s}
   end
 
-  defp handle_request({:waits, module}, _from, s) do
-    queued =
-      for %{req: %{module: ^module, holder: {kind, _}} = req} = e <- s.entries,
-          kind in ["run", "job"],
-          do: %{id: req.id, class: req.class, place: position(s, e)}
+  defp handle_request({:open_runs, module}, _from, s) do
+    queued = for %{req: req} <- s.entries, do: {req.id, req.module, req.holder, :queued}
 
-    {:reply, %{queued: queued, answered: Table.waited(s.db, module)}, s}
+    held =
+      for %{lost_at: nil} = row <- Table.unreleased(s.db),
+          do: {row.request_id, row.module, row.holder, :held}
+
+    open =
+      for {id, of, {kind, key}, state} <- queued ++ held,
+          kind in ["run", "job"] and module in [nil, of],
+          do: %{id: id, module: of, state: state, caller: if(kind == "run", do: key)}
+
+    ended = if module, do: Table.run_ended(s.db, module)
+    {:reply, {:ok, %{open: open, ended: ended}}, s}
   end
 
   @impl true
