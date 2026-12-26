@@ -105,7 +105,7 @@
 (* delete never enters another device (RemoveApart: it is deleted with the *)
 (* rest, though it was never copied). The check before a first run refuses *)
 (* a tree that holds such an entry, unless the plan names it as left out   *)
-(* (F-939, `leftOut`; MoveApart: the move leaves it behind unnamed).       *)
+(* (F-939, `LeftOut`; MoveApart: the move leaves it behind unnamed).       *)
 (*                                                                         *)
 (* Encoded values (F-815): a stored value may hold a path inside an        *)
 (* encoding a text search cannot read (an Erlang term, its base64). Each   *)
@@ -140,7 +140,8 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    Break   \* "none", or the guard removed (see Breaks)
+    Break,  \* "none", or the guard removed (see Breaks)
+    LeftOut \* the trees whose entry on another device the plan leaves out (F-939)
 
 Breaks == {
     "none",
@@ -169,6 +170,7 @@ Breaks == {
 ASSUME Break \in Breaks
 
 Trees == {"t1", "t2"}
+ASSUME LeftOut \subseteq Trees
 MaxCrash == 2
 MaxWake == 1
 MaxWrite == 1
@@ -224,14 +226,13 @@ VARIABLES
     apart,    \* t -> t's old place holds an entry on another device (a mount, a btrfs
               \* subvolume), which the copy does not copy
     lostApart, \* the remove deleted such an entry: it was never copied
-    leftOut,  \* t -> the plan names t's entry on another device as left out (F-939)
     movedApart \* a tree was moved with an entry on another device the plan does not name
 
 enc == <<opaque, listed, shifted, trusted, bare>>
 
 files == <<at, tmp, firm, batch, phase, swept, begun, synced>>
 
-proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart, leftOut, movedApart>>
+proofs == <<fstype, listing, stealth, hidden, proof, apart, lostApart, movedApart>>
 
 vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
           wakes, writes, enc, files, proofs>>
@@ -335,8 +336,7 @@ Init ==
     /\ apart \in [Trees -> BOOLEAN]
     /\ \A t \in Trees : fs[t] = "same" => ~apart[t]
     /\ lostApart = FALSE
-    /\ leftOut \in [Trees -> BOOLEAN]
-    /\ \A t \in Trees : leftOut[t] => apart[t]
+    /\ \A t \in LeftOut : apart[t]
     /\ movedApart = FALSE
 
 \* The operator runs `mix caf.move --apply`.
@@ -359,7 +359,7 @@ Check ==
     /\ IF \/ live /\ ~(Break = "CheckOnce" /\ "check" \in journal)
           \/ opaque /\ Break # "CheckOpaque"
           \/ bare /\ journal \cap Steps = {} /\ Break # "CheckGitLate"
-          \/ /\ \E t \in Trees : apart[t] /\ ~leftOut[t]
+          \/ /\ \E t \in Trees : apart[t] /\ t \notin LeftOut
              /\ journal \cap Steps = {} /\ Break # "MoveApart"
        THEN /\ End
             /\ UNCHANGED journal
@@ -409,9 +409,9 @@ Move(t) ==
           /\ synced[t] \/ Break \in {"CopyUnsynced", "CopyRenamedFirst"}
           /\ loc' = [loc EXCEPT ![t] = "both"]
           /\ UNCHANGED <<synced, listing, stealth>>
-    /\ movedApart' = (movedApart \/ (apart[t] /\ ~leftOut[t]))
+    /\ movedApart' = (movedApart \/ (apart[t] /\ t \notin LeftOut))
     /\ UNCHANGED <<at, tmp, firm, batch, phase, swept, begun, fstype, hidden, proof, apart,
-                   lostApart, leftOut>>
+                   lostApart>>
     /\ UNCHANGED <<enc, fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
                    crashes, wakes, writes>>
 
@@ -573,7 +573,7 @@ Remove(t) ==
           \/ apart[t] /\ Break # "RemoveApart"
        THEN /\ End
             /\ UNCHANGED files
-            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart, leftOut,
+            /\ UNCHANGED <<enc, loc, extra, lostWrite, hidden, apart, lostApart,
                            movedApart>>
        ELSE /\ loc' = [loc EXCEPT ![t] = CASE loc[t] = "both" -> "new"
                                            [] loc[t] = "partial" -> "lost"
@@ -583,7 +583,7 @@ Remove(t) ==
             /\ lostWrite' = (lostWrite \/ extra[t])
             /\ apart' = [apart EXCEPT ![t] = FALSE]
             /\ lostApart' = (lostApart \/ apart[t])
-            /\ UNCHANGED <<leftOut, movedApart>>
+            /\ UNCHANGED movedApart
             /\ UNCHANGED files
             /\ UNCHANGED <<enc, pc, held>>
     /\ UNCHANGED files
@@ -687,7 +687,7 @@ WriteOld(t) ==
     /\ hidden' = [hidden EXCEPT ![t] = stealth[t] /\ loc[t] = "both"]
     /\ writes' = writes + 1
     /\ UNCHANGED files
-    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart, leftOut, movedApart>>
+    /\ UNCHANGED <<fstype, listing, stealth, proof, apart, lostApart, movedApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes>>
 
@@ -702,7 +702,7 @@ Clear(t) ==
     /\ proof' = [proof EXCEPT ![t] = "digest"]
     /\ UNCHANGED files
     /\ apart' = [apart EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<fstype, listing, stealth, lostApart, leftOut, movedApart>>
+    /\ UNCHANGED <<fstype, listing, stealth, lostApart, movedApart>>
     /\ UNCHANGED <<enc, fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite,
                    crashes, wakes, writes>>
 
@@ -797,7 +797,6 @@ TypeOK ==
     /\ proof \in [Trees -> {"ctime", "digest"}]
     /\ apart \in [Trees -> BOOLEAN]
     /\ lostApart \in BOOLEAN
-    /\ leftOut \in [Trees -> BOOLEAN]
     /\ movedApart \in BOOLEAN
 
 \* A copy across filesystems begins only after the old place was listed and then synced.
