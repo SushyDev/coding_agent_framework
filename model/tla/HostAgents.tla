@@ -20,6 +20,13 @@
 (*    outcome and no row yet. Each order with no outcome is unknown. An    *)
 (*    end goes out for what may be left there. Only an `agent` fact ends   *)
 (*    "lost".                                                              *)
+(* 7. A run that may live is shown, under any fence. The last end stands   *)
+(*    beside the state: a give-up clears the state and leaves it. A lost   *)
+(*    store makes it `left`: a process may be there that the node knows    *)
+(*    nothing of. No end and no `gone` says anything of that one. Only a   *)
+(*    start that is done ends `left`: a start is refused while a process   *)
+(*    answers under the agent's name, known to the node or not. A refused  *)
+(*    end takes away no `unknown` either.                                  *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Sessions.Hosts, in the callbacks `apply:`   *)
 (* and `lost:` of CodingAgentFramework.Link.                               *)
@@ -57,7 +64,10 @@ Breaks == {
     "GoneStays",      \* `gone` of an earlier run stays on the row of the next
     "LostSilent",     \* a lost store changes no row
     "LostByRow",      \* whether an agent is lost is read from its row alone
-    "LostStays"       \* an agent that runs again still reads as lost
+    "LostStays",      \* an agent that runs again still reads as lost
+    "LeftUnsaid",     \* a lost store leaves the last end as it was
+    "RefusedHides",   \* an end that was refused takes the place of `left`
+    "EndHides"        \* an end that is done, or a `gone`, takes the place of `left`
 }
 
 ASSUME Break \in Breaks /\ GivesUp \in BOOLEAN
@@ -71,6 +81,9 @@ VARIABLES
     given,  \* a person gave it up
     row,    \* [st: the state, run: the run it is of, gone: that run was told gone]
     lost,   \* the agent is shown as lost
+    ended,  \* [v: how the last end went, or "none"; f: its fence]. "left" is the `unknown` of a
+            \* lost store
+    base,   \* the orders written before the store was lost: their numbers say nothing now
     kept,   \* the turns kept, each <<run, number>>
     mine,   \* those taken as the agent's
     \* the facts on their way, oldest first: [k, f, o: the order or the run, v]
@@ -85,12 +98,13 @@ VARIABLES
     tgone,  \* the run last told gone, or 0
     \* bounds and ghosts
     wipes,
+    behind, \* a process of a lost store lives, and the node does not know of it
     told,   \* the turns written as facts, less those a lost store took
     goneOf  \* the runs whose `gone` was applied
 
-inst == <<ords, out, fence, given, row, lost, kept, mine>>
+inst == <<ords, out, fence, given, row, lost, ended, base, kept, mine>>
 node == <<taken, nrow, owed, turns, tstate, tturns, tgone>>
-ghosts == <<wipes, told, goneOf>>
+ghosts == <<wipes, behind, told, goneOf>>
 vars == <<inst, facts, node, ghosts>>
 
 MaxOrd == 2 * MaxStarts + MaxWipes
@@ -100,14 +114,15 @@ NoRun == [st |-> "none", run |-> 0, out |-> "none"]
 States == {"none", "starting", "unknown", "running", "stopped", "refused"}
 Living == {"starting", "unknown", "running"}
 Outcomes == {"none", "done", "refused", "unknown"}
+NoEnd == [v |-> "none", f |-> 0]
 
 Init ==
     /\ ords = <<>> /\ out = [o \in Ords |-> "none"] /\ fence = 1 /\ given = FALSE
-    /\ row = NoRow /\ lost = FALSE /\ kept = {} /\ mine = {}
+    /\ row = NoRow /\ lost = FALSE /\ ended = NoEnd /\ base = 0 /\ kept = {} /\ mine = {}
     /\ facts = <<>>
     /\ taken = 0 /\ nrow = NoRun /\ owed = <<>> /\ turns = 0
     /\ tstate = <<"none", 0>> /\ tturns = 0 /\ tgone = 0
-    /\ wipes = 0 /\ told = {} /\ goneOf = {}
+    /\ wipes = 0 /\ behind = FALSE /\ told = {} /\ goneOf = {}
 
 -----------------------------------------------------------------------------
 (* The instance *)
@@ -123,19 +138,30 @@ OrdersStart ==
     /\ Open = {} /\ Cardinality(Starts) < MaxStarts
     /\ ords' = Order("start", fence)
     /\ row' = IF Break = "OrderResets" THEN NoRow ELSE row
-    /\ UNCHANGED <<out, fence, given, lost, kept, mine, facts, node, ghosts>>
+    /\ UNCHANGED <<out, fence, given, lost, ended, base, kept, mine, facts, node, ghosts>>
 
 OrdersEnd ==
     /\ ords # <<>> /\ IsStart(Len(ords))
     /\ ords' = Order("end", ords[Len(ords)].f)
-    /\ UNCHANGED <<out, fence, given, row, lost, kept, mine, facts, node, ghosts>>
+    /\ UNCHANGED <<out, fence, given, row, lost, ended, base, kept, mine, facts, node, ghosts>>
 
 \* The give-up moves the fence, and an end goes to the old run.
 GiveUp ==
     /\ GivesUp /\ ~given /\ given' = TRUE
     /\ ords # <<>> /\ fence' = fence + 1 /\ row' = NoRow /\ lost' = FALSE
     /\ ords' = IF IsStart(Len(ords)) THEN Order("end", fence) ELSE ords
-    /\ UNCHANGED <<out, kept, mine, facts, node, ghosts>>
+    /\ UNCHANGED <<out, ended, base, kept, mine, facts, node, ghosts>>
+
+\* What an outcome or a `gone` leaves of the last end.
+EndAfter(x) ==
+    CASE x.k = "outcome" /\ IsStart(x.o) -> IF x.v = "done" THEN NoEnd ELSE ended
+      [] x.k = "outcome" /\ ~IsStart(x.o) ->
+           IF \/ ended.v = "left" /\ ~(Break = "RefusedHides" /\ x.v = "refused")
+                                  /\ ~(Break = "EndHides" /\ x.v = "done")
+              \/ ended.v = "unknown" /\ x.v = "refused"
+             THEN ended ELSE [v |-> x.v, f |-> x.f]
+      [] x.k = "gone" /\ ended.f = x.f /\ (ended.v = "unknown" \/ Break = "EndHides") -> NoEnd
+      [] OTHER -> ended
 
 \* What a fact changes, in one commit.
 Applies ==
@@ -143,6 +169,7 @@ Applies ==
     /\ LET x == Head(facts)
            now == x.f = fence
        IN /\ out' = IF x.k = "outcome" THEN [out EXCEPT ![x.o] = x.v] ELSE out
+          /\ ended' = EndAfter(x)
           /\ row' =
                CASE x.k = "agent" /\ (now \/ Break = "StaleCounts") ->
                       [st |-> x.v, run |-> x.o,
@@ -158,7 +185,7 @@ Applies ==
                 /\ mine' = IF x.k = "turn" /\ ~drop /\ (now \/ Break = "StaleIsMine")
                              THEN mine \cup {<<x.o, x.v>>} ELSE mine
           /\ goneOf' = IF x.k = "gone" THEN goneOf \cup {x.o} ELSE goneOf
-    /\ UNCHANGED <<ords, fence, given, node, wipes, told>>
+    /\ UNCHANGED <<ords, fence, given, base, node, wipes, behind, told>>
 
 -----------------------------------------------------------------------------
 (* The node *)
@@ -184,7 +211,7 @@ Writes ==
     /\ owed' = <<>> /\ tstate' = <<nrow.st, nrow.run>> /\ tturns' = turns
     /\ tgone' = IF GoneDue THEN nrow.run ELSE tgone
     /\ told' = told \cup {<<nrow.run, i>> : i \in (tturns + 1)..turns}
-    /\ UNCHANGED <<inst, taken, nrow, turns, wipes, goneOf>>
+    /\ UNCHANGED <<inst, taken, nrow, turns, wipes, behind, goneOf>>
 
 \* An act is made once all before it is written. A run that lives on refuses the start.
 Begins ==
@@ -196,18 +223,19 @@ Begins ==
               /\ turns' = 0 /\ tturns' = 0 /\ UNCHANGED <<owed, taken>>
     /\ UNCHANGED <<inst, facts, tstate, tgone, ghosts>>
 
-\* It runs, it is refused, or its deadline passes with nothing known.
+\* It runs, it is refused, or its deadline passes with nothing known. It never runs beside a process
+\* that answers under the same name.
 Settles(st, outcome) ==
     /\ Has("start") /\ nrow.run = Next1 /\ nrow.st = "starting"
     /\ nrow' = [nrow EXCEPT !.st = st, !.out = outcome]
     /\ owed' = Append(owed, <<Next1, outcome>>) /\ taken' = Next1
     /\ UNCHANGED <<inst, facts, turns, tstate, tturns, tgone, ghosts>>
 
-StartSettles == Settles("running", "done") \/ Settles("refused", "refused")
+StartSettles == (~behind /\ Settles("running", "done")) \/ Settles("refused", "refused")
                 \/ Settles("unknown", "unknown")
 
 RunsLate ==
-    /\ nrow.st = "unknown" /\ nrow' = [nrow EXCEPT !.st = "running"]
+    /\ nrow.st = "unknown" /\ ~behind /\ nrow' = [nrow EXCEPT !.st = "running"]
     /\ UNCHANGED <<inst, facts, taken, owed, turns, tstate, tturns, tgone, ghosts>>
 
 \* The log is read as soon as it is written, also before the start is confirmed.
@@ -218,6 +246,10 @@ TurnEnds ==
 Exits ==
     /\ nrow.st \in {"running", "unknown"} /\ nrow' = [nrow EXCEPT !.st = "stopped"]
     /\ UNCHANGED <<inst, facts, taken, owed, turns, tstate, tturns, tgone, ghosts>>
+
+ExitsBehind ==
+    /\ behind /\ behind' = FALSE
+    /\ UNCHANGED <<inst, facts, node, wipes, told, goneOf>>
 
 \* An end is done, or unknown when the process outlives its deadline.
 Ends ==
@@ -235,15 +267,24 @@ ByRow == row.st \notin {"none", "refused"} /\ ~row.gone
 \* A start of the agent's that may have begun a run which was not told gone.
 ByStart ==
     \E o \in Starts :
-        /\ ords[o].f = fence /\ out[o] # "refused"
+        /\ o > base /\ ords[o].f = fence /\ out[o] # "refused"
         /\ o > row.run \/ (o = row.run /\ ~row.gone)
 
-NotOver == ByRow \/ (IF Break = "LostByRow" THEN FALSE ELSE ByStart)
+NotOver == lost \/ ByRow \/ (IF Break = "LostByRow" THEN FALSE ELSE ByStart)
+
+\* An open end is `left` too, with each other open order.
+Left ==
+    IF Break = "LeftUnsaid" THEN ended
+    ELSE IF NotOver THEN [v |-> "left", f |-> fence]
+    ELSE IF \E o \in Open : ~IsStart(o)
+      THEN [v |-> "left", f |-> ords[CHOOSE o \in Open : ~IsStart(o)].f]
+    ELSE IF ended.v = "unknown" THEN [ended EXCEPT !.v = "left"] ELSE ended
 
 Wipe ==
     /\ wipes < MaxWipes /\ wipes' = wipes + 1 /\ ords # <<>>
     /\ facts' = <<>> /\ told' = told \cap kept
     /\ out' = [o \in Ords |-> IF o \in Open THEN "unknown" ELSE out[o]]
+    /\ behind' = (behind \/ nrow.st \in Living) /\ ended' = Left /\ base' = Len(ords)
     /\ taken' = Len(ords) /\ nrow' = NoRun /\ owed' = <<>> /\ turns' = 0
     /\ tstate' = <<"none", 0>> /\ tturns' = 0 /\ tgone' = 0
     /\ IF NotOver /\ Break # "LostSilent"
@@ -255,7 +296,7 @@ Wipe ==
 
 Next ==
     \/ OrdersStart \/ OrdersEnd \/ GiveUp \/ Applies \/ Writes \/ Begins \/ StartSettles
-    \/ RunsLate \/ TurnEnds \/ Exits \/ Ends \/ Wipe
+    \/ RunsLate \/ TurnEnds \/ Exits \/ ExitsBehind \/ Ends \/ Wipe
 
 Fairness ==
     /\ WF_vars(Applies) /\ WF_vars(Writes) /\ WF_vars(Begins) /\ WF_vars(StartSettles)
@@ -268,12 +309,18 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 
 TypeOK ==
     /\ Len(ords) <= MaxOrd /\ out \in [Ords -> Outcomes] /\ fence \in 1..2
-    /\ row.st \in States /\ row.gone \in BOOLEAN /\ lost \in BOOLEAN
+    /\ row.st \in States /\ row.gone \in BOOLEAN /\ lost \in BOOLEAN /\ behind \in BOOLEAN
+    /\ ended.v \in Outcomes \cup {"left"} /\ ended.f \in 0..2 /\ base \in 0..MaxOrd
     /\ mine \subseteq kept /\ taken \in 0..MaxOrd /\ nrow.st \in States /\ nrow.out \in Outcomes
 
 \* The agent shows as over only when that run is.
 ShownIsTrue ==
     row.st \in {"stopped", "refused"} /\ row.run = nrow.run /\ nrow.run # 0 => nrow.st \notin Living
+
+\* A process that lives, of any run and under any fence, is in sight: by an open order, by the row,
+\* or by an end of which nothing is known.
+LivesIsShown ==
+    nrow.st \in Living \/ behind => Open # {} \/ NotOver \/ ended.v \in {"unknown", "left"}
 
 \* `gone` on the row is of the run the row shows.
 GoneIsOfRun == row.gone => row.run \in goneOf
