@@ -21,7 +21,8 @@ defmodule CodingAgentFramework.Recoveries.Ends do
   on. The process is still read every `every:` ms, so an end that comes by itself is told `gone`.
 
   The reason is `not_dead` (it lives after KILL), `signal_failed`, `read_failed`, `interrupted` (a
-  restart cut the try) or `no_pid`. The whole answer is in the row in `Acts`.
+  restart cut the try), `claimed` (the try was made, but the store was too busy to keep how it went) or
+  `no_pid`. The whole answer is in the row in `Acts`.
 
       {:ok, ends} = Recoveries.Ends.start_link(db: path, host: "linux-1", holder: holder,
         programs: programs, acts: acts, sessions: sessions, write: &Link.Node.write(link, &1))
