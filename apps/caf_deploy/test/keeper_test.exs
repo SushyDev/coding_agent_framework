@@ -204,10 +204,11 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
     assert %{began: [_, _, "1", _]} = read(c)
   end
 
-  test "a node that opened is not killed after that time", c do
+  test "a node that opened is not killed after that time, and its word goes with it", c do
     release(c, @b, :past_its_time)
     link(c, "current", @b)
     assert %{code: 7} = keep(c, env: [{"CAF_KEEPER_OPENS", "opened"}])
+    refute File.exists?(node(c, "open"))
   end
 
   describe "a keeper that is killed alone" do
@@ -228,7 +229,11 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
       assert files =~ ~r/ #{agent} .*bash/
       for own <- ["node/running", "node/.pipe", "node/lock"], do: refute(files =~ own)
       for line <- String.split(files, "\n"), line =~ "FIFO", do: assert(line =~ "quiet")
+      assert File.exists?(node(c, "open"))
       kill(os_pid(port), "-KILL")
+      # Before the next start, which removes it too.
+      open? = fn -> File.exists?(node(c, "open")) end
+      assert await(fn -> if open?.(), do: :open, else: {:ok, :gone} end) == {:ok, :gone}
 
       # The stand-in is refused its home while another one runs, as a node is.
       port = start(c)

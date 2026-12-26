@@ -1,7 +1,7 @@
 # F-891 unit 6a: deploying the node
 
-The plan and the model (6a-1), both accepted by framework-main, `build` (6a-3), the keeper (6a-2), and the
-host's service (6a-5). `F-891.md` ("Unit 6a,
+The plan and the model (6a-1), both accepted by framework-main, `build` (6a-3), the keeper (6a-2), the
+host's service (6a-5), and `switch` (6a-4). `F-891.md` ("Unit 6a,
 deploying the node", B.5) says what is fixed. This page says who decides each step and how the work
 splits. Nothing here was tried on a host or measured.
 
@@ -26,8 +26,8 @@ for them. **The host's folder is the truth, and the instance gets no new table.*
 |---|---|---|
 | The one step that decides | The rename of the finished folder to `releases/<commit>` | The rename of the link `current`, under a lock on the host |
 | Yes | `{:ok, :built}`, also when it is there already | `{:ok, :running}`, once a hello names the commit |
-| No | `{:quiet_hours, until}`, `{:no_commit, commit}`, `{:build_failed, log}`, and what `Jobs` refuses | `{:not_built, commit}`, `{:went_back, to, log}`, `{:replaced_by, commit}` |
-| Not known | `{:unheard, since}`, `{:timeout, ms}` | The same, and `{:no_hello, commit}`: ssh answers, the node is started, no hello came |
+| No | `{:quiet_hours, until}`, `{:no_commit, commit}`, `{:build_failed, log}`, and what `Jobs` refuses | `{:not_built, commit}`, `{:went_back, to}`, `{:keeps_failing, commit}`, `{:replaced_by, commit}`, and the host's own (section 8) |
+| Not known | `{:unheard, since}`, `{:timeout, ms}` | `:no_answer` of ssh, `{:timeout, ms}`, and `{:no_hello, commit}`: the host was asked, and no hello came |
 | The same call again meanwhile | Waits for the same job. `Jobs` has one live job for each key, here the host and the commit | Changes no link and waits for the same hello. It ends the node only if that one runs another release: then the first call was cut after its rename |
 | Another commit meanwhile | A job of its own, one after the other, since both use one copy | The later one wins. The first caller gets `replaced_by` |
 
@@ -90,10 +90,9 @@ failed. The plan was that the node ends itself, but one that hangs in its start 
 
 With no `previous`, the wait begins at 5 s and doubles up to 300 s. It holds no lock, and a stop ends it.
 
-**Not called yet:** `Deploy.Folder.heard/2` makes a release good. The node's side of the link must call it at
-the first answered hello, and the branch that starts that side is not under this one. Until then no release
-becomes good, so a second end in one boot would make the keeper go back. **6a-4 must bring that call before
-any host runs the keeper.**
+**What makes a release good:** `Deploy.Folder.heard/2`, which the node calls when its side of the link is
+`up`. That is an answered hello of a version it knows. No other state counts: a release that the instance
+cannot work with must not become the way back.
 
 **The lock** is one on an open file, so it ends with its holder, and no lock file blocks anybody. On Linux
 the script uses `flock` of the user's profile. macOS has no such command of its own, and the host module's
@@ -116,7 +115,7 @@ Two points of framework-main for 6a-2, neither in the model:
 | 6a-1 | The model: `NodeRelease.tla` (section 3) | 300 of TLA+ and 400 of configurations | Nothing |
 | 6a-2 | On the host: the folder, the keeper's script, good, the way back, the removal | 450 | 6a-1 |
 | 6a-3 | `build` | 400 | 6a-1 |
-| 6a-4 | `switch`, and the node's fact that says what it runs and what failed | 400 | 6a-2, and 4f for the hello on the instance |
+| 6a-4 | `switch` | 900, of which 470 are tests, and 280 of the model | 6a-2, and 4f for the hello on the instance |
 | 6a-5 | The host module: the node's service, with a map of variables that the app names, and Claude Code in the profile. The measurement's program | 250 | 6a-2 |
 
 systemd stops starting a service that fails too often in a short time, and then the keeper's promise
@@ -135,9 +134,10 @@ its header.
 | Case | Held by | Broken by |
 |---|---|---|
 | A build cut halfway | `OnlyWhole`: what is named or runs is complete | `PublishFirst` |
-| Two switches at once | `BackIsGood`: the way back leads to a good release. `CallerAnswered` | `PreviousAny`, `LockStays` |
+| Two switches at once, also with a switch back between (`Back`) | `BackIsGood`: the way back leads to a good release. `CallerAnswered` | `PreviousAny`, `LockStays` |
 | A switch cut between its steps | `NodeBack`: in the end the release that is named runs | `NamedIsRun` |
-| A switch while the node is unheard | `YesIsTrue`: a yes comes from a hello of that release | `NamedIsYes` |
+| A switch while the node is unheard | `YesIsTrue`: a yes comes from a hello of that release, heard since the call began | `NamedIsYes`, `OldHello` |
+| A service that ended, as there was no release or a person stopped it | `SwitchStarts`: a switch leaves it on | `ServiceStays`, `StartsOnly` |
 | The keeper and a switch at once | `NoSwitchUndone` | `KeeperReadsFirst` |
 | What counts as a failed start | `OnlyBadIsGivenUp`: a release that is fine is never given up | `TriesStay`, `CountsBoot`, `CountsStop` |
 | A release that never comes up, or ends before its hello | `NodeBack` | `NoWayBack` |
@@ -173,22 +173,28 @@ then the node stays. On Linux systemd kills what is left of the service.
   keeper itself ended in time, but who reads its output waited up to 60 s for the end: 6 of 150 stops by
   hand on Linux. Now that `sleep` has no output: 0 of 600. One that is left holds no lock and ends by itself.
 
+**Added with 6a-4:** the service as a state of its own, the hello as a step of its own, and a third release.
+`StartsOnly` is the first deploy's race: a keeper that found no release is about to end, and a plain start then
+does nothing. A switch that asks for a restart instead passes.
+
 **What it does not hold:** the keeper is one step, so a power loss between its writes is not in it. 6a-2
 writes `failed` before the link, and `began` last, and tests a stop between each two.
 
-**Checked** with `bin/check-model NodeRelease` (22 of 22) and `bin/check-model NodeSwitch` (9 of 9; only a
+**Checked** with `bin/check-model NodeRelease` (26 of 26) and `bin/check-model NodeSwitch` (9 of 9; only a
 comment changed there). Each break fails by the rule it stands beside in the table.
 
 | Configuration | Distinct states | Depth |
 |---|---|---|
-| `Two`: two callers, two releases that are fine | 90,570 | 36 |
-| `Same`: two callers, one release | 26,133 | 20 |
-| `Bad`: one never comes up, the other ends before its hello | 94,092 | 41 |
-| `BadThenGood`: one never comes up, the other is fine | 96,103 | 35 |
-| `FirstDeploy`: nothing to go back to | 118,808 | 32 |
-| `Flaky`: a first release that fails and is good later, with three faults | 124,792 | 26 |
+| `Two`: two callers, two releases that are fine | 185,734 | 39 |
+| `Same`: two callers, one release | 45,023 | 23 |
+| `Bad`: one never comes up, the other ends before its hello | 135,928 | 46 |
+| `BadThenGood`: one never comes up, the other is fine | 147,882 | 38 |
+| `FirstDeploy`: nothing to go back to | 191,360 | 34 |
+| `Flaky`: a first release that fails and is good later, with three faults | 282,208 | 26 |
+| `Back`: three releases, and a switch back to the first, with one fault | 449,734 | 41 |
 
-Each other one has at most two faults, and all have `MaxTries` 2. Each takes a few seconds.
+Each other one has at most two faults, and all have `MaxTries` 2. On a loaded machine (load 66 to 105) they
+took 31 to 254 s each.
 
 `KeeperReadsFirst` was too weak at first: it read the release's name before the lock and counted after it.
 A switch sets the count to zero, so that keeper never went back. It now reads both before the lock.
@@ -250,7 +256,7 @@ build's log ends with the three numbers. The two were not run on a host.
   `systemd.user.services` would give the unit to every user of the host. The module links it, and the user
   lingers, so it starts at boot. After a rebuild a running node keeps its old service until it stops.
 - **`Restart=always` but for exit 3.** That is a host with no release yet, which waits for its first switch.
-  So 6a-4 must start the service when it is not running. launchd has no such rule: it tries every 10 s.
+  So `switch` starts the service when it is not running. launchd has no such rule: it tries every 10 s.
 - **A pause of 2 s between two starts**, since a good release has no count and the keeper then waits for
   nothing. `switch` does not pay it: a start that somebody asks for has no pause. launchd's own is 10 s.
 - **`KillMode=mixed` and not `process`.** The agents are in scopes of their own, so systemd may kill all
@@ -275,7 +281,40 @@ build's log ends with the three numbers. The two were not run on a host.
 
 What holds it: `nixos-node` and `darwin-node` read the two services and show that eight wrong settings are
 refused. shellcheck reads the scripts. `systemd-analyze --user verify` read the unit by hand and named no
-fault in it, while it named both faults put in a copy. No service was started, on Linux or on macOS.
+fault in it, while it named both faults put in a copy. A test runs the keeper as a unit of its own, but the
+module's own service was never started, on Linux or on macOS.
+
+**With the option off** the module removes both links on NixOS (`r` rules), and `nixos-node` checks it. They
+stayed before, so the node would have started at each boot. A node that runs then goes on until it is stopped.
+
+## 8. The switch (6a-4)
+
+`CodingAgentFramework.switch_node/3` calls `Deploy.Switch`. Its docs name every answer. Why it is as it is:
+
+- **The node tells no fact of what it runs.** The hello names it. A release that failed with none before it
+  has no node that is up to tell a fact, so the caller reads the host's folder over ssh in each case.
+- **A yes needs a hello heard since the call began.** Not since the script ended: a fast node says hello
+  before the script's answer is back. One of before the call counts only when the script found this release
+  open and started nothing. The link's status names each hello by a reference, so two can be told apart.
+- **A hello of another release ends nothing.** The old node may still say it. The caller then reads the
+  folder: `current` names ours and `failed` does not, so it waits on.
+- **`went_back` names no log.** The service has one log for all releases, and the README says where it is.
+- **`open` goes with its node.** It stayed after a crash, so a switch in that moment would have taken the dead
+  node for one that runs. The keeper now removes it. `clean` says the same of a node that is about to stop.
+- **macOS.** Only root may restart the job, so the script ends the keeper, and launchd starts it again. It
+  reads the process's command before the signal, since the pid may be another's by then. The user's profile
+  has no `launchctl`, so the script adds `/bin` at the end of its `PATH`.
+- **The wait has a process of its own**, which ends with the caller. The caller may be subscribed to the same
+  cues, and must not lose them.
+- **Quiet hours, which host first, and one at a time** are the caller's to decide. `switch` looks at none.
+
+**`launchctl print` names the pid without root.** framework-main read one of the system's own jobs so, on macOS
+27.0.1. The job's own lines have one tab. Its parts have a `state` too, with two, so the script reads the first
+kind alone.
+
+**Not shown by any test:** a job of our own user under `UserName`, a TERM to its keeper, and the start that
+follows. The first real Mac must show them. If launchd names no pid there, the answer is `{:refused, :no_pid}`
+and nothing changed. Nor was the module's own service switched on a real host.
 
 ## The questions, and what was decided
 

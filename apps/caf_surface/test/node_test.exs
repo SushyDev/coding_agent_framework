@@ -10,7 +10,17 @@ defmodule CodingAgentFramework.NodeTest do
   doctest CodingAgentFramework.NodeRules
   doctest CodingAgentFramework.ToolHooks
 
-  alias CodingAgentFramework.{Config, HeadlessStandIn, Host, HostLinks, Link, LinkPair, Logins}
+  alias CodingAgentFramework.{
+    Config,
+    HeadlessStandIn,
+    Host,
+    HostLinks,
+    Hosts,
+    Link,
+    LinkPair,
+    Logins
+  }
+
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.Watch
@@ -851,6 +861,84 @@ defmodule CodingAgentFramework.NodeTest do
     read = fn -> Watch.read(parts.watch, kind: "stuck_link") end
     {:ok, [symptom]} = await(read, &match?([%{status: ^status}], &1))
     symptom
+  end
+
+  # The instance's side of a switch: its hosts, its links' cues and the hello. A stand-in `systemctl` says
+  # that it was asked, and the test then does what the service does.
+  test "a switch names a node's release and answers at its hello, which makes it good", ctx do
+    [a, b] = for letter <- ["a", "b"], do: String.duplicate(letter, 40)
+    node = node_config(ctx.dir, "mac", nil, commit: a)
+    folder = Path.join(node.home, "node")
+    for commit <- [a, b], do: File.mkdir_p!(Path.join(folder, "releases/#{commit}"))
+    File.ln_s!("releases/#{a}", Path.join(folder, "current"))
+    File.write!(Path.join(folder, "began"), "#{a} boot-1 0 s1\n")
+    start(node)
+
+    bin = Path.join(ctx.dir, "host-bin")
+    File.mkdir_p!(bin)
+
+    needs = Hosts.needs(Host.local("x", "/bin/kill"))
+    for name <- needs, do: File.ln_s!(program!(name), Path.join(bin, Atom.to_string(name)))
+
+    # What the host's module publishes. The stand-in ssh reads it here, and the profile's programs too.
+    facts = Path.join(ctx.dir, "caf-host")
+    File.mkdir_p!(facts)
+    lines = for name <- needs, do: "#{name}\t#{Host.caf_path()}/#{name}\n"
+    File.write!(Path.join(facts, "programs"), ["os\tLinux\n" | lines])
+    File.write!(Path.join(facts, "locale"), "C.UTF-8\n")
+
+    asked = Path.join(ctx.dir, "asked")
+
+    for {name, text} <- [
+          uname: "echo Linux",
+          systemctl:
+            ~s(case "$*" in *show*\) echo loaded ;; *restart*\) echo x > "#{asked}" ;; esac)
+        ] do
+      path = Path.join(bin, Atom.to_string(name))
+      File.write!(path, "#!#{program!(:sh)}\n#{text}\n")
+      File.chmod!(path, 0o755)
+    end
+
+    socket = Link.Listener.path(node.home)
+    path = Path.join(ctx.dir, "ssh-to-mac")
+
+    File.write!(path, """
+    #!#{program!(:bash)}
+    for word; do last=$word; done
+    case $last in *#{socket}*) exec #{program!(:nc)} -N -U #{socket} ;; esac
+    profile=#{Host.caf_path()} facts=/etc/caf-host
+    last=${last//"$profile"/#{bin}}
+    PATH="#{bin}:$PATH" exec #{program!(:sh)} -c "${last//"$facts"/#{facts}}"
+    """)
+
+    File.chmod!(path, 0o755)
+
+    entry = %{
+      host: Host.ssh("mac", path, "caf@mac", program!(:kill)),
+      dir: "/var/lib/caf/fw",
+      pool: true,
+      node: %{home: node.home}
+    }
+
+    c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(%{"mac" => entry}))
+    start(c)
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links"])
+    row_when(c, "mac", &up?/1)
+
+    # The hello of the release that ran makes it good, just after the instance heard it: it is the way back.
+    good = &File.exists?(Path.join(folder, "releases/#{&1}/good"))
+    assert await(fn -> if good.(a), do: {:ok, good.(b)}, else: :not_yet end) == {:ok, false}
+
+    assert CodingAgentFramework.switch_node(c.instance, "none", b) ==
+             {:refused, {:not_a_node, "none"}}
+
+    switch = Task.async(fn -> CodingAgentFramework.switch_node(c.instance, "mac", b) end)
+    await(fn -> File.read(asked) end)
+    stop(node)
+    start(%{node | commit: b})
+    assert Task.await(switch, scaled(60_000)) == {:ok, :running}
+    assert await(fn -> if good.(b), do: {:ok, :good}, else: :not_yet end) == {:ok, :good}
+    assert File.read_link!(Path.join(folder, "previous")) == "releases/#{a}"
   end
 
   test "a fact goes to the tables of its kind, and one of no kind is refused", ctx do
