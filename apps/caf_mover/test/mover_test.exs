@@ -2085,7 +2085,8 @@ defmodule CodingAgentFramework.MoverTest do
     test = self()
 
     groups = fn _session ->
-      send(test, {:row_names, blockers(row(ctx, "main"))})
+      row = row(ctx, "main")
+      if row.move == "stopping", do: send(test, {:row_names, blockers(row)})
       {:unknown, :no_proc}
     end
 
@@ -2095,7 +2096,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, _} = file_says(ctx, "work", "shell")
     assert {:ok, _} = move(ctx, "main")
     unnamed = [%{"kind" => "background", "unread" => "no_proc"}]
-    assert_receive {:row_names, ^unnamed}, scaled(20_000)
+    # In turn, so that no reading from before the first stop is left for the loop.
+    names_once(unnamed)
 
     for _ <- 1..4 do
       tick(ctx, 0)
@@ -2105,6 +2107,11 @@ defmodule CodingAgentFramework.MoverTest do
 
     assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+  end
+
+  defp names_once(blockers) do
+    assert_receive {:row_names, named}, scaled(20_000)
+    if named != blockers, do: names_once(blockers)
   end
 
   # An escalated move of `main` past its deadline, held by a command only: the session file says
