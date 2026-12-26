@@ -8679,7 +8679,8 @@ that the run does not name, and no cut build),
 `ServiceDataStays`, `NeverWaits` (a run always has a copy to pick) and `EndsByName`; property
 `HoldsEnd`. Its breaks: `PickInTwo`, `FreeAtJobEnd`, `PickPerJob`, `FetchUnclaimed`,
 `EndsUnderFetch`, `LostIsEnded`, `NoBound`, `OnlyDeclared`, `NoClean`, `NameFirst`, `NoMark`,
-`NoStepMark` (a setup step is not marked before it starts), `MarkOffFirst`, `KeepsTrees` and
+`NoStepMark` (a setup step is not marked before it starts), `MarkOffFirst`,
+`RemovalUnmarks` (a refused eviction takes the mark off), `KeepsTrees` and
 `ServiceInCopy` (a service starts in a numbered copy, and a clean removes its data).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session

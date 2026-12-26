@@ -1293,7 +1293,8 @@ defmodule CodingAgentFramework.Copies do
 
         {kind, why} ->
           how = if kind == :refused, do: :free, else: :cut
-          call(copies, {:finish, key(copy), @removal, how, nil, :keep})
+          # Not `:keep`, a setup step's: a refused removal takes no mark off (F-923).
+          call(copies, {:finish, key(copy), @removal, how, nil, :removal})
           {kind, why, until}
       end
     end
@@ -1814,6 +1815,9 @@ defmodule CodingAgentFramework.Copies do
     s
     |> with_turn(key, run, ["syncing"], fn row ->
       case how do
+        # Every tree is synced before the first step (`Held.ready/4`), so the only marks here are
+        # the steps' own, and all of them go. A step before a tree's sync would take off the mark
+        # of a killed job.
         :synced when current == :keep ->
           put(s, key, %{row | state: "synced", used: now(), trees: cut_trees(row, false)})
 

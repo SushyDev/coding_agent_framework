@@ -80,6 +80,7 @@ Breaks == {
     "NameFirst",      \* the sync writes its worktree's name before it cleans
     "NoMark",         \* a killed job's copy is not marked
     "NoStepMark",     \* a setup step does not mark the copy before it starts
+    "RemovalUnmarks", \* a refused removal takes the mark off
     "KeepsTrees",     \* a sibling's tree that the run does not name stays beside it
     "ServiceInCopy",  \* a service may start in a numbered copy, and keeps its data there
     "MarkOffFirst"    \* the sync takes the mark off before it removes the build
@@ -388,8 +389,17 @@ ServiceStarts(c) ==
     /\ left' = [left EXCEPT ![c] = @ \cup {"svc"}]
     /\ UNCHANGED <<procs, pc, copy, hold, ended, client, jobs, name, mark, plan, broken, files, cuts, bad>>
 
+\* An eviction tries a free copy, and what is left of a killed job holds its lock: the removal is
+\* refused. In the design it changes nothing, so only its break is a step.
+RemovalRefused(c) ==
+    /\ Break = "RemovalUnmarks"
+    /\ hold[c] = None
+    /\ mark[c]
+    /\ mark' = [mark EXCEPT ![c] = FALSE]
+    /\ UNCHANGED <<procs, pc, copy, hold, ended, client, jobs, name, plan, left, broken, files, cuts, bad>>
+
 Next ==
-    \/ \E c \in Copies : ServiceStarts(c)
+    \/ \E c \in Copies : ServiceStarts(c) \/ RemovalRefused(c)
     \/ \E r \in Runs :
         \/ Ask(r) \/ Pick(r) \/ PickRead(r) \/ PickWrite(r)
         \/ SyncBegin(r) \/ SyncEnd(r) \/ SyncCut(r) \/ StepCut(r)
