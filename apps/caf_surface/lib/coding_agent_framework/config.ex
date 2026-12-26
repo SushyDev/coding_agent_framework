@@ -339,7 +339,8 @@ defmodule CodingAgentFramework.Config do
 
   - `cuts`: which background commands of the app only wait, so a move may end them (F-888), as data,
     `{module, opts}`: the module implements `CodingAgentFramework.Backgrounds.Cuts`. None by
-    default: only a heavy command that the framework wrapped whole may be known to wait. A module
+    default: only a heavy command that the framework wrapped whole may be known to wait. Its
+    `results/2`, when it has one, writes the results of a run whose script a move cut. A module
     without `cut/2`, or anything else in its place, is refused `{:refused, {:bad, :cuts, {:not_cuts,
     value}}}`; its options as `usable`'s are;
 

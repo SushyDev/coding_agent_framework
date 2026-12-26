@@ -22,7 +22,11 @@ defmodule CodingAgentFramework.Runs.Table do
   `owner`, or nil: a row that holds one starts nothing and is never run again. `owner` is the
   agent whose scope held that wrapper, `-` when it was in no agent's, `?` when that could not be
   read, or nil for a row written before F-879. F-888: `cut_at` is when a move cut the command that
-  waited for the run (wall-clock ms), or nil.
+  waited for the run (wall-clock ms), or nil. `data` is the text of the wrapper's `--data`, or nil.
+  `results` is `owed`, `written` or `unwritten` for a cut run that gave data, else nil. `results_by`
+  is until when they are owed (wall-clock ms), `results_text` the app's line for the agent, and
+  `results_why` says why they are unwritten, or why that line was left out (`line_too_long`,
+  `line_break`, `not_text`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "runs.db")
       iex> {:ok, db} = CodingAgentFramework.Runs.Table.open(path)
@@ -33,14 +37,16 @@ defmodule CodingAgentFramework.Runs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id agent first_at deadline_at state line job fence key safe spec reruns missing_at
-              told cut quiet_at kill_at host caller cancel owner cut_at)a
+              told cut quiet_at kill_at host caller cancel owner cut_at data results results_by
+              results_text results_why)a
   @schema """
   CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, agent TEXT, first_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL,
     state TEXT NOT NULL, line TEXT, job TEXT, fence INTEGER, key TEXT, safe INTEGER NOT NULL,
     spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL, cut TEXT,
     quiet_at INTEGER, kill_at INTEGER, host TEXT, caller TEXT, cancel TEXT, owner TEXT,
-    cut_at INTEGER);
+    cut_at INTEGER, data TEXT, results TEXT, results_by INTEGER, results_text TEXT,
+    results_why TEXT);
   """
   # F-562, F-715, F-879, F-888: a file made before them gains the columns.
   @added [
@@ -52,7 +58,12 @@ defmodule CodingAgentFramework.Runs.Table do
       "caller TEXT",
       "cancel TEXT",
       "owner TEXT",
-      "cut_at INTEGER"
+      "cut_at INTEGER",
+      "data TEXT",
+      "results TEXT",
+      "results_by INTEGER",
+      "results_text TEXT",
+      "results_why TEXT"
     ]
   ]
 
@@ -83,6 +94,10 @@ defmodule CodingAgentFramework.Runs.Table do
   @spec untold(db) :: [map]
   def untold(db),
     do: Store.select(db, "runs", @columns, "state NOT IN ('queued', 'sent') AND told = 0", [])
+
+  @doc "The rows whose results are owed."
+  @spec owed(db) :: [map]
+  def owed(db), do: Store.select(db, "runs", @columns, "results = 'owed'", [])
 
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok

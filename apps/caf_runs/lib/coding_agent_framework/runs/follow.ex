@@ -78,6 +78,11 @@ defmodule CodingAgentFramework.Runs.Follow do
   marked told once it answers `:ok` for an end, or once a waiter read the end. An end not told
   is told again at each read of the rows.
 
+  **A cut run** (F-888, `model/tla/ScriptCut.tla`). A move ended the command that waited for it
+  (`mark_cut/2`). `:tell` is not told its end: the wait that the move holds for the agent tells it.
+  When it gave `--data`, and the app writes such results (`:owes`), the row says that they are owed
+  until `results_by`. `Runs.Results` has them written, and `results/3` ends that.
+
       {:ok, follow} = Runs.Follow.start_link(dir: dir, jobs: jobs, bounds: %{"suite" => 900_000},
         tell: &MyApp.tell_agent/1)
   """
@@ -96,6 +101,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   # How long past the longest wait and run timeout a wrapper's ask may still come.
   @mark_slack 600_000
   @final ~w(ended lost refused unknown)
+  # The most bytes of an app's line about its results.
+  @text_max 500
   @what %{"ended" => :ended, "lost" => :lost, "refused" => :refused, "unknown" => :unknown}
   # The job rows whose job the host has no record of: never sent, or dead with no status file.
   @no_record ~w(lost refused interrupted)
@@ -114,7 +121,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   `:tell` (above), `:safe`, a function of a run's class and command that says whether its kind
   is safe to repeat (`safe?/2` by default), `:cancels`, the directory of the wrappers' marks
   (`Runs.cancels/1`; without it no mark is read), `:mark_age` (ms a mark that meets no row is
-  kept, by default the longest wait and run timeout a wrapper may name and 10 minutes), and `:notify`, a function of one cue: after each write of a row it gets
+  kept, by default the longest wait and run timeout a wrapper may name and 10 minutes), `:owes` (ms the app has to write the results
+  of a cut run; without it none are owed), and `:notify`, a function of one cue: after each write of a row it gets
   `%{topic: "runs", ids: [id]}`. One out of shape stops the start with `{:bad, option}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -156,8 +164,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   @doc """
   Writes run `run.id`'s row `queued` unless it has one: `run` is `%{id, agent, key, class,
   command}` and optionally `first` (wall-clock ms of its first ask), `wait` (ms, its whole
-  wait from then), `caller` (the wrapper, `Runs.caller/2`) and `owner` (`Own.owner/2`'s agent,
-  `"-"` or `"?"`). Answers `{:ok, row}`, the row as it is now, with its `cancel` when the
+  wait from then), `caller` (the wrapper, `Runs.caller/2`), `owner` (`Own.owner/2`'s agent,
+  `"-"` or `"?"`) and `data` (the wrapper's `--data`). Answers `{:ok, row}`, the row as it is now, with its `cancel` when the
   caller's mark is already there. An ask again of the same caller sets an owner that was not
   read. Another caller's row that ended gives way to a new one, and an open one is
   `{:refused, :run_exists}`.
@@ -235,12 +243,13 @@ defmodule CodingAgentFramework.Runs.Follow do
   @doc """
   The runs whose caf-run is one of `callers` (`"<pid> <start>"`, a row's `caller`), with the cancels
   their marks ask taken first (`Runs.cancels/1`). Answers `{:ok, [%{id: id, caller: caller, state:
-  state, said: said}]}`, or `{:unknown, reason}`. `state` is the row's, and `said` is `:canceled` when the row holds a cancel, `:ended`
-  when the run ended without one, and else `:open`. A run on this host has no row.
+  state, data: data, said: said}]}`, or `{:unknown, reason}`. `state` and `data` are the row's.
+  `said` is `:canceled` when the row holds a cancel, `:ended` when the run ended without one, and
+  else `:open`. A run on this host has no row.
 
       Runs.Follow.called(follow, ["4242 Thu Nov 19 01:00:00 2026"])
       #=> {:ok, [%{id: "run-7", caller: "4242 Thu Nov 19 01:00:00 2026", state: "sent",
-      #     said: :canceled}]}
+      #     data: nil, said: :canceled}]}
   """
   @spec called(GenServer.server(), [String.t()]) :: {:ok, [map]} | {:unknown, term}
   def called(follow, callers), do: call(follow, {:called, callers})
@@ -270,6 +279,28 @@ defmodule CodingAgentFramework.Runs.Follow do
   @spec mark_cut(GenServer.server(), [String.t()]) :: :ok | {:unknown, term}
   def mark_cut(follow, callers), do: call(follow, {:mark_cut, callers})
 
+  @doc """
+  The rows whose results are owed (`Runs.Results`): `{:ok, rows}`, or `{:unknown, reason}`. A row is
+  owed in the write that first has both its run's end and its cut, for a run that gave data.
+  """
+  @spec owed(GenServer.server()) :: {:ok, [map]} | {:unknown, term}
+  def owed(follow), do: call(follow, :owed)
+
+  @doc """
+  What became of run `id`'s owed results: `{:written, text}`, with the app's line for the agent or
+  nil, or `{:unwritten, why}`. A line over 500 bytes, with a line break, or that is no
+  valid UTF-8, is left out, and the row says so (`results_why`). `{:refused, :not_owed}` for a run that owes none.
+
+      Runs.Follow.results(follow, "run-7", {:written, "2 of 40 tests failed"})
+      #=> :ok
+  """
+  @spec results(
+          GenServer.server(),
+          String.t(),
+          {:written, String.t() | nil} | {:unwritten, String.t()}
+        ) :: :ok | {:refused, :not_owed} | {:unknown, term}
+  def results(follow, id, says), do: call(follow, {:results, id, says})
+
   @doc "Reads every open row nobody attached to now, as each tick does. Answers `:ok` at once."
   @spec check(GenServer.server()) :: :ok
   def check(follow), do: GenServer.cast(follow, :check)
@@ -294,6 +325,7 @@ defmodule CodingAgentFramework.Runs.Follow do
          {:ok, safe} <- option(opts, :safe, &safe?/2, &is_function(&1, 2)),
          {:ok, cancels} <- option(opts, :cancels, nil, &(is_nil(&1) or is_binary(&1))),
          {:ok, mark_age} <- option(opts, :mark_age, mark_age(), &pos_int?/1),
+         {:ok, owes} <- option(opts, :owes, nil, &(is_nil(&1) or pos_int?(&1))),
          :ok <- File.mkdir_p(dir),
          {:ok, db} <- Table.open(Path.join(dir, Places.file(:runs))) do
       s = %{db: db, jobs: jobs, interval: interval, grace: grace, floor: floor, bounds: bounds}
@@ -306,6 +338,7 @@ defmodule CodingAgentFramework.Runs.Follow do
           safe: safe,
           cancels: cancels,
           mark_age: mark_age,
+          owes: owes,
           attached: %{},
           busy: %{},
           waiters: %{}
@@ -503,7 +536,7 @@ defmodule CodingAgentFramework.Runs.Follow do
             true -> :open
           end
 
-        %{id: row.id, caller: caller, state: row.state, said: said}
+        %{id: row.id, caller: caller, state: row.state, data: row.data, said: said}
       end
 
     {:reply, {:ok, runs}, s}
@@ -516,7 +549,16 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   def handle_call({:mark_cut, callers}, _from, s) do
     rows = for %{caller: caller, cut_at: nil} = row <- Table.all(s.db), caller in callers, do: row
-    {:reply, :ok, Enum.reduce(rows, s, &put(&2, %{&1 | cut_at: now()}))}
+    {:reply, :ok, Enum.reduce(rows, s, &put(&2, owe(&2, %{&1 | cut_at: now()})))}
+  end
+
+  def handle_call(:owed, _from, s), do: {:reply, {:ok, Table.owed(s.db)}, s}
+
+  def handle_call({:results, id, says}, _from, s) do
+    case Table.get(s.db, id) do
+      %{results: "owed"} = row -> {:reply, :ok, put(s, Map.merge(row, said(says)))}
+      _none -> {:reply, {:refused, :not_owed}, s}
+    end
   end
 
   def handle_call({:row, id}, _from, s) do
@@ -541,11 +583,33 @@ defmodule CodingAgentFramework.Runs.Follow do
     end
   end
 
+  # `ScriptCut.tla`'s owed results: written in the write that first has both the end and the cut, so
+  # a held wait on the run never reads its end with nothing owed yet. A run with no data has no
+  # script that would have written results.
+  defp owe(%{owes: ms}, %{state: state, cut_at: at, data: data, results: nil} = row)
+       when is_integer(ms) and state in @final and is_integer(at) and is_binary(data),
+       do: %{row | results: "owed", results_by: now() + ms}
+
+  defp owe(_s, row), do: row
+
+  defp said({:unwritten, why}), do: %{results: "unwritten", results_why: why}
+  defp said({:written, nil}), do: %{results: "written"}
+
+  defp said({:written, text}) do
+    cond do
+      byte_size(text) > @text_max -> %{results: "written", results_why: "line_too_long"}
+      # It goes into a message and into JSON later.
+      not String.valid?(text) -> %{results: "written", results_why: "not_text"}
+      text =~ ~r/[\r\n]/ -> %{results: "written", results_why: "line_break"}
+      true -> %{results: "written", results_text: text}
+    end
+  end
+
   defp new_row(s, run) do
     first = Map.get(run, :first) || now()
     safe = if s.safe.(run.class, run.command), do: 1, else: 0
     row = Map.new(Table.columns(), &{&1, nil})
-    row = Map.merge(row, Map.take(run, [:id, :agent, :key, :caller, :owner]))
+    row = Map.merge(row, Map.take(run, [:id, :agent, :key, :caller, :owner, :data]))
     within = max(bound(s, run.key), Map.get(run, :wait) || 0)
     row = Map.merge(row, %{first_at: first, deadline_at: first + within, safe: safe})
     Map.merge(row, %{state: "queued", reruns: 0, told: 0})
@@ -818,7 +882,12 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp seen(s, %{kill_at: at} = row, {:end, %{state: "canceled"}, _}) when is_integer(at),
     do: killed(s, row)
 
-  defp seen(s, row, {:end, job, fetch}), do: finish(s, row, "ended", end_line(row, job, fetch))
+  # The row names the job that ended and its host, for the log of a cut run (`Runs.Results`).
+  defp seen(s, row, {:end, job, fetch}) do
+    row = %{row | job: job.id, host: Map.get(job, :host) || row.host}
+    finish(s, row, "ended", end_line(row, job, fetch))
+  end
+
   defp seen(s, %{kill_at: at} = row, :canceled) when is_integer(at), do: killed(s, row)
   defp seen(s, row, :canceled), do: canceled(s, row)
 
@@ -967,7 +1036,7 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp changed(e), do: Changed.words(Map.get(e, :changed, :not_compared))
 
   defp finish(s, row, state, line) do
-    row = %{row | state: state, line: line}
+    row = owe(s, %{row | state: state, line: line})
     s = put(s, row)
     s = if tell(s, row, Map.fetch!(@what, state), line) == :ok, do: told(s, row), else: s
     waiters = Map.get(s.waiters, row.id, [])
@@ -1007,6 +1076,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp reason({:unknown, why}), do: reason(why)
   defp reason(why), do: CodingAgentFramework.Runs.Plug.word(why)
 
+  # The wait that the move holds tells a cut run's end, once its results are written.
+  defp tell(_s, %{cut_at: at}, what, _line) when is_integer(at) and what != :rerun, do: :ok
   defp tell(%{tell: nil}, _row, _what, _line), do: :none
 
   defp tell(s, row, what, line) do

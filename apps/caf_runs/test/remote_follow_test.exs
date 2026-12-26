@@ -385,7 +385,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
   # F-562: the wrapper as Claude Code runs it, in a process group of its own, so the test can
   # send the group an INT, as a person's Ctrl-C does. Answers the task and the group's file.
-  defp grouped(c, id, command, err) do
+  defp grouped(c, id, command, err, more \\ "") do
     pre = Runs.pre_tool_use(c.runs, nil)
 
     event = %{
@@ -396,6 +396,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     }
 
     {:allow, updated_input: %{"command" => line}} = pre.(event)
+    line = String.replace(line, " --host ", "#{more} --host ", global: false)
     group = Path.join(c.dir, id <> ".group")
     sh = "cd '#{c.wt}' || exit 1; set -m; #{line} 2> '#{err}' & echo $! > '#{group}'; wait $!"
     task = Task.async(fn -> Shell.run(host(), program!(:bash), ["-c", sh], timeout: 60_000) end)
@@ -601,6 +602,57 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     assert_receive {:told, %{run: "run-toolu_f15", line: ^line}}, scaled(30_000)
     assert {:ok, %{state: "canceled"}} = Jobs.row(jobs, "run-toolu_f15")
     refute File.exists?(gate <> ".after")
+  end
+
+  # F-888, `ScriptCut.tla`: the command that waited is gone, and the run goes on to its end.
+  test "a cut run's results are owed at its end, and the app reads the job's whole log", c do
+    c = Map.put(c, :follow, c.follow ++ [owes: 60_000])
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "c1.err")
+    go = "read -r x < '#{gate}'; echo after; echo made > out.txt; exit 2"
+    command = ": mix test; echo held; echo held > '#{gate}.ran'; #{go}"
+    more = " --data 'suite 7' --fetch out.txt"
+    {run, group} = grouped(c, "toolu_c1", command, err, more)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
+    {:ok, _} = read_when(err, started("toolu_c1"), scaled(10_000))
+    {follow, jobs} = {part(c.tab, :follow), part(c.tab, :jobs)}
+    {:ok, %{caller: caller}} = Runs.Follow.row(follow, "run-toolu_c1")
+    called = Runs.Follow.called(follow, [caller])
+    assert {:ok, [%{state: "sent", data: "suite 7", said: :open}]} = called
+    {:ok, [stream]} = ThousandIsland.connection_pids(part(c.tab, :listener))
+    watch = Process.monitor(stream)
+
+    :ok = Runs.Follow.mark_cut(follow, [caller])
+    signal(group, "-KILL")
+    assert {:ok, %{status: 137}} = Task.await(run, scaled(30_000))
+    assert_receive {:DOWN, ^watch, :process, _, _}, scaled(10_000)
+    test = self()
+
+    results = fn run ->
+      {:ok, path} = run.log
+      send(test, {:results, run, File.read!(path)})
+      {:ok, "1 of 2 tests failed"}
+    end
+
+    opts = [follow: follow, dir: Path.join(c.dir, "results"), results: results, interval: 100]
+    # In pieces shorter than the log.
+    start_supervised!({Runs.Results, opts ++ [log: &Jobs.log(jobs, &1, &2, max: 4)]})
+    File.write!(gate, "go\n")
+    assert_receive {:results, run, "held\nafter\n"}, scaled(60_000)
+    assert %{id: "run-toolu_c1", exit: 2, fetched: ["out.txt"], data: "suite 7"} = run
+    assert File.read!(Path.join(c.wt, "out.txt")) == "made\n"
+
+    written = fn ->
+      case Runs.Follow.row(follow, "run-toolu_c1") do
+        {:ok, %{results: "written"} = row} -> {:ok, row}
+        other -> {:waiting, other}
+      end
+    end
+
+    {:ok, row} = await(written, scaled(10_000))
+    assert %{results_text: "1 of 2 tests failed", job: "run-toolu_c1", host: "box"} = row
+    refute_received {:told, _}
   end
 
   test "an owner's cancel of a run whose wrapper still reads ends that wrapper too", c do

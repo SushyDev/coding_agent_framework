@@ -40,6 +40,27 @@ defmodule CodingAgentFramework.WaitsKindsTest do
              "r6" => :gone
            }
 
+    # A run whose script a move cut wakes its agent once its results are settled.
+    cut = %{state: "ended", line: "ended exit 2", cut_at: 1, job: "run-7", host: "box"}
+    cut = Map.merge(cut, %{results: "written", results_text: nil, results_why: nil})
+
+    for {more, says} <- [
+          {%{results: nil},
+           "A move ended the command that waited for it. Its job: run-7 on box."},
+          {%{}, "Its results were written."},
+          {%{results_text: "2 of 40 failed"}, "Its results were written: 2 of 40 failed"},
+          {%{results_why: "line_break"},
+           "Its results were written. The app's line about them is left out: line_break."},
+          {%{results: "unwritten", results_why: "timeout", host: nil},
+           "Its results were not written: timeout. Its job: run-7."}
+        ] do
+      read = kinds(%{run: fn _ -> {:ok, Map.merge(cut, more)} end})["run"].read
+      assert read.(%{"r" => nil}) == %{"r" => {:ended, "Its end: ended exit 2. " <> says}}
+    end
+
+    owed = kinds(%{run: fn _ -> {:ok, %{cut | results: "owed"}} end})["run"]
+    assert owed.read.(%{"r" => nil}) == %{"r" => :open}
+
     assert kind.take.(%{"run" => "r2"}) == {:ok, "r2"}
     assert kind.take.(%{"run" => "r3"}) == {:ended, "Its end: ended exit 2 fetch done."}
     # At the ask, no such run is a refusal: nothing was ever waited on.

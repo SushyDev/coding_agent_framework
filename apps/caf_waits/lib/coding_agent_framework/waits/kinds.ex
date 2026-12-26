@@ -119,7 +119,30 @@ defmodule CodingAgentFramework.Waits.Kinds do
   end
 
   defp run(%{state: state}) when state in ~w(queued sent), do: :open
-  defp run(%{state: state} = row), do: {:ended, "Its end: #{row[:line] || state}."}
+  # `ScriptCut.tla`'s `Wake`: not before the app wrote what the cut script would have (F-888).
+  defp run(%{results: "owed"}), do: :open
+  defp run(%{state: state} = row), do: {:ended, "Its end: #{row[:line] || state}." <> cut(row)}
+
+  # A run whose script a move cut: nothing else tells its agent what became of the results.
+  defp cut(%{cut_at: at} = row) when is_integer(at), do: results(row)
+  defp cut(_row), do: ""
+
+  defp results(%{results: "written", results_text: text}) when is_binary(text),
+    do: " Its results were written: #{text}"
+
+  defp results(%{results: "written", results_why: why}) when is_binary(why),
+    do: " Its results were written. The app's line about them is left out: #{why}."
+
+  defp results(%{results: "written"}), do: " Its results were written."
+
+  defp results(%{results: "unwritten"} = row),
+    do: " Its results were not written: #{row.results_why}." <> where(row)
+
+  defp results(row), do: " A move ended the command that waited for it." <> where(row)
+
+  defp where(%{job: nil}), do: ""
+  defp where(%{host: nil} = row), do: " Its job: #{row.job}."
+  defp where(row), do: " Its job: #{row.job} on #{row.host}."
 
   defp job(%{reason: nil}), do: :open
 

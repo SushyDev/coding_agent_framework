@@ -613,6 +613,28 @@ defmodule CodingAgentFramework.RunsTest do
                sh.(~s('#{wrapper}' --place 'a b' heavy toolu_x fix-1 -- 'echo x'))
     end
 
+    # F-888: the caller's own text, which goes on the run's row.
+    test "a run's data is one line of text, 2 000 bytes at most, on another host only" do
+      fields = %{
+        "class" => "heavy",
+        "id" => "t",
+        "agent" => "fix-1",
+        "pid" => "1",
+        "start" => "x"
+      }
+
+      there = Map.merge(fields, %{"host" => "box", "cmd" => "make", "cwd" => "/w"})
+      most = String.duplicate("a", 2_000)
+
+      for {data, kept} <- [{"suite 7", "suite 7"}, {most, most}, {"", nil}],
+          do: assert({:ok, %{data: ^kept}} = Runs.ask(Map.put(there, "data", data)))
+
+      for bad <- [most <> "a", "a\nb", "a\rb", <<"a", 255>>],
+          do: assert(Runs.ask(Map.put(there, "data", bad)) == {:refused, {:bad, :data}})
+
+      assert {:ok, %{data: nil}} = Runs.ask(Map.put(fields, "data", "suite 7"))
+    end
+
     # F-452: the kept place a `retry` line gave, both fields or neither, only under a key.
     test "a taken place's fields are read together, and only under a place key" do
       fields = %{"class" => "heavy", "id" => "t", "agent" => "fix-1", "pid" => "1"}

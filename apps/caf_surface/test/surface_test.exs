@@ -82,7 +82,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a
 
     keys =
-      keys ++ ~w(services follows logins intake_drain scheduler_drain runs_follow runs_drain)a
+      keys ++
+        ~w(services follows logins intake_drain scheduler_drain runs_follow runs_drain runs_results)a
 
     keys =
       keys ++
@@ -1753,7 +1754,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     "usage" => [:scheduler, :limits, :delegates],
     # A run's or a job's end is a held wait's (F-888).
     "jobs" => [:scheduler, :waits],
-    "runs" => [:waits],
+    "runs" => [:runs_results, :waits],
     # An allow once message's delivery starts its grant's window (F-691).
     "mailbox" => [:delegates, :mover, :prompts, :refusals],
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).
