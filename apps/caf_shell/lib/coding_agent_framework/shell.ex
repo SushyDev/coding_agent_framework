@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.Shell do
 
   - `{:exited, status}`: it ended with this status.
   - `{:exited, :input_left}`: it ended, or closed its input, with some of what was written to it
-    not read. The port says that a write failed, and never the status.
+    not read. The port says that a write failed. A status it had not told by then never comes.
   - `:no`: the message says nothing of its end.
 
   The first end is the one that counts. To an owner that traps exits the port's own exit comes

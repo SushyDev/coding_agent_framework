@@ -449,6 +449,11 @@ defmodule CodingAgentFramework.TestHost do
   reading, which the helper prints, so a run's log says what its bounds were. The factor is the
   VM's, as the host's load is: every instance in it runs on the same cores.
 
+  The factor lasts until `end_vm/0` at the suite's end (F-930). The umbrella's `mix test` runs
+  the apps' suites in turn in one VM, so an app whose helper reads no load would use the factor
+  an earlier app's helper read. It passes there, and it fails only when it runs alone. With the
+  factor erased at each suite's end, it fails by name in both runs.
+
       %{load: _, cores: _, scale: _} = CodingAgentFramework.TestHost.read_load!()
   """
   def read_load! do
@@ -671,13 +676,21 @@ defmodule CodingAgentFramework.TestHost do
   @doc """
   Ends what this VM's tests left (`end_recorded/2`) and removes its directory. Each
   `test_helper.exs` calls it when the suite ends. A pid it had to end is printed: a per-test
-  cleanup missed it.
+  cleanup missed it. Last, it erases the factor `read_load!/0` read, so the next app's suite in
+  the same VM reads its own (F-930). A VM that runs several apps' suites in turn calls every
+  earlier suite's `end_vm` again at each suite's end. With the factor already erased, this
+  suite was already ended, and the call does nothing.
 
   With `CAF_KEEP_SESSIONS` set, the directory stays and its path is printed: the real and CLI
   tiers then keep their sessions for a person to read (`RealCase.end_run/1`), and their sockets
   are in it.
   """
   def end_vm do
+    if :persistent_term.get({__MODULE__, :scale}, nil) != nil, do: end_suite()
+    :ok
+  end
+
+  defp end_suite do
     case end_recorded(vm_dir()) do
       [] -> :ok
       left -> IO.puts(:stderr, "test VM ended what its tests left: #{Enum.join(left, " ")}")
@@ -686,6 +699,8 @@ defmodule CodingAgentFramework.TestHost do
     if System.get_env("CAF_KEEP_SESSIONS", "") == "",
       do: File.rm_rf(vm_dir()),
       else: IO.puts(:stderr, "CAF_KEEP_SESSIONS: kept #{vm_dir()}")
+
+    :persistent_term.erase({__MODULE__, :scale})
   end
 
   defp names?(pid, dir) do
