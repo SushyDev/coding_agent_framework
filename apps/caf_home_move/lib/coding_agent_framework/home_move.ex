@@ -1060,48 +1060,6 @@ defmodule CodingAgentFramework.HomeMove do
     Enum.frequencies_by(done, &elem(&1, 0))
   end
 
-  @doc """
-  What the verify finds wrong under the new trees: `{:old_prefix, found}` (`Files.scan/3`),
-  `{:prunable, checkout, lines}`, `{:not_owned, path, uid, gid}` (`Files.not_owned/4`, unless
-  `chown: false`), and `{:cwd_missing, agent, cwd}`.
-
-  **Which rows hold to their `cwd`** (F-601): a row that may run or resume, and whose `cwd`
-  lies inside the trees. That is every status but those `CodingAgentFramework.Sessions.Table.free/0`
-  names (no process may hold the row), and `stopped` with a session id, which `resume` takes.
-  An `ended` or `refused` row, or a `declared` one, or one `stopped` with no session, is never
-  resumed: a home in use for weeks has many whose worktree was removed on purpose. A `cwd`
-  outside the trees, such as another host's, is not the move's. A row whose folder was gone
-  before the move is in the dry run already, so the operator ends that agent first.
-
-  Answers `{:ok, problems}`, or `{:unknown, reason}` when it cannot tell: `caf.db` cannot
-  be read (`{:sqlite, path, reason}`, `{:no_db, path}`), or git fails (`{:git, checkout, status,
-  output}`).
-  """
-  @spec problems(t) :: {:ok, list} | {:unknown, term}
-  def problems(%__MODULE__{home: {_, home}} = move) do
-    roots = news(move)
-
-    with {:ok, kept} <- kept(move),
-         {:ok, ids} <- owner_ids(move),
-         {:ok, all} <-
-           Files.scan(
-             roots,
-             mapping(move),
-             skips(move),
-             place(move),
-             [kept: kept, progress: move.meter] ++ ids
-           ),
-         {owners, found} = Enum.split_with(all, &match?({:not_owned, _, _, _}, &1)),
-         {:ok, prunable} <- prunable(move, roots),
-         {:ok, missing} <- missing_cwds(Path.join(home, Places.caf_db()), roots, move) do
-      {opaque, found} = Enum.split_with(found, &match?({:opaque, _}, &1))
-      found = Enum.reject(found, &match?({:foreign, _, _, _, _}, &1))
-      prefix = if found == [], do: [], else: [{:old_prefix, found}]
-      opaque = if opaque == [], do: [], else: [{:opaque, Enum.map(opaque, &elem(&1, 1))}]
-      {:ok, prefix ++ opaque ++ prunable ++ owners ++ missing}
-    end
-  end
-
   # The second call's verify reads the trees while agents run: old prefixes, values it cannot
   # read and owners, each finding with its file. No row or worktree: the prove read them.
   defp scanned(move) do
@@ -1119,7 +1077,7 @@ defmodule CodingAgentFramework.HomeMove do
     end
   end
 
-  # As `problems/1` answers them: old prefixes and opaque values together, then the owners.
+  # Old prefixes and opaque values together, then the owners, as the task prints them.
   defp grouped(found) do
     {owners, found} = Enum.split_with(found, &match?({:not_owned, _, _, _}, &1))
     {opaque, found} = Enum.split_with(found, &match?({:opaque, _}, &1))
@@ -1229,7 +1187,18 @@ defmodule CodingAgentFramework.HomeMove do
   framework's own databases in the new home and each file `first` names, with no old prefix
   and each value read (`{:old_prefix, found}`, an `{:opaque, …}` among them); no prunable
   worktree in any checkout; and the `cwd` of every agent row that may run or resume there.
-  Answers `{:ok, problems}`, `[]` when all hold, or `{:unknown, reason}`.
+
+  **Which rows hold to their `cwd`** (F-601): a row that may run or resume, and whose `cwd`
+  lies inside the trees. That is every status but those `CodingAgentFramework.Sessions.Table.free/0`
+  names (no process may hold the row), and `stopped` with a session id, which `resume` takes.
+  An `ended` or `refused` row, or a `declared` one, or one `stopped` with no session, is never
+  resumed: a home in use for weeks has many whose worktree was removed on purpose. A `cwd`
+  outside the trees, such as another host's, is not the move's. A row whose folder was gone
+  before the move is in the dry run already, so the operator ends that agent first.
+
+  Answers `{:ok, problems}`, `[]` when all hold, or `{:unknown, reason}` when it cannot tell:
+  `caf.db` cannot be read (`{:sqlite, path, reason}`, `{:no_db, path}`), or git fails
+  (`{:git, checkout, status, output}`).
   """
   @spec first_problems(t) :: {:ok, list} | {:unknown, term}
   def first_problems(%__MODULE__{home: {_, home}} = move) do
@@ -1306,7 +1275,7 @@ defmodule CodingAgentFramework.HomeMove do
     with {:ok, %{uid: uid, gid: gid}} <- ids(move), do: {:ok, [owners: {uid, gid}]}
   end
 
-  # The rows that hold to their `cwd` (see `problems/1`) whose folder is not there, at its own
+  # The rows that hold to their `cwd` (see `first_problems/1`) whose folder is not there, at its own
   # path or at the one the move maps it to.
   defp missing_cwds(db, roots, move) do
     with {:ok, rows} <- agent_cwds(db) do

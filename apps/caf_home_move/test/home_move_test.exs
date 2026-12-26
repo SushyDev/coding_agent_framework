@@ -205,7 +205,6 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert {:ok, steps} = both(c.move)
     assert {"verify", :passed} in steps
     assert {"chown", :skipped} in steps
-    assert HomeMove.problems(c.move) == {:ok, []}
 
     new_w1 = Path.join(c.new, "worktrees/w1")
     db = Path.join(c.new, Places.caf_db())
@@ -1342,18 +1341,18 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Enum.any?(Map.keys(Files.digest(c.repo)), &String.starts_with?(&1, ".git/objects/"))
   end
 
-  test "a verify that cannot read caf.db or run git answers unknown, never a pass", c do
+  test "a prove that cannot read caf.db or run git answers unknown, never a pass", c do
     {:ok, _} = both(c.move, until: "chown")
     db = Path.join(c.new, Places.caf_db())
     File.rename!(db, db <> ".aside")
-    assert HomeMove.problems(c.move) == {:unknown, {:no_db, db}}
+    assert HomeMove.first_problems(c.move) == {:unknown, {:no_db, db}}
 
     File.write!(db, "not a database")
-    assert {:unknown, {:sqlite, ^db, _}} = HomeMove.problems(c.move)
+    assert {:unknown, {:sqlite, ^db, _}} = HomeMove.first_problems(c.move)
 
     File.rename!(db <> ".aside", db)
     File.write!(Path.join(c.new, "projects/repo/.git/HEAD"), "garbage\n")
-    assert {:unknown, {:git, _, _, _}} = HomeMove.problems(c.move)
+    assert {:unknown, {:git, _, _, _}} = HomeMove.first_problems(c.move)
   end
 
   test "a large text file is read and rewritten in pieces", c do
@@ -1577,11 +1576,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
     git.(new_clone, ["fsck", "--no-progress"])
     git.(source, ["fsck", "--no-progress"])
 
-    # The verify reads each entry's owner: this VM's user and group own them all, and another
-    # owner would be named.
-    move = %{c.move | chown: true}
-    assert HomeMove.problems(move) == {:ok, []}
+    # The verify reads each entry's owner (`Files.scan/5` with the ids): this VM's user and group
+    # own them all, and another owner would be named.
     {uid, gid} = ids()
+    assert Files.not_owned([c.new], uid, gid) == []
     readme = Path.join(new_clone, "README")
     assert {:not_owned, readme, uid, gid} in Files.not_owned([new_clone], uid + 1, gid)
   end
