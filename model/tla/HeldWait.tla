@@ -23,6 +23,13 @@
 (* answer was lost finds the first one. The agent's own cancel is quiet.   *)
 (* The operator's wakes the agent, which may have ended its turn on it.    *)
 (*                                                                         *)
+(* A move may hold a wait for the agent, for a command it is about to end  *)
+(* (ScriptCut.tla). The row says who asked, in `holder`. A command that    *)
+(* goes on needs no such wait, so the move cancels it, which wakes nobody: *)
+(* the agent never asked. But the agent may ask for the same thing, before *)
+(* the move or after it. Then the one open wait is the agent's own, and no *)
+(* move cancels it.                                                        *)
+(*                                                                         *)
 (* The wake is two writes in two tables: the row's end, then a Mailbox row *)
 (* under the wait's own key. A crash between them leaves an ended row not  *)
 (* marked told, which the next start tells again; the key makes the second *)
@@ -30,8 +37,8 @@
 (* id is never given again. A tell with no answer may have stored it or    *)
 (* not: the row stays untold, and it is told again.                        *)
 (*                                                                         *)
-(* Models CodingAgentFramework.Waits and its Waits.Table. Its tools are    *)
-(* not built yet: the shape is in docs/build-notes/F-888.md.               *)
+(* Models CodingAgentFramework.Waits and its Waits.Table, and who holds a  *)
+(* wait for a move (CodingAgentFramework.Mover.Cuts).                      *)
 (*                                                                         *)
 (* Left abstract: how Mailbox brings one stored row to a session once      *)
 (* (Delivery.tla), here one step while the session is up. Time: a wait's   *)
@@ -69,7 +76,9 @@ Breaks == {
     "EarlyRead",      \* a read from before the bound decides at the bound
     "SilentCancel",   \* the operator's cancel wakes no one
     "IdAgain",        \* a removed row's id is given to a later wait
-    "AskTwice"        \* an ask again opens a second wait
+    "AskTwice",       \* an ask again opens a second wait
+    "CancelsAny",     \* a move cancels the wait that is there, whoever asked for it
+    "NotTaken"        \* a wait that the agent asks for too stays the move's
 }
 
 ASSUME Break \in Breaks
@@ -85,6 +94,8 @@ VARIABLES
     read,     \* w -> its read under way: [says, due]. says is "none" with no
               \*   read, "asked" until it has looked
     quiet,    \* ghost: the waits whose end is told to no one, rightly
+    holder,   \* the waits that a move holds, by their rows
+    asked,    \* ghost: the waits that the agent asked for
     told,     \* the ended rows marked told
     msg,      \* w -> its Mailbox rows: [queued, taken, lost], each a count
     tree,     \* the framework: "up" or "down"
@@ -93,13 +104,14 @@ VARIABLES
     sess,     \* the session: "up", "away" (a move, a restart) or "ended"
     gone      \* how often it was away
 
-vars == <<on, src, ended, away, row, due, late, read, quiet, told, msg, tree,
-          crashes, mem, sess, gone>>
+vars == <<on, src, ended, away, row, due, late, read, quiet, holder, asked,
+          told, msg, tree, crashes, mem, sess, gone>>
 
 source == <<src, ended, away>>
 bound == <<due, late>>
 framework == <<tree, crashes>>
 session == <<sess, gone>>
+whose == <<holder, asked>>
 
 Final == {"ended", "unknown", "expired", "canceled"}
 NoMsg == [queued |-> 0, taken |-> 0, lost |-> 0]
@@ -122,6 +134,7 @@ Init ==
     /\ away = FALSE
     /\ row = [w \in Waits |-> "none"]
     /\ due = {} /\ late = {} /\ quiet = {}
+    /\ holder = {} /\ asked = {}
     /\ read = [w \in Waits |-> NoRead]
     /\ told = {}
     /\ msg = [w \in Waits |-> NoMsg]
@@ -140,20 +153,20 @@ ThingEnds(t) ==
     /\ mem' = IF tree = "up"
                 THEN mem \cup {w \in Waits : on[w] = t /\ row[w] = "waiting"}
                 ELSE mem
-    /\ UNCHANGED <<on, away, row, bound, read, quiet, told, msg, framework,
+    /\ UNCHANGED <<on, whose, away, row, bound, read, quiet, told, msg, framework,
                    session>>
 
 \* Its record goes: a log rotated away, a row removed, a host made anew.
 RecordGoes(t) ==
     /\ src[t] # "gone"
     /\ src' = [src EXCEPT ![t] = "gone"]
-    /\ UNCHANGED <<on, ended, away, row, bound, read, quiet, told, msg,
+    /\ UNCHANGED <<on, whose, ended, away, row, bound, read, quiet, told, msg,
                    framework, mem, session>>
 
 \* The source stops answering, and may answer again.
 Answers ==
     /\ away' = ~away
-    /\ UNCHANGED <<on, src, ended, row, bound, read, quiet, told, msg,
+    /\ UNCHANGED <<on, whose, src, ended, row, bound, read, quiet, told, msg,
                    framework, mem, session>>
 
 -----------------------------------------------------------------------------
@@ -167,7 +180,25 @@ Ask(w) ==
     /\ \/ Break = "AskTwice"
        \/ \A v \in Waits : on[v] = on[w] => row[v] # "waiting"
     /\ row' = [row EXCEPT ![w] = "waiting"]
-    /\ UNCHANGED <<on, source, bound, read, quiet, told, msg, framework, mem,
+    /\ asked' = asked \cup {w}
+    /\ UNCHANGED <<on, holder, source, bound, read, quiet, told, msg, framework, mem,
+                   session>>
+
+\* A move asks for the agent, whose turn may have ended. The row says that a move holds it.
+MoveAsks(w) ==
+    /\ tree = "up" /\ sess # "ended" /\ row[w] = "none"
+    /\ \A v \in Waits : on[v] = on[w] => row[v] # "waiting"
+    /\ row' = [row EXCEPT ![w] = "waiting"]
+    /\ holder' = holder \cup {w}
+    /\ UNCHANGED <<on, asked, source, bound, read, quiet, told, msg, framework, mem,
+                   session>>
+
+\* The agent asks for what a move waits on for it: that wait is its own from then on.
+AskAgain(w) ==
+    /\ tree = "up" /\ sess = "up" /\ row[w] = "waiting" /\ w \in holder
+    /\ asked' = asked \cup {w}
+    /\ holder' = IF Break = "NotTaken" THEN holder ELSE holder \ {w}
+    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, msg, framework, mem,
                    session>>
 
 BoundPasses(w) ==
@@ -175,7 +206,7 @@ BoundPasses(w) ==
     /\ row[w] = "waiting" /\ w \notin due
     /\ due' = due \cup {w}
     /\ late' = IF on[w] \in ended THEN late \cup {w} ELSE late
-    /\ UNCHANGED <<on, source, row, read, quiet, told, msg, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, read, quiet, told, msg, framework, mem,
                    session>>
 
 \* What a read of the thing says now.
@@ -193,13 +224,13 @@ Seen(w) ==
 ReadBegins(w) ==
     /\ tree = "up" /\ row[w] = "waiting" /\ read[w] = NoRead
     /\ read' = [read EXCEPT ![w] = [says |-> "asked", due |-> w \in due]]
-    /\ UNCHANGED <<on, source, row, bound, quiet, told, msg, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, quiet, told, msg, framework, mem,
                    session>>
 
 ReadLooks(w) ==
     /\ tree = "up" /\ read[w].says = "asked"
     /\ read' = [read EXCEPT ![w].says = Seen(w)]
-    /\ UNCHANGED <<on, source, row, bound, quiet, told, msg, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, quiet, told, msg, framework, mem,
                    session>>
 
 \* What the read decides: an end and a missing record at once, a live thing
@@ -221,14 +252,21 @@ ReadLands(w) ==
     /\ read' = [read EXCEPT ![w] = NoRead]
     /\ row' = IF writes THEN [row EXCEPT ![w] = Outcome(w)] ELSE row
     /\ mem' = IF writes THEN mem \cup {w} ELSE mem
-    /\ UNCHANGED <<on, source, bound, quiet, told, msg, framework, session>>
+    /\ UNCHANGED <<on, whose, source, bound, quiet, told, msg, framework, session>>
 
 \* The agent takes its wait back; it is not woken for it.
 Cancel(w) ==
     /\ tree = "up" /\ sess = "up" /\ row[w] = "waiting"
     /\ row' = [row EXCEPT ![w] = "canceled"]
     /\ told' = told \cup {w} /\ quiet' = quiet \cup {w}
-    /\ UNCHANGED <<on, source, bound, read, msg, framework, mem, session>>
+    /\ UNCHANGED <<on, whose, source, bound, read, msg, framework, mem, session>>
+
+\* The command goes on, so the move takes its wait back. Nobody asked for that wake.
+MoveCancels(w) ==
+    /\ tree = "up" /\ row[w] = "waiting" /\ (w \in holder \/ Break = "CancelsAny")
+    /\ row' = [row EXCEPT ![w] = "canceled"]
+    /\ told' = told \cup {w} /\ quiet' = quiet \cup ({w} \ asked)
+    /\ UNCHANGED <<on, whose, source, bound, read, msg, framework, mem, session>>
 
 \* The operator cancels it. The agent does not know, so it is woken.
 OperatorCancels(w) ==
@@ -236,7 +274,7 @@ OperatorCancels(w) ==
     /\ row' = [row EXCEPT ![w] = "canceled"]
     /\ told' = IF Break = "SilentCancel" THEN told \cup {w} ELSE told
     /\ mem' = mem \cup {w}
-    /\ UNCHANGED <<on, source, bound, read, quiet, msg, framework, session>>
+    /\ UNCHANGED <<on, whose, source, bound, read, quiet, msg, framework, session>>
 
 \* The wake is stored in Mailbox, under the wait's key: a second store of it
 \* is none. To an agent that ended Mailbox refuses it, and the row says lost.
@@ -248,7 +286,7 @@ Tell(w) ==
          ELSE IF sess = "ended" \/ (Break = "PushToProcess" /\ sess # "up")
            THEN [msg EXCEPT ![w].lost = @ + 1]
          ELSE [msg EXCEPT ![w].queued = @ + 1]
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, told, framework, mem,
                    session>>
 
 \* A write of its own, after the store answered.
@@ -256,7 +294,7 @@ MarkTold(w) ==
     /\ tree = "up" /\ row[w] \in Final /\ w \notin told
     /\ Stored(w) \/ Break = "ToldUnsaid"
     /\ told' = told \cup {w}
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, msg, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, msg, framework, mem,
                    session>>
 
 -----------------------------------------------------------------------------
@@ -266,18 +304,18 @@ MarkTold(w) ==
 Take(w) ==
     /\ tree = "up" /\ sess = "up" /\ msg[w].queued > 0
     /\ msg' = [msg EXCEPT ![w].queued = @ - 1, ![w].taken = @ + 1]
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, told, framework, mem,
                    session>>
 
 SessionLeaves ==
     /\ sess = "up" /\ gone < MaxGone
     /\ sess' = "away" /\ gone' = gone + 1
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, msg, framework,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, told, msg, framework,
                    mem>>
 
 SessionBack ==
     /\ sess = "away" /\ sess' = "up"
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, msg, framework,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, told, msg, framework,
                    mem, gone>>
 
 \* The agent ends for good. Mailbox ends its queued rows, each named lost.
@@ -285,7 +323,7 @@ AgentEnds ==
     /\ tree = "up" /\ sess = "up" /\ sess' = "ended"
     /\ msg' = [w \in Waits |->
          [msg[w] EXCEPT !.queued = 0, !.lost = @ + msg[w].queued]]
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, framework, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, told, framework, mem,
                    gone>>
 
 \* Its open waits are canceled: none is read for no one.
@@ -293,18 +331,18 @@ OwnerEnded(w) ==
     /\ tree = "up" /\ sess = "ended" /\ row[w] = "waiting"
     /\ row' = [row EXCEPT ![w] = "canceled"]
     /\ told' = told \cup {w} /\ quiet' = quiet \cup {w}
-    /\ UNCHANGED <<on, source, bound, read, msg, framework, mem, session>>
+    /\ UNCHANGED <<on, whose, source, bound, read, msg, framework, mem, session>>
 
 \* A read under way goes with the framework's life.
 Crash ==
     /\ tree = "up" /\ crashes < MaxCrashes
     /\ tree' = "down" /\ crashes' = crashes + 1 /\ mem' = {}
     /\ read' = [w \in Waits |-> NoRead]
-    /\ UNCHANGED <<on, source, row, bound, quiet, told, msg, session>>
+    /\ UNCHANGED <<on, whose, source, row, bound, quiet, told, msg, session>>
 
 Recover ==
     /\ tree = "down" /\ tree' = "up"
-    /\ UNCHANGED <<on, source, row, bound, read, quiet, told, msg, crashes, mem,
+    /\ UNCHANGED <<on, whose, source, row, bound, read, quiet, told, msg, crashes, mem,
                    session>>
 
 Next ==
@@ -312,7 +350,7 @@ Next ==
          ThingEnds(t) \/ RecordGoes(t)
     \/ Answers
     \/ \E w \in Waits :
-         \/ Ask(w) \/ BoundPasses(w)
+         \/ Ask(w) \/ MoveAsks(w) \/ AskAgain(w) \/ MoveCancels(w) \/ BoundPasses(w)
          \/ ReadBegins(w) \/ ReadLooks(w) \/ ReadLands(w)
          \/ Cancel(w) \/ OperatorCancels(w) \/ OwnerEnded(w)
          \/ Tell(w) \/ MarkTold(w) \/ Take(w)
@@ -345,6 +383,7 @@ TypeOK ==
                            due : BOOLEAN]]
     /\ due \subseteq Waits /\ late \subseteq due /\ quiet \subseteq Waits
     /\ told \subseteq Waits /\ mem \subseteq Waits
+    /\ holder \subseteq Waits /\ asked \subseteq Waits
     /\ tree \in {"up", "down"} /\ crashes \in 0..MaxCrashes
     /\ sess \in {"up", "away", "ended"} /\ gone \in 0..MaxGone
 

@@ -149,6 +149,7 @@ defmodule CodingAgentFramework.WaitsTest do
              agent: "app-main",
              on: %{"thing" => "a"},
              note: nil,
+             holder: nil,
              asked_at: @t0,
              until: until,
              last_read: %{at: @t0, said: "open"}
@@ -322,6 +323,36 @@ defmodule CodingAgentFramework.WaitsTest do
     assert [%{on: %{"thing" => "b"}}] = read_now(ctx)
     assert %{state: "canceled", told: "quiet"} = row(ctx, id)
     refute_received {:tell, _, _, _}
+  end
+
+  # `HeldWait.tla`'s MoveAsks, MoveCancels and AskAgain.
+  test "a wait held for the agent is canceled by its holder, until the agent asks too", ctx do
+    mover = %{holder: "mover", note: "for b12"}
+    a = held(ctx, "a", mover)
+    assert {:ok, [%{id: ^a, holder: "mover", note: "for b12"}]} = Waits.list(ctx.part)
+    assert {:ok, {:held, %{id: ^a}}} = ask(ctx, "a", mover)
+    assert Waits.cancel(ctx.part, a, {:holder, "other"}) == {:refused, :not_yours}
+    assert Waits.cancel(ctx.part, a, {:holder, "mover"}) == {:ok, {:canceled, a}}
+    assert %{state: "canceled", told: "quiet"} = row(ctx, a)
+
+    b = held(ctx, "b", mover)
+    pass(ctx, 1_000)
+    until = @t0 + 1_000 + 5_000
+
+    assert {:ok, {:held, %{id: ^b, until: ^until}}} =
+             ask(ctx, "b", %{timeout: 5_000, note: "mine"})
+
+    assert {:ok, [%{id: ^b, holder: nil, note: "mine"}]} = Waits.list(ctx.part)
+
+    # A later ask by the holder takes nothing back.
+    assert {:ok, {:held, %{id: ^b, until: ^until}}} = ask(ctx, "b", mover)
+    assert Waits.cancel(ctx.part, b, {:holder, "mover"}) == {:refused, :not_yours}
+    assert ask(ctx, "b", %{holder: :mover}) == {:refused, {:bad, :holder}}
+    refute_received {:tell, _, _, _}
+
+    thing(ctx, "b", {:ended, "Exit 0."})
+    read(ctx)
+    assert_receive {:tell, "app-main", _, _}, scaled(10_000)
   end
 
   test "an operator's cancel wakes the agent", ctx do

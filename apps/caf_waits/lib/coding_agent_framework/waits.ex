@@ -76,7 +76,8 @@ defmodule CodingAgentFramework.Waits do
   @doc """
   Holds a wait for `agent`. `ask` has `on:` (a map with the kind's name, such as
   `%{"run" => "run-7"}`), `timeout:` in ms, and optionally `note:`, the agent's own words of at
-  most #{@note} characters, which its wake repeats.
+  most #{@note} characters, which its wake repeats. A part of the framework that asks for the agent,
+  as a move does, names itself in `holder:`.
 
   | Answer | When |
   |---|---|
@@ -84,13 +85,14 @@ defmodule CodingAgentFramework.Waits do
   | `{:ok, {:ended, %{on: on, text: text}}}` | It has ended already. No wake follows |
   | `{:refused, {:no_kind, kinds}}` | `on` names none of `kinds`, or more than one |
   | `{:refused, {:needs, names}}` | `on` lacks these |
-  | `{:refused, {:bad, field}}` | `:on`, `:timeout` or `:note` is out of shape |
+  | `{:refused, {:bad, field}}` | `:on`, `:timeout`, `:note` or `:holder` is out of shape |
   | `{:refused, {:too_many, cap}}` | The agent has `cap` open waits |
   | `{:refused, reason}` | The kind's own, such as no such run |
   | `{:unknown, reason}` | No answer. Ask again: it makes no second wait for the same key |
 
   An agent has one open wait for a thing. Asked again, it answers the first one's `id` and
-  `until`, and takes no new `timeout:` or `note:`.
+  `until`, and takes no new `timeout:` or `note:`. Where a `holder:` had asked, the agent's own ask
+  makes that wait its own, with its `timeout:` and `note:`.
 
       Waits.ask(waits, "app-main", %{on: %{"run" => "run-7"}, timeout: 3_600_000})
       #=> {:ok, {:held, %{id: 7, on: %{"run" => "run-7"}, until: 1_795_255_200_000}}}
@@ -100,11 +102,12 @@ defmodule CodingAgentFramework.Waits do
   def ask(waits, agent, ask, opts \\ []), do: call(waits, {:ask, agent, ask}, opts)
 
   @doc """
-  The open waits, oldest first: `agent`'s, or every agent's. `last_read` is what the last read
+  The open waits, oldest first: `agent`'s, or every agent's. `holder` is the part that asked for the
+  agent, or nil. `last_read` is what the last read
   said and when, nil when none landed since this part's start.
 
       Waits.list(waits, "app-main")
-      #=> {:ok, [%{id: 7, agent: "app-main", on: %{"run" => "run-7"}, note: nil,
+      #=> {:ok, [%{id: 7, agent: "app-main", on: %{"run" => "run-7"}, note: nil, holder: nil,
       #     asked_at: 1_795_251_600_000, until: 1_795_255_200_000,
       #     last_read: %{at: 1_795_251_630_000, said: "open"}}]}
   """
@@ -114,16 +117,17 @@ defmodule CodingAgentFramework.Waits do
 
   @doc """
   Cancels wait `id`, and stops nothing it waited on. `by` is `{:agent, name}`, the wait's own
-  agent, and then no wake follows. Or it is `{:operator, name}`: that wakes the agent, which may
-  have ended its turn on this wait. Answers `{:ok, {:canceled, id}}`, or `{:refused, reason}` with
+  agent, and then no wake follows. Nor does one for `{:holder, name}`, the part that asked for the
+  agent; a wait the agent made its own is `:not_yours` to it. Or it is `{:operator, name}`: that
+  wakes the agent, which may have ended its turn on this wait. Answers `{:ok, {:canceled, id}}`, or `{:refused, reason}` with
   `:no_wait`, `:not_yours` or `:ended`.
 
       Waits.cancel(waits, 7, {:agent, "app-main"})
       #=> {:ok, {:canceled, 7}}
   """
-  @spec cancel(GenServer.server(), integer, {:agent | :operator, String.t()}, keyword) ::
+  @spec cancel(GenServer.server(), integer, {:agent | :holder | :operator, String.t()}, keyword) ::
           {:ok, {:canceled, integer}} | {:refused, term} | {:unknown, term}
-  def cancel(waits, id, {who, _} = by, opts \\ []) when who in [:agent, :operator],
+  def cancel(waits, id, {who, _} = by, opts \\ []) when who in [:agent, :holder, :operator],
     do: call(waits, {:cancel, id, by}, opts)
 
   defp call(waits, request, opts) do
@@ -232,9 +236,12 @@ defmodule CodingAgentFramework.Waits do
         {%{agent: agent}, {:agent, name}} when agent != name ->
           {:reply, {:refused, :not_yours}, s}
 
+        {%{holder: holder}, {:holder, name}} when holder != name ->
+          {:reply, {:refused, :not_yours}, s}
+
         {%{state: "waiting"} = row, {who, name}} ->
           text = "was canceled by #{name}. What it waited on was not stopped."
-          quiet = if who == :agent, do: "quiet"
+          quiet = if who != :operator, do: "quiet"
           {:reply, {:ok, {:canceled, id}}, finish(s, row, "canceled", text, quiet)}
 
         _ended ->
@@ -276,7 +283,7 @@ defmodule CodingAgentFramework.Waits do
 
   # An ask's shape, before its kind is called.
   defp checked(s, %{on: %{} = on, timeout: timeout} = ask) do
-    note = Map.get(ask, :note)
+    {note, holder} = {Map.get(ask, :note), Map.get(ask, :holder)}
     names = for {name, _} <- s.kinds, is_map_key(on, name), do: name
     needs = for [name] <- [names], do: Map.get(s.kinds[name], :needs, []) -- Map.keys(on)
 
@@ -293,8 +300,11 @@ defmodule CodingAgentFramework.Waits do
       not (note == nil or (is_binary(note) and String.length(note) <= @note)) ->
         {:refused, {:bad, :note}}
 
+      not (holder == nil or is_binary(holder)) ->
+        {:refused, {:bad, :holder}}
+
       true ->
-        {:ok, %{on: on, kind: hd(names), timeout: timeout, note: note}}
+        {:ok, %{on: on, kind: hd(names), timeout: timeout, note: note, holder: holder}}
     end
   end
 
@@ -439,16 +449,25 @@ defmodule CodingAgentFramework.Waits do
         case Enum.find(mine, &(&1.kind == ask.kind and &1.key == key)) do
           nil when length(mine) >= s.cap -> {:refused, {:too_many, s.cap}}
           nil -> add(s, ask, key)
+          %{holder: by} = row when by != nil and ask.holder == nil -> taken(s, row, ask)
           row -> {:first, row}
         end
       end)
 
     case stored do
       {:ok, {:new, row}} -> {held(row), s |> looked(row, "open") |> changed([row.id])}
+      {:ok, {:taken, row}} -> {held(row), changed(s, [row.id])}
       {:ok, {:first, row}} -> {held(row), s}
       {:ok, refused} -> {refused, s}
       {:busy, s} -> {{:unknown, :store_busy}, s}
     end
+  end
+
+  # Spec action AskAgain: what was held for the agent is its own from here on.
+  defp taken(s, row, ask) do
+    until = s.clock.() + ask.timeout
+    Table.take(s.db, row.id, ask.note, until)
+    {:taken, %{row | holder: nil, note: ask.note, until: until}}
   end
 
   defp add(s, ask, key) do
@@ -461,6 +480,7 @@ defmodule CodingAgentFramework.Waits do
       key: key,
       awaited: JSON.encode!(ask.on),
       note: ask.note,
+      holder: ask.holder,
       asked_at: now,
       until: now + ask.timeout
     }
@@ -533,7 +553,7 @@ defmodule CodingAgentFramework.Waits do
 
   defp shown(s, row) do
     row
-    |> Map.take(~w(id agent note asked_at until)a)
+    |> Map.take(~w(id agent note holder asked_at until)a)
     |> Map.merge(%{on: JSON.decode!(row.awaited), last_read: s.last[row.id]})
   end
 end
