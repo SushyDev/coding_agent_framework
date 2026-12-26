@@ -535,6 +535,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # summary's line, which quotes the brief, begins no turn. The second delegate's lines are first
   # read by a new `Delegates`, over a row an older one left running with nothing found.
   test "a delegate that compacted in its brief's turn has its report delivered", ctx do
+    # Room for the second delegate: the first may still read busy after its report.
+    projects = ctx.dopts[:projects]
+    projects = %{projects | "app" => %{projects["app"] | cap: 2}}
+    dopts = Keyword.put(ctx.dopts, :projects, projects)
+    ctx = restart_with(ctx, dopts)
     {path, id} = running(ctx, "unit/one", 1)
     brief = "Look.\n\n[delivery #{Table.get(ctx.dtable, id).brief_uuid}]"
     lines(path, compacted(brief) ++ [reply("m9", "Done."), turn_end()])
@@ -548,7 +553,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     brief = "Look.\n\n[delivery #{Table.get(ctx.dtable, id).brief_uuid}]"
     lines(path, compacted(brief) ++ [reply("m9", "Done too."), turn_end()])
     assert %{status: "running", place: nil} = Table.get(ctx.dtable, id)
-    ctx = restart_with(ctx, ctx.dopts)
+    ctx = restart_with(ctx, dopts)
     assert {:ok, %{text: "Done too.", brief_uuid: u}} = cue_until(ctx, id, taken?)
     assert {:ok, %{kind: "reply", to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
   end
