@@ -6523,7 +6523,11 @@ agent runs (`hosts:`); every agent is here until a start can go to a host.
   sent again. What becomes known later still settles the row, and the sender hears that too.
 - No bound ends a row that waits for a host nobody hears. After `held_bound:` its sender is told once
   that it is on its way, and that sending it again can make it arrive twice.
-- A `now` message waits for the turn's end, and its answer says `next_turn`.
+- A `now` message goes as an order `now` (F-937, `HostLanes.tla`). A tool call of the agent takes it, or
+  the turn's end if none comes. One mark of each mode is under way, so it does not wait for a
+  `next_turn` one. Only other `now` rows go in its text, as much as a hook's answer has room for. An
+  older node refuses the order by its kind. The row then becomes `next_turn` in the same write, and
+  the same run gets it.
 - The answer is the turn that names the message (F-931, `HostReply.tla`). `Mailbox` reads the turns of
   every host past a cursor, in the order they came. It stores the replies of one turn and the cursor in
   one commit. A turn that answers no message here moves the cursor and is told to nobody by it:

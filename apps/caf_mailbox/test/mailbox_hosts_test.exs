@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.MailboxHostsTest do
 
   alias CodingAgentFramework.{Grants, Mailbox, SessionsSetup, Store}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
-  alias CodingAgentFramework.Sessions.Hosts
+  alias CodingAgentFramework.Sessions.{Facts, Hosts}
 
   doctest Transport.Host
 
@@ -177,13 +177,13 @@ defmodule CodingAgentFramework.MailboxHostsTest do
   defp last_turn(ctx), do: List.last(Hosts.turns_after(ctx.hosts, 0, 1_000)).id
 
   test "a message goes as an order and is delivered once its host says so", ctx do
-    assert {:ok, {:queued, id, :next_turn}} =
-             Mailbox.message(ctx.mailbox, "main", "d1", "Rebase.", key: "k")
+    opts = [key: "k", mode: :next_turn]
+    assert {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "Rebase.", opts)
+    assert {:ok, {:queued, ^id}} = Mailbox.message(ctx.mailbox, "main", "d1", "Rebase.", opts)
 
-    assert {:ok, {:queued, ^id, :next_turn}} =
-             Mailbox.message(ctx.mailbox, "main", "d1", "Rebase.", key: "k")
+    assert %{kind: "message", hand: 1, fence: 1, body: %{"uuid" => uuid, "text" => text}} =
+             order = ordered()
 
-    assert %{hand: 1, fence: 1, body: %{"uuid" => uuid, "text" => text}} = order = ordered()
     assert text == "From main (message): Rebase."
     refute Map.has_key?(order.stored, :hand) or Map.has_key?(order.stored, :rides)
 
@@ -198,6 +198,94 @@ defmodule CodingAgentFramework.MailboxHostsTest do
     assert is_integer(at)
     assert notices(ctx) == []
     refute_received {:asked, _, _}
+  end
+
+  # `HostLanes.tla`.
+  describe "a now message" do
+    test "waits for no next_turn one, and goes after the now one before it", ctx do
+      turn = send_to(ctx, "at the end", mode: :next_turn)
+      assert %{kind: "message"} = at_end = ordered()
+      one = send_to(ctx, "one")
+      assert %{kind: "now", hand: 1} = first = ordered()
+      assert uuids(first) == [one.uuid]
+
+      two = send_to(ctx, "two")
+      later = send_to(ctx, "later", mode: :next_turn)
+      passed(ctx)
+      refute_received {:asked, _, _}
+
+      said(ctx, first, "done")
+      assert %{kind: "now"} = second = ordered()
+      assert uuids(second) == [two.uuid]
+      assert %{status: "sending"} = Table.get(ctx.table, turn.id)
+      said(ctx, at_end, "done")
+      assert %{kind: "message"} = last = ordered()
+      assert uuids(last) == [later.uuid]
+    end
+
+    test "has only now rows in its text, as many as a hook's answer takes", ctx do
+      set(ctx, %{home: {:unknown, :store_busy}})
+      turn = send_to(ctx, "at the end", mode: :next_turn)
+      aside = send_to(ctx, "by the way", mode: :next_turn, wake: false)
+      now = send_to(ctx, "one")
+      quiet = send_to(ctx, "a ride", wake: false)
+      long = send_to(ctx, String.duplicate("3", 9_990))
+      set(ctx, %{home: {:host, "box", 1}})
+      fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+
+      assert %{kind: "now"} = first = ordered()
+      assert uuids(first) == [now.uuid, quiet.uuid]
+      assert %{kind: "message"} = at_end = ordered()
+      assert uuids(at_end) == [turn.uuid, aside.uuid]
+      said(ctx, first, "done")
+      assert uuids(ordered()) == [long.uuid]
+    end
+
+    test "that is quiet rides with a next_turn one and holds up no now one", ctx do
+      quiet = send_to(ctx, "a ride", wake: false)
+      turn = send_to(ctx, "at the end", mode: :next_turn)
+      assert uuids(ordered()) == [turn.uuid, quiet.uuid]
+      now = send_to(ctx, "one")
+      assert %{kind: "now"} = order = ordered()
+      assert uuids(order) == [now.uuid]
+    end
+
+    test "that an older host refuses goes to the same run at the turn's end, once", ctx do
+      m = send_to(ctx, "one")
+      quiet = send_to(ctx, "a ride", wake: false)
+      assert %{kind: "now", hand: 1} = first = ordered()
+      set(ctx, %{link: :down})
+      # As a node from before the order writes it: `Orders.read/1` had no clause for the kind.
+      asked = Map.put(first, :n, 1)
+      %{body: %{"reason" => why}} = Facts.outcome(asked, :refused, {:unknown_kind, "now"})
+      said(ctx, first, "refused", why)
+
+      # The refusal is still the word in the table, and counts no more.
+      assert %{kind: "message", hand: 2} = ordered(:unknown)
+      passed(ctx)
+      assert %{status: "sending", mode: "next_turn", hand: 2} = Table.get(ctx.table, m.id)
+
+      set(ctx, %{link: :up})
+      fact(ctx, "agent", %{"status" => "running", "run" => "s:1:1"})
+      assert %{kind: "message", hand: 2} = second = ordered()
+      assert uuids(second) == [m.uuid, quiet.uuid]
+      said(ctx, second, "done")
+      becomes(ctx, m, "delivered")
+      passed(ctx)
+      refute_received {:asked, _, {:ok, _}}
+      assert notices(ctx) == []
+    end
+
+    test "whose hook had no known end is told as perhaps read and acted on", ctx do
+      m = send_to(ctx, "one")
+      said(ctx, ordered(), "unknown", "tool_call")
+      becomes(ctx, m, "unknown")
+      assert [text] = notices(ctx)
+      assert text =~ "It may have been read, and d1 may have acted on it. It is not sent again."
+      assert text =~ "If you send it again, it can arrive twice."
+      passed(ctx)
+      refute_received {:asked, _, _}
+    end
   end
 
   test "refused messages go again in their order, only to another run, and none overtakes", ctx do

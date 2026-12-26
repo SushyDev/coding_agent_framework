@@ -25,6 +25,9 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
       :delivered
   """
 
+  # How `Sessions.Orders` refuses an order `now` in a build from before it, as the fact has it.
+  @no_now ~s(["unknown_kind","now"])
+
   @doc """
   Settles `row` by the `words` on its message and `fence`, the agent's fence on the row's host now.
   `fence` must be read before `words`: once it moved, no order is written under the older one, so a
@@ -32,10 +35,19 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
 
   `:ask` is for a row whose order is not known to be written. `{:queued, why}` makes it due again,
   `{:unknown, why}` and `{:undelivered, why}` are told to its sender, and so is `:delivered` after
-  one of them.
+  one of them. `{:next_turn, why}` makes a `now` row due again as a `next_turn` row, also for the run
+  that refused it: its node does not know the order `now` (F-937, `model/tla/HostLanes.tla`).
+
+      iex> alias CodingAgentFramework.Mailbox.Transport.Host
+      iex> row = %{status: "sending", host: "box", fence: 1, hand: 1}
+      iex> word = %{host: "box", hand: 1, word: "refused", reason: ~s(["unknown_kind","now"])}
+      iex> Host.settle(row, [word], 1)
+      {:next_turn, {:refused, ~s(["unknown_kind","now"])}}
+      iex> Host.settle(%{row | hand: 2}, [word], 1)
+      :ask
   """
   @spec settle(map, [map], integer | nil) ::
-          :keep | :ask | :delivered | {:queued | :unknown | :undelivered, term}
+          :keep | :ask | :delivered | {:queued | :next_turn | :unknown | :undelivered, term}
   def settle(row, words, fence) do
     own = Enum.find(words, &(&1.host == row.host and &1.hand == row.hand))
 
@@ -49,6 +61,7 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
 
   defp sending(nil, true), do: {:queued, :given_up}
   defp sending(nil, false), do: :ask
+  defp sending(%{word: "refused", reason: @no_now}, _), do: {:next_turn, {:refused, @no_now}}
   defp sending(%{word: "refused", reason: why}, _given_up?), do: {:queued, {:refused, why}}
   defp sending(%{word: "unknown", reason: why}, _given_up?), do: {:unknown, why}
   defp sending(_open, true), do: {:unknown, :given_up}
