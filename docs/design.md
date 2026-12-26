@@ -1560,7 +1560,7 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   run beside the agents, then the parts that hold a row or a decision of the whole instance. An
   instance starts both. A node starts those of the first list it has a use for, then its own:
   its end of the link (`Link.Node`), `Sessions.Node`, which carries out the instance's orders,
-  `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
+  `Recoveries.Ends`, `Logins.Facts`, and the reader of failed logins (`Config.node_parts/0`). `Registry`,
   `Transcripts`, `Stream` and `Sessions` run there as they do in an instance, for delegates only.
   So its `Sessions` has no `Inlet`, and nothing of the instance's mail, leases, projects or copies:
   it refuses a sweep, `:no_uses`, and runs no tidy pass. A delegate's viewer opens on a tmux server
@@ -5878,10 +5878,21 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   without one. It is also refused, `:given_up`, when an end `now` of that agent is stored behind it
   (`HostSeat.tla`, rule 5). It carries out the instance's starts, messages and ends, one at a time for each agent. It stores a
   mark before each act, and each order gets one outcome: `done`, `refused` or `unknown`. An `unknown`
-  is never tried again: after one of an end, the process may still run on that host. The outcome,
-  the facts it makes due and what was told are one commit. A message that did not go in is passed
-  over once its outcome is stored (`PassedOver.tla`), so a resume goes on without it. If it turns up
-  after all, the node tells the instance with a `late` fact.
+  is never tried again by that order. The outcome, the facts it makes due and what was told are one
+  commit. A message that did not go in is passed over once its outcome is stored
+  (`PassedOver.tla`), so a resume goes on without it. If it turns up after all, the node tells the
+  instance with a `late` fact.
+- **What an unknown end left on a node** (F-891, `HostSeat.tla`, `Recoveries.Ends`). After an end
+  that is `unknown`, the process may still run. The node ends it by itself, also while the link is
+  down and after a restart, and so it does with an orphan. It ends it by its record alone, the pid
+  and the start time. Each try starts with a read, so a process that is gone is no failed try, and a
+  pid that another process has is never signaled. There are at most three tries, 60 s apart, each a
+  row in `Acts` claimed before the act. The run's `gone` tells the instance as usual. After the last
+  try the node tells the fact `left` once, with the reason. The end then stays `unknown` in
+  `host_agents`, `["left", tries, reason]`, and the agent keeps its seat. A person ends the process on
+  that host, which the node still notices, or orders another end, which has three tries of its own.
+  It does not do what `Recoveries` does on a workstation: no viewers, and no symptom of its own. The
+  symptom a person sees is the instance's to raise.
 - **What an instance runs for another host** (F-891, `Link.Host`). Whether the host is heard
   (`Link.Heard`), the instance's side of the link (`Link`) and the ssh that carries it
   (`Link.Carrier`), under one supervisor for each host. The three start again together, since each

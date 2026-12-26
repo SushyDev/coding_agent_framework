@@ -36,6 +36,7 @@ defmodule CafRecoveries.MixProject do
       {:caf_usage, in_umbrella: true},
       {:caf_watch, in_umbrella: true},
       {:caf_accounts, in_umbrella: true, only: :test},
+      {:caf_link, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end

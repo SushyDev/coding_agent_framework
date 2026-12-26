@@ -204,6 +204,26 @@ defmodule CodingAgentFramework.NodeTest do
     for c <- [mac.c, pi.c], do: refute_file(c, "caf.db")
   end
 
+  # F-891, unit 7c. No instance is there: the node has no link while it does this.
+  test "a node ends an orphan's process by itself once it starts again", ctx do
+    mac = delegate(ctx.dir, "mac")
+    idle(mac, mac.parts)
+    stop(mac.c)
+    {:ok, table} = Sessions.Table.open(Path.join(mac.c.home, "node.db"))
+    Sessions.Table.update(table, mac.row.id, status: "orphan", start_order: "5f:1:1")
+    assert alive?(mac.row.pid)
+
+    start(mac.c)
+
+    assert {:ok, _} =
+             await(
+               fn -> if row(mac.c).status == "stopped", do: {:ok, :stopped} end,
+               scaled(20_000)
+             )
+
+    refute alive?(mac.row.pid)
+  end
+
   # F-891, unit 5: the hook the account's settings name, run as Claude Code runs it.
   test "a node answers its agents' tool calls by the app's rules, and fails closed", ctx do
     rules = [tool_hooks: {Rules, []}, heavy: [%{match: "^make", class: :heavy, pool: true}]]
@@ -992,8 +1012,12 @@ defmodule CodingAgentFramework.NodeTest do
 
     pair = pair(ctx.dir, "mac", ws, c, hears)
     LinkPair.carry_all(pair)
+    ends = pair.parts.node_ends
+    :erlang.trace(ends, true, [:receive])
     assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
     assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, 1)
+    # The outcome changed no row, and yet what ends the runs an outcome leaves was told of it.
+    assert_receive {:trace, ^ends, :receive, :look}, scaled(5_000)
 
     path = made(ctx.dir, c, 7)
     # The tree of start 7 is not the tree of start 8.

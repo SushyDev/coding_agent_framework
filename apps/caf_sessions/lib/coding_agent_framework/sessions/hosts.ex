@@ -23,8 +23,11 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     a start is refused while an earlier run lives, too. `began_n` is the number of the last one that
     was not refused;
   - `end_outcome`, `end_reason`, `end_fence`: how the last end went, under any fence. After an
-    `unknown` the process may still run on that host. A start that is done, or the run's `gone`,
-    clears it. A later end that is refused does not.
+    `unknown` the process may still run on that host until its node ended it
+    (`CodingAgentFramework.Recoveries.Ends`). A start that is done, or the run's `gone`, clears it. A
+    later end that is refused does not. A node that could not end it tells `left`: the end stays
+    `unknown`, with `["left", tries, reason]` as its reason, and a person ends the process there or
+    orders another end.
 
   A lost store makes the last end of such an agent `unknown`, with the reason `store_lost`: its
   process may live there, and the node knows nothing of it. Neither an end nor a `gone` of that node
@@ -249,7 +252,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp shape(%{kind: kind, order: nil}) when kind in @outcomes, do: {:refused, :no_order}
   defp shape(%{kind: kind}) when kind in @outcomes, do: :ok
 
-  defp shape(%{kind: kind, body: body}) when kind in ~w(agent turn gone late head),
+  defp shape(%{kind: kind, body: body}) when kind in ~w(agent turn gone late head left),
     do: if(shape?(kind, body), do: :ok, else: {:refused, {:bad_fact, kind}})
 
   defp shape(%{kind: kind}), do: {:refused, {:unknown_kind, kind}}
@@ -268,6 +271,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     Orders.number(run) != nil and said
   end
 
+  defp shape?("left", %{"tries" => n, "reason" => why}), do: is_integer(n) and is_binary(why)
   defp shape?(_kind, _body), do: false
 
   # `now?`: the fact is of the agent's fence.
@@ -321,6 +325,15 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp write(db, host, %{kind: "head", agent: agent, body: body}, true) do
     row = [host: host, agent: agent, run: body["run"], body: Store.text(body), at: now()]
     Store.upsert(db, "host_heads", row)
+  end
+
+  # Of any fence, as the outcome of an end is.
+  defp write(db, host, %{kind: "left", agent: agent, fence: fence, body: body}, _now?) do
+    why = Store.text(["left", body["tries"], body["reason"]])
+    row = agent(db, host, agent)
+
+    if row.end_reason != @left,
+      do: set(db, host, agent, end_outcome: "unknown", end_reason: why, end_fence: fence)
   end
 
   defp write(_db, _host, _fact, false), do: :ok

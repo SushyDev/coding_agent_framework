@@ -2010,6 +2010,7 @@ defmodule CodingAgentFramework do
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
       orders: Sessions.Node.reads(),
+      node_ends: Recoveries.Ends.reads(),
       backgrounds: Backgrounds.reads(),
       runs_results: Runs.Results.reads(),
       waits: %{topics: Waits.Kinds.topics(), cue: &Waits.cue/2},
@@ -2529,6 +2530,7 @@ defmodule CodingAgentFramework do
 
          {
            Sessions.Node,
+           # An end that is told unknown changes no row, so nothing else cues what ends its run.
            db: db,
            host: c.workstation,
            programs: w.programs,
@@ -2536,7 +2538,11 @@ defmodule CodingAgentFramework do
            commit: c.commit,
            orders: fn -> Link.Node.orders(pid.(:link), 0) end,
            behind: &Link.Node.behind/2,
-           write: &Link.Node.write(pid.(:link), &1),
+           write: fn facts ->
+             answer = Link.Node.write(pid.(:link), facts)
+             if ends = pid.(:node_ends), do: Recoveries.Ends.look(ends)
+             answer
+           end,
            sessions: pid.(:sessions),
            stream: pid.(:stream),
            press: press(c, w),
@@ -2548,6 +2554,17 @@ defmodule CodingAgentFramework do
              node_git(c, w, pid.(:reaper), :head, agent, start)
            end
          }
+       end},
+      {:node_ends,
+       fn pid ->
+         {Recoveries.Ends,
+          db: db,
+          host: c.workstation,
+          holder: w.holder,
+          programs: w.programs,
+          acts: pid.(:acts),
+          sessions: pid.(:sessions),
+          write: &Link.Node.write(pid.(:link), &1)}
        end},
       {:login_facts,
        fn pid ->

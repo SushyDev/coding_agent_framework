@@ -1740,6 +1740,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     "tmux" => [:sessions, :recoveries],
     "sessions" => [
       :orders,
+      :node_ends,
       :delegates,
       :mailbox,
       :ends,
