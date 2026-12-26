@@ -156,6 +156,31 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
     assert File.ls!(cancels) == []
   end
 
+  # F-888, `ScriptCut.tla`'s Mark: by the caller alone, once, and no cancel.
+  test "a cut marks the runs of its callers, ended ones too, and cancels nothing" do
+    dir = test_dir()
+    follow = follow(dir, job("running"), [])
+
+    for {id, caller} <- [{"run-t1", "41 x"}, {"run-t2", "42 x"}, {"run-t3", "43 x"}],
+        do: {:ok, %{cut_at: nil}} = Follow.ask(follow, run(id, caller))
+
+    assert :ok = Follow.ended(follow, "run-t2", "ended", "ended exit 0")
+    assert :ok = Follow.mark_cut(follow, ["41 x", "42 x", "9 none"])
+
+    assert {:ok, %{cut_at: at, cancel: nil, state: "queued"} = first} =
+             Follow.row(follow, "run-t1")
+
+    assert is_integer(at)
+    assert {:ok, %{cut_at: ended_at, state: "ended"}} = Follow.row(follow, "run-t2")
+    assert is_integer(ended_at)
+    assert {:ok, %{cut_at: nil}} = Follow.row(follow, "run-t3")
+
+    # Asked again, as after a mark with no answer: the first one stays.
+    assert :ok = Follow.mark_cut(follow, ["41 x"])
+    assert Follow.row(follow, "run-t1") == {:ok, first}
+    refute_received {:jobs_cancel, _}
+  end
+
   test "a cancel that gets no answer is asked once, says so, and its mark stays" do
     c = started(:empty)
     signal(c, "-TERM")

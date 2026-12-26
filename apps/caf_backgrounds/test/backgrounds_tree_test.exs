@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
              pgid: 4_156_158,
              sid: 4_156_157,
              ended: false,
+             stopped: false,
              start: "Sun Dec 20 06:25:07 2026"
            }
 
@@ -98,6 +99,14 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
              [one: %{pid: 11_710, start: start}, group: %{pid: 11_711, start: start}]
   end
 
+  test "a process that a signal holds still reads as stopped, with or without a terminal" do
+    lines = "  900   812   900 T    #{@start}\n  901   900   901 T+   #{@start}\n"
+    {:ok, read} = Processes.parse("no-proc\n" <> lines <> "--\n", [])
+    assert [%{stopped: true, ended: false}, %{stopped: true}] = Map.values(read.procs)
+    {:ok, read} = Processes.parse(@macos, [])
+    refute Enum.any?(Map.values(read.procs), & &1.stopped)
+  end
+
   test "a list with no process is unreadable" do
     assert {:unknown, {:unreadable, _}} = Processes.parse("proc\n--\n", [])
     assert {:unknown, {:unreadable, _}} = Processes.parse("ps: bad option\n", [])
@@ -126,6 +135,12 @@ defmodule CodingAgentFramework.BackgroundsTreeTest do
 
     assert tree.targets ==
              [group: @root, one: %{pid: 21, start: @start}, one: %{pid: 22, start: @start}]
+  end
+
+  test "`down` has each process by itself, a parent before its children, whatever their pids" do
+    read = host([{10, 5, 10, 10}, {8, 10, 10, 10}, {7, 8, 7, 10}, {30, 10, 30, 10}])
+    tree = Tree.find(read, [@root], @boot, [])
+    assert for(%{pid: pid} <- tree.down, do: pid) == [10, 8, 30, 7]
   end
 
   test "a found member's group is not followed while another program leads it" do

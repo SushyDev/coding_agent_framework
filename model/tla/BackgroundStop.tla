@@ -20,6 +20,10 @@
 (* names what is left, and the stop may be asked again: it keeps what is   *)
 (* stored and begins with TERM.                                            *)
 (*                                                                         *)
+(* A move's stop of a command that only waits begins past the TERM, with a *)
+(* round of KILL (`By`). TERM would run the client's trap, which cancels   *)
+(* its run, and the move keeps that run (RunFollow.tla's `EndClient`).     *)
+(*                                                                         *)
 (* A group is signaled by its number only while its leader has its pid and *)
 (* start time. With its leader gone, each member is signaled by its own.   *)
 (* A process that is not the command's ends the descent: another recorded  *)
@@ -51,6 +55,7 @@ CONSTANTS
     MaxRounds,   \* the rounds of KILL
     MaxAsks,     \* how often the stop is asked
     MaxCrashes,  \* the framework's restarts
+    By,          \* who asks the stops: "person" or "move"
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -68,10 +73,11 @@ Breaks == {
     "LeftUnstored",  \* what an "unknown" names is not stored
     "PollForgets",   \* a read in the grace does not store what it found
     "NoBound",       \* the rounds of KILL have no end
-    "SaidCanceled"   \* a run whose client was signaled is said to be canceled
+    "SaidCanceled",  \* a run whose client was signaled is said to be canceled
+    "MoveTermsToo"   \* a move's stop begins with TERM, as a person's does
 }
 
-ASSUME Break \in Breaks /\ Root \in Procs
+ASSUME Break \in Breaks /\ Root \in Procs /\ By \in {"person", "move"}
 
 VARIABLES
     \* the host
@@ -218,9 +224,11 @@ Targets(f) == {IF grp[p] \in Live /\ ~Mixed(grp[p]) THEN grp[p] ELSE p : p \in f
 -----------------------------------------------------------------------------
 (* The framework *)
 
+\* A move's is written as one whose TERM and grace are over, so no restart sends it either.
 Ask ==
     /\ tree = "up" /\ stop \in {"none", "unknown"} /\ asks < MaxAsks
-    /\ stop' = "asked" /\ asks' = asks + 1
+    /\ stop' = IF By = "move" /\ Break # "MoveTermsToo" THEN "termed" ELSE "asked"
+    /\ asks' = asks + 1
     /\ round' = 0 /\ left' = {} /\ pc' = "read"
     /\ UNCHANGED <<host, theRun, stored, said, life, todo, ghosts>>
 
@@ -369,10 +377,13 @@ CancelIsTrue ==
     /\ said = "canceled" => run = "canceled"
     /\ said # "none" => client \in seen
 
+\* A move's stop never runs the client's trap, so its run goes on.
+MoveKeepsRun == By = "move" => ~trapped /\ run = "on"
+
 \* Where KILL ends every process, a stop does not end as "unknown".
 KillEnds == ~Stuck => stop # "unknown"
 
 \* Every stop has its answer, through a restart too.
-StopEnds == stop = "asked" ~> stop \in Answers
+StopEnds == stop \in UnderWay ~> stop \in Answers
 
 =============================================================================

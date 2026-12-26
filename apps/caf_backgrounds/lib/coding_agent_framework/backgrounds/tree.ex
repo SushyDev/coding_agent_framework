@@ -43,6 +43,7 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
         }
   @type t :: %{
           found: [pos_integer],
+          down: [held],
           targets: [{:group | :one, held}],
           clients: [held],
           spared: [map]
@@ -59,7 +60,8 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
   A process marked `ended` is never in `found`, and hides nothing: its group, its session and what
   runs below it are still followed. So a stop is done only when no live member is left.
 
-  `targets` are what to signal: a group by its leader, or one process alone. `spared` names the
+  `targets` are what to signal: a group by its leader, or one process alone. `down` is each of
+  `found` by itself, from the top down: a parent before its children. `spared` names the
   protected processes that were met, without their `start`.
   """
   @spec find(Processes.t() | map, [held, ...], String.t() | nil, [guard]) :: t
@@ -92,6 +94,7 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
 
     %{
       found: Enum.sort(found),
+      down: found |> Enum.sort_by(&{depth(live, &1, 0), &1}) |> Enum.map(&held(live[&1])),
       targets: targets(live, found),
       clients: for(pid <- read.clients, pid in found, do: held(live[pid])),
       spared: spared |> Enum.sort() |> Enum.map(&guards[&1])
@@ -147,6 +150,12 @@ defmodule CodingAgentFramework.Backgrounds.Tree do
       true -> nil
     end
   end
+
+  # How many live parents it has.
+  defp depth(_live, _pid, @deep), do: @deep
+
+  defp depth(live, pid, n),
+    do: if(proc = live[pid], do: depth(live, proc.ppid, n + 1), else: n)
 
   # A group is signaled as one only when its leader runs and all of it is the command's.
   defp targets(live, found) do

@@ -51,9 +51,7 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
   end
 
   defp read(c, until) do
-    with {:ok, read} <- Processes.read(c.procs, [], c.files),
-         {:ok, guards} <- c.guards.() do
-      tree = Tree.find(read, [c.command | c.stored], c.boot, guards)
+    with {:ok, _read, tree} <- host(c) do
       c = %{c | spared: Enum.uniq_by(c.spared ++ tree.spared, & &1.pid)}
       # Its process is a protected one, such as a server, or has become one: it is not ended.
       protected = Enum.any?(tree.spared, &(&1.pid == c.command.pid))
@@ -61,8 +59,20 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
       # A refusal says that nothing was done.
       if protected and c.stop == "asked" and c.stored == [],
         do: {:refused, {:protected, spared(c)}},
-        else: with({:ok, c} <- keep(c, tree), do: next(c, tree, protected, until))
+        else:
+          with(
+            {:ok, c} <- keep(c, held(tree), tree.clients),
+            do: next(c, tree, protected, until)
+          )
     end
+  end
+
+  @doc false
+  # One read of the host, and the command's processes in it. `Backgrounds.Cut` reads so too.
+  def host(c) do
+    with {:ok, read} <- Processes.read(c.procs, [], c.files),
+         {:ok, guards} <- c.guards.(),
+         do: {:ok, read, Tree.find(read, [c.command | c.stored], c.boot, guards)}
   end
 
   defp next(c, tree, protected, until) do
@@ -75,11 +85,12 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
     end
   end
 
+  @doc false
   # Spec actions Read and Poll: what a read found is on the row before anything follows from it.
   # The next read may find it by nothing else.
-  defp keep(c, tree) do
-    stored = Enum.uniq(c.stored ++ held(tree))
-    clients = Enum.uniq(c.clients ++ tree.clients)
+  def keep(c, held, clients) do
+    stored = Enum.uniq(c.stored ++ held)
+    clients = Enum.uniq(c.clients ++ clients)
     kept = %{c | stored: stored, clients: clients}
 
     if kept == c do
@@ -103,13 +114,18 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
          do: wait(%{c | stop: stop, round: round})
   end
 
-  defp ended(%{stored: []}), do: {:ok, %{gone: true}}
-  defp ended(c), do: {:ok, %{stopped: true, runs: runs(c), spared: spared(c)}}
+  @doc false
+  def ended(%{stored: []}), do: {:ok, %{gone: true}}
+  def ended(c), do: {:ok, %{stopped: true, runs: runs(c), spared: spared(c)}}
+
+  @doc false
+  # As a run's row names its caller.
+  def callers(c), do: for(client <- c.clients, do: "#{client.pid} #{client.start}")
 
   defp runs(%{clients: []}), do: []
 
   defp runs(c) do
-    callers = for client <- c.clients, do: "#{client.pid} #{client.start}"
+    callers = callers(c)
 
     case c.runs.(callers) do
       {:ok, rows} -> for caller <- callers, do: said(Enum.find(rows, &(&1.caller == caller)))
@@ -169,7 +185,8 @@ defmodule CodingAgentFramework.Backgrounds.Stop do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  defp pause(ms) do
+  @doc false
+  def pause(ms) do
     receive do
     after
       ms -> :ok

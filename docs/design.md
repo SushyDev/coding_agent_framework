@@ -1317,6 +1317,25 @@ from the row.
 - **Not found**: a process in a session of its own whose parent ended before a read saw it. macOS gives
   no session numbers, so there it is one in a process group of its own.
 
+**A cut of a background command** (F-888, `Backgrounds.cut/6`, `ScriptCut.tla`) is a move's stop of a
+command that only waits, such as a script that waits for its `caf-run`. No move asks it yet. A stop's TERM
+would run the client's trap, which cancels the run. So `Backgrounds.Cut` sends no TERM:
+
+1. **Stop where it stands.** Each process gets SIGSTOP by itself, a parent before its children, until a read
+   finds all of them stopped. After 10 s the command goes on, and the answer names those that did not stop.
+2. **Look.** With nothing moving, the caller's `look` says whether the command still only waits. It has 5 s.
+3. **Mark.** The command's row says `cut`, and then `Runs.Follow.mark_cut/2` marks its runs (`cut_at`).
+4. **KILL**, one by one from the bottom up, for at most three rounds.
+
+When 1 or 2 says no, each process gets SIGCONT, from the bottom up, and the answer is a refusal that says
+that the command works. Each signal checks the pid and the start time. A stop and a cut never join: each is
+refused while the other is on the row.
+
+A restart goes on from the row. Before the look (`stilling`) the command is let go on. After it (`cut`) the
+mark and the KILL follow, if all of it still stands still. While the framework is down, a command in step 1 or 2
+stands still. So `Backgrounds.LetGo` starts right after the instance's `Registry`, before every slower part,
+and sends the SIGCONT before the start goes on.
+
 **A held wait** (F-888, `HeldWait.tla`). An agent that waits in a shell of its own session keeps that
 session from a move. `Waits` (`caf_waits`, one per host) holds the wait instead: one row in the table
 `waits`, and one message that wakes the agent when the wait ends. What can be waited on is the start
@@ -2366,7 +2385,8 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Recoveries` | the healer (F-182): records each broken state in `Watch`, acts only by the allow-list's remedy for its kind and under its cap, takes its act in `Acts`, acts once per state, verifies, drops a remedy whose verify failed, and asks for the rest; reopens a lost viewer, and so starts a host's tmux server again after it dies; ends an orphan's process, or one that did not exit after its end within its stop's deadline, by `Holder.Process` (`Sessions` itself never kills). Two states wait for a person, whose clear (the `remedy` prompt's answer, F-183) makes the next one new: a viewer lost a third time within a window, and an end whose process outlived the KILL (`unknown`, F-118's new-5); the fault ledger shows both | no table of its own |
 | `AbsentMains` | the healer of `absent_main` (F-183, `Remedies.tla`): a main session whose process exited by itself, resumed once per absence through `Mains` under the `Scheduler`'s lease, on the same shape as `Recoveries`; a second absence of one main within the bound is asked | no table of its own |
 | `Limits` | the healer of a usage limit (F-186, `Limit.tla`): each agent's limit record read onto its row, and each phase's remedy (`press_stop`, `go_on`, and F-191's `move` of a limit far from its reset through the `Mover`) on the same shape, written through `Sessions`, pressed through its checked press, the word stored through `Mailbox` or `Delegates` ("Usage limits") | no table of its own: the phase is the agent row's `usage_limit` |
-| `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min; ends one, with every process of it, when a stop is asked (F-888) | `backgrounds` |
+| `Backgrounds` | each background command's owner, task and process, from `Intake`'s rows and the host's processes; tells an agent of a parked subagent's command, once quietly and once past 10 min; ends one, with every process of it, when a stop or a cut is asked (F-888) | `backgrounds` |
+| `Backgrounds.LetGo` | at its start, SIGCONT to each command that a cut had stopped when the framework went down (F-888) | none |
 | `Waits` | what agents wait for (F-888): a row per wait, read by its kind at the start, on cues and at an interval; ends it once and wakes its agent once, through `Mailbox` | `waits` |
 | `LoginEvents` | the reader of lost logins in `Intake`'s rows (F-857, `Login.tla`'s Take): a `StopFailure` with `error: "authentication_failed"` marks its row's account (`Logins.failed/4`), and every `Stop` goes to `Logins.stopped/4`; rows read in id order from its stored place (`login_events`, `login_events_stop`), moved only once `Logins` answered, an unknown answer read again after 30 s; a first start begins past the last row | — |
 | `Refusals.OnceEnds` | on a node only: how each call ended that took a one-time allow, read from the call's transcript at each `intake` cue, and every 500 ms while one is held (F-891) | `intake_once`'s settled states; a call takes its grant in `Intake`'s transaction |
@@ -8585,7 +8605,11 @@ kill's cancel too. Every design configuration checks `NoEndWhileRunning` (a run 
 job may run only as `unknown` at the end of its kill), `UnknownAfterKill` and `KilledIsStopped`
 (`killed` only once the job reads canceled or gone, never over an end). Breaks `OneRead` (one
 unanswered read ends the run), `KillUnstopped` (the cancel's ask ends it killed) and
-`KillOverEnd` (an end read during the kill is reported killed) each fail one of them.
+`KillOverEnd` (an end read during the kill is reported killed) each fail one of them. F-888 adds a move
+of the agent's session, for the runs in `Movers`: `Hold` stores a held wait on a sent run, `EndClient`
+ends its wrapper by KILL, and `Wake` tells the agent the run's end. `LeftIsHeld`, `LeftWasSent` and
+`LeftIsTold` say that no such agent is left without its answer. Breaks: `MoveTerms` (the wrapper's trap
+cancels the run), `EndBeforeHold`, `EndQueued` and `HoldInMemory`.
 
 `HeldWait.tla` (F-888, step 2 of durable waits; `Waits`) models a wait the framework holds for
 an agent, so no shell of its session waits. The wait is a row, its end is read and not only cued,
@@ -8614,7 +8638,17 @@ checks that `stopped` is true of all that a read could see, that only the comman
 signaled, that each is stored first, that a run is said to be canceled only when it is, and that every
 stop has its answer. Breaks: `FirstGroup`, `ReadOnce`, `SaidEarly`, `StoredLate`, `PidAlone`,
 `NumberAlone`, `NoGuard`, `WholeGroup`, `DescentOnly`, `LeadersOnly`, `LeftUnstored`, `PollForgets`,
-`NoBound` and `SaidCanceled`.
+`NoBound` and `SaidCanceled`. With `By` a move, the stop begins past the TERM, so a client's trap never
+runs and its run goes on (`MoveKeepsRun`, Break `MoveTermsToo`).
+
+`ScriptCut.tla` (F-888, `Backgrounds.Cut`) models a move that cuts an app's script which waits for its run,
+and the results that the app then writes in its place, which are not built yet. The cut stops the command's processes where they stand,
+looks whether the wrapper is still there, marks the run's row, and only then sends KILL. The callback is
+owed on that row, with one deadline, and may run twice. It checks that only one of the two writes
+(`OneWriter`), that no script goes on from a wrapper the move ended (`SeesNoCut`) or is cut at its results
+(`WorkIsNotCut`), that the run is kept, that nothing stays stopped, and that the agent is woken with a true
+word. Breaks: `NoStill`, `WrapperFirst`, `NoLook`, `KillFirst`, `MarkFirst`, `ParentFirst`, `ContFirst`,
+`LeftStill`, `NoStillBound`, `ContStopped`, `AlwaysCallback`, `WakeFirst`, `NoDeadline`, `OwedInMemory` and `SaidWritten`.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the

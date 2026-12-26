@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Backgrounds, Holder, Intake, Sessions, Shell}
-  alias CodingAgentFramework.Backgrounds.{Processes, Stop, Table}
+  alias CodingAgentFramework.Backgrounds.{LetGo, Processes, Stop, Table}
 
   doctest Stop
 
@@ -576,5 +576,200 @@ defmodule CodingAgentFramework.BackgroundsStopTest do
              Backgrounds.running(part, "app-main")
 
     assert runs?(ctx, c.pid)
+  end
+
+  # A script that waits for its kid, as one waits for a `caf-run`. With `set -m` the kid leads a
+  # group of its own, and the script would go on if it saw the kid stop. What either does after a
+  # signal or an end is in the file `log`, whole once both have ended.
+  describe "a cut" do
+    @trapping ~S(trap 'echo "$0 trap" >>"$1"' HUP TERM INT; echo "$0 $$" >&3; ) <>
+                ~S[while :; do read -r _ <&4; case $? in 0) exit 3 ;; 1) exit ;; esac; done]
+    @script ~S(log=$1; trap 'echo trap >>"$log"' HUP TERM INT; set -m; ) <>
+              ~S("$sh" -c "$2" kid "$log" & wait "$!"; s=$?; ) <>
+              ~S(echo "past $s" >>"$log"; echo "past $s" >&3; read -r _ <&4)
+
+    defp script(ctx, more \\ %{}) do
+      log = Path.join(ctx.dir, "log")
+      File.write!(log, "")
+      c = command(ctx, "b1", @script, [log, @trapping])
+      kid = heard(c.port, "kid")
+      procs = read(ctx).procs
+      held = for pid <- [c.pid, kid], do: %{pid: pid, start: procs[pid].start}
+      # A stopped process does not see its pipe close, so none is left stopped.
+      on_exit(fn ->
+        for one <- Enum.reverse(held), do: Holder.Process.signal(ctx.procs, one, "CONT")
+      end)
+
+      Map.merge(c, %{kid: kid, log: log, held: held, id: row(ctx, "b1", c.pid, more)})
+    end
+
+    defp cut(ctx, part, look) do
+      answer = Backgrounds.cut(part, "app-main", "b1", "mover", look)
+      neighbor_lives(ctx)
+      answer
+    end
+
+    # Its processes run, its row holds no stop, and only the kid's own end takes the script on.
+    defp goes_on(ctx, c) do
+      procs = read(ctx).procs
+      assert [false, false] = for(%{pid: pid} <- c.held, do: procs[pid].stopped)
+      assert %{stop: nil, stop_found: nil, ended_at: nil} = stored(ctx, c.id)
+      Port.command(c.port, "end\n")
+      assert heard(c.port, "past") == 3
+      assert File.read!(c.log) == "past 3\n"
+      neighbor_lives(ctx)
+    end
+
+    defp frozen(ctx, c, stop, clients) do
+      for held <- c.held, do: {:ok, :sent} = Holder.Process.signal(ctx.procs, held, "STOP")
+      found = Stop.found(%{stored: c.held, clients: clients})
+      Table.update(ctx.rows, c.id, stop: stop, stop_round: 0, stop_found: found)
+    end
+
+    defp settled(ctx, id, done) do
+      await(fn ->
+        row = stored(ctx, id)
+        if done.(row), do: {:ok, row}, else: {:not_yet, row}
+      end)
+    end
+
+    test "ends all of it, and nothing of it runs a trap or sees an end", ctx do
+      c = script(ctx)
+      test = self()
+
+      look = fn seen ->
+        procs = read(ctx).procs
+        send(test, {:seen, seen, for(%{pid: pid} <- seen.processes, do: procs[pid].stopped)})
+        :waits
+      end
+
+      assert {:ok, %{stopped: true, runs: []}} = cut(ctx, part(ctx), look)
+      held = c.held
+      assert_received {:seen, %{processes: ^held, clients: []}, [true, true]}
+      refute runs?(ctx, c.pid) or runs?(ctx, c.kid)
+      assert File.read!(c.log) == ""
+      assert stored(ctx, c.id) == nil
+    end
+
+    test "that the look refuses lets it go on, from the bottom up", ctx do
+      c = script(ctx)
+      assert cut(ctx, part(ctx), fn _ -> {:works, :past} end) == {:refused, {:works, :past}}
+      goes_on(ctx, c)
+    end
+
+    test "whose look hangs or ends lets it go on", ctx do
+      c = script(ctx)
+      part = part(ctx, stop_look: 100)
+
+      hangs = fn _ ->
+        receive do
+          :never -> :waits
+        end
+      end
+
+      assert cut(ctx, part, hangs) == {:refused, {:works, {:look, :timeout}}}
+      assert cut(ctx, part, fn _ -> exit(:boom) end) == {:refused, {:works, {:look, :boom}}}
+      goes_on(ctx, c)
+    end
+
+    test "names a process that does not stop within the bound, and lets the others go on", ctx do
+      c = script(ctx)
+      kill = Path.join(ctx.dir, "kill")
+
+      File.write!(kill, """
+      #!#{program!(:sh)}
+      [ "$1 $3" = "-STOP #{c.kid}" ] || exec "#{program!(:kill)}" "$@"
+      """)
+
+      File.chmod!(kill, 0o755)
+      part = part(ctx, programs: programs(host(), %{kill: kill}), stop_still: scaled(2_000))
+      look = fn _ -> raise "not all of it is stopped" end
+      assert {:refused, {:works, {:not_stopped, [kid]}}} = cut(ctx, part, look)
+      assert kid == List.last(c.held)
+      goes_on(ctx, c)
+    end
+
+    test "is refused for a command with a protected process, or with a stop on its row", ctx do
+      c = script(ctx)
+      agent(ctx, "other", c.kid)
+      part = part(ctx)
+      waits = fn _ -> :waits end
+      assert {:refused, {:works, {:protected, [%{what: :agent}]}}} = cut(ctx, part, waits)
+      goes_on(ctx, c)
+      Table.update(ctx.rows, c.id, stop: "unknown")
+      assert cut(ctx, part, waits) == {:refused, {:stop, "unknown"}}
+    end
+
+    test "and a stop do not join", ctx do
+      script(ctx)
+      part = part(ctx)
+      stop = fn _ -> {:works, Backgrounds.stop(part, "app-main", "b1", "operator")} end
+      assert cut(ctx, part, stop) == {:refused, {:works, {:refused, {:stop, "stilling"}}}}
+    end
+
+    test "that a restart finds before its look lets it go on", ctx do
+      c = script(ctx)
+      frozen(ctx, c, "stilling", [])
+      part(ctx)
+      settled(ctx, c.id, &(&1.stop == nil))
+      goes_on(ctx, c)
+    end
+
+    # Before `Backgrounds` starts, and without it: `LetGo` writes nothing.
+    test "that a restart finds before its look is let go on first by `LetGo`", ctx do
+      c = script(ctx)
+      frozen(ctx, c, "stilling", [])
+      stored = stored(ctx, c.id)
+      start_supervised!({LetGo, Keyword.take(ctx.opts, [:db, :host, :programs, :holder])})
+      procs = read(ctx).procs
+      assert [false, false] = for(%{pid: pid} <- c.held, do: procs[pid].stopped)
+      assert stored(ctx, c.id) == stored
+      part(ctx)
+      settled(ctx, c.id, &(&1.stop == nil))
+      goes_on(ctx, c)
+    end
+
+    test "whose look said yes stays stopped through `LetGo`", ctx do
+      c = script(ctx)
+      frozen(ctx, c, "cut", [])
+      start_supervised!({LetGo, Keyword.take(ctx.opts, [:db, :host, :programs, :holder])})
+      procs = read(ctx).procs
+      assert [true, true] = for(%{pid: pid} <- c.held, do: procs[pid].stopped)
+    end
+
+    test "that a restart finds after its look is marked and ended", ctx do
+      c = script(ctx)
+      [_, kid] = c.held
+      frozen(ctx, c, "cut", [kid])
+      test = self()
+      tries = :counters.new(1, [])
+
+      # The first mark gets no answer: nothing is ended, and it is asked again.
+      mark = fn callers ->
+        :counters.add(tries, 1, 1)
+        first = :counters.get(tries, 1) == 1
+        send(test, {:mark, callers, runs?(ctx, c.pid) and runs?(ctx, c.kid)})
+        if first, do: {:unknown, :busy}, else: :ok
+      end
+
+      part(ctx, mark: mark, retry: 50)
+      settled(ctx, c.id, &(&1 == nil))
+      callers = ["#{kid.pid} #{kid.start}"]
+      assert_received {:mark, ^callers, true}
+      assert_received {:mark, ^callers, true}
+      assert File.read!(c.log) == ""
+      neighbor_lives(ctx)
+    end
+
+    test "that a restart finds after its look, but that runs, goes on with no mark", ctx do
+      c = script(ctx)
+      found = Stop.found(%{stored: c.held, clients: [List.last(c.held)]})
+      Table.update(ctx.rows, c.id, stop: "cut", stop_round: 0, stop_found: found)
+      test = self()
+      part(ctx, mark: &send(test, {:mark, &1}))
+      settled(ctx, c.id, &(&1.stop == nil))
+      refute_received {:mark, _}
+      goes_on(ctx, c)
+    end
   end
 end

@@ -655,7 +655,7 @@ defmodule CodingAgentFramework.Holder.Process do
   def group_sh, do: @group_sh
 
   @doc """
-  Sends `signal` (`"TERM"` or `"KILL"`) to the process with `record`'s pid and start time, or,
+  Sends `signal` (`"TERM"`, `"KILL"`, `"STOP"` or `"CONT"`) to the process with `record`'s pid and start time, or,
   with `group: true`, to the group it leads (a held program leads its own: dtach's child starts
   a session). Answers `{:ok, :sent}`, `{:ok, :gone}` when no process has that pid and start time
   (nothing was sent), or `{:unknown, reason}`. A group's signal that fails while every member of
@@ -666,7 +666,7 @@ defmodule CodingAgentFramework.Holder.Process do
   """
   @spec signal(t, held, String.t(), keyword) :: {:ok, :sent | :gone} | {:unknown, term}
   def signal(%__MODULE__{holder: h} = p, %{pid: pid, start: start}, signal, opts \\ [])
-      when signal in ["TERM", "KILL"] do
+      when signal in ["TERM", "KILL", "STOP", "CONT"] do
     target = if Keyword.get(opts, :group, false), do: "-#{pid}", else: "#{pid}"
     args = ["-c", @signal, "caf-signal", p.ps, p.kill, "#{pid}", normal(start), signal, target]
 

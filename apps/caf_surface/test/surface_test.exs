@@ -76,7 +76,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
 
     keys =
-      ~w(home_keeper home reaper names cues inlet usage stream intake intake_http sampler sessions acts)a
+      ~w(home_keeper home reaper names let_go cues inlet usage stream intake intake_http sampler sessions acts)a
 
     keys =
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a

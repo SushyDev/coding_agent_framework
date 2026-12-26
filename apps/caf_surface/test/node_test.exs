@@ -40,9 +40,9 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # The order an instance started its parts in before the tree was split in two lists, with
-  # `waits` (F-888), added since.
+  # `waits` and `let_go` (F-888), added since.
   @before_split ~w(home_keeper home
-    reaper names cues acts inlet stream usage logins intake intake_http intake_drain sampler
+    reaper names let_go cues acts inlet stream usage logins intake intake_http intake_drain sampler
     registry transcripts sessions
     watch recoveries tracker scheduler scheduler_drain mailbox delegates mover mains refusals
     prompts prompts_reader absent_mains limits stuck_backgrounds hooks_silent interventions
