@@ -2084,8 +2084,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
-    # 100 s from the run's end, not from the turn's first read hours ago, the open bound ends it.
+    # 100 s from the run's end, not from the turn's first read hours ago, the open bound is
+    # reached. Its row's runs were asked 40 s before, so it ends at the next ask (F-927).
     Agent.update(ctx.clock, &(&1 + 40_000))
+    settle(ctx)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    Agent.update(ctx.clock, &(&1 + 20_000))
 
     assert {:ok, %{taken_by: "open_work", text: notice}} =
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))

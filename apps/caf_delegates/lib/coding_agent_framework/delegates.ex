@@ -3975,55 +3975,70 @@ defmodule CodingAgentFramework.Delegates do
   # F-722, F-918 (`Watchdog.tla`'s WaitNotStall): the time its run waited or went on does not
   # count. While a run of its is open the bound starts again at each read, and then it counts
   # from the run's end. A read with no answer decides nothing.
+  #
+  # F-927: a row's runs are asked at most once per `@rest`, whatever the answer was, and not at
+  # every step of a row that waits. The first ask after a restart is due at once. The bound acts
+  # only on an ask just made, so it may act up to a rest late, never early.
   defp open_bound(s, row, agent, reply, open, {:ok, turn}) do
     now = s.clock.()
+    rest = if s.runs, do: @rest, else: 0
+    entry = open_entry(s, row, List.last(turn.progress)[:uuid] || {:open, reply}, now, rest)
+
+    if entry.asked && now - entry.asked < rest,
+      do: put_in(s.open_work[row.id], entry),
+      else: open_ask(s, row, agent, reply, open, turn, %{entry | asked: now}, rest)
+  end
+
+  # When the chain's latest open turn was first read here (`since`), when its runs were last
+  # asked, whether one was open then (`waits`), and the row's next time (`at`). A new turn of
+  # the chain starts the bound again and brings no ask of its own.
+  defp open_entry(s, row, key, now, rest) do
+    case s.open_work[row.id] do
+      %{key: ^key} = entry ->
+        entry
+
+      %{asked: asked, waits: true} ->
+        %{key: key, since: now, asked: asked, waits: true, at: asked + rest}
+
+      %{asked: asked} ->
+        at = max(now + s.open_bound, asked + rest)
+        %{key: key, since: now, asked: asked, waits: false, at: at}
+
+      nil ->
+        %{key: key, since: now, asked: nil, waits: false, at: now}
+    end
+  end
+
+  defp open_ask(s, row, agent, reply, open, turn, %{asked: now} = entry, rest) do
+    keep = &put_in(s.open_work[row.id], Map.merge(entry, &1))
 
     case open_runs(s, row) do
-      # Asked again after `@rest`: the run's end starts the bound again.
-      {:ok, %{open: [_ | _]}} -> elem(open_since(s, row, reply, turn, {:waits, now}), 0)
-      {:ok, %{ended: at}} -> open_settle(s, row, agent, reply, open, turn, min(at || 0, now))
-      :unread -> s
+      # F-877: no part tells of the run's end, so the row's time while it is open is the next ask.
+      {:ok, %{open: [_ | _]}} ->
+        keep.(%{since: now, waits: true, at: now + @rest})
+
+      {:ok, %{ended: ended}} ->
+        since = max(entry.since, min(ended || 0, now))
+        kept = %{since: since, waits: false}
+
+        if now - since >= s.open_bound,
+          # Kept with a time ahead, for an act that finds the transcript moved or at a limit.
+          do: open_settle(keep.(Map.put(kept, :at, now + @rest)), row, agent, reply, open, turn),
+          else: keep.(Map.put(kept, :at, max(since + s.open_bound, now + rest)))
+
+      :unread ->
+        keep.(%{at: now + @rest})
     end
   end
 
-  defp open_settle(s, row, agent, reply, open, turn, ended) do
-    {s, since} = open_since(s, row, reply, turn, ended)
+  defp open_settle(s, row, agent, reply, open, turn) do
+    notice = open_notice(row, reply, open, {:bound, s.open_bound})
+    drops = progress_keys(s, {:ok, turn})
 
-    if s.clock.() - since >= s.open_bound do
-      notice = open_notice(row, reply, open, {:bound, s.open_bound})
-      drops = progress_keys(s, {:ok, turn})
-
-      acted(s, agent, :unmoved, fn s ->
-        s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
-        %{s | open_work: Map.delete(s.open_work, row.id)}
-      end)
-    else
-      s
-    end
-  end
-
-  # The bound's start for the chain's latest open turn: this process's first read of it, or
-  # `from` when that is later (a run's end, or now while one is open). The bound's end is kept
-  # for the one wake; while a run is open, `@rest` from now.
-  defp open_since(s, row, reply, turn, from) do
-    key = List.last(turn.progress)[:uuid] || {:open, reply}
-    now = s.clock.()
-
-    since =
-      case s.open_work[row.id] do
-        %{key: ^key, since: since} -> since
-        _ -> nil
-      end
-
-    {start, wake} =
-      case from do
-        {:waits, at} -> {at, false}
-        at -> {max(since || now, at), true}
-      end
-
-    # F-877: no part tells of the run's end, so the row's time while it is open is the next ask.
-    at = if wake, do: start + s.open_bound, else: start + @rest
-    {put_in(s.open_work[row.id], %{key: key, since: start, at: at}), start}
+    acted(s, agent, :unmoved, fn s ->
+      s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
+      %{s | open_work: Map.delete(s.open_work, row.id)}
+    end)
   end
 
   defp open_notice(row, reply, open, why) do
