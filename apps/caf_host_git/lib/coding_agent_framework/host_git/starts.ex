@@ -11,10 +11,17 @@ defmodule CodingAgentFramework.HostGit.Starts do
   names, so two starts can never both hold it.
 
   Each function that writes is one transaction on the caller's `db`, except `told/3`,
-  `ask_within/2` and `give_up_within/2`: they write in the caller's transaction, so an end is kept in one commit with what
-  told it, and a start with the row that says what it waits for. None starts a
-  process. A row holds no path: `HostGit.path/2` makes it from the host's folder, the project and
+  `goes_on/2`, `stays/2` and those named `_within`: they write in the caller's transaction, so an end is
+  kept in one commit with what told it, and a start with the row that says what it waits for. None
+  starts a process. A row holds no path: `HostGit.path/2` makes it from the host's folder, the project and
   the agent.
+
+  A start may go on in its worktree, as a resume does. A removal that was given up may still run there,
+  so the use gets a number first: `again/2` writes it, `HostGit.use_again/3` marks it on the host,
+  `marked/3` keeps the answer, and `goes_on/2` is written with the order. Until then the end that was told
+  counts, `stays/2` takes the start back to it, and the branch neither lands nor is released.
+
+  A removal is `removing/2`, then `HostGit.remove/3`, then `removed/3`.
 
   A landing takes time, so it is two calls. `land/2` checks that the start may land, marks it
   `landing` and holds the branch, also when it was released before, so that no other start is
@@ -38,7 +45,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   alias CodingAgentFramework.Store
 
   @columns ~w(id project agent branch host base ended got holds given landing landed
-              lost)a
+              lost use again removal)a
   @flags ~w(holds given landing landed lost)a
   @schema """
   CREATE TABLE IF NOT EXISTS host_starts (
@@ -46,7 +53,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
     branch TEXT NOT NULL, host TEXT NOT NULL, base TEXT NOT NULL, ended TEXT, got TEXT,
     holds INTEGER NOT NULL DEFAULT 1, given INTEGER NOT NULL DEFAULT 0,
     landing INTEGER NOT NULL DEFAULT 0, landed INTEGER NOT NULL DEFAULT 0,
-    lost INTEGER NOT NULL DEFAULT 0);
+    lost INTEGER NOT NULL DEFAULT 0, use INTEGER NOT NULL DEFAULT 1, again TEXT, removal TEXT);
   CREATE UNIQUE INDEX IF NOT EXISTS host_starts_holder
     ON host_starts (project, branch) WHERE holds = 1;
   CREATE INDEX IF NOT EXISTS host_starts_branch ON host_starts (project, branch);
@@ -61,7 +68,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @type db :: Store.db()
   @typedoc """
   A start. `base` is the commit it was asked to begin at, `ended` the commit its end named, `got`
-  the commit fetched last. `lost` says that its host answered and does not have the commit.
+  the commit fetched last. `lost` says that its host answered and does not have the commit. `use` is
+  the number of its worktree's newest use. `again` is `asked` while the host has not marked that use, then
+  `marked` until the start is ordered, else nil. `removal` is `asked`, `refused` or `gone`, or nil.
   """
   @type row :: %{
           id: pos_integer,
@@ -76,7 +85,10 @@ defmodule CodingAgentFramework.HostGit.Starts do
           given: boolean,
           landing: boolean,
           landed: boolean,
-          lost: boolean
+          lost: boolean,
+          use: pos_integer,
+          again: String.t() | nil,
+          removal: String.t() | nil
         }
   @typedoc "Why the commit a start ended at is not here."
   @type not_here ::
@@ -188,7 +200,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   def give_up_within(db, id) do
     change_within(db, id, fn
       %{given: true} -> {:ok, []}
-      %{ended: nil} -> {:ok, given: 1, holds: 0}
+      %{ended: nil} -> {:ok, given: 1, holds: 0, again: nil}
       _row -> {:refused, :told}
     end)
   end
@@ -196,7 +208,8 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `Release`: lets the branch go with no landing. Only once the start's end was told and the commit
   it named is here, so another start can go on from it. Refused `:not_held` by a start that does
-  not hold the branch, `{:landing, id}` while its merge goes on (`not_landed/2` ends that), else
+  not hold the branch, `{:landing, id}` while its merge goes on (`not_landed/2` ends that), `:again`
+  while it is to go on in its worktree, else
   with `t:not_here/0`.
   """
   @spec release(db, pos_integer) :: {:ok, row} | {:refused, term}
@@ -204,6 +217,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
     change(db, id, fn
       %{holds: false} -> {:refused, :not_held}
       %{landing: true} -> {:refused, {:landing, id}}
+      %{again: again} when again != nil -> {:refused, :again}
       row -> with :ok <- here(row), do: {:ok, holds: 0}
     end)
   end
@@ -211,7 +225,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
   @doc """
   `Land`'s check: whether the start may land its `ended` commit. It is `landing` from now on, and
   holds the branch until `landed/2` or `not_landed/2`. Refused `:given_up`; `:landed`, already;
-  `{:landing, id}` while its merge goes on; `{:later, ids}` when later starts on the branch were
+  `{:landing, id}` while its merge goes on; `:again` while it is to go on; `{:later, ids}` when later starts on the branch were
   not given up, held or released; or with `t:not_here/0`.
   """
   @spec land(db, pos_integer) :: {:ok, row} | {:refused, term}
@@ -220,6 +234,7 @@ defmodule CodingAgentFramework.HostGit.Starts do
       %{given: true} -> {:refused, :given_up}
       %{landed: true} -> {:refused, :landed}
       %{landing: true} -> {:refused, {:landing, id}}
+      %{again: again} when again != nil -> {:refused, :again}
       row -> with [] <- later(db, row), :ok <- here(row), do: {:ok, landing: 1, holds: 1}
     end)
   end
@@ -256,6 +271,92 @@ defmodule CodingAgentFramework.HostGit.Starts do
   """
   @spec landing(db) :: [row]
   def landing(db), do: select(db, "landing = 1 ORDER BY id", [])
+
+  @doc """
+  `Again`: the start is to go on in its worktree. It takes its branch again, and the use gets its number.
+  The caller knows that no process of the last run is left to be ordered. The same word again changes
+  nothing. Refused `:given_up`; `:landed`; `{:landing, id}`; `{:removal, state}` after a removal that was
+  asked and not refused, since the start is over then; `{:held, row}` while another start holds the
+  branch; and `{:later, ids}` when later starts on it were not given up.
+  """
+  @spec again(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def again(db, id) do
+    change(db, id, fn
+      %{given: true} -> {:refused, :given_up}
+      %{landed: true} -> {:refused, :landed}
+      %{landing: true} -> {:refused, {:landing, id}}
+      %{removal: state} when state in ["asked", "gone"] -> {:refused, {:removal, state}}
+      %{again: again} when again != nil -> {:ok, []}
+      row -> with :ok <- mine(db, row), do: {:ok, use: row.use + 1, again: "asked", holds: 1}
+    end)
+  end
+
+  defp mine(db, row) do
+    case holder(db, row.project, row.branch) do
+      %{id: id} = other when id != row.id -> {:refused, {:held, other}}
+      _ -> with [] <- later(db, row), do: :ok
+    end
+  end
+
+  @doc """
+  `Marks`: what `HostGit.use_again/3` answered for use number `use`: `:marked`, or `:gone` when the
+  worktree was removed. Then the start is over, at the end it had. An answer for another use than the
+  row's, or for a start that was stopped meanwhile, is refused `:not_again` and changes nothing.
+  """
+  @spec marked(db, pos_integer, {pos_integer, :marked | :gone}) :: {:ok, row} | {:refused, term}
+  def marked(db, id, {use, answer}) do
+    change(db, id, fn
+      %{again: again, use: ^use} when again != nil ->
+        {:ok, if(answer == :gone, do: [again: nil, removal: "gone"], else: [again: "marked"])}
+
+      _row ->
+        {:refused, :not_again}
+    end)
+  end
+
+  @doc """
+  `GoesOn`: the start is ordered. What an earlier run told counts no more. In the caller's transaction,
+  with the order. Refused `:not_marked` until the host answered.
+  """
+  @spec goes_on(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def goes_on(db, id) do
+    change_within(db, id, fn
+      %{again: "marked"} -> {:ok, again: nil, ended: nil}
+      _row -> {:refused, :not_marked}
+    end)
+  end
+
+  @doc "`Stops`: the start does not go on after all, and its end stays. In the caller's transaction."
+  @spec stays(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def stays(db, id), do: change_within(db, id, fn _row -> {:ok, again: nil} end)
+
+  @doc """
+  `AskRemove`: the worktree is to go from the host. The caller removes it by the row that this answers,
+  and writes the answer with `removed/3`. After no answer it asks again: until then the start is over,
+  since that removal may still run. Refused `:again` while the start is to go on, or with
+  `t:not_here/0`. One that was given up needs no end: the host then removes it only if it was never made.
+  """
+  @spec removing(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def removing(db, id) do
+    change(db, id, fn
+      %{removal: "gone"} -> {:ok, []}
+      %{again: again} when again != nil -> {:refused, :again}
+      %{given: true, ended: nil} -> {:ok, removal: "asked"}
+      row -> with :ok <- here(row), do: {:ok, removal: "asked"}
+    end)
+  end
+
+  @doc """
+  `Removes`: what the host answered to the removal, `:gone` or `:refused`. Never called for `:unknown`.
+  """
+  @spec removed(db, pos_integer, :gone | :refused) :: {:ok, row} | {:refused, term}
+  def removed(db, id, answer) when answer in [:gone, :refused] do
+    change(db, id, fn
+      %{removal: "asked"} -> {:ok, removal: answer}
+      %{removal: "gone"} when answer == :gone -> {:ok, []}
+      _row -> {:refused, :not_asked}
+    end)
+  end
 
   @doc """
   Whether the commit the start ended at is here, by its row: `:ok`, or why not. The report comes

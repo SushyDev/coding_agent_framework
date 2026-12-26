@@ -175,6 +175,43 @@ The same module moves the rows on. `apply_fact/4`, `lost/3` and `passed/3` go in
 - *`Starts.told/3`* is called for a `head`, once `Again` is split: only then does the row say which run counts.
 - A test that a crash prints no order's body: 7e has the first process that holds one.
 
+## 7e, first commit. Taking a tree up again, step by step
+
+`HostGit.tla` had this as one step, `Again`. It is now what the code can do, with a call in the middle that can
+be cut:
+
+| Step | Where | What |
+|---|---|---|
+| `Again` | Instance | Takes the branch again and writes the use's new number, in one transaction |
+| `Marks` | Host | Raises its mark to that number, and answers. Or answers `gone`: the tree is not there |
+| `MarksUnheard` | Host | The same with its answer lost, or late. The instance asks again with the same number |
+| `GoesOn` | Instance | Orders the start, only after the answer. From here on the earlier run's end counts no more |
+| `Stops` | Instance | A person stops it before the order. The earlier end stays the start's end |
+
+- *The number of the use and the run are two things.* The number rises before anything runs. A head that comes
+  in between is of the last run, and still counts. If the number decided that, a start given up in between
+  would never get its end, and its tree would stay for ever.
+- *A removal names the instance's newest number*, and the host refuses one below its mark. After a mark that
+  never arrived, the host's mark is the lower one, and the removal goes through.
+- *While it waits for the mark*, the branch neither lands nor is released, and no removal is asked.
+- *After `gone`* the start is over. Its end was told and fetched, or the tree could not have been removed.
+
+## 7e, second commit. The mark in the code
+
+`HostGit.use_again/3` marks a use: `refs/caf/starts/<start>/use` names a blob with the number. It runs under the
+checkout's lock, as the removal does. `HostGit.remove/3` names the row's `use`, and is refused `{:used, use}`
+after a later one. The rows (`HostGit.Starts`) have a function for each step of the instance:
+
+| Function | The spec's step |
+|---|---|
+| `again/2` | `Again` |
+| `marked/3` | The answer of `Marks`. One for an older number is refused |
+| `goes_on/2` | `GoesOn`, in the transaction of `HostSeats.order/3`, which refuses a resume with no mark |
+| `stays/2` | `Stops`, in the transaction of `HostSeats.stop/3` |
+| `removing/2`, `removed/3` | `AskRemove` and the answer of `Removes` |
+
+`land/2` and `release/2` are refused `:again` while a start waits for its mark or its order.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it
@@ -192,6 +229,18 @@ should. On 4 workers of a loaded machine of 24 cores:
 | `slow/HostGit_Apart` | 522,368 | new | 32 | 25 |
 
 `HostSeat_Three` has no `unknown` outcome (`Unsure = FALSE`).
+
+For 7e, `bin/check-model HostGit` again: 19 of 19. `HostGit_Again` has 26,528 distinct states now, depth 35.
+Then it got a third use of the tree (`MaxRuns = 3`). With two, no start is stopped before its order and taken
+up once more, so a late removal of use 2 never meets use 3. It passes: 141,417 states, depth 41, 7 seconds. So
+it stays among the fast ones, with that value. The breaks still have two.
+The other two have as many as before, since they have one run. The new breaks:
+
+- `MarkFirst`, the mark before the row: `AllDone` fails. The host is at use 2 and the instance at 1, so each
+  removal is refused and the tree stays.
+- `StartUnmarked`, the order before the answer: `TreeStays` fails. A late removal took the tree.
+
+`slow/HostGit_Apart` was not run again. It has one run, so no new step is ever taken there.
 
 **Two pairs of steps are joined** in the configurations with one run, nothing left behind and no cut
 (`Joins`). `HostGit_TwoHosts` and `HostGit_Commits` are two of them. Each first step can be moved to just

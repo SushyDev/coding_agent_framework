@@ -192,6 +192,75 @@ defmodule CodingAgentFramework.HostGit.StartsTest do
     assert {:refused, :told} = Starts.give_up(c.db, second)
   end
 
+  defp goes_on(db, id), do: Store.transaction(db, fn -> Starts.goes_on(db, id) end)
+
+  defp told_start(c) do
+    {:ok, %{id: id}} = ask(c.db)
+    ended(c.db, id, commit("b"))
+    id
+  end
+
+  test "a start goes on only once its host marked the use, and its end counts until then", c do
+    id = told_start(c)
+    end_of_one = commit("b")
+    assert {:ok, %{use: 1}} = Starts.release(c.db, id)
+    assert {:ok, %{use: 2, again: "asked", holds: true}} = Starts.again(c.db, id)
+    assert {:ok, %{use: 2}} = Starts.again(c.db, id)
+
+    for call <- [&Starts.land/2, &Starts.release/2, &Starts.removing/2],
+        do: assert({:refused, :again} = call.(c.db, id))
+
+    assert {:refused, :not_marked} = goes_on(c.db, id)
+    assert {:refused, :not_again} = Starts.marked(c.db, id, {1, :marked})
+    assert {:ok, %{ended: ^end_of_one}} = Starts.marked(c.db, id, {2, :marked})
+    assert {:ok, %{ended: nil, again: nil, got: ^end_of_one}} = goes_on(c.db, id)
+    # The head of the new run.
+    assert {:ok, _} = tell(c.db, id, commit("c"))
+  end
+
+  test "a start that was stopped before it went on keeps its end, and its next use is a new one",
+       c do
+    id = told_start(c)
+    {:ok, _} = Starts.again(c.db, id)
+    {:ok, _} = Starts.marked(c.db, id, {2, :marked})
+    assert {:ok, %{again: nil}} = Store.transaction(c.db, fn -> Starts.stays(c.db, id) end)
+    assert {:refused, :not_again} = Starts.marked(c.db, id, {2, :marked})
+    assert Starts.here(Starts.get(c.db, id)) == :ok
+    assert {:ok, %{use: 3}} = Starts.again(c.db, id)
+  end
+
+  test "rule 9: a start whose removal was asked goes on only after it was refused", c do
+    id = told_start(c)
+    assert {:refused, :not_asked} = Starts.removed(c.db, id, :gone)
+    {:ok, _} = Starts.removing(c.db, id)
+    assert {:refused, {:removal, "asked"}} = Starts.again(c.db, id)
+    {:ok, _} = Starts.removed(c.db, id, :refused)
+    assert {:ok, %{use: 2}} = Starts.again(c.db, id)
+    # A removal that was given up ran before the mark.
+    assert {:ok, %{again: nil, removal: "gone", ended: ended}} =
+             Starts.marked(c.db, id, {2, :gone})
+
+    assert ended == commit("b")
+    assert {:refused, {:removal, "gone"}} = Starts.again(c.db, id)
+    assert {:ok, _} = Starts.land(c.db, id)
+  end
+
+  test "a start does not go on over another that has its branch, or once it is given up", c do
+    id = told_start(c)
+    {:ok, _} = Starts.release(c.db, id)
+    {:ok, %{id: second}} = ask(c.db, %{agent: "p-two"})
+    assert {:refused, {:held, %{id: ^second}}} = Starts.again(c.db, id)
+    ended(c.db, second, commit("c"))
+    {:ok, _} = Starts.release(c.db, second)
+    assert {:refused, {:later, [^second]}} = Starts.again(c.db, id)
+    {:ok, _} = Starts.again(c.db, second)
+    {:ok, third} = ask(c.db, %{branch: "fix/3"})
+    {:ok, _} = Starts.again(c.db, third.id)
+    assert {:ok, %{again: nil, holds: false}} = Starts.give_up(c.db, third.id)
+    assert {:refused, :given_up} = Starts.again(c.db, third.id)
+    assert {:ok, %{removal: "asked"}} = Starts.removing(c.db, third.id)
+  end
+
   test "a value that no path or ref can hold is refused by its name", c do
     for {field, value} <- [
           project: "a/b",
