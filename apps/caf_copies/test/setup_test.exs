@@ -151,7 +151,7 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     assert File.read!(marker(c, "app_alpha")) == before
   end
 
-  test "MarkerTrue: a step runs again once a link changed, as its output went (F-923)", c do
+  test "MarkerTrue: a step runs again once a link removed its output (F-923)", c do
     link = Path.join(c.wt, "link")
     File.ln_s!("a.txt", link)
     {ctx, {:ok, _}} = ready(c, "p", "r1", [c.sibling])
@@ -161,6 +161,10 @@ defmodule CodingAgentFramework.Copies.SetupTest do
     # Only the tree with the link builds from nothing: the sibling keeps its output.
     File.rm!(link)
     File.ln_s!("web/package-lock.json", link)
+    assert {:ok, :taken} = Copies.take(c.copies, ctx.copy, "s")
+    opts = [timeout: 10_000, lock_wait: 5_000, clean_on_link: true]
+    assert {:ok, _} = Copies.sync(c.copies, ctx.copy, "s", c.wt, opts)
+    assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "s")
     assert {ctx, {:ok, _}} = ready(c, "p", "r2", [c.sibling])
     assert runs(c) == ["beta", "own", "own"]
     assert File.read!(Path.join([ctx.path, "web", "installed"])) == "ok\n"

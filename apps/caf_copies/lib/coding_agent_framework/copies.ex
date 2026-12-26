@@ -72,14 +72,19 @@ defmodule CodingAgentFramework.Copies do
   in the worktree. A file with the same content is left as it is. A first pass finds what
   differs and writes nothing. The send starts in a later second than the sync did, so what it
   writes is newer than all an earlier run made, also in whole seconds. It waits for the rest of
-  that second, under 1 s; a sync with nothing to send does not wait. A link that is new or points elsewhere removes everything git does not track from the
-  tree, with its setup steps' markers: the files behind the link keep their times, so only a
-  build from nothing is sure to read them. Two cases are not covered: a host's clock that goes
-  back, and a value a build reads from its environment, which is no file.
+  that second, under 1 s; a sync with nothing to send does not wait.
 
-  A path an
-  earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a file the
-  copy has that no sync sent, such as a build output, stays. When that path's folder is gone from
+  A link that is new or points elsewhere is the case this does not cover alone: the files behind
+  it keep their times, so a build may keep what it read through the link before. With
+  `clean_on_link: true` such a sync first removes all that git does not track from the tree, with
+  its setup steps' markers, so the tree builds from nothing. Only a caller whose copy holds no
+  data may ask for it. A service may keep its data in its copy, and a run of the same worktree
+  shares that copy, so by default nothing is removed and a build after such a link may be stale.
+  Two more cases are not covered: a host's clock that goes back, and a value a build reads from
+  its environment, which is no file.
+
+  A path an earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a
+  file the copy has that no sync sent, such as a build output, stays. When that path's folder is gone from
   the worktree too, the rsync names the topmost folder that is gone, never the path, and
   `--force` removes that folder whole, build outputs in it included: rsync fails a named path
   whose folder is missing, and the next sync would name it again. Before it sends, it records each
@@ -510,7 +515,9 @@ defmodule CodingAgentFramework.Copies do
   turn. A run that holds the turn may sync several trees of its group, one after another
   (F-615): a sync begins on a turn `taken` or `synced`. Options: `:timeout`
   (ms) of the whole sync (push, reset and rsync share it), `:lock_wait` (ms) each host side
-  waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`. Answers
+  waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`,
+  `:clean_on_link` (false by default) whether a changed link removes all that git does not track
+  from the tree. Answers
   `{:ok, %{record: %{path => %{size, mtime, hash} | :absent}, files: n}}`, or `{:refused,
   {:sync, reason}}` when the sync was cut: `{:lock, ms}` when a host side did not get the lock
   in time; `{:git, :push | :reset | :clean, status, output}` when the host's git failed a step, as a
@@ -545,13 +552,14 @@ defmodule CodingAgentFramework.Copies do
       reach = reach(copy.programs.host, shim)
       at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
       step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
+      clean? = Keyword.get(opts, :clean_on_link, false)
 
       outcome =
         with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
              :ok <- reset(copy.programs, head, index, at, step.()),
              :ok <- put_git_config(copy, git_config, step.()),
              list = {dir, current, gone},
-             {:ok, paths} <- differing(local, copy.programs, worktree, list, at, step) do
+             {:ok, paths} <- differing(local, copy.programs, worktree, list, at, step, clean?) do
           with {:ok, _} <- send_paths(local, copy.programs, worktree, {dir, paths}, at, step),
                do: check(local, copy.programs, worktree, {dir, index.tree}, at, step.())
         end
@@ -698,17 +706,16 @@ defmodule CodingAgentFramework.Copies do
   end
 
   # The paths that differ, by a first pass that writes nothing (F-923). The send then names only
-  # those, and a sync with none sends nothing and waits for no second. A link that is new or
-  # points elsewhere now makes what a build read through it other files, whose own times did not
-  # change, so the tree then builds from nothing. The removal comes before the link is written,
-  # so a cut between the two leaves the difference for the next sync.
-  defp differing(local, programs, worktree, {dir, current, gone}, at, step) do
+  # those, and a sync with none sends nothing and waits for no second. A removal for a link
+  # comes before the link is written, so a cut between the two leaves the difference for the
+  # next sync.
+  defp differing(local, programs, worktree, {dir, current, gone}, at, step, clean?) do
     all = current ++ gone
 
     with {:ok, out} <- rsync(local, programs, worktree, {dir, all}, at, step.(), :compare) do
       lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, " ", parts: 2)
 
-      if Enum.any?(lines, &match?(["cL" <> _, _], &1)) do
+      if clean? and Enum.any?(lines, &match?(["cL" <> _, _], &1)) do
         with :ok <- clean(programs, at, step.()), do: {:ok, all}
       else
         {:ok, named(lines, current, gone)}

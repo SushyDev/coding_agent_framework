@@ -4064,13 +4064,15 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its content, and build outputs
   stay in the copy between runs. A file it writes has the time of the sync, not the worktree's
-  (F-923): a build takes a file as changed by its time, and a changed `mix.exs` with an older time
-  was built as the text before it. A first pass finds what
-  differs and writes nothing; the send starts in a later second than the sync's first step, since
-  a build may compare whole seconds, and a sync with nothing to send does not wait. A link that is new or points to another file changes no
-  time of the file behind it, so the tree then loses all that git does not track, and builds from nothing.
-  Two cases are not covered: a host's clock that goes back, and a value that a build reads from
-  its environment. An app reads such a value as it runs. The
+  (F-923): a build takes a file as changed by its time, and a changed `mix.exs` with an older
+  time was built as the text before it. A first pass finds what differs and writes nothing; the
+  send starts in a later second than the sync's first step, since a build may compare whole
+  seconds, and a sync with nothing to send does not wait. A link that is new or points to another
+  file changes no time of the file behind it. So a caller may ask (`clean_on_link`) that the tree
+  then loses all that git does not track, and builds from nothing. No caller asks today: a
+  service may keep its data in its copy, and the runs of its worktree share that copy. So a build
+  after such a link may be stale. Two more cases are not covered: a host's clock that goes back,
+  and a value that a build reads from its environment. An app reads such a value as it runs. The
   workstation runs jobs and services in a copy too, under the framework home, so build outputs
   and a service's files stay apart from the agent's edits on every host, by one path of code.
   Two runs on one copy take turns at the sync, so neither starts on half of the other's files;

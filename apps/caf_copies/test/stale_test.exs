@@ -14,6 +14,7 @@ defmodule CodingAgentFramework.Copies.StaleTest do
   @old 1_600_000_000
   # Text of the send's host side, and of no other command.
   @send "0.05"
+  @expr ~S'IO.puts("#{A.v()} #{D.v()} #{:e.v()} #{Code.ensure_loaded?(B)}")'
 
   setup do
     dir = test_dir()
@@ -64,14 +65,14 @@ defmodule CodingAgentFramework.Copies.StaleTest do
     two = worktree(c, "two", @old, files, %{"lib/a.ex" => "../src/y.txt"})
     marker = Path.join([Path.dirname(c.path), ".caf-setup", "p", "0"])
 
-    assert built(c, one) == "one one one false"
+    assert built(c, one, [], @expr, clean_on_link: true) == "one one one false"
     # The two files get one time, as they have when one sync wrote both within a second.
     for f <- ["x", "y"], do: File.touch!(Path.join(c.path, "src/#{f}.txt"), @old)
-    assert built(c, one) == "one one one false"
+    assert built(c, one, [], @expr, clean_on_link: true) == "one one one false"
     File.mkdir_p!(Path.dirname(marker))
     File.write!(marker, "done\n")
 
-    assert built(c, two) == "two one one false"
+    assert built(c, two, [], @expr, clean_on_link: true) == "two one one false"
     refute File.exists?(marker)
   end
 
@@ -102,7 +103,7 @@ defmodule CodingAgentFramework.Copies.StaleTest do
     # The removal is done on the host, and the send never gets there.
     File.write!(Path.join(c.dir, "cut-at"), @send)
     assert {:ok, :taken} = Copies.take(c.copies, c.copy, "cut")
-    opts = [timeout: scaled(5_000), lock_wait: scaled(200)]
+    opts = [timeout: scaled(5_000), lock_wait: scaled(200), clean_on_link: true]
     assert {:refused, {:sync, _}} = Copies.sync(c.copies, c.copy, "cut", two, opts)
     refute File.exists?(output)
     assert File.read_link!(Path.join(c.path, "l")) == "x"
@@ -153,17 +154,16 @@ defmodule CodingAgentFramework.Copies.StaleTest do
 
   defp seconds(file), do: File.stat!(file, time: :posix).mtime
 
-  defp sync(c, wt) do
+  defp sync(c, wt, opts \\ []) do
     run = "r#{System.unique_integer([:positive])}"
-    opts = [timeout: scaled(30_000), lock_wait: scaled(5_000)]
+    opts = opts ++ [timeout: scaled(30_000), lock_wait: scaled(5_000)]
     assert {:ok, :taken} = Copies.take(c.copies, c.copy, run)
     assert {:ok, _} = Copies.sync(c.copies, c.copy, run, wt, opts)
     assert {:ok, :given} = Copies.give_back(c.copies, c.copy, run)
   end
 
-  @expr ~S'IO.puts("#{A.v()} #{D.v()} #{:e.v()} #{Code.ensure_loaded?(B)}")'
-  defp built(c, wt, before \\ [], expr \\ @expr) do
-    sync(c, wt)
+  defp built(c, wt, before \\ [], expr \\ @expr, opts \\ []) do
+    sync(c, wt, opts)
     for task <- before ++ ["compile"], do: mix(c, [task])
     c |> mix(["run", "--no-compile", "-e", expr]) |> String.split("\n", trim: true) |> List.last()
   end

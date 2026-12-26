@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Grants, Host, Programs, Services}
+  alias CodingAgentFramework.{Copies, Copies.Held, Grants, Host, Programs, Services}
 
   setup do
     dir = test_dir()
@@ -202,6 +202,39 @@ defmodule CodingAgentFramework.ServicesTest do
       assert {:refused, {:service_exists, "db"}} = start(c, "web-a", "db", unquote(host))
       assert Copies.turns(c.opts[:copies]) |> Enum.all?(&(&1.state == "free"))
     end
+  end
+
+  # F-923: a service may keep data in its copy that git does not track. Neither a second service
+  # nor a run of the same worktree, which share the copy, may remove it for a changed link.
+  for next <- [:service, :run] do
+    test "a service's data stays when a link changes and a #{next} starts in its copy", c do
+      link = Path.join(c.wt, "link")
+      File.ln_s!("a.txt", link)
+      assert {:ok, %{pid: pid}} = start(c, "web-a", "db", "box")
+      tree = Path.join([c.dir, "box", "copies", "web", "w", "web"])
+      data = Path.join(tree, "data/rows")
+      File.mkdir_p!(Path.dirname(data))
+      File.write!(data, "rows")
+
+      File.rm!(link)
+      File.ln_s!("b.txt", link)
+      begin(c, unquote(next))
+      assert File.read_link!(Path.join(tree, "link")) == "b.txt"
+      assert File.read!(data) == "rows"
+      assert alive?(pid)
+    end
+  end
+
+  defp begin(c, :service), do: assert({:ok, _} = start(c, "web-a", "web", "box"))
+
+  # As `Jobs` makes its copy ready.
+  defp begin(c, :run) do
+    where = %{host: "box", project: "web", copy: "w", kind: "jobs", name: "j1", run: "j1"}
+    config = %{hosts: c.opts[:hosts], copies: c.opts[:copies]}
+    assert {:ok, ctx} = Held.context(config, where, scaled(2_000))
+    opts = [sync_timeout: scaled(10_000), lock_wait: scaled(5_000)]
+    assert {:ok, _} = Held.ready(ctx, c.wt, opts, fn _ -> :ok end)
+    assert {:ok, :given} = Copies.give_back(c.opts[:copies], ctx.copy, "j1")
   end
 
   # F-312: a service starts at the niceness `Services` is given, here and through the ssh
