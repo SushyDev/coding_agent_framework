@@ -102,12 +102,20 @@ defmodule CodingAgentFramework.ActsTest do
     assert Acts.note(acts, 999, :waits_on, nil) == {:refused, :unknown_act}
   end
 
-  test "a skipped state is taken over by its claim, and keeps no claim of its own", %{acts: acts} do
+  # ActsCut.tla's ClaimSkipped (F-949).
+  test "a claim of a skipped state is a new row, and sets the skipped one aside", %{acts: acts} do
     {:ok, id} = Acts.skip(acts, "r", "alpha", "k1", :reopen, {:sample_too_old, 40})
     assert {:ok, ^id} = Acts.skip(acts, "r", "alpha", "k1", :reopen, {:sample_too_old, 50})
     assert {:ok, %{status: "skipped", reason: ~s(["sample_too_old",50])}} = Acts.get(acts, id)
-    assert {:ok, ^id} = Acts.claim(acts, "r", "alpha", "k1", :reopen)
-    assert {:ok, %{status: "claimed", reason: nil}} = Acts.get(acts, id)
+    {:ok, other} = Acts.claim(acts, "r", "beta", "k1", :reopen)
+    assert {:ok, ^other} = Acts.newest(acts)
+    assert {:ok, claim} = Acts.claim(acts, "r", "alpha", "k1", :reopen)
+    assert claim > other
+    assert {:ok, %{status: "claimed", reason: nil, state: "k1"}} = Acts.get(acts, claim)
+
+    assert {:ok, %{status: "skipped", state: nil, detail: ~s({"state":"k1"})}} =
+             Acts.get(acts, id)
+
     assert Acts.skip(acts, "r", "alpha", "k1", :reopen, :late) == {:refused, {:claimed, "r"}}
   end
 

@@ -1312,16 +1312,36 @@ defmodule CodingAgentFramework.Sessions do
   def handle_continue(:adopt, state), do: adopt(state)
 
   defp adopt(state) do
-    # A start this process's last life claimed and never answered: its call ended with it. Asked
-    # once: asked again later, it would also cut the claims made since (F-790's new-2).
-    if state.acts do
-      case Acts.interrupt(state.acts, actor(state)) do
-        {:ok, _} -> :ok
-        other -> Logger.warning("sessions: the last life's claims stay open: #{inspect(other)}")
+    # `ActsCut.tla`'s Read (F-949): the newest id, before this life's first claim. A read waits
+    # for no write lock. With no answer there is no bound, so no cut is safe here, and the claims
+    # stay open until the framework's next start.
+    state =
+      case if(state.acts, do: Acts.newest(state.acts), else: {:ok, 0}) do
+        {:ok, upto} ->
+          owing(state, {:cut, upto}, &cut(&1, upto))
+
+        other ->
+          uncut(state, other)
       end
-    end
 
     {:noreply, state |> owing(:adopt, &adopted/1) |> owing(:unmarked, &unmarked/1)}
+  end
+
+  # A start this process's last life claimed and never answered: its call ended with it. An
+  # unknown owes the cut: taken late, or twice, it takes no claim of this life.
+  defp cut(%{acts: nil} = state, _upto), do: state
+
+  defp cut(state, upto) do
+    case Acts.interrupt(state.acts, actor(state), upto: upto) do
+      {:ok, _} -> state
+      {:unknown, _} -> busy!({:unknown, :store_busy})
+      refused -> uncut(state, refused)
+    end
+  end
+
+  defp uncut(state, answer) do
+    Logger.warning("sessions: the last life's claims stay open: #{inspect(answer)}")
+    state
   end
 
   defp adopted(state) do
@@ -2398,6 +2418,9 @@ defmodule CodingAgentFramework.Sessions do
 
     {:noreply, owing(state, message, told)}
   end
+
+  def handle_info({:cut, upto} = message, state),
+    do: {:noreply, owing(state, message, &cut(&1, upto))}
 
   def handle_info(:adopt = message, state), do: {:noreply, owing(state, message, &adopted/1)}
   def handle_info(:unmarked = message, state), do: {:noreply, owing(state, message, &unmarked/1)}

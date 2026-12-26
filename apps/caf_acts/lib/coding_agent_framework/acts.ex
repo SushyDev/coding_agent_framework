@@ -11,8 +11,8 @@ defmodule CodingAgentFramework.Acts do
   app's supervision tree starts it. Each answer is `{:ok, …}`, `{:refused, reason}` or, when
   the call itself ends without an answer, `{:unknown, reason}`. Nothing retries or waits.
 
-  **A row's status** is one of `skipped` (a state seen and not acted on, which a claim takes
-  over: `Recoveries`' sample too old), `claimed` (written before the act), `acted` (the act ran;
+  **A row's status** is one of `skipped` (a state seen and not acted on, which a claim sets
+  aside: `Recoveries`' sample too old), `claimed` (written before the act), `acted` (the act ran;
   its outcome waits for a later reading), `settled` (with an `outcome`: `recovered`, `failed`,
   `unknown`, `verified` or `not_verified`) and `interrupted` (a restart cut it before its act;
   never acted on). A settled or interrupted row is never reopened, and its state stays claimed:
@@ -87,7 +87,9 @@ defmodule CodingAgentFramework.Acts do
   Claims `target` in `state` for `act` by `actor`: writes its row `claimed` before the act.
   Refused `{:claimed, by}` while another claim of that state is open, and `{:already_claimed,
   by}` once one has ended, but for one settled with `free: true` (`settle/5`, F-231), whose
-  state is free again. A `skipped` row of the state is taken over.
+  state is free again. A `skipped` row of the state is set aside as a record, its state moved
+  into its detail as `state`, and the claim is a row of its own. So every claim has a greater id
+  than each row before it (`ActsCut.tla`), which `interrupt/3`'s `upto:` stands on.
   Option `detail:` is written on the row with the claim, so a reader knows the act's kind
   before it runs: the operator's forced end, `%{force: true}` (F-172). Option `healer:` names
   the process that takes a person's act for them (F-192): it is written in the detail as
@@ -206,7 +208,8 @@ defmodule CodingAgentFramework.Acts do
   defp read(_acts, _actor, _target, _act, read), do: read
 
   @doc """
-  Writes a state seen and not acted on as `skipped`, with `reason`: a later claim takes it over.
+  Writes a state seen and not acted on as `skipped`, with `reason`: a later claim of the state
+  sets this row aside (`claim/6`).
   A `skipped` row of the state takes the new reason; any other is refused as `claim/6` is.
   """
   @spec skip(GenServer.server(), String.t(), String.t(), term, atom | String.t(), term, keyword) ::
@@ -347,6 +350,10 @@ defmodule CodingAgentFramework.Acts do
   person's that names it as the healer taking the act (`claim/6`'s `healer:`). The actor
   restarted, and the calls that held them are gone. Answers their ids.
 
+  Option `upto:` takes only ids up to it (F-949, `ActsCut.tla`). An actor that may claim before
+  its cut is taken reads `newest/2` first, at its start. A cut tried again later, as after a
+  busy store, then leaves the claims it made since.
+
       iex> dir = CodingAgentFramework.TestHost.test_dir()
       iex> alias CodingAgentFramework.Acts
       iex> {:ok, acts} = Acts.start_link(db: Path.join(dir, "cut.db"), start_id: "s1",
@@ -354,11 +361,18 @@ defmodule CodingAgentFramework.Acts do
       iex> {:ok, own} = Acts.claim(acts, "healer:ws", "alpha", 1, :resume)
       iex> {:ok, sams} = Acts.claim(acts, "sam", "beta", 1, :resume, healer: "healer:ws")
       iex> {:ok, _other} = Acts.claim(acts, "sam", "gamma", 1, :resume, healer: "other:ws")
-      iex> Acts.interrupt(acts, "healer:ws") == {:ok, [own, sams]}
+      iex> {:ok, upto} = Acts.newest(acts)
+      iex> {:ok, _live} = Acts.claim(acts, "healer:ws", "delta", 1, :resume)
+      iex> Acts.interrupt(acts, "healer:ws", upto: upto) == {:ok, [own, sams]}
       true
   """
   @spec interrupt(GenServer.server(), String.t(), keyword) :: answer([id])
-  def interrupt(acts, actor, opts \\ []), do: call(acts, {:interrupt, actor}, opts)
+  def interrupt(acts, actor, opts \\ []),
+    do: call(acts, {:interrupt, actor, Keyword.get(opts, :upto)}, opts)
+
+  @doc "The newest row's id, 0 with no row: a read, so it does not wait for the write lock."
+  @spec newest(GenServer.server(), keyword) :: answer(id)
+  def newest(acts, opts \\ []), do: call(acts, :newest, opts)
 
   @doc """
   A person clears the ended rows with these ids that wait for one: each takes `cleared_at`, once.
@@ -419,20 +433,21 @@ defmodule CodingAgentFramework.Acts do
   def fault?(_), do: false
 
   defp claim(s, row, over) do
-    taken =
-      "actor = excluded.actor, act = excluded.act, start_id = excluded.start_id, " <>
-        "status = 'claimed', reason = NULL, claimed_at = excluded.claimed_at"
-
     # One process writes the table, so nothing claims the state between the row set aside and
-    # the second insert.
-    case insert(s, row, "claimed", nil, taken) do
-      {:refused, {:already_claimed, _}} = refused when over != nil ->
-        if over(s, row, over) == [], do: refused, else: insert(s, row, "claimed", nil, taken)
-
-      other ->
-        other
+    # the second insert. A busy store at that insert leaves the state free, with no claim.
+    with {:refused, held} = refused <- insert(s, row, "claimed", nil, "NOTHING") do
+      if set_aside(s, row, held, over) == [],
+        do: refused,
+        else: insert(s, row, "claimed", nil, "NOTHING")
     end
   end
+
+  # `ActsCut.tla`'s ClaimSkipped (F-949): a skipped row is no claim, whoever wrote it.
+  defp set_aside(s, row, {:skipped, _}, _over),
+    do: aside(s, "target = ?1 AND state = ?2 AND status = 'skipped'", [row.target, row.state])
+
+  defp set_aside(s, row, {:already_claimed, _}, over) when over != nil, do: over(s, row, over)
+  defp set_aside(_s, _row, _held, _over), do: []
 
   defp row(actor, target, state, act),
     do: %{actor: actor, target: target, state: Store.text(state), act: Store.text(act)}
@@ -515,8 +530,10 @@ defmodule CodingAgentFramework.Acts do
       else: {:reply, claim(s, row, over), s}
   end
 
-  defp handle_request({:skip, row, reason}, _from, s),
-    do: {:reply, insert(s, row, "skipped", reason, "reason = excluded.reason"), s}
+  defp handle_request({:skip, row, reason}, _from, s) do
+    again = "UPDATE SET reason = excluded.reason WHERE acts.status = 'skipped'"
+    {:reply, insert(s, row, "skipped", reason, again), s}
+  end
 
   defp handle_request({:acted, id, fields}, _from, s) do
     reply =
@@ -606,16 +623,21 @@ defmodule CodingAgentFramework.Acts do
     end
   end
 
-  defp handle_request({:interrupt, actor}, _from, s) do
+  defp handle_request(:newest, _from, s) do
+    [[id]] = Store.query(s.db, "SELECT COALESCE(MAX(id), 0) FROM acts", [])
+    {:reply, {:ok, id}, s}
+  end
+
+  defp handle_request({:interrupt, actor, upto}, _from, s) do
     ids =
       for [id] <-
             Store.query(
               s.db,
               "UPDATE acts SET status = 'interrupted', ended_at = ?2 " <>
-                "WHERE status = 'claimed' AND (actor = ?1 OR " <>
+                "WHERE status = 'claimed' AND id <= COALESCE(?3, id) AND (actor = ?1 OR " <>
                 "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.healer') END = ?1) " <>
                 "RETURNING id",
-              [actor, now(s)]
+              [actor, now(s), upto]
             ),
           do: id
 
@@ -660,9 +682,9 @@ defmodule CodingAgentFramework.Acts do
     {:reply, reply, s}
   end
 
-  # The row first, then its claim decided by the unique index: a conflict updates only a
-  # `skipped` row, and answers who holds the state otherwise.
-  defp insert(s, row, status, reason, update) do
+  # The row first, then its claim decided by the unique index: a conflict does `conflict`, and
+  # one that writes no row answers who holds the state.
+  defp insert(s, row, status, reason, conflict) do
     fields =
       Map.to_list(row) ++
         [start_id: s.start_id, status: status, reason: reason, claimed_at: now(s)]
@@ -671,8 +693,7 @@ defmodule CodingAgentFramework.Acts do
            s.db,
            "acts",
            fields,
-           "ON CONFLICT (target, state) DO UPDATE SET #{update} " <>
-             "WHERE acts.status = 'skipped' RETURNING id"
+           "ON CONFLICT (target, state) DO #{conflict} RETURNING id"
          ) do
       [[id]] ->
         cue(s, [id])
@@ -682,7 +703,7 @@ defmodule CodingAgentFramework.Acts do
         [%{status: held, actor: by}] =
           Table.select(s.db, "target = ?1 AND state = ?2", [row.target, row.state])
 
-        {:refused, {if(held in @open, do: :claimed, else: :already_claimed), by}}
+        {:refused, {held(held), by}}
     end
   end
 
@@ -764,6 +785,10 @@ defmodule CodingAgentFramework.Acts do
   end
 
   defp fetch(db, id), do: List.first(Table.select(db, "id = ?1", [id]))
+
+  defp held("skipped"), do: :skipped
+  defp held(status) when status in @open, do: :claimed
+  defp held(_ended), do: :already_claimed
 
   defp cue(s, ids), do: s.notify.(%{topic: s.topic, ids: ids})
 

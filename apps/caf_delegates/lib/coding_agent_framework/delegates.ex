@@ -1026,7 +1026,8 @@ defmodule CodingAgentFramework.Delegates do
          :ok <- reads_alone(registry_interval(s.registry), :registry_interval),
          {:ok, _} <- hand_over(s.sessions, Table.old_tree(s.db)),
          :ok <- Table.rebuild(s.db),
-         {:ok, _} <- if(s.acts, do: Acts.interrupt(s.acts, actor(s)), else: {:ok, []}),
+         {:ok, upto} <- if(s.acts, do: Acts.newest(s.acts), else: {:ok, nil}),
+         {:ok, _} <- if(upto, do: Acts.interrupt(s.acts, actor(s), upto: upto), else: {:ok, []}),
          do: :ok
   rescue
     _ in Store.Busy -> {:unknown, :store_busy}

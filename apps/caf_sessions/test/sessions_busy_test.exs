@@ -182,6 +182,36 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert %{owed: []} = :sys.get_state(ctx.sessions)
   end
 
+  # `ActsCut.tla` (F-949): the restart met `Acts`' busy store, so its cut is owed. Taken after
+  # this life's own claim, it closes the last life's claim and leaves that one.
+  test "a cut Acts was too busy for is taken later, and leaves this life's claims", ctx do
+    acts_db = Path.join(ctx.dir, "acts.db")
+    acts = start_supervised!({Acts, db: acts_db, start_id: "t", host: "test", instance: "a"})
+    Process.exit(ctx.sessions, :kill)
+    {:ok, lost} = Acts.claim(acts, "sessions:test", "gone", nil, :start)
+
+    {:ok, held} = Store.hold(acts_db)
+    ctx = %{ctx | sessions: own_sessions(ctx, acts: acts)}
+    assert {:ok, [{:cut, ^lost}]} = owed(ctx)
+    :ok = Store.let_go(held)
+
+    start = tree_start(ctx, "w5")
+    assert {:ok, [%{id: live}]} = Acts.rows(acts, target: "w5", status: "claimed")
+    assert {:ok, %{status: "claimed"}} = Acts.get(acts, lost)
+    send(ctx.sessions, :look)
+
+    cut = fn ->
+      if match?({:ok, %{status: "interrupted"}}, Acts.get(acts, lost)), do: {:ok, :cut}
+    end
+
+    assert {:ok, :cut} = await(cut, scaled(20_000))
+    assert {:ok, %{status: "claimed"}} = Acts.get(acts, live)
+
+    go(ctx, "w5")
+    assert {:ok, %{name: "w5"}} = Task.await(start, scaled(30_000))
+    assert {:ok, _} = await(fn -> settled(acts, live) end, scaled(10_000))
+  end
+
   # F-795's `cued` and this unit's `owed` meet in one streak: a cue whose settle met the busy
   # store keeps its scope in `cued`, a tree's answer is kept in `owed`, and each is settled its
   # own way once the store is free, the owed one by the look and the cued one by the next cue.
