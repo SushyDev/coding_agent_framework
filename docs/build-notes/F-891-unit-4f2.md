@@ -59,19 +59,23 @@ After the run with 74 passed, one assertion was added: nothing runs of a host th
 also moved off the models of 4f. The forced compile in dev and test, the format check and `mix caf.deps` passed
 after that.
 
-**Not run yet when this was written:**
+Then, on the head that this part ends with, the same command with all of the link's tests, `facts_test.exs` and
+`node_test.exs` of `caf_sessions`, and `node_test.exs` of `caf_surface`: 112 passed, 0 failed.
 
-- the same tests with the new assertion
-- each rule below taken out of the code, one at a time or with others that have tests of their own:
-  - the three parts start again together
-  - one failed attempt answers all who wait
-  - no supervisor starts a host again
-  - the dial says `:store_busy`
-  - a busy row closes the `Link` and does not crash it
-  - the ended line holds only a name
-  - a group that was gone reads as not known
-  - a stop waits for the parts
-- the declared gates and the whole suite
+**Each rule taken out of the code**, four at a time in two runs. The tests that failed in each:
+
+| Run | Taken out | Failed |
+|---|---|---|
+| First, 4 of 24 | The three parts start again together | `a host's three parts start again together` |
+| | One failed attempt answers all who wait | `one attempt answers all who wait` |
+| | No supervisor starts a host again | `a host that spends its budget stays down` |
+| | The dial says `:store_busy` | `a closed Link is a dial that failed` |
+| Second, 6 of 10 | A busy row closes the `Link` and does not crash it | `a lock taken between the open and the host's row`, `one attempt answers all who wait` |
+| | The ended line holds only a name | `a host that spends its budget stays down`, `a host whose store does not open is down` |
+| | A group that was gone reads as not known | `a group that was gone before it was watched is down` |
+| | A stop waits for the parts | `a stop ends every part before it returns` |
+
+Not run: the declared gates and the whole suite.
 
 One rule has a test, and is not taken out: the tree's start waits for no host. Without it the test would hang
 until its timeout.
