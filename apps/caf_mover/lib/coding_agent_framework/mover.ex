@@ -291,7 +291,7 @@ defmodule CodingAgentFramework.Mover do
 
   The answer also has `blockers:`, what holds the drain now, as the row will name it (F-888):
   each background command with its `task`, its `owner` (the subagent that started it, nil for the
-  session), `only_waits` and `looks_like`. So the caller has the task that
+  session) and `looks_like`. So the caller has the task that
   `Backgrounds.stop/5` takes, and need not wait for the bound. It is one more read after the act
   is claimed, #{@step} ms at most; one that takes longer answers `%{"kind" => "background",
   "unread" => "timeout"}`, and the move goes on. No blocker does not say that the turn has
@@ -315,7 +315,7 @@ defmodule CodingAgentFramework.Mover do
       Mover.move(mover, "app-main", "app-unit-review", key: state)
       #=> {:ok, %{act: 14, from: "work", to: nil, blockers: [%{"kind" => "background",
       #     "task" => "b12", "owner" => "a3f", "pid" => 4242, "command" => "mix test",
-      #     "started_at" => 1_795_251_600_000, "only_waits" => false, "looks_like" => nil}]}}
+      #     "started_at" => 1_795_251_600_000, "looks_like" => nil}]}}
   """
   @spec move(GenServer.server(), String.t(), String.t(), keyword) :: outcome(map)
   def move(mover, actor, name, opts \\ []) do

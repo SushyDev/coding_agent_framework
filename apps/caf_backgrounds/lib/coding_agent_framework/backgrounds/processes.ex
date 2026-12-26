@@ -137,6 +137,44 @@ defmodule CodingAgentFramework.Backgrounds.Processes do
     end
   end
 
+  # `ps` exits 1 when none of the pids runs.
+  @args ~S"""
+  LC_ALL=C TZ=UTC "$1" -ww -o pid=,lstart=,args= -p "$2"; [ $? -le 1 ]
+  """
+
+  @doc """
+  The arguments of each of `held` that still runs with its start time, as `ps` prints them in the C
+  locale: `{:ok, %{pid => args}}`, or `{:unknown, reason}`. Nothing the framework decides reads them.
+  """
+  @spec args(Holder.Process.t(), [Holder.Process.held(), ...]) ::
+          {:ok, %{pos_integer => String.t()}} | {:unknown, term}
+  def args(%Holder.Process{holder: h, ps: ps}, held) do
+    pids = Enum.map_join(held, ",", & &1.pid)
+
+    case Shell.run(h.host, h.sh, ["-c", @args, "caf-backgrounds", ps, pids], timeout: h.timeout) do
+      {:ok, %{status: 0, output: out}} -> {:ok, parse_args(out, held)}
+      other -> {:unknown, {:args, other}}
+    end
+  end
+
+  @doc """
+  Parses what `args/2`'s `ps` printed for `held`. Pure.
+
+      iex> alias CodingAgentFramework.Backgrounds.Processes
+      iex> held = [%{pid: 9, start: "Sat Nov 21 09:01:00 2026"}, %{pid: 10, start: "t"}]
+      iex> Processes.parse_args("  9 Sat Nov 21 09:01:00 2026 sh  -c x\\n 10 Sat Nov 21 09:01:00 2026 y\\n", held)
+      %{9 => "sh  -c x"}
+  """
+  @spec parse_args(String.t(), [Holder.Process.held()]) :: %{pos_integer => String.t()}
+  def parse_args(out, held) do
+    for line <- String.split(out, "\n", trim: true),
+        [pid, d, m, day, time, year, args] <- [String.split(line, ~r/\s+/, parts: 7, trim: true)],
+        %{pid: number, start: start} <- held,
+        pid == Integer.to_string(number) and start == Enum.join([d, m, day, time, year], " "),
+        into: %{},
+        do: {number, args}
+  end
+
   @doc "Parses what `read/3`'s shell printed for `outputs`. Pure."
   @spec parse(String.t(), [String.t()]) :: {:ok, t} | {:unknown, term}
   def parse(out, outputs) do

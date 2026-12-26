@@ -1766,7 +1766,7 @@ defmodule CodingAgentFramework.MoverTest do
   # A background command's row, as `Backgrounds.running/3` answers it.
   defp command(pid, more) do
     row = %{pid: pid, task: "b1", owner: "a1", command: "sleep 600", started_at: 1, unread: nil}
-    row |> Map.merge(%{only_waits: false, looks_like: "wait"}) |> Map.merge(Map.new(more))
+    row |> Map.merge(%{looks_like: "wait"}) |> Map.merge(Map.new(more))
   end
 
   # The `Mover` again, with these reads of the session's groups and commands.
@@ -1817,7 +1817,7 @@ defmodule CodingAgentFramework.MoverTest do
     # The answer has what a stop of the command takes, and whose it is (F-888).
     pid = d.child.pid
     assert %{"task" => "b1", "owner" => "a1", "pid" => ^pid} = asked
-    assert %{"only_waits" => false, "looks_like" => "wait"} = asked
+    assert %{"looks_like" => "wait"} = asked
 
     # Named on the row with its pid, its command and its start, before the bound: no word yet.
     assert {:ok, row} =

@@ -130,7 +130,6 @@ defmodule CodingAgentFramework.BackgroundsTest do
              unread: nil,
              started_at: @t0,
              parked_at: nil,
-             only_waits: false,
              looks_like: nil,
              cancels_run: false,
              stop: nil,

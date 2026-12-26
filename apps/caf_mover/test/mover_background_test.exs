@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.MoverBackgroundTest do
 
   defp row(task, pid, more \\ []) do
     base = %{task: task, pid: pid, owner: nil, command: "run #{task}", started_at: 1, unread: nil}
-    base |> Map.merge(%{only_waits: false, looks_like: nil}) |> Map.merge(Map.new(more))
+    base |> Map.merge(%{looks_like: nil}) |> Map.merge(Map.new(more))
   end
 
   defp named(groups, rows, unread \\ "not_found", shell? \\ false) do

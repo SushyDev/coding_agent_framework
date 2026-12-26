@@ -418,6 +418,26 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(wait_kinds: bad) == {:refused, {:bad, :wait_kinds, why}})
   end
 
+  defmodule Suites do
+    @behaviour CodingAgentFramework.Backgrounds.Cuts
+    @impl true
+    def cut(_command, _opts), do: :works
+  end
+
+  # F-888.
+  test "cuts: a module with plain options; none by default; the rest refused" do
+    assert {:ok, %Config{cuts: {Suites, [bin: "suite"]}}} = new(cuts: {Suites, bin: "suite"})
+    assert {:ok, %Config{cuts: nil}} = new([])
+    fun = fn _ -> :works end
+
+    for {bad, why} <- [
+          {fun, {:not_cuts, fun}},
+          {{Enum, []}, {:not_cuts, Enum}},
+          {{Suites, bin: fun}, {:not_data, Suites}}
+        ],
+        do: assert(new(cuts: bad) == {:refused, {:bad, :cuts, why}})
+  end
+
   test "merge_check: a module's check with plain options; none by default; the rest refused" do
     assert {:ok, %Config{merge_check: {Reviewed, [approved: [7]]}}} =
              new(merge_check: {Reviewed, approved: [7]})

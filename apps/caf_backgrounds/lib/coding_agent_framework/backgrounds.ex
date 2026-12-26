@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.Backgrounds do
 
   require Logger
 
-  alias CodingAgentFramework.Backgrounds.{Cut, Processes, Stop, Table, Tree}
+  alias CodingAgentFramework.Backgrounds.{Cut, Cuts, Processes, Stop, Table, Tree}
   alias CodingAgentFramework.{Holder, Intake, Programs}
   alias CodingAgentFramework.Intake.Background
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
@@ -101,6 +101,8 @@ defmodule CodingAgentFramework.Backgrounds do
   # A cut's times: its wait until all of it stands still, and its look.
   @stop_still 10_000
   @stop_look 5_000
+  # All of a `waiting/4`: one read of the host, and then the app's 5 s for each command, side by side.
+  @waiting 10_000
   @cutting ~w(stilling cut)
   @stopping ~w(asked termed killed) ++ @cutting
   # A stop's list was built before it was posted, so it says nothing of a command that another
@@ -133,8 +135,9 @@ defmodule CodingAgentFramework.Backgrounds do
   callers that answers as `Runs.Open.callers/3`; without it no run is seen. For a cut, `mark:` is a
   function of the same callers that marks their runs as cut and answers `:ok` or
   `{:unknown, reason}`; without it none is marked. `stop_still:` (#{@stop_still}) and `stop_look:`
-  (#{@stop_look}) are its bounds in ms. `caf:` is the framework's own pid,
-  this VM's by default on a local host.
+  (#{@stop_look}) are its bounds in ms. `caf:` is the framework's own pid, this VM's by default on a
+  local host. `cuts:` is the app's `{module, opts}` that says which commands only wait
+  (`Backgrounds.Cuts`), nil by default.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -150,8 +153,8 @@ defmodule CodingAgentFramework.Backgrounds do
   subagent's `agent_id`, or nil for the session) and `owner_type`, `pid` or why it is `unread`,
   `started_at` and `parked_at`. `found` is `"call"`, or `"listed"` for a command known only from a
   `Stop`: its `owner` is not known, and `started_at` is when it was first listed. `left_at` is when
-  its session's process was read gone while it ran on, or nil. `only_waits` is false: the framework wrote none of these
-  commands, so each is work. `looks_like` is `"wait"` when the text reads as a sleep or a
+  its session's process was read gone while it ran on, or nil. No row says whether its command only
+  waits: `waiting/4` reads that when asked. `looks_like` is `"wait"` when the text reads as a sleep or a
   waiting loop. It is for display only: nothing may be ended, or moved, because of it.
 
   `cancels_run` is true when the last look found a `caf-run` client below the command, so a stop
@@ -168,7 +171,7 @@ defmodule CodingAgentFramework.Backgrounds do
       Backgrounds.running(backgrounds, "app-main")
       #=> {:ok, [%{agent: "app-main", task: "b12", kind: "bash", command: "mix test",
       #     owner: "a3f", owner_type: "general-purpose", pid: 4242, unread: nil,
-      #     started_at: 1_795_251_600_000, parked_at: nil, only_waits: false, looks_like: nil,
+      #     started_at: 1_795_251_600_000, parked_at: nil, looks_like: nil,
       #     cancels_run: false, stop: nil, found: "call", left_at: nil, named: 0,
       #     named_at: nil, kept_until: nil, kept_by: nil, kept_why: nil, run: nil, run_at: nil}]}
   """
@@ -287,6 +290,38 @@ defmodule CodingAgentFramework.Backgrounds do
     call(backgrounds, request, Keyword.put_new(opts, :timeout, @stop_timeout))
   end
 
+  @doc """
+  Which of the background commands `tasks` of `agent`'s session only wait, and for what, so a move
+  may end them (`Backgrounds.Cuts` has the rules). Answers `{:ok, %{task => says}}`, `{:refused,
+  :no_backgrounds}` or `{:unknown, reason}`:
+
+  | `says` | When |
+  |---|---|
+  | `{:waits, on}` | It only waits for `on`, a map as `hold_wait` takes it |
+  | `{:works, why}` | It is work: `:undeclared`, or `:declared` by the app; `:clients`, `{:run, state}` or `{:not_its_run, id}` when the framework's own check says no; `{:protected, spared}` |
+  | `{:unknown, why}` | Not known, which holds a move as work does: `:no_task`, `{:no_pid, unread}`, `:ended`, or `{:cut, why}` when the app gave no answer |
+
+  It reads the host once and asks the app of each command, all side by side, in the caller's process.
+  `timeout:` (#{@waiting} ms) is for all of it, and a command with no answer by then is unknown.
+
+  **The answer is old at once.** The command may take the end of its wait a moment later. So nothing
+  is ended by it: `cut/6` stops the command first, and decides by its own look.
+
+      Backgrounds.waiting(backgrounds, "app-main", ["b12", "b13"])
+      #=> {:ok, %{"b12" => {:waits, %{"run" => "run-7"}}, "b13" => {:works, :undeclared}}}
+  """
+  @spec waiting(GenServer.server(), String.t(), [String.t()], keyword) ::
+          {:ok, %{String.t() => Cuts.says()}} | {:refused, term} | {:unknown, term}
+  def waiting(backgrounds, agent, tasks, opts \\ []) do
+    ms = Keyword.get(opts, :timeout, @waiting)
+    until = System.monotonic_time(:millisecond) + ms
+
+    with {:ok, c, commands, none} <- call(backgrounds, {:waiting, agent, tasks}, timeout: ms),
+         left = max(until - System.monotonic_time(:millisecond), 0),
+         {:ok, says} <- if(commands == [], do: {:ok, %{}}, else: Cuts.waiting(c, commands, left)),
+         do: {:ok, Map.merge(none, says)}
+  end
+
   defp call(backgrounds, request, opts) do
     timeout = Keyword.get(opts, :timeout, @timeout)
     GenServer.call(backgrounds, request, timeout)
@@ -395,6 +430,7 @@ defmodule CodingAgentFramework.Backgrounds do
         lsof: program.(:lsof)
       },
       caf: Keyword.get(opts, :caf, own),
+      cuts: Keyword.get(opts, :cuts),
       stop_with: %{
         runs: Keyword.get(opts, :runs, fn _callers -> {:unknown, :no_runs} end),
         grace: Keyword.get(opts, :stop_grace, @stop_grace),
@@ -483,6 +519,33 @@ defmodule CodingAgentFramework.Backgrounds do
           s = write(s, row, fields)
           {:noreply, start_stop(s, Map.merge(row, Map.new(fields)), [from], look)}
       end
+    end)
+  end
+
+  # What the read needs. The caller reads, so neither the host nor the app holds this part.
+  def handle_call({:waiting, agent, tasks}, _from, s) do
+    Skip.call(s, fn ->
+      guards = guards(s, Table.open_rows(s.db, s.host))
+
+      {commands, none} =
+        for task <- tasks, reduce: {[], %{}} do
+          {commands, none} ->
+            case open_row(s, agent, task) do
+              nil ->
+                {commands, Map.put(none, task, {:unknown, :no_task})}
+
+              %{pid: nil} = row ->
+                {commands, Map.put(none, task, {:unknown, {:no_pid, row.unread}})}
+
+              row ->
+                command = Map.take(row, [:task, :tool_use_id, :boot])
+                more = %{known: known(row), guards: others(guards, row)}
+                {[Map.merge(command, more) | commands], none}
+            end
+        end
+
+      c = %{procs: s.procs, files: s.files, runs: s.stop_with.runs, cuts: s.cuts}
+      {:reply, {:ok, c, commands, none}, s}
     end)
   end
 
@@ -1117,8 +1180,8 @@ defmodule CodingAgentFramework.Backgrounds do
       ~w(agent task kind command owner owner_type pid unread started_at parked_at stop left_at
          named_at kept_until kept_by kept_why run run_at)a
     )
-    |> Map.merge(%{only_waits: false, looks_like: looks_like(row.command)})
-    |> Map.merge(%{found: row.found || "call", named: row.named || 0})
+    |> Map.merge(%{looks_like: looks_like(row.command), found: row.found || "call"})
+    |> Map.put(:named, row.named || 0)
     |> Map.put(:cancels_run, row.cancels_run && row.cancels_run == 1)
   end
 
