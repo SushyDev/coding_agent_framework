@@ -1,0 +1,520 @@
+defmodule CodingAgentFramework.HostSeats do
+  @moduledoc """
+  The instance's record of each start on another host: `host_seats`, one row per start, over all
+  hosts (F-891, unit 7; `model/tla/HostSeat.tla`). It says what a start waits for, whether it holds a
+  seat on its host, and where an agent is. No process, and no host is asked. The names in brackets are
+  the spec's steps.
+
+  A row's `id` is its row in `CodingAgentFramework.HostGit.Starts`, which holds the branch.
+
+  - `state`: `waiting`, with a `reason` and `since` when; `ordered`, once its order is stored;
+    `given_up`, when the agent goes on elsewhere and this host still owes its end; `over`.
+  - `seat`: the start counts against its host's cap. It gets the seat in the transaction that stores
+    its order, so no order goes out without one, and two starts never take the last one. It is free
+    once the host told that nothing of the agent runs there, or a person said so.
+  - `fence`: the agent's, higher than any it had on any host. It goes with each order.
+  - `ending`: how the end that was ordered goes, `after_messages` or `now`, or nil.
+  - `prepared`: something of the start may be on its host, a pushed branch or a worktree. A start that
+    is stopped without it frees its branch in the same step. Any other keeps the branch until the
+    reader of `owed/1` released it.
+  - `resumed`: the start had its one resume.
+  - `lost`: the node lost its store while the agent was ordered there. What that node says of it counts
+    no more, and only a person's word frees the seat (`word/2`).
+  - `doubt`: why this instance can't say that the process still runs, or that it is gone; or nil. It is
+    of this start alone, by its fence: `host_agents` has one row for a name, whose newest start
+    overwrites what an older one left. It is `["end", reason]` after an end that was `unknown`,
+    `["left", tries, reason]` once the node gave up on ending the process, and `["passed", what]` after
+    a person passed over a fact.
+
+  An agent's name is unique among the starts of all hosts that wait or are ordered. `ask/3` checks the
+  names and the parent's cap of this host too, through two functions of the caller, in the transaction
+  that writes the row. `CodingAgentFramework.Delegates` has to count these rows (`holding/2`) in the
+  transaction that writes its own. Then two starts that ask at once never both pass.
+
+  The order's body has the agent's brief, so no function but `order/3` reads it, and no row that is
+  answered has it. It names an account and never holds a login.
+
+  What a node tells moves the rows in the link's own transaction: `apply_fact/4`, `lost/3` and
+  `passed/3` are for the `apply:`, `lost:` and `passed:` of `CodingAgentFramework.Link`. They call the functions of the same names in
+  `CodingAgentFramework.Sessions.Hosts` first, so a link takes them in place of those.
+
+  `order/3`, `stop/3` and `give_up/2` answer orders, for the function of
+  `CodingAgentFramework.Link.write/2` on the link of the row's host. They open no transaction, and throw
+  a refusal, which that function answers:
+
+      Link.write(link, &HostSeats.order(&1, id, %{cap: 4, node: "c2", commit: "c2"}))
+      #=> {:ok, [12]} | {:refused, {:waits, {:cap, 4, ["app-fix", …]}}}
+  """
+
+  alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.Sessions.{Hosts, Orders}
+  alias CodingAgentFramework.Store
+
+  @flags ~w(seat prepared resumed lost)a
+  @columns ~w(id host agent project branch parent state reason since fence ending doubt at)a ++
+             @flags
+  @schema """
+  CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    agent TEXT NOT NULL, project TEXT NOT NULL, branch TEXT NOT NULL, parent TEXT NOT NULL,
+    state TEXT NOT NULL, reason TEXT, since INTEGER, seat INTEGER NOT NULL DEFAULT 0,
+    fence INTEGER NOT NULL, ending TEXT, doubt TEXT, prepared INTEGER NOT NULL DEFAULT 0,
+    resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL,
+    at INTEGER NOT NULL);
+  CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
+    WHERE state IN ('waiting', 'ordered');
+  CREATE INDEX IF NOT EXISTS host_seats_agent ON host_seats (agent, fence);
+  CREATE INDEX IF NOT EXISTS host_seats_open ON host_seats (host, state);
+  """
+  # Its parent still has the agent.
+  @wanted "state IN ('waiting', 'ordered')"
+  # Its host may run the agent.
+  @there "state IN ('ordered', 'given_up')"
+
+  @type db :: Store.db()
+  @type row :: %{
+          id: pos_integer,
+          host: String.t(),
+          agent: String.t(),
+          project: String.t(),
+          branch: String.t(),
+          parent: String.t(),
+          state: String.t(),
+          reason: String.t() | nil,
+          since: integer | nil,
+          seat: boolean,
+          fence: pos_integer,
+          ending: String.t() | nil,
+          doubt: String.t() | nil,
+          prepared: boolean,
+          resumed: boolean,
+          lost: boolean,
+          at: integer
+        }
+  @type holder :: {String.t(), atom}
+
+  @doc "Opens the instance's store with this table and the two that it is written with."
+  @spec open(String.t()) :: {:ok, db} | {:refused, term}
+  def open(path) do
+    with {:ok, _} <- Hosts.open(path), do: Store.open(path, Starts.schema() <> @schema)
+  end
+
+  @doc "Start `id`'s row, or nil."
+  @spec get(db, pos_integer) :: row | nil
+  def get(db, id), do: db |> select("id = ?1", [id]) |> List.first()
+
+  @doc "The starts on `host` that are not over, the oldest first."
+  @spec open_on(db, String.t()) :: [row]
+  def open_on(db, host), do: select(db, "host = ?1 AND state <> 'over' ORDER BY id", [host])
+
+  @doc """
+  The starts that are over and still hold their branch, the oldest first. Something of each may be on
+  its host. The reader fetches it, removes it and releases the branch (`HostGit`): until then, the next
+  start on that branch is refused.
+  """
+  @spec owed(db) :: [row]
+  def owed(db) do
+    holds = "id IN (SELECT id FROM host_starts WHERE holds = 1)"
+    select(db, "state = 'over' AND #{holds} ORDER BY id", [])
+  end
+
+  @doc "The agents of `parent` on all hosts that count against its cap, each with why."
+  @spec holding(db, String.t()) :: [holder]
+  def holding(db, parent) do
+    for row <- select(db, "parent = ?1 AND #{@wanted} ORDER BY id", [parent]),
+        do: {row.agent, if(row.state == "waiting", do: :waiting, else: :active)}
+  end
+
+  @doc """
+  A start is wanted (`Ask`). It waits from now on, and holds its branch. `work` has the fields of the
+  order (`Sessions.Orders.read/1`) that this row does not: the account, the model, the first message,
+  the permission mode, the viewer's size and the launch variables.
+
+  Options, all required: `cap:`, the parent's; `taken:`, a function of `db` and a name, whether an agent
+  of this host has it; and `holding:`, one of `db` and the parent, its agents on this host as
+  `holding/2` answers them. Both run in this transaction, so they read `db` alone.
+
+  Refused: `{:taken, host}`, `:here` for this one; `{:still_there, host}` while a start of that name was
+  given up on the same host and its end is not told, since the node would refuse the new one; `{:cap, cap, holders}`; `{:bad, field}`; and
+  `{:held, row}` while another start holds the branch.
+  """
+  @spec ask(db, map, keyword) :: {:ok, row} | {:refused, term}
+  def ask(db, %{work: work} = ask, opts) do
+    [cap, taken, holding] = for key <- [:cap, :taken, :holding], do: Keyword.fetch!(opts, key)
+    own = %{"project" => ask.project, "branch" => ask.branch, "parent" => ask.parent}
+    body = Map.merge(work, own)
+    whole = Map.merge(body, %{"commit" => "-", "start_id" => 1})
+
+    with {:ok, _} <- Orders.read(%{kind: "start", body: whole}) do
+      Store.transaction(db, fn ->
+        with :ok <- free(db, ask.agent, taken),
+             :ok <- left_there(db, ask.host, ask.agent),
+             :ok <- within(holding(db, ask.parent) ++ holding.(db, ask.parent), cap),
+             {:ok, start} <- Starts.ask_within(db, Map.delete(ask, :work)) do
+          now = now()
+          row = Map.take(ask, [:host, :agent, :project, :branch, :parent])
+
+          more = [
+            state: "waiting",
+            reason: "new",
+            since: now,
+            at: now,
+            fence: fence(db, ask.agent)
+          ]
+
+          fields = [id: start.id, body: Store.text(body)] ++ more ++ Map.to_list(row)
+          Store.insert(db, "host_seats", fields)
+          {:ok, get(db, start.id)}
+        end
+      end)
+    end
+  end
+
+  defp free(db, agent, taken) do
+    case select(db, "agent = ?1 AND #{@wanted}", [agent]) do
+      [row] -> {:refused, {:taken, row.host}}
+      [] -> if taken.(db, agent), do: {:refused, {:taken, :here}}, else: :ok
+    end
+  end
+
+  defp left_there(db, host, agent) do
+    case select(db, "host = ?1 AND agent = ?2 AND state = 'given_up'", [host, agent]) do
+      [] -> :ok
+      _ -> {:refused, {:still_there, host}}
+    end
+  end
+
+  defp within(holders, cap) when length(holders) < cap, do: :ok
+
+  defp within(holders, cap),
+    do: {:refused, {:cap, cap, for({name, why} <- holders, do: %{name: name, why: why})}}
+
+  # `host_agents` too: a give-up moves the fence there alone.
+  defp fence(db, agent) do
+    sql =
+      "SELECT max(fence) FROM (SELECT fence FROM host_seats WHERE agent = ?1 " <>
+        "UNION ALL SELECT fence FROM host_agents WHERE agent = ?1)"
+
+    [[last]] = Store.query(db, sql, [agent])
+    (last || 0) + 1
+  end
+
+  @doc """
+  Says what a waiting start waits for: a commit that is not on the host yet, quiet hours, or what
+  `order/3` was refused with. `since` stays while the reason does.
+  """
+  @spec waits(db, pos_integer, term) :: {:ok, row} | {:refused, term}
+  def waits(db, id, reason) do
+    text = Store.text(reason)
+
+    while_waiting(db, id, fn row ->
+      if row.reason == text, do: row, else: set(db, id, reason: text, since: now())
+    end)
+  end
+
+  @doc """
+  Something of a waiting start is about to go to its host. The caller says so before its first call
+  there, since a call that is cut may have made it.
+  """
+  @spec prepare(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def prepare(db, id), do: while_waiting(db, id, fn _row -> set(db, id, prepared: 1) end)
+
+  defp while_waiting(db, id, fun) do
+    Store.transaction(
+      db,
+      fn ->
+        case get(db, id) do
+          nil -> {:refused, {:no_start, id}}
+          %{state: "waiting"} = row -> {:ok, fun.(row)}
+          row -> {:refused, {:state, row.state}}
+        end
+      end,
+      named_by: fun
+    )
+  end
+
+  @doc """
+  A waiting start gets its seat, and its order goes out (`Grant`). `at` has the host's `cap:`, the
+  commit its `node:` runs, nil when it is not heard, and the app's own `commit:`. One that has its
+  seat already needs no free one. The caller chooses which start is next, and hands on the cue
+  `host_agents:<host>` once this was stored.
+
+  A resume needs `first:` too, the message it begins with, as `%{"uuid" => …, "text" => …}`. It goes on
+  in the session that its node told. When the process died before it told one, the first order goes out
+  again.
+
+  Throws `{:refused, {:waits, reason}}`, the reason for `waits/3`: `{:commit, node}` while the node
+  runs another commit, or `{:cap, cap, agents}`. Else `{:refused, {:state, state}}` or `:no_first`.
+  """
+  @spec order(db, pos_integer, %{
+          required(:cap) => pos_integer,
+          required(:node) => String.t() | nil,
+          required(:commit) => String.t(),
+          optional(:first) => map
+        }) :: [map]
+  def order(db, id, %{cap: cap, node: node, commit: commit} = at) do
+    row = there!(db, id)
+    if row.state != "waiting", do: throw({:refused, {:state, row.state}})
+    if node != commit, do: throw({:refused, {:waits, {:commit, node}}})
+    seated = for other <- select(db, "host = ?1 AND seat = 1", [row.host]), do: other.agent
+
+    if not row.seat and length(seated) >= cap,
+      do: throw({:refused, {:waits, {:cap, cap, seated}}})
+
+    [[body]] = Store.query(db, "SELECT body FROM host_seats WHERE id = ?1", [id])
+    own = Map.merge(%{"commit" => commit, "start_id" => id}, resume(db, row, at[:first]))
+    set(db, id, state: "ordered", seat: 1, prepared: 1, reason: nil, since: nil)
+    [send(db, row, "start", Map.merge(JSON.decode!(body), own))]
+  end
+
+  defp resume(_db, %{resumed: false}, _first), do: %{}
+
+  defp resume(db, row, first) do
+    case Hosts.agent(db, row.host, row.agent) do
+      %{session: nil} -> %{}
+      _agent when first == nil -> throw({:refused, :no_first})
+      %{session: session} -> %{"resume" => session, "first" => first}
+    end
+  end
+
+  defp send(db, row, kind, body) do
+    order = %{agent: row.agent, kind: kind, fence: row.fence, body: body}
+    [^order] = Hosts.orders(db, row.host, [order])
+    order
+  end
+
+  @doc """
+  The agent is not wanted any more (`Stop`), whether its host answers or not. A start that waits has no
+  process, so it is over at once, and no order goes out. When nothing of it went to the host, its
+  branch is free in the same step; else `owed/1` names it. For a resume that waits, the end that the run
+  before told stays the start's end.
+
+  An agent that was ordered keeps its seat until its end is told. `how` is `:after_messages` or `:now`.
+  The same end again orders nothing, and `:now` goes out behind an `after_messages`.
+  """
+  @spec stop(db, pos_integer, :after_messages | :now) :: [map]
+  def stop(db, id, how) when how in [:after_messages, :now] do
+    case there!(db, id) do
+      %{state: "waiting", prepared: prepared?} ->
+        if not prepared?, do: {:ok, _} = Starts.give_up_within(db, id)
+        over(db, id, "stopped")
+        []
+
+      %{state: "ordered"} = row ->
+        ending(db, row, how)
+
+      _row ->
+        []
+    end
+  end
+
+  # The node of a lost row knows nothing of the agent, and the link ordered an end there already.
+  defp ending(_db, %{lost: true}, _how), do: []
+
+  defp ending(db, %{ending: last} = row, how)
+       when last == nil or (last == "after_messages" and how == :now) do
+    set(db, row.id, ending: how)
+    [send(db, row, "end", %{"how" => Atom.to_string(how)})]
+  end
+
+  defp ending(_db, _row, _how), do: []
+
+  @doc """
+  A person gives the start up on its host, answering or not, so that the agent can go on elsewhere by a
+  new `ask/3`. Its branch is free at once, unless its end was told: then `owed/1` names it. A start that
+  waits is over. For another, an end `now` goes out, and the seat stays until that is told.
+
+  The agent's fence moves on the host that it leaves too, in the same transaction. So a message on its
+  way there is settled, and holds up none behind it. The caller hands on the cue `host_agents:<host>` of
+  that host.
+  """
+  @spec give_up(db, pos_integer) :: [map]
+  def give_up(db, id) do
+    case there!(db, id) do
+      %{state: state} = row when state in ["waiting", "ordered"] ->
+        # Refused `:told`: the commit is known then, and is fetched before the branch is free.
+        Starts.give_up_within(db, id)
+        orders = if state == "ordered", do: ending(db, row, :now), else: []
+
+        if state == "ordered",
+          do: set(db, id, state: "given_up"),
+          else: over(db, id, "given_up")
+
+        if Hosts.agent(db, row.host, row.agent),
+          do: :ok = Hosts.fence(db, row.host, row.agent, row.fence + 1)
+
+        orders
+
+      _row ->
+        []
+    end
+  end
+
+  @doc """
+  `Sessions.Hosts.apply_fact/4`, and what the fact means for the start (`Apply`):
+
+  - its end is done, or the node never had the agent: over, and the seat is free. The second is what an
+    end reads behind a start that was refused as `given_up`;
+  - the run is gone: over when an end was ordered, or after the resume. Else the start waits for its one
+    resume and keeps its seat;
+  - the node refused the start as it runs another commit: it waits again and keeps its seat, so no other
+    passes it. Refused for another reason, it is over. With an end behind it, that end decides;
+  - an outcome that is `unknown` frees nothing: the process may run. That of an end is the row's `doubt`,
+    and so is `left`.
+
+  A fact of a start that is `lost` changes nothing here.
+  """
+  @spec apply_fact(db, String.t(), String.t(), map) :: {:ok, [], [map]} | {:refused, term}
+  def apply_fact(db, own, host, fact) do
+    with {:ok, _, _} = answer <- Hosts.apply_fact(db, own, host, fact) do
+      for %{lost: false} = row <- there(db, host, fact), do: told(db, row, fact)
+      answer
+    end
+  end
+
+  defp there(db, host, %{agent: agent, fence: fence}),
+    do: select(db, "host = ?1 AND agent = ?2 AND fence = ?3 AND #{@there}", [host, agent, fence])
+
+  defp told(db, row, %{kind: "done", order: %{kind: "end"}}), do: over(db, row.id, "ended")
+
+  defp told(db, row, %{kind: "refused", order: %{kind: "end"}, body: %{"reason" => "no_session"}}),
+       do: over(db, row.id, "ended")
+
+  defp told(db, %{ending: nil} = row, %{kind: "refused", order: %{kind: "start"}, body: body}) do
+    case JSON.decode(body["reason"] || "") do
+      {:ok, ["commit", _]} -> again(db, row, body["reason"], [])
+      _ -> over(db, row.id, body["reason"])
+    end
+  end
+
+  defp told(db, %{ending: nil, resumed: false} = row, %{kind: "gone"}),
+    do: again(db, row, "gone", resumed: 1)
+
+  defp told(db, row, %{kind: "gone"}), do: over(db, row.id, "gone")
+
+  # The first doubt stays: it may be one that a person has to know of.
+  defp told(db, %{doubt: nil} = row, %{kind: "unknown", order: %{kind: "end"}, body: body}),
+    do: set(db, row.id, doubt: ["end", body["reason"]])
+
+  defp told(db, row, %{kind: "left", body: body}),
+    do: set(db, row.id, doubt: ["left", body["tries"], body["reason"]])
+
+  # The node says how the agent is, so what was passed over is made up for. An end and a `gone` are told
+  # once, so nothing makes up for those.
+  defp told(db, %{doubt: "[\"passed\"," <> _ = doubt} = row, %{kind: "agent"}) do
+    if JSON.decode!(doubt) not in [["passed", "end"], ["passed", "gone"]],
+      do: set(db, row.id, doubt: nil)
+  end
+
+  defp told(_db, _row, _fact), do: :ok
+
+  defp again(db, row, reason, more),
+    do: set(db, row.id, [state: "waiting", reason: reason, since: now(), doubt: nil] ++ more)
+
+  @doc """
+  `Sessions.Hosts.lost/3`, and each agent that was ordered on `host` reads as `lost` (`Lose`). It keeps
+  its seat: neither an end nor a `gone` of the new store says anything of a process of the old one.
+  """
+  @spec lost(db, String.t(), [map]) :: {:ok, [map], [map]}
+  def lost(db, host, orders) do
+    Store.query(db, "UPDATE host_seats SET lost = 1 WHERE host = ?1 AND #{@there}", [host])
+    Hosts.lost(db, host, orders)
+  end
+
+  @doc """
+  `Sessions.Hosts.passed/3`, and the `doubt` of the start that the fact was of, also one that was given
+  up. What passed over a message's outcome, or a `late` message, says nothing of the process.
+  """
+  @spec passed(db, String.t(), map) :: {:ok, [], [map], map}
+  def passed(db, host, fact) do
+    if what = what(fact) do
+      about = fact[:order] || fact
+      for row <- there(db, host, about), do: set(db, row.id, doubt: ["passed", what])
+    end
+
+    Hosts.passed(db, host, fact)
+  end
+
+  defp what(%{order: %{kind: "message"}}), do: nil
+  defp what(%{order: %{kind: kind}}), do: kind
+  defp what(%{kind: kind}) when kind in ~w(late done refused unknown), do: nil
+  defp what(%{kind: kind}), do: kind
+
+  @doc """
+  The starts that wait for a person, each with why its host can't say whether the process still runs:
+
+  - `store_lost`: the node lost its store;
+  - else its `doubt`, but for an end that is `unknown`: the node goes on ending that process, and tells
+    `gone` or `left`.
+  """
+  @spec unsure(db) :: [{row, String.t()}]
+  def unsure(db) do
+    for row <- select(db, "#{@there} ORDER BY id", []),
+        why = why(row),
+        do: {row, why}
+  end
+
+  defp why(%{lost: true}), do: "store_lost"
+  defp why(%{doubt: "[\"end\"," <> _}), do: nil
+  defp why(%{doubt: doubt}), do: doubt
+
+  @doc """
+  A person looked on the host: nothing of this agent runs there now (`Word`). The start is over, and its
+  seat is free. Refused `:not_unsure` while its node still answers for it, so that no seat is given away
+  under a live process: the word counts for a start that is `lost` or has a `doubt`.
+  """
+  @spec word(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def word(db, id) do
+    Store.transaction(db, fn ->
+      case get(db, id) do
+        nil ->
+          {:refused, {:no_start, id}}
+
+        %{state: state} = row when state in ["ordered", "given_up"] ->
+          if row.lost or row.doubt != nil,
+            do: {:ok, over(db, id, "word")},
+            else: {:refused, :not_unsure}
+
+        row ->
+          {:refused, {:state, row.state}}
+      end
+    end)
+  end
+
+  @doc """
+  Where an agent is, for its mail: one short read by its name, and no process is called. Host and fence
+  are of one row, the agent's newest. One that ended for good is still answered with its last host, so
+  its node says what became of a message. `:here` for a name that no host ever had.
+
+  A start that waits is `{:unknown, :starting}`: its message goes nowhere yet. One that was given up,
+  and was not asked for elsewhere, is `{:unknown, :given_up}`.
+  """
+  @spec home(db, String.t()) ::
+          :here | {:host, String.t(), pos_integer} | {:unknown, :starting | :given_up}
+  def home(db, name) do
+    sql =
+      "SELECT host, fence, state FROM host_seats WHERE agent = ?1 ORDER BY fence DESC LIMIT 1"
+
+    case Store.query(db, sql, [name]) do
+      [] -> :here
+      [[_host, _fence, "waiting"]] -> {:unknown, :starting}
+      [[_host, _fence, "given_up"]] -> {:unknown, :given_up}
+      [[host, fence, _state]] -> {:host, host, fence}
+    end
+  end
+
+  defp there!(db, id), do: get(db, id) || throw({:refused, {:no_start, id}})
+
+  defp over(db, id, reason), do: set(db, id, state: "over", seat: 0, reason: reason, since: nil)
+
+  defp set(db, id, fields) do
+    Store.update(db, "host_seats", id, fields ++ [at: now()])
+    get(db, id)
+  end
+
+  defp select(db, where, args) do
+    for row <- Store.select(db, "host_seats", @columns, where, args),
+        do: Enum.reduce(@flags, row, fn flag, row -> Map.update!(row, flag, &(&1 == 1)) end)
+  end
+
+  defp now, do: System.os_time(:millisecond)
+end

@@ -10,8 +10,9 @@ defmodule CodingAgentFramework.HostGit.Starts do
   holder is the row with `holds = 1`. An index lets a branch have one such row, whatever host it
   names, so two starts can never both hold it.
 
-  Each function that writes is one transaction on the caller's `db`, except `told/3`: it writes in
-  the caller's transaction, so an end is kept in one commit with what told it. None starts a
+  Each function that writes is one transaction on the caller's `db`, except `told/3`,
+  `ask_within/2` and `give_up_within/2`: they write in the caller's transaction, so an end is kept in one commit with what
+  told it, and a start with the row that says what it waits for. None starts a
   process. A row holds no path: `HostGit.path/2` makes it from the host's folder, the project and
   the agent.
 
@@ -116,7 +117,11 @@ defmodule CodingAgentFramework.HostGit.Starts do
           host: String.t(),
           base: String.t()
         }) :: {:ok, row} | {:refused, {:held, row} | {:bad, atom}}
-  def ask(db, %{project: project, agent: agent, branch: branch, host: host, base: base}) do
+  def ask(db, ask), do: Store.transaction(db, fn -> ask_within(db, ask) end)
+
+  @doc "`ask/2` in a transaction that the caller holds, for a row of its own beside this one."
+  @spec ask_within(db, map) :: {:ok, row} | {:refused, {:held, row} | {:bad, atom}}
+  def ask_within(db, %{project: project, agent: agent, branch: branch, host: host, base: base}) do
     fields = [project: project, agent: agent, branch: branch, host: host, base: base]
 
     case Enum.find(fields, fn {field, value} -> not good?(field, value) end) do
@@ -124,16 +129,14 @@ defmodule CodingAgentFramework.HostGit.Starts do
         {:refused, {:bad, field}}
 
       nil ->
-        Store.transaction(db, fn ->
-          case holder(db, project, branch) do
-            nil ->
-              [[id]] = Store.insert(db, "host_starts", fields, "RETURNING id")
-              {:ok, get(db, id)}
+        case holder(db, project, branch) do
+          nil ->
+            [[id]] = Store.insert(db, "host_starts", fields, "RETURNING id")
+            {:ok, get(db, id)}
 
-            row ->
-              {:refused, {:held, row}}
-          end
-        end)
+          row ->
+            {:refused, {:held, row}}
+        end
     end
   end
 
@@ -178,8 +181,12 @@ defmodule CodingAgentFramework.HostGit.Starts do
   kept, and never lands. Refused `:told` once its end is known: then `release/2` frees it.
   """
   @spec give_up(db, pos_integer) :: {:ok, row} | {:refused, term}
-  def give_up(db, id) do
-    change(db, id, fn
+  def give_up(db, id), do: Store.transaction(db, fn -> give_up_within(db, id) end)
+
+  @doc "`give_up/2` in a transaction that the caller holds."
+  @spec give_up_within(db, pos_integer) :: {:ok, row} | {:refused, term}
+  def give_up_within(db, id) do
+    change_within(db, id, fn
       %{given: true} -> {:ok, []}
       %{ended: nil} -> {:ok, given: 1, holds: 0}
       _row -> {:refused, :told}

@@ -13,6 +13,7 @@ is accepted.
 | 7d | The instance's record of a start: its reason to wait, seat, fence, order, resume and give-up. The answer to "where is this agent" | `HostSeat.tla` |
 | 7e | The process that moves those rows: push, worktree, order, fetch, one resume, release, removal | both |
 | 7g | Between 7e and 7f: the node runs the project's `setup:` in a new worktree (below) | decided there |
+| 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each | `HostSeat.tla`, rule 9 |
 | 7f | `start_delegate` with `host:`, its end, and its report to the parent | – |
 
 Until 7c, the text of an `unknown` end says that the process may still run on that host.
@@ -112,6 +113,68 @@ that agent begins while it runs. `Sessions.Heads` says when it is due and what i
 - The other branches are all told, since only the instance knows which of them a start holds. 7f shows the
   rest.
 
+## 7d, first part. The record of a start, up to its seat
+
+`CodingAgentFramework.HostSeats` (a new app, `caf_host_seats`) keeps one row for each start on another host,
+in the instance's store. It is functions on a table. The process that calls them comes with 7e.
+
+| Function | The spec's step | What it does |
+|---|---|---|
+| `ask/3` | `Ask` | Writes the row, `waiting`, and the row in `HostGit.Starts` that holds the branch, in one transaction |
+| `waits/3` | – | Says what the start waits for, and since when |
+| `order/3` | `Grant` | Gives the seat and answers the order, in the transaction of `Link.write/2` |
+| `stop/3` | `Stop` | Closes a start that waits, or answers its end |
+| `home/2` | – | Says where an agent is, for its mail |
+
+- *Where the cap of a parent is added up:* in `ask/3`. It counts its own rows, and those that the caller's
+  `holding:` reads of this host, in the transaction that writes the row. `Delegates` counts `holding/2` in the
+  transaction that writes its own row: 7f does that, with the start that chooses between the two.
+  `Store.transaction/3` does not nest. `Delegates` counts outside of one today, so it has to open one there.
+- *The order's body* is made at `ask/3` and checked there as the node will check it. So a start that no node
+  could read is refused at once. It has the brief, so only `order/3` reads it. It names an account, and has no
+  login.
+- *The cue* `host_agents:<host>` is the caller's, after `Link.write/2` answered: a cue from inside would come
+  before the row is stored.
+- *Who is next* among the waiting is the caller's too. A start whose push fails must hold up no other.
+
+## 7d, second part. What the node tells, and what a person says
+
+The same module moves the rows on. `apply_fact/4`, `lost/3` and `passed/3` go into the link in place of those of
+`Sessions.Hosts`, and call them first. So the seat moves in the commit that keeps the fact.
+
+| What comes | The start |
+|---|---|
+| Its end is done, or the node never had the agent (`no_session`) | Over, and its seat is free |
+| `gone`, the first time, with no end ordered | Waits for its one resume, and keeps its seat |
+| `gone` else | Over |
+| Refused: the node runs another commit | Waits again, and keeps its seat |
+| Refused for another reason | Over |
+| Any outcome that is `unknown` | As before: the process may run |
+| The node lost its store | `lost`. Only a person's word frees the seat |
+| A person's word (`word/2`) | Over. Refused while the node still answers for the agent |
+| A give-up (`give_up/2`) | `given_up`: the seat stays until the end is told. The name and the branch are free |
+
+- *A branch never stays held unseen.* `prepare/2` says that something may be on the host. A start that is
+  stopped before that frees its branch in the same step. Each other start that is over and still holds its
+  branch is in `owed/1`, which 7e's process works off.
+- *A give-up moves the fence twice.* The row of the host that is left gets the next number, and the new start
+  the one after it. So the mail settles what was on its way there before the new start is asked for.
+- *Why a host can't say* whether a process runs is on the start's own row, `doubt`, by the fact's fence.
+  `host_agents` has one row for a name, so a newer start would overwrite it, or lend its own. `passed/3` goes
+  into the link too.
+- *A name that was given up on a host* can't be asked for there again until its end is told (`still_there`):
+  the node would refuse it while the old process lives.
+- *A resume* needs a first message from the caller, and goes on in the session that the node told. A process
+  that died before it told one gets the first order again.
+
+**For 7e:**
+
+- *A symptom for a person.* `unsure/1` names each start whose host can't say whether its process runs, with
+  why: `store_lost`, `passed`, or `left` with the tries. A symptom needs a process that writes it to the
+  `Watch`, so 7e's process does. It must be there before 7f. The same goes for a `head` that is `held`.
+- *`Starts.told/3`* is called for a `head`, once `Again` is split: only then does the row say which run counts.
+- A test that a crash prints no order's body: 7e has the first process that holds one.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it
@@ -201,3 +264,12 @@ the branch. Why: the mark `made` says that an agent may have worked there, and o
 did. What I did: nothing on the instance's side. A refusal after a process ran does get a head. What the design
 should change: for a refusal without `ran`, 7e takes the start's base as its end. The removal compares that
 commit with the branch, so a wrong guess removes nothing. Accepted for the first start in a worktree alone.
+
+### new-7. A name that ended on a host and starts here again
+
+What happened: the mail asks `HostSeats.home/2` where an agent is, by its name alone. An agent that ended for
+good on a host is still answered with that host, so that its node can say what became of a message. When the
+same name is then started on this host, its mail would still go to the old one. Why: the record knows nothing
+of the agents here. What I did: nothing, since nothing starts an agent on a host yet. What the design should
+change: in 7f, a start here of a name that has a row says so in the transaction that writes its own, and
+`home/2` then answers `:here`.

@@ -1,0 +1,444 @@
+defmodule CodingAgentFramework.HostSeatsTest do
+  # Each test is named for the HostSeat.tla step or invariant that it checks.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{HostSeats, Store}
+  alias CodingAgentFramework.HostGit.Starts
+  alias CodingAgentFramework.Sessions.{Hosts, Orders}
+
+  @base String.duplicate("a", 40)
+  @at %{cap: 1, node: "c1", commit: "c1"}
+
+  setup do
+    path = Path.join(test_dir(), "seats.db")
+    {:ok, db} = HostSeats.open(path)
+    %{db: db, path: path}
+  end
+
+  defp want(agent, more \\ []) do
+    work = %{
+      "account" => "work",
+      "model" => "opus",
+      "permission_mode" => "auto",
+      "viewer" => [200, 50],
+      "first" => %{"uuid" => "m-" <> agent, "text" => "The brief."}
+    }
+
+    ask = %{project: "app", agent: agent, branch: "fix/" <> agent, host: "mac", base: @base}
+    Map.merge(Map.merge(ask, %{parent: "main", work: work}), Map.new(more))
+  end
+
+  defp ask(db, want, opts \\ []) do
+    none = [cap: 9, taken: fn _, _ -> false end, holding: fn _, _ -> [] end]
+    HostSeats.ask(db, want, Keyword.merge(none, opts))
+  end
+
+  defp asked(db, agent, more \\ []) do
+    {:ok, row} = ask(db, want(agent, more))
+    row.id
+  end
+
+  # As `Link.write/2` runs its function.
+  defp write(db, fun) do
+    Store.transaction(db, fn -> {:ok, fun.(db)} end)
+  catch
+    refused -> refused
+  end
+
+  defp order(db, id, at \\ @at), do: write(db, &HostSeats.order(&1, id, at))
+  defp stop(db, id, how \\ :now), do: write(db, &HostSeats.stop(&1, id, how))
+
+  test "Ask: a start waits, without a seat, and holds its branch", %{db: db} do
+    {:ok, row} = ask(db, want("a"))
+    assert %{state: "waiting", reason: "new", seat: false, fence: 1, host: "mac"} = row
+    refute Map.has_key?(row, :body)
+    assert %{id: id, agent: "a"} = Starts.holder(db, "app", "fix/a")
+    assert id == row.id
+    assert {:refused, {:held, %{agent: "a"}}} = ask(db, want("b", branch: "fix/a", host: "box"))
+    assert [%{agent: "a"}] = HostSeats.open_on(db, "mac")
+    assert HostSeats.open_on(db, "box") == []
+  end
+
+  test "a name is one agent's over all hosts, this one too", %{db: db} do
+    id = asked(db, "a")
+    again = want("a", branch: "fix/two", host: "box")
+    assert ask(db, again) == {:refused, {:taken, "mac"}}
+    assert ask(db, want("b"), taken: fn _, "b" -> true end) == {:refused, {:taken, :here}}
+    # What is refused holds no branch.
+    assert Starts.holder(db, "app", "fix/two") == nil
+    assert Starts.holder(db, "app", "fix/b") == nil
+    assert {:ok, []} = stop(db, id)
+    assert {:ok, %{fence: 2}} = ask(db, again)
+  end
+
+  test "a parent's cap counts its agents on every host, this one too", %{db: db} do
+    {:ok, [_]} = order(db, asked(db, "a"))
+    asked(db, "b", host: "box")
+    asked(db, "other", parent: "another")
+    here = fn _, "main" -> [{"c", :active}] end
+    why = [%{name: "a", why: :active}, %{name: "b", why: :waiting}, %{name: "c", why: :active}]
+    assert ask(db, want("d"), cap: 3, holding: here) == {:refused, {:cap, 3, why}}
+    assert {:ok, _} = ask(db, want("d"), cap: 4, holding: here)
+  end
+
+  test "a start that no node could read never waits", %{db: db} do
+    bad = Map.delete(want("a").work, "account")
+    assert ask(db, want("a", work: bad)) == {:refused, {:bad, "account"}}
+    assert HostSeats.open_on(db, "mac") == []
+  end
+
+  test "Grant: the seat and the order are one step, and the order is one a node reads", %{db: db} do
+    id = asked(db, "a")
+    assert {:ok, [order]} = order(db, id)
+    assert %{agent: "a", kind: "start", fence: 1} = order
+    assert {:ok, {:start, start}} = Orders.read(order)
+    assert %{commit: "c1", start_id: ^id, account: "work", permission_mode: "auto"} = start
+    assert %{state: "ordered", seat: true, reason: nil, since: nil} = HostSeats.get(db, id)
+    assert %{fence: 1} = Hosts.agent(db, "mac", "a")
+    assert order(db, id) == {:refused, {:state, "ordered"}}
+
+    # Its transaction did not go through: neither did the seat.
+    two = asked(db, "b", host: "box")
+
+    fun = fn db ->
+      HostSeats.order(db, two, @at)
+      throw({:refused, :cut})
+    end
+
+    assert write(db, fun) == {:refused, :cut}
+    assert %{state: "waiting", seat: false} = HostSeats.get(db, two)
+  end
+
+  test "CapHolds: two that ask at once never both take the last seat", %{db: db, path: path} do
+    ids = for name <- ~w(a b c), do: asked(db, name)
+
+    answers =
+      ids
+      |> Enum.map(fn id ->
+        Task.async(fn ->
+          {:ok, own} = HostSeats.open(path)
+          order(own, id, %{@at | cap: 2})
+        end)
+      end)
+      |> Task.await_many(scaled(10_000))
+
+    assert [{:refused, {:waits, {:cap, 2, seated}}}] = Enum.reject(answers, &match?({:ok, _}, &1))
+    assert length(seated) == 2
+    # Each host has its own cap.
+    assert {:ok, [_]} = order(db, asked(db, "d", host: "box"))
+  end
+
+  test "a node that runs another commit, or is not heard, gets no order", %{db: db} do
+    id = asked(db, "a")
+    assert {:refused, {:waits, why}} = order(db, id, %{@at | node: "c0"})
+    assert {:ok, %{reason: ~s(["commit","c0"]), since: since}} = HostSeats.waits(db, id, why)
+    # The same reason again keeps the time.
+    assert {:ok, %{since: ^since}} = HostSeats.waits(db, id, why)
+    assert {:refused, {:waits, {:commit, nil}}} = order(db, id, %{@at | node: nil})
+    assert {:ok, [_]} = order(db, id)
+    assert HostSeats.waits(db, id, :quiet) == {:refused, {:state, "ordered"}}
+  end
+
+  test "Stop: a start that waits is over; one that was ordered keeps its seat", %{db: db} do
+    id = asked(db, "a")
+    assert stop(db, id) == {:ok, []}
+    assert %{state: "over", seat: false} = HostSeats.get(db, id)
+    assert order(db, id) == {:refused, {:state, "over"}}
+
+    two = asked(db, "b")
+    {:ok, [_]} = order(db, two)
+    assert {:ok, [%{kind: "end", fence: 1} = soft]} = stop(db, two, :after_messages)
+    assert {:ok, {:end, :after_messages}} = Orders.read(soft)
+    assert stop(db, two, :after_messages) == {:ok, []}
+    assert {:ok, [hard]} = stop(db, two, :now)
+    assert {:ok, {:end, :now}} = Orders.read(hard)
+    assert stop(db, two, :now) == {:ok, []}
+    assert stop(db, two, :after_messages) == {:ok, []}
+    assert %{state: "ordered", seat: true, ending: "now"} = HostSeats.get(db, two)
+    assert stop(db, 99) == {:refused, {:no_start, 99}}
+  end
+
+  test "home: the newest start says where an agent is, with its fence", %{db: db} do
+    assert HostSeats.home(db, "a") == :here
+    id = asked(db, "a")
+    assert HostSeats.home(db, "a") == {:unknown, :starting}
+    {:ok, [_]} = order(db, id)
+    assert HostSeats.home(db, "a") == {:host, "mac", 1}
+
+    # A fence that moved in the host's row alone is not given twice.
+    :ok = Hosts.fence(db, "mac", "b", 5)
+    assert {:ok, %{fence: 6}} = ask(db, want("b", host: "box"))
+    {:ok, []} = stop(db, HostSeats.get(db, id + 1).id)
+    assert HostSeats.home(db, "b") == {:host, "box", 6}
+  end
+
+  # A fact of the mac's node, for the agent's newest order of `kind` when it settles one.
+  defp fact(db, kind, order, body, more \\ []) do
+    fact = %{n: 1, agent: "a", kind: kind, fence: 1, body: body, order: order}
+    fact = Map.merge(fact, Map.new(more))
+    Store.transaction(db, fn -> HostSeats.apply_fact(db, "ws", "mac", fact) end)
+  end
+
+  defp outcome(db, order, kind, reason \\ nil, more \\ []),
+    do: {:ok, [], _} = fact(db, kind, Map.put(order, :n, 1), %{"reason" => reason}, more)
+
+  defp gone(db), do: {:ok, [], _} = fact(db, "gone", nil, %{"exited" => []})
+
+  defp runs(db, more) do
+    body = Map.merge(%{"status" => "running", "run" => "5f:1:1"}, Map.new(more))
+    {:ok, [], _} = fact(db, "agent", nil, body)
+  end
+
+  defp ordered(db) do
+    id = asked(db, "a")
+    {:ok, [start]} = order(db, id)
+    {id, start}
+  end
+
+  defp read(db, id), do: Map.take(HostSeats.get(db, id), [:state, :seat, :reason])
+  defp holds?(db, id), do: Starts.get(db, id).holds
+
+  test "a start stopped before anything went to its host frees its branch", %{db: db} do
+    id = asked(db, "a")
+    assert {:ok, []} = stop(db, id)
+    assert HostSeats.owed(db) == []
+    assert {:ok, _} = ask(db, want("a"))
+  end
+
+  test "a start stopped after something may be on its host still owes its branch", %{db: db} do
+    id = asked(db, "a")
+    assert {:ok, %{prepared: true}} = HostSeats.prepare(db, id)
+    assert {:ok, []} = stop(db, id)
+    assert [%{id: ^id, state: "over"}] = HostSeats.owed(db)
+    assert {:refused, {:held, _}} = ask(db, want("a"))
+    assert HostSeats.prepare(db, id) == {:refused, {:state, "over"}}
+
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, @base) end)
+    {:ok, _} = Starts.fetched(db, id, @base)
+    {:ok, _} = Starts.release(db, id)
+    assert HostSeats.owed(db) == []
+    assert {:ok, _} = ask(db, want("a"))
+  end
+
+  test "a stop of a resume that waits frees the seat, and the run's end stays", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "done")
+    gone(db)
+    assert read(db, id) == %{state: "waiting", seat: true, reason: "gone"}
+    commit = String.duplicate("b", 40)
+    {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+
+    assert {:ok, []} = stop(db, id)
+    assert read(db, id) == %{state: "over", seat: false, reason: "stopped"}
+    assert %{ended: ^commit, holds: true, given: false} = Starts.get(db, id)
+    assert [%{id: ^id}] = HostSeats.owed(db)
+    assert {:ok, [_]} = order(db, asked(db, "b"))
+  end
+
+  test "Apply: an end that is done frees the seat, and one that is unknown does not", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "unknown")
+    assert %{state: "ordered", seat: true} = read(db, id)
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "unknown", "deadline")
+    assert %{state: "ordered", seat: true} = read(db, id)
+    # The healer ended it.
+    gone(db)
+    assert read(db, id) == %{state: "over", seat: false, reason: "gone"}
+
+    {:ok, two} = ask(db, want("a", branch: "fix/two"))
+    {:ok, [_]} = order(db, two.id)
+    {:ok, [ends]} = stop(db, two.id)
+    outcome(db, ends, "done", nil, fence: 2)
+    assert read(db, two.id) == %{state: "over", seat: false, reason: "ended"}
+  end
+
+  test "NoDoomedStart: the end behind a start that was given up is that start's end", %{db: db} do
+    {id, start} = ordered(db)
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, start, "refused", "given_up")
+    assert %{state: "ordered", seat: true} = read(db, id)
+    outcome(db, ends, "refused", "no_session")
+    assert %{state: "over", seat: false} = read(db, id)
+  end
+
+  test "a run that is gone gets one resume, in its seat and its session", %{db: db} do
+    {id, _start} = ordered(db)
+    runs(db, %{"session" => "s1"})
+    gone(db)
+    # Nobody takes the seat meanwhile.
+    assert {:refused, {:waits, {:cap, 1, ["a"]}}} = order(db, asked(db, "b"))
+    assert HostSeats.home(db, "a") == {:unknown, :starting}
+
+    assert order(db, id) == {:refused, :no_first}
+    first = %{"uuid" => "m2", "text" => "Go on."}
+    assert {:ok, [order]} = order(db, id, Map.put(@at, :first, first))
+    assert {:ok, {:start, %{resume: "s1", start_id: ^id} = start}} = Orders.read(order)
+    assert start.first.uuid == "m2"
+    assert order.fence == 1
+
+    gone(db)
+    assert read(db, id) == %{state: "over", seat: false, reason: "gone"}
+  end
+
+  test "a process that died before it told a session is started, not resumed", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "unknown")
+    gone(db)
+    assert {:ok, [^start]} = order(db, id)
+  end
+
+  test "a start that the node refused is over, or waits again for its commit", %{db: db} do
+    {id, start} = ordered(db)
+    outcome(db, start, "refused", ~s(["commit","c0"]))
+    assert read(db, id) == %{state: "waiting", seat: true, reason: ~s(["commit","c0"])}
+    assert {:ok, [start]} = order(db, id)
+    outcome(db, start, "refused", "logged_out")
+    assert read(db, id) == %{state: "over", seat: false, reason: "logged_out"}
+    # A worktree was made for it.
+    assert [%{id: ^id}] = HostSeats.owed(db)
+  end
+
+  test "SeatCovers: a lost store frees no seat, but a person's word does", %{db: db} do
+    {id, start} = ordered(db)
+    assert HostSeats.word(db, id) == {:refused, :not_unsure}
+    open = [Map.put(start, :n, 1)]
+    {:ok, ends, _} = Store.transaction(db, fn -> HostSeats.lost(db, "mac", open) end)
+    assert [%{kind: "end", agent: "a"}] = ends
+    assert [{%{id: ^id, lost: true}, "store_lost"}] = HostSeats.unsure(db)
+
+    # The new store knows nothing of it, whatever it says.
+    outcome(db, %{start | kind: "end"}, "refused", "no_session")
+    gone(db)
+    assert %{state: "ordered", seat: true} = read(db, id)
+    assert stop(db, id) == {:ok, []}
+    assert {:ok, %{state: "over", seat: false, reason: "word"}} = HostSeats.word(db, id)
+    assert HostSeats.unsure(db) == []
+    assert HostSeats.word(db, id) == {:refused, {:state, "over"}}
+  end
+
+  test "an end that its node gave up on waits for a person", %{db: db} do
+    {id, _start} = ordered(db)
+    {:ok, [ends]} = stop(db, id)
+    outcome(db, ends, "unknown", "deadline")
+    assert HostSeats.unsure(db) == []
+    left = left(db, id)
+    assert [{%{id: ^id, seat: true}, ^left}] = HostSeats.unsure(db)
+    assert {:ok, %{state: "over"}} = HostSeats.word(db, id)
+  end
+
+  # As the node's `left` fact writes it.
+  defp left(db, id) do
+    left = ~s(["left",3,"alive"])
+    Store.update(db, "host_seats", id, doubt: left)
+    left
+  end
+
+  defp passed(db, fact) do
+    fact = Map.merge(%{n: 1, agent: "a", fence: 1, body: %{}, order: nil}, fact)
+    {:ok, [], _, _} = Store.transaction(db, fn -> HostSeats.passed(db, "mac", fact) end)
+  end
+
+  defp given_up(db) do
+    {id, start} = ordered(db)
+    {:ok, [ends]} = write(db, &HostSeats.give_up(&1, id))
+    {id, start, ends}
+  end
+
+  # `ask/3` refuses a second start of a name on a host it is still on. The rows keep apart anyway.
+  defp second(db) do
+    assert ask(db, want("a")) == {:refused, {:still_there, "mac"}}
+    {:ok, row} = ask(db, want("a", host: "box"))
+    Store.update(db, "host_seats", row.id, host: "mac")
+    {:ok, [start]} = order(db, row.id, %{@at | cap: 2})
+    {row.id, start}
+  end
+
+  test "a doubt of a start that was given up outlives the end of a newer one", %{db: db} do
+    {old, _start, ends} = given_up(db)
+    outcome(db, ends, "unknown", "deadline")
+    left = left(db, old)
+    {new, start} = second(db)
+    outcome(db, start, "done", nil, fence: 3)
+    {:ok, [ends]} = stop(db, new)
+    outcome(db, ends, "done", nil, fence: 3)
+    assert %{state: "over", seat: false} = read(db, new)
+    assert [{%{id: ^old, seat: true, state: "given_up"}, ^left}] = HostSeats.unsure(db)
+    assert {:ok, %{seat: false}} = HostSeats.word(db, old)
+  end
+
+  test "a doubt of one start frees no seat of another of its name", %{db: db} do
+    {old, _start, _ends} = given_up(db)
+    {new, start} = second(db)
+    outcome(db, start, "done", nil, fence: 3)
+    {:ok, [ends]} = stop(db, new)
+    outcome(db, ends, "unknown", "deadline", fence: 3)
+    passed(db, %{kind: "turn", fence: 3})
+    assert HostSeats.word(db, old) == {:refused, :not_unsure}
+    assert [{%{id: ^new}, ~s(["passed","turn"])}] = HostSeats.unsure(db)
+    assert {:ok, _} = HostSeats.word(db, new)
+    assert %{seat: true} = read(db, old)
+  end
+
+  test "a fact passed over leaves a doubt, also of a start that was given up", %{db: db} do
+    {id, _start, ends} = given_up(db)
+    passed(db, %{kind: "done", order: Map.put(ends, :n, 2)})
+    assert [{%{id: ^id}, ~s(["passed","end"])}] = HostSeats.unsure(db)
+    # The node told its one word on that end.
+    runs(db, %{})
+    assert [_] = HostSeats.unsure(db)
+    assert {:ok, %{seat: false}} = HostSeats.word(db, id)
+    assert {:ok, _} = ask(db, want("a"))
+  end
+
+  test "a later word of the node on the agent ends a doubt, but not that of its gone", %{db: db} do
+    {id, start} = ordered(db)
+    passed(db, %{kind: "done", order: Map.put(start, :n, 1)})
+    assert [{_, ~s(["passed","start"])}] = HostSeats.unsure(db)
+    runs(db, %{})
+    assert HostSeats.unsure(db) == []
+    assert HostSeats.word(db, id) == {:refused, :not_unsure}
+    passed(db, %{kind: "gone"})
+    runs(db, %{"status" => "stopped"})
+    assert [{_, ~s(["passed","gone"])}] = HostSeats.unsure(db)
+    passed(db, %{kind: "late", body: %{"message" => "m"}})
+    assert [{_, ~s(["passed","gone"])}] = HostSeats.unsure(db)
+  end
+
+  test "a give-up lets the agent go on elsewhere, and keeps the seat", %{db: db} do
+    {id, start} = ordered(db)
+
+    assert {:ok, [%{kind: "end", fence: 1, body: %{"how" => "now"}} = ends]} =
+             write(db, &HostSeats.give_up(&1, id))
+
+    assert %{state: "given_up", seat: true} = read(db, id)
+    # The mail settles what was on its way there by this fence.
+    assert %{fence: 2} = Hosts.agent(db, "mac", "a")
+    assert HostSeats.home(db, "a") == {:unknown, :given_up}
+    refute holds?(db, id)
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+
+    # The same name and branch, on another host.
+    assert {:ok, %{fence: 3} = new} = ask(db, want("a", host: "box"))
+    {:ok, [_]} = order(db, new.id)
+    assert HostSeats.home(db, "a") == {:host, "box", 3}
+    assert {:refused, {:waits, {:cap, 1, ["a"]}}} = order(db, asked(db, "b"))
+
+    outcome(db, start, "refused", "given_up")
+    outcome(db, ends, "refused", "no_session")
+    assert %{state: "over", seat: false} = read(db, id)
+    assert %{state: "ordered", seat: true} = read(db, new.id)
+    assert HostSeats.home(db, "a") == {:host, "box", 3}
+  end
+
+  test "a give-up of a start that waits is over at once", %{db: db} do
+    id = asked(db, "a")
+    {:ok, _} = HostSeats.prepare(db, id)
+    assert write(db, &HostSeats.give_up(&1, id)) == {:ok, []}
+    assert read(db, id) == %{state: "over", seat: false, reason: "given_up"}
+    refute holds?(db, id)
+    assert Hosts.agent(db, "mac", "a") == nil
+  end
+end

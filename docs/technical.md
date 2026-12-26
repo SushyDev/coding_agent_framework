@@ -869,7 +869,8 @@ app's `mix.exs` and leaves out the apps only tests use. Each app belongs to one 
 - the `Scheduler` holds `caf_scheduler` and `caf_usage`;
 - `Hosts` holds `caf_hosts` (what the framework knows of each host, and each pool host's
   beats, F-280, F-366), `caf_link` (the orders and facts between the instance and a host's
-  node, and the ssh that carries them, F-891), `caf_copies`, `caf_host_git` (git between hosts,
+  node, and the ssh that carries them, F-891), `caf_copies`, `caf_host_seats` (which starts on
+  other hosts wait, and which hold a seat, F-891), `caf_host_git` (git between hosts,
   F-891, which nothing calls yet), `caf_deploy` (a node's release built on its host, F-891),
   `caf_jobs`, `caf_services`, `caf_runs` and `caf_test_dbs` (an agent's own test databases, which `test_db_reset` resets, F-699);
 - the `Watch` holds `caf_tracker`, `caf_recoveries` and `caf_watch` (the symptom record and
@@ -933,6 +934,7 @@ flowchart BT
     host_registry[caf_hosts]
     copies[caf_copies]
     host_git[caf_host_git]
+    host_seats[caf_host_seats]
     deploy[caf_deploy]
     jobs[caf_jobs]
     services[caf_services]
@@ -951,6 +953,7 @@ flowchart BT
   home_move[caf_home_move] --> holder & store
   deploy --> shell & copies & jobs & scheduler
   host_git --> shell & store
+  host_seats --> host_git & sessions & store
   host_registry --> shell & store
   inlet --> screen & tmux
   intake --> store & widgets
