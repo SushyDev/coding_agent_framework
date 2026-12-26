@@ -14,9 +14,12 @@
 (* 4. A fact under an older fence changes no state. Its turn is kept, and  *)
 (*    is not the agent's. A new fence begins with no state.                *)
 (* 5. `gone` belongs to one run. The state of another run ends it.         *)
-(* 6. When the node lost its store, each agent whose run was not told gone *)
-(*    is lost, and each order with no outcome is unknown. An end goes out  *)
-(*    for what may be left there. Only an `agent` fact ends "lost".        *)
+(*    So each `agent` and `gone` fact names the order that began its run.  *)
+(* 6. When the node lost its store, an agent is lost if a run of it may    *)
+(*    live: the one its row shows, or a later one that has its start's     *)
+(*    outcome and no row yet. Each order with no outcome is unknown. An    *)
+(*    end goes out for what may be left there. Only an `agent` fact ends   *)
+(*    "lost".                                                              *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Sessions.Hosts, in the callbacks `apply:`   *)
 (* and `lost:` of CodingAgentFramework.Link.                               *)
@@ -53,6 +56,7 @@ Breaks == {
     "StaleIsMine",    \* a turn under an older fence counts as the agent's
     "GoneStays",      \* `gone` of an earlier run stays on the row of the next
     "LostSilent",     \* a lost store changes no row
+    "LostByRow",      \* whether an agent is lost is read from its row alone
     "LostStays"       \* an agent that runs again still reads as lost
 }
 
@@ -226,7 +230,15 @@ Ends ==
     /\ UNCHANGED <<inst, facts, turns, tstate, tturns, tgone, ghosts>>
 
 \* The node comes back with a new store. What was on its way is lost with the old one.
-NotOver == (Open \cap Starts) # {} \/ (row.st \notin {"none", "refused"} /\ ~row.gone)
+ByRow == row.st \notin {"none", "refused"} /\ ~row.gone
+
+\* A start of the agent's that may have begun a run which was not told gone.
+ByStart ==
+    \E o \in Starts :
+        /\ ords[o].f = fence /\ out[o] # "refused"
+        /\ o > row.run \/ (o = row.run /\ ~row.gone)
+
+NotOver == ByRow \/ (IF Break = "LostByRow" THEN FALSE ELSE ByStart)
 
 Wipe ==
     /\ wipes < MaxWipes /\ wipes' = wipes + 1 /\ ords # <<>>
@@ -268,6 +280,10 @@ GoneIsOfRun == row.gone => row.run \in goneOf
 
 \* Only a turn under the agent's fence becomes the agent's.
 OnlyMine == [][\A x \in mine' \ mine : ords[x[1]].f = fence]_vars
+
+\* No run of the agent's is left behind in a lost store without a word.
+LeftIsShown ==
+    [][wipes' # wipes /\ nrow.st \in Living /\ ords[nrow.run].f = fence => lost']_vars
 
 \* Each order gets its outcome.
 EverySettles == \A o \in Ords : (o \in Open) ~> (out[o] # "none")
