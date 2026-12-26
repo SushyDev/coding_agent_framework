@@ -414,6 +414,39 @@ defmodule CodingAgentFramework.MoverRefreshTest do
     assert old == old_program(ctx.before)
   end
 
+  # F-915: a refresh to a refused model begins nothing. One away from it has no old model to go
+  # back to, so the way back runs the old release with the new model, and the act says so.
+  test "a refused model is no refresh's target, and no way back's", ctx do
+    old = ctx.before.model
+    GenServer.stop(mover())
+    opts = Keyword.put(ctx.mover_opts, :refused_models, [old, "fable"])
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+
+    assert refresh(%{@new | model: "claude-fable-5-2"}) ==
+             {:refused, {:model_refused, "claude-fable-5-2"}}
+
+    assert %{move: nil, status: "running", pid: pid} = row(ctx)
+    assert pid == ctx.old
+
+    # The way back's launch, as the app makes it: with the model it was asked for.
+    named = %{release: ctx.before.release, model: @new.model}
+    launch = Keyword.put(MoverSetup.interactive(ctx.dir), :model, @new.model)
+    plan(ctx, :launch, [:ignored, {:answer, {:ok, launch ++ [program: named]}}])
+    assert {:ok, %{act: act}} = refresh()
+    assert {:ok, %{outcome: "failed", reason: reason, answer: answer}} = ended(ctx, act)
+
+    assert JSON.decode!(reason) ==
+             ["back", "{:launch, :program_ignored}", ["model_refused", old]]
+
+    assert JSON.decode!(answer) ==
+             %{"release" => ctx.before.release, "model" => @new.model, "model_refused" => old}
+
+    assert {:ok, row} = row_when(ctx, &(&1.move == nil and &1.status == "running"))
+    assert row.model == @new.model and row.session_id == ctx.sid
+    assert [@new, back] = asked(ctx)
+    assert back == %{old_program(ctx.before) | model: @new.model}
+  end
+
   # RefreshBack's failure: no third try, the row left resumable (MoveLeavesResumable).
   test "a way back that fails too leaves the row stopped with its session, naming both", ctx do
     plan(ctx, :launch, [{:answer, {:refused, :no_release}}, {:answer, {:refused, :gone}}])

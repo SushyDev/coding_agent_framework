@@ -844,6 +844,48 @@ defmodule CodingAgentFramework.MainsTest do
     end
   end
 
+  # F-915: judged on the model the launch will run: the caller's, else the row's, else the
+  # instance's. A stored one that is refused leaves the row, and a resume that names another runs.
+  test "a refused model starts no main session, and a stored one is resumed only on another",
+       ctx do
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    assert {:ok, _} = Mains.start_main(mains, "app", "app-epic", "Plan.", model: "m-Old-1")
+    assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-epic") end)
+    assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic", press: @press)
+    free = fn -> if leases(ctx, &is_nil(&1.released_at)) == :none, do: {:ok, :free} end
+    assert {:ok, :free} = await(free)
+    GenServer.stop(mains)
+
+    refusing = &%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :refused_models, &1)}
+    mains = mains(refusing.(["old"]))
+    assert {:ok, _} = level(ctx, mains)
+
+    refused = {:refused, {:model_refused, "m-old-2"}}
+    assert Mains.start_main(mains, "app", "app-two", "Go.", model: "m-old-2") == refused
+    # Its start wrote no row: the one there is the other session's.
+    assert [%{name: "app-epic"}] = Starts.rows(ctx.starts, "test")
+    assert Agents.get(ctx.agents, "app-two") == nil
+
+    assert Mains.resume_main(mains, "app-epic", model: "m-old-2") == refused
+    assert Mains.resume_main(mains, "app-epic") == {:refused, {:model_refused, "m-Old-1"}}
+
+    assert %{status: "stopped", model: "m-Old-1", session_id: ^sid} =
+             Agents.get(ctx.agents, "app-epic")
+
+    assert {:ok, _} = Mains.resume_main(mains, "app-epic", model: "sonnet")
+    assert {:ok, %{model: "sonnet"}} = await(fn -> running(ctx, "app-epic") end)
+    assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+    GenServer.stop(mains)
+
+    # With no model named, the instance's own is judged.
+    mains = mains(refusing.(["opus"]))
+    assert {:ok, _} = level(ctx, mains)
+    refused = {:refused, {:model_refused, "opus"}}
+    assert Mains.start_main(mains, "app", "app-two", "Go.") == refused
+  end
+
   defp flag(argv, name), do: argv |> Enum.drop_while(&(&1 != name)) |> Enum.at(1)
 
   # F-146's new-5: the operator answers a main session's held PermissionRequest through

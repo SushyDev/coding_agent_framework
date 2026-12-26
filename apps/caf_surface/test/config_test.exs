@@ -231,6 +231,33 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(permission_modes: bad) == {:refused, {:bad, :permission_modes}})
   end
 
+  # F-915: words, none by default; a model the config itself names is judged with them.
+  test "refused_models are words, and the config's own models are none of them" do
+    assert {:ok, %Config{refused_models: []}} = new([])
+    assert {:ok, %Config{refused_models: ["fable"]}} = new(refused_models: ["fable"])
+
+    for bad <- ["fable", nil],
+        do: assert(new(refused_models: bad) == {:refused, {:bad, :refused_models, :not_a_list}})
+
+    # A word that could never match a part of a name, so it would refuse nothing.
+    for word <- ["opus-5", "fable[1m]", "fable ", "", :fable] do
+      assert new(refused_models: ["fable", word]) ==
+               {:refused, {:bad, :refused_models, {:not_letters_and_digits, word}}}
+    end
+
+    assert new(refused_models: ["fable"], main_model: "Fable") ==
+             {:refused, {:bad, :main_model, {:model_refused, "Fable"}}}
+
+    # The default model is one the config names too.
+    assert new(refused_models: ["opus"]) ==
+             {:refused, {:bad, :main_model, {:model_refused, "opus"}}}
+
+    handover = %{release: "2.1.322", agents: %{"app-main" => %{model: "claude-fable-5-2"}}}
+
+    assert new(refused_models: ["fable"], handover: handover) ==
+             {:refused, {:bad, :handover, {:model_refused, "claude-fable-5-2"}}}
+  end
+
   test "secret_file: an absolute path, by default in the home" do
     assert {:ok, %Config{secret_file: "/run/caf/secret"}} = new(secret_file: "/run/caf/secret")
     assert {:ok, %Config{secret_file: "/srv/caf/intake.secret"}} = new([])

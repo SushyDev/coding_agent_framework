@@ -134,6 +134,50 @@ defmodule CodingAgentFramework.ClaudeCLI do
   def model?(_model), do: false
 
   @doc """
+  Whether an instance may give `model` to Claude Code (F-915): `refused` is its `refused_models`, a
+  list of words. A model is refused when one of the parts of its name is one of them, upper and
+  lower case alike. A part ends at each character that is no letter and no digit, so a variant such
+  as `[1m]` hides nothing. No model (nil) is not refused: its caller names none.
+
+      iex> alias CodingAgentFramework.ClaudeCLI
+      iex> for m <- ["fable", "claude-fable-5-2", "Fable[1m]"], do: ClaudeCLI.allowed(m, ["fable"])
+      [refused: {:model_refused, "fable"}, refused: {:model_refused, "claude-fable-5-2"},
+       refused: {:model_refused, "Fable[1m]"}]
+      iex> for m <- ["claude-opus-5-6", "fables", nil], do: ClaudeCLI.allowed(m, ["fable"])
+      [:ok, :ok, :ok]
+  """
+  @spec allowed(String.t() | nil, [String.t()]) ::
+          :ok | {:refused, {:model_refused, String.t()}}
+  def allowed(model, refused) when is_binary(model) and refused != [] do
+    parts = model |> String.downcase() |> String.split(~r/[^\p{L}\p{N}]+/u)
+
+    if Enum.any?(refused, &(String.downcase(&1) in parts)),
+      do: {:refused, {:model_refused, model}},
+      else: :ok
+  end
+
+  def allowed(_model, _refused), do: :ok
+
+  @doc """
+  Why `words` is no list `allowed/2` can use, or nil. A part of a model's name holds only letters
+  and digits, so a word with any other character, such as `opus-5`, would never refuse a model,
+  and its app would believe that it does.
+
+      iex> alias CodingAgentFramework.ClaudeCLI
+      iex> for w <- [[], ["fable"], ["fable", "opus-5"], "fable"], do: ClaudeCLI.bad_model_words(w)
+      [nil, nil, {:not_letters_and_digits, "opus-5"}, :not_a_list]
+  """
+  @spec bad_model_words(term) :: nil | :not_a_list | {:not_letters_and_digits, term}
+  def bad_model_words(words) when is_list(words) do
+    Enum.find_value(words, fn word ->
+      if not (is_binary(word) and word =~ ~r/\A[\p{L}\p{N}]+\z/u),
+        do: {:not_letters_and_digits, word}
+    end)
+  end
+
+  def bad_model_words(_words), do: :not_a_list
+
+  @doc """
   The modes `--permission-mode` takes, as `claude --help` lists them on the pinned release
   (F-227). `manual` asks before a tool runs (its init reads `"default"`); `auto` lets Claude
   Code's classifier decide.

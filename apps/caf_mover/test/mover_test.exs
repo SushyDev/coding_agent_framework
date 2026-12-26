@@ -260,6 +260,19 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, [%{id: ^act}]} = Acts.rows(ctx.acts, target: "main", act: "move")
   end
 
+  # F-915: its resume would be refused after the stop, so nothing is begun.
+  test "a move of a session on a refused model is refused, and the session runs on", ctx do
+    %{pid: pid} = main(ctx)
+    GenServer.stop(mover())
+    opts = Keyword.put(ctx.mover_opts, :refused_models, ["opus"])
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+
+    assert Mover.move(mover(), "web-main", "main", to: "spare") ==
+             {:refused, {:model_refused, "opus"}}
+
+    assert %{move: nil, status: "running", pid: ^pid} = Agents.get(ctx.agents, "main")
+  end
+
   # StopWhileSending, MarkWhileEnding, OnceAcrossMove, RowsArrive (NoResumeLaunch): a row
   # sending holds the end; no row is marked while the move is under way; each goes once, to the
   # new process, first the one made due again, as the resume's prompt, since the resumed

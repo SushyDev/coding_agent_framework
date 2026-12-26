@@ -187,6 +187,17 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert {:ok, _} = digest(ctx, third.digest)
   end
 
+  # F-915: no check of the session comes first, so an agent it does not know gets it too.
+  test "a switch to a refused model is refused by name, with nothing typed", ctx do
+    opts = Keyword.merge(ctx.mopts, sessions: ctx.sessions, refused_models: ["fable"])
+    m = start_supervised!({Mailbox, opts})
+    main(ctx, ctx.sessions, [])
+    refused = {:refused, {:model_refused, "claude-fable-5-2[1m]"}}
+    assert Mailbox.set_model(m, "main", "claude-fable-5-2[1m]") == refused
+    assert ScreenStandIn.submitted(ctx.dir) == []
+    assert %{model: "opus"} = row(ctx)
+  end
+
   test "the checks refuse before anything is typed", ctx do
     m = mailbox(ctx, ctx.sessions)
     assert {:refused, :bad_effort} = Mailbox.set_effort(m, "main", "extreme")

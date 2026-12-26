@@ -840,6 +840,7 @@ defmodule CodingAgentFramework.Delegates do
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
           margin: Keyword.get(opts, :limit_margin, @margin),
           default_effort: Keyword.get(opts, :default_effort, @default_effort),
+          refused_models: Keyword.get(opts, :refused_models, []),
           registry: Keyword.get(opts, :registry),
           logged_out: Keyword.get(opts, :logged_out),
           # An interactive delegate's fixes: Escape through the Inlet, and its held
@@ -1275,6 +1276,7 @@ defmodule CodingAgentFramework.Delegates do
     with true <-
            Enum.all?([parent, model, brief], &(is_binary(&1) and &1 != "")) or
              {:refused, {:bad, :start}},
+         :ok <- ClaudeCLI.allowed(model, s.refused_models),
          :ok <- interactive_ok(s, how),
          # F-437: only an interactive delegate, whose session lives on for a person, is kept.
          true <-

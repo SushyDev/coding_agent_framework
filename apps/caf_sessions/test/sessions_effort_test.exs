@@ -49,6 +49,34 @@ defmodule CodingAgentFramework.SessionsEffortTest do
     assert %{status: "running", effort: "high"} = Table.get(ctx.table, "test", "m-high")
   end
 
+  # F-915: the one place each start and resume passes, whoever makes it, so a resume that names no
+  # model is judged by its row's.
+  test "a refused model starts nothing, and a stored one refuses the resume, its row kept", ctx do
+    {_dir, launch} = own_dir(ctx, "m-kept", :at_start)
+    assert {:ok, %{session_id: sid}} = Sessions.start(ctx.sessions, "m-kept", ctx.account, launch)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "m-kept", press: @press)
+    GenServer.stop(ctx.sessions)
+
+    opts = Keyword.put(ctx.opts, :refused_models, ["opus"])
+    sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :refusing))
+    kept = Table.get(ctx.table, "test", "m-kept")
+    refused = {:refused, {:model_refused, "opus"}}
+
+    assert Sessions.start(sessions, "m-new", ctx.account, launch) == refused
+    assert Table.get(ctx.table, "test", "m-new") == nil
+    assert Holder.state(ctx.holder, "m-new") == {:ok, :absent}
+
+    unnamed = Keyword.delete(launch, :model)
+    assert Sessions.resume(sessions, "m-kept", ctx.account, sid, unnamed) == refused
+    assert Table.get(ctx.table, "test", "m-kept") == kept
+    assert %{status: "stopped", model: "opus", session_id: ^sid} = kept
+
+    other = Keyword.put(launch, :model, "sonnet")
+    assert {:ok, _} = Sessions.resume(sessions, "m-kept", ctx.account, sid, other)
+    assert %{status: "running", model: "sonnet"} = Table.get(ctx.table, "test", "m-kept")
+    assert {:ok, :stopped} = Sessions.stop(sessions, "m-kept", press: @press)
+  end
+
   test "a delegate's effort is on its row; a resume keeps it or writes the one it names", ctx do
     launch = headless(ctx, :on_message)
     assert {:ok, %{session_id: id}} = start(ctx, launch ++ [effort: "high"])

@@ -144,6 +144,19 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
   end
 
+  # F-915: each part that gives Claude Code a model has the config's list.
+  test "refused_models reaches every part that launches or switches a model", ctx do
+    parts = start(%{ctx.config | refused_models: ["fable"]})
+
+    for part <- ~w(sessions mailbox delegates mains mover)a,
+        do: assert({part, :sys.get_state(parts[part]).refused_models} == {part, ["fable"]})
+
+    refused = {:refused, {:model_refused, "claude-fable-5-2"}}
+    args = %{"project" => "app", "name" => "app-two", "brief" => "Go."}
+    args = Map.put(args, "model", "claude-fable-5-2")
+    assert MCP.call(parts.mcp, "app-main", "start_main", args) == refused
+  end
+
   test "a declared main session starts its first delegate through MCP; a restart settles",
        ctx do
     parts = start(ctx.config)

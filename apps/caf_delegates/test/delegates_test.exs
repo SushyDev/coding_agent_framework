@@ -2624,6 +2624,20 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert session_row(ctx, name).options == kept
   end
 
+  # F-915: before any row, brief or process.
+  test "a delegate on a refused model is refused by name, with nothing written", ctx do
+    delegates = restart(ctx, refused_models: ["fable"])
+    model = "claude-fable-5-2"
+
+    assert Delegates.start_delegate(delegates, "main", "app", "unit/one", model, "Go.") ==
+             {:refused, {:model_refused, model}}
+
+    assert Table.rows(ctx.dtable, "test") == []
+    assert Enum.filter(rows(ctx), &(&1.kind == "brief")) == []
+    assert session_row(ctx, "app-unit-one") == nil
+    assert File.ls(Path.join(ctx.dir, "pids")) in [{:error, :enoent}, {:ok, []}]
+  end
+
   # F-200: `--effort` after `--model` on the launch line, the level on the row, and the row's on
   # the resume; a level `claude --help` does not list is refused before any row.
   test "a delegate's effort is checked, a flag on its launch, kept on its row, given on its resume",

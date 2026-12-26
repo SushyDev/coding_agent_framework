@@ -150,6 +150,12 @@ defmodule CodingAgentFramework.Mover do
      when the way back is refused for anything else is the row left `stopped` with its
      session id, and the act says `{:down, first, second}`.
 
+  `refused_models:` (F-915) are the models the instance refuses, `ClaudeCLI.allowed/2`'s words. A
+  move of a session that runs one, and a refresh to one, are refused `{:model_refused, name}`
+  before anything is begun. A refresh away from one has no old model to go back to: its way back
+  runs the old release with the new model. The act's reason then ends with
+  `{:model_refused, old}`, and its answer has it as `model_refused`.
+
   A restart (F-899, `Move.tla`'s Restart) is a refresh its caller asks for with `restart: true`:
   the release, model and account stay, and the new process reads the settings only a start reads.
   Its row's `move_program` says `restart`. The old drawing names the wanted program too, so only
@@ -179,7 +185,8 @@ defmodule CodingAgentFramework.Mover do
 
   require Logger
 
-  alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Store, Transcripts, Usage, Watch}
+  alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI, Mailbox, Sessions, Store}
+  alias CodingAgentFramework.{Transcripts, Usage, Watch}
   alias CodingAgentFramework.Mover.{Background, Check}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
@@ -494,6 +501,7 @@ defmodule CodingAgentFramework.Mover do
           watch: Keyword.get(opts, :watch),
           facts: Keyword.get(opts, :facts),
           programs: Keyword.get(opts, :programs),
+          refused_models: Keyword.get(opts, :refused_models, []),
           stop: Keyword.get(opts, :stop, @stop),
           press: Keyword.get(opts, :press),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
@@ -559,6 +567,8 @@ defmodule CodingAgentFramework.Mover do
          false <- Agents.moving?(row) and {:refused, {:moving, row.move}},
          false <- Map.has_key?(s.calls, name) and {:refused, {:moving, :begin}},
          true <- movable?(row) or {:refused, {:not_running, row.status}},
+         # Its resume would be refused after the stop, so the session keeps running here (F-915).
+         :ok <- ClaudeCLI.allowed(row.model, s.refused_models),
          :ok <- named(s, row, to),
          by = s.clock.() + s.timeout,
          {:ok, act} <- claim(s, actor, row, given, key, by) do
@@ -866,6 +876,7 @@ defmodule CodingAgentFramework.Mover do
   # F-788: what a refresh is refused by without reading anything that may wait.
   defp refreshable(s, row, program, to, restart) do
     same = to == row.account and Map.take(row, [:release, :model]) == program
+    allowed = if program?(program), do: ClaudeCLI.allowed(program.model, s.refused_models)
 
     cond do
       s.facts == nil -> {:refused, :no_facts}
@@ -876,6 +887,7 @@ defmodule CodingAgentFramework.Mover do
       not Agents.running?(row) -> {:refused, {:not_running, row.status}}
       same and not restart -> {:refused, {:same_program, program}}
       not program?(program) -> {:refused, {:bad, :program}}
+      allowed != :ok -> allowed
       # The row's own words, never a reported id.
       restart and not same -> {:refused, {:not_a_restart, Map.take(row, @restarted)}}
       # A report names the full id, so a refresh to a word would always go back.
@@ -910,7 +922,7 @@ defmodule CodingAgentFramework.Mover do
   defp begin_refresh(s, row, program, to, act, deadline, restart) do
     # The path the last start ran is the way back's first choice (Move.tla's BackProgram).
     old = %{release: row.release, model: row.model, effort: row.effort, claude: row.claude}
-    programs = %{old: old, new: program}
+    programs = allowed_back(s, %{old: old, new: program})
     # A person who reads the row sees why its program does not change (F-899).
     programs = if restart, do: Map.put(programs, :restart, true), else: programs
     move = %{to: to, act: act, deadline: deadline, program: programs}
@@ -929,6 +941,15 @@ defmodule CodingAgentFramework.Mover do
       not_begun ->
         Acts.answered(s.acts, act, not_begun)
         :ok
+    end
+  end
+
+  # F-915: a way back to a refused model would leave the session down, so it runs the old release
+  # with the new model. The row and the act's reason name the model that did not come back.
+  defp allowed_back(s, %{old: old, new: new} = programs) do
+    case ClaudeCLI.allowed(old.model, s.refused_models) do
+      :ok -> programs
+      _ -> %{programs | old: %{old | model: new.model}} |> Map.put(:model_refused, old.model)
     end
   end
 
@@ -1342,13 +1363,22 @@ defmodule CodingAgentFramework.Mover do
   # The act answers what came up: as the launch named it, or, found running after a restart,
   # as its row reads it.
   defp back_done(s, row, named \\ nil) do
-    reason = turns(row, {:back, raw(row)["why"]})
+    why = raw(row)["why"]
     answer = named || Map.take(row, [:release, :model])
+
+    {back, answer} =
+      case raw(row)["model_refused"] do
+        nil -> {{:back, why}, answer}
+        old -> {{:back, why, {:model_refused, old}}, Map.put(answer, :model_refused, old)}
+      end
+
+    reason = turns(row, back)
 
     with :ok <- settled(s, row, :failed, reason: reason, answer: answer), do: clear(s, row)
   end
 
-  # The way back's launch: the old model always, and the old release unless the launch says
+  # The way back's launch: the row's old model always (the new one's name when the instance
+  # refuses the old, `allowed_back/2`), and the old release unless the launch says
   # why that program is gone (`gone:`), then the release it runs instead.
   defp back_launch(s, row, gone) do
     want = program(row, "old")

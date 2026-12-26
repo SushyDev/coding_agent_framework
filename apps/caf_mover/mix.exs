@@ -23,6 +23,7 @@ defmodule CafMover.MixProject do
     [
       {:caf_accounts, in_umbrella: true},
       {:caf_acts, in_umbrella: true},
+      {:caf_cli, in_umbrella: true},
       {:caf_mailbox, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
       {:caf_store, in_umbrella: true},

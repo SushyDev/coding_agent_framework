@@ -1231,6 +1231,7 @@ defmodule CodingAgentFramework.Sessions do
         poll: Keyword.get(opts, :poll, 200),
         permission_modes: Map.merge(@permission_modes, Keyword.get(opts, :permission_modes, %{})),
         nice: Keyword.get(opts, :nice, %{}),
+        refused_models: Keyword.get(opts, :refused_models, []),
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         reaper: Keyword.get(opts, :reaper),
         open_to: Keyword.get(opts, :open_to),
@@ -1402,6 +1403,8 @@ defmodule CodingAgentFramework.Sessions do
          :ok <- free(state, name),
          :ok <- in_time(state, name, by),
          launch = model(state, name, resume, launch),
+         # Every start and resume comes here, the row's own model included (F-915).
+         :ok <- ClaudeCLI.allowed(launch[:model], state.refused_models),
          launch = title(state, name, launch),
          {:ok, place} <- place(state, name, launch),
          # Read before the row is written over: what the name's last row left at the path.
