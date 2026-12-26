@@ -1154,9 +1154,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
     {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
-    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
     Agent.update(runs, fn _ -> %{open: [], ended: nil} end)
-    {:ok, %{uuid: mu}} = Mailbox.status(ctx.mailbox, m)
 
     {:ok, _} =
       await(fn ->
