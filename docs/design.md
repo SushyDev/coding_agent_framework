@@ -2310,7 +2310,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |
 | `undeclared_cues` | `:route` or `:raise` a cue on a topic no part declares | `:route` |
 | `role` | `:node` starts the app as another host's node, with `Config.node_parts/0` alone and a home of its own (F-891); a key only an instance reads is refused `{:bad, key}` there | `:instance` |
-| `commit` | the app's build, which the two ends of a link compare; a node needs it, and an instance reads it nowhere yet (F-891) | none |
+| `commit` | the app's build, which the two ends of a link compare; a node needs it, and an instance with a host that has a node (F-891) | none |
 | `lent` | a node's accounts whose login there is a copy its instance sends (F-891); on an instance, or with a name not in `accounts`, `{:bad, :lent}` | none |
 | `agents` | `false` starts only the parts a lease needs (`Config.agentless/0`), none that runs or reads an agent (F-195), and no tool home, so its config needs only `home`, `instance`, `programs` and `env`'s `path` (F-201), and refuses `usable`, `tool_hooks`, `extensions` and `dialogs`, which no part of it reads, `{:bad, key}` (F-209); a home keeps its kind for its life, the first start records it and `start_link/1` of the other kind is refused `{:home_kind, recorded}` (F-214) | `true` |
 | `restart_wait` | ms a start waits for an instance of its name still exiting, before it is refused `{:instance_running, name}` (F-195) | 5 s |
@@ -2449,6 +2449,8 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
+| `links` | the instance's links to other hosts (`HostLinks`, F-891) | none; an app reads `host_links/1` again |
+| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | none yet |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
 | `tracker:loaded` (`part`: a row kind, no `ids`) | `Tracker`, once per kind after its start, when the kind's sources are all read (F-866) | none; an app that was answered `:loading` asks again |
@@ -5810,9 +5812,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - **One host's failures stay its own** (F-891, `Link.Hosts`). It runs a `Link.Host` for each host,
   each with the config's `restarts` as its budget. A host that spends it stays down, and so does one
   that could not start. No supervisor counts that end (`:temporary`), so neither another host nor the
-  tree sees it. It is shown with what ended last, and starts again only when `Link.Hosts.start/2`
-  asks. The `restarts` prompt ("The restart budget is the healing budget") is not built yet. No
-  instance starts `Link.Hosts` yet.
+  tree sees it. It is shown with what ended last, and starts again only when a person asks
+  (`start_host_link/3`, an act in `Acts`). The `restarts` prompt ("The restart budget is the healing
+  budget") is not built yet.
+- **Where the links stand in the instance's tree** (F-891, `HostLinks`). `Link.Hosts` is the last
+  part, there only when a host has a node. The tree is `rest_for_one`, so the end of `Link.Hosts`
+  itself restarts no other part, though it uses one of the tree's own restarts. When an earlier part
+  ends, the links start again and go on from the store. What a node tells is written in the process
+  of that host's `Link`, so a slow write holds up one host. That process calls no other part: the
+  cue goes out after the commit. A fact that is refused makes the link of its host `stuck`: no later
+  fact is taken, and the agents there run on. `host_links/1` shows for each host whether its
+  processes run and, beside that, whether the host is heard. The first says nothing of the second.
 - **What an instance keeps of an agent on another host** (F-891, `HostAgents.tla`,
   `PassedOver.tla`, `Sessions.Hosts`). Three tables that only the link's transaction writes.
   `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its

@@ -632,7 +632,7 @@ defmodule CodingAgentFramework.Config do
         {:refused, {:bad, :mains}}
 
   - `commit`: the app's build, as text, which the two ends of a link compare (`Link`). A node
-    needs it. An instance may give it, and reads it nowhere yet.
+    needs it, and so does an instance with a host that has a node.
   - `lent`: a node's accounts whose login there is a copy its instance sends (F-891), none by
     default. Such a login waits when its copy ended, and is never a `login` prompt. A name not in
     `accounts`, or the key on an instance, is `{:bad, :lent}`.
@@ -2048,9 +2048,13 @@ defmodule CodingAgentFramework.Config do
   defp ports?(%{intake: i, mcp: m}, false), do: is_integer(i) and is_integer(m)
   defp ports?(_ports, _node?), do: false
 
+  # Hosts out of shape are refused by their own check.
+  defp noded?(%{} = hosts), do: Enum.any?(hosts, &match?({_, %{node: _}}, &1))
+  defp noded?(_hosts), do: false
+
   defp commit?(fields, node?) do
     case Map.get(fields, :commit) do
-      nil -> not node?
+      nil -> not node? and not noded?(Map.get(fields, :hosts))
       commit -> is_binary(commit) and commit != ""
     end
   end

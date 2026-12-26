@@ -31,8 +31,9 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `reconnects`, `feed_agents`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`, `follows`,
-  `services`, `runs_results`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
+  `links`, `reconnects`, `feed_agents`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`,
+  `follows`, `services`, `runs_results`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`,
+  `scheduler`, …,
   `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
@@ -112,7 +113,7 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.{Backgrounds, Link, LoginEvents, Logins, PaneWatch, Waits}
+  alias CodingAgentFramework.{Backgrounds, HostLinks, Link, LoginEvents, Logins, PaneWatch, Waits}
   alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
@@ -326,7 +327,9 @@ defmodule CodingAgentFramework do
          # Mailbox's own, read in its process: a finished delegate's seat (F-301).
          {:ok, seats} <- Delegates.Work.open(db, db, c.workstation),
          {:ok, logins} <- Logins.Table.open(db),
-         :ok <- Logins.Hosts.keep(logins, for({host, %{node: _}} <- c.hosts, do: host)),
+         :ok <- Logins.Hosts.keep(logins, HostLinks.hosts(c.hosts)),
+         # Its tables, before a host's link writes to them.
+         {:ok, _} <- Sessions.Hosts.open(db),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -1263,6 +1266,8 @@ defmodule CodingAgentFramework do
   | `tracker:loaded` | `part`: a kind of row (`:agents`, `:sessions`, …) whose sources the `Tracker` has all read since its start (`Tracker.view/2`); subscribe before the call it answers |
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`login_start/2`) |
   | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
+  | `links` | `ids`: the names of the other hosts whose link changed (`host_links/1`) |
+  | `host_agents:<host>` | `ids`: the names of the agents on another host whose rows changed (`Sessions.Hosts`) |
 
   An app's process that subscribes again whenever its tree comes back:
 
@@ -1613,6 +1618,66 @@ defmodule CodingAgentFramework do
   end
 
   @doc """
+  The link to each host with a node (F-891), by name, in the instance the config named `instance`;
+  `[]` when no host has one. Each change is cued on `links`. A row is `%{host, state, heard, link,
+  dial}`:
+
+  - `state`: of the processes here, `:starting`, `:running`, or `{:ended, last, at}` with what ended
+    last and when. An ended one stays down until `start_host_link/3`, and has nil for the rest.
+  - `heard`: `{:ok, %{state: :heard | :unheard, since: ms, …}}`, whether the node there answers
+    (`Link.Heard.read/1`). It reads `:unheard` once 15 s passed without it.
+  - `link`: the link's own state and how many orders wait for the host (`Link.status/1`), or
+    `{:refused, {:sqlite, :busy}}` while the store does not open.
+  - `dial`: the ssh, and as `last` why the last one ended (`Link.Carrier.status/1`).
+
+  So show `state` with `heard`: processes that run say nothing of the host. A link whose state is
+  `{:stuck, n, reason}` is heard and takes no fact from the host. Answers `{:refused,
+  :no_instance}` when none runs.
+
+      {:ok, [%{host: "mac", state: :running, heard: {:ok, %{state: :unheard, since: _}},
+               dial: {:ok, %{last: _why}}}]} = CodingAgentFramework.host_links("a")
+  """
+  @spec host_links(String.t()) ::
+          {:ok, [HostLinks.row()]} | {:refused, term} | {:unknown, term}
+  def host_links(instance) do
+    with {:ok, c} <- config(instance) do
+      if HostLinks.hosts(c.hosts) == [],
+        do: {:ok, []},
+        else: with({:ok, links} <- tree_part(instance, :links), do: HostLinks.read(links))
+    end
+  end
+
+  @doc """
+  Starts the processes of `host`'s link again, for `who`, a person, after they ended more often than
+  the config's `restarts` allow (F-891). They have a new budget, and what waits for the host is in
+  the store. The act is a row of `Acts`, `start_link` on `host:<host>`.
+
+  `{:ok, :running}` says that the processes run, and not that the host is heard: `host_links/1` says
+  that. It is refused with `:unknown_host`, `:no_node` for a host whose entry names none, `:running`
+  or `:starting`, `{:claimed, by}` while another start of it is under way, `{:ended, last, at}` when
+  they could not start, or `:no_instance`. After an `{:unknown, reason}` read `host_links/1`.
+
+      {:ok, :running} = CodingAgentFramework.start_host_link("a", "mac", "sam")
+  """
+  @spec start_host_link(String.t(), String.t(), String.t()) ::
+          {:ok, :running} | {:refused, term} | {:unknown, term}
+  def start_host_link(instance, host, who) when is_binary(host) and is_binary(who) do
+    with {:ok, c} <- config(instance),
+         :ok <- noded(c.hosts, host),
+         {:ok, links} <- tree_part(instance, :links),
+         {:ok, acts} <- tree_part(instance, :acts),
+         do: HostLinks.start(links, acts, host, who)
+  end
+
+  defp noded(hosts, host) do
+    case hosts do
+      %{^host => %{node: _}} -> :ok
+      %{^host => _} -> {:refused, :no_node}
+      _ -> {:refused, :unknown_host}
+    end
+  end
+
+  @doc """
   The symptoms the `Watch` keeps in the instance the config named `instance` (F-182,
   `CodingAgentFramework.Watch`), oldest first: each `%{kind, target, state, since, evidence,
   status, remedy, reason, …}`, its status `open`, `asked` (a `remedy` prompt waits on a person),
@@ -1836,7 +1901,8 @@ defmodule CodingAgentFramework do
       logins: Logins.writes(),
       records: Records.writes(),
       handover: Handover.writes(),
-      settings: Settings.writes()
+      settings: Settings.writes(),
+      links: HostLinks.writes()
     ]
   end
 
@@ -2021,6 +2087,9 @@ defmodule CodingAgentFramework do
   # bound sits above both.
   defp shutdown(c, key) when key in [:intake_drain, :scheduler_drain, :runs_drain],
     do: drain_timeout(c) + 5_000 + @listener_margin
+
+  # It ends an ssh for each host.
+  defp shutdown(_c, :links), do: Map.fetch!(Link.Hosts.child_spec([]), :shutdown)
 
   defp shutdown(_c, _key), do: 5_000
 
@@ -3210,14 +3279,30 @@ defmodule CodingAgentFramework do
         # F-895: the one writer of the accounts' settings while the tree runs. Nothing after it
         # calls it.
         {:settings, fn _ -> {Settings, settings(c, w, notify)} end},
-        # Next to last, so its restart, a new file's included, restarts only `Reconnects`. It
+        # Here, so its restart, a new file's included, restarts only `Reconnects` and the links. It
         # comes after `Sessions` and `Delegates`: their opens rewrite old rows unstamped, and the
         # feed reads the whole table when it starts (F-755b).
         {:feed_agents,
          fn _ ->
            {Feeds, path: db, host: host, registry: {names(c.instance), Feeds.key(:agents)}}
          end}
-      ] ++ [reconnects(w, host, every)]
+      ] ++ [reconnects(w, host, every)] ++ links(c, w, notify)
+  end
+
+  # F-891: the links to the hosts with a node, and no part when none has one. Last of all, so its
+  # own end restarts no other part. Any other part's restart starts it again, and its rows are in
+  # the store. Each host has the config's `restarts` for itself, and its end is counted nowhere.
+  defp links(c, w, notify) do
+    links = fn pid ->
+      {
+        Link.Hosts,
+        hosts: HostLinks.options(c, w.db, pid.(:reaper)),
+        restarts: c.restarts,
+        notify: fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
+      }
+    end
+
+    if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}]
   end
 
   # F-891: the logins lent to the hosts with a node, and no part when none is.
@@ -3258,9 +3343,9 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # F-720b: last in the tree, after the listener and the feed. A start of `mcp_http` so starts
-  # it again, which is what makes every live interactive agent due, and its own end restarts no
-  # other part. A restart of the feed starts it again too. Its tries are its own processes, so
+  # F-720b: after the listener and the feed, with only the links behind it. A start of `mcp_http` so starts
+  # it again, which is what makes every live interactive agent due, and its own end restarts only
+  # the links. A restart of the feed starts it again too. Its tries are its own processes, so
   # its start holds up no part.
   defp reconnects(w, host, every) do
     {:reconnects,
