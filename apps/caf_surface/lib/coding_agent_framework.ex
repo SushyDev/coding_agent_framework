@@ -2560,6 +2560,7 @@ defmodule CodingAgentFramework do
              db: db,
              notify: notify,
              permission_modes: c.permission_modes,
+             refused_models: c.refused_models,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              acts: pid.(:acts),
              size: c.viewer
@@ -2673,6 +2674,7 @@ defmodule CodingAgentFramework do
        fn pid ->
          {Mailbox,
           db: db,
+          refused_models: c.refused_models,
           grants: grants,
           stream: pid.(:stream),
           sessions_db: db,
@@ -2712,6 +2714,7 @@ defmodule CodingAgentFramework do
            intake_db: db,
            mailbox: pid.(:mailbox),
            launch: [claude: c.claude, env: c.env, tool_timeout: c.tool_timeout],
+           refused_models: c.refused_models,
            projects: c.projects,
            mcp: &issue(pid.(:mcp), &1),
            head: &worktree_head(w, &1, &2),
@@ -2743,6 +2746,7 @@ defmodule CodingAgentFramework do
            account_check: AccountCheck.function(c.account_check, pid),
            launch: &launch(c, w, pid, &1, &2),
            programs: &launchable(c, &1),
+           refused_models: c.refused_models,
            facts: &refresh_facts(w, pid, &1),
            groups: drain_groups(w),
            commands: &commands(c.instance, &1),
@@ -2782,6 +2786,7 @@ defmodule CodingAgentFramework do
              tool_timeout: c.tool_timeout,
              model: c.main_model
            ],
+           refused_models: c.refused_models,
            mcp: &issue(pid.(:mcp), &1),
            scheduler: pid.(:scheduler),
            lease: c.lease,

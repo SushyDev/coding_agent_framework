@@ -483,6 +483,7 @@ defmodule CodingAgentFramework.Mains do
           agents: agents,
           run: %{host: s.programs.host, git: run.git, env: run.env, reaper: s.reaper},
           launch: Keyword.get(opts, :launch, []),
+          refused_models: Keyword.get(opts, :refused_models, []),
           mcp: Keyword.get(opts, :mcp, fn _ -> {:ok, nil} end),
           scheduler: Keyword.get(opts, :scheduler),
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
@@ -683,6 +684,7 @@ defmodule CodingAgentFramework.Mains do
          :ok <- not_waiting(s, name),
          :ok <- brief_ok(brief),
          :ok <- model_ok(model),
+         :ok <- ClaudeCLI.allowed(model || s.launch[:model], s.refused_models),
          :ok <- effort_ok(effort),
          true <- meta == nil or is_map(meta) or {:refused, {:bad, :meta}},
          :ok <- title_ok(title),
@@ -713,6 +715,8 @@ defmodule CodingAgentFramework.Mains do
          {:ok, p} <- Map.fetch(s.projects, agent.project) |> known(agent.project),
          :ok <- made(s, agent.project),
          :ok <- model_ok(model),
+         # The model `launch_model/2` will take: a resume never picks another by itself (F-915).
+         :ok <- ClaudeCLI.allowed(model || agent.model || s.launch[:model], s.refused_models),
          :ok <- effort_ok(effort),
          :ok <- title_ok(title) do
       start = %{p: p, brief: nil, from: nil, model: model, kept: agent.model, title: title}

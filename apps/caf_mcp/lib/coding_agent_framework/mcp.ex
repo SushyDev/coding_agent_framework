@@ -425,6 +425,8 @@ defmodule CodingAgentFramework.MCP do
            type: "boolean",
            description: "interactive only: never ends by itself once finished and quiet"
          })
+  # F-915: said by each tool that takes a model.
+  @model_refused "A model this instance does not allow is refused: model_refused, with its name."
   # `Services` checks a name's form; the tool only needs a string to call it.
   @name %{type: "string", description: "1 to 64 letters, digits, - or _"}
   @timeout %{type: "integer", minimum: 1, description: "ms, at most a day"}
@@ -509,7 +511,7 @@ defmodule CodingAgentFramework.MCP do
           "started (with queued or waiting when it has no session yet; that outcome comes " <>
           "later as a notice), the refusal, or unknown with its reason. A refusal before the " <>
           "claim is the answer itself. wait: true holds the call for the outcome instead, as " <>
-          "before. Its report comes as a message.",
+          "before. Its report comes as a message. " <> @model_refused,
       inputSchema: %{
         type: "object",
         properties: Map.put(@start, :wait, @wait),
@@ -537,7 +539,7 @@ defmodule CodingAgentFramework.MCP do
       description:
         "Starts a main session of a project under a name not in use, in its checkout; " <>
           "the brief is its first message. Answers its name. Its effort, when named, is " <>
-          "its launch's, which its resumes keep.",
+          "its launch's, which its resumes keep. " <> @model_refused,
       inputSchema: %{
         type: "object",
         properties: %{project: @str, name: @name, brief: @str, model: @str, effort: @effort},
@@ -1054,7 +1056,7 @@ defmodule CodingAgentFramework.MCP do
       description:
         "The operator's: types /model <model> into an interactive agent's idle session, " <>
           "waiting for a turn under way to end, and moves its row once the status line " <>
-          "names the model.",
+          "names the model. " <> @model_refused,
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, model: %{type: "string", description: "a word claude takes"}},

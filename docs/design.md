@@ -2226,6 +2226,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `accounts` | the Claude accounts' names | required, unless `agents: false` |
 | `projects`, `mains` | the projects, and the main sessions declared on them | none |
 | `main_model`, `operator` | a main session's model; the operator's name | `"opus"`, `"operator"` |
+| `refused_models` | words; a model with one as a part of its name is refused `{:model_refused, name}` wherever the framework gives Claude Code a model (F-915) | none |
 | `permission_modes` | each role's `--permission-mode` (`main`, `interactive`, `headless`), pinned, not the account's own default; `manual` asks before a tool runs, so the request reaches the inbox (F-227) | `auto`, `auto`, `manual` |
 | `ports` | `%{intake, mcp}` on 127.0.0.1: the listeners bind it, or take the app's own socket for it (`parts`' `fd`, F-413), read before each start to be 127.0.0.1 on that port or the start is refused. They serve HTTP/1 only and close a connection that opens with the HTTP/2 preface (F-626) | required, unless `agents: false` |
 | `git` | the author agents commit as, and each project's override | no author |
@@ -5343,6 +5344,21 @@ and a move may begin from that row in the meantime (F-461's new-3).
   list of strings, refused `{:bad, :efforts}` when missing, empty or not all strings) and the
   surface hands it `ClaudeCLI.efforts/0`; no other part copies the list, and `Delegates` still
   checks the value.
+- An instance refuses the models its app names (F-915): `refused_models: ["fable"]`, a list of
+  words, empty by default. `ClaudeCLI.allowed/2` alone decides: a model is refused when a part of
+  its name is one of the words, upper and lower case alike. A part ends at each character that is
+  no letter and no digit, so `claude-fable-5-2` and `fable[1m]` are refused, and
+  `claude-opus-5-6` is not. A word that holds another character, such as `opus-5`, could never
+  match, so the start refuses the list and names the word. The answer is `{:refused, {:model_refused, name}}`, before anything
+  is written or started, at a start, a resume, a move, a refresh and `set_model`. `Sessions`
+  judges every launch, with the row's own model when a resume names none; the parts before it
+  judge too, so nothing is begun that it would refuse. A stored model that is refused leaves the
+  row and the conversation, and no other model is picked. A session that runs is not stopped. A
+  refresh away from a refused model has no old model to go back to: its way back runs the old
+  release with the new model, and the act names the old one (`model_refused`). Not covered: a word
+  Claude Code turns into a model itself, such as `best`; a person's own `/model` in the terminal;
+  a model that Claude Code's settings, its environment or an agent definition name; and a command
+  of the app's own that starts Claude Code.
 - A delegate starts without Claude Code's built-in git instructions, which a main session
   keeps. Claude Code reads the setting as `includeGitInstructions ?? true`, so every delegate's
   settings overlay (`Accounts.overlay/5`, written by `Sessions` at each start and resume, an
