@@ -235,7 +235,9 @@ defmodule CodingAgentFramework.MailboxTest do
     assert Map.keys(open) == ["d1", "d2"]
     assert length(open["d1"]) == 2 and open["d2"] == []
     for name <- ["d1", "d2"], do: assert(Mailbox.open_to(m, name) == {:ok, open[name]})
-    assert {:ok, answers["key:k"]} == Mailbox.answer_to(m, "key:k")
+    # A tick between the two reads may note why the row did not go out yet.
+    assert {:ok, answer} = Mailbox.answer_to(m, "key:k")
+    assert Map.delete(answers["key:k"], :attempt) == Map.delete(answer, :attempt)
     assert Map.keys(answers) == ["key:k"]
   end
 

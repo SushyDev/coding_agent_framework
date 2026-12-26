@@ -2038,7 +2038,7 @@ defmodule CodingAgentFramework.Delegates do
   # Each read answers row by row, so a transcript or an account not read leaves its own rows
   # owed. A part that does not answer at all leaves every row that asks it owed, and brings the
   # next settle `@rest` after. Each has `read_bound:`, and a call queued meanwhile is served
-  # after each.
+  # after each, a start alone after the first row's step (`serve_fixes/2`).
   defp share(s, walk, idle, agents) do
     idle = if s.idle_bound || s.stall_bound, do: idle, else: []
     live = fn rows -> for row <- rows, agent = agents[row.name], do: {row, agent} end
@@ -2064,7 +2064,7 @@ defmodule CodingAgentFramework.Delegates do
     s = put_in(s.shared[part], found)
 
     s = if found == :unread, do: part_unread(rest_again(s, at), part), else: part_read(s, part)
-    serve_fixes(s)
+    serve_fixes(s, false)
   end
 
   defp part_read(s, part), do: %{s | silent: Map.delete(s.silent, part)}
@@ -2352,40 +2352,45 @@ defmodule CodingAgentFramework.Delegates do
   # StartQueues and SeatQueues.
   #
   # F-927: nothing served here reads what the walk's rows share: it acts, and that is older.
-  defp serve_fixes(%{shared: %{} = shared} = s),
-    do: %{serve_fixes(%{s | shared: nil}) | shared: shared}
+  # Between those shared reads no row has had its step, so a start (`starts?` false) waits for
+  # the first one, as before: a start right after a stop is refused until the step that ends
+  # the stopped session.
+  defp serve_fixes(s, starts? \\ true)
 
-  defp serve_fixes(s) do
+  defp serve_fixes(%{shared: %{} = shared} = s, starts?),
+    do: %{serve_fixes(%{s | shared: nil}, starts?) | shared: shared}
+
+  defp serve_fixes(s, starts?) do
     pending = s.pending
 
     receive do
       {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
-        serve_fixes(served(fn -> serve(request, from, s) end))
+        serve_fixes(served(fn -> serve(request, from, s) end), starts?)
 
       {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
       when stop in @ends ->
-        serve_fixes(served(fn -> serve(request, from, s) end))
+        serve_fixes(served(fn -> serve(request, from, s) end), starts?)
 
-      {:"$gen_call", from, {:start, _, _, _, _, _, _, _} = request} ->
-        serve_fixes(served(fn -> serve(request, from, s) end))
+      {:"$gen_call", from, {:start, _, _, _, _, _, _, _} = request} when starts? ->
+        serve_fixes(served(fn -> serve(request, from, s) end), starts?)
 
       # F-901: a start asks this first, so it is served as the start is.
       {:"$gen_call", from, :start_wait} ->
-        serve_fixes(serve(:start_wait, from, s))
+        serve_fixes(serve(:start_wait, from, s), starts?)
 
       {ref, _answer} = message when is_reference(ref) and is_map_key(pending, ref) ->
-        serve_answer(message, s)
+        serve_answer(message, s, starts?)
 
       {:lease, request, _answer} = message when is_map_key(pending, request) ->
-        serve_answer(message, s)
+        serve_answer(message, s, starts?)
 
       # F-638: a row stored to a finished delegate whose seat is free; see `seats/1`.
       {:"$gen_cast", :seats} ->
         Queued.take({:"$gen_cast", :seats})
 
         case served(fn -> Skip.write(__MODULE__, s, fn -> seats(s) end) end) do
-          {:busy, s} -> serve_taken({:busy, seats_again(s, :busy)})
-          written -> serve_taken(written)
+          {:busy, s} -> serve_taken({:busy, seats_again(s, :busy)}, starts?)
+          written -> serve_taken(written, starts?)
         end
     after
       0 -> s
@@ -2394,17 +2399,17 @@ defmodule CodingAgentFramework.Delegates do
 
   # The row of an answer served between two rows is not one this settle read, so a cue brings the
   # next settle for it: `Sessions`' own cue may have come before this settle began (F-877).
-  defp serve_answer(message, s) do
+  defp serve_answer(message, s, starts?) do
     GenServer.cast(self(), :cue)
-    serve_taken(served(fn -> taken(message, s) end))
+    serve_taken(served(fn -> taken(message, s) end), starts?)
   end
 
   # What a settle served between two rows is no row's time and no part's: it has its own name.
   defp served(serve), do: serve |> then(&SettleTime.timed(:served, &1)) |> elem(0)
 
   # A busy store stops the serving: what is left is served at the next step, or on its own.
-  defp serve_taken({:ok, s}), do: serve_fixes(s)
-  defp serve_taken({:busy, s}), do: s
+  defp serve_taken({:ok, s}, starts?), do: serve_fixes(s, starts?)
+  defp serve_taken({:busy, s}, _starts?), do: s
 
   # A call served between two rows is no part of the walk: it reads with no shared budget.
   defp serve(request, from, s) do
@@ -2783,7 +2788,7 @@ defmodule CodingAgentFramework.Delegates do
   # The idle pass's rows, from the settle's one read: those running then, or with a call of
   # `Sessions` the walk may have settled. Each is read again at its step, which leaves one not
   # running. A row that begins to run between two rows of a settle has the next one, which its
-  # answer brings (`serve_answer/2`).
+  # answer brings (`serve_answer/3`).
   #
   # F-877: of those, the ones whose signs moved or whose time has come (`look/3`). An entry of a
   # row left out stands: nothing it was read from moved.

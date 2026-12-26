@@ -1198,7 +1198,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
     # Turns it has kept are answered while the reader's offset stands, with no read. A new start
     # has none, so it reads, and is cut.
-    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: 1_000, end_bound: 86_400_000])
+    opts = [read_bound: 1_000, row_budget: 1_000, end_bound: 86_400_000]
+    ctx = restart_with(ctx, ctx.dopts ++ opts)
     # The event makes any rest its first settle gave it void.
     hook!(ctx, sid)
     lines(path, [user(wake), Map.put(reply("m10", "It passed."), "uuid", "r-own")])
@@ -1278,7 +1279,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   test "a finished delegate's read that took no chunk rests, then goes on from its place", ctx do
     {path, id} = finished_taken(ctx)
     reader = GenServer.whereis(ctx.dopts[:transcripts])
-    ctx = restart_with(ctx, ctx.dopts ++ [chunk: 400, row_budget: 1_000, end_bound: 86_400_000])
+    opts = [chunk: 400, read_bound: 1_000, row_budget: 1_000, end_bound: 86_400_000]
+    ctx = restart_with(ctx, ctx.dopts ++ opts)
     settle(ctx)
     # Enough turns that the settles the 1 s timer may bring before the reader is held, a chunk
     # each, do not reach the file's end.
@@ -1415,20 +1417,23 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # Its session's key: the rest and the read stand on it.
     hook!(ctx, sid)
 
-    reader = GenServer.whereis(ctx.dopts[:transcripts])
-    :ok = :sys.suspend(reader)
-    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
-    opts = [row_budget: 1_000, finished_budget: 200, end_bound: 86_400_000]
+    # The read all rows share is answered; the row's own, its chunk, never is.
+    slow = slow_reader(ctx)
+    {:ok, %{failed: []}} = Transcripts.read(slow)
+    hold_tail(ctx)
+    opts = [row_budget: 1_000, finished_budget: 200, end_bound: 86_400_000, transcripts: slow]
 
     {ctx, shared} =
       own_log(fn ->
-        ctx = restart_with(ctx, ctx.dopts ++ opts)
+        ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
         assert %{ms: 60_000} = settle_only(ctx).rests[id]
         ctx
       end)
 
     assert [_ | _] = given = given(own(shared, ctx.delegates))
     assert Enum.all?(given, &(&1 <= 200))
+
+    hold_tail(ctx)
 
     {_, whole} =
       own_log(fn ->
@@ -1532,7 +1537,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     lines(path, [reply("m9", "Done.")])
     done? = &(&1.status == "finished" and &1.report == "taken")
     assert {:ok, _} = cue_until(ctx, id, done?)
-    ctx = restart_with(ctx, ctx.dopts ++ [row_budget: scaled(2_000), end_bound: 86_400_000])
+    slow = slow_reader(ctx)
+    {:ok, %{failed: []}} = Transcripts.read(slow)
+    opts = [row_budget: scaled(3_000), end_bound: 86_400_000, transcripts: slow]
+    ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
     assert [] = settle(ctx).turns |> Map.values() |> Enum.flat_map(&MapSet.to_list/1)
 
     :ok = :sys.suspend(ctx.delegates)
@@ -1544,33 +1552,57 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       Map.put(reply("m3", "Other."), "uuid", "r-person")
     ])
 
-    Transcripts.read(ctx.dopts[:transcripts])
+    {:ok, %{failed: []}} = Transcripts.read(slow)
+    held = hold_tail(ctx)
     # An event of its session: the row is read within its whole budget (F-839).
     hook!(ctx, Path.basename(path, ".jsonl"))
-    reader = GenServer.whereis(ctx.dopts[:transcripts])
-    :ok = :sys.suspend(reader)
-    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     :ok = :sys.resume(ctx.delegates)
 
     {_, log} =
       own_log(fn ->
-        # The step's first read of the reader is answered a scaled 400 ms before its deadline,
-        # which is the step's end; budget and margin alike grow with the host's load.
-        {:ok, by} = await(fn -> asked_by(ctx, reader) end)
-        wait = max(by - scaled(400) - System.monotonic_time(:millisecond), 0)
+        # The step's chunk is answered a scaled 700 ms before the step's end; budget and margin
+        # alike grow with the host's load.
+        {:ok, _} = await(fn -> if File.exists?(held), do: {:ok, held} end)
 
         receive do
         after
-          wait -> :ok
+          scaled(3_000) - scaled(700) -> :ok
         end
 
-        :ok = :sys.resume(reader)
+        File.write!(held, "\n")
         :sys.get_state(ctx.delegates, scaled(10_000))
       end)
 
     refute own(log, ctx.delegates) =~ "ran out of the"
     assert [%{reply_to: "key:turn:test:r-own"}] = turn_notices(ctx)
+  end
+
+  # A second reader of the test's transcripts, whose `tail` waits once for each `hold_tail/1`.
+  # A finished row's step reads its own chunk with it, in `Delegates`, and nothing else does once
+  # this reader has read the files.
+  defp slow_reader(ctx) do
+    [tail, held] = for f <- ~w(slow-tail held), do: Path.join(ctx.dir, f)
+
+    File.write!(tail, """
+    #!/bin/sh
+    '#{program!(:mv)}' '#{held}' '#{held}.taken' 2>/dev/null && read -r _ < '#{held}.taken'
+    exec '#{program!(:tail)}' "$@"
+    """)
+
+    File.chmod!(tail, 0o755)
+    opts = [accounts: ["work"], db: Path.join(ctx.dir, "caf.db"), interval: 3_600_000]
+    opts = [programs: programs(host(), %{tail: tail})] ++ opts
+    start_supervised!(Supervisor.child_spec({Transcripts, opts}, id: :slow_reader))
+  end
+
+  # The next `tail` of `slow_reader/1` waits on a pipe. Answers the pipe's path once it does: a
+  # line written there lets it go on.
+  defp hold_tail(ctx) do
+    held = Path.join(ctx.dir, "held")
+    File.rm(held <> ".taken")
+    {_, 0} = System.cmd(program!(:mkfifo), [held])
+    held <> ".taken"
   end
 
   # The capture holds every process's lines, and the other files' tests run a `Delegates` of
@@ -1593,16 +1625,6 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp asked(ctx, reader) do
     {:messages, messages} = Process.info(reader, :messages)
     Enum.count(messages, &match?({:"$gen_call", {pid, _}, _} when pid == ctx.delegates, &1))
-  end
-
-  # The deadline of the first call of this `Delegates` waiting in the suspended reader's mailbox.
-  defp asked_by(ctx, reader) do
-    {:messages, messages} = Process.info(reader, :messages)
-
-    Enum.find_value(messages, :not_yet, fn
-      {:"$gen_call", {pid, _}, {:by, by, _}} when pid == ctx.delegates -> {:ok, by}
-      _other -> nil
-    end)
   end
 
   # F-758 (`TurnKept.tla`): a running delegate's turn was read from its brief's mark to the end of
@@ -2170,7 +2192,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     registry = start_supervised!({Hold, {ctx.registry, self()}})
     :ok = Hold.arm(registry, &(&1 == :read))
-    held = [projects: projects, idle_bound: 60_000, registry: registry, row_budget: 1_000]
+    held = [projects: projects, idle_bound: 60_000, registry: registry, read_bound: 1_000]
     ctx = restart_with(ctx, Keyword.merge(ctx.dopts, held))
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     assert_receive {:holding, :read}, scaled(10_000)
@@ -2372,7 +2394,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # CutForgets: its step's read was not answered, so it is owed, with the timer to bring it.
     test "take in one whose step was cut, though nothing moved since", ctx do
       %{one: {one, sid}} = ctx
-      opts = [registry: ctx.held, row_budget: 1_000]
+      opts = [registry: ctx.held, read_bound: 1_000]
       ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
       still!(ctx)
       reader = GenServer.whereis(ctx.dopts[:transcripts])
@@ -2573,7 +2595,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     test "do not end a delegate a message came to after them", ctx do
       alias __MODULE__.Hold
       {_path, id} = finished_taken(ctx)
-      %{name: name} = Table.get(ctx.dtable, id)
+      %{name: name, brief_uuid: u} = Table.get(ctx.dtable, id)
+      # Only a delegate whose report was delivered is quiet.
+      assert {:ok, %{status: "delivered"}} = settled(ctx, u)
+      parent_takes(ctx, u)
       registry = start_supervised!({Hold, {ctx.registry, self()}})
       opts = [registry: registry, end_bound: 60_000]
       ctx = restart_with(ctx, Keyword.merge(ctx.dopts, opts))
@@ -3289,6 +3314,37 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name, press: @press)
     assert {:refused, {:finished, :gone}} = Delegates.go_on(ctx.delegates, name, "Go on.", key)
+  end
+
+  # F-927: a start right after a stop is refused until the settle's step that ends the stopped
+  # session. That settle's reads for all its rows come first, and the start is not served between
+  # them. Here the first of them is held until the start is asked.
+  test "a start right after a stop is served once the stopped session has ended", ctx do
+    {path, id} = running(ctx, "unit/one", 1)
+    lines(path, [reply("m9", "Done.")])
+    assert {:ok, row} = cue_until(ctx, id, &(&1.report == "taken"))
+    %{name: name, brief_uuid: u} = row
+    assert {:ok, %{status: "delivered"}} = settled(ctx, u)
+    parent_takes(ctx, u)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    reader = GenServer.whereis(ctx.dopts[:transcripts])
+    :ok = :sys.suspend(reader)
+    on_exit(fn -> if Process.alive?(reader), do: :sys.resume(reader) end)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
+    {:ok, _} = await(fn -> if asked(ctx, reader) > 0, do: {:ok, :held} end)
+
+    again =
+      Task.async(fn ->
+        Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Again.",
+          interactive: true
+        )
+      end)
+
+    {:ok, _} = await(fn -> queued(ctx.delegates, 1) end)
+    :ok = :sys.resume(reader)
+    assert {:ok, %{id: two, name: ^name}} = Task.await(again, scaled(60_000))
+    assert two != id
   end
 
   # F-282: a branch's second delegate, started once its first is stopped. Its agent row named the
