@@ -5844,6 +5844,8 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   A person learns of it from the symptom `stuck_link` (`StuckLinks`), one for each such fact. Each new
   connection tries the fact again, so the symptom stays while the link is down or up. It passes once
   the link is past the fact, the node has another store, or the host has no node any more.
+  A node's lost store that can't be taken is such a symptom too. It is no fact, so nobody passes over
+  it: only a newer build of the instance helps.
 - **What an instance keeps of an agent on another host** (F-891, `HostAgents.tla`,
   `PassedOver.tla`, `Sessions.Hosts`). Three tables that only the link's transaction writes.
   `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its

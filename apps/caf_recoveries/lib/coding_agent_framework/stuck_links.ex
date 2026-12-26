@@ -3,7 +3,8 @@ defmodule CodingAgentFramework.StuckLinks do
   The detector of `stuck_link` (F-925): the link to a host is stuck at a fact that this instance
   can't take, so it takes nothing more from that host. A symptom only: it is recorded in the `Watch`
   and shown, and nothing acts on it. A person reads the fact and passes over it
-  (`CodingAgentFramework.pass_fact/4`), or a newer build of the instance takes it.
+  (`CodingAgentFramework.pass_fact/4`), or a newer build of the instance takes it. A node's lost
+  store that can't be taken is no fact: nobody can pass over it, and only a newer build helps.
 
   **The state** is one for each such fact, `stuck_link:<host>:<node>:<n>`, by the id of the node's
   store and the fact's number there. Its target is `host:<host>`, as the acts on a link have it.

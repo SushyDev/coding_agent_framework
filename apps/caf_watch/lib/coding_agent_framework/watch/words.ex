@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.Watch.Words do
       iex> Words.symptom("drain_blocked", "d1")
       "d1's move waits past its bound on what it started; the symptom names it."
       iex> Words.symptom("stuck_link", "host:mac")
-      "The link to host mac is stuck at a fact this instance can't take: read it, and pass over it."
+      "The link to host mac is stuck at what this instance can't take: pass over the fact, or, for a lost store, update the instance."
       iex> Words.symptom("mcp_dropped", "d1")
       "d1 shows a symptom of kind mcp_dropped."
   """
@@ -124,9 +124,13 @@ defmodule CodingAgentFramework.Watch.Words do
   def symptom("drain_blocked", target),
     do: "#{target}'s move waits past its bound on what it started; the symptom names it."
 
+  # A target alone does not say which of the two it is. The symptom's state does: a lost store has
+  # `lost` where a fact has its number, and nobody can pass over one (F-928).
   def symptom("stuck_link", target) do
     host = String.replace_prefix(target, "host:", "host ")
-    "The link to #{host} is stuck at a fact this instance can't take: read it, and pass over it."
+
+    "The link to #{host} is stuck at what this instance can't take: " <>
+      "pass over the fact, or, for a lost store, update the instance."
   end
 
   def symptom(kind, target), do: "#{target} shows a symptom of kind #{kind}."
