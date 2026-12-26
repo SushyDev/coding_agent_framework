@@ -238,21 +238,49 @@ defmodule CodingAgentFramework.Jobs do
   @host_ends ~w(exited timedout canceled lost)
   # A row in one of these may still start, or runs, or ran with its end not yet read.
   @open ~w(asked starting running)
-  # $1 ps, $2 kill, $3 mkdir, $4 the exit file, $5 the wrapper's pid, $6 its start time. Only
-  # while that process runs: it takes the exit file's turn and writes `canceled`, as the
+  # $1 ps, $2 kill, $3 mkdir, $4 the exit file, $5 the wrapper's pid, $6 its start time, $7 its
+  # record's file, $8 sleep, $9 the wait between TERM and KILL in seconds.
+  #
+  # While the wrapper runs: it takes the exit file's turn and writes `canceled`, as the
   # timeout's timer writes `timeout`, then kills the group the wrapper leads. A turn the job's
   # own end took first is left to it (`ended`); one this cancel took earlier is killed again.
-  @cancel ~S"""
-  t=$(LC_ALL=C TZ=UTC "$1" -o lstart= -p "$5") || { echo gone; exit 0; }
-  [ "$(echo $t)" = "$6" ] || { echo gone; exit 0; }
-  if "$3" "$4.won" 2>/dev/null; then
-    echo canceled > "$4" || exit 1
-  else
-    x=; read -r x < "$4" 2>/dev/null
-    [ "$x" = canceled ] || { echo ended; exit 0; }
-  fi
-  "$2" -KILL -- "-$5" && echo sent
-  """
+  #
+  # Once the wrapper is gone, only a group read as the job's own is signaled, and it is read
+  # again before the KILL (F-921). No wrapper is left to end that group, so it is signaled
+  # whoever took the turn. The wait is bounded by the clock, as `Holder.Process`'s read is.
+  @cancel Holder.Process.group_sh() <>
+            ~S"""
+            p=$1 k=$2 e=$4 q=$5 f=$7 z=$8
+            if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then t=$(echo $t)
+            elif [ -z "$t" ]; then t=gone
+            else printf '%s\n' "$t"; exit 1; fi
+            if [ "$t" = "$6" ]; then
+              if "$3" "$e.won" 2>/dev/null; then
+                echo canceled > "$e" || exit 1
+              else
+                x=; read -r x < "$e" 2>/dev/null
+                [ "$x" = canceled ] || { echo ended; exit 0; }
+              fi
+              "$k" -KILL -- "-$q" && echo sent
+              exit
+            fi
+            [ "$t" = gone ] || { echo gone; exit 0; }
+            group() { caf_group "$p" "$k" "$q" "$f"; }
+            case $(group) in
+              live) ;;
+              gone|old) echo gone; exit 0 ;;
+              *) echo 'group not read'; exit 1 ;;
+            esac
+            ! "$3" "$e.won" 2>/dev/null || echo canceled > "$e" || exit 1
+            "$k" -TERM -- "-$q" 2>/dev/null
+            "$z" "$9" </dev/null >/dev/null 2>&1 & d=$!
+            while [ "$(group)" = live ] && kill -0 "$d" 2>/dev/null; do "$z" 0.1; done
+            ! kill -0 "$d" 2>/dev/null || kill "$d" 2>/dev/null
+            [ "$(group)" != live ] || "$k" -KILL -- "-$q" 2>/dev/null
+            echo sent
+            """
+  # How long a group whose wrapper is gone has between a cancel's TERM and its KILL.
+  @term_wait 1_000
   # $1 the exit file, read once the job is dead (`Holder.Process`): its process gone and its
   # socket dead, so nothing of the job writes it after.
   @exit ~S"""
@@ -1699,15 +1727,17 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  # The job's record and socket, once (`:once`) or waited on the host until it is dead
-  # (`:wait`); once dead, its exit file. A part of the reading that failed is no answer.
+  # The job's record, socket and group, once (`:once`) or waited on the host until it is dead
+  # (`:wait`); once dead, its exit file. A part of the reading that failed is no answer. A job
+  # whose wrapper was killed alone is live while anything of its group runs (F-921, LostJob.tla's
+  # `Orphan`), so its lease is held and its command is not run a second time.
   defp read(ctx, mode, timeout) do
     name = ctx.name
 
     reading =
       case mode do
-        :once -> Holder.Process.read(ctx.procs, [name], timeout: timeout)
-        :wait -> Holder.Process.await_dead(ctx.procs, name, timeout)
+        :once -> Holder.Process.read(ctx.procs, [name], timeout: timeout, group: true)
+        :wait -> Holder.Process.await_dead(ctx.procs, name, timeout, group: true)
       end
 
     case reading do
@@ -1720,7 +1750,7 @@ defmodule CodingAgentFramework.Jobs do
   defp judge(ctx, reading) do
     cond do
       Holder.Process.dead?(reading) -> exit_file(ctx)
-      :unknown in [reading.socket, reading.process] -> {:unknown, {:read, reading}}
+      :unknown in [reading.socket, reading.process, reading.group] -> {:unknown, {:read, reading}}
       true -> {:ok, :live}
     end
   end
@@ -2533,13 +2563,16 @@ defmodule CodingAgentFramework.Jobs do
   # One read for the wrapper's record, then the cancel, checked against it in one shell.
   defp cancel_on_host(ctx, timeout) do
     name = ctx.name
-    %{sh: sh, ps: ps, kill: kill, mkdir: mkdir} = ctx.programs.paths
+    %{sh: sh, ps: ps, kill: kill, mkdir: mkdir, sleep: sleep} = ctx.programs.paths
 
     with {:ok, %{^name => %{record: %{pid: pid, start: start}}}} <-
            Holder.Process.read(ctx.procs, [name], timeout: timeout) do
+      record = Holder.Process.record_path(ctx.procs, name)
+      wait = :erlang.float_to_binary(@term_wait / 1000, decimals: 3)
       args = ["-c", @cancel, "caf-cancel", ps, kill, mkdir, ctx.exit, "#{pid}", start]
+      args = args ++ [record, sleep, wait]
 
-      case Shell.run(ctx.programs.host, sh, args, timeout: timeout) do
+      case Shell.run(ctx.programs.host, sh, args, timeout: timeout + @term_wait) do
         {:ok, %{status: 0, output: "sent\n"}} -> {:ok, :sent}
         {:ok, %{status: 0, output: "gone\n"}} -> {:ok, :gone}
         {:ok, %{status: 0, output: "ended\n"}} -> {:ok, :ended}

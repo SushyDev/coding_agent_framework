@@ -304,6 +304,92 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     assert {:ok, :gone} = Holder.Process.signal(p, zombie_record, "TERM", group: true)
   end
 
+  # F-921, LostJob.tla's `Orphan`: the terminal's hang-up does not reach a child that ignores it.
+  test "a program killed alone is dead by itself, and not while its group lives",
+       %{p: p} = ctx do
+    {leader, child} = left_child!(ctx, "alpha")
+    assert %{process: :gone, group: :unread} = alone = reading(p, "alpha", [])
+    assert Holder.Process.dead?(alone)
+
+    assert %{socket: :absent, process: :gone, group: :live} = r = reading(p, "alpha", group: true)
+    refute Holder.Process.dead?(r)
+    assert r.record.pid == leader
+
+    assert {:ok, %{group: :live}} = Holder.Process.await_dead(p, "alpha", 300, group: true)
+    waiter = Task.async(fn -> Holder.Process.await_dead(p, "alpha", 5_000, group: true) end)
+    kill(child, "-KILL")
+    assert {:ok, %{group: :gone} = r} = Task.await(waiter, 10_000)
+    assert Holder.Process.dead?(r)
+  end
+
+  test "a group counts as the record's own only in the boot the record names", %{p: p} = ctx do
+    {_leader, child} = left_child!(ctx, "alpha")
+    path = Holder.Process.record_path(p, "alpha")
+    assert [first, boot] = path |> File.read!() |> String.split("\n", trim: true)
+    assert boot != ""
+
+    File.write!(path, "#{first}\nanother boot\n")
+    assert %{group: :gone} = r = reading(p, "alpha", group: true)
+    assert Holder.Process.dead?(r)
+
+    # An older hold's record has no second line: its program is read alone, as it was.
+    File.write!(path, "#{first}\n")
+    assert %{group: :unrecorded} = r = reading(p, "alpha", group: true)
+    assert Holder.Process.dead?(r)
+    assert alive?(child)
+  end
+
+  test "a group that cannot be read is not dead", %{p: p} = ctx do
+    left_child!(ctx, "alpha")
+
+    # The list of every process fails, or misses a member that `kill` finds.
+    for listed <- ["exit 1", "exit 0"] do
+      ps = Path.join(ctx.dir, "ps-#{String.replace(listed, " ", "-")}")
+      File.write!(ps, ~s(#!/bin/sh\n[ "$1" != -A ] || #{listed}\nexec #{program!(:ps)} "$@"\n))
+      File.chmod!(ps, 0o755)
+      assert %{group: :unknown} = r = reading(%{p | ps: ps}, "alpha", group: true)
+      refute Holder.Process.dead?(r)
+    end
+  end
+
+  # On Linux `kill` finds a group of zombies, on macOS it answers EPERM: `ps` decides on both.
+  test "a group of zombies not yet reaped runs nothing", ctx do
+    pid = hold!(ctx, "alive", echo_tail!(ctx.dir))
+    zombie = zombie_leader!(ctx)
+    record = Holder.Process.record_path(ctx.p, "alive")
+    script = Holder.Process.group_sh() <> ~s(caf_group "$@")
+    group = fn of -> ["-c", script, "sh", program!(:ps), program!(:kill), "#{of}", record] end
+
+    assert {"gone\n", 0} = System.cmd(program!(:sh), group.(zombie))
+    assert {"live\n", 0} = System.cmd(program!(:sh), group.(pid))
+  end
+
+  # Holds a program whose child ignores the hang-up, kills the program alone, and waits until its
+  # socket is gone. Answers both pids.
+  defp left_child!(%{p: p, dir: dir} = ctx, name) do
+    {_, 0} = System.cmd(program!(:mkfifo), [Path.join(dir, "fifo")])
+    child = Path.join(dir, "child.sh")
+    File.write!(child, echo_tail!(dir) <> "\n")
+    sh = program!(:sh)
+
+    script =
+      ~s(trap '' HUP; #{sh} "#{child}" <> "#{dir}/fifo" >/dev/null 2>&1 & echo $! > "#{dir}/left"; wait)
+
+    leader = hold!(ctx, name, script)
+    {:ok, text} = read_when(Path.join(dir, "left"), ~r/\A\d+\n/)
+    child = text |> String.trim() |> String.to_integer()
+    {:ok, _} = await(fn -> if File.exists?(Path.join(dir, "pids/#{child}")), do: {:ok, :up} end)
+
+    kill(leader, "-KILL")
+    {:ok, :absent} = await(fn -> Holder.state(p.holder, name) end, &(&1 == {:ok, :absent}))
+    {leader, child}
+  end
+
+  defp reading(p, name, opts) do
+    assert {:ok, %{^name => r}} = Holder.Process.read(p, [name], opts)
+    r
+  end
+
   # Holds a program that starts a child in its own group, and then never reaps it: once the
   # child exits it is a zombie that leads a group of zombies. Answers the child's pid.
   defp zombie_leader!(ctx) do
