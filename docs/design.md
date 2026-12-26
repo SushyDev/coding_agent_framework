@@ -4645,6 +4645,20 @@ background commands hold it: then it waits for them to end and goes on, or for t
 cancel (`move` with `cancel: true`), which ends it refused `{:canceled, by}`. A long run is
 named from the start, and only the bound makes it stale.
 
+**A turn after that deadline has a bound of its own** (F-926, `Mover.LateTurn`, `Move.tla`'s
+`LateTurnHasItsBound`, `CommandsEndThenMove` and `TurnBoundIsItsOwn`). The end of a command the
+move waited for begins a turn, which holds the move too. The first step that finds such a turn
+writes its bound on the row: 5 minutes, the `Mover`'s `late_turn:`. Anything that is no background
+command counts as the turn: a dialog, a draft, a row being delivered, a `run_delegate` call, a
+refused stop. A step that finds only commands takes the bound away. At the bound, a fresh reading
+of the session decides, and the move is given up if the turn still holds it.
+
+The bound names its turn by the last reply that ended a turn in the session's transcript. So a turn
+that no step saw end does not leave the rest of its bound to the next one. A turn that was cut or
+failed leaves no reply, and then the next one has its name. A blocker says since when it holds the
+move. The act of a move given up says in `held_ms` how long, and that of a move that went on counts
+these turns in `late_turns`, with the last and the longest time.
+
 **A move ends the commands that only wait** (F-888, `Mover.Cuts`, `ScriptCut.tla`, `HeldWait.tla`). Past the
 bound, when only background commands hold a main session's move, each step does this before it escalates:
 
@@ -4738,7 +4752,8 @@ hold files is refused `{:memory, {:both, …}}` for a person to merge; a file or
 is refused and left as it is.
 Each failure settles on one account:
 
-- the drain or the stop not done by the move's deadline while the old process runs: given up,
+- the drain or the stop not done by the move's deadline, or by a later turn's own bound once the
+  move escalated (F-926), while the old process runs: given up,
   the session runs on on its account, the act `failed`, its reason `{:timeout, phase, held}`,
   where `held` is the row's blockers as they were (F-690, F-798);
 - the old process ending by itself during the move: the move goes on from the copy;

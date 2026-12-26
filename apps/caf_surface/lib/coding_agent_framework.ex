@@ -3033,6 +3033,7 @@ defmodule CodingAgentFramework do
            facts: &refresh_facts(w, pid, &1),
            groups: drain_groups(w),
            commands: &commands(c.instance, &1),
+           transcripts: pid.(:transcripts),
            cuts: mover_cuts(c.instance),
            watch: pid.(:watch),
            press: press(c, w)

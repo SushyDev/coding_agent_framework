@@ -87,7 +87,11 @@
 (*            it, and records `drain_blocked` for the operator. It ends   *)
 (*            no process: ending one is the agent's or the operator's     *)
 (*            call. The command's end lets the move go on; the operator's *)
-(*            cancel ends the move refused (Canceled). The word to the    *)
+(*            cancel ends the move refused (Canceled). That end begins a  *)
+(*            turn (BgEnds), which may outlast the move's deadline or     *)
+(*            never end: past the deadline each such turn has a bound of  *)
+(*            its own (TurnBound, F-926, Mover.LateTurn), and at that the *)
+(*            move is given up (DrainGivesUp). The word to the            *)
 (*            agent is a row Delivery.tla already lets in while the row   *)
 (*            runs and is not stopping: left abstract in `escalated`;     *)
 (*   the app  with Flags, its `usable` flags an account or lifts the flag  *)
@@ -414,6 +418,10 @@ Breaks == {
     "NoCallerDeadline",  \* the move's resume carries no caller deadline (before F-687)
     "StrandedMoving",    \* a row left down keeps its move phase
     "UnboundedDrain",    \* the drain has no bound: it waits on a blocker with no word (F-690)
+    "LateTurnEnds",      \* the turn a command's end begins past the deadline ends the move at once
+    "LateTurnWaits",     \* a turn past the deadline has no bound: the move waits with the turn
+    "TurnBoundOnce",     \* the first turn past the deadline has the only bound
+    "TurnBoundUnnamed",  \* a turn's bound does not name it: the next one gets what is left of it
     "TryAgain",          \* a refresh's refused stop stays stopping and reads again (as a move's)
     "NoBoxRead",         \* a refresh's stop does not read the input box
     "NoVerify",          \* a refresh counts its new process done before it reported what was wanted
@@ -540,6 +548,11 @@ VARIABLES
     waited,        \* the move's resume's deadline has passed (a field of the row)
     drainPast,     \* the drain's bound has passed (Endless; a field of the row)
     escalated,     \* the drain named its blocker to the agent and the operator (Endless)
+    due,           \* the move's deadline (Endless; fields of the row): "none" (not passed),
+                   \* "past", "turn" (a turn after it has a bound of its own), "over" (that
+                   \* bound passed)
+    dueFor,        \* the turn that bound names, or 0 (a field of the row)
+    turnNo,        \* the turn's name: the turns begun so far (Endless)
     check,         \* account -> the app's account check answers "ok", "no" or "broken" now
     \* the move's call (Calls)
     press,         \* the caller: "none", "waiting", "answered", "gaveup" (its bound passed)
@@ -590,7 +603,10 @@ mover == <<transcript, phase, target, copied, resumedWith, record, readAt, ends,
 lvars == <<hitPid, word, ownWord>>
 
 \* What only the app, its check, its launch, the clock and the drain's escalation change.
-outer == <<flagged, untold, unlaunched, waited, drainPast, escalated, check>>
+steady == <<flagged, untold, unlaunched, waited, drainPast, escalated, due, dueFor, check>>
+
+\* The same, and the count that names the turn, which only a turn's begin changes (Kept).
+outer == <<steady, turnNo>>
 
 \* What only the move's call changes.
 cvars == <<press, taken, held, callerPid, act>>
@@ -616,7 +632,10 @@ vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars, h
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
 \* only its check and its launch answer, only the clock passes a deadline, and only the call
 \* and the Mover's taking it change the call.
-Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars, hvars, uvars>>
+\* With Endless each turn that begins has a name of its own (F-926).
+Kept(A) ==
+    /\ A /\ UNCHANGED <<lvars, steady, cvars, wvars, svars, hvars, uvars>>
+    /\ turnNo' = IF Endless /\ turn' # turn /\ turn' # 0 THEN turnNo + 1 ELSE turnNo
 
 \* A step of the move's leaves the refresh's variables as they are.
 H(A) == A /\ UNCHANGED <<hvars, uvars>>
@@ -734,7 +753,9 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ wrong = {}
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
-    /\ drainPast = FALSE /\ escalated = FALSE /\ check = [a \in Accounts |-> "ok"]
+    /\ drainPast = FALSE /\ escalated = FALSE
+    /\ due = "none" /\ dueFor = 0 /\ turnNo = 0
+    /\ check = [a \in Accounts |-> "ok"]
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
     /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
@@ -806,9 +827,11 @@ BgStarted(p) ==
     /\ UNCHANGED <<up, restarts, level, procs, nextPid, turn, delegates, prompts, msgs, crashes,
                    mover, dvars>>
 
+\* Claude Code begins a turn on a command's end when none runs (Endless; F-926).
 BgEnds(b) ==
     /\ bg' = bg \ {b}
-    /\ UNCHANGED <<up, restarts, level, procs, nextPid, turn, bgCount, delegates, prompts, msgs,
+    /\ turn' = IF Endless /\ turn = 0 /\ b.pid = Current THEN Current ELSE turn
+    /\ UNCHANGED <<up, restarts, level, procs, nextPid, bgCount, delegates, prompts, msgs,
                    crashes, mover, dvars>>
 
 -----------------------------------------------------------------------------
@@ -1048,7 +1071,8 @@ MoveBack ==
     /\ target' = Here /\ back' = TRUE /\ waited' = FALSE /\ unanswered' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, drainPast,
-                   escalated, check, cvars, told, sid, inflight, inflightTo, stuck, fvars>>
+                   escalated, due, dueFor, turnNo, check, cvars, told, sid, inflight, inflightTo,
+                   stuck, fvars>>
 
 \* A move ended with no process writes its row back resumable (F-692, the Mover's
 \* left_stopped/3): `stopped`, with its session id, on an account that has its transcript. Under
@@ -1099,7 +1123,7 @@ ResumeWaitEnds ==
     /\ Break # "NoResumeWait"
     /\ waited' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched,
-                   drainPast, escalated, check, cvars, wvars, svars>>
+                   drainPast, escalated, due, dueFor, turnNo, check, cvars, wvars, svars>>
 
 -----------------------------------------------------------------------------
 (* A slow launch (Slow, F-687) *)
@@ -1369,7 +1393,7 @@ AppFlags ==
     /\ Flags
     /\ \E a \in Accounts : flagged' = IF a \in flagged THEN flagged \ {a} ELSE flagged \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited,
-                   drainPast, escalated, check, cvars, wvars, svars>>
+                   drainPast, escalated, due, dueFor, turnNo, check, cvars, wvars, svars>>
 
 \* The check cannot tell for an account (`claude auth status` cannot, say), or tells again, at
 \* any time; it may never tell again (F-211).
@@ -1377,7 +1401,7 @@ CheckUnsure ==
     /\ Unsure
     /\ \E a \in Accounts : untold' = IF a \in untold THEN untold \ {a} ELSE untold \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited,
-                   drainPast, escalated, check, cvars, wvars, svars>>
+                   drainPast, escalated, due, dueFor, turnNo, check, cvars, wvars, svars>>
 
 \* The resume's launch cannot answer yet (a part the app's launch needs has not started, Mailbox
 \* cannot mark, the own word cannot be stored), or answers again, at any time; it may never
@@ -1386,7 +1410,7 @@ LaunchUnsure ==
     /\ Unsure
     /\ unlaunched' = ~unlaunched
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited,
-                   drainPast, escalated, check, cvars, wvars, svars>>
+                   drainPast, escalated, due, dueFor, turnNo, check, cvars, wvars, svars>>
 
 \* The app's account check answers ok, no, or broken for an account, at any time (F-849): the
 \* app's own sign changes, and a check may raise or pass its bound.
@@ -1395,7 +1419,7 @@ AppChecks ==
     /\ \E a \in Accounts : \E v \in {"ok", "no", "broken"} \ {check[a]} :
          check' = [check EXCEPT ![a] = v]
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
-                   drainPast, escalated, cvars, wvars, svars>>
+                   drainPast, escalated, due, dueFor, turnNo, cvars, wvars, svars>>
 
 -----------------------------------------------------------------------------
 (* The drain's bound (Endless, F-690) *)
@@ -1406,7 +1430,8 @@ DrainPhases == {"draining", "clear", "stopping"}
 \* What holds the drain that the agent started: a background command of the process the row
 \* names. Its turn holds it too, and ends by itself.
 Blockers == {b \in bg : b.pid = Current}
-Blocked == Blockers # {} \/ (turn # 0 /\ turn = Current)
+TurnHolds == turn # 0 /\ turn = Current
+Blocked == Blockers # {} \/ TurnHolds
 
 \* The drain's bound passes: the clock, once per move. The Mover writes it with the phase, so a
 \* restart reads it. Under UnboundedDrain the drain has none.
@@ -1414,7 +1439,7 @@ DrainBoundPasses ==
     /\ Endless /\ phase \in DrainPhases /\ ~drainPast /\ Break # "UnboundedDrain"
     /\ drainPast' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
-                   escalated, check, cvars, wvars, svars>>
+                   escalated, due, dueFor, turnNo, check, cvars, wvars, svars>>
 
 \* Past the bound with a blocker still there, the Mover escalates, once per move: the agent is
 \* told what holds the move and asked to end or detach it, and the operator's `drain_blocked`
@@ -1423,7 +1448,59 @@ Escalates ==
     /\ up /\ drainPast /\ ~escalated /\ phase \in DrainPhases /\ Blocked
     /\ escalated' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
-                   drainPast, check, cvars, wvars, svars>>
+                   drainPast, due, dueFor, turnNo, check, cvars, wvars, svars>>
+
+\* The move's own deadline passes: the clock, once per move, after the drain's bound.
+DeadlinePasses ==
+    /\ phase \in DrainPhases /\ drainPast /\ due = "none"
+    /\ due' = "past"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
+                   drainPast, escalated, dueFor, turnNo, check, cvars, wvars, svars>>
+
+\* F-926: past its deadline an escalated move waits for the agent's commands with no bound. The
+\* end of one begins a turn (BgEnds), which holds the move too. That turn gets a bound of its
+\* own, written on the row at the first step that finds it, with the turn's name. A turn may end
+\* and the next begin with no step between them, so a turn of another name gets a new bound
+\* (under TurnBoundUnnamed it does not).
+TurnBound ==
+    /\ up /\ phase \in DrainPhases /\ escalated /\ TurnHolds
+    /\ Break # "LateTurnWaits"
+    /\ \/ due = "past"
+       \/ /\ due \in {"turn", "over"} /\ dueFor # turnNo
+          /\ Break \notin {"TurnBoundUnnamed", "TurnBoundOnce"}
+    /\ due' = "turn" /\ dueFor' = turnNo
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
+                   drainPast, escalated, turnNo, check, cvars, wvars, svars>>
+
+\* The clock passes that turn's bound.
+TurnBoundPasses ==
+    /\ phase \in DrainPhases /\ due = "turn"
+    /\ due' = "over"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
+                   drainPast, escalated, dueFor, turnNo, check, cvars, wvars, svars>>
+
+\* A step that finds no turn takes the bound away: only commands hold the move, or nothing does.
+\* The next turn gets its own. Under TurnBoundOnce the first turn's bound stands for them all.
+TurnBoundEnds ==
+    /\ up /\ phase \in DrainPhases /\ due \in {"turn", "over"} /\ ~TurnHolds
+    /\ Break # "TurnBoundOnce"
+    /\ due' = "past" /\ dueFor' = 0
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, waited,
+                   drainPast, escalated, turnNo, check, cvars, wvars, svars>>
+
+\* The move is given up while the session runs, and the session runs on its own account: at its
+\* deadline when it did not escalate, and else at the bound of a turn that still holds it. Under
+\* LateTurnEnds (the code before F-926) any turn past the deadline ends an escalated move. Not
+\* once the idle read is made, since the SIGTERM follows it.
+DrainGivesUp ==
+    /\ up /\ Endless /\ phase \in DrainPhases /\ readAt = 0
+    /\ \/ due = "past" /\ ~escalated /\ Blocked
+       \/ due = "over" /\ TurnHolds /\ (dueFor = turnNo \/ Break = "TurnBoundUnnamed")
+       \/ due = "past" /\ TurnHolds /\ Break = "LateTurnEnds"
+    /\ phase' = "gaveup"
+    /\ record' = [record EXCEPT !.status = "running"]
+    /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, readAt, ends, lost,
+                   turned, dvars>>
 
 \* The operator cancels a move while it drains (the code allows it before the escalation too):
 \* the move ends refused, and the session runs on its own account. Not once the idle read is
@@ -1937,6 +2014,7 @@ MoveNext ==
     \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext \/ AppChecks
     \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
     \/ DrainBoundPasses \/ Escalates \/ Kept(Canceled) \/ Kept(StopDeclined)
+    \/ DeadlinePasses \/ TurnBound \/ TurnBoundPasses \/ TurnBoundEnds \/ Kept(DrainGivesUp)
 
 Next == H(MoveNext) \/ R(RefreshNext) \/ UnansweredNext
 
@@ -1970,9 +2048,12 @@ Fairness ==
     /\ WF_vars(Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
     /\ WF_vars(Kept(\E p \in procs : Exits(p, "term")))
-    /\ WF_vars(Kept(\E p \in procs : TurnEnds(p)))
+    \* With Endless neither a turn nor a command need ever end.
+    /\ ~Endless => WF_vars(Kept(\E p \in procs : TurnEnds(p)))
     /\ ~Endless => WF_vars(Kept(\E b \in bg : BgEnds(b)))
     /\ WF_vars(H(DrainBoundPasses)) /\ WF_vars(H(Escalates))
+    /\ WF_vars(H(DeadlinePasses)) /\ WF_vars(H(TurnBound)) /\ WF_vars(H(TurnBoundPasses))
+    /\ WF_vars(H(TurnBoundEnds)) /\ WF_vars(Kept(DrainGivesUp))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
     /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
     /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars, hvars, uvars>>)
@@ -2013,6 +2094,7 @@ TypeOK ==
     /\ hitPid \in 0..nextPid /\ word \in BOOLEAN /\ ownWord \in BOOLEAN
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
     /\ waited \in BOOLEAN /\ drainPast \in BOOLEAN /\ escalated \in BOOLEAN
+    /\ due \in {"none", "past", "turn", "over"} /\ turnNo \in Nat /\ dueFor \in 0..turnNo
     /\ check \in [Accounts -> {"ok", "no", "broken"}]
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid
@@ -2074,9 +2156,29 @@ DrainedParentMoves == phase = "draining" ~> phase \in {"moved", "gaveup", "decli
 DrainBounded == phase = "draining" ~> (phase \notin DrainPhases \/ escalated)
 
 \* No move goes past its drain while a background command the agent started still runs: the
-\* escalation ends no process, and the SIGTERM waits for the command's end (F-690).
+\* escalation ends no process, and the SIGTERM waits for the command's end (F-690). A move
+\* canceled or given up goes nowhere: the session runs on.
 NoMoveOverBlocker ==
-    [][(phase \in DrainPhases /\ phase' \notin DrainPhases \cup {"canceled"}) => Blockers = {}]_vars
+    [][(phase \in DrainPhases /\ phase' \notin DrainPhases \cup {"canceled", "gaveup"})
+         => Blockers = {}]_vars
+
+\* F-926: an escalated move is given up only for a turn that outlasted a bound of its own. Under
+\* LateTurnEnds the turn that a command's end begins past the deadline ends it at once. Under
+\* TurnBoundUnnamed a turn is held to the bound of the one before it.
+LateTurnHasItsBound ==
+    [][(phase \in DrainPhases /\ phase' = "gaveup" /\ escalated)
+         => due = "over" /\ dueFor = turnNo]_vars
+
+\* F-926: an escalated move whose commands have all ended ends too: it goes on once the turn
+\* ends, or is given up at the turn's bound. Under LateTurnWaits it waits with a turn for ever.
+CommandsEndThenMove ==
+    (escalated /\ phase \in DrainPhases /\ Blockers = {}) ~> phase \notin DrainPhases
+
+\* F-926: a turn's bound does not outlive it, so the next turn gets one of its own. Under
+\* TurnBoundOnce the bound passes while the agent's next command runs.
+TurnBoundIsItsOwn ==
+    (due \in {"turn", "over"} /\ ~TurnHolds)
+        ~> (TurnHolds \/ due = "past" \/ phase \notin DrainPhases)
 
 \* A resume after its process ended by itself never runs on an account it is refused on (F-209):
 \* it chooses its own while that is usable, else the one it copies the conversation to, and with

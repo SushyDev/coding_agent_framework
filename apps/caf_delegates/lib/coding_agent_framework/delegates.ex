@@ -3965,7 +3965,12 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp still_there?(s, agent), do: reached(s, agent) == stamp(s, agent)
+  # A look with no answer says nothing of the transcript, so it is not taken as unmoved, also
+  # when the step's own read found no place of it.
+  defp still_there?(s, agent) do
+    now = reached(s, agent)
+    now != :unread and now == read_to(s, agent)
+  end
 
   # The keys a chain's progress was told under before F-673, read from the transcript. The report
   # still names them, so a notice an earlier build left queued never goes in after it.
@@ -4181,10 +4186,19 @@ defmodule CodingAgentFramework.Delegates do
   # keeps nothing. A move changes the account; a file the reader folded anew moves the count.
   # In a step that shares the settle's one read, its place then (F-927).
   defp stamp(s, agent) do
+    case read_to(s, agent) do
+      {:ok, stamp} -> stamp
+      :unread -> nil
+    end
+  end
+
+  # Where the step's read of the transcript came: `{:ok, nil}` when the reader has none of it.
+  defp read_to(s, agent) do
     case place(s, agent) do
-      {:ok, %{} = at} -> {agent.account, at}
+      {:ok, nil} -> {:ok, nil}
+      {:ok, at} -> {:ok, {agent.account, at}}
       :none -> reached(s, agent)
-      _unread_or_no_place -> nil
+      :unread -> :unread
     end
   end
 
@@ -4193,8 +4207,9 @@ defmodule CodingAgentFramework.Delegates do
     reached = &Transcripts.reached(s.transcripts, agent.account, agent.session_id, timeout: &1)
 
     case bounded(s, :transcript_offset, reached) do
-      {:ok, at} -> {agent.account, at}
-      _unread -> nil
+      {:ok, at} -> {:ok, {agent.account, at}}
+      {:refused, :unknown_session} -> {:ok, nil}
+      _unread -> :unread
     end
   end
 

@@ -45,6 +45,12 @@ defmodule CodingAgentFramework.Mover do
   operator's `cancel/3` ends it refused. A move held by a background command is not given up
   at its deadline once it escalated: it waits on a person, and says so.
 
+  **A turn past that deadline** (F-926, `Mover.LateTurn`, `Move.tla`'s TurnBound). A command's end
+  begins a turn, which holds the escalated move too. It has a bound of its own (`late_turn:`), kept
+  on the row with the turn's name, so a restart reads it and the next turn gets its own. At the
+  bound the stop is asked once more, and its reading decides: a turn still there ends the move, and
+  the act says how long it held. A move that went on has `late_turns` in its act's detail.
+
   **A command that only waits is ended** (F-888, `Mover.Cuts`, `cuts:`). Past the bound, when only
   background commands of a main session hold its move, each step asks whether all of them only
   wait. If so, the framework holds their waits, tells the agent and ends them, before it would
@@ -80,8 +86,9 @@ defmodule CodingAgentFramework.Mover do
   **How each failure settles**, the session running on one account, never two and never none:
 
   - a drain or a stop not done by the move's deadline (`timeout:`, while the old process still
-    runs) and not held by a background command it escalated: the move is given up, the session
-    runs on on its account, the act `failed`;
+    runs) and not held by a background command it escalated, or a later turn of an escalated move
+    past its own bound (`late_turn:`): the move is given up, the session runs on on its account,
+    the act `failed`;
   - the operator's cancel during the drain (`cancel/3`): the act `failed`, reason
     `{:canceled, by}`, and the session runs on on its account;
   - the old process ending by itself during the move: the move goes on from the copy;
@@ -197,7 +204,7 @@ defmodule CodingAgentFramework.Mover do
 
   alias CodingAgentFramework.{Accounts, Acts, ClaudeCLI, Mailbox, Sessions, Store}
   alias CodingAgentFramework.{Transcripts, Usage, Watch}
-  alias CodingAgentFramework.Mover.{Background, Check, Cuts}
+  alias CodingAgentFramework.Mover.{Background, Check, Cuts, LateTurn}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
@@ -207,6 +214,11 @@ defmodule CodingAgentFramework.Mover do
   @timeout 1_800_000
   # The drain's bound: past it, a move still held escalates once (F-690).
   @drain 600_000
+  # The bound of a turn that holds an escalated move past its deadline (F-926): a turn that a
+  # command's end began is short, and the act says how long each took.
+  @late_turn 300_000
+  # Each read of the transcript that names that turn.
+  @turn_read 5_000
   # Each stop's own deadline in `Sessions`.
   @stop 30_000
   # The account check's bound (F-849): it reads one account's files, so 10 s is ample.
@@ -242,7 +254,10 @@ defmodule CodingAgentFramework.Mover do
   `Sessions.resume/6` a move asks), `launches:` (2 by default: how many steps that may launch
   run at once on the host, F-687), `timeout:`
   (ms, 30 min by default), `drain:` (ms, 10 min by default: the drain's bound, past which a
-  move still held escalates once, F-690), `groups:` (a function of a process record `%{pid,
+  move still held escalates once, F-690), `late_turn:` (ms, 5 min by default: the bound of each turn
+  that holds an escalated move past its deadline, F-926), `transcripts:` (a `Transcripts`, which
+  names that turn; without it each such turn has what is left of the first one's bound, unless a
+  step found only commands between them), `groups:` (a function of a process record `%{pid,
   start}` answering `StuckBackgrounds.Groups.read/3`'s answer: the session's background
   commands; without it a background command is named only by the stop's idle read), `commands:`
   (a function of an agent's name answering `Backgrounds.running/3`'s answer: the task and the
@@ -509,6 +524,8 @@ defmodule CodingAgentFramework.Mover do
           agents: agents,
           timeout: Keyword.get(opts, :timeout, @timeout),
           drain: Keyword.get(opts, :drain, @drain),
+          late_turn: Keyword.get(opts, :late_turn, @late_turn),
+          transcripts: Keyword.get(opts, :transcripts),
           groups: Keyword.get(opts, :groups),
           commands: Keyword.get(opts, :commands),
           cuts: Keyword.get(opts, :cuts),
@@ -548,6 +565,7 @@ defmodule CodingAgentFramework.Mover do
 
     for row <- moving(s), is_integer(row.move_deadline), do: wake(s, row.move_deadline)
     for row <- moving(s), is_integer(bound(row)), do: wake(s, bound(row))
+    for row <- moving(s), %{"until" => at} <- [waits_of(row)["late"]], do: wake(s, at)
     {:noreply, steps(s, :evidence)}
   end
 
@@ -1580,11 +1598,11 @@ defmodule CodingAgentFramework.Mover do
 
       true ->
         row = bounded(s, row)
-        held = held(s, row, nil)
+        {row, held} = late(s, row, held(s, row, nil))
 
         cond do
           given_up?(s, row, held) ->
-            give_up(s, row, timeout(:draining, held))
+            give_up(s, row, timeout(s, :draining, held))
 
           # Clear once no row is sending and no call waited on; the stop reads the rest.
           not Enum.any?(held, &(&1["kind"] in ~w(sending call))) ->
@@ -1609,14 +1627,26 @@ defmodule CodingAgentFramework.Mover do
 
       true ->
         row = bounded(s, row)
+        clear? = clear?(s, row)
         held = held(s, row, last_read(row))
 
         cond do
-          given_up?(s, row, held) -> give_up(s, row, timeout(:stopping, held))
-          why == :evidence and clear?(s, row) -> stop(s, row)
+          past?(s, row) and not escalated?(row) ->
+            give_up(s, row, timeout(s, :stopping, held))
+
+          why == :evidence and clear? ->
+            stop(s, row)
+
+          # F-926: here the turn is the last stop's reading, which may be old. So it ends no move:
+          # the timer at its bound asks the stop, whose reading does (`refused/3`).
+          clear? ->
+            {row, held} = late(s, row, held)
+            timed(s, row, held)
+
           # F-827: the row runs in phase stopping, so the timer stands (StopAskedAgain), also
           # when `Sessions` wrote it back after a stop whose answer was lost.
-          true -> timed(s, row, held)
+          true ->
+            refused(s, row, held)
         end
     end
   end
@@ -1648,10 +1678,19 @@ defmodule CodingAgentFramework.Mover do
 
           row ->
             if Agents.running?(row),
-              do: timed(s, row, held(s, row, refusal(answer))),
+              do: refused(s, row, held(s, row, refusal(answer))),
               else: :next
         end
     end
+  end
+
+  # What holds the stop, just read: the move is given up when its time is over, else it waits.
+  defp refused(s, row, held) do
+    {row, held} = late(s, row, held)
+
+    if given_up?(s, row, held),
+      do: give_up(s, row, timeout(s, :stopping, held)),
+      else: timed(s, row, held)
   end
 
   defp refusal({:refused, why}), do: why
@@ -1831,19 +1870,65 @@ defmodule CodingAgentFramework.Mover do
   defp turn(_row, {:unknown, why}), do: [%{"kind" => "stop", "unknown" => code(why)}]
   defp turn(_row, refusal), do: [%{"kind" => "stop", "refused" => inspect(refusal)}]
 
-  # Past the move's deadline the move is given up, unless it escalated and nothing but the
-  # agent's own background commands holds it: that waits on the agent or the operator, who were
-  # told, and goes on once they end, though the deadline passed meanwhile.
+  # Past the move's deadline the move is given up, unless it escalated. Then it waits for the
+  # agent's own background commands with no bound: the agent and the operator were told. A turn
+  # that holds it has a bound of its own (F-926, `Mover.LateTurn`).
   defp given_up?(s, row, held) do
-    past?(s, row) and
-      not (is_integer(waits_of(row)["escalated"]) and
-             Enum.all?(held, &(&1["kind"] == "background")))
+    if escalated?(row),
+      do: LateTurn.over?(waits_of(row), held, s.clock.()),
+      else: past?(s, row)
   end
 
+  defp escalated?(row), do: is_integer(waits_of(row)["escalated"])
+
+  # F-926 (`Move.tla`'s TurnBound, TurnBoundEnds): past the deadline of an escalated move, the
+  # bound of the turn that holds it goes on the row, with the turn's name, and off it once no
+  # turn does. The row is written only when that changes.
+  defp late(s, row, held) do
+    if past?(s, row) and escalated?(row) do
+      old = waits_of(row)
+      turn = if LateTurn.holds?(held), do: turn_name(s, row)
+      {waits, held} = LateTurn.step(old, held, turn, s.clock.(), s.late_turn)
+
+      if waits != old do
+        waits = Map.put(waits, "blockers", held)
+        Sessions.move_phase(s.sessions, row.name, row.move, waits: waits)
+        if waits["late"], do: wake(s, waits["late"]["until"])
+        {Map.put(row, :move_waits, JSON.encode!(waits)), held}
+      else
+        {row, held}
+      end
+    else
+      {row, held}
+    end
+  end
+
+  # The turn's name: the last reply that ended a turn before it, as the session's transcript has
+  # it now. The turn after it has another, though its opener is no prompt but a command's end.
+  # Nil when not read. A turn cut or failed leaves no reply, so the next one has its name.
+  defp turn_name(%{transcripts: nil}, _row), do: nil
+
+  defp turn_name(s, %{account: account, session_id: sid} = row) when is_binary(sid) do
+    with {:ok, dir} <- Accounts.config_dir(s.accounts, account),
+         {:ok, path} <- Transcripts.path(dir, row.cwd, sid),
+         read = [{account, sid, path}],
+         {:ok, %{failed: []}} <- Transcripts.read(s.transcripts, read, timeout: @turn_read),
+         {:ok, tr} <- Transcripts.session(s.transcripts, account, sid, timeout: @turn_read) do
+      if tr.last_reply, do: tr.last_reply.uuid, else: "first"
+    else
+      unread ->
+        Logger.debug("mover: the turn of #{row.name} has no name: #{inspect(unread)}")
+        nil
+    end
+  end
+
+  defp turn_name(_s, _row), do: nil
+
   # A move given up names what still held it, so the act says why, not only that time ran out:
-  # the blockers as the row had them, so a reader decodes them and reads no text (F-798).
-  defp timeout(phase, []), do: {:timeout, phase}
-  defp timeout(phase, held), do: {:timeout, phase, held}
+  # the blockers as the row had them, so a reader decodes them and reads no text (F-798), and how
+  # long a late turn held it (F-926).
+  defp timeout(_s, phase, []), do: {:timeout, phase}
+  defp timeout(s, phase, held), do: {:timeout, phase, LateTurn.held_for(held, s.clock.())}
 
   # The blockers written on the row when they changed, and past the bound the one escalation.
   defp waits(s, row, held, tried \\ %{}, told? \\ true) do
@@ -1955,6 +2040,7 @@ defmodule CodingAgentFramework.Mover do
       if row.move == "copying" do
         row
       else
+        late_turns(s, row)
         row = phase(s, row, "copying")
         passed(s)
         row
@@ -1965,6 +2051,17 @@ defmodule CodingAgentFramework.Mover do
       {:refused, why} -> back(s, row, {:copy, why})
     end
   end
+
+  # F-926: a move that went on says on its act how long the turns past its deadline took, so the
+  # bound can be set by what they need.
+  defp late_turns(s, %{move_act: act} = row) when is_integer(act) do
+    case LateTurn.ended(waits_of(row), s.clock.()) do
+      %{"late_turns" => turns} -> Acts.note(s.acts, act, :late_turns, turns)
+      _none -> :ok
+    end
+  end
+
+  defp late_turns(_s, _row), do: :ok
 
   # Resumed, or waiting for `Sessions` to settle a resume it answered unknown. A row that runs
   # is adopted on whatever account it runs (F-829, `Move.tla`'s LateUp), whether or not this
