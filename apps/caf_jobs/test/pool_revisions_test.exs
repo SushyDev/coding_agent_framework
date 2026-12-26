@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Jobs.PoolRevisionsTest do
          db: Path.join(dir, "leases.db"),
          host: "ws",
          resources: %{"slot" => 1},
-         holders: %{"work" => fn _key -> :live end},
+         holders: %{"work" => each_key(fn _key -> :live end)},
          pool: [hosts: Map.keys(@told), beats: beats, lost: 600_000]}
       )
 
