@@ -256,6 +256,8 @@ defmodule CodingAgentFramework.Watch.Words do
       "the Scheduler's queue was full; it may ask again after 12:30 UTC on Dec 12"
       iex> Words.why(~s(["lease",["allowance",1797078600000]]))
       "its account had no usage room until 12:30 UTC on Dec 12"
+      iex> Words.why(["unchecked", 1797078600000])
+      "its accounts could not be checked until 12:30 UTC on Dec 12"
       iex> Words.why(["not_stopped", "running"])
       "it was not stopped: it read running"
       iex> Words.why(["timeout", 5000])
@@ -299,6 +301,10 @@ defmodule CodingAgentFramework.Watch.Words do
 
   defp clause(["allowance", at]) when is_integer(at),
     do: "its account has no usage room until #{at(at)}"
+
+  # F-932: a start picked again whose account checks could not tell until its bound.
+  defp clause(["unchecked", at]) when is_integer(at),
+    do: "its accounts could not be checked until #{at(at)}"
 
   defp clause(["login", _state]), do: "its account is logged out"
 

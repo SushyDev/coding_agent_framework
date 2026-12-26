@@ -440,6 +440,44 @@ defmodule CodingAgentFramework.MainsTest do
     assert decision =~ "allow"
   end
 
+  # F-932 (`Limit.tla`'s PickUnsure and StartBound): at its deadline a waiting start whose account
+  # checks cannot tell asks again at each later pass. Usage not yet read, after a restart, takes
+  # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` the row is
+  # refused, its accounts unchecked, and nothing starts.
+  test "a main's waiting start whose checks cannot tell asks again until its bound", ctx do
+    more = [clock: fn -> Agent.get(ctx.clock, & &1) end, check_wait: 60_000]
+    ctx = %{ctx | mains_opts: ctx.mains_opts ++ more}
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    until = limit(ctx, 3_600)
+
+    assert {:ok, %{id: id, waiting: ^until}} =
+             Mains.start_main(mains, "app", "app-epic", "Plan it.", from: "app-main")
+
+    bound = until + 120_000 + 60_000
+    Process.exit(mains, :kill)
+    busy = fn _ -> {:unknown, :store_busy} end
+    mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usable, busy)})
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    passed(mains)
+    assert %{status: "waiting"} = Starts.get(ctx.starts, id)
+
+    Process.exit(mains, :kill)
+    db = Path.join(ctx.dir, "unread.db")
+    usage = {Usage, accounts: ctx.mains_opts[:accounts], host: "test", db: db}
+    unread = start_supervised!(usage, id: make_ref())
+    mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :usage, unread)})
+    Agent.update(ctx.clock, fn _ -> bound - 1 end)
+    passed(mains)
+    assert %{status: "waiting"} = Starts.get(ctx.starts, id)
+
+    Agent.update(ctx.clock, fn _ -> bound end)
+    passed(mains)
+    assert %{status: "refused", reason: reason} = Starts.get(ctx.starts, id)
+    assert reason == CodingAgentFramework.Store.text({:unchecked, bound})
+    assert Agents.get(ctx.agents, "app-epic") == nil
+  end
+
   # Limit.tla's StartRefusedAtLimit, AnswerWait, a restart that keeps the row, and StartAtReset
   # (F-196): a main's start at a limit is its own row, waiting, and its sender is told once.
   test "a main's start refused at a usage limit waits as its row, and starts at its reset", ctx do
@@ -1592,6 +1630,12 @@ defmodule CodingAgentFramework.MainsTest do
     else
       other -> {:not_yet, other}
     end
+  end
+
+  # A pass of Mains' waiting rows, as a cue runs one; the call after the cast answers once it ran.
+  defp passed(mains) do
+    Mains.cue(mains, %{topic: "sessions:test", ids: []})
+    :sys.get_state(mains)
   end
 
   # The account's record of a usage limit `s` seconds from the test's clock, read by `Usage`:

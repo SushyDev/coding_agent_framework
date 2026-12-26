@@ -237,6 +237,7 @@ defmodule CodingAgentFramework.Delegates do
   @room 500
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
   @margin 120_000
+  @check_wait 300_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
   # F-834a: how long a finished delegate whose transcript read was cut rests before that read is
@@ -318,7 +319,10 @@ defmodule CodingAgentFramework.Delegates do
   home leaves for an agent's socket, `Config.name_room/1`), a start whose delegate's name is
   longer is refused `{:bad, :name, {:longer_than, n}}` before any row (F-172). With
   `limit_margin:` (ms, default 120 000), a start that waits at a usage limit picks again that
-  long after its reset (F-196). With `again_after:` (ms, default 5 000), a seat pass that a
+  long after its reset (F-196). With `check_wait:` (ms, default 300 000), such a start whose
+  account checks cannot tell (an unknown, or Usage not yet read) asks again at each later pass,
+  until its row's deadline plus `check_wait:`; past it the row is refused `{:unchecked, bound}`
+  (F-932, `Limit.tla`'s PickUnsure). With `again_after:` (ms, default 5 000), a seat pass that a
   busy store skipped, or whose reads did not all answer, runs again that long after (F-860).
   With `long_settle:` (ms, default 10 000), a settle that ran longer logs where its time went
   (`CodingAgentFramework.Delegates.SettleTime`, F-903).
@@ -845,6 +849,7 @@ defmodule CodingAgentFramework.Delegates do
           runs: Keyword.get(opts, :runs),
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
           margin: Keyword.get(opts, :limit_margin, @margin),
+          check_wait: Keyword.get(opts, :check_wait, @check_wait),
           default_effort: Keyword.get(opts, :default_effort, @default_effort),
           refused_models: Keyword.get(opts, :refused_models, []),
           registry: Keyword.get(opts, :registry),
@@ -2656,15 +2661,24 @@ defmodule CodingAgentFramework.Delegates do
         keep_deadline(s, row_now(s, row.id))
 
       {:refused, {:usage, :unread}} ->
-        s
+        again_or_refused(s, row)
 
       {:refused, why} ->
         write(s, row, status: "refused", reason: why)
         s
 
       {:unknown, _} ->
-        s
+        again_or_refused(s, row)
     end
+  end
+
+  # `Limit.tla`'s PickUnsure (F-932): a pick whose checks could not tell decides nothing, so the
+  # row asks again at the next pass, until its bound. The bound is read from the row, which a
+  # restart keeps.
+  defp again_or_refused(s, row) do
+    bound = row.deadline + s.check_wait
+    if s.clock.() >= bound, do: write(s, row, status: "refused", reason: {:unchecked, bound})
+    s
   end
 
   defp wait_answer(_s, %{waited: by}, _choice, _who) when is_binary(by), do: {:refused, :settled}

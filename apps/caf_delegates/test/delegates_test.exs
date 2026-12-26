@@ -2130,6 +2130,34 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert notice.text =~ "has started"
   end
 
+  # F-932 (`Limit.tla`'s PickUnsure and StartBound): at its deadline a waiting start whose account
+  # checks cannot tell asks again at each later pass. Usage not yet read, after a restart, takes
+  # the same bound, which the row keeps. Past the row's deadline plus `check_wait:` (5 minutes by
+  # default) the row is refused, its accounts unchecked, and nothing starts.
+  test "a waiting start whose checks cannot tell asks again until its bound", ctx do
+    until = limit(ctx, 3_600)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+    bound = until + 120_000 + 300_000
+
+    restart(ctx, usable: fn _ -> {:unknown, :store_busy} end)
+    Agent.update(ctx.clock, fn _ -> until + 120_000 end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting"} = get(ctx, id)
+
+    db = Path.join(ctx.dir, "unread.db")
+    usage = {Usage, accounts: ctx.dopts[:accounts], host: "test", db: db}
+    restart(ctx, usage: start_supervised!(usage, id: make_ref()))
+    Agent.update(ctx.clock, fn _ -> bound - 1 end)
+    cue(ctx, current(ctx))
+    assert %{status: "waiting"} = get(ctx, id)
+
+    Agent.update(ctx.clock, fn _ -> bound end)
+    cue(ctx, current(ctx))
+    assert %{status: "refused", reason: reason} = get(ctx, id)
+    assert reason == CodingAgentFramework.Store.text({:unchecked, bound})
+    assert session_row(ctx, "app-unit-one") == nil
+  end
+
   # F-503b, fact 8 (`Stall.tla`'s Stop): a start answered `wait` has no prompt left to leave,
   # and its parent's stop is its way out. A waiting start holds its place under its parent's
   # cap (`holding/3`), so the stop frees that seat; the branch then starts again as a new row.

@@ -9179,6 +9179,12 @@ account, or left), and `NoStartOnLimited` still holds, in `Limit_Start` and
 `Limit_StartMove`; `Break_Limit_NoRepick` (the start goes at its reset on the pick it was
 refused by, so a newer limit read meanwhile does not hold it) fails `NoStartOnLimited`. Every
 earlier configuration sets `Starts = FALSE` and keeps its state space.
+F-932 adds the pick whose account checks could not tell (`PickUnsure`): a new start goes back
+to its caller with no row, and a row picked again asks at the next tick until its bound, the
+reset plus the margin plus `check_wait:` read from the row (`StartBound`, which a restart
+keeps), then is given up `unchecked`. Invariant `GiveUpAtBound`; `Break_Limit_AskUnbounded`
+(no bound) fails `StartWaitEnds`, and `Break_Limit_GiveUpFirst` (it gives up at the first
+unknown) fails `GiveUpAtBound`.
 F-191 models the move's own steps for a limited agent in `Move.tla` (`Limited`): a turn ended
 at the limit (`HitLimit`, its rows given the limit's result), held by `Mailbox` as a stopping
 row is and read as ended by the move's stop alone (`NoRowIntoLimit`,
