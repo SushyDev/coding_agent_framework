@@ -210,7 +210,12 @@ defmodule CodingAgentFramework.RecoveriesTest do
     {:ok, _} = Tmux.new_session(ctx.server, "keeper", [program!(:cat)])
     :ok = GenServer.stop(ctx.sessions)
 
-    assert {:ok, _} = agree(ctx, "alpha")
+    # The ends owed cannot be read, so each check failed (F-953); its viewers are checked still.
+    for _ <- 1..2 do
+      assert held(ctx, "alpha").status in [:unviewed, :no_server]
+      assert {:refused, :no_sessions} = Recoveries.check(ctx.recoveries)
+    end
+
     assert [%{outcome: "failed", reason: "no_sessions", acted_at: nil}] = rows(ctx)
     assert held(ctx, "alpha").status == :unviewed
     assert alive?(child)

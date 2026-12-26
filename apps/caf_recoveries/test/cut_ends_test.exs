@@ -85,10 +85,14 @@ defmodule CodingAgentFramework.CutEndsTest do
   end
 
   test "a second read that fails, or names it no longer, ends nothing and leaves no claim", ctx do
-    for answer <- [{:unknown, {:timeout, 5_000}}, {:ok, []}] do
+    failed = {:unknown, {:timeout, 5_000}}
+    nothing = {:ok, %{ended: [], claimed: [], ends: []}}
+
+    for {answer, checked} <- [{failed, failed}, {{:ok, []}, nothing}] do
       {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{1 => answer}})
-      healer = healer!(ctx, between)
-      assert {:ok, %{ends: []}} = Recoveries.check(healer)
+      # Its own repeat is far away, so it ends nothing in the rounds after.
+      healer = healer!(ctx, between, again_after: 600_000)
+      assert Recoveries.check(healer) == checked
       assert {_, _, 2} = :sys.get_state(between, scaled(10_000))
       assert ends(ctx) == []
       assert alive?(ctx.pid)
@@ -128,7 +132,7 @@ defmodule CodingAgentFramework.CutEndsTest do
     failed = {:unknown, {:timeout, 5_000}}
     # The first look fails at its first read, the next one right before its claim.
     {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{0 => failed, 2 => failed}})
-    wire(ctx, :sessions, healer!(ctx, between))
+    wire(ctx, :sessions, healer!(ctx, between, again_after: 600_000))
     gone(ctx)
     assert {:ok, [%{outcome: "recovered"}]} = await(fn -> settled(ctx) end)
     assert {_, _, asked} = :sys.get_state(between, scaled(10_000))
@@ -165,12 +169,7 @@ defmodule CodingAgentFramework.CutEndsTest do
 
   test "an end that waits for a person costs one read a cue, and a clear looks at once", ctx do
     ctx = cued_sessions(ctx, {600_000, 600_000})
-    actor = RecoveriesSetup.actor(ctx)
-    row = row(ctx)
-    start = Holder.Process.normal(row.proc_start)
-    state = "test:#{RecoveriesSetup.key(ctx)}:end:main:#{ctx.pid}:#{start}"
-    {:ok, id} = Acts.claim(ctx.acts, actor, row.socket, state, :end)
-    {:ok, :unknown} = Acts.settle(ctx.acts, id, :unknown, reason: :alive, acted: true)
+    {id, state} = tried(ctx)
     {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{}})
     healer = healer!(ctx, between)
 
@@ -191,6 +190,25 @@ defmodule CodingAgentFramework.CutEndsTest do
     gone(ctx)
     assert {:ok, [_, %{outcome: "recovered"}]} = await(fn -> settled(ctx) end)
     assert cues() == []
+  end
+
+  test "a look after a clear that fails is made again, with no cue at all", ctx do
+    ctx = cued_sessions(ctx, {600_000, 600_000})
+    {_id, state} = tried(ctx)
+    failed = {:unknown, {:timeout, 5_000}}
+    # The clear's look fails at its first read, and the next one at the read before its claim.
+    {:ok, between} = GenServer.start_link(Between, {ctx.sessions, %{1 => failed, 3 => failed}})
+    healer = healer!(ctx, between, again_after: 50)
+    assert {:ok, %{ends: []}} = Recoveries.check(healer)
+    assert {:ok, [%{id: sym}]} = Watch.read(ctx.watch, status: "asked", state: state)
+    assert {:ok, :answered} = Watch.clear(ctx.watch, sym, "sam")
+
+    # The clear's one cue. No part's cues are wired.
+    :ok = Recoveries.cue(healer)
+    gone(ctx)
+    assert {:ok, [_, %{outcome: "recovered"}]} = await(fn -> settled(ctx) end)
+    :sys.get_state(healer, scaled(10_000))
+    assert {_, _, 6} = :sys.get_state(between, scaled(10_000))
   end
 
   # Nobody but its own part asked: its `end_session` was written, so it takes no turn.
@@ -237,6 +255,16 @@ defmodule CodingAgentFramework.CutEndsTest do
     %{ctx | sessions: own_sessions(ctx)}
   end
 
+  # The end of this state was tried and settled unknown: it waits for a person.
+  defp tried(ctx) do
+    row = row(ctx)
+    start = Holder.Process.normal(row.proc_start)
+    state = "test:#{RecoveriesSetup.key(ctx)}:end:main:#{ctx.pid}:#{start}"
+    {:ok, id} = Acts.claim(ctx.acts, RecoveriesSetup.actor(ctx), row.socket, state, :end)
+    {:ok, :unknown} = Acts.settle(ctx.acts, id, :unknown, reason: :alive, acted: true)
+    {id, state}
+  end
+
   defp end_cue(ctx), do: :sys.get_state(ctx.sessions, scaled(10_000)).end_cue
 
   defp cues do
@@ -257,7 +285,7 @@ defmodule CodingAgentFramework.CutEndsTest do
     if ends != [] and Enum.all?(ends, &(&1.status == "settled")), do: {:ok, ends}
   end
 
-  defp healer!(ctx, sessions) do
+  defp healer!(ctx, sessions, more \\ []) do
     opts = [
       sampler: ctx.sampler,
       watch: ctx.watch,
@@ -269,6 +297,8 @@ defmodule CodingAgentFramework.CutEndsTest do
       size: {80, 24},
       end_grace: 300
     ]
+
+    opts = opts ++ more
 
     assert {:ok, _} = TmuxSampler.sample(ctx.sampler)
     start_supervised!(Supervisor.child_spec({Recoveries, opts}, id: make_ref()))

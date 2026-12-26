@@ -1320,8 +1320,9 @@ EndRuns(s) ==
        /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns, names>>
 
 \* Recoveries claims the end of a row it owes one, in Acts, once per state,
-\* at a look, which a cue brings (F-953). With SplitEnds the end is its own later step (Kill), so a restart may cut
-\* the claim; without, the claim and the end are one step.
+\* at a look, which a cue brings (F-953). With SplitEnds the end is its own
+\* later step (Kill), so a restart may cut the claim; without, the claim and
+\* the end are one step.
 EndClaimed(s) ==
     /\ up /\ EndOwed(s) /\ (MaxMissed = 0 \/ looks.cue[s])
     /\ looks' = [looks EXCEPT !.cue[s] = FALSE]

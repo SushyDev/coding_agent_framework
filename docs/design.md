@@ -5769,7 +5769,8 @@ brings may fail, so `Sessions` sends it again 30 s later, then after twice the g
 first lost or failed look. The gap is one for the host. It starts anew with each row that comes
 to owe an end, with a cut end that turned idle again, and at a start of `Sessions`. With nothing
 owed no timer runs. A repeated look sends no second signal: the claim is one per state. A
-person's clear is looked at by the `Watch`'s own cue, at once. A running row with no call under
+person's clear is looked at by the `Watch`'s own cue, at once. A look that could not read the ends
+owed is a failed check, which `Recoveries` makes again after 5 s, as any other. A running row with no call under
 way whose process exited by itself (a crash, or a kill) is settled stopped, with reason
 `exited`, once its process is gone by pid and start time and its socket is read as dead, so a
 delegate killed before its last reply can be resumed; a pid another program took does not keep
