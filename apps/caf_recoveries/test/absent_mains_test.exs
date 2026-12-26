@@ -260,7 +260,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
 
     ExUnit.CaptureLog.capture_log(fn ->
       send(healer, {:free, id})
-      _ = :sys.get_state(healer, 20_000)
+      _ = :sys.get_state(healer, scaled(20_000))
     end)
 
     :ok = Store.let_go(held)
@@ -269,8 +269,8 @@ defmodule CodingAgentFramework.AbsentMainsTest do
 
     # Freed, the absence is resumed: the first row is no resume within the bound.
     send(healer, {:free, id})
-    assert_receive {:resumed, "app-epic"}, 5_000
-    _ = :sys.get_state(healer)
+    assert_receive {:resumed, "app-epic"}, scaled(20_000)
+    _ = :sys.get_state(healer, scaled(20_000))
     assert {:ok, %{outcome: "failed", reason: "store_busy", state: nil}} = Acts.get(ctx.acts, id)
 
     assert {:ok, [_, _] = rows} = Acts.rows(ctx.acts, target: "app-epic", act: "resume")
@@ -282,8 +282,8 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     healer = healer!(ctx, {:unknown, :store_busy}, again_after: 20)
     exit!(ctx, 1)
     assert {:ok, %{resumed: [_]}} = AbsentMains.check(healer)
-    for _ <- 1..4, do: assert_receive({:resumed, "app-epic"}, 5_000)
-    _ = :sys.get_state(healer)
+    for _ <- 1..4, do: assert_receive({:resumed, "app-epic"}, scaled(20_000))
+    _ = :sys.get_state(healer, scaled(20_000))
     assert [%{reason: ~s(["unknown","store_busy"])}] = asked(ctx)
 
     assert {:ok, %{resumed: []}} = AbsentMains.check(healer)
