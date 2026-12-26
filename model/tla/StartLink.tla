@@ -24,7 +24,7 @@
 (*                                                                         *)
 (* Models CodingAgentFramework.Sessions.Node, .Orders and .Facts, over     *)
 (* CodingAgentFramework.Sessions (Start.tla) and CodingAgentFramework.Link *)
-(* (Link.tla). CodingAgentFramework.Sessions.Hosts does not exist yet.     *)
+(* (Link.tla). Rule 7 is CodingAgentFramework.Sessions.Hosts too.          *)
 (*                                                                         *)
 (* It extends Start.tla and changes nothing in it. A step here is one of   *)
 (* Start's that `Follows` allows, or a step of the node or the instance.   *)

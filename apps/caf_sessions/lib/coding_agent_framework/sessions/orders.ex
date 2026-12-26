@@ -189,6 +189,23 @@ defmodule CodingAgentFramework.Sessions.Orders do
   def fence(_), do: nil
 
   @doc """
+  The number of the order in a run's key, or nil for a text that is no key.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> {Orders.number("5f:17:2"), Orders.number("17")}
+      {17, nil}
+  """
+  @spec number(term) :: pos_integer | nil
+  def number(key) when is_binary(key) do
+    case Regex.run(~r/:(\d+):\d+\z/, key) do
+      [_, n] -> String.to_integer(n)
+      nil -> nil
+    end
+  end
+
+  def number(_), do: nil
+
+  @doc """
   Whether the agent's process is over: no process of its row may live, and its log is read to the
   end (`Over`). A row whose process never lived has nothing to read.
   """

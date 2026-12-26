@@ -1,0 +1,318 @@
+defmodule CodingAgentFramework.SessionsHostsTest do
+  # What an instance keeps of an agent on another host. Each rule is one of `HostAgents.tla` or
+  # `PassedOver.tla`; the last tests run on a real link.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.LinkPair, except: [start: 0, start: 1, row: 1, row: 2]
+
+  alias CodingAgentFramework.{Link, LinkPair, Store, TestHost}
+  alias CodingAgentFramework.Sessions.Hosts
+
+  doctest Hosts
+
+  setup do
+    path = Path.join(TestHost.test_dir(), "hosts.db")
+    {:ok, db} = Hosts.open(path)
+    %{db: db, path: path}
+  end
+
+  defp order(kind, n, more \\ []) do
+    body =
+      case kind do
+        "start" -> %{"first" => %{"uuid" => "m#{n}", "text" => "hi"}}
+        "message" -> %{"uuid" => "m#{n}", "text" => "hi"}
+        "end" -> %{"how" => "now"}
+      end
+
+    Map.merge(%{n: n, agent: "a", kind: kind, fence: 1, body: body}, Map.new(more))
+  end
+
+  # An order as the link stores it, and answers it with its outcome.
+  defp ordered(db, order) do
+    [^order] = Hosts.orders(db, "mac", [order])
+    order
+  end
+
+  defp apply_fact(db, kind, body, more) do
+    fact = %{n: 1, agent: "a", kind: kind, fence: 1, body: body, order: nil}
+    Hosts.apply_fact(db, "ws", "mac", Map.merge(fact, Map.new(more)))
+  end
+
+  defp told(db, kind, body, more \\ []) do
+    assert {:ok, [], [%{topic: "sessions:mac", agents: ["a"]}]} = apply_fact(db, kind, body, more)
+    agent(db)
+  end
+
+  defp settled(db, order, outcome, reason \\ nil),
+    do: told(db, outcome, %{"reason" => reason}, order: order, fence: order.fence)
+
+  defp state(db, status, run, more \\ []),
+    do: told(db, "agent", %{"status" => status, "run" => run}, more)
+
+  defp turn(db, n, more \\ []) do
+    body = %{"turn" => n, "id" => "t#{n}", "messages" => ["m1"], "report" => "r#{n}"}
+    told(db, "turn", Map.merge(body, %{"is_error" => false, "offset" => 7}), more)
+  end
+
+  defp gone(db, more \\ []), do: told(db, "gone", %{"exited" => ["m9"]}, more)
+
+  defp agent(db), do: Hosts.agent(db, "mac", "a")
+  defp word(db, message), do: for(w <- Hosts.words(db, message), do: {w.host, w.word})
+
+  describe "the state" do
+    test "comes from the agent's facts, and no order or outcome changes it", %{db: db} do
+      first = ordered(db, order("start", 1))
+      assert %{status: nil, start_outcome: nil, fence: 1} = agent(db)
+      assert %{status: nil, start_outcome: "done"} = settled(db, first, "done")
+      assert %{status: "running", run: "s:1:1", run_n: 1} = state(db, "running", "s:1:1")
+
+      second = ordered(db, order("start", 2))
+      assert %{status: "running"} = agent(db)
+
+      assert %{status: "running", start_outcome: "refused", start_reason: "lives", began_n: 1} =
+               settled(db, second, "refused", "lives")
+    end
+
+    test "is not of a fact under an older fence", %{db: db} do
+      ordered(db, order("start", 1))
+      state(db, "running", "s:1:1")
+      assert Hosts.fence(db, "mac", "a", 2) == :ok
+      assert %{status: nil, run: nil, fence: 2} = agent(db)
+
+      assert %{status: nil} = state(db, "stopped", "s:1:1")
+      assert %{gone: false} = gone(db)
+      assert Hosts.fence(db, "mac", "a", 1) == {:refused, {:old_fence, 2}}
+    end
+
+    test "is gone until another run is told", %{db: db} do
+      ordered(db, order("start", 1))
+      state(db, "stopped", "s:1:1")
+      assert %{gone: true, exited: ["m9"]} = gone(db)
+      assert %{gone: true} = state(db, "ended", "s:1:1")
+      assert %{gone: false, exited: []} = state(db, "running", "s:2:1")
+    end
+
+    test "of a node that names no run is of a run that may live", %{db: db} do
+      ordered(db, order("start", 1))
+      state(db, "stopped", nil)
+      gone(db)
+      assert %{gone: false, run: nil, run_n: 0} = state(db, "stopped", nil)
+    end
+  end
+
+  describe "a turn" do
+    test "is kept before its start has an outcome, and once when it is told again", %{db: db} do
+      ordered(db, order("start", 1))
+      turn(db, 1)
+      turn(db, 1)
+      turn(db, 2)
+
+      assert [
+               %{turn: 1, report: "r1", messages: ["m1"], mine: true, is_error: false} = first,
+               two
+             ] =
+               Hosts.turns(db, "mac", "a", 0, 10)
+
+      assert [^first] = Hosts.turns(db, "mac", "a", 0, 1)
+      assert [^two] = Hosts.turns(db, "mac", "a", first.id, 10)
+      assert Hosts.turns(db, "other", "a", 0, 10) == []
+    end
+
+    test "of an older fence is kept, and is not the agent's", %{db: db} do
+      ordered(db, order("start", 1))
+      turn(db, 1)
+      Hosts.fence(db, "mac", "a", 2)
+      turn(db, 2)
+      assert for(t <- Hosts.turns(db, "mac", "a", 0, 10), do: t.mine) == [true, false]
+    end
+  end
+
+  describe "a message" do
+    test "has the link's last word, and none while an order is open", %{db: db} do
+      start = ordered(db, order("start", 1))
+      message = ordered(db, order("message", 2))
+      assert {word(db, "m1"), word(db, "m2")} == {[{"mac", nil}], [{"mac", nil}]}
+
+      settled(db, start, "done")
+      settled(db, message, "refused", "no_process")
+      assert {word(db, "m1"), word(db, "m2")} == {[{"mac", "done"}], [{"mac", "refused"}]}
+
+      ordered(db, message)
+      assert word(db, "m2") == [{"mac", nil}]
+      settled(db, message, "unknown")
+      told(db, "late", %{"message" => "m2"})
+      assert word(db, "m2") == [{"mac", "late"}]
+    end
+
+    test "keeps a word for each host", %{db: db} do
+      message = order("message", 2)
+      for host <- ["mac", "pc"], do: Hosts.orders(db, host, [order("start", 1), message])
+      settled(db, message, "refused")
+      assert Enum.sort(word(db, "m2")) == [{"mac", "refused"}, {"pc", nil}]
+    end
+  end
+
+  test "an end that is unknown says so until its run is gone or another one runs", %{db: db} do
+    start = ordered(db, order("start", 1))
+    ended = ordered(db, order("end", 2))
+    unknown = %{end_outcome: "unknown", end_reason: "deadline", end_fence: 1}
+    assert ^unknown = db |> settled(ended, "unknown", "deadline") |> Map.take(Map.keys(unknown))
+
+    # The give-up moves the fence, and that end is still what a person must know.
+    Hosts.fence(db, "mac", "a", 2)
+    assert ^unknown = Map.take(agent(db), Map.keys(unknown))
+    assert %{end_outcome: nil} = gone(db)
+
+    settled(db, ended, "unknown")
+    assert %{end_outcome: nil} = settled(db, %{start | n: 3, fence: 2}, "done")
+    assert %{end_outcome: "done"} = settled(db, ended, "done")
+    assert %{end_outcome: "done"} = gone(db)
+  end
+
+  describe "a node with a new store" do
+    # What was told of the agent, and whether a process of it may live.
+    for {name, facts, lost?} <- [
+          {"a run in its row", [{:state, "running"}], true},
+          {"a row that stopped and was not told gone", [{:state, "stopped"}], true},
+          {"a start that is done, before its row", [{:start, "done"}], true},
+          {"a start that is unknown, before its row", [{:start, "unknown"}], true},
+          {"a start that was refused", [{:start, "refused"}, {:state, "refused"}], false},
+          {"a run that was told gone", [{:start, "done"}, {:state, "stopped"}, :gone], false},
+          {"nothing at all", [], false}
+        ] do
+      test "after #{name}: lost is #{lost?}", %{db: db} do
+        start = ordered(db, order("start", 1))
+
+        for fact <- unquote(Macro.escape(facts)) do
+          case fact do
+            {:state, status} -> state(db, status, "s:1:1")
+            {:start, outcome} -> settled(db, start, outcome)
+            :gone -> gone(db)
+          end
+        end
+
+        ends = if unquote(lost?), do: [Map.delete(order("end", 1), :n)], else: []
+        assert {:ok, ^ends, [%{agents: ["a"]}]} = Hosts.lost(db, "mac", [])
+        assert agent(db).lost == unquote(lost?)
+      end
+    end
+
+    test "makes each open order unknown, and its message too", %{db: db} do
+      open = for o <- [order("start", 1), order("message", 2)], do: ordered(db, o)
+      assert {:ok, [%{kind: "end"}], _} = Hosts.lost(db, "mac", open)
+      assert %{lost: true, start_outcome: "unknown", start_reason: "store_lost"} = agent(db)
+      assert {word(db, "m1"), word(db, "m2")} == {[{"mac", "unknown"}], [{"mac", "unknown"}]}
+    end
+
+    test "is lost again until it tells of the agent, and then no more", %{db: db} do
+      ordered(db, order("start", 1))
+      state(db, "running", "s:1:1")
+      assert {:ok, [_], _} = Hosts.lost(db, "mac", [])
+      assert {:ok, [_], _} = Hosts.lost(db, "mac", [])
+      assert %{lost: false} = state(db, "running", "new:1:1")
+    end
+
+    test "numbers from 1 again, and a start there counts as later than the row", %{db: db} do
+      ordered(db, order("start", 17))
+      state(db, "stopped", "s:17:1")
+      gone(db)
+      assert {:ok, [], _} = Hosts.lost(db, "mac", [])
+      settled(db, ordered(db, order("start", 1)), "done")
+      assert {:ok, [%{kind: "end"}], _} = Hosts.lost(db, "mac", [])
+    end
+
+    test "leaves the agents of another host as they are", %{db: db} do
+      ordered(db, order("start", 1))
+      state(db, "running", "s:1:1")
+      assert Hosts.lost(db, "pc", []) == {:ok, [], []}
+      assert %{lost: false} = agent(db)
+    end
+  end
+
+  test "a fact that breaks a rule is refused, and writes nothing", %{db: db} do
+    start = ordered(db, order("start", 1))
+    before = agent(db)
+
+    for {kind, body, more, reason} <- [
+          {"cost", %{}, [], {:unknown_kind, "cost"}},
+          {"done", %{"reason" => nil}, [], :no_order},
+          {"agent", %{"run" => "s:1:1"}, [], {:bad_fact, "agent"}},
+          {"agent", %{"status" => "running", "run" => "17"}, [], {:bad_fact, "agent"}},
+          {"turn", %{"turn" => 1, "messages" => []}, [], {:bad_fact, "turn"}},
+          {"gone", %{}, [], {:bad_fact, "gone"}},
+          {"late", %{}, [], {:bad_fact, "late"}},
+          {"done", %{}, [order: start, fence: 2], {:not_ordered, "a", 2}},
+          {"gone", %{"exited" => []}, [agent: "b"], {:not_ordered, "b", 1}}
+        ] do
+      assert {kind, apply_fact(db, kind, body, more)} == {kind, {:refused, reason}}
+    end
+
+    own = %{n: 1, agent: "a", kind: "gone", fence: 1, body: %{"exited" => []}, order: nil}
+    assert Hosts.apply_fact(db, "mac", "mac", own) == {:refused, {:own_host, "mac"}}
+    assert agent(db) == before
+    assert Hosts.turns(db, "mac", "a", 0, 10) == []
+  end
+
+  test "a read finds an agent's rows by an index", %{db: db} do
+    for sql <- [
+          "SELECT * FROM host_agents WHERE host = 'mac' AND agent = 'a'",
+          "SELECT * FROM host_turns WHERE host = 'mac' AND agent = 'a' AND id > 3 ORDER BY id",
+          "SELECT * FROM host_messages WHERE host = 'mac' AND agent = 'a'",
+          "SELECT * FROM host_messages WHERE message = 'm1'"
+        ] do
+      plan = for [_, _, _, step] <- Store.query(db, "EXPLAIN QUERY PLAN " <> sql, []), do: step
+      assert [step] = plan
+      assert step =~ "SEARCH"
+      assert step =~ "INDEX"
+    end
+  end
+
+  describe "on a link" do
+    setup do
+      pair = LinkPair.start(apply: &Hosts.apply_fact(&1, "ws", "mac", &2), lost: &lost/2)
+      {:ok, db} = Hosts.open(pair.opts.link[:path])
+      write = &Link.write(pair.link, fn db -> Hosts.orders(db, "mac", &1) end)
+      %{pair: pair, db: db, write: write}
+    end
+
+    defp lost(db, orders), do: Hosts.lost(db, "mac", orders)
+
+    defp running,
+      do: LinkPair.row("agent", body: %{"status" => "running", "run" => "s:1:1"})
+
+    test "an order that its owner refuses is not stored", %{pair: pair, db: db, write: write} do
+      message = Map.delete(order("message", 1), :n)
+      assert write.([message]) == {:refused, {:not_ordered, "a", 1}}
+      assert status(pair, :link).written == 0
+      assert Hosts.words(db, "m1") == []
+    end
+
+    test "a change and the link's cursor are one commit", %{pair: pair, db: db, write: write} do
+      assert write.([Map.delete(order("start", 1), :n)]) == {:ok, [1]}
+      pair |> connect() |> carry_all()
+
+      # The cursor is written after the change. Here that write fails.
+      Store.query(
+        db,
+        """
+        CREATE TRIGGER cut BEFORE INSERT ON link_nodes WHEN NEW.applied > 0
+        BEGIN SELECT RAISE(ABORT, 'cut'); END
+        """,
+        []
+      )
+
+      done = LinkPair.row("done", about: 1, body: %{"reason" => nil})
+      {:ok, [1, 2]} = Link.Node.write(pair.node, [done, running()])
+      ExUnit.CaptureLog.capture_log(fn -> carry_all(pair) end)
+      assert %{status: nil, start_outcome: nil} = agent(db)
+      assert read(pair, :link, "SELECT applied FROM link_nodes") == [[0]]
+      assert word(db, "m1") == [{"mac", nil}]
+
+      Store.query(db, "DROP TRIGGER cut", [])
+      pair |> restart(:link) |> connect() |> carry_all()
+      assert %{status: "running", start_outcome: "done"} = agent(db)
+      assert read(pair, :link, "SELECT applied FROM link_nodes") == [[2]]
+      assert word(db, "m1") == [{"mac", "done"}]
+    end
+  end
+end

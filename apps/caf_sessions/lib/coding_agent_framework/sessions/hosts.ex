@@ -1,0 +1,351 @@
+defmodule CodingAgentFramework.Sessions.Hosts do
+  @moduledoc """
+  What an instance keeps of its agents on other hosts, as each host's node told it (F-891;
+  `model/tla/HostAgents.tla` and `PassedOver.tla`). Three tables of the instance's store. Their one
+  writer is the link's transaction: `apply_fact/4` is a function for the `apply:` of
+  `CodingAgentFramework.Link`, `lost/3` one for its `lost:`, and `orders/3` one for
+  `CodingAgentFramework.Link.write/2`. So a row and the link's cursor are one commit, and no row
+  needs the number of its fact. The instance's own agents stay in `agents`, which
+  `CodingAgentFramework.Sessions` alone writes.
+
+  **`host_agents`**, one row for each host and agent:
+
+  - `fence`: the agent's fence. A fact of an older one changes nothing here;
+  - `status`, `reason`, `session`, `account`, `model`, `started_at`, `ended_at`: the state, from
+    `agent` facts alone;
+  - `run` and `run_n`: the key and the number of the start that made the run
+    (`CodingAgentFramework.Sessions.Orders.key/2`). `run_n` is 0 once the node's store was lost,
+    since the numbers begin again;
+  - `gone`: that run was told gone. `exited` has the messages whose turn it left with no result;
+  - `lost`: the node lost its store while a run of the agent may have lived. The next `agent` fact
+    ends it;
+  - `start_outcome`, `start_reason`: how the last start under this fence went. It changes no state:
+    a start is refused while an earlier run lives, too. `began_n` is the number of the last one that
+    was not refused;
+  - `end_outcome`, `end_reason`, `end_fence`: how the last end went, under any fence. After an
+    `unknown` the process may still run on that host. A start that is done, or the run's `gone`,
+    clears it.
+
+  **`host_turns`**, one row for each turn that ended, with its report. A turn is kept whenever it
+  comes. `mine` is false for one of an older fence: it is not the agent's any more. A node with a new
+  store may tell a turn again, which changes nothing.
+
+  **`host_messages`**, one row for each message and host it was ordered to, with the link's last
+  `word` on it: `done`, `refused`, `unknown`, `late` (it went in after all), or nil while an order for
+  it is open.
+
+  Each change answers the cue `sessions:<host>`, with the agents' names in `agents`: the integer ids
+  of a node never cross.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "hosts.db")
+      iex> alias CodingAgentFramework.Sessions.Hosts
+      iex> {:ok, db} = Hosts.open(path)
+      iex> Hosts.fence(db, "mac", "app-fix", 1)
+      iex> body = %{"status" => "running", "run" => "5f:1:1"}
+      iex> fact = %{n: 1, agent: "app-fix", kind: "agent", fence: 1, body: body, order: nil}
+      iex> Hosts.apply_fact(db, "ws", "mac", fact)
+      {:ok, [], [%{topic: "sessions:mac", agents: ["app-fix"]}]}
+      iex> %{status: "running", gone: false, lost: false} = Hosts.agent(db, "mac", "app-fix")
+      iex> Hosts.apply_fact(db, "ws", "mac", %{fact | fence: 2})
+      {:refused, {:not_ordered, "app-fix", 2}}
+  """
+
+  alias CodingAgentFramework.Sessions.Orders
+  alias CodingAgentFramework.Store
+
+  @state ~w(status reason session account model started_at ended_at)a
+  @agent [:host, :agent, :fence] ++
+           @state ++
+           ~w(run run_n gone exited lost start_outcome start_reason began_n)a ++
+           ~w(end_outcome end_reason end_fence)a
+  @turn_body ~w(turn report cut size subtype is_error error)a
+  @turn ~w(id host agent turn_id fence mine messages)a ++ @turn_body ++ ~w(log_offset at)a
+  @message ~w(message host agent word reason at)a
+
+  @outcomes ~w(done refused unknown)
+  @here "host = ?1 AND agent = ?2"
+
+  @schema """
+  CREATE TABLE IF NOT EXISTS host_agents (host TEXT NOT NULL, agent TEXT NOT NULL,
+    fence INTEGER NOT NULL, status TEXT, reason TEXT, session TEXT, account TEXT, model TEXT,
+    started_at INTEGER, ended_at INTEGER, run TEXT, run_n INTEGER NOT NULL DEFAULT 0,
+    gone INTEGER NOT NULL DEFAULT 0, exited TEXT, lost INTEGER NOT NULL DEFAULT 0,
+    start_outcome TEXT, start_reason TEXT, began_n INTEGER, end_outcome TEXT, end_reason TEXT,
+    end_fence INTEGER, PRIMARY KEY (host, agent));
+  CREATE TABLE IF NOT EXISTS host_turns (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
+    agent TEXT NOT NULL, turn_id TEXT NOT NULL, fence INTEGER NOT NULL, mine INTEGER NOT NULL,
+    messages TEXT NOT NULL, turn INTEGER NOT NULL, report TEXT, cut INTEGER, size INTEGER,
+    subtype TEXT, is_error INTEGER, error TEXT, log_offset INTEGER, at INTEGER NOT NULL,
+    UNIQUE (host, agent, turn_id));
+  CREATE INDEX IF NOT EXISTS host_turns_in_order ON host_turns (host, agent, id);
+  CREATE TABLE IF NOT EXISTS host_messages (message TEXT NOT NULL, host TEXT NOT NULL,
+    agent TEXT NOT NULL, word TEXT, reason TEXT, at INTEGER NOT NULL, PRIMARY KEY (message, host));
+  CREATE INDEX IF NOT EXISTS host_messages_by_agent ON host_messages (host, agent);
+  """
+
+  @doc "Opens the instance's store with the three tables, before a `Link` writes them."
+  @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
+  def open(path), do: Store.open(path, @schema)
+
+  @doc """
+  Moves the agent's fence to `fence`, in the transaction that writes the first order under it. A
+  fence that moves clears the state: the run before is not the agent's any more. A give-up
+  calls it too, and writes an end under the old fence. The same fence changes nothing.
+  """
+  @spec fence(Store.db(), String.t(), String.t(), integer) ::
+          :ok | {:refused, {:old_fence, integer}}
+  def fence(db, host, agent, fence) do
+    case agent(db, host, agent) do
+      %{fence: ^fence} ->
+        :ok
+
+      %{fence: now} when now > fence ->
+        {:refused, {:old_fence, now}}
+
+      # What is known of the last end is of the run before, and stays.
+      row ->
+        ended = Map.take(row || %{}, [:end_outcome, :end_reason, :end_fence])
+
+        Store.upsert(
+          db,
+          "host_agents",
+          [host: host, agent: agent, fence: fence] ++ Map.to_list(ended)
+        )
+    end
+  end
+
+  @doc """
+  Prepares orders for `host`, in the transaction that stores them, and answers them:
+
+      Link.write(link, &Hosts.orders(&1, "mac", [order]))
+
+  A `start` brings the agent's fence. A message, also the first one of a start, has no word from
+  then on (`PassedOver.tla`, rule 7). It throws `{:refused, {:old_fence, now}}` for a start under an
+  older fence, and `{:refused, {:not_ordered, agent, fence}}` for another order to an agent that no
+  start was ordered for. `Link.write/2` answers that and stores nothing.
+  """
+  @spec orders(Store.db(), String.t(), [map]) :: [map]
+  def orders(db, host, orders) do
+    for order <- orders do
+      ready =
+        if order.kind == "start",
+          do: fence(db, host, order.agent, order.fence),
+          else: with({:ok, _} <- known(db, host, order), do: :ok)
+
+      with {:refused, _} = refused <- ready, do: throw(refused)
+      word(db, host, order.agent, message(order), nil, nil)
+      order
+    end
+  end
+
+  @doc """
+  Writes what a node's fact changes, on the link's connection and in its transaction. `own` is the
+  instance's own host, whose agents are `Sessions`' rows: a fact of it is refused. So is a kind that
+  is not known here, a body out of shape, an outcome with no order, and a fact of an agent or a fence
+  that no order was written for. Then the link is stuck in sight, and nothing is lost.
+  """
+  @spec apply_fact(Store.db(), String.t(), String.t(), map) ::
+          {:ok, [], [map]} | {:refused, term}
+  def apply_fact(_db, own, own, _fact), do: {:refused, {:own_host, own}}
+
+  def apply_fact(db, _own, host, fact) do
+    with :ok <- shape(fact),
+         {:ok, row} <- known(db, host, fact) do
+      write(db, host, fact, fact.fence == row.fence)
+      {:ok, [], cues(host, [fact.agent])}
+    end
+  end
+
+  defp known(db, host, %{agent: agent, fence: fence}) do
+    case agent(db, host, agent) do
+      %{fence: now} = row when now >= fence -> {:ok, row}
+      _ -> {:refused, {:not_ordered, agent, fence}}
+    end
+  end
+
+  defp cues(_host, []), do: []
+  defp cues(host, agents), do: [%{topic: "sessions:#{host}", agents: agents}]
+
+  defp shape(%{kind: kind, order: nil}) when kind in @outcomes, do: {:refused, :no_order}
+  defp shape(%{kind: kind}) when kind in @outcomes, do: :ok
+
+  defp shape(%{kind: kind, body: body}) when kind in ~w(agent turn gone late),
+    do: if(shape?(kind, body), do: :ok, else: {:refused, {:bad_fact, kind}})
+
+  defp shape(%{kind: kind}), do: {:refused, {:unknown_kind, kind}}
+
+  defp shape?("agent", %{"status" => status} = body),
+    do: is_binary(status) and (body["run"] == nil or Orders.number(body["run"]) != nil)
+
+  defp shape?("turn", %{"id" => id, "turn" => turn, "messages" => messages}),
+    do: is_binary(id) and is_integer(turn) and is_list(messages)
+
+  defp shape?("gone", %{"exited" => exited}), do: is_list(exited)
+  defp shape?("late", %{"message" => message}), do: is_binary(message)
+  defp shape?(_kind, _body), do: false
+
+  # `now?`: the fact is of the agent's fence.
+  defp write(db, host, %{kind: kind, order: order, body: body}, _now?) when kind in @outcomes,
+    do: settle(db, host, order, kind, body)
+
+  defp write(db, host, %{kind: "agent", agent: agent, body: body}, true) do
+    run = body["run"]
+
+    # A run that is not named may be a new one, so nothing says that it is gone.
+    Store.query(
+      db,
+      "UPDATE host_agents SET gone = CASE WHEN run = ?3 THEN gone ELSE 0 END, " <>
+        "exited = CASE WHEN run = ?3 THEN exited END, run = ?3, run_n = ?4, lost = 0 WHERE #{@here}",
+      [host, agent, run, (run && Orders.number(run)) || 0]
+    )
+
+    set(db, host, agent, for(c <- @state, do: {c, body[Atom.to_string(c)]}))
+  end
+
+  defp write(db, host, %{kind: "gone", agent: agent, fence: fence, body: body}, now?) do
+    if now?, do: set(db, host, agent, gone: 1, exited: Store.text(body["exited"]))
+    unknown = "end_outcome = 'unknown' AND end_fence = ?3"
+
+    Store.query(db, "UPDATE host_agents SET #{no_end()} WHERE #{@here} AND #{unknown}", [
+      host,
+      agent,
+      fence
+    ])
+  end
+
+  defp write(db, host, %{kind: "turn", agent: agent, fence: fence, body: body}, now?) do
+    key = [host: host, agent: agent, turn_id: body["id"], fence: fence, mine: bit(now?)]
+    told = for c <- @turn_body, do: {c, flat(body[Atom.to_string(c)])}
+    more = [messages: Store.text(body["messages"]), log_offset: body["offset"], at: now()]
+    Store.insert(db, "host_turns", key ++ told ++ more, "ON CONFLICT DO NOTHING")
+  end
+
+  defp write(db, host, %{kind: "late", agent: agent, body: %{"message" => message}}, _now?),
+    do: word(db, host, agent, message, "late", nil)
+
+  defp write(_db, _host, _fact, false), do: :ok
+
+  # An outcome tells the word on the order's message, and stands beside the agent's state.
+  defp settle(db, host, %{kind: "start"} = order, outcome, body) do
+    word(db, host, order.agent, message(order), outcome, body["reason"])
+    current? = agent(db, host, order.agent).fence == order.fence
+    began = if outcome == "refused", do: [], else: [began_n: order.n]
+    sets = [start_outcome: outcome, start_reason: body["reason"]] ++ began
+
+    if current?, do: set(db, host, order.agent, sets)
+    # The node starts nothing while an earlier process of the agent may live.
+    if outcome == "done",
+      do:
+        Store.query(db, "UPDATE host_agents SET #{no_end()} WHERE #{@here}", [host, order.agent])
+  end
+
+  defp settle(db, host, %{kind: "end"} = order, outcome, body) do
+    ended = [end_outcome: outcome, end_reason: body["reason"], end_fence: order.fence]
+    set(db, host, order.agent, ended)
+  end
+
+  defp settle(db, host, %{kind: "message"} = order, outcome, body),
+    do: word(db, host, order.agent, message(order), outcome, body["reason"])
+
+  defp no_end, do: "end_outcome = NULL, end_reason = NULL, end_fence = NULL"
+
+  defp message(%{kind: "start", body: %{"first" => %{"uuid" => uuid}}}), do: uuid
+  defp message(%{kind: "message", body: %{"uuid" => uuid}}), do: uuid
+  defp message(_order), do: nil
+
+  defp word(_db, _host, _agent, nil, _word, _reason), do: :ok
+
+  defp word(db, host, agent, message, word, reason) do
+    row = [message: message, host: host, agent: agent, word: word, reason: reason, at: now()]
+    Store.upsert(db, "host_messages", row)
+  end
+
+  defp set(db, host, agent, sets) do
+    names =
+      sets |> Enum.with_index(3) |> Enum.map_join(", ", fn {{c, _}, i} -> "#{c} = ?#{i}" end)
+
+    args = [host, agent | Keyword.values(sets)]
+    Store.query(db, "UPDATE host_agents SET #{names} WHERE #{@here}", args)
+  end
+
+  @doc """
+  `host`'s node came back with a new store: `orders` are the ones that were open, and each is
+  `unknown` now. An agent that may still have a process there reads as `lost`, and an end `now` goes
+  out for it under its fence: the first orders of the new numbering. Answers as the link's `lost:`
+  does, which runs it.
+  """
+  @spec lost(Store.db(), String.t(), [map]) :: {:ok, [map], [map]}
+  def lost(db, host, orders) do
+    for order <- orders, do: settle(db, host, order, "unknown", %{"reason" => "store_lost"})
+    rows = agents(db, host)
+    lost = Enum.filter(rows, &may_live?/1)
+    for row <- lost, do: set(db, host, row.agent, lost: 1)
+    Store.query(db, "UPDATE host_agents SET run_n = 0, began_n = NULL WHERE host = ?1", [host])
+
+    ends =
+      for row <- lost,
+          do: %{agent: row.agent, kind: "end", fence: row.fence, body: %{"how" => "now"}}
+
+    {:ok, ends, cues(host, for(row <- rows, do: row.agent))}
+  end
+
+  # `HostAgents.tla`, `NotOver`: the row's run may live, or a start after it began one that was
+  # never told. Numbers of one store compare. An agent that reads as lost stays so.
+  defp may_live?(row) do
+    by_row? = row.status not in [nil, "refused"] and not row.gone
+
+    by_start? =
+      row.began_n != nil and
+        (row.began_n > row.run_n or (row.began_n == row.run_n and not row.gone))
+
+    row.lost or by_row? or by_start?
+  end
+
+  @doc "The row of an agent on `host`, or nil when no start was ever ordered for it."
+  @spec agent(Store.db(), String.t(), String.t()) :: map | nil
+  def agent(db, host, agent),
+    do:
+      db
+      |> Store.select("host_agents", @agent, @here, [host, agent])
+      |> Enum.map(&row/1)
+      |> List.first()
+
+  @doc "The rows of the agents on `host`, by name."
+  @spec agents(Store.db(), String.t()) :: [map]
+  def agents(db, host),
+    do:
+      db
+      |> Store.select("host_agents", @agent, "host = ?1 ORDER BY agent", [host])
+      |> Enum.map(&row/1)
+
+  @doc """
+  The oldest `limit` turns of an agent on `host` that came after the row `id`, 0 for all. The order
+  is that in which they came, so a reader that keeps the last id it read misses none.
+  """
+  @spec turns(Store.db(), String.t(), String.t(), integer, pos_integer) :: [map]
+  def turns(db, host, agent, id, limit) do
+    where = "#{@here} AND id > ?3 ORDER BY id LIMIT ?4"
+
+    for t <- Store.select(db, "host_turns", @turn, where, [host, agent, id, limit]) do
+      flags = Map.new([:mine, :cut, :is_error], &{&1, t[&1] == 1})
+      t |> Map.merge(flags) |> Map.put(:messages, JSON.decode!(t.messages))
+    end
+  end
+
+  @doc "The link's last word on a message, one row for each host it was ordered to."
+  @spec words(Store.db(), String.t()) :: [map]
+  def words(db, message),
+    do: Store.select(db, "host_messages", @message, "message = ?1 ORDER BY at, host", [message])
+
+  defp row(row) do
+    %{row | gone: row.gone == 1, lost: row.lost == 1, exited: JSON.decode!(row.exited || "[]")}
+  end
+
+  defp flat(value) when is_boolean(value), do: bit(value)
+  defp flat(value), do: value
+
+  defp bit(true), do: 1
+  defp bit(false), do: 0
+
+  defp now, do: System.system_time(:millisecond)
+end

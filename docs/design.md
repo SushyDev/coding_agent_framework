@@ -5730,6 +5730,13 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   tree sees it. It is shown with what ended last, and starts again only when `Link.Hosts.start/2`
   asks. The `restarts` prompt ("The restart budget is the healing budget") is not built yet. No
   instance starts `Link.Hosts` yet.
+- **What an instance keeps of an agent on another host** (F-891, `HostAgents.tla`,
+  `PassedOver.tla`, `Sessions.Hosts`). Three tables that only the link's transaction writes.
+  `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its
+  last start and its last end stand beside that. `host_turns` has each turn with its report, also
+  one of an older fence, which is not the agent's any more. `host_messages` has the link's last word
+  on each message. When a node comes back with a new store, an agent that may still have a process
+  there reads as `lost`, and an end goes out for it. Nothing calls these functions yet.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
