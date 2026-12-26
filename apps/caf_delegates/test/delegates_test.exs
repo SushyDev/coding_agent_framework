@@ -1190,6 +1190,21 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-943: its log gone with its process. What it said is in `Stream`'s stored fold.
+  test "a headless log lost while the report waits still gives the last reply", ctx do
+    {%{id: id, name: name, brief_uuid: u}, _fifo} = background(ctx)
+    row = session_row(ctx, name)
+    File.rm!(Path.join(Stream.dir(ctx.dir, row.session_id), "events.jsonl"))
+    kill(row.pid)
+    stream_row(ctx, id, & &1.gone)
+
+    assert {:ok, %{taken_by: "open_work", text: text}} =
+             cue_until(ctx, id, &(&1.report == "taken"))
+
+    assert text =~ "its process is gone while background work it started was still open (wait)"
+    assert text =~ "Its last reply, which is not a report:\n\ndone #{u}"
+  end
+
   # F-943: `run_delegate` at its own limit reads this.
   test "open_work names the open command and the last reply, and is nil with none open", ctx do
     {%{id: id, name: name, brief_uuid: u}, fifo} = background(ctx)
