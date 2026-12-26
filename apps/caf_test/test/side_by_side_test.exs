@@ -26,10 +26,12 @@ defmodule CodingAgentFramework.SideBySideTest do
     "crash" => """
       test "in crash", do: :ok
     """,
+    # It ends only by the command's cut: its own bound, an hour, is past any the tests give.
     "hang" => """
+      @tag timeout: 3_600_000
       test "in hang" do
         File.write!(Path.join(System.fetch_env!("STAND_IN_DIR"), "hang.pid"), System.pid())
-        Process.sleep(:infinity)
+        Process.sleep(3_600_000)
       end
     """,
     "warn" => """
@@ -110,6 +112,7 @@ defmodule CodingAgentFramework.SideBySideTest do
   test "an app's VM leads a group of its own and reads the root's consolidated protocols", ctx do
     {0, text} = run(ctx, ["green"])
     assert last(text) =~ "; all green"
+    assert text =~ ~r/^caf.test: vm cpu \d+ ms$/m
 
     [pid, group, consolidated, _apps] =
       String.split(File.read!(Path.join(ctx.dir, "green.group")))

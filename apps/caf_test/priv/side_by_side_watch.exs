@@ -10,6 +10,12 @@ defmodule CodingAgentFramework.SideBySide.Watch do
 
   def start do
     :ok = :gen_event.swap_handler(:erl_signal_server, {:erl_signal_handler, []}, {__MODULE__, []})
+    # The VM's own CPU time, for the measurement that chooses how many VMs run at once. Its
+    # line starts with `caf.test:`, so no reader of results counts it.
+    System.at_exit(fn _ ->
+      IO.puts("caf.test: vm cpu #{elem(:erlang.statistics(:runtime), 0)} ms")
+    end)
+
     spawn(fn -> read_stdin() end)
     :ok
   end
