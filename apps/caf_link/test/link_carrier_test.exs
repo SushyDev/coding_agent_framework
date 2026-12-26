@@ -255,6 +255,51 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     assert_receive {:carrier, {:hello, 3}}
   end
 
+  test "a host's three parts start again together, and what was written crosses", c do
+    me = self()
+    mode(c, :join)
+    listen(c)
+    # The group has a Link of its own, on the store of the pair's.
+    :ok = stop_supervised!(:link)
+
+    group =
+      start_supervised!(
+        {Link.Host,
+         host: "mac",
+         notify: &send(me, {:host, &1}),
+         link: Keyword.drop(c.pair.opts.link, [:host, :notify]),
+         carrier: [
+           host: c.host,
+           nc: TestHost.program!(:nc),
+           socket: c.socket,
+           reaper: nil,
+           hello: TestHost.scaled(10_000)
+         ]}
+      )
+
+    parts = fn -> for p <- [:heard, :link, :carrier], do: Link.Host.part(group, p) end
+    heard = fn -> Heard.read(Link.Host.part(group, :heard)) end
+
+    assert_receive {:host, {:carrier, {:hello, 1}}}, TestHost.scaled(5_000)
+    assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
+    assert {:ok, %{host: "mac", state: :heard}} = heard.()
+
+    # Either one that ends takes the two others with it, and the ssh of the one that dials.
+    for {part, n} <- [heard: 1, link: 2] do
+      {before, ssh} = {parts.(), pid(c)}
+      Process.exit(Link.Host.part(group, part), :kill)
+      assert_receive {:host, {:link, {:state, :up}}}, TestHost.scaled(5_000)
+      now = parts.()
+      assert Enum.all?(now, &is_pid/1)
+      assert now -- before == now
+      refute TestHost.alive?(ssh)
+      assert {:ok, %{state: :heard}} = heard.()
+
+      {:ok, [^n]} = Link.write(Link.Host.part(group, :link), [row("msg")])
+      assert_receive {:node, {:took, ^n}}, TestHost.scaled(5_000)
+    end
+  end
+
   test "HungIsShown: a node that hangs behind a live ssh is cut, and its orders come once", c do
     me = self()
     timer = &send(me, {:heard_timer, &1, &2})

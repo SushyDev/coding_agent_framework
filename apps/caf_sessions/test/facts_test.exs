@@ -139,7 +139,8 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
       {[gone], told} = due(told, now(stopped, over))
       assert gone.kind == "gone"
 
-      assert gone.body == %{"reason" => "exit 1", "exited" => ["u2"], "undelivered" => ["u3"]}
+      # It says nothing of u3, which reads undelivered: the outcome of u3's order says what it is.
+      assert gone.body == %{"reason" => "exit 1", "exited" => ["u2"]}
 
       # The next run of the name has a gone of its own.
       {facts, _} = due(told, now(Map.put(stopped, :start_order, "3:9:2"), over))
