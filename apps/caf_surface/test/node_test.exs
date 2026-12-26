@@ -658,7 +658,7 @@ defmodule CodingAgentFramework.NodeTest do
     hosts = %{"mac" => Map.put(entry, :node, %{home: node.home})}
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
     parts = CodingAgentFramework.parts(start(c))
-    {:ok, ref} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
+    {:ok, %{ref: ref}} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
     row_when(c, "mac", &up?/1)
     %{node: node, c: c, parts: parts, ref: ref}
   end
@@ -666,7 +666,7 @@ defmodule CodingAgentFramework.NodeTest do
   defp up?(row),
     do: match?(%{heard: {:ok, %{state: :heard}}, link: {:ok, %{state: :up}}}, row)
 
-  test "the end of a connection is cued, and so is the next hello", ctx do
+  test "the end of a connection is cued, and so are a dial that fails and the next hello", ctx do
     %{node: node, c: c, ref: ref} = linked(ctx)
     # From here on only what is new is heard: `Cues` has sent every cue of the first hello by the
     # time it answers this.
@@ -674,9 +674,13 @@ defmodule CodingAgentFramework.NodeTest do
     old_cues()
     {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links"])
 
+    # That the host is unheard is cued as well, 15 s after the cut. So each row here must still say
+    # that it is heard, or that cue could stand in for the one that is missing.
     stop(node)
-    cut = &match?(%{link: {:ok, %{state: :down}}, dial: {:ok, %{cuts: 1}}}, &1)
-    assert %{state: :running} = cued(c, "mac", cut)
+    cut = &match?(%{heard: {:ok, %{state: :heard}}, dial: {:ok, %{cuts: 1}}}, &1)
+    cued(c, "mac", cut)
+    failed = &(cut.(&1) and match?(%{dial: {:ok, %{last: {:no_node, _}}}}, &1))
+    row_when(c, "mac", failed)
     start(node)
     cued(c, "mac", &up?/1)
   end
