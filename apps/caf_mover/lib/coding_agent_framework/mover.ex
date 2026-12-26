@@ -1786,7 +1786,7 @@ defmodule CodingAgentFramework.Mover do
   defp bound(row), do: waits_of(row)["bound"]
 
   # The stop's last refusal, kept on the row, so a step on a cue that asks no stop still names
-  # the turn or the dialog it found.
+  # the turn, the dialog or the command it found.
   defp last_read(row) do
     blockers = List.wrap(waits_of(row)["blockers"])
 
@@ -1796,9 +1796,14 @@ defmodule CodingAgentFramework.Mover do
       %{"kind" => "stop", "refused" => refused} -> {:stop, refused}
       %{"kind" => "stop", "unknown" => why} -> {:unknown, why}
       %{"status" => status} -> {:not_idle, status}
-      nil -> nil
+      nil -> if Enum.any?(blockers, &unnamed?/1), do: {:not_idle, "shell"}
     end
   end
+
+  # The idle read said that a command runs, and nothing names it (`background/3`). Only that reading
+  # knows of it, so a step that asks no stop would else take it off the row (F-954).
+  defp unnamed?(blocker),
+    do: blocker["kind"] == "background" and not Map.has_key?(blocker, "command")
 
   # What holds the drain now, each a map with its `kind` (F-690): the rows `sending` and the
   # calls waited on, the session's background commands by its process's groups, and what the

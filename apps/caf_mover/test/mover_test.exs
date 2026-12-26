@@ -2078,6 +2078,35 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
   end
 
+  # F-954: where no group can be read, as on macOS, only the stop's idle read knows of the command.
+  # Each step reads the groups before it writes the row, so a read sees what the step before wrote.
+  test "a command that only the idle read knows of stays on the row over steps that ask no stop",
+       ctx do
+    test = self()
+
+    groups = fn _session ->
+      send(test, {:row_names, blockers(row(ctx, "main"))})
+      {:unknown, :no_proc}
+    end
+
+    again(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :groups, groups)})
+    main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "shell")
+    assert {:ok, _} = file_says(ctx, "work", "shell")
+    assert {:ok, _} = move(ctx, "main")
+    unnamed = [%{"kind" => "background", "unread" => "no_proc"}]
+    assert_receive {:row_names, ^unnamed}, scaled(20_000)
+
+    for _ <- 1..4 do
+      tick(ctx, 0)
+      assert_receive {:row_names, named}, scaled(20_000)
+      assert named == unnamed
+    end
+
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+  end
+
   # An escalated move of `main` past its deadline, held by a command only: the session file says
   # `shell`. Each turn after it has 20 s. Answers `ctx` with the `Mover`'s options, the act and
   # the process.
