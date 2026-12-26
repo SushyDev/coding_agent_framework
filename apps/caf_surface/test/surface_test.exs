@@ -1124,7 +1124,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # Options are data: the test is found by a name of its own, not by its pid.
     me = :"surface_hooks_#{System.unique_integer([:positive])}"
     Process.register(self(), me)
-    {:ok, config} = Config.new(ctx.fields ++ [tool_hooks: {Hooks, deny: "No fetches.", to: me}])
+    more = [tool_hooks: {Hooks, deny: "No fetches.", to: me}, refused_models: ["fable"]]
+    {:ok, config} = Config.new(ctx.fields ++ more)
     parts = start(config)
 
     # The hooks Claude Code would post, as the account's settings name them.
@@ -1159,6 +1160,14 @@ defmodule CodingAgentFramework.SurfaceTest do
              correction = JSON.decode!(post.("PreToolUse", "Grep"))["hookSpecificOutput"]
 
     assert correction["additionalContext"] == "Code is in src; mailbox true."
+
+    # F-915: a subagent on a model the config refuses is denied by name; any other is the app's.
+    refused = JSON.decode!(post_input.("PreToolUse", "Agent", %{"model" => "fable"}))
+
+    assert %{"permissionDecision" => "deny", "permissionDecisionReason" => "The model fable" <> _} =
+             refused["hookSpecificOutput"]
+
+    assert post_input.("PreToolUse", "Agent", %{"model" => "opus", "id" => "allowed"}) == ""
     assert post.("PreToolUse", "Read") == ""
     assert post.("PostToolUse", "Read") == ""
 

@@ -5349,15 +5349,23 @@ and a move may begin from that row in the meantime (F-461's new-3).
   its name is one of the words, upper and lower case alike. A part ends at each character that is
   no letter and no digit, so `claude-fable-5-2` and `fable[1m]` are refused, and
   `claude-opus-5-6` is not. A word that holds another character, such as `opus-5`, could never
-  match, so the start refuses the list and names the word. The answer is `{:refused, {:model_refused, name}}`, before anything
-  is written or started, at a start, a resume, a move, a refresh and `set_model`. `Sessions`
-  judges every launch, with the row's own model when a resume names none; the parts before it
-  judge too, so nothing is begun that it would refuse. A stored model that is refused leaves the
-  row and the conversation, and no other model is picked. A session that runs is not stopped. A
-  refresh away from a refused model has no old model to go back to: its way back runs the old
-  release with the new model, and the act names the old one (`model_refused`). Not covered: a word
-  Claude Code turns into a model itself, such as `best`; a person's own `/model` in the terminal;
-  a model that Claude Code's settings, its environment or an agent definition name; and a command
+  match, so the start refuses the list and names the word. The answer is
+  `{:refused, {:model_refused, name}}`, before anything is written or started, at a start, a
+  resume, a move, a refresh and `set_model`. `Sessions` judges every launch, with the row's
+  own model when a resume names none; the parts before it judge too, so nothing is
+  begun that it would refuse. A stored model that is refused leaves the row and the
+  conversation, and no other model is picked. A session that runs is not stopped. A refresh
+  away from a refused model has no old model to go back to: its way back runs the old release
+  with the new model, and the act names the old one (`model_refused`). A main session whose
+  own model is refused goes on with `resume` and a `model`, which its row keeps from then. A
+  delegate's `resume` takes none and is refused `{:model_of_a_delegate, agent}`.
+  An agent's own `Agent` call that names a refused model is denied by the `PreToolUse` hook
+  (`AgentModel`), on an instance and on a node, and the text says to leave `model` out or name
+  another. The hook sees only the call. It does not judge a call without a `model`, whose model
+  comes from the main agent, the agent's definition file or the environment, nor the agents that a
+  workflow's script starts. On an instance, a hook that gives no answer in time lets the call
+  through. Also not covered: a word Claude Code turns into a model itself, such as `best`; a
+  person's own `/model` in the terminal; a model that Claude Code's settings name; and a command
   of the app's own that starts Claude Code.
 - A delegate starts without Claude Code's built-in git instructions, which a main session
   keeps. Claude Code reads the setting as `includeGitInstructions ?? true`, so every delegate's
@@ -6354,7 +6362,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `transcript(agent, from, before, limit, raw)` | parent, child, main sessions | a page of the agent's conversation entries, as `look`'s, 20 unless `limit` (at most 100), texts cut at 2,000 characters: the newest page, then `before: older` for the page before it and `from: next` for what came since, `Transcripts.conversation/3`'s cursors (F-435); `raw: true` the bytes from byte offset `from`. A prompt carries its `widget` when it is a delivered message or a compact summary, and `typed` and `injected` when Claude Code wrote a block into it ("Widgets", F-449) |
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
 | `answer(agent, request, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
-| `resume(agent)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim |
+| `resume(agent, model)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim; `model` is a main session's only, its way on when its own model is refused (F-915) |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a parent's end answers once the claim is taken and its outcome comes as a message (F-709); a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
 | `stop_background(agent, task, ask)` | parent; the operator for any agent; the agent itself, for a command that an earlier process of its session left | ends every process of an agent's background command, or with `ask` asks the agent to (F-888, `Backgrounds.stop/5`, `BackgroundStop.tla`); an act of its own |

@@ -157,7 +157,8 @@ defmodule CodingAgentFramework.MCP do
     `label` `allow` or `deny`; or an interactive delegate's `unreadable:<agent>:<at>` prompt,
     `label` `redraw` or `interrupt`, its way out through `Sessions.answer_unreadable/5`,
     F-503c), `resume(agent)` (a delegate whose
-    process died) and `end(agent)` of a delegate (once its report is delivered; one already
+    process died; for a main session also `model`, which it runs on from then, F-915, refused
+    `{:model_of_a_delegate, agent}` for a delegate) and `end(agent)` of a delegate (once its report is delivered; one already
     stopped answers `ok{already_stopped}` with no claim, F-461; a start waiting at a usage limit,
     which the tree does not hold yet, is ended by its parent as `Delegates.waiting/2` names it
     and answers `ok{stopped}`, F-503b). Each reads the delegate's
@@ -826,8 +827,17 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "resume",
       description:
-        "Resumes a stopped agent: your delegate, another main session or its delegate. Once per state, under a claim.",
-      inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
+        "Resumes a stopped agent: your delegate, another main session or its delegate. Once per state, under a claim. " <>
+          "It runs on the model it had. When a main session's own model is refused, model_refused, " <>
+          "call it again with model. A delegate takes no model here.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          agent: @str,
+          model: %{type: "string", description: "a main session's only: the model it runs on now"}
+        },
+        required: ["agent"]
+      }
     },
     %{
       name: "end",
@@ -2414,7 +2424,7 @@ defmodule CodingAgentFramework.MCP do
          :ok <- forced_by(ctx, caller, fix),
          ctx = read_once(ctx),
          :ok <- may_fix(ctx, caller, agent, fix),
-         {:ok, by} <- fixer(ctx, agent, tool) do
+         {:ok, by} <- fixer(ctx, agent, tool, a["model"]) do
       by = %{
         state: by.state,
         check: &with(:ok <- held(fix, &1), do: by.check.(fix, &1)),
@@ -2856,6 +2866,9 @@ defmodule CodingAgentFramework.MCP do
       end
     end
   end
+
+  defp fix("resume", %{"model" => model}) when not (is_binary(model) or is_nil(model)),
+    do: {:refused, {:bad, :args}}
 
   defp fix(tool, _args), do: {:ok, String.to_existing_atom(tool)}
 
@@ -3440,8 +3453,12 @@ defmodule CodingAgentFramework.MCP do
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
   # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:
   # `act/5`'s `end` sends a main session's to `Mains`.
-  defp fixer(ctx, agent, tool) do
+  # Only a resume of a main session reads `model` (F-915): a delegate keeps its start's.
+  defp fixer(ctx, agent, tool, model) do
     case as_parent(ctx, agent) do
+      {:ok, _parent} when tool == "resume" and model != nil ->
+        {:refused, {:model_of_a_delegate, agent}}
+
       # Every fix of a delegate claims one state, read one way (F-569).
       {:ok, parent} ->
         {mod, server} = ctx.delegates
@@ -3462,7 +3479,11 @@ defmodule CodingAgentFramework.MCP do
            check: &mod.fix_check/2,
            fix: fn :resume, state ->
              with {:ok, %{name: name}} <-
-                    mod.resume_main(server, agent, state: state, timeout: @start_wait),
+                    mod.resume_main(server, agent,
+                      model: model,
+                      state: state,
+                      timeout: @start_wait
+                    ),
                   do: {:ok, %{resumed: name}}
            end
          }}

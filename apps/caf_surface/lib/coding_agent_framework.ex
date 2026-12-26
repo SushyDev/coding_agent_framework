@@ -95,7 +95,8 @@ defmodule CodingAgentFramework do
 
   use Supervisor
 
-  alias CodingAgentFramework.{AbsentMains, AccountCheck, Accounts, Acts, AppWidgets, ClaudeCLI}
+  alias CodingAgentFramework.{AbsentMains, AccountCheck, Accounts, Acts, AgentModel, AppWidgets}
+  alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.Copies
   alias CodingAgentFramework.{Delegates, Feeds, Grants, Handover}
 
@@ -2485,10 +2486,15 @@ defmodule CodingAgentFramework do
 
          pre =
            if c.role == :node do
-             NodeRules.pre_tool_use(c.tool_hooks, pid, w.runs)
+             AgentModel.pre_tool_use(
+               c.refused_models,
+               NodeRules.pre_tool_use(c.tool_hooks, pid, w.runs)
+             )
            else
+             # Outside `Background`, which turns a raise of the app's callback into a pass.
              heavy = Runs.pre_tool_use(w.runs, hooks[:pre_tool_use])
-             Mover.pre_tool_use(w.agents, Intake.Background.pre_tool_use(heavy))
+             closed = Intake.Background.pre_tool_use(heavy)
+             Mover.pre_tool_use(w.agents, AgentModel.pre_tool_use(c.refused_models, closed))
            end
 
          others = Map.take(hooks, [:post_tool_use, :stop, :session_start])
