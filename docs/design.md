@@ -5687,7 +5687,13 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   (`Link.Carrier`), under one supervisor for each host. The three start again together, since each
   would miss what another knew. A busy store ends none of them. While `Link` runs, it cuts the link,
   and the carrier dials again. When `Link` starts, it is *closed* and opens the store at a later
-  request (`Link.Side`). So no loaded minute spends a restart. No instance starts one yet.
+  request (`Link.Side`). So no loaded minute spends a restart.
+- **One host's failures stay its own** (F-891, `Link.Hosts`). It runs a `Link.Host` for each host,
+  each with the config's `restarts` as its budget. A host that spends it stays down, and so does one
+  that could not start. No supervisor counts that end (`:temporary`), so neither another host nor the
+  tree sees it. It is shown with what ended last, and starts again only when `Link.Hosts.start/2`
+  asks. The `restarts` prompt ("The restart budget is the healing budget") is not built yet. No
+  instance starts `Link.Hosts` yet.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
