@@ -243,15 +243,23 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     assert grant_end(c) == "ran"
   end
 
-  @tag grant_deadline: 50
+  # `Intake` drops a grant one window after its end, and then nobody knows how it ended. So with a
+  # short real window a slow host reads `unknown` (F-919). The test sends the timer's message.
   test "a grant not spent in its window ends expired_unused, and the call meets the classifier",
        c do
     {task, hold} = deny(c, "toolu_1", @star)
     assert {:ok, :allowed_once} = allow_once(c, hold)
     assert output(task)["retry"] == true
+    assert %{armed: false, ref: undelivered} = :sys.get_state(c.refusals).grants[hold]
     deliver(c)
+    assert %{armed: true, ref: window} = :sys.get_state(c.refusals).grants[hold]
+    assert window != undelivered
 
-    # No repeat: the window, 50 ms from delivery, passes, and Refusals ends the grant.
+    # No repeat: the window passes, and Refusals ends the grant. The delivery bound's own timer,
+    # which the delivery replaced, ends nothing.
+    send(c.refusals, {:grant, hold, undelivered})
+    assert %{armed: true} = :sys.get_state(c.refusals).grants[hold]
+    send(c.refusals, {:grant, hold, window})
     assert grant_end(c) == "expired_unused"
     assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
     assert :sys.get_state(c.intake).grants == %{}
