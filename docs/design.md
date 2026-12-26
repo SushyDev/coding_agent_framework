@@ -5683,7 +5683,10 @@ carries goes as a pointer to its file (F-155, "The launch").
   its first line holds the row's delivery mark, and its reply answers the row, never the report
   (F-627, `Delegate.tla`'s `MessageReplyNotReport`). A row queued into a turn of the chain, the
   brief's or one its own work began, leaves that turn in the chain, so a delegate that takes a
-  message in the turn that ends its work still reports (`OwnTurnReports`). A chain's turn that
+  message in the turn that ends its work still reports (`OwnTurnReports`). A compaction ends no
+  turn: Claude Code writes its summary as a user line (`isCompactSummary`) and goes on with the
+  turn it was in, so that line begins none (F-914, `Reply.tla`'s `ReportArrives`,
+  `Break_Reply_SummaryOpens`). A chain's turn that
   ended with work open is progress, which sends the parent nothing: the parent pulls it with
   `look` ("A delegate's status is pulled, not pushed", F-673). The wait has a bound: past
   `open_bound:` (default 4 h) from `Delegates`'s first
@@ -6406,7 +6409,8 @@ An interactive delegate's turn writes no `result`, so its reply is read from its
 (`Transcripts.Fold.turns/2`), and each turn that has ended (a later turn began, its session
 reads idle, or its process is gone) answers every message whose mark is in it. The mark is in
 the user line the waiter's text began a turn with, or, for a message handed to the waiter while
-a turn ran, in the `queued_command` attachment that joined that turn. `Mailbox.answered/5`
+a turn ran, in the `queued_command` attachment that joined that turn. A compaction in the turn
+leaves it one turn, its summary's line a part of it (F-914). `Mailbox.answered/5`
 stores the turn's last reply as the reply, or with the process gone in that turn and no reply,
 the notice, under the message's uuid, so one goes in per message as for a headless delegate. A
 turn a later one closed with no reply answers nothing.

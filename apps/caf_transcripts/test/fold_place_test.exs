@@ -46,6 +46,25 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
 
   defp brief, do: user("Review it. #{@mark}")
 
+  # A compaction's two lines (F-449), its summary quoting the brief, a message and a notice.
+  defp boundary do
+    line(%{
+      type: "system",
+      subtype: "compact_boundary",
+      compactMetadata: %{trigger: "auto", preTokens: 9}
+    })
+  end
+
+  defp summary do
+    quoted = "Review it. #{@mark} And this? [delivery m-9] " <> notice("T1", "tu1")
+
+    line(%{
+      type: "user",
+      isCompactSummary: true,
+      message: %{role: "user", content: "Summary:\n1. Asked:\n  #{quoted}"}
+    })
+  end
+
   defp line_gen do
     tu = member_of(~w(tu1 tu2 tu3))
     msg = member_of(~w(m1 m2 m3))
@@ -66,7 +85,9 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
           type: "attachment",
           attachment: %{type: "queued_command", prompt: notice("T1", "tu1")}
         }),
-        line(%{type: "system", subtype: "turn_duration", durationMs: 900})
+        line(%{type: "system", subtype: "turn_duration", durationMs: 900}),
+        boundary(),
+        summary()
       ]),
       bind(
         {msg, uuid, member_of(["end_turn", nil]), member_of(["Done.", "More.", " "])},
@@ -237,6 +258,78 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     end
   end
 
+  # F-914 (`Reply.tla`'s ReportArrives): the brief's turn, a turn of its own and a message's turn,
+  # each compacted before its reply. Both folds, at the end of each line and for every cut.
+  test "a turn compacted before its reply goes on, and its reply is its own" do
+    made = assistant("m1", "r0", nil, [call("tu1", "Bash", %{command: "make"})])
+    compacted = [boundary(), summary()]
+    ended = line(%{type: "system", subtype: "turn_duration", durationMs: 900})
+
+    lines =
+      [brief(), made, result("tu1", %{})] ++
+        compacted ++
+        [assistant("m2", "r1", "end_turn", [text("Done.")]), ended, user(notice("T9", "tu9"))] ++
+        compacted ++
+        [assistant("m3", "r2", "end_turn", [text("It passed.")]), user("Green? [delivery m-1]")] ++
+        compacted ++ [assistant("m4", "r3", "end_turn", [text("Yes.")])]
+
+    expected = [
+      %{marks: ["b-1"], own: false, uuid: "r1", text: "Done."},
+      %{marks: [], own: true, uuid: "r2", text: "It passed."},
+      %{marks: ["m-1"], own: false, uuid: "r3", text: "Yes."}
+    ]
+
+    whole = IO.iodata_to_binary(lines)
+    assert Enum.map(Fold.turns(whole, &marks/1), &Map.delete(&1, :closed)) == expected
+
+    # Compacted and with no reply yet, the brief's turn is open: no settle finds an end there.
+    {:ok, chain} = Fold.reply_to(IO.iodata_to_binary(Enum.take(lines, 5)), @mark)
+    assert %{reply: nil, closed: false, ended: false, at: nil} = chain
+
+    {:ok, chain} = Fold.reply_to(IO.iodata_to_binary(Enum.take(lines, 7)), @mark)
+    assert %{reply: "Done.", closed: false, ended: true, at: 0} = chain
+    assert {:ok, %{reply: "Done.", closed: true, at: 0}} = Fold.reply_to(whole, @mark)
+
+    for n <- 1..length(lines), cut <- 0..(n - 1) do
+      read = Enum.take(lines, n)
+      bytes = IO.iodata_to_binary(read)
+      {place, closed} = fold(chunks(read, [cut]), true)
+      all = Enum.map(closed, &elem(&1, 0)) ++ [Fold.open_turn(place)]
+
+      assert Enum.map(all, &{&1.marks, &1.own, &1.uuid, text(bytes, &1)}) ==
+               Enum.map(Fold.turns(bytes, &marks/1), &{&1.marks, &1.own, &1.uuid, &1.text})
+
+      # The report's turn is closed by the notice's line, the eighth, and by nothing before it.
+      assert place.at == if(n >= 8, do: 0)
+    end
+  end
+
+  # Between two turns the summary joins the one that ended: it ends no chain and begins no turn.
+  test "a compaction between two turns changes neither" do
+    bg = assistant("m1", "r1", nil, [call("tu1", "Bash", %{run_in_background: true})])
+    wait = assistant("m1", "r1", "end_turn", [text("Started.")])
+    done = assistant("m2", "r2", "end_turn", [text("Finished.")])
+    ended = line(%{type: "system", subtype: "turn_duration", durationMs: 900})
+    first = [brief(), bg, result("tu1", %{backgroundTaskId: "T1"}), wait, ended]
+    last = [user(notice("T1", "tu1")), done, ended]
+    after_it = [user("And now? [delivery m-1]")]
+    plain = IO.iodata_to_binary(first ++ last ++ after_it)
+    compacted = [boundary(), summary()]
+    lines = first ++ compacted ++ last ++ compacted ++ after_it
+    whole = IO.iodata_to_binary(lines)
+
+    assert Fold.reply_to(whole, @mark) == Fold.reply_to(plain, @mark)
+    assert {:ok, %{reply: "Finished.", ended: true, at: 1}} = Fold.reply_to(whole, @mark)
+    assert Fold.turns(whole, &marks/1) == Fold.turns(plain, &marks/1)
+
+    for cut <- 0..(length(lines) - 1) do
+      {place, closed} = fold(chunks(lines, [cut]), true)
+      assert place.at == 1
+      assert [%{i: 0, uuid: "r1"}, %{i: 1, uuid: "r2"}] = Enum.map(closed, &elem(&1, 0))
+      assert %{i: 2, marks: ["m-1"]} = Fold.open_turn(place)
+    end
+  end
+
   test "a chain whose work stays open across a cut ends where the whole text's does" do
     bg =
       assistant("m1", "r1", nil, [call("tu1", "Bash", %{command: "x", run_in_background: true})])
@@ -315,7 +408,7 @@ defmodule CodingAgentFramework.Transcripts.FoldPlaceTest do
     assert %{fold: %{message: %{}}, reply: %{}} = place.turn
 
     # Raise the version with the hash: a place of the old shape is then read again from its mark.
-    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {3, 111_201_554}
+    assert {Fold.place_version(), :erlang.phash2(shape(place))} == {4, 111_201_554}
   end
 
   defp shape(%{} = map) do

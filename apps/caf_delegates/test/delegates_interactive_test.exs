@@ -531,6 +531,28 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
   end
 
+  # F-914, `Reply.tla`'s ReportArrives: Claude Code compacts in the brief's turn and goes on. The
+  # summary's line, which quotes the brief, begins no turn. The second delegate's lines are first
+  # read by a new `Delegates`, over a row an older one left running with nothing found.
+  test "a delegate that compacted in its brief's turn has its report delivered", ctx do
+    {path, id} = running(ctx, "unit/one", 1)
+    brief = "Look.\n\n[delivery #{Table.get(ctx.dtable, id).brief_uuid}]"
+    lines(path, compacted(brief) ++ [reply("m9", "Done."), turn_end()])
+    taken? = &(&1.status == "finished" and &1.report == "taken")
+    assert {:ok, %{text: "Done.", brief_uuid: u}} = cue_until(ctx, id, taken?)
+
+    assert {:ok, %{kind: "reply", to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
+
+    {path, id} = running(ctx, "unit/two", 1)
+    :ok = :sys.suspend(ctx.delegates)
+    brief = "Look.\n\n[delivery #{Table.get(ctx.dtable, id).brief_uuid}]"
+    lines(path, compacted(brief) ++ [reply("m9", "Done too."), turn_end()])
+    assert %{status: "running", place: nil} = Table.get(ctx.dtable, id)
+    ctx = restart_with(ctx, ctx.dopts)
+    assert {:ok, %{text: "Done too.", brief_uuid: u}} = cue_until(ctx, id, taken?)
+    assert {:ok, %{kind: "reply", to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
+  end
+
   # F-269, `Delegate.tla`'s ReportTurnEnded: the report's turn started a background command
   # that runs on, so its session file reads `shell`. Claude Code writes the reply and its Stop
   # hooks' summary, and the report waits while the turn may still run: a stop is refused at
@@ -1752,6 +1774,37 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     :sys.get_state(w.delegates)
     assert {:ok, %{text: "Yes, green."}} = Mailbox.reply(w.mailbox, m)
     assert [_] = turn_notices(ctx)
+  end
+
+  # F-914: a message's turn is compacted before its reply. The build before read the summary as
+  # another turn, stored a place past the message's, closed with no reply, and never came back.
+  # Its place is of another version, so the turns are read again from the mark, and answered.
+  test "a message whose turn was compacted is answered, past an older build's place too", ctx do
+    w = with_waiter(ctx)
+    m = message(w, "Is it green?", :idle)
+    lines(w.path, compacted("Look.") ++ [Map.put(reply("m3", "Yes."), "uuid", "r-msg")])
+    assert {:ok, %{kind: "reply", text: "Yes."}} = answered(w, m)
+
+    m = message(w, "And now?", :idle)
+    :ok = :sys.suspend(w.delegates)
+    lines(w.path, compacted("Look.") ++ [Map.put(reply("m4", "Still."), "uuid", "r-two")])
+    lines(w.path, [user("Thanks.")])
+    :ok = Table.update(ctx.dtable, w.id, place: older_place(ctx, w))
+    ctx = restart_with(%{ctx | delegates: w.delegates}, w.dopts)
+    assert {:ok, %{kind: "reply", text: "Still."}} = answered(%{w | delegates: ctx.delegates}, m)
+  end
+
+  # The place of version 3 at the transcript's end: a summary's line read as any prompt's is, its
+  # mark hidden from the fold by a name of the same length.
+  defp older_place(ctx, w) do
+    bytes = File.read!(w.path)
+    read = String.replace(bytes, ~s("isCompactSummary"), ~s("hidden_from_fold"))
+    mark = "[delivery #{Table.get(ctx.dtable, w.id).brief_uuid}]"
+    marks = &Mailbox.Transport.Waiter.marks/1
+    {place, _closed} = Fold.fold_place(Fold.place(mark), read, 0, marks)
+    seam = binary_part(bytes, byte_size(bytes), -64)
+    place = Map.put(place, :read, %{offset: byte_size(bytes), seam: seam})
+    :erlang.term_to_binary({3, place})
   end
 
   # The process ends in the message's turn with no reply: the notice in its place, under its key.
@@ -3176,7 +3229,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text), reply("m1", "Done.")])
     w = %{id: id, name: name, sid: sid, path: path, mailbox: mailbox, delegates: delegates}
-    w = Map.put(w, :transcripts, ctx.dopts[:transcripts])
+    w = Map.merge(w, %{transcripts: ctx.dopts[:transcripts], dopts: opts})
 
     assert {:ok, %{report: "taken"}} =
              cue_until(
@@ -3343,6 +3396,17 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   defp user(text), do: %{"type" => "user", "message" => %{"content" => text}}
+
+  # What Claude Code writes when it compacts (F-449): the boundary, and the summary as a user line.
+  defp compacted(quoted) do
+    boundary = %{"trigger" => "auto", "preTokens" => 9}
+    summary = user("Summary:\n1. Primary Request:\n   #{quoted}")
+
+    [
+      %{"type" => "system", "subtype" => "compact_boundary", "compactMetadata" => boundary},
+      Map.put(summary, "isCompactSummary", true)
+    ]
+  end
 
   defp reply(id, text) do
     content = [%{"type" => "text", "text" => text}]

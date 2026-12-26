@@ -182,8 +182,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # it, nested ones too, or of which lines carry a mark, so a place an earlier build stored is
   # read again from its mark. 2 (F-858): marks in a hook's text and queued texts count, so a
   # place folded past one without them would leave its message unread. 3 (F-865): a place
-  # keeps the closed turns' marks (`seen`), so a later turn that quotes one gets none.
-  @place_version 3
+  # keeps the closed turns' marks (`seen`), so a later turn that quotes one gets none. 4
+  # (F-914): a compact summary begins no turn, so a place folded past one counted a turn too
+  # many, and may have closed the turn it was in with no reply. So it is raised with any change
+  # of which lines begin a turn as well.
+  @place_version 4
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -389,7 +392,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     wakes for it, so none will end to give a report.
 
   A text queued into the running turn (a waiter's `queued_command` attachment) joins it, as
-  Claude Code takes it there.
+  Claude Code takes it there. So does a compaction's summary (`isCompactSummary`), a user line
+  Claude Code writes in the middle of a turn, which goes on after it (F-914).
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> brief = ~s({"type":"user","message":{"content":"Review it. [delivery b-1]"}}\\n)
@@ -894,8 +898,15 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   # A user entry that is not a tool's result nor meta begins a turn: a person's prompt, or a
   # notification that starts one (a waiter's text, a background task's end).
+  #
+  # F-914 (`Reply.tla`'s ReportArrives): a compact summary is such a line too, and begins none.
+  # Claude Code compacts in the middle of a turn and then goes on with it, so a turn begun there
+  # would close the brief's turn with no reply, and its report would never be found.
   defp opens?(line) do
     case JSON.decode(line) do
+      {:ok, %{"isCompactSummary" => true}} ->
+        false
+
       {:ok, %{"type" => "user", "message" => %{"content" => c}} = e} ->
         e["isMeta"] != true and e["isSidechain"] != true and
           not (is_list(c) and Enum.any?(c, &match?(%{"type" => "tool_result"}, &1)))
