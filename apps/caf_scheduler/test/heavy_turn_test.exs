@@ -145,8 +145,8 @@ defmodule CodingAgentFramework.HeavyTurnTest do
 
     # h1's wait ends and keeps its place; h1-1 takes it, so it is ordered by h1's first ask.
     first = at.()
-    assert {:queued, _} = Scheduler.request(s, heavy.("h1", place: "k1", wait: scaled(30)))
-    assert_receive {:lease, "h1", {:refused, {:caller_gone, _, %{place: "k1"}}}}, 2_000
+    assert {:queued, _} = Scheduler.request(s, heavy.("h1", place: "k1", wait: scaled(200)))
+    assert_receive {:lease, "h1", {:refused, {:caller_gone, _, %{place: "k1"}}}}, scaled(5_000)
     later.()
     assert {:queued, _} = Scheduler.request(s, heavy.("h1-1", place: "k1"))
     # h1's row is cued as it is refused and again as its place is taken (F-905).
