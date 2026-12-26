@@ -196,6 +196,22 @@ be cut:
 - *While it waits for the mark*, the branch neither lands nor is released, and no removal is asked.
 - *After `gone`* the start is over. Its end was told and fetched, or the tree could not have been removed.
 
+## 7e, second commit. The mark in the code
+
+`HostGit.use_again/3` marks a use: `refs/caf/starts/<start>/use` names a blob with the number. It runs under the
+checkout's lock, as the removal does. `HostGit.remove/3` names the row's `use`, and is refused `{:used, use}`
+after a later one. The rows (`HostGit.Starts`) have a function for each step of the instance:
+
+| Function | The spec's step |
+|---|---|
+| `again/2` | `Again` |
+| `marked/3` | The answer of `Marks`. One for an older number is refused |
+| `goes_on/2` | `GoesOn`, in the transaction of `HostSeats.order/3`, which refuses a resume with no mark |
+| `stays/2` | `Stops`, in the transaction of `HostSeats.stop/3` |
+| `removing/2`, `removed/3` | `AskRemove` and the answer of `Removes` |
+
+`land/2` and `release/2` are refused `:again` while a start waits for its mark or its order.
+
 ## What was checked
 
 `bin/check-model HostSeat` (16 of 16) and `bin/check-model HostGit` (17 of 17). Each break fails on what it

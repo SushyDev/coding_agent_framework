@@ -229,8 +229,10 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert read(db, id) == %{state: "waiting", seat: true, reason: "gone"}
     commit = String.duplicate("b", 40)
     {:ok, _} = Store.transaction(db, fn -> Starts.told(db, id, commit) end)
+    marked(db, id)
 
     assert {:ok, []} = stop(db, id)
+    assert Starts.get(db, id).again == nil
     assert read(db, id) == %{state: "over", seat: false, reason: "stopped"}
     assert %{ended: ^commit, holds: true, given: false} = Starts.get(db, id)
     assert [%{id: ^id}] = HostSeats.owed(db)
@@ -264,6 +266,12 @@ defmodule CodingAgentFramework.HostSeatsTest do
     assert %{state: "over", seat: false} = read(db, id)
   end
 
+  # Its host marked the worktree's new use.
+  defp marked(db, id) do
+    {:ok, %{use: use}} = Starts.again(db, id)
+    {:ok, _} = Starts.marked(db, id, {use, :marked})
+  end
+
   test "a run that is gone gets one resume, in its seat and its session", %{db: db} do
     {id, _start} = ordered(db)
     runs(db, %{"session" => "s1"})
@@ -274,6 +282,9 @@ defmodule CodingAgentFramework.HostSeatsTest do
 
     assert order(db, id) == {:refused, :no_first}
     first = %{"uuid" => "m2", "text" => "Go on."}
+    assert order(db, id, Map.put(@at, :first, first)) == {:refused, :not_marked}
+    assert %{state: "waiting", seat: true} = read(db, id)
+    marked(db, id)
     assert {:ok, [order]} = order(db, id, Map.put(@at, :first, first))
     assert {:ok, {:start, %{resume: "s1", start_id: ^id} = start}} = Orders.read(order)
     assert start.first.uuid == "m2"
@@ -287,6 +298,7 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {id, start} = ordered(db)
     outcome(db, start, "unknown")
     gone(db)
+    marked(db, id)
     assert {:ok, [^start]} = order(db, id)
   end
 

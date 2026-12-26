@@ -595,6 +595,40 @@ defmodule CodingAgentFramework.HostGitTest do
     assert File.dir?(path)
   end
 
+  test "TreeStays: a removal of an earlier use never takes a tree that was taken up again", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    old = ended(c, c.box, row)
+    {:ok, row} = Starts.again(c.db, row.id)
+    assert row.use == 2
+    # Its answer may be lost, so it is asked twice. An older one that comes late changes nothing.
+    assert :ok = HostGit.use_again(c.box, row, opts())
+    assert :ok = HostGit.use_again(c.box, row, opts())
+    assert :ok = HostGit.use_again(c.box, %{row | use: 1}, opts())
+    assert {:refused, {:used, 2}} = HostGit.remove(c.box, old, opts())
+    assert File.dir?(path)
+
+    assert {:ok, _} = HostGit.remove(c.box, %{old | use: 2}, opts())
+    assert host_refs(c.box) == "refs/caf/starts/#{row.id}/gone"
+    assert {:refused, :gone} = HostGit.use_again(c.box, row, opts())
+  end
+
+  test "a removal goes through when the mark of a newer use never arrived", c do
+    row = ask(c, "box")
+    assert {:refused, :not_made} = HostGit.use_again(c.box, row, opts())
+    path = made(c.box, row)
+    row = ended(c, c.box, row)
+    assert {:ok, _} = HostGit.remove(c.box, %{row | use: 2}, opts())
+    refute File.exists?(path)
+  end
+
+  test "a tree whose folder is gone is not taken up again", c do
+    row = ask(c, "box")
+    path = made(c.box, row)
+    File.rm_rf!(path)
+    assert {:refused, {:path, ^path}} = HostGit.use_again(c.box, %{row | use: 2}, opts())
+  end
+
   test "a host that never answers is unknown within the bound, and is never read as empty", c do
     row = ask(c, "box")
     path = made(c.box, row)
@@ -606,6 +640,7 @@ defmodule CodingAgentFramework.HostGitTest do
           &HostGit.push_trunk(c.box, &1),
           &HostGit.push_base(c.box, row, &1),
           &HostGit.make(c.box, row, &1),
+          &HostGit.use_again(c.box, row, &1),
           &HostGit.fetch(c.box, row, &1),
           &HostGit.remove(c.box, row, &1)
         ] do

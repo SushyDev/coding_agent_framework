@@ -21,6 +21,7 @@ defmodule CodingAgentFramework.HostGit do
   | `refs/caf/starts/<start>/base` | The commit the start begins at, pushed under a name of its own |
   | `refs/caf/starts/<start>/branch` | The branch is this start's. Made and deleted in one step of git with the branch |
   | `refs/caf/starts/<start>/made` | Its worktree is whole, so an agent may have worked in it |
+  | `refs/caf/starts/<start>/use` | The number of the tree's newest use, once it was taken up again |
   | `refs/caf/starts/<start>/gone` | The start is over there: nothing of it is made again |
 
   Here, `refs/caf/hosts/<host>/<start>/<branch>` is what was fetched last. When an agent rewrote
@@ -77,6 +78,11 @@ defmodule CodingAgentFramework.HostGit do
     G show-ref --exists "$1" >/dev/null 2>&1
     case $? in 0) return 0 ;; 2) return 1 ;; esac
     say "failed read $1"
+  }
+  # Sets v to the number of the tree's newest use.
+  used() {
+    v=1; has "$m/use" || return 0
+    v=$(G cat-file blob "$m/use") || say "failed use"
   }
   finish() {
     if [ ! -e "$p/.git" ]; then
@@ -150,18 +156,33 @@ defmodule CodingAgentFramework.HostGit do
   say "head $t
   $o"
   """
-  # $u is set for a start that was given up and whose end nobody told: it goes only if no agent
-  # can have worked there.
+  # Written only upward, so a late one changes nothing after a newer one.
+  @use_again ~S"""
+  [ -e "$d" ] || say not_made
+  has "$m/gone" && say gone
+  has "$m/made" || say not_made
+  [ -e "$p/.git" ] || say path
+  used
+  if [ "$v" -lt "$u" ]; then
+    e=$(printf %s "$u" | G hash-object -w --stdin) || say "failed use"
+    G update-ref "$m/use" "$e" >&2 || say "failed use"
+  fi
+  say marked
+  """
+  # $u is the use that the order names, or `unmade` for a start that was given up and whose end nobody
+  # told: that one goes only if no agent can have worked there.
   @remove ~S"""
   over() {
     e=$(G hash-object -w --stdin </dev/null) || say "failed gone"
     { [ -z "$1" ] || printf 'delete %s %s\n' "refs/heads/$b" "$1"
-      for k in base branch made; do has "$m/$k" && printf 'delete %s\n' "$m/$k"; done
+      for k in base branch made use; do has "$m/$k" && printf 'delete %s\n' "$m/$k"; done
       printf 'create %s %s\n' "$m/gone" "$e"; } | G update-ref --stdin >&2 || say "failed branch"
   }
   has "$m/gone" && say "removed 0"
   if ! has "$m/branch"; then over ""; say "removed 0"; fi
-  if has "$m/made"; then [ -z "$u" ] || say live
+  if has "$m/made"; then
+    [ "$u" != unmade ] || say live
+    used; [ "$v" -le "$u" ] || say "used $v"
   elif [ -e "$p/.git" ]; then finish; fi
   t=$(at "refs/heads/$b") || say no_branch
   [ "$t" = "$c" ] || say "moved $t"
@@ -289,6 +310,26 @@ defmodule CodingAgentFramework.HostGit do
   end
 
   @doc """
+  `Marks`: the start goes on in its worktree, as use `row.use` of it (`Starts.again/2` wrote the number).
+  From now on the host refuses each removal that names an earlier use, also one that was given up here
+  and still runs there. Its answer goes to `Starts.marked/3`, and only then is the start ordered. After
+  `:unknown` the caller asks again with the same row.
+
+  Refused: `:gone` once the start was removed there, `:not_made` when its worktree was never whole, and
+  `{:path, path}` when the folder is no worktree any more.
+  """
+  @spec use_again(at, Starts.row(), keyword) :: :ok | refused | unknown
+  def use_again(at, row, opts) do
+    case step(at, @use_again, row, "", opts, Integer.to_string(row.use)) do
+      {:ok, "marked", _} -> :ok
+      {:ok, "gone", _} -> {:refused, :gone}
+      {:ok, "not_made", _} -> {:refused, :not_made}
+      {:ok, "path", _} -> {:refused, {:path, path(at, row)}}
+      other -> other
+    end
+  end
+
+  @doc """
   `Read`: the commit that the branch of `row`'s start is at, read on the host. A node asks once the
   agent's processes are gone. `branches` has the checkout's other branches with their commits, 50 at
   most, and `more` says how many are not listed. Some are other starts'; an agent may have made the
@@ -377,6 +418,7 @@ defmodule CodingAgentFramework.HostGit do
     * `{:dirty, some}`: changed or untracked files, counted, with the first ten;
     * `{:moved, commit}`: the branch has moved past what was fetched;
     * `{:on, branch}` or `:detached`: the worktree is not on the start's branch;
+    * `{:used, use}`: the worktree was taken up again after this order was made;
     * `:live`: the start was given up, and an agent may have worked there: its end must be told;
     * `{:no_branch, branch}` and `{:path, path}`: not what the start made.
   """
@@ -385,7 +427,9 @@ defmodule CodingAgentFramework.HostGit do
     do: removed(at, row, step(at, @remove, row, row.base, opts, "unmade"))
 
   def remove(at, row, opts) do
-    with :ok <- Starts.here(row), do: removed(at, row, step(at, @remove, row, row.ended, opts))
+    with :ok <- Starts.here(row) do
+      removed(at, row, step(at, @remove, row, row.ended, opts, Integer.to_string(row.use)))
+    end
   end
 
   defp removed(at, row, answer) do
@@ -396,6 +440,7 @@ defmodule CodingAgentFramework.HostGit do
       {:ok, "on", branch} -> {:refused, {:on, branch}}
       {:ok, "detached", _} -> {:refused, :detached}
       {:ok, "live", _} -> {:refused, :live}
+      {:ok, "used", use} -> {:refused, {:used, String.to_integer(use)}}
       {:ok, "no_branch", _} -> {:refused, {:no_branch, row.branch}}
       {:ok, "path", _} -> {:refused, {:path, path(at, row)}}
       other -> other

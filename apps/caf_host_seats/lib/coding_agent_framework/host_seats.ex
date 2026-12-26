@@ -240,10 +240,11 @@ defmodule CodingAgentFramework.HostSeats do
 
   A resume needs `first:` too, the message it begins with, as `%{"uuid" => …, "text" => …}`. It goes on
   in the session that its node told. When the process died before it told one, the first order goes out
-  again.
+  again. Either needs the mark of the worktree's new use first (`Starts.again/2`).
 
   Throws `{:refused, {:waits, reason}}`, the reason for `waits/3`: `{:commit, node}` while the node
-  runs another commit, or `{:cap, cap, agents}`. Else `{:refused, {:state, state}}` or `:no_first`.
+  runs another commit, or `{:cap, cap, agents}`. Else `{:refused, {:state, state}}` `:no_first`, or `:not_marked`
+  for a resume whose host has not answered.
   """
   @spec order(db, pos_integer, %{
           required(:cap) => pos_integer,
@@ -262,6 +263,7 @@ defmodule CodingAgentFramework.HostSeats do
 
     [[body]] = Store.query(db, "SELECT body FROM host_seats WHERE id = ?1", [id])
     own = Map.merge(%{"commit" => commit, "start_id" => id}, resume(db, row, at[:first]))
+    if row.resumed, do: with({:refused, _} = no <- Starts.goes_on(db, id), do: throw(no))
     set(db, id, state: "ordered", seat: 1, prepared: 1, reason: nil, since: nil)
     [send(db, row, "start", Map.merge(JSON.decode!(body), own))]
   end
@@ -295,7 +297,7 @@ defmodule CodingAgentFramework.HostSeats do
   def stop(db, id, how) when how in [:after_messages, :now] do
     case there!(db, id) do
       %{state: "waiting", prepared: prepared?} ->
-        if not prepared?, do: {:ok, _} = Starts.give_up_within(db, id)
+        {:ok, _} = if prepared?, do: Starts.stays(db, id), else: Starts.give_up_within(db, id)
         over(db, id, "stopped")
         []
 
