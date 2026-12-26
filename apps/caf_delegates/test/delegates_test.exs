@@ -1111,6 +1111,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # the report, and wakes. The real end is a quiet notice that wakes nobody. A person's message
   # begins no turn while the command runs: it waits for the turn the command's end begins.
   test "F-943 today: a headless report is the progress, and the real end is told quietly", ctx do
+    ctx = with_operator(ctx)
     fifo = Path.join(ctx.dir, "bg.fifo")
     {_, 0} = System.cmd(program!(:mkfifo), [fifo])
 
@@ -1146,7 +1147,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # goes to the person alone.
   test "F-943 today: a run that ends in a person's turn is never told to the parent", ctx do
     runs = start_supervised!({Agent, fn -> %{open: ["run-1"], ended: nil} end}, id: :f943_runs)
-    restart(ctx, runs: fn _name, _ms -> {:ok, Agent.get(runs, & &1)} end)
+    ctx = with_operator(ctx, runs: fn _name, _ms -> {:ok, Agent.get(runs, & &1)} end)
 
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
              Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
@@ -1165,6 +1166,22 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     for _ <- 1..3, do: cue(ctx, current(ctx))
     assert [%{reply_to: ^u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+  end
+
+  # The test's `Mailbox` and `Delegates` again, with an operator who may send to any agent.
+  defp with_operator(ctx, more \\ []) do
+    grants = Grants.new(ctx.mopts[:grants].tree, operator: "operator")
+    :ok = stop_supervised(:mailbox)
+    mopts = Keyword.put(ctx.mopts, :grants, grants)
+
+    ctx = %{
+      ctx
+      | mailbox: start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :mailbox))
+    }
+
+    Process.put(:mailbox, ctx.mailbox)
+    restart(ctx, more)
+    ctx
   end
 
   defp woke_main(ctx),
