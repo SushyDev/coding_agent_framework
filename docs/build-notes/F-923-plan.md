@@ -195,7 +195,10 @@ Each is under 500 lines and leaves `main` working.
 | 5a | The hold: its row, its ends, the claim of a fetch, the read of a lost job's end | 400 |
 | 5b | The pick, `copies`, runs that use them and ask `clean_on_link`; no service in them | 400 |
 | 6 | F-908's parts and `slow/Pool_Busy` removed | 100, and 300 removed |
-| 7 | The order of eviction, `fresh`, the sweep | 350 |
+| 7a | `copies`, and the order of eviction: copies above the number first | 200 |
+| 7b | `fresh`, the sweep of a worktree | 200 |
+
+7a stands on 5b and needs nothing of 6, so it can go in before it.
 
 ## Findings
 
