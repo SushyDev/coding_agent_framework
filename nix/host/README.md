@@ -41,7 +41,7 @@ The options, all under `services.caf-host`:
 | `home` | `/var/lib/caf` (NixOS), `/Users/caf` (darwin) | The user's home: copies, sockets, logs. The framework's `Config` takes a pool entry's `dir` only in one of these two defaults. |
 | `authorizedKeyFile` | none, required on a pool host | The framework's ssh public key, the one key that logs in as the user. |
 | `packages` | `[ ]` | The app's toolchain, in the user's profile only. |
-| `revision` | none, required on a pool host | The flake's revision, written to `/etc/caf-host/revision`. |
+| `revision` | none, required on a pool host | The flake's revision, written to `/etc/caf-host/revision`. To rebuild hosts one after the other, first give the app's `pool` both revisions (`revision: [old, new]`), and drop the old one after the last host. |
 | `postgres.enable` | `false` | The user's own PostgreSQL server, on a Unix socket only. |
 | `postgres.package` | none, required when enabled | The server, e.g. `pkgs.postgresql_17`: the app picks the major. |
 | `postgres.dataDir` | `<home>/postgres/data` | Its data directory, under the home; initdb makes it on the first start. |

@@ -332,6 +332,12 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert %{pool: false, dir: "/caf"} = c.hosts["mac"]
     refute Map.has_key?(c.hosts["mac"], :postgres)
     assert c.pool == %{revision: "0a1b2c3d", interval: 10_000, cpu: 20, level: 2}
+
+    # F-956: more than one revision, while hosts are rebuilt one after the other.
+    two = put_in(data, ["pool", "revision"], ["0a1b2c3d", "4e5f6a7b"])
+    assert {:ok, %Config{pool: pool}} = ConfigFile.read(write!(ctx, two), ctx.env)
+    assert pool.revision == ["0a1b2c3d", "4e5f6a7b"]
+
     # F-624: a pool host's room is the pool's, so it has no slot; mac, not pooled, has one.
     refute Map.has_key?(c.resources, {"slot", "pi"})
     assert c.resources[{"slot", "mac"}] == 1
@@ -370,6 +376,8 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {Map.put(data, "pool", []), {"pool", :not_an_object}},
       {pool.(%{"bounds" => 1}), {"pool.bounds", :unknown_key}},
       {pool.(%{"revision" => ""}), {"pool.revision", :not_a_string}},
+      {pool.(%{"revision" => []}), {"pool.revision", :not_a_string}},
+      {pool.(%{"revision" => ["0a1b2c3d", ""]}), {"pool.revision", :not_a_string}},
       {pool.(%{"interval" => 0}), {"pool.interval", :not_positive}},
       {pool.(%{"timeout" => "5s"}), {"pool.timeout", :not_positive}},
       {pool.(%{"expiry" => 1.5}), {"pool.expiry", :not_positive}},

@@ -31,7 +31,8 @@ defmodule CodingAgentFramework.Hosts.Measure do
   reads once.
 
   **The veto**, every reason that holds, in this order: `{:revision, read, expected}` (a host
-  behind the expected revision, or with none), `{:cpu, avg60, bound}` and `{:memory, avg60,
+  that runs none of the expected revisions, or tells none; `expected` is the pool's `revision` as
+  it was declared, a string or a list), `{:cpu, avg60, bound}` and `{:memory, avg60,
   bound}` (a Linux `some avg60` over its bound), `{:level, level, bound}` (a macOS level at or
   above its bound), and `{:unread, :psi}` or `{:unread, :level}` when the pressure could not be
   read, since a pressure nobody knows is never taken for none.
@@ -47,6 +48,10 @@ defmodule CodingAgentFramework.Hosts.Measure do
       {:linux, 4, 2, 8_192_000, 6_144_000, %{cpu: 12.5, memory: 0.1}, "abc"}
       iex> Measure.judge(m, %{revision: "def", cpu: 10.0, memory: 5.0, level: 4})
       [{:revision, "abc", "def"}, {:cpu, 12.5, 10.0}]
+      iex> Measure.judge(m, %{revision: ["def", "abc"], cpu: 20.0, memory: 5.0, level: 4})
+      []
+      iex> Measure.judge(m, %{revision: ["def", "123"], cpu: 20.0, memory: 5.0, level: 4})
+      [{:revision, "abc", ["def", "123"]}]
   """
 
   @type os :: :linux | :darwin
@@ -61,7 +66,7 @@ defmodule CodingAgentFramework.Hosts.Measure do
           revision: String.t() | nil
         }
   @type reason ::
-          {:revision, String.t() | nil, String.t()}
+          {:revision, String.t() | nil, String.t() | [String.t(), ...]}
           | {:cpu | :memory, float, number}
           | {:level, integer, integer}
           | {:unread, :psi | :level}
@@ -183,10 +188,22 @@ defmodule CodingAgentFramework.Hosts.Measure do
   @spec judge(measured, map) :: [reason]
   def judge(m, bounds) do
     revision =
-      if m.revision == bounds.revision, do: [], else: [{:revision, m.revision, bounds.revision}]
+      if expected?(m.revision, bounds.revision),
+        do: [],
+        else: [{:revision, m.revision, bounds.revision}]
 
     revision ++ pressure(m.os, m.pressure, bounds)
   end
+
+  @doc """
+  Whether the revision a host told is one the pool takes: the one, or any of a list (F-956).
+
+      iex> alias CodingAgentFramework.Hosts.Measure
+      iex> for read <- ["a", "c", nil], do: Measure.expected?(read, ["a", "b"])
+      [true, false, false]
+  """
+  @spec expected?(String.t() | nil, String.t() | [String.t(), ...]) :: boolean
+  def expected?(read, expected), do: read in List.wrap(expected)
 
   defp pressure(:linux, %{cpu: cpu, memory: memory}, _b) when is_nil(cpu) or is_nil(memory),
     do: [{:unread, :psi}]

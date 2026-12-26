@@ -236,8 +236,9 @@ defmodule CodingAgentFramework.Hosts do
 
   @doc """
   The pool's beat with `opts` over the defaults, checked whole: `{:ok, pool}` or `{:refused,
-  {:pool, key}}` for the first key out of shape. `revision` (the flake revision every pool host
-  should run, a string) is required; `interval` (ms between beats), `timeout` (the bound of
+  {:pool, key}}` for the first key out of shape. `revision` is required: the flake revision every
+  pool host should run, a string, or a list of at least one, of which each host runs any (F-956),
+  so hosts can be rebuilt one after the other; `interval` (ms between beats), `timeout` (the bound of
   one beat's shell run) and `expiry` (ms from a beat to its host's expiry, longer than the
   interval and the timeout together) and `lost` (ms a host stays expired before the
   `Scheduler` releases its leases `host_lost`, one hour by default, longer than any job's
@@ -252,6 +253,9 @@ defmodule CodingAgentFramework.Hosts do
       {:refused, {:pool, :expiry}}
       iex> CodingAgentFramework.Hosts.pool(%{})
       {:refused, {:pool, :revision}}
+      iex> {:ok, pool} = CodingAgentFramework.Hosts.pool(%{revision: ["abc", "def"]})
+      iex> pool.revision
+      ["abc", "def"]
   """
   @spec pool(map | keyword | nil) :: {:ok, map} | {:refused, {:pool, atom}}
   def pool(opts) when is_map(opts) or is_list(opts) do
@@ -262,7 +266,7 @@ defmodule CodingAgentFramework.Hosts do
       (bad = Enum.find(Map.keys(p), &(&1 not in [:revision | Map.keys(@pool)]))) != nil ->
         {:refused, {:pool, bad}}
 
-      not (is_binary(p[:revision]) and p[:revision] != "") ->
+      not revision?(p[:revision]) ->
         {:refused, {:pool, :revision}}
 
       (bad = Enum.find([:interval, :timeout, :expiry, :lost], &(not ms?.(p[&1])))) != nil ->
@@ -283,6 +287,9 @@ defmodule CodingAgentFramework.Hosts do
   end
 
   def pool(_opts), do: {:refused, {:pool, :revision}}
+
+  defp revision?([_ | _] = all), do: Enum.all?(all, &(is_binary(&1) and &1 != ""))
+  defp revision?(one), do: is_binary(one) and one != ""
 
   @doc """
   The entry `decl` as the part reaches its host (F-380). A pool host (`pool: true`) runs the
@@ -422,8 +429,8 @@ defmodule CodingAgentFramework.Hosts do
 
   `row` is its `host_beats` row (nil before its first beat, `state` `:none`); `late` once a
   beat period and its bound passed without a beat, `expired` once the expiry passed (`late`
-  stays true), as `Pool.tla`'s `age` and `hs` say; `revision` whether its last beat read the
-  pool's expected revision.
+  stays true), as `Pool.tla`'s `age` and `hs` say; `revision` whether its last beat read a
+  revision the pool expects.
   """
   @spec states(GenServer.server(), integer) :: %{String.t() => map} | {:unknown, term}
   def states(hosts, now \\ System.os_time(:millisecond)), do: call(hosts, {:states, now})
@@ -740,7 +747,7 @@ defmodule CodingAgentFramework.Hosts do
       state: state,
       late: state in [:late, :expired],
       expired: state == :expired,
-      revision: if(row.revision == expected, do: :expected, else: :behind)
+      revision: if(Measure.expected?(row.revision, expected), do: :expected, else: :behind)
     }
   end
 
