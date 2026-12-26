@@ -37,7 +37,10 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   **`host_messages`**, one row for each message and host it was ordered to, with the link's last
   `word` on it: `done`, `refused`, `unknown`, `late` (it went in after all), or nil while an order for
-  it is open. Of the outcomes, only `done` replaces `late`.
+  it is open. Of the outcomes, only `done` replaces `late`. `hand` is the number of the mark that the
+  order was written for (`model/tla/HostMail.tla`): `CodingAgentFramework.Mailbox` reads a word for
+  its own hand only. `carrier` is the message whose order had this one in its text. It has the same
+  word, from the same commits.
 
   Each change answers the cue `host_agents:<host>`, its `ids` the agents' names: the integer ids of a
   node never cross.
@@ -65,7 +68,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
            ~w(end_outcome end_reason end_fence)a
   @turn_body ~w(turn report cut size subtype is_error error)a
   @turn ~w(id host agent turn_id fence mine messages)a ++ @turn_body ++ ~w(log_offset at)a
-  @message ~w(message host agent word reason at)a
+  @message ~w(message host agent word reason at hand carrier)a
 
   @outcomes ~w(done refused unknown)
   @here "host = ?1 AND agent = ?2"
@@ -89,10 +92,16 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     agent TEXT NOT NULL, word TEXT, reason TEXT, at INTEGER NOT NULL, PRIMARY KEY (message, host));
   CREATE INDEX IF NOT EXISTS host_messages_by_agent ON host_messages (host, agent);
   """
+  # F-929, for a store that has the table already.
+  @added [host_messages: ["hand INTEGER", "carrier TEXT"]]
+  @indexes """
+  CREATE INDEX IF NOT EXISTS host_messages_carried ON host_messages (host, carrier)
+    WHERE carrier IS NOT NULL;
+  """
 
   @doc "Opens the instance's store with the three tables, before a `Link` writes them."
   @spec open(String.t()) :: {:ok, Store.db()} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added, then: @indexes)
 
   @doc """
   Moves the agent's fence to `fence`, in the transaction that writes the first order under it. A
@@ -127,9 +136,12 @@ defmodule CodingAgentFramework.Sessions.Hosts do
       Link.write(link, &Hosts.orders(&1, "mac", [order]))
 
   A `start` brings the agent's fence. A message, also the first one of a start, has no word from
-  then on (`PassedOver.tla`, rule 7). It throws a refusal, which `Link.write/2` answers, and nothing
-  is stored:
+  then on (`PassedOver.tla`, rule 7). A message may bring two more, which its order does not keep
+  (`HostMail.tla`, rule 2): `hand`, the number of its mark, and `rides`, `{uuid, hand}` of each
+  message that its text has besides its own. It throws a refusal, which `Link.write/2` answers, and
+  nothing is stored:
 
+  - `{:hand_taken, message, hand}`: an order for that hand, or a later one, was written before.
   - `{:went_in, message, host}`: the word on that message is `late` or `done`, on this host or
     another. The caller's look at the word may be older than the fact that said so.
   - `{:old_fence, now}`: a start or a message under an older fence. The node may still run the agent
@@ -140,22 +152,41 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   def orders(db, host, orders) do
     for order <- orders do
       message = message(order)
+      rides = Map.get(order, :rides, [])
 
-      with :ok <- not_in(db, message), :ok <- under(db, host, order) do
-        word(db, host, order.agent, message, nil, nil)
-        order
+      with :ok <- not_in(db, [message | Enum.map(rides, &elem(&1, 0))]),
+           :ok <- not_taken(db, host, message, order[:hand]),
+           :ok <- under(db, host, order) do
+        if message, do: open(db, host, order.agent, {message, order[:hand]}, rides)
+        Map.drop(order, [:hand, :rides])
       else
         refused -> throw(refused)
       end
     end
   end
 
-  defp not_in(_db, nil), do: :ok
+  defp not_in(db, messages) do
+    Enum.find_value(messages, :ok, fn message ->
+      with %{host: host} <- Enum.find(words(db, message), &(&1.word in ["late", "done"])),
+           do: {:refused, {:went_in, message, host}}
+    end)
+  end
 
-  defp not_in(db, message) do
-    case Enum.find(words(db, message), &(&1.word in ["late", "done"])) do
-      nil -> :ok
-      %{host: host} -> {:refused, {:went_in, message, host}}
+  defp not_taken(_db, _host, _message, nil), do: :ok
+
+  defp not_taken(db, host, message, hand) do
+    taken? = Enum.any?(words(db, message), &(&1.host == host and (&1.hand || 0) >= hand))
+    if taken?, do: {:refused, {:hand_taken, message, hand}}, else: :ok
+  end
+
+  # What this message carried under an earlier hand follows it no more.
+  defp open(db, host, agent, {message, hand}, rides) do
+    sql = "UPDATE host_messages SET carrier = NULL WHERE host = ?1 AND carrier = ?2"
+    Store.query(db, sql, [host, message])
+
+    for {m, hand, carrier} <- [{message, hand, nil} | for({m, h} <- rides, do: {m, h, message})] do
+      row = [message: m, host: host, agent: agent, at: now(), hand: hand, carrier: carrier]
+      Store.upsert(db, "host_messages", row)
     end
   end
 
@@ -291,10 +322,21 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp word(_db, _host, _agent, nil, _word, _reason), do: :ok
 
   defp word(db, host, agent, message, word, reason) do
-    row = [message: message, host: host, agent: agent, word: word, reason: reason, at: now()]
+    carried = "SELECT message FROM host_messages WHERE host = ?1 AND carrier = ?2"
     # `PassedOver.tla`, rule 8.
-    late? = Enum.any?(words(db, message), &(&1.host == host and &1.word == "late"))
-    if not (late? and word in ~w(refused unknown)), do: Store.upsert(db, "host_messages", row)
+    stays = if word in ~w(refused unknown), do: " WHERE word IS NOT 'late'", else: ""
+
+    for m <- [message | List.flatten(Store.query(db, carried, [host, message]))] do
+      row = [message: m, host: host, agent: agent, word: word, reason: reason, at: now()]
+
+      Store.insert(
+        db,
+        "host_messages",
+        row,
+        "ON CONFLICT (message, host) DO UPDATE SET agent = excluded.agent, word = excluded.word, " <>
+          "reason = excluded.reason, at = excluded.at" <> stays
+      )
+    end
   end
 
   defp set(db, host, agent, sets) do

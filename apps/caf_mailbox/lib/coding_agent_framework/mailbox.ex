@@ -196,7 +196,7 @@ defmodule CodingAgentFramework.Mailbox do
   alias CodingAgentFramework.{Acts, Grants, Inlet, Intake, Registry, Sessions, Store}
   alias CodingAgentFramework.Stream
   alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts, Widget}
-  alias CodingAgentFramework.Sessions.{Agents, Turn}
+  alias CodingAgentFramework.Sessions.{Agents, Hosts, Turn}
   alias CodingAgentFramework.Mailbox.{Ask, Table, Transport}
   alias CodingAgentFramework.Stream.Fold
 
@@ -204,6 +204,9 @@ defmodule CodingAgentFramework.Mailbox do
   # How soon a message that met a busy store is sent again while no cue comes (F-810): a
   # `sending` row holds back a move and a handover of its agent all that time.
   @repay 5_000
+  # The most a mark for a host carries in one text (F-929): a quarter of the link's longest line,
+  # which `Mailbox` does not read. A row longer than that goes alone.
+  @host_room 262_144
   # A pass's reads (F-835): each row's evidence and each addressee's look is its own task, at
   # most `@readers` at once. Each call in it has its own `@step`, and a look or a `now` row's
   # evidence makes at most two calls in sequence, so a read is killed only once it ran past
@@ -290,7 +293,11 @@ defmodule CodingAgentFramework.Mailbox do
   bounds in ms, `switch_wait:` (60 000), `switch_read_back:` (10 000) and `switch_fresh:` (30 000),
   which a config's `parts` may set; `notify_asks:` (true by default), whether an ask has its
   asker's main session push it to the operator's phone (`ask/4`, F-483), which `parts` may set
-  too.
+  too; and `hosts:`, for agents on other hosts (F-929; without it every agent is here), a map of two
+  functions. `home:` takes an agent's name and answers `:here`, `{:host, host, fence}`, or `{:unknown,
+  reason}`, which leaves its rows `queued`. It is asked often, so it must be one short read.
+  `order:` takes a host and an order for `Sessions.Hosts.orders/3`, and answers as `Link.write/2`
+  does. It runs in a task, never in this process.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -376,7 +383,8 @@ defmodule CodingAgentFramework.Mailbox do
   `{:refused, {:bad, :mode}}`. A `next_turn` row goes into the addressee's next ended turn. A
   `now` row goes into a running turn at its next tool call, as that call's hook's
   `additionalContext` (`tool_context/6`); with no tool call before the turn ends, or to an idle
-  session, it goes as a queued row does.
+  session, it goes as a queued row does. To an agent on another host a `now` row goes as a
+  `next_turn` row (F-929), and the answer says so: `{:ok, {:queued, id, :next_turn}}`.
 
   Option `:wake`: a boolean, true by default, else `{:refused, {:bad, :wake}}`. A message sent
   with `wake: false` is quiet (F-488): it never starts a turn by itself. It rides the next row
@@ -882,7 +890,8 @@ defmodule CodingAgentFramework.Mailbox do
   `%{id, from, kind, status, wake, via, sent_at}`, never its text. `wake` is false for a row sent
   with `wake: false`, which waits for the next row that wakes `to` and goes in with it. `via` is
   the transport a `sending` row went by and `sent_at` when (ms), each nil when none is written
-  (F-798). `look` and an agent's detail show them as `pending`.
+  (F-798), and `sent_at` is nil for one on its way to another host. `look` and an agent's detail show
+  them as `pending`.
 
       Mailbox.pending(mailbox, "app-main")
       #=> {:ok, [%{id: 8, from: "app-fix", kind: "msg", status: "queued", wake: false,
@@ -909,8 +918,8 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   What holds each addressee's rows now (F-503b, `Stall.tla`'s Held): for every agent with a row
-  `queued` and none `sending`, its oldest row's `id`, `from` and `since` (ms) and `why`, in
-  words: a move under way, a usage limit and whose it is (its session's, or an account's mark),
+  `queued` and none `sending`, or one on its way to another host (F-929), its oldest row's `id`,
+  `from` and `since` (ms) and `why`, in words: a move under way, a usage limit and whose it is (its session's, or an account's mark),
   a finished delegate's seat not held, the last refusal of a try (a turn running, a screen the
   `Inlet` cannot place, no waiter), or else a turn not ended. An ended agent's rows end, and are
   left out. A quiet row (`wake: false`, F-488) waits for a carrier, so it holds nothing and is
@@ -937,7 +946,8 @@ defmodule CodingAgentFramework.Mailbox do
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads do
     %{
-      topics: ~w(stream sessions delegates transcripts logins registry intake:*:*:waiters),
+      topics:
+        ~w(stream sessions delegates transcripts logins registry intake:*:*:waiters host_agents:*),
       cue: &cue/2
     }
   end
@@ -1106,8 +1116,10 @@ defmodule CodingAgentFramework.Mailbox do
   def init(opts) do
     with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          host = Keyword.fetch!(opts, :host),
-         {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), host) do
+         {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), host),
+         {:ok, hosts} <- hosts(opts[:hosts], opts[:sessions_db]) do
       s = Map.new(~w(grants stream host)a, &{&1, Keyword.fetch!(opts, &1)})
+      s = Map.put(s, :hosts, hosts)
       notify = Keyword.get(opts, :notify, fn _ -> :ok end)
       # The interactive transports' parts: the waiter with `intake:`, the typed write with
       # `inlet:`, both settled by the transcript. With neither, a main session has no transport.
@@ -1179,6 +1191,11 @@ defmodule CodingAgentFramework.Mailbox do
       {:refused, reason} -> {:stop, reason}
     end
   end
+
+  defp hosts(nil, _path), do: {:ok, nil}
+
+  defp hosts(%{home: _, order: _} = hosts, path),
+    do: with({:ok, db} <- Hosts.open(path), do: {:ok, Map.put(hosts, :db, db)})
 
   # A restart settles what it finds marked, from Stream's rows read to the end of each log; a
   # row a call took finds no call in memory, and is due again. A waiter's or typed row is settled
@@ -1255,17 +1272,22 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_boolean(wake) or {:refused, {:bad, :wake}},
          :ok <- Grants.may_message?(s.grants, from, to),
          :ok <- reachable(s, to, wake) do
+      # No tool call of an agent on another host takes a row (F-929).
+      waits? = mode == :now and match?({:host, _, _}, home(s, to))
+      goes = if waits?, do: :next_turn, else: mode
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
-      row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode), wake: wake})
+      row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(goes), wake: wake})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
+      answer = &if(waits?, do: {:ok, {:queued, &1, :next_turn}}, else: {:ok, {:queued, &1}})
 
       case put(s, row) do
         # A repeat answers as the first send did, so the sender need not tell the two apart.
         nil when is_binary(key) ->
-          {:reply, {:ok, {:queued, Table.answer(s.db, message_key(from, to, key)).id}}, s}
+          {:reply, answer.(Table.answer(s.db, message_key(from, to, key)).id), s}
 
         id ->
-          stored(s, id)
+          announce(s, id)
+          {:reply, answer.(id), s, {:continue, :settle}}
       end
     else
       refused -> {:reply, refused, s}
@@ -1867,7 +1889,7 @@ defmodule CodingAgentFramework.Mailbox do
             status: m.status,
             wake: not quiet?(m),
             via: m.via,
-            sent_at: m.sent_at
+            sent_at: if(m.via == "host", do: nil, else: m.sent_at)
           }
 
     {:reply, {:ok, rows}, s}
@@ -1919,10 +1941,13 @@ defmodule CodingAgentFramework.Mailbox do
 
   def handle_info({ref, answer}, %{hands: hands} = s) when is_map_key(hands, ref) do
     Process.demonitor(ref, [:flush])
+    {m, _after_hand} = hands[ref]
     s = handed(s, ref, answer)
 
     case written(answer) do
       {:refused, _} -> {:noreply, pass_later(s)}
+      # A link that does not answer is asked again at the timer too, not at once (F-929).
+      {:unknown, _} when m.via == "host" -> {:noreply, pass_later(s)}
       _ -> {:noreply, s, {:continue, :settle}}
     end
   end
@@ -2506,7 +2531,8 @@ defmodule CodingAgentFramework.Mailbox do
 
     applied =
       with {:ok, s} <- forced(s, read.forced),
-           {:ok, s} <- step(s, &reported/1) do
+           {:ok, s} <- step(s, &reported/1),
+           {:ok, s} <- hosted(s) do
         if read.folds == nil, do: expired(s), else: delivered(s, read)
       end
 
@@ -2516,6 +2542,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp applied(s, _raised) do
     s
     |> step(&reported/1)
+    |> passed(&hosted/1)
     |> passed(fn s -> step(s, &settle_rides/1) end)
     |> passed(&expired/1)
     |> passed()
@@ -2546,10 +2573,11 @@ defmodule CodingAgentFramework.Mailbox do
 
     handing = handing(s)
 
-    # A ride has no evidence of its own: `settle_rides/1` settles it by its carrier (F-488).
+    # A ride has no evidence of its own: `settle_rides/1` settles it by its carrier (F-488). A row
+    # to a host has the link's word, which `hosted/1` read.
     for m <- Table.open_rows(s.db),
         in_flight?(m),
-        m.via != "ride",
+        m.via not in ["ride", "host"],
         not MapSet.member?(handing, m.id) and not launching?(s, m),
         do: settle_read(s, m, read)
 
@@ -2586,6 +2614,76 @@ defmodule CodingAgentFramework.Mailbox do
     s
   end
 
+  # The rows to agents on other hosts, by the link's words (F-929, `HostMail.tla`'s Tells and
+  # Follows). Read from the store alone, so a pass whose reads failed settles them too. A row whose
+  # call to the link is under way waits for it, so no two calls for one hand are under way.
+  defp hosted(%{hosts: nil} = s), do: {:ok, s}
+
+  defp hosted(s) do
+    handing = handing(s)
+    rows = Enum.reject(Table.host_rows(s.db), &MapSet.member?(handing, &1.id))
+
+    steps(s, rows, fn m, s ->
+      # The fence first: see `Transport.Host.settle/3`.
+      agent = Hosts.agent(s.hosts.db, m.host, m.to_agent)
+      host_settled(s, m, Transport.Host.settle(m, words(s, m), agent && agent.fence))
+    end)
+  end
+
+  defp words(s, m), do: Hosts.words(s.hosts.db, m.uuid)
+
+  defp host_settled(s, _m, :keep), do: s
+  # A row in another one's text goes with that one's order.
+  defp host_settled(s, m, :ask), do: if(m.at == nil, do: order(s, m), else: s)
+
+  defp host_settled(s, m, {:queued, why}) do
+    again(s, m, why)
+    s
+  end
+
+  # First the notice, under a key of its own, then the row: a restart between the two tells it once.
+  defp host_settled(s, m, :delivered) do
+    if m.status in ["unknown", "undelivered"] do
+      read = "message #{m.id} to #{m.to_agent} was read after all."
+      host_told(s, m, "in", read <> " If you sent it again, it was read twice.")
+    end
+
+    settled(s, m, :delivered)
+    s
+  end
+
+  defp host_settled(s, m, {:unknown, why}) do
+    host_told(
+      s,
+      m,
+      "unknown",
+      "not known whether message #{m.id} to #{m.to_agent} was read: #{unknown_why(m, why)}. " <>
+        "It is not sent again. If you send it again, it can arrive twice."
+    )
+
+    write(s, m, status: "unknown", attempt: why)
+    s
+  end
+
+  defp host_settled(s, m, {:undelivered, why}) do
+    text = "message #{m.id} to #{m.to_agent} was not read. Send it again if it is still needed."
+    host_told(s, m, "out", text)
+    write(s, m, status: "undelivered", attempt: why)
+    s
+  end
+
+  defp unknown_why(m, :given_up), do: "#{m.to_agent} was given up on #{m.host} before it answered"
+  defp unknown_why(m, nil), do: "host #{m.host} could not tell"
+  defp unknown_why(m, why), do: "host #{m.host} could not tell (#{why})"
+
+  defp host_told(s, m, word, text) do
+    with false <- m.kind in ["reply", "notice", "answer"],
+         to when is_binary(to) <- sender(s, m) do
+      row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
+      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:host-#{word}:" <> m.uuid)))
+    end
+  end
+
   # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued` `deliver_bound:`
   # ms after it was stored is `undelivered` once no process of its addressee runs (F-458): a
   # seat not held, a limit, no transport. A turn that works for hours keeps its rows, which go
@@ -2619,9 +2717,21 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The deliver bound gives up on a row only while no process of its addressee runs: the agent
   # row is gone, not running, or names no process (F-458, `Delivery.tla`'s Expire).
+  # On another host (F-929) also while its process runs, for a row which that run refused: only
+  # another run gets it, and none may come. With its host not known, a process of it may run.
   defp expirable?(s, m) do
-    srow = Agents.get(s.agents, m.to_agent)
-    not (srow != nil and Agents.running?(srow) and is_integer(srow.pid))
+    case home(s, m.to_agent) do
+      :here ->
+        srow = Agents.get(s.agents, m.to_agent)
+        not (srow != nil and Agents.running?(srow) and is_integer(srow.pid))
+
+      {:host, host, fence} ->
+        agent = Hosts.agent(s.hosts.db, host, m.to_agent)
+        not lives_there?(agent, fence) or refused_there?(m, agent)
+
+      {:unknown, _} ->
+        false
+    end
   end
 
   # An attempt a refusal stored as JSON is kept as that value, not as a string of it, as the
@@ -2661,6 +2771,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     # A held message not yet told wakes the pass at its held bound.
     dues = dues ++ for(m <- told_due(s, held_now(s, now)), do: m.created_at + s.held_bound)
+    dues = dues ++ for(m <- away_due(s), do: m.updated_at + s.held_bound)
 
     case dues do
       [] -> %{s | expiry: nil}
@@ -2945,7 +3056,20 @@ defmodule CodingAgentFramework.Mailbox do
   defp drain_word?(m),
     do: m.from_agent == @framework and match?("drain:" <> _, key(m.reply_to))
 
+  # Where the agent runs (F-929): `hosts:`' `home:`, and here with none. A pass's reads ask nothing
+  # of a host, so their map has no `hosts`.
+  defp home(%{hosts: %{home: home}}, to), do: home.(to)
+  defp home(_s, _to), do: :here
+
   defp target(s, to, folds, drain_word \\ false) do
+    case home(s, to) do
+      :here -> target_here(s, to, folds, drain_word)
+      {:host, _host, _fence} = there -> there
+      {:unknown, _why} -> :home_unknown
+    end
+  end
+
+  defp target_here(s, to, folds, drain_word) do
     srow = s.agents |> Agents.get(to) |> Agents.unheld(div(now(), 1000))
 
     cond do
@@ -3000,9 +3124,9 @@ defmodule CodingAgentFramework.Mailbox do
     waking = Enum.reject(Table.open_rows(s.db), &quiet?/1)
 
     for {to, rows} <- Enum.group_by(waking, & &1.to_agent),
-        not Enum.any?(rows, &(&1.status == "sending")),
+        not Enum.any?(rows, &(&1.status == "sending" and &1.via != "host")),
         oldest = Enum.min_by(rows, & &1.created_at),
-        why = hold_cause(s, to, oldest, at),
+        why = Enum.find_value(rows, &way_cause/1) || hold_cause(s, to, oldest, at),
         into: %{},
         do: {to, %{why: why, since: oldest.created_at, id: oldest.id, from: oldest.from_agent}}
   end
@@ -3019,8 +3143,41 @@ defmodule CodingAgentFramework.Mailbox do
           MapSet.put(told, m.id)
       end
 
+    told =
+      for m <- away_due(s), now >= m.updated_at + s.held_bound, reduce: told do
+        told ->
+          away_notice(s, m, now)
+          MapSet.put(told, {:away, m.id})
+      end
+
     %{s | told_held: told}
   end
+
+  # A host that is not heard gives no word, and nothing bounds that (F-929). So the sender of a
+  # message on its way is told once, from its mark on. `updated_at` is the mark's time, or that of
+  # the link's last answer that differed.
+  defp away_due(s) do
+    for %{status: "sending", via: "host", kind: kind} = m <- Table.open_rows(s.db),
+        kind in [nil, "msg"] and not quiet?(m),
+        not MapSet.member?(s.told_held, {:away, m.id}),
+        do: m
+  end
+
+  defp away_notice(s, m, now) do
+    host_told(
+      s,
+      m,
+      "away",
+      "message #{m.id} to #{m.to_agent} is on its way to host #{m.host}, which has not answered " <>
+        "for #{div(now - m.updated_at, 1000)} s. It may still be read, or be read already. If you " <>
+        "send it again, it can arrive twice."
+    )
+  end
+
+  defp way_cause(%{status: "sending", via: "host"} = m),
+    do: "message #{m.id} is on its way to host #{m.host}, which has not answered yet"
+
+  defp way_cause(_row), do: nil
 
   defp told_due(s, held) do
     for %{status: "queued", kind: kind} = m <- Table.open_rows(s.db),
@@ -3041,6 +3198,25 @@ defmodule CodingAgentFramework.Mailbox do
 
   # Why `target/3` and the transports leave a row queued, in the order `target/3` reads them.
   defp hold_cause(s, to, oldest, at) do
+    case home(s, to) do
+      :here -> cause_here(s, to, oldest, at)
+      {:host, host, fence} -> cause_there(s, host, fence, oldest)
+      {:unknown, why} -> "its host is not known: #{Store.text(why)}"
+    end
+  end
+
+  defp cause_there(s, host, fence, oldest) do
+    agent = Hosts.agent(s.hosts.db, host, oldest.to_agent)
+
+    cond do
+      ended_there?(agent, fence) -> nil
+      refused_there?(oldest, agent) -> "its last try was refused: #{oldest.attempt}"
+      not lives_there?(agent, fence) -> "no process of it is known to run on host #{host}"
+      true -> "it has not been handed on yet"
+    end
+  end
+
+  defp cause_here(s, to, oldest, at) do
     srow = s.agents |> Agents.get(to) |> Agents.unheld(div(at, 1000))
     limit = Agents.limit(srow)
 
@@ -3131,6 +3307,7 @@ defmodule CodingAgentFramework.Mailbox do
     s
   end
 
+  defp deliver(s, _rows, :home_unknown), do: s
   defp deliver(s, _rows, :not_started), do: s
   defp deliver(s, _rows, :moving), do: s
   defp deliver(s, _rows, :limited), do: s
@@ -3212,6 +3389,112 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
+  # An agent on another host (F-929): an order on its link, while a run of it lives there and did not
+  # refuse the row. One mark is under way, as for any addressee. The node holds the order until the
+  # turn has ended, so no turn is read here. A brief or a word to go on goes with its start's order,
+  # and what is behind it waits for that start. An end there ends the rows, whenever they were stored:
+  # its time is another clock's.
+  defp deliver(s, rows, {:host, host, fence}) do
+    m = carrier(rows)
+    agent = Hosts.agent(s.hosts.db, host, hd(rows).to_agent)
+
+    cond do
+      Enum.any?(rows, &(in_flight?(&1) or &1.kind in ["brief", "resume"])) ->
+        s
+
+      ended_there?(agent, fence) ->
+        why = ended_why(Map.put(agent, :session_id, agent.session))
+        for m <- rows, do: end_row(s, m, why)
+        s
+
+      m == nil or not lives_there?(agent, fence) or refused_there?(m, agent) ->
+        s
+
+      true ->
+        mark_there(s, m, host, agent)
+    end
+  end
+
+  defp ended_there?(agent, fence),
+    do: agent != nil and agent.fence == fence and agent.status in ["refused", "ended"]
+
+  defp lives_there?(agent, fence) do
+    agent != nil and agent.fence == fence and Agents.running?(agent) and not agent.gone and
+      not agent.lost
+  end
+
+  # Whether the row's last mark was for the run that the agent has now. Such a row is due again only
+  # because that run refused it, so another run may take it and this one never will.
+  defp refused_there?(m, agent) do
+    agent != nil and m.host == agent.host and m.fence == agent.fence and m.run == run(agent)
+  end
+
+  # A run may have no name, and that is not "no mark".
+  defp run(agent), do: agent.run || ""
+
+  # `HostMail.tla`'s Marks: the row and those in its text, in one commit, then the order.
+  defp mark_there(s, m, host, agent) do
+    case framed(s, m) do
+      {:ok, text} ->
+        {_text, rides} = with_rides(s, m, text, @host_room)
+        mark = [status: "sending", via: "host", session_id: nil, attempt: nil]
+        mark = mark ++ [host: host, fence: agent.fence, run: run(agent)]
+        mark = mark ++ [sent_at: Transport.Host.held()]
+        rows = [{m, nil} | Enum.map(rides, &{&1, m.id})]
+
+        Store.transaction(s.db, fn ->
+          for {r, at} <- rows, do: Table.update(s.db, r.id, mark ++ [at: at, hand: r.hand + 1])
+        end)
+
+        for {r, _at} <- rows, do: announce(s, r.id)
+        order(s, Table.get(s.db, m.id))
+
+      {:refused, why} ->
+        tried(s, m, why)
+        s
+    end
+  end
+
+  # `HostMail.tla`'s Asks: the order of the row's hand, its text made again from the rows marked with
+  # it. The link takes a hand once, so it is asked until the hand is in the table.
+  defp order(s, m) do
+    mine? = &(&1.id == m.id or (&1.via == "host" and &1.at == m.id))
+    rows = Enum.filter(Table.open_rows(s.db), mine?)
+
+    texts =
+      for r <- rows, {:ok, text} <- [framed(s, r)] do
+        if r.id == m.id, do: text, else: Transport.Waiter.text(text, r.uuid)
+      end
+
+    if length(texts) == length(rows) do
+      body = %{"uuid" => m.uuid, "text" => Enum.join(texts, "\n\n")}
+      order = %{agent: m.to_agent, kind: "message", fence: m.fence, body: body, hand: m.hand}
+      order = Map.put(order, :rides, for(r <- rows, r.id != m.id, do: {r.uuid, r.hand}))
+      ask = s.hosts.order
+      hand_on(s, m, fn -> ask.(m.host, order) end, &ordered/3)
+    else
+      # The app's frame took each text at the mark and refuses one now.
+      tried(s, m, {:bad, :frame})
+      pass_later(s)
+    end
+  end
+
+  # Only the table says that the order was written. One refusal is for good, and says that it was
+  # not: a line longer than the link takes. The rows in its text go without it.
+  defp ordered(_s, _m, {:ok, _}), do: :ok
+
+  defp ordered(s, m, {:refused, {:too_large, size, most}} = refused) do
+    text = "not delivered: message #{m.id} to #{m.to_agent} takes #{size} bytes on the link to "
+    host_told(s, m, "out", text <> "host #{m.host}, which takes #{most}. Send a shorter one.")
+    write(s, m, status: "undelivered", attempt: refused)
+    back = [status: "queued", via: nil, at: nil, sent_at: nil, run: nil, attempt: :carrier]
+    for r <- Table.host_rows(s.db), r.via == "host" and r.at == m.id, do: write(s, r, back)
+  end
+
+  defp ordered(s, m, {_refused_or_unknown, why}), do: tried(s, m, why)
+
+  defp tried(s, m, why), do: if(m.attempt != Store.text(why), do: write(s, m, attempt: why))
+
   # Both times are wall-clock milliseconds, so within the end's own millisecond the order is
   # not known. A brief there waits: a later start's brief may follow its end that closely, and
   # a start's own brief cannot go unsent and its start end within one millisecond (a refused
@@ -3274,6 +3557,8 @@ defmodule CodingAgentFramework.Mailbox do
     drow = delegate(s, to)
 
     cond do
+      # An end there answers each row as it is read (`deliver/3`).
+      home(s, to) != :here -> :ok
       Agents.ended?(srow) and later_start?(s, to, srow) -> :ok
       Agents.ended?(srow) or ending?(srow, drow) -> {:refused, {:ended, said(to, srow, drow)}}
       wake == false and unwoken?(s, to, drow) -> {:refused, {:finished, said(to, srow, drow)}}
@@ -3683,8 +3968,9 @@ defmodule CodingAgentFramework.Mailbox do
   # text in its place; `m`'s mark comes last, where its transport puts it, and each row is found
   # by its own mark. While a brief or a word to go on is due, or is `m`, only the quiet rows
   # ahead of `m` ride: that turn's answer is the report. A ride whose frame is refused is left
-  # due; a mark of another row may carry it.
-  defp with_rides(s, m, text) do
+  # due; a mark of another row may carry it. With `room`, the first rides that fit in that many
+  # bytes with `text` go, and the others stay due.
+  defp with_rides(s, m, text, room \\ nil) do
     due = for r <- Table.open_rows(s.db), r.to_agent == m.to_agent, r.status == "queued", do: r
     report? = Enum.any?([m | due], &(&1.kind in ["brief", "resume"]))
 
@@ -3695,9 +3981,17 @@ defmodule CodingAgentFramework.Mailbox do
           {:ok, framed} <- [framed(s, r)],
           do: {r, Transport.Waiter.text(framed, r.uuid)}
 
+    rides = if room, do: fitting(rides, room - byte_size(text)), else: rides
     {ahead, behind} = Enum.split_with(rides, fn {r, _} -> ahead?(r, m) end)
     text = Enum.map_join(ahead, &(elem(&1, 1) <> "\n\n")) <> text
     {text <> Enum.map_join(behind, &("\n\n" <> elem(&1, 1))), Enum.map(rides, &elem(&1, 0))}
+  end
+
+  defp fitting(rides, room) do
+    rides
+    |> Enum.scan({nil, 0}, fn {_, text} = r, {_, used} -> {r, used + 2 + byte_size(text)} end)
+    |> Enum.take_while(fn {_, used} -> used <= room end)
+    |> Enum.map(&elem(&1, 0))
   end
 
   # The order `Table.open_rows/1` picks in: a row made due again first, then the oldest.

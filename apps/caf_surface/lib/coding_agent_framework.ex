@@ -2972,6 +2972,7 @@ defmodule CodingAgentFramework do
           sessions: pid.(:sessions),
           delegate: &Delegates.Work.delegate(w.seats, &1),
           marked: &Logins.marked(pid.(:logins), &1, timeout: 5_000),
+          hosts: mail(c, pid),
           notify: notify}
        end},
       {:delegates,
@@ -3468,6 +3469,19 @@ defmodule CodingAgentFramework do
     end
 
     if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}, {:stuck_links, stuck}]
+  end
+
+  # F-929: how the mail reaches agents on other hosts, nil when no host has a node. Every agent is
+  # still here. The links start after the mail, so they are found at each call.
+  defp mail(c, pid) do
+    if HostLinks.hosts(c.hosts) != [] do
+      order = fn host, order ->
+        write = &Link.write(&1, fn db -> Sessions.Hosts.orders(db, host, [order]) end)
+        HostLinks.ask(pid.(:links), host, write)
+      end
+
+      %{home: fn _name -> :here end, order: order}
+    end
   end
 
   # F-891: the logins lent to the hosts with a node, and no part when none is.
