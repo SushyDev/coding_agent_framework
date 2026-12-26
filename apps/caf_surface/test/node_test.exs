@@ -13,6 +13,7 @@ defmodule CodingAgentFramework.NodeTest do
   alias CodingAgentFramework.{Config, HeadlessStandIn, Host, HostLinks, Link, LinkPair, Logins}
   alias CodingAgentFramework.{Accounts, Accounts.Declared, Acts, Accounts.LiveKeys, Prompts}
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
+  alias CodingAgentFramework.Watch
 
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
   defmodule Rules do
@@ -477,14 +478,15 @@ defmodule CodingAgentFramework.NodeTest do
   # What an instance needs beside its hosts, once one of them has a node.
   defp noded(hosts), do: [hosts: hosts, pool: %{revision: "abc"}, commit: "c1"]
 
-  test "an instance that lends a login has two parts more, and is refused a loan of none", ctx do
+  test "an instance that lends a login has three parts more, and is refused a loan of none",
+       ctx do
     lend = ["work"]
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(lending(lend)))
     parts = order(start(c))
     # A node's host is a pool host, which has a beat.
-    assert Enum.sort(parts -- @before_split) == [:lender, :links, {:beat, "mac"}]
-    # Last, so its end restarts no other part.
-    assert List.last(parts) == :links
+    assert Enum.sort(parts -- @before_split) == [:lender, :links, :stuck_links, {:beat, "mac"}]
+    # Last but for their detector, so their end restarts no other part.
+    assert Enum.take(parts, -2) == [:links, :stuck_links]
 
     fields = Map.from_struct(c)
 
@@ -815,6 +817,8 @@ defmodule CodingAgentFramework.NodeTest do
 
     # A person reads it and passes over it. The link comes up again and takes what is behind it.
     {:ok, fact} = CodingAgentFramework.refused_fact(c.instance, "mac")
+    symptom = shown(parts, "open")
+    assert symptom.state == "stuck_link:mac:#{fact.node}:#{fact.n}"
     assert %{reason: {:not_ordered, "d2", 1}, row: %{"agent" => "d2", "about" => 2}} = fact
     pass = &CodingAgentFramework.pass_fact(c.instance, "mac", &1, "sam")
     at = Map.take(fact, [:node, :n])
@@ -822,6 +826,7 @@ defmodule CodingAgentFramework.NodeTest do
     assert pass.(at) == {:ok, fact.n}
     row_when(c, "mac", &up?/1)
     assert CodingAgentFramework.refused_fact(c.instance, "mac") == {:ok, nil}
+    assert shown(parts, "passed").id == symptom.id
     assert pass.(%{at | n: fact.n + 1}) == {:refused, :not_stuck}
     # Asked again, it is the same act.
     assert pass.(at) == {:ok, fact.n}
@@ -839,6 +844,13 @@ defmodule CodingAgentFramework.NodeTest do
     assert CodingAgentFramework.refused_fact(c.instance, "box") == no
     assert CodingAgentFramework.passed_facts(c.instance, "box", 1) == no
     assert CodingAgentFramework.pass_fact(c.instance, "box", at, "sam") == no
+  end
+
+  # The one symptom of the link, once the `Watch` has it with this status.
+  defp shown(parts, status) do
+    read = fn -> Watch.read(parts.watch, kind: "stuck_link") end
+    {:ok, [symptom]} = await(read, &match?([%{status: ^status}], &1))
+    symptom
   end
 
   test "a fact goes to the tables of its kind, and one of no kind is refused", ctx do

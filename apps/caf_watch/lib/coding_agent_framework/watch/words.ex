@@ -90,6 +90,8 @@ defmodule CodingAgentFramework.Watch.Words do
       "d1's account is near its weekly limit, and another account has more room."
       iex> Words.symptom("drain_blocked", "d1")
       "d1's move waits past its bound on what it started; the symptom names it."
+      iex> Words.symptom("stuck_link", "host:mac")
+      "The link to host mac is stuck at a fact this instance can't take: read it, and pass over it."
       iex> Words.symptom("mcp_dropped", "d1")
       "d1 shows a symptom of kind mcp_dropped."
   """
@@ -121,6 +123,11 @@ defmodule CodingAgentFramework.Watch.Words do
 
   def symptom("drain_blocked", target),
     do: "#{target}'s move waits past its bound on what it started; the symptom names it."
+
+  def symptom("stuck_link", target) do
+    host = String.replace_prefix(target, "host:", "host ")
+    "The link to #{host} is stuck at a fact this instance can't take: read it, and pass over it."
+  end
 
   def symptom(kind, target), do: "#{target} shows a symptom of kind #{kind}."
 

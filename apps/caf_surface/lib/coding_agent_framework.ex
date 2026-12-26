@@ -31,7 +31,7 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `links`, `reconnects`, `feed_agents`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`,
+  `stuck_links`, `links`, `reconnects`, `feed_agents`, `node_build`, `handover`, `pane_watch`, `ends`, `mcp_http`, `mcp`,
   `follows`, `services`, `runs_results`, `runs_drain`, `runs_follow`, `jobs`, …, `scheduler_drain`,
   `scheduler`, …,
   `intake_drain`, `intake_http`.
@@ -115,7 +115,7 @@ defmodule CodingAgentFramework do
   }
 
   alias CodingAgentFramework.{Backgrounds, HostLinks, Link, LoginEvents, Logins, PaneWatch, Waits}
-  alias CodingAgentFramework.{Records, RepoActs}
+  alias CodingAgentFramework.{Records, RepoActs, StuckLinks}
 
   alias CodingAgentFramework.{
     Cues,
@@ -1930,6 +1930,7 @@ defmodule CodingAgentFramework do
       limits: Limits.reads(),
       stuck_backgrounds: StuckBackgrounds.reads(),
       hooks_silent: HooksSilent.reads(),
+      stuck_links: StuckLinks.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
@@ -3369,9 +3370,9 @@ defmodule CodingAgentFramework do
       ] ++ [reconnects(w, host, every)] ++ links(c, w, notify)
   end
 
-  # F-891: the links to the hosts with a node, and no part when none has one. Last of all, so its
-  # own end restarts no other part. Any other part's restart starts it again, and its rows are in
-  # the store. Each host has the config's `restarts` for itself, and its end is counted nowhere.
+  # F-891: the links to the hosts with a node, and no part when none has one. Last of all but its
+  # detector (F-925), so its own end restarts no other part. Any other part's restart starts it
+  # again, and its rows are in the store. Each host has the config's `restarts` for itself, and its end is counted nowhere.
   defp links(c, w, notify) do
     told = fn event -> if cue = HostLinks.cue(event), do: notify.(cue), else: :ok end
 
@@ -3380,7 +3381,12 @@ defmodule CodingAgentFramework do
        hosts: HostLinks.options(c, w.db, pid.(:reaper), told), restarts: c.restarts, notify: told}
     end
 
-    if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}]
+    stuck = fn pid ->
+      links = pid.(:links)
+      {StuckLinks, read: fn -> HostLinks.read(links) end, watch: pid.(:watch)}
+    end
+
+    if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}, {:stuck_links, stuck}]
   end
 
   # F-891: the logins lent to the hosts with a node, and no part when none is.

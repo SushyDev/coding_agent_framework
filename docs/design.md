@@ -1422,7 +1422,7 @@ gone from it is recovered, all still listed fails the verify. No partial report 
 (`StuckAfterReport`). And `hooks_silent` (`HooksSilent`): the newest tool call in an agent's
 transcript older than a bound with no `Intake` row of its session written since, shown only;
 it reads a transcript's last part again only once `Transcripts.offset/4` moved (F-299).
-Both read at the tree's `interval` as well as at their cues (F-190): a hung command writes
+These two read at the tree's `interval` as well as at their cues (F-190): a hung command writes
 nothing to the stream, so no cue would read its group again. Not built: `mcp_dropped` (F-183's
 new-2).
 
@@ -1433,6 +1433,7 @@ The first remedies on this shape, decided (F-180's new-6), each a small unit:
 | `stuck_background` | a delegate whose report was taken while Claude Code still lists a background task of it, and a process group of its process used no CPU time for a bound, read from `/proc` on Linux; on macOS it reads `unknown`, never stuck (F-184) | end that group by its record (its leader's pid and start time); its outcome read from the next `background_tasks_changed`; no partial report; off by default (shown only) until a run on Linux records the group's shape, since a quiet stdio MCP server spawned the same way would read as stuck; an operator turns it on with `remedies:` | once per state |
 | `absent_main` | a declared main session whose process is gone while the tree runs | one resume through `Mains` under the `Scheduler` | once per absence; a second absence within a bound is a `remedy` prompt |
 | `hooks_silent` | a tool call the transcript shows with no `Intake` row of its session within a bound (F-184) | none: shown only | — |
+| `stuck_link` | the link to a host that is stuck at a fact this instance can't take (F-925, `StuckLinks`) | none: a person passes over the fact (`pass_fact/4`) | — |
 | `mcp_dropped` | an agent's MCP connection gone | none yet: shown only | — |
 | `limited` | an account's usage limit ("Usage limits", F-181) | `press_stop`, `go_on`, `move` | as "Usage limits" says |
 
@@ -2452,7 +2453,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
-| `links` | the instance's links to other hosts (`HostLinks`, F-891) | none; an app reads `host_links/1` again |
+| `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | none yet |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
@@ -5840,6 +5841,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   login reads as `unknown` until it changes on its host. None of these holds up a later order.
   The pass ends the connection: the facts behind that one were dropped, and the node sends them again
   after a hello.
+  A person learns of it from the symptom `stuck_link` (`StuckLinks`), one for each such fact. Each new
+  connection tries the fact again, so the symptom stays while the link is down or up. It passes once
+  the link is past the fact, the node has another store, or the host has no node any more.
 - **What an instance keeps of an agent on another host** (F-891, `HostAgents.tla`,
   `PassedOver.tla`, `Sessions.Hosts`). Three tables that only the link's transaction writes.
   `host_agents` has the agent's state, from its node's `agent` facts alone. The outcomes of its
