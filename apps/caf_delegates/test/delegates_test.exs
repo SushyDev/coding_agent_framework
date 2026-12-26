@@ -1107,6 +1107,69 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{mu}"]
   end
 
+  # F-943, today's code: the first result that names the brief comes with a command open. It is
+  # the report, and wakes. The real end is a quiet notice that wakes nobody. A person's message
+  # begins no turn while the command runs: it waits for the turn the command's end begins.
+  test "F-943 today: a headless report is the progress, and the real end is told quietly", ctx do
+    fifo = Path.join(ctx.dir, "bg.fifo")
+    {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "bg go")
+
+    assert {:ok, %{report: "taken", text: report}} =
+             cue_until(ctx, id, &(&1.status == "finished"))
+
+    assert report == "done #{u}"
+    assert %{background: %{tasks: [_]}} = stream_row(ctx, id, &(&1.background.tasks != []))
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    assert %{status: "queued"} = Mailbox.Table.get(ctx.mtable, m)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
+
+    for line <- ["end\n", "init\n", "end\n"], do: File.write!(fifo, line)
+    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+
+    {:ok, _} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        if turn_notices(ctx) != [], do: {:ok, :told}
+      end)
+
+    assert [%{to_agent: "main", wake: 0, text: text}] = turn_notices(ctx)
+    assert text =~ "the command ended"
+    assert [%{reply_to: ^u, kind: "reply"}] = woke_main(ctx)
+  end
+
+  # F-943, today's code: a run of its is no work of the stream's fold. The report is taken with
+  # the run open, a person's message begins a turn, the run ends there, and that turn's reply
+  # goes to the person alone.
+  test "F-943 today: a run that ends in a person's turn is never told to the parent", ctx do
+    runs = start_supervised!({Agent, fn -> %{open: ["run-1"], ended: nil} end}, id: :f943_runs)
+    restart(ctx, runs: fn _name, _ms -> {:ok, Agent.get(runs, & &1)} end)
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
+
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", name, "And now?")
+    {:ok, _} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    Agent.update(runs, fn _ -> %{open: [], ended: nil} end)
+    {:ok, %{uuid: mu}} = Mailbox.status(ctx.mailbox, m)
+
+    {:ok, _} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        if Enum.any?(rows(ctx), &(&1.reply_to == mu)), do: {:ok, :answered}
+      end)
+
+    for _ <- 1..3, do: cue(ctx, current(ctx))
+    assert [%{reply_to: ^u, kind: "reply"}] = Enum.filter(rows(ctx), &(&1.to_agent == "main"))
+  end
+
+  defp woke_main(ctx),
+    do: Enum.filter(rows(ctx), &(&1.to_agent == "main" and &1.wake == 1))
+
   # Delegate.tla's StartAgain: a start idempotent per branch.
   test "a second start of a branch answers its live delegate; one gone with no report starts again",
        ctx do

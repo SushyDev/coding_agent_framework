@@ -777,6 +777,50 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "finished", report: "taken", resumes: 0} = Table.get(ctx.dtable, id)
   end
 
+  # F-943, today's code. The brief's turn leaves work open, a person writes, and the work ends
+  # inside the person's turn.
+  for kind <- [:command, :subagent] do
+    test "F-943 today: a #{kind} that ends in a person's turn leaves the report to the bound",
+         ctx do
+      {id, name, u, path} = open_turn(ctx, unquote(kind))
+      open_seen(ctx, id)
+      queued = %{"type" => "queued_command", "prompt" => task_done("b-1", "tu-1")}
+
+      lines(path, [
+        user("Is it green?"),
+        %{"type" => "attachment", "attachment" => queued},
+        reply("m2", "Green: all 12 tests pass."),
+        turn_end()
+      ])
+
+      assert {:ok, %{ended_outside: true}} =
+               Fold.reply_to(File.read!(path), "[delivery #{u}]")
+
+      for _ <- 1..3, do: cue_read(ctx)
+      :sys.get_state(ctx.delegates)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+      Agent.update(ctx.clock, &(&1 + 14_399_000))
+      for _ <- 1..3, do: cue_read(ctx)
+      :sys.get_state(ctx.delegates)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+      Agent.update(ctx.clock, &(&1 + 1_000))
+
+      assert {:ok, %{taken_by: "open_work", text: text}} =
+               cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
+
+      assert text =~ "Delegate #{name} has no report: its turn ended with background work still"
+      assert text =~ "which is not a report:\n\nThe suite is still running"
+      refute text =~ "Green"
+    end
+  end
+
+  # F-943, today's code: a run of its that is open does not hold the report.
+  test "F-943 today: an interactive report is taken with a run of its open", ctx do
+    runs = fn _name, _ms -> {:ok, %{open: ["run-1"], ended: nil}} end
+    w = with_waiter(%{ctx | dopts: ctx.dopts ++ [runs: runs]})
+    assert %{status: "finished", report: "taken", text: "Done."} = Table.get(ctx.dtable, w.id)
+  end
+
   # F-622, `Delegate.tla`'s `absorbed` and EndHasWayOut. The brief's turn ended with its work
   # open, then the work ended while a turn outside the chain ran (a typed message's or a
   # person's prompt, which start no chain turn). Its notice joined that turn, so no turn of the
@@ -1059,8 +1103,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # The brief's turn of an interactive delegate: a `Bash` call in the background, its result
-  # naming its task, and a reply that waits on it, then the turn-end line.
-  defp open_turn(ctx) do
+  # naming its task, and a reply that waits on it, then the turn-end line. With `:subagent`, the
+  # work is a subagent in the background.
+  defp open_turn(ctx, kind \\ :command) do
     assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
              Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.",
                interactive: true
@@ -1071,7 +1116,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     input = %{"command" => "mix test", "description" => "mix test", "run_in_background" => true}
-    call = %{"type" => "tool_use", "id" => "tu-1", "name" => "Bash", "input" => input}
+
+    {tool, started} =
+      case kind do
+        :command -> {"Bash", %{"backgroundTaskId" => "b-1"}}
+        :subagent -> {"Agent", %{"status" => "async_launched", "agentId" => "b-1"}}
+      end
+
+    call = %{"type" => "tool_use", "id" => "tu-1", "name" => tool, "input" => input}
     result = %{"type" => "tool_result", "tool_use_id" => "tu-1", "content" => "Started."}
 
     lines(path, [
@@ -1079,7 +1131,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       %{"type" => "assistant", "message" => %{"id" => "m0", "content" => [call]}},
       %{
         "type" => "user",
-        "toolUseResult" => %{"backgroundTaskId" => "b-1"},
+        "toolUseResult" => started,
         "message" => %{"content" => [result]}
       },
       Map.put(
@@ -1091,6 +1143,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     ])
 
     {id, name, u, path}
+  end
+
+  # `Delegates` has read the brief's turn as one that ended with work open.
+  defp open_seen(ctx, id) do
+    {:ok, _} =
+      await(fn ->
+        cue_read(ctx)
+        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+      end)
   end
 
   defp turn_end, do: %{"type" => "system", "subtype" => "turn_duration", "durationMs" => 900}
