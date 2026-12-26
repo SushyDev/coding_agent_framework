@@ -342,8 +342,10 @@ After the starts that wait, a pass does the steps of git that others are due (`H
 there.
 
 **For 7h:** one act of a person, "ask the host again", for `kept`, `moved` and a `lost` with a known end. Until then
-nothing asks the host again after those. For a `moved` one the act has to say which commit becomes the end: the
-one that was told, or the one that was fetched. That is not decided.
+nothing asks the host again after those. For a `moved` one the act names the commit that becomes the end. It must be one of the
+two on the row, the one told or the one fetched. There is no default, and any other is refused by name. The panel
+shows both. The act never deletes the one not chosen: its branch or ref stays until a person removes it. If the told
+one lacks commits that only the fetched one has, the answer says how many.
 
 **Limit.** A host that is off costs each start that is due a step one failed connection in
 each pass.
@@ -370,7 +372,11 @@ one. Each names the agent, the host, the branch, the parent, why, and the commit
   the `Watch` clears only what it asked a person for. A kind that is shown only is never asked.
 - *A step that keeps failing* is no symptom. Its row says so, with the time it began.
 
-**For 7h too:** a person's act that clears a `host_tree_gone`.
+**For 7h too:** a person's act that clears a `host_tree_gone`, and the cue `host_agents:<host>` for the host that was
+left when a person gives a start up.
+
+*No order's body is printed.* The link's process builds it. Two tests: the store refuses the order after its body was
+built, and the link crashes after it wrote one. Neither the log nor the row has the brief.
 
 ## What was checked
 

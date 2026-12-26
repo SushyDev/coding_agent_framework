@@ -639,6 +639,42 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     assert %{got: ^tip, holds: false, removal: "gone"} = Starts.get(c.db, id)
   end
 
+  test "an order that the store does not take prints no brief, nor puts one on the row", c do
+    id = asked(c, "a")
+    # It breaks after the order's body was built, in the link's process.
+    Store.query(c.db, "ALTER TABLE link_orders RENAME TO elsewhere", [])
+
+    log =
+      capture_log(fn ->
+        moves(c)
+        changed("mac", "a")
+      end)
+
+    assert %{state: "waiting", seat: false, reason: ~s(["order",) <> _ = why} =
+             HostSeats.get(c.db, id)
+
+    refute why =~ @brief
+    refute log =~ @brief
+  end
+
+  test "a link that crashes after it wrote an order prints no brief", c do
+    asked(c, "a")
+    idle = moves(c)
+    changed("mac", "a")
+    idle(idle)
+    link = Agent.get(c.known, & &1["mac"].link)
+    down = Process.monitor(link)
+
+    log =
+      capture_log(fn ->
+        send(link, {:"$gen_call", {self(), make_ref()}, :no_such_call})
+        assert_receive {:DOWN, ^down, :process, _, _}, scaled(20_000)
+      end)
+
+    assert log =~ "no_such_call"
+    refute log =~ @brief
+  end
+
   test "a pass that crashes prints no brief, and the next one goes on", c do
     id = asked(c, "a")
     {:ok, crash} = Agent.start_link(fn -> true end)
