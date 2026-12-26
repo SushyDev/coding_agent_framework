@@ -45,6 +45,12 @@ defmodule CodingAgentFramework.Mover do
   operator's `cancel/3` ends it refused. A move held by a background command is not given up
   at its deadline once it escalated: it waits on a person, and says so.
 
+  **A turn past that deadline** (F-926, `Mover.LateTurn`, `Move.tla`'s TurnBound). A command's end
+  begins a turn, which holds the escalated move too. It has a bound of its own (`late_turn:`), kept
+  on the row with the turn's name, so a restart reads it and the next turn gets its own. At the
+  bound the stop is asked once more, and its reading decides: a turn still there ends the move, and
+  the act says how long it held. A move that went on has `late_turns` in its act's detail.
+
   **A command that only waits is ended** (F-888, `Mover.Cuts`, `cuts:`). Past the bound, when only
   background commands of a main session hold its move, each step asks whether all of them only
   wait. If so, the framework holds their waits, tells the agent and ends them, before it would
@@ -80,8 +86,9 @@ defmodule CodingAgentFramework.Mover do
   **How each failure settles**, the session running on one account, never two and never none:
 
   - a drain or a stop not done by the move's deadline (`timeout:`, while the old process still
-    runs) and not held by a background command it escalated: the move is given up, the session
-    runs on on its account, the act `failed`;
+    runs) and not held by a background command it escalated, or a later turn of an escalated move
+    past its own bound (`late_turn:`): the move is given up, the session runs on on its account,
+    the act `failed`;
   - the operator's cancel during the drain (`cancel/3`): the act `failed`, reason
     `{:canceled, by}`, and the session runs on on its account;
   - the old process ending by itself during the move: the move goes on from the copy;
@@ -247,7 +254,10 @@ defmodule CodingAgentFramework.Mover do
   `Sessions.resume/6` a move asks), `launches:` (2 by default: how many steps that may launch
   run at once on the host, F-687), `timeout:`
   (ms, 30 min by default), `drain:` (ms, 10 min by default: the drain's bound, past which a
-  move still held escalates once, F-690), `groups:` (a function of a process record `%{pid,
+  move still held escalates once, F-690), `late_turn:` (ms, 5 min by default: the bound of each turn
+  that holds an escalated move past its deadline, F-926), `transcripts:` (a `Transcripts`, which
+  names that turn; without it each such turn has what is left of the first one's bound, unless a
+  step found only commands between them), `groups:` (a function of a process record `%{pid,
   start}` answering `StuckBackgrounds.Groups.read/3`'s answer: the session's background
   commands; without it a background command is named only by the stop's idle read), `commands:`
   (a function of an agent's name answering `Backgrounds.running/3`'s answer: the task and the
