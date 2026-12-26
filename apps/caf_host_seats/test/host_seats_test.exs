@@ -324,11 +324,87 @@ defmodule CodingAgentFramework.HostSeatsTest do
     {:ok, [ends]} = stop(db, id)
     outcome(db, ends, "unknown", "deadline")
     assert HostSeats.unsure(db) == []
-    # As the node's `left` fact writes it.
-    left = ~s(["left",3,"alive"])
-    Store.query(db, "UPDATE host_agents SET end_reason = ?1", [left])
+    left = left(db, id)
     assert [{%{id: ^id, seat: true}, ^left}] = HostSeats.unsure(db)
     assert {:ok, %{state: "over"}} = HostSeats.word(db, id)
+  end
+
+  # As the node's `left` fact writes it.
+  defp left(db, id) do
+    left = ~s(["left",3,"alive"])
+    Store.update(db, "host_seats", id, doubt: left)
+    left
+  end
+
+  defp passed(db, fact) do
+    fact = Map.merge(%{n: 1, agent: "a", fence: 1, body: %{}, order: nil}, fact)
+    {:ok, [], _, _} = Store.transaction(db, fn -> HostSeats.passed(db, "mac", fact) end)
+  end
+
+  defp given_up(db) do
+    {id, start} = ordered(db)
+    {:ok, [ends]} = write(db, &HostSeats.give_up(&1, id))
+    {id, start, ends}
+  end
+
+  # `ask/3` refuses a second start of a name on a host it is still on. The rows keep apart anyway.
+  defp second(db) do
+    assert ask(db, want("a")) == {:refused, {:still_there, "mac"}}
+    {:ok, row} = ask(db, want("a", host: "box"))
+    Store.update(db, "host_seats", row.id, host: "mac")
+    {:ok, [start]} = order(db, row.id, %{@at | cap: 2})
+    {row.id, start}
+  end
+
+  test "a doubt of a start that was given up outlives the end of a newer one", %{db: db} do
+    {old, _start, ends} = given_up(db)
+    outcome(db, ends, "unknown", "deadline")
+    left = left(db, old)
+    {new, start} = second(db)
+    outcome(db, start, "done", nil, fence: 3)
+    {:ok, [ends]} = stop(db, new)
+    outcome(db, ends, "done", nil, fence: 3)
+    assert %{state: "over", seat: false} = read(db, new)
+    assert [{%{id: ^old, seat: true, state: "given_up"}, ^left}] = HostSeats.unsure(db)
+    assert {:ok, %{seat: false}} = HostSeats.word(db, old)
+  end
+
+  test "a doubt of one start frees no seat of another of its name", %{db: db} do
+    {old, _start, _ends} = given_up(db)
+    {new, start} = second(db)
+    outcome(db, start, "done", nil, fence: 3)
+    {:ok, [ends]} = stop(db, new)
+    outcome(db, ends, "unknown", "deadline", fence: 3)
+    passed(db, %{kind: "turn", fence: 3})
+    assert HostSeats.word(db, old) == {:refused, :not_unsure}
+    assert [{%{id: ^new}, ~s(["passed","turn"])}] = HostSeats.unsure(db)
+    assert {:ok, _} = HostSeats.word(db, new)
+    assert %{seat: true} = read(db, old)
+  end
+
+  test "a fact passed over leaves a doubt, also of a start that was given up", %{db: db} do
+    {id, _start, ends} = given_up(db)
+    passed(db, %{kind: "done", order: Map.put(ends, :n, 2)})
+    assert [{%{id: ^id}, ~s(["passed","end"])}] = HostSeats.unsure(db)
+    # The node told its one word on that end.
+    runs(db, %{})
+    assert [_] = HostSeats.unsure(db)
+    assert {:ok, %{seat: false}} = HostSeats.word(db, id)
+    assert {:ok, _} = ask(db, want("a"))
+  end
+
+  test "a later word of the node on the agent ends a doubt, but not that of its gone", %{db: db} do
+    {id, start} = ordered(db)
+    passed(db, %{kind: "done", order: Map.put(start, :n, 1)})
+    assert [{_, ~s(["passed","start"])}] = HostSeats.unsure(db)
+    runs(db, %{})
+    assert HostSeats.unsure(db) == []
+    assert HostSeats.word(db, id) == {:refused, :not_unsure}
+    passed(db, %{kind: "gone"})
+    runs(db, %{"status" => "stopped"})
+    assert [{_, ~s(["passed","gone"])}] = HostSeats.unsure(db)
+    passed(db, %{kind: "late", body: %{"message" => "m"}})
+    assert [{_, ~s(["passed","gone"])}] = HostSeats.unsure(db)
   end
 
   test "a give-up lets the agent go on elsewhere, and keeps the seat", %{db: db} do

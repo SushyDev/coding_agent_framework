@@ -13,6 +13,7 @@ is accepted.
 | 7d | The instance's record of a start: its reason to wait, seat, fence, order, resume and give-up. The answer to "where is this agent" | `HostSeat.tla` |
 | 7e | The process that moves those rows: push, worktree, order, fetch, one resume, release, removal | both |
 | 7g | Between 7e and 7f: the node runs the project's `setup:` in a new worktree (below) | decided there |
+| 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each | `HostSeat.tla`, rule 9 |
 | 7f | `start_delegate` with `host:`, its end, and its report to the parent | – |
 
 Until 7c, the text of an `unknown` end says that the process may still run on that host.
@@ -138,7 +139,7 @@ in the instance's store. It is functions on a table. The process that calls them
 
 ## 7d, second part. What the node tells, and what a person says
 
-The same module moves the rows on. `apply_fact/4` and `lost/3` go into the link in place of those of
+The same module moves the rows on. `apply_fact/4`, `lost/3` and `passed/3` go into the link in place of those of
 `Sessions.Hosts`, and call them first. So the seat moves in the commit that keeps the fact.
 
 | What comes | The start |
@@ -158,6 +159,11 @@ The same module moves the rows on. `apply_fact/4` and `lost/3` go into the link 
   branch is in `owed/1`, which 7e's process works off.
 - *A give-up moves the fence twice.* The row of the host that is left gets the next number, and the new start
   the one after it. So the mail settles what was on its way there before the new start is asked for.
+- *Why a host can't say* whether a process runs is on the start's own row, `doubt`, by the fact's fence.
+  `host_agents` has one row for a name, so a newer start would overwrite it, or lend its own. `passed/3` goes
+  into the link too.
+- *A name that was given up on a host* can't be asked for there again until its end is told (`still_there`):
+  the node would refuse it while the old process lives.
 - *A resume* needs a first message from the caller, and goes on in the session that the node told. A process
   that died before it told one gets the first order again.
 
@@ -167,8 +173,6 @@ The same module moves the rows on. `apply_fact/4` and `lost/3` go into the link 
   why: `store_lost`, `passed`, or `left` with the tries. A symptom needs a process that writes it to the
   `Watch`, so 7e's process does. It must be there before 7f. The same goes for a `head` that is `held`.
 - *`Starts.told/3`* is called for a `head`, once `Again` is split: only then does the row say which run counts.
-- *A host that a person removed* (`HostSeat.tla`, rule 9) is not in the record yet. Its rows keep their seats
-  until a word on each, so no seat is given twice. What is missing is the one act that closes them all.
 - A test that a crash prints no order's body: 7e has the first process that holds one.
 
 ## What was checked

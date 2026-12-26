@@ -20,6 +20,11 @@ defmodule CodingAgentFramework.HostSeats do
   - `resumed`: the start had its one resume.
   - `lost`: the node lost its store while the agent was ordered there. What that node says of it counts
     no more, and only a person's word frees the seat (`word/2`).
+  - `doubt`: why this instance can't say that the process still runs, or that it is gone; or nil. It is
+    of this start alone, by its fence: `host_agents` has one row for a name, whose newest start
+    overwrites what an older one left. It is `["end", reason]` after an end that was `unknown`,
+    `["left", tries, reason]` once the node gave up on ending the process, and `["passed", what]` after
+    a person passed over a fact.
 
   An agent's name is unique among the starts of all hosts that wait or are ordered. `ask/3` checks the
   names and the parent's cap of this host too, through two functions of the caller, in the transaction
@@ -29,8 +34,8 @@ defmodule CodingAgentFramework.HostSeats do
   The order's body has the agent's brief, so no function but `order/3` reads it, and no row that is
   answered has it. It names an account and never holds a login.
 
-  What a node tells moves the rows in the link's own transaction: `apply_fact/4` and `lost/3` are for
-  the `apply:` and `lost:` of `CodingAgentFramework.Link`. They call the functions of the same names in
+  What a node tells moves the rows in the link's own transaction: `apply_fact/4`, `lost/3` and
+  `passed/3` are for the `apply:`, `lost:` and `passed:` of `CodingAgentFramework.Link`. They call the functions of the same names in
   `CodingAgentFramework.Sessions.Hosts` first, so a link takes them in place of those.
 
   `order/3`, `stop/3` and `give_up/2` answer orders, for the function of
@@ -46,12 +51,13 @@ defmodule CodingAgentFramework.HostSeats do
   alias CodingAgentFramework.Store
 
   @flags ~w(seat prepared resumed lost)a
-  @columns ~w(id host agent project branch parent state reason since fence ending at)a ++ @flags
+  @columns ~w(id host agent project branch parent state reason since fence ending doubt at)a ++
+             @flags
   @schema """
   CREATE TABLE IF NOT EXISTS host_seats (id INTEGER PRIMARY KEY, host TEXT NOT NULL,
     agent TEXT NOT NULL, project TEXT NOT NULL, branch TEXT NOT NULL, parent TEXT NOT NULL,
     state TEXT NOT NULL, reason TEXT, since INTEGER, seat INTEGER NOT NULL DEFAULT 0,
-    fence INTEGER NOT NULL, ending TEXT, prepared INTEGER NOT NULL DEFAULT 0,
+    fence INTEGER NOT NULL, ending TEXT, doubt TEXT, prepared INTEGER NOT NULL DEFAULT 0,
     resumed INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL,
     at INTEGER NOT NULL);
   CREATE UNIQUE INDEX IF NOT EXISTS host_seats_name ON host_seats (agent)
@@ -78,6 +84,7 @@ defmodule CodingAgentFramework.HostSeats do
           seat: boolean,
           fence: pos_integer,
           ending: String.t() | nil,
+          doubt: String.t() | nil,
           prepared: boolean,
           resumed: boolean,
           lost: boolean,
@@ -126,7 +133,8 @@ defmodule CodingAgentFramework.HostSeats do
   of this host has it; and `holding:`, one of `db` and the parent, its agents on this host as
   `holding/2` answers them. Both run in this transaction, so they read `db` alone.
 
-  Refused: `{:taken, host}`, `:here` for this one; `{:cap, cap, holders}`; `{:bad, field}`; and
+  Refused: `{:taken, host}`, `:here` for this one; `{:still_there, host}` while a start of that name was
+  given up on the same host and its end is not told, since the node would refuse the new one; `{:cap, cap, holders}`; `{:bad, field}`; and
   `{:held, row}` while another start holds the branch.
   """
   @spec ask(db, map, keyword) :: {:ok, row} | {:refused, term}
@@ -139,6 +147,7 @@ defmodule CodingAgentFramework.HostSeats do
     with {:ok, _} <- Orders.read(%{kind: "start", body: whole}) do
       Store.transaction(db, fn ->
         with :ok <- free(db, ask.agent, taken),
+             :ok <- left_there(db, ask.host, ask.agent),
              :ok <- within(holding(db, ask.parent) ++ holding.(db, ask.parent), cap),
              {:ok, start} <- Starts.ask_within(db, Map.delete(ask, :work)) do
           now = now()
@@ -164,6 +173,13 @@ defmodule CodingAgentFramework.HostSeats do
     case select(db, "agent = ?1 AND #{@wanted}", [agent]) do
       [row] -> {:refused, {:taken, row.host}}
       [] -> if taken.(db, agent), do: {:refused, {:taken, :here}}, else: :ok
+    end
+  end
+
+  defp left_there(db, host, agent) do
+    case select(db, "host = ?1 AND agent = ?2 AND state = 'given_up'", [host, agent]) do
+      [] -> :ok
+      _ -> {:refused, {:still_there, host}}
     end
   end
 
@@ -342,18 +358,21 @@ defmodule CodingAgentFramework.HostSeats do
     resume and keeps its seat;
   - the node refused the start as it runs another commit: it waits again and keeps its seat, so no other
     passes it. Refused for another reason, it is over. With an end behind it, that end decides;
-  - an outcome that is `unknown` changes nothing: the process may run.
+  - an outcome that is `unknown` frees nothing: the process may run. That of an end is the row's `doubt`,
+    and so is `left`.
 
   A fact of a start that is `lost` changes nothing here.
   """
   @spec apply_fact(db, String.t(), String.t(), map) :: {:ok, [], [map]} | {:refused, term}
   def apply_fact(db, own, host, fact) do
     with {:ok, _, _} = answer <- Hosts.apply_fact(db, own, host, fact) do
-      where = "host = ?1 AND agent = ?2 AND fence = ?3 AND #{@there} AND lost = 0"
-      for row <- select(db, where, [host, fact.agent, fact.fence]), do: told(db, row, fact)
+      for %{lost: false} = row <- there(db, host, fact), do: told(db, row, fact)
       answer
     end
   end
+
+  defp there(db, host, %{agent: agent, fence: fence}),
+    do: select(db, "host = ?1 AND agent = ?2 AND fence = ?3 AND #{@there}", [host, agent, fence])
 
   defp told(db, row, %{kind: "done", order: %{kind: "end"}}), do: over(db, row.id, "ended")
 
@@ -371,10 +390,25 @@ defmodule CodingAgentFramework.HostSeats do
     do: again(db, row, "gone", resumed: 1)
 
   defp told(db, row, %{kind: "gone"}), do: over(db, row.id, "gone")
+
+  # The first doubt stays: it may be one that a person has to know of.
+  defp told(db, %{doubt: nil} = row, %{kind: "unknown", order: %{kind: "end"}, body: body}),
+    do: set(db, row.id, doubt: ["end", body["reason"]])
+
+  defp told(db, row, %{kind: "left", body: body}),
+    do: set(db, row.id, doubt: ["left", body["tries"], body["reason"]])
+
+  # The node says how the agent is, so what was passed over is made up for. An end and a `gone` are told
+  # once, so nothing makes up for those.
+  defp told(db, %{doubt: "[\"passed\"," <> _ = doubt} = row, %{kind: "agent"}) do
+    if JSON.decode!(doubt) not in [["passed", "end"], ["passed", "gone"]],
+      do: set(db, row.id, doubt: nil)
+  end
+
   defp told(_db, _row, _fact), do: :ok
 
   defp again(db, row, reason, more),
-    do: set(db, row.id, [state: "waiting", reason: reason, since: now()] ++ more)
+    do: set(db, row.id, [state: "waiting", reason: reason, since: now(), doubt: nil] ++ more)
 
   @doc """
   `Sessions.Hosts.lost/3`, and each agent that was ordered on `host` reads as `lost` (`Lose`). It keeps
@@ -387,29 +421,46 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   @doc """
+  `Sessions.Hosts.passed/3`, and the `doubt` of the start that the fact was of, also one that was given
+  up. What passed over a message's outcome, or a `late` message, says nothing of the process.
+  """
+  @spec passed(db, String.t(), map) :: {:ok, [], [map], map}
+  def passed(db, host, fact) do
+    if what = what(fact) do
+      about = fact[:order] || fact
+      for row <- there(db, host, about), do: set(db, row.id, doubt: ["passed", what])
+    end
+
+    Hosts.passed(db, host, fact)
+  end
+
+  defp what(%{order: %{kind: "message"}}), do: nil
+  defp what(%{order: %{kind: kind}}), do: kind
+  defp what(%{kind: kind}) when kind in ~w(late done refused unknown), do: nil
+  defp what(%{kind: kind}), do: kind
+
+  @doc """
   The starts that wait for a person, each with why its host can't say whether the process still runs:
 
   - `store_lost`: the node lost its store;
-  - `passed`: a person passed over a fact of the agent (`Sessions.Hosts.passed/3`);
-  - `["left", tries, reason]`, as text: the node tried to end the process, and gave up.
+  - else its `doubt`, but for an end that is `unknown`: the node goes on ending that process, and tells
+    `gone` or `left`.
   """
   @spec unsure(db) :: [{row, String.t()}]
   def unsure(db) do
     for row <- select(db, "#{@there} ORDER BY id", []),
-        why = why(row, Hosts.agent(db, row.host, row.agent)),
+        why = why(row),
         do: {row, why}
   end
 
-  defp why(%{lost: true}, _agent), do: "store_lost"
-  defp why(_row, %{lost: true}), do: "passed"
-  defp why(_row, %{end_outcome: "unknown", end_reason: "[\"left\"," <> _ = why}), do: why
-  defp why(_row, _agent), do: nil
+  defp why(%{lost: true}), do: "store_lost"
+  defp why(%{doubt: "[\"end\"," <> _}), do: nil
+  defp why(%{doubt: doubt}), do: doubt
 
   @doc """
   A person looked on the host: nothing of this agent runs there now (`Word`). The start is over, and its
   seat is free. Refused `:not_unsure` while its node still answers for it, so that no seat is given away
-  under a live process. The word counts for a start that `unsure/1` names, and after an end that is
-  `unknown`.
+  under a live process: the word counts for a start that is `lost` or has a `doubt`.
   """
   @spec word(db, pos_integer) :: {:ok, row} | {:refused, term}
   def word(db, id) do
@@ -419,9 +470,7 @@ defmodule CodingAgentFramework.HostSeats do
           {:refused, {:no_start, id}}
 
         %{state: state} = row when state in ["ordered", "given_up"] ->
-          agent = Hosts.agent(db, row.host, row.agent)
-
-          if why(row, agent) != nil or agent.end_outcome == "unknown",
+          if row.lost or row.doubt != nil,
             do: {:ok, over(db, id, "word")},
             else: {:refused, :not_unsure}
 
