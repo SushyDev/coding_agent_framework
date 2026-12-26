@@ -1338,6 +1338,9 @@ defmodule CodingAgentFramework.Runs.Remote do
         "refused " <> _ = last -> Follow.ended(st.follow, st.run, "refused", last)
         _ -> :ok
       end
+    else
+      # Nobody follows the run past this line: its copies are free once its jobs are (F-923).
+      Jobs.release(st.jobs, st.run)
     end
 
     last(st.conn, unknown(st, line))

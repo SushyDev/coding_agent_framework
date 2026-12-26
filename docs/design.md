@@ -4114,7 +4114,12 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   `{:clean, {:not_numbered, name}}`. No name an agent, a main or a service gives a copy has that
   form, so a release never cleans the copy of a service that an older release started. A job's row
   names its copy (`copy` in `jobs`); a row without one runs in the copy its `name` names
-  (`Jobs.Table.copy/1`). No run takes a numbered copy yet. The
+  (`Jobs.Table.copy/1`). A run holds one numbered copy of a host over all its jobs there,
+  their compares and their fetches (`Jobs.hold/4`, `Jobs.Holds`): the copy is free once the run ended
+  and none of its jobs is open, or `:hold_bound` (30 minutes) after its last job and the last
+  process that worked for it. A job that ends by a stop, a timeout or a loss marks its copy before
+  its end is written. A fetch from a copy its run no longer holds is refused by how the hold
+  ended. No run takes a numbered copy yet. The
   workstation runs jobs and services in a copy too, under the framework home, so build outputs
   and a service's files stay apart from the agent's edits on every host, by one path of code.
   Two runs on one copy take turns at the sync, so neither starts on half of the other's files;

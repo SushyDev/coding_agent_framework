@@ -45,7 +45,7 @@ defmodule CodingAgentFramework.Jobs.Table do
   its `name` names, as every row did before: `copy/1` reads either.
   """
 
-  alias CodingAgentFramework.Jobs.History
+  alias CodingAgentFramework.Jobs.{History, Holds}
   alias CodingAgentFramework.Store
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
@@ -175,11 +175,11 @@ defmodule CodingAgentFramework.Jobs.Table do
     |> Enum.sort_by(& &1.id)
   end
 
-  @doc "Opens (and creates) the file at `path`, with the table and `run_history` (F-369)."
+  @doc "Opens (and creates) the file at `path`, with the table, `run_history` (F-369) and `holds` (F-923)."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path),
     do:
-      Store.open(path, @schema <> History.schema(),
+      Store.open(path, @schema <> History.schema() <> Holds.schema(),
         added: [jobs: @added],
         then: @live_key <> @start_reads <> @settle_reads <> @run_read
       )
@@ -356,7 +356,8 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @doc """
   The copies of `host` a job may still run in, or fetch from, as `{project, copy}`: those of
-  its rows `asked`, `starting` or `running`. Eviction keeps each (F-667).
+  its rows `asked`, `starting` or `running`, and those a run holds (F-923). Eviction keeps each
+  (F-667).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "copies.db")
       iex> alias CodingAgentFramework.Jobs.Table
@@ -372,7 +373,8 @@ defmodule CodingAgentFramework.Jobs.Table do
   def live_copies(db, host) do
     where = "host = ?1 AND state IN ('asked', 'starting', 'running')"
     rows = Store.select(db, "jobs", [:project, :name, :copy], where, [host])
-    for r <- rows, do: {r.project, copy(r)}
+    held = for %{host: ^host} = hold <- Holds.live(db), do: {hold.project, hold.copy}
+    Enum.uniq(for(r <- rows, do: {r.project, copy(r)}) ++ held)
   end
 
   @doc """
