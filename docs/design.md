@@ -3125,9 +3125,12 @@ any reply does (new-4).
     memory is already the lesser of the host's and its `caf` slice's room (`Hosts.Measure`).
     With no host that takes it, the request waits in the queue like any other and is refused
     `deadline` at its class's `max_wait`. A request may also leave a free host for a faster one
-    that is only full (F-904, `Pool.Faster`): its key has history on both, and it is expected to
-    end sooner there, its wait counted. The wait comes from the leases' expected ends, each the
-    median of its key's times there that it has not outlasted, and from the requests ahead. The
+    that is only full (F-904, `Pool.Faster`), or busy with another run's lease of its copy (F-908):
+    its key has history on both, and it is expected to end sooner there, its wait counted. The
+    wait comes from the leases' expected ends, each the median of its key's times there that it
+    has not outlasted, and from the requests ahead. A host busy and full takes it at the later of
+    the two ends, and the requests ahead hold their copy too, so the parts of one copy queued for
+    one host count each other's times. A lease of its own run, or a lost one, is never waited for. The
     free host's reason is then `{:slower, faster_host, until_ms}`. It is held back at most the
     difference of its two times, from the first pass that held it back, and it holds up no
     other request. The workstation is passed over so too, never waited for: its times are the
@@ -8655,6 +8658,12 @@ a free choice (`worth`), so the rules hold however wrong they are. Invariants `W
 run past its bound takes the free host), `NoWaitForOut` (none waits for a host out for more than
 its room) and `OthersPass` (a run held back holds up no other); action property
 `FasterIsWaitedFor`. Breaks: `WaitPastBound`, `WaitForOut`, `HeldBackBlocks` and `SlowAtOnce`.
+The shape `"busy"` (F-908, `slow/Pool_Busy`) has three runs alone in one copy. Run 1 takes the
+fast host b, so b is busy for the others; when `wide`, run 1 takes all b's cores, so b is also
+full. Runs 2 and 3 have history and may wait for b, and the estimate is one choice per count of
+such runs ahead (`worth`). Invariant `WaitCountsAhead` (a run not held
+back may be granted); breaks `BusyNotWaited` (a busy host is not waited for, F-904's rule) and
+`AheadUncounted` (the parts ahead are not counted).
 Each host declares labels (`HasOf`: `"postgres"` on a, `"browser"` on b) and each run needs
 some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Pool_Labels`,
 one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a

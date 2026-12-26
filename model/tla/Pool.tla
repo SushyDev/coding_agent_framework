@@ -255,6 +255,18 @@
 (* (`FasterIsWaitedFor`; Break SlowAtOnce, the rule before F-904). The     *)
 (* invariants say what the grant may do, not how long a run waits in all:  *)
 (* run 3 may take the last place on host a while run 2 waits for b.        *)
+(*                                                                         *)
+(* A faster host busy with the run's copy (F-908, the shape "busy"). The   *)
+(* parts of one landing share one copy per host, so a host whose lease     *)
+(* holds that copy is out for the others as busy. Such a host is waited    *)
+(* for as a full one is (`OutForWait`; Break BusyNotWaited, F-904's        *)
+(* rule): another run's lease of the copy ends. The run's own lease        *)
+(* (an older one, lost) and a lost lease of the copy do not end until      *)
+(* the host passes the bound, and are not waited for. A host both busy     *)
+(* and full is waited for until the later of the two ends. Requests of     *)
+(* the same copy queued before the run take the copy there before it,      *)
+(* one after another, so its wait counts them (`worth` is one choice       *)
+(* for each count; `WaitCountsAhead`; Break AheadUncounted).               *)
 (* Models CodingAgentFramework.Scheduler (the grant and its bound),        *)
 (* CodingAgentFramework.Pool.Faster (the wait) and                         *)
 (* CodingAgentFramework.Pool.Place (`{:slower, host, until}`).             *)
@@ -307,13 +319,15 @@ Breaks == {
     "SlowAtOnce",       \* a run takes the free host though a faster one is worth its wait (F-904)
     "WaitPastBound",    \* a run waits for a faster host with no bound
     "WaitForOut",       \* a run waits for a full host without reading why else it is out
-    "HeldBackBlocks"    \* a run held back also holds up the runs behind it
+    "HeldBackBlocks",   \* a run held back also holds up the runs behind it
+    "BusyNotWaited",    \* a run waits for a faster host that is full, not for one busy with its copy
+    "AheadUncounted"    \* a run waits as if no request of its copy went to the fast host first
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
 ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named", "member",
-                  "runs", "faster"}
+                  "runs", "faster", "busy"}
 
 \* The shape "held" (F-465): host a may be held by the operator. The shape "member" (F-635)
 \* asks run 1 alone too, and may hold host a.
@@ -329,21 +343,33 @@ NamedShape == Shape = "named"
 \* The shape "runs" (F-820): host a alone registers, and takes one run at a time.
 RunsShape == Shape = "runs"
 
-\* The shape "faster" (F-904): run 2 may leave the slow host for the fast one.
-FasterShape == Shape = "faster"
+\* The shape "faster" (F-904): run 2 may leave the slow host for the fast one. The shape "busy"
+\* (F-908) is "faster" with the three runs in one copy, as the parts of one landing are: run 1
+\* names the fast host b, which takes two runs, and holds the copy there; runs 2 and 3 have
+\* history on both hosts and may wait for b, run 3 behind run 2. Run 1 is `wide` or not, chosen
+\* at the start: wide, it takes both of b's cores, so b is out both busy and full for the others.
+BusyShape == Shape = "busy"
+FasterShape == Shape \in {"faster", "busy"}
 FastHost == "b"
 SlowHost == "a"
-WithHistory == IF FasterShape THEN {2} ELSE {}
+WithHistory == CASE Shape = "faster" -> {2} [] BusyShape -> {2, 3} [] OTHER -> {}
+\* How many requests of a run's copy may go to the fast host before it: up to two here.
+Ahead == 0..2
+\* What a run may expect, by how many go first: a later place is never worth more. In the shape
+\* "faster" no copy is shared, so the count changes nothing.
+Worths == IF BusyShape THEN {w \in [Ahead -> BOOLEAN] : \A k \in 1..2 : w[k] => w[k - 1]}
+          ELSE {[k \in Ahead |-> b] : b \in BOOLEAN}
 \* What keeps the shape small: only run 1's job is sent, a caller does not leave, a host is not said
-\* drained, and one thing at a time (a veto, a hold, a quiet window) bars the fast host. The other
-\* shapes check those steps.
+\* drained, and one thing at a time (a veto, a hold, a quiet window) bars the fast host. In the
+\* shape "busy" none of those three does, as "faster" checks them; its host b may still go late
+\* and expire, which loses a lease. The other shapes check those steps.
 Sends(r) == FasterShape => r = 1
 
 \* The remote members, which beat. The workstation is none of them.
 Hosts == IF WsShape THEN {"b"} ELSE {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
-CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
-MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
+CoresOf == [h \in Hosts |-> IF h = "a" \/ BusyShape THEN 2 ELSE 1]
+MemOf == [h \in Hosts |-> IF h = "a" \/ BusyShape THEN 4 ELSE 2]
 \* The labels each host declares (F-613): a database on a, a browser on b.
 HasOf == [h \in Hosts |-> IF h = "a" THEN {"postgres"} ELSE {"browser"}]
 \* The hosts whose entry names `runs:` (F-820), and its value: none outside the shape "runs".
@@ -365,18 +391,18 @@ RunsOf == [h \in Limited |-> 1]
 \* (Break_Pool_LabelsIgnored).
 Runs == IF FasterShape THEN 1..3 ELSE 1..2
 WholeShape == Shape = "whole"
-CopyOf == [r \in Runs |-> IF Shape \in {"copy", "mixed"} THEN 1 ELSE r]
+CopyOf == [r \in Runs |-> IF Shape \in {"copy", "mixed", "busy"} THEN 1 ELSE r]
 IsAlone == [r \in Runs |-> ~(Shape = "mixed" /\ r = 1)]
 NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 \* In the shape "runs" run 2 names host a (F-820): its lease counts there as any other.
-\* In the shape "faster" run 1 names the fast host, and run 3 the slow one (F-904).
+\* In the shape "faster" run 1 names the fast host, and run 3 the slow one (F-904); in "busy"
+\* run 3 names neither (F-908).
 NeedHost == [r \in Runs |->
-    IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 -> SlowHost [] OTHER -> "any")
+    IF FasterShape THEN (CASE r = 1 -> FastHost [] r = 3 /\ ~BusyShape -> SlowHost
+                              [] OTHER -> "any")
     ELSE IF r = 2 /\ (WholeShape \/ RunsShape) THEN "a" ELSE "any"]
 Whole == [r \in Runs |-> r = 2 /\ WholeShape]
-NeedCores == [r \in Runs |-> 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
-NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
 NeedHas == [r \in Runs |-> IF r = 1 /\ (Shape \in {"labels", "member"} \/ WsShape)
                              THEN {"postgres"} ELSE {}]
 
@@ -437,15 +463,21 @@ VARIABLES
     wsveto,  \* the workstation's pressure bars the heavy class
     quiet,   \* h -> one of Quiets (F-635)
     said,    \* h -> the Scheduler said the held host h drained (F-716)
-    worth,   \* r -> the fast host is expected to end r sooner than the free one, its wait counted
-    past     \* r -> the bound on r's wait for a faster host has passed (F-904)
+    worth,   \* r -> k -> the fast host is expected to end r sooner than the free one, its wait
+             \* counted, when k requests of r's copy go there before r (F-908)
+    past,    \* r -> the bound on r's wait for a faster host has passed (F-904)
+    wide     \* run 1 takes two cores, in the shape "busy" (F-908); fixed at the start
 
 vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen, said,
-          wsp, lq, wsveto, quiet, worth, past>>
-fvars == <<worth, past>>
+          wsp, lq, wsveto, quiet, worth, past, wide>>
+fvars == <<worth, past, wide>>
 wsvars == <<wsp, lq, wsveto>>
 
 -----------------------------------------------------------------------------
+
+\* Every run needs one core, but run 1 when it is wide.
+NeedCores == [r \in Runs |-> IF r = 1 /\ wide THEN 2 ELSE 1]
+NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
 
 On(h) == {l \in leases : l.h = h}
 
@@ -521,7 +553,7 @@ Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
 \* "faster" every core is free and only the fast host is vetoed, which keeps it small.
 Measure(h) ==
     \E m \in 0..CoresOf[h], v \in BOOLEAN :
-        /\ FasterShape => m = CoresOf[h] /\ (v => h = FastHost /\ ~seen[h] /\ quiet[h] = "no")
+        /\ FasterShape => m = CoresOf[h] /\ (v => h = FastHost /\ ~BusyShape /\ ~seen[h] /\ quiet[h] = "no")
         /\ meas' = [meas EXCEPT ![h] = m]
         /\ veto' = [veto EXCEPT ![h] = v]
 
@@ -550,8 +582,9 @@ Init ==
     /\ wsveto = FALSE
     /\ quiet = [h \in Hosts |-> "no"]
     /\ said = [h \in Hosts |-> FALSE]
-    /\ worth = [r \in Runs |-> FALSE]
+    /\ worth = [r \in Runs |-> [k \in Ahead |-> FALSE]]
     /\ past = [r \in Runs |-> FALSE]
+    /\ wide \in IF BusyShape THEN BOOLEAN ELSE {FALSE}
 
 \* A run is asked for with its needs, into the one queue. The shapes "held" and "member" ask
 \* run 1 only. One no member can take before its deadline is refused at once (F-635).
@@ -619,24 +652,49 @@ ReleaseLost(l) ==
     /\ leases' = leases \ {l}
     /\ UNCHANGED <<wsp, lq, wsveto, quiet, fvars, held, seen, said, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
-\* Host f is out for run r only for its room, as a lease on it not lost holds that (F-904).
-OutForRoom(r, f) ==
-    /\ hs[f] = "live" /\ age[f] = 0 /\ ~veto[f] /\ ~away[f] /\ ~seen[f] /\ quiet[f] = "no"
-    /\ Fits(r, f) /\ CopyFree(r, f)
-    /\ ~DeclaredRoom(r, f)
-    /\ \E l \in On(f) : ~l.lost
+\* A lease on host f holds run r's copy, so the grant passes f over as busy for r (F-400).
+CopyHeld(r, f) == IsAlone[r] /\ \E l \in On(f) : LeaseCopy(l) = CopyOf[r]
 
-\* Run r has history on both hosts, and is expected to end sooner on the fast one than on h.
-Worthy(r, h) == r \in WithHistory /\ h = SlowHost /\ worth[r]
+\* Host f is out for run r only for what ends with a lease (F-904, F-908): its room, while a
+\* lease on it not lost holds that, or, for a run alone, a lease of its copy, another run's and
+\* not lost. Both at once, the run waits for the later end (the code's arithmetic). A lease of
+\* r's own (`busy` too: its older lease, lost) and a lost lease of its copy free only when the
+\* host passes the bound, so neither is waited for.
+OutForWait(r, f) ==
+    /\ hs[f] = "live" /\ age[f] = 0 /\ ~veto[f] /\ ~away[f] /\ ~seen[f] /\ quiet[f] = "no"
+    /\ Fits(r, f)
+    /\ \A l \in On(f) : l.r # r
+    /\ ~DeclaredRoom(r, f) \/ CopyHeld(r, f)
+    /\ ~DeclaredRoom(r, f) => \E l \in On(f) : ~l.lost
+    /\ \A l \in On(f) : l.lost /\ IsAlone[r] => LeaseCopy(l) # CopyOf[r]
+
+\* F-904's reading: out for its room alone, never busy.
+OutForRoom(r, f) == OutForWait(r, f) /\ CopyFree(r, f)
+
+\* The requests of r's copy queued before it that may go to the fast host: each takes the copy
+\* there before r does, and holds it for its own time (F-908).
+CopyAhead(r) ==
+    {q \in Runs : /\ q < r /\ rq[q] = "queued" /\ waits[q]
+                  /\ IsAlone[q] /\ CopyOf[q] = CopyOf[r] /\ Fits(q, FastHost)}
+
+\* Run r has history on both hosts, and is expected to end sooner on the fast one than on h,
+\* counting the requests of its copy that go there first.
+Worthy(r, h) == r \in WithHistory /\ h = SlowHost /\ worth[r][Cardinality(CopyAhead(r))]
 
 \* Run r may leave the free host h for the faster one: the design's rule, whatever the break.
-MayWait(r, h) == Worthy(r, h) /\ ~past[r] /\ OutForRoom(r, FastHost)
+MayWait(r, h) == Worthy(r, h) /\ ~past[r] /\ OutForWait(r, FastHost)
 
-\* The grant's own reading of it.
+\* The grant's own reading of it. BusyNotWaited is F-904's rule; AheadUncounted counts no
+\* request of r's copy before it.
 HeldBack(r, h) ==
     CASE Break = "SlowAtOnce" -> FALSE
-      [] Break = "WaitPastBound" -> Worthy(r, h) /\ OutForRoom(r, FastHost)
-      [] Break = "WaitForOut" -> Worthy(r, h) /\ ~past[r] /\ ~DeclaredRoom(r, FastHost)
+      [] Break = "WaitPastBound" -> Worthy(r, h) /\ OutForWait(r, FastHost)
+      [] Break = "WaitForOut" ->
+            Worthy(r, h) /\ ~past[r] /\ (~DeclaredRoom(r, FastHost) \/ CopyHeld(r, FastHost))
+      [] Break = "BusyNotWaited" -> Worthy(r, h) /\ ~past[r] /\ OutForRoom(r, FastHost)
+      [] Break = "AheadUncounted" ->
+            r \in WithHistory /\ h = SlowHost /\ worth[r][0] /\ ~past[r]
+            /\ OutForWait(r, FastHost)
       [] OTHER -> MayWait(r, h)
 
 \* A run asked before r is held back, which bars r only under HeldBackBlocks.
@@ -752,7 +810,7 @@ Leave(r) ==
 \* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
 \* holds); "keep" changes no lease.
 Hold(h, how) ==
-    /\ (OneRun /\ h = "a") \/ (FasterShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
+    /\ (OneRun /\ h = "a") \/ (FasterShape /\ ~BusyShape /\ h = FastHost /\ how = "keep" /\ ~veto[h] /\ quiet[h] = "no")
     /\ held[h] = "no"
     /\ held' = [held EXCEPT ![h] = how]
     /\ seen' = [seen EXCEPT ![h] = TRUE]
@@ -806,7 +864,7 @@ Tell(r) ==
 
 \* A quiet window starts on host a, opening before run 1's deadline or after it.
 QuietStarts(h, when) ==
-    /\ (MemberShape /\ h = "a") \/ (FasterShape /\ h = FastHost /\ when = "soon" /\ ~veto[h] /\ ~seen[h])
+    /\ (MemberShape /\ h = "a") \/ (FasterShape /\ ~BusyShape /\ h = FastHost /\ when = "soon" /\ ~veto[h] /\ ~seen[h])
     /\ quiet[h] = "no"
     /\ quiet' = [quiet EXCEPT ![h] = when]
     /\ UNCHANGED <<fvars, wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
@@ -844,8 +902,8 @@ MemberNext ==
 \* fast host changes, either way.
 Expect(r) ==
     /\ r \in WithHistory /\ rq[r] = "queued"
-    /\ worth' = [worth EXCEPT ![r] = ~@]
-    /\ UNCHANGED <<past, quiet>>
+    /\ \E w \in Worths \ {worth[r]} : worth' = [worth EXCEPT ![r] = w]
+    /\ UNCHANGED <<past, quiet, wide>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -853,7 +911,7 @@ Expect(r) ==
 PastBound(r) ==
     /\ r \in WithHistory /\ rq[r] = "queued" /\ ~past[r]
     /\ past' = [past EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<worth, quiet>>
+    /\ UNCHANGED <<worth, quiet, wide>>
     /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto,
                    away, tried, held, seen, said>>
 
@@ -1004,8 +1062,9 @@ TypeOK ==
     /\ wsveto \in BOOLEAN
     /\ quiet \in [Hosts -> Quiets]
     /\ said \in [Hosts -> BOOLEAN]
-    /\ worth \in [Runs -> BOOLEAN]
+    /\ worth \in [Runs -> [Ahead -> BOOLEAN]]
     /\ past \in [Runs -> BOOLEAN]
+    /\ wide \in BOOLEAN
 
 \* A result written is the run's current grant's: a lost host's late result never overwrites
 \* a newer one.
@@ -1050,10 +1109,16 @@ Free(r, h) == Open(r, h) /\ MeasuredRoom(r, h)
 WaitIsBounded ==
     \A r \in WithHistory, h \in Hosts : Free(r, h) /\ past[r] => ENABLED Grant(r, h)
 
-\* A run is held back only for a host that is out for its room alone.
+\* A run is held back only for a host that is out for its room, or busy with another run's lease
+\* of its copy, and only for leases that end.
 NoWaitForOut ==
     \A r \in WithHistory, h \in Hosts :
-        Free(r, h) /\ ~OutForRoom(r, FastHost) => ENABLED Grant(r, h)
+        Free(r, h) /\ ~OutForWait(r, FastHost) => ENABLED Grant(r, h)
+
+\* A run is held back only while the wait is worth it, counting the requests of its copy that go
+\* to the fast host before it (F-908).
+WaitCountsAhead ==
+    \A r \in WithHistory, h \in Hosts : Free(r, h) /\ ~MayWait(r, h) => ENABLED Grant(r, h)
 
 \* A run with no history to go by takes the free host at once, whoever is held back before it.
 OthersPass ==

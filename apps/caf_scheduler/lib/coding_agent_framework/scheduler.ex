@@ -1751,18 +1751,18 @@ defmodule CodingAgentFramework.Scheduler do
   defp faster(s, %{req: req} = e, members, beats, {leases, holds, histories}, t) do
     history = Map.get(histories, req.key, [])
     times = Place.times(history)
+    beats = Map.new(beats, &{&1.host, &1})
 
     full =
       for m <- members,
           m.name != s.host and times[m.name] != nil,
-          Place.why_not(req.needs, m) == :full,
+          waitable?(s, req, m, beats, leases),
           do: m.name
 
     with [_ | _] <- full,
          [{best, _estimate} | _] <- Place.rank(req.needs, members, history),
          free when free != nil <- times[best] do
-      beats = Map.new(beats, &{&1.host, &1})
-      request = %{needs: req.needs, times: times, hosts: full}
+      request = Map.merge(%{needs: req.needs, times: times, hosts: full}, copy(req))
       ahead = ahead(s, e, beats, {leases, holds, histories}, t)
       leases = expected(s, leases, histories, t)
       takes? = &Place.takes?(&1, declared(s, Pool.host(beats[&2], &3)))
@@ -1781,12 +1781,37 @@ defmodule CodingAgentFramework.Scheduler do
     for %{req: req} <- Queue.ahead(entries, e, s.rot, t, s.age) do
       hosts =
         for m <- remote(s, req, Map.values(beats), {leases, holds}, t, quiet),
-            Place.why_not(req.needs, m) in [nil, :full],
+            Place.why_not(req.needs, m) == nil or waitable?(s, req, m, beats, leases),
             do: m.name
 
-      %{needs: req.needs, times: Place.times(Map.get(histories, req.key, [])), hosts: hosts}
+      times = Place.times(Map.get(histories, req.key, []))
+      Map.merge(%{needs: req.needs, times: times, hosts: hosts}, copy(req))
     end
   end
+
+  # Whether a run may wait for member `m` (F-904, F-908): out `:full`, or `:busy` with a lease of
+  # its copy that is another run's, while the host, read without that mark, is out for its room
+  # at most. A lease of the run's own (its older lease, lost) is not waited for. Whether the
+  # copy's lease ends, and when, is `Pool.Faster`'s: a lost one never does.
+  defp waitable?(s, req, m, beats, leases) do
+    case Place.why_not(req.needs, m) do
+      :full ->
+        true
+
+      :busy ->
+        on = Enum.filter(leases, &(&1.host == m.name))
+
+        is_map_key(beats, m.name) and
+          not Enum.any?(on, &(req[:run] != nil and &1[:run] == req[:run])) and
+          Place.why_not(req.needs, declared(s, Pool.host(beats[m.name], on))) in [nil, :full]
+
+      _other ->
+        false
+    end
+  end
+
+  # The copy a request names, and whether it is alone, as `Pool.Faster` reads a request.
+  defp copy(req), do: %{copy: req[:copy], alone: req[:alone] == true}
 
   # Each pool host's unreleased leases with their expected ends, by their own keys' times there.
   defp expected(s, leases, histories, t) do
