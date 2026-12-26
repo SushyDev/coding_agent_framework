@@ -1063,7 +1063,7 @@ defmodule CodingAgentFramework.NodeTest do
         if wanted?.(fact), do: fact, else: heard(pair, wanted?)
 
       {:link_out, from, line} when from in [link, node] ->
-        send(self(), {:link_out, from, line})
+        bring(pair, from, line)
         heard(pair, wanted?)
     after
       scaled(15_000) -> flunk("the node told no such fact")
@@ -1089,6 +1089,10 @@ defmodule CodingAgentFramework.NodeTest do
     LinkPair.connect(%{link: link, node: parts.link, parts: parts})
   end
 
+  # Brings one line over. Put back in the mailbox, it would come behind lines sent after it.
+  defp bring(%{link: link, node: node}, from, line),
+    do: send(if(from == link, do: node, else: link), {:link_in, self(), line})
+
   # Brings lines over until the link's cue came, and hands it to the inbox, as `Cues` would.
   defp told(%{link: link, node: node} = pair, instance) do
     LinkPair.carry_all(pair)
@@ -1100,9 +1104,8 @@ defmodule CodingAgentFramework.NodeTest do
       {:link, _other} ->
         told(pair, instance)
 
-      # The next line is there: `carry_all/1` takes it.
       {:link_out, from, line} when from in [link, node] ->
-        send(self(), {:link_out, from, line})
+        bring(pair, from, line)
         told(pair, instance)
     after
       scaled(5_000) -> flunk("the node told no login")
