@@ -132,6 +132,54 @@ in
       '';
     };
 
+    node = {
+      enable = lib.mkEnableOption "the framework's node, which runs agents on this host (F-891)";
+
+      home = mkOption {
+        type = types.strMatching "/[A-Za-z0-9._/@+-]+";
+        example = "/var/lib/caf/node-home";
+        description = ''
+          The node's home, under the user's: the one its config and the instance's host entry name. Its
+          releases are in `node/releases` there. A deploy puts them there, never this module.
+        '';
+      };
+
+      command = mkOption {
+        type = types.strMatching "[A-Za-z0-9._-][A-Za-z0-9._/-]*";
+        example = "bin/app";
+        description = "The program that runs the node, a path in the app's release.";
+      };
+
+      arguments = mkOption {
+        type = types.listOf (types.strMatching "[A-Za-z0-9._/=:@+-]+");
+        default = [ "start" ];
+        description = "The program's arguments.";
+      };
+
+      environment = mkOption {
+        type = types.attrsOf (types.strMatching "[^\n]*");
+        default = { };
+        example = { APP_ROLE = "node"; };
+        description = ''
+          The node's environment, by the app's own names, beside `PATH` (the user's profile alone), `LC_ALL`
+          and `LANG`. It lands in a file in the world-readable Nix store, so it never holds a secret.
+        '';
+      };
+
+      claudeCode = mkOption {
+        type = types.package;
+        default = import ../claude-code.nix {
+          # The one unfree package here, so the host's own nixpkgs need not allow any.
+          inherit (import fpkgs.path {
+            inherit (fpkgs.stdenv.hostPlatform) system;
+            config.allowUnfreePredicate = p: lib.getName p == "claude-code";
+          }) claude-code;
+        };
+        defaultText = lib.literalMD "the release the framework is tested with";
+        description = "Claude Code, in the user's profile as `claude`.";
+      };
+    };
+
     revision = mkOption {
       type = types.nullOr (types.strMatching "[^\n]+");
       default = null;

@@ -47,6 +47,11 @@ The options, all under `services.caf-host`:
 | `postgres.dataDir` | `<home>/postgres/data` | Its data directory, under the home; initdb makes it on the first start. |
 | `postgres.socketDir` | `<home>/postgres/run` | The directory of its one socket, under the home: what a job's `PGHOST` names. |
 | `postgres.settings` | `{ }` | Lines of `postgresql.conf`; one that names the listen address, the socket, the auth files, the data directory or an include is refused. |
+| `node.enable` | `false` | The framework's node on this host, as a service of the user. |
+| `node.home` | none, required when enabled | The node's home, under the user's. |
+| `node.command`, `node.arguments` | none, `[ "start" ]` | The program that runs the node, a path in the app's release, and its arguments. |
+| `node.environment` | `{ }` | The node's variables, by the app's own names. Never a secret: the Nix store is readable by all. |
+| `node.claudeCode` | the tested release | Claude Code, in the user's profile. |
 | `wireguard.enable` | `false` | A WireGuard interface `caf0`, brought up by wg-quick. |
 | `wireguard.privateKeyFile` | none | The private key's path on the host. |
 | `wireguard.address` | `[ ]` | The interface's addresses, with prefix length. |
@@ -107,6 +112,35 @@ key may be.
 A pool host must run sshd (on NixOS, `services.openssh.enable`; on macOS, Remote Login). The module
 does not turn it on.
 
+
+## The node
+
+With `node.enable` the host runs agents itself (F-891). The module sets up the service, and a deploy
+puts the app's releases under `<node.home>/node/releases`. The service runs the keeper
+(`node/caf-node-keeper.sh`), which starts the release that `current` names and goes back to the one
+before when a new one does not come up twice.
+
+```nix
+services.caf-host.node = {
+  enable = true;
+  home = "/var/lib/caf/node-home";
+  command = "bin/app";
+  environment.APP_ROLE = "node";
+};
+```
+
+- On NixOS it is `caf-node.service` of the user's own systemd, so a switch needs no root. It starts at
+  boot, and systemd never gives up on it. Before the first switch no release is named, and it stops
+  with exit 3 until that switch starts it.
+- On macOS it is the launchd daemon `org.caf.node`, which waits for the volume of `/nix/store`. Before
+  the first switch launchd starts it again and again, each time with a line in `<home>/caf-node.log`.
+- A stop of the service stops the node and leaves its agents. On NixOS that needs
+  `scope: :systemd_user` in the node's config, which gives each agent a scope of its own. A node
+  without it is refused its start there.
+- The user's profile gains `claude` and what a build of a release runs. nix, and what the app's build
+  uses, come with `packages`.
+- `caf-hook-gap` measures how long the hooks have no answer while a node is switched. The head of
+  `node/caf-hook-gap.sh` says how to call it.
 
 ## The workstation role
 
@@ -213,6 +247,10 @@ packages, adds only its own users, `/etc` files and units and changes no other, 
 revision it is given, refuses every key that is not a path on the host, and runs its
 PostgreSQL server only with its option, on its socket alone, with its directories under the
 home.
+
+`nixos-node` and `darwin-node` read the node's service: it is there with its option alone, runs the
+keeper with the app's command and variables, has no start limit, and leaves the agents at a stop. They
+also show which homes, commands and variables are refused. They start no service.
 
 The leak check has three checks of its own. `leak-check-lint` runs shellcheck on it as POSIX
 sh, and `leak-check-runs` runs it in the build sandbox (on a Mac too): two snapshots of an

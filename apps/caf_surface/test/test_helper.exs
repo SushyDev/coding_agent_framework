@@ -21,9 +21,12 @@ IO.puts(
 # ExUnit's 100 ms default to arrive. A wait still ends on the message, not on the timeout.
 # Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342). A test that reads
 # `/proc` runs only where `/proc/self/stat` is. A measure (`:measure`) runs only when
-# asked, with `--only measure`.
+# asked, with `--only measure`. One that starts a user unit runs only where the host's user systemd starts
+# a scope (`CodingAgentFramework.SystemdUser.excludes/0`, which says why when it does not).
+systemd = CodingAgentFramework.SystemdUser.excludes()
+
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
   assert_receive_timeout: 5_000,
-  exclude: [:measure | CodingAgentFramework.TestHost.linux_proc_excludes()]
+  exclude: [:measure | systemd] ++ CodingAgentFramework.TestHost.linux_proc_excludes()
 )

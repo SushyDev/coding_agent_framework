@@ -7,6 +7,23 @@ defmodule CodingAgentFramework.Deploy.BuildTest do
 
   doctest CodingAgentFramework.Deploy.Build
   doctest CodingAgentFramework.Deploy.Folder
+  doctest CodingAgentFramework.Deploy.Service
+
+  test "a node whose agents have no scope is refused in the node's service, and there alone" do
+    alias CodingAgentFramework.Deploy.Service
+    file = Path.join(test_dir(), "cgroup")
+    own = "0::/user.slice/user-450.slice/user@450.service/app.slice/"
+
+    for {unit, answer} <- [
+          {"caf-node.service", {:refused, {:bad, :scope, {:in_service, "caf-node.service"}}}},
+          {"other-caf-node.service", :ok},
+          {"caf-1-alpha.scope", :ok}
+        ] do
+      File.write!(file, own <> unit <> "\n")
+      assert Service.agents_leave(:none, file) == answer
+      assert Service.agents_leave(:systemd_user, file) == :ok
+    end
+  end
 
   test "the hello of a release makes it good, and clears `failed` if that names it" do
     home = test_dir()

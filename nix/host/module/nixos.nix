@@ -21,6 +21,7 @@ let
     };
   };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
+  node = import ./node.nix { inherit fpkgs lib cfg; inherit (files) path utf8Locale; };
   inherit (lib) mkIf mkOption types;
   # On a workstation the operator's user reads every file of caf's through the group (F-467).
   dirMode = if cfg.role == "workstation" then "0750" else "0700";
@@ -54,7 +55,8 @@ in
           assertion = cfg.role == "pool" -> config.services.openssh.enable;
           message = "services.caf-host needs the host's sshd (services.openssh.enable).";
         }
-      ];
+      ]
+      ++ node.assertions;
 
       users.groups.${user}.gid = cfg.gid;
       users.users.${user} = {
@@ -87,6 +89,14 @@ in
       environment.etc."caf-host/programs".source = files.programsFile;
       environment.etc."caf-host/locale".text = files.localeFile;
     }
+
+    (mkIf cfg.node.enable {
+      # In the user's own folder and not `systemd.user.services`, which gives every user the unit. The
+      # link in `default.target.wants` starts it at boot, as the user lingers.
+      systemd.tmpfiles.rules =
+        map (dir: "d ${cfg.home}/.config/systemd${dir} ${dirMode} ${user} ${user} -") [ "" "/user" "/user/default.target.wants" ]
+        ++ map (dir: "L+ ${cfg.home}/.config/systemd/user/${dir}caf-node.service - - - - ${node.unit}") [ "" "default.target.wants/" ];
+    })
 
     (mkIf cfg.postgres.enable {
       environment.etc."caf-host/postgres".text = postgres.published;

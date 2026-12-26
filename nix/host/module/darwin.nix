@@ -21,6 +21,7 @@ let
     };
   };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
+  node = import ./node.nix { inherit fpkgs lib cfg; inherit (files) path utf8Locale; };
   inherit (lib) escapeShellArg mkIf;
   home = escapeShellArg cfg.home;
   owner = escapeShellArg "${user}:${user}";
@@ -71,6 +72,33 @@ in
         chown -h ${owner} ${home}/.config/git/config ${home}/.bashrc ${home}/.profile
       '';
     }
+
+    { inherit (node) assertions; }
+
+    (mkIf cfg.node.enable {
+      # At boot launchd may start it before the store's volume is mounted. A program that lies there fails
+      # then, and launchd does not try again, so a program of the system waits for the volume.
+      launchd.daemons.caf-node.serviceConfig = {
+        Label = "org.caf.node";
+        ProgramArguments = [ "/bin/sh" "-c" ''/bin/wait4path /nix/store && exec "$0" "$@"'' ] ++ node.command;
+        EnvironmentVariables = node.environment // {
+          HOME = cfg.home;
+          USER = user;
+          LOGNAME = user;
+        };
+        UserName = user;
+        GroupName = user;
+        WorkingDirectory = cfg.home;
+        Umask = 63; # 0077, which a property list writes in decimal
+        RunAtLoad = true;
+        KeepAlive = true;
+        # An agent is never the node's to end. The keeper kills a node that does not stop.
+        AbandonProcessGroup = true;
+        ExitTimeOut = 60;
+        StandardOutPath = "${cfg.home}/caf-node.log";
+        StandardErrorPath = "${cfg.home}/caf-node.log";
+      };
+    })
 
     (mkIf cfg.postgres.enable {
       environment.etc."caf-host/postgres".text = postgres.published;
