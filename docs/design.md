@@ -4062,10 +4062,14 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   at the project's checkout folder name, beside the sibling trees a run names (F-615, "siblings
   beside" above); the job or service runs in that tree. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
-  ignore, edits not yet committed included; it compares a file by its size and its modification
-  time to the nanosecond, not to the second, because an edit of the same size made in the same
-  second as the copy's last sync of that file would otherwise be skipped (F-85, new-1); build
-  outputs stay in the copy between runs. The
+  ignore, edits not yet committed included; it compares a file by its content, and build outputs
+  stay in the copy between runs. A file it writes has the time of the sync, not the worktree's
+  (F-923): a build takes a file as changed by its time, and a changed `mix.exs` with an older time
+  was built as the text before it. The rsync starts in a later second than the sync's first step, since
+  a build may compare whole seconds. A link that is new or points to another file changes no
+  time of the file behind it, so the tree then loses all that git does not track, and builds from nothing.
+  Two cases are not covered: a host's clock that goes back, and a value that a build reads from
+  its environment. An app reads such a value as it runs. The
   workstation runs jobs and services in a copy too, under the framework home, so build outputs
   and a service's files stay apart from the agent's edits on every host, by one path of code.
   Two runs on one copy take turns at the sync, so neither starts on half of the other's files;
@@ -4108,8 +4112,8 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   its sync's (`Copy.tla`, StartsOnCheckout). An index git cannot write as a tree, as in a merge
   with conflicts, refuses the sync (`{:index, status, output}`).
   After the rsync, the sync checks the copy against the worktree's tree (F-740, `CopyVerify.tla`,
-  StartsOnItsTree): rsync takes a file of the same size and time as sent, and a process on the
-  host may change the copy. The workstation writes the worktree's tracked files, as they are
+  StartsOnItsTree): a process on the
+  host may change the copy, and a file may be edited after rsync read it. The workstation writes the worktree's tracked files, as they are
   now, as a tree from a copy of its index. A fourth host side, under the copy's lock, writes the
   copy's tracked files as a tree from an index of the check's own in the copy's `.git`, whose
   stat data spares a hash of each file unchanged since the last check. So, as `git status`, it

@@ -65,7 +65,18 @@ defmodule CodingAgentFramework.Copies do
   The rsync sends every file git does not ignore: `git ls-files --cached --others
   --exclude-standard`, so edits not yet committed and untracked files are in it. The list
   never names `.git`, so the copy's own is neither sent over nor deleted, nor a path in a
-  fetch's temporary folder (`fetch/5`), which is never part of the copy. A path an
+  fetch's temporary folder (`fetch/5`), which is never part of the copy.
+
+  **Nothing stale is built** (F-923): a build takes a file as changed by its time. So the rsync
+  compares contents, not times, and a file it writes has the time of the sync, whatever its time
+  in the worktree. A file with the same content is left as it is. The rsync starts in a later
+  second than the sync did, so what it writes is newer than all an earlier run made, also in whole
+  seconds. A link that is new or points elsewhere removes everything git does not track from the
+  tree, with its setup steps' markers: the files behind the link keep their times, so only a
+  build from nothing is sure to read them. Two cases are not covered: a host's clock that goes
+  back, and a value a build reads from its environment, which is no file.
+
+  A path an
   earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a file the
   copy has that no sync sent, such as a build output, stays. When that path's folder is gone from
   the worktree too, the rsync names the topmost folder that is gone, never the path, and
@@ -123,6 +134,27 @@ defmodule CodingAgentFramework.Copies do
   @host_side "m=$1 f=$2 r=$3 d=$4 l=$5 w=$6; shift 6; \"$m\" -p \"$d\" || exit 1; " <>
                "\"$f\" -E 75 -w \"$w\" \"$l\" \"$r\" \"$@\"; s=$?; " <>
                "[ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
+  # The sync's rsync runs in a later second than `caf-second`, which the sync's first git step
+  # wrote (F-923): so each file it writes is newer than all that ran in the copy before, for a
+  # tool that compares whole seconds. By then that second is mostly over; the wait is its rest.
+  # Under the lock, since the wait must not outlast the bound for taking it. $1..$9: as above,
+  # then sh, the script below, git; then sleep, then rsync's server arguments.
+  @send_side "m=$1 f=$2 r=$3 d=$4 l=$5 w=$6 s=$7 x=$8 g=$9; shift 9; p=$1; shift; " <>
+               "\"$m\" -p \"$d\" || exit 1; \"$f\" -E 75 -w \"$w\" \"$l\" \"$s\" -c \"$x\" " <>
+               "caf-copies \"$g\" \"$d\" \"$p\" \"$r\" \"$@\"; s=$?; " <>
+               "[ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
+  # The host's second, in j, read by git: `date` is not one of the programs a host must have.
+  @second "n() { j=$(GIT_COMMITTER_NAME=c GIT_COMMITTER_EMAIL=c GIT_COMMITTER_DATE= " <>
+            "\"$g\" var GIT_COMMITTER_IDENT) && j=${j#*> } && j=${j% *}; }; "
+  @keep_second "n && echo \"$j\" > \"$d/.git/caf-second\" || exit 1; "
+  @send "g=$1 d=$2 p=$3 r=$4; shift 4; " <>
+          @second <>
+          "read -r k < \"$d/.git/caf-second\" || exit 1; " <>
+          "while n || exit 1; [ \"$j\" = \"$k\" ]; do \"$p\" 0.05 || exit 1; done; exec \"$r\" \"$@\""
+  # Everything git does not track goes from the tree, builds included, and its setup steps'
+  # markers first, so a cut leaves no marker of a step whose output is gone (F-923). $3: rm, $4:
+  # the markers' folder.
+  @clean "g=$1 d=$2; \"$3\" -rf -- \"$4\" && exec \"$g\" -C \"$d\" clean -ffdxq"
   # A git step of the sync under the same lock (F-329). $1..$8: mkdir, flock, sh, git, the
   # copy, its lock, the wait, the step's own script; then the step's arguments. The step's
   # script gets git, the copy and those arguments. `git init` on a copy that is one already
@@ -138,6 +170,8 @@ defmodule CodingAgentFramework.Copies do
   # names the sibling as an alternate, since the sibling may be removed. A seed that fails, or
   # finds no sibling, leaves the copy as it was and the push sends everything, as before.
   @receive "g=$1 d=$2 p=$3 t=$4; \"$g\" init -q \"$d\" >&2 || exit 1; " <>
+             @second <>
+             @keep_second <>
              "if ! \"$g\" -C \"$d\" rev-parse -q --verify refs/heads/caf-sync >/dev/null; then " <>
              "for s in \"$p\"/*/\"$t\"; do [ \"$s\" = \"$d\" ] && continue; " <>
              "\"$g\" -C \"$d\" fetch -q --no-tags --no-recurse-submodules \"$s\" " <>
@@ -147,8 +181,13 @@ defmodule CodingAgentFramework.Copies do
   # with no commit (a worktree's unborn head), HEAD unborn and the index empty. Then, given the
   # index's commit (F-343), the index at that commit's tree; without one, the index ref an
   # earlier sync pushed goes. It prints the head it set and the index's tree, which the sync
-  # checks, so a reset cut between its commands is never taken as done.
-  @reset "g=$1 d=$2 c=$3 i=$4; \"$g\" init -q \"$d\" >&2 || exit 1; if [ -n \"$c\" ]; then " <>
+  # checks, so a reset cut between its commands is never taken as done. With neither commit no
+  # push came before it, so it keeps the second.
+  @reset "g=$1 d=$2 c=$3 i=$4; \"$g\" init -q \"$d\" >&2 || exit 1; " <>
+           @second <>
+           "if [ -z \"$c$i\" ]; then " <>
+           @keep_second <>
+           "fi; if [ -n \"$c\" ]; then " <>
            "\"$g\" -C \"$d\" update-ref --no-deref HEAD \"$c\" >&2 && " <>
            "\"$g\" -C \"$d\" reset -q --mixed >&2 && h=$(\"$g\" -C \"$d\" rev-parse HEAD) " <>
            "|| exit 1; else \"$g\" -C \"$d\" symbolic-ref HEAD refs/heads/caf-none >&2 && " <>
@@ -201,7 +240,7 @@ defmodule CodingAgentFramework.Copies do
   # comes on stdin, goes whole under a temporary name, and is renamed into place.
   @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
                 "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
-  @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env, :rm]
+  @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env, :rm, :sleep]
   # A removal's host step (F-667, Evict.tla). $1..$3: sh, flock, the step under the lock; then
   # mv, rm, the copy, its lock, the name it goes to. With nothing there it is done. The lock is
   # taken at once or not at all, so the step begins by its call's deadline or never.
@@ -473,7 +512,7 @@ defmodule CodingAgentFramework.Copies do
   waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`. Answers
   `{:ok, %{record: %{path => %{size, mtime, hash} | :absent}, files: n}}`, or `{:refused,
   {:sync, reason}}` when the sync was cut: `{:lock, ms}` when a host side did not get the lock
-  in time; `{:git, :push | :reset, status, output}` when the host's git failed a step, as a
+  in time; `{:git, :push | :reset | :clean, status, output}` when the host's git failed a step, as a
   git missing a command or too old does; `{:status, status, output}` for the rsync;
   `{:copy_differs, paths}` when the check after the rsync finds tracked files of the copy that
   are not the worktree's (at most 50 paths), and `{:check, reason}` when the workstation's git
@@ -509,13 +548,11 @@ defmodule CodingAgentFramework.Copies do
       outcome =
         with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
              :ok <- reset(copy.programs, head, index, at, step.()),
-             :ok <- put_git_config(copy, git_config, step.()) do
-          files = Path.join(dir, "list-#{System.unique_integer([:positive])}")
-          File.write!(files, Enum.join(current ++ gone, <<0>>))
-          answer = rsync(local, copy.programs, worktree, files, at, step.())
-          File.rm(files)
+             :ok <- put_git_config(copy, git_config, step.()),
+             :ok <- links(local, copy.programs, worktree, current, dir, at, step) do
+          answer = rsync(local, copy.programs, worktree, {dir, current ++ gone}, at, step.())
 
-          with :synced <- answer,
+          with {:ok, _} <- answer,
                do: check(local, copy.programs, worktree, {dir, index.tree}, at, step.())
         end
 
@@ -660,24 +697,58 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  defp rsync(local, programs, worktree, files, at, opts) do
-    {rsh, dest} = at.reach
-    side = host_side(programs, at.path, at.lock, at.wait)
+  # A link that is new or points elsewhere now makes what a build read through it other files,
+  # whose own times did not change (F-923). So the tree then builds from nothing. The links are
+  # compared before the rsync writes them, so a cut leaves the difference for the next sync.
+  defp links(local, programs, worktree, current, dir, at, step) do
+    case Enum.filter(current, &link?(Path.join(worktree, &1))) do
+      [] ->
+        :ok
 
-    # `--modify-window=-1` compares times to the nanosecond: the quick check of size and whole
-    # seconds skips an edit of the same size made in the same second (F-85, new-1). The list
+      links ->
+        with {:ok, out} <- rsync(local, programs, worktree, {dir, links}, at, step.(), :compare) do
+          if out =~ ~r/^cL/m, do: clean(programs, at, step.()), else: :ok
+        end
+    end
+  end
+
+  defp link?(path), do: match?({:ok, %{type: :symlink}}, File.lstat(path))
+
+  defp clean(programs, at, opts) do
+    markers = Path.join([Path.dirname(at.path), ".caf-setup", Path.basename(at.path)])
+    [env | args] = git_side_words(programs, at, @clean, [programs.paths.rm, markers])
+
+    with {:ok, _} <- programs.host |> Shell.run(env, args, opts) |> step(:clean, at.wait),
+         do: :ok
+  end
+
+  # `mode` is `:send`, or `:compare`, which writes nothing and answers a line per difference.
+  defp rsync(local, programs, worktree, {dir, paths}, at, opts, mode \\ :send) do
+    {rsh, dest} = at.reach
+
+    side =
+      if mode == :send,
+        do: send_side(programs, at),
+        else: host_side(programs, at.path, at.lock, at.wait)
+
+    files = Path.join(dir, "list-#{System.unique_integer([:positive])}")
+    File.write!(files, Enum.join(paths, <<0>>))
+
+    # `-c` compares contents, and with no `-t` a file it writes has the time of the sync (F-923).
+    # A build takes a file as changed by its time, and another worktree's, or an earlier text's,
+    # can be older than the build. A file with the same content is left as it is. The list
     # names only what git lists, so the copy's .git is never sent over, nor deleted. `--force`
     # removes a named folder that holds files, as a folder gone from the worktree or replaced
     # there by a file or a link; without it rsync keeps the folder and answers 0 or 23 (F-657).
     args =
-      ["-lpt", "--modify-window=-1", "--files-from=" <> files, "--from0"] ++
+      if(mode == :compare, do: ["-ni"], else: []) ++
+        ["-lpc", "--files-from=" <> files, "--from0"] ++
         ["--delete-missing-args", "--force", "-e", rsh] ++
         ["--rsync-path=" <> side, worktree <> "/", dest <> ":" <> at.path <> "/"]
 
-    case local.host |> Shell.run(local.paths.rsync, args, opts) |> step(:rsync, at.wait) do
-      {:ok, _} -> :synced
-      other -> other
-    end
+    answer = local.host |> Shell.run(local.paths.rsync, args, opts) |> step(:rsync, at.wait)
+    File.rm(files)
+    answer
   end
 
   # The check after the rsync (F-740): the worktree's tracked files as they are now, written as a
@@ -1316,6 +1387,14 @@ defmodule CodingAgentFramework.Copies do
     %{sh: sh, mkdir: mkdir, flock: flock, rsync: rsync} = programs.paths
     secs = :erlang.float_to_binary(wait / 1000, decimals: 3)
     words = [sh, "-c", @host_side, "caf-copies", mkdir, flock, rsync, path, lock, secs]
+    Shell.remote_line(programs.host, awake(programs) ++ words)
+  end
+
+  defp send_side(programs, at) do
+    %{sh: sh, mkdir: mkdir, flock: flock, rsync: rsync, git: git, sleep: sleep} = programs.paths
+    secs = :erlang.float_to_binary(at.wait / 1000, decimals: 3)
+    side = [mkdir, flock, rsync, at.path, at.lock, secs, sh, @send, git, sleep]
+    words = [sh, "-c", @send_side, "caf-copies" | side]
     Shell.remote_line(programs.host, awake(programs) ++ words)
   end
 
