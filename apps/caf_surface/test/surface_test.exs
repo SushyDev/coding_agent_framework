@@ -1822,6 +1822,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :once_ends,
       :delegates
     ],
+    # A row owes an end, which only the healer makes (F-953).
+    "owed" => [:recoveries],
     # A symptom the healer asks about is a remedy prompt (F-182); its answer is the healers'
     # clear (F-183).
     "watch" => [:prompts, :recoveries, :absent_mains, :stuck_backgrounds, :limits],
