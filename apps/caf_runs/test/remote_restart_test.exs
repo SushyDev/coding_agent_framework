@@ -111,8 +111,8 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       resources: %{"slot" => 1, {"slot", "box"} => 1},
       # "hold": the test's own lease on `box`'s slot, live while the table says so.
       holders: %{
-        "job" => &Jobs.Work.state(c.work, &1),
-        "hold" => fn _ -> if :ets.member(c.tab, :hold), do: :live, else: :ended end
+        "job" => &Jobs.Work.states(c.work, &1),
+        "hold" => each_key(fn _ -> if :ets.member(c.tab, :hold), do: :live, else: :ended end)
       },
       interval: 50,
       notify: Map.get(c, :notify, fn _cue -> :ok end),

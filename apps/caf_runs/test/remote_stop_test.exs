@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
       host: "ws",
       resources: %{"slot" => 1, {"slot", "box"} => 1},
       # "hold": a test's own lease on the host's slot, live until the test ends (F-359).
-      holders: %{"job" => &Jobs.Work.state(c.work, &1), "hold" => fn _ -> :live end},
+      holders: %{"job" => &Jobs.Work.states(c.work, &1), "hold" => each_key(fn _ -> :live end)},
       interval: 50
     ]
 

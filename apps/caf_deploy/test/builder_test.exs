@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
          db: Path.join(dir, "leases.db"),
          host: "test",
          resources: %{"slot" => 1},
-         holders: %{"job" => &Jobs.Work.state(work, &1)},
+         holders: %{"job" => &Jobs.Work.states(work, &1)},
          clock: now,
          interval: 100,
          pool: [hosts: ["box"], beats: fn -> [beat(now.())] end, lost: 600_000]}

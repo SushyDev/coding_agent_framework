@@ -606,6 +606,15 @@ defmodule CodingAgentFramework.TestHost do
     log |> String.split("\n") |> Enum.count(&(&1 =~ from and &1 =~ said))
   end
 
+  @doc """
+  A `holders:` function for the `Scheduler`, from `state`, which answers for one key: it is asked
+  with all the keys of its kind at once, as the owners are (F-944).
+
+      iex> CodingAgentFramework.TestHost.each_key(fn _key -> :live end).(["a", "b"])
+      %{"a" => :live, "b" => :live}
+  """
+  def each_key(state), do: fn keys -> Map.new(keys, &{&1, state.(&1)}) end
+
   @doc "Whether a process lives, by its pid (`kill -0`)."
   def alive?(pid) do
     match?({:ok, %{status: 0}}, kill(pid, "-0"))

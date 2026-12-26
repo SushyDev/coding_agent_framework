@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.PoolUnitsTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: CodingAgentFramework.resources(c),
-      holders: %{"job" => fn _ -> :live end, "run" => fn _ -> :live end},
+      holders: %{"job" => each_key(fn _ -> :live end), "run" => each_key(fn _ -> :live end)},
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: pool,
       max_wait: 60_000

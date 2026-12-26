@@ -265,7 +265,7 @@
 (* and the queue stays closed with no reopen left to send.                 *)
 (*                                                                         *)
 (* The sweep's bound (F-442, shape "Gone": one heavy run, one restart).    *)
-(* The owner may answer `unknown` (Runs.state when `ps` fails or takes     *)
+(* The owner may answer `unknown` (Runs.states when `ps` fails or takes    *)
 (* over its bound, as under load), and for work that ended it may answer   *)
 (* so forever (`reading` "unknown"). The Scheduler counts the answers in  *)
 (* a row that were unknown (`unknownFor`, durable: the lease row's        *)

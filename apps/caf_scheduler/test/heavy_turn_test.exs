@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
       db: Path.join(dir, "leases.db"),
       host: "ws",
       resources: %{"slot" => 1},
-      holders: %{"work" => &owner(work, &1)},
+      holders: %{"work" => each_key(&owner(work, &1))},
       notify: &send(test, {:cue, &1}),
       queue_bound: 4,
       max_wait: 60_000

@@ -304,7 +304,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   **The sweep** (F-442, `Schedule.tla`'s `HolderGoneReleased`): the check at start and on each
   `interval:` asks the owner about every unreleased row, so a holder that died with no cue is
-  read gone there (a run's pid with its start time on its host, `Runs.state/2`, so a reused pid
+  read gone there (a run's pid with its start time on its host, `Runs.states/2`, so a reused pid
   is another program's and its holder is gone; a job's end read on its host). An owner may
   answer `{:unknown, reason}` for as long as it cannot read the work, as `ps` under load does,
   and forever for work that ended. Only a failed read counts (`:ps`, `:timeout`, `{:read, _}`
@@ -328,7 +328,7 @@ defmodule CodingAgentFramework.Scheduler do
   `%{topic: "scheduler:<host>", drained: host, ids: []}` (`held_hosts/2`).
 
       {:ok, s} = Scheduler.start_link(db: path, host: "ws", resources: %{"seat" => 4},
-        holders: %{"delegate" => &Delegates.Work.state(work, &1)},
+        holders: %{"delegate" => &Delegates.Work.states(work, &1)},
         allowance: &Usage.Allowance.room(usage, &1))
       Scheduler.request(s, %{id: "delegate:ws:7", class: :delegate, module: "app",
         account: "work", units: %{"seat" => 1}, holder: {"delegate", "ws:7"}})
@@ -380,7 +380,8 @@ defmodule CodingAgentFramework.Scheduler do
   Starts the `Scheduler`. Options: `db:` (its file), `host:` (its own host, and its topic's),
   `resources:` (each resource's name, or `{name, host}` for another host's, to its capacity;
   a key out of shape, or a name with `@`, stops it `{:bad, :resources}`), and optionally `holders:` (each holder kind to a function
-  of its key answering `:live`, `:ended` or `{:unknown, reason}`), `allowance:` (a function of
+  of a list of its keys, answering a map of each key to `:live`, `:ended` or `{:unknown,
+  reason}`), `allowance:` (a function of
   an account answering `:room` or `{:spent, retry_at}`; without it every account has room),
   `pressure:` (`source: :psi | {:level, read} | :none`, `dir:` for `:psi`, `meminfo:` (the
   free memory's file, `/proc/meminfo` for `:psi` and none otherwise, F-648), `name:` for a
@@ -2475,7 +2476,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp ask_owner(s, id, %{holder: {kind, key}} = row, by) do
     with {:ok, owner} <- Map.fetch(s.holders, kind) |> known(kind) do
-      case owner.(key) do
+      case Map.fetch!(owner.([key]), key) do
         :ended ->
           released(s, Table.release(s.db, id, by, now(s)), id)
           forget(s, id)

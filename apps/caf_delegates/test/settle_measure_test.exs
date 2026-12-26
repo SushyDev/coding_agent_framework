@@ -111,7 +111,7 @@ defmodule CodingAgentFramework.SettleMeasureTest do
          db: Path.join(ctx.dir, "leases.db"),
          host: "test",
          resources: %{"seat" => @live},
-         holders: %{"delegate" => fn _ -> :unknown end}}
+         holders: %{"delegate" => each_key(fn _ -> :unknown end)}}
       )
 
     {:ok, table} = Table.open(db)

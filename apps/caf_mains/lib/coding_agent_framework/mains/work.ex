@@ -12,8 +12,8 @@ defmodule CodingAgentFramework.Mains.Work do
   newer start owns its name. A row that does not exist never runs anything: ended.
 
       {:ok, work} = Mains.Work.open(path, path, "ws")
-      Mains.Work.state(work, "ws:3")
-      #=> :live
+      Mains.Work.states(work, ["ws:3"])
+      #=> %{"ws:3" => :live}
   """
 
   alias CodingAgentFramework.Mains.Starts
@@ -36,9 +36,11 @@ defmodule CodingAgentFramework.Mains.Work do
   @spec key(String.t(), integer) :: String.t()
   def key(host, id), do: "#{host}:#{id}"
 
-  @doc "Whether the work of the row `key` names is `:live` or has `:ended`."
-  @spec state(t, String.t()) :: :live | :ended | {:unknown, term}
-  def state(%__MODULE__{} = work, key) do
+  @doc "Whether the work of the row each of `keys` names is `:live` or has `:ended`, by key."
+  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
+  def states(%__MODULE__{} = work, keys), do: Map.new(keys, &{&1, state(work, &1)})
+
+  defp state(work, key) do
     # The id follows the last colon: a host's name may hold one.
     with [_, host, n] <- Regex.run(~r/\A(.*):(\d+)\z/, key),
          true <- host == work.host do

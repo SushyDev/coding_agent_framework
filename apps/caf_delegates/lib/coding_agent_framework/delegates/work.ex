@@ -22,8 +22,8 @@ defmodule CodingAgentFramework.Delegates.Work do
   is `asking`, and after.
 
       {:ok, work} = Delegates.Work.open(path, path, "ws")
-      Delegates.Work.state(work, "ws:12")
-      #=> :live
+      Delegates.Work.states(work, ["ws:12"])
+      #=> %{"ws:12" => :live}
   """
 
   alias CodingAgentFramework.Delegates.Table
@@ -49,9 +49,11 @@ defmodule CodingAgentFramework.Delegates.Work do
   @spec key(String.t(), integer) :: String.t()
   def key(host, id), do: "#{host}:#{id}"
 
-  @doc "Whether the work of the row `key` names is `:live` or has `:ended`."
-  @spec state(t, String.t()) :: :live | :ended | {:unknown, term}
-  def state(%__MODULE__{} = work, key) do
+  @doc "Whether the work of the row each of `keys` names is `:live` or has `:ended`, by key."
+  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
+  def states(%__MODULE__{} = work, keys), do: Map.new(keys, &{&1, state(work, &1)})
+
+  defp state(work, key) do
     with {:ok, id} <- parse(work, key) do
       case Table.get(work.db, id) do
         nil -> :ended

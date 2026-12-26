@@ -133,7 +133,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       db: Path.join(c.dir, "leases.db"),
       host: "ws",
       resources: %{"slot" => 1, {"slot", "box"} => 1},
-      holders: %{"job" => &Jobs.Work.state(c.work, &1)},
+      holders: %{"job" => &Jobs.Work.states(c.work, &1)},
       interval: 50
     ]
 

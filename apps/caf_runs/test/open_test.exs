@@ -44,7 +44,7 @@ defmodule CodingAgentFramework.RunsOpenTest do
          db: Path.join(dir, "leases.db"),
          host: "ws",
          resources: %{"slot" => 1},
-         holders: %{"run" => live, "job" => live},
+         holders: %{"run" => each_key(live), "job" => each_key(live)},
          max_wait: 3_600_000}
       )
 

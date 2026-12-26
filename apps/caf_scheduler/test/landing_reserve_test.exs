@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.LandingReserveTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"slot" => 3},
-      holders: %{"work" => state, "run" => state},
+      holders: %{"work" => each_key(state), "run" => each_key(state)},
       notify: &send(test, {:cue, &1}),
       queue_bound: 8,
       max_wait: 60_000,

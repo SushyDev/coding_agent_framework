@@ -1003,7 +1003,7 @@ defmodule CodingAgentFramework.JobsTest do
     stop_supervised!(Jobs)
     {:ok, work} = Jobs.Work.open(c.opts[:dir])
     db = Path.join(c.dir, "leases.db")
-    holders = %{"job" => &Jobs.Work.state(work, &1)}
+    holders = %{"job" => &Jobs.Work.states(work, &1)}
     opts = [db: db, host: "test", resources: resources, holders: holders] ++ more
     scheduler = start_supervised!({Scheduler, opts})
     notify = &Scheduler.cue(scheduler, &1)

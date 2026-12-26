@@ -226,7 +226,7 @@ defmodule CodingAgentFramework.Runs do
       {:ok, runs} = Runs.new("/srv/caf", programs, [%{match: ~r/^mix test\\b/, class: :heavy}])
       :ok = Runs.prepare(runs, programs, 4790, secret)
       Intake.start_link(..., pre_tool_use: Runs.pre_tool_use(runs, &MyApp.pre_tool_use/1))
-      Scheduler.start_link(..., holders: %{"run" => &Runs.state(runs, &1)})
+      Scheduler.start_link(..., holders: %{"run" => &Runs.states(runs, &1)})
   """
 
   alias CodingAgentFramework.{Holder, PhysicalPath, Programs}
@@ -1439,8 +1439,8 @@ defmodule CodingAgentFramework.Runs do
   defp sh_quote(word), do: "'" <> String.replace(word, "'", ~S('\'')) <> "'"
 
   @doc """
-  The owner's answer for a lease whose holder is `{"run", key}`, `key` the wrapper's `"<pid>
-  <start time>"`: `:live` while that process runs, `:ended` once its pid is gone or another
+  The owner's answer for each lease whose holder is `{"run", key}`, by key, `key` the wrapper's
+  `"<pid> <start time>"`: `:live` while that process runs, `:ended` once its pid is gone or another
   program's, `{:unknown, reason}` when `ps` cannot say. For the `Scheduler`'s `holders:`.
 
   On a host of this machine it reads `/proc` first (`proc`, F-442;
@@ -1449,8 +1449,10 @@ defmodule CodingAgentFramework.Runs do
   the recorded one `:live`; anything else is left to `ps`, so a start `/proc` does not give as
   `ps` does costs one `ps`, never a live run taken for ended.
   """
-  @spec state(t, String.t()) :: :live | :ended | {:unknown, term}
-  def state(%__MODULE__{} = runs, key) do
+  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
+  def states(%__MODULE__{} = runs, keys), do: Map.new(keys, &{&1, state(runs, &1)})
+
+  defp state(runs, key) do
     with [pid, start] <- String.split(key, " ", parts: 2),
          {pid, ""} when pid > 0 <- Integer.parse(pid),
          start when start != "" <- Holder.Process.normal(start) do

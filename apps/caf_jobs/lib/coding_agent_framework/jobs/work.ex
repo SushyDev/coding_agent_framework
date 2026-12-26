@@ -14,8 +14,8 @@ defmodule CodingAgentFramework.Jobs.Work do
 
       iex> dir = CodingAgentFramework.TestHost.test_dir()
       iex> {:ok, work} = CodingAgentFramework.Jobs.Work.open(dir)
-      iex> CodingAgentFramework.Jobs.Work.state(work, "j1")
-      :ended
+      iex> CodingAgentFramework.Jobs.Work.states(work, ["j1"])
+      %{"j1" => :ended}
   """
 
   alias CodingAgentFramework.Jobs.{History, Table}
@@ -36,9 +36,11 @@ defmodule CodingAgentFramework.Jobs.Work do
          do: {:ok, %__MODULE__{db: db}}
   end
 
-  @doc "Whether the work of job `id` is `:live` or has `:ended`."
-  @spec state(t, String.t()) :: :live | :ended | {:unknown, term}
-  def state(%__MODULE__{db: db}, id) do
+  @doc "Whether the work of each job in `ids` is `:live` or has `:ended`, by its id."
+  @spec states(t, [String.t()]) :: %{String.t() => :live | :ended | {:unknown, term}}
+  def states(%__MODULE__{} = work, ids), do: Map.new(ids, &{&1, state(work, &1)})
+
+  defp state(%{db: db}, id) do
     case Table.get(db, id) do
       %{state: state} when state in @live -> :live
       _ended_or_none -> :ended

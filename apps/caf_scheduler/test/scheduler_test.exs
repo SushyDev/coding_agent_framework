@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       db: Path.join(dir, "leases.db"),
       host: "ws",
       resources: %{"seat" => 1, "slot" => 2, "lock" => 1},
-      holders: %{"work" => &owner(work, &1)},
+      holders: %{"work" => each_key(&owner(work, &1))},
       allowance: fn a -> Agent.get(gates, &Map.get(&1.spent, a, :room)) end,
       notify: &send(test, {:cue, &1}),
       queue_bound: 2,
@@ -83,7 +83,8 @@ defmodule CodingAgentFramework.SchedulerTest do
   # F-722, F-918: a run is open while its request is queued or its lease held. Work of another
   # holder kind is no run, and another module's is not the agent's.
   test "the open runs are the queued ones and the held ones, and the last one's end", ctx do
-    holders = %{"work" => &owner(ctx.work, &1), "run" => &owner(ctx.work, &1)}
+    owner = each_key(&owner(ctx.work, &1))
+    holders = %{"work" => owner, "run" => owner}
     s = start(ctx.opts, queue_bound: 4, holders: holders)
 
     run = fn id, module ->
@@ -836,7 +837,7 @@ defmodule CodingAgentFramework.SchedulerTest do
   test "cues queued while a check runs are answered by one more check, not one each (F-299)",
        ctx do
     {owner, asks, block} = counting_owner(self())
-    s = start(ctx.opts, holders: %{"work" => owner}, resources: %{"seat" => 3})
+    s = start(ctx.opts, holders: %{"work" => each_key(owner)}, resources: %{"seat" => 3})
     for id <- ~w(a b c), do: {:ok, _} = Scheduler.request(s, req(id, :delegate, %{"seat" => 1}))
     Scheduler.leases(s)
     before = :counters.get(asks, 1)
@@ -856,7 +857,7 @@ defmodule CodingAgentFramework.SchedulerTest do
   # its mailbox until the test sends `:go` to the returned pid.
   defp held(ctx) do
     {owner, _asks, block} = counting_owner(self())
-    s = start(ctx.opts, holders: %{"work" => owner}, resources: %{"seat" => 2})
+    s = start(ctx.opts, holders: %{"work" => each_key(owner)}, resources: %{"seat" => 2})
     {:ok, %{id: a}} = Scheduler.request(s, req("a", :delegate, %{"seat" => 1}))
     assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
 
@@ -1035,7 +1036,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       end
     end
 
-    s = start(ctx.opts, holders: %{"work" => stalled})
+    s = start(ctx.opts, holders: %{"work" => each_key(stalled)})
     assert_receive {:asked, "held", ^s}, 5_000
 
     drain =
@@ -1202,7 +1203,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       owner(ctx.work, key)
     end
 
-    s = start(ctx.opts, holders: %{"work" => counted}, resources: %{"seat" => 3})
+    s = start(ctx.opts, holders: %{"work" => each_key(counted)}, resources: %{"seat" => 3})
     for id <- ~w(a b), do: {:ok, _} = Scheduler.request(s, req(id, :delegate, %{"seat" => 1}))
     Scheduler.leases(s)
     before = :counters.get(asks, 1)

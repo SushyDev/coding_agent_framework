@@ -1220,7 +1220,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       {:ok, %{id: id}} =
         await(fn -> ok(List.first(Table.with_status(ctx.dtable, "test", ["starting"]))) end)
 
-      assert Work.state(work, "test:#{id}") == :live
+      assert work_state(work, "test:#{id}") == :live
       # The row is written before the Scheduler is asked. A stop before the request waits there
       # is the other refusal, `:no_scheduler`.
       assert {:ok, _} =
@@ -1234,7 +1234,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       GenServer.stop(scheduler)
       assert {:refused, {:lease, :scheduler_ended}} = Task.await(task)
       assert %{status: "refused"} = Table.get(ctx.dtable, id)
-      assert Work.state(work, "test:#{id}") == :ended
+      assert work_state(work, "test:#{id}") == :ended
     end
 
     test "queued, then refused at its deadline", ctx do
@@ -1299,8 +1299,8 @@ defmodule CodingAgentFramework.DelegatesTest do
              ] =
                Scheduler.leases(scheduler)
 
-      assert Work.state(work, key) == :live
-      assert Work.state(work, "other:#{id}") == {:unknown, {:not_mine, "other:#{id}"}}
+      assert work_state(work, key) == :live
+      assert work_state(work, "other:#{id}") == {:unknown, {:not_mine, "other:#{id}"}}
     end
 
     # Delegate.tla's WorkEndedIsFree (F-163's new-1): a start that reached Sessions after its
@@ -1314,7 +1314,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
       :ok = Table.update(ctx.dtable, id, status: "refused", reason: "interrupted")
       assert %{status: "running"} = session_row(ctx, name)
-      assert Work.state(work, "test:#{id}") == :live
+      assert work_state(work, "test:#{id}") == :live
 
       # Its process gone and its agent row stopped, the seat goes.
       kill_delegate(ctx, id, [])
@@ -1326,7 +1326,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           if session_row(ctx, name).status == "stopped", do: {:ok, 1}
         end)
 
-      assert Work.state(work, "test:#{id}") == :ended
+      assert work_state(work, "test:#{id}") == :ended
     end
   end
 
@@ -2120,7 +2120,7 @@ defmodule CodingAgentFramework.DelegatesTest do
           db: Path.join(ctx.dir, "leases.db"),
           host: "test",
           resources: %{"seat" => 1},
-          holders: %{"delegate" => &Work.state(work, &1)}
+          holders: %{"delegate" => &Work.states(work, &1)}
         ],
         more
       )
@@ -5082,6 +5082,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = CodingAgentFramework.Store.let_go(held)
     {:ok, _} = await(fn -> {:ok, Table.get(ctx.dtable, one)} end, &(&1.asked_for == mid))
   end
+
+  defp work_state(work, key), do: work |> Work.states([key]) |> Map.fetch!(key)
 
   defp seat_passes(n) do
     receive do

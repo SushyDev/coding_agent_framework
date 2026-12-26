@@ -254,7 +254,7 @@ defmodule CodingAgentFramework.RunsTest do
             db: Path.join(dir, "leases.db"),
             host: "ws",
             resources: %{"slot" => 1},
-            holders: %{"run" => &Runs.state(runs, &1)},
+            holders: %{"run" => &Runs.states(runs, &1)},
             interval: 50
           ] ++ opts
         )
@@ -286,7 +286,7 @@ defmodule CodingAgentFramework.RunsTest do
         db: Path.join(dir, "leases.db"),
         host: "ws",
         resources: %{"slot" => 1},
-        holders: %{"run" => &Runs.state(runs, &1)},
+        holders: %{"run" => &Runs.states(runs, &1)},
         interval: 50
       ]
 
@@ -700,7 +700,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, %{released_by: "monitor"}} = await(fn -> released?(s, "toolu_k") end)
       assert {:ok, %{status: status}} = Task.await(run, 20_000)
       assert status != 0
-      assert Runs.state(ctx.runs, key) == :ended
+      assert run_state(ctx.runs, key) == :ended
     end
 
     # F-442: the sweep reads a run's holder by its pid and its start time, so a pid another
@@ -715,15 +715,15 @@ defmodule CodingAgentFramework.RunsTest do
       [pid, _start] = String.split(key, " ", parts: 2)
       reused = pid <> " Thu Jan  1 00:00:00 1970"
 
-      assert Runs.state(ctx.runs, key) == :live
-      assert Runs.state(ctx.runs, reused) == :ended
+      assert run_state(ctx.runs, key) == :live
+      assert run_state(ctx.runs, reused) == :ended
 
       {:ok, seats} =
         Scheduler.start_link(
           db: Path.join(ctx.dir, "seats.db"),
           host: "ws",
           resources: %{"seat" => 2},
-          holders: %{"run" => &Runs.state(ctx.runs, &1)},
+          holders: %{"run" => &Runs.states(ctx.runs, &1)},
           interval: 50
         )
 
@@ -756,22 +756,22 @@ defmodule CodingAgentFramework.RunsTest do
 
       case :os.type() do
         {:unix, :linux} ->
-          assert Runs.state(broken, key) == :live
+          assert run_state(broken, key) == :live
           # A start /proc does not give is left to ps, which fails: unknown, never ended.
-          assert Runs.state(broken, pid <> " Thu Jan  1 00:00:00 1970") == {:unknown, :ps}
+          assert run_state(broken, pid <> " Thu Jan  1 00:00:00 1970") == {:unknown, :ps}
 
         _ ->
-          assert Runs.state(broken, key) == {:unknown, :ps}
+          assert run_state(broken, key) == {:unknown, :ps}
       end
 
       # Without /proc, ps alone: its failure is unknown.
-      assert Runs.state(%{broken | proc: nil}, key) == {:unknown, :ps}
+      assert run_state(%{broken | proc: nil}, key) == {:unknown, :ps}
 
       {:ok, _} = kill(pid, "-KILL")
       Task.await(run, 20_000)
 
       if :os.type() == {:unix, :linux} do
-        gone = fn -> if Runs.state(broken, key) == :ended, do: {:ok, :ended} end
+        gone = fn -> if run_state(broken, key) == :ended, do: {:ok, :ended} end
         assert {:ok, :ended} = await(gone)
       end
     end
@@ -1106,6 +1106,8 @@ defmodule CodingAgentFramework.RunsTest do
     assert post.("class=heavy", "wrong").status == 401
     assert %{status: 200, resp_body: "refused bad_class -\n"} = post.("class=main", secret)
   end
+
+  defp run_state(runs, key), do: runs |> Runs.states([key]) |> Map.fetch!(key)
 
   defp await(fun), do: CodingAgentFramework.TestHost.await(fun, 10_000)
 end

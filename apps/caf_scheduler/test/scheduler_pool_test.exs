@@ -35,7 +35,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       db: Path.join(test_dir(), "leases.db"),
       host: "ws",
       resources: %{"seat" => 1, {"slot", "mac"} => 1, "slot" => 1},
-      holders: %{"work" => fn _ -> :live end},
+      holders: %{"work" => each_key(fn _ -> :live end)},
       notify: &send(test, {:cue, &1}),
       clock: fn -> Agent.get(world, & &1.now) end,
       pool: pool,
@@ -212,7 +212,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     beat(ctx, "b", free_cores: 1)
     {:ok, ended} = Agent.start_link(fn -> MapSet.new() end)
     state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
-    s = start(ctx, holders: %{"work" => state})
+    s = start(ctx, holders: %{"work" => each_key(state)})
 
     assert {:ok, %{id: old, host: "a", run: "r"}} =
              Scheduler.request(s, pool("r-1", %{}, run: "r"))
@@ -239,7 +239,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     beat(ctx, "b", free_cores: 1)
     {:ok, ended} = Agent.start_link(fn -> MapSet.new() end)
     state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
-    s = start(ctx, holders: %{"work" => state})
+    s = start(ctx, holders: %{"work" => each_key(state)})
     k = ~s(["p","w"])
     alone = [copy: k, alone: true]
 
@@ -275,7 +275,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
   test "a lease on an expired host is lost, keeps its room, and is released past the bound",
        ctx do
     beat(ctx, "a", cores: 2, free_cores: 2)
-    s = start(ctx, holders: Map.put(ctx.opts[:holders], "job", fn _ -> :live end))
+    s = start(ctx, holders: Map.put(ctx.opts[:holders], "job", each_key(fn _ -> :live end)))
     job = pool("r1", %{cores: 2}, holder: {"job", "r1"})
     assert {:ok, %{id: id, host: "a"}} = Scheduler.request(s, job)
     # The grant's own cue.
@@ -417,7 +417,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       beat(ctx, "a", free_cores: 4)
       {:ok, ended} = Agent.start_link(fn -> MapSet.new() end)
       state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
-      s = start(ctx, holders: %{"work" => state})
+      s = start(ctx, holders: %{"work" => each_key(state)})
       assert {:ok, %{id: one, host: "a"}} = Scheduler.request(s, pool("d-1", %{host: "a"}))
       assert {:ok, %{id: two, host: "a"}} = Scheduler.request(s, pool("d-2", %{host: "a"}))
 
