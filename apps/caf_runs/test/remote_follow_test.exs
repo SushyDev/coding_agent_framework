@@ -755,6 +755,27 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
              Runs.Follow.row(part(c.tab, :follow), "run-toolu_f4")
   end
 
+  # F-920, `LostJob.tla`'s `LostIsGiven`: the run had asked again when it was cut. A restart ended
+  # that request, unsent, so the run's end is its lost job's.
+  test "a run whose job was lost and whose next request was never sent ends lost", c do
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f8.err")
+    command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; kill -KILL 0)
+    run = Task.async(fn -> wrapped(c, "toolu_f8", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+
+    {:ok, db} = Jobs.Table.open(Path.join([c.dir, "jobs", "jobs.db"]))
+    job = Jobs.Table.get(db, "run-toolu_f8")
+    next = %{id: "run-toolu_f8-2", run: "run-toolu_f8", state: "interrupted", late: "told"}
+    :ok = Jobs.Table.put(db, Map.merge(job, Map.merge(next, %{lease: nil, began: nil})))
+    File.write!(gate, "go\n")
+
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
+    assert_receive {:told, %{run: "run-toolu_f8", what: :lost, line: "ended unknown lost"}}
+    assert {:ok, %{state: "lost"}} = Runs.Follow.row(part(c.tab, :follow), "run-toolu_f8")
+  end
+
   test "a passed deadline with the job alive moves the deadline on", c do
     c = %{c | follow: c.follow ++ [floor: 300]}
     first_tree(c)
@@ -991,6 +1012,24 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     assert_receive {:asked, {:get, "run-t4-1"}, _}, 10_000
     refute_received {:asked, {:get, "run-t4-2"}, _}
+  end
+
+  # F-920: the older job was lost, and the newer one was sent before the restart.
+  test "LostIsGiven: the follow reads the newer job of a run whose older job was lost", c do
+    job = %{lease: 7, host: "box", stale: nil, code: nil, began: 1}
+    lost = Map.merge(job, %{id: "run-t5-1", state: "lost", stale: 8, late: "stale"})
+    sent = Map.merge(job, %{id: "run-t5-2", state: "running", lease: 8})
+
+    answer = fn
+      {:of_run, _}, at -> {:reply, [lost, sent], at}
+      {:result, _}, at -> {:reply, {:ok, :none}, at}
+      _get, at -> {:reply, {:unknown, :stand_in}, at}
+    end
+
+    quiet_follow(c, "run-t5", answer)
+    assert_receive {:asked, {:get, "run-t5-2"}, _}, 10_000
+    refute_received {:asked, {:get, "run-t5-1"}, _}
+    refute_received {:told, _}
   end
 
   test "a job whose cancel is never answered ends unknown, naming its job, host and lease", c do

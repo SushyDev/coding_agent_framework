@@ -740,6 +740,49 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       assert {:ok, %{id: "wait-cb-1"}} = Jobs.result(c.jobs, "cb")
     end
 
+    # The older job dies with no exit while the newer one is not sent, and its host says so.
+    defp dies_on_a(c) do
+      granted_on_b(c)
+      record = Path.join([c.dir, "a", "jobs", "wait-cb-1.pid"])
+      [wrapper | _] = record |> File.read!() |> String.split()
+      {_, 0} = System.cmd(program!(:kill), ["-KILL", "--", "-" <> wrapper])
+      assert %{state: "lost", late: "owed", stale: nil} = settled(c, "wait-cb-1")
+      assert {:ok, _} = released(c, "wait-cb-1")
+      assert {:ok, :none} = Jobs.result(c.jobs, "cb")
+    end
+
+    test "LostWaits: an older job read lost is no end of the run while the newer is not sent, and is stale from its send",
+         c do
+      dies_on_a(c)
+      # Further settles hand nothing on.
+      :ok = Jobs.cue(c.jobs, %{topic: "jobs"})
+      assert %{late: "owed"} = row(c, "wait-cb-1")
+
+      File.write!(Path.join(c.dir, "go-migrate"), "")
+      assert_receive {:new, {:ok, %{exit: 0}}}, 20_000
+      %{lease: newer} = row(c, "cb-2")
+      assert %{state: "lost", late: "stale", stale: ^newer} = row(c, "wait-cb-1")
+      assert {:ok, %{id: "cb-2"}} = Jobs.result(c.jobs, "cb")
+      refute ran?(c, "wait-cb-1")
+    end
+
+    test "LostIsGiven: an older job read lost is the run's end once the newer one ended unsent",
+         c do
+      dies_on_a(c)
+      assert {:ok, :withdrawn} = Jobs.withdraw(c.jobs, "cb-2")
+
+      told = fn ->
+        Jobs.cue(c.jobs, %{topic: "jobs"})
+        with %{late: "told"} = row <- row(c, "wait-cb-1"), do: {:ok, row}
+      end
+
+      assert {:ok, %{state: "lost", stale: nil}} = await(told, scaled(5_000))
+      assert {:ok, %{id: "wait-cb-1"}} = Jobs.result(c.jobs, "cb")
+      File.write!(Path.join(c.dir, "go-migrate"), "")
+      assert_receive {:new, {:refused, _}}, 20_000
+      refute ran?(c, "cb-2")
+    end
+
     test "OldStops: once the newer job is sent, it is not withdrawn, and the older one is stopped",
          c do
       granted_on_b(c)
