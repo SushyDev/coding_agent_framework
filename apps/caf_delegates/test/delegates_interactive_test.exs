@@ -1561,17 +1561,21 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     {_, log} =
       own_log(fn ->
-        # The step's chunk is answered a scaled 700 ms before the step's end; budget and margin
-        # alike grow with the host's load.
+        # The step's chunk is answered a scaled 1,200 ms before the step's end, less what its
+        # `tail` took to start; budget and margin alike grow with the host's load.
         {:ok, _} = await(fn -> if File.exists?(held), do: {:ok, held} end)
 
         receive do
         after
-          scaled(3_000) - scaled(700) -> :ok
+          scaled(3_000) - scaled(1_200) -> :ok
         end
 
-        File.write!(held, "\n")
+        # Opened for both: a `tail` its step's end cut reads no more, and an open for writing
+        # alone would then wait for a reader for ever, past the test's own bound.
+        pipe = File.open!(held, [:read, :write, :raw])
+        :ok = :file.write(pipe, "\n")
         :sys.get_state(ctx.delegates, scaled(10_000))
+        File.close(pipe)
       end)
 
     refute own(log, ctx.delegates) =~ "ran out of the"
