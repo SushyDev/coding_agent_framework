@@ -446,7 +446,11 @@ defmodule CodingAgentFramework.NodeTest do
     ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
     start(ws)
     # The instance's side of these facts is not built yet: the test hears them.
-    hears = fn _db, fact -> send(me, {:fact, fact}) && {:ok, [], []} end
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
     pair = pair(ctx.dir, "mac", ws, nil, hears)
     LinkPair.carry_all(pair)
     first = %{"uuid" => Stream.uuid(), "text" => "Fix it."}
