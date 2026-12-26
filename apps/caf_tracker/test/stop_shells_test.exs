@@ -2,6 +2,7 @@ defmodule CodingAgentFramework.StopShellsTest do
   @moduledoc """
   The shells a session's `Stop` rows list are read once, as each row enters the `Tracker`'s view
   (F-935), from a real `Intake` table: at the first read of every row and at a cue's read by id.
+  So is each post-tool row's own time, which the tool calls show.
   """
   use ExUnit.Case, async: true
 
@@ -12,22 +13,18 @@ defmodule CodingAgentFramework.StopShellsTest do
   @topic "intake:h:work"
   @said String.duplicate("said ", 400)
 
-  defmodule Main do
+  defmodule Memory do
     @moduledoc false
     @behaviour CodingAgentFramework.Tracker.Source
 
     @impl true
-    def open(_opts), do: {:ok, nil}
+    def open(opts), do: {:ok, opts[:row]}
 
     @impl true
-    def describe(_opts), do: %{topic: "sessions:h", scope: {"h", "agents"}, kind: :agents}
+    def describe(opts), do: Map.new(Keyword.take(opts, [:topic, :scope, :kind]))
 
     @impl true
-    def read(_state, _ids) do
-      row = %{id: 1, host: "h", name: "main", kind: "main", parent: nil, project: "app"}
-      row = Map.merge(row, %{account: "work", status: "running", session_id: "s1"})
-      {:ok, %{read_at: 1, rows: [row]}}
-    end
+    def read(row, _ids), do: {:ok, %{read_at: 1, rows: [row]}}
   end
 
   setup do
@@ -37,7 +34,22 @@ defmodule CodingAgentFramework.StopShellsTest do
     # Two rows of the first read: "b1" is listed since 100.
     add(db, body(["b1"]), 100)
     add(db, body(["b1", "b2"]), 200)
-    sources = [{Main, []}, {TableSource, table: Table, db: path, host: "h", account: "work"}]
+    add(db, timed("tu1", 40), 100, "PostToolUse")
+    # Posted before the session moved from another account.
+    add(db, timed("tu0", 30), 90, "PostToolUse", "old")
+
+    agent = %{id: 1, host: "h", name: "main", kind: "main", parent: nil, project: "app"}
+    agent = Map.merge(agent, %{account: "work", status: "running", session_id: "s1"})
+    calls = for i <- 3..0//-1, do: %{id: "tu#{i}", name: "Bash", started_at: i, ended_at: i}
+    agents = %{"sub" => [%{id: "tu1", name: "Bash", started_at: 1, ended_at: 1}]}
+    transcript = %{id: 1, account: "work", session_id: "s1", tools: calls, agent_tools: agents}
+
+    sources = [
+      {Memory, topic: "sessions:h", scope: {"h", "agents"}, kind: :agents, row: agent},
+      {Memory, topic: "transcripts:h", scope: {"h", "work"}, kind: :transcripts, row: transcript},
+      {TableSource, table: Table, db: path, host: "h", account: "work"},
+      {TableSource, table: Table, db: path, host: "h", account: "old"}
+    ]
 
     tracker =
       TrackerSetup.loaded([sources: sources, timer: false], &start_supervised!({Tracker, &1}))
@@ -47,9 +59,7 @@ defmodule CodingAgentFramework.StopShellsTest do
 
   test "a look decodes no body, and a cue's read only the body of its row", ctx do
     assert %{count: 2} = background(ctx)
-    session = :trace.session_create(:stop_shells, self(), [])
-    :trace.function(session, {JSON, :decode, 1}, true, [])
-    :trace.process(session, ctx.tracker, true, [:call])
+    session = trace(ctx)
 
     background(ctx)
     assert decoded(session, ctx.tracker) == 0
@@ -65,7 +75,8 @@ defmodule CodingAgentFramework.StopShellsTest do
     id = add(ctx.db, body(["b3"]), 300)
     cue(ctx, id)
     {:ok, view} = Tracker.view(ctx.tracker, parts: [:events])
-    rows = Enum.sort_by(Enum.map(view[{"h", "work"}].events, & &1.row), & &1.id)
+    rows = for %{row: %{event: "Stop"} = row} <- view[{"h", "work"}].events, do: row
+    rows = Enum.sort_by(rows, & &1.id)
 
     assert Enum.map(rows, & &1.shells) == [["b1"], ["b1", "b2"], ["b3"]]
     assert %{id: ^id, event: "Stop", written_at: 300, data: data} = List.last(rows)
@@ -101,6 +112,47 @@ defmodule CodingAgentFramework.StopShellsTest do
     assert background(ctx) == %{count: 1, since: 100, source: "stop", groups: nil}
   end
 
+  test "a call for the tool calls decodes no body, and a cue's read only the body of its row",
+       ctx do
+    assert %{"tu0" => 30, "tu1" => 40, "tu2" => nil} = durations(ctx)
+    session = trace(ctx)
+    durations(ctx)
+    assert decoded(session, ctx.tracker) == 0
+
+    cue(ctx, add(ctx.db, timed("tu2", 50), 300, "PostToolUseFailure"))
+    assert %{"tu1" => 40, "tu2" => 50} = durations(ctx)
+    durations(ctx)
+    assert decoded(session, ctx.tracker) == 1
+    :trace.session_destroy(session)
+  end
+
+  test "a subagent's calls show their own times", ctx do
+    assert durations(ctx, "sub") == %{"tu1" => 40}
+  end
+
+  test "a post-tool body that is no JSON, or has another shape, gives no time", ctx do
+    bodies = ["not json", "[1]", timed("tu2", -1), timed("tu2", 1.5), timed(2, 5), nil]
+
+    for body <- bodies do
+      cue(ctx, add(ctx.db, body, 300, "PostToolUse"))
+      assert %{"tu0" => 30, "tu1" => 40, "tu2" => nil, "tu3" => nil} = durations(ctx)
+    end
+  end
+
+  defp timed(id, ms), do: JSON.encode!(%{tool_use_id: id, tool_name: "Bash", duration_ms: ms})
+
+  defp durations(ctx, agent \\ "main") do
+    {:ok, calls} = Tracker.tool_calls(ctx.tracker, agent)
+    Map.new(calls, &{&1.id, &1.duration_ms})
+  end
+
+  defp trace(ctx) do
+    session = :trace.session_create(:stop_shells, self(), [])
+    :trace.function(session, {JSON, :decode, 1}, true, [])
+    :trace.process(session, ctx.tracker, true, [:call])
+    session
+  end
+
   defp background(ctx) do
     {:ok, %{agents: [%{name: "main", background: background}]}} = Tracker.agents(ctx.tracker)
     background
@@ -129,10 +181,10 @@ defmodule CodingAgentFramework.StopShellsTest do
     JSON.encode!(%{last_assistant_message: @said, background_tasks: tasks})
   end
 
-  defp add(db, body, at) do
-    key = "Stop:#{System.unique_integer([:positive])}"
-    row = %{key: key, event: "Stop", session_id: "s1", data: body, problem: nil, hold: nil}
-    {:new, id} = Table.insert(db, "h", "work", row, at)
+  defp add(db, body, at, event \\ "Stop", account \\ "work") do
+    key = "#{event}:#{System.unique_integer([:positive])}"
+    row = %{key: key, event: event, session_id: "s1", data: body, problem: nil, hold: nil}
+    {:new, id} = Table.insert(db, "h", account, row, at)
     id
   end
 end

@@ -116,7 +116,8 @@ defmodule CodingAgentFramework.Tracker do
 
   A `Stop` row of `:events` has its `data` cut to `{"background_tasks": [{"id", "type"}]}`, its
   shell tasks alone, and their ids under `shells` (F-935). `Intake`'s table keeps the whole
-  input: read it there by the row's id (`Intake.Table.rows_by_id/2`).
+  input: read it there by the row's id (`Intake.Table.rows_by_id/2`). A post-tool row keeps its
+  `data`, and gains `duration`, its call's `{tool_use_id, duration_ms}` or nil.
 
       Tracker.view(tracker, parts: [:agents])
       #=> {:ok, %{{"laptop", "agents"} => %{agents: [...], sources: %{...}, age: 120}, ...}}
