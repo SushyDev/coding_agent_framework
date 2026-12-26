@@ -172,6 +172,44 @@ defmodule CodingAgentFramework.LinkHostsTest do
     end)
   end
 
+  # The messages of an end, in the order the test gives. The real ones come from two processes, so
+  # no test can order them. The host's processes run on.
+  defp ends(links, order) do
+    mons = Map.new(:sys.get_state(links).mons, fn {mon, watched} -> {watched, mon} end)
+    [_, link, _] = parts(links, "mac")
+    of = %{group: {"mac", :group}, link: {"mac", :link, link}}
+    # So all of them are there before it reads the first.
+    :sys.suspend(links)
+    for {who, why} <- order, do: send(links, {:DOWN, mons[of[who]], :process, link, why})
+    :sys.resume(links)
+  end
+
+  test "the reason is the last part's, also when the group's end is read before it", c do
+    links = hosts([host(c, "mac")])
+    up("mac")
+    {:ok, _} = crash(links, "mac", :kill)
+
+    log =
+      capture_log(fn ->
+        ends(links, group: :shutdown, link: {:boom, "a text"})
+        assert Hosts.read(links) == {:ok, %{"mac" => {:ended, {:link, :boom}, 7}}}
+      end)
+
+    assert log =~ "last: link, :boom."
+    refute log =~ "a text"
+  end
+
+  test "a part whose end does not come leaves the reason before it, and holds up nothing", c do
+    links = hosts([host(c, "mac")])
+    up("mac")
+    {:ok, _} = crash(links, "mac", :kill)
+
+    capture_log(fn ->
+      ends(links, group: :shutdown)
+      assert Hosts.read(links) == {:ok, %{"mac" => {:ended, {:link, :killed}, 7}}}
+    end)
+  end
+
   test "a stop ends every part before it returns", c do
     links = hosts([host(c, "mac"), host(c, "linux")])
     up("linux")

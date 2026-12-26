@@ -18,7 +18,9 @@ defmodule CodingAgentFramework.Link.Hosts do
 
   **What ended last** is `{part, name}`: the name of the crash's reason, with none of what it holds,
   since a reason can have a message's text (`Store.Hushed.tag/1`). It is `{:group, name}` when the
-  host's supervisor itself was ended, and `:not_known` when no word of it came.
+  host's supervisor itself was ended, and `:not_known` when no word of it came. The end of the
+  supervisor can be read before those of its parts, so it takes theirs first, and waits at most a
+  second for each.
 
   Options, beside those: `hosts:`, the options of each `Link.Host`; and `clock:`, a function that
   answers the wall clock's ms.
@@ -34,6 +36,8 @@ defmodule CodingAgentFramework.Link.Hosts do
   @call 5_000
   # Under this process's own `shutdown`.
   @stop 25_000
+  # How long it waits for the next end of a part whose supervisor has ended. A call has 5 s.
+  @last_end 1_000
 
   @type last :: {:heard | :link | :carrier | :group, atom} | :not_known
   @type state :: :starting | :running | {:ended, last, at :: integer}
@@ -205,12 +209,33 @@ defmodule CodingAgentFramework.Link.Hosts do
 
   # A supervisor that spent its budget ends with `:shutdown`, whatever its part ended with.
   defp group_down(s, host, reason) when reason in [:shutdown, :noproc] do
+    s = last_ends(s, host)
     %{max_restarts: n, max_seconds: seconds} = s.restarts
     last = s.groups[host].last || :not_known
     ended(s, host, last, "its parts ended more than #{n} times in #{seconds} s")
   end
 
   defp group_down(s, host, reason), do: ended(s, host, {:group, name(reason)}, "it was ended")
+
+  # The parts ended before their supervisor did. But no order holds between the messages of two
+  # processes, so the supervisor's end can be read before theirs, and one of theirs has the reason
+  # (F-928). They are on their way: it takes each in the order they came, and stops at the first
+  # that does not come in time.
+  defp last_ends(s, host) do
+    parts = for {mon, {^host, _part, _pid} = part} <- s.mons, into: %{}, do: {mon, part}
+
+    receive do
+      {:DOWN, mon, :process, pid, reason} when is_map_key(parts, mon) ->
+        {^host, part, ^pid} = parts[mon]
+
+        last_ends(
+          part_down(update_in(s.mons, &Map.delete(&1, mon)), host, part, pid, reason),
+          host
+        )
+    after
+      if(parts == %{}, do: 0, else: @last_end) -> s
+    end
+  end
 
   defp ended(s, host, last, what) do
     Logger.error(
