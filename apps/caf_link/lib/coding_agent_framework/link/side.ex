@@ -30,6 +30,12 @@ defmodule CodingAgentFramework.Link.Side do
   A store that stays busy cuts the link with `:store_busy`, and nothing is lost: the rows are
   sent again after the next hello. `write` answers it as a refusal.
 
+  **A store that is busy at the start.** The instance's side starts all the same, *closed*: it has
+  no store, and each request tries to open it first. While that fails, the answer is `{:refused,
+  {:sqlite, :busy}}`. To the node this is a dial that failed. An attempt that failed answers each
+  request that was sent before it ended, so none waits for a second one. An open is all or nothing,
+  and any other refusal of it ends the process. The node's side does not start on a busy store.
+
   **A node that hangs** (`model/tla/Carrier.tla`, rule 5). A carrier may live on while the node behind
   it does nothing. So once no line came for `ask:` ms the instance's side sends `:ask`, and the
   node answers `:here` in every state, before it reads its store. With no line at all for `answer:`
@@ -64,7 +70,7 @@ defmodule CodingAgentFramework.Link.Side do
             when state == :up or
                    (is_tuple(state) and elem(state, 0) == :stuck and is_integer(elem(state, 1)))
 
-  @doc "Opens the side's tables."
+  @doc "Opens the side's tables, and leaves no connection open when it refuses."
   @callback open(keyword) :: {:ok, map} | {:refused, term}
   @doc "Whether this side speaks first, once a carrier is there."
   @callback first?() :: boolean
@@ -91,7 +97,7 @@ defmodule CodingAgentFramework.Link.Side do
 
   @doc false
   def call(side, request) do
-    GenServer.call(side, request, @call)
+    GenServer.call(side, {System.monotonic_time(), request}, @call)
   catch
     :exit, {:noproc, _} -> {:refused, :no_link}
     :exit, {:timeout, _} -> {:unknown, {:timeout, @call}}
@@ -125,22 +131,36 @@ defmodule CodingAgentFramework.Link.Side do
 
   @impl true
   def init({role, opts}) do
-    case role.open(opts) do
-      {:ok, side} ->
-        notify = Keyword.get(opts, :notify, fn _ -> :ok end)
-        # Only `Link` gives the two bounds.
-        quiet = %{ask: opts[:ask], answer: opts[:answer], timer: nil}
-        {:ok, down(Map.merge(quiet, %{role: role, side: side, notify: notify}))}
+    notify = Keyword.get(opts, :notify, fn _ -> :ok end)
+    # Only `Link` gives the two bounds.
+    quiet = %{ask: opts[:ask], answer: opts[:answer], timer: nil}
+    s = %{role: role, opts: opts, side: nil, failed: nil, notify: notify}
 
-      {:refused, reason} ->
-        {:stop, reason}
+    case open(down(Map.merge(quiet, s))) do
+      {:refused, reason} -> {:stop, reason}
+      {_, s} -> {:ok, s}
+    end
+  end
+
+  # Only `Link` gives `open:`, the ms its open may wait, and so may be closed.
+  defp open(s) do
+    case s.role.open(s.opts) do
+      {:ok, side} ->
+        {:ok, %{s | side: side}}
+
+      {:refused, {:sqlite, {:busy, _, _}}} = busy ->
+        if s.opts[:open], do: {:closed, %{s | failed: System.monotonic_time()}}, else: busy
+
+      refused ->
+        refused
     end
   end
 
   defp down(s), do: Map.merge(s, %{state: :down, carrier: nil, mon: nil, sent: 0, commit: nil})
 
   @impl true
-  def handle_call(request, _from, s), do: Wire.hushed(fn -> answer(request, s) end)
+  def handle_call({sent, request}, _from, s),
+    do: Wire.hushed(fn -> opened(s, sent, &answer(request, &1)) end)
 
   # A step of its own: a busy read here must not lose the cursors that a step before it saved.
   @impl true
@@ -148,6 +168,19 @@ defmodule CodingAgentFramework.Link.Side do
 
   @impl true
   def handle_info(message, s), do: Wire.hushed(fn -> info(message, s) end)
+
+  defp opened(%{side: nil, failed: failed} = s, sent, _answer) when sent < failed,
+    do: {:reply, {:refused, {:sqlite, :busy}}, s}
+
+  defp opened(%{side: nil} = s, _sent, answer) do
+    case open(s) do
+      {:ok, s} -> answer.(s)
+      {:closed, s} -> {:reply, {:refused, {:sqlite, :busy}}, s}
+      {:refused, reason} = refused -> {:stop, reason, refused, s}
+    end
+  end
+
+  defp opened(s, _sent, answer), do: answer.(s)
 
   defp answer({:connect, carrier}, s) do
     s = if s.carrier, do: cut(s, :replaced), else: s

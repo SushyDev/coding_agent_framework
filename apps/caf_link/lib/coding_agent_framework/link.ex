@@ -57,10 +57,13 @@ defmodule CodingAgentFramework.Link do
 
   # `answer` is longer than the node may take over two lines: each may wait 2 s for its store.
   @quiet [ask: 10_000, answer: 30_000]
+  # An attempt to open waits this long, then up to `Store.busy_bound/0` for its transaction: 3 s in
+  # all, under the 5 s of a call that waits for it.
+  @open [open: 1_000]
 
   @doc "Starts the instance's side for one host."
   @spec start_link(keyword) :: GenServer.on_start()
-  def start_link(opts), do: Side.start_link(__MODULE__, Keyword.merge(@quiet, opts))
+  def start_link(opts), do: Side.start_link(__MODULE__, Keyword.merge(@open ++ @quiet, opts))
 
   @doc "Gives it a carrier, in place of the one it has."
   @spec connect(GenServer.server(), pid) :: :ok | {:refused, term} | {:unknown, term}
@@ -82,15 +85,27 @@ defmodule CodingAgentFramework.Link do
 
   @impl true
   def open(opts) do
-    host = Keyword.fetch!(opts, :host)
+    [host, path] = Enum.map([:host, :path], &Keyword.fetch!(opts, &1))
 
-    with {:ok, db} <- Store.open(Keyword.fetch!(opts, :path), @schema) do
-      first = [host: host, era: 1, written: 0, acked: 0, applied: 0]
-      Store.insert(db, "link_nodes", first, "ON CONFLICT DO NOTHING")
-      [node] = Store.select(db, "link_nodes", @node, "host = ?1", [host])
+    with {:ok, db} <- Store.open(path, @schema, wait: Keyword.fetch!(opts, :open)),
+         {:ok, node} <- joined(db, path, host) do
       given = Map.new([:commit, :apply, :lost], &{&1, Keyword.fetch!(opts, &1)})
       {:ok, node |> Map.merge(given) |> Map.merge(%{db: db, host: host})}
     end
+  end
+
+  # The host's row, made at its first open. One transaction, so one wait for the write lock.
+  defp joined(db, path, host) do
+    Store.transaction(db, fn ->
+      first = [host: host, era: 1, written: 0, acked: 0, applied: 0]
+      Store.insert(db, "link_nodes", first, "ON CONFLICT DO NOTHING")
+      [node] = Store.select(db, "link_nodes", @node, "host = ?1", [host])
+      {:ok, node}
+    end)
+  rescue
+    busy in Store.Busy ->
+      :ok = Store.let_go(db)
+      {:refused, {:sqlite, {:busy, path, busy.waited}}}
   end
 
   @impl true

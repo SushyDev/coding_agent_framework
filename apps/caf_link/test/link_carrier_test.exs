@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.LinkCarrierTest do
 
   import CodingAgentFramework.LinkPair
 
-  alias CodingAgentFramework.{Host, Link, TestHost, TestSshd}
+  alias CodingAgentFramework.{Host, Link, Store, TestHost, TestSshd}
   alias CodingAgentFramework.Link.{Carrier, Heard, Listener}
 
   # Longer than what the pipes and the sockets between the two sides hold at once.
@@ -18,7 +18,7 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     @impl true
     def init({node, test}), do: {:ok, {node, test}}
     @impl true
-    def handle_call({:connect, carrier}, _, {node, _} = s),
+    def handle_call({_sent, {:connect, carrier}}, _, {node, _} = s),
       do: {:reply, Link.Node.connect(node, carrier), s}
 
     @impl true
@@ -253,6 +253,21 @@ defmodule CodingAgentFramework.LinkCarrierTest do
     :yes = :global.register_name(key, pair.link)
     again(carrier)
     assert_receive {:carrier, {:hello, 3}}
+  end
+
+  test "a closed Link is a dial that failed, and says why", c do
+    mode(c, :join)
+    listen(c)
+    :ok = stop_supervised!(:link)
+    {:ok, held} = Store.hold(c.pair.opts.link[:path])
+    pair = run(c.pair, :link)
+    carrier = carry_with(c, link: pair.link)
+    assert_receive {:carrier, {:cut, 1, :store_busy, 500}}, TestHost.scaled(10_000)
+    assert {:ok, %{dial: :waiting, last: :store_busy}} = Carrier.status(carrier)
+
+    :ok = Store.let_go(held)
+    again(carrier)
+    assert_receive {:carrier, {:hello, 2}}, TestHost.scaled(5_000)
   end
 
   test "a host's three parts start again together, and what was written crosses", c do

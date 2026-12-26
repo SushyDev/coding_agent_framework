@@ -5685,7 +5685,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - **What an instance runs for another host** (F-891, `Link.Host`). Whether the host is heard
   (`Link.Heard`), the instance's side of the link (`Link`) and the ssh that carries it
   (`Link.Carrier`), under one supervisor for each host. The three start again together, since each
-  would miss what another knew; two hosts share nothing. No instance starts one yet.
+  would miss what another knew. A busy store ends none of them. While `Link` runs, it cuts the link,
+  and the carrier dials again. When `Link` starts, it is *closed* and opens the store at a later
+  request (`Link.Side`). So no loaded minute spends a restart. No instance starts one yet.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The
