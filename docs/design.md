@@ -5832,7 +5832,7 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   there reads as `lost`, and an end goes out for it. Its last end is `unknown`, `store_lost`, also
   after a give-up, until a start there is done: the node knows nothing of that process, and refuses a
   start while it answers under the agent's name. No order goes out for a message that is known to
-  have gone in, nor for one under an older fence. Nothing calls these functions yet.
+  have gone in, nor for one under an older fence. The links call these functions, but no order goes out yet.
 
 - **Git between hosts** (F-891, `HostGit.tla`, `CodingAgentFramework.HostGit`). Built and not
   called yet: agents still run on the workstation only. A host has no login to the forge. The

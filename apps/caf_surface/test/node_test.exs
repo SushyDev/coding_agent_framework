@@ -560,14 +560,15 @@ defmodule CodingAgentFramework.NodeTest do
     {:ok, rows} = CodingAgentFramework.host_links(c.instance)
     row = Enum.find(rows, &(&1.host == host))
 
-    if ready.(row) do
-      row
-    else
-      receive do
-        {:caf_cue, %{topic: "links"}} -> row_when(c, host, ready)
-      after
-        scaled(10_000) -> flunk("no more cue of the links, and the row is #{inspect(row)}")
-      end
+    if ready.(row), do: row, else: cued(c, host, ready, row)
+  end
+
+  # The same, but a cue comes first.
+  defp cued(c, host, ready, row \\ nil) do
+    receive do
+      {:caf_cue, %{topic: "links"}} -> row_when(c, host, ready)
+    after
+      scaled(10_000) -> flunk("no more cue of the links, and the row was #{inspect(row)}")
     end
   end
 
@@ -647,8 +648,7 @@ defmodule CodingAgentFramework.NodeTest do
 
   # Both homes are here, and only the ssh between them is a stand-in: it runs the real netcat on
   # the socket that the node opened.
-  test "a node's facts reach the instance's tables over its ssh, and one it refuses is in sight",
-       ctx do
+  defp linked(ctx) do
     node = node_config(ctx.dir, "mac")
     start(node)
     socket = Link.Listener.path(node.home)
@@ -658,10 +658,67 @@ defmodule CodingAgentFramework.NodeTest do
     hosts = %{"mac" => Map.put(entry, :node, %{home: node.home})}
     c = instance_config(ctx.dir, Path.join(ctx.dir, "ws"), noded(hosts))
     parts = CodingAgentFramework.parts(start(c))
-    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
+    {:ok, ref} = CodingAgentFramework.subscribe(c.instance, ["links", "host_agents"])
+    row_when(c, "mac", &up?/1)
+    %{node: node, c: c, parts: parts, ref: ref}
+  end
 
-    up = &match?(%{heard: {:ok, %{state: :heard}}, link: {:ok, %{state: :up}}}, &1)
-    row_when(c, "mac", up)
+  defp up?(row),
+    do: match?(%{heard: {:ok, %{state: :heard}}, link: {:ok, %{state: :up}}}, row)
+
+  test "the end of a connection is cued, and so is the next hello", ctx do
+    %{node: node, c: c, ref: ref} = linked(ctx)
+    # From here on only what is new is heard: `Cues` has sent every cue of the first hello by the
+    # time it answers this.
+    :ok = CodingAgentFramework.unsubscribe(c.instance, ref)
+    old_cues()
+    {:ok, _} = CodingAgentFramework.subscribe(c.instance, ["links"])
+
+    stop(node)
+    cut = &match?(%{link: {:ok, %{state: :down}}, dial: {:ok, %{cuts: 1}}}, &1)
+    assert %{state: :running} = cued(c, "mac", cut)
+    start(node)
+    cued(c, "mac", &up?/1)
+  end
+
+  defp old_cues do
+    receive do
+      {:caf_cue, _} -> old_cues()
+    after
+      0 -> :ok
+    end
+  end
+
+  test "what a person reads of a link is cued, and a row on its way is not" do
+    changed = %{topic: "links", ids: ["mac"]}
+    own = %{topic: "logins:mac"}
+
+    for event <- [
+          :running,
+          :ended,
+          {:heard, {:unheard, 5}},
+          {:heard, {:heard, 5}},
+          {:link, {:state, :up}},
+          {:link, {:state, {:stuck, 3, :bad_login}}},
+          {:carrier, {:cut, 1, {:no_node, ""}, 500}}
+        ],
+        do: assert({event, HostLinks.cue({"mac", event})} == {event, changed})
+
+    assert HostLinks.cue({"mac", {:link, {:cue, own}}}) == own
+
+    # The end of a connection reaches the carrier too, which says why.
+    for event <- [
+          {:link, {:took, 3}},
+          {:link, {:said, 3}},
+          {:link, {:cut, :no_answer}},
+          {:carrier, {:hello, 1}}
+        ],
+        do: assert({event, HostLinks.cue({"mac", event})} == {event, nil})
+  end
+
+  test "a node's facts reach the instance's tables over its ssh, and one it refuses is in sight",
+       ctx do
+    %{c: c, parts: parts} = linked(ctx)
 
     # The node checks its login once the link is up, and the inbox asks for it.
     await(fn ->
