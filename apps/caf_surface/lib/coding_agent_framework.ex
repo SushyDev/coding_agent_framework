@@ -108,6 +108,7 @@ defmodule CodingAgentFramework do
     HooksSilent,
     Home,
     Host,
+    HostGit,
     Hosts,
     Inlet,
     Interventions,
@@ -2528,18 +2529,24 @@ defmodule CodingAgentFramework do
 
          {
            Sessions.Node,
-           # A start needs a checkout of its commit, and nothing brings one to a node yet.
            db: db,
            host: c.workstation,
            programs: w.programs,
            store: store,
            commit: c.commit,
            orders: fn -> Link.Node.orders(pid.(:link), 0) end,
+           behind: &Link.Node.behind/2,
            write: &Link.Node.write(pid.(:link), &1),
            sessions: pid.(:sessions),
            stream: pid.(:stream),
            press: press(c, w),
-           launch: fn _start -> {:refused, :no_checkout} end
+           launch: &node_launch(c, w, &1),
+           tree: &node_git(c, w, pid.(:reaper), :tree, &1, &2),
+           left: &Holder.Process.left(w.programs, &1, timeout: 10_000),
+           head: fn agent, run ->
+             start = %{start_id: run["start_id"], project: run["project"], branch: run["branch"]}
+             node_git(c, w, pid.(:reaper), :head, agent, start)
+           end
          }
        end},
       {:login_facts,
@@ -2570,6 +2577,25 @@ defmodule CodingAgentFramework do
       {:listener,
        fn pid -> {Link.Listener, path: Link.Listener.path(c.home), node: pid.(:link)} end}
     ]
+  end
+
+  # What this host adds to a start that the instance decided. The login is the account's own copy
+  # here, and the order names the account alone.
+  defp node_launch(c, w, start) do
+    with {:ok, account} <- Accounts.ready(w.accounts, start.account) do
+      own = Map.to_list(start.variables)
+      env = Map.update(c.env, :tools, own, &(&1 ++ own))
+      {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
+    end
+  end
+
+  # What a node reads of a start's worktree or branch. The instance makes the worktrees of a node under
+  # the node's home (`HostGit`'s `dir`).
+  defp node_git(c, w, reaper, what, agent, start) do
+    at = %{host: w.programs, dir: c.home, project: %{name: start.project}}
+    row = %{id: start.start_id, agent: agent, branch: start.branch}
+    opts = [timeout: 10_000, reaper: reaper]
+    if what == :tree, do: HostGit.tree(at, row, opts), else: HostGit.head(at, row, opts)
   end
 
   defp login_events(c, db, pid) do

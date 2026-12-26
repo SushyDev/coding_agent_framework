@@ -1,6 +1,6 @@
 # F-891 unit 6a: deploying the node
 
-The plan and the model (6a-1), both accepted by framework-main, `build` (6a-3), the keeper (6a-2), the
+The plan and the model (6a-1), both accepted, `build` (6a-3), the keeper (6a-2), the
 host's service (6a-5), and `switch` (6a-4). `F-891.md` ("Unit 6a,
 deploying the node", B.5) says what is fixed. This page says who decides each step and how the work
 splits. Nothing here was tried on a host or measured.

@@ -5,6 +5,7 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
   alias CodingAgentFramework.Stream.Fold
 
   doctest Facts
+  doctest CodingAgentFramework.Sessions.Heads
 
   @row %{
     name: "app-fix",

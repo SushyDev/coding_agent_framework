@@ -316,6 +316,154 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert row(ctx).status == "stopped"
   end
 
+  # HostSeat.tla's NoDoomedStart.
+  test "a start is not made when its agent was given up behind it", ctx do
+    # The node reads the orders with no end in them; the end is stored before the start's mark.
+    blind = fn ->
+      {:ok, orders} = Link.Node.orders(ctx.link, 0)
+      {:ok, if(fact(facts(ctx), 1), do: orders, else: Enum.filter(orders, &(&1.kind == "start")))}
+    end
+
+    row = [agent: "d1", kind: "start", fence: 1, at: 0]
+    start = [n: 1, body: JSON.encode!(start(Stream.uuid()))]
+    Store.insert(ctx.db, "node_orders", start ++ row)
+    ends = [n: 2, body: JSON.encode!(%{"how" => "now"}), kind: "end"]
+    Store.insert(ctx.db, "node_orders", Keyword.merge(row, ends))
+
+    node = start_node(ctx, orders: blind)
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => "given_up"}} = fact(facts, 1)
+    Sessions.Node.look(node)
+    facts = facts_until(ctx, node, &fact(&1, 2))
+    assert %{outcome: {2, "refused"}, body: %{"reason" => "no_session"}} = fact(facts, 2)
+    assert row(ctx) == nil
+  end
+
+  test "a start waits for the answer about its worktree, and is refused without one", ctx do
+    me = self()
+
+    tree = fn agent, start ->
+      send(me, {:tree, self(), agent, start.start_id})
+      receive do: ({:tree, answer} -> answer)
+    end
+
+    node = start_node(ctx, tree: tree, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    assert_receive {:tree, act, "d1", 7}, scaled(5_000)
+    send(act, {:tree, {:unknown, :timeout}})
+    assert_receive {:tree, act, "d1", 7}, scaled(5_000)
+    assert facts(ctx) == []
+    send(act, {:tree, {:refused, :not_made}})
+    facts = facts_until(ctx, node, &fact(&1, 1))
+    assert %{outcome: {1, "refused"}, body: %{"reason" => "not_made"}} = fact(facts, 1)
+    assert row(ctx) == nil
+  end
+
+  # HostGit.tla, rule 8.
+  test "the branch is read once nothing of its runs is left, and told once", ctx do
+    me = self()
+
+    ask = fn what ->
+      send(me, {what, self()})
+      receive do: ({:is, answer} -> answer)
+    end
+
+    # The node's clock is moved past the bound by hand.
+    late = :counters.new(1, [])
+    clock = fn -> System.os_time(:millisecond) + :counters.get(late, 1) end
+    left = fn groups -> ask.({:left, groups}) end
+    head = fn agent, run -> ask.({:head, agent, run["start_id"], run["branch"]}) end
+    node = start_node(ctx, left: left, head: head, clock: clock, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &fact(&1, 1))
+    %{pid: pid, proc_start: began, start_order: run} = row(ctx)
+    order(ctx, 2, "end", %{"how" => "after_messages"})
+    facts = facts_until(ctx, node, &told?(&1, "gone", 1))
+    refute told?(facts, "head", 1)
+
+    # A process that is left holds the branch's commit up, and is told after a minute, once.
+    held = {:ok, [%{pid: 9, name: "make"}]}
+    assert_receive {{:left, [{^pid, ^began}]}, act}, scaled(5_000)
+    send(act, {:is, held})
+    assert_receive {{:left, _}, act}, scaled(5_000)
+    refute told?(facts(ctx), "head", 1)
+    :counters.add(late, 1, 61_000)
+    send(act, {:is, held})
+    assert_receive {{:left, _}, act}, scaled(5_000)
+    assert %{"held" => [%{"pid" => 9, "name" => "make"}], "since" => _} = head(facts(ctx))
+
+    # From then on it is asked for once a minute, whatever else makes the node look.
+    idle = fn ->
+      settled(node)
+      if :sys.get_state(node).jobs == %{}, do: {:ok, :idle}
+    end
+
+    send(act, {:is, held})
+    assert {:ok, :idle} = await(idle, scaled(5_000))
+    Sessions.Node.cue(node, %{topic: "stream:ws", ids: ["another"]})
+    :counters.add(late, 1, 30_000)
+    assert {:ok, :idle} = idle.()
+    refute_received {{:left, _}, _}
+    :counters.add(late, 1, 31_000)
+    assert_receive {{:left, _}, act}, scaled(5_000)
+    send(act, {:is, held})
+    assert {:ok, :idle} = await(idle, scaled(5_000))
+    refute_received {{:left, _}, _}
+    # A cue that names the agent's row asks at once.
+    Sessions.Node.cue(node, %{topic: "sessions:ws", ids: [row(ctx).id]})
+    assert_receive {{:left, _}, act}, scaled(5_000)
+
+    send(act, {:is, {:ok, []}})
+    assert_receive {{:head, "d1", 7, "unit/a"}, act}, scaled(5_000)
+    send(act, {:is, {:ok, %{commit: "c0ffee", branches: [{"x", "beef"}], more: 0}}})
+    facts = facts_until(ctx, node, &told?(&1, "head", 2))
+    body = %{"run" => run, "commit" => "c0ffee", "branches" => [["x", "beef"]], "more" => 0}
+    assert head(facts) == body
+    stop_supervised!(Sessions.Node)
+    settled(start_node(ctx, left: left, head: head))
+    refute_received {{_, _}, _}
+    assert facts(ctx) == facts
+  end
+
+  test "a branch that waits to be read holds up no start, and the first run's group stays", ctx do
+    me = self()
+
+    left = fn groups ->
+      send(me, {:left, groups})
+      {:ok, [%{pid: 9, name: "make"}]}
+    end
+
+    node = start_node(ctx, left: left, again_after: 20)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    facts_until(ctx, node, &fact(&1, 1))
+    first = {row(ctx).pid, row(ctx).proc_start}
+    order(ctx, 2, "end", %{"how" => "after_messages"})
+    facts_until(ctx, node, &told?(&1, "gone", 1))
+    assert_receive {:left, [^first]}, scaled(5_000)
+    order(ctx, 3, "start", start(Stream.uuid()), "d1", 2)
+    facts_until(ctx, node, &fact(&1, 3))
+    second = {row(ctx).pid, row(ctx).proc_start}
+    order(ctx, 4, "end", %{"how" => "after_messages"}, "d1", 2)
+    facts_until(ctx, node, &told?(&1, "gone", 2))
+    assert_receive {:left, [^first, ^second]}, scaled(5_000)
+  end
+
+  test "another agent's end behind a start does not refuse it", ctx do
+    ends = [
+      n: 2,
+      agent: "d2",
+      kind: "end",
+      fence: 1,
+      body: JSON.encode!(%{"how" => "now"}),
+      at: 0
+    ]
+
+    Store.insert(ctx.db, "node_orders", ends)
+    node = start_node(ctx)
+    order(ctx, 1, "start", start(Stream.uuid()))
+    assert %{outcome: {1, "done"}} = ctx |> facts_until(node, &fact(&1, 1)) |> fact(1)
+  end
+
   test "an agent's start that hangs holds up no other agent", ctx do
     {claude, gate} = gated(ctx, ctx.claude)
 
@@ -403,11 +551,15 @@ defmodule CodingAgentFramework.SessionsNodeTest do
       commit: "c1",
       boot: "b1",
       orders: fn -> Link.Node.orders(ctx.link, 0) end,
+      behind: &Link.Node.behind/2,
       write: write,
       sessions: ctx.sessions,
       stream: ctx.stream,
       press: ctx.press,
       launch: launches(ctx, ctx.claude),
+      tree: fn _agent, _start -> {:ok, headless(ctx, :on_message)[:cwd]} end,
+      left: fn _groups -> {:ok, []} end,
+      head: fn _agent, _run -> {:unknown, :no_checkout} end,
       again_after: 200
     ]
 
@@ -417,13 +569,14 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   defp launches(ctx, claude) do
-    own = Keyword.take(headless(ctx, :on_message), [:cwd, :env, :tool_timeout])
+    own = Keyword.take(headless(ctx, :on_message), [:env, :tool_timeout])
     fn _start -> {:ok, ctx.account, [claude: claude] ++ own} end
   end
 
   defp start(uuid) do
     %{
       "commit" => "c1",
+      "start_id" => 7,
       "account" => "work",
       "project" => "app",
       "branch" => "unit/a",
@@ -455,6 +608,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   defp fact(facts, n), do: Enum.find(facts, &(&1.about == n))
+  defp head(facts), do: Enum.find(Enum.reverse(facts), &(&1.kind == "head")).body
   defp told?(facts, kind, n), do: Enum.count(facts, &(&1.kind == kind)) >= n
 
   defp facts_until(ctx, node, ok?) do

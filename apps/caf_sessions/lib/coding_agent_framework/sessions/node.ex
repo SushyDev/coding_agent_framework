@@ -19,10 +19,21 @@ defmodule CodingAgentFramework.Sessions.Node do
   process never waits for one. An `end` behind a start waits at most until the start's deadline, and
   one `now` also for each message it takes back, `Stream.take_back/4`'s bound each.
 
+  **The branch is read after the end** (`Sessions.Heads`, `model/tla/HostGit.tla`): once a run is over
+  and nothing waits to be done, one act looks whether a process of its group is left, and then reads
+  the branch. The groups come first, so no commit of theirs comes after the read. No start of the agent
+  begins while that act runs.
+
   An end that is `unknown` says that the agent's process may still run on this host.
 
+  **A start that nobody wants any more is refused**, `given_up` (`model/tla/HostSeat.tla`, rule 5):
+  an end `now` of the same agent is stored behind it. The look is in the transaction that begins the
+  start. An end that is stored later ends a running agent. An end `after_messages` refuses no start,
+  since it waits for that start's first turn.
+
       {:ok, node} = Sessions.Node.start_link(db: path, host: "linux-1", store: id, commit: commit,
-        orders: fn -> Link.Node.orders(link, 0) end, write: &Link.Node.write(link, &1),
+        orders: fn -> Link.Node.orders(link, 0) end, behind: &Link.Node.behind/2,
+        write: &Link.Node.write(link, &1),
         sessions: sessions, stream: stream, launch: launch, press: press)
   """
 
@@ -31,7 +42,7 @@ defmodule CodingAgentFramework.Sessions.Node do
   require Logger
 
   alias CodingAgentFramework.{Programs, Sessions, Shell, Store, Stream}
-  alias CodingAgentFramework.Sessions.{Facts, Orders, Table}
+  alias CodingAgentFramework.Sessions.{Facts, Heads, Orders, Table}
 
   @again 5_000
   @timeout 30_000
@@ -50,12 +61,22 @@ defmodule CodingAgentFramework.Sessions.Node do
   - `db:`, the node's store file, and `host:`, the host its rows name;
   - `store:`, the id of that store, and `commit:`, the node's build;
   - `orders:`, a function that answers `{:ok, orders}`, every order not gone yet, oldest first;
+  - `behind:`, a function of the store and an order that answers the orders of the same agent stored
+    behind it. It is called within `write:`, so it reads the store it is given and calls nobody;
   - `write:`, a function of a function of the store that answers facts, which runs it in one
     transaction and answers `{:ok, numbers}` or why not;
   - `sessions:`, `stream:`, and `press:`, the bound that `Sessions.stop/3` takes;
   - `launch:`, a function of a start (`Orders.read/1`) that answers `{:ok, account, launch}`, what
-    this host adds to it (`claude:`, `worktree:`, `env:` with the start's variables), or
-    `{:refused, reason}`. It waits for nothing;
+    this host adds to it (`claude:`, `env:` with the start's variables), or `{:refused, reason}`.
+    It is called within `write:` too, so it waits for nothing;
+  - `tree:`, a function of an agent's name and its start that answers `{:ok, path}`, the worktree
+    made for that start, or why not. It may run git: it is called in the act's own process, and must
+    answer well before `timeout:`. After `{:unknown, reason}` it is asked again until the start's
+    deadline;
+  - `left:`, a function of groups, `{pid, start}` of each leader, that answers `{:ok, processes}`, the
+    ones that still run in them (`CodingAgentFramework.Holder.Process.left/3`), or why not;
+  - `head:`, a function of an agent's name and its run (`Heads`) that answers what the start's branch
+    holds, as `CodingAgentFramework.HostGit.head/3` does. Both are called in the act's own process;
   - optionally `timeout:`, a start's own (ms, 30 000 by default); `again_after:` (ms, 5 000 by
     default); `clock:`, a function answering wall-clock ms; and `boot:`, this boot's id, or
     `programs:`, the host's, for `boot/2` to read it. A host whose boot can't be told does not
@@ -68,9 +89,12 @@ defmodule CodingAgentFramework.Sessions.Node do
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads, do: %{topics: ~w(sessions:* stream:*), cue: &cue/2}
 
-  @doc "Hands it a cue: the rows are read again. Answers `:ok` at once."
+  @doc """
+  Hands it a cue: the rows are read again. A branch that waits to be read is asked for at once when the
+  cue names its agent's row or session. Answers `:ok` at once.
+  """
   @spec cue(GenServer.server(), map) :: :ok
-  def cue(node, _cue), do: look(node)
+  def cue(node, %{ids: ids}), do: GenServer.cast(node, {:cue, ids})
 
   @doc "Tells it that an order came. Answers `:ok` at once."
   @spec look(GenServer.server()) :: :ok
@@ -114,7 +138,12 @@ defmodule CodingAgentFramework.Sessions.Node do
          {:ok, _} <- Table.open(path),
          {:ok, _} <- Stream.Table.open(path),
          {:ok, db} <- Store.open(path, @schema) do
-      given = for key <- ~w(host store commit orders write sessions stream launch press)a, do: key
+      given =
+        for key <-
+              ~w(host store commit orders write sessions stream launch press)a ++
+                ~w(behind tree left head)a,
+            do: key
+
       s = Map.new(given, &{&1, Keyword.fetch!(opts, &1)})
 
       own = %{
@@ -128,6 +157,8 @@ defmodule CodingAgentFramework.Sessions.Node do
         answers: %{},
         # Whether a process of a refused start ran, by the start's key.
         ran: %{},
+        # When a run's branch was last asked for, by agent.
+        heads: %{},
         timer: nil,
         due: false
       }
@@ -140,6 +171,11 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   @impl true
   def handle_cast(:look, s), do: {:noreply, soon(s)}
+
+  def handle_cast({:cue, ids}, s) do
+    heads = Map.reject(s.heads, fn {_agent, last} -> Enum.any?(last.ids, &(&1 in ids)) end)
+    {:noreply, soon(%{s | heads: heads})}
+  end
 
   @impl true
   def handle_info(:look, s), do: {:noreply, look_all(%{s | due: false})}
@@ -185,11 +221,14 @@ defmodule CodingAgentFramework.Sessions.Node do
         keys = for %{kind: "start"} = order <- orders, do: Orders.key(s.store, order)
         s = %{s | ran: Map.take(s.ran, keys)}
         busy = for {_, {agent, _, _}} <- s.jobs, do: agent
-        agents = Enum.uniq(Map.keys(by_agent) ++ telling(s)) -- busy
+        telling = telling(s)
+        s = %{s | heads: Map.take(s.heads, telling)}
+        agents = Enum.uniq(Map.keys(by_agent) ++ telling) -- busy
         numbers = Enum.map(orders, & &1.n)
 
         Enum.reduce(agents, s, fn agent, s ->
-          one(s, %{agent: agent, orders: by_agent[agent] || [], numbers: numbers, hold: false})
+          at = %{agent: agent, orders: by_agent[agent] || [], numbers: numbers}
+          one(s, Map.merge(at, %{hold: false, asked: false}))
         end)
 
       no ->
@@ -205,7 +244,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
     for %{start_order: key} = row when key != nil <- Table.rows(s.db, s.host),
         body = JSON.decode!(told[row.name] || "{}"),
-        not (row.status in Table.free() and body["gone"] == key),
+        not (row.status in Table.free() and body["gone"] == key) or Heads.owed(body) != nil,
         do: row.name
   end
 
@@ -216,7 +255,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
     if plan.writes? do
       case s.write.(&store(&1, plan(&1, s, at), at)) do
-        {:ok, _numbers} -> one(answered(s, at), %{at | hold: at.hold or plan.hold})
+        {:ok, _numbers} -> one(answered(s, at), %{at | hold: plan.hold, asked: plan.asked})
         no -> not_yet(s, no)
       end
     else
@@ -255,18 +294,22 @@ defmodule CodingAgentFramework.Sessions.Node do
       store: s.store
     }
 
-    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, hold: at.hold, owed?: false}
-    p = p |> answer(s.answers[at.agent], at.orders, view) |> next(s, at.orders, view, key)
+    p = %{acts: acts, told: told, facts: [], job: nil, mark: nil, owed?: false}
+    p = p |> Map.merge(Map.take(at, [:hold, :asked])) |> read(s.answers[at.agent], at.agent, view)
+    p = p |> answer(s.answers[at.agent], at.orders, view) |> next(db, s, at.orders, view, key)
     open? = Enum.any?(p.acts, fn {_, act} -> act.state != :settled end)
     now = %{row: row, fold: fold, start: started(p.told, key), open?: open?}
     # A run is told gone before the next start's mark: that start makes the row its own.
     {facts, told_now} = Facts.due(p.told, now)
+    told_now = Heads.ended(told_now, now)
+    p = head(p, told_now, now, s, s.heads[at.agent])
 
     Map.merge(p, %{
       told: told_now,
       facts: p.facts ++ facts,
       acts: Map.merge(p.acts, p.mark || %{}),
       session: row && row.session_id,
+      ids: if(row, do: [row.id, row.session_id], else: []),
       changed: Map.reject(Map.merge(p.acts, p.mark || %{}), fn {n, act} -> acts[n] == act end),
       told?: told_now != told,
       writes?: p.mark != nil or p.acts != acts or told_now != told,
@@ -274,7 +317,36 @@ defmodule CodingAgentFramework.Sessions.Node do
     })
   end
 
+  # What the host answered about the branch.
+  defp read(p, {nil, {:head, _run, _groups}, reply}, agent, view) do
+    {facts, told} = Heads.answered(p.told, agent, reply, view.now)
+    # Asked again at once, the host would answer the same. No other act waits for that.
+    %{p | facts: facts, told: told, asked: true}
+  end
+
+  defp read(p, _answer, _agent, _view), do: p
+
+  # The branch waits for every other act: a start may take the worktree up again before it is read. An
+  # act that ends makes a new look, so one that is held would be made again at once. The end of another
+  # agent's act makes one too, so the time of the last ask counts, and not only the look.
+  defp head(p, told, now, s, last) do
+    run = Heads.due(told, now)
+    busy? = p.job != nil or p.mark != nil or p.hold or p.asked
+
+    cond do
+      run == nil ->
+        p
+
+      busy? or Heads.early?(told, last, s.clock.(), s.again) ->
+        %{p | owed?: true}
+
+      true ->
+        %{p | owed?: true, job: {nil, {:head, run, Heads.groups(told, s.boot)}, nil}}
+    end
+  end
+
   defp answer(p, nil, _orders, _view), do: p
+  defp answer(p, {nil, {:head, _run, _groups}, _reply}, _orders, _view), do: p
   defp answer(p, :later, _orders, _view), do: %{p | hold: true}
 
   defp answer(p, {n, job, reply}, orders, view) do
@@ -292,7 +364,7 @@ defmodule CodingAgentFramework.Sessions.Node do
     end
   end
 
-  defp next(p, s, orders, view, key) do
+  defp next(p, db, s, orders, view, key) do
     if ask_ran?(s, orders, p.acts, view) do
       %{p | job: unless(p.hold, do: {nil, {:ran, key}, nil})}
     else
@@ -302,7 +374,7 @@ defmodule CodingAgentFramework.Sessions.Node do
 
         {:settle, n, outcome, reason} ->
           order = Enum.find(orders, &(&1.n == n))
-          p |> settle(order, outcome, reason, view) |> next(s, orders, view, key)
+          p |> settle(order, outcome, reason, view) |> next(db, s, orders, view, key)
 
         # It needs no mark: the rows say that it is owed until `Stream` took it. A plan that writes
         # makes no act, so the outcome is stored by then.
@@ -316,20 +388,26 @@ defmodule CodingAgentFramework.Sessions.Node do
           %{p | job: {n, job, p.acts[n]}}
 
         {:act, n, job} ->
-          # Unit 7: a look for an end that is stored behind this start goes here, in the
-          # transaction that begins it (`NoDoomedStart`).
-          case deadline(s, job, view.now) do
-            {:ok, deadline} ->
-              act = %{state: :begun, boot: s.boot, deadline: deadline}
-              %{p | mark: %{n => act}, job: {n, job, act}}
+          order = Enum.find(orders, &(&1.n == n))
 
+          # The orders read before may be older than this transaction, so it looks again.
+          with :ok <- wanted(db, s, order, job),
+               {:ok, deadline} <- deadline(s, job, view.now) do
+            act = %{state: :begun, boot: s.boot, deadline: deadline}
+            %{p | mark: %{n => act}, job: {n, job, act}}
+          else
             {:refused, reason} ->
-              order = Enum.find(orders, &(&1.n == n))
-              p |> settle(order, :refused, reason, view) |> next(s, orders, view, key)
+              p |> settle(order, :refused, reason, view) |> next(db, s, orders, view, key)
           end
       end
     end
   end
+
+  # `NoDoomedStart`: its first turn would be paid for nothing.
+  defp wanted(db, s, order, {:start, _}),
+    do: if(Enum.any?(s.behind.(db, order), &Orders.now?/1), do: {:refused, :given_up}, else: :ok)
+
+  defp wanted(_db, _s, _order, _job), do: :ok
 
   # Only a refused start's reason says whether a process ran.
   defp ask_ran?(s, orders, acts, %{row: %{status: "refused", start_order: key}}) do
@@ -345,8 +423,8 @@ defmodule CodingAgentFramework.Sessions.Node do
   # A start may be called again for `timeout:` ms after its mark, and the last call answers by the
   # deadline. So an end behind it waits no longer than this.
   defp deadline(s, {:start, start}, now) do
-    with {:ok, _account, launch} <- s.launch.(start),
-         do: {:ok, now + s.timeout + Sessions.start_wait(s.timeout, launch[:worktree])}
+    with {:ok, _account, _launch} <- s.launch.(start),
+         do: {:ok, now + s.timeout + Sessions.start_wait(s.timeout, nil)}
   end
 
   defp deadline(_s, _job, _now), do: {:ok, nil}
@@ -361,6 +439,9 @@ defmodule CodingAgentFramework.Sessions.Node do
         do: Map.put(p.told, "start", [key, Atom.to_string(outcome)]),
         else: p.told
 
+    ran? = order.kind == "start" and (outcome != :refused or match?({:ran, _}, reason))
+    begun = Orders.key(view.store, order)
+    told = if ran?, do: Heads.began(told, order, begun, act.boot), else: told
     told = unsure(told, Orders.uuid(order), outcome)
 
     %{
@@ -419,17 +500,23 @@ defmodule CodingAgentFramework.Sessions.Node do
     plan.facts
   end
 
-  defp run(s, agent, %{job: {n, job, act}, session: session}) do
+  defp run(s, agent, %{job: {n, job, act}, session: session} = plan) do
     {_pid, ref} = spawn_monitor(fn -> exit({:answer, make(s, agent, session, job, act)}) end)
-    put_in(s.jobs[ref], {agent, n, job})
+    s |> asks(agent, job, plan.ids) |> put_in([:jobs, ref], {agent, n, job})
   end
 
+  defp asks(s, agent, {:head, run, _groups}, ids),
+    do: put_in(s.heads[agent], %{key: run["key"], at: s.clock.(), ids: ids})
+
+  defp asks(s, _agent, _job, _ids), do: s
+
   defp make(s, agent, _session, {:start, start}, act) do
-    with {:ok, account, launch} <- s.launch.(start) do
+    with {:ok, account, launch} <- s.launch.(start),
+         {:ok, cwd} <- s.tree.(agent, start) do
       # The last call that is taken still answers by the deadline.
-      by = act.deadline - Sessions.start_wait(s.timeout, launch[:worktree])
+      by = act.deadline - Sessions.start_wait(s.timeout, nil)
       opts = [timeout: s.timeout, caller_deadline: by]
-      launch = order(start) ++ launch
+      launch = order(start) ++ [cwd: cwd] ++ launch
 
       if start.resume,
         do: Sessions.resume(s.sessions, agent, account, start.resume, launch, opts),
@@ -453,6 +540,9 @@ defmodule CodingAgentFramework.Sessions.Node do
 
   defp make(s, agent, _session, {:ran, _key}, _act), do: Sessions.ran(s.sessions, agent)
 
+  defp make(s, agent, _session, {:head, run, groups}, _act),
+    do: with({:ok, []} <- s.left.(groups), do: s.head.(agent, run))
+
   # What the instance decided of the start. Everything else of a launch is this host's.
   defp order(start) do
     maybe =
@@ -463,6 +553,7 @@ defmodule CodingAgentFramework.Sessions.Node do
       role: :delegate,
       kind: :delegate,
       parent: start.parent,
+      project: start.project,
       model: start.model,
       permission_mode: start.permission_mode,
       size: start.viewer,

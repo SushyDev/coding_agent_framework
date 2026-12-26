@@ -424,6 +424,28 @@ defmodule CodingAgentFramework.SessionsHostsTest do
     end
   end
 
+  # HostGit.tla, rule 8.
+  test "a head counts for the run it names alone", %{db: db} do
+    :ok = Hosts.fence(db, "mac", "a", 1)
+    told(db, "agent", %{"status" => "stopped", "run" => "5f:1:1"})
+    assert Hosts.head(db, "mac", "a") == nil
+    told(db, "head", %{"run" => "5f:1:1", "held" => [%{"pid" => 9}], "since" => 1})
+    assert %{"held" => [%{"pid" => 9}]} = Hosts.head(db, "mac", "a")
+    told(db, "head", %{"run" => "5f:1:1", "commit" => "c0ffee"})
+    assert Hosts.head(db, "mac", "a") == %{"run" => "5f:1:1", "commit" => "c0ffee"}
+
+    # A new run is the agent's from its first word on, and a late head of the old one is not its own.
+    told(db, "agent", %{"status" => "starting", "run" => "5f:2:1"})
+    assert Hosts.head(db, "mac", "a") == nil
+    told(db, "head", %{"run" => "5f:1:1", "commit" => "c0ffee"})
+    assert Hosts.head(db, "mac", "a") == nil
+    # Nor is one of a fence that is not the agent's any more.
+    :ok = Hosts.fence(db, "mac", "a", 2)
+    told(db, "head", %{"run" => "5f:2:1", "commit" => "c0ffee"})
+    assert Hosts.head(db, "mac", "a") == nil
+    assert apply_fact(db, "head", %{"run" => "5f:2:1"}, []) == {:refused, {:bad_fact, "head"}}
+  end
+
   test "a fact that breaks a rule is refused, and writes nothing", %{db: db} do
     start = ordered(db, order("start", 1))
     before = agent(db)

@@ -42,6 +42,10 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   its own hand only. `carrier` is the message whose order had this one in its text. It has the same
   word, from the same commits.
 
+  **`host_heads`**, one row for each host and agent: the `head` fact of its newest run (`Heads`), the
+  commit its branch was left at or why none came yet. `head/3` answers it only while that run is still
+  the agent's.
+
   Each change answers the cue `host_agents:<host>`, its `ids` the agents' names: the integer ids of a
   node never cross.
 
@@ -91,6 +95,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   CREATE TABLE IF NOT EXISTS host_messages (message TEXT NOT NULL, host TEXT NOT NULL,
     agent TEXT NOT NULL, word TEXT, reason TEXT, at INTEGER NOT NULL, PRIMARY KEY (message, host));
   CREATE INDEX IF NOT EXISTS host_messages_by_agent ON host_messages (host, agent);
+  CREATE TABLE IF NOT EXISTS host_heads (host TEXT NOT NULL, agent TEXT NOT NULL, run TEXT NOT NULL,
+    body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (host, agent));
   """
   # F-929, for a store that has the table already.
   @added [host_messages: ["hand INTEGER", "carrier TEXT"]]
@@ -231,7 +237,7 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   defp shape(%{kind: kind, order: nil}) when kind in @outcomes, do: {:refused, :no_order}
   defp shape(%{kind: kind}) when kind in @outcomes, do: :ok
 
-  defp shape(%{kind: kind, body: body}) when kind in ~w(agent turn gone late),
+  defp shape(%{kind: kind, body: body}) when kind in ~w(agent turn gone late head),
     do: if(shape?(kind, body), do: :ok, else: {:refused, {:bad_fact, kind}})
 
   defp shape(%{kind: kind}), do: {:refused, {:unknown_kind, kind}}
@@ -244,6 +250,12 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp shape?("gone", %{"exited" => exited}), do: is_list(exited)
   defp shape?("late", %{"message" => message}), do: is_binary(message)
+
+  defp shape?("head", %{"run" => run} = body) do
+    said = Enum.any?([body["commit"], body["reason"]], &is_binary/1) or is_list(body["held"])
+    Orders.number(run) != nil and said
+  end
+
   defp shape?(_kind, _body), do: false
 
   # `now?`: the fact is of the agent's fence.
@@ -285,6 +297,11 @@ defmodule CodingAgentFramework.Sessions.Hosts do
 
   defp write(db, host, %{kind: "late", agent: agent, body: %{"message" => message}}, _now?),
     do: word(db, host, agent, message, "late", nil)
+
+  defp write(db, host, %{kind: "head", agent: agent, body: body}, true) do
+    row = [host: host, agent: agent, run: body["run"], body: Store.text(body), at: now()]
+    Store.upsert(db, "host_heads", row)
+  end
 
   defp write(_db, _host, _fact, false), do: :ok
 
@@ -449,6 +466,23 @@ defmodule CodingAgentFramework.Sessions.Hosts do
       |> Store.select("host_agents", @agent, @here, [host, agent])
       |> Enum.map(&row/1)
       |> List.first()
+
+  @doc """
+  What the node told of the branch of an agent's run, or nil: the `head` fact's body (`Heads`), with
+  string keys. One of an earlier run counts for nothing (`HostGit.tla`, rule 8), so it is nil again
+  from the first word of a new run on.
+  """
+  @spec head(Store.db(), String.t(), String.t()) :: map | nil
+  def head(db, host, agent) do
+    sql =
+      "SELECT h.body FROM host_heads h JOIN host_agents a USING (host, agent, run) " <>
+        "WHERE h.host = ?1 AND h.agent = ?2"
+
+    case Store.query(db, sql, [host, agent]) do
+      [[body]] -> JSON.decode!(body)
+      [] -> nil
+    end
+  end
 
   @doc "The rows of the agents on `host`, by name."
   @spec agents(Store.db(), String.t()) :: [map]

@@ -347,6 +347,17 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     assert Holder.Process.dead?(r)
   end
 
+  test "what a program left in its group is found by the program's pid and start",
+       %{p: p} = ctx do
+    {leader, child} = left_child!(ctx, "alpha")
+    %{record: %{pid: ^leader, start: start}} = reading(p, "alpha", [])
+    left = fn -> Holder.Process.left(programs(), [{leader, start}], timeout: scaled(5_000)) end
+    assert {:ok, [%{pid: ^child, name: name}]} = left.()
+    assert name != ""
+    kill(child, "-KILL")
+    assert {:ok, []} = await(left, &(&1 == []))
+  end
+
   test "a group counts as the record's own only in the boot the record names", %{p: p} = ctx do
     {_leader, child} = left_child!(ctx, "alpha")
     path = Holder.Process.record_path(p, "alpha")

@@ -121,6 +121,13 @@ defmodule CodingAgentFramework.HostGit do
   G update-ref "$m/made" "$c" >&2 || say "failed made"
   say made
   """
+  @tree ~S"""
+  [ -e "$d" ] || say not_made
+  has "$m/gone" && say gone
+  has "$m/made" || say not_made
+  [ -e "$p/.git" ] || say path
+  say tree
+  """
   # The branch's mark is read before its tip and after it: the mark lives exactly as long as the
   # branch is this start's, so the tip is this start's too, with no lock taken.
   @tip ~S"""
@@ -131,6 +138,17 @@ defmodule CodingAgentFramework.HostGit do
   [ -z "$c" ] || at "$c" >/dev/null || say lost
   has "$m/branch" || say gone
   say "tip $t"
+  """
+  @head ~S"""
+  [ -e "$d" ] || say not_made
+  has "$m/gone" && say gone
+  has "$m/branch" || say not_made
+  has "refs/heads/$b" || say no_branch
+  t=$(at "refs/heads/$b") || say lost
+  o=$(G for-each-ref --format='%(objectname) %(refname)' refs/heads) || say "failed list"
+  has "$m/branch" || say gone
+  say "head $t
+  $o"
   """
   # $u is set for a start that was given up and whose end nobody told: it goes only if no agent
   # can have worked there.
@@ -249,6 +267,63 @@ defmodule CodingAgentFramework.HostGit do
       {:ok, "branch_held", _} -> {:refused, :branch_held}
       {:ok, "gone", _} -> {:refused, :gone}
       other -> other
+    end
+  end
+
+  @doc """
+  The folder of the worktree that was made for `row`'s start, read on the host. A node asks before it
+  starts an agent: an older start of the same name had the same folder. It reads `row`'s `id`,
+  `agent` and `branch`, and of `at` the `host`, the `dir` and the project's `name`. Refused: `:gone`
+  once the start was removed there, `:not_made` when its worktree is not whole, and `{:path, path}`
+  when the folder is no worktree any more.
+  """
+  @spec tree(at | map, Starts.row() | map, keyword) :: {:ok, String.t()} | refused | unknown
+  def tree(at, row, opts) do
+    case run_host(at, [], @tree, row, "", clock(opts)) do
+      {:ok, "tree", _} -> {:ok, path(at, row)}
+      {:ok, "gone", _} -> {:refused, :gone}
+      {:ok, "not_made", _} -> {:refused, :not_made}
+      {:ok, "path", _} -> {:refused, {:path, path(at, row)}}
+      other -> other
+    end
+  end
+
+  @doc """
+  `Read`: the commit that the branch of `row`'s start is at, read on the host. A node asks once the
+  agent's processes are gone. `branches` has the checkout's other branches with their commits, 50 at
+  most, and `more` says how many are not listed. Some are other starts'; an agent may have made the
+  rest, and only the instance knows which. It needs of `at` and `row` what `tree/3` does, and refuses
+  as `fetch/3` does.
+  """
+  @spec head(at | map, Starts.row() | map, keyword) ::
+          {:ok, %{commit: String.t(), branches: [{String.t(), String.t()}], more: integer}}
+          | refused
+          | unknown
+  def head(at, row, opts) do
+    case run_host(at, [], @head, row, "", clock(opts)) do
+      {:ok, "head", text} ->
+        [commit | lines] = String.split(text, "\n", trim: true)
+
+        others =
+          for line <- lines,
+              [at, "refs/heads/" <> name] = String.split(line, " ", parts: 2),
+              name != row.branch,
+              do: {name, at}
+
+        {first, rest} = Enum.split(others, 50)
+        {:ok, %{commit: commit, branches: first, more: length(rest)}}
+
+      {:ok, "lost", _} ->
+        {:refused, {:lost, row.branch}}
+
+      {:ok, "no_branch", _} ->
+        {:refused, {:no_branch, row.branch}}
+
+      {:ok, why, _} when why in ["gone", "not_made"] ->
+        {:refused, String.to_existing_atom(why)}
+
+      other ->
+        other
     end
   end
 

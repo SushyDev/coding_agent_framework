@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.Sessions.OrdersTest do
 
   @body %{
     "commit" => "c0ffee",
+    "start_id" => 7,
     "account" => "work",
     "project" => "app",
     "branch" => "app/fix",

@@ -94,6 +94,7 @@ defmodule CodingAgentFramework.Sessions.Orders do
        {:start,
         %{
           commit: body["commit"],
+          start_id: body["start_id"],
           account: body["account"],
           project: body["project"],
           branch: body["branch"],
@@ -128,6 +129,8 @@ defmodule CodingAgentFramework.Sessions.Orders do
 
     %{
       "commit" => text,
+      # The start's row in `HostGit.Starts`: its marks on this host carry that number.
+      "start_id" => &(is_integer(&1) and &1 > 0),
       "account" => text,
       "project" => text,
       "branch" => text,
@@ -275,7 +278,18 @@ defmodule CodingAgentFramework.Sessions.Orders do
     end
   end
 
-  defp now?(order), do: order.kind == "end" and order.body["how"] == "now"
+  @doc """
+  Whether an order is an end that waits for no message and no turn.
+
+      iex> alias CodingAgentFramework.Sessions.Orders
+      iex> Orders.now?(%{kind: "end", body: %{"how" => "now"}})
+      true
+      iex> Orders.now?(%{kind: "end", body: %{"how" => "after_messages"}})
+      false
+  """
+  @spec now?(order | map) :: boolean
+  def now?(order), do: order.kind == "end" and order.body["how"] == "now"
+
   defp state(acts, order), do: get_in(acts, [order.n, :state])
 
   defp step(order, act, passed, view) do
