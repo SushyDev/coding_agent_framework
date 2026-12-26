@@ -1190,6 +1190,39 @@ defmodule CodingAgentFramework.JobsTest do
       assert %{late: "told"} = row(c, "r2")
     end
 
+    # F-920, LostJob.tla's `LostIsGiven`: what a restart finds of a run whose job was lost. The
+    # request not sent ends with the restart, so the lost job is the run's end; a newer job that
+    # was sent holds the end itself.
+    test "a restart gives a run whose job was lost its one end", c do
+      stop_supervised!(Jobs)
+      {:ok, db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
+      base = %{host: "test", project: "p", name: "w", worktree: c.wt, late: "owed"}
+      sent = Map.merge(base, %{began: 1, start_until: 0})
+      lost = Map.merge(sent, %{state: "lost", lease: 1})
+      :ok = Jobs.Table.put(db, Map.merge(lost, %{id: "qa", run: "q"}))
+      asked = %{id: "qb", run: "q", state: "asked", late: nil}
+      :ok = Jobs.Table.put(db, Map.merge(base, asked))
+      passed = %{id: "sa", run: "s", stale: 2, late: "stale"}
+      :ok = Jobs.Table.put(db, Map.merge(lost, passed))
+      newer = %{id: "sb", run: "s", state: "exited", code: 0, lease: 2}
+      :ok = Jobs.Table.put(db, Map.merge(sent, newer))
+      Exqlite.Sqlite3.close(db)
+
+      jobs = start_supervised!({Jobs, c.opts})
+      ends = for _ <- 1..3, {:ok, late} = late(jobs), do: {late.job, late.end}
+
+      assert Enum.sort(ends) ==
+               [
+                 {"qa", {:unknown, :no_exit}},
+                 {"qb", {:refused, :interrupted}},
+                 {"sb", {:exit, 0}}
+               ]
+
+      assert {:ok, %{id: "qa"}} = Jobs.result(jobs, "q")
+      assert {:ok, %{id: "sb"}} = Jobs.result(jobs, "s")
+      no_second(jobs)
+    end
+
     # F-810: the lock is held through a restart. `Jobs` starts, as its start no longer writes
     # the rows the restart ended. An earlier start's `asked` row reads `asked`, and a call that
     # writes answers `store_busy`, until the lock is gone; then a cue marks it interrupted.

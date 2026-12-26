@@ -71,8 +71,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   keeps its lease. So while the new job is not sent, the lost one is read on its host at each
   tick, one read at a time. Read running or ended, it is the run's again: `Jobs.withdraw/2` takes
   the new request back, the stream says `note following <job> on <host> again`, the log goes on
-  from where it stopped, and `Jobs.await/3` waits for its end and brings its files. With no
-  record of it left on its host, the run keeps its new request. Once the new job is sent, the
+  from where it stopped, and `Jobs.await/3` waits for its end and brings its files. Gone
+  with no end, its row reads `lost`, and the run keeps its new request (F-920): it ends `lost`
+  only when that is never sent. Once the new job is sent, the
   lost one is asked to stop, and the run never goes back to it.
 
   The job asks with `local:`, the wrapper's own holder (F-619): when the pool grants the
@@ -1001,9 +1002,9 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # F-913, `LostJob.tla`'s `Back`: while the new job is not sent, the lost job is read on its host,
   # one read at a time, in a process of its own, since a read of a host that is away takes its
-  # whole bound. `Jobs.settle/2` tells a job alive or ended from one with no record left, which
-  # is not gone back to. Its row then reads `lost`, an end of the run to `Jobs`, so the new job is
-  # refused `run_ended` and the run ends `lost` (F-913's new-4).
+  # whole bound. `Jobs.settle/2` tells a job alive or ended from one gone with no end, which is
+  # not gone back to. Its row then reads `lost`, no end of the run while the new job is not sent
+  # (F-920).
   #
   # Whether one is under way is asked of its process at each tick, so one that ended with no answer
   # is read again. A monitor's `DOWN` could reach this process after the run, at the listener's

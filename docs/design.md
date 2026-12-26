@@ -3296,9 +3296,11 @@ any reply does (new-4).
     answers. `Runs.Remote` reads the lost job on its host at each tick while the new one is not
     sent (`Jobs.settle/2`). Read running or ended, it is followed again: `caf-run: following
     <job> on <host> again`, its log from where it stopped, then its files and its exit. A job
-    with no record left on its host is not gone back to: its row reads `lost`, which is the
-    run's end, so the new job is refused `run_ended` and the run ends `lost`, exit 69 (F-913's
-    new-4). While the lost job's lease holds a unit the new request waits for, each wait line
+    that is gone with no end is not gone back to: its row reads `lost`, and nothing of it runs
+    (F-921). That row is no end of the run while the new job is not sent (F-920): it stays owed,
+    `Jobs.result/2` answers `none`, and the new job goes on, on any host. The step that writes
+    the send makes it stale. When the new job is never sent, the row is handed on as the run's
+    end, and the run ends `lost`, exit 69. While the lost job's lease holds a unit the new request waits for, each wait line
     ends with `; the run's own lost job <job> on <host> holds <unit>`. After a restart
     `Runs.Follow` reads the last job sent, whatever request its row names.
     **A job whose wrapper died alone** (F-921, `LostJob.tla`'s `Orphan`). A command that ignores

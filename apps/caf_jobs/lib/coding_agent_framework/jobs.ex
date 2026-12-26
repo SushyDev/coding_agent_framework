@@ -133,7 +133,9 @@ defmodule CodingAgentFramework.Jobs do
   **A lost job that comes back** (F-913, `model/tla/LostJob.tla`). While the run's newer job is
   not sent, its caller may `withdraw/2` it and `await/3` the older one again. Once it is sent,
   the step that writes so asks each older job of the run to stop, as `cancel/2` does: it is
-  stopped once its host answers, and its lease is released then.
+  stopped once its host answers, and its lease is released then. An older job read `lost` while
+  the newer one is not sent is no end of the run yet (F-920): its row stays owed, the send makes
+  it stale, and it is handed on as the run's end when the newer job ended unsent.
 
   **The fetch** (`fetch: paths`) begins once the end is read, and brings back only the named
   paths, each only while the worktree's file is still what the sync recorded
@@ -2283,14 +2285,16 @@ defmodule CodingAgentFramework.Jobs do
 
   # LostJob.tla's `Send` (F-913): the job is the run's from this step on, only while the run
   # holds no end, which an older job of it may have reached since the grant. The same step asks
-  # each older job of the run to stop, in one transaction, so a crash loses neither.
+  # each older job of the run to stop, and makes a lost one that waited for it stale (F-920), in
+  # one transaction, so a crash loses neither.
   defp handle_request({:advance, id, from, fields}, _from, s) do
     with %{state: ^from} = row <- Table.get(s.db, id),
          {_row, nil} <- {row, run_end(s.db, row)} do
       new = Map.merge(row, fields)
       stops = for older <- older(s.db, new), do: %{older | cancel: "asked", late: "owed"}
-      Store.transaction(s.db, fn -> for r <- [new | stops], do: :ok = Table.put(s.db, r) end)
-      s.notify.(%{topic: "jobs", ids: Enum.map([new | stops], & &1.id)})
+      rows = [new | stops] ++ passed(s.db, new)
+      Store.transaction(s.db, fn -> for r <- rows, do: :ok = Table.put(s.db, r) end)
+      s.notify.(%{topic: "jobs", ids: Enum.map(rows, & &1.id)})
       wake(s, id)
       s = forget(s, id, fields)
       if stops == [], do: {:reply, :ok, s}, else: {:reply, :ok, s, {:continue, :settle}}
@@ -2641,6 +2645,17 @@ defmodule CodingAgentFramework.Jobs do
 
   defp older(_db, _row), do: []
 
+  # LostJob.tla's `LostStaysEnd` (F-920): the lost jobs of `row`'s run whose end was not told yet,
+  # as rows made stale by `row`, which is sent now.
+  defp passed(db, %{lease: lease} = row) when is_integer(lease) do
+    for other <- Table.of_run(db, row.run || row.id),
+        untold?(other),
+        other.id != row.id,
+        do: %{other | stale: lease, late: "stale"}
+  end
+
+  defp passed(_db, _row), do: []
+
   # The call that read a stale end hears it, and fetches nothing.
   defp stale(%{stale: fence}) when is_integer(fence), do: {:unknown, {:stale, fence}}
   defp stale(_row), do: :ok
@@ -2651,20 +2666,36 @@ defmodule CodingAgentFramework.Jobs do
     Enum.find(Table.of_run(db, row.run || row.id), &(&1.id != row.id and run_end?(&1)))
   end
 
-  defp run_end?(row), do: row.state in @host_ends and is_nil(row.stale)
+  # A lost job whose end was not handed on is no end of its run yet (F-920, LostJob.tla's `gone`).
+  defp run_end?(row), do: row.state in @host_ends and is_nil(row.stale) and not untold?(row)
+
+  defp untold?(row), do: match?(%{state: "lost", late: "owed", stale: nil}, row)
+
+  # Whether a request of `row`'s run is not sent yet. Its job may still give the run an end.
+  defp asked_again?(db, row),
+    do: Enum.any?(Table.of_run(db, row.run || row.id), &(&1.state == "asked"))
 
   # Every write of a row goes here: an owed row that has ended is written, handed on, then
   # marked told. The end is written before the hand-on, so a busy store that skips the write
   # skips the hand-on too (F-469). One whose told mark meets a busy store stays owed and is
   # handed on again, as after a crash between the two.
   # One whose end is stale (F-371) is not the run's: it is not handed on, and is marked stale.
+  # A lost one waits, owed, while a request of its run is not sent (F-920, LostJob.tla's
+  # `LostWaits`): the settle hands it on once that request ended unsent, and the send makes it stale.
   # The hand-on answers `:ok` (the end is stored: told) or `{:unknown, reason}` (not stored: the
   # row stays owed, and the next cue hands it again). Any other answer is the app's bug: it raises.
   defp write(s, %{late: "owed", stale: fence} = row) when is_integer(fence),
     do: put_row(s, %{row | late: "stale"})
 
   defp write(s, %{late: "owed", state: state} = row) when state in @ended do
-    put_row(s, row)
+    if Table.get(s.db, row.id) != row, do: put_row(s, row)
+
+    if state == "lost" and asked_again?(s.db, row), do: :ok, else: hand_on(s, row)
+  end
+
+  defp write(s, row), do: put_row(s, row)
+
+  defp hand_on(s, row) do
     late = %{job: row.id, run: row[:run] || row.id, end: late_end(row), fetch: :not_fetched}
 
     case s.on_late_end.(late) do
@@ -2672,8 +2703,6 @@ defmodule CodingAgentFramework.Jobs do
       {:unknown, _reason} -> :ok
     end
   end
-
-  defp write(s, row), do: put_row(s, row)
 
   # A caller's copy of a row read before its wake keeps the wake's fields: they are only ever
   # set, so a later write of that copy never tells the starter again.
