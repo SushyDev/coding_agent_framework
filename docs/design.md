@@ -8483,7 +8483,21 @@ step under the copy's lock, which a drop may cut. Invariants: `SeedReadsWhole` (
 reads a copy being removed), `RunsOnCopy` (no job runs in a removed copy), `SyncKeepsCopy` and
 `StepUnderTurn`. Its breaks: `NoSeedGuard`, `NoTakeGuard`, `CheckBeforeTake` (the job check
 before the turn), `GiveBackAtCut` (a cut removal's turn freed at once) and `SyncAfterCut` (the
-evicting run syncs after its removal was cut).
+evicting run syncs after its removal was cut). A copy also stays while its run holds it after the
+job ended (F-923): invariant `HeldStays`, break `HoldUnread`. A copy with a lost job counts as one
+that a job runs in: break `LostUnread`.
+
+`CopyPick.tla` (F-923) models which of a project's numbered copies a run gets and how long it
+keeps it, before the code is written. Two runs of one worktree and one of another share three
+copies, of which two are declared. A run has up to two jobs. Its client may die and another may
+adopt the run, a sync may be cut, and a job may be killed, or lost while its processes run on.
+Invariants: `OneRunPerCopy` (it counts processes, also those of a lost job),
+`FetchesItsOwn` (a run's fetch reads what its own jobs left), `KeepsItsBuild` (its next job finds
+what its last one built), `StartsClean` (no untracked file of another worktree and no cut build),
+`ServiceDataStays`, `NeverWaits` (a run always has a copy to pick) and `EndsByName`; property
+`HoldsEnd`. Its breaks: `PickInTwo`, `FreeAtJobEnd`, `PickPerJob`, `FetchUnclaimed`,
+`EndsUnderFetch`, `LostIsEnded`, `NoBound`, `OnlyDeclared`, `NoClean`, `NameFirst`, `NoMark`, `MarkOffFirst` and
+`ServiceInCopy` (a service starts in a numbered copy, and a clean removes its data).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session
 file, the row `dialog` waiting on a person through its deadline and a restart, the app's
