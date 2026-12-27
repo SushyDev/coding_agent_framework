@@ -33,6 +33,25 @@ defmodule CodingAgentFramework.ExtensionTest do
     for bad <- [nil, 1, "true"], do: assert(check(%{moment: bad}) == refused(:moment))
   end
 
+  test "a tool about the caller's branch does not name the commit's argument itself" do
+    for place <- [:node, :instance],
+        do: assert({:ok, [%{commit: true}]} = check(%{place: place, commit: true}))
+
+    assert {:ok, [%{commit: false}]} = check(%{})
+    for bad <- [nil, "true"], do: assert(check(%{commit: bad}) == refused(:commit))
+
+    for properties <- [:properties, "properties"], name <- [:caller_commit, "caller_commit"] do
+      type = if is_atom(properties), do: :type, else: "type"
+      schema = %{type => "object", properties => %{name => %{type: "string"}}}
+      assert check(%{commit: true, schema: schema}) == refused(:commit)
+      # Without the key the name is the tool's own.
+      assert {:ok, [_]} = check(%{schema: schema})
+    end
+
+    schema = %{type: "object", properties: %{commit: %{type: "string"}}}
+    assert {:ok, [_]} = check(%{commit: true, schema: schema})
+  end
+
   test "a tool on the node has no later answer" do
     later = fn _ -> true end
     assert {:ok, [%{later: ^later}]} = check(%{place: :instance, later: later})

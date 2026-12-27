@@ -126,6 +126,40 @@ defmodule CodingAgentFramework.UnitGit do
     end
   end
 
+  @doc """
+  The commit that `agent`'s branch is at, read in its worktree, for an app's tool that says `commit: true`
+  (`CodingAgentFramework.Extension`). An agent whose row names no branch, a main session, has the commit
+  of its checkout. `{:ok, nil}` when there is none: no row, no repository, no such branch or no commit yet.
+  """
+  @spec commit(t, String.t()) :: {:ok, String.t() | nil} | {:refused, term} | {:unknown, term}
+  def commit(%__MODULE__{} = g, agent) do
+    case g.row.(agent) do
+      %{cwd: "/" <> _ = cwd} = row -> commit_at(g, cwd, row[:branch])
+      _ -> {:ok, nil}
+    end
+  end
+
+  defp commit_at(g, cwd, branch) do
+    ref = if branch, do: "refs/heads/#{branch}", else: "HEAD"
+
+    # The one message that is read here is git's own in English.
+    case git(g, cwd, ["rev-parse", "-q", "--verify", ref <> "^{commit}"], [{"LC_ALL", "C"}]) do
+      {:ok, 0, out} ->
+        {:ok, String.trim(out)}
+
+      {:ok, 1, _} ->
+        {:ok, nil}
+
+      {:ok, status, out} ->
+        if out =~ "not a git repository",
+          do: {:ok, nil},
+          else: {:refused, {:git, "rev-parse", status, last_line(out)}}
+
+      other ->
+        failed(other)
+    end
+  end
+
   defp unit(g, caller, op, args) do
     with {:ok, row} <- own(g, caller),
          {:ok, project} <- project(g, row.project),

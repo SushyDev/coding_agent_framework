@@ -1576,7 +1576,8 @@ encode as JSON among them (F-201), is a pass whose row's `problem` names why, ne
 Each tool says where it runs for an agent on another host (F-891): `place: :node`, on that host in
 the agent's worktree, or `place: :instance`, in the app. There is no default. One release takes a
 tool that says nothing, so that an app can add the key, and a later one refuses it. `moment: true`
-marks a call that must not act late.
+marks a call that must not act late. `commit: true` gives the tool the commit that the caller's branch
+is at, as the argument `caller_commit`, on this host too, or nil when there is none.
 
 An extension adds no protocol of its own: its events go through `Mailbox`'s subscriptions, its
 acts through `Team`'s claims, its questions to a person through `Prompts`, and its context is a

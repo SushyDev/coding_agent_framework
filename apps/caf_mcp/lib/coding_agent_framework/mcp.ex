@@ -293,7 +293,8 @@ defmodule CodingAgentFramework.MCP do
     `deps_bump:` it is refused `:no_deps_bump`.
   - `unit_git(op, force_with_lease, agent)` (F-696, `CodingAgentFramework.UnitGit`):
     `Grants.may_use?/2`, then `UnitGit.run/3` with the caller, from the `unit_git:` option
-    (`{UnitGit, git}`); without it refused `:no_unit_git`.
+    (`{UnitGit, git}`); without it refused `:no_unit_git`. An app's tool that says `commit: true` gets its
+    `caller_commit` from the same part.
 
   **The app's tools** (F-154, `extensions:`) are served beside these, each under its bundle's
   name, and each call is a row as any other's. A start's `meta` (the app's own metadata on
@@ -2345,7 +2346,7 @@ defmodule CodingAgentFramework.MCP do
   # client's tool timeout less the margin unless the tool names a shorter one.
   defp act(%{app: app} = ctx, caller, _id, tool, args) when is_map_key(app, tool) do
     %{^tool => t} = app
-
+    {t, args} = if t.commit, do: about_commit(ctx, t, args), else: {t, args}
     deadline = t.timeout || ctx.tool_timeout - ctx.margin
 
     with :ok <- Grants.may_call?(ctx.grants, caller, t.scope) do
@@ -2368,6 +2369,21 @@ defmodule CodingAgentFramework.MCP do
       do: {:refused, {:bad, :args}},
       else: {:refused, Renamed.refusal(tool)}
   end
+
+  # The commit is read in the call's own process, so it is under the call's deadline.
+  defp about_commit(ctx, t, args) do
+    call = fn caller, args ->
+      case commit(ctx, caller) do
+        {:ok, commit} -> t.call.(caller, Map.put(args, "caller_commit", commit))
+        {kind, why} -> {kind, {:caller_commit, why}}
+      end
+    end
+
+    {%{t | call: call}, Map.delete(args, "caller_commit")}
+  end
+
+  defp commit(%{unit_git: nil}, _caller), do: {:refused, :no_unit_git}
+  defp commit(%{unit_git: {mod, git}}, caller), do: mod.commit(git, caller)
 
   # The act's row names the wait's agent, so the open waits are read first. A wait that is not
   # open changes nothing, and `Waits` says why.
