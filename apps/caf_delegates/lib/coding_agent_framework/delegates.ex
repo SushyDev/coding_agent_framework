@@ -222,7 +222,7 @@ defmodule CodingAgentFramework.Delegates do
   alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.ClaudeCLI
   alias CodingAgentFramework.ClaudeCLI.Options
-  alias CodingAgentFramework.Delegates.{SettleTime, Table, Turn, Work}
+  alias CodingAgentFramework.Delegates.{OnHost, SettleTime, Table, Turn, Work}
   alias CodingAgentFramework.Sessions.{Agents, StartCheck}
 
   # Sessions' own timeout for a start or a resume; `Sessions.start_wait/2` adds the rest.
@@ -320,6 +320,8 @@ defmodule CodingAgentFramework.Delegates do
   start's, with no caller to answer.
   `press:` is the exit press's `timeout:` each stop of a delegate passes `Sessions.stop/3`, the
   tree's (F-828b); a stop with none is refused `{:bad, :press}`.
+  With `on_host:` (`Delegates.OnHost`), a start may name another host, and a parent's cap counts
+  its agents on every host. The hosts' tables are in the `db:` file.
   With `registry:` (the host's `Registry`), it starts interactive delegates, whose turn's end
   it reads from their session files. With `inlet:` (the host's `Inlet`), `intake:` (the host's
   `Intake`) and `intake_db:` (its file), a parent's fixes reach an interactive delegate as they
@@ -452,6 +454,16 @@ defmodule CodingAgentFramework.Delegates do
   `MCP.Later`'s early answer, so an agent's call answers at once while the caller here
   waits for the outcome.
 
+  `host:` (F-891), the name of another host, starts it there, with no lease of the `Scheduler`:
+  the host's own cap counts, and the start waits for a seat. It answers at once, `{:ok, %{start_id,
+  name, host, account, brief_uuid, session_id: nil}}`, or with `already: true` for a second start
+  of the same delegate there. It needs `on_host:`, and is refused as `Delegates.OnHost.host/2` and
+  `HostSeats.ask/3` say. The account is the one with the most room of those lent to the host and
+  logged in there; when all are at their limit it is refused `{:allowance, until}`, and does not
+  wait. `interactive:` and `keep:` are refused `{:not_on_a_host, name}`, and an option that no
+  order carries `{:bad_option, name, _}`. `wait:` and `claimed:` have no use there. Whether the
+  node's own config has the project is not known here: the node refuses the start then.
+
   **At a usage limit** (F-196; `Limit.tla`'s StartRefusedAtLimit): when every usable account is
   limited, the pick refuses `{:allowance, until}`, and the start writes its row `waiting` for
   that soonest reset, its request kept on the row and its parent owed the outcome, and answers
@@ -479,8 +491,20 @@ defmodule CodingAgentFramework.Delegates do
     keep = Keyword.get(opts, :keep, false)
     claimed = Keyword.get(opts, :claimed, fn _id, _name -> :ok end)
     own = {Keyword.get(opts, :options), meta, wait, Keyword.get(opts, :effort), keep, claimed}
-    request = {:start, parent, project, branch, model, brief, own, how}
-    call(delegates, request, opts, fn -> start_wait(delegates) end)
+
+    case Keyword.get(opts, :host) do
+      nil ->
+        request = {:start, parent, project, branch, model, brief, own, how}
+        call(delegates, request, opts, fn -> start_wait(delegates) end)
+
+      host ->
+        # The fetch for the commit runs in this process, so it holds up no other start.
+        with {:ok, base} <- call(delegates, {:base_for, host, project, branch}, [], @call),
+             {:ok, commit} <- base.(project) do
+          request = {:start_on, {host, commit}, parent, project, branch, model, brief, own, how}
+          call(delegates, request, opts, @call)
+        end
+    end
   end
 
   @doc """
@@ -888,11 +912,13 @@ defmodule CodingAgentFramework.Delegates do
     s = Map.new(keys, &{&1, Keyword.fetch!(opts, &1)})
 
     with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
+         {:ok, on_host} <- OnHost.open(opts[:on_host], Keyword.fetch!(opts, :db)),
          {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), s.host),
          {:ok, intake} <- Intake.reader(opts) do
       s =
         Map.merge(s, %{
           db: db,
+          on_host: on_host,
           agents: agents,
           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
@@ -1404,64 +1430,105 @@ defmodule CodingAgentFramework.Delegates do
        ) do
     effort = effort || s.default_effort
 
-    with true <-
-           Enum.all?([parent, model, brief], &(is_binary(&1) and &1 != "")) or
-             {:refused, {:bad, :start}},
-         :ok <- ClaudeCLI.allowed(model, s.refused_models),
+    with :ok <- filled(s, parent, model, brief),
          :ok <- interactive_ok(s, how),
          # F-437: only an interactive delegate, whose session lives on for a person, is kept.
          true <-
            keep == false or (keep == true and how == :interactive) or {:refused, {:bad, :keep}},
-         {:ok, options} <- Options.check(options),
-         :ok <- effort_ok(effort),
-         true <- meta == nil or is_map(meta) or {:refused, {:bad, :meta}},
-         {:ok, p} <- Turn.check(s.projects, project, branch),
-         name = Turn.name(p, branch),
-         :ok <- fits(s, name),
+         {:ok, options} <- given(options, effort, meta),
+         {:ok, p, name} <- placed(s, project, branch),
          old = Table.latest_of(s.db, s.host, name),
          {:go, again} <- again(s, old, parent),
-         # Move.tla's NoStartWhileDraining: no delegate starts under a parent a move drains.
-         false <- Agents.moving?(Agents.get(s.agents, parent)) and {:refused, {:moving, parent}},
-         :ok <- within_cap(holding(s, parent, name), name, p.cap),
+         :ok <- not_moving(s, parent),
+         here = holding(s, parent, name),
+         :ok <- OnHost.fits(s.on_host, s.db, {name, parent}, here, p.cap),
          picked = pick(s, nil, model: model),
          :ok <- picked_or_limited(picked),
          :ok <- if(again, do: replaced(s, old), else: leftovers(s, name)) do
       row = %{host: s.host, name: name, branch: branch, model: model, effort: effort}
       row = Map.merge(row, %{brief_uuid: Stream.uuid(), keep: if(keep, do: 1)})
       start = %{p: p, parent: parent, options: options, brief: brief, how: how, meta: meta}
+      claim = &OnHost.claim(s.on_host, &1, {name, parent}, here, p.cap)
 
       case picked do
         {:ok, account} ->
           # StartAsked: the row first, as starting, with its brief's uuid; then the brief's row.
-          id =
-            Table.starting(
-              s.db,
-              Map.merge(row, %{deadline: deadline(s, p), start_id: s.start_id})
-            )
+          row = Map.merge(row, %{deadline: deadline(s, p), start_id: s.start_id})
 
-          announce(s, id)
-          superseded(s, old)
-          # F-708 (`Later.tla`'s Claim): the row claims the name, so no refusal comes early now.
-          claimed.(id, name)
-          leased(s, row_now(s, id), Map.put(start, :account, account), from, wait)
+          with id when is_integer(id) <- Table.starting(s.db, row, claim) do
+            announce(s, id)
+            superseded(s, old)
+            # F-708 (`Later.tla`'s Claim): the row claims the name, so no refusal comes early now.
+            claimed.(id, name)
+            leased(s, row_now(s, id), Map.put(start, :account, account), from, wait)
+          else
+            refused -> {:reply, refused, s}
+          end
 
         # Limit.tla's StartRefusedAtLimit (F-196): every usable account is limited, so the row
         # waits for the soonest reset, its parent owed the outcome, and the caller is answered.
         {:refused, {:allowance, until}} ->
           kept = Map.put(Map.delete(start, :p), :project, project)
           fields = %{until: until, deadline: until + s.margin, tell: parent, start: kept}
-          id = Table.waiting(s.db, Map.merge(row, fields))
-          announce(s, id)
-          superseded(s, old)
-          row = row_now(s, id)
-          s = keep_deadline(s, row)
-          answer = %{started(row, nil) | account: nil}
-          {:reply, {:ok, Map.put(answer, :waiting, until)}, s}
+
+          with id when is_integer(id) <- Table.waiting(s.db, Map.merge(row, fields), claim) do
+            announce(s, id)
+            superseded(s, old)
+            row = row_now(s, id)
+            s = keep_deadline(s, row)
+            answer = %{started(row, nil) | account: nil}
+            {:reply, {:ok, Map.put(answer, :waiting, until)}, s}
+          else
+            refused -> {:reply, refused, s}
+          end
       end
     else
       # A refusal, or the answer of the delegate already there.
       answer -> {:reply, answer, s}
     end
+  end
+
+  # What a start on another host is refused for before its commit is fetched, and the function that
+  # finds the commit (F-891).
+  defp handle_request({:base_for, host, project, branch}, _from, s) do
+    reply =
+      with {:ok, _p, _name} <- placed(s, project, branch),
+           {:ok, _host} <- OnHost.host(s.on_host, host),
+           do: {:ok, s.on_host.base}
+
+    {:reply, reply, s}
+  end
+
+  defp handle_request(
+         {:start_on, {host, commit}, parent, project, branch, model, brief,
+          {options, meta, _wait, effort, keep, _claimed}, how},
+         _from,
+         s
+       ) do
+    effort = effort || s.default_effort
+
+    reply =
+      with :ok <- filled(s, parent, model, brief),
+           true <- how == :headless or {:refused, {:not_on_a_host, :interactive}},
+           true <- keep == false or {:refused, {:not_on_a_host, :keep}},
+           {:ok, options} <- given(options, effort, meta),
+           {:ok, variables} <- OnHost.variables(options),
+           {:ok, p, name} <- placed(s, project, branch),
+           # Read again: the fetch of the commit took its time.
+           {:ok, there} <- OnHost.host(s.on_host, host),
+           :ok <- not_here(again(s, Table.latest_of(s.db, s.host, name), parent)),
+           :ok <- not_moving(s, parent),
+           usable = &OnHost.logged_in(there, host, &1),
+           {:ok, account} <- most_room(s, there.lend, model: model, usable: usable) do
+        start = %{host: host, base: commit, name: name, parent: parent, project: project}
+        start = Map.merge(start, %{branch: branch, model: model, brief: brief, effort: effort})
+        start = Map.merge(start, %{meta: meta, account: account, variables: variables})
+        start = Map.merge(start, Map.take(there, [:permission_mode, :viewer]))
+        start = Map.put(start, :brief_uuid, Stream.uuid())
+        OnHost.ask(s.on_host, start, holding(s, parent, name), &has?(s, &1), p.cap)
+      end
+
+    {:reply, reply, s}
   end
 
   defp handle_request({:answer_wait, id, choice, who}, _from, s) do
@@ -1827,12 +1894,44 @@ defmodule CodingAgentFramework.Delegates do
     Enum.uniq_by([{name, :new} | starting ++ waiting ++ held], &elem(&1, 0))
   end
 
-  # The count is the one the cap always made, the start's own name in it; the refusal names
-  # the others, so a parent sees which delegate to stop or wait for.
-  defp within_cap(holders, name, cap) do
-    if length(holders) <= cap,
-      do: :ok,
-      else: {:refused, {:cap, cap, for({n, why} <- holders, n != name, do: %{name: n, why: why})}}
+  # The checks of a start that are the same on every host.
+  defp filled(s, parent, model, brief) do
+    if Enum.all?([parent, model, brief], &(is_binary(&1) and &1 != "")),
+      do: ClaudeCLI.allowed(model, s.refused_models),
+      else: {:refused, {:bad, :start}}
+  end
+
+  defp given(options, effort, meta) do
+    with {:ok, options} <- Options.check(options),
+         :ok <- effort_ok(effort),
+         true <- meta == nil or is_map(meta) or {:refused, {:bad, :meta}},
+         do: {:ok, options}
+  end
+
+  defp placed(s, project, branch) do
+    with {:ok, p} <- Turn.check(s.projects, project, branch),
+         name = Turn.name(p, branch),
+         :ok <- fits(s, name),
+         do: {:ok, p, name}
+  end
+
+  # Move.tla's NoStartWhileDraining: no delegate starts under a parent a move drains.
+  defp not_moving(s, parent),
+    do:
+      if(Agents.moving?(Agents.get(s.agents, parent)),
+        do: {:refused, {:moving, parent}},
+        else: :ok
+      )
+
+  # A name goes to another host only once no delegate of it is left here. One whose process is gone
+  # with no report counts too: its healer may still resume it.
+  defp not_here({:go, false}), do: :ok
+  defp not_here(_here), do: {:refused, {:taken, :here}}
+
+  # A main session's name is taken whatever its state.
+  defp has?(s, name) do
+    agent = Agents.get(s.agents, name)
+    agent != nil and (agent.kind != "delegate" or not Agents.free?(agent))
   end
 
   defp held_why(_s, nil, agent), do: if(Agents.starting?(agent), do: :starting, else: :active)
@@ -6742,16 +6841,15 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-564: `opts` names the start's `model:`, whose own model limits count.
   defp pick(s, among, opts \\ []) do
-    with {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)),
-         # F-181: among the usable accounts (prepared, logged in), the one with the most room.
-         {:ok, name} <-
-           Usage.pick(
-             readings,
-             among || s.accounts.names,
-             div(s.clock.(), 1000),
-             [usable: s.usable] ++ opts
-           ) do
-      Accounts.ready(s.accounts, name)
+    with {:ok, name} <- most_room(s, among || s.accounts.names, [usable: s.usable] ++ opts),
+         do: Accounts.ready(s.accounts, name)
+  end
+
+  # F-181: among the usable accounts (prepared, logged in), the one with the most room. A start on
+  # another host is given its account by the same rule, among those the host is lent.
+  defp most_room(s, among, opts) do
+    with {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)) do
+      Usage.pick(readings, among, div(s.clock.(), 1000), opts)
     else
       :unread -> {:refused, {:usage, :unread}}
       other -> other

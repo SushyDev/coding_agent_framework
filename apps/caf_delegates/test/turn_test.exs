@@ -2,6 +2,8 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
   @moduledoc "The pure part of `Delegates`: a start's checks and what a `Stream` row says."
   use ExUnit.Case, async: true
 
+  doctest CodingAgentFramework.Delegates.OnHost
+
   alias CodingAgentFramework.Delegates.{Table, Turn}
   alias CodingAgentFramework.Sessions.Hosts
   alias CodingAgentFramework.Stream.Fold

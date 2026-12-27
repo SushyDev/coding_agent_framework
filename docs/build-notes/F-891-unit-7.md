@@ -806,6 +806,46 @@ Four reads and one entry of the config, each used by a later part of 7f. Nothing
 | `unheld/1` leaves a removed host out | the same |
 | a `cap` is a positive integer | a host's entry names its node's home |
 
+## 7f, fourth commit. A start with a host
+
+`Delegates.start_delegate` takes `host:`. The start gets a row in `host_seats` and none in `delegates`, and answers at
+once. An instance without `on_host:` refuses each host with `no_node` and opens no table of the hosts. The app does not
+give it yet, so nothing changes on a running instance. `Delegates.OnHost` has what a start on a host asks for beside the
+checks that every start has.
+
+- **The cap is one over all hosts.** A start here counts the hosts' agents in the transaction that writes its row, and
+  `HostSeats.ask/3` counts the agents here in its own. Both starts go through `Delegates`, one at a time.
+- **The account** is the one with the most room, by the function that a start here uses. It picks among those that the
+  host is lent and that its own check read as logged in. With all of them at their limit the start is refused with the
+  time, and does not wait.
+- **The host** must have a node and a `cap`. While a person holds it, or it has quiet hours, the start is refused with
+  the reason, and for quiet hours with their end. A host that does not answer refuses nothing: the start waits there.
+- **The commit** that the branch begins at may need a fetch. It runs in the caller's process, so it holds up no other start.
+- **A name** goes to a host once no delegate of it is left here. One whose process is gone with no report still counts,
+  since it may be resumed here. Its parent ends it first.
+- **Options.** An order carries the launch variables alone. Each other option, `interactive:` and `keep:` are refused by
+  name.
+- **A project that the node's config does not have.** The instance can't know it before the order, since no fact names a
+  node's projects. The node made the agent run without the project's setup, and said nothing. Now it refuses the start
+  with `unknown_project` and the name. The parent hears that by the notice of a refused start, which 7f-5 brings.
+
+| Guard taken out | The test that fails |
+|---|---|
+| a start here counts the hosts' agents before its pick | a start on another host waits there |
+| a start here is refused while a host has the name, before its pick | the same |
+| a start there counts the agents here | an agent here holds its name and its parent's cap |
+| the claim counts in its own transaction | the claim of a start here |
+| the claim marks the name as one of here, at a start | a name goes to another host once it is free here |
+| the same, at a start that waits at a limit | a start that waits at a limit here |
+| a refused claim writes no row | the claim of a start here |
+| a name that has a row in `delegates` is refused there | a start that waits at a limit here |
+| a name that has an agent's row alone is refused there | an agent here holds its name and its parent's cap |
+| the same start again is the first one, for its parent alone | a start on another host waits there |
+| only an account that is logged in there | a start on another host is refused by the reason |
+| `cap`, a hold and quiet hours, each | the same |
+| `interactive:`, `keep:` and other options, each | the same |
+| the node refuses a project it does not have | the node's test of a worktree of its own |
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,

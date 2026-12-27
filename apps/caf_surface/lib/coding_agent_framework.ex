@@ -2734,9 +2734,13 @@ defmodule CodingAgentFramework do
   end
 
   # What this host adds to a start that the instance decided. The login is the account's own copy
-  # here, and the order names the account alone.
+  # here, and the order names the account alone. A new start of a project that this node's config does
+  # not have is refused by its name: its setup is not known here, so it would be left out unsaid.
   defp node_launch(c, w, agent, start) do
-    with {:ok, account} <- Accounts.ready(w.accounts, start.account) do
+    with true <-
+           start.resume != nil or is_map_key(c.projects, start.project) or
+             {:refused, {:unknown_project, start.project}},
+         {:ok, account} <- Accounts.ready(w.accounts, start.account) do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
       own = Map.to_list(start.variables) ++ call

@@ -244,29 +244,32 @@ defmodule CodingAgentFramework.Delegates.Table do
       Store.query(db, "SELECT 1 FROM pragma_table_info('delegates') WHERE name = 'parent'", []) !=
         []
 
-  @doc "Writes a start's row, as `starting`, and returns its id."
-  @spec starting(db, map) :: integer
-  def starting(db, start) do
+  @doc """
+  Writes a start's row, as `starting`, and returns its id. `claim` runs first, in the same
+  transaction: what it answers but `:ok` is the answer, and no row is written then.
+  """
+  @spec starting(db, map, (db -> :ok | refused)) :: integer | refused when refused: term
+  def starting(db, start, claim \\ fn _db -> :ok end) do
     now = System.os_time(:millisecond)
     keys = ~w(host name branch model effort brief_uuid deadline keep start_id)a
     first = [status: "starting", resumes: 0, report: "none", called_at: now, created_at: now]
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [updated_at: now]
-    inserted(db, fields)
+    inserted(db, fields, claim)
   end
 
   @doc """
   Writes a start refused at a usage limit (F-196) as `waiting`, for the reset `until`, its owner
   picking again at `deadline`, its request `start` kept as a term, and its parent owed the
-  outcome (`tell`). Returns its id.
+  outcome (`tell`). Returns its id. `claim` is as in `starting/3`.
   """
-  @spec waiting(db, map) :: integer
-  def waiting(db, start) do
+  @spec waiting(db, map, (db -> :ok | refused)) :: integer | refused when refused: term
+  def waiting(db, start, claim \\ fn _db -> :ok end) do
     now = System.os_time(:millisecond)
     keys = ~w(host name branch model effort brief_uuid deadline until tell keep)a
     first = [status: "waiting", resumes: 0, report: "none", called_at: now, created_at: now]
     blob = {:start, {:blob, :erlang.term_to_binary(start.start)}}
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [blob, updated_at: now]
-    inserted(db, fields)
+    inserted(db, fields, claim)
   end
 
   @doc """
@@ -314,11 +317,14 @@ defmodule CodingAgentFramework.Delegates.Table do
   end
 
   # A new row is always a change: it is stamped in its insert's own transaction.
-  defp inserted(db, fields) do
+  # `claim` runs first, in the same transaction. What it answers but `:ok` is the answer, with no row.
+  defp inserted(db, fields, claim) do
     Store.transaction(db, fn ->
-      [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")
-      Clock.stamp(db, "delegates", id: id)
-      id
+      with :ok <- claim.(db) do
+        [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")
+        Clock.stamp(db, "delegates", id: id)
+        id
+      end
     end)
   end
 

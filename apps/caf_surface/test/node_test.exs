@@ -26,6 +26,9 @@ defmodule CodingAgentFramework.NodeTest do
   alias CodingAgentFramework.{Intake, LoginEvents, Sessions, Store, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.{MCP, Runs, Watch}
 
+  # The project of `start_order/2`, as a node's config names it.
+  @app %{"app" => %{setup: [], setup_timeout: 10_000, env: %{}}}
+
   # The app's rules, as a node's config names them. `hold` asks the test, by its registered name.
   defmodule Rules do
     @behaviour CodingAgentFramework.ToolHooks
@@ -1310,10 +1313,11 @@ defmodule CodingAgentFramework.NodeTest do
   end
 
   # No cue comes for it: nothing on the node changed when the order arrived.
+  @tag :on_host
   test "a node starts an agent only in the worktree its instance made for that start", ctx do
     me = self()
     own = Path.join(ctx.dir, "agent")
-    c = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own))
+    c = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own), projects: @app)
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
     ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
     start(ws)
@@ -1358,6 +1362,12 @@ defmodule CodingAgentFramework.NodeTest do
     head = heard(pair, &(&1.kind == "head"))
     assert %{"commit" => ^commit, "branches" => [["aside", ^commit]], "more" => 0} = head.body
     assert head.body["run"] == row(c).start_order
+
+    # The setup of a project that its config does not have would be left out, so it says so.
+    web = put_in(start_order("d2", 9), [:body, "project"], "web")
+    assert {:ok, [5]} = Link.write(pair.link, [web])
+    assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, 5)
+    assert reason =~ "unknown_project" and reason =~ "web"
   end
 
   test "a node runs its project's setup in the worktree, and one that changes files is refused",
@@ -1411,7 +1421,7 @@ defmodule CodingAgentFramework.NodeTest do
   # F-937, through the link, the node's tree and the hook that the account's settings name.
   test "a now order goes in with the answer to a tool call", ctx do
     own = Path.join(ctx.dir, "agent")
-    c = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own))
+    c = node_config(ctx.dir, "mac", nil, claude: HeadlessStandIn.write!(own), projects: @app)
     on_exit(fn -> HeadlessStandIn.kill_all(own) end)
     ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
     start(ws)

@@ -324,10 +324,18 @@ defmodule CodingAgentFramework.HostSeats do
   end
 
   defp free(db, agent, taken) do
-    case select(db, "agent = ?1 AND #{@wanted}", [agent]) do
-      [row] -> {:refused, {:taken, row.host}}
-      [] -> if taken.(db, agent), do: {:refused, {:taken, :here}}, else: :ok
+    case taken_by(db, agent) do
+      nil -> if taken.(db, agent), do: {:refused, {:taken, :here}}, else: :ok
+      host -> {:refused, {:taken, host}}
     end
+  end
+
+  @doc "The host that has `agent` now, its start waiting or ordered there, or nil."
+  @spec taken_by(db, String.t()) :: String.t() | nil
+  def taken_by(db, agent) do
+    with [row] <- select(db, "agent = ?1 AND #{@wanted}", [agent]),
+         do: row.host,
+         else: ([] -> nil)
   end
 
   defp left_there(db, host, agent) do
