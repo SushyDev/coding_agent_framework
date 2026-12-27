@@ -93,9 +93,37 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     assert Table.twin(ctx.mtable, [u], "main", "Not done.") == nil
   end
 
-  # F-950's finding, today's code: nothing takes a carried row up again when its carrier ends
+  # F-950: the call takes the row that carries the report, so it neither waits to its deadline nor
+  # leaves its caller the same text a second time.
+  test "a call that waits for a carried report takes the row that carries it", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, 10_000) end)
+    {:ok, _} = CodingAgentFramework.TestHost.await(fn -> waiting(m, ctx.brief) end, 5_000)
+    {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+    assert {:ok, %{id: ^said, kind: "reply", text: "Built."}} = Task.await(wait)
+    assert %{status: "carried", replaced_by: ^said} = Table.get(ctx.mtable, id)
+  end
+
+  test "a call that waits for a report its caller has already is refused", ctx do
+    m = ctx.mailbox
+    {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
+    :ok = Table.update(ctx.mtable, said, status: "delivered")
+    wait = Task.async(fn -> Mailbox.await(m, "main", ctx.brief, 10_000) end)
+    {:ok, _} = CodingAgentFramework.TestHost.await(fn -> waiting(m, ctx.brief) end, 5_000)
+    {:ok, {:queued, _}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})
+    assert Task.await(wait) == {:refused, {:status, "delivered"}}
+    assert Mailbox.await(m, "main", ctx.brief, 0) == {:refused, {:status, "delivered"}}
+  end
+
+  defp waiting(mailbox, key) do
+    {:ok, keys} = Mailbox.awaited(mailbox, "main")
+    if key in keys, do: {:ok, key}
+  end
+
+  # F-965, today's code: nothing takes a carried row up again when its carrier ends
   # undelivered, so neither row reaches the parent.
-  test "F-950 today: a row whose carrier ends undelivered stays carried", ctx do
+  test "F-965 today: a row whose carrier ends undelivered stays carried", ctx do
     m = ctx.mailbox
     {:ok, {:queued, said}} = Mailbox.message(m, "d1", "main", "Built.")
     {:ok, {:queued, id}} = Mailbox.report(m, "d1", "main", ctx.brief, {:reply, "Built.", %{}})

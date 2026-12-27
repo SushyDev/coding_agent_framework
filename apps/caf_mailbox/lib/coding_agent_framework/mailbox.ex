@@ -869,9 +869,10 @@ defmodule CodingAgentFramework.Mailbox do
   the call in the same step, so it goes no other way. The caller then says `told/3`, from the
   process that waited: when that process ends first, the row is due again. Answers `{:ok, %{id,
   from, kind, text}}`; `{:unknown, :timeout}` at the deadline, the row then due as any other;
-  or `{:refused, reason}`: `:awaited` (another call waits on it), `{:status, status}` for one
-  already taken, delivered or ended, or `carried` or `superseded` (F-642: the row its
-  `replaced_by` names holds its word).
+  or `{:refused, reason}`: `:awaited` (another call waits on it), or `{:status, status}` for one
+  already taken, delivered or ended. For an answer `carried` or `superseded` (F-642) the call
+  takes the row that holds its word, whose `id` it answers, with the answer's own `kind`; that
+  row's status is the one it is refused by (F-950).
 
       Mailbox.await(mailbox, "app-main", brief_uuid, 60_000)
       #=> {:ok, %{id: 5, from: "app-unit-review", kind: "reply", text: "Done."}}
@@ -1803,7 +1804,7 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp handle_request({:await, to, key, deadline}, from, s) do
-    m = Table.answer(s.db, key)
+    m = holder(s, Table.answer(s.db, key), 16)
 
     cond do
       Map.has_key?(s.waits, key) ->
@@ -4830,16 +4831,28 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The call transport's take: each waiting call whose row is due, first among its addressee's
   # rows from its sender, with none to it in flight, takes it now, before its deadline.
-  # Each take is a step: a busy store leaves its wait parked, with its timer (F-469).
+  # Each take is a step: a busy store leaves its wait parked, with its timer (F-469). An answer
+  # that another row carries is taken as that row, or the call would wait to its deadline (F-950).
   defp take_waiting(s) do
     s.waits
     |> then(
       &steps(s, &1, fn {key, w}, s ->
-        with %{status: "queued", to_agent: to} = m <- Table.answer(s.db, key),
-             true <- to == w.to and first?(s, m) do
-          take(s, key, w, m)
-        else
-          _ -> s
+        answer = Table.answer(s.db, key)
+        m = holder(s, answer, 16)
+
+        cond do
+          m == nil or m.to_agent != w.to ->
+            s
+
+          m.status == "queued" ->
+            if first?(s, m), do: take(s, key, w, m, answer.kind), else: s
+
+          m.id != answer.id and m.status == "delivered" ->
+            GenServer.reply(w.from, {:refused, {:status, m.status}})
+            waits_ended(s, [key])
+
+          true ->
+            s
         end
       end)
     )
@@ -4858,14 +4871,14 @@ defmodule CodingAgentFramework.Mailbox do
       not Enum.any?(rows, &(&1.status == "queued" and quiet?(&1) and ahead?(&1, m)))
   end
 
-  defp take(s, key, w, m) do
+  defp take(s, key, w, m, kind) do
     taken? = System.monotonic_time(:millisecond) < w.deadline
     if taken?, do: write(s, m, status: "sending", via: "call", at: nil, attempt: nil)
     s = drop_wait(s, key)
 
     if taken? do
       {pid, _tag} = w.from
-      GenServer.reply(w.from, {:ok, %{id: m.id, from: m.from_agent, kind: m.kind, text: m.text}})
+      GenServer.reply(w.from, {:ok, %{id: m.id, from: m.from_agent, kind: kind, text: m.text}})
       put_in(s.calls[m.id], Process.monitor(pid))
     else
       GenServer.reply(w.from, {:unknown, :timeout})
