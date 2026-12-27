@@ -435,6 +435,37 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
              {:refused, {:caller_commit, :no_unit_git}}
   end
 
+  defmodule Storing do
+    @moduledoc false
+    # A `Mailbox` that stores an outcome only once the test says so.
+    def notify(test, _to, _text, opts) do
+      send(test, {:storing, opts[:key], self()})
+      bound = CodingAgentFramework.TestHost.scaled(5_000)
+      receive(do: (:store -> {:ok, {:queued, 1}}), after: (bound -> {:unknown, :no_word}))
+    end
+  end
+
+  # F-983, `Later.tla`'s OwedOrStored: a report that waits for the call reads this list first and
+  # the stored messages after. So the call leaves the list only once its message is stored.
+  test "a later call is open until its outcome's message is stored", ctx do
+    stop_supervised!(MCP)
+    mcp = start_supervised!({MCP, Keyword.put(ctx.opts, :mailbox, {Storing, self()})})
+    assert MCP.later_calls(mcp, "app-main") == {:ok, []}
+
+    assert {:ok, %{call: id}} = MCP.call(mcp, "app-main", "board_land", %{"column" => "done"})
+    assert_receive {:land, worker}, scaled(5_000)
+    assert MCP.later_calls(mcp, "app-main") == {:ok, [id]}
+    assert MCP.later_calls(mcp, "app-fix") == {:ok, []}
+
+    send(worker, {:go, {:ok, :landed}})
+    key = "mcp-call:#{id}"
+    assert_receive {:storing, ^key, teller}, scaled(5_000)
+    assert MCP.later_calls(mcp, "app-main", timeout: scaled(5_000)) == {:ok, [id]}
+    send(teller, :store)
+    assert_answered(mcp, id, %{"ok" => "landed"})
+    assert MCP.later_calls(mcp, "app-main") == {:ok, []}
+  end
+
   # F-859: an outcome `Mailbox` did not store leaves its row `later`, for the next start, and
   # says so in the log, by its call's id.
   test "an outcome that is not stored is logged with its call, and its row stays later", ctx do

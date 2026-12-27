@@ -103,6 +103,17 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
              {:refused, {:no_run, "run-none"}}
   end
 
+  # F-983: `Delegates` reads the open tool calls of an agent from the tree's own `MCP`.
+  test "a tool call whose outcome comes later is open work to Delegates", ctx do
+    parts = start(ctx.config)
+    {:ok, db} = MCP.Table.open(Path.join(ctx.home, "parts/mcp/mcp.db"))
+    id = MCP.Table.called(db, "app-main", "records", "{}")
+    ends = state_of(parts.delegates).run_ends
+    assert ends.("app-main", scaled(5_000)) == {:ok, []}
+    :ok = MCP.Table.later(db, id, "{}", nil)
+    assert ends.("app-main", scaled(5_000)) == {:ok, ["call:#{id}"]}
+  end
+
   # F-888: the tree starts `Waits`, whose kinds read its own `Jobs`, `Runs.Follow` and `ps`.
   test "a held wait ends with its process and wakes its agent; the operator cancels one", ctx do
     parts = start(ctx.config)

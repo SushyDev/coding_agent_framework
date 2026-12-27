@@ -3386,12 +3386,13 @@ defmodule CodingAgentFramework.Mailbox do
         ended = for({u, _} <- fold.messages, turn_ended?(Fold.outcome(fold, u)), do: u) do
       for m <- Table.unanswered(s.db, sid, ended),
           to = sender(s, m),
-          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid), hooked_with(fold, m.uuid))
+          mates = hooked_with(fold, m.uuid) ++ reported(s, m),
+          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid), mates)
 
       for m <- Table.unanswered_rides(s.db, sid, ended),
           to = sender(s, m),
           %{uuid: carrier} <- [Table.get(s.db, m.at)],
-          do: reply_row(s, m, to, Fold.outcome(fold, carrier))
+          do: reply_row(s, m, to, Fold.outcome(fold, carrier), reported(s, m))
     end
   end
 
@@ -3417,6 +3418,18 @@ defmodule CodingAgentFramework.Mailbox do
     row = if twin, do: Map.merge(row, %{status: "carried", replaced_by: twin}), else: row
     stored_quietly(s, put(s, row))
   end
+
+  # F-983: a report that waited for the framework's message, such as a held wait's end, is the reply
+  # to it, and the parent gets both. The report may be stored first. One stored before the message
+  # is another turn's, and an equal text of it carries nothing.
+  defp reported(s, %{from_agent: @framework} = m) do
+    with %{uuid: brief} <- Table.brief(s.db, m.to_agent),
+         %{id: id} when id > m.id <- Table.answer(s.db, brief),
+         do: [brief],
+         else: (_ -> [])
+  end
+
+  defp reported(_s, _m), do: []
 
   defp hooked_with(fold, uuid),
     do: if(fold.messages[uuid][:hook], do: Fold.same_turn(fold, uuid) || [], else: [])

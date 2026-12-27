@@ -124,6 +124,15 @@
 (* off, but a held wait's does not, nor a notice's that rests              *)
 (* (WaitUncounted, RestHolds).                                             *)
 (*                                                                         *)
+(* A tool call that was told "later" (Later.tla, F-983) is a held wait     *)
+(* here, and needs no state of its own. It takes the same steps: it is     *)
+(* open (`wait`), its outcome is stored to d as a notice (`ended`), and a  *)
+(* turn takes that notice. Its time counts toward the bound too. Its work  *)
+(* has a limit, but its row stays open when its message can't be stored.   *)
+(* So its end is not fair here either. A call is never seen as `untold`:   *)
+(* its message is stored before its row closes (Later.tla's OwedOrStored), *)
+(* so it has fewer behaviors than a held wait, and none that is new.       *)
+(*                                                                         *)
 (* A parent's stop of an idle delegate whose report is ready but not yet   *)
 (* read (F-641, StopTakes) takes the report itself, as the walk would, and *)
 (* ends the process at once; the agent row ends once the report is         *)
@@ -1281,7 +1290,8 @@ RunEnds(d) ==
     /\ \E e \in {"untold", "gone"} : fwrun' = [fwrun EXCEPT ![d] = e]
     /\ UNCHANGED <<reportTurn, absorbed, unmarked, look>>
 
-\* A held wait of d's ends. What it waits on may take days, so it is not fair.
+\* A held wait of d's ends, or a call told "later" (F-983). What a wait waits on may take days, so
+\* it is not fair.
 WaitEnds(d) ==
     /\ fwrun[d] = "wait"
     /\ fwrun' = [fwrun EXCEPT ![d] = "untold"]

@@ -993,6 +993,35 @@ defmodule CodingAgentFramework.MailboxTest do
       assert [%{status: "carried", replaced_by: ^report, text: ^text}] = answers(ctx, uuid)
     end
 
+    # F-983: a word from the framework, such as a held wait's end, has a turn of its own after the
+    # brief's. Its reply goes to the parent, and so does the report that waited for it.
+    test "of the framework's is answered by the report that waited for it", ctx do
+      {:ok, {:queued, e}} = Mailbox.notify(mailbox(ctx), "d1", "Wait 7 on main landed")
+      %{uuid: uuid} = Table.get(ctx.mtable, e)
+      report = report(ctx, "done #{uuid}")
+      go(ctx)
+      {:ok, _} = replied(ctx, uuid)
+      assert [%{status: "carried", replaced_by: ^report}] = answers(ctx, uuid)
+    end
+
+    # That report is an earlier turn's, so the reply is news though its words are the same.
+    test "of the framework's is told beside a report that was stored before it", ctx do
+      report = report(ctx, "Done.")
+      {:ok, {:queued, e}} = Mailbox.notify(mailbox(ctx), "d1", "Wait 7 on main landed")
+      %{uuid: uuid} = Table.get(ctx.mtable, e)
+      :ok = Table.update(ctx.mtable, report, text: "done #{uuid}")
+      go(ctx)
+      {:ok, _} = replied(ctx, uuid)
+      assert [%{kind: "reply", to_agent: "main", replaced_by: nil} = reply] = answers(ctx, uuid)
+      assert reply.status != "carried"
+    end
+
+    defp report(ctx, text) do
+      answer = {:reply, text, %{subtype: "success", is_error: false}}
+      {:ok, {:queued, id}} = Mailbox.report(mailbox(ctx), "d1", "main", ctx.brief, answer)
+      id
+    end
+
     # Most tool calls have no message waiting. They never wait for the log to be read.
     test "costs a tool call with no message nothing of Stream's", ctx do
       test = self()

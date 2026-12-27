@@ -26,6 +26,12 @@
 (* the worker stored before the restart, or stores after it, is never a    *)
 (* second message.                                                         *)
 (*                                                                         *)
+(* A report of the calling agent waits for its open calls (F-983). It      *)
+(* reads the rows `later` first and the stored messages after. So the      *)
+(* order of the two writes matters (OwedOrStored): the message is stored   *)
+(* first, and the row closes after. Between the two the call is in both.   *)
+(* Closed first, it would be in neither, and the report would go early.    *)
+(*                                                                         *)
 (* Models these parts of CodingAgentFramework:                             *)
 (*   MCP         `answer/5` and the worker that `MCP.Later` starts: the   *)
 (*               early answer, the outcome's message;                      *)
@@ -54,6 +60,7 @@ Breaks == {
     "none",
     "LostOutcome",       \* no sweep at start: a row `later` whose worker died gets nothing
     "DoubledOutcome",    \* the outcome is stored with no key: the sweep's and the worker's both
+    "ClosedFirst",       \* the row is written `answered` before the message is stored (F-983)
     "AnswerBeforeClaim"  \* the call answers at once before its row is written `later`
 }
 
@@ -136,7 +143,8 @@ Tell ==
 
 \* Then it writes the row `answered`.
 MarkAnswered ==
-    /\ up /\ work = "told" /\ ~early /\ row = "later"
+    /\ up /\ ~early /\ row = "later"
+    /\ work = "told" \/ (Break = "ClosedFirst" /\ work = "done")
     /\ row' = "answered"
     /\ UNCHANGED <<up, work, early, answer, stored, restarts>>
 
@@ -176,6 +184,10 @@ NoDoubled == stored <= 1
 \* A call answered at once names a row that is `later` or settled: never one a
 \* restart would cut with no message.
 EarlyNamesLater == answer = "early" => row \in {"later", "answered"}
+
+\* A row that closed has its outcome's message stored, or was answered in the call itself. So a
+\* call that answered at once is always seen: by its row, or by its message (F-983).
+OwedOrStored == row = "answered" => answer = "sync" \/ stored >= 1
 
 \* A call answered with its refusal gets no message too.
 SyncAlone == answer = "sync" => stored = 0

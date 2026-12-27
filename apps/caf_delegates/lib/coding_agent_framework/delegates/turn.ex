@@ -264,7 +264,8 @@ defmodule CodingAgentFramework.Delegates.Turn do
 
       true ->
         # The turn that closed a chain of its own is not looked for: its copy is known by its text.
-        {:finished, Map.put(result, :turn, uuid && Fold.same_turn(fold, uuid))}
+        # The end itself may be a message that this turn answers, such as a held wait's (F-983).
+        {:finished, Map.put(result, :turn, uuid && [uuid | Fold.same_turn(fold, uuid) || []])}
     end
   end
 

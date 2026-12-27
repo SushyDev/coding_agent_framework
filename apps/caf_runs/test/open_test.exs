@@ -97,6 +97,14 @@ defmodule CodingAgentFramework.RunsOpenTest do
 
     assert {:unknown, :slow} =
              Open.ends(%{parts | waits: fn _, _ -> {:unknown, :slow} end}, "fix-1")
+
+    # F-983: and its tool calls whose outcome comes later, by the call's id.
+    calls = fn "fix-1", ms when ms > 0 -> {:ok, [42, "0c5e"]} end
+    both = Map.put(parts, :calls, calls)
+    assert Open.ends(both, "fix-1") == {:ok, ["run-1", "wait:7", "call:42", "call:0c5e"]}
+
+    assert {:unknown, :no_mcp} =
+             Open.ends(%{both | calls: fn _, _ -> {:unknown, :no_mcp} end}, "fix-1")
   end
 
   # Holds `part` still while `read` runs, so its read has no answer.

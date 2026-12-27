@@ -2145,8 +2145,126 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert text =~ "done #{w.brief}"
   end
 
+  # The report and the reply to a held wait's end are one text, in whichever order they are stored.
+  # The process stands still until `Mailbox` has made its own pass after the write. So the message
+  # is seen in its turn only later, and only `Stream`'s cue has it marked then.
+  test "a held wait's end tells the parent once too", ctx do
+    w = framework_work(ctx, %{ends: ["wait:7"]})
+    held(ctx, w, ["wait 7"])
+    thaw = frozen(ctx, w.name)
+    opts = [key: "wait:test:7", mode: :now]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "Wait 7 on main landed", opts)
+    work(w, %{ends: []})
+
+    {:ok, %{uuid: eu}} =
+      await(fn ->
+        # The row is read first: a `sending` row's write is in `hands` until that pass begins.
+        row = Mailbox.Table.get(ctx.mtable, e)
+        s = state_of(ctx.mailbox)
+        if row.status == "sending" and s.hands == %{} and s.pass == nil, do: {:ok, row}
+      end)
+
+    {:ok, :sent} = thaw.()
+    {:ok, _} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+    assert heard(ctx, eu) == ["done #{eu}"]
+  end
+
+  describe "a tool call that was told its outcome comes later (F-983)" do
+    # Such as an agent that says "I asked for it, I wait for the word". `Later.tla`'s
+    # OwedOrStored: the message is stored before the call is no longer open.
+    test "holds the report, and the reply to its outcome is the one report", ctx do
+      w = framework_work(ctx, %{ends: ["call:42"]})
+      held(ctx, w, ["call 42"])
+      restart(ctx, w.opts)
+      held(ctx, w, ["call 42"])
+      {e, eu} = outcome(ctx, w)
+      {:ok, _} = mailbox_until(ctx, e, &(&1.status == "delivered"))
+      stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+      {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+      assert %{status: "finished", taken_by: "result", text: text} = row
+      assert text == "done #{eu}"
+
+      assert heard(ctx, eu) == ["done #{eu}"]
+    end
+
+    # The call is no longer open here. Only its message, in no turn yet, holds the report.
+    test "holds the report while its stored outcome is in no turn yet", ctx do
+      ctx = with_operator(ctx)
+      w = framework_work(ctx, %{ends: ["call:42"]})
+      held(ctx, w, ["call 42"])
+      {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "operator", w.name, "ask me first")
+      {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+      stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> mu))
+
+      {e, eu} = outcome(ctx, w)
+      tick(ctx, 60_000)
+      held(ctx, w, ["call 42"])
+
+      sid = session_row(ctx, w.name).session_id
+      {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> mu, :allow})
+      {:ok, _} = mailbox_until(ctx, e, &(&1.status == "delivered"))
+      {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+      assert %{taken_by: "result", text: text} = row
+      assert text =~ "done #{eu}"
+    end
+
+    # The clock stands still, so nothing but the turn's end brings the report.
+    test "holds nothing once its outcome went into the brief's own turn", ctx do
+      w = framework_work(ctx, %{ends: ["call:42"]}, brief: "ask me first")
+      stream_row(ctx, w.id, &Map.has_key?(&1.requests, "req-" <> w.brief))
+      sid = session_row(ctx, w.name).session_id
+      {e, _eu} = outcome(ctx, w)
+      deadline = System.os_time(:millisecond) + scaled(5_000)
+
+      assert {:ok, %{ids: [^e]}} =
+               Mailbox.tool_context(ctx.mailbox, w.name, sid, 10_000, deadline)
+
+      assert {:ok, [^e]} = Mailbox.settle_tool_context(ctx.mailbox, [e], :delivered)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, w.id)
+
+      {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-" <> w.brief, :allow})
+      {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
+      assert %{taken_by: "result", text: text} = row
+      assert text == "done #{w.brief}"
+    end
+
+    # Its message could not be stored, so the call stays open: its time counts.
+    test "holds the report to the bound at most, which names it", ctx do
+      w = framework_work(ctx, %{ends: ["call:42"]})
+      held(ctx, w, ["call 42"])
+      tick(ctx, 14_400_000)
+      assert {:ok, row} = cue_until(ctx, w.id, &(&1.report == "taken"))
+      assert %{taken_by: "open_work", text: text} = row
+      assert text =~ "(call 42)"
+      assert text =~ "done #{w.brief}"
+    end
+
+    # As `MCP` does it: the message is stored, and then the call is no longer open.
+    defp outcome(ctx, w) do
+      text = "Outcome of your records call 42: {\"ok\":\"pushed\"}"
+      opts = [key: "mcp-call:42", mode: :now]
+      {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, text, opts)
+      work(w, %{ends: []})
+      {e, Mailbox.Table.get(ctx.mtable, e).uuid}
+    end
+  end
+
+  # What reaches the parent, once the turn of the message `eu` is answered to it. Of the report and
+  # that answer, which have one text, the one stored second is `carried` by the first.
+  defp heard(ctx, eu) do
+    {:ok, _} =
+      await(fn ->
+        mail_cue(ctx)
+        Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
+        with %{} = row <- Enum.find(rows(ctx), &(&1.reply_to == eu)), do: {:ok, row}
+      end)
+
+    for r <- rows(ctx), r.to_agent == "main", r.status != "carried", do: r.text
+  end
+
   # A headless delegate whose brief has its result, with `work` of the framework's.
   defp framework_work(ctx, work, more \\ []) do
+    {brief, more} = Keyword.pop(more, :brief, "go")
     work = start_supervised!({Agent, fn -> Map.merge(%{open: [], ends: []}, work) end}, id: :work)
     runs = fn _name, _ms -> {:ok, %{open: Agent.get(work, & &1.open), ended: nil}} end
     ends = fn _name, _ms -> {:ok, Agent.get(work, & &1.ends)} end
@@ -2154,7 +2272,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     restart(ctx, opts)
 
     assert {:ok, %{id: id, name: name, brief_uuid: u}} =
-             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "go")
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", brief)
 
     %{id: id, name: name, brief: u, work: work, opts: opts}
   end
@@ -2171,9 +2289,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
   end
 
-  # As the wiring does it: `Mailbox` tells of each row it writes, and `Delegates` gets that cue.
+  # As the wiring does it: `Stream` tells `Mailbox` of each row it writes, and by that cue a message
+  # is marked in its turn. `Mailbox` tells of its own rows, and `Delegates` gets that cue alone.
   defp mailed_until(ctx, delegates, id, ready?) do
     await(fn ->
+      cued(mailbox(ctx), %{topic: "stream:test", ids: []})
       Delegates.cue(delegates, %{topic: "mailbox", ids: []})
       state_of(delegates)
       row = Table.get(ctx.dtable, id)

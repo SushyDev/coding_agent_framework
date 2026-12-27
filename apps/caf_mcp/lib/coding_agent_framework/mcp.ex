@@ -1746,6 +1746,21 @@ defmodule CodingAgentFramework.MCP do
   def calls(mcp), do: ask(mcp, :calls)
 
   @doc """
+  The calls of `agent` that answered at once and whose outcome's message is not stored yet, oldest
+  first, each by the id in its message's key `mcp-call:<id>` (F-983). `timeout:` in ms bounds it.
+
+  A caller that also looks for that message reads this first. The message is stored before the call
+  leaves this list (`Later.tla`'s OwedOrStored), so the call is in one of the two reads.
+
+      MCP.later_calls(mcp, "app-fix")
+      #=> {:ok, [42]}
+  """
+  @spec later_calls(GenServer.server(), String.t(), keyword) ::
+          {:ok, [integer | String.t()]} | {:refused, term} | {:unknown, term}
+  def later_calls(mcp, agent, opts \\ []),
+    do: ask(mcp, {:later_calls, agent}, Keyword.get(opts, :timeout, @step))
+
+  @doc """
   The rules every agent reads beside the tools, as the server's `instructions` at `initialize`
   (`MCP.Plug`): first the answer rule (`answer_rule/0`, F-468), then the push rule (F-483).
   A line that has a main session push an ask to the operator's phone comes in an `ask` answer
@@ -4082,6 +4097,10 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp handle_request(:calls, _from, s), do: {:reply, Table.calls(s.db), s}
+
+  defp handle_request({:later_calls, agent}, _from, s),
+    do: {:reply, {:ok, Table.laters(s.db, agent)}, s}
+
   defp handle_request(:ctx, _from, s), do: {:reply, {:ok, s.ctx}, s}
 
   # `answer/5`'s `after`: the call's answer is written to the agent, or will never be.
