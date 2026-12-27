@@ -166,13 +166,26 @@ defmodule CodingAgentFramework.Scheduler do
   its times are this `Scheduler`'s own leases of the key there (`Table.own_times/4`), which the
   ranking reads as well. Each pass reads each key's history once.
 
+  **A whole run's turn** (F-969, `Pool.tla`'s shapes "turn", "turns" and "load"; `Pool.Turn`). A
+  `whole` pool request needs a host with no lease. Once it has waited the pool's `whole_after:` ms
+  since its first ask, one pool host is kept for it: every other request but a landing finds that
+  host out, `{:kept, request_id}`, and its own reason there is `{:full, :kept}`, or `{:full,
+  :kept_landing}` once landings alone still run there. The oldest such request that has a host
+  gets one, and only one host is kept in the whole pool. Each pass and each grant works it out again from the queue, the leases and the clock; nothing is stored. So it ends
+  with the request, and a restart loses it until the caller asks again with its `first:`. A host
+  that is held, quiet, vetoed, away, late or busy with the request's own copy is not kept, and the
+  next one is. A request with its turn does not wait for a faster host. The wait is then at most
+  `whole_after:`, the longest run on the host and the landings granted there meanwhile. A host that
+  goes out, or a restart, starts the last two again, and landings without end leave no bound.
+  This host is never kept: its room is its units.
+
   **A check that skips its pass** (F-941, `model/tla/PassSkip.tla`, `Scheduler.Mark`). A pass reads
   each table once, for all the requests that wait, and decides by that one value and the
   process's own facts. It keeps the value as its mark. A check, at a cue or a tick, reads the
   same facts, and passes only when they are not the mark's, or when a time has come at which an
   answer changes though no fact does: a beat late, a window's start or end, a request's age, a
-  wait for a faster host. One timer runs to the first such time. A write of the check itself is
-  read again before the pass. No mark is kept while the store was busy, an owner, a history, the
+  wait for a faster host, a whole run's turn. One timer runs to the first such time. A write of
+  the check itself is read again before the pass. No mark is kept while the store was busy, an owner, a history, the
   beats or an account gave no answer, a lease outlasts its estimate, or a request held back for
   a faster host has others ahead of it: then each check passes. Every `heal:` ms the next check
   passes whatever it read, and logs what that changed, as a fact or a time was missed.
@@ -344,7 +357,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   require Logger
 
-  alias CodingAgentFramework.Pool.{Faster, Place, Quiet}
+  alias CodingAgentFramework.Pool.{Faster, Place, Quiet, Turn}
   alias CodingAgentFramework.Scheduler.{Landers, Mark, Pool, Pressure, Queue, Reserve, Short}
   alias CodingAgentFramework.Scheduler.Table
 
@@ -352,6 +365,8 @@ defmodule CodingAgentFramework.Scheduler do
   # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
   # placeholder, which must pass every job's own timeout, since a job's wrapper ends it there.
   @lost 3_600_000
+  # How long a whole pool request waits before a host is kept for it (F-969).
+  @whole_after 1_800_000
   # The time an owner's answers about a lease stay unknown before its holder counts as gone
   # (F-442): a placeholder, which must pass the longest an owner cannot read live work.
   @unknown_bound 3_600_000
@@ -400,7 +415,8 @@ defmodule CodingAgentFramework.Scheduler do
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
   none by default), `runs:` (F-820, each pool host's name to the most runs it holds at once, a
   positive integer, against its unreleased leases, `Pool.Place`'s `runs`; a host left out has
-  no limit, and none by default), `lost:` (ms, one hour by default) and `workstation:` (F-619, "The
+  no limit, and none by default), `lost:` (ms, one hour by default), `whole_after:` (F-969, ms, 30
+  minutes by default) and `workstation:` (F-619, "The
   workstation as a member" above; nil by default); out of shape it stops `{:bad,
   :pool}`. The pool may also name `quiet:` (F-621, each member's name to its windows,
   `Pool.Quiet`'s shape; none by default) and `time_zone_database:` (a module that implements
@@ -707,7 +723,8 @@ defmodule CodingAgentFramework.Scheduler do
       `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
       `{:pressure, level, reading}` or `{:memory, reading}`, or `{:members, [{host, why}]}`,
       each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`,
-      `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`). A lander row
+      `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`, `{:full, :kept}`,
+      `{:full, :kept_landing}`, `{:kept, id}`). A lander row
       whose holder is gone says `:no_holder`, and one in a stop's drain `:stopping`;
     * `left`, how many leases and waiting requests the `limit:` left out.
 
@@ -731,6 +748,18 @@ defmodule CodingAgentFramework.Scheduler do
       _ -> {:refused, {:bad, :limit}}
     end
   end
+
+  @doc """
+  Why the queued request `id` waits, as the last pass of the queue decided it: `{:ok, why}`, `why`
+  as in `view/2`'s `waiting`, or nil for a request it did not read (F-969). It reads no table, so
+  a caller may ask it often.
+
+      Scheduler.said(s, "run:t1")
+      #=> {:ok, {:members, [{"host_a", {:kept, "run:t0"}}]}}
+  """
+  @spec said(GenServer.server(), String.t(), keyword) ::
+          {:ok, term} | {:refused, term} | {:unknown, term}
+  def said(scheduler, id, opts \\ []), do: call(scheduler, {:said, id}, opts)
 
   @doc """
   The runs that wait or go on here (F-722, F-918), those of `module:` or all: `{:ok, %{open:
@@ -840,6 +869,8 @@ defmodule CodingAgentFramework.Scheduler do
         # the timer of its edge; the ms a check may skip; an owner's read failed in this check.
         mark: nil,
         edge_timer: nil,
+        # F-969: each queued request's reason at the last pass, for `said/3`.
+        said: %{},
         heal: heal,
         silent: false,
         unasked: false,
@@ -1108,6 +1139,8 @@ defmodule CodingAgentFramework.Scheduler do
         left: %{leases: max(length(leases) - limit, 0), waiting: max(length(queue) - limit, 0)}
       }}, s}
   end
+
+  defp handle_request({:said, id}, _from, s), do: {:reply, {:ok, s.said[id]}, s}
 
   defp handle_request({:open_runs, module}, _from, s) do
     queued = for %{req: req} <- s.entries, do: {req.id, req.module, req.holder, :queued}
@@ -1753,6 +1786,8 @@ defmodule CodingAgentFramework.Scheduler do
     accounts = for %{account: account} when account != nil <- reqs, uniq: true, do: account
     rooms = Map.new(accounts, &{&1, room(s, &1)})
     times = Map.new(estimated_keys(s, reqs), &{&1, Table.times(s.db, &1, Short.keep())})
+    whole? = Enum.any?(s.entries, &whole?/1)
+    last = if whole?, do: Map.new(s.pool.hosts, &{&1, Table.last_on(s.db, &1)}), else: %{}
 
     silent = beats == :unread or :unread in Map.values(histories) or :unread in Map.values(rooms)
     grows = Enum.any?(times, fn {_key, rows} -> Enum.any?(rows, &outlasts?(&1, t)) end)
@@ -1765,7 +1800,8 @@ defmodule CodingAgentFramework.Scheduler do
       holds: holds,
       histories: Map.new(histories, fn {key, rows} -> {key, listed(rows)} end),
       rooms: rooms,
-      times: times
+      times: times,
+      last: last
     }
   end
 
@@ -1786,7 +1822,38 @@ defmodule CodingAgentFramework.Scheduler do
     |> Map.take(@declared)
     |> Map.merge(own_facts(s))
     |> Map.merge(%{pool: pool, clock: fn -> r.t end, read: r})
+    |> with_turn(r.leases, r.holds)
   end
+
+  # `Pool.tla`'s Kept (F-969): the seat with the whole run that has its turn and the host kept for
+  # it, or nil, by the `leases` and `holds` given. A request whose own units do not fit cannot get
+  # a host, so it keeps none, nor does one answered at once, which never waits.
+  defp with_turn(w, leases, holds) do
+    w = Map.put(w, :whole_turn, nil)
+    t = now(w)
+
+    case for(e <- w.entries, whole?(e), t >= e.asked_at + w.pool.whole_after, do: e) do
+      [] ->
+        w
+
+      past ->
+        held = Table.units(leases, w.capacity, kept_for(w))
+        quiet = quiet_now(w, t)
+
+        requests =
+          for %{req: req} <- Enum.sort_by(past, &{&1.asked_at, &1.seq}),
+              reserved = Queue.reserved(w.entries, req.class, held, w.capacity, turn(w)),
+              Queue.fits?(Map.get(req, :check, req.units), held, reserved, w.capacity) do
+            members = remote(w, req, w.read.beats, {leases, holds}, t, quiet)
+            %{id: req.id, whys: for(m <- members, do: {m.name, Place.why_not(req.needs, m)})}
+          end
+
+        %{w | whole_turn: Turn.of(requests, leases, w.read.last, t)}
+    end
+  end
+
+  defp whole?(%{req: %{host: :pool, needs: %{whole: true}, now: false}}), do: true
+  defp whole?(_e), do: false
 
   # The same with the pressure's reading, which the reason a caller is shown names.
   defp shown(s, r), do: %{seat(s, r) | pressure: s.pressure}
@@ -1828,19 +1895,31 @@ defmodule CodingAgentFramework.Scheduler do
 
     whys =
       for m <- members do
-        why = Place.why_not(req.needs, m)
+        why = why_not(s, req, m)
         {m.name, if(why == nil and wait != nil, do: {:slower, wait.host, wait.until}, else: why)}
       end
 
     {whys, wait}
   end
 
-  # The faster host `e` waits for (`Pool.Faster.wait/7`), or nil. Only its own times count: a key
+  # A member's reason. A whole run's own on the host kept for it says so (F-969).
+  defp why_not(%{whole_turn: turn}, %{id: id} = req, %{name: name} = m) do
+    case {Place.why_not(req.needs, m), turn} do
+      {:full, %{id: ^id, host: ^name, landing: true}} -> {:full, :kept_landing}
+      {:full, %{id: ^id, host: ^name}} -> {:full, :kept}
+      {why, _turn} -> why
+    end
+  end
+
+  # The faster host `e` waits for (`Pool.Faster.wait/7`), or nil: a whole run with its turn waits
+  # for none, as its host stands empty for it (F-969). Only its own times count: a key
   # with none on the free host or on the full one waits for nothing. Nor is the workstation waited
   # for, whatever the history holds: its room is its units, which no lease's end is read for.
   defp faster(_s, %{req: %{now: now, key: key}}, _members, _beats, _read, _t)
        when now or key == nil,
        do: nil
+
+  defp faster(%{whole_turn: %{id: id}}, %{req: %{id: id}}, _members, _beats, _read, _t), do: nil
 
   defp faster(s, %{req: req} = e, members, beats, {leases, holds, histories}, t) do
     history = Map.get(histories, req.key, [])
@@ -1915,6 +1994,7 @@ defmodule CodingAgentFramework.Scheduler do
 
     s = %{s | entries: entries}
     edge = Mark.edge(Enum.map(Map.values(held), & &1.again) ++ edges(w, p.t), p.t)
+    s = %{s | said: said}
 
     timer =
       if edge, do: Process.send_after(self(), :edge, min(max(edge - p.t, 1), @edge_max))
@@ -1932,7 +2012,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   # The times known ahead at which an answer changes though no fact does (F-941): a beat goes
   # late, a quiet window starts or ends, a request goes first in its class by its age, and a
-  # heavy run waited half its class's wait and the cpu line stops holding it (F-648). A lease
+  # heavy run waited half its class's wait and the cpu line stops holding it (F-648), and a whole
+  # run's turn begins or a host with no lease shows load that is not the pool's (F-969). A lease
   # that outlasts its estimate needs none: a reading then is not `whole`. A deadline has a timer
   # of its own, as a lander's hold does.
   defp edges(w, t) do
@@ -1944,7 +2025,10 @@ defmodule CodingAgentFramework.Scheduler do
           wait != nil,
           do: at + wait
 
-    late ++ ages ++ quiet_edges(w, t)
+    turns = for %{asked_at: at} = e <- w.entries, whole?(e), do: at + w.pool.whole_after
+    outside = for {_host, %{ended: at}} <- w.read.last, at != nil, do: at + Turn.outside()
+
+    late ++ ages ++ turns ++ outside ++ quiet_edges(w, t)
   end
 
   defp quiet_edges(%{pool: %{quiet: quiet, time_zone_database: db}} = w, t) do
@@ -1966,8 +2050,9 @@ defmodule CodingAgentFramework.Scheduler do
   defp grant(s, w, %{req: %{host: :pool} = req} = e, reserved, t),
     do:
       Table.grant_pool(s.db, req, s.capacity, reserved, t, kept_for(s), fn leases, held ->
-        read = {leases, holds(s), w.read.histories}
-        place(w, e, w.read.beats, read, t, {held, reserved})
+        {holds, histories} = {holds(s), w.read.histories}
+        read = {leases, holds, histories}
+        place(with_turn(w, leases, holds), e, w.read.beats, read, t, {held, reserved})
       end)
 
   # A lander row's grant is written in the lease's own transaction (`Lander.tla`'s Grant).
@@ -2016,10 +2101,16 @@ defmodule CodingAgentFramework.Scheduler do
       cond do
         Map.has_key?(holds, m.name) -> Map.put(m, :out, {:held, holds[m.name]})
         Map.has_key?(quiet, m.name) -> Map.put(m, :out, {:quiet, quiet[m.name]})
+        kept?(s.whole_turn, req, m) -> Map.put_new(m, :out, {:kept, s.whole_turn.id})
         true -> m
       end
     end
   end
+
+  # `Pool.tla`'s KeptFrom (F-969): the host is kept for another request. A landing goes there.
+  defp kept?(nil, _req, _m), do: false
+  defp kept?(_turn, %{class: :landing}, _m), do: false
+  defp kept?(%{id: id, host: host}, req, m), do: host == m.name and id != req.id
 
   # What a pool host's entry declares, beside its beat.
   defp declared(s, m),
@@ -2109,7 +2200,7 @@ defmodule CodingAgentFramework.Scheduler do
     reserved = Queue.reserved(w.entries, req.class, held, w.capacity)
 
     for m <- members(w, req, beats, {leases, holds}, now(w), {held, reserved}),
-        do: {m.name, Place.why_not(req.needs, m)}
+        do: {m.name, why_not(w, req, m)}
   end
 
   # A grant on this host takes its member's units over the request's own, under the holder the
@@ -3046,7 +3137,8 @@ defmodule CodingAgentFramework.Scheduler do
       runs: %{},
       workstation: nil,
       quiet: %{},
-      time_zone_database: nil
+      time_zone_database: nil,
+      whole_after: @whole_after
     }
 
     p = Map.merge(defaults, Map.new(opts))
@@ -3060,13 +3152,14 @@ defmodule CodingAgentFramework.Scheduler do
       :runs,
       :workstation,
       :quiet,
-      :time_zone_database
+      :time_zone_database,
+      :whole_after
     ]
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
          is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has) and
          runs?(p.runs) and member?(p.workstation) and is_map(p.quiet) and
-         is_atom(p.time_zone_database),
+         is_atom(p.time_zone_database) and is_integer(p.whole_after) and p.whole_after > 0,
        do: {:ok, Map.take(p, keys)},
        else: {:stop, {:bad, :pool}}
   end

@@ -53,6 +53,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       )
 
     {:ok, world} = Agent.start_link(fn -> %{beats: %{}, now: System.os_time(:millisecond)} end)
+    go = Path.join(dir, "go")
     {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
 
     scheduler =
@@ -61,13 +62,17 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
          db: Path.join(dir, "leases.db"),
          host: "ws",
          resources: %{"slot" => 1},
-         holders: %{"job" => &Jobs.Work.states(work, &1)},
+         holders: %{
+           "job" => &Jobs.Work.states(work, &1),
+           "until_go" => each_key(fn _ -> if File.exists?(go), do: :ended, else: :live end)
+         },
          clock: fn -> Agent.get(world, & &1.now) end,
          interval: 100,
          pool: [
            hosts: ["a", "b"],
            beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
-           lost: 600_000
+           lost: 600_000,
+           whole_after: Map.get(tags, :whole_after, 1_800_000)
          ]}
       )
 
@@ -132,6 +137,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
         pool: true,
         db: %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
       },
+      %{match: ~r/^: all\b/, class: :heavy, pool: true, needs: %{whole: true}},
       %{match: ~r/^: pinned\b/, class: :heavy, host: "a"},
       %{match: ~r/\A: light\b.*\z/, class: :light, pool: true, name: "light", timeout: 60_000},
       %{match: ~r/\A: short\b.*\z/, class: :light, pool: true, name: "short", timeout: 1_000},
@@ -432,6 +438,40 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   end
 
   defp times(out, text), do: length(String.split(out, text)) - 1
+
+  # F-969: host a is kept for the whole run, and the small one behind it hears so.
+  @tag say: 200, whole_after: 1
+  test "the waiting lines of a whole run and of one kept off its host name both", c do
+    no_beat(c, "b")
+    said = &Path.join(c.dir, "said-" <> &1)
+    beat(c, "a", free_cores: 8)
+    # Another agent's work, as the host of a run's own copy is passed over.
+    other = %{id: "other", class: :heavy, module: "m", units: %{}, holder: {"until_go", "x"}}
+    other = Map.merge(other, %{where: :pool, needs: %{}, key: nil})
+    assert {:ok, %{host: "a"}} = Scheduler.request(c.scheduler, other)
+
+    ask = fn id, command ->
+      t = Task.async(fn -> wrapped(c, id, command, "exec >'#{said.(id)}' 2>&1;") end)
+      assert {:ok, _} = queued(c, ["job:run-#{id}-1"])
+      t
+    end
+
+    whole = ask.("toolu_t2", ": all; echo all")
+    Agent.update(c.world, &%{&1 | now: &1.now + 1})
+    small = ask.("toolu_t3", ": suite; echo small")
+
+    for {id, why} <- [
+          {"toolu_t2", "a full: takes no new run until this one starts"},
+          {"toolu_t3", "a kept for job:run-toolu_t2-1, which needs the whole host"}
+        ] do
+      line = ~r/waited \d+ s: the queue read its request at position \d+; #{why}\n/
+      read = fn -> File.read(said.(id)) end
+      assert {:ok, _} = TestHost.await(read, &(&1 =~ line), scaled(20_000))
+    end
+
+    File.write!(Path.join(c.dir, "go"), "")
+    for t <- [whole, small], do: assert({:ok, %{status: 0}} = Task.await(t, 60_000))
+  end
 
   @tag pool_units: %{"slot" => 1}, say: 200
   test "Back: a run whose lost job holds the unit its request waits for says so, and follows that job again",

@@ -184,7 +184,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   the request, the place it was read at, its grant's copy not ready, the copy's turn, or `Jobs`
   not answering. The wrapper prints it. It is no sign of a start and moves no bound. When a lease
   of the run's own lost job holds a unit the request waits for (`Scheduler.view/2`), the line ends
-  with `; the run's own lost job <job> on <host> holds <unit>` (F-913).
+  with `; the run's own lost job <job> on <host> holds <unit>` (F-913). While a pool host is
+  kept for a whole run (F-969), both runs' lines say so, by the reason of the queue's last pass
+  (`Scheduler.said/3`): `; <host> full: takes no new run until this one starts` in that run's, and
+  `; <host> kept for <request>, which needs the whole host` in the line of one kept off it.
 
   **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
   (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
@@ -561,7 +564,11 @@ defmodule CodingAgentFramework.Runs.Remote do
     if now() >= st.say do
       st = %{st | say: now() + Map.get(opts, :say, @say)}
       waited = div(st.ask.total - (st.deadline - now()), 1000)
-      send_text(st, "note #{st.id} waited #{waited} s: #{waits(st)}#{own_lease(st, opts)}\n")
+
+      send_text(
+        st,
+        "note #{st.id} waited #{waited} s: #{waits(st)}#{kept(st, opts)}#{own_lease(st, opts)}\n"
+      )
     else
       {:ok, st}
     end
@@ -577,6 +584,22 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   defp waits(%{queued: %{position: n} = queued}),
     do: "the queue read its request at position #{n}#{Runs.Plug.why_queued(queued[:barred])}"
+
+  # F-969: a host is kept for a whole run, this one or another. The queue's last pass worked the
+  # reason out, so this reads no table. An answer that did not come says nothing.
+  defp kept(%{pool: %{}, queued: %{}} = st, opts) do
+    with scheduler when scheduler != nil <- opts.scheduler.(),
+         {:ok, {:members, whys}} <- Scheduler.said(scheduler, "job:" <> st.id),
+         [_ | _] = kept <- Enum.filter(whys, &kept?/1) do
+      "; " <> Scheduler.Pool.line(kept)
+    else
+      _ -> ""
+    end
+  end
+
+  defp kept(_st, _opts), do: ""
+
+  defp kept?({_host, why}), do: match?({:full, _}, why) or match?({:kept, _id}, why)
 
   # F-913, `LostJob.tla`'s `Say`: the run's own lost job holds a unit its request waits for, which
   # nobody else will give back, so the line names it. A read with no answer says nothing.
