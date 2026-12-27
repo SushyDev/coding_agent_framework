@@ -623,6 +623,62 @@ defmodule CodingAgentFramework.Sessions.Hosts do
     end
   end
 
+  @doc """
+  The turns of one agent, as `turns/5` has them, in the shape of a `Stream` fold's `messages`: each message that
+  a turn named, by its uuid. So `CodingAgentFramework.Delegates.Turn.ends/4` reads an agent on a host as it reads
+  one here. Pure.
+
+  - A turn that is told has its report as the `result`. Its `user_message_uuids` are the messages it names.
+  - One that another message's turn closed has that reply in a closed `chain`, as `outside`.
+  - One with commands still `open` has a chain that is not closed, with their names as its `work`. No later turn
+    closes it, since the node tells a turn once: its reader decides what to do then.
+  - One that `stopped` has no result, as it is no report.
+
+  A turn of an older fence is left out: it is not the agent's any more.
+
+      iex> turn = %{turn_id: "b1", mine: true, messages: ["b1"], report: "It runs.", open: [],
+      ...>   outside: nil, stopped: nil, subtype: "success", is_error: false, error: nil, cut: false, size: nil}
+      iex> held = %{turn | turn_id: "e1", messages: ["e1"], open: ["the tests"]}
+      iex> %{"b1" => one, "e1" => two} = CodingAgentFramework.Sessions.Hosts.messages([turn, held])
+      iex> {one.result.text, one[:chain], two.chain.closed, Map.values(two.chain.work)}
+      {"It runs.", nil, false, ["the tests"]}
+  """
+  @spec messages([map]) :: %{String.t() => map}
+  def messages(turns) do
+    for %{mine: true} = turn <- turns, uuid <- turn.messages, into: %{} do
+      {uuid, Map.merge(%{state: :delivered}, said(turn))}
+    end
+  end
+
+  defp said(%{stopped: why}) when why != nil, do: %{result: nil}
+
+  defp said(turn) do
+    result = %{
+      text: turn.report || "",
+      subtype: turn.subtype,
+      is_error: turn.is_error,
+      error: turn.error,
+      cut: turn.cut,
+      size: turn.size,
+      uuid: turn.turn_id,
+      user_message_uuids: turn.messages
+    }
+
+    chain = %{work: %{}, reply: result, own: [], closed: true, outside: nil}
+
+    cond do
+      turn.open != [] ->
+        work = for {name, n} <- Enum.with_index(turn.open), into: %{}, do: {"#{n}", name}
+        %{result: result, chain: %{chain | work: work, closed: false}}
+
+      turn.outside ->
+        %{result: result, chain: %{chain | outside: %{text: turn.outside}}}
+
+      true ->
+        %{result: result}
+    end
+  end
+
   @doc "The link's last word on a message, one row for each host it was ordered to."
   @spec words(Store.db(), String.t()) :: [map]
   def words(db, message),
