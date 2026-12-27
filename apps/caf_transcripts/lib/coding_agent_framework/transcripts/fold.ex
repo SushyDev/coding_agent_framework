@@ -576,10 +576,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp delivery?(text) when is_binary(text), do: marks(text) != []
   defp delivery?(_), do: false
 
-  defp chain_answer(c) do
-    c = if c.done, do: c, else: turn_over(c, false)
-    Map.put(c.done || c.last, :progress, c.progress)
-  end
+  # Its last turn is over already: closing it here too would name its progress twice.
+  defp chain_answer(c), do: Map.put(c.done || c.last, :progress, c.progress)
 
   # The background work a fold holds open: its commands and its subagents in the background.
   defp open_work(fold) do
