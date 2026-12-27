@@ -330,23 +330,27 @@ end
 defmodule CodingAgentFramework.DelegatesTest.LateMarkMailbox do
   @moduledoc false
   # Plays a `Mailbox` that has not marked the row of an end yet, though its turn may be over
-  # (F-975): until `mark/1` it answers each notice's row as `sending`. Every other request goes to
-  # the real `Mailbox`.
+  # (F-975): until `mark/1` it answers each notice's row with the status it was started with, and
+  # it counts those asks. Every other request goes to the real `Mailbox`.
   use GenServer
 
-  def start_link(mailbox), do: GenServer.start_link(__MODULE__, mailbox)
+  def start_link({mailbox, status}), do: GenServer.start_link(__MODULE__, {mailbox, status})
   def mark(standin), do: GenServer.call(standin, :mark)
+  def asks(standin), do: GenServer.call(standin, :asks)
 
   @impl true
-  def init(mailbox), do: {:ok, %{mailbox: mailbox, marked: false}}
+  def init({mailbox, status}),
+    do: {:ok, %{mailbox: mailbox, status: status, marked: false, asks: 0}}
 
   @impl true
   def handle_call(:mark, _from, s), do: {:reply, :ok, %{s | marked: true}}
+  def handle_call(:asks, _from, s), do: {:reply, s.asks, s}
 
   def handle_call(request, _from, s) do
     answer = GenServer.call(s.mailbox, request, 30_000)
-    late? = is_tuple(request) and elem(request, 0) == :notices and not s.marked
-    {:reply, if(late?, do: unmarked(answer), else: answer), s}
+    ask? = is_tuple(request) and elem(request, 0) == :notices
+    s = if ask?, do: update_in(s.asks, &(&1 + 1)), else: s
+    {:reply, if(ask? and not s.marked, do: unmarked(answer, s.status), else: answer), s}
   end
 
   @impl true
@@ -355,8 +359,8 @@ defmodule CodingAgentFramework.DelegatesTest.LateMarkMailbox do
     {:noreply, s}
   end
 
-  defp unmarked({:ok, rows}), do: {:ok, Enum.map(rows, &%{&1 | status: "sending"})}
-  defp unmarked(unread), do: unread
+  defp unmarked({:ok, rows}, status), do: {:ok, Enum.map(rows, &%{&1 | status: status})}
+  defp unmarked(unread, _status), do: unread
 end
 
 defmodule CodingAgentFramework.DelegatesTest.UnansweredMailbox do
@@ -1660,7 +1664,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # `Delegate.tla`'s RowMarked and MarkUncued: the turn that took the end is over, and its row is
   # not marked delivered yet. The clock stands still, so only the mark's cue brings the report.
   test "an end's row marked after its turn brings the report by that cue", ctx do
-    late = start_supervised!({__MODULE__.LateMarkMailbox, mailbox(ctx)})
+    late = start_supervised!({__MODULE__.LateMarkMailbox, {mailbox(ctx), "sending"}})
     w = framework_work(ctx, %{open: ["run-1"]}, mailbox: late)
     held(ctx, w, ["run run-1"])
     opts = [key: "run:run-1:ended", kind: :notice]
@@ -1675,6 +1679,29 @@ defmodule CodingAgentFramework.DelegatesTest do
     for _ <- 1..3, do: cue(ctx, current(ctx))
     {:ok, row} = mailed_until(ctx, current(ctx), w.id, &(&1.report == "taken"))
     assert row.text == "done #{eu}"
+  end
+
+  # A row to a delegate at its limit, or with a lost login, stays `queued` for hours. It is in no
+  # turn, so no mark of it is due, and a cue of any agent must not bring an ask each time.
+  test "an end's row that stays queued brings no ask before the rest is over", ctx do
+    queued = start_supervised!({__MODULE__.LateMarkMailbox, {mailbox(ctx), "queued"}})
+    w = framework_work(ctx, %{open: ["run-1"]}, mailbox: queued)
+    held(ctx, w, ["run run-1"])
+    opts = [key: "run:run-1:ended", kind: :notice]
+    {:ok, {:queued, e}} = Mailbox.notify(ctx.mailbox, w.name, "caf-run run-1: ended", opts)
+    work(w, %{open: []})
+    %{uuid: eu} = Mailbox.Table.get(ctx.mtable, e)
+    stream_row(ctx, w.id, &(&1.idle and get_in(&1.messages, [eu, :result]) != nil))
+    mail_cue(ctx)
+    asks = __MODULE__.LateMarkMailbox.asks(queued)
+
+    for _ <- 1..3, do: mail_cue(ctx)
+    assert __MODULE__.LateMarkMailbox.asks(queued) == asks
+
+    tick(ctx, 60_000)
+    mail_cue(ctx)
+    assert __MODULE__.LateMarkMailbox.asks(queued) == asks + 1
+    held(ctx, w, ["run run-1"])
   end
 
   # The operator's forced stop takes no report. The reply that waited goes to the parent all the
@@ -1796,6 +1823,11 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   defp work(w, work), do: Agent.update(w.work, &Map.merge(&1, work))
+
+  defp mail_cue(ctx) do
+    Delegates.cue(current(ctx), %{topic: "mailbox", ids: []})
+    state_of(current(ctx))
+  end
 
   defp forced_stop(ctx, name) do
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)

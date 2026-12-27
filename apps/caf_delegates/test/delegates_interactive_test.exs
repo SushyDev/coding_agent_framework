@@ -76,23 +76,27 @@ end
 defmodule CodingAgentFramework.DelegatesInteractiveTest.LateMarkMailbox do
   @moduledoc false
   # Plays a `Mailbox` that has not marked the row of an end yet, though its turn may be over
-  # (F-975): until `mark/1` it answers each notice's row as `sending`. Every other request goes to
-  # the real `Mailbox`.
+  # (F-975): until `mark/1` it answers each notice's row with the status it was started with, and
+  # it counts those asks. Every other request goes to the real `Mailbox`.
   use GenServer
 
-  def start_link(mailbox), do: GenServer.start_link(__MODULE__, mailbox)
+  def start_link({mailbox, status}), do: GenServer.start_link(__MODULE__, {mailbox, status})
   def mark(standin), do: GenServer.call(standin, :mark)
+  def asks(standin), do: GenServer.call(standin, :asks)
 
   @impl true
-  def init(mailbox), do: {:ok, %{mailbox: mailbox, marked: false}}
+  def init({mailbox, status}),
+    do: {:ok, %{mailbox: mailbox, status: status, marked: false, asks: 0}}
 
   @impl true
   def handle_call(:mark, _from, s), do: {:reply, :ok, %{s | marked: true}}
+  def handle_call(:asks, _from, s), do: {:reply, s.asks, s}
 
   def handle_call(request, _from, s) do
     answer = GenServer.call(s.mailbox, request, 30_000)
-    late? = is_tuple(request) and elem(request, 0) == :notices and not s.marked
-    {:reply, if(late?, do: unmarked(answer), else: answer), s}
+    ask? = is_tuple(request) and elem(request, 0) == :notices
+    s = if ask?, do: update_in(s.asks, &(&1 + 1)), else: s
+    {:reply, if(ask? and not s.marked, do: unmarked(answer, s.status), else: answer), s}
   end
 
   @impl true
@@ -101,8 +105,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.LateMarkMailbox do
     {:noreply, s}
   end
 
-  defp unmarked({:ok, rows}), do: {:ok, Enum.map(rows, &%{&1 | status: "sending"})}
-  defp unmarked(unread), do: unread
+  defp unmarked({:ok, rows}, status), do: {:ok, Enum.map(rows, &%{&1 | status: status})}
+  defp unmarked(unread, _status), do: unread
 end
 
 defmodule CodingAgentFramework.DelegatesInteractiveTest.NotTakenStall do
@@ -945,7 +949,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # `Delegate.tla`'s RowMarked and MarkUncued, as in the headless test: the clock stands still, so
   # only the cue of the row's mark brings the report.
   test "an end's row marked after its turn brings the report by that cue", ctx do
-    late = &start_supervised!({__MODULE__.LateMarkMailbox, &1})
+    late = &start_supervised!({__MODULE__.LateMarkMailbox, {&1, "sending"}})
     {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, late: late)
     held(ctx, w, ["run run-1"])
     m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
@@ -964,6 +968,27 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       end)
 
     assert row.text == "Green: it landed."
+  end
+
+  # As in the headless test: a delegate at its limit keeps the row of its end `queued` for hours.
+  test "an end's row that stays queued brings no ask before the rest is over", ctx do
+    late = &start_supervised!({__MODULE__.LateMarkMailbox, {&1, "queued"}})
+    {ctx, w} = framework_turn(ctx, %{open: ["run-1"]}, late: late)
+    held(ctx, w, ["run run-1"])
+    m = told(ctx, w, "run:run-1:ended", "caf-run run-1: ended, exit 0")
+    work(w, %{open: []})
+    taken_in(ctx, w, m, :idle, [reply("m2", "Green: it landed."), turn_end()])
+    held(ctx, w, ["run run-1"])
+
+    cue = fn ->
+      Delegates.cue(ctx.delegates, %{topic: "mailbox", ids: []})
+      state_of(ctx.delegates)
+    end
+
+    cue.()
+    asks = __MODULE__.LateMarkMailbox.asks(w.late)
+    for _ <- 1..3, do: cue.()
+    assert __MODULE__.LateMarkMailbox.asks(w.late) == asks
   end
 
   # As in the headless test: the operator's forced stop takes no report, and the last reply that
