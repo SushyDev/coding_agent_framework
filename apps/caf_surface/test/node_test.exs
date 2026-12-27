@@ -1323,23 +1323,34 @@ defmodule CodingAgentFramework.NodeTest do
     uuid = order.body["first"]["uuid"]
     assert {:ok, [1]} = Link.write(link, &Sessions.Hosts.orders(&1, "mac", [order]))
 
+    # A read may be `unknown` on a loaded host, so it is asked again.
     asked = fn wanted ->
       await(
         fn ->
-          {:ok, prompts} = CodingAgentFramework.prompts(c.instance, kind: "permission")
-          if match = wanted.(prompts), do: {:ok, match}, else: {:not_yet, prompts}
+          case CodingAgentFramework.prompts(c.instance, kind: "permission") do
+            {:ok, ^wanted} -> {:ok, wanted}
+            {:ok, [prompt]} when wanted == :one -> {:ok, prompt}
+            other -> {:not_yet, other}
+          end
         end,
         scaled(20_000)
       )
     end
 
-    {:ok, prompt} = asked.(&List.first/1)
+    {:ok, prompt} = asked.(:one)
     assert %{status: "open", agent: "d1", text: "on host mac: Bash true"} = prompt
     assert {:ok, :stored} = CodingAgentFramework.answer(c.instance, prompt.id, "allow", "sam")
-    {:ok, true} = asked.(&(&1 == []))
+    {:ok, []} = asked.([])
 
     # The process there read it, and its turn ended.
-    assert {:ok, %{prompts: [closed]}} = CodingAgentFramework.answered(c.instance, [])
+    {:ok, closed} =
+      await(fn ->
+        case CodingAgentFramework.answered(c.instance, []) do
+          {:ok, %{prompts: [closed]}} -> {:ok, closed}
+          other -> {:not_yet, other}
+        end
+      end)
+
     assert %{status: "answered", choice: "allow", by: "sam", host: "mac"} = closed
     assert "answer req-#{uuid}" in HeadlessStandIn.taken(own)
   end
