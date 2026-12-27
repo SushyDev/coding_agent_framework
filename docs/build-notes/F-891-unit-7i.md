@@ -44,7 +44,10 @@ number than a turn that ended after it. A reader goes by the messages that a tur
 | `RemovalOwes` | `RemovedOwesNothing` |
 | `GoneWaits`, `PassedWaits`, `BoundNeedsLink` | a temporal property: the report never arrives |
 
-- TESTS_LINE
+- All tests of `caf_sessions`: 525 of 526 passed. The other was a fault in a new test, whose clock began at 0. With that
+  fixed, all of `node_test.exs` passed. Nothing but that test and the docs changed in between.
+- `mix format`, the forced compiles in both environments and `mix caf.deps` passed. The new tests were not run against
+  the old code.
 
 Two remarks on unit 8h. Its three new tests were not run against the old code. That the mailbox ends an early tool's late
 outcome was read, not tested.
