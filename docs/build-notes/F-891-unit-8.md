@@ -215,8 +215,9 @@ With the link up, the read-only tools of the table above go as stored calls. The
 | 8a | `place:` and `moment:` taken and checked. Built | 120 | Nothing |
 | 8b | Built. The instance: `host_calls`, the fact, the call under an id, the order `answer`, the message, the refusal of a tool with no place. The node's side is played by the test | 450 | 8a |
 | 8b2 | The age on the link's rows, `moment`, `after`, and `commit: true` with its fetch. Built | 300 | 8b |
-| 8c | The node: its calls, the listener, a token at each start, tools with `place: :node`, `later`, the refusals | 480 | 8b, 8b2 |
-| 8d | `caf-call` | 250 | 8c |
+| 8c | The node's calls: their rows, `later`, the answer to the connection, a restart. Built | 730 | 8b, 8b2 |
+| 8c2 | The node's listener, a token at each start, tools with `place: :node`, the refusals and their texts | 450 | 8c |
+| 8d | `caf-call` | 250 | 8c2 |
 | 8e | `place:` is required | 60 | 8a in use at the app |
 | 8g | Git for an agent on a host: `sync` (new-1), the push of fetched commits from here, and `merge`'s refusal `{:not_pushed, commit}` | – | 8d |
 | 8f | A read over the link, and `reads_instance/2` asks with it. Its model first | 350 | Nothing of 8a to 8e |
@@ -227,12 +228,12 @@ In 8b, `Sessions.Node` leaves an order `answer` to its owner, so it never waits 
 
 **What the others need from it:**
 
-- *7f*, a start with a host: 8c, for the token and the MCP file at the launch. 8b needs from 7f the row that
+- *7f*, a start with a host: 8c2, for the token and the MCP file at the launch. 8b needs from 7f the row that
   says whose child the agent is and of which project, since `Grants` decides by it. 8b takes it as a function.
 - *Unit 9*, permission requests: from 8b, the order beside the agent's line. Its own rules are
   `HostPrompt.tla`'s. It can start once 8b stands.
 - *Unit 10*, heavy runs: from 8d, a call that a command makes under its own id and joins again. The wrapper
-  asks for its lease so. It can start once 8c stands, with 8d beside it.
+  asks for its lease so. It can start once 8c2 stands, with 8d beside it.
 
 ## The model
 

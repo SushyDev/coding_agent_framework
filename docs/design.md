@@ -6195,8 +6195,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   under an older fence is refused by name, as it comes and once more as it begins. The outcome and the
   order `answer` are one commit. An answer that was refused, or may not have been read, comes to the
   agent as a message under the key `mcp-call:<id>`. So an outcome may be heard twice, and never not at
-  all. An outcome too long for the link keeps its `ok`, `refused` or `unknown` and says its size. No node
-  sends a call yet.
+  all. An outcome too long for the link keeps its `ok`, `refused` or `unknown` and says its size.
+- **The node's half of such a call** (F-891, `HostCall.tla`, `MCP.NodeCalls`, `MCP.NodeCaller`). The call's
+  row and its fact are one commit, and a client that is gone before it gets nothing made. The row is
+  `later` before the agent hears that the outcome comes as a message: at the client's bound, or once the
+  link is down for 15 s. An answer is marked `writing` before it is written. So a node that restarts in
+  between says `unknown`, and an answer that finds nobody is `refused`. Nothing calls it yet: the node's
+  listener comes next. **`run_delegate` holds up no later call**: the node leaves it out of `after`,
+  since its answer waits for another agent's work. The cost: a later call may begin before that delegate
+  has started. One that names it can then be refused as an unknown agent, and the agent sends it again.
 - **How old such a call is, and what it waits for.** A node says each fact's age as it sends it, by its own
   clock, and this host adds the time that the call is here. A call of the moment (`interrupt`, `merge`, an
   app's tool with `moment: true`) that is older than 60 s is refused `{:too_old, ms}` just before the act. A
