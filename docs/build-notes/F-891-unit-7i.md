@@ -11,7 +11,8 @@ have read "the tests run" as the report.
   closed, with the chain's last reply. `outside` is the reply of another message's turn that closed the chain.
 - **`open`** names the commands when the process is gone, or when the bound is over: `open_bound:`, 4 hours by default,
   as in `Delegates`. A node that starts again counts it anew.
-- **`stopped`** is `limit` or `logged_out` for a turn that ended so. It is told at once, and it is no report.
+- **`stopped`** is `limit` or `logged_out` for a turn that ended so. It is told at once, and it is no report. A held
+  turn is told with it once a later turn ends so.
 - **`chain: true`** in the body of a `message` order makes the node hold that message's turn too. An order that carries
   an end will say so. Without it, the turn is told as it ends.
 - **`host_turns`** has the columns `outside`, `open` and `stopped`.
@@ -29,7 +30,7 @@ number than a turn that ended after it. A reader goes by the messages that a tur
 ## What is not there yet
 
 - The function that makes, of the rows of `host_turns`, what `Delegates.Turn.ends/4` reads. It needs F-975.
-- The instance's half of the model, rules 3 to 8, which is for `HostSeats.Reports`. It counts an `owed` or `mail` row of
+- The instance's half of the model, rules 3 to 8 and what it does with `stopped`, which is for `HostSeats.Reports`. It counts an `owed` or `mail` row of
   `host_calls` as open work, and the message `mcp-call:<id>` as an end.
 
 ## Checked
@@ -42,7 +43,7 @@ number than a turn that ended after it. A reader goes by the messages that a tur
 | `ToldAtResult`, `EndToldAtResult`, `OwedUncounted`, `EndsFirst` | `ReplyIsLast` |
 | `GoneFirst` | `SilentIsTrue` |
 | `RemovalOwes` | `RemovedOwesNothing` |
-| `GoneWaits`, `PassedWaits`, `BoundNeedsLink` | a temporal property: the report never arrives |
+| `GoneWaits`, `PassedWaits`, `BoundNeedsLink`, `LimitWaits` | a temporal property: the report never arrives |
 
 - All tests of `caf_sessions`: 525 of 526 passed. The other was a fault in a new test, whose clock began at 0. With that
   fixed, all of `node_test.exs` passed. Nothing but that test and the docs changed in between.
@@ -54,13 +55,14 @@ outcome was read, not tested.
 
 ## Findings
 
-### new-1. A later turn that ends at a limit leaves the first one held
+### new-1. A later turn that ended at a limit left the first one held
 
 The chain's last command ends and begins a turn of the agent's own. That turn ends at a usage limit or with the login
-lost. `Stream.Fold` moves no chain for such a turn, so the chain stays open with no command in it. The node then holds
-the first turn until another turn closes the chain, the process is gone, or the 4 hours are over. The parent hears
-nothing of it from this turn meanwhile. The agent's own turn is told at once, but without `stopped`. This was read in the
-code, not tested on a node.
+lost. `Stream.Fold` moves no chain for such a turn, so the chain stayed open. The node held the first turn until
+another turn closed the chain, the process was gone, or the 4 hours were over.
 
-I built nothing for it. The design could let the node tell the held turn with `stopped` when the latest turn of its chain
-ended so: the reason is in that turn's result already.
+It was decided to end this in the same unit. The node now tells the held turn with `stopped` and the chain's last reply.
+It looks at the latest turn alone, so a turn of another message that ends so counts too: the account is the same.
+
+This holds while nothing on a node goes on by itself after a limit. Once a node heals limits, as the healer does on the
+workstation, the chain goes on after one, and the turn must wait for that.

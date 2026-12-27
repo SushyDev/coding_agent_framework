@@ -210,6 +210,47 @@ defmodule CodingAgentFramework.Sessions.FactsTest do
       end
     end
 
+    # HostChain.tla, rule 9.
+    test "that waits is told as stopped once a later turn ends at a limit or with no login" do
+      limit = &Fold.event(&1, Map.put(ended(&2), "api_error", "usage_limit_reached"))
+
+      lost = fn fold, uuids ->
+        line = %{"type" => "assistant", "error" => "authentication_failed"}
+
+        fold
+        |> Fold.event(Map.put(line, "message", %{"content" => []}))
+        |> Fold.event(ended(uuids))
+      end
+
+      one = task(runs(), "t1", "task_notification")
+      two = runs() |> task("t2", "task_started") |> task("t1", "task_notification")
+
+      # With a command left or none, in a turn of the agent's own or of another message.
+      for {stop, why} <- [{limit, "limit"}, {lost, "logged_out"}],
+          fold <- [one, two],
+          uuids <- [[], ["p"]] do
+        fold = if uuids == [], do: fold, else: message(fold, "p")
+        fold = stop.(fold, uuids)
+        chained = %{"chains" => ["b"]}
+        assert Facts.held(chained, now(%{}, fold)) == []
+        {facts, told} = due(chained, now(%{}, fold))
+        brief = Enum.find(turns(facts), &(&1["id"] == "b"))
+        assert %{"stopped" => ^why, "report" => "It runs."} = brief
+        refute is_map_key(brief, "open")
+        assert told["chains"] == []
+      end
+
+      # A limit that is past stops nothing.
+      past = Fold.new() |> message("a") |> limit.(["a"]) |> message("b")
+      past = past |> task("t1", "task_started") |> result("It runs.", ["b"])
+      assert Facts.held(%{"chains" => ["b"]}, now(%{}, past)) == ["b"]
+    end
+
+    defp ended(uuids) do
+      event = %{"type" => "result", "subtype" => "success", "uuid" => "r9", "result" => "Stop."}
+      Map.put(event, "user_message_uuids", uuids)
+    end
+
     # The login's error is read from the turn's last assistant line, which this log does not have.
     defp raw(%{"error" => error}), do: %{error: error}
     defp raw(_more), do: %{}

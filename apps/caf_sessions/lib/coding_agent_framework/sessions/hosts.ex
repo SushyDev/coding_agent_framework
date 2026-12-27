@@ -40,6 +40,8 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   once its commands are over. `outside` is then the reply of another message's turn that closed it. `open` names
   the commands that were still open when the process was gone or the node's bound over. `stopped` is `limit` or
   `logged_out` for a turn that ended so: it is no report (`CodingAgentFramework.Sessions.Facts`).
+  A turn's number, `turn`, says in which order the node told its turns, not in which they ended: a turn that
+  waited comes after later ones. So read a turn by the `messages` it names.
 
   **`host_messages`**, one row for each message and host it was ordered to, with the link's last
   `word` on it: `done`, `refused`, `unknown`, `late` (it went in after all), or nil while an order for

@@ -22,13 +22,17 @@
 (*    no turn comes any more.                                              *)
 (* 7. A turn that a person passed over took its end. Its reply is lost.    *)
 (* 8. The instance has a bound too. It runs with the link down as well.    *)
+(* 9. A later turn of the chain that ends at a usage limit, or with the    *)
+(*    login lost, moves nothing on: the node tells the first turn then, as *)
+(*    stopped. The parent hears why, and it is no report.                  *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Sessions.Facts on the node, and what        *)
 (* CodingAgentFramework.HostSeats.Reports asks before it takes a report.   *)
 (*                                                                         *)
 (* What it abstracts. How the reply gets to the parent once, the notice of *)
-(* a start with no turn, a resume and a limit are HostReport.tla's: here   *)
-(* that notice is "silent". The mark that an end was delivered is          *)
+(* a start with no turn and a resume are HostReport.tla's: here that       *)
+(* notice is "silent". Nothing goes on by itself after a limit, as on a    *)
+(* node today. The mark that an end was delivered is                       *)
 (* Delegate.tla's (RowMarked). That facts cross once and in turn is        *)
 (* Link.tla's. A fact and the node's note of it are one commit, and the    *)
 (* log is read again after a restart, so a restart of the node changes one *)
@@ -65,7 +69,8 @@ Breaks == {
     "GoneWaits",      \* the instance waits for a turn after `gone`
     "RemovalOwes",    \* a removal leaves the call owed
     "PassedWaits",    \* the end of a turn that was passed over is in no turn
-    "BoundNeedsLink"  \* the instance's bound rests while the link is down
+    "BoundNeedsLink", \* the instance's bound rests while the link is down
+    "LimitWaits"      \* the node holds a turn whose chain stopped at a limit
 }
 
 ASSUME /\ Break \in Breaks /\ {MaxDowns, MaxCrashes, MaxPasses} \subseteq Nat
@@ -74,21 +79,22 @@ ASSUME /\ Break \in Breaks /\ {MaxDowns, MaxCrashes, MaxPasses} \subseteq Nat
 VARIABLES
     \* the host
     live,
-    b,        \* the first message's turn: "runs", "open" (it left a command) or "closed"
+    b,        \* the first message's turn: "runs", "open" (it left a command), "closed" or "limited"
     e,        \* the turn that the end began: "none", or as `b`
     bt, et,   \* it told that turn
     gt,       \* it told `gone`
     \* the link
     up,
-    facts,    \* on their way, each a <<kind, open>>
+    facts,    \* on their way, each a <<kind, how>>, `how` as in `tb`
     \* the instance's rows
     call,     \* "none", "sent" (its fact), "owed" or "done"
     work,     \* "none", "open" or "over"
     note,     \* the end's message is stored
     in,       \* the turn it went into: "none", "b" or "e"
-    tb, te,   \* the stored turns: "none", "done", "open" or "passed"
+    tb, te,   \* the stored turns: "none", "done", "open", "stopped" or "passed"
     gone, out,
-    report,   \* what the parent has: "none", "reply", "named" (what is open) or "silent"
+    report,   \* what the parent has: "none", "reply", "named" (what is open),
+              \* "stopped" (why) or "silent"
     \* the instance's memory: one look
     at, saw,
     \* ghosts and bounds
@@ -113,51 +119,56 @@ Init ==
 -----------------------------------------------------------------------------
 (* The host *)
 
-Tells(kind, open) == facts' = Append(facts, <<kind, open>>)
+Tells(kind, how) == facts' = Append(facts, <<kind, how>>)
 
 Calls ==
-    /\ live /\ b = "runs" /\ call = "none" /\ call' = "sent" /\ Tells("call", FALSE)
+    /\ live /\ b = "runs" /\ call = "none" /\ call' = "sent" /\ Tells("call", "done")
     /\ UNCHANGED <<host, up, work, note, in, tb, te, gone, out, report, look, early, counts>>
 
 Ends(t) == t = "runs" /\ live
 
 TurnEnds ==
-    /\ \/ Ends(b) /\ b' \in {"open", "closed"} /\ UNCHANGED e
-       \/ Ends(e) /\ e' \in {"open", "closed"} /\ UNCHANGED b
+    /\ \/ Ends(b) /\ b' \in {"open", "closed", "limited"} /\ UNCHANGED e
+       \/ Ends(e) /\ e' \in {"open", "closed", "limited"} /\ UNCHANGED b
     /\ UNCHANGED <<live, bt, et, gt, link, rows, report, look, early, counts>>
 
-\* The command ends, and a turn takes that in.
+\* The command ends, and a turn takes that in, or ends at a limit.
 Closes ==
     /\ live
-    /\ \/ b = "open" /\ b' = "closed" /\ UNCHANGED e
-       \/ e = "open" /\ e' = "closed" /\ UNCHANGED b
+    /\ \/ b = "open" /\ b' \in {"closed", "limited"} /\ UNCHANGED e
+       \/ e = "open" /\ e' \in {"closed", "limited"} /\ UNCHANGED b
     /\ UNCHANGED <<live, bt, et, gt, link, rows, report, look, early, counts>>
 
 Exits ==
     /\ MayExit /\ live /\ live' = FALSE
     /\ UNCHANGED <<b, e, bt, et, gt, link, rows, report, look, early, counts>>
 
-\* Rules 1 and 2. With `Break` the turn is told as if nothing were open.
+Over(t) == t = "closed" \/ (t = "limited" /\ Break # "LimitWaits")
+
+How(t, early_told) ==
+    IF t = "limited" THEN "stopped" ELSE IF t = "open" /\ ~early_told THEN "open" ELSE "done"
+
+\* Rules 1, 2 and 9. With `Break` the turn is told as if nothing were open.
 TellsB ==
     /\ ~bt /\ b # "runs" /\ bt' = TRUE
-    /\ b = "closed" \/ ~live \/ Break = "ToldAtResult"
-    /\ Tells("b", b = "open" /\ Break # "ToldAtResult")
+    /\ Over(b) \/ ~live \/ Break = "ToldAtResult"
+    /\ Tells("b", How(b, Break = "ToldAtResult"))
     /\ UNCHANGED <<live, b, e, et, gt, up, rows, report, look, early, counts>>
 
 TellsE ==
-    /\ ~et /\ e \in {"open", "closed"} /\ et' = TRUE
-    /\ e = "closed" \/ ~live \/ Break = "EndToldAtResult"
-    /\ Tells("e", e = "open" /\ Break # "EndToldAtResult")
+    /\ ~et /\ e \notin {"none", "runs"} /\ et' = TRUE
+    /\ Over(e) \/ ~live \/ Break = "EndToldAtResult"
+    /\ Tells("e", How(e, Break = "EndToldAtResult"))
     /\ UNCHANGED <<live, b, e, bt, gt, up, rows, report, look, early, counts>>
 
 NodeBound ==
     /\ MayBound
-    /\ \/ ~bt /\ b = "open" /\ bt' = TRUE /\ Tells("b", TRUE) /\ UNCHANGED et
-       \/ ~et /\ e = "open" /\ et' = TRUE /\ Tells("e", TRUE) /\ UNCHANGED bt
+    /\ \/ ~bt /\ b = "open" /\ bt' = TRUE /\ Tells("b", "open") /\ UNCHANGED et
+       \/ ~et /\ e = "open" /\ et' = TRUE /\ Tells("e", "open") /\ UNCHANGED bt
     /\ UNCHANGED <<live, b, e, gt, up, rows, report, look, early, counts>>
 
 TellsGone ==
-    /\ ~live /\ ~gt /\ gt' = TRUE /\ Tells("gone", FALSE)
+    /\ ~live /\ ~gt /\ gt' = TRUE /\ Tells("gone", "done")
     /\ \/ (b = "runs" \/ bt) /\ (e \in {"none", "runs"} \/ et)
        \/ Break = "GoneFirst"
     /\ UNCHANGED <<live, b, e, bt, et, up, rows, report, look, early, counts>>
@@ -173,12 +184,10 @@ Comes ==
     /\ ~up /\ up' = TRUE
     /\ UNCHANGED <<host, facts, rows, report, look, early, counts>>
 
-Turn(open, passed) == IF passed THEN "passed" ELSE IF open THEN "open" ELSE "done"
-
 Takes(passed) ==
     /\ up /\ ~out /\ facts # <<>> /\ facts' = Tail(facts)
     /\ LET kind == Head(facts)[1]
-           t == Turn(Head(facts)[2], passed)
+           t == IF passed THEN "passed" ELSE Head(facts)[2]
        IN /\ call' = IF kind = "call" THEN (IF passed THEN "done" ELSE "owed") ELSE call
           /\ tb' = IF kind = "b" THEN t ELSE tb
           /\ te' = IF kind = "e" THEN t ELSE te
@@ -239,7 +248,7 @@ Due ==
 
 \* A look is two reads, and anything may fall between them.
 Asks ==
-    /\ at = "idle" /\ report = "none" /\ tb \in {"done", "open"}
+    /\ at = "idle" /\ report = "none" /\ tb \in {"done", "open", "stopped"}
     /\ at' = "asked" /\ saw' = IF Break = "EndsFirst" THEN Untaken ELSE OpenWork
     /\ UNCHANGED <<host, link, rows, report, early, counts>>
 
@@ -247,10 +256,11 @@ Reads ==
     /\ at = "asked" /\ at' = "idle" /\ saw' = FALSE
     /\ LET due == saw \/ (IF Break = "EndsFirst" THEN OpenWork ELSE Untaken)
            last == (gone \/ out) /\ Break # "GoneWaits"
-       IN report' = CASE report # "none" -> report
-                      [] tb = "open" \/ te = "open" -> "named"
-                      [] due -> IF last THEN "named" ELSE "none"
-                      [] OTHER -> "reply"
+       IN report' = IF report # "none" THEN report
+                    ELSE IF "stopped" \in {tb, te} THEN "stopped"
+                    ELSE IF "open" \in {tb, te} THEN "named"
+                    ELSE IF ~due THEN "reply"
+                    ELSE IF last THEN "named" ELSE "none"
     /\ early' = (early \/ (report = "none" /\ report' = "reply" /\ Due))
     /\ UNCHANGED <<host, link, rows, counts>>
 
@@ -287,14 +297,15 @@ Spec ==
     /\ WF_vars(Look) /\ WF_vars(Bound) /\ WF_vars(Silent)
     /\ Away \/ (WF_vars(Closes) /\ WF_vars(Forgets) /\ WF_vars(Comes))
 
-Turns == {"none", "done", "open", "passed"}
+Turns == {"none", "done", "open", "stopped", "passed"}
 
 TypeOK ==
     /\ {live, bt, et, gt, up, note, gone, out, saw, early} \subseteq BOOLEAN
-    /\ b \in {"runs", "open", "closed"} /\ e \in {"none", "runs", "open", "closed"}
+    /\ b \in {"runs", "open", "closed", "limited"}
+    /\ e \in {"none", "runs", "open", "closed", "limited"}
     /\ call \in {"none", "sent", "owed", "done"} /\ work \in {"none", "open", "over"}
     /\ in \in {"none", "b", "e"} /\ {tb, te} \subseteq Turns
-    /\ report \in {"none", "reply", "named", "silent"} /\ at \in {"idle", "asked"}
+    /\ report \in {"none", "reply", "named", "stopped", "silent"} /\ at \in {"idle", "asked"}
     /\ Len(facts) <= 4
 
 \* A reply is the report only when nothing is due any more.

@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
     (`CodingAgentFramework.Stream.Fold.chain/2`), with the chain's last reply, and as `outside` that of the
     turn of another message that closed it. When the process is gone or the node's bound is over first,
     `open` names the commands. A turn that ended at a usage limit or with the login lost is told at once,
-    with `stopped`, `limit` or `logged_out`. The agent's own turns are told as they end;
+    with `stopped`, `limit` or `logged_out`. So is one that waits, once a later turn ends so: nothing on a
+    node goes on by itself after that. The agent's own turns are told as they end;
   - `gone`: once for each run, after the report of its last turn. It is due when the process is over
     and its log is read to the end, and each order that was begun has its outcome. A run whose start
     was `refused` has none: that outcome said all, and the instance resumes nothing for it.
@@ -195,11 +196,8 @@ defmodule CodingAgentFramework.Sessions.Facts do
       mine == [] ->
         %{}
 
-      Fold.limited?(result) ->
-        %{stopped: "limit"}
-
-      Fold.logged_out(result) != nil ->
-        %{stopped: "logged_out"}
+      why = stopped(result) ->
+        %{stopped: why}
 
       chains == [] ->
         %{}
@@ -207,11 +205,23 @@ defmodule CodingAgentFramework.Sessions.Facts do
       open == nil ->
         Map.take(hd(chains), [:reply, :outside])
 
+      why = stopped(now.fold.last_result) ->
+        %{reply: open.reply, stopped: why}
+
       over?(now) or Enum.any?(mine, &(&1 in (now[:late] || []))) ->
         Map.take(open, [:reply, :work])
 
       true ->
         :held
+    end
+  end
+
+  # Rule 9: when the latest turn ended so, nothing on a node goes on by itself.
+  defp stopped(result) do
+    cond do
+      Fold.limited?(result) -> "limit"
+      Fold.logged_out(result) != nil -> "logged_out"
+      true -> nil
     end
   end
 
