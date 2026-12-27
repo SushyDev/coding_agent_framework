@@ -428,6 +428,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
     init = JSON.encode!(%{type: "system", subtype: "init", session_id: "hs"}) <> "\n"
     # The second init begins a turn: before its first message a session reads idle.
     File.write!(Stream.log(ctx.dir, "hs"), init <> init, [:append])
+    # `Mailbox` writes a message to an idle session as a line at once, so the turn is read first.
+    SessionsSetup.stream_until(ctx, "hs", &(not &1.idle))
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "h1", "Turn.", mode: :now)
     %{uuid: uuid} = Table.get(ctx.mtable, one)
 
