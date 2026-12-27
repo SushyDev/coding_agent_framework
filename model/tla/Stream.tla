@@ -617,9 +617,10 @@ EndClaimed ==
 
 \* The delegate's pid is gone, after this run's claims have ended. Once
 \* the log is read to its end, a message still writing is settled by the
-\* transcript, and the holds are lost.
-ExitSeen ==
-    /\ up /\ ~alive /\ seen /\ ~gone /\ offset = Len(log) /\ reading = 0
+\* transcript, and the holds are lost. StreamCut.tla says when else its
+\* log counts as read.
+ExitSeenOnce(read) ==
+    /\ up /\ ~alive /\ seen /\ ~gone /\ read /\ reading = 0
     /\ \A l \in mine : cat[l] \notin {"running", "writing"}
     /\ gone' = TRUE
     /\ row' = [m \in Msgs |->
@@ -629,6 +630,8 @@ ExitSeen ==
     /\ hold' = [r \in Reqs |-> IF hold[r] \in {"held", "answering"} THEN "lost" ELSE hold[r]]
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gen, report, ending, hand,
                    reading, mine, wmem, begun, telling, ghosts>>
+
+ExitSeen == ExitSeenOnce(offset = Len(log))
 
 \* The parent sends the next message: its row is stored, due to the
 \* delegate. One stored while another is in flight goes in a line of its
@@ -648,19 +651,24 @@ RideSettled(q) ==
 \* A resume follows the row again: its offset, messages and requests stay;
 \* the next FIFO is made, a cut last line of the log is ended with a
 \* newline, the new process is not yet seen, and its turn has not begun.
-FollowAgain ==
+\* StreamCut.tla follows a log from another offset (`at`), with the events
+\* so far as `had` and that last line as `last`.
+FollowFrom(at, had, last) ==
     /\ up /\ gone /\ ~alive /\ resumes < MaxResumes
     /\ gone' = FALSE /\ seen' = FALSE /\ resumes' = resumes + 1 /\ ending' = "none"
     /\ telling' = FALSE
     /\ idle' = IF Break = "KeepIdle" THEN idle ELSE TRUE
     /\ IF cutEnd /\ Break # "NoCutEnd"
-         THEN /\ log' = Append(log, Ev("cut", 0)) /\ handled' = Append(handled, 0)
+         THEN /\ log' = Append(log, Ev("cut", 0)) /\ handled' = Append(had, last)
               /\ cutEnd' = FALSE
-         ELSE UNCHANGED <<log, handled, cutEnd>>
+         ELSE handled' = had /\ UNCHANGED <<log, cutEnd>>
+    /\ offset' = at
     /\ UNCHANGED <<alive, lives, turn, pipe, tail, heard, turns, req, ansTaken, disk, up,
-                   restarts, offset, row, hand, gen, hold, report, reading, mine, wmem, begun,
+                   restarts, row, hand, gen, hold, report, reading, mine, wmem, begun,
                    written, awritten, partialRead, malformed, dwrong, wrong, endCut,
                    endEarly, endLost, joined>>
+
+FollowAgain == FollowFrom(offset, handled, 0)
 
 -----------------------------------------------------------------------------
 Next ==
@@ -674,17 +682,20 @@ Next ==
     \/ WriteEnds \/ LiveSeen \/ HeldTold \/ ReportDelivered \/ EndMarked \/ EndClaimed
     \/ ExitSeen \/ FollowAgain \/ MsgStored
 
-Fairness ==
+\* All but Read's, for StreamCut.tla, whose reader stops at a log that was cut.
+OtherFairness ==
     /\ WF_vars(Malformed) /\ WF_vars(TakeMsg) /\ WF_vars(DropMsg) /\ WF_vars(TakeAnswer)
     /\ WF_vars(DropAnswer) /\ WF_vars(TakeEnd) /\ WF_vars(TurnEnds) /\ WF_vars(EventWritten)
     /\ WF_vars(ProcStarts)
-    /\ WF_vars(FrameworkStarts) /\ WF_vars(Read) /\ WF_vars(ReadFinished)
+    /\ WF_vars(FrameworkStarts) /\ WF_vars(ReadFinished)
     /\ WF_vars(WriteEnds) /\ WF_vars(LiveSeen) /\ WF_vars(HeldTold) /\ WF_vars(EndClaimed)
     /\ WF_vars(ExitSeen)
     /\ \A r \in Reqs : WF_vars(AnswerClaimed(r))
     /\ \A l \in Lines : WF_vars(CatBegins(l)) /\ WF_vars(CatEnds(l)) /\ WF_vars(ClaimTimesOut(l))
     /\ \A m \in Msgs : WF_vars(Mark(m)) /\ WF_vars(Claim(m)) /\ WF_vars(WriteBegins(m))
                        /\ WF_vars(RideSettled(m))
+
+Fairness == OtherFairness /\ WF_vars(Read)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
