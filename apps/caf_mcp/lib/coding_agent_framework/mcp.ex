@@ -319,6 +319,7 @@ defmodule CodingAgentFramework.MCP do
         mailbox: {Mailbox, mailbox}, delegates: {Delegates, delegates},
         services: {Services, services}, workstation: "ws", tracker: {Tracker, tracker},
         stream: {Stream, stream}, transcripts: {Transcripts, t}, place: &place/1,
+        live: &Sessions.Agents.live(agents, &1),
         tool_timeout: 3_600_000, margin: 60_000, efforts: ClaudeCLI.efforts())
       {:ok, config} = MCP.issue(mcp, "app-fix")
       MCP.call(mcp, "app-fix", "message", %{"to" => "app-main", "text" => "Done."})
@@ -1465,7 +1466,11 @@ defmodule CodingAgentFramework.MCP do
       else: {:refused, {:bad, :agent}}
   end
 
-  @doc "The agent `token` was made for: `{:ok, agent}` or `{:refused, :unknown_token}`."
+  @doc """
+  The agent `token` was made for, `{:ok, agent}`, while the app's `live:` says `:ok` of it (F-988). Else
+  `{:refused, {why, agent}}` with the reason that `live:` gave, `:agent_ended` or `:agent_stopped`. A token that
+  is not kept is `{:refused, :unknown_token}`, and a store too busy to say is `{:unknown, :store_busy}`.
+  """
   @spec who(GenServer.server(), String.t()) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def who(mcp, token), do: ask(mcp, {:who, token})
@@ -3892,7 +3897,7 @@ defmodule CodingAgentFramework.MCP do
       ctx =
         Map.new(
           ~w(grants acts mailbox delegates services workstation tracker stream)a ++
-            ~w(transcripts place)a,
+            ~w(transcripts place live)a,
           &{&1, Keyword.fetch!(opts, &1)}
         )
 
@@ -4031,8 +4036,14 @@ defmodule CodingAgentFramework.MCP do
 
   defp handle_request({:who, token}, _from, s) when is_binary(token) do
     case Table.agent(s.db, token) do
-      nil -> {:reply, {:refused, :unknown_token}, s}
-      agent -> {:reply, {:ok, agent}, s}
+      nil ->
+        {:reply, {:refused, :unknown_token}, s}
+
+      agent ->
+        case s.ctx.live.(agent) do
+          :ok -> {:reply, {:ok, agent}, s}
+          {:refused, why} -> {:reply, {:refused, {why, agent}}, s}
+        end
     end
   end
 

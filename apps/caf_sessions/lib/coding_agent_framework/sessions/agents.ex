@@ -88,6 +88,23 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def read_only_not_free(path, host),
     do: read_only_with_status(path, host, Table.statuses() -- Table.free())
 
+  @doc """
+  Whether agent `name` may call tools (F-988, `ToolToken.tla`): `:ok` while a process of its row may
+  live, so while the row is not `free?/1`. Else refused, `:agent_ended` for one that ended or whose
+  start was refused, and `:agent_stopped` for any other, one with no row too. `MCP` asks this at each
+  call, so it reads the status alone.
+  """
+  @spec live(t, String.t()) :: :ok | {:refused, :agent_ended | :agent_stopped}
+  def live(%__MODULE__{db: db, host: host}, name) do
+    status = Table.status(db, host, name)
+
+    cond do
+      status in Table.done() -> {:refused, :agent_ended}
+      status == nil or status in Table.free() -> {:refused, :agent_stopped}
+      true -> :ok
+    end
+  end
+
   @doc "The host's rows, oldest first."
   @spec rows(t) :: [row]
   def rows(%__MODULE__{db: db, host: host}), do: Table.rows(db, host)

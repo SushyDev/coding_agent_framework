@@ -355,6 +355,7 @@ defmodule CodingAgentFramework.MCPTest do
          stream: {StandIn, self()},
          transcripts: nil,
          place: place,
+         live: fn _ -> :ok end,
          tool_timeout: 600_000,
          margin: 60_000,
          efforts: @efforts}
@@ -654,6 +655,7 @@ defmodule CodingAgentFramework.MCPTest do
       stream: {StandIn, self()},
       transcripts: nil,
       place: place,
+      live: fn _ -> :ok end,
       tool_timeout: 600_000,
       margin: 60_000,
       efforts: @efforts
@@ -1296,7 +1298,12 @@ defmodule CodingAgentFramework.MCPTest do
     opts =
       [dir: dir, port: 4794, grants: Grants.new(tree, operator: "op"), acts: :unused] ++
         Enum.map(~w(mailbox delegates services tracker stream)a, &{&1, {StandIn, self()}}) ++
-        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [
+          workstation: "ws",
+          transcripts: nil,
+          live: fn _ -> :ok end,
+          place: fn _ -> {:refused, :no_worktree} end
+        ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
 
     start_supervised!(Supervisor.child_spec({MCP, opts}, id: :no_refusals))
@@ -1484,7 +1491,12 @@ defmodule CodingAgentFramework.MCPTest do
              unit_git)a,
           &{&1, stand_in}
         ) ++
-        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [
+          workstation: "ws",
+          transcripts: nil,
+          live: fn _ -> :ok end,
+          place: fn _ -> {:refused, :no_worktree} end
+        ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
 
     start_supervised!(Supervisor.child_spec({MCP, opts}, id: :operating))
@@ -1531,7 +1543,12 @@ defmodule CodingAgentFramework.MCPTest do
     opts =
       [dir: test_dir(), port: 4792, grants: Grants.new(fn -> tree end), acts: :unused] ++
         Enum.map(~w(mailbox delegates services tracker stream mover)a, &{&1, stand_in}) ++
-        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [
+          workstation: "ws",
+          transcripts: nil,
+          live: fn _ -> :ok end,
+          place: fn _ -> {:refused, :no_worktree} end
+        ] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
 
     moving = start_supervised!(Supervisor.child_spec({MCP, opts}, id: :moving))

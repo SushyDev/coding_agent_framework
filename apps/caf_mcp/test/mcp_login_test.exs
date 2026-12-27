@@ -59,6 +59,7 @@ defmodule CodingAgentFramework.MCPLoginTest do
        stream: {__MODULE__, :unused},
        transcripts: nil,
        place: fn _ -> {:refused, :none} end,
+       live: fn _ -> :ok end,
        tool_timeout: 600_000,
        margin: 60_000,
        efforts: ~w(low high),

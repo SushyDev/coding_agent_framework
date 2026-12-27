@@ -7162,7 +7162,13 @@ writes, before the agent's launch, a config of the framework's own (`<home>/mcp/
 with one `http` server entry that carries the token in a header; `ClaudeCLI` names that file by
 `--mcp-config` next to the account's own, under `--strict-mcp-config`. The endpoint maps the
 header's token to the agent, and no argument of a call names the caller, so nothing the agent
-sends changes who it is. A missing or unknown token is refused before any row is written. The
+sends changes who it is. A missing or unknown token is refused before any row is written.
+**A token works only while its agent's row says that a process may live** (F-988, `ToolToken.tla`). So the
+write of an end, or of a stop, is the refusal, with no second step that a cut could lose. `MCP` asks the row
+at each request, on the workstation and on a node, through the app's `live:` (`Sessions.Agents.live/2`). The
+call is refused `agent_ended` or `agent_stopped`, with a text. A row that a busy store does not give makes the
+call `unknown`, never refused. Every start makes its token before `Sessions` writes the row, and `Sessions`
+writes the row before it runs the process, so a new process is never refused. The
 endpoint keeps no MCP session: each request stands alone, so a restart of the framework leaves
 an agent nothing to reconnect. This is simpler than a stdio bridge with the token in its
 arguments: there is no program to start per agent, nor one whose stdin could break on a byte,

@@ -576,6 +576,13 @@ defmodule CodingAgentFramework.Sessions.Table do
 
   defp end_time(_db, _id, _status, _now), do: [ended_at: nil]
 
+  @doc "The status of `{host, name}`'s row, or nil: `get/3` for a reader of each tool call (F-988)."
+  @spec status(db, String.t(), String.t()) :: String.t() | nil
+  def status(db, host, name) do
+    sql = "SELECT status FROM agents WHERE host = ?1 AND name = ?2"
+    with [[status]] <- Store.query(db, sql, [host, name]), do: status, else: ([] -> nil)
+  end
+
   @doc "The row of `{host, name}`, or nil."
   @spec get(db, String.t(), String.t()) :: row | nil
   def get(db, host, name) do

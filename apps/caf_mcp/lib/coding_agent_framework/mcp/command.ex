@@ -89,6 +89,7 @@ defmodule CodingAgentFramework.MCP.Command do
     ask /call 5
     case $code in
       200) id=$text ;;
+      409) printf '%s\n' "$text"; exit 1 ;;
       403) say 'the token is not known here'; exit 64 ;;
       *) unmade ;;
     esac
