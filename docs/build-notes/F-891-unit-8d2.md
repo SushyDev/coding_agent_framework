@@ -12,7 +12,7 @@ unit gives it a command, over the kept calls of unit 8d1.
 - **`MCP.OnNode.take/6`** says where such a call is made, with the same refusals as an agent's own tool call. All of them
   come before anything is stored.
 - **The token's file.** `MCP.issue/3` writes `<agent>.header` (mode 0600) beside the agent's MCP config. `curl` reads it,
-  so no command line has the token.
+  so no command line has the token. It stays on disk after the agent's end, as `<agent>.json` does (new-1).
 - **The environment.** A start on a node has `CAF_CALL`, the script's path, and `CAF_CALL_HEADER`. An agent that is not on a
   node has neither.
 - **An agent's row on a node keeps its branch** (new-1 of 8c2), in a commit of its own. So the commit of a call is the
@@ -41,11 +41,16 @@ unit gives it a command, over the kept calls of unit 8d1.
 ## Checked
 
 - All of `caf_mcp` and the surface's `node_test.exs`: 275 tests passed. The script's tests run the real script against a real
-  listener.
+  listener. They passed on Linux, and on macOS in a run of their own.
 - All of `caf_sessions` passed one commit earlier. Nothing in that app changed after it.
 - `mix format`, the compile in both environments and `mix caf.deps` passed. No spec changed. The other apps' tests were
   not run.
 
 ## Findings
 
-None.
+### new-1. The token of an agent that ended still works, with the agent's rights
+
+What happened: only a new token of the same agent replaces its row in `mcp_tokens`, and nothing removes it or its files.
+`Sessions.Agents.holds?/1` keeps an ended agent in the tree of rights. So the listener takes that token, on the workstation
+as on a node. It was read in the code, not tested. It is older than this unit, which adds the second file. What I did:
+nothing. It is F-988.

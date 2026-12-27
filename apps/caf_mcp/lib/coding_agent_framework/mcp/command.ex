@@ -15,7 +15,8 @@ defmodule CodingAgentFramework.MCP.Command do
 
   The call has an id from its start. When its connection breaks, the script asks again under that id and joins
   the call, which is made once. With no outcome after 5 s, it says on the standard error how to take the call up
-  again, since a shell may kill it at any time. The second form does that.
+  again, since a shell may kill it at any time. The second form does that. **After status 69 with an id, ask again
+  with the id alone, never with a new call.**
 
   A tool that is made on the node itself is refused, `not_by_command`. That is about where the call is recorded,
   not about rights: it has no row to take up.
