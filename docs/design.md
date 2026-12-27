@@ -6343,6 +6343,22 @@ reading for delegates:
   is one line that does not parse and the next event is whole. The follow again also sets the
   turn ended: a process that exited during a turn ran no `result`, and the resumed one starts
   none of its own.
+- **The log can lose its end, and the offset does not** (F-974, `StreamCut.tla`). The offset is synced
+  with its row, the log is not. So a loss of power can take the log's end, and a person can cut it. An
+  offset always stands right behind a newline, so before each read `Stream` looks at the one byte before
+  it. Another byte, no byte or no file says that this place is gone. The look is made anew each time, so
+  a file that comes back is read on. While the place is gone:
+  - No read goes on from there. With the process alive the answer is `{:unknown, {:log_place_gone,
+    offset}}`. With the process gone the log counts as read, and the exit is settled as any other.
+  - A follow again starts at the log's end: what is before it was read, or can't be told from it.
+  - No end is written, and a move ends nothing. A row from before the cut can't say that a turn ended.
+  - The operator's forced stop ends the process by SIGTERM, whatever its turn does. Its answer is
+    `{:stopped, :log_lines_lost}`, and a row with no report gets the reason `log_lines_lost`. The stall
+    notice to the parent names this stop, since no other one ends the delegate.
+
+  The row counts the places lost (`cuts`); `agents` and `look` show them as `log_cuts`. The keys of the
+  idle and stall notices have this count when it is above 0, since an offset can come a second time.
+  Lines lost behind the offset can't be seen, and neither can another file with a newline at that byte.
 - **Writes are lines, claimed once.** A message, an answer, an interrupt or an end is one JSON
   line. Its row is marked first (a message's in `Mailbox`, an answer's, an interrupt's or an
   end's in `Stream`), then the line goes to a spool file `out/<uuid>.json`, and the
@@ -7511,7 +7527,8 @@ not be stopped by anyone, so the operator's forced stop ends it whatever its rep
 - It skips the check for rows open to the delegate, and an unsettled agent row (`not_settled`).
 - It keeps the rest: a move under way refuses it, an already stopped delegate answers
   `already_stopped`, a headless stop still compares the log's offset, and the session is ended
-  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`).
+  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`). One exception: a
+  live headless delegate whose event log was cut, whose turn nobody can read (F-974, `StreamCut.tla`).
 - A row with no report is written `finished` with report `unreported`, as a parent's stop of an
   unreported delegate writes it, so a cue after its end does not resume it.
 - A report taken from the delegate is not lost: a held one stays held and is delivered as

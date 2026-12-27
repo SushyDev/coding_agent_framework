@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.StreamTableTest do
   use ExUnit.Case, async: true
 
   alias CodingAgentFramework.Stream.{Fold, Table}
-  alias CodingAgentFramework.{Reader, TestHost}
+  alias CodingAgentFramework.{Reader, Store, TestHost}
   alias Exqlite.Sqlite3
 
   @host "laptop"
@@ -125,6 +125,23 @@ defmodule CodingAgentFramework.StreamTableTest do
     init = %{"type" => "system", "subtype" => "init", "session_id" => "s1"}
     later = Fold.event(writers_fold(db), Map.put(init, "mcp_servers", servers))
     assert later.start_errors == [%{kind: "mcp", name: "tools", reason: "failed"}]
+  end
+
+  # F-974: gone back to, a release from before the field must still know every name in the row.
+  test "a fold is stored with its cuts only once a place in the log was lost", ctx do
+    stored = fn ->
+      [%{fold: bytes}] = Store.select(ctx.db, "stream_delegates", [:fold], "id > ?1", [0])
+      :erlang.binary_to_term(bytes)
+    end
+
+    refute is_map_key(stored.(), :cuts)
+    assert row(ctx.db).cuts == %{count: 0, offset: nil, open: false}
+
+    lost = Fold.place_gone(ctx.fold)
+    delegate = %{socket: "/tmp/s", transcript: "/tmp/t.jsonl", fold: lost}
+    [_id] = Table.write(ctx.db, @host, [{"s1", delegate}], 2_000)
+    assert stored.().cuts == %{count: 1, offset: 42, open: true}
+    assert writers_fold(ctx.db) == lost
   end
 
   # F-893: a session whose init an earlier release read never reads as one with its hooks off.

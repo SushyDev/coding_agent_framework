@@ -974,7 +974,6 @@ defmodule CodingAgentFramework.Stream.Fold do
     |> Map.put_new(:unwoken, 0)
     |> Map.put_new(:retrying, nil)
     |> Map.put_new(:retry_bytes, 0)
-    |> Map.put_new(:cuts, %{count: 0, offset: nil, open: false})
     |> Map.put_new(:compacting, nil)
     |> Map.put_new(:start_errors, [])
     |> Map.put_new(:start_hook, nil)
