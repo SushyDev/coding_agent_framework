@@ -4218,6 +4218,85 @@ defmodule CodingAgentFramework.DelegatesTest do
     ended(ctx, name)
   end
 
+  # F-974, `StreamCut.tla`'s StopForced and StopEnds. The row reads a turn that runs.
+  test "a delegate whose log was cut is ended by the operator's forced stop alone", ctx do
+    restart(ctx, stall_bound: 60_000)
+    {id, name, pid} = retrying(ctx)
+    %{offset: offset} = stream_row(ctx, id, &is_map(&1.retrying))
+    cut_log(ctx, id)
+
+    # The stall's mark has the count of cuts, so its notice is a new one.
+    assert stall_mark(ctx, id) =~ ~r{\A\d+/1\z}
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
+    assert [%{to_agent: "main", text: text, reply_to: key}] = notices(ctx)
+    assert text =~ "its event log lost its end, before byte #{offset}"
+    assert text =~ "the operator's end with force: true"
+    assert key =~ ~r{:\d+/1\z}
+    cue(ctx, current(ctx))
+    assert [_] = notices(ctx)
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+    # With no report a plain stop is refused before any read, as of every running delegate.
+    for fix <- [:end, {:end, :unreported}] do
+      assert {:refused, {:report, "none"}} =
+               Delegates.fix(current(ctx), "main", name, fix, state)
+    end
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    assert alive?(pid)
+
+    assert {:ok, {:stopped, :log_lines_lost}} =
+             Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
+
+    refute alive?(pid)
+
+    assert %{status: "finished", report: "unreported", reason: "log_lines_lost"} =
+             Table.get(ctx.dtable, id)
+
+    # The project's cap is one.
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+    assert {:ok, _} = start(ctx, "app", "unit/two")
+  end
+
+  test "a forced stop of a delegate whose log is whole again is as any forced one", ctx do
+    {id, name, pid} = retrying(ctx)
+    {log, whole} = cut_log(ctx, id)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    File.write!(log, whole)
+
+    assert {:refused, {:not_idle, "busy"}} =
+             Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
+
+    assert %{status: "running", report: "none", reason: nil} = Table.get(ctx.dtable, id)
+    assert alive?(pid)
+  end
+
+  test "a quiet delegate's own end and its parent's wait while its log is cut", ctx do
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    %{offset: offset} = stream_row(ctx, id, & &1.idle)
+    {log, whole} = cut_log(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert %{tries: 1, stopped: false} = retried(ctx, id)
+    assert %{status: "running", pid: pid} = session_row(ctx, name)
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+
+    assert Delegates.fix(current(ctx), "main", name, :end, state) ==
+             {:unknown, {:log_place_gone, offset}}
+
+    assert alive?(pid)
+
+    File.write!(log, whole)
+    tick(ctx, 60_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+  end
+
   # F-437, Delegate.tla's Active: the cap counts only the delegates still at work.
   test "a parent with three finished delegates and one running starts another, under a cap of 3",
        ctx do
@@ -5375,6 +5454,27 @@ defmodule CodingAgentFramework.DelegatesTest do
       )
 
   defp tick(ctx, ms), do: Agent.update(ctx.clock, &(&1 + ms))
+
+  # A delegate in a turn that runs on: its row's id, its name and its process's pid.
+  defp retrying(ctx) do
+    assert {:ok, %{id: id, name: name}} =
+             Delegates.start_delegate(current(ctx), "main", "app", "unit/one", "opus", "retry")
+
+    stream_row(ctx, id, &is_map(&1.retrying))
+    %{pid: pid} = session_row(ctx, name)
+    {id, name, pid}
+  end
+
+  # Leaves half of what was read of row `id`'s event log, and waits until `Stream`'s row says so.
+  # Answers the log and what was in it.
+  defp cut_log(ctx, id) do
+    %{session: sid, offset: offset} = stream_row(ctx, id, & &1.live_seen)
+    log = Path.join(Stream.dir(ctx.dir, sid), "events.jsonl")
+    whole = File.read!(log)
+    File.write!(log, binary_part(whole, 0, div(offset, 2)))
+    stream_row(ctx, id, & &1.cuts.open)
+    {log, whole}
+  end
 
   # The mark of row `id`'s stall as the settle after a cue reads it.
   defp stall_mark(ctx, id) do

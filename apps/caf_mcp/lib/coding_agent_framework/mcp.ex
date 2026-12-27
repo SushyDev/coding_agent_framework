@@ -770,6 +770,8 @@ defmodule CodingAgentFramework.MCP do
           "and last, the age of its last event: a delegate's status, which no notice pushes while it works; " <>
           "retrying: its last API request failed and was tried again, which may have worked since; " <>
           "start_errors: MCP servers and plugins that failed to load, so it runs without them; " <>
+          "log_cuts: its event log lost its end, so some of its events may be lost, and while " <>
+          "open nothing of it is read; " <>
           "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
@@ -866,7 +868,9 @@ defmodule CodingAgentFramework.MCP do
           "reply, session, moving or headless. Your own wake: false message queued to it " <>
           "never refuses it, and ends with it. unknown{busy, ms}: the framework served " <>
           "other calls first; ask again. unknown{turn_unread} says its transcript's turn " <>
-          "could not be read, which is the operator's too. Only the operator ends a main " <>
+          "could not be read, which is the operator's too. unknown{log_place_gone, offset}: its " <>
+          "event log lost its end, and only the operator's force: true ends it: " <>
+          "ok{stopped, log_lines_lost}. Only the operator ends a main " <>
           "session.",
       inputSchema: %{
         type: "object",
@@ -2618,6 +2622,10 @@ defmodule CodingAgentFramework.MCP do
   defp start_errors_of(%{start_errors: [_ | _] = errors}), do: %{start_errors: errors}
   defp start_errors_of(_a), do: %{}
 
+  # F-974: a headless delegate whose event log lost its end, so events of it may be lost.
+  defp log_cuts_of(%{log_cuts: %{} = cuts}), do: %{log_cuts: cuts}
+  defp log_cuts_of(_a), do: %{}
+
   defp look(ctx, a, flags) do
     with {:ok, {tmod, t}} <- transcripts(ctx, a) do
       read =
@@ -2642,6 +2650,7 @@ defmodule CodingAgentFramework.MCP do
           |> Map.merge(move_of(a))
           |> Map.merge(retrying_of(a))
           |> Map.merge(start_errors_of(a))
+          |> Map.merge(log_cuts_of(a))
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )

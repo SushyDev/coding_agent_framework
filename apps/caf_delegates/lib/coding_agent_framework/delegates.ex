@@ -624,7 +624,11 @@ defmodule CodingAgentFramework.Delegates do
     goes on to Sessions. A forced stop skips the report checks too (F-516): a delegate whose
     report will never come is ended, its row `finished` with report `unreported` when it had
     none, once its turn reads ended (else `{:refused, {:not_idle, "busy"}}`); a held report
-    stays held and is delivered as before. A refusal means the delegate may still run: a report not delivered, a
+    stays held and is delivered as before. A headless delegate that lives while its event log
+    lost its end (F-974) answers each stop `{:unknown, {:log_place_gone, offset}}` and runs on:
+    nothing can say that its turn ended. The operator's forced stop alone ends it, whatever its
+    turn does: `{:ok, {:stopped, :log_lines_lost}}`, its row's reason `log_lines_lost` when it
+    had no report. A refusal means the delegate may still run: a report not delivered, a
     row open to it, a move under way. One exception: a `running` row whose agent row ended is
     refused `{:status, "ended"}`. `Sessions` refuses its resume, so the next cue settles it
     `failed` with a notice (F-608), as below.
@@ -3170,9 +3174,11 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, open} <- if(turn == :ended, do: open_to(s, row), else: {:ok, []}) do
       mark = Stream.Fold.progress(fold)
       why = %{turn: turn, held: held, open: length(open), retrying: fold[:retrying]}
+      why = if lost?(fold), do: Map.put(why, :lost, fold.offset), else: why
 
       cond do
-        turn != :ended -> waited(s, row, mark, why, read)
+        # F-974: that its turn ended is from before its log was cut.
+        turn != :ended or lost?(fold) -> waited(s, row, mark, why, read)
         open == [] -> {:idle, mark, nil}
         true -> waited(s, row, mark, why, read)
       end
@@ -3248,6 +3254,12 @@ defmodule CodingAgentFramework.Delegates do
     notice_answer(named(:mailbox_notify, notify))
   end
 
+  # F-974: every other reason is from before the cut, and only this end takes it.
+  defp stall_why(%{lost: offset}) do
+    "its event log lost its end, before byte #{offset}, up to which it was read, so nothing " <>
+      "it does now is read and no plain end takes it; the operator's end with force: true does"
+  end
+
   defp stall_why(%{held: n}) when n > 0, do: "it waits on #{n} permission request(s)"
   defp stall_why(%{open: n}) when n > 0, do: "its turn ended and #{n} row(s) to it wait to go in"
 
@@ -3263,6 +3275,10 @@ defmodule CodingAgentFramework.Delegates do
     do: "its turn ended with background work still running"
 
   defp stall_why(%{turn: turn}), do: "its turn reads #{turn}"
+
+  # A process that `Stream`'s row says lives, while the place of its offset in the log is gone.
+  defp lost?(%{gone: false, cuts: %{open: true}}), do: true
+  defp lost?(_fold), do: false
 
   # Settled: by the agent row of this call (written at or after the call) once that row is
   # settled; with none past the deadline, the call never reached Sessions and is not made again.
@@ -5978,8 +5994,27 @@ defmodule CodingAgentFramework.Delegates do
       {s, row, took} = take_report(s, row, agent, force)
       stop_checked(s, row, agent, fold, from, how, took)
     else
-      other -> {:reply, other, s}
+      {:unknown, {:log_place_gone, _}} = unknown ->
+        if force and lost?(fold),
+          do: stop_lost(s, row, agent, from),
+          else: {:reply, unknown, s}
+
+      other ->
+        {:reply, other, s}
     end
+  end
+
+  # F-974 (`StreamCut.tla`'s StopForced and StopEnds): the operator's forced stop of a live
+  # delegate whose log was cut. The row said so before, and `unmoved/4` looked again just now; a
+  # place that is back answers there, and the stop is as any forced one. No read can say that its
+  # turn ended, and nothing else ends it, so SIGTERM goes whatever it does. Its row and the
+  # answer say that lines of the log were lost: a report may have been in them.
+  defp stop_lost(s, row, agent, from) do
+    if row.report == "none",
+      do: write(s, row, status: "finished", report: "unreported", reason: "log_lines_lost")
+
+    handed(s, row, from, [for: :now] ++ stop_opts(s, agent), :log_lines_lost)
+    {:noreply, s}
   end
 
   defp stop_checked(s, row, agent, fold, from, how, took) do
@@ -5989,23 +6024,27 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
       said = if row.report == "none", do: :unreported, else: took
       if said == :unreported, do: write(s, row, status: "finished", report: "unreported")
-      me = self()
       # F-938 (`Owed.tla`'s EndIsQuiet): the parent that ends it is not told of its end.
       s = if force, do: s, else: put_in(s.parent_ends[row.id], :asked)
-
-      Task.start(fn ->
-        reply = Sessions.stop(s.sessions, row.name, [force: force] ++ stop_opts(s, agent))
-        unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end, row.id, reply})
-        GenServer.reply(from, stopped(reply, said))
-        # The process is gone once Sessions answers: the row is read again for its end.
-        GenServer.cast(me, :cue)
-      end)
-
+      handed(s, row, from, [force: force] ++ stop_opts(s, agent), said)
       {:noreply, s}
     else
       {:ok, %{status: status}} -> {:reply, {:refused, {:report, status}}, s}
       other -> {:reply, other, s}
     end
+  end
+
+  # The stop, in a task that answers `from`.
+  defp handed(s, row, from, opts, said) do
+    me = self()
+
+    Task.start(fn ->
+      reply = Sessions.stop(s.sessions, row.name, opts)
+      unless match?({:ok, _}, reply), do: GenServer.cast(me, {:parent_end, row.id, reply})
+      GenServer.reply(from, stopped(reply, said))
+      # The process is gone once Sessions answers: the row is read again for its end.
+      GenServer.cast(me, :cue)
+    end)
   end
 
   # F-461: a finished or failed delegate whose agent row is `stopping` or `orphan` is between
@@ -6152,7 +6191,8 @@ defmodule CodingAgentFramework.Delegates do
 
   defp take_report(s, row, _agent, _force), do: {s, row, nil}
 
-  # The stop says what it wrote of the report: one it took (F-641), or none (`unreported`).
+  # The stop says what it wrote of the report: one it took (F-641), or none (`unreported`); or
+  # that a report may be in lines of its log that were lost (F-974).
   defp stopped({:ok, :stopped}, said) when said != nil, do: {:ok, {:stopped, said}}
   defp stopped(reply, _said), do: reply
 

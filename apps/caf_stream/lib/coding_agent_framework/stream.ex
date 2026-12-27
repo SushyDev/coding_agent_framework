@@ -18,14 +18,26 @@ defmodule CodingAgentFramework.Stream do
   A read that fails changes one thing: a compaction that ran reads unknown (F-884,
   `Compaction.tla`), as it does at this process's start, until a read reaches the log's end again.
 
+  The log is not synced as its row is, so a loss of power can take its end, and a person can cut
+  it (F-974, `StreamCut.tla`). Before each read the byte before the offset is looked at. It is a
+  newline: `Fold.take/2`, the one that moves an offset, stops behind one. Another byte, or none,
+  says that the offset's place is gone. No read goes on from there: with the process alive it
+  answers `{:unknown, {:log_place_gone, offset}}` and the offset stays; with the process gone
+  the log counts as read, so its exit settles as any other. A follow again then starts at the
+  log's end. The row counts such places (`cuts`), and each is said once in the app's log. Lines
+  lost behind the offset can't be seen. `Stream` reads the file itself, so its host is the one
+  it runs on: programs of a host over ssh stop its start with `{:not_local, host}`.
+
   Nothing here kills a process: an end is the `end_session` line, and a claim still waiting past
   its deadline is `Shell`'s to end, by its pid.
   """
 
   use GenServer
 
+  require Logger
+
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.{Holder, Programs, Reader, Shell}
+  alias CodingAgentFramework.{Holder, Host, Programs, Reader, Shell}
   alias CodingAgentFramework.Stream.{Fold, Line, Spool, Table}
 
   @timeout 5_000
@@ -241,7 +253,8 @@ defmodule CodingAgentFramework.Stream do
   Ends the session. It cuts a running turn and drops what has not gone in, so it goes in only
   after the turn ended with no message under way or found undelivered; once it is marked, a
   message is refused as `:ending`. The caller (`Sessions`) checks first that the report is
-  delivered.
+  delivered. While the place of the offset in the log is gone, no row can say that the turn ended,
+  so it is refused `{:log_place_gone, offset}`.
   """
   def end_session(stream, session, opts \\ []), do: write(stream, session, :end_session, opts)
 
@@ -312,7 +325,8 @@ defmodule CodingAgentFramework.Stream do
   def init(opts) do
     %Programs{host: host} = programs = Keyword.fetch!(opts, :programs)
 
-    with {:ok, paths} <- Programs.take(programs, [:sh, :rm, :mv, :cat, :tail, :mkdir, :mkfifo]),
+    with :ok <- local(host),
+         {:ok, paths} <- Programs.take(programs, [:sh, :rm, :mv, :cat, :tail, :mkdir, :mkfifo]),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       {:ok,
        %{
@@ -331,6 +345,9 @@ defmodule CodingAgentFramework.Stream do
       {:refused, reason} -> {:stop, reason}
     end
   end
+
+  defp local(%Host{reach: :local}), do: :ok
+  defp local(%Host{name: name}), do: {:refused, {:not_local, name}}
 
   # A compaction read before this start may have ended since (`Compaction.tla`'s Up). One write
   # for all: a busy store skips it whole, and the first read then writes what it finds.
@@ -361,7 +378,8 @@ defmodule CodingAgentFramework.Stream do
     with {:ok, delegate} <- again(s, session, s.delegates[session]),
          fifo = Fold.fifo(delegate.fold),
          args = [d, s.p.mkdir, s.p.mkfifo, fifo, s.p.tail],
-         {:ok, %{status: 0}} <- sh(s, @follow, args, s.timeout) do
+         {:ok, %{status: 0}} <- sh(s, @follow, args, s.timeout),
+         {:ok, delegate} <- from_end(log(s.home, session), session, delegate) do
       {:reply, {:ok, %{dir: d, fifo: Path.join(d, fifo)}},
        save(s, session, Map.merge(delegate, %{socket: socket, transcript: transcript}))}
     else
@@ -383,7 +401,8 @@ defmodule CodingAgentFramework.Stream do
          {:ok, line_term} <- with_id(term),
          {:ok, line} <- Line.encode(line_term),
          :ok <- Fold.check(d.fold, line_term),
-         :ok <- live(s, d) do
+         :ok <- live(s, d),
+         :ok <- in_place(term, log(s.home, session), d) do
       # Mark (AnswerAsked for an answer): the row first, before anything is written.
       d = put_in(d.fold, Fold.mark(d.fold, line_term, line, System.os_time(:millisecond)))
       s = save(s, session, d)
@@ -432,6 +451,7 @@ defmodule CodingAgentFramework.Stream do
          {:ok, fold} <- Fold.hook(d.fold, uuids, now) do
       {:reply, {:ok, :in}, save(s, session, %{d | fold: fold})}
     else
+      {:cut, d} -> cut(s, session, d)
       other -> {:reply, other, s}
     end
   end
@@ -469,6 +489,9 @@ defmodule CodingAgentFramework.Stream do
             s = save(s, session, read)
             {:reply, session_row(s, session), s}
 
+          {:cut, read} ->
+            cut(s, session, read)
+
           failed ->
             {:reply, failed, s}
         end
@@ -498,6 +521,7 @@ defmodule CodingAgentFramework.Stream do
           case read_one(s, session, d) do
             {:ok, ^d} -> {s, ids, failed}
             {:ok, d} -> {s, [{session, d} | ids], failed}
+            {:cut, now} -> {s, changed(session, d, now) ++ ids, [{session, gone(now)} | failed]}
             other -> {s, unread(session, d, "unread") ++ ids, [{session, other} | failed]}
           end
       end)
@@ -524,6 +548,22 @@ defmodule CodingAgentFramework.Stream do
     if fold == d.fold, do: [], else: [{session, %{d | fold: fold}}]
   end
 
+  # A live delegate whose place is gone, to write when this read changed its row.
+  defp changed(session, d, now) do
+    case unread(session, now, "unread") do
+      [] when now != d -> [{session, now}]
+      unread -> unread
+    end
+  end
+
+  defp gone(d), do: {:unknown, {:log_place_gone, d.fold.offset}}
+
+  # The answer to a caller that asked for this session's read. Its row is written once.
+  defp cut(s, session, d) do
+    s = if d == s.delegates[session], do: s, else: save(s, session, d)
+    {:reply, gone(d), s}
+  end
+
   # `ends`, a caller's deadline (`read_session/3`), bounds each shell run of the read; nil, for
   # `Stream`'s own reads, leaves each its `timeout:`.
   defp read_one(s, session, d, ends \\ nil) do
@@ -532,7 +572,10 @@ defmodule CodingAgentFramework.Stream do
     # The pid is checked before the log is read, so a delegate seen gone has written its last
     # whole line before this read.
     with {:ok, state} <- Holder.state(within(s, ends).holder, d.socket),
-         {:ok, bytes} <- tail(within(s, ends), log, d.fold.offset) do
+         {:ok, place} <- place(log, d.fold.offset),
+         d = placed(d, session, place),
+         :ok <- if(place == :gone and state == :live, do: {:cut, d}, else: :ok),
+         {:ok, bytes} <- rest(within(s, ends), log, d.fold.offset, place) do
       # Read: the whole lines, handled; the offset is saved with them in one transaction.
       fold = %{Fold.take(d.fold, bytes) | live_seen: d.fold.live_seen or state == :live}
       now = System.os_time(:millisecond)
@@ -542,6 +585,71 @@ defmodule CodingAgentFramework.Stream do
       if state != :live and fold.live_seen,
         do: exit_seen(within(s, ends), %{d | fold: fold}),
         else: {:ok, %{d | fold: fold}}
+    end
+  end
+
+  # Whether the log is still the one the offset was read from: the byte before it is a newline.
+  # A log that is not there is gone too, as one cut to nothing. It is looked at anew by each
+  # read, so a file that comes back is read on.
+  defp place(_log, 0), do: {:ok, :stands}
+
+  defp place(log, offset) do
+    case File.open(log, [:read, :raw, :binary], &:file.pread(&1, offset - 1, 1)) do
+      {:ok, {:ok, "\n"}} -> {:ok, :stands}
+      {:ok, {:ok, _byte}} -> {:ok, :gone}
+      {:ok, :eof} -> {:ok, :gone}
+      {:error, :enoent} -> {:ok, :gone}
+      {:ok, {:error, why}} -> {:unknown, {:log, why}}
+      {:error, why} -> {:unknown, {:log, why}}
+    end
+  end
+
+  # An end cuts a turn that runs, and a row whose place is gone can't say that none does. It is
+  # refused, since nothing was written.
+  defp in_place(:end_session, log, d) do
+    case place(log, d.fold.offset) do
+      {:ok, :stands} -> :ok
+      {:ok, :gone} -> {:refused, {:log_place_gone, d.fold.offset}}
+      {:unknown, why} -> {:refused, {:unread, why}}
+    end
+  end
+
+  defp in_place(_term, _log, _d), do: :ok
+
+  defp placed(d, _session, :stands), do: %{d | fold: Fold.stands(d.fold)}
+
+  defp placed(d, session, :gone) do
+    unless d.fold.cuts.open do
+      Logger.warning(
+        "Stream: the event log of #{session} no longer reaches byte #{d.fold.offset}, up to " <>
+          "which it was read, or is another file; events of it may be lost"
+      )
+    end
+
+    %{d | fold: Fold.place_gone(d.fold)}
+  end
+
+  defp rest(_s, _log, _offset, :gone), do: {:ok, ""}
+  defp rest(s, log, offset, :stands), do: tail(s, log, offset)
+
+  # FollowsCut: the last line was just ended, and the new process has not started, so the size
+  # is where its first line begins.
+  defp from_end(log, session, d) do
+    with {:ok, :gone} <- place(log, d.fold.offset),
+         d = placed(d, session, :gone),
+         {:ok, size} <- size(log) do
+      {:ok, %{d | fold: Fold.from_end(d.fold, size)}}
+    else
+      {:ok, :stands} -> {:ok, placed(d, session, :stands)}
+      other -> other
+    end
+  end
+
+  defp size(log) do
+    case File.stat(log) do
+      {:ok, %{size: size}} -> {:ok, size}
+      {:error, :enoent} -> {:ok, 0}
+      {:error, why} -> {:unknown, {:log, why}}
     end
   end
 
@@ -567,6 +675,7 @@ defmodule CodingAgentFramework.Stream do
 
     case seen do
       {:ok, %{fold: %{live_seen: true, gone: false}}} -> {:refused, {:live, d.socket}}
+      {:cut, _d} -> {:refused, {:live, d.socket}}
       {:ok, d} -> {:ok, %{d | fold: Fold.again(d.fold)}}
       other -> other
     end

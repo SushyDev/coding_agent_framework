@@ -134,7 +134,7 @@ defmodule CodingAgentFramework.Stream.Table do
 
     rows =
       for {session, d} <- puts do
-        fold = {:blob, :erlang.term_to_binary(d.fold)}
+        fold = {:blob, :erlang.term_to_binary(stored(d.fold))}
         compacting = d.fold[:compacting] && Store.text(d.fold.compacting)
         [host, session, d.socket, d.transcript, fold, at, compacting]
       end
@@ -159,6 +159,11 @@ defmodule CodingAgentFramework.Stream.Table do
       ids
     end)
   end
+
+  # F-974: `cuts` only once a place was lost; a load fills it in. A release from before the field
+  # may not know its name, and `Store.load/2` there would take the whole row for a new one.
+  defp stored(%{cuts: %{count: 0}} = fold), do: Map.delete(fold, :cuts)
+  defp stored(fold), do: fold
 
   # Total, and a row an earlier or later build wrote is never taken for a new one
   # (`Store.load/2`): a message's field this build added is filled too (`Fold.upgrade/1`), so the

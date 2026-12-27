@@ -215,6 +215,15 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     assert {:ok, %{agents: [shown]}} = AgentView.detail(%{agents: [without]}, "app-e", @now)
     assert shown.start_errors == errors
 
+    # F-974: how often the event log lost its end, and that it can't be read now.
+    cuts = %{count: 1, offset: 812, open: true}
+    cut = agent("app-c", %{log_cuts: cuts, last_event_at: nil})
+    assert AgentView.line(cut, @now) =~ ~r/ log_cuts=1\(open\)$/
+    assert AgentView.line(%{cut | log_cuts: %{cuts | open: false}}, @now) =~ ~r/ log_cuts=1$/
+    refute AgentView.line(%{cut | log_cuts: nil}, @now) =~ "log_cuts"
+    assert {:ok, %{agents: [shown]}} = AgentView.detail(%{agents: [cut]}, "app-c", @now)
+    assert shown.log_cuts == cuts
+
     timeout = agent("app-z", %{dialog: {:unknown, {:timeout, 5_000}}, last_event_at: nil})
     assert AgentView.line(timeout, @now) =~ ~r/ dialog=unknown:timeout$/
   end

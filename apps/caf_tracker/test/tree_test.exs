@@ -67,6 +67,13 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert [%{start_errors: []}, %{start_errors: ^errors}] = agents.(%{start_errors: errors})
     assert [_, %{state: "gone"} = gone] = agents.(%{start_errors: errors, gone: true})
     assert gone.start_errors == errors
+
+    # F-974: how often its log lost its end; a row an earlier build wrote says nothing of it.
+    cuts = %{count: 1, offset: 812, open: true}
+    assert [%{log_cuts: nil}, %{log_cuts: ^cuts}] = agents.(%{cuts: cuts})
+    assert [_, %{state: "gone", log_cuts: ^cuts}] = agents.(%{cuts: cuts, gone: true})
+    assert [_, %{log_cuts: nil}] = agents.(%{cuts: %{count: 0, offset: nil, open: false}})
+    assert [_, %{log_cuts: nil}] = agents.(%{})
   end
 
   # F-884: a headless one's from its stream's row, an interactive one's from its own.
