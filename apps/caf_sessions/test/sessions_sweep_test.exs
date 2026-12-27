@@ -170,7 +170,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     held = start_supervised!(Supervisor.child_spec(spec, id: :held, restart: :temporary))
 
     assert {:ok, 1} = Sessions.sweep(held, ["d6"])
-    assert_receive {:holding, %{path: ^path}}, 10_000
+    assert_receive {:holding, %{path: ^path}}, scaled(10_000)
     launch = tree_launch(ctx, "unit/six")
     assert {:refused, {:worktree, :removing}} = Sessions.start(held, "d6", ctx.account, launch)
 

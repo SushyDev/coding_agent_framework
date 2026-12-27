@@ -83,7 +83,7 @@ defmodule CodingAgentFramework.TmuxSamplerTest do
     dir = test_dir()
     {:ok, pid} = Tmux.Fake.start_link(key: {"test", "fake"})
     server = Tmux.Fake.new(pid, {"test", "fake"})
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
 
     {:ok, acts} =
       Acts.start_link(db: Path.join(dir, "acts.db"), start_id: "s", host: "test", instance: "a")

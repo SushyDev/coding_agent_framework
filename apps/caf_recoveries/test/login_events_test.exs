@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.LoginEventsTest do
     LoginEvents.cue(r)
     :ok = :sys.resume(r)
 
-    _ = :sys.get_state(r)
+    _ = state_of(r)
     :erlang.trace(r, false, [:call])
     traced = :erlang.trace_delivered(r)
     assert_receive {:trace_delivered, ^r, ^traced}, scaled(5_000)

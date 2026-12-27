@@ -68,7 +68,9 @@ defmodule CodingAgentFramework.RegistryTest do
       # A pid that has exited and been reaped once the run returns. A port's own pid could not be
       # read when the program exited before `Port.info/2`.
       {:ok, %{status: 0, output: out}} =
-        Shell.run(TestHost.host(), TestHost.program!(:sh), ["-c", "echo $$"], timeout: 5_000)
+        Shell.run(TestHost.host(), TestHost.program!(:sh), ["-c", "echo $$"],
+          timeout: TestHost.scaled(5_000)
+        )
 
       gone = String.to_integer(String.trim(out))
 
@@ -99,7 +101,9 @@ defmodule CodingAgentFramework.RegistryTest do
       me = String.to_integer(System.pid())
 
       {:ok, %{status: 0, output: out}} =
-        Shell.run(TestHost.host(), TestHost.program!(:sh), ["-c", "echo $$"], timeout: 5_000)
+        Shell.run(TestHost.host(), TestHost.program!(:sh), ["-c", "echo $$"],
+          timeout: TestHost.scaled(5_000)
+        )
 
       gone = String.to_integer(String.trim(out))
       put(a, "1.json", JSON.encode!(%{pid: me, sessionId: "live", procStart: lstart(me)}))
@@ -240,7 +244,7 @@ defmodule CodingAgentFramework.RegistryTest do
       File.chmod!(slow, 0o755)
       programs = TestHost.programs(TestHost.host(), %{ps: slow})
 
-      reg = start(dir, programs: programs, interval: 60_000, follow: 200)
+      reg = start(dir, programs: programs, interval: 3_600_000, follow: 200)
       assert_receive {:cue, %{topic: "registry:test:a", ids: [id]}}
       assert %{status: "busy", alive: :live} = by_file(reg)["1.json"]
 
@@ -250,8 +254,8 @@ defmodule CodingAgentFramework.RegistryTest do
       File.rename!(tmp, Path.join(dir, "sessions/1.json"))
 
       # Within `follow` and two slow reads (one may have begun just before the change), with
-      # room for a loaded host; the interval alone would take a minute.
-      assert_receive {:cue, %{topic: "registry:test:a", ids: [^id]}}, 10_000
+      # room for a loaded host; the interval alone would take an hour.
+      assert_receive {:cue, %{topic: "registry:test:a", ids: [^id]}}, TestHost.scaled(10_000)
       assert %{status: "idle", alive: :live} = by_file(reg)["1.json"]
     end
   end
@@ -402,7 +406,7 @@ defmodule CodingAgentFramework.RegistryTest do
 
     defp waiting(reg, n) do
       TestHost.await(fn ->
-        case :sys.get_state(reg).waiting do
+        case TestHost.state_of(reg).waiting do
           calls when length(calls) == n -> {:ok, n}
           calls -> {:not_yet, length(calls)}
         end
@@ -487,7 +491,7 @@ defmodule CodingAgentFramework.RegistryTest do
         ExUnit.CaptureLog.capture_log(fn ->
           call = Task.async(fn -> Registry.read(reg) end)
           {:ok, 1} = took(dir, 1)
-          %{reading: %{pid: reading}} = :sys.get_state(reg)
+          %{reading: %{pid: reading}} = TestHost.state_of(reg)
           Process.exit(reading, :kill)
           assert answer(call) == {:unknown, {:read_down, :killed}}
         end)
@@ -526,7 +530,7 @@ defmodule CodingAgentFramework.RegistryTest do
       dir = TestHost.test_dir()
       db = Path.join(dir, "registry.db")
       reg = start(dir, db: db, interval: 60_000)
-      assert_receive {:cue, %{topic: "registry:test:a", ids: []}}, 10_000
+      assert_receive {:cue, %{topic: "registry:test:a", ids: []}}, TestHost.scaled(10_000)
       put(dir, "1.json", JSON.encode!(%{pid: 1, sessionId: "s1"}))
 
       {:ok, held} = TestHost.await(fn -> Store.hold(db) end)
@@ -534,7 +538,7 @@ defmodule CodingAgentFramework.RegistryTest do
       # A tick's read ends in its own time (F-847), so each tick is sent once the last was counted.
       skipped = fn n ->
         TestHost.await(fn ->
-          case :sys.get_state(reg)[:busy] do
+          case TestHost.state_of(reg)[:busy] do
             %{skipped: ^n, streak: ^n} -> {:ok, n}
             other -> {:not_yet, other}
           end
@@ -558,8 +562,8 @@ defmodule CodingAgentFramework.RegistryTest do
 
       :ok = Store.let_go(held)
       send(reg, :tick)
-      assert_receive {:cue, %{topic: "registry:test:a", ids: [_]}}, 10_000
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(reg)
+      assert_receive {:cue, %{topic: "registry:test:a", ids: [_]}}, TestHost.scaled(10_000)
+      assert %{busy: %{skipped: 2, streak: 0}} = TestHost.state_of(reg)
       assert %{"1.json" => %{session_id: "s1"}} = by_file(reg)
     end
   end

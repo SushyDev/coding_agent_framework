@@ -118,13 +118,13 @@ defmodule CodingAgentFramework.LoginFactsTest do
     check = &send(me, {:checked, &1})
     given = [accounts: ~w(work home), write: write, check: check]
     facts = start_supervised!({Facts, given})
-    :sys.get_state(facts)
+    state_of(facts)
     refute_received {:checked, _}
 
     for _ <- 1..2, do: Facts.up(facts)
     assert_receive {:checked, "work"}
     assert_receive {:checked, "home"}
-    :sys.get_state(facts)
+    state_of(facts)
     refute_received {:checked, _}
 
     # Started again under a link that is up, it hears of no new one.

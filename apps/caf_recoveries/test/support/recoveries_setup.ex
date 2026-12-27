@@ -26,10 +26,13 @@ defmodule CodingAgentFramework.RecoveriesSetup do
   """
   def recoveries(_context) do
     dir = test_dir()
-    {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
+
+    {:ok, server} =
+      CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")}, timeout: scaled(5_000))
+
     on_exit(fn -> Tmux.kill_server(server) end)
     File.mkdir_p!(Path.join(dir, "d"))
-    {:ok, holder} = Holder.new(programs(), Path.join(dir, "d"))
+    {:ok, holder} = Holder.new(programs(), Path.join(dir, "d"), timeout: scaled(5_000))
     db = Path.join(dir, "r.db")
 
     {:ok, sessions} =

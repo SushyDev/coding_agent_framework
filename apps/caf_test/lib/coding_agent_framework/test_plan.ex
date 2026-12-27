@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.TestPlan do
   """
 
   import ExUnit.Assertions
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
 
   @doc "The plan of each statement `read` runs through `store.query/3`."
   @spec plans(module, term, (-> term)) :: [String.t()]
@@ -27,7 +28,7 @@ defmodule CodingAgentFramework.TestPlan do
 
     # Trace messages arrive on their own time: every one sent is in once this answer is.
     ref = :erlang.trace_delivered(pid)
-    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
+    assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
 
     for {sql, args} <- calls(pid) do
       db

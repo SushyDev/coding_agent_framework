@@ -90,9 +90,9 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           Sessions.cue(ctx.sessions, cue)
           # Read between the two: cues queued together are one tick (F-795).
-          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(ctx.sessions, 10_000)
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(ctx.sessions, scaled(10_000))
           Sessions.cue(ctx.sessions, cue)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.sessions, 10_000)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.sessions, scaled(10_000))
           {_, other} = own_dir(ctx, "m-other")
 
           assert Sessions.start(ctx.sessions, "m-other", ctx.account, other) ==
@@ -106,9 +106,9 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
 
       :ok = CodingAgentFramework.Store.let_go(held)
       Sessions.cue(ctx.sessions, cue)
-      assert %{} = :sys.get_state(ctx.sessions, 10_000)
+      assert %{} = :sys.get_state(ctx.sessions, scaled(10_000))
       assert %{effort: "max", effort_source: "status_line"} = row(ctx, "m-busy")
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(ctx.sessions)
+      assert %{busy: %{skipped: 2, streak: 0}} = state_of(ctx.sessions)
     end
   end
 
@@ -135,7 +135,7 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
   defp read(ctx) do
     assert {:ok, _} = Registry.read(ctx.registry)
     Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
-    assert %{} = :sys.get_state(ctx.sessions, 10_000)
+    assert %{} = :sys.get_state(ctx.sessions, scaled(10_000))
   end
 
   defp row(ctx, name), do: Table.get(ctx.table, "test", name)

@@ -465,7 +465,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
 
     assert {:ok, _} =
              await(fn ->
-               peeking = :sys.get_state(sessions).peeking
+               peeking = state_of(sessions).peeking
                if Map.has_key?(peeking, "alpha"), do: {:ok, peeking}, else: :none
              end)
 
@@ -947,7 +947,7 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     server = ctx.server
 
     {:ok, %{status: 0}} =
-      Shell.run(server.host, server.tmux, args ++ ["-u", server.tag], timeout: 5_000)
+      Shell.run(server.host, server.tmux, args ++ ["-u", server.tag], timeout: scaled(5_000))
 
     assert {:late, {:unknown, {:viewer, :no_pane}}, %{status: "unknown", reason: "viewer"} = row} =
              SessionsSetup.start_on_dialog(ctx, sessions, "alpha", ctx.launch, scaled(5_000))

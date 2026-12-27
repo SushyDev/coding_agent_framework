@@ -354,12 +354,12 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert Task.await(task, 10_000) == nil
     assert_receive {:took, {:unknown, {:timeout, _}}}, scaled(5_000)
     :ok = :sys.resume(ctx.mailbox)
-    _ = :sys.get_state(ctx.mailbox)
+    _ = state_of(ctx.mailbox)
     assert %{status: "queued"} = Table.get(ctx.mtable, one)
 
     {:ok, idb} = Intake.Table.open(ctx.db)
     # Intake sends the response before it writes the row (F-805): its callback ends first.
-    _ = :sys.get_state(ctx.intake)
+    _ = state_of(ctx.intake)
     {:ok, %{rows: [row]}} = Intake.Table.rows(idb, "test", "work")
 
     case row.hold do
@@ -413,9 +413,9 @@ defmodule CodingAgentFramework.MailboxNowTest do
       end
     end)
 
-    assert_receive {:decided, response}, 10_000
+    assert_receive {:decided, response}, scaled(10_000)
     assert response =~ "Back."
-    assert_receive {:settled, :unknown, {:ok, [^one]}}, 5_000
+    assert_receive {:settled, :unknown, {:ok, [^one]}}, scaled(5_000)
 
     assert %{status: "unknown", via: "tool_context", attempt: "plug_gone"} =
              Table.get(ctx.mtable, one)
@@ -488,11 +488,11 @@ defmodule CodingAgentFramework.MailboxNowTest do
       end
     end)
 
-    assert_receive :held, 5_000
+    assert_receive :held, scaled(5_000)
     assert {:ok, %{passed: 1}} = Intake.drain(ctx.intake)
     :ok = :sys.resume(ctx.mailbox)
     # The take came once Mailbox resumed, before its until; its answer found no hold.
-    assert_receive {:settled, :put_back, {:ok, [^one]}}, 5_000
+    assert_receive {:settled, :put_back, {:ok, [^one]}}, scaled(5_000)
     assert %{status: "queued", via: nil} = Table.get(ctx.mtable, one)
     assert {:ok, :open} = Intake.reopen(ctx.intake)
   end
@@ -511,7 +511,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
 
     mailbox = start_supervised!(ctx.spec)
     Agent.update(ctx.route, fn _ -> mailbox end)
-    _ = :sys.get_state(mailbox)
+    _ = state_of(mailbox)
     assert %{status: "sending", via: "tool_context"} = Table.get(ctx.mtable, one)
     ctx = %{ctx | mailbox: mailbox}
     assert {:ok, %{attempt: "tool_context_bound"}} = until(ctx, one, &(&1.status == "unknown"))
@@ -686,6 +686,6 @@ defmodule CodingAgentFramework.MailboxNowTest do
 
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if :sys.get_state(mailbox).pass == nil, do: {:ok, :passed} end)
+    {:ok, _} = await(fn -> if state_of(mailbox).pass == nil, do: {:ok, :passed} end)
   end
 end

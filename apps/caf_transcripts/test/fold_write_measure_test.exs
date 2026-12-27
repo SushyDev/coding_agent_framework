@@ -47,8 +47,11 @@ defmodule CodingAgentFramework.FoldWriteMeasureTest do
       :trace.process(trace, task.pid, true, [:call, :monotonic_timestamp])
       send(task.pid, :go)
       {whole, _results} = Task.await(task, 600_000)
-      assert_receive {:trace_ts, _, :call, {Store, :transaction, _}, began}, 10_000
-      assert_receive {:trace_ts, _, :return_from, {Store, :transaction, 2}, _, ended}, 10_000
+      assert_receive {:trace_ts, _, :call, {Store, :transaction, _}, began}, scaled(10_000)
+
+      assert_receive {:trace_ts, _, :return_from, {Store, :transaction, 2}, _, ended},
+                     scaled(10_000)
+
       {System.convert_time_unit(ended - began, :native, :microsecond), whole}
     after
       :trace.session_destroy(trace)

@@ -224,7 +224,7 @@ defmodule CodingAgentFramework.LanderTest do
 
     # b1's lander exits: after the grace its lease is released and its row is at place 1.
     leave(pb)
-    assert_receive {:cue, %{ids: [^lease]}}, 2_000
+    assert_receive {:cue, %{ids: [^lease]}}, scaled(2_000)
     assert %{released_by: "hold_grace"} = lease_row(s, lease)
     p3 = held(s, "p3")
 
@@ -247,7 +247,7 @@ defmodule CodingAgentFramework.LanderTest do
 
     Agent.update(clock, &(&1 + 50))
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lander, "b1", {:released, :hold_expired}}, 2_000
+    assert_receive {:lander, "b1", {:released, :hold_expired}}, scaled(2_000)
     assert %{released_by: "hold_expired"} = lease_row(s, lease)
     assert {:refused, {:no_lander, "b1"}} = Scheduler.attach(s, "b1")
     assert_receive {:lander, "b2", {:granted, _}}
@@ -330,7 +330,7 @@ defmodule CodingAgentFramework.LanderTest do
       ExUnit.CaptureLog.capture_log(fn ->
         drain = [scheduler: s, timeout: 30_000, notify: &send(test, &1)]
         start_supervised!({Scheduler.Drain, drain})
-        assert_receive {:reopen, {:ok, :open}}, 30_000
+        assert_receive {:reopen, {:ok, :open}}, scaled(30_000)
       end)
 
     assert log =~ "Scheduler skipped a tick"
@@ -338,7 +338,7 @@ defmodule CodingAgentFramework.LanderTest do
 
     :ok = CodingAgentFramework.Store.let_go(lock)
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lander, "b1", {:granted, _}}, 10_000
+    assert_receive {:lander, "b1", {:granted, _}}, scaled(10_000)
     assert {:queued, _} = Scheduler.request(s, plain("p3"))
   end
 

@@ -212,7 +212,7 @@ defmodule CodingAgentFramework.OwnTestDbsTest do
 
   test "only an agent that ended for good loses its waits", ctx do
     parts = start(ctx.config)
-    ended = :sys.get_state(parts.waits).ended
+    ended = state_of(parts.waits).ended
     row = Table.get(ctx.sessions, ctx.config.workstation, "app-main")
 
     for status <- ~w(running stopped refused) do

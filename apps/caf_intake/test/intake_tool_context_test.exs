@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
+  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
 
   alias CodingAgentFramework.Intake
 
@@ -66,25 +67,27 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     assert %{"hookEventName" => "PostToolUse", "additionalContext" => "Ten chars.\n\nStop."} =
              output(post(intake, call("t1")))
 
-    assert_receive {:take, %{agent: "builder-1", session_id: "s1", room: 9_988} = ask}, 5_000
+    assert_receive {:take, %{agent: "builder-1", session_id: "s1", room: 9_988} = ask},
+                   scaled(5_000)
+
     assert is_integer(ask.until) and ask.timeout > 0
-    assert_receive {:settle, [1], :delivered}, 5_000
+    assert_receive {:settle, [1], :delivered}, scaled(5_000)
 
     # A pass carries the text alone: the tool's output stays as it ran.
     assert %{"additionalContext" => "Stop."} = pass = output(post(intake, call("t2")))
     refute Map.has_key?(pass, "updatedToolOutput")
-    assert_receive {:take, %{room: 10_000}}, 5_000
-    assert_receive {:settle, [1], :delivered}, 5_000
+    assert_receive {:take, %{room: 10_000}}, scaled(5_000)
+    assert_receive {:settle, [1], :delivered}, scaled(5_000)
 
     # A replacement keeps its output and carries the text beside it.
     assert %{"updatedToolOutput" => ^out, "additionalContext" => "Stop."} =
              output(post(intake, call("t4")))
 
-    assert_receive {:settle, [1], :delivered}, 5_000
+    assert_receive {:settle, [1], :delivered}, scaled(5_000)
 
     # Another session: nothing to take, so the pass stays empty, and nothing settles.
     assert %{status: 200, resp_body: ""} = post(intake, call("t3", %{"session_id" => "s2"}))
-    assert_receive {:take, %{session_id: "s2"}}, 5_000
+    assert_receive {:take, %{session_id: "s2"}}, scaled(5_000)
     refute_received {:settle, _, _}
   end
 
@@ -104,7 +107,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     # With `tool_context:` alone a PreToolUse is not held: the take is the PostToolUse's.
     pre = %{"tool_use_id" => "t3", "tool_name" => "Bash", "tool_input" => %{}}
     assert %{status: 200, resp_body: ""} = post(intake, body("PreToolUse", pre))
-    :sys.get_state(intake)
+    state_of(intake)
     refute_received {:take, _}
     assert [_, %{hold: "passed", problem: ~s(["bad_answer","replace"])}] = rows(db)
   end
@@ -121,7 +124,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     assert %{"additionalContext" => "Note."} = output(post(intake, call("t1")))
     other = call("t2", %{"session_id" => "s2"})
     assert %{"additionalContext" => "Note."} = output(post(intake, other))
-    :sys.get_state(intake)
+    state_of(intake)
 
     assert [%{hold: "answered", problem: raised}, %{hold: "answered", problem: unknown}] =
              rows(db)
@@ -140,12 +143,12 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
       start.([tool_context: tool_context(me, waiting_take(me)), tool_deadline: 1_000] ++ agent())
 
     task = Task.async(fn -> post(intake, call("t1")) end)
-    assert_receive {:taking, taker}, 5_000
+    assert_receive {:taking, taker}, scaled(5_000)
     assert %{status: 200, resp_body: ""} = Task.await(task)
     assert [%{hold: "expired"}] = rows(intake, db)
 
     send(taker, :go)
-    assert_receive {:settle, [1], :put_back}, 5_000
+    assert_receive {:settle, [1], :put_back}, scaled(5_000)
   end
 
   # HostNow.tla, rule 4: whoever gave the rows calls them unknown some time past the deadline.
@@ -155,20 +158,20 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     context = tool_context(me, waiting_take(me))
     intake = start.([tool_context: context, tool_deadline: 1_000] ++ agent())
     task = Task.async(fn -> post(intake, call("t1")) end)
-    assert_receive {:taking, taker}, 5_000
+    assert_receive {:taking, taker}, scaled(5_000)
     [%{deadline: deadline}] = rows(db)
 
     # The answer is in its mailbox before the deadline's own message, and it reads both late.
     :sys.suspend(intake)
     mon = Process.monitor(taker)
     send(taker, :go)
-    assert_receive {:DOWN, ^mon, :process, _, _}, 5_000
+    assert_receive {:DOWN, ^mon, :process, _, _}, scaled(5_000)
     Process.send_after(me, :past, max(deadline - System.os_time(:millisecond), 0) + 5)
-    assert_receive :past, 5_000
+    assert_receive :past, scaled(5_000)
     :sys.resume(intake)
 
     assert %{status: 200, resp_body: ""} = Task.await(task)
-    assert_receive {:settle, [1], :put_back}, 5_000
+    assert_receive {:settle, [1], :put_back}, scaled(5_000)
     assert [%{hold: "expired"}] = rows(intake, db)
   end
 
@@ -178,7 +181,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     intake = start.([tool_context: context] ++ agent())
 
     assert %{status: 200, resp_body: ""} = post(intake, call("t1"))
-    :sys.get_state(intake)
+    state_of(intake)
     refute_received {:take, _}
     assert [%{hold: nil}] = rows(db)
 
@@ -187,7 +190,7 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
     assert %{status: 200, resp_body: ""} = post(intake, call("t2", %{"agent_id" => "a1"}))
     refute_received {:take, _}
     assert %{"additionalContext" => "Stop."} = output(post(intake, call("t3")))
-    assert_receive {:settle, [1], :delivered}, 5_000
+    assert_receive {:settle, [1], :delivered}, scaled(5_000)
   end
 
   # ToolContextPutBack: a drain passes the request while the take runs; its answer finds no hold.
@@ -203,10 +206,10 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
       end
     end)
 
-    assert_receive {:taking, taker}, 5_000
+    assert_receive {:taking, taker}, scaled(5_000)
     assert {:ok, %{passed: 1, lost: 0}} = Intake.drain(intake)
     send(taker, :go)
-    assert_receive {:settle, [1], :put_back}, 5_000
+    assert_receive {:settle, [1], :put_back}, scaled(5_000)
   end
 
   # ToolContextPlugGone: the plug ends after the decision came, before it said it was written. The
@@ -224,9 +227,9 @@ defmodule CodingAgentFramework.IntakeToolContextTest do
       end
     end)
 
-    assert_receive {:decided, response}, 5_000
+    assert_receive {:decided, response}, scaled(5_000)
     assert JSON.decode!(response)["hookSpecificOutput"]["additionalContext"] == "Stop."
-    assert_receive {:settle, [1], :unknown}, 5_000
+    assert_receive {:settle, [1], :unknown}, scaled(5_000)
     assert [%{hold: "unknown"}] = rows(intake, db)
   end
 end

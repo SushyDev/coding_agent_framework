@@ -136,7 +136,7 @@ defmodule CodingAgentFramework.CopiesTest do
     args = [lock, program!(:sh), "-c", script, Path.join(holder, "held")]
 
     Task.start(fn ->
-      CodingAgentFramework.Shell.run(host(), program!(:flock), args, timeout: 30_000)
+      CodingAgentFramework.Shell.run(host(), program!(:flock), args, timeout: scaled(30_000))
     end)
 
     {:ok, _} = read_when(Path.join(holder, "held"), "held")
@@ -729,11 +729,11 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :taken} = Copies.take(c.copies, c.local, "r1")
     assert {:refused, {:turn_held, "r1", nil}} = Copies.await_free(c.copies, where(c.local), 100)
     waiter = Task.async(fn -> Copies.await_free(c.copies, where(c.local), scaled(10_000)) end)
-    waiting = fn -> if :sys.get_state(c.copies).waiters != %{}, do: {:ok, :waiting} end
+    waiting = fn -> if state_of(c.copies).waiters != %{}, do: {:ok, :waiting} end
     assert {:ok, :waiting} = await(waiting)
     assert {:ok, :given} = Copies.give_back(c.copies, c.local, "r1")
     assert {:ok, :free} = Task.await(waiter, scaled(1_000))
-    assert :sys.get_state(c.copies).waiters == %{}
+    assert state_of(c.copies).waiters == %{}
   end
 
   test "TurnInMemory: a restart keeps a sync's and a start's turn, and frees the others", c do
@@ -884,7 +884,7 @@ defmodule CodingAgentFramework.CopiesTest do
     assert_receive {:held, ^held, :ok}, scaled(15_000)
     Process.exit(held, :kill)
     # Its end writes nothing, so the wait is on `Copies` having taken it in.
-    seen = fn -> if :sys.get_state(copies).watched == %{}, do: {:ok, :seen}, else: :watched end
+    seen = fn -> if state_of(copies).watched == %{}, do: {:ok, :seen}, else: :watched end
     assert {:ok, :seen} = await(seen)
     # The start may have reached the host: the run's row is settled by a read of it.
     assert {:refused, {:turn_held, "r1", nil}} = Copies.take(copies, c.local, "x")
@@ -905,7 +905,7 @@ defmodule CodingAgentFramework.CopiesTest do
       key = {c.local.programs.host.name, c.local.project, c.local.name}
       # The end is kept, and `Copies` lives on. A state read waits out a busy write under way.
       kept = fn ->
-        case :sys.get_state(c.copies, 30_000) do
+        case :sys.get_state(c.copies, scaled(30_000)) do
           %{ended: %{^key => "r1"}} = s -> {:ok, s}
           _ -> :not_yet
         end
@@ -917,7 +917,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
     :ok = CodingAgentFramework.Store.let_go(hold)
     assert {:ok, :taken} = Copies.take(c.copies, c.local, "r2")
-    assert %{ended: ended} = :sys.get_state(c.copies)
+    assert %{ended: ended} = state_of(c.copies)
     assert ended == %{}
   end
 
@@ -936,7 +936,7 @@ defmodule CodingAgentFramework.CopiesTest do
     {copies, log} =
       ExUnit.CaptureLog.with_log(fn ->
         copies = start_supervised!({Copies, dir: Path.join(c.dir, "local"), programs: programs()})
-        assert %{busy: %{skipped: 1}, settles: [_]} = :sys.get_state(copies, 30_000)
+        assert %{busy: %{skipped: 1}, settles: [_]} = :sys.get_state(copies, scaled(30_000))
         copies
       end)
 

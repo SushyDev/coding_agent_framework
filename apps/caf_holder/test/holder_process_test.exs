@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
   setup do
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, p} = Holder.Process.new(programs(), holder)
     on_exit(fn -> end_recorded(dir) end)
     {:ok, dir: dir, p: p}
@@ -91,7 +91,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     parent = out |> String.trim() |> String.to_integer()
     {gone, 0} = System.cmd(paths.sh, ["-c", "echo $$"])
     gone = gone |> String.trim() |> String.to_integer()
-    opts = [env: paths.env, ps: paths.ps, timeout: 10_000]
+    opts = [env: paths.env, ps: paths.ps, timeout: scaled(10_000)]
 
     assert Holder.Process.parents(host(), [me, gone], opts) == {:ok, %{me => parent}}
     assert Holder.Process.parents(host(), [gone], opts) == {:ok, %{}}
@@ -104,7 +104,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     line = "#{me} (beam) S 1 1 1 0 -1 0 1 0 0 0 0 0 0 0 20 0 1 0 777 1\n"
     File.write!(Path.join([proc, me, "stat"]), line)
     {:ok, paths} = CodingAgentFramework.Programs.take(programs(), [:sh, :ps])
-    opts = [sh: paths.sh, ps: paths.ps, proc: proc, timeout: 10_000]
+    opts = [sh: paths.sh, ps: paths.ps, proc: proc, timeout: scaled(10_000)]
 
     {out, 0} =
       System.cmd(program!(:env), ["LC_ALL=C", "TZ=UTC", paths.ps, "-o", "lstart=", "-p", me])
@@ -187,7 +187,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
   test "an end sends TERM, and the program is dead once its socket goes", %{p: p} = ctx do
     pid = hold!(ctx, "alpha", echo_tail!(ctx.dir))
     {:ok, %{"alpha" => %{record: record}}} = Holder.Process.read(p, ["alpha"])
-    assert {:ok, :ended} = Holder.Process.end_held(p, "alpha", record, 5_000)
+    assert {:ok, :ended} = Holder.Process.end_held(p, "alpha", record, scaled(5_000))
     refute alive?(pid)
     assert {:ok, %{"alpha" => r}} = Holder.Process.read(p, ["alpha"])
     assert Holder.Process.dead?(r)
@@ -206,7 +206,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     pid = hold!(ctx, "waited", echo_tail!(ctx.dir))
     assert {:ok, %{process: :live} = r} = Holder.Process.await_dead(p, "waited", 300)
     refute Holder.Process.dead?(r)
-    waiter = Task.async(fn -> Holder.Process.await_dead(p, "waited", 5_000) end)
+    waiter = Task.async(fn -> Holder.Process.await_dead(p, "waited", scaled(5_000)) end)
     kill(pid)
     assert {:ok, r} = Task.await(waiter, 10_000)
     assert Holder.Process.dead?(r)
@@ -264,7 +264,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     {:ok, text} = read_when(child, ~r/\A\d+\n/)
     sleeper = text |> String.trim() |> String.to_integer()
     {:ok, %{"group" => %{record: record}}} = Holder.Process.read(p, ["group"])
-    assert {:ok, :ended} = Holder.Process.end_held(p, "group", record, 5_000, group: true)
+    assert {:ok, :ended} = Holder.Process.end_held(p, "group", record, scaled(5_000), group: true)
     assert {:ok, :gone} = await(fn -> if alive?(sleeper), do: :alive, else: {:ok, :gone} end)
   end
 
@@ -309,7 +309,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     kill = Path.join(ctx.dir, "kill-eperm")
     File.write!(kill, "#!/bin/sh\necho \"kill: ($3) - Operation not permitted\" >&2\nexit 1\n")
     File.chmod!(kill, 0o755)
-    {:ok, holder} = Holder.new(programs(host(), %{kill: kill}), ctx.dir)
+    {:ok, holder} = Holder.new(programs(host(), %{kill: kill}), ctx.dir, timeout: scaled(5_000))
     {:ok, p} = Holder.Process.new(programs(host(), %{kill: kill}), holder)
 
     pid = hold!(ctx, "alive", echo_tail!(ctx.dir))
@@ -341,7 +341,10 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     assert r.record.pid == leader
 
     assert {:ok, %{group: :live}} = Holder.Process.await_dead(p, "alpha", 300, group: true)
-    waiter = Task.async(fn -> Holder.Process.await_dead(p, "alpha", 5_000, group: true) end)
+
+    waiter =
+      Task.async(fn -> Holder.Process.await_dead(p, "alpha", scaled(5_000), group: true) end)
+
     kill(child, "-KILL")
     assert {:ok, %{group: :gone} = r} = Task.await(waiter, 10_000)
     assert Holder.Process.dead?(r)

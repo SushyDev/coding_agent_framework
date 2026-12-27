@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.HostQuietTest do
     now(ctx, at("07:30"))
     beat(ctx)
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lease, "w1", {:ok, %{host: "host_b"}}}, 5_000
+    assert_receive {:lease, "w1", {:ok, %{host: "host_b"}}}, scaled(5_000)
     assert {:ok, []} = Scheduler.held_hosts(s)
   end
 
@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.HostQuietTest do
 
     # Nothing cues the window's end: the `interval:` tick serves the queue.
     now(ctx, at("07:30"))
-    assert_receive {:lease, "w1", {:ok, %{host: "ws", holder: {"run", "w1"}}}}, 5_000
+    assert_receive {:lease, "w1", {:ok, %{host: "ws", holder: {"run", "w1"}}}}, scaled(5_000)
   end
 
   test "WindowKeepsWork: work granted before a window starts runs on through it", ctx do

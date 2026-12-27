@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.MCPTest do
   doctest CodingAgentFramework.MCP.Renamed
   doctest CodingAgentFramework.MCP, only: [extensions: 3, tools: 1]
 
-  import CodingAgentFramework.TestHost, only: [test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1, test_dir: 0]
 
   alias CodingAgentFramework.{Acts, Grants, MCP, Operator}
   alias CodingAgentFramework.Logins.Secret
@@ -1015,7 +1015,7 @@ defmodule CodingAgentFramework.MCPTest do
     hold = %{"to" => "app-fix", "text" => "hold"}
 
     call = Task.async(fn -> tool(operator, main, "message", hold) end)
-    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, 5_000
+    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, scaled(5_000)
 
     assert {:refused, {:open_calls, ["message"]}} =
              Operator.reconnect_mcp(operator, "app-main", "caf")
@@ -1032,10 +1032,10 @@ defmodule CodingAgentFramework.MCPTest do
 
     # A request process killed in its act: its row stays `called` in this life of the node.
     spawn(fn -> tool(operator, main, "message", hold) end)
-    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, 5_000
+    assert_receive {:message, acting, "app-main", "app-fix", "hold"}, scaled(5_000)
     gone = Process.monitor(acting)
     Process.exit(acting, :kill)
-    assert_receive {:DOWN, ^gone, :process, ^acting, :killed}, 5_000
+    assert_receive {:DOWN, ^gone, :process, ^acting, :killed}, scaled(5_000)
     assert [_] = for(%{tool: "message", state: "called"} = row <- MCP.calls(operator), do: row)
 
     assert {:ok, %{done: :reconnected, server: "caf"}} =
@@ -1056,30 +1056,30 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     caller = staying(operator, %{"to" => "app-fix", "text" => "x"}, writing)
-    assert_receive {:writing, ^caller}, 5_000
+    assert_receive {:writing, ^caller}, scaled(5_000)
     assert calls.() == ["answered"]
 
     assert {:refused, {:open_calls, ["message"]}} =
              Operator.reconnect_mcp(operator, "app-main", "caf")
 
     send(caller, :written)
-    assert_receive {:done, ^caller, {:ok, {:ok, {:queued, 7}}}}, 5_000
+    assert_receive {:done, ^caller, {:ok, {:ok, {:queued, 7}}}}, scaled(5_000)
 
     assert {:ok, %{done: :reconnected, server: "caf"}} =
              Operator.reconnect_mcp(operator, "app-main", "caf")
 
     # The row's `answered` meets a busy store, and the call closes all the same.
     held = staying(operator, %{"to" => "app-fix", "text" => "hold"}, &{:ok, &1})
-    assert_receive {:message, ^held, "app-main", "app-fix", "hold"}, 5_000
+    assert_receive {:message, ^held, "app-main", "app-fix", "hold"}, scaled(5_000)
 
-    path = Path.join(:sys.get_state(operator).dir, "mcp.db")
+    path = Path.join(state_of(operator).dir, "mcp.db")
 
     {:ok, hold} =
       CodingAgentFramework.TestHost.await(fn -> CodingAgentFramework.Store.hold(path) end)
 
     ExUnit.CaptureLog.capture_log(fn ->
       send(held, :go)
-      assert_receive {:done, ^held, {:ok, {:ok, {:queued, 7}}}}, 15_000
+      assert_receive {:done, ^held, {:ok, {:ok, {:queued, 7}}}}, scaled(15_000)
     end)
 
     :ok = CodingAgentFramework.Store.let_go(hold)
@@ -1356,7 +1356,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert %{"ok" => %{"call" => call, "claim" => claim, "outcome" => "message"}} =
              tool(operating, main, "end", %{"agent" => "app-idle", "unreported" => true})
 
-    assert_receive {:fix, pid, "app-main", {:end, :unreported}}, 5_000
+    assert_receive {:fix, pid, "app-main", {:end, :unreported}}, scaled(5_000)
     send(pid, {:answer, {:ok, {:stopped, :unreported}}})
     assert %{"ok" => %{"done" => ["stopped", "unreported"], "claim" => ^claim}} = told(call)
     # The stand-in's state never moves, so its claim settles not_verified, as any end of it.
@@ -1375,7 +1375,7 @@ defmodule CodingAgentFramework.MCPTest do
       assert %{"ok" => %{"call" => call, "outcome" => "message"}} =
                tool(operating, main, "end", Map.put(args, "agent", "app-idle"))
 
-      assert_receive {:fix, pid, "app-main", ^fix}, 5_000
+      assert_receive {:fix, pid, "app-main", ^fix}, scaled(5_000)
       send(pid, {:answer, {:ok, {:stopped, :unreported}}})
       assert %{"ok" => %{"done" => ["stopped", "unreported"]}} = told(call)
     end
@@ -1392,7 +1392,7 @@ defmodule CodingAgentFramework.MCPTest do
     end_by_parent = fn -> tool(operating, main, "end", %{"agent" => "app-idle"}) end
 
     acted = fn answer ->
-      assert_receive {:fix, pid, "app-main", fix}, 5_000
+      assert_receive {:fix, pid, "app-main", fix}, scaled(5_000)
       send(pid, {:answer, answer})
       fix
     end
@@ -1408,7 +1408,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     # The parent's second end acts; while it does, neither end is taken a second time.
     assert %{"ok" => %{"call" => second}} = end_by_parent.()
-    assert_receive {:fix, pid, "app-main", {:end, :unreported}}, 5_000
+    assert_receive {:fix, pid, "app-main", {:end, :unreported}}, scaled(5_000)
     assert end_by_parent.() == %{"refused" => ["claimed", "app-main"]}
 
     assert Operator.end(operating, "app-idle", force: true) ==
@@ -1437,7 +1437,7 @@ defmodule CodingAgentFramework.MCPTest do
   # The outcome an agent's end delivers as its message (F-709), under its call's key, once.
   defp told(call) do
     key = "mcp-call:#{call}"
-    assert_receive {:notify, "app-main", "Outcome of your end call " <> rest, ^key}, 5_000
+    assert_receive {:notify, "app-main", "Outcome of your end call " <> rest, ^key}, scaled(5_000)
     refute_receive {:notify, _, _, ^key}, 100
     [_id, json] = String.split(rest, ": ", parts: 2)
     JSON.decode!(json)

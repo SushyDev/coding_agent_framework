@@ -345,7 +345,7 @@ defmodule CodingAgentFramework.LentTest do
         write!(l.file, login(%{accessToken: @access <> "-2"}))
         assert_receive {:sent, "mac", 2, {:refused, :cut}} = refusal, scaled(5_000)
 
-        clean!([message, refusal, settled(l), :sys.get_status(l.pid), copy()])
+        clean!([message, refusal, settled(l), :sys.get_status(l.pid, scaled(5_000)), copy()])
         clean!(loan(l.db))
 
         # A send that raises, and a process that dies with the copy in its hands.

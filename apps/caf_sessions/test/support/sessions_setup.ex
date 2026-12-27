@@ -50,7 +50,7 @@ defmodule CodingAgentFramework.SessionsSetup do
 
     dtach = Path.join(dir, "d")
     File.mkdir_p!(dtach)
-    {:ok, holder} = Holder.new(programs(), dtach)
+    {:ok, holder} = Holder.new(programs(), dtach, timeout: scaled(5_000))
     me = self()
     clock = start_supervised!({Agent, fn -> System.os_time(:millisecond) end})
     # Stream reads on its own and cues the test, so a test waits on its announced read.

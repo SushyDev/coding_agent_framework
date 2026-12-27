@@ -108,7 +108,7 @@ defmodule CodingAgentFramework.ViewOfRowsMeasureTest do
       t = TrackerSetup.loaded(opts, &start_supervised!({Tracker, &1}))
       parts = [parts: Tree.kinds()]
       named = &for i <- 1..&1, do: {"transcripts:h:a", i}
-      fold = :sys.get_state(t).fold
+      fold = TestHost.state_of(t).fold
       say = &IO.puts("measure #{n} agents: #{&1}: #{&2}")
 
       say.("load", inspect(TestHost.read_load!()))

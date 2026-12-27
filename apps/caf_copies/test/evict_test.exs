@@ -114,7 +114,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     args = [lock, program!(:sh), "-c", script, Path.join(holder, "held")]
 
     Task.start(fn ->
-      CodingAgentFramework.Shell.run(host(), program!(:flock), args, timeout: 30_000)
+      CodingAgentFramework.Shell.run(host(), program!(:flock), args, timeout: scaled(30_000))
     end)
 
     {:ok, _} = read_when(Path.join(holder, "held"), "held")

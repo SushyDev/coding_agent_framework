@@ -174,10 +174,10 @@ defmodule CodingAgentFramework.HeavyTurnTest do
 
     # The slot frees: the landing goes first, then the oldest heavy run it passed.
     ended(ctx, s, "g1")
-    assert_receive {:lease, "l1", {:ok, _}}, 2_000
+    assert_receive {:lease, "l1", {:ok, _}}, scaled(2_000)
     refute_received {:lease, "h1-1", _}
     ended(ctx, s, "l1")
-    assert_receive {:lease, "h1-1", {:ok, _}}, 2_000
+    assert_receive {:lease, "h1-1", {:ok, _}}, scaled(2_000)
     refute_received {:lease, "h2", _}
   end
 
@@ -336,7 +336,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
 
     # The landings' suites stall the CPU: `high`, from the cpu line alone.
     busy_cpu(s, g, 1_000)
-    assert_receive {:cue, %{topic: "scheduler:ws", pressure: :high}}, 2_000
+    assert_receive {:cue, %{topic: "scheduler:ws", pressure: :high}}, scaled(2_000)
     assert %{level: :high, reading: %{file: :cpu}, aged: %{level: :ok}} = Scheduler.pressure(s)
 
     assert {:queued, %{barred: {:pressure, :high, %{file: :cpu, share: share}}}} =
@@ -347,7 +347,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     # Half its wait later, by the clock, the cpu is as busy, and the heavy run is granted when
     # its timer fires.
     busy_cpu(s, g, 1_000)
-    assert_receive {:lease, "h1", {:ok, _}}, 3_000
+    assert_receive {:lease, "h1", {:ok, _}}, scaled(3_000)
     assert %{level: :high} = Scheduler.pressure(s)
 
     # Free memory under 20% holds the next heavy run, aged or not, and is not a landing's gate.
@@ -356,7 +356,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     busy_cpu(s, g, 1_000)
     assert {:ok, _} = Scheduler.request(s, req("l", :landing, slot))
 
-    assert_receive {:lease, "h2", {:refused, {{:memory, reading}, _retry_at}}}, 4_000
+    assert_receive {:lease, "h2", {:refused, {{:memory, reading}, _retry_at}}}, scaled(4_000)
     assert %{file: :meminfo, share: 0.15, threshold: 0.2, landing: true} = reading
 
     assert [%{reason: row}] = for(%{request_id: "h2"} = r <- Scheduler.leases(s), do: r)
@@ -386,6 +386,6 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     assert {:queued, %{barred: {:memory, %{threshold: 0.4, landing: true}}}} =
              Scheduler.request(s, req("h2", :heavy, slot))
 
-    assert_receive {:lease, "h2", {:refused, {{:memory, %{threshold: 0.4}}, _}}}, 2_000
+    assert_receive {:lease, "h2", {:refused, {{:memory, %{threshold: 0.4}}, _}}}, scaled(2_000)
   end
 end

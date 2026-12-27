@@ -67,7 +67,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     send(ctx.sessions, :look)
     assert {:ok, %{name: "w1"}} = Task.await(start, 30_000)
     assert %{status: "running", worktree: "added; not trusted: " <> _} = row(ctx, "w1")
-    assert %{owed: [], pending: %{}} = :sys.get_state(ctx.sessions)
+    assert %{owed: [], pending: %{}} = state_of(ctx.sessions)
   end
 
   test "OwedPast: past the deadline the caller is answered, and the row is decided later", ctx do
@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
                fn ->
                  send(ctx.sessions, :look)
                  Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
-                 :sys.get_state(ctx.sessions, 20_000)
+                 :sys.get_state(ctx.sessions, scaled(20_000))
                  if (r = row(ctx, "late")).status == "running", do: {:ok, r}, else: r
                end,
                20_000
@@ -159,9 +159,9 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     # A cue settles the row first; the look then sends the owed write, which finds it moved on.
     assert {:ok, _} = await(fn -> cued(ctx, "deaf", &(&1.status == "stopped")) end, 20_000)
-    assert [{:stop_late, "deaf", _, _}] = :sys.get_state(ctx.sessions).owed
+    assert [{:stop_late, "deaf", _, _}] = state_of(ctx.sessions).owed
     send(ctx.sessions, :look)
-    assert {:ok, _} = await(fn -> if :sys.get_state(ctx.sessions).owed == [], do: {:ok, []} end)
+    assert {:ok, _} = await(fn -> if state_of(ctx.sessions).owed == [], do: {:ok, []} end)
     assert %{status: "stopped", reason: nil} = row(ctx, "deaf")
   end
 
@@ -369,7 +369,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     :ok = Store.let_go(held)
     send(ctx.sessions, :look)
     assert {:ok, _} = await(fn -> settled(acts, act) end, 10_000)
-    assert %{owed: []} = :sys.get_state(ctx.sessions)
+    assert %{owed: []} = state_of(ctx.sessions)
   end
 
   # `ActsCut.tla` (F-949): the restart met `Acts`' busy store, so its cut is owed. Taken after
@@ -430,7 +430,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     assert {:ok, :gone} = await(gone, 10_000)
 
     start = tree_start(ctx, "w5")
-    %{skipped: before} = Skip.count(:sys.get_state(ctx.sessions, 10_000))
+    %{skipped: before} = Skip.count(:sys.get_state(ctx.sessions, scaled(10_000)))
     # The hold tries once, and a write of this test's own Sessions may hold the lock just then.
     assert {:ok, held} = await(fn -> Store.hold(ctx.db) end, 10_000)
 
@@ -439,7 +439,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
       assert {:ok, [{_ref, {_how, :ok}}]} = owed(ctx)
       Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
 
-      state = :sys.get_state(ctx.sessions, 20_000)
+      state = :sys.get_state(ctx.sessions, scaled(20_000))
       assert %{cued: [:delegates], owed: [{_ref, {_how, :ok}}]} = state
       # Every skip since the hold is in one streak: the owed answer's and the cue's.
       %{skipped: skipped, streak: streak} = Skip.count(state)
@@ -452,7 +452,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
     send(ctx.sessions, :look)
     assert {:ok, %{name: "w5"}} = Task.await(start, 30_000)
     Sessions.cue(ctx.sessions, %{topic: "registry:test:other", ids: []})
-    state = :sys.get_state(ctx.sessions, 20_000)
+    state = :sys.get_state(ctx.sessions, scaled(20_000))
     assert %{cued: [], owed: [], pending: %{}} = state
     assert %{streak: 0} = Skip.count(state)
     assert %{status: "running"} = row(ctx, "w5")
@@ -624,7 +624,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   defp owed(ctx) do
     await(
       fn ->
-        case :sys.get_state(ctx.sessions, 10_000).owed do
+        case :sys.get_state(ctx.sessions, scaled(10_000)).owed do
           [] -> nil
           owed -> {:ok, owed}
         end
@@ -636,13 +636,13 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   defp cued(ctx, name, ready?) do
     _ = Registry.read(ctx.registry)
     Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
-    :sys.get_state(ctx.sessions, 10_000)
+    :sys.get_state(ctx.sessions, scaled(10_000))
     row = row(ctx, name)
     if row && ready?.(row), do: {:ok, row}
   end
 
   defp round_ended(ctx) do
-    case :sys.get_state(ctx.sessions, 10_000) do
+    case :sys.get_state(ctx.sessions, scaled(10_000)) do
       %{repaying: nil} = state -> {:ok, state}
       _ -> nil
     end
@@ -650,7 +650,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
   # The start's process is held: its call waits for the check.
   defp held_start(ctx, name) do
-    case :sys.get_state(ctx.sessions, 10_000).pending[name] do
+    case :sys.get_state(ctx.sessions, scaled(10_000)).pending[name] do
       %{kind: :start, first: _} = pending -> {:ok, pending}
       _ -> nil
     end
@@ -658,7 +658,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
   # The stop's TERM was sent: its call waits for the exit.
   defp stopping(ctx, name) do
-    case :sys.get_state(ctx.sessions).pending[name] do
+    case state_of(ctx.sessions).pending[name] do
       %{kind: :stop} = pending -> {:ok, pending}
       _ -> nil
     end

@@ -395,7 +395,7 @@ defmodule CodingAgentFramework.RepoActsTest do
     gone = spawn(fn -> RepoActs.run(repos, "m2", [{"hold", %{"who" => "b", "for" => "0"}}]) end)
 
     queued = fn ->
-      if :queue.len(:sys.get_state(repos).queue) == 1, do: {:ok, :queued}
+      if :queue.len(TestHost.state_of(repos).queue) == 1, do: {:ok, :queued}
     end
 
     assert {:ok, :queued} = TestHost.await(queued)

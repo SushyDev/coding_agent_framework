@@ -308,7 +308,7 @@ defmodule CodingAgentFramework.RunsTest do
     # The first wrapper holds the one slot until the gate opens; the second queues behind it.
     defp held_and_queued(ctx) do
       gate = Path.join(ctx.dir, "gate")
-      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
       held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
       first = Task.async(fn -> wrapped(ctx.runs, "toolu_a", held) end)
       {:ok, _} = read_when(gate <> ".ran", "held")
@@ -317,7 +317,9 @@ defmodule CodingAgentFramework.RunsTest do
       cmd = ~s('#{Runs.wrapper(ctx.runs)}' heavy toolu_b fix-1 -- 'echo second' 2> '#{err}')
 
       second =
-        Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end)
+        Task.async(fn ->
+          Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(20_000))
+        end)
 
       assert {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
       %{gate: gate, first: first, second: second, err: err}
@@ -326,7 +328,7 @@ defmodule CodingAgentFramework.RunsTest do
     defp kill!(pid) do
       ref = Process.monitor(pid)
       Process.exit(pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, scaled(5_000)
     end
 
     defp wrapped(runs, id, command, timeout \\ 20_000) do
@@ -378,7 +380,7 @@ defmodule CodingAgentFramework.RunsTest do
     test "queued: one line while it waits, then it runs once the slot is free", ctx do
       s = serve(ctx)
       gate = Path.join(ctx.dir, "gate")
-      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
 
       held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
       first = Task.async(fn -> wrapped(ctx.runs, "toolu_a", held) end)
@@ -389,7 +391,9 @@ defmodule CodingAgentFramework.RunsTest do
       cmd = ~s('#{Runs.wrapper(ctx.runs)}' heavy toolu_b fix-1 -- 'echo second' 2> '#{err}')
 
       second =
-        Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end)
+        Task.async(fn ->
+          Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(20_000))
+        end)
 
       assert {:ok, "caf-run: queued (position 1)\n"} =
                read_when(err, "caf-run: queued (position 1)\n")
@@ -504,13 +508,13 @@ defmodule CodingAgentFramework.RunsTest do
          ctx do
       serve(ctx, max_wait: 60_000, plug: [wait: 300, max_wait: 10_000])
       gate = Path.join(ctx.dir, "gate")
-      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
       held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
       first = Task.async(fn -> wrapped(ctx.runs, "toolu_a", held) end)
       {:ok, _} = read_when(gate <> ".ran", "held")
 
       wrapper = Runs.wrapper(ctx.runs)
-      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end
+      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(20_000)) end
       err = Path.join(ctx.dir, "kept.err")
 
       kept =
@@ -560,13 +564,13 @@ defmodule CodingAgentFramework.RunsTest do
     test "a run asked again under its place key keeps its place before a later run", ctx do
       s = serve(ctx, max_wait: 60_000)
       gate = Path.join(ctx.dir, "gate")
-      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
       held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
       first = Task.async(fn -> wrapped(ctx.runs, "toolu_a", held) end)
       {:ok, _} = read_when(gate <> ".ran", "held")
 
       wrapper = Runs.wrapper(ctx.runs)
-      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end
+      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(20_000)) end
 
       ended =
         Task.async(fn ->
@@ -754,7 +758,10 @@ defmodule CodingAgentFramework.RunsTest do
       pid = String.to_integer(System.pid())
       {:ok, start} = CodingAgentFramework.Holder.Process.started(host(), pid, opts)
       other = "Thu Jan  1 00:00:00 1970"
-      {:ok, %{output: gone}} = Shell.run(host(), program!(:sh), ["-c", "echo $$"], timeout: 5_000)
+
+      {:ok, %{output: gone}} =
+        Shell.run(host(), program!(:sh), ["-c", "echo $$"], timeout: scaled(5_000))
+
       # Another program's pid or nobody's: ended either way.
       none = ["#{String.trim(gone)} #{other}" | for(n <- 1..20, do: "#{n} #{other}")]
       keys = ["#{pid} #{start}", "#{pid} #{other}", "no key" | none]
@@ -869,7 +876,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert_received :asked
       assert_received :asked
 
-      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end
+      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: scaled(20_000)) end
       wrapper = Runs.wrapper(ctx.runs)
 
       assert {:ok, %{status: 0, output: open}} =

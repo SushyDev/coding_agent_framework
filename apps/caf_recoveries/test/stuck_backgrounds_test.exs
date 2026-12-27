@@ -39,10 +39,10 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
     # The hung command: a group of its own, as Claude Code spawns each command.
     hold_dir = Path.join(dir, "d")
     File.mkdir_p!(hold_dir)
-    {:ok, holder} = Holder.new(programs(), hold_dir)
+    {:ok, holder} = Holder.new(programs(), hold_dir, timeout: scaled(5_000))
     {:ok, procs} = Holder.Process.new(programs(), holder)
     {:ok, _} = Holder.Process.hold(procs, "bg", [program!(:sleep), "60"])
-    {:ok, %{"bg" => %{record: group}}} = Holder.Process.read(procs, ["bg"], wait: 5_000)
+    {:ok, %{"bg" => %{record: group}}} = Holder.Process.read(procs, ["bg"], wait: scaled(5_000))
     on_exit(fn -> Holder.Process.signal(procs, group, "KILL", group: true) end)
 
     {:ok, table} = Sessions.Table.open(db)
@@ -116,7 +116,8 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
   defp asked(ctx), do: elem(Watch.read(ctx.watch, status: "asked"), 1)
 
   defp dead?(ctx),
-    do: Holder.Process.dead_by(ctx.procs, "bg", System.monotonic_time(:millisecond) + 5_000)
+    do:
+      Holder.Process.dead_by(ctx.procs, "bg", System.monotonic_time(:millisecond) + scaled(5_000))
 
   test "a group quiet for the bound is ended by its record once, and verified by the list", ctx do
     healer = healer!(ctx)
@@ -175,7 +176,7 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
   # A hung command writes nothing, so no cue comes: the interval reads it again (F-189's new-4).
   test "with an interval, it reads by itself, with no cue and no check", ctx do
     _healer = healer!(ctx, interval: 10)
-    assert_receive {:read, %{pid: 7}}, 5_000
+    assert_receive {:read, %{pid: 7}}, scaled(5_000)
     tick(ctx, @quiet)
     key = "stuck_background:app-fix:#{ctx.group.pid}:#{ctx.group.start}"
     # A read after the bound ends the group; the record is written before the signal.
@@ -265,7 +266,7 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
     {:ok, _} = Holder.Process.hold(ctx.procs, "session", run)
 
     {:ok, %{"session" => %{record: record}}} =
-      Holder.Process.read(ctx.procs, ["session"], wait: 5_000)
+      Holder.Process.read(ctx.procs, ["session"], wait: scaled(5_000))
 
     on_exit(fn -> Holder.Process.signal(ctx.procs, record, "KILL", group: true) end)
 

@@ -112,7 +112,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     refute_received {:"$gen_call", _, _}
 
     GenServer.reply(from, {:unknown, :store_busy})
-    read? = fn -> match?(%{jobs: jobs, due: false} when jobs == %{}, :sys.get_state(node)) end
+    read? = fn -> match?(%{jobs: jobs, due: false} when jobs == %{}, state_of(node)) end
     {:ok, _} = await(fn -> if read?.(), do: {:ok, :read} end, scaled(5_000))
     refute_received {:"$gen_call", _, _}
     send(node, :again)
@@ -221,7 +221,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     node = start_node(ctx, stream: me, write: refuse, again_after: 60_000)
     assert_receive :refused, scaled(5_000)
     settled(node)
-    assert :sys.get_state(node).jobs == %{}
+    assert state_of(node).jobs == %{}
     refute_received {:"$gen_call", _, _}
     stop_supervised!(Sessions.Node)
 
@@ -232,7 +232,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
 
     # One that is not taken is given again, but only later.
     GenServer.reply(from, {:unknown, :store_busy})
-    read? = fn -> match?(%{jobs: jobs, due: false} when jobs == %{}, :sys.get_state(node)) end
+    read? = fn -> match?(%{jobs: jobs, due: false} when jobs == %{}, state_of(node)) end
     {:ok, _} = await(fn -> if read?.(), do: {:ok, :read} end, scaled(5_000))
     refute_received {:"$gen_call", _, _}
     send(node, :again)
@@ -557,7 +557,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     # From then on it is asked for once a minute, whatever else makes the node look.
     idle = fn ->
       settled(node)
-      if :sys.get_state(node).jobs == %{}, do: {:ok, :idle}
+      if state_of(node).jobs == %{}, do: {:ok, :idle}
     end
 
     send(act, {:is, held})
@@ -874,7 +874,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert {fact(facts, 3), row(ctx)} == {nil, nil}
 
     File.write!(Path.join(ctx.dir, "mark"), "")
-    :sys.replace_state(node, &put_in(&1.setup.programs, programs()))
+    :sys.replace_state(node, &put_in(&1.setup.programs, programs()), scaled(5_000))
     order(ctx, 4, "end", %{"how" => "now"}, "d1", 1)
     facts = facts_until(ctx, node, &fact(&1, 3))
     gone = Enum.find(facts, &(&1.kind == "gone"))
@@ -912,7 +912,7 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   defp in_state(pid, ok?) do
-    read = fn -> if ok?.(:sys.get_state(pid, 20_000)), do: {:ok, :so} end
+    read = fn -> if ok?.(:sys.get_state(pid, scaled(20_000))), do: {:ok, :so} end
     assert {:ok, _} = await(read, scaled(20_000))
   end
 
@@ -1028,6 +1028,6 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   # It read once with nothing left to do: a look asked for before this was made.
   defp settled(node) do
     :ok = Sessions.Node.look(node)
-    for _ <- 1..2, do: :sys.get_state(node)
+    for _ <- 1..2, do: state_of(node)
   end
 end

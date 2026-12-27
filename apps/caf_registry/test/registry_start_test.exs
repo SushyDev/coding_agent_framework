@@ -222,7 +222,7 @@ defmodule CodingAgentFramework.RegistryStartTest do
 
     File.rm!(session(dir, 1001))
     assert {{1, 0}, _} = read(reg, dir)
-    assert map_size(:sys.get_state(reg).kept.forms) == 47
+    assert map_size(TestHost.state_of(reg).kept.forms) == 47
 
     put(dir, 1001, "100177")
     assert read(reg, dir) == {{2, 1}, known}

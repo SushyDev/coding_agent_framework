@@ -246,7 +246,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
     File.write!(Path.join(c.dir, "go"), "")
     assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
-    assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, 20_000
+    assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, scaled(20_000)
     assert rows_on(c, "a", "c2") == ["c2-1"]
   end
 
@@ -264,7 +264,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     signal(c, "a", "STOP")
     # Past a's expiry and the pool's 600 s bound: lost and released at the same check.
     Agent.update(c.world, &%{&1 | now: &1.now + 800_000})
-    assert_receive {:old, {:unknown, {:lost, ^fence}}}, 10_000
+    assert_receive {:old, {:unknown, {:lost, ^fence}}}, scaled(10_000)
     assert {:ok, %{released_by: "host_lost"}} = released(c, "wait-o1")
     signal(c, "a", "CONT")
     beat(c, "a")
@@ -301,7 +301,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
     # The host's beat expires: the Scheduler marks the lease lost at its next check.
     Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
-    assert_receive {:answer, {:unknown, {:lost, ^fence}}}, 10_000
+    assert_receive {:answer, {:unknown, {:lost, ^fence}}}, scaled(10_000)
     assert %{state: "running", late: "owed"} = row(c, "wait-l1")
     assert %{lost_at: lost, released_at: nil} = lease_of(c, "wait-l1")
     assert is_integer(lost)
@@ -320,7 +320,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     %{lease: fence} = row(c, "wait-h1")
 
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "the operator's", end: true)
-    assert_receive {:answer, {:unknown, {:held, ^fence}}}, 10_000
+    assert_receive {:answer, {:unknown, {:held, ^fence}}}, scaled(10_000)
 
     await(
       fn ->
@@ -395,7 +395,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     # The host cannot end the job, so the mark waits; the beat expires and the lease is lost.
     refute_receive {:answer, _}, 1_000
     Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
-    assert_receive {:answer, {:unknown, {:lost, ^fence}}}, 10_000
+    assert_receive {:answer, {:unknown, {:lost, ^fence}}}, scaled(10_000)
 
     # Past the pool's bound the lease is released `host_lost`: the host is drained.
     Agent.update(c.world, &%{&1 | now: &1.now + 600_000})
@@ -418,7 +418,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert %{state: "running", late: nil} = row(c, "wait-k1")
 
     File.write!(Path.join(c.dir, "go"), "")
-    assert_receive {:answer, {:ok, %{exit: 0}}}, 10_000
+    assert_receive {:answer, {:ok, %{exit: 0}}}, scaled(10_000)
     assert ran?(c, "wait-k1")
     assert {:ok, %{end_asked: nil}} = released(c, "wait-k1")
   end
@@ -443,7 +443,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "b", "the operator's", end: true)
     File.write!(gate, "")
 
-    assert_receive {:answer, {:refused, {:placement, :held}}}, 20_000
+    assert_receive {:answer, {:refused, {:placement, :held}}}, scaled(20_000)
     assert %{state: "refused", reason: "held", host: "b"} = row(c, "m1")
     assert {:ok, %{end_asked: "held"}} = released(c, "m1")
     refute ran?(c, "m1")
@@ -528,7 +528,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     Agent.update(c.world, &%{&1 | now: &1.now + 1_000})
     beat(c, "a")
     Scheduler.cue(c.scheduler, %{topic: "jobs"})
-    assert_receive {:answer, {:ok, %{exit: 0}}}, 20_000
+    assert_receive {:answer, {:ok, %{exit: 0}}}, scaled(20_000)
     assert Enum.sort(rows_on(c, "a", "q")) == ["q-1", "q-2"]
   end
 
@@ -542,7 +542,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     %{lease: fence} = row(c, "wait-cb-1")
     signal(c, "a", "STOP")
     Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
-    assert_receive {:old, {:unknown, {:lost, ^fence}}}, 10_000
+    assert_receive {:old, {:unknown, {:lost, ^fence}}}, scaled(10_000)
     signal(c, "a", "CONT")
     beat(c, "a")
   end
@@ -595,7 +595,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       scaled(5_000)
     )
 
-    assert_receive {:answer, {:refused, {:run_ended, "wait-cb-1"}}}, 20_000
+    assert_receive {:answer, {:refused, {:run_ended, "wait-cb-1"}}}, scaled(20_000)
     assert {:ok, %{host: "a"}} = released(c, "cb-2")
     assert of_run(c, "a", "cb") == ["wait-cb-1"]
     assert {:ok, %{id: "wait-cb-1", state: "exited"}} = Jobs.result(c.jobs, "cb")
@@ -631,7 +631,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     File.write!(Path.join(c.dir, "go"), "")
     assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
     assert {:ok, _} = released(c, "wait-k1")
-    assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, 20_000
+    assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, scaled(20_000)
     assert rows_on(c, "a", "k2") == ["k2-1"]
     assert of_run(c, "a", "k2") == ["k2-1"]
   end
@@ -700,7 +700,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
       # Its send comes too late: refused by the row, and nothing runs on b.
       File.write!(Path.join(c.dir, "go-migrate"), "")
-      assert_receive {:new, {:refused, _}}, 20_000
+      assert_receive {:new, {:refused, _}}, scaled(20_000)
 
       # The older one was held all along, its mark cleared by its host's good beat.
       cleared = fn -> if lease_of(c, "wait-cb-1").lost_at == nil, do: {:ok, :cleared} end
@@ -713,7 +713,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       {:ok, _} = await(waited, scaled(5_000))
       assert {:refused, {:awaited, "wait-cb-1"}} = Jobs.await(c.jobs, "wait-cb-1", [])
       File.write!(Path.join(c.dir, "go"), "")
-      assert_receive {:old, {:ok, %{exit: 0, log: log}}}, 20_000
+      assert_receive {:old, {:ok, %{exit: 0, log: log}}}, scaled(20_000)
       assert String.starts_with?(log, Path.join(c.dir, "a") <> "/")
 
       assert %{state: "exited", late: nil, stale: nil} = row(c, "wait-cb-1")
@@ -733,7 +733,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       assert %{state: "exited", stale: nil} = settled(c, "wait-cb-1")
 
       File.write!(Path.join(c.dir, "go-migrate"), "")
-      assert_receive {:new, {:refused, {:run_ended, "wait-cb-1"}}}, 20_000
+      assert_receive {:new, {:refused, {:run_ended, "wait-cb-1"}}}, scaled(20_000)
       assert %{state: "refused", reason: "run_ended", began: nil} = row(c, "cb-2")
       assert {:ok, _} = released(c, "cb-2")
       refute ran?(c, "cb-2")
@@ -759,7 +759,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       assert %{late: "owed"} = row(c, "wait-cb-1")
 
       File.write!(Path.join(c.dir, "go-migrate"), "")
-      assert_receive {:new, {:ok, %{exit: 0}}}, 20_000
+      assert_receive {:new, {:ok, %{exit: 0}}}, scaled(20_000)
       %{lease: newer} = row(c, "cb-2")
       assert %{state: "lost", late: "stale", stale: ^newer} = row(c, "wait-cb-1")
       assert {:ok, %{id: "cb-2"}} = Jobs.result(c.jobs, "cb")
@@ -779,7 +779,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       assert {:ok, %{state: "lost", stale: nil}} = await(told, scaled(5_000))
       assert {:ok, %{id: "wait-cb-1"}} = Jobs.result(c.jobs, "cb")
       File.write!(Path.join(c.dir, "go-migrate"), "")
-      assert_receive {:new, {:refused, _}}, 20_000
+      assert_receive {:new, {:refused, _}}, scaled(20_000)
       refute ran?(c, "cb-2")
     end
 
@@ -789,7 +789,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       assert %{state: "running", cancel: nil} = row(c, "wait-cb-1")
 
       File.write!(Path.join(c.dir, "go-migrate"), "")
-      assert_receive {:new, {:ok, %{exit: 0}}}, 20_000
+      assert_receive {:new, {:ok, %{exit: 0}}}, scaled(20_000)
       %{lease: newer} = row(c, "cb-2")
       assert {:refused, {:sent, "exited"}} = Jobs.withdraw(c.jobs, "cb-2")
 
@@ -820,7 +820,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       cleared = fn -> if lease_of(c, "wait-m1").lost_at == nil, do: {:ok, :cleared} end
       assert {:ok, _} = await(cleared, scaled(5_000))
       File.write!(Path.join(c.dir, "go"), "")
-      assert_receive {:answer, {:ok, %{exit: 0}}}, 10_000
+      assert_receive {:answer, {:ok, %{exit: 0}}}, scaled(10_000)
     end
   end
 

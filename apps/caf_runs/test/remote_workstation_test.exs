@@ -94,7 +94,7 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
       pre.(Map.put(event, :tool_input, %{"command" => command}))
 
     sh = "cd '#{c.wt}' && #{line}"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(90_000))
   end
 
   test "GrantWs: a pool run granted the workstation runs in the worktree, with no ssh", c do

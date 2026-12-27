@@ -21,11 +21,11 @@ defmodule CodingAgentFramework.LinkBusyTest do
     # The file has its tables, so the open itself needs no lock: only the row's transaction does.
     held = held(pair)
     pair = run(pair, :link)
-    assert %{side: nil} = :sys.get_state(pair.link)
+    assert %{side: nil} = TestHost.state_of(pair.link)
     assert Link.write(pair.link, [row("start")]) == @busy
     assert Link.status(pair.link) == @busy
     assert Link.connect(pair.link, self()) == @busy
-    assert %{side: nil, carrier: nil} = :sys.get_state(pair.link)
+    assert %{side: nil, carrier: nil} = TestHost.state_of(pair.link)
 
     :ok = Store.let_go(held)
     assert {:ok, [1]} = Link.write(pair.link, [row("start")])
@@ -42,7 +42,7 @@ defmodule CodingAgentFramework.LinkBusyTest do
     passed = fn _, _ -> {:ok, [], [], %{}} end
     given = given ++ [apply: none, lost: none, passed: passed]
     link = start_supervised!(%{id: :link, start: {Link, :start_link, [given]}})
-    assert %{side: nil} = :sys.get_state(link)
+    assert %{side: nil} = TestHost.state_of(link)
     :ok = Store.let_go(held)
     assert {:ok, %{state: :down, written: 0}} = Link.status(link)
   end

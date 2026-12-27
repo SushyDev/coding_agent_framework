@@ -119,7 +119,7 @@ defmodule CodingAgentFramework.Runs.KeptCancelTest do
 
   defp signal(c, name) do
     args = [name, "--", "-" <> c.pgid]
-    assert {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), args, timeout: 5_000)
+    assert {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), args, timeout: scaled(5_000))
   end
 
   defp marks(cancels), do: cancels |> File.ls!() |> Enum.map(&Runs.mark/1)

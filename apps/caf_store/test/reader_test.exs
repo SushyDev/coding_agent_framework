@@ -226,10 +226,10 @@ defmodule CodingAgentFramework.ReaderTest do
       ExUnit.CaptureLog.capture_log(fn ->
         state = Reader.tick(__MODULE__, %{interval: 1, reads: 0}, read)
         assert %{reads: 0, busy: %{skipped: 1, streak: 1}} = state
-        assert_receive :tick, 5_000
+        assert_receive :tick, TestHost.scaled(5_000)
         state = Reader.tick(__MODULE__, state, read)
         assert %{reads: 0, busy: %{skipped: 2, streak: 2}} = state
-        assert_receive :tick, 5_000
+        assert_receive :tick, TestHost.scaled(5_000)
         send(self(), {:state, state})
       end)
 
@@ -241,7 +241,7 @@ defmodule CodingAgentFramework.ReaderTest do
     :ok = Store.let_go(held)
     assert_received {:state, state}
     assert %{reads: 1, busy: %{skipped: 2, streak: 0}} = Reader.tick(__MODULE__, state, read)
-    assert_receive :tick, 5_000
+    assert_receive :tick, TestHost.scaled(5_000)
     assert {:ok, %{read_at: 7, rows: [%{file: "f", v: "1"}]}} = Reader.rows(@meta, db, opts("a"))
   end
 

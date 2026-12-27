@@ -36,7 +36,10 @@ defmodule CodingAgentFramework.LoginWindowTest do
 
   setup do
     dir = test_dir()
-    {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
+
+    {:ok, server} =
+      CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")}, timeout: scaled(5_000))
+
     on_exit(fn -> Tmux.kill_server(server) end)
     script = Path.join(dir, "claude-login.sh")
     File.write!(script, @stand_in)
@@ -366,7 +369,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
     {:ok, db} = Table.open(ctx.opts[:db])
     tables = Store.query(db, "SELECT name FROM sqlite_master WHERE type = 'table'", [])
     stored = inspect(for [t] <- tables, do: Store.query(db, "SELECT * FROM #{t}", []))
-    status = inspect(:sys.get_status(ctx.logins))
+    status = inspect(:sys.get_status(ctx.logins, scaled(5_000)))
 
     Process.flag(:trap_exit, true)
 

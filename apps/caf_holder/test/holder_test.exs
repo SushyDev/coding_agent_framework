@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.HolderTest do
 
   setup do
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, dir: dir, holder: holder}
   end
 
@@ -149,7 +149,7 @@ defmodule CodingAgentFramework.HolderEnvTest do
     end)
 
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, dir: dir, holder: holder}
   end
 
@@ -180,7 +180,7 @@ defmodule CodingAgentFramework.HolderEnvTest do
     # SHLVL); the held process has those and the allowed ones, and nothing else.
     {:ok, %{status: 0, output: plain}} =
       Shell.run(host(), program!(:env), ["-i", program!(:sh), "-c", program!(:env)],
-        timeout: 5_000
+        timeout: scaled(5_000)
       )
 
     own = plain |> parse() |> Map.keys()

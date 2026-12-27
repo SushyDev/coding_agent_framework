@@ -90,13 +90,13 @@ defmodule CodingAgentFramework.WatchPaneTest do
     assert {:ok, _} = CodingAgentFramework.watch_pane(a, "app-main")
 
     assert_receive %{event: "pane.activity", agent: "app-main", session: "s-app-main"} = seen,
-                   10_000
+                   scaled(10_000)
 
     assert %{state: :working, verb: "Ionizing"} = seen
 
     other = forwarder()
     assert {:ok, _} = CodingAgentFramework.watch_pane(b, "app-main", other)
-    assert_receive {:forwarded, %{agent: "app-main", state: :idle, why: nil}}, 10_000
+    assert_receive {:forwarded, %{agent: "app-main", state: :idle, why: nil}}, scaled(10_000)
 
     # Each is told only of its own tree's pane.
     refute_received %{event: "pane.activity", state: :idle}
@@ -114,11 +114,11 @@ defmodule CodingAgentFramework.WatchPaneTest do
     pane(ctx, ctx.a, "app-main", "2.1.322", ["--screen", "running"])
 
     assert {:ok, _} = CodingAgentFramework.watch_pane(a, "app-main")
-    assert_receive %{state: :unreadable, why: "unknown_release"}, 10_000
+    assert_receive %{state: :unreadable, why: "unknown_release"}, scaled(10_000)
 
     {:ok, db} = Table.open(Config.path(ctx.a.config, "caf.db"))
     Table.update(db, id, release: "2.1.322")
-    assert_receive %{state: :working, verb: "Ionizing", session: "s-app-main"}, 10_000
+    assert_receive %{state: :working, verb: "Ionizing", session: "s-app-main"}, scaled(10_000)
   end
 
   # The `PaneWatch` keeps its subscriptions in memory: its restart drops them, the `:DOWN` of the
@@ -134,7 +134,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
 
     assert {:ok, watch} = CodingAgentFramework.watch_pane(a, "app-main")
     assert watch == parts.pane_watch
-    assert_receive %{event: "pane.activity", state: :working}, 10_000
+    assert_receive %{event: "pane.activity", state: :working}, scaled(10_000)
 
     ref = Process.monitor(watch)
     Process.exit(watch, :kill)
@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
     # Until the new one is up, the call answers `{:unknown, _}`, and the subscriber tries again.
     assert {:ok, new} = await(fn -> CodingAgentFramework.watch_pane(a, "app-main") end)
     assert new != watch
-    assert_receive %{event: "pane.activity", state: :working}, 10_000
+    assert_receive %{event: "pane.activity", state: :working}, scaled(10_000)
 
     now = CodingAgentFramework.parts(sup)
     assert now.pane_watch == new
@@ -162,7 +162,7 @@ defmodule CodingAgentFramework.WatchPaneTest do
 
     for name <- ~w(app-gone app-done app-new) do
       assert {:ok, _} = CodingAgentFramework.watch_pane(a, name)
-      assert_receive %{agent: ^name, state: :unreadable, why: "not_located"}, 10_000
+      assert_receive %{agent: ^name, state: :unreadable, why: "not_located"}, scaled(10_000)
     end
 
     assert {:refused, :no_instance} = CodingAgentFramework.watch_pane("no-such", "app-main")

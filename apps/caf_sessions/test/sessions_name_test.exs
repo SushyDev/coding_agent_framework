@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.SessionsNameTest do
   defp read(ctx) do
     assert {:ok, _} = Registry.read(ctx.registry)
     Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
-    assert %{} = :sys.get_state(ctx.sessions, 10_000)
+    assert %{} = :sys.get_state(ctx.sessions, scaled(10_000))
   end
 
   defp row(ctx, name \\ "m-one"), do: Table.get(ctx.table, "test", name)

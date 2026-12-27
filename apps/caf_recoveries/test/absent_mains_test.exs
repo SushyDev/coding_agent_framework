@@ -184,7 +184,7 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     opts = [agents: ctx.agents, acts: ctx.acts, watch: ctx.watch, host: "test", clock: ctx.clock]
     opts = [mains_db: ctx.db] ++ opts
     {:ok, cut} = AbsentMains.start_link([resume: held] ++ opts)
-    assert_receive {:holding, "app-epic"}, 5_000
+    assert_receive {:holding, "app-epic"}, scaled(5_000)
 
     assert {:ok, [%{id: id, status: "claimed", detail: detail}]} =
              Acts.rows(ctx.acts, actor: "sam", act: "resume")

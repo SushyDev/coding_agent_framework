@@ -18,7 +18,10 @@ defmodule CodingAgentFramework.RepoActs.SpecTest do
     assert Shell.run(host, sh, ["-c", "true"], timeout: 1_000, cd: TestHost.program!(:sh)) ==
              {:refused, {:cd, :not_dir}}
 
-    assert Shell.run(host, sh, ["-c", "printf abcdef"], timeout: 5_000, max_output: 3) ==
+    assert Shell.run(host, sh, ["-c", "printf abcdef"],
+             timeout: TestHost.scaled(5_000),
+             max_output: 3
+           ) ==
              {:ok, %{status: 0, output: "def"}}
   end
 

@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.SettingsTest do
   use ExUnit.Case, async: true
   doctest CodingAgentFramework.Settings.Table
 
-  import CodingAgentFramework.TestHost, only: [scaled: 1, test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [state_of: 1, scaled: 1, test_dir: 0]
   import ExUnit.CaptureLog
 
   alias CodingAgentFramework.{Accounts, Intake, Sessions, Settings, Store}
@@ -150,7 +150,7 @@ defmodule CodingAgentFramework.SettingsTest do
 
   # The part has run every pass its cues asked for.
   defp settled(part) do
-    s = :sys.get_state(part)
+    s = state_of(part)
 
     if s.pass do
       ref = Process.monitor(s.pass.pid)
@@ -253,7 +253,7 @@ defmodule CodingAgentFramework.SettingsTest do
     assert Table.answers(ctx.at) == {:ok, %{}}
     Settings.cue(part, %{topic: "intake:other:work", ids: [1]})
     Settings.cue(part, %{topic: "intake:ws:work:waiters", ids: ["s-far"]})
-    assert :sys.get_state(part).pass == nil
+    assert state_of(part).pass == nil
   end
 
   test "the project's file and a person's own hook are read from the disk", ctx do

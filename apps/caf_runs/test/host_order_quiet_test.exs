@@ -85,7 +85,10 @@ defmodule CodingAgentFramework.Runs.HostOrderQuietTest do
     assert line =~ "--host 'host_a'"
     {out, err} = {Path.join(c.wt, id <> ".out"), Path.join(c.wt, id <> ".err")}
     sh = "cd '#{c.wt}' && #{line} > '#{out}' 2> '#{err}'"
-    {:ok, %{status: status}} = Shell.run(host(), program!(:sh), ["-c", sh], timeout: 40_000)
+
+    {:ok, %{status: status}} =
+      Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(40_000))
+
     {status, File.read!(out), File.read!(err)}
   end
 

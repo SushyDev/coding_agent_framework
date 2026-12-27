@@ -1,0 +1,68 @@
+defmodule CodingAgentFramework.BoundsGateTest do
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.BoundsGate
+
+  doctest CodingAgentFramework.BoundsGate
+
+  defp found(source, bound \\ "assert_receive_timeout: scaled(5_000)") do
+    helper = {"test/test_helper.exs", Code.string_to_quoted!("ExUnit.start(#{bound})")}
+    file = {"test/a_test.exs", Code.string_to_quoted!(source)}
+
+    for {:fixed_bound, "test/a_test.exs", line, call} <- BoundsGate.check([helper, file]),
+        do: {line, call}
+  end
+
+  test "a wait with no bound or a bare one is named with its line" do
+    source = """
+    :sys.get_state(part)
+    :sys.get_state(part, 10_000)
+    part |> :sys.get_state()
+    part |> :sys.get_state(10_000) |> Map.get(:row)
+    :sys.replace_state(part, & &1)
+    :sys.get_status(part)
+    assert_receive {:done, _}, 5_000
+    assert_receive {:done, _}, 5_000, "no end"
+    assert_receive {:done, _}, @hold
+    :sys.get_state(part, 2 * @hold + 1_000)
+    """
+
+    assert found(source) == [
+             {1, :get_state},
+             {2, :get_state},
+             {3, :get_state},
+             {4, :get_state},
+             {5, :replace_state},
+             {6, :get_status},
+             {7, :assert_receive},
+             {8, :assert_receive},
+             {9, :assert_receive},
+             {10, :get_state}
+           ]
+  end
+
+  test "a scaled bound, one named as the test's subject and a refute pass" do
+    source = """
+    state_of(part)
+    :sys.get_state(part, scaled(10_000))
+    part |> :sys.get_state(TestHost.scaled(10_000))
+    :sys.replace_state(part, & &1, scaled(5_000))
+    assert_receive {:done, _}, scaled(5_000), "no end"
+    assert_receive {:done, _}, scaled(@hold) + 1_000
+    assert_receive {:done, _}, @subject_answer
+    refute_receive {:done, _}, 200
+    """
+
+    assert found(source) == []
+  end
+
+  test "a receive with no bound passes only where the suite's own bound is scaled" do
+    assert found("assert_receive :done") == []
+
+    assert found("assert_receive :done", "assert_receive_timeout: 5_000") == [
+             {1, :assert_receive}
+           ]
+
+    assert found("assert_receive :done", "trace: true") == [{1, :assert_receive}]
+  end
+end

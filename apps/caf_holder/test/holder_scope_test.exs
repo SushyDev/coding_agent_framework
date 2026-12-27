@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.HolderScopeTest do
       exit 1
       """)
 
-    {:ok, h} = Holder.new(scoped_programs(failing), dir)
+    {:ok, h} = Holder.new(scoped_programs(failing), dir, timeout: scaled(5_000))
 
     assert {:refused, {:scope, "Failed to connect" <> _}} =
              Holder.hold(h, "alpha", [program!(:cat)])
@@ -63,7 +63,7 @@ defmodule CodingAgentFramework.HolderScopeTest do
       exit 1
       """)
 
-    {:ok, h} = Holder.new(scoped_programs(loaded), dir)
+    {:ok, h} = Holder.new(scoped_programs(loaded), dir, timeout: scaled(5_000))
     unit = Holder.unit(h, "alpha")
     assert {:refused, {:scope_loaded, ^unit}} = Holder.hold(h, "alpha", [program!(:cat)])
     assert {:ok, :absent} = Holder.state(h, "alpha")
@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.HolderScopeTest do
       exec "$@"
       """)
 
-    {:ok, h} = Holder.new(scoped_programs(passing), dir)
+    {:ok, h} = Holder.new(scoped_programs(passing), dir, timeout: scaled(5_000))
     pids = Path.join(dir, "alpha.pids")
     script = ~s(echo "$$" > "$0.tmp" && #{program!(:mv)} "$0.tmp" "$0"; #{echo_tail!(dir)})
     on_exit(fn -> end_recorded(dir) end)
@@ -102,11 +102,15 @@ defmodule CodingAgentFramework.HolderScopeTest do
     free = stand_in(dir, "free", record <> "echo not-found\n")
     broken = stand_in(dir, "broken", record <> "echo 'Failed to connect to bus' >&2\nexit 1\n")
 
-    {:ok, h} = Holder.new(scoped_programs("/usr/bin/systemd-run", free), dir)
+    {:ok, h} =
+      Holder.new(scoped_programs("/usr/bin/systemd-run", free), dir, timeout: scaled(5_000))
+
     {:ok, p} = Holder.Process.new(scoped_programs("/usr/bin/systemd-run", free), h)
     assert {:ok, :not_loaded} = Holder.Process.settle_scope(p, "alpha")
 
-    {:ok, h} = Holder.new(scoped_programs("/usr/bin/systemd-run", broken), dir)
+    {:ok, h} =
+      Holder.new(scoped_programs("/usr/bin/systemd-run", broken), dir, timeout: scaled(5_000))
+
     {:ok, p} = Holder.Process.new(scoped_programs("/usr/bin/systemd-run", broken), h)
 
     assert {:unknown, {:scope_read, "load Failed to connect to bus"}} =
@@ -116,7 +120,7 @@ defmodule CodingAgentFramework.HolderScopeTest do
     assert unit == Holder.unit(h, "alpha") <> ".scope"
     refute File.read!(calls) =~ "stop"
 
-    {:ok, plain} = Holder.new(programs(), dir)
+    {:ok, plain} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, p} = Holder.Process.new(programs(), plain)
     assert {:ok, :unscoped} = Holder.Process.settle_scope(p, "alpha")
   end
@@ -161,7 +165,7 @@ defmodule CodingAgentFramework.HolderSystemdTest do
   end
 
   test "stopping the app's unit ends an unscoped holder", %{dir: dir, systemd: systemd} do
-    {:ok, h} = Holder.new(programs(), dir)
+    {:ok, h} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {child, unit} = hold_in_unit!(h, dir, systemd)
 
     stop!(systemd, unit)
@@ -173,7 +177,9 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     host = Host.local("test", program!(:kill), scope: :systemd_user)
 
     {:ok, h} =
-      Holder.new(programs(host, %{systemd_run: systemd.run, systemctl: systemd.ctl}), dir)
+      Holder.new(programs(host, %{systemd_run: systemd.run, systemctl: systemd.ctl}), dir,
+        timeout: scaled(5_000)
+      )
 
     {child, unit} = hold_in_unit!(h, dir, systemd)
 
@@ -195,7 +201,12 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     )
 
     File.chmod!(real, 0o755)
-    {:ok, h} = Holder.new(programs(host, %{systemd_run: real, systemctl: systemd.ctl}), dir)
+
+    {:ok, h} =
+      Holder.new(programs(host, %{systemd_run: real, systemctl: systemd.ctl}), dir,
+        timeout: scaled(5_000)
+      )
+
     unit = Holder.unit(h, "alpha")
     on_exit(fn -> SystemdUser.run(systemd, systemd.ctl, ["--user", "stop", unit <> ".scope"]) end)
     on_exit(fn -> end_recorded(dir) end)
@@ -242,7 +253,7 @@ defmodule CodingAgentFramework.HolderSystemdTest do
 
     argv = [program!(:sh), "-c", left, Path.join(dir, "child.sh"), child_file]
     assert {:ok, _} = Holder.Process.hold(p, "alpha", argv)
-    assert {:ok, reading} = Holder.Process.await_dead(p, "alpha", 5_000)
+    assert {:ok, reading} = Holder.Process.await_dead(p, "alpha", scaled(5_000))
     assert Holder.Process.dead?(reading)
     child = String.to_integer(String.trim(File.read!(child_file)))
     assert alive?(child)
@@ -264,7 +275,10 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     {_h, p, unit} = real_holder!(dir, systemd)
 
     assert {:ok, socket} = Holder.Process.hold(p, "alpha", [program!(:sleep), "600"])
-    assert {:ok, %{"alpha" => %{process: :live}}} = Holder.Process.read(p, ["alpha"], wait: 5_000)
+
+    assert {:ok, %{"alpha" => %{process: :live}}} =
+             Holder.Process.read(p, ["alpha"], wait: scaled(5_000))
+
     assert {:refused, {:live, "alpha"}} = Holder.Process.settle_scope(p, "alpha")
 
     File.rm!(socket)
@@ -279,7 +293,7 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     run = bus(dir, "systemd-run", systemd.run, systemd)
     ctl = bus(dir, "systemctl", systemd.ctl, systemd)
     programs = programs(host, %{systemd_run: run, systemctl: ctl})
-    {:ok, h} = Holder.new(programs, dir)
+    {:ok, h} = Holder.new(programs, dir, timeout: scaled(5_000))
     {:ok, p} = Holder.Process.new(programs, h)
     unit = Holder.unit(h, "alpha")
     on_exit(fn -> SystemdUser.run(systemd, systemd.ctl, ["--user", "stop", unit <> ".scope"]) end)

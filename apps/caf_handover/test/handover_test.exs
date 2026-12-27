@@ -241,7 +241,7 @@ defmodule CodingAgentFramework.HandoverTest do
       Handover.cue(pid, %{topic: "registry:ws:w", ids: []})
 
       skipped = fn ->
-        case :sys.get_state(pid, 30_000) do
+        case :sys.get_state(pid, scaled(30_000)) do
           %{busy: %{streak: 1}, timer: t} = s when t != nil -> {:ok, s}
           _ -> :not_yet
         end

@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
 
       assert HooksSilent.check(pid) == {:unknown, :store_busy}
       send(pid, :tick)
-      assert %{busy: %{skipped: 0}} = :sys.get_state(pid, 10_000)
+      assert %{busy: %{skipped: 0}} = :sys.get_state(pid, scaled(10_000))
       assert {:ok, []} = Watch.read(ctx.watch, kind: "hooks_silent")
 
       :ok = Store.let_go(held)
@@ -178,7 +178,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
   # call written before the last of them. A call trace on the detector counts its checks.
   test "a thousand queued checks are one check, which finds the last check's call", ctx do
     pid = ctx.detector
-    _ = :sys.get_state(pid)
+    _ = state_of(pid)
     :erlang.trace_pattern({HooksSilent, :check_now, 1}, true, [:local])
     on_exit(fn -> :erlang.trace_pattern({HooksSilent, :check_now, 1}, false, [:local]) end)
     1 = :erlang.trace(pid, true, [:call])
@@ -190,7 +190,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
     send(pid, :check)
     :ok = :sys.resume(pid)
 
-    _ = :sys.get_state(pid)
+    _ = state_of(pid)
     assert checks(pid) == 1
     assert {:ok, [%{status: "open"}]} = Watch.read(ctx.watch, kind: "hooks_silent")
   end
@@ -201,7 +201,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
   test "a check whose write a busy store refused checks again by a timer, with no cue", ctx do
     stop_supervised!(HooksSilent)
     pid = start_supervised!({HooksSilent, ctx.opts ++ [again_after: 50]})
-    _ = :sys.get_state(pid)
+    _ = state_of(pid)
     call(ctx, "tu-1", @t0)
     tick(ctx, @bound)
 
@@ -209,7 +209,7 @@ defmodule CodingAgentFramework.HooksSilentTest do
       await(fn -> CodingAgentFramework.Store.hold(Path.join(Path.dirname(ctx.path), "w.db")) end)
 
     send(pid, :check)
-    _ = :sys.get_state(pid, 10_000)
+    _ = :sys.get_state(pid, scaled(10_000))
     :ok = CodingAgentFramework.Store.let_go(held)
 
     assert {:ok, [%{status: "open"}]} =

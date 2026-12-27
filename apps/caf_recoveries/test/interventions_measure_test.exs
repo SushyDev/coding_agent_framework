@@ -77,7 +77,7 @@ defmodule CodingAgentFramework.InterventionsMeasureTest do
     # The start's own check runs before or after this call; both are over before the next.
     first = check(reader, transcripts, [])
     report("the first check after a start", [first])
-    _ = :sys.get_state(reader, 3_000_000)
+    _ = :sys.get_state(reader, scaled(3_000_000))
     report("nothing new", for(_ <- 1..@rounds, do: check(reader, transcripts, [])))
 
     report(

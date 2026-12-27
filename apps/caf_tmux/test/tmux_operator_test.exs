@@ -17,7 +17,10 @@ defmodule CodingAgentFramework.TmuxOperatorTest do
     dir = test_dir()
     socket = Path.join(dir, "tmux.sock")
     host = Host.local("test", program!(:kill))
-    {:ok, server} = CLI.new(programs(host), {:socket, socket}, operator: "nobody")
+
+    {:ok, server} =
+      CLI.new(programs(host), {:socket, socket}, operator: "nobody", timeout: scaled(5_000))
+
     # The test owns this server; it ends it and its socket file whatever the test did.
     on_exit(fn -> Tmux.kill_server(server) end)
     {:ok, server: server, socket: socket}

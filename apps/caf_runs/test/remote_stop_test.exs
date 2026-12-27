@@ -138,7 +138,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
       pre.(Map.put(event, :tool_input, %{"command" => command}))
 
     sh = "cd '#{c.wt}' && #{line} 2> '#{err}'"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
   end
 
   defp lease(c, id) do
@@ -149,7 +149,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
        c do
     tree(c)
     gate = Path.join(c.dir, "gate")
-    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     err = Path.join(c.dir, "s1.err")
     command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo after)
     run = Task.async(fn -> wrapped(c, "toolu_s1", command, err) end)

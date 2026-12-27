@@ -86,7 +86,7 @@ defmodule CodingAgentFramework.Real.MCPListenerGapTest do
     down = fn -> down(port, log, t0) end
 
     step("0, the test's listener takes the tree's port", fn ->
-      sup = :sys.get_state(ctx.run).sup
+      sup = TestHost.state_of(ctx.run).sup
       assert :ok = Supervisor.terminate_child(sup, :mcp_http)
       up.()
     end)

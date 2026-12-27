@@ -76,7 +76,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
     assert line =~ "--host 'box'"
     line = String.replace(line, "--host 'box'", "#{flags} --host 'box'")
     sh = "cd '#{c.wt}' && #{env}#{line} 2>&1"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(60_000))
   end
 
   test "a job past its --timeout is ended by the host, and the line names the timeout", c do
@@ -131,7 +131,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
     form = Enum.flat_map(fields, fn {k, v} -> ["--data-urlencode", "#{k}=#{v}"] end)
     header = ["-H", "x-caf-secret: #{c.secret}", "http://127.0.0.1:#{c.port}/runs"]
     args = ["-sN", "--max-time", "30"] ++ form ++ header
-    {:ok, %{output: out}} = Shell.run(host(), program!(:curl), args, timeout: 40_000)
+    {:ok, %{output: out}} = Shell.run(host(), program!(:curl), args, timeout: scaled(40_000))
     out |> String.split("\n", trim: true) |> List.last()
   end
 

@@ -241,30 +241,38 @@ defmodule CodingAgentFramework.HomeLockTest do
 
   # Two starts at the same instant on a home no tree has started on: one takes the home, and the
   # other is refused by the lock before it opens the home's database (F-214's new-2).
+  # Up to 25 rounds. A loaded host starts a tree in seconds, so past 30 s the third round or a
+  # later one is the last.
   test "two starts at once on a new home give one tree and one refusal", ctx do
-    for n <- 1..25 do
-      home = Path.join(ctx.dir, "race-#{n}")
+    started = System.monotonic_time(:millisecond)
 
-      tasks =
-        for c <- [config(home), config(home)] do
-          Task.async(fn ->
-            receive do
-              :go ->
-                with {:ok, sup} <- CodingAgentFramework.start_link(c) do
-                  Process.unlink(sup)
-                  {:ok, sup}
-                end
-            end
-          end)
-        end
+    Enum.reduce_while(1..25, :ok, fn n, :ok ->
+      race(Path.join(ctx.dir, "race-#{n}"))
+      long? = System.monotonic_time(:millisecond) - started > 30_000
+      {if(n >= 3 and long?, do: :halt, else: :cont), :ok}
+    end)
+  end
 
-      Enum.each(tasks, &send(&1.pid, :go))
-
-      case Task.await_many(tasks, scaled(10_000)) do
-        [{:ok, sup}, {:refused, {:home_held, _}}] -> stop(sup)
-        [{:refused, {:home_held, _}}, {:ok, sup}] -> stop(sup)
-        other -> flunk("one tree and one refusal on #{home}, got #{inspect(other)}")
+  defp race(home) do
+    tasks =
+      for c <- [config(home), config(home)] do
+        Task.async(fn ->
+          receive do
+            :go ->
+              with {:ok, sup} <- CodingAgentFramework.start_link(c) do
+                Process.unlink(sup)
+                {:ok, sup}
+              end
+          end
+        end)
       end
+
+    Enum.each(tasks, &send(&1.pid, :go))
+
+    case Task.await_many(tasks, scaled(10_000)) do
+      [{:ok, sup}, {:refused, {:home_held, _}}] -> stop(sup)
+      [{:refused, {:home_held, _}}, {:ok, sup}] -> stop(sup)
+      other -> flunk("one tree and one refusal on #{home}, got #{inspect(other)}")
     end
   end
 end

@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     login_done(ctx, "work")
     assert %{status: "queued", attempt: nil} = Table.get(ctx.mtable, one)
-    assert %{pass_timer: nil} = :sys.get_state(ctx.mailbox)
+    assert %{pass_timer: nil} = state_of(ctx.mailbox)
     assert {:ok, %{"main" => %{why: why}}} = Mailbox.held(ctx.mailbox)
     assert why =~ "account work lost its login"
   end
@@ -240,7 +240,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     unread(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "go on")
     assert_receive {:asked, "work", task}, scaled(5_000)
-    assert %{pass: pass} = :sys.get_state(ctx.mailbox)
+    assert %{pass: pass} = state_of(ctx.mailbox)
     assert is_reference(pass)
 
     # The pass waits for the mark here. A send and a read are answered, and ask nothing.
@@ -251,7 +251,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
     # The pass the second row asked for, and one more, find the answer still young.
     cue(ctx)
-    assert %{pass_timer: timer} = :sys.get_state(ctx.mailbox)
+    assert %{pass_timer: timer} = state_of(ctx.mailbox)
     assert is_reference(timer)
     refute_received {:asked, _, _}
 
@@ -293,7 +293,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
     {:ok, held} = await(fn -> with({:refused, :held} <- Store.hold(ctx.db), do: nil) end)
     cued(ctx.mailbox, cue)
     Store.let_go(held)
-    assert %{busy: %{skipped: skipped}} = :sys.get_state(ctx.mailbox)
+    assert %{busy: %{skipped: skipped}} = state_of(ctx.mailbox)
     assert skipped > 0
     goes_in(ctx, one)
   end
@@ -322,7 +322,7 @@ defmodule CodingAgentFramework.MailboxLoginTest do
 
     login_done(ctx, "work")
     assert %{status: "queued", attempt: "running"} = Table.get(ctx.mtable, one)
-    assert %{pass_timer: nil} = :sys.get_state(ctx.mailbox)
+    assert %{pass_timer: nil} = state_of(ctx.mailbox)
 
     assert {:ok, _} = Registry.read(ctx.registry)
     cued(ctx.mailbox, %{topic: "registry:test:work", ids: []})
@@ -433,6 +433,6 @@ defmodule CodingAgentFramework.MailboxLoginTest do
   # A cue's pass runs in a task (F-289): it is handled once the Mailbox runs no pass.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if :sys.get_state(mailbox).pass == nil, do: {:ok, :passed} end)
+    {:ok, _} = await(fn -> if state_of(mailbox).pass == nil, do: {:ok, :passed} end)
   end
 end

@@ -11,7 +11,7 @@ defmodule CafCues.MixProject do
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
       elixir: "~> 1.20",
-      deps: []
+      deps: [{:caf_test, in_umbrella: true, only: :test}]
     ]
   end
 

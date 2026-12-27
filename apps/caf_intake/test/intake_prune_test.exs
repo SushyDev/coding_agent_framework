@@ -171,7 +171,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
   test "the prune runs on its own timer", %{start: start, table: db, old: old} do
     note = add(db, "Notification", nil, old)
     start.(prune_every: 10)
-    assert_receive %{topic: "intake:h:work", ids: [^note]}, 2_000
+    assert_receive %{topic: "intake:h:work", ids: [^note]}, TestHost.scaled(2_000)
   end
 
   # The walk reads its window and its candidates by id, the delete finds each id it names by
@@ -215,7 +215,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
       assert tick(intake) == []
       assert tick(intake) == [goes]
       # At the table's end the walk starts over.
-      assert %{prune: %{after: 0}} = :sys.get_state(intake)
+      assert %{prune: %{after: 0}} = TestHost.state_of(intake)
     end
 
     test "a tick with nothing to delete runs while another connection holds the write lock", %{
@@ -231,7 +231,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
 
       try do
         assert tick(intake) == []
-        assert %{busy: %{skipped: 0}} = :sys.get_state(intake)
+        assert %{busy: %{skipped: 0}} = TestHost.state_of(intake)
       after
         :ok = Store.let_go(held)
       end
@@ -273,7 +273,9 @@ defmodule CodingAgentFramework.IntakePruneTest do
         ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           send(intake, :prune)
           send(intake, :prune)
-          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(intake, 10_000)
+
+          assert %{busy: %{skipped: 2, streak: 2}} =
+                   :sys.get_state(intake, TestHost.scaled(10_000))
         end)
 
       assert skips(log, intake, "Intake") == 1
@@ -283,7 +285,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
 
       :ok = Store.let_go(held)
       assert tick(intake) == [note]
-      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(intake)
+      assert %{busy: %{skipped: 2, streak: 0}} = TestHost.state_of(intake)
     end
   end
 
@@ -291,7 +293,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
   # ids it pruned are those its cue named, or none.
   defp tick(intake) do
     send(intake, :prune)
-    _ = :sys.get_state(intake)
+    _ = TestHost.state_of(intake)
 
     receive do
       %{topic: "intake:h:work", ids: ids} -> ids

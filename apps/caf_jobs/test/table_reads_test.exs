@@ -251,7 +251,7 @@ defmodule CodingAgentFramework.Jobs.TableReadsTest do
   # No host work of `Jobs` runs or is queued.
   defp settled(jobs) do
     idle = fn ->
-      case :sys.get_state(jobs) do
+      case state_of(jobs) do
         %{work: nil, queued: []} -> {:ok, :idle}
         s -> {:busy, s.work}
       end

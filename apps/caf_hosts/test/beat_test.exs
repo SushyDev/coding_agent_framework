@@ -83,7 +83,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     hosts = hosts(c)
     beat(c, hosts)
 
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
 
     assert %{
              host: "box",
@@ -111,7 +111,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
   end
 
   defp await_later(at) do
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     if row.beat_at > at, do: row, else: await_later(at)
   end
 
@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     hosts = hosts(c, %{pool: true}, %{cpu: 50.0, memory: 10.0})
     beat(c, hosts)
 
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     assert row.veto == [{:cpu, 61.25, 50.0}, {:memory, 11.5, 10.0}]
   end
 
@@ -139,7 +139,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     end
 
     beat(c, hosts(c), cgroup: root)
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     assert row.free_memory == 3_000_000_000
   end
 
@@ -156,7 +156,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     File.write!(Path.join(slice, "memory.stat"), stat)
 
     beat(c, hosts(c), cgroup: root)
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     assert row.free_memory == 2_200_000_000
   end
 
@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     File.rm!(Path.join([c.proc, "pressure", "memory"]))
     beat(c, hosts(c))
 
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     assert row.veto == [{:unread, :psi}]
   end
 
@@ -184,7 +184,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
 
     beat(c, hosts(c))
 
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
 
     assert %{
              os: :darwin,
@@ -203,7 +203,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
   end
 
   defp await_veto(veto) do
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     if row.veto == veto, do: row, else: await_veto(veto)
   end
 
@@ -212,7 +212,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     hosts = hosts(c)
     beat(c, hosts)
 
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
     assert row.veto == [{:revision, "fedcba9876543210", @revision}]
     assert %{"box" => %{pool: %{revision: :behind}}} = Hosts.states(hosts, row.beat_at)
 
@@ -223,11 +223,11 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
   test "a host whose beat stops is late, then expired, by time alone", c do
     hosts = hosts(c)
     beat(c, hosts)
-    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert_receive {:beat, "box", {:ok, row}}, scaled(15_000)
 
     # The host stops answering: a beat that cannot be read writes nothing.
     TestSshd.stop(c.sshd)
-    assert_receive {:beat, "box", {:unknown, _}}, 30_000
+    assert_receive {:beat, "box", {:unknown, _}}, scaled(30_000)
     assert %{"box" => %{pool: %{beat: ^row}}} = Hosts.states(hosts, row.beat_at)
 
     state = fn now ->
@@ -254,19 +254,19 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     config = %{config: %{beat: pid, test: self()}}
     :ok = :logger.add_handler(handler, __MODULE__, config)
     on_exit(fn -> :logger.remove_handler(handler) end)
-    assert_receive {:beat, "box", {:ok, _}}, 15_000
+    assert_receive {:beat, "box", {:ok, _}}, scaled(15_000)
 
     # Two spells of failures: the host's `cat` fails, so nothing of it can be read.
     for _spell <- 1..2 do
       File.rename!(Path.join(c.bin, "cat"), Path.join(c.bin, "no-cat"))
-      assert_receive {:beat, "box", {:unknown, _}}, 15_000
+      assert_receive {:beat, "box", {:unknown, _}}, scaled(15_000)
       assert_received {:logged, :warning, {:string, text}}
 
       assert IO.chardata_to_string(text) =~
                ~r/\Acaf: the beat of pool host box failed after \d+ ms: \{:unknown, .+\}; its next/
 
-      assert_receive {:beat, "box", {:unknown, _}}, 15_000
-      assert_receive {:beat, "box", {:unknown, _}}, 15_000
+      assert_receive {:beat, "box", {:unknown, _}}, scaled(15_000)
+      assert_receive {:beat, "box", {:unknown, _}}, scaled(15_000)
       refute_received {:logged, _, _}
       File.rename!(Path.join(c.bin, "no-cat"), Path.join(c.bin, "cat"))
       good_again()
@@ -276,7 +276,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
 
   # The beats already announced are passed over up to the first good one after a failure.
   defp good_again do
-    assert_receive {:beat, "box", outcome}, 15_000
+    assert_receive {:beat, "box", outcome}, scaled(15_000)
     if match?({:ok, _}, outcome), do: :ok, else: good_again()
   end
 

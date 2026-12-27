@@ -3,6 +3,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.IntakeSetup
+  import CodingAgentFramework.TestHost, only: [scaled: 1, state_of: 1]
 
   alias CodingAgentFramework.Intake
 
@@ -111,7 +112,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
 
     # The plug marks a row answered after it writes the response (Hold's Marked), by a cast from
     # this process; a call after it is answered once the cast was handled (F-320).
-    :sys.get_state(intake)
+    state_of(intake)
     assert [r1, r2, r3] = rows(intake, db)
     assert Enum.map([r1, r2, r3], &{&1.actor, &1.hold}) == List.duplicate({"app", "answered"}, 3)
     # The row keeps what the agent asked and what the app sent in its place.
@@ -138,7 +139,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert %{"additionalContext" => _} = decision(post(intake, tool("PreToolUse", "t5")))
 
     # t5's row is marked answered by the plug's cast after the response (F-319's new-3).
-    :sys.get_state(intake)
+    state_of(intake)
 
     assert Enum.map(rows(intake, db), &{&1.hold, &1.problem}) == [
              {"passed", ~s(["context_too_long",10001])},
@@ -214,10 +215,10 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     # The decision's response is written by a stand-in for the plug, which reads the row first.
     intake = start.(pre_tool_use: fn _ -> :allow end)
     assert {:ok, {:held, id, ref, _}} = Intake.post(intake, "work", tool("PreToolUse", "t1"))
-    assert_receive {^ref, {:decision, _}}, 5_000
+    assert_receive {^ref, {:decision, _}}, scaled(5_000)
     assert [%{id: ^id, hold: "deciding", actor: "app"}] = rows(intake, db)
     Intake.written(intake, id, ref)
-    :sys.get_state(intake)
+    state_of(intake)
     assert [%{hold: "answered"}] = rows(intake, db)
   end
 
@@ -227,7 +228,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
        %{db: db, start: start} do
     intake = start.(pre_tool_use: waiting(self()), tool_deadline: 1_000)
     task = Task.async(fn -> post(intake, tool("PreToolUse", "t1")) end)
-    assert_receive {:asked, worker, _}, 5_000
+    assert_receive {:asked, worker, _}, scaled(5_000)
     assert [%{hold: "held", held_at: held, written_at: held}] = rows(intake, db)
     assert is_integer(held)
     assert %{status: 200, resp_body: ""} = Task.await(task)
@@ -238,9 +239,9 @@ defmodule CodingAgentFramework.IntakeToolsTest do
 
     mon = Process.monitor(worker)
     send(worker, {:answer, {:deny, "late"}})
-    assert_receive {:DOWN, ^mon, :process, _, :normal}, 5_000
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, scaled(5_000)
     # The late answer reached the Intake before this call: it changed nothing and still serves.
-    :sys.get_state(intake)
+    state_of(intake)
     assert [%{hold: "expired", decision: nil}] = rows(intake, db)
     assert Process.alive?(intake)
   end
@@ -264,7 +265,7 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     callback = fn e -> if e.tool_use_id == "t1", do: slow.(e), else: :allow end
     intake = start.(pre_tool_use: callback)
     task = Task.async(fn -> post(intake, tool("PreToolUse", "t1")) end)
-    assert_receive {:asked, worker, _}, 5_000
+    assert_receive {:asked, worker, _}, scaled(5_000)
     assert %{"permissionDecision" => "allow"} = decision(post(intake, tool("PreToolUse", "t2")))
     assert {:ok, :stored} = Intake.post(intake, "work", body("Stop"))
     send(worker, {:answer, :allow})
@@ -275,12 +276,12 @@ defmodule CodingAgentFramework.IntakeToolsTest do
        %{db: db, start: start} do
     intake = start.(pre_tool_use: waiting(self()))
     task = Task.async(fn -> post(intake, tool("PreToolUse", "t1")) end)
-    assert_receive {:asked, _, _}, 5_000
+    assert_receive {:asked, _, _}, scaled(5_000)
     assert [%{held_at: held}] = rows(intake, db)
     stop_supervised!(Intake)
     assert %{status: 200, resp_body: ""} = Task.await(task)
     start.([])
-    assert_receive %{topic: "intake:h:work", ids: [_]}, 5_000
+    assert_receive %{topic: "intake:h:work", ids: [_]}, scaled(5_000)
     assert [%{hold: "lost", held_at: ^held}] = rows(db)
   end
 
@@ -289,13 +290,13 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     intake = start.(pre_tool_use: waiting(self()))
     # A stand-in for the plug that posts and goes, as a request cut while held does.
     spawn(fn -> Intake.post(intake, "work", tool("PreToolUse", "t1")) end)
-    assert_receive {:asked, worker, _}, 5_000
-    assert_receive %{topic: "intake:h:work"}, 5_000
-    assert_receive %{topic: "intake:h:work"}, 5_000
+    assert_receive {:asked, worker, _}, scaled(5_000)
+    assert_receive %{topic: "intake:h:work"}, scaled(5_000)
+    assert_receive %{topic: "intake:h:work"}, scaled(5_000)
     mon = Process.monitor(worker)
     send(worker, {:answer, :allow})
-    assert_receive {:DOWN, ^mon, :process, _, :normal}, 5_000
-    :sys.get_state(intake)
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, scaled(5_000)
+    state_of(intake)
     assert [%{hold: "lost", decision: nil}] = rows(intake, db)
   end
 
@@ -402,13 +403,13 @@ defmodule CodingAgentFramework.IntakeToolsTest do
        %{db: db, start: start} do
     intake = start.(post_tool_use: waiting(self()), tool_deadline: 50)
     task = Task.async(fn -> post(intake, ran("t1")) end)
-    assert_receive {:asked, worker, _}, 5_000
+    assert_receive {:asked, worker, _}, scaled(5_000)
     assert %{status: 200, resp_body: ""} = Task.await(task)
 
     mon = Process.monitor(worker)
     send(worker, {:answer, {:replace, %{"stdout" => "late"}}})
-    assert_receive {:DOWN, ^mon, :process, _, :normal}, 5_000
-    :sys.get_state(intake)
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, scaled(5_000)
+    state_of(intake)
     assert [%{hold: "expired", decision: nil}] = rows(intake, db)
   end
 

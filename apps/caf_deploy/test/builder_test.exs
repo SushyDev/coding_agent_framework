@@ -183,7 +183,7 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
 
   defp callers(c, n) do
     count = fn ->
-      waits = Map.values(:sys.get_state(c.builder).waits)
+      waits = Map.values(state_of(c.builder).waits)
       waits |> Enum.map(&length(&1.callers)) |> Enum.sum()
     end
 
@@ -378,8 +378,8 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     callers(c, 1)
     go(c)
     assert {:ok, :built} = Task.await(asked, scaled(30_000))
-    assert {_, _, 0} = :sys.get_state(busy)
-    assert %{waits: waits, timer: nil} = :sys.get_state(c.builder)
+    assert {_, _, 0} = state_of(busy)
+    assert %{waits: waits, timer: nil} = state_of(c.builder)
     assert waits == %{}
   end
 end

@@ -11,10 +11,12 @@ defmodule CodingAgentFramework.ShellTest do
 
   test "a program's status and output come back, a non-zero exit included" do
     assert {:ok, %{status: 0, output: "a b\n"}} =
-             Shell.run(host(), program!(:echo), ["a b"], timeout: 5_000)
+             Shell.run(host(), program!(:echo), ["a b"], timeout: scaled(5_000))
 
     assert {:ok, %{status: 3, output: "err\n"}} =
-             Shell.run(host(), program!(:sh), ["-c", "echo err >&2; exit 3"], timeout: 5_000)
+             Shell.run(host(), program!(:sh), ["-c", "echo err >&2; exit 3"],
+               timeout: scaled(5_000)
+             )
   end
 
   # F-279: a paste's text reaches tmux by stdin. The stdin stays open, so the reader is told
@@ -24,21 +26,22 @@ defmodule CodingAgentFramework.ShellTest do
 
     assert {:ok, %{status: 0, output: ^text}} =
              Shell.run(host(), program!(:head), ["-c", "#{byte_size(text)}"],
-               timeout: 5_000,
+               timeout: scaled(5_000),
                input: text
              )
 
     long = String.duplicate("x", Shell.input_max() + 1)
 
     assert {:refused, {:input, :too_long}} =
-             Shell.run(host(), program!(:head), ["-c", "1"], timeout: 5_000, input: long)
+             Shell.run(host(), program!(:head), ["-c", "1"], timeout: scaled(5_000), input: long)
   end
 
   test "nothing runs from a relative path or a missing one" do
-    assert {:refused, {:not_absolute, "echo"}} = Shell.run(host(), "echo", [], timeout: 5_000)
+    assert {:refused, {:not_absolute, "echo"}} =
+             Shell.run(host(), "echo", [], timeout: scaled(5_000))
 
     assert {:refused, {:cannot_start, "/nonexistent/x", _}} =
-             Shell.run(host(), "/nonexistent/x", [], timeout: 5_000)
+             Shell.run(host(), "/nonexistent/x", [], timeout: scaled(5_000))
   end
 
   test "a program past its timeout is killed and its outcome is unknown" do
@@ -78,7 +81,7 @@ defmodule CodingAgentFramework.ShellTest do
     script = ["-c", "read go; exit 3"]
     {:ok, %{port: port} = started} = Shell.start(host(), program!(:sh), script, [])
     Port.command(port, "go\n")
-    assert_receive {^port, {:exit_status, _}} = message, 5_000
+    assert_receive {^port, {:exit_status, _}} = message, scaled(5_000)
     assert {:exited, 3} = Shell.ended(started, message)
 
     {:ok, %{port: port} = started} = Shell.start(host(), program!(:sh), script, [])
@@ -93,14 +96,14 @@ defmodule CodingAgentFramework.ShellTest do
         {^port, {:exit_status, _}} = message -> message
         {:EXIT, ^port, _} = message -> message
       after
-        5_000 -> flunk("the port never told the end of sh")
+        scaled(5_000) -> flunk("the port never told the end of sh")
       end
 
     assert Shell.ended(started, first) in [{:exited, 3}, {:exited, :input_left}]
 
     # The port's own exit is the last message it sends, and it follows a status. Past it, a
     # second end of either kind would be told twice.
-    if match?({_, {:exit_status, _}}, first), do: assert_receive({:EXIT, ^port, _}, 5_000)
+    if match?({_, {:exit_status, _}}, first), do: assert_receive({:EXIT, ^port, _}, scaled(5_000))
     refute_received {^port, {:exit_status, _}}
     refute_received {:EXIT, ^port, _}
     assert :no = Shell.ended(started, {:EXIT, self(), :normal})

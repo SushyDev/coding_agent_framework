@@ -3,6 +3,7 @@ defmodule CodingAgentFramework.MoverCheckTest do
 
   doctest CodingAgentFramework.Mover.Check
 
+  import CodingAgentFramework.TestHost, only: [scaled: 1]
   alias CodingAgentFramework.Mover.Check
 
   # F-849: whatever the check does, the caller reads one refusal with its own reason, within
@@ -35,7 +36,7 @@ defmodule CodingAgentFramework.MoverCheckTest do
     end
 
     asker = Task.async(fn -> Check.ask(check, %{}, 30_000) end)
-    assert_receive {:checking, pid}, 5_000
+    assert_receive {:checking, pid}, scaled(5_000)
     Process.exit(pid, :kill)
     assert Task.await(asker) == {:refused, {:exit, :killed}}
   end

@@ -65,7 +65,10 @@ defmodule CodingAgentFramework.TmuxScopeTest do
   defp server!(dir, systemd_run) do
     host = Host.local("test", program!(:kill), scope: :systemd_user)
     programs = programs(host, %{systemd_run: systemd_run})
-    {:ok, server} = CLI.new(programs, {:socket, Path.join(dir, "tmux.sock")})
+
+    {:ok, server} =
+      CLI.new(programs, {:socket, Path.join(dir, "tmux.sock")}, timeout: scaled(5_000))
+
     # The test owns this server; it ends it and its socket file whatever the test did.
     on_exit(fn -> Tmux.kill_server(server) end)
     server

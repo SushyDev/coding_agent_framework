@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.OwnTest do
 
   setup do
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), Path.join(dir, "holders"))
+    {:ok, holder} = Holder.new(programs(), Path.join(dir, "holders"), timeout: scaled(5_000))
     File.mkdir_p!(holder.dir)
     on_exit(fn -> end_recorded(dir) end)
     %{dir: dir, holder: holder}

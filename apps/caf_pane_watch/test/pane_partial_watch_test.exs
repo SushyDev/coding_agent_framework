@@ -17,7 +17,10 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
   setup do
     dir = test_dir()
-    {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
+
+    {:ok, server} =
+      CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")}, timeout: scaled(5_000))
+
     on_exit(fn -> Tmux.kill_server(server) end)
     on_exit(fn -> end_recorded(dir) end)
     path = Path.join(dir, "s-alpha.jsonl")
@@ -82,38 +85,40 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
   test "a reply is sent as it is drawn, then once written, its final with the transcript's text",
        ctx do
     assert {:ok, _} = PaneWatch.watch(ctx.watch, "alpha")
-    assert_receive %{event: "pane.activity", state: :working}, 5_000
+    assert_receive %{event: "pane.activity", state: :working}, scaled(5_000)
 
     show(ctx, running([@mark <> "Hello"]))
 
     assert_receive %{event: "pane.partial", agent: "alpha", session: "s-alpha", turn: "u1"} = e,
-                   5_000
+                   scaled(5_000)
 
     assert %{index: 0, seq: 1, text: "Hello", clipped: false, final: false, message_uuid: nil} = e
     assert is_integer(e.at)
 
     show(ctx, running([@mark <> "Hello", "  world."]))
-    assert_receive %{event: "pane.partial", seq: 2, text: "Hello\nworld.", final: false}, 5_000
+
+    assert_receive %{event: "pane.partial", seq: 2, text: "Hello\nworld.", final: false},
+                   scaled(5_000)
 
     write(ctx, reply("a1", "Hello\n**world**."))
 
     assert_receive %{event: "pane.partial", seq: 3, index: 0, final: true, message_uuid: "a1"} = f,
-                   5_000
+                   scaled(5_000)
 
     assert f.text == "Hello\n**world**."
 
     # The turn ends: the reply is whole, so nothing more is sent of it.
     write(ctx, turn_ended())
     show(ctx, ended([@mark <> "Hello", "  world."]))
-    assert_receive %{event: "pane.activity", state: :idle}, 5_000
+    assert_receive %{event: "pane.activity", state: :idle}, scaled(5_000)
     refute_received %{event: "pane.partial", seq: 4}
   end
 
   test "a reply whose turn ended before its line was written gets a final with no uuid", ctx do
     assert {:ok, _} = PaneWatch.watch(ctx.watch, "alpha")
-    assert_receive %{event: "pane.activity", state: :working}, 5_000
+    assert_receive %{event: "pane.activity", state: :working}, scaled(5_000)
     show(ctx, running([@mark <> "Half a rep"]))
-    assert_receive %{event: "pane.partial", seq: 1, text: "Half a rep"}, 5_000
+    assert_receive %{event: "pane.partial", seq: 1, text: "Half a rep"}, scaled(5_000)
 
     interrupt = %{type: "text", text: "[Request interrupted by user]"}
 
@@ -124,7 +129,9 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
 
     show(ctx, ended([@mark <> "Half a rep"]))
 
-    assert_receive %{event: "pane.partial", seq: 2, final: true, message_uuid: nil} = f, 5_000
+    assert_receive %{event: "pane.partial", seq: 2, final: true, message_uuid: nil} = f,
+                   scaled(5_000)
+
     assert %{index: 0, text: "Half a rep", turn: "u1"} = f
   end
 
@@ -133,11 +140,11 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
     bare = start_supervised!({PaneWatch, tmux: ctx.server, locate: locate}, id: :bare)
     show(ctx, running([@mark <> "Hello"]))
     assert {:ok, _} = PaneWatch.watch(bare, "alpha")
-    assert_receive %{event: "pane.activity", state: :working}, 5_000
+    assert_receive %{event: "pane.activity", state: :working}, scaled(5_000)
     # A second change of the pane, and its read: still no partial.
     show(ctx, running([@mark <> "Hello", "  again"]))
     show(ctx, ended([@mark <> "Hello", "  again"]))
-    assert_receive %{event: "pane.activity", state: :idle}, 5_000
+    assert_receive %{event: "pane.activity", state: :idle}, scaled(5_000)
     refute_received %{event: "pane.partial"}
   end
 
@@ -156,9 +163,9 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
     moving = start_supervised!({PaneWatch, tmux: ctx.server, locate: locate}, id: :moving)
     assert {:ok, _} = PaneWatch.watch(moving, "alpha")
     # The first read has seen the screen with no reply, so the next text is a new one.
-    assert_receive %{event: "pane.activity", state: :working}, 5_000
+    assert_receive %{event: "pane.activity", state: :working}, scaled(5_000)
     show(ctx, running([@mark <> "First"]))
-    assert_receive %{event: "pane.partial", turn: "u1", seq: 1, text: "First"}, 5_000
+    assert_receive %{event: "pane.partial", turn: "u1", seq: 1, text: "First"}, scaled(5_000)
 
     # A new session's transcript, shorter than the old one's place, under the same watch.
     show(ctx, running([]))
@@ -166,18 +173,20 @@ defmodule CodingAgentFramework.PanePartialWatchTest do
     File.write!(path, line(%{type: "user", uuid: "u2", message: %{content: "Go"}}))
     assert File.stat!(path).size < File.stat!(ctx.path).size
     Agent.update(where, fn _ -> path end)
-    assert_receive {:located, ^path}, 5_000
-    assert_receive {:located, ^path}, 5_000
+    assert_receive {:located, ^path}, scaled(5_000)
+    assert_receive {:located, ^path}, scaled(5_000)
 
     show(ctx, running([@mark <> "Second"]))
 
-    assert_receive %{event: "pane.partial", turn: "u2", session: "s-beta", index: 0} = e, 5_000
+    assert_receive %{event: "pane.partial", turn: "u2", session: "s-beta", index: 0} = e,
+                   scaled(5_000)
+
     assert %{seq: 1, text: "Second", final: false} = e
 
     File.write!(path, reply("b1", "Second."), [:append])
 
     assert_receive %{event: "pane.partial", turn: "u2", final: true, message_uuid: "b1"} = f,
-                   5_000
+                   scaled(5_000)
 
     assert %{index: 0, seq: 2, text: "Second."} = f
   end

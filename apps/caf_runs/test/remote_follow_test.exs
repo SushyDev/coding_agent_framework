@@ -219,12 +219,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     line = String.replace(line, " --host ", " --fetch out.txt --host ", global: false)
     sh = "cd '#{c.wt}' && #{line} 2> '#{err}'"
-    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(90_000))
   end
 
   defp gate(c) do
     gate = Path.join(c.dir, "gate")
-    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     gate
   end
 
@@ -294,7 +294,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     {:ok, [stream]} = ThousandIsland.connection_pids(part(c.tab, :listener))
     watch = Process.monitor(stream)
     send(relay, :cut)
-    assert_receive {:DOWN, ^watch, :process, _, _}, 10_000
+    assert_receive {:DOWN, ^watch, :process, _, _}, scaled(10_000)
   end
 
   test "a cut of a followed run's stream keeps its job, and the follow reads its real end", c do
@@ -307,7 +307,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; exit 3)
 
     run = Task.async(fn -> wrapped(c, "toolu_f9", command, err) end)
-    assert_receive {:marked, relay}, 30_000
+    assert_receive {:marked, relay}, scaled(30_000)
     cut(c, relay)
 
     # The stream's process ended with no cancel: the job runs on under its lease.
@@ -338,7 +338,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f10.err")
     command = ~s(: mix test; read -r x < '#{gate}'; echo after > '#{gate}.after')
     run = Task.async(fn -> wrapped(c, "toolu_f10", command, err) end)
-    assert_receive {:marked, relay}, 30_000
+    assert_receive {:marked, relay}, scaled(30_000)
     cut(c, relay)
 
     jobs = part(c.tab, :jobs)
@@ -399,7 +399,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     line = String.replace(line, " --host ", "#{more} --host ", global: false)
     group = Path.join(c.dir, id <> ".group")
     sh = "cd '#{c.wt}' || exit 1; set -m; #{line} 2> '#{err}' & echo $! > '#{group}'; wait $!"
-    task = Task.async(fn -> Shell.run(host(), program!(:bash), ["-c", sh], timeout: 60_000) end)
+
+    task =
+      Task.async(fn ->
+        Shell.run(host(), program!(:bash), ["-c", sh], timeout: scaled(60_000))
+      end)
+
     {task, group}
   end
 
@@ -482,7 +487,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     {:ok, pgid} = await(fn -> whole_line(group) end)
 
     {:ok, %{status: 0}} =
-      Shell.run(host(), program!(:kill), ["-INT", "--", "-" <> pgid], timeout: 5_000)
+      Shell.run(host(), program!(:kill), ["-INT", "--", "-" <> pgid], timeout: scaled(5_000))
 
     assert {:ok, %{status: 130}} = Task.await(run, 30_000)
 
@@ -513,13 +518,13 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f13.err")
     command = ~s(: mix test; read -r x < '#{gate}'; echo after > '#{gate}.after')
     {run, group} = grouped(c, "toolu_f13", command, err)
-    assert_receive {:marked, relay}, 30_000
+    assert_receive {:marked, relay}, scaled(30_000)
     cut(c, relay)
     {:ok, _} = read_when(err, started("toolu_f13") <> following("toolu_f13"), 10_000)
 
     {:ok, pgid} = await(fn -> whole_line(group) end)
     kill = ["-INT", "--", "-" <> pgid]
-    {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), kill, timeout: 5_000)
+    {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), kill, timeout: scaled(5_000))
     assert {:ok, %{status: 130}} = Task.await(run, 30_000)
 
     assert File.read!(err) ==
@@ -681,7 +686,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
   defp signal(group, name) do
     {:ok, pgid} = await(fn -> whole_line(group) end)
     args = [name, "--", "-" <> pgid]
-    {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), args, timeout: 5_000)
+    {:ok, %{status: 0}} = Shell.run(host(), program!(:kill), args, timeout: scaled(5_000))
   end
 
   defp whole_line(path) do
@@ -788,7 +793,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     # The rerun is a run of its own in `Jobs`, and its copy is free too (F-923).
     for run <- ["run-toolu_f3", "run-toolu_f3-2"] do
       ended = fn ->
-        hold = Jobs.Holds.get(:sys.get_state(jobs).db, run, "box")
+        hold = Jobs.Holds.get(state_of(jobs).db, run, "box")
         if hold.state in ~w(done ended), do: {:ok, hold}, else: hold
       end
 
@@ -927,7 +932,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f7.err")
 
     assert {:ok, %{status: 0}} = wrapped(c, "toolu_f7", ": mix test; echo ok > out.txt", err)
-    assert_receive {:told, %{run: "run-toolu_f7", what: :ended}}, 5_000
+    assert_receive {:told, %{run: "run-toolu_f7", what: :ended}}, scaled(5_000)
     assert :counters.get(tries, 1) == 2
     follow = part(c.tab, :follow)
 
@@ -989,7 +994,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     err = Path.join(c.dir, "f11.err")
     command = ~s(: mix test; read -r x < '#{gate}'; echo after > '#{gate}.after')
     run = Task.async(fn -> wrapped(c, "toolu_f11", command, err) end)
-    assert_receive {:marked, relay}, 30_000
+    assert_receive {:marked, relay}, scaled(30_000)
     cut(c, relay)
 
     assert {:ok, %{status: 137, output: ""}} = Task.await(run, 60_000)
@@ -1032,7 +1037,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     end
 
     quiet_follow(c, "run-t1", answer)
-    assert_receive {:told, %{run: "run-t1", what: what, line: line}}, 15_000
+    assert_receive {:told, %{run: "run-t1", what: what, line: line}}, scaled(15_000)
     assert {what, line} == {:ended, "ended exit 0 fetch not_fetched unknown"}
   end
 
@@ -1047,7 +1052,10 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     end
 
     quiet_follow(c, "run-t2", answer)
-    assert_receive {:told, %{run: "run-t2", what: :ended, line: "ended killed no_answer"}}, 10_000
+
+    assert_receive {:told, %{run: "run-t2", what: :ended, line: "ended killed no_answer"}},
+                   scaled(10_000)
+
     assert_received {:asked, {:of_run, _}, first}
     assert_received {:asked, {:cancel, "run-t2"}, asked}
     # The quiet, then the kill: never a cancel at the first unanswered read.
@@ -1072,7 +1080,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     :ok = Runs.Follow.job(follow, "run-t4", "run-t4-2", spec)
     assert {:ok, %{job: "run-t4-2", unsent: 1}} = Runs.Follow.row(follow, "run-t4")
 
-    assert_receive {:asked, {:get, "run-t4-1"}, _}, 10_000
+    assert_receive {:asked, {:get, "run-t4-1"}, _}, scaled(10_000)
     refute_received {:asked, {:get, "run-t4-2"}, _}
   end
 
@@ -1089,7 +1097,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     end
 
     quiet_follow(c, "run-t5", answer)
-    assert_receive {:asked, {:get, "run-t5-2"}, _}, 10_000
+    assert_receive {:asked, {:get, "run-t5-2"}, _}, scaled(10_000)
     refute_received {:asked, {:get, "run-t5-1"}, _}
     refute_received {:told, _}
   end
@@ -1123,12 +1131,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     # Only a run past its deadline is read while its stream follows it. The second read says
     # that the first one was taken.
-    assert_receive {:asked, {:get, "run-t6"}, _}, 10_000
-    assert_receive {:asked, {:get, "run-t6"}, _}, 10_000
+    assert_receive {:asked, {:get, "run-t6"}, _}, scaled(10_000)
+    assert_receive {:asked, {:get, "run-t6"}, _}, scaled(10_000)
     assert {:ok, %{state: "queued"}} = Runs.Follow.row(follow, "run-t6")
 
     :ok = Runs.Follow.detach(follow, "run-t6")
-    assert_receive {:told, %{run: "run-t6", what: what, line: line}}, 10_000
+    assert_receive {:told, %{run: "run-t6", what: what, line: line}}, scaled(10_000)
     assert {what, line} == {:refused, "refused deadline -"}
   end
 
@@ -1136,7 +1144,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     answer = fn _, at -> {:reply, {:unknown, {:jobs, :timeout}}, at} end
     follow = quiet_follow(c, "run-t3", answer)
     line = "ended unknown not_stopped jobs job run-t3 host box lease 7"
-    assert_receive {:told, %{run: "run-t3", what: :unknown, line: ^line}}, 10_000
+    assert_receive {:told, %{run: "run-t3", what: :unknown, line: ^line}}, scaled(10_000)
     assert_received {:asked, {:cancel, "run-t3"}, _}
     assert {:ok, %{state: "unknown", kill_at: at}} = Runs.Follow.row(follow, "run-t3")
     assert is_integer(at)

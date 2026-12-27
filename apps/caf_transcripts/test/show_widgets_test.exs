@@ -249,7 +249,7 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     # Each worker dies by its link once its watcher is killed at the bound.
     for rule <- [first, second] do
       watched = Process.monitor(rule)
-      assert_receive {:DOWN, ^watched, :process, ^rule, _reason}, 5_000
+      assert_receive {:DOWN, ^watched, :process, ^rule, _reason}, scaled(5_000)
     end
 
     # Neither is kept: a read with time for them asks again, and the fast ones answer.
@@ -425,10 +425,10 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
         read(ctx, widget_rules: {Fun, hang}, widget_bound: 60_000, widget_budget: 60_000)
       end)
 
-    assert_receive {:running, rule}, 5_000
+    assert_receive {:running, rule}, scaled(5_000)
     watched = Process.monitor(rule)
     Process.exit(caller, :kill)
-    assert_receive {:DOWN, ^watched, :process, ^rule, _reason}, 5_000
+    assert_receive {:DOWN, ^watched, :process, ^rule, _reason}, scaled(5_000)
   end
 
   test "paging back and on never doubles or drops a show widget", ctx do

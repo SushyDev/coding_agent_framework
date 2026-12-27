@@ -106,7 +106,10 @@ defmodule CodingAgentFramework.HostOrderHoldTest do
     line = "#{wrapper} heavy '#{id}' 'run-app' -- '#{command}'"
     {out, err} = {Path.join(c.dir, id <> ".out"), Path.join(c.dir, id <> ".err")}
     sh = "cd '#{c.repo}' && #{line} > '#{out}' 2> '#{err}'"
-    {:ok, %{status: status}} = Shell.run(host(), program!(:sh), ["-c", sh], timeout: 40_000)
+
+    {:ok, %{status: status}} =
+      Shell.run(host(), program!(:sh), ["-c", sh], timeout: scaled(40_000))
+
     {status, File.read!(out), File.read!(err)}
   end
 

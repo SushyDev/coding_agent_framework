@@ -27,11 +27,11 @@ defmodule CodingAgentFramework.HostLocaleTest do
     args = ["-c", @probe, program!(:wc)]
 
     assert {:ok, %{status: 0, output: "[C.UTF-8] [C.UTF-8] 1\n"}} =
-             Shell.run(c.host, program!(:sh), args, timeout: 10_000)
+             Shell.run(c.host, program!(:sh), args, timeout: scaled(10_000))
   end
 
   test "a held program on the host runs in its locale, though env -i starts it empty", c do
-    {:ok, holder} = Holder.new(c.programs, Path.join(c.dir, "held"))
+    {:ok, holder} = Holder.new(c.programs, Path.join(c.dir, "held"), timeout: scaled(5_000))
     File.mkdir_p!(holder.dir)
     out = Path.join(c.dir, "out")
     probe = "{ " <> @probe <> ~S(; } > "$1")
@@ -54,7 +54,7 @@ defmodule CodingAgentFramework.HostLocaleTest do
   test "a tmux server on the host runs in its locale, and a pane shows a name whole", c do
     File.write!(Path.join(c.dir, "ünï.txt"), "")
     socket = Path.join(c.dir, "tmux.sock")
-    {:ok, server} = CLI.new(c.programs, {:socket, socket})
+    {:ok, server} = CLI.new(c.programs, {:socket, socket}, timeout: scaled(5_000))
     on_exit(fn -> Tmux.kill_server(server) end)
 
     # In `C`, `ls` writes each byte past ASCII to a terminal as an octal escape; the pane stays.
@@ -64,7 +64,10 @@ defmodule CodingAgentFramework.HostLocaleTest do
 
     args = ["-S", socket, "show-environment", "-g"]
     tmux = c.programs.paths.tmux
-    assert {:ok, %{status: 0, output: env}} = Shell.run(c.host, tmux, args, timeout: 10_000)
+
+    assert {:ok, %{status: 0, output: env}} =
+             Shell.run(c.host, tmux, args, timeout: scaled(10_000))
+
     assert "LC_ALL=C.UTF-8" in String.split(env, "\n")
     assert "LANG=C.UTF-8" in String.split(env, "\n")
 

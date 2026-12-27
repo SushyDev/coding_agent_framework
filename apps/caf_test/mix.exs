@@ -5,7 +5,8 @@ defmodule CafTest.MixProject do
   # Other apps use it `only: :test`. It also holds the tests of caf_shell: TestHost uses Host,
   # Programs and Shell, so caf_shell's own tests may not use caf_test. They stay here; splitting
   # TestHost into a part with no host and a host part would let them move, and is not worth it. And `mix caf.deps`, the gate that each app
-  # declares the umbrella apps it uses: a test-only aid like the others, so it lives here.
+  # declares the umbrella apps it uses and that its tests' waits grow with the load: a test-only
+  # aid like the others, so it lives here.
   def project do
     [
       app: :caf_test,

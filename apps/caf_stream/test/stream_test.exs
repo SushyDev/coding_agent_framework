@@ -19,7 +19,7 @@ defmodule CodingAgentFramework.StreamTest do
 
   setup do
     dir = test_dir()
-    {:ok, holder} = Holder.new(programs(), dir)
+    {:ok, holder} = Holder.new(programs(), dir, timeout: scaled(5_000))
     {:ok, procs} = Holder.Process.new(programs(), holder)
     stand_in = HeadlessStandIn.write!(dir)
     on_exit(fn -> end_recorded(dir) end)

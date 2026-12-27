@@ -104,7 +104,7 @@ defmodule CodingAgentFramework.CuesTest do
         {:caf_cue, %{topic: "last"}} -> Enum.reverse(acc)
         {:caf_cue, %{topic: topic}} -> got_until_last([topic | acc])
       after
-        5_000 -> flunk("no last cue; got #{inspect(acc)}")
+        CodingAgentFramework.TestHost.scaled(5_000) -> flunk("no last cue; got #{inspect(acc)}")
       end
     end
 

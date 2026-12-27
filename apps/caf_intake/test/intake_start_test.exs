@@ -65,7 +65,7 @@ defmodule CodingAgentFramework.IntakeStartTest do
 
     # The plug marks each row answered by a cast after its response; a call after the last one
     # waits for them (F-319's new-3).
-    :sys.get_state(intake)
+    state_of(intake)
     rows = rows(db)
     assert length(rows) == 3
     assert Enum.all?(rows, &(&1.hold == "answered" and &1.actor == "app"))

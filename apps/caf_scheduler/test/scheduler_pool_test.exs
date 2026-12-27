@@ -176,7 +176,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert {:queued, %{id: "r2"}} =
              Scheduler.request(s, pool("r2", %{cores: 4}, class: :delegate))
 
-    assert_receive {:lease, "r2", {:refused, {:deadline, _}}}, 2_000
+    assert_receive {:lease, "r2", {:refused, {:deadline, _}}}, scaled(2_000)
   end
 
   test "a host marked away takes no grant until a beat after the mark (Pool.tla's away)", ctx do
