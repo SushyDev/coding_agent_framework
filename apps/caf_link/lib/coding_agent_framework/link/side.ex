@@ -27,7 +27,8 @@ defmodule CodingAgentFramework.Link.Side do
 
   **Events**, by `notify:`, each after its commit: `{:state, state}`, `{:took, n}` (the other
   side's row `n` is stored or applied here), `{:cue, cue}` (one that a callback answered),
-  `{:said, n}` (the other side has ours up to `n`) and `{:cut, reason}`.
+  `{:said, n}` (the other side has ours up to `n`) and `{:cut, reason}`. And `:removed`, once a person
+  removed the host, and at each start after that. Its state reads `:removed` from then on.
 
   A store that stays busy cuts the link with `:store_busy`, and nothing is lost: the rows are
   sent again after the next hello. `write` answers it as a refusal.
@@ -98,7 +99,13 @@ defmodule CodingAgentFramework.Link.Side do
               {:ok, {map, cues :: list}} | {:refused, term}
   @doc "If fact `n` of the store `node` was passed over before."
   @callback passed_over?(side :: map, node :: String.t(), n :: pos_integer) :: boolean
-  @optional_callbacks pass_over: 3, passed_over?: 3
+  @doc """
+  Closes the side for good, with what `fun` writes itself: its map says `removed: true` from then on. Only
+  the instance's side does.
+  """
+  @callback close_for_good(side :: map, (Store.db(), [map] -> term)) ::
+              {:ok, {answer :: term, map, cues :: list}} | {:refused, term}
+  @optional_callbacks pass_over: 3, passed_over?: 3, close_for_good: 2
 
   @doc false
   def start_link(role, opts), do: GenServer.start_link(__MODULE__, {role, opts})
@@ -154,6 +161,7 @@ defmodule CodingAgentFramework.Link.Side do
   defp open(s) do
     case s.role.open(s.opts) do
       {:ok, side} ->
+        if side[:removed], do: s.notify.(:removed)
         {:ok, %{s | side: side}}
 
       {:refused, {:sqlite, {:busy, _, _}}} = busy ->
@@ -194,6 +202,27 @@ defmodule CodingAgentFramework.Link.Side do
 
   defp opened(s, _sent, answer), do: answer.(s)
 
+  # Its orders may not go out, and its facts would be of a host that is not taken back.
+  defp answer({request, _}, %{side: %{removed: true}} = s)
+       when request in [:connect, :write, :remove],
+       do: {:reply, {:refused, :removed}, s}
+
+  defp answer({:remove, fun}, s) do
+    case s.role.close_for_good(s.side, fun) do
+      {:ok, {answer, side, cues}} ->
+        cue(s, cues)
+        s = %{s | side: side}
+        # Before the cut, so no time without a word is counted for it.
+        s.notify.(:removed)
+        {:reply, {:ok, answer}, if(s.carrier, do: cut(s, :removed), else: s)}
+
+      refused ->
+        {:reply, refused, s}
+    end
+  rescue
+    Store.Busy -> {:reply, {:refused, {:sqlite, :busy}}, s}
+  end
+
   defp answer({:connect, carrier}, s) do
     s = if s.carrier, do: cut(s, :replaced), else: s
     s = %{s | carrier: carrier, mon: Process.monitor(carrier), state: :greeting}
@@ -217,6 +246,8 @@ defmodule CodingAgentFramework.Link.Side do
 
     status =
       Map.merge(Map.take(s, [:state, :commit, :hello]), %{node: s.side.node, waiting: waiting})
+
+    status = if s.side[:removed], do: %{status | state: :removed}, else: status
 
     {:reply, {:ok, Map.merge(cursors, status)}, s}
   rescue

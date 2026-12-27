@@ -60,6 +60,13 @@
 (*    that comes after it changes nothing.                                 *)
 (* 12. A give-up moves the agent's fence in the row of the host that it    *)
 (*    leaves, too. A message on its way there settles by that row.         *)
+(*    A start whose end was told, and never fetched, may be given up while *)
+(*    its host is away, so no branch waits for a host that stays away. The *)
+(*    answer names that commit. If the host comes back, it is fetched under*)
+(*    its own ref before its worktree goes, and it does not land.          *)
+(*    If the host has the commit no more, its word on that ends the        *)
+(*    cleanup, and the person is told. A cleanup is of the start's own tree,*)
+(*    never of the branch, which another start may have there by then.     *)
 (* 13. A project's setup runs before the first agent of a tree (see        *)
 (*    HostSeat.tla). Before its first command it writes at the tree that it*)
 (*    is setting it up, and at which commit. Its end takes that word away. *)
@@ -111,6 +118,7 @@ CONSTANTS
     Words,      \* TRUE: a fact that tells an end may never come, and a person's word does
     Setup,      \* TRUE: a setup may run in a new tree before its agent
     Rewrites,   \* TRUE: a process that was left may rewrite the branch after the head was told
+    Drops,      \* TRUE: a start whose end was told, and is not here, may be given up
     Break       \* "none", or the rule removed (see Breaks)
 
 Breaks == {
@@ -129,6 +137,9 @@ Breaks == {
     "WordAny",        \* a person is offered a commit that was fetched before the end was told
     "ToldDropped",    \* the fetched commit is chosen, and the told one gets no ref
     "FetchedDropped", \* the told commit is chosen, and the fetched one gets no ref
+    "DroppedUnfetched", \* what a start had told when it was given up is fetched no more
+    "GoneWaits",      \* the cleanup of a start waits for a commit that its host has no more
+    "ByBranch",       \* a cleanup takes the tree that has the branch, whichever start made it
     "ChoiceStays",    \* a new run's end gets no fetch where a person chose for an earlier one
     "AnyUse",         \* a removal names no use of the tree
     "MarkFirst",      \* the host's mark is raised before the instance wrote the number
@@ -146,7 +157,7 @@ ASSUME /\ MaxStarts \in Nat \ {0} /\ MaxCommits \in Nat /\ MaxOthers \in Nat
        /\ Words \in BOOLEAN /\ (Words => ~Joins)
        /\ Joins \in BOOLEAN /\ (Joins => MaxRuns = 1 /\ ~Leaves /\ ~Cuts)
        /\ Setup \in BOOLEAN /\ (Setup => ~Joins)
-       /\ Rewrites \in BOOLEAN /\ (Rewrites => Leaves)
+       /\ Rewrites \in BOOLEAN /\ (Rewrites => Leaves) /\ Drops \in BOOLEAN
        /\ Break \in Breaks
 
 Fences == 1..MaxStarts
@@ -559,6 +570,7 @@ FetchCut(f) ==
 
 Fetch(f) ==
     /\ ~Words /\ f \in tree /\ last[f] # tip[f]
+    /\ ~(Break = "DroppedUnfetched" /\ f \in given /\ told[f] # {})
     /\ last' = [last EXCEPT ![f] = tip[f]]
     /\ got' = [g \in Fences |->
                  IF g = f \/ (Break = "OneRef" /\ g \in 1..fence /\ at[g] = at[f]) THEN tip[f]
@@ -581,11 +593,15 @@ Choose(f) ==
     /\ UNCHANGED <<trunk, others, fence, holder, at, doubt, owe, way, last, base, given, run, use,
                    go, landed, rem, seen, said, there>>
 
+\* The commit that the instance takes for the end is fetched.
+Fetched(f) == told[f] # {} /\ got[f] = told[f]
+
 \* A person gives the agent up. The branch is free for another; what the old one still does is
 \* fetched and kept. One that was not made yet is not made.
 GiveUp(f) ==
     /\ st[f] \in {"asked", "setup", "live"} \/ Idle(f)
-    /\ told[f] = {} \/ go[f] # "no"
+    /\ \/ told[f] = {} \/ go[f] # "no"
+       \/ Drops /\ Over(f) /\ ~Fetched(f) /\ f \notin landed
     /\ f \notin given
     /\ given' = given \cup {f}
     /\ holder' = IF holder = f THEN 0 ELSE holder
@@ -596,9 +612,6 @@ GiveUp(f) ==
     /\ UNCHANGED <<trunk, others, fence, at, byword, base, run, use, go, told, got, landed, rem,
                    said>>
     /\ UNCHANGED <<copy, mark, late, has, tip, tree, rest, read, heads, dirty, aside>>
-
-\* The commit that the instance takes for the end is fetched.
-Fetched(f) == told[f] # {} /\ got[f] = told[f]
 
 \* The branch is let go with no landing. The commits it ended at are here, for the next start.
 Release(f) ==
@@ -619,6 +632,27 @@ Land(f) ==
 
 -----------------------------------------------------------------------------
 \* The removal.
+
+\* The disk of a host that was away is replaced: the trees of its starts that are over are gone,
+\* with what was not fetched.
+DiskGone(h) ==
+    /\ Drops /\ \E f \in tree : at[f] = h
+    /\ \A f \in Fences : at[f] = h => st[f] \in {"none", "void"} \/ (Over(f) /\ told[f] # {})
+    /\ LET gone == {f \in tree : at[f] = h} IN
+       /\ tree' = tree \ gone
+       /\ sets' = [f \in Fences |-> IF f \in gone THEN "wiped" ELSE sets[f]]
+    /\ UNCHANGED <<here, copy, mark, late, has, st, tip, rest, read, heads, dirty, worked, cur, cut,
+                   stray>>
+
+\* The host says that it has neither the commit nor the tree. That ends the start's cleanup, and the
+\* person is told. The host looks for the start's own tree: another start may have the branch there.
+SaysGone(f) ==
+    /\ sets[f] = "wiped" /\ rem[f] # "gone" /\ rem' = [rem EXCEPT ![f] = "gone"]
+    /\ Fetched(f) \/ Break # "GoneWaits"
+    /\ tree' = IF Break = "ByBranch" THEN {g \in tree : at[g] # at[f]} ELSE tree
+    /\ UNCHANGED <<trunk, others, fence, holder, at, byword, base, given, run, use, go, told, got,
+                   landed, seen, said>>
+    /\ UNCHANGED <<copy, mark, late, has, st, tip, rest, read, heads, dirty, aside>>
 
 \* The order to remove names the commit fetched last, or the end where a new run needed no fetch,
 \* and the use of the tree. After no answer, or a refusal, it is asked again.
@@ -687,7 +721,7 @@ RemovesLate(f) ==
 
 Next ==
     \/ OtherLands
-    \/ \E h \in Hosts : PushTrunk(h) \/ TrunkArrives(h) \/ Ask(h)
+    \/ \E h \in Hosts : PushTrunk(h) \/ TrunkArrives(h) \/ Ask(h) \/ DiskGone(h)
     \/ \E f \in Fences :
          \/ PushBase(f) \/ Make(f) \/ Sets(f) \/ Commit(f) \/ Rewrite(f) \/ Files(f)
          \/ Clean(f) \/ End(f)
@@ -696,7 +730,7 @@ Next ==
          \/ Passes(f) \/ Says(f) \/ FetchBegins(f) \/ FetchEnds(f) \/ FetchCut(f)
          \/ Quiet(f) \/ Read(f) \/ Tell(f) \/ Fetch(f) \/ Choose(f) \/ GiveUp(f) \/ Release(f)
          \/ Land(f) \/ AskRemove(f) \/ Removes(f) \/ GivesWaitUp(f) \/ RemovesLate(f)
-         \/ ReadTells(f) \/ RemovesNow(f)
+         \/ ReadTells(f) \/ RemovesNow(f) \/ SaysGone(f)
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -707,6 +741,7 @@ Spec ==
          /\ WF_vars(Fetch(f)) /\ WF_vars(Land(f)) /\ WF_vars(Clean(f)) /\ WF_vars(Quiet(f))
          /\ WF_vars(Read(f)) /\ WF_vars(Choose(f)) /\ WF_vars(AskRemove(f)) /\ SF_vars(Removes(f))
          /\ WF_vars(ReadTells(f)) /\ WF_vars(RemovesNow(f))
+         /\ WF_vars(SaysGone(f)) /\ WF_vars(sets[f] = "wiped" /\ GiveUp(f))
          /\ WF_vars(Marks(f)) /\ WF_vars(GoesOn(f)) /\ WF_vars(Begins(f) \/ Refuses(f))
          /\ WF_vars(Hears(f)) /\ WF_vars(Says(f)) /\ WF_vars(FetchBegins(f))
          /\ SF_vars(FetchEnds(f))
@@ -725,7 +760,7 @@ TypeOK ==
     /\ seen \in [Hosts -> 0..(MaxStarts + 1)]
     /\ copy \in [Hosts -> SUBSET Commits] /\ late \in [Hosts -> SUBSET SUBSET Commits]
     /\ has \in [Fences -> SUBSET Commits] /\ tip \in [Fences -> SUBSET Commits]
-    /\ sets \in [Fences -> {"no", "setting", "done"}] /\ worked \subseteq Fences
+    /\ sets \in [Fences -> {"no", "setting", "done", "wiped"}] /\ worked \subseteq Fences
     /\ st \in [Fences -> {"none", "asked", "setup", "live", "ended", "void", "again",
                           "marked", "sent"}]
     /\ go \in [Fences -> {"no", "sent", "ran", "refused", "unheard"}]
@@ -757,8 +792,11 @@ LandedWhole == \A f \in landed : said[f] \subseteq trunk \/ said[f] \in kept[f]
 LandsInOrder ==
     [][\A f \in landed' \ landed : \A g \in (f + 1)..fence : g \in given]_vars
 
-\* A commit whose worktree is gone is on the workstation, under a ref of its own start.
-NoneLost == \A f \in Fences : (Idle(f) /\ f \notin tree) => tip[f] \in kept[f] \cup {got[f]}
+\* A commit whose worktree is gone is on the workstation, under a ref of its own start, unless
+\* the disk went with it.
+NoneLost ==
+    \A f \in Fences : (Idle(f) /\ f \notin tree /\ sets[f] # "wiped") =>
+                         tip[f] \in kept[f] \cup {got[f]}
 
 \* An agent keeps the tree it works in, whatever removal still comes.
 TreeStays == \A f \in Fences : st[f] = "live" => f \in tree
@@ -784,6 +822,7 @@ TrunkForward == [][\A h \in Hosts : copy[h] \subseteq copy'[h]]_vars
 TrunkFollows == <>[](\A h \in Hosts : copy[h] = trunk)
 AllDone ==
     <>[](/\ tree = {}
+         /\ \A f \in 1..fence : sets[f] = "wiped" => rem[f] = "gone"
          /\ \A f \in 1..fence :
               \/ st[f] = "void"
               \/ /\ st[f] = "ended"

@@ -449,6 +449,18 @@ defmodule CodingAgentFramework.Sessions.Hosts do
   end
 
   @doc """
+  A person removed `host`: `orders` are the ones that were open, and each is `unknown` now, with the reason
+  `removed`. The node may have stored any of them, so what it asks for may still be done there. A message that
+  was read and not answered has the same word. In the transaction of `Link.remove/2`.
+  """
+  @spec removed(Store.db(), String.t(), [map]) :: :ok
+  def removed(db, host, orders) do
+    for order <- orders, do: settle(db, host, order, "unknown", %{"reason" => "removed"})
+    for row <- agents(db, host), do: run_over(db, host, row.agent, "removed")
+    :ok
+  end
+
+  @doc """
   `host`'s node came back with a new store: `orders` are the ones that were open, and each is
   `unknown` now. An agent that may still have a process there reads as `lost`, and an end `now` goes
   out for it under its fence: the first orders of the new numbering. Answers as the link's `lost:`

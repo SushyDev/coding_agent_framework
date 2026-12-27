@@ -55,6 +55,15 @@ defmodule CodingAgentFramework.StuckLinksTest do
     for r <- rows, do: {r.state, r.status}
   end
 
+  test "a stuck link whose host a person removed is stuck no more", ctx do
+    state = "stuck_link:mac:n1:7"
+    assert {:ok, %{stuck: [^state]}} = says(ctx, mac: stuck(7))
+    assert says(ctx, mac: link(:down, 6)) == {:ok, %{down: [], stuck: [], waiting: [state]}}
+    assert says(ctx, mac: link(:removed, 6)) == {:ok, %{down: [], stuck: [], waiting: []}}
+    assert [{^state, status}] = symptoms(ctx)
+    assert status != "open"
+  end
+
   test "a stuck link is one symptom, with the fact it is stuck at", ctx do
     state = "stuck_link:mac:n1:7"
     answer = {:ok, %{down: [], stuck: [state], waiting: []}}

@@ -15,6 +15,8 @@ defmodule CodingAgentFramework.Link.Heard do
   carrier's keepalive, and ssh does not say when it last heard it. So with the default bounds a
   host reads as unheard at most about 24 s after its last word.
 
+  A host that a person removed is `:removed`, and nothing is told of it: no time counts for it.
+
   `told:` is the host's setting: `:state` (shown only, the default) or `{:notice, ms}`, which asks
   for a notice after that long. Whoever sends it leaves it out in the host's quiet hours.
 
@@ -37,11 +39,12 @@ defmodule CodingAgentFramework.Link.Heard do
   @spec event(GenServer.server(), term) :: :ok
   def event(heard, {:state, _}), do: GenServer.cast(heard, :hello)
   def event(heard, {:cut, _}), do: GenServer.cast(heard, :cut)
+  def event(heard, :removed), do: GenServer.cast(heard, :removed)
   def event(_, _), do: :ok
 
   @doc """
-  `%{host: host, state: :heard | :unheard, since: ms, age: ms, told: setting}`. `since` and `age`
-  are nil while it is heard.
+  `%{host: host, state: :heard | :unheard | :removed, since: ms, age: ms, told: setting}`. `since` and
+  `age` are nil unless it is unheard.
   """
   @spec read(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def read(heard) do
@@ -64,7 +67,7 @@ defmodule CodingAgentFramework.Link.Heard do
 
     o = defaults |> Keyword.merge(opts) |> Map.new()
     _ = Map.fetch!(o, :host)
-    {:ok, count(%{o: o, since: nil, shown: false, count: 0})}
+    {:ok, count(%{o: o, since: nil, shown: false, removed: false, count: 0})}
   end
 
   # `count` numbers the times without a word, so a timer of an earlier one says nothing.
@@ -76,6 +79,9 @@ defmodule CodingAgentFramework.Link.Heard do
   end
 
   @impl true
+  def handle_cast(_, %{removed: true} = s), do: {:noreply, s}
+  # With no `since`, a timer that is still to come says nothing.
+  def handle_cast(:removed, s), do: {:noreply, %{s | removed: true, since: nil, shown: false}}
   def handle_cast(:cut, %{since: nil} = s), do: {:noreply, count(s)}
   def handle_cast(:cut, s), do: {:noreply, s}
 
@@ -86,7 +92,13 @@ defmodule CodingAgentFramework.Link.Heard do
 
   @impl true
   def handle_call(:read, _from, s) do
-    {state, since} = if s.shown, do: {:unheard, s.since}, else: {:heard, nil}
+    {state, since} =
+      cond do
+        s.removed -> {:removed, nil}
+        s.shown -> {:unheard, s.since}
+        true -> {:heard, nil}
+      end
+
     age = since && s.o.clock.() - since
     {:reply, {:ok, %{host: s.o.host, state: state, since: since, age: age, told: s.o.told}}, s}
   end

@@ -19,7 +19,9 @@ defmodule CodingAgentFramework.Link.Carrier do
   and only a hello sets it back. `timer:`, `fun.(message, ms)`, sends this process `message` after `ms`.
 
   **Events**, by `notify:`: `{:hello, n}` and `{:cut, n, reason, wait}`, `n` the dial's number and
-  `wait` the ms until the next one. `CodingAgentFramework.Link.Dial` names the reasons.
+  `wait` the ms until the next one. `CodingAgentFramework.Link.Dial` names the reasons. After `:removed`
+  there is no next one, and `wait` is nil: a person removed the host. A start for such a host dials once,
+  and no ssh goes out, since the link is asked first.
 
   A stop ends the ssh.
   """
@@ -43,8 +45,8 @@ defmodule CodingAgentFramework.Link.Carrier do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
-  `%{dial: :dialing | :joined | :waiting, dials: n, cuts: n, last: reason}`. `cuts` counts the
-  connections that ended after their hello, and `last` is why the last dial ended, or nil.
+  `%{dial: :dialing | :joined | :waiting | :removed, dials: n, cuts: n, last: reason}`. `cuts` counts
+  the connections that ended after their hello, and `last` is why the last dial ended, or nil.
   """
   @spec status(GenServer.server()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def status(carrier) do
@@ -98,10 +100,16 @@ defmodule CodingAgentFramework.Link.Carrier do
     reason = with {:shutdown, reason} <- reason, do: reason
     {_, most} = s.o.again
     cuts = if s.dial == :joined, do: s.cuts + 1, else: s.cuts
-    s.o.timer.({:dial, s.dials}, s.wait)
-    s.o.notify.({:cut, s.dials, reason, s.wait})
-    wait = min(s.wait * 2, most)
-    {:noreply, %{s | dial: :waiting, pid: nil, wait: wait, cuts: cuts, last: reason}}
+    s = %{s | pid: nil, cuts: cuts, last: reason}
+
+    if reason == :removed do
+      s.o.notify.({:cut, s.dials, reason, nil})
+      {:noreply, %{s | dial: :removed}}
+    else
+      s.o.timer.({:dial, s.dials}, s.wait)
+      s.o.notify.({:cut, s.dials, reason, s.wait})
+      {:noreply, %{s | dial: :waiting, wait: min(s.wait * 2, most)}}
+    end
   end
 
   def handle_info(_, s), do: {:noreply, s}

@@ -110,6 +110,7 @@ defmodule CodingAgentFramework.Mailbox.Transport.Host do
   defp over("given_up", host), do: "was given up on host #{host} before it answered"
   defp over("gone", host), do: "its run on host #{host} is over with no answer told"
   defp over("store_lost", host), do: "host #{host} lost what it knew of that run"
+  defp over("removed", host), do: "host #{host} was removed, and may still run it"
   defp over("passed", host), do: "a person passed over what host #{host} told of that run"
   defp over(_why, host), do: "what became of its run on host #{host} is not known"
 

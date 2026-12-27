@@ -22,7 +22,8 @@ defmodule CodingAgentFramework.Link.Dial do
     ssh ended with rows still on their way to it (`Shell.ended/2`). After a hello `text` is empty,
     since what came last may be half of a person's message.
   - what `Link` let it go for (`:replaced`, `:bad_line`, …), or `:no_link`. `:store_busy` is also
-    the answer of a `Link` that is closed (`Link.Side`).
+    the answer of a `Link` that is closed (`Link.Side`), and `:removed` that of one whose host a person
+    removed.
   """
 
   use GenServer, restart: :temporary
@@ -57,7 +58,9 @@ defmodule CodingAgentFramework.Link.Dial do
     words = ssh_words(opts)
     args = ["-N", "-U", opts.socket]
 
+    # The link is asked first: no ssh goes to a host that was removed.
     with {:link, link} when link != nil <- {:link, s.link},
+         {:connect, s, :ok} <- {:connect, s, wanted(link)},
          {:ok, ssh} <- Shell.start(opts.host, opts.nc, args, ssh: words, reaper: s.reaper),
          s = %{s | ssh: ssh},
          {:connect, s, :ok} <- {:connect, s, Link.connect(s.link, self())} do
@@ -68,8 +71,18 @@ defmodule CodingAgentFramework.Link.Dial do
     else
       {:link, nil} -> {:stop, {:shutdown, :no_link}, s}
       {:connect, s, {:refused, {:sqlite, :busy}}} -> {:stop, {:shutdown, :store_busy}, s}
+      {:connect, s, {:refused, :removed}} -> {:stop, {:shutdown, :removed}, s}
       {:connect, s, _} -> {:stop, {:shutdown, :no_link}, s}
       {:refused, reason} -> {:stop, {:shutdown, reason}, s}
+    end
+  end
+
+  # A store that can't be read does not say that the host is still wanted.
+  defp wanted(link) do
+    case Link.status(link) do
+      {:ok, %{state: :removed}} -> {:refused, :removed}
+      {:ok, _} -> :ok
+      no -> no
     end
   end
 

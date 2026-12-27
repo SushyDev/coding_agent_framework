@@ -60,6 +60,7 @@ defmodule CodingAgentFramework.Link do
     fact TEXT NOT NULL, reason TEXT NOT NULL, reads TEXT NOT NULL, who TEXT NOT NULL,
     at INTEGER NOT NULL,
     UNIQUE (host, era, n));
+  CREATE TABLE IF NOT EXISTS link_removed (host TEXT PRIMARY KEY, at INTEGER NOT NULL);
   """
   @node [:node, :era, :written, :acked, :applied]
   @order [:n, :agent, :kind, :fence, :body, :at, :outcome]
@@ -137,6 +138,35 @@ defmodule CodingAgentFramework.Link do
   end
 
   @doc """
+  A person removes the host (`model/tla/HostSeat.tla`, rule 9). In one commit each order with no outcome
+  is `unknown` with the detail `removed`, and `fun.(db, orders)` writes what that means for its owner.
+  `orders` are those, as they were. One that the node never said it stored is among them: that word may
+  be what was lost, so it may still run there.
+
+  Then the carrier is let go. From then on the link takes no carrier and no order, also after a
+  restart: `{:refused, :removed}`. So a fact that comes later is not applied, and the node, which hears
+  no word that it is stored, keeps it.
+
+  `fun` answers `{:ok, answer, cues}`, and this `{:ok, answer}`. When it answers or throws
+  `{:refused, reason}`, nothing has changed. After an `unknown`, `removed?/2` says whether it was done.
+
+      {:ok, 2} = Link.remove(link, fn _db, orders -> {:ok, length(orders), []} end)
+      {:refused, :removed} = Link.connect(link, carrier)
+  """
+  @spec remove(GenServer.server(), (Store.db(), [map] -> {:ok, term, list} | {:refused, term})) ::
+          {:ok, term} | {:refused, term} | {:unknown, term}
+  def remove(link, fun) when is_function(fun, 2), do: Side.call(link, {:remove, fun})
+
+  @doc "Whether `host` was removed, by the instance's store `db`, which a link has opened before."
+  @spec removed?(Store.db(), String.t()) :: boolean
+  def removed?(db, host),
+    do: Store.query(db, "SELECT 1 FROM link_removed WHERE host = ?1", [host]) != []
+
+  @doc "The orders with no outcome yet, the oldest first, each `%{n, agent, kind, fence, body, at, outcome}`."
+  @spec open_orders(GenServer.server()) :: {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def open_orders(link), do: Side.call(link, {:read, &unsettled_orders/1})
+
+  @doc """
   Its state, the node's id and commit, and the cursors. `hello` is a reference of the hello that the state
   comes from, another for each, and nil with none. So a caller can tell a new hello from the one before.
   """
@@ -160,7 +190,7 @@ defmodule CodingAgentFramework.Link do
       first = [host: host, era: 1, written: 0, acked: 0, applied: 0]
       Store.insert(db, "link_nodes", first, "ON CONFLICT DO NOTHING")
       [node] = Store.select(db, "link_nodes", @node, "host = ?1", [host])
-      {:ok, node}
+      {:ok, Map.put(node, :removed, removed?(db, host))}
     end)
   rescue
     busy in Store.Busy ->
@@ -210,9 +240,7 @@ defmodule CodingAgentFramework.Link do
   defp renumber(s, node) do
     renumbered =
       Side.atomic(s.db, fn ->
-        open = orders(s, "outcome IS NULL ORDER BY n", [])
-        lost = [s.host, s.era, "unknown", "store_lost"]
-        Store.query(s.db, "UPDATE link_orders SET #{unsettled(3)}", lost)
+        open = close(s, "store_lost")
         {orders, cues} = answer!(s.lost.(s.db, open))
         s = %{s | node: node, era: s.era + 1, written: 0, acked: 0, applied: 0}
         {_, s} = append(s, orders)
@@ -224,6 +252,29 @@ defmodule CodingAgentFramework.Link do
       {:refused, reason} -> {{:stuck, :lost, reason}, s, []}
     end
   end
+
+  @impl true
+  def close_for_good(s, fun) do
+    Side.atomic(s.db, fn ->
+      open = close(s, "removed")
+      Store.insert(s.db, "link_removed", host: s.host, at: System.system_time(:millisecond))
+
+      case fun.(s.db, open) do
+        {:ok, answer, cues} when is_list(cues) -> {answer, %{s | removed: true}, cues}
+        {:refused, reason} -> throw({:refused, reason})
+        _ -> throw({:refused, :bad_answer})
+      end
+    end)
+  end
+
+  # Each order with no outcome is unknown from here. Answers them as they were.
+  defp close(s, why) do
+    open = unsettled_orders(s)
+    Store.query(s.db, "UPDATE link_orders SET #{unsettled(3)}", [s.host, s.era, "unknown", why])
+    open
+  end
+
+  defp unsettled_orders(s), do: orders(s, "outcome IS NULL ORDER BY n", [])
 
   # Only an order with no outcome gets one.
   defp unsettled(i),

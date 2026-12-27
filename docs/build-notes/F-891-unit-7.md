@@ -13,7 +13,7 @@ is accepted.
 | 7d | The instance's record of a start: its reason to wait, seat, fence, order, resume and give-up. The answer to "where is this agent" | `HostSeat.tla` |
 | 7e | The process that moves those rows: push, worktree, order, fetch, one resume, release, removal | both |
 | 7g | Between 7e and 7f: the node runs the project's `setup:` in a new worktree (below) | decided there |
-| 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each | `HostSeat.tla`, rule 9 |
+| 7h | Between 7e and 7f: a person removes a host that never comes back. Until then its rows keep their seats until a word on each. The removal is built; the return is not | `HostSeat.tla`, rule 9 |
 | 7f | `start_delegate` with `host:`, its end, and its report to the parent | – |
 
 Since 7c, the node ends by itself the process that an `unknown` end left (`F-891-unit-7c.md`).
@@ -550,6 +550,102 @@ reads, and the row is compared again in the transaction that changes it.
 | a give-up's cue only for a start that is there | "a give-up with no answer from the link tells the page only of a start that is there" |
 
 **For the panel's unit:** it shows `without`, what the end would lack, before the person chooses, where it can.
+
+## 7h, second part. A person removes a host
+
+`HostSeats.Removals` is one act of a person, for a host that does not come back. They read what it closes
+(`shown/3`) and give the counts back. If one differs by then, the answer is the new list and nothing has changed.
+A host that is quiet or asleep is never removed by itself.
+
+**What it does, in one transaction on the host's link** (`Link.remove/2`):
+
+- the link lets its carrier go, and takes no carrier and no order any more, also after a restart;
+- each open order is `unknown` with the reason `removed`. The sender of a message reads that the host was removed and
+  may still run the agent;
+- each start is over, and one that had a seat is `noted`. A noted agent holds no seat, no name and no branch. A
+  person can close the list of them, and the rows stay noted.
+
+**What was confirmed is not what the host has.** In the model a removal knows what the host stored. The instance
+knows only what the node confirmed, and that word may be what was lost. So no open order is ever called "never
+sent", and a start among them may have run. `HostSeat.tla` does not model this.
+
+**No ssh goes there.** `Dial` asks the link before it starts ssh. After `removed` the carrier sets no timer and
+reads `dial: :removed`. After a restart it asks once more, and starts no ssh. `Link.status/1`, `Link.Heard.read/1` and
+`host_links/1` read `removed` too: no time counts as unheard, no notice is due, and the symptom `stuck_link` passes.
+`host_down` stays as it was. It says that the processes here ended, which is true of a removed host as well.
+
+**A message to an agent there** ends once, and its sender reads that the host was removed and the message was not
+sent. `HostSeats.home/2` answers `{:unknown, {:removed, host}}`, for one that waited and for one sent later. A row that
+was marked, and whose order the link then refused, goes the same way. What the link had is `unknown`, as before.
+
+**A fact that meets the removal.** Before the transaction it is applied and confirmed. After it, neither: the
+node hears nothing, so it keeps the fact.
+
+**A last commit that is only on the host** keeps its branch. The start reads `["lost", "removed"]` with the commit, or
+`no_head` when no end was told. That is read from the rows, not stored: a fetch that began before the removal and
+failed after it would write over it. A person gives the start up, and the answer names the told commit and the
+fetched one. `Drops` in `HostGit.tla` lets a person do so on any host. The code is stricter: elsewhere it is refused
+`:told`, because the commit can still be fetched. `AllDone` assumes that a person does give up such a start.
+
+**Not in it.** The host does not come back yet: that is the third part. The page for all this is a unit of its own.
+Asking the host again, choosing a commit and a word are refused `{:removed, host}`. Each needs a fetch.
+
+`bin/check-model HostSeat` is 37 of 37, `HostGit` 34 of 34. The new configurations:
+
+| Configuration | States generated | Seconds |
+|---|---|---|
+| `HostSeat_Removed` | 145,861 | 16 |
+| `HostSeat_RemovedLost` | 385,444 | 30 |
+| `HostSeat_RemovedTwice` | 616,608 | 51 |
+| `HostGit_Dropped` | 302,743 | 11 |
+| `HostGit_Again` (smaller) | 374,018 | 6 |
+
+The old `HostGit_Again` is `slow/HostGit_AgainLarge` now. It was not run again under that name. The new breaks:
+
+| Break | What it does | Fails |
+|---|---|---|
+| `SentLater` | an order that the host never got is sent at the return | `NoneSent` |
+| `OldGoneClears` | a `gone` from before the return clears the agent | `NoLateEnd` |
+| `OldGoneOpens` | such a `gone` opens the start again | `OldIsOver` |
+| `AnyEnd` | of two removals, the first one's end clears too | `NoLateEnd` |
+| `EndByFence` | the end answers "over" while the process lives | `SeatCovers` |
+| `EmptyClears` | a host with an empty store clears its agents | `SeatCovers` |
+| `CloseForgets` | closing the list forgets the agents | `SeatCovers` |
+| `ClearedSilent` | an end is not told to who removed the host | `RemoverHears` |
+| `DroppedUnfetched` | a start with a lost commit can't be given up | `AllDone` |
+| `GoneWaits` | a replaced disk is waited for | `AllDone` |
+| `ByBranch` | the cleanup goes by the branch, not the start | `TreeStays` |
+
+`HostSeat.tla` has no fences. In `EndByFence` an end that the node judges by its fence is one that answers too early.
+
+**Each guard was taken out, and a test failed:**
+
+| Taken out | What failed |
+|---|---|
+| the link refuses a carrier; an order; both after a restart | a removed host gets no carrier and no order |
+| the carrier is let go | a fact is applied before the removal, and not after it |
+| an unconfirmed order is among the open ones | an order that the node stored, with its word on that lost |
+| `ask/3` refuses the host | the host takes no start |
+| no fetch and no cleanup is due there | a commit that is only on the removed host; a start that never ran there |
+| an open start order may have run | an order with no word from the host may run there |
+| only a start with a seat is noted | the person gives back what they were shown |
+| the agent's fence moves | the host takes no start |
+| a lost agent did run | an agent that was lost before stays lost |
+| the branch that is held shows as `lost`, or `no_head` | a commit that is only on the removed host; an order with no word |
+| what only the host can settle is not shown | what only the host could still settle |
+| a word is refused | an order with no word from the host |
+| a told start is not given up on another host, by either function | a host that is not removed is asked for the commit |
+| the counts | the person gives back what they were shown |
+| a commit that is here needs no give-up | a host that is not removed is asked for the commit |
+| `ask_again/3` and `choose/5` are refused | the host takes no start |
+| a message that was read and not answered gets its word | with no answer the sender is told once |
+| the link is asked before ssh; no timer after `removed` | a host that was removed is let go, and no ssh goes to it again |
+| the link reads `removed`, and says so at each start | a removed host gets no carrier and no order |
+| the link says so at the removal, before the cut | a host that a person removed is not unheard; the cut of a removal starts no count |
+| `Heard` takes it, keeps it, and drops its count | the same two |
+| a stuck fact is over there | a stuck link whose host a person removed is stuck no more |
+| `home/2` names the removed host; the rows end | the tests of `mailbox_removed_test.exs` |
+| a marked row, and what rides it, go back when the link refuses | a marked message that the link of a removed host refuses |
 
 ## What was checked
 

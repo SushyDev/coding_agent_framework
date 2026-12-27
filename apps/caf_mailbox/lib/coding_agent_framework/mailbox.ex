@@ -326,7 +326,8 @@ defmodule CodingAgentFramework.Mailbox do
   too; and `hosts:`, for agents on other hosts (F-929; without it every agent is here), a map of two
   functions. `home:` takes an agent's name and answers `:here`, `{:host, host, fence}`, or `{:unknown,
   reason}`, which leaves its rows `queued` with no bound. The reason `:starting` is for a start that
-  still waits. It is asked often, so it must be one short read.
+  still waits. After `{:removed, host}` its queued rows end, and each sender is told that the host was
+  removed and the message was not sent. It is asked often, so it must be one short read.
   `order:` takes a host and an order for `Sessions.Hosts.orders/3`, and answers as `Link.write/2`
   does. It runs in a task, never in this process.
   """
@@ -3031,6 +3032,10 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp unknown_why(m, :given_up), do: "#{m.to_agent} was given up on #{m.host} before it answered"
+
+  defp unknown_why(m, "removed"),
+    do: "host #{m.host} was removed, and may still run #{m.to_agent}"
+
   defp unknown_why(m, nil), do: "host #{m.host} could not tell"
   defp unknown_why(m, why), do: "host #{m.host} could not tell (#{why})"
 
@@ -3434,6 +3439,7 @@ defmodule CodingAgentFramework.Mailbox do
     case home(s, to) do
       :here -> target_here(s, to, folds, drain_word)
       {:host, _host, _fence} = there -> there
+      {:unknown, {:removed, _host} = removed} -> removed
       {:unknown, _why} -> :home_unknown
     end
   end
@@ -3571,6 +3577,8 @@ defmodule CodingAgentFramework.Mailbox do
       :here -> cause_here(s, to, oldest, at)
       {:host, host, fence} -> cause_there(s, host, fence, oldest)
       {:unknown, :starting} -> "it has not started on its host yet"
+      # This pass ends it, and says so.
+      {:unknown, {:removed, _host}} -> nil
       {:unknown, why} -> "its host is not known: #{Store.text(why)}"
     end
   end
@@ -3678,6 +3686,26 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp deliver(s, _rows, :home_unknown), do: s
+
+  # A person removed its host. What the link had is settled by the removal's word, so these never went.
+  # First the notice, under a key of its own: a restart between the two tells it once.
+  defp deliver(s, rows, {:removed, host}) do
+    for %{status: "queued"} = m <- rows do
+      text = "not sent: message #{m.id} to #{m.to_agent}: host #{host} was removed. "
+
+      host_told(
+        s,
+        m,
+        "removed",
+        text <> "Start #{m.to_agent} again, then send the message again."
+      )
+
+      write(s, m, status: "ended", attempt: {:removed, host})
+    end
+
+    s
+  end
+
   defp deliver(s, _rows, :not_started), do: s
   defp deliver(s, _rows, :moving), do: s
   defp deliver(s, _rows, :limited), do: s
@@ -3880,6 +3908,16 @@ defmodule CodingAgentFramework.Mailbox do
     write(s, m, status: "undelivered", attempt: refused)
     back = [status: "queued", via: nil, at: nil, sent_at: nil, run: nil, attempt: :carrier]
     for %{status: "sending"} = r <- Table.host_riders(s.db, m.id), do: write(s, r, back)
+  end
+
+  # The link writes nothing for a removed host any more. An earlier call for this hand may have been
+  # written, and then the removal's word settles the row. With no word it never went, nor what rides it.
+  defp ordered(s, m, {:refused, :removed}) do
+    if Transport.Host.settle(m, words(s, m), m.fence) == :ask do
+      back = [status: "queued", via: nil, at: nil, sent_at: nil, run: nil, attempt: :removed]
+      for r <- Table.host_rows(s.db), r.via == "host" and r.at == m.id, do: write(s, r, back)
+      write(s, m, back)
+    end
   end
 
   defp ordered(s, m, {_refused_or_unknown, why}), do: tried(s, m, why)
