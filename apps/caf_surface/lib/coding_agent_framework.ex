@@ -2732,7 +2732,8 @@ defmodule CodingAgentFramework do
            extensions: extensions,
            deps_bump: deps_bumper(c, w.programs, pid),
            unit_git: git,
-           own: {Own, own}
+           own: {Own, own},
+           test_dbs: w.test_dbs && {TestDbs.Projects, w.test_dbs}
          ]}
     end
   end
@@ -2775,7 +2776,11 @@ defmodule CodingAgentFramework do
          {:ok, account} <- Accounts.ready(w.accounts, start.account) do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
-      own = Map.to_list(start.variables) ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
+
+      # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here.
+      dbs = if w.test_dbs, do: TestDbs.Projects.env(w.test_dbs, agent, start.project), else: []
+      given = Map.to_list(Map.merge(start.variables, Map.new(dbs)))
+      own = given ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
@@ -4653,7 +4658,7 @@ defmodule CodingAgentFramework do
   defp waits_ended(agents, names),
     do: {:ok, Enum.filter(names, &Sessions.Agents.ended?(Sessions.Agents.get(agents, &1)))}
 
-  # F-705: each project's `test_dbs` server, on the workstation, under `Jobs`' instance name,
+  # F-705: each project's `test_dbs` server, on this host, under `Jobs`' instance name,
   # whose prefixes are `x`'s where an agent's are `a`'s; nil when no project declares one.
   defp test_dbs(c, programs, agents) do
     declared = for {name, %{test_dbs: %{} = d}} <- c.projects, do: {name, d}

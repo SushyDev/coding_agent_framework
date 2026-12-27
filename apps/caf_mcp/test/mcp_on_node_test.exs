@@ -181,6 +181,7 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       for {tool, why} <- [
             {"app_lint", "not_by_command"},
             {"reload_tools", "not_by_command"},
+            {"test_db_reset", "not_by_command"},
             {"service_start", "not_on_this_host"},
             {"login_send", "operator_only"},
             {"no_such_tool", "unknown_tool"}
@@ -232,7 +233,6 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
     for {tool, args, what} <- [
           {"service_start", %{}, "service_start"},
           {"keep_background", %{}, "keep_background"},
-          {"test_db_reset", %{}, "test_db_reset"},
           {"kill_own", %{"run" => "r1"}, "kill_own by run"},
           {"stop_background", %{"task" => "b1"}, "your own stop_background"},
           {"stop_background", %{"agent" => "d1", "task" => "b1"}, "your own stop_background"},
