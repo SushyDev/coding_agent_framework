@@ -541,15 +541,18 @@ defmodule CodingAgentFramework.Delegates do
 
   @doc """
   What `parent`'s delegate `name` has said of its brief while work of it is still open (F-943),
-  for a caller whose wait for the report ran out: `{:ok, %{open: names, reply: text}}`, `reply`
-  nil when no turn of it has one, or `{:ok, nil}` when no work is open: its report is taken, or
-  its turn runs. Answers else as `fix_state/3`, and is served and bounded as it is.
+  for a caller whose wait for the report ran out: `{:ok, %{open: names, reply: text, gone:
+  gone}}`, `reply` nil when no turn of it has one, or `{:ok, nil}` when no work is open: its
+  report is taken, or its turn runs. `gone` is true when its process ended before a turn closed
+  that work and no settle has read it yet (F-981): no report comes, and the next settle tells the
+  parent so. `open` is then what its end left, `[]` when the work had ended and only the turn to
+  report it was lost. Answers else as `fix_state/3`, and is served and bounded as it is.
 
       Delegates.open_work(delegates, "app-main", "app-unit-review")
-      #=> {:ok, %{open: ["mix test"], reply: "The suite is still running."}}
+      #=> {:ok, %{open: ["mix test"], reply: "The suite is still running.", gone: false}}
   """
   @spec open_work(GenServer.server(), String.t(), String.t()) ::
-          {:ok, %{open: [String.t()], reply: String.t() | nil} | nil}
+          {:ok, %{open: [String.t()], reply: String.t() | nil, gone: boolean} | nil}
           | {:refused, term}
           | {:unknown, term}
   def open_work(delegates, parent, name) do
@@ -3536,10 +3539,16 @@ defmodule CodingAgentFramework.Delegates do
 
       case Turn.next(row, fold) do
         {:open, %{work: work} = chain} when work != %{} ->
-          {:ok, %{open: Enum.uniq(names(chain) ++ held), reply: said(chain.reply.text)}}
+          {:ok,
+           %{open: Enum.uniq(names(chain) ++ held), reply: said(chain.reply.text), gone: false}}
 
+        {:cut, chain} ->
+          {:ok,
+           %{open: Enum.uniq(names(chain) ++ held), reply: said(chain.reply.text), gone: true}}
+
+        # With only the framework's work open, the last reply is the report.
         {:finished, r} when held != [] ->
-          {:ok, %{open: held, reply: said(headless_text(r))}}
+          {:ok, %{open: held, reply: said(headless_text(r)), gone: false}}
 
         _none ->
           {:ok, nil}
@@ -3550,7 +3559,9 @@ defmodule CodingAgentFramework.Delegates do
 
       case s |> pin(agent) |> turn_of(row, agent, Turn.uuid(row)) do
         {{:ok, {:ok, %{open: open} = turn}}, _s} when open != [] or names != [] ->
-          {:ok, %{open: open ++ names, reply: chain_reply(turn)}}
+          # With only the framework's work open, the last reply is the report (`gone/8`).
+          gone = open != [] and Agents.free?(agent)
+          {:ok, %{open: open ++ names, reply: chain_reply(turn), gone: gone}}
 
         {{:ok, _none}, _s} ->
           {:ok, nil}

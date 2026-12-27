@@ -390,6 +390,37 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
            }
   end
 
+  # F-981: nothing cues `Delegates` here, so no settle reads the end before the timeout.
+  test "run_delegate at its timeout says the process is gone and what to do then", ctx do
+    {_, 0} = System.cmd(program!(:mkfifo), [Path.join(ctx.dir, "bg.fifo")])
+    args = Map.merge(start_args("unit/one"), %{"brief" => "bg go", "timeout" => scaled(10_000)})
+    call = Task.async(fn -> tool(ctx, "main", "run_delegate", args) end)
+
+    {:ok, reply} =
+      await(fn ->
+        case Delegates.open_work(ctx.delegates, "main", "app-unit-one") do
+          {:ok, %{open: ["wait"], reply: "done " <> _ = reply, gone: false}} -> {:ok, reply}
+          other -> {:waiting, other}
+        end
+      end)
+
+    # The stand-in's background command has a pid file too, so the pid is the agent row's.
+    kill(agent(ctx, "app-unit-one").pid)
+
+    assert %{"unknown" => %{"next" => next} = said} = Task.await(call, scaled(30_000))
+
+    assert Map.delete(said, "next") == %{
+             "delegate" => "app-unit-one",
+             "reason" => "timeout",
+             "open" => ["wait"],
+             "last_reply" => reply,
+             "gone" => true
+           }
+
+    assert next =~ "The process of app-unit-one is gone before it reported"
+    assert next =~ "start a delegate for it"
+  end
+
   test "a fix is the parent's, once per state, and never acts on a state that moved", ctx do
     File.write!(Path.join(ctx.dir, "hold"), "")
     {req_one, _} = stuck(ctx, "unit/one")

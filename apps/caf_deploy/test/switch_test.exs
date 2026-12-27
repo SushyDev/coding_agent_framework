@@ -332,7 +332,7 @@ defmodule CodingAgentFramework.Deploy.SwitchTest do
     : 2>/dev/null > "#{c.dir}/pids/$$" || exit 0
     trap 'echo asked to stop; exit 0' TERM
     echo ready
-    read -r -t 120 _ <> "#{c.dir}/quiet"
+    read -r -t #{stand_in_idle()} _ <> "#{c.dir}/quiet"
     """)
 
     opts = [:binary, :exit_status, args: [path, home, "bin/app"]]

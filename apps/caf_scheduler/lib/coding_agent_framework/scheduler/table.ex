@@ -200,6 +200,33 @@ defmodule CodingAgentFramework.Scheduler.Table do
   end
 
   @doc """
+  The leases of the file at `path` for a reader outside the tree: `unreleased/1`, then
+  `released/2`'s last `ended`, none for 0. Both are read in one snapshot (F-981), so a lease that
+  ends between the two is in the answer once, still held. Read one after the other with no
+  snapshot, it is in neither or in both. `{:ok, []}` for a file with no leases yet; a file it
+  cannot read answers as `Store.snapshot/2`. `between` is called between the two reads, for a
+  test that ends a lease there.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "both.db")
+      iex> {:ok, _db} = CodingAgentFramework.Scheduler.Table.open(path)
+      iex> CodingAgentFramework.Scheduler.Table.held_and_released(path, 20)
+      {:ok, []}
+  """
+  @spec held_and_released(String.t(), non_neg_integer, (-> term)) ::
+          {:ok, [map]} | {:refused, {:sqlite, term}}
+  def held_and_released(path, ended, between \\ fn -> :ok end) do
+    Store.snapshot(path, fn db, tables ->
+      if MapSet.member?(tables, "leases") do
+        held = unreleased(db)
+        between.()
+        held ++ if(ended > 0, do: released(db, ended), else: [])
+      else
+        []
+      end
+    end)
+  end
+
+  @doc """
   The units each resource's unreleased leases hold, as the rows say. For each `{:long, r}` key
   of `capacity` (F-438, `Scheduler.Short`), also the units of `r` the leases not taken as short
   hold under that key: a lease with no estimate's `short` is long. For each `{:not_landing, r}`
