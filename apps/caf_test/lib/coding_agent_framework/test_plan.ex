@@ -7,8 +7,8 @@ defmodule CodingAgentFramework.TestPlan do
   `Store.query/3`, in order: the steps SQLite names for it on `db`, one a line. The store's module
   is given, since the store's own tests use this app.
 
-  It traces the module `store`, so two tests of one VM never call it at once: keep an app's
-  calls in one test module.
+  It traces `store` in a trace session of its own, so tests of one VM may call it at once, and a
+  test that traces another process meanwhile gets no call of `store`'s.
   """
 
   import ExUnit.Assertions
@@ -20,15 +20,16 @@ defmodule CodingAgentFramework.TestPlan do
     # The read runs in a task that this process traces: a process gets no trace of itself.
     reader = Task.async(fn -> receive(do: (:read -> read.())) end)
     pid = reader.pid
-    :erlang.trace_pattern({store, :query, 3}, true, [:local])
-    :erlang.trace(pid, true, [:call])
+    session = :trace.session_create(:plans, self(), [])
+    1 = :trace.function(session, {store, :query, 3}, true, [:local])
+    1 = :trace.process(session, pid, true, [:call])
     send(pid, :read)
     Task.await(reader)
-    :erlang.trace_pattern({store, :query, 3}, false, [:local])
 
     # Trace messages arrive on their own time: every one sent is in once this answer is.
-    ref = :erlang.trace_delivered(pid)
+    ref = :trace.delivered(session, pid)
     assert_receive {:trace_delivered, ^pid, ^ref}, scaled(5_000)
+    :trace.session_destroy(session)
 
     for {sql, args} <- calls(pid) do
       db
