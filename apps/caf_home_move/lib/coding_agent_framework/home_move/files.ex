@@ -1458,6 +1458,40 @@ defmodule CodingAgentFramework.HomeMove.Files do
         do: {encode(old), encode(new)}
   end
 
+  @doc """
+  The project folder names that two or more folders of `dirs` encode to (`encode/1`) while
+  their new places encode apart, for each name in `present`, the names of the project folders
+  in the moved accounts: `[{name, paths}]`, each path at its old place, sorted, at most 100
+  names. The move cannot tell which folder such a project folder belongs to. Two paths with
+  one encoded name whose new places encode alike too, as `a_b` beside `a-b` in one folder, are
+  harmless: the folder maps the same either way. A person removes or renames one of the
+  folders, and the move then reads one.
+
+      iex> mapping = [{"/h/old", "/h/new"}, {"/h/old/checkouts", "/h/new/projects"}]
+      iex> dirs = ["/h/old/checkouts/x", "/h/old/checkouts-x", "/h/old/a_b", "/h/old/a-b"]
+      iex> present = MapSet.new(["-h-old-checkouts-x", "-h-old-a-b"])
+      iex> CodingAgentFramework.HomeMove.Files.ambiguous_folders(dirs, mapping, present)
+      [{"-h-old-checkouts-x", ["/h/old/checkouts-x", "/h/old/checkouts/x"]}]
+  """
+  @spec ambiguous_folders([String.t()], mapping, MapSet.t()) :: [{String.t(), [String.t()]}]
+  def ambiguous_folders(dirs, mapping, present) do
+    back = compile(longest_first(for {old, new} <- mapping, do: {new, old}))
+    forth = compile(longest_first(mapping))
+
+    for dir <- dirs,
+        old = replace(dir, back),
+        name = encode(old),
+        MapSet.member?(present, name),
+        uniq: true do
+      {name, old, encode(replace(old, forth))}
+    end
+    |> Enum.group_by(&elem(&1, 0))
+    |> Enum.filter(fn {_, all} -> length(Enum.uniq_by(all, &elem(&1, 2))) > 1 end)
+    |> Enum.map(fn {name, all} -> {name, all |> Enum.map(&elem(&1, 1)) |> Enum.sort()} end)
+    |> Enum.sort()
+    |> Enum.take(100)
+  end
+
   defp dirs(root) do
     root
     |> walk([], fn path, stat, acc -> if stat.type == :directory, do: [path | acc], else: acc end)

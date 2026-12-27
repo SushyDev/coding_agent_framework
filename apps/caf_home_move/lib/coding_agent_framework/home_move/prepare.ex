@@ -56,7 +56,9 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
        the move's rewrite (`Files.rewrite/5`) on the early tree: no agent writes there. The
        project folders' names and pairs are read once for the whole move, from each tree where
        it is now, before any early tree is rewritten: the early tree stands nowhere the move
-       maps. The home's event logs are kept as they are. Each entry gets its path in the early
+       maps. Two folders that encode as one project folder of a moved account, and whose new
+       places encode apart, are refused by name, `{:ambiguous_folders, list}` (`words/2`): the
+       names read here would not be those the rewrite reads at the new places. The home's event logs are kept as they are. Each entry gets its path in the early
        tree (`at`), and a `:digested` one its digest as rewritten (`rewritten`), and is `:done`.
     7. The record, written to `record` and synced, with the names and pairs it used.
   """
@@ -169,14 +171,28 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end
   end
 
-  # The project folders' names and pairs, read once for the whole move from every tree where
-  # it is now, before any early tree is rewritten: each early tree and each record use the
-  # same. An old tree's folders map back to themselves, so these are what the rewrite under the
-  # hold reads at the new places. They are read by `find`, which passes over a folder it cannot
-  # read or that vanishes, where `Files`' walk would raise: the hold compares them with its own.
-  # The folders go in the walk's order, a folder before its entries, names sorted.
-  defp words(move, ways) do
-    places = for {old, new, _} <- ways, do: if(Files.exists?(old), do: old, else: new)
+  @doc """
+  The project folders' names and pairs of `move`, read once for the whole move from every tree
+  of `ways` (`HomeMove.ways/1`) where it is now: by the prepare before any early tree is
+  rewritten, and by the hold (`HomeMove.Hold`) before anything moves. An old tree's folders map
+  back to themselves, so these are what the rewrite reads at the new places. They are read by
+  `find`, which passes over a folder it cannot read or that vanishes, where `Files`' walk would
+  raise. The folders go in the walk's order, a folder before its entries, names sorted.
+  Answers `{:ok, %{mapping: mapping, names: names, pairs: pairs}}`, `find`'s `{:unknown, …}`,
+  or `{:refused, {:ambiguous_folders, list}}` (`Files.ambiguous_folders/3`) when two folders
+  encode as one project folder of a moved account and their new places encode apart: the
+  move could not tell which the project folder is. A person removes or renames one of them.
+  """
+  @spec words(HomeMove.t(), list) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def words(move, ways) do
+    # A copy leaves its old place whole until the remove. A tree moved by renames may be half
+    # in each place, its names in one or the other.
+    places =
+      for {old, new, how} <- ways,
+          place <- if(how == :copy and Files.exists?(old), do: [old], else: [old, new]),
+          Files.exists?(place),
+          do: place
+
     mapping = HomeMove.mapping(move)
 
     with {:ok, all} <- entries_of(places, move.programs.find) do
@@ -193,19 +209,43 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         |> Enum.sort()
 
       names = Files.folder_names_of(dirs, mapping)
+      present = MapSet.new(Enum.flat_map(in_projects, &elem(&1, 1)))
 
-      {:ok,
-       %{
-         mapping: mapping,
-         names: names,
-         pairs: Files.folder_pairs_of(in_projects, mapping, names)
-       }}
+      case Files.ambiguous_folders(dirs, mapping, present) do
+        [] ->
+          {:ok,
+           %{
+             mapping: mapping,
+             names: names,
+             pairs: Files.folder_pairs_of(in_projects, mapping, names)
+           }}
+
+        ambiguous ->
+          {:refused, {:ambiguous_folders, ambiguous}}
+      end
     end
   end
 
+  # Only what the names read: each folder, each `.claude.json`, and each entry directly in a
+  # folder named `projects`. A tree's other files may be millions, as in a build folder.
+  @wanted [
+    "(",
+    "-type",
+    "d",
+    "-o",
+    "-name",
+    ".claude.json",
+    "-o",
+    "-regex",
+    ".*/projects/[^/]*",
+    ")"
+  ]
+
   defp entries_of(places, find) do
     Enum.reduce_while(places, {:ok, []}, fn place, {:ok, acc} ->
-      case found([place, "-xdev", "-printf", "%D %y %p\\0"], find, [0, 1]) do
+      args = [place, "-xdev" | @wanted] ++ ["-printf", "%D %y %p\\0"]
+
+      case found(args, find, [0, 1]) do
         {:ok, out, _status} ->
           lines =
             for line <- String.split(out, <<0>>, trim: true),
@@ -248,14 +288,14 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
          {:ok, t0} <- stamped(old, p.find),
          :ok <- ok(File.write(Path.join(early, "mark"), mark(old, new, t0)), {:mark, early}),
          {:ok, entries, listing} <-
-           listed(old, p.find, Drain.lock_files(old), phase(meter, "list")),
+           list(old, p.find, Drain.lock_files(old), phase(meter, "list")),
          :ok <- Files.sync_filesystems(p.sync, [old]),
          :ok <- ok(File.mkdir(clones), {:mkdir, clones}),
          entries = cloned(entries, {old, early}, p.cp, phase(meter, "clone")),
          {:ok, entries} <- digested(entries, {old, clones}, {t0, p.find}, phase(meter, "digest")),
          {:ok, entries} <- rewritten(entries, {old, clones}, {move, words}, meter),
          record = Map.merge(%{t0: t0, entries: entries}, Map.take(words, [:names, :pairs])),
-         :ok <- record(early, record, p.sync) do
+         :ok <- write_record(early, record, p.sync) do
       {:ok, Map.put(Enum.frequencies_by(entries, & &1.stage), :listing, listing)}
     end
   end
@@ -339,22 +379,40 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end
   end
 
-  defp mark(old, new, t0) do
-    boot =
-      case File.read("/proc/sys/kernel/random/boot_id") do
-        {:ok, id} -> String.trim(id)
-        {:error, _} -> nil
-      end
+  defp mark(old, new, t0),
+    do: JSON.encode!(%{"old" => old, "new" => new, "t0" => t0, "boot" => boot()})
 
-    JSON.encode!(%{"old" => old, "new" => new, "t0" => t0, "boot" => boot})
+  @doc "This boot's id, which a mark holds: a reboot between the prepare and the hold shows."
+  @spec boot() :: String.t() | nil
+  def boot do
+    case File.read("/proc/sys/kernel/random/boot_id") do
+      {:ok, id} -> String.trim(id)
+      {:error, _} -> nil
+    end
+  end
+
+  @doc """
+  The ctime of `path` in nanoseconds, by GNU `find` at `find`, as T0 is read. Answers
+  `{:ok, ns}` or `{:unknown, {:find, status}}`.
+  """
+  @spec ctime(String.t(), String.t()) :: {:ok, integer} | {:unknown, term}
+  def ctime(path, find) do
+    with {:ok, out, 0} <- found([path, "-maxdepth", "0", "-printf", "%C@"], find),
+         do: {:ok, ns(out)}
   end
 
   @format "%D %i %C@ %T@ %s %y %m %P\\0%l\\0"
 
-  # `find` exits 1 when an entry vanishes under it, as a live tree's do, or when a folder
-  # cannot be read: what it could not list is cloned under the hold. Any other status is
-  # unknown.
-  defp listed(old, find, locks, meter) do
+  @doc """
+  One `find` pass of `old` on its own filesystem, `locks` left out: each entry's path, inode,
+  ctime, time, size, type, mode and link target, a folder before its entries. `find` exits 1
+  when an entry vanishes under it, as a live tree's do, or when a folder cannot be read: the
+  answer then says `:incomplete`, and what it could not list is cloned under the hold. Any
+  other status is `{:unknown, {:find, status}}`. Answers `{:ok, entries, :whole | :incomplete}`.
+  """
+  @spec list(String.t(), String.t(), [String.t()], Progress.t() | nil) ::
+          {:ok, [map], :whole | :incomplete} | {:unknown, term}
+  def list(old, find, locks, meter) do
     with {:ok, out, status} <- found([old, "-xdev", "-printf", @format], find, [0, 1]) do
       [root | _] = all = out |> String.split(<<0>>) |> Enum.chunk_every(2, 2, :discard)
       device = root |> hd() |> String.split(" ", parts: 2) |> hd()
@@ -439,11 +497,24 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
         end
       end)
 
-    files = Enum.filter(entries, &(&1.stage == :copy))
+    clone(Enum.filter(entries, &(&1.stage == :copy)), {old, early}, cp, meter)
+    Progress.finish(meter)
+    Enum.map(entries, &if(&1.stage == :copy, do: %{&1 | stage: :cloned}, else: &1))
+  end
+
+  @doc """
+  Clones each listed file of `files` from `old` into the early tree `early`'s `tree`, at its
+  early path (`at`, or its own path when it has none), with its mode and time: by clone when a
+  file clones, else by bytes. A file whose clone is not there afterwards, as one that vanished,
+  is judged by the digest that follows.
+  """
+  @spec clone([map], {String.t(), String.t()}, String.t(), Progress.t() | nil) :: :ok
+  def clone(files, {old, early}, cp, meter) do
+    clones = Path.join(early, "tree")
     way = way(files, old, Path.join(early, "probe"), cp)
 
     files
-    |> Enum.chunk_by(&Path.dirname(&1.path))
+    |> Enum.chunk_by(&Path.dirname(&1.at || &1.path))
     |> Enum.each(fn files ->
       copied(way, files, {old, clones}, cp)
       Progress.add(meter, :entries, length(files))
@@ -451,12 +522,11 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
 
     # The time is set after the mode, as `Files.copy/5` does.
     for e <- files do
-      target = Path.join(clones, e.path)
+      target = Path.join(clones, e.at || e.path)
       with :ok <- File.chmod(target, e.mode &&& 0o777), do: File.touch(target, e.mtime)
     end
 
-    Progress.finish(meter)
-    Enum.map(entries, &if(&1.stage == :copy, do: %{&1 | stage: :cloned}, else: &1))
+    :ok
   end
 
   # `Files.clone_probe/3` reads the live tree, which may raise; this takes its files from the
@@ -483,7 +553,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   end
 
   defp copied(:clone, files, {old, clones}, cp) do
-    dir = Path.join(clones, Path.dirname(hd(files).path))
+    dir = Path.join(clones, Path.dirname(hd(files).at || hd(files).path))
 
     files
     |> Enum.map(&{Path.join(old, &1.path), nil})
@@ -502,7 +572,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
   end
 
   defp copied(:bytes, files, {old, clones}, _cp),
-    do: Enum.each(files, &File.cp(Path.join(old, &1.path), Path.join(clones, &1.path)))
+    do: Enum.each(files, &File.cp(Path.join(old, &1.path), Path.join(clones, &1.at || &1.path)))
 
   defp digested(entries, {old, clones}, {t0, find}, meter) do
     sums =
@@ -584,7 +654,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
          {:ok, found} <- Files.rewrite([clones], words.mapping, [], &nowhere/1, opts) do
       Progress.finish(meter)
       folders = for {:folder, from, to} <- found, do: {rel(from, clones), rel(to, clones)}
-      done(entries, clones, renames ++ folders)
+      done(entries, clones, Enum.map(renames, &Map.new([&1])) ++ [Map.new(folders)])
     end
   end
 
@@ -604,9 +674,11 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end)
   end
 
-  defp done(entries, clones, moved) do
+  # `stages` are the renames in the order they ran, each a map from a folder to its new path:
+  # an entry's path goes through each, at most one folder of a stage holding it.
+  defp done(entries, clones, stages) do
     Enum.reduce_while(entries, {:ok, []}, fn e, {:ok, acc} ->
-      e = %{e | at: Enum.reduce(moved, e.path, &moved_to/2)}
+      e = %{e | at: at(e.path, stages)}
 
       case {e.stage, e.stage == :digested and sha(Path.join(clones, e.at))} do
         {:digested, {:ok, sum}} ->
@@ -625,20 +697,37 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end)
   end
 
-  defp moved_to({from, to}, path) do
-    cond do
-      path == from ->
-        to
+  @doc """
+  The path in the early tree of the old tree's `path`: each of `stages`, a map from a folder
+  to its new path, applied in turn, at most one folder of a stage holding it.
 
-      String.starts_with?(path, from <> "/") ->
-        to <> binary_part(path, byte_size(from), byte_size(path) - byte_size(from))
+      iex> stages = [%{"checkouts" => "projects"}, %{"c/-a" => "c/-b"}]
+      iex> CodingAgentFramework.HomeMove.Prepare.at("checkouts/x/f", stages)
+      "projects/x/f"
+      iex> CodingAgentFramework.HomeMove.Prepare.at("c/-a/s.jsonl", stages)
+      "c/-b/s.jsonl"
+  """
+  @spec at(String.t(), [map]) :: String.t()
+  def at(path, stages), do: Enum.reduce(stages, path, &moved_to/2)
 
-      true ->
-        path
-    end
+  # The entry's own path and each of its folders, nearest the root first, looked up in the
+  # stage's map: a few look-ups an entry, where a test of each rename was one per rename.
+  defp moved_to(stage, path) when map_size(stage) == 0, do: path
+
+  defp moved_to(stage, path) do
+    ends = for {i, 1} <- :binary.matches(path, "/"), do: i
+
+    Enum.find_value(ends ++ [byte_size(path)], path, fn i ->
+      case Map.fetch(stage, binary_part(path, 0, i)) do
+        {:ok, to} -> to <> binary_part(path, i, byte_size(path) - i)
+        :error -> nil
+      end
+    end)
   end
 
-  defp sha(path) do
+  @doc "The SHA-256 of the file at `path`, read in 64 KiB pieces: `{:ok, sum}` or `{:error, reason}`."
+  @spec sha(String.t()) :: {:ok, binary} | {:error, term}
+  def sha(path) do
     with {:ok, io} <- File.open(path, [:read, :binary, :raw]) do
       sum = summed(io, :crypto.hash_init(:sha256))
       File.close(io)
@@ -654,7 +743,13 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end
   end
 
-  defp record(early, record, sync) do
+  @doc """
+  Writes `record` whole to the early tree `early`'s `record`: to `record.partial`, synced,
+  renamed, synced again, so a record is never cut. Answers `:ok`, `{:unknown, {:record, path,
+  reason}}` or a sync's `{:unknown, …}`.
+  """
+  @spec write_record(String.t(), map, String.t()) :: :ok | {:unknown, term}
+  def write_record(early, record, sync) do
     partial = Path.join(early, "record.partial")
 
     with :ok <- ok(File.write(partial, :erlang.term_to_binary(record)), {:record, partial}),
