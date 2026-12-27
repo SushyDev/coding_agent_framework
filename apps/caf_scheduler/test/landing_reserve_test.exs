@@ -17,6 +17,7 @@ defmodule CodingAgentFramework.LandingReserveTest do
 
   @gb 1_000_000_000
   @keep %{resource: "slot", reserve: 1}
+  @classed %{resource: "slot", reserve: 1, classes: [:landing, :delegate]}
 
   setup do
     {:ok, work} = Agent.start_link(fn -> MapSet.new() end)
@@ -85,6 +86,64 @@ defmodule CodingAgentFramework.LandingReserveTest do
     assert_receive {:lease, "h2", {:ok, _}}
     assert others(s) == 1
     refute_received {:lease, "d", _}
+  end
+
+  # F-970, `ReserveClasses`: the kept slot serves a delegate too. Its lease counts in no share
+  # of the others, live and when the rows are read again after a restart.
+  test "ReserveKept and LandingFindsSlot with classes: a delegate takes the kept slot, no heavy run",
+       ctx do
+    opts = Keyword.put(ctx.opts, :landing_reserve, @classed)
+    s = start_supervised!({Scheduler, opts})
+
+    assert {:ok, _} = Scheduler.request(s, req("h0", :heavy))
+    assert {:ok, _} = Scheduler.request(s, req("d0", :delegate))
+
+    # d0 holds the kept slot, so the other classes' second slot is still a heavy run's.
+    stop_supervised!(Scheduler)
+    s = start_supervised!({Scheduler, opts})
+    assert {:ok, _} = Scheduler.request(s, req("h1", :heavy))
+    assert {:queued, _} = Scheduler.request(s, req("d1", :delegate))
+    assert {:queued, _} = Scheduler.request(s, req("h2", :heavy))
+    assert {:queued, _} = Scheduler.request(s, req("l1", :landing))
+
+    # The order among the served is the classes': the landing first, then the delegate.
+    ended(ctx, s, "d0")
+    assert_receive {:lease, "l1", {:ok, _}}
+    ended(ctx, s, "l1")
+    assert_receive {:lease, "d1", {:ok, _}}
+
+    # The kept slot is free, and h2 does not take it.
+    ended(ctx, s, "d1")
+    assert {:queued, _} = Scheduler.request(s, req("h3", :heavy))
+    refute_received {:lease, "h2", _}
+    assert {:ok, _} = Scheduler.request(s, req("d2", :delegate))
+  end
+
+  # `ReserveClassesTurn`: the same turn as below, and a delegate that fits in the kept slot.
+  test "a heavy run's turn keeps no kept slot from a delegate it serves", ctx do
+    opts =
+      Keyword.merge(ctx.opts, landing_reserve: @classed, resources: %{"slot" => 2, "db" => 1})
+
+    s = start_supervised!({Scheduler, opts})
+
+    assert {:ok, _} = Scheduler.request(s, req("x", :delegate, %{"db" => 1}))
+    assert {:ok, _} = Scheduler.request(s, req("l1", :landing))
+    assert {:queued, _} = Scheduler.request(s, req("h", :heavy, %{"slot" => 1, "db" => 1}))
+    # l2 takes the slot past the reserve while h waits: h's turn is owed.
+    assert {:ok, %{in_reserve: nil}} = Scheduler.request(s, req("l2", :landing))
+    assert {:queued, _} = Scheduler.request(s, req("d", :delegate))
+
+    # A served slot is free again, but l2 holds the one served unit: d takes no other.
+    ended(ctx, s, "l1")
+    assert {:queued, _} = Scheduler.request(s, req("l3", :landing))
+    refute_received {:lease, "d", _}
+
+    # Both are free: h, held by its db, holds one, and the turn holds l3 back from none either.
+    ended(ctx, s, "l2")
+    assert_receive {:lease, "l3", {:ok, %{in_reserve: true}}}
+    ended(ctx, s, "l3")
+    assert_receive {:lease, "d", {:ok, _}}
+    refute_received {:lease, "h", _}
   end
 
   # F-675 reads the streak from the lease rows at a start. A landing granted in the kept slot
@@ -223,6 +282,11 @@ defmodule CodingAgentFramework.LandingReserveTest do
           {%{resource: "slot", reserve: 3}, []},
           {%{resource: "seat", reserve: 1}, []},
           {%{resource: "slot", reserve: 1, under: 1}, []},
+          {Map.put(@keep, :classes, [:delegate]), []},
+          {Map.put(@keep, :classes, [:landing, :landing]), []},
+          {Map.put(@keep, :classes, [:landing, :builder]), []},
+          {Map.put(@keep, :classes, [:main, :landing, :delegate, :heavy]), []},
+          {Map.put(@keep, :classes, nil), []},
           {%{resource: "slot", reserve: 2}, [short: short]}
         ] do
       opts = ctx.opts |> Keyword.put(:landing_reserve, bad) |> Keyword.merge(more)

@@ -1148,6 +1148,23 @@ defmodule CodingAgentFramework.ConfigTest do
              )
   end
 
+  # F-970: the classes the kept units serve leave out one that takes the resource, by `lease` or
+  # `job_lease`. An option with no `classes` is not asked, as before.
+  test "parts: the classes a landing reserve serves leave its resource a class outside them" do
+    parts = fn keep -> %{scheduler: %{landing_reserve: Map.merge(%{reserve: 1}, keep)}} end
+    slot = parts.(%{resource: "slot", classes: [:landing, :delegate]})
+    refused = {:refused, {:bad, :parts, {:scheduler, :landing_reserve}}}
+    jobs = %{landing: %{"slot" => 1}, delegate: %{"slot" => 1}, heavy: %{}}
+
+    assert {:ok, _} = new(parts: slot)
+    assert new(parts: slot, job_lease: jobs) == refused
+    assert {:ok, _} = new(parts: parts.(%{resource: "slot"}), job_lease: jobs)
+
+    # A person's main session takes a seat, so delegates may be served there.
+    assert {:ok, _} = new(parts: parts.(%{resource: "seat", classes: [:landing, :delegate]}))
+    assert new(parts: parts.(%{resource: "slot", classes: [:delegate]})) == refused
+  end
+
   # Each option of each part: a value of its type is passed over the tree's wiring, none
   # leaves the part's default, and one out of shape is refused naming the part and option.
   test "parts: each part's own options, accepted, defaulted and refused by name" do

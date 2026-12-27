@@ -11,6 +11,13 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   `{:not_landing, resource}` with that capacity, which every non-landing request's units name
   beside the resource itself (`check/3`), so the grant's one transaction checks both.
 
+  **The classes it serves** (F-970). `classes: [:landing, :delegate]` in the option lets the kept
+  units serve delegates too, for an app whose landing asks for its test parts as delegates. A
+  served class is in no share of the others, and its leases count in none. Left out, the option
+  serves `[:landing]` alone. The order among the served stays that of the classes: a waiting
+  landing goes before a delegate. A heavy run whose share is full holds no unit
+  (`Queue.reserved/5`), so its turn keeps no kept unit from a served delegate.
+
   Beside `short:` on the same resource (F-680, `Schedule.tla`'s shapes `Reserves` and
   `ReservesLand`), the two reserves are separate units. A long run that is no landing is
   checked a third time, by `{:long_not_landing, resource}`: the capacity less both reserves.
@@ -31,13 +38,34 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
       true
   """
 
-  @type t :: %{resource: String.t(), reserve: pos_integer}
+  alias CodingAgentFramework.Scheduler.Queue
+
+  @type t :: %{
+          required(:resource) => String.t(),
+          required(:reserve) => pos_integer,
+          optional(:classes) => [atom]
+        }
+
+  @doc """
+  The classes the kept units serve (F-970): the option's `classes`, or `[:landing]`.
+
+      iex> alias CodingAgentFramework.Scheduler.Reserve
+      iex> Reserve.served(%{resource: "slot", reserve: 1, classes: [:landing, :delegate]})
+      [:landing, :delegate]
+      iex> {Reserve.served(%{resource: "slot", reserve: 1}), Reserve.served(nil)}
+      {[:landing], [:landing]}
+  """
+  @spec served(t | nil) :: [atom]
+  def served(%{classes: classes}), do: classes
+  def served(_keep), do: [:landing]
 
   @doc """
   The option checked against the capacities and the `short:` option: `{:ok, nil}` without one,
   `{:ok, reserve}`, or `:bad` when it is out of shape, names a resource not declared, or keeps
   every unit of it. Beside a `short:` option on the same resource, the two reserves together
   must leave a unit for a long run of another class (F-680, `Schedule.tla`'s `RoomLeft`).
+  `classes` (F-970) names `:landing`, each class once, only classes of `Queue.classes/0`, and
+  not all of them.
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> Reserve.new(%{resource: "slot", reserve: 2}, %{"slot" => 2}, nil)
@@ -47,18 +75,49 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
       {:ok, %{resource: "slot", reserve: 1}}
       iex> Reserve.new(%{resource: "slot", reserve: 1}, %{"slot" => 2}, short)
       :bad
+      iex> Reserve.new(%{resource: "slot", reserve: 1, classes: [:delegate]}, %{"slot" => 2}, nil)
+      :bad
   """
   @spec new(term, map, map | nil) :: {:ok, t | nil} | :bad
   def new(nil, _capacity, _short), do: {:ok, nil}
 
   def new(%{resource: r, reserve: n} = keep, capacity, short)
-      when map_size(keep) == 2 and is_binary(r) and is_integer(n) and n > 0 do
-    if is_integer(capacity[r]) and n + shorts(keep, short) < capacity[r],
-      do: {:ok, keep},
-      else: :bad
+      when is_binary(r) and is_integer(n) and n > 0 do
+    if Map.keys(keep) -- [:resource, :reserve, :classes] == [] and classes?(served(keep)) and
+         is_integer(capacity[r]) and n + shorts(keep, short) < capacity[r],
+       do: {:ok, keep},
+       else: :bad
   end
 
   def new(_keep, _capacity, _short), do: :bad
+
+  defp classes?(classes) when is_list(classes) do
+    :landing in classes and Enum.uniq(classes) == classes and classes -- Queue.classes() == [] and
+      Queue.classes() -- classes != []
+  end
+
+  defp classes?(_classes), do: false
+
+  @doc """
+  Whether `keep` leaves its resource a class it does not serve (F-970), among `leases`, each
+  `{class, units}` the config has that class ask for. A resource none of them takes, and an
+  option with no `classes`, pass.
+
+      iex> alias CodingAgentFramework.Scheduler.Reserve
+      iex> keep = %{resource: "slot", reserve: 1, classes: [:landing, :delegate]}
+      iex> slot = %{"slot" => 1}
+      iex> Reserve.others?(keep, landing: slot, delegate: slot, heavy: slot)
+      true
+      iex> Reserve.others?(keep, landing: slot, delegate: slot, heavy: %{})
+      false
+  """
+  @spec others?(t | nil, [{atom, map}]) :: boolean
+  def others?(%{resource: r, classes: classes}, leases) do
+    takers = for {class, %{^r => _}} <- leases, do: class
+    takers == [] or Enum.any?(takers, &(&1 not in classes))
+  end
+
+  def others?(_keep, _leases), do: true
 
   @doc """
   Whether `keep` is the option's shape beside the `short:` option `short` (any value), checked
@@ -113,10 +172,10 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
 
   @doc """
   The units a request of `class` is checked by, from `check` (its units, or `Short.check/2`'s):
-  for any class but `:landing` that takes the kept resource, the same units of `{:not_landing,
+  for any class not served (`served/1`) that takes the kept resource, the same units of `{:not_landing,
   resource}` beside them. When `check` also names the long runs' share `{:long, resource}` (a
-  long run, F-680), the same units of `{:long_not_landing, resource}` too. A landing, short or
-  long, names neither.
+  long run, F-680), the same units of `{:long_not_landing, resource}` too. A served class, short
+  or long, names neither.
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> keep = %{resource: "slot", reserve: 1}
@@ -127,22 +186,28 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
         {:long_not_landing, "slot"} => 1}
   """
   @spec check(map, atom, t | nil) :: map
-  def check(check, class, %{resource: r}) when class != :landing and is_map_key(check, r) do
-    check = Map.put(check, {:not_landing, r}, check[r])
+  def check(check, class, %{resource: r} = keep) when is_map_key(check, r) do
+    cond do
+      class in served(keep) ->
+        check
 
-    if is_map_key(check, {:long, r}),
-      do: Map.put(check, {:long_not_landing, r}, check[r]),
-      else: check
+      is_map_key(check, {:long, r}) ->
+        Map.merge(check, %{{:not_landing, r} => check[r], {:long_not_landing, r} => check[r]})
+
+      true ->
+        Map.put(check, {:not_landing, r}, check[r])
+    end
   end
 
   def check(check, _class, _keep), do: check
 
   @doc """
   Whether landing `req` fits in the kept units (`Schedule.tla`'s `InReserve`): it takes a kept
-  resource, and for each one the landings' leases, with it, hold no more than the reserve. Read
-  from `held` and `capacity` alone: the landings hold what every lease holds less what the
-  other classes hold, and the reserve is the capacity less the other classes' share. Any other
-  request is not.
+  resource, and for each one the served classes' leases, with it, hold no more than the reserve.
+  Read from `held` and `capacity` alone: the served classes hold what every lease holds less
+  what the others hold, and the reserve is the capacity less the others' share. It is asked to
+  say whether a turn holds a landing back and whether its grant counts in a streak. Neither
+  touches any other class, a served delegate among them (F-970), so any other request is not.
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> cap = %{"slot" => 3, {:not_landing, "slot"} => 2}
@@ -159,8 +224,8 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
 
     kept != [] and
       Enum.all?(kept, fn {r, share} ->
-        landings = Map.get(held, r, 0) - Map.get(held, {:not_landing, r}, 0)
-        landings + units[r] <= capacity[r] - share
+        served = Map.get(held, r, 0) - Map.get(held, {:not_landing, r}, 0)
+        served + units[r] <= capacity[r] - share
       end)
   end
 

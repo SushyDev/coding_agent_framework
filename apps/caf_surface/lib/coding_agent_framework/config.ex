@@ -512,7 +512,9 @@ defmodule CodingAgentFramework.Config do
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
     the resource for runs estimated under `under` ms (`Scheduler.Short`), and
     `landing_reserve` (F-672, none by default): `%{resource: "slot", reserve: 1}` keeps
-    `reserve` units of the resource for landings (`Scheduler.Reserve`); beside a `short` that
+    `reserve` units of the resource for landings (`Scheduler.Reserve`), or for the classes its
+    `classes: [:landing, :delegate]` names (F-970: `:landing` among them, and `lease` or
+    `job_lease` gives the resource to a class it leaves out); beside a `short` that
     names the same resource, the two reserves must leave a unit of the declared capacity
     (F-680), else `{:scheduler, :landing_reserve}`, and `place_keeps`
     and `place_grace` (F-607): how many times in a row an ended wait's place is kept for an
@@ -834,6 +836,8 @@ defmodule CodingAgentFramework.Config do
   @least_window 100_000
   # An agent's seat and a heavy run's slot, placeholders until measured on the workstation.
   @resources %{"seat" => 4, "slot" => 2}
+  @lease %{"seat" => 1}
+  @job_lease %{heavy: %{"slot" => 1}, delegate: %{"slot" => 1}, landing: %{"slot" => 1}}
   @time_zone_database Tz.TimeZoneDatabase
   defstruct [
     :home,
@@ -864,8 +868,8 @@ defmodule CodingAgentFramework.Config do
     interval: 2_000,
     slow_start: 1_000,
     resources: @resources,
-    lease: %{"seat" => 1},
-    job_lease: %{heavy: %{"slot" => 1}, delegate: %{"slot" => 1}, landing: %{"slot" => 1}},
+    lease: @lease,
+    job_lease: @job_lease,
     nice: %{default: 10},
     pressure: nil,
     tool_hooks: nil,
@@ -1184,7 +1188,7 @@ defmodule CodingAgentFramework.Config do
       not is_map(Map.get(fields, :parts, %{})) ->
         {:refused, {:bad, :parts}}
 
-      (bad = bad_part(Map.get(fields, :parts, %{}), resources(fields))) != nil ->
+      (bad = bad_part(Map.get(fields, :parts, %{}), resources(fields), leases(fields))) != nil ->
         {:refused, {:bad, :parts, bad}}
 
       true ->
@@ -1557,7 +1561,7 @@ defmodule CodingAgentFramework.Config do
   end
 
   # The first part or `{part, option}` out of shape, or nil.
-  defp bad_part(parts, resources) do
+  defp bad_part(parts, resources, leases) do
     Enum.find_value(parts, fn {part, opts} ->
       allowed = Map.get(@parts, part)
 
@@ -1568,9 +1572,11 @@ defmodule CodingAgentFramework.Config do
         bad = Enum.find(opts, fn {k, v} -> not typed?(Keyword.get(allowed, k), v) end) ->
           {part, elem(bad, 0)}
 
-        # F-680: the two reserves on one resource leave a unit for a long heavy run.
+        # F-680: the two reserves on one resource leave a unit for a long heavy run. F-970: the
+        # classes the kept units serve are not all that take the resource.
         part == :scheduler and
-            not Reserve.shape?(opts[:landing_reserve], opts[:short], resources) ->
+            not (Reserve.shape?(opts[:landing_reserve], opts[:short], resources) and
+                     Reserve.others?(opts[:landing_reserve], leases)) ->
           {part, :landing_reserve}
 
         true ->
@@ -2032,6 +2038,13 @@ defmodule CodingAgentFramework.Config do
       %{} = resources -> resources
       _not_a_map -> %{}
     end
+  end
+
+  # What each class asks for, `{class, units}`: an agent's start by `lease`, a job by `job_lease`.
+  defp leases(fields) do
+    agent = Map.get(fields, :lease, @lease)
+    jobs = Map.get(fields, :job_lease, @job_lease)
+    [main: agent, delegate: agent] ++ if(is_map(jobs), do: Enum.to_list(jobs), else: [])
   end
 
   defp pool_host_resource(fields) do

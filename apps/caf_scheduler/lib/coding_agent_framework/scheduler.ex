@@ -221,7 +221,9 @@ defmodule CodingAgentFramework.Scheduler do
   the landings' leases hold fewer than `reserve` units is granted at once. A landing that fits
   in the kept units is not held back by a heavy run's turn, and its grant leaves the streak as
   it is. A waiting request of any other class holds no kept unit while the other classes'
-  share is full (`Queue.reserved/5`).
+  share is full (`Queue.reserved/5`). With `classes: [:landing, :delegate]` in the option
+  (F-970, `Schedule.tla`'s `KeptFor`) the kept units serve delegates as they serve landings, a
+  waiting landing first; `[:landing]` when left out.
 
   **Both reserves on one resource** (F-680, `Schedule.tla`'s shapes `Reserves` and
   `ReservesLand`). With `short:` and `landing_reserve:` on the same resource, the short units
@@ -410,7 +412,8 @@ defmodule CodingAgentFramework.Scheduler do
   or keeping every unit of it. And `landing_reserve:` (F-672, above; none by default), which
   stops it `{:bad, :landing_reserve}` when out of shape, naming a resource not declared,
   keeping every unit of it, or, beside `short:` on the same resource, leaving no unit beside
-  both reserves (F-680: a long heavy run needs one). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
+  both reserves (F-680: a long heavy run needs one), or naming `classes` that lack `:landing`,
+  hold one twice or one unknown, or are all of them (F-970). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
   integer or nil. And `place_grace:` (F-451, ms, 1 800 000 by default), which stops it
   `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
@@ -1789,7 +1792,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp shown(s, r), do: %{seat(s, r) | pressure: s.pressure}
 
   defp read(%{read: r} = w),
-    do: {r.beats, r.leases, r.holds, Table.units(r.leases, w.capacity), r.histories}
+    do: {r.beats, r.leases, r.holds, Table.units(r.leases, w.capacity, kept_for(w)), r.histories}
 
   # The queue weighed on the seat `w`: the grant's and the view's (F-729), so the two never
   # judge it apart. The grant's transaction reads the leases again.
@@ -1962,17 +1965,22 @@ defmodule CodingAgentFramework.Scheduler do
   # writes the lease on the first, with its host; its id is the fence.
   defp grant(s, w, %{req: %{host: :pool} = req} = e, reserved, t),
     do:
-      Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases, held ->
+      Table.grant_pool(s.db, req, s.capacity, reserved, t, kept_for(s), fn leases, held ->
         read = {leases, holds(s), w.read.histories}
         place(w, e, w.read.beats, read, t, {held, reserved})
       end)
 
   # A lander row's grant is written in the lease's own transaction (`Lander.tla`'s Grant).
-  defp grant(s, _w, %{lander: id, req: req}, reserved, t),
-    do: Table.grant(s.db, req, s.capacity, reserved, t, &Landers.grant(s.db, id, &1.id, t))
+  defp grant(s, _w, %{lander: id, req: req}, reserved, t) do
+    also = &Landers.grant(s.db, id, &1.id, t)
+    Table.grant(s.db, req, s.capacity, reserved, t, kept_for(s), also)
+  end
 
   defp grant(s, _w, %{req: req}, reserved, t),
-    do: Table.grant(s.db, req, s.capacity, reserved, t)
+    do: Table.grant(s.db, req, s.capacity, reserved, t, kept_for(s))
+
+  # The classes the kept units serve (F-970), read once for the check and the count alike.
+  defp kept_for(s), do: Reserve.served(s.landing_reserve)
 
   # The first member `Pool.Place.rank/3` gives among `members/6`, or nil, as when the request
   # waits for a faster one (F-904). Answers the lease's host, units and holder.
@@ -2636,8 +2644,8 @@ defmodule CodingAgentFramework.Scheduler do
   # ShortSlot.tla's Ask: a request that takes the kept resource is estimated here, by its key's
   # times on this host and its declared bound (`Short.estimate/3`), else none (long); a long
   # one is checked by the long runs' share too (`Short.check/2`).
-  # A request of any class but landing is checked by the other classes' share of a resource kept
-  # for landings too (F-672, `Reserve.check/3`).
+  # A request of a class the kept units do not serve is checked by the other classes' share of
+  # the kept resource too (F-672, F-970, `Reserve.check/3`).
   defp estimated(req, s), do: estimated(req, s, Table.times(s.db, req[:key], Short.keep()))
 
   defp estimated(req, s, rows) do

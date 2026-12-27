@@ -367,6 +367,17 @@
 (* with a slot, a heavy run and a landing): it could not take one. Break:  *)
 (* HoldsFullShare (it holds the slot anyway) fails LandingFindsSlot. The   *)
 (* code: Scheduler.Reserve (the rule) and Scheduler.Queue (the hold).      *)
+(* The reserve serves a set of classes, KeptFor (F-970): landings, and in  *)
+(* the shapes "ReserveClasses" (two heavy runs, a landing and a delegate)  *)
+(* and "ReserveClassesTurn" (a heavy run, two landings and a delegate)     *)
+(* delegates too, a landing's own test parts. A served lease is in no      *)
+(* share of the other classes. The order stays the classes': a landing     *)
+(* that waits goes before a delegate. The turn and the streak stay those   *)
+(* of landings: a heavy run whose share is full holds no slot, so its turn *)
+(* keeps no kept slot from a served delegate. Breaks: KeptForAny (a grant  *)
+(* takes every class as served) fails ReserveKept; KeptForLanding (a grant *)
+(* takes a served delegate as not served) and TurnHoldsServed (the turn    *)
+(* holds back a served delegate that fits) fail LandingFindsSlot.          *)
 (*                                                                         *)
 (* Both reserves on one slot pool (F-680, shape "Reserves": two long heavy *)
 (* runs, a short heavy run and a long landing; "ReservesLand": a long and  *)
@@ -457,7 +468,8 @@ CONSTANTS
                       \* "Native", "Barred", "Drain", "Restart", "Gone"
                       \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                       \* "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
-                      \* "ReserveMain", "Reserves", "ReservesLand" or "ReservesPool"
+                      \* "ReserveMain", "ReserveClasses", "ReserveClassesTurn", "Reserves",
+                      \* "ReservesLand" or "ReservesPool"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -511,6 +523,9 @@ Breaks == {
     "PoolIgnoresReserve", \* a pool grant on this workstation does not read the landings' kept unit (F-672)
     "TurnHoldsReserve",   \* the turn holds back a landing that fits in the kept unit (F-672)
     "KeptPassesTurn",     \* with a kept unit, the turn holds no landing back (F-672)
+    "KeptForAny",         \* a grant takes every class as one the kept unit serves (F-970)
+    "KeptForLanding",     \* a grant takes a served delegate as not served (F-970)
+    "TurnHoldsServed",    \* the turn holds back a served delegate that fits in the kept unit (F-970)
     "RestartResetsStreak", \* a restart reads no landing granted before it in the streak (F-675)
     "HoldsFullShare",     \* a waiting request holds a slot the reserve keeps it from taking (F-676)
     "TwoChecks",          \* a long run that is not a landing is not checked against both reserves (F-680)
@@ -527,7 +542,8 @@ ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                   "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
-                  "ReserveMain", "Reserves", "ReservesLand", "ReservesPool", "Reopen", "PlaceBound"}
+                  "ReserveMain", "ReserveClasses", "ReserveClassesTurn", "Reserves", "ReservesLand",
+                  "ReservesPool", "Reopen", "PlaceBound"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -539,7 +555,8 @@ Classes == {Main, Landing, Delegate, Heavy}
 \* The shapes with a slot kept for landings (F-672), and those with a slot
 \* kept for short runs on the same pool too (F-680, F-747).
 Both == {"Reserves", "ReservesLand", "ReservesPool"}
-Reserving == {"Reserve", "ReserveTurn", "ReserveMain"} \cup Both
+Classed == {"ReserveClasses", "ReserveClassesTurn"}
+Reserving == {"Reserve", "ReserveTurn", "ReserveMain"} \cup Classed \cup Both
 
 Resources == {"seat", "slot", "lock"}
 Need(seat, slot, lock) == [seat |-> seat, slot |-> slot, lock |-> lock]
@@ -642,6 +659,20 @@ Table ==
            << [class |-> Main,    module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "ReserveClasses" (F-970): two heavy runs, a landing and a delegate the kept
+      \* slot serves (KeptFor), on the same two slots.
+      [] Shape = "ReserveClasses" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Delegate, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "ReserveClassesTurn" (F-970): the second landing passes the heavy run, whose
+      \* turn is then owed, and the delegate asks for the kept slot during it.
+      [] Shape = "ReserveClassesTurn" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Delegate, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* "Reserves" (F-680): two long heavy runs, a short heavy run (ShortReqs) and a
       \* long landing, on three slots, one kept for short runs and one for
       \* landings. The long heavy runs take one slot between them, so the short
@@ -689,6 +720,9 @@ Capacity == [seat |-> 1,
 \* The slots kept for landings (F-672): the config's `landing_reserve`, none
 \* by default; the reserving shapes check 1.
 LandingReserve == IF Shape \in Reserving THEN 1 ELSE 0
+\* The classes the kept slots serve (F-970): the config's `classes`, landings
+\* alone by default.
+KeptFor == IF Shape \in Classed THEN {Landing, Delegate} ELSE {Landing}
 \* The slots kept for short runs (F-438, F-680): the config's `short:`, none
 \* by default; the shapes in Both check 1, on the same slots.
 ShortReserve == IF Shape \in Both THEN 1 ELSE 0
@@ -899,14 +933,13 @@ HeldBy(x, P(_)) ==
           IF k = 0 THEN 0
           ELSE f[k - 1] + (IF ~Released(k) /\ P(leases[k].req) THEN leases[k].units[x] ELSE 0)
     IN f[Len(leases)]
-\* The units of x the unreleased leases of landings hold (`landing` TRUE), or
-\* of every other class (FALSE) (F-672).
-HeldByLanding(x, landing) == HeldBy(x, LAMBDA q : (Table[q].class = Landing) = landing)
-\* The kinds of lease the shares count (F-680): long runs, runs that are not
-\* landings, long runs that are not landings, and short runs.
+\* The kinds of lease the shares count (F-680, F-970): long runs, runs of a
+\* class the kept slots serve, runs of any other, long ones of these, and
+\* short runs.
 IsLong(r) == r \notin ShortReqs
-NotLanding(r) == Table[r].class # Landing
-LongOther(r) == IsLong(r) /\ NotLanding(r)
+IsServed(r) == Table[r].class \in KeptFor
+NotServed(r) == ~IsServed(r)
+LongOther(r) == IsLong(r) /\ NotServed(r)
 IsShort(r) == r \in ShortReqs
 \* Whether the grant takes r as short (F-747): the lease's row keeps it, and
 \* the shares count each lease by it. By its estimate alone, a pool grant on
@@ -916,26 +949,33 @@ TakenShort(r) ==
     \/ IsShort(r) /\ ~(Break = "PoolAlwaysLong" /\ WsPool(r))
     \/ Break = "NoEstimateShort" /\ r \in NoEstimate
 TakenLong(r) == ~TakenShort(r)
-TakenLongOther(r) == TakenLong(r) /\ NotLanding(r)
-\* r, a landing, fits in the kept slots (F-672): the landings' leases, with
-\* it, hold no more than LandingReserve, so it takes no slot another class
-\* could take.
+\* Whether the grant takes r as a run the kept slots do not serve (F-970): by
+\* its class. Under KeptForAny it takes none so; under KeptForLanding every
+\* run that is not a landing.
+TakenOther(r) ==
+    CASE Break = "KeptForAny" -> FALSE
+      [] Break = "KeptForLanding" -> Table[r].class # Landing
+      [] OTHER -> NotServed(r)
+TakenLongOther(r) == TakenLong(r) /\ TakenOther(r)
+\* r, of a served class, fits in the kept slots (F-672): the served classes'
+\* leases, with it, hold no more than LandingReserve, so it takes no slot
+\* another class could take.
 InReserve(r) ==
-    /\ LandingReserve > 0 /\ Table[r].class = Landing
-    /\ HeldByLanding("slot", TRUE) + Table[r].units["slot"] <= LandingReserve
+    /\ LandingReserve > 0 /\ IsServed(r)
+    /\ HeldBy("slot", IsServed) + Table[r].units["slot"] <= LandingReserve
 \* r leaves the kept slots (F-672, F-680): a grant takes a slot only while
 \* each share r is in, with it, holds no more than its part of the capacity:
 \* the long runs' share the capacity less ShortReserve, the other classes'
 \* the capacity less LandingReserve, and the long runs of the other classes
-\* the capacity less both. A landing is in no share of the other classes,
+\* the capacity less both. A served run is in no share of the other classes,
 \* and a short run in no share of the long runs. With ShortReserve 0 only the
 \* second is read, as before. Under TwoChecks the third share is not read;
 \* under LandingTakesShort a landing does not read the first.
 KeepsReserve(r) ==
     LET u == Table[r].units["slot"]
-    IN  /\ (ShortReserve > 0 /\ TakenLong(r) /\ ~(Break = "LandingTakesShort" /\ ~NotLanding(r)))
+    IN  /\ (ShortReserve > 0 /\ TakenLong(r) /\ ~(Break = "LandingTakesShort" /\ IsServed(r)))
              => HeldBy("slot", TakenLong) + u <= Capacity["slot"] - ShortReserve
-        /\ NotLanding(r) => HeldBy("slot", NotLanding) + u <= Capacity["slot"] - LandingReserve
+        /\ TakenOther(r) => HeldBy("slot", TakenOther) + u <= Capacity["slot"] - LandingReserve
         /\ (ShortReserve > 0 /\ TakenLongOther(r) /\ Break # "TwoChecks")
              => HeldBy("slot", TakenLongOther) + u <= Capacity["slot"] - ShortReserve - LandingReserve
 \* r, a short run, fits in the short slots (F-680): the short runs' leases,
@@ -966,8 +1006,9 @@ TurnOwed == TurnDue \/ (Break = "TurnBeside" /\ HeavyWaits /\ LandingHolds)
 \* take them. Under TurnHoldsReserve it is; under KeptPassesTurn a kept slot
 \* turns the turn off.
 TurnBars(r) ==
-    /\ Table[r].class = Landing /\ TurnOwed
-    /\ ~InReserve(r) \/ Break = "TurnHoldsReserve"
+    /\ Table[r].class = Landing \/ (Break = "TurnHoldsServed" /\ IsServed(r))
+    /\ TurnOwed
+    /\ ~InReserve(r) \/ Break \in {"TurnHoldsReserve", "TurnHoldsServed"}
     /\ ~(Break = "KeptPassesTurn" /\ LandingReserve > 0)
 HeldBack(r) == TurnBars(r) /\ Break # "LandingStarves"
 \* r, queued, waited half its deadline or more (its timer counts down).
@@ -1863,10 +1904,10 @@ TurnFromHere ==
             /\ \A j \in (Len(leases) - LandingRun + 1)..Len(leases) :
                  Table[leases[j].req].class = Landing /\ ~Away(leases[j].req)]_vars
 
-\* The landings' kept slots are kept (F-672): the leases of every class but
-\* landing, a pool grant on this workstation's among them, never hold more
+\* The kept slots are kept (F-672): the leases of every class they do not
+\* serve, a pool grant on this workstation's among them, never hold more
 \* slots than the capacity less LandingReserve.
-ReserveKept == HeldByLanding("slot", FALSE) <= Capacity["slot"] - LandingReserve
+ReserveKept == HeldBy("slot", NotServed) <= Capacity["slot"] - LandingReserve
 
 \* A landing that asks while a kept slot is free is granted at once (F-672):
 \* while a landing waits here and fits in the kept slots, some landing here
@@ -1875,10 +1916,11 @@ ReserveKept == HeldByLanding("slot", FALSE) <= Capacity["slot"] - LandingReserve
 \* could hold it, and in shape "Reserve" neither changes. A request of a
 \* higher class that can be granted now goes first (F-676, shape
 \* "ReserveMain"): it leaves the kept slots, so the landing still fits after it.
+\* The same holds for a delegate they serve (F-970), after a waiting landing.
 LandingFindsSlot ==
     \A l \in Queued :
-        (Table[l].class = Landing /\ ~Away(l) /\ caller[l] = "waits" /\ InReserve(l))
-            => \E k \in Queued : Table[k].class <= Landing /\ GrantNow(k)
+        (~Away(l) /\ caller[l] = "waits" /\ InReserve(l))
+            => \E k \in Queued : Table[k].class <= Table[l].class /\ GrantNow(k)
 
 \* The two reserves stay apart (F-680): the leases always fit on the slots
 \* with the short slots holding only short runs and the kept slots only
@@ -1887,7 +1929,7 @@ LandingFindsSlot ==
 \* other classes leave the kept slots, and their long runs leave both.
 ReservesApart ==
     /\ HeldBy("slot", IsLong) <= Capacity["slot"] - ShortReserve
-    /\ HeldBy("slot", NotLanding) <= Capacity["slot"] - LandingReserve
+    /\ HeldBy("slot", NotServed) <= Capacity["slot"] - LandingReserve
     /\ HeldBy("slot", LongOther) <= Capacity["slot"] - ShortReserve - LandingReserve
     /\ Held("slot") <= Capacity["slot"]
 

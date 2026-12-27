@@ -3226,6 +3226,18 @@ any reply does (new-4).
       pool grant does not read the reserve) fails `ReserveKept`; `TurnHoldsReserve` (the turn
       holds back a landing that fits) fails `LandingFindsSlot`; `KeptPassesTurn` (a kept unit
       turns the turn off) fails `HeavyServed`.
+    - **The classes it serves** (F-970, `Schedule.tla`'s `KeptFor`, shapes `ReserveClasses` and
+      `ReserveClassesTurn`). An app's lander may hold its project's lock as a landing and ask for
+      its test parts as delegates, since as landings they would wait for that lock. With `classes:
+      [:landing, :delegate]` in the option the kept units serve delegates too: a served lease
+      counts in no share of the others (`Reserve.served/1`, read by the check and by
+      `Table.units/3`). Left out, it is `[:landing]`, and nothing changes. A waiting landing still
+      goes before a delegate. Only a landing is held by a turn or counts in a streak, so `kept?/3`
+      is still asked of landings alone. A heavy run with the turn holds no unit while its share is
+      full, so a served delegate that fits is granted beside it. `:landing` must be named, each
+      class once, and by `lease` and `job_lease` a class outside them takes the resource, else the
+      config is refused `{:bad, :parts, {:scheduler, :landing_reserve}}`. Breaks: `KeptForAny`
+      fails `ReserveKept`; `KeptForLanding` and `TurnHoldsServed` fail `LandingFindsSlot`.
     - **With `short:`** on the same resource (F-680, `Schedule.tla`'s shapes `Reserves` and
       `ReservesLand`: three slots, one kept for short runs and one for landings). The two
       reserves are separate units, so neither takes the other's guarantee. A request may not
