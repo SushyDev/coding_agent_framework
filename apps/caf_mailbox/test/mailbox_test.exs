@@ -259,8 +259,7 @@ defmodule CodingAgentFramework.MailboxTest do
     assert Map.keys(answers) == ["key:k"]
   end
 
-  # F-305: the key is per sender and recipient. One key from two senders to one recipient is
-  # two messages.
+  # F-960: what `Delegates` reads to see whether an end is in a turn yet.
   test "notices answers the notices to a name stored after a row, and which are later", ctx do
     m = ctx.mailbox
     {:ok, {:queued, _}} = Mailbox.notify(m, "d1", "Before.", key: "run:a:ended", wake: false)
@@ -283,6 +282,8 @@ defmodule CodingAgentFramework.MailboxTest do
     assert Mailbox.notices(m, "d1", "no-such-row") == {:ok, []}
   end
 
+  # F-305: the key is per sender and recipient. One key from two senders to one recipient is
+  # two messages.
   test "the same key from two senders to one recipient stores two rows", ctx do
     m = ctx.mailbox
     assert {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "from d1", key: "done")
