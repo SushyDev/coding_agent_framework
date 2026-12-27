@@ -2773,18 +2773,21 @@ defmodule CodingAgentFramework do
     with true <-
            start.resume != nil or is_map_key(c.projects, start.project) or
              {:refused, {:unknown_project, start.project}},
-         {:ok, account} <- Accounts.ready(w.accounts, start.account) do
+         {:ok, account} <- Accounts.ready(w.accounts, start.account),
+         dbs when is_list(dbs) <- node_dbs(w.test_dbs, agent, start.project) do
       header = MCP.header(Config.path(c, "mcp"), agent)
       call = [{"CAF_CALL", MCP.Command.path(c.home)}, {"CAF_CALL_HEADER", header}]
 
       # The prefix is this host's own, whatever the order says, since `test_db_reset` is made here.
-      dbs = if w.test_dbs, do: TestDbs.Projects.env(w.test_dbs, agent, start.project), else: []
       given = Map.to_list(Map.merge(start.variables, Map.new(dbs)))
       own = given ++ call ++ [{"CAF_RUN", Runs.wrapper(w.runs)}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
   end
+
+  defp node_dbs(nil, _agent, _project), do: []
+  defp node_dbs(dbs, agent, project), do: TestDbs.Projects.env(dbs, agent, project)
 
   # What a node reads of a start's worktree or branch. The instance makes the worktrees of a node under
   # the node's home (`HostGit`'s `dir`).
@@ -4662,10 +4665,11 @@ defmodule CodingAgentFramework do
   # whose prefixes are `x`'s where an agent's are `a`'s; nil when no project declares one.
   defp test_dbs(c, programs, agents) do
     declared = for {name, %{test_dbs: %{} = d}} <- c.projects, do: {name, d}
+    # A node makes its name at its first start, with or without a server.
+    instance = if declared != [] or c.role == :node, do: db_instance(c, agents)
 
     with [_ | _] <- declared,
-         {:ok, instance} <- Jobs.Database.instance(Config.path(c, Places.part(:jobs))),
-         {:ok, servers} <- test_db_servers(declared, programs.host, instance) do
+         {:ok, servers} <- test_db_servers(c.role, declared, programs.host, instance) do
       project_of = fn agent ->
         case Sessions.Agents.get(agents, agent) do
           %{project: project} -> project
@@ -4680,6 +4684,25 @@ defmodule CodingAgentFramework do
       refused -> refused
     end
   end
+
+  # A node makes the name only while it has had no agent. A new one later would leave the databases of
+  # the agents before it with no owner.
+  defp db_instance(c, agents) do
+    dir = Config.path(c, Places.part(:jobs))
+
+    if c.role == :node and Sessions.Agents.rows(agents) != [],
+      do: Jobs.Database.kept_instance(dir),
+      else: Jobs.Database.instance(dir)
+  end
+
+  defp test_db_servers(_role, declared, host, {:ok, instance}),
+    do: test_db_servers(declared, host, instance)
+
+  # On a node only the starts of such a project are refused: the others need no name.
+  defp test_db_servers(:node, declared, _host, {_, why}),
+    do: {:ok, Map.new(declared, fn {name, _} -> {name, {:refused, {:test_dbs, name, why}}} end)}
+
+  defp test_db_servers(_role, _declared, _host, no_name), do: no_name
 
   defp test_db_servers(declared, host, instance) do
     Enum.reduce_while(declared, {:ok, %{}}, fn {name, d}, {:ok, acc} ->

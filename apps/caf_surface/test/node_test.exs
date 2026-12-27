@@ -1544,6 +1544,57 @@ defmodule CodingAgentFramework.NodeTest do
              {:refused, {:bad, :test_dbs, {"app", :port}}}
   end
 
+  # A new name would leave the databases of the agents before it with no owner.
+  test "a node that lost its databases' name refuses such a project's starts, and makes no new one",
+       ctx do
+    own = Path.join(ctx.dir, "agent")
+    on_exit(fn -> HeadlessStandIn.kill_all(own) end)
+    plain = %{setup: [], setup_timeout: scaled(20_000), env: %{}}
+    dbs = %{psql: "/bin/psql", socket: ctx.dir, port: "5432", timeout: 1_000}
+    projects = %{"app" => Map.put(plain, :test_dbs, dbs), "web" => plain}
+    more = [claude: HeadlessStandIn.write!(own), projects: projects]
+    c = node_config(ctx.dir, "mac", nil, more)
+    ws = instance_config(ctx.dir, Path.join(ctx.dir, "ws"))
+    start(ws)
+    me = self()
+
+    hears = fn _db, fact ->
+      send(me, {:fact, fact})
+      {:ok, [], []}
+    end
+
+    pair = pair(ctx.dir, "mac", ws, c, hears)
+    LinkPair.carry_all(pair)
+    made(ctx.dir, c, 7)
+    assert {:ok, [1]} = Link.write(pair.link, [start_order("d1", 7)])
+    assert %{kind: "done"} = outcome(pair, 1)
+    file = Path.join(c.home, "parts/jobs/instance")
+    kept = File.read!(file)
+
+    # Each start of an agent is asked of a node that began with the file so.
+    for {text, n, why} <- [{nil, 2, "enoent"}, {"no digits\n", 4, "bad"}, {kept, 6, nil}] do
+      stop(c)
+      stop_supervised!({:link, "mac"})
+      File.rm!(file)
+      if text, do: File.write!(file, text)
+      pair = pair(ctx.dir, "mac", ws, c, hears)
+      LinkPair.carry_all(pair)
+      other = put_in(start_order("d3", 9), [:body, "project"], "web")
+      assert {:ok, [^n, _]} = Link.write(pair.link, [start_order("d2", 8), other])
+
+      # With its name, the start goes on to the worktree, which nobody made here.
+      assert %{kind: "refused", body: %{"reason" => reason}} = outcome(pair, n)
+
+      if why,
+        do: assert(reason =~ "test_dbs" and reason =~ why),
+        else: assert(reason == "not_made")
+
+      # A project with no server needs no name.
+      assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, n + 1)
+      assert File.read(file) == if(text, do: {:ok, text}, else: {:error, :enoent})
+    end
+  end
+
   defp read_line(file), do: file |> File.read!() |> String.trim_trailing("\n")
 
   # F-891, unit 10: the hook, the wrapper, the node's port and its link. The test says the instance's part.
