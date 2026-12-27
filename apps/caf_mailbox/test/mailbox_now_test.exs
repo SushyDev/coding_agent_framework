@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
       intake: intake,
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000,
+      take_bound: scaled(1_000),
       tool_context_bound: max(@tool_context_bound, tool_deadline + 1_000)
     ]
 
@@ -514,7 +514,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
     %{sent_at: taken} = Table.get(ctx.mtable, one)
 
     assert {:ok, %{again: 1}} = until(ctx, one, &(&1.status == "queued"))
-    assert System.os_time(:millisecond) >= taken + @tool_context_bound + 1_000
+    assert System.os_time(:millisecond) >= taken + @tool_context_bound + scaled(1_000)
     assert tool_call(ctx, main, "t2") =~ "Again."
     assert {:ok, %{via: "tool_context"}} = until(ctx, one, &(&1.status == "delivered"))
   end

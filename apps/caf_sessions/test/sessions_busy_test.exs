@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.SessionsBusyTest do
 
     :ok = Store.let_go(held)
     # Read before the settle: a row past its deadline with no init read becomes an orphan.
-    stream_until(ctx, sid, &(&1.session_id == sid), 20_000)
+    stream_until(ctx, sid, &(&1.session_id == sid), scaled(20_000))
     assert %{status: "starting"} = row(ctx, "late")
     :ok = :sys.resume(ctx.sessions, 20_000)
 

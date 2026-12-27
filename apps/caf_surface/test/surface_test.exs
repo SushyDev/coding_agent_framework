@@ -2514,13 +2514,13 @@ defmodule CodingAgentFramework.SurfaceTest do
         Shell.run(host(), program!(:sh), ["-c", line], timeout: scaled(90_000))
       end)
 
-    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", scaled(30_000))
     started = "caf-run: started on box (job run-toolu_s)\n"
-    {:ok, _} = read_when(err, started, 10_000)
+    {:ok, _} = read_when(err, started, scaled(10_000))
 
     :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
     following = "caf-run: following run-toolu_s on box to its end\n"
-    {:ok, _} = read_when(err, started <> following, 10_000)
+    {:ok, _} = read_when(err, started <> following, scaled(10_000))
     start_supervised!({CodingAgentFramework, config})
     File.write!(gate, "go\n")
 

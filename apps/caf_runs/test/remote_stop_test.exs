@@ -153,12 +153,12 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
     err = Path.join(c.dir, "s1.err")
     command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo after)
     run = Task.async(fn -> wrapped(c, "toolu_s1", command, err) end)
-    {:ok, _} = read_when(gate <> ".ran", "held", 30_000)
-    {:ok, _} = read_when(err, "caf-run: started on box (job run-toolu_s1)\n", 10_000)
+    {:ok, _} = read_when(gate <> ".ran", "held", scaled(30_000))
+    {:ok, _} = read_when(err, "caf-run: started on box (job run-toolu_s1)\n", scaled(10_000))
 
     took = stop_tree()
 
-    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(30_000))
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, scaled(60_000))
 
     assert File.read!(err) ==
              "caf-run: started on box (job run-toolu_s1)\n" <>

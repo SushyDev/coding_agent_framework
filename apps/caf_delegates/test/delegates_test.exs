@@ -1139,7 +1139,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     File.write!(Path.join(ctx.dir, "logged_out"), "expired")
     assert {:ok, %{id: id, name: name}} = start(ctx, "app", "unit/one")
     assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
-    assert {:ok, %{logged_out: true}} = await(fn -> freed(ctx, name) end, 10_000)
+    assert {:ok, %{logged_out: true}} = await(fn -> freed(ctx, name) end, scaled(10_000))
     ended_here(ctx, name)
     assert {:ok, %{start_id: _}} = start_with(ctx, host: "mac")
 

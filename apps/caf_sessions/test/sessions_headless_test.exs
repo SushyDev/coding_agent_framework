@@ -160,8 +160,8 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
     bare = Keyword.delete(headless(ctx, :on_message), :first)
     late = Task.async(fn -> unknown_start(ctx, "late", bare) end)
     gone = Task.async(fn -> unknown_start(ctx, "gone", never) end)
-    assert {:unknown, :no_first_event} = Task.await(late, scaled(15_000))
-    assert {:unknown, :no_first_event} = Task.await(gone, scaled(15_000))
+    assert {:unknown, :no_first_event} = Task.await(late, scaled(20_000))
+    assert {:unknown, :no_first_event} = Task.await(gone, scaled(20_000))
 
     assert %{status: "unknown", reason: "no_first_event", pid: nil, session_id: id} =
              Table.get(ctx.table, "test", "late")

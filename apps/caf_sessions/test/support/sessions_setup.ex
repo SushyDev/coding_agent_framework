@@ -177,14 +177,14 @@ defmodule CodingAgentFramework.SessionsSetup do
   is checked first and again at each cue, so one that came before the wait is not missed.
   Raises when no cue makes it true within `timeout` ms.
   """
-  def stream_until(ctx, id, ok?, timeout \\ 10_000),
+  def stream_until(ctx, id, ok?, timeout \\ scaled(10_000)),
     do: wait_stream(ctx, id, ok?, System.monotonic_time(:millisecond) + timeout)
 
   @doc """
   Waits on `Stream`'s cue until session `id`'s turn reads ended (`Sessions.Turn.stream/1`) with
   no line of it still waiting for its replay: what a stop of it needs.
   """
-  def turn_ended(ctx, id, timeout \\ 10_000),
+  def turn_ended(ctx, id, timeout \\ scaled(10_000)),
     do: stream_until(ctx, id, &(Turn.stream(&1) == :ended and Fold.writing(&1) == []), timeout)
 
   defp wait_stream(ctx, id, ok?, deadline) do

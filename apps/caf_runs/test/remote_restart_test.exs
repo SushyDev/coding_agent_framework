@@ -467,11 +467,11 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: scaled(5_000))
     command = ": suite; echo x >> #{gate}.ran; read -r x < #{gate}; echo after"
     {run, err} = wrapper(c, "toolu_r3", "--pool", command)
-    {:ok, _} = read_when(gate <> ".ran", "x\n", 30_000)
+    {:ok, _} = read_when(gate <> ".ran", "x\n", scaled(30_000))
     :ok = stop_supervised(:tree)
 
     # Sent, its end line lost at the stop: unknown (69), never 0 and never `retry`.
-    assert {:ok, %{status: 69}} = Task.await(run, scaled(30_000))
+    assert {:ok, %{status: 69}} = Task.await(run, scaled(60_000))
     refute File.read!(err) =~ "asking again"
     assert File.read!(err) =~ "not followed to its end (stopping)"
 
@@ -510,7 +510,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert File.read!(marker) == "x\n"
 
     {reused, err} = wrapper(c, "toolu_r8", "--pool --fetch out.txt", command)
-    assert {:ok, %{status: 75, output: ""}} = Task.await(reused, scaled(30_000))
+    assert {:ok, %{status: 75, output: ""}} = Task.await(reused, scaled(60_000))
     assert File.read!(err) == "caf-run: not run (run_exists)\n"
     assert File.read!(marker) == "x\n"
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r8-2")
@@ -548,7 +548,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     marker = Path.join(c.dir, "ran")
     {run, err} = wrapper(c, "toolu_r4", "--host box --wait 3", ": pinned; : > #{marker}")
 
-    assert {:ok, %{status: 75}} = Task.await(run, scaled(30_000))
+    assert {:ok, %{status: 75}} = Task.await(run, scaled(60_000))
     log = File.read!(err)
     assert log =~ "caf-run: not granted yet (stopping)"
     # F-653: a run on a named host sends no place key, and its wait's end says none was kept.

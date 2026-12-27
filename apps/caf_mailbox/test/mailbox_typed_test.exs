@@ -418,8 +418,9 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     %{uuid: u1} = Table.get(ctx.mtable, one)
     text1 = "From operator (message): #{wide} [delivery #{u1}]"
     assert {:ok, [^text1]} = submitted(ctx, 1)
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
+    # Its line comes before anything else: past the take bound with none, it is typed again.
     user_line(main, text1)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
 
     %{uuid: u2} = Table.get(ctx.mtable, two)

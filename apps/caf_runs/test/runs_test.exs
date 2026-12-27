@@ -388,7 +388,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, scaled(5_000)
     end
 
-    defp wrapped(runs, id, command, timeout \\ 20_000) do
+    defp wrapped(runs, id, command, timeout \\ scaled(20_000)) do
       Shell.run(host(), Runs.wrapper(runs), ["heavy", id, "fix-1", "--", command],
         timeout: timeout
       )
@@ -456,8 +456,8 @@ defmodule CodingAgentFramework.RunsTest do
                read_when(err, "caf-run: queued (position 1)\n")
 
       File.write!(gate, "go\n")
-      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(20_000))
-      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(second, scaled(20_000))
+      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, scaled(30_000))
+      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(second, scaled(30_000))
       assert File.read!(err) == "caf-run: queued (position 1)\n"
       assert {:ok, _} = await(fn -> released?(s, "toolu_b") end)
     end

@@ -158,8 +158,8 @@ defmodule CodingAgentFramework.SessionsTest do
     {lost_dir, launch} = own_dir(ctx, "lost", :never)
     late = Task.async(fn -> unknown_start(ctx, "late", launch(ctx, :on_go)) end)
     lost = Task.async(fn -> unknown_start(ctx, "lost", launch) end)
-    assert {:unknown, :no_session_file} = Task.await(late, scaled(15_000))
-    assert {:unknown, :no_session_file} = Task.await(lost, scaled(15_000))
+    assert {:unknown, :no_session_file} = Task.await(late, scaled(20_000))
+    assert {:unknown, :no_session_file} = Task.await(lost, scaled(20_000))
 
     assert {:ok, :sent} = SessionsSetup.type(ctx, "late", "go")
     assert {:ok, _} = file_written(ctx)

@@ -86,7 +86,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
       intake: intake,
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000
+      take_bound: scaled(1_000)
     ]
 
     {:ok, mtable} = Table.open(db)
@@ -259,7 +259,9 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
 
     # The wall clock past the bound, then a settle: still sending, waiting for its take.
     {:ok, _} =
-      await(fn -> if System.os_time(:millisecond) > sent_at + 1_100, do: {:ok, 1} end)
+      await(fn ->
+        if System.os_time(:millisecond) > sent_at + scaled(1_000) + 100, do: {:ok, 1}
+      end)
 
     cue(ctx)
     assert %{status: "sending"} = Table.get(ctx.mtable, one)

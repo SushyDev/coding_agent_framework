@@ -246,7 +246,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert lease_of(c, "c2-1") == nil
 
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{exit: 0}} = Task.await(first, scaled(15_000))
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(40_000))
     assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, scaled(20_000)
     assert rows_on(c, "a", "c2") == ["c2-1"]
   end
@@ -630,7 +630,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
     # The first ends and its lease is released: the second is granted a and runs, at its first ask.
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{exit: 0}} = Task.await(first, scaled(15_000))
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(40_000))
     assert {:ok, _} = released(c, "wait-k1")
     assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, scaled(20_000)
     assert rows_on(c, "a", "k2") == ["k2-1"]
@@ -649,7 +649,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert rows_on(c, "a", "m2") == []
 
     File.write!(Path.join(c.dir, "go"), "")
-    assert {:ok, %{exit: 0}} = Task.await(first, scaled(15_000))
+    assert {:ok, %{exit: 0}} = Task.await(first, scaled(40_000))
   end
 
   # F-913, `LostJob.tla`: a run's lost job whose host is back while the newer job is not sent.

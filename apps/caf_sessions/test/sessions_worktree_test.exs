@@ -203,13 +203,13 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     assert File.exists?(Path.join([ctx.root, "w8", "work.txt"]))
   end
 
-  defp start(ctx, name, branch, setup \\ nil, timeout \\ 10_000),
+  defp start(ctx, name, branch, setup \\ nil, timeout \\ scaled(10_000)),
     do: Sessions.start(ctx.sessions, name, ctx.account, tree_launch(ctx, branch, setup, timeout))
 
   defp task(ctx, name, branch, setup),
     do: Task.async(fn -> start(ctx, name, branch, setup) end)
 
-  defp tree_launch(ctx, branch, setup \\ nil, timeout \\ 10_000) do
+  defp tree_launch(ctx, branch, setup \\ nil, timeout \\ scaled(10_000)) do
     setup = setup || [[program!(:sh), "-c", "echo built >> built.log"]]
 
     project = %{
