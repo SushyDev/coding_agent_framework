@@ -846,7 +846,11 @@ defmodule CodingAgentFramework.HomeMove do
          places = sealable(move, entries),
          :ok <- not_remade(places),
          at = &at_sealed(&1, places),
-         copies = for(copy <- copies(entries), do: Map.update!(copy, "old", at)),
+         copies =
+           for(
+             copy <- copies(entries),
+             do: copy |> Map.update!("old", at) |> Map.update!("new", &renamed(move, &1))
+           ),
          :ok <- unchanged(move, copies),
          {:ok, copied} <- remove_copies(move, copies) do
       locks =
@@ -872,6 +876,17 @@ defmodule CodingAgentFramework.HomeMove do
           else: {:refused, {:left_at_old, left}}
       end
     end
+  end
+
+  # A copy's new place as the renames left it (F-912): `move 0` journals each name of the home
+  # by the name it was copied as, and a rename step later gives it its new name.
+  defp renamed(%__MODULE__{home: {_, home}} = move, path) do
+    Enum.find_value(move.renames, path, fn {from, to} ->
+      source = Path.join(home, from)
+
+      if path == source or String.starts_with?(path, source <> "/"),
+        do: Path.join(home, to) <> String.replace_prefix(path, source, "")
+    end)
   end
 
   # The places the seal renames: the old home, which keeps its lock's files, and each copy's old

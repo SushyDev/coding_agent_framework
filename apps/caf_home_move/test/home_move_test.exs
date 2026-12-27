@@ -1048,6 +1048,28 @@ defmodule CodingAgentFramework.HomeMoveTest do
     refute "remove" in done
   end
 
+  test "F-912: a copied home whose folder the move renames is removed after both calls", c do
+    {:ok, [{"move 0", moved}]} = both(c.move, until: "move 0")
+    names = for {name, _how} <- moved, do: name
+    assert "checkouts" in names
+
+    # As a copy across filesystems leaves the home: each name copied, its old place whole,
+    # journaled by its copied name. The rename then gives `checkouts` its new name.
+    for name <- names do
+      {old, new} = {Path.join(c.old, name), Path.join(c.new, name)}
+      {:ok, {:copied, _}, print} = Files.copy(new, old, c.move.programs.cp, c.move.programs.sync)
+      entry = %{step: "move 0", kind: "copied", old: old, new: new, print: print}
+      Journal.record(Journal.path(c.new), entry)
+    end
+
+    assert {:ok, steps} = both(c.move, remove_old: true)
+    assert {"rename checkouts", :renamed} in steps
+    {"remove", removed} = List.keyfind(steps, "remove", 0)
+    assert HomeMove.sealed(c.old) in removed
+    refute File.exists?(HomeMove.sealed(c.old))
+    refute File.exists?(c.old)
+  end
+
   test "the remove deletes a copy's old place only while it is as it was copied", c do
     {:ok, _} = both(c.move, until: "move 1")
 
