@@ -452,6 +452,12 @@ defmodule CodingAgentFramework.Mailbox do
   their text fits in `room` characters; the first that does not fit, and every row after it,
   stay queued and go at the turn's end as any row.
 
+  A headless agent's result names only what went in as a line. So this puts the waking rows into
+  the fold of the turn that runs (`Stream.hook/4`), in the caller's process, and the turn's end
+  answers them (F-950, `Delivery.tla`'s ToolContextFold). When that fails, it answers why, and no
+  text may go. Rows that surely are not in the fold are queued again; else they stay as they are,
+  and the tool context bound settles them.
+
       until = System.os_time(:millisecond) + 4_500
       Mailbox.tool_context(mailbox, "app-fix", "6f1c…", 10_000, until)
       #=> {:ok, %{text: "From app-main (message): Stop: the API changed.\\n…", ids: [8]}}
@@ -471,11 +477,34 @@ defmodule CodingAgentFramework.Mailbox do
 
   def tool_context(mailbox, to, session_id, room, until, opts)
       when is_binary(to) and is_binary(session_id) and is_integer(room) and room >= 0 and
-             is_integer(until),
-      do: call(mailbox, {:tool_context, to, session_id, room, until}, opts)
+             is_integer(until) do
+    with {:ok, %{fold: fold} = took} <-
+           call(mailbox, {:tool_context, to, session_id, room, until}, opts),
+         {:in, {:ok, :in}, _ids} <- {:in, into_fold(fold, until), took.ids} do
+      {:ok, Map.delete(took, :fold)}
+    else
+      {:in, no, ids} ->
+        # A uuid that the fold already has is not surely out of it.
+        if match?({:refused, why} when why != :duplicate_uuid, no),
+          do: call(mailbox, {:settle_tool_context, ids, :put_back}, timeout: left(until))
+
+        no
+
+      answer ->
+        answer
+    end
+  end
 
   def tool_context(_mailbox, _to, _session_id, _room, _until, _opts),
     do: {:refused, {:bad, :tool_context}}
+
+  # An interactive agent's rows, and quiet ones alone, have nothing to put in.
+  defp into_fold(%{uuids: []}, _until), do: {:ok, :in}
+
+  defp into_fold(%{stream: stream, session: session, uuids: uuids}, until),
+    do: Stream.hook(stream, session, uuids, timeout: left(until))
+
+  defp left(until), do: max(until - now(), 1)
 
   @doc """
   Settles the `now` rows `ids` that `tool_context/6` took (F-458, `Delivery.tla`'s
@@ -487,6 +516,10 @@ defmodule CodingAgentFramework.Mailbox do
   waits for its mark in the session's transcript (`Transport.ToolContext`). A row `sending`
   `via` `tool_context` moves, and one the tool context bound made `unknown` moves by
   `:delivered` or `:put_back`. Answers `{:ok, ids}`, the rows it moved.
+
+  `:put_back` first takes a headless agent's rows out of its session's fold (`Stream.unhook/4`), in
+  the caller's process. When that has no answer, it answers so and moves none: they stay `sending`
+  until the tool context bound, and as `unknown` each pass tries it again (F-950).
 
       Mailbox.settle_tool_context(mailbox, [8], :delivered)
       #=> {:ok, [8]}
@@ -500,12 +533,26 @@ defmodule CodingAgentFramework.Mailbox do
           {:ok, [integer]} | {:refused, term} | {:unknown, term}
   def settle_tool_context(mailbox, ids, outcome, opts \\ [])
 
+  def settle_tool_context(mailbox, ids, :put_back, opts) when is_list(ids) do
+    with {:ok, {stream, sessions}} <- call(mailbox, {:hooked_into, ids}, opts),
+         nil <- Enum.find_value(sessions, &still_in(stream, &1, opts)),
+         do: call(mailbox, {:settle_tool_context, ids, :put_back}, opts)
+  end
+
   def settle_tool_context(mailbox, ids, outcome, opts)
       when is_list(ids) and outcome in [:delivered, :put_back, :unknown],
       do: call(mailbox, {:settle_tool_context, ids, outcome}, opts)
 
   def settle_tool_context(_mailbox, _ids, _outcome, _opts),
     do: {:refused, {:bad, :settle_tool_context}}
+
+  # Why `uuids` may still be in the fold of `session`, or nil once they are out.
+  defp still_in(stream, {session, uuids}, opts) do
+    case Stream.unhook(stream, session, uuids, timeout: Keyword.get(opts, :timeout, @step)) do
+      {:ok, :out} -> nil
+      no -> no
+    end
+  end
 
   @doc """
   The widget of each row to agent `to` stored under one of `uuids` (F-449;
@@ -1315,7 +1362,8 @@ defmodule CodingAgentFramework.Mailbox do
     :held,
     :pending,
     :awaited,
-    :widgets
+    :widgets,
+    :hooked_into
   ]
 
   defp read?(request) when request in [:open_asks, :switch_bounds], do: true
@@ -1377,10 +1425,25 @@ defmodule CodingAgentFramework.Mailbox do
       for {m, _} <- taken, do: announce(s, m.id)
       tool_context_timer(s, now())
       text = Enum.map_join(taken, "\n\n", &elem(&1, 1))
-      {:reply, {:ok, %{text: text, ids: Enum.map(taken, &elem(&1, 0).id)}}, s}
+      # A quiet row asks for no answer, so the turn's result is not its.
+      waking = for {m, _} <- taken, Agents.headless?(srow), not quiet?(m), do: m.uuid
+      fold = %{stream: s.stream, session: session, uuids: waking}
+      {:reply, {:ok, %{text: text, ids: Enum.map(taken, &elem(&1, 0).id), fold: fold}}, s}
     else
       _ -> {:reply, {:ok, :none}, s}
     end
+  end
+
+  # The headless sessions whose folds may have the rows `ids`, with their uuids.
+  defp handle_request({:hooked_into, ids}, _from, s) do
+    rows =
+      for id <- ids,
+          m = Table.get(s.db, id),
+          tool_context_open?(m),
+          Agents.headless?(Agents.get(s.agents, m.to_agent)),
+          do: m
+
+    {:reply, {:ok, {s.stream, Enum.group_by(rows, & &1.session_id, & &1.uuid)}}, s}
   end
 
   # Delivery.tla's ToolContextSettle, ToolContextPutBack and ToolContextPlugGone: only a row the
@@ -2350,7 +2413,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     ended = if s.acts, do: for({to, g} <- groups, sending?(g), do: to), else: []
     r = Map.take(s, [:agents, :stream, :acts, :typed, :waiter, :first, :marked, :read_bound])
-    r = Map.put(r, :marks, s.marks)
+    r = Map.merge(r, %{marks: s.marks, tool_context_bound: s.tool_context_bound})
     names = Map.keys(groups)
     task = Task.async(fn -> guarded(fn -> reads(marks(r, names), seen, looks, ended) end) end)
     %{s | pass: task.ref, first: false}
@@ -2401,7 +2464,24 @@ defmodule CodingAgentFramework.Mailbox do
       end
 
     {seen, more, text} = seen_part(seen)
-    %{ended: ended, seen: seen, missed: missed ++ more, text: text}
+    {in_fold, out} = in_fold(r, srow, m, %{ended: ended, seen: seen})
+    %{ended: ended, seen: seen, in_fold: in_fold, missed: missed ++ more ++ out, text: text}
+  end
+
+  # `Delivery.tla`'s MarkerOut (F-950): a headless agent's row that this pass will make due again is
+  # taken out of the fold first, and only such a row. Whether it may still be there, with the call
+  # that did not answer.
+  defp in_fold(r, srow, m, seen) do
+    evidence = %{now: r.now, bound: r.tool_context_bound, grace: r.waiter.bound, seen: seen}
+
+    with true <- Agents.headless?(srow),
+         :again <- Transport.ToolContext.settle(m, evidence),
+         no when no != {:ok, :out} <-
+           Stream.unhook(r.stream, m.session_id, [m.uuid], timeout: @step) do
+      {true, miss("Stream.unhook", no)}
+    else
+      _ -> {false, []}
+    end
   end
 
   # The turn the row was taken for has ended: its process is gone, its fold ended the turn, a
@@ -2476,7 +2556,7 @@ defmodule CodingAgentFramework.Mailbox do
     {forced_ms, forced} =
       timed(fn -> for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}) end)
 
-    {registry_ms, r} = timed(fn -> registry(r, seen, looks) end)
+    {registry_ms, r} = timed(fn -> registry(Map.put(r, :now, now), seen, looks) end)
     counts = {length(seen), length(looks)}
     items = Enum.map(seen, &{:seen, &1}) ++ Enum.map(looks, &{:look, &1})
 
@@ -2705,7 +2785,9 @@ defmodule CodingAgentFramework.Mailbox do
         do: settle_read(s, m, read)
 
     replies(s, read.folds)
-    s
+    # A row that `Stream` did not take out is tried again: no cue may come for it.
+    in_fold? = Enum.any?(read.seen, &match?({_id, {_m, %{in_fold: true}}}, &1))
+    if in_fold?, do: pass_later(s), else: s
   end
 
   defp expired(s) do

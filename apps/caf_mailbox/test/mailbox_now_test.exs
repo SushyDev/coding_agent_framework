@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, Intake, Mailbox, Sessions, SessionsSetup, Store}
-  alias CodingAgentFramework.{Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.{Stream, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.Table, as: Agents
   alias CodingAgentFramework.Transcripts.Fold
@@ -368,8 +368,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
     end
   end
 
-  # A headless session's tool call takes its `now` rows as an interactive one's does: the
-  # hook's post is the evidence that its turn runs.
+  # A headless session's tool call takes its `now` rows as an interactive one's does, once they are
+  # in the fold of the turn that runs, whose result answers them (F-950).
   test "a headless target's `now` row goes with its session's tool call", ctx do
     {:ok, agents} = Agents.open(ctx.db)
 
@@ -386,6 +386,9 @@ defmodule CodingAgentFramework.MailboxNowTest do
       })
 
     :ok = Agents.update(agents, id, status: "running", pid: 4_242)
+    {:ok, _} = Stream.follow(ctx.stream, "hs", "h1", "/none")
+    init = JSON.encode!(%{type: "system", subtype: "init", session_id: "hs"}) <> "\n"
+    File.write!(Stream.log(ctx.dir, "hs"), init, [:append])
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "h1", "Turn.", mode: :now)
     %{uuid: uuid} = Table.get(ctx.mtable, one)
 
@@ -393,6 +396,8 @@ defmodule CodingAgentFramework.MailboxNowTest do
              "From main (message): Turn.\n\n[delivery #{uuid}]"
 
     assert {:ok, %{via: "tool_context", at: 4_242}} = until(ctx, one, &(&1.status == "delivered"))
+    {:ok, %{rows: [%{messages: messages}]}} = Stream.rows(ctx.stream)
+    assert %{hook: true} = messages[uuid]
   end
 
   # ToolContextPlugGone, then MarkerSettle: the plug ended before it said the answer was written, so

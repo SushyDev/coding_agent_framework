@@ -201,12 +201,13 @@ defmodule CodingAgentFramework.Stream do
 
   @doc """
   Takes the messages out of the fold that `hook/4` put in. Answers `{:ok, :out}`, also when none was
-  there, or `{:unknown, reason}`: ask again.
+  there, or `{:unknown, reason}`: ask again. `opts`: `timeout:` (ms).
 
       Stream.unhook(stream, "6f1c…", ["0b7e…"])
       #=> {:ok, :out}
   """
-  def unhook(stream, session, uuids), do: call(stream, {:unhook, session, uuids}, [])
+  def unhook(stream, session, uuids, opts \\ []),
+    do: call(stream, {:unhook, session, uuids}, opts)
 
   @doc "Interrupts the delegate's turn: `write(stream, session, :interrupt, opts)`."
   def interrupt(stream, session, opts \\ []), do: write(stream, session, :interrupt, opts)
