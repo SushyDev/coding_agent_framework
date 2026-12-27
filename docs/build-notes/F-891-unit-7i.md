@@ -35,7 +35,7 @@ number than a turn that ended after it. A reader goes by the messages that a tur
 
 ## Checked
 
-- `bin/check-model HostChain`: 13 of 13 configurations as expected, each in at most 3 s. The largest has 29,556
+- `bin/check-model HostChain`: 14 of 14 configurations as expected, each in at most 5 s. The largest has 63,552
   states.
 
 | Break | What fails |
@@ -45,8 +45,7 @@ number than a turn that ended after it. A reader goes by the messages that a tur
 | `RemovalOwes` | `RemovedOwesNothing` |
 | `GoneWaits`, `PassedWaits`, `BoundNeedsLink`, `LimitWaits` | a temporal property: the report never arrives |
 
-- All tests of `caf_sessions`: 525 of 526 passed. The other was a fault in a new test, whose clock began at 0. With that
-  fixed, all of `node_test.exs` passed. Nothing but that test and the docs changed in between.
+- All 527 tests of `caf_sessions` passed.
 - `mix format`, the forced compiles in both environments and `mix caf.deps` passed. The new tests were not run against
   the old code.
 
