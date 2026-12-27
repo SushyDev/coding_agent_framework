@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.MailboxTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Grants, HeadlessStandIn, Intake, Mailbox, Sessions}
-  alias CodingAgentFramework.{SessionsSetup, Stream, Transcripts}
+  alias CodingAgentFramework.{SessionsSetup, Store, Stream, Transcripts}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
   doctest Transport
@@ -895,6 +895,26 @@ defmodule CodingAgentFramework.MailboxTest do
       assert [%{kind: "reply", text: ^text, to_agent: "main"}] = answers(ctx, one)
       assert answers(ctx, ctx.brief) == []
       assert answers(ctx, q) == []
+    end
+
+    # One answer carried both, so a settle that is cut at the second row moves neither.
+    @tag :capture_log
+    test "is settled with the other rows of its answer, or none is", ctx do
+      m = mailbox(ctx)
+      {:ok, {:queued, one}} = Mailbox.message(m, "main", "d1", "one", mode: :now)
+      {:ok, {:queued, two}} = Mailbox.message(m, "main", "d1", "two", mode: :now)
+      assert {:ok, %{ids: [^one, ^two]}} = take(ctx)
+
+      Store.query(
+        ctx.mtable,
+        "CREATE TRIGGER cut BEFORE UPDATE ON messages WHEN NEW.id = #{two} " <>
+          "BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        []
+      )
+
+      assert {:unknown, {:exit, _}} = Mailbox.settle_tool_context(m, [one, two], :delivered)
+      assert %{status: "sending"} = Table.get(ctx.mtable, one)
+      assert %{status: "sending"} = Table.get(ctx.mtable, two)
     end
 
     test "does not go when the fold refuses it, and goes in later as a line", ctx do

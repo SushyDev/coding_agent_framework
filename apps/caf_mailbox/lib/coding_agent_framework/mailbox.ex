@@ -1454,16 +1454,14 @@ defmodule CodingAgentFramework.Mailbox do
       for id <- ids,
           m = Table.get(s.db, id),
           tool_context_open?(m),
-          outcome != :unknown or m.status == "sending" do
-        case outcome do
-          :delivered -> write(s, m, status: "delivered", attempt: nil, delivered_at: now())
-          :put_back -> tool_context_back(s, m, :put_back)
-          :unknown -> write(s, m, status: "unknown", attempt: :plug_gone)
-        end
+          outcome != :unknown or m.status == "sending",
+          do: id
 
-        id
-      end
-
+    fields = tool_context_settled(outcome)
+    # One answer carried them all or none, so they move together, as the take marked them.
+    update = fn -> for id <- moved, do: Table.update(s.db, id, fields) end
+    if moved != [], do: Store.transaction(s.db, update)
+    for id <- moved, do: announce(s, id)
     {:reply, {:ok, moved}, s, {:continue, :settle}}
   end
 
@@ -4199,9 +4197,14 @@ defmodule CodingAgentFramework.Mailbox do
   defp now_target({:stream, srow, _fold}), do: {:stream, srow}
   defp now_target(_target), do: nil
 
+  defp tool_context_settled(:delivered),
+    do: [status: "delivered", attempt: nil, delivered_at: now()]
+
+  defp tool_context_settled(:unknown), do: [status: "unknown", attempt: :plug_gone]
+
   # Due again for its next turn, as it was before the take: nothing of it went in.
-  defp tool_context_back(s, m, why),
-    do: write(s, m, status: "queued", via: nil, at: nil, sent_at: nil, attempt: why)
+  defp tool_context_settled(:put_back),
+    do: [status: "queued", via: nil, at: nil, sent_at: nil, attempt: :put_back]
 
   # The `now` rows to take, each with its text as a waiter's, in order while they fit in `room`
   # with a blank line between: the first that does not fit, whose frame is refused, or that a
