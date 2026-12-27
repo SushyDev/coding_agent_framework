@@ -87,7 +87,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
 
     assert {:ok, [{old, :rename}, {account, {:prepared, counts}}]} = Prepare.run(c.move)
     assert {old, account} == {c.old, c.account}
-    assert %{digested: 2, held: 2, made: 3, listing: :whole} = counts
+    assert %{done: 2, held: 2, made: 3, listing: :whole} = counts
 
     # The home moves by a rename: it has no early tree.
     refute File.exists?(Prepare.early(c.new))
@@ -102,7 +102,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
     refute File.exists?(Path.join(clones, "db.sqlite"))
     refute File.exists?(Path.join(clones, "db.sqlite-wal"))
 
-    assert %{stage: :digested, digest: digest} = entry(c, "x.txt")
+    assert %{stage: :done, digest: digest} = entry(c, "x.txt")
     assert digest == :crypto.hash(:sha256, "x\n")
     assert %{stage: :held} = entry(c, "db.sqlite")
     assert %{type: :symlink, link: "x.txt", stage: :made} = entry(c, "l")
@@ -117,7 +117,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
       _ -> :ok
     end
 
-    assert {:ok, [_, {_, {:prepared, %{again: 1, digested: 1}}}]} =
+    assert {:ok, [_, {_, {:prepared, %{again: 1, done: 1}}}]} =
              Prepare.run(c.move, progress: changed)
 
     assert %{stage: :again} = entry(c, "x.txt")
@@ -145,7 +145,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
        c do
     before = listed(c)
 
-    for phase <- ["list", "clone", "digest"] do
+    for phase <- ["list", "clone", "digest", "rewrite"] do
       step = "prepare 1 #{phase}"
 
       stop = fn
@@ -159,8 +159,8 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
       refute File.exists?(Path.join(c.early, "record"))
     end
 
-    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = Prepare.run(c.move)
-    assert %{stage: :digested} = entry(c, "projects/y.txt")
+    assert {:ok, [_, {_, {:prepared, %{done: 2}}}]} = Prepare.run(c.move)
+    assert %{stage: :done} = entry(c, "projects/y.txt")
   end
 
   test "F-912: an early tree without this move's mark refuses by name; an empty one is the prepare's",
@@ -200,7 +200,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
     File.rm!(Path.join(c.early, "record"))
     File.rm_rf!(Path.join(c.early, "tree/projects"))
 
-    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = Prepare.run(c.move)
+    assert {:ok, [_, {_, {:prepared, %{done: 2}}}]} = Prepare.run(c.move)
     assert File.read!(Path.join(c.early, "tree/projects/y.txt")) == "y\n"
   end
 
@@ -211,8 +211,8 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
     second = Prepare.run(c.move)
     File.chmod!(projects, 0o755)
 
-    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = first
-    assert {:ok, [_, {_, {:prepared, %{digested: 2}}}]} = second
+    assert {:ok, [_, {_, {:prepared, %{done: 2}}}]} = first
+    assert {:ok, [_, {_, {:prepared, %{done: 2}}}]} = second
     assert %{type: :directory, mode: 0o555} = entry(c, "projects")
   end
 
@@ -237,7 +237,7 @@ defmodule CodingAgentFramework.HomeMovePrepareTest do
     answer = Prepare.run(c.move)
     File.chmod!(y, 0o640)
 
-    assert {:ok, [_, {_, {:prepared, %{not_cloned: 1, digested: 1}}}]} = answer
+    assert {:ok, [_, {_, {:prepared, %{not_cloned: 1, done: 1}}}]} = answer
     assert %{stage: :not_cloned} = entry(c, "projects/y.txt")
   end
 

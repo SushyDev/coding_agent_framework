@@ -52,18 +52,25 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
        source that is there and cannot be read, is `:not_cloned`, cloned under the hold too and
        counted apart, so that a full disk shows. A clone that is there and cannot be read, of an
        unchanged source, is `{:unknown, {:unread, clone}}`.
-    6. The record, written to `record` and synced.
+    6. The renames of the home (`checkouts` to `projects`), when the tree is the home, then
+       the move's rewrite (`Files.rewrite/5`) on the early tree: no agent writes there. The
+       project folders' names and pairs are read once for the whole move, from each tree where
+       it is now, before any early tree is rewritten: the early tree stands nowhere the move
+       maps. The home's event logs are kept as they are. Each entry gets its path in the early
+       tree (`at`), and a `:digested` one its digest as rewritten (`rewritten`), and is `:done`.
+    7. The record, written to `record` and synced, with the names and pairs it used.
   """
 
   import Bitwise
 
   alias CodingAgentFramework.HomeMove
   alias CodingAgentFramework.HomeMove.{Drain, Files, Journal, Listing, Progress}
+  alias CodingAgentFramework.Stream
 
   @sides ["-wal", "-shm", "-journal"]
 
   @typedoc "Where an entry stands in the record."
-  @type stage :: :made | :digested | :again | :not_cloned | :held
+  @type stage :: :made | :done | :again | :not_cloned | :held
 
   @doc """
   The early tree of the new place `new`.
@@ -136,19 +143,23 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     with :ok <- if(Files.exists?(journal), do: {:refused, {:move_started, journal}}, else: :ok),
          {:ok, mkdir} <- program(move, :mkdir),
          {:ok, ways} <- HomeMove.ways(move) do
-      ways
-      |> Enum.with_index()
-      |> Enum.reduce_while({:ok, []}, fn
-        {{old, new, :copy}, i}, {:ok, acc} ->
-          case tree(move, {old, new}, mkdir, {meter, "prepare #{i}"}) do
-            {:ok, counts} -> {:cont, {:ok, acc ++ [{old, {:prepared, counts}}]}}
-            other -> {:halt, other}
-          end
-
-        {{old, _new, how}, _i}, {:ok, acc} ->
-          {:cont, {:ok, acc ++ [{old, how}]}}
-      end)
+      with {:ok, words} <- words(move, ways), do: prepared(move, ways, {mkdir, words}, meter)
     end
+  end
+
+  defp prepared(move, ways, {mkdir, words}, meter) do
+    ways
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn
+      {{old, new, :copy}, i}, {:ok, acc} ->
+        case tree(move, {old, new}, {mkdir, words}, {meter, "prepare #{i}"}) do
+          {:ok, counts} -> {:cont, {:ok, acc ++ [{old, {:prepared, counts}}]}}
+          other -> {:halt, other}
+        end
+
+      {{old, _new, how}, _i}, {:ok, acc} ->
+        {:cont, {:ok, acc ++ [{old, how}]}}
+    end)
   end
 
   defp program(move, name) do
@@ -158,7 +169,75 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end
   end
 
-  defp tree(move, {old, new}, mkdir, meter) do
+  # The project folders' names and pairs, read once for the whole move from every tree where
+  # it is now, before any early tree is rewritten: each early tree and each record use the
+  # same. An old tree's folders map back to themselves, so these are what the rewrite under the
+  # hold reads at the new places. They are read by `find`, which passes over a folder it cannot
+  # read or that vanishes, where `Files`' walk would raise: the hold compares them with its own.
+  # The folders go in the walk's order, a folder before its entries, names sorted.
+  defp words(move, ways) do
+    places = for {old, new, _} <- ways, do: if(Files.exists?(old), do: old, else: new)
+    mapping = HomeMove.mapping(move)
+
+    with {:ok, all} <- entries_of(places, move.programs.find) do
+      dirs = for {:directory, path} <- all, do: path
+      configs = for {:config, path} <- all, do: Path.join(Path.dirname(path), "projects")
+      projects = MapSet.intersection(MapSet.new(configs), MapSet.new(dirs))
+
+      named =
+        for {_, path} <- all, Path.dirname(path) in projects, uniq: true, do: path
+
+      in_projects =
+        named
+        |> Enum.group_by(&Path.dirname/1, &Path.basename/1)
+        |> Enum.sort()
+
+      names = Files.folder_names_of(dirs, mapping)
+
+      {:ok,
+       %{
+         mapping: mapping,
+         names: names,
+         pairs: Files.folder_pairs_of(in_projects, mapping, names)
+       }}
+    end
+  end
+
+  defp entries_of(places, find) do
+    Enum.reduce_while(places, {:ok, []}, fn place, {:ok, acc} ->
+      case found([place, "-xdev", "-printf", "%D %y %p\\0"], find, [0, 1]) do
+        {:ok, out, _status} ->
+          lines =
+            for line <- String.split(out, <<0>>, trim: true),
+                do: String.split(line, " ", parts: 3)
+
+          device = with [[on | _] | _] <- lines, do: on
+
+          entries =
+            lines
+            |> Enum.sort_by(fn [_, _, path] -> Path.split(path) end)
+            |> Enum.flat_map(fn
+              [^device, "d", path] ->
+                [{:directory, path}]
+
+              [^device, "f", path] ->
+                if Path.basename(path) == ".claude.json",
+                  do: [{:config, path}, {:entry, path}],
+                  else: [{:entry, path}]
+
+              [_, _, path] ->
+                [{:entry, path}]
+            end)
+
+          {:cont, {:ok, acc ++ entries}}
+
+        other ->
+          {:halt, other}
+      end
+    end)
+  end
+
+  defp tree(move, {old, new}, {mkdir, words}, meter) do
     early = early(new)
     p = move.programs
     clones = Path.join(early, "tree")
@@ -174,12 +253,15 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
          :ok <- ok(File.mkdir(clones), {:mkdir, clones}),
          entries = cloned(entries, {old, early}, p.cp, phase(meter, "clone")),
          {:ok, entries} <- digested(entries, {old, clones}, {t0, p.find}, phase(meter, "digest")),
-         :ok <- record(early, %{t0: t0, entries: entries}, p.sync) do
+         {:ok, entries} <- rewritten(entries, {old, clones}, {move, words}, meter),
+         record = Map.merge(%{t0: t0, entries: entries}, Map.take(words, [:names, :pairs])),
+         :ok <- record(early, record, p.sync) do
       {:ok, Map.put(Enum.frequencies_by(entries, & &1.stage), :listing, listing)}
     end
   end
 
-  defp phase({meter, step}, name), do: Progress.begin(meter, "#{step} #{name}", [:entries])
+  defp phase({meter, step}, name, keys \\ [:entries]),
+    do: Progress.begin(meter, "#{step} #{name}", keys)
 
   defp ok(:ok, _what), do: :ok
   defp ok({:error, reason}, what), do: {:unknown, Tuple.insert_at(what, tuple_size(what), reason)}
@@ -302,8 +384,10 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
       type: %{"d" => :directory, "f" => :regular, "l" => :symlink}[type] || :other,
       mode: String.to_integer(mode, 8),
       link: link,
+      at: nil,
       stage: nil,
-      digest: nil
+      digest: nil,
+      rewritten: nil
     }
   end
 
@@ -476,6 +560,82 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
       {:ok, acc} -> {:ok, Enum.reverse(acc)}
       other -> other
     end)
+  end
+
+  # The home's renames, then today's rewrite on the early tree, with the move's names and
+  # pairs: no agent writes there. The kept event logs are the early home's. Each entry gets its
+  # path in the early tree, and a `:digested` one its digest as rewritten, and is `:done`.
+  defp rewritten(entries, {old, clones}, {move, words}, meter) do
+    renames = if old == elem(move.home, 0), do: move.renames, else: []
+    kept = if old == elem(move.home, 0), do: Stream.logs(clones), else: []
+    meter = phase(meter, "rewrite", [:entries, :files])
+
+    opts = [
+      kept: kept,
+      sweep: false,
+      syncs: Files.syncs(),
+      sync: move.programs.sync,
+      progress: meter,
+      names: words.names,
+      pairs: words.pairs
+    ]
+
+    with :ok <- renamed(clones, renames),
+         {:ok, found} <- Files.rewrite([clones], words.mapping, [], &nowhere/1, opts) do
+      Progress.finish(meter)
+      folders = for {:folder, from, to} <- found, do: {rel(from, clones), rel(to, clones)}
+      done(entries, clones, renames ++ folders)
+    end
+  end
+
+  defp nowhere(_path), do: %{declared: [], ours: false}
+
+  defp rel(path, root), do: Path.relative_to(path, root)
+
+  defp renamed(clones, renames) do
+    Enum.reduce_while(renames, :ok, fn {from, to}, :ok ->
+      {source, target} = {Path.join(clones, from), Path.join(clones, to)}
+
+      case {Files.exists?(source), Files.exists?(target)} do
+        {true, false} -> {:cont, ok(File.rename(source, target), {:rename, source})}
+        {false, _} -> {:cont, :ok}
+        {true, true} -> {:halt, {:refused, {:target_exists, target}}}
+      end
+    end)
+  end
+
+  defp done(entries, clones, moved) do
+    Enum.reduce_while(entries, {:ok, []}, fn e, {:ok, acc} ->
+      e = %{e | at: Enum.reduce(moved, e.path, &moved_to/2)}
+
+      case {e.stage, e.stage == :digested and sha(Path.join(clones, e.at))} do
+        {:digested, {:ok, sum}} ->
+          {:cont, {:ok, [%{e | stage: :done, rewritten: sum} | acc]}}
+
+        {:digested, {:error, reason}} ->
+          {:halt, {:unknown, {:unread, Path.join(clones, e.at), reason}}}
+
+        _ ->
+          {:cont, {:ok, [e | acc]}}
+      end
+    end)
+    |> then(fn
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      other -> other
+    end)
+  end
+
+  defp moved_to({from, to}, path) do
+    cond do
+      path == from ->
+        to
+
+      String.starts_with?(path, from <> "/") ->
+        to <> binary_part(path, byte_size(from), byte_size(path) - byte_size(from))
+
+      true ->
+        path
+    end
   end
 
   defp sha(path) do
