@@ -1545,9 +1545,10 @@ defmodule CodingAgentFramework.HomeMove do
   `{:not_root, uid}`, `{:no_user, user}`, `{:not_primary_group, facts}`, `{:journal_differs,
   path}`, `{:missing, old}`, `{:target_exists, new}`, `{:no_parent, new}`, `{:not_drained,
   running}`, `{:opaque, list}`, `{:on_another_device, paths}`, `{:first_missing, path}`,
-  `{:sealed_exists, path}`, `{:mount_point, old}`, `{:not_a_host, host, hosts}`, and `{:ambiguous_folders, [{name, paths}]}`,
-  two folders that encode as one project folder of a moved account and map apart: a person
-  removes or renames one of them (`Files.ambiguous_folders/3`).
+  `{:sealed_exists, path}`, `{:mount_point, old}`, `{:not_a_host, host, hosts}`, and
+  `{:ambiguous_folders, [{name, paths}]}`, two folders that encode as one project folder of a
+  moved account and map apart: a person removes or renames one of them
+  (`Files.ambiguous_folders/3`).
   """
   @spec check(t, nil | map) :: :ok | {:refused, term} | {:unknown, term}
   def check(%__MODULE__{} = move, journal) do
