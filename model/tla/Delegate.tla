@@ -111,6 +111,10 @@
 (* (RunJoins; a headless one's by a hook, F-975). Until that turn ends    *)
 (* the end is not taken, and nothing else stands as the report            *)
 (* (StandsAfterTurns). JoinStands takes it as the notice goes in.         *)
+(* That turn may be over before Mailbox marks the notice's row delivered   *)
+(* (`unmarked`). A settle that looks then finds the end not taken, and its *)
+(* wake is spent (LooksTooSoon). The mark brings the next (RowMarked).     *)
+(* Without that cue the report never comes (MarkUncued).                   *)
 (* A held wait is such work too (F-960). An end that is told is a          *)
 (* notice: told by its part, stored, then in a turn, or its row rests      *)
 (* unknown. A run may end with nothing to tell. Once a settle has looked   *)
@@ -446,6 +450,7 @@ Breaks == {
     "WaitUncounted",         \* a held wait's time puts the bound off (F-960)
     "RestHolds",             \* a notice that rests unknown puts the bound off (F-960)
     "JoinStands",            \* an end counts as taken while the turn it went into runs (F-975)
+    "MarkUncued",            \* the mark of an end's row wakes no settle of its delegate (F-975)
     "NoWake",                \* work that ends and begins no turn: the report never comes (F-943)
     "BareBound",             \* the notice at the bound leaves out the last reply (F-943)
     "StopWaitsWalk",         \* a stop of an idle delegate waits for the walk to read its report
@@ -590,6 +595,8 @@ VARIABLES
                   \*   wait; "untold", its end known to the part that will tell it; "ended", its
                   \*   notice stored to d and not yet in a turn of d; "rests", that notice unknown
                   \*   for good; "gone", a run that ended with nothing to tell d (F-943, F-960)
+    unmarked,     \* Mailbox's table: delegates whose turn has a notice of an end, its row not yet
+                  \*   marked delivered (F-975)
     look,         \* memory: d -> how far a settle found nothing left to come: "no", "rows" (no
                   \*   notice of an end in Mailbox) or "parts" (and then none open or untold)
     \* F-593: a start a whole restart cut
@@ -617,7 +624,7 @@ seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, star
 endVars == <<bound, cut, unrep, copy, endRead, answered, silent>>
 cutVars == <<prior, early>>
 histVars == <<hist, histRun, repair>>
-chainVars == <<reportTurn, absorbed, fwrun, look>>
+chainVars == <<reportTurn, absorbed, fwrun, unmarked, look>>
 notHist == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars,
              seatVars, endVars, chainVars, cutVars>>
 vars == <<notHist, histVars>>
@@ -772,7 +779,7 @@ Init ==
     /\ answered = [d \in Delegates |-> 0] /\ silent = [d \in Delegates |-> 0]
     /\ qinbox = [d \in Delegates |-> 0] /\ unreached = [d \in Delegates |-> 0]
     /\ reportTurn = [d \in Delegates |-> "none"] /\ absorbed = {}
-    /\ fwrun = [d \in Delegates |-> "no"]
+    /\ fwrun = [d \in Delegates |-> "no"] /\ unmarked = {}
     /\ look = [d \in Delegates |-> "no"]
     /\ prior = [d \in Delegates |-> FALSE] /\ early = [d \in Delegates |-> FALSE]
     /\ hist = [d \in Delegates |-> IF d \in Leaked THEN 1 ELSE 0]
@@ -1115,6 +1122,8 @@ LookKept ==
 \* brief's (proc working), its own (proc own), or a person's that the work ended in (F-943).
 TurnKept ==
     /\ RunKept /\ LookKept
+    \* The notice of an end begins an own turn: its row is not marked yet.
+    /\ unmarked' = unmarked \cup {d \in Delegates : fwrun[d] = "ended" /\ fwrun'[d] = "no"}
     /\ reportTurn' = [d \in Delegates |->
                      IF /\ \/ proc[d] = "working"
                            \/ proc[d] = "own" /\ Break # "QueuedLeaves"
@@ -1270,26 +1279,26 @@ OwnWakes(d) ==
 RunEnds(d) ==
     /\ fwrun[d] = "open"
     /\ \E e \in {"untold", "gone"} : fwrun' = [fwrun EXCEPT ![d] = e]
-    /\ UNCHANGED <<reportTurn, absorbed, look>>
+    /\ UNCHANGED <<reportTurn, absorbed, unmarked, look>>
 
 \* A held wait of d's ends. What it waits on may take days, so it is not fair.
 WaitEnds(d) ==
     /\ fwrun[d] = "wait"
     /\ fwrun' = [fwrun EXCEPT ![d] = "untold"]
-    /\ UNCHANGED <<reportTurn, absorbed, look>>
+    /\ UNCHANGED <<reportTurn, absorbed, unmarked, look>>
 
 \* The notice of the end is stored to d.
 EndStored(d) ==
     /\ fwrun[d] = "untold"
     /\ fwrun' = [fwrun EXCEPT ![d] = "ended"]
-    /\ UNCHANGED <<reportTurn, absorbed, look>>
+    /\ UNCHANGED <<reportTurn, absorbed, unmarked, look>>
 
 \* Its write has no answer for good (a forced end, a waiter past its bound): the row rests
 \* unknown, and no turn is known to take it.
 EndRests(d) ==
     /\ fwrun[d] = "ended"
     /\ fwrun' = [fwrun EXCEPT ![d] = "rests"]
-    /\ UNCHANGED <<reportTurn, absorbed, look>>
+    /\ UNCHANGED <<reportTurn, absorbed, unmarked, look>>
 
 \* A settle looks for what is left to come: the notices in Mailbox, then what the parts know. An
 \* end stored between the two reads is in neither, so the notices are read again (LastStands).
@@ -1303,17 +1312,27 @@ Looks(d) ==
        \/ /\ look[d] = "rows"
           /\ look' = [look EXCEPT ![d] = IF fwrun[d] \in {"open", "wait", "untold"}
                                            THEN "no" ELSE "parts"]
-    /\ UNCHANGED <<reportTurn, absorbed, fwrun>>
+    /\ UNCHANGED <<reportTurn, absorbed, fwrun, unmarked>>
 
 \* That notice goes into the turn that runs, a headless one's by a hook (F-975): a person's or a
 \* message's, whose end then closes the chain, or its own.
 RunJoins(d) ==
     /\ fwrun[d] = "ended" /\ proc[d] \in {"person", "own"}
     /\ UNCHANGED look
-    /\ fwrun' = [fwrun EXCEPT ![d] = "no"]
+    /\ fwrun' = [fwrun EXCEPT ![d] = "no"] /\ unmarked' = unmarked \cup {d}
     /\ absorbed' = IF proc[d] = "person" /\ reportTurn[d] = "none" /\ status[d] = "running"
                    THEN absorbed \cup {d} ELSE absorbed
     /\ UNCHANGED reportTurn
+
+\* Mailbox reads that a turn took the notice and marks its row delivered. The mark announces
+\* itself, and Delegates' next settle looks at d again (F-975). While Delegates is down the cue is
+\* lost, but its start settles every row.
+RowMarked(d) ==
+    /\ d \in unmarked
+    /\ unmarked' = unmarked \ {d}
+    /\ wake' = IF up /\ status[d] = "running" /\ Break # "MarkUncued" THEN wake \cup {d} ELSE wake
+    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars,
+                   seatVars, endVars, cutVars, histVars, reportTurn, absorbed, fwrun, look>>
 
 \* That turn ends with its last reply and its result, which the log or the
 \* transcript keeps, and its Stop event comes. An interactive one may end
@@ -1352,13 +1371,17 @@ ReportTurnEnded(d) == d \notin shell \/ Break # "BackgroundHolds"
 \* background work open. OpenTaken reads it from any turn that ended.
 ReportReady(d) == IF Break = "OpenTaken" THEN reply[d] # "none" ELSE reportTurn[d] # "none"
 
+\* F-975: the end's row is not marked delivered yet, so the end does not count as taken. Once the
+\* process is gone, the log or the transcript itself says which ends a turn took.
+MarkAwaited(d) == d \in unmarked /\ proc[d] # "dead"
+
 \* The Stop event is the cue to read the report. Only a running delegate's
 \* row changes, so the event and the transcript fallback give one report.
 \* F-620: its settle serves every wake queued before it, and passes a row
 \* whose call is under way: the cue is spent, and the row keeps no wake.
 StopHandled(d) ==
     /\ up /\ d \in stops
-    /\ status[d] = "running" => ReportReady(d) /\ ReportTurnEnded(d)
+    /\ status[d] = "running" => ReportReady(d) /\ ReportTurnEnded(d) /\ ~MarkAwaited(d)
     \* F-542: the event is read through the session, which a taken agent row no longer names.
     /\ status[d] = "running" => ~Orphaned(d)
     /\ stops' = stops \ {d}
@@ -1375,10 +1398,20 @@ StopHandled(d) ==
 TranscriptRead(d) ==
     /\ up /\ Break # "NoTranscriptFallback"
     /\ status[d] = "running" /\ ReportReady(d) /\ d \notin stops /\ ReportTurnEnded(d)
-    /\ ~Orphaned(d) /\ d \in wake
+    /\ ~Orphaned(d) /\ d \in wake /\ ~MarkAwaited(d)
     /\ wake' = wake \ {d}
     /\ status'= [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
+                   callVars, policyVars>>
+
+\* F-975: a settle reads the turn that took an end while the end's row is not marked delivered
+\* yet. It finds the end not taken, so there is no report, and the wake is spent.
+LooksTooSoon(d) ==
+    /\ up /\ status[d] = "running" /\ ReportReady(d) /\ ReportTurnEnded(d) /\ ~Orphaned(d)
+    /\ MarkAwaited(d) /\ d \in stops \cup wake
+    /\ stops' = stops \ {d} /\ wake' = wake \ {d}
+    /\ NoReport
+    /\ UNCHANGED <<up, restarts, parentVars, status, resumes, proc, reply, kills, shell, persons,
                    callVars, policyVars>>
 
 \* F-543: the chain is still open past the app's bound: a turn of it has a
@@ -1414,6 +1447,7 @@ LastStands(d) ==
        \/ /\ Break = "JoinStands" /\ proc[d] \in {"person", "own"} /\ d \in Runs
           /\ reportTurn[d] = "none"
     /\ fwrun[d] \in Over \/ Break = "LooksOnce"
+    /\ d \notin unmarked \/ Break = "JoinStands"
     /\ status' = [status EXCEPT ![d] = "finished"] /\ Report(d, "stands")
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
                    wake, callVars, policyVars>>
@@ -1814,6 +1848,7 @@ Mailboxes(d) ==
 Framework(d) ==
     \/ CallAnswered(d) \/ CallGivesUp(d) \/ Settled(d) \/ InputWritten(d)
     \/ StopHandled(d) \/ TranscriptRead(d) \/ HeldStored(d) \/ KillSeen(d) \/ OrphanSettled(d)
+    \/ LooksTooSoon(d)
     \/ OpenBound(d) \/ LastStands(d)
     \/ DelegateEnds(d) \/ EndStops(d) \/ BoundPasses(d) \/ IdleTold(d)
     \/ \E n \in 1..MaxWakes : TurnTold(d, n)
@@ -1929,6 +1964,7 @@ Next ==
     \* F-943: a run's end, and its notice into a turn that runs.
     \/ \E d \in Delegates : R(RunEnds(d) \/ WaitEnds(d) \/ EndStored(d) \/ EndRests(d)
                               \/ RunJoins(d) \/ Looks(d))
+    \/ \E d \in Delegates : RowMarked(d)
 
 \* Sessions decides a call it took, and a delegate reads its stdin. A call
 \* that waits is taken or reaches its deadline. The agent's call and the
@@ -1951,6 +1987,7 @@ Fairness ==
          /\ WF_vars(K(StopHandled(d))) /\ WF_vars(K(TranscriptRead(d)))
          /\ WF_vars(K(OpenBound(d))) /\ WF_vars(K(LastStands(d)))
          /\ WF_vars(R(RunEnds(d))) /\ WF_vars(R(EndStored(d))) /\ WF_vars(R(Looks(d)))
+         /\ WF_vars(RowMarked(d))
          /\ WF_vars(K(HeldStored(d)))
          /\ WF_vars(K(KillSeen(d))) /\ WF_vars(K(DelegateEnds(d))) /\ WF_vars(K(EndStops(d)))
          /\ WF_vars(K(OrphanSettled(d)))
@@ -1988,7 +2025,7 @@ TypeOK ==
     /\ held \subseteq Delegates
     /\ shell \subseteq Delegates /\ fwrun \in [Delegates -> {"no", "open", "wait", "untold",
                                                                    "ended", "rests", "gone"}]
-    /\ look \in [Delegates -> {"no", "rows", "parts"}]
+    /\ look \in [Delegates -> {"no", "rows", "parts"}] /\ unmarked \subseteq Runs
     /\ \A d \in Delegates \ Runs : fwrun[d] = "no"
     /\ proc \in [Delegates -> {"none", "waiting", "working", "person", "idle", "stalled", "own",
                                "msg", "dead"}]
