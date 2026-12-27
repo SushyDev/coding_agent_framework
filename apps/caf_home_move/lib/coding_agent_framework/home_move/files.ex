@@ -75,24 +75,36 @@ defmodule CodingAgentFramework.HomeMove.Files do
       ~s({"/n/x": 1, "/o2": 2})
   """
   @spec replace(String.t(), mapping | compiled) :: String.t()
-  def replace(text, %{regex: regex, news: news}),
-    do: Regex.replace(regex, text, &Map.fetch!(news, &1))
+  def replace(text, %{starts: _} = compiled), do: replaced(text, compiled, 0, [])
 
   def replace(text, mapping) when is_list(mapping), do: replace(text, compile(mapping))
 
   @doc "How many old prefixes `text` holds, by `mapping`."
   @spec count(String.t(), mapping | compiled) :: non_neg_integer
-  def count(text, %{regex: regex}), do: length(Regex.scan(regex, text))
+  def count(text, %{starts: _} = compiled), do: counted(text, compiled, 0, 0)
   def count(text, mapping) when is_list(mapping), do: count(text, compile(mapping))
 
   @typedoc "A mapping made ready once (`compile/1`), for `replace/2` and `count/2`."
-  @type compiled :: %{mapping: mapping, olds: [String.t()], regex: Regex.t(), news: map}
+  @type compiled :: %{
+          mapping: mapping,
+          olds: [String.t()],
+          news: map,
+          literals: mapping,
+          parents: [String.t()],
+          starts: Regex.t() | nil,
+          filter: [String.t()]
+        }
 
   @doc """
   `mapping` made ready for `replace/2` and `count/2`: its JSON forms added and its regex
   compiled. A walk compiles its mapping once and hands this down, as compiling it again for
   each value cost a pass over a database most of its time (F-896). `olds` are the old prefixes,
   JSON forms included, the longest first.
+
+  An old prefix whose last name is made of `A-Za-z0-9._-` alone stands in the regex by its
+  parent folder only, and its name is looked up in `news` (F-977). A home with thousands of
+  Claude Code project folders has a pair for each, all in one folder: one regex of every old
+  prefix was too large to compile, from a few hundred pairs on.
 
       iex> alias CodingAgentFramework.HomeMove.Files
       iex> compiled = Files.compile([{"/a/b", "/n"}])
@@ -102,14 +114,127 @@ defmodule CodingAgentFramework.HomeMove.Files do
   @spec compile(mapping) :: compiled
   def compile(mapping) do
     expanded = expand(mapping)
+    literals = Enum.reject(expanded, &named?(elem(&1, 0)))
+    parents = for {old, _} <- expanded, named?(old), uniq: true, do: parent(old)
 
     %{
       mapping: mapping,
       olds: Enum.map(expanded, &elem(&1, 0)),
-      regex: regex(expanded),
-      news: Map.new(expanded)
+      news: Map.new(expanded),
+      literals: literals,
+      parents: parents,
+      starts: starts(parents ++ Enum.map(literals, &elem(&1, 0))),
+      filter: covering(Enum.map(expanded, &elem(&1, 0)))
     }
   end
+
+  # The old prefixes no shorter one begins: a text holds one of `olds` exactly when it holds one
+  # of these, and so does its base64 (`Encoded.fragments/1`), as a prefix's fragment begins the
+  # longer one's. A database's rows are found by these alone (F-977): a project folder's pair
+  # begins with its tree's own prefix, and SQLite refused an `OR` of thousands of terms.
+  defp covering(olds) do
+    olds
+    |> Enum.uniq()
+    |> Enum.sort_by(&byte_size/1)
+    |> Enum.reduce([], fn old, kept ->
+      if Enum.any?(kept, &String.starts_with?(old, &1)), do: kept, else: [old | kept]
+    end)
+    |> Enum.reverse()
+  end
+
+  # Where an old prefix may begin: after a byte that cannot end a path's name, at a parent
+  # folder or a literal old prefix. Whether one does is `hit/3`'s to say.
+  defp starts([]), do: nil
+
+  defp starts(heads) do
+    alternatives = heads |> Enum.map(&Regex.escape/1) |> Enum.join("|")
+    Regex.compile!("(?<![A-Za-z0-9._/-])(?:#{alternatives})")
+  end
+
+  defp named?(old) do
+    case :binary.matches(old, "/") do
+      [] ->
+        false
+
+      ends ->
+        {at, 1} = List.last(ends)
+        n = byte_size(old) - at - 1
+        n > 0 and name_length(old, at + 1) == n
+    end
+  end
+
+  defp parent(old) do
+    {at, 1} = List.last(:binary.matches(old, "/"))
+    binary_part(old, 0, at + 1)
+  end
+
+  # How many bytes from `at` on a path's name may hold.
+  defp name_length(text, at), do: name_bytes(binary_part(text, at, byte_size(text) - at), 0)
+
+  defp name_bytes(<<c, rest::binary>>, n)
+       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c in [?., ?_, ?-],
+       do: name_bytes(rest, n + 1)
+
+  defp name_bytes(_, n), do: n
+
+  # The first old prefix in `text` from byte `from` on, as `{at, length, new}`, or `nil`. At
+  # each place one may begin, the longest that ends where a name ends is it: a literal one, or
+  # a parent folder with the whole name after it, if that name is one of `news`. This is what
+  # one regex of every old prefix, the longest first, matched (F-977). Nothing else reads
+  # `starts`.
+  defp hit(_text, %{starts: nil}, _from), do: nil
+
+  defp hit(text, compiled, from) do
+    case Regex.run(compiled.starts, text, offset: from, return: :index) do
+      [{at, _}] ->
+        case longest_at(text, at, compiled) do
+          nil -> hit(text, compiled, at + 1)
+          {length, new} -> {at, length, new}
+        end
+
+      nil ->
+        nil
+    end
+  end
+
+  defp longest_at(text, at, compiled) do
+    rest = binary_part(text, at, byte_size(text) - at)
+
+    literal =
+      for {old, new} <- compiled.literals,
+          String.starts_with?(rest, old),
+          name_length(rest, byte_size(old)) == 0,
+          do: {byte_size(old), new}
+
+    named =
+      for parent <- compiled.parents,
+          String.starts_with?(rest, parent),
+          n = name_length(rest, byte_size(parent)),
+          n > 0,
+          {:ok, new} <- [Map.fetch(compiled.news, binary_part(rest, 0, byte_size(parent) + n))],
+          do: {byte_size(parent) + n, new}
+
+    Enum.max_by(literal ++ named, &elem(&1, 0), fn -> nil end)
+  end
+
+  defp replaced(text, compiled, from, acc) do
+    case hit(text, compiled, from) do
+      nil ->
+        IO.iodata_to_binary(Enum.reverse([binary_part(text, from, byte_size(text) - from) | acc]))
+
+      {at, length, new} ->
+        replaced(text, compiled, at + length, [new, binary_part(text, from, at - from) | acc])
+    end
+  end
+
+  defp counted(text, compiled, from, n) do
+    case hit(text, compiled, from) do
+      nil -> n
+      {at, length, _} -> counted(text, compiled, at + length, n + 1)
+    end
+  end
+
+  defp held?(text, compiled), do: hit(text, compiled, 0) != nil
 
   # Each pair, and each pair as JSON may write it (`\/` for `/`), the longest old first.
   defp expand(mapping) do
@@ -118,11 +243,6 @@ defmodule CodingAgentFramework.HomeMove.Files do
           do: {String.replace(old, "/", "\\/"), String.replace(new, "/", "\\/")}
 
     Enum.sort_by(Enum.uniq(mapping ++ escaped), &(-byte_size(elem(&1, 0))))
-  end
-
-  defp regex(mapping) do
-    olds = mapping |> Enum.map(&Regex.escape(elem(&1, 0))) |> Enum.join("|")
-    Regex.compile!("(?<![A-Za-z0-9._/-])(?:#{olds})(?![A-Za-z0-9._-])")
   end
 
   @doc """
@@ -666,8 +786,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp binary_in(_path, _content, acc, nil), do: acc
 
-  defp binary_in(path, content, acc, {pattern, _longest}),
-    do: if(Regex.match?(pattern, content), do: [{:binary_file, path} | acc], else: acc)
+  defp binary_in(path, content, acc, {compiled, _longest}),
+    do: if(held?(content, compiled), do: [{:binary_file, path} | acc], else: acc)
 
   defp text_in(path, content, stat, acc, cx) do
     n = if text?(content), do: count(content, cx.full), else: 0
@@ -763,7 +883,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   # A value it cannot read leaves the whole file as it was.
   defp sqlite(path, %{mapping: plain} = mapping, mode, info) do
     open = if mode == :scan, do: :readonly, else: :readwrite
-    olds = Enum.map(plain, &elem(&1, 0))
+    olds = covering(Enum.map(plain, &elem(&1, 0)))
     cx = %{path: path, mapping: mapping, mode: mode, info: info, hints: Encoded.fragments(olds)}
 
     case Sqlite3.open(path, mode: open) do
@@ -1063,7 +1183,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp text_column(db, {table, key}, column, cx) do
     {t, c} = {quote_name(table), quote_name(column)}
-    olds = cx.mapping.olds
+    olds = cx.mapping.filter
 
     any =
       olds
@@ -1889,8 +2009,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   defp binary_pattern(mapping) do
-    longest = mapping |> expand() |> Enum.map(&byte_size(elem(&1, 0))) |> Enum.max(fn -> 0 end)
-    {regex(expand(mapping)), longest}
+    compiled = compile(mapping)
+    {compiled, compiled.olds |> Enum.map(&byte_size/1) |> Enum.max(fn -> 0 end)}
   end
 
   # Each binary file that holds an old prefix, as `{:binary_file, path}`, counted by the build
@@ -1914,7 +2034,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
       data when is_binary(data) ->
         buffer = carry <> data
 
-        Regex.match?(pattern, buffer) or bytes_hold?(io, pattern, keep, tail(buffer, keep))
+        held?(buffer, pattern) or bytes_hold?(io, pattern, keep, tail(buffer, keep))
 
       :eof ->
         false
