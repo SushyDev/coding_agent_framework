@@ -1579,7 +1579,7 @@ defmodule CodingAgentFramework.NodeTest do
     for {text, n, why} <- [{nil, 2, "enoent"}, {"no digits\n", 4, "bad"}, {kept, 6, nil}] do
       stop(c)
       stop_supervised!({:link, "mac"})
-      File.rm!(file)
+      File.rm(file)
       if text, do: File.write!(file, text)
       pair = pair(ctx.dir, "mac", ws, c, hears)
       LinkPair.carry_all(pair)
