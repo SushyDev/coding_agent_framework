@@ -203,9 +203,26 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end
   end
 
+  # Only what the names read: each folder, each `.claude.json`, and each entry directly in a
+  # folder named `projects`. A tree's other files may be millions, as in a build folder.
+  @wanted [
+    "(",
+    "-type",
+    "d",
+    "-o",
+    "-name",
+    ".claude.json",
+    "-o",
+    "-regex",
+    ".*/projects/[^/]*",
+    ")"
+  ]
+
   defp entries_of(places, find) do
     Enum.reduce_while(places, {:ok, []}, fn place, {:ok, acc} ->
-      case found([place, "-xdev", "-printf", "%D %y %p\\0"], find, [0, 1]) do
+      args = [place, "-xdev" | @wanted] ++ ["-printf", "%D %y %p\\0"]
+
+      case found(args, find, [0, 1]) do
         {:ok, out, _status} ->
           lines =
             for line <- String.split(out, <<0>>, trim: true),
@@ -584,7 +601,7 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
          {:ok, found} <- Files.rewrite([clones], words.mapping, [], &nowhere/1, opts) do
       Progress.finish(meter)
       folders = for {:folder, from, to} <- found, do: {rel(from, clones), rel(to, clones)}
-      done(entries, clones, renames ++ folders)
+      done(entries, clones, Enum.map(renames, &Map.new([&1])) ++ [Map.new(folders)])
     end
   end
 
@@ -604,9 +621,11 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end)
   end
 
-  defp done(entries, clones, moved) do
+  # `stages` are the renames in the order they ran, each a map from a folder to its new path:
+  # an entry's path goes through each, at most one folder of a stage holding it.
+  defp done(entries, clones, stages) do
     Enum.reduce_while(entries, {:ok, []}, fn e, {:ok, acc} ->
-      e = %{e | at: Enum.reduce(moved, e.path, &moved_to/2)}
+      e = %{e | at: Enum.reduce(stages, e.path, &moved_to/2)}
 
       case {e.stage, e.stage == :digested and sha(Path.join(clones, e.at))} do
         {:digested, {:ok, sum}} ->
@@ -625,17 +644,19 @@ defmodule CodingAgentFramework.HomeMove.Prepare do
     end)
   end
 
-  defp moved_to({from, to}, path) do
-    cond do
-      path == from ->
-        to
+  # The entry's own path and each of its folders, nearest the root first, looked up in the
+  # stage's map: a few look-ups an entry, where a test of each rename was one per rename.
+  defp moved_to(stage, path) when map_size(stage) == 0, do: path
 
-      String.starts_with?(path, from <> "/") ->
-        to <> binary_part(path, byte_size(from), byte_size(path) - byte_size(from))
+  defp moved_to(stage, path) do
+    ends = for {i, 1} <- :binary.matches(path, "/"), do: i
 
-      true ->
-        path
-    end
+    Enum.find_value(ends ++ [byte_size(path)], path, fn i ->
+      case Map.fetch(stage, binary_part(path, 0, i)) do
+        {:ok, to} -> to <> binary_part(path, i, byte_size(path) - i)
+        :error -> nil
+      end
+    end)
   end
 
   defp sha(path) do
