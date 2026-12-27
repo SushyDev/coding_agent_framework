@@ -29,7 +29,14 @@
 (*    would take the key, and the outcome would be dropped.                *)
 (* 8. A small command that waits (a landing, a proof) names its own id. It *)
 (*    asks again under that id when its connection breaks, and joins the   *)
-(*    call. Its answer is kept in the node's row, so no message follows.   *)
+(*    call. Its answer is kept in the node's row before anybody reads it.  *)
+(*    This is the exception to rule 6: a call with an id of the caller's   *)
+(*    own is told to whoever asks, and to nobody else. No message follows, *)
+(*    so the instance knows such a call by its fact.                       *)
+(*    The row goes some days after its outcome, never before it has one. A *)
+(*    call that is asked again after that has its answer once more, from   *)
+(*    the instance's row (rule 2). One may also ask with the id alone. When *)
+(*    the node has no such row, that is refused, and it makes no call.     *)
 (*                                                                         *)
 (* 9. A call of the moment (an interrupt, an answer to a prompt) does not  *)
 (*    act once it is too old. That is read as the fact is applied, and     *)
@@ -44,6 +51,8 @@
 (*    its calls are over: one that had not begun is not made, and one that *)
 (*    began keeps its row in the call log. No message is owed, since the   *)
 (*    agents there are lost. The link takes no fact and no order of it.    *)
+(*    A command there that asks for its call hears nothing: its own bound  *)
+(*    ends the wait, and the outcome is unknown to it.                     *)
 (*                                                                         *)
 (* Models CodingAgentFramework.MCP.NodeCalls and MCP.NodeCaller on the     *)
 (* node, MCP.HostCalls and MCP.HostCaller on the instance, and what they   *)
@@ -79,6 +88,7 @@ CONSTANTS
     MaxRestarts,     \* restarts of the instance
     MaxGone,         \* times the client's connection ends with the node up
     MaxWipes,        \* times the node's store is lost
+    MaxAges,         \* times the node drops a kept answer for its age
     MayPass,         \* TRUE: a person may pass over the call's fact
     MayGiveUp,
     MayRemove,       \* TRUE: a person may remove the host
@@ -98,6 +108,9 @@ Breaks == {
     "NoKey",          \* the message has no key
     "EarlyMailed",    \* an early answer that was refused is sent as the message
     "AskIsNew",       \* a command that asks again makes another call
+    "ToldFirst",      \* a command is told its answer before the row has it
+    "OpenAged",       \* the age drops a call that has no outcome yet
+    "CommandMailed",  \* the instance takes a command's call for any other
     "LateActs",       \* the age is read as the fact is applied, and not again before the act
     "RowsStay",       \* a removal leaves the call's row as it is
     "OldHead",        \* a call acts though its commit is not here
@@ -105,11 +118,11 @@ Breaks == {
 }
 
 ASSUME /\ Tool \in {"plain", "early", "command"} /\ Break \in Breaks
-       /\ {MaxNodeRestarts, MaxRestarts, MaxGone, MaxWipes} \subseteq Nat
+       /\ {MaxNodeRestarts, MaxRestarts, MaxGone, MaxWipes, MaxAges} \subseteq Nat
        /\ {MayPass, MayGiveUp, MayRemove, Moment, Commit} \subseteq BOOLEAN
 
 VARIABLES
-    client,  \* "none", "waits", "broken", "later" (told so) or "got"
+    client,  \* "none", "waits", "broken", "later" (told so), "got" or "denied" (no such id)
     \* The node.
     row,     \* "none", "open", "later", "writing" or "answered"
     kept,    \* a command's answer, kept in the row
@@ -128,13 +141,13 @@ VARIABLES
     here,    \* the call's commit was fetched
     out,     \* the host was removed
     \* Ghosts and bounds.
-    acts, stale, late, nodes, restarts, gones, wipes, passed
+    acts, stale, late, nodes, restarts, gones, wipes, ages, passed
 
 node == <<row, kept>>
 inst == <<owed, val, log, work, mail, mailed>>
 ghosts == <<acts, stale, late>>
 world == <<given, old, here, out>>
-bounds == <<nodes, restarts, gones, wipes, passed>>
+bounds == <<nodes, restarts, gones, wipes, ages, passed>>
 vars == <<client, node, fact, ord, inst, world, ghosts, bounds>>
 
 Init ==
@@ -143,7 +156,8 @@ Init ==
     /\ mailed = "none" /\ given = FALSE /\ old = FALSE /\ here = FALSE
     /\ out = FALSE
     /\ acts = 0 /\ stale = FALSE /\ late = FALSE
-    /\ nodes = 0 /\ restarts = 0 /\ gones = 0 /\ wipes = 0 /\ passed = FALSE
+    /\ nodes = 0 /\ restarts = 0 /\ gones = 0 /\ wipes = 0 /\ ages = 0
+    /\ passed = FALSE
 
 -----------------------------------------------------------------------------
 \* The agent and the node.
@@ -164,10 +178,11 @@ SayLater ==
     /\ row = "later" /\ client = "waits" /\ client' = "later"
     /\ UNCHANGED <<node, fact, ord, inst, world, ghosts, bounds>>
 
-\* The client gives up, or its turn is interrupted.
+\* The client gives up, or its turn is interrupted. A command's answer may be lost with its shell.
 Gone ==
-    /\ client = "waits" /\ gones < MaxGone /\ client' = "broken" /\ gones' = gones + 1
-    /\ UNCHANGED <<node, fact, ord, inst, world, ghosts, nodes, restarts, wipes, passed>>
+    /\ client = "waits" \/ (Tool = "command" /\ client = "got")
+    /\ gones < MaxGone /\ client' = "broken" /\ gones' = gones + 1
+    /\ UNCHANGED <<node, fact, ord, inst, world, ghosts, nodes, restarts, wipes, ages, passed>>
 
 \* A command asks again under its id. A node that lost its store takes it as the first time.
 AskAgain ==
@@ -179,6 +194,19 @@ AskAgain ==
               /\ UNCHANGED <<kept, ord, owed, val, log, work>>
     /\ UNCHANGED <<mail, mailed, world, ghosts, bounds>>
 
+\* It asks with the id alone, so an id that the node does not know can make no call.
+TakeUp ==
+    /\ Tool = "command" /\ client = "broken"
+    /\ client' = IF row = "none" THEN "denied" ELSE "waits"
+    /\ UNCHANGED <<node, fact, ord, inst, world, ghosts, bounds>>
+
+\* The kept answer is too old. Nobody waits for one that is there.
+Drop ==
+    /\ Tool = "command" /\ ages < MaxAges /\ ages' = ages + 1
+    /\ (kept # "none" /\ client # "waits") \/ (Break = "OpenAged" /\ row = "open")
+    /\ row' = "none" /\ kept' = "none"
+    /\ UNCHANGED <<client, fact, ord, inst, world, ghosts, nodes, restarts, gones, wipes, passed>>
+
 ReadKept ==
     /\ Tool = "command" /\ client = "waits" /\ kept # "none" /\ client' = "got"
     /\ UNCHANGED <<node, fact, ord, inst, world, ghosts, bounds>>
@@ -186,15 +214,17 @@ ReadKept ==
 \* The answer's order comes. Whether the client waits is read just before the write.
 TakeAnswer ==
     /\ ord = "sent"
-    /\ CASE Tool = "command" /\ row # "none" ->
-              /\ row' = "answered" /\ kept' = val /\ ord' = "done"
+    /\ CASE Break = "ToldFirst" /\ Tool = "command" /\ client = "waits" ->
+              client' = "got" /\ UNCHANGED <<row, kept, ord>>
+         [] Tool = "command" /\ row # "none" ->
+              /\ row' = "answered" /\ kept' = val /\ ord' = "done" /\ UNCHANGED client
          [] row = "open" /\ (client = "waits" \/ Break \in {"LaterFirst", "StaysOpen"}) ->
-              /\ row' = "writing" /\ UNCHANGED <<kept, ord>>
+              /\ row' = "writing" /\ UNCHANGED <<client, kept, ord>>
          \* A store that was lost keeps no row for a call it does not know: the command asks again.
          [] OTHER ->
               /\ row' = (IF row = "none" THEN "none" ELSE "answered") /\ ord' = "refused"
-              /\ UNCHANGED kept
-    /\ UNCHANGED <<client, fact, inst, world, ghosts, bounds>>
+              /\ UNCHANGED <<client, kept>>
+    /\ UNCHANGED <<fact, inst, world, ghosts, bounds>>
 
 \* The write returns once the socket took it. A client that is gone meanwhile fails the write.
 Write ==
@@ -213,7 +243,7 @@ NodeRestart ==
                 [] row = "writing" -> "answered"
                 [] OTHER -> row
     /\ ord' = IF row = "writing" THEN "unknown" ELSE ord
-    /\ UNCHANGED <<kept, fact, inst, world, ghosts, restarts, gones, wipes, passed>>
+    /\ UNCHANGED <<kept, fact, inst, world, ghosts, restarts, gones, wipes, ages, passed>>
 
 \* The store is lost. An order that had no applied outcome is unknown (Link.tla, rule 8).
 Wipe ==
@@ -222,7 +252,7 @@ Wipe ==
     /\ row' = "none" /\ kept' = "none"
     /\ fact' = IF fact = "sent" THEN "lost" ELSE fact
     /\ ord' = IF ord \in {"none", "closed"} THEN ord ELSE "unknown"
-    /\ UNCHANGED <<inst, world, ghosts, nodes, restarts, gones, passed>>
+    /\ UNCHANGED <<inst, world, ghosts, nodes, restarts, gones, ages, passed>>
 
 -----------------------------------------------------------------------------
 \* The instance.
@@ -245,7 +275,7 @@ Pass ==
     /\ passed' = TRUE /\ fact' = "applied"
     /\ owed' = "answered" /\ val' = "unknown" /\ ord' = "sent"
     /\ UNCHANGED <<client, node, log, work, mail, mailed, world, ghosts, nodes, restarts, gones,
-                   wipes>>
+                   wipes, ages>>
 
 \* What the worker answers to a call that the log knows.
 Said ==
@@ -313,7 +343,7 @@ Leave ==
 \* Rules 6 to 8, in the commit that applies the order's outcome.
 Hear ==
     /\ ord \in {"done", "refused", "unknown"} /\ ord' = "closed"
-    /\ LET drops == \/ ord = "done" \/ Tool = "command"
+    /\ LET drops == \/ ord = "done" \/ (Tool = "command" /\ Break # "CommandMailed")
                     \/ (val = "early" /\ Break # "EarlyMailed")
                     \/ (ord = "refused" /\ Break = "RefusedDropped")
                     \/ (ord = "unknown" /\ Break = "UnknownDropped")
@@ -335,7 +365,8 @@ Restart ==
     /\ restarts < MaxRestarts /\ owed # "none" /\ restarts' = restarts + 1 /\ work' = "none"
     /\ log' = CASE log = "called" -> "cut" [] log = "later" -> "answered" [] OTHER -> log
     /\ IF log = "later" THEN Store("unknown") ELSE UNCHANGED <<mail, mailed>>
-    /\ UNCHANGED <<client, node, fact, ord, owed, val, world, ghosts, nodes, gones, wipes, passed>>
+    /\ UNCHANGED <<client, node, fact, ord, owed, val, world, ghosts, nodes, gones, wipes, ages,
+                   passed>>
 
 GiveUp ==
     /\ MayGiveUp /\ ~given /\ fact # "none" /\ given' = TRUE
@@ -362,11 +393,11 @@ Remove ==
 
 Framework ==
     \/ SayLater \/ ReadKept \/ TakeAnswer \/ Write \/ Wrote \/ Apply \/ Begin \/ NotHere \/ Act
-    \/ Log \/ EarlyTold \/ Reply \/ Leave \/ Hear \/ Mail \/ MailTold \/ AskAgain
+    \/ Log \/ EarlyTold \/ Reply \/ Leave \/ Hear \/ Mail \/ MailTold \/ AskAgain \/ TakeUp
 
 Next ==
     \/ Call \/ Framework
-    \/ Bound \/ Gone \/ NodeRestart \/ Wipe \/ Pass \/ Restart \/ GiveUp \/ Age \/ Fetch
+    \/ Bound \/ Gone \/ NodeRestart \/ Wipe \/ Drop \/ Pass \/ Restart \/ GiveUp \/ Age \/ Fetch
     \/ Remove
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Framework)
@@ -375,7 +406,7 @@ Refusals == {"stale", "old", "nothere"}
 
 TypeOK ==
     /\ {given, old, here, out} \subseteq BOOLEAN
-    /\ client \in {"none", "waits", "broken", "later", "got"}
+    /\ client \in {"none", "waits", "broken", "later", "got", "denied"}
     /\ row \in {"none", "open", "later", "writing", "answered"}
     /\ {kept, val, mailed} \subseteq {"none", "real", "early", "unknown"} \cup Refusals
     /\ fact \in {"none", "sent", "applied", "lost"}
@@ -412,13 +443,20 @@ RemovedOwesNothing == out => owed \in {"none", "told"}
 \* The message carries an outcome, never an early answer.
 OutcomeMailed == mailed # "early"
 
+\* What a command was told is in its row, for the next one that asks, until the row goes.
+ToldIsKept == Tool = "command" /\ client = "got" => kept # "none" \/ row = "none"
+
+\* A command's outcome is never a message.
+CommandNotMailed == Tool = "command" => mail = 0
+
 \* The outcome is heard: by the connection, or as a message. A command reads it in the end. Only a
 \* call whose fact went with the node's store has none, and it never acted.
-\* After a removal nobody is told.
+\* After a removal nobody is told. Nor is one that asks with the id alone for a row that is gone.
 Heard ==
     \/ client = "got" /\ Tool # "early"
     \/ mail > 0
     \/ client = "got" /\ val \in Refusals \cup {"unknown"}
+    \/ client = "denied"
     \/ fact = "lost" /\ acts = 0
     \/ out
 AllHeard == (client = "waits") ~> Heard
