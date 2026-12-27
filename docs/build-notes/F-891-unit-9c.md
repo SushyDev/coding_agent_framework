@@ -42,6 +42,8 @@ An app's `stop` that never answers holds a turn for 570 s, here as on a node.
 ## What was run
 
 - `mix test --warnings-as-errors apps/caf_intake/test apps/caf_surface/test/node_test.exs`: 291 tests, 0 failures.
+- The four gates, before the rebase onto unit 10: 6149 tests, 0 failures, 157 excluded. They ran on a macOS host. The
+  tests that need systemd or Linux's `/proc` were left out there.
 - With both rules taken out, the closed tests, `intake_test.exs` and `node_test.exs`: 3 of 101 failed, the three new ones.
 
 | New test | What it shows |
