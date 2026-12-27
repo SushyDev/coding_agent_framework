@@ -1841,7 +1841,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     # logged-out screen go in (F-582). A node tells its instance each change (F-891).
     "logins" => [:prompts, :mailbox, :login_facts],
     # A run on another host takes a message, and its word settles the row (F-929).
-    "host_agents" => [:mailbox]
+    "host_agents" => [:mailbox],
+    # A call of an agent there came, or its answer did not reach it (F-891).
+    "host_calls" => [:host_caller]
   }
 
   test "an app that wires only the parts' declarations hands each part every cue it needs" do

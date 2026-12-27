@@ -1,7 +1,7 @@
 # F-891 unit 8: caf's tools and the app's tools for an agent on another host
 
-An agent on a host calls tools through its node. This note holds the shape and the model. Unit 8a is built,
-with a note of its own.
+An agent on a host calls tools through its node. This note holds the shape and the model. Units 8a and 8b are built,
+each with a note of its own.
 
 ## The shape
 
@@ -213,7 +213,7 @@ With the link up, the read-only tools of the table above go as stored calls. The
 | | What | Lines | Needs |
 |---|---|---|---|
 | 8a | `place:` and `moment:` taken and checked. Built | 120 | Nothing |
-| 8b | The instance: `host_calls`, the fact, the call under an id, the order `answer`, the message, the refusal of a tool with no place. The node's side is played by the test | 450 | 8a |
+| 8b | Built. The instance: `host_calls`, the fact, the call under an id, the order `answer`, the message, the refusal of a tool with no place. The node's side is played by the test | 450 | 8a |
 | 8b2 | The age on the link's rows, `moment`, and `commit: true` with its fetch | 300 | 8b |
 | 8c | The node: its calls, the listener, a token at each start, tools with `place: :node`, `later`, the refusals | 480 | 8b, 8b2 |
 | 8d | `caf-call` | 250 | 8c |
@@ -246,12 +246,12 @@ Checked with one worker, all 18 as they should be:
 | Configuration | States | Distinct | Depth |
 |---|---|---|---|
 | `HostCall_Plain` | 14,922 | 4,829 | 18 |
-| `HostCall_Early` | 14,962 | 4,505 | 16 |
+| `HostCall_Early` | 17,682 | 5,417 | 17 |
 | `HostCall_Command` | 47,019 | 12,516 | 21 |
 | `HostCall_Moment`, of the moment and about a commit | 49,650 | 14,217 | 20 |
-| `HostCall_Late`, early and about a commit | 19,536 | 5,921 | 17 |
+| `HostCall_Late`, early and about a commit | 22,256 | 6,833 | 18 |
 
-Each took 1 or 2 s. Each has two restarts on either side, a lost store, a person's pass and a give-up.
+Each took 1 to 3 s. Each has two restarts on either side, a lost store, a person's pass and a give-up.
 
 | Break | What fails |
 |---|---|

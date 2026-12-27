@@ -7,17 +7,19 @@ defmodule CodingAgentFramework.HostLinks do
   `Link`, inside the transaction that moves its cursor. They write to the store and call no other
   process: the parts hear of a change by its cue, after the commit. A fact goes by its kind. `login`
   and `accounts` are
-  `CodingAgentFramework.Logins.Hosts`', and every other is `CodingAgentFramework.Sessions.Hosts`',
-  which refuses a kind that it does not know.
+  `CodingAgentFramework.Logins.Hosts`'. A tool `call`, and the outcome of the order `answer` to one, are
+  `CodingAgentFramework.MCP.HostCalls`'. Every other is `CodingAgentFramework.Sessions.Hosts`', which
+  refuses a kind that it does not know.
 
   **The cues.** `links`, its `ids` the hosts' names, says that what `read/2` answers changed: a
   host's processes run or ended, a hello came or a connection ended, or the host is heard or
   unheard. The callbacks' own cues go out as they are.
   """
 
-  alias CodingAgentFramework.{Acts, Host, Hosts, Link, Logins, Sessions, Store}
+  alias CodingAgentFramework.{Acts, Host, Hosts, Link, Logins, MCP, Sessions, Store}
 
   @logins ~w(login accounts)
+  @outcomes ~w(done refused unknown)
 
   @type answer :: {:ok, map} | {:refused, term} | {:unknown, term}
   @type row :: %{
@@ -74,14 +76,40 @@ defmodule CodingAgentFramework.HostLinks do
   def apply_fact(db, own, host, %{kind: kind} = fact) when kind in @logins,
     do: Logins.Hosts.apply_fact(db, own, host, fact)
 
+  def apply_fact(db, own, host, %{kind: "call", agent: agent, fence: fence} = fact)
+      when own != host do
+    case fence(db, host, agent) do
+      now when is_integer(now) and now >= fence -> MCP.HostCalls.apply_fact(db, host, now, fact)
+      _ -> {:refused, {:not_ordered, agent, fence}}
+    end
+  end
+
+  def apply_fact(db, own, host, %{kind: word, order: %{kind: "answer"} = order})
+      when own != host and word in @outcomes,
+      do: MCP.HostCalls.settle(db, host, order, word)
+
   def apply_fact(db, own, host, fact), do: Sessions.Hosts.apply_fact(db, own, host, fact)
+
+  @doc "The fence that the instance knows of an agent on `host`, or nil when none was ordered."
+  @spec fence(Store.db(), String.t(), String.t()) :: integer | nil
+  def fence(db, host, agent) do
+    with %{fence: fence} <- Sessions.Hosts.agent(db, host, agent), do: fence
+  end
 
   @doc "What a node's new store changes in the logins and in the agents: the link's `lost:`."
   @spec lost(Store.db(), String.t(), [map]) :: {:ok, [map], [map]} | {:refused, term}
   def lost(db, host, orders) do
+    {answers, orders} = Enum.split_with(orders, &(&1.kind == "answer"))
+    # The lost store may have given the agent its answer, so each outcome is owed as a message.
+    owed =
+      for answer <- answers,
+          {:ok, [], cues} = MCP.HostCalls.settle(db, host, answer, "unknown"),
+          cue <- cues,
+          do: cue
+
     with {:ok, first, cues} <- Logins.Hosts.lost(db, host),
          {:ok, then, more} <- Sessions.Hosts.lost(db, host, orders),
-         do: {:ok, first ++ then, cues ++ more}
+         do: {:ok, first ++ then, cues ++ more ++ Enum.uniq(owed)}
   end
 
   @doc "What is not known any more once a person passed over a fact: the link's `passed:`."
@@ -89,11 +117,17 @@ defmodule CodingAgentFramework.HostLinks do
   def passed(db, host, %{kind: kind} = fact) when kind in @logins,
     do: Logins.Hosts.passed(db, host, fact)
 
+  def passed(db, host, %{order: %{kind: "answer"} = order}) do
+    {:ok, orders, cues} = MCP.HostCalls.settle(db, host, order, "unknown")
+    {:ok, orders, cues, %{}}
+  end
+
+  def passed(db, host, %{kind: "call"} = fact), do: MCP.HostCalls.passed(db, host, fact)
   def passed(db, host, fact), do: Sessions.Hosts.passed(db, host, fact)
 
   @doc "The topics of the cues that the links send."
   @spec writes() :: [String.t()]
-  def writes, do: ~w(links host_agents:*)
+  def writes, do: ~w(links host_agents:* host_calls:*)
 
   @doc """
   The cue of an event of `CodingAgentFramework.Link.Hosts`, or nil for one that changes nothing a

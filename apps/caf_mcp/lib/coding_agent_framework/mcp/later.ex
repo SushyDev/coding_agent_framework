@@ -99,12 +99,13 @@ defmodule CodingAgentFramework.MCP.Later do
 
   @doc """
   The key the outcome of call `id` is stored under in `Mailbox` (`Mailbox.notify/4`): the
-  worker's message and a restart's sweep share it, so only the first is stored.
+  worker's message and a restart's sweep share it, so only the first is stored. The id of a call from
+  another host is the one that its node gave it (`MCP.call_once/6`).
 
       iex> CodingAgentFramework.MCP.Later.key(42)
       "mcp-call:42"
   """
-  @spec key(integer) :: String.t()
+  @spec key(integer | String.t()) :: String.t()
   def key(id), do: "mcp-call:#{id}"
 
   @doc """
@@ -114,6 +115,6 @@ defmodule CodingAgentFramework.MCP.Later do
       iex> CodingAgentFramework.MCP.Later.text(42, "end", ~s({"ok":"x"}))
       ~s(Outcome of your end call 42: {"ok":"x"})
   """
-  @spec text(integer, String.t(), String.t()) :: String.t()
+  @spec text(integer | String.t(), String.t(), String.t()) :: String.t()
   def text(id, tool, json), do: "Outcome of your #{tool} call #{id}: #{json}"
 end

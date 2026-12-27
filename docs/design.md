@@ -2529,6 +2529,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | none yet |
+| `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
@@ -6167,8 +6168,9 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   and the `Link.Carrier` waits and dials again (`Carrier.tla`), so no restart is spent.
   The text has the part's name and the crash's name (`Hushed.tag/1`), never what the crash held.
 - **Where the links stand in the instance's tree** (F-891, `HostLinks`). `Link.Hosts` is the last
-  part, there only when a host has a node. The tree is `rest_for_one`, so the end of `Link.Hosts`
-  itself restarts no other part, though it uses one of the tree's own restarts. When an earlier part
+  part but for `MCP.HostCaller` and `StuckLinks`, there only when a host has a node. The tree is
+  `rest_for_one`, so the end of `Link.Hosts` itself restarts no part but these two, though it uses one
+  of the tree's own restarts. When an earlier part
   ends, the links start again and go on from the store. What a node tells is written in the process
   of that host's `Link`, so a slow write holds up one host. That process calls no other part: the
   cue goes out after the commit. A fact that is refused makes the link of its host `stuck`: no later
@@ -6182,6 +6184,19 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   and its sender is told that it was not sent. Open orders are unknown, starts are over, and an
   agent that had a seat is noted, since it may still run there. It holds no name and no branch. A
   start keeps its branch while its last commit is on that host alone, until a person gives it up.
+- **A build that has told a new kind of fact is not gone back from** (F-891). A fact stays on its
+  node until the instance took it. An older build refuses a kind that it does not know, and the link is
+  stuck until a person passes over the fact. So no build from before the newest kind of fact in use may
+  be gone back to. The instance's build comes first, then the node's.
+- **A tool call of an agent on another host** (F-891, `HostCall.tla`, `MCP.HostCalls`, `MCP.HostCaller`).
+  It crosses as the fact `call`, under a uuid of its node's, and is stored `owed` with the cursor.
+  `HostCaller` makes it through `MCP`, whose call log has that id. The log's row is written before the
+  act, so a call acts at most once. One that a restart cut is `unknown`, and is never made again. A call
+  under an older fence is refused by name, as it comes and once more as it begins. The outcome and the
+  order `answer` are one commit. An answer that was refused, or may not have been read, comes to the
+  agent as a message under the key `mcp-call:<id>`. So an outcome may be heard twice, and never not at
+  all. An outcome too long for the link keeps its `ok`, `refused` or `unknown` and says its size. No node
+  sends a call yet.
 - **A person passes over a fact that can't be taken** (F-925, `Link.tla`, rule 11). A stuck link
   holds up its whole host. `refused_fact/2` answers the fact, whole, and why it was refused.
   `pass_fact/4` moves past it, and only a person asks for that. It names the fact by its number and

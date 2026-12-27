@@ -1,0 +1,122 @@
+defmodule CodingAgentFramework.MCP.HostCaller do
+  @moduledoc """
+  Makes the calls that agents on other hosts are owed (F-891, unit 8; `model/tla/HostCall.tla`). It runs
+  on an instance that has a host with a node, and reads `CodingAgentFramework.MCP.HostCalls`.
+
+  It looks at its start and at each cue `host_calls:<host>`. Each row that is due has a process of its
+  own, so a call that waits holds up no other:
+
+  - `owed`: the call is made with `CodingAgentFramework.MCP.call_once/6`, under its own id. The call
+    log's row for that id is written before the act. So a call that a restart cut is answered `unknown`,
+    and is never made again. Then the outcome and the order `answer` are one commit.
+  - `mail`: the outcome is stored as a message to the agent, under the key `mcp-call:<id>`.
+
+  The agent's fence is read once more just before the call. One that was given up meanwhile gets
+  `{:refused, {:old_fence, now}}`, unless the call had begun.
+
+  A step that could not be done, since a store was busy or a part was gone, is logged and done again
+  `again_after:` ms later. That repeats no act, because of the call log's row.
+
+  Options: `path:`, the instance's store; `hosts:`, the names of the hosts with a node; `mcp:`; `mailbox:`,
+  `{module, server}`; `write:`, a function of a host and a function of its store, as
+  `CodingAgentFramework.Link.write/2`; `fence:`, a function of the store, a host and an agent that answers
+  the agent's fence; and `again_after:`, 5,000 by default.
+  """
+
+  use GenServer
+
+  require Logger
+
+  alias CodingAgentFramework.MCP
+  alias CodingAgentFramework.MCP.{HostCalls, Later}
+  alias CodingAgentFramework.Store
+  alias CodingAgentFramework.Store.Queued
+
+  @spec start_link(keyword) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc "What it reads, for `Cues`: the calls of agents on other hosts."
+  @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
+  def reads, do: %{topics: ~w(host_calls:*), cue: &cue/2}
+
+  @doc "Asks for a look without waiting for it. Answers `:ok` at once."
+  @spec cue(pid, map) :: :ok
+  def cue(caller, _cue \\ %{}) do
+    send(caller, :look)
+    :ok
+  end
+
+  @impl true
+  def init(opts) do
+    # Linked, so no call goes on whose caller is gone. An exit of one is read here, and ends nothing.
+    Process.flag(:trap_exit, true)
+
+    case HostCalls.open(Keyword.fetch!(opts, :path)) do
+      {:ok, db} ->
+        send(self(), :look)
+        s = Map.new(~w(hosts mcp mailbox write fence)a, &{&1, Keyword.fetch!(opts, &1)})
+        after_ms = Keyword.get(opts, :again_after, 5_000)
+        # `at`: the row that each process is at.
+        {:ok, Map.merge(s, %{db: db, at: %{}, again: nil, again_after: after_ms})}
+
+      {:refused, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_info(:look, s) do
+    Queued.take(:look)
+    busy = Map.values(s.at)
+    rows = Enum.reject(HostCalls.due(s.db, s.hosts), &(id(&1) in busy))
+    at = for row <- rows, into: s.at, do: {spawn_link(fn -> step(s, row) end), id(row)}
+    {:noreply, %{s | at: at}}
+  rescue
+    e in Store.Busy -> {:noreply, again(s, e)}
+  end
+
+  def handle_info({:EXIT, pid, reason}, s) do
+    {_row, at} = Map.pop(s.at, pid)
+    s = %{s | at: at}
+
+    # A row may have become due while this process was at it.
+    if reason == :normal,
+      do: {:noreply, tap(s, fn _ -> send(self(), :look) end)},
+      else: {:noreply, again(s, reason)}
+  end
+
+  defp again(s, why) do
+    Logger.warning("MCP: a call from another host waits #{s.again_after} ms: #{inspect(why)}")
+    %{s | again: Queued.again({:unknown, why}, s.again, :look, s.again_after)}
+  end
+
+  defp id(row), do: {row.host, row.agent, row.call}
+
+  defp step(s, row) do
+    case do_step(s, row) do
+      {:ok, _} -> :ok
+      not_done -> exit({:shutdown, {row.call, not_done}})
+    end
+  rescue
+    e in Store.Busy -> exit({:shutdown, {row.call, e}})
+  end
+
+  defp do_step(s, %{state: "owed"} = row) do
+    now = s.fence.(s.db, row.host, row.agent)
+    given_up = if now != row.fence, do: {:refused, {:old_fence, now}}
+
+    with {:ok, outcome, early?} <-
+           MCP.call_once(s.mcp, row.agent, row.call, row.tool, row.args, given_up),
+         do: s.write.(row.host, &HostCalls.answered(&1, row, outcome, early?))
+  end
+
+  defp do_step(%{mailbox: {mod, server}} = s, %{state: "mail"} = row) do
+    text = Later.text(row.call, row.tool, JSON.encode!(row.outcome))
+
+    case mod.notify(server, row.agent, text, key: Later.key(row.call), mode: :now) do
+      {:unknown, _} = not_stored -> not_stored
+      # A refusal: no such agent is in the tree any more, so nobody is left to tell.
+      _ -> s.write.(row.host, &HostCalls.told(&1, row))
+    end
+  end
+end

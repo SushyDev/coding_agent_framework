@@ -360,6 +360,7 @@ defmodule CodingAgentFramework do
          :ok <- Logins.Hosts.keep(logins, HostLinks.hosts(c.hosts)),
          # Its tables, before a host's link writes to them.
          {:ok, _} <- Sessions.Hosts.open(db),
+         {:ok, _} <- MCP.HostCalls.open(db),
          {:ok, allowance} <- Usage.Allowance.open(db),
          {:ok, mains_allowance} <- Usage.Allowance.open(db),
          {:ok, mains_work} <- Mains.Work.open(db, db, c.workstation),
@@ -2033,6 +2034,7 @@ defmodule CodingAgentFramework do
       stuck_backgrounds: StuckBackgrounds.reads(),
       hooks_silent: HooksSilent.reads(),
       stuck_links: StuckLinks.reads(),
+      host_caller: MCP.HostCaller.reads(),
       interventions: Interventions.reads(),
       login_events: LoginEvents.reads(),
       login_facts: Logins.Facts.reads(),
@@ -3552,7 +3554,7 @@ defmodule CodingAgentFramework do
   end
 
   # F-891: the links to the hosts with a node, and no part when none has one. Last of all but its
-  # detector (F-925), so its own end restarts no other part. Any other part's restart starts it
+  # detector (F-925) and what makes the calls that came, so its own end restarts no other part. Any other part's restart starts it
   # again, and its rows are in the store. Each host has the config's `restarts` for itself, and
   # its end is counted nowhere.
   defp links(c, w, notify) do
@@ -3568,7 +3570,22 @@ defmodule CodingAgentFramework do
       {StuckLinks, read: fn -> HostLinks.read(links) end, watch: pid.(:watch)}
     end
 
-    if HostLinks.hosts(c.hosts) == [], do: [], else: [{:links, links}, {:stuck_links, stuck}]
+    # F-891, unit 8: the calls of agents on those hosts.
+    caller = fn pid ->
+      links = pid.(:links)
+
+      {MCP.HostCaller,
+       path: w.db,
+       hosts: HostLinks.hosts(c.hosts),
+       mcp: pid.(:mcp),
+       mailbox: {Mailbox, pid.(:mailbox)},
+       write: fn host, fun -> HostLinks.ask(links, host, &Link.write(&1, fun)) end,
+       fence: &HostLinks.fence/3}
+    end
+
+    if HostLinks.hosts(c.hosts) == [],
+      do: [],
+      else: [{:links, links}, {:host_caller, caller}, {:stuck_links, stuck}]
   end
 
   defp shown?({_kind, %{remedy: remedy}}), do: remedy == nil

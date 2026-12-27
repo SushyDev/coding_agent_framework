@@ -44,9 +44,12 @@ defmodule CodingAgentFramework.SessionsNodeTest do
     assert key == Orders.key(ctx.store, %{n: 1, fence: 1})
     assert Enum.join(HeadlessStandIn.argv(ctx.dir, row(ctx).session_id), " ") =~ "plan"
 
-    order(ctx, 3, "end", %{"how" => "after_messages"})
+    # The answer to a tool call is another part's: it gets no word here, and holds up no end.
+    order(ctx, 3, "answer", %{"call" => "c1", "outcome" => %{"ok" => 1}})
+    order(ctx, 4, "end", %{"how" => "after_messages"})
     facts = facts_until(ctx, node, &told?(&1, "gone", 1))
-    assert %{outcome: {3, "done"}} = fact(facts, 3)
+    assert %{outcome: {4, "done"}} = fact(facts, 4)
+    assert for(%{outcome: {3, word}} <- facts, do: word) == []
     assert %{kind: "gone", body: %{"exited" => []}} = List.last(facts)
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{first}", "message #{second}", "end"]
 
