@@ -1844,8 +1844,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     "host_agents" => [:host_caller, :mailbox],
     # A call of an agent there came, or its answer did not reach it (F-891).
     "host_calls" => [:host_caller],
-    # A run of an agent there came, or its process is gone (F-891).
-    "host_runs" => [:host_asker]
+    # A run of an agent there came, or its process is gone, which frees its lease (F-891).
+    "host_runs" => [:scheduler, :host_asker]
   }
 
   test "an app that wires only the parts' declarations hands each part every cue it needs" do

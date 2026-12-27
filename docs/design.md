@@ -2565,7 +2565,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
 | `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
-| `host_runs:<host>` | the link's transaction, when a command of an agent there asked for a lease or is over (F-891) | `Runs.HostAsker` |
+| `host_runs:<host>` | the link's transaction, when a command of an agent there asked for a lease or is over (F-891) | `Runs.HostAsker`, `Scheduler` (a run's work ended) |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `owed:<host>` | `Sessions`, while a row owes an end (F-953) | `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |

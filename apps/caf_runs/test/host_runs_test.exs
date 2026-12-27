@@ -139,6 +139,11 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
   defp check, do: Scheduler.cue(name(self()), %{topic: "host_runs:mac"})
   defp lease(id), do: Enum.find(Scheduler.leases(name(self())), &(&1.request_id =~ id))
 
+  defp waiting do
+    {:ok, view} = Scheduler.view(name(self()))
+    for request <- view.waiting, do: request.id
+  end
+
   defp granted(run) do
     assert_receive {:order, ^run, "granted " <> id}, scaled(5_000)
     String.to_integer(id)
@@ -211,13 +216,18 @@ defmodule CodingAgentFramework.Runs.HostRunsTest do
     assert_receive {:order, "r3", "queued (position 2" <> _}, scaled(5_000)
 
     fact(ctx, "run_over", "r2")
+
+    # Its request goes with its process, which ends after the cue. Else the next grant could be r2's.
+    assert {:ok, _} =
+             await(fn ->
+               if waiting() == ["host_run:mac r3"], do: {:ok, :gone}, else: :not_yet
+             end)
+
     fact(ctx, "run_over", "r1")
     check()
     granted("r3")
     refute_received {:order, "r2", _}
-    # It was refused, or its grant met a run that was over and is released.
-    check()
-    assert lease("r2") == nil or lease("r2").outcome != "granted" or lease("r2").released_at
+    refute match?(%{outcome: "granted"}, lease("r2"))
   end
 
   # Rule 2.
