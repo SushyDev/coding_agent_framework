@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.NodeServiceTest do
     #{Enum.map_join(argv, " ", &quoted/1)}
     : > "#{dir}/node/open"
     echo $$ > "#{node}.tmp" && "#{program!(:mv)}" "#{node}.tmp" "#{node}"
-    read -r -t 120 _ <> "#{dir}/quiet"
+    read -r -t #{stand_in_idle()} _ <> "#{dir}/quiet"
     """)
 
     File.chmod!(Path.join(release, "bin/app"), 0o755)

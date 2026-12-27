@@ -309,7 +309,7 @@ defmodule CodingAgentFramework.Copies.EvictTest do
     #!#{program!(:bash)}
     : 2>/dev/null > "#{c.dir}/pids/$$" || exit 0
     echo started > "#{c.dir}/mv-started"
-    IFS= read -r -t 30 l < "#{go}"
+    IFS= read -r -t #{stand_in_idle()} l < "#{go}"
     exec #{program!(:mv)} "$@"
     """)
 

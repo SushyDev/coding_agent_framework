@@ -297,11 +297,11 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
     script(agent, """
     #!#{program!(:bash)}
     : 2>/dev/null > "#{c.dir}/pids/$$" || exit 0
-    read -r -t 120 _ <> "#{c.dir}/quiet"
+    read -r -t #{stand_in_idle()} _ <> "#{c.dir}/quiet"
     """)
 
     agent = ~s("#{agent}" 7>&- > /dev/null 2>&1 & echo $! > "#{c.dir}/agent")
-    wait = fn seconds -> ~s(read -r -t #{seconds} _ <> "#{c.dir}/quiet") end
+    wait = ~s(read -r -t #{stand_in_idle()} _ <> "#{c.dir}/quiet")
 
     # Until the one that would kill it has decided, and is gone.
     past = fn ->
@@ -317,9 +317,9 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
       case kind do
         :dies -> "exit 1"
         :once -> "#{open}; exit 0"
-        :runs -> "#{home}; #{agent}; #{open}; echo up #{commit}; #{wait.(120)}"
-        :hangs -> "#{open}; trap '' TERM; echo up #{commit}; #{wait.(120)}"
-        :silent -> wait.(120)
+        :runs -> "#{home}; #{agent}; #{open}; echo up #{commit}; #{wait}"
+        :hangs -> "#{open}; trap '' TERM; echo up #{commit}; #{wait}"
+        :silent -> wait
         :past_its_time -> "#{open}; #{past.()}\nexit 7"
       end
 
@@ -379,7 +379,7 @@ defmodule CodingAgentFramework.Deploy.KeeperTest do
     exec 9>"#{node(c, "lock")}"
     "#{program!(:flock)}" 9
     echo held
-    read -r -t 120 _ <> "#{c.dir}/quiet"
+    read -r -t #{stand_in_idle()} _ <> "#{c.dir}/quiet"
     """)
 
     port = open([Path.join(c.dir, "holder")], %{})
