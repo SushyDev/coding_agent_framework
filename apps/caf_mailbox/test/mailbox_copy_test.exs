@@ -89,6 +89,7 @@ defmodule CodingAgentFramework.MailboxCopyTest do
     assert %{status: "queued", replaced_by: nil} = report.(ctx.brief, [])
     assert Table.carrier(ctx.mtable, "d1", "main", "Done.", 0, [u]) == r
     assert Table.carrier(ctx.mtable, "d1", "main", "Done.", 0, [again]) == nil
+    assert Table.carrier(ctx.mtable, "d1", "other", "Done.", 0, [u]) == nil
     assert Table.twin(ctx.mtable, [again, u], "main", " Done.") == r
     assert Table.twin(ctx.mtable, [u], "other", "Done.") == nil
     assert Table.twin(ctx.mtable, [u], "main", "Not done.") == nil
