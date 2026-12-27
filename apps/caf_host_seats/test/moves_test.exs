@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
 
   alias CodingAgentFramework.{Host, HostSeats, Link, Programs, Store, Watch}
   alias CodingAgentFramework.HostGit.Starts
-  alias CodingAgentFramework.HostSeats.{Acts, Moves, Removals}
+  alias CodingAgentFramework.HostSeats.{Acts, Commits, Moves, Removals}
 
   @brief "The brief that no log may hold."
 
@@ -820,6 +820,55 @@ defmodule CodingAgentFramework.HostSeats.MovesTest do
     head(c, tip)
     pass(moves)
     assert %{got: ^tip, holds: false, removal: "gone"} = Starts.get(c.db, id)
+  end
+
+  test "the commit of a call is here once a fetch that began after the call brought it", c do
+    id = asked(c, "a")
+    pid = moves(c)
+    changed("mac", "a")
+    tree = tree(c, "mac", "a")
+    author = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+
+    commits = fn words ->
+      git(tree, author ++ ["commit", "-q", "--allow-empty", "-m", words])
+      git(tree, ["rev-parse", "HEAD"])
+    end
+
+    place = fn host, app -> {:ok, Agent.get(c.known, & &1[host].projects[app])} end
+    opts = [place: place, look: &Moves.look(pid, &1), timeout: scaled(20_000)]
+    look = &Commits.look(c.db, "mac", "a", &1, &2, opts)
+
+    first = commits.("two")
+    assert look.(first, false) == {:waits, :not_fetched}
+    changed("mac", "a")
+    assert look.(first, true) == :here
+
+    # The branch went on. What was fetched is the first one, and then contains it.
+    second = commits.("three")
+    assert look.(first, false) == :here
+    assert look.(second, false) == {:waits, :not_fetched}
+    changed("mac", "a")
+    assert {look.(first, true), look.(second, false)} == {:here, :here}
+
+    # The agent commits, calls, and takes the commit back before the fetch.
+    away = commits.("four")
+    git(tree, ["reset", "-q", "--hard", second])
+    now = commits.("five")
+    assert look.(away, false) == {:waits, :not_fetched}
+    changed("mac", "a")
+    assert look.(away, true) == {:rewritten, now}
+
+    # What holds the fetch up is the answer while it does.
+    File.write!(Path.join([c.dir, "mac", "off"]), "")
+    last = commits.("six")
+    assert {:waits, _} = look.(last, false)
+    changed("mac", "a")
+    assert {:waits, [_ | _]} = look.(last, true)
+
+    assert %{ended: nil, awaits: false} = Starts.get(c.db, id)
+    assert Commits.look(c.db, "mac", "b", last, false, opts) == {:waits, :no_start}
+    none = Keyword.put(opts, :place, fn _, _ -> {:refused, :no_project} end)
+    assert Commits.look(c.db, "mac", "a", last, true, none) == {:waits, {:refused, :no_project}}
   end
 
   test "an order that the store does not take prints no brief, nor puts one on the row", c do

@@ -70,7 +70,12 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
       {:ok, orders}
     end
 
-    caller = [path: path, hosts: ["mac"], mailbox: {StandIn, me}, write: write]
+    commit = fn "mac", "app-fix", commit, asked? ->
+      send(me, {:commit, self(), commit, asked?})
+      receive(do: ({:fetched, answer} -> answer), after: (30_000 -> {:waits, :no_word}))
+    end
+
+    caller = [commit: commit, path: path, hosts: ["mac"], mailbox: {StandIn, me}, write: write]
     caller = caller ++ [fence: fn _db, "mac", "app-fix" -> :atomics.get(fence, 1) end]
 
     c = %{db: db, link: link, fence: fence, mcp_opts: mcp, caller_opts: caller}
@@ -359,6 +364,65 @@ defmodule CodingAgentFramework.MCPHostCallsTest do
     assert %{body: %{"call" => ^third, "outcome" => %{"ok" => 3}}} = ordered()
     assert HostCalls.get(c.db, row).waits == []
     for pid <- [first, second], do: send(pid, {:done, {:ok, 1}})
+  end
+
+  @commit String.duplicate("a1", 20)
+
+  defp land, do: put_in(fact("kb_land").body["commit"], @commit)
+
+  defp looks(asked?, answer) do
+    assert_receive {:commit, pid, @commit, ^asked?}, scaled(5_000)
+    send(pid, {:fetched, answer})
+  end
+
+  test "a call about a commit waits until it is here, and its tool gets that commit", c do
+    tell(c, land())
+    looks(false, {:waits, :not_fetched})
+    refute_received {:act, _, _, _}
+    # A cue of another agent's fetch, a restart, and then its own.
+    HostCaller.cue(caller_pid())
+    looks(true, {:waits, :not_fetched})
+    stop_supervised!(HostCaller)
+    start_caller(c)
+    looks(false, {:waits, :not_fetched})
+    HostCaller.cue(caller_pid())
+    looks(true, :here)
+    assert_receive {:act, pid, "app-fix", %{"caller_commit" => @commit}}, scaled(5_000)
+    send(pid, {:done, {:ok, 1}})
+    assert outcome(ordered()) == %{"ok" => 1}
+    refute_received {:git_was_read, _}
+  end
+
+  # Every look gets this answer, until the call's own is written.
+  defp in_vain(answer) do
+    receive do
+      {:commit, pid, @commit, _asked?} ->
+        send(pid, {:fetched, answer})
+        in_vain(answer)
+
+      {:order, order} ->
+        order
+    after
+      scaled(5_000) -> flunk("no answer")
+    end
+  end
+
+  # How long the caller waits for a commit in the test of that bound.
+  @subject_within 200
+
+  test "a commit that does not come, or that the branch has no more, is refused by name", c do
+    tell(c, land())
+    looks(false, {:rewritten, "b2"})
+    lost = %{"refused" => ["commit_not_here", @commit, ["rewritten", "b2"]]}
+    assert outcome(ordered()) == lost
+
+    stop_supervised!(HostCaller)
+    start_caller(c, commit_within: @subject_within)
+    tell(c, put_in(land().body["call"], @other))
+    # No cue comes: it looks once more as its time is over. On a slow host that is at once.
+    waits = %{"refused" => ["commit_not_here", @commit, ["host", "mac"]]}
+    assert outcome(in_vain({:waits, {:host, "mac"}})) == waits
+    refute_received {:act, _, _, _}
   end
 
   test "an answer too long for the link keeps its word, and says its size", c do

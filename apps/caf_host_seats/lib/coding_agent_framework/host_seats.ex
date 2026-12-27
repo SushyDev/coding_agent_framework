@@ -149,6 +149,13 @@ defmodule CodingAgentFramework.HostSeats do
   @spec get(db, pos_integer) :: row | nil
   def get(db, id), do: db |> select("id = ?1", [id]) |> List.first()
 
+  @doc "The row of `agent`'s newest start on `host`, or nil."
+  @spec newest(db, String.t(), String.t()) :: row | nil
+  def newest(db, host, agent) do
+    where = "host = ?1 AND agent = ?2 ORDER BY fence DESC, id DESC LIMIT 1"
+    db |> select(where, [host, agent]) |> List.first()
+  end
+
   @doc "The starts on `host` that are not over, the oldest first."
   @spec open_on(db, String.t()) :: [row]
   def open_on(db, host), do: select(db, "host = ?1 AND state <> 'over' ORDER BY id", [host])
@@ -175,9 +182,9 @@ defmodule CodingAgentFramework.HostSeats do
   @doc """
   The next step of git that start `id` is due, or nil:
 
-  - `:fetch`, when something is new since the host last answered one: a turn ended, an end was told, or a person gave
-    their word or asked again. Each is asked until the host answers, and then not again by itself, also when the answer is that
-    the commit is lost. An end that is here needs none, but a word always does: the end is what that fetch finds;
+  - `:fetch`, when something is new since the host last answered one: a turn ended, an end was told, a person gave
+    their word or asked again, or a call wants a commit (`HostSeats.Commits`). Each is asked
+    until the host answers, and then not again by itself, also when the answer is that the commit is lost. An end that is here needs none, but a word always does: the end is what that fetch finds;
   - `:release`, once the start is over and the commit of its end is here;
   - `:remove` after it, also for a start that was given up. One that the host refused is not asked again.
 
