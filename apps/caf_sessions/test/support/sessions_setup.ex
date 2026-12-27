@@ -290,8 +290,9 @@ defmodule CodingAgentFramework.SessionsSetup do
   A program that runs the stand-in `claude` only once the test opens its gate, and the gate's
   path. A start then holds its process and writes its first line, and no init can come until
   `File.write!(gate, "")`, so a test acts between the hold and the check's confirm (F-818). The
-  program waits by `exec`, so the held record's pid is the stand-in's. It polls for the gate,
-  as `sessions_busy_test.exs`' setup polls for the test's go. Only for a role that reads no
+  program waits by `exec`, so the held record's pid is the stand-in's. It polls for the gate by
+  `TestHost.shell_until_file/2`, and exits 1 when none came: its test is over, and its directory
+  gone. With no bound, such a program ran for ever (F-984). Only for a role that reads no
   release, as a delegate: `claude --version` would wait for the gate too.
 
       {claude, gate} = SessionsSetup.gated(ctx, HeadlessStandIn.write!(ctx.dir, :on_message))
@@ -299,7 +300,7 @@ defmodule CodingAgentFramework.SessionsSetup do
   def gated(ctx, claude) do
     gate = Path.join(ctx.dir, "gate-#{System.unique_integer([:positive])}")
     path = gate <> ".sh"
-    wait = ~s(while [ ! -e "#{gate}" ]; do "#{program!(:sleep)}" 0.05; done)
+    wait = ~s(#{shell_until_file(gate)}\n[ -e "#{gate}" ] || exit 1)
     File.write!(path, ~s(#!#{program!(:sh)}\n#{wait}\nexec "#{claude}" "$@"\n))
     File.chmod!(path, 0o755)
     {path, gate}

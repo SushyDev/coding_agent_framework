@@ -61,7 +61,7 @@ defmodule CodingAgentFramework.RepoActsTest do
         for f; do cp "$f" facts/; done
         #{git} add facts && #{git} -c user.name=t -c user.email=t@t commit -q -m land &&
           #{git} push -q origin HEAD:main && : > #{dir}/pushed &&
-          while [ ! -e #{dir}/go ]; do #{sleep} 0.05; done && echo "landed $#" ;;
+          { #{TestHost.shell_until_file("#{dir}/go")}; } && echo "landed $#" ;;
       file)
         shift
         for f; do

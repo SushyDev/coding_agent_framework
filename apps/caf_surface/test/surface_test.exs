@@ -629,8 +629,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     repo = Path.join(ctx.dir, "repo")
     gate = Path.join(ctx.dir, "gate")
     # Each job says it started, then waits for the test's gate.
-    script = "echo started $0; while [ ! -e \"$1\" ]; do \"$2\" 0.05; done"
-    command = fn n -> [program!(:sh), "-c", script, n, gate, program!(:sleep)] end
+    script = "echo started $0; #{shell_until_file(gate)}"
+    command = fn n -> [program!(:sh), "-c", script, n] end
 
     runs =
       for n <- ~w(one two) do

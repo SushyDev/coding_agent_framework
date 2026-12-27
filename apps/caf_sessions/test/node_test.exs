@@ -1127,12 +1127,14 @@ defmodule CodingAgentFramework.SessionsNodeTest do
   end
 
   # The setup of a start that was settled left a group, and `ps` waits for the gate. No process can have
-  # its number, and this host's `kill` reaches nothing.
+  # its number, and this host's `kill` reaches nothing. A test of an act that dies held never opens the
+  # gate: the node dies while its `ps` waits, and that `ps` outlives it. So the gate opens at the test's end.
   defp old_setup(ctx, agent) do
     Store.query(ctx.db, Setups.schema(), [])
     run = Orders.key(ctx.store, %{n: 9, fence: 1})
     Setups.keep(ctx.db, agent, run, "b1", {99_999_999, "never"})
     {slow, gate} = gated(ctx, program!(:ps))
+    on_exit(fn -> File.write(gate, "") end)
     deaf = put_in(programs().host.kill, program!(true))
     {%{setup_of(ctx, "") | programs: put_in(deaf.paths.ps, slow)}, gate}
   end

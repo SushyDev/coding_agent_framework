@@ -701,6 +701,30 @@ defmodule CodingAgentFramework.TestHost do
   def stand_in_idle(scale), do: div(test_timeout(scale) * 3, 2_000)
 
   @doc """
+  Shell text that waits until the file `path` is there, for a stand-in that goes on at its test's
+  word. It waits no longer than `stand_in_idle/0`: with a fixed 30 s a loaded host's stand-in went
+  on, and ended, before its test had acted (F-984). It ends at once when the file's directory is
+  gone, as it is after its test. It uses the shell's variable `i`, and the text goes in a script as
+  one command: `\#{shell_until_file(go)}; echo on`. A script that must not go on without the file
+  checks for it after. `path` names its directory, as a path or a shell variable (`$d/go`), never
+  the whole path as one variable.
+  """
+  def shell_until_file(path, seconds \\ stand_in_idle()),
+    do: shell_wait(~s([ ! -e "#{path}" ] && [ -d "#{Path.dirname(path)}" ]), seconds)
+
+  @doc """
+  `shell_until_file/2`'s other way round: shell text that waits while the file `path` is there.
+  `path` may name a shell variable, as `$p.hang`.
+  """
+  def shell_while_file(path, seconds \\ stand_in_idle()),
+    do: shell_wait(~s([ -e "#{path}" ]), seconds)
+
+  defp shell_wait(check, seconds) do
+    "i=0; while #{check} && [ $i -lt #{seconds * 20} ]; do " <>
+      "#{program!(:sleep)} 0.05; i=$((i+1)); done"
+  end
+
+  @doc """
   The end of a held stand-in's script, in place of `exec cat`: it records its pid in
   `<dir>/pids/` and echoes each line it reads until `stand_in_idle/0` seconds pass with none.
   `$0` names a path under `dir`, so the echo's command line names the test's directory. It

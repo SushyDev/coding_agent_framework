@@ -23,7 +23,7 @@ defmodule CodingAgentFramework.Deploy.BuilderTest do
     File.write!(Path.join(repo, "build"), """
     echo "$CAF_BUILD_COMMIT" >> "#{dir}/ran"
     if [ -e src/wait ]; then
-      i=0; while [ ! -e "#{dir}/go" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+      #{shell_until_file("#{dir}/go")}
     fi
     [ ! -e src/fail ] || { mkdir -p out; echo half > out/half; exit 3; }
     mkdir -p made out

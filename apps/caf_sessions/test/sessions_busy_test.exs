@@ -726,8 +726,8 @@ defmodule CodingAgentFramework.SessionsBusyTest do
   # A start in a new tree whose setup marks that it runs, then waits for the test's go.
   defp tree_start(ctx, name) do
     ready = Path.join(ctx.dir, "#{name}.ready")
-    wait = ~S(: > "$1"; while [ ! -e "$2" ]; do "$3" 0.05; done)
-    setup = [[program!(:sh), "-c", wait, "sh", ready, "#{ready}.go", program!(:sleep)]]
+    wait = ~s(: > "$1"; #{shell_until_file("#{ready}.go")})
+    setup = [[program!(:sh), "-c", wait, "sh", ready]]
 
     project = %{
       name: "app",

@@ -93,8 +93,10 @@ defmodule Mix.Tasks.Caf.Deps do
         defined: defined,
         resolved: resolved,
         bounds:
-          for({file, quoted} <- test_files, do: {Path.join(path, file), quoted})
-          |> BoundsGate.check()
+          BoundsGate.check(for {file, quoted} <- test_files, do: {Path.join(path, file), quoted}) ++
+            BoundsGate.scripts(
+              for {file, _} <- test_files, do: {Path.join(path, file), File.read!(file)}
+            )
       }
     end)
   end
@@ -142,6 +144,11 @@ defmodule Mix.Tasks.Caf.Deps do
     do:
       "#{file}:#{line}: :sys.get_state with a fixed bound; use TestHost.state_of/1 or scaled/1" <>
         subject()
+
+  defp describe({:fixed_bound, file, line, :script}),
+    do:
+      "#{file}:#{line}: a script waits with a fixed bound or none; use TestHost.shell_until_file/2, " <>
+        "shell_while_file/2 or stand_in_idle/0" <> subject()
 
   defp describe({:fixed_bound, file, line, call}),
     do: "#{file}:#{line}: #{call} with a fixed bound; give it TestHost.scaled/1" <> subject()

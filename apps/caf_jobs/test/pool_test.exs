@@ -119,7 +119,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
   defp pool(more \\ []) do
     lease = %{where: :pool, needs: %{}, key: nil, class: :heavy, module: "p", units: %{}}
-    Keyword.merge([lease: lease, timeout: 30_000], more)
+    # A job that waits for the test ends at this too, so it grows, below the pool's `lost`.
+    Keyword.merge([lease: lease, timeout: min(scaled(30_000), 500_000)], more)
   end
 
   # The job prints its copy's directory, then, as `wait-*`, waits (bounded) for the test's `go`;
@@ -127,7 +128,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
   defp run(c, id, opts) do
     script = """
     echo "$PWD"
-    case $1 in wait*) i=0; while [ ! -e "#{c.dir}/go" ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done ;; esac
+    case $1 in wait*) #{shell_until_file("#{c.dir}/go")} ;; esac
     : > "#{c.dir}/ran-$1"
     """
 
@@ -433,7 +434,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     began = Path.join(c.dir, "migrating")
 
     migrate =
-      ~s|: > "#{began}"; i=0; while [ ! -e "#{gate}" ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done; | <>
+      ~s|: > "#{began}"; #{shell_until_file(gate)}; | <>
         "for f in migrations/*.sql; do #{program!(:psql)} -X -q -f \"$f\" || exit 1; done"
 
     db = %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
@@ -659,7 +660,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
       gate = Path.join(c.dir, "go-migrate")
 
       migrate =
-        ~s|: > "#{c.dir}/migrating"; i=0; while [ ! -e "#{gate}" ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done; | <>
+        ~s|: > "#{c.dir}/migrating"; #{shell_until_file(gate)}; | <>
           "for f in migrations/*.sql; do #{program!(:psql)} -X -q -f \"$f\" || exit 1; done"
 
       %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}

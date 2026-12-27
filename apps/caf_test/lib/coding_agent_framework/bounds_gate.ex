@@ -15,7 +15,25 @@ defmodule CodingAgentFramework.BoundsGate do
   starts with `subject_` (`@subject_answer 1_000`). Any other attribute is a number under a name,
   and is refused as one. The quoted form holds no comments, so the name says what a comment would.
   `refute_receive` is not checked: a longer wait makes it stricter and slower, not safer.
+
+  `scripts/1` reads the shell text in the tests too (F-984). Refused there:
+
+    * a loop that sleeps and counts to a number written out, and a `read -t` of whole seconds
+      written out: the stand-in goes on, and ends, while a loaded host's test still waits;
+    * a loop that waits for a file to come and has no other end: once its test is over, the file
+      never comes, and the loop runs for ever.
+
+  Use `TestHost.shell_until_file/2` or `shell_while_file/2`, or count to
+  `TestHost.stand_in_idle/0`. A count that is interpolated passes, so one the test is about can be
+  an attribute here as well.
   """
+
+  # From the loop's word to its sleep, on one line or more, with no end of a loop between; or a
+  # read's whole seconds. A part of a second is a poll's step, not a bound.
+  @counted ~r/\bwhile\b[^\n]*\s-l[te] \d+ \](?:(?!\bdone\b).)*?sleep|\bread (?:-\w+ )*-t \d+\s/s
+
+  # A loop whose one condition is that a file is not there yet.
+  @endless ~r/\b(?:while \[ ! -[a-z]|until \[ -[a-z]) [^\]\n]*\]; do\b/
 
   @sys %{get_state: 1, get_status: 1, replace_state: 2}
 
@@ -39,6 +57,28 @@ defmodule CodingAgentFramework.BoundsGate do
 
     for {path, quoted} <- files, node <- calls(quoted), {line, call} <- fixed(node, scaled?) do
       {:fixed_bound, path, line, call}
+    end
+  end
+
+  @doc """
+  The problems in the shell text of one app's test files, each `{path, source}`.
+
+      iex> loop = &"while [ $i -lt \#{&1} ]; do sleep 0.05; i=$((i+1)); done"
+      iex> CodingAgentFramework.BoundsGate.scripts([{"a_test.exs", "\\n" <> loop.(600)}])
+      [{:fixed_bound, "a_test.exs", 2, :script}]
+      iex> CodingAgentFramework.BoundsGate.scripts([{"a_test.exs", loop.("$most")}])
+      []
+      iex> endless = "while [ ! -e " <> ~s("$1" ]; do sleep 0.05; done)
+      iex> CodingAgentFramework.BoundsGate.scripts([{"a_test.exs", endless}])
+      [{:fixed_bound, "a_test.exs", 1, :script}]
+  """
+  @spec scripts([{Path.t(), String.t()}]) :: [problem()]
+  def scripts(files) do
+    for {path, source} <- files,
+        wait <- [@counted, @endless],
+        [{at, _}] <- Regex.scan(wait, source, return: :index) do
+      line = source |> binary_part(0, at) |> String.split("\n") |> length()
+      {:fixed_bound, path, line, :script}
     end
   end
 

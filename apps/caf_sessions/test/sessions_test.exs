@@ -485,7 +485,7 @@ defmodule CodingAgentFramework.SessionsTest do
 
   # A stand-in held under a wrapper that outlives it, as dtach holds a socket a moment after its
   # process exits: when the stand-in exits, the wrapper writes `exited` and keeps the socket live
-  # while the file `hold` is there, for at most 20 s. Both record their pids, and the test's end
+  # while the file `hold` is there (bounded). Both record their pids, and the test's end
   # ends them by those. The start's read of the release (`--version`) goes straight to the
   # stand-in: held too, it would write `exited` before any stop and wait out the read's bound.
   defp linger(ctx, name) do
@@ -502,8 +502,7 @@ defmodule CodingAgentFramework.SessionsTest do
     : > "#{dir}/pids/$$"
     "#{inner}" "$@"
     : > "#{dir}/exited"
-    n=0
-    while [ -e "#{hold}" ] && [ $n -lt 400 ]; do #{program!(:sleep)} 0.05; n=$((n + 1)); done
+    #{shell_while_file(hold)}
     """)
 
     File.chmod!(tmp, 0o755)

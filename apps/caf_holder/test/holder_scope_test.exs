@@ -249,7 +249,7 @@ defmodule CodingAgentFramework.HolderSystemdTest do
 
     left =
       ~s(#{program!(:sh)} "$0" "$1" >/dev/null 2>&1 </dev/null &) <>
-        ~s( while [ ! -e "$1" ]; do #{program!(:sleep)} 0.1; done)
+        " " <> shell_until_file(child_file)
 
     argv = [program!(:sh), "-c", left, Path.join(dir, "child.sh"), child_file]
     assert {:ok, _} = Holder.Process.hold(p, "alpha", argv)

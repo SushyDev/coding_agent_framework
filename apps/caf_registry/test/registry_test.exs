@@ -381,14 +381,15 @@ defmodule CodingAgentFramework.RegistryTest do
     # one `ps` while a file names a pid. With `fail`, the read's sh fails as a shell does.
     defp gated(dir) do
       [ps, sh] = Enum.map(["gated-ps", "failing-sh"], &Path.join(dir, &1))
-      [real_ps, real_sh, pause] = Enum.map([:ps, :sh, :sleep], &TestHost.program!/1)
+      [real_ps, real_sh] = Enum.map([:ps, :sh], &TestHost.program!/1)
+      release = TestHost.shell_until_file("$d/release-$n")
 
       File.write!(ps, """
       #!#{real_sh}
       d='#{dir}'
       echo >> "$d/began"; n=0; while read -r _; do n=$((n + 1)); done < "$d/began"
       : > "$d/took-$n"
-      if [ -e "$d/hold" ]; then while [ ! -e "$d/release-$n" ]; do #{pause} 0.02; done; fi
+      if [ -e "$d/hold" ]; then #{release}; fi
       exec #{real_ps} "$@"
       """)
 

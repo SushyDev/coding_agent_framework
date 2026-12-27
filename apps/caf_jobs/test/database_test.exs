@@ -55,7 +55,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
   defp db(c) do
     script = """
     echo "$PGDATABASE" >> "#{c.dir}/migrated"
-    i=0; while [ -e "#{c.dir}/hold" ] && [ $i -lt 200 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done
+    #{shell_while_file("#{c.dir}/hold")}
     for f in migrations/*.sql; do #{program!(:psql)} -X -q -v ON_ERROR_STOP=1 -f "$f" || exit 1; done
     """
 
@@ -72,7 +72,8 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     script = Keyword.get(opts, :script, seen)
     where = %{host: Keyword.get(opts, :host, "box"), project: "p", name: "w-" <> id}
     db = Keyword.get(opts, :db, db(c))
-    Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], timeout: 30_000, db: db)
+    opts = [timeout: scaled(30_000), db: db]
+    Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], opts)
   end
 
   # A job that makes two databases of its own under its `CAF_DB_PREFIX`, writes the prefix to
@@ -84,7 +85,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     #{psql} -c "CREATE DATABASE \\"${CAF_DB_PREFIX}a\\"" || exit 1
     #{psql} -c "CREATE DATABASE \\"${CAF_DB_PREFIX}b\\"" || exit 1
     echo "$CAF_DB_PREFIX" > "#{c.dir}/seen-#{id}"
-    i=0; while [ -e "#{c.dir}/hold-#{id}" ] && [ $i -lt 400 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done
+    #{shell_while_file("#{c.dir}/hold-#{id}")}
     """
   end
 
