@@ -38,7 +38,8 @@ and in the message.
 
 ## What was run
 
-@@RUN@@
+All tests of `caf_sessions`, `caf_mcp` and `caf_surface`: 1,024 passed, 0 failed, 4 excluded by their tags. `bin/check-model HostCall`, one worker: 18 of 18.
+Format, both compiles from scratch and `caf.deps` pass. Not run: the other apps' tests and `mix test.real`.
 
 ## Findings
 
