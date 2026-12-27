@@ -327,4 +327,45 @@ defmodule CodingAgentFramework.Delegates.Turn do
       "\n\nIts work then ended in a turn that another message began. That turn's reply:\n\n" <>
       outside
   end
+
+  @doc """
+  The open work `ids` of `Runs.Open`, as a parent reads them. A command is not here: it is named by what it
+  runs, by the reads that know it.
+
+      iex> CodingAgentFramework.Delegates.Turn.work_names(["run-7", "wait:12", "command:t1", "run-7"])
+      ["run run-7", "wait 12"]
+  """
+  @spec work_names([String.t()]) :: [String.t()]
+  def work_names(ids),
+    do: for(id <- ids, not String.starts_with?(id, "command:"), uniq: true, do: work_name(id))
+
+  @doc "The name of one piece of open work, by its id in `Runs.Open`."
+  @spec work_name(String.t()) :: String.t()
+  def work_name("command:" <> id), do: "command #{id}"
+  def work_name("wait:" <> id), do: "wait #{id}"
+  def work_name("call:" <> id), do: "call #{id}"
+  def work_name("job:" <> id), do: "job #{id}"
+  def work_name("run:" <> id), do: "run #{id}"
+  def work_name(id), do: "run #{id}"
+
+  @doc """
+  The name of the work whose end a notice of this key tells, or nil. A rerun is no end.
+
+      iex> alias CodingAgentFramework.Delegates.Turn
+      iex> for key <- ["run:run-7:ended", "wait:box:12", "run:run-7:rerun", nil], do: Turn.end_name(key)
+      ["run run-7", "wait 12", nil, nil]
+  """
+  @spec end_name(String.t() | nil) :: String.t() | nil
+  def end_name(key) do
+    case String.split(key || "", ":") do
+      ["run", _ | _] = parts -> if List.last(parts) != "rerun", do: "run #{inner(parts)}"
+      ["job", _ | _] = parts -> if List.last(parts) == "ended", do: "job #{inner(parts)}"
+      ["wait", _host, id] -> "wait #{id}"
+      # The outcome of a call that was told "later" (`MCP.Later.key/1`), or of one of an agent on a host.
+      ["mcp-call", id] -> "call #{id}"
+      _other -> nil
+    end
+  end
+
+  defp inner(parts), do: parts |> Enum.slice(1..-2//1) |> Enum.join(":")
 end

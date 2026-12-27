@@ -4,10 +4,16 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   `model/tla/HostReport.tla`). One process per instance. It reads what the link stored, `host_turns` and
   `host_seats`, and stores what `HostReports.Rules` answers in `CodingAgentFramework.Mailbox`.
 
-  A pass takes each start that has a turn it did not read, or that is not reported yet. It reads the start first
+  A pass takes each start that has a turn it did not read, or that is not reported yet, or whose report is held. It reads the start first
   and its turns after, since a run's turns are stored before its end. Each step goes to `Mailbox` first, and then
   the start's own row says so: two commits, and a restart between them stores the same key again, which changes
   nothing.
+
+  **A report is held** while work of the agent is open that only the instance knows: a run, a job, a held wait or a
+  tool call, or the end of one that is in no turn yet (`model/tla/HostChain.tla`; the node holds a turn for the
+  commands of the agent). It is told once nothing is due, with the reply of the last turn that took an end. It is
+  told with the names of what is open when no turn can come any more, or `open_bound:` ms after it was held. The
+  time of an open run is not counted, as for an agent here (F-918).
 
   **`host_reports`**, one row per start, by its id in `host_seats`: what `t:HostReports.Rules.kept/0` says.
 
@@ -17,7 +23,11 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   start whose rows raise, by its id and the place alone. A start behind either still gets its turn.
 
   Options: `path:`, the instance's store file; `mailbox:`; `every:`; and `timeout:`, the bound of each call to
-  `Mailbox`, both in ms.
+  `Mailbox` and of each read of the runs, both in ms; `open_bound:`, in ms; and what tells the open work:
+
+    * `runs:` and `run_ends:`, functions of an agent's name and a time in ms, as `Runs.Open.agent/3` and
+      `Runs.Open.ends/3` answer;
+    * `calls:`, a function of this store, a host, an agent and its fence, as `MCP.HostCalls.open/4`.
   """
   use GenServer
 
@@ -25,14 +35,16 @@ defmodule CodingAgentFramework.Delegates.HostReports do
 
   alias CodingAgentFramework.{HostSeats, Mailbox, Store}
   alias CodingAgentFramework.Delegates.HostReports.Rules
+  alias CodingAgentFramework.Delegates.Turn
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Sessions.Hosts
 
   @schema """
-  CREATE TABLE IF NOT EXISTS host_reports (id INTEGER PRIMARY KEY, cursor INTEGER NOT NULL,
-    report INTEGER, stopped INTEGER NOT NULL, told TEXT, at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS host_reports (id INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, held INTEGER,
+    since INTEGER, report INTEGER, stopped INTEGER NOT NULL, told TEXT, at INTEGER NOT NULL);
   """
-  @columns ~w(cursor report stopped told)a
+  @columns ~w(cursor held since report stopped told)a
+  @given ~w(path mailbox timeout runs run_ends calls open_bound)a
   # The turns read at once.
   @turns 50
 
@@ -58,8 +70,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
 
   @impl true
   def init(opts) do
-    given =
-      for key <- [:path, :mailbox, :timeout], into: %{}, do: {key, Keyword.fetch!(opts, key)}
+    given = Map.new(@given, &{&1, Keyword.fetch!(opts, &1)})
 
     {:ok, tasks} = Task.Supervisor.start_link()
 
@@ -109,11 +120,10 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   defp ended(s), do: %{s | pass: nil}
 
   @doc """
-  One pass, in the caller: `given` has `path:`, `mailbox:` and `timeout:` as `start_link/1` takes them. This process
-  runs it in its task.
+  One pass, in the caller: `given` has the options of `start_link/1` but `every:`. This process runs it in its task.
   """
   @spec pass(map) :: :passed
-  def pass(%{path: _, mailbox: _, timeout: _} = given) do
+  def pass(given) do
     not_now("the starts", fn ->
       case open(given.path) do
         {:ok, db} ->
@@ -164,7 +174,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   defp owed(db) do
     sql =
       "SELECT s.id FROM host_seats s LEFT JOIN host_reports r ON r.id = s.id WHERE " <>
-        "(r.report IS NULL AND r.told IS NULL) OR EXISTS (SELECT 1 FROM host_turns t WHERE " <>
+        "(r.report IS NULL AND r.told IS NULL) OR r.held IS NOT NULL OR EXISTS (SELECT 1 FROM host_turns t WHERE " <>
         "t.host = s.host AND t.agent = s.agent AND t.fence = s.fence AND t.id > COALESCE(r.cursor, 0)) " <>
         "ORDER BY s.id"
 
@@ -178,6 +188,7 @@ defmodule CodingAgentFramework.Delegates.HostReports do
     firsts = [first["uuid"], Rules.word(id)["uuid"]]
 
     with {:ok, kept} <- turns(s, row, firsts, kept(s.db, id)),
+         {:ok, kept} <- settle(s, row, firsts, kept, true),
          {how, key, text} <- Rules.over(kept, row, first["text"]),
          :ok <- tell(s, row, {:notice, key, text}) do
       keep(s.db, id, %{kept | told: how})
@@ -206,14 +217,74 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   defp one(_s, %{fence: fence}, _firsts, kept, %{fence: other, id: id}) when other != fence,
     do: {:ok, %{kept | cursor: id}}
 
+  # A turn that may change what is held finds it told first, when nothing was due before that turn.
   defp one(s, row, firsts, kept, turn) do
-    {steps, kept} = Rules.turn(kept, row, firsts, turn)
+    turns? = turn.stopped != nil or Enum.any?(firsts, &(&1 in turn.messages))
 
-    if Enum.all?(steps, &(tell(s, row, &1) == :ok)) do
-      keep(s.db, row.id, kept)
-      {:ok, kept}
+    with {:ok, kept} <- if(turns?, do: settle(s, row, firsts, kept, false), else: {:ok, kept}),
+         {:ok, marks} <- marks(s, row, kept, turn) do
+      {steps, kept} = Rules.turn(kept, row, firsts, marks, turn)
+      if Enum.all?(steps, &(tell(s, row, &1) == :ok)), do: keep(s.db, row.id, kept), else: :later
+    end
+  end
+
+  # The messages that carry an end, for a turn that may have stopped the chain.
+  defp marks(s, row, %{held: held}, %{stopped: why}) when held != nil and why != nil do
+    case ends(s, row) do
+      {:ok, rows} -> {:ok, Enum.flat_map(rows, & &1.marks)}
+      {_, why} -> later("the ends told to #{row.agent} on #{row.host}", why)
+    end
+  end
+
+  defp marks(_s, _row, _kept, _turn), do: {:ok, []}
+
+  # The reads of one look, in the order of the model (`HostChain.tla`'s EndsFirst): the work before the ends,
+  # since an end is stored before its work is forgotten. The calls come before the runs, as a call can begin one.
+  defp seen(s, row) do
+    calls = s.calls.(s.db, row.host, row.agent, row.fence)
+
+    with {:ok, %{open: open, ended: ended}} <- s.runs.(row.agent, s.timeout),
+         {:ok, told} <- s.run_ends.(row.agent, s.timeout),
+         {:ok, ends} <- ends(s, row) do
+      {waits, runs} = Enum.split_with(open ++ told, &String.starts_with?(&1, ["wait:", "call:"]))
+      runs = Turn.work_names(runs)
+      work = runs ++ Turn.work_names(waits ++ Enum.map(calls, &"call:#{&1}"))
+      {:ok, %{work: work, running: runs != [], ended: ended, ends: ends}}
     else
-      :later
+      {_, why} -> later("the open work of #{row.agent} on #{row.host}", why)
+    end
+  end
+
+  defp ends(s, row) do
+    opts = [since: row.began, timeout: s.timeout]
+
+    with {:ok, rows} <- Mailbox.notices(s.mailbox, row.agent, nil, opts) do
+      {:ok,
+       for(m <- rows, m.status not in ~w(undelivered superseded), Turn.end_name(m.key), do: m)}
+    end
+  end
+
+  # Tells the turn that is held, once nothing of its chain is due. `all?`: every stored turn was read, so what is
+  # not there now does not come by reading on.
+  defp settle(_s, _row, _firsts, %{held: nil} = kept, _all?), do: {:ok, kept}
+
+  defp settle(s, row, firsts, kept, all?) do
+    with {:ok, seen} <- seen(s, row) do
+      turns = for t <- all(s, row, 0), t.fence == row.fence, t.id <= kept.cursor, do: t
+      at = %{now: System.os_time(:millisecond), bound: s.open_bound, all: all?}
+
+      case Rules.held(kept, row, firsts, turns, seen, at) do
+        {:wait, ^kept} -> {:ok, kept}
+        {:wait, kept} -> keep(s.db, row.id, kept)
+        {step, kept} -> with :ok <- tell(s, row, step), do: keep(s.db, row.id, kept)
+      end
+    end
+  end
+
+  defp all(s, row, id) do
+    case Hosts.turns(s.db, row.host, row.agent, id, @turns) do
+      [] -> []
+      turns -> turns ++ all(s, row, List.last(turns).id)
     end
   end
 
@@ -242,12 +313,9 @@ defmodule CodingAgentFramework.Delegates.HostReports do
   defp stored(row, {_, why}), do: later("the report of #{row.agent} on #{row.host}", why)
 
   defp keep(db, id, kept) do
-    fields = [cursor: kept.cursor, report: kept.report, told: kept.told]
-
-    fields =
-      [stopped: if(kept.stopped, do: 1, else: 0), at: System.os_time(:millisecond)] ++ fields
-
-    Store.upsert(db, "host_reports", [id: id] ++ fields)
-    :ok
+    stopped = if kept.stopped, do: 1, else: 0
+    row = Map.merge(kept, %{id: id, stopped: stopped, at: System.os_time(:millisecond)})
+    Store.upsert(db, "host_reports", Map.to_list(row))
+    {:ok, kept}
   end
 end

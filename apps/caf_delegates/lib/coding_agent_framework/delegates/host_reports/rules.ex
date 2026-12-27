@@ -4,19 +4,22 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
   `model/tla/HostReport.tla` has the rules, and the numbers here are its. Pure:
   `CodingAgentFramework.Delegates.HostReports` reads the rows and stores what these functions answer.
 
-  A start keeps three things, `t:kept/0`: the last of its turns that was read, the turn that is its report, and
-  whether a turn stopped before one. The first messages of a start are its brief and the word that its resume
+  A start keeps what `t:kept/0` says: the last of its turns that was read, the turn that is held as its report or
+  was told as it, and whether a turn stopped before one. The first messages of a start are its brief and the word that its resume
   begins with (`word/1`).
   """
 
   alias CodingAgentFramework.Delegates.Turn
+  alias CodingAgentFramework.Sessions.Hosts
 
   @typedoc """
-  `cursor` is the highest id in `host_turns` that was read for the start, `report` the id of the turn that is its
-  report, `stopped` whether a turn stopped before that, and `told` how the parent was told that the start is over.
+  `cursor` is the highest id in `host_turns` that was read for the start, `held` the id of the turn that is its
+  report once nothing is due, `since` (ms) when its bound began, `report` the id of the turn that was told as it, `stopped` whether a turn stopped before that, and `told` how the parent was told that the start is over.
   """
   @type kept :: %{
           cursor: non_neg_integer,
+          held: pos_integer | nil,
+          since: integer | nil,
           report: pos_integer | nil,
           stopped: boolean,
           told: String.t() | nil
@@ -29,7 +32,7 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
 
   @doc "What a start keeps before anything of it was read."
   @spec none() :: kept
-  def none, do: %{cursor: 0, report: nil, stopped: false, told: nil}
+  def none, do: %{cursor: 0, held: nil, since: nil, report: nil, stopped: false, told: nil}
 
   @doc """
   The message that the one resume of start `id` begins with: the framework's own word, the same each time it is
@@ -40,10 +43,13 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
 
   @doc """
   What one turn of the start `row` tells its parent, and what is kept then. `firsts` are the uuids of the
-  start's first messages. The steps are:
+  start's first messages, and `ends` those that carry the end of a piece of work.
 
-    * `{:reply, key, turn}`: a reply to the message `key`. The first turn of a first message is the report, under
-      the brief's key (rule 2). A later one goes under its own;
+  The first turn of a first message is held as the report (rule 2), and `held/6` says when it is told. While it is
+  held, a turn of the resume's word that says something takes its place. The steps are:
+
+    * `{:reply, key, turn}`: a reply to the message `key`. A turn of a first message that comes after the report was
+      told goes under its own;
     * `{:notice, key, text}`: a turn that stopped is no report, and the parent is told why. The first turn after
       it that did not stop is the report, whichever message began it (rule 9).
 
@@ -51,32 +57,36 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
 
       iex> alias CodingAgentFramework.Delegates.HostReports.Rules
       iex> row = %{id: 7, agent: "app-fix", host: "mac"}
-      iex> turn = %{id: 3, turn_id: "t3", messages: ["b"], stopped: nil}
-      iex> {[{:reply, "b", ^turn}], %{report: 3, cursor: 3} = kept} = Rules.turn(Rules.none(), row, ["b", "r"], turn)
+      iex> turn = %{id: 3, turn_id: "t3", messages: ["b"], stopped: nil, report: "Done."}
+      iex> {[], %{held: 3, cursor: 3} = kept} = Rules.turn(Rules.none(), row, ["b", "r"], [], turn)
+      iex> told = %{kept | held: nil, report: 3}
       iex> later = %{turn | id: 4, messages: ["r"]}
-      iex> {[{:reply, "r", ^later}], %{report: 3, cursor: 4}} = Rules.turn(kept, row, ["b", "r"], later)
-      iex> {[], %{report: nil}} = Rules.turn(Rules.none(), row, ["b", "r"], %{turn | messages: ["m"]})
+      iex> {[{:reply, "r", ^later}], %{report: 3, cursor: 4}} = Rules.turn(told, row, ["b", "r"], [], later)
+      iex> {[], %{held: nil}} = Rules.turn(Rules.none(), row, ["b", "r"], [], %{turn | messages: ["m"]})
       iex> :ok
       :ok
   """
-  @spec turn(kept, map, [String.t()], map) :: {[step], kept}
-  def turn(kept, row, [brief | _] = firsts, turn) do
+  @spec turn(kept, map, [String.t()], [String.t()], map) :: {[step], kept}
+  def turn(kept, row, firsts, ends, turn) do
     own = Enum.find(firsts, &(&1 in turn.messages))
-    first? = own != nil
+    none? = kept.held == nil and kept.report == nil
     kept = %{kept | cursor: turn.id}
 
     cond do
-      turn.stopped != nil and (first? or kept.report == nil) ->
+      turn.stopped != nil and (own != nil or none? or Enum.any?(ends, &(&1 in turn.messages))) ->
         key = "host-stopped:#{row.id}:#{turn.turn_id}"
-        {[{:notice, key, stopped(row, turn)}], %{kept | stopped: true}}
+        {[{:notice, key, stopped(row, turn)}], %{kept | stopped: true, held: nil, since: nil}}
 
       turn.stopped != nil ->
         {[], kept}
 
-      kept.report == nil and (first? or kept.stopped) ->
-        {[{:reply, brief, turn}], %{kept | report: turn.id}}
+      none? and (own != nil or kept.stopped) ->
+        {[], %{kept | held: turn.id}}
 
-      first? ->
+      kept.held != nil and own != nil and String.trim(turn.report || "") != "" ->
+        {[], %{kept | held: turn.id}}
+
+      kept.held == nil and own != nil ->
         {[{:reply, own, turn}], kept}
 
       true ->
@@ -97,6 +107,67 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
   defp stop("limit"), do: {"at a usage limit", "the limit is over"}
   defp stop("logged_out"), do: {"as its account is not logged in there", "it is logged in again"}
   defp stop(why), do: {"(#{why})", "that is over"}
+
+  @doc """
+  Whether the turn that is held can be told (`HostChain.tla`, rules 3 to 8). `turns` are all of the start's turns
+  read so far, and `seen` is what is open:
+
+    * `work`: the names of its open calls, runs, jobs and waits, and `running`, whether a run or a job is among them;
+    * `ended`: when its last run ended, or nil;
+    * `ends`: `Mailbox.notices/4`'s rows of the ends told to it.
+
+  `at` has the time `now`, the `bound` in ms, and `all`: every stored turn was read. Answers `{step, kept}`, or
+  `{:wait, kept}`. The reply is that of the last turn that took an end. What is still open is named in it.
+
+  An end that was delivered while a turn of the start was passed over may have been in that turn, so it holds
+  nothing up, and it is named.
+
+      iex> alias CodingAgentFramework.Delegates.HostReports.Rules
+      iex> turn = %{id: 3, turn_id: "t3", messages: ["b"], report: "It runs.", open: [], outside: nil, stopped: nil,
+      ...>   mine: true, subtype: "success", is_error: false, error: nil, cut: false, size: nil}
+      iex> row = %{state: "ordered", skipped: false}
+      iex> kept = %{Rules.none() | cursor: 3, held: 3}
+      iex> seen = %{work: ["run 7"], running: false, ended: nil, ends: []}
+      iex> at = %{now: 50, bound: 100, all: true}
+      iex> {:wait, %{since: 50} = kept} = Rules.held(kept, row, ["b", "r"], [turn], seen, at)
+      iex> {{:reply, "b", %{open: ["run 7"]}}, %{report: 3, held: nil}} =
+      ...>   Rules.held(kept, row, ["b", "r"], [turn], seen, %{at | now: 150})
+      iex> {{:reply, "b", ^turn}, _} = Rules.held(kept, row, ["b", "r"], [turn], %{seen | work: []}, at)
+      iex> :ok
+      :ok
+  """
+  @spec held(kept, map, [String.t()], [map], map, map) :: {step | :wait, kept}
+  def held(kept, row, [brief, word], turns, seen, at) do
+    last? = at.all and row.state in ~w(over given_up)
+    held = Enum.find(turns, &(&1.id == kept.held))
+    # What an earlier turn of the chain took when it stopped was told with that stop.
+    before = for t <- turns, t.stopped != nil, t.id < held.id, uuid <- t.messages, do: uuid
+    ends = Enum.reject(seen.ends, fn m -> Enum.any?(m.marks, &(&1 in before)) end)
+    # No mark comes after the last turn: the turns say which of the ends one took.
+    ends = if last?, do: Enum.map(ends, &%{&1 | status: "delivered"}), else: ends
+
+    %{"held" => %{result: own}} = Hosts.messages([%{held | mine: true, messages: ["held"]}])
+    fold = %{messages: Hosts.messages(turns)}
+    {state, untaken} = Turn.ends(%{brief_uuid: brief, resume_uuid: word}, fold, own, ends)
+    {reply, open} = chain(state)
+    turn = Enum.find(turns, held, &(&1.turn_id == reply.uuid))
+    open = Enum.uniq(held.open ++ open)
+    waits? = &(not (at.all and row.skipped) or &1.status != "delivered")
+    due = seen.work ++ for(m <- untaken, waits?.(m), do: Turn.end_name(m.key))
+    named = Enum.uniq(open ++ seen.work ++ Enum.map(untaken, &Turn.end_name(&1.key)))
+    since = kept.since || at.now
+    since = if seen.running, do: at.now, else: max(since, min(seen.ended || 0, at.now))
+
+    if open != [] or due == [] or last? or (at.all and at.now - since >= at.bound) do
+      turn = %{turn | open: named, outside: reply[:outside] || turn.outside}
+      {{:reply, brief, turn}, %{kept | report: turn.id, held: nil, since: nil}}
+    else
+      {:wait, %{kept | since: since}}
+    end
+  end
+
+  defp chain({:finished, reply}), do: {reply, []}
+  defp chain({:open, chain}), do: {chain.reply, Map.values(chain.work)}
 
   @doc """
   The text of a reply: the turn's own `reply`, with that of another message's turn that closed its chain, and the
@@ -130,7 +201,7 @@ defmodule CodingAgentFramework.Delegates.HostReports.Rules do
   said so or a turn was passed over. A turn may still come after either, and is given to the parent then.
   """
   @spec over(kept, map, String.t()) :: {String.t(), String.t(), String.t()} | nil
-  def over(%{report: nil, told: nil}, row, brief) do
+  def over(%{held: nil, report: nil, told: nil}, row, brief) do
     if how = how(row) do
       text = "Delegate #{row.agent} on host #{row.host} has not reported: #{why(row)}. "
       {how, "host-over:#{row.id}", text <> brief(how, row, brief)}

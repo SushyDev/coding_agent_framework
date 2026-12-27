@@ -241,6 +241,20 @@ defmodule CodingAgentFramework.MCP.HostCalls do
   @spec here(row) :: integer
   def here(row), do: System.system_time(:millisecond) - row.at
 
+  @doc """
+  The ids of the calls of `agent` on `host`, under `fence`, whose outcome it does not have yet (`HostChain.tla`,
+  rule 4): `owed`, `mail`, and `answered` while the order of the answer has no outcome, since that order may
+  still be refused. An `early` answer is not here: its call is followed by its row in the call log.
+  """
+  @spec open(Store.db(), String.t(), String.t(), integer) :: [String.t()]
+  def open(db, host, agent, fence) do
+    sql =
+      "SELECT call FROM host_calls WHERE host = ?1 AND agent = ?2 AND fence = ?3 AND " <>
+        "(state IN ('owed', 'mail') OR (state = 'answered' AND early = 0)) ORDER BY id"
+
+    for [id] <- Store.query(db, sql, [host, agent, fence]), do: id
+  end
+
   @doc "The rows of `hosts` that are `owed` and held up by no other, or `mail`, oldest first."
   @spec due(Store.db(), [String.t()]) :: [row]
   def due(db, hosts) do

@@ -42,7 +42,10 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     ]
 
     mailbox = start_supervised!({Mailbox, opts})
-    given = %{path: path, mailbox: mailbox, timeout: scaled(5_000)}
+    # Nothing is open but what a test says.
+    none = [runs: open([]), run_ends: fn _, _ -> {:ok, []} end, calls: fn _, _, _, _ -> [] end]
+    given = %{path: path, mailbox: mailbox, timeout: scaled(5_000), open_bound: 14_400_000}
+    given = Map.merge(given, Map.new(none))
     {:ok, db: db, table: table, given: given}
   end
 
@@ -100,6 +103,15 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
   end
 
   defp gone(ctx), do: fact(ctx, "gone", %{"exited" => []})
+
+  # The one resume of a start whose run is gone, and the end of that run too.
+  defp gone_again(ctx, id) do
+    {:ok, %{use: use}} = Starts.again(ctx.db, id)
+    {:ok, _} = Starts.marked(ctx.db, id, {use, :marked})
+    fact(ctx, "done", %{}, order(ctx, id))
+    gone(ctx)
+  end
+
   defp pass(ctx), do: :passed = HostReports.pass(ctx.given)
 
   # What the parent has, the oldest first.
@@ -200,10 +212,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     gone(ctx)
     pass(ctx)
     assert told(ctx) == []
-    {:ok, %{use: use}} = Starts.again(ctx.db, id)
-    {:ok, _} = Starts.marked(ctx.db, id, {use, :marked})
-    fact(ctx, "done", %{}, order(ctx, id))
-    gone(ctx)
+    gone_again(ctx, id)
     pass(ctx)
     assert [%{kind: "notice", text: text}] = told(ctx)
 
@@ -381,7 +390,7 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
     first = ask(ctx)
     [] = write(ctx, &HostSeats.stop(&1, first, :now))
     # The test plays `Mailbox`, and holds the pass up with its answer.
-    opts = [path: ctx.given.path, timeout: scaled(5_000), every: 3_600_000, mailbox: self()]
+    opts = [every: 3_600_000] ++ Map.to_list(%{ctx.given | mailbox: self()})
     reports = start_supervised!({HostReports, opts})
     assert_receive {:"$gen_call", from, _notice}, scaled(5_000)
     # The pass has read which starts there are.
@@ -409,9 +418,259 @@ defmodule CodingAgentFramework.Delegates.HostReportsTest do
       end)
 
     assert log =~ "start #{first} raised Protocol.UndefinedError"
-    assert log =~ "HostReports.Rules.text/2"
+    assert log =~ "Sessions.Hosts.said/1"
     refute log =~ "the agent's words"
     # It is tried again.
-    assert HostReports.kept(ctx.db, first) == Rules.none()
+    assert %{held: 1, report: nil} = HostReports.kept(ctx.db, first)
+  end
+
+  # `HostChain.tla`: what the instance holds a report for. The names are its rules and breaks.
+
+  # The end of a piece of work, stored for the agent and given to it.
+  defp ended(ctx, key, status \\ "delivered") do
+    {:ok, {:queued, id}} =
+      Mailbox.notify(ctx.given.mailbox, "a", "It ended.", key: key, wake: false)
+
+    Table.update(ctx.table, id, status: status)
+    Table.get(ctx.table, id).uuid
+  end
+
+  defp pass(ctx, open), do: :passed = HostReports.pass(Map.merge(ctx.given, Map.new(open)))
+  defp open(ids, ended \\ nil), do: fn "a", _ms -> {:ok, %{open: ids, ended: ended}} end
+
+  test "a report is held while a run is open, and the turn that took its end is the report",
+       ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    pass(ctx, runs: open(["run-7"]))
+    assert told(ctx) == []
+    assert %{held: held, report: nil} = HostReports.kept(ctx.db, id)
+    assert held != nil
+
+    # The end is stored and in no turn yet. Then it is in one.
+    uuid = ended(ctx, "run:run-7:ended", "queued")
+    pass(ctx)
+    assert told(ctx) == []
+    [%{id: row}] = for m <- Table.open_rows(ctx.table), m.uuid == uuid, do: m
+    Table.update(ctx.table, row, status: "delivered")
+    pass(ctx)
+    assert told(ctx) == []
+    turn(ctx, 2, [uuid])
+    pass(ctx)
+    assert [%{kind: "reply", reply_to: "brief", text: "Report 2."}] = told(ctx)
+    assert %{held: nil, since: nil} = HostReports.kept(ctx.db, id)
+    pass(ctx)
+    assert length(told(ctx)) == 1
+  end
+
+  test "the turn of an end that was stored before the brief's own is found by its message", ctx do
+    runs(ctx)
+    uuid = ended(ctx, "wait:box:12")
+    turn(ctx, 2, [uuid])
+    turn(ctx, 1, ["brief"])
+    pass(ctx)
+    assert [%{reply_to: "brief", text: "Report 2."}] = told(ctx)
+  end
+
+  test "OwedUncounted: a call, a wait and an end that is still to be stored hold it too", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    test = self()
+
+    calls = fn _db, host, agent, fence ->
+      send(test, {:asked, host, agent, fence})
+      ["c1"]
+    end
+
+    pass(ctx, calls: calls)
+    assert_received {:asked, "mac", "a", 1}
+    pass(ctx, runs: open(["wait:12"]))
+    pass(ctx, run_ends: fn "a", _ms -> {:ok, ["run-7"]} end)
+    ended(ctx, "mcp-call:c2")
+    pass(ctx)
+    assert told(ctx) == []
+    assert %{report: nil} = HostReports.kept(ctx.db, id)
+  end
+
+  test "EndsFirst: the calls are asked for first, the runs next and the ends last", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"])
+
+    # Each piece of work is over by the time that the next read is made, and left what that one reads.
+    {:ok, over} = Agent.start_link(fn -> :call end)
+
+    calls = fn _, _, _, _ ->
+      Agent.get_and_update(over, &{[], if(&1 == :call, do: :run, else: &1)})
+    end
+
+    runs = fn "a", _ms ->
+      if Agent.get(over, & &1) == :run, do: ended(ctx, "run:run-7:ended")
+      {:ok, %{open: [], ended: nil}}
+    end
+
+    pass(ctx, calls: calls, runs: runs)
+    assert told(ctx) == []
+  end
+
+  test "a read that does not answer holds the report, and tells nothing", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"])
+
+    log =
+      capture_log(fn -> pass(ctx, runs: fn _, _ -> {:unknown, :no_answer} end) end)
+
+    assert log =~ "the open work of a on mac: not now"
+    assert told(ctx) == []
+    pass(ctx)
+    assert [%{text: "Report 1."}] = told(ctx)
+  end
+
+  test "GoneWaits: once the run is over the report is told, with the names of what is open",
+       ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    ended(ctx, "run:run-7:ended")
+    calls = fn _, _, _, _ -> ["c1"] end
+    pass(ctx, calls: calls)
+    assert told(ctx) == []
+    # The start waits for its one resume, whose run may still take the end.
+    gone(ctx)
+    pass(ctx, calls: calls)
+    assert told(ctx) == []
+    gone_again(ctx, id)
+    pass(ctx, calls: calls)
+
+    assert [%{reply_to: "brief", text: text}] = told(ctx)
+    assert text == "Report 1.\n\nStill open when this was told: call c1, run run-7."
+  end
+
+  test "once the run is over, an end in a turn is taken though its delivery was not told", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended", "sending")
+    turn(ctx, 2, [uuid])
+    pass(ctx)
+    assert told(ctx) == []
+    gone(ctx)
+    gone_again(ctx, id)
+    pass(ctx)
+    assert [%{text: "Report 2."}] = told(ctx)
+  end
+
+  test "PassedWaits: the end of a turn that was passed over holds nothing, and is named", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"])
+    ended(ctx, "run:run-7:ended")
+    pass(ctx)
+    assert told(ctx) == []
+    passed = %{n: 1, agent: "a", kind: "turn", fence: 1, body: %{}, order: nil}
+    write(ctx, &HostSeats.passed(&1, "mac", passed))
+    pass(ctx)
+    assert [%{text: "Report 1.\n\nStill open when this was told: run run-7."}] = told(ctx)
+  end
+
+  test "rule 8: the bound tells it with the names, and does not count an open run", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    now = System.os_time(:millisecond)
+    old = fn -> Store.query(ctx.db, "UPDATE host_reports SET since = 1 WHERE id = ?1", [id]) end
+    pass(ctx, runs: open(["run-7"]))
+    old.()
+    pass(ctx, runs: open(["run-7"]))
+    assert HostReports.kept(ctx.db, id).since >= now
+    # A run that ended just now begins the bound again.
+    old.()
+    pass(ctx, runs: open(["wait:12"], now))
+    assert HostReports.kept(ctx.db, id).since == now
+    assert told(ctx) == []
+    old.()
+    pass(ctx, runs: open(["wait:12"]))
+    assert [%{text: "Report 1.\n\nStill open when this was told: wait 12."}] = told(ctx)
+  end
+
+  test "a turn that the node told with a command open is told at once, with every name", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    turn(ctx, 2, [uuid], %{"open" => ["mix test"]})
+    pass(ctx, runs: open(["wait:12"]))
+    assert [%{text: "Report 2.\n\nStill open when this was told: mix test, wait 12."}] = told(ctx)
+  end
+
+  test "rule 9: an end's turn that stopped is told, and the next turn is the report", ctx do
+    runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    pass(ctx)
+    # One of another message moves nothing here.
+    turn(ctx, 2, ["other"], %{"stopped" => "limit"})
+    pass(ctx)
+    assert told(ctx) == []
+    turn(ctx, 3, [uuid], %{"stopped" => "limit"})
+    pass(ctx)
+    assert [%{kind: "notice", text: "Delegate a on host mac has not reported" <> _}] = told(ctx)
+    turn(ctx, 4, ["go on"])
+    pass(ctx)
+    assert [_, %{kind: "reply", reply_to: "brief", text: "Report 4."}] = told(ctx)
+  end
+
+  test "a turn of the resume's word takes the place of one that is held", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    pass(ctx, runs: open(["wait:12"]))
+    word = Rules.word(id)["uuid"]
+    turn(ctx, 2, [word])
+    turn(ctx, 3, [word], %{"report" => " "})
+    pass(ctx, runs: open(["wait:12"]))
+    assert told(ctx) == []
+    pass(ctx)
+    assert [%{reply_to: "brief", text: "Report 2."}] = told(ctx)
+  end
+
+  test "what is read at once is told once: a later turn of the chain is waited for", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"])
+    uuid = ended(ctx, "run:run-7:ended")
+    gone(ctx)
+    turn(ctx, 2, [Rules.word(id)["uuid"]])
+    turn(ctx, 3, [uuid])
+    gone_again(ctx, id)
+    pass(ctx)
+    assert [%{reply_to: "brief", text: "Report 3."}] = told(ctx)
+  end
+
+  test "a report that comes after an unsure notice is held too, and looked at in each pass",
+       ctx do
+    runs(ctx)
+    passed = %{n: 1, agent: "a", kind: "turn", fence: 1, body: %{}, order: nil}
+    write(ctx, &HostSeats.passed(&1, "mac", passed))
+    pass(ctx)
+    turn(ctx, 1, ["brief"])
+    pass(ctx, runs: open(["run-7"]))
+    assert [%{kind: "notice"}] = told(ctx)
+    pass(ctx)
+    assert [_, %{kind: "reply", text: "Report 1."}] = told(ctx)
+  end
+
+  test "a report that names open work is told beside the answer of the same turn", ctx do
+    id = runs(ctx)
+    turn(ctx, 1, ["brief"], %{"stopped" => "limit"})
+    turn(ctx, 2, ["go-on"], %{"open" => ["mix test"]})
+    [_, %{id: at}] = CodingAgentFramework.Sessions.Hosts.turns(ctx.db, "mac", "a", 0, 9)
+
+    row = %{
+      from: "a",
+      to: "main",
+      text: "Report 2.",
+      uuid: "r2",
+      kind: "reply",
+      reply_to: "go-on"
+    }
+
+    Table.store(ctx.table, Map.put(row, :host_turn, at))
+    pass(ctx)
+    assert %{status: "queued", text: text} = Table.answer(ctx.table, "brief")
+    assert text =~ "Still open when this was told: mix test."
+    assert HostReports.kept(ctx.db, id).report == at
   end
 end

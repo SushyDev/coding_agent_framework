@@ -3746,7 +3746,7 @@ defmodule CodingAgentFramework.Delegates do
       {state, untaken} = Turn.ends(row, fold, r, rows)
       keep = &keep.(&1, Map.put(&2, :stamp, mark_stamp(entry, untaken)))
       {reply, own} = headless_state(state)
-      names = own ++ work.runs ++ work.waits ++ Enum.map(untaken, &end_name(&1.key))
+      names = own ++ work.runs ++ work.waits ++ Enum.map(untaken, &Turn.end_name(&1.key))
       since = max(entry.since, min(work.ended || 0, now))
       kept = %{names: names, since: since, waits: false}
 
@@ -4747,7 +4747,7 @@ defmodule CodingAgentFramework.Delegates do
          {{:ok, {:ok, turn}}, s} <- turn_with(s, row, agent, uuid, {turn, rows}) do
       untaken = Enum.reject(rows, &taken?(&1, turn))
       keep = &keep.(&1, Map.put(&2, :stamp, mark_stamp(entry, untaken)))
-      names = turn.open ++ work.runs ++ work.waits ++ Enum.map(untaken, &end_name(&1.key))
+      names = turn.open ++ work.runs ++ work.waits ++ Enum.map(untaken, &Turn.end_name(&1.key))
       since = max(entry.since, min(work.ended || 0, now))
       done = turn_closed?({:ok, turn}) or (turn.reply != nil and turn_ended?(s, agent))
 
@@ -4807,7 +4807,9 @@ defmodule CodingAgentFramework.Delegates do
   defp framework_work(s, row) do
     with {:ok, %{open: ids, ended: ended}} <- word_runs(s, row) do
       {waits, runs} = Enum.split_with(ids, &String.starts_with?(&1, ["wait:", "call:"]))
-      {:ok, %{ids: runs, runs: work_names(runs), waits: work_names(waits), ended: ended}}
+
+      {:ok,
+       %{ids: runs, runs: Turn.work_names(runs), waits: Turn.work_names(waits), ended: ended}}
     end
   end
 
@@ -4838,24 +4840,14 @@ defmodule CodingAgentFramework.Delegates do
 
   defp gone_chain(s, _row, _agent, _uuid, turn), do: {:ok, turn, s}
 
-  # A command is named by what it runs, by the reads that know it.
-  defp work_names(ids),
-    do: for(id <- ids, not String.starts_with?(id, "command:"), uniq: true, do: work_name(id))
-
-  defp work_name("command:" <> id), do: "command #{id}"
-  defp work_name("wait:" <> id), do: "wait #{id}"
-  defp work_name("call:" <> id), do: "call #{id}"
-  defp work_name("job:" <> id), do: "job #{id}"
-  defp work_name("run:" <> id), do: "run #{id}"
-  defp work_name(id), do: "run #{id}"
-
   # The notices of ends to it that a turn has or may still have, stored since its brief.
   defp end_rows(s, row, uuid) do
     notices = &Mailbox.notices(s.mailbox, row.name, row.brief_uuid, after: uuid, timeout: &1)
 
     case bounded(s, :mailbox, notices) do
       {:ok, rows} ->
-        {:ok, for(r <- rows, r.status not in ~w(undelivered superseded), end_name(r.key), do: r)}
+        {:ok,
+         for(r <- rows, r.status not in ~w(undelivered superseded), Turn.end_name(r.key), do: r)}
 
       _unread ->
         :unread
@@ -4868,20 +4860,6 @@ defmodule CodingAgentFramework.Delegates do
     with {:ok, rows} <- end_rows(s, row, uuid),
          do: {:ok, Enum.map(rows, &%{&1 | status: "delivered"})}
   end
-
-  # The name of the work whose end a notice of this key tells, or nil. A rerun is no end.
-  defp end_name(key) do
-    case String.split(key || "", ":") do
-      ["run", _ | _] = parts -> if List.last(parts) != "rerun", do: "run #{inner(parts)}"
-      ["job", _ | _] = parts -> if List.last(parts) == "ended", do: "job #{inner(parts)}"
-      ["wait", _host, id] -> "wait #{id}"
-      # The outcome of a call that was told "later" (`MCP.Later.key/1`).
-      ["mcp-call", id] -> "call #{id}"
-      _other -> nil
-    end
-  end
-
-  defp inner(parts), do: parts |> Enum.slice(1..-2//1) |> Enum.join(":")
 
   # The chain read again with the ends a turn has.
   defp turn_with(s, row, agent, uuid, {turn, rows}) do
@@ -6666,7 +6644,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # Its turn has not ended, or a row waits to go in, and a run of its is open.
   defp held_by(_s, _row, {:wait, _offset, open}),
-    do: {:refused, {:report, "none", why_not({:work, for(id <- open, do: work_name(id))})}}
+    do: {:refused, {:report, "none", why_not({:work, for(id <- open, do: Turn.work_name(id))})}}
 
   defp held_by(s, row, {:idle, _offset, nil}) do
     names = Map.get(s.open_work[row.id] || %{}, :names, [])

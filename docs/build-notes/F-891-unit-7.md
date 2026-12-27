@@ -930,6 +930,60 @@ key is the same.
 What is still held back is not here: a report is told though a run or a call of the agent is open. That is the next
 commit. No agent can start on a host before the wiring.
 
+## 7f, seventh commit. A report waits for the agent's open work
+
+`HostChain.tla`, rules 3 to 9, in `Delegates.HostReports` and its `Rules.held/6`. The node holds a turn for the
+commands that it left open. The instance now holds the stored turn for what only it knows: a run, a job, a held wait,
+a tool call, or the end of one that is in no turn yet. Nothing starts the process before the wiring.
+
+- `host_reports` keeps the turn that is `held` and `since` when. A restart goes on from there. The report is stored
+  under the brief's key once nothing is due, with the reply of the last turn that took an end.
+- One look reads the calls, then the runs, then the ends that are owed, and the stored ends last. A call can begin a
+  run, and an end is stored before its work is forgotten. The model reads all the work in one step.
+- The turns are found by the messages they name, so an end's turn that was stored before the brief's own counts.
+- The brief on a host is no row of the mail, so `Mailbox.notices/4` takes a time, `since:`, in place of its uuid.
+- `MCP.HostCalls.open/4` lists the calls: `owed`, `mail`, and `answered` with `early` = 0 until its order has its outcome.
+- The names of work and of ends moved from `Delegates` to `Delegates.Turn`, where both read them. F-983's names of a
+  call that was told "later" are the same for a call of an agent on a host.
+- When a start is over, the report is told with the names of what is open. The first `gone` does not end a start that
+  has its one resume left: the run that is resumed may still take an end, so the report stays held.
+- `open_bound:` ends the wait too, with the names. The time of an open run is not counted, as for an agent here
+  (F-918), so a run that never ends holds the report for as long as `Runs` says it is open. That of a call or a
+  held wait is counted.
+- A turn with commands still `open` is the node's last word on it, so it is told at once, with every name.
+- An end's turn that stopped is told as rule 9 says, and the next turn is the report. One of another message that
+  stopped changes nothing while a report is held.
+- A turn of the resume's word that comes while a report is held takes its place, if it says something. The parent then
+  gets one report and not two. Once the report was told, such a turn is a reply of its own, as before.
+- A turn that a person passed over names no messages here. So an end that was delivered to such a start holds nothing up,
+  and the report names it, since it is not known whether that turn took it.
+- A report that names open work is told beside an answer of the same turn that the parent has: it says more, and
+  `Mailbox` lets only an equal text carry it. An answer that comes after the report is carried by it.
+
+Each guard was taken out, and its test failed:
+
+| Guard | What fails without it |
+|---|---|
+| a call counts as open work | OwedUncounted, GoneWaits |
+| the calls are read before the runs, and the ends last | EndsFirst |
+| an end that a stopped turn took is not waited for again | rule 9's test of an end |
+| once a start is over, no mark of delivery is waited for | the test of an end whose delivery was not told |
+| once a start is over, nothing is waited for | GoneWaits |
+| an end delivered to a start with a passed-over turn does not hold | PassedWaits |
+| the bound, the time of an open run, and when the last run ended | rule 8's test, for each |
+| a turn with a command open is told at once | its test |
+| an end's turn that stopped is told, one of another message is not | rule 9's test of an end, for each |
+| the resume's word takes the place of a held turn, with a text only | its test, for each |
+| what is held is told before a later turn of a first message is read | rule 2's test |
+| while turns are still to be read, a start that is over does not end the wait | the test of what is read at once |
+| a held report is looked at after an unsure notice too | its test |
+| an `early` answer is no open call | the test of `HostCalls.open/4` |
+| ends count from `since:` on | the mail's test of `notices` |
+
+For the wiring (7f-7): `runs:` and `run_ends:` are the functions that `Delegates` has, `calls:` is
+`&MCP.HostCalls.open/4`, and `open_bound:` is that of `Delegates`. The table `host_calls` must be there before the
+first pass. An end that only a run or a wait tells is seen at the next pass, `every:` ms later at most.
+
 ## What was checked
 
 `bin/check-model LinkReturn`: 5 of 5. `LinkReturn_Twice` has 138,896 states and takes 2 seconds. Of its breaks,
