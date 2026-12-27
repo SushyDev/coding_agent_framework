@@ -5,6 +5,7 @@ defmodule CodingAgentFramework.MCP.OnNode do
 
   - **Here:** `reload_tools`, `deps_bump`, `kill_own` by pid, and an app's tool with `place: :node`.
   - **Refused by name:** what this host can't do yet, and an app's tool with no place.
+  - **Refused `:operator_only`:** the operator's tools, as on the workstation. Nothing of the call is stored.
   - **At the instance:** all others, through `CodingAgentFramework.MCP.NodeCaller`. A read of caf's own and a
     call of the moment are refused while the link is down. Any other is stored, and made later.
 
@@ -18,6 +19,8 @@ defmodule CodingAgentFramework.MCP.OnNode do
       {:instance, :moment}
       iex> OnNode.where(app, "app-fix", "message", %{"to" => "app-main", "text" => "hi"})
       {:instance, :store}
+      iex> OnNode.where(app, "app-fix", "login_send", %{"text" => "a code"})
+      {:refused, :operator_only}
       iex> OnNode.where(app, "app-fix", "unit_git", %{"op" => "push"})
       {:refused, {:not_on_this_host, "unit_git push"}}
   """
@@ -68,6 +71,8 @@ defmodule CodingAgentFramework.MCP.OnNode do
       t = app[tool] -> placed(t)
       # `MCP` says of a name that is no tool what it says on the workstation.
       tool in @here or not MCP.own?(tool) -> :here
+      # Before anything is stored: the arguments may have a login's code.
+      tool in MCP.operator_tools() -> {:refused, :operator_only}
       tool in @not_yet -> not_yet(tool)
       tool == "kill_own" -> if args["run"], do: not_yet("kill_own by run"), else: :here
       tool == "stop_background" and args["agent"] in [nil, agent] -> not_yet("your own #{tool}")

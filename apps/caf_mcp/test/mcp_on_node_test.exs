@@ -52,7 +52,7 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
       bound: 60_000
     }
 
-    %{on: on, link: link, caller: caller, mcp: mcp}
+    %{on: on, link: link, caller: caller, mcp: mcp, db: db}
   end
 
   defp tools(me) do
@@ -115,6 +115,19 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
     assert call(c.on, "message", %{}, "gone") == {:refused, {:no_run, "gone"}}
     assert call(%{c.on | caller: fn -> nil end}, "message") == {:refused, :no_link}
     refute_received {:fact, _}
+  end
+
+  test "a tool of the operator alone is refused here, and its arguments are stored nowhere", c do
+    tools = MCP.operator_tools()
+    assert "login_send" in tools
+    args = %{"login" => "l1", "text" => "the-code"}
+
+    for tool <- tools,
+        do: assert({tool, call(c.on, tool, args)} == {tool, {:refused, :operator_only}})
+
+    refute_received {:fact, _}
+    assert Store.query(c.db, "SELECT tool FROM node_calls", []) == []
+    assert MCP.calls(c.mcp) == []
   end
 
   test "with no link a read and a call of the moment are refused, and any other is stored", c do

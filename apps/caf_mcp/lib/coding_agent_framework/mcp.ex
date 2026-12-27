@@ -1683,7 +1683,18 @@ defmodule CodingAgentFramework.MCP do
   @spec own?(String.t()) :: boolean
   def own?(tool), do: Enum.any?(@tools, &(&1.name == tool))
 
+  @doc """
+  The tools that only the operator may use. Each is refused `:operator_only` to an agent.
+
+      iex> "login_send" in CodingAgentFramework.MCP.operator_tools()
+      true
+  """
+  @spec operator_tools() :: [String.t()]
+  def operator_tools, do: @operator
+
   # A login's code is a secret for its few minutes: the call log keeps that one was sent.
+  # A node refuses this tool before it stores anything. An argument masked here of a tool that an agent
+  # may use has to be masked in `NodeCalls` and `HostCalls` too: both keep the arguments, and the link does.
   defp logged("login_send", %{"text" => _} = args), do: %{args | "text" => "(not kept)"}
   defp logged(_tool, args), do: args
 

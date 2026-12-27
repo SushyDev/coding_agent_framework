@@ -14,6 +14,8 @@ On top of 8c. An agent on another host now has the framework's tools. Its calls 
   before the act and `cut` after a restart, as on the workstation.
 - **`commit: true`.** The node reads the commit as the call comes, and the fact has it. With no commit the call is
   refused `{:caller_commit, :none}`, and nothing is stored.
+- **The operator's tools** are refused `:operator_only` at the node, before anything is stored. `login_send` has a
+  login's code. The call log masks it, but the rows and the fact of a call would have kept it.
 - **The texts** of `later`, `link_down` and `not_on_this_host`, as the shape has them.
 - **`NodeCaller` reads the link's state itself**: at each event, at each call, and before it says that the link is down
   for long. A part is known to the link only once its start returned. So a change in between was told to nobody, and
