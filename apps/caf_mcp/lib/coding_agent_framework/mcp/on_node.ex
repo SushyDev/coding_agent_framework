@@ -83,6 +83,81 @@ defmodule CodingAgentFramework.MCP.OnNode do
     end
   end
 
+  @doc """
+  Makes the call `{tool, args}` under `id`, an id of the caller's own, or joins the one that has it, as
+  `CodingAgentFramework.MCP.NodeCaller.take/5` says. With nil in place of the call, the id alone. It waits for the
+  outcome up to `wait` ms. For a command (`CodingAgentFramework.MCP.Command`), which reads:
+
+  - `{:over, "ok" | "refused" | "unknown", json}`: the call is over, or it was refused before it was made;
+  - `{:open, text}`: it is stored and has no outcome yet. The text says so when the link is down, else it is empty;
+  - `{:unmade, text}`: nothing was made, and it may be tried again;
+  - `{:unsure, text}`: nobody can say whether it is stored. Ask again under the same id;
+  - `{:bad, text}`: the id is out of shape.
+
+  A tool that is made on this host is refused `not_by_command` before anything is stored. That is about where the
+  call is recorded, not about rights: it has no row to take up, so a second ask would act twice.
+  """
+  @spec take(t, String.t(), String.t(), {String.t(), map} | nil, pos_integer, (-> term)) ::
+          {:over, String.t(), map} | {:open | :unmade | :unsure | :bad, String.t()}
+  def take(%__MODULE__{} = on, agent, id, nil, wait, _client),
+    do: heard(join(on, agent, id, nil, wait))
+
+  def take(%__MODULE__{} = on, agent, id, {tool, args}, wait, client) do
+    case where(on.app, agent, tool, args) do
+      {:instance, how} ->
+        case crossing(on, agent, tool, args, how) do
+          {:ok, _caller, call} ->
+            # Its command is gone, and may have said that nothing was made.
+            if match?({:gone, _}, client.()),
+              do: heard({:refused, :caller_gone}),
+              else: heard(join(on, agent, id, call, wait))
+
+          failed ->
+            # An earlier ask may have stored it.
+            case join(on, agent, id, nil, wait) do
+              {:refused, {:unknown_call, _}} -> heard(failed)
+              said -> heard(said)
+            end
+        end
+
+      :here ->
+        known? = is_map_key(on.app, tool) or MCP.own?(tool)
+        heard(if known?, do: not_by_command(tool), else: {:refused, Renamed.refusal(tool)})
+
+      {:refused, {:not_on_this_host, what}} ->
+        heard(not_here(what))
+
+      refused ->
+        heard(refused)
+    end
+  end
+
+  defp join(on, agent, id, call, wait) do
+    case on.caller.() do
+      nil -> {:unknown, :no_caller}
+      caller -> NodeCaller.take(caller, agent, id, call, wait)
+    end
+  end
+
+  defp heard({:outcome, json}), do: {:over, json |> Map.keys() |> hd(), json}
+  defp heard({:open, _id, nil}), do: {:open, ""}
+
+  defp heard({:open, _id, since}),
+    do: {:open, "#{no_link(since)} The call is stored and is made once the link is back."}
+
+  defp heard({:refused, {:link_down, since}}),
+    do: {:unmade, "#{no_link(since)} Nothing was made."}
+
+  defp heard({:refused, why}) when why in [:no_link, :caller_gone],
+    do: {:unmade, "Nothing was made: #{why}."}
+
+  defp heard({:unknown, {:caller_commit, why}}),
+    do: {:unmade, "The commit of your branch can't be read: #{inspect(why)}. Nothing was made."}
+
+  defp heard({:refused, {:bad_id, id}}), do: {:bad, "#{id} is no id of a call."}
+  defp heard({:refused, _} = refused), do: {:over, "refused", MCP.json(refused)}
+  defp heard({:unknown, why}), do: {:unsure, inspect(why)}
+
   defp placed(%{place: :node}), do: :here
   defp placed(%{place: nil, name: name}), do: {:refused, {:no_place, name}}
   defp placed(%{moment: true}), do: {:instance, :moment}
@@ -91,20 +166,29 @@ defmodule CodingAgentFramework.MCP.OnNode do
   defp not_yet(what), do: {:refused, {:not_on_this_host, what}}
 
   defp cross(on, agent, tool, args, how, write, client) do
+    case crossing(on, agent, tool, args, how) do
+      {:ok, caller, call} ->
+        opts = [client: client, write: &write.(said(&1, how)), bound: on.bound]
+        NodeCaller.call(caller, call, opts)
+
+      failed ->
+        write.(failed)
+    end
+  end
+
+  defp crossing(on, agent, tool, args, how) do
     # Here too, since a hint on a new name is read from this refusal, and not from the instance's.
     with :ok <- Renamed.arguments(tool, args),
          {:caller, caller} when caller != nil <- {:caller, on.caller.()},
          {:fence, fence} when fence != nil <- {:fence, on.fence.(agent)},
          {:commit, {:ok, commit}} <- {:commit, commit(on, agent, tool)} do
       call = %{agent: agent, fence: fence, tool: tool, args: args, commit: commit}
-      call = Map.put(call, :when_down, if(how == :store, do: :store, else: :refuse))
-      opts = [client: client, write: &write.(said(&1, how)), bound: on.bound]
-      NodeCaller.call(caller, call, opts)
+      {:ok, caller, Map.put(call, :when_down, if(how == :store, do: :store, else: :refuse))}
     else
-      {:caller, nil} -> write.({:refused, :no_link})
-      {:fence, nil} -> write.({:refused, {:no_run, agent}})
-      {:commit, {kind, why}} -> write.({kind, {:caller_commit, why}})
-      {:refused, _} = refused -> write.(refused)
+      {:caller, nil} -> {:refused, :no_link}
+      {:fence, nil} -> {:refused, {:no_run, agent}}
+      {:commit, {kind, why}} -> {kind, {:caller_commit, why}}
+      {:refused, _} = refused -> refused
     end
   end
 
@@ -150,6 +234,14 @@ defmodule CodingAgentFramework.MCP.OnNode do
   defp not_here(what) do
     text = "caf can't do `#{what}` for an agent on this host yet. Nothing was done."
     {:refused, %{reason: :not_on_this_host, what: what, text: text}}
+  end
+
+  defp not_by_command(tool) do
+    text =
+      "`#{tool}` is made on this host, where no row keeps its outcome for a command. " <>
+        "Call it as a tool. Nothing was done."
+
+    {:refused, %{reason: :not_by_command, tool: tool, text: text}}
   end
 
   defp no_link(since), do: "This host has no link to caf since #{time(since)}."

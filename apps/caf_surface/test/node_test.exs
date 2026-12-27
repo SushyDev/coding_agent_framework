@@ -1211,7 +1211,13 @@ defmodule CodingAgentFramework.NodeTest do
     assert {:ok, [2, 3]} = Link.write(pair.link, for(id <- [8, 7], do: start_order("d1", id)))
     assert %{kind: "refused", body: %{"reason" => "not_made"}} = outcome(pair, 2)
     assert %{kind: "done"} = outcome(pair, 3)
-    assert %{cwd: ^path, project: "app", account: "work", status: "running"} = row(c)
+    assert %{cwd: ^path, project: "app", account: "work", status: "running", pid: pid} = row(c)
+
+    # Its environment names the file that a command of its reads its token from.
+    header = MCP.header(Path.join(c.home, "mcp"), "d1")
+    assert File.read!(header) =~ ~r/\Ax-caf-token: \S+\n\z/
+    {shown, 0} = System.cmd(program!(:ps), ["eww", "-o", "command=", "-p", "#{pid}"])
+    assert shown =~ "CAF_CALL_HEADER=#{header}"
 
     # Its end tells the commit that its branch is at, and the branch that it made beside.
     {out, 0} = System.cmd(program!(:git), ["-C", path, "rev-parse", "HEAD"])

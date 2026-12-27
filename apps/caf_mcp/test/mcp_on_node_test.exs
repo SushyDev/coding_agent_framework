@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
 
     path = Path.join(test_dir(), "node.db")
     {:ok, db} = NodeCalls.open(path)
-    link = start_supervised!({Agent, fn -> %{up: true} end})
+    link = start_supervised!({Agent, fn -> %{up: true, orders: []} end})
 
     write = fn fun ->
       facts = Store.transaction(db, fn -> fun.(db) end)
@@ -40,7 +40,14 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
     end
 
     up? = fn -> Agent.get(link, & &1.up) end
-    given = [path: path, write: write, orders: fn -> {:ok, []} end, up?: up?]
+
+    given = [
+      path: path,
+      write: write,
+      orders: fn -> {:ok, Agent.get(link, & &1.orders)} end,
+      up?: up?
+    ]
+
     caller = start_supervised!({NodeCaller, given ++ [down_after: @subject_down]})
 
     on = %OnNode{
@@ -80,6 +87,124 @@ defmodule CodingAgentFramework.MCPOnNodeTest do
     # Its own timer says when that is long ago.
     late? = fn -> if state_of(c.caller).late, do: {:ok, :late}, else: {:not_yet, :early} end
     {:ok, :late} = await(late?, scaled(5_000))
+  end
+
+  # A request of a command, with the token's own line, as `curl -H @<file>` sends it.
+  defp post(c, path, body \\ "", opts \\ []) do
+    [name, token] = c.header |> File.read!() |> String.trim() |> String.split(": ")
+    opts = opts ++ [mcp: c.mcp, take: &OnNode.take(c.on, &1, &2, &3, &4, &5)]
+    conn = :post |> Plug.Test.conn(path, body) |> Plug.Conn.put_req_header(name, token)
+    conn = MCP.Plug.call(conn, MCP.Plug.init(opts))
+    {conn.status, conn.resp_body}
+  end
+
+  defp answered(c, id, outcome) do
+    order = %{
+      # Each order has its own number, and is settled once.
+      n: System.unique_integer([:positive, :monotonic]),
+      agent: "d1",
+      kind: "answer",
+      fence: 3,
+      body: %{"call" => id, "outcome" => outcome}
+    }
+
+    Agent.update(c.link, &%{&1 | orders: [order]})
+    NodeCaller.look(c.caller)
+  end
+
+  describe "a command's call" do
+    # An ask that ends with no outcome, in ms.
+    @subject_wait 1
+
+    setup c do
+      {:ok, path} = MCP.issue(c.mcp, "d1")
+      Map.put(c, :header, Path.rootname(path) <> ".header")
+    end
+
+    test "has an id from the node, and the listener answers it with its outcome", c do
+      for {outcome, status} <- [
+            {%{"ok" => 1}, 200},
+            {%{"refused" => "no"}, 409},
+            {%{"unknown" => "x"}, 410}
+          ] do
+        {200, id} = post(c, "/call")
+        ask = Task.async(fn -> post(c, "/call/app_board?id=#{id}&wait=60000", ~s({"a":1})) end)
+        assert_receive {:fact, %{agent: "d1", kind: "call", body: body}}, scaled(5_000)
+
+        assert %{"call" => ^id, "tool" => "app_board", "args" => %{"a" => 1}, "kept" => true} =
+                 body
+
+        answered(c, id, outcome)
+        assert {^status, json} = Task.await(ask, scaled(5_000))
+        assert JSON.decode!(json) == outcome
+        # Taken up again, with the id alone.
+        assert post(c, "/call?id=#{id}&wait=#{@subject_wait}") == {status, json}
+      end
+    end
+
+    test "is open past the ask's bound, and an id that is not known is refused", c do
+      {200, id} = post(c, "/call")
+      assert post(c, "/call/app_board?id=#{id}&wait=#{@subject_wait}", "{}") == {202, ""}
+      # The run is gone now. The call is stored, so nothing may say that it was not made.
+      gone = %{c | on: %{c.on | fence: fn _ -> nil end}}
+      assert post(gone, "/call/app_board?id=#{id}&wait=#{@subject_wait}", "{}") == {202, ""}
+      gone = %{c | on: %{c.on | caller: fn -> nil end}}
+      assert {504, _} = post(gone, "/call/app_board?id=#{id}&wait=#{@subject_wait}", "{}")
+
+      {200, other} = post(c, "/call")
+      assert {409, json} = post(c, "/call?id=#{other}&wait=#{@subject_wait}")
+      assert JSON.decode!(json) == %{"refused" => ["unknown_call", other]}
+    end
+
+    test "is stored while the link is down, and a read is not", c do
+      down(c)
+      {200, id} = post(c, "/call")
+      assert {503, text} = post(c, "/call/agents?id=#{id}&wait=#{@subject_wait}", "{}")
+      assert text =~ "Nothing was made"
+      refute_received {:fact, _}
+      assert {202, text} = post(c, "/call/app_board?id=#{id}&wait=#{@subject_wait}", "{}")
+      assert text =~ "is stored"
+      assert_received {:fact, %{kind: "call"}}
+    end
+
+    test "is refused before anything is stored when it may not or can't be made so", c do
+      {200, id} = post(c, "/call")
+
+      for {tool, why} <- [
+            {"app_lint", "not_by_command"},
+            {"reload_tools", "not_by_command"},
+            {"service_start", "not_on_this_host"},
+            {"login_send", "operator_only"},
+            {"no_such_tool", "unknown_tool"}
+          ] do
+        assert {409, json} = post(c, "/call/#{tool}?id=#{id}&wait=#{@subject_wait}", "{}")
+        assert json =~ why
+      end
+
+      for {path, body} <- [
+            {"/call/app_board?id=#{id}&wait=0", "{}"},
+            {"/call/app_board?id=#{id}", "{}"},
+            {"/call/app_board?id=x&wait=1", "{}"},
+            {"/call/app_board?id=#{id}&wait=1", ""},
+            {"/call/app_board?id=#{id}&wait=1", "[]"}
+          ],
+          do: assert({400, _} = post(c, path, body))
+
+      gone = fn -> {:gone, :closed} end
+      assert {:unmade, _} = OnNode.take(c.on, "d1", id, {"app_board", %{}}, 1, gone)
+      refute_received {:fact, _}
+      refute_received {"app_lint", _, _}
+      # Only a node serves it.
+      assert {404, _} = post(c, "/call", "", take: nil)
+    end
+
+    test "reads its token from a file of its user alone, made again when it is gone", c do
+      assert Bitwise.band(File.stat!(c.header).mode, 0o777) == 0o600
+      {:ok, _} = MCP.issue(c.mcp, "d1", start: "s1")
+      File.rm!(c.header)
+      {:ok, _} = MCP.issue(c.mcp, "d1", start: "s1")
+      assert {200, _} = post(c, "/call")
+    end
   end
 
   test "an app's tool of the node runs here, link or not, and has a row in the node's call log",

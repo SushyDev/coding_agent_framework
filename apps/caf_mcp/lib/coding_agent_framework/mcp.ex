@@ -1438,6 +1438,16 @@ defmodule CodingAgentFramework.MCP do
   end
 
   @doc """
+  The file that `issue/3` writes beside `agent`'s MCP config, mode 0600: its token as the line of a request's
+  header, for `curl -H @<file>`. `dir` is the one that the `MCP` was given.
+
+      iex> CodingAgentFramework.MCP.header("/srv/caf/mcp", "app-fix")
+      "/srv/caf/mcp/agents/app-fix.header"
+  """
+  @spec header(String.t(), String.t()) :: String.t()
+  def header(dir, agent), do: Path.join([dir, "agents", agent <> ".header"])
+
+  @doc """
   Makes `agent` a new token, in place of any earlier one, and writes its MCP config. Answers
   `{:ok, path}`, `{:refused, {:bad, :agent}}`, or `{:unknown, reason}` when the write fails or
   the call outlives `timeout:` (ms, 5 s by default; a move's resume gives its own, F-581).
@@ -3986,7 +3996,9 @@ defmodule CodingAgentFramework.MCP do
   defp handle_request({:issue, agent, start}, _from, s) do
     path = Path.join([s.dir, "agents", agent <> ".json"])
 
-    if start != nil and Table.started(s.db, agent) == start and File.regular?(path),
+    written? = Enum.all?([path, header(s.dir, agent)], &File.regular?/1)
+
+    if start != nil and Table.started(s.db, agent) == start and written?,
       do: {:reply, {:ok, path}, s},
       else: issue_new(agent, start, path, s)
   end
@@ -4063,17 +4075,23 @@ defmodule CodingAgentFramework.MCP do
       "headers" => %{"x-caf-token" => token}
     }
 
-    tmp = path <> ".tmp"
     text = JSON.encode!(%{"mcpServers" => %{@server => server}})
 
-    # The file first: a token is kept only once its agent can read it.
-    with :ok <- File.write(tmp, text),
-         :ok <- File.chmod(tmp, 0o600),
-         :ok <- File.rename(tmp, path) do
+    # The files first: a token is kept only once its agent can read it.
+    with :ok <- write_token(path, text),
+         :ok <- write_token(header(s.dir, agent), "x-caf-token: #{token}\n") do
       Table.put_token(s.db, agent, token, start)
       {:reply, {:ok, path}, s}
     else
       {:error, reason} -> {:reply, {:unknown, {path, reason}}, s}
     end
+  end
+
+  defp write_token(path, text) do
+    tmp = path <> ".tmp"
+
+    with :ok <- File.write(tmp, text),
+         :ok <- File.chmod(tmp, 0o600),
+         do: File.rename(tmp, path)
   end
 end

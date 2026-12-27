@@ -2567,7 +2567,9 @@ defmodule CodingAgentFramework do
       {:mcp_http,
        fn pid ->
          with {:ok, on} <- on_node(c, w, pid) do
-           plug = {MCP.Plug, mcp: on.mcp, call: &MCP.OnNode.call(on, &1, &2, &3, &4, &5)}
+           call = &MCP.OnNode.call(on, &1, &2, &3, &4, &5)
+           take = &MCP.OnNode.take(on, &1, &2, &3, &4, &5)
+           plug = {MCP.Plug, mcp: on.mcp, call: call, take: take}
            listener(c, :mcp_http, plug: plug, port: c.ports.mcp)
          end
        end},
@@ -2594,7 +2596,7 @@ defmodule CodingAgentFramework do
            stream: pid.(:stream),
            press: press(c, w),
            waiting: waiting,
-           launch: &node_launch(c, w, &1),
+           launch: &node_launch(c, w, &1, &2),
            mcp: &issue(pid.(:mcp), &1, start: &2),
            tree: &node_git(c, w, pid.(:reaper), :tree, &1, &2),
            left: &Holder.Process.left(w.programs, &1, timeout: 10_000),
@@ -2711,9 +2713,10 @@ defmodule CodingAgentFramework do
 
   # What this host adds to a start that the instance decided. The login is the account's own copy
   # here, and the order names the account alone.
-  defp node_launch(c, w, start) do
+  defp node_launch(c, w, agent, start) do
     with {:ok, account} <- Accounts.ready(w.accounts, start.account) do
-      own = Map.to_list(start.variables)
+      header = MCP.header(Config.path(c, "mcp"), agent)
+      own = Map.to_list(start.variables) ++ [{"CAF_CALL_HEADER", header}]
       env = Map.update(c.env, :tools, own, &(&1 ++ own))
       {:ok, account, [claude: c.claude, env: env, tool_timeout: c.tool_timeout]}
     end
