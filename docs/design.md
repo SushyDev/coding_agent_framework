@@ -1872,7 +1872,25 @@ read that found it, so an account refused again after a login is a new prompt wi
 host's node told of its own is a row of `host_logins`, one per host and account, which only the link's
 transaction writes and which never names the instance's own host. Its prompt is
 `login:<host>:<account>:<refused_at>`, and a `check` of it is refused `{:on_host, host}`: it closes once
-that host tells the account logged in. The workstation's own login keeps the id without a host. F-563 opens it from a session's screen too:
+that host tells the account logged in. The workstation's own login keeps the id without a host.
+
+What an agent on another host asks of a person is a row of `host_prompts` (F-891, `HostPrompt.tla`,
+`Prompts.Hosts`), which only that host's link writes. Its prompt has the name of the host as `host`, nil for
+one of here, and as `unheard` since when the host is not heard. The ids:
+
+- `permission:host:<row>` is a permission request. The answer is stored as an order, whether the host is
+  heard or not, and the prompt is `answering` until the node says what became of it. It is `stale` when the
+  request was over first, and `unknown` when nobody knows whether the agent read the answer. Both stay
+  until a person hides them.
+- `denied:host:<row>` says that nobody knows whether a call ran that a person allowed once. It takes no
+  answer.
+
+The row's number is never used again. The input is cut at the node, for the eye alone, and an answer
+never sends it back. A request whose input can't be read may only be denied. Only a person allows on
+another host: an agent's `answer` with an allow is refused `operator_only` before anything is stored.
+A row is kept for 30 days after it is over.
+
+F-563 opens a `login` prompt from a session's screen too:
 a look that reads either logged-out line marks the account `lost` (`Logins.lost/4`) once per
 start, the row records it, and nothing is typed into that session while the line shows. F-857
 reads the line past helpers' notices drawn under it (the `Agent` call's "Backgrounded agent"
@@ -2563,7 +2581,8 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit), a node's `Sessions.Node` (F-891) |
 | `logins:<host>` | `Logins`; for another host, the link's transaction (F-891) | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582), a node's `Logins.Facts` (a login that changed is told to the instance, F-891) |
 | `links` | the instance's links to other hosts (`HostLinks`, F-891) | `StuckLinks` (F-925, F-958); an app reads `host_links/1` again |
-| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller` |
+| `host_agents:<host>` | the link's transaction, for an agent on another host (F-891) | `Mailbox`, `MCP.HostCaller`, `Prompts` (a give-up closes the agent's request) |
+| `host_prompts:<host>` | the link's transaction, when an agent there asks a person, its request is over, or an answer's outcome came (F-891) | `Prompts` |
 | `host_calls:<host>` | the link's transaction, when a call of an agent there came or its answer is over (F-891) | `MCP.HostCaller` |
 | `host_runs:<host>` | the link's transaction, when a command of an agent there asked for a lease or is over (F-891) | `Runs.HostAsker`, `Scheduler` (a run's work ended) |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |

@@ -837,8 +837,8 @@ defmodule CodingAgentFramework.MCP do
       name: "answer",
       description:
         "Answers your delegate's open permission request (request: its id) with allow or deny, " <>
-          "its auto mode denial (request: denied:<id>) with deny only, since an allow is the " <>
-          "operator's, or its unreadable screen's prompt (request: unreadable:<agent>:<at>) " <>
+          "its auto mode denial (request: denied:<id>) or its request on another host (request: " <>
+          "permission:host:<id>) with deny only, since an allow is the operator's, or its unreadable screen's prompt (request: unreadable:<agent>:<at>) " <>
           "with redraw or interrupt.",
       inputSchema: %{
         type: "object",
@@ -2465,6 +2465,32 @@ defmodule CodingAgentFramework.MCP do
   defp act(ctx, caller, _id, "answer", %{"agent" => agent, "request" => "denied:" <> n} = a)
        when is_binary(agent),
        do: denied(ctx, caller, agent, a["request"], n, a["label"])
+
+  # F-891: only a person allows on another host. The inbox answers it once, as it does a person's.
+  defp act(
+         ctx,
+         caller,
+         _id,
+         "answer",
+         %{"agent" => agent, "request" => "permission:host:" <> n} = a
+       )
+       when is_binary(agent) do
+    request = "permission:host:" <> n
+    denier = if operator?(ctx, caller), do: "The operator", else: "Your parent"
+
+    with true <- a["label"] in ~w(allow deny) or {:refused, {:bad, :args}},
+         true <- a["label"] == "deny" or {:refused, {:operator_only, request}},
+         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         true <- ctx.prompts != nil or {:refused, :no_prompts},
+         {mod, server} = ctx.prompts,
+         {:ok, open} <- mod.read(server, agent: agent, kind: "permission"),
+         true <- Enum.any?(open, &(&1.id == request)) or {:refused, {:settled, request}} do
+      case mod.answer(server, request, {"deny", denier <> " denied this."}, caller) do
+        {:refused, :settled} -> {:refused, {:settled, request}}
+        other -> other
+      end
+    end
+  end
 
   # Team.tla's ClaimTaken, then FixActs or FixRefused (in `Delegates`, which reads the state
   # again), then the claim settled by the state read after: verified when the fix took and the

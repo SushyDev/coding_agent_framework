@@ -65,8 +65,9 @@ defmodule CodingAgentFramework.HostSeats.Removals do
   `:removed` for a host that is removed already. Then nothing has changed.
 
   All of it is one commit on the host's `link`, which takes no carrier and no order from then on
-  (`Link.remove/2`). `calls` is a function of the store and the host that ends the tool calls of its agents in
-  that commit, and answers the cues, as `CodingAgentFramework.MCP.HostCalls.removed/2`. The link hands on
+  (`Link.remove/2`). `calls` is a function of the store and the host that ends the tool calls and the permission
+  requests of its agents in that commit, and answers the cues, as `CodingAgentFramework.MCP.HostCalls.removed/2`
+  and `CodingAgentFramework.Prompts.Hosts.gone/2`. The link hands on
   those and the cue `host_agents:<host>`. After an `unknown`, `list/1` says whether it
   was done.
 
@@ -90,8 +91,8 @@ defmodule CodingAgentFramework.HostSeats.Removals do
         row = [host: host, who: who, at: System.os_time(:millisecond), closes: Store.text(closes)]
         # The row of an earlier removal goes. The agents that it noted stay so.
         Store.upsert(db, "host_removals", row)
-        # An answer is a call's, a `run` a command's, and no seat knows of them.
-        seats = Enum.reject(orders, &(&1.kind in ["answer", "run"]))
+        # An answer is a call's or a request's, a `run` a command's, and no seat knows of them.
+        seats = Enum.reject(orders, &(&1.kind in ~w(answer decide run)))
         {:ok, closes, HostSeats.removed(db, host, seats) ++ calls.(db, host)}
       else
         {:refused, {:changed, closes}}
