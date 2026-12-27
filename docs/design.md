@@ -3999,18 +3999,25 @@ it under `nice -n 19`, and it refuses by name when a program it starts runs at a
 a `renice` of the VM's pid would change one thread, not the programs it starts. For each tree to
 copy it makes `<new>.caf-move-early`, mode `0700`, with its mark. A parent of it that cannot be
 made or written is refused by name before the stamp. A folder made above it belongs to whoever
-runs the prepare, and the hold gives it to the move's user. It takes T0 from the ctime of a stamp it makes beside the old place, so
-from the filesystem's clock, and counts a ctime equal to T0 as changed. It lists the old tree,
-syncs its filesystem, and clones each folder, link and file, per name, but no SQLite file or its
-`-wal`, `-shm` and `-journal`. It reads the digest of each clone, then of its source, then each
-source's inode and ctime. A clone equal to its source counts as done. One that differs from a
+runs the prepare, and the hold gives it to the move's user. It takes T0 from the ctime of a
+stamp it makes beside the old place, so from the filesystem's clock, and counts a ctime equal to
+T0 as changed. It lists the old tree, syncs its filesystem, and clones each folder, link and
+file, per name, but no SQLite file or its `-wal`, `-shm` and `-journal`. It reads the digest of
+each clone, then of its source, then each source's inode and ctime. A clone equal to its source
+is digested. One that differs from a
 changed source is cloned again under the hold. One that differs from an unchanged source is a
 bad clone: the prepare refuses by name and leaves both trees, so a person can look. A source
 that cannot be read, or a clone never made, is cloned under the hold, and the answer counts it
 apart, so a full disk shows. A clone that is there and cannot be read, of an unchanged source,
 is unknown. When `find` cannot list a folder, the answer says the listing is incomplete: what it
 missed is cloned under the hold. A cloned folder keeps the mode it was made with; the hold sets
-the mode the record holds. Last, it writes the record. A prepare run again starts anew. It
+the mode the record holds. Then it renames the home's folders (`checkouts` to `projects`) in the
+home's early tree, and runs the move's rewrite on each early tree. The rewrite reads the project
+folders' names and pairs from where its trees are, and an early tree stands nowhere the move
+maps. So the prepare reads them once, by `find`, from every tree where it is now, and gives each
+early tree's rewrite the same. A digested file is done once rewritten. Last, it writes the
+record: each entry's path in the early tree, its digest as cloned and as rewritten, and the
+names and pairs it used, which the hold compares with its own. A prepare run again starts anew. It
 removes an early tree that carries this move's mark, the mark last, so a removal cut short is
 still marked. It takes a new T0, as an old record's marks were taken against the old one. It
 refuses an early tree without the mark, by name. A prepare stopped at any moment leaves the old
